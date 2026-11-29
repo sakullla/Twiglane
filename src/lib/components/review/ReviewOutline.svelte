@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { untrack } from "svelte";
+  import { scrollIndexIntoView, visibleRange } from "../../layout";
   import type { FileRow } from "../../types";
   import { rowMark, splitPath } from "../../ui";
   import Icon from "../Icon.svelte";
@@ -52,7 +53,15 @@
   }: Props = $props();
 
   const listId = `review-outline-${Math.random().toString(36).slice(2, 9)}`;
+  /** 固定行高（28px 行 + 2px 间隔）：大任务（上万文件）只挂载视口附近的行。 */
+  const ROW_HEIGHT = 30;
   let list = $state<HTMLDivElement | null>(null);
+  let scrollTop = $state(0);
+  let viewport = $state(0);
+  let range = $derived(
+    visibleRange(rows.length, scrollTop, viewport > 0 ? viewport : scrollTop > 0 ? ROW_HEIGHT : 0, ROW_HEIGHT),
+  );
+  let visible = $derived(rows.slice(range.start, range.end));
 
   function rowId(index: number): string {
     return `${listId}-${index}`;
@@ -60,16 +69,17 @@
 
   let currentIndex = $derived(current === null ? -1 : rows.findIndex((row) => row.path === current));
 
-  // 当前文件变化（点击或右侧滚动）时，把它滚进目录的可见范围；不抢焦点。
+  // 当前文件变化（点击或右侧滚动）时，按固定行高把它滚进目录的可见范围；不抢焦点，也不查询 DOM。
   $effect(() => {
     const index = currentIndex;
     const host = list;
     if (index < 0 || !host) return;
     untrack(() => {
-      void tick().then(() => {
-        const node = host.querySelector<HTMLElement>(`#${rowId(index)}`);
-        node?.scrollIntoView?.({ block: "nearest" });
-      });
+      const height = viewport > 0 ? viewport : host.clientHeight;
+      const next = scrollIndexIntoView(index, scrollTop, height, ROW_HEIGHT);
+      if (next === scrollTop) return;
+      scrollTop = next;
+      host.scrollTop = next;
     });
   });
 
@@ -129,6 +139,8 @@
     aria-activedescendant={currentIndex >= 0 ? rowId(currentIndex) : undefined}
     tabindex="0"
     bind:this={list}
+    bind:clientHeight={viewport}
+    onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
     onkeydown={onKey}
   >
     {#if rows.length === 0}
@@ -140,7 +152,9 @@
         {/if}
       </div>
     {:else}
-      {#each rows as row, index (row.path)}
+      <div class="review-outline-space" style={`height:${rows.length * ROW_HEIGHT}px`}>
+      {#each visible as row, offset (row.path)}
+        {@const index = range.start + offset}
         {@const mark = rowMark(row)}
         {@const parts = splitPath(row.path)}
         {@const seen = viewed.has(row.path)}
@@ -150,6 +164,7 @@
           id={rowId(index)}
           class="review-outline-row"
           class:viewed={seen}
+          style={`top:${index * ROW_HEIGHT}px`}
           role="option"
           aria-selected={row.path === current}
           tabindex="-1"
@@ -206,6 +221,7 @@
           <LineCounts stat={row.unstagedLines} hideBinary />
         </div>
       {/each}
+      </div>
     {/if}
   </div>
 </div>

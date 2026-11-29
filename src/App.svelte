@@ -541,7 +541,6 @@
    */
   let taskRequest = $state.raw<TaskRequest | null>(null);
   let taskRequestNonce = 0;
-  /** 工作台「范围内提交」的落点：历史按任务范围过滤（nonce 每次跳转递增）。 */
   /** 任务视图自己的文件导航与差异块导航，与改动、历史各留一份。 */
   let taskNav = $state.raw<FileNavState | null>(null);
   let taskHunk = $state<HunkNavReport | null>(null);

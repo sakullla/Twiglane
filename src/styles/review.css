@@ -158,8 +158,9 @@
 .review-outline-search .field { background: var(--surface); }
 .review-outline-list { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--space-8) var(--space-8); outline: none; }
 .review-outline-list:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.review-outline-space { position: relative; }
 .review-outline-row {
-  position: relative; display: flex; align-items: center; gap: var(--space-8); height: 28px; margin-bottom: 2px;
+  position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: var(--space-8); height: 28px;
   padding: 0 var(--space-6); border-radius: var(--radius-sm); cursor: default; user-select: none; -webkit-user-select: none;
   transition: background var(--duration-fast) var(--ease);
 }

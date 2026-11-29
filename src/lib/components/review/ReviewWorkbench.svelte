@@ -505,6 +505,8 @@
   /**
    * 切换已看：取消时只撤销记录（文件随之展开）；勾上时先确认快照，成功后这个文件折叠，
    * 再去目录里排在它之后的下一个未看文件。到末尾就地说明，不回到开头；确认失败时停在原处。
+   * 确认是异步的：等待期间用户换了文件（目录、快捷键、滚动）或换了来源时，迟到的确认只保留
+   * 标记结果，不再自动跳转，也不写说明，不能覆盖用户更新的位置。
    */
   async function toggleViewed(path: string): Promise<void> {
     if (viewing !== null || reviewBusy === path || !rowOf(path)) return;
@@ -514,6 +516,7 @@
       return;
     }
     const order = rows;
+    const origin = { nonce: focusNonce, path: selected?.path ?? null, source: boundId };
     let ok = false;
     if (onMarkReviewed) {
       viewing = path;
@@ -528,6 +531,7 @@
       ok = reviewed.has(path);
     }
     if (!ok) return;
+    if (origin.nonce !== focusNonce || origin.path !== (selected?.path ?? null) || origin.source !== boundId) return;
     const next = nextUnreviewedAfter(order, path, reviewed);
     if (next && rowOf(next.path)) {
       goToRow(next);

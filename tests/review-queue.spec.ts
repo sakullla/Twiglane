@@ -400,6 +400,22 @@ describe("目录与连续差异双向同步（R3）", () => {
     await waitFor(() => expect(selectedPath()).toBe("src/c.ts"));
   });
 
+  it("大任务目录按固定行高虚拟化：上万文件只挂载视口附近的行，当前文件仍可定位", async () => {
+    const many = Array.from({ length: 12000 }, (_, index) => `src/f${String(index).padStart(5, "0")}.ts`);
+    mocks.api.taskReview.mockResolvedValue(taskFixture(many));
+    render(ReviewWorkbench, { props: workbenchProps({ ...reviewState() }) });
+    await waitFor(() => expect(selectedPath()).toBe(many[0]));
+    const space = outline().querySelector<HTMLElement>(".review-outline-space")!;
+    expect(space.style.height).toBe(`${many.length * 30}px`);
+    expect(outlinePaths().length).toBeLessThanOrEqual(60);
+    // 滚动目录后只换一批行，行的纵向位置按在全表里的序号排。
+    outline().scrollTop = 30 * 6000;
+    await fireEvent.scroll(outline());
+    await waitFor(() => expect(outlinePaths()).toContain(many[6000]));
+    expect(outlinePaths().length).toBeLessThanOrEqual(60);
+    expect(outlineRow(many[6000]).style.top).toBe(`${6000 * 30}px`);
+  });
+
   it("文件搜索只缩小目录与差异，不改进度总数", async () => {
     render(ReviewWorkbench, { props: workbenchProps({ ...reviewState(["src/b.ts"]) }) });
     await waitFor(() => expect(outlinePaths()).toEqual(PATHS));
@@ -482,6 +498,62 @@ describe("已看勾选（R4）", () => {
     expect(box.checked).toBe(false);
     expect(selectedPath()).toBe("src/a.ts");
     expect(block("src/a.ts")?.classList.contains("expanded")).toBe(true);
+  });
+
+  it("迟到的确认不覆盖更新的位置：确认期间用户点了别的文件，只保留标记、不跳走", async () => {
+    const state = reviewState();
+    let confirm!: (ok: boolean) => void;
+    state.onMarkReviewed.mockImplementationOnce(
+      (path: string) =>
+        new Promise<boolean>((resolve) => {
+          confirm = (ok) => {
+            if (ok) state.reviewed.add(path);
+            resolve(ok);
+          };
+        }),
+    );
+    render(ReviewWorkbench, { props: workbenchProps({ ...state }) });
+    await waitFor(() => expect(selectedPath()).toBe("src/a.ts"));
+    await fireEvent.click(within(block("src/a.ts")!).getByRole("checkbox", { name: "已看 src/a.ts" }));
+    await waitFor(() => expect(state.onMarkReviewed).toHaveBeenCalledWith("src/a.ts"));
+    // 确认还没回来：用户从目录去了 d。
+    await fireEvent.click(outlineRow("src/d.ts"));
+    await waitFor(() => expect(selectedPath()).toBe("src/d.ts"));
+    confirm(true);
+    await waitFor(() => expect(block("src/a.ts")?.classList.contains("expanded")).toBe(false));
+    await tick();
+    await tick();
+    expect(state.reviewed.has("src/a.ts")).toBe(true);
+    expect(selectedPath()).toBe("src/d.ts");
+    expect(focusedBlock()).toBe("src/d.ts");
+    expect(document.querySelector('[data-notice="viewed"]')).toBeNull();
+  });
+
+  it("迟到的确认不跨来源跳转：确认期间换了来源，新来源停在自己的位置", async () => {
+    const state = reviewState();
+    let confirm!: (ok: boolean) => void;
+    state.onMarkReviewed.mockImplementationOnce(
+      (path: string) =>
+        new Promise<boolean>((resolve) => {
+          confirm = (ok) => {
+            if (ok) state.reviewed.add(path);
+            resolve(ok);
+          };
+        }),
+    );
+    const view = render(ReviewWorkbench, { props: workbenchProps({ ...state }) });
+    await waitFor(() => expect(selectedPath()).toBe("src/a.ts"));
+    await fireEvent.click(within(outlineRow("src/c.ts")).getByRole("checkbox", { name: "已看 src/c.ts" }));
+    await waitFor(() => expect(state.onMarkReviewed).toHaveBeenCalledWith("src/c.ts"));
+    await view.rerender({ ...workbenchProps({ ...state }), workbenchId: "other-source" });
+    await waitFor(() => expect(selectedPath()).toBe("src/a.ts"));
+    confirm(true);
+    await tick();
+    await tick();
+    await tick();
+    // 旧来源里 c 之后的下一个未看是 d：不能带到新来源里。
+    expect(selectedPath()).toBe("src/a.ts");
+    expect(document.querySelector('[data-notice="viewed"]')).toBeNull();
   });
 
   it("控制面交给外壳：已看计数与切换同源，切换走同一条「折叠并跳到下一个」路径", async () => {

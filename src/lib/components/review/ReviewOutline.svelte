@@ -68,18 +68,43 @@
   }
 
   let currentIndex = $derived(current === null ? -1 : rows.findIndex((row) => row.path === current));
+  /** 当前行是否在已挂载的窗口里：不在时 aria-activedescendant 不能指向一个不存在的 id。 */
+  let currentMounted = $derived(currentIndex >= range.start && currentIndex < range.end);
 
-  // 当前文件变化（点击或右侧滚动）时，按固定行高把它滚进目录的可见范围；不抢焦点，也不查询 DOM。
+  /**
+   * 目录在收起 / 窄屏抽屉关闭时以 display:none 保活：此时高度为 0，写 scrollTop 不生效。
+   * 自己量高度（而不是 bind:clientHeight 的全局观察器），以便隐藏 → 显示时能可靠地重新定位。
+   */
+  $effect(() => {
+    const host = list;
+    if (!host) return;
+    const measure = () => {
+      viewport = host.clientHeight;
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  });
+
+  let shown = $derived(viewport > 0);
+
+  // 当前文件变化（点击或右侧滚动）或目录重新显示时，按固定行高把它滚进目录的可见范围；不抢焦点。
+  // 以宿主真实的 scrollTop 为准：隐藏期间不定位（无效写入会让渲染窗口与真实滚动位置脱节），
+  // 重新显示时先从宿主同步滚动位置，再定位当前文件。
   $effect(() => {
     const index = currentIndex;
     const host = list;
-    if (index < 0 || !host) return;
+    if (!host || !shown) return;
     untrack(() => {
-      const height = viewport > 0 ? viewport : host.clientHeight;
-      const next = scrollIndexIntoView(index, scrollTop, height, ROW_HEIGHT);
-      if (next === scrollTop) return;
-      scrollTop = next;
+      const real = host.scrollTop;
+      scrollTop = real;
+      if (index < 0) return;
+      const next = scrollIndexIntoView(index, real, viewport, ROW_HEIGHT);
+      if (next === real) return;
       host.scrollTop = next;
+      scrollTop = next;
     });
   });
 
@@ -136,11 +161,13 @@
     class="review-outline-list"
     role="listbox"
     aria-label="任务文件"
-    aria-activedescendant={currentIndex >= 0 ? rowId(currentIndex) : undefined}
+    aria-activedescendant={currentIndex >= 0 && currentMounted ? rowId(currentIndex) : undefined}
     tabindex="0"
     bind:this={list}
-    bind:clientHeight={viewport}
-    onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+    onscroll={(event) => {
+      scrollTop = event.currentTarget.scrollTop;
+      if (event.currentTarget.clientHeight !== viewport) viewport = event.currentTarget.clientHeight;
+    }}
     onkeydown={onKey}
   >
     {#if rows.length === 0}

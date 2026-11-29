@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { tick } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BranchInfo, DiffLine, DiffResponse, OpenedRepository, StatusSnapshot, TaskFileChange, TaskReview } from "../src/lib/types";
+import type { BranchInfo, DiffLine, DiffResponse, FileRow, OpenedRepository, StatusSnapshot, TaskFileChange, TaskReview } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => {
   const created = new Map<string, ReturnType<typeof vi.fn>>();
@@ -38,6 +38,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import ReviewOutline from "../src/lib/components/review/ReviewOutline.svelte";
 import ReviewWorkbench from "../src/lib/components/review/ReviewWorkbench.svelte";
 import type { ReviewQueueControl } from "../src/lib/components/review/ReviewWorkbench.svelte";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
@@ -414,6 +415,60 @@ describe("目录与连续差异双向同步（R3）", () => {
     await waitFor(() => expect(outlinePaths()).toContain(many[6000]));
     expect(outlinePaths().length).toBeLessThanOrEqual(60);
     expect(outlineRow(many[6000]).style.top).toBe(`${6000 * 30}px`);
+  });
+
+  it("目录隐藏期间当前文件变化：不做无效定位，重新显示时按真实滚动位置把当前文件滚进视口", async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const rows: FileRow[] = Array.from({ length: 200 }, (_, index) => ({
+      path: `src/f${String(index).padStart(3, "0")}.ts`,
+      originalPath: null,
+      staged: "none",
+      unstaged: "modified",
+      untracked: false,
+      unmerged: false,
+      side: "unstaged",
+    }));
+    const base = { rows, total: rows.length, query: "", onQuery: vi.fn(), viewed: new Set<string>(), onSelect: vi.fn() };
+    const { rerender } = render(ReviewOutline, { props: { ...base, current: rows[0].path } });
+    const host = document.querySelector<HTMLElement>(".review-outline-list")!;
+    let height = 0; // 收起 / 抽屉关闭：display:none
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => height });
+    const paths = () => [...host.querySelectorAll<HTMLElement>(".review-outline-row")].map((row) => row.dataset.path);
+
+    await rerender({ ...base, current: rows[120].path });
+    await tick();
+    // 隐藏时不写 scrollTop，渲染窗口也不跳到一个真实滚动位置对不上的地方。
+    expect(host.scrollTop).toBe(0);
+    expect(paths()).toContain(rows[0].path);
+    // 当前行不在已挂载的窗口里：不指向不存在的 id。
+    expect(host.getAttribute("aria-activedescendant")).toBeNull();
+
+    height = 300;
+    for (const callback of [...callbacks]) callback([{ target: host } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    await tick();
+    await waitFor(() => expect(host.scrollTop).toBe(121 * 30 - 300));
+    await waitFor(() => expect(paths()).toContain(rows[120].path));
+    const currentRow = host.querySelector<HTMLElement>(`.review-outline-row[data-path="${rows[120].path}"]`)!;
+    expect(currentRow.getAttribute("aria-selected")).toBe("true");
+    expect(host.getAttribute("aria-activedescendant")).toBe(currentRow.id);
+
+    // 显示状态下用户手动把目录滚开：当前行被卸载时 activedescendant 也随之清空。
+    host.scrollTop = 0;
+    await fireEvent.scroll(host);
+    await waitFor(() => expect(paths()).toContain(rows[0].path));
+    expect(paths()).not.toContain(rows[120].path);
+    expect(host.getAttribute("aria-activedescendant")).toBeNull();
   });
 
   it("文件搜索只缩小目录与差异，不改进度总数", async () => {

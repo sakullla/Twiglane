@@ -491,6 +491,14 @@
     const group = layout.groups.find((item) => item.id === groupId);
     if (!group) return;
     const anchor = group.panes[0];
+    // 标签页里当前窗格：焦点所在的优先，其次是这个标签页最后聚焦的。
+    // 键盘用户在标签上按 Shift+F10 / 菜单键就能只关一格，不必先把焦点送进终端再右键。
+    const current =
+      layout.focused && group.panes.includes(layout.focused)
+        ? layout.focused
+        : group.last && group.panes.includes(group.last)
+          ? group.last
+          : group.panes[group.panes.length - 1];
     menu = {
       x,
       y,
@@ -509,6 +517,14 @@
           },
         },
         { separator: true },
+        {
+          id: "close-pane",
+          label: "关闭当前窗格",
+          icon: "x",
+          danger: true,
+          disabledReason: group.panes.length < 2 ? "只有一个窗格：关闭标签页即可" : undefined,
+          run: () => void closeSession(current),
+        },
         { id: "close", label: "关闭标签页", icon: "x", danger: true, run: () => void closeGroup(groupId) },
         {
           id: "close-others",

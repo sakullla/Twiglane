@@ -205,6 +205,8 @@ async function collectPopoverFrames(d, key) {
  * 操作一律走 CDP 真实键鼠（driver.click / press / typeText），不调用 element.click()。 */
 const REVIEW_ACTIVE = ".workbench-view[data-active=\"true\"][data-view-scope=\"review\"]";
 const NO_PAGE_OVERFLOW = "document.documentElement.scrollWidth <= innerWidth + 1";
+/** 储藏入口是否真的画在屏幕上（非活动视图仍在 DOM 里，只是 visibility: hidden）。 */
+const STASH_VISIBLE = "[...document.querySelectorAll('.workbench-view[data-active=\"true\"] [data-pane-stash]')].some((el) => getComputedStyle(el).visibility === 'visible' && el.getBoundingClientRect().width > 0)";
 /**
  * 页面里判断「焦点可见」：元素命中 :focus-visible，且实际画出了指示——自身的描边或阴影、
  * 伪元素上的焦点条（分隔条），或输入框外壳在 :focus-within 时的描边/阴影（搜索框）。
@@ -628,6 +630,95 @@ const REVIEW_SCENARIOS = [
       && !document.querySelector('.review-source-trigger') && ${NO_PAGE_OVERFLOW})()`,
     detail: "({ dialog: (window.__closeDialog || '').replace(/\\s+/g, ' ').slice(0, 120), kept: window.__keptAfterCancel })",
   },
+  {
+    name: "审查：单来源头部只显示来源文字；点目录定位文件，滚动差异时目录高亮跟随",
+    url: "/?cliora=1",
+    viewport: { width: 1280, height: 840 },
+    steps: async (d) => {
+      await openReview(d);
+      await d.evaluate(`window.__singleHead = { trigger: Boolean(document.querySelector('${REVIEW_ACTIVE} .review-source-trigger')), card: (document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '').replace(/\\s+/g, ' ') }; true`);
+      // 点目录里的第 5 个文件：差异滚到它的块首，目录高亮它。
+      const target = await d.evaluate(`document.querySelectorAll('${REVIEW_ACTIVE} .review-outline-row')[4]?.dataset.path || ''`);
+      if (!target) throw new Error("目录不足 5 行");
+      await d.clickNth(`${REVIEW_ACTIVE} .review-outline-row`, 4);
+      const blockTop = `(() => { const s = document.querySelector('${REVIEW_ACTIVE} .multi-stack-scroll'); const b = s && [...s.querySelectorAll('.multi-file')].find((el) => el.dataset.path === ${JSON.stringify(target)}); return s && b ? Math.round(b.getBoundingClientRect().top - s.getBoundingClientRect().top) : null; })()`;
+      await d.until(`document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path === ${JSON.stringify(target)} && Math.abs(${blockTop} ?? 999) <= 48`, "点目录后差异滚到这个文件的块首");
+      await d.evaluate(`window.__outlineJump = { target: ${JSON.stringify(target)}, top: ${blockTop} }; true`);
+      // 真实滚轮向下：目录高亮跟到滚到顶部的那个文件。
+      const topmost = `(() => { const s = document.querySelector('${REVIEW_ACTIVE} .multi-stack-scroll'); if (!s) return ''; const top = s.getBoundingClientRect().top + 8; const b = [...s.querySelectorAll('.multi-file')].find((el) => { const r = el.getBoundingClientRect(); return r.top <= top && r.bottom > top; }); return b?.dataset.path || ''; })()`;
+      for (let step = 0; step < 12; step += 1) {
+        const moved = await d.evaluate(`(() => { const now = document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path; return Boolean(now) && now !== ${JSON.stringify(target)} && now === ${topmost}; })()`);
+        if (moved) break;
+        await d.wheel(`${REVIEW_ACTIVE} .multi-stack-scroll`, 700);
+      }
+      await d.until(`(() => { const now = document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path; return Boolean(now) && now !== ${JSON.stringify(target)} && now === ${topmost}; })()`, "滚动后目录高亮跟到顶部文件");
+      await d.evaluate(`window.__outlineFollow = { selected: document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path, topmost: ${topmost} }; true`);
+    },
+    check: `(() => window.__singleHead.trigger === false && window.__singleHead.card.includes('twiglane')
+      && window.__outlineJump && Math.abs(window.__outlineJump.top) <= 48
+      && window.__outlineFollow && window.__outlineFollow.selected === window.__outlineFollow.topmost && window.__outlineFollow.selected !== window.__outlineJump.target
+      && ${NO_PAGE_OVERFLOW})()`,
+    detail: "({ head: window.__singleHead, jump: window.__outlineJump, follow: window.__outlineFollow })",
+  },
+  {
+    name: "审查：逐个勾已看折叠并跳到下一个未看，最后说明已全部看完且不回到开头，取消后重新展开",
+    url: "/?cliora=1",
+    viewport: { width: 1280, height: 840 },
+    steps: async (d) => {
+      await openReview(d);
+      const paths = await d.evaluate(`[...document.querySelectorAll('${REVIEW_ACTIVE} .review-outline-row')].map((row) => row.dataset.path)`);
+      await d.clickNth(`${REVIEW_ACTIVE} .review-outline-row`, 0);
+      await d.until(`document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path === ${JSON.stringify(paths[0])}`, "选中第一个文件");
+      for (let index = 0; index < paths.length; index += 1) {
+        await d.click(`${REVIEW_ACTIVE} .review-outline-row[aria-selected=true] .viewed-box`);
+        await d.until(`${VIEWED_COUNT} === ${index + 1}`, `勾上第 ${index + 1} 个已看`);
+        if (index + 1 < paths.length) {
+          await d.until(`document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path === ${JSON.stringify(paths[index + 1])}`, `跳到下一个未看：${paths[index + 1]}`);
+          await d.until(`document.querySelector('${REVIEW_ACTIVE} .multi-file[data-path=${JSON.stringify(paths[index])}]')?.classList.contains('expanded') !== true`, "已看的文件折叠");
+        }
+      }
+      await d.until(`document.querySelector('${REVIEW_ACTIVE} .review-notice-slot [data-notice="viewed"]')?.textContent.includes('已全部看完')`, "末尾说明已全部看完");
+      await d.evaluate(`window.__allViewed = { notices: [...document.querySelectorAll('${REVIEW_ACTIVE} .review-notice-slot .review-notice')].map((n) => n.dataset.notice), text: document.querySelector('${REVIEW_ACTIVE} .review-notice-slot .review-notice')?.textContent.trim(), selected: document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.dataset.path, last: ${JSON.stringify(paths.at(-1))}, progress: document.querySelector('${REVIEW_ACTIVE} .review-progress')?.getAttribute('aria-label') }; true`);
+      // 取消最后一个的已看：这个文件重新展开，末尾说明消失。
+      await d.click(`${REVIEW_ACTIVE} .review-outline-row[aria-selected=true] .viewed-box`);
+      await d.until(`${VIEWED_COUNT} === ${paths.length - 1}`, "取消已看");
+      await d.until(`document.querySelector('${REVIEW_ACTIVE} .multi-file[data-path=${JSON.stringify(paths.at(-1))}]')?.classList.contains('expanded') === true`, "取消后重新展开");
+    },
+    check: `(() => { const all = window.__allViewed; return Boolean(all) && all.notices.length === 1 && all.notices[0] === 'viewed' && all.text.includes('已全部看完（仅表示阅读进度）')
+      && all.selected === all.last && all.progress === '已看 8 个，共 8 个任务文件'
+      && !document.querySelector('${REVIEW_ACTIVE} .review-notice-slot [data-notice="viewed"]') && ${NO_PAGE_OVERFLOW}; })()`,
+    detail: "window.__allViewed",
+  },
+  {
+    name: "审查：提示槽位与完成栏各只显示最重要的一条（反馈 → 草稿优先）",
+    url: "/?cliora=1",
+    viewport: { width: 1280, height: 840 },
+    steps: async (d) => {
+      await openReview(d);
+      const snap = (key) => d.evaluate(`window[${JSON.stringify(key)}] = { notices: [...document.querySelectorAll('${REVIEW_ACTIVE} .review-notice-slot .review-notice')].map((n) => n.dataset.notice), status: [...document.querySelectorAll('${REVIEW_ACTIVE} .review-completion-status .review-completion-item')].map((n) => n.dataset.status + ':' + n.textContent.trim()) }; true`);
+      await addInlineComment(d, "提示槽位里先出现的是这条反馈。");
+      await d.until(`(document.querySelector('${REVIEW_ACTIVE} .review-completion-status [data-status]')?.dataset.status) === 'comments'`, "完成栏显示意见数");
+      await snap("__slot1");
+      // 在另一行开一份草稿并写内容：完成栏改说草稿未保存。
+      const free = await d.evaluate(`[...document.querySelectorAll('${REVIEW_ACTIVE} .line-comment')].findIndex((el, i) => i > 4 && !el.classList.contains('commented'))`);
+      if (free < 0) throw new Error("找不到空闲的可评论行");
+      await d.clickNth(`${REVIEW_ACTIVE} .line-comment`, free);
+      await d.until("document.activeElement?.matches('.inline-comment-editor textarea')", "草稿编辑器拿到焦点");
+      await d.typeText("还没保存的草稿");
+      await d.until(`(document.querySelector('${REVIEW_ACTIVE} .review-completion-status [data-status]')?.dataset.status) === 'drafts'`, "完成栏改为草稿未保存");
+      await snap("__slot2");
+      // 打开已有意见的线程：草稿被盖住，提示槽位只给「草稿未保存」这一条。
+      await d.click(`${REVIEW_ACTIVE} .line-comment.commented`);
+      await d.until(`Boolean(document.querySelector('${REVIEW_ACTIVE} .review-notice-slot [data-notice="draft-away"]'))`, "草稿不在眼前的提示");
+      await snap("__slot3");
+    },
+    check: `(() => { const a = window.__slot1, b = window.__slot2, c = window.__slot3; return Boolean(a && b && c)
+      && a.notices.length === 1 && a.notices[0] === 'feedback' && a.status.length === 1 && a.status[0].startsWith('comments:')
+      && b.status.length === 1 && b.status[0].startsWith('drafts:') && b.notices.length <= 1
+      && c.notices.length === 1 && c.notices[0] === 'draft-away' && c.status.length === 1 && c.status[0].startsWith('drafts:')
+      && ${NO_PAGE_OVERFLOW}; })()`,
+    detail: "({ s1: window.__slot1, s2: window.__slot2, s3: window.__slot3 })",
+  },
 ];
 
 const SCENARIOS = [
@@ -1047,6 +1138,94 @@ const SCENARIOS = [
       "return lang && opts.some((text) => text.includes('显示空白字符')) && opts.some((text) => text.includes('比对规则')) && opts.some((text) => text.includes('完整文件')) && opts.some((text) => text.includes('此文件历史')); })()",
     detail:
       "(() => { const result = window.__toolOpts; if (!result) return '(未记录)'; if (result.leak) return '主行漏出低频控件：' + result.leak.join(' / '); return JSON.stringify({ lang: result.lang, opts: result.opts.length }); })()",
+  },
+  {
+    // ADR-4（R7）：只删重复入口，保留入口仍可用。全部是真实键鼠，跑在 mock 上。
+    name: "普通视图：重复入口已合并（品牌、全部暂存、同步菜单、储藏、冲突），保留入口仍可用",
+    url: "/",
+    viewport: { width: 1280, height: 840 },
+    steps: async (d) => {
+      await d.until("Boolean(document.querySelector('.welcome-recent button'))", "起始页");
+      await d.click(".welcome-recent button");
+      await d.until("document.querySelectorAll('[data-view-scope=changes] .file-row').length > 1", "改动列表");
+      const r7 = {};
+      // #2 品牌只是标识：点了不开命令面板；搜索框（⌘K）仍是入口。
+      await d.click(".titlebar-brand");
+      await d.pause(300);
+      r7.brandOpensPalette = await d.evaluate("Boolean(document.querySelector('[role=dialog][aria-label=\"命令面板\"]'))");
+      r7.brandFocusable = await d.evaluate("document.querySelector('.titlebar-brand')?.tabIndex >= 0 || Boolean(document.querySelector('.titlebar-brand button'))");
+      await d.press("k", [process.platform === "darwin" ? "Meta" : "Ctrl"]);
+      await d.until("Boolean(document.querySelector('[role=dialog][aria-label=\"命令面板\"]'))", "⌘K / Ctrl+K 打开命令面板");
+      await d.press("Escape");
+      await d.until("!document.querySelector('[role=dialog][aria-label=\"命令面板\"]')", "命令面板收起");
+      // #4 全部暂存只在文件列表的未暂存分组头。
+      r7.composerStageAll = await d.evaluate("[...document.querySelectorAll('.workbench-view[data-active=\"true\"] .composer button')].some((b) => (b.textContent || '').includes('全部暂存'))");
+      r7.groupStageAll = await d.evaluate("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .file-group [aria-label=\"全部暂存\"]'))");
+      // #5 同步菜单不再重复分支入口；标题栏分支按钮保留。
+      await d.click(".sync-pill");
+      await d.until("Boolean(document.querySelector('.sync-menu'))", "同步菜单");
+      r7.syncItems = await d.evaluate("[...document.querySelectorAll('.sync-menu [role=menuitem]')].map((b) => (b.querySelector('span')?.firstChild?.textContent || b.textContent || '').trim())");
+      await d.press("Escape");
+      await d.until("!document.querySelector('.sync-menu')", "同步菜单收起");
+      r7.branchPill = await d.evaluate("Boolean(document.querySelector('.branch-pill:not(.sync-pill)[aria-label^=\"当前分支\"]'))");
+      await d.click('.branch-pill:not(.sync-pill)[aria-label^="当前分支"]');
+      await d.until("Boolean(document.querySelector('.popover, [role=dialog]'))", "分支按钮打开分支切换");
+      r7.branchOpens = true;
+      await d.press("Escape");
+      await d.until("!document.querySelector('.popover, [role=dialog]')", "分支切换收起");
+      // #1 冲突：分组头没有「去处理」；横幅保留；选中冲突文件时差异区给「解决此文件冲突」。
+      r7.groupResolve = await d.evaluate("[...document.querySelectorAll('.workbench-view[data-active=\"true\"] .file-group button')].some((b) => (b.textContent || '').includes('去处理'))");
+      r7.mergeBanner = await d.evaluate("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] [data-merge-banner]'))");
+      await clickText(d, '.workbench-view[data-active="true"] .file-list .file-row', "merge.ts");
+      await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] [data-diff-conflict]'))", "冲突文件的差异区说明");
+      r7.resolveHere = await d.evaluate("[...document.querySelectorAll('.workbench-view[data-active=\"true\"] [data-diff-conflict] button')].map((b) => b.textContent.trim())");
+      // #7 储藏入口只在改动视图的面板头。
+      r7.stashInChanges = await d.evaluate(STASH_VISIBLE);
+      await d.click('.workbench-view[data-active="true"] nav[aria-label="视图"] [data-view="history"]');
+      await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"][data-view-scope=\"history\"] .history-view'))", "历史视图");
+      await d.pause(300);
+      r7.stashInHistory = await d.evaluate(STASH_VISIBLE);
+      await d.evaluate(`window.__r7 = ${JSON.stringify(r7)}; true`);
+    },
+    check: `(() => { const r = window.__r7; return Boolean(r) && r.brandOpensPalette === false && r.brandFocusable === false
+      && r.composerStageAll === false && r.groupStageAll === true
+      && !r.syncItems.some((t) => t.includes('分支')) && r.syncItems.some((t) => t.includes('获取更新')) && r.branchPill === true && r.branchOpens === true
+      && r.groupResolve === false && r.mergeBanner === true && r.resolveHere.some((t) => t.includes('解决此文件冲突'))
+      && r.stashInChanges === true && r.stashInHistory === false && ${NO_PAGE_OVERFLOW}; })()`,
+    detail: "window.__r7",
+  },
+  {
+    name: "终端：面板不再重复关闭/收起，键盘在标签上 Shift+F10 只关当前窗格",
+    url: "/",
+    viewport: { width: 1280, height: 840 },
+    steps: async (d) => {
+      await d.until("Boolean(document.querySelector('.welcome-recent button'))", "起始页出现");
+      await d.click(".welcome-recent button");
+      await d.until("Boolean(document.querySelector('.file-list'))", "仓库打开");
+      await d.click("[data-terminal-toggle]");
+      await d.until("document.querySelector('[data-terminal-state]')?.dataset.terminalState === 'running'", "终端进入运行中");
+      await d.evaluate("window.__dupes = [...document.querySelectorAll('.terminal-panel button')].map((b) => b.getAttribute('aria-label') || b.textContent.trim()).filter((t) => /关闭当前终端|收起终端/.test(t)); true");
+      await d.click("[data-terminal-split]");
+      await d.until("document.querySelectorAll('.terminal-group.active [data-terminal-pane]').length === 2", "拆分出第二格");
+      await d.evaluate("window.__panes = [...document.querySelectorAll('.terminal-group.active [data-terminal-pane]')].map((p) => p.dataset.terminalPane); true");
+      // 只用键盘：焦点放到标签上，Shift+F10 打开标签页菜单，↓ 选到「关闭当前窗格」回车。
+      // 新格附着后会把焦点交给自己的 xterm：等它落定，再把焦点放到标签上，确认焦点真的在标签上才按键。
+      await d.until("document.activeElement?.classList.contains('xterm-helper-textarea') && document.activeElement.closest('[data-terminal-pane]')?.dataset.terminalPane === window.__panes[1]", "新格拿到焦点");
+      await d.pause(400);
+      await d.evaluate("document.querySelector('[data-terminal-tab]')?.focus(); true");
+      await d.until("document.activeElement?.matches('[data-terminal-tab]')", "焦点在标签上");
+      await d.press("F10", ["Shift"]);
+      await d.until("Boolean(document.querySelector('[role=menu][aria-label=\"终端标签页操作\"]'))", "标签页菜单");
+      for (let step = 0; step < 8; step += 1) {
+        if (await d.evaluate("(document.activeElement?.textContent || '').includes('关闭当前窗格')")) break;
+        await d.press("ArrowDown");
+      }
+      await d.until("(document.activeElement?.textContent || '').includes('关闭当前窗格')", "键盘选中「关闭当前窗格」");
+      await d.press("Enter");
+      await d.until("document.querySelectorAll('.terminal-group.active [data-terminal-pane]').length === 1", "只关了一格");
+    },
+    check: "(() => window.__dupes.length === 0 && document.querySelectorAll('[data-terminal-tab]').length === 1 && document.querySelector('.terminal-group.active [data-terminal-pane]')?.dataset.terminalPane === window.__panes[0] && " + NO_PAGE_OVERFLOW + ")()",
+    detail: "({ dupes: window.__dupes, panes: window.__panes, left: [...document.querySelectorAll('.terminal-group.active [data-terminal-pane]')].map((p) => p.dataset.terminalPane) })",
   },
   {
     name: "文档阅读：Markdown 默认排版预览、重复标题定位与目录收起",
@@ -1588,7 +1767,7 @@ async function main() {
     const NAMED_KEYS = {
       Enter: [13, "Enter"], Tab: [9, "Tab"], Escape: [27, "Escape"],
       ArrowDown: [40, "ArrowDown"], ArrowUp: [38, "ArrowUp"], ArrowLeft: [37, "ArrowLeft"], ArrowRight: [39, "ArrowRight"],
-      " ": [32, "Space"],
+      " ": [32, "Space"], F10: [121, "F10"],
     };
     const mods = (list = []) => list.reduce((sum, name) => sum + (MODIFIERS[name] ?? 0), 0);
     const makeDriver = (sessionId) => {
@@ -1735,7 +1914,17 @@ async function main() {
         const tail = await evaluate("(document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 160)", sessionId);
         throw new Error("等待超时：" + label + "｜当前界面：" + tail);
       };
-      return { press, click, clickNth, rightClick, rightClickBlank, clickUntil, typeInto, typeText, until, evaluate: (expression) => evaluate(expression, sessionId), pause };
+      /** 真实滚轮：在元素可见区域里发 mouseWheel（差异滚动跟随只在用户真的滚动时生效）。 */
+      const wheel = async (selector, deltaY) => {
+        const point = await evaluate(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + Math.min(r.height / 2, 200)) }; })()`,
+          sessionId,
+        );
+        if (!point) throw new Error("找不到可滚动的元素： " + selector);
+        await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY }, sessionId);
+        await pause(220);
+      };
+      return { press, click, clickNth, rightClick, rightClickBlank, clickUntil, typeInto, typeText, until, wheel, evaluate: (expression) => evaluate(expression, sessionId), pause };
     };
 
     const onlyIndex = args.indexOf("--only");
@@ -1743,7 +1932,10 @@ async function main() {
     const results = [];
     for (const scenario of SCENARIOS) {
       if (only && !scenario.name.includes(only)) continue;
-      const { result: created } = await send("Target.createTarget", { url: "about:blank" });
+      // 每个场景用独立的浏览器上下文：localStorage（例如已选业务项目）不会从上一个场景漏进来，
+      // 场景结果只取决于自己的 URL 与步骤，--only 单跑与整套连跑一致。
+      const { result: context } = await send("Target.createBrowserContext", { disposeOnDetach: true });
+      const { result: created } = await send("Target.createTarget", { url: "about:blank", browserContextId: context.browserContextId });
       const { result: attached } = await send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
       const sessionId = attached.sessionId;
       await send("Page.enable", {}, sessionId);
@@ -1794,6 +1986,7 @@ async function main() {
       console.log((passed ? "PASS" : "FAIL") + "  " + scenario.name + "  " + JSON.stringify(detail));
       events.length = 0;
       await send("Target.closeTarget", { targetId: created.targetId });
+      await send("Target.disposeBrowserContext", { browserContextId: context.browserContextId });
     }
 
     const failed = results.filter((item) => !item.passed);

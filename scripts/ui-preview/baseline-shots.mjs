@@ -68,12 +68,55 @@ const SIZES = [
 ];
 /** 审查工作台（group "review"）与它的关键失败态在四种主题 × 尺寸里都采：R2 要求深浅 × 双尺寸都有证据。 */
 const REVIEW_VIEWS = ["review", "review-comment", "review-sources", "review-error", "review-feedback-error"];
+/**
+ * 主要视图（改动、历史、文件、设置、合并）与审查一样在四种组合里都采：
+ * 2026-11-29 重设计要求每个视图都有深浅 × 1280×840/900×600 的证据。其余视图仍按代表组合分摊。
+ */
+const CORE_VIEWS = ["changes", "history", "files", "settings", "merge"];
 const representative = {
-  "dark:1280x840": ["changes", "worktree", "sync-stale", "commit-push-error", "review-return-unknown", ...REVIEW_VIEWS],
-  "light:1280x840": ["history", "composer", "settings", "files-markdown-toc", "doc-large", ...REVIEW_VIEWS],
-  "dark:900x600": ["start", "review-return-unknown", ...REVIEW_VIEWS],
-  "light:900x600": ["merge", "search-error", ...REVIEW_VIEWS],
+  "dark:1280x840": [...CORE_VIEWS, "worktree", "sync-stale", "commit-push-error", "review-return-unknown", ...REVIEW_VIEWS],
+  "light:1280x840": [...CORE_VIEWS, "composer", "files-markdown-toc", "doc-large", ...REVIEW_VIEWS],
+  "dark:900x600": [...CORE_VIEWS, "start", "review-return-unknown", ...REVIEW_VIEWS],
+  "light:900x600": [...CORE_VIEWS, "search-error", ...REVIEW_VIEWS],
 };
+
+/**
+ * 页面里判断「焦点可见」：与 check-scenarios.mjs 的 FOCUS_PROBE 同一套规则——命中 :focus-visible，
+ * 且自身描边/阴影、伪元素焦点条，或两层内的 :focus-within 外壳确实画出了指示。
+ */
+const FOCUS_PROBE = `(el) => {
+  if (!el || el === document.body || !el.matches(':focus-visible')) return false;
+  const drawn = (style) => (style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0) || (style.boxShadow && style.boxShadow !== 'none');
+  if (drawn(getComputedStyle(el))) return true;
+  for (const pseudo of ['::after', '::before']) {
+    const style = getComputedStyle(el, pseudo);
+    if (style.content !== 'none' && style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.display !== 'none' && style.opacity !== '0') return true;
+  }
+  for (let node = el.parentElement, depth = 0; node && depth < 2; node = node.parentElement, depth += 1) {
+    if (node.matches(':focus-within') && drawn(getComputedStyle(node))) return true;
+  }
+  return false;
+}`;
+
+/**
+ * 关键操作是否被裁切：可见的标题栏控件、完成栏按钮、提交按钮与弹窗底部按钮必须完整落在窗口里，
+ * 且按钮自身不被横向截断（scrollWidth 超过 clientWidth）。返回被裁切的控件描述。
+ */
+const CLIPPED_ACTIONS = `(() => {
+  const selectors = ['.titlebar button', '.view-switcher button', '.review-completion button', '.composer-commit', '.modal-foot button', '.review-head button'];
+  const out = [];
+  for (const el of document.querySelectorAll(selectors.join(','))) {
+    if (el.closest('[inert], [aria-hidden="true"]')) continue;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility !== 'visible') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    const outside = r.left < -0.5 || r.top < -0.5 || r.right > innerWidth + 0.5 || r.bottom > innerHeight + 0.5;
+    const cut = el.scrollWidth > el.clientWidth + 1 && style.overflow !== 'visible' && !el.querySelector('.truncate, bdi');
+    if (outside || cut) out.push((el.getAttribute('aria-label') || el.textContent || el.className).trim().replace(/\\s+/g, ' ').slice(0, 40) + (outside ? '（越出窗口）' : '（文字被截断）'));
+  }
+  return out;
+})()`;
 
 function chromePath() {
   const found = CHROME_CANDIDATES.find((candidate) => candidate && fs.existsSync(candidate));
@@ -244,7 +287,8 @@ async function navigate(cdp, sessionId, url) {
 }
 
 async function openCommand(cdp, sessionId, text, readySelector) {
-  await evaluate(cdp, sessionId, click(".titlebar-brand"));
+  // 品牌标识不再打开命令面板（ADR-4 #2）：走标题栏搜索框。
+  await evaluate(cdp, sessionId, click(".titlebar-palette"));
   await waitFor(cdp, sessionId, "Boolean(document.querySelector('#palette-input'))", "命令面板");
   await evaluate(cdp, sessionId, typeInto("#palette-input", text));
   await waitFor(cdp, sessionId, `document.querySelector('.palette-item[aria-selected="true"][aria-disabled="false"] > span')?.textContent.trim() === ${JSON.stringify(text)}`, "命令可用：" + text);
@@ -260,11 +304,33 @@ async function openRepository(cdp, sessionId, ready, label) {
 }
 
 /** 打开 README.md 后按调用方指定的预览、失败或超限状态判断完成。 */
+/**
+ * 真实指针点击（CDP Input）：截图前的视图切换用它，输入方式按指针算，
+ * 应用随后自动聚焦的列表不会因为沿用键盘模式而在图里画出焦点环。只点可见、在活动视图里的那个元素。
+ */
+async function pointerClick(cdp, sessionId, selector) {
+  const point = await evaluate(cdp, sessionId, `(() => {
+    const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((item) => !item.closest('[inert]') && item.getBoundingClientRect().width > 0);
+    if (!el) return null;
+    el.scrollIntoView({ block: "nearest" });
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  if (!point) throw new Error("找不到可点击的元素：" + selector);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y }, sessionId);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 }, sessionId);
+  }
+}
+
 async function openReadme(cdp, sessionId, ready, label) {
   const row = `[...document.querySelectorAll('.workbench-view[data-active="true"] .files-view .file-tree-row')]
     .find((item) => item.textContent.includes("README.md"))`;
   await waitFor(cdp, sessionId, `Boolean(${row})`, "README.md 目录树项");
-  if (!(await evaluate(cdp, sessionId, ready))) await evaluate(cdp, sessionId, `(${row})?.click()`);
+  if (!(await evaluate(cdp, sessionId, ready))) {
+    await evaluate(cdp, sessionId, `(${row})?.setAttribute("data-shot-readme", ""), true`);
+    await pointerClick(cdp, sessionId, "[data-shot-readme]");
+  }
   await waitFor(cdp, sessionId, ready, label);
 }
 
@@ -285,7 +351,12 @@ async function writeInlineComment(cdp, sessionId, body, save) {
   await evaluate(cdp, sessionId, `(() => { const button = document.querySelectorAll(${JSON.stringify(REVIEW_ACTIVE + " .line-comment")})[2]; if (!button) return false; button.click(); return true; })()`);
   await waitFor(cdp, sessionId, "Boolean(document.querySelector('.diff-inline-comment .inline-comment-editor textarea'))", "原位意见编辑器");
   await evaluate(cdp, sessionId, typeIntoArea(".diff-inline-comment .inline-comment-editor textarea", body));
-  if (!save) return;
+  if (!save) {
+    // 截图要看到编辑器本身：前面的键盘检查可能已把差异滚到别处，这里把它滚回视野中央。
+    await evaluate(cdp, sessionId, "document.querySelector('.diff-inline-comment')?.scrollIntoView({ block: 'center', behavior: 'instant' }); true");
+    await pause(200);
+    return;
+  }
   await evaluate(cdp, sessionId, click(".diff-inline-comment .inline-comment-editor button[type=submit]"));
   await waitFor(cdp, sessionId, "Boolean(document.querySelector('.line-comment.commented'))", "意见已保存");
 }
@@ -570,7 +641,7 @@ async function main() {
     },
     groups: {
       ...(projectsOnly || !full ? { projects: "桌面展示项目管理和项目外仓库，窄窗口展示候选选择和来源失效；每个状态采集一次" } : {}),
-      baseline: "start/changes/history/worktree/composer/merge/settings：与 01 基线同数据、同主题、同尺寸",
+      baseline: "changes/history/files/settings/merge 在深浅 × 1280×840/900×600 四种组合都采；start/worktree/composer 按代表组合分摊",
       review: "review/review-comment/review-sources：顶级「审查」视图（mock 深链进入），深浅主题 × 1280×840 与 900×600 各一张",
       markdown: "files-markdown/files-markdown-toc：Markdown 排版预览与目录工具行，单独成组，不参与优化前后对照",
       failure:
@@ -579,6 +650,8 @@ async function main() {
     },
     profile: full && !projectsOnly ? "full" : "curated",
     shots: [],
+    // 键盘焦点可见性：每种主题 × 尺寸在工作区与审查工作台里真实按 Tab，逐个记录拿到焦点的控件是否画出了焦点指示。
+    focusChecks: [],
     // 没有采集到的视图与原因：证据清单必须能解释「为什么少了一张」，不能安静跳过。
     skipped: [],
   };
@@ -627,6 +700,8 @@ async function main() {
           }
           const overflow = await evaluate(cdp, sessionId, "Math.max(0, document.documentElement.scrollWidth - innerWidth)");
           if ((projectsOnly || !full) && overflow > 1) throw new Error(`${view}: horizontal overflow ${overflow}px`);
+          const clipped = await evaluate(cdp, sessionId, CLIPPED_ACTIONS);
+          if (!projectsOnly && !full && clipped.length > 0) throw new Error(`${view}: 关键操作被裁切 ${JSON.stringify(clipped)}`);
           const image = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId);
           const buffer = Buffer.from(image.data, "base64");
           const file = `${theme}-${size.label}-${view}.png`;
@@ -640,13 +715,41 @@ async function main() {
             // 只写 state 文字时分组无法逐条校验。
             group,
             state,
-            ...(projectsOnly ? { paint, horizontalOverflow: overflow } : {}),
+            ...(projectsOnly ? { paint } : {}),
+            horizontalOverflow: overflow,
+            clippedActions: clipped,
             bytes: buffer.length,
             sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
           });
           const errors = [...consoleErrors(cdp, sessionId), ...runtimeExceptions(cdp, sessionId)];
           if (projectsOnly && errors.length) throw new Error(`${view}: ${JSON.stringify(errors)}`);
           console.log("captured", file, `group=${group}`, errors.length > 0 ? `控制台错误 ${errors.length} 条` : "");
+        };
+
+        /** 从页面起点真实按 Tab（CDP Input），逐个记录拿到焦点的控件是否画出焦点指示。 */
+        const focusCheck = async (surface, steps = 30) => {
+          await evaluate(cdp, sessionId, "document.activeElement?.blur(); true");
+          const trail = [];
+          for (let step = 0; step < steps; step += 1) {
+            for (const type of ["rawKeyDown", "keyUp"]) {
+              await cdp.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 }, sessionId);
+            }
+            await pause(60);
+            trail.push(await evaluate(cdp, sessionId, `(() => { const el = document.activeElement; if (!el || el === document.body) return { label: '', visible: false }; return { label: (el.getAttribute('aria-label') || el.textContent || el.tagName || '').trim().replace(/\\s+/g, ' ').slice(0, 32) || el.tagName, visible: (${FOCUS_PROBE})(el) }; })()`));
+          }
+          const focused = trail.filter((item) => item.label);
+          const hidden = [...new Set(focused.filter((item) => !item.visible).map((item) => item.label))];
+          manifest.focusChecks.push({ theme, size: size.label, surface, tabs: steps, focused: focused.length, hidden });
+          await evaluate(cdp, sessionId, "document.activeElement?.blur(); true");
+          // 把输入方式切回指针：否则后面的截图里，应用自动聚焦的列表/弹窗按钮会沿用键盘模式画出焦点环。
+          // 点在状态栏中间的空白处，不触发任何操作。
+          const blank = await evaluate(cdp, sessionId, "(() => { const bar = document.querySelector('.statusbar, footer[aria-label]'); const r = bar ? bar.getBoundingClientRect() : { left: 0, width: innerWidth, top: innerHeight - 10, height: 8 }; const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2); const hit = document.elementFromPoint(x, y); return hit && !hit.closest('button, a, input, [role=button], [tabindex]') ? { x, y } : null; })()");
+          if (blank) {
+            for (const type of ["mousePressed", "mouseReleased"]) {
+              await cdp.send("Input.dispatchMouseEvent", { type, x: blank.x, y: blank.y, button: "left", clickCount: 1 }, sessionId);
+            }
+          }
+          console.log("focus", `${theme}-${size.label}`, surface, `${focused.length} 个焦点`, hidden.length ? `不可见：${hidden.join(" / ")}` : "全部可见");
         };
 
         const captureProjects = async () => {
@@ -716,7 +819,7 @@ async function main() {
         }
 
         // A requested normal view only opens the surfaces needed for its own capture.
-        const openWorkspace = full || ["changes", "history", "merge", "settings", "files-markdown-toc"].some(wants);
+        const openWorkspace = full || ["changes", "history", "files", "merge", "settings", "files-markdown-toc"].some(wants);
         if (openWorkspace || wants("start")) {
           await navigate(cdp, sessionId, base + "/");
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.welcome-recent button'))", "起始页");
@@ -730,12 +833,14 @@ async function main() {
         if (wants("changes")) {
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.file-list .file-row'))", "改动文件列表");
           await shot("changes", "baseline", "改动视图");
+          await focusCheck("workspace");
         }
         if (wants("history")) {
-          await evaluate(cdp, sessionId, click('[data-view="history"]'));
+          await pointerClick(cdp, sessionId, '[data-view="history"]');
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.history-view[aria-busy=false] .history-row[role=option]'))", "提交历史");
-          await evaluate(cdp, sessionId, click('.history-view .history-row'));
+          await pointerClick(cdp, sessionId, '.workbench-view[data-active="true"] .history-view .history-row');
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.commit-files .file-row'))", "提交文件列表");
+          await waitFor(cdp, sessionId, "!document.querySelector('.workbench-view[data-active=\"true\"]')?.innerText.includes('正在读取差异')", "选中文件的差异读完");
           await shot("history", "baseline", "历史列表与选中提交的文件");
         }
 
@@ -743,7 +848,10 @@ async function main() {
           // cliora 深链（mock）进入顶级「审查」视图：来源卡、文件队列、任务净差异与完成栏。
           await navigate(cdp, sessionId, base + "/?cliora=1");
           await openReviewWorkbench(cdp, sessionId);
-          if (wants("review")) await shot("review", "review", "审查工作台：来源卡与进度、任务文件队列、只读任务净差异与底部完成栏");
+          if (wants("review")) {
+            await shot("review", "review", "审查工作台：单行头部（来源、文件数与行数、已看进度、意见、详情）、文件目录、只读连续差异与单行完成栏");
+            await focusCheck("review");
+          }
           if (wants("review-comment")) {
             await writeInlineComment(cdp, sessionId, "旧入口删掉后补一条迁移说明，并附上回滚步骤。", false);
             await shot("review-comment", "review", "原位意见编辑展开态：锚点行下方的引用、正文、保存/取消与草稿未保存提示");
@@ -770,7 +878,7 @@ async function main() {
 
         if (wants("review-sources")) {
           await navigate(cdp, sessionId, base + "/?cliora=multi");
-          await waitFor(cdp, sessionId, `(document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '').includes('共 2 个来源')`, "两个审查来源");
+          await waitFor(cdp, sessionId, `(document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '').includes('共 2 个')`, "两个审查来源");
           await openReviewWorkbench(cdp, sessionId);
           await evaluate(cdp, sessionId, click(".review-source-trigger"));
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.review-source-menu[role=dialog]'))", "来源菜单");
@@ -792,10 +900,13 @@ async function main() {
           await evaluate(cdp, sessionId, pressEscape);
           await waitFor(cdp, sessionId, "!document.querySelector('[role=dialog]')", "关闭设置弹窗");
         }
-        if (wants("files-markdown-toc")) {
-          await evaluate(cdp, sessionId, click('[data-view="files"]'));
+        if (wants("files") || wants("files-markdown-toc")) {
+          await pointerClick(cdp, sessionId, '[data-view="files"]');
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.files-view'))", "文件视图");
           await openReadme(cdp, sessionId, "Boolean(document.querySelector('.files-view .markdown-preview .md-body [data-markdown-anchor]'))", "Markdown 正文");
+          if (wants("files")) await shot("files", "baseline", "文件视图：目录树与打开的 README（默认排版预览）");
+        }
+        if (wants("files-markdown-toc")) {
           if (full) await shot("files-markdown", "markdown", "Markdown 默认排版预览");
           const toggle = '.files-view button[aria-label="文档目录"]';
           try {

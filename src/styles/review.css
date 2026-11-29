@@ -10,7 +10,8 @@
 .review-side > .pane-head { flex: none; }
 .review-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 /* 头部只占一行：来源、文件与行数、已看进度，右侧是意见与详情。窄窗可换行，但不出现多行按钮组。 */
-.review-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4) var(--space-12); min-height: 40px; padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface); }
+/* 头部始终一行：放不下时来源先收缩（截断），其余项保持完整；头部自己是容器，按主区实际宽度收紧。 */
+.review-head { flex: none; display: flex; align-items: center; flex-wrap: nowrap; gap: var(--space-4) var(--space-12); min-height: 40px; padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface); container-type: inline-size; container-name: review-head; }
 .review-head > .spacer { flex: 1 1 0; min-width: 0; }
 .review-head > .review-queue-toggle { flex: none; margin-left: calc(var(--space-4) * -1); }
 .review-queue-toggle[aria-expanded="false"] { color: var(--accent-text); }
@@ -211,12 +212,15 @@
 .review-layout[data-tier="narrow"].queue-hidden > .review-side { display: flex; max-height: none; }
 .review-layout[data-tier="narrow"].queue-hidden .review-queue { display: none; }
 
-/* 窄工作台：头部按钮只留图标与数字，来源与进度文字收紧；完成栏仍是一行。 */
+/* 窄工作台：完成栏仍是一行，详情只留图标。 */
 @container review (max-width: 720px) {
+  .review-completion-more > span { display: none; }
+}
+/* 窄主区（900 宽窗口里约 600px）：头部按钮只留图标与数字，来源与进度收紧，保证头部不换行。 */
+@container review-head (max-width: 680px) {
   .review-head .btn > span:not(.count) { display: none; }
   .review-source-card { max-width: 180px; }
   .review-progress-bar { width: 40px; }
-  .review-completion-more > span { display: none; }
 }
 
 /* ---------- 原位意见（R5）：差异内的意见行、编辑器与锚点线程 ----------

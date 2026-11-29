@@ -833,6 +833,34 @@ describe("终端面板", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("键盘只关一格：标签上 Shift+F10 的菜单里「关闭当前窗格」只关聚焦的那格，单格时不可用并说明", async () => {
+    await renderPanel();
+    await waitForTerminal();
+
+    // 只有一格：入口在，但不可用（关标签页即可）。
+    await fireEvent.keyDown(tabs()[0], { key: "F10", shiftKey: true });
+    let menu = await screen.findByRole("menu", { name: "终端标签页操作" });
+    const single = within(menu).getByRole("menuitem", { name: /关闭当前窗格/ });
+    expect(single.getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu", { name: "终端标签页操作" })).toBeNull());
+
+    // 拆分后焦点在新的一格；菜单键同样打开标签页菜单。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-split]")!);
+    await waitFor(() => expect(document.querySelectorAll(".terminal-group.active [data-terminal-pane]")).toHaveLength(2));
+    const panes = [...document.querySelectorAll<HTMLElement>(".terminal-group.active [data-terminal-pane]")].map((pane) => pane.dataset.terminalPane);
+    await fireEvent.keyDown(tabs()[0], { key: "ContextMenu" });
+    menu = await screen.findByRole("menu", { name: "终端标签页操作" });
+    const item = within(menu).getByRole("menuitem", { name: /关闭当前窗格/ });
+    expect(item.getAttribute("aria-disabled")).not.toBe("true");
+    await fireEvent.click(item);
+    await waitFor(() => expect(mocks.api.terminalClose).toHaveBeenCalledWith(panes[1]));
+    await waitFor(() => expect(document.querySelectorAll(".terminal-group.active [data-terminal-pane]")).toHaveLength(1));
+    expect(mocks.api.terminalClose).toHaveBeenCalledTimes(1);
+    expect(tabs(), "只关一格，标签页仍在").toHaveLength(1);
+    expect(document.querySelector<HTMLElement>(".terminal-group.active [data-terminal-pane]")?.dataset.terminalPane).toBe(panes[0]);
+  });
+
   it("关闭失败保留标签页并说明真实错误", async () => {
     await renderPanel();
     await waitForTerminal();

@@ -100,6 +100,8 @@ const report = {
   health: null,
   scenarios: { skipped: shotsOnly, total: 0, passed: 0, failed: 0, failures: [], exitCode: null, output: "" },
   shots: { manifest: null, workflow: null, task: null, nature: null, capturedAt: null, fresh: false, groups: {}, files: 0, exitCode: null },
+  // 截图时逐张做的布局与可达性检查：页面级横向溢出、关键操作裁切、按 Tab 时焦点是否可见。
+  checks: { overflow: null, clipped: null, focus: null },
   limits: [
     "浏览器 + mock 数据：不代表真实 Git 行为、桌面 WebView、安装包或其它平台。",
     has("--projects") ? "项目模式只验证项目导航、草稿和关联快照；不验证审查协议或系统深链往返。" : "审查场景的 Cliora 深链、回执、意见交接与返回都由 scripts/ui-preview/mock-deep-link.ts 与 mock-api.ts 模拟（只写 window.__clioraPreviewEvidence），只证明界面接线、状态与文案；系统 scheme 路由、原生协议与两端实机联动不在这里验证，由 tests/cliora-integration.spec.ts、Rust 测试与实机记录覆盖。",
@@ -197,6 +199,27 @@ try {
       report.shots.files = manifest.shots?.length ?? 0;
       for (const shot of manifest.shots ?? []) {
         report.shots.groups[shot.group] = (report.shots.groups[shot.group] ?? 0) + 1;
+      }
+      // 布局与焦点检查：只认 manifest 里逐张/逐组合写下的结果，没写就是没检查，不算通过。
+      const shotList = manifest.shots ?? [];
+      const measured = shotList.filter((shot) => typeof shot.horizontalOverflow === "number");
+      const overflowing = measured.filter((shot) => shot.horizontalOverflow > 1).map((shot) => shot.file + "（" + shot.horizontalOverflow + "px）");
+      report.checks.overflow = { measured: measured.length, of: shotList.length, overflowing };
+      const clipMeasured = shotList.filter((shot) => Array.isArray(shot.clippedActions));
+      const clipped = clipMeasured.filter((shot) => shot.clippedActions.length > 0).map((shot) => shot.file + "：" + shot.clippedActions.join(" / "));
+      report.checks.clipped = { measured: clipMeasured.length, of: shotList.length, clipped };
+      if (!has("--projects")) {
+        if (measured.length !== shotList.length) failures.push("有截图没有记录横向溢出检查");
+        if (overflowing.length > 0) failures.push("页面级横向溢出：" + overflowing.join("；"));
+        if (clipMeasured.length !== shotList.length) failures.push("有截图没有记录关键操作裁切检查");
+        if (clipped.length > 0) failures.push("关键操作被裁切：" + clipped.join("；"));
+        const focusChecks = Array.isArray(manifest.focusChecks) ? manifest.focusChecks : [];
+        report.checks.focus = focusChecks;
+        if (focusChecks.length === 0) failures.push("manifest 没有焦点可见性检查记录");
+        for (const check of focusChecks) {
+          if (check.focused === 0) failures.push(`焦点检查没有拿到任何焦点：${check.theme}-${check.size} ${check.surface}`);
+          if (check.hidden.length > 0) failures.push(`焦点不可见：${check.theme}-${check.size} ${check.surface}：${check.hidden.join(" / ")}`);
+        }
       }
       const capturedMs = Date.parse(String(manifest.capturedAt ?? ""));
       report.shots.fresh = Number.isFinite(capturedMs) && capturedMs >= startedAt.getTime();

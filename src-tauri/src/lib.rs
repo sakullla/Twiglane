@@ -1670,8 +1670,11 @@ async fn task_review(
     baseline: String,
     generation: u64,
     request_id: u64,
+    include_commits: Option<bool>,
 ) -> Result<crate::model::TaskReview, AppError> {
-    crate::git::task::task_review(state.inner(), &path, &baseline, generation, request_id).await
+    crate::git::task::task_review(
+        state.inner(), &path, &baseline, generation, request_id, include_commits.unwrap_or(true),
+    ).await
 }
 
 /// 只读单文件任务差异：必须带上任务快照的完整起点与 HEAD。

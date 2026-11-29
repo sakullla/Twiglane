@@ -27,8 +27,8 @@ use crate::git::command::{
 use crate::git::files::review_path;
 use crate::git::history::{parse_history_records, parse_name_status};
 use crate::git::ops::{
-    canonical_existing, git_failure, repo_key, require_git, status_from_output, validate_input_path,
-    Backend,
+    canonical_existing, fill_untracked_lines, git_failure, repo_key, require_git,
+    status_snapshot_from_output, validate_input_path, Backend,
 };
 use crate::git::parse::parse_status;
 use crate::git::patch::{
@@ -223,6 +223,9 @@ async fn confirm_ancestor(
     baseline_oid: &str,
     head_oid: &str,
 ) -> Result<(), AppError> {
+    if baseline_oid == head_oid {
+        return Ok(());
+    }
     let ancestor = reads
         .step(
             ancestor_command(git, root, baseline_oid, head_oid),
@@ -279,15 +282,14 @@ async fn resolve_range(
         snapshot.generation = reads.generation;
         snapshot
     } else {
-        status_from_output(
+        status_snapshot_from_output(
             reads.backend,
             root,
             &ScheduledOutput {
                 output: status_output,
                 generation: reads.generation,
             },
-        )
-        .await?
+        )?
     };
     let baseline_oid = resolve_commit(reads, root, git, &baseline_ref).await?;
     let head_oid = match snapshot.branch.head_oid.as_deref() {
@@ -348,25 +350,28 @@ async fn net_files(
     }
     let mut tracked: Vec<CommitFileChange> = parse_name_status(&status_output.stdout)
         .map_err(|_| AppError::new("task_parse", "无法解析任务范围内的文件，未修改仓库。"))?;
-    let stats_output = reads
-        .step(
-            task_numstat_command(git, root, &range.scope.diff_base, &[]),
-            false,
-            None,
-        )
-        .await
-        .map_err(limit_error)?;
-    if stats_output.exit_code != 0 {
-        return Err(git_failure(
-            "task_range_failed",
-            &stats_output,
-            "无法读取任务范围内的行数，未修改仓库。",
-        ));
+    drop(status_output);
+    if !tracked.is_empty() {
+        let stats_output = reads
+            .step(
+                task_numstat_command(git, root, &range.scope.diff_base, &[]),
+                false,
+                None,
+            )
+            .await
+            .map_err(limit_error)?;
+        if stats_output.exit_code != 0 {
+            return Err(git_failure(
+                "task_range_failed",
+                &stats_output,
+                "无法读取任务范围内的行数，未修改仓库。",
+            ));
+        }
+        apply_commit_numstat(
+            &mut tracked,
+            &numstat_map(parse_numstat_list(&stats_output.stdout)),
+        );
     }
-    apply_commit_numstat(
-        &mut tracked,
-        &numstat_map(parse_numstat_list(&stats_output.stdout)),
-    );
     let unmerged: HashSet<&str> = range
         .snapshot
         .files
@@ -390,7 +395,7 @@ async fn net_files(
     // 删除后从工作区重建，而不是一个纯新增文件。行数只能统计重建后的内容，界面必须标出。
     let removed_in_range: HashSet<String> = tracked
         .iter()
-        .filter(|file| file.status == "deleted")
+        .filter(|file| file.status == "deleted" && untracked_paths.contains(file.path.as_str()))
         .map(|file| file.path.clone())
         .collect();
 
@@ -494,10 +499,10 @@ async fn range_commits(
     root: &Path,
     git: &Path,
     range: &TaskRange,
-) -> Result<(Vec<HistoryCommit>, u64, bool), AppError> {
+) -> Result<Vec<HistoryCommit>, AppError> {
     let ids = &range.scope.commits;
     if ids.is_empty() {
-        return Ok((Vec::new(), 0, false));
+        return Ok(Vec::new());
     }
     let page_len = ids.len().min(MAX_TASK_COMMITS as usize);
     let output = reads.step(history_details_command(git, root, &ids[..page_len]), false, None)
@@ -506,8 +511,7 @@ async fn range_commits(
         return Err(git_failure("task_range_failed", &output, "无法读取任务提交。"));
     }
     let commits = parse_history_records(&output.stdout)?;
-    let ordered = crate::git::history::order_commits(&ids[..page_len], commits)?;
-    Ok((ordered, ids.len() as u64, page_len < ids.len()))
+    crate::git::history::order_commits(&ids[..page_len], commits)
 }
 
 /// 范围版本：绑定 worktree、起点、HEAD 与当前未提交状态，供后续失效判断。
@@ -563,14 +567,35 @@ pub async fn task_review(
     baseline: &str,
     generation: u64,
     request_id: u64,
+    include_commits: bool,
 ) -> Result<TaskReview, AppError> {
     let root = task_root(path)?;
     let git = require_git(backend).await?.path;
-    let mut reads = TaskReads::new(backend, &root, generation);
-    let range = resolve_range(&mut reads, &root, &git, baseline, None, request_id).await?;
-    let (files, files_truncated) = net_files(&mut reads, &root, &git, &range).await?;
-    let (commits, commit_count, commits_truncated) =
-        range_commits(&mut reads, &root, &git, &range).await?;
+    backend.scheduler.read_session(&repo_key(&root), request_id, generation, |_| async {
+        read_task_review(backend, &root, &git, baseline, generation, include_commits).await
+    }).await
+}
+
+async fn read_task_review(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    baseline: &str,
+    generation: u64,
+    include_commits: bool,
+) -> Result<TaskReview, AppError> {
+    let mut reads = TaskReads::new(backend, root, generation);
+    let mut range = resolve_range(&mut reads, root, git, baseline, None, internal_request_id()).await?;
+    // The task only needs untracked line counts from status. Tracked stats come from its net diff.
+    fill_untracked_lines(root, &mut range.snapshot.files).await;
+    let (files, files_truncated) = net_files(&mut reads, root, git, &range).await?;
+    let commit_count = range.scope.commits.len() as u64;
+    let commits = if include_commits {
+        range_commits(&mut reads, root, git, &range).await?
+    } else {
+        Vec::new()
+    };
+    let commits_truncated = commits.len() as u64 != commit_count;
     let additions = files.iter().map(|file| file.additions.unwrap_or(0)).sum();
     let deletions = files.iter().map(|file| file.deletions.unwrap_or(0)).sum();
     let file_count = files.len() as u32;
@@ -588,7 +613,7 @@ pub async fn task_review(
     };
     Ok(TaskReview {
         generation: reads.generation,
-        worktree: repo_key(&root),
+        worktree: repo_key(root),
         baseline_ref: range.baseline_ref,
         baseline_oid: range.baseline_oid.clone(),
         head_oid: range.head_oid.clone(),
@@ -611,7 +636,7 @@ pub async fn task_review(
         conflicted: range.snapshot.files.iter().any(|file| file.unmerged),
         empty,
         range_version: range_version(
-            &root,
+            root,
             &range.baseline_oid,
             &range.head_oid,
             &range.scope.diff_base,
@@ -1232,13 +1257,13 @@ mod tests {
         git(&repo, &["switch", "main"]);
         git(&repo, &["pull", "--ff-only", ".", "incoming"]);
         let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2).await.unwrap();
+        let review = task_review(&backend, &path, &base, generation, 2, true).await.unwrap();
         assert!(review.empty);
         assert_eq!((review.commit_count, review.files_total), (0, 0));
         let token = task_review_token(&backend, &path, &base, &review.head_oid, "upstream.txt", generation, 3).await.unwrap();
         assert_eq!(token.state, RepositoryReviewState::Unchanged);
         fs::write(repo.join("upstream.txt"), "imported\nmy line\n").unwrap();
-        let changed = task_review(&backend, &path, &base, generation, 4).await.unwrap();
+        let changed = task_review(&backend, &path, &base, generation, 4, true).await.unwrap();
         assert_eq!((changed.files_total, changed.additions, changed.deletions), (1, 1, 0));
         let diff = load_task_diff(&backend, &path, &base, &review.head_oid, "upstream.txt", None, generation, 5, 0, 0, 3, false).await.unwrap();
         assert_eq!((diff.additions, diff.deletions), (1, 0));
@@ -1262,7 +1287,7 @@ mod tests {
         git(&repo, &["commit", "-m", "local"]);
         git(&repo, &["pull", "--rebase", ".", "incoming"]);
         let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2).await.unwrap();
+        let review = task_review(&backend, &path, &base, generation, 2, true).await.unwrap();
         assert_eq!((review.commit_count, review.files_total), (1, 1));
         assert_eq!(review.commits[0].summary, "local");
         assert_eq!(review.files[0].path, "mine.txt");
@@ -1297,7 +1322,7 @@ mod tests {
         git(&repo, &["merge", "--no-ff", "--no-edit", "incoming"]);
 
         let (path, generation) = open_repo(&backend, &repo).await;
-        let review = task_review(&backend, &path, &base, generation, 2).await.unwrap();
+        let review = task_review(&backend, &path, &base, generation, 2, true).await.unwrap();
         assert_eq!(review.baseline_oid, base);
         assert_eq!((review.commit_count, review.files_total, review.additions, review.deletions), (2, 2, 2, 1));
         assert!(review.files.iter().all(|f| f.path != "remote.txt"));
@@ -1350,7 +1375,7 @@ mod tests {
         let before_status = git_bytes(&repo, &["status", "--porcelain=v1", "-z"]);
         let (path, generation) = open_repo(&backend, &repo).await;
 
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
         assert_eq!(task.baseline_oid, baseline);
@@ -1391,12 +1416,16 @@ mod tests {
 
         // 范围版本绑定 worktree、起点、HEAD 与未提交状态的形状：重复读取保持稳定，
         // 多出一条未提交路径就必须变化（内容级失效由单文件 token 负责）。
-        let again = task_review(&backend, &path, &baseline, task.generation, 3)
+        let again = task_review(&backend, &path, &baseline, task.generation, 3, false)
             .await
             .unwrap();
         assert_eq!(again.range_version, task.range_version);
+        assert_eq!(again.commit_count, task.commit_count);
+        assert!(again.commits.is_empty());
+        assert!(again.commits_truncated);
+        assert_eq!(again.files, task.files);
         fs::write(repo.join("another.txt"), "x\n").unwrap();
-        let changed = task_review(&backend, &path, &baseline, again.generation, 4)
+        let changed = task_review(&backend, &path, &baseline, again.generation, 4, true)
             .await
             .unwrap();
         assert_ne!(changed.range_version, task.range_version);
@@ -1426,7 +1455,7 @@ mod tests {
         git(&repo, &["commit", "-m", "change both"]);
         let (path, generation) = open_repo(&backend, &repo).await;
 
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
         assert!(!task.dirty);
@@ -1455,7 +1484,7 @@ mod tests {
         git(&repo, &["commit", "-m", "rename and delete"]);
         let (path, generation) = open_repo(&backend, &repo).await;
 
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
         assert_eq!(task.files_total, 2);
@@ -1480,7 +1509,7 @@ mod tests {
         git(&repo, &["commit", "-m", "base"]);
         let (path, generation) = open_repo(&backend, &repo).await;
 
-        let task = task_review(&backend, &path, "HEAD", generation, 2)
+        let task = task_review(&backend, &path, "HEAD", generation, 2, true)
             .await
             .unwrap();
         assert!(task.empty);
@@ -1511,18 +1540,18 @@ mod tests {
         git(&repo, &["commit", "-m", "main second"]);
         let (path, generation) = open_repo(&backend, &repo).await;
 
-        let missing = task_review(&backend, &path, "no-such-ref", generation, 2)
+        let missing = task_review(&backend, &path, "no-such-ref", generation, 2, true)
             .await
             .unwrap_err();
         assert_eq!(missing.code, "task_baseline_missing");
 
-        let unrelated = task_review(&backend, &path, "side", generation, 3)
+        let unrelated = task_review(&backend, &path, "side", generation, 3, true)
             .await
             .unwrap_err();
         assert_eq!(unrelated.code, "task_baseline_not_ancestor");
         assert!(unrelated.generation.is_some());
 
-        let blank = task_review(&backend, &path, "  ", generation, 4)
+        let blank = task_review(&backend, &path, "  ", generation, 4, true)
             .await
             .unwrap_err();
         assert_eq!(blank.code, "task_baseline_missing");
@@ -1530,13 +1559,13 @@ mod tests {
         // 普通目录不是仓库：读取失败与空任务必须分开。
         let plain = fixture.path().join("plain-dir");
         fs::create_dir_all(&plain).unwrap();
-        let not_repo = task_review(&backend, plain.to_str().unwrap(), "main", generation, 7)
+        let not_repo = task_review(&backend, plain.to_str().unwrap(), "main", generation, 7, true)
             .await
             .unwrap_err();
         assert_eq!(not_repo.code, "not_repository");
 
         let absent = repo.join("removed-worktree");
-        let error = task_review(&backend, absent.to_str().unwrap(), "main", generation, 5)
+        let error = task_review(&backend, absent.to_str().unwrap(), "main", generation, 5, true)
             .await
             .unwrap_err();
         assert_eq!(error.code, "task_worktree_missing");
@@ -1556,6 +1585,7 @@ mod tests {
             "main",
             unborn_generation,
             6,
+            true,
         )
         .await
         .unwrap_err();
@@ -1829,7 +1859,7 @@ mod tests {
         .unwrap();
 
         let (path, generation) = open_repo(&backend, &repo).await;
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
 
@@ -1907,7 +1937,7 @@ mod tests {
 
         let (path, generation) = open_repo(&backend, &repo).await;
         let before = fingerprint();
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
         assert_eq!(task.files_total, 2);
@@ -1998,7 +2028,7 @@ mod tests {
             fs::read_to_string(repo.join("c.txt")).unwrap(),
         );
 
-        let task = task_review(&backend, &path, &baseline, generation, 2)
+        let task = task_review(&backend, &path, &baseline, generation, 2, true)
             .await
             .unwrap();
         assert!(task.conflicted);

@@ -335,10 +335,15 @@ export function blockWindow(
   const count = tops.length - 1;
   let start = 0;
   let end = Math.min(count, fallback);
-  if (viewport > 0) {
+  if (viewport > 0 && count > 0) {
     const low = scrollTop - overscan;
     const high = scrollTop + viewport + overscan;
-    while (start < count - 1 && tops[start + 1] <= low) start += 1;
+    let last = count - 1;
+    while (start < last) {
+      const mid = start + Math.floor((last - start + 1) / 2);
+      if (tops[mid] <= low) start = mid;
+      else last = mid - 1;
+    }
     end = start;
     while (end < count && tops[end] < high) end += 1;
     end = Math.max(end, Math.min(count, start + 1));

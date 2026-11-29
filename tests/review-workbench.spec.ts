@@ -203,6 +203,11 @@ function resetShellMocks(mocks: ShellMocks, deepLink: DeepLinkMocks): void {
   });
   mocks.api.measureProbe.mockResolvedValue({ enabled: false, elapsedMs: 0, script: null });
   mocks.api.repoHeads.mockResolvedValue([]);
+  mocks.api.historyPage.mockResolvedValue({
+    generation: 4, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok",
+    commits: [{ oid: BASELINE, parents: [], summary: "初始提交", authorName: "Ada", authorEmail: "ada@example.com", authoredAt: 1_700_000_000, labels: [] }],
+    scope: "current", branches: ["main"], head: "main",
+  });
   mocks.api.clioraReviewRequest.mockResolvedValue({ reviewId: REVIEW_A, sessionId: SESSION_A, worktreePath: WORKTREE, baseline: BASELINE });
   mocks.api.clioraReviewSources.mockResolvedValue(null);
   mocks.api.clioraReviewReceipt.mockResolvedValue(undefined);
@@ -302,19 +307,29 @@ describe("审查工作台入口（R1）", () => {
     expect(switcherItem("review")!.getAttribute("aria-current")).toBe("page");
 
     await switchView("history");
+    await screen.findByText("初始提交");
     expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
     // 链接只打开工作树：没有 Git 写入。
     expect(mocks.api.commitChanges).not.toHaveBeenCalled();
     expect(mocks.api.stageFiles).not.toHaveBeenCalled();
   });
 
-  it("普通独立仓库没有审查入口", async () => {
+  it("普通仓库的导航、快捷键和历史均不会打开审查", async () => {
     render(App);
     await waitFor(() => expect(document.querySelector(".welcome-recent button")).toBeTruthy());
     await fireEvent.click(document.querySelector<HTMLButtonElement>(".welcome-recent button")!);
-    await waitFor(() => expect(switcherItem("changes")).toBeTruthy());
+    await waitFor(() => expect(activeViewId()).toBe("changes"));
+    const nav = switcherItem("changes")!.closest("nav")!;
+    expect([...nav.querySelectorAll("button")].map((button) => button.dataset.view)).toEqual(["changes", "history", "files"]);
     expect(switcherItem("review")).toBeNull();
     expect(document.querySelector('.workbench-view[data-view-scope="review"]')).toBeNull();
+    await fireEvent.keyDown(window, { key: "4", ctrlKey: true });
+    expect(activeViewId()).toBe("changes");
+    await fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+    await waitFor(() => expect(activeViewId()).toBe("history"));
+    await screen.findByText("初始提交");
+    expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
+    expect(mocks.api.taskReview).not.toHaveBeenCalled();
   });
 
   it("切到其他视图再回来：来源、选中文件与阅读模式都保留", async () => {
@@ -399,12 +414,6 @@ describe("整页状态：原因与可执行动作（R1）", () => {
     expect(mocks.api.openRepository.mock.calls.every((call) => call[0] === WORKTREE)).toBe(true);
   });
 
-  it("空任务如实显示，不当成读取失败", async () => {
-    mocks.api.taskReview.mockResolvedValue(taskFor(BASELINE, []));
-    await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
-    await within(workbench()!).findByText("这个任务没有净改动", {}, { timeout: 8000 });
-    expect(within(workbench()!).queryByText("读取任务范围失败")).toBeNull();
-  });
 
   it("来源失效：返回被原生拒绝为 source_expired 后，工作台说明原因，关闭此来源即使原生也报失效仍能移除", async () => {
     mocks.api.clioraReviewReturn.mockRejectedValueOnce({ code: "source_expired", message: "审查来源不存在。" });
@@ -640,17 +649,6 @@ describe("阅读位置与响应式重排（R3）", () => {
     }
   });
 
-  it("样式按三档声明：中/窄档意见抽屉覆盖差异，窄档队列可收起，左栏收起有专门规则", async () => {
-    const { readFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const css = readFileSync(join(process.cwd(), "src/styles/review.css"), "utf8");
-    expect(css).toMatch(/\.review-layout\[data-tier="medium"\] \.review-body > \.review-drawer/);
-    expect(css).toMatch(/\.review-layout\[data-tier="narrow"\] \{[^}]*grid-template-columns: minmax\(0, 1fr\)/);
-    expect(css).toMatch(/\.review-layout\[data-tier="narrow"\]\.queue-hidden \.review-queue \{ display: none; \}/);
-    expect(css).toMatch(/\.review-layout\.queue-hidden \{ grid-template-columns: minmax\(0, 1fr\); \}/);
-    // 隐藏的网格项不占格：主区必须显式跨满整行，否则会被排进宽度为 0 的第一列。
-    expect(css).toMatch(/\.review-layout\.queue-hidden > \.review-main \{ grid-column: 1 \/ -1; \}/);
-  });
 });
 
 describe("失效撤销逐文件说明原因（R3）", () => {

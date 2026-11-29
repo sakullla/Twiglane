@@ -1803,6 +1803,7 @@ pub struct DiffRequest {
     view: String,
     cursor: Option<String>,
     original: Option<String>,
+    original_known: Option<bool>,
     head: Option<String>,
     context: Option<u32>,
     as_text: Option<bool>,
@@ -1876,6 +1877,9 @@ async fn diff_v2(session: &Session, request: &DiffRequest) -> Result<Value> {
         fields["baseline"] = json!(baseline);
         if let Some(head) = &request.head {
             fields["head"] = json!(head);
+        }
+        if let Some(original_known) = request.original_known {
+            fields["originalKnown"] = json!(original_known);
         }
     }
     if let Some(original) = &request.original {
@@ -3677,6 +3681,7 @@ input.on("line", line => {
             view: "unstaged".into(),
             cursor: cursor.map(str::to_string),
             original: None,
+            original_known: None,
             head: None,
             context: None,
             as_text: None,

@@ -4,7 +4,7 @@
   import { FULL_FILE_CONTEXT, reuseDiffContent, type HunkNavReport } from "../../diff";
   import { normalizeError } from "../../errors";
   import { shortOid } from "../../history";
-  import { branchLabel, parentDirectory } from "../../labels";
+  import { branchLabel, filterRows, groupFiles, parentDirectory } from "../../labels";
   import { LatestReadQueue } from "../../latest-read";
   import {
     anchorKey,
@@ -40,7 +40,6 @@
     filterQueueRows,
     LAST_UNREVIEWED,
     nextUnreviewedAfter,
-    orderedRows,
     QUEUE_FILTER_LABELS,
     reviewLayoutTier,
     reviewQueue,
@@ -112,6 +111,7 @@
   interface Props {
     opened: OpenedRepository;
     active?: boolean;
+    watchDegraded?: boolean;
     /** 外壳选定的起点请求；没有起点时为 null，任务页停在选择状态。 */
     request: TaskRequest | null;
     nextId: () => number;
@@ -215,6 +215,7 @@
   let {
     opened,
     active = true,
+    watchDegraded,
     request,
     nextId,
     fullFile,
@@ -347,13 +348,15 @@
   const taskReads = new LatestReadQueue();
   const diffReads = new LatestReadQueue();
   let moreLoading = false;
-  let detailActive = $derived(active && visible);
+  let detailActive = $derived(active && visible && !block);
 
   onDestroy(() => {
     readSerial += 1;
     diffToken += 1;
     taskReads.close();
     diffReads.close();
+    onFileNav?.(null);
+    onReviewNav?.(null);
   });
 
   function toKind(file: TaskFileChange): ChangeKind {
@@ -396,8 +399,8 @@
   }
 
   /*
-   * 工作台界面状态按来源保存：选中文件、阅读模式、搜索与意见列表开合。切换来源时先保存
-   * 上一个来源，再恢复新来源；同一来源内切视图不卸载组件，状态自然保留。
+   * 工作台界面状态随交互按来源保存：选中文件、阅读模式、搜索与意见列表开合。
+   * 切换来源时恢复对应记录，同一来源内切视图时组件继续保留当前状态。
    */
   let readingMode = $state<ReviewReadingMode>("single");
   let restorePath: string | null = null;
@@ -406,7 +409,6 @@
     const id = workbenchId;
     untrack(() => {
       if (id === boundId) return;
-      if (boundId) persist(boundId);
       const switched = boundId !== null;
       boundId = id;
       // 换来源时不沿用上一个来源的选中项：新来源只恢复它自己的记录，没有记录时从队列第一个文件开始。
@@ -449,8 +451,7 @@
     });
   });
 
-  function persist(id: string | null = boundId): void {
-    if (!id) return;
+  function persist(id: string): void {
     saveWorkbenchState(id, {
       selectedPath: selected?.path ?? null,
       selectedSet: selectedSet.map((item) => item.path),
@@ -494,7 +495,8 @@
   let queueNote = $state<string | null>(null);
   let commentedPaths = $derived(new Set(comments.map((comment) => comment.anchor.path)));
   /** 全部任务行：按路径找行（改名的原路径、编辑入口）不受搜索与筛选影响。 */
-  let allRows = $derived(orderedRows(files));
+  let fileGroups = $derived(groupFiles(files));
+  let allRows = $derived([...fileGroups.conflicted, ...fileGroups.unstaged, ...fileGroups.staged]);
   /*
    * 内容搜索：搜索框切到「内容」后，按任务文件的当前内容查找关键词（只读，不改 Git）。
    * 每个文件单独查（范围精确，不会因整仓结果上限漏掉任务文件），并发有上限；
@@ -505,52 +507,46 @@
   let contentBusy = $state(false);
   let contentNote = $state<string | null>(null);
   let contentSerial = 0;
-  let contentTimer: ReturnType<typeof setTimeout> | null = null;
-  let contentKey = "";
   const CONTENT_CONCURRENCY = 6;
   const CONTENT_LIMIT = 500;
 
   $effect(() => {
-    const needle = contentMode ? query.trim() : "";
-    const current = task;
-    const key = `${needle}\0${scopeKey}\0${opened.generation}`;
-    untrack(() => {
-      if (key === contentKey) return;
-      contentKey = key;
-      if (contentTimer) clearTimeout(contentTimer);
-      contentTimer = null;
+    const needle = detailActive && contentMode ? query.trim() : "";
+    const current = needle ? task : null;
+    const repo = opened.summary.path;
+    const generation = opened.generation;
+    if (!current || current.worktree !== repo || current.generation !== generation) {
+      contentHits = null;
+      contentBusy = false;
+      contentNote = null;
+      return;
+    }
+    const serial = ++contentSerial;
+    contentBusy = true;
+    const timer = setTimeout(() => {
+      const targets = current.files.filter((file) => file.status !== "deleted").map((file) => file.path);
+      void runContentSearch(repo, generation, needle, targets, current.files.length, serial);
+    }, 250);
+    return () => {
+      clearTimeout(timer);
       contentSerial += 1;
-      if (!needle || !current) {
-        contentHits = null;
-        contentBusy = false;
-        contentNote = null;
-        return;
-      }
-      const serial = contentSerial;
-      contentBusy = true;
-      contentTimer = setTimeout(() => void runContentSearch(needle, current, serial), 250);
-    });
+    };
   });
 
-  onDestroy(() => {
-    contentSerial += 1;
-    if (contentTimer) clearTimeout(contentTimer);
-  });
-
-  async function runContentSearch(needle: string, current: TaskReview, serial: number): Promise<void> {
-    const targets = current.files.filter((file) => file.status !== "deleted").map((file) => file.path);
+  async function runContentSearch(
+    repo: string, generation: number, needle: string, targets: string[], total: number, serial: number,
+  ): Promise<void> {
     const hits = new Map<string, number>();
     let failed = 0;
     let truncated = false;
     let cursor = 0;
-    const repo = opened.summary.path;
-    const generation = opened.generation;
     const worker = async () => {
       while (cursor < targets.length && serial === contentSerial) {
         const path = targets[cursor];
         cursor += 1;
         try {
           const result = await api.repositoryContentSearch(repo, needle, { kind: "file", path }, true, CONTENT_LIMIT, generation, nextId());
+          if (serial !== contentSerial) return;
           if (result.matches.length > 0) hits.set(path, result.matches.length);
           if (result.truncated) truncated = true;
         } catch {
@@ -563,7 +559,7 @@
     contentHits = hits;
     contentBusy = false;
     const parts = [`${hits.size} / ${targets.length} 个文件的当前内容包含“${needle}”`];
-    if (current.files.length > targets.length) parts.push(`已删除的 ${current.files.length - targets.length} 个文件不参与`);
+    if (total > targets.length) parts.push(`已删除的 ${total - targets.length} 个文件不参与`);
     if (failed > 0) parts.push(`${failed} 个文件读取失败`);
     if (truncated) parts.push("部分文件命中过多，只计到上限");
     contentNote = parts.join("；") + "。";
@@ -580,9 +576,9 @@
 
   /** 当前可见队列：搜索、筛选段与「隐藏已审阅」之后的有序行。连续阅读与未审阅跳转都作用于它。 */
   let queueRows = $derived.by(() => {
-    const base = orderedRows(files, contentMode ? "" : query);
+    const base = filterRows(allRows, contentMode ? "" : query);
     const scoped = contentFilter ? base.filter((row) => contentFilter!.has(row.path)) : base;
-    return filterQueueRows(scoped, filter, reviewed, commentedPaths);
+    return filter === "all" ? scoped : filterQueueRows(scoped, filter, reviewed, commentedPaths);
   });
   let rows = $derived(hideReviewed ? queueRows.filter((row) => !reviewed.has(row.path)) : queueRows);
   let rowsByPath = $derived(new Map(allRows.map((row) => [row.path, row])));
@@ -631,9 +627,7 @@
   let continuous = $derived(readingMode === "continuous" && !multiActive);
   let selectedKeys = $derived(new Set(selectedSet.map(selectionKey)));
   let selectedRows = $derived(
-    selectedSet.length > 1
-      ? rows.filter((row) => selectedKeys.has(selectionKey(row)))
-      : selected ? rows.filter((row) => sameSelection(row, selected)) : [],
+    multiActive ? rows.filter((row) => selectedKeys.has(selectionKey(row))) : [],
   );
   let baselineLabel = $derived(task ? shortOid(task.baselineOid) : request ? shortOid(request.baseline) : "");
   let headLabel = $derived(task ? shortOid(task.headOid) : "");
@@ -1254,6 +1248,7 @@
   async function readTask(baseline: string | null): Promise<void> {
     const at = ++readSerial;
     diffToken += 1;
+    canReuseTask = false;
     if (!baseline) {
       task = null;
       phase = "no-baseline";
@@ -1295,18 +1290,13 @@
         });
       }
       if (at !== readSerial) return;
+      canReuseTask = true;
       task = result;
       phase = "ready";
       failure = null;
       invalidRange = false;
       // 范围身份交给外壳：任务快照 token 与已审阅记录都绑定这份解析结果。
-      onSnapshot?.({
-        worktree: result.worktree,
-        baselineOid: result.baselineOid,
-        headOid: result.headOid,
-        rangeVersion: result.rangeVersion,
-        generation: result.generation,
-      });
+      reportSnapshot(result);
       // 刷新后按路径保留仍然存在的选择；消失的文件让位给列表第一个。
       const keptFocus = keep(selected);
       const keptSet = selectedSet.flatMap((item) => {
@@ -1338,25 +1328,61 @@
     }
   }
 
-  let readKey = "";
+  function reportSnapshot({ worktree, baselineOid, headOid, rangeVersion, generation }: TaskReview): void {
+    onSnapshot?.({ worktree, baselineOid, headOid, rangeVersion, generation });
+  }
+
+  let readSourceKey = "";
+  let readGeneration = -1;
+  let readSnapshot: OpenedRepository["snapshot"] | null = null;
   let wasActive = false;
+  let canReuseTask = false;
   $effect(() => {
-    const isActive = active;
+    const isBlocked = block !== null;
+    const isActive = active && !isBlocked;
     const baseline = request?.baseline ?? null;
-    // 仓库、起点请求与状态代次一起决定这一轮：外部变化（generation 前进）也重读，
-    // 旧响应不覆盖新选择。对象本身不能当键——插值永远是 "[object Object]"。
-    const key = `${opened.summary.path}|${request?.nonce ?? 0}|${baseline ?? ""}|${opened.generation}`;
-    // 四个视图同时保活：隐藏的任务视图不发起仓库读取，回到任务页时按最新状态重读。
-    if (!isActive) {
-      wasActive = false;
-      readSerial += 1;
-      reading = false;
-      return;
-    }
-    if (key === readKey && wasActive) return;
-    readKey = key;
-    wasActive = true;
-    untrack(() => void readTask(baseline));
+    const key = JSON.stringify([opened.summary.path, workbenchId, request?.nonce, baseline]);
+    const generation = opened.generation;
+    const snapshot = opened.snapshot;
+    const degraded = watchDegraded ?? opened.watchDegraded;
+    untrack(() => {
+      const sourceChanged = key !== readSourceKey;
+      const snapshotChanged = generation !== readGeneration || snapshot !== readSnapshot;
+      readSourceKey = key;
+      readGeneration = generation;
+      readSnapshot = snapshot;
+      if (sourceChanged || isBlocked) {
+        canReuseTask = false;
+        if (task) onSnapshot?.(null);
+        task = null;
+        diff = null;
+        diffError = null;
+        failure = null;
+        invalidRange = false;
+        phase = baseline ? "reading" : "no-baseline";
+        asTextFor = null;
+        fileMenu = null;
+        headMenu = null;
+      }
+      if (!isActive) {
+        if (wasActive) {
+          readSerial += 1;
+          taskReads.cancelPending();
+          reading = false;
+        }
+        wasActive = false;
+        if (snapshotChanged) canReuseTask = false;
+        return;
+      }
+      const stillActive = wasActive && !sourceChanged && !snapshotChanged;
+      // A watched, unchanged snapshot can be reused for an immutable baseline.
+      const reuse = canReuseTask && task?.generation === generation && !sourceChanged && !snapshotChanged &&
+        !degraded && baseline !== null && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(baseline);
+      wasActive = true;
+      if (stillActive) return;
+      if (reuse && task) reportSnapshot(task);
+      else void readTask(baseline);
+    });
   });
 
   $effect(() => {
@@ -1373,6 +1399,7 @@
     const current = task ? { worktree: task.worktree, baselineOid: task.baselineOid, headOid: task.headOid } : null;
     const choice = selected;
     if (!detailActive || !current || !choice || multiActive || continuous) {
+      diffReads.cancelPending();
       diff = null;
       diffError = null;
       diffLoading = false;
@@ -1405,6 +1432,7 @@
       if (RANGE_INVALID.has(normalized.code)) {
         // 范围已经不成立：撤下结果，交回重新读取或重选起点。
         task = null;
+        canReuseTask = false;
         phase = "failed";
         failure = normalized;
         invalidRange = true;
@@ -1465,7 +1493,7 @@
   }
 
   async function loadMoreDiff(): Promise<void> {
-    const current = task;
+    const current = task ? { worktree: task.worktree, baselineOid: task.baselineOid, headOid: task.headOid } : null;
     const choice = selected;
     const loaded = diff;
     if (!detailActive || moreLoading || !current || !choice || !loaded) return;
@@ -1563,6 +1591,7 @@
           variant="task"
           searchId="task-file-search"
           files={files}
+          {fileGroups}
           {selected}
           {selectedSet}
           {query}

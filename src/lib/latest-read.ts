@@ -26,9 +26,13 @@ export class LatestReadQueue {
     });
   }
 
-  close(): void {
-    this.closed = true;
+  cancelPending(): void {
     this.pending?.cancel();
     this.pending = null;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.cancelPending();
   }
 }

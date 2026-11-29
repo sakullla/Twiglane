@@ -554,6 +554,7 @@ describe("任务审阅命令", () => {
       baseline,
       generation: 8,
       requestId: 80,
+      includeCommits: false,
     });
     // 单文件读取必须带完整起点与 HEAD：旧响应无法贴到新范围上。
     expect(invoke).toHaveBeenNthCalledWith(2, "load_task_diff", {
@@ -625,6 +626,7 @@ describe("任务审阅命令", () => {
       baseline: "main~2",
       generation: 9,
       requestId: 91,
+      includeCommits: false,
     });
   });
 });

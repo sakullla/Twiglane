@@ -43,7 +43,7 @@ beforeEach(() => {
 });
 
 describe("review-workbench state", () => {
-  it("没有保存过的来源返回默认状态，且不会因此创建记录", () => {
+  it("未保存来源返回默认状态，读取和空 ID 写入都不创建记录", () => {
     expect(workbenchState(A)).toEqual({
       selectedPath: null,
       selectedSet: [],
@@ -57,9 +57,11 @@ describe("review-workbench state", () => {
     });
     expect(hasWorkbenchState(A)).toBe(false);
     expect(defaultWorkbenchState()).toEqual(workbenchState(A));
+    saveWorkbenchState("", { selectedPath: "a.ts" });
+    expect(hasWorkbenchState("")).toBe(false);
   });
 
-  it("保存后可以完整恢复全部字段", () => {
+  it("完整保存后可恢复全部字段，后续更新只覆盖指定字段", () => {
     saveWorkbenchState(A, {
       selectedPath: "src/lib/api.ts",
       selectedSet: ["src/lib/api.ts", "src/App.svelte"],
@@ -71,27 +73,19 @@ describe("review-workbench state", () => {
       scrollAnchor: { path: "src/lib/api.ts", offset: 480, line: 120 },
       commitsOpen: true,
     });
+    saveWorkbenchState(A, { filter: "commented" });
     expect(workbenchState(A)).toEqual({
       selectedPath: "src/lib/api.ts",
       selectedSet: ["src/lib/api.ts", "src/App.svelte"],
       readingMode: "continuous",
       diffMode: "split",
-      filter: "unreviewed",
+      filter: "commented",
       query: "api",
       drawerOpen: true,
       scrollAnchor: { path: "src/lib/api.ts", offset: 480, line: 120 },
       commitsOpen: true,
     });
     expect(hasWorkbenchState(A)).toBe(true);
-  });
-
-  it("合并保存：只改给出的字段，其余保持", () => {
-    saveWorkbenchState(A, { selectedPath: "a.ts", readingMode: "continuous" });
-    saveWorkbenchState(A, { filter: "commented" });
-    const state = workbenchState(A);
-    expect(state.selectedPath).toBe("a.ts");
-    expect(state.readingMode).toBe("continuous");
-    expect(state.filter).toBe("commented");
   });
 
   it("来源之间互不影响：切换来源各自恢复", () => {
@@ -126,11 +120,6 @@ describe("review-workbench state", () => {
     expect(workbenchState(B).selectedPath).toBe("b.ts");
     forgetWorkbenchState("missing");
     expect(hasWorkbenchState(B)).toBe(true);
-  });
-
-  it("空 reviewId 不保存任何状态", () => {
-    saveWorkbenchState("", { selectedPath: "a.ts" });
-    expect(hasWorkbenchState("")).toBe(false);
   });
 });
 

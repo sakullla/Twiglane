@@ -281,9 +281,12 @@ it("loads a Cliora task range, exact-HEAD diff and review token over its SSH ses
   await expect(api.taskReview(keyA, baseline, generation, 1)).resolves.toMatchObject({
     worktree: keyA, generation, baselineOid: baseline, headOid: head,
   });
-  await api.loadTaskDiff(keyA, baseline, head, "small.txt", generation, 2);
+  expect(port.call).toHaveBeenCalledWith(expect.objectContaining({
+    op: "taskReview", fields: { baseline, includeCommits: false },
+  }));
+  await api.loadTaskDiff(keyA, baseline, head, "small.txt", generation, 2, null);
   expect(port.diff).toHaveBeenCalledWith(expect.objectContaining({
-    sessionId: "session-a", head, view: "task", path: "small.txt",
+    sessionId: "session-a", head, view: "task", path: "small.txt", originalKnown: true,
   }));
   await expect(api.taskReviewToken(keyA, baseline, head, "small.txt", generation, 3))
     .resolves.toMatchObject({ token: "proof", generation });

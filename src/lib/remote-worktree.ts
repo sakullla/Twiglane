@@ -98,6 +98,8 @@ export interface RemoteDiffRequest {
   view: RemoteDiffView;
   cursor?: string;
   original?: string;
+  /** 调用方已从任务队列确认是否有原路径。 */
+  originalKnown?: boolean;
   head?: string;
   context?: number;
   asText?: boolean;

@@ -694,7 +694,7 @@ impl Context {
             identity,
             baseline,
         )?;
-        let review = self.bound_task_review(&session, opened.generation).await?;
+        let review = self.bound_task_review(&session, opened.generation, false).await?;
         check_cancel(cancel)?;
         // 变化事件源与仓库同生命周期：watch 不可用时如实降级，不启动任何轮询。
         let feed = ChangeFeed::start(
@@ -760,7 +760,7 @@ impl Context {
         // A branch switch or rewrite can invalidate the review range while
         // leaving the worktree usable for ordinary repository operations.
         let (review, review_error) =
-            match self.bound_task_review(&session, snapshot.generation).await {
+            match self.bound_task_review(&session, snapshot.generation, false).await {
                 Ok(review) => (review, None),
                 Err(error) => (None, Some(error)),
             };
@@ -809,6 +809,7 @@ impl Context {
         &self,
         session: &Session,
         generation: u64,
+        include_commits: bool,
     ) -> Result<Option<TaskReview>, AppError> {
         let Some(baseline) = session.baseline.as_deref() else {
             return Ok(None);
@@ -819,6 +820,7 @@ impl Context {
             baseline,
             generation,
             internal_request_id(),
+            include_commits,
         )
         .await?;
         // The shared local reader also accepts refs and peels tags. A remote
@@ -838,8 +840,9 @@ impl Context {
         check_bound_baseline(&session, fields)?;
         check_cancel(cancel)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
+        let include_commits = field(fields, "includeCommits").and_then(Value::as_bool).unwrap_or(true);
         let review = self
-            .bound_task_review(&session, generation)
+            .bound_task_review(&session, generation, include_commits)
             .await?
             .ok_or_else(invalid_baseline)?;
         check_cancel(cancel)?;
@@ -913,8 +916,8 @@ impl Context {
         } else {
             None
         };
-        if task_range.is_some() && original.is_none() {
-            if let Some(review) = self.bound_task_review(&session, generation).await? {
+        if task_range.is_some() && original.is_none() && !bool_field(fields, "originalKnown") {
+            if let Some(review) = self.bound_task_review(&session, generation, false).await? {
                 original = review
                     .files
                     .into_iter()

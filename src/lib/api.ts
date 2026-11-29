@@ -265,7 +265,7 @@ function newRemoteDiffCache() {
   };
 }
 
-type RemoteDiffOptions = Pick<RemoteDiffRequest, "head" | "original" | "context" | "asText">;
+type RemoteDiffOptions = Pick<RemoteDiffRequest, "head" | "original" | "originalKnown" | "context" | "asText">;
 
 interface RemoteRepositorySession {
   key: string;
@@ -548,7 +548,7 @@ async function loadRemoteDiffPage(
   // 每次会话或代次变化都会换缓存。行窗口只影响本地切页，不参与协议请求。
   const cache = session.diffs;
   const generation = session.generation;
-  const key = JSON.stringify([view, path, options.head, options.original, options.context, options.asText]);
+  const key = JSON.stringify([view, path, options.head, options.original, options.originalKnown, options.context, options.asText]);
   let entry = cache.entries.get(key);
   if (!entry) {
     let pending = cache.pending.get(key);
@@ -1438,11 +1438,11 @@ const apiBase = {
     }),
   /**
    * 只读任务范围：显式起点经完整 OID 与 ancestry 校验后，返回起点..HEAD、索引、工作区
-   * 与未跟踪文件合并后的最终净结果，同时给出范围内提交、HEAD、统计与范围版本。
+   * 与未跟踪文件合并后的最终净结果，以及提交数、HEAD、统计与范围版本。提交详情从历史读取。
    * 起点缺失、非祖先、worktree 缺失与读取失败各自是不同的错误，不返回空任务。
    */
   taskReview: (path: string, baseline: string, generation: number, requestId: number) =>
-    invoke<TaskReview>("task_review", { path, baseline, generation, requestId }),
+    invoke<TaskReview>("task_review", { path, baseline, generation, requestId, includeCommits: false }),
   /**
    * 单文件任务净差异：baseline 与 head 必须是任务快照返回的完整 OID，
    * 因此旧响应不会被贴到新仓库、新起点或新 HEAD 上。
@@ -2923,7 +2923,7 @@ const remoteOverrides: Record<string, unknown> = {
   async taskReview(path: string, baseline: string, generation: number, requestId: number): Promise<TaskReview> {
     if (!isRemoteRepositoryKey(path)) return apiBase.taskReview(path, baseline, generation, requestId);
     const session = remoteBridgeSession(path, generation);
-    const result = await remoteBridgeRead(session, "taskReview", { baseline });
+    const result = await remoteBridgeRead(session, "taskReview", { baseline, includeCommits: false });
     const review = bridgeField<TaskReview>(result, "review");
     if (typeof review !== "object" || typeof review.baselineOid !== "string" ||
         typeof review.headOid !== "string" || typeof review.rangeVersion !== "string" ||
@@ -2943,19 +2943,20 @@ const remoteOverrides: Record<string, unknown> = {
     relative: string,
     generation: number,
     requestId: number,
-    original: string | null = null,
+    original?: string | null,
     offset = 0,
     limit = 0,
     context?: number,
     asText?: boolean,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.loadTaskDiff(path, baseline, head, relative, generation, requestId, original, offset, limit, context, asText);
+      return apiBase.loadTaskDiff(path, baseline, head, relative, generation, requestId, original ?? null, offset, limit, context, asText);
     }
     const session = remoteBridgeSession(path, generation);
     if (baseline !== session.baseline) throw remoteError("invalid_baseline", "这次审查的任务起点已变化。");
     return loadRemoteDiffPage(session, relative, "task", {
-      head, original: original || undefined, context, asText,
+      head, original: original || undefined, originalKnown: original === undefined || original === "" ? undefined : true,
+      context, asText,
     }, offset, limit);
   },
 

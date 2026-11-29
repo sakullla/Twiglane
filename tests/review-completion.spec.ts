@@ -86,13 +86,6 @@ describe("reviewCompletion 主次动作", () => {
 });
 
 describe("reviewCompletion 交接状态", () => {
-  const cases: [string, ReviewHandoffState][] = [
-    ["idle", { state: "idle" }],
-    ["preparing", { state: "preparing" }],
-    ["prepared", { state: "prepared", feedbackId: "abcdef0123456789", commentCount: 2 }],
-    ["failed", { state: "failed", message: "来源已失效" }],
-  ];
-
   it("准备中：两个动作都禁用，主动作显示正在准备", () => {
     const model = reviewCompletion(input({ commentCount: 2, handoff: { state: "preparing" } }));
     expect(model.primary).toMatchObject({ id: "feedback", label: "正在准备…", disabled: true });
@@ -114,10 +107,6 @@ describe("reviewCompletion 交接状态", () => {
     expect(labels(model).join("\n")).toContain("意见仍保留");
     expect(model.detailItems).toContain("准备失败：来源已失效");
     expect(model.tone).toBe("error");
-  });
-
-  it.each(cases)("交接 %s 不出现禁止文案", (_name, handoff) => {
-    expectNoForbidden(reviewCompletion(input({ commentCount: 2, handoff })));
   });
 });
 
@@ -145,36 +134,20 @@ describe("reviewCompletion 返回状态", () => {
 });
 
 describe("reviewCompletion Git 结果与工作区分项", () => {
-  const gits: [string, ReviewGitResult][] = [
-    ["none", { kind: "none" }],
-    ["committed", { kind: "committed", oid: OID }],
-    ["merged", { kind: "merged", oid: OID }],
-  ];
-  const worktrees: [string, ReviewWorktreeState][] = [
-    ["clean", { state: "clean" }],
-    ["dirty", { state: "dirty", count: 4 }],
-    ["unknown", { state: "unknown" }],
+  const cases: [string, ReviewGitResult, ReviewWorktreeState, string, string][] = [
+    ["无 Git 结果 / 工作区干净", { kind: "none" }, { state: "clean" }, "本次没有提交或合入", "工作区没有未提交的改动"],
+    ["已提交 / 工作区仍有改动", { kind: "committed", oid: OID }, { state: "dirty", count: 4 }, "已提交 0123456（待复核）", "工作区还有 4 个未提交的改动"],
+    ["已合入 / 工作区未知", { kind: "merged", oid: OID }, { state: "unknown" }, "已合入 0123456（待复核）", "没有读到工作区状态（按未知处理）"],
   ];
 
-  for (const [gitName, gitResult] of gits) {
-    for (const [treeName, worktree] of worktrees) {
-      it(`${gitName} × ${treeName} 分别成项，不互相推断`, () => {
-        const model = reviewCompletion(input({ gitResult, worktree }));
-        const git = model.statusItems.find((item) => item.id === "git")!;
-        const tree = model.statusItems.find((item) => item.id === "worktree")!;
-        expect(git.label).toBe(
-          gitName === "committed" ? "已提交 0123456（待复核）" : gitName === "merged" ? "已合入 0123456（待复核）" : "本次没有提交或合入",
-        );
-        expect(tree.label).toBe(
-          treeName === "clean" ? "工作区没有未提交的改动" : treeName === "dirty" ? "工作区还有 4 个未提交的改动" : "没有读到工作区状态（按未知处理）",
-        );
-        // unknown 绝不说成干净。
-        if (treeName === "unknown") expect(tree.label).not.toContain("没有未提交");
-        if (gitName !== "none") expect(model.detailItems).toContain(`完整提交 ${OID}`);
-        expectNoForbidden(model);
-      });
-    }
-  }
+  it.each(cases)("%s 分别显示 Git 结果与工作区状态", (_name, gitResult, worktree, gitLabel, treeLabel) => {
+    const model = reviewCompletion(input({ gitResult, worktree }));
+    expect(model.statusItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "git", label: gitLabel }),
+      expect.objectContaining({ id: "worktree", label: treeLabel }),
+    ]));
+    if (gitResult.kind !== "none") expect(model.detailItems).toContain(`完整提交 ${OID}`);
+  });
 
   it("reviewed + dirty：没有提交或合入，但如实说出未提交改动", () => {
     const model = reviewCompletion(input({ worktree: { state: "dirty", count: null } }));

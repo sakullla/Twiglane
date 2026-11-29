@@ -2816,6 +2816,7 @@
       // 文件与审查视图不画改动差异：在途响应作废，回到改动视图时再按当前选择重读。
       diffToken += 1;
       diffLoading = false;
+      if (view === "review") diff = null;
       return;
     }
     void loadSelectedDiff();
@@ -2850,6 +2851,7 @@
   /** 当前来源被关闭：撤下任务范围请求；不自动选择其他来源。 */
   function clearTaskReview() {
     taskRequest = null;
+    adoptTaskScope(null);
     taskNav = null;
     taskHunk = null;
   }
@@ -6386,6 +6388,7 @@
                 {paneHead}
                 {opened}
                 active={workspaceView === "review"}
+                watchDegraded={degraded}
                 request={taskRequest}
                 {nextId}
                 fullFile={diffFullFile}

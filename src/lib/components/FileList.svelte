@@ -40,6 +40,8 @@
 
   interface Props {
     files: FileChange[];
+    /** 调用方已按状态分组时复用同一批文件行。 */
+    fileGroups?: ReturnType<typeof groupFiles>;
     /** 焦点文件：单选时就是选中文件，多选时是当前定位到的那一个。 */
     selected: FileSelection | null;
     /** 多选集合；不足两项表示单选。 */
@@ -149,6 +151,7 @@
 
   let {
     files,
+    fileGroups,
     selected,
     selectedSet = [],
     query,
@@ -206,7 +209,7 @@
     if (reviewReviewed > 0 || hideReviewed) reviewToolsOpen = true;
   });
   let reviewToolsShown = $derived(reviewToolsOpen);
-  let groups = $derived(groupFiles(files));
+  let groups = $derived(fileGroups ?? groupFiles(files));
   let conflictedRows = $derived(filterRows(groups.conflicted, nameQuery));
   let unstagedRows = $derived(filterRows(groups.unstaged, nameQuery));
   let stagedRows = $derived(filterRows(groups.staged, nameQuery));

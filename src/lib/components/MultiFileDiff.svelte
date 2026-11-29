@@ -219,13 +219,13 @@
 
   /** 需要读取的块：视口内的优先，其次是视口上方的余量。 */
   function wanted(): FileRow[] {
-    const first = tops.findIndex((top, index) => index < rows.length && top + heightList[index] > scrollTop);
-    const start = Math.min(Math.max(first, span.start), span.end);
+    let start = span.start;
+    while (start < span.end && tops[start] + heightList[start] <= scrollTop) start += 1;
     return [...rows.slice(start, span.end), ...rows.slice(span.start, start).reverse()].filter((row) => !collapsed.has(selectionKey(row)));
   }
 
   function pump() {
-    if (destroyed || !active) return;
+    if (destroyed || !active || running >= MAX_CONCURRENT) return;
     for (const row of wanted()) {
       if (running >= MAX_CONCURRENT) return;
       const key = selectionKey(row);

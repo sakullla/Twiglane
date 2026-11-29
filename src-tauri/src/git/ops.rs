@@ -589,6 +589,16 @@ pub(crate) async fn status_from_output(
     root: &Path,
     scheduled: &ScheduledOutput,
 ) -> Result<StatusSnapshot, AppError> {
+    let mut snapshot = status_snapshot_from_output(backend, root, scheduled)?;
+    decorate_status(backend, root, &mut snapshot).await;
+    Ok(snapshot)
+}
+
+pub(crate) fn status_snapshot_from_output(
+    backend: &Backend,
+    root: &Path,
+    scheduled: &ScheduledOutput,
+) -> Result<StatusSnapshot, AppError> {
     if scheduled.output.exit_code != 0 {
         return Err(git_failure(
             "status_failed",
@@ -604,7 +614,6 @@ pub(crate) async fn status_from_output(
     let stale = checked_at.is_some_and(|at| remote_check_is_stale(at, crate::state::now_ms()));
     snapshot.branch.remote_check_stale = stale;
     snapshot.branch.live_remote_checked = checked_at.is_some() && !stale;
-    decorate_status(backend, root, &mut snapshot).await;
     Ok(snapshot)
 }
 
@@ -734,7 +743,7 @@ async fn read_numstat_guard(
 const UNTRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const UNTRACKED_STATUS_BYTES: u64 = 16 * 1024 * 1024;
 
-async fn fill_untracked_lines(root: &Path, files: &mut [FileChange]) {
+pub(crate) async fn fill_untracked_lines(root: &Path, files: &mut [FileChange]) {
     let stats = untracked_line_stats(root, files).await;
     apply_untracked_lines(files, stats);
 }

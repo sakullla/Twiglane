@@ -1553,6 +1553,13 @@ fn a_bound_task_keeps_history_and_files_available_and_pages_the_net_diff() {
     assert_eq!(review["review"]["headOid"], json!(head));
     assert_eq!(review["review"]["commitCount"], json!(1));
     assert_eq!(review["review"]["untrackedFiles"], json!(1));
+    assert_eq!(review["review"]["commits"].as_array().unwrap().len(), 1);
+    let summary = agent.ok("task-summary", "taskReview", json!({
+        "repo": repo, "includeCommits": false,
+    }));
+    assert_eq!(summary["review"]["commitCount"], json!(1));
+    assert_eq!(summary["review"]["commits"], json!([]));
+    assert_eq!(summary["review"]["files"], review["review"]["files"]);
     let first_token = agent.ok("task-token", "taskReviewToken", json!({
         "repo": repo, "baseline": baseline, "head": head, "path": "note.txt",
     }))["token"]["token"].clone();
@@ -1568,7 +1575,7 @@ fn a_bound_task_keeps_history_and_files_available_and_pages_the_net_diff() {
     let mut offset = 0;
     let mut first_cursor = Value::Null;
     loop {
-        let mut request = json!({ "repo": repo, "view": "task", "path": "note.txt", "offset": offset, "limit": 2 });
+        let mut request = json!({ "repo": repo, "view": "task", "path": "note.txt", "originalKnown": true, "offset": offset, "limit": 2 });
         if !cursor.is_null() {
             request["cursor"] = cursor;
         }

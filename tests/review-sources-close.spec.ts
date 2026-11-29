@@ -8,7 +8,7 @@ import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { commentDraftCount, resetReviewComments } from "../src/lib/review-comments.svelte";
-import { resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
+import { hasWorkbenchState, resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
 
 const mocks = vi.hoisted(() => {
   const created = new Map<string, ReturnType<typeof vi.fn>>();
@@ -342,11 +342,13 @@ describe("来源菜单的人类可读信息（R7）", () => {
 describe("关闭保护（R7）", () => {
   it("没有意见与草稿时关闭是轻量的：不弹确认，仓库与视图仍可用", async () => {
     await coldStart();
+    await waitFor(() => expect(hasWorkbenchState(REVIEW_A)).toBe(true));
     const menu = await openSourceMenu();
     await fireEvent.click(closeButtonOf(menu, REVIEW_A));
     expect(screen.queryByRole("dialog", { name: "关闭审查来源" })).toBeNull();
     await waitFor(() => expect(mocks.api.clioraReviewForget).toHaveBeenCalledWith(REVIEW_A, SESSION_A));
     await waitFor(() => expect(clioraReview.sources).toHaveLength(0));
+    expect(hasWorkbenchState(REVIEW_A)).toBe(false);
     expect(mocks.api.openRepository).toHaveBeenCalledTimes(1);
     expect(mocks.api.commitChanges).not.toHaveBeenCalled();
   });

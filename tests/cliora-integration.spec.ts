@@ -244,18 +244,20 @@ function resetMocks() {
   mocks.api.clioraReviewSources.mockResolvedValue(null);
   mocks.api.clioraReviewReceipt.mockResolvedValue(undefined);
   mocks.api.clioraReviewReturn.mockResolvedValue(undefined);
-  // 审阅进度只影响本地标记，不参与协议结果。
-  mocks.api.repositoryReviewToken.mockResolvedValue({
+  // 审阅进度只影响本地标记，不参与协议结果；标记只在审查视图的任务范围里确认快照。
+  mocks.api.taskReviewToken.mockResolvedValue({
     generation: 4,
     path: "src/a.ts",
+    baselineOid: BASELINE,
     state: "current",
     token: "token-src-a",
-    staged: "none",
-    unstaged: "modified",
+    status: "modified",
     untracked: false,
     unmerged: false,
+    baselineVersion: "tree:abc",
     contentVersion: "worktree:abc",
-    message: "已确认这个文件当前的整份内容与改动。",
+    truncated: false,
+    message: "已确认这条路径的当前快照。",
   });
 }
 
@@ -577,18 +579,18 @@ describe("cliora v2 审查链接", () => {
   it("全部文件标记已审阅后仍返回 reviewed，不出现批准", async () => {
     deepLink.getCurrent.mockResolvedValue([URL_A]);
     mocks.api.openRepository.mockResolvedValue(openedAt(WORKTREE));
+    mocks.api.taskReview.mockResolvedValue(taskFor(BASELINE));
+    mocks.api.loadTaskDiff.mockImplementation(async (_worktree: string, _base: string, _head: string, path: string) => diffFor(path));
     await mountShell();
     await waitFor(() => expect(completionAction("return")).toBeTruthy());
 
-    // 链接带起点：外壳进入审查工作台读取「任务净差异」（只读）。这里改到改动视图里做审阅标记。
+    // 链接带起点：外壳进入审查工作台读取「任务净差异」（只读），在任务队列里做审阅标记。
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, BASELINE, expect.any(Number), expect.any(Number)));
-    const nav = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
-    await fireEvent.click(within(nav).getByRole("button", { name: /^改动/ }));
     await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"] .file-list')).toBeTruthy());
     const list = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .file-list');
     expect(list).toBeTruthy();
     await fireEvent.click(await within(list!).findByRole("button", { name: "标记 src/a.ts 已审阅" }));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 1 个改动文件")).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 1 个任务文件")).toBeTruthy());
 
     await clickReturn();
     await waitFor(() => expect(mocks.api.clioraReviewReturn).toHaveBeenCalledWith(...returned(REVIEW_A, SESSION_A, "reviewed", null)));

@@ -3,13 +3,12 @@
  * 审阅进度（R2）：会话内按 canonical worktree 与范围隔离的 path -> token 记录。
  *
  * 这里盯纯状态语义：部分暂存的路径只算一个文件、标记与撤销、只重验已标记路径、
- * 其他文件不受影响、其他 worktree 与范围互不覆盖、跨 worktree 摘要只含真实已审阅数。
- * 界面入口在 app-shell、changes 与 task-review 的用例里验证。
+ * 其他文件不受影响、其他 worktree 与范围互不覆盖；改动范围（旧版 `changes` 记录）已不存在，
+ * 读取远程旧状态时被忽略。界面入口在 app-shell 与 task-review 的用例里验证。
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as progress from "../src/lib/review-progress.svelte";
 import {
-  CHANGES_SCOPE,
   applyReviewReverificationIn,
   beginReviewProgress,
   hydrateStoredReviewProgress,
@@ -20,12 +19,10 @@ import {
   resetReviewProgress,
   reviewPaths,
   reviewProgress,
-  reviewSessionSummary,
   reviewSummaryIn,
   reviewTokens,
   taskReviewScope,
   unmarkReviewedIn,
-  worktreeReviewSummary,
   type ReviewTarget,
 } from "../src/lib/review-progress.svelte";
 import type { FileChange } from "../src/lib/types";
@@ -43,11 +40,12 @@ const partial: FileChange[] = [
 
 const BASE_A = "a".repeat(40);
 const BASE_B = "b".repeat(40);
-const changes = (worktree: string): ReviewTarget => ({ worktree, scope: CHANGES_SCOPE });
 const task = (worktree: string, baseline: string): ReviewTarget => ({
   worktree,
   scope: taskReviewScope(baseline),
 });
+/** 大多数用例只需要一个任务范围：固定起点 A。 */
+const changes = (worktree: string): ReviewTarget => task(worktree, BASE_A);
 
 beforeEach(() => {
   resetReviewProgress();
@@ -130,55 +128,27 @@ describe("worktree 与范围隔离", () => {
     expect(isReviewedIn(changes("C:/work/other"), "src/app.ts")).toBe(false);
   });
 
-  it("同一 worktree 的改动与任务范围各自独立，不同起点也不共享标记", () => {
+  it("同一 worktree 的不同起点各自独立，不共享标记", () => {
     beginReviewProgress("C:/work/demo");
-    markReviewedIn(changes("C:/work/demo"), "src/app.ts", "changes-token");
     markReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts", "task-a-token");
 
-    expect(isReviewedIn(changes("C:/work/demo"), "src/app.ts")).toBe(true);
     expect(isReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts")).toBe(true);
     expect(isReviewedIn(task("C:/work/demo", BASE_B), "src/app.ts")).toBe(false);
 
-    unmarkReviewedIn(changes("C:/work/demo"), "src/app.ts");
-    expect(isReviewedIn(changes("C:/work/demo"), "src/app.ts")).toBe(false);
-    // 撤销改动范围的标记不会动任务范围的记录。
+    markReviewedIn(task("C:/work/demo", BASE_B), "src/app.ts", "task-b-token");
+    unmarkReviewedIn(task("C:/work/demo", BASE_B), "src/app.ts");
+    // 撤销一个起点的标记不会动另一个起点的记录。
     expect(isReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts")).toBe(true);
   });
 
   it("同一路径的变化只撤销受影响范围，其他范围与 worktree 保持", () => {
     beginReviewProgress("C:/work/demo");
-    markReviewedIn(changes("C:/work/demo"), "src/app.ts", "changes-token");
-    markReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts", "task-token");
-    applyReviewReverificationIn(changes("C:/work/demo"), [{ path: "src/app.ts", token: "changes-token-2" }]);
+    markReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts", "token-a");
+    markReviewedIn(task("C:/work/demo", BASE_B), "src/app.ts", "token-b");
+    applyReviewReverificationIn(task("C:/work/demo", BASE_A), [{ path: "src/app.ts", token: "token-a-2" }]);
 
-    expect(isReviewedIn(changes("C:/work/demo"), "src/app.ts")).toBe(false);
-    expect(isReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts")).toBe(true);
-  });
-});
-
-describe("跨 worktree 摘要", () => {
-  it("只报告真实的已审阅条数，按范围分开，不含未记录项", () => {
-    beginReviewProgress("C:/work/demo");
-    markReviewedIn(changes("C:/work/demo"), "src/app.ts", "token-a");
-    markReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts", "task-token");
-    markReviewedIn(task("C:/work/demo", BASE_A), "README.md", "task-token-2");
-    beginReviewProgress("C:/work/other");
-
-    const summary = reviewSessionSummary();
-    expect(summary.map((item) => item.path).sort()).toEqual(["C:/work/demo"]);
-    const demo = summary[0];
-    expect(demo.reviewedTotal).toBe(3);
-    expect(demo.scopes).toEqual([
-      { scope: CHANGES_SCOPE, reviewed: 1 },
-      { scope: taskReviewScope(BASE_A), reviewed: 2 },
-    ]);
-    expect(worktreeReviewSummary("C:/work/other")).toEqual({
-      path: "C:/work/other",
-      scopes: [],
-      reviewedTotal: 0,
-      updatedAtMs: 0,
-    });
-    expect(worktreeReviewSummary("C:/work/missing")).toBeNull();
+    expect(isReviewedIn(task("C:/work/demo", BASE_A), "src/app.ts")).toBe(false);
+    expect(isReviewedIn(task("C:/work/demo", BASE_B), "src/app.ts")).toBe(true);
   });
 });
 
@@ -186,7 +156,6 @@ describe("R8-R10 边界", () => {
   it("审阅进度模块只提供标记、复验及持久化接线", () => {
     const exported = Object.keys(progress).sort();
     expect(exported).toEqual([
-      "CHANGES_SCOPE",
       "applyReviewReverificationIn",
       "beginReviewProgress",
       "hydrateStoredReviewProgress",
@@ -197,14 +166,12 @@ describe("R8-R10 边界", () => {
       "resetReviewProgress",
       "reviewPaths",
       "reviewProgress",
-      "reviewSessionSummary",
       "reviewSummaryIn",
       "reviewTokenOf",
       "reviewTokens",
       "reviewedPathsIn",
       "taskReviewScope",
       "unmarkReviewedIn",
-      "worktreeReviewSummary",
     ]);
   });
 
@@ -215,18 +182,49 @@ describe("R8-R10 边界", () => {
   it("恢复 SSH 进度时不重复保存，复验后只保存对应工作树的新快照", () => {
     const remote = "ssh://host-a/srv/repo";
     const other = "ssh://host-b/srv/repo";
+    const scope = taskReviewScope(BASE_A);
     const listener = vi.fn();
     const unsubscribe = onStoredReviewProgressChanged(listener);
     try {
-      hydrateStoredReviewProgress(remote, { changes: { "src/app.ts": "old" } });
-      hydrateStoredReviewProgress(other, { changes: { "src/app.ts": "other" } });
-      expect(isReviewedIn(changes(remote), "src/app.ts")).toBe(true);
+      hydrateStoredReviewProgress(remote, { [scope]: { "src/app.ts": "old" } });
+      hydrateStoredReviewProgress(other, { [scope]: { "src/app.ts": "other" } });
+      expect(isReviewedIn(task(remote, BASE_A), "src/app.ts")).toBe(true);
       expect(listener).not.toHaveBeenCalled();
 
-      applyReviewReverificationIn(changes(remote), [{ path: "src/app.ts", token: "new" }]);
-      expect(listener).toHaveBeenCalledExactlyOnceWith(remote, { changes: {} });
-      expect(isReviewedIn(changes(remote), "src/app.ts")).toBe(false);
-      expect(isReviewedIn(changes(other), "src/app.ts")).toBe(true);
+      applyReviewReverificationIn(task(remote, BASE_A), [{ path: "src/app.ts", token: "new" }]);
+      expect(listener).toHaveBeenCalledExactlyOnceWith(remote, { [scope]: {} });
+      expect(isReviewedIn(task(remote, BASE_A), "src/app.ts")).toBe(false);
+      expect(isReviewedIn(task(other, BASE_A), "src/app.ts")).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("远程旧状态里的 changes 记录可以加载：读取时忽略，之后的保存也不再写回", () => {
+    const remote = "ssh://host-a/srv/legacy";
+    const scope = taskReviewScope(BASE_A);
+    const listener = vi.fn();
+    const unsubscribe = onStoredReviewProgressChanged(listener);
+    try {
+      expect(() =>
+        hydrateStoredReviewProgress(remote, {
+          changes: { "src/app.ts": "legacy-token", "README.md": "legacy-2" },
+          [scope]: { "src/app.ts": "task-token" },
+          // 形状异常的旧记录同样不让读取失败。
+          broken: null as unknown as Record<string, string>,
+          "task:": { "x.ts": "empty-baseline" },
+        }),
+      ).not.toThrow();
+      expect(isReviewedIn({ worktree: remote, scope: "changes" }, "src/app.ts")).toBe(false);
+      expect(Object.keys(reviewTokens({ worktree: remote, scope: "changes" }))).toEqual([]);
+      expect(isReviewedIn(task(remote, BASE_A), "src/app.ts")).toBe(true);
+      expect(Object.keys(reviewProgress.worktrees[remote]?.scopes ?? {})).toEqual([scope]);
+      expect(listener).not.toHaveBeenCalled();
+
+      markReviewedIn(task(remote, BASE_A), "README.md", "task-token-2");
+      expect(listener).toHaveBeenCalledExactlyOnceWith(remote, {
+        [scope]: { "src/app.ts": "task-token", "README.md": "task-token-2" },
+      });
     } finally {
       unsubscribe();
     }

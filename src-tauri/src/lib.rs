@@ -196,7 +196,6 @@ pub fn run() {
             repository_delete_entries,
             repository_path_search,
             repository_content_search,
-            repository_review_token,
             task_review,
             load_task_diff,
             task_review_token,
@@ -1668,24 +1667,6 @@ async fn repository_content_search(
         scope,
         include_ignored,
         limit,
-        generation,
-        request_id,
-    )
-    .await
-}
-
-#[tauri::command(rename_all = "camelCase")]
-async fn repository_review_token(
-    state: State<'_, Arc<Backend>>,
-    path: String,
-    relative: String,
-    generation: u64,
-    request_id: u64,
-) -> Result<crate::model::RepositoryReviewToken, AppError> {
-    crate::git::files::repository_review_token(
-        state.inner(),
-        &path,
-        &relative,
         generation,
         request_id,
     )
@@ -3425,7 +3406,6 @@ two
             "file_history",
             "repository_path_search",
             "repository_content_search",
-            "repository_review_token",
             "task_review",
             "load_task_diff",
             "task_review_token",

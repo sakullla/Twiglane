@@ -85,7 +85,6 @@ import type {
   RepositoryEditSnapshot,
   RepositoryFileContent,
   RepositoryPathSearch,
-  RepositoryReviewToken,
   RepositorySearchScope,
   RepoHead,
   WorktreeOverview,
@@ -1417,22 +1416,6 @@ const apiBase = {
       directory,
       includeIgnored,
       limit,
-      generation,
-      requestId,
-    }),
-  /**
-   * 单个改动路径的整文件审阅快照：只查这一条路径的状态、索引与内容版本，不做全仓 diff。
-   * token 只在内容或状态变化时改变；state 不是 current 时前端保持未审阅。
-   */
-  repositoryReviewToken: (
-    path: string,
-    relative: string,
-    generation: number,
-    requestId: number,
-  ) =>
-    invoke<RepositoryReviewToken>("repository_review_token", {
-      path,
-      relative,
       generation,
       requestId,
     }),
@@ -3029,23 +3012,6 @@ const remoteOverrides: Record<string, unknown> = {
   async closeRepository(): Promise<void> {
     await closeAllRemoteSessions();
     return apiBase.closeRepository();
-  },
-
-  async repositoryReviewToken(
-    path: string,
-    relative: string,
-    generation: number,
-    requestId: number,
-  ): Promise<RepositoryReviewToken> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.repositoryReviewToken(path, relative, generation, requestId);
-    const session = remoteBridgeSession(path, generation);
-    const token = bridgeField<RepositoryReviewToken>(
-      await remoteBridgeRead(session, "reviewToken", { relative }), "token",
-    );
-    if (token.path !== relative || (token.state === "current" && !/^[a-f0-9]{64}$/.test(token.token ?? ""))) {
-      throw remoteError("remote_protocol", "远端返回的审阅令牌与所选文件不一致。");
-    }
-    return { ...token, generation: session.generation };
   },
 
   async saveDraft(path: string, message: string): Promise<void> {

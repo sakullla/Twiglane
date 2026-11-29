@@ -897,19 +897,12 @@ describe("远端仓库在主窗口：审查基线、草稿与新建/克隆的边
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("uses the remote file review token across unrelated status changes", async () => {
-    const repo = await openHost();
-    const token = { path: "small.txt", state: "current", token: "f".repeat(64), generation: 112 };
-    port.call.mockResolvedValue({ repo: "repo-a", token });
-    expect(await api.repositoryReviewToken(keyA, "small.txt", repo.generation, 2))
-      .toMatchObject({ ...token, generation: repo.generation });
-    port.status.mockResolvedValueOnce(snapshot({ generation: "g2" }));
-    const refreshed = await api.refreshStatus(keyA, repo.generation, 3);
-    expect(await api.repositoryReviewToken(keyA, "small.txt", refreshed.generation, 4))
-      .toMatchObject({ ...token, generation: refreshed.generation });
-    expect(port.call.mock.calls.map(([request]) => request.fields)).toEqual([
-      { relative: "small.txt" }, { relative: "small.txt" },
-    ]);
+  it("no longer exposes the changes-view review token; remote task tokens stay on the task bridge", async () => {
+    await openHost();
+    // 改动视图没有审阅标记：前端不再有 repositoryReviewToken，也不会向远端发 reviewToken。
+    expect("repositoryReviewToken" in api).toBe(false);
+    expect(typeof api.taskReviewToken).toBe("function");
+    expect(port.call.mock.calls.some(([request]) => request.op === "reviewToken")).toBe(false);
   });
 
   it("keeps the SSH clone action bound to the requested host when installation is confirmed", async () => {

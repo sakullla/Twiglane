@@ -2074,6 +2074,10 @@ fn expect_worktree_missing(change: &crate::model::FileChange) -> bool {
 /// 只读：状态用带 pathspec 的 git status，索引读这一条路径的 ls-files --stage，
 /// 内容用 git hash-object。token 覆盖路径、两侧状态、索引项与工作区内容版本，
 /// 因此暂存、改内容、删除或变成冲突都会换一个新 token，而其他文件的改动不影响它。
+///
+/// 桌面端已不再注册这个命令（改动视图不再有审阅标记）；远端 agent v2 的 `reviewToken`
+/// 协议入口仍共享这份实现，因此桌面 crate 里允许它只被测试与远端二进制使用。
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub async fn repository_review_token(
     backend: &Backend,
     path: &str,

@@ -396,8 +396,10 @@ const REVIEW_SCENARIOS = [
       // 当前文件已审阅时 Alt+Shift+→ 去队列里第一个未审阅文件（task-review.md）。
       await d.press("ArrowRight", ["Alt", "Shift"]);
       await d.until(selectedIs("task-review"), "Alt+Shift+→ 到未审阅文件");
-      await d.press("m", ["Alt", "Shift"]);
-      await d.until("document.querySelectorAll('.review-queue .review-toggle.on').length === 2", "Alt+Shift+M 标记并继续");
+      // 「标记并继续」已删除：Alt+M 标记后再用 Alt+Shift+→ 去下一个未审阅文件。
+      await d.press("m", ["Alt"]);
+      await d.until("document.querySelectorAll('.review-queue .review-toggle.on').length === 2", "Alt+M 标记第二个文件");
+      await d.press("ArrowRight", ["Alt", "Shift"]);
       await d.until(selectedIs("screenshot.png"), "标记后前往下一个未审阅");
       // 回到 App.svelte 按空格：只写真实索引（整文件暂存），任务净差异与队列都还在。
       await d.press("ArrowUp");
@@ -996,17 +998,16 @@ const SCENARIOS = [
       "(() => { const area = document.querySelector('.files-view .file-note.danger'); if (!area) return ''; return (area.textContent || '').trim().slice(0, 60) + ' ｜ 按钮：' + [...area.querySelectorAll('button')].map((button) => button.textContent.trim()).join(' / '); })()",
   },
   {
-    name: "改动视图：标记已审阅并隐藏已审阅",
+    name: "改动视图：没有审阅标记、进度与审阅工具",
     url: "/",
     ready:
       "(function () { if (!window.__reviewOpened) { const recent = document.querySelector('.welcome-recent button'); if (!recent) return false; window.__reviewOpened = true; recent.click(); return false; } " +
-      "const list = document.querySelector('.file-list'); if (!list) return false; " +
-      "if (!window.__reviewMarked) { const toggle = list.querySelector('.review-toggle'); if (!toggle) return false; window.__reviewMarked = true; toggle.click(); return false; } " +
-      "if (!window.__reviewHidden) { const hide = document.querySelector('.review-hide'); if (!hide) return false; window.__reviewHidden = true; hide.click(); return false; } " +
-      "return document.querySelectorAll('.review-toggle.on').length === 0; })()",
+      "return document.querySelectorAll('[data-view-scope=\"changes\"] .file-row').length > 0; })()",
     check:
-      "(function () { const count = document.querySelector('.review-count'); if (!count) return false; const shown = count.textContent.trim(); return shown.indexOf('1/') === 0 && document.querySelectorAll('.review-toggle.on').length === 0 && document.querySelectorAll('.file-row').length > 0; })()",
-    detail: "document.querySelector('.review-count')?.textContent?.trim() || ''",
+      "(function () { const view = document.querySelector('[data-view-scope=\"changes\"]'); if (!view) return false; " +
+      "const texts = [...view.querySelectorAll('button, [role=status]')].map((node) => (node.getAttribute('aria-label') || '') + (node.textContent || '')); " +
+      "return !view.querySelector('.review-count, .review-ring, .review-bar, .review-toggle, .review-done') && !texts.some((text) => text.includes('已审阅')) && view.querySelectorAll('.file-row').length > 0; })()",
+    detail: "String(document.querySelectorAll('[data-view-scope=\"changes\"] .review-toggle, [data-view-scope=\"changes\"] .review-count').length)",
   },
   {
     name: "改动视图：低频差异工具收进溢出菜单",

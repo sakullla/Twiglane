@@ -1,27 +1,25 @@
 /**
  * 审阅进度（R2）：会话内按 canonical worktree 与审阅范围隔离保存 `path -> reviewToken`。
  *
- * 范围有两种身份：
- * - `changes`：当前未提交的改动（HEAD / 索引 / 工作区）；
- * - `task:<baseline oid>`：一次任务从明确起点到工作区的最终净结果。
+ * 范围只有一种身份：`task:<baseline oid>`——一次任务从明确起点到工作区的最终净结果。
+ * 改动视图不再有审阅标记；早期版本保存过的 `changes` 范围在读取时被忽略，也不会再写回。
  *
- * 同一路径在不同范围里是两条独立记录：任务范围里的标记不会替改动范围作证，反之亦然。
  * 切换 worktree 不再销毁其他 worktree 的记录——重新进入时只显示并复验对应范围。
  *
  * SSH 工作树的进度由桌面原生端按已核验的远端工作树身份保存。进度只描述人工审查，
  * 返回 Cliora 时按真实 Git 操作给出 reviewed / committed / merged。
- * token 来自后端（`repository_review_token` 或 `task_review_token`），代表标记那一刻的
- * 整文件快照；内容、暂存状态或删除等变化都会让旧 token 不再相同，从而自动失效。
+ * token 来自后端 `task_review_token`，代表标记那一刻的整文件快照；
+ * 内容、暂存状态或删除等变化都会让旧 token 不再相同，从而自动失效。
  */
 import { sameWorktreePath } from "./cliora-review.svelte";
 import type { FileChange, StoredReviewProgress } from "./types";
 
-/** 未提交改动这一侧的固定范围身份。 */
-export const CHANGES_SCOPE = "changes";
+/** 任务范围身份的前缀：只有这一种范围会被读取、显示与保存。 */
+const TASK_SCOPE_PREFIX = "task:";
 
 /** 任务范围身份：绑定后端的完整起点提交标识，不同起点不共享进度。 */
 export function taskReviewScope(baselineOid: string): string {
-  return `task:${baselineOid}`;
+  return `${TASK_SCOPE_PREFIX}${baselineOid}`;
 }
 
 /** 一条进度记录指向的范围：canonical worktree + 范围身份。 */
@@ -58,13 +56,31 @@ export function onStoredReviewProgressChanged(listener: (worktree: string, progr
   return () => progressListeners.delete(listener);
 }
 
+/** 只接受任务范围：旧版本保存的 `changes` 等其他范围在读取时丢弃，之后的保存也就不会再带上它们。 */
+function isTaskScope(scope: string): boolean {
+  return scope.startsWith(TASK_SCOPE_PREFIX) && scope.length > TASK_SCOPE_PREFIX.length;
+}
+
+/** 只保留字符串 token：远端旧状态里的形状异常记录不让读取失败。 */
+function storedTokens(tokens: unknown): Record<string, string> {
+  if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return {};
+  return Object.fromEntries(
+    Object.entries(tokens as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  );
+}
+
 export function hydrateStoredReviewProgress(worktree: string, progress: StoredReviewProgress): void {
   const key = keyOf(worktree);
+  const stored = progress && typeof progress === "object" ? progress : {};
   reviewProgress.worktrees = {
     ...reviewProgress.worktrees,
     [key]: {
       path: worktree,
-      scopes: Object.fromEntries(Object.entries(progress).map(([scope, tokens]) => [scope, { tokens: { ...tokens } }])),
+      scopes: Object.fromEntries(
+        Object.entries(stored)
+          .filter(([scope]) => isTaskScope(scope))
+          .map(([scope, tokens]) => [scope, { tokens: storedTokens(tokens) }]),
+      ),
       updatedAtMs: Date.now(),
     },
   };
@@ -101,7 +117,11 @@ function writeTokens(
   };
   const scopes = reviewProgress.worktrees[key].scopes;
   if (progressListeners.size > 0) {
-    const progress = Object.fromEntries(Object.entries(scopes).map(([scope, record]) => [scope, { ...record.tokens }]));
+    const progress = Object.fromEntries(
+      Object.entries(scopes)
+        .filter(([scope]) => isTaskScope(scope))
+        .map(([scope, record]) => [scope, { ...record.tokens }]),
+    );
     for (const listener of progressListeners) listener(target.worktree, progress);
   }
 }
@@ -224,45 +244,4 @@ export function applyReviewReverificationIn(
   }
   if (invalidations.length > 0) writeTokens(target, () => next);
   return invalidations;
-}
-
-/**
- * 跨 worktree 的会话进度摘要：给 worktree 总览消费。
- * 只报告真实的已审阅条数，不推断总数、完成度或任务状态。
- */
-export interface ReviewScopeSummary {
-  scope: string;
-  reviewed: number;
-}
-
-export interface WorktreeReviewSummary {
-  path: string;
-  scopes: ReviewScopeSummary[];
-  reviewedTotal: number;
-  updatedAtMs: number;
-}
-
-export function worktreeReviewSummary(worktree: string): WorktreeReviewSummary | null {
-  const record = recordOf({ worktree, scope: CHANGES_SCOPE });
-  if (!record) return null;
-  return summarize(record);
-}
-
-export function reviewSessionSummary(): WorktreeReviewSummary[] {
-  return Object.values(reviewProgress.worktrees)
-    .map(summarize)
-    .filter((item) => item.scopes.length > 0)
-    .sort((left, right) => right.updatedAtMs - left.updatedAtMs);
-}
-
-function summarize(record: WorktreeRecord): WorktreeReviewSummary {
-  const scopes = Object.entries(record.scopes)
-    .map(([scope, value]) => ({ scope, reviewed: Object.keys(value.tokens).length }))
-    .filter((item) => item.reviewed > 0);
-  return {
-    path: record.path,
-    scopes,
-    reviewedTotal: scopes.reduce((total, item) => total + item.reviewed, 0),
-    updatedAtMs: record.updatedAtMs,
-  };
 }

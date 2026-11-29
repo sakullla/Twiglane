@@ -68,6 +68,10 @@
     onResolve?: (path: string | null) => void;
     /** 右键或 Shift+F10 / 菜单键：在 (x, y) 为这一行打开上下文菜单。 */
     onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
+    /**
+     * 以下审阅相关属性只在审查视图的任务队列（variant="task"）里生效：
+     * 改动视图不显示任何审阅进度、工具条、行内已看切换或审阅完成/空态。
+     */
     /** 已标记已审阅的路径；同一路径的 staged / unstaged 两侧共用同一个标记。 */
     reviewed?: ReadonlySet<string>;
     /** 当前改动文件总数（按路径去重）。 */
@@ -172,14 +176,14 @@
     onResolve,
     onContextMenu,
     reviewed = new Set<string>(),
-    reviewTotal = 0,
-    reviewReviewed = 0,
-    hideReviewed = false,
-    onHideReviewed,
-    onToggleReview,
+    reviewTotal: taskReviewTotal = 0,
+    reviewReviewed: taskReviewReviewed = 0,
+    hideReviewed: taskHideReviewed = false,
+    onHideReviewed: taskOnHideReviewed,
+    onToggleReview: taskOnToggleReview,
     reviewBusy = null,
-    reviewNote = null,
-    reviewNav = null,
+    reviewNote: taskReviewNote = null,
+    reviewNav: taskReviewNav = null,
     onStageFile,
     onUnstageFile,
     stageSideFor,
@@ -198,6 +202,14 @@
     return stageSideFor?.(row.path) ?? "unstaged";
   }
   let taskMode = $derived(variant === "task");
+  /* 审阅标记只属于审查视图：改动队列即使收到这些属性也一律不显示、不过滤。 */
+  let reviewTotal = $derived(taskMode ? taskReviewTotal : 0);
+  let reviewReviewed = $derived(taskMode ? taskReviewReviewed : 0);
+  let hideReviewed = $derived(taskMode && taskHideReviewed);
+  let onHideReviewed = $derived(taskMode ? taskOnHideReviewed : undefined);
+  let onToggleReview = $derived(taskMode ? taskOnToggleReview : undefined);
+  let reviewNote = $derived(taskMode ? taskReviewNote : null);
+  let reviewNav = $derived(taskMode ? taskReviewNav : null);
   /** 任务行空格/双击没有执行时的就地说明：纯键盘操作不能静默无反应。 */
   let stageNote = $state<string | null>(null);
   /**
@@ -1012,7 +1024,7 @@
     <!-- 空状态三：范围内没有未审阅文件可继续，或本来就没有文件。 -->
     <div class="empty">
       <span class="empty-icon ok"><Icon name="check-circle" size={22} /></span>
-      <strong>{reviewNav?.total ? ALL_REVIEWED : NO_REVIEW_FILES}</strong>
+      <strong>{taskMode ? (reviewNav?.total ? ALL_REVIEWED : NO_REVIEW_FILES) : "没有可显示的文件"}</strong>
     </div>
   {:else}
     <div class="virtual-space" style={`height:${items.length * ROW_HEIGHT}px`}>

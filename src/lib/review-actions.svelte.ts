@@ -41,10 +41,7 @@ import {
 } from "./review-comments.svelte";
 import type { ReviewHandoffState, ReviewReturnState, ReviewWorktreeState } from "./review-completion";
 import {
-  CHANGES_SCOPE,
   applyReviewReverificationIn,
-  pruneReviewProgressIn,
-  reviewPaths,
   reviewTokens,
   type ReviewTarget,
 } from "./review-progress.svelte";
@@ -76,7 +73,6 @@ export interface ReviewActionsHost {
   nextId(): number;
   notice(message: string, tone?: "ok" | "warn"): void;
   showError(error: unknown): void;
-  setReviewNote(message: string): void;
   setTaskReviewNote(message: string): void;
   /**
    * 任务范围重验后被自动撤销的文件与逐文件原因：工作台在队列行上说明「内容变化 / 路径消失 /
@@ -146,7 +142,6 @@ export class ReviewActions {
   /** 每个来源最近一次生效的意见范围：非当前来源关闭时据此计算未送回的意见。 */
   private scopes = $state<Record<string, CommentScope>>({});
   private returnCounts: Record<string, number> = {};
-  private reviewSerial = 0;
   private taskReviewSerial = 0;
 
   constructor(private readonly host: ReviewActionsHost) {}
@@ -256,51 +251,6 @@ export class ReviewActions {
     const kind = SOURCE_EXPIRED_CODES.has(failure.code) ? "expired" : SOURCE_VERSION_CODES.has(failure.code) ? "version" : null;
     if (!kind) return;
     this.sourceIssues = { ...this.sourceIssues, [reviewId]: { kind, message: failure.message } };
-  }
-
-  /**
-   * 刷新后只重验已标记的路径：token 相同保留，内容或状态变化、文件消失、
-   * 无法确认时取消对应标记，其他文件不受影响。没有标记时不发任何请求。
-   * 改动范围只重验改动快照；任务范围由任务页读取后再重验，两条范围互不作证。
-   */
-  async reverifyReviewed(): Promise<void> {
-    const host = this.host;
-    const current = host.opened();
-    if (!current) return;
-    const target: ReviewTarget = { worktree: current.summary.path, scope: CHANGES_SCOPE };
-    const marked = Object.keys(reviewTokens(target));
-    if (marked.length === 0) return;
-    const alive = reviewPaths(current.snapshot.files);
-    const dropped = pruneReviewProgressIn(target, alive);
-    if (dropped.length > 0) {
-      host.setReviewNote(`${dropped.length} 个文件已不在改动列表里，已撤销对应的已审阅标记。`);
-    }
-    const aliveSet = new Set(alive);
-    const targets = marked.filter((path) => aliveSet.has(path));
-    if (targets.length === 0) return;
-    const serial = ++this.reviewSerial;
-    const repo = current.summary.path;
-    const results: { path: string; token: string | null; reason?: string }[] = [];
-    for (const path of targets) {
-      try {
-        const result = await api.repositoryReviewToken(repo, path, current.generation, host.nextId());
-        results.push({
-          path,
-          token: result.state === "current" ? result.token : null,
-          reason: result.message,
-        });
-      } catch (error) {
-        const failure = normalizeError(error);
-        // stale 说明已经有新一代：下一次刷新会重验，不在这里重复请求。
-        if (failure.code === "stale") return;
-        results.push({ path, token: null, reason: `无法确认快照：${failure.message}` });
-      }
-      if (serial !== this.reviewSerial || host.opened()?.summary.path !== repo) return;
-    }
-    const invalidations = applyReviewReverificationIn(target, results);
-    if (invalidations.length > 0) {
-      host.setReviewNote(`${invalidations.length} 个文件的快照已变化，已撤销对应的已审阅标记。`);
-    }
   }
 
   /**

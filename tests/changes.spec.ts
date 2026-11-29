@@ -2687,12 +2687,42 @@ describe("文件列表的目录分组和行数", () => {
   });
 
 
+  it("改动视图的文件列表不显示任何审阅进度、工具条、行内已看切换与审阅完成/空态", async () => {
+    const files = [change("a.ts", "none", "modified"), change("b.ts", "modified", "none")];
+    const reviewed = new Set(["a.ts", "b.ts"]);
+    const queue = reviewQueue(orderedRows(files), reviewed, { path: "a.ts", side: "unstaged" }, () => {});
+    render(FileList, {
+      props: {
+        ...listProps(files),
+        // 即使调用方传了旧的审阅属性，改动队列也一律不显示、不隐藏。
+        reviewed,
+        reviewTotal: 2,
+        reviewReviewed: 2,
+        hideReviewed: true,
+        onHideReviewed: vi.fn(),
+        onToggleReview: vi.fn(),
+        reviewNote: "上一次标记失败",
+        reviewNav: queue,
+      },
+    });
+    expect(screen.getAllByRole("option").map((row) => row.getAttribute("aria-label"))).toEqual(["a.ts", "b.ts"]);
+    expect(document.querySelector(".review-count, .review-ring, .review-bar, .review-toggle, .review-done")).toBeNull();
+    expect(screen.queryByRole("button", { name: "审阅工具" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /已审阅/ })).toBeNull();
+    expect(screen.queryByText("所有文件都已审阅")).toBeNull();
+    expect(screen.queryByText("已审阅的文件都隐藏了")).toBeNull();
+    expect(screen.queryByText("上一次标记失败")).toBeNull();
+    expect(screen.queryByRole("status", { name: /已审阅/ })).toBeNull();
+  });
+
+  // 以下两条是审查视图任务队列（variant="task"）的审阅工具：T3 重做审查目录前保持原行为。
   it("审阅辅助条按需展开：静止时收成开关，有审阅进度或正在隐藏时自动展开", async () => {
     const files = [change("a.ts", "none", "modified"), change("b.ts", "none", "modified")];
     const rows = orderedRows(files);
     const queue = reviewQueue(rows, new Set<string>(), null, () => {});
     const props = {
       ...listProps(files),
+      variant: "task" as const,
       reviewed: new Set<string>(),
       reviewTotal: 2,
       reviewReviewed: 0,
@@ -2738,6 +2768,7 @@ describe("文件列表的目录分组和行数", () => {
     const onHideReviewed = vi.fn();
     const props = {
       ...listProps(files),
+      variant: "task" as const,
       onQuery,
       reviewed,
       reviewTotal: 2,

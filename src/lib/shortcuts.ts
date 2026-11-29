@@ -56,19 +56,17 @@ const ALT_COMMANDS: Record<string, string> = {
   ArrowRight: "file.next",
   ArrowUp: "diff.hunk.prev",
   ArrowDown: "diff.hunk.next",
-  /** Alt+M：标记/撤销当前文件的已审阅，和工具条按钮、命令面板是同一条命令。 */
+  /** Alt+M：审查视图里标记/撤销当前文件已看，和工作台按钮、命令面板是同一条命令。 */
   m: "review.toggle",
 };
 
 /**
- * Alt+Shift：只在未审阅文件之间走。没有占用已有的 Alt+←/→（按列表顺序切文件）与
+ * Alt+Shift：审查视图里只在未审阅文件之间走。没有占用已有的 Alt+←/→（按列表顺序切文件）与
  * ⌘/Ctrl+Shift+←/→（文件视图后退/前进），因此不会覆盖任何既有键位。
  */
 const ALT_SHIFT_COMMANDS: Record<string, string> = {
   ArrowLeft: "review.prev",
   ArrowRight: "review.next",
-  /** Alt+Shift+M：标记并继续（标记当前文件，再去可见队列里下一个未审阅文件）。 */
-  m: "review.markNext",
 };
 
 /**

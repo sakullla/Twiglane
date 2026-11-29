@@ -86,7 +86,6 @@
     "allow-repository-delete-entries",
     "allow-repository-path-search",
     "allow-repository-content-search",
-    "allow-repository-review-token",
     "allow-task-review",
     "allow-load-task-diff",
     "allow-task-review-token",

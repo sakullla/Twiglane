@@ -199,11 +199,6 @@ describe("文件导航命令", () => {
       "review.prev",
       "review.next",
       "review.toggle",
-      "review.markNext",
-      "review.filter.all",
-      "review.filter.unreviewed",
-      "review.filter.commented",
-      "review.hide",
       "diff.hunk.prev",
       "diff.hunk.next",
       "view.find",
@@ -267,32 +262,35 @@ describe("文件导航命令", () => {
     expect(shortcutCommand({ key: "ArrowLeft", code: "ArrowLeft", altKey: true })).toBe("file.prev");
   });
 
-  it("未审阅队列的四个命令读同一份状态，原因与队尾语义一致", () => {
+  it("未审阅队列的三个命令读同一份状态，原因与队尾语义一致，且只在审查视图可用", () => {
     const queue = {
       prevReason: "已经是第一个未审阅文件",
       nextReason: "没有更多未审阅文件",
       toggleReason: null,
       reviewed: false,
-      hideReason: null,
-      hidden: false,
       remaining: 2,
       total: 4,
-      scope: "changes" as const,
     };
-    const at = state({ review: queue });
+    const at = state({ workspaceView: "task", review: queue });
     expect(commandAvailable(commandById("review.prev")!, at)).toBe(false);
     expect(commandReason(commandById("review.prev")!, at)).toBe("已经是第一个未审阅文件");
     expect(commandAvailable(commandById("review.next")!, at)).toBe(false);
     expect(commandReason(commandById("review.next")!, at)).toBe("没有更多未审阅文件");
     expect(commandAvailable(commandById("review.toggle")!, at)).toBe(true);
-    expect(commandAvailable(commandById("review.hide")!, at)).toBe(true);
+    expect(commandById("review.hide")).toBeUndefined();
+    // 改动视图没有审阅队列：即使状态里残留队列，三个命令也不可用。
+    const inChanges = state({ workspaceView: "changes", review: queue });
+    for (const id of ["review.prev", "review.next", "review.toggle"]) {
+      expect(commandAvailable(commandById(id)!, inChanges)).toBe(false);
+      expect(commandReason(commandById(id)!, inChanges)).toBe("只在审查视图里可用");
+    }
     // 没有选中文件时标记就地说明原因。
-    const noFile = state({ review: { ...queue, toggleReason: "先选择一个文件" } });
+    const noFile = state({ workspaceView: "task", review: { ...queue, toggleReason: "先选择一个文件" } });
     expect(commandAvailable(commandById("review.toggle")!, noFile)).toBe(false);
     expect(commandReason(commandById("review.toggle")!, noFile)).toBe("先选择一个文件");
     // 没有审阅范围（例如没有打开仓库）时四个命令都不可用。
     expect(commandAvailable(commandById("review.next")!, state({ review: null }))).toBe(false);
-    expect(commandReason(commandById("review.next")!, state({ review: null }))).toBe("当前视图没有审阅队列");
+    expect(commandReason(commandById("review.next")!, state({ review: null }))).toBe("只在审查视图里可用");
     expect(commandReason(commandById("review.next")!, state({ review: null, hasRepo: false }))).toBe("先打开一个仓库");
 
     // 整文件暂存只在真实状态有可写一侧时可用。

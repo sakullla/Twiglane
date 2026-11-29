@@ -306,26 +306,30 @@ describe("队列纯函数", () => {
     expect(reviewLayoutTier(0)).toBe("wide");
   });
 
-  it("Alt+Shift+M 是标记并继续，不占用既有键位", () => {
-    expect(shortcutCommand({ key: "M", code: "KeyM", altKey: true, shiftKey: true })).toBe("review.markNext");
-    // macOS ⌥⇧M 产生组合字符，按物理键兜底。
-    expect(shortcutCommand({ key: "Â", code: "KeyM", altKey: true, shiftKey: true })).toBe("review.markNext");
+  it("Alt+Shift+M 与标记并继续、筛选、隐藏命令已删除；Alt+M 与 Alt+Shift+←/→ 保留", () => {
+    expect(shortcutCommand({ key: "M", code: "KeyM", altKey: true, shiftKey: true })).toBeNull();
+    // macOS ⌥⇧M 产生组合字符，也不再触发任何命令。
+    expect(shortcutCommand({ key: "Â", code: "KeyM", altKey: true, shiftKey: true })).toBeNull();
     expect(shortcutCommand({ key: "m", code: "KeyM", altKey: true })).toBe("review.toggle");
     expect(shortcutCommand({ key: "ArrowRight", altKey: true, shiftKey: true })).toBe("review.next");
     expect(shortcutCommand({ key: "ArrowLeft", altKey: true, shiftKey: true })).toBe("review.prev");
+    for (const id of ["review.markNext", "review.hide", "review.filter.all", "review.filter.unreviewed", "review.filter.commented"]) {
+      expect(commandById(id)).toBeUndefined();
+    }
   });
 
-  it("命令可用性：没有审查队列时说明原因；筛选命令在当前筛选上不可用", () => {
-    const base = { hasRepo: true } as CommandState;
-    const markNext = commandById("review.markNext")!;
-    expect(commandAvailable(markNext, base)).toBe(false);
-    expect(commandReason(markNext, base)).toBe("只在审查工作台里可用");
-    const review = { prevReason: null, nextReason: null, toggleReason: null, reviewed: false, hideReason: null, hidden: false, remaining: 2, total: 3, scope: "task" as const };
-    expect(commandAvailable(markNext, { ...base, review: { ...review, markNextReason: null, filter: "all" } })).toBe(true);
-    expect(commandReason(markNext, { ...base, review: { ...review, markNextReason: "先选择一个文件", filter: "all" } })).toBe("先选择一个文件");
-    const unreviewed = commandById("review.filter.unreviewed")!;
-    expect(commandAvailable(unreviewed, { ...base, review: { ...review, markNextReason: null, filter: "all" } })).toBe(true);
-    expect(commandReason(unreviewed, { ...base, review: { ...review, markNextReason: null, filter: "unreviewed" } })).toBe("已经是当前筛选");
+  it("命令可用性：上一个/下一个/已看只在审查视图可用，其他视图说明原因", () => {
+    const base = { hasRepo: true, workspaceView: "task" } as CommandState;
+    const review = { prevReason: null, nextReason: null, toggleReason: null, reviewed: false, remaining: 2, total: 3 };
+    for (const id of ["review.prev", "review.next", "review.toggle"]) {
+      const command = commandById(id)!;
+      expect(commandAvailable(command, base)).toBe(false);
+      expect(commandReason(command, base)).toBe("只在审查视图里可用");
+      expect(commandAvailable(command, { ...base, review })).toBe(true);
+      // 改动视图即使带着队列状态也不放行。
+      expect(commandAvailable(command, { ...base, workspaceView: "changes", review })).toBe(false);
+      expect(commandReason(command, { ...base, workspaceView: "changes", review })).toBe("只在审查视图里可用");
+    }
   });
 });
 
@@ -529,18 +533,8 @@ async function key(init: KeyboardEventInit): Promise<void> {
   await tick();
 }
 
-/** 命令面板全键盘：⌘/Ctrl+K 打开，输入标题，回车执行。 */
-async function paletteRun(title: string): Promise<void> {
-  await key({ key: "k", ctrlKey: true });
-  const palette = await screen.findByRole("dialog", { name: "命令面板" });
-  const input = within(palette).getByRole("combobox");
-  await fireEvent.input(input, { target: { value: title } });
-  await fireEvent.keyDown(input, { key: "Enter" });
-  await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
-}
-
 describe("纯键盘连续审阅（R4）", () => {
-  it("只用键盘完成标记、撤销、跳转、筛选未审阅与标记并继续，末尾不循环", async () => {
+  it("只用键盘完成标记、撤销与未审阅跳转，末尾不循环", async () => {
     deepLink.getCurrent.mockResolvedValue([reviewUrl()]);
     render(App);
     await waitFor(() => expect(appSelected()).toBe("src/a.ts"), { timeout: 8000 });
@@ -558,30 +552,24 @@ describe("纯键盘连续审阅（R4）", () => {
     await key({ key: "m", code: "KeyM", altKey: true });
     await waitFor(() => expect(progress(0)).toBeTruthy());
 
-    // 标记并继续：Alt+Shift+M。
-    await key({ key: "M", code: "KeyM", altKey: true, shiftKey: true });
-    await waitFor(() => expect(appSelected()).toBe("src/b.ts"));
-    expect(progress(1)).toBeTruthy();
+    // 逐个标记并前往下一个未审阅：Alt+M 后 Alt+Shift+→。
+    for (const [path, next, count] of [["src/a.ts", "src/b.ts", 1], ["src/b.ts", "src/c.ts", 2], ["src/c.ts", "src/d.ts", 3]] as const) {
+      expect(appSelected()).toBe(path);
+      await key({ key: "m", code: "KeyM", altKey: true });
+      await waitFor(() => expect(progress(count)).toBeTruthy());
+      await key({ key: "ArrowRight", altKey: true, shiftKey: true });
+      await waitFor(() => expect(appSelected()).toBe(next));
+    }
     expect(mocks.api.taskReviewToken).toHaveBeenCalledWith(WORKTREE, BASE, HEAD, "src/a.ts", expect.any(Number), expect.any(Number));
-
-    // 筛选未审阅（命令面板）：可见与总计分开，进度不变。
-    await paletteRun("只看未审阅");
-    await waitFor(() => expect(within(activeWorkbench()).getByRole("button", { name: /^未审阅/ }).getAttribute("aria-pressed")).toBe("true"));
-    expect(activeWorkbench().querySelector(".review-queue-count [role=status]")?.textContent?.trim()).toBe("可见 3 · 共 4");
-    expect(progress(1)).toBeTruthy();
-
+    // 已删除的 Alt+Shift+M 不再标记或跳转。
     await key({ key: "M", code: "KeyM", altKey: true, shiftKey: true });
-    await waitFor(() => expect(appSelected()).toBe("src/c.ts"));
-    await key({ key: "M", code: "KeyM", altKey: true, shiftKey: true });
-    await waitFor(() => expect(appSelected()).toBe("src/d.ts"));
-
-    // 回到完整队列，再到末尾：说明「已是最后一个未审阅文件」并停在 d，不回到开头。
-    await paletteRun("显示全部");
-    await waitFor(() => expect(within(activeWorkbench()).getByRole("button", { name: /^全部/ }).getAttribute("aria-pressed")).toBe("true"));
-    await key({ key: "M", code: "KeyM", altKey: true, shiftKey: true });
-    await waitFor(() => expect(within(activeWorkbench()).getByText(LAST_UNREVIEWED)).toBeTruthy());
     expect(appSelected()).toBe("src/d.ts");
-    expect(progress(4)).toBeTruthy();
+    expect(progress(3)).toBeTruthy();
+    await key({ key: "m", code: "KeyM", altKey: true });
+    await waitFor(() => expect(progress(4)).toBeTruthy());
+    // 末尾不循环：没有更多未审阅文件时停在原处。
+    await key({ key: "ArrowRight", altKey: true, shiftKey: true });
+    expect(appSelected()).toBe("src/d.ts");
 
     // 撤销最后一个，再用 Alt+Shift+→ 回到下一个未审阅。
     await key({ key: "m", code: "KeyM", altKey: true });

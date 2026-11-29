@@ -198,7 +198,6 @@ function resetMocks() {
   });
   mocks.api.measureProbe.mockResolvedValue({ enabled: false, elapsedMs: 0, script: null });
   mocks.api.repoHeads.mockResolvedValue([]);
-  mocks.api.repositoryReviewToken.mockResolvedValue({ generation: 4, path: "src/app.ts", state: "unchanged", token: null, message: "" });
   mocks.api.repositoryDirectory.mockImplementation(async (_repo: string, relative: string) => ({
     generation: 4,
     path: relative,
@@ -516,7 +515,7 @@ describe("改动差异进入编辑", () => {
     await fireEvent.keyDown(box, { key: "m", altKey: true });
     await tick();
     expect(activeView()).toBe("files");
-    expect(calls("repositoryReviewToken")).toBe(0);
+    expect(calls("taskReviewToken")).toBe(0);
     expect(editorBox()!.value).toBe("draft\n");
   });
 

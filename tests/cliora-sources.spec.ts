@@ -4,7 +4,7 @@ import {
   forgetClioraReview, forgetClioraSourceUnless, hydrateClioraReviews, recordClioraCommit, resetClioraReview,
   sameWorktreePath, selectClioraSource,
 } from "../src/lib/cliora-review.svelte";
-import { CHANGES_SCOPE, beginReviewProgress, markReviewedIn, resetReviewProgress, reviewTokenOf } from "../src/lib/review-progress.svelte";
+import { beginReviewProgress, taskReviewScope, markReviewedIn, resetReviewProgress, reviewTokenOf } from "../src/lib/review-progress.svelte";
 const source = (reviewId: string, worktreePath: string, baseline = "a".repeat(40)) => ({
   protocolVersion: 3 as const, reviewId, sessionId: `session-${reviewId}`, worktreePath, baseline,
   workspaceId: `project-${reviewId}`, repositoryId: `repository-${reviewId}`, workspaceName: `项目 ${reviewId}`,
@@ -122,7 +122,7 @@ describe("multiple Cliora sources", () => {
     beginClioraReview(source("A", "/work/Repo"));
     forgetClioraSourceUnless("/work/repo");
     expect(clioraReview.source).toBeNull();
-    const target = { worktree: "/work/a\\b", scope: CHANGES_SCOPE };
+    const target = { worktree: "/work/a\\b", scope: taskReviewScope("a".repeat(40)) };
     beginReviewProgress(target.worktree); markReviewedIn(target, "file", "token");
     expect(reviewTokenOf({ ...target, worktree: "/work/a/b" }, "file")).toBeNull();
     expect(reviewTokenOf(target, "file")).toBe("token");

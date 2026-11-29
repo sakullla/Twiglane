@@ -7,7 +7,7 @@ import {
   recordClioraMerge,
   resetClioraReview,
 } from "../src/lib/cliora-review.svelte";
-import { CHANGES_SCOPE, markReviewedIn, resetReviewProgress } from "../src/lib/review-progress.svelte";
+import { markReviewedIn, resetReviewProgress, taskReviewScope } from "../src/lib/review-progress.svelte";
 import type { DiffLine, DiffResponse, FileChange, HistoryCommit, StatusSnapshot, WorktreeItem } from "../src/lib/types";
 import type { RemoteConnectionProgress } from "../src/lib/remote-worktree";
 import type { RemoteOpenFeedback } from "../src/lib/api";
@@ -165,7 +165,6 @@ const mocks = vi.hoisted(() => ({
   repositoryMoveEntry: vi.fn(),
   repositoryDeleteEntry: vi.fn(),
   repositoryDeleteEntries: vi.fn(),
-  repositoryReviewToken: vi.fn(),
   taskReview: vi.fn(),
   taskReviewToken: vi.fn(),
   loadTaskDiff: vi.fn(),
@@ -557,11 +556,6 @@ const ADDED_COMMAND_IDS = [
   "review.prev",
   "review.next",
   "review.toggle",
-  "review.markNext",
-  "review.filter.all",
-  "review.filter.unreviewed",
-  "review.filter.commented",
-  "review.hide",
   "diff.hunk.prev",
   "diff.hunk.next",
   "view.find",
@@ -592,11 +586,6 @@ const ADDED_COMMAND_TITLES = [
   "上一个未审阅文件",
   "下一个未审阅文件",
   "标记/撤销已审阅",
-  "标记并继续",
-  "审查队列：显示全部",
-  "审查队列：只看未审阅",
-  "审查队列：只看有意见",
-  "隐藏/显示已审阅",
   "上一处改动",
   "下一处改动",
   "聚焦搜索",
@@ -922,106 +911,57 @@ afterEach(() => {
 });
 
 describe("审阅进度（R5）", () => {
-  /** 审阅入口有两处（改动列表行与当前差异工具条）：列表断言只看左栏。 */
-  function fileList(): HTMLElement {
-    const node = document.querySelector<HTMLElement>(".file-list");
-    if (!node) throw new Error("改动列表没有渲染");
-    return node;
-  }
-
-  /** 同一路径可能同时出现在未暂存与已暂存两组：同一路径的按钮重复，取第一行即可。 */
-  async function reviewButton(name: string): Promise<HTMLElement> {
-    await waitFor(() => expect(within(fileList()).queryAllByRole("button", { name }).length).toBeGreaterThan(0));
-    return within(fileList()).getAllByRole("button", { name })[0];
-  }
-
-  function tokenFor(path: string, token: string) {
-    return {
-      generation: 4,
-      path,
-      state: "current" as const,
-      token,
-      staged: "none" as const,
-      unstaged: "modified" as const,
-      untracked: false,
-      unmerged: false,
-      contentVersion: "worktree:abc",
-      message: "已确认这个文件当前的整份内容与改动。",
-    };
-  }
-
-  it("标记与撤销同步计数，隐藏已审阅只改显示", async () => {
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => tokenFor(path, `tok:${path}`));
+  /** 改动视图（单文件与多文件）不再有任何审阅标记：列表、差异工具条、进度与工具条都没有。 */
+  it("改动视图没有审阅按钮、进度、勾选与快捷键提示", async () => {
     render(App);
     await openRepo();
+    const changesView = document.querySelector<HTMLElement>('.workbench-view[data-view-scope="changes"]')!;
+    await waitFor(() => expect(changesView.querySelector(".file-row")).toBeTruthy());
+    const texts = () =>
+      [...changesView.querySelectorAll<HTMLElement>("button, [role=status], [role=menuitem]")].map(
+        (node) => `${node.getAttribute("aria-label") ?? ""} ${node.getAttribute("title") ?? ""} ${node.textContent ?? ""}`,
+      );
+    for (const banned of ["已审阅", "未审阅", "审阅工具", "Alt+M", "Alt+Shift"]) {
+      expect(texts().some((text) => text.includes(banned)), `${banned} 不该出现在改动视图`).toBe(false);
+    }
+    expect(changesView.querySelector(".review-count, .review-ring, .review-bar, .review-toggle, .review-done")).toBeNull();
 
-    await fireEvent.click(await reviewButton("标记 src/App.svelte 已审阅"));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-    expect(mocks.repositoryReviewToken).toHaveBeenCalledWith(repoPath, "src/App.svelte", 4, expect.any(Number));
-
-    // 隐藏只折叠已审阅的行：分组数量与提交范围不变，计数仍然可读。
-    await fireEvent.click(screen.getByRole("button", { name: "隐藏已审阅" }));
-    await tick();
-    expect(within(fileList()).queryAllByRole("button", { name: /撤销 src\/App\.svelte 的已审阅标记/ })).toHaveLength(0);
-    expect(within(fileList()).queryAllByRole("button", { name: /标记 src\/App\.svelte 已审阅/ })).toHaveLength(0);
-    expect(within(fileList()).getAllByRole("button", { name: "标记 src/app.css 已审阅" }).length).toBeGreaterThan(0);
-    expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy();
-
-    // 撤销仍然可用：隐藏状态下重新显示后能撤销标记。
-    await fireEvent.click(screen.getByRole("button", { name: "隐藏已审阅" }));
-    await tick();
-    await fireEvent.click(await reviewButton("撤销 src/App.svelte 的已审阅标记"));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 0 个，共 6 个改动文件")).toBeTruthy());
-    expect(within(fileList()).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" }).length).toBeGreaterThan(0);
+    // 多文件差异：批量标记/撤销同样不存在。
+    const rows = [...changesView.querySelectorAll<HTMLElement>(".file-row")];
+    await fireEvent.click(rows[0]);
+    await fireEvent.click(rows[1], { ctrlKey: true });
+    await waitFor(() => expect(changesView.querySelector(".file-row[data-member]")).toBeTruthy());
+    expect(texts().some((text) => text.includes("已审阅")), "多文件差异不该有批量标记").toBe(false);
   });
 
-  it("刷新后只重验已标记路径：变化的失效，其他标记保留", async () => {
-    let round = 0;
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) =>
-      tokenFor(path, path === "src/App.svelte" && round > 0 ? `tok:${path}:changed` : `tok:${path}`),
-    );
+  it("改动视图里审阅快捷键与命令不生效，也不请求任何快照令牌", async () => {
     render(App);
     await openRepo();
-    await fireEvent.click(await reviewButton("标记 src/App.svelte 已审阅"));
-    await fireEvent.click(await reviewButton("标记 src/app.css 已审阅"));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 2 个，共 6 个改动文件")).toBeTruthy());
-    mocks.repositoryReviewToken.mockClear();
+    const selectedPath = () =>
+      document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .file-row[aria-selected="true"]')?.getAttribute("title") ?? null;
+    await waitFor(() => expect(selectedPath()).toBe("src/App.svelte"));
+    for (const init of [
+      { key: "m", code: "KeyM", altKey: true },
+      { key: "µ", code: "KeyM", altKey: true },
+      { key: "ArrowRight", altKey: true, shiftKey: true },
+      { key: "M", code: "KeyM", altKey: true, shiftKey: true },
+    ]) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true }));
+      await tick();
+    }
+    expect(selectedPath()).toBe("src/App.svelte");
+    expect(mocks.taskReviewToken).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("已审阅");
 
-    // 外部变化：App.svelte 的内容换了，app.css 没有。
-    round = 1;
-    const focus = mocks.listenEvent.mock.calls.find(([name]) => name === "window-focused")![1];
-    focus();
-    await waitFor(() => expect(mocks.repositoryReviewToken).toHaveBeenCalled());
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-    expect(within(fileList()).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" }).length).toBeGreaterThan(0);
-    expect(within(fileList()).getAllByRole("button", { name: "撤销 src/app.css 的已审阅标记" }).length).toBeGreaterThan(0);
-    // 只为已标记的两条路径请求，未标记的文件不计算 token。
-    const queried = mocks.repositoryReviewToken.mock.calls.map((call) => call[1]).sort();
-    expect(queried).toEqual(["src/App.svelte", "src/app.css"]);
-    expect(screen.getByRole("alert").textContent).toContain("快照已变化");
-  });
-
-  it("独立打开另一个仓库清空进度", async () => {
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => tokenFor(path, `tok:${path}`));
-    useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
-    mocks.openRepository.mockImplementation(async (path: string) => ({
-      summary: { name: path.split("/").pop() ?? path, path },
-      generation: 4,
-      snapshot,
-      draft: "",
-      watchDegraded: false,
-    }));
-    render(App);
-    await openRepo();
-    await fireEvent.click(await reviewButton("标记 src/App.svelte 已审阅"));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
-    const popover = await screen.findByRole("dialog", { name: "切换仓库" });
-    await fireEvent.click(within(popover).getByRole("option", { name: /other/ }));
-    await waitFor(() => expect(mocks.openRepository).toHaveBeenLastCalledWith("C:/work/other", expect.any(Number)));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 0 个，共 6 个改动文件")).toBeTruthy());
-    expect(within(fileList()).getAllByRole("button", { name: /标记 .* 已审阅/ }).length).toBeGreaterThan(0);
+    const palette = await openPalette();
+    for (const name of [/隐藏\/显示已审阅/, /标记并继续/, /审查队列：/]) {
+      expect(within(palette).queryByRole("option", { name })).toBeNull();
+    }
+    for (const name of [/^上一个未审阅文件/, /^下一个未审阅文件/, /^标记\/撤销已审阅/]) {
+      const option = within(palette).getByRole("option", { name });
+      expect(option.getAttribute("aria-disabled")).toBe("true");
+      expect(option.textContent).toContain("只在审查视图里可用");
+    }
   });
 
   it("文件视图仍不提供 IDE、运行或保存语义，结构操作只在目录树右键菜单里", async () => {
@@ -1103,74 +1043,6 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
     };
   }
 
-  it("队尾不循环：最后一个未审阅文件按「下一个」只说明没有更多", async () => {
-    render(App);
-    await openRepo();
-    const list = document.querySelector<HTMLElement>(".file-list")!;
-    const rows = [...list.querySelectorAll<HTMLElement>(".file-row")];
-    await fireEvent.click(rows[rows.length - 1]);
-    const last = selectedPath();
-    expect(last).toBeTruthy();
-
-    await alt("ArrowRight", { shiftKey: true });
-    expect(document.body.textContent).toContain("没有更多未审阅文件");
-    expect(selectedPath(), "到队尾不能回到开头").toBe(last);
-  });
-
-  it("键盘：Alt+Shift+→ 只访问未审阅文件，Alt+M 标记与撤销", async () => {
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => tokenFor(path, `tok:${path}`));
-    render(App);
-    await openRepo();
-    expect(selectedPath()).toBe("src/App.svelte");
-
-    await alt("ArrowRight", { shiftKey: true });
-    await waitFor(() => expect(selectedPath()).toBe("src/app.css"));
-    // 全部未审阅时「上一个未审阅」在第一个文件上就会停下。
-    await alt("ArrowLeft", { shiftKey: true });
-    await waitFor(() => expect(selectedPath()).toBe("src/App.svelte"));
-
-    await alt("m");
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-    await alt("m");
-    await waitFor(() => expect(screen.getByLabelText("已审阅 0 个，共 6 个改动文件")).toBeTruthy());
-  });
-
-  it("标记只接受当前完整快照：未确认的 token 不产生标记并就地说明", async () => {
-    mocks.repositoryReviewToken.mockResolvedValue({
-      ...tokenFor("src/App.svelte", "x"),
-      state: "unconfirmed",
-      token: null,
-      message: "差异超过预览上限，只读到一部分，无法确认完整快照。",
-    });
-    render(App);
-    await openRepo();
-    const list = document.querySelector<HTMLElement>(".file-list")!;
-    await fireEvent.click(within(list).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" })[0]);
-    await waitFor(() => expect(document.body.textContent).toContain("差异超过预览上限"));
-    expect(screen.getByLabelText("已审阅 0 个，共 6 个改动文件")).toBeTruthy();
-    expect(within(list).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" }).length).toBeGreaterThan(0);
-  });
-
-  it("隐藏已审阅在命令面板与工具条是同一个开关，计数与分组不受影响", async () => {
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => tokenFor(path, `tok:${path}`));
-    render(App);
-    await openRepo();
-    const list = document.querySelector<HTMLElement>(".file-list")!;
-    await fireEvent.click(within(list).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" })[0]);
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-
-    const palette = await openPalette();
-    const option = within(palette).getByRole("option", { name: /隐藏\/显示已审阅/ });
-    expect(option.getAttribute("aria-disabled")).not.toBe("true");
-    await fireEvent.click(option);
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "隐藏已审阅" }).getAttribute("aria-pressed")).toBe("true"),
-    );
-    // 只改显示：已审阅计数与冲突/未暂存/已暂存分组数量都不变。
-    expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy();
-    expect(within(list).queryAllByRole("button", { name: "标记 src/App.svelte 已审阅" })).toHaveLength(0);
-  });
-
   it("任务范围与真实暂存范围分开；任务标记走 task_review_token，暂存只写真实索引", async () => {
     mocks.taskReview.mockResolvedValue(taskFixture());
     mocks.taskReviewToken.mockImplementation(async (_worktree: string, _baseline: string, _head: string, path: string) => ({
@@ -1203,7 +1075,6 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
     await waitFor(() =>
       expect(mocks.taskReviewToken).toHaveBeenCalledWith(repoPath, TASK_BASE, TASK_HEAD, "src/App.svelte", 4, expect.any(Number)),
     );
-    expect(mocks.repositoryReviewToken).not.toHaveBeenCalled();
     await waitFor(() => expect(within(taskView).getAllByRole("button", { name: "撤销 src/App.svelte 的已审阅标记" }).length).toBeGreaterThan(0));
 
     // 按块/行入口转到真实未提交差异：本身不写 Git，也不扩大暂存范围。
@@ -1264,38 +1135,6 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
     expect(mocks.unstageFiles).not.toHaveBeenCalled();
   });
 
-  it("搜索过滤改动队列：下一个未审阅只会走可见文件", async () => {
-    render(App);
-    await openRepo();
-    expect(selectedPath()).toBe("src/App.svelte");
-    // 搜索把 src/App.svelte 排除在可见行之外：队列必须跟着过滤后的有序行走。
-    await fireEvent.input(screen.getByLabelText("搜索改动文件"), { target: { value: "app.css" } });
-    await waitFor(() =>
-      expect(
-        [...document.querySelectorAll<HTMLElement>('.workbench-view[data-active="true"] .file-row')].every(
-          (row) => row.getAttribute("title") === "src/app.css",
-        ),
-      ).toBe(true),
-    );
-    // 未审阅跳转收在审阅辅助条里：先展开工具，再点「下一个」。
-    await fireEvent.click(screen.getByRole("button", { name: "审阅工具" }));
-    await fireEvent.click(screen.getByRole("button", { name: "下一个未审阅文件" }));
-    await waitFor(() => expect(selectedPath()).toBe("src/app.css"));
-  });
-
-  it("⌥+M 在 macOS 的组合字符下仍然标记已审阅（物理键兜底）", async () => {
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => tokenFor(path, `tok:${path}`));
-    render(App);
-    await openRepo();
-    // macOS 的 ⌥ 是字符修饰键：⌥+M 的 event.key 是「µ」，只有 event.code 仍是 KeyM。
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "µ", code: "KeyM", altKey: true, bubbles: true }));
-    await tick();
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 6 个改动文件")).toBeTruthy());
-    // 再按一次撤销：方向与工具条按钮一致。
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "µ", code: "KeyM", altKey: true, bubbles: true }));
-    await tick();
-    await waitFor(() => expect(screen.getByLabelText("已审阅 0 个，共 6 个改动文件")).toBeTruthy());
-  });
 });
 
 describe("应用外壳", () => {
@@ -3733,48 +3572,6 @@ describe("cliora 来源展示", () => {
     expect(mocks.commitChanges).not.toHaveBeenCalled();
   });
 
-  it("全部标记已审阅后返回 cliora 仍只声明 reviewed，不把审阅数当批准，也不写 Git", async () => {
-    beginClioraReview({ reviewId, sessionId, worktreePath: repoPath, baseline: null });
-    mocks.repositoryReviewToken.mockImplementation(async (_repo: string, path: string) => ({
-      generation: 4,
-      path,
-      state: "current" as const,
-      token: `tok:${path}`,
-      staged: "none" as const,
-      unstaged: "modified" as const,
-      untracked: false,
-      unmerged: false,
-      contentVersion: "worktree:abc",
-      message: "已确认这个文件当前的整份内容与改动。",
-    }));
-    render(App);
-    await openRepo();
-    const list = document.querySelector<HTMLElement>(".file-list")!;
-    const paths = ["src/App.svelte", "src/app.css", "README.md", "docs/start.md", "public/logo.png", "src/lib/icon.ts"];
-    for (const path of paths) {
-      await fireEvent.click(within(list).getAllByRole("button", { name: `标记 ${path} 已审阅` })[0]);
-      await waitFor(() =>
-        expect(within(list).queryAllByRole("button", { name: `标记 ${path} 已审阅` })).toHaveLength(0),
-      );
-    }
-    expect(screen.getByLabelText("已审阅 6 个，共 6 个改动文件")).toBeTruthy();
-    // 全部审阅完成只是本地记录：返回来源仍声明 reviewed，没有任何 Git 写入。
-    await clickReviewReturn();
-    await waitFor(() => expect(mocks.clioraReviewReturn).toHaveBeenCalledWith(reviewId, sessionId, "reviewed", null));
-    for (const name of [
-      "stageFiles",
-      "unstageFiles",
-      "stageHunks",
-      "stageLines",
-      "commitChanges",
-      "commitAndPush",
-      "pushBranch",
-      "startMerge",
-    ]) {
-      expect(mocks[name as keyof typeof mocks].mock.calls.length, name).toBe(0);
-    }
-  });
-
   it("同一 worktree 重新打开时保留来源与最新合入结果", async () => {
     beginClioraReview({ reviewId, sessionId, worktreePath: repoPath, baseline: null });
     recordClioraMerge(repoPath, mergedOid);
@@ -4372,7 +4169,7 @@ describe("worktree 总览（R3）", () => {
     await waitFor(() => expect(mocks.openRepository).toHaveBeenLastCalledWith(feature, expect.any(Number)));
   });
 
-  it("只显示当前会话真实记录过的审阅条数，不推断完成度或运行状态", async () => {
+  it("项目切换器不显示已审阅统计：会话里有任务审阅记录也不出现计数或眼睛标记", async () => {
     const main = "C:/work/progress";
     useRecent([{ name: "progress", path: main, openedAtMs: 1 }]);
     mocks.repoHeads.mockResolvedValue([]);
@@ -4380,13 +4177,15 @@ describe("worktree 总览（R3）", () => {
       checkedAtMs: 1_700_000_444_000,
       items: [item({ path: main, branch: "main", mainPath: main, checkedAtMs: 1_700_000_444_000 })],
     });
-    // 本会话里真的标记过两个文件：总览只报告这两条，不是「2/2 完成」。
-    markReviewedIn({ worktree: main, scope: CHANGES_SCOPE }, "src/a.ts", "tok-1");
-    markReviewedIn({ worktree: main, scope: CHANGES_SCOPE }, "src/b.ts", "tok-2");
+    // 本会话里真的在审查视图标记过两个文件：项目切换器仍然不报告审阅统计。
+    markReviewedIn({ worktree: main, scope: taskReviewScope("a".repeat(40)) }, "src/a.ts", "tok-1");
+    markReviewedIn({ worktree: main, scope: taskReviewScope("a".repeat(40)) }, "src/b.ts", "tok-2");
 
     const popover = await openSwitcher();
-    await waitFor(() => expect(row(popover, main)?.textContent).toContain("已审阅 2"));
-    expect(row(popover, repoPath)?.textContent).not.toContain("已审阅");
+    await waitFor(() => expect(row(popover, main)).toBeTruthy());
+    expect(row(popover, main)?.textContent).not.toContain("已审阅");
+    expect(row(popover, main)?.getAttribute("aria-label") ?? "").not.toContain("已审阅");
+    expect(popover.querySelector(".rs-chip.accent")).toBeNull();
     expect(popover.textContent).not.toContain("完成度");
     expect(popover.textContent).not.toContain("Agent");
   });

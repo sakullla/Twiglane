@@ -100,7 +100,6 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-repository-delete-entries",
         "allow-repository-path-search",
         "allow-repository-content-search",
-        "allow-repository-review-token",
         // 任务审阅只有三个只读命令：聚合范围、单文件净差异与单路径快照确认。
         "allow-task-review",
         "allow-load-task-diff",

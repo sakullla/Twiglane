@@ -62,28 +62,18 @@ export interface CommandState {
   /** 当前视图的上一个/下一个文件：null 表示这里没有文件可切，原因字段非空表示到头了。 */
   fileNav?: { prevReason: string | null; nextReason: string | null } | null;
   /**
-   * 连续审阅队列：任务与改动共用同一套未审阅导航、标记与隐藏状态。
-   * 命令面板、工具条按钮与快捷键都读这一份，禁用原因因此不会分叉。
+   * 审查视图的连续审阅队列：未审阅导航与已看标记只在审查视图里存在，改动等其他视图为 null。
+   * 命令面板、工作台按钮与快捷键都读这一份，禁用原因因此不会分叉。
    */
   review?: {
     prevReason: string | null;
     nextReason: string | null;
-    /** 标记/撤销为什么不可用：没有选中文件、正在确认快照，或没有审阅范围。 */
+    /** 标记/撤销为什么不可用：没有选中文件或正在确认快照。 */
     toggleReason: string | null;
     /** 当前文件已审阅与否，决定命令标题是「标记」还是「撤销」。 */
     reviewed: boolean;
-    hideReason: string | null;
-    hidden: boolean;
     remaining: number;
     total: number;
-    scope: "changes" | "task";
-    /**
-     * 审查工作台的「标记并继续」为什么不可用（null 表示可用）；缺省表示当前视图没有这个动作。
-     * 到达可见队列末尾时仍可用：标记当前文件后就地说明「已是最后一个未审阅文件」。
-     */
-    markNextReason?: string | null;
-    /** 审查队列当前的筛选段；缺省表示当前视图没有筛选段。 */
-    filter?: "all" | "unreviewed" | "commented";
   } | null;
   /**
    * 整文件真实写入：改动视图作用于索引，任务净差异里暂存的是这个路径的真实工作区内容。
@@ -179,7 +169,12 @@ const NO_FILE_REASON = "先选择一个文件";
 /** 审查工作台只在有审查目标时存在。 */
 const NO_REVIEW_TARGET = "没有审查来源：从 Cliora 发起审查后可用";
 /** 只有改动视图与历史里的任务净差异有审阅队列；其它位置说明原因，而不是说「先选文件」。 */
-const NO_REVIEW_QUEUE = "当前视图没有审阅队列";
+const NO_REVIEW_QUEUE = "只在审查视图里可用";
+
+/** 审阅队列只在审查视图里成立：别的视图即使带着旧值也不放行。 */
+function reviewQueueOf(state: CommandState): NonNullable<CommandState["review"]> | null {
+  return state.workspaceView === "task" && state.review ? state.review : null;
+}
 /** 整文件写入不可用的原因：没有选中、正在读写、或这一侧本来就没有可写的真实改动。 */
 function fileStageReason(state: CommandState, action: "stage" | "unstage"): string {
   if (!state.hasRepo) return "先打开一个仓库";
@@ -292,72 +287,40 @@ const VIEW_COMMANDS: CommandSpec[] = [
     id: "review.prev",
     group: "视图",
     title: "上一个未审阅文件",
-    hint: "只在未审阅文件之间往回走；到队首停下，不循环",
+    hint: "审查视图里只在未审阅文件之间往回走；到队首停下，不循环",
     shortcut: `${ALT_LABEL} ⇧ ←`,
-    available: (state) => hasRepo(state) && Boolean(state.review) && !state.review?.prevReason,
-    reason: (state) =>
-      state.hasRepo ? (state.review ? (state.review.prevReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE) : "先打开一个仓库",
+    available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.prevReason,
+    reason: (state) => {
+      if (!state.hasRepo) return "先打开一个仓库";
+      const review = reviewQueueOf(state);
+      return review ? (review.prevReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE;
+    },
   },
   {
     id: "review.next",
     group: "视图",
     title: "下一个未审阅文件",
-    hint: "只在未审阅文件之间往前走；到队尾说明没有更多，不循环",
+    hint: "审查视图里只在未审阅文件之间往前走；到队尾说明没有更多，不循环",
     shortcut: `${ALT_LABEL} ⇧ →`,
-    available: (state) => hasRepo(state) && Boolean(state.review) && !state.review?.nextReason,
-    reason: (state) =>
-      state.hasRepo ? (state.review ? (state.review.nextReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE) : "先打开一个仓库",
+    available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.nextReason,
+    reason: (state) => {
+      if (!state.hasRepo) return "先打开一个仓库";
+      const review = reviewQueueOf(state);
+      return review ? (review.nextReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE;
+    },
   },
   {
     id: "review.toggle",
     group: "视图",
     title: "标记/撤销已审阅",
-    hint: "标记前先确认这个文件的当前完整快照；只改变本地审阅记录，不暂存、不提交",
+    hint: "审查视图里标记当前文件已看；先确认文件的当前完整快照，只改变本地审阅记录，不暂存、不提交",
     shortcut: `${ALT_LABEL} M`,
-    available: (state) => hasRepo(state) && Boolean(state.review) && !state.review?.toggleReason,
-    reason: (state) =>
-      state.hasRepo ? (state.review ? (state.review.toggleReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE) : "先打开一个仓库",
-  },
-  {
-    id: "review.markNext",
-    group: "视图",
-    title: "标记并继续",
-    hint: "标记当前文件已审阅，再前往可见队列里下一个未审阅文件；到末尾停下，不循环",
-    shortcut: `${ALT_LABEL} ⇧ M`,
-    available: (state) => hasRepo(state) && state.review?.markNextReason === null,
-    reason: (state) =>
-      !state.hasRepo
-        ? "先打开一个仓库"
-        : state.review?.markNextReason === undefined
-          ? "只在审查工作台里可用"
-          : (state.review.markNextReason ?? "当前不可用"),
-  },
-  ...(["all", "unreviewed", "commented"] as const).map((filter) => ({
-    id: `review.filter.${filter}`,
-    group: "视图" as const,
-    title: `审查队列：${filter === "all" ? "显示全部" : filter === "unreviewed" ? "只看未审阅" : "只看有意见"}`,
-    hint: "只改审查队列显示哪些文件；进度总数与审阅记录不变",
-    available: (state: CommandState) =>
-      hasRepo(state) && state.review?.filter !== undefined && state.review.filter !== filter,
-    reason: (state: CommandState) =>
-      !state.hasRepo
-        ? "先打开一个仓库"
-        : state.review?.filter === undefined
-          ? "只在审查工作台里可用"
-          : "已经是当前筛选",
-  })),
-  {
-    id: "review.hide",
-    group: "视图",
-    title: "隐藏/显示已审阅",
-    hint: "只改显示，分组数量、任务范围与提交范围都不变",
-    available: (state) => hasRepo(state) && Boolean(state.review) && !state.review?.hideReason,
-    reason: (state) =>
-      state.hasRepo
-        ? state.review
-          ? (state.review.hideReason ?? "当前范围没有已审阅文件")
-          : NO_REVIEW_QUEUE
-        : "先打开一个仓库",
+    available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.toggleReason,
+    reason: (state) => {
+      if (!state.hasRepo) return "先打开一个仓库";
+      const review = reviewQueueOf(state);
+      return review ? (review.toggleReason ?? NO_FILE_REASON) : NO_REVIEW_QUEUE;
+    },
   },
   {
     id: "diff.hunk.prev",
@@ -871,14 +834,9 @@ const PALETTE_ALIASES: Record<string, string> = {
   "review.return": "return cliora 返回 回报",
   "file.prev": "previous file",
   "file.next": "next file",
-  "review.prev": "review previous",
-  "review.next": "review next",
-  "review.toggle": "review reviewed 已读",
-  "review.hide": "review reviewed 过滤已审阅",
-  "review.markNext": "mark next continue 标记并继续 下一个",
-  "review.filter.all": "filter all 全部 清除筛选",
-  "review.filter.unreviewed": "filter unreviewed 未审阅 筛选",
-  "review.filter.commented": "filter comments 有意见 筛选",
+  "review.prev": "review previous 审查 未审阅 上一个",
+  "review.next": "review next 审查 未审阅 下一个",
+  "review.toggle": "review reviewed 已读 已看 审查",
   "diff.hunk.prev": "hunk previous 上一块 改动块",
   "diff.hunk.next": "hunk next 下一块 改动块",
   "view.find": "find search filter 查找 过滤",

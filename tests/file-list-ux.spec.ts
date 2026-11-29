@@ -154,40 +154,47 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     expect(filterBtn.getAttribute("data-active")).toBeNull();
   });
 
-  it("状态筛选与搜索、目录模式、隐藏已审阅组合生效，无匹配时给出带清除按钮的空状态", async () => {
-    const { rerender } = renderList({
+  it("状态筛选与搜索、目录模式组合生效，无匹配时给出带清除按钮的空状态；改动视图忽略审阅属性", async () => {
+    const onQuery = vi.fn();
+    renderList({
       query: "src/",
+      onQuery,
+      // 改动视图不再有审阅标记：即使调用方误传，也不隐藏文件、不显示进度或工具条。
       reviewed: new Set(["src/app.ts"]),
+      reviewTotal: 6,
+      reviewReviewed: 1,
       hideReviewed: true,
       onHideReviewed: vi.fn(),
+      onToggleReview: vi.fn(),
     });
 
     // 切换到目录分组模式
     await fireEvent.click(screen.getByRole("button", { name: "目录" }));
-    // 开启状态筛选「修改」：src/app.ts 虽是修改但已审阅被隐藏，命中 0 条
+    // 开启状态筛选「修改」：src/app.ts 仍然可见（隐藏已审阅在改动视图不生效）
     await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
     await fireEvent.click(screen.getByRole("menuitemradio", { name: "修改" }));
-
-    expect(screen.getByText("没有符合「修改」的文件")).toBeTruthy();
-    expect(screen.queryByText("工作区很干净")).toBeNull();
-
-    // 取消隐藏已审阅后，src/app.ts 在目录模式下恢复可见
-    await rerender({
-      files: SAMPLE_FILES,
-      selected: { path: "src/app.ts", side: "unstaged" },
-      selectedSet: [],
-      query: "src/",
-      disabled: false,
-      reviewed: new Set(["src/app.ts"]),
-      hideReviewed: false,
-      onHideReviewed: vi.fn(),
-      onQuery: vi.fn(),
-      onSelect: vi.fn(),
-      onStage: vi.fn(),
-      onUnstage: vi.fn(),
-    });
     expect(screen.getAllByRole("option").map((el) => el.getAttribute("aria-label"))).toEqual(["src/app.ts"]);
     expect(document.querySelector(".dir-name")?.textContent).toContain("src");
+    expect(document.querySelector(".review-count")).toBeNull();
+    expect(screen.queryByRole("button", { name: "审阅工具" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /已审阅/ })).toBeNull();
+
+    // 换成「新增与未跟踪」：关键词与状态筛选叠加
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "新增与未跟踪" }));
+    expect(screen.getAllByRole("option").map((el) => el.getAttribute("aria-label"))).toEqual(["src/new-untracked.ts"]);
+  });
+
+  it("状态筛选与关键词没有交集时给出带清除按钮的空状态", async () => {
+    const onQuery = vi.fn();
+    renderList({ query: "docs/", onQuery });
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "修改" }));
+    expect(screen.getByText("没有符合「修改」的文件")).toBeTruthy();
+    expect(screen.queryByText("工作区很干净")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(onQuery).toHaveBeenCalledWith("");
+    expect(screen.getAllByRole("option").map((el) => el.getAttribute("aria-label"))).toEqual(["docs/added.md"]);
   });
 
   it("多选 ≥2 项时展示紧凑批量操作条，排除冲突文件并支持暂存/取消暂存/放弃/复制路径/退出多选", async () => {

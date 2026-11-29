@@ -58,15 +58,11 @@
   import { showMergeAbort } from "./lib/resolve";
   import { clampWidth, FALLBACK_POLL_MS, fitPaneWidth, shouldPoll } from "./lib/layout";
   import {
-    CHANGES_SCOPE,
     beginReviewProgress,
     isReviewedIn,
     markReviewedIn,
-    reviewPaths,
-    reviewSessionSummary,
     hydrateStoredReviewProgress,
     onStoredReviewProgressChanged,
-    reviewSummaryIn,
     reviewTokens,
     taskReviewScope,
     unmarkReviewedIn,
@@ -122,7 +118,6 @@
     hasCommitSummary,
     hueOf,
     orderedRows,
-    reviewQueue,
     rowsInSelection,
     sameSelection,
     type FileNavState,
@@ -749,13 +744,11 @@
   let ahead = $derived(opened?.snapshot.branch.ahead ?? 0);
   let behind = $derived(opened?.snapshot.branch.behind ?? 0);
   /*
-   * 审阅进度（R2）：会话内本地人工记录，按 canonical worktree 与范围隔离，不写 state.json，
-   * 也不参与提交范围与 Cliora 结果。「改动」与「任务」各自保留自己的标记、隐藏与提示。
+   * 审阅进度（R2）：会话内本地人工记录，只属于审查视图的任务范围，按 canonical worktree 隔离，
+   * 不写 state.json，也不参与提交范围与 Cliora 结果。改动视图不再有审阅标记。
    */
-  let hideReviewed = $state(false);
   let taskHideReviewed = $state(false);
   let reviewBusy = $state<string | null>(null);
-  let reviewNote = $state<string | null>(null);
   let taskReviewNote = $state<string | null>(null);
   /** 任务页报告的已解析范围：只有后端校验过的起点与 HEAD 才能作为任务快照 token 的依据。 */
   let taskScope = $state.raw<TaskScopeSnapshot | null>(null);
@@ -815,7 +808,6 @@
     nextId: () => nextId(),
     notice: (message, tone) => notice(message, tone),
     showError: (error) => showError(error),
-    setReviewNote: (message) => (reviewNote = message),
     setTaskReviewNote: (message) => (taskReviewNote = message),
     // 逐文件撤销原因记到当前来源的工作台状态里：队列行上说明「内容变化 / 路径消失 / 无法确认」。
     setTaskReviewInvalidations: (items) => {
@@ -840,29 +832,16 @@
   let taskReviewNav = $state.raw<ReviewQueueState | null>(null);
   /** 审查队列控制面：筛选段、可见/总计与「标记并继续」。进度只按这里的真实总数计算。 */
   let taskQueue = $state.raw<ReviewQueueControl | null>(null);
-  let changesTarget = $derived<ReviewTarget | null>(
-    opened ? { worktree: opened.summary.path, scope: CHANGES_SCOPE } : null,
-  );
   let taskTarget = $derived<ReviewTarget | null>(
     taskScope ? { worktree: taskScope.worktree, scope: taskReviewScope(taskScope.baselineOid) } : null,
   );
-  let reviewedSet = $derived(new Set(changesTarget ? Object.keys(reviewTokens(changesTarget)) : []));
   let taskReviewedSet = $derived(new Set(taskTarget ? Object.keys(reviewTokens(taskTarget)) : []));
-  let reviewCounts = $derived(
-    reviewSummaryIn(changesTarget ?? { worktree: "", scope: CHANGES_SCOPE }, opened ? reviewPaths(opened.snapshot.files) : []),
-  );
   /** 任务净差异是否就是当前审阅对象：审查视图里有任务范围请求时成立。 */
   let inTask = $derived(workspaceView === "review" && taskRequest !== null);
-  let activeReviewedSet = $derived(inTask ? taskReviewedSet : reviewedSet);
   /** 命令与按钮作用的文件：任务视图用任务页自己的选择，改动视图用改动列表的选择。 */
   let activeSelectedPath = $derived(inTask ? taskSelectedPath : (selected?.path ?? null));
-  let changesReviewNav = $derived.by<ReviewQueueState | null>(() => {
-    if (!opened) return null;
-    return reviewQueue(orderedRows(opened.snapshot.files, fileQuery), reviewedSet, selected, goToFile);
-  });
-  let activeReviewNav = $derived(
-    inTask ? taskReviewNav : workspaceView === "changes" ? changesReviewNav : null,
-  );
+  /** 未审阅导航与已看标记只在审查视图里成立：改动视图没有审阅队列。 */
+  let activeReviewNav = $derived(inTask ? taskReviewNav : null);
 
   /*
    * 审查工作台（R1、R6、R7）：审查目标、来源菜单、完成栏模型与关闭确认都从这里派生。
@@ -1254,13 +1233,9 @@
           prevReason: activeReviewNav.prevReason,
           nextReason: activeReviewNav.nextReason,
           toggleReason: activeSelectedPath ? (reviewBusy === activeSelectedPath ? "正在确认这个文件的快照" : null) : "先选择一个文件",
-          reviewed: activeSelectedPath ? activeReviewedSet.has(activeSelectedPath) : false,
-          hideReason: null,
-          hidden: inTask ? taskHideReviewed : hideReviewed,
+          reviewed: activeSelectedPath ? taskReviewedSet.has(activeSelectedPath) : false,
           remaining: activeReviewNav.remaining,
           total: activeReviewNav.total,
-          scope: inTask ? "task" : "changes",
-          ...(inTask && taskQueue ? { markNextReason: taskQueue.markNextReason, filter: taskQueue.filter } : {}),
         }
       : null,
     fileStage: { path: activeFileStage.path, side: activeFileStage.side, reason: null, otherSide: activeFileStage.otherSide },
@@ -1490,19 +1465,7 @@
         activeReviewNav?.onNext();
         return;
       case "review.toggle":
-        if (activeSelectedPath) void toggleReviewed(activeSelectedPath);
-        return;
-      case "review.markNext":
-        if (inTask) taskQueue?.markNext();
-        return;
-      case "review.filter.all":
-      case "review.filter.unreviewed":
-      case "review.filter.commented":
-        if (inTask) taskQueue?.setFilter(id.slice("review.filter.".length) as ReviewQueueControl["filter"]);
-        return;
-      case "review.hide":
-        if (inTask) taskHideReviewed = !taskHideReviewed;
-        else hideReviewed = !hideReviewed;
+        if (inTask && activeSelectedPath) void toggleReviewed(activeSelectedPath);
         return;
       case "stage.file":
         if (activeSelectedPath) void stagePath(activeSelectedPath);
@@ -2048,7 +2011,6 @@
     setAbbrevLength(next.abbrevLength);
     beginReviewProgress(next.summary.path);
     if (next.remoteReviewProgress) hydrateStoredReviewProgress(next.summary.path, next.remoteReviewProgress);
-    reviewNote = null;
     selectedSet = context?.selectedSet ?? [];
     degraded = next.watchDegraded;
     const groups = groupFiles(next.snapshot.files);
@@ -2106,7 +2068,6 @@
     live = `已打开 ${next.summary.name}`;
     void probeMerge();
     void loadSelectedDiff();
-    void reverifyReviewed();
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
     if (keptDrafts.length > 0) {
@@ -2117,7 +2078,7 @@
   onDestroy(onStoredReviewProgressChanged((worktree, progress) => {
     if (!isRemoteRepositoryKey(worktree)) return;
     void api.saveRemoteReviewProgress(worktree, progress).catch((error) => {
-      if (opened?.summary.path === worktree) reviewNote = `审阅进度未保存。${normalizeError(error).message}`;
+      if (opened?.summary.path === worktree) taskReviewNote = `审阅进度未保存。${normalizeError(error).message}`;
     });
   }));
 
@@ -2253,7 +2214,6 @@
       // 外部完成或开始合并时只有刷新能发现，提示不能停在旧状态。
       void probeMerge();
       await loadSelectedDiff();
-      void reverifyReviewed();
       return true;
     } catch (error) {
       if (epoch === repositoryEpoch && opened?.summary.path === current.summary.path) showError(error);
@@ -2894,12 +2854,6 @@
     opened = { ...opened, snapshot, generation: snapshot.generation };
     settleSelection(createSelectionResolver(snapshot.files, true));
     void loadSelectedDiff();
-    void reverifyReviewed();
-  }
-
-  /** 改动范围的审阅进度重验（实现见 review-actions）。 */
-  function reverifyReviewed(): Promise<void> {
-    return reviewActions.reverifyReviewed();
   }
 
   /**
@@ -2935,17 +2889,6 @@
     return reviewActions.prepareFeedback();
   }
 
-  /** 当前视图的审阅范围：任务视图用任务页解析出的范围，改动视图固定为当前未提交改动。 */
-  function activeReviewTarget(): ReviewTarget | null {
-    if (inTask) return taskTarget;
-    return changesTarget;
-  }
-
-  /**
-   * 标记 / 撤销整文件已审阅：只读确认快照，不暂存、不提交、不写 state.json。
-   * 任务范围用 task_review_token（绑定 worktree、起点与这条路径的最终净内容），
-   * 改动范围沿用 repository_review_token。
-   */
   /** 「标记并继续」的标记步骤：已标记的不再切换；返回当前范围里这条路径是否已审阅。 */
   async function markTaskReviewed(path: string): Promise<boolean> {
     const target = taskTarget;
@@ -2955,29 +2898,29 @@
     return Boolean(after && after.worktree === target.worktree && after.scope === target.scope && isReviewedIn(after, path));
   }
 
+  /**
+   * 标记 / 撤销整文件已审阅：只属于审查视图的任务范围，只读确认快照，不暂存、不提交、不写 state.json。
+   * token 来自 task_review_token（绑定 worktree、起点与这条路径的最终净内容）。
+   */
   async function toggleReviewed(path: string): Promise<void> {
     const current = opened;
-    const target = activeReviewTarget();
-    if (!current || !target) return;
-    const scope = target.scope === CHANGES_SCOPE ? null : taskScope;
+    const target = taskTarget;
+    const scope = taskScope;
+    if (!current || !target || !scope) return;
     const note = (message: string | null) => {
-      if (scope) taskReviewNote = message;
-      else reviewNote = message;
+      taskReviewNote = message;
     };
     if (isReviewedIn(target, path)) {
       unmarkReviewedIn(target, path);
       note(null);
       return;
     }
-    if (target.scope !== CHANGES_SCOPE && !scope) return;
     reviewBusy = path;
     note(null);
     try {
-      const result = scope
-        ? await api.taskReviewToken(scope.worktree, scope.baselineOid, scope.headOid, path, current.generation, nextId())
-        : await api.repositoryReviewToken(current.summary.path, path, current.generation, nextId());
+      const result = await api.taskReviewToken(scope.worktree, scope.baselineOid, scope.headOid, path, current.generation, nextId());
       // 确认期间换了范围或仓库：这次结果不属于当前范围，不能拿来标记。
-      const after = activeReviewTarget();
+      const after = taskTarget;
       if (!after || after.worktree !== target.worktree || after.scope !== target.scope) return;
       if (opened?.summary.path !== current.summary.path) return;
       if (result.state !== "current" || !result.token) {
@@ -5953,7 +5896,6 @@
       switchNote={pending !== null && SWITCH_INTERRUPTIBLE.has(pending) ? "正在进行远程操作；切到其他仓库会先停止它，本地提交不受影响。" : null}
       actionReason={writeLocked ? switchBlockedReason(commandState) : null}
       worktreeReason={commandAvailable(commandById("branch.worktree")!, commandState) ? null : commandReason(commandById("branch.worktree")!, commandState)}
-      reviews={reviewSessionSummary()}
       onSelect={(path, anchor) => {
         closeSwitcher();
         void openRecent(path, undefined, anchor);
@@ -6146,15 +6088,6 @@
                   onUnstageAll={unstagePaths}
                   onResolve={(path) => (path ? openConflict(path) : runCommand("task.merge"))}
                   onContextMenu={fileContextMenu}
-                  reviewed={reviewedSet}
-                  reviewTotal={reviewCounts.total}
-                  reviewReviewed={reviewCounts.reviewed}
-                  {hideReviewed}
-                  onHideReviewed={(next) => (hideReviewed = next)}
-                  onToggleReview={(path) => void toggleReviewed(path)}
-                  {reviewBusy}
-                  {reviewNote}
-                  reviewNav={changesReviewNav}
                 />
                 <CommitDraft
                   branch={branchText}
@@ -6275,9 +6208,6 @@
                   onResolve={() => {
                     if (selected) openConflict(selected.path);
                   }}
-                  reviewed={selected ? reviewedSet.has(selected.path) : false}
-                  reviewBusy={selected ? reviewBusy === selected.path : false}
-                  onToggleReview={selected ? () => void toggleReviewed(selected!.path) : undefined}
                   onEdit={changesEditPath
                     ? (line) => {
                         if (changesEditPath) void editInFiles(changesEditPath, line, "changes", "unstaged");

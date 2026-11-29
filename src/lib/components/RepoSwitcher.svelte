@@ -84,7 +84,6 @@
     type WorktreeListRow,
     type WorktreeRow,
   } from "../recent";
-  import type { WorktreeReviewSummary } from "../review-progress.svelte";
   import type { IconName } from "../icons";
   import type { RecentRepo } from "../types";
   import { hueOf, repoBadgeLetters } from "../ui";
@@ -112,8 +111,6 @@
     actionReason: string | null;
     /** 「新建工作区」不可用的原因；当前仓库是远端仓库或没有打开仓库时不显示这个入口。 */
     worktreeReason?: string | null;
-    /** 当前会话已有的跨 worktree 审阅进度；没有记录的工作区不虚构完成度。 */
-    reviews?: WorktreeReviewSummary[];
     onSelect: (path: string, anchor?: string) => void;
     onForget: (path: string) => void;
     onCopyPath: (path: string) => void;
@@ -133,7 +130,6 @@
     switchNote = null,
     actionReason,
     worktreeReason = null,
-    reviews = [],
     onSelect,
     onForget,
     onCopyPath,
@@ -229,17 +225,10 @@
     activeKey = row ? normalizeRepoPath(row.path) : null;
   }
 
-  /** 当前会话已审阅条数按规范化路径索引：没有记录就是 0 条，不是完成度。 */
-  let reviewedTotals = $derived.by(() => {
-    const totals: Record<string, number> = {};
-    for (const summary of reviews) totals[normalizeRepoPath(summary.path)] = summary.reviewedTotal;
-    return totals;
-  });
-
   let groups = $derived.by(() => {
     void headsVersion;
     void itemsVersion;
-    return buildWorktreeGroups(repos, knownHeads, visibleItems, currentPath, reviewedTotals, confirmedItems);
+    return buildWorktreeGroups(repos, knownHeads, visibleItems, currentPath, {}, confirmedItems);
   });
   let filtered = $derived(filterWorktreeGroups(groups, searchTerm, filter));
   let flat = $derived(flattenWorktreeGroups(filtered));
@@ -516,7 +505,6 @@
     if ((row.behind ?? 0) > 0) parts.push(`待拉取 ${row.behind}`);
     if (row.upstream) parts.push(`上游 ${row.upstream}`);
     parts.push(remoteText(row));
-    if (row.reviewed > 0) parts.push(`已审阅 ${row.reviewed}`);
     parts.push(statusTimeText(row));
     if (row.stale) parts.push("可能已过期");
     return parts.join("，");
@@ -687,7 +675,6 @@
                     {#if (view.behind ?? 0) > 0 || (view.ahead ?? 0) > 0}
                       <span class="rs-chip sync" aria-hidden="true">{#if (view.behind ?? 0) > 0}<span>↓{view.behind}</span>{/if}{#if (view.ahead ?? 0) > 0}<span class="up">↑{view.ahead}</span>{/if}</span>
                     {/if}
-                    {#if view.reviewed > 0}<span class="rs-chip accent" aria-hidden="true"><Icon name="eye" size={11} />{view.reviewed}</span>{/if}
                   </span>
                   {#if view.current}<span class="switcher-current rs-current" aria-hidden="true">当前</span>{/if}
                 </div>
@@ -765,7 +752,6 @@
   .rs-chip { display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--surface-3); color: var(--fg-muted); font: 600 11px/1 var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .rs-chip.warn { background: var(--warning-soft); color: var(--warning-text); }
   .rs-chip.danger { background: var(--danger-soft); color: var(--danger-text); }
-  .rs-chip.accent { background: var(--accent-softer); color: var(--accent-text); }
   .rs-chip.muted { background: transparent; color: var(--fg-subtle); font-family: var(--font); font-weight: var(--weight-normal); }
   .rs-chip.sync { background: var(--info-soft); color: var(--info-text); gap: 5px; }
   .rs-chip.sync .up { color: var(--accent-text); }

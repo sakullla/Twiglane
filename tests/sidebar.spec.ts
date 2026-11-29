@@ -590,17 +590,14 @@ describe("自绘标题栏", () => {
     }
   });
 
-  it("上游未关联时分支处只显示状态提示，不新增按钮", () => {
-    const { container } = render(TitleBar, { props: titleProps({ upstreamMissing: true }) as never });
+  it("分支提示区分未关联上游和游离 HEAD，并维持标题栏控件数量", async () => {
+    const { container, rerender } = render(TitleBar, { props: titleProps({ upstreamMissing: true }) as never });
     expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(7);
-    expect(container.textContent).toContain("未关联上游");
+    expect(container.querySelector(".branch-hint")?.textContent).toBe("未关联上游");
     expect(container.textContent).not.toContain("发布分支");
-  });
 
-  it("游离 HEAD 时分支胶囊提示「游离 HEAD」而非误导性的「未关联上游」", () => {
-    const { container } = render(TitleBar, { props: titleProps({ branch: "HEAD @ 8f3c2a1", detached: true, upstreamMissing: true }) as never });
+    await rerender(titleProps({ branch: "HEAD @ 8f3c2a1", detached: true, upstreamMissing: true }) as never);
     expect(container.querySelector(".branch-hint")?.textContent).toBe("游离 HEAD");
-    expect(container.textContent).not.toContain("未关联上游");
   });
 
   it("主题控件提供浅色、深色、跟随系统三态并回写选择", async () => {

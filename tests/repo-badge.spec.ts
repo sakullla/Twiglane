@@ -343,28 +343,29 @@ describe("外壳接线", () => {
     return event;
   }
 
-  it("文本框聚焦时忽略搜索和提交，焦点离开后这两条快捷键恢复", async () => {
+  it("打开仓库后，搜索与提交快捷键在编辑时让路，离开输入框后恢复", async () => {
     const menu = new Map<string, () => void>();
     mocks.listenEvent.mockImplementation(async (name: string, handler: () => void) => {
       if (name === "menu-search" || name === "menu-commit") menu.set(name, handler);
       return () => {};
     });
     render(App);
-    await screen.findByText("kite-web");
+    await fireEvent.click(await screen.findByText(webPath));
+    const draft = await screen.findByRole("textbox", { name: "提交说明草稿" });
     await waitFor(() => expect(menu.get("menu-search")).toBeTypeOf("function"));
     expect(menu.get("menu-commit")).toBeTypeOf("function");
 
-    const area = document.createElement("textarea");
     const field = document.createElement("input");
-    document.body.append(area, field);
-    for (const entry of [area, field]) {
+    document.body.append(field);
+    for (const entry of [draft, field]) {
       entry.focus();
       for (const name of ["a", "c", "x", "v", "z", "k"]) {
         const event = key(entry, name, { ctrl: true });
         expect(event.defaultPrevented, `${entry.tagName} ${name}`).toBe(false);
       }
-      const enter = key(entry, "Enter", { meta: true });
-      expect(enter.defaultPrevented, entry.tagName).toBe(false);
+      for (const mods of [{ ctrl: true }, { meta: true }]) {
+        expect(key(entry, "Enter", mods).defaultPrevented, entry.tagName).toBe(false);
+      }
       menu.get("menu-search")!();
       menu.get("menu-commit")!();
       expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
@@ -372,36 +373,20 @@ describe("外壳接线", () => {
       expect(mocks.commitChanges).not.toHaveBeenCalled();
     }
 
-    const plain = document.createElement("button");
-    document.body.append(plain);
-    plain.focus();
-    const openSearch = key(plain, "k", { ctrl: true });
-    expect(openSearch.defaultPrevented).toBe(true);
-    expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
-  });
-
-  it("已打开仓库时，提交说明里的菜单提交不执行，焦点离开后才提示", async () => {
-    const menu = new Map<string, () => void>();
-    mocks.listenEvent.mockImplementation(async (name: string, handler: () => void) => {
-      if (name === "menu-commit") menu.set(name, handler);
-      return () => {};
-    });
-    render(App);
-    await screen.findByText(webPath);
-    await fireEvent.click(screen.getByText(webPath));
-    const draft = await screen.findByRole("textbox", { name: "提交说明草稿" });
-    draft.focus();
-    const enter = key(draft, "Enter", { ctrl: true });
-    expect(enter.defaultPrevented).toBe(false);
-    await waitFor(() => expect(menu.get("menu-commit")).toBeTypeOf("function"));
-    menu.get("menu-commit")!();
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(mocks.commitChanges).not.toHaveBeenCalled();
-
-    screen.getByRole("button", { name: "当前仓库 kite-web" }).focus();
+    field.remove();
+    const repo = screen.getByRole("button", { name: "当前仓库 kite-web" });
+    repo.focus();
     menu.get("menu-commit")!();
     expect((await screen.findByRole("alert")).textContent).toContain("请先填写提交摘要。");
     expect(mocks.commitChanges).not.toHaveBeenCalled();
+
+    expect(key(repo, "k", { ctrl: true }).defaultPrevented).toBe(true);
+    const palette = await screen.findByRole("dialog", { name: "命令面板" });
+    await fireEvent.keyDown(palette, { key: "Escape" });
+    await waitFor(() => expect(palette.isConnected).toBe(false));
+    repo.focus();
+    menu.get("menu-search")!();
+    expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
   });
 
   it("三处徽标能区分同前缀仓库，设置修改会按 camelCase 写回", async () => {

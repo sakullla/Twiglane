@@ -96,8 +96,7 @@ pub fn run() {
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
             app.manage(Arc::new(workspaces::Discovery::default()));
             let store = AppStore::open(dir.join("state.json"));
-            // 主窗口在读到已保存主题之后再创建：首帧前注入主题，避免先闪一次相反配色。
-            create_main_window(app, store.snapshot().theme)?;
+            let theme = store.snapshot().theme;
             let backend = Arc::new(Backend::new(
                 store,
                 RealRunner::default(),
@@ -118,6 +117,7 @@ pub fn run() {
             ))));
             // cliora 审查来源只在内存里：返回时按它读取真实工作区状态。
             app.manage(cliora::ReviewSources::default());
+            create_main_window(app, theme)?;
             // 启动 20 秒后静默检查一次更新：失败不打断当前版本使用。
             let update_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -616,13 +616,38 @@ fn create_main_window<R: Runtime>(app: &tauri::App<R>, theme: Theme) -> tauri::R
     else {
         return Ok(());
     };
-    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
         .initialization_script(theme_boot_script(theme));
-    builder = match theme {
+    let builder = match theme {
         Theme::Light => builder.background_color(LIGHT_BACKGROUND),
         Theme::Dark => builder.background_color(DARK_BACKGROUND),
-        // 跟随系统：Rust 侧不解析系统外观，底色交给首帧脚本解析后的样式。
         Theme::System => builder,
+    };
+    #[cfg(windows)]
+    let builder = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tauri::webview::PageLoadEvent;
+
+        let shown = AtomicBool::new(false);
+        builder.visible(false).on_page_load(move |window, page| {
+            if page.event() != PageLoadEvent::Finished
+                || page.url().scheme() == "about"
+                || shown.swap(true, Ordering::Relaxed)
+            {
+                return;
+            }
+            if matches!(theme, Theme::System) {
+                let background = match window.theme() {
+                    Ok(tauri::Theme::Light) => LIGHT_BACKGROUND,
+                    _ => DARK_BACKGROUND,
+                };
+                let _ = window.set_background_color(Some(background));
+            }
+            // 自绘标题栏负责显示菜单。隐藏原生菜单栏，保留它注册的快捷键。
+            let _ = window.hide_menu();
+            let _ = window.show();
+            let _ = window.set_focus();
+        })
     };
     builder.build()?;
     Ok(())
@@ -631,6 +656,11 @@ fn create_main_window<R: Runtime>(app: &tauri::App<R>, theme: Theme) -> tauri::R
 /// 通过链接唤起时把主窗口带到前台：先显示、取消最小化，再请求焦点。
 pub(crate) fn bring_to_front<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
+        // 首次加载完成时会显示并聚焦窗口。此时到达的深链接照常交给前端处理。
+        #[cfg(windows)]
+        if matches!(window.is_visible(), Ok(false)) && matches!(window.is_minimized(), Ok(false)) {
+            return;
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();

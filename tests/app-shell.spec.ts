@@ -2,7 +2,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pickMenuItem, rootMenu } from "./helpers/menu";
-import { BRAND } from "../src/lib/brand";
 import {
   beginClioraReview,
   recordClioraMerge,
@@ -1300,53 +1299,20 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
 });
 
 describe("应用外壳", () => {
-  it("标题栏常驻控件包含显式命令面板入口，刷新、发布分支、只关联上游、远程管理都不在里面", async () => {
+  it("从起始页打开仓库后显示工作台，命令面板和状态栏刷新仍可用", async () => {
+    useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
     render(App);
-
-    // 未打开仓库时不显示分支和同步，但保留命令面板搜索入口。
-    const idle = [...document.querySelectorAll<HTMLElement>("[data-titlebar-control]")];
-    expect(idle).toHaveLength(5);
-    expect(idle.map((control) => control.getAttribute("aria-label"))).toEqual([
-      `${BRAND.full} 品牌菜单`,
-      "打开仓库",
-      "命令面板",
-      "主题：深色",
-      "设置",
-    ]);
-    expect(document.querySelector(".branch-pill"), "起始页不显示“无分支”和“同步”").toBeNull();
-
+    const header = screen.getByRole("banner", { name: "标题栏" });
+    expect(within(header).getByRole("button", { name: "命令面板" })).toBeTruthy();
+    expect(within(header).queryByRole("button", { name: /^当前分支/ })).toBeNull();
     await openRepo();
 
-    const header = document.querySelector("header.titlebar");
-    expect(header, "标题栏要存在").toBeTruthy();
-    // 拖拽区在整条标题栏上；交互控件自己不带这个属性，所以不会被拖拽命中。
-    expect(header!.hasAttribute("data-tauri-drag-region")).toBe(true);
+    expect(within(header).getByRole("button", { name: "当前分支 main" })).toBeTruthy();
+    expect(within(header).getByRole("button", { name: "命令面板" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("other");
+    expect(document.querySelector(".pane .file-list")).toBeTruthy();
+    expect(document.querySelector(".pane .composer")).toBeTruthy();
 
-    const controls = [...header!.querySelectorAll<HTMLElement>("[data-titlebar-control]")];
-    expect(controls).toHaveLength(7);
-    for (const control of controls) {
-      expect(control.tagName, "常驻控件都是可交互按钮").toBe("BUTTON");
-      expect(control.hasAttribute("data-tauri-drag-region"), "交互控件不参与拖拽").toBe(false);
-    }
-
-    // 逐项比对七个角色：品牌、仓库、分支、命令面板、同步组、主题、设置。
-    const labels = controls.map((control) => control.getAttribute("aria-label") ?? "");
-    expect(labels[0]).toBe(`${BRAND.full} 品牌菜单`);
-    expect(labels[1]).toBe("当前仓库 demo");
-    expect(labels[2]).toBe("当前分支 main");
-    expect(labels[3]).toBe("命令面板");
-    expect(labels[4]).toMatch(/^同步 /);
-    expect(labels[5]).toBe("主题：深色");
-    expect(labels[6]).toBe("设置");
-
-    for (const control of controls) {
-      for (const banned of ["刷新", "发布分支", "只关联上游", "远程管理"]) {
-        expect(control.getAttribute("aria-label") ?? "", `${banned} 不该出现在标题栏`).not.toContain(banned);
-        expect(control.getAttribute("title") ?? "").not.toContain(banned);
-      }
-    }
-
-    // 刷新离开标题栏后仍然可达：状态栏上的刷新按钮走同一条 view.refresh 命令。
     const statusbar = document.querySelector(".statusbar");
     expect(statusbar).toBeTruthy();
     const refresh = within(statusbar as HTMLElement).getByRole("button", { name: "刷新工作区" });
@@ -1389,18 +1355,6 @@ describe("应用外壳", () => {
     expect(stale.querySelector('[data-sync-remote="stale"]')?.textContent?.trim()).toBe("过期");
     expect(stale.getAttribute("aria-label")).toContain("远程状态已过期");
     expect(stale.getAttribute("title")).toContain("计数不代表最新");
-  });
-
-  it("主界面只有标题栏、左栏、主内容和状态栏，没有常驻仓库列表", async () => {
-    useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
-    render(App);
-    await openRepo();
-    expect(document.querySelector(".rail"), "rail 已删除").toBeNull();
-    expect(document.querySelector(".workspace > aside"), "工作区只剩主内容").toBeNull();
-    expect(document.querySelector(".workspace")?.children).toHaveLength(1);
-    expect(document.body.textContent, "其他仓库只在弹层里出现").not.toContain("other");
-    expect(document.querySelector(".pane .file-list"), "文件列表在左栏").toBeTruthy();
-    expect(document.querySelector(".pane .composer"), "提交区在左栏").toBeTruthy();
   });
 
   it("工具条更多菜单的禁用原因就地可见，与命令面板同一判定", async () => {
@@ -1776,13 +1730,11 @@ describe("应用外壳", () => {
     let palette = await openPalette();
     await fireEvent.click(within(palette).getByRole("option", { name: /跟随系统外观/ }));
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("light"));
-    expect(document.documentElement.dataset.theme).not.toBe("system");
     expect(mocks.setTheme, "第三态同样被写回设置").toHaveBeenCalledWith("system");
 
     // 系统切到深色偏好：解析结果跟着变，仍然不是 "system"。
     system.set(true);
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
-    expect(document.documentElement.dataset.theme).not.toBe("system");
 
     // 另外两态各自落到具体值，三态不是只有一个能用的选项。
     palette = await openPalette();

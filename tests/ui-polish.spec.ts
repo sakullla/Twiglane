@@ -355,7 +355,7 @@ describe("UI/UX 交互与视觉细节", () => {
       // 审查视图的状态点：警告时从圆点换成方块（形状），不只换颜色。
       const review = css("review.css");
       expect(declarations(review, ".view-review-dot")).toMatch(/border-radius:\s*50%/);
-      expect(declarations(review, '.view-review-dot[data-tone="warn"]')).toMatch(/border-radius:\s*3px/);
+      expect(declarations(review, '.view-review-dot[data-tone="warn"]')).toMatch(/border-radius:\s*var\(--radius-xs\)/);
     });
   });
 

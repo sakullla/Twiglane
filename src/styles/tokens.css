@@ -39,11 +39,17 @@
   --space-32: 32px;
 
   /* 字阶与字重、行高 */
+  /* 字阶 11/12/13/14/16/20，另有两档特例：
+     --text-micro 只给方框内的单字形（状态字母、kbd、空白符标签），不承担正文；
+     --text-display 只给起始页品牌字与 Markdown 一级标题这类展示文字。 */
+  --text-micro: 10px;
   --text-xs: 11px;
   --text-sm: 12px;
   --text-base: 13px;
-  --text-md: 15px;
-  --text-lg: 20px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-display: 28px;
   --weight-normal: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
@@ -58,9 +64,13 @@
   --text-section-title: var(--text-base);
 
   /* 动效时长与缓动（丝滑弹簧感，减少动效下由 base.css 自动关闭） */
-  --duration-fast: 130ms;
+  --duration-fast: 120ms;
   --duration-base: 200ms;
   --duration-slow: 260ms;
+  /* 无限循环动画的单圈周期：转圈、进度条扫光、骨架屏呼吸。 */
+  --duration-spin: 0.7s;
+  --duration-loop: 1.1s;
+  --duration-shimmer: 1.4s;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   /* 微交互统一过渡与轻按反馈：所有按钮、表单、标签页与卡片共用同一套节奏。 */
@@ -108,15 +118,20 @@
   --z-modal: 50;
   --z-toast: 60;
 
-  /* 圆角、字体栈 */
-  --radius-xs: 5px;
-  --radius-sm: 7px;
-  --radius: 9px;
-  --radius-lg: 13px;
-  --radius-xl: 18px;
+  /* 圆角刻度 6/8/10/14 + 胶囊；--radius-hair / --radius-xs 只给行内标记、复选框、kbd
+     这类十几像素的小件，避免大圆角把它们磨成圆点。 */
+  --radius-hair: 2px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+  /* 字体栈：Inter / JetBrains Mono 可变字体随包加载（src/main.ts 引入 @fontsource-variable），
+     系统字体只作 CJK 与加载失败时的回退。 */
   --font: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
   /* 等宽字体本身不含中文字形：末尾补上各平台的无衬线中文字体，否则代码、差异与终端里的中文会落到浏览器默认的衬线体（宋体）。 */
-  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, "Liberation Mono", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans Mono CJK SC", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei Mono", monospace;
+  --mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, "Liberation Mono", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans Mono CJK SC", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei Mono", monospace;
 }
 
 /* 浅色主题配色 */
@@ -124,15 +139,15 @@
 [data-theme="light"] {
   color-scheme: light;
   /* 现代净瓷中性灰（饱和度 ≤13%）：干净通透的明度阶梯 + 柔和环境阴影 + 毛玻璃浮层 */
-  --bg: #f3f3f5;
+  --bg: #f4f4f6;
   --surface: #ffffff;
-  --surface-2: #f7f7f9;
-  --surface-3: #ededf0;
+  --surface-2: #f8f8f9;
+  --surface-3: #eeeff2;
   --surface-glass: rgba(255, 255, 255, 0.9);
-  --hover: rgba(20, 22, 36, 0.045);
-  --active: rgba(20, 22, 36, 0.085);
-  --border: #e5e6eb;
-  --border-strong: #d3d5dd;
+  --hover: rgba(20, 22, 36, 0.04);
+  --active: rgba(20, 22, 36, 0.08);
+  --border: #e6e7ec;
+  --border-strong: #d5d7de;
   /* 柔和控件边界：取代突兀灰框，配合表面明度差与微阴影勾勒输入与次级按钮。 */
   --control-border: #d5d7df;
   --control-border-hover: #b3b6c3;
@@ -141,28 +156,28 @@
   --fg-subtle: #555866;
   /* 弱化正文：已完成/已标记等非活动行的主文字（如冲突侧栏的已标记文件）。 */
   --fg-dimmed: #383a45;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: rgba(79, 70, 229, 0.1);
-  --accent-softer: rgba(79, 70, 229, 0.055);
+  --accent: #4a51d6;
+  --accent-hover: #3d43be;
+  --accent-soft: rgba(74, 81, 214, 0.1);
+  --accent-softer: rgba(74, 81, 214, 0.055);
   --accent-fg: #ffffff;
-  --accent-text: #3f36c9;
+  --accent-text: #3a40b8;
   --on-accent-soft: rgba(255, 255, 255, 0.2);
   --on-accent-line: rgba(255, 255, 255, 0.28);
   /* 成功语义 */
-  --success: #15803d;
-  --success-soft: rgba(21, 128, 61, 0.1);
-  --success-softer: rgba(21, 128, 61, 0.055);
-  --success-text: #126932;
+  --success: #1a7f44;
+  --success-soft: rgba(26, 127, 68, 0.1);
+  --success-softer: rgba(26, 127, 68, 0.055);
+  --success-text: #15693a;
   --on-success: #ffffff;
-  --danger: #dc2626;
-  --danger-hover: #b91c1c;
-  --danger-soft: rgba(220, 38, 38, 0.085);
-  --danger-text: #b4232c;
+  --danger: #d33a3a;
+  --danger-hover: #b42f2f;
+  --danger-soft: rgba(211, 58, 58, 0.085);
+  --danger-text: #b12a2f;
   --on-danger: #ffffff;
-  --warning: #b47415;
-  --warning-soft: rgba(180, 116, 21, 0.11);
-  --warning-text: #7a4b09;
+  --warning: #a86f17;
+  --warning-soft: rgba(168, 111, 23, 0.11);
+  --warning-text: #774a0b;
   --info: #0284c7;
   --info-soft: rgba(2, 132, 199, 0.09);
   --info-text: #0c5d87;
@@ -178,17 +193,16 @@
   --del-fg: #a62831;
   --hunk-bg: #eff2f8;
   --hunk-fg: #4e546b;
-  --focus: #4f46e5;
-  --focus-ring: 0 0 0 3px rgba(79, 70, 229, 0.14);
+  --focus: #4a51d6;
+  --focus-ring: 0 0 0 3px rgba(74, 81, 214, 0.16);
   --overlay: rgba(12, 15, 28, 0.36);
-  --shadow-xs: 0 1px 2px rgba(15, 20, 40, 0.045);
-  --shadow-sm: 0 1px 3px rgba(15, 20, 40, 0.065), 0 1px 2px rgba(15, 20, 40, 0.035);
+  --shadow-sm: 0 1px 2px rgba(15, 20, 40, 0.05), 0 1px 1px rgba(15, 20, 40, 0.03);
   --shadow-md: 0 0 0 1px rgba(15, 20, 40, 0.05), 0 10px 28px -8px rgba(15, 20, 40, 0.12), 0 2px 6px rgba(15, 20, 40, 0.04);
   --shadow-lg: 0 0 0 1px rgba(15, 20, 40, 0.07), 0 24px 60px -12px rgba(15, 20, 40, 0.22), 0 8px 20px -4px rgba(15, 20, 40, 0.08);
   --shadow-sticky: 0 1px 0 var(--border), 0 6px 14px -6px rgba(15, 20, 40, 0.12);
-  --brand-grad: linear-gradient(145deg, #8b84ff 0%, #4f46e5 78%);
-  --accent-grad: linear-gradient(135deg, #5d55f2 0%, #4338ca 100%);
-  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(79, 70, 229, 0.12), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(14, 165, 233, 0.08), transparent 70%);
+  --brand-grad: linear-gradient(145deg, #8a8ff5 0%, #4a51d6 78%);
+  --accent-grad: linear-gradient(135deg, #5a61e6 0%, #3d43be 100%);
+  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(74, 81, 214, 0.07), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(14, 165, 233, 0.05), transparent 70%);
   --brand-logo-fg: #ffffff;
   --brand-logo-highlight: rgba(255, 255, 255, 0.28);
   --avatar-fg: #ffffff;
@@ -260,15 +274,15 @@
 /* 深色主题配色（键集合必须与上方浅色块一致） */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0b0e;
-  --surface: #14151a;
-  --surface-2: #0f1014;
-  --surface-3: #1d1e25;
-  --surface-glass: rgba(20, 21, 26, 0.9);
+  --bg: #0c0d10;
+  --surface: #15161b;
+  --surface-2: #101115;
+  --surface-3: #1e1f26;
+  --surface-glass: rgba(21, 22, 27, 0.9);
   --hover: rgba(232, 234, 248, 0.06);
   --active: rgba(232, 234, 248, 0.1);
-  --border: #22242c;
-  --border-strong: #31333e;
+  --border: #23252d;
+  --border-strong: #32343f;
   /* 柔和控件边界：与深色表面自然融合，悬停时微亮响应。 */
   --control-border: #2d2f39;
   --control-border-hover: #454856;
@@ -277,28 +291,28 @@
   --fg-subtle: #9498a7;
   /* 弱化正文 */
   --fg-dimmed: #b9bdc9;
-  --accent: #8b85ff;
-  --accent-hover: #a19cff;
-  --accent-soft: rgba(139, 133, 255, 0.16);
-  --accent-softer: rgba(139, 133, 255, 0.085);
+  --accent: #8c93ff;
+  --accent-hover: #a3a9ff;
+  --accent-soft: rgba(140, 147, 255, 0.16);
+  --accent-softer: rgba(140, 147, 255, 0.085);
   --accent-fg: #0d0a2a;
-  --accent-text: #bfbaff;
+  --accent-text: #c0c4ff;
   --on-accent-soft: rgba(0, 0, 0, 0.15);
   --on-accent-line: rgba(0, 0, 0, 0.22);
   /* 成功语义 */
-  --success: #5bd17f;
-  --success-soft: rgba(91, 209, 127, 0.14);
-  --success-softer: rgba(91, 209, 127, 0.08);
-  --success-text: #8ce6a5;
+  --success: #5cc985;
+  --success-soft: rgba(92, 201, 133, 0.14);
+  --success-softer: rgba(92, 201, 133, 0.08);
+  --success-text: #8fdfaa;
   --on-success: #07210f;
-  --danger: #f06e78;
-  --danger-hover: #f58a92;
-  --danger-soft: rgba(240, 110, 120, 0.13);
-  --danger-text: #f79ca3;
+  --danger: #ec7279;
+  --danger-hover: #f38c92;
+  --danger-soft: rgba(236, 114, 121, 0.13);
+  --danger-text: #f5a0a6;
   --on-danger: #2a0b0e;
-  --warning: #e2ad54;
-  --warning-soft: rgba(226, 173, 84, 0.13);
-  --warning-text: #f0c378;
+  --warning: #dcae5e;
+  --warning-soft: rgba(220, 174, 94, 0.13);
+  --warning-text: #eec47e;
   --info: #58b8e0;
   --info-soft: rgba(88, 184, 224, 0.12);
   --info-text: #8ed1ec;
@@ -314,17 +328,16 @@
   --del-fg: #f5a4ab;
   --hunk-bg: rgba(140, 150, 198, 0.085);
   --hunk-fg: #aeb3c7;
-  --focus: #a19cff;
-  --focus-ring: 0 0 0 3px rgba(139, 133, 255, 0.22);
+  --focus: #a3a9ff;
+  --focus-ring: 0 0 0 3px rgba(140, 147, 255, 0.24);
   --overlay: rgba(4, 5, 10, 0.66);
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36), 0 1px 1px rgba(0, 0, 0, 0.2);
   --shadow-md: 0 0 0 1px rgba(255, 255, 255, 0.055), 0 12px 32px -8px rgba(0, 0, 0, 0.54);
   --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 28px 72px -10px rgba(0, 0, 0, 0.72), 0 8px 20px rgba(0, 0, 0, 0.4);
   --shadow-sticky: 0 1px 0 var(--border), 0 8px 18px -6px rgba(0, 0, 0, 0.55);
-  --brand-grad: linear-gradient(145deg, #aeaaff 0%, #6a63f0 78%);
-  --accent-grad: linear-gradient(135deg, #a49fff 0%, #7d76fa 100%);
-  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(139, 133, 255, 0.15), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(56, 189, 248, 0.08), transparent 70%);
+  --brand-grad: linear-gradient(145deg, #b0b4ff 0%, #6c73f0 78%);
+  --accent-grad: linear-gradient(135deg, #a3a9ff 0%, #7f86fa 100%);
+  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(140, 147, 255, 0.09), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(56, 189, 248, 0.05), transparent 70%);
   --brand-logo-fg: #ffffff;
   --brand-logo-highlight: rgba(255, 255, 255, 0.28);
   --avatar-fg: #ffffff;

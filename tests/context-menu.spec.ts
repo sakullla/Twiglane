@@ -614,7 +614,7 @@ describe("共用组件状态反馈", () => {
 
   it("状态栏暴露忙碌和警告，禁用刷新给出当前原因", async () => {
     const view = render(StatusBar, {
-      props: { hasRepo: true, sync: "已同步", busy: true, busyLabel: "提交中", warning: "远程暂不可达，本地提交仍有效", onRefresh: vi.fn() },
+      props: { hasRepo: true, busy: true, busyLabel: "提交中", warning: "远程暂不可达，本地提交仍有效", onRefresh: vi.fn() },
     });
     const busy = screen.getByRole("status", { name: "提交中" });
     expect(busy.getAttribute("aria-live")).toBe("polite");
@@ -626,8 +626,9 @@ describe("共用组件状态反馈", () => {
     expect(warning.getAttribute("aria-live")).toBeNull();
     expect(warning.getAttribute("title")).toBe("远程暂不可达，本地提交仍有效");
     expect(warning.querySelector(".sb-text")?.textContent).toBe("远程暂不可达，本地提交仍有效");
-    // 同步结论被裁切时 title 是完整结论，不是「同步状态」这种空提示。
-    expect(document.querySelector(".sb-sync")?.getAttribute("title")).toBe("已同步");
+    // 同步结论只在标题栏；状态栏的健康点 title 说出警告原因。
+    expect(document.querySelector(".sb-sync")).toBeNull();
+    expect(document.querySelector(".sb-health")?.getAttribute("title")).toBe("后台有警告：远程暂不可达，本地提交仍有效");
     const refresh = screen.getByRole("button", { name: "刷新工作区" });
     expect(refresh.hasAttribute("disabled")).toBe(true);
     expect(refresh.getAttribute("title")).toContain("当前操作完成后");

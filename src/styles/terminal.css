@@ -103,7 +103,7 @@
 .terminal-tab.active {
   background: var(--surface);
   color: var(--fg);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--shadow-sm);
 }
 .terminal-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .terminal-tab-label {
@@ -343,7 +343,7 @@
   border-radius: var(--radius-sm);
   color: var(--fg-subtle);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1;
 }
 .terminal-find-option .word { text-decoration: underline; text-underline-offset: 2px; }
@@ -365,7 +365,7 @@
   min-width: 16px;
   height: 16px;
   padding: 0 var(--space-4);
-  border-radius: 8px;
+  border-radius: var(--radius);
   display: inline-grid;
   place-items: center;
   font-size: var(--text-xs);

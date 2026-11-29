@@ -145,7 +145,7 @@ describe("标题栏分支汇总提醒", () => {
       repo: { name: "demo", path: "/work/demo" },
       branch: "main",
       theme: "dark",
-      onBrand: () => {},
+      onPalette: () => {},
       onRepo: () => {},
       onBranch: vi.fn(),
       onFetch: () => {},

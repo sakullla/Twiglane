@@ -1299,6 +1299,26 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
 });
 
 describe("应用外壳", () => {
+  it("品牌标识点击不打开命令面板，搜索框与快捷键仍能打开", async () => {
+    render(App);
+    await openRepo();
+    const header = screen.getByRole("banner", { name: "标题栏" });
+    const brand = header.querySelector<HTMLElement>(".titlebar-brand")!;
+    expect(brand).toBeTruthy();
+    expect(within(header).queryByRole("button", { name: /品牌/ })).toBeNull();
+    await fireEvent.click(brand);
+    await fireEvent.click(brand.querySelector(".brand-logo")!);
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+
+    await fireEvent.click(within(header).getByRole("button", { name: "命令面板" }));
+    expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
+    await fireEvent.keyDown(screen.getByRole("dialog", { name: "命令面板" }), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
+
+    expect(await openPalette()).toBeTruthy();
+  });
+
   it("从起始页打开仓库后显示工作台，命令面板和状态栏刷新仍可用", async () => {
     useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
     render(App);

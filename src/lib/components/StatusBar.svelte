@@ -4,14 +4,14 @@
   import { mergeNotice } from "./MergeBanner.svelte";
 
   /**
-   * 状态栏：只放同步结论、警告、忙碌和刷新。分支名在标题栏、改动数在左栏，这里不重复。
+   * 状态栏：只放后台状态（监听健康点、写入/读取中、警告、新版本、侧栏隐藏时的合并提示）与
+   * 终端、刷新入口。同步结论只在标题栏的同步按钮上，分支名在标题栏、改动数在左栏，这里都不重复。
    * 隐藏侧栏的按钮放在这里，因为左栏隐藏后它是唯一还看得见的鼠标入口。
    * 左栏隐藏时合并提示跟着看不见，这里接替它，进行中的合并始终醒目且能一键进入（R7）。
    * 新版本入口也常驻在这里（应用级提示，与是否打开仓库无关），点击进设置的应用更新分区（R1）。
    */
   interface Props {
     hasRepo: boolean;
-    sync: string;
     busy?: boolean;
     /** 忙碌时的文字：读取仓库或续读差异时说「读取中」，不把只读操作说成写入（R3）。 */
     busyLabel?: string;
@@ -40,7 +40,6 @@
 
   let {
     hasRepo,
-    sync,
     busy = false,
     busyLabel = "写入中",
     refreshing = false,
@@ -62,6 +61,16 @@
   }: Props = $props();
 
   let dotClass = $derived(degraded || warning ? "stale" : hasRepo ? "" : "off");
+  /** 健康点只说后台是否正常：监听降级、有警告、或还没有仓库。 */
+  let healthText = $derived(
+    !hasRepo
+      ? "无仓库"
+      : degraded
+        ? "文件监听已降级，改动可能需要手动刷新"
+        : warning
+          ? `后台有警告：${warning}`
+          : "后台运行正常",
+  );
   let revert = $derived(mergeOperation === "revert");
   let rebase = $derived(mergeOperation === "rebase");
   let cherryPick = $derived(mergeOperation === "cherry-pick");
@@ -86,10 +95,10 @@
       <Icon name="sidebar" size={12} />
     </button>
   {/if}
-  <!-- 同步结论被裁切时，title 给出完整读法；不再固定成「同步状态」这种没有信息量的提示。 -->
-  <span class="sb-item sb-sync" title={hasRepo ? sync : "还没有打开仓库"}>
+  <!-- 后台健康点：形状 + 颜色表达正常/降级/无仓库，完整读法在 title 与屏幕阅读器文字里。 -->
+  <span class="sb-item sb-health" title={healthText}>
     <span class={`sb-dot ${dotClass}`} aria-hidden="true"></span>
-    <span>{hasRepo ? sync : "无仓库"}</span>
+    <span class="sr-only">{healthText}</span>
   </span>
   {#if updateVersion && onOpenUpdate}
     <!-- 新版本入口循 .sb-merge 常驻按钮惯例：有 offer 就在，点开设置的应用更新分区；offer 清空即消失。 -->

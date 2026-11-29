@@ -325,13 +325,13 @@ describe("工作区状态", () => {
 describe("重新验证状态", () => {
   afterEach(() => cleanup());
 
-  it("已有内容刷新时保留同步结论，只在右下角刷新入口上安静显示刷新中，入口不可重复触发", async () => {
+  it("后台刷新时健康点保持原状，只在右下角刷新入口上安静显示刷新中，入口不可重复触发", async () => {
     const onRefresh = vi.fn();
     render(StatusBar, {
-      props: { hasRepo: true, sync: "领先 2", refreshing: true, onRefresh } as never,
+      props: { hasRepo: true, refreshing: true, onRefresh } as never,
     });
-    // 旧结论仍在原处，用户不用等刷新完成才能读到上一次结果。
-    expect(screen.getByText("领先 2")).toBeTruthy();
+    // 健康点不因后台刷新变成警告：刷新不是降级。
+    expect(document.querySelector(".statusbar .sb-dot")?.className.trim()).toBe("sb-dot");
     // 后台刷新不在左侧插一条忙碌状态，也不当实时播报区反复播报。
     expect(document.querySelector(".statusbar .sb-busy")).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
@@ -355,7 +355,6 @@ describe("重新验证状态", () => {
     render(StatusBar, {
       props: {
         hasRepo: true,
-        sync: "",
         busy: true,
         busyLabel: "读取中",
         refreshing: true,

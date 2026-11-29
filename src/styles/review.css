@@ -27,13 +27,13 @@
 
 /* 视图切换上「审查」项的状态点：形状 + 颜色，警告时换成方块，读屏读切换项名称。 */
 .view-review-dot { position: absolute; top: 4px; right: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-.view-review-dot[data-tone="warn"] { top: 2px; right: 3px; width: 11px; height: 11px; display: grid; place-items: center; border-radius: 3px; background: var(--warning-soft); color: var(--warning-text); }
+.view-review-dot[data-tone="warn"] { top: 2px; right: 3px; width: 11px; height: 11px; display: grid; place-items: center; border-radius: var(--radius-xs); background: var(--warning-soft); color: var(--warning-text); }
 
 /* ---------- 来源卡与来源菜单 ---------- */
 .review-source-card { flex: none; display: flex; flex-direction: column; gap: var(--space-6); padding: var(--space-8) var(--space-8) var(--space-6); border-bottom: 1px solid var(--border); }
-.review-source-face { display: flex; align-items: center; gap: var(--space-8); min-width: 0; padding: var(--space-6) var(--space-8); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--control-border); text-align: left; transition: var(--transition-interactive); }
+.review-source-face { display: flex; align-items: center; gap: var(--space-8); min-width: 0; padding: var(--space-6) var(--space-8); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--control-border); text-align: left; transition: var(--transition-interactive); }
 .review-source-trigger { width: 100%; color: var(--fg); }
-.review-source-trigger:hover { background: var(--hover); box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--control-border-hover); }
+.review-source-trigger:hover { background: var(--hover); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--control-border-hover); }
 .review-source-trigger[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--accent), var(--focus-ring); }
 .review-source-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .review-source-trigger > .icon { flex: none; color: var(--fg-subtle); }
@@ -46,7 +46,7 @@
 .review-source-order[data-order="最新发起"] { color: var(--accent-text); }
 .review-source-tag { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--accent-soft); color: var(--accent-text); font-weight: var(--weight-medium); }
 .review-source-progress { display: flex; align-items: center; gap: var(--space-8); min-width: 0; font-size: var(--text-xs); color: var(--fg-muted); }
-.review-source-progress-bar { position: relative; flex: 0 0 64px; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.review-source-progress-bar { position: relative; flex: 0 0 64px; height: 4px; border-radius: var(--radius-hair); background: var(--surface-3); overflow: hidden; }
 .review-source-progress-bar > span { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
 .review-source-progress-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .review-source-note { display: flex; align-items: flex-start; gap: var(--space-4); margin: 0; color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--leading-normal); }

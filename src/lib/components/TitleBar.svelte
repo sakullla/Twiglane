@@ -21,8 +21,9 @@
   /**
    * 自绘标题栏：整条为窗口拖拽区（`data-tauri-drag-region` 只落在非交互容器上），
    * 交互控件带 `data-titlebar-control`，因此不会被拖拽命中。
-   * R6：常驻交互项不超过 6 个——品牌、仓库、分支、同步组、主题、设置；没有打开仓库时
-   * 分支和同步都没有意义，不显示，只留品牌、打开仓库、主题和设置。
+   * 布局：仓库/分支｜命令搜索｜同步｜主题｜设置。品牌只是标识，不可点击（命令面板的入口
+   * 是搜索框与 ⌘K，不再在品牌上重复）。没有打开仓库时分支和同步都没有意义，不显示，
+   * 只留品牌标识、打开仓库、命令搜索、主题和设置。
    * 刷新、发布分支、只关联上游都不在这里，远程管理收在同步菜单底部。
    * 仓库与分支弹层由外壳挂载，这里只把触发按钮交出去，并显示展开状态。
    */
@@ -64,9 +65,8 @@
     onReviewOpen?: () => void;
     /** 品牌与仓库之间的上下文位（业务项目）；由外壳提供，没有项目时不占位。 */
     context?: Snippet;
-    onBrand: () => void;
-    /** 显式打开命令面板；未传时复用品牌入口行为。 */
-    onPalette?: () => void;
+    /** 打开命令面板（搜索框）。品牌标识不再承担这个入口。 */
+    onPalette: () => void;
     onRepo: (anchor: HTMLElement) => void;
     onBranch: (anchor: HTMLElement) => void;
     onFetch: () => void;
@@ -111,7 +111,6 @@
     cliora = null,
     onReviewOpen,
     context,
-    onBrand,
     onPalette,
     onRepo,
     onBranch,
@@ -295,16 +294,10 @@
   data-tauri-drag-region
 >
   <div class="titlebar-group titlebar-context" data-tauri-drag-region>
-    <button
-      type="button"
-      class="titlebar-brand"
-      data-titlebar-control
-      aria-label={`${BRAND.full} 品牌菜单`}
-      title={BRAND.tagline}
-      onclick={onBrand}
-    >
+    <!-- 品牌只是标识：不可聚焦、不响应点击，仍属于拖拽区。 -->
+    <div class="titlebar-brand" data-tauri-drag-region title={`${BRAND.full} · ${BRAND.tagline}`}>
       <BrandMark compact />
-    </button>
+    </div>
     {@render context?.()}
     <button
       type="button"
@@ -355,7 +348,7 @@
     data-titlebar-control
     aria-label="命令面板"
     title={`搜索命令、切换仓库或分支（${MODIFIER_LABEL}+K）；按 ${MODIFIER_LABEL}+/ 或 ? 查看快捷键`}
-    onclick={() => (onPalette ?? onBrand)()}
+    onclick={() => onPalette()}
   >
     <Icon name="search" size={13} />
     <span class="titlebar-palette-label">搜索或运行命令</span>

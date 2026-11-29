@@ -468,7 +468,7 @@ describe("多远程", () => {
       platform: "macos",
       upstream: "origin/main",
       remotes: ["origin", "upstream", "mirror"],
-      onBrand: vi.fn(), onRepo: vi.fn(), onBranch: vi.fn(), onFetch: vi.fn(), onPull: vi.fn(), onPush: vi.fn(),
+      onPalette: vi.fn(), onRepo: vi.fn(), onBranch: vi.fn(), onFetch: vi.fn(), onPull: vi.fn(), onPush: vi.fn(),
       onRemote: vi.fn(), onTheme: vi.fn(), onSettings: vi.fn(), onSyncOpen: vi.fn(), onPushTo: vi.fn(), onPushAll: vi.fn(), onCancelSync: vi.fn(),
       ...extra,
     };

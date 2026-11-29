@@ -411,7 +411,7 @@ describe("自绘标题栏", () => {
       repo,
       branch: "main",
       theme: "dark" as Theme,
-      onBrand: () => {},
+      onPalette: () => {},
       onRepo: () => {},
       onBranch: () => {},
       onFetch: () => {},
@@ -428,7 +428,7 @@ describe("自绘标题栏", () => {
     const { container } = render(TitleBar, { props: titleProps({ repo: null, branch: null }) as never });
     expect(container.querySelector(".branch-pill")).toBeNull();
     expect(container.querySelector(".titlebar-palette")).toBeTruthy();
-    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(5);
+    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(4);
   });
 
   it("命令面板过滤后游标归零，回车执行第一条匹配", async () => {
@@ -454,19 +454,19 @@ describe("自绘标题栏", () => {
     expect(skip).not.toHaveBeenCalled();
   });
 
-  it("常驻交互项恰好 7 个（含显式命令面板入口），且不含刷新、发布分支、只关联上游、远程管理", async () => {
+  it("常驻交互项恰好 6 个（仓库/分支｜命令搜索｜同步｜主题｜设置），且不含刷新、发布分支、只关联上游、远程管理", async () => {
     const onPalette = vi.fn();
     const { container } = render(TitleBar, { props: titleProps({ onPalette }) as never });
     const controls = [...container.querySelectorAll("[data-titlebar-control]")];
-    expect(controls).toHaveLength(7);
-    // 下拉未打开时，标题栏里的应用可交互元素也只有这 7 个（同步的三个动作收在组内菜单）；
+    expect(controls).toHaveLength(6);
+    // 下拉未打开时，标题栏里的应用可交互元素也只有这 6 个（同步的三个动作收在组内菜单）；
     // 自绘窗口按钮属于窗口装饰，不算应用交互项。
     const appButtons = [...container.querySelectorAll("button")].filter(
       (item) => item.closest(".titlebar-window-controls") === null,
     );
-    expect(appButtons).toHaveLength(7);
+    expect(appButtons).toHaveLength(6);
     const text = controls.map((item) => `${item.getAttribute("aria-label")} ${item.textContent}`).join(" ");
-    expect(text).toContain("品牌");
+    expect(text).not.toContain("品牌");
     expect(text).toContain("当前仓库");
     expect(text).toContain("当前分支");
     expect(text).toContain("命令面板");
@@ -477,6 +477,23 @@ describe("自绘标题栏", () => {
     expect(text).not.toContain("发布分支");
     expect(text).not.toContain("只关联上游");
     expect(text).not.toContain("远程管理");
+    await fireEvent.click(screen.getByRole("button", { name: "命令面板" }));
+    expect(onPalette).toHaveBeenCalledTimes(1);
+  });
+
+  it("品牌只是标识：不是按钮、不可聚焦，点击不打开命令面板；搜索框仍是命令面板入口", async () => {
+    const onPalette = vi.fn();
+    const { container } = render(TitleBar, { props: titleProps({ onPalette }) as never });
+    const brand = container.querySelector<HTMLElement>(".titlebar-brand")!;
+    expect(brand).toBeTruthy();
+    expect(brand.tagName).not.toBe("BUTTON");
+    expect(brand.closest("button")).toBeNull();
+    expect(brand.hasAttribute("data-titlebar-control")).toBe(false);
+    expect(brand.querySelector("button, [tabindex]")).toBeNull();
+    expect(brand.hasAttribute("data-tauri-drag-region"), "品牌位仍属于窗口拖拽区").toBe(true);
+    await fireEvent.click(brand);
+    await fireEvent.click(brand.querySelector(".brand-logo")!);
+    expect(onPalette).not.toHaveBeenCalled();
     await fireEvent.click(screen.getByRole("button", { name: "命令面板" }));
     expect(onPalette).toHaveBeenCalledTimes(1);
   });
@@ -592,7 +609,7 @@ describe("自绘标题栏", () => {
 
   it("分支提示区分未关联上游和游离 HEAD，并维持标题栏控件数量", async () => {
     const { container, rerender } = render(TitleBar, { props: titleProps({ upstreamMissing: true }) as never });
-    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(7);
+    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(6);
     expect(container.querySelector(".branch-hint")?.textContent).toBe("未关联上游");
     expect(container.textContent).not.toContain("发布分支");
 
@@ -614,7 +631,7 @@ describe("自绘标题栏", () => {
 
   it("Windows 自绘窗口按钮不占用常驻控制项，macOS 不留自绘按钮", () => {
     const windows = render(TitleBar, { props: titleProps({ platform: "windows" }) as never });
-    expect(windows.container.querySelectorAll("[data-titlebar-control]")).toHaveLength(7);
+    expect(windows.container.querySelectorAll("[data-titlebar-control]")).toHaveLength(6);
     expect(screen.getByRole("button", { name: "最小化窗口" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "关闭窗口" }).hasAttribute("data-titlebar-control")).toBe(false);
     windows.unmount();
@@ -626,56 +643,62 @@ describe("自绘标题栏", () => {
 });
 
 describe("状态栏", () => {
-  it("显示同步结论和刷新入口，不重复分支名、改动数和冲突数", async () => {
+  it("只保留后台状态与终端/刷新入口，不重复同步结论、分支名、改动数和冲突数", async () => {
     const onRefresh = vi.fn();
-    const { container } = render(StatusBar, { props: { hasRepo: true, sync: "领先 2", onRefresh } as never });
-    expect(screen.getByText("领先 2")).toBeTruthy();
-    // 同步结论是状态栏唯一的主读数：它挂在 .sb-sync 上，颜色比两侧按钮实一档。
-    expect(container.querySelector(".statusbar .sb-sync")?.textContent).toContain("领先 2");
+    const onToggleTerminal = vi.fn();
+    const { container } = render(StatusBar, { props: { hasRepo: true, onRefresh, onToggleTerminal } as never });
+    // 同步结论只在标题栏的同步按钮上，状态栏不再重复。
+    expect(container.querySelector(".statusbar .sb-sync")).toBeNull();
+    expect(container.querySelector(".statusbar .sb-health")?.getAttribute("title")).toBe("后台运行正常");
     const text = container.textContent ?? "";
+    expect(text).not.toMatch(/领先|落后|同步/);
     expect(text).not.toContain("改动");
     expect(text).not.toContain("冲突");
     await fireEvent.click(screen.getByRole("button", { name: "刷新工作区" }));
     expect(onRefresh).toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "展开终端" }));
+    expect(onToggleTerminal).toHaveBeenCalled();
   });
 
   it("健康态圆点保持语义绿，降级或有警告时变警告，没有仓库时熄灭", async () => {
-    const { container, rerender } = render(StatusBar, { props: { hasRepo: true, sync: "领先 2" } as never });
+    const { container, rerender } = render(StatusBar, { props: { hasRepo: true } as never });
     const dot = () => container.querySelector(".sb-dot")!.className.trim();
+    const health = () => container.querySelector(".sb-health")!.getAttribute("title");
     expect(dot()).toBe("sb-dot");
-    await rerender({ hasRepo: true, sync: "领先 2", degraded: true } as never);
+    await rerender({ hasRepo: true, degraded: true } as never);
     expect(dot()).toContain("stale");
-    await rerender({ hasRepo: true, sync: "领先 2", warning: "设置写入失败" } as never);
+    expect(health()).toContain("监听已降级");
+    await rerender({ hasRepo: true, degraded: false, warning: "设置写入失败" } as never);
     expect(dot()).toContain("stale");
-    expect(screen.getByText("设置写入失败")).toBeTruthy();
-    await rerender({ hasRepo: false, sync: "未检查远程", degraded: false, warning: null } as never);
+    expect(screen.getByText("设置写入失败", { selector: ".sb-text" })).toBeTruthy();
+    await rerender({ hasRepo: false, degraded: false, warning: null } as never);
     expect(dot()).toContain("off");
-    expect(screen.getByText("无仓库")).toBeTruthy();
+    expect(health()).toBe("无仓库");
   });
 
   it("写入中就地显示，刷新不可用", () => {
-    render(StatusBar, { props: { hasRepo: true, sync: "领先 2", busy: true, onRefresh: () => {} } as never });
+    render(StatusBar, { props: { hasRepo: true, busy: true, onRefresh: () => {} } as never });
     expect(screen.getByText("写入中")).toBeTruthy();
     expect((screen.getByRole("button", { name: "刷新工作区" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("只读的忙碌说读取中，不把读取说成写入", () => {
-    render(StatusBar, { props: { hasRepo: true, sync: "领先 2", busy: true, busyLabel: "读取中", onRefresh: () => {} } as never });
+    render(StatusBar, { props: { hasRepo: true, busy: true, busyLabel: "读取中", onRefresh: () => {} } as never });
     expect(screen.getByText("读取中")).toBeTruthy();
     expect(screen.queryByText("写入中")).toBeNull();
   });
 
   it("没有仓库时不显示刷新入口，打开仓库后出现", async () => {
     const onRefresh = vi.fn();
-    const { rerender } = render(StatusBar, { props: { hasRepo: false, sync: "", onRefresh } as never });
+    const { rerender } = render(StatusBar, { props: { hasRepo: false, onRefresh } as never });
     expect(screen.queryByRole("button", { name: "刷新工作区" })).toBeNull();
-    await rerender({ hasRepo: true, sync: "领先 2", onRefresh } as never);
+    await rerender({ hasRepo: true, onRefresh } as never);
     expect(screen.getByRole("button", { name: "刷新工作区" })).toBeTruthy();
   });
 
   it("合并提示只在左栏隐藏时出现，文案与左栏一致，点击打开合并", async () => {
     const onOpenMerge = vi.fn();
-    const base = { hasRepo: true, sync: "", conflictCount: 2, mergeInProgress: true, onOpenMerge };
+    const base = { hasRepo: true, conflictCount: 2, mergeInProgress: true, onOpenMerge };
     const { container, rerender } = render(StatusBar, { props: base as never });
     expect(container.querySelector("[data-merge-status]"), "左栏显示时不重复").toBeNull();
 
@@ -697,7 +720,6 @@ describe("状态栏", () => {
     const onOpenMerge = vi.fn();
     const base = {
       hasRepo: true,
-      sync: "",
       conflictCount: 2,
       mergeInProgress: true,
       mergeOperation: "revert",
@@ -719,14 +741,14 @@ describe("状态栏", () => {
 
   it("隐藏侧栏按钮说出下一步动作，没有仓库时不显示", async () => {
     const onToggleSidebar = vi.fn();
-    const { rerender } = render(StatusBar, { props: { hasRepo: true, sync: "", onToggleSidebar } as never });
+    const { rerender } = render(StatusBar, { props: { hasRepo: true, onToggleSidebar } as never });
     const toggle = screen.getByRole("button", { name: "隐藏侧栏" });
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     await fireEvent.click(toggle);
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
-    await rerender({ hasRepo: true, sync: "", sidebarHidden: true, onToggleSidebar } as never);
+    await rerender({ hasRepo: true, sidebarHidden: true, onToggleSidebar } as never);
     expect(screen.getByRole("button", { name: "显示侧栏" }).getAttribute("aria-expanded")).toBe("false");
-    await rerender({ hasRepo: false, sync: "", onToggleSidebar } as never);
+    await rerender({ hasRepo: false, onToggleSidebar } as never);
     expect(screen.queryByRole("button", { name: /侧栏/ })).toBeNull();
   });
 });
@@ -1446,7 +1468,7 @@ describe("外壳样式契约", () => {
     const control = Number(tokensCss.match(/--titlebar-control:\s*(\d+)px/)?.[1]);
     expect(control, "标题栏控件高度令牌必须是一个实际像素值").toBeGreaterThan(0);
     const owned: [string, string][] = [
-      [".titlebar-brand", "品牌"],
+      [".titlebar-brand", "品牌标识"],
       [".repo-switch", "仓库"],
       [".branch-pill", "分支（同步 .sync-pill 复用同一规则）"],
       [".titlebar-palette", "命令面板触发入口"],
@@ -1555,7 +1577,7 @@ describe("外壳样式契约", () => {
     expect(px("--control-pill-sm"), "紧凑小 pill 档存在").toBe(17);
 
     // 真同类才并到 token：分段主体与两处 24px 上下文、chip、ref-pill 各读对应档，不再写死像素。
-    for (const selector of [".segmented button", ".file-tools .segmented button", ".stash-files-tools .segmented button"]) {
+    for (const selector of [".segmented button", ".file-tools .segmented button", ".stash-files-tools .segmented button", ".view-switcher button"]) {
       const body = ruleBody(componentsCss, selector);
       expect(body, `${selector} 读分段 token`).toMatch(/height:\s*var\(--control-segmented\)/);
       expect(body, `${selector} 不再写死分段高度`).not.toMatch(/height:\s*\d+px/);
@@ -1567,9 +1589,10 @@ describe("外壳样式契约", () => {
     expect(refPill, "ref-pill 读紧凑小 pill token").toMatch(/height:\s*var\(--control-pill-sm\)/);
     expect(refPill).not.toMatch(/height:\s*\d+px/);
 
-    // 不同上下文意图刻意保留各自取值，不被误并进 token：工具条分段 22px、视图切换 26px。
+    // 不同上下文意图刻意保留各自取值，不被误并进 token：工具条分段 22px。
     expect(ruleBody(componentsCss, ".diff-toolbar .segmented button"), "差异工具条分段保持 22px").toMatch(/height:\s*22px/);
-    expect(ruleBody(componentsCss, ".view-switcher button"), "视图切换保持 26px").toMatch(/height:\s*26px/);
+    // 视图切换改为紧凑分段：与普通分段同高，按内容取宽，不再铺满左栏。
+    expect(ruleBody(componentsCss, ".view-switcher"), "视图切换不铺满左栏").not.toMatch(/flex:\s*1\b/);
   });
 
   /**

@@ -36,6 +36,43 @@ describe("主题与无障碍契约", () => {
     }
   });
 
+  it("尺度令牌按视觉系统取值：圆角 6/8/10/14 + 胶囊、字阶 11–20、三级阴影、120ms 快速时长", () => {
+    const shared = theme(/(?:^|\n)\s*:root\s*\{([^}]*)\}/);
+    expect(["--radius-sm", "--radius", "--radius-lg", "--radius-xl"].map((key) => shared.get(key))).toEqual(["6px", "8px", "10px", "14px"]);
+    expect(shared.get("--radius-pill")).toBe("999px");
+    expect(["--text-xs", "--text-sm", "--text-base", "--text-md", "--text-lg", "--text-xl"].map((key) => shared.get(key))).toEqual(["11px", "12px", "13px", "14px", "16px", "20px"]);
+    expect(shared.get("--duration-fast")).toBe("120ms");
+    for (const key of ["--space-4", "--space-8", "--space-12", "--space-16", "--space-24", "--space-32"]) {
+      expect(Number.parseInt(shared.get(key) ?? "", 10) % 4, key).toBe(0);
+    }
+    for (const palette of [theme(/:root,\s*\[data-theme="light"\]\s*\{([^}]*)\}/), theme(/\[data-theme="dark"\]\s*\{([^}]*)\}/)]) {
+      const shadows = [...palette.keys()].filter((key) => /^--shadow-(?:xs|sm|md|lg|xl)$/.test(key)).sort();
+      expect(shadows).toEqual(["--shadow-lg", "--shadow-md", "--shadow-sm"]);
+    }
+  });
+
+  it("样式层的圆角、字号与时长只引用令牌（百分比圆与相对 em 字号除外）", () => {
+    for (const name of ["base.css", "components.css", "layout.css", "markdown.css", "review.css", "terminal.css"]) {
+      const css = clean(read(name));
+      expect(css.match(/border(?:-[a-z]+)*-radius:\s*[^;}]*\d+(?:\.\d+)?px[^;}]*/g) ?? [], `${name} 圆角`).toEqual([]);
+      expect(css.match(/font-size:\s*\d+(?:\.\d+)?px/g) ?? [], `${name} 字号`).toEqual([]);
+      expect(css.match(/\bfont:\s*[^;}]*\d+px/g) ?? [], `${name} font 简写`).toEqual([]);
+      expect(css.match(/(?:transition|animation)[^;}]*?\b\d+(?:\.\d+)?m?s\b/g) ?? [], `${name} 时长`).toEqual([]);
+    }
+  });
+
+  it("Inter 与 JetBrains Mono 可变字体随包加载，字体栈优先引用它们", () => {
+    const main = readFileSync(path.join(root, "src/main.ts"), "utf8");
+    expect(main).toMatch(/import "@fontsource-variable\/inter\/wght\.css";/);
+    expect(main).toMatch(/import "@fontsource-variable\/jetbrains-mono\/wght\.css";/);
+    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+    expect(pkg.dependencies["@fontsource-variable/inter"]).toBeTruthy();
+    expect(pkg.dependencies["@fontsource-variable/jetbrains-mono"]).toBeTruthy();
+    const shared = theme(/(?:^|\n)\s*:root\s*\{([^}]*)\}/);
+    expect(shared.get("--font")).toMatch(/^"Inter Variable"/);
+    expect(shared.get("--mono")).toMatch(/^"JetBrains Mono Variable"/);
+  });
+
   it("主题外的布局不写死颜色，保持切换主题的能力", () => {
     for (const name of ["base.css", "components.css", "layout.css", "review.css", "terminal.css"]) {
       const css = clean(read(name));

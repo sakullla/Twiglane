@@ -72,7 +72,7 @@
     unmarkReviewedIn,
     type ReviewTarget,
   } from "./lib/review-progress.svelte";
-  import { branchLabel, commitScope, createSelectionResolver, dependencyNote, fileStageSide, filterRows, groupFiles, hasSide, retainSelection, selectionAfterEdit, syncLabel } from "./lib/labels";
+  import { branchLabel, commitScope, createSelectionResolver, dependencyNote, fileStageSide, filterRows, groupFiles, hasSide, retainSelection, selectionAfterEdit } from "./lib/labels";
   import { startDesktopMeasure } from "./lib/measure";
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
   import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
@@ -745,7 +745,6 @@
   let gitDiagnostic = $derived(git !== null && !git.available ? git.message || "Git 不可用" : null);
 
   let branchText = $derived(opened ? branchLabel(opened.snapshot.branch) : "未打开仓库");
-  let syncText = $derived(opened ? syncLabel(opened.snapshot.branch) : "未检查远程");
   let scope = $derived(opened ? commitScope(branchText, opened.snapshot.files) : { label: "", paths: [] as string[] });
   let ahead = $derived(opened?.snapshot.branch.ahead ?? 0);
   let behind = $derived(opened?.snapshot.branch.behind ?? 0);
@@ -5839,7 +5838,6 @@
     remoteBusy={pending !== null && REMOTE_PENDING.has(pending)}
     {theme}
     disabled={writeLocked}
-    onBrand={() => runCommand("palette.open")}
     onPalette={() => runCommand("palette.open")}
     openSwitcher={switcher?.kind ?? null}
     onRepo={(anchor) => toggleSwitcher("repo", anchor)}
@@ -6484,7 +6482,6 @@
 
   <StatusBar
     hasRepo={opened !== null}
-    sync={syncText}
     busy={writeLocked}
     busyLabel={pendingLabel}
     refreshing={refreshActive}

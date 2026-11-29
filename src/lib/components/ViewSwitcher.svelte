@@ -50,7 +50,7 @@
       title={reviewItem ? `${item.label}（${MODIFIER_LABEL}+${item.shortcut}）：Cliora 审查工作台${warn ? "，来源需要处理" : ""}` : `${item.label}（${MODIFIER_LABEL}+${item.shortcut}）`}
       onclick={() => onView(item.id)}
     >
-      <Icon name={item.icon} size={14} />
+      <Icon name={item.icon} size={13} />
       <span>{item.text}</span>
       {#if count > 0}<span class="count">{count}</span>{/if}
       {#if reviewItem && review}

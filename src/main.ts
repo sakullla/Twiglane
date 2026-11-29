@@ -1,6 +1,9 @@
 import { mount } from "svelte";
 import App from "./App.svelte";
 import AppContextMenu from "./lib/components/AppContextMenu.svelte";
+// 界面与等宽字体随包加载（可变字重），不依赖用户机器是否安装 Inter / JetBrains Mono。
+import "@fontsource-variable/inter/wght.css";
+import "@fontsource-variable/jetbrains-mono/wght.css";
 import "./app.css";
 import { trackInputModality } from "./lib/input-modality";
 

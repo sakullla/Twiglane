@@ -205,7 +205,7 @@ describe("仓库徽标文字", () => {
       repo: summary,
       branch: "main",
       theme: "dark" as const,
-      onBrand: () => {},
+      onPalette: () => {},
       onRepo: () => {},
       onBranch: () => {},
       onFetch: () => {},

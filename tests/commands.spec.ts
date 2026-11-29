@@ -264,8 +264,8 @@ describe("文件导航命令", () => {
 
   it("未审阅队列的三个命令读同一份状态，原因与队尾语义一致，且只在审查视图可用", () => {
     const queue = {
-      prevReason: "已经是第一个未审阅文件",
-      nextReason: "没有更多未审阅文件",
+      prevReason: "已经是第一个未看文件",
+      nextReason: "没有更多未看文件",
       toggleReason: null,
       reviewed: false,
       remaining: 2,
@@ -273,9 +273,9 @@ describe("文件导航命令", () => {
     };
     const at = state({ workspaceView: "task", review: queue });
     expect(commandAvailable(commandById("review.prev")!, at)).toBe(false);
-    expect(commandReason(commandById("review.prev")!, at)).toBe("已经是第一个未审阅文件");
+    expect(commandReason(commandById("review.prev")!, at)).toBe("已经是第一个未看文件");
     expect(commandAvailable(commandById("review.next")!, at)).toBe(false);
-    expect(commandReason(commandById("review.next")!, at)).toBe("没有更多未审阅文件");
+    expect(commandReason(commandById("review.next")!, at)).toBe("没有更多未看文件");
     expect(commandAvailable(commandById("review.toggle")!, at)).toBe(true);
     expect(commandById("review.hide")).toBeUndefined();
     // 改动视图没有审阅队列：即使状态里残留队列，三个命令也不可用。

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onDestroy, untrack, type Snippet } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { api } from "../../api";
-  import { FULL_FILE_CONTEXT, reuseDiffContent, type HunkNavReport } from "../../diff";
+  import { FULL_FILE_CONTEXT, type HunkNavReport } from "../../diff";
   import { normalizeError } from "../../errors";
   import { shortOid } from "../../history";
   import { branchLabel, filterRows, groupFiles, parentDirectory } from "../../labels";
@@ -20,6 +20,8 @@
   import InlineCommentEditor from "./InlineCommentEditor.svelte";
   import InlineCommentThread from "./InlineCommentThread.svelte";
   import ReviewCommentsDrawer from "./ReviewCommentsDrawer.svelte";
+  import ReviewOutline from "./ReviewOutline.svelte";
+  import ReviewPopover from "./ReviewPopover.svelte";
   import type {
     AppFailure,
     ChangeKind,
@@ -35,22 +37,17 @@
     TaskSummary,
   } from "../../types";
   import {
+    ALL_VIEWED,
     fileNavState,
-    appendDiffPage,
-    filterQueueRows,
-    LAST_UNREVIEWED,
     nextUnreviewedAfter,
-    QUEUE_FILTER_LABELS,
+    noMoreUnviewedAfter,
     reviewLayoutTier,
     reviewQueue,
     sameSelection,
-    selectionKey,
     type FileNavState,
     type ReviewQueueState,
   } from "../../ui";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "../ContextMenu.svelte";
-  import DiffView from "../DiffView.svelte";
-  import FileList from "../FileList.svelte";
   import Icon from "../Icon.svelte";
   import LineCounts from "../LineCounts.svelte";
   import MultiFileDiff from "../MultiFileDiff.svelte";
@@ -60,27 +57,24 @@
     clearRevocations,
     REVOCATION_LABELS,
     saveWorkbenchExtras,
+    hasWorkbenchState,
     saveWorkbenchState,
     workbenchExtras,
     workbenchState,
-    type ReviewQueueFilter,
-    type ReviewReadingMode,
+    type ReviewDiffMode,
+    type ReviewScrollAnchor,
   } from "../../review-workbench.svelte";
   import ReviewStatePanel, { type ReviewStateAction, type ReviewStateKind } from "./ReviewStatePanel.svelte";
-  import ReviewQueueBar from "./ReviewQueueBar.svelte";
 
   /**
-   * 审查队列交给外壳的控制面：命令面板与快捷键（标记并继续、筛选段）和按钮走同一份。
-   * visible / total 区分「当前可见」与「任务真实总数」，进度只按 total 与 reviewed 计算。
+   * 审查进度交给外壳的控制面：来源菜单的进度与 Alt+M 都读/走这一份。
+   * total 是任务真实文件数（不受搜索影响），reviewed 是其中已看的个数。
    */
   export interface ReviewQueueControl {
-    filter: ReviewQueueFilter;
-    visible: number;
     total: number;
     reviewed: number;
-    markNextReason: string | null;
-    setFilter: (filter: ReviewQueueFilter) => void;
-    markNext: () => void;
+    /** 切换一个文件的已看：勾上时确认快照、折叠并跳到下一个未看文件；取消时展开。 */
+    toggle: (path: string) => void;
   }
 
   /** 外壳决定的整页状态（没有来源、来源失效、版本不兼容）：优先于任务读取状态显示。 */
@@ -95,12 +89,12 @@
   /**
    * 审查工作台：cliora 审查链接带来的起点到当前工作区的最终结果（任务净差异）。
    *
-   * 它是顶级「审查」视图：左栏是来源卡与任务文件队列，主区是头部、差异与底部完成栏。
-   * 四个视图同时保活，切走再回来时来源、选中文件与阅读模式都还在；跨来源切换时按
-   * reviewId 保存/恢复界面状态（review-workbench）。
+   * 布局只有一条主路径：左边是目录（文件搜索 + 每个文件一个「已看」勾选），右边是全部任务文件
+   * 的连续差异（文件头吸顶、可单独折叠），底部是一行完成栏。头部一行：来源、文件数与行数、
+   * 已看进度、意见与详情浮层。没有单文件模式、筛选段、隐藏已审阅与「标记并继续」。
    *
    * 它只读：建立范围、浏览文件、看差异都走 task_review / load_task_diff，不切换分支、
-   * 不写索引也不碰工作区。整文件暂存只写真实索引，按块/行暂存转到改动视图。
+   * 不写索引也不碰工作区；暂存、按块/行操作与编辑都在改动视图里做。
    *
    * 状态只有四种，而且互斥：
    * - no-baseline：没有任务范围（链接没带起点），不用 HEAD 或默认分支补缺；
@@ -125,34 +119,22 @@
     onBlameFile?: (path: string) => void;
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     onFileNav?: (nav: FileNavState | null) => void;
+    /** 连续阅读没有单文件的改动块导航：挂载时报告 null，Alt+↑/↓ 说明不可用。 */
     onHunkNav?: (nav: HunkNavReport | null) => void;
-    /** 任务范围的已审阅路径：与改动范围各自独立，互不作证。 */
+    /** 任务范围的已看路径：与改动范围各自独立，互不作证。 */
     reviewed?: ReadonlySet<string>;
+    /** 正在确认快照的文件。 */
     reviewBusy?: string | null;
+    /** 已看确认或保存失败的说明：在提示槽位里以最高优先级显示。 */
     reviewNote?: string | null;
-    hideReviewed?: boolean;
+    /** 撤销一个文件的已看（以及没有 onMarkReviewed 时的勾选）。 */
     onToggleReview?: (path: string) => void;
-    onHideReviewed?: (next: boolean) => void;
-    /** 整文件暂存：写入真实索引，任务净差异本身不被应用。 */
-    onStageFile?: (path: string) => void;
-    /** 整文件取消暂存：同一路径只有已暂存一侧时按钮与空格走这里。 */
-    onUnstageFile?: (path: string) => void;
-    /** 多选整文件动作：由外壳一次持有写锁，避免逐文件操作互相抢占。 */
-    onStageFiles?: (paths: string[]) => void;
-    onUnstageFiles?: (paths: string[]) => void;
     /** 复制一个或多个仓库相对路径，成功与失败反馈由外壳统一处理。 */
     onCopyPaths?: (paths: string[]) => void;
-    /**
-     * 任务行在真实 Git 状态里的那一侧。任务净差异行本身只有一条结果，
-     * 按钮/空格的方向、文案与禁用都必须按真实状态判断，不能一律说「暂存」。
-     */
-    stageSideFor?: (path: string) => "staged" | "unstaged" | "none";
-    /** 写入或读取进行中：任务列表的整文件动作就地禁用并说明繁忙。 */
-    writeLocked?: boolean;
-    /** 转到同一文件的真实未提交差异：按块/按行暂存只能在那里发生。 */
-    onOpenUnstaged?: (path: string) => void;
-    /** 回到改动视图的提交区：提交只按真实暂存范围执行。 */
-    onOpenChanges?: () => void;
+    /** 在系统文件管理器里显示这个文件（右键菜单）；不传时不显示入口。 */
+    onReveal?: (path: string) => void;
+    /** 右键菜单里「在文件管理器中显示」的文案（按平台）。 */
+    revealLabel?: string;
     /**
      * 任务范围解析成功/撤下：外壳据此绑定快照 token 与进度记录。`generation` 是这次读取
      * 被校验过的仓库代次——范围形状不变、内容被改写时只有它前进。
@@ -160,19 +142,14 @@
     onSnapshot?: (
       scope: { worktree: string; baselineOid: string; headOid: string; rangeVersion: string; generation: number } | null,
     ) => void;
-    /** 当前任务文件：命令面板的标记/暂存动作作用在这里。 */
+    /** 当前文件（右侧视口最上面的文件）：命令面板的已看动作作用在这里。 */
     onSelection?: (path: string | null) => void;
-    /** 未审阅队列状态：与改动视图共用同一套命令与按钮。 */
+    /** 未看导航（Alt+Shift+←/→）：与目录同一顺序。 */
     onReviewNav?: (nav: ReviewQueueState | null) => void;
     /** 历史顶部「任务净差异」行的摘要：读取状态、文件数与净行数。 */
     onSummary?: (summary: TaskSummary) => void;
-    /** 是否显示在历史详情区：选中提交时隐藏但保活，读取与选择都不丢。 */
+    /** 是否显示：隐藏时保活，读取与选择都不丢。 */
     visible?: boolean;
-    /**
-     * 编辑这个任务文件在当前工作区里的版本：净差异本身仍只读，编辑在文件视图里发生，
-     * 保存后任务按新的代次重读。删除与冲突文件没有这个入口。
-     */
-    onEditFile?: (path: string, line: number | null) => void;
     /** 当前任务范围的已存意见：外壳拥有这份状态，任务页只展示、编辑与预览。 */
     comments?: readonly ReviewComment[];
     /** 已挂意见的行身份，交给差异行上的气泡按钮标出。 */
@@ -192,8 +169,12 @@
     workbenchId?: string | null;
     /** 左栏最上方的视图切换（与其他视图共用同一个 paneHead）。 */
     paneHead?: Snippet;
-    /** 左栏顶部的来源卡（由外壳渲染，含来源菜单与关闭确认）。 */
+    /** 头部最左侧的来源身份：单来源是一行文字，多来源是紧凑的切换菜单（由外壳渲染）。 */
     sourceCard?: Snippet;
+    /** 详情浮层里的来源部分（会话/审查 ID、Git 结果、关闭来源等），由外壳渲染；参数是关闭浮层。 */
+    headDetails?: Snippet<[() => void]>;
+    /** 恢复来源等一次性说明：在提示槽位里以最低优先级显示，可关闭。 */
+    sourceNotice?: { text: string; onDismiss?: () => void } | null;
     /** 主区底部常驻完成栏（送回意见 / 返回 Cliora）。 */
     completion?: Snippet;
     /** 外壳决定的整页状态：没有来源、来源失效、版本不兼容。 */
@@ -201,14 +182,12 @@
     /** 无起点状态的两个动作：查看普通历史、返回 Cliora。 */
     onShowHistory?: () => void;
     onReturnToCliora?: () => void;
-    /** 「范围内提交 N」：转到历史并按任务范围过滤。 */
-    onShowCommits?: () => void;
     /**
-     * 「标记并继续」的标记步骤：确认快照并标记，返回是否已标记成功。失败时停在当前文件，
-     * 原因由外壳在队列里就地说明。
+     * 勾选已看：确认快照并标记，返回是否已标记成功。失败时停在原处，原因由外壳在提示槽位里说明。
+     * 不传时退回 onToggleReview。
      */
     onMarkReviewed?: (path: string) => Promise<boolean>;
-    /** 审查队列控制面（筛选、标记并继续、可见/总计）：交给外壳的命令与快捷键。 */
+    /** 审查进度控制面（已看计数与切换）：交给外壳的命令与快捷键。 */
     onQueue?: (queue: ReviewQueueControl | null) => void;
   }
 
@@ -221,7 +200,6 @@
     fullFile,
     onFullFile,
     onGeneration,
-    onNotice,
     onFailure,
     onFileHistory,
     onBlameFile,
@@ -231,24 +209,15 @@
     reviewed = new Set<string>(),
     reviewBusy = null,
     reviewNote = null,
-    hideReviewed = false,
     onToggleReview,
-    onHideReviewed,
-    onStageFile,
-    onUnstageFile,
-    onStageFiles,
-    onUnstageFiles,
     onCopyPaths,
-    stageSideFor,
-    writeLocked = false,
-    onOpenUnstaged,
-    onOpenChanges,
+    onReveal,
+    revealLabel = "在文件管理器中显示",
     onSnapshot,
     onSelection,
     onReviewNav,
     onSummary,
     visible = true,
-    onEditFile,
     comments = [],
     commentKeys = new Set<string>(),
     commentNotice = null,
@@ -261,11 +230,12 @@
     workbenchId = null,
     paneHead,
     sourceCard,
+    headDetails,
+    sourceNotice = null,
     completion,
     block = null,
     onShowHistory,
     onReturnToCliora,
-    onShowCommits,
     onMarkReviewed,
     onQueue,
   }: Props = $props();
@@ -284,10 +254,9 @@
 
   type Phase = "no-baseline" | "reading" | "ready" | "failed";
 
-  /* 左侧任务文件栏可以拖动调宽（与提交文件栏同一套分隔条）；宽度是本机偏好，存在 localStorage。 */
+  /* 左侧目录可以拖动调宽（与提交文件栏同一套分隔条）；宽度是本机偏好，存在 localStorage。 */
   const TASK_FILES_WIDTH_KEY = "twiglane.taskFilesWidth";
-  const DEFAULT_TASK_FILES_WIDTH = 360;
-  /** 工具行里有搜索、审阅进度与导航，再窄就挤不下。 */
+  const DEFAULT_TASK_FILES_WIDTH = 300;
   const MIN_TASK_FILES_WIDTH = 220;
   const MIN_TASK_DIFF_WIDTH = 360;
 
@@ -337,26 +306,26 @@
   let invalidRange = $state(false);
   let query = $state("");
   let selected = $state<FileSelection | null>(null);
-  let selectedSet = $state.raw<FileSelection[]>([]);
-  let diff = $state.raw<DiffResponse | null>(null);
-  let diffError = $state<string | null>(null);
-  let diffLoading = $state(false);
-  let diffToken = 0;
+  /** 目录里点了一下：让右侧重新定位到这个文件的块首（即使它已经是当前文件）。 */
+  let focusNonce = $state(0);
   let readSerial = 0;
   let reading = $state(false);
-  let asTextFor = $state<string | null>(null);
   const taskReads = new LatestReadQueue();
-  const diffReads = new LatestReadQueue();
-  let moreLoading = false;
   let detailActive = $derived(active && visible && !block);
 
   onDestroy(() => {
     readSerial += 1;
-    diffToken += 1;
     taskReads.close();
-    diffReads.close();
     onFileNav?.(null);
     onReviewNav?.(null);
+    onQueue?.(null);
+    // 已关闭的来源不再写回：关闭时清理过的记录不能被卸载重新建出来。
+    if (boundId && hasWorkbenchState(boundId)) saveWorkbenchState(boundId, { scrollAnchor: readAnchor });
+  });
+
+  // 连续阅读没有单文件的改动块导航。
+  $effect(() => {
+    untrack(() => onHunkNav?.(null));
   });
 
   function toKind(file: TaskFileChange): ChangeKind {
@@ -378,7 +347,7 @@
     }
   }
 
-  /** 任务净结果映射成同一套 FileChange 行模型：列表、导航与差异都复用现有组件。 */
+  /** 任务净结果映射成同一套 FileChange 行模型：目录与差异都复用现有组件。 */
   function toChange(file: TaskFileChange): FileChange {
     return {
       path: file.path,
@@ -388,7 +357,7 @@
       untracked: file.untracked ?? false,
       unmerged: file.unmerged ?? false,
       rebuilt: file.rebuilt ?? false,
-      // 任务只有一条最终结果：行数挂在未暂存一侧，列表才画得出 +/−。
+      // 任务只有一条最终结果：行数挂在未暂存一侧，目录才画得出 +/−。
       unstagedLines: {
         additions: file.additions ?? null,
         deletions: file.deletions ?? null,
@@ -399,31 +368,33 @@
   }
 
   /*
-   * 工作台界面状态随交互按来源保存：选中文件、阅读模式、搜索与意见列表开合。
+   * 工作台界面状态随交互按来源保存：当前文件、统一/并排、搜索、意见抽屉与阅读位置。
    * 切换来源时恢复对应记录，同一来源内切视图时组件继续保留当前状态。
    */
-  let readingMode = $state<ReviewReadingMode>("single");
+  let diffMode = $state<ReviewDiffMode>("unified");
   let restorePath: string | null = null;
+  /** 最近一次阅读位置（最上面的文件 + 块内偏移）：滚动时更新，换来源、卸载时写回。 */
+  let readAnchor: ReviewScrollAnchor | null = null;
   let boundId: string | null = null;
   $effect(() => {
     const id = workbenchId;
     untrack(() => {
       if (id === boundId) return;
-      const switched = boundId !== null;
+      const previous = boundId;
       boundId = id;
-      // 换来源时不沿用上一个来源的选中项：新来源只恢复它自己的记录，没有记录时从队列第一个文件开始。
-      if (switched) {
-        selected = null;
-        selectedSet = [];
-      }
+      // 先把上一个来源的阅读位置记下来：滚动本身不会触发其他状态保存。
+      // 已关闭的来源（记录已清理）不再写回。
+      if (previous && hasWorkbenchState(previous)) saveWorkbenchState(previous, { scrollAnchor: readAnchor });
+      // 换来源时不沿用上一个来源的选中项：新来源只恢复它自己的记录，没有记录时从第一个文件开始。
+      if (previous !== null) selected = null;
       const saved = id ? workbenchState(id) : null;
-      readingMode = saved?.readingMode ?? "single";
+      diffMode = saved?.diffMode ?? "unified";
       query = saved?.query ?? "";
-      filter = saved?.filter ?? "all";
       queueCollapsed = id ? workbenchExtras(id).queueCollapsed : false;
-      queueNote = null;
+      viewedNote = null;
       commentsOpen = saved?.drawerOpen ?? false;
       restorePath = saved?.selectedPath ?? null;
+      readAnchor = saved?.scrollAnchor ?? null;
       // 意见草稿按来源保存在草稿槽里：切换来源不丢，切回来时恢复（编辑中的意见回到它的线程里）。
       const draft = id ? commentDraft(id) : null;
       draftAnchor = draft?.anchor ?? null;
@@ -454,23 +425,19 @@
   function persist(id: string): void {
     saveWorkbenchState(id, {
       selectedPath: selected?.path ?? null,
-      selectedSet: selectedSet.map((item) => item.path),
-      readingMode,
+      diffMode,
       query,
-      filter,
       drawerOpen: commentsOpen,
-      scrollAnchor: selected ? { path: selected.path, offset: 0 } : null,
+      scrollAnchor: readAnchor,
     });
     saveWorkbenchExtras(id, { queueCollapsed });
   }
 
-  // 选择、模式、搜索或意见列表变化时写回当前来源（只存界面状态，不存进度与意见）。
+  // 当前文件、布局、搜索或意见列表变化时写回当前来源（只存界面状态，不存进度与意见）。
   $effect(() => {
     void selected;
-    void selectedSet;
-    void readingMode;
+    void diffMode;
     void query;
-    void filter;
     void queueCollapsed;
     void commentsOpen;
     untrack(() => {
@@ -478,136 +445,35 @@
     });
   });
 
-  /**
-   * 任务文件按「目录 → 文件名」排序：平铺与按目录分组两种排列的先后完全一致，
-   * 键盘上下、「上一个/下一个」、标记并继续与连续阅读都按眼前看到的顺序走，不会跳来跳去。
-   */
+  /** 挂载差异时恢复的阅读位置（只在挂载那一刻读一次）。 */
+  function anchorForMount(): ReviewScrollAnchor | null {
+    return readAnchor;
+  }
+
+  /** 任务文件按「目录 → 文件名」排序：目录、Alt+←/→、未看跳转与连续差异都按同一顺序走。 */
   function compareTaskFiles(left: TaskFileChange, right: TaskFileChange): number {
     const a = parentDirectory(left.path);
     const b = parentDirectory(right.path);
     return a === b ? left.path.localeCompare(right.path) : a.localeCompare(b);
   }
   let files = $derived([...(task?.files ?? [])].sort(compareTaskFiles).map(toChange));
-  /** 队列筛选段：全部 / 未审阅 / 有意见。只决定哪些文件可见，不写进度与意见。 */
-  let filter = $state<ReviewQueueFilter>("all");
   let queueCollapsed = $state(false);
-  /** 「标记并继续」的就地说明（如到达末尾）：换文件或换筛选时收起。 */
-  let queueNote = $state<string | null>(null);
-  let commentedPaths = $derived(new Set(comments.map((comment) => comment.anchor.path)));
-  /** 全部任务行：按路径找行（改名的原路径、编辑入口）不受搜索与筛选影响。 */
-  let fileGroups = $derived(groupFiles(files));
-  let allRows = $derived([...fileGroups.conflicted, ...fileGroups.unstaged, ...fileGroups.staged]);
-  /*
-   * 内容搜索：搜索框切到「内容」后，按任务文件的当前内容查找关键词（只读，不改 Git）。
-   * 每个文件单独查（范围精确，不会因整仓结果上限漏掉任务文件），并发有上限；
-   * 关键词、任务范围或仓库代次变化时旧结果作废。命中文件里打开差异时自动带入差异内查找。
-   */
-  let contentMode = $state(false);
-  let contentHits = $state.raw<Map<string, number> | null>(null);
-  let contentBusy = $state(false);
-  let contentNote = $state<string | null>(null);
-  let contentSerial = 0;
-  const CONTENT_CONCURRENCY = 6;
-  const CONTENT_LIMIT = 500;
-
-  $effect(() => {
-    const needle = detailActive && contentMode ? query.trim() : "";
-    const current = needle ? task : null;
-    const repo = opened.summary.path;
-    const generation = opened.generation;
-    if (!current || current.worktree !== repo || current.generation !== generation) {
-      contentHits = null;
-      contentBusy = false;
-      contentNote = null;
-      return;
-    }
-    const serial = ++contentSerial;
-    contentBusy = true;
-    const timer = setTimeout(() => {
-      const targets = current.files.filter((file) => file.status !== "deleted").map((file) => file.path);
-      void runContentSearch(repo, generation, needle, targets, current.files.length, serial);
-    }, 250);
-    return () => {
-      clearTimeout(timer);
-      contentSerial += 1;
-    };
+  /** 勾完已看后到达末尾的就地说明：换文件时收起。 */
+  let viewedNote = $state<string | null>(null);
+  let commentCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const comment of comments) counts.set(comment.anchor.path, (counts.get(comment.anchor.path) ?? 0) + 1);
+    return counts;
   });
-
-  async function runContentSearch(
-    repo: string, generation: number, needle: string, targets: string[], total: number, serial: number,
-  ): Promise<void> {
-    const hits = new Map<string, number>();
-    let failed = 0;
-    let truncated = false;
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < targets.length && serial === contentSerial) {
-        const path = targets[cursor];
-        cursor += 1;
-        try {
-          const result = await api.repositoryContentSearch(repo, needle, { kind: "file", path }, true, CONTENT_LIMIT, generation, nextId());
-          if (serial !== contentSerial) return;
-          if (result.matches.length > 0) hits.set(path, result.matches.length);
-          if (result.truncated) truncated = true;
-        } catch {
-          failed += 1;
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(CONTENT_CONCURRENCY, targets.length) }, () => worker()));
-    if (serial !== contentSerial) return;
-    contentHits = hits;
-    contentBusy = false;
-    const parts = [`${hits.size} / ${targets.length} 个文件的当前内容包含“${needle}”`];
-    if (total > targets.length) parts.push(`已删除的 ${total - targets.length} 个文件不参与`);
-    if (failed > 0) parts.push(`${failed} 个文件读取失败`);
-    if (truncated) parts.push("部分文件命中过多，只计到上限");
-    contentNote = parts.join("；") + "。";
-  }
-
-  function setContentMode(next: boolean): void {
-    contentMode = next;
-    queueNote = null;
-    document.getElementById("task-file-search")?.focus();
-  }
-
-  /** 内容搜索生效中（有关键词且已有结果）：队列只保留命中的文件。 */
-  let contentFilter = $derived(contentMode && query.trim() !== "" && contentHits ? contentHits : null);
-
-  /** 当前可见队列：搜索、筛选段与「隐藏已审阅」之后的有序行。连续阅读与未审阅跳转都作用于它。 */
-  let queueRows = $derived.by(() => {
-    const base = filterRows(allRows, contentMode ? "" : query);
-    const scoped = contentFilter ? base.filter((row) => contentFilter!.has(row.path)) : base;
-    return filter === "all" ? scoped : filterQueueRows(scoped, filter, reviewed, commentedPaths);
+  /** 全部任务行（已排序）：按路径找行不受搜索影响。 */
+  let allRows = $derived.by(() => {
+    const groups = groupFiles(files);
+    return [...groups.conflicted, ...groups.unstaged, ...groups.staged];
   });
-  let rows = $derived(hideReviewed ? queueRows.filter((row) => !reviewed.has(row.path)) : queueRows);
+  /** 目录与连续差异的行：只受文件名搜索影响。 */
+  let rows = $derived(filterRows(allRows, query));
   let rowsByPath = $derived(new Map(allRows.map((row) => [row.path, row])));
-  let filterPaths = $derived(filter === "all" && !contentFilter ? null : new Set(queueRows.map((row) => row.path)));
-  // 内容搜索出结果后，当前文件不在命中里就定位到第一个命中文件：右侧不再停在一个已被筛掉的文件上。
-  $effect(() => {
-    const hits = contentFilter;
-    untrack(() => {
-      if (!hits || multiActive) return;
-      const first = rows[0];
-      if (first && (!selected || !hits.has(selected.path))) goToRow(first);
-    });
-  });
-  /** 内容搜索命中某文件时，打开它的差异就带入同一个关键词（每个文件 + 关键词只带一次）。 */
-  let findRequest = $derived(
-    contentFilter && selected && contentFilter.has(selected.path)
-      ? { query: query.trim(), nonce: `${selected.path}\0${query.trim()}` }
-      : null,
-  );
-  let queueEmpty = $derived.by(() => {
-    if (contentFilter) {
-      return {
-        message: filter !== "all" ? `「${QUEUE_FILTER_LABELS[filter]}」里没有文件包含“${query.trim()}”` : `没有任务文件的内容包含“${query.trim()}”`,
-        onClear: clearFilters,
-      };
-    }
-    return filter !== "all" ? { message: `「${QUEUE_FILTER_LABELS[filter]}」筛选下没有文件`, onClear: clearFilters } : null;
-  });
-  /** 失效撤销的原因：只对仍未重新标记的文件显示。 */
+  /** 失效撤销的原因：只对仍未重新勾选的文件显示。 */
   let revoked = $derived(workbenchId ? workbenchExtras(workbenchId).revoked : {});
   let revokedNotes = $derived(
     new Map(
@@ -616,114 +482,71 @@
         .map(([path, item]) => [path, { label: `已撤销 · ${REVOCATION_LABELS[item.kind]}`, reason: item.reason }]),
     ),
   );
-  // 重新标记后原因就过时了：清掉，之后再撤销时不会把旧原因翻出来。
+  // 重新勾选后原因就过时了：清掉，之后再撤销时不会把旧原因翻出来。
   $effect(() => {
     const id = workbenchId;
     const stale = Object.keys(revoked).filter((path) => reviewed.has(path));
     if (id && stale.length > 0) untrack(() => clearRevocations(id, stale));
   });
-  let multiActive = $derived(selectedSet.length > 1);
-  /** 连续阅读：没有多选时作用于当前可见队列的全部文件。 */
-  let continuous = $derived(readingMode === "continuous" && !multiActive);
-  let selectedKeys = $derived(new Set(selectedSet.map(selectionKey)));
-  let selectedRows = $derived(
-    multiActive ? rows.filter((row) => selectedKeys.has(selectionKey(row))) : [],
-  );
-  let baselineLabel = $derived(task ? shortOid(task.baselineOid) : request ? shortOid(request.baseline) : "");
-  let headLabel = $derived(task ? shortOid(task.headOid) : "");
   let scopeKey = $derived(
     task ? `${task.worktree}|${task.baselineOid}|${task.headOid}|${task.rangeVersion}` : "",
   );
 
-  /** 任务范围的进度：文件数来自任务本身，隐藏已审阅不改变它。 */
+  /** 任务范围的进度：文件数来自任务本身，搜索不改变它。 */
   let reviewTotal = $derived(files.length);
   let reviewReviewed = $derived(files.filter((file) => reviewed.has(file.path)).length);
   let reviewNav: ReviewQueueState | null = $derived(
-    files.length > 0 ? reviewQueue(queueRows, reviewed, selected, goToRow) : null,
+    files.length > 0 ? reviewQueue(rows, reviewed, selected, goToRow) : null,
   );
-  let marking = $state(false);
-  let markNextReason = $derived(
-    !task || task.empty
-      ? "任务范围还没有可审阅的文件"
-      : !selected
-        ? "先选择一个文件"
-        : marking || reviewBusy === selected.path
-          ? "正在确认这个文件的快照"
-          : !reviewed.has(selected.path) && !onMarkReviewed
-            ? "当前不可标记"
-            : null,
-  );
-
-  function setFilter(next: ReviewQueueFilter): void {
-    if (filter === next) return;
-    filter = next;
-    queueNote = null;
-  }
-
-  /** 清除筛选：回到完整队列（全部、无搜索、不隐藏已审阅）；进度与审阅记录不变。 */
-  function clearFilters(): void {
-    filter = "all";
-    query = "";
-    queueNote = null;
-    if (hideReviewed) onHideReviewed?.(false);
-  }
+  /** 正在确认快照的文件（工作台自己发起的勾选）。 */
+  let viewing = $state<string | null>(null);
+  let viewBusy = $derived(viewing ?? reviewBusy);
 
   /**
-   * 标记并继续：标记当前文件，再去「当前可见队列」里排在它之后的下一个未审阅文件。
-   * 下一站在标记前按可见顺序确定（「未审阅」筛选下当前文件标记后会离开队列）；到末尾就地说明
-   * 「已是最后一个未审阅文件」并停留，不回到开头。标记失败或期间换了文件时不跳走。
+   * 切换已看：取消时只撤销记录（文件随之展开）；勾上时先确认快照，成功后这个文件折叠，
+   * 再去目录里排在它之后的下一个未看文件。到末尾就地说明，不回到开头；确认失败时停在原处。
    */
-  async function markAndContinue(): Promise<void> {
-    const current = selected;
-    if (!current || markNextReason !== null) return;
-    const order = rows;
-    queueNote = null;
-    if (!reviewed.has(current.path)) {
-      marking = true;
-      let ok = false;
-      try {
-        ok = (await onMarkReviewed?.(current.path)) ?? false;
-      } finally {
-        marking = false;
-      }
-      if (!ok || selected?.path !== current.path) return;
+  async function toggleViewed(path: string): Promise<void> {
+    if (viewing !== null || reviewBusy === path || !rowOf(path)) return;
+    if (reviewed.has(path)) {
+      onToggleReview?.(path);
+      viewedNote = null;
+      return;
     }
-    const next = nextUnreviewedAfter(order, current.path, reviewed);
-    if (next && rowOf(next.path)) goToRow(next);
-    else queueNote = LAST_UNREVIEWED;
+    const order = rows;
+    let ok = false;
+    if (onMarkReviewed) {
+      viewing = path;
+      try {
+        ok = await onMarkReviewed(path);
+      } finally {
+        viewing = null;
+      }
+    } else if (onToggleReview) {
+      onToggleReview(path);
+      await tick();
+      ok = reviewed.has(path);
+    }
+    if (!ok) return;
+    const next = nextUnreviewedAfter(order, path, reviewed);
+    if (next && rowOf(next.path)) {
+      goToRow(next);
+      viewedNote = null;
+      return;
+    }
+    const remaining = files.filter((file) => !reviewed.has(file.path)).length;
+    viewedNote = remaining === 0 ? ALL_VIEWED : noMoreUnviewedAfter(remaining);
   }
 
   $effect(() => {
-    const visible = rows.length;
     const control: ReviewQueueControl | null = task && !task.empty
-      ? {
-          filter,
-          visible,
-          total: reviewTotal,
-          reviewed: reviewReviewed,
-          markNextReason,
-          setFilter,
-          markNext: () => void markAndContinue(),
-        }
+      ? { total: reviewTotal, reviewed: reviewReviewed, toggle: (path) => void toggleViewed(path) }
       : null;
     onQueue?.(control);
   });
 
-  onDestroy(() => onQueue?.(null));
 
-  // 换文件后「已是最后一个」不再描述当前位置：收起。
-  let notedPath: string | null = null;
-  $effect(() => {
-    const path = selected?.path ?? null;
-    untrack(() => {
-      if (path !== notedPath) {
-        notedPath = path;
-        queueNote = null;
-      }
-    });
-  });
-
-  /* 响应式三档：宽度由工作台自身测量；窄档里文件队列收成可切换的抽屉，主区用满宽度。 */
+  /* 响应式三档：宽度由工作台自身测量；窄档里目录收成可切换的抽屉，主区用满宽度。 */
   let tier = $derived(reviewLayoutTier(taskSplitWidth));
   let narrowQueueOpen = $state(false);
   let queueHidden = $derived(tier === "narrow" ? !narrowQueueOpen : queueCollapsed);
@@ -732,22 +555,10 @@
     if (tier === "narrow") narrowQueueOpen = !narrowQueueOpen;
     else queueCollapsed = !queueCollapsed;
   }
-  /** 选中的这条路径是不是「工作区重建」：行数与单文件差异都按重建后的内容给。 */
-  let selectedRebuilt = $derived(
-    selected ? (rowsByPath.get(selected.path)?.rebuilt ?? false) : false,
-  );
-  /** 净结果里这条路径仍在工作区（不是删除、也不是未解决冲突）：只有这时才给编辑入口。 */
-  let selectedEditable = $derived.by(() => {
-    const row = selected ? rowsByPath.get(selected.path) : null;
-    return Boolean(row && row.unstaged !== "deleted" && !row.unmerged);
-  });
 
-  /** 多文件差异作用的行：多选时是选中文件，连续阅读时是当前可见队列。 */
-  let stackRows = $derived(multiActive ? selectedRows : rows);
   let nav: FileNavState = $derived.by(() => {
-    const items: FileRow[] = multiActive ? selectedRows : rows;
-    const index = items.findIndex((row) => sameSelection(row, selected));
-    return fileNavState(items, index, goToRow, multiActive ? "选中文件" : "任务文件");
+    const index = rows.findIndex((row) => sameSelection(row, selected));
+    return fileNavState(rows, index, goToRow, "任务文件");
   });
 
   $effect(() => {
@@ -781,40 +592,25 @@
     return rowsByPath.get(path) ?? null;
   }
 
+  /** 定位到一个文件：右侧滚到它的块首（再点当前文件也会回到块首）。 */
   function goToRow(row: FileRow): void {
-    const item: FileSelection = { path: row.path, side: row.side };
-    if (multiActive || continuous) selected = item;
-    else select(item);
+    selected = { path: row.path, side: row.side };
+    focusNonce += 1;
+    // 主动去了别的文件：「已全部看完」这类说明不再描述当前位置。
+    viewedNote = null;
+    // 窄档里目录是抽屉：选好文件就让出位置给差异。
+    if (tier === "narrow") narrowQueueOpen = false;
+  }
+
+  /** 用户滚动到另一个文件：目录高亮跟过去，不再反向滚动差异。 */
+  function followBlock(item: FileSelection): void {
+    selected = item;
   }
 
   /** 把无效路径变成 null：任务刷新后按路径收敛选中，消失的文件不会留在界面上。 */
   function keep(item: FileSelection | null): FileSelection | null {
     if (!item) return null;
     return rowOf(item.path) ? { path: item.path, side: "unstaged" } : null;
-  }
-
-  function select(item: FileSelection): void {
-    selected = item;
-    selectedSet = [];
-    // 窄档里文件队列是抽屉：选好文件就让出位置给差异。
-    if (tier === "narrow") narrowQueueOpen = false;
-    asTextFor = null;
-    void loadSelectedDiff();
-  }
-
-  function selectMany(set: FileSelection[], focus: FileSelection): void {
-    if (set.length < 2) {
-      select(set[0] ?? focus);
-      return;
-    }
-    selected = focus;
-    selectedSet = set;
-    asTextFor = null;
-    void loadSelectedDiff();
-  }
-
-  function focusBlock(item: FileSelection): void {
-    selected = item;
   }
 
   /*
@@ -850,7 +646,7 @@
   let drawerFocus = $state<string | null>(null);
   /** 等待确认的「换掉草稿」动作。 */
   let replacing = $state<{ message: string; run: () => void } | null>(null);
-  /** 差异是否已把意见行放到锚点处：false 表示读到了差异却找不到锚点行（没读到或被筛选隐藏）。 */
+  /** 差异是否已把意见行放到锚点处：false 表示锚点行不在差异里（没读到、被折叠或滚出渲染窗口）。 */
   let inlinePlaced = $state<boolean | null>(null);
   /** 锚点行不在差异里时，在提示条下就地展开的草稿编辑器。 */
   let detachedOpen = $state(false);
@@ -1072,13 +868,13 @@
     void Promise.resolve().then(() => (drawerFocus = comment.id));
   }
 
-  /** 抽屉卡片的「定位」：切到意见所在文件并在锚点处展开线程。 */
+  /** 抽屉卡片的「定位」：滚到意见所在文件，在锚点处展开线程；抽屉是覆盖层，让出位置。 */
   function locateInDiff(comment: ReviewComment): void {
     const go = () => {
       const row = rowOf(comment.anchor.path);
-      if (row && selected?.path !== row.path) goToRow(row);
-      // 中、窄档抽屉覆盖在差异上：让出位置。
-      if (tier !== "wide") commentsOpen = false;
+      if (row && !rows.some((item) => item.path === row.path)) query = "";
+      if (row) goToRow(row);
+      commentsOpen = false;
       openThread(comment.anchor);
     };
     // 抽屉里有改了一半的意见：先确认再离开，取消则留在抽屉里继续改。
@@ -1093,23 +889,23 @@
     go();
   }
 
-  /** 草稿不在眼前（在别的文件，或被线程盖住）：给一条「继续编辑」的入口。 */
+  /** 草稿不在眼前（文件被搜索隐藏、被线程盖住，或锚点行没放进差异）：给一条「继续编辑」的入口。 */
   let draftAway = $derived.by(() => {
     const anchor = draftAnchor;
     if (!anchor || draftEditingId || draftBody.trim() === "") return null;
     if (threadAnchor) return anchor;
-    const shown = multiActive || continuous ? stackRows.some((row) => row.path === anchor.path) : selected?.path === anchor.path;
-    // 文件在眼前，但差异里找不到锚点行（还没读到、被空白筛选隐藏）：编辑器放不进去，同样给入口。
+    const shown = rows.some((row) => row.path === anchor.path);
+    // 文件在目录里，但差异里找不到锚点行（还没读到、被折叠或滚出渲染窗口）：编辑器放不进去，同样给入口。
     if (shown && inlinePlaced === false) return anchor;
     return shown ? null : anchor;
   });
-  /** 草稿所在文件就在眼前，只是锚点行不在差异里：「继续编辑」改为就地展开编辑器。 */
+  /** 草稿所在文件就在目录里，只是锚点行不在差异里：「继续编辑」改为就地展开编辑器。 */
   let draftDetached = $derived.by(() => {
     const anchor = draftAway;
     if (!anchor || threadAnchor || inlinePlaced !== false) return false;
-    return multiActive || continuous ? stackRows.some((row) => row.path === anchor.path) : selected?.path === anchor.path;
+    return rows.some((row) => row.path === anchor.path);
   });
-  /** 抽屉收起（或被让出）后抽屉里改了一半的意见：给回到抽屉的入口。 */
+  /** 抽屉收起后抽屉里改了一半的意见：给回到抽屉的入口。 */
   let editAway = $derived(drawerEditing && draftDirty && !commentsOpen && !editOrphan ? draftAnchor : null);
 
   function resumeDraft(): void {
@@ -1121,133 +917,28 @@
     }
     threadAnchor = null;
     const row = rowOf(anchor.path);
-    if (row && selected?.path !== row.path) goToRow(row);
+    if (row && !rows.some((item) => item.path === row.path)) query = "";
+    if (row) goToRow(row);
   }
 
   let fileMenu = $state<ContextMenuRequest | null>(null);
-  let headMenu = $state<ContextMenuRequest | null>(null);
 
-  /** 头部「更多」里的低频动作：都会离开审查视图，不和阅读动作挤在同一行。 */
-  let headEntries = $derived.by<ContextMenuEntry[]>(() => {
-    const entries: ContextMenuEntry[] = [];
-    const current = selected;
-    if (onOpenUnstaged) {
-      entries.push({
-        id: "open-unstaged",
-        label: "在未提交差异里按块/行暂存",
-        icon: "file-diff",
-        disabledReason: !current ? "先选择一个文件" : multiActive || continuous ? "回到单文件阅读后再按块/行暂存" : undefined,
-        run: () => current && onOpenUnstaged?.(current.path),
-      });
-    }
-    if (onShowCommits && task && task.commitCount > 0) {
-      entries.push({ id: "commits", label: `查看范围内提交（${task.commitCount}）`, icon: "history", run: () => onShowCommits?.() });
-    }
-    if (onOpenChanges) {
-      if (entries.length > 0) entries.push({ separator: true });
-      entries.push({ id: "changes", label: "回到提交区", icon: "commit", run: () => onOpenChanges?.() });
-    }
-    return entries;
-  });
-
-  function openHeadMenu(event: MouseEvent): void {
-    if (headMenu) {
-      headMenu = null;
-      return;
-    }
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    headMenu = { x: rect.right - 240, y: rect.bottom + 4, entries: headEntries, label: "更多审查操作" };
-  }
-
-  function menuTargets(row: FileRow): FileRow[] {
-    return multiActive && selectedKeys.has(selectionKey(row)) ? selectedRows : [row];
-  }
-
-  function setReviewed(targets: FileRow[], value: boolean): void {
-    if (!onToggleReview) return;
-    for (const path of new Set(targets.map((row) => row.path))) {
-      if (reviewed.has(path) !== value) onToggleReview(path);
-    }
-  }
-
-  function stageTargets(targets: FileRow[], side: "staged" | "unstaged"): string[] {
-    return [...new Set(targets.filter((row) => !row.unmerged && stageSideFor?.(row.path) === side).map((row) => row.path))];
-  }
-
-  function runStage(targets: FileRow[], side: "staged" | "unstaged"): void {
-    const paths = stageTargets(targets, side);
-    if (paths.length === 0 || writeLocked) return;
-    if (side === "unstaged") {
-      if (onStageFiles) onStageFiles(paths);
-      else for (const path of paths) onStageFile?.(path);
-    } else {
-      if (onUnstageFiles) onUnstageFiles(paths);
-      else for (const path of paths) onUnstageFile?.(path);
-    }
-  }
-
-  function stageEntries(targets: FileRow[]): ContextMenuEntry[] {
-    if (!onStageFile && !onUnstageFile && !onStageFiles && !onUnstageFiles) return [];
-    const stageCount = stageTargets(targets, "unstaged").length;
-    const unstageCount = stageTargets(targets, "staged").length;
-    const busy = writeLocked ? "正在读取或写入，稍后再试" : undefined;
-    return [
-      {
-        id: "stage",
-        label: targets.length > 1 ? `暂存 ${stageCount} 个文件到索引` : "暂存到索引",
-        icon: "plus",
-        disabledReason: busy ?? (stageCount === 0 ? "所选文件没有可暂存的真实改动" : undefined),
-        run: () => runStage(targets, "unstaged"),
-      },
-      {
-        id: "unstage",
-        label: targets.length > 1 ? `取消暂存 ${unstageCount} 个文件` : "取消暂存",
-        icon: "minus",
-        disabledReason: busy ?? (unstageCount === 0 ? "所选文件没有已暂存的真实改动" : undefined),
-        run: () => runStage(targets, "staged"),
-      },
-    ];
-  }
-
+  /** 目录行的右键菜单：只有阅读类动作（历史、追溯、复制路径、在文件管理器中显示）。 */
   function openFileMenu(row: FileRow, point: { x: number; y: number }): void {
-    const targets = menuTargets(row);
     const entries: ContextMenuEntry[] = [];
-    if (targets.length > 1) {
-      entries.push({ heading: `已选 ${targets.length} 个文件` });
-      if (onToggleReview) {
-        const pending = targets.filter((item) => !reviewed.has(item.path)).length;
-        const done = targets.length - pending;
-        entries.push({ id: "review", label: `标记 ${pending} 个文件为已审阅`, icon: "check", disabledReason: pending === 0 ? "所选文件都已审阅" : undefined, run: () => setReviewed(targets, true) });
-        entries.push({ id: "unreview", label: `撤销 ${done} 个文件的已审阅标记`, icon: "undo", disabledReason: done === 0 ? "所选文件还没有已审阅标记" : undefined, run: () => setReviewed(targets, false) });
-      }
-      entries.push(...stageEntries(targets));
-    } else {
-      entries.push({ id: "open", label: "查看净差异", icon: "file-diff", run: () => select({ path: row.path, side: row.side }) });
-      if (onToggleReview) {
-        const done = reviewed.has(row.path);
-        entries.push({ id: "review", label: done ? "撤销已审阅标记" : "标记为已审阅", icon: done ? "undo" : "check", run: () => setReviewed([row], !done) });
-      }
-      entries.push(...stageEntries([row]));
-      if (onFileHistory) entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(row.path) });
-      if (onBlameFile && row.unstaged !== "deleted") entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", run: () => onBlameFile?.(row.path) });
-      if (onEditFile && row.unstaged !== "deleted" && !row.unmerged) {
-        entries.push({ id: "edit", label: "编辑工作区文件", icon: "pencil", run: () => onEditFile?.(row.path, null) });
-      }
+    if (onFileHistory) entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(row.path) });
+    if (onBlameFile && row.unstaged !== "deleted") entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", run: () => onBlameFile?.(row.path) });
+    if (onCopyPaths || onReveal) {
+      if (entries.length > 0) entries.push({ separator: true });
+      if (onCopyPaths) entries.push({ id: "copy", label: "复制相对路径", icon: "copy", run: () => onCopyPaths?.([row.path]) });
+      if (onReveal) entries.push({ id: "reveal", label: revealLabel, icon: "folder", run: () => onReveal?.(row.path) });
     }
-    if (onCopyPaths) {
-      entries.push({ separator: true });
-      entries.push({ id: "copy", label: targets.length > 1 ? "复制所选相对路径" : "复制相对路径", icon: "copy", run: () => onCopyPaths?.(targets.map((item) => item.path)) });
-    }
-    if (targets.length > 1) {
-      entries.push({ separator: true });
-      entries.push({ id: "clear", label: "退出多选", icon: "x", shortcut: "Esc", run: () => selected && select(selected) });
-    }
-    fileMenu = { ...point, entries, label: targets.length > 1 ? `已选 ${targets.length} 个文件的操作` : `${row.path} 的操作` };
+    if (entries.length === 0) return;
+    fileMenu = { ...point, entries, label: `${row.path} 的操作` };
   }
 
   async function readTask(baseline: string | null): Promise<void> {
     const at = ++readSerial;
-    diffToken += 1;
     canReuseTask = false;
     if (!baseline) {
       task = null;
@@ -1255,10 +946,7 @@
       failure = null;
       invalidRange = false;
       reading = false;
-      diff = null;
-      diffError = null;
       selected = null;
-      selectedSet = [];
       onSnapshot?.(null);
       return;
     }
@@ -1295,20 +983,14 @@
       phase = "ready";
       failure = null;
       invalidRange = false;
-      // 范围身份交给外壳：任务快照 token 与已审阅记录都绑定这份解析结果。
+      // 范围身份交给外壳：任务快照 token 与已看记录都绑定这份解析结果。
       reportSnapshot(result);
-      // 刷新后按路径保留仍然存在的选择；消失的文件让位给列表第一个。
+      // 刷新后按路径保留仍然存在的当前文件；切回某个来源时优先恢复它上次的当前文件。
       const keptFocus = keep(selected);
-      const keptSet = selectedSet.flatMap((item) => {
-        const next = keep(item);
-        return next ? [next] : [];
-      });
-      selectedSet = keptSet.length > 1 ? keptSet : [];
-      // 切回某个来源时优先恢复它上次选中的文件；仍不在任务里时让位给列表第一个。
       const restored = restorePath && rowOf(restorePath) ? { path: restorePath, side: "unstaged" as const } : null;
       restorePath = null;
+      if (readAnchor && !rowOf(readAnchor.path)) readAnchor = null;
       selected = restored ?? keptFocus ?? (rows[0] ? { path: rows[0].path, side: rows[0].side } : null);
-      void loadSelectedDiff();
     } catch (error) {
       if (at !== readSerial) return;
       const normalized = normalizeError(error);
@@ -1317,10 +999,7 @@
       phase = "failed";
       failure = normalized;
       invalidRange = RANGE_INVALID.has(normalized.code);
-      diff = null;
-      diffError = null;
       selected = null;
-      selectedSet = [];
       onSnapshot?.(null);
       onFailure?.(error);
     } finally {
@@ -1355,14 +1034,10 @@
         canReuseTask = false;
         if (task) onSnapshot?.(null);
         task = null;
-        diff = null;
-        diffError = null;
         failure = null;
         invalidRange = false;
         phase = baseline ? "reading" : "no-baseline";
-        asTextFor = null;
         fileMenu = null;
-        headMenu = null;
       }
       if (!isActive) {
         if (wasActive) {
@@ -1384,91 +1059,6 @@
       else void readTask(baseline);
     });
   });
-
-  $effect(() => {
-    void detailActive;
-    void fullFile;
-    untrack(() => {
-      if (!detailActive || !reading) void loadSelectedDiff();
-    });
-  });
-
-  async function loadSelectedDiff(): Promise<void> {
-    const token = ++diffToken;
-    // Do not retain the entire task file/commit list in an in-flight preview.
-    const current = task ? { worktree: task.worktree, baselineOid: task.baselineOid, headOid: task.headOid } : null;
-    const choice = selected;
-    if (!detailActive || !current || !choice || multiActive || continuous) {
-      diffReads.cancelPending();
-      diff = null;
-      diffError = null;
-      diffLoading = false;
-      return;
-    }
-    diffLoading = true;
-    diffError = null;
-    const row = rowOf(choice.path);
-    const asText = asTextFor === choice.path;
-    try {
-      let result: DiffResponse;
-      try {
-        result = await diffReads.run(() => {
-          if (token !== diffToken) throw { code: "cancelled" };
-          return fetchDiff(current, choice.path, row?.originalPath ?? null, 0, 0, asText);
-        });
-      } catch (error) {
-        const normalized = normalizeError(error);
-        if (normalized.code !== "stale" || normalized.generation === undefined) throw error;
-        if (token !== diffToken) return;
-        onGeneration(normalized.generation);
-        result = await fetchDiff(current, choice.path, row?.originalPath ?? null, 0, 0, asText);
-      }
-      if (token !== diffToken) return;
-      diff = reuseDiffContent(diff, result);
-      diffError = null;
-    } catch (error) {
-      if (token !== diffToken) return;
-      const normalized = normalizeError(error);
-      if (RANGE_INVALID.has(normalized.code)) {
-        // 范围已经不成立：撤下结果，交回重新读取或重选起点。
-        task = null;
-        canReuseTask = false;
-        phase = "failed";
-        failure = normalized;
-        invalidRange = true;
-        selected = null;
-        selectedSet = [];
-        onSnapshot?.(null);
-      }
-      diff = null;
-      diffError = normalized.message;
-    } finally {
-      if (token === diffToken) diffLoading = false;
-    }
-  }
-
-  async function fetchDiff(
-    current: Pick<TaskReview, "worktree" | "baselineOid" | "headOid">,
-    path: string,
-    original: string | null,
-    offset: number,
-    limit: number,
-    asText: boolean,
-  ): Promise<DiffResponse> {
-    return api.loadTaskDiff(
-      current.worktree,
-      current.baselineOid,
-      current.headOid,
-      path,
-      opened.generation,
-      nextId(),
-      original,
-      offset,
-      limit,
-      fullFile ? FULL_FILE_CONTEXT : undefined,
-      asText,
-    );
-  }
 
   /** MultiFileDiff 的读取入口：同一份任务范围、同一套分页与预览语义。 */
   function taskLoader(
@@ -1492,43 +1082,8 @@
     );
   }
 
-  async function loadMoreDiff(): Promise<void> {
-    const current = task ? { worktree: task.worktree, baselineOid: task.baselineOid, headOid: task.headOid } : null;
-    const choice = selected;
-    const loaded = diff;
-    if (!detailActive || moreLoading || !current || !choice || !loaded) return;
-    if (loaded.offset + loaded.lines.length >= loaded.totalLines) return;
-    const token = diffToken;
-    const asText = asTextFor === choice.path;
-    const row = rowOf(choice.path);
-    moreLoading = true;
-    try {
-      const page = await fetchDiff(
-        current,
-        choice.path,
-        row?.originalPath ?? null,
-        loaded.offset + loaded.lines.length,
-        400,
-        asText,
-      );
-      if (token !== diffToken) return;
-      diff = appendDiffPage(loaded, page);
-    } catch (error) {
-      if (token !== diffToken) return;
-      diffError = normalizeError(error).message;
-    } finally {
-      moreLoading = false;
-    }
-  }
-
   function reload(): void {
     void readTask(request?.baseline ?? null);
-  }
-
-  function setReadingMode(mode: ReviewReadingMode): void {
-    if (readingMode === mode) return;
-    readingMode = mode;
-    if (mode === "single") void loadSelectedDiff();
   }
 
   /** 任务读取状态对应的整页状态；ready 且有文件时为 null，交给差异区。 */
@@ -1561,6 +1116,10 @@
     if (task.empty) return { kind: "empty", title: "这个任务没有净改动", message: task.message };
     return null;
   });
+
+  let canView = $derived(Boolean(onMarkReviewed || onToggleReview));
+  let progressRatio = $derived(reviewTotal > 0 ? Math.min(1, reviewReviewed / reviewTotal) : 0);
+  let progressText = $derived(`已看 ${reviewReviewed}/${reviewTotal}`);
 </script>
 
 <!-- 后台重读不在界面上插提示或转圈：旧结果原地保留到新结果就绪，只用 aria-busy 告诉读屏。 -->
@@ -1572,54 +1131,24 @@
     style={`--task-files:${taskFilesShown}px`}
     use:measureWidth
   >
-    <aside class="task-files review-side" aria-label="审查来源与任务文件">
+    <aside class="task-files review-side" aria-label="审查目录">
       {@render paneHead?.()}
-      {@render sourceCard?.()}
       {#if !block && task && !task.empty}
-        <div class="review-queue" id="review-queue" aria-label="审查队列">
-        <ReviewQueueBar
-          {filter}
-          visible={rows.length}
-          total={reviewTotal}
-          reviewed={reviewReviewed}
-          commented={commentedPaths.size}
-          clearable={filter !== "all" || query.trim() !== "" || hideReviewed}
-          onFilter={setFilter}
-          onClear={clearFilters}
-        />
-        <FileList
-          variant="task"
-          searchId="task-file-search"
-          files={files}
-          {fileGroups}
-          {selected}
-          {selectedSet}
-          {query}
-          disabled={writeLocked}
-          onQuery={(value) => (query = value)}
-          onSelect={select}
-          onMultiSelect={selectMany}
-          onContextMenu={openFileMenu}
-          onStage={() => {}}
-          onUnstage={() => {}}
-          {reviewed}
-          {reviewTotal}
-          {reviewReviewed}
-          {hideReviewed}
-          {onHideReviewed}
-          {onToggleReview}
-          {reviewBusy}
-          {reviewNote}
-          {reviewNav}
-          {onStageFile}
-          {onUnstageFile}
-          {stageSideFor}
-          visiblePaths={filterPaths}
-          filterEmpty={queueEmpty}
-          rowNotes={revokedNotes}
-          contentSearch={{ active: contentMode, busy: contentBusy, note: contentMode && query.trim() ? contentNote : null, onToggle: setContentMode }}
-          rowHits={contentFilter}
-        />
+        <div class="review-queue" id="review-queue">
+          <ReviewOutline
+            {rows}
+            total={files.length}
+            {query}
+            onQuery={(value) => (query = value)}
+            current={selected?.path ?? null}
+            viewed={reviewed}
+            {viewBusy}
+            notes={revokedNotes}
+            {commentCounts}
+            onSelect={goToRow}
+            onToggleViewed={canView ? (path) => void toggleViewed(path) : undefined}
+            onContextMenu={openFileMenu}
+          />
         </div>
       {/if}
     </aside>
@@ -1632,212 +1161,189 @@
       onCommit={saveTaskFilesWidth}
     />
     <div class="review-main">
-      {#if !block && (task || request)}
-        <header class="commit-head task-head review-head">
-          <div class="commit-head-main">
-            <h2 class="commit-title">任务净差异</h2>
-            <div class="commit-byline task-byline" role="group" aria-label="任务范围">
-              <span class="task-range" title={task ? `起点 ${task.baselineOid}\nHEAD ${task.headOid}\n按本地 Git 操作记录统计任务提交和工作区改动，排除拉取或合并带入的内容。` : (request?.baseline ?? "")}>
-                <span class="task-kicker">起点</span>
-                <code class="task-oid">{baselineLabel || "未选择"}</code>
-                <Icon name="arrow-right" size={12} />
-                {#if task}
-                  <span class="task-value">{branchLabel(task.branch)}</span>
-                  <code class="task-oid">{headLabel}</code>
-                  {#if task.dirty}<span class="task-value">+ 未提交改动</span>{/if}
-                {:else}
-                  <span class="task-value">工作区</span>
-                {/if}
+      <header class="review-head" aria-label="任务范围">
+          <h2 class="sr-only">任务净差异</h2>
+          {#if !block && task && !task.empty}
+            <button
+              type="button"
+              class="icon-btn sm review-queue-toggle"
+              aria-controls="review-queue"
+              aria-expanded={!queueHidden}
+              aria-label={tier === "narrow" ? (queueHidden ? "打开文件目录" : "关闭文件目录") : queueHidden ? "展开目录" : "收起目录"}
+              title={tier === "narrow" ? (queueHidden ? "打开文件目录" : "关闭文件目录") : queueHidden ? "展开目录" : "收起目录"}
+              onclick={toggleQueue}
+            ><Icon name="sidebar" size={14} /></button>
+          {/if}
+          {@render sourceCard?.()}
+          {#if block}
+            <!-- 整页状态（没有来源、来源失效…）下头部只留来源身份：切换来源仍可用。 -->
+          {:else if task}
+            <span class="review-head-stats" title={`${task.filesTotal} 个文件，新增 ${task.additions} 行，删除 ${task.deletions} 行`}>
+              <span>{task.filesTotal} 个文件</span>
+              <LineCounts stat={{ additions: task.additions, deletions: task.deletions }} />
+            </span>
+            {#if !task.empty}
+              <span
+                class="review-progress"
+                class:done={reviewTotal > 0 && reviewReviewed >= reviewTotal}
+                role="group"
+                aria-label={`已看 ${reviewReviewed} 个，共 ${reviewTotal} 个任务文件`}
+                title="已看只是你自己的阅读进度，不是批准，也不是送回意见或返回 Cliora 的前提"
+              >
+                <span class="review-progress-bar" aria-hidden="true"><span style={`width:${Math.round(progressRatio * 100)}%`}></span></span>
+                <span class="review-progress-text">{progressText}</span>
               </span>
-              {#if task}
-                <span class="task-stats">
-                  {#if onShowCommits && task.commitCount > 0}
-                    <button type="button" class="task-value task-link" title="转到历史，查看本地任务提交" onclick={onShowCommits}>{task.commitCount} 个提交</button>
-                  {:else}
-                    <span class="task-value">{task.commitCount} 个提交</span>
-                  {/if}
-                  <span class="task-value">{task.filesTotal} 个文件</span>
-                  <LineCounts stat={{ additions: task.additions, deletions: task.deletions }} />
-                </span>
-                {#if task.untrackedFiles > 0}<span class="task-tag">未跟踪 {task.untrackedFiles} 个</span>{/if}
-                {#if task.conflicted}<span class="task-tag danger">有冲突</span>{/if}
-              {/if}
-              <span class="read-only-chip" title="任务净差异只读：不会写入暂存区，也不改变提交范围">
-                <Icon name="eye" size={12} />只读
-              </span>
-            </div>
-            {#if task?.filesTruncated}
-              <p class="task-context-note" role="alert">{task.message}</p>
             {/if}
-          </div>
-          {#if task}
-            <div class="commit-facts review-head-actions">
-              {#if !task.empty}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm review-queue-toggle"
-                  aria-controls="review-queue"
-                  aria-expanded={!queueHidden}
-                  aria-label={tier === "narrow" ? (queueHidden ? "打开文件队列" : "关闭文件队列") : queueHidden ? "展开左栏" : "收起左栏"}
-                  title={tier === "narrow" ? (queueHidden ? "打开文件队列" : "关闭文件队列") : queueHidden ? "展开左栏" : "收起左栏"}
-                  onclick={toggleQueue}
-                ><Icon name="sidebar" size={13} /><span>文件 {rows.length}</span></button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm review-mark-next"
-                  disabled={markNextReason !== null}
-                  title={markNextReason ?? "标记当前文件已审阅，再前往可见队列里下一个未审阅文件（Alt+Shift+M）"}
-                  aria-label="标记并继续"
-                  aria-keyshortcuts="Alt+Shift+M"
-                  onclick={() => void markAndContinue()}
-                >
-                  {#if marking}<span class="spinner" aria-hidden="true"></span>{:else}<Icon name="check" size={13} />{/if}<span>标记并继续</span>
-                </button>
-                <div class="segmented review-mode" role="group" aria-label="阅读模式">
-                  <button
-                    type="button"
-                    aria-pressed={readingMode === "single"}
-                    title="一次看一个文件"
-                    onclick={() => setReadingMode("single")}
-                  ><Icon name="file" size={12} /><span>单文件</span></button>
-                  <button
-                    type="button"
-                    aria-pressed={readingMode === "continuous"}
-                    title="连续阅读当前可见队列的全部文件"
-                    onclick={() => setReadingMode("continuous")}
-                  ><Icon name="rows" size={12} /><span>连续</span></button>
-                </div>
-              {/if}
-              {#if onAddComment || onEditComment || onDeleteComment}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm review-comments-toggle"
-                  aria-expanded={commentsOpen}
-                  aria-label={commentsOpen ? "收起意见列表" : "查看意见列表"}
-                  title={comments.length > 0 ? `${comments.length} 条意见` : "还没有意见"}
-                  onclick={toggleDrawer}
-                >
-                  <Icon name="list" size={13} /><span>意见</span>{#if comments.length > 0}<span class="count">{comments.length}</span>{/if}
-                </button>
-              {/if}
-              {#if headEntries.length > 0}
-                <button
-                  type="button"
-                  class="icon-btn sm review-more-btn"
-                  aria-label="更多审查操作"
-                  aria-haspopup="menu"
-                  aria-expanded={headMenu !== null}
-                  title="更多：按块/行暂存、范围内提交、回到提交区"
-                  onclick={openHeadMenu}
-                ><Icon name="more" size={15} /></button>
-              {/if}
-            </div>
+            {#if task.filesTruncated}
+              <span class="task-tag warn" role="alert" title={task.message}><Icon name="alert" size={11} />文件列表不完整</span>
+            {/if}
+          {:else if request}
+            <span class="review-head-stats muted">正在读取…</span>
+          {/if}
+          <span class="spacer"></span>
+          {#if commenting && !block}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm review-comments-toggle"
+              aria-expanded={commentsOpen}
+              aria-label={commentsOpen ? "收起意见列表" : "查看意见列表"}
+              title={comments.length > 0 ? `${comments.length} 条意见` : "还没有意见"}
+              onclick={toggleDrawer}
+            >
+              <Icon name="list" size={13} /><span>意见</span><span class="count">{comments.length}</span>
+            </button>
+          {/if}
+          {#if !block}
+          <ReviewPopover id="review-head-details" label="任务范围详情" text="详情" buttonClass="review-details-btn" title="起点与 HEAD、提交数、来源与会话 ID 等" alignEnd>
+            {#snippet children(close)}
+              <dl class="review-facts">
+                <dt>起点</dt>
+                <dd><code>{task ? task.baselineOid : (request?.baseline ?? "未选择")}</code></dd>
+                {#if task}
+                  <dt>当前</dt>
+                  <dd>{branchLabel(task.branch)} · <code>{task.headOid}</code>{#if task.dirty} + 未提交改动{/if}</dd>
+                  <dt>提交</dt>
+                  <dd>{task.commitCount} 个（按本地 Git 操作记录统计，排除拉取或合并带入的内容）</dd>
+                  <dt>文件</dt>
+                  <dd>{task.filesTotal} 个{#if task.untrackedFiles > 0} · 未跟踪 {task.untrackedFiles} 个{/if}{#if task.conflicted} · 有冲突{/if}</dd>
+                  {#if task.filesTruncated}
+                    <dt>说明</dt>
+                    <dd>{task.message}</dd>
+                  {/if}
+                {/if}
+                <dt>只读</dt>
+                <dd>任务净差异只读：不会写入暂存区，也不改变提交范围；暂存、按块操作与编辑在「改动」里做。</dd>
+              </dl>
+              {@render headDetails?.(close)}
+            {/snippet}
+          </ReviewPopover>
           {/if}
         </header>
-      {/if}
 
-      {#if !block && queueNote}
-        <p class="review-queue-note review-queue-note-main" role="status"><Icon name="info" size={13} /><span>{queueNote}</span></p>
-      {/if}
-
-      {#if !block && commentNotice}<p class="task-comment-note review-comment-notice" role="status">{commentNotice}</p>{/if}
-      {#if !block && commenting}
-        <p class="review-comment-feedback" role="status" aria-live="polite">{#if commentFeedback}<Icon name="check" size={12} /><span>{commentFeedback}</span>{/if}</p>
-      {/if}
-      {#if !block && draftAway}
-        <p class="review-draft-away" role="status">
-          <Icon name="pencil" size={13} />
-          <span class="truncate">1 条意见草稿未保存：{draftAway.path}（{anchorLabel(draftAway)}）{#if draftDetached}· 这一行当前不在差异里显示{/if}</span>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            aria-expanded={draftDetached ? detachedOpen : undefined}
-            title={draftDetached ? "锚点行还没读到或被筛选隐藏：在这里继续写" : "回到草稿所在的位置继续写"}
-            onclick={resumeDraft}
-          >继续编辑</button>
-        </p>
-        {#if draftDetached && detachedOpen && draftAnchor && !draftEditingId}
-          <div class="review-draft-detached">
-            <InlineCommentEditor
-              anchor={draftAnchor}
-              body={draftBody}
-              dirty={draftDirty}
-              error={commentError}
-              onInput={(value) => {
-                draftBody = value;
-                commentError = null;
-              }}
-              onSave={saveDraft}
-              onCancel={cancelDraft}
-            />
-          </div>
-        {/if}
-      {/if}
-      {#if !block && editAway}
-        <p class="review-draft-away" role="status">
-          <Icon name="pencil" size={13} />
-          <span class="truncate">1 条意见的修改未保存：{editAway.path}（{anchorLabel(editAway)}）</span>
-          <button type="button" class="btn btn-ghost btn-sm" title="打开意见列表继续修改" onclick={() => (commentsOpen = true)}>继续编辑</button>
-        </p>
-      {/if}
-      {#if !block && editOrphan}
-        <p class="review-draft-away" role="alert">
-          <Icon name="alert" size={13} />
-          <span class="truncate">正在编辑的意见已不在当前批次（可能已失效），无法保存；原文可在意见抽屉的「已失效」分区复制。</span>
-          <button type="button" class="btn btn-ghost btn-sm" title="丢掉这次修改" onclick={() => { resetDraft(); threadAnchor = null; }}>放弃修改</button>
-        </p>
+      {#if (!block && (task || request)) || sourceNotice}
+        <!-- 差异上方只有一个提示槽位：同一时刻只显示最重要的一条。
+             优先级：失败 > 意见修改未保存/已失效 > 草稿不在眼前 > 意见失效说明 > 已看到末尾 > 意见动作反馈 > 来源说明。 -->
+        <div class="review-notice-slot" aria-live="polite">
+          <!-- 整页状态下只可能有来源说明（恢复来源等），由最后一支给出。 -->
+          {#if !block && reviewNote}
+            <p class="review-notice" data-notice="failure" data-tone="error" role="alert"><Icon name="alert-circle" size={13} /><span class="truncate" title={reviewNote}>{reviewNote}</span></p>
+          {:else if !block && editOrphan}
+            <p class="review-notice review-draft-away" data-notice="edit-orphan" data-tone="warn" role="alert">
+              <Icon name="alert" size={13} />
+              <span class="truncate">正在编辑的意见已不在当前批次（可能已失效），无法保存；原文可在意见抽屉的「已失效」分区复制。</span>
+              <button type="button" class="btn btn-ghost btn-sm" title="丢掉这次修改" onclick={() => { resetDraft(); threadAnchor = null; }}>放弃修改</button>
+            </p>
+          {:else if !block && editAway}
+            <p class="review-notice review-draft-away" data-notice="edit-away" data-tone="warn" role="status">
+              <Icon name="pencil" size={13} />
+              <span class="truncate">1 条意见的修改未保存：{editAway.path}（{anchorLabel(editAway)}）</span>
+              <button type="button" class="btn btn-ghost btn-sm" title="打开意见列表继续修改" onclick={() => (commentsOpen = true)}>继续编辑</button>
+            </p>
+          {:else if !block && draftAway}
+            <p class="review-notice review-draft-away" data-notice="draft-away" data-tone="warn" role="status">
+              <Icon name="pencil" size={13} />
+              <span class="truncate">1 条意见草稿未保存：{draftAway.path}（{anchorLabel(draftAway)}）{#if draftDetached}· 这一行当前不在差异里显示{/if}</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                aria-expanded={draftDetached ? detachedOpen : undefined}
+                title={draftDetached ? "锚点行还没读到或被折叠：在这里继续写" : "回到草稿所在的位置继续写"}
+                onclick={resumeDraft}
+              >继续编辑</button>
+            </p>
+            {#if draftDetached && detachedOpen && draftAnchor && !draftEditingId}
+              <div class="review-draft-detached">
+                <InlineCommentEditor
+                  anchor={draftAnchor}
+                  body={draftBody}
+                  dirty={draftDirty}
+                  error={commentError}
+                  onInput={(value) => {
+                    draftBody = value;
+                    commentError = null;
+                  }}
+                  onSave={saveDraft}
+                  onCancel={cancelDraft}
+                />
+              </div>
+            {/if}
+          {:else if !block && commentNotice}
+            <p class="review-notice task-comment-note review-comment-notice" data-notice="stale" data-tone="info" role="status"><Icon name="info" size={13} /><span>{commentNotice}</span></p>
+          {:else if !block && viewedNote}
+            <p class="review-notice review-queue-note" data-notice="viewed" data-tone="info" role="status"><Icon name="check-circle" size={13} /><span>{viewedNote}</span></p>
+          {:else if !block && commenting && commentFeedback}
+            <p class="review-notice review-comment-feedback" data-notice="feedback" data-tone="success" role="status"><Icon name="check" size={12} /><span>{commentFeedback}</span></p>
+          {:else if sourceNotice}
+            <p class="review-notice" data-notice="source" data-tone="info" role="status">
+              <Icon name="info" size={13} /><span class="truncate" title={sourceNotice.text}>{sourceNotice.text}</span>
+              {#if sourceNotice.onDismiss}
+                <button type="button" class="icon-btn sm" aria-label="关闭审查提示" title="关闭这条提示" onclick={sourceNotice.onDismiss}><Icon name="x" size={12} /></button>
+              {/if}
+            </p>
+          {/if}
+        </div>
       {/if}
 
       <div class="review-body" data-drawer={!block && commentsOpen ? "open" : undefined}>
-      <div class="review-stage">
-        {#if pageState}
-          <ReviewStatePanel
-            kind={pageState.kind}
-            title={pageState.title}
-            message={pageState.message}
-            detail={pageState.detail ?? null}
-            actions={pageState.actions ?? []}
-          />
-        {:else if task && rows.length > 0}
-          <div class="task-diff">
-            {#if selectedRebuilt}
-              <!-- 工作区重建：起点里有旧版本，工作区里是未跟踪的同名文件。行数只统计重建后的内容，
-                   不暗示为纯新增；files 列表与这条单文件差异用的是同一份口径。 -->
-              <p class="task-diff-note" role="note">
-                这个路径在起点里有旧版本，当前是工作区重建：行数只统计重建后的文件，单文件差异按新增文件显示。
-              </p>
-            {/if}
-            {#if !multiActive && !continuous && diff?.truncated}
-              <!-- 截断就如实说截断：不把只读到的一部分当成完整净差异（R7）。 -->
-              <p class="task-diff-note" role="alert">{diff.summary || "这条净差异超过预览上限，只读到一部分。"}</p>
-            {/if}
-            {#if multiActive || continuous}
+        <div class="review-stage">
+          {#if pageState}
+            <ReviewStatePanel
+              kind={pageState.kind}
+              title={pageState.title}
+              message={pageState.message}
+              detail={pageState.detail ?? null}
+              actions={pageState.actions ?? []}
+            />
+          {:else if task && rows.length > 0}
+            <div class="task-diff">
               <MultiFileDiff
                 active={detailActive}
                 {opened}
-                rows={stackRows}
-                countLabel={multiActive ? undefined : `连续阅读 · 可见 ${stackRows.length} 个文件`}
-                clearLabel={multiActive ? undefined : "回到单文件"}
+                {rows}
+                countLabel={rows.length === files.length ? `${rows.length} 个任务文件` : `${rows.length} / ${files.length} 个任务文件`}
                 focus={selected}
+                {focusNonce}
                 {nav}
-                disabled={writeLocked}
+                disabled={false}
                 readOnly
+                findable
                 loadDiff={taskLoader}
-                scopeKey={scopeKey}
+                {scopeKey}
                 {fullFile}
                 fullContext={FULL_FILE_CONTEXT}
                 stageCount={0}
                 unstageCount={0}
                 discardCount={0}
                 conflictCount={0}
-                {onOpenUnstaged}
                 {nextId}
-                {reviewed}
-                {onToggleReview}
-                {stageSideFor}
-                {onStageFiles}
-                {onUnstageFiles}
-                onFocus={focusBlock}
+                viewed={reviewed}
+                onToggleViewed={canView ? (path) => void toggleViewed(path) : undefined}
+                {viewBusy}
+                layout={diffMode}
+                onLayout={(mode) => (diffMode = mode)}
+                initialAnchor={anchorForMount()}
+                onAnchor={(anchor) => (readAnchor = anchor)}
+                onFocus={followBlock}
                 onStale={onGeneration}
                 onStageHunk={() => {}}
                 onFullFile={onFullFile}
@@ -1851,94 +1357,38 @@
                 inlineComment={inlineTarget}
                 inlinePanel={commentPanel}
                 onInlinePlaced={(placed) => (inlinePlaced = placed)}
-                onClear={() => {
-                  if (multiActive) {
-                    if (selected) select(selected);
-                  } else {
-                    setReadingMode("single");
-                  }
-                }}
               />
-            {:else}
-              <DiffView
-                readingKey={`${opened.summary.path}:task:${request?.baseline ?? ""}`}
-                selection={selected}
-                {diff}
-                error={diffError}
-                loading={diffLoading}
-                disabled={false}
-                readOnly
-                readOnlyLabel="任务净差异"
-                reviewed={selected ? reviewed.has(selected.path) : false}
-                reviewBusy={selected ? reviewBusy === selected.path : false}
-                onToggleReview={selected && onToggleReview ? () => onToggleReview(selected!.path) : undefined}
-                onStageHunk={() => {}}
-                onLoadMore={() => void loadMoreDiff()}
-                onFileHistory={onFileHistory}
-                onReadDocument={onReadDocument}
-                {fullFile}
-                onFullFile={onFullFile}
-                comments={commentKeys}
-                onCommentLine={beginComment}
-                inlineComment={inlineTarget}
-                inlinePanel={commentPanel}
-                onInlinePlaced={(placed) => (inlinePlaced = placed)}
-                asText={asTextFor !== null && asTextFor === selected?.path}
-                onViewAsText={(next) => {
-                  asTextFor = next && selected ? selected.path : null;
-                  void loadSelectedDiff();
-                }}
-                fileNav={nav}
-                fileCount={rows.length}
-                {findRequest}
-                onBlame={onBlameFile && selectedEditable ? onBlameFile : undefined}
-                onRetry={() => void loadSelectedDiff()}
-                onHunkNav={onHunkNav}
-                onEdit={onEditFile && selected && selectedEditable
-                  ? (line) => {
-                      // 编辑的是当前工作区文件，不是这份聚合差异；cliora 来源与任务范围保持不变。
-                      if (selected) onEditFile?.(selected.path, line);
-                    }
-                  : undefined}
-              />
-            {/if}
-          </div>
-        {:else if task}
-          <div class="empty task-placeholder" role="status">
-            <span class="empty-icon"><Icon name="search" size={22} /></span>
-            {#if query.trim() && contentMode}
-              <strong>没有任务文件的内容包含“{query.trim()}”</strong>
-            {:else if query.trim()}
+            </div>
+          {:else if task}
+            <div class="empty task-placeholder" role="status">
+              <span class="empty-icon"><Icon name="search" size={22} /></span>
               <strong>没有匹配“{query.trim()}”的任务文件</strong>
-            {:else}
-              <strong>当前筛选下没有文件</strong>
-            {/if}
-            <button type="button" class="btn btn-ghost btn-sm" onclick={clearFilters}>清除筛选</button>
-          </div>
+              <button type="button" class="btn btn-ghost btn-sm" onclick={() => (query = "")}>清除搜索</button>
+            </div>
+          {/if}
+        </div>
+        {#if !block && commentsOpen}
+          <ReviewCommentsDrawer
+            {comments}
+            stale={staleComments}
+            focusId={drawerFocus}
+            onLocate={locateInDiff}
+            editingId={drawerEditing ? draftEditingId : null}
+            editBody={draftBody}
+            editDirty={draftDirty}
+            editError={commentError}
+            onBeginEdit={onEditComment ? beginDrawerEdit : undefined}
+            onEditInput={(value) => {
+              draftBody = value;
+              commentError = null;
+            }}
+            onSaveEdit={saveDraft}
+            onCancelEdit={cancelDraft}
+            onDelete={onDeleteComment ? removeComment : undefined}
+            onCopy={onCopyText}
+            onClose={closeDrawer}
+          />
         {/if}
-      </div>
-      {#if !block && commentsOpen}
-        <ReviewCommentsDrawer
-          {comments}
-          stale={staleComments}
-          focusId={drawerFocus}
-          onLocate={locateInDiff}
-          editingId={drawerEditing ? draftEditingId : null}
-          editBody={draftBody}
-          editDirty={draftDirty}
-          editError={commentError}
-          onBeginEdit={onEditComment ? beginDrawerEdit : undefined}
-          onEditInput={(value) => {
-            draftBody = value;
-            commentError = null;
-          }}
-          onSaveEdit={saveDraft}
-          onCancelEdit={cancelDraft}
-          onDelete={onDeleteComment ? removeComment : undefined}
-          onCopy={onCopyText}
-        />
-      {/if}
-
       </div>
       {@render completion?.()}
     </div>
@@ -2006,8 +1456,4 @@
 
 {#if fileMenu}
   <ContextMenu request={fileMenu} onClose={() => (fileMenu = null)} />
-{/if}
-
-{#if headMenu}
-  <ContextMenu request={headMenu} onClose={() => (headMenu = null)} />
 {/if}

@@ -542,7 +542,6 @@
   let taskRequest = $state.raw<TaskRequest | null>(null);
   let taskRequestNonce = 0;
   /** 工作台「范围内提交」的落点：历史按任务范围过滤（nonce 每次跳转递增）。 */
-  let historyRange = $state.raw<{ baseline: string; nonce: number } | null>(null);
   /** 任务视图自己的文件导航与差异块导航，与改动、历史各留一份。 */
   let taskNav = $state.raw<FileNavState | null>(null);
   let taskHunk = $state<HunkNavReport | null>(null);
@@ -747,7 +746,6 @@
    * 审阅进度（R2）：会话内本地人工记录，只属于审查视图的任务范围，按 canonical worktree 隔离，
    * 不写 state.json，也不参与提交范围与 Cliora 结果。改动视图不再有审阅标记。
    */
-  let taskHideReviewed = $state(false);
   let reviewBusy = $state<string | null>(null);
   let taskReviewNote = $state<string | null>(null);
   /** 任务页报告的已解析范围：只有后端校验过的起点与 HEAD 才能作为任务快照 token 的依据。 */
@@ -830,7 +828,7 @@
   });
   let taskSelectedPath = $state<string | null>(null);
   let taskReviewNav = $state.raw<ReviewQueueState | null>(null);
-  /** 审查队列控制面：筛选段、可见/总计与「标记并继续」。进度只按这里的真实总数计算。 */
+  /** 审查进度控制面：已看计数与切换（Alt+M 走这里，勾选后折叠并跳到下一个未看）。 */
   let taskQueue = $state.raw<ReviewQueueControl | null>(null);
   let taskTarget = $derived<ReviewTarget | null>(
     taskScope ? { worktree: taskScope.worktree, scope: taskReviewScope(taskScope.baselineOid) } : null,
@@ -940,9 +938,6 @@
       relative: (ms) => relativeTime(ms / 1000),
     }),
   );
-  let reviewProgress = $derived(
-    taskQueue && inTask ? { reviewed: taskQueue.reviewed, total: taskQueue.total } : null,
-  );
 
   /** 工作台的整页状态（外壳层面）：没有来源、未选择来源、来源失效、版本不兼容。 */
   let reviewBlock = $derived.by<ReviewWorkbenchBlock | null>(() => {
@@ -954,7 +949,7 @@
         kind: "no-source",
         title: some ? "未选择审查来源" : "没有审查来源",
         message: some
-          ? "当前仓库没有选中的审查来源。用左上角的来源卡选择一个来源，或回到改动、历史继续普通操作。"
+          ? "当前仓库没有选中的审查来源。用头部的来源切换选择一个来源，或回到改动、历史继续普通操作。"
           : "审查来源已关闭或尚未发起。仓库与阅读记录都保留；需要审查时从 Cliora 重新发起。",
         actions: [
           { id: "changes", label: "回到改动", icon: "file-diff", primary: true, run: () => runCommand("view.changes") },
@@ -1168,12 +1163,12 @@
    * 任务净差异来自提交时（真实状态里没有未提交改动）这里是 none，命令就地说明原因。
    */
   let activeFileStage = $derived.by<{ path: string | null; side: "staged" | "unstaged" | "none"; otherSide: boolean }>(() => {
-    // 只有改动与任务视图把选择作用在真实 Git 状态上；文件/历史视图没有可写的这一侧。
-    const path = workspaceView === "changes" || inTask ? activeSelectedPath : null;
+    // 只有改动视图把选择作用在真实 Git 状态上；审查是只读的，文件/历史视图没有可写的这一侧。
+    const path = workspaceView === "changes" ? activeSelectedPath : null;
     const file = path ? filesByPath.get(path) : undefined;
     // 改动视图按用户选中的那一侧判定：同一路径同时有已暂存与未暂存时，选中已暂存就必须能取消暂存。
     // 任务行的侧别只是净结果（不等于真实索引状态），所以任务视图只按真实文件状态判定。
-    const chosen = workspaceView === "changes" ? (selected?.side ?? null) : null;
+    const chosen = selected?.side ?? null;
     const side = path ? fileStageSide(file, chosen) : "none";
     // 同一路径另一侧是否也有改动：命令面板的禁用原因据此指向用户选中的那一侧。
     const otherSide = file != null && side !== "none" && hasSide(file, side === "staged" ? "unstaged" : "staged");
@@ -1465,7 +1460,11 @@
         activeReviewNav?.onNext();
         return;
       case "review.toggle":
-        if (inTask && activeSelectedPath) void toggleReviewed(activeSelectedPath);
+        // 与文件头、目录里的勾选同一条路径：勾上时确认快照、折叠并跳到下一个未看文件。
+        if (inTask && activeSelectedPath) {
+          if (taskQueue) taskQueue.toggle(activeSelectedPath);
+          else void toggleReviewed(activeSelectedPath);
+        }
         return;
       case "stage.file":
         if (activeSelectedPath) void stagePath(activeSelectedPath);
@@ -2675,52 +2674,6 @@
     settleEditLeave(true);
   }
 
-  /**
-   * 任务净差异的按块/按行入口：聚合补丁含已提交内容，不能直接应用；
-   * 这里转到同一文件的真实未提交差异，部分暂存仍走写锁内重读与过期保护。
-   */
-  function openUnstagedDiff(path: string): void {
-    const file = filesByPath.get(path);
-    if (!file || file.unmerged) {
-      notice("这个文件当前没有可部分暂存的未提交差异：任务净差异不能直接做块/行补丁。");
-      return;
-    }
-    const side: DiffSide = file.untracked || file.unstaged !== "none" ? "unstaged" : "staged";
-    showChanges();
-    selectFile({ path, side });
-    notice(
-      side === "unstaged"
-        ? "已切到真实未提交差异：按块/行暂存仍会重读并拒绝过期补丁。"
-        : "这个文件当前只有已暂存内容：按块操作会取消暂存对应块，不会改动任务范围。",
-    );
-  }
-
-  /**
-   * 任务行在真实 Git 状态里的那一侧：任务净差异只有一条结果，方向必须问真实 snapshot，
-   * 列表按钮、空格与命令面板读的都是这一份判定，界面声明的动作与写入方向才不会相反。
-   */
-  function taskFileStage(path: string): "staged" | "unstaged" | "none" {
-    return fileStageSide(filesByPath.get(path) ?? null);
-  }
-
-  /** 在真实状态下把这个任务文件整文件暂存；任务净差异本身不被写入。 */
-  function stageTaskFile(path: string): void {
-    if (taskFileStage(path) !== "unstaged") {
-      notice("这个文件没有可暂存的真实改动：任务净差异来自提交，不能在这里写入索引。");
-      return;
-    }
-    void stagePath(path);
-  }
-
-  /** 同一路径的真实状态只有已暂存一侧时，整文件动作是取消暂存。 */
-  function unstageTaskFile(path: string): void {
-    if (taskFileStage(path) !== "staged") {
-      notice("这个文件没有已暂存的真实改动，无法取消暂存。");
-      return;
-    }
-    void unstagePath(path);
-  }
-
   /** 打开文件视图里的某一种搜索（路径 / 全文），并把焦点交给它自己的输入框。 */
   async function openFilesSearch(mode: "path" | "content", seed?: string) {
     showFiles();
@@ -2813,16 +2766,6 @@
     adoptTaskScope(null);
     taskNav = null;
     taskHunk = null;
-  }
-
-  /** 工作台「范围内提交」：转到历史并按任务范围过滤，历史里有「回到审查」。 */
-  function showReviewCommits() {
-    const baseline = taskScope?.baselineOid ?? taskRequest?.baseline ?? null;
-    if (!baseline) return;
-    historyRange = { baseline, nonce: (historyRange?.nonce ?? 0) + 1 };
-    historyPath = null;
-    historyQuery = "";
-    useView("history");
   }
 
   function openFileHistory(path: string) {
@@ -5800,14 +5743,6 @@
     onTheme={(next) => runCommand(`theme.${next}`)}
     onSettings={() => runCommand("task.settings")}
     repoNames={badgeNames}
-    cliora={clioraReview.source
-      ? {
-          reviewId: clioraReview.source.reviewId,
-          outcome: clioraReturnOutcome().outcome,
-          headOid: clioraReview.result?.headOid ?? null,
-        }
-      : null}
-    onReviewOpen={() => runCommand("view.review")}
   >
     {#snippet context()}
       <!-- 业务项目只在建过项目后出现：没有项目的用户不必看到这个概念，管理入口留在仓库弹层与命令面板里。
@@ -5998,10 +5933,6 @@
           远端仓库 {remoteRepoState?.host ?? opened?.summary.host ?? ""} · {remoteRepoState?.path ?? opened?.summary.remotePath ?? ""}
         {/if}
       </span>
-      {#if remoteRepoState?.reviewId && workspaceView !== "review"}
-        <!-- 返回入口统一在审查工作台底部的完成栏；这里只给一个进入工作台的入口。 -->
-        <button type="button" class="btn btn-sm btn-ghost" onclick={() => runCommand("view.review")}>打开审查</button>
-      {/if}
     </div>
   {/if}
 
@@ -6029,14 +5960,57 @@
         <ReviewSourceCard
           entries={reviewSources}
           remote={reviewSourceKind === "remote" && remoteRepoState ? { host: remoteRepoState.host, path: remoteRepoState.path, reviewId: remoteRepoState.reviewId ?? "" } : null}
-          progress={reviewProgress}
           blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
-          notice={clioraSourcesNotice || null}
-          onDismissNotice={() => (clioraSourcesNotice = "")}
-          lastReturn={clioraReview.lastReturn !== null}
           onChoose={(reviewId) => void chooseClioraReview(reviewId)}
           onClose={requestCloseSources}
         />
+      {/snippet}
+      {#snippet reviewHeadDetails(close: () => void)}
+        <!-- 审查头部详情里的来源部分：会话/审查 ID、Git 结果与关闭当前来源（单来源没有来源菜单）。 -->
+        {@const current = reviewSources.find((entry) => entry.active) ?? null}
+        {@const outcome = clioraReturnOutcome()}
+        {#if reviewSourceKind === "remote" && remoteRepoState}
+          <dl class="review-facts">
+            <dt>来源</dt>
+            <dd>远程审查 · {remoteRepoState.host}</dd>
+            <dt>远端路径</dt>
+            <dd><bdi>{remoteRepoState.path}</bdi></dd>
+            {#if remoteRepoState.reviewId}
+              <dt>审查 ID</dt>
+              <dd><code>{remoteRepoState.reviewId}</code></dd>
+            {/if}
+          </dl>
+        {:else if current}
+          <dl class="review-facts">
+            <dt>来源</dt>
+            <dd>{current.projectLabel} · {current.repoName}{#if current.acceptedLabel}（{current.acceptedLabel}接受）{/if}</dd>
+            {#each current.details as item (item.label)}
+              <dt>{item.label}</dt>
+              <dd><bdi>{item.value}</bdi></dd>
+            {/each}
+            <dt>Git 结果</dt>
+            <dd>
+              {#if outcome.outcome === "committed" || outcome.outcome === "merged"}
+                {outcome.outcome === "committed" ? "已提交" : "已合入"} <code>{outcome.headOid ? shortOid(outcome.headOid) : ""}</code>（待 Cliora 复核）
+              {:else}
+                本次没有提交或合入
+              {/if}
+            </dd>
+          </dl>
+          {#if clioraReview.lastReturn !== null}<p class="review-facts-note">已保留上次返回尝试，接收结果以 Cliora 为准</p>{/if}
+          <div class="review-facts-actions">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={writeLocked}
+              title={writeLocked ? switchBlockedReason(commandState) : "关闭当前审查来源；仓库与阅读记录保留，不会自动切到其他来源"}
+              onclick={() => {
+                close();
+                requestCloseSources([current.reviewId], "current");
+              }}
+            >关闭此审查来源</button>
+          </div>
+        {/if}
       {/snippet}
       {#snippet reviewCompletionBar()}
         {#if reviewSourceKind !== "none"}
@@ -6297,8 +6271,6 @@
                   {branchGroups}
                   {paneHead}
                   {paneResizer}
-                  taskRange={historyRange}
-                  onReturnToReview={hasReviewTarget ? () => runCommand("view.review") : undefined}
                 />
               {/await}
             {/if}
@@ -6332,24 +6304,15 @@
                 reviewed={taskReviewedSet}
                 {reviewBusy}
                 reviewNote={taskReviewNote}
-                hideReviewed={taskHideReviewed}
                 onToggleReview={(path) => void toggleReviewed(path)}
-                onHideReviewed={(next) => (taskHideReviewed = next)}
-                onStageFile={stageTaskFile}
-                onUnstageFile={unstageTaskFile}
-                onStageFiles={(paths) => void runBatch("stage", paths)}
-                onUnstageFiles={(paths) => void runBatch("unstage", paths)}
                 onCopyPaths={(paths) => void copyText(paths.join("\n"), paths.length > 1 ? `${paths.length} 个相对路径` : "相对路径")}
-                stageSideFor={taskFileStage}
-                writeLocked={writeLocked}
-                onOpenUnstaged={openUnstagedDiff}
-                onOpenChanges={showChanges}
+                onReveal={(path) => void revealInFolder(path)}
+                revealLabel={remoteKey ? "在文件树中显示" : navigator.platform?.toLowerCase().includes("mac") ? "在访达中显示" : "在资源管理器中显示"}
                 onSnapshot={adoptTaskScope}
                 onSelection={(path) => (taskSelectedPath = path)}
                 onReviewNav={(nav) => (taskReviewNav = nav)}
                 onQueue={(queue) => (taskQueue = queue)}
                 onMarkReviewed={markTaskReviewed}
-                onEditFile={filesViewEnabled ? (path, line) => void editInFiles(path, line, "task") : undefined}
                 comments={taskComments}
                 commentKeys={taskCommentKeys}
                 commentNotice={commentScope ? reviewActions.feedbackNoticeFor(commentScope) ?? staleCommentNotice ?? commentScopeOutdatedNotice : null}
@@ -6361,11 +6324,12 @@
                 onCopyText={(text, label) => void copyText(text, label)}
                 {workbenchId}
                 sourceCard={reviewSourceCard}
+                headDetails={reviewHeadDetails}
+                sourceNotice={clioraSourcesNotice ? { text: clioraSourcesNotice, onDismiss: () => (clioraSourcesNotice = "") } : null}
                 completion={reviewCompletionBar}
                 block={reviewBlock}
                 onShowHistory={showHistory}
                 onReturnToCliora={() => void returnFromReview()}
-                onShowCommits={showReviewCommits}
               />
             </div>
           </div>

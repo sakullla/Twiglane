@@ -102,12 +102,6 @@
      */
     conflicted?: boolean;
     onResolve?: () => void;
-    /** 当前文件的整文件快照已标记为已审阅（本地进度，不代表批准）。 */
-    reviewed?: boolean;
-    /** 正在确认这个文件的快照。 */
-    reviewBusy?: boolean;
-    /** 标记或撤销整个文件的已审阅状态；不传时不显示入口。 */
-    onToggleReview?: () => void;
     /** 当前差异是按文本强制读出的（Git 原本判成二进制）。 */
     asText?: boolean;
     /** Git 判成二进制、又没有图片预览时，提供「按文本查看」；不传时不显示。 */
@@ -161,10 +155,12 @@
      */
     onEdit?: (line: number | null) => void;
     /**
-     * 外部请求打开差异内查找并带入关键词（如审查队列的内容搜索）：nonce 变化时生效一次，
-     * 不抢焦点，用户仍可在文件列表里继续用键盘切换。
+     * 嵌入块的差异内查找（多文件连续阅读）：关键词与「上一处/下一处」由外层给出，
+     * step 每变一次按 direction 走一步；null 表示查找已关闭或不在这一块。
      */
-    findRequest?: { query: string; nonce: number | string } | null;
+    find?: { query: string; step: number; direction: 1 | -1 } | null;
+    /** 嵌入块查找的命中行数与当前位置（-1 表示还没定位），交给外层的查找条显示。 */
+    onFindCount?: (total: number, cursor: number) => void;
     /** 逐行追溯这个文件的工作区版本（右键菜单入口）；删除的文件不传。 */
     onBlame?: (path: string) => void;
   }
@@ -209,9 +205,6 @@
     onHunkNav,
     conflicted = false,
     onResolve,
-    reviewed = false,
-    reviewBusy = false,
-    onToggleReview,
     asText = false,
     onViewAsText,
     onReadDocument,
@@ -221,7 +214,8 @@
     inlineComment = null,
     inlinePanel,
     onInlinePlaced,
-    findRequest = null,
+    find = null,
+    onFindCount,
     onBlame,
   }: Props = $props();
   let menu = $state<ContextMenuRequest | null>(null);
@@ -1183,7 +1177,6 @@
       fullFile,
       inlineReadDocument,
       Boolean(documentSides),
-      onToggleReview ? (reviewed ? "reviewed" : "review") : "",
       onEdit ? "edit" : "",
       currentDiff ? `${currentDiff.additions ?? ""}:${currentDiff.deletions ?? ""}` : "",
     ].join("|"),
@@ -1742,6 +1735,17 @@
     const row = findRows[at];
     if (row === undefined) return;
     findCursor = at;
+    if (embedded) {
+      // 纵向滚动在外层：按本块在外层内容里的位置换算，命中行放到视口上部三分之一处。
+      const host = scrollHost;
+      const node = scroller;
+      if (!host || !node) return;
+      const base = node.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop;
+      const y = base + rowTop(row);
+      const view = host.clientHeight;
+      if (y < host.scrollTop || y + ROW_HEIGHT > host.scrollTop + view) host.scrollTop = Math.max(0, y - Math.floor(view / 3));
+      return;
+    }
     const height = viewport > 0 ? viewport : (scroller?.clientHeight ?? 0);
     const top = rowTop(row);
     if (top < scrollTop || top + ROW_HEIGHT > scrollTop + height) {
@@ -1754,9 +1758,10 @@
     if (count === 0) return;
     let next: number;
     if (findCursor < 0) {
-      // 第一次从当前阅读位置往下（或往上）找，而不是抽回文件开头。
-      if (direction > 0) next = findRows.findIndex((row) => rowTop(row) >= scrollTop);
-      else next = lastIndexWhere(findRows, (row) => rowTop(row) <= scrollTop);
+      // 第一次从当前阅读位置往下（或往上）找，而不是抽回文件开头。嵌入块的阅读位置是外层视口顶。
+      const at = embedded ? hostTop : scrollTop;
+      if (direction > 0) next = findRows.findIndex((row) => rowTop(row) >= at);
+      else next = lastIndexWhere(findRows, (row) => rowTop(row) <= at);
       if (next < 0) next = direction > 0 ? 0 : count - 1;
     } else {
       next = (findCursor + direction + count) % count;
@@ -1776,14 +1781,40 @@
     });
   });
 
-  let findNonce: number | string | null = null;
+  /* 嵌入块：查找状态完全跟随外层信号。刚接到信号（这一块成为焦点文件）时只同步关键词，
+     不按旧的步数走；之后 step 每变一次走一步。 */
+  let findStepSeen: number | null = null;
   $effect(() => {
-    const request = findRequest;
+    const signal = find;
     untrack(() => {
-      if (!request || request.nonce === findNonce) return;
-      findNonce = request.nonce;
-      if (request.query.trim()) openFind(request.query, false);
+      if (!embedded) return;
+      if (!signal) {
+        findStepSeen = null;
+        if (findOpen) {
+          findOpen = false;
+          findCursor = -1;
+        }
+        return;
+      }
+      findCase = false;
+      findQuery = signal.query;
+      findOpen = true;
+      if (findStepSeen === null) {
+        findStepSeen = signal.step;
+        return;
+      }
+      if (signal.step !== findStepSeen) {
+        findStepSeen = signal.step;
+        stepFind(signal.direction);
+      }
     });
+  });
+  $effect(() => {
+    const report = onFindCount;
+    if (!report || !embedded) return;
+    const total = findRows.length;
+    const cursor = findCursor;
+    untrack(() => report(total, cursor));
   });
 
   /* 可见行里的命中文字：用 CSS Custom Highlight，不改 DOM，也不打断语法高亮的分段。 */
@@ -2078,7 +2109,7 @@
       </div>
       {#if refreshVisible && currentDiff}<span class="spinner muted" aria-hidden="true" title="正在刷新差异"></span>{/if}
     </div>
-    {#if (onToggleReview || onEdit || inlineReadDocument) && selection}
+    {#if (onEdit || inlineReadDocument) && selection}
       <div class="diff-toolbar-group">
         {#if inlineReadDocument}
           <!-- 文件身份之后的第一个阅读动作：按版本读正文，和差异视图本身互不影响。 -->
@@ -2103,29 +2134,6 @@
           >
             <Icon name="pencil" size={13} /><span class="diff-hist-label">编辑</span>
           </button>
-        {/if}
-        {#if onToggleReview}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm review-toggle"
-          class:on={reviewed}
-          aria-pressed={reviewed}
-          aria-label={reviewed ? "撤销当前文件的已审阅标记" : "标记当前文件已审阅"}
-          title={reviewBusy
-            ? "正在确认整份文件快照……"
-            : reviewed
-              ? "撤销这个文件的已审阅标记"
-              : "标记整个文件已审阅；内容、暂存状态或删除变化后自动失效"}
-          disabled={reviewBusy}
-          onclick={() => onToggleReview?.()}
-        >
-          {#if reviewBusy}
-            <span class="spinner" aria-hidden="true"></span>
-          {:else}
-            <Icon name="check-circle" size={13} />
-          {/if}
-          <span class="diff-hist-label">{reviewed ? "已审阅" : "标记已审阅"}</span>
-        </button>
         {/if}
       </div>
     {/if}

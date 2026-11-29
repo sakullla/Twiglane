@@ -4,8 +4,11 @@
   import Icon from "../Icon.svelte";
 
   /**
-   * 审查工作台左栏顶部的来源卡：项目 · 仓库、发起标签（最新/较早 · 相对时间）与审阅进度。
-   * 点击打开来源菜单：切换来源、展开详情（ID、路径、协议版本）、关闭当前/单个/全部来源。
+   * 审查头部最左侧的来源身份（一行）：
+   * - 远程来源、只有一个本地来源时只是一行文字（项目 · 仓库），没有下拉；
+   * - 有多个本地来源（或还没选中来源）时是紧凑的切换按钮，点开来源菜单：切换来源、
+   *   展开详情（ID、路径、协议版本）、关闭当前/单个/全部来源。
+   * 单来源的 ID 与「关闭此审查来源」在头部的详情浮层里。
    * 关闭是否需要确认由外壳根据未送回意见与草稿决定；这里只发出意图，不自行选择其他来源。
    */
   interface Props {
@@ -13,16 +16,9 @@
     entries: ReviewSourceEntry[];
     /** 远程审查来源：没有本地来源菜单，只显示主机与路径。 */
     remote?: { host: string; path: string; reviewId: string } | null;
-    /** 当前阅读进度（只是阅读记录，不是批准）。 */
-    progress?: { reviewed: number; total: number } | null;
     /** 切换或关闭来源不可用的原因（例如正在写入）。 */
     blockedReason?: string | null;
     max?: number;
-    /** 恢复来源时的一条说明，可关闭。 */
-    notice?: string | null;
-    onDismissNotice?: () => void;
-    /** 已保留上次返回尝试：接收结果以 Cliora 为准。 */
-    lastReturn?: boolean;
     onChoose: (reviewId: string) => void;
     /** 关闭一个或多个来源；scope 区分入口（当前 / 单个 / 全部）。 */
     onClose: (reviewIds: string[], scope: "current" | "single" | "all") => void;
@@ -31,12 +27,8 @@
   let {
     entries,
     remote = null,
-    progress = null,
     blockedReason = null,
     max = 8,
-    notice = null,
-    onDismissNotice,
-    lastReturn = false,
     onChoose,
     onClose,
   }: Props = $props();
@@ -48,11 +40,13 @@
   let expanded = $state<string | null>(null);
 
   let active = $derived(entries.find((entry) => entry.active) ?? null);
+  /** 只有一个来源且已选中：一行文字就够，不给下拉。 */
+  let single = $derived(entries.length === 1 && active !== null);
   let nearFull = $derived(entries.length >= max - 2);
 
   function progressText(entry: ReviewSourceEntry): string {
-    if (entry.total !== null) return `已审阅 ${entry.reviewed} / ${entry.total}`;
-    return entry.reviewed > 0 ? `已审阅 ${entry.reviewed}` : "尚未审阅";
+    if (entry.total !== null) return `已看 ${entry.reviewed} / ${entry.total}`;
+    return entry.reviewed > 0 ? `已看 ${entry.reviewed}` : "尚未看";
   }
 
   function commentText(entry: ReviewSourceEntry): string | null {
@@ -126,15 +120,20 @@
   }
 </script>
 
-<section class="review-source-card" aria-label="审查来源">
+<div class="review-source-card" role="group" aria-label="审查来源">
   {#if remote}
-    <div class="review-source-face" title={remote.path}>
-      <span class="review-source-badge" aria-hidden="true"><Icon name="cloud" size={14} /></span>
+    <span class="review-source-face" title={`远程审查 · ${remote.host} · ${remote.path}`}>
+      <span class="review-source-badge" aria-hidden="true"><Icon name="cloud" size={12} /></span>
       <span class="review-source-main">
         <strong>{remote.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || remote.path}</strong>
-        <small>远程审查 · {remote.host}</small>
+        <small>远程 · {remote.host}</small>
       </span>
-    </div>
+    </span>
+  {:else if single && active}
+    <span class="review-source-face" title={`${active.projectLabel} · ${active.repoName}${active.acceptedLabel ? `\n${active.acceptedLabel}接受` : ""}`}>
+      <span class="review-source-badge" style={`--badge-hue:${active.hue}`} aria-hidden="true">{active.badge}</span>
+      <span class="review-source-main"><strong>{active.projectLabel} · {active.repoName}</strong></span>
+    </span>
   {:else if entries.length > 0}
     <button
       type="button"
@@ -142,51 +141,26 @@
       aria-haspopup="dialog"
       aria-expanded={open}
       aria-label="选择 Cliora 审查来源"
-      title={active ? `${active.projectLabel} · ${active.repoName}` : "选择审查来源"}
+      title={active ? `${active.projectLabel} · ${active.repoName}（共 ${entries.length} 个来源）` : "选择审查来源"}
       bind:this={trigger}
       onclick={toggle}
     >
       <span class="review-source-badge" style={active ? `--badge-hue:${active.hue}` : undefined} aria-hidden="true">
-        {#if active}{active.badge}{:else}<Icon name="sparkle" size={14} />{/if}
+        {#if active}{active.badge}{:else}<Icon name="sparkle" size={12} />{/if}
       </span>
       <span class="review-source-main">
         {#if active}
           <strong>{active.projectLabel} · {active.repoName}</strong>
-          <small>
-            {#if active.order}<span class="review-source-order" data-order={active.order}>{active.order}</span>{/if}
-            {#if active.acceptedLabel}<span>{active.acceptedLabel}接受</span>{/if}
-            {#if entries.length > 1}<span>共 {entries.length} 个来源</span>{/if}
-          </small>
+          <small>{#if active.order}<span class="review-source-order" data-order={active.order}>{active.order}</span>{/if}<span>共 {entries.length} 个</span></small>
         {:else}
           <strong>未选择审查来源</strong>
-          <small>{entries.length} 个来源 · 点此选择</small>
+          <small>{entries.length} 个来源</small>
         {/if}
       </span>
-      <Icon name="chevron-down" size={13} />
+      <Icon name="chevron-down" size={12} />
     </button>
   {/if}
-  {#if progress && progress.total > 0}
-    <div class="review-source-progress" role="group" aria-label={`阅读进度：已审阅 ${progress.reviewed} 个，共 ${progress.total} 个文件`}>
-      <span class="review-source-progress-bar" aria-hidden="true">
-        <span style={`width:${Math.round((progress.reviewed / progress.total) * 100)}%`}></span>
-      </span>
-      <span class="review-source-progress-text">
-        {progress.reviewed === progress.total ? `已读完全部 ${progress.total} 个文件（仅为阅读进度）` : `已审阅 ${progress.reviewed} / ${progress.total}`}
-      </span>
-    </div>
-  {/if}
-  {#if notice}
-    <p class="review-source-note" role="status">
-      <span>{notice}</span>
-      {#if onDismissNotice}
-        <button type="button" class="icon-btn sm" aria-label="关闭审查提示" title="关闭这条提示" onclick={onDismissNotice}>
-          <Icon name="x" size={12} />
-        </button>
-      {/if}
-    </p>
-  {/if}
-  {#if lastReturn}<p class="review-source-note">已保留上次返回尝试，接收结果以 Cliora 为准</p>{/if}
-</section>
+</div>
 
 {#if open}
   <div class="review-source-menu" role="dialog" aria-label="审查来源" tabindex="-1" style={menuStyle} bind:this={menu}>

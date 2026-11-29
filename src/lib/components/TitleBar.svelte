@@ -12,7 +12,6 @@
     watchWindowMaximized,
     type WindowPlatform,
   } from "../window";
-  import { shortOid } from "../history";
   import { formatCheckedAt } from "../labels";
   import BrandMark from "./BrandMark.svelte";
   import Icon from "./Icon.svelte";
@@ -27,17 +26,6 @@
    * 刷新、发布分支、只关联上游都不在这里，远程管理收在同步菜单底部。
    * 仓库与分支弹层由外壳挂载，这里只把触发按钮交出去，并显示展开状态。
    */
-  /**
-   * 来自 cliora 的审查来源：标题栏只给一个轻量的「审查」标识（点击进入审查视图），
-   * 不放返回或交接按钮——这些动作统一在审查工作台底部的完成栏里。
-   */
-  interface ClioraBadge {
-    reviewId: string;
-    outcome: "reviewed" | "committed" | "merged";
-    /** 仅 committed/merged 有值；只是待复核声明，cliora 会重新读取真实 HEAD。 */
-    headOid: string | null;
-  }
-
   interface Props {
     repo: RepoSummary | null;
     branch: string | null;
@@ -59,10 +47,6 @@
     openSwitcher?: "repo" | "branch" | null;
     /** 与当前徽标同时可见的仓库名。缺省时只看当前仓库。 */
     repoNames?: string[];
-    /** 当前仓库由 cliora 审查链接打开时的来源与最新结果；独立仓库为 null。 */
-    cliora?: ClioraBadge | null;
-    /** 进入审查工作台。只切换视图，不返回、不交接。 */
-    onReviewOpen?: () => void;
     /** 品牌与仓库之间的上下文位（业务项目）；由外壳提供，没有项目时不占位。 */
     context?: Snippet;
     /** 打开命令面板（搜索框）。品牌标识不再承担这个入口。 */
@@ -108,8 +92,6 @@
     platform = WINDOW_PLATFORM,
     openSwitcher = null,
     repoNames = [],
-    cliora = null,
-    onReviewOpen,
     context,
     onPalette,
     onRepo,
@@ -168,14 +150,6 @@
   let upstreamRemote = $derived(upstream ? upstream.slice(0, Math.max(0, upstream.indexOf("/"))) || null : null);
   let pushTarget = $derived(upstream ?? (remotes[0] ? `${remotes[0]}（发布）` : null));
   let otherRemotes = $derived(remotes.filter((name) => name !== upstreamRemote));
-  let clioraSummary = $derived(
-    cliora === null
-      ? ""
-      : cliora.outcome === "reviewed"
-        ? ""
-        : (cliora.outcome === "committed" ? "已提交 " : "已合入 ") +
-          (cliora.headOid ? shortOid(cliora.headOid) : ""),
-  );
   /** 上次核对远程的时间；没有可信时间戳时不编造时间。 */
   let checkedText = $derived(
     remoteState !== "off" && remoteCheckedAtMs ? formatCheckedAt(remoteCheckedAtMs) : "",
@@ -470,24 +444,6 @@
       </div>
     {/if}
 
-    {#if cliora}
-      <div class="cliora-source" role="group" aria-label="cliora 审查来源">
-        <!-- 只有真的提交或合入了才报结果；「什么都没发生」不占标题栏。 -->
-        {#if clioraSummary}<span class="cliora-result" title="提交或合入结果以待复核声明发送，cliora 会重新读取真实 HEAD">{clioraSummary}</span>{/if}
-        <button
-          type="button"
-          class="branch-pill cliora-badge"
-          data-titlebar-control
-          aria-label="打开审查工作台"
-          title="这个仓库正在接受 Cliora 审查：进入审查工作台（送回意见与返回 Cliora 都在工作台底部）"
-          onclick={() => onReviewOpen?.()}
-        >
-          <Icon name="sparkle" size={13} />
-          <span>审查</span>
-        </button>
-      </div>
-    {/if}
-
     <div class="menu-anchor" bind:this={themeAnchor}>
       <button
         type="button"
@@ -554,37 +510,3 @@
     {/if}
   </div>
 </header>
-<style>
-  /* cliora 来源徽标：与仓库/分支徽标同高，常驻交互项仍是品牌、仓库、分支、
-     同步、主题、设置六项，来源只在有 cliora 上下文时出现。 */
-  .cliora-source {
-    display: flex;
-    align-items: center;
-    gap: var(--space-4);
-    height: var(--titlebar-control);
-    padding-left: var(--space-6);
-  }
-
-  .cliora-result {
-    color: var(--fg-muted);
-    font-size: var(--text-xs);
-    white-space: nowrap;
-  }
-
-  .cliora-badge {
-    gap: var(--space-6);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .cliora-badge:hover:not(:disabled) {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-  }
-
-  @media (max-width: 1120px) {
-    .cliora-result {
-      display: none;
-    }
-  }
-</style>

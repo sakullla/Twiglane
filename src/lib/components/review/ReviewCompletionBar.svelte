@@ -1,10 +1,12 @@
 <script lang="ts">
-  import type { ReviewCompletionAction, ReviewCompletionModel, ReviewCompletionStatusItem } from "../../review-completion";
+  import { primaryStatus, type ReviewCompletionAction, type ReviewCompletionModel, type ReviewCompletionStatusItem } from "../../review-completion";
   import Icon from "../Icon.svelte";
+  import ReviewPopover from "./ReviewPopover.svelte";
 
   /**
-   * 审查工作台底部常驻完成栏：同一位置提供「送回意见」与「返回 Cliora」，文案全部来自
-   * review-completion 纯函数模型。Git 结果与工作区状态分项展示，详情按需展开。
+   * 审查工作台底部的单行完成栏：[一句最关键的状态] [详情] [次按钮] [主按钮]。
+   * 文案全部来自 review-completion 纯函数模型；常驻状态由 primaryStatus 按优先级挑一条，
+   * 其余状态分项与说明都在「详情」浮层里。主次按钮规则不变。
    * 防重入与迟到响应的守卫在 review-actions 里；这里只按模型禁用并说明原因。
    */
   interface Props {
@@ -14,7 +16,8 @@
   }
 
   let { model, onFeedback, onReturn }: Props = $props();
-  let detailsOpen = $state(false);
+
+  let status = $derived(primaryStatus(model));
 
   function run(action: ReviewCompletionAction): void {
     if (action.disabled) return;
@@ -32,25 +35,32 @@
 </script>
 
 <footer class="review-completion" data-tone={model.tone} aria-label="审查完成">
-  <ul class="review-completion-status" aria-label="审查状态">
-    {#each model.statusItems as item (item.id)}
-      <li class="review-completion-item" data-status={item.id} data-tone={item.tone}>
-        <Icon name={ICON[item.tone]} size={12} /><span>{item.label}</span>
-      </li>
-    {/each}
-  </ul>
-  <div class="review-completion-actions">
-    {#if model.detailItems.length > 0}
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm review-completion-more"
-        aria-expanded={detailsOpen}
-        aria-controls="review-completion-details"
-        onclick={() => (detailsOpen = !detailsOpen)}
-      >
-        <Icon name={detailsOpen ? "chevron-down" : "chevron-up"} size={12} /><span>详情</span>
-      </button>
+  <p class="review-completion-status" aria-label="审查状态" role="status">
+    {#if status}
+      <span class="review-completion-item" data-status={status.id} data-tone={status.tone} title={status.label}>
+        <Icon name={ICON[status.tone]} size={12} /><span class="truncate">{status.label}</span>
+      </span>
     {/if}
+  </p>
+  <div class="review-completion-actions">
+    <ReviewPopover id="review-completion-details" label="审查完成详情" text="详情" buttonClass="review-completion-more" title="查看全部状态与说明" up alignEnd>
+      {#snippet children()}
+        <ul class="review-completion-all" aria-label="全部审查状态">
+          {#each model.statusItems as item (item.id)}
+            <li class="review-completion-item" data-detail-status={item.id} data-tone={item.tone}>
+              <Icon name={ICON[item.tone]} size={12} /><span>{item.label}</span>
+            </li>
+          {/each}
+        </ul>
+        {#if model.detailItems.length > 0}
+          <ul class="review-completion-details">
+            {#each model.detailItems as item, index (index)}
+              <li>{item}</li>
+            {/each}
+          </ul>
+        {/if}
+      {/snippet}
+    </ReviewPopover>
     {#if model.secondary}
       <button
         type="button"
@@ -74,11 +84,4 @@
       </button>
     {/if}
   </div>
-  {#if detailsOpen}
-    <ul id="review-completion-details" class="review-completion-details" aria-label="审查完成详情">
-      {#each model.detailItems as item, index (index)}
-        <li>{item}</li>
-      {/each}
-    </ul>
-  {/if}
 </footer>

@@ -583,9 +583,9 @@ const ADDED_COMMAND_TITLES = [
   "返回 Cliora",
   "上一个文件",
   "下一个文件",
-  "上一个未审阅文件",
-  "下一个未审阅文件",
-  "标记/撤销已审阅",
+  "上一个未看文件",
+  "下一个未看文件",
+  "标记/取消已看",
   "上一处改动",
   "下一处改动",
   "聚焦搜索",
@@ -957,7 +957,7 @@ describe("审阅进度（R5）", () => {
     for (const name of [/隐藏\/显示已审阅/, /标记并继续/, /审查队列：/]) {
       expect(within(palette).queryByRole("option", { name })).toBeNull();
     }
-    for (const name of [/^上一个未审阅文件/, /^下一个未审阅文件/, /^标记\/撤销已审阅/]) {
+    for (const name of [/^上一个未看文件/, /^下一个未看文件/, /^标记\/取消已看/]) {
       const option = within(palette).getByRole("option", { name });
       expect(option.getAttribute("aria-disabled")).toBe("true");
       expect(option.textContent).toContain("只在审查视图里可用");
@@ -1043,7 +1043,7 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
     };
   }
 
-  it("任务范围与真实暂存范围分开；任务标记走 task_review_token，暂存只写真实索引", async () => {
+  it("任务范围只读：已看走 task_review_token，审查里没有任何暂存入口", async () => {
     mocks.taskReview.mockResolvedValue(taskFixture());
     mocks.taskReviewToken.mockImplementation(async (_worktree: string, _baseline: string, _head: string, path: string) => ({
       generation: 4,
@@ -1070,29 +1070,27 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
 
     await within(taskView).findByRole("listbox", { name: "任务文件" });
 
-    // 任务标记用任务范围的快照确认，改动范围的接口不参与。
-    await fireEvent.click(within(taskView).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" })[0]);
+    // 已看用任务范围的快照确认，改动范围的接口不参与。
+    await fireEvent.click(within(taskView).getAllByRole("checkbox", { name: "已看 src/App.svelte" })[0]);
     await waitFor(() =>
       expect(mocks.taskReviewToken).toHaveBeenCalledWith(repoPath, TASK_BASE, TASK_HEAD, "src/App.svelte", 4, expect.any(Number)),
     );
-    await waitFor(() => expect(within(taskView).getAllByRole("button", { name: "撤销 src/App.svelte 的已审阅标记" }).length).toBeGreaterThan(0));
+    await waitFor(() => expect((within(taskView).getAllByRole("checkbox", { name: "已看 src/App.svelte" })[0] as HTMLInputElement).checked).toBe(true));
 
-    // 按块/行入口转到真实未提交差异：本身不写 Git，也不扩大暂存范围。
-    await fireEvent.click(within(taskView).getByRole("button", { name: "更多审查操作" }));
-    await fireEvent.click(within(await screen.findByRole("menu", { name: "更多审查操作" })).getByRole("menuitem", { name: /在未提交差异里按块\/行暂存/ }));
-    await waitFor(() => expect(activeView()).toBe("changes"));
-    expect(selectedPath()).toBe("src/App.svelte");
+    // 审查只读：没有整文件/按块/按行暂存，也没有转到未提交差异暂存的入口；已看本身不写 Git。
+    expect(within(taskView).queryByRole("button", { name: /暂存 .* 到索引/ })).toBeNull();
+    expect(within(taskView).queryByRole("button", { name: "更多审查操作" })).toBeNull();
+    expect(within(taskView).queryByText(/按块\/行暂存/)).toBeNull();
     expect(mocks.stageFiles).not.toHaveBeenCalled();
     expect(mocks.stageHunks).not.toHaveBeenCalled();
     expect(mocks.stageLines).not.toHaveBeenCalled();
 
-    // 回到审查视图：工作台保活、选中文件不丢，整文件暂存只写真实索引，任务净差异本身不被应用。
+    // 切走再回到审查视图：工作台保活，已看进度不丢。
+    await press("1");
+    await waitFor(() => expect(activeView()).toBe("changes"));
     await press("4");
     await waitFor(() => expect(activeView()).toBe("review"));
-    await waitFor(() => expect(within(taskView).getByRole("listbox", { name: "任务文件" })).toBeTruthy());
-    await fireEvent.click(within(taskView).getByRole("button", { name: "暂存 src/App.svelte 到索引" }));
-    await waitFor(() => expect(mocks.stageFiles).toHaveBeenCalledWith(repoPath, ["src/App.svelte"], 4, expect.any(Number)));
-    expect(mocks.stageHunks).not.toHaveBeenCalled();
+    await waitFor(() => expect(within(taskView).getByLabelText("已看 1 个，共 2 个任务文件")).toBeTruthy());
     // 起点只来自 cliora：没有「换起点」入口。
     expect(within(taskView).queryByRole("button", { name: "换起点" })).toBeNull();
   });
@@ -3822,11 +3820,10 @@ describe("任务范围的外部变化与进度隔离（T3）", () => {
     const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
     await fireEvent.input(textarea, { target: { value: "保留的提交草稿" } });
 
+    const viewedBox = (path: string) => within(taskView).getAllByRole("checkbox", { name: `已看 ${path}` })[0] as HTMLInputElement;
     for (const path of ["src/App.svelte", "src/new.ts"]) {
-      await fireEvent.click(within(taskView).getAllByRole("button", { name: `标记 ${path} 已审阅` })[0]);
-      await waitFor(() =>
-        expect(within(taskView).getAllByRole("button", { name: `撤销 ${path} 的已审阅标记` }).length).toBeGreaterThan(0),
-      );
+      await fireEvent.click(viewedBox(path));
+      await waitFor(() => expect(viewedBox(path).checked).toBe(true));
     }
 
     // 外部变化：只有 src/App.svelte 的内容换了，状态代次前进让任务页重读。
@@ -3834,11 +3831,9 @@ describe("任务范围的外部变化与进度隔离（T3）", () => {
     mocks.refreshStatus.mockResolvedValue({ ...snapshot, generation: 5 });
     const focus = mocks.listenEvent.mock.calls.find(([name]) => name === "window-focused")![1];
     focus();
-    await waitFor(() =>
-      expect(within(taskView).getAllByRole("button", { name: "标记 src/App.svelte 已审阅" }).length).toBeGreaterThan(0),
-    );
+    await waitFor(() => expect(viewedBox("src/App.svelte").checked).toBe(false));
     // 另一条标记保留，理由是就地说明的。
-    expect(within(taskView).getAllByRole("button", { name: "撤销 src/new.ts 的已审阅标记" }).length).toBeGreaterThan(0);
+    expect(viewedBox("src/new.ts").checked).toBe(true);
     expect(within(taskView).getByRole("alert").textContent).toContain("快照已变化");
     // 草稿、真实暂存范围与写入都没有被审阅失效波及。
     expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")?.value).toBe("保留的提交草稿");

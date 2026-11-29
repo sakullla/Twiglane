@@ -286,8 +286,8 @@ const VIEW_COMMANDS: CommandSpec[] = [
   {
     id: "review.prev",
     group: "视图",
-    title: "上一个未审阅文件",
-    hint: "审查视图里只在未审阅文件之间往回走；到队首停下，不循环",
+    title: "上一个未看文件",
+    hint: "审查视图里只在未看文件之间往回走；到队首停下，不循环",
     shortcut: `${ALT_LABEL} ⇧ ←`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.prevReason,
     reason: (state) => {
@@ -299,8 +299,8 @@ const VIEW_COMMANDS: CommandSpec[] = [
   {
     id: "review.next",
     group: "视图",
-    title: "下一个未审阅文件",
-    hint: "审查视图里只在未审阅文件之间往前走；到队尾说明没有更多，不循环",
+    title: "下一个未看文件",
+    hint: "审查视图里只在未看文件之间往前走；到队尾说明没有更多，不循环",
     shortcut: `${ALT_LABEL} ⇧ →`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.nextReason,
     reason: (state) => {
@@ -312,8 +312,8 @@ const VIEW_COMMANDS: CommandSpec[] = [
   {
     id: "review.toggle",
     group: "视图",
-    title: "标记/撤销已审阅",
-    hint: "审查视图里标记当前文件已看；先确认文件的当前完整快照，只改变本地审阅记录，不暂存、不提交",
+    title: "标记/取消已看",
+    hint: "审查视图里标记当前文件已看：先确认文件的当前完整快照，折叠后跳到下一个未看文件；只改变本地阅读记录，不暂存、不提交",
     shortcut: `${ALT_LABEL} M`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.toggleReason,
     reason: (state) => {
@@ -834,9 +834,9 @@ const PALETTE_ALIASES: Record<string, string> = {
   "review.return": "return cliora 返回 回报",
   "file.prev": "previous file",
   "file.next": "next file",
-  "review.prev": "review previous 审查 未审阅 上一个",
-  "review.next": "review next 审查 未审阅 下一个",
-  "review.toggle": "review reviewed 已读 已看 审查",
+  "review.prev": "review previous 审查 未看 未审阅 上一个",
+  "review.next": "review next 审查 未看 未审阅 下一个",
+  "review.toggle": "review reviewed viewed 已读 已看 已审阅 审查",
   "diff.hunk.prev": "hunk previous 上一块 改动块",
   "diff.hunk.next": "hunk next 下一块 改动块",
   "view.find": "find search filter 查找 过滤",

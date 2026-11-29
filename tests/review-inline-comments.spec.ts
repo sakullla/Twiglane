@@ -208,16 +208,26 @@ async function mount(extra: Record<string, unknown> = {}) {
   return view;
 }
 
+/** 第一个文件块（src/app.ts）的差异：连续阅读里每个文件一块，纵向滚动在外层。 */
 function scroller(): HTMLElement {
-  return document.querySelector<HTMLElement>(".review-stage .diff-scroll")!;
+  return document.querySelector<HTMLElement>('.review-stage .multi-file[data-path="src/app.ts"] .diff-scroll')!;
 }
 
-/** 把单文件差异滚到中部：虚拟窗口只渲染附近的行。 */
+function rect(top: number, height: number): DOMRect {
+  return { top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+}
+
+/**
+ * 把连续阅读滚到 src/app.ts 的中部：测试环境没有布局，用两块的几何位置模拟
+ * 「外层视口顶部落在这个文件块的第 MID-5 行」，再触发外层滚动让嵌入块按视口取行。
+ */
 async function scrollToMiddle(): Promise<void> {
+  const host = document.querySelector<HTMLElement>(".review-stage .multi-stack-scroll")!;
   const node = scroller();
-  node.scrollTop = (MID - 5) * ROW;
-  await fireEvent.scroll(node);
-  await waitFor(() => expect(document.querySelector(`[data-comment-line="${MID}"]`)).toBeTruthy());
+  Object.defineProperty(host, "getBoundingClientRect", { configurable: true, value: () => rect(0, 600) });
+  Object.defineProperty(node, "getBoundingClientRect", { configurable: true, value: () => rect(-(MID - 5) * ROW, LONG_LINES * ROW) });
+  await fireEvent.scroll(host);
+  await waitFor(() => expect(document.querySelector(`.review-stage [data-comment-line="${MID}"]`)).toBeTruthy());
 }
 
 function bubble(index: number): HTMLButtonElement {
@@ -331,9 +341,8 @@ describe("差异内的原位意见行", () => {
     await waitFor(() => expect(bubble(MID + 1).classList.contains("commented")).toBe(true));
   });
 
-  it("连续阅读（多文件堆叠）里同样原位展开：只在锚点所属的文件块里", async () => {
+  it("多个文件连续排列时只在锚点所属的文件块里原位展开", async () => {
     await mount();
-    await fireEvent.click(screen.getByRole("button", { name: "连续" }));
     const block = await waitFor(() => {
       const found = document.querySelector<HTMLElement>('.multi-file[data-path="src/other.ts"] [data-comment-line="3"]');
       expect(found).toBeTruthy();
@@ -354,7 +363,6 @@ describe("差异内的原位意见行", () => {
     await waitFor(() => expect(commentsIn(scope)).toHaveLength(1));
     expect(commentsIn(scope)[0].anchor.path).toBe("src/other.ts");
   });
-
   it("评论此块：意见行出现在块标题之后，锚点与区间编码不变", async () => {
     await mount();
     await fireEvent.click(document.querySelector<HTMLButtonElement>(".review-stage [data-hunk-comment]")!);
@@ -510,7 +518,7 @@ describe("已有意见的线程与意见抽屉", () => {
     expect(appCards).toHaveLength(2);
     expect(otherGroup.querySelectorAll("[data-comment-id]")).toHaveLength(1);
     // 当前文件 src/app.ts：差异里的已有意见标记数与抽屉里这个文件的卡片数一致。
-    await waitFor(() => expect(document.querySelectorAll(".review-stage .line-comment.commented")).toHaveLength(appCards.length));
+    await waitFor(() => expect(document.querySelectorAll('.review-stage .multi-file[data-path="src/app.ts"] .line-comment.commented')).toHaveLength(appCards.length));
     // 逐卡预览送回内容。
     expect(appCards[0].querySelector("details.review-comment-sent")?.textContent).toContain("app 第 3 行");
 
@@ -559,19 +567,14 @@ describe("已有意见的线程与意见抽屉", () => {
 /* ------------------------------ 草稿保留与丢失前确认 ------------------------------ */
 
 describe("草稿跨文件、视图与来源保留", () => {
-  function fileOption(path: string): HTMLElement {
-    const list = screen.getByRole("listbox", { name: "任务文件" });
-    return within(list).getAllByRole("option").find((option) => option.getAttribute("title") === path)!;
-  }
-
-  it("切换文件再返回草稿仍在；草稿不在眼前时给出「继续编辑」", async () => {
+  it("搜索把草稿所在文件筛掉后草稿仍在；给出「继续编辑」，点了回到原位", async () => {
     await mount();
     await fireEvent.click(bubble(3));
     await fireEvent.input(textbox(inlineRow()!), { target: { value: "跨文件保留的草稿" } });
     await waitFor(() => expect(commentDraftCount(REVIEW)).toBe(1));
 
-    await fireEvent.click(fileOption("src/other.ts"));
-    await waitFor(() => expect(mocks.api.loadTaskDiff.mock.calls.at(-1)?.[3]).toBe("src/other.ts"));
+    await fireEvent.input(screen.getByLabelText("搜索任务文件"), { target: { value: "other" } });
+    await waitFor(() => expect(document.querySelector('.multi-file[data-path="src/app.ts"]')).toBeNull());
     await waitFor(() => expect(inlineRow()).toBeNull());
     const away = await screen.findByText(/1 条意见草稿未保存：src\/app\.ts/);
     expect(commentDraftCount(REVIEW)).toBe(1);
@@ -584,17 +587,13 @@ describe("草稿跨文件、视图与来源保留", () => {
     });
     expect(textbox(row).value).toBe("跨文件保留的草稿");
     expect(row.dataset.inlineAfter).toBe("3");
+    expect((screen.getByLabelText("搜索任务文件") as HTMLInputElement).value).toBe("");
   });
-
-  it("切换到连续阅读再回来、切换来源再切回：草稿都还在", async () => {
+  it("切换来源再切回：草稿还在", async () => {
     await mount();
     await fireEvent.click(bubble(3));
     await fireEvent.input(textbox(inlineRow()!), { target: { value: "跨视图与来源" } });
     await waitFor(() => expect(commentDraft(REVIEW)?.body).toBe("跨视图与来源"));
-
-    await fireEvent.click(screen.getByRole("button", { name: "连续" }));
-    await fireEvent.click(screen.getByRole("button", { name: "单文件" }));
-    await waitFor(() => expect(textbox(inlineRow()!).value).toBe("跨视图与来源"));
 
     workbenchId = OTHER_REVIEW;
     nonce += 1;
@@ -606,14 +605,12 @@ describe("草稿跨文件、视图与来源保留", () => {
     await sync();
     await waitFor(() => expect(textbox(inlineRow()!).value).toBe("跨视图与来源"));
   });
-
-  it("连续阅读里草稿所在文件块不在眼前（收起/移出虚拟窗口）：给出「继续编辑」，正文还在", async () => {
+  it("草稿所在文件块不在眼前（收起/移出虚拟窗口）：给出「继续编辑」，正文还在", async () => {
     await mount();
     await fireEvent.click(bubble(3));
     await fireEvent.input(textbox(inlineRow()!), { target: { value: "连续阅读离屏的草稿" } });
     await waitFor(() => expect(commentDraft(REVIEW)?.body).toBe("连续阅读离屏的草稿"));
 
-    await fireEvent.click(screen.getByRole("button", { name: "连续" }));
     await waitFor(() => expect(document.querySelector('.multi-file[data-path="src/app.ts"] .diff-inline-comment')).toBeTruthy());
     expect(document.querySelector(".review-draft-away")).toBeNull();
 
@@ -791,77 +788,6 @@ describe("抽屉里的编辑与唯一草稿槽", () => {
     // 切回来：编辑中的意见回到它在差异里的线程，修改还在。
     const thread = await screen.findByRole("region", { name: "这一行的意见" }, { timeout: 4000 });
     expect((within(thread).getByRole("textbox", { name: /意见正文/ }) as HTMLTextAreaElement).value).toBe("切来源前改的");
-  });
-});
-
-/* ------------------------------ 意见行打开时的键盘导航 ------------------------------ */
-
-describe("意见行打开时的差异键盘导航", () => {
-  /** 块标题在第 0、30、40、80 行，共 120 行：30 与 40 相隔很近，用来验证不跳过。 */
-  const HUNK_ROWS = [0, 30, 40, 80];
-  const TOTAL = 120;
-
-  function multiHunkDiff(path: string): DiffResponse {
-    const lines: DiffLine[] = [];
-    let hunk = -1;
-    let no = 1;
-    for (let index = 0; index < TOTAL; index += 1) {
-      if (HUNK_ROWS.includes(index)) {
-        hunk += 1;
-        lines.push({ kind: "hunk", text: `@@ -${no},9 +${no},9 @@`, oldNo: null, newNo: null, hunkIndex: hunk });
-      } else if (index === HUNK_ROWS[hunk] + 1) {
-        lines.push({ kind: "add", text: `+add ${path} ${index}`, oldNo: null, newNo: no++, hunkIndex: hunk });
-      } else {
-        lines.push({ kind: "context", text: ` line ${path} ${index}`, oldNo: no, newNo: no++, hunkIndex: hunk });
-      }
-    }
-    const hunks = HUNK_ROWS.map((start, index) => ({
-      index,
-      header: lines[start].text,
-      complete: true,
-      stageable: true,
-      startLine: start,
-      lineCount: (HUNK_ROWS[index + 1] ?? TOTAL) - start,
-    }));
-    return { ...longDiff(path), lines, hunks, totalLines: lines.length };
-  }
-
-  function gap(): number {
-    const space = document.querySelector<HTMLElement>(".review-stage .virtual-space")!;
-    return Number.parseFloat(space.style.height) - TOTAL * ROW;
-  }
-
-  async function key(name: string): Promise<number> {
-    await fireEvent.keyDown(scroller(), { key: name });
-    return scroller().scrollTop;
-  }
-
-  it("面板打开时 ]/[ 逐块前后跳、不跳过相邻块；End 到达最后一行；方向键不会被拉回", async () => {
-    mocks.api.loadTaskDiff.mockImplementation(async (_w: string, _b: string, _h: string, path: string) => multiHunkDiff(path));
-    await mount();
-    await fireEvent.click(bubble(3));
-    await waitFor(() => expect(inlineRow()?.dataset.inlineAfter).toBe("3"));
-    const extra = gap();
-    expect(extra).toBeGreaterThan(0);
-
-    // 向下：30 → 40 → 80，块标题都在意见行之后，落点要加上意见行的高度。
-    expect(await key("]")).toBe(30 * ROW + extra);
-    expect(await key("]")).toBe(40 * ROW + extra);
-    expect(await key("]")).toBe(80 * ROW + extra);
-    // 向上：80 → 40 → 30 → 0，每次都真的移动。
-    expect(await key("[")).toBe(40 * ROW + extra);
-    expect(await key("[")).toBe(30 * ROW + extra);
-    expect(await key("[")).toBe(0);
-
-    // End：滚动上限包含意见行的高度，最后一行能到达。
-    const end = await key("End");
-    expect(end).toBe(TOTAL * ROW + extra);
-    // 方向键与 j/k 的上限同样包含意见行高度：在底部按下不会被拉回。
-    expect(await key("ArrowDown")).toBe(end);
-    expect(await key("j")).toBe(end);
-    expect(await key("ArrowUp")).toBe(end - ROW);
-    // 编辑器仍开着。
-    expect(inlineRow()).toBeTruthy();
   });
 });
 

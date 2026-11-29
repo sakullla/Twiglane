@@ -230,6 +230,15 @@ async function openReview(d, label = "审查工作台出现任务净差异") {
   );
 }
 
+/** 打开完成栏的「详情」浮层：常驻一行只说最关键的一句，其余分项在这里。 */
+async function openCompletionDetails(d) {
+  await d.click(REVIEW_ACTIVE + " .review-completion .review-completion-more");
+  await d.until("Boolean(document.querySelector('#review-completion-details'))", "完成详情已展开");
+}
+
+/** 审查目录里已勾选「已看」的行数。 */
+const VIEWED_COUNT = `document.querySelectorAll('${REVIEW_ACTIVE} .review-outline-row .viewed-box:checked').length`;
+
 /** 按文字找第 n 个匹配元素并真实点击。 */
 async function clickText(d, selector, text) {
   const index = await d.evaluate(
@@ -293,7 +302,7 @@ async function collectLayoutFrames(d, key) {
  */
 const REVIEW_SCENARIOS = [
   {
-    name: "审查：有效进入显示来源卡、任务范围与完成栏，读取过程中主要布局不跳",
+    name: "审查：有效进入显示单行头部、目录与完成栏，读取过程中主要布局不跳",
     url: "/?cliora=1",
     viewport: { width: 1280, height: 840 },
     steps: async (d) => {
@@ -305,18 +314,21 @@ const REVIEW_SCENARIOS = [
     },
     check: `(() => {
       const card = document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '';
+      const head = document.querySelector('${REVIEW_ACTIVE} .review-head');
       const layout = window.__enterLayout;
       const receipts = window.__clioraPreviewEvidence?.receipts || [];
-      return card.includes('接受') && card.includes('已审阅 0 / 8')
-        && Boolean(document.querySelector('${REVIEW_ACTIVE} .task-byline'))
+      return card.includes('twiglane') && Boolean(head) && head.getBoundingClientRect().height <= 48
+        && document.querySelector('${REVIEW_ACTIVE} .review-progress')?.getAttribute('aria-label') === '已看 0 个，共 8 个任务文件'
+        && Boolean(document.querySelector('${REVIEW_ACTIVE} .review-details-btn'))
+        && !document.querySelector('.cliora-badge') && !document.querySelector('.review-queue .file-list')
         && Boolean(document.querySelector('${REVIEW_ACTIVE} .review-completion [data-completion-action="return"]'))
-        && document.querySelectorAll('${REVIEW_ACTIVE} .review-queue .file-row').length === 8
+        && document.querySelectorAll('${REVIEW_ACTIVE} .review-outline-row').length === 8
         && receipts.length === 1 && receipts[0].includes('event=accepted')
         && layout && layout.frames >= 2 && layout.barSpan <= 1 && layout.leftSpan <= 1 && layout.widthSpan <= 1 && layout.stageSpan <= 4
         && !layout.states.includes('no-baseline')
         && ${NO_PAGE_OVERFLOW};
     })()`,
-    detail: "({ card: (document.querySelector('.review-source-card')?.innerText || '').replace(/\\s+/g, ' '), layout: window.__enterLayout })",
+    detail: "({ card: (document.querySelector('.review-source-card')?.innerText || '').replace(/\\s+/g, ' '), progress: document.querySelector('.review-progress')?.getAttribute('aria-label'), head: Math.round(document.querySelector('.review-head')?.getBoundingClientRect().height || 0), details: Boolean(document.querySelector('.review-details-btn')), rows: document.querySelectorAll('.review-outline-row').length, receipts: (window.__clioraPreviewEvidence?.receipts || []).length, layout: window.__enterLayout })",
   },
   {
     name: "审查：无起点不补 HEAD，给出普通历史与返回入口",
@@ -344,7 +356,7 @@ const REVIEW_SCENARIOS = [
       const panel = document.querySelector('${REVIEW_ACTIVE} [data-review-state="empty"]');
       const ret = document.querySelector('${REVIEW_ACTIVE} .review-completion [data-completion-action="return"]');
       return panel.innerText.includes('没有净改动') && Boolean(ret) && !ret.disabled
-        && !document.querySelector('${REVIEW_ACTIVE} .review-queue') && ${NO_PAGE_OVERFLOW};
+        && !document.querySelector('${REVIEW_ACTIVE} .review-outline') && ${NO_PAGE_OVERFLOW};
     })()`,
     detail: "(document.querySelector('[data-review-state=\"empty\"]')?.innerText || '').replace(/\\s+/g, ' ').slice(0, 120)",
   },
@@ -370,7 +382,7 @@ const REVIEW_SCENARIOS = [
     detail: "({ text: (document.querySelector('[data-review-state=\"read-failed\"]')?.innerText || '').replace(/\\s+/g, ' ').slice(0, 80), layout: window.__failLayout })",
   },
   {
-    name: "审查：纯键盘连续审阅（焦点可见、Alt+M、Alt+Shift+M、Alt+Shift+→、空格暂存）",
+    name: "审查：纯键盘连续阅读（焦点可见、Alt+M 勾已看并跳到下一个未看、Alt+Shift+←/→、空格切换已看）",
     url: "/?cliora=1",
     viewport: { width: 1280, height: 840 },
     steps: async (d) => {
@@ -381,41 +393,40 @@ const REVIEW_SCENARIOS = [
         await d.press("Tab");
         await d.evaluate(`(() => { const el = document.activeElement; window.__focusTrail.push({ label: (el?.getAttribute('aria-label') || el?.textContent || el?.tagName || '').trim().slice(0, 24), visible: (${FOCUS_PROBE})(el) }); return true; })()`);
       }
-      // 键盘进入文件队列：搜索框 ↓ 把焦点交给列表。
+      // 键盘进入目录：搜索框 ↓ 把焦点交给列表并前进一行。
       await d.until("Boolean(document.getElementById('task-file-search'))", "任务文件搜索框");
       await d.evaluate("document.getElementById('task-file-search').focus(); true");
       await d.press("ArrowDown");
-      await d.until("document.activeElement?.closest('.review-queue') !== null", "焦点进入文件队列");
-      await d.evaluate(`window.__listFocus = (${FOCUS_PROBE})(document.activeElement) || Boolean(document.querySelector('.review-queue .file-row[aria-selected=true]')); true`);
-      const selectedIs = (name) => `(document.querySelector('.review-queue .file-row[aria-selected=true]')?.textContent || '').includes(${JSON.stringify(name)})`;
-      // 队列按目录 → 文件名排序：docs/guide/task-review.md、src/App.svelte、src/assets/screenshot.png、
-      // src/lib/legacy-panel.ts …。搜索框里按 ↓：焦点进列表并前进一行（task-review.md → App.svelte）。
+      await d.until("document.activeElement?.closest('.review-outline-list') !== null", "焦点进入目录");
+      await d.evaluate(`window.__listFocus = (${FOCUS_PROBE})(document.activeElement); true`);
+      const selectedIs = (name) => `(document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.textContent || '').includes(${JSON.stringify(name)})`;
+      // 目录按目录 → 文件名排序：docs/guide/task-review.md、src/App.svelte、src/assets/screenshot.png …
       await d.until(selectedIs("App.svelte"), "↓ 选中下一个文件");
+      // Alt+M：勾上已看，这个文件折叠，跳到它之后的下一个未看文件。
       await d.press("m", ["Alt"]);
-      await d.until("document.querySelectorAll('.review-queue .review-toggle.on').length === 1", "Alt+M 标记当前文件已审阅");
-      // 当前文件已审阅时 Alt+Shift+→ 去队列里第一个未审阅文件（task-review.md）。
-      await d.press("ArrowRight", ["Alt", "Shift"]);
-      await d.until(selectedIs("task-review"), "Alt+Shift+→ 到未审阅文件");
-      // 「标记并继续」已删除：Alt+M 标记后再用 Alt+Shift+→ 去下一个未审阅文件。
+      await d.until(`${VIEWED_COUNT} === 1`, "Alt+M 勾上已看");
+      await d.until(selectedIs("screenshot.png"), "勾上后跳到下一个未看文件");
+      await d.until(`document.querySelector('${REVIEW_ACTIVE} .multi-file[data-path="src/App.svelte"]')?.classList.contains('expanded') === false`, "已看的文件折叠");
+      // Alt+Shift+←：只在未看文件之间往回走（跳过已看的 App.svelte）。
+      await d.press("ArrowLeft", ["Alt", "Shift"]);
+      await d.until(selectedIs("task-review"), "Alt+Shift+← 回到未看文件");
       await d.press("m", ["Alt"]);
-      await d.until("document.querySelectorAll('.review-queue .review-toggle.on').length === 2", "Alt+M 标记第二个文件");
-      await d.press("ArrowRight", ["Alt", "Shift"]);
-      await d.until(selectedIs("screenshot.png"), "标记后前往下一个未审阅");
-      // 回到 App.svelte 按空格：只写真实索引（整文件暂存），任务净差异与队列都还在。
-      await d.press("ArrowUp");
-      await d.until(selectedIs("App.svelte"), "↑ 回到 App.svelte");
+      await d.until(`${VIEWED_COUNT} === 2`, "Alt+M 勾上第二个文件");
+      await d.until(selectedIs("screenshot.png"), "再次跳到下一个未看文件");
+      // 目录里空格切换当前文件的已看：只改本地阅读记录。
+      await d.evaluate("document.querySelector('.review-outline-list').focus(); true");
       await d.press(" ");
-      await d.pause(700);
+      await d.until(`${VIEWED_COUNT} === 3`, "空格勾上已看");
     },
     check: `(() => {
       const trail = window.__focusTrail || [];
       const focused = trail.filter((item) => item.label);
-      const progress = document.querySelector('${REVIEW_ACTIVE} .review-source-progress-text')?.textContent || '';
+      const progress = document.querySelector('${REVIEW_ACTIVE} .review-progress')?.getAttribute('aria-label') || '';
       return focused.length >= 30 && focused.every((item) => item.visible) && window.__listFocus === true
-        && progress.includes('2 / 8') && document.querySelectorAll('${REVIEW_ACTIVE} .review-queue .file-row').length === 8
+        && progress === '已看 3 个，共 8 个任务文件' && document.querySelectorAll('${REVIEW_ACTIVE} .review-outline-row').length === 8
         && ${NO_PAGE_OVERFLOW};
     })()`,
-    detail: "({ hidden: (window.__focusTrail || []).filter((item) => !item.visible).map((item) => item.label), progress: document.querySelector('.review-source-progress-text')?.textContent })",
+    detail: "({ hidden: (window.__focusTrail || []).filter((item) => !item.visible).map((item) => item.label), progress: document.querySelector('.review-progress')?.getAttribute('aria-label') })",
   },
   {
     name: "审查：原位新增、编辑与删除意见",
@@ -437,11 +448,12 @@ const REVIEW_SCENARIOS = [
       await d.evaluate("window.__edited = document.querySelector('.inline-comment-thread .inline-comment-body')?.textContent; true");
       await clickText(d, `${REVIEW_ACTIVE} .inline-comment-thread .inline-comment-item button`, "删除");
       await d.until("(document.querySelector('.review-comment-feedback')?.textContent || '').includes('已删除')", "删除反馈");
+      await openCompletionDetails(d);
     },
     check: `(() => window.__edited.includes('迁移说明') && window.__edited.includes('回滚步骤')
       && !document.querySelector('${REVIEW_ACTIVE} .line-comment.commented')
       && !document.querySelector('.review-completion [data-completion-action="feedback"]')
-      && (document.querySelector('.review-completion')?.innerText || '').includes('没有待送回的意见')
+      && (document.querySelector('#review-completion-details [data-detail-status="comments"]')?.textContent || '').includes('没有待送回的意见')
       && ${NO_PAGE_OVERFLOW})()`,
     detail: "({ edited: window.__edited, feedback: document.querySelector('.review-comment-feedback')?.textContent })",
   },
@@ -452,11 +464,14 @@ const REVIEW_SCENARIOS = [
     steps: async (d) => {
       await openReview(d);
       await addInlineComment(d, "这条意见会随工作区变化失效。");
-      // 键盘在文件队列里按空格：真实索引变化让任务按新代次重读，旧意见不映射到新行号。
-      await d.evaluate("document.getElementById('task-file-search').focus(); true");
-      await d.press("ArrowDown");
-      await d.until("(document.querySelector('.review-queue .file-row[aria-selected=true]')?.textContent || '').includes('App.svelte') && document.activeElement?.closest('.review-queue') !== null", "键盘移到 App.svelte");
+      // 审查只读：到改动视图暂存一个文件，真实索引变化让任务按新代次重读，旧意见不映射到新行号。
+      await d.click('.workbench-view[data-active="true"] nav[aria-label="视图"] [data-view="changes"]');
+      await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .file-list .file-row'))", "改动视图");
+      await clickText(d, '.workbench-view[data-active="true"] .file-list .file-row', "App.svelte");
+      await d.until("(document.querySelector('.workbench-view[data-active=\"true\"] .file-list .file-row[aria-selected=true]')?.textContent || '').includes('App.svelte')", "选中 App.svelte");
       await d.press(" ");
+      await d.pause(500);
+      await d.click('.workbench-view[data-active="true"] nav[aria-label="视图"] [data-view="review"]');
       await d.until("(document.querySelector('.review-completion')?.innerText || '').includes('已失效')", "完成栏标出失效意见");
       await d.click(`${REVIEW_ACTIVE} .review-comments-toggle`);
       await d.until("Boolean(document.querySelector('.review-comment-stale'))", "抽屉里出现已失效分区");
@@ -515,28 +530,27 @@ const REVIEW_SCENARIOS = [
     viewport: { width: 1280, height: 840 },
     steps: async (d) => {
       await openReview(d);
-      // 「回到提交区」收在审查头部的「更多」菜单里（低频、会离开审查视图）。
-      await d.click(`${REVIEW_ACTIVE} [aria-label="更多审查操作"]`);
-      await d.until("Boolean(document.querySelector('[role=\"menu\"]'))", "更多审查操作菜单");
-      await clickMenuItem(d, "回到提交区");
+      // 审查里没有「回到提交区」：提交在改动视图里做。
+      await d.click('.workbench-view[data-active="true"] nav[aria-label="视图"] [data-view="changes"]');
       await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .composer textarea'))", "提交区");
       await d.typeInto('.workbench-view[data-active="true"] .composer textarea', "审阅任务范围并提交");
       await d.click('.workbench-view[data-active="true"] .composer-commit');
       await d.until("(document.querySelector('.workbench-view[data-active=\"true\"] .composer textarea')?.value || '') === ''", "提交完成后草稿清空");
       await d.click('.workbench-view[data-active="true"] [data-view="review"]');
       await openReview(d, "回到审查视图");
-      await d.until("(document.querySelector('.review-completion')?.innerText || '').includes('已提交')", "完成栏记下提交结果");
       await d.click('.review-completion [data-completion-action="return"]');
       await d.until("Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"success\"]'))", "已返回 Cliora");
+      await openCompletionDetails(d);
     },
     check: `(() => {
-      const bar = document.querySelector('.review-completion').innerText;
+      const bar = document.querySelector('.review-completion-status').innerText;
+      const details = document.querySelector('#review-completion-details')?.innerText || '';
       const sent = window.__clioraPreviewEvidence.returns.at(-1)?.url || '';
-      return bar.includes('已提交 abcdef1（待复核）') && /工作区还有 \\d+ 个未提交的改动/.test(bar) && bar.includes('结果待 Cliora 复核')
-        && document.querySelector('.review-completion-item[data-status="worktree"]')?.dataset.tone === 'warn'
+      return bar.includes('结果待 Cliora 复核') && details.includes('已提交 abcdef1（待复核）') && /工作区还有 \\d+ 个未提交的改动/.test(details)
+        && document.querySelector('#review-completion-details [data-detail-status="worktree"]')?.dataset.tone === 'warn'
         && sent.includes('outcome=committed') && sent.includes('worktreeState=dirty') && ${NO_PAGE_OVERFLOW};
     })()`,
-    detail: "({ bar: (document.querySelector('.review-completion')?.innerText || '').replace(/\\s+/g, ' '), url: window.__clioraPreviewEvidence.returns.at(-1)?.url })",
+    detail: "({ bar: (document.querySelector('.review-completion')?.innerText || '').replace(/\\s+/g, ' '), details: (document.querySelector('#review-completion-details')?.innerText || '').replace(/\\s+/g, ' '), url: window.__clioraPreviewEvidence.returns.at(-1)?.url })",
   },
   {
     name: "审查：返回时工作区状态未知如实说明，不当成干净",
@@ -546,17 +560,15 @@ const REVIEW_SCENARIOS = [
       await openReview(d);
       await d.click('.review-completion [data-completion-action="return"]');
       await d.until("Boolean(document.querySelector('.review-completion-item[data-status=\"return\"][data-tone=\"success\"]'))", "已返回 Cliora");
-      await d.click('.review-completion .review-completion-more');
-      await d.until("Boolean(document.querySelector('#review-completion-details'))", "完成详情已展开");
+      await openCompletionDetails(d);
     },
     // 返回后完成栏显示实时工作区（mock 中为有改动）；返回时读不到的状态只在详情里如实说明为「上次返回时没有读到」，不当成干净。
     check: `(() => {
-      const item = document.querySelector('.review-completion-item[data-status="worktree"]');
-      const bar = document.querySelector('.review-completion').innerText;
+      const item = document.querySelector('#review-completion-details [data-detail-status="worktree"]');
       const details = document.querySelector('#review-completion-details')?.textContent || '';
       return details.includes('上次返回时没有读到工作区状态') && !details.includes('上次返回时工作区没有未提交的改动')
         && /工作区还有 \\d+ 个未提交的改动/.test(item.textContent) && item.dataset.tone === 'warn'
-        && !bar.includes('没有未提交的改动') && bar.includes('本次没有提交或合入')
+        && !details.includes('工作区没有未提交的改动') && details.includes('本次没有提交或合入')
         && (window.__clioraPreviewEvidence.returns.at(-1)?.url || '').includes('worktreeState=unknown') && ${NO_PAGE_OVERFLOW};
     })()`,
     detail: "(document.querySelector('.review-completion')?.innerText || '').replace(/\\s+/g, ' ')",
@@ -566,10 +578,10 @@ const REVIEW_SCENARIOS = [
     url: "/?cliora=multi",
     viewport: { width: 1280, height: 840 },
     steps: async (d) => {
-      await d.until(`(document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '').includes('共 2 个来源')`, "两个来源都已接受");
+      await d.until(`(document.querySelector('${REVIEW_ACTIVE} .review-source-card')?.innerText || '').includes('共 2 个')`, "两个来源都已接受");
       await openReview(d);
       await d.press("m", ["Alt"]);
-      await d.until("(document.querySelector('.review-source-progress-text')?.textContent || '').includes('1 / 8')", "当前来源标记一个文件");
+      await d.until("(document.querySelector('.review-progress-text')?.textContent || '').includes('1/8')", "当前来源勾上一个文件");
       await d.click(`${REVIEW_ACTIVE} .review-source-trigger`);
       await d.until("Boolean(document.querySelector('.review-source-menu[role=dialog]'))", "来源菜单");
       await d.until("document.activeElement?.matches('.review-source-switch')", "菜单打开后焦点在第一个来源");
@@ -585,8 +597,8 @@ const REVIEW_SCENARIOS = [
       await d.until("(document.querySelector('.review-source-card')?.innerText || '').includes('最新发起')", "切回最新来源");
       await openReview(d, "最新来源的任务净差异");
     },
-    check: `(() => (document.querySelector('.review-source-progress-text')?.textContent || '').includes('1 / 8')
-      && document.querySelectorAll('${REVIEW_ACTIVE} .review-queue .review-toggle.on').length === 1 && ${NO_PAGE_OVERFLOW})()`,
+    check: `(() => (document.querySelector('.review-progress-text')?.textContent || '').includes('1/8')
+      && ${VIEWED_COUNT} === 1 && ${NO_PAGE_OVERFLOW})()`,
     detail: "(document.querySelector('.review-source-card')?.innerText || '').replace(/\\s+/g, ' ')",
   },
   {
@@ -596,16 +608,18 @@ const REVIEW_SCENARIOS = [
     steps: async (d) => {
       await openReview(d);
       await addInlineComment(d, "关闭来源前必须确认这条意见。");
-      await d.click(`${REVIEW_ACTIVE} .review-source-trigger`);
-      await d.until("Boolean(document.querySelector('.review-source-menu[role=dialog]'))", "来源菜单");
-      await clickText(d, ".review-source-menu-foot button", "关闭此审查来源");
+      // 只有一个来源时没有切换菜单：关闭入口在头部「详情」里。
+      await d.click(`${REVIEW_ACTIVE} .review-details-btn`);
+      await d.until("Boolean(document.querySelector('#review-head-details'))", "头部详情");
+      await clickText(d, "#review-head-details button", "关闭此审查来源");
       await d.until("Boolean(document.getElementById('review-close-title'))", "关闭确认框");
       await d.evaluate("window.__closeDialog = document.querySelector('.modal-card')?.innerText || ''; true");
       await d.press("Escape");
       await d.until("!document.getElementById('review-close-title')", "Esc 取消关闭");
       await d.evaluate("window.__keptAfterCancel = Boolean(document.querySelector('.line-comment.commented')) && (document.querySelector('.review-source-card')?.innerText || '').includes('twiglane'); true");
-      await d.click(`${REVIEW_ACTIVE} .review-source-trigger`);
-      await clickText(d, ".review-source-menu-foot button", "关闭此审查来源");
+      await d.click(`${REVIEW_ACTIVE} .review-details-btn`);
+      await d.until("Boolean(document.querySelector('#review-head-details'))", "再次打开头部详情");
+      await clickText(d, "#review-head-details button", "关闭此审查来源");
       await d.until("Boolean(document.getElementById('review-close-title'))", "再次出现关闭确认框");
       await clickText(d, ".modal-card .modal-foot button", "仍然关闭");
       await d.until(`Boolean(document.querySelector('${REVIEW_ACTIVE} [data-review-state="no-source"]')) || !document.querySelector('${REVIEW_ACTIVE}')`, "来源关闭后不自动切到别的来源");

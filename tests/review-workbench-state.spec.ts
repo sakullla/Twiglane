@@ -43,17 +43,13 @@ beforeEach(() => {
 });
 
 describe("review-workbench state", () => {
-  it("未保存来源返回默认状态，读取和空 ID 写入都不创建记录", () => {
+  it("未保存来源返回默认状态，读取和空 ID 写入都不创建记录；不再有阅读模式、筛选与多选字段", () => {
     expect(workbenchState(A)).toEqual({
       selectedPath: null,
-      selectedSet: [],
-      readingMode: "single",
       diffMode: "unified",
-      filter: "all",
       query: "",
       drawerOpen: false,
       scrollAnchor: null,
-      commitsOpen: false,
     });
     expect(hasWorkbenchState(A)).toBe(false);
     expect(defaultWorkbenchState()).toEqual(workbenchState(A));
@@ -61,53 +57,43 @@ describe("review-workbench state", () => {
     expect(hasWorkbenchState("")).toBe(false);
   });
 
-  it("完整保存后可恢复全部字段，后续更新只覆盖指定字段", () => {
+  it("完整保存后可恢复全部字段，后续更新只覆盖指定字段；旧字段不会混进记录", () => {
     saveWorkbenchState(A, {
       selectedPath: "src/lib/api.ts",
-      selectedSet: ["src/lib/api.ts", "src/App.svelte"],
-      readingMode: "continuous",
       diffMode: "split",
-      filter: "unreviewed",
       query: "api",
       drawerOpen: true,
-      scrollAnchor: { path: "src/lib/api.ts", offset: 480, line: 120 },
-      commitsOpen: true,
+      scrollAnchor: { path: "src/lib/api.ts", offset: 480 },
     });
-    saveWorkbenchState(A, { filter: "commented" });
+    saveWorkbenchState(A, { query: "app" });
+    // 旧版本留下的字段（阅读模式、筛选）不会被存进来。
+    saveWorkbenchState(A, { readingMode: "continuous", filter: "commented" } as never);
     expect(workbenchState(A)).toEqual({
       selectedPath: "src/lib/api.ts",
-      selectedSet: ["src/lib/api.ts", "src/App.svelte"],
-      readingMode: "continuous",
       diffMode: "split",
-      filter: "commented",
-      query: "api",
+      query: "app",
       drawerOpen: true,
-      scrollAnchor: { path: "src/lib/api.ts", offset: 480, line: 120 },
-      commitsOpen: true,
+      scrollAnchor: { path: "src/lib/api.ts", offset: 480 },
     });
     expect(hasWorkbenchState(A)).toBe(true);
   });
 
-  it("来源之间互不影响：切换来源各自恢复", () => {
-    saveWorkbenchState(A, { selectedPath: "a.ts", diffMode: "split", drawerOpen: true, query: "x" });
-    saveWorkbenchState(B, { selectedPath: "b.ts", readingMode: "continuous", filter: "unreviewed" });
-    expect(workbenchState(A)).toMatchObject({ selectedPath: "a.ts", diffMode: "split", drawerOpen: true, query: "x", readingMode: "single", filter: "all" });
-    expect(workbenchState(B)).toMatchObject({ selectedPath: "b.ts", readingMode: "continuous", filter: "unreviewed", diffMode: "unified", drawerOpen: false, query: "" });
+  it("来源之间互不影响：切换来源各自恢复（含阅读位置）", () => {
+    saveWorkbenchState(A, { selectedPath: "a.ts", diffMode: "split", drawerOpen: true, query: "x", scrollAnchor: { path: "a.ts", offset: 40 } });
+    saveWorkbenchState(B, { selectedPath: "b.ts", scrollAnchor: { path: "b.ts", offset: 7 } });
+    expect(workbenchState(A)).toMatchObject({ selectedPath: "a.ts", diffMode: "split", drawerOpen: true, query: "x", scrollAnchor: { path: "a.ts", offset: 40 } });
+    expect(workbenchState(B)).toMatchObject({ selectedPath: "b.ts", diffMode: "unified", drawerOpen: false, query: "", scrollAnchor: { path: "b.ts", offset: 7 } });
     saveWorkbenchState(B, { selectedPath: "b2.ts" });
     expect(workbenchState(A).selectedPath).toBe("a.ts");
   });
 
-  it("读取与保存都返回副本：外部修改数组或锚点不会写回 store", () => {
-    const selectedSet = ["a.ts"];
+  it("读取与保存都返回副本：外部修改锚点不会写回 store", () => {
     const scrollAnchor = { path: "a.ts", offset: 10 };
-    const saved = saveWorkbenchState(A, { selectedSet, scrollAnchor });
-    selectedSet.push("b.ts");
+    const saved = saveWorkbenchState(A, { scrollAnchor });
     scrollAnchor.offset = 99;
-    saved.selectedSet.push("c.ts");
+    saved.scrollAnchor!.offset = 55;
     const read = workbenchState(A);
-    read.selectedSet.push("d.ts");
     read.scrollAnchor!.offset = 77;
-    expect(workbenchState(A).selectedSet).toEqual(["a.ts"]);
     expect(workbenchState(A).scrollAnchor).toEqual({ path: "a.ts", offset: 10 });
   });
 

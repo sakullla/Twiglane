@@ -1,45 +1,34 @@
 /**
  * 审查工作台的界面状态，按 reviewId（远程来源用其 reviewId）隔离保存。
  *
- * 只存界面状态：选中文件、多选、阅读模式、统一/并排、队列筛选与搜索、意见抽屉、
- * 滚动锚点与「范围内提交」展开。不存审阅进度与意见（各自 store 负责），也不写磁盘；
- * 切换来源时保存/恢复，显式关闭来源时清理。
+ * 只存界面状态：当前文件、统一/并排、文件搜索、意见抽屉与滚动锚点。不存审阅进度与意见
+ * （各自 store 负责），也不写磁盘；切换来源时保存/恢复，显式关闭来源时清理。
+ * 审查只有连续阅读一种模式，没有队列筛选与多选。
  */
 
-export type ReviewReadingMode = "single" | "continuous";
 export type ReviewDiffMode = "unified" | "split";
-export type ReviewQueueFilter = "all" | "unreviewed" | "commented";
 
-/** 恢复阅读位置用的锚点：文件路径 + 该文件内的滚动偏移（像素）或行号。 */
+/** 恢复阅读位置用的锚点：文件路径 + 该文件块顶部之下的滚动偏移（像素）。 */
 export interface ReviewScrollAnchor {
   path: string;
   offset: number;
-  line?: number | null;
 }
 
 export interface ReviewWorkbenchState {
   selectedPath: string | null;
-  selectedSet: string[];
-  readingMode: ReviewReadingMode;
   diffMode: ReviewDiffMode;
-  filter: ReviewQueueFilter;
   query: string;
   drawerOpen: boolean;
   scrollAnchor: ReviewScrollAnchor | null;
-  commitsOpen: boolean;
 }
 
 export function defaultWorkbenchState(): ReviewWorkbenchState {
   return {
     selectedPath: null,
-    selectedSet: [],
-    readingMode: "single",
     diffMode: "unified",
-    filter: "all",
     query: "",
     drawerOpen: false,
     scrollAnchor: null,
-    commitsOpen: false,
   };
 }
 
@@ -105,9 +94,11 @@ export function clearRevocations(reviewId: string, paths: readonly string[]): vo
 
 function copy(state: ReviewWorkbenchState): ReviewWorkbenchState {
   return {
-    ...state,
-    selectedSet: [...state.selectedSet],
-    scrollAnchor: state.scrollAnchor ? { ...state.scrollAnchor } : null,
+    selectedPath: state.selectedPath,
+    diffMode: state.diffMode,
+    query: state.query,
+    drawerOpen: state.drawerOpen,
+    scrollAnchor: state.scrollAnchor ? { path: state.scrollAnchor.path, offset: state.scrollAnchor.offset } : null,
   };
 }
 

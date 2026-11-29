@@ -323,7 +323,44 @@ async function clickReturn() {
   await fireEvent.click(button);
 }
 
-/** 打开来源卡上的来源菜单。 */
+/**
+ * 完成栏只常驻一句最关键的状态，其余分项在「详情」浮层里。读某一项时先看常驻那一句，
+ * 再看详情（需要先 openCompletionDetails）。
+ */
+function statusOf(id: string): string {
+  const main = document.querySelector(`.workbench-view[data-active="true"] .review-completion [data-status="${id}"]`);
+  if (main) return main.textContent?.trim() ?? "";
+  return document.querySelector(`#review-completion-details [data-detail-status="${id}"]`)?.textContent?.trim() ?? "";
+}
+
+/** 打开完成栏的详情浮层（已打开时不动）。 */
+async function openCompletionDetails(): Promise<void> {
+  await openReviewView();
+  if (document.querySelector("#review-completion-details")) return;
+  const more = await waitFor(() => {
+    const found = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-completion-more');
+    if (!found) throw new Error("完成栏没有详情按钮");
+    return found;
+  });
+  await fireEvent.click(more);
+  await waitFor(() => expect(document.querySelector("#review-completion-details")).toBeTruthy());
+}
+
+/** 打开审查头部的详情浮层：任务范围、来源 ID、Git 结果与「关闭此审查来源」。 */
+async function openHeadDetails(): Promise<HTMLElement> {
+  await openReviewView();
+  const existing = document.querySelector<HTMLElement>("#review-head-details");
+  if (existing) return existing;
+  const trigger = await waitFor(() => {
+    const found = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-details-btn');
+    if (!found) throw new Error("头部没有详情按钮");
+    return found;
+  });
+  await fireEvent.click(trigger);
+  return screen.findByRole("dialog", { name: "任务范围详情" });
+}
+
+/** 打开来源卡上的来源菜单（多个来源时才有）。 */
 async function openSourceMenu(): Promise<HTMLElement> {
   await openReviewView();
   await fireEvent.click(await screen.findByRole("button", { name: "选择 Cliora 审查来源" }));
@@ -495,8 +532,12 @@ describe("cliora v2 审查链接", () => {
     // 提交成功的记录发生在 api.ts 的成功边界（tests/api.spec.ts 覆盖）；这里写入同一条
     // 内存态记录，验证标题栏结果、完成栏的 Git 结果分项与返回链接的内容。
     recordClioraCommit(WORKTREE, COMMITTED);
-    await waitFor(() => expect(screen.getByText("已提交 " + COMMITTED.slice(0, 7))).toBeTruthy());
-    expect(document.querySelector('.review-completion [data-status="git"]')?.textContent).toContain("已提交 " + COMMITTED.slice(0, 7) + "（待复核）");
+    // 标题栏不再挂审查徽章与结果：提交结果在审查头部的详情与完成栏里。
+    expect(document.querySelector(".cliora-result, .cliora-badge")).toBeNull();
+    const head = await openHeadDetails();
+    await waitFor(() => expect(head.textContent).toContain("已提交 " + COMMITTED.slice(0, 7)));
+    await openCompletionDetails();
+    await waitFor(() => expect(statusOf("git")).toContain("已提交 " + COMMITTED.slice(0, 7) + "（待复核）"));
 
     mocks.api.commitChanges.mockClear();
     await clickReturn();
@@ -586,11 +627,13 @@ describe("cliora v2 审查链接", () => {
 
     // 链接带起点：外壳进入审查工作台读取「任务净差异」（只读），在任务队列里做审阅标记。
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, BASELINE, expect.any(Number), expect.any(Number)));
-    await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"] .file-list')).toBeTruthy());
-    const list = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .file-list');
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"] .review-outline-list')).toBeTruthy());
+    const list = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .review-outline-list');
     expect(list).toBeTruthy();
-    await fireEvent.click(await within(list!).findByRole("button", { name: "标记 src/a.ts 已审阅" }));
-    await waitFor(() => expect(screen.getByLabelText("已审阅 1 个，共 1 个任务文件")).toBeTruthy());
+    await fireEvent.click(await within(list!).findByRole("checkbox", { name: "已看 src/a.ts" }));
+    await waitFor(() => expect(screen.getByLabelText("已看 1 个，共 1 个任务文件")).toBeTruthy());
+    // 全部看完只说阅读进度，不说批准。
+    await screen.findByText("已全部看完（仅表示阅读进度）");
 
     await clickReturn();
     await waitFor(() => expect(mocks.api.clioraReviewReturn).toHaveBeenCalledWith(...returned(REVIEW_A, SESSION_A, "reviewed", null)));
@@ -611,8 +654,8 @@ describe("cliora v2 审查链接", () => {
     // 有已校验起点：外壳进入审查视图，按链接给的 baseline 读取任务并选中首个文件读取差异。
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, BASELINE, expect.any(Number), expect.any(Number)));
     await waitFor(() => expect(activeViewId()).toBe("review"));
-    const context = await screen.findByRole("group", { name: "任务范围" });
-    expect(context.textContent).toContain(BASELINE.slice(0, 7));
+    const context = await openHeadDetails();
+    expect(context.textContent).toContain(BASELINE);
     await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledWith(WORKTREE, BASELINE, BASELINE, "src/a.ts", expect.anything(), expect.anything(), null, 0, 0, undefined, false));
     // 历史里不再出现任务净差异行。
     expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
@@ -680,10 +723,12 @@ describe("cliora v2 审查链接", () => {
     mocks.api.clioraReviewReturn.mockResolvedValue({ worktreeState: "dirty", uncommitted: 3 });
     await mountShell();
     await waitFor(() => expect(completionAction("return")).toBeTruthy());
-    const worktreeItem = () => document.querySelector('.review-completion [data-status="worktree"]')?.textContent ?? "";
+    await openCompletionDetails();
+    const worktreeItem = () => statusOf("worktree");
     await waitFor(() => expect(worktreeItem()).toBe("工作区还有 3 个未提交的改动"));
 
     await clickReturn();
+    // 返回成功是最关键的一句：常驻在完成栏这一行。
     await waitFor(() => expect(document.querySelector('.review-completion [data-status="return"]')?.textContent).toContain("已返回 Cliora（第 1 次）"));
 
     // 返回之后在 Twiglane 里提交了两个文件：工作区只剩 1 个未提交改动。
@@ -696,9 +741,9 @@ describe("cliora v2 审查链接", () => {
     }) => void;
     changed({ path: WORKTREE, generation: 5, degraded: false });
 
+    await openCompletionDetails();
     await waitFor(() => expect(worktreeItem()).toBe("工作区还有 1 个未提交的改动"), { timeout: 8000 });
     expect(document.querySelector(".review-completion")?.textContent).not.toContain("工作区还有 3 个未提交的改动");
-    await fireEvent.click(document.querySelector<HTMLButtonElement>(".review-completion-more")!);
     await waitFor(() => expect(document.querySelector("#review-completion-details")?.textContent).toContain("上次返回时工作区有 3 个未提交的改动"));
     // 返回本身不写 Git。
     expect(mocks.api.commitChanges).not.toHaveBeenCalled();
@@ -1033,7 +1078,9 @@ describe("cliora v2 审查链接", () => {
     expect(clioraBaseline()).toBe(BASELINE);
     expect(clioraReview.result?.headOid).toBe(COMMITTED);
     expect(clioraReview.lastReturn?.revision).toBe(2);
-    await waitFor(() => expect(screen.getByText("已保留上次返回尝试，接收结果以 Cliora 为准")).toBeTruthy());
+    const head = await openHeadDetails();
+    await waitFor(() => expect(head.textContent).toContain("已保留上次返回尝试，接收结果以 Cliora 为准"));
+    await fireEvent.keyDown(window, { key: "Escape" });
     expect(mocks.api.clioraReviewReceipt).not.toHaveBeenCalled();
     await pickSource(REVIEW_B);
     await waitFor(() => expect(clioraReview.source?.reviewId).toBe(REVIEW_B));
@@ -1490,9 +1537,11 @@ describe("feedback-v1 准备送回", () => {
     // 旧批次整体失效：界面上说清是内容被重新读过，而不是含糊成范围变化。
     await waitFor(() => expect(document.body.textContent).toContain("任务范围没变"), { timeout: 8000 });
     expect(document.body.textContent).toContain("不会自动对应到新行号");
-    await waitFor(() => expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toBe("没有待送回的意见"));
+    // 常驻的一句是「意见已失效」；「没有待送回的意见」在详情里。
+    await waitFor(() => expect(document.querySelector('.review-completion [data-status="stale"]')?.textContent).toContain("1 条意见已失效，不会送回"));
+    await openCompletionDetails();
+    await waitFor(() => expect(document.querySelector('#review-completion-details [data-detail-status="comments"]')?.textContent?.trim()).toBe("没有待送回的意见"));
     expect(completionAction("feedback"), "过期批次没有可送的内容").toBeNull();
-    expect(document.querySelector('.review-completion [data-status="stale"]')?.textContent).toContain("1 条意见已失效，不会送回");
     expect(mocks.api.prepareReviewFeedback).not.toHaveBeenCalled();
     expect(mocks.api.terminalWrite).not.toHaveBeenCalled();
   });
@@ -1525,7 +1574,8 @@ describe("feedback-v1 准备送回", () => {
     expect(document.querySelector(".review-comment-notice")?.textContent ?? "").not.toContain("已准备");
     expect(document.querySelector(".review-comment-feedback")?.textContent ?? "").not.toContain("已添加意见");
     expect(document.querySelector('.review-completion [data-status="handoff"]')).toBeNull();
-    await fireEvent.click(document.querySelector<HTMLButtonElement>(".review-completion-more")!);
+    await openCompletionDetails();
+    expect(document.querySelector('#review-completion-details [data-detail-status="handoff"]')).toBeNull();
     await waitFor(() => expect(document.querySelector("#review-completion-details")?.textContent).toContain("范围变化前准备的批次 05d1396d"));
   });
 

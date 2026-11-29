@@ -2689,117 +2689,18 @@ describe("文件列表的目录分组和行数", () => {
 
   it("改动视图的文件列表不显示任何审阅进度、工具条、行内已看切换与审阅完成/空态", async () => {
     const files = [change("a.ts", "none", "modified"), change("b.ts", "modified", "none")];
-    const reviewed = new Set(["a.ts", "b.ts"]);
-    const queue = reviewQueue(orderedRows(files), reviewed, { path: "a.ts", side: "unstaged" }, () => {});
-    render(FileList, {
-      props: {
-        ...listProps(files),
-        // 即使调用方传了旧的审阅属性，改动队列也一律不显示、不隐藏。
-        reviewed,
-        reviewTotal: 2,
-        reviewReviewed: 2,
-        hideReviewed: true,
-        onHideReviewed: vi.fn(),
-        onToggleReview: vi.fn(),
-        reviewNote: "上一次标记失败",
-        reviewNav: queue,
-      },
-    });
+    // 文件列表只服务改动视图：审阅进度与工具都在审查工作台的目录里。
+    render(FileList, { props: listProps(files) });
     expect(screen.getAllByRole("option").map((row) => row.getAttribute("aria-label"))).toEqual(["a.ts", "b.ts"]);
     expect(document.querySelector(".review-count, .review-ring, .review-bar, .review-toggle, .review-done")).toBeNull();
     expect(screen.queryByRole("button", { name: "审阅工具" })).toBeNull();
     expect(screen.queryByRole("button", { name: /已审阅/ })).toBeNull();
     expect(screen.queryByText("所有文件都已审阅")).toBeNull();
     expect(screen.queryByText("已审阅的文件都隐藏了")).toBeNull();
-    expect(screen.queryByText("上一次标记失败")).toBeNull();
     expect(screen.queryByRole("status", { name: /已审阅/ })).toBeNull();
   });
 
-  // 以下两条是审查视图任务队列（variant="task"）的审阅工具：T3 重做审查目录前保持原行为。
-  it("审阅辅助条按需展开：静止时收成开关，有审阅进度或正在隐藏时自动展开", async () => {
-    const files = [change("a.ts", "none", "modified"), change("b.ts", "none", "modified")];
-    const rows = orderedRows(files);
-    const queue = reviewQueue(rows, new Set<string>(), null, () => {});
-    const props = {
-      ...listProps(files),
-      variant: "task" as const,
-      reviewed: new Set<string>(),
-      reviewTotal: 2,
-      reviewReviewed: 0,
-      hideReviewed: false,
-      onHideReviewed: vi.fn(),
-      onToggleReview: vi.fn(),
-      reviewNav: queue,
-    };
-    // 有审阅进度：辅助条自动展开，不需要先点开关。
-    render(FileList, { props: { ...props, reviewReviewed: 1 } });
-    expect(await screen.findByRole("button", { name: "下一个未审阅文件" })).toBeTruthy();
-    document.body.innerHTML = "";
-
-    // 正在隐藏已审阅：辅助条默认展开，仍允许用户手动收起与重新展开。
-    render(FileList, { props: { ...props, hideReviewed: true } });
-    const pinned = screen.getByRole("button", { name: "审阅工具" }) as HTMLButtonElement;
-    expect(pinned.disabled).toBe(false);
-    expect(await screen.findByRole("button", { name: "隐藏已审阅" })).toBeTruthy();
-    await fireEvent.click(pinned);
-    expect(screen.queryByRole("button", { name: "隐藏已审阅" })).toBeNull();
-    expect(pinned.getAttribute("data-active")).toBe("true");
-    await fireEvent.click(pinned);
-    expect(screen.getByRole("button", { name: "隐藏已审阅" })).toBeTruthy();
-    document.body.innerHTML = "";
-
-    // 静止无进度：主工具行只有搜索、计数、开关与排列切换；点开关按需展开。
-    render(FileList, { props });
-    expect(screen.queryByRole("button", { name: "下一个未审阅文件" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "隐藏已审阅" })).toBeNull();
-    const toggle = screen.getByRole("button", { name: "审阅工具" });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    await fireEvent.click(toggle);
-    expect(await screen.findByRole("button", { name: "下一个未审阅文件" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "隐藏已审阅" })).toBeTruthy();
-  });
-
-  it("三类空状态各自给出下一步：隐藏已审阅、清筛选、全部完成", async () => {
-    const files = [change("a.ts", "none", "modified"), change("b.ts", "modified", "none")];
-    const reviewed = new Set(["a.ts", "b.ts"]);
-    const rows = orderedRows(files);
-    const queue = reviewQueue(rows, reviewed, { path: "a.ts", side: "unstaged" }, () => {});
-    const onQuery = vi.fn();
-    const onHideReviewed = vi.fn();
-    const props = {
-      ...listProps(files),
-      variant: "task" as const,
-      onQuery,
-      reviewed,
-      reviewTotal: 2,
-      reviewReviewed: 2,
-      hideReviewed: true,
-      onHideReviewed,
-      onToggleReview: vi.fn(),
-      reviewNav: queue,
-    };
-    const view = render(FileList, { props });
-    // 一：已审阅被隐藏。
-    expect(await screen.findByText("已审阅的文件都隐藏了")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "显示已审阅" }));
-    expect(onHideReviewed).toHaveBeenCalledWith(false);
-
-    // 二：全部已审阅但不隐藏，给出下一步而不是空白。
-    await view.rerender({ ...props, hideReviewed: false });
-    expect(document.body.textContent).toContain("所有文件都已审阅");
-    // 全部审阅完：计数换成完成态，并直接给出「收起已审阅」。
-    expect(document.querySelector(".review-count.done")).toBeTruthy();
-    onHideReviewed.mockClear();
-    await fireEvent.click(screen.getByRole("button", { name: "收起已审阅" }));
-    expect(onHideReviewed).toHaveBeenCalledWith(true);
-
-    // 三：筛选没有结果，下一步是清掉筛选。
-    await view.rerender({ ...props, hideReviewed: false, query: "zzz" });
-    expect(await screen.findByText("没有匹配的文件")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
-    expect(onQuery).toHaveBeenCalledWith("");
-  });
-it("分区之间的分隔线只画在后面几个分区上，第一个表头不画", () => {
+  it("分区之间的分隔线只画在后面几个分区上，第一个表头不画", () => {
     const files = [
       change("a.ts", "none", "modified"),
       change("b.ts", "modified", "none"),

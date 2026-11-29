@@ -39,8 +39,8 @@
     onStage: () => void;
     onUnstage: () => void;
     onDiscard: () => void;
-    /** 退出多选，回到焦点文件的单选。 */
-    onClear: () => void;
+    /** 退出多选，回到焦点文件的单选；不传时不显示退出按钮（审查的连续阅读没有可退出的模式）。 */
+    onClear?: () => void;
     /**
      * 单文件差异的读取入口：任务视图换成「起点对工作区」的净差异读取，
      * 不传时仍走 api.loadDiff 的改动读取。
@@ -51,23 +51,29 @@
     ) => Promise<DiffResponse>;
     /** 读取范围的身份（任务起点、HEAD、范围版本）：变化时旧响应整轮作废。 */
     scopeKey?: string;
-    /** 只读范围：净差异不能暂存，工具条只保留阅读相关入口。 */
+    /** 只读范围（审查的任务净差异）：不能暂存、没有批量写入，工具条只保留阅读相关入口。 */
     readOnly?: boolean;
-    /**
-     * 任务净差异的按块/按行入口：聚合补丁含已提交内容，不能直接应用，
-     * 这里转到同一文件的真实未提交差异，由那边的写锁与过期保护接管。
-     */
-    onOpenUnstaged?: (path: string) => void;
-    /** 工具栏上的范围说明；默认「已选 N 个文件」，连续阅读时由调用方说明是可见队列。 */
+    /** 工具栏上的范围说明；默认「已选 N 个文件」。 */
     countLabel?: string;
-    /** 退出按钮的名字与说明：多选是「退出多选」，连续阅读是「回到单文件」。 */
-    clearLabel?: string;
-    /** 任务多选：批量审阅与真实索引写入，净差异本身仍保持只读。 */
-    reviewed?: ReadonlySet<string>;
-    onToggleReview?: (path: string) => void;
-    stageSideFor?: (path: string) => "staged" | "unstaged" | "none";
-    onStageFiles?: (paths: string[]) => void;
-    onUnstageFiles?: (paths: string[]) => void;
+    /**
+     * 审查的「已看」：每个文件头一个勾选。勾上后这个文件折叠，取消后展开；
+     * 勾选本身由调用方确认快照并决定下一站。不传时不显示勾选（改动视图没有审阅概念）。
+     */
+    viewed?: ReadonlySet<string>;
+    onToggleViewed?: (path: string) => void;
+    /** 正在确认快照的文件：它的勾选暂时禁用。 */
+    viewBusy?: string | null;
+    /** 统一 / 并排：给了就由调用方保存（审查按来源记住）；不给时组件自己记。 */
+    layout?: "unified" | "split";
+    onLayout?: (mode: "unified" | "split") => void;
+    /** 同一个焦点文件再次定位（目录里再点一次当前文件）：数字变化就重新滚到块首。 */
+    focusNonce?: number;
+    /** 挂载时恢复的阅读位置：文件路径 + 块首之下的偏移。 */
+    initialAnchor?: { path: string; offset: number } | null;
+    /** 用户滚动后的阅读位置（最上面那个文件 + 块内偏移），调用方按来源保存。 */
+    onAnchor?: (anchor: { path: string; offset: number }) => void;
+    /** 差异内查找（⌘/Ctrl+F）：只在焦点文件已读到的行里找。审查打开；改动的多选不需要。 */
+    findable?: boolean;
     /** 任务多选里的行意见：与单文件视图共用同一份行身份与同一份运行期状态。 */
     comments?: ReadonlySet<string>;
     onCommentLine?: (anchor: {
@@ -132,14 +138,16 @@
     loadDiff,
     scopeKey = "",
     readOnly = false,
-    onOpenUnstaged,
     countLabel,
-    clearLabel,
-    reviewed = new Set<string>(),
-    onToggleReview,
-    stageSideFor,
-    onStageFiles,
-    onUnstageFiles,
+    viewed,
+    onToggleViewed,
+    viewBusy = null,
+    layout,
+    onLayout,
+    focusNonce = 0,
+    initialAnchor = null,
+    onAnchor,
+    findable = false,
     comments,
     onCommentLine,
     inlineComment = null,
@@ -152,7 +160,12 @@
   const scrollXs = new Map<string, number>();
   let scrollTop = $state(0);
   let viewport = $state(0);
-  let mode = $state<"unified" | "split">("unified");
+  let ownMode = $state<"unified" | "split">("unified");
+  let mode = $derived(layout ?? ownMode);
+  function setMode(next: "unified" | "split") {
+    if (onLayout) onLayout(next);
+    else ownMode = next;
+  }
   let heights = $state.raw<Record<string, number>>({});
   let collapsed = $state.raw<Set<string>>(new Set());
   let diffs = $state.raw<Record<string, DiffResponse>>({});
@@ -183,15 +196,37 @@
     return () => untrack(() => report(null));
   });
   let noneCollapsed = $derived(collapsed.size === 0);
-  let reviewPending = $derived([...new Set(rows.map((row) => row.path))].filter((path) => !reviewed.has(path)));
-  let reviewDone = $derived([...new Set(rows.map((row) => row.path))].filter((path) => reviewed.has(path)));
-  let taskStageTargets = $derived([...new Set(rows.filter((row) => !row.unmerged && stageSideFor?.(row.path) === "unstaged").map((row) => row.path))]);
-  let taskUnstageTargets = $derived([...new Set(rows.filter((row) => !row.unmerged && stageSideFor?.(row.path) === "staged").map((row) => row.path))]);
 
-  function reviewSelected(value: boolean): void {
-    if (!onToggleReview) return;
-    for (const path of value ? reviewPending : reviewDone) onToggleReview(path);
-  }
+  /*
+   * 「已看」与折叠联动：一个文件变成已看就折叠，撤销已看就展开。只跟「变化」走——
+   * 用户之后手动展开一个已看文件不会被立刻折回去；首次挂载时已看的文件按已折叠显示。
+   */
+  let viewedSeen: Set<string> | null = null;
+  $effect(() => {
+    // 迭代一遍才会追踪集合内容（外壳可能原地增删同一个响应式集合）。
+    const now = viewed ? new Set(viewed) : null;
+    const live = rows;
+    untrack(() => {
+      if (!now) return;
+      const before = viewedSeen ?? new Set<string>();
+      const next = new Set(collapsed);
+      let changed = false;
+      for (const row of live) {
+        const key = selectionKey(row);
+        const was = before.has(row.path);
+        const is = now.has(row.path);
+        if (is && !was && !next.has(key)) {
+          next.add(key);
+          changed = true;
+        } else if (!is && was && next.has(key)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      viewedSeen = new Set(now);
+      if (changed) collapsed = next;
+    });
+  });
 
   /**
    * 仓库、状态快照、generation 或读取范围任何一个变了都算新的一轮：这个对象每轮都是新的，
@@ -287,6 +322,17 @@
     }
   }
 
+  /** 单个文件块读取失败后的「重新读取」：只重读这一块，其他块与这一轮的结果不动。 */
+  function retry(row: FileRow) {
+    const key = selectionKey(row);
+    settled.delete(key);
+    if (errors[key]) {
+      const { [key]: _dropped, ...rest } = errors;
+      errors = rest;
+    }
+    pump();
+  }
+
   $effect(() => {
     const keep = retained;
     void round;
@@ -347,12 +393,12 @@
     }
   }
 
-  /** 把定位目标对齐到视口顶部。 */
+  /** 把定位目标对齐到视口顶部（恢复阅读位置时再往下偏移块内的那段距离）。 */
   function place() {
     const host = scroller;
     const index = keys.indexOf(pinned ?? "");
     if (!host || index < 0) return;
-    host.scrollTop = tops[index];
+    host.scrollTop = tops[index] + Math.max(0, Math.min(pinnedOffset, heightList[index] - 1));
     scrollTop = host.scrollTop;
   }
 
@@ -372,21 +418,48 @@
   let spying = false;
   /** 最近一次程序定位的目标；用户一动滚动就放开。 */
   let pinned: string | null = null;
+  /** 定位目标块内的偏移：只有恢复阅读位置时非零。 */
+  let pinnedOffset = 0;
+  let placedNonce = untrack(() => focusNonce);
 
   function armSpy() {
     spying = true;
     pinned = null;
+    pinnedOffset = 0;
   }
+
+  // 恢复阅读位置：挂载时只做一次。锚点文件已不在这批行里时按普通焦点处理。
+  let anchorPending = untrack(() => initialAnchor);
 
   $effect(() => {
     const key = focus ? selectionKey(focus) : null;
     const host = scroller;
-    if (!key || !host || key === placed) return;
+    const nonce = focusNonce;
+    if (!key || !host) return;
+    const restore = anchorPending;
+    if (restore) {
+      anchorPending = null;
+      const anchorKey = untrack(() => keys.find((item, index) => rows[index]?.path === restore.path) ?? null);
+      if (anchorKey) {
+        placed = anchorKey;
+        placedNonce = nonce;
+        untrack(() => {
+          spying = false;
+          pinned = anchorKey;
+          pinnedOffset = Math.max(0, restore.offset);
+          place();
+        });
+        return;
+      }
+    }
+    if (key === placed && nonce === placedNonce) return;
     placed = key;
+    placedNonce = nonce;
     untrack(() => {
       if (collapsed.has(key)) setCollapsed(key, false);
       spying = false;
       pinned = key;
+      pinnedOffset = 0;
       keepFocus(host);
       place();
     });
@@ -413,7 +486,9 @@
     let index = 0;
     while (index < rows.length - 1 && tops[index + 1] <= scrollTop + 1) index += 1;
     const row = rows[index];
-    if (!row || selectionKey(row) === placed) return;
+    if (!row) return;
+    onAnchor?.({ path: row.path, offset: Math.max(0, Math.round(scrollTop - tops[index])) });
+    if (selectionKey(row) === placed) return;
     placed = selectionKey(row);
     onFocus({ path: row.path, side: row.side });
   }
@@ -447,6 +522,60 @@
     return conflictCount > 0 ? `${action}（已排除 ${conflictCount} 个冲突文件）` : action;
   }
 
+  /* ---------- 差异内查找（⌘/Ctrl+F）：作用于焦点文件 ----------
+     连续阅读里每个文件是一个嵌入块，查找条放在工具条下面，只把关键词交给焦点文件那一块；
+     命中计数与当前位置由那一块回报。滚动到别的文件后，查找跟着新的焦点文件走。 */
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let findInput = $state<HTMLInputElement | null>(null);
+  let findStep = $state(0);
+  let findDirection = $state<1 | -1>(1);
+  let findCount = $state({ total: 0, cursor: -1 });
+  let findSignal = $derived(findQuery ? { query: findQuery, step: findStep, direction: findDirection } : null);
+
+  function openFind() {
+    findOpen = true;
+    void tick().then(() => {
+      findInput?.focus();
+      findInput?.select();
+    });
+  }
+
+  function closeFind() {
+    findOpen = false;
+    findCount = { total: 0, cursor: -1 };
+    scroller?.focus({ preventScroll: true });
+  }
+
+  function stepFind(direction: 1 | -1) {
+    if (findCount.total === 0) return;
+    // 跳到命中行是程序滚动：不让焦点因此换到上一个文件（查找会跟着换走）。
+    spying = false;
+    findDirection = direction;
+    findStep += 1;
+  }
+
+  // 输入关键词时焦点文件会自动定位到第一处：同样不算用户滚动。
+  $effect(() => {
+    void findQuery;
+    untrack(() => {
+      spying = false;
+    });
+  });
+
+  function onFindKey(event: KeyboardEvent) {
+    if (!findable) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (!mod || event.altKey || event.shiftKey) return;
+    if (event.key.toLowerCase() !== "f" && event.code !== "KeyF") return;
+    const target = event.target as HTMLElement | null;
+    // 意见编辑器等文本控件里不拦：那里的 ⌘F 属于控件本身。
+    if (target && target !== findInput && target.closest("textarea, [contenteditable='true']")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openFind();
+  }
+
   /** 块标题的阅读入口：只对带文档来源的差异（Markdown）执行，来源原样交给阅读窗口。 */
   function readDocument(diff: DiffResponse, trigger: HTMLElement | null): void {
     const sources = diff.document;
@@ -455,7 +584,8 @@
   }
 </script>
 
-<section class="diff dense multi-stack" aria-label="多文件差异">
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<section class="diff dense multi-stack" aria-label="多文件差异" tabindex="-1" onkeydown={onFindKey}>
   <!-- 三段：选中范围 → 对这批文件做什么 → 怎么看。控件顺序与 tab 顺序都不动（暂存、取消暂存、
        放弃、折叠、完整文件、布局、退出），只是用竖线把「批量动作」和「显示方式」分开：
        破坏性的「放弃」因此落在批量段的末尾，而不是孤零零地夹在两种动作中间。 -->
@@ -468,28 +598,6 @@
       </div>
     </div>
     {#if readOnly}
-      <!-- 净差异保持只读；批量动作明确写入真实审阅记录或真实索引。 -->
-      <div class="diff-toolbar-group task-batch-actions">
-        {#if onToggleReview}
-          <button type="button" class="btn btn-ghost btn-sm" aria-label={`标记 ${reviewPending.length} 个文件为已审阅`} title="确认这些文件的当前快照并记录人工审阅进度" disabled={disabled || reviewPending.length === 0} onclick={() => reviewSelected(true)}>
-            <Icon name="check" size={13} /><span class="diff-hist-label">标记已审阅</span>
-          </button>
-          <!-- 批量撤销：只撤这批里已审阅的文件，其他文件的记录与真实索引都不动。 -->
-          <button type="button" class="btn btn-ghost btn-sm" aria-label={`撤销 ${reviewDone.length} 个文件的已审阅`} title={reviewDone.length === 0 ? "这批文件还没有已审阅标记" : "撤销这批文件的已审阅标记；只改本地审阅记录"} disabled={disabled || reviewDone.length === 0} onclick={() => reviewSelected(false)}>
-            <Icon name="undo" size={13} /><span class="diff-hist-label">撤销已审阅</span>
-          </button>
-        {/if}
-        {#if onStageFiles}
-          <button type="button" class="btn btn-ghost btn-sm" aria-label={`暂存 ${taskStageTargets.length} 个文件`} title={taskStageTargets.length === 0 ? "选中的文件没有可暂存的真实改动" : "按真实工作区内容暂存；不会把任务净差异写进索引"} disabled={disabled || taskStageTargets.length === 0} onclick={() => onStageFiles?.(taskStageTargets)}>
-            <Icon name="plus" size={13} /><span class="diff-hist-label">暂存</span>
-          </button>
-        {/if}
-        {#if onUnstageFiles}
-          <button type="button" class="btn btn-ghost btn-sm" aria-label={`取消暂存 ${taskUnstageTargets.length} 个文件`} title={taskUnstageTargets.length === 0 ? "选中的文件没有已暂存的真实改动" : "取消这些文件在真实索引里的暂存"} disabled={disabled || taskUnstageTargets.length === 0} onclick={() => onUnstageFiles?.(taskUnstageTargets)}>
-            <Icon name="minus" size={13} /><span class="diff-hist-label">取消暂存</span>
-          </button>
-        {/if}
-      </div>
       <span class="spacer"></span>
     {:else}
     <div class="diff-toolbar-group">
@@ -515,14 +623,62 @@
         <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
       </button>
       <div class="segmented" role="group" aria-label="差异布局">
-        <button type="button" aria-pressed={mode === "unified"} title="统一视图" onclick={() => (mode = "unified")}><Icon name="rows" size={12} />统一</button>
-        <button type="button" aria-pressed={mode === "split"} title="并排视图" onclick={() => (mode = "split")}><Icon name="split" size={12} />并排</button>
+        <button type="button" aria-pressed={mode === "unified"} title="统一视图" onclick={() => setMode("unified")}><Icon name="rows" size={12} />统一</button>
+        <button type="button" aria-pressed={mode === "split"} title="并排视图" onclick={() => setMode("split")}><Icon name="split" size={12} />并排</button>
       </div>
-      <button type="button" class="icon-btn sm" aria-label={clearLabel ?? "退出多选"} title={clearLabel ? `${clearLabel}，停在当前文件` : "退出多选，回到当前文件（Esc）"} onclick={onClear}>
+      {#if findable}
+        <button type="button" class="icon-btn sm" aria-label="在差异中查找" aria-pressed={findOpen} title="在当前文件的差异里查找（⌘/Ctrl+F）" onclick={() => (findOpen ? closeFind() : openFind())}>
+          <Icon name="search" size={14} />
+        </button>
+      {/if}
+      {#if onClear}
+        <button type="button" class="icon-btn sm" aria-label="退出多选" title="退出多选，回到当前文件（Esc）" onclick={onClear}>
+          <Icon name="x" size={14} />
+        </button>
+      {/if}
+    </div>
+  </div>
+  {#if findable && findOpen}
+    <div class="file-findbar diff-findbar" role="search" aria-label="在差异中查找">
+      <div class="field sm">
+        <Icon name="search" size={13} />
+        <input
+          bind:this={findInput}
+          aria-label="差异内查找关键词"
+          placeholder={focus ? `在 ${splitPath(focus.path).name} 中查找` : "在差异中查找"}
+          title="只在当前文件已读到的差异行里查找（含上下文）"
+          autocomplete="off"
+          spellcheck="false"
+          bind:value={findQuery}
+          onkeydown={(event) => {
+            if (event.isComposing) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeFind();
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              stepFind(event.shiftKey ? -1 : 1);
+            }
+          }}
+        />
+        {#if findQuery}
+          <span class="find-count" class:none={findCount.total === 0} role="status">
+            {findCount.total === 0 ? "没有匹配" : `${findCount.cursor >= 0 ? `${findCount.cursor + 1}/` : ""}${findCount.total} 行`}
+          </span>
+        {/if}
+      </div>
+      <button type="button" class="icon-btn sm" aria-label="上一处匹配" title="上一处（Shift Enter）" disabled={findCount.total === 0} onclick={() => stepFind(-1)}>
+        <Icon name="chevron-up" size={14} />
+      </button>
+      <button type="button" class="icon-btn sm" aria-label="下一处匹配" title="下一处（Enter）" disabled={findCount.total === 0} onclick={() => stepFind(1)}>
+        <Icon name="chevron-down" size={14} />
+      </button>
+      <button type="button" class="icon-btn sm" aria-label="关闭差异内查找" title="关闭（Esc）" onclick={closeFind}>
         <Icon name="x" size={14} />
       </button>
     </div>
-  </div>
+  {/if}
   <div
     class="multi-stack-scroll"
     bind:this={scroller}
@@ -547,23 +703,32 @@
         {@const stat = row.side === "staged" ? row.stagedLines : row.unstagedLines}
         <article class="multi-file" class:expanded class:focused={focus?.path === row.path && focus.side === row.side} style:min-height={expanded && !loaded && !errors[key] && heights[key] ? `${heights[key]}px` : undefined} data-key={key} data-path={row.path} use:measured>
           <div class="multi-file-head">
+            {#if onToggleViewed}
+              {@const seen = viewed?.has(row.path) ?? false}
+              <label class="viewed-check" class:on={seen} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看：这个文件重新展开（Alt+M）" : "标记已看：确认当前快照后折叠，跳到下一个未看文件（Alt+M）"}>
+                <input
+                  type="checkbox"
+                  checked={seen}
+                  disabled={viewBusy === row.path}
+                  title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看" : "标记已看"}
+                  aria-label={`已看 ${row.path}`}
+                  onchange={(event) => {
+                    // 勾选状态以审阅记录为准：确认失败时不能停在「已勾」。
+                    (event.currentTarget as HTMLInputElement).checked = seen;
+                    onToggleViewed?.(row.path);
+                  }}
+                />
+                <span>已看</span>
+              </label>
+            {/if}
             <button type="button" class="multi-file-toggle" aria-label={`${expanded ? "收起" : "展开"} ${row.path}`} aria-expanded={expanded} title={row.path} onclick={() => toggle(key)}>
               <span class={`st ${mark.tone}`}>{mark.letter}</span>
               <span class="multi-file-name"><strong>{parts.name}</strong>{#if parts.dir}<small>{parts.dir}</small>{/if}</span>
-              <span class="diff-side task" class:staged={row.side === "staged"}>{row.unmerged ? "冲突" : readOnly ? "任务净差异" : row.side === "staged" ? "已暂存" : "未暂存"}</span>
+              {#if !readOnly || row.unmerged}<span class="diff-side task" class:staged={row.side === "staged"}>{row.unmerged ? "冲突" : row.side === "staged" ? "已暂存" : "未暂存"}</span>{/if}
               <LineCounts stat={titleStat(stat, loaded)} />
               <Icon name="chevron-down" size={13} class={expanded ? "flip" : ""} />
             </button>
             <button type="button" class="icon-btn sm" aria-label={`查看 ${row.path} 的文件历史`} title="查看此文件历史" onclick={() => onFileHistory(row.path)}><Icon name="history" size={13} /></button>
-            {#if readOnly && onOpenUnstaged && !row.unmerged}
-              <button
-                type="button"
-                class="icon-btn sm"
-                aria-label={`在未提交差异里按块/行暂存 ${row.path}`}
-                title="任务净差异不能直接做块/行补丁；转到这个文件的真实未提交差异再按块/行暂存"
-                onclick={() => onOpenUnstaged?.(row.path)}
-              ><Icon name="file-diff" size={13} /></button>
-            {/if}
             {#if onReadDocument && loaded?.document}
               <!-- 嵌入块不画工具条：阅读入口就放在块标题这一行，长文档不必先切回单文件视图。 -->
               <button
@@ -576,6 +741,10 @@
             {/if}
           </div>
           {#if expanded}
+            {#if readOnly && loaded?.truncated}
+              <!-- 截断就如实说截断：不把只读到的一部分当成完整净差异。 -->
+              <p class="task-diff-note" role="note">{loaded.summary || "这条净差异超过预览上限，只读到一部分。"}</p>
+            {/if}
             <div class="multi-file-diff">
               <DiffView onGeneration={onStale}
                 embedded
@@ -593,7 +762,10 @@
                 onFullFile={onFullFile}
                 onStageHunk={(hunk) => loaded && onStageHunk({ path: row.path, side: row.side }, loaded, hunk)}
                 onLoadMore={() => void loadMore(row)}
+                onRetry={errors[key] ? () => retry(row) : undefined}
                 onFileHistory={onFileHistory}
+                find={findable && findOpen && focus?.path === row.path ? findSignal : null}
+                onFindCount={findable && focus?.path === row.path ? (total, cursor) => (findCount = { total, cursor }) : undefined}
                 {comments}
                 {onCommentLine}
                 inlineComment={inlineComment?.path === row.path ? inlineComment : null}

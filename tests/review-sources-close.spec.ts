@@ -243,6 +243,38 @@ function selectedTaskPath(): string | null {
   return list?.querySelector<HTMLElement>('[aria-selected="true"]')?.getAttribute("title") ?? null;
 }
 
+/**
+ * 关闭某个来源的入口：多个来源时在来源菜单的行上；只剩一个来源时没有切换菜单，
+ * 入口在头部详情里的「关闭此审查来源」。
+ */
+async function closeControl(reviewId: string): Promise<HTMLButtonElement> {
+  if (activeViewId() !== "review") await switchView("review");
+  if (screen.queryByRole("button", { name: "选择 Cliora 审查来源" })) return closeButtonOf(await openSourceMenu(), reviewId);
+  expect(clioraReview.source?.reviewId).toBe(reviewId);
+  if (!document.querySelector("#review-head-details")) {
+    await fireEvent.click(await waitFor(() => {
+      const found = workbench()?.querySelector<HTMLButtonElement>(".review-details-btn");
+      if (!found) throw new Error("头部没有详情按钮");
+      return found;
+    }));
+  }
+  const details = await screen.findByRole("dialog", { name: "任务范围详情" });
+  return within(details).getByRole("button", { name: "关闭此审查来源" });
+}
+
+/** 完成栏的某一分项：常驻的一句或详情浮层里的条目。 */
+async function completionStatus(id: string): Promise<string> {
+  const main = workbench()?.querySelector(`.review-completion [data-status="${id}"]`);
+  if (main) return main.textContent ?? "";
+  if (!document.querySelector("#review-completion-details")) {
+    const more = workbench()?.querySelector<HTMLButtonElement>(".review-completion-more");
+    if (more) await fireEvent.click(more);
+  }
+  const text = document.querySelector(`#review-completion-details [data-detail-status="${id}"]`)?.textContent ?? "";
+  await fireEvent.keyDown(window, { key: "Escape" });
+  return text;
+}
+
 async function openSourceMenu(): Promise<HTMLElement> {
   if (activeViewId() !== "review") await switchView("review");
   await fireEvent.click(await screen.findByRole("button", { name: "选择 Cliora 审查来源" }));
@@ -343,8 +375,7 @@ describe("关闭保护（R7）", () => {
   it("没有意见与草稿时关闭是轻量的：不弹确认，仓库与视图仍可用", async () => {
     await coldStart();
     await waitFor(() => expect(hasWorkbenchState(REVIEW_A)).toBe(true));
-    const menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_A));
+    await fireEvent.click(await closeControl(REVIEW_A));
     expect(screen.queryByRole("dialog", { name: "关闭审查来源" })).toBeNull();
     await waitFor(() => expect(mocks.api.clioraReviewForget).toHaveBeenCalledWith(REVIEW_A, SESSION_A));
     await waitFor(() => expect(clioraReview.sources).toHaveLength(0));
@@ -356,10 +387,9 @@ describe("关闭保护（R7）", () => {
   it("含未送回意见时一次误点不会丢：先确认，取消后来源与意见原样保留", async () => {
     await coldStart();
     await composeComment("这条意见还没送回。");
-    await waitFor(() => expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toContain("1 条意见"));
+    await waitFor(async () => expect(await completionStatus("comments")).toContain("1 条意见"));
 
-    let menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_A));
+    await fireEvent.click(await closeControl(REVIEW_A));
     const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
     expect(dialog.textContent).toContain("1 条未送回的意见");
     expect(dialog.textContent).toContain("不会自动切换到其他来源");
@@ -367,11 +397,10 @@ describe("关闭保护（R7）", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "关闭审查来源" })).toBeNull());
     expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
     expect(clioraReview.source?.reviewId).toBe(REVIEW_A);
-    expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toContain("1 条意见");
+    expect(await completionStatus("comments")).toContain("1 条意见");
 
     // 复制意见后关闭：剪贴板拿到原正文，然后才关闭。
-    menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_A));
+    await fireEvent.click(await closeControl(REVIEW_A));
     const again = await screen.findByRole("dialog", { name: "关闭审查来源" });
     await fireEvent.click(within(again).getByRole("button", { name: "复制意见后关闭" }));
     await waitFor(() => expect(clipboard.writeText).toHaveBeenCalled());
@@ -391,8 +420,7 @@ describe("关闭保护（R7）", () => {
     await fireEvent.input(within(form).getByRole("textbox", { name: "意见正文" }), { target: { value: "写了一半" } });
     await waitFor(() => expect(commentDraftCount(REVIEW_A)).toBe(1));
 
-    const menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_A));
+    await fireEvent.click(await closeControl(REVIEW_A));
     const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
     expect(dialog.textContent).toContain("1 条意见草稿");
     await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
@@ -410,7 +438,7 @@ describe("关闭保护（R7）", () => {
     await waitFor(() => expect(clioraReview.source?.reviewId).toBe(REVIEW_A));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
     await composeComment("A 上的意见");
-    await waitFor(() => expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toContain("1 条意见"));
+    await waitFor(async () => expect(await completionStatus("comments")).toContain("1 条意见"));
 
     menu = await openSourceMenu();
     await fireEvent.click(within(menu).getByRole("button", { name: "关闭此审查来源" }));
@@ -425,7 +453,7 @@ describe("关闭保护（R7）", () => {
   it("关闭全部来源时汇总每个来源会丢的内容；没有内容的来源不阻塞", async () => {
     await coldStart();
     await composeComment("A 上的意见");
-    await waitFor(() => expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toContain("1 条意见"));
+    await waitFor(async () => expect(await completionStatus("comments")).toContain("1 条意见"));
     await relaunch();
 
     const menu = await openSourceMenu();
@@ -452,8 +480,7 @@ describe("关闭保护（R7）", () => {
     await waitFor(() => expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(document.querySelector('.review-completion [data-status="handoff"]')?.textContent).toContain("等待确认"));
 
-    let menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_A));
+    await fireEvent.click(await closeControl(REVIEW_A));
     // 已成功准备的批次不算会丢的内容：直接关闭，不弹确认。
     expect(screen.queryByRole("dialog", { name: "关闭审查来源" })).toBeNull();
     await waitFor(() => expect(mocks.api.clioraReviewForget).toHaveBeenCalledTimes(1));
@@ -471,10 +498,9 @@ describe("关闭保护（R7）", () => {
     await waitFor(() => expect(mocks.api.prepareReviewFeedback).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(document.querySelector('.review-completion [data-status="handoff"]')?.textContent).toContain("等待确认"));
     await composeComment("准备之后新加的");
-    await waitFor(() => expect(document.querySelector('.review-completion [data-status="comments"]')?.textContent).toContain("1 条未送回"));
+    await waitFor(async () => expect(await completionStatus("comments")).toContain("1 条未送回"));
 
-    menu = await openSourceMenu();
-    await fireEvent.click(closeButtonOf(menu, REVIEW_B));
+    await fireEvent.click(await closeControl(REVIEW_B));
     const dialog = await screen.findByRole("dialog", { name: "关闭审查来源" });
     expect(dialog.textContent).toContain("1 条未送回的意见");
   });

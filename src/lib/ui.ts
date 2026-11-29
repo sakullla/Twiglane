@@ -361,10 +361,10 @@ export function appendDiffPage(current: DiffResponse, page: DiffResponse): DiffR
   return { ...page, offset: current.offset, lines: [...current.lines, ...page.lines], hunks: [...hunks.values()], totalLines: page.totalLines };
 }
 /** 连续审阅队列的三种空状态：文案由命令、按钮与空状态共用，四处不会各说一句。 */
-export const NO_MORE_UNREVIEWED = "没有更多未审阅文件";
+export const NO_MORE_UNREVIEWED = "没有更多未看文件";
 export const ALL_REVIEWED = "所有文件都已审阅";
 export const NO_REVIEW_FILES = "没有可审阅的文件";
-export const FIRST_UNREVIEWED = "已经是第一个未审阅文件";
+export const FIRST_UNREVIEWED = "已经是第一个未看文件";
 
 /**
  * 上一/下一未审阅文件：任务与改动共用同一套队列语义。
@@ -435,35 +435,20 @@ export function reviewQueue<T extends FileSelection>(
   };
 }
 
-/* ---------- 审查队列（R3、R4）：筛选与「标记并继续」 ----------
-   筛选只决定「看哪些文件」：不写进度、不改意见，进度总数始终按任务真实文件数算。 */
+/* ---------- 审查目录（R4）：已看与「跳到下一个未看」 ----------
+   没有筛选段：目录始终是全部任务文件（只受文件名搜索影响），已看只是打勾并折叠。 */
 
-/** 「标记并继续」到达可见队列末尾时的就地说明：停在当前文件，不回到开头。 */
-export const LAST_UNREVIEWED = "已是最后一个未审阅文件";
+/** 勾完最后一个未看文件时的就地说明：只表示人工阅读进度，不是批准或完成。 */
+export const ALL_VIEWED = "已全部看完（仅表示阅读进度）";
 
-export type QueueFilter = "all" | "unreviewed" | "commented";
-
-export const QUEUE_FILTER_LABELS: Record<QueueFilter, string> = {
-  all: "全部",
-  unreviewed: "未审阅",
-  commented: "有意见",
-};
-
-/** 按筛选段过滤已排好序的行：未审阅读审阅记录，有意见读意见路径；两者都只读不写。 */
-export function filterQueueRows<T extends FileSelection>(
-  rows: readonly T[],
-  filter: QueueFilter,
-  reviewed: ReadonlySet<string>,
-  commented: ReadonlySet<string>,
-): T[] {
-  if (filter === "unreviewed") return rows.filter((row) => !reviewed.has(row.path));
-  if (filter === "commented") return rows.filter((row) => commented.has(row.path));
-  return [...rows];
+/** 勾选的文件之后没有未看文件、但前面还有：停在原处，不回到开头。 */
+export function noMoreUnviewedAfter(remaining: number): string {
+  return `后面没有未看的文件了；前面还有 ${remaining} 个未看，不会自动回到开头`;
 }
 
 /**
- * 「标记并继续」的下一站：可见队列里排在当前文件之后的第一个未审阅文件（当前文件本身除外）。
- * 当前文件不在可见队列里时从队首找；找不到返回 null，调用方说明「已是最后一个」，不循环。
+ * 勾选已看后的下一站：目录里排在这个文件之后的第一个未看文件（这个文件本身除外）。
+ * 文件不在目录里时从头找；找不到返回 null，调用方就地说明，不循环。
  */
 export function nextUnreviewedAfter<T extends FileSelection>(
   rows: readonly T[],

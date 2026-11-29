@@ -1,0 +1,211 @@
+<script lang="ts">
+  import { tick, untrack } from "svelte";
+  import type { FileRow } from "../../types";
+  import { rowMark, splitPath } from "../../ui";
+  import Icon from "../Icon.svelte";
+  import LineCounts from "../LineCounts.svelte";
+
+  /**
+   * 审查目录：任务文件按阅读顺序排成一列，是右侧连续差异的目录。
+   *
+   * - 点一行：右侧滚到这个文件（再点一次当前文件也会回到它的块首）；
+   * - 右侧滚动时，当前文件（视口最上面那一个）在这里高亮并滚进可见范围；
+   * - 每行一个「已看」勾选：与文件头的勾选同源，勾上后右侧折叠并跳到下一个未看文件；
+   * - 只有文件名搜索，没有筛选段与隐藏：已看文件仍在原位，只是打了勾。
+   *
+   * 键盘：搜索框里 ↓ 把焦点交给列表；焦点在列表上时 ↑/↓ 切换当前文件，空格切换已看，Enter 定位到块首。
+   */
+  interface Props {
+    /** 当前可见的目录行（搜索之后），已按阅读顺序排好。 */
+    rows: FileRow[];
+    /** 任务文件总数：搜索没有命中时用于说明。 */
+    total: number;
+    query: string;
+    onQuery: (value: string) => void;
+    /** 当前文件（右侧视口最上面的文件）。 */
+    current: string | null;
+    viewed: ReadonlySet<string>;
+    /** 正在确认快照的文件：它的勾选暂时禁用。 */
+    viewBusy?: string | null;
+    /** 已看被撤销的原因（内容变化 / 路径消失 / 无法确认），只对仍未重新勾选的文件给出。 */
+    notes?: ReadonlyMap<string, { label: string; reason: string }>;
+    /** 每个文件上的意见数。 */
+    commentCounts?: ReadonlyMap<string, number>;
+    onSelect: (row: FileRow) => void;
+    onToggleViewed?: (path: string) => void;
+    onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
+  }
+
+  let {
+    rows,
+    total,
+    query,
+    onQuery,
+    current,
+    viewed,
+    viewBusy = null,
+    notes,
+    commentCounts,
+    onSelect,
+    onToggleViewed,
+    onContextMenu,
+  }: Props = $props();
+
+  const listId = `review-outline-${Math.random().toString(36).slice(2, 9)}`;
+  let list = $state<HTMLDivElement | null>(null);
+
+  function rowId(index: number): string {
+    return `${listId}-${index}`;
+  }
+
+  let currentIndex = $derived(current === null ? -1 : rows.findIndex((row) => row.path === current));
+
+  // 当前文件变化（点击或右侧滚动）时，把它滚进目录的可见范围；不抢焦点。
+  $effect(() => {
+    const index = currentIndex;
+    const host = list;
+    if (index < 0 || !host) return;
+    untrack(() => {
+      void tick().then(() => {
+        const node = host.querySelector<HTMLElement>(`#${rowId(index)}`);
+        node?.scrollIntoView?.({ block: "nearest" });
+      });
+    });
+  });
+
+  function onKey(event: KeyboardEvent): void {
+    if (event.altKey || event.metaKey || event.ctrlKey || rows.length === 0) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const from = currentIndex < 0 ? (event.key === "ArrowDown" ? -1 : rows.length) : currentIndex;
+      const next = rows[Math.max(0, Math.min(rows.length - 1, from + (event.key === "ArrowDown" ? 1 : -1)))];
+      if (next) onSelect(next);
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      onSelect(event.key === "Home" ? rows[0] : rows[rows.length - 1]);
+    } else if (event.key === "Enter" && currentIndex >= 0) {
+      event.preventDefault();
+      onSelect(rows[currentIndex]);
+    } else if (event.key === " " && currentIndex >= 0 && onToggleViewed) {
+      event.preventDefault();
+      onToggleViewed(rows[currentIndex].path);
+    }
+  }
+</script>
+
+<div class="review-outline">
+  <div class="review-outline-search">
+    <div class="field sm">
+      <Icon name="search" size={13} />
+      <input
+        id="task-file-search"
+        type="search"
+        aria-label="搜索任务文件"
+        placeholder="搜索文件"
+        autocomplete="off"
+        spellcheck="false"
+        value={query}
+        oninput={(event) => onQuery((event.currentTarget as HTMLInputElement).value)}
+        onkeydown={(event) => {
+          // ↓：焦点交给目录列表并前进一行，之后用 ↑/↓/空格继续纯键盘阅读。
+          if (event.key === "ArrowDown" && rows.length > 0) {
+            list?.focus();
+            onKey(event);
+            return;
+          }
+          if (event.key === "Escape" && query) {
+            event.preventDefault();
+            event.stopPropagation();
+            onQuery("");
+          }
+        }}
+      />
+    </div>
+  </div>
+  <div
+    class="review-outline-list"
+    role="listbox"
+    aria-label="任务文件"
+    aria-activedescendant={currentIndex >= 0 ? rowId(currentIndex) : undefined}
+    tabindex="0"
+    bind:this={list}
+    onkeydown={onKey}
+  >
+    {#if rows.length === 0}
+      <div class="empty review-outline-empty" role="status">
+        <span class="empty-icon"><Icon name="search" size={20} /></span>
+        <strong>{query.trim() ? `没有匹配“${query.trim()}”的任务文件` : "没有任务文件"}</strong>
+        {#if query.trim() && total > 0}
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => onQuery("")}>清除搜索</button>
+        {/if}
+      </div>
+    {:else}
+      {#each rows as row, index (row.path)}
+        {@const mark = rowMark(row)}
+        {@const parts = splitPath(row.path)}
+        {@const seen = viewed.has(row.path)}
+        {@const note = notes?.get(row.path)}
+        {@const count = commentCounts?.get(row.path) ?? 0}
+        <div
+          id={rowId(index)}
+          class="review-outline-row"
+          class:viewed={seen}
+          role="option"
+          aria-selected={row.path === current}
+          tabindex="-1"
+          title={row.originalPath ? `${row.originalPath} → ${row.path}` : row.path}
+          data-path={row.path}
+          onclick={() => onSelect(row)}
+          onkeydown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              onSelect(row);
+            }
+          }}
+          oncontextmenu={(event) => {
+            if (!onContextMenu) return;
+            event.preventDefault();
+            onContextMenu(row, { x: event.clientX, y: event.clientY });
+          }}
+        >
+          {#if onToggleViewed}
+            <input
+              type="checkbox"
+              class="viewed-box"
+              tabindex="-1"
+              checked={seen}
+              disabled={viewBusy === row.path}
+              aria-label={`已看 ${row.path}`}
+              title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看（空格 / Alt+M）" : "标记已看：确认当前快照后折叠并跳到下一个未看文件（空格 / Alt+M）"}
+              onclick={(event) => event.stopPropagation()}
+              onchange={(event) => {
+                // 勾选状态以审阅记录为准：确认失败时不能停在「已勾」。
+                (event.currentTarget as HTMLInputElement).checked = seen;
+                onToggleViewed?.(row.path);
+              }}
+            />
+          {/if}
+          <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
+          <span class="file-name">
+            <span class="fn">{parts.name}</span>
+            {#if row.originalPath}
+              <span class="fd from">← {row.originalPath}</span>
+            {:else if parts.dir}
+              <span class="fd"><bdi>{parts.dir}</bdi></span>
+            {/if}
+          </span>
+          {#if note}
+            <span class="file-tag revoked" title={note.reason} aria-label={`${note.label}：${note.reason}`}><Icon name="undo" size={11} />{note.label}</span>
+          {/if}
+          {#if row.rebuilt}
+            <span class="file-tag rebuilt" title="起点里有这个路径，工作区里现在是重建后的未跟踪文件；行数只统计重建后的内容，不是纯新增">工作区重建</span>
+          {/if}
+          {#if count > 0}
+            <span class="review-outline-comments" title={`${count} 条意见`} aria-label={`${count} 条意见`}><Icon name="list" size={11} />{count}</span>
+          {/if}
+          <LineCounts stat={row.unstagedLines} hideBinary />
+        </div>
+      {/each}
+    {/if}
+  </div>
+</div>

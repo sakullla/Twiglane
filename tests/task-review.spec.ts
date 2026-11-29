@@ -178,12 +178,7 @@ function reviewProps(overrides: Record<string, unknown> = {}) {
     reviewed: new Set<string>(),
     reviewBusy: null,
     reviewNote: null,
-    hideReviewed: false,
     onToggleReview: vi.fn(),
-    onHideReviewed: vi.fn(),
-    onStageFile: vi.fn(),
-    onOpenUnstaged: vi.fn(),
-    onOpenChanges: vi.fn(),
     onSnapshot: vi.fn(),
     onSelection: vi.fn(),
     onReviewNav: vi.fn(),
@@ -192,25 +187,25 @@ function reviewProps(overrides: Record<string, unknown> = {}) {
 }
 
 describe("任务审阅组件", () => {
-  it("任务文件栏和差异之间的分隔条可以拖动或用方向键调整，宽度记在本机", async () => {
+  it("目录和差异之间的分隔条可以拖动或用方向键调整，宽度记在本机", async () => {
     globalThis.localStorage?.removeItem("twiglane.taskFilesWidth");
     render(TaskReview, { props: reviewProps() });
     const handle = await screen.findByRole("slider", { name: "调整任务文件栏宽度" });
     const split = () => document.querySelector<HTMLElement>(".task-split")!;
-    expect(split().style.getPropertyValue("--task-files")).toBe("360px");
+    expect(split().style.getPropertyValue("--task-files")).toBe("300px");
     await fireEvent.keyDown(handle, { key: "ArrowRight" });
-    expect(split().style.getPropertyValue("--task-files")).toBe("376px");
-    expect(globalThis.localStorage?.getItem("twiglane.taskFilesWidth")).toBe("376");
+    expect(split().style.getPropertyValue("--task-files")).toBe("316px");
+    expect(globalThis.localStorage?.getItem("twiglane.taskFilesWidth")).toBe("316");
     await fireEvent.pointerDown(handle, { clientX: 400, pointerId: 1 });
-    await fireEvent.pointerMove(handle, { clientX: 300, pointerId: 1 });
-    await fireEvent.pointerUp(handle, { clientX: 300, pointerId: 1 });
-    expect(split().style.getPropertyValue("--task-files")).toBe("276px");
-    expect(globalThis.localStorage?.getItem("twiglane.taskFilesWidth")).toBe("276");
+    await fireEvent.pointerMove(handle, { clientX: 340, pointerId: 1 });
+    await fireEvent.pointerUp(handle, { clientX: 340, pointerId: 1 });
+    expect(split().style.getPropertyValue("--task-files")).toBe("256px");
+    expect(globalThis.localStorage?.getItem("twiglane.taskFilesWidth")).toBe("256");
     globalThis.localStorage?.removeItem("twiglane.taskFilesWidth");
   });
-
-  it("连续分页不重复读取或跳过页，反复点击只保留一个分页请求", async () => {
+  it("连续阅读里分页不重复读取或跳过页，反复点击只保留一个分页请求", async () => {
     const pending: Array<() => void> = [];
+    mocks.api.taskReview.mockResolvedValue(taskFixture({ files: [taskFile("src/app.ts", "modified")], filesTotal: 1 }));
     mocks.api.loadTaskDiff.mockImplementation((_worktree: string, _base: string, _head: string, path: string, _generation: number, _id: number, _original: string | null, offset: number) => {
       const page = { ...diffFor(path), offset, totalLines: 18 };
       return offset === 0 ? Promise.resolve(page) : new Promise((resolve) => pending.push(() => resolve(page)));
@@ -228,35 +223,29 @@ describe("任务审阅组件", () => {
     pending[1]();
     await waitFor(() => expect(screen.queryByRole("button", { name: "继续加载" })).toBeNull());
   });
-
-  it("快速点选只保留两项在途读取和最后一次待执行选择", async () => {
+  it("连续阅读同时在途的差异读取有上限，读完一块再读下一块", async () => {
     const finishes: Array<() => void> = [];
+    mocks.api.taskReview.mockResolvedValue(
+      taskFixture({ files: ["a", "b", "c", "d", "e"].map((name) => taskFile(`src/${name}.ts`, "modified")), filesTotal: 5 }),
+    );
     mocks.api.loadTaskDiff.mockImplementation((_worktree: string, _base: string, _head: string, path: string) =>
       new Promise((resolve) => finishes.push(() => resolve(diffFor(path)))),
     );
     render(TaskReview, { props: reviewProps() });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(1));
-    const rows = within(list).getAllByRole("option");
-    await fireEvent.click(rows[1]);
-    await fireEvent.click(rows[2]);
-    await fireEvent.click(rows[0]);
-    expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(2);
-    finishes[0]();
+    await screen.findByRole("listbox", { name: "任务文件" });
     await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(3));
-    expect(mocks.api.loadTaskDiff.mock.calls[2][3]).toBe(mocks.api.loadTaskDiff.mock.calls[0][3]);
-    finishes[1]();
-    finishes[2]();
     await tick();
     expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(3);
+    finishes[0]();
+    await waitFor(() => expect(mocks.api.loadTaskDiff.mock.calls.length).toBeGreaterThan(3));
+    for (const name of ["stageFiles", "commitChanges"]) expect(mocks.created.get(name)?.mock.calls.length ?? 0, name).toBe(0);
   });
-
-  it("隐藏详情保留队列、释放差异并丢弃迟到结果，返回时重读选中文件", async () => {
+  it("隐藏详情保留目录、释放差异并丢弃迟到结果，返回时重读", async () => {
     let finish!: (value: DiffResponse) => void;
     mocks.api.loadTaskDiff.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
     const { rerender } = render(TaskReview, { props: reviewProps() });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
     const path = mocks.api.loadTaskDiff.mock.calls[0][3];
     await rerender(reviewProps({ visible: false }));
     expect(document.querySelector<HTMLElement>(".task-detail")!.style.display).toBe("none");
@@ -264,16 +253,16 @@ describe("任务审阅组件", () => {
     finish(diffFor(path));
     await tick();
     expect(document.querySelectorAll("[data-diff-row]")).toHaveLength(0);
+    const before = mocks.api.loadTaskDiff.mock.calls.length;
     await rerender(reviewProps({ visible: true }));
     expect(await screen.findByRole("listbox", { name: "任务文件" })).toBe(list);
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(2));
-    expect(mocks.api.loadTaskDiff.mock.calls[1][3]).toBe(path);
+    await waitFor(() => expect(mocks.api.loadTaskDiff.mock.calls.length).toBeGreaterThan(before));
+    expect(mocks.api.loadTaskDiff.mock.calls.slice(before).map((call) => call[3])).toContain(path);
     expect(mocks.api.taskReview).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
     await rerender(reviewProps({ visible: false }));
     expect(document.querySelectorAll("[data-diff-row]")).toHaveLength(0);
   });
-
   it("离开视图后迟到的任务列表不再触发差异读取", async () => {
     let finish!: (value: TaskSnapshot) => void;
     mocks.api.taskReview.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
@@ -284,24 +273,37 @@ describe("任务审阅组件", () => {
     await tick();
     expect(mocks.api.loadTaskDiff).not.toHaveBeenCalled();
     await rerender(reviewProps({ active: true }));
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
   });
 
-  it("起点解析后展示任务统计并按范围读取首个文件的只读净差异", async () => {
+  it("起点解析后头部一行给出文件数与行数，范围细节在详情里，按范围读取只读净差异", async () => {
     const onSummary = vi.fn();
     render(TaskReview, { props: reviewProps({ onSummary }) });
     expect(onSummary).toHaveBeenCalledWith(expect.objectContaining({ state: "reading", baseline: "main~2" }));
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, "main~2", 4, expect.any(Number)));
-    const context = await screen.findByRole("group", { name: "任务范围" });
-    expect(context.textContent).toContain(BASE.slice(0, 7));
-    expect(context.textContent).toContain("main");
-    expect(context.textContent).toContain("2 个提交");
-    expect(context.textContent).toContain("3 个文件");
-    expect(context.textContent).toContain("+ 未提交改动");
-    expect(context.textContent).toContain("未跟踪 1 个");
+    const head = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(".review-head");
+      expect(found?.textContent).toContain("3 个文件");
+      return found!;
+    });
+    expect(head.textContent).toContain("+9");
+    expect(head.textContent).toContain("−8");
+    expect(within(head).getByLabelText("已看 0 个，共 3 个任务文件")).toBeTruthy();
+    // OID、提交数、未跟踪数与只读说明收进详情，不在主行上。
+    expect(head.textContent).not.toContain(BASE.slice(0, 7));
+    expect(head.textContent).not.toContain("2 个");
+    await fireEvent.click(within(head).getByRole("button", { name: "详情" }));
+    const details = await screen.findByRole("dialog", { name: "任务范围详情" });
+    expect(details.textContent).toContain(BASE);
+    expect(details.textContent).toContain(HEAD);
+    expect(details.textContent).toContain("main");
+    expect(details.textContent).toContain("2 个");
+    expect(details.textContent).toContain("未提交改动");
+    expect(details.textContent).toContain("未跟踪 1 个");
+    expect(details.textContent).toContain("只读");
     expect(screen.getByRole("heading", { name: "任务净差异" })).toBeTruthy();
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    expect(within(list).queryByRole("button", { name: "暂存" })).toBeNull();
+    expect(within(list).queryByRole("button", { name: /暂存/ })).toBeNull();
     expect(onSummary).toHaveBeenLastCalledWith(
       expect.objectContaining({ state: "ready", files: 3, additions: 9, deletions: 8, commits: 2, dirty: true, baseline: BASE.slice(0, 7) }),
     );
@@ -309,15 +311,13 @@ describe("任务审阅组件", () => {
     await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
     expect(mocks.api.loadTaskDiff.mock.calls[0].slice(0, 4)).toEqual([WORKTREE, BASE, HEAD, "src/app.ts"]);
     await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
-    const toolbar = document.querySelector(".diff-toolbar")!;
-    expect(toolbar.querySelector('[aria-label="暂存"]')).toBeNull();
-    expect(document.body.textContent).toContain("只读");
-    expect(document.querySelector(".diff-side.task")?.textContent).toBe("任务净差异");
+    const toolbar = document.querySelector(".multi-stack .diff-toolbar")!;
+    expect(toolbar.querySelector('[aria-label^="暂存"]')).toBeNull();
+    expect(toolbar.querySelector('[aria-label^="放弃"]')).toBeNull();
     for (const name of ["stageFiles", "unstageFiles", "stageHunks", "stageLines", "commitChanges", "switchBranch"]) {
       expect(mocks.api[name], name).not.toHaveBeenCalled();
     }
   });
-
   it("空任务只在完整读取成功后出现", async () => {
     mocks.api.taskReview.mockResolvedValue(
       taskFixture({ files: [], filesTotal: 0, additions: 0, deletions: 0, empty: true, dirty: false, untrackedFiles: 0, commitCount: 0, commits: [], message: "读取成功：起点之后没有提交，也没有未提交改动。" }),
@@ -356,15 +356,14 @@ describe("任务审阅组件", () => {
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledTimes(1));
     await rerender(reviewProps({ request: { baseline: "feature/task", origin: "cliora" as const, nonce: 2 } }));
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledTimes(2));
-    finishSecond(taskFixture({ baselineRef: "feature/task", commitCount: 5, commits: [], message: "第二个选择" }));
-    await waitFor(() => expect(document.body.textContent).toContain("5 个提交"));
-    finishFirst(taskFixture({ baselineRef: "main~2", commitCount: 1, commits: [] }));
+    finishSecond(taskFixture({ baselineRef: "feature/task", additions: 55, message: "第二个选择" }));
+    const head = () => document.querySelector(".review-head")?.textContent ?? "";
+    await waitFor(() => expect(head()).toContain("+55"));
+    finishFirst(taskFixture({ baselineRef: "main~2", additions: 11 }));
     await tick();
-    expect(document.body.textContent, "迟到的第一份结果不能盖掉新选择").toContain("5 个提交");
-    expect(document.body.textContent).not.toContain("1 个提交");
+    expect(head(), "迟到的第一份结果不能盖掉新选择").toContain("+55");
+    expect(head()).not.toContain("+11");
   });
-
-
   it("隐藏的任务视图不读取，回到任务页才按最新状态读取", async () => {
     const { rerender } = render(TaskReview, { props: reviewProps({ active: false }) });
     await tick();
@@ -385,22 +384,22 @@ describe("任务审阅组件", () => {
     await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
     await rerender({ ...props, active: false });
     expect(document.querySelectorAll("[data-diff-row]")).toHaveLength(0);
+    const before = mocks.api.loadTaskDiff.mock.calls.length;
     await rerender(props);
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.api.loadTaskDiff.mock.calls.length).toBeGreaterThan(before));
     expect(mocks.api.taskReview).toHaveBeenCalledTimes(1);
 
     await rerender({ ...props, active: false });
     await rerender({ ...props, opened: { ...opened, snapshot: { ...opened.snapshot } } });
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledTimes(2));
   });
-
   it("审查被阻止时释放旧任务并忽略在途差异", async () => {
     let finish!: (value: DiffResponse) => void;
     mocks.api.loadTaskDiff.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
     const props = reviewProps();
     const { rerender } = render(TaskReview, { props });
     await screen.findByRole("listbox", { name: "任务文件" });
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
     const path = mocks.api.loadTaskDiff.mock.calls[0][3];
     await rerender({ ...props, block: { kind: "source-expired", title: "来源失效", message: "请重新发起" } });
     finish(diffFor(path));
@@ -410,120 +409,81 @@ describe("任务审阅组件", () => {
     expect(props.onSnapshot).toHaveBeenLastCalledWith(null);
   });
 
-  it("多选文件时按块读取净差异，工具条不给暂存入口也不堆说明", async () => {
+  it("全部任务文件连续排列：工具条与文件头不给暂存、放弃或按块/行暂存入口", async () => {
     render(TaskReview, { props: reviewProps() });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    const rows = within(list).getAllByRole("option");
-    expect(rows.length).toBe(3);
-    await fireEvent.click(rows[1], { ctrlKey: true });
-    await waitFor(() => expect(document.querySelector(".multi-stack")).toBeTruthy());
+    expect(within(list).getAllByRole("option").length).toBe(3);
+    await waitFor(() => expect(document.querySelectorAll(".multi-file").length).toBe(3));
     await waitFor(() => {
       const paths = mocks.api.loadTaskDiff.mock.calls.map((call) => call[3]);
-      expect(new Set(paths).size).toBeGreaterThanOrEqual(2);
+      expect(new Set(paths).size).toBe(3);
     });
-    const toolbar = document.querySelector(".multi-stack .diff-toolbar")!;
+    const stack = document.querySelector<HTMLElement>(".multi-stack")!;
+    const toolbar = stack.querySelector(".diff-toolbar")!;
     expect(toolbar.querySelector('[aria-label^="暂存 "]')).toBeNull();
     expect(toolbar.querySelector('[aria-label^="放弃 "]')).toBeNull();
-    // 工具条不再挂长段只读说明：每个文件上的转入口本身已说明去哪里暂存。
-    expect(toolbar.textContent).not.toContain("任务净差异只读");
-    // 每个文件的块标题都提供「转到真实未提交差异」，聚合补丁本身不能做块/行补丁。
-    expect(
-      within(document.querySelector<HTMLElement>(".multi-stack")!).getAllByRole("button", {
-        name: /在未提交差异里按块\/行暂存/,
-      }).length,
-    ).toBeGreaterThan(0);
+    expect(toolbar.textContent).toContain("3 个任务文件");
+    expect(within(stack).queryByRole("button", { name: /按块\/行暂存|标记.*已审阅|退出多选|回到单文件/ })).toBeNull();
+    // 每个文件头一个「已看」勾选。
+    expect(within(stack).getAllByRole("checkbox", { name: /^已看 / }).length).toBe(3);
   });
-
-  it("任务文件支持右键审阅、真实暂存、历史与复制路径", async () => {
-    const onToggleReview = vi.fn();
-    const onStageFile = vi.fn();
+  it("目录右键只有阅读类动作：文件历史、逐行追溯、复制路径、在文件管理器中显示", async () => {
     const onFileHistory = vi.fn();
     const onCopyPaths = vi.fn();
-    render(TaskReview, {
-      props: reviewProps({ onToggleReview, onStageFile, onFileHistory, onCopyPaths, stageSideFor: () => "unstaged" }),
-    });
+    const onBlameFile = vi.fn();
+    const onReveal = vi.fn();
+    render(TaskReview, { props: reviewProps({ onFileHistory, onCopyPaths, onBlameFile, onReveal, revealLabel: "在访达中显示" }) });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    const row = within(list).getByRole("option", { name: "src/app.ts" });
+    const row = list.querySelector<HTMLElement>('[data-path="src/app.ts"]')!;
     await fireEvent.contextMenu(row, { clientX: 80, clientY: 100 });
     const menu = await screen.findByRole("menu", { name: "src/app.ts 的操作" });
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: "标记为已审阅" }));
-    expect(onToggleReview).toHaveBeenCalledWith("src/app.ts");
-
-    await fireEvent.contextMenu(row);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "暂存到索引" }));
-    expect(onStageFile).toHaveBeenCalledWith("src/app.ts");
-    await fireEvent.contextMenu(row);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "查看文件历史" }));
+    expect(within(menu).queryByRole("menuitem", { name: /已审阅|暂存|编辑/ })).toBeNull();
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "查看文件历史" }));
     expect(onFileHistory).toHaveBeenCalledWith("src/app.ts");
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "逐行追溯（Blame）" }));
+    expect(onBlameFile).toHaveBeenCalledWith("src/app.ts");
     await fireEvent.contextMenu(row);
     await fireEvent.click(screen.getByRole("menuitem", { name: "复制相对路径" }));
     expect(onCopyPaths).toHaveBeenCalledWith(["src/app.ts"]);
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "在访达中显示" }));
+    expect(onReveal).toHaveBeenCalledWith("src/app.ts");
   });
-
-  it("多选右键与差异工具条共享批量审阅和真实索引目标", async () => {
-    const onToggleReview = vi.fn();
-    const onStageFiles = vi.fn();
-    const onUnstageFiles = vi.fn();
-    const onCopyPaths = vi.fn();
-    const stageSideFor = (path: string) => path === "src/app.ts" ? "unstaged" as const : path === "src/b-gone.md" ? "staged" as const : "none" as const;
-    render(TaskReview, { props: reviewProps({ onToggleReview, onStageFiles, onUnstageFiles, onCopyPaths, stageSideFor }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await fireEvent.click(within(list).getByRole("option", { name: "src/b-gone.md" }), { ctrlKey: true });
-    const selected = within(list).getByRole("option", { name: "src/app.ts" });
-    await fireEvent.contextMenu(selected);
-    const menu = await screen.findByRole("menu", { name: "已选 2 个文件的操作" });
-    expect(within(menu).getByRole("menuitem", { name: "标记 2 个文件为已审阅" })).toBeTruthy();
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: "暂存 1 个文件到索引" }));
-    expect(onStageFiles).toHaveBeenCalledWith(["src/app.ts"]);
-
-    await fireEvent.contextMenu(selected);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "取消暂存 1 个文件" }));
-    expect(onUnstageFiles).toHaveBeenCalledWith(["src/b-gone.md"]);
-    await fireEvent.contextMenu(selected);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制所选相对路径" }));
-    expect(onCopyPaths).toHaveBeenCalledWith(["src/app.ts", "src/b-gone.md"]);
-
-    const toolbar = document.querySelector<HTMLElement>(".multi-stack .diff-toolbar")!;
-    await fireEvent.click(within(toolbar).getByRole("button", { name: "标记 2 个文件为已审阅" }));
-    expect(onToggleReview).toHaveBeenCalledTimes(2);
-    await fireEvent.keyDown(list, { key: "Escape" });
-    await waitFor(() => expect(document.querySelector(".multi-stack")).toBeNull());
-  });
-
-  it("单文件读取失败就地说明并可按同一读取路径重试", async () => {
-    mocks.api.loadTaskDiff.mockRejectedValueOnce({ code: "diff_failed", message: "无法读取这次任务的差异，未修改仓库。" });
-    render(TaskReview, { props: reviewProps() });
-    await screen.findByText("差异没有读取完成");
-    expect(document.body.textContent).toContain("无法读取这次任务的差异，未修改仓库。");
-    // 其他文件仍在队列里：一个文件失败不会清空任务。
-    expect(screen.getByRole("listbox", { name: "任务文件" })).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
-    await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
-  });
-
-  it("二进制差异给出大小并可转成文本读取", async () => {
-    mocks.api.loadTaskDiff.mockResolvedValueOnce({
-      ...diffFor("src/app.ts"),
-      binary: true,
-      oldSize: 11,
-      newSize: 6,
-      additions: 0,
-      deletions: 0,
-      summary: "二进制文件。",
-      hunks: [],
-      lines: [],
-      totalLines: 0,
+  it("单个文件读取失败只在它的块里说明，并可按同一读取路径重试", async () => {
+    mocks.api.loadTaskDiff.mockImplementation(async (_worktree: string, _base: string, _head: string, relative: string) => {
+      if (relative === "src/app.ts" && !failedOnce) {
+        failedOnce = true;
+        throw { code: "diff_failed", message: "无法读取这次任务的差异，未修改仓库。" };
+      }
+      return diffFor(relative);
     });
+    let failedOnce = false;
+    render(TaskReview, { props: reviewProps() });
+    const block = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('.multi-file[data-path="src/app.ts"]');
+      expect(found?.textContent).toContain("差异没有读取完成");
+      return found!;
+    });
+    expect(block.textContent).toContain("无法读取这次任务的差异，未修改仓库。");
+    // 其他文件仍在目录与差异里：一个文件失败不会清空任务。
+    expect(screen.getByRole("listbox", { name: "任务文件" })).toBeTruthy();
+    await fireEvent.click(within(block).getByRole("button", { name: "重新读取" }));
+    await waitFor(() => expect(block.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
+    expect(mocks.api.loadTaskDiff.mock.calls.filter((call) => call[3] === "src/app.ts")).toHaveLength(2);
+  });
+  it("二进制差异在它的块里给出改动前后的大小", async () => {
+    mocks.api.loadTaskDiff.mockImplementation(async (_worktree: string, _base: string, _head: string, relative: string) =>
+      relative === "src/app.ts"
+        ? { ...diffFor(relative), binary: true, oldSize: 11, newSize: 6, additions: 0, deletions: 0, summary: "二进制文件。", hunks: [], lines: [], totalLines: 0 }
+        : diffFor(relative),
+    );
     render(TaskReview, { props: reviewProps() });
     await screen.findByText("二进制文件有变动");
-    expect(document.body.textContent).toContain("11 B");
-    expect(document.body.textContent).toContain("6 B");
-    mocks.api.loadTaskDiff.mockClear();
-    await fireEvent.click(screen.getByRole("button", { name: "按文本查看" }));
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
-    expect(mocks.api.loadTaskDiff.mock.calls.at(-1)?.[10]).toBe(true);
+    const block = document.querySelector<HTMLElement>('.multi-file[data-path="src/app.ts"]')!;
+    expect(block.textContent).toContain("11 B");
+    expect(block.textContent).toContain("6 B");
   });
-
   it("截断的差异沿用同一条说明，不冒充完整结果", async () => {
     mocks.api.loadTaskDiff.mockResolvedValueOnce({
       ...diffFor("src/app.ts"),
@@ -541,18 +501,15 @@ describe("任务审阅组件", () => {
  * 组件级用例只验自己的状态与回调；真实 Git 语义仍由 Rust 夹具覆盖。
  * ------------------------------------------------------------------ */
 describe("任务审阅的队列与写入边界（T3）", () => {
-  it("没有「换起点」入口：起点只来自 cliora 链接", async () => {
+  it("没有「换起点」、按块/行暂存、范围内提交、回到提交区或编辑入口：起点只来自 cliora 链接，审查只读", async () => {
     render(TaskReview, { props: reviewProps() });
     await screen.findByRole("listbox", { name: "任务文件" });
-    expect(screen.queryByRole("button", { name: "换起点" })).toBeNull();
-    // 低频的离开动作收进头部「更多」菜单。
-    await fireEvent.click(screen.getByRole("button", { name: "更多审查操作" }));
-    const menu = await screen.findByRole("menu", { name: "更多审查操作" });
-    expect(within(menu).getByRole("menuitem", { name: /回到提交区/ })).toBeTruthy();
+    await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
+    for (const name of [/换起点/, /更多审查操作/, /按块\/行暂存/, /范围内提交/, /个提交/, /回到提交区/, /编辑/]) {
+      expect(screen.queryByRole("button", { name }), String(name)).toBeNull();
+    }
   });
-
-
-  it("工作区重建在文件行与单文件差异里说明同一语义", async () => {
+  it("工作区重建在目录行上说明：行数只统计重建后的内容", async () => {
     mocks.api.taskReview.mockResolvedValue(
       taskFixture({
         files: [taskFile("src/fresh.ts", "added", { untracked: true, rebuilt: true, additions: 5, deletions: 0 })],
@@ -562,51 +519,31 @@ describe("任务审阅的队列与写入边界（T3）", () => {
     );
     render(TaskReview, { props: reviewProps() });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    expect(within(list).getByText("工作区重建")).toBeTruthy();
-    await waitFor(() => expect(document.body.textContent).toContain("当前是工作区重建"));
-    expect(document.body.textContent).toContain("行数只统计重建后的文件");
+    const tag = within(list).getByText("工作区重建");
+    expect(tag.getAttribute("title")).toContain("行数只统计重建后的内容");
   });
-
-  it("任务文件可整文件暂存，按块/行入口转到真实未提交差异", async () => {
-    const onStageFile = vi.fn();
-    const onOpenUnstaged = vi.fn();
-    render(TaskReview, { props: reviewProps({ onStageFile, onOpenUnstaged }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await fireEvent.click(within(list).getByRole("button", { name: "暂存 src/app.ts 到索引" }));
-    expect(onStageFile).toHaveBeenCalledWith("src/app.ts");
-
-    await fireEvent.click(screen.getByRole("button", { name: "更多审查操作" }));
-    const menu = await screen.findByRole("menu", { name: "更多审查操作" });
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: /在未提交差异里按块\/行暂存/ }));
-    expect(onOpenUnstaged).toHaveBeenCalledWith("src/app.ts");
-    // 任务页自己不做任何部分补丁：组件内没有按块/按行写入接口。
-    for (const name of ["stageFiles", "stageHunks", "stageLines", "commitChanges"]) {
-      expect(mocks.created.get(name)?.mock.calls.length ?? 0, name).toBe(0);
-    }
-  });
-
-  it("已审阅来自传入集合，标记与撤销共用同一个回调", async () => {
+  it("已看来自传入集合，撤销走 onToggleReview；没有 onMarkReviewed 时勾选也走它", async () => {
     const onToggleReview = vi.fn();
     const reviewed = new Set(["src/app.ts"]);
     render(TaskReview, { props: reviewProps({ reviewed, onToggleReview }) });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    expect(screen.getByLabelText("已审阅 1 个，共 3 个任务文件")).toBeTruthy();
-    await fireEvent.click(within(list).getAllByRole("button", { name: "撤销 src/app.ts 的已审阅标记" })[0]);
+    expect(screen.getByLabelText("已看 1 个，共 3 个任务文件")).toBeTruthy();
+    await fireEvent.click(within(list).getByRole("checkbox", { name: "已看 src/app.ts" }));
     expect(onToggleReview).toHaveBeenCalledWith("src/app.ts");
+    await fireEvent.click(within(list).getByRole("checkbox", { name: "已看 src/fresh.ts" }));
+    expect(onToggleReview).toHaveBeenCalledWith("src/fresh.ts");
   });
-
-  it("队列状态与选择交给外壳：下一个未审阅只在未审阅文件里走", async () => {
+  it("未看导航与当前文件交给外壳：下一个未看只在未看文件里走", async () => {
     const onReviewNav = vi.fn();
     const onSelection = vi.fn();
     render(TaskReview, { props: reviewProps({ reviewed: new Set(["src/app.ts"]), onReviewNav, onSelection }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    await screen.findByRole("listbox", { name: "任务文件" });
     await waitFor(() => expect(onReviewNav).toHaveBeenCalled());
     const nav = onReviewNav.mock.calls.at(-1)?.[0];
     expect(nav).toMatchObject({ total: 3, remaining: 2 });
     await waitFor(() => expect(onSelection).toHaveBeenCalledWith("src/app.ts"));
-
-    // 队列按钮在工具条里（列表之外），与命令面板读同一份状态。
-    await fireEvent.click(screen.getByRole("button", { name: "下一个未审阅文件" }));
+    // 命令面板 / Alt+Shift+→ 读同一份状态。
+    onReviewNav.mock.calls.at(-1)?.[0].onNext();
     await waitFor(() => expect(onSelection).toHaveBeenLastCalledWith("src/b-gone.md"));
   });
 });
@@ -615,94 +552,7 @@ describe("任务审阅的队列与写入边界（T3）", () => {
  * 空格在这里只写真实索引；隐藏已审阅不改任务统计。
  * ------------------------------------------------------------------ */
 describe("任务列表的键盘写入与隐藏（T3）", () => {
-  it("空格整文件暂存到真实索引，隐藏已审阅不改任务统计", async () => {
-    const onStageFile = vi.fn();
-    const onHideReviewed = vi.fn();
-    render(TaskReview, {
-      props: reviewProps({ onStageFile, onHideReviewed, reviewed: new Set(["src/b-gone.md"]), hideReviewed: true }),
-    });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    // 隐藏只影响显示：任务文件总数与已审阅数不变。
-    expect(screen.getByLabelText("已审阅 1 个，共 3 个任务文件")).toBeTruthy();
-    expect(document.querySelector(".file-group .count")?.textContent).toBe("3");
-
-    list.focus();
-    await fireEvent.keyDown(list, { key: " " });
-    expect(onStageFile).toHaveBeenCalledWith("src/app.ts");
-    expect(onStageFile).toHaveBeenCalledTimes(1);
-
-    await fireEvent.click(screen.getByRole("button", { name: "隐藏已审阅" }));
-    expect(onHideReviewed).toHaveBeenCalledWith(false);
-  });
-
-  it("整文件动作按真实侧别宣布方向：已暂存只说取消暂存，写入中就地禁用", async () => {
-    const onStageFile = vi.fn();
-    const onUnstageFile = vi.fn();
-    // 任务行本身只有净结果，方向必须来自真实 Git 状态：这里三条路径各代表一侧。
-    const stageSideFor = (path: string) =>
-      path === "src/b-gone.md" ? "staged" : path === "src/app.ts" ? "unstaged" : "none";
-    const { rerender } = render(TaskReview, { props: reviewProps({ onStageFile, onUnstageFile, stageSideFor }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-
-    // 真实状态只有已暂存一侧：按钮不能再宣称「暂存」。
-    expect(within(list).queryByRole("button", { name: "暂存 src/b-gone.md 到索引" })).toBeNull();
-    await fireEvent.click(within(list).getByRole("button", { name: "取消暂存 src/b-gone.md" }));
-    expect(onUnstageFile).toHaveBeenCalledWith("src/b-gone.md");
-    expect(onStageFile).not.toHaveBeenCalled();
-
-    // 真实状态两侧都没有改动（任务净差异来自提交）：按钮禁用并说明原因。
-    const none = within(list).getByRole("button", { name: "src/fresh.ts 没有可暂存的真实改动" });
-    expect(none.hasAttribute("disabled")).toBe(true);
-
-    // 空格与按钮同一方向：选中已暂存行按空格也是取消暂存。
-    const row = [...list.querySelectorAll<HTMLElement>(".file-row")].find(
-      (item) => item.getAttribute("title") === "src/b-gone.md",
-    )!;
-    await fireEvent.click(row);
-    list.focus();
-    await fireEvent.keyDown(list, { key: " " });
-    expect(onUnstageFile).toHaveBeenCalledTimes(2);
-    expect(onStageFile).not.toHaveBeenCalled();
-
-    // 写入中：整文件按钮禁用，空格也不再写入。
-    await rerender(reviewProps({ onStageFile, onUnstageFile, stageSideFor, writeLocked: true }));
-    const busy = await waitFor(() => {
-      const node = within(list).getByRole("button", { name: "取消暂存 src/b-gone.md" });
-      expect(node.hasAttribute("disabled")).toBe(true);
-      return node;
-    });
-    expect(busy.getAttribute("title")).toContain("正在读取或写入");
-    await fireEvent.keyDown(list, { key: " " });
-    expect(onUnstageFile).toHaveBeenCalledTimes(2);
-  });
-
-  it("任务行真实侧别为 none 时，空格与双击都就地说明，不静默无反应", async () => {
-    const onStageFile = vi.fn();
-    const onUnstageFile = vi.fn();
-    // 任务净差异全部来自提交：真实索引与工作区里没有可写的一侧。
-    const stageSideFor = () => "none" as const;
-    render(TaskReview, { props: reviewProps({ onStageFile, onUnstageFile, stageSideFor }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    const row = [...list.querySelectorAll<HTMLElement>(".file-row")][0]!;
-    await fireEvent.click(row);
-    list.focus();
-
-    await fireEvent.keyDown(list, { key: " " });
-    const note = await screen.findByText(/没有未提交或已暂存的改动，空格不能把它写进索引/);
-    expect(note.getAttribute("role")).toBe("status");
-    expect(onStageFile).not.toHaveBeenCalled();
-    expect(onUnstageFile).not.toHaveBeenCalled();
-
-    await fireEvent.dblClick(row);
-    expect(screen.getByText(/没有未提交或已暂存的改动，空格不能把它写进索引/)).toBeTruthy();
-    expect(onStageFile).not.toHaveBeenCalled();
-
-    // 换成另一行后提示收起，不留在屏幕上冒充当前文件的状态。
-    await fireEvent.click([...list.querySelectorAll<HTMLElement>(".file-row")][1]!);
-    await waitFor(() => expect(screen.queryByText(/没有未提交或已暂存的改动/)).toBeNull());
-  });
-
-  it("搜索时未审阅队列只走可见文件，不跳到被过滤掉的行", async () => {
+  it("搜索时未看导航只走可见文件，不跳到被过滤掉的行", async () => {
     const onSelection = vi.fn();
     const onReviewNav = vi.fn();
     render(TaskReview, { props: reviewProps({ onSelection, onReviewNav }) });
@@ -710,58 +560,29 @@ describe("任务列表的键盘写入与隐藏（T3）", () => {
     await waitFor(() => expect(onSelection).toHaveBeenCalledWith("src/app.ts"));
 
     await fireEvent.input(screen.getByLabelText("搜索任务文件"), { target: { value: "gone" } });
-    await waitFor(() => expect(list.querySelectorAll(".file-row")).toHaveLength(1));
-    // 队列与列表读同一份过滤后的有序行：总数只剩可见的那一个。
+    await waitFor(() => expect(list.querySelectorAll(".review-outline-row")).toHaveLength(1));
+    // 未看导航与目录读同一份过滤后的有序行：总数只剩可见的那一个。
     await waitFor(() => expect(onReviewNav.mock.calls.at(-1)?.[0]).toMatchObject({ total: 1, remaining: 1 }));
-    // 未审阅跳转收在审阅辅助条里：先展开工具，再点「下一个」。
-    await fireEvent.click(screen.getByRole("button", { name: "审阅工具" }));
-    await fireEvent.click(screen.getByRole("button", { name: "下一个未审阅文件" }));
+    onReviewNav.mock.calls.at(-1)?.[0].onNext();
     await waitFor(() => expect(onSelection).toHaveBeenLastCalledWith("src/b-gone.md"));
   });
 });
 
 /* ------------------------------------------------------------------ *
- * 轻量编辑入口（T2）：任务净差异本身只读，只有「当前工作区一侧」能转去文件视图编辑。
- * 删除文件、未解决冲突与多选聚合都没有编辑入口；组件自己从不写入文件。
+ * 审查只读：编辑入口已删除，编辑在文件视图里做（改动视图的编辑入口不受影响）。
  * ------------------------------------------------------------------ */
-describe("任务净差异的轻量编辑入口（T2）", () => {
-  it("当前工作区里的任务文件可以转去编辑，净差异本身没有保存入口", async () => {
-    const onEditFile = vi.fn();
-    render(TaskReview, { props: reviewProps({ onEditFile }) });
+describe("审查里没有编辑入口", () => {
+  it("审查里没有编辑入口，净差异本身也没有保存入口：编辑在文件视图里做", async () => {
+    render(TaskReview, { props: reviewProps({ onEditFile: vi.fn() }) });
     await screen.findByRole("listbox", { name: "任务文件" });
-    const edit = await screen.findByRole("button", { name: "编辑工作区文件" });
-    await fireEvent.click(edit);
-    // 带上视口里第一条新侧行号，进入编辑时定位到附近。
-    expect(onEditFile).toHaveBeenCalledWith("src/app.ts", 1);
-    // 净差异仍标为只读，组件里没有任何保存或写文件的入口。
-    expect(screen.getByTitle(/任务净差异只读/)).toBeTruthy();
+    await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
+    expect(screen.queryByRole("button", { name: /编辑工作区文件|^编辑$/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^保存/ })).toBeNull();
+    await fireEvent.contextMenu(screen.getByRole("listbox", { name: "任务文件" }).querySelector<HTMLElement>('[data-path="src/app.ts"]')!);
+    expect(screen.queryByRole("menuitem", { name: /编辑/ })).toBeNull();
     for (const name of ["repositoryEditSave", "repositoryEditSnapshot", "stageFiles", "commitChanges"]) {
       expect(mocks.created.get(name)?.mock.calls.length ?? 0, name).toBe(0);
     }
-  });
-
-  it("删除的任务文件没有编辑入口；没有接线时也不显示", async () => {
-    const onEditFile = vi.fn();
-    const { unmount } = render(TaskReview, { props: reviewProps({ onEditFile }) });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await screen.findByRole("button", { name: "编辑工作区文件" });
-    const gone = [...list.querySelectorAll<HTMLElement>(".file-row")].find((row) => row.textContent?.includes("gone.md"));
-    expect(gone, "删除文件的行").toBeTruthy();
-    await fireEvent.click(gone!);
-    await waitFor(() =>
-      expect(mocks.api.loadTaskDiff).toHaveBeenLastCalledWith(
-        WORKTREE, BASE, HEAD, "src/b-gone.md", 4, expect.any(Number), null, 0, 0, undefined, false,
-      ),
-    );
-    await waitFor(() => expect(screen.queryByRole("button", { name: "编辑工作区文件" })).toBeNull());
-    expect(onEditFile).not.toHaveBeenCalled();
-    unmount();
-
-    render(TaskReview, { props: reviewProps() });
-    await screen.findByRole("listbox", { name: "任务文件" });
-    await waitFor(() => expect(mocks.api.loadTaskDiff).toHaveBeenCalled());
-    expect(screen.queryByRole("button", { name: "编辑工作区文件" })).toBeNull();
   });
 });
 
@@ -925,13 +746,13 @@ describe("任务审阅的行意见（feedback-v1 准备侧）", () => {
     });
     await screen.findByRole("listbox", { name: "任务文件" });
     const notice = await screen.findByText(/不会自动对应到新行号/);
-    expect(notice.getAttribute("role")).toBe("status");
+    expect(notice.closest("[role=status]")).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
     expect(within(await screen.findByLabelText("意见列表")).getByText("还没有意见。点块标题上的「评论此块」一次说一整块，或用行尾气泡说某一行。")).toBeTruthy();
   });
 });
 
-describe("审查队列的排序与内容搜索", () => {
+describe("审查目录的排序", () => {
   it("任务文件按目录再按文件名排序：平铺顺序与目录分组顺序一致", async () => {
     mocks.api.taskReview.mockResolvedValue(
       taskFixture({
@@ -947,7 +768,7 @@ describe("审查队列的排序与内容搜索", () => {
     render(TaskReview, { props: reviewProps() });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
     await waitFor(() => expect(within(list).getAllByRole("option").length).toBe(4));
-    expect(within(list).getAllByRole("option").map((row) => row.getAttribute("aria-label"))).toEqual([
+    expect(within(list).getAllByRole("option").map((row) => row.dataset.path)).toEqual([
       "README.md",
       "src/b.ts",
       "src/z.ts",
@@ -955,33 +776,12 @@ describe("审查队列的排序与内容搜索", () => {
     ]);
   });
 
-  it("切到内容搜索后按文件内容筛出命中文件、标出命中数，并只读取不写入", async () => {
-    mocks.api.repositoryContentSearch.mockImplementation((_repo: string, query: string, scope: { path: string }) =>
-      Promise.resolve({
-        generation: 4,
-        query,
-        scope: "file",
-        scopePath: scope.path,
-        matches: scope.path === "src/fresh.ts" ? [{ path: scope.path, line: 1, column: 1, text: query }, { path: scope.path, line: 3, column: 1, text: query }] : [],
-        filesScanned: 1,
-        skipped: [],
-        skippedFiles: 0,
-        truncated: false,
-        textTruncated: false,
-      }),
-    );
+  it("目录只有文件名搜索：没有内容搜索模式，也不调用内容搜索", async () => {
     render(TaskReview, { props: reviewProps() });
     const list = await screen.findByRole("listbox", { name: "任务文件" });
-    await fireEvent.click(screen.getByRole("button", { name: "按文件内容搜索" }));
-    const input = screen.getByRole("textbox", { name: "搜索任务文件内容" });
-    await fireEvent.input(input, { target: { value: "needle" } });
-    await waitFor(() => expect(within(list).getAllByRole("option").map((row) => row.getAttribute("aria-label"))).toEqual(["src/fresh.ts"]), { timeout: 2000 });
-    expect(within(list).getByText("2 处")).toBeTruthy();
-    // 已删除的文件没有当前内容：不参与搜索。
-    const searched = mocks.api.repositoryContentSearch.mock.calls.map((call) => (call[2] as { path: string }).path);
-    expect(searched.sort()).toEqual(["src/app.ts", "src/fresh.ts"]);
-    for (const name of ["stageFiles", "stageHunks", "stageLines", "commitChanges"]) {
-      expect(mocks.created.get(name)?.mock.calls.length ?? 0, name).toBe(0);
-    }
+    expect(screen.queryByRole("button", { name: "按文件内容搜索" })).toBeNull();
+    await fireEvent.input(screen.getByLabelText("搜索任务文件"), { target: { value: "fresh" } });
+    await waitFor(() => expect([...list.querySelectorAll<HTMLElement>(".review-outline-row")].map((row) => row.dataset.path)).toEqual(["src/fresh.ts"]));
+    expect(mocks.created.get("repositoryContentSearch")?.mock.calls.length ?? 0).toBe(0);
   });
 });

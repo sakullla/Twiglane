@@ -10,7 +10,7 @@ import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { resetReviewComments } from "../src/lib/review-comments.svelte";
-import { resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
+import { resetReviewWorkbench, workbenchState } from "../src/lib/review-workbench.svelte";
 
 const mocks = vi.hoisted(() => {
   const created = new Map<string, ReturnType<typeof vi.fn>>();
@@ -247,22 +247,35 @@ function completionAction(id: "feedback" | "return"): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>(`.workbench-view[data-active="true"] .review-completion [data-completion-action="${id}"]`);
 }
 
-/** 任务文件队列里选中的路径。 */
+/** 任务目录里的当前文件。 */
 function selectedTaskPath(): string | null {
   const list = workbench()?.querySelector<HTMLElement>('[role="listbox"][aria-label="任务文件"]');
-  return list?.querySelector<HTMLElement>('[aria-selected="true"]')?.getAttribute("title") ?? null;
+  return list?.querySelector<HTMLElement>('[aria-selected="true"]')?.dataset.path ?? null;
 }
 
 function taskRow(path: string): HTMLElement {
-  const row = [...(workbench()?.querySelectorAll<HTMLElement>(".file-row") ?? [])].find((item) => item.getAttribute("title") === path);
-  if (!row) throw new Error(`任务队列里没有 ${path}`);
+  const row = workbench()?.querySelector<HTMLElement>(`.review-outline-row[data-path="${path}"]`);
+  if (!row) throw new Error(`任务目录里没有 ${path}`);
   return row;
 }
 
+/** 多来源时的来源切换菜单。 */
 async function openSourceMenu(): Promise<HTMLElement> {
   if (activeViewId() !== "review") await switchView("review");
   await fireEvent.click(await screen.findByRole("button", { name: "选择 Cliora 审查来源" }));
   return screen.findByRole("dialog", { name: "审查来源" });
+}
+
+/** 审查头部的详情浮层：单来源的 ID 与「关闭此审查来源」在这里。 */
+async function openHeadDetails(): Promise<HTMLElement> {
+  if (activeViewId() !== "review") await switchView("review");
+  const trigger = await waitFor(() => {
+    const found = workbench()?.querySelector<HTMLButtonElement>(".review-details-btn");
+    if (!found) throw new Error("头部还没有详情按钮");
+    return found;
+  });
+  await fireEvent.click(trigger);
+  return screen.findByRole("dialog", { name: "任务范围详情" });
 }
 
 beforeEach(() => {
@@ -332,14 +345,14 @@ describe("审查工作台入口（R1）", () => {
     expect(mocks.api.taskReview).not.toHaveBeenCalled();
   });
 
-  it("切到其他视图再回来：来源、选中文件与阅读模式都保留", async () => {
+  it("切到其他视图再回来：来源、当前文件与统一/并排都保留", async () => {
     await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
     await fireEvent.click(taskRow("src/b.ts"));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/b.ts"));
-    const continuous = within(workbench()!).getByRole("button", { name: "连续" });
-    await fireEvent.click(continuous);
-    await waitFor(() => expect(continuous.getAttribute("aria-pressed")).toBe("true"));
+    const split = within(workbench()!).getByRole("button", { name: "并排" });
+    await fireEvent.click(split);
+    await waitFor(() => expect(split.getAttribute("aria-pressed")).toBe("true"));
 
     await switchView("history");
     await switchView("files");
@@ -348,7 +361,27 @@ describe("审查工作台入口（R1）", () => {
 
     expect(clioraReview.source?.reviewId).toBe(REVIEW_A);
     await waitFor(() => expect(selectedTaskPath()).toBe("src/b.ts"));
-    expect(within(workbench()!).getByRole("button", { name: "连续" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(workbench()!).getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("审查只有侧栏标签一个入口：标题栏没有审查徽章，提交结果在头部详情里", async () => {
+    await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
+    await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
+    expect(screen.queryByRole("button", { name: "打开审查工作台" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "cliora 审查来源" })).toBeNull();
+    expect(document.querySelector(".cliora-badge, .cliora-result")).toBeNull();
+    await switchView("changes");
+    expect(screen.queryByRole("button", { name: "打开审查" })).toBeNull();
+    // 单来源：头部只有一行身份文字，没有来源下拉；ID 与 Git 结果在详情里。
+    await switchView("review");
+    expect(within(workbench()!).queryByRole("button", { name: "选择 Cliora 审查来源" })).toBeNull();
+    expect(workbench()!.querySelector(".review-source-card")?.textContent).toContain("demo");
+    const details = await openHeadDetails();
+    expect(details.textContent).toContain(REVIEW_A);
+    expect(details.textContent).toContain(SESSION_A);
+    expect(details.textContent).toContain(BASELINE);
+    expect(details.textContent).toContain("本次没有提交或合入");
+    expect(details.textContent).toContain("只读");
   });
 
   it("在两个来源之间切换时各自恢复选中文件", async () => {
@@ -363,6 +396,7 @@ describe("审查工作台入口（R1）", () => {
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalledWith(WORKTREE, BASELINE_B, expect.any(Number), expect.any(Number)));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
 
+    // 两个来源：头部给出紧凑的切换菜单。
     const menu = await openSourceMenu();
     await fireEvent.click(menu.querySelector<HTMLButtonElement>(`[data-review-source-id="${REVIEW_A}"] .review-source-switch`)!);
     await waitFor(() => expect(clioraReview.source?.reviewId).toBe(REVIEW_A));
@@ -441,8 +475,8 @@ describe("整页状态：原因与可执行动作（R1）", () => {
     mocks.api.clioraReviewForget.mockRejectedValue({ code: "io_failed", message: "写入来源记录失败。" });
     await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
-    const menu = await openSourceMenu();
-    await fireEvent.click(within(menu).getByRole("button", { name: "关闭此审查来源" }));
+    const details = await openHeadDetails();
+    await fireEvent.click(within(details).getByRole("button", { name: "关闭此审查来源" }));
     await waitFor(() => expect(mocks.api.clioraReviewForget).toHaveBeenCalledWith(REVIEW_A, SESSION_A));
     expect((await screen.findAllByText(/写入来源记录失败/)).length).toBeGreaterThan(0);
     expect(clioraReview.sources.map((item) => item.reviewId)).toEqual([REVIEW_A]);
@@ -461,8 +495,8 @@ describe("整页状态：原因与可执行动作（R1）", () => {
   it("关闭唯一来源后：审查视图说明没有来源并给出回到改动，仓库保持打开", async () => {
     await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
-    const menu = await openSourceMenu();
-    await fireEvent.click(within(menu).getByRole("button", { name: "关闭此审查来源" }));
+    const details = await openHeadDetails();
+    await fireEvent.click(within(details).getByRole("button", { name: "关闭此审查来源" }));
     await waitFor(() => expect(mocks.api.clioraReviewForget).toHaveBeenCalledWith(REVIEW_A, SESSION_A));
     await waitFor(() => expect(clioraReview.sources).toHaveLength(0));
     // 没有其他来源可冒充当前任务；如果审查视图仍在，它只说明「没有来源」。
@@ -499,12 +533,12 @@ function workbenchProps(overrides: Record<string, unknown> = {}) {
 }
 
 function queueSelected(): string | null {
-  return document.querySelector<HTMLElement>('[role="listbox"][aria-label="任务文件"] [aria-selected="true"]')?.getAttribute("title") ?? null;
+  return document.querySelector<HTMLElement>('[role="listbox"][aria-label="任务文件"] [aria-selected="true"]')?.dataset.path ?? null;
 }
 
 function queueRow(path: string): HTMLElement {
-  const row = [...document.querySelectorAll<HTMLElement>(".review-workbench .file-row")].find((item) => item.getAttribute("title") === path);
-  if (!row) throw new Error(`队列里没有 ${path}`);
+  const row = document.querySelector<HTMLElement>(`.review-workbench .review-outline-row[data-path="${path}"]`);
+  if (!row) throw new Error(`目录里没有 ${path}`);
   return row;
 }
 
@@ -545,70 +579,56 @@ function stubWorkbenchWidth(initial: number) {
 }
 
 describe("阅读位置与响应式重排（R3）", () => {
-  it("单文件/连续切换、意见抽屉开合、栏宽调整后当前文件仍选中，单文件滚动位置恢复", async () => {
-    // 测试环境没有布局：给差异滚动区一个可滚动的高度，滚动记忆才会保存与恢复。
-    const heights = ["scrollHeight", "clientHeight"].map((name) => [name, Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)] as const);
-    Object.defineProperty(HTMLElement.prototype, "scrollHeight", { configurable: true, get(this: HTMLElement) { return this.classList?.contains("diff-scroll") ? 2000 : 0; } });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get(this: HTMLElement) { return this.classList?.contains("diff-scroll") ? 400 : 0; } });
-    try {
+  it("意见抽屉是右侧覆盖层：开合与栏宽调整都不卸载差异、不改当前文件", async () => {
     render(ReviewWorkbench, { props: workbenchProps() });
     await waitFor(() => expect(queueSelected()).toBe("src/a.ts"));
     await fireEvent.click(queueRow("src/b.ts"));
     await waitFor(() => expect(queueSelected()).toBe("src/b.ts"));
-    const scroller = await waitFor(() => {
-      const found = document.querySelector<HTMLElement>(".review-workbench .diff-scroll");
-      if (!found) throw new Error("差异还没渲染");
-      return found;
-    });
-    // 等这次选择的位置恢复（同一会话里可能记过这个文件的位置）落定，再模拟用户滚动。
-    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-    scroller.scrollTop = 120;
-    scroller.dispatchEvent(new Event("scroll"));
-
-    // 连续：当前文件就是堆叠里的焦点块。
-    await fireEvent.click(screen.getByRole("button", { name: "连续" }));
-    await waitFor(() => expect(document.querySelector(".multi-file.focused")?.getAttribute("data-path")).toBe("src/b.ts"));
-    expect(queueSelected()).toBe("src/b.ts");
-
-    // 回到单文件：同一文件、同一滚动位置。
-    await fireEvent.click(screen.getByRole("button", { name: "单文件" }));
-    await waitFor(() => expect(document.querySelector<HTMLElement>(".review-workbench .diff-scroll")?.scrollTop).toBe(120));
-    expect(queueSelected()).toBe("src/b.ts");
-
-    // 意见抽屉开合不卸载差异。
-    const diffNode = document.querySelector(".review-workbench .diff-scroll");
+    const stack = document.querySelector(".review-workbench .multi-stack");
+    expect(stack).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
     expect(document.querySelector(".review-body")?.getAttribute("data-drawer")).toBe("open");
-    await fireEvent.click(screen.getByRole("button", { name: "收起意见列表" }));
+    // 覆盖层自带关闭按钮。
+    await fireEvent.click(screen.getByRole("button", { name: "关闭意见列表" }));
     expect(document.querySelector(".review-body")?.getAttribute("data-drawer")).toBeNull();
-    expect(document.querySelector(".review-workbench .diff-scroll")).toBe(diffNode);
-
-    // 栏宽调整同样不动选择与差异。
+    expect(document.querySelector(".review-workbench .multi-stack")).toBe(stack);
     await fireEvent.keyDown(screen.getByRole("slider", { name: "调整任务文件栏宽度" }), { key: "ArrowRight" });
     expect(queueSelected()).toBe("src/b.ts");
-    expect(document.querySelector(".review-workbench .diff-scroll")).toBe(diffNode);
+    expect(document.querySelector(".review-workbench .multi-stack")).toBe(stack);
     globalThis.localStorage?.removeItem("twiglane.taskFilesWidth");
-    } finally {
-      for (const [name, descriptor] of heights) {
-        if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
-        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
-      }
-    }
+  });
+
+  it("滚动锚点按来源保存：切到另一个来源再切回，恢复到原来的文件与块内位置", async () => {
+    const props = workbenchProps();
+    const { rerender } = render(ReviewWorkbench, { props });
+    await waitFor(() => expect(queueSelected()).toBe("src/a.ts"));
+    const scroller = () => document.querySelector<HTMLElement>(".review-workbench .multi-stack-scroll")!;
+    await waitFor(() => expect(scroller()).toBeTruthy());
+    // 用户滚到第二个文件块里 72px 处（未测量的块按 220px + 8px 间距估算）。
+    await fireEvent.wheel(scroller());
+    scroller().scrollTop = 300;
+    await fireEvent.scroll(scroller());
+    await waitFor(() => expect(queueSelected()).toBe("src/b.ts"));
+
+    await rerender({ ...props, workbenchId: REVIEW_B });
+    await waitFor(() => expect(workbenchState(REVIEW_A).scrollAnchor).toEqual({ path: "src/b.ts", offset: 72 }));
+    await rerender({ ...props, workbenchId: REVIEW_A });
+    await waitFor(() => expect(queueSelected()).toBe("src/b.ts"));
+    await waitFor(() => expect(scroller().scrollTop).toBe(300));
   });
 
   it("收起左栏只改布局：队列保活、当前文件不变，展开后原样回来", async () => {
     render(ReviewWorkbench, { props: workbenchProps() });
     await waitFor(() => expect(queueSelected()).toBe("src/a.ts"));
     await fireEvent.click(queueRow("src/c.ts"));
-    const toggle = screen.getByRole("button", { name: "收起左栏" });
+    const toggle = screen.getByRole("button", { name: "收起目录" });
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     await fireEvent.click(toggle);
     const layout = document.querySelector<HTMLElement>(".review-layout")!;
     expect(layout.classList.contains("queue-hidden")).toBe(true);
     // 队列没有卸载：选择仍在 DOM 里，差异仍是同一个文件。
     expect(queueSelected()).toBe("src/c.ts");
-    await fireEvent.click(screen.getByRole("button", { name: "展开左栏" }));
+    await fireEvent.click(screen.getByRole("button", { name: "展开目录" }));
     expect(layout.classList.contains("queue-hidden")).toBe(false);
     expect(queueSelected()).toBe("src/c.ts");
   });
@@ -632,7 +652,7 @@ describe("阅读位置与响应式重排（R3）", () => {
       // 窄档默认收起文件队列，主区全宽；当前文件不变。
       expect(layout.classList.contains("queue-hidden")).toBe(true);
       expect(queueSelected()).toBe("src/b.ts");
-      const open = screen.getByRole("button", { name: "打开文件队列" });
+      const open = screen.getByRole("button", { name: "打开文件目录" });
       await fireEvent.click(open);
       expect(layout.classList.contains("queue-hidden")).toBe(false);
       await fireEvent.click(queueRow("src/c.ts"));
@@ -667,8 +687,8 @@ describe("失效撤销逐文件说明原因（R3）", () => {
     await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
     for (const path of ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]) {
-      await fireEvent.click(within(taskRow(path)).getByRole("button", { name: `标记 ${path} 已审阅` }));
-      await waitFor(() => expect(within(taskRow(path)).getByRole("button", { name: `撤销 ${path} 的已审阅标记` })).toBeTruthy());
+      await fireEvent.click(within(taskRow(path)).getByRole("checkbox", { name: `已看 ${path}` }));
+      await waitFor(() => expect((within(taskRow(path)).getByRole("checkbox", { name: `已看 ${path}` }) as HTMLInputElement).checked).toBe(true));
     }
 
     // 重验：a 内容变了，b 不再有净改动，c 读不出快照，d 不变。
@@ -689,8 +709,8 @@ describe("失效撤销逐文件说明原因（R3）", () => {
     expect(taskRow("src/c.ts").querySelector(".file-tag.revoked")?.getAttribute("title")).toContain("读取失败");
     // 只影响对应文件：d 仍已审阅、没有撤销说明。
     expect(taskRow("src/d.ts").querySelector(".file-tag.revoked")).toBeNull();
-    expect(within(taskRow("src/d.ts")).getByRole("button", { name: "撤销 src/d.ts 的已审阅标记" })).toBeTruthy();
-    expect(within(workbench()!).getByLabelText("已审阅 1 个，共 4 个任务文件")).toBeTruthy();
+    expect((within(taskRow("src/d.ts")).getByRole("checkbox", { name: "已看 src/d.ts" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(workbench()!).getByLabelText("已看 1 个，共 4 个任务文件")).toBeTruthy();
     // 原因带图标与文字，不只靠颜色。
     expect(taskRow("src/a.ts").querySelector(".file-tag.revoked svg, .file-tag.revoked .icon")).toBeTruthy();
 
@@ -698,7 +718,7 @@ describe("失效撤销逐文件说明原因（R3）", () => {
     mocks.api.taskReviewToken.mockImplementation(async (_w: string, baseline: string, _h: string, path: string) => ({
       generation: 4, path, baselineOid: baseline, state: "current", token: "tok:new", status: "modified", untracked: false, message: "已确认当前快照。",
     }));
-    await fireEvent.click(within(taskRow("src/a.ts")).getByRole("button", { name: "标记 src/a.ts 已审阅" }));
+    await fireEvent.click(within(taskRow("src/a.ts")).getByRole("checkbox", { name: "已看 src/a.ts" }));
     await waitFor(() => expect(taskRow("src/a.ts").querySelector(".file-tag.revoked")).toBeNull());
     expect(taskRow("src/b.ts").querySelector(".file-tag.revoked")).toBeTruthy();
   });

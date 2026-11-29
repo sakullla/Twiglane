@@ -253,7 +253,7 @@ describe("UI/UX 交互与视觉细节", () => {
       ...overrides,
     });
 
-    it("完成栏的警告、错误与成功分项各有不同图标与文字，不只是换颜色", () => {
+    it("完成栏的警告、错误与成功分项各有不同图标与文字，不只是换颜色", async () => {
       const model = reviewCompletion({
         source: "local",
         commentCount: 2,
@@ -267,7 +267,13 @@ describe("UI/UX 交互与视觉细节", () => {
         canFeedback: true,
       });
       render(ReviewCompletionBar, { props: { model } });
-      const items = [...document.querySelectorAll(".review-completion-item")];
+      // 常驻一句最关键的状态（这里是交接失败），其余分项在「详情」浮层里。
+      const main = document.querySelector<HTMLElement>(".review-completion-status .review-completion-item")!;
+      expect(main.dataset.tone).toBe("error");
+      expect(main.querySelector("svg.icon")).not.toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "详情" }));
+      const items = [...document.querySelectorAll("#review-completion-details .review-completion-item")];
+      expect(items.length).toBeGreaterThan(3);
       for (const item of items) {
         expect(item.querySelector("svg.icon"), item.textContent ?? "").not.toBeNull();
         expect(item.textContent?.trim().length ?? 0).toBeGreaterThan(2);
@@ -346,8 +352,10 @@ describe("UI/UX 交互与视觉细节", () => {
       // 当前选择：选中行左侧的实心条。
       expect(declarations(components, '.file-row[aria-selected="true"]::before')).toMatch(/content:\s*""/);
       expect(declarations(components, '.file-row[aria-selected="true"]::before')).toMatch(/width:\s*2\.5px/);
-      // 已审阅：勾选按钮多一圈描边，选中行上的未审阅勾只有图标没有描边。
-      expect(declarations(components, ".review-toggle.on")).toMatch(/box-shadow:\s*inset 0 0 0 1px currentColor/);
+      // 已看：复选框本身是形状提示，已看的文件头勾选区再多一圈描边；目录当前行同样有选中条。
+      const reviewCss = css("review.css");
+      expect(declarations(reviewCss, ".viewed-check.on")).toMatch(/box-shadow:\s*inset 0 0 0 1px currentColor/);
+      expect(declarations(reviewCss, '.review-outline-row[aria-selected="true"]::before')).toMatch(/width:\s*2\.5px/);
       // 已有意见：行标记与块标记都有描边，行标记常显、未挂意见的只在悬停/聚焦时出现。
       expect(declarations(components, ".hunk-btn.line-comment.commented")).toMatch(/box-shadow:\s*inset 0 0 0 1px currentColor/);
       expect(declarations(components, ".hunk-btn.hunk-comment.commented")).toMatch(/box-shadow:\s*inset 0 0 0 1px currentColor/);

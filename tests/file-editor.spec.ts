@@ -590,21 +590,22 @@ describe("换仓库前处理未保存草稿", () => {
 });
 
 describe("cliora 来源与编辑", () => {
-  it("任务净差异进入编辑不清除来源；返回 cliora 前先处理草稿，保存不变成提交或合入", async () => {
+  it("审查是只读阅读，没有编辑入口；从改动进入编辑不清除来源，返回 cliora 前先处理草稿，保存不变成提交或合入", async () => {
     mocks.api.clioraReviewRequest.mockResolvedValue({ reviewId: "review-1", sessionId: "session-1", worktreePath: REPO, baseline: BASE });
     render(App);
     await waitFor(() => expect(deepLink.handler).toBeTruthy());
     deepLink.handler!(["twiglane://review?v=1&reviewId=review-1"]);
     await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalled(), { timeout: 8000 });
     await waitFor(() => expect(clioraReview.source?.reviewId).toBe("review-1"));
+    await waitFor(() => expect(activeView()).toBe("review"));
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"] .multi-file')).toBeTruthy(), { timeout: 8000 });
+    // 审查视图只读：差异、目录与右键菜单里都没有编辑工作区文件的入口。
+    expect(document.querySelector('.workbench-view[data-active="true"] button[aria-label="编辑工作区文件"]')).toBeNull();
 
-    const edit = await screen.findByRole("button", { name: "编辑工作区文件" }, { timeout: 8000 });
-    await fireEvent.click(edit);
-    await waitFor(() => expect(activeView()).toBe("files"));
-    await waitFor(() => expect(editorBox()!.value).toBe("line 1\nline 2\nline 3\n"));
+    await switchView("changes");
+    await waitFor(() => expect(document.querySelectorAll('.workbench-view[data-active="true"] [data-diff-row]').length).toBeGreaterThan(0));
+    await editFromChanges("edited\n");
     expect(clioraReview.source?.reviewId, "进入编辑不清来源").toBe("review-1");
-    expect(screen.getByRole("button", { name: "返回任务差异" })).toBeTruthy();
-    await fireEvent.input(editorBox()!, { target: { value: "edited\n" } });
 
     // 返回入口在审查视图完成栏：离开文件视图不丢草稿，返回前仍先处理它。
     await clickReviewReturn();
@@ -615,13 +616,6 @@ describe("cliora 来源与编辑", () => {
     expect(mocks.api.repositoryEditSave).toHaveBeenCalledWith(REPO, "src/app.ts", DIGEST, "edited\n", 4, expect.any(Number));
     expect(clioraReview.source?.reviewId, "保存与返回都不清来源").toBe("review-1");
     expect(calls("commitChanges")).toBe(0);
-
-    // 回到任务差异：从文件视图的编辑器回到审查视图，任务页按新代次重新读取净差异。
-    const reads = calls("taskReview");
-    await switchView("files");
-    await fireEvent.click(screen.getByRole("button", { name: "返回任务差异" }));
-    await waitFor(() => expect(activeView()).toBe("review"));
-    await waitFor(() => expect(calls("taskReview")).toBeGreaterThan(reads));
   });
 
   it("没有草稿时返回 cliora 不弹确认", async () => {
@@ -782,7 +776,17 @@ describe("离开前保存后的状态", () => {
     deepLink.handler!(["twiglane://review?v=1&reviewId=review-3"]);
     await waitFor(() => expect(clioraReview.source?.reviewId).toBe("review-3"), { timeout: 8000 });
 
-    await fireEvent.click(await screen.findByRole("button", { name: "编辑工作区文件" }, { timeout: 8000 }));
+    // 审查只读：工作区是干净的，从文件视图打开同一个文件再进入编辑。
+    await switchView("files");
+    const tree = await screen.findByRole("tree", { name: "仓库文件" });
+    await fireEvent.click(await within(tree).findByRole("treeitem", { name: /^src/ }));
+    await fireEvent.click(await within(tree).findByRole("treeitem", { name: /app\.ts/ }));
+    const edit = await waitFor(() => {
+      const found = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] button[aria-label="编辑这个工作区文件"]');
+      if (!found) throw new Error("文件内容没有编辑入口");
+      return found;
+    });
+    await fireEvent.click(edit);
     await waitFor(() => expect(editorBox()?.value).toBe("line 1\nline 2\nline 3\n"));
     await fireEvent.input(editorBox()!, { target: { value: "edited\n" } });
 

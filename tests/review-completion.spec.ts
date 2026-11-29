@@ -7,6 +7,7 @@ import {
   COMPLETION_CONFIRM_NOTE,
   COMPLETION_VERIFY_NOTE,
   completionTexts,
+  primaryStatus,
   reviewCompletion,
   type ReviewCompletionInput,
   type ReviewGitResult,
@@ -246,5 +247,44 @@ describe("实时工作区与上次返回的快照", () => {
     expect(labels(model).some((label) => label.includes("等待确认"))).toBe(false);
     expect(model.detailItems).toContain("范围变化前准备的批次 05d1396d 不属于当前批次；是否发送以 Cliora 预览为准。");
     for (const text of completionTexts(model)) for (const word of FORBIDDEN) expect(text).not.toContain(word);
+  });
+});
+
+describe("primaryStatus：单行完成栏常驻的那一句", () => {
+  const primary = (overrides: Partial<ReviewCompletionInput>) => primaryStatus(reviewCompletion(input(overrides)));
+
+  it("什么都没做时说没有待送回的意见", () => {
+    expect(primary({})).toMatchObject({ id: "comments", label: "没有待送回的意见" });
+  });
+
+  it("交接或返回失败优先于一切：意见、草稿与失效都在详情里", () => {
+    const item = primary({ commentCount: 2, draftCount: 1, staleCount: 1, handoff: { state: "failed", message: "x" } });
+    expect(item).toMatchObject({ id: "handoff", tone: "error" });
+    expect(primary({ draftCount: 1, returnState: { state: "failed", message: "x" } })).toMatchObject({ id: "return", tone: "error" });
+  });
+
+  it("进行中的交接/返回其次，然后是未保存草稿、失效意见", () => {
+    expect(primary({ commentCount: 1, draftCount: 1, handoff: { state: "preparing" } })).toMatchObject({ id: "handoff", tone: "info" });
+    expect(primary({ commentCount: 1, draftCount: 1, staleCount: 1 })).toMatchObject({ id: "drafts" });
+    expect(primary({ commentCount: 1, staleCount: 1 })).toMatchObject({ id: "stale" });
+  });
+
+  it("成功的交接/返回优先于意见计数与 Git 结果", () => {
+    expect(primary({ returnState: { state: "returned", revision: 1 }, gitResult: { kind: "committed", oid: OID } })).toMatchObject({ id: "return" });
+  });
+
+  it("有意见时说意见数；没有意见但有 Git 结果时说 Git 结果；再其次是非中性的工作区", () => {
+    expect(primary({ commentCount: 2, gitResult: { kind: "committed", oid: OID } })?.id).toBe("comments");
+    expect(primary({ gitResult: { kind: "committed", oid: OID } })?.id).toBe("git");
+    const worktree = primary({ worktree: { state: "unknown" } });
+    expect(worktree?.id).toBe("worktree");
+    expect(worktree?.tone).toBe("warn");
+  });
+
+  it("常驻的一句总是 statusItems 里的某一条（详情里能找到同一句）", () => {
+    for (const overrides of [{}, { commentCount: 3 }, { draftCount: 1 }, { staleCount: 2 }, { handoff: { state: "preparing" } as ReviewHandoffState }]) {
+      const model = reviewCompletion(input(overrides));
+      expect(model.statusItems).toContain(primaryStatus(model));
+    }
   });
 });

@@ -239,6 +239,36 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
   return { primary, secondary, statusItems, detailItems, tone };
 }
 
+/**
+ * 完成栏只占一行：从模型的状态分项里挑一条最关键的作为常驻状态，其余全部进详情。
+ *
+ * 优先级（高 → 低）：交接/返回失败 > 进行中（准备交接、正在返回） > 草稿未保存 > 意见已失效
+ * > 已准备交接 / 已返回 > 意见数 > Git 结果（有提交或合入时） > 工作区有改动或未知
+ * > 「没有待送回的意见」 > 其他（工作区干净、本次没有提交）。
+ * 只是挑选，不改任何一条的文案或色调：措辞约束仍由 reviewCompletion 保证。
+ */
+export function primaryStatus(model: ReviewCompletionModel): ReviewCompletionStatusItem | null {
+  const items = model.statusItems;
+  if (items.length === 0) return null;
+  const isFlow = (item: ReviewCompletionStatusItem) => item.id === "handoff" || item.id === "return";
+  const rank = (item: ReviewCompletionStatusItem): number => {
+    if (isFlow(item) && item.tone === "error") return 0;
+    if (isFlow(item) && item.tone === "info") return 1;
+    if (item.id === "drafts") return 2;
+    if (item.id === "stale") return 3;
+    if (isFlow(item)) return 4;
+    const none = item.label.startsWith("没有") || item.label.startsWith("本次没有");
+    if (item.id === "comments" && !none) return 5;
+    if (item.id === "git" && !none) return 6;
+    if (item.id === "worktree" && item.tone !== "neutral") return 7;
+    if (item.id === "comments") return 8;
+    return 9;
+  };
+  let best = items[0];
+  for (const item of items) if (rank(item) < rank(best)) best = item;
+  return best;
+}
+
 /** 完成栏全部可见文案（测试与审计用）。 */
 export function completionTexts(model: ReviewCompletionModel): string[] {
   return [

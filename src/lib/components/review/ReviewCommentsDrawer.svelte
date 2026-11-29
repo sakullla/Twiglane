@@ -36,6 +36,8 @@
     onCancelEdit?: () => void;
     onDelete?: (comment: ReviewComment) => void;
     onCopy?: (text: string, label: string) => void;
+    /** 收起抽屉（覆盖层右上角的关闭按钮）；不传时不显示。 */
+    onClose?: () => void;
   }
 
   let {
@@ -53,6 +55,7 @@
     onCancelEdit,
     onDelete,
     onCopy,
+    onClose,
   }: Props = $props();
 
   let host = $state<HTMLElement | null>(null);
@@ -97,6 +100,9 @@
   <header class="review-drawer-head">
     <strong>意见</strong>
     <span class="review-drawer-count">{comments.length} 条 · {groups.length} 个文件</span>
+    {#if onClose}
+      <button type="button" class="icon-btn sm review-drawer-close" aria-label="关闭意见列表" title="关闭意见列表（Esc）" onclick={onClose}><Icon name="x" size={13} /></button>
+    {/if}
   </header>
   {#if comments.length === 0}
     <p class="task-comment-note">还没有意见。点块标题上的「评论此块」一次说一整块，或用行尾气泡说某一行。</p>

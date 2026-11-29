@@ -658,11 +658,14 @@ describe("差异内查找（⌘/Ctrl+F）", () => {
     expect(document.querySelectorAll(".diff-line.find-hit").length).toBe(0);
   });
 
-  it("外部带入关键词时打开查找但不抢焦点", async () => {
-    render(DiffView, { props: { ...props(), findRequest: { query: "gamma", nonce: "a" } } });
-    const input = await screen.findByRole("textbox", { name: "差异内查找关键词" });
-    expect((input as HTMLInputElement).value).toBe("gamma");
-    expect(document.activeElement).not.toBe(input);
+  it("连续阅读的嵌入块跟随外层查找信号高亮命中并上报计数，不自带查找框", async () => {
+    const onFindCount = vi.fn();
+    const view = render(DiffView, { props: { ...props(), embedded: true, find: { query: "gamma", step: 0, direction: 1 as const }, onFindCount } });
     await waitFor(() => expect(document.querySelectorAll(".diff-line.find-hit").length).toBe(1));
+    expect(screen.queryByRole("textbox", { name: "差异内查找关键词" })).toBeNull();
+    await waitFor(() => expect(onFindCount).toHaveBeenLastCalledWith(1, expect.any(Number)));
+    // 外层收起查找：信号清空后高亮一起消失。
+    await view.rerender({ ...props(), embedded: true, find: null, onFindCount });
+    await waitFor(() => expect(document.querySelectorAll(".diff-line.find-hit").length).toBe(0));
   });
 });

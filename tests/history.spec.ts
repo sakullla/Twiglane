@@ -3067,8 +3067,7 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
   });
 });
 
-describe("历史里的 cliora 任务范围（审查工作台「范围内提交」的落点）", () => {
-  const BASE = "b".repeat(40);
+describe("历史详情：合并提交、多选与无任务范围", () => {
 
   beforeEach(() => {
     historyPage.mockReset();
@@ -3080,38 +3079,16 @@ describe("历史里的 cliora 任务范围（审查工作台「范围内提交�
     commitFileDiff.mockResolvedValue(diff);
     historyPage.mockResolvedValue({
       generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [commit(0), commit(1)],
-      scope: `range:${BASE}`, branches: ["main"], head: "main",
+      scope: "current", branches: ["main"], head: "main",
     });
   });
 
-  it("从审查跳来后按「起点..HEAD」读取历史；历史里不再出现任务净差异行，范围内提交照常选中与查看", async () => {
-    render(HistoryPanel, { props: { ...panelProps(), taskRange: { baseline: BASE, nonce: 1 } } });
-    await waitFor(() => expect(historyPage).toHaveBeenCalledWith("/repo", "", 0, 3, 1, { scope: `range:${BASE}` }));
-    await screen.findByRole("option", { name: /commit-0/ });
-    // 任务净差异只在审查视图里：历史顶部没有任务行，也不渲染任务详情。
-    expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
-    expect(document.querySelector(".task-detail")).toBeNull();
-    // 范围内的第一条提交照常被选中并读取详情。
-    await waitFor(() => expect(screen.getByRole("option", { name: /commit-0/ }).getAttribute("aria-selected")).toBe("true"));
-    await waitFor(() => expect(commitDetail).toHaveBeenCalled());
-    // 范围下拉框里有任务范围这一项，离开后还能回来。
-    expect(document.querySelector(".history-filters")?.textContent).toContain(`任务范围（${shortOid(BASE)}..HEAD）`);
-  });
-
-  it("范围生效时给出「回到审查」，点击交回外壳", async () => {
-    const onReturnToReview = vi.fn();
-    render(HistoryPanel, { props: { ...panelProps(), taskRange: { baseline: BASE, nonce: 1 }, onReturnToReview } });
-    await screen.findByRole("option", { name: /commit-0/ });
-    await fireEvent.click(await screen.findByRole("button", { name: "回到审查" }));
-    expect(onReturnToReview).toHaveBeenCalledTimes(1);
-  });
-
-  it("没有任务范围时不显示任务行，也没有回到审查", async () => {
+  it("历史不再接收审查任务范围：没有任务行，也没有「回到审查」，按当前分支读取", async () => {
     historyPage.mockResolvedValue({
       generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [commit(0)],
       scope: "current", branches: ["main"], head: "main",
     });
-    render(HistoryPanel, { props: { ...panelProps(), taskRange: null, onReturnToReview: vi.fn() } });
+    render(HistoryPanel, { props: panelProps() });
     await screen.findByRole("option", { name: /commit-0/ });
     expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "回到审查" })).toBeNull();
@@ -3147,7 +3124,7 @@ describe("历史里的 cliora 任务范围（审查工作台「范围内提交�
       selectedParent: parent ?? p1,
       files: [{ path: "src/app.ts", originalPath: null, status: "modified", additions: 2, deletions: 1 }],
     }));
-    render(HistoryPanel, { props: { ...panelProps(), taskRange: null } });
+    render(HistoryPanel, { props: panelProps() });
     const incomingBtn = await screen.findByRole("button", { name: /合入变更（相对 main · 1111111）/ });
     const mainlineBtn = screen.getByRole("button", { name: /主线原有（相对 feature\/ui · 2222222）/ });
     expect(incomingBtn.getAttribute("aria-pressed")).toBe("true");
@@ -3192,7 +3169,7 @@ describe("历史里的 cliora 任务范围（审查工作台「范围内提交�
       })),
     });
 
-    render(HistoryPanel, { props: { ...panelProps(), taskRange: null } });
+    render(HistoryPanel, { props: panelProps() });
     // 复制格式收在哈希芯片旁的菜单里：完整说明（摘要 + 正文）是其中一项。
     await fireEvent.click(await screen.findByRole("button", { name: "更多复制格式" }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: "复制完整提交说明" }));

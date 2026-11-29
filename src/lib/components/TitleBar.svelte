@@ -69,7 +69,7 @@
     onCancelSync?: () => void;
     onRemote: () => void;
     /**
-     * 全部本地分支相对上游的汇总（fetch 后更新）：分支按钮上一枚小点、同步菜单里一行提醒。
+     * 全部本地分支相对上游的汇总（fetch 后更新）：分支按钮上一枚小点和提示文字（同步菜单不再重复）。
      * 只给数量，不列明细；明细在分支弹层的 ↑↓ 徽标里。
      */
     branchSync?: { pull: number; push: number } | null;
@@ -128,7 +128,6 @@
   let themeTrigger = $state<HTMLButtonElement | null>(null);
   let syncTrigger = $state<HTMLButtonElement | null>(null);
   let maximized = $state(false);
-  let branchTrigger = $state<HTMLButtonElement | null>(null);
   /** 「有 X 个分支需要拉取 · Y 个需要推送」；都为 0 时为空。 */
   let branchSyncText = $derived(
     [
@@ -302,7 +301,6 @@
         aria-haspopup="dialog"
         aria-expanded={openSwitcher === "branch"}
         title={branchTitle}
-        bind:this={branchTrigger}
         onclick={(event) => onBranch(event.currentTarget)}
       >
         <Icon name="branch" size={15} />
@@ -371,22 +369,7 @@
         </button>
         {#if syncMenu}
           <div class="menu sync-menu" role="menu" aria-label="同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>
-            {#if branchSyncText}
-              <button
-                type="button"
-                class="menu-item sync-branches"
-                role="menuitem"
-                data-sync-branches
-                onclick={() => {
-                  openMenu = null;
-                  if (branchTrigger) onBranch(branchTrigger);
-                }}
-              >
-                <Icon name="branch" />
-                <span>{branchSyncText}<small>查看这些分支，右键可直接拉取或推送</small></span>
-              </button>
-              <div class="menu-sep" role="separator"></div>
-            {/if}
+            <!-- ADR-4 #5：切换/查看分支只走标题栏分支按钮（带同步小点），同步菜单不再重复给分支入口。 -->
             <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => runSync(onFetch)}>
               <Icon name="download" />
               <span>获取更新<small>下载远程分支与提交，不改本地文件</small></span>

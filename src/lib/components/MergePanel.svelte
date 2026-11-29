@@ -1518,7 +1518,7 @@
   .mp-side-count strong { color: var(--fg); font-variant-numeric: tabular-nums; }
   .mp-side-count :global(.icon) { color: var(--success-text); }
   .mp-side-summary .merge-progress { height: 4px; margin: 0; }
-  .mp-side-tip { color: var(--fg-subtle); font-size: 11px; font-weight: var(--weight-normal); }
+  .mp-side-tip { color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-normal); }
   .conflict-sidebar { border-right: 1px solid var(--border); }
   /* 右键时 WebKit 会先选中光标下的词：文件行不可选文字，菜单出来时不会带着一段高亮。 */
   .conflict-file { user-select: none; -webkit-user-select: none; }

@@ -814,8 +814,13 @@ describe("终端面板", () => {
     expect(mocks.api.terminalCreate).toHaveBeenLastCalledWith(repoPath, "cmd");
     expect(tabs()).toHaveLength(3);
 
-    // 关闭当前终端只关聚焦的那一格。
-    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-kill]")!);
+    // ADR-4 #6：工具区不再有「关闭当前终端」「收起终端」；单格关闭走该格右键「关闭终端」，只关那一格。
+    expect(document.querySelector("[data-terminal-kill]")).toBeNull();
+    expect(screen.queryByRole("button", { name: "关闭当前终端" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起终端" })).toBeNull();
+    await fireEvent.contextMenu(document.querySelector<HTMLElement>('[data-terminal-pane="s4"]')!, { clientX: 40, clientY: 40 });
+    const paneActions = await screen.findByRole("menu", { name: "终端操作" });
+    await fireEvent.click(within(paneActions).getByRole("menuitem", { name: /关闭终端/ }));
     await waitFor(() => expect(mocks.api.terminalClose).toHaveBeenCalledWith("s4"));
     await waitFor(() => expect(document.querySelectorAll(".terminal-group.active [data-terminal-pane]")).toHaveLength(1));
 
@@ -832,7 +837,7 @@ describe("终端面板", () => {
     await renderPanel();
     await waitForTerminal();
     mocks.api.terminalClose.mockRejectedValueOnce({ code: "terminal_stop", message: "无法确认终端 shell 及其子进程已退出。" });
-    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-kill]")!);
+    await fireEvent.click(tabs()[0].querySelector<HTMLButtonElement>(".terminal-tab-close")!);
     await waitFor(() => expect(screen.getByText("无法确认终端 shell 及其子进程已退出。")).toBeTruthy());
     expect(tabs()).toHaveLength(1);
   });

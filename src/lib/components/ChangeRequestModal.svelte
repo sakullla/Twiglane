@@ -870,7 +870,7 @@
 
   .cr-route { display: flex; flex-direction: column; gap: var(--space-12); padding: var(--space-12) var(--space-16) var(--space-12); border-radius: var(--radius-lg); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
   .cr-route-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
-  .cr-provider { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 var(--space-8); border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); flex: none; }
+  .cr-provider { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); flex: none; }
   .cr-provider[data-provider="gitlab"] { background: var(--warning-soft); color: var(--warning-text); }
   .cr-repo { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-semibold); font-size: var(--text-base); }
   .cr-remote { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--fg-muted); font-size: var(--text-xs); }
@@ -935,7 +935,7 @@
   .cr-token-text span { color: var(--fg-muted); font-size: var(--text-xs); }
   .cr-token-actions { display: flex; gap: var(--space-6); flex: none; }
   .cr-token-edit { display: flex; flex-direction: column; gap: 6px; padding-top: var(--space-8); box-shadow: inset 0 1px 0 var(--border); }
-  .cr-token-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+  .cr-token-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .cr-token-pill:hover { color: var(--fg); }
   .cr-token-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-subtle); }
   .cr-token-pill[data-token-state="configured"] .cr-token-dot { background: var(--success); }

@@ -219,9 +219,11 @@ describe("文件右键菜单", () => {
     expect((await screen.findAllByText(/仍留在改动中/)).length).toBeGreaterThan(0);
   });
 
-  it("冲突文件的菜单给出处理冲突而不是暂存或放弃；分组头可直接去处理", async () => {
+  it("冲突文件的菜单给出处理冲突而不是暂存或放弃；分组头不再重复「去处理」，主入口在合并横幅", async () => {
     await openRepo();
     expect(document.querySelector(".file-group")?.textContent).toContain("冲突");
+    expect(screen.queryByRole("button", { name: "去处理" })).toBeNull();
+    expect(document.querySelector("[data-merge-banner]"), "冲突的主入口是 MergeBanner").toBeTruthy();
     const menu = await rightClick(row("src/merge.ts"));
     expect(within(menu).getByRole("menuitem", { name: "处理冲突…" })).toBeTruthy();
     expect(within(menu).queryByRole("menuitem", { name: /放弃更改/ })).toBeNull();

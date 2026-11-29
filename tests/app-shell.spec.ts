@@ -1357,6 +1357,26 @@ describe("应用外壳", () => {
     expect(view()).toBe("changes");
   });
 
+  it("ADR-4 #7：临时保存图标只在改动视图头部，历史与文件视图不重复；命令面板仍能打开临时保存", async () => {
+    render(App);
+    await openRepo();
+    const activeStash = () => document.querySelector('.workbench-view[data-active="true"] [data-pane-stash]');
+    expect(activeStash(), "改动视图头部保留临时保存").toBeTruthy();
+    expect(document.querySelectorAll("[data-pane-stash]")).toHaveLength(1);
+    expect(document.querySelector('.workbench-view[data-view-scope="changes"] [data-pane-stash]')).toBeTruthy();
+
+    await press("2");
+    await waitFor(() => expect(document.querySelector(".history-list")).toBeTruthy());
+    expect(activeStash(), "历史视图头部没有临时保存").toBeNull();
+    await press("3");
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-active="true"]')?.getAttribute("data-view-scope")).toBe("files"));
+    expect(activeStash(), "文件视图头部没有临时保存").toBeNull();
+
+    const palette = await openPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /^临时保存/ }));
+    await waitFor(() => expect(document.querySelector('[data-panel="stash"]')).toBeTruthy());
+  });
+
   // 三视图同时保活，离开的视图会被设成 inert：⌘1/2/3 或点视图切换时焦点原本停在离开视图的
   // paneHead，必须接住到新激活视图的「当前视图」切换按钮，不能掉到页面根部（R4 焦点不丢到根部）。
   it("键盘切换视图后焦点落到新视图的切换按钮，不掉到页面根部（R4）", async () => {

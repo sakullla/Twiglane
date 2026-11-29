@@ -25,7 +25,7 @@
   .merge-steps { display: flex; align-items: center; gap: var(--space-4); margin: 0; padding: 0; list-style: none; flex: none; min-width: 0; }
   .merge-step { display: inline-flex; align-items: center; gap: var(--space-6); color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
   .merge-step + .merge-step::before { content: ""; width: 18px; height: 1px; margin-right: var(--space-2); background: var(--border-strong); }
-  .merge-step-dot { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--surface-3); color: var(--fg-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+  .merge-step-dot { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-micro); font-variant-numeric: tabular-nums; }
   .merge-step.current { color: var(--fg); }
   .merge-step.current .merge-step-dot { background: var(--accent); color: var(--accent-fg); box-shadow: 0 0 0 3px var(--accent-soft); }
   .merge-step.done { color: var(--fg-muted); }

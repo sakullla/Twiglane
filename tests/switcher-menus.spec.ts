@@ -158,15 +158,18 @@ describe("标题栏分支汇总提醒", () => {
     };
   }
 
-  it("有分支需要拉取 / 推送时分支按钮带小点和说明，同步菜单第一行汇总并能打开分支弹层", async () => {
+  it("ADR-4 #5：分支需要同步时只在分支按钮上提示，同步菜单不再重复分支入口；分支按钮仍打开分支弹层", async () => {
     const onBranch = vi.fn();
     render(TitleBar, { props: props({ onBranch, branchSync: { pull: 3, push: 1 } }) as never });
     const pill = screen.getByRole("button", { name: /^当前分支 main/ });
     expect(pill.getAttribute("aria-label")).toContain("3 个分支需要拉取 · 1 个分支需要推送");
     expect(pill.querySelector("[data-branch-sync-dot]")).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    const item = screen.getByRole("menuitem", { name: /3 个分支需要拉取/ });
-    await fireEvent.click(item);
+    const menu = screen.getByRole("menu", { name: "同步" });
+    expect(within(menu).queryByRole("menuitem", { name: /分支需要/ })).toBeNull();
+    expect(menu.querySelector("[data-sync-branches]")).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: /获取更新/ })).toBeTruthy();
+    await fireEvent.click(pill);
     expect(onBranch).toHaveBeenCalledWith(pill);
   });
 

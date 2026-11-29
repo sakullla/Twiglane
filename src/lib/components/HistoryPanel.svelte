@@ -12,7 +12,6 @@
     commitSelectionRange,
     formatAuthoredAt,
     hashMatchLength,
-    HISTORY_RANGE_PREFIX,
     HISTORY_SEARCH_DEBOUNCE_MS,
     historyAuthorSuggestions,
     historyConditions,
@@ -106,13 +105,6 @@
     onFullFile?: (next: boolean) => void;
     /** 从提交差异进入只读文档阅读；不传时不显示入口。 */
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
-    /**
-     * 审查工作台「范围内提交」的落点：历史按「起点..HEAD」过滤。任务净差异本身在审查视图里，
-     * 历史不再出现任务行。nonce 每次跳转递增：同一个起点再跳一次也重新应用范围。
-     */
-    taskRange?: { baseline: string; nonce: number } | null;
-    /** 范围生效时显示「回到审查」：回到审查工作台，来源与阅读位置不变。 */
-    onReturnToReview?: () => void;
   }
 
   const pageReads = new LatestReadQueue();
@@ -198,8 +190,6 @@
     fullFile = false,
     onFullFile,
     onReadDocument,
-    taskRange = null,
-    onReturnToReview,
   }: Props = $props();
 
   let historyNow = $state(Date.now());
@@ -780,21 +770,14 @@
   }));
   let scopeNames = $derived.by(() => {
     const names = page?.branches ?? [];
-    if (!SCOPE_EXTRAS.has(scope) && !scope.startsWith(HISTORY_RANGE_PREFIX) && !names.includes(scope)) return [...names, scope];
+    if (!SCOPE_EXTRAS.has(scope) && !names.includes(scope)) return [...names, scope];
     return names;
   });
-  /** 任务范围在范围下拉框里是一个固定项：离开后还能从这里回来。 */
-  let rangeScope = $derived(taskRange ? `${HISTORY_RANGE_PREFIX}${taskRange.baseline}` : null);
   let scopeExtras = $derived([
-    ...(rangeScope && taskRange
-      ? [{ value: rangeScope, label: `任务范围（${shortOid(taskRange.baseline)}..HEAD）`, icon: "layers" as const }]
-      : []),
     { value: "current", label: `当前分支${page?.head ? `（${page.head}）` : ""}`, icon: "branch" as const },
     { value: "unpushed", label: "未推送的提交", icon: "upload" as const },
     { value: "all", label: "全部分支", icon: "layers" as const },
   ]);
-  /** 任务范围正在生效：显示「回到审查」。 */
-  let rangeActive = $derived(Boolean(rangeScope && activeScope === rangeScope));
 
   let reportedNav = $derived(selectedOids.length > 1 ? unionNav : fileNav);
 
@@ -803,37 +786,6 @@
     return () => onFileNav?.(null);
   });
 
-  /** 每次从审查工作台跳来（nonce 变化）：清掉其它筛选，切到任务范围。 */
-  let seenTaskNonce = 0;
-  $effect(() => {
-    const range = taskRange;
-    const repo = repoPath;
-    untrack(() => {
-      syncReading(repo);
-      if (!range) {
-        seenTaskNonce = 0;
-        if (activeScope.startsWith(HISTORY_RANGE_PREFIX)) {
-          scope = "current";
-          activeScope = "current";
-        }
-        return;
-      }
-      if (range.nonce === seenTaskNonce) return;
-      seenTaskNonce = range.nonce;
-      query = "";
-      author = "";
-      pathFilter = "";
-      sinceDay = "";
-      untilDay = "";
-      activeQuery = "";
-      activeAuthor = "";
-      activePath = "";
-      activeSince = "";
-      activeUntil = "";
-      scope = `${HISTORY_RANGE_PREFIX}${range.baseline}`;
-      activeScope = scope;
-    });
-  });
   /** 历史范围下拉框的分支行：后端只给本地分支名，这里补成分支记录。 */
   let scopeBranches = $derived(
     scopeNames.map((name): BranchRecord => ({ name, remote: false, current: name === page?.head, upstream: null, worktree: null })),
@@ -960,7 +912,7 @@
     commits: HistoryCommit[]; selectedOids: string[]; anchorOid: string | null; parentChoice: string | null;
     manualPath: string | null; multiFocus: string | null; scrollTop: number; fileScroll: number;
     viewMode: "single" | "multi"; fileFilter: string; lastReadSignature: string | null; lastSearchSeed: string;
-    page: typeof page; seenTaskNonce: number;
+    page: typeof page;
   }
   const readings = new Map<string, HistoryReading>();
   let loadedRepo: string | null = null;
@@ -971,7 +923,7 @@
       query, author, pathFilter, sinceDay, untilDay, scope,
       activeQuery, activeAuthor, activePath, activeSince, activeUntil, activeScope,
       commits, selectedOids, anchorOid, parentChoice, manualPath, multiFocus,
-      scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page, seenTaskNonce,
+      scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page,
     });
     loadedRepo = repo;
     const saved = readings.get(repo);
@@ -987,7 +939,6 @@
     restoreCount = saved?.commits.length ?? 0;
     detail = null; detailError = null; commitDiff = null; diffError = null;
     multiFiles = []; multiDiff = null; multiError = null; multiDiffError = null;
-    seenTaskNonce = saved?.seenTaskNonce ?? 0;
     loadSerial += 1;
     if (list) list.scrollTop = scrollTop;
     if (fileListEl) fileListEl.scrollTop = fileScroll;
@@ -2123,15 +2074,6 @@
       {#if appendError}
         <div class="infobar error" role="alert"><Icon name="alert-circle" size={15} /><span class="infobar-text">{appendError}已显示的提交仍保留。</span></div>
       {/if}
-      {#if rangeActive && onReturnToReview}
-        <div class="history-range-return" role="note">
-          <Icon name="layers" size={13} />
-          <span class="truncate">正在查看审查任务范围内的提交</span>
-          <button type="button" class="btn btn-secondary btn-sm" onclick={onReturnToReview}>
-            <Icon name="arrow-left" size={12} />回到审查
-          </button>
-        </div>
-      {/if}
       <div
         class="history-list"
         role="listbox"
@@ -2993,7 +2935,7 @@
     border-radius: var(--radius-xs);
     background: var(--surface-3);
     color: var(--fg-muted);
-    font-size: 10px;
+    font-size: var(--text-micro);
     line-height: 12px;
   }
   .history-graph-toggle.active { color: var(--accent-text); }

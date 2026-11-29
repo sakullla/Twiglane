@@ -5939,21 +5939,28 @@
     <!-- 命令面板从 body 打开时，弹窗关闭后的焦点落到这里：主内容区本身可编程聚焦（不进 Tab 序），
          比回到 body 更接近用户离开的地方。 -->
     <main class="content" data-app-main tabindex="-1">
-      {#snippet paneHead()}
+      {#snippet paneHeadFor(stash: boolean)}
         <div class="pane-head">
           <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
-          <button
-            type="button"
-            class="icon-btn sm"
-            aria-label="临时保存"
-            title="临时保存：收起未完成的工作"
-            onclick={() => runCommand("task.stash")}
-          >
-            <Icon name="archive" size={15} />
-          </button>
+          {#if stash}
+            <!-- ADR-4 #7：临时保存只在改动视图的头部出现；其它视图走命令面板「临时保存」。 -->
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-pane-stash
+              aria-label="临时保存"
+              title="临时保存：收起未完成的工作"
+              onclick={() => runCommand("task.stash")}
+            >
+              <Icon name="archive" size={15} />
+            </button>
+          {/if}
         </div>
         <MergeBanner {conflictCount} {mergeInProgress} operation={mergeOperation} canContinue={mergeCanContinue} canAbort={mergeAbortable} abortBlocked={writeLocked} onOpen={() => runCommand("task.merge")} onAbort={() => runCommand("task.abortMerge")} />
+      {/snippet}
+      {#snippet paneHead()}
+        {@render paneHeadFor(false)}
       {/snippet}
       {#snippet reviewSourceCard()}
         <ReviewSourceCard
@@ -6038,7 +6045,7 @@
           >
             <div class="changes">
               <section class="pane files" aria-label="改动与提交">
-                {@render paneHead()}
+                {@render paneHeadFor(true)}
                 <FileList
                   bind:this={fileList}
                   files={opened.snapshot.files}
@@ -6059,7 +6066,7 @@
                   onUnstage={unstagePath}
                   onStageAll={stagePaths}
                   onUnstageAll={unstagePaths}
-                  onResolve={(path) => (path ? openConflict(path) : runCommand("task.merge"))}
+                  onResolve={(path) => openConflict(path)}
                   onContextMenu={fileContextMenu}
                 />
                 <CommitDraft
@@ -6073,8 +6080,6 @@
                   error={commitError}
                   pushError={visiblePushFailure ?? (remoteRepoState?.pushContinuation ? "提交已完成，可以继续推送。" : null)}
                   onRetryPush={!remoteKey || remoteRepoState?.pushContinuation ? retryPush : undefined}
-                  stageableCount={stageTargets.length}
-                  onStageAll={() => runCommand("stage.all")}
                   onInput={onDraftInput}
                   onBlur={() => void flushDraft(drafts.path)}
                   onCommit={commitLocal}

@@ -949,17 +949,6 @@
     <button
       type="button"
       class="icon-btn sm"
-      data-terminal-kill
-      aria-label="关闭当前终端"
-      title={layout.focused ? "关闭当前终端（结束其中的 shell 与子进程）" : "还没有终端"}
-      disabled={!layout.focused}
-      onclick={() => layout.focused && void closeSession(layout.focused)}
-    >
-      <Icon name="trash" size={13} />
-    </button>
-    <button
-      type="button"
-      class="icon-btn sm"
       data-terminal-maximize
       aria-label={maximized ? "还原终端面板" : "最大化终端面板"}
       aria-pressed={maximized}
@@ -968,15 +957,7 @@
     >
       <Icon name={maximized ? "minimize" : "maximize"} size={13} />
     </button>
-    <button
-      type="button"
-      class="icon-btn sm"
-      aria-label="收起终端"
-      title={`收起底部终端，命令继续运行（${MOD}+\`）`}
-      onclick={collapse}
-    >
-      <Icon name="chevron-down" size={14} />
-    </button>
+    <!-- ADR-4 #6：关闭单个终端走标签页 × 与终端右键「关闭终端」，收起走状态栏终端开关与快捷键；面板不再重复这两枚按钮。 -->
   </div>
   {#if bootError}
     <div class="terminal-notice error" role="alert" data-terminal-error>

@@ -87,7 +87,7 @@
    *
    * 提交区上沿是一条可拖动的分隔线：向上拖把说明框拉高、向下拖还给文件列表，
    * 键盘聚焦后用 ↑/↓ 调整、Home/End 到最小/最大，双击恢复默认高度。
-   * 不能提交时就地一行原因；暂存区空着而工作区有改动时顺手给出「全部暂存」。
+   * 不能提交时就地一行原因；暂存区空着时只提示「先暂存要提交的文件」，全部暂存的入口在文件列表的未暂存分组头（ADR-4 #4）。
    * 低频动作（处理冲突、撤销提交、放弃修改、同步与发布）收进右上角的「更多」菜单。
    */
   interface Props {
@@ -110,9 +110,6 @@
     pushError?: string | null;
     /** 只重试推送；由外壳复用同一条推送路径，不重跑本地提交。 */
     onRetryPush?: () => void;
-    /** 可以一键暂存的文件数（未暂存且非冲突）。暂存区为空时提供「全部暂存」。 */
-    stageableCount?: number;
-    onStageAll?: () => void;
     onInput: (value: string) => void;
     onBlur: () => void;
     onCommit: () => void;
@@ -142,8 +139,6 @@
     error = null,
     pushError = null,
     onRetryPush,
-    stageableCount = 0,
-    onStageAll,
     onInput,
     onBlur,
     onCommit,
@@ -807,11 +802,6 @@
           {errorOpen ? "收起" : "展开"}
         </button>
       {/if}
-    {/if}
-    {#if paths.length === 0 && stageableCount > 0 && onStageAll}
-      <button type="button" class="composer-inline-action" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={onStageAll}>
-        全部暂存 {stageableCount}
-      </button>
     {/if}
   </div>
   {/if}

@@ -449,7 +449,7 @@
   .ms-row-label { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); white-space: nowrap; }
   .ms-conflict-row { display: flex; align-items: center; gap: var(--space-8); padding: var(--space-8) var(--space-16); border-top: 1px solid var(--border); min-width: 0; }
   .ms-conflicts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); margin: 0; padding: 0; list-style: none; min-width: 0; }
-  .ms-conflicts li { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 var(--space-8); border-radius: 999px; background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); max-width: 240px; }
+  .ms-conflicts li { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); max-width: 240px; }
   .ms-conflicts li > :global(.icon) { flex: none; }
   .ms-conflict-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
   .ms-conflicts li.ms-conflicts-more { background: none; color: var(--fg-subtle); }

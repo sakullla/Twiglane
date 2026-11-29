@@ -112,8 +112,9 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     expect(screen.getByRole("button", { name: "冲突（1）" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByRole("button", { name: "已暂存（2）" }).getAttribute("aria-expanded")).toBe("false");
 
-    await fireEvent.click(screen.getByRole("button", { name: "去处理" }));
-    expect(onResolve).toHaveBeenCalledWith(null);
+    // ADR-4 #1：冲突分组头不再有「去处理」，整组冲突的主入口是 MergeBanner。
+    expect(screen.queryByRole("button", { name: "去处理" })).toBeNull();
+    expect(onResolve).not.toHaveBeenCalled();
     await fireEvent.click(screen.getByRole("button", { name: "全部取消暂存" }));
     expect(onUnstageAll).toHaveBeenCalledWith(["docs/added.md", "src/renamed.ts"]);
 
@@ -121,6 +122,21 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     await fireEvent.click(unstagedToggle);
     expect(unstagedToggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("option", { name: "src/app.ts" })).toBeTruthy();
+  });
+
+  it("ADR-4 #1：冲突行回车打开这个文件的冲突处理，行内处理按钮仍在；普通行回车不触发冲突处理", async () => {
+    const { onResolve } = renderList({ selected: { path: "src/conflict.ts", side: "unstaged" } as FileSelection });
+    const list = document.querySelector<HTMLElement>(".file-list")!;
+    list.focus();
+    await fireEvent.keyDown(list, { key: "Enter" });
+    expect(onResolve).toHaveBeenCalledWith("src/conflict.ts");
+    expect(screen.getByRole("button", { name: "处理" })).toBeTruthy();
+    document.body.innerHTML = "";
+    const normal = renderList();
+    const plain = document.querySelector<HTMLElement>(".file-list")!;
+    plain.focus();
+    await fireEvent.keyDown(plain, { key: "Enter" });
+    expect(normal.onResolve).not.toHaveBeenCalled();
   });
 
   it("变更状态筛选覆盖全部/修改/新增与未跟踪/删除/重命名，不改分组真实计数并支持清除", async () => {

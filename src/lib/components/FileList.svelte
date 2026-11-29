@@ -61,8 +61,8 @@
     onUnstage: (path: string) => void;
     onStageAll?: (paths: string[]) => void;
     onUnstageAll?: (paths: string[]) => void;
-    /** 打开某个冲突文件（或不带路径时打开冲突处理）。 */
-    onResolve?: (path: string | null) => void;
+    /** 打开某个冲突文件的冲突处理。整组冲突的主入口是 MergeBanner（ADR-4 #1），列表只给逐文件入口。 */
+    onResolve?: (path: string) => void;
     /** 右键或 Shift+F10 / 菜单键：在 (x, y) 为这一行打开上下文菜单。 */
     onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
     /** 搜索框的 id：多个列表同时保活时 id 不能重复。 */
@@ -534,6 +534,12 @@
       toggle(rows[current]);
       return;
     }
+    // 冲突行回车直接打开这个文件的冲突处理（分组头「去处理」已删，逐文件入口保留在行内）。
+    if (event.key === "Enter" && !event.shiftKey && current >= 0 && rows[current].unmerged && onResolve && !disabled) {
+      event.preventDefault();
+      onResolve(rows[current].path);
+      return;
+    }
     const move = nextIndex(current, event.key, rows.length);
     if (move === null) return;
     event.preventDefault();
@@ -785,18 +791,7 @@
               <span class="count" class:danger={item.side === "conflicted"}>{item.count}</span>
             </button>
             <span class="spacer"></span>
-            {#if item.side === "conflicted" && onResolve}
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                disabled={disabled}
-                aria-label="去处理"
-                title="打开分支合并，逐处处理这些冲突文件"
-                onclick={() => onResolve?.(null)}
-              >
-                <Icon name="merge" size={13} /><span class="file-group-action">去处理</span>
-              </button>
-            {:else if item.side === "unstaged" && onStageAll && item.paths.length > 0}
+            {#if item.side === "unstaged" && onStageAll && item.paths.length > 0}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"

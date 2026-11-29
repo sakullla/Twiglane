@@ -2351,7 +2351,7 @@
       <strong>这个文件有未解决的冲突</strong>
       <p>两边都改了同一处内容，需要在三栏合并里选择保留哪一边，处理完再暂存提交。</p>
       {#if onResolve}
-        <button type="button" class="btn btn-primary btn-sm" onclick={onResolve}><Icon name="merge" size={13} />去处理冲突</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick={onResolve}><Icon name="merge" size={13} />解决此文件冲突</button>
       {/if}
     </div>
   {:else if error}

@@ -144,11 +144,6 @@
 /* 关闭确认里的复制动作 */
 .review-close-copy { display: flex; flex-wrap: wrap; gap: var(--space-8); margin-top: var(--space-8); }
 
-/* 历史里「范围内提交」的回到审查提示 */
-.history-range-return { display: flex; align-items: center; gap: var(--space-6); min-width: 0; margin: 0 var(--space-8) var(--space-6); padding: var(--space-4) var(--space-8); border-radius: var(--radius); background: var(--accent-softer); color: var(--accent-text); font-size: var(--text-xs); }
-.history-range-return > .truncate { flex: 1; min-width: 0; }
-.history-range-return > .btn { flex: none; }
-
 /* ---------- 审查目录（R3、R4）：文件搜索 + 每行一个「已看」勾选 ----------
    普通文档流（不虚拟化），行高与改动列表一致；当前文件用左侧强调条 + 底色，已看用勾选 + 弱化文件名，
    不只靠颜色区分。 */

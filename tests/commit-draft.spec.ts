@@ -48,7 +48,6 @@ function mockPanelHeight(panel: number) {
 function renderDraft(extra: Record<string, unknown> = {}) {
   const onInput = vi.fn();
   const onCommit = vi.fn();
-  const onStageAll = vi.fn();
   const utils = render(CommitDraft, {
     props: {
       branch: "feature/ui",
@@ -60,11 +59,10 @@ function renderDraft(extra: Record<string, unknown> = {}) {
       onBlur: () => {},
       onCommit,
       onScope: () => {},
-      onStageAll,
       ...extra,
     },
   });
-  return { ...utils, onInput, onCommit, onStageAll };
+  return { ...utils, onInput, onCommit };
 }
 
 const message = () => screen.getByRole("textbox", { name: "提交说明草稿" }) as HTMLTextAreaElement;
@@ -380,18 +378,15 @@ describe("提交区", () => {
     expect(clampMessageHeight(400, 20)).toBe(MESSAGE_HEIGHT_MIN);
   });
 
-  it("暂存区为空而工作区有改动时，就地提供「全部暂存」", async () => {
-    const { onStageAll } = renderDraft({ paths: [], value: "说明", stageableCount: 4 });
+  it("ADR-4 #4：暂存区为空时只提示「先暂存要提交的文件」，不再内联「全部暂存」", () => {
+    renderDraft({ paths: [], value: "说明" });
     expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
-    await fireEvent.click(screen.getByRole("button", { name: "全部暂存 4" }));
-    expect(onStageAll).toHaveBeenCalledTimes(1);
-    document.body.innerHTML = "";
-    renderDraft({ paths: [], value: "说明", stageableCount: 0 });
-    expect(screen.queryByRole("button", { name: /全部暂存/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /全部暂存/ }), "全部暂存只留在文件列表分组头").toBeNull();
+    expect(document.querySelector(".composer-meta .composer-inline-action")).toBeNull();
   });
 
   it("暂存区为空时状态行取警告语义，与范围标签同一档，不与提交失败混为一谈", () => {
-    renderDraft({ paths: [], value: "", stageableCount: 10 });
+    renderDraft({ paths: [], value: "" });
     expect(document.querySelector(".composer-meta")?.className).toContain("warn");
     expect(document.querySelector(".composer-scope")?.className).toContain("empty-scope");
     document.body.innerHTML = "";
@@ -405,13 +400,10 @@ describe("提交区", () => {
     expect(document.querySelector(".composer-head .composer-count")?.textContent).toBe("摘要 6/72");
   });
 
-  it("字数提示和「全部暂存」同时成立时都在，互不顶掉", async () => {
-    renderDraft({ paths: [], value: "x".repeat(41), stageableCount: 10 });
+  it("字数提示和暂存提示同时成立时都在，互不顶掉", () => {
+    renderDraft({ paths: [], value: "x".repeat(41) });
     expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
     expect(document.querySelector(".composer-count")?.textContent).toBe("摘要 41/72");
-    await fireEvent.click(screen.getByRole("button", { name: "全部暂存 10" }));
-    expect(document.querySelector(".composer-count")?.textContent, "点按钮不改写已显示的字数").toBe("摘要 41/72");
-    // 有暂存文件时不再提供「全部暂存」，计数照旧在。
     document.body.innerHTML = "";
     renderDraft({ value: "x".repeat(41) });
     expect(document.querySelector(".composer-inline-action")).toBeNull();
@@ -645,7 +637,7 @@ describe("提交区", () => {
       const onInput = vi.fn();
       render(CommitDraft, {
         target: host,
-        props: { branch: "main", scope: "s", paths: ["a.ts"], value: "", disabled: false, onInput, onBlur: () => {}, onCommit: () => {}, onScope: () => {}, onStageAll: () => {} },
+        props: { branch: "main", scope: "s", paths: ["a.ts"], value: "", disabled: false, onInput, onBlur: () => {}, onCommit: () => {}, onScope: () => {} },
       });
       await fireEvent.focus(message());
       const chip = screen.getByRole("button", { name: "插入前缀 fix:" });

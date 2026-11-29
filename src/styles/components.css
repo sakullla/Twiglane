@@ -1866,10 +1866,12 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .merge-review-filter { flex: none; padding: var(--space-8); }
 .merge-review-list { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--space-6) var(--space-6); outline: none; }
 .merge-review-list:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
-.merge-entry { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: var(--space-6) var(--space-8); border-radius: var(--radius); cursor: pointer; transition: background var(--duration-fast) var(--ease); }
+.merge-entry { position: relative; display: flex; align-items: center; gap: var(--space-8); min-height: 48px; padding: var(--space-6) var(--space-8); border-radius: var(--radius); cursor: pointer; transition: background var(--duration-fast) var(--ease); }
 .merge-entry.file { min-height: 40px; }
 .merge-entry:hover { background: var(--hover); }
-.merge-entry[aria-selected="true"] { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.merge-entry[aria-selected="true"] { background: var(--accent-soft); }
+/* T4 视觉统一：选中行与改动、历史、审查目录同一枚左侧强调条，不再各用一种（内阴影 / 无条）。 */
+.merge-entry[aria-selected="true"]::before { content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 2.5px; border-radius: var(--radius-hair); background: var(--accent); }
 .merge-entry .avatar { width: 24px; height: 24px; font-size: var(--text-xs); flex: none; }
 .merge-entry-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .merge-entry-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--fg); }
@@ -2452,6 +2454,7 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .file-tree-row.selected { background: var(--accent-softer); }
 .file-tree-row.selected:hover, .file-tree-row.active { background: var(--accent-soft); }
 .file-tree-row.active .tree-name { font-weight: var(--weight-medium); }
+.file-tree-row.active::before { content: ""; position: absolute; left: -1px; top: 6px; bottom: 6px; width: 2.5px; border-radius: var(--radius-hair); background: var(--accent); }
 .file-tree:focus-visible .file-tree-row.active { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
 .file-tree-row.segment { color: var(--fg-muted); }
 .file-tree-row.ignored .tree-name { color: var(--fg-subtle); }

@@ -3,7 +3,7 @@
   import { createQuietActivity } from "../quiet-activity";
   import { MODIFIER_LABEL } from "../brand";
   import { CONTEXT_EXPAND_STEP, HUNK_LAST, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
-  import { clearDiffFilterRules, diffPrefs, hasActiveDiffFilters, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
+  import { clearDiffFilterRules, DEFAULT_WHITESPACE_MODE, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
   import { rememberScroll } from "../checkout-context";
@@ -87,6 +87,14 @@
     /** embedded：块重新挂载时恢复的横向位置，以及位置变化的上报。 */
     scrollX?: number;
     onScrollX?: (left: number) => void;
+    /**
+     * embedded：外层统一的横向位置。传入后本块不再是可滚动容器、也不画自己的横条，
+     * 横向只跟着这个值走（触控板横滑、Shift+滚轮与外层唯一的横条都改这一个值）。
+     * 这样整列文件只有一个纵向滚动和一个横向滚动，WebKit 不会把纵向手势锁在某个块上。
+     */
+    sharedX?: number | null;
+    /** embedded + sharedX：上报本块还能横向滚多远（像素），外层取最大值画横条。 */
+    onTrack?: (maxScroll: number) => void;
     /** 工作区的改动文件数。为 0 时右侧空状态说「没有改动」，不再让用户去找一个不存在的文件。 */
     fileCount?: number;
     /** 差异读取失败后的重试入口；单文件视图才传，多文件视图按块自己重读。 */
@@ -200,6 +208,8 @@
     layout,
     scrollX = 0,
     onScrollX,
+    sharedX = null,
+    onTrack,
     fileCount,
     onRetry,
     onHunkNav,
@@ -268,6 +278,8 @@
     ),
   );
   let activeFilterRules = $derived(hasActiveDiffFilters(diffPrefs));
+  /** 偏离默认的比对规则：只有这时才在工具条上常驻提示。 */
+  let customFilterRules = $derived(hasCustomDiffFilters(diffPrefs));
   let whitespaceFilter = $derived<WhitespaceFilter>(
     activeFilterRules && canFilterWhitespace
       ? filterDiffHunks(shown.lines, {
@@ -288,7 +300,7 @@
     else if (diffPrefs.whitespaceMode === "all") parts.push("忽略纯空白改动");
     if (diffPrefs.ignoreBlankLines) parts.push("忽略纯空行");
     if (diffPrefs.ignoreCase) parts.push("忽略大小写");
-    return parts.join("、") || "当前过滤条件";
+    return parts.join("、") || "精确比对";
   });
   /* 过滤后仍然保持 origin 与行一一对应：右键按块操作还要按原始下标找块。 */
   let view = $derived.by(() => {
@@ -541,6 +553,33 @@
     const origin = lines[index]?.originIndex;
     return origin === null || origin === undefined ? null : (hunksByStart.get(origin) ?? null);
   }
+  /**
+   * 吸顶块头：读长块时块头早已滚出视口，「暂存此块 / 放弃此块」和「第几行」都看不见了。
+   * 视口顶上那一行所在块的块头已经滚过去时，在差异区顶部浮一条同样的块头，鼠标不用回滚就能操作；
+   * 点块头文字回到这一块开头。嵌入的多文件块各自很短，不画这条。
+   */
+  let stuckHunk = $derived.by<{ row: number; index: number } | null>(() => {
+    if (embedded || !currentDiff || lines.length === 0) return null;
+    const top = Math.floor(rowSpace(scrollTop) / ROW_HEIGHT);
+    if (top <= 0) return null;
+    if (renderMode === "split") {
+      for (let at = Math.min(top, sideRows.length - 1); at >= 0; at -= 1) {
+        const row = sideRows[at];
+        if (!row.span) continue;
+        const kind = row.left?.kind;
+        if (kind === "hunk") return at === top || row.left?.index === undefined ? null : { row: at, index: row.left.index };
+        if (kind === "expand") return null;
+      }
+      return null;
+    }
+    for (let at = Math.min(top, lines.length - 1); at >= 0; at -= 1) {
+      const kind = lines[at].kind;
+      if (kind === "hunk") return at === top ? null : { row: at, index: at };
+      if (kind === "expand") return null;
+    }
+    return null;
+  });
+
   let parts = $derived(selection ? splitPath(selection.path) : null);
   let showStats = $derived(Boolean(currentDiff));
 
@@ -1021,21 +1060,20 @@
       rule("ignore-eol", "忽略换行符差异（CRLF ↔ LF）", diffPrefs.whitespaceMode === "eol", toggleIgnoreEol,
         specials.eolOnlyHunks > 0 ? `检测到 ${specials.eolOnlyHunks} 处仅换行符不同的改动` : undefined),
       rule("ignore-trailing-ws", "忽略行尾空白", diffPrefs.whitespaceMode === "trailing",
-        () => setWhitespaceMode(diffPrefs.whitespaceMode === "trailing" ? "none" : "trailing")),
+        () => setWhitespaceMode(diffPrefs.whitespaceMode === "trailing" ? DEFAULT_WHITESPACE_MODE : "trailing")),
       rule("ignore-ws-change", "忽略空白数量变化", diffPrefs.whitespaceMode === "change",
-        () => setWhitespaceMode(diffPrefs.whitespaceMode === "change" ? "none" : "change")),
+        () => setWhitespaceMode(diffPrefs.whitespaceMode === "change" ? DEFAULT_WHITESPACE_MODE : "change")),
       rule("hide-whitespace", "忽略纯空白改动", diffPrefs.hideWhitespaceOnly, toggleHideWhitespaceOnly,
         whitespaceFilter.hunks.size > 0 && diffPrefs.hideWhitespaceOnly ? `已隐藏 ${whitespaceFilter.hunks.size} 处只改了空白的改动` : undefined),
       rule("ignore-blank-lines", "忽略纯空行改动", diffPrefs.ignoreBlankLines, toggleIgnoreBlankLines),
       rule("ignore-case", "忽略大小写差异", diffPrefs.ignoreCase, toggleIgnoreCase),
     ];
   });
-  let activeRuleCount = $derived(ruleTools.filter((tool) => tool.pressed).length);
   /** 二级页的条目：返回、规则，以及有规则生效时的一键恢复。 */
   let ruleViewTools = $derived.by<DiffTool[]>(() => [
     { id: "rules-back", label: "返回", icon: "chevron-left", keepOpen: true, run: () => { moreView = "root"; moreActive = 0; } },
     ...ruleTools,
-    ...(activeRuleCount > 0
+    ...(customFilterRules
       ? [{ id: "rules-reset", label: "恢复默认比对", icon: "x" as IconName, keepOpen: true, run: clearDiffFilterRules }]
       : []),
   ]);
@@ -1078,9 +1116,9 @@
           id: "compare-rules",
           label: "比对规则",
           icon: "filter",
-          pressed: activeRuleCount > 0,
-          state: activeRuleCount > 0 ? `已开启 ${activeRuleCount} 项` : "默认",
-          note: activeRuleCount > 0 ? activeFilterSummary : "换行符、空白、空行与大小写",
+          pressed: customFilterRules,
+          state: customFilterRules ? "已调整" : "默认",
+          note: activeFilterSummary,
           submenu: true,
           keepOpen: true,
           run: () => { moreView = "rules"; moreActive = 0; },
@@ -1155,7 +1193,7 @@
     return moreView === "rules" ? ruleViewTools : overflowTools;
   });
   let pressedToolCount = $derived(
-    overflowTools.filter((tool) => tool.pressed && !tool.submenu).length + activeRuleCount,
+    overflowTools.filter((tool) => tool.pressed && !tool.submenu).length + (customFilterRules ? 1 : 0),
   );
   let moreLabel = $derived(
     pressedToolCount > 0 ? `更多差异工具（${pressedToolCount} 项已开启）` : "更多差异工具",
@@ -1423,6 +1461,7 @@
     const measure = () => {
       trackWidth = node.scrollWidth;
       trackView = node.clientWidth;
+      if (shared && !split) onTrack?.(Math.max(0, node.scrollWidth - node.clientWidth));
       if (restoring === null) return;
       node.scrollLeft = restoring;
       if (node.scrollLeft === restoring) restoring = null;
@@ -1461,6 +1500,22 @@
     };
   });
 
+  /* 外层统一横向：把同一个位置写进本块（统一视图写滚动容器，并排视图写两栏的标尺条），浏览器按各自宽度钳住。 */
+  let shared = $derived(embedded && sharedX !== null);
+  $effect(() => {
+    const x = sharedX;
+    const node = scroller;
+    const isSplit = split;
+    const bars = [leftBar, rightBar];
+    if (!embedded || x === null || !node) return;
+    if (isSplit) {
+      if (bars[0]) { bars[0].scrollLeft = x; setSideX("l", bars[0].scrollLeft); }
+      if (bars[1]) { bars[1].scrollLeft = x; setSideX("r", bars[1].scrollLeft); }
+    } else if (node.scrollLeft !== x) {
+      node.scrollLeft = x;
+    }
+  });
+
   /* 并排视图：两栏的横向位置写在滚动容器上（--code-xl / --code-xr），两条滚动条各管一栏。 */
   function setSideX(side: "l" | "r", left: number) {
     scroller?.style.setProperty(`--code-x${side}`, `${left}px`);
@@ -1474,6 +1529,10 @@
       gutter = Math.max(0, node.offsetWidth - node.clientWidth);
       const next = { left: (leftBar?.scrollWidth ?? 0) > (leftBar?.clientWidth ?? 0) + 1, right: (rightBar?.scrollWidth ?? 0) > (rightBar?.clientWidth ?? 0) + 1 };
       if (next.left !== overflow.left || next.right !== overflow.right) overflow = next;
+      if (shared) {
+        const reach = (bar: HTMLDivElement | null) => Math.max(0, (bar?.scrollWidth ?? 0) - (bar?.clientWidth ?? 0));
+        onTrack?.(Math.max(reach(leftBar), reach(rightBar)));
+      }
       setSideX("l", leftBar?.scrollLeft ?? 0);
       setSideX("r", rightBar?.scrollLeft ?? 0);
     };
@@ -1501,7 +1560,8 @@
 
   /** 触控板横向滑动或 Shift+滚轮：指针在哪一栏就滚哪一栏，纵向滚动照常交给浏览器。 */
   function onSplitWheel(event: WheelEvent) {
-    if (!split || !scroller) return;
+    // 统一横向时由外层处理横滑：这里不拦，事件冒泡上去。
+    if (!split || !scroller || shared) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.shiftKey ? event.deltaY : 0;
     if (delta === 0) return;
     const rect = scroller.getBoundingClientRect();
@@ -2033,7 +2093,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section class="diff dense" class:embedded aria-label="差异详情" tabindex="-1" bind:this={root} title={cramped ? "窗口太窄，暂时使用统一视图" : undefined} onkeydown={onSectionKey}>
+<section class="diff dense" class:embedded class:shared-x={shared} aria-label="差异详情" tabindex="-1" bind:this={root} title={cramped ? "窗口太窄，暂时使用统一视图" : undefined} onkeydown={onSectionKey}>
   {#if !embedded}
   <!-- 工具条分三段：文件位置/身份 → 能对这个文件做什么 → 怎么显示。同段靠在一起，
        段与段之间一条装饰竖线，扫视顺序与操作顺序一致（先认出文件，再选动作，最后是布局）。
@@ -2251,14 +2311,14 @@
             class="diff-ws-note diff-ws-note-btn"
             data-diff-trimmed
             title={`${whitespaceFilter.lines} 行按「${activeFilterSummary}」规则已隐藏；点击显示全部差异`}
-            onclick={clearDiffFilterRules}
+            onclick={showAllDiffChanges}
           >已隐藏 {whitespaceFilter.hunks.size} 处</button>
-        {:else if activeFilterRules && canFilterWhitespace}
+        {:else if customFilterRules && canFilterWhitespace}
           <button
             type="button"
             class="diff-rule-pill"
             data-diff-rule-active
-            title={`当前生效比对规则：${activeFilterSummary}；点击清除过滤规则`}
+            title={`当前比对规则：${activeFilterSummary}；点击恢复默认`}
             onclick={clearDiffFilterRules}
           ><Icon name="filter" size={11} /><span>{activeFilterSummary}</span><Icon name="x" size={10} /></button>
         {/if}
@@ -2277,7 +2337,6 @@
         <button
           type="button"
           class="icon-btn sm diff-more-btn"
-          data-active={pressedToolCount > 0 ? "true" : undefined}
           aria-label={moreLabel}
           aria-haspopup="listbox"
           aria-expanded={moreOpen}
@@ -2403,7 +2462,7 @@
       <span class="empty-icon"><Icon name="filter" size={24} /></span>
       <strong>差异已被当前过滤条件隐藏</strong>
       <p>{whitespaceFilter.hunks.size} 个改动块按「{activeFilterSummary}」没有显示。</p>
-      <button type="button" class="btn btn-secondary btn-sm" onclick={clearDiffFilterRules}>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={showAllDiffChanges}>
         {diffPrefs.hideWhitespaceOnly && !diffPrefs.ignoreBlankLines && !diffPrefs.ignoreCase ? "显示空白改动" : "显示全部差异"}
       </button>
     </div>
@@ -2478,6 +2537,40 @@
         <Icon name="alert-circle" size={14} />
         <span class="infobar-text">{expandError}</span>
         <button type="button" class="btn btn-ghost btn-sm" onclick={() => (expandError = null)}>关闭</button>
+      </div>
+    {/if}
+    {#if stuckHunk && lines[stuckHunk.index]}
+      {@const stuck = stuckHunk}
+      {@const caption = hunkCaption(lines[stuck.index].text)}
+      {@const hunk = !readOnly && !fullFile ? hunkForLine(stuck.index) : null}
+      <div class="hunk-sticky-anchor">
+        <div class="hunk-sticky" data-hunk-sticky>
+          <button type="button" class="hunk-sticky-caption" title="回到这一块的开头" onclick={() => applyScroll(rowTop(stuck.row))}>
+            <Icon name="chevron-up" size={12} />
+            <span class="hunk-at">{caption.at}</span>
+            {#if caption.context}<span class="hunk-context">{caption.context}</span>{/if}
+          </button>
+          {#if hunk}
+            <span class="hunk-actions">
+              {#if showHunkDiscard}
+                <button
+                  type="button"
+                  class="btn btn-sm hunk-btn btn-danger-soft"
+                  disabled={disabled || !hunk.stageable || Boolean(discardBlocker)}
+                  title={discardBlocker ?? (!hunk.stageable ? hunkStageTitle(hunk) : "放弃这一块未暂存修改（将弹出确认）")}
+                  onclick={() => requestDiscardHunk(hunk)}
+                >放弃此块</button>
+              {/if}
+              <button
+                type="button"
+                class={`btn btn-sm hunk-btn ${hunk.stageable ? "btn-secondary" : "btn-ghost"}`}
+                disabled={disabled || !hunk.stageable}
+                title={hunkStageTitle(hunk)}
+                onclick={() => onStageHunk(hunk)}
+              >{hunkLabel(hunk)}</button>
+            </span>
+          {/if}
+        </div>
       </div>
     {/if}
     <div
@@ -2864,7 +2957,7 @@
     </div>
     {#if split}
       <!-- 两栏各一条横向滚动条，按代码栏（行号之后）对齐；内容是本栏的隐藏标尺，宽度由浏览器实测。 -->
-      <div class="split-hbars" class:collapsed={!overflow.left && !overflow.right} style={`padding-right:${gutter}px`} aria-hidden="true">
+      <div class="split-hbars" class:collapsed={shared || (!overflow.left && !overflow.right)} style={`padding-right:${gutter}px`} aria-hidden="true">
         <div class="split-hbar-cell">
           <div class="split-hbar" tabindex="-1" bind:this={leftBar} onscroll={(event) => setSideX("l", event.currentTarget.scrollLeft)}>
             <div class="split-ruler">{#each leftRuler as line, i (i)}<span data-text={line.text} style={rulerPadding(line)}></span>{/each}</div>
@@ -2877,7 +2970,7 @@
         </div>
       </div>
     {/if}
-    {#if embedded && !split && trackWidth > trackView}
+    {#if embedded && !shared && !split && trackWidth > trackView}
       <div class="diff-hbar" aria-hidden="true" tabindex="-1" bind:this={hbar}><div style={`width:${trackWidth}px`}></div></div>
     {/if}
     {#if currentDiff.offset + currentDiff.lines.length < currentDiff.totalLines}

@@ -1503,8 +1503,9 @@ describe("差异空白显示与纯空白过滤（T3）", () => {
   it("比对规则收在二级页：一级只有入口，规则连改不关菜单，搜索可直达", async () => {
     render(DiffView, { props: base() });
     await fireEvent.click(moreTrigger());
-    const options = () => within(toolsDialog()).getAllByRole("option").map((item) => item.textContent ?? "");
-    expect(options().some((text) => text.includes("忽略"))).toBe(false);
+    // 一级只放入口：没有任何一条「忽略…」规则本身（入口的说明里会写当前生效的规则）。
+    const options = () => [...toolsDialog().querySelectorAll(".diff-tool-name")].map((item) => item.textContent ?? "");
+    expect(options().some((text) => text.startsWith("忽略"))).toBe(false);
     const entry = within(toolsDialog()).getByRole("option", { name: /^比对规则/ });
     expect(entry.textContent).toContain("默认");
     await fireEvent.click(entry);
@@ -1514,8 +1515,12 @@ describe("差异空白显示与纯空白过滤（T3）", () => {
     expect(within(toolsDialog()).getByRole("option", { name: /^忽略行尾空白/ }).getAttribute("aria-selected")).toBe("true");
     expect(within(toolsDialog()).getByRole("option", { name: /^恢复默认比对/ })).toBeTruthy();
     await fireEvent.click(within(toolsDialog()).getByRole("option", { name: /^返回/ }));
-    expect(within(toolsDialog()).getByRole("option", { name: /^比对规则/ }).textContent).toContain("已开启 2 项");
-    expect(moreTrigger().getAttribute("aria-label")).toContain("2 项已开启");
+    // 规则偏离默认时一级入口写「已调整」并列出生效规则；触发按钮不画圆点，只在可访问名里说明。
+    const adjusted = within(toolsDialog()).getByRole("option", { name: /^比对规则/ });
+    expect(adjusted.textContent).toContain("已调整");
+    expect(adjusted.textContent).toContain("忽略行尾空白、忽略大小写");
+    expect(moreTrigger().getAttribute("aria-label")).toContain("1 项已开启");
+    expect(moreTrigger().getAttribute("data-active")).toBeNull();
     // 搜索跨两级，直接列出规则本身。
     await fireEvent.input(within(toolsDialog()).getByRole("combobox", { name: "搜索差异工具" }), { target: { value: "空行" } });
     expect(within(toolsDialog()).getByRole("option", { name: /^忽略纯空行改动/ })).toBeTruthy();
@@ -1576,7 +1581,8 @@ describe("差异空白显示与纯空白过滤（T3）", () => {
       expect(screen.queryByRole("button", { name: "忽略纯空白改动" })).toBeNull();
       const note = document.querySelector<HTMLButtonElement>("button[data-diff-trimmed]");
       expect(note?.textContent).toContain("已隐藏 1 处");
-      expect(screen.getByRole("button", { name: /更多差异工具/ }).getAttribute("data-active")).toBe("true");
+      // 不画圆点：「已隐藏 N 处」本身就是提示。
+      expect(screen.getByRole("button", { name: /更多差异工具/ }).getAttribute("data-active")).toBeNull();
       await fireEvent.click(note!);
       expect(diffPrefs.hideWhitespaceOnly).toBe(false);
       expect(screen.getByText(codeLine("  const indent = 1;"))).toBeTruthy();
@@ -2532,7 +2538,7 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
     expect(space.style.height).toBe(`${2000 * 18}px`);
   });
 
-  describe("吸底横向滚动条（R21）", () => {
+  describe("整列统一横向滚动（R21）", () => {
     let widths: ReturnType<typeof vi.spyOn>[] = [];
 
     beforeEach(() => {
@@ -2545,48 +2551,60 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
 
     afterEach(() => widths.forEach((spy) => spy.mockRestore()));
 
-    const blockOf = () => document.querySelector<HTMLElement>('.multi-file[data-path="gen/file-0.ts"]')!;
+    const blockOf = (index = 0) => document.querySelector<HTMLElement>(`.multi-file[data-path="gen/file-${index}.ts"]`)!;
+    const codes = () => [...document.querySelectorAll<HTMLElement>(".multi-file .diff-scroll")];
     const waitBar = () => waitFor(() => {
-      const bar = blockOf()?.querySelector<HTMLElement>(".diff-hbar");
+      const bar = document.querySelector<HTMLElement>(".multi-stack > .stack-hbar");
       expect(bar).toBeTruthy();
+      expect(codes().length).toBe(2);
       return bar!;
     });
 
-    it("代理条内宽等于本块 scrollWidth，与差异区双向同步", async () => {
+    it("整列只有一条横条：块内不再各自画横条，拖横条时所有块一起移动", async () => {
       render(MultiFileDiff, { props: props({ rows: rowsOf(2) }) });
       const bar = await waitBar();
-      const code = blockOf().querySelector<HTMLElement>(".diff-scroll")!;
-      expect((bar.firstElementChild as HTMLElement).style.width).toBe("2400px");
+      expect(document.querySelector(".diff-hbar")).toBeNull();
+      expect(document.querySelectorAll(".stack-hbar")).toHaveLength(1);
+      // 横向可滚距离取最长的块：2400 - 800。
+      expect(Number.parseInt((bar.firstElementChild as HTMLElement).style.width, 10)).toBeGreaterThanOrEqual(1600);
+      expect(document.querySelector(".diff.embedded")?.classList.contains("shared-x")).toBe(true);
 
-      code.scrollLeft = 300;
-      await fireEvent.scroll(code);
-      expect(bar.scrollLeft).toBe(300);
       bar.scrollLeft = 640;
       await fireEvent.scroll(bar);
-      expect(code.scrollLeft).toBe(640);
+      await waitFor(() => expect(codes().map((code) => code.scrollLeft)).toEqual([640, 640]));
     });
 
-    it("没有长行时不显示代理条", async () => {
+    it("触控板横滑在整列上移动，纵向滚动不被拦截", async () => {
+      render(MultiFileDiff, { props: props({ rows: rowsOf(2) }) });
+      const bar = await waitBar();
+      const stack = document.querySelector<HTMLElement>(".multi-stack-scroll")!;
+      const sideways = new WheelEvent("wheel", { deltaX: 300, deltaY: 4, bubbles: true, cancelable: true });
+      codes()[1].dispatchEvent(sideways);
+      expect(sideways.defaultPrevented).toBe(true);
+      await waitFor(() => expect(codes().map((code) => code.scrollLeft)).toEqual([300, 300]));
+      expect(bar.scrollLeft).toBe(300);
+      const down = new WheelEvent("wheel", { deltaX: 0, deltaY: 120, bubbles: true, cancelable: true });
+      stack.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(false);
+    });
+
+    it("没有长行时不显示横条", async () => {
       widths[0].mockReturnValue(800);
       render(MultiFileDiff, { props: props({ rows: rowsOf(1) }) });
       await waitFor(() => expect(document.querySelector("[data-diff-row]")).toBeTruthy());
+      expect(document.querySelector(".stack-hbar")).toBeNull();
       expect(document.querySelector(".diff-hbar")).toBeNull();
     });
 
-    it("块卸载再挂载时恢复横向位置，代理条跟着恢复", async () => {
+    it("块收起再展开时接着整列的横向位置", async () => {
       render(MultiFileDiff, { props: props({ rows: rowsOf(2) }) });
-      await waitBar();
-      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-      const code = blockOf().querySelector<HTMLElement>(".diff-scroll")!;
-      code.scrollLeft = 520;
-      await fireEvent.scroll(code);
-
+      const bar = await waitBar();
+      bar.scrollLeft = 520;
+      await fireEvent.scroll(bar);
       await fireEvent.click(screen.getByRole("button", { name: "收起 gen/file-0.ts" }));
       await waitFor(() => expect(blockOf().querySelector(".diff-scroll")).toBeNull());
       await fireEvent.click(screen.getByRole("button", { name: "展开 gen/file-0.ts" }));
-      const bar = await waitBar();
-      await waitFor(() => expect(blockOf().querySelector<HTMLElement>(".diff-scroll")!.scrollLeft).toBe(520));
-      await waitFor(() => expect(bar.scrollLeft).toBe(520));
+      await waitFor(() => expect(blockOf().querySelector<HTMLElement>(".diff-scroll")?.scrollLeft).toBe(520));
     });
   });
 
@@ -3293,9 +3311,9 @@ describe("差异工具条随面板宽度收敛（R2）", () => {
       await tick();
       expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true");
       // 900 属于中间档：布局回到直接可见；显示偏好与文件工具仍在溢出里，
-      // 溢出入口用圆点和标签说明里面有开关在生效。
+      // 溢出入口不画圆点，只在可访问名里说明有开关在生效。
       expect(screen.queryByRole("button", { name: "显示空白字符" })).toBeNull();
-      expect(trigger().getAttribute("data-active")).toBe("true");
+      expect(trigger().getAttribute("data-active")).toBeNull();
       expect(trigger().getAttribute("aria-label")).toContain("1 项已开启");
       expect(screen.queryByRole("button", { name: "此文件历史" })).toBeNull();
 
@@ -3767,5 +3785,40 @@ describe("差异逐行选择交互：Shift 连选与 Esc 退出", () => {
       expect(entry.getAttribute("title")).toContain(c.expected);
       await fireEvent.keyDown(m, { key: "Escape" });
     }
+  });
+});
+
+describe("吸顶块头：长块的块头滚出视口后仍可操作", () => {
+  const hunkLines = [
+    { kind: "hunk" as const, text: "@@ -1,60 +1,60 @@ function demo()", oldNo: null, newNo: null, hunkIndex: 0 },
+    ...Array.from({ length: 60 }, (_, index) => ({ kind: "add" as const, text: `+line-${index}`, oldNo: null, newNo: index + 1, hunkIndex: 0 })),
+  ];
+  const longDiff: DiffResponse = {
+    generation: 9, path: "long.txt", staged: false, binary: false, text: null, summary: "", additions: 60, deletions: 0,
+    complete: true, truncated: false, snapshot: "long-snap", offset: 0, totalLines: hunkLines.length,
+    hunks: [{ index: 0, header: "@@ -1,60 +1,60 @@ function demo()", complete: true, stageable: true, startLine: 0, lineCount: 61 }],
+    lines: hunkLines,
+  };
+
+  beforeEach(() => resetDiffPrefs());
+
+  it("块头可见时不画；滚过块头后浮出同一块的位置与暂存入口，点块头回到块首", async () => {
+    const onStageHunk = vi.fn();
+    render(DiffView, { props: { selection: { path: "long.txt", side: "unstaged" as const }, diff: longDiff, error: null, loading: false, disabled: false, onStageHunk, onLoadMore: () => {} } });
+    await tick();
+    expect(document.querySelector("[data-hunk-sticky]")).toBeNull();
+    const scroller = document.querySelector<HTMLElement>(".diff-scroll")!;
+    scroller.scrollTop = 18 * 10;
+    await fireEvent.scroll(scroller);
+    const sticky = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>("[data-hunk-sticky]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    expect(sticky.textContent).toContain("function demo()");
+    await fireEvent.click(within(sticky).getByRole("button", { name: "暂存此块" }));
+    expect(onStageHunk).toHaveBeenCalledWith(expect.objectContaining({ index: 0 }));
+    await fireEvent.click(within(sticky).getByTitle("回到这一块的开头"));
+    expect(scroller.scrollTop).toBe(0);
   });
 });

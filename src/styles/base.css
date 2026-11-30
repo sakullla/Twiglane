@@ -18,6 +18,10 @@ body {
 }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
+/* 界面控件不参与文字选择：双击行、连点按钮、从列表拖过时不会出现零碎的蓝色选区。
+   正文、代码、提交说明等阅读内容不在此列，照常可选可复制。 */
+button, summary, [role="option"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="treeitem"], .segmented { -webkit-user-select: none; user-select: none; }
+img, svg { -webkit-user-drag: none; }
 h1, h2, h3, p { margin: 0; }
 :focus { outline: none; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-sm); }

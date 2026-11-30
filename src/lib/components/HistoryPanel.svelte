@@ -1812,6 +1812,7 @@
     fit={(width) => fitFilesWidth(width, splitWidth)}
     onResize={(width) => (filesWidth = width)}
     onCommit={saveFilesWidth}
+    reset={DEFAULT_FILES_WIDTH}
   />
 {/snippet}
 
@@ -2468,21 +2469,17 @@
         <header class="commit-head detail-head">
           <div class="commit-head-main">
             <h2 class="commit-title">{detail.commit.summary}</h2>
-            {#if bodyRest}
-              <div class="commit-body-row" class:open={bodyOpen}>
-                <pre class="commit-body" class:clamped={!bodyOpen} bind:this={bodyEl} title={bodyOpen ? undefined : bodyRest}>{bodyOpen ? bodyRest : bodyPreview}</pre>
-                {#if bodyOpen || bodyClipped}
-                  <button type="button" class="btn btn-ghost btn-sm commit-body-toggle" onclick={() => (bodyOpen = !bodyOpen)}>
-                    <Icon name="chevron-down" size={12} class={bodyOpen ? "flip" : ""} />{bodyOpen ? "收起说明" : "展开完整说明"}
-                  </button>
-                {/if}
-              </div>
-            {/if}
+            <!-- 一行说清「谁、何时、从哪来、在哪」：邮箱与精确时间收进悬停提示，
+                 所在分支并入同一行并去掉与引用重复的分支，头部只占两行，把高度让给差异。 -->
             <div class="commit-byline">
-              <span class="avatar" style={`--hue:${hueOf(detail.commit.authorName)}`} aria-hidden="true">{initialOf(detail.commit.authorName)}</span>
-              <strong>{detail.commit.authorName}</strong>
-              <span class="commit-email">{detail.commit.authorEmail}</span>
-              <span title={formatAuthoredAt(detail.commit.authoredAt)}>{relativeTime(detail.commit.authoredAt, historyNow)} · {formatAuthoredAt(detail.commit.authoredAt)}</span>
+              <span class="commit-author" title={`${detail.commit.authorName} <${detail.commit.authorEmail}>`}>
+                <span class="avatar" style={`--hue:${hueOf(detail.commit.authorName)}`} aria-hidden="true">{initialOf(detail.commit.authorName)}</span>
+                <strong>{detail.commit.authorName}</strong>
+                <span class="commit-email">{detail.commit.authorEmail}</span>
+              </span>
+              <span class="byline-sep" aria-hidden="true"></span>
+              <time class="commit-time" title={formatAuthoredAt(detail.commit.authoredAt)}>{relativeTime(detail.commit.authoredAt, historyNow)}<span class="commit-time-abs"> · {formatAuthoredAt(detail.commit.authoredAt)}</span></time>
+              <span class="byline-sep" aria-hidden="true"></span>
               <span class="commit-parents">
                 {#if detail.root || detail.commit.parents.length === 0}
                   {parentCaption(detail.commit.parents, detail.root)}
@@ -2531,8 +2528,27 @@
                   </span>
                 {/each}
               {/if}
+              <CommitBranches
+                {active}
+                repo={opened.summary.path}
+                oid={detail.commit.oid}
+                generation={opened.generation}
+                currentBranch={opened.snapshot.branch.name}
+                exclude={pills.flatMap((pill) => pill.kind === "branch" ? [pill.name, ...(pill.remote ? [`${pill.remote}/${pill.name}`] : [])] : pill.kind === "remote" ? [pill.name] : [])}
+                {nextId}
+                {onGeneration}
+              />
             </div>
-            <CommitBranches {active} repo={opened.summary.path} oid={detail.commit.oid} generation={opened.generation} currentBranch={opened.snapshot.branch.name} {nextId} {onGeneration} />
+            {#if bodyRest}
+              <div class="commit-body-row" class:open={bodyOpen}>
+                <pre class="commit-body" class:clamped={!bodyOpen} bind:this={bodyEl} title={bodyOpen ? undefined : bodyRest}>{bodyOpen ? bodyRest : bodyPreview}</pre>
+                {#if bodyOpen || bodyClipped}
+                  <button type="button" class="btn btn-ghost btn-sm commit-body-toggle" onclick={() => (bodyOpen = !bodyOpen)}>
+                    <Icon name="chevron-down" size={12} class={bodyOpen ? "flip" : ""} />{bodyOpen ? "收起说明" : "展开完整说明"}
+                  </button>
+                {/if}
+              </div>
+            {/if}
             {#if parentJumpNotice}
               <div class="commit-parent-notice" role="status" data-parent-jump-notice>
                 <Icon name="info" size={13} />

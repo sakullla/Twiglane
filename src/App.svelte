@@ -152,7 +152,7 @@
   import ProjectManager from "./lib/components/ProjectManager.svelte";
   import SelectMenu, { type SelectMenuOption } from "./lib/components/SelectMenu.svelte";
   import { projectInitial } from "./lib/workspaces";
-  import { checkoutKey, projectLocationRepo, projectMemberForCheckout, projectRepos, type Projects, type WorkspaceCheckout, type WorkspacePreview, type WorkspaceRepository } from "./lib/workspaces";
+  import { checkoutKey, projectLocationRepo, projectMemberForCheckout, projectRepos, withoutProjectLocation, type Projects, type WorkspaceCheckout, type WorkspacePreview, type WorkspaceRepository } from "./lib/workspaces";
   import { CheckoutContexts } from "./lib/checkout-context";
   import RepoSwitcher from "./lib/components/RepoSwitcher.svelte";
   import ScopeModal from "./lib/components/ScopeModal.svelte";
@@ -4514,10 +4514,28 @@
         if (switchBlocked(commandState)) { notice(switchBlockedReason(commandState)); return; }
         if ((await flushDraft(path)) === false) return;
       }
-      if (isRemoteRepositoryKey(path)) {
-        recent = await api.forgetRecent(path);
-      } else {
-        replaceLocalRecents(await api.forgetRecent(path));
+      // 选中项目时切换器列的是项目名单：只删最近记录那一行会原样留在列表里。
+      // 先改名单（目录不存在也能移除），再顺手清掉最近记录。
+      const project = selectedProject;
+      const nextManifest = project
+        ? withoutProjectLocation(project.manifest, path, projects.hostId, remoteProjectHosts, projectCheckout)
+        : null;
+      if (project && nextManifest) {
+        if (project.error) {
+          notice("项目清单需要先刷新或重新预览，确认来源后才能修改名单。", "warn");
+          return;
+        }
+        acceptProjects(await api.workspaceUpdate(nextManifest, nextManifest.revision));
+      }
+      if (recent.some((item) => item.path === path)) {
+        if (isRemoteRepositoryKey(path)) {
+          recent = await api.forgetRecent(path);
+        } else {
+          replaceLocalRecents(await api.forgetRecent(path));
+        }
+      }
+      if (project && nextManifest && opened?.summary.path !== path) {
+        notice(`已从项目移除 ${parseRemoteRepositoryKey(path)?.path.split("/").pop() ?? path.split(/[\\/]/).pop()}，磁盘上的目录未改动。`);
       }
       if (opened?.summary.path === path) {
         if (!isRemoteRepositoryKey(path)) await api.closeRepository();
@@ -4918,9 +4936,12 @@
     entries.push({ id: "git-changes", label: "查看改动", icon: "file-diff", disabledReason: blocked, run: openThen(() => { closeTask(); showChanges(); }) });
     entries.push({ id: "git-history", label: "查看提交历史", icon: "history", disabledReason: blocked, run: openThen(() => { closeTask(); showHistory(); }) });
     // 「从列表移除」只对最近列表里的仓库有意义：总览也会列出枚举出来的附属工作区。
-    if (recent.some((item) => item.path === repo.path)) {
+    const inProject = selectedProject
+      ? withoutProjectLocation(selectedProject.manifest, repo.path, projects.hostId, remoteProjectHosts, projectCheckout) !== null
+      : false;
+    if (inProject || recent.some((item) => item.path === repo.path)) {
       entries.push({ separator: true });
-      entries.push({ id: "forget", label: "从最近列表移除", icon: "x", danger: true, run: () => void forget(repo.path) });
+      entries.push({ id: "forget", label: inProject ? "从项目移除" : "从最近列表移除", icon: "x", danger: true, run: () => void forget(repo.path) });
     }
     if (head?.worktree && !head.missing) {
       entries.push({
@@ -5201,6 +5222,29 @@
       return;
     }
     runCommand(id);
+  }
+
+  /**
+   * 鼠标侧键（后退 / 前进）：文件视图里走打开历史，差异类视图里走上一个 / 下一个文件。
+   * 侧键的默认行为是让 WebView 整页后退，单页应用会因此丢掉状态，所以无论是否执行都拦下。
+   * 弹层、对话框打开时让路：侧键不该在用户看不到的背景里换文件。
+   */
+  function onMouseSideButton(event: MouseEvent) {
+    if (event.button !== 3 && event.button !== 4) return;
+    event.preventDefault();
+    if (event.type !== "mouseup") return;
+    if (paletteOpen || remotePickerOpen || taskLayerOpen || cloneOpen || dependencyOpen || confirmPath !== null || anyLayerOpen()) return;
+    const back = event.button === 3;
+    const ids = commandState.fileHistory
+      ? [back ? "file.back" : "file.forward"]
+      : [back ? "file.prev" : "file.next"];
+    for (const id of ids) {
+      const command = commandById(id);
+      if (command && commandAvailable(command, commandState)) {
+        runCommand(id);
+        return;
+      }
+    }
   }
 
   function sleep(ms: number) {
@@ -5576,6 +5620,8 @@
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("mousedown", onMouseSideButton);
+    window.addEventListener("mouseup", onMouseSideButton);
     if (typeof window.matchMedia === "function") {
       const media = window.matchMedia(DARK_QUERY);
       const onChange = (event: MediaQueryListEvent) => {
@@ -5686,6 +5732,8 @@
       window.removeEventListener("keydown", scopedSelectAll);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("mousedown", onMouseSideButton);
+      window.removeEventListener("mouseup", onMouseSideButton);
       window.clearInterval(poll);
       if (draftTimer) clearTimeout(draftTimer);
       stopFocus();
@@ -5835,6 +5883,7 @@
         void openRecent(path, undefined, anchor);
       }}
       onForget={forget}
+      forgetLabel={selectedProject ? "从项目移除" : "从列表移除"}
       onCopyPath={copyPath}
       onRemoveWorktree={askRemoveWorktree}
       onContextMenu={(repo, point, head) => repoContextMenu(repo, point, head, true)}
@@ -6032,6 +6081,7 @@
           fit={(width) => fitPaneWidth(width, windowWidth)}
           onResize={(width) => (widths = { ...widths, files: width })}
           onCommit={persistWidths}
+          reset={360}
         />
       {/snippet}
       {#if opened}

@@ -10,6 +10,8 @@
  */
 
 const STORAGE_KEY = "twiglane.diffPrefs";
+/** 存储格式版本：2 起默认忽略换行符差异。旧版本里的 "none" 只是当时的默认值，读取时迁到新默认。 */
+const STORAGE_VERSION = 2;
 
 export type WhitespaceIgnoreMode = "none" | "eol" | "trailing" | "change" | "all";
 
@@ -28,10 +30,14 @@ interface Stored {
   ignoreCase: boolean;
 }
 
+/**
+ * 默认忽略 CRLF ↔ LF：跨平台协作里纯换行符变化几乎都是编辑器或 autocrlf 带进来的噪声，
+ * 默认就把它们收起来；需要逐字节比对时在「比对规则」里关掉，或点「已隐藏 N 处」显示全部。
+ */
 const DEFAULTS: Stored = {
   showWhitespace: false,
   hideWhitespaceOnly: false,
-  whitespaceMode: "none",
+  whitespaceMode: "eol",
   ignoreBlankLines: false,
   ignoreCase: false,
 };
@@ -40,14 +46,16 @@ const DEFAULTS: Stored = {
 export function parseStoredDiffPrefs(raw: string | null | undefined): Stored {
   if (!raw) return { ...DEFAULTS };
   try {
-    const parsed = JSON.parse(raw) as Partial<Stored>;
+    const parsed = JSON.parse(raw) as Partial<Stored> & { version?: unknown };
     const legacyHide = parsed.hideWhitespaceOnly === true;
-    const mode: WhitespaceIgnoreMode =
+    const current = parsed.version === STORAGE_VERSION;
+    let mode: WhitespaceIgnoreMode =
       typeof parsed.whitespaceMode === "string" && VALID_MODES.has(parsed.whitespaceMode as WhitespaceIgnoreMode)
         ? (parsed.whitespaceMode as WhitespaceIgnoreMode)
         : legacyHide
           ? "all"
-          : "none";
+          : DEFAULTS.whitespaceMode;
+    if (!current && mode === "none") mode = DEFAULTS.whitespaceMode;
     return {
       showWhitespace: parsed.showWhitespace === true,
       hideWhitespaceOnly: mode === "all",
@@ -59,6 +67,9 @@ export function parseStoredDiffPrefs(raw: string | null | undefined): Stored {
     return { ...DEFAULTS };
   }
 }
+
+/** 默认的空白比对模式：关掉某条空白规则时回到它，而不是回到逐字节比对。 */
+export const DEFAULT_WHITESPACE_MODE: WhitespaceIgnoreMode = DEFAULTS.whitespaceMode;
 
 function load(): Stored {
   try {
@@ -75,6 +86,7 @@ function save() {
     globalThis.localStorage?.setItem(
       STORAGE_KEY,
       JSON.stringify({
+        version: STORAGE_VERSION,
         showWhitespace: diffPrefs.showWhitespace,
         hideWhitespaceOnly: diffPrefs.hideWhitespaceOnly,
         whitespaceMode: diffPrefs.whitespaceMode,
@@ -100,7 +112,7 @@ export function setWhitespaceMode(mode: WhitespaceIgnoreMode): void {
 
 export function setHideWhitespaceOnly(next: boolean): void {
   diffPrefs.hideWhitespaceOnly = next;
-  diffPrefs.whitespaceMode = next ? "all" : diffPrefs.whitespaceMode === "all" ? "none" : diffPrefs.whitespaceMode;
+  diffPrefs.whitespaceMode = next ? "all" : diffPrefs.whitespaceMode === "all" ? DEFAULTS.whitespaceMode : diffPrefs.whitespaceMode;
   save();
 }
 
@@ -134,8 +146,17 @@ export function toggleIgnoreCase(): void {
   setIgnoreCase(!diffPrefs.ignoreCase);
 }
 
-/** 一键清除所有差异过滤规则（保留显示空白字符偏好）。 */
+/** 比对规则恢复默认（保留显示空白字符偏好）。 */
 export function clearDiffFilterRules(): void {
+  diffPrefs.whitespaceMode = DEFAULTS.whitespaceMode;
+  diffPrefs.hideWhitespaceOnly = DEFAULTS.whitespaceMode === "all";
+  diffPrefs.ignoreBlankLines = DEFAULTS.ignoreBlankLines;
+  diffPrefs.ignoreCase = DEFAULTS.ignoreCase;
+  save();
+}
+
+/** 关闭全部过滤规则、逐字节显示所有差异（「已隐藏 N 处 → 显示全部」用）。 */
+export function showAllDiffChanges(): void {
   diffPrefs.whitespaceMode = "none";
   diffPrefs.hideWhitespaceOnly = false;
   diffPrefs.ignoreBlankLines = false;
@@ -143,8 +164,16 @@ export function clearDiffFilterRules(): void {
   save();
 }
 
+/** 是否有任何过滤规则在起作用（含默认的忽略换行符）：决定要不要计算被隐藏的改动块。 */
 export function hasActiveDiffFilters(prefs: Pick<Stored, "whitespaceMode" | "ignoreBlankLines" | "ignoreCase"> = diffPrefs): boolean {
   return prefs.whitespaceMode !== "none" || prefs.ignoreBlankLines || prefs.ignoreCase;
+}
+
+/** 比对规则是否偏离默认：只有偏离时才在工具条上提示，默认状态不打扰。 */
+export function hasCustomDiffFilters(prefs: Pick<Stored, "whitespaceMode" | "ignoreBlankLines" | "ignoreCase"> = diffPrefs): boolean {
+  return prefs.whitespaceMode !== DEFAULTS.whitespaceMode
+    || prefs.ignoreBlankLines !== DEFAULTS.ignoreBlankLines
+    || prefs.ignoreCase !== DEFAULTS.ignoreCase;
 }
 
 /** 测试用：恢复默认偏好。 */

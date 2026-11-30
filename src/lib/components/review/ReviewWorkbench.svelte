@@ -1163,6 +1163,7 @@
       fit={(width) => fitTaskFilesWidth(width, taskSplitWidth)}
       onResize={(width) => (taskFilesWidth = width)}
       onCommit={saveTaskFilesWidth}
+      reset={DEFAULT_TASK_FILES_WIDTH}
     />
     <div class="review-main">
       <header class="review-head" aria-label="任务范围">

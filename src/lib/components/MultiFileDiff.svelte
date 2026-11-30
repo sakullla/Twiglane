@@ -156,8 +156,14 @@
   }: Props = $props();
 
   let scroller = $state<HTMLDivElement | null>(null);
-  /** 每块的横向位置：块滚出渲染窗口后卸载，回来时要接着看刚才的位置。 */
-  const scrollXs = new Map<string, number>();
+  /**
+   * 整列共用一个横向位置：块内不再各自横向滚动，视口里永远只有一条纵向、一条横向滚动条。
+   * 每块上报自己还能滚多远，外层横条按最长的那块画；短的块由浏览器钳在自己的最大值。
+   */
+  let sharedX = $state(0);
+  let tracks = $state.raw<Record<string, number>>({});
+  let hbar = $state<HTMLDivElement | null>(null);
+  let hbarView = $state(0);
   let scrollTop = $state(0);
   let viewport = $state(0);
   let ownMode = $state<"unified" | "split">("unified");
@@ -176,6 +182,49 @@
   let tops = $derived(blockTops(heightList, BLOCK_GAP));
   let span = $derived(blockWindow(tops, scrollTop, viewport, OVERSCAN));
   let shown = $derived(rows.slice(span.start, span.end));
+  let maxScroll = $derived(
+    shown.reduce((widest, row) => {
+      const key = selectionKey(row);
+      return collapsed.has(key) ? widest : Math.max(widest, tracks[key] ?? 0);
+    }, 0),
+  );
+  function setTrack(key: string, reach: number) {
+    if ((tracks[key] ?? 0) !== reach) tracks = { ...tracks, [key]: reach };
+  }
+  function setSharedX(next: number) {
+    const clamped = Math.max(0, Math.min(Math.round(next), maxScroll));
+    if (clamped !== sharedX) sharedX = clamped;
+    if (hbar && hbar.scrollLeft !== clamped) hbar.scrollLeft = clamped;
+  }
+  // 最长的块滚出窗口或收起后，横向位置不能停在已经不存在的位置上。
+  $effect(() => {
+    const limit = maxScroll;
+    untrack(() => {
+      if (sharedX > limit) setSharedX(limit);
+    });
+  });
+  /** 触控板横滑或 Shift+滚轮：在整列上横向移动；纵向滚动照常交给浏览器。 */
+  function onStackWheel(event: WheelEvent) {
+    const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const delta = horizontal ? event.deltaX : event.shiftKey ? event.deltaY : 0;
+    if (delta === 0 || maxScroll <= 0) return;
+    event.preventDefault();
+    setSharedX(sharedX + delta);
+  }
+  // 横条重新出现（长块滚回窗口）时接着当前位置。
+  $effect(() => {
+    const bar = hbar;
+    void hbarView;
+    void maxScroll;
+    if (bar) untrack(() => { if (bar.scrollLeft !== sharedX) bar.scrollLeft = sharedX; });
+  });
+  // Svelte 的 onwheel 是 passive，preventDefault 不生效：手动挂非 passive 监听。
+  $effect(() => {
+    const node = scroller;
+    if (!node) return;
+    node.addEventListener("wheel", onStackWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onStackWheel);
+  });
   // 只保留视口及预读区内展开的差异，浏览过的文件不随选中数量无限累积。
   let retained = $derived(new Set(active ? shown.filter((row) => !collapsed.has(selectionKey(row))).map(selectionKey) : []));
   let allCollapsed = $derived(keys.every((key) => collapsed.has(key)));
@@ -352,7 +401,9 @@
   $effect(() => {
     const live = new Set(keys);
     untrack(() => {
-      for (const key of scrollXs.keys()) if (!live.has(key)) scrollXs.delete(key);
+      if (Object.keys(tracks).some((key) => !live.has(key))) {
+        tracks = Object.fromEntries(Object.entries(tracks).filter(([key]) => live.has(key)));
+      }
       if (Object.keys(heights).some((key) => !live.has(key))) {
         heights = Object.fromEntries(Object.entries(heights).filter(([key]) => live.has(key)));
       }
@@ -750,8 +801,8 @@
                 embedded
                 scrollHost={scroller}
                 layout={mode}
-                scrollX={scrollXs.get(key) ?? 0}
-                onScrollX={(left) => scrollXs.set(key, left)}
+                {sharedX}
+                onTrack={(reach) => setTrack(key, reach)}
                 selection={{ path: row.path, side: row.side }}
                 diff={loaded}
                 error={errors[key] ?? null}
@@ -778,4 +829,15 @@
       {/each}
     </div>
   </div>
+  {#if maxScroll > 0}
+    <!-- 整列唯一的横向滚动条：固定在差异区底部，不随块滚走。 -->
+    <div
+      class="stack-hbar"
+      aria-hidden="true"
+      tabindex="-1"
+      bind:this={hbar}
+      bind:clientWidth={hbarView}
+      onscroll={(event) => setSharedX(event.currentTarget.scrollLeft)}
+    ><div style={`width:${hbarView + maxScroll}px`}></div></div>
+  {/if}
 </section>

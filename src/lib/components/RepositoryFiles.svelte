@@ -398,6 +398,7 @@
     fit={(width) => Math.min(width, Math.max(240, windowWidth - 560))}
     onResize={onResize}
     onCommit={onResizeCommit}
+    reset={360}
   />
   <FileContent
     {active}

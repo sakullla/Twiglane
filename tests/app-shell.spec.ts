@@ -94,6 +94,7 @@ const commits: HistoryCommit[] = Array.from({ length: 4 }, (_, index) => ({
 const mocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
   workspaceList: vi.fn(),
+  workspaceUpdate: vi.fn(),
   openRepository: vi.fn(),
   remoteTargets: vi.fn(),
   openRemoteRepository: vi.fn(),
@@ -932,6 +933,29 @@ describe("审阅进度（R5）", () => {
     await fireEvent.click(rows[1], { ctrlKey: true });
     await waitFor(() => expect(changesView.querySelector(".file-row[data-member]")).toBeTruthy());
     expect(texts().some((text) => text.includes("已审阅")), "多文件差异不该有批量标记").toBe(false);
+  });
+
+  it("鼠标侧键：前进 / 后退切换上一个、下一个改动文件，并拦下 WebView 的整页后退", async () => {
+    render(App);
+    await openRepo();
+    const selectedPath = () =>
+      document.querySelector<HTMLElement>('.workbench-view[data-active="true"] .file-row[aria-selected="true"]')?.getAttribute("title") ?? null;
+    await waitFor(() => expect(selectedPath()).toBe("src/App.svelte"));
+    const press = (button: number) => {
+      const down = new MouseEvent("mousedown", { button, bubbles: true, cancelable: true });
+      const up = new MouseEvent("mouseup", { button, bubbles: true, cancelable: true });
+      window.dispatchEvent(down);
+      window.dispatchEvent(up);
+      return down.defaultPrevented && up.defaultPrevented;
+    };
+    expect(press(4)).toBe(true);
+    await waitFor(() => expect(selectedPath()).not.toBe("src/App.svelte"));
+    expect(press(3)).toBe(true);
+    await waitFor(() => expect(selectedPath()).toBe("src/App.svelte"));
+    // 普通左键、中键不受影响。
+    const left = new MouseEvent("mouseup", { button: 0, bubbles: true, cancelable: true });
+    window.dispatchEvent(left);
+    expect(left.defaultPrevented).toBe(false);
   });
 
   it("改动视图里审阅快捷键与命令不生效，也不请求任何快照令牌", async () => {
@@ -4711,6 +4735,8 @@ it("重新打开时旧改动选择失效会说明原因，提交草稿仍保留"
 
 
 it.each([0, 650])("返修：新草稿等待 %d 毫秒后忘记当前仓库并从项目重开，不被旧阅读缓存覆盖", async (delay) => {
+  // 上一轮用例在结尾选中了项目并写进本机偏好：这里从「最近仓库」范围开始，移除只动最近列表。
+  globalThis.localStorage?.removeItem("twiglane.selectedProject");
   const other = "C:/work/other";
   const projectId = "22222222-2222-4222-8222-222222222222";
   const hostId = "11111111-1111-4111-8111-111111111111";
@@ -4753,6 +4779,37 @@ it.each([0, 650])("返修：新草稿等待 %d 毫秒后忘记当前仓库并从
   await waitFor(() => expect(input().value).toBe("A-new-preserve"));
   await switchTo(other, "other");
   expect(saved.get(repoPath)).toBe("A-new-preserve");
+});
+
+it("项目范围里点移除：从项目名单删掉这一行（目录已不存在也能删），不再只清最近记录", async () => {
+  const gone = "C:/work/gone-worktree";
+  const projectId = "22222222-2222-4222-8222-222222222222";
+  const hostId = "11111111-1111-4111-8111-111111111111";
+  const manifest = {
+    schemaVersion: 1 as const, workspaceId: projectId, name: "项目 P", revision: 3,
+    repositories: [
+      { id: "repo-0", name: "demo", locations: [{ hostId, path: repoPath }] },
+      { id: "repo-1", name: "gone-worktree", locations: [{ hostId, path: gone }] },
+    ],
+  };
+  const project = (repositories: typeof manifest.repositories) => ({
+    hostId, projects: [{ manifest: { ...manifest, repositories }, sourcePath: null, digest: null, error: null, favorites: [], bindings: {} }],
+  });
+  mocks.repoHeads.mockResolvedValue([]);
+  mocks.workspaceList.mockResolvedValue(project(manifest.repositories));
+  mocks.workspaceUpdate.mockImplementation(async (next: typeof manifest) => project(next.repositories));
+  render(App);
+  await openRepo();
+  await pickMenu("业务项目", projectId);
+  await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+  await fireEvent.click(await screen.findByRole("button", { name: "从项目移除 gone-worktree" }));
+  await waitFor(() => expect(mocks.workspaceUpdate).toHaveBeenCalledTimes(1));
+  const [sent, revision] = mocks.workspaceUpdate.mock.calls[0];
+  expect(revision).toBe(3);
+  expect(sent.repositories.map((repo: { id: string }) => repo.id)).toEqual(["repo-0"]);
+  // 不在最近列表里的成员不必去清最近记录。
+  expect(mocks.forgetRecent).not.toHaveBeenCalledWith(gone);
+  await waitFor(() => expect(document.querySelector(`[data-worktree-path="${gone}"]`)).toBeNull());
 });
 
 it("当前检出直接属于所选项目时不再探测所有成员的 HEAD", async () => {

@@ -24,10 +24,12 @@ function stored(): unknown {
 const DEFAULT_PREFS = {
   showWhitespace: false,
   hideWhitespaceOnly: false,
-  whitespaceMode: "none",
+  whitespaceMode: "eol",
   ignoreBlankLines: false,
   ignoreCase: false,
 };
+/** 落盘格式带版本号：2 起默认忽略换行符差异。 */
+const STORED_DEFAULT = { version: 2, ...DEFAULT_PREFS };
 
 describe("差异显示偏好（本机）", () => {
   beforeEach(() => {
@@ -35,10 +37,10 @@ describe("差异显示偏好（本机）", () => {
     resetDiffPrefs();
   });
 
-  it("默认都不开启：先看不带标记的原文，需要时才打开", () => {
+  it("默认只忽略 CRLF ↔ LF 换行符噪声，其余标记与过滤都不开启", () => {
     expect(diffPrefs.showWhitespace).toBe(false);
     expect(diffPrefs.hideWhitespaceOnly).toBe(false);
-    expect(diffPrefs.whitespaceMode).toBe("none");
+    expect(diffPrefs.whitespaceMode).toBe("eol");
     expect(diffPrefs.ignoreBlankLines).toBe(false);
     expect(diffPrefs.ignoreCase).toBe(false);
   });
@@ -46,13 +48,13 @@ describe("差异显示偏好（本机）", () => {
   it("改一个开关立刻写进本机存储，另一项不变", () => {
     setShowWhitespace(true);
     expect(diffPrefs.showWhitespace).toBe(true);
-    expect(stored()).toEqual({ ...DEFAULT_PREFS, showWhitespace: true });
+    expect(stored()).toEqual({ ...STORED_DEFAULT, showWhitespace: true });
 
     setHideWhitespaceOnly(true);
-    expect(stored()).toEqual({ ...DEFAULT_PREFS, showWhitespace: true, hideWhitespaceOnly: true, whitespaceMode: "all" });
+    expect(stored()).toEqual({ ...STORED_DEFAULT, showWhitespace: true, hideWhitespaceOnly: true, whitespaceMode: "all" });
 
     setShowWhitespace(false);
-    expect(stored()).toEqual({ ...DEFAULT_PREFS, showWhitespace: false, hideWhitespaceOnly: true, whitespaceMode: "all" });
+    expect(stored()).toEqual({ ...STORED_DEFAULT, showWhitespace: false, hideWhitespaceOnly: true, whitespaceMode: "all" });
   });
 
   it("两个开关各自切换，互不覆盖", () => {
@@ -65,6 +67,8 @@ describe("差异显示偏好（本机）", () => {
   });
 
   it("支持 CRLF/LF、行尾空白、空白数量、纯空行与大小写规则并可一键清除", () => {
+    toggleIgnoreEol();
+    expect(diffPrefs.whitespaceMode).toBe("none");
     toggleIgnoreEol();
     expect(diffPrefs.whitespaceMode).toBe("eol");
     expect(diffPrefs.hideWhitespaceOnly).toBe(false);
@@ -90,6 +94,7 @@ describe("差异显示偏好（本机）", () => {
       "ignoreBlankLines",
       "ignoreCase",
       "showWhitespace",
+      "version",
       "whitespaceMode",
     ]);
     // 收进溢出区域后读到的仍是这份状态，不会出现第二套开关。
@@ -101,7 +106,7 @@ describe("差异显示偏好（本机）", () => {
     });
     resetDiffPrefs();
     expect(diffPrefs).toMatchObject(DEFAULT_PREFS);
-    expect(stored()).toEqual(DEFAULT_PREFS);
+    expect(stored()).toEqual(STORED_DEFAULT);
   });
 
   it("存储写不进去时只在本次会话生效，不抛错也不回滚", () => {
@@ -122,10 +127,10 @@ describe("差异显示偏好（本机）", () => {
       vi.unstubAllGlobals();
     }
     // 写失败时存下的还是打开设置前的那一份，会话里的值却已经生效。
-    expect(stored()).toEqual(DEFAULT_PREFS);
+    expect(stored()).toEqual(STORED_DEFAULT);
     // 存储恢复后下一次修改照常落盘。
     setHideWhitespaceOnly(false);
-    expect(stored()).toEqual({ ...DEFAULT_PREFS, showWhitespace: true });
+    expect(stored()).toEqual({ ...STORED_DEFAULT, showWhitespace: true });
   });
 
   it("读取失败或内容坏掉时退回默认值，并兼容旧版本仅两字段的存储格式", () => {
@@ -136,6 +141,9 @@ describe("差异显示偏好（本机）", () => {
     // 只认真正的 true：字符串 "true"、1 都不算用户打开过。
     expect(parseStoredDiffPrefs('{"showWhitespace":"true","hideWhitespaceOnly":1}')).toEqual(DEFAULT_PREFS);
     expect(parseStoredDiffPrefs('{"showWhitespace":true}')).toEqual({ ...DEFAULT_PREFS, showWhitespace: true });
+    // 旧版本存下的 "none" 只是当时的默认值：迁到新默认；新版本里用户主动关掉的保持关闭。
+    expect(parseStoredDiffPrefs('{"whitespaceMode":"none"}')).toEqual(DEFAULT_PREFS);
+    expect(parseStoredDiffPrefs('{"version":2,"whitespaceMode":"none"}')).toEqual({ ...DEFAULT_PREFS, whitespaceMode: "none" });
     expect(parseStoredDiffPrefs('{"hideWhitespaceOnly":true}')).toEqual({
       ...DEFAULT_PREFS,
       hideWhitespaceOnly: true,

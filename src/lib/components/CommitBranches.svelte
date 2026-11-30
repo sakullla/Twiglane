@@ -34,11 +34,13 @@
     generation: number;
     /** 当前检出的分支。传入后用它标「当前 / 不在当前分支」，检出变化不必重查。 */
     currentBranch?: string | null;
+    /** 提交头里已经作为引用显示的分支名：这里不再重复列出（只影响显示，「当前分支是否包含」仍按完整结果判断）。 */
+    exclude?: readonly string[];
     nextId: () => number;
     onGeneration: (generation: number) => void;
   }
 
-  let { active = true, repo, oid, generation, currentBranch, nextId, onGeneration }: Props = $props();
+  let { active = true, repo, oid, generation, currentBranch, exclude = [], nextId, onGeneration }: Props = $props();
   const reads = new LatestReadQueue();
   onDestroy(() => { token++; reads.close(); });
 
@@ -148,8 +150,12 @@
   let onCurrent = $derived(branches.some((branch) => branch.current));
   let localCount = $derived(branches.filter((branch) => !branch.remote).length);
   let remoteCount = $derived(branches.length - localCount);
-  let shown = $derived(expanded ? branches : branches.slice(0, COLLAPSED));
-  let hidden = $derived((result?.total ?? branches.length) - shown.length);
+  let excluded = $derived(new Set(exclude));
+  let listed = $derived(branches.filter((branch) => !excluded.has(branch.name)));
+  let shown = $derived(expanded ? listed : listed.slice(0, COLLAPSED));
+  let hidden = $derived((result?.total ?? branches.length) - (branches.length - listed.length) - shown.length);
+  /** 去重后没有可多说的（所在分支都已作为引用显示，且当前分支包含它）：整段不画，不留空标签。 */
+  let redundant = $derived(Boolean(result) && !errorText && !loading && listed.length === 0 && branches.length > 0 && (onCurrent || !current) && hidden <= 0);
   let summary = $derived(
     result
       ? `包含此提交的分支：本地 ${localCount} 个，远程 ${remoteCount} 个${result.total > branches.length ? `（只列出前 ${branches.length} 个）` : ""}`
@@ -157,9 +163,10 @@
   );
 </script>
 
+{#if !redundant}
 <div class="commit-branches" class:expanded aria-busy={loading} aria-label="所在分支">
   <span class="commit-branches-label" title="包含这次提交（也就是这次改动已经生效）的分支">
-    <Icon name="branch" size={12} />所在分支
+    {listed.length < branches.length ? "也在" : "所在分支"}
   </span>
   {#if loading && !result}
     <span class="commit-branches-hint"><span class="spinner"></span>正在查找…</span>
@@ -205,6 +212,7 @@
   {/if}
   {#if copied}<span class="sr-only" role="status">已复制分支名 {copied}</span>{/if}
 </div>
+{/if}
 {#if menu}
   <ContextMenu request={menu} onClose={() => (menu = null)} />
 {/if}

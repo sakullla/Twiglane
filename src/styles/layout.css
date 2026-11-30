@@ -99,6 +99,9 @@
 .resizer:hover, .resizer:focus-visible { background: transparent; }
 .resizer:hover::after { background: var(--accent); }
 .resizer:focus-visible::after { background: var(--focus); }
+.resizer.dragging::after { background: var(--accent); }
+/* 拖动分隔条期间：整页保持列宽光标，也不会顺手选中划过的文字。 */
+html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -webkit-user-select: none !important; user-select: none !important; }
 .view-loading { flex: 1; display: grid; place-items: center; color: var(--accent-text); }
 
 /* ---------- 仓库条目：标题栏、仓库弹层、起始页共用 ---------- */

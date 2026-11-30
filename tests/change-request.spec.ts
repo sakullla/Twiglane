@@ -244,7 +244,7 @@ describe("远程选择与表单（R2、R4）", () => {
       expect(mocks.prepareChangeRequest).toHaveBeenLastCalledWith(repoPath, "origin", 4, expect.any(Number)),
     );
     await readyForm();
-    expect((screen.getByLabelText("目标分支") as HTMLInputElement).value).toBe("main");
+    expect(screen.getByLabelText("目标分支").getAttribute("data-value")).toBe("main");
     expect(mocks.createChangeRequest).not.toHaveBeenCalled();
   });
 
@@ -557,7 +557,7 @@ describe("准备阶段失败与重新读取（R2、R6）", () => {
 
     await readyForm();
     expect(document.querySelector('[data-change-request-result="failed"]')).toBeNull();
-    expect((screen.getByLabelText("目标分支") as HTMLInputElement).value).toBe("main");
+    expect(screen.getByLabelText("目标分支").getAttribute("data-value")).toBe("main");
     expect(mocks.createChangeRequest).not.toHaveBeenCalled();
   });
 
@@ -594,7 +594,7 @@ describe("准备阶段失败与重新读取（R2、R6）", () => {
     }
   });
 
-  it("用户清空目标分支后重新读取不会把默认分支写回", async () => {
+  it("用户改选目标分支后重新读取不会把默认分支写回", async () => {
     mocks.createChangeRequest.mockRejectedValue({
       code: "change_request_rate_limited",
       message: "平台限流（429）。请稍后再由你手动重试；应用不会自动重试。",
@@ -607,15 +607,17 @@ describe("准备阶段失败与重新读取（R2、R6）", () => {
       expect(document.querySelector('[data-change-request-result="failed"]')).toBeTruthy(),
     );
 
-    const target = screen.getByLabelText("目标分支") as HTMLInputElement;
-    await fireEvent.input(target, { target: { value: "" } });
-    expect((screen.getByLabelText("目标分支") as HTMLInputElement).value).toBe("");
+    // 用户在下拉里改选了目标分支（远程有、本地没获取的分支可以直接输入名字使用）。
+    await fireEvent.click(screen.getByLabelText("目标分支"));
+    await fireEvent.input(screen.getByRole("combobox", { name: "搜索目标分支" }), { target: { value: "release/2.0" } });
+    await fireEvent.click(await screen.findByRole("option", { name: /release\/2\.0/ }));
+    expect(screen.getByLabelText("目标分支").getAttribute("data-value")).toBe("release/2.0");
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "重新读取" }));
     await waitFor(() => expect(mocks.prepareChangeRequest).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByLabelText("目标分支")).toBeTruthy());
-    // 用户明确清空过：重新准备只更新平台信息，不再覆盖目标分支。
-    expect((screen.getByLabelText("目标分支") as HTMLInputElement).value).toBe("");
+    // 用户明确改过：重新准备只更新平台信息，不再覆盖目标分支。
+    expect(screen.getByLabelText("目标分支").getAttribute("data-value")).toBe("release/2.0");
     expect(document.body.textContent ?? "").not.toContain("已在 GitHub 创建");
   });
 });

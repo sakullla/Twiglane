@@ -4,12 +4,14 @@
   import { draftChangeRequest } from "../change-request-draft";
   import { normalizeError } from "../errors";
   import type {
+    BranchRecord,
     ChangeRequestDraftCommit,
     ChangeRequestOutcome,
     ChangeRequestPrepare,
     ChangeRequestRemoteChoice,
     OpenedRepository,
   } from "../types";
+  import BranchPicker from "./BranchPicker.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
 
@@ -167,6 +169,14 @@
     names.delete("HEAD");
     if (source) names.delete(source);
     return [...names].sort((left, right) => left.localeCompare(right)).slice(0, 300);
+  });
+  /** 下拉用的分支记录：平台默认分支排最前，其余按名称。 */
+  let targetRecords = $derived.by((): BranchRecord[] => {
+    const preferred = prepared?.defaultBranch ?? null;
+    const names = preferred && targetOptions.includes(preferred)
+      ? [preferred, ...targetOptions.filter((name) => name !== preferred)]
+      : targetOptions;
+    return names.map((name) => ({ name, remote: false, current: false, upstream: null, worktree: null }));
   });
 
   onMount(() => {
@@ -535,23 +545,27 @@
           </div>
           <span class="cr-arrow" aria-hidden="true"><Icon name="arrow-right" size={14} /></span>
           <div class="cr-branch cr-target">
-            <label class="cr-branch-label" for="change-request-target">目标分支</label>
-            <input
-              id="change-request-target"
-              class="input cr-target-input"
-              autocomplete="off"
-              spellcheck="false"
-              readonly={!formPhase || !editable}
-              oninput={onTargetInput}
-              bind:value={target}
-              list={targetOptions.length > 0 ? "change-request-target-options" : undefined}
-              placeholder="输入或选择目标分支"
+            <span class="cr-branch-label" aria-hidden="true">目标分支</span>
+            <!-- 与合并、新建分支同一套分支下拉：可搜索，平台默认分支标「默认」；
+                 远程有、本地没获取的分支直接输入名字使用。 -->
+            <BranchPicker
+              label="目标分支"
+              branches={targetRecords}
+              value={target}
+              current={null}
+              defaultBranch={info.defaultBranch}
+              branchGroups={false}
+              allowCustom
+              localHeading={`${info.remote} 上的分支`}
+              size="md"
+              placeholder="选择目标分支"
+              disabled={!formPhase || !editable}
+              disabledReason="当前状态不能修改目标分支"
+              onChange={(name) => {
+                target = name;
+                onTargetInput();
+              }}
             />
-            {#if targetOptions.length > 0}
-              <datalist id="change-request-target-options">
-                {#each targetOptions as name (name)}<option value={name}></option>{/each}
-              </datalist>
-            {/if}
           </div>
         </div>
         {#if info.gitlabInstance}
@@ -880,7 +894,7 @@
   .cr-branch-name { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: var(--radius-sm); background: var(--surface-3); color: var(--fg); font: var(--weight-medium) var(--text-sm) / 1 var(--mono); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .cr-branch-name :global(.icon) { flex: none; color: var(--accent-text); }
   .cr-arrow { display: grid; place-items: center; width: 28px; height: 32px; color: var(--fg-subtle); }
-  .cr-target-input { height: 32px; font-family: var(--mono); font-size: var(--text-sm); }
+  .cr-target :global(.branch-picker-trigger) { width: 100%; }
   .cr-facts { list-style: none; margin: 0; padding: var(--space-8) 0 0; display: flex; flex-wrap: wrap; gap: 4px var(--space-16); box-shadow: inset 0 1px 0 var(--border); color: var(--fg-muted); font-size: var(--text-xs); }
   .cr-facts li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
   .cr-facts li > span:first-child { color: var(--fg-subtle); }

@@ -44,6 +44,28 @@ export function checkoutKey(path: string): string {
   return (/^[a-z]:\/$/i.test(flat) ? flat : flat.replace(/\/+$/, "")).toLowerCase();
 }
 /**
+ * 从项目名单里移除切换器中那一行对应的位置：按切换器生成行时的同一规则（projectLocationRepo）
+ * 比对路径，目录已经不存在也能移除。仓库只剩这一个位置时整条仓库一起移除。没有命中返回 null。
+ */
+export function withoutProjectLocation(
+  manifest: WorkspaceManifest, path: string, hostId: string, remoteHosts: readonly RemoteProjectHost[],
+  current?: WorkspaceCheckout | null,
+): WorkspaceManifest | null {
+  const target = isRemoteRepositoryKey(path) ? path : checkoutKey(path);
+  let hit = false;
+  const repositories = manifest.repositories.flatMap((repo) => {
+    const locations = repo.locations.filter((location) => {
+      const row = projectLocationRepo(location, repo.name, hostId, remoteHosts, current);
+      const same = row !== null && (isRemoteRepositoryKey(row.path) ? row.path === target : checkoutKey(row.path) === target);
+      if (same) hit = true;
+      return !same;
+    });
+    if (locations.length === repo.locations.length) return [repo];
+    return locations.length > 0 ? [{ ...repo, locations }] : [];
+  });
+  return hit ? { ...manifest, repositories } : null;
+}
+/**
  * 项目里的仓库顺序按「我接下来最可能打开谁」排：当前仓库 → 收藏 → 最近打开（新的在前）→ 其余按名称。
  * 名单原始顺序只是导入顺序，对挑选没有意义；同名同时间时保持名单顺序（排序稳定）。
  */

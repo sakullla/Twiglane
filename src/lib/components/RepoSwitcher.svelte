@@ -113,6 +113,8 @@
     worktreeReason?: string | null;
     onSelect: (path: string, anchor?: string) => void;
     onForget: (path: string) => void;
+    /** 移除按钮的说明：项目视图里是「从项目移除」，最近列表里是「从列表移除」。 */
+    forgetLabel?: string;
     onCopyPath: (path: string) => void;
     /** 删除附属工作区（确认后执行）；只对已识别为 worktree 的行出现。 */
     onRemoveWorktree: (repo: RecentRepo, head: RepoHead) => void;
@@ -132,6 +134,7 @@
     worktreeReason = null,
     onSelect,
     onForget,
+    forgetLabel = "从列表移除",
     onCopyPath,
     onRemoveWorktree,
     onContextMenu,
@@ -696,7 +699,7 @@
                     </button>
                   {/if}
                   {#if view.recent}
-                    <button type="button" class="icon-btn sm danger" tabindex="-1" aria-label={"从列表移除 " + view.name} title="从列表移除（不删除文件）" onclick={() => onForget(view.path)}>
+                    <button type="button" class="icon-btn sm danger" tabindex="-1" aria-label={forgetLabel + " " + view.name} title={forgetLabel + "（不删除文件）"} onclick={() => onForget(view.path)}>
                       <Icon name="x" size={13} />
                     </button>
                   {/if}

@@ -53,9 +53,8 @@
       <Icon name={item.icon} size={13} />
       <span>{item.text}</span>
       {#if count > 0}<span class="count">{count}</span>{/if}
-      {#if reviewItem && review}
-        {#if warn}<span class="view-review-dot" data-tone="warn" aria-hidden="true"><Icon name="alert" size={9} /></span>{:else}<span class="view-review-dot" data-tone="ok" aria-hidden="true"></span>{/if}
-      {/if}
+      <!-- 正常状态不画点：「审查」项出现本身就说明有审查目标，只有来源需要处理时才提示。 -->
+      {#if warn}<span class="view-review-dot" data-tone="warn" aria-hidden="true"><Icon name="alert" size={9} /></span>{/if}
     </button>
   {/each}
 </nav>

@@ -40,7 +40,7 @@
   const MAX_CONCURRENT = 2;
   const HEAD_HEIGHT = 42;
   const ESTIMATED_DIFF = 160;
-  const GAP = 11;
+  const GAP = 8;
   let scroller = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
   let viewport = $state(0);
@@ -53,10 +53,15 @@
   let fileLoading = $state<Record<string, boolean>>({});
   let loadedKey = $state("");
   let measured = $state<Record<string, number>>({});
-  let maxDiff = $derived(Math.max(180, (viewport > 0 ? viewport : 520) - 8));
   let diffLayout = $state<"unified" | "split">("unified");
-  let hostVersion = $state(0);
-  const fileHosts = new Map<string, HTMLDivElement>();
+  /**
+   * 整列只有一个纵向滚动（外层）和一个横向滚动（底部横条）：块内不嵌套滚动容器，
+   * 长文件不会在块里再出一条滚动条，触控板纵向手势也不会被某个块「锁住」。
+   */
+  let sharedX = $state(0);
+  let tracks = $state.raw<Record<string, number>>({});
+  let hbar = $state<HTMLDivElement | null>(null);
+  let hbarView = $state(0);
   const requested = new Set<string>();
   let round = 0;
   let measuredKey = "";
@@ -73,6 +78,40 @@
   );
   let span = $derived(blockWindow(tops, scrollTop, viewport || 600, 500));
   let shown = $derived(detail.files.slice(span.start, span.end));
+  let maxScroll = $derived(shown.reduce((widest, file) => (expandedSet.has(file.path) ? Math.max(widest, tracks[file.path] ?? 0) : widest), 0));
+  function setTrack(path: string, reach: number) {
+    if ((tracks[path] ?? 0) !== reach) tracks = { ...tracks, [path]: reach };
+  }
+  function setSharedX(next: number) {
+    const clamped = Math.max(0, Math.min(Math.round(next), maxScroll));
+    if (clamped !== sharedX) sharedX = clamped;
+    if (hbar && hbar.scrollLeft !== clamped) hbar.scrollLeft = clamped;
+  }
+  $effect(() => {
+    const limit = maxScroll;
+    untrack(() => {
+      if (sharedX > limit) setSharedX(limit);
+    });
+  });
+  $effect(() => {
+    const bar = hbar;
+    void hbarView;
+    void maxScroll;
+    if (bar) untrack(() => { if (bar.scrollLeft !== sharedX) bar.scrollLeft = sharedX; });
+  });
+  function onStackWheel(event: WheelEvent) {
+    const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const delta = horizontal ? event.deltaX : event.shiftKey ? event.deltaY : 0;
+    if (delta === 0 || maxScroll <= 0) return;
+    event.preventDefault();
+    setSharedX(sharedX + delta);
+  }
+  $effect(() => {
+    const node = scroller;
+    if (!node) return;
+    node.addEventListener("wheel", onStackWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onStackWheel);
+  });
   let retained = $derived(new Set(active ? shown.filter((file) => expandedSet.has(file.path)).map((file) => file.path) : []));
   let loadedCount = $derived(Object.keys(fileDiffs).filter((path) => expandedSet.has(path)).length);
 
@@ -202,8 +241,16 @@
   onDestroy(() => { destroyed = true; });
 
   function watchSize(node: HTMLElement, path: string) {
+    let last = node.offsetHeight;
     const apply = () => {
       const next = node.offsetHeight;
+      const host = scroller;
+      // 完全在视口上方的块变高（读取完成、加载更多）：把滚动位置补回去，眼前的内容不跳。
+      if (host && last > 0 && next !== last && node.getBoundingClientRect().top + last <= host.getBoundingClientRect().top) {
+        host.scrollTop += next - last;
+        scrollTop = host.scrollTop;
+      }
+      last = next;
       if (next > 0 && measured[path] !== next) measured = { ...measured, [path]: next };
     };
     apply();
@@ -215,31 +262,6 @@
 
   function toggle(path: string) {
     expandedPaths = expandedSet.has(path) ? expandedPaths.filter((item) => item !== path) : [...expandedPaths, path];
-  }
-
-  function takeHost(node: HTMLDivElement, path: string) {
-    let current = path;
-    const publish = (next: string) => {
-      if (current !== next && fileHosts.get(current) === node) fileHosts.delete(current);
-      current = next;
-      if (fileHosts.get(current) === node) return;
-      fileHosts.set(current, node);
-      hostVersion += 1;
-    };
-    publish(path);
-    return {
-      update: publish,
-      destroy() {
-        if (fileHosts.get(current) !== node) return;
-        fileHosts.delete(current);
-        hostVersion += 1;
-      },
-    };
-  }
-
-  function hostFor(path: string): HTMLDivElement | null {
-    void hostVersion;
-    return fileHosts.get(path) ?? null;
   }
 
   function selection(path: string): FileSelection {
@@ -308,7 +330,7 @@
 
 <section class="history-multi" aria-label="多文件差异">
   <div class="history-multi-head">
-    <div><strong>全部文件</strong><span>已展开 {expandedPaths.length} / {detail.files.length} 个，已加载 {loadedCount} 个</span></div>
+    <div><strong>全部文件</strong><span title={`已展开 ${expandedPaths.length} / ${detail.files.length} 个，已加载 ${loadedCount} 个`}>{expandedPaths.length === detail.files.length ? `${detail.files.length} 个文件` : `已展开 ${expandedPaths.length} / ${detail.files.length}`}</span></div>
     <div class="row">
       <div class="segmented" role="group" aria-label="差异布局">
         <button type="button" aria-pressed={diffLayout === "unified"} title="统一视图" onclick={() => (diffLayout = "unified")}><Icon name="rows" size={12} />统一</button>
@@ -319,8 +341,9 @@
           <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
         </button>
       {/if}
-      <button type="button" class="btn btn-ghost btn-sm" title={expandedPaths.length === detail.files.length ? "已经全部展开" : undefined} disabled={expandedPaths.length === detail.files.length} onclick={() => (expandedPaths = detail.files.map((file) => file.path))}><Icon name="plus" size={12} />展开全部</button>
-      <button type="button" class="btn btn-ghost btn-sm" title={expandedPaths.length === 0 ? "已经全部收起" : undefined} disabled={expandedPaths.length === 0} onclick={() => (expandedPaths = [])}><Icon name="minus" size={12} />全部收起</button>
+      <!-- 与审查、改动的多文件视图同一组图标按钮：收起 / 展开全部文件。 -->
+      <button type="button" class="icon-btn sm" aria-label="全部收起" title={expandedPaths.length === 0 ? "已经全部收起" : "收起全部文件"} disabled={expandedPaths.length === 0} onclick={() => (expandedPaths = [])}><Icon name="chevron-down" size={14} class="flip" /></button>
+      <button type="button" class="icon-btn sm" aria-label="展开全部" title={expandedPaths.length === detail.files.length ? "已经全部展开" : "展开全部文件"} disabled={expandedPaths.length === detail.files.length} onclick={() => (expandedPaths = detail.files.map((file) => file.path))}><Icon name="chevron-down" size={14} /></button>
     </div>
   </div>
   <div
@@ -344,7 +367,7 @@
         {@const mark = statusMark(commitFileLabel(file.status))}
         {@const parts = splitPath(file.path)}
         <article class="multi-file" class:expanded data-path={file.path} class:focused={focusPath === file.path} use:watchSize={file.path}>
-          <div class="multi-file-diff" style={`max-height:${maxDiff}px;--history-diff-max:${maxDiff}px`} use:takeHost={file.path}>
+          <div class="multi-file-diff">
             <div class="multi-file-head">
               <button type="button" class="multi-file-toggle" aria-label={`${expanded ? "收起" : "展开"} ${file.path}`} aria-expanded={expanded} onclick={() => toggle(file.path)}>
                 <span class={`st ${mark.tone}`}>{mark.letter}</span>
@@ -367,8 +390,10 @@
             {#if expanded}
               <DiffView {onGeneration}
                 embedded
-                scrollHost={hostFor(file.path)}
+                scrollHost={scroller}
                 layout={diffLayout}
+                {sharedX}
+                onTrack={(reach) => setTrack(file.path, reach)}
                 selection={selection(file.path)}
                 diff={fileDiffs[file.path] ?? null}
                 error={fileErrors[file.path] ?? null}
@@ -386,4 +411,14 @@
       {/each}
     </div>
   </div>
+  {#if maxScroll > 0}
+    <div
+      class="stack-hbar"
+      aria-hidden="true"
+      tabindex="-1"
+      bind:this={hbar}
+      bind:clientWidth={hbarView}
+      onscroll={(event) => setSharedX(event.currentTarget.scrollLeft)}
+    ><div style={`width:${hbarView + maxScroll}px`}></div></div>
+  {/if}
 </section>

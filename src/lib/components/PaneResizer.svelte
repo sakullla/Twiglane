@@ -15,13 +15,38 @@
     fit: (width: number) => number;
     onResize: (width: number) => void;
     onCommit: () => void;
+    /** 双击分隔条恢复到的默认宽度；不传时双击不做事。 */
+    reset?: number;
   }
 
-  let { value, saved, label, fit, onResize, onCommit }: Props = $props();
+  let { value, saved, label, fit, onResize, onCommit, reset }: Props = $props();
+  let dragging = $state(false);
+
+  /**
+   * 拖动期间整页统一显示列宽光标、禁止选中文字：指针一离开 11px 的热区，
+   * 光标不会闪回箭头，划过的文字和代码也不会被顺手选中。
+   */
+  function setGlobalDrag(on: boolean) {
+    dragging = on;
+    document.documentElement.classList.toggle("is-resizing-col", on);
+  }
+
+  function restore() {
+    if (reset === undefined) return;
+    const next = clampWidth(reset);
+    if (fit(next) !== value || next !== saved) {
+      onResize(next);
+      onCommit();
+    }
+  }
 
   function start(event: PointerEvent) {
     const target = event.currentTarget;
     if (!(target instanceof HTMLElement)) return;
+    // 只响应主键：右键、中键不该开始拖动。
+    if (event.button !== 0) return;
+    event.preventDefault();
+    setGlobalDrag(true);
     const startX = event.clientX;
     const startValue = value;
     const startSaved = saved;
@@ -34,6 +59,7 @@
       onResize(next);
     };
     const stop = () => {
+      setGlobalDrag(false);
       target.removeEventListener("pointermove", move);
       target.removeEventListener("pointerup", stop);
       target.removeEventListener("pointercancel", stop);
@@ -65,6 +91,9 @@
   aria-valuemin={MIN_PANEL_WIDTH}
   aria-valuemax={MAX_PANEL_WIDTH}
   aria-valuenow={value}
+  class:dragging
+  title={reset !== undefined ? "拖动调整宽度，双击恢复默认" : undefined}
   onpointerdown={start}
+  ondblclick={restore}
   onkeydown={key}
 ></div>

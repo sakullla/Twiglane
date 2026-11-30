@@ -273,7 +273,7 @@ describe("多文件差异", () => {
     await view.rerender({ focusPath: "file-0.txt" });
     await waitFor(() => expect(callsFor("file-0.txt")).toBe(2));
     await fireEvent.click(screen.getByRole("button", { name: "全部收起" }));
-    await waitFor(() => expect(screen.getByText(/已展开 0 \/ 100 个，已加载 0 个/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle(/已展开 0 \/ 100 个，已加载 0 个/)).toBeTruthy());
   });
 
   it("隐藏后立即重开相同提交也丢弃旧轮次响应", async () => {
@@ -324,14 +324,15 @@ describe("多文件差异", () => {
     expect(screen.getByText("二进制")).toBeTruthy();
     const article = document.querySelector<HTMLElement>('.multi-file[data-path="src/a.ts"]');
     expect(article?.getAttribute("style") ?? "").not.toContain("420");
-    expect(document.querySelector<HTMLElement>(".history-multi .multi-file-diff")?.style.maxHeight).not.toBe("");
+    // 块内不再限高、不嵌套纵向滚动：整列只在外层滚动。
+    expect(document.querySelector<HTMLElement>(".history-multi .multi-file-diff")?.style.maxHeight).toBe("");
     const css = readFileSync("src/styles/components.css", "utf8");
     expect(css).toContain(".history-multi .multi-file-diff { display: block; height: auto;");
     expect(css).toContain(".history-multi .multi-file-head { position: sticky;");
     expect(css).toContain(".side-row > .hunk-btn { grid-column: 3; grid-row: 1; }");
   });
 
-  it("长差异在文件块内滚动后能看到 40 行之后，并排开关在缩窄后仍可恢复", async () => {
+  it("长差异随外层滚动后能看到 40 行之后，并排开关在缩窄后仍可恢复", async () => {
     const lines = Array.from({ length: 80 }, (_, index) => ({
       kind: "context" as const,
       text: ` L${index}`,
@@ -381,7 +382,8 @@ describe("多文件差异", () => {
       await screen.findByText(codeLine("L0"));
       expect(screen.queryByText(codeLine("L60"))).toBeNull();
       expect(document.querySelectorAll(".history-multi [data-diff-row]").length).toBeLessThanOrEqual(40);
-      const host = document.querySelector<HTMLElement>(".history-multi .multi-file-diff")!;
+      // 纵向滚动只有外层一个：块内虚拟窗口按外层视口计算。
+      const host = document.querySelector<HTMLElement>(".history-multi-scroll")!;
       const scroller = host.querySelector<HTMLElement>(".diff-scroll")!;
       const box = (top: number, height: number) =>
         ({ top, height, left: 0, width: width, right: width, bottom: top + height, x: 0, y: top, toJSON() { return {}; } }) as DOMRect;

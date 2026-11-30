@@ -51,6 +51,13 @@
     placeholder?: string;
     /** lg：合并卡片里的大号触发按钮；md：表单行里与输入框同高。 */
     size?: "lg" | "md";
+    /**
+     * 允许直接使用搜索框里输入的名字（列表里没有完全同名的分支时，顶部多一项「使用 xxx」）。
+     * 用于远程上存在、本地还没获取到的分支，例如合并请求的目标分支。
+     */
+    allowCustom?: boolean;
+    /** 本地分区的标题；分支名来自别处（例如远程上的目标分支）时换成更准确的说法。 */
+    localHeading?: string;
     onChange: (name: string) => void;
   }
 
@@ -70,6 +77,8 @@
     extras = [],
     placeholder = "选择分支",
     size = "lg",
+    allowCustom = false,
+    localHeading = "本地分支",
     onChange,
   }: Props = $props();
 
@@ -138,9 +147,16 @@
   });
   let extraOptions = $derived.by(() => {
     const needle = query.trim().toLowerCase();
-    return extras
-      .filter((extra) => !needle || extra.label.toLowerCase().includes(needle))
-      .map((extra): Option => ({ name: extra.value, text: extra.label, icon: extra.icon, remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: null }));
+    const typed = query.trim();
+    const custom: Option[] = allowCustom && typed && !/\s/.test(typed) && !branches.some((branch) => branch.name === typed)
+      ? [{ name: typed, text: `使用「${typed}」`, icon: "plus", remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: "本地没有这个分支，按输入的名字使用" }]
+      : [];
+    return [
+      ...custom,
+      ...extras
+        .filter((extra) => !needle || extra.label.toLowerCase().includes(needle))
+        .map((extra): Option => ({ name: extra.value, text: extra.label, icon: extra.icon, remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: null })),
+    ];
   });
 
   /**
@@ -179,7 +195,7 @@
         if (isOpen) for (const record of group.branches) pushOption(byName.get(record.name)!, scope);
       }
     };
-    pushSection(options.filter((option) => !option.remote), "本地分支", "local");
+    pushSection(options.filter((option) => !option.remote), localHeading, "local");
     pushSection(options.filter((option) => option.remote), "远程分支", "remote");
     return { rows, visibleOptions, rowOf };
   });
@@ -300,7 +316,7 @@
     <Popover
       anchor={trigger}
       {label}
-      placeholder={localOnly ? "搜索本地分支" : "搜索本地或远程分支"}
+      placeholder={allowCustom ? "搜索或输入分支名" : localOnly ? "搜索本地分支" : "搜索本地或远程分支"}
       searchLabel={`搜索${label}`}
       width={340}
       matchAnchor
@@ -312,7 +328,7 @@
     >
       {#snippet list(listId)}
         {#if visibleOptions.length === 0}
-          <p class="branch-popover-empty">没有匹配的分支</p>
+          <p class="branch-popover-empty">{allowCustom && query.trim() ? "分支名不能包含空格" : "没有匹配的分支"}</p>
         {:else}
           <div class="branch-picker-space" role="presentation" style={`height:${tops[view.rows.length]}px`} use:trackList>
             {#each shown as { row, at } (row.key)}

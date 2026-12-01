@@ -218,12 +218,13 @@
 .terminal-surface {
   flex: 1;
   min-height: 0;
-  padding: var(--space-6) 0 var(--space-4) var(--space-12);
   overflow: hidden;
   background: var(--term-bg);
 }
 .terminal-surface.terminal-hidden { display: none; }
-.terminal-surface .xterm { height: 100%; }
+/* 内边距必须落在 .xterm 上而不是宿主：全局 border-box 下宿主的 computed height 含内边距，
+   FitAddon 只扣除 .xterm 自身内边距，放在宿主上会多算一两行，底部一行被裁掉。 */
+.terminal-surface .xterm { height: 100%; padding: var(--space-6) 0 var(--space-4) var(--space-12); }
 .terminal-surface .xterm-viewport { overflow-y: auto; background: var(--term-bg); }
 .terminal-surface .xterm .xterm-scroll-area { background: transparent; }
 

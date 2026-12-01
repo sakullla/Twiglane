@@ -1145,6 +1145,22 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       head: "main",
     });
   },
+  blameView: (_repo: string, path: string, revision: string | null, generation: number) => {
+    // 预览：有固定样例的文件按样例给内容；其余文件按差异样例的新侧拼出一份 120 行左右的正文。
+    const sample = sampleFor(path);
+    const text = (sample ? (revision ? sample.before : sample.after) : Array.from({ length: 120 }, (_, index) => `   const value${index} = compute("${path}", ${index}); // 预览行 ${index + 1}`).join("\n")).split("\n");
+    const base = mockFileBlame("src/App.svelte", generation)!;
+    const ranges: { start: number; count: number; commit: number; origStart: number }[] = [];
+    let line = 1;
+    let step = 0;
+    while (line <= text.length) {
+      const count = Math.min(text.length - line + 1, 2 + (step % 5));
+      ranges.push({ start: line, count, commit: revision ? step % 3 : [0, 1, 2, 3][step % 4], origStart: line });
+      line += count;
+      step += 1;
+    }
+    return ok({ blame: { ...base, path, lines: text.length, ranges }, text, revision }, 160);
+  },
   fileBlame: (_repo: string, path: string, generation: number) => {
     const blame = mockFileBlame(path, generation);
     return blame ? ok(blame, 120) : Promise.reject({ code: "blame_untracked", message: "这个文件还没有提交过，没有可以追溯的历史。" });

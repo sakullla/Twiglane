@@ -133,6 +133,7 @@
     "allow-commit-file-diff",
     "allow-file-history",
     "allow-file-blame",
+    "allow-blame-view",
     "allow-cherry-pick-commits",
     "allow-revert-commits",
     "allow-checkout-commit",

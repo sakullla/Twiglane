@@ -105,6 +105,8 @@
     onFullFile?: (next: boolean) => void;
     /** 从提交差异进入只读文档阅读；不传时不显示入口。 */
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
+    /** 逐行追溯：revision 为提交号（新侧是这个提交，删除行是父提交），line 是右键命中的行。 */
+    onBlame?: (path: string, revision: string | null, line: number | null, label: string) => void;
   }
 
   const pageReads = new LatestReadQueue();
@@ -190,6 +192,7 @@
     fullFile = false,
     onFullFile,
     onReadDocument,
+    onBlame,
   }: Props = $props();
 
   let historyNow = $state(Date.now());
@@ -2782,6 +2785,7 @@
                 {onGeneration}
                 onFailure={onFailure}
                 onFileHistory={onFilePath}
+                {onBlame}
                 {fullFile}
                 {onFullFile}
                 {onReadDocument}
@@ -2798,6 +2802,14 @@
                 onStageHunk={() => {}}
                 onLoadMore={loadMoreDiff}
                 onFileHistory={onFilePath}
+                onBlame={onBlame && detail && activeFile && activeFile.status !== "deleted" ? (path, target) => {
+                  if (!detail) return;
+                  const old = target?.side === "old";
+                  const parent = parentChoice ?? detail.selectedParent;
+                  const revision = old ? parent : detail.commit.oid;
+                  if (!revision) return;
+                  onBlame?.(old ? (activeFile?.originalPath ?? path) : path, revision, target?.no ?? null, old ? `父提交 ${revision.slice(0, 7)}` : `提交 ${detail.commit.oid.slice(0, 7)}`);
+                } : undefined}
                 {fullFile}
                 {onFullFile}
                 {onReadDocument}

@@ -5,6 +5,9 @@
   import { reuseDiffContent } from "../diff";
   import type { DiffHunk, DiffResponse, FileRow, FileSelection, LineStat, OpenedRepository, PreviewSources } from "../types";
   import { appendDiffPage, BUSY_REASON, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
+  import type { HunkNavReport } from "../diff";
+  import { isTextEntry } from "../shortcuts";
+  import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import FileNav from "./FileNav.svelte";
   import Icon from "./Icon.svelte";
@@ -100,6 +103,15 @@
     inlinePanel?: Snippet;
     /** 意见行是否已放进对应文件的差异（见 DiffView.onInlinePlaced）。 */
     onInlinePlaced?: (placed: boolean | null) => void;
+    /** 逐行追溯：块标题菜单与差异右键都走这里；不传时不显示入口。 */
+    onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
+    /**
+     * 整列的「上一处 / 下一处改动」（Alt+↑/↓）：跨文件逐处跳。不传时不上报，
+     * 外壳仍按「多选时回到单个文件再逐块跳转」说明。
+     */
+    onHunkNav?: (nav: HunkNavReport | null) => void;
+    /** 复制路径：交给外壳统一反馈；不传时用剪贴板直接写。 */
+    onCopyPath?: (path: string) => void;
   }
 
   /** 同时在途的差异读取数：选 100 个文件也不会一次把读取通道占满。 */
@@ -153,6 +165,9 @@
     inlineComment = null,
     inlinePanel,
     onInlinePlaced,
+    onBlame,
+    onHunkNav,
+    onCopyPath,
   }: Props = $props();
 
   let scroller = $state<HTMLDivElement | null>(null);
@@ -182,11 +197,12 @@
   let tops = $derived(blockTops(heightList, BLOCK_GAP));
   let span = $derived(blockWindow(tops, scrollTop, viewport, OVERSCAN));
   let shown = $derived(rows.slice(span.start, span.end));
+  /*
+   * 横条按「全部还在列表里、没有收起」的块取最长：只看挂载中的块时，宽块滚出渲染窗口横条就消失，
+   * 差异区高度跟着变 10px，视口底部会来回跳。块的横向行程在卸载后仍保留，所以这里稳定。
+   */
   let maxScroll = $derived(
-    shown.reduce((widest, row) => {
-      const key = selectionKey(row);
-      return collapsed.has(key) ? widest : Math.max(widest, tracks[key] ?? 0);
-    }, 0),
+    keys.reduce((widest, key) => (collapsed.has(key) ? widest : Math.max(widest, tracks[key] ?? 0)), 0),
   );
   function setTrack(key: string, reach: number) {
     if ((tracks[key] ?? 0) !== reach) tracks = { ...tracks, [key]: reach };
@@ -244,7 +260,6 @@
     untrack(() => report(placed));
     return () => untrack(() => report(null));
   });
-  let noneCollapsed = $derived(collapsed.size === 0);
 
   /*
    * 「已看」与折叠联动：一个文件变成已看就折叠，撤销已看就展开。只跟「变化」走——
@@ -439,9 +454,22 @@
       // 定位目标上方的块还在读取、变高：等布局更新后再对齐一次，直到用户自己滚动。
       void tick().then(place);
     } else if (shift !== 0) {
-      host.scrollTop = at + shift;
-      scrollTop = host.scrollTop;
+      setTop(at + shift);
     }
+  }
+
+  /**
+   * 程序设置滚动位置：记下浏览器实际落下的位置（可能被钳住），滚动事件里据此分辨
+   * 「这是我们自己滚的」还是「用户在滚」。拖动滚动条、键盘翻页、惯性滚动在 WebKit 上
+   * 不一定先发 wheel / pointerdown，只能靠位置偏离判断。
+   */
+  let expectedTop = -1;
+  function setTop(value: number) {
+    const host = scroller;
+    if (!host) return;
+    host.scrollTop = Math.max(0, value);
+    expectedTop = host.scrollTop;
+    scrollTop = expectedTop;
   }
 
   /** 把定位目标对齐到视口顶部（恢复阅读位置时再往下偏移块内的那段距离）。 */
@@ -449,8 +477,7 @@
     const host = scroller;
     const index = keys.indexOf(pinned ?? "");
     if (!host || index < 0) return;
-    host.scrollTop = tops[index] + Math.max(0, Math.min(pinnedOffset, heightList[index] - 1));
-    scrollTop = host.scrollTop;
+    setTop(tops[index] + Math.max(0, Math.min(pinnedOffset, heightList[index] - 1)));
   }
 
   function measured(node: HTMLElement) {
@@ -532,10 +559,31 @@
     });
   });
 
+  /**
+   * 「当前文件」看的是吸顶标题下面那一行在哪个块里，而不是视口最顶上的 1px：
+   * 下一个文件的标题快要顶上来时才换过去，块与块的交界处不会来回跳。
+   */
+  const READ_LINE = HEAD_HEIGHT + 12;
+  function blockAt(y: number): number {
+    let index = 0;
+    while (index < rows.length - 1 && tops[index + 1] <= y) index += 1;
+    return index;
+  }
+
+  function onScroll(host: HTMLElement) {
+    const now = host.scrollTop;
+    // 位置不是我们刚设的：用户在滚（拖滚动条、翻页、惯性），放开定位并开始跟随。
+    if (expectedTop >= 0 && Math.abs(now - expectedTop) > 2) {
+      expectedTop = -1;
+      armSpy();
+    }
+    scrollTop = now;
+    follow();
+  }
+
   function follow() {
     if (!spying) return;
-    let index = 0;
-    while (index < rows.length - 1 && tops[index + 1] <= scrollTop + 1) index += 1;
+    const index = blockAt(scrollTop + READ_LINE);
     const row = rows[index];
     if (!row) return;
     onAnchor?.({ path: row.path, offset: Math.max(0, Math.round(scrollTop - tops[index])) });
@@ -556,11 +604,172 @@
     setCollapsed(key, fold);
     // 收起时标题可能粘在顶上，块的开头已经滚过去了：回到块首，后面的文件才不会一下子跳走。
     const index = keys.indexOf(key);
-    if (fold && scroller && index >= 0 && tops[index] < scroller.scrollTop) {
-      scroller.scrollTop = tops[index];
-      scrollTop = scroller.scrollTop;
+    if (fold && scroller && index >= 0 && tops[index] < scroller.scrollTop) setTop(tops[index]);
+  }
+
+  /* 切换「完整文件 / 只看改动」时每个块的高度都会大变：把当前文件钉在视口顶上，重新读完之前
+     上方的块变高也不会把人带到别的文件里。 */
+  let fullSeen = untrack(() => fullFile);
+  $effect(() => {
+    const next = fullFile;
+    untrack(() => {
+      if (next === fullSeen) return;
+      fullSeen = next;
+      const key = focus ? selectionKey(focus) : null;
+      if (!key || !keys.includes(key)) return;
+      placed = key;
+      spying = false;
+      pinned = key;
+      pinnedOffset = 0;
+      place();
+    });
+  });
+
+  /** 在本组件里直接去某个文件（结尾卡片、键盘）：先记成已定位，再让外壳同步焦点，不会被反向拉回。 */
+  function jumpTo(row: FileRow) {
+    const key = selectionKey(row);
+    if (collapsed.has(key)) setCollapsed(key, false);
+    placed = key;
+    spying = false;
+    pinned = key;
+    pinnedOffset = 0;
+    place();
+    onFocus({ path: row.path, side: row.side });
+  }
+
+  /* ---------- 整列逐处跳转（Alt+↑/↓） ----------
+     每个挂载的块报告自己的改动位置（相对差异区顶部）；没挂载或没有改动位置的块按块首算一站。
+     落点放在吸顶标题下面，跳完后焦点跟着位置走。 */
+  let hunkOffsets = $state.raw<Record<string, number[]>>({});
+  function setHunkOffsets(key: string, offsets: number[]) {
+    const before = hunkOffsets[key];
+    if (before && before.length === offsets.length && before.every((value, index) => value === offsets[index])) return;
+    hunkOffsets = { ...hunkOffsets, [key]: offsets };
+  }
+  function stops(): number[] {
+    const host = scroller;
+    if (!host) return [];
+    const hostTop = host.getBoundingClientRect().top - host.scrollTop;
+    const mounted = new Map<string, HTMLElement>();
+    for (const node of host.querySelectorAll<HTMLElement>(".multi-file[data-key]")) mounted.set(node.dataset.key ?? "", node);
+    const out: number[] = [];
+    keys.forEach((key, index) => {
+      const node = mounted.get(key);
+      const offsets = hunkOffsets[key];
+      const code = node && !collapsed.has(key) ? node.querySelector<HTMLElement>(".diff-scroll") : null;
+      if (code && offsets && offsets.length > 0) {
+        const base = code.getBoundingClientRect().top - hostTop;
+        for (const offset of offsets) out.push(Math.max(0, Math.round(base + offset - HEAD_HEIGHT - 6)));
+      } else {
+        out.push(tops[index]);
+      }
+    });
+    return out.sort((a, b) => a - b);
+  }
+  function jumpHunk(direction: -1 | 1) {
+    const host = scroller;
+    if (!host) return;
+    const at = host.scrollTop;
+    const list = stops();
+    const target = direction > 0 ? list.find((top) => top > at + 2) : [...list].reverse().find((top) => top < at - 2);
+    if (target === undefined) return;
+    pinned = null;
+    pinnedOffset = 0;
+    spying = true;
+    setTop(target);
+    follow();
+  }
+  /** 已经读到最后一个文件、而且它后面没有更多改动：「下一处」不可用。 */
+  let atBottom = $derived.by(() => {
+    const last = rows.length - 1;
+    if (last < 0 || blockAt(scrollTop + READ_LINE) !== last) return false;
+    const offsets = hunkOffsets[keys[last]];
+    if (!offsets || collapsed.has(keys[last])) return true;
+    const inside = scrollTop - tops[last];
+    return !offsets.some((offset) => offset - 6 > inside + 2);
+  });
+  let hunkReport = $derived<HunkNavReport | null>(
+    rows.length === 0
+      ? null
+      : {
+          prevReason: scrollTop <= 1 ? "已经是第一处改动" : null,
+          nextReason: atBottom ? "已经是最后一处改动" : null,
+          jump: jumpHunk,
+        },
+  );
+  $effect(() => {
+    const report = onHunkNav;
+    if (!report) return;
+    const nav = hunkReport;
+    untrack(() => report(nav));
+  });
+  $effect(() => {
+    const report = onHunkNav;
+    if (!report) return;
+    return () => untrack(() => report(null));
+  });
+
+  /* ---------- 块标题菜单（文件历史、逐行追溯、复制路径、阅读文档） ---------- */
+  let fileMenu = $state<ContextMenuRequest | null>(null);
+  function openFileMenu(row: FileRow, loaded: DiffResponse | null, point: { x: number; y: number }, trigger: HTMLElement | null) {
+    const entries: ContextMenuEntry[] = [];
+    entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory(row.path) });
+    if (onBlame) {
+      const gone = row.side === "staged" ? row.staged === "deleted" : row.unstaged === "deleted";
+      entries.push({
+        id: "blame",
+        label: "逐行追溯（Blame）",
+        icon: "user",
+        disabledReason: gone ? "文件已删除，没有可追溯的当前内容" : undefined,
+        run: () => onBlame?.(row.path, null),
+      });
+    }
+    if (onReadDocument && loaded?.document) entries.push({ id: "read", label: "阅读文档", icon: "eye", run: () => readDocument(loaded, trigger) });
+    entries.push({ separator: true });
+    entries.push({
+      id: "copy",
+      label: "复制文件路径",
+      icon: "copy",
+      run: () => {
+        if (onCopyPath) onCopyPath(row.path);
+        else void navigator.clipboard?.writeText(row.path).catch(() => {});
+      },
+    });
+    const key = selectionKey(row);
+    entries.push({
+      id: "fold",
+      label: collapsed.has(key) ? "展开这个文件" : "收起这个文件",
+      icon: "chevron-down",
+      run: () => toggle(key),
+    });
+    fileMenu = { ...point, entries, label: `${row.path} 的操作` };
+  }
+
+  /* ---------- 连续阅读里的单键操作：J/K 换文件，V 标记已看 ---------- */
+  function onStackKey(event: KeyboardEvent) {
+    armSpy();
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || isTextEntry(event.target)) return;
+    const key = event.key.toLowerCase();
+    if (key === "j" || key === "]") {
+      if (nav.nextReason === null) {
+        event.preventDefault();
+        nav.onNext();
+      }
+    } else if (key === "k" || key === "[") {
+      if (nav.prevReason === null) {
+        event.preventDefault();
+        nav.onPrev();
+      }
+    } else if (key === "v" && onToggleViewed && focus && !event.shiftKey) {
+      event.preventDefault();
+      onToggleViewed(focus.path);
     }
   }
+
+  /** 列表末尾的留白：最后一个文件也能滚到顶上读，焦点不会被「滚不上去」拉回前一个文件。 */
+  let endSpace = $derived(Math.max(120, viewport - 140));
+  let viewedCount = $derived(viewed ? rows.filter((row) => viewed.has(row.path)).length : 0);
+  let firstUnviewed = $derived(viewed ? (rows.find((row) => !viewed.has(row.path)) ?? null) : null);
 
   function titleStat(fromRow: LineStat | null | undefined, loaded: DiffResponse | null): LineStat | null {
     if (fromRow) return fromRow;
@@ -664,11 +873,24 @@
     </div>
     {/if}
     <div class="diff-toolbar-group">
-      <button type="button" class="icon-btn sm" aria-label="全部收起" title={allCollapsed ? "已经全部收起" : "收起全部文件"} disabled={allCollapsed} onclick={() => (collapsed = new Set(keys))}>
-        <Icon name="chevron-down" size={14} class="flip" />
-      </button>
-      <button type="button" class="icon-btn sm" aria-label="全部展开" title={noneCollapsed ? "已经全部展开" : "展开全部文件"} disabled={noneCollapsed} onclick={() => (collapsed = new Set())}>
-        <Icon name="chevron-down" size={14} />
+      {#if onHunkNav}
+        <div class="file-nav" role="group" aria-label="跨文件切换改动">
+          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? "上一处改动（Alt ↑）"} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
+            <Icon name="chevron-up" size={15} />
+          </button>
+          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? "下一处改动，跨文件连续往下（Alt ↓）"} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
+            <Icon name="chevron-down" size={15} />
+          </button>
+        </div>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm multi-fold-toggle"
+        aria-label={allCollapsed ? "全部展开" : "全部收起"}
+        title={allCollapsed ? "展开全部文件" : "收起全部文件，只看文件列表"}
+        onclick={() => (collapsed = allCollapsed ? new Set() : new Set(keys))}
+      >
+        <Icon name={allCollapsed ? "rows" : "list"} size={13} /><span class="diff-hist-label">{allCollapsed ? "全部展开" : "全部收起"}</span>
       </button>
       <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile(!fullFile)}>
         <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
@@ -736,13 +958,11 @@
     bind:clientHeight={viewport}
     role="presentation"
     tabindex="-1"
-    onscroll={(event) => {
-      scrollTop = event.currentTarget.scrollTop;
-      follow();
-    }}
+    onscroll={(event) => onScroll(event.currentTarget)}
     onwheel={armSpy}
     onpointerdown={armSpy}
-    onkeydown={armSpy}
+    ontouchstart={armSpy}
+    onkeydown={onStackKey}
   >
     <div class="multi-stack-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px`}>
       {#each shown as row (selectionKey(row))}
@@ -753,10 +973,45 @@
         {@const loaded = diffs[key] ?? null}
         {@const stat = row.side === "staged" ? row.stagedLines : row.unstagedLines}
         <article class="multi-file" class:expanded class:focused={focus?.path === row.path && focus.side === row.side} style:min-height={expanded && !loaded && !errors[key] && heights[key] ? `${heights[key]}px` : undefined} data-key={key} data-path={row.path} use:measured>
-          <div class="multi-file-head">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="multi-file-head"
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              openFileMenu(row, loaded, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
+            }}
+          >
+            <button type="button" class="multi-file-toggle" aria-label={`${expanded ? "收起" : "展开"} ${row.path}`} aria-expanded={expanded} title={`${row.path}（点击${expanded ? "收起" : "展开"}，右键更多操作）`} onclick={() => toggle(key)}>
+              <Icon name="chevron-right" size={13} class={expanded ? "multi-file-caret open" : "multi-file-caret"} />
+              <span class={`st ${mark.tone}`}>{mark.letter}</span>
+              <span class="multi-file-name"><strong>{parts.name}</strong>{#if parts.dir}<small>{parts.dir}</small>{/if}</span>
+              {#if !readOnly || row.unmerged}<span class="diff-side task" class:staged={row.side === "staged"}>{row.unmerged ? "冲突" : row.side === "staged" ? "已暂存" : "未暂存"}</span>{/if}
+              <LineCounts stat={titleStat(stat, loaded)} />
+            </button>
+            {#if onReadDocument && loaded?.document}
+              <!-- 嵌入块不画工具条：阅读入口就放在块标题这一行，长文档不必先切回单文件视图。 -->
+              <button
+                type="button"
+                class="icon-btn sm"
+                aria-label={`阅读 ${row.path} 的文档`}
+                title={loaded.document?.new ? "按版本阅读这个文档（改动后）" : "按版本阅读这个文档（改动前）"}
+                onclick={(event) => readDocument(loaded, event.currentTarget as HTMLElement)}
+              ><Icon name="eye" size={13} /></button>
+            {/if}
+            <button
+              type="button"
+              class="icon-btn sm multi-file-more"
+              aria-label={`${row.path} 的更多操作`}
+              aria-haspopup="menu"
+              title="文件历史、逐行追溯、复制路径…"
+              onclick={(event) => {
+                const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+                openFileMenu(row, loaded, { x: rect.left, y: rect.bottom + 4 }, event.currentTarget as HTMLElement);
+              }}
+            ><Icon name="more" size={14} /></button>
             {#if onToggleViewed}
               {@const seen = viewed?.has(row.path) ?? false}
-              <label class="viewed-check" class:on={seen} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看：这个文件重新展开（Alt+M）" : "标记已看：确认当前快照后折叠，跳到下一个未看文件（Alt+M）"}>
+              <label class="viewed-check" class:on={seen} class:busy={viewBusy === row.path} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看：这个文件重新展开（V 或 Alt+M）" : "标记已看：确认当前快照后折叠，跳到下一个未看文件（V 或 Alt+M）"}>
                 <input
                   type="checkbox"
                   checked={seen}
@@ -769,26 +1024,8 @@
                     onToggleViewed?.(row.path);
                   }}
                 />
-                <span>已看</span>
+                <span>{seen ? "已看" : "标记已看"}</span>
               </label>
-            {/if}
-            <button type="button" class="multi-file-toggle" aria-label={`${expanded ? "收起" : "展开"} ${row.path}`} aria-expanded={expanded} title={row.path} onclick={() => toggle(key)}>
-              <span class={`st ${mark.tone}`}>{mark.letter}</span>
-              <span class="multi-file-name"><strong>{parts.name}</strong>{#if parts.dir}<small>{parts.dir}</small>{/if}</span>
-              {#if !readOnly || row.unmerged}<span class="diff-side task" class:staged={row.side === "staged"}>{row.unmerged ? "冲突" : row.side === "staged" ? "已暂存" : "未暂存"}</span>{/if}
-              <LineCounts stat={titleStat(stat, loaded)} />
-              <Icon name="chevron-down" size={13} class={expanded ? "flip" : ""} />
-            </button>
-            <button type="button" class="icon-btn sm" aria-label={`查看 ${row.path} 的文件历史`} title="查看此文件历史" onclick={() => onFileHistory(row.path)}><Icon name="history" size={13} /></button>
-            {#if onReadDocument && loaded?.document}
-              <!-- 嵌入块不画工具条：阅读入口就放在块标题这一行，长文档不必先切回单文件视图。 -->
-              <button
-                type="button"
-                class="icon-btn sm"
-                aria-label={`阅读 ${row.path} 的文档`}
-                title={loaded.document?.new ? "按版本阅读这个文档（改动后）" : "按版本阅读这个文档（改动前）"}
-                onclick={(event) => readDocument(loaded, event.currentTarget as HTMLElement)}
-              ><Icon name="eye" size={13} /></button>
             {/if}
           </div>
           {#if expanded}
@@ -815,6 +1052,8 @@
                 onLoadMore={() => void loadMore(row)}
                 onRetry={errors[key] ? () => retry(row) : undefined}
                 onFileHistory={onFileHistory}
+                onBlame={onBlame}
+                onHunkOffsets={onHunkNav ? (offsets) => setHunkOffsets(key, offsets) : undefined}
                 find={findable && findOpen && focus?.path === row.path ? findSignal : null}
                 onFindCount={findable && focus?.path === row.path ? (total, cursor) => (findCount = { total, cursor }) : undefined}
                 {comments}
@@ -828,7 +1067,30 @@
         </article>
       {/each}
     </div>
+    {#if rows.length > 1}
+      <div class="multi-stack-end" style={`min-height:${endSpace}px`}>
+        <div class="multi-stack-end-card" role="status">
+          <span class="multi-stack-end-icon"><Icon name={viewed && viewedCount >= rows.length ? "check-circle" : "layers"} size={16} /></span>
+          <div class="multi-stack-end-copy">
+            <strong>已到最后一个文件</strong>
+            <span>{`${rows.length} 个文件`}{viewed ? ` · 已看 ${viewedCount}/${rows.length}` : ""}{" · "}<kbd>J</kbd> / <kbd>K</kbd> 切换文件{#if onToggleViewed}{"，"}<kbd>V</kbd> 标记已看{/if}</span>
+          </div>
+          {#if firstUnviewed}
+            <button type="button" class="btn btn-secondary btn-sm" title={firstUnviewed.path} onclick={() => firstUnviewed && jumpTo(firstUnviewed)}>
+              <Icon name="arrow-up" size={13} />去第一个未看文件
+            </button>
+          {:else}
+            <button type="button" class="btn btn-ghost btn-sm" onclick={() => rows[0] && jumpTo(rows[0])}>
+              <Icon name="arrow-up" size={13} />回到第一个文件
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </div>
+  {#if fileMenu}
+    <ContextMenu request={fileMenu} onClose={() => (fileMenu = null)} />
+  {/if}
   {#if maxScroll > 0}
     <!-- 整列唯一的横向滚动条：固定在差异区底部，不随块滚走。 -->
     <div

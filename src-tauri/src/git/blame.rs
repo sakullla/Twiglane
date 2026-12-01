@@ -14,7 +14,7 @@ use crate::git::ops::{
     validate_input_path, Backend,
 };
 use crate::git::schedule::JobKind;
-use crate::model::{BlameCommit, BlameRange, FileBlame};
+use crate::model::{BlameCommit, BlameRange, BlameView, FileBlame};
 
 /// 未提交内容在 porcelain 输出里的提交号（SHA-1 与 SHA-256 仓库分别是 40/64 个 0）。
 fn is_zero_oid(oid: &str) -> bool {
@@ -25,8 +25,10 @@ fn is_oid(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub fn blame_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<OsString>) {
-    let args = vec![
+/// 指定版本时只追溯这个提交里的内容（`git blame <oid> -- path`）；版本必须是完整的提交号，
+/// 不接受分支名或表达式，避免把用户输入当成 Git 选项或修订语法。
+pub fn blame_command_at(git: &Path, root: &Path, relative: &Path, revision: Option<&str>) -> (PathBuf, Vec<OsString>) {
+    let mut args = vec![
         OsString::from("-c"),
         OsString::from("core.quotePath=false"),
         OsString::from("-C"),
@@ -34,9 +36,12 @@ pub fn blame_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, Vec<
         OsString::from("--no-optional-locks"),
         OsString::from("blame"),
         OsString::from("--porcelain"),
-        OsString::from("--"),
-        relative.as_os_str().to_os_string(),
     ];
+    if let Some(revision) = revision {
+        args.push(OsString::from(revision));
+    }
+    args.push(OsString::from("--"));
+    args.push(relative.as_os_str().to_os_string());
     (git.to_path_buf(), args)
 }
 
@@ -58,10 +63,41 @@ pub async fn file_blame(
     generation: u64,
     request_id: u64,
 ) -> Result<FileBlame, AppError> {
+    let (blame, _) = run_blame(backend, path, relative, None, generation, request_id).await?;
+    Ok(blame)
+}
+
+/// 逐行追溯窗口：同一次 blame 同时给出每一行的内容，窗口不必另读文件，
+/// 行号与归属天然对齐。`revision` 为 None 时追溯工作区当前内容。
+pub async fn blame_view(
+    backend: &Backend,
+    path: &str,
+    relative: &str,
+    revision: Option<&str>,
+    generation: u64,
+    request_id: u64,
+) -> Result<BlameView, AppError> {
+    let revision = match revision.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if is_oid(value) && !is_zero_oid(value) => Some(value.to_ascii_lowercase()),
+        Some(_) => return Err(AppError::new("invalid_revision", "追溯的版本必须是完整的提交号。")),
+        None => None,
+    };
+    let (blame, text) = run_blame(backend, path, relative, revision.as_deref(), generation, request_id).await?;
+    Ok(BlameView { blame, text, revision })
+}
+
+async fn run_blame(
+    backend: &Backend,
+    path: &str,
+    relative: &str,
+    revision: Option<&str>,
+    generation: u64,
+    request_id: u64,
+) -> Result<(FileBlame, Vec<String>), AppError> {
     let root = repo_root(path)?;
     let relative_path = safe_relative(relative)?;
     let git = require_git(backend).await?;
-    let (program, args) = blame_command(&git.path, &root, &relative_path);
+    let (program, args) = blame_command_at(&git.path, &root, &relative_path, revision);
     let scheduled = run_git(
         backend,
         &repo_key(&root),
@@ -92,7 +128,7 @@ pub async fn file_blame(
         if stderr.contains("no such path") {
             return Err(AppError::new(
                 "blame_untracked",
-                "这个文件还没有提交过，没有可以追溯的历史。",
+                if revision.is_some() { "这个版本里没有这个文件，无法追溯。" } else { "这个文件还没有提交过，没有可以追溯的历史。" },
             )
             .with_generation(scheduled.generation));
         }
@@ -102,6 +138,10 @@ pub async fn file_blame(
                 "仓库还没有任何提交，没有可以追溯的历史。",
             )
             .with_generation(scheduled.generation));
+        }
+        if stderr.contains("bad revision") || stderr.contains("bad object") || stderr.contains("unknown revision") {
+            return Err(AppError::new("blame_revision_missing", "这个提交在本地仓库里找不到，无法追溯。")
+                .with_generation(scheduled.generation));
         }
         if stderr.contains("binary") {
             return Err(AppError::new("blame_binary", "二进制文件不能逐行追溯。")
@@ -114,20 +154,31 @@ pub async fn file_blame(
         )
         .with_generation(scheduled.generation));
     }
-    let (commits, ranges, lines) = parse_blame_porcelain(&output.stdout, relative);
-    Ok(FileBlame {
-        generation: scheduled.generation,
-        path: relative.to_string(),
-        lines,
-        commits,
-        ranges,
-    })
+    let (commits, ranges, lines, text) = parse_blame_porcelain_with_text(&output.stdout, relative);
+    Ok((
+        FileBlame {
+            generation: scheduled.generation,
+            path: relative.to_string(),
+            lines,
+            commits,
+            ranges,
+        },
+        text,
+    ))
 }
 
 /// 解析 `git blame --porcelain`：每一行先是「提交 原行号 现行号 [组行数]」，
 /// 提交第一次出现时跟着它的元数据，最后是以制表符开头的行内容。
+#[cfg(test)]
 pub fn parse_blame_porcelain(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32) {
+    let (commits, ranges, lines, _) = parse_blame_porcelain_with_text(bytes, path);
+    (commits, ranges, lines)
+}
+
+/// 同上，并按现行号收集每一行的内容（去掉开头的制表符与行尾的 CR）。
+pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec<BlameRange>, u32, Vec<String>) {
     let text = String::from_utf8_lossy(bytes);
+    let mut contents: Vec<String> = Vec::new();
     let mut commits: Vec<BlameCommit> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut ranges: Vec<BlameRange> = Vec::new();
@@ -136,9 +187,14 @@ pub fn parse_blame_porcelain(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec
     let mut lines = 0u32;
 
     for raw in text.split('\n') {
-        if raw.starts_with('\t') {
+        if let Some(content) = raw.strip_prefix('\t') {
             if let Some((commit, orig, final_line)) = current.take() {
                 lines = lines.max(final_line);
+                let slot = final_line.saturating_sub(1) as usize;
+                if contents.len() <= slot {
+                    contents.resize(slot + 1, String::new());
+                }
+                contents[slot] = content.trim_end_matches('\r').to_string();
                 let merged = ranges.last_mut().is_some_and(|last| {
                     if last.commit as usize == commit
                         && last.start + last.count == final_line
@@ -199,7 +255,8 @@ pub fn parse_blame_porcelain(bytes: &[u8], path: &str) -> (Vec<BlameCommit>, Vec
             _ => {}
         }
     }
-    (commits, ranges, lines)
+    contents.resize(lines as usize, String::new());
+    (commits, ranges, lines, contents)
 }
 
 #[cfg(test)]
@@ -247,6 +304,25 @@ mod tests {
         assert_eq!(spans, vec![(1, 2, 0), (3, 1, 1), (4, 1, 2), (5, 1, 0)]);
     }
 
+    #[test]
+    fn porcelain_with_text_keeps_line_contents_in_final_order() {
+        let a = "a".repeat(40);
+        let text = format!("{a} 1 1 2\nauthor A\nauthor-time 1\nsummary s\nfilename f.txt\n\tone\r\n{a} 2 2\n\t\ttabbed\n");
+        let (_, _, lines, contents) = parse_blame_porcelain_with_text(text.as_bytes(), "f.txt");
+        assert_eq!(lines, 2);
+        assert_eq!(contents, vec!["one".to_string(), "\ttabbed".to_string()]);
+    }
+
+    #[test]
+    fn blame_at_revision_puts_the_oid_before_the_path_separator() {
+        let oid = "c".repeat(40);
+        let (_, args) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), Some(&oid));
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let dash = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args[dash - 1], oid);
+        assert_eq!(args[dash + 1], "a.txt");
+    }
+
     #[tokio::test]
     async fn blames_worktree_lines_including_uncommitted_and_reports_untracked() {
         let fixture = crate::test_support::git_fixture("blame");
@@ -274,6 +350,18 @@ mod tests {
         assert_eq!(owner(3).summary, "second");
         assert_eq!(owner(3).author, "Alice");
         assert!(owner(3).author_time > owner(2).author_time);
+
+        let view = blame_view(&backend, &key, "a.txt", None, blame.generation, 4).await.unwrap();
+        assert_eq!(view.text, vec!["ONE".to_string(), "two".to_string(), "three".to_string()]);
+        let head = String::from_utf8(
+            Command::new(crate::test_support::system_git()).current_dir(&repo).args(["rev-parse", "HEAD~1"]).output().unwrap().stdout,
+        )
+        .unwrap();
+        let old = blame_view(&backend, &key, "a.txt", Some(head.trim()), view.blame.generation, 5).await.unwrap();
+        assert_eq!(old.text, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(old.revision.as_deref(), Some(head.trim()));
+        let bad = blame_view(&backend, &key, "a.txt", Some("HEAD"), view.blame.generation, 6).await.unwrap_err();
+        assert_eq!(bad.code, "invalid_revision");
 
         let untracked = file_blame(&backend, &key, "new.txt", blame.generation, 2).await.unwrap_err();
         assert_eq!(untracked.code, "blame_untracked");

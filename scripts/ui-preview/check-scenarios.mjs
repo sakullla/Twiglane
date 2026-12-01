@@ -395,6 +395,10 @@ const REVIEW_SCENARIOS = [
         await d.press("Tab");
         await d.evaluate(`(() => { const el = document.activeElement; window.__focusTrail.push({ label: (el?.getAttribute('aria-label') || el?.textContent || el?.tagName || '').trim().slice(0, 24), visible: (${FOCUS_PROBE})(el) }); return true; })()`);
       }
+      // Tab 走进第二个文件的差异时，当前文件跟着焦点换过去；回到顶部，让目录从第一个文件开始。
+      const selectedFirst = `(document.querySelector('${REVIEW_ACTIVE} .review-outline-row[aria-selected=true]')?.textContent || '').includes('task-review')`;
+      await d.evaluate(`(() => { const host = document.querySelector('${REVIEW_ACTIVE} .multi-stack-scroll'); host.scrollTop = 0; host.dispatchEvent(new Event('scroll')); return true; })()`);
+      await d.until(selectedFirst, "回到第一个文件");
       // 键盘进入目录：搜索框 ↓ 把焦点交给列表并前进一行。
       await d.until("Boolean(document.getElementById('task-file-search'))", "任务文件搜索框");
       await d.evaluate("document.getElementById('task-file-search').focus(); true");

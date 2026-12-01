@@ -169,8 +169,16 @@
     find?: { query: string; step: number; direction: 1 | -1 } | null;
     /** 嵌入块查找的命中行数与当前位置（-1 表示还没定位），交给外层的查找条显示。 */
     onFindCount?: (total: number, cursor: number) => void;
-    /** 逐行追溯这个文件的工作区版本（右键菜单入口）；删除的文件不传。 */
-    onBlame?: (path: string) => void;
+    /**
+     * 逐行追溯（右键菜单入口）：第二个参数是右键命中的行（删除行给旧侧行号，其余给新侧行号），
+     * 调用方据此决定追溯哪个版本并定位到这一行；删除的文件不传。
+     */
+    onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
+    /**
+     * embedded：上报本块里每一处改动的纵向位置（相对本块差异区顶部，像素），
+     * 外层据此在整列文件之间按改动跳转。完整文件按连续改动段落，平时按块头。
+     */
+    onHunkOffsets?: (offsets: number[]) => void;
   }
 
   /**
@@ -227,6 +235,7 @@
     find = null,
     onFindCount,
     onBlame,
+    onHunkOffsets,
   }: Props = $props();
   let menu = $state<ContextMenuRequest | null>(null);
   /**
@@ -1364,9 +1373,22 @@
       },
       { id: "copy-path", label: "复制文件路径", icon: "copy", run: () => void copy(selection.path, true) },
     ];
+    if (onBlame || onFullFile || onFileHistory) entries.push({ separator: true });
+    if (onBlame) {
+      const target = line && CODE_KINDS.has(line.kind)
+        ? line.kind === "del"
+          ? (line.oldNo ? { side: "old" as const, no: line.oldNo } : null)
+          : (line.newNo ? { side: "new" as const, no: line.newNo } : null)
+        : null;
+      entries.push({
+        id: "blame",
+        label: target ? `逐行追溯（Blame）· 第 ${target.no} 行` : "逐行追溯（Blame）",
+        icon: "user",
+        run: () => onBlame?.(selection.path, target),
+      });
+    }
     if (onFullFile) {
       entries.push(
-        { separator: true },
         {
           id: "full-file",
           label: fullFile ? "只看改动部分" : "查看完整文件",
@@ -1377,9 +1399,6 @@
     }
     if (onFileHistory) {
       entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(selection.path) });
-    }
-    if (onBlame) {
-      entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", run: () => onBlame?.(selection.path) });
     }
     if (!readOnly) {
       const reason = fullFile
@@ -1731,6 +1750,149 @@
     scrollTop = next;
     if (scroller) scroller.scrollTop = next;
   }
+
+  /* ---------- 切换「完整文件 / 只看改动」时留在原处 ----------
+     两种视图的行数差很多：如果只保留像素滚动位置，打开完整文件后会停在文件开头附近的不相关位置。
+     这里记下视口顶上那一行的行号（新侧优先），新内容到达后把同一行放回同一高度；只看改动里没有
+     这一行时取它之后最近的一行。 */
+  interface LineAnchor { newNo: number | null; oldNo: number | null; offset: number }
+  function lineAtRow(at: number): DisplayDiffLine | undefined {
+    if (renderMode === "split") {
+      const row = sideRows[at];
+      if (!row || row.span) return undefined;
+      const index = row.right?.index ?? row.left?.index;
+      return index === undefined ? undefined : lines[index];
+    }
+    return lines[at];
+  }
+  function captureAnchor(): LineAnchor | null {
+    if (embedded || total === 0) return null;
+    const first = Math.max(0, Math.floor(rowSpace(scrollTop) / ROW_HEIGHT));
+    for (let at = first; at < Math.min(total, first + 60); at += 1) {
+      const line = lineAtRow(at);
+      if (!line || (line.newNo == null && line.oldNo == null)) continue;
+      return { newNo: line.newNo ?? null, oldNo: line.oldNo ?? null, offset: rowTop(at) - scrollTop };
+    }
+    return null;
+  }
+  function findAnchorRow(anchor: LineAnchor): number | null {
+    let best: number | null = null;
+    for (let at = 0; at < total; at += 1) {
+      const line = lineAtRow(at);
+      if (!line) continue;
+      if (anchor.newNo != null && line.newNo != null) {
+        if (line.newNo === anchor.newNo) return at;
+        if (line.newNo > anchor.newNo) return best ?? at;
+      } else if (anchor.newNo == null && anchor.oldNo != null && line.oldNo != null) {
+        if (line.oldNo === anchor.oldNo) return at;
+        if (line.oldNo > anchor.oldNo) return best ?? at;
+      }
+    }
+    return best;
+  }
+  let fullSeen = untrack(() => fullFile);
+  let lastAnchor: LineAnchor | null = null;
+  /** 切换后等待新内容的锚点：内容身份（currentDiff）变化后应用一次。 */
+  let pendingAnchor: { anchor: LineAnchor; from: DiffResponse | null } | null = null;
+  // 滚动中持续记下顶行：切换的那一刻差异可能已经被清成读取状态。
+  $effect(() => {
+    void scrollTop;
+    void lines;
+    untrack(() => {
+      if (pendingAnchor) return;
+      const anchor = captureAnchor();
+      if (anchor) lastAnchor = anchor;
+    });
+  });
+  $effect(() => {
+    const next = fullFile;
+    untrack(() => {
+      if (next === fullSeen) return;
+      fullSeen = next;
+      const anchor = captureAnchor() ?? lastAnchor;
+      pendingAnchor = anchor ? { anchor, from: currentDiff } : null;
+    });
+  });
+  $effect(() => {
+    const current = currentDiff;
+    void lines;
+    void renderMode;
+    untrack(() => {
+      const pending = pendingAnchor;
+      if (!pending || !current || current === pending.from || total === 0) return;
+      pendingAnchor = null;
+      const at = findAnchorRow(pending.anchor);
+      if (at === null) return;
+      void tick().then(() => applyScroll(Math.max(0, rowTop(at) - Math.max(0, pending.anchor.offset))));
+    });
+  });
+
+  /* ---------- 改动概览条 ----------
+     滚动条旁边一条细条，按比例标出新增（绿）、删除（红）与修改（两者相邻，黄）的位置，
+     半透明的框是当前视口。完整文件里改动稀疏，靠它一眼看出「改在哪、还有几处」，点一下就过去。 */
+  interface OverviewMark { top: number; height: number; tone: "add" | "del" | "mod"; row: number }
+  let overviewMarks = $derived.by<OverviewMark[]>(() => {
+    if (embedded || total === 0) return [];
+    const kinds: ("add" | "del" | "mod" | null)[] = [];
+    if (renderMode === "split") {
+      for (const row of sideRows) {
+        const del = row.left?.kind === "del";
+        const add = row.right?.kind === "add";
+        kinds.push(del && add ? "mod" : del ? "del" : add ? "add" : null);
+      }
+    } else {
+      for (const line of lines) kinds.push(line.kind === "add" ? "add" : line.kind === "del" ? "del" : null);
+    }
+    const marks: OverviewMark[] = [];
+    let at = 0;
+    while (at < kinds.length) {
+      if (!kinds[at]) {
+        at += 1;
+        continue;
+      }
+      const start = at;
+      let adds = false;
+      let dels = false;
+      while (at < kinds.length && kinds[at]) {
+        if (kinds[at] === "add") adds = true;
+        else if (kinds[at] === "del") dels = true;
+        else adds = dels = true;
+        at += 1;
+      }
+      marks.push({ top: start / kinds.length, height: (at - start) / kinds.length, tone: adds && dels ? "mod" : adds ? "add" : "del", row: start });
+    }
+    return marks.length > 600 ? [] : marks;
+  });
+  let contentHeight = $derived(total * ROW_HEIGHT + inlineGap);
+  let overviewShown = $derived(!embedded && overviewMarks.length > 0 && viewport > 0 && contentHeight > viewport + ROW_HEIGHT * 4);
+  let overviewThumb = $derived(
+    contentHeight > 0 ? { top: scrollTop / contentHeight, height: Math.min(1, viewport / contentHeight) } : { top: 0, height: 1 },
+  );
+  function overviewJump(event: MouseEvent) {
+    const bar = event.currentTarget as HTMLElement;
+    const rect = bar.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    // 点中某个标记就跳到那一段的开头（留几行上下文），否则按比例滚到中间。
+    const hit = overviewMarks.find((mark) => {
+      const top = mark.top * rect.height - 3;
+      const bottom = (mark.top + mark.height) * rect.height + 3;
+      const y = ratio * rect.height;
+      return y >= top && y <= bottom;
+    });
+    const max = Math.max(0, contentHeight - viewport);
+    const target = hit ? rowTop(Math.max(0, hit.row - RUN_LEAD)) : ratio * contentHeight - viewport / 2;
+    applyScroll(Math.max(0, Math.min(max, target)));
+    scroller?.focus({ preventScroll: true });
+  }
+
+  /* embedded：把改动位置报给外层，多文件连续阅读也能 Alt+↑/↓ 逐处跳。 */
+  $effect(() => {
+    const report = onHunkOffsets;
+    if (!report || !embedded) return;
+    const offsets = hunkIndexes.map((row) => rowTop(row));
+    untrack(() => report(offsets));
+  });
 
   /* ---------- 差异内查找（⌘/Ctrl+F） ----------
      差异是虚拟滚动的，浏览器自带查找看不到没渲染的行：这里按已读到的行文本查找，
@@ -2573,8 +2735,26 @@
         </div>
       </div>
     {/if}
+    {#if overviewShown}
+      <div class="diff-overview-anchor">
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <div
+          class="diff-overview"
+          style={`height:${viewport}px`}
+          role="presentation"
+          title={`改动概览：${overviewMarks.length} 处，点击跳转`}
+          onclick={overviewJump}
+        >
+          {#each overviewMarks as mark (mark.row)}
+            <span class={`diff-overview-mark ${mark.tone}`} style={`top:${(mark.top * 100).toFixed(3)}%;height:max(3px, ${(mark.height * 100).toFixed(3)}%)`}></span>
+          {/each}
+          <span class="diff-overview-thumb" style={`top:${(overviewThumb.top * 100).toFixed(3)}%;height:${(overviewThumb.height * 100).toFixed(3)}%`}></span>
+        </div>
+      </div>
+    {/if}
     <div
       class="diff-scroll"
+      class:with-overview={overviewShown}
       class:split-x={split}
       role="textbox"
       aria-readonly="true"

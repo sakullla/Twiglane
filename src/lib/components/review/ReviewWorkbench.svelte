@@ -115,8 +115,13 @@
     onNotice?: (message: string) => void;
     onFailure?: (error: unknown) => void;
     onFileHistory?: (path: string) => void;
-    /** 逐行追溯：切到文件视图打开这个工作区文件并显示 blame。 */
-    onBlameFile?: (path: string) => void;
+    /**
+     * 逐行追溯：打开追溯窗口。revision 为 null 时追溯工作区当前内容（任务新侧），
+     * 删除行追溯任务起点；line 是右键命中的行。
+     */
+    onBlameFile?: (path: string, revision?: string | null, line?: number | null, label?: string | null) => void;
+    /** 复制一个相对路径（块标题菜单），反馈由外壳统一处理。 */
+    onCopyPath?: (path: string) => void;
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     onFileNav?: (nav: FileNavState | null) => void;
     /** 连续阅读没有单文件的改动块导航：挂载时报告 null，Alt+↑/↓ 说明不可用。 */
@@ -203,6 +208,7 @@
     onFailure,
     onFileHistory,
     onBlameFile,
+    onCopyPath,
     onReadDocument,
     onFileNav,
     onHunkNav,
@@ -323,9 +329,10 @@
     if (boundId && hasWorkbenchState(boundId)) saveWorkbenchState(boundId, { scrollAnchor: readAnchor });
   });
 
-  // 连续阅读没有单文件的改动块导航。
+  // 连续阅读的「上一处 / 下一处改动」由差异区跨文件上报；没有差异区（整页状态）时清空。
   $effect(() => {
-    untrack(() => onHunkNav?.(null));
+    const showing = Boolean(task && !task.empty && !block && rows.length > 0);
+    if (!showing) untrack(() => onHunkNav?.(null));
   });
 
   function toKind(file: TaskFileChange): ChangeKind {
@@ -927,6 +934,17 @@
 
   let fileMenu = $state<ContextMenuRequest | null>(null);
 
+  /** 差异里的逐行追溯：新侧是工作区当前内容，删除行看任务起点里的那一版。 */
+  function blameTask(path: string, target?: { side: "old" | "new"; no: number } | null): void {
+    if (!onBlameFile) return;
+    if (target?.side === "old" && task) {
+      const row = rowOf(path);
+      onBlameFile(row?.originalPath ?? path, task.baselineOid, target.no, `任务起点 ${shortOid(task.baselineOid)}`);
+      return;
+    }
+    onBlameFile(path, null, target?.no ?? null, null);
+  }
+
   /** 目录行的右键菜单：只有阅读类动作（历史、追溯、复制路径、在文件管理器中显示）。 */
   function openFileMenu(row: FileRow, point: { x: number; y: number }): void {
     const entries: ContextMenuEntry[] = [];
@@ -1353,6 +1371,9 @@
                 onStageHunk={() => {}}
                 onFullFile={onFullFile}
                 onFileHistory={(path) => onFileHistory?.(path)}
+                onBlame={onBlameFile ? blameTask : undefined}
+                {onHunkNav}
+                onCopyPath={onCopyPath}
                 onReadDocument={onReadDocument}
                 onStage={() => {}}
                 onUnstage={() => {}}

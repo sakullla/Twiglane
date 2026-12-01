@@ -915,7 +915,11 @@ describe("终端面板", () => {
     const { view } = await renderPanel();
     await waitForTerminal();
 
+    // 面板开着时切到另一个仓库不会悄悄新建 shell：先停在空状态，由用户决定。
     await view.rerender({ path: otherRepo, open: true, theme: "dark" });
+    const create = await screen.findByRole("button", { name: /在此仓库新建终端/ });
+    expect(mocks.api.terminalCreate).toHaveBeenCalledTimes(1);
+    await fireEvent.click(create);
     await waitFor(() => expect(mocks.api.terminalCreate).toHaveBeenCalledWith(otherRepo, null));
     const other = await waitForTerminal(1);
     await waitFor(() => expect(other.writes).toContain("welcome-2\r\n$ "));

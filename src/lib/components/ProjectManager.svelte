@@ -1325,9 +1325,11 @@
   .pm-filter-pill:hover { border-color: var(--control-border-hover); color: var(--fg); }
   .pm-filter-pill[aria-pressed="true"] { border-color: transparent; background: var(--accent-soft); color: var(--accent-text); }
   .pm-filter-pill.warn[aria-pressed="true"] { border-color: transparent; background: var(--warning-soft); color: var(--warning-text); }
-  .project-members { flex: 1 1 auto; min-height: 160px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-  /* 几百个成员时只排版视口附近的行。 */
-  .project-member { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 10px; border-bottom: 1px solid var(--border); content-visibility: auto; contain-intrinsic-size: auto 54px; }
+  /* 滚动条常驻占位：悬停引起的任何细微高度变化都不会让滚动条出现/消失、整列来回换行抖动。 */
+  .project-members { flex: 1 1 auto; min-height: 160px; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  /* 不用 content-visibility：多位置的行比占位高，WebKit 在悬停重绘时会在占位高度与实际高度之间来回切换，
+     鼠标下的整列跟着上下跳。几百行的普通排版开销可以接受。 */
+  .project-member { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 56px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   .project-member:last-child { border-bottom: 0; }
   .project-member:hover { background: var(--hover); }
   .member-main { display: grid; flex: 1; min-width: 0; gap: 1px; }
@@ -1337,7 +1339,9 @@
   .pm-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: min(7em, 100%); max-width: 220px; height: 18px; padding: 0 6px; border-radius: var(--radius-pill); background: var(--surface-2); color: var(--fg-muted); font: var(--text-xs)/1 var(--mono); }
   .pm-branch > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .pm-branch > :global(.icon) { flex: none; }
-  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; opacity: 0; transition: opacity var(--duration-fast) var(--ease); }
+  /* 动作区始终占位（只改透明度），悬停时不改变行宽、不触发换行。 */
+  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 28px; opacity: 0; transition: opacity var(--duration-fast) var(--ease); }
+  .member-actions :global(.btn), .member-actions :global(.icon-btn) { flex: none; }
   .project-member.broken .member-actions, .project-member:hover .member-actions, .project-member:focus-within .member-actions { opacity: 1; }
   .pm-star { color: var(--fg-subtle); }
   .pm-star.on, .pm-star[aria-pressed="true"] { background: transparent; color: var(--warning); }

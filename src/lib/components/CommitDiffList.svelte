@@ -25,6 +25,8 @@
     onFailure: (error: unknown) => void;
     /** 不提供时不显示文件历史入口（例如在合并预览里）。 */
     onFileHistory?: (path: string) => void;
+    /** 逐行追溯：新侧行追溯这个提交，删除行追溯所选父提交。 */
+    onBlame?: (path: string, revision: string | null, line: number | null, label: string) => void;
     /** 每个文件块是否展开为完整文件；不传 onFullFile 时不显示切换。 */
     fullFile?: boolean;
     onFullFile?: (next: boolean) => void;
@@ -32,7 +34,7 @@
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
   }
 
-  let { opened, active = true, detail, parent, focusPath = null, onFocusPath, disabled, nextId, onGeneration, onFailure, onFileHistory, fullFile = false, onFullFile, onReadDocument }: Props = $props();
+  let { opened, active = true, detail, parent, focusPath = null, onFocusPath, disabled, nextId, onGeneration, onFailure, onFileHistory, onBlame, fullFile = false, onFullFile, onReadDocument }: Props = $props();
   /** 完整文件时追加上下文参数；只看改动时保持后端默认的 3 行。 */
   function contextArgs(): [] | [number] {
     return fullFile ? [FULL_FILE_CONTEXT] : [];
@@ -403,6 +405,12 @@
                 onStageHunk={() => {}}
                 onLoadMore={() => loadMore(file.path)}
                 onFileHistory={onFileHistory}
+                onBlame={onBlame && file.status !== "deleted" ? (path, target) => {
+                  const old = target?.side === "old";
+                  const revision = old ? parent : detail.commit.oid;
+                  if (old && !revision) return;
+                  onBlame?.(old ? (file.originalPath ?? path) : path, revision, target?.no ?? null, old ? `父提交 ${revision!.slice(0, 7)}` : `提交 ${detail.commit.oid.slice(0, 7)}`);
+                } : undefined}
                 {fullFile}
               />
             {/if}

@@ -1471,3 +1471,10 @@ export interface FileBlame {
   commits: BlameCommit[];
   ranges: BlameRange[];
 }
+
+/** 逐行追溯窗口：追溯结果 + 每一行内容；revision 为 null 时是工作区当前内容。 */
+export interface BlameView {
+  blame: FileBlame;
+  text: string[];
+  revision: string | null;
+}

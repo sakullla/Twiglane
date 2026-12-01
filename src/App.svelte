@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { api, listenEvent, pickDirectory, pickFile, type ClioraReviewRequest, type LinkedWorktreeRemoval } from "./lib/api";
   import {
     commandAvailable,
@@ -142,6 +142,7 @@
   import MergeBanner from "./lib/components/MergeBanner.svelte";
   import MergeModal from "./lib/components/MergeModal.svelte";
   import MultiFileDiff from "./lib/components/MultiFileDiff.svelte";
+  import BlameDialog from "./lib/components/BlameDialog.svelte";
   import PaneResizer from "./lib/components/PaneResizer.svelte";
   import PublishModal from "./lib/components/PublishModal.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
@@ -604,6 +605,8 @@
    * trigger 是打开它的控件（差异工具条按钮、块标题按钮或溢出入口），关闭后焦点回到那里。
    */
   let documentRequest = $state<{ sources: PreviewSources; side: "old" | "new"; trigger: HTMLElement | null } | null>(null);
+  /** 逐行追溯窗口：与阅读窗口同一个单槽。revision 为 null 时追溯工作区当前内容。 */
+  let blameRequest = $state<{ path: string; revision: string | null; line: number | null; label: string | null; trigger: HTMLElement | null } | null>(null);
   /**
    * 任务级 modal 层是否占着单槽：任务弹窗与只读阅读窗口二选一。
    *
@@ -611,7 +614,7 @@
    * 键盘、命令分发与写入入口都用这一份判定，不逐个列举 documentRequest（漏一处就会让
    * Ctrl+Enter 真的提交、Alt+箭头改掉底下的差异选择）。
    */
-  let taskLayerOpen = $derived(taskModal !== null || documentRequest !== null || remotePickerOpen || shortcutsOpen);
+  let taskLayerOpen = $derived(taskModal !== null || documentRequest !== null || blameRequest !== null || remotePickerOpen || shortcutsOpen);
   /** 阅读位置按「仓库 + 版本 + 路径」保存在这里，关闭再打开仍能接着读。 */
   const documentSession = createDocumentSession({ repository: () => opened?.summary.path ?? null });
   /** 从哪个任务 modal 跳过来的：例如从「分支与标签」打开合并，关闭合并时回到那里。 */
@@ -1206,7 +1209,7 @@
     sidebarHidden,
     // 任务级 modal 层占着单槽时写动作同样不可用：命令可用性与执行 guard 读同一份判定，
     // 否则面板/菜单里的「可用」会在阅读窗口下面成为一句不成立的话（R11）。
-    writeLocked: writeLocked || documentRequest !== null,
+    writeLocked: writeLocked || documentRequest !== null || blameRequest !== null,
     // 只把写动作算作「正在写入」：pending 也承载差异续读（"diff"），
     // 把它算成写入会让读取期间的不可用原因失真（R11）。
     writing: pending !== null && pending !== "diff",
@@ -1737,8 +1740,9 @@
     // 单槽：从差异/历史进任务弹窗时先收起阅读窗口，两层任务弹窗不并存。
     // 阅读窗口的触发控件就是这次弹窗的来处：它自己的 Modal 会随单槽一起卸载，
     // 所以先把焦点归还目标定下来，关掉任务弹窗后回到「阅读文档」，而不是落到 body。
-    const fromDocument = documentRequest?.trigger ?? null;
+    const fromDocument = documentRequest?.trigger ?? blameRequest?.trigger ?? null;
     documentRequest = null;
+    blameRequest = null;
     closeSwitcher();
     cloneOpen = false;
     // 面板在批内卸载：先在它关闭前定下关闭弹窗时该回到哪，再交给 Modal。
@@ -1767,11 +1771,57 @@
     taskReturn = null;
     closeSwitcher();
     paletteOpen = false;
+    blameRequest = null;
     documentRequest = { sources, side, trigger };
   }
 
   function closeDocument() {
     documentRequest = null;
+  }
+
+  /**
+   * 逐行追溯窗口：从差异、审查与历史的右键打开，不切走当前视图。
+   * revision 为 null 追溯工作区当前内容；给提交号时追溯那个版本（历史、删除行看父提交或 HEAD）。
+   */
+  function openBlameView(path: string, revision: string | null, line: number | null, label: string | null = null) {
+    if (!opened) return;
+    if (remoteKey !== null) {
+      notice("SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。", "warn");
+      return;
+    }
+    taskModal = null;
+    taskReturn = null;
+    closeSwitcher();
+    paletteOpen = false;
+    documentRequest = null;
+    const trigger = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    blameRequest = { path, revision, line, label, trigger };
+  }
+
+  // 换仓库时追溯窗口属于上一个仓库：直接收起。
+  let blameRepo: string | null = null;
+  $effect(() => {
+    const repo = opened?.summary.path ?? null;
+    untrack(() => {
+      if (repo !== blameRepo) {
+        blameRepo = repo;
+        blameRequest = null;
+      }
+    });
+  });
+
+  /** 差异里的追溯目标：删除行追溯 HEAD（旧侧），其余追溯工作区。 */
+  function blameWorktreeLine(path: string, target: { side: "old" | "new"; no: number } | null | undefined) {
+    if (target?.side === "old") {
+      const head = opened?.snapshot.branch.headOid ?? null;
+      if (!head) {
+        notice("当前分支还没有提交，删除的行没有可追溯的版本。", "warn");
+        return;
+      }
+      openBlameView(path, head, target.no, `HEAD ${head.slice(0, 7)}`);
+      return;
+    }
+    openBlameView(path, null, target?.no ?? null, null);
   }
 
   /** 设置 modal：默认落在外观首屏，Git 诊断/更新入口另行指定分区（R10、R1）。 */
@@ -6196,6 +6246,8 @@
                   onStageHunk={stageHunkOf}
                   onFullFile={setFullFile}
                   onFileHistory={openFileHistory}
+                  onBlame={remoteKey === null ? (path, target) => blameWorktreeLine(path, target) : undefined}
+                  onCopyPath={(path) => void copyText(path, "文件路径")}
                   onReadDocument={openDocument}
                   onStage={() => void runBatch("stage", batch.stage)}
                   onUnstage={() => void runBatch("unstage", batch.unstage)}
@@ -6221,7 +6273,7 @@
                   hunksStageableReason={diff?.hunksStageableReason ?? null}
                   onLoadMore={loadMoreDiff}
                   onFileHistory={openFileHistory}
-                  onBlame={remoteKey === null && filesViewEnabled && selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path) => void blameInFiles(path, "changes", selected!.side) : undefined}
+                  onBlame={remoteKey === null && filesViewEnabled && selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path, target) => blameWorktreeLine(path, target) : undefined}
                   onReadDocument={openDocument}
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
@@ -6313,6 +6365,7 @@
                   onFilePath={openFileHistory}
                   onRevealFile={(path) => void revealInFolder(path)}
                   onReadDocument={openDocument}
+                  onBlame={remoteKey === null ? (path, revision, line, label) => openBlameView(path, revision, line, label) : undefined}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -6351,7 +6404,8 @@
                 onNotice={notice}
                 onFailure={announceTaskFailure}
                 onFileHistory={openFileHistory}
-                onBlameFile={remoteKey === null && filesViewEnabled ? (path) => void blameInFiles(path, "task") : undefined}
+                onBlameFile={remoteKey === null ? (path, revision = null, line = null, label = null) => openBlameView(path, revision, line, label) : undefined}
+                onCopyPath={(path) => void copyText(path, "相对路径")}
                 onReadDocument={openDocument}
                 onFileNav={(nav) => (taskNav = nav)}
                 onHunkNav={reportTaskHunk}
@@ -6829,7 +6883,25 @@
   />
 {/if}
 
-{#if opened && documentRequest}
+{#if opened && blameRequest}
+  <BlameDialog
+    repository={opened.summary.path}
+    path={blameRequest.path}
+    revision={blameRequest.revision}
+    line={blameRequest.line}
+    versionLabel={blameRequest.label}
+    generation={opened.generation}
+    {nextId}
+    onGeneration={adoptGeneration}
+    returnFocus={blameRequest.trigger}
+    onClose={() => (blameRequest = null)}
+    onCopy={(text, label) => void copyText(text, label)}
+    onOpenCommit={(oid) => {
+      blameRequest = null;
+      openCommitSearch(oid);
+    }}
+  />
+{:else if opened && documentRequest}
   <DocumentDialog
     repository={opened.summary.path}
     old={documentRequest.sources.old}

@@ -252,6 +252,7 @@ pub fn run() {
             commit_branches,
             file_history,
             file_blame,
+            blame_view,
             cherry_pick_commits,
             revert_commits,
             checkout_commit,
@@ -2210,6 +2211,18 @@ async fn file_blame(
     request_id: u64,
 ) -> Result<crate::model::FileBlame, AppError> {
     crate::git::blame::file_blame(state.inner(), &path, &relative, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn blame_view(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    relative: String,
+    revision: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::BlameView, AppError> {
+    crate::git::blame::blame_view(state.inner(), &path, &relative, revision.as_deref(), generation, request_id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]

@@ -167,6 +167,7 @@ fn main() {
             "commit_file_diff",
             "file_history",
             "file_blame",
+            "blame_view",
             "cherry_pick_commits",
             "revert_commits",
             "checkout_commit",

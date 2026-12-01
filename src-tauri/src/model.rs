@@ -766,6 +766,16 @@ pub struct FileBlame {
     pub ranges: Vec<BlameRange>,
 }
 
+/// 逐行追溯窗口：追溯结果连同每一行的内容（来自同一次 blame 输出），
+/// 以及追溯的版本（None 表示工作区当前内容）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BlameView {
+    pub blame: FileBlame,
+    pub text: Vec<String>,
+    pub revision: Option<String>,
+}
+
 /// 包含某个提交的分支：回答「这个提交在哪些分支上生效」。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

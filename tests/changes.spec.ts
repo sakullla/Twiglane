@@ -1210,6 +1210,37 @@ describe("差异与提交", () => {
     await waitFor(() => expect(region.scrollTop).toBe((lines.length + 20 - 3) * ROW_HEIGHT));
   });
 
+  it("切换完整文件时留在同一行：按行号把视口顶上那一行放回原来的高度", async () => {
+    const context = (from: number, count: number, hunkIndex = 0) =>
+      Array.from({ length: count }, (_, i) => ({ kind: "context" as const, text: ` line-${from + i}`, oldNo: from + i, newNo: from + i, hunkIndex }));
+    // 只看改动：两块，第二块从第 200 行开始。
+    const hunks: DiffLine[] = [
+      { kind: "hunk", text: "@@ -1,6 +1,6 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+      ...context(1, 6),
+      { kind: "hunk", text: "@@ -200,30 +200,30 @@", oldNo: null, newNo: null, hunkIndex: 1 },
+      ...context(200, 30, 1),
+    ];
+    const compact: DiffResponse = { ...diff, lines: hunks, totalLines: hunks.length };
+    // 完整文件：一块，第 1–400 行。
+    const all: DiffLine[] = [{ kind: "hunk", text: "@@ -1,400 +1,400 @@", oldNo: null, newNo: null, hunkIndex: 0 }, ...context(1, 400)];
+    const whole: DiffResponse = { ...diff, lines: all, totalLines: all.length, snapshot: "full" };
+    const props = (value: DiffResponse, fullFile: boolean) => ({ selection, diff: value, error: null, loading: false, disabled: false, fullFile, onFullFile: () => {}, onStageHunk: () => {}, onLoadMore: () => {} });
+    const view = render(DiffView, { props: props(compact, false) });
+    const region = screen.getByRole("textbox", { name: "差异文本" });
+    // 视口顶是第 210 行（第二块里的第 11 行，下标 8 + 1 + 10 = 18）。
+    region.scrollTop = 18 * ROW_HEIGHT;
+    await fireEvent.scroll(region);
+    await tick();
+    await view.rerender(props(compact, true));
+    await view.rerender(props(whole, true));
+    // 完整文件里第 210 行的下标是 210（第 0 行是块头）。
+    await waitFor(() => expect(region.scrollTop).toBe(210 * ROW_HEIGHT));
+    // 切回只看改动：同一行回到第二块里。
+    await view.rerender(props(whole, false));
+    await view.rerender(props({ ...compact, snapshot: "compact-again" }, false));
+    await waitFor(() => expect(region.scrollTop).toBe(18 * ROW_HEIGHT));
+  });
+
   it("上一处、下一处把视口顶对齐到改动块头，走到头时焦点交给另一侧", async () => {
     render(DiffView, {
       props: {
@@ -2536,6 +2567,76 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
     expect(document.querySelectorAll("[data-diff-row]").length).toBeLessThan(100);
     const space = document.querySelector<HTMLElement>(".diff.embedded .virtual-space")!;
     expect(space.style.height).toBe(`${2000 * 18}px`);
+  });
+
+  it("定位后用户拖滚动条（没有 wheel / pointerdown）也会放开定位，焦点跟着滚动走", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
+    const shown = props({ rows: rowsOf(3) });
+    const view = render(MultiFileDiff, { props: shown });
+    await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
+    // 程序定位到第 3 个文件：滚动容器由组件自己设置，不算用户滚动。
+    await view.rerender({ focus: { path: "gen/file-2.ts", side: "unstaged" } });
+    const host = document.querySelector<HTMLElement>(".multi-stack-scroll")!;
+    const placed = host.scrollTop;
+    await fireEvent.scroll(host);
+    expect(shown.onFocus, "自己设的位置不回报焦点").not.toHaveBeenCalled();
+    // 拖动滚动条只产生 scroll：位置偏离程序设的值，就按用户滚动处理。
+    host.scrollTop = Math.max(0, placed - 300);
+    await fireEvent.scroll(host);
+    await waitFor(() => expect(shown.onFocus).toHaveBeenCalled());
+  });
+
+  it("连续阅读里 J/K 换文件、V 切换已看；输入框里不拦", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
+    const rows = rowsOf(3);
+    const nav = { ...fileNavState(rows, 1, () => {}, "选中文件"), onNext: vi.fn(), onPrev: vi.fn() };
+    const onToggleViewed = vi.fn();
+    render(MultiFileDiff, { props: props({ rows, nav, focus: { path: rows[1].path, side: rows[1].side }, viewed: new Set<string>(), onToggleViewed }) });
+    const host = document.querySelector<HTMLElement>(".multi-stack-scroll")!;
+    await fireEvent.keyDown(host, { key: "j" });
+    expect(nav.onNext).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(host, { key: "k" });
+    expect(nav.onPrev).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(host, { key: "v" });
+    expect(onToggleViewed).toHaveBeenCalledWith(rows[1].path);
+    await fireEvent.keyDown(host, { key: "j", metaKey: true });
+    expect(nav.onNext, "带修饰键不当作单键").toHaveBeenCalledTimes(1);
+    // 结尾卡片说明进度并给出下一步。
+    expect(document.querySelector(".multi-stack-end")?.textContent).toContain("已看 0/3");
+    expect(screen.getByRole("button", { name: /去第一个未看文件/ })).toBeTruthy();
+  });
+
+  it("块标题菜单：文件历史、逐行追溯与复制路径；右键标题同样打开", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
+    const onBlame = vi.fn();
+    const onCopyPath = vi.fn();
+    const shown = props({ rows: rowsOf(2), onBlame, onCopyPath });
+    render(MultiFileDiff, { props: shown });
+    await fireEvent.click(screen.getByRole("button", { name: "gen/file-0.ts 的更多操作" }));
+    const menu = await screen.findByRole("menu", { name: "gen/file-0.ts 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /逐行追溯/ }));
+    expect(onBlame).toHaveBeenCalledWith("gen/file-0.ts", null);
+    const head = document.querySelector<HTMLElement>('.multi-file[data-path="gen/file-1.ts"] .multi-file-head')!;
+    await fireEvent.contextMenu(head, { clientX: 20, clientY: 20 });
+    const second = await screen.findByRole("menu", { name: "gen/file-1.ts 的操作" });
+    await fireEvent.click(within(second).getByRole("menuitem", { name: /复制文件路径/ }));
+    expect(onCopyPath).toHaveBeenCalledWith("gen/file-1.ts");
+    await fireEvent.contextMenu(head, { clientX: 20, clientY: 20 });
+    await fireEvent.click(within(await screen.findByRole("menu", { name: "gen/file-1.ts 的操作" })).getByRole("menuitem", { name: /查看文件历史/ }));
+    expect(shown.onFileHistory).toHaveBeenCalledWith("gen/file-1.ts");
+  });
+
+  it("给了 onHunkNav 时上报跨文件的上一处/下一处改动，卸载时清空", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
+    const onHunkNav = vi.fn();
+    const view = render(MultiFileDiff, { props: props({ rows: rowsOf(2), onHunkNav }) });
+    await waitFor(() => expect(onHunkNav).toHaveBeenCalled());
+    const last = onHunkNav.mock.calls.at(-1)![0];
+    expect(last.prevReason).toBe("已经是第一处改动");
+    expect(typeof last.jump).toBe("function");
+    expect(screen.getByRole("button", { name: "下一处改动" })).toBeTruthy();
+    view.unmount();
+    expect(onHunkNav).toHaveBeenLastCalledWith(null);
   });
 
   describe("整列统一横向滚动（R21）", () => {

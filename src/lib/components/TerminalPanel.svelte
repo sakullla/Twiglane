@@ -168,11 +168,18 @@
     untrack(() => onCountChange?.(value));
   });
 
+  /**
+   * 只有「用户把面板打开」这一刻才会为当前仓库新建终端。面板开着时切换仓库只恢复那个仓库
+   * 已有的会话；没有就停在空状态，由用户决定要不要在这里开一个——切项目不该悄悄起一串 shell。
+   */
+  let wasOpen = false;
   $effect(() => {
     const isOpen = open;
     const repo = path;
     const connection = remoteConnectionId;
     const connected = remoteConnected;
+    const justOpened = isOpen && !untrack(() => wasOpen);
+    untrack(() => (wasOpen = isOpen));
     if (!repo) return;
     untrack(() => {
       const previous = connections.get(repo);
@@ -186,7 +193,7 @@
       }
       if (connection) connections.set(repo, connection);
       const current = layouts[repo];
-      if (isOpen && connected && (!current || sessionCount(current) === 0) && !booting[repo]) void bootstrap(repo);
+      if (isOpen && connected && (!current || sessionCount(current) === 0) && !booting[repo]) void bootstrap(repo, justOpened);
     });
   });
 
@@ -234,8 +241,11 @@
     return !disposed && (!isRemoteRepositoryKey(repo) || (path === repo && remoteConnectionId === connection && remoteConnected));
   }
 
-  /** 首次展开某个仓库：先恢复后端已有会话，没有才新建一个。返回是否新建过。 */
-  async function bootstrap(repo: string): Promise<boolean> {
+  /**
+   * 恢复某个仓库的终端：先恢复后端已有会话；都没有时只有 `create` 为真（用户刚展开面板或
+   * 明确要求新建）才新建一个。返回是否新建过。
+   */
+  async function bootstrap(repo: string, create = true): Promise<boolean> {
     const connection = remoteConnectionId;
     if (!ownsTerminalConnection(repo, connection)) return false;
     preloadTerminal();
@@ -248,6 +258,10 @@
       if (existing.length > 0) {
         existing.forEach(remember);
         layouts[repo] = layoutFromSessions(existing.map((snapshot) => snapshot.sessionId));
+        return false;
+      }
+      if (!create) {
+        layouts[repo] = emptyLayout();
         return false;
       }
       const snapshot = await api.terminalCreate(repo, null);
@@ -1022,7 +1036,14 @@
     {/each}
     {#if count === 0 && !bootError}
       <div class="terminal-empty" role="status">
-        {#if isBooting}<span class="spinner" aria-hidden="true"></span>正在启动终端…{:else}还没有终端{/if}
+        {#if isBooting}
+          <span class="spinner" aria-hidden="true"></span>正在启动终端…
+        {:else}
+          <span>这个仓库还没有终端</span>
+          <button type="button" class="btn btn-secondary btn-sm" disabled={creating} title={creating ? "正在新建终端" : "在当前仓库根目录打开一个终端"} onclick={() => void create(null, false)}>
+            <Icon name="plus" size={13} />在此仓库新建终端
+          </button>
+        {/if}
       </div>
     {/if}
     {#if findOpen}

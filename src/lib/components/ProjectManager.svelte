@@ -13,7 +13,7 @@
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey, normalizeRemotePath } from "../remote-worktree";
   import type { RemoteProjectHost, RepoHead } from "../types";
-  import { hueOf } from "../ui";
+  import { displayPath, hueOf } from "../ui";
   import {
     addCandidates,
     checkoutKey,
@@ -196,18 +196,28 @@
   });
 
   // 只读各成员本机位置的 HEAD 元数据，立刻标出磁盘上已不存在的目录，不启动 Git 子进程。
-  $effect(() => {
-    const current = project;
+  // 只跟着「哪些路径」变：窗口重新获得焦点时共享清单会重读，project 换成新对象但成员没变，
+  // 这时要是先清空分支再等重读，每行的分支标签会消失又出现，鼠标一移进窗口整列就跟着抖。
+  const memberPathsKey = $derived.by(() => {
     const host = data.hostId;
-    memberHeads = new Map();
-    if (!current || typeof api.repoHeads !== "function") return;
-    const paths = [
-      ...new Set(
-        current.manifest.repositories.flatMap((repo) =>
-          repo.locations.filter((location) => location.hostId === host).map((location) => location.path),
-        ),
-      ),
-    ];
+    const paths = project
+      ? [...new Set(project.manifest.repositories.flatMap((repo) =>
+        repo.locations.filter((location) => location.hostId === host).map((location) => location.path)))]
+      : [];
+    return JSON.stringify(paths);
+  });
+  let memberHeadsKey = "";
+  $effect(() => {
+    const key = memberPathsKey;
+    // 清单重读后也顺手重读 HEAD（成员可能刚切了分支），只是不再先清空。
+    void project;
+    const paths = JSON.parse(key) as string[];
+    // 换了项目（路径集合不同）才清掉旧结果；同一份路径重读时保留旧分支，新结果到了再整体替换。
+    if (key !== memberHeadsKey) {
+      memberHeadsKey = key;
+      memberHeads = new Map();
+    }
+    if (typeof api.repoHeads !== "function") return;
     if (paths.length === 0) return;
     let alive = true;
     void Promise.resolve(api.repoHeads(paths))
@@ -976,7 +986,7 @@
                 <div class="pm-sub">
                   <span class="pm-tag" class:shared={Boolean(current.sourcePath)}>{current.sourcePath ? "共享清单" : "仅本机"}</span>
                   <small>{current.manifest.repositories.length} 个仓库 · 版本 {current.manifest.revision}</small>
-                  {#if current.sourcePath}<span class="project-path muted pm-source" title={current.sourcePath}><bdi>{current.sourcePath}</bdi></span>{/if}
+                  {#if current.sourcePath}<span class="project-path muted pm-source" title={displayPath(current.sourcePath)}><bdi>{displayPath(current.sourcePath)}</bdi></span>{/if}
                 </div>
               </div>
             {/if}
@@ -1175,7 +1185,7 @@
                   {#each repo.locations as location}
                     {@const remote = remoteProjectHosts.find((host) => host.workspaceHostId === location.hostId)}
                     <!-- 整行失效时由下方一条说明交代原因，路径后不再重复“目录已缺失”。 -->
-                    <span class="project-path" title={location.path}><bdi>{location.path}</bdi>{#if location.hostId !== data.hostId}<em> · {remote?.host ?? "其他主机，暂不可用"}</em>{:else if !broken && isLocationMissing(location.path)}<em class="missing-note"> · 目录已缺失</em>{/if}</span>
+                    <span class="project-path" title={displayPath(location.path)}><bdi>{displayPath(location.path)}</bdi>{#if location.hostId !== data.hostId}<em> · {remote?.host ?? "其他主机，暂不可用"}</em>{:else if !broken && isLocationMissing(location.path)}<em class="missing-note"> · 目录已缺失</em>{/if}</span>
                   {/each}
                   {#if locals.length === 0 && !openable}
                     <span class="project-error">本机没有位置，请重新关联目录。</span>
@@ -1296,7 +1306,7 @@
   h3 { margin: 0; font-size: var(--text-md); }
   h4 { margin: 0; font-size: var(--text-base); }
   small { color: var(--fg-subtle); font-size: var(--text-xs); font-weight: 400; white-space: nowrap; }
-  .project-path { display: block; font: var(--text-sm)/1.6 var(--mono); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .project-path { display: block; height: 18px; font: var(--text-xs)/18px var(--mono); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .project-path.muted { color: var(--fg-subtle); }
   .project-path em { font-style: normal; font-family: var(--font); color: var(--fg-subtle); }
   .project-path em.missing-note { color: var(--danger-text); }
@@ -1332,15 +1342,19 @@
   .project-member { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 56px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   .project-member:last-child { border-bottom: 0; }
   .project-member:hover { background: var(--hover); }
-  .member-main { display: grid; flex: 1; min-width: 0; gap: 1px; }
-  .member-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .member-title strong { flex: 0 10 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* 长仓库名先截断，分支保留可读的长度，而不是被挤成“ma…”。 */
-  .pm-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: min(7em, 100%); max-width: 220px; height: 18px; padding: 0 6px; border-radius: var(--radius-pill); background: var(--surface-2); color: var(--fg-muted); font: var(--text-xs)/1 var(--mono); }
+  .member-main { display: grid; flex: 1; min-width: 0; gap: 2px; }
+  /* 行内所有尺寸取整数像素：小数高度在悬停重绘时会被 WebKit 按不同方式取整，文字上下跳一像素。 */
+  .member-title { display: flex; align-items: center; gap: 8px; min-width: 0; height: 20px; line-height: 20px; }
+  .member-title strong { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 分支按内容定宽、不随行宽伸缩：长仓库名先截断，分支最多占四成宽度，不再留一截空白尾巴。 */
+  .pm-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; max-width: 40%; height: 18px; padding: 0 7px 0 6px; border-radius: var(--radius-pill); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); color: var(--fg-muted); font: var(--text-xs)/18px var(--mono); }
   .pm-branch > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .pm-branch > :global(.icon) { flex: none; }
-  /* 动作区始终占位（只改透明度），悬停时不改变行宽、不触发换行。 */
-  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 28px; opacity: 0; transition: opacity var(--duration-fast) var(--ease); }
+  /* 动作区始终占位，悬停时不改变行宽、不触发换行。
+     透明度直接切换、不做过渡：透明度动画会让 WebKit 在悬停时临时把这块提升为合成层，
+     同一行的名称与分支随之换一种栅格化方式，鼠标划过时整行文字跟着抖。
+     不用 visibility：隐藏的按钮无法用键盘聚焦，focus-within 就永远显示不出来。 */
+  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 28px; opacity: 0; }
   .member-actions :global(.btn), .member-actions :global(.icon-btn) { flex: none; }
   .project-member.broken .member-actions, .project-member:hover .member-actions, .project-member:focus-within .member-actions { opacity: 1; }
   .pm-star { color: var(--fg-subtle); }

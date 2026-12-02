@@ -220,6 +220,8 @@ pub fn run() {
             repo_heads,
             worktree_overview,
             remove_worktree,
+            worktree_branch_plan,
+            remove_worktree_with_branches,
             publish_branch,
             associate_upstream,
             set_upstream,
@@ -1313,6 +1315,26 @@ async fn remove_worktree(
     request_id: u64,
 ) -> Result<Vec<RecentRepo>, AppError> {
     crate::git::worktree::remove_worktree(state.inner(), &path, force, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn worktree_branch_plan(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+) -> Result<crate::git::worktree::WorktreeBranchPlan, AppError> {
+    crate::git::worktree::worktree_branch_plan(state.inner(), &path).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn remove_worktree_with_branches(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    force: bool,
+    delete_branch: bool,
+    delete_remote: bool,
+    request_id: u64,
+) -> Result<crate::git::worktree::WorktreeRemoval, AppError> {
+    crate::git::worktree::remove_worktree_with_branches(state.inner(), &path, force, delete_branch, delete_remote, request_id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]

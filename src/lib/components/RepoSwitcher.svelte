@@ -86,7 +86,7 @@
   } from "../recent";
   import type { IconName } from "../icons";
   import type { RecentRepo } from "../types";
-  import { hueOf, repoBadgeLetters } from "../ui";
+  import { displayPath, hueOf, repoBadgeLetters } from "../ui";
   import Icon from "./Icon.svelte";
   import Popover from "./Popover.svelte";
 
@@ -622,7 +622,7 @@
                   aria-disabled={reason ? "true" : undefined}
                   data-index={viewIndex}
                   data-worktree-path={view.path}
-                  title={reason ?? (view.host ? view.host + " · " + view.displayPath : view.path)}
+                  title={reason ?? (view.host ? view.host + " · " + view.displayPath : displayPath(view.path))}
                   tabindex="-1"
                   onmousemove={() => {
                     if (viewIndex !== active) setActive(viewIndex);
@@ -661,14 +661,15 @@
                         <span class="rs-icon-badge warn" title="已用 git worktree lock 锁定，删除会被拒绝"><span class="repo-locked">已锁定</span></span>
                       {/if}
                     </span>
-                    <span class={sameNames.has(view.name) ? "repo-path-full rs-path" : "repo-path rs-path"}><bdi>{#if view.host}<span class="path-diverge">{view.host}</span> · {view.displayPath}{:else if divergences.get(view.path)?.diverge}{@const parts = divergences.get(view.path)!}{parts.head}<span class="path-diverge">{parts.diverge}</span>{parts.tail}{:else}{view.path}{/if}</bdi></span>
+                    <span class={sameNames.has(view.name) ? "repo-path-full rs-path" : "repo-path rs-path"}><bdi>{#if view.host}<span class="path-diverge">{view.host}</span> · {view.displayPath}{:else if divergences.get(view.path)?.diverge}{@const parts = divergences.get(view.path)!}{displayPath(parts.head)}<span class="path-diverge">{parts.diverge}</span>{parts.tail}{:else}{displayPath(view.path)}{/if}</bdi></span>
                   </span>
                   <span class="repo-status rs-state" data-worktree-state={view.state} title={sentence}>
                     <span class="sr-only">{sentence}{#if view.note && view.state !== "ready"}；{view.note}{/if}</span>
                     <span class="sr-only" data-worktree-remote={view.liveRemoteChecked ? "live" : view.remoteCheckedAtMs !== null ? "stale" : "none"}></span>
                     {#if view.stale}<span class="rs-chip muted" data-worktree-stale={view.path} aria-hidden="true">过期</span>{/if}
                     {#if view.state === "unknown"}
-                      <span class="rs-chip muted" aria-hidden="true">未知</span>
+                      <!-- 状态还在读：行尾留一枚占位短条，读完仍拿不到时才明确写「未知」，不让整列「未知」刷屏。 -->
+                      {#if statusLoading}<span class="rs-pending" aria-hidden="true"></span>{:else}<span class="rs-chip muted" aria-hidden="true">未知</span>{/if}
                     {:else if view.state === "ready"}
                       {#if (view.conflicted ?? 0) > 0}<span class="rs-chip danger" aria-hidden="true"><Icon name="alert" size={11} />{view.conflicted}</span>{/if}
                       {#if view.dirty}
@@ -759,6 +760,9 @@
   .rs-chip.sync { background: var(--info-soft); color: var(--info-text); gap: 5px; }
   .rs-chip.sync .up { color: var(--accent-text); }
   .rs-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .rs-pending { width: 22px; height: 6px; border-radius: var(--radius-pill); background: linear-gradient(90deg, var(--surface-3), var(--surface-2), var(--surface-3)); background-size: 200% 100%; animation: rs-shimmer 1.2s linear infinite; }
+  @keyframes rs-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+  @media (prefers-reduced-motion: reduce) { .rs-pending { animation: none; } }
   .rs-icon-badge { flex: none; }
   .rs-current { flex: none; }
   /* 悬停时右侧的操作按钮盖在状态徽标上，不再挤占名称。 */

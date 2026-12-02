@@ -108,6 +108,8 @@ const mocks = vi.hoisted(() => ({
   repoHeads: vi.fn(),
   worktreeOverview: vi.fn(),
   removeWorktree: vi.fn(),
+  worktreeBranchPlan: vi.fn(),
+  removeWorktreeWithBranches: vi.fn(),
   refreshStatus: vi.fn(),
   loadDiff: vi.fn(),
   stageFiles: vi.fn(),
@@ -3020,6 +3022,38 @@ describe("应用外壳", () => {
       expect(mocks.removeWorktree).toHaveBeenLastCalledWith(linked, true, expect.any(Number));
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "强制删除工作区" })).toBeNull());
       expect(document.body.textContent).toContain("已删除工作区 app-feature");
+    });
+
+    it("删除工作区时可同时删除本地和远程分支，未合入的本地分支保留并说明原因", async () => {
+      useWorktreeHeads();
+      mocks.worktreeBranchPlan.mockResolvedValue({
+        branch: "feature/x", branchMerged: false, remoteBranch: "origin/feature/x", remoteMerged: true, mergeBases: ["main", "origin/main"],
+      });
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await waitFor(() => expect(document.querySelector(".repo-worktree")).toBeTruthy());
+      await fireEvent.click(screen.getByRole("button", { name: "删除工作区 app-feature" }));
+      const confirm = await screen.findByRole("dialog", { name: "删除工作区" });
+      expect(mocks.worktreeBranchPlan).toHaveBeenCalledWith(linked);
+      const remote = await within(confirm).findByRole("checkbox", { name: /同时删除远程分支 origin\/feature\/x/ });
+      expect(remote.closest("label")?.textContent).toContain("已合入主干");
+      const local = within(confirm).getByRole("checkbox", { name: /同时删除本地分支 feature\/x/ });
+      expect(local.closest("label")?.textContent).toContain("未合入");
+      await fireEvent.click(remote);
+      await fireEvent.click(local);
+      expect(within(confirm).getByText(/会从远程移除/)).toBeTruthy();
+      mocks.removeWorktreeWithBranches.mockResolvedValueOnce({
+        recent: [{ name: "demo", path: repoPath, openedAtMs: 2 }],
+        branch: "feature/x", branchDeleted: false, branchError: { code: "branch_unmerged", message: "未合入" },
+        remoteBranch: "origin/feature/x", remoteDeleted: true,
+      });
+      await fireEvent.click(within(confirm).getByRole("button", { name: "删除工作区和分支" }));
+      expect(mocks.removeWorktreeWithBranches).toHaveBeenLastCalledWith(linked, false, true, true, expect.any(Number));
+      expect(mocks.removeWorktree).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除工作区" })).toBeNull());
+      expect(document.body.textContent).toContain("已删除工作区 app-feature，以及远程分支 origin/feature/x");
+      expect(document.body.textContent).toContain("本地分支 feature/x 还有未合入的提交，已保留");
     });
 
     it("当前打开的 worktree 不能删除，主仓库没有删除入口", async () => {

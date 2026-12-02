@@ -2080,6 +2080,7 @@
       {/if}
       <div
         class="history-list"
+        class:with-graph={graphOn}
         role="listbox"
         aria-label={filePath ? "文件历史" : "提交历史"}
         tabindex="0"

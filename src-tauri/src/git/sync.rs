@@ -1905,7 +1905,9 @@ async fn remote_pairs(
 
 pub async fn branch_list(backend: &Backend, path: &str, generation: u64, request_id: u64) -> Result<crate::model::BranchListing, AppError> {
     let root = repo_root(path)?;
-    load_branch_list(backend, &root, generation, request_id).await
+    let mut listed = load_branch_list(backend, &root, generation, request_id).await?;
+    listed.generation = mark_merged(backend, &root, listed.generation, &mut listed.branches, listed.default_branch.as_deref()).await?;
+    Ok(listed)
 }
 
 async fn load_branch_list(backend: &Backend, root: &Path, generation: u64, request_id: u64) -> Result<crate::model::BranchListing, AppError> {
@@ -1942,38 +1944,11 @@ async fn load_branch_state(
     generation: u64,
     request_id: u64,
 ) -> Result<BranchState, AppError> {
-    let git = require_git(backend).await?;
     let listed = load_branch_list(backend, root, generation, request_id).await?;
     let mut branches = listed.branches;
     let default_branch = listed.default_branch;
     let bases = merge_bases(&branches, default_branch.as_deref());
-    let mut generation = listed.generation;
-    let mut merged: Option<HashSet<String>> = None;
-    for (_, base) in &bases {
-        let (program, args) = merged_branches_command(&git.path, root, base);
-        let read = read_repo(backend, root, generation, internal_request_id(), program, args).await?;
-        generation = read.generation;
-        // 只是提示：读不出来就不标记，不让整份分支列表失败。
-        if read.output.exit_code != 0 {
-            merged = Some(HashSet::new());
-            break;
-        }
-        let refs: HashSet<String> = String::from_utf8_lossy(&read.output.stdout)
-            .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
-            .collect();
-        merged = Some(match merged {
-            None => refs,
-            Some(previous) => previous.intersection(&refs).cloned().collect(),
-        });
-    }
-    if let Some(merged) = merged {
-        for branch in &mut branches {
-            let refname = branch_refname(branch);
-            branch.merged = merged.contains(&refname) && !bases.iter().any(|(_, base)| *base == refname);
-        }
-    }
+    let generation = mark_merged(backend, root, listed.generation, &mut branches, default_branch.as_deref()).await?;
     let snapshot = snapshot_at(backend, root, generation, internal_request_id()).await?;
     Ok(BranchState {
         generation: snapshot.generation,
@@ -1982,6 +1957,62 @@ async fn load_branch_state(
         default_branch,
         merge_bases: bases.into_iter().map(|(name, _)| name).collect(),
     })
+}
+
+/// 标记「已合入主干」，返回读完后的 generation。
+///
+/// - 本地分支：本地主干和它的远程对应分支都包含才算（只合进本地主干、还没推上去不算安全）；
+/// - 远程分支：看远程主干（例如 origin/main）。MR/PR 在服务器上合并后本地主干往往还没拉取，
+///   不能因此把已合入的远程分支说成未合入；没有远程主干时退回本地主干。
+///
+/// 只是提示：任一条读不出来就整份不标记，不让分支列表失败。
+async fn mark_merged(
+    backend: &Backend,
+    root: &Path,
+    generation: u64,
+    branches: &mut [BranchRecord],
+    default_branch: Option<&str>,
+) -> Result<u64, AppError> {
+    let bases = merge_bases(branches, default_branch);
+    if bases.is_empty() {
+        return Ok(generation);
+    }
+    let git = require_git(backend).await?;
+    let mut generation = generation;
+    let mut sets: Vec<(bool, HashSet<String>)> = Vec::new();
+    for (_, base) in &bases {
+        let (program, args) = merged_branches_command(&git.path, root, base);
+        let read = read_repo(backend, root, generation, internal_request_id(), program, args).await?;
+        generation = read.generation;
+        if read.output.exit_code != 0 {
+            return Ok(generation);
+        }
+        let refs: HashSet<String> = String::from_utf8_lossy(&read.output.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        sets.push((base.starts_with("refs/remotes/"), refs));
+    }
+    let mut local_merged: HashSet<String> = sets.first().map(|(_, refs)| refs.clone()).unwrap_or_default();
+    for (_, refs) in sets.iter().skip(1) {
+        local_merged.retain(|name| refs.contains(name));
+    }
+    let remote_merged = sets
+        .iter()
+        .find(|(remote, _)| *remote)
+        .or_else(|| sets.first())
+        .map(|(_, refs)| refs);
+    for branch in branches.iter_mut() {
+        let refname = branch_refname(branch);
+        branch.merged = !bases.iter().any(|(_, base)| *base == refname)
+            && if branch.remote {
+                remote_merged.is_some_and(|refs| refs.contains(&refname))
+            } else {
+                local_merged.contains(&refname)
+            };
+    }
+    Ok(generation)
 }
 
 fn branch_refname(branch: &BranchRecord) -> String {
@@ -4452,6 +4483,39 @@ mod tests {
         assert!(!merged("main"), "主干自己不标记");
         assert!(!merged("origin/main"), "主干的远程对应分支不标记");
         assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), head, "只读判断，不移动任何分支");
+    }
+
+    #[tokio::test]
+    async fn remote_branch_merged_on_server_counts_even_when_local_main_is_behind() {
+        let fixture = crate::test_support::git_fixture("merged-remote-branches");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let base = git_text(&work, &["rev-parse", "HEAD"]);
+        // 服务器上已经把 feature 合进 origin/main，本地 main 还没拉取。
+        git(&work, &["switch", "-c", "feature"]);
+        fs::write(work.join("file.txt"), "feature\n").unwrap();
+        git(&work, &["commit", "-am", "feature"]);
+        let feature = git_text(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["update-ref", "refs/remotes/origin/feature", &feature]);
+        git(&work, &["update-ref", "refs/remotes/origin/main", &feature]);
+        git(&work, &["switch", "main"]);
+        assert_eq!(git_text(&work, &["rev-parse", "main"]), base);
+
+        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let listed = branch_list(&backend, &opened.summary.path, opened.generation, 2)
+            .await
+            .unwrap();
+        let merged = |name: &str| {
+            listed
+                .branches
+                .iter()
+                .find(|branch| branch.name == name)
+                .unwrap_or_else(|| panic!("没有 {name}"))
+                .merged
+        };
+        assert!(merged("origin/feature"), "远程分支看远程主干");
+        assert!(!merged("feature"), "本地分支仍要本地与远程主干都包含");
+        assert!(!merged("origin/main"));
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@
   });
 
   interface SwitchLabel { kind: "label"; key: string; text: string }
-  interface SwitchGroup { kind: "group"; key: string; scope: string; prefix: string; open: boolean; count: number }
+  interface SwitchGroup { kind: "group"; key: string; scope: string; prefix: string; open: boolean; count: number; merged: number }
   interface SwitchBranch { kind: "branch"; key: string; branch: BranchRecord; index: number }
   type SwitchRow = SwitchLabel | SwitchGroup | SwitchBranch;
 
@@ -173,7 +173,7 @@
       for (const group of buckets.groups) {
         const key = `${scope}:${group.prefix}`;
         const open = groupIsOpen(group.branches, currentName, groupOverrides, key);
-        rows.push({ kind: "group", key, scope, prefix: group.prefix, open, count: group.branches.length });
+        rows.push({ kind: "group", key, scope, prefix: group.prefix, open, count: group.branches.length, merged: group.branches.filter((branch) => branch.merged === true).length });
         if (open) for (const branch of group.branches) pushBranch(branch);
       }
     };
@@ -815,6 +815,8 @@
           <Icon name={row.open ? "chevron-down" : "chevron-right"} size={12} />
           <span>{row.prefix}</span>
           <span class="count">{row.count}</span>
+          <!-- 收起的分组里也能看出有多少已合入主干、可以清理，不必逐个展开找小勾。 -->
+          {#if row.merged > 0}<span class="branch-group-merged" data-group-merged={row.merged} title={`其中 ${row.merged} 个已合入主干，删除不会丢失提交`}><Icon name="check" size={10} />{row.merged}</span>{/if}
         </button>
       {:else}
         {@const branch = row.branch}
@@ -833,7 +835,7 @@
           isDefault={isDefaultBranch(branch, defaultBranch)}
           main={mainNames.has(branch.name)}
           merged={branch.merged === true}
-          mergedTitle={`已合入主干：已完整包含在 ${[...mainNames].join(" 和 ")} 中，删除不会丢失提交`}
+          mergedTitle={`已合入主干：已完整包含在 ${branch.remote ? (mergeBases.find((base) => base.includes("/")) ?? [...mainNames].join(" 和 ")) : [...mainNames].join(" 和 ")} 中，删除不会丢失提交`}
           reason={reasonFor(branch)}
           note={branch.worktree && !isCurrent(branch) ? "其他工作区" : null}
           check={false}

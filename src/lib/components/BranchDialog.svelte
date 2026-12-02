@@ -121,6 +121,8 @@
   let worktreePreviewBusy = $state(false);
   /** 删除工作区后顺手删掉这个本地分支。默认不勾：分支和工作区是两件事。 */
   let alsoDeleteBranch = $state(false);
+  /** 删除工作区后顺手从远程删掉同名分支（MR/PR 合并后的清理）。默认不勾：远程删除会影响别人。 */
+  let alsoDeleteRemote = $state(false);
   let branchQuery = $state(untrack(() => initialView?.query ?? ""));
   /** 新建表单按需展开，展开时替换搜索和列表（R10：不和列表同时铺开）。 */
   let creating = $state(untrack(() => startCreating));
@@ -225,7 +227,7 @@
         message: `从远程 ${target.remote} 删除分支 ${target.name}？`,
         targets: [{ icon: "cloud", name: full, detail: "远程分支", tag: target.branch.merged ? "已合入主干" : undefined, tagTone: "ok" }] as ConfirmTarget[],
         notes: [
-          ...(target.branch.merged ? [{ tone: "ok", text: mergedNote() } as ConfirmNote] : []),
+          ...(target.branch.merged ? [{ tone: "ok", text: mergedNote(true) } as ConfirmNote] : []),
           { tone: "warn", text: "远程上的这个分支会被移除，其他协作者也将看不到它。" },
           { tone: "info", text: "不会强行推送；本地分支不受影响。" },
         ] as ConfirmNote[],
@@ -412,8 +414,10 @@
   }
 
   /** 已合入主干的说明：标记的提示与删除确认里共用。 */
-  function mergedNote(): string {
-    return mergeBases.length > 0 ? `已完整包含在 ${mergeBases.join(" 和 ")} 中，删除不会丢失提交` : "已完整包含在主干中，删除不会丢失提交";
+  function mergedNote(remote = false): string {
+    // 远程分支只看远程主干（服务器上合并后本地主干可能还没拉取）；本地分支要两边都包含。
+    const bases = remote ? [mergeBases.find((base) => base.includes("/")) ?? mergeBases[0]].filter(Boolean) : mergeBases;
+    return bases.length > 0 ? `已完整包含在 ${bases.join(" 和 ")} 中，删除不会丢失提交` : "已完整包含在主干中，删除不会丢失提交";
   }
 
   /**
@@ -843,6 +847,7 @@
     if (!path || worktreeRemoveReason(path) || blocked) return;
     menu = null;
     alsoDeleteBranch = false;
+    alsoDeleteRemote = false;
     rememberOrigin();
     worktreePrompt = { branch, path, force: false, error: null };
     const anchor = opened.summary.path;
@@ -895,7 +900,10 @@
 
   /** 删除工作区及失败的 Git 写入都可能推进代次，后续删分支统一跟上再试一次。 */
   async function deleteLocalBranch(repo: OpenedRepository, name: string, force: boolean): Promise<BranchState> {
-    const ask = (generation: number) => api.deleteBranch(repo.summary.path, name, force, generation, nextId());
+    return withFreshGeneration(repo, (generation) => api.deleteBranch(repo.summary.path, name, force, generation, nextId()));
+  }
+
+  async function withFreshGeneration<T>(repo: OpenedRepository, ask: (generation: number) => Promise<T>): Promise<T> {
     try {
       return await ask(repo.generation);
     } catch (error) {
@@ -912,6 +920,8 @@
     const remote = isRemoteRepositoryKey(currentRepo.summary.path);
     if (!prompt || blocked || (remote && !prompt.preview)) return;
     const dropBranch = alsoDeleteBranch && !prompt.branch.remote;
+    const twin = alsoDeleteRemote ? remoteTwin(prompt.branch) : null;
+    let remoteNote: string | null = null;
     let branchNote: string | null = null;
     let branchUnmerged = false;
     let deletedBranchState: BranchState | null = null;
@@ -927,6 +937,15 @@
       } else {
         const recent = await api.removeWorktree(prompt.path, prompt.force, nextId());
         onRecent?.(recent);
+      }
+      // 先删远程、再用 git branch -d 删本地：本地分支未合入时会被保留，提交不会因为远程副本没了而丢失。
+      if (twin) {
+        try {
+          deletedBranchState = await withFreshGeneration(currentRepo, (generation) =>
+            api.deleteRemoteBranch(currentRepo.summary.path, twin.remote, twin.name, true, generation, nextId()));
+        } catch (error) {
+          remoteNote = `远程分支 ${twin.full} 没有删除：${normalizeError(error).message}`;
+        }
       }
       if (dropBranch) {
         try {
@@ -960,11 +979,14 @@
     if (deletedBranchState) applyBranches(deletedBranchState);
     else await loadBranches();
     if (opened.summary.path !== currentRepo.summary.path) return;
-    if (branchNote) errorText = `已删除工作区 ${worktreeName(prompt.path)}。${branchNote}`;
+    const remoteDone = twin && !remoteNote ? `、远程分支 ${twin.full}` : "";
+    if (branchNote || remoteNote) errorText = `已删除工作区 ${worktreeName(prompt.path)}${remoteDone}。${[remoteNote, branchNote].filter(Boolean).join(" ")}`;
     else onNotice(
       dropBranch
-        ? `已删除工作区 ${worktreeName(prompt.path)} 和分支 ${prompt.branch.name}。`
-        : `已删除工作区 ${worktreeName(prompt.path)}，分支 ${prompt.branch.name} 和提交都保留。`,
+        ? `已删除工作区 ${worktreeName(prompt.path)}${remoteDone} 和本地分支 ${prompt.branch.name}。`
+        : twin
+          ? `已删除工作区 ${worktreeName(prompt.path)}${remoteDone}，本地分支 ${prompt.branch.name} 保留。`
+          : `已删除工作区 ${worktreeName(prompt.path)}，分支 ${prompt.branch.name} 和提交都保留。`,
     );
     if (branchUnmerged) {
       const branch = branches.find((item) => !item.remote && item.name === prompt.branch.name);
@@ -1519,14 +1541,14 @@
               <div class="lr-main">
                 <span class="lr-title">
                   <span title={branch.name}>{branch.name}</span>
-                  {#if branch.merged}<span class="merged-badge" data-merged-branch role="img" aria-label="已合入主干" title={`已合入主干：${mergedNote()}`}><Icon name="check" size={10} /></span>{/if}
+                  {#if branch.merged}<span class="merged-badge" data-merged-branch role="img" aria-label="已合入主干" title={`已合入主干：${mergedNote(branch.remote)}`}><Icon name="check" size={10} /></span>{/if}
                   {#if isDefault(branch)}<span class="chip default-branch" data-default-branch>默认</span>{/if}
                   {#if branch.current}<span class="chip current">当前</span>{/if}
                   {#if branch.worktree && !branch.current}<span class="chip">其他工作区</span>{/if}
 
                 </span>
                 <span class="lr-sub">
-                  {#if branch.upstream}上游 {branch.upstream}{:else if branch.worktree}工作区 {branch.worktree}{:else if branch.remote}远程跟踪分支{:else}仅存在于本地{/if}
+                  {#if branch.upstream}上游 {branch.upstream}{:else if branch.worktree}工作区 {branch.worktree}{:else if branch.remote}远程跟踪分支{:else}仅存在于本地{/if}{#if branch.merged}<span class="lr-merged"> · 已合入{branch.remote ? (mergeBases.find((base) => base.includes("/")) ?? mergeBases[0] ?? "主干") : "主干"}</span>{/if}
                 </span>
               </div>
               <span class="lr-actions">
@@ -1586,6 +1608,7 @@
           {/each}
           {#each buckets.groups as group (group.prefix)}
             {@const open = groupOpen(group.prefix, group.branches)}
+            {@const mergedCount = group.branches.filter((branch) => branch.merged).length}
             <button
               type="button"
               class="branch-group"
@@ -1597,6 +1620,7 @@
               <Icon name={open ? "chevron-down" : "chevron-right"} size={12} />
               <span>{group.prefix}</span>
               <span class="count">{group.branches.length}</span>
+              {#if mergedCount > 0}<span class="branch-group-merged" data-group-merged={mergedCount} title={`其中 ${mergedCount} 个已合入主干，删除不会丢失提交`}><Icon name="check" size={10} />{mergedCount}</span>{/if}
             </button>
             {#if open}
               {#each group.branches as branch (branch.name)}
@@ -1701,12 +1725,15 @@
       targetsLabel="要删除的工作区"
       notes={[
         ...(prompt.force ? [{ tone: "warn" as const, text: "未提交的改动和未跟踪文件会被永久删除，本应用不能恢复。" }] : []),
+        ...(alsoDeleteRemote && remoteTwin(prompt.branch)
+          ? [{ tone: "warn" as const, text: `远程分支 ${remoteTwin(prompt.branch)?.full} 会从远程移除，其他协作者也将看不到它。` }]
+          : []),
         alsoDeleteBranch
           ? { tone: "info" as const, text: `随后删除本地分支 ${prompt.branch.name}；它有未合入的提交时，会再次确认是否仍然删除分支。` }
           : { tone: "ok" as const, text: `分支 ${prompt.branch.name} 和已有提交都保留在仓库里，可以随时重新检出。` },
         { tone: "info" as const, text: "由仓库执行 git worktree remove；锁定的工作区不会被删除。" },
       ]}
-      confirmLabel={prompt.force ? "强制删除" : alsoDeleteBranch ? "删除工作区和分支" : "删除工作区"}
+      confirmLabel={prompt.force ? "强制删除" : alsoDeleteBranch || (alsoDeleteRemote && remoteTwin(prompt.branch)) ? "删除工作区和分支" : "删除工作区"}
       confirmIcon="trash"
       busy={writing}
       error={prompt.error}
@@ -1720,10 +1747,18 @@
       onCancel={cancelWorktreePrompt}
     >
       {#if !prompt.branch.remote}
+        {@const twin = remoteTwin(prompt.branch)}
+        {@const twinRecord = twin ? branches.find((item) => item.remote && item.name === twin.full) : undefined}
         <label class="confirm-option">
           <input type="checkbox" class="checkbox" bind:checked={alsoDeleteBranch} title={writing ? BUSY_REASON : undefined} disabled={writing} />
-          <span>同时删除本地分支 <code>{prompt.branch.name}</code><small>有未合入的提交时，会再次确认是否仍然删除分支</small></span>
+          <span>同时删除本地分支 <code>{prompt.branch.name}</code>{#if prompt.branch.merged}<em class="confirm-option-tag ok">已合入主干</em>{/if}<small>有未合入的提交时，会再次确认是否仍然删除分支</small></span>
         </label>
+        {#if twin}
+          <label class="confirm-option">
+            <input type="checkbox" class="checkbox" bind:checked={alsoDeleteRemote} title={writing ? BUSY_REASON : undefined} disabled={writing} />
+            <span>同时删除远程分支 <code>{twin.full}</code>{#if twinRecord?.merged}<em class="confirm-option-tag ok">已合入主干</em>{:else}<em class="confirm-option-tag warn">未合入</em>{/if}<small>从远程移除后其他协作者也将看不到它；不会强行推送</small></span>
+          </label>
+        {/if}
       {/if}
     </ConfirmDialog>
   {/if}

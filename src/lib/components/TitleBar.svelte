@@ -2,7 +2,7 @@
   import { onMount, tick, type Snippet } from "svelte";
   import { BRAND, MODIFIER_LABEL } from "../brand";
   import type { RepoSummary, Theme } from "../types";
-  import { BUSY_REASON, hueOf, repoBadgeLetter } from "../ui";
+  import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter } from "../ui";
   import {
     WINDOW_PLATFORM,
     closeWindow,
@@ -279,7 +279,7 @@
       aria-label={repo ? `当前仓库 ${repo.name}` : "打开仓库"}
       aria-haspopup="dialog"
       aria-expanded={openSwitcher === "repo"}
-      title={repo ? `${repo.path}\n点击切换仓库` : "打开一个仓库"}
+      title={repo ? `${displayPath(repo.path)}\n点击切换仓库` : "打开一个仓库"}
       onclick={(event) => onRepo(event.currentTarget)}
     >
       {#if repo}
@@ -287,7 +287,7 @@
       {/if}
       <span class="repo-switch-text">
         <strong>{repo ? repo.name : "打开仓库"}</strong>
-        {#if repo}<span><bdi>{repo.path}</bdi></span>{/if}
+        {#if repo}<span><bdi>{displayPath(repo.path)}</bdi></span>{/if}
       </span>
       <Icon name="chevron-down" size={13} />
     </button>

@@ -7,7 +7,7 @@ import TitleBar from "../src/lib/components/TitleBar.svelte";
 import Welcome from "../src/lib/components/Welcome.svelte";
 import { shortcutCommand } from "../src/lib/shortcuts";
 import type { RecentRepo, RepoSummary } from "../src/lib/types";
-import { hueOf, repoBadgeLetter, repoBadgeLetters, statusMark } from "../src/lib/ui";
+import { displayPath, hueOf, repoBadgeLetter, repoBadgeLetters, statusMark } from "../src/lib/ui";
 
 const mocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -451,5 +451,15 @@ describe("外壳接线", () => {
     const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
     await waitFor(() => expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true"));
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);
+  });
+});
+
+describe("显示路径", () => {
+  it("去掉 Windows 扩展长度前缀，其他路径原样", () => {
+    expect(displayPath("\\\\?\\E:\\Project\\huainan\\e6-ms-omp")).toBe("E:\\Project\\huainan\\e6-ms-omp");
+    expect(displayPath("\\\\?\\UNC\\server\\share\\repo")).toBe("\\\\server\\share\\repo");
+    expect(displayPath("\\\\server\\share\\repo")).toBe("\\\\server\\share\\repo");
+    expect(displayPath("/Users/dev/repo")).toBe("/Users/dev/repo");
+    expect(displayPath("C:/Users/dev/repo")).toBe("C:/Users/dev/repo");
   });
 });

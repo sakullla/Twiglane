@@ -918,6 +918,35 @@ describe("删除其他工作区", () => {
     expect(props.onNotice).toHaveBeenCalledWith("已删除本地分支 shared");
   });
 
+  it("可同时删除同名远程分支：先删远程再删本地，远程已合入时有标记", async () => {
+    const withRemote: BranchState = {
+      ...state,
+      branches: [
+        ...state.branches,
+        { ...branchRecord("shared", false, "D:/wt/shared"), upstream: "origin/shared" },
+        { ...branchRecord("origin/shared", false, null, true), merged: true },
+      ],
+    };
+    api.branchState.mockResolvedValueOnce(withRemote).mockResolvedValue(released);
+    api.removeWorktree.mockResolvedValue([]);
+    const order: string[] = [];
+    api.deleteRemoteBranch.mockImplementation(async () => { order.push("remote"); return { ...released, generation: 5 }; });
+    api.deleteBranch.mockImplementation(async () => { order.push("local"); return { ...released, generation: 6 }; });
+    const props = renderDialog();
+    await waitFor(() => expect(rowOf("shared")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "删除工作区 shared" }));
+    const dialog = await screen.findByRole("dialog", { name: "删除工作区" });
+    const remote = within(dialog).getByRole("checkbox", { name: /同时删除远程分支 origin\/shared/ });
+    expect(remote.closest("label")?.textContent).toContain("已合入主干");
+    await fireEvent.click(remote);
+    await fireEvent.click(within(dialog).getByRole("checkbox", { name: /同时删除本地分支 shared/ }));
+    await fireEvent.click(within(dialog).getByRole("button", { name: "删除工作区和分支" }));
+    await waitFor(() => expect(props.onNotice).toHaveBeenCalled());
+    expect(order).toEqual(["remote", "local"]);
+    expect(api.deleteRemoteBranch).toHaveBeenCalledWith("/repo", "origin", "shared", true, 4, 7);
+    expect(props.onNotice).toHaveBeenCalledWith("已删除工作区 shared、远程分支 origin/shared 和本地分支 shared。");
+  });
+
   it("工作区已删除但分支删除失败：刷新后保留原因，不升级为强删", async () => {
     api.branchState.mockResolvedValueOnce(occupied).mockResolvedValue(released);
     api.removeWorktree.mockResolvedValue([]);

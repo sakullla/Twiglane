@@ -34,6 +34,27 @@ export type ChangeKind =
   | "unmerged"
   | "unknown";
 
+/** 删除工作区前的分支预览：它检出的本地分支与同名远程分支，以及各自是否已合入主干。 */
+export interface WorktreeBranchPlan {
+  branch: string | null;
+  branchMerged: boolean;
+  /** 同名远程分支（remote/name）；名称不同的上游不算。 */
+  remoteBranch: string | null;
+  remoteMerged: boolean;
+  mergeBases: string[];
+}
+
+/** 删除工作区并处理分支的结果：工作区已删除，分支各自成功或说明原因。 */
+export interface WorktreeRemoval {
+  recent: RecentRepo[];
+  branch: string | null;
+  branchDeleted: boolean;
+  branchError?: { code: string; message: string };
+  remoteBranch: string | null;
+  remoteDeleted: boolean;
+  remoteError?: { code: string; message: string };
+}
+
 export interface RecentRepo {
   name: string;
   /** 稳定仓库键；远端仓库是 ssh://hostId/远端路径，不是本机路径。 */

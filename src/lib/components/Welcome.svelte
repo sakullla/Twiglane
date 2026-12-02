@@ -3,7 +3,7 @@
   import { matchParts } from "../history";
   import { filterRecent, pathDivergence, repeatedNames } from "../recent";
   import type { RecentRepo } from "../types";
-  import { hueOf, relativeTime, repoBadgeLetters } from "../ui";
+  import { displayPath, hueOf, relativeTime, repoBadgeLetters } from "../ui";
   import BrandMark from "./BrandMark.svelte";
   import { isContextKey, pointFor } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -254,9 +254,9 @@
                       <span class="path-diverge">{repo.host}</span> · {repoPathLabel(repo)}
                     {:else if divergences.get(repo.path)?.diverge}
                       {@const parts = divergences.get(repo.path)!}
-                      {parts.head}<span class="path-diverge">{parts.diverge}</span>{parts.tail}
+                      {displayPath(parts.head)}<span class="path-diverge">{parts.diverge}</span>{parts.tail}
                     {:else}
-                      {repo.path}
+                      {displayPath(repo.path)}
                     {/if}
                   </bdi>
                 </span>

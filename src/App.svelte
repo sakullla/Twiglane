@@ -49,7 +49,7 @@
     type TaskScopeSnapshot,
   } from "./lib/review-actions.svelte";
   import { reviewCompletion, type ReviewCompletionModel, type ReviewWorktreeState } from "./lib/review-completion";
-  import { relativeTime } from "./lib/ui";
+  import { BUSY_REASON, displayPath, relativeTime } from "./lib/ui";
   import type { ReviewQueueControl, ReviewWorkbenchBlock } from "./lib/components/review/ReviewWorkbench.svelte";
   import { recordRevocations } from "./lib/review-workbench.svelte";
   import { fileEditor, type EditContext } from "./lib/file-editor.svelte";
@@ -93,6 +93,8 @@
     PanelWidths,
     PreviewSources,
     RecentRepo,
+    WorktreeBranchPlan,
+    WorktreeRemoval,
     RepoChanged,
     RepoHead,
     RemoteProjectHost,
@@ -658,6 +660,9 @@
   let worktreeRemoval = $state<{
     repo: RecentRepo; head: RepoHead; force: boolean; busy: boolean; error: string | null;
     anchor?: string; checking?: boolean; preview?: LinkedWorktreeRemoval;
+    /** 本机工作区的分支预览：给出「同时删除本地/远程分支」的选项。 */
+    plan?: WorktreeBranchPlan | null;
+    dropBranch?: boolean; dropRemote?: boolean;
   } | null>(null);
   let worktreeRemovalRequest = 0;
   let recovery = $state<{ discard: (paths?: string[]) => Promise<void>; amendLatest: (expectedHead?: string) => Promise<void> } | null>(null);
@@ -4894,9 +4899,21 @@
   function askRemoveWorktree(repo: RecentRepo, head: RepoHead) {
     if (repo.path === opened?.summary.path) return;
     closeSwitcher();
-    worktreeRemoval = { repo, head, force: false, busy: false, error: null };
+    worktreeRemoval = { repo, head, force: false, busy: false, error: null, plan: null, dropBranch: false, dropRemote: false };
     const target = parseRemoteRepositoryKey(repo.path);
-    if (!target) return;
+    if (!target) {
+      // 分支预览只是附加选项：读不到时仍可以只删工作区。
+      const request = ++worktreeRemovalRequest;
+      void Promise.resolve()
+        .then(() => api.worktreeBranchPlan(repo.path))
+        .then((plan) => {
+          if (request === worktreeRemovalRequest && worktreeRemoval?.repo.path === repo.path && plan) {
+            worktreeRemoval = { ...worktreeRemoval, plan };
+          }
+        })
+        .catch(() => {});
+      return;
+    }
     const current = opened;
     const anchor = current?.summary.path;
     if (!current || !anchor || parseRemoteRepositoryKey(anchor)?.hostId !== target.hostId) {
@@ -4922,9 +4939,17 @@
     if (isRemoteRepositoryKey(pending.repo.path) && (!pending.preview || !pending.anchor || opened?.summary.path !== pending.anchor)) return;
     worktreeRemoval = { ...pending, busy: true, error: null };
     try {
+      const dropBranch = Boolean(pending.plan?.branch && pending.dropBranch);
+      const dropRemote = Boolean(pending.plan?.remoteBranch && pending.dropRemote);
       if (pending.preview && pending.anchor && opened) {
         applySnapshot(await api.removeLinkedWorktree(pending.anchor, pending.preview, pending.force, opened.generation));
         recent = recent.filter((repo) => repo.path !== pending.repo.path);
+      } else if (dropBranch || dropRemote) {
+        const outcome = await api.removeWorktreeWithBranches(pending.repo.path, pending.force, dropBranch, dropRemote, nextId());
+        replaceLocalRecents(outcome.recent);
+        worktreeRemoval = null;
+        notice(...worktreeRemovalNotice(pending.repo.name, outcome, dropBranch, dropRemote));
+        return;
       } else {
         replaceLocalRecents(await api.removeWorktree(pending.repo.path, pending.force, nextId()));
       }
@@ -4940,6 +4965,23 @@
         worktreeRemoval = { ...pending, busy: false, error: failure.message };
       }
     }
+  }
+
+  /** 删除工作区并处理分支后的说明：成功的部分一句话，没完成的部分如实说原因。 */
+  function worktreeRemovalNotice(name: string, outcome: WorktreeRemoval, dropBranch: boolean, dropRemote: boolean): [string, "warn"?] {
+    const done: string[] = [`已删除工作区 ${name}`];
+    const problems: string[] = [];
+    if (dropRemote && outcome.remoteBranch) {
+      if (outcome.remoteDeleted) done.push(`远程分支 ${outcome.remoteBranch}`);
+      else problems.push(`远程分支 ${outcome.remoteBranch} 没有删除：${outcome.remoteError?.message ?? "原因未知"}`);
+    }
+    if (dropBranch && outcome.branch) {
+      if (outcome.branchDeleted) done.push(`本地分支 ${outcome.branch}`);
+      else if (outcome.branchError?.code === "branch_unmerged") problems.push(`本地分支 ${outcome.branch} 还有未合入的提交，已保留；确认不再需要时可在分支管理里删除。`);
+      else problems.push(`本地分支 ${outcome.branch} 没有删除：${outcome.branchError?.message ?? "原因未知"}`);
+    }
+    const head = done.length > 1 ? `${done[0]}，以及${done.slice(1).join("、")}。` : `${done[0]}。`;
+    return problems.length > 0 ? [`${head}${problems.join(" ")}`, "warn"] : [head];
   }
 
   function repoContextMenu(repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null = null, probe = false) {
@@ -6832,7 +6874,7 @@
     targets={[{
       icon: "folder",
       name: removal.repo.name,
-      detail: removal.preview?.target ?? removal.repo.remotePath ?? removal.repo.path,
+      detail: removal.preview?.target ?? removal.repo.remotePath ?? displayPath(removal.repo.path),
       tag: removal.preview
         ? removal.preview.branch ?? (removal.preview.head ? shortOid(removal.preview.head) : undefined)
         : removal.head.branch ?? removal.head.detached ?? undefined,
@@ -6841,10 +6883,19 @@
     targetsLabel="要删除的工作区"
     notes={[
       ...(removal.force ? [{ tone: "warn" as const, text: "未提交的改动和未跟踪文件会被永久删除，本应用不能恢复。" }] : []),
-      { tone: "ok" as const, text: "分支和已有提交都保留在主仓库里，可以随时重新检出。" },
-      ...(removal.head.mainPath ? [{ tone: "info" as const, text: `由主仓库执行 git worktree remove：${removal.head.mainPath}` }] : []),
+      ...(removal.dropRemote && removal.plan?.remoteBranch
+        ? [{ tone: "warn" as const, text: `远程分支 ${removal.plan.remoteBranch} 会从远程移除，其他协作者也将看不到它。` }]
+        : []),
+      removal.dropBranch && removal.plan?.branch
+        ? { tone: "info" as const, text: `本地分支 ${removal.plan.branch} 用 git branch -d 删除：还有未合入的提交时会保留它，不会丢提交。` }
+        : { tone: "ok" as const, text: "本地分支和已有提交都保留在主仓库里，可以随时重新检出。" },
+      ...(removal.head.mainPath ? [{ tone: "info" as const, text: `由主仓库执行 git worktree remove：${displayPath(removal.head.mainPath)}` }] : []),
     ]}
-    confirmLabel={removal.force ? "强制删除" : "删除工作区"}
+    confirmLabel={removal.force
+      ? "强制删除"
+      : (removal.dropBranch && removal.plan?.branch) || (removal.dropRemote && removal.plan?.remoteBranch)
+        ? "删除工作区和分支"
+        : "删除工作区"}
     confirmIcon="trash"
     busy={removal.busy}
     error={removal.error}
@@ -6855,7 +6906,31 @@
     impact="worktree-remove"
     onConfirm={() => void confirmRemoveWorktree()}
     onCancel={() => (worktreeRemoval = null)}
-  />
+  >
+    {#if removal.plan?.branch}
+      {@const plan = removal.plan}
+      <label class="confirm-option">
+        <input type="checkbox" class="checkbox" checked={removal.dropBranch} disabled={removal.busy} title={removal.busy ? BUSY_REASON : undefined} onchange={(event) => {
+          if (worktreeRemoval) worktreeRemoval = { ...worktreeRemoval, dropBranch: event.currentTarget.checked };
+        }} />
+        <span>
+          同时删除本地分支 <code>{plan.branch}</code>{#if plan.branchMerged}<em class="confirm-option-tag ok">已合入主干</em>{:else}<em class="confirm-option-tag">未合入</em>{/if}
+          <small>{plan.branchMerged ? "提交已全部在主干里，删除不会丢失提交" : "还有未合入的提交时 Git 会拒绝并保留这个分支"}</small>
+        </span>
+      </label>
+      {#if plan.remoteBranch}
+        <label class="confirm-option">
+          <input type="checkbox" class="checkbox" checked={removal.dropRemote} disabled={removal.busy} title={removal.busy ? BUSY_REASON : undefined} onchange={(event) => {
+            if (worktreeRemoval) worktreeRemoval = { ...worktreeRemoval, dropRemote: event.currentTarget.checked };
+          }} />
+          <span>
+            同时删除远程分支 <code>{plan.remoteBranch}</code>{#if plan.remoteMerged}<em class="confirm-option-tag ok">已合入主干</em>{:else}<em class="confirm-option-tag warn">未合入</em>{/if}
+            <small>{plan.remoteMerged ? "MR/PR 合并后清理远程分支；其他协作者将看不到它" : "它还有主干里没有的提交；删除后其他协作者将看不到它"}</small>
+          </span>
+        </label>
+      {/if}
+    {/if}
+  </ConfirmDialog>
 {/if}
 
 {#if opened}

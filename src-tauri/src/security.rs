@@ -196,6 +196,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-repo-heads",
         "allow-worktree-overview",
         "allow-remove-worktree",
+        "allow-worktree-branch-plan",
+        "allow-remove-worktree-with-branches",
         "allow-compare-file-diff",
         "allow-compare-files",
         "allow-commit-branches",

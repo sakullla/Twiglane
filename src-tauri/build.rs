@@ -212,6 +212,8 @@ fn main() {
             "repo_heads",
             "worktree_overview",
             "remove_worktree",
+            "worktree_branch_plan",
+            "remove_worktree_with_branches",
             "compare_file_diff",
             "compare_files",
             "commit_branches",

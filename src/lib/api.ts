@@ -80,6 +80,8 @@ import type {
   OpenedRepository,
   PanelWidths,
   RecentRepo,
+  WorktreeBranchPlan,
+  WorktreeRemoval,
   RemoteRecentRepo,
   RepositoryContentSearch,
   RepositoryDirectory,
@@ -1112,6 +1114,15 @@ const apiBase = {
   /** 删除附属工作区（git worktree remove），成功后返回移出该项的最近列表；分支保留。 */
   removeWorktree: (path: string, force: boolean, requestId: number) =>
     invoke<RecentRepo[]>("remove_worktree", { path, force, requestId }),
+  /** 删除工作区前的只读预览：它检出的本地分支、同名远程分支，以及各自是否已合入主干。 */
+  worktreeBranchPlan: (path: string) =>
+    invoke<WorktreeBranchPlan>("worktree_branch_plan", { path }),
+  /**
+   * 删除工作区，并按选择删除它的远程分支与本地分支（本地只用 git branch -d，未合入时保留）。
+   * 工作区删掉后分支处理的失败不回滚，各自在结果里说明。
+   */
+  removeWorktreeWithBranches: (path: string, force: boolean, deleteBranch: boolean, deleteRemote: boolean, requestId: number) =>
+    invoke<WorktreeRemoval>("remove_worktree_with_branches", { path, force, deleteBranch, deleteRemote, requestId }),
   refreshStatus: (path: string, generation: number, requestId: number) =>
     invoke<StatusSnapshot>("refresh_status", { path, generation, requestId }),
   loadDiff: (
@@ -3754,6 +3765,16 @@ const remoteOverrides: Record<string, unknown> = {
   async removeWorktree(path: string, force: boolean, requestId: number): Promise<RecentRepo[]> {
     if (!isRemoteRepositoryKey(path)) return apiBase.removeWorktree(path, force, requestId);
     throw remoteError("remote_unsupported", "请在所属 SSH 仓库核对这棵工作区的删除预览。");
+  },
+
+  async worktreeBranchPlan(path: string): Promise<WorktreeBranchPlan> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.worktreeBranchPlan(path);
+    throw remoteError("remote_unsupported", "远端工作区暂不支持顺手删除分支。");
+  },
+
+  async removeWorktreeWithBranches(path: string, force: boolean, deleteBranch: boolean, deleteRemote: boolean, requestId: number): Promise<WorktreeRemoval> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.removeWorktreeWithBranches(path, force, deleteBranch, deleteRemote, requestId);
+    throw remoteError("remote_unsupported", "远端工作区暂不支持顺手删除分支。");
   },
 
   async stageHunks(

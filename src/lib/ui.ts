@@ -4,6 +4,16 @@ import { filterRows, groupFiles, rowLabel } from "./labels";
 /** 控件因为读写在途而不可用时的统一原因，写进 title（R12）。 */
 export const BUSY_REASON = "正在读取或写入，稍后再试";
 
+/**
+ * 给人看的路径：去掉 Windows 扩展长度前缀（`\\?\E:\x` → `E:\x`，`\\?\UNC\srv\share` → `\\srv\share`）。
+ * 只用于显示；打开、比较和传给后端仍用原路径。
+ */
+export function displayPath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return "\\\\" + path.slice(8);
+  if (/^\\\\\?\\[A-Za-z]:/.test(path)) return path.slice(4);
+  return path;
+}
+
 /** 由字符串得到稳定的色相，用于仓库徽标和作者头像。 */
 export function hueOf(value: string): number {
   let hash = 0;

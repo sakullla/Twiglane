@@ -107,6 +107,35 @@ describe("项目管理实际交互", () => {
     render(ProjectManager, { data, selectedId: p.manifest.workspaceId, nextId: () => 1, onData, onSelect: vi.fn(), onClose: vi.fn() });
     return { p, data, onData };
   }
+  it("清单重读（例如窗口重新获得焦点）时分支标签保持显示，新结果到了再替换，不会消失再出现", async () => {
+    const p = project(2);
+    const heads = (branch: string) => async (paths: string[]) => paths.map((path) => ({
+      path, mainPath: null, branch, detached: null, missing: false, worktree: false,
+    }));
+    mocks.repoHeads.mockImplementation(heads("develop"));
+    const props = { data: { hostId: host, projects: [p] }, selectedId: p.manifest.workspaceId, nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn() };
+    const view = render(ProjectManager, props);
+    await waitFor(() => expect(document.querySelectorAll(".pm-branch")).toHaveLength(2));
+    let release!: () => void;
+    mocks.repoHeads.mockImplementation((paths: string[]) => new Promise((resolve) => {
+      release = () => resolve(heads("release")(paths));
+    }));
+    // 同一份成员，新的对象：只是重读了清单。
+    await view.rerender({ ...props, data: { hostId: host, projects: [{ ...p, manifest: { ...p.manifest } }] } });
+    await waitFor(() => expect(mocks.repoHeads).toHaveBeenCalledTimes(2));
+    expect([...document.querySelectorAll(".pm-branch")].map((chip) => chip.textContent?.trim())).toEqual(["develop", "develop"]);
+    release();
+    await waitFor(() => expect([...document.querySelectorAll(".pm-branch")].map((chip) => chip.textContent?.trim())).toEqual(["release", "release"]));
+  });
+
+  it("Windows 扩展长度前缀只在显示时去掉", async () => {
+    const p = project(1);
+    p.manifest.repositories[0].locations = [{ hostId: host, path: "\\\\?\\E:\\Project\\demo" }];
+    mocks.repoHeads.mockResolvedValue([]);
+    render(ProjectManager, { data: { hostId: host, projects: [p] }, selectedId: p.manifest.workspaceId, nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn() });
+    expect(document.querySelector(".project-member .project-path bdi")?.textContent).toBe("E:\\Project\\demo");
+  });
+
   it("将当前 SSH 路径与已核验主机写入项目，并用主机绑定重开成员", async () => {
     const p = project(0);
     const remoteHost = { workspaceHostId: "33333333-3333-4333-8333-333333333333", targetId: "native:target-a", host: "SSH A" };

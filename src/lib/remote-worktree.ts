@@ -74,6 +74,7 @@ export type RemoteProvision =
 
 export interface RemoteConnectionProgress {
   phase: "connecting" | "installing" | "provisioning" | "opening";
+  hostName?: string;
   sentBytes?: number;
   totalBytes?: number;
 }
@@ -81,6 +82,7 @@ export interface RemoteConnectionProgress {
 export type RemoteOpenResult =
   | {
     kind: "open"; sessionId: string; snapshot: RemoteWorktreeSnapshot; pendingWrite: RemotePendingWrite | null;
+    hostName?: string;
     pushContinuations?: RemotePushContinuation[]; reviewOutcome?: RemoteReviewOutcome | null; events?: boolean;
     preferences?: { draft: string; reviewProgress: import("./types").StoredReviewProgress };
     preferencesWarning?: string | null;

@@ -245,6 +245,8 @@ pub struct Progress {
     phase: &'static str,
     sent_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_name: Option<String>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -687,6 +689,7 @@ fn connector_marker(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
+    let finder = memchr::memmem::Finder::new(MARKER);
     let mut bytes = vec![0; CHUNK + MARKER.len()];
     let mut prefix = 0;
     loop {
@@ -697,10 +700,7 @@ fn connector_marker(path: &Path) -> bool {
             return false;
         }
         let size = prefix + count;
-        if bytes[..size]
-            .windows(MARKER.len())
-            .any(|window| window == MARKER)
-        {
+        if finder.find(&bytes[..size]).is_some() {
             return true;
         }
         prefix = (MARKER.len() - 1).min(size);
@@ -906,6 +906,7 @@ fn publish(
         phase,
         sent_bytes: sent,
         total_bytes: total,
+        host_name: None,
     });
 }
 
@@ -1109,6 +1110,7 @@ async fn plan_v2(
     access: &V2Access<'_>,
     request: &OpenRequest,
     source: Option<&review::Source>,
+    progress: &Channel<Progress>,
 ) -> Result<V2Plan> {
     if let Some(encoded) = request.target_id.strip_prefix(NATIVE_TARGET_PREFIX).filter(|_| source.is_none()) {
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)
@@ -1144,11 +1146,19 @@ async fn plan_v2(
         Some(path) => path.to_path_buf(),
         None => connector().await?,
     };
-    connector_capability(&helper, "agentV2").await?;
-    let target = list(&helper).await?.into_iter()
+    let (_, targets) = tokio::try_join!(connector_capability(&helper, "agentV2"), list(&helper))?;
+    let target = targets.into_iter()
         .find(|target| target.target_id == request.target_id)
         .ok_or_else(|| remote_error("target_unavailable"))?;
     check_target(&target, &request.target_revision)?;
+    if source.is_some() {
+        let _ = progress.send(Progress {
+            phase: "connecting",
+            host_name: Some(target.name.clone()),
+            sent_bytes: None,
+            total_bytes: None,
+        });
+    }
     plan_cliora(helper, target, source, access).await
 }
 
@@ -1195,7 +1205,7 @@ async fn connect(
     access: &V2Access<'_>,
 ) -> Result<Opened> {
     publish(progress, "connecting", None, None);
-    let plan = plan_v2(explicit_helper, access, request, source).await?;
+    let plan = plan_v2(explicit_helper, access, request, source, progress).await?;
     connect_planned(plan, request, confirm, source, progress, access).await
 }
 
@@ -1703,6 +1713,7 @@ pub async fn remote_worktree_open(
         )
     };
     let protocol = session.protocol();
+    let host_name = session.target.name.clone();
     let preferences = backend.store.remote_checkout(&session.checkout_preferences_key()?);
     let workspace_host_id = session.project_host_id();
     let name = session.root.rsplit('/').next()
@@ -1733,6 +1744,7 @@ pub async fn remote_worktree_open(
         .insert(session_id.clone(), Arc::from(session));
     Ok(json!({
         "kind":"open",
+        "hostName":host_name,
         "sessionId":session_id,
         "snapshot":snapshot,
         "preferences":preferences,

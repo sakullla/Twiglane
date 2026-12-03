@@ -572,6 +572,7 @@
   let remoteProvisionPending = $state<{ key: string; operationId: string } | null>(null);
   let remoteProgress = $state<string | null>(null);
   let remoteReviewSource = $state<RemoteReviewSource | null>(null);
+  let remoteReviewHostName = $state("");
   let remoteReturning = $state(false);
   /** 当前打开的远端仓库键；本机仓库为 null。 */
   const remoteKey = $derived(opened && isRemoteRepositoryKey(opened.summary.path) ? opened.summary.path : null);
@@ -3906,8 +3907,9 @@
   const remoteOpenPath = $derived(normalizeRemotePath(remotePath));
   const remoteOpenReason = $derived(
     remotePickerBusy ? "正在读取主机或连接远端。" :
-    !remoteTarget ? "请选择一台 SSH 主机。" :
-    remoteTarget.unavailableReason ? remoteTarget.unavailableReason :
+    remoteReviewSource && !remoteTargetId ? "请从 Cliora 重新发起远端审查。" :
+    !remoteReviewSource && !remoteTarget ? "请选择一台 SSH 主机。" :
+    !remoteReviewSource && remoteTarget?.unavailableReason ? remoteTarget.unavailableReason :
     remoteOpenPath === null ? "请输入远端绝对路径。" :
     remotePickerAction === "clone" && !remoteCloneUrl.trim() ? "请输入克隆地址。" :
     remotePickerAction === "clone" && remoteCloneAuth && (!remoteCloneUser.trim() || !remoteClonePassword)
@@ -3978,20 +3980,11 @@
     await loadRemoteTargets();
   }
 
-  async function loadRemoteTargets(prefill: { hostId: string; hostRevision: string } | null = null) {
+  async function loadRemoteTargets() {
     remotePickerBusy = true;
     try {
       const targets = await api.remoteTargets();
       remotePickerTargets = Array.isArray(targets) ? targets : [];
-      if (prefill) {
-        const exact = targets.find((item) => item.targetId === prefill.hostId);
-        // 审查来源绑定主机与配置修订：任一项变化都必须重新选择，不自动换成别的主机。
-        if (!exact || exact.unavailableReason || exact.targetRevision !== prefill.hostRevision) {
-          remoteTargetId = "";
-          remotePickerError = exact?.unavailableReason ?? "原远端主机的配置已变化，请重新选择主机。";
-        }
-        return;
-      }
       if (!remoteTargetId) {
         const first = targets.find((item) => !item.unavailableReason);
         remoteTargetId = first?.targetId ?? "";
@@ -4056,6 +4049,7 @@
           ...(options.installConfirmation ? { installConfirmation: options.installConfirmation } : {}),
           onProgress: (value) => {
             if (remoteOpenAttempt !== attempt) return;
+            if (spec.source && value.hostName) remoteReviewHostName = value.hostName;
             remoteProgress = remoteProgressLabel(value);
             remoteCloneCanDetach = spec.provision?.kind === "clone" && value.phase === "provisioning";
           },
@@ -4116,9 +4110,16 @@
       }
       return true;
     } catch (error) {
-      const message = normalizeError(error).message;
+      const { code, message } = normalizeError(error);
       if (attempt.background) notice(`远端克隆失败：${message}`, "warn");
-      else if (remoteOpenAttempt === attempt) remotePickerError = message;
+      else if (remoteOpenAttempt === attempt) {
+        remotePickerError = message;
+        if (spec.source && (code === "target_changed" || code === "target_unavailable")) {
+          remoteTargetId = "";
+          remoteInstall = null;
+          await remoteReviewPort.end(spec.source.reviewId, "target_changed");
+        }
+      }
       return false;
     } finally {
       if (remoteOpenAttempt === attempt) {
@@ -4132,7 +4133,7 @@
 
   /** 从选择层打开：先处理未保存草稿与在途写入，再建立远端连接。 */
   async function openRemoteFromPicker(replacePendingProvision?: string) {
-    const target = remoteTarget;
+    const target = remoteReviewSource ?? remoteTarget;
     const path = remoteOpenPath;
     if (!target || path === null || remoteOpenReason) return;
     if (replacePendingProvision && replacePendingProvision !== currentProvisionPending) return;
@@ -4273,12 +4274,8 @@
     remoteProgress = null;
     remoteInstall = null;
     remoteTargetId = source.targetId;
+    remoteReviewHostName = "";
     remotePath = source.worktreePath;
-    await loadRemoteTargets({ hostId: source.targetId, hostRevision: source.targetRevision });
-    if (remotePickerError) {
-      await remoteReviewPort.end(source.reviewId, "target_changed");
-      return;
-    }
     await attemptRemoteOpen({
       hostId: source.targetId,
       hostRevision: source.targetRevision,
@@ -6564,20 +6561,24 @@
     <div class="confirm-body" data-modal-impact="remote-open">
       <div>
         <span class="hint">主机</span>
-        <select
-          class="select"
-          aria-label="SSH 主机"
-          title={remotePickerBusy ? "正在连接远端，完成后才能换主机" : "选择要连接的 SSH 主机"}
-          bind:value={remoteTargetId}
-          onchange={() => (remoteInstall = null)}
-          disabled={remotePickerBusy}
-        >
-          {#each remotePickerTargets as target (target.targetId)}
-            <option value={target.targetId} disabled={Boolean(target.unavailableReason)}>
-              {target.name}{target.unavailableReason ? " · " + target.unavailableReason : ""}
-            </option>
-          {/each}
-        </select>
+        {#if remoteReviewSource}
+          <input class="input" aria-label="SSH 主机" readonly value={remoteReviewHostName || remoteReviewSource.targetId} />
+        {:else}
+          <select
+            class="select"
+            aria-label="SSH 主机"
+            title={remotePickerBusy ? "正在连接远端，完成后才能换主机" : "选择要连接的 SSH 主机"}
+            bind:value={remoteTargetId}
+            onchange={() => (remoteInstall = null)}
+            disabled={remotePickerBusy}
+          >
+            {#each remotePickerTargets as target (target.targetId)}
+              <option value={target.targetId} disabled={Boolean(target.unavailableReason)}>
+                {target.name}{target.unavailableReason ? " · " + target.unavailableReason : ""}
+              </option>
+            {/each}
+          </select>
+        {/if}
       </div>
       {#if !remoteReviewSource && !remotePickerProjectHostId}
         <label>

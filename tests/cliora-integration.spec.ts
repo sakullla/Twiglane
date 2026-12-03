@@ -1254,7 +1254,10 @@ describe("Cliora 远端审查入口", () => {
     const end = vi.spyOn(reviews, "end").mockResolvedValue();
     mocks.api.remoteTargets.mockResolvedValue([target]);
     mocks.api.openRemoteRepository
-      .mockResolvedValueOnce({ kind: "install_required", version: "v2", size: 2048, confirmationId: "offered" })
+      .mockImplementationOnce(async (_location, options) => {
+        options?.onProgress?.({ phase: "connecting", hostName: target.name });
+        return { kind: "install_required", version: "v2", size: 2048, confirmationId: "offered" };
+      })
       .mockResolvedValueOnce({
         kind: "opened",
         repository: {
@@ -1284,6 +1287,8 @@ describe("Cliora 远端审查入口", () => {
 
     const handle = await mountShell();
     const install = await screen.findByRole("button", { name: "确认安装" });
+    expect(mocks.api.remoteTargets).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue(target.name)).toBeTruthy();
     expect(begin).toHaveBeenCalledWith(url);
     // 主窗口打开：主机、工作树与审查来源一起传，安装缺省不传输。
     // 主窗口路径发送了来源基线：后端按 baseline 相等判定这条打开是不是那条审查。
@@ -1328,13 +1333,38 @@ describe("Cliora 远端审查入口", () => {
   it("活动窗口收到远端来源，原主机已变更时回送拒绝，不会选择其它同路径主机", async () => {
     vi.spyOn(reviews, "begin").mockResolvedValue(source);
     const end = vi.spyOn(reviews, "end").mockResolvedValue();
-    mocks.api.remoteTargets.mockResolvedValue([{ ...target, targetRevision: "e".repeat(64) }]);
+    mocks.api.openRemoteRepository.mockRejectedValueOnce({ code: "target_changed", message: "SSH 主机配置已变化。" });
     const handle = await mountShell();
     handle([url]);
     await waitFor(() => expect(end).toHaveBeenCalledWith(REVIEW_A, "target_changed"));
-    expect(mocks.api.openRemoteRepository).not.toHaveBeenCalled();
+    expect(mocks.api.openRemoteRepository).toHaveBeenCalledExactlyOnceWith(
+      { kind: "ssh", hostId: source.targetId, hostRevision: source.targetRevision, path: source.worktreePath },
+      expect.objectContaining({ reviewId: source.reviewId }),
+    );
+    expect((screen.getByRole("button", { name: "打开仓库" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.api.openRepository).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "返回 Cliora" })).toBeNull();
+    cleanup();
+  });
+
+  it("临时连接失败后可以用原主机、修订与工作树重试", async () => {
+    vi.spyOn(reviews, "begin").mockResolvedValue(source);
+    const end = vi.spyOn(reviews, "end").mockResolvedValue();
+    mocks.api.openRemoteRepository
+      .mockRejectedValueOnce({ code: "remote_timeout", message: "等待 SSH 响应超时。" })
+      .mockResolvedValueOnce({ kind: "install_required", version: "v2", size: 2048, confirmationId: "retry-offer" });
+    const handle = await mountShell();
+    handle([url]);
+    await screen.findByText("等待 SSH 响应超时。");
+    await fireEvent.click(screen.getByRole("button", { name: "打开仓库" }));
+    await screen.findByRole("button", { name: "确认安装" });
+    expect(mocks.api.openRemoteRepository).toHaveBeenNthCalledWith(
+      2,
+      { kind: "ssh", hostId: source.targetId, hostRevision: source.targetRevision, path: source.worktreePath },
+      expect.objectContaining({ reviewId: source.reviewId, baseline: BASELINE, allowInstall: false }),
+    );
+    expect(mocks.api.remoteTargets).not.toHaveBeenCalled();
+    expect(end).not.toHaveBeenCalled();
     cleanup();
   });
 });

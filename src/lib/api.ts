@@ -319,7 +319,6 @@ interface RemoteRepositorySession {
 const DISCONNECT_CODES = new Set(["remote_disconnected", "ssh_failed", "remote_timeout", "ssh_auth_failed", "target_changed", "worktree_changed"]);
 
 const remoteSessions = new Map<string, RemoteRepositorySession>();
-const remoteHostLabels = new Map<string, string>();
 const remoteEvents = new EventTarget();
 let remoteGeneration = 1000;
 let remoteOpenEpoch = 0;
@@ -377,19 +376,6 @@ function remoteSession(key: string): RemoteRepositorySession {
     throw remoteError("remote_disconnected", "远端仓库连接已断开，请重新打开这个远端仓库。");
   }
   return session;
-}
-
-async function hostLabel(hostId: string, fallback: string): Promise<string> {
-  const known = remoteHostLabels.get(hostId);
-  if (known) return known;
-  try {
-    for (const target of await remoteWorktreePort.targets()) {
-      remoteHostLabels.set(target.targetId, target.name);
-    }
-  } catch {
-    // 主机列表读不到时用远端返回的主机标识，不因此拒绝已打开的仓库。
-  }
-  return remoteHostLabels.get(hostId) ?? fallback;
 }
 
 /**
@@ -828,7 +814,7 @@ async function openRemote(
     };
   }
   const root = opened.snapshot.root;
-  const host = await hostLabel(location.hostId, opened.snapshot.host || location.hostId);
+  const host = opened.hostName || opened.snapshot.host || location.hostId;
   const key = remoteRepositoryKey(location.hostId, root);
   if (options.provision?.kind === "clone" && options.keepBackground?.()) {
     await remoteWorktreePort.close(opened.sessionId).catch(() => undefined);

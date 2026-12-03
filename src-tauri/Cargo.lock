@@ -5014,6 +5014,7 @@ dependencies = [
  "imagesize",
  "keyring",
  "libc",
+ "memchr",
  "notify",
  "objc2",
  "objc2-foundation",

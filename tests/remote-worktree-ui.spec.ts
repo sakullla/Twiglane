@@ -110,7 +110,7 @@ function deferred<T>() {
 }
 
 async function openHost(target = hostA, key = keyA, sessionId = "session-a", snap: unknown = snapshot()) {
-  port.open.mockResolvedValueOnce(opened(sessionId, snap));
+  port.open.mockResolvedValueOnce({ ...opened(sessionId, snap), hostName: target.name });
   return api.openRepository(key, 1);
 }
 
@@ -316,6 +316,7 @@ afterEach(async () => {
 describe("远端仓库在主窗口：同一套 DTO", () => {
   it("打开返回 OpenedRepository，键是主机 + 远端路径，状态翻成 StatusSnapshot", async () => {
     const repository = await openHost();
+    expect(port.targets).toHaveBeenCalledTimes(1);
 
     expect(port.open).toHaveBeenCalledWith(
       expect.objectContaining({

@@ -23,6 +23,7 @@ dirs = "7"
 tempfile = "3"
 base64 = "0.22"
 imagesize = "0.15"
+memchr = "2"
 zip = { version = "9.3", default-features = false }
 tar = "0.4"
 flate2 = "1"

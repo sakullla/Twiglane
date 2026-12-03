@@ -498,6 +498,83 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(onOpenChanges).toHaveBeenCalledWith("src/app.ts");
     });
 
+    it("读取失败不冒充「没有可保存的改动」：摘要、保存按钮与记录区都说明失败，并可就地重新读取", async () => {
+      const stateSpy = vi.spyOn(api, "stashState")
+        .mockRejectedValueOnce(new Error("无法读取仓库状态。"))
+        .mockResolvedValue(stashStateData);
+      const onFailure = vi.fn();
+
+      render(StashPanel, {
+        props: {
+          opened: baseOpened,
+          disabled: false,
+          nextId: () => 1,
+          onGeneration: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure,
+          onNotice: vi.fn(),
+          onOpenChanges: vi.fn(),
+        },
+      });
+
+      await waitFor(() => expect(onFailure).toHaveBeenCalled());
+      const summary = document.querySelector(".stash-summary")!;
+      expect(summary.classList.contains("failed")).toBe(true);
+      expect(summary.textContent).toContain("没有读到可保存的范围");
+      expect(summary.textContent).not.toContain("正在确认");
+      expect(screen.queryByText("没有可保存的改动。")).toBeNull();
+      // 保存按钮的提示要说清是「还没读到」，而不是「没有改动」。
+      const save = screen.getByRole("button", { name: /^临时保存$/ });
+      expect(save.getAttribute("title")).toBe("还没读到可保存的范围，先重新读取");
+      expect(save.hasAttribute("disabled")).toBe(true);
+      // 记录区也不能把「没读到」说成「还没有记录」。
+      expect(screen.getByText(/记录没有读到/)).toBeTruthy();
+      expect(screen.queryByText("还没有临时保存记录。")).toBeNull();
+
+      // 失败提示里就有恢复入口：不必关掉面板再打开。
+      await fireEvent.click(document.querySelector<HTMLElement>("[data-stash-reload]")!);
+      await waitFor(() => expect(stateSpy).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(document.querySelector(".stash-summary")?.classList.contains("failed")).toBe(false));
+      expect(document.querySelector(".stash-summary")?.textContent?.trim()).toBe("没有可保存的改动。");
+      expect(document.querySelector("[data-stash-reload]")).toBeNull();
+      expect(screen.getByText("实验性重构")).toBeTruthy();
+    });
+
+    it("记录详情读取失败可以就地重新读取这条记录", async () => {
+      vi.spyOn(api, "stashState").mockResolvedValue(stashStateData);
+      const detailSpy = vi.spyOn(api, "stashDetail")
+        .mockRejectedValueOnce(new Error("读取失败"))
+        .mockResolvedValue({
+          generation: 5,
+          oid: stashStateData.records[0].oid,
+          message: stashStateData.records[0].message,
+          committedAt: stashStateData.records[0].committedAt,
+          files: [],
+        });
+
+      render(StashPanel, {
+        props: {
+          opened: baseOpened,
+          disabled: false,
+          nextId: () => 1,
+          onGeneration: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure: vi.fn(),
+          onNotice: vi.fn(),
+          onOpenChanges: vi.fn(),
+        },
+      });
+
+      expect(await screen.findByText("实验性重构")).toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: /预览临时保存 1111111 内容/ }));
+      const retry = await screen.findByRole("button", { name: "重新读取这条记录" });
+      expect(detailSpy).toHaveBeenCalledTimes(1);
+      await fireEvent.click(retry);
+      await waitFor(() => expect(detailSpy).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText("这条临时保存记录中没有可展示的文件改动。")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "重新读取这条记录" })).toBeNull();
+    });
+
     it("远端 SSH 仓库对新增补丁/上下文/Stash 扩展命令明确返回中文限制说明", async () => {
       const remoteKey = "ssh://host-1/srv/app";
       await expect(api.diffContextLines(remoteKey, "a.ts", false, 1, 20, 1, 1)).rejects.toMatchObject({

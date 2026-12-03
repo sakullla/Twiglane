@@ -14,7 +14,8 @@
    * - 每行一个「已看」勾选：与文件头的勾选同源，勾上后右侧折叠并跳到下一个未看文件；
    * - 只有文件名搜索，没有筛选段与隐藏：已看文件仍在原位，只是打了勾。
    *
-   * 键盘：搜索框里 ↓ 把焦点交给列表；焦点在列表上时 ↑/↓ 切换当前文件，空格切换已看，Enter 定位到块首。
+   * 键盘：搜索框里 ↓ 把焦点交给列表；焦点在列表上时 ↑/↓ 切换当前文件，空格切换已看，Enter 定位到块首，
+   * 菜单键或 Shift+F10 打开当前行的操作菜单。
    */
   interface Props {
     /** 当前可见的目录行（搜索之后），已按阅读顺序排好。 */
@@ -109,6 +110,15 @@
   });
 
   function onKey(event: KeyboardEvent): void {
+    // 菜单键 / Shift+F10：打开当前行的操作菜单，与鼠标右键走同一条路径（其它列表都有这个入口）。
+    if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) && currentIndex >= 0 && onContextMenu) {
+      event.preventDefault();
+      const row = rows[currentIndex];
+      const element = list?.querySelector<HTMLElement>(`[data-path="${CSS.escape(row.path)}"]`);
+      const rect = element?.getBoundingClientRect();
+      onContextMenu(row, rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
+      return;
+    }
     if (event.altKey || event.metaKey || event.ctrlKey || rows.length === 0) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();

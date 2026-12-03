@@ -213,6 +213,11 @@
   let headsLoading = $state(false);
   let statusError = $state<string | null>(null);
   let statusCheckedAt = $state<number | null>(null);
+  /**
+   * 状态读取失败后的重跑入口：onMount 记下同一批路径与存活判断，
+   * 失败时不必关掉弹层再打开才能重试。
+   */
+  let overviewRetry = $state<(() => void) | null>(null);
   let remoteOverview = $state<{ anchor: string; paths: Set<string> } | null>(null);
 
   let recentKeys = $derived(new Set(repos.map((repo) => normalizeRepoPath(repo.path))));
@@ -299,8 +304,11 @@
       if (alive) headsLoading = false;
     })();
     void loadOverview(snapshot.slice(0, PATH_BATCH).map((repo) => repo.path), closed, () => alive);
+    const overviewPaths = snapshot.slice(0, PATH_BATCH).map((repo) => repo.path);
+    overviewRetry = () => void loadOverview(overviewPaths, closed, () => alive);
     return () => {
       alive = false;
+      overviewRetry = null;
       stop();
       trimWarmCache(knownHeads);
       trimWarmCache(knownItems);
@@ -575,12 +583,16 @@
           <span class="rs-status" role="status" data-worktree-status="loading" title="正在读取各工作区的状态；搜索和切换不用等它">
             <span class="spinner"></span><span class="sr-only">正在读取各工作区的状态；搜索和切换不用等它。</span>
           </span>
-        {:else if statusError}
-          <span class="rs-status danger" role="status" data-worktree-status="failed" title={`状态读取失败：${statusError}${statusCheckedAt !== null ? "（显示的是上次读到的结果）" : ""}`}>
-            <Icon name="alert-circle" size={13} /><span class="rs-status-text">读取失败</span><span class="sr-only">：{statusError}{#if statusCheckedAt !== null}（下面是上次读到的结果）{/if}</span>
-          </span>
         {/if}
       </div>
+      {#if statusError && !statusLoading}
+        <!-- 失败原因就地说明并给重试：不能只在 tooltip 里说，否则这一行就是一个点不开的死角。 -->
+        <p class="switcher-status danger rs-status-note" role="status" data-worktree-status="failed">
+          <Icon name="alert-circle" size={13} />
+          <span>状态读取失败：{statusError}{statusCheckedAt !== null ? "（下面是上次读到的结果）" : ""}</span>
+          <button type="button" class="link-btn" data-worktree-status-retry onclick={() => overviewRetry?.()}>重新读取</button>
+        </p>
+      {/if}
       {#if blockedReason}
         <p class="switcher-status warn" role="status" data-switch-blocked>暂时不能切换：{blockedReason}</p>
       {:else if switchNote}
@@ -728,7 +740,6 @@
   .rs-toolbar { display: flex; align-items: center; gap: var(--space-6); margin: 0 var(--space-8) var(--space-6); min-height: 24px; }
   .rs-toolbar > .rs-filters { flex: 1; min-width: 0; margin: 0; }
   .rs-status { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--fg-subtle); font-size: var(--text-xs); }
-  .rs-status.danger { color: var(--danger-text); }
   .rs-status .spinner { width: 12px; height: 12px; }
   /* 分组头：名称 + 数量 + 一根延伸到右侧的发丝线；主仓库路径就在第一行里，这里不再重复。 */
   .rs-group { display: flex; align-items: center; gap: 6px; height: 30px; padding: 10px 12px 0; color: var(--fg-subtle); font-size: var(--text-xs); }

@@ -1140,6 +1140,25 @@
   });
 
   let canView = $derived(Boolean(onMarkReviewed || onToggleReview));
+  /**
+   * 左栏没有目录可列时的原因：整页状态已经占住右侧，空白的一栏要自己说清为什么空，
+   * 否则读者会以为是目录加载坏了。整页由外壳接管（block）时左栏整个不归这里管，不插话。
+   */
+  let sideNote = $derived.by<string | null>(() => {
+    if (block) return null;
+    const state = pageState;
+    if (!state) return null;
+    switch (state.kind) {
+      case "reading":
+        return "正在读取任务范围，读到后这里会列出文件。";
+      case "no-baseline":
+        return "没有任务范围，这里没有可列出的文件。";
+      case "empty":
+        return "这个任务没有净改动，这里没有可列出的文件。";
+      default:
+        return "任务范围没有读到，这里没有可列出的文件；重新读取成功后会列出来。";
+    }
+  });
   let progressRatio = $derived(reviewTotal > 0 ? Math.min(1, reviewReviewed / reviewTotal) : 0);
   let progressText = $derived(`已看 ${reviewReviewed}/${reviewTotal}`);
 </script>
@@ -1172,6 +1191,8 @@
             onContextMenu={openFileMenu}
           />
         </div>
+      {:else if sideNote}
+        <p class="review-side-note">{sideNote}</p>
       {/if}
     </aside>
     <PaneResizer
@@ -1220,7 +1241,9 @@
             {#if task.filesTruncated}
               <span class="task-tag warn" role="alert" title={task.message}><Icon name="alert" size={11} />文件列表不完整</span>
             {/if}
-          {:else if request}
+          {:else if reading}
+            <!-- 只有真的在读才说「正在读取」：失败、无起点与空任务下正文已经给出结论，
+                 头部不能再挂一句自相矛盾的话。 -->
             <span class="review-head-stats muted">正在读取…</span>
           {/if}
           <span class="spacer"></span>

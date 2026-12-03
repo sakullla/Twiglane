@@ -46,6 +46,10 @@ const SHIFT_KEY_COMMANDS: Record<string, string> = {
   f: "files.search",
   arrowleft: "file.back",
   arrowright: "file.forward",
+  /** ⌘/Ctrl+Shift+L：拉取；⌘/Ctrl+Shift+U：推送；⌘/Ctrl+Shift+B：切换分支。 */
+  l: "sync.pull",
+  u: "sync.push",
+  b: "branch.switch",
 };
 const SHIFT_CODE_COMMANDS: Record<string, string> = {
   Backquote: "terminal.new",

@@ -327,6 +327,48 @@ describe("任务审阅组件", () => {
     expect(screen.queryByText("读取任务范围失败")).toBeNull();
     expect(document.querySelector(".file-list")).toBeNull();
     expect(mocks.api.loadTaskDiff).not.toHaveBeenCalled();
+    // 左栏空白要自己说明原因，不能让人以为目录加载坏了。
+    expect(document.querySelector(".review-side-note")?.textContent).toContain("没有净改动");
+  });
+
+  it("读取失败与没有起点时头部不再挂「正在读取…」，左栏自己说明为什么空", async () => {
+    mocks.api.taskReview.mockRejectedValue({ code: "io", message: "磁盘忙" });
+    const { rerender } = render(TaskReview, { props: reviewProps() });
+    await screen.findByText("读取任务范围失败");
+    const head = () => document.querySelector(".review-head")?.textContent ?? "";
+    expect(head(), "正文已经给出失败结论，头部不能再自相矛盾").not.toContain("正在读取");
+    expect(document.querySelector(".review-side-note")?.textContent).toContain("任务范围没有读到");
+    expect(screen.queryByRole("listbox", { name: "任务文件" })).toBeNull();
+
+    // 没有起点：同样只有结论，没有「正在读取」。
+    await rerender(reviewProps({ request: null }));
+    await screen.findByText("没有任务范围");
+    expect(head()).not.toContain("正在读取");
+    expect(document.querySelector(".review-side-note")?.textContent).toContain("没有任务范围");
+  });
+
+  it("目录行支持菜单键 / Shift+F10 打开当前行的操作菜单", async () => {
+    const onFileHistory = vi.fn();
+    const onCopyPaths = vi.fn();
+    render(TaskReview, { props: reviewProps({ onFileHistory, onCopyPaths }) });
+    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    const currentPath = () => document.querySelector('.review-outline-row[aria-selected="true"]')?.getAttribute("data-path") ?? null;
+    await waitFor(() => expect(currentPath()).toBeTruthy());
+
+    await fireEvent.keyDown(list, { key: "F10", shiftKey: true });
+    const menu = await screen.findByRole("menu", { name: /的操作$/ });
+    // 打开的是当前行的菜单，不是随便哪一行。
+    const target = menu.getAttribute("aria-label")!.replace(/ 的操作$/, "");
+    expect(target).toBe(currentPath());
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "查看文件历史" }));
+    expect(onFileHistory).toHaveBeenCalledWith(target);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    // 菜单键走同一条路径。
+    await fireEvent.keyDown(list, { key: "ContextMenu" });
+    const again = await screen.findByRole("menu", { name: /的操作$/ });
+    await fireEvent.click(within(again).getByRole("menuitem", { name: "复制相对路径" }));
+    expect(onCopyPaths).toHaveBeenCalledWith([target]);
   });
 
   it("范围失效时撤下结果并给出重新读取，不提供重选起点", async () => {

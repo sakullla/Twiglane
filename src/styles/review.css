@@ -8,6 +8,8 @@
 
 .review-side { gap: 0; padding-top: 0; overflow: hidden; }
 .review-side > .pane-head { flex: none; }
+/* 目录为空时左栏自己说明原因：整页状态在右侧，空白的一栏不能让人以为界面坏了。 */
+.review-side-note { margin: 0; padding: var(--space-12) var(--space-16); color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-normal); }
 .review-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 /* 头部只占一行：来源、文件与行数、已看进度，右侧是意见与详情。窄窗可换行，但不出现多行按钮组。 */
 /* 头部始终一行：放不下时来源先收缩（截断），其余项保持完整；头部自己是容器，按主区实际宽度收紧。 */
@@ -180,9 +182,10 @@
   .review-outline-row .fd { display: none; }
 }
 
-/* 文件头里的「已看」：勾选 + 文字，折叠的已看文件仍能一眼认出。 */
-.viewed-check { display: inline-flex; align-items: center; gap: var(--space-6); flex: none; padding: 0 var(--space-8); height: 26px; border-radius: var(--radius-pill); border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
-.viewed-check:hover { background: var(--hover); color: var(--fg); border-color: var(--control-border-hover, var(--border-strong)); }
+/* 文件头里的「已看」：勾选 + 文字，折叠的已看文件仍能一眼认出。
+   它是可点控件：边界走 --control-border（发丝线只做装饰分隔），悬停升到 --control-border-hover。 */
+.viewed-check { display: inline-flex; align-items: center; gap: var(--space-6); flex: none; padding: 0 var(--space-8); height: 26px; border-radius: var(--radius-pill); border: 1px solid var(--control-border); background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
+.viewed-check:hover { background: var(--hover); color: var(--fg); border-color: var(--control-border-hover); }
 .viewed-check.on { border-color: transparent; background: var(--success-soft); color: var(--success-text); box-shadow: inset 0 0 0 1px currentColor; }
 .viewed-check.busy { cursor: progress; opacity: 0.7; }
 .viewed-check:focus-within { outline: 2px solid var(--focus); outline-offset: -1px; }

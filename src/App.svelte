@@ -5361,12 +5361,15 @@
     const id = shortcutCommand(event);
     if (!id) return;
     // 只看这次按键的目标。文本框里的组合键留给光标；文件切换、改动块和聚焦搜索在弹层打开时也让路。
+    // 同步与分支切换会写远程或换工作区：弹层（仓库/分支切换器、右键菜单）开着时不让它们在背后发生。
     const editing = isTextEntry(event.target);
     const yieldsToLayer =
       id.startsWith("file.") ||
       id.startsWith("files.") ||
       id.startsWith("diff.hunk.") ||
       id.startsWith("review.") ||
+      id.startsWith("sync.") ||
+      id.startsWith("branch.") ||
       id === "view.find" ||
       (id === "dialog.shortcuts" && !event.metaKey && !event.ctrlKey);
     if (yieldsToLayer && (layerAtKey || editing)) return;

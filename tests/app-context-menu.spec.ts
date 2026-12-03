@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import AppContextMenu from "../src/lib/components/AppContextMenu.svelte";
 import { classifyContextTarget, editActions, editableEntries, saveSelection } from "../src/lib/app-context-menu";
@@ -140,5 +141,43 @@ describe("AppContextMenu 全局兜底", () => {
     await screen.findByRole("menu", { name: "文本菜单" });
     await fireEvent.click(screen.getByRole("menuitem", { name: /复制/ }));
     expect(writeText).toHaveBeenCalledWith("copy me");
+  });
+
+  it("右键把焦点落到 body 之后，菜单关闭仍然把焦点还给打开前的元素", async () => {
+    render(AppContextMenu);
+    await tick();
+    const root = host(`<button id="trigger">触发</button><p id="para">copy me please</p>`);
+    const trigger = root.querySelector<HTMLButtonElement>("#trigger")!;
+    const para = root.querySelector<HTMLElement>("#para")!;
+    trigger.focus();
+    const text = para.firstChild!;
+    const range = document.createRange();
+    range.setStart(text, 0);
+    range.setEnd(text, 7);
+    window.getSelection()!.addRange(range);
+
+    // 真实浏览器里：按下（捕获阶段）时焦点还在触发元素上，随后默认行为把焦点落到 body，再派发 contextmenu。
+    await fireEvent.pointerDown(para, { button: 2 });
+    trigger.blur();
+    expect(document.activeElement).toBe(document.body);
+    rightClick(para);
+
+    const menu = await screen.findByRole("menu", { name: "文本菜单" });
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(document.activeElement, "关闭后焦点不能掉在 body 上").toBe(trigger);
+  });
+
+  it("输入框右键关闭后焦点仍在输入框里", async () => {
+    render(AppContextMenu);
+    await tick();
+    const root = host(`<input id="field" value="hello" />`);
+    const field = root.querySelector<HTMLInputElement>("#field")!;
+    field.focus();
+    rightClick(field);
+    const menu = await screen.findByRole("menu", { name: "编辑菜单" });
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(document.activeElement).toBe(field);
   });
 });

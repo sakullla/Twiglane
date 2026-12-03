@@ -75,6 +75,8 @@
     onRevealPath?: (path: string, line: number | null) => boolean | Promise<boolean>;
     /** 面包屑切换弹层是否列出被忽略的条目：跟随文件树的「显示被忽略的文件」。 */
     includeIgnored?: boolean;
+    /** 左栏当前是搜索面板而不是目录树：空态提示要跟着改，不能让人去点一棵不存在的树。 */
+    searchPanelOpen?: boolean;
     /** 编辑会话表；不传时用应用内唯一的那一份。 */
     editor?: FileEditor;
     /** 外部（差异、任务净差异）要求进入编辑：序号变化且路径已选中时生效。 */
@@ -115,6 +117,7 @@
     nav = null,
     onRevealPath,
     includeIgnored = false,
+    searchPanelOpen = false,
     editor = fileEditor,
     editRequest = null,
     editReturn = null,
@@ -1801,7 +1804,7 @@
     <div class="file-welcome">
       <span class="empty-icon"><Icon name="folder-open" size={22} /></span>
       <strong>选择一个文件开始浏览</strong>
-      <p>在左侧目录树中点选文件，或直接按路径打开。</p>
+      <p>{searchPanelOpen ? "在左侧搜索结果里选一条，或直接按路径打开；关闭搜索（Esc）回到目录树。" : "在左侧目录树中点选文件，或直接按路径打开。"}</p>
       <ul class="file-welcome-keys">
         <li><span>按路径打开</span><kbd>{MODIFIER_LABEL} P</kbd></li>
         <li><span>筛选文件树</span><kbd>{MODIFIER_LABEL} F</kbd></li>

@@ -1168,6 +1168,8 @@ textarea.full-value.editable:focus { border-color: var(--accent); box-shadow: va
 .callout { display: flex; gap: 10px; align-items: flex-start; padding: 10px var(--space-12); border-radius: var(--radius); font-size: var(--text-sm); line-height: 1.6; background: var(--surface-2); border: 1px solid var(--border); color: var(--fg-muted); min-width: 0; overflow-wrap: anywhere; }
 .callout > .icon { margin-top: 2px; flex: none; }
 .callout > span { min-width: 0; }
+/* 失败提示里的恢复入口：贴右对齐、不参与文字换行，说明与按钮同一条读完就能点。 */
+.callout > .callout-action { flex: none; margin-left: auto; align-self: center; }
 .callout.info { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 12%, transparent); color: var(--info-text); }
 .callout.ok { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success-text); }
 .callout.warn { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning-text); }
@@ -1517,7 +1519,9 @@ label.list-row .checkbox { margin-top: 2px; }
 .stash-section { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; }
 .stash-section-head { display: flex; align-items: center; gap: var(--space-8); min-height: 24px; }
 .stash-section-head h2 { font-size: var(--text-section-title); font-weight: var(--weight-semibold); }
-.stash-summary { color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-relaxed); }
+.stash-summary { display: flex; align-items: center; gap: var(--space-6); color: var(--fg-muted); font-size: var(--text-sm); line-height: var(--leading-relaxed); }
+/* 读取失败时摘要行不再冒充结论：文字换成失败语义色，读者一眼看出这不是「没有改动」。 */
+.stash-summary.failed { color: var(--danger-text); }
 .stash-scope { display: flex; flex-direction: column; border-radius: var(--radius); background: var(--surface-2); min-width: 0; }
 .stash-scope-toggle { display: flex; align-items: center; gap: var(--space-6); width: 100%; min-height: 34px; padding: var(--space-6) var(--space-12); border-radius: var(--radius); color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); text-align: left; flex-wrap: wrap; }
 .stash-scope-toggle:hover { background: var(--hover); }
@@ -1744,6 +1748,11 @@ label.list-row .checkbox { margin-top: 2px; }
 .switcher-status { margin: 0 var(--space-8) var(--space-6); color: var(--fg-subtle); font-size: var(--text-xs); line-height: var(--leading-normal); }
 .switcher-status.danger { color: var(--danger-text); }
 .switcher-status.warn { color: var(--warning-text); }
+/* 状态读取失败的说明行：原因占满一行，重试贴右；整条都能被读到，不靠 tooltip。 */
+.rs-status-note { display: flex; align-items: center; gap: var(--space-6); }
+.rs-status-note > .icon { flex: none; }
+.rs-status-note > span { flex: 1; min-width: 0; }
+.rs-status-note > .link-btn { flex: none; }
 /* 项目分组标题：与上一行之间留出间隔和一条细线，标题贴着自己的组，不和上一组的行粘在一起。 */
 .switcher-group-row { display: flex; align-items: center; gap: var(--space-6); height: 38px; margin-top: 0; padding: 10px 10px 2px; color: var(--fg-subtle); font-size: var(--text-xs); }
 .switcher-group-row::before { content: ""; position: absolute; top: 4px; left: 10px; right: 10px; border-top: 1px solid var(--border); }

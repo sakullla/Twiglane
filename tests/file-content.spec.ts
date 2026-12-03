@@ -138,6 +138,17 @@ it("大文件续读释放旧页后继续使用绝对偏移，并可回到开头"
   expect(repositoryFileContent.mock.calls.at(-1)?.[2]).toBe(0);
 });
 
+it("没有选中文件时，空态提示跟着左栏走：搜索面板打开时不再让人去点一棵不存在的目录树", async () => {
+  repositoryFileContent.mockResolvedValue(text());
+  const view = render(FileContent, { props: props({ path: null }) as never });
+  expect(await screen.findByText("选择一个文件开始浏览")).toBeTruthy();
+  expect(screen.getByText("在左侧目录树中点选文件，或直接按路径打开。")).toBeTruthy();
+
+  await view.rerender(props({ path: null, searchPanelOpen: true }) as never);
+  expect(screen.getByText("在左侧搜索结果里选一条，或直接按路径打开；关闭搜索（Esc）回到目录树。")).toBeTruthy();
+  expect(screen.queryByText("在左侧目录树中点选文件，或直接按路径打开。")).toBeNull();
+});
+
 /** 某一行代码里的第一个文本节点（跳过 Svelte 的锚点注释）。 */
 function lineText(container: HTMLElement, line: number): Text {
   const host = container.querySelector(`[data-file-line="${line}"] .code-in`)!;

@@ -55,6 +55,14 @@
   let applied = $state<StashApplyResult | null>(null);
   let errorText = $state<string | null>(null);
   let busy = $state(false);
+  /**
+   * 读取状态与「读到为空」必须分开：读取失败时预览与记录都不可信，
+   * 不能让摘要行停在「正在确认」、也不能把保存按钮说成「没有可保存的改动」。
+   */
+  let reading = $state(true);
+  let readFailed = $state(false);
+  /** 手动重新读取：让下面的读取 effect 重跑同一条路径（generation 由它自己带）。 */
+  let reloadToken = $state(0);
   let confirmRecord = $state<StashRecord | null>(null);
   let recordQuery = $state("");
 
@@ -138,6 +146,18 @@
   let saveLabel = $derived(
     preview?.canSave ? `临时保存 ${preview.trackedCount + (includeUntracked ? preview.untrackedCount : 0)} 个文件` : "临时保存",
   );
+  /** 摘要行按「读取中 / 读取失败 / 读到结果」三种状态说话，失败不冒充「正在确认」。 */
+  let summaryText = $derived(
+    readFailed
+      ? stash
+        ? "重新读取失败：下面仍是上次读到的范围，可能已经过期。"
+        : "没有读到可保存的范围：读取失败，重新读取后才会给出结论。"
+      : (preview?.summary ?? "正在确认将保存的范围。"),
+  );
+  /** 保存按钮为什么不可用：读取失败与「没有可保存的改动」是两回事，标题要说清是哪一种。 */
+  let saveBlockedReason = $derived(
+    disabled || busy ? BUSY_REASON : readFailed && !stash ? "还没读到可保存的范围，先重新读取" : !preview?.canSave ? "没有可保存的改动" : undefined,
+  );
   /** 键盘游标：清单是一个可聚焦的列表，↑/↓ 移动，菜单键或 Shift+F10 打开这一行的操作。 */
   let activeFile = $state(0);
   let fileListEl = $state<HTMLUListElement | null>(null);
@@ -174,13 +194,19 @@
     const repo = opened.summary.path;
     const generation = opened.generation;
     const include = includeUntracked;
+    // 手动「重新读取」也走这条路径：不另起一条绕过代次校验的读取。
+    reloadToken;
     let cancelled = false;
+    reading = true;
+    // 新一轮读取开始：上一轮的失败结论不再有效（错误提示本身留到成功才清，避免闪动）。
+    readFailed = false;
     void (async () => {
       try {
         const result = await api.stashState(repo, include, generation, nextId());
         if (cancelled || opened.summary.path !== repo) return;
         stash = result;
         errorText = null;
+        readFailed = false;
         if (result.generation !== generation) onGeneration(result.generation);
       } catch (error) {
         if (cancelled || opened.summary.path !== repo) return;
@@ -190,13 +216,21 @@
           return;
         }
         errorText = failure.message;
+        readFailed = true;
         onFailure(failure);
+      } finally {
+        if (!cancelled) reading = false;
       }
     })();
     return () => {
       cancelled = true;
     };
   });
+
+  /** 重新读取当前仓库的临时保存状态；失败提示不因此被清掉，成功才清。 */
+  function reload() {
+    reloadToken += 1;
+  }
 
   async function callWithStale<T>(run: (generation: number) => Promise<T>, generation: number): Promise<T> {
     try {
@@ -369,6 +403,11 @@
       clearPreview();
       return;
     }
+    await loadDetail(record);
+  }
+
+  /** 展开或重读同一条记录的预览：详情失败后的「重新读取」与首次展开走同一条路径。 */
+  async function loadDetail(record: StashRecord) {
     const repo = opened.summary.path;
     const token = ++detailToken;
     fileDiffToken += 1;
@@ -454,7 +493,10 @@
             包含未跟踪文件
           </label>
         </div>
-        <p class="stash-summary">{preview?.summary ?? "正在确认将保存的范围。"}</p>
+        <p class="stash-summary" class:failed={readFailed} aria-busy={reading && !stash ? "true" : undefined}>
+          {#if reading && !stash && !readFailed}<span class="spinner muted" aria-hidden="true"></span>{/if}
+          <span>{summaryText}</span>
+        </p>
 
         {#if preview && scopes.length > 0}
           <div class="stash-scope">
@@ -558,7 +600,7 @@
               if (event.key === "Enter") save();
             }}
           />
-          <button type="button" class="btn btn-primary" title={disabled || busy ? BUSY_REASON : !preview?.canSave ? "没有可保存的改动" : undefined} disabled={disabled || busy || !preview?.canSave} onclick={save}>
+          <button type="button" class="btn btn-primary" title={saveBlockedReason} disabled={disabled || busy || !preview?.canSave} onclick={save}>
             {#if busy}<span class="spinner"></span>{:else}<Icon name="archive" size={14} />{/if}
             {saveLabel}
           </button>
@@ -566,7 +608,11 @@
       </section>
 
       {#if errorText}
-        <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>
+        <div class="callout error" role="alert">
+          <Icon name="alert-circle" size={15} />
+          <span>{errorText}</span>
+          <button type="button" class="btn btn-secondary btn-sm callout-action" data-stash-reload disabled={reading} title={reading ? "正在重新读取" : "按当前仓库状态重新读取可保存范围与已有记录"} onclick={reload}>重新读取</button>
+        </div>
       {/if}
       {#if applied}
         <div class={`callout ${applied.conflicted ? "warn" : "ok"}`} role="status">
@@ -615,6 +661,8 @@
         </div>
         {#if stash && stash.records.length === 0}
           <p class="stash-records-empty">还没有临时保存记录。</p>
+        {:else if readFailed && !stash}
+          <p class="stash-records-empty">记录没有读到：重新读取后才会列出已有的临时保存记录。</p>
         {:else if stash && filteredRecords.length === 0}
           <div class="stash-records-empty-filter" role="status">
             <span>没有匹配「{recordQuery.trim()}」的临时保存记录。</span>
@@ -681,6 +729,7 @@
                     <div class="callout warn stash-preview-error" role="status">
                       <Icon name="alert" size={14} />
                       <span>{detailError}</span>
+                      <button type="button" class="btn btn-secondary btn-sm callout-action" data-stash-detail-reload={record.oid} onclick={() => void loadDetail(record)}>重新读取这条记录</button>
                     </div>
                   {:else if detail && detail.files.length === 0}
                     <p class="stash-preview-state hint">这条临时保存记录中没有可展示的文件改动。</p>

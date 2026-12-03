@@ -424,6 +424,7 @@
     onOpenDiff={onOpenDiff}
     onRevealPath={(path) => store.locate(path, null)}
     includeIgnored={store.includeIgnored}
+    searchPanelOpen={searchMode !== "none"}
     {editRequest}
     {editReturn}
     {onEditSaved}

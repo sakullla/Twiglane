@@ -14,6 +14,26 @@
    * 没人处理的右键不再弹出 WebView 原生菜单，输入框与选中文字换成应用自己的编辑菜单。
    */
   let menu = $state<ContextMenuRequest | null>(null);
+  /**
+   * 打开菜单之前的焦点位置：菜单关闭后要还回这里，否则下一次 Tab 得从文档开头重新走一遍。
+   */
+  let opener = $state<HTMLElement | null>(null);
+  /**
+   * 按下那一刻的焦点。右键点在不可聚焦的内容上时，浏览器在按下阶段就把焦点落到 body，
+   * 等到 contextmenu 再读 activeElement 已经晚了，所以按下时（捕获阶段）先记一份。
+   */
+  let pressedFocus: HTMLElement | null = null;
+  let pressedAt = -Infinity;
+
+  function focusedElement(): HTMLElement | null {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    return active instanceof HTMLElement && active !== document.body ? active : null;
+  }
+
+  function rememberFocus(): void {
+    pressedFocus = focusedElement();
+    pressedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  }
 
   function point(event: MouseEvent): { x: number; y: number } {
     // 菜单键 / Shift+F10 唤起时没有指针坐标，按目标元素定位。
@@ -29,6 +49,10 @@
       menu = null;
       return;
     }
+    // 焦点还在（输入框、菜单键唤起）就直接用；已经落到 body 就用同一次手势里记下的位置。
+    const fromPress = typeof performance !== "undefined" && performance.now() - pressedAt < 1000 && pressedFocus?.isConnected ? pressedFocus : null;
+    pressedFocus = null;
+    opener = focusedElement() ?? fromPress;
     if (target.kind === "editable") {
       const actions = editActions(target.element, saveSelection(target.element));
       menu = { ...point(event), entries: editableEntries(target.element, actions), label: "编辑菜单" };
@@ -40,8 +64,15 @@
 
   $effect(() => {
     window.addEventListener("contextmenu", onContextMenu);
-    return () => window.removeEventListener("contextmenu", onContextMenu);
+    // 捕获阶段：比浏览器处理按下（改焦点）更早，记下的才是右键之前的焦点位置。
+    window.addEventListener("pointerdown", rememberFocus, true);
+    window.addEventListener("mousedown", rememberFocus, true);
+    return () => {
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("pointerdown", rememberFocus, true);
+      window.removeEventListener("mousedown", rememberFocus, true);
+    };
   });
 </script>
 
-{#if menu}{#key menu}<ContextMenu request={menu} onClose={() => (menu = null)} />{/key}{/if}
+{#if menu}{#key menu}<ContextMenu request={menu} returnFocus={opener} onClose={() => (menu = null)} />{/key}{/if}

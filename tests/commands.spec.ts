@@ -251,6 +251,25 @@ describe("文件导航命令", () => {
     expect(commandReason(forward, atEnd)).toBe("已经是最新打开的文件");
   });
 
+  it("拉取、推送与切换分支有 ⌘⇧ 组合键，提示与键位一致且不占用既有组合", () => {
+    // Shift 按下后字母键的 key 会变成大写：映射必须大小写不敏感。
+    expect(shortcutCommand({ key: "L", ctrlKey: true, shiftKey: true })).toBe("sync.pull");
+    expect(shortcutCommand({ key: "u", metaKey: true, shiftKey: true })).toBe("sync.push");
+    expect(shortcutCommand({ key: "B", code: "KeyB", ctrlKey: true, shiftKey: true })).toBe("branch.switch");
+    // 不带 Shift 仍是原来的命令：⌘B 开关左栏，Alt+B 逐行追溯。
+    expect(shortcutCommand({ key: "b", ctrlKey: true })).toBe("rail.toggle");
+    expect(shortcutCommand({ key: "b", code: "KeyB", altKey: true })).toBe("file.blame");
+    // Alt+Shift 与 ⌘/Ctrl+Alt 仍然不匹配这三个命令。
+    expect(shortcutCommand({ key: "b", altKey: true, shiftKey: true })).toBeNull();
+    expect(shortcutCommand({ key: "l", ctrlKey: true, altKey: true, shiftKey: true })).toBeNull();
+    // 未登记的 ⌘⇧ 组合仍然不匹配（⌘⇧K 不是 ⌘K）。
+    expect(shortcutCommand({ key: "k", metaKey: true, shiftKey: true })).toBeNull();
+
+    expect(commandById("sync.pull")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ L`);
+    expect(commandById("sync.push")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ U`);
+    expect(commandById("branch.switch")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ B`);
+  });
+
   it("新快捷键不覆盖原有的文件、改动块与聚焦搜索组合", () => {
     expect(shortcutCommand({ key: "p", ctrlKey: true })).toBe("files.quickOpen");
     expect(shortcutCommand({ key: "ArrowLeft", ctrlKey: true, shiftKey: true })).toBe("file.back");

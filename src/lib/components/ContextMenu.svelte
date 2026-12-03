@@ -97,9 +97,14 @@
   interface Props {
     request: ContextMenuRequest;
     onClose: () => void;
+    /**
+     * 关闭后把焦点还给它。右键唤起时浏览器已经把焦点落到 body，
+     * 组件自己抓到的 activeElement 不可信，由唤起方在打开前记下真正的位置。
+     */
+    returnFocus?: HTMLElement | null;
   }
 
-  let { request, onClose }: Props = $props();
+  let { request, onClose, returnFocus: returnFocusProp = null }: Props = $props();
 
   interface Level {
     entries: ContextMenuEntry[];
@@ -124,7 +129,9 @@
   let panels = $state<(HTMLDivElement | null)[]>([]);
   // 指针操作时当前项只用底色标出；一按键就切回键盘模式，焦点环立刻出现。
   let input = $state<"pointer" | "keyboard">(openedByPointer() ? "pointer" : "keyboard");
-  const returnFocus = typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const fallbackFocus = typeof document !== "undefined" && document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+  // 只需要打开那一刻的位置：组件由 {#key} 重建，关闭时用的仍是这一份。
+  const returnFocus = untrack(() => returnFocusProp) ?? fallbackFocus;
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 
   function hasIcons(entries: ContextMenuEntry[]): boolean {

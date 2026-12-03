@@ -1570,6 +1570,7 @@
         <div class="settings-empty large">
           <Icon name="search" size={18} />
           <span>没有匹配「{search.trim()}」的设置。试试「主题」「GitLab」「终端」「SSH」。</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-settings-clear onclick={() => (search = "")}>清空搜索</button>
         </div>
       {/if}
     </div>

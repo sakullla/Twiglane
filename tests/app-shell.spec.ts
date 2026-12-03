@@ -2275,7 +2275,8 @@ describe("应用外壳", () => {
     expect(createForm(), "面板里的新建分支同样直接展开表单").toBeTruthy();
     await closeModal();
     branchPalette = await openPalette();
-    await fireEvent.click(within(branchPalette).getByRole("option", { name: "切换分支" }));
+    // 「切换分支」现在带 ⌘⇧B 提示：可访问名称包含快捷键，按标题前缀匹配。
+    await fireEvent.click(within(branchPalette).getByRole("option", { name: /^切换分支/ }));
     expect(await screen.findByRole("dialog", { name: "切换分支" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
     await fireEvent.click(trigger);
@@ -4190,6 +4191,41 @@ describe("worktree 总览（R3）", () => {
     expect(row(popover, main)?.textContent).toContain("有改动 3");
     expect(row(popover, main)?.textContent).toContain("状态读取于");
     expect(popover.textContent).not.toContain("正在读取各工作区的状态");
+  });
+
+  it("状态读取失败后就地说明原因并给出重新读取，重试成功后说明行消失", async () => {
+    const main = "C:/work/retry";
+    useRecent([{ name: "retry", path: main, openedAtMs: 1 }]);
+    mocks.repoHeads.mockResolvedValue([]);
+    mocks.worktreeOverview.mockResolvedValueOnce({
+      checkedAtMs: 1_700_000_333_000,
+      items: [item({ path: main, branch: "main", mainPath: main, dirty: true, changed: 2, checkedAtMs: 1_700_000_333_000 })],
+    });
+    const first = await openSwitcher();
+    await waitFor(() => expect(row(first, main)?.textContent).toContain("有改动 2"));
+    await closeSwitcher(first);
+
+    // 第二次打开读取失败：原因写在正文里（不靠 tooltip），并带一个点得到的恢复入口。
+    mocks.worktreeOverview.mockRejectedValueOnce({ code: "status_failed", message: "无法读取仓库状态。" });
+    const popover = await openRepoSwitcher();
+    const note = await waitFor(() => {
+      const found = popover.querySelector<HTMLElement>('[data-worktree-status="failed"]');
+      expect(found?.textContent).toContain("无法读取仓库状态");
+      return found!;
+    });
+    expect(note.textContent).toContain("状态读取失败");
+    expect(note.querySelector("[data-worktree-status-retry]")).toBeTruthy();
+    // 失败不等于清空：上次读到的结果仍在原处。
+    expect(row(popover, main)?.textContent).toContain("有改动 2");
+
+    mocks.worktreeOverview.mockResolvedValueOnce({
+      checkedAtMs: 1_700_000_444_000,
+      items: [item({ path: main, branch: "main", mainPath: main, dirty: true, changed: 5, checkedAtMs: 1_700_000_444_000 })],
+    });
+    await fireEvent.click(popover.querySelector<HTMLElement>("[data-worktree-status-retry]")!);
+    await waitFor(() => expect(row(popover, main)?.textContent).toContain("有改动 5"));
+    await waitFor(() => expect(popover.querySelector('[data-worktree-status="failed"]')).toBeNull());
+    expect(mocks.worktreeOverview).toHaveBeenCalledTimes(3);
   });
 
   it("迟到的总览不会把已经不在最近列表里的路径放回来", async () => {

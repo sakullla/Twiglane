@@ -576,10 +576,10 @@ export function mockFileBlame(relative: string, generation: number) {
   const day = 86_400;
   const now = Math.floor(Date.now() / 1000);
   const commits = [
-    { oid: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", author: "林晓", authorTime: now - 400 * day, summary: "feat: 初始化文件视图", uncommitted: false, boundary: false, previousPath: null },
-    { oid: "b2c3d4e5f60718293a4b5c6d7e8f901234567890", author: "Chen Wei", authorTime: now - 40 * day, summary: "fix: 修复目录树展开后滚动位置丢失", uncommitted: false, boundary: false, previousPath: null },
-    { oid: "c3d4e5f60718293a4b5c6d7e8f90123456789012", author: "王一", authorTime: now - 3 * day, summary: "refactor: 抽出读取逻辑", uncommitted: false, boundary: false, previousPath: null },
-    { oid: "0".repeat(40), author: "尚未提交", authorTime: 0, summary: "工作区里还没有提交的修改", uncommitted: true, boundary: false, previousPath: null },
+    { oid: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", author: "林晓", authorMail: "lin.xiao@example.com", authorTime: now - 400 * day, summary: "feat: 初始化文件视图", uncommitted: false, boundary: false, previousPath: null, previousOid: null, previousFile: null },
+    { oid: "b2c3d4e5f60718293a4b5c6d7e8f901234567890", author: "Chen Wei", authorMail: "chen.wei@example.com", authorTime: now - 40 * day, summary: "fix: 修复目录树展开后滚动位置丢失", uncommitted: false, boundary: false, previousPath: null, previousOid: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", previousFile: relative },
+    { oid: "c3d4e5f60718293a4b5c6d7e8f90123456789012", author: "王一", authorMail: "wang.yi@example.com", authorTime: now - 3 * day, summary: "refactor: 抽出读取逻辑", uncommitted: false, boundary: false, previousPath: null, previousOid: "b2c3d4e5f60718293a4b5c6d7e8f901234567890", previousFile: relative },
+    { oid: "0".repeat(40), author: "尚未提交", authorMail: "", authorTime: 0, summary: "工作区里还没有提交的修改", uncommitted: true, boundary: false, previousPath: null, previousOid: null, previousFile: null },
   ];
   const pattern = [0, 0, 1, 2, 2, 0, 3];
   const ranges: { start: number; count: number; commit: number; origStart: number }[] = [];

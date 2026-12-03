@@ -2586,6 +2586,18 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
     await waitFor(() => expect(shown.onFocus).toHaveBeenCalled());
   });
 
+  it("整列总高度钉在列表的 min-height 上：换渲染窗口的中间态不会让内容变矮（WebKit 钳位导致滚不下去、点目录跳不过去）", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
+    render(MultiFileDiff, { props: props({ rows: rowsOf(12) }) });
+    await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
+    const list = document.querySelector<HTMLElement>(".multi-stack-list")!;
+    const minHeight = Number.parseFloat(list.style.minHeight);
+    const before = Number.parseFloat(list.style.paddingTop) + Number.parseFloat(list.style.paddingBottom);
+    // 12 个块（未实测的按估计高度）加 11 个间隔：远大于只渲染窗口里的那几块。
+    expect(minHeight).toBeGreaterThan(before);
+    expect(minHeight).toBeGreaterThanOrEqual(12 * 40 + 11 * 8);
+  });
+
   it("连续阅读里 J/K 换文件、V 切换已看；输入框里不拦", async () => {
     mocks.loadDiff.mockImplementation(async (_repo: string, path: string) => diffFor(path, false));
     const rows = rowsOf(3);

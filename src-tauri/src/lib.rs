@@ -2241,10 +2241,20 @@ async fn blame_view(
     path: String,
     relative: String,
     revision: Option<String>,
+    options: Option<crate::model::BlameOptions>,
     generation: u64,
     request_id: u64,
 ) -> Result<crate::model::BlameView, AppError> {
-    crate::git::blame::blame_view(state.inner(), &path, &relative, revision.as_deref(), generation, request_id).await
+    crate::git::blame::blame_view(
+        state.inner(),
+        &path,
+        &relative,
+        revision.as_deref(),
+        options.unwrap_or_default(),
+        generation,
+        request_id,
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]

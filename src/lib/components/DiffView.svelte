@@ -1148,6 +1148,9 @@
     if (onFileHistory && selection) {
       tools.push({ id: "file-history", label: "此文件历史", icon: "history", run: () => onFileHistory?.(selection.path) });
     }
+    if (onBlame && selection) {
+      tools.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", note: "每一行最后由哪个提交写入", run: () => onBlame?.(selection.path, null) });
+    }
     if (selection) {
       tools.push({
         id: "copy-path",
@@ -1220,6 +1223,7 @@
       canFilterWhitespace,
       Boolean(onFullFile),
       Boolean(onFileHistory),
+      Boolean(onBlame),
       refreshVisible,
       fullFile,
       inlineReadDocument,

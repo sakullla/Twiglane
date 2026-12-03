@@ -1475,6 +1475,19 @@ export interface BlameCommit {
   uncommitted: boolean;
   boundary: boolean;
   previousPath: string | null;
+  /** 作者邮箱（去掉尖括号）。 */
+  authorMail?: string;
+  /** 「追溯这次改动之前」的父提交；文件在这个提交里新建或到了历史边界时为 null。 */
+  previousOid?: string | null;
+  /** 父提交里这个文件的路径。 */
+  previousFile?: string | null;
+}
+
+/** 逐行追溯的只读选项（git blame -w / -M -C / --ignore-revs-file）。 */
+export interface BlameOptions {
+  ignoreWhitespace: boolean;
+  detectMoves: boolean;
+  ignoreRevs: boolean;
 }
 
 /** 连续归属同一提交的一段行：start 是当前文件里 1 起算的行号。 */
@@ -1498,4 +1511,8 @@ export interface BlameView {
   blame: FileBlame;
   text: string[];
   revision: string | null;
+  /** 仓库根目录有 .git-blame-ignore-revs。 */
+  ignoreRevsAvailable?: boolean;
+  /** 这次结果实际用上的选项。 */
+  options?: BlameOptions;
 }

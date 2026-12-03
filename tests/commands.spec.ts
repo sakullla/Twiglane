@@ -58,6 +58,17 @@ describe("视图命令", () => {
     expect(commandAvailable(commandById("file.reveal")!, state({ currentFilePath: "src/a.ts" }))).toBe(true);
   });
 
+  it("逐行追溯：有目标时可用，面板已打开时再执行就是关闭，没有目标时说明原因", () => {
+    const blame = commandById("file.blame")!;
+    expect(commandAvailable(blame, state({ blame: { open: false, reason: null } }))).toBe(true);
+    expect(commandAvailable(blame, state({ blame: { open: true, reason: null } }))).toBe(true);
+    const missing = state({ blame: { open: false, reason: "先在改动列表里选中一个文件" } });
+    expect(commandAvailable(blame, missing)).toBe(false);
+    expect(commandReason(blame, missing)).toBe("先在改动列表里选中一个文件");
+    expect(commandAvailable(blame, state({ blame: null }))).toBe(false);
+    expect(commandReason(blame, state({ hasRepo: false }))).toBe("先打开一个仓库");
+  });
+
   it("数字键映射保持原意并把 3 交给文件视图", () => {
     expect(shortcutCommand({ key: "1", ctrlKey: true })).toBe("view.changes");
     expect(shortcutCommand({ key: "2", ctrlKey: true })).toBe("view.history");
@@ -205,10 +216,13 @@ describe("文件导航命令", () => {
       "files.quickOpen",
       "files.search",
       "file.reveal",
+      "file.blame",
       "file.back",
       "file.forward",
     ]);
     expect(commandById("files.quickOpen")!.shortcut).toBe(`${MODIFIER_LABEL} P`);
+    expect(shortcutCommand({ key: "b", code: "KeyB", altKey: true })).toBe("file.blame");
+    expect(shortcutCommand({ key: "∫", code: "KeyB", altKey: true }), "macOS ⌥B 产生组合字符时按物理键识别").toBe("file.blame");
     expect(commandById("file.back")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ ←`);
     expect(commandById("file.forward")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ →`);
   });

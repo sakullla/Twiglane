@@ -94,6 +94,11 @@ export interface CommandState {
   currentFilePath?: string | null;
   /** 设置里是否显示文件视图；缺省为显示。关闭时文件视图的入口都不可用。 */
   filesViewEnabled?: boolean;
+  /**
+   * 逐行追溯的目标：null 时给出原因（没有选中文件、远端仓库等）。open 表示面板已经打开，
+   * 再执行一次就是关闭。
+   */
+  blame?: { open: boolean; reason: string | null } | null;
   /** 文件视图的本次会话返回/前进：其它视图为 null。 */
   fileHistory?: { backReason: string | null; forwardReason: string | null } | null;
 }
@@ -374,6 +379,15 @@ const VIEW_COMMANDS: CommandSpec[] = [
     hint: "展开目录并定位到改动列表里选中的文件",
     available: (state) => filesAvailable(state) && Boolean(state.currentFilePath),
     reason: (state) => (filesAvailable(state) ? "先在改动里选择一个文件" : filesReason(state)),
+  },
+  {
+    id: "file.blame",
+    group: "视图",
+    title: "逐行追溯",
+    hint: "当前文件的每一行最后由哪个提交写入：作者、时间、提交说明，可继续追溯此前版本；再执行一次关闭",
+    shortcut: `${ALT_LABEL} B`,
+    available: (state) => state.hasRepo && Boolean(state.blame) && (state.blame?.open === true || state.blame?.reason === null),
+    reason: (state) => (!state.hasRepo ? "先打开一个仓库" : state.blame?.reason ?? "先选中一个文件"),
   },
   {
     id: "file.back",
@@ -843,6 +857,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "files.quickOpen": "open file goto 打开文件 跳转文件",
   "files.search": "grep search 全文搜索 搜索内容",
   "file.reveal": "reveal locate 定位文件",
+  "file.blame": "blame annotate 追溯 作者 谁改的",
   "file.back": "back",
   "file.forward": "forward",
   "task.scope": "scope staged 暂存范围",

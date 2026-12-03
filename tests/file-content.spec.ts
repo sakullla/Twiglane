@@ -12,7 +12,7 @@ const cancelDocumentResources = vi.hoisted(() => vi.fn(async () => {}));
 const repositoryEditSnapshot = vi.hoisted(() => vi.fn());
 const repositoryEditSave = vi.hoisted(() => vi.fn());
 const repositoryDirectory = vi.hoisted(() => vi.fn());
-const fileBlame = vi.hoisted(() => vi.fn());
+const blameView = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/api", () => ({
   api: {
     repositoryFileContent,
@@ -20,7 +20,9 @@ vi.mock("../src/lib/api", () => ({
     repositoryEditSave,
     repositoryDirectory,
     repositoryContentSearch,
-    fileBlame,
+    blameView,
+    commitDetail: vi.fn(async () => ({ body: "" })),
+    commitFileDiff: vi.fn(async () => ({ binary: false, lines: [] })),
     filePreview,
     repositoryDocument,
     documentResource,
@@ -112,7 +114,7 @@ beforeEach(() => {
   repositoryEditSnapshot.mockReset();
   repositoryEditSave.mockReset();
   repositoryDirectory.mockReset();
-  fileBlame.mockReset();
+  blameView.mockReset();
   resetSyntaxPrefs();
 });
 
@@ -1217,65 +1219,67 @@ async function codeMenu(container: HTMLElement, line: number, item: RegExp | str
 }
 
 describe("逐行追溯（git blame）", () => {
-  const older = { oid: "1".repeat(40), author: "Alice", authorTime: 1_700_000_000, summary: "init", uncommitted: false, boundary: false, previousPath: null };
+  const older = { oid: "1".repeat(40), author: "Alice", authorMail: "alice@example.com", authorTime: 1_700_000_000, summary: "init", uncommitted: false, boundary: false, previousPath: null, previousOid: null, previousFile: null };
   const pending = { oid: "0".repeat(40), author: "尚未提交", authorTime: 0, summary: "工作区里还没有提交的修改", uncommitted: true, boundary: false, previousPath: null };
+  const lines = ["<script>", "  const value = 1;", "</script>"];
 
-  it("开关后每行标出提交；同一提交的连续行只在第一行写作者；点击进入历史，未提交行不可点", async () => {
+  it("开关后由逐行追溯面板替换代码区：按提交分段，段标题写作者；关闭后回到文件内容", async () => {
     repositoryFileContent.mockResolvedValue(text());
-    fileBlame.mockResolvedValue({
-      generation: 4,
-      path: "src/App.ts",
-      lines: 3,
-      commits: [older, pending],
-      ranges: [
-        { start: 1, count: 2, commit: 0, origStart: 1 },
-        { start: 3, count: 1, commit: 1, origStart: 3 },
-      ],
+    blameView.mockResolvedValue({
+      blame: {
+        generation: 4,
+        path: "src/App.ts",
+        lines: 3,
+        commits: [older, pending],
+        ranges: [
+          { start: 1, count: 2, commit: 0, origStart: 1 },
+          { start: 3, count: 1, commit: 1, origStart: 3 },
+        ],
+      },
+      text: lines,
+      revision: null,
     });
-    const onOpenCommit = vi.fn();
-    const { container } = render(FileContent, { props: props({ onOpenCommit }) as never });
+    const { container } = render(FileContent, { props: props() as never });
     await waitFor(() => expect(container.querySelector('[data-file-line="1"]')).toBeTruthy());
-    expect(container.querySelector(".blame-cell")).toBeNull();
-    // 不再有单独的按钮：入口在代码区右键。
-    expect(screen.queryByRole("button", { name: "逐行追溯" })).toBeNull();
+    expect(container.querySelector(".blame-pane")).toBeNull();
 
     await codeMenu(container, 2, "逐行追溯");
-    await waitFor(() => expect(container.querySelectorAll(".blame-cell").length).toBe(3));
-    expect(fileBlame).toHaveBeenCalledWith(repoPath, "src/App.ts", 4, 1);
-    const cells = [...container.querySelectorAll<HTMLElement>(".blame-cell")];
-    expect(cells[0].textContent).toContain("Alice");
-    expect(cells[1].textContent).toBe("");
-    expect(cells[2].classList.contains("uncommitted")).toBe(true);
-
-    await fireEvent.click(cells[1]);
-    expect(onOpenCommit).toHaveBeenCalledWith(older.oid);
-    await fireEvent.click(cells[2]);
-    expect(onOpenCommit).toHaveBeenCalledTimes(1);
-
-    // 追溯打开后，右键某一行可以直接去它的提交。
-    await codeMenu(container, 1, /查看这一行的提交 1111111/);
-    expect(onOpenCommit).toHaveBeenLastCalledWith(older.oid);
-
-    await codeMenu(container, 1, "关闭逐行追溯");
-    expect(container.querySelector(".blame-cell")).toBeNull();
+    await waitFor(() => expect(container.querySelectorAll(".blame-group").length).toBe(2));
+    expect(blameView).toHaveBeenCalledWith(repoPath, "src/App.ts", null, 4, 1, expect.objectContaining({ ignoreWhitespace: false }));
+    const groups = [...container.querySelectorAll<HTMLElement>(".blame-group")];
+    expect(groups[0].textContent).toContain("Alice");
+    expect(groups[0].textContent).toContain("init");
+    expect(groups[1].classList.contains("uncommitted")).toBe(true);
+    // 右键的那一行成为当前行，状态栏说明它来自哪个提交。
+    await waitFor(() => expect(container.querySelector(".blame-line.cursor")?.getAttribute("data-line")).toBe("2"));
+    expect(container.querySelector(".blame-foot")?.textContent).toContain("init");
+    // 工具条按钮按下表示追溯打开；再点一次回到文件内容。
+    const toggle = screen.getByRole("button", { name: /追溯/, pressed: true });
+    await fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector(".blame-pane")).toBeNull());
+    expect(container.querySelector('[data-file-line="1"]')).toBeTruthy();
   });
 
   it("未提交过的文件就地说明原因，可以关掉追溯", async () => {
     repositoryFileContent.mockResolvedValue(text());
-    fileBlame.mockRejectedValue({ code: "blame_untracked", message: "这个文件还没有提交过，没有可以追溯的历史。" });
+    blameView.mockRejectedValue({ code: "blame_untracked", message: "这个文件还没有提交过，没有可以追溯的历史。" });
     const { container } = render(FileContent, { props: props() as never });
     await waitFor(() => expect(container.querySelector('[data-file-line="1"]')).toBeTruthy());
     await codeMenu(container, 1, "逐行追溯");
     expect(await screen.findByText("这个文件还没有提交过，没有可以追溯的历史。")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "关闭追溯" }));
+    // 这类失败重读也没用：不给「重新读取」，只给关闭。
+    expect(screen.queryByRole("button", { name: /重新读取/ })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(screen.queryByText("这个文件还没有提交过，没有可以追溯的历史。")).toBeNull();
   });
 
-  it("外部请求（右键「逐行追溯」）对同一路径直接打开追溯", async () => {
+  it("外部请求（右键「逐行追溯」）对同一路径直接打开追溯；toggle 请求再发一次就关闭", async () => {
     repositoryFileContent.mockResolvedValue(text());
-    fileBlame.mockResolvedValue({ generation: 4, path: "src/App.ts", lines: 3, commits: [older], ranges: [{ start: 1, count: 3, commit: 0, origStart: 1 }] });
-    const { container } = render(FileContent, { props: props({ blameRequest: { path: "src/App.ts", serial: 1 } }) as never });
-    await waitFor(() => expect(container.querySelectorAll(".blame-cell").length).toBe(3));
+    blameView.mockResolvedValue({ blame: { generation: 4, path: "src/App.ts", lines: 3, commits: [older], ranges: [{ start: 1, count: 3, commit: 0, origStart: 1 }] }, text: lines, revision: null });
+    const { container, rerender } = render(FileContent, { props: props({ blameRequest: { path: "src/App.ts", serial: 1 } }) as never });
+    await waitFor(() => expect(container.querySelectorAll(".blame-line").length).toBe(3));
+    await rerender({ blameRequest: { path: "src/App.ts", serial: 2, toggle: true } } as never);
+    await waitFor(() => expect(container.querySelector(".blame-pane")).toBeNull());
   });
 });
 

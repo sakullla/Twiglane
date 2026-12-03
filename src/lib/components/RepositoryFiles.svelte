@@ -132,12 +132,18 @@
   }
 
   /** 逐行追溯：定位并打开文件，再让内容区打开 blame。 */
-  let blameRequest = $state<{ path: string; serial: number } | null>(null);
+  let blameRequest = $state<{ path: string; serial: number; toggle?: boolean } | null>(null);
   export async function openBlame(path: string): Promise<boolean> {
     searchMode = "none";
     const placed = await store.locate(path, null);
     if (placed) blameRequest = { path, serial: (blameRequest?.serial ?? 0) + 1 };
     return placed;
+  }
+  /** Alt+B / 命令面板：开关当前打开文件的逐行追溯。没有打开文本文件时返回 false。 */
+  export function toggleBlame(): boolean {
+    if (!openPath) return false;
+    blameRequest = { path: openPath, serial: (blameRequest?.serial ?? 0) + 1, toggle: true };
+    return true;
   }
 
   /** 聚焦某一种搜索的输入框；面板没展开时先展开它。 */

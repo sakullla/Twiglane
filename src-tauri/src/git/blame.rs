@@ -14,7 +14,7 @@ use crate::git::ops::{
     validate_input_path, Backend,
 };
 use crate::git::schedule::JobKind;
-use crate::model::{BlameCommit, BlameRange, BlameView, FileBlame};
+use crate::model::{BlameCommit, BlameOptions, BlameRange, BlameView, FileBlame};
 
 /// 未提交内容在 porcelain 输出里的提交号（SHA-1 与 SHA-256 仓库分别是 40/64 个 0）。
 fn is_zero_oid(oid: &str) -> bool {
@@ -27,7 +27,20 @@ fn is_oid(text: &str) -> bool {
 
 /// 指定版本时只追溯这个提交里的内容（`git blame <oid> -- path`）；版本必须是完整的提交号，
 /// 不接受分支名或表达式，避免把用户输入当成 Git 选项或修订语法。
+#[cfg(test)]
 pub fn blame_command_at(git: &Path, root: &Path, relative: &Path, revision: Option<&str>) -> (PathBuf, Vec<OsString>) {
+    blame_command_with(git, root, relative, revision, BlameOptions::default(), None)
+}
+
+/// 同上，带只读选项：`-w`、`-M -C` 与仓库声明的忽略提交清单（只在文件存在时传入）。
+pub fn blame_command_with(
+    git: &Path,
+    root: &Path,
+    relative: &Path,
+    revision: Option<&str>,
+    options: BlameOptions,
+    ignore_revs_file: Option<&Path>,
+) -> (PathBuf, Vec<OsString>) {
     let mut args = vec![
         OsString::from("-c"),
         OsString::from("core.quotePath=false"),
@@ -37,6 +50,17 @@ pub fn blame_command_at(git: &Path, root: &Path, relative: &Path, revision: Opti
         OsString::from("blame"),
         OsString::from("--porcelain"),
     ];
+    if options.ignore_whitespace {
+        args.push(OsString::from("-w"));
+    }
+    if options.detect_moves {
+        args.push(OsString::from("-M"));
+        args.push(OsString::from("-C"));
+    }
+    if let Some(file) = ignore_revs_file {
+        args.push(OsString::from("--ignore-revs-file"));
+        args.push(file.as_os_str().to_os_string());
+    }
     if let Some(revision) = revision {
         args.push(OsString::from(revision));
     }
@@ -63,9 +87,12 @@ pub async fn file_blame(
     generation: u64,
     request_id: u64,
 ) -> Result<FileBlame, AppError> {
-    let (blame, _) = run_blame(backend, path, relative, None, generation, request_id).await?;
+    let (blame, _, _) = run_blame(backend, path, relative, None, BlameOptions::default(), generation, request_id).await?;
     Ok(blame)
 }
+
+/// 仓库声明的忽略提交清单（GitHub 同名约定）。
+const IGNORE_REVS_FILE: &str = ".git-blame-ignore-revs";
 
 /// 逐行追溯窗口：同一次 blame 同时给出每一行的内容，窗口不必另读文件，
 /// 行号与归属天然对齐。`revision` 为 None 时追溯工作区当前内容。
@@ -74,6 +101,7 @@ pub async fn blame_view(
     path: &str,
     relative: &str,
     revision: Option<&str>,
+    options: BlameOptions,
     generation: u64,
     request_id: u64,
 ) -> Result<BlameView, AppError> {
@@ -82,8 +110,9 @@ pub async fn blame_view(
         Some(_) => return Err(AppError::new("invalid_revision", "追溯的版本必须是完整的提交号。")),
         None => None,
     };
-    let (blame, text) = run_blame(backend, path, relative, revision.as_deref(), generation, request_id).await?;
-    Ok(BlameView { blame, text, revision })
+    let (blame, text, (available, applied)) =
+        run_blame(backend, path, relative, revision.as_deref(), options, generation, request_id).await?;
+    Ok(BlameView { blame, text, revision, ignore_revs_available: available, options: applied })
 }
 
 async fn run_blame(
@@ -91,13 +120,24 @@ async fn run_blame(
     path: &str,
     relative: &str,
     revision: Option<&str>,
+    options: BlameOptions,
     generation: u64,
     request_id: u64,
-) -> Result<(FileBlame, Vec<String>), AppError> {
+) -> Result<(FileBlame, Vec<String>, (bool, BlameOptions)), AppError> {
     let root = repo_root(path)?;
     let relative_path = safe_relative(relative)?;
     let git = require_git(backend).await?;
-    let (program, args) = blame_command_at(&git.path, &root, &relative_path, revision);
+    let ignore_file = root.join(IGNORE_REVS_FILE);
+    let available = ignore_file.is_file();
+    let applied = BlameOptions { ignore_revs: options.ignore_revs && available, ..options };
+    let (program, args) = blame_command_with(
+        &git.path,
+        &root,
+        &relative_path,
+        revision,
+        applied,
+        applied.ignore_revs.then_some(ignore_file.as_path()),
+    );
     let scheduled = run_git(
         backend,
         &repo_key(&root),
@@ -164,6 +204,7 @@ async fn run_blame(
             ranges,
         },
         text,
+        (available, applied),
     ))
 }
 
@@ -234,6 +275,9 @@ pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCo
                     uncommitted,
                     boundary: false,
                     previous_path: None,
+                    author_mail: String::new(),
+                    previous_oid: None,
+                    previous_file: None,
                 });
                 commits.len() - 1
             });
@@ -248,6 +292,15 @@ pub fn parse_blame_porcelain_with_text(bytes: &[u8], path: &str) -> (Vec<BlameCo
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         match key {
             "author" => commit.author = value.to_string(),
+            "author-mail" => commit.author_mail = value.trim_start_matches('<').trim_end_matches('>').to_string(),
+            "previous" => {
+                if let Some((oid, file)) = value.split_once(' ') {
+                    if is_oid(oid) {
+                        commit.previous_oid = Some(oid.to_string());
+                        commit.previous_file = Some(file.to_string());
+                    }
+                }
+            }
             "author-time" => commit.author_time = value.parse().unwrap_or(0),
             "summary" => commit.summary = value.to_string(),
             "boundary" => commit.boundary = true,
@@ -298,6 +351,9 @@ mod tests {
         assert_eq!(commits.len(), 3);
         assert_eq!((commits[0].author.as_str(), commits[0].author_time, commits[0].summary.as_str()), ("Alice", 100, "first"));
         assert_eq!(commits[1].previous_path.as_deref(), Some("old.txt"));
+        assert_eq!(commits[1].previous_oid.as_deref(), Some(a.as_str()));
+        assert_eq!(commits[1].previous_file.as_deref(), Some("old.txt"));
+        assert_eq!(commits[0].previous_oid, None);
         assert!(commits[2].uncommitted);
         assert_eq!(commits[2].author, "尚未提交");
         let spans: Vec<_> = ranges.iter().map(|range| (range.start, range.count, range.commit)).collect();
@@ -311,6 +367,29 @@ mod tests {
         let (_, _, lines, contents) = parse_blame_porcelain_with_text(text.as_bytes(), "f.txt");
         assert_eq!(lines, 2);
         assert_eq!(contents, vec!["one".to_string(), "\ttabbed".to_string()]);
+    }
+
+    #[test]
+    fn blame_options_become_read_only_flags_before_the_path_separator() {
+        let options = BlameOptions { ignore_whitespace: true, detect_moves: true, ignore_revs: true };
+        let (_, args) = blame_command_with(
+            Path::new("git"),
+            Path::new("/repo"),
+            Path::new("a.txt"),
+            None,
+            options,
+            Some(Path::new("/repo/.git-blame-ignore-revs")),
+        );
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let dash = args.iter().position(|arg| arg == "--").unwrap();
+        for flag in ["-w", "-M", "-C", "--ignore-revs-file"] {
+            let at = args.iter().rposition(|arg| arg == flag).unwrap();
+            assert!(at < dash, "{flag} 必须在 -- 之前");
+        }
+        let file = args.iter().position(|arg| arg == "--ignore-revs-file").unwrap();
+        assert_eq!(args[file + 1], "/repo/.git-blame-ignore-revs");
+        let (_, plain) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), None);
+        assert!(!plain.iter().any(|arg| arg == "-w" || arg == "--ignore-revs-file"));
     }
 
     #[test]
@@ -351,17 +430,32 @@ mod tests {
         assert_eq!(owner(3).author, "Alice");
         assert!(owner(3).author_time > owner(2).author_time);
 
-        let view = blame_view(&backend, &key, "a.txt", None, blame.generation, 4).await.unwrap();
+        let view = blame_view(&backend, &key, "a.txt", None, BlameOptions::default(), blame.generation, 4).await.unwrap();
+        assert!(!view.ignore_revs_available);
         assert_eq!(view.text, vec!["ONE".to_string(), "two".to_string(), "three".to_string()]);
         let head = String::from_utf8(
             Command::new(crate::test_support::system_git()).current_dir(&repo).args(["rev-parse", "HEAD~1"]).output().unwrap().stdout,
         )
         .unwrap();
-        let old = blame_view(&backend, &key, "a.txt", Some(head.trim()), view.blame.generation, 5).await.unwrap();
+        let old = blame_view(&backend, &key, "a.txt", Some(head.trim()), BlameOptions::default(), view.blame.generation, 5).await.unwrap();
         assert_eq!(old.text, vec!["one".to_string(), "two".to_string()]);
         assert_eq!(old.revision.as_deref(), Some(head.trim()));
-        let bad = blame_view(&backend, &key, "a.txt", Some("HEAD"), view.blame.generation, 6).await.unwrap_err();
+        let bad = blame_view(&backend, &key, "a.txt", Some("HEAD"), BlameOptions::default(), view.blame.generation, 6).await.unwrap_err();
         assert_eq!(bad.code, "invalid_revision");
+
+        // 仓库声明了忽略清单才会用上：选项照实回报实际生效的那部分。
+        let wanted = BlameOptions { ignore_whitespace: true, detect_moves: true, ignore_revs: true };
+        let without = blame_view(&backend, &key, "a.txt", None, wanted, view.blame.generation, 7).await.unwrap();
+        assert!(!without.ignore_revs_available);
+        assert_eq!(without.options, BlameOptions { ignore_revs: false, ..wanted });
+        fs::write(repo.join(IGNORE_REVS_FILE), format!("# 格式化\n{}\n", head.trim())).unwrap();
+        let with = blame_view(&backend, &key, "a.txt", None, wanted, without.blame.generation, 8).await.unwrap();
+        assert!(with.ignore_revs_available);
+        assert!(with.options.ignore_revs);
+        assert_eq!(with.text.len(), 3);
+        let second = with.blame.commits.iter().find(|commit| commit.summary == "second").unwrap();
+        assert!(second.previous_oid.is_some(), "second 的父提交里有这个文件，可以继续往前追溯");
+        assert_eq!(second.author_mail, "alice@example.com");
 
         let untracked = file_blame(&backend, &key, "new.txt", blame.generation, 2).await.unwrap_err();
         assert_eq!(untracked.code, "blame_untracked");

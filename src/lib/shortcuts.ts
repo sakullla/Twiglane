@@ -58,6 +58,8 @@ const ALT_COMMANDS: Record<string, string> = {
   ArrowDown: "diff.hunk.next",
   /** Alt+M：审查视图里标记/撤销当前文件已看，和工作台按钮、命令面板是同一条命令。 */
   m: "review.toggle",
+  /** Alt+B：开关当前文件的逐行追溯（Blame），与差异工具菜单、右键菜单是同一个面板。 */
+  b: "file.blame",
 };
 
 /**

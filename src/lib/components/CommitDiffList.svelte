@@ -79,6 +79,8 @@
     ),
   );
   let span = $derived(blockWindow(tops, scrollTop, viewport || 600, 500));
+  /* 总高度钉在 min-height 上：换渲染窗口的中间态里 WebKit 会先排版一次，内容变矮会把滚动位置钳回去。 */
+  let listHeight = $derived(detail.files.length > 0 ? tops[detail.files.length] - GAP : 0);
   let shown = $derived(detail.files.slice(span.start, span.end));
   let maxScroll = $derived(shown.reduce((widest, file) => (expandedSet.has(file.path) ? Math.max(widest, tracks[file.path] ?? 0) : widest), 0));
   function setTrack(path: string, reach: number) {
@@ -363,7 +365,7 @@
     {:else if expandedPaths.length === 0}
       <div class="empty compact multi-collapsed-empty"><span class="empty-icon"><Icon name="layers" size={22} /></span><strong>所有文件已收起</strong><p>点击“展开全部”连续查看整次提交，或从下方选择单个文件。</p></div>
     {/if}
-    <div class="history-multi-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px`}>
+    <div class="history-multi-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px;min-height:${listHeight}px`}>
       {#each shown as file (file.path)}
         {@const expanded = expandedSet.has(file.path)}
         {@const mark = statusMark(commitFileLabel(file.status))}

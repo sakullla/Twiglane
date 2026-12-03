@@ -293,6 +293,19 @@ function diffFor(path: string, staged: boolean): DiffResponse {
   };
 }
 
+/** ?task=long 的新增文件：行数取文件名里的规模（workflow.yaml 288 行，其余几十行）。 */
+function addedDiff(path: string): DiffResponse {
+  const count = path.endsWith("workflow.yaml") ? 288 : path.includes("T1-") || path.includes("T3-") || path.includes("T5-") ? 1 : 40 + (path.length % 30);
+  const lines: DiffLine[] = [{ kind: "hunk", text: `@@ -0,0 +1,${count} @@`, oldNo: null, newNo: null, hunkIndex: 0 }];
+  for (let i = 1; i <= count; i += 1) lines.push({ kind: "add", text: `+  key_${i}: "value ${i} of ${path.split("/").pop()}"`, oldNo: null, newNo: i, hunkIndex: 0 });
+  return {
+    generation, path, staged: false, binary: false, text: null,
+    summary: `新增 ${count} 行。`, additions: count, deletions: 0, complete: true, truncated: false,
+    snapshot: `added-${path}`, hunks: [{ index: 0, header: lines[0].text, complete: true, stageable: true, startLine: 0, lineCount: lines.length }],
+    lines, offset: 0, totalLines: lines.length,
+  };
+}
+
 /** 真实后端的差异带 Git 文件头（diff --git / index / --- / +++），预览也带上，界面负责隐藏。 */
 function withHeaders(diff: DiffResponse): DiffResponse {
   if (diff.binary) return diff;
@@ -1145,21 +1158,29 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       head: "main",
     });
   },
-  blameView: (_repo: string, path: string, revision: string | null, generation: number) => {
+  blameView: (_repo: string, path: string, revision: string | null, generation: number, _request?: number, options?: { ignoreWhitespace: boolean; detectMoves: boolean; ignoreRevs: boolean }) => {
     // 预览：有固定样例的文件按样例给内容；其余文件按差异样例的新侧拼出一份 120 行左右的正文。
     const sample = sampleFor(path);
     const text = (sample ? (revision ? sample.before : sample.after) : Array.from({ length: 120 }, (_, index) => `   const value${index} = compute("${path}", ${index}); // 预览行 ${index + 1}`).join("\n")).split("\n");
     const base = mockFileBlame("src/App.svelte", generation)!;
     const ranges: { start: number; count: number; commit: number; origStart: number }[] = [];
+    // 第一段故意很长（一次初始化写下的大段内容）：段标题必须吸顶，滚到段中间也看得见是谁写的。
     let line = 1;
     let step = 0;
     while (line <= text.length) {
-      const count = Math.min(text.length - line + 1, 2 + (step % 5));
+      const count = Math.min(text.length - line + 1, step === 0 ? Math.min(36, text.length) : 2 + (step % 5));
       ranges.push({ start: line, count, commit: revision ? step % 3 : [0, 1, 2, 3][step % 4], origStart: line });
       line += count;
       step += 1;
     }
-    return ok({ blame: { ...base, path, lines: text.length, ranges }, text, revision }, 160);
+    const wanted = options ?? { ignoreWhitespace: false, detectMoves: false, ignoreRevs: true };
+    return ok({
+      blame: { ...base, path, lines: text.length, ranges },
+      text,
+      revision,
+      ignoreRevsAvailable: true,
+      options: wanted,
+    }, 160);
   },
   fileBlame: (_repo: string, path: string, generation: number) => {
     const blame = mockFileBlame(path, generation);
@@ -1386,7 +1407,15 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       });
     }
     const empty = mode === "empty";
-    const files = [
+    // ?task=long：一个 288 行的新增长文件夹在一串短文件中间，复现「长块后面滚不下去 / 点不过去」。
+    const longFiles = mode === "long"
+      ? [
+          ...Array.from({ length: 7 }, (_, i) => ({ path: `docs/flow/0${i}-step.md`, originalPath: null, status: "added", additions: 40 + i * 13, deletions: 0 })),
+          { path: "docs/flow/workflow.yaml", originalPath: null, status: "added", additions: 288, deletions: 0 },
+          ...Array.from({ length: 6 }, (_, i) => ({ path: `docs/flow/task-runs/T${i}-run.md`, originalPath: null, status: "added", additions: i % 2 ? 1 : 42, deletions: 0 })),
+        ]
+      : null;
+    const files = longFiles ?? [
       { path: "src/App.svelte", originalPath: null, status: "modified", additions: 18, deletions: 6 },
       { path: "src/lib/components/FileList.svelte", originalPath: null, status: "modified", additions: 42, deletions: 11 },
       { path: "src/lib/components/TaskReview.svelte", originalPath: null, status: "added", additions: 96, deletions: 0 },
@@ -1420,8 +1449,9 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     }, 260);
   },
   loadTaskDiff: (_repo: string, _baseline: string, _head: string, path: string, _generation: number, _request: number, _original: string | null, offset = 0) => {
-    const diff = withHeaders(diffFor(path, false));
-    return ok(offset > 0 ? { ...diff, offset, lines: [], hunks: [] } : diff, 120);
+    const diff = withHeaders(path.startsWith("docs/flow/") ? addedDiff(path) : diffFor(path, false));
+    // ?task=long 模拟远端读取的慢响应：块先以读取占位出现，再撑开到真实高度。
+    return ok(offset > 0 ? { ...diff, offset, lines: [], hunks: [] } : diff, previewParams.get("task") === "long" ? 900 : 120);
   },
   taskReviewToken: (_repo: string, baselineOid: string, _head: string, relative: string, generation: number) => ok({
     generation,

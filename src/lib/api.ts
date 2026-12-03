@@ -72,6 +72,7 @@ import type {
   FileHistoryPage,
   FileBlame,
   BlameView,
+  BlameOptions,
   GitInfo,
   GitLabInstanceEntry,
   CherryPickOutcome,
@@ -1690,8 +1691,8 @@ const apiBase = {
   fileBlame: (path: string, relative: string, generation: number, requestId: number) =>
     invoke<FileBlame>("file_blame", { path, relative, generation, requestId }),
   /** 逐行追溯窗口：同一次 blame 带回每行内容；revision 为完整提交号时追溯那个版本。 */
-  blameView: (path: string, relative: string, revision: string | null, generation: number, requestId: number) =>
-    invoke<BlameView>("blame_view", { path, relative, revision, generation, requestId }),
+  blameView: (path: string, relative: string, revision: string | null, generation: number, requestId: number, options?: BlameOptions) =>
+    invoke<BlameView>("blame_view", { path, relative, revision, generation, requestId, ...(options ? { options } : {}) }),
   cherryPickCommits: async (path: string, oids: string[], generation: number, requestId: number) => {
     const reviewId = captureClioraReview(path);
     const result = await invoke<CherryPickOutcome>("cherry_pick_commits", { path, oids, generation, requestId, ...(reviewId ? { reviewId } : {}) });
@@ -3111,8 +3112,8 @@ const remoteOverrides: Record<string, unknown> = {
     throw remoteError("remote_unsupported", "SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。");
   },
 
-  async blameView(path: string, relative: string, revision: string | null, generation: number, requestId: number): Promise<BlameView> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.blameView(path, relative, revision, generation, requestId);
+  async blameView(path: string, relative: string, revision: string | null, generation: number, requestId: number, options?: BlameOptions): Promise<BlameView> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.blameView(path, relative, revision, generation, requestId, options);
     throw remoteError("remote_unsupported", "SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。");
   },
 

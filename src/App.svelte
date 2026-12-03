@@ -144,7 +144,7 @@
   import MergeBanner from "./lib/components/MergeBanner.svelte";
   import MergeModal from "./lib/components/MergeModal.svelte";
   import MultiFileDiff from "./lib/components/MultiFileDiff.svelte";
-  import BlameDialog from "./lib/components/BlameDialog.svelte";
+  import BlamePane from "./lib/components/BlamePane.svelte";
   import PaneResizer from "./lib/components/PaneResizer.svelte";
   import PublishModal from "./lib/components/PublishModal.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
@@ -447,6 +447,7 @@
     focusSearch: (mode: "path" | "content", seed?: string) => Promise<void>;
     afterEntry: (action: FileEntryAction, path: string, target: string) => Promise<boolean>;
     openBlame: (path: string) => Promise<boolean>;
+    toggleBlame: () => boolean;
   } | null>(null);
   /** 批量写入里单个文件遇到 stale 的重试上限，与后端 settle_read 一致。 */
   const BATCH_STALE_RETRIES = 6;
@@ -609,7 +610,7 @@
    */
   let documentRequest = $state<{ sources: PreviewSources; side: "old" | "new"; trigger: HTMLElement | null } | null>(null);
   /** 逐行追溯窗口：与阅读窗口同一个单槽。revision 为 null 时追溯工作区当前内容。 */
-  let blameRequest = $state<{ path: string; revision: string | null; line: number | null; label: string | null; trigger: HTMLElement | null } | null>(null);
+  let blameRequest = $state<{ path: string; revision: string | null; line: number | null; label: string | null; trigger: HTMLElement | null; view: string } | null>(null);
   /**
    * 任务级 modal 层是否占着单槽：任务弹窗与只读阅读窗口二选一。
    *
@@ -617,7 +618,7 @@
    * 键盘、命令分发与写入入口都用这一份判定，不逐个列举 documentRequest（漏一处就会让
    * Ctrl+Enter 真的提交、Alt+箭头改掉底下的差异选择）。
    */
-  let taskLayerOpen = $derived(taskModal !== null || documentRequest !== null || blameRequest !== null || remotePickerOpen || shortcutsOpen);
+  let taskLayerOpen = $derived(taskModal !== null || documentRequest !== null || remotePickerOpen || shortcutsOpen);
   /** 阅读位置按「仓库 + 版本 + 路径」保存在这里，关闭再打开仍能接着读。 */
   const documentSession = createDocumentSession({ repository: () => opened?.summary.path ?? null });
   /** 从哪个任务 modal 跳过来的：例如从「分支与标签」打开合并，关闭合并时回到那里。 */
@@ -1203,6 +1204,22 @@
   );
 
   /* 命令注册表的唯一状态输入：标题栏、左栏、溢出菜单与命令面板都读这一份。 */
+  /** Alt+B 与命令面板：当前视图里正在看的文件。审查与改动看选中文件，文件视图交给内容区自己开关。 */
+  let blameCommandState = $derived.by<{ open: boolean; reason: string | null } | null>(() => {
+    if (!opened) return null;
+    if (blameRequest) return { open: true, reason: null };
+    if (remoteKey !== null) return { open: false, reason: "SSH 远端仓库暂不支持逐行追溯" };
+    if (workspaceView === "files") return { open: false, reason: null };
+    if (workspaceView === "review") return { open: false, reason: taskSelectedPath ? null : "先在审查目录里选中一个文件" };
+    if (workspaceView === "changes") {
+      if (!selected) return { open: false, reason: "先在改动列表里选中一个文件" };
+      const file = filesByPath.get(selected.path);
+      const gone = selected.side === "staged" ? file?.staged === "deleted" : file?.unstaged === "deleted";
+      return { open: false, reason: gone ? "文件已删除，右键删除的行可以追溯旧版本" : null };
+    }
+    return { open: false, reason: "在差异里右键一行，或从差异的「更多」菜单打开" };
+  });
+
   let commandState = $derived<CommandState>({
     hasRepo: opened !== null,
     workspaceView: inTask ? "task" : workspaceView,
@@ -1215,7 +1232,7 @@
     sidebarHidden,
     // 任务级 modal 层占着单槽时写动作同样不可用：命令可用性与执行 guard 读同一份判定，
     // 否则面板/菜单里的「可用」会在阅读窗口下面成为一句不成立的话（R11）。
-    writeLocked: writeLocked || documentRequest !== null || blameRequest !== null,
+    writeLocked: writeLocked || documentRequest !== null,
     // 只把写动作算作「正在写入」：pending 也承载差异续读（"diff"），
     // 把它算成写入会让读取期间的不可用原因失真（R11）。
     writing: pending !== null && pending !== "diff",
@@ -1246,6 +1263,7 @@
     multiFile: multiActive,
     // 文件树定位以改动视图的选中文件为目标：没有选中就没有可定位的文件。
     currentFilePath: selected?.path ?? null,
+    blame: blameCommandState,
     filesViewEnabled,
     fileHistory: filesNav?.history
       ? { backReason: filesNav.history.backReason, forwardReason: filesNav.history.forwardReason }
@@ -1500,6 +1518,9 @@
       }
       case "file.reveal":
         if (selected) void revealInFiles(selected.path);
+        return;
+      case "file.blame":
+        toggleBlameCommand();
         return;
       case "file.back":
         filesNav?.history?.onBack();
@@ -1786,8 +1807,9 @@
   }
 
   /**
-   * 逐行追溯窗口：从差异、审查与历史的右键打开，不切走当前视图。
-   * revision 为 null 追溯工作区当前内容；给提交号时追溯那个版本（历史、删除行看父提交或 HEAD）。
+   * 逐行追溯面板：从差异、审查、历史与改动列表打开，直接盖在当前视图的内容区上（左侧列表保留），
+   * 不开弹窗，也不切走当前视图。revision 为 null 追溯工作区当前内容；给提交号时追溯那个版本
+   * （历史、删除行看父提交或 HEAD）。Esc 或右上角关闭，焦点回到打开它的地方。
    */
   function openBlameView(path: string, revision: string | null, line: number | null, label: string | null = null) {
     if (!opened) return;
@@ -1801,7 +1823,75 @@
     paletteOpen = false;
     documentRequest = null;
     const trigger = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-    blameRequest = { path, revision, line, label, trigger };
+    blameRequest = { path, revision, line, label, trigger: blameRequest?.trigger ?? trigger, view: workspaceView };
+    measureBlameLeft();
+  }
+
+  function toggleBlameCommand() {
+    if (blameRequest) {
+      closeBlame();
+      return;
+    }
+    if (blameCommandState?.reason) {
+      notice(blameCommandState.reason, "warn");
+      return;
+    }
+    if (workspaceView === "files") {
+      if (!filesView?.toggleBlame()) notice("先在文件树里打开一个文本文件", "warn");
+      return;
+    }
+    if (workspaceView === "review" && taskSelectedPath) openBlameView(taskSelectedPath, null, null);
+    else if (workspaceView === "changes" && selected) openBlameView(selected.path, null, null);
+  }
+
+  function closeBlame(refocus = true) {
+    const back = blameRequest?.trigger ?? null;
+    blameRequest = null;
+    if (refocus && back?.isConnected) back.focus({ preventScroll: true });
+  }
+
+  /* 追溯面板盖住的是「当前视图里列表右边的那一块」：左缘对齐当前视图第一根分栏线。
+     侧栏收起、窄窗口没有分栏线时盖满整个视图。 */
+  let blameViews = $state<HTMLDivElement | null>(null);
+  let blameLeft = $state(0);
+  function measureBlameLeft() {
+    const host = blameViews;
+    if (!host) return;
+    const view = host.querySelector<HTMLElement>('.workbench-view[data-active="true"]');
+    const bar = view
+      ? [...view.querySelectorAll<HTMLElement>(".resizer")].find((node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.height > 0 && getComputedStyle(node).visibility !== "hidden";
+        })
+      : undefined;
+    const base = host.getBoundingClientRect().left;
+    const edge = bar ? Math.round(bar.getBoundingClientRect().right - base) : 0;
+    // 列表太宽、留给追溯的地方太窄时盖满：读代码比看列表重要。
+    blameLeft = edge > 0 && host.clientWidth - edge >= 560 ? edge : 0;
+  }
+  $effect(() => {
+    const host = blameViews;
+    if (!host || !blameRequest) return;
+    untrack(measureBlameLeft);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measureBlameLeft());
+    observer?.observe(host);
+    for (const bar of host.querySelectorAll(".resizer")) observer?.observe(bar.parentElement ?? bar);
+    return () => observer?.disconnect();
+  });
+  // 换了视图就收起：追溯属于打开它的那个视图里的那个文件。
+  $effect(() => {
+    const view = workspaceView;
+    untrack(() => {
+      if (blameRequest && blameRequest.view !== view) closeBlame(false);
+    });
+  });
+  /** 在左侧列表里点了另一项（文件、提交、目录）：用户要看别的东西了，追溯面板让开。 */
+  function onViewsClick(event: MouseEvent) {
+    if (!blameRequest) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || target.closest(".blame-layer, .blame-card, .context-menu")) return;
+    if (!target.closest('.workbench-view[data-active="true"]')) return;
+    if (target.closest('button, a, [role="option"], [role="treeitem"], [role="row"], [role="tab"], .list-row, input[type="checkbox"]')) closeBlame(false);
   }
 
   // 换仓库时追溯窗口属于上一个仓库：直接收起。
@@ -2514,27 +2604,6 @@
     // 等文件视图真的成为可见视图再定位：隐藏的视图不发起读取。
     await tick();
     await filesView?.reveal(path, line);
-  }
-
-  /** 逐行追溯：切到文件视图打开这个文件，并在代码左侧标出每一行最后由哪个提交写入。 */
-  async function blameInFiles(path: string, view: "changes" | "task" = "changes", side: DiffSide = "unstaged") {
-    if (!filesViewEnabled) {
-      notice("文件视图已在设置里关闭，打开后才能逐行追溯。", "warn");
-      return;
-    }
-    if (remoteKey !== null) {
-      notice("SSH 远端仓库暂不支持逐行追溯。", "warn");
-      return;
-    }
-    editOrigin = { path, view, side };
-    closeTask();
-    showFiles();
-    await tick();
-    const placed = await filesView?.openBlame(path);
-    if (placed === false) {
-      if (editOrigin?.path === path) editOrigin = null;
-      notice(`没能在文件树里定位 ${path}，文件可能已被删除或移动。`, "warn");
-    }
   }
 
   /** 文件到改动：切回改动视图并定位到这个文件的对应一侧。 */
@@ -4812,7 +4881,7 @@
     entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => openFileHistory(row.path) });
     if (filesViewEnabled && remoteKey === null) {
       const gone = row.unstaged === "deleted" || (row.unstaged === "none" && row.staged === "deleted");
-      entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", disabledReason: gone ? "文件已删除，工作区里没有它" : undefined, run: () => void blameInFiles(row.path) });
+      entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", disabledReason: gone ? "文件已删除，工作区里没有它" : undefined, run: () => openBlameView(row.path, null, null) });
     }
     if (filesViewEnabled) {
       entries.push({
@@ -5301,6 +5370,9 @@
       id === "view.find" ||
       (id === "dialog.shortcuts" && !event.metaKey && !event.ctrlKey);
     if (yieldsToLayer && (layerAtKey || editing)) return;
+    // 焦点在逐行追溯面板里：换文件、跳改动块属于被盖住的视图，不能在看不见的地方生效；
+    // 面板自己用 Alt ↑/↓ 换段，Alt B 仍可关闭面板。
+    if (yieldsToLayer && id !== "file.blame" && (event.target as HTMLElement | null)?.closest?.(".blame-pane")) return;
     if (editing) return;
     event.preventDefault();
     const command = commandById(id);
@@ -6174,7 +6246,9 @@
         />
       {/snippet}
       {#if opened}
-        <div class="workbench-views">
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="workbench-views" bind:this={blameViews} onclickcapture={onViewsClick}>
           <div
             class="workbench-view"
             data-view-scope="changes"
@@ -6312,7 +6386,7 @@
                   hunksStageableReason={diff?.hunksStageableReason ?? null}
                   onLoadMore={loadMoreDiff}
                   onFileHistory={openFileHistory}
-                  onBlame={remoteKey === null && filesViewEnabled && selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path, target) => blameWorktreeLine(path, target) : undefined}
+                  onBlame={remoteKey === null && selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path, target) => blameWorktreeLine(path, target) : undefined}
                   onReadDocument={openDocument}
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
@@ -6480,6 +6554,30 @@
               />
             </div>
           </div>
+          {/if}
+          {#if blameRequest}
+            <div class="blame-layer" style={`--blame-left:${blameLeft}px`}>
+              <BlamePane
+                repository={opened.summary.path}
+                path={blameRequest.path}
+                revision={blameRequest.revision}
+                line={blameRequest.line}
+                versionLabel={blameRequest.label}
+                generation={opened.generation}
+                {nextId}
+                onGeneration={adoptGeneration}
+                onClose={() => closeBlame()}
+                onCopy={(text, label) => void copyText(text, label)}
+                onFileHistory={(path) => {
+                  closeBlame(false);
+                  openFileHistory(path);
+                }}
+                onOpenCommit={(oid) => {
+                  closeBlame(false);
+                  openCommitSearch(oid);
+                }}
+              />
+            </div>
           {/if}
         </div>
       {:else}
@@ -6959,25 +7057,7 @@
   />
 {/if}
 
-{#if opened && blameRequest}
-  <BlameDialog
-    repository={opened.summary.path}
-    path={blameRequest.path}
-    revision={blameRequest.revision}
-    line={blameRequest.line}
-    versionLabel={blameRequest.label}
-    generation={opened.generation}
-    {nextId}
-    onGeneration={adoptGeneration}
-    returnFocus={blameRequest.trigger}
-    onClose={() => (blameRequest = null)}
-    onCopy={(text, label) => void copyText(text, label)}
-    onOpenCommit={(oid) => {
-      blameRequest = null;
-      openCommitSearch(oid);
-    }}
-  />
-{:else if opened && documentRequest}
+{#if opened && documentRequest}
   <DocumentDialog
     repository={opened.summary.path}
     old={documentRequest.sources.old}

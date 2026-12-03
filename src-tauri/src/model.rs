@@ -742,6 +742,28 @@ pub struct BlameCommit {
     pub boundary: bool,
     /// 这些行在该提交里所在的旧路径（改名前）。
     pub previous_path: Option<String>,
+    /// 作者邮箱（去掉尖括号）；同名不同人、头像配色按它区分。
+    #[serde(default)]
+    pub author_mail: String,
+    /// 「追溯这次改动之前」：这些行在父提交里的版本（porcelain 的 `previous` 行）。
+    /// 文件在这个提交里新建、或到了历史边界时为 None。
+    #[serde(default)]
+    pub previous_oid: Option<String>,
+    /// 父提交里这个文件的路径（改名时与当前路径不同）。
+    #[serde(default)]
+    pub previous_file: Option<String>,
+}
+
+/// 逐行追溯的选项：都对应 git blame 的只读参数。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlameOptions {
+    /// `-w`：忽略只改空白的提交。
+    pub ignore_whitespace: bool,
+    /// `-M -C`：跟踪文件内移动与同一提交里跨文件的复制。
+    pub detect_moves: bool,
+    /// `--ignore-revs-file .git-blame-ignore-revs`：跳过仓库声明的格式化等大批量提交。
+    pub ignore_revs: bool,
 }
 
 /// 连续归属同一提交的一段行：`start` 是当前文件里 1 起算的行号。
@@ -774,6 +796,12 @@ pub struct BlameView {
     pub blame: FileBlame,
     pub text: Vec<String>,
     pub revision: Option<String>,
+    /// 仓库根目录有 `.git-blame-ignore-revs`：界面据此决定是否提供「忽略批量提交」。
+    #[serde(default)]
+    pub ignore_revs_available: bool,
+    /// 这次结果实际用上的选项（不可用的选项不会出现在这里）。
+    #[serde(default)]
+    pub options: BlameOptions,
 }
 
 /// 包含某个提交的分支：回答「这个提交在哪些分支上生效」。

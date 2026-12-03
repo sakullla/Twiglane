@@ -196,6 +196,12 @@
   let heightList = $derived(keys.map((key) => heights[key] ?? (collapsed.has(key) ? HEAD_HEIGHT : ESTIMATED_HEIGHT)));
   let tops = $derived(blockTops(heightList, BLOCK_GAP));
   let span = $derived(blockWindow(tops, scrollTop, viewport, OVERSCAN));
+  /**
+   * 整列的总高度钉在列表的 min-height 上：换渲染窗口时 Svelte 先删旧块、再插新块、最后改上下留白，
+   * WebKit 会在这中间排版一次，内容瞬间变矮，滚动位置被浏览器钳回去——表现为滚轮「循环滚动、滚不下去」、
+   * 点目录跳不过去。总高度只随实测高度变化，换窗口时保持不变，中间态就不会把位置钳走。
+   */
+  let listHeight = $derived(rows.length > 0 ? tops[rows.length] - BLOCK_GAP : 0);
   let shown = $derived(rows.slice(span.start, span.end));
   /*
    * 横条按「全部还在列表里、没有收起」的块取最长：只看挂载中的块时，宽块滚出渲染窗口横条就消失，
@@ -464,12 +470,15 @@
    * 不一定先发 wheel / pointerdown，只能靠位置偏离判断。
    */
   let expectedTop = -1;
+  /** 最近一次程序设置滚动位置的时间：紧随其后的位置偏离多半是浏览器排版钳位，不是用户在滚。 */
+  let setAt = 0;
   function setTop(value: number) {
     const host = scroller;
     if (!host) return;
     host.scrollTop = Math.max(0, value);
     expectedTop = host.scrollTop;
     scrollTop = expectedTop;
+    setAt = performance.now();
   }
 
   /** 把定位目标对齐到视口顶部（恢复阅读位置时再往下偏移块内的那段距离）。 */
@@ -574,6 +583,13 @@
     const now = host.scrollTop;
     // 位置不是我们刚设的：用户在滚（拖滚动条、翻页、惯性），放开定位并开始跟随。
     if (expectedTop >= 0 && Math.abs(now - expectedTop) > 2) {
+      // 定位刚做完、位置正好停在可滚动的最底端：这是内容临时变矮、浏览器把位置钳了回来，
+      // 再对齐一次，而不是当成用户滚动把焦点改到别的文件。用户自己拖滚动条不会恰好停在钳位点上。
+      const clamped = Math.abs(now - (host.scrollHeight - host.clientHeight)) <= 2 && now < expectedTop;
+      if (pinned && clamped && performance.now() - setAt < 400) {
+        place();
+        return;
+      }
       expectedTop = -1;
       armSpy();
     }
@@ -964,7 +980,7 @@
     ontouchstart={armSpy}
     onkeydown={onStackKey}
   >
-    <div class="multi-stack-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px`}>
+    <div class="multi-stack-list" style={`padding-top:${span.before}px;padding-bottom:${span.after}px;min-height:${listHeight}px`}>
       {#each shown as row (selectionKey(row))}
         {@const key = selectionKey(row)}
         {@const expanded = !collapsed.has(key)}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
+  import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { FULL_FILE_CONTEXT } from "../diff";
   import { normalizeError } from "../errors";
   import { commitFileLabel, commitLineStat } from "../history";
@@ -32,9 +33,11 @@
     onFullFile?: (next: boolean) => void;
     /** 从块标题进入只读文档阅读；不传时不显示入口。 */
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
+    /** 复制差异/补丁文本：交给宿主走统一的剪贴板写入与提示反馈。 */
+    onCopyText?: (text: string, what: string) => void | Promise<void>;
   }
 
-  let { opened, active = true, detail, parent, focusPath = null, onFocusPath, disabled, nextId, onGeneration, onFailure, onFileHistory, onBlame, fullFile = false, onFullFile, onReadDocument }: Props = $props();
+  let { opened, active = true, detail, parent, focusPath = null, onFocusPath, disabled, nextId, onGeneration, onFailure, onFileHistory, onBlame, fullFile = false, onFullFile, onReadDocument, onCopyText }: Props = $props();
   /** 完整文件时追加上下文参数；只看改动时保持后端默认的 3 行。 */
   function contextArgs(): [] | [number] {
     return fullFile ? [FULL_FILE_CONTEXT] : [];
@@ -55,7 +58,6 @@
   let fileLoading = $state<Record<string, boolean>>({});
   let loadedKey = $state("");
   let measured = $state<Record<string, number>>({});
-  let diffLayout = $state<"unified" | "split">("unified");
   /**
    * 整列只有一个纵向滚动（外层）和一个横向滚动（底部横条）：块内不嵌套滚动容器，
    * 长文件不会在块里再出一条滚动条，触控板纵向手势也不会被某个块「锁住」。
@@ -337,9 +339,20 @@
     <div><strong>全部文件</strong><span title={`已展开 ${expandedPaths.length} / ${detail.files.length} 个，已加载 ${loadedCount} 个`}>{expandedPaths.length === detail.files.length ? `${detail.files.length} 个文件` : `已展开 ${expandedPaths.length} / ${detail.files.length}`}</span></div>
     <div class="row">
       <div class="segmented" role="group" aria-label="差异布局">
-        <button type="button" aria-pressed={diffLayout === "unified"} title="统一视图" onclick={() => (diffLayout = "unified")}><Icon name="rows" size={12} />统一</button>
-        <button type="button" aria-pressed={diffLayout === "split"} title="并排视图" onclick={() => (diffLayout = "split")}><Icon name="split" size={12} />并排</button>
+        <button type="button" aria-pressed={codePrefs.diffLayout === "unified"} title="统一视图" onclick={() => setDiffLayout("unified")}><Icon name="rows" size={12} />统一</button>
+        <button type="button" aria-pressed={codePrefs.diffLayout === "split"} title="并排视图" onclick={() => setDiffLayout("split")}><Icon name="split" size={12} />并排</button>
       </div>
+      <button
+        type="button"
+        class="icon-btn sm diff-wrap-btn"
+        data-diff-wrap
+        aria-pressed={codePrefs.diffWrap}
+        aria-label="自动换行"
+        title={codePrefs.diffWrap ? "关闭自动换行" : "自动换行"}
+        onclick={toggleDiffWrap}
+      >
+        <Icon name="wrap-text" size={14} />
+      </button>
       {#if onFullFile}
         <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile?.(!fullFile)}>
           <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
@@ -395,7 +408,8 @@
               <DiffView {onGeneration}
                 embedded
                 scrollHost={scroller}
-                layout={diffLayout}
+                layout={codePrefs.diffLayout}
+                wrap={codePrefs.diffWrap}
                 {sharedX}
                 onTrack={(reach) => setTrack(file.path, reach)}
                 selection={selection(file.path)}
@@ -407,6 +421,7 @@
                 onStageHunk={() => {}}
                 onLoadMore={() => loadMore(file.path)}
                 onFileHistory={onFileHistory}
+                onCopyText={onCopyText ? (text, what) => void onCopyText(text, what) : undefined}
                 onBlame={onBlame && file.status !== "deleted" ? (path, target) => {
                   const old = target?.side === "old";
                   const revision = old ? parent : detail.commit.oid;

@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { createRawSnippet, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { codePrefs, resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import { nextRelativeTimeChange, relativeTime } from "../src/lib/ui";
 import {
@@ -75,6 +76,23 @@ vi.mock("../src/lib/api", () => ({
 import HistoryPanel from "../src/lib/components/HistoryPanel.svelte";
 import StashModal from "../src/lib/components/StashModal.svelte";
 import StashPanel from "../src/lib/components/StashPanel.svelte";
+
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+function restoreClipboard() {
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+}
+
+beforeEach(() => {
+  resetCodePrefs();
+});
+
+afterEach(() => {
+  cleanup();
+  resetCodePrefs();
+  restoreClipboard();
+});
 
 const opened: OpenedRepository = {
   summary: { name: "demo", path: "/repo" },
@@ -3455,5 +3473,147 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
     expect(dirBtn.getAttribute("aria-expanded")).toBe("false");
     // 折叠向右：chevron-right 路径。
     expect(dirBtn.querySelector("svg path")?.getAttribute("d")).toBe("m9 18 6-6-6-6");
+  });
+});
+
+describe("历史全部文件：布局持久化、自动换行与统一复制反馈", () => {
+  const richDiff: DiffResponse = {
+    generation: 3,
+    path: "src/a.ts",
+    staged: false,
+    binary: false,
+    text: null,
+    summary: "修改",
+    additions: 1,
+    deletions: 1,
+    complete: true,
+    truncated: false,
+    snapshot: "snap",
+    offset: 0,
+    totalLines: 3,
+    hunks: [{ index: 0, header: "@@ -1,1 +1,1 @@", complete: true, stageable: false, startLine: 0, lineCount: 3 }],
+    lines: [
+      { kind: "hunk", text: "@@ -1,1 +1,1 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+      { kind: "del", text: "-const prev = 1;", oldNo: 1, newNo: null, hunkIndex: 0 },
+      { kind: "add", text: "+const next = 2;", oldNo: null, newNo: 1, hunkIndex: 0 },
+    ],
+  };
+
+  beforeEach(() => {
+    historyPage.mockReset();
+    commitDetail.mockReset();
+    commitFileDiff.mockReset();
+    const only = commit(0, { summary: "multi-file prefs" });
+    historyPage.mockResolvedValue({
+      generation: 3,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [only],
+    });
+    commitDetail.mockResolvedValue({
+      generation: 3,
+      commit: only,
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: only.parents[0],
+      files: [
+        { path: "src/a.ts", originalPath: null, status: "modified", additions: 1, deletions: 1, binary: false },
+        { path: "src/b.ts", originalPath: null, status: "modified", additions: 1, deletions: 1, binary: false },
+      ],
+    });
+    commitFileDiff.mockImplementation(async (_repo: string, _oid: string, _parent: string, path: string) => ({
+      ...richDiff,
+      path,
+    }));
+  });
+
+  it("继承并实时响应/持久化 codePrefs.diffLayout，并支持头部自动换行切换", async () => {
+    setDiffLayout("split");
+    const { container } = render(HistoryPanel, { props: panelProps() });
+    await screen.findByRole("heading", { name: "multi-file prefs" });
+
+    await fireEvent.click(screen.getByRole("button", { name: "全部文件" }));
+    const head = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".history-multi-head");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await waitFor(() => expect(container.querySelector(".history-multi .diff [data-line]")).toBeTruthy());
+
+    const splitBtn = within(head).getByRole("button", { name: "并排" });
+    const unifiedBtn = within(head).getByRole("button", { name: "统一" });
+    expect(splitBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(container.querySelector(".history-multi .side-cell")).toBeTruthy();
+
+    // 切换为统一布局：写入 codePrefs 与 localStorage
+    await fireEvent.click(unifiedBtn);
+    expect(codePrefs.diffLayout).toBe("unified");
+    expect(JSON.parse(localStorage.getItem("twiglane.codePrefs") ?? "{}").diffLayout).toBe("unified");
+    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() => expect(container.querySelector(".history-multi .diff-line.add")).toBeTruthy());
+
+    // 外部修改 codePrefs.diffLayout：无需重新挂载即可实时同步
+    setDiffLayout("split");
+    await waitFor(() => expect(splitBtn.getAttribute("aria-pressed")).toBe("true"));
+
+    // 自动换行按钮同步 codePrefs.diffWrap 与内部 .diff-wrap 类
+    const wrapBtn = within(head).getByRole("button", { name: "自动换行" });
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(wrapBtn.getAttribute("title")).toBe("自动换行");
+    expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeNull();
+
+    await fireEvent.click(wrapBtn);
+    expect(codePrefs.diffWrap).toBe(true);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(wrapBtn.getAttribute("title")).toBe("关闭自动换行");
+    await waitFor(() => expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeTruthy());
+
+    await fireEvent.click(wrapBtn);
+    expect(codePrefs.diffWrap).toBe(false);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => expect(container.querySelector(".history-multi .diff-scroll.diff-wrap")).toBeNull());
+  });
+
+  it("在历史全部文件差异中右键复制 Patch 与文件差异走统一提示渠道，剪贴板失败有错误反馈", async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("clipboard denied"));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const onNotice = vi.fn();
+    const onFailure = vi.fn();
+
+    const { container } = render(HistoryPanel, { props: { ...panelProps(), onNotice, onFailure } });
+    await screen.findByRole("heading", { name: "multi-file prefs" });
+    await fireEvent.click(screen.getByRole("button", { name: "全部文件" }));
+
+    const addRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".history-multi .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制此块差异（Patch）" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("+const next = 2;"));
+
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
+    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("-const prev = 1;\n+const next = 2;"));
+
+    // 剪贴板写入失败时上报统一失败回调
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() =>
+      expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
+    );
   });
 });

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import {
   changeRunIndexes,
   createTextDiff,
@@ -23,6 +24,15 @@ vi.mock("../src/lib/api", () => ({ api: { commitFileDiff } }));
 import CommitDiffList from "../src/lib/components/CommitDiffList.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import { codeLine } from "./helpers/code";
+
+beforeEach(() => {
+  resetCodePrefs();
+});
+
+afterEach(() => {
+  cleanup();
+  resetCodePrefs();
+});
 
 const opened: OpenedRepository = {
   summary: { name: "demo", path: "/repo" },

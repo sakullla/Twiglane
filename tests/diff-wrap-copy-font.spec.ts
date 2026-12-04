@@ -127,6 +127,13 @@ function makeRow(path: string, extra: Partial<FileRow> = {}): FileRow {
   };
 }
 
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+function restoreClipboard() {
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+}
+
 beforeEach(() => {
   localStorage.clear();
   resetCodePrefs();
@@ -135,6 +142,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetCodePrefs();
+  restoreClipboard();
   vi.restoreAllMocks();
 });
 
@@ -351,6 +359,37 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     scroller.scrollTop = 18;
     await fireEvent.scroll(scroller);
     expect(standalone.container.querySelectorAll("[data-diff-row]").length).toBeGreaterThanOrEqual(45);
+  });
+
+  it("嵌入模式超过 400 行滚动步进时不反复重挂 scroll 监听与 ResizeObserver", async () => {
+    const huge = makeLargeDiff(450);
+    const host = document.createElement("div");
+    host.appendChild(document.createElement("div"));
+    host.getBoundingClientRect = () => ({ top: 0, height: 300, left: 0, right: 800, bottom: 300, width: 800, x: 0, y: 0, toJSON: () => ({}) });
+    const addSpy = vi.spyOn(host, "addEventListener");
+    const removeSpy = vi.spyOn(host, "removeEventListener");
+
+    const emb = render(DiffView, {
+      props: diffProps({ embedded: true, scrollHost: host, diff: huge }),
+    });
+    const node = emb.container.querySelector<HTMLElement>(".diff-scroll")!;
+    let currentTop = 0;
+    node.getBoundingClientRect = () => ({ top: currentTop, height: 8000, left: 0, right: 800, bottom: currentTop + 8000, width: 800, x: 0, y: currentTop, toJSON: () => ({}) });
+
+    await waitFor(() => expect(addSpy.mock.calls.filter(([type]) => type === "scroll")).toHaveLength(1));
+    expect(removeSpy.mock.calls.filter(([type]) => type === "scroll")).toHaveLength(0);
+
+    // 多次跨越量化步进滚动（> 8 行），scroll 监听不得重挂
+    for (const nextTop of [-200, -500, -900, 0]) {
+      currentTop = nextTop;
+      host.dispatchEvent(new Event("scroll"));
+      await Promise.resolve();
+    }
+    expect(addSpy.mock.calls.filter(([type]) => type === "scroll")).toHaveLength(1);
+    expect(removeSpy.mock.calls.filter(([type]) => type === "scroll")).toHaveLength(0);
+
+    emb.unmount();
+    expect(removeSpy.mock.calls.filter(([type]) => type === "scroll")).toHaveLength(1);
   });
 
   it("独立模式未传 onCopyText 时走剪贴板降级，失败时给出可见错误提示而非静默吞错", async () => {

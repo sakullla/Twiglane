@@ -2824,6 +2824,7 @@
                 {fullFile}
                 {onFullFile}
                 {onReadDocument}
+                onCopyText={(text, what) => void copyText(text, what)}
               />
             {:else}
               <DiffView {onGeneration}

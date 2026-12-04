@@ -1797,16 +1797,22 @@
     const node = scroller;
     if (!embedded || !host || !node || wrapping || embeddedFullRender) return;
     const quantize = Math.max(1, rowHeight * 8);
+    let lastTop = untrack(() => hostTop);
+    let lastHeight = untrack(() => hostHeight);
     const sync = () => {
       const outer = host.getBoundingClientRect();
       const nextTop = Math.max(0, outer.top - node.getBoundingClientRect().top);
-      if (nextTop === 0 || Math.abs(nextTop - hostTop) >= quantize) {
+      if ((nextTop === 0 && lastTop !== 0) || Math.abs(nextTop - lastTop) >= quantize) {
+        lastTop = nextTop;
         hostTop = nextTop;
       }
-      if (outer.height !== hostHeight) hostHeight = outer.height;
+      if (outer.height !== lastHeight) {
+        lastHeight = outer.height;
+        hostHeight = outer.height;
+      }
     };
     sync();
-    if (total <= EMBEDDED_FULL_RENDER_LIMIT && hostHeight > 0) return;
+    if (total <= EMBEDDED_FULL_RENDER_LIMIT && lastHeight > 0) return;
     host.addEventListener("scroll", sync, { passive: true });
     // 上方的块变高时本块被推走，但外层并没有滚动，所以连内容列表一起观察。
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);

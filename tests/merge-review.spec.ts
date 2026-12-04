@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import type { BranchRecord, MergePreview, OpenedRepository } from "../src/lib/types";
 
 const commitDetail = vi.hoisted(() => vi.fn());
@@ -88,8 +89,16 @@ function diffOf(path: string) {
   };
 }
 
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+function restoreClipboard() {
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+}
+
 describe("合并审阅", () => {
   beforeEach(() => {
+    resetCodePrefs();
     commitDetail.mockReset();
     commitFileDiff.mockReset();
     compareFileDiff.mockReset();
@@ -106,6 +115,9 @@ describe("合并审阅", () => {
     compareFileDiff.mockImplementation(async (_repo: string, _base: string, _head: string, path: string) => diffOf(path));
   });
   afterEach(() => {
+    cleanup();
+    resetCodePrefs();
+    restoreClipboard();
     document.body.innerHTML = "";
   });
 
@@ -170,6 +182,63 @@ describe("合并审阅", () => {
     expect(await screen.findByText("暂时无法比较这个文件")).toBeTruthy();
     expect(compareFileDiff).not.toHaveBeenCalled();
   });
+
+  it("合并复核文件差异与提交差异右键复制走统一回调，失败可见上报 onFailure", async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const onFailure = vi.fn();
+    const onNotice = vi.fn();
+
+    const { container } = render(MergeReview, {
+      props: { opened, preview: preview(), disabled: false, nextId: () => 1, onGeneration: vi.fn(), onFailure, onNotice },
+    });
+
+    // 文件页 DiffView 右键复制 Patch 成功 → onNotice
+    const fileAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".merge-detail-diff .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制此块差异（Patch）" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
+
+    // 剪贴板失败 → onFailure
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() =>
+      expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
+    );
+
+    // 提交页 CommitDiffList 右键复制文件差异也走同一回调
+    await fireEvent.click(screen.getByRole("tab", { name: /提交/ }));
+    const commitAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".history-multi .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(commitAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
+  });
+
+  it("未传 onNotice 时复制成功显示可见状态提示条，不静默吞掉反馈", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const { container } = renderReview();
+    const fileAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".merge-detail-diff .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(container.querySelector("[data-merge-copy-notice]")?.textContent).toContain("已复制当前文件差异"));
+  });
 });
 
 describe("合并准备", () => {
@@ -221,6 +290,9 @@ describe("合并准备", () => {
   }
 
   afterEach(() => {
+    cleanup();
+    resetCodePrefs();
+    restoreClipboard();
     document.body.innerHTML = "";
   });
 
@@ -451,6 +523,9 @@ describe("提交所在分支", () => {
 
 describe("多远程", () => {
   afterEach(() => {
+    cleanup();
+    resetCodePrefs();
+    restoreClipboard();
     document.body.innerHTML = "";
   });
 

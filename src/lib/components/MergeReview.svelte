@@ -23,12 +23,14 @@
     nextId: () => number;
     onGeneration: (generation: number) => void;
     onFailure: (error: unknown) => void;
+    onNotice?: (message: string) => void;
+    onCopyText?: (text: string, what: string) => void | Promise<void>;
     /** 合并完成后的结果审阅态：标识本次已合入与已解决冲突的文件。 */
     postMerge?: boolean;
     resolvedPaths?: string[];
   }
 
-  let { opened, preview, disabled, nextId, onGeneration, onFailure, postMerge = false, resolvedPaths = [] }: Props = $props();
+  let { opened, preview, disabled, nextId, onGeneration, onFailure, onNotice, onCopyText, postMerge = false, resolvedPaths = [] }: Props = $props();
 
   type Tab = "commits" | "files" | "conflicts";
   type Entry =
@@ -153,7 +155,6 @@
 
   /* ---------- 明细读取：提交详情或单个文件的区间差异。只保留最新一次请求的结果。 ---------- */
   const reads = new LatestReadQueue();
-  onDestroy(() => reads.close());
   let token = 0;
   let detail = $state.raw<CommitDetail | null>(null);
   let fileDiff = $state.raw<DiffResponse | null>(null);
@@ -162,6 +163,14 @@
   let bodyOpen = $state(false);
   let retryNonce = $state(0);
   let copied = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let copyNotice = $state<string | null>(null);
+  let copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => {
+    reads.close();
+    clearTimeout(copiedTimer);
+    clearTimeout(copyNoticeTimer);
+  });
 
   async function withRetry<T>(ask: (generation: number) => Promise<T>, mine: number): Promise<T | null> {
     try {
@@ -277,11 +286,31 @@
     try {
       await navigator.clipboard.writeText(oid);
       copied = oid;
-      setTimeout(() => {
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
         if (copied === oid) copied = null;
       }, 1600);
     } catch {
       onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制提交标识。" });
+    }
+  }
+
+  async function copyText(text: string, what: string) {
+    if (onCopyText) {
+      await onCopyText(text, what);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      if (onNotice) {
+        onNotice(`已复制${what}`);
+      } else {
+        copyNotice = `已复制${what}`;
+        clearTimeout(copyNoticeTimer);
+        copyNoticeTimer = setTimeout(() => (copyNotice = null), 2600);
+      }
+    } catch {
+      onFailure({ code: "clipboard", message: `无法写入剪贴板，请手动复制${what}。` });
     }
   }
 
@@ -398,6 +427,13 @@
   </aside>
 
   <div class="merge-review-detail" aria-live="polite" aria-busy={detailLoading}>
+    {#if copyNotice}
+      <div class="infobar info" role="status" data-merge-copy-notice>
+        <Icon name="check" size={14} />
+        <span class="infobar-text">{copyNotice}</span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (copyNotice = null)}>关闭</button>
+      </div>
+    {/if}
     {#if !selected}
       <div class="empty compact"><span class="empty-icon"><Icon name="eye" size={22} /></span><strong>选择左侧的提交或文件查看明细</strong></div>
     {:else if selected.kind === "commit"}
@@ -442,7 +478,7 @@
         <div class="empty compact" role="status"><span class="empty-icon"><span class="spinner"></span></span><strong>正在读取提交内容</strong></div>
       {:else}
         {#key detail.commit.oid}
-          <CommitDiffList {opened} {detail} parent={detail.selectedParent} {disabled} {nextId} {onGeneration} {onFailure} />
+          <CommitDiffList {opened} {detail} parent={detail.selectedParent} {disabled} {nextId} {onGeneration} {onFailure} onCopyText={(text, what) => void copyText(text, what)} />
         {/key}
       {/if}
     {:else}
@@ -505,6 +541,7 @@
             readOnly={true}
             onStageHunk={() => {}}
             onLoadMore={() => void loadMore()}
+            onCopyText={(text, what) => void copyText(text, what)}
           />
         </div>
       {/if}

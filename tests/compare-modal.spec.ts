@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   branchList: vi.fn(),
   branchState: vi.fn(),
   branchTracking: vi.fn(),
+  switchBranch: vi.fn(),
+  pushLocalBranch: vi.fn(),
   tagState: vi.fn(),
   tagRemoteState: vi.fn(),
   compareFiles: vi.fn(),
@@ -172,9 +174,11 @@ describe("CompareModal 只读分支/引用对比", () => {
     await waitFor(() => expect(document.querySelector('[data-compare-empty="pick-refs"]')).toBeTruthy());
     expect(mocks.compareFiles).not.toHaveBeenCalled();
 
-    // 打开目标引用选择器，验证分组与禁用条目。
+    // 打开目标引用选择器，验证分组、层叠容器归属（位于 modal-backdrop 内，不被背板遮挡）与禁用条目。
     await fireEvent.click(screen.getByRole("button", { name: "目标引用" }));
     const dialog = await screen.findByRole("dialog", { name: "选择目标引用" });
+    const backdrop = document.querySelector<HTMLElement>("[data-modal-backdrop]");
+    expect(backdrop?.contains(dialog)).toBe(true);
     expect(dialog.textContent).toContain("本地分支");
     expect(dialog.textContent).toContain("远程分支");
     expect(dialog.textContent).toContain("标签");
@@ -190,11 +194,49 @@ describe("CompareModal 只读分支/引用对比", () => {
     await fireEvent.click(dialog.querySelector<HTMLElement>('[data-compare-option="tag:v1.0.0"]')!);
     await waitFor(() => expect(mocks.compareFiles).toHaveBeenCalledWith("/repo", OID_MAIN, OID_TAG, 4, 12));
 
-    // 再把基线切换为远程分支 origin/main。
+    // 再把基线切换为远程分支 origin/main，同样验证弹层位于 modal-backdrop 内部。
     await fireEvent.click(screen.getByRole("button", { name: "基线引用" }));
     const baseDialog = await screen.findByRole("dialog", { name: "选择基线引用" });
+    expect(backdrop?.contains(baseDialog)).toBe(true);
     await fireEvent.click(baseDialog.querySelector<HTMLElement>('[data-compare-option="remote:origin/main"]')!);
     await waitFor(() => expect(mocks.compareFiles).toHaveBeenLastCalledWith("/repo", OID_REMOTE, OID_TAG, 4, 12));
+  });
+
+  it("点击重新读取对比后，若已选引用的 targetOid 推进则自动同步并按新提交重新对比", async () => {
+    const OID_FEAT_NEW = "5".repeat(40);
+    render(CompareModal, {
+      props: {
+        opened: makeOpened(),
+        initialBase: { kind: "local", name: "main", oid: OID_MAIN },
+        initialHead: { kind: "local", name: "feat/compare", oid: OID_FEAT },
+        nextId: () => 13,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(mocks.compareFiles).toHaveBeenCalledWith("/repo", OID_MAIN, OID_FEAT, 4, 13));
+    const refreshBtn = screen.getByRole("button", { name: "重新读取对比" }) as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    expect(screen.getByRole("button", { name: "目标引用" }).textContent).toContain("2222222");
+
+    // 模拟远端 fetch / 新提交推进 feat/compare 指向新 OID。
+    mocks.branchList.mockResolvedValueOnce({
+      generation: 5,
+      branches: sampleBranches.map((branch) =>
+        branch.name === "feat/compare" ? { ...branch, targetOid: OID_FEAT_NEW } : branch,
+      ),
+    });
+    mocks.compareFiles.mockResolvedValue({
+      generation: 5,
+      base: OID_MAIN,
+      head: OID_FEAT_NEW,
+      files: [{ path: "src/updated.ts", originalPath: null, status: "modified", additions: 4, deletions: 0 }],
+    });
+
+    await fireEvent.click(refreshBtn);
+    await waitFor(() => expect(mocks.compareFiles).toHaveBeenLastCalledWith("/repo", OID_MAIN, OID_FEAT_NEW, 5, 13));
+    expect(screen.getByRole("button", { name: "目标引用" }).textContent).toContain("5555555");
   });
 
   it("互斥处理空仓、缺失 targetOid、同提交与 0 文件差异", async () => {
@@ -413,6 +455,20 @@ describe("分支弹层与分支管理页的「与当前分支对比」入口", (
     const mainOption = within(popover).getByRole("option", { name: /^main/ });
     await fireEvent.contextMenu(mainOption, { clientX: 50, clientY: 90 });
     expect(within(screen.getByRole("menu")).queryByRole("menuitem", { name: /与当前分支对比/ })).toBeNull();
+    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // 组件自身写入在途时禁用「与当前分支对比…」，避免在途期间切走弹窗。
+    let finishPush!: (value: unknown) => void;
+    mocks.pushLocalBranch.mockReturnValueOnce(new Promise((resolve) => (finishPush = resolve)));
+    await fireEvent.contextMenu(featOption, { clientX: 50, clientY: 50 });
+    await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "推送并建立上游" }));
+    await waitFor(() => expect(mocks.pushLocalBranch).toHaveBeenCalledTimes(1));
+
+    await fireEvent.contextMenu(featOption, { clientX: 50, clientY: 50 });
+    const busyCompare = within(screen.getByRole("menu")).getByRole("menuitem", { name: /与当前分支对比/ });
+    expect(busyCompare.getAttribute("aria-disabled")).toBe("true");
+    expect(busyCompare.getAttribute("title")).toContain("正在推送 feat/compare");
+    finishPush({ generation: 5, branches: sampleBranches, snapshot: makeOpened().snapshot });
   });
 
   it("BranchDialog 非当前分支与无 HEAD 状态按预期触发或灰显对比入口", async () => {
@@ -508,5 +564,37 @@ describe("分支弹层与分支管理页的「与当前分支对比」入口", (
     const unbornItem = within(screen.getByRole("menu")).getByRole("menuitem", { name: /与当前分支对比/ });
     expect(unbornItem.getAttribute("aria-disabled")).toBe("true");
     expect(unbornItem.getAttribute("title")).toContain("无 HEAD");
+    cleanup();
+
+    // BranchDialog 写入在途（writeInFlight）时禁用「与当前分支对比…」，防止绕过 locked 状态卸载弹窗。
+    let finishSwitch!: (value: unknown) => void;
+    mocks.switchBranch.mockReturnValueOnce(new Promise((resolve) => (finishSwitch = resolve)));
+    mocks.branchState.mockResolvedValueOnce({ generation: 4, branches: sampleBranches, snapshot: makeOpened().snapshot });
+    render(BranchDialog, {
+      props: {
+        opened: makeOpened(),
+        disabled: false,
+        onClose: vi.fn(),
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onCompare,
+        branchGroups: false,
+        nextId: () => 24,
+      },
+    });
+    await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBeGreaterThan(0));
+    const featRowWriting = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((row) =>
+      row.textContent?.includes("feat/compare"),
+    )!;
+    await fireEvent.click(featRowWriting);
+    await waitFor(() => expect(mocks.switchBranch).toHaveBeenCalledTimes(1));
+
+    await fireEvent.contextMenu(featRowWriting, { clientX: 80, clientY: 80 });
+    const writingCompare = within(screen.getByRole("menu")).getByRole("menuitem", { name: /与当前分支对比/ });
+    expect(writingCompare.getAttribute("aria-disabled")).toBe("true");
+    expect(writingCompare.getAttribute("title")).toBeTruthy();
+    finishSwitch({ generation: 5, branches: sampleBranches, snapshot: makeOpened().snapshot });
   });
 });

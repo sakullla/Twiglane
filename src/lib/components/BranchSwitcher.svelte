@@ -511,9 +511,9 @@
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
-        disabledReason: compareReason(branch),
+        disabledReason: (working ? `${working}…` : openingWorktree ? "正在打开工作区" : undefined) ?? compareReason(branch),
         run: () => {
-          if (!branch.targetOid) return;
+          if (working || openingWorktree || !branch.targetOid) return;
           onCompare({
             kind: branch.remote ? "remote" : "local",
             name: branch.name,

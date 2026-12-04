@@ -255,19 +255,27 @@
     }
   }
 
-  function reconcileSelectedRefs(list: CompareCandidate[]) {
+  function reconcileSelectedRefs(list: CompareCandidate[]): boolean {
     const byKey = new Map(list.map((item) => [item.key, item]));
-    if (baseRef && !baseRef.oid) {
+    let changed = false;
+    if (baseRef) {
       const matched = byKey.get(refKey(baseRef));
-      if (matched?.oid) baseRef = { ...baseRef, oid: matched.oid };
+      if (matched?.oid && matched.oid !== baseRef.oid) {
+        baseRef = { ...baseRef, oid: matched.oid };
+        changed = true;
+      }
     }
-    if (headRef && !headRef.oid) {
+    if (headRef) {
       const matched = byKey.get(refKey(headRef));
-      if (matched?.oid) headRef = { ...headRef, oid: matched.oid };
+      if (matched?.oid && matched.oid !== headRef.oid) {
+        headRef = { ...headRef, oid: matched.oid };
+        changed = true;
+      }
     }
+    return changed;
   }
 
-  async function loadRefs() {
+  async function loadRefs(forceCompare = false) {
     const repo = opened.summary.path;
     const mine = ++refsToken;
     refsLoading = true;
@@ -296,7 +304,10 @@
       refsLoaded = true;
       await tick();
       if (!mounted || mine !== refsToken || opened.summary.path !== repo) return;
-      reconcileSelectedRefs(candidates);
+      const changed = reconcileSelectedRefs(candidates);
+      if (forceCompare && !changed && baseRef?.oid && headRef?.oid && baseRef.oid !== headRef.oid) {
+        compareRetryNonce += 1;
+      }
     } finally {
       if (mounted && mine === refsToken) refsLoading = false;
     }
@@ -398,10 +409,7 @@
 
   function refreshAll() {
     openPicker = null;
-    refsRetryNonce += 1;
-    if (baseRef?.oid && headRef?.oid && baseRef.oid !== headRef.oid) {
-      compareRetryNonce += 1;
-    }
+    void loadRefs(true);
   }
 
   /* ---------- 净变更文件清单（api.compareFiles） ---------- */
@@ -1022,6 +1030,66 @@
         </section>
       {/if}
     </div>
+
+    {#if openPicker && (openPicker === "base" ? baseTrigger : headTrigger)}
+      {@const anchor = (openPicker === "base" ? baseTrigger : headTrigger)!}
+      {@const activeSelection = openPicker === "base" ? baseRef : headRef}
+      <Popover
+        {anchor}
+        label={openPicker === "base" ? "选择基线引用" : "选择目标引用"}
+        placeholder="搜索本地分支、远程分支或标签"
+        bind:query={pickerQuery}
+        bind:active={pickerActive}
+        count={pickerGroups.flat.length}
+        width={380}
+        matchAnchor
+        onChoose={(index) => chooseCandidate(pickerGroups.flat[index])}
+        onClose={() => (openPicker = null)}
+      >
+        {#snippet list(listId)}
+          {#if refsLoading && candidates.length === 0}
+            <p class="branch-popover-empty"><span class="spinner"></span> 正在读取分支与标签</p>
+          {:else if pickerGroups.flat.length === 0}
+            <p class="branch-popover-empty">{pickerQuery.trim() ? "没有匹配的分支或标签" : "暂无可选引用"}</p>
+          {:else}
+            {#each pickerGroups.groups as group (group.id)}
+              <div class="compare-picker-heading">{group.label}</div>
+              {#each group.items as { candidate, index } (candidate.key)}
+                {@const isSelected = activeSelection !== null && refKey(activeSelection) === candidate.key}
+                <div
+                  id={`${listId}-${index}`}
+                  class="compare-picker-option"
+                  class:active={index === pickerActive}
+                  class:selected={isSelected}
+                  role="option"
+                  tabindex="-1"
+                  data-index={index}
+                  data-compare-option={candidate.key}
+                  aria-selected={isSelected}
+                  aria-disabled={candidate.disabledReason ? "true" : undefined}
+                  title={candidate.disabledReason ?? (candidate.oid ? `${candidate.name} (${candidate.oid})` : candidate.name)}
+                  onmouseenter={() => (pickerActive = index)}
+                  onclick={() => chooseCandidate(candidate)}
+                  onkeydown={() => {}}
+                >
+                  <Icon name={iconForKind(candidate.kind)} size={13} />
+                  <span class="compare-picker-opt-main">
+                    <span class="compare-picker-opt-name truncate">{candidate.name}</span>
+                    {#if candidate.disabledReason}
+                      <span class="compare-picker-opt-reason truncate">{candidate.disabledReason}</span>
+                    {:else if candidate.detail}
+                      <span class="compare-picker-opt-detail truncate">{candidate.detail}</span>
+                    {/if}
+                  </span>
+                  {#if candidate.current}<span class="chip current">当前</span>{/if}
+                  {#if candidate.oid}<code class="compare-picker-opt-oid">{shortOid(candidate.oid)}</code>{/if}
+                </div>
+              {/each}
+            {/each}
+          {/if}
+        {/snippet}
+      </Popover>
+    {/if}
   </div>
 
   {#snippet footer()}
@@ -1033,66 +1101,6 @@
     <button type="button" class="btn btn-secondary" onclick={onClose}>{closeLabel ?? "关闭"}</button>
   {/snippet}
 </Modal>
-
-{#if openPicker && (openPicker === "base" ? baseTrigger : headTrigger)}
-  {@const anchor = (openPicker === "base" ? baseTrigger : headTrigger)!}
-  {@const activeSelection = openPicker === "base" ? baseRef : headRef}
-  <Popover
-    {anchor}
-    label={openPicker === "base" ? "选择基线引用" : "选择目标引用"}
-    placeholder="搜索本地分支、远程分支或标签"
-    bind:query={pickerQuery}
-    bind:active={pickerActive}
-    count={pickerGroups.flat.length}
-    width={380}
-    matchAnchor
-    onChoose={(index) => chooseCandidate(pickerGroups.flat[index])}
-    onClose={() => (openPicker = null)}
-  >
-    {#snippet list(listId)}
-      {#if refsLoading && candidates.length === 0}
-        <p class="branch-popover-empty"><span class="spinner"></span> 正在读取分支与标签</p>
-      {:else if pickerGroups.flat.length === 0}
-        <p class="branch-popover-empty">{pickerQuery.trim() ? "没有匹配的分支或标签" : "暂无可选引用"}</p>
-      {:else}
-        {#each pickerGroups.groups as group (group.id)}
-          <div class="compare-picker-heading">{group.label}</div>
-          {#each group.items as { candidate, index } (candidate.key)}
-            {@const isSelected = activeSelection !== null && refKey(activeSelection) === candidate.key}
-            <div
-              id={`${listId}-${index}`}
-              class="compare-picker-option"
-              class:active={index === pickerActive}
-              class:selected={isSelected}
-              role="option"
-              tabindex="-1"
-              data-index={index}
-              data-compare-option={candidate.key}
-              aria-selected={isSelected}
-              aria-disabled={candidate.disabledReason ? "true" : undefined}
-              title={candidate.disabledReason ?? (candidate.oid ? `${candidate.name} (${candidate.oid})` : candidate.name)}
-              onmouseenter={() => (pickerActive = index)}
-              onclick={() => chooseCandidate(candidate)}
-              onkeydown={() => {}}
-            >
-              <Icon name={iconForKind(candidate.kind)} size={13} />
-              <span class="compare-picker-opt-main">
-                <span class="compare-picker-opt-name truncate">{candidate.name}</span>
-                {#if candidate.disabledReason}
-                  <span class="compare-picker-opt-reason truncate">{candidate.disabledReason}</span>
-                {:else if candidate.detail}
-                  <span class="compare-picker-opt-detail truncate">{candidate.detail}</span>
-                {/if}
-              </span>
-              {#if candidate.current}<span class="chip current">当前</span>{/if}
-              {#if candidate.oid}<code class="compare-picker-opt-oid">{shortOid(candidate.oid)}</code>{/if}
-            </div>
-          {/each}
-        {/each}
-      {/if}
-    {/snippet}
-  </Popover>
-{/if}
 
 <style>
   .compare-shell {

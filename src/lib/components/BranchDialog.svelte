@@ -750,9 +750,9 @@
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
-        disabledReason: compareReason(branch),
+        disabledReason: (writeInFlight || openingWorktree ? BUSY_REASON : undefined) ?? compareReason(branch),
         run: () => {
-          if (!branch.targetOid) return;
+          if (writeInFlight || openingWorktree || !branch.targetOid) return;
           onCompare({
             kind: branch.remote ? "remote" : "local",
             name: branch.name,
@@ -832,9 +832,9 @@
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
-        disabledReason: compareReason(branch),
+        disabledReason: (writeInFlight || openingWorktree ? BUSY_REASON : undefined) ?? compareReason(branch),
         run: () => {
-          if (!branch.targetOid) return;
+          if (writeInFlight || openingWorktree || !branch.targetOid) return;
           onCompare({
             kind: branch.remote ? "remote" : "local",
             name: branch.name,

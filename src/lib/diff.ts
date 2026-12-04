@@ -1011,8 +1011,40 @@ function isDiffPartiallyLoaded(diff: DiffResponse): boolean {
 }
 
 /**
+ * 判定 diff.lines 的代码行是否整体已携带 Unified Diff 前缀（+ / - / 空格）。
+ * 本地 Rust（patch.rs）与 createTextDiff 保留前缀；远端 SSH（parseRemotePatch）剥离了首字符前缀。
+ */
+function diffHasUnifiedPrefixes(lines: readonly DiffLine[]): boolean {
+  let sawCode = false;
+  for (const line of lines) {
+    if (line.kind === "add") {
+      sawCode = true;
+      if (!line.text.startsWith("+")) return false;
+    } else if (line.kind === "del") {
+      sawCode = true;
+      if (!line.text.startsWith("-")) return false;
+    } else if (line.kind === "context") {
+      sawCode = true;
+      if (line.text.length > 0 && !line.text.startsWith(" ")) return false;
+    }
+  }
+  return sawCode;
+}
+
+function formatPatchLine(line: DiffLine, hasPrefixes: boolean): string {
+  if (line.kind === "add") return hasPrefixes ? line.text : `+${line.text}`;
+  if (line.kind === "del") return hasPrefixes ? line.text : `-${line.text}`;
+  if (line.kind === "context") {
+    if (hasPrefixes) return line.text.length === 0 ? " " : line.text;
+    return ` ${line.text}`;
+  }
+  return line.text;
+}
+
+/**
  * 从原始 diff.lines 提取目标改动块的 Unified Diff 片段（含 `@@ ... @@` 块头、行前缀与无尾换行标记）。
- * 二进制、无匹配块或无效 hunkIndex 返回 null；若块因分页或体积限制未加载完整，精确标注 partial=true。
+ * 兼容本地（含前缀）与远端 SSH（剥离前缀）两种差异来源；二进制、无匹配块或无效 hunkIndex 返回 null；
+ * 结合块头声明行数、hunkMeta 与未加载尾部边界精确标注 partial=true，避免将跨页或截断块冒充为完整补丁。
  */
 export function formatHunkPatch(
   diff: DiffResponse | null | undefined,
@@ -1028,33 +1060,66 @@ export function formatHunkPatch(
   ) {
     return null;
   }
-  const chunk = diff.lines.filter(
-    (line) => line.hunkIndex === hunkIndex && PATCH_LINE_KINDS.has(line.kind),
-  );
+  const chunk: DiffLine[] = [];
+  let lastChunkIdx = -1;
+  for (let i = 0; i < diff.lines.length; i += 1) {
+    const line = diff.lines[i];
+    if (line.hunkIndex === hunkIndex && PATCH_LINE_KINDS.has(line.kind)) {
+      chunk.push(line);
+      lastChunkIdx = i;
+    }
+  }
   if (chunk.length === 0) return null;
 
+  const hasPrefixes = diffHasUnifiedPrefixes(diff.lines);
   const hunkMeta = diff.hunks.find((item) => item.index === hunkIndex);
-  const lines = chunk.map((line) => line.text);
+  const lines = chunk.map((line) => formatPatchLine(line, hasPrefixes));
   const missingHeader = chunk[0].kind !== "hunk";
+  const headerText = missingHeader ? (hunkMeta?.header ?? null) : chunk[0].text;
   if (missingHeader && hunkMeta?.header) {
     lines.unshift(hunkMeta.header);
   }
-  const partial = hunkMeta
-    ? !hunkMeta.complete || missingHeader || (hunkMeta.lineCount > 0 && chunk.length < hunkMeta.lineCount)
-    : isDiffPartiallyLoaded(diff) || missingHeader;
+
+  let actualOld = 0;
+  let actualNew = 0;
+  for (const line of chunk) {
+    if (line.kind === "del") actualOld += 1;
+    else if (line.kind === "add") actualNew += 1;
+    else if (line.kind === "context") {
+      actualOld += 1;
+      actualNew += 1;
+    }
+  }
+  const range = headerText ? parseHunkRange(headerText) : null;
+  const countMismatch = range !== null && (actualOld !== range.oldCount || actualNew !== range.newCount);
+  const hasUnloadedTail =
+    diff.truncated || !diff.complete || diff.offset + diff.lines.length < diff.totalLines;
+  const touchesUnloadedTail = hasUnloadedTail && lastChunkIdx === diff.lines.length - 1;
+  const metaIncomplete =
+    hunkMeta !== undefined &&
+    (!hunkMeta.complete || (hunkMeta.lineCount > 0 && chunk.length < hunkMeta.lineCount));
+  const unverifiedPartial = range === null && isDiffPartiallyLoaded(diff);
+
+  const partial =
+    missingHeader || metaIncomplete || countMismatch || touchesUnloadedTail || unverifiedPartial;
 
   return { text: lines.join("\n"), partial };
 }
 
 /**
  * 从原始 diff.lines 拼接当前文件已加载的 Unified Diff（含已加载的文件头与全部已加载块）。
- * 二进制或空差异返回 null；分页/体积上限截断或未覆盖完整 totalLines 时精确标注 partial=true。
+ * 兼容本地（含前缀）与远端 SSH（剥离前缀）两种差异来源；二进制或空差异返回 null；
+ * 分页/体积上限截断或未覆盖完整 totalLines 时精确标注 partial=true。
  */
 export function formatFilePatch(diff: DiffResponse | null | undefined): FormattedPatch | null {
   if (!diff || diff.binary) return null;
-  const lines = diff.lines
-    .filter((line) => line.kind === "meta" || PATCH_LINE_KINDS.has(line.kind))
-    .map((line) => line.text);
+  const hasPrefixes = diffHasUnifiedPrefixes(diff.lines);
+  const lines: string[] = [];
+  for (const line of diff.lines) {
+    if (line.kind === "meta" || PATCH_LINE_KINDS.has(line.kind)) {
+      lines.push(formatPatchLine(line, hasPrefixes));
+    }
+  }
   if (lines.length === 0) return null;
 
   return { text: lines.join("\n"), partial: isDiffPartiallyLoaded(diff) };

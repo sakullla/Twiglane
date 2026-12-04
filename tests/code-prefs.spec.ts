@@ -23,6 +23,8 @@ import {
 } from "../src/lib/code-prefs.svelte";
 import { formatFilePatch, formatHunkPatch } from "../src/lib/diff";
 import { ICONS } from "../src/lib/icons";
+import { parseRemotePatch, remoteDiffDocument, remoteDiffPage } from "../src/lib/remote-worktree";
+import { appendDiffPage } from "../src/lib/ui";
 import type { DiffResponse } from "../src/lib/types";
 
 function stored(): unknown {
@@ -40,7 +42,7 @@ function makeDiff(overrides: Partial<DiffResponse> = {}): DiffResponse {
     { kind: "del", text: "-const b = 2;", oldNo: 2, newNo: null, hunkIndex: 0 },
     { kind: "add", text: "+const b = 3;", oldNo: null, newNo: 2, hunkIndex: 0 },
     { kind: "context", text: " export { a, b };", oldNo: 3, newNo: 3, hunkIndex: 0 },
-    { kind: "hunk", text: "@@ -20,2 +20,3 @@", oldNo: null, newNo: null, hunkIndex: 1 },
+    { kind: "hunk", text: "@@ -20,1 +20,2 @@", oldNo: null, newNo: null, hunkIndex: 1 },
     { kind: "context", text: " const tail = true;", oldNo: 20, newNo: 20, hunkIndex: 1 },
     { kind: "add", text: "+export default tail;", oldNo: null, newNo: 21, hunkIndex: 1 },
     { kind: "nonewline", text: "\\ No newline at end of file", oldNo: null, newNo: null, hunkIndex: 1 },
@@ -59,7 +61,7 @@ function makeDiff(overrides: Partial<DiffResponse> = {}): DiffResponse {
     snapshot: "snap-1",
     hunks: [
       { index: 0, header: "@@ -1,3 +1,3 @@ fn demo", complete: true, stageable: true, startLine: 4, lineCount: 5 },
-      { index: 1, header: "@@ -20,2 +20,3 @@", complete: true, stageable: true, startLine: 9, lineCount: 4 },
+      { index: 1, header: "@@ -20,1 +20,2 @@", complete: true, stageable: true, startLine: 9, lineCount: 4 },
     ],
     lines,
     offset: 0,
@@ -269,7 +271,7 @@ describe("Patch 构造纯函数（formatHunkPatch / formatFilePatch）", () => {
     expect(second).toEqual({
       partial: false,
       text: [
-        "@@ -20,2 +20,3 @@",
+        "@@ -20,1 +20,2 @@",
         " const tail = true;",
         "+export default tail;",
         "\\ No newline at end of file",
@@ -288,22 +290,59 @@ describe("Patch 构造纯函数（formatHunkPatch / formatFilePatch）", () => {
     expect(formatHunkPatch(makeDiff({ lines: [], hunks: [], totalLines: 0 }), 0)).toBeNull();
   });
 
-  it("formatHunkPatch 精确区分完整块与分页/截断块，并在缺失块头时补回块头且标注 partial", () => {
+  it("formatHunkPatch 在真实 view_lines 分页形状（hunk.complete=true 且 lineCount 为页内切片数）下精确识别跨页块与尾部未加载边界", () => {
     const base = makeDiff();
-    // 仅保留第一页（前 11 行）：块 0 完整（5/5 行），块 1 仅加载 2/4 行且被标记未完成。
-    const paged = makeDiff({
+    // 模拟真实 Rust view_lines 第一页（前 11 行）：块 0 完整，块 1 跨页截断但 complete 仍为 true 且 lineCount 为页内切片数 2。
+    const page1 = makeDiff({
       lines: base.lines.slice(0, 11),
-      complete: false,
+      complete: true,
+      truncated: false,
+      offset: 0,
       totalLines: base.lines.length,
       hunks: [
-        base.hunks[0],
-        { ...base.hunks[1], complete: false },
+        { ...base.hunks[0], startLine: 4, lineCount: 5 },
+        { ...base.hunks[1], complete: true, startLine: 9, lineCount: 2 },
       ],
     });
-    expect(formatHunkPatch(paged, 0)?.partial).toBe(false);
-    expect(formatHunkPatch(paged, 1)).toEqual({
+    expect(formatHunkPatch(page1, 0)?.partial).toBe(false);
+    expect(formatHunkPatch(page1, 1)).toEqual({
       partial: true,
-      text: ["@@ -20,2 +20,3 @@", " const tail = true;"].join("\n"),
+      text: ["@@ -20,1 +20,2 @@", " const tail = true;"].join("\n"),
+    });
+
+    // 分页恰好落在块 1 最后一个代码行之后、"\ No newline at end of file" 之前：计数虽匹配但触及未加载尾部边界，仍标 partial=true。
+    const beforeNoNewline = makeDiff({
+      lines: base.lines.slice(0, 12),
+      complete: true,
+      truncated: false,
+      offset: 0,
+      totalLines: base.lines.length,
+      hunks: [
+        { ...base.hunks[0], startLine: 4, lineCount: 5 },
+        { ...base.hunks[1], complete: true, startLine: 9, lineCount: 3 },
+      ],
+    });
+    expect(formatHunkPatch(beforeNoNewline, 0)?.partial).toBe(false);
+    expect(formatHunkPatch(beforeNoNewline, 1)?.partial).toBe(true);
+
+    // 续页合并后（appendDiffPage 保留首页较小的 hunkMeta.lineCount），块 1 恢复完整并标为 partial=false。
+    const page2 = makeDiff({
+      lines: base.lines.slice(11),
+      complete: true,
+      truncated: false,
+      offset: 11,
+      totalLines: base.lines.length,
+      hunks: [{ ...base.hunks[1], complete: true, startLine: 0, lineCount: 2 }],
+    });
+    const merged = appendDiffPage(page1, page2);
+    expect(formatHunkPatch(merged, 1)).toEqual({
+      partial: false,
+      text: [
+        "@@ -20,1 +20,2 @@",
+        " const tail = true;",
+        "+export default tail;",
+        "\\ No newline at end of file",
+      ].join("\n"),
     });
 
     // offset 落在块 0 中间导致缺失 @@ 块头：自动补回 hunk.header 并标注 partial=true。
@@ -311,6 +350,7 @@ describe("Patch 构造纯函数（formatHunkPatch / formatFilePatch）", () => {
       offset: 6,
       lines: base.lines.slice(6, 9),
       totalLines: base.lines.length,
+      hunks: [{ ...base.hunks[0], complete: true, startLine: 0, lineCount: 3 }],
     });
     expect(formatHunkPatch(midPaged, 0)).toEqual({
       partial: true,
@@ -321,6 +361,86 @@ describe("Patch 构造纯函数（formatHunkPatch / formatFilePatch）", () => {
         " export { a, b };",
       ].join("\n"),
     });
+  });
+
+  it("远端 SSH 差异（parseRemotePatch + remoteDiffPage）补回标准 Unified Diff 行前缀并准确标注分页与截断态", () => {
+    const rawPatch = [
+      "diff --git a/src/remote.ts b/src/remote.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/remote.ts",
+      "+++ b/src/remote.ts",
+      "@@ -1,4 +1,5 @@ export function demo()",
+      " const a = 1;",
+      "   const indented = true;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+",
+      " export { a, b };",
+      "@@ -20,1 +21,2 @@",
+      " const tail = true;",
+      "+export default tail;",
+      "\\ No newline at end of file",
+    ].join("\n");
+
+    const parsed = parseRemotePatch(rawPatch);
+    const doc = remoteDiffDocument(parsed, 1, "src/remote.ts", false, "remote-snap-1");
+    const fullRemote = remoteDiffPage(doc, 0, 0);
+
+    expect(formatFilePatch(fullRemote)).toEqual({
+      partial: false,
+      text: rawPatch,
+    });
+    expect(formatHunkPatch(fullRemote, 0)).toEqual({
+      partial: false,
+      text: [
+        "@@ -1,4 +1,5 @@ export function demo()",
+        " const a = 1;",
+        "   const indented = true;",
+        "-const b = 2;",
+        "+const b = 3;",
+        "+",
+        " export { a, b };",
+      ].join("\n"),
+    });
+    expect(formatHunkPatch(fullRemote, 1)).toEqual({
+      partial: false,
+      text: [
+        "@@ -20,1 +21,2 @@",
+        " const tail = true;",
+        "+export default tail;",
+        "\\ No newline at end of file",
+      ].join("\n"),
+    });
+
+    // 远端分页切在块 1 中间：hunk.complete 恒为 true 且 lineCount 为页内切片数，但 formatHunkPatch 必须标为 partial=true。
+    const remotePage1 = remoteDiffPage(doc, 0, 13);
+    expect(formatHunkPatch(remotePage1, 0)?.partial).toBe(false);
+    expect(formatHunkPatch(remotePage1, 1)).toEqual({
+      partial: true,
+      text: ["@@ -20,1 +21,2 @@", " const tail = true;"].join("\n"),
+    });
+    expect(formatFilePatch(remotePage1)).toEqual({
+      partial: true,
+      text: rawPatch.split("\n").slice(0, 13).join("\n"),
+    });
+
+    // 续页合并后块 1 恢复完整。
+    const remotePage2 = remoteDiffPage(doc, 13, 10);
+    const remoteMerged = appendDiffPage(remotePage1, remotePage2);
+    expect(formatHunkPatch(remoteMerged, 1)?.partial).toBe(false);
+    expect(formatFilePatch(remoteMerged)).toEqual({ partial: false, text: rawPatch });
+
+    // 模拟 loadRemotePatch 远端体积截断（truncated: true 但各 hunk.complete 仍为 true）：
+    // 之前的完整块 0 仍为 partial=false，触及截断尾部的块 1 标为 partial=true。
+    const truncatedPatch = { ...parseRemotePatch(rawPatch.split("\n").slice(0, 14).join("\n")), truncated: true };
+    const truncatedDoc = remoteDiffDocument(truncatedPatch, 1, "src/remote.ts", false, "remote-snap-2");
+    const truncatedRemote = remoteDiffPage(truncatedDoc, 0, 0);
+    expect(formatHunkPatch(truncatedRemote, 0)?.partial).toBe(false);
+    expect(formatHunkPatch(truncatedRemote, 1)).toEqual({
+      partial: true,
+      text: ["@@ -20,1 +21,2 @@", " const tail = true;", "+export default tail;"].join("\n"),
+    });
+    expect(formatFilePatch(truncatedRemote)?.partial).toBe(true);
   });
 
   it("formatFilePatch 拼接完整文件头与全部块，并精确标注四种截断/分页态", () => {

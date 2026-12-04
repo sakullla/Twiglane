@@ -61,8 +61,9 @@
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
+      if ((panel ?? trigger)?.closest?.('[inert], .workbench-view[data-active="false"]')) return;
       // 存在上层确认弹窗时让出 Esc 给最上层弹窗消费。
-      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop]")) return;
+      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop], .modal-backdrop")) return;
       event.preventDefault();
       event.stopPropagation();
       close(true);

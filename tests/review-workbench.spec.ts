@@ -38,6 +38,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import ReviewCommentsDrawer from "../src/lib/components/review/ReviewCommentsDrawer.svelte";
 import ReviewOutline from "../src/lib/components/review/ReviewOutline.svelte";
 import ReviewPopover from "../src/lib/components/review/ReviewPopover.svelte";
 import ReviewSourceCard from "../src/lib/components/review/ReviewSourceCard.svelte";
@@ -768,20 +769,94 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     await fireEvent.click(toggle);
     expect(await screen.findByLabelText("意见列表")).toBeTruthy();
 
-    // 若上层存在 [data-modal-backdrop]，抽屉让出 Esc 不关闭
-    const backdrop = document.createElement("div");
-    backdrop.setAttribute("data-modal-backdrop", "");
-    document.body.appendChild(backdrop);
-    await fireEvent.keyDown(window, { key: "Escape" });
-    await tick();
-    expect(screen.queryByLabelText("意见列表")).toBeTruthy();
-    backdrop.remove();
+    // 若上层存在 [data-modal-backdrop]、.modal-backdrop、.popover 或 .context-menu，抽屉均让出 Esc 不关闭
+    for (const setup of [
+      () => {
+        const el = document.createElement("div");
+        el.setAttribute("data-modal-backdrop", "");
+        return el;
+      },
+      () => {
+        const el = document.createElement("div");
+        el.className = "modal-backdrop";
+        return el;
+      },
+      () => {
+        const el = document.createElement("div");
+        el.className = "popover";
+        return el;
+      },
+      () => {
+        const el = document.createElement("div");
+        el.className = "context-menu";
+        return el;
+      },
+    ]) {
+      const overlay = setup();
+      document.body.appendChild(overlay);
+      await fireEvent.keyDown(window, { key: "Escape" });
+      await tick();
+      expect(screen.queryByLabelText("意见列表")).toBeTruthy();
+      overlay.remove();
+    }
 
     // 无上层弹窗时按 Esc 关闭抽屉并将焦点归还给触发按钮
     await fireEvent.keyDown(window, { key: "Escape" });
     await tick();
     expect(screen.queryByLabelText("意见列表")).toBeNull();
     expect(document.activeElement).toBe(toggle);
+  });
+
+  it("ReviewCommentsDrawer 在后台非活动或处于 inert / aria-hidden / 隐藏视图内时不拦截 Esc", async () => {
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(ReviewCommentsDrawer, {
+      props: {
+        comments: [],
+        active: false,
+        onClose,
+      },
+    });
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 切回 active=true 但包裹在隐藏的 .workbench-view[data-active="false"] 中仍不拦截 Esc
+    const hiddenView = document.createElement("div");
+    hiddenView.className = "workbench-view";
+    hiddenView.setAttribute("data-active", "false");
+    document.body.appendChild(hiddenView);
+    unmount();
+
+    const hiddenDrawer = render(ReviewCommentsDrawer, {
+      target: hiddenView,
+      props: { comments: [], active: true, onClose },
+    });
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // inert 或 aria-hidden 容器内同样不拦截
+    hiddenView.setAttribute("data-active", "true");
+    hiddenView.setAttribute("inert", "");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(onClose).not.toHaveBeenCalled();
+
+    hiddenView.removeAttribute("inert");
+    hiddenView.setAttribute("aria-hidden", "true");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 恢复前台可见后 Esc 正常触发关闭
+    hiddenView.removeAttribute("aria-hidden");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    hiddenDrawer.unmount();
+    hiddenView.remove();
+    void rerender;
   });
 
   it("ReviewPopover 与 ReviewSourceCard 在上层模态弹窗打开时让出 Esc 不截获", async () => {
@@ -802,7 +877,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     expect(screen.getByRole("dialog", { name: "测试详情" })).toBeTruthy();
 
     const modalBackdrop = document.createElement("div");
-    modalBackdrop.setAttribute("data-modal-backdrop", "");
+    modalBackdrop.className = "modal-backdrop";
     document.body.appendChild(modalBackdrop);
 
     const bubbleSpy = vi.fn();
@@ -817,6 +892,28 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     }
 
     modalBackdrop.remove();
+    // 处于隐藏视图或 inert 容器中同样不截获 Esc
+    const inertWrapper = document.createElement("div");
+    inertWrapper.className = "workbench-view";
+    inertWrapper.setAttribute("data-active", "false");
+    document.body.appendChild(inertWrapper);
+    const hiddenPopover = render(ReviewPopover, {
+      target: inertWrapper,
+      props: {
+        id: "hidden-review-popover",
+        label: "后台详情",
+        text: "后台详情按钮",
+        children: content,
+      },
+    });
+    await fireEvent.click(within(inertWrapper).getByRole("button", { name: "后台详情按钮" }));
+    expect(within(inertWrapper).getByRole("dialog", { name: "后台详情" })).toBeTruthy();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(within(inertWrapper).getByRole("dialog", { name: "后台详情" })).toBeTruthy();
+    hiddenPopover.unmount();
+    inertWrapper.remove();
+
     await fireEvent.keyDown(window, { key: "Escape" });
     await tick();
     expect(screen.queryByRole("dialog", { name: "测试详情" })).toBeNull();

@@ -82,7 +82,8 @@
     return map;
   });
   let actionTitle = $derived(disabled ? disabledReason || undefined : undefined);
-  let openDisabled = $derived(recentDisabled ?? disabled);
+  // 宿主未显式传 recentDisabled 时，写入锁或通用 disabled 拦截打开最近仓库，但保留「正在读取，稍后再试」（如 SSH 连接中）改切其他仓库的能力。
+  let openDisabled = $derived(recentDisabled ?? (disabled && disabledReason !== "正在读取，稍后再试"));
 
   /** 回车打开第一条结果；Esc 只清空关键词；向下进入结果列表。 */
   function onSearchKey(event: KeyboardEvent) {
@@ -115,7 +116,7 @@
       return;
     }
     if (event.key === "ArrowDown") {
-      const target = document.getElementById("welcome-search") ?? document.querySelector<HTMLButtonElement>(".welcome-recent > button");
+      const target = document.getElementById("welcome-search") ?? document.querySelector<HTMLButtonElement>(".welcome-recent > button:not(:disabled)");
       if (!target) return;
       event.preventDefault();
       target.focus();

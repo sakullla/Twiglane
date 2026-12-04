@@ -37,6 +37,8 @@
     onCancelEdit?: () => void;
     onDelete?: (comment: ReviewComment) => void;
     onCopy?: (text: string, label: string) => void;
+    /** 所在视图是否处于活动前台；后台保活或隐藏时不拦截 Esc。 */
+    active?: boolean;
     /** 收起抽屉（覆盖层右上角的关闭按钮）；不传时不显示。 */
     onClose?: () => void;
   }
@@ -56,6 +58,7 @@
     onCancelEdit,
     onDelete,
     onCopy,
+    active = true,
     onClose,
   }: Props = $props();
 
@@ -84,12 +87,13 @@
     });
   });
 
-  // 意见抽屉支持 Esc 关闭：存在上层弹窗或抽屉内联编辑框激活时让位给内层先处理。
+  // 意见抽屉支持 Esc 关闭：后台非活动、处于 inert/隐藏容器，或存在上层弹窗/弹层/右键菜单/内联编辑框时让位。
   $effect(() => {
-    if (!onClose || typeof window === "undefined") return;
+    if (!active || !onClose || typeof window === "undefined") return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop]")) return;
+      if (host?.closest?.('[inert], [aria-hidden="true"], .workbench-view[data-active="false"]')) return;
+      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop], .modal-backdrop, .popover, .context-menu")) return;
       if (editingId !== null) return;
       const target = event.target as Element | null;
       if (target?.closest?.(".inline-comment-editor")) return;

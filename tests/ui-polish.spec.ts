@@ -860,9 +860,30 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(document.querySelector<HTMLButtonElement>(".welcome-recent > button")!.disabled).toBe(false);
       await fireEvent.keyDown(search, { key: "Enter" });
       expect(onOpen).toHaveBeenCalledWith("/work/repo-2");
+
+      // 兼容 App.svelte SSH 读取连接态：disabledReason="正在读取，稍后再试" 且未传 recentDisabled 时仍允许改切最近仓库
+      onOpen.mockClear();
+      await rerender({ disabled: true, recentDisabled: undefined, disabledReason: "正在读取，稍后再试" });
+      expect(document.querySelector<HTMLButtonElement>(".welcome-recent > button")!.disabled).toBe(false);
+      await fireEvent.keyDown(search, { key: "Enter" });
+      expect(onOpen).toHaveBeenCalledWith("/work/repo-2");
+
+      // 写入锁（正在写入，稍后再试）仍严格拦截点击与回车
+      onOpen.mockClear();
+      await rerender({ disabled: true, recentDisabled: undefined, disabledReason: "正在写入，稍后再试" });
+      expect(document.querySelector<HTMLButtonElement>(".welcome-recent > button")!.disabled).toBe(true);
+      await fireEvent.keyDown(search, { key: "Enter" });
+      expect(onOpen).not.toHaveBeenCalled();
+
+      // 无搜索框且最近仓库禁用时，操作卡 ArrowDown 不聚焦到禁用的最近仓库行
+      await rerender({ recent: recent.slice(0, 2), disabled: false, recentDisabled: true });
+      const firstAction = document.querySelector<HTMLButtonElement>(".welcome-actions > .action-card")!;
+      firstAction.focus();
+      await fireEvent.keyDown(firstAction, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(firstAction);
     });
 
-    it("StatusBar 健康点可键盘聚焦，降级时回车/空格触发刷新，正常态可展开可读说明", async () => {
+    it("StatusBar 健康点在降级/警告态聚焦时即显可读说明，失焦或 Esc 收起且 Enter/Space 仍可触发刷新", async () => {
       const onRefresh = vi.fn();
       const { rerender } = render(StatusBar, {
         props: {
@@ -876,15 +897,34 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(healthBtn.tagName).toBe("BUTTON");
       expect(healthBtn.getAttribute("title")).toBe("文件监听已降级，改动可能需要手动刷新");
 
+      // 聚焦降级健康点时立即展示状态说明，不依赖鼠标悬停
+      await fireEvent.focus(healthBtn);
+      expect(document.querySelector(".sb-health-note")?.textContent).toBe("文件监听已降级，改动可能需要手动刷新");
+
+      // 失焦收起说明，再次聚焦后仍可按 Enter / Space 触发手动刷新
+      await fireEvent.blur(healthBtn);
+      expect(document.querySelector(".sb-health-note")).toBeNull();
+
       healthBtn.focus();
+      await fireEvent.focus(healthBtn);
       expect(document.activeElement).toBe(healthBtn);
       await fireEvent.keyDown(healthBtn, { key: "Enter" });
       expect(onRefresh).toHaveBeenCalledTimes(1);
       await fireEvent.keyDown(healthBtn, { key: " " });
       expect(onRefresh).toHaveBeenCalledTimes(2);
 
-      await rerender({ hasRepo: true, degraded: false, onRefresh });
+      // 后台有警告时聚焦同样立即显说明，Esc 收起
+      await rerender({ hasRepo: true, degraded: false, warning: "磁盘写入受限", onRefresh });
+      const warnBtn = screen.getByRole("button", { name: "后台有警告：磁盘写入受限" });
+      await fireEvent.focus(warnBtn);
+      expect(document.querySelector(".sb-health-note")?.textContent).toBe("后台有警告：磁盘写入受限");
+      await fireEvent.keyDown(warnBtn, { key: "Escape" });
+      expect(document.querySelector(".sb-health-note")).toBeNull();
+
+      await rerender({ hasRepo: true, degraded: false, warning: null, onRefresh });
       const okBtn = screen.getByRole("button", { name: "后台运行正常" });
+      await fireEvent.focus(okBtn);
+      expect(document.querySelector(".sb-health-note")).toBeNull();
       await fireEvent.keyDown(okBtn, { key: "Enter" });
       expect(document.querySelector(".sb-health-note")?.textContent).toBe("后台运行正常");
       await fireEvent.keyDown(okBtn, { key: "Escape" });
@@ -915,6 +955,8 @@ describe("UI/UX 交互与视觉细节", () => {
 
       // Toast 避让终端与三条 @container 修复
       expect(componentsCss).toMatch(/data-terminal-open="true"[\s\S]*--terminal-toast-offset/);
+      expect(reviewCss).toMatch(/data-terminal-open="true"[\s\S]*--terminal-toast-offset/);
+      expect(reviewCss).not.toMatch(/:root:has\(\.workbench-view\[data-active="true"\] \.review-completion\):not\(:has\(\[data-modal-backdrop\]\)\):not\(:has\(\.modal-fill\)\) \.toasts\s*\{[^}]*--terminal-toast-offset/);
       expect(componentsCss).toContain("container-name: file-content;");
       expect(componentsCss).toContain("@container file-content (max-width: 520px)");
       expect(componentsCss).toContain("@container review (max-width: 720px)");

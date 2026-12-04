@@ -1428,6 +1428,7 @@
         </div>
         {#if !block && commentsOpen}
           <ReviewCommentsDrawer
+            active={detailActive}
             {comments}
             stale={staleComments}
             focusId={drawerFocus}

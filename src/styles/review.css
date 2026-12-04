@@ -141,8 +141,10 @@
 .review-completion-details { margin: 0; padding: var(--space-8) 0 0 var(--space-16); border-top: 1px solid var(--border); color: var(--fg-muted); }
 
 /* 审查视图里提示条升到完成栏上方：失败提示不能盖住「重试送回 / 返回 Cliora」。完成栏只有一行；
-   底部终端同时展开时取更高者以避让终端；有弹窗时仍按弹窗的位置规则。 */
-:root:has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: max(calc(44px + 52px), calc(44px + var(--terminal-toast-offset, 0px))); }
+   底部终端同时展开时（带 data-terminal-open="true"）再按终端高度抬升，关闭后不继承残留变量；有弹窗时仍按弹窗的位置规则。 */
+:root:has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: calc(44px + 52px); }
+:root[data-terminal-open="true"]:has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts,
+:root:has([data-terminal-open="true"]):has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: max(calc(44px + 52px), calc(44px + var(--terminal-toast-offset, 240px))); }
 
 /* 关闭确认里的复制动作 */
 .review-close-copy { display: flex; flex-wrap: wrap; gap: var(--space-8); margin-top: var(--space-8); }

@@ -114,6 +114,9 @@
     aria-expanded={!canRefreshFromHealth ? healthTipOpen : undefined}
     title={healthText}
     onclick={onHealthActivate}
+    onfocus={() => {
+      if (degraded || warning) healthTipOpen = true;
+    }}
     onblur={() => (healthTipOpen = false)}
     onkeydown={(event) => {
       if (event.key === "Enter" || event.key === " ") {

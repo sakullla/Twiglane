@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet } from "svelte";
@@ -5,7 +7,7 @@ import { createRawSnippet } from "svelte";
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
 
 import { ALT_LABEL, MODIFIER_LABEL } from "../src/lib/brand";
-import { codePrefs, diffRowHeight, resetCodePrefs, setCodeFontSize, setDiffLayout } from "../src/lib/code-prefs.svelte";
+import { codePrefs, diffRowHeight, resetCodePrefs, setCodeFontSize, setDiffLayout, setDiffWrap } from "../src/lib/code-prefs.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import FileSearch from "../src/lib/components/FileSearch.svelte";
 import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
@@ -216,6 +218,139 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const disabledHunk = screen.getByRole("menuitem", { name: /复制此块差异/ });
     expect(disabledHunk.getAttribute("aria-disabled")).toBe("true");
     expect(disabledHunk.textContent).toContain("在某个改动块上右键");
+  });
+
+  it("二进制文件与空差异区域右键弹出菜单，Patch 与文件差异复制项均禁用并说明对应原因", async () => {
+    const { container, rerender } = render(DiffView, {
+      props: diffProps({
+        diff: makeDiff({ binary: true, lines: [], totalLines: 0, hunks: [] }),
+      }),
+    });
+
+    const describedText = (el: HTMLElement) => {
+      const id = el.getAttribute("aria-describedby");
+      return (id ? document.getElementById(id)?.textContent : "") ?? "";
+    };
+    const binaryEmpty = container.querySelector<HTMLElement>("[data-diff-binary]")!;
+    await fireEvent.contextMenu(binaryEmpty, { clientX: 40, clientY: 40 });
+    const binaryHunkItem = screen.getByRole("menuitem", { name: /复制此块差异/ });
+    const binaryFileItem = screen.getByRole("menuitem", { name: /复制当前文件差异/ });
+    expect(binaryHunkItem.getAttribute("aria-disabled")).toBe("true");
+    expect(binaryFileItem.getAttribute("aria-disabled")).toBe("true");
+    expect(describedText(binaryHunkItem)).toContain("二进制文件没有文本差异可复制");
+    expect(binaryFileItem.textContent).toContain("二进制文件没有文本差异可复制");
+    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    await rerender(
+      diffProps({
+        diff: makeDiff({ binary: false, lines: [], totalLines: 0, hunks: [] }),
+      }),
+    );
+    const emptyBox = container.querySelector<HTMLElement>("[data-diff-empty]")!;
+    await fireEvent.contextMenu(emptyBox, { clientX: 40, clientY: 40 });
+    const emptyHunkItem = screen.getByRole("menuitem", { name: /复制此块差异/ });
+    const emptyFileItem = screen.getByRole("menuitem", { name: /复制当前文件差异/ });
+    expect(emptyHunkItem.getAttribute("aria-disabled")).toBe("true");
+    expect(emptyFileItem.getAttribute("aria-disabled")).toBe("true");
+    expect(describedText(emptyHunkItem)).toContain("当前没有可复制的差异");
+    expect(emptyFileItem.textContent).toContain("当前没有可复制的差异");
+  });
+
+  it("换行模式下按真实 scrollHeight 与 DOM offsetTop 计算滚动边界、键盘滚动、块跳转与嵌入偏移", async () => {
+    const twoHunks: DiffLine[] = [
+      { kind: "hunk", text: "@@ -1,2 +1,2 @@ fn first()", oldNo: null, newNo: null, hunkIndex: 0 },
+      { kind: "del", text: "-old long line 1", oldNo: 1, newNo: null, hunkIndex: 0 },
+      { kind: "add", text: "+new very long wrapped line 1", oldNo: null, newNo: 1, hunkIndex: 0 },
+      { kind: "context", text: " middle", oldNo: 2, newNo: 2, hunkIndex: 0 },
+      { kind: "hunk", text: "@@ -20,2 +20,2 @@ fn second()", oldNo: null, newNo: null, hunkIndex: 1 },
+      { kind: "del", text: "-old long line 2", oldNo: 20, newNo: null, hunkIndex: 1 },
+      { kind: "add", text: "+new very long wrapped line 2", oldNo: null, newNo: 20, hunkIndex: 1 },
+    ];
+    const diff = makeDiff({
+      lines: twoHunks,
+      totalLines: twoHunks.length,
+      hunks: [
+        { index: 0, header: "@@ -1,2 +1,2 @@ fn first()", startLine: 0, lineCount: 4, complete: true, stageable: true },
+        { index: 1, header: "@@ -20,2 +20,2 @@ fn second()", startLine: 4, lineCount: 3, complete: true, stageable: true },
+      ],
+    });
+    setDiffWrap(true);
+    const { container } = render(DiffView, { props: diffProps({ diff }) });
+    const scroller = container.querySelector<HTMLElement>(".diff-scroll.diff-wrap")!;
+    // 共 7 行（7 * 18 = 126px < viewport 200px），但折行后真实 scrollHeight = 520px，第二块位于 320px。
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 520 });
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-row-index]")];
+    const mockTops = [0, 36, 120, 260, 320, 380, 460];
+    rows.forEach((row, idx) => {
+      Object.defineProperty(row, "offsetTop", { configurable: true, value: mockTops[idx] ?? idx * 20 });
+    });
+    // 触发一次字号更新以刷新 wrapLayoutVersion（模拟 ResizeObserver 重排完成后）。
+    setCodeFontSize(13);
+    setCodeFontSize(12);
+
+    const nextBtn = screen.getByRole("button", { name: "下一处改动" }) as HTMLButtonElement;
+    const prevBtn = screen.getByRole("button", { name: "上一处改动" }) as HTMLButtonElement;
+    await waitFor(() => expect(nextBtn.disabled).toBe(false));
+
+    // 键盘 End 可滚到真实最大行程 520 - 200 = 320，而不是被 total * rowHeight 钳成 0。
+    await fireEvent.keyDown(scroller, { key: "End" });
+    expect(scroller.scrollTop).toBe(320);
+
+    // 在底部点击「上一处改动」应向上回到第一块（0），绝不向下误跳。
+    await fireEvent.click(prevBtn);
+    expect(scroller.scrollTop).toBe(0);
+
+    // 再点击「下一处改动」准确落到第二块实测 offsetTop（320）。
+    await fireEvent.click(nextBtn);
+    expect(scroller.scrollTop).toBe(320);
+
+    // 嵌入块在换行模式下向 MultiFileDiff 上报实测 DOM offsetTop。
+    const onHunkOffsets = vi.fn();
+    const embedded = render(DiffView, {
+      props: diffProps({ diff, embedded: true, onHunkOffsets }),
+    });
+    const embeddedRows = [...embedded.container.querySelectorAll<HTMLElement>("[data-row-index]")];
+    embeddedRows.forEach((row, idx) => {
+      Object.defineProperty(row, "offsetTop", { configurable: true, value: mockTops[idx] ?? idx * 20 });
+    });
+    setCodeFontSize(13);
+    await waitFor(() => expect(onHunkOffsets).toHaveBeenLastCalledWith([0, 320]));
+  });
+
+  it("components.css 层叠顺序保障：.diff-scroll.diff-wrap 的自适应高度覆盖 .diff.dense 固定单行高", () => {
+    const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8");
+    const denseSideCellIdx = css.indexOf(".diff.dense .side-cell { height: var(--diff-row-height); }");
+    const denseLnIdx = css.indexOf(".diff.dense .diff-line .ln, .diff.dense .side-cell .ln { height: var(--diff-row-height);");
+    const wrapSideCellIdx = css.indexOf(".diff.dense .diff-scroll.diff-wrap .side-cell");
+    const wrapLnIdx = css.indexOf(".diff.dense .diff-scroll.diff-wrap .diff-line .ln");
+    expect(denseSideCellIdx).toBeGreaterThan(-1);
+    expect(denseLnIdx).toBeGreaterThan(-1);
+    expect(wrapSideCellIdx).toBeGreaterThan(denseSideCellIdx);
+    expect(wrapLnIdx).toBeGreaterThan(denseLnIdx);
+  });
+
+  it("防滚动闪字：嵌入块 ≤400 行整块直出不挂滚动监听，长文件保留充足虚拟 overscan", async () => {
+    const host = document.createElement("div");
+    host.getBoundingClientRect = () =>
+      ({ top: 0, height: 600, bottom: 600, left: 0, right: 800, width: 800, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const addSpy = vi.spyOn(host, "addEventListener");
+    const medium = makeLargeDiff(249); // 1 hunk + 249 lines = 250 rows (<= 400)
+    const emb = render(DiffView, {
+      props: diffProps({ embedded: true, scrollHost: host, diff: medium }),
+    });
+    await waitFor(() => expect(emb.container.querySelectorAll("[data-diff-row]").length).toBe(250));
+    expect(addSpy.mock.calls.some(([type]) => type === "scroll")).toBe(false);
+    emb.unmount();
+
+    // 独立长文件使用 36 行 overscan，视口 200px（~12 行）时一次至少预渲染 ≥45 行。
+    const large = makeLargeDiff(200);
+    const standalone = render(DiffView, { props: diffProps({ diff: large }) });
+    const scroller = standalone.container.querySelector<HTMLElement>(".diff-scroll")!;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
+    scroller.scrollTop = 18;
+    await fireEvent.scroll(scroller);
+    expect(standalone.container.querySelectorAll("[data-diff-row]").length).toBeGreaterThanOrEqual(45);
   });
 
   it("独立模式未传 onCopyText 时走剪贴板降级，失败时给出可见错误提示而非静默吞错", async () => {

@@ -8,7 +8,7 @@
   import { createQuietActivity } from "../quiet-activity";
   import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
   import { codePrefs, diffRowHeight, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
-  import { CONTEXT_EXPAND_STEP, HUNK_LAST, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
+  import { CONTEXT_EXPAND_STEP, HUNK_FIRST, HUNK_LAST, HUNK_NONE, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
   import { clearDiffFilterRules, DEFAULT_WHITESPACE_MODE, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
@@ -201,6 +201,10 @@
   let rowHeight = $derived(diffRowHeight(codePrefs.fontSize));
   /** 自动换行保护上限（对齐 FileContent）：超过时自动回退虚拟不换行并就地说明。 */
   const DIFF_WRAP_LIMIT = 2000;
+  /** 虚拟滚动上下各多预渲染的行数（~650px），消除 macOS WebKit 异步滚动时的逐行闪出。 */
+  const DIFF_OVERSCAN = 36;
+  /** 嵌入多文件块在行数 ≤ 400 时直接整块渲染、不挂每帧滚动裁剪，避免连续滚动时闪字。 */
+  const EMBEDDED_FULL_RENDER_LIMIT = 400;
 
   let {
     onGeneration,
@@ -473,15 +477,18 @@
     return y <= edge ? y : Math.max(edge, y - inlineGap);
   }
 
-  /** 最大滚动位置（像素坐标）：代码行加上意见行的高度。 */
+  /** 最大滚动位置（像素坐标）：换行模式取容器真实 scrollHeight，其余按固定行高 + 意见行高度算。 */
   function maxScrollFor(height: number): number {
+    if (wrapping && scroller && scroller.scrollHeight > 0) {
+      return Math.max(0, scroller.scrollHeight - Math.max(0, height));
+    }
     return Math.max(0, total * rowHeight + inlineGap - Math.max(0, height));
   }
 
-  /** 按行滚动：意见行打开时上限加上它的高度，键盘仍能到达最后一行。 */
+  /** 按行滚动：换行模式或意见行打开时均按真实最大滚动行程钳位，键盘始终能滚到底部。 */
   function scrollRowsBy(delta: number, height: number): number {
     if (total <= 0) return 0;
-    if (inlineGap === 0) return scrollByRows(scrollTop, delta, total, height, rowHeight);
+    if (!wrapping && inlineGap === 0) return scrollByRows(scrollTop, delta, total, height, rowHeight);
     const next = scrollTop + delta * rowHeight;
     const max = maxScrollFor(height);
     return next <= 0 ? 0 : next >= max ? max : next;
@@ -536,17 +543,87 @@
   let canWrap = $derived(total <= DIFF_WRAP_LIMIT);
   let wrapFallback = $derived(wrapRequested && !canWrap && total > 0);
   let wrapping = $derived(wrapRequested && canWrap);
+  /** 换行流式排版后的版本号：宽度、字号、行数或内容高度变化时递增，驱动块导航与嵌入偏移重测。 */
+  let wrapLayoutVersion = $state(0);
+
+  $effect(() => {
+    const isWrap = wrapping;
+    const node = scroller;
+    void total;
+    void renderMode;
+    void rowHeight;
+    void paneWidth;
+    void inlineIndex;
+    void inlineHeight;
+    if (!isWrap || !node) return;
+    const bump = () => {
+      wrapLayoutVersion += 1;
+    };
+    void tick().then(bump);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(bump);
+    observer.observe(node);
+    if (node.firstElementChild) observer.observe(node.firstElementChild);
+    return () => observer.disconnect();
+  });
 
   function rowTopActual(index: number): number {
     if (wrapping && scroller) {
       const el = scroller.querySelector<HTMLElement>(`[data-row-index="${index}"]`);
-      if (el) return el.offsetTop;
+      if (el && (el.offsetTop > 0 || index === 0)) return el.offsetTop;
     }
     return rowTop(index);
   }
 
+  /** 换行模式下按实测 DOM offsetTop（像素坐标）判定上一处 / 下一处改动块，不受单行高度假定限制。 */
+  function wrapHunkJump(scrollY: number) {
+    if (hunkIndexes.length === 0) {
+      return {
+        current: -1,
+        total: 0,
+        prevReason: HUNK_NONE,
+        nextReason: HUNK_NONE,
+        prevRow: null as number | null,
+        nextRow: null as number | null,
+        prevTop: null as number | null,
+        nextTop: null as number | null,
+      };
+    }
+    const tops = hunkIndexes.map((row) => rowTopActual(row));
+    const align = Math.max(2, rowHeight * 0.35);
+    const maxPx = viewport > 0 ? maxScrollFor(viewport) : Number.POSITIVE_INFINITY;
+    const canReach = (y: number) => Math.abs(Math.min(y, maxPx) - scrollY) > align;
+    let current = -1;
+    for (let i = 0; i < tops.length; i += 1) {
+      if (tops[i] <= scrollY + align) current = i;
+      else break;
+    }
+    const aligned = current >= 0 && tops[current] >= scrollY - align;
+    let prevIdx: number | null = current < 0 ? null : aligned ? (current > 0 ? current - 1 : null) : current;
+    let nextIdx: number | null = null;
+    for (let i = 0; i < tops.length; i += 1) {
+      if (tops[i] > scrollY + align) {
+        nextIdx = i;
+        break;
+      }
+    }
+    if (prevIdx !== null && !canReach(tops[prevIdx])) prevIdx = null;
+    if (nextIdx !== null && !canReach(tops[nextIdx])) nextIdx = null;
+    return {
+      current,
+      total: hunkIndexes.length,
+      prevReason: prevIdx === null ? HUNK_FIRST : null,
+      nextReason: nextIdx === null ? HUNK_LAST : null,
+      prevRow: prevIdx === null ? null : hunkIndexes[prevIdx],
+      nextRow: nextIdx === null ? null : hunkIndexes[nextIdx],
+      prevTop: prevIdx === null ? null : tops[prevIdx],
+      nextTop: nextIdx === null ? null : tops[nextIdx],
+    };
+  }
+
   let hunkState = $derived.by(() => {
-    const state = hunkJump(hunkIndexes, contentTop, rowHeight, hunkMax);
+    void wrapLayoutVersion;
+    const state = wrapping ? wrapHunkJump(scrollTop) : hunkJump(hunkIndexes, contentTop, rowHeight, hunkMax);
     if (moreToRead && state.nextRow === null && (state.nextReason === HUNK_LAST || state.total === 0)) {
       return { ...state, nextReason: loading ? "正在读取后续内容" : null };
     }
@@ -568,12 +645,13 @@
   let gutter = $state(0);
   /** 哪一栏放不下：都放得下时不画滚动条那一行。 */
   let overflow = $state({ left: false, right: false });
+  let embeddedFullRender = $derived(embedded && total <= EMBEDDED_FULL_RENDER_LIMIT && hostHeight > 0);
   let range = $derived(
     embedded
-      ? visibleRange(total, rowSpace(hostTop), hostHeight, rowHeight)
-      : visibleRange(total, rowSpace(scrollTop), viewport > 0 ? viewport : scrollTop > 0 ? rowHeight : 0, rowHeight),
+      ? visibleRange(total, rowSpace(hostTop), hostHeight, rowHeight, DIFF_OVERSCAN)
+      : visibleRange(total, rowSpace(scrollTop), viewport > 0 ? viewport : scrollTop > 0 ? rowHeight : 0, rowHeight, DIFF_OVERSCAN),
   );
-  let displayRange = $derived(wrapping ? { start: 0, end: total } : range);
+  let displayRange = $derived(wrapping || embeddedFullRender ? { start: 0, end: total } : range);
 
   /* 意见行刚出现（或换了位置）时，若锚点行与编辑器不同屏，把锚点行滚到视口上部三分之一处。 */
   let inlineSeen = "";
@@ -1431,11 +1509,13 @@
     const targetHunkIndex = line?.hunkIndex ?? hunk?.index ?? null;
     const hunkPatch = formatHunkPatch(currentDiff, targetHunkIndex);
     const filePatch = formatFilePatch(currentDiff);
-    const noTextDiffReason = !currentDiff || currentDiff.lines.length === 0
+    const noTextDiffReason = !currentDiff
       ? "当前没有可复制的差异"
       : currentDiff.binary
         ? "二进制文件没有文本差异可复制"
-        : undefined;
+        : currentDiff.lines.length === 0
+          ? "当前没有可复制的差异"
+          : undefined;
     const hunkPatchReason = noTextDiffReason ?? (hunkPatch ? undefined : "在某个改动块上右键才能复制此块差异");
     const filePatchReason = noTextDiffReason ?? (filePatch ? undefined : "当前没有可复制的差异");
     const entries: ContextMenuEntry[] = [
@@ -1554,6 +1634,12 @@
       }
     }
     menu = { x: point.x, y: point.y, entries, label: "差异操作" };
+  }
+
+  function onNonTextContextMenu(event: MouseEvent): void {
+    if (!selection) return;
+    event.preventDefault();
+    openMenu(event, { x: event.clientX, y: event.clientY });
   }
 
   const CODE_KINDS = new Set(["add", "del", "context"]);
@@ -1709,13 +1795,18 @@
   $effect(() => {
     const host = scrollHost;
     const node = scroller;
-    if (!embedded || !host || !node) return;
+    if (!embedded || !host || !node || wrapping || embeddedFullRender) return;
+    const quantize = Math.max(1, rowHeight * 8);
     const sync = () => {
       const outer = host.getBoundingClientRect();
-      hostTop = Math.max(0, outer.top - node.getBoundingClientRect().top);
-      hostHeight = outer.height;
+      const nextTop = Math.max(0, outer.top - node.getBoundingClientRect().top);
+      if (nextTop === 0 || Math.abs(nextTop - hostTop) >= quantize) {
+        hostTop = nextTop;
+      }
+      if (outer.height !== hostHeight) hostHeight = outer.height;
     };
     sync();
+    if (total <= EMBEDDED_FULL_RENDER_LIMIT && hostHeight > 0) return;
     host.addEventListener("scroll", sync, { passive: true });
     // 上方的块变高时本块被推走，但外层并没有滚动，所以连内容列表一起观察。
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
@@ -1751,7 +1842,7 @@
   trackCodeScroll(
     () => (wrapping ? null : scroller),
     () => ruler,
-    () => [selectionKey, renderMode, range.start, range.end, rowHeight],
+    () => [selectionKey, renderMode, displayRange.start, displayRange.end, rowHeight],
     () => codeSize,
   );
 
@@ -1998,7 +2089,19 @@
   $effect(() => {
     const report = onHunkOffsets;
     if (!report || !embedded) return;
-    const offsets = hunkIndexes.map((row) => rowTop(row));
+    const rowsToMeasure = hunkIndexes;
+    const isWrap = wrapping;
+    void rowHeight;
+    void paneWidth;
+    void wrapLayoutVersion;
+    if (isWrap) {
+      void tick().then(() => {
+        if (onHunkOffsets !== report) return;
+        report(rowsToMeasure.map((row) => rowTopActual(row)));
+      });
+      return;
+    }
+    const offsets = rowsToMeasure.map((row) => rowTop(row));
     untrack(() => report(offsets));
   });
 
@@ -2089,9 +2192,12 @@
     let next: number;
     if (findCursor < 0) {
       // 第一次从当前阅读位置往下（或往上）找，而不是抽回文件开头。嵌入块的阅读位置是外层视口顶。
-      const at = embedded ? hostTop : scrollTop;
-      if (direction > 0) next = findRows.findIndex((row) => rowTop(row) >= at);
-      else next = lastIndexWhere(findRows, (row) => rowTop(row) <= at);
+      const at =
+        embedded && scrollHost && scroller
+          ? Math.max(0, scrollHost.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
+          : scrollTop;
+      if (direction > 0) next = findRows.findIndex((row) => rowTopActual(row) >= at);
+      else next = lastIndexWhere(findRows, (row) => rowTopActual(row) <= at);
       if (next < 0) next = direction > 0 ? 0 : count - 1;
     } else {
       next = (findCursor + direction + count) % count;
@@ -2236,6 +2342,22 @@
 
   /** 按下时再算一次：滚动可能刚发生，不能用上报那一刻的行号。 */
   function jump(direction: -1 | 1) {
+    if (wrapping) {
+      const state = wrapHunkJump(scrollTop);
+      const targetTop = direction < 0 ? state.prevTop : state.nextTop;
+      if (targetTop === null) {
+        if (direction > 0 && moreToRead && !loading && !pendingNext) {
+          pendingNext = true;
+          clearTimeout(pendingTimer);
+          pendingTimer = setTimeout(() => (pendingNext = false), 15_000);
+          onLoadMore();
+        }
+        return;
+      }
+      const max = viewport > 0 ? maxScrollFor(viewport) : Number.POSITIVE_INFINITY;
+      applyScroll(Math.min(targetTop, max));
+      return;
+    }
     const state = hunkJump(hunkIndexes, rowSpace(scrollTop), rowHeight, hunkMax);
     const row = direction < 0 ? state.prevRow : state.nextRow;
     if (row === null) {
@@ -2249,7 +2371,7 @@
       return;
     }
     const max = viewport > 0 ? maxScrollFor(viewport) : Number.POSITIVE_INFINITY;
-    applyScroll(Math.min(rowTopActual(row), max));
+    applyScroll(Math.min(rowTop(row), max));
   }
 
   /** 续读到了新的行（或读取结束）后，接着完成那一次「下一处」；仍没有就再读下一页。 */
@@ -2728,10 +2850,12 @@
       <p>{selection.path}</p>
     </div>
   {:else if currentDiff?.preview}
-    <BinaryPreview sources={currentDiff.preview} generation={currentDiff.generation} {disabled} {onGeneration} />
+    <div class="diff-preview-host" role="presentation" oncontextmenu={onNonTextContextMenu}>
+      <BinaryPreview sources={currentDiff.preview} generation={currentDiff.generation} {disabled} {onGeneration} />
+    </div>
   {:else if currentDiff?.binary}
     {@const size = binarySizeText(currentDiff.oldSize, currentDiff.newSize)}
-    <div class="empty" role="status">
+    <div class="empty" role="status" data-diff-binary oncontextmenu={onNonTextContextMenu}>
       <span class="empty-icon"><Icon name="file" size={24} /></span>
       <strong>二进制文件有变动</strong>
       {#if size}<p class="binary-size">{size.text}{#if currentDiff.oldSize != null && currentDiff.newSize != null}<span class="binary-delta">{sizeDelta(currentDiff.oldSize, currentDiff.newSize)}</span>{/if}</p>{/if}
@@ -2744,13 +2868,13 @@
       {/if}
     </div>
   {:else if metaOnly}
-    <div class="empty" role="status">
+    <div class="empty" role="status" oncontextmenu={onNonTextContextMenu}>
       <span class="empty-icon"><Icon name="file" size={24} /></span>
       <strong>只有文件属性变化</strong>
       <p>{shown.meta.join("；")}</p>
     </div>
   {:else if filteredAll}
-    <div class="empty" role="status" data-diff-filtered>
+    <div class="empty" role="status" data-diff-filtered oncontextmenu={onNonTextContextMenu}>
       <span class="empty-icon"><Icon name="filter" size={24} /></span>
       <strong>差异已被当前过滤条件隐藏</strong>
       <p>{whitespaceFilter.hunks.size} 个改动块按「{activeFilterSummary}」没有显示。</p>
@@ -2759,7 +2883,7 @@
       </button>
     </div>
   {:else if !currentDiff || (currentDiff.lines.length === 0 && currentDiff.totalLines === 0)}
-    <div class="empty" role="status">
+    <div class="empty" role="status" data-diff-empty oncontextmenu={onNonTextContextMenu}>
       <span class="empty-icon"><Icon name="file" size={24} /></span>
       <strong>没有文本差异</strong>
       <p>{selection.path}</p>

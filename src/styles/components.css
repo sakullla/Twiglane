@@ -889,22 +889,7 @@
 .diff-scroll.with-overview .diff-line,
 .diff-scroll.with-overview .side-row { padding-right: 18px; }
 .diff-scroll.with-overview .diff-inline-comment { padding-right: calc(var(--space-12) + 18px); }
-/* 差异自动换行：在可见行数 ≤2000 时切入流式折行模式，统一与并排同行等高自然折行。 */
-.diff-scroll.diff-wrap { overflow-x: hidden; }
-.diff-scroll.diff-wrap .virtual-space { width: 100%; min-width: 0; }
-.diff-scroll.diff-wrap .code-stage { position: static; width: 100%; height: auto; }
-.diff-scroll.diff-wrap .diff-line,
-.diff-scroll.diff-wrap .side-row { position: relative; left: auto; right: auto; height: auto; min-height: var(--diff-row-height); align-items: start; white-space: pre-wrap; overflow: visible; }
-.diff-scroll.diff-wrap .side-row { align-items: stretch; }
-.diff-scroll.diff-wrap .diff-line .ln,
-.diff-scroll.diff-wrap .side-cell .ln { height: auto; min-height: var(--diff-row-height); align-self: stretch; }
-.diff-scroll.diff-wrap .diff-line .code,
-.diff-scroll.diff-wrap .side-cell .code { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-scroll.diff-wrap .code-in { transform: none !important; white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff-scroll.diff-wrap .side-cell { height: auto; min-height: var(--diff-row-height); overflow: visible; align-items: start; }
-.diff-scroll.diff-wrap .side-hunk,
-.diff-scroll.diff-wrap .side-expand { align-items: center; }
-.diff-scroll.diff-wrap .diff-inline-comment { position: relative; top: auto; }
+.diff-preview-host { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .diff-line, .side-row { position: absolute; left: 0; right: 0; display: grid; align-items: center; font-family: var(--mono); font-size: var(--code-font-size); line-height: var(--diff-row-height); white-space: pre; }
 .diff-line:not(.hunk):not(.add):not(.del):not(.picked):hover { background: var(--hover); }
 .diff-line:not(.hunk):not(.add):not(.del):not(.picked):hover .ln, .side-cell:not(.hunk):not(.meta):not(.blank):not(.add):not(.del):not(.picked):hover .ln { color: var(--fg-muted); }
@@ -2504,6 +2489,25 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .diff.dense .diff-line .code { padding-left: var(--space-12); padding-right: var(--space-12); }
 .diff.dense .side-cell .code { padding: 0 var(--space-12) 0 10px; }
 .diff.dense .hunk-btn { height: 18px !important; padding: 0 10px !important; font-size: var(--text-xs) !important; line-height: 18px; }
+/* 差异自动换行（置于 .diff.dense 之后并覆盖其固定行高）：可见行数 ≤2000 时流式折行，统一与并排行号列和双栏自适应等高。 */
+.diff-scroll.diff-wrap { overflow-x: hidden; }
+.diff-scroll.diff-wrap .virtual-space { width: 100%; min-width: 0; }
+.diff-scroll.diff-wrap .code-stage { position: static; width: 100%; height: auto; }
+.diff-scroll.diff-wrap .diff-line,
+.diff-scroll.diff-wrap .side-row { position: relative; left: auto; right: auto; height: auto; min-height: var(--diff-row-height); align-items: start; white-space: pre-wrap; overflow: visible; }
+.diff-scroll.diff-wrap .side-row { align-items: stretch; }
+.diff.dense .diff-scroll.diff-wrap .diff-line .ln,
+.diff.dense .diff-scroll.diff-wrap .side-cell .ln,
+.diff-scroll.diff-wrap .diff-line .ln,
+.diff-scroll.diff-wrap .side-cell .ln { height: auto; min-height: var(--diff-row-height); align-self: stretch; }
+.diff-scroll.diff-wrap .diff-line .code,
+.diff-scroll.diff-wrap .side-cell .code { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-scroll.diff-wrap .code-in { transform: none !important; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff.dense .diff-scroll.diff-wrap .side-cell,
+.diff-scroll.diff-wrap .side-cell { height: auto; min-height: var(--diff-row-height); overflow: visible; align-items: start; }
+.diff-scroll.diff-wrap .side-hunk,
+.diff-scroll.diff-wrap .side-expand { align-items: center; }
+.diff-scroll.diff-wrap .diff-inline-comment { position: relative; top: auto; }
 
 /* ---------- 文件视图：按需目录树 + 只读内容 ---------- */
 /* 目录树与列表共用同一套固定行高：行是绝对定位的，虚拟窗口按 FILE_ROW_HEIGHT 算。 */

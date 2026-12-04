@@ -122,8 +122,8 @@
 
   /** 同时在途的差异读取数：选 100 个文件也不会一次把读取通道占满。 */
   const MAX_CONCURRENT = 3;
-  /** 视口上下各多留一屏左右，滚动时内容已经就绪。 */
-  const OVERSCAN = 600;
+  /** 视口上下各多留两屏左右，减少连续滚动时块卸载重建带来的闪字。 */
+  const OVERSCAN = 1200;
   const BLOCK_GAP = 8;
   const HEAD_HEIGHT = 40;
   /** 还没渲染过的块按这个高度占位，真实高度由 ResizeObserver 写回。 */

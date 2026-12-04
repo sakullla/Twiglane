@@ -821,7 +821,8 @@ describe("Markdown 阅读接入", () => {
       const firstTop = Number.parseFloat(rows[0].style.top);
       const lastTop = Number.parseFloat(rows[rows.length - 1].style.top);
       expect(firstTop).toBeLessThanOrEqual(restored.scrollTop);
-      expect(restored.scrollTop - firstTop).toBeLessThanOrEqual(240);
+      // FileContent 预取缓冲区（CODE_OVERSCAN = 32 行 × 20px = 640px）用于消除滚动闪字。
+      expect(restored.scrollTop - firstTop).toBeLessThanOrEqual(640);
       expect(lastTop + 20).toBeGreaterThanOrEqual(restored.scrollTop + viewport);
     });
 

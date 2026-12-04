@@ -2497,6 +2497,7 @@
                 fileCount={multiFiles.length}
                 onRetry={() => (multiDiffRetry += 1)}
                 {onHunkNav}
+                onCopyText={(text, what) => void copyText(text, what)}
               />
             {/if}
           </div>

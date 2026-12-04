@@ -423,7 +423,8 @@
   const codeTexts = $derived(lines);
   const ruler = $derived(codeRuler(codeTexts));
   const codeSize = $derived(codeContentSize(codeTexts));
-  let range = $derived(visibleRange(lines.length, scrollTop, viewport, rowHeight));
+  const CODE_OVERSCAN = 32;
+  let range = $derived(visibleRange(lines.length, scrollTop, viewport, rowHeight, CODE_OVERSCAN));
   let canWrap = $derived(lines.length <= WRAP_LIMIT);
 
   trackCodeScroll(

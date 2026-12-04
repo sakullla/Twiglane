@@ -17,6 +17,7 @@ import {
 } from "../src/lib/review-comments.svelte";
 import { api } from "../src/lib/api";
 import { createReviewActions, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
+import { resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
 import {
   defaultWorkbenchState,
   forgetWorkbenchState,
@@ -37,6 +38,7 @@ const A = "6f1a2b3c-4d5e-4f60-8172-93a4b5c6d7e8";
 const B = "0f0e0d0c-0b0a-4908-8706-050403020100";
 
 beforeEach(() => {
+  resetCodePrefs();
   resetReviewWorkbench();
   resetReviewComments();
   resetClioraReview();
@@ -95,6 +97,16 @@ describe("review-workbench state", () => {
     const read = workbenchState(A);
     read.scrollAnchor!.offset = 77;
     expect(workbenchState(A).scrollAnchor).toEqual({ path: "a.ts", offset: 10 });
+  });
+
+  it("未保存来源默认继承当前持久化差异布局（codePrefs.diffLayout）", () => {
+    setDiffLayout("split");
+    expect(defaultWorkbenchState().diffMode).toBe("split");
+    expect(workbenchState(A).diffMode).toBe("split");
+
+    setDiffLayout("unified");
+    expect(defaultWorkbenchState().diffMode).toBe("unified");
+    expect(workbenchState(B).diffMode).toBe("unified");
   });
 
   it("关闭来源时只清理该来源", () => {

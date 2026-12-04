@@ -684,6 +684,114 @@ describe("UI/UX 交互与视觉细节", () => {
         { className: "st st-new", letter: "U" },
       ]);
     });
+
+    it("StashPanel 预览差异内复制 Patch 与文件差异走统一 Toast/错误反馈回调", async () => {
+      const baseOpened = {
+        generation: 1,
+        summary: { name: "twiglane", path: "/repo/twiglane" },
+        snapshot: {
+          generation: 1,
+          branch: { name: "main", headOid: "abc1234", detached: false, unborn: false, upstream: null, ahead: 0, behind: 0 },
+          files: [],
+        },
+        draft: "",
+        watchDegraded: false,
+      } as unknown as OpenedRepository;
+
+      vi.spyOn(api, "stashState").mockResolvedValue({
+        generation: 1,
+        snapshot: baseOpened.snapshot,
+        preview: {
+          includeUntracked: false,
+          canSave: false,
+          summary: "没有可保存的改动。",
+          trackedCount: 0,
+          untrackedCount: 0,
+          ignoredCount: 0,
+          trackedPaths: [],
+          untrackedPaths: [],
+          ignoredPaths: [],
+        },
+        records: [{ oid: "2222222222222222222222222222222222222222", message: "复制补丁测试", committedAt: 1_700_000_000 }],
+      } as StashState);
+
+      vi.spyOn(api, "stashDetail").mockResolvedValue({
+        generation: 1,
+        oid: "2222222222222222222222222222222222222222",
+        message: "复制补丁测试",
+        committedAt: 1_700_000_000,
+        files: [
+          { path: "src/stash.ts", originalPath: null, status: "modified", untracked: false, binary: false, additions: 1, deletions: 0, oldSize: null, newSize: null },
+        ],
+      });
+
+      vi.spyOn(api, "stashFileDiff").mockResolvedValue({
+        generation: 1,
+        path: "src/stash.ts",
+        staged: false,
+        binary: false,
+        text: null,
+        summary: "1 行新增。",
+        additions: 1,
+        deletions: 0,
+        complete: true,
+        truncated: false,
+        snapshot: "snap",
+        hunks: [{ index: 0, header: "@@ -1,1 +1,2 @@", complete: true, stageable: false, startLine: 0, lineCount: 3 }],
+        lines: [
+          { kind: "hunk", text: "@@ -1,1 +1,2 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+          { kind: "context", text: " const a = 1;", oldNo: 1, newNo: 1, hunkIndex: 0 },
+          { kind: "add", text: "+const b = 2;", oldNo: null, newNo: 2, hunkIndex: 0 },
+        ],
+        offset: 0,
+        totalLines: 3,
+      });
+
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+
+      const onNotice = vi.fn();
+      const onFailure = vi.fn();
+
+      render(StashPanel, {
+        props: {
+          opened: baseOpened,
+          disabled: false,
+          nextId: () => 1,
+          onGeneration: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure,
+          onNotice,
+          onOpenChanges: vi.fn(),
+        },
+      });
+
+      await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 2222222 内容/ }));
+      const diffLine = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>(".stash-preview-diff .diff-line.add");
+        expect(node).toBeTruthy();
+        return node!;
+      });
+
+      // 成功复制此块 Patch → 触发 onNotice 全局 Toast
+      await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ }));
+      await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）。"));
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining("+const b = 2;"));
+
+      // 剪贴板写入失败 → 触发 onFailure 全局错误反馈
+      writeText.mockRejectedValueOnce(new Error("denied"));
+      await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /复制当前文件差异/ }));
+      await waitFor(() =>
+        expect(onFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ code: "clipboard", message: "无法写入剪贴板，请手动复制当前文件差异。" }),
+        ),
+      );
+    });
   });
 
   describe("T2 视觉质感、焦点闭环与窄窗边界修复", () => {

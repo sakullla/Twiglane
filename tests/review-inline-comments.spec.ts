@@ -48,6 +48,7 @@ import {
   type CommentScope,
   type ReviewCommentAnchor,
 } from "../src/lib/review-comments.svelte";
+import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
 import { beginClioraReview, clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { createReviewActions, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
@@ -263,6 +264,7 @@ beforeEach(() => {
   mocks.api.cancelReads.mockResolvedValue(undefined);
   copyText.mockReset();
   resetReviewComments();
+  resetCodePrefs();
   resetReviewWorkbench();
   resetClioraReview();
   scope = scopeFor();
@@ -275,6 +277,7 @@ afterEach(() => {
   cleanup();
   rerenderView = null;
   resetReviewComments();
+  resetCodePrefs();
   resetReviewWorkbench();
   resetClioraReview();
 });

@@ -438,6 +438,15 @@
     }
   }
 
+  async function copyText(text: string, what: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotice(`已复制${what}。`);
+    } catch {
+      onFailure({ code: "clipboard", message: `无法写入剪贴板，请手动复制${what}。` });
+    }
+  }
+
   function askDelete(record: StashRecord) {
     confirmRecord = record;
   }
@@ -773,6 +782,7 @@
                           onStageHunk={() => {}}
                           onLoadMore={loadMoreFileDiff}
                           onRetry={retryFileDiff}
+                          onCopyText={(text, what) => void copyText(text, what)}
                         />
                       </div>
                     </div>

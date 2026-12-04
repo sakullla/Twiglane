@@ -6,6 +6,8 @@
  * 审查只有连续阅读一种模式，没有队列筛选与多选。
  */
 
+import { codePrefs } from "./code-prefs.svelte";
+
 export type ReviewDiffMode = "unified" | "split";
 
 /** 恢复阅读位置用的锚点：文件路径 + 该文件块顶部之下的滚动偏移（像素）。 */
@@ -25,7 +27,7 @@ export interface ReviewWorkbenchState {
 export function defaultWorkbenchState(): ReviewWorkbenchState {
   return {
     selectedPath: null,
-    diffMode: "unified",
+    diffMode: codePrefs.diffLayout,
     query: "",
     drawerOpen: false,
     scrollAnchor: null,

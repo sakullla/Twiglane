@@ -10,6 +10,7 @@ import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { resetReviewComments } from "../src/lib/review-comments.svelte";
+import { CODE_PREFS_STORAGE_KEY, codePrefs, resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
 import { resetReviewWorkbench, workbenchState } from "../src/lib/review-workbench.svelte";
 
 const mocks = vi.hoisted(() => {
@@ -285,6 +286,7 @@ async function openHeadDetails(): Promise<HTMLElement> {
 
 beforeEach(() => {
   resetShellMocks(mocks, deepLink);
+  resetCodePrefs();
   resetClioraReview();
   resetReviewProgress();
   resetReviewComments();
@@ -293,6 +295,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetCodePrefs();
   resetClioraReview();
   resetReviewComments();
 });
@@ -769,7 +772,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     await fireEvent.click(toggle);
     expect(await screen.findByLabelText("意见列表")).toBeTruthy();
 
-    // 若上层存在 [data-modal-backdrop]、.modal-backdrop、.popover 或 .context-menu，抽屉均让出 Esc 不关闭
+    // 若上层存在 [data-modal-backdrop]、.modal-backdrop、.popover、.context-menu、.menu 或 [role="menu"]，抽屉均让出 Esc 不关闭
     for (const setup of [
       () => {
         const el = document.createElement("div");
@@ -789,6 +792,16 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       () => {
         const el = document.createElement("div");
         el.className = "context-menu";
+        return el;
+      },
+      () => {
+        const el = document.createElement("div");
+        el.className = "menu";
+        return el;
+      },
+      () => {
+        const el = document.createElement("div");
+        el.setAttribute("role", "menu");
         return el;
       },
     ]) {
@@ -1015,5 +1028,111 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
 
     const commentBadge = document.querySelector(".review-outline-comments");
     expect(iconPaths(commentBadge)).toBe(ICONS["message-square"].join("|"));
+  });
+
+  it("ReviewWorkbench 继承并持久化 codePrefs.diffLayout，重开后自动恢复并排/统一偏好", async () => {
+    setDiffLayout("split");
+
+    const first = render(ReviewWorkbench, {
+      props: {
+        opened: openedAt(WORKTREE),
+        active: true,
+        request: { baseline: BASELINE, origin: "cliora", nonce: 1 },
+        workbenchId: REVIEW_A,
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+      },
+    });
+
+    const splitBtn = await screen.findByRole("button", { name: "并排" });
+    const unifiedBtn = screen.getByRole("button", { name: "统一" });
+    expect(splitBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // 切回统一视图并验证持久化写回 codePrefs 与 localStorage
+    await fireEvent.click(unifiedBtn);
+    await waitFor(() => expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(codePrefs.diffLayout).toBe("unified");
+    expect(JSON.parse(localStorage.getItem(CODE_PREFS_STORAGE_KEY)!).diffLayout).toBe("unified");
+
+    // 切回并排视图并模拟重启（卸载并清空内存 workbench store，保留持久化 codePrefs）
+    await fireEvent.click(splitBtn);
+    await waitFor(() => expect(splitBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(codePrefs.diffLayout).toBe("split");
+    expect(JSON.parse(localStorage.getItem(CODE_PREFS_STORAGE_KEY)!).diffLayout).toBe("split");
+
+    first.unmount();
+    resetReviewWorkbench();
+
+    render(ReviewWorkbench, {
+      props: {
+        opened: openedAt(WORKTREE),
+        active: true,
+        request: { baseline: BASELINE, origin: "cliora", nonce: 2 },
+        workbenchId: REVIEW_B,
+        nextId: () => 2,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+      },
+    });
+
+    const restoredSplit = await screen.findByRole("button", { name: "并排" });
+    expect(restoredSplit.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("ReviewWorkbench 透传 onCopyText 至 MultiFileDiff，右键复制 Patch 走统一回调", async () => {
+    mocks.api.loadTaskDiff.mockImplementationOnce(async (_worktree: string, _base: string, _head: string, path: string) => ({
+      generation: 4,
+      path,
+      staged: false,
+      binary: false,
+      text: null,
+      summary: "1 行新增。",
+      additions: 1,
+      deletions: 0,
+      complete: true,
+      truncated: false,
+      snapshot: "snap",
+      hunks: [{ index: 0, header: "@@ -1,1 +1,2 @@", complete: true, stageable: true, startLine: 0, lineCount: 3 }],
+      lines: [
+        { kind: "hunk", text: "@@ -1,1 +1,2 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+        { kind: "context", text: " keep", oldNo: 1, newNo: 1, hunkIndex: 0 },
+        { kind: "add", text: "+" + path, oldNo: null, newNo: 2, hunkIndex: 0 },
+      ],
+      offset: 0,
+      totalLines: 3,
+    }));
+
+    const onCopyText = vi.fn();
+    render(ReviewWorkbench, {
+      props: {
+        opened: openedAt(WORKTREE),
+        active: true,
+        request: { baseline: BASELINE, origin: "cliora", nonce: 1 },
+        workbenchId: REVIEW_A,
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        onCopyText,
+      },
+    });
+
+    const diffLine = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('.multi-file[data-path="src/a.ts"] .diff-line.add');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+
+    await fireEvent.contextMenu(diffLine, { clientX: 80, clientY: 60 });
+    const copyPatchBtn = await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ });
+    await fireEvent.click(copyPatchBtn);
+
+    expect(onCopyText).toHaveBeenCalledTimes(1);
+    expect(onCopyText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,1 +1,2 @@"), "此块差异（Patch）");
+    expect(onCopyText.mock.calls[0][0]).toContain("+src/a.ts");
   });
 });

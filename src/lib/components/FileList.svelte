@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import { MODIFIER_LABEL } from "../brand";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { matchParts } from "../history";
   import { bucketByDirectory, filterRows, groupFiles } from "../labels";
@@ -235,9 +236,12 @@
     };
   });
 
+  let filtering = $derived(query.trim().length > 0 || statusFilter !== "all");
+
   /**
    * 分组只由全部行决定：隐藏已审阅与变更状态筛选只影响显示出来的行，
    * 表头数量与「全部暂存 / 全部取消暂存」的路径范围仍是完整分组。
+   * 搜索或状态筛选生效时自动展开已折叠分组（不改写用户原折叠集合），确保命中计数与可见行一致。
    */
   function sectionItems(
     rows: FileRow[],
@@ -246,15 +250,14 @@
     paths: string[],
   ): Item[] {
     if (rows.length === 0) return [];
-    const collapsed = collapsedSections.has(side);
+    const collapsed = !filtering && collapsedSections.has(side);
     const header: Item = { kind: "header", side, count: rows.length, paths, collapsed };
     if (collapsed) return [header];
     if (!directoryMode) return [header, ...shown.map((row) => ({ kind: "row" as const, row }))];
-    const needle = query.trim();
     const items: Item[] = [header];
     for (const bucket of bucketByDirectory(shown)) {
       const key = `${side}:${bucket.directory}`;
-      const dirCollapsed = collapsedDirs.has(key) && needle === "";
+      const dirCollapsed = !filtering && collapsedDirs.has(key);
       items.push({
         kind: "dir",
         side,
@@ -297,11 +300,11 @@
   ]);
   /** 满足全部筛选条件的行（不受分组折叠影响），用于空状态与匹配计数。 */
   let matchedRows = $derived([...conflictedShown, ...unstagedShown, ...stagedShown]);
-  /** 当前展开分组中可键盘导航与框选的行。 */
+  /** 当前展开分组中可键盘导航与框选的行（筛选时忽略折叠集合，与可见行一致）。 */
   let rows = $derived([
-    ...(collapsedSections.has("conflicted") ? [] : conflictedShown),
-    ...(collapsedSections.has("unstaged") ? [] : unstagedShown),
-    ...(collapsedSections.has("staged") ? [] : stagedShown),
+    ...(!filtering && collapsedSections.has("conflicted") ? [] : conflictedShown),
+    ...(!filtering && collapsedSections.has("unstaged") ? [] : unstagedShown),
+    ...(!filtering && collapsedSections.has("staged") ? [] : stagedShown),
   ]);
   let scrollTop = $state(0);
   let viewport = $state(0);
@@ -823,7 +826,7 @@
               aria-expanded={!item.collapsed}
               onclick={() => toggleDir(item.side, item.directory)}
             >
-              <Icon name="chevron-down" size={13} class={item.collapsed ? "" : "flip"} />
+              <Icon name={item.collapsed ? "chevron-right" : "chevron-down"} size={13} />
               <span>{item.label}</span>
               <span class="count">{item.count}</span>
             </button>
@@ -893,7 +896,7 @@
                 aria-label={multi && isSelected(row) ? `取消选择 ${row.path}` : `选择 ${row.path}`}
                 aria-pressed={multi && isSelected(row)}
                 tabindex="-1"
-                title="选择文件；也可按住 Ctrl 或 Shift 点击行"
+                title={`选择文件；也可按住 ${MODIFIER_LABEL} 或 Shift 点击行`}
                 onclick={(event) => {
                   event.stopPropagation();
                   toggleRow(row);
@@ -1065,12 +1068,12 @@
   }
 
   .file-batch-danger {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .file-batch-danger:hover:not(:disabled) {
     background: var(--danger-soft);
-    color: var(--danger-hover);
+    color: var(--danger-text);
   }
 
   .file-group-toggle {

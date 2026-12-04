@@ -116,7 +116,7 @@
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
     { id: "light", label: "浅色", icon: "sun" },
     { id: "dark", label: "深色", icon: "moon" },
-    { id: "system", label: "跟随系统", icon: "eye" },
+    { id: "system", label: "跟随系统", icon: "monitor" },
   ];
 
   // 两个下拉共用一份关闭逻辑：点外面或按 Esc 都收起，Esc 还把焦点还给触发按钮。
@@ -144,7 +144,7 @@
   let hasWindowControl = $derived(platform === "windows");
   let branchText = $derived(branch ?? "无分支");
   let branchTitle = $derived(
-    `当前分支：${branchText}${detached ? "（游离 HEAD）" : upstreamMissing ? "（未关联上游）" : ""}${branchSyncText ? `\n${branchSyncText}（在分支列表里右键可直接拉取或推送）` : ""}\n点击切换分支`,
+    `当前分支：${branchText}${detached ? "（游离 HEAD）" : upstreamMissing ? "（未关联上游）" : ""}${branchSyncText ? `\n${branchSyncText}（在分支列表里右键可直接拉取或推送）` : ""}\n点击切换分支（${MODIFIER_LABEL} ⇧ B）`,
   );
   let upstreamRemote = $derived(upstream ? upstream.slice(0, Math.max(0, upstream.indexOf("/"))) || null : null);
   let pushTarget = $derived(upstream ?? (remotes[0] ? `${remotes[0]}（发布）` : null));
@@ -188,6 +188,8 @@
     };
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
       const trigger = openMenu === "sync" ? syncTrigger : themeTrigger;
       openMenu = null;
       trigger?.focus();
@@ -224,26 +226,56 @@
     return [...(anchor?.querySelectorAll<HTMLElement>(".menu-item:not(:disabled)") ?? [])];
   }
 
-  function toggleMenu(which: "theme" | "sync") {
+  function toggleMenu(which: "theme" | "sync", focusEdge: "first" | "last" = "first") {
     openMenu = openMenu === which ? null : which;
     if (openMenu === "sync") onSyncOpen?.();
-    if (openMenu) void tick().then(() => menuItems(which)[0]?.focus());
+    if (openMenu) {
+      void tick().then(() => {
+        const items = menuItems(which);
+        (focusEdge === "last" ? items[items.length - 1] : items[0])?.focus();
+      });
+    }
   }
 
   function onTriggerKey(event: KeyboardEvent, which: "theme" | "sync") {
-    if (event.key !== "ArrowDown" || openMenu === which) return;
-    event.preventDefault();
-    toggleMenu(which);
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (openMenu !== which) toggleMenu(which, "first");
+      else menuItems(which)[0]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (openMenu !== which) toggleMenu(which, "last");
+      else {
+        const items = menuItems(which);
+        items[items.length - 1]?.focus();
+      }
+    }
   }
 
   function onMenuKey(event: KeyboardEvent, which: "theme" | "sync") {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (event.key === "Tab") {
+      const trigger = which === "sync" ? syncTrigger : themeTrigger;
+      trigger?.focus({ preventScroll: true });
+      openMenu = null;
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
     event.preventDefault();
     const items = menuItems(which);
     if (items.length === 0) return;
+    if (event.key === "Home") {
+      items[0].focus();
+      return;
+    }
+    if (event.key === "End") {
+      items[items.length - 1].focus();
+      return;
+    }
     const at = items.indexOf(document.activeElement as HTMLElement);
     const step = event.key === "ArrowDown" ? 1 : -1;
-    items[at === -1 ? 0 : (at + step + items.length) % items.length].focus();
+    items[at === -1 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length].focus();
   }
 
   // 菜单项随菜单卸载，焦点要先回到触发按钮；随后打开的 modal 关闭时才回得来。
@@ -346,7 +378,7 @@
           onkeydown={(event) => onTriggerKey(event, "sync")}
         >
           <Icon name="cloud" size={15} />
-          <span class="truncate">同步</span>
+          <span class="truncate sync-pill-label">同步</span>
           <!-- 方向由箭头 + 计数一起表达（R3）：只看数字时分不清是待推送还是待拉取。 -->
           {#if ahead > 0}
             <span class="count" data-sync-count="push" title={`待推送 ${ahead} 个提交`} aria-hidden="true">
@@ -374,13 +406,15 @@
               <Icon name="download" />
               <span>获取更新<small>下载远程分支与提交，不改本地文件</small></span>
             </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => runSync(onPull)}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : `拉取（${MODIFIER_LABEL} ⇧ L）`} disabled={disabled} onclick={() => runSync(onPull)}>
               <Icon name="arrow-down" />
               <span>拉取{behind > 0 ? ` ${behind} 个提交` : ""}<small>能快进就快进；分叉时再选择合并或变基</small></span>
+              <kbd class="menu-key" aria-hidden="true">{MODIFIER_LABEL} ⇧ L</kbd>
             </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => runSync(onPush)}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : `推送（${MODIFIER_LABEL} ⇧ U）`} disabled={disabled} onclick={() => runSync(onPush)}>
               <Icon name="arrow-up" />
               <span>推送{ahead > 0 ? ` ${ahead} 个提交` : ""}<small>{pushTarget ? `到 ${pushTarget}，` : ""}不会强行推送</small></span>
+              <kbd class="menu-key" aria-hidden="true">{MODIFIER_LABEL} ⇧ U</kbd>
             </button>
             {#if remotes.length > 1 && branch && otherRemotes.length > 0}
               <div class="menu-sep" role="separator"></div>
@@ -484,7 +518,7 @@
           title={maximized ? "还原" : "最大化"}
           onclick={() => void toggleMaximizeWindow()}
         >
-          {#if maximized}<Icon name="split" size={13} />{:else}<Icon name="rows" size={13} />{/if}
+          {#if maximized}<Icon name="window-restore" size={13} />{:else}<Icon name="window-maximize" size={13} />{/if}
         </button>
         <button type="button" class="titlebar-win-btn close" aria-label="关闭窗口" title="关闭" onclick={() => void closeWindow()}>
           <Icon name="x" size={14} />

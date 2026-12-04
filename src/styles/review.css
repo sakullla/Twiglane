@@ -69,9 +69,9 @@
 .review-stage { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .review-stage > .task-diff { flex: 1; }
 
-/* 视图切换上「审查」项的状态点：形状 + 颜色，警告时换成方块，读屏读切换项名称。 */
+/* 视图切换上「审查」项的状态点：形状 + 颜色，警告时换成方块并与意见计数并列排布，读屏读切换项名称。 */
 .view-review-dot { position: absolute; top: 4px; right: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-.view-review-dot[data-tone="warn"] { top: 2px; right: 3px; width: 11px; height: 11px; display: grid; place-items: center; border-radius: var(--radius-xs); background: var(--warning-soft); color: var(--warning-text); }
+.view-review-dot[data-tone="warn"] { position: static; flex: none; width: 14px; height: 14px; display: inline-grid; place-items: center; border-radius: var(--radius-xs); background: var(--warning-soft); color: var(--warning-text); }
 
 /* ---------- 来源卡与来源菜单 ---------- */
 .review-source-card { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 320px; }
@@ -81,7 +81,7 @@
 .review-source-trigger[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--accent), var(--focus-ring); }
 .review-source-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .review-source-trigger > .icon { flex: none; color: var(--fg-subtle); }
-.review-source-badge { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
+.review-source-badge { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: var(--radius-sm); color: hsl(var(--badge-hue, 238) var(--repo-badge-fg-sat) var(--repo-badge-fg-light)); background: hsl(var(--badge-hue, 238) var(--repo-badge-bg-sat) var(--repo-badge-bg-light)); box-shadow: inset 0 0 0 1px hsl(var(--badge-hue, 238) var(--repo-badge-ring-sat) var(--repo-badge-ring-light) / var(--repo-badge-ring-alpha)); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
 .review-source-main { display: flex; align-items: baseline; flex: 1; min-width: 0; gap: var(--space-6); }
 .review-source-main strong, .review-source-main small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .review-source-main strong { color: var(--fg); font-weight: var(--weight-semibold); font-size: var(--text-sm); }
@@ -141,8 +141,8 @@
 .review-completion-details { margin: 0; padding: var(--space-8) 0 0 var(--space-16); border-top: 1px solid var(--border); color: var(--fg-muted); }
 
 /* 审查视图里提示条升到完成栏上方：失败提示不能盖住「重试送回 / 返回 Cliora」。完成栏只有一行；
-   有弹窗时仍按弹窗的位置规则。 */
-:root:has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: calc(44px + 52px); }
+   底部终端同时展开时取更高者以避让终端；有弹窗时仍按弹窗的位置规则。 */
+:root:has(.workbench-view[data-active="true"] .review-completion):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: max(calc(44px + 52px), calc(44px + var(--terminal-toast-offset, 0px))); }
 
 /* 关闭确认里的复制动作 */
 .review-close-copy { display: flex; flex-wrap: wrap; gap: var(--space-8); margin-top: var(--space-8); }
@@ -154,7 +154,7 @@
 .review-outline { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .review-outline-search { flex: none; padding: 0 var(--space-8) var(--space-8); }
 .review-outline-search .field { background: var(--surface); }
-.review-outline-list { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--space-8) var(--space-8); outline: none; }
+.review-outline-list { flex: 1; min-height: 0; overflow: auto; padding: 0 var(--space-8) var(--space-8); outline: none; container-type: inline-size; container-name: review-outline; }
 .review-outline-list:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .review-outline-space { position: relative; }
 .review-outline-row {
@@ -174,11 +174,15 @@
 .review-outline-row .diff-stats { flex: none; }
 .review-outline-comments { display: inline-flex; align-items: center; gap: 2px; flex: none; color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .review-outline-empty { padding: var(--space-24) var(--space-8); }
-.viewed-box { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-.viewed-box:disabled { cursor: progress; }
+.viewed-box { appearance: none; display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; margin: 0; border-radius: var(--radius-xs); border: 1.5px solid var(--control-border); background: var(--surface); cursor: pointer; transition: background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
+.viewed-box:hover:not(:disabled) { border-color: var(--control-border-hover); }
+.viewed-box:checked { background: var(--accent); border-color: var(--accent); }
+.viewed-box:checked::after { content: ""; width: 8px; height: 4.5px; border: 1.8px solid var(--accent-fg); border-top: 0; border-right: 0; transform: rotate(-45deg) translate(0.5px, -0.5px); }
+.viewed-box:disabled { cursor: progress; border-color: var(--control-border); background: var(--surface-2); }
+.viewed-box:checked:disabled { border-color: var(--control-border); background: var(--control-border); }
 .viewed-box:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .file-tag.revoked { display: inline-flex; align-items: center; gap: 2px; background: var(--warning-soft); color: var(--warning-text); }
-@container file-list (max-width: 240px) {
+@container review-outline (max-width: 240px) {
   .review-outline-row .fd { display: none; }
 }
 
@@ -189,7 +193,11 @@
 .viewed-check.on { border-color: transparent; background: var(--success-soft); color: var(--success-text); box-shadow: inset 0 0 0 1px currentColor; }
 .viewed-check.busy { cursor: progress; opacity: 0.7; }
 .viewed-check:focus-within { outline: 2px solid var(--focus); outline-offset: -1px; }
-.viewed-check input { width: 13px; height: 13px; margin: 0; accent-color: var(--accent); cursor: inherit; }
+.viewed-check input { appearance: none; display: inline-grid; place-items: center; flex: none; width: 13px; height: 13px; margin: 0; border-radius: var(--radius-xs); border: 1.5px solid var(--control-border); background: var(--surface); cursor: inherit; transition: background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
+.viewed-check input:checked { background: var(--accent); border-color: var(--accent); }
+.viewed-check input:checked::after { content: ""; width: 7px; height: 4px; border: 1.8px solid var(--accent-fg); border-top: 0; border-right: 0; transform: rotate(-45deg) translate(0.5px, -0.5px); }
+.viewed-check.on input:checked { background: var(--success); border-color: var(--success); }
+.viewed-check.on input:checked::after { border-color: var(--on-success); }
 .viewed-check input:focus-visible { outline: none; }
 
 /* 主区：差异 + 意见抽屉。抽屉在任何宽度下都是右侧覆盖层，不挤压代码。 */

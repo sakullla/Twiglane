@@ -14,7 +14,7 @@
     type StashState,
     type StatusSnapshot,
   } from "../types";
-  import { BUSY_REASON, relativeTime, splitPath } from "../ui";
+  import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
   import { isContextKey } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
@@ -335,20 +335,19 @@
     });
   }
 
-  function stashStatusLetter(file: StashFileChange): string {
-    if (file.untracked) return "?";
-    switch (file.status) {
-      case "added":
-        return "A";
-      case "deleted":
-        return "D";
-      case "renamed":
-        return "R";
-      case "copied":
-        return "C";
-      default:
-        return "M";
-    }
+  function stashStatusMark(file: StashFileChange): { letter: string; tone: string; label: string } {
+    const label = file.untracked
+      ? "未跟踪"
+      : file.status === "added"
+        ? "新增"
+        : file.status === "deleted"
+          ? "删除"
+          : file.status === "renamed"
+            ? "重命名"
+            : file.status === "copied"
+              ? "复制"
+              : "修改";
+    return { ...statusMark(label), label };
   }
 
   async function loadFileDiff(oid: string, file: StashFileChange, generation: number, offset = 0) {
@@ -738,6 +737,7 @@
                       <ul class="stash-preview-files" aria-label="临时保存变更文件">
                         {#each detail.files as file (`${file.untracked ? "u" : "t"}:${file.path}`)}
                           {@const parts = splitPath(file.path)}
+                          {@const mark = stashStatusMark(file)}
                           {@const isSelected = selectedFile?.path === file.path && selectedFile?.untracked === file.untracked}
                           <li>
                             <button
@@ -748,7 +748,7 @@
                               title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
                               onclick={() => selectPreviewFile(file)}
                             >
-                              <span class={`badge status-${file.untracked ? "untracked" : file.status}`}>{stashStatusLetter(file)}</span>
+                              <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
                               <span class="stash-preview-file-name">{parts.name}</span>
                               {#if parts.dir}<span class="stash-preview-file-dir"><bdi>{parts.dir}</bdi></span>{/if}
                               {#if file.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}

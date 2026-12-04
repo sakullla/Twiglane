@@ -182,6 +182,7 @@
   let historyOpen = $state(false);
   let historyAnchor = $state<HTMLDivElement | null>(null);
   let historyButton = $state<HTMLButtonElement | null>(null);
+  let historyPopover = $state<HTMLDivElement | null>(null);
   let historyStyle = $state("");
   let historyLoading = $state(false);
   let historyError = $state<string | null>(null);
@@ -266,6 +267,7 @@
       event.stopPropagation();
       if (pendingRecent) {
         pendingRecent = null;
+        void focusHistoryPopover();
         return;
       }
       void closeHistory(true);
@@ -277,6 +279,64 @@
       window.removeEventListener("keydown", key);
     };
   });
+
+  function historyItems(): HTMLButtonElement[] {
+    if (!historyPopover) return [];
+    return [...historyPopover.querySelectorAll<HTMLButtonElement>(".composer-history-item:not(:disabled)")];
+  }
+
+  async function focusHistoryPopover() {
+    await tick();
+    if (!historyOpen) return;
+    if (pendingRecent) {
+      historyPopover?.querySelector<HTMLButtonElement>(".composer-history-confirm-actions button")?.focus({ preventScroll: true });
+      return;
+    }
+    const items = historyItems();
+    if (items.length > 0) items[0].focus({ preventScroll: true });
+    else historyPopover?.focus({ preventScroll: true });
+  }
+
+  function onHistoryPopoverKey(event: KeyboardEvent) {
+    if (openModalCount() > 0) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (pendingRecent) {
+        pendingRecent = null;
+        void focusHistoryPopover();
+        return;
+      }
+      void closeHistory(true);
+      return;
+    }
+    if (pendingRecent) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const items = historyItems();
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
+      items[next]?.focus();
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+      return;
+    }
+    if (event.key === "Enter" && current >= 0) {
+      event.preventDefault();
+      items[current]?.click();
+    }
+  }
 
   async function toggleHistory() {
     if (historyOpen) {
@@ -298,6 +358,7 @@
       historyStyle = `position:fixed;top:auto;left:${left}px;right:auto;bottom:${bottom}px;max-height:${room}px`;
     }
     historyOpen = true;
+    void focusHistoryPopover();
     if (onLoadRecentMessages) {
       const seq = ++historyRequestSeq;
       const loader = onLoadRecentMessages;
@@ -306,9 +367,11 @@
         const loaded = (await loader()).slice(0, 10);
         if (seq !== historyRequestSeq) return;
         loadedRecent = loaded;
+        void focusHistoryPopover();
       } catch (caught) {
         if (seq !== historyRequestSeq) return;
         historyError = caught instanceof Error ? caught.message : "读取最近提交说明失败";
+        void focusHistoryPopover();
       } finally {
         if (seq === historyRequestSeq) historyLoading = false;
       }
@@ -343,6 +406,7 @@
       return;
     }
     pendingRecent = { summary: item.summary, text };
+    void focusHistoryPopover();
   }
 
   function confirmRecent(mode: "replace" | "append") {
@@ -608,15 +672,27 @@
           title={disabled ? BUSY_REASON : "参考或填入最近提交说明"}
           bind:this={historyButton}
           onclick={() => void toggleHistory()}
+          onkeydown={(event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              if (!historyOpen) void toggleHistory();
+              else void focusHistoryPopover();
+            }
+          }}
         >
           <Icon name="history" size={14} />
         </button>
         {#if historyOpen}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
             class="menu composer-history-popover"
             role="dialog"
+            tabindex="-1"
             aria-label="最近提交说明"
             style={historyStyle}
+            bind:this={historyPopover}
+            onkeydown={onHistoryPopoverKey}
           >
             <div class="composer-history-head">
               <strong>最近提交说明</strong>
@@ -647,7 +723,10 @@
                   <button
                     type="button"
                     class="btn btn-ghost btn-sm"
-                    onclick={() => (pendingRecent = null)}
+                    onclick={() => {
+                      pendingRecent = null;
+                      void focusHistoryPopover();
+                    }}
                   >取消</button>
                 </div>
               </div>
@@ -1003,7 +1082,7 @@
   }
 
   .composer-history-empty.danger {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .composer-history-confirm {
@@ -1041,7 +1120,8 @@
     display: flex;
     align-items: center;
     gap: var(--space-4);
-    margin-top: var(--space-4);
+    padding: var(--space-6) var(--space-8);
+    border-top: 1px solid var(--border);
     overflow-x: auto;
     scrollbar-width: none;
   }

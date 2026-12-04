@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import type { ReviewSourceEntry } from "../../review-actions.svelte";
   import Icon from "../Icon.svelte";
+  import { openModalCount } from "../Modal.svelte";
 
   /**
    * 审查头部最左侧的来源身份（一行）：
@@ -80,7 +81,7 @@
     if (!open) return;
     open = false;
     expanded = null;
-    if (refocus) trigger?.focus({ preventScroll: true });
+    if (refocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
 
   $effect(() => {
@@ -89,11 +90,13 @@
       const target = event.target as Node | null;
       if (!target || menu?.contains(target) || trigger?.contains(target)) return;
       // 确认对话框等上层弹窗里的点击不算「点外面」。
-      if ((target as Element).closest?.(".modal-backdrop, .modal-card")) return;
+      if ((target as Element).closest?.("[data-modal-backdrop], .modal-backdrop, .modal-card")) return;
       close(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
+      // 存在上层确认弹窗时让出 Esc 给最上层弹窗消费。
+      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop]")) return;
       event.preventDefault();
       event.stopPropagation();
       close(true);

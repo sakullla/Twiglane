@@ -38,8 +38,12 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import ReviewOutline from "../src/lib/components/review/ReviewOutline.svelte";
+import ReviewPopover from "../src/lib/components/review/ReviewPopover.svelte";
+import ReviewSourceCard from "../src/lib/components/review/ReviewSourceCard.svelte";
 import ReviewWorkbench from "../src/lib/components/review/ReviewWorkbench.svelte";
-import { tick } from "svelte";
+import { ICONS } from "../src/lib/icons";
+import { createRawSnippet, tick } from "svelte";
 
 /* ------------------------- 外壳夹具（本 spec 自包含） ------------------------- */
 
@@ -721,5 +725,198 @@ describe("失效撤销逐文件说明原因（R3）", () => {
     await fireEvent.click(within(taskRow("src/a.ts")).getByRole("checkbox", { name: "已看 src/a.ts" }));
     await waitFor(() => expect(taskRow("src/a.ts").querySelector(".file-tag.revoked")).toBeNull());
     expect(taskRow("src/b.ts").querySelector(".file-tag.revoked")).toBeTruthy();
+  });
+});
+
+describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
+  const iconPaths = (node: Element | null) =>
+    [...(node?.querySelectorAll("svg.icon path") ?? [])].map((el) => el.getAttribute("d")).join("|");
+
+  it("ReviewWorkbench 意见抽屉按 Esc 关闭并归还焦点至触发按钮，图标使用 message-square", async () => {
+    mocks.api.taskReview.mockResolvedValue(taskFor(BASELINE, ["src/a.ts"]));
+    mocks.api.loadTaskDiff.mockImplementation(async (_w: string, _b: string, _h: string, path: string) => diffFor(path));
+
+    render(ReviewWorkbench, {
+      props: {
+        active: true,
+        visible: true,
+        opened: openedAt(WORKTREE),
+        request: { baseline: BASELINE, origin: "cliora" as const, nonce: 1 },
+        workbenchId: REVIEW_A,
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        comments: [
+          {
+            id: "c-1",
+            anchor: { path: "src/a.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 2, quote: "+src/a.ts" },
+            body: "检查边界情况",
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        onAddComment: vi.fn(),
+        onEditComment: vi.fn(),
+        onDeleteComment: vi.fn(),
+      },
+    });
+
+    const toggle = await screen.findByRole("button", { name: "查看意见列表" });
+    expect(iconPaths(toggle)).toBe(ICONS["message-square"].join("|"));
+
+    await fireEvent.click(toggle);
+    expect(await screen.findByLabelText("意见列表")).toBeTruthy();
+
+    // 若上层存在 [data-modal-backdrop]，抽屉让出 Esc 不关闭
+    const backdrop = document.createElement("div");
+    backdrop.setAttribute("data-modal-backdrop", "");
+    document.body.appendChild(backdrop);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(screen.queryByLabelText("意见列表")).toBeTruthy();
+    backdrop.remove();
+
+    // 无上层弹窗时按 Esc 关闭抽屉并将焦点归还给触发按钮
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(screen.queryByLabelText("意见列表")).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it("ReviewPopover 与 ReviewSourceCard 在上层模态弹窗打开时让出 Esc 不截获", async () => {
+    const content = createRawSnippet<[() => void]>(() => ({
+      render: () => "<p>浮层详情内容</p>",
+    }));
+    const { unmount } = render(ReviewPopover, {
+      props: {
+        id: "test-review-popover",
+        label: "测试详情",
+        text: "详情",
+        children: content,
+      },
+    });
+
+    const popoverTrigger = screen.getByRole("button", { name: "详情" });
+    await fireEvent.click(popoverTrigger);
+    expect(screen.getByRole("dialog", { name: "测试详情" })).toBeTruthy();
+
+    const modalBackdrop = document.createElement("div");
+    modalBackdrop.setAttribute("data-modal-backdrop", "");
+    document.body.appendChild(modalBackdrop);
+
+    const bubbleSpy = vi.fn();
+    window.addEventListener("keydown", bubbleSpy);
+    try {
+      await fireEvent.keyDown(window, { key: "Escape" });
+      await tick();
+      expect(screen.getByRole("dialog", { name: "测试详情" })).toBeTruthy();
+      expect(bubbleSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", bubbleSpy);
+    }
+
+    modalBackdrop.remove();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "测试详情" })).toBeNull();
+    expect(document.activeElement).toBe(popoverTrigger);
+    unmount();
+
+    // ReviewSourceCard 同理在上层弹窗存在时让出 Esc
+    render(ReviewSourceCard, {
+      props: {
+        entries: [
+          {
+            reviewId: REVIEW_A,
+            repoName: "demo",
+            projectLabel: "项目 A",
+            active: true,
+            inCurrentRepo: true,
+            order: "最新发起",
+            acceptedLabel: "刚刚",
+            acceptedAt: 2,
+            comments: 0,
+            unsent: 0,
+            drafts: 0,
+            reviewed: 0,
+            total: 1,
+            hue: 120,
+            badge: "D",
+            details: [],
+          },
+          {
+            reviewId: REVIEW_B,
+            repoName: "other",
+            projectLabel: "项目 B",
+            active: false,
+            inCurrentRepo: false,
+            order: "较早发起",
+            acceptedLabel: "1 分钟前",
+            acceptedAt: 1,
+            comments: 0,
+            unsent: 0,
+            drafts: 0,
+            reviewed: 0,
+            total: 1,
+            hue: 260,
+            badge: "O",
+            details: [],
+          },
+        ],
+        onChoose: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+
+    const sourceTrigger = screen.getByRole("button", { name: "选择 Cliora 审查来源" });
+    await fireEvent.click(sourceTrigger);
+    expect(screen.getByRole("dialog", { name: "审查来源" })).toBeTruthy();
+
+    const backdrop2 = document.createElement("div");
+    backdrop2.setAttribute("data-modal-backdrop", "");
+    document.body.appendChild(backdrop2);
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(screen.getByRole("dialog", { name: "审查来源" })).toBeTruthy();
+
+    backdrop2.remove();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "审查来源" })).toBeNull();
+    expect(document.activeElement).toBe(sourceTrigger);
+  });
+
+  it("ReviewOutline 补齐搜索清除按钮并使用 message-square 意见图标", async () => {
+    const onQuery = vi.fn();
+    render(ReviewOutline, {
+      props: {
+        rows: [
+          {
+            path: "src/a.ts",
+            originalPath: null,
+            staged: "none",
+            unstaged: "modified",
+            untracked: false,
+            unmerged: false,
+            side: "unstaged",
+          },
+        ],
+        total: 1,
+        query: "src",
+        onQuery,
+        current: "src/a.ts",
+        viewed: new Set<string>(),
+        commentCounts: new Map([["src/a.ts", 2]]),
+        onSelect: vi.fn(),
+      },
+    });
+
+    const clearBtn = screen.getByRole("button", { name: "清空搜索" });
+    await fireEvent.click(clearBtn);
+    expect(onQuery).toHaveBeenCalledWith("");
+
+    const commentBadge = document.querySelector(".review-outline-comments");
+    expect(iconPaths(commentBadge)).toBe(ICONS["message-square"].join("|"));
   });
 });

@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api } from "../src/lib/api";
 import {
   alignHunk,
   applyEol,
@@ -33,6 +34,7 @@ import {
 } from "../src/lib/three-way-marks";
 import type { ConflictView } from "../src/lib/types";
 import ConflictResolver from "../src/lib/components/ConflictResolver.svelte";
+import MergePanel from "../src/lib/components/MergePanel.svelte";
 import ThreeWayMerge from "../src/lib/components/ThreeWayMerge.svelte";
 
 const TWO = [
@@ -1053,5 +1055,134 @@ describe("整文件编辑的行尾", () => {
     expect(area.selectionStart).toBe(3);
     await mark();
     expect(onResolve).toHaveBeenLastCalledWith("text", `${CRLF_TWO}x`);
+  });
+});
+
+describe("冲突菜单键盘闭环与合并冲突筛选自清理（T2）", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("ConflictResolver 更多冲突操作菜单支持打开聚焦、方向键/Home/End、Tab 收起与 Esc 归还焦点", async () => {
+    render(ConflictResolver, {
+      props: {
+        view: view(TWO),
+        currentLabel: "main",
+        incomingLabel: "feature",
+        disabled: false,
+        onResolve: vi.fn(),
+        onDraft: vi.fn(),
+      },
+    });
+
+    const trigger = screen.getByRole("button", { name: "更多冲突操作" });
+    trigger.focus();
+    await fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    await tick();
+
+    const items = [...document.querySelectorAll<HTMLButtonElement>('.cr-menu [role="menuitem"]:not(:disabled)')];
+    expect(items.length).toBeGreaterThanOrEqual(3);
+    expect(document.activeElement).toBe(items[0]);
+
+    await fireEvent.keyDown(items[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    await fireEvent.keyDown(items[1], { key: "End" });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    await fireEvent.keyDown(items[items.length - 1], { key: "Home" });
+    expect(document.activeElement).toBe(items[0]);
+
+    // Esc 收起并将焦点归还给触发按钮
+    await fireEvent.keyDown(items[0], { key: "Escape" });
+    await tick();
+    expect(screen.queryByRole("menu", { name: "更多冲突操作" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // ArrowUp 打开末项，Tab 收起菜单
+    await fireEvent.keyDown(trigger, { key: "ArrowUp" });
+    await tick();
+    const reopened = [...document.querySelectorAll<HTMLButtonElement>('.cr-menu [role="menuitem"]:not(:disabled)')];
+    expect(document.activeElement).toBe(reopened[reopened.length - 1]);
+    await fireEvent.keyDown(reopened[reopened.length - 1], { key: "Tab" });
+    await tick();
+    expect(screen.queryByRole("menu", { name: "更多冲突操作" })).toBeNull();
+  });
+
+  it("MergePanel 剩余冲突数降到 <=6 时自动清空筛选，且筛选期间已解决分区与空态保持一致", async () => {
+    const sevenPaths = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts", "src/f.ts", "src/g.ts"];
+    const makeSession = (paths: string[], generation: number) => ({
+      generation,
+      operation: "merge" as const,
+      canContinue: true,
+      canAbort: true,
+      source: "feature",
+      target: "main",
+      headOid: "a".repeat(40),
+      note: "",
+      conflicts: paths.map((p) => ({ path: p, kind: "text" as const })),
+      unresolved: paths.length,
+      snapshot: {
+        generation,
+        branch: {
+          name: "main",
+          detached: false,
+          unborn: false,
+          headOid: "a".repeat(40),
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          liveRemoteChecked: false,
+          remoteCheckedAtMs: null,
+          remoteCheckStale: false,
+        },
+        files: paths.map((p) => ({
+          path: p,
+          originalPath: null,
+          staged: "none" as const,
+          unstaged: "none" as const,
+          untracked: false,
+          unmerged: true,
+        })),
+      },
+    });
+
+    const seven = makeSession(sevenPaths, 4);
+    const six = makeSession(sevenPaths.slice(1), 5);
+    vi.spyOn(api, "mergeSession").mockResolvedValue(seven as never);
+    vi.spyOn(api, "branchState").mockResolvedValue({ generation: 4, defaultBranch: "main", branches: [] } as never);
+    vi.spyOn(api, "conflictView").mockImplementation(async (_repo, filePath) => view(TWO, { path: filePath }));
+    vi.spyOn(api, "resolveConflict").mockResolvedValue(six as never);
+
+    render(MergePanel, {
+      props: {
+        opened: {
+          summary: { name: "twiglane", path: "/repo/conflict-filter" },
+          generation: 4,
+          snapshot: seven.snapshot,
+          draft: "",
+          watchDegraded: false,
+        },
+        disabled: false,
+        nextId: () => 1,
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenStash: vi.fn(),
+      },
+    });
+
+    const filterInput = await screen.findByLabelText("筛选冲突文件");
+    // 筛选到只剩 src/a.ts，解决它后总冲突从 7 降到 6，筛选框隐藏同时 fileFilter 自动清空
+    await fireEvent.input(filterInput, { target: { value: "src/a.ts" } });
+    expect(document.querySelectorAll(".conflict-file")).toHaveLength(1);
+
+    // 打开 src/a.ts 并使用整文件采用当前版本解决冲突
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(".conflict-file")!);
+    await waitFor(() => expect(screen.getByRole("button", { name: "更多冲突操作" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /整个文件使用当前版本/ }));
+
+    // 冲突数降到 6：筛选框自动隐藏，且 fileFilter 自动清空，其余 6 个未解决冲突 + 1 个已解决文件全部可见
+    await waitFor(() => expect(screen.queryByLabelText("筛选冲突文件")).toBeNull());
+    await waitFor(() => expect(document.querySelectorAll(".conflict-file").length).toBe(7));
+    expect(screen.queryByText("没有匹配的冲突文件。")).toBeNull();
   });
 });

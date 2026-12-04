@@ -23,6 +23,8 @@
     /** 打开业务项目管理弹窗。 */
     onProjects?: () => void;
     disabled: boolean;
+    /** 最近仓库行的禁用态；未传时继承 disabled。宿主若区分「写锁」与「切换阻塞」（如 SSH 连接中允许改切其他仓库）可单独传入。 */
+    recentDisabled?: boolean;
     /** 三个入口不可用的原因：写在入口下方，不只放在悬停提示里（R12）。 */
     disabledReason?: string;
     onAdd: () => void;
@@ -40,6 +42,7 @@
     projectName = null,
     onProjects,
     disabled,
+    recentDisabled,
     disabledReason = "",
     onAdd,
     onClone,
@@ -79,19 +82,21 @@
     return map;
   });
   let actionTitle = $derived(disabled ? disabledReason || undefined : undefined);
+  let openDisabled = $derived(recentDisabled ?? disabled);
 
   /** 回车打开第一条结果；Esc 只清空关键词；向下进入结果列表。 */
   function onSearchKey(event: KeyboardEvent) {
     if (event.isComposing) return;
     if (event.key === "Enter" && searching && shown.length > 0) {
       event.preventDefault();
+      if (openDisabled) return;
       onOpen(shown[0].path);
     } else if (event.key === "Escape" && query) {
       event.preventDefault();
       event.stopPropagation();
       query = "";
     } else if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-      const first = document.querySelector<HTMLButtonElement>(".welcome-recent > button");
+      const first = document.querySelector<HTMLButtonElement>(".welcome-recent > button:not(:disabled)");
       if (!first) return;
       event.preventDefault();
       first.focus();
@@ -236,8 +241,12 @@
           {#each shown as repo, index (repo.path)}
             <button
               type="button"
-              title={repoPathLabel(repo)}
-              onclick={() => onOpen(repo.path)}
+              disabled={openDisabled}
+              title={openDisabled && disabledReason ? disabledReason : repoPathLabel(repo)}
+              onclick={() => {
+                if (openDisabled) return;
+                onOpen(repo.path);
+              }}
               oncontextmenu={(event) => {
                 if (!onContextMenu) return;
                 event.preventDefault();

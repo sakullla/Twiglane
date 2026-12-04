@@ -80,6 +80,17 @@
       : null,
   );
   let sidebarAction = $derived(sidebarHidden ? "显示侧栏" : "隐藏侧栏");
+  let healthTipOpen = $state(false);
+  let canRefreshFromHealth = $derived(degraded && hasRepo && Boolean(onRefresh) && !busy && !refreshing);
+
+  function onHealthActivate() {
+    if (canRefreshFromHealth) {
+      healthTipOpen = false;
+      onRefresh?.();
+      return;
+    }
+    healthTipOpen = !healthTipOpen;
+  }
 </script>
 
 <footer class="statusbar" aria-label="状态栏">
@@ -95,11 +106,32 @@
       <Icon name="sidebar" size={12} />
     </button>
   {/if}
-  <!-- 后台健康点：形状 + 颜色表达正常/降级/无仓库，完整读法在 title 与屏幕阅读器文字里。 -->
-  <span class="sb-item sb-health" title={healthText}>
+  <!-- 后台健康点：可键盘聚焦，形状 + 颜色表达正常/降级/无仓库；降级时按回车/空格或点击可直接触发刷新。 -->
+  <button
+    type="button"
+    class="sb-item sb-health"
+    aria-label={healthText}
+    aria-expanded={!canRefreshFromHealth ? healthTipOpen : undefined}
+    title={healthText}
+    onclick={onHealthActivate}
+    onblur={() => (healthTipOpen = false)}
+    onkeydown={(event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        onHealthActivate();
+      } else if (event.key === "Escape" && healthTipOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        healthTipOpen = false;
+      }
+    }}
+  >
     <span class={`sb-dot ${dotClass}`} aria-hidden="true"></span>
     <span class="sr-only">{healthText}</span>
-  </span>
+  </button>
+  {#if healthTipOpen}
+    <span class="sb-item sb-health-note" role="status" aria-live="polite">{healthText}</span>
+  {/if}
   {#if updateVersion && onOpenUpdate}
     <!-- 新版本入口循 .sb-merge 常驻按钮惯例：有 offer 就在，点开设置的应用更新分区；offer 清空即消失。 -->
     <button

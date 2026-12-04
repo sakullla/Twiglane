@@ -604,6 +604,57 @@ describe("提交区", () => {
     expect(onInput).toHaveBeenLastCalledWith("feat: 支持分组折叠\n\n保留真实计数与快捷操作");
   });
 
+  it("最近提交说明弹层打开后自动聚焦首项，支持方向键/Home/End/Enter 与 Esc 分层归还焦点", async () => {
+    const recent = [
+      { oid: "1111111abcdef", summary: "feat: 第一条提交" },
+      { oid: "2222222abcdef", summary: "fix: 第二条提交" },
+      { oid: "3333333abcdef", summary: "docs: 第三条提交" },
+    ];
+    const { onInput, rerender } = renderDraft({ value: "", recentMessages: recent });
+
+    const historyBtn = screen.getByRole("button", { name: "最近提交说明" });
+    historyBtn.focus();
+    await fireEvent.keyDown(historyBtn, { key: "ArrowDown" });
+    await tick();
+
+    const items = [...document.querySelectorAll<HTMLButtonElement>(".composer-history-item")];
+    expect(items).toHaveLength(3);
+    expect(document.activeElement).toBe(items[0]);
+
+    await fireEvent.keyDown(items[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    await fireEvent.keyDown(items[1], { key: "End" });
+    expect(document.activeElement).toBe(items[2]);
+    await fireEvent.keyDown(items[2], { key: "Home" });
+    expect(document.activeElement).toBe(items[0]);
+
+    // 回车填入选中项
+    await fireEvent.keyDown(items[0], { key: "Enter" });
+    await tick();
+    expect(onInput).toHaveBeenLastCalledWith("feat: 第一条提交");
+    expect(screen.queryByRole("dialog", { name: "最近提交说明" })).toBeNull();
+
+    // 非空草稿时 Esc 先关闭覆盖确认，再按 Esc 关闭弹层并把焦点归还给历史按钮
+    await rerender({ value: "当前已有草稿", paths: ["a.ts", "b.ts"], recentMessages: recent });
+    await fireEvent.click(historyBtn);
+    await tick();
+    const reopenedItems = [...document.querySelectorAll<HTMLButtonElement>(".composer-history-item")];
+    expect(document.activeElement).toBe(reopenedItems[0]);
+    await fireEvent.keyDown(reopenedItems[0], { key: "Enter" });
+    await tick();
+    expect(screen.getByRole("alertdialog", { name: "确认填入提交说明" })).toBeTruthy();
+
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await tick();
+    expect(screen.queryByRole("alertdialog", { name: "确认填入提交说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "最近提交说明" })).toBeTruthy();
+
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "最近提交说明" })).toBeNull();
+    expect(document.activeElement).toBe(historyBtn);
+  });
+
   it("展开态提供可选规范前缀快捷插入，静止收起态不渲染不增高", async () => {
     const recentMessages = [
       { oid: "1", summary: "perf(ui): 优化虚拟列表" },

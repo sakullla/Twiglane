@@ -2,12 +2,32 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const windowMocks = vi.hoisted(() => ({
+  isWindowMaximized: vi.fn(async () => false),
+  watchWindowMaximized: vi.fn(async (_handler: (value: boolean) => void) => () => {}),
+}));
+
+vi.mock("../src/lib/window", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/lib/window")>();
+  return {
+    ...actual,
+    isWindowMaximized: windowMocks.isWindowMaximized,
+    watchWindowMaximized: windowMocks.watchWindowMaximized,
+  };
+});
 import { api } from "../src/lib/api";
 import BranchSwitcher from "../src/lib/components/BranchSwitcher.svelte";
 import CommandPalette from "../src/lib/components/CommandPalette.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import FileList from "../src/lib/components/FileList.svelte";
 import StashPanel from "../src/lib/components/StashPanel.svelte";
+import StatusBar from "../src/lib/components/StatusBar.svelte";
+import TitleBar from "../src/lib/components/TitleBar.svelte";
+import ViewSwitcher from "../src/lib/components/ViewSwitcher.svelte";
+import Welcome from "../src/lib/components/Welcome.svelte";
+import { MODIFIER_LABEL } from "../src/lib/brand";
+import { ICONS } from "../src/lib/icons";
 import InlineCommentEditor from "../src/lib/components/review/InlineCommentEditor.svelte";
 import ReviewCommentsDrawer from "../src/lib/components/review/ReviewCommentsDrawer.svelte";
 import ReviewCompletionBar from "../src/lib/components/review/ReviewCompletionBar.svelte";
@@ -601,6 +621,319 @@ describe("UI/UX 交互与视觉细节", () => {
         code: "remote_unsupported",
         message: REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
       });
+    });
+
+    it("展开预览文件清单统一使用 .st 状态徽标而非未定义的 .badge.status-*", async () => {
+      vi.spyOn(api, "stashState").mockResolvedValue(stashStateData);
+      vi.spyOn(api, "stashDetail").mockResolvedValue({
+        generation: 5,
+        oid: stashStateData.records[0].oid,
+        message: stashStateData.records[0].message,
+        committedAt: stashStateData.records[0].committedAt,
+        files: [
+          { path: "src/app.ts", originalPath: null, status: "modified", untracked: false, additions: 2, deletions: 1, binary: false },
+          { path: "src/added.ts", originalPath: null, status: "added", untracked: false, additions: 3, deletions: 0, binary: false },
+          { path: "src/removed.ts", originalPath: null, status: "deleted", untracked: false, additions: 0, deletions: 4, binary: false },
+          { path: "src/moved.ts", originalPath: "src/old.ts", status: "renamed", untracked: false, additions: 0, deletions: 0, binary: false },
+          { path: "notes/draft.md", originalPath: null, status: "added", untracked: true, additions: 1, deletions: 0, binary: false },
+        ],
+      });
+      vi.spyOn(api, "stashFileDiff").mockResolvedValue({
+        generation: 5,
+        path: "src/app.ts",
+        staged: false,
+        binary: false,
+        text: null,
+        summary: "修改",
+        additions: 1,
+        deletions: 0,
+        complete: true,
+        truncated: false,
+        snapshot: "snap",
+        hunks: [],
+        lines: [],
+        offset: 0,
+        totalLines: 0,
+      });
+
+      render(StashPanel, {
+        props: {
+          opened: baseOpened,
+          disabled: false,
+          nextId: () => 1,
+          onGeneration: vi.fn(),
+          onSnapshot: vi.fn(),
+          onFailure: vi.fn(),
+          onNotice: vi.fn(),
+          onOpenChanges: vi.fn(),
+        },
+      });
+
+      await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 1111111 内容/ }));
+      await waitFor(() => expect(document.querySelectorAll(".stash-preview-file .st").length).toBe(5));
+      expect(document.querySelector(".stash-preview-file .badge")).toBeNull();
+      const badges = [...document.querySelectorAll<HTMLElement>(".stash-preview-file .st")].map((node) => ({
+        className: node.className,
+        letter: node.textContent?.trim(),
+      }));
+      expect(badges).toEqual([
+        { className: "st st-mod", letter: "M" },
+        { className: "st st-add", letter: "A" },
+        { className: "st st-del", letter: "D" },
+        { className: "st st-ren", letter: "R" },
+        { className: "st st-new", letter: "U" },
+      ]);
+    });
+  });
+
+  describe("T2 视觉质感、焦点闭环与窄窗边界修复", () => {
+    it("TitleBar 修复 Windows 最大化/还原与系统主题 monitor 图标，补齐菜单键盘闭环与快捷键提示", async () => {
+      let notifyMaximized: ((value: boolean) => void) | null = null;
+      windowMocks.isWindowMaximized.mockResolvedValue(false);
+      windowMocks.watchWindowMaximized.mockImplementation(async (listener) => {
+        notifyMaximized = listener;
+        return () => {};
+      });
+
+      const onTheme = vi.fn();
+      const { rerender } = render(TitleBar, {
+        props: {
+          repo: { name: "twiglane", path: "/repo/twiglane" },
+          branch: "main",
+          ahead: 2,
+          behind: 1,
+          remoteState: "stale",
+          theme: "system",
+          platform: "windows",
+          onPalette: vi.fn(),
+          onRepo: vi.fn(),
+          onBranch: vi.fn(),
+          onFetch: vi.fn(),
+          onPull: vi.fn(),
+          onPush: vi.fn(),
+          onRemote: vi.fn(),
+          onTheme,
+          onSettings: vi.fn(),
+        },
+      });
+
+      // 系统主题按钮使用 monitor 图标（非 eye）
+      const themeTrigger = screen.getByRole("button", { name: "主题：跟随系统" });
+      expect(iconOf(themeTrigger)).toBe(ICONS.monitor.join("|"));
+
+      // Windows 窗口控制按钮使用 window-maximize / window-restore
+      const maxBtn = screen.getByRole("button", { name: "最大化窗口" });
+      expect(iconOf(maxBtn)).toBe(ICONS["window-maximize"].join("|"));
+      await waitFor(() => expect(notifyMaximized).not.toBeNull());
+      await Promise.resolve();
+      notifyMaximized!(true);
+      await waitFor(() => expect(screen.getByRole("button", { name: "还原窗口" })).toBeTruthy());
+      expect(iconOf(screen.getByRole("button", { name: "还原窗口" }))).toBe(ICONS["window-restore"].join("|"));
+
+      // 分支提示透出切换分支快捷键
+      const branchBtn = screen.getByRole("button", { name: /当前分支 main/ });
+      expect(branchBtn.getAttribute("title")).toContain(`${MODIFIER_LABEL} ⇧ B`);
+
+      // 同步菜单透出拉取/推送快捷键并支持 Home/End/Tab/Esc 键盘闭环
+      const syncTrigger = screen.getByRole("button", { name: /同步/ });
+      syncTrigger.focus();
+      await fireEvent.keyDown(syncTrigger, { key: "ArrowDown" });
+      await waitFor(() => expect(screen.getByRole("menu", { name: "同步" })).toBeTruthy());
+      const syncItems = [...document.querySelectorAll<HTMLButtonElement>(".sync-menu .menu-item")];
+      expect(document.activeElement).toBe(syncItems[0]);
+      expect(document.querySelector(".sync-menu")?.textContent).toContain(`${MODIFIER_LABEL} ⇧ L`);
+      expect(document.querySelector(".sync-menu")?.textContent).toContain(`${MODIFIER_LABEL} ⇧ U`);
+
+      await fireEvent.keyDown(syncItems[0], { key: "End" });
+      expect(document.activeElement).toBe(syncItems[syncItems.length - 1]);
+      await fireEvent.keyDown(syncItems[syncItems.length - 1], { key: "Home" });
+      expect(document.activeElement).toBe(syncItems[0]);
+
+      // Tab 收起同步菜单
+      await fireEvent.keyDown(syncItems[0], { key: "Tab" });
+      await waitFor(() => expect(screen.queryByRole("menu", { name: "同步" })).toBeNull());
+
+      // 主题菜单支持 ArrowUp 打开末项与 Esc 归还焦点
+      themeTrigger.focus();
+      await fireEvent.keyDown(themeTrigger, { key: "ArrowUp" });
+      await waitFor(() => expect(screen.getByRole("menu", { name: "主题" })).toBeTruthy());
+      const themeItems = [...document.querySelectorAll<HTMLButtonElement>('[aria-label="主题"] .menu-item')];
+      expect(document.activeElement).toBe(themeItems[themeItems.length - 1]);
+      await fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu", { name: "主题" })).toBeNull());
+      expect(document.activeElement).toBe(themeTrigger);
+
+      await rerender({ theme: "dark" });
+      expect(iconOf(screen.getByRole("button", { name: "主题：深色" }))).toBe(ICONS.moon.join("|"));
+    });
+
+    it("FileList 搜索时自动展开折叠分组且清空后恢复原折叠态，目录行折叠向右展开向下", async () => {
+      const files: FileChange[] = [
+        { path: "src/alpha.ts", originalPath: null, staged: "none", unstaged: "modified", untracked: false, unmerged: false },
+        { path: "docs/guide.md", originalPath: null, staged: "none", unstaged: "modified", untracked: false, unmerged: false },
+      ];
+      let query = "";
+      const onSelect = vi.fn();
+      const { rerender } = render(FileList, {
+        props: {
+          files,
+          selected: null,
+          query,
+          disabled: false,
+          onQuery: (next: string) => {
+            query = next;
+          },
+          onSelect,
+          onStage: vi.fn(),
+          onUnstage: vi.fn(),
+        },
+      });
+
+      // 先折叠「未暂存的改动」分组
+      const groupToggle = screen.getByRole("button", { name: /未暂存的改动/ });
+      await fireEvent.click(groupToggle);
+      expect(groupToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(document.querySelectorAll(".file-row")).toHaveLength(0);
+
+      // 输入搜索词后，已折叠分组自动展开展示命中项，计数与可见行一致且支持 ArrowDown/Enter
+      await rerender({ query: "alpha" });
+      expect(document.querySelector(".field-count")?.textContent).toBe("1/2");
+      expect(document.querySelectorAll(".file-row")).toHaveLength(1);
+      const searchInput = screen.getByLabelText("搜索改动文件");
+      await fireEvent.keyDown(searchInput, { key: "Enter" });
+      expect(onSelect).toHaveBeenCalledWith({ path: "src/alpha.ts", side: "unstaged" });
+
+      // 清空搜索词后恢复原先的折叠态
+      await rerender({ query: "" });
+      expect(screen.getByRole("button", { name: /未暂存的改动/ }).getAttribute("aria-expanded")).toBe("false");
+      expect(document.querySelectorAll(".file-row")).toHaveLength(0);
+
+      // 展开分组并切到按目录分组，校验目录折叠箭头方向（展开向下，折叠向右）
+      await fireEvent.click(screen.getByRole("button", { name: /未暂存的改动/ }));
+      await fireEvent.click(screen.getByRole("button", { name: "目录" }));
+      const dirBtn = screen.getByRole("button", { name: /src/ });
+      expect(dirBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(iconOf(dirBtn)).toBe(ICONS["chevron-down"].join("|"));
+      await fireEvent.click(dirBtn);
+      expect(dirBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(iconOf(dirBtn)).toBe(ICONS["chevron-right"].join("|"));
+    });
+
+    it("Welcome 最近仓库点击与搜索回车均严格遵循 disabled 拦截", async () => {
+      const recent = Array.from({ length: 6 }, (_, index) => ({
+        name: `repo-${index + 1}`,
+        path: `/work/repo-${index + 1}`,
+        openedAtMs: 1_700_000_000_000 + index * 1000,
+      }));
+      const onOpen = vi.fn();
+      const { rerender } = render(Welcome, {
+        props: {
+          recent,
+          disabled: true,
+          disabledReason: "正在初始化 Git 环境",
+          onAdd: vi.fn(),
+          onClone: vi.fn(),
+          onCreate: vi.fn(),
+          onOpenRemote: vi.fn(),
+          onOpen,
+        },
+      });
+
+      const firstRow = document.querySelector<HTMLButtonElement>(".welcome-recent > button")!;
+      expect(firstRow.disabled).toBe(true);
+      await fireEvent.click(firstRow);
+      expect(onOpen).not.toHaveBeenCalled();
+
+      const search = screen.getByLabelText("搜索最近仓库");
+      await fireEvent.input(search, { target: { value: "repo-2" } });
+      await fireEvent.keyDown(search, { key: "Enter" });
+      expect(onOpen).not.toHaveBeenCalled();
+
+      // 解除禁用后恢复正常打开
+      await rerender({ disabled: false });
+      await fireEvent.keyDown(search, { key: "Enter" });
+      expect(onOpen).toHaveBeenCalledWith("/work/repo-2");
+
+      // 宿主显式区分写锁与切换阻塞时，recentDisabled=false 允许在写锁下改切其他最近仓库
+      onOpen.mockClear();
+      await rerender({ disabled: true, recentDisabled: false });
+      expect(document.querySelector<HTMLButtonElement>(".welcome-recent > button")!.disabled).toBe(false);
+      await fireEvent.keyDown(search, { key: "Enter" });
+      expect(onOpen).toHaveBeenCalledWith("/work/repo-2");
+    });
+
+    it("StatusBar 健康点可键盘聚焦，降级时回车/空格触发刷新，正常态可展开可读说明", async () => {
+      const onRefresh = vi.fn();
+      const { rerender } = render(StatusBar, {
+        props: {
+          hasRepo: true,
+          degraded: true,
+          onRefresh,
+        },
+      });
+
+      const healthBtn = screen.getByRole("button", { name: "文件监听已降级，改动可能需要手动刷新" });
+      expect(healthBtn.tagName).toBe("BUTTON");
+      expect(healthBtn.getAttribute("title")).toBe("文件监听已降级，改动可能需要手动刷新");
+
+      healthBtn.focus();
+      expect(document.activeElement).toBe(healthBtn);
+      await fireEvent.keyDown(healthBtn, { key: "Enter" });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+      await fireEvent.keyDown(healthBtn, { key: " " });
+      expect(onRefresh).toHaveBeenCalledTimes(2);
+
+      await rerender({ hasRepo: true, degraded: false, onRefresh });
+      const okBtn = screen.getByRole("button", { name: "后台运行正常" });
+      await fireEvent.keyDown(okBtn, { key: "Enter" });
+      expect(document.querySelector(".sb-health-note")?.textContent).toBe("后台运行正常");
+      await fireEvent.keyDown(okBtn, { key: "Escape" });
+      expect(document.querySelector(".sb-health-note")).toBeNull();
+    });
+
+    it("ViewSwitcher 审查警告角标与计数并列且样式层完成窄窗、容器查询、色相与未定义令牌清理", () => {
+      render(ViewSwitcher, {
+        props: {
+          view: "review",
+          changeCount: 3,
+          review: { comments: 4, tone: "warn" },
+          onView: vi.fn(),
+        },
+      });
+      const reviewBtn = document.querySelector<HTMLButtonElement>('[data-view="review"]')!;
+      expect(reviewBtn.querySelector(".count")?.textContent).toBe("4");
+      expect(reviewBtn.querySelector('.view-review-dot[data-tone="warn"]')).toBeTruthy();
+
+      const componentsCss = css("components.css");
+      const layoutCss = css("layout.css");
+      const reviewCss = css("review.css");
+
+      // 未定义令牌清理
+      expect(componentsCss).not.toContain("--scrollbar-gutter");
+      expect(componentsCss).not.toContain("--space-10");
+      expect(componentsCss).not.toContain("--text-2xs");
+
+      // Toast 避让终端与三条 @container 修复
+      expect(componentsCss).toMatch(/data-terminal-open="true"[\s\S]*--terminal-toast-offset/);
+      expect(componentsCss).toContain("container-name: file-content;");
+      expect(componentsCss).toContain("@container file-content (max-width: 520px)");
+      expect(componentsCss).toContain("@container review (max-width: 720px)");
+      expect(componentsCss).not.toMatch(/@container history-detail \(max-width:\s*720px\)\s*\{\s*\.task-split/);
+      expect(reviewCss).toContain("container-name: review-outline;");
+      expect(reviewCss).toContain("@container review-outline (max-width: 240px)");
+
+      // 审查来源徽标按 --badge-hue 派生色相
+      expect(declarations(reviewCss, ".review-source-badge")).toContain("--badge-hue");
+      expect(declarations(reviewCss, ".review-source-badge")).toContain("--repo-badge-fg-sat");
+      expect(declarations(reviewCss, '.view-review-dot[data-tone="warn"]')).toMatch(/position:\s*static/);
+
+      // 窄窗规则：Welcome 4 入口 2x2、TitleBar 同步文案折叠、ViewSwitcher 最小命中区、FileList 分组头省略、CommitDraft 范围截断
+      expect(layoutCss).toMatch(/@media \(max-width:\s*960px\)[\s\S]*\.welcome-actions\.has-remote-action\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+      expect(layoutCss).toMatch(/@media \(max-width:\s*1120px\)[\s\S]*\.sync-pill-label\s*\{\s*display:\s*none;/);
+      expect(componentsCss).toMatch(/@container pane-head \(max-width:\s*200px\)[\s\S]*min-width:\s*28px/);
+      expect(componentsCss).toContain(".file-group-toggle > span:not(.count)");
+      expect(declarations(componentsCss, ".composer-scope")).toMatch(/flex:\s*0 1 auto/);
+      expect(declarations(componentsCss, ".composer-scope")).toMatch(/min-width:\s*0/);
     });
   });
 });

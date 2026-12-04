@@ -75,7 +75,8 @@
 .branch-sync-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--info-text); box-shadow: 0 0 0 2px var(--surface); }
 .branch-hint { display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); font-weight: var(--weight-medium); flex: none; }
 /* 同步组：一处承载获取/拉取/推送，领先与落后用两种强度计数区分 */
-.sync-pill { max-width: 190px; padding-left: var(--space-8); }
+.sync-pill { max-width: 260px; padding-left: var(--space-8); }
+.sync-pill-label { flex: 0 1 auto; }
 /* 计数里带方向箭头：只看数字时分不清待推送还是待拉取（R3）。箭头与数字同排，
    高度仍是上下文提示那一档（--control-pill-sm），不额外抬高标题栏控件。 */
 .sync-pill .count { display: inline-flex; align-items: center; gap: 2px; height: var(--control-pill-sm); min-width: var(--control-pill-sm); padding: 0 5px; background: var(--accent-soft); color: var(--accent-text); }
@@ -157,8 +158,8 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .action-card:hover:not(:disabled) { background: var(--surface); border-color: var(--control-border-hover); box-shadow: var(--shadow-md); transform: translateY(-1px); }
 .action-card:active:not(:disabled) { transform: none; }
 .action-card > .icon { flex: none; box-sizing: content-box; padding: 9px; border-radius: var(--radius-lg); background: var(--accent-soft); color: var(--accent-text); }
-.ac-copy { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
-.ac-copy strong { font-size: var(--text-base); font-weight: var(--weight-semibold); white-space: nowrap; }
+.ac-copy { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.ac-copy strong { font-size: var(--text-base); font-weight: var(--weight-semibold); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .ac-copy > span { font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--fg-muted); overflow-wrap: anywhere; }
 /* 组内节奏 24px，组间（入口 → 最近仓库）多一档 8px：两段任务读起来是两块，而不是一列。 */
 .welcome-section { margin-top: var(--space-8); }
@@ -172,17 +173,18 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .action-card:disabled > .icon, .action-card.primary:disabled > .icon { background: var(--surface-3); }
 /* 最近仓库是一整块卡片：标题与搜索在卡片头部，列表贴着卡片内边距排列。 */
 .welcome-section { display: flex; flex-direction: column; min-width: 0; border-radius: var(--radius-xl); background: var(--surface); box-shadow: 0 0 0 1px var(--border), var(--shadow-md); overflow: hidden; }
-.welcome-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: 44px; padding: var(--space-6) var(--space-8) var(--space-6) var(--space-16); border-bottom: 1px solid var(--border); }
-.welcome-search { flex: 1; min-width: 0; max-width: 280px; margin-left: auto; }
+.welcome-section-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--space-6) var(--space-12); min-height: 44px; padding: var(--space-6) var(--space-8) var(--space-6) var(--space-16); border-bottom: 1px solid var(--border); }
+.welcome-search { flex: 1 1 180px; min-width: 140px; max-width: 280px; margin-left: auto; }
 .welcome-search input { font-size: var(--text-sm); }
 .welcome-section-head h2 { color: var(--fg); font-size: var(--text-section-title); font-weight: var(--weight-semibold); }
 .welcome-section-head > .hint { flex: none; font-size: var(--text-xs); }
 .welcome-recent { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-6); }
 .welcome-recent button { position: relative; display: flex; align-items: center; gap: var(--space-12); width: 100%; min-width: 0; padding: var(--space-8) var(--space-32) var(--space-8) var(--space-8); border-radius: var(--radius-lg); text-align: left; transition: background var(--duration-fast) var(--ease); }
-.welcome-recent button:hover { background: var(--hover); }
+.welcome-recent button:hover:not(:disabled) { background: var(--hover); }
+.welcome-recent button:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
 /* 行尾的箭头只在悬停或聚焦时出现：告诉用户「点这一行就打开」，静止时不添噪。 */
 .welcome-recent button::after { content: "→"; position: absolute; right: var(--space-12); top: 50%; transform: translate(-4px, -50%); color: var(--accent-text); opacity: 0; transition: opacity var(--duration-fast) var(--ease), transform var(--duration-fast) var(--ease); }
-.welcome-recent button:hover::after, .welcome-recent button:focus-visible::after { opacity: 1; transform: translate(0, -50%); }
+.welcome-recent button:hover:not(:disabled)::after, .welcome-recent button:focus-visible:not(:disabled)::after { opacity: 1; transform: translate(0, -50%); }
 .welcome-recent button:focus-visible { outline-offset: -2px; }
 .welcome-recent .repo-badge { width: 34px; height: 34px; border-radius: var(--radius-lg); box-shadow: none; font-size: var(--text-base); }
 .welcome-recent .repo-text { flex: 1; }
@@ -260,12 +262,13 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
    图标按钮靠 min-width 保证正方，文字按钮保住左右内边距。 */
 .statusbar button.sb-item { padding: 0 var(--space-6); height: var(--statusbar-hit); min-width: var(--statusbar-hit); justify-content: center; border-radius: var(--radius-sm); transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
 .statusbar button.sb-item:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
-.statusbar button.sb-item:focus-visible { outline-offset: -2px; }
+.statusbar button.sb-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 /* 右下角的刷新入口兆份「后台刷新中」：宽度按「刷新中」预留，进出不挤动左侧；进行中不是「不可用」，不用禁用光标。 */
 .statusbar .sb-refresh { min-width: 5.2em; justify-content: flex-start; }
 .statusbar .sb-refresh.active { cursor: default; color: var(--fg-muted); }
-/* 后台健康点：只占一个点位，完整读法在 title 与 sr-only 文字里。 */
+/* 后台健康点：可键盘聚焦，只占一个点位，完整读法在 title、aria-label 与展开说明里。 */
 .statusbar .sb-health { min-width: var(--statusbar-hit); justify-content: center; }
+.statusbar .sb-health-note { max-width: min(40vw, 360px); overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
 /* 文字在子节点里才画得出省略号；容器自身的 overflow 只负责兜底裁切。 */
 .statusbar .sb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .statusbar .sb-busy, .statusbar .sb-warn { max-width: min(32vw, 320px); overflow: hidden; text-overflow: ellipsis; }
@@ -287,14 +290,16 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .project-chip .select-menu-trigger { max-width: 136px; }
   .repo-switch { max-width: 168px; flex: 0 1 auto; }
   .branch-pill { max-width: 180px; flex: 0 1 auto; }
-  .sync-pill { max-width: 164px; }
+  .sync-pill { max-width: 220px; }
+  .sync-pill-label { display: none; }
   .titlebar-spacer { min-width: var(--space-4); }
   .titlebar-palette { flex: none; padding: 0 var(--space-8); }
   .titlebar-palette-label { display: none; }
 }
 @media (max-width: 960px) {
-  /* 窄窗口仍保持三列：每列约 230px 放得下图标与两行文案。改成行式卡片只收高度，
-     不再堆成三条整宽横条（900 宽时三条要占掉约 280px，把最近仓库挤到折叠线附近）。 */
+  /* 窄窗口 4 入口切换为 2×2 网格，3 入口仍保持三列：每列放得下图标与两行文案。改成行式卡片只收高度，
+     不再堆成整宽横条把最近仓库挤到折叠线附近。 */
+  .welcome-actions.has-remote-action { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .action-card { flex-direction: row; align-items: center; padding: var(--space-12); }
 }
 

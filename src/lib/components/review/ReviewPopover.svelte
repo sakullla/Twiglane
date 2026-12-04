@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
   import Icon from "../Icon.svelte";
+  import { openModalCount } from "../Modal.svelte";
   import type { IconName } from "../../icons";
 
   /**
@@ -37,7 +38,7 @@
   function close(refocus: boolean): void {
     if (!open) return;
     open = false;
-    if (refocus) trigger?.focus({ preventScroll: true });
+    if (refocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
 
   function toggle(): void {
@@ -55,11 +56,13 @@
       const target = event.target as Node | null;
       if (!target || panel?.contains(target) || trigger?.contains(target)) return;
       // 确认对话框等上层弹窗里的点击不算「点外面」。
-      if ((target as Element).closest?.(".modal-backdrop, .modal-card")) return;
+      if ((target as Element).closest?.("[data-modal-backdrop], .modal-backdrop, .modal-card")) return;
       close(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
+      // 存在上层确认弹窗时让出 Esc 给最上层弹窗消费。
+      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop]")) return;
       event.preventDefault();
       event.stopPropagation();
       close(true);

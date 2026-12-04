@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { ALT_LABEL } from "../../brand";
   import { scrollIndexIntoView, visibleRange } from "../../layout";
   import type { FileRow } from "../../types";
   import { rowMark, splitPath } from "../../ui";
@@ -165,6 +166,19 @@
           }
         }}
       />
+      {#if query}
+        <button
+          type="button"
+          class="field-clear"
+          aria-label="清空搜索"
+          onclick={() => {
+            onQuery("");
+            document.getElementById("task-file-search")?.focus();
+          }}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
     </div>
   </div>
   <div
@@ -228,7 +242,7 @@
               checked={seen}
               disabled={viewBusy === row.path}
               aria-label={`已看 ${row.path}`}
-              title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看（空格 / Alt+M）" : "标记已看：确认当前快照后折叠并跳到下一个未看文件（空格 / Alt+M）"}
+              title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看（空格 / ${ALT_LABEL}+M）` : `标记已看：确认当前快照后折叠并跳到下一个未看文件（空格 / ${ALT_LABEL}+M）`}
               onclick={(event) => event.stopPropagation()}
               onchange={(event) => {
                 // 勾选状态以审阅记录为准：确认失败时不能停在「已勾」。
@@ -253,7 +267,7 @@
             <span class="file-tag rebuilt" title="起点里有这个路径，工作区里现在是重建后的未跟踪文件；行数只统计重建后的内容，不是纯新增">工作区重建</span>
           {/if}
           {#if count > 0}
-            <span class="review-outline-comments" title={`${count} 条意见`} aria-label={`${count} 条意见`}><Icon name="list" size={11} />{count}</span>
+            <span class="review-outline-comments" title={`${count} 条意见`} aria-label={`${count} 条意见`}><Icon name="message-square" size={11} />{count}</span>
           {/if}
           <LineCounts stat={row.unstagedLines} hideBinary />
         </div>

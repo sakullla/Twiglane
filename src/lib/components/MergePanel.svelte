@@ -48,6 +48,7 @@
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { untrack } from "svelte";
   import { api } from "../api";
+  import { ALT_LABEL } from "../brand";
   import { mainBranchNames } from "../branches";
   import { normalizeError } from "../errors";
   import { portal } from "../portal";
@@ -219,8 +220,12 @@
           ? "另一侧"
           : "来源分支"),
   );
+  let filterNeedle = $derived(fileFilter.trim().toLowerCase());
   let filteredConflicts = $derived(
-    (session?.conflicts ?? []).filter((entry) => entry.path.toLowerCase().includes(fileFilter.trim().toLowerCase())),
+    (session?.conflicts ?? []).filter((entry) => !filterNeedle || entry.path.toLowerCase().includes(filterNeedle)),
+  );
+  let filteredResolved = $derived(
+    resolvedPaths.filter((path) => !filterNeedle || path.toLowerCase().includes(filterNeedle)),
   );
   const CONFLICT_ROW_HEIGHT = 60;
   let conflictList = $state<HTMLDivElement | null>(null);
@@ -228,10 +233,16 @@
   let conflictViewport = $state(0);
   let conflictRows = $derived([
     ...filteredConflicts.map((entry) => ({ path: entry.path, entry })),
-    ...resolvedPaths.map((path) => ({ path, entry: null })),
+    ...filteredResolved.map((path) => ({ path, entry: null })),
   ]);
   let conflictRange = $derived(visibleRange(conflictRows.length, conflictScroll, conflictViewport || 480, CONFLICT_ROW_HEIGHT));
   let visibleConflicts = $derived(conflictRows.slice(conflictRange.start, conflictRange.end));
+  // 剩余冲突数降到筛选输入框隐藏阈值（<=6）时自动清空筛选，避免残留过滤藏住剩余未解决冲突。
+  $effect(() => {
+    if ((session?.conflicts.length ?? 0) <= 6 && fileFilter !== "") {
+      fileFilter = "";
+    }
+  });
   $effect(() => {
     void fileFilter;
     conflictScroll = 0;
@@ -1114,8 +1125,10 @@
             </div>
           {/each}
           </div>
-          {#if filteredConflicts.length === 0 && session.conflicts.length > 0}
+          {#if filterNeedle && filteredConflicts.length === 0 && filteredResolved.length === 0 && (session.conflicts.length > 0 || resolvedPaths.length > 0)}
             <p class="hint conflict-empty-note">没有匹配的冲突文件。</p>
+          {:else if filterNeedle && filteredConflicts.length === 0 && session.conflicts.length > 0 && filteredResolved.length > 0}
+            <p class="hint conflict-empty-note">没有匹配的未解决冲突（当前仅显示已匹配的已解决文件）。</p>
           {/if}
         </div>
         {#if session.conflicts.length === 0 && resolvedPaths.length === 0}<p class="hint conflict-empty-note">没有待处理的冲突文件。</p>{/if}
@@ -1345,11 +1358,11 @@
     {#if session && active && view && !view.editable && conflictTotal > 1}
       <!-- 二进制这类文件按文件停留：没有 ConflictResolver，导航在这里提供，语义相同。 -->
       <div class="cr-nav" role="group" aria-label="冲突导航">
-        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title="上一个未处理文件（Alt+↑ / Shift+F7）" disabled={blocked} onclick={() => leaveFile(-1)}>
+        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={`上一个未处理文件（${ALT_LABEL}+↑ / Shift+F7）`} disabled={blocked} onclick={() => leaveFile(-1)}>
           <Icon name="arrow-up" size={14} />
         </button>
         <span class="cr-nav-label" aria-live="polite">文件 <strong>{fileIndex}</strong> / {conflictTotal}</span>
-        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title="下一个未处理文件（Alt+↓ / F7）" disabled={blocked} onclick={() => leaveFile(1)}>
+        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={`下一个未处理文件（${ALT_LABEL}+↓ / F7）`} disabled={blocked} onclick={() => leaveFile(1)}>
           <Icon name="arrow-down" size={14} />
         </button>
       </div>

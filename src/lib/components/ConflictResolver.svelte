@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
   import { BUSY_REASON } from "../ui";
   import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import {
@@ -137,6 +138,8 @@
   let reveal = $state<Record<number, { head: number; tail: number }>>({});
   let moreOpen = $state(false);
   let moreAnchor = $state<HTMLDivElement | null>(null);
+  let moreTrigger = $state<HTMLButtonElement | null>(null);
+  let moreMenu = $state<HTMLDivElement | null>(null);
   let keysOpen = $state(false);
   let keysAnchor = $state<HTMLDivElement | null>(null);
 
@@ -861,6 +864,7 @@
     };
     const key = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         close(true);
       }
@@ -873,9 +877,62 @@
     };
   }
 
+  function moreMenuItems(): HTMLButtonElement[] {
+    if (!moreMenu) return [];
+    return [...moreMenu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+  }
+
+  async function openMoreMenu(edge: "first" | "last" = "first") {
+    moreOpen = true;
+    await tick();
+    const items = moreMenuItems();
+    if (items.length > 0) {
+      (edge === "last" ? items[items.length - 1] : items[0])?.focus({ preventScroll: true });
+    } else {
+      moreMenu?.focus({ preventScroll: true });
+    }
+  }
+
+  function closeMoreMenu(restoreFocus: boolean) {
+    if (!moreOpen) return;
+    moreOpen = false;
+    if (restoreFocus) moreTrigger?.focus({ preventScroll: true });
+  }
+
+  function onMoreMenuKey(event: KeyboardEvent) {
+    if (event.key === "Tab") {
+      moreTrigger?.focus({ preventScroll: true });
+      moreOpen = false;
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMoreMenu(true);
+      return;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    const items = moreMenuItems();
+    if (items.length === 0) return;
+    event.preventDefault();
+    if (event.key === "Home") {
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === "End") {
+      items[items.length - 1]?.focus();
+      return;
+    }
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
+    items[next]?.focus();
+  }
+
   $effect(() => {
     if (!moreOpen) return;
-    return dismissOutside(() => moreAnchor, () => (moreOpen = false));
+    return dismissOutside(() => moreAnchor, (byKey) => closeMoreMenu(byKey));
   });
 
   $effect(() => {
@@ -1024,8 +1081,8 @@
         {#if keysOpen}
           <div class="menu cr-help" role="dialog" aria-label="冲突处理快捷键">
             <dl class="cr-keys">
-              <div><dt><kbd>Alt</kbd><kbd>↑</kbd><i>或</i><kbd>Shift</kbd><kbd>F7</kbd></dt><dd>上一处未处理</dd></div>
-              <div><dt><kbd>Alt</kbd><kbd>↓</kbd><i>或</i><kbd>F7</kbd></dt><dd>下一处未处理</dd></div>
+              <div><dt><kbd>{ALT_LABEL}</kbd><kbd>↑</kbd><i>或</i><kbd>Shift</kbd><kbd>F7</kbd></dt><dd>上一处未处理</dd></div>
+              <div><dt><kbd>{ALT_LABEL}</kbd><kbd>↓</kbd><i>或</i><kbd>F7</kbd></dt><dd>下一处未处理</dd></div>
               <div><dt><kbd>1</kbd></dt><dd>采用当前</dd></div>
               <div><dt><kbd>2</kbd></dt><dd>采用来源</dd></div>
               <div><dt><kbd>3</kbd></dt><dd>当前 + 来源</dd></div>
@@ -1033,7 +1090,7 @@
               <div><dt><kbd>5</kbd></dt><dd>采用共同祖先</dd></div>
               <div><dt><kbd>E</kbd></dt><dd>手动编辑</dd></div>
               <div><dt><kbd>U</kbd></dt><dd>撤销这一处</dd></div>
-              <div><dt><kbd>Ctrl</kbd><kbd>Enter</kbd></dt><dd>完成编辑</dd></div>
+              <div><dt><kbd>{MODIFIER_LABEL}</kbd><kbd>Enter</kbd></dt><dd>完成编辑</dd></div>
               <div><dt><kbd>Esc</kbd></dt><dd>取消编辑</dd></div>
             </dl>
             <p class="hint">焦点在冲突代码区时生效。文件处理完后跨到下一个未处理文件。</p>
@@ -1049,12 +1106,35 @@
         aria-haspopup="menu"
         aria-expanded={moreOpen}
         title="批量处理、整文件版本与重置"
-        onclick={() => (moreOpen = !moreOpen)}
+        bind:this={moreTrigger}
+        onclick={() => (moreOpen ? closeMoreMenu(false) : void openMoreMenu("first"))}
+        onkeydown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            if (!moreOpen) void openMoreMenu("first");
+            else moreMenuItems()[0]?.focus();
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            if (!moreOpen) void openMoreMenu("last");
+            else {
+              const items = moreMenuItems();
+              items[items.length - 1]?.focus();
+            }
+          }
+        }}
       >
         <Icon name="more" size={15} />
       </button>
       {#if moreOpen}
-        <div class="menu cr-menu" role="menu" aria-label="更多冲突操作">
+        <div
+          class="menu cr-menu"
+          role="menu"
+          tabindex="-1"
+          aria-label="更多冲突操作"
+          bind:this={moreMenu}
+          onkeydown={onMoreMenuKey}
+        >
           {#if hunkMode && effectiveMode !== "whole"}
             <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : remaining === 0 ? "所有冲突都已选择" : undefined} disabled={disabled || remaining === 0} onclick={() => applyRest("ours")}>
               <Icon name="arrow-left" />
@@ -1164,7 +1244,7 @@
                 {#if hint && !state}<span class="chip">{hintLabel(hint)}</span>{/if}
                 <span class="spacer"></span>
                 {#if editing === row.hunk}
-                  <span class="hint">Ctrl+Enter 完成 · Esc 取消</span>
+                  <span class="hint">{MODIFIER_LABEL}+Enter 完成 · Esc 取消</span>
                 {:else if state}
                   <button
                     type="button"
@@ -1327,14 +1407,14 @@
     <span class="cr-foot-note truncate" class:warn={wholeMarkers || armed || navNote !== null} title={navNote ?? footNote}>{navNote ?? footText ?? footNote}</span>
     {#if showNav}
       <div class="cr-nav" role="group" aria-label="冲突导航">
-        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title="上一处未处理，可跨文件（Alt+↑ / Shift+F7）" onclick={() => go(-1)}>
+        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={`上一处未处理，可跨文件（${ALT_LABEL}+↑ / Shift+F7）`} onclick={() => go(-1)}>
           <Icon name="arrow-up" size={14} />
         </button>
         <span class="cr-nav-label" aria-live="polite">
           {#if fileTotal > 1}文件 <strong>{fileIndex}</strong> / {fileTotal}{#if showHunkNav}<i>·</i>{/if}{/if}
           {#if showHunkNav}第 <strong>{Math.min(current + 1, total)}</strong> / {total} 处{/if}
         </span>
-        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title="下一处未处理，可跨文件（Alt+↓ / F7）" onclick={() => go(1)}>
+        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={`下一处未处理，可跨文件（${ALT_LABEL}+↓ / F7）`} onclick={() => go(1)}>
           <Icon name="arrow-down" size={14} />
         </button>
       </div>

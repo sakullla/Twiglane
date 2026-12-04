@@ -842,26 +842,35 @@
 
   /** 抽屉里的编辑：编辑中的意见在草稿槽里，且没有对应的线程（不在差异里显示）。 */
   let drawerEditing = $derived(draftEditingId !== null && threadAnchor === null);
+  let commentsToggle = $state<HTMLButtonElement | null>(null);
 
   /** 收起抽屉：抽屉里改过的意见先确认，取消则抽屉与修改都保留；没改过就直接收起编辑。 */
-  function closeDrawer(): void {
-    if (!drawerEditing) {
+  function closeDrawer(restoreFocus = false): void {
+    const finish = () => {
       commentsOpen = false;
+      if (restoreFocus) {
+        void tick().then(() => {
+          if (commentsToggle?.isConnected) commentsToggle.focus({ preventScroll: true });
+        });
+      }
+    };
+    if (!drawerEditing) {
+      finish();
       return;
     }
     if (!draftDirty) {
       resetDraft();
-      commentsOpen = false;
+      finish();
       return;
     }
     guardDraft(() => {
       resetDraft();
-      commentsOpen = false;
+      finish();
     });
   }
 
   function toggleDrawer(): void {
-    if (commentsOpen) closeDrawer();
+    if (commentsOpen) closeDrawer(false);
     else commentsOpen = true;
   }
 
@@ -1254,9 +1263,10 @@
               aria-expanded={commentsOpen}
               aria-label={commentsOpen ? "收起意见列表" : "查看意见列表"}
               title={comments.length > 0 ? `${comments.length} 条意见` : "还没有意见"}
+              bind:this={commentsToggle}
               onclick={toggleDrawer}
             >
-              <Icon name="list" size={13} /><span>意见</span><span class="count">{comments.length}</span>
+              <Icon name="message-square" size={13} /><span>意见</span><span class="count">{comments.length}</span>
             </button>
           {/if}
           {#if !block}
@@ -1435,7 +1445,7 @@
             onCancelEdit={cancelDraft}
             onDelete={onDeleteComment ? removeComment : undefined}
             onCopy={onCopyText}
-            onClose={closeDrawer}
+            onClose={() => closeDrawer(true)}
           />
         {/if}
       </div>

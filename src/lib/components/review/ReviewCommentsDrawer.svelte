@@ -8,6 +8,7 @@
     type StaleCommentBatch,
   } from "../../review-comments.svelte";
   import Icon from "../Icon.svelte";
+  import { openModalCount } from "../Modal.svelte";
   import InlineCommentEditor from "./InlineCommentEditor.svelte";
 
   /**
@@ -81,6 +82,23 @@
       card?.scrollIntoView?.({ block: "nearest" });
       card?.focus({ preventScroll: true });
     });
+  });
+
+  // 意见抽屉支持 Esc 关闭：存在上层弹窗或抽屉内联编辑框激活时让位给内层先处理。
+  $effect(() => {
+    if (!onClose || typeof window === "undefined") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      if (openModalCount() > 0 || document.querySelector("[data-modal-backdrop]")) return;
+      if (editingId !== null) return;
+      const target = event.target as Element | null;
+      if (target?.closest?.(".inline-comment-editor")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   });
 
   function copy(text: string, label: string): void {

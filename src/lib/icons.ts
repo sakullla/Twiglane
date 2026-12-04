@@ -138,6 +138,20 @@ export const ICONS = {
   // 最大化 / 还原面板：向外、向内的两个角。
   maximize: ["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"],
   minimize: ["M4 14h6v6", "M20 10h-6V4", "M14 10l7-7", "M3 21l7-7"],
+  // 自绘窗口控制：最大化（单方框）与还原（双层错位方框）。
+  "window-maximize": [rect(4, 4, 16, 16, 1.5)],
+  "window-restore": [
+    rect(4, 8, 12, 12, 1.5),
+    "M8 8V5.5a1.5 1.5 0 0 1 1.5-1.5h9a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H16",
+  ],
+  // 跟随系统主题：显示器。
+  monitor: [rect(2, 3, 20, 14, 2), "M8 21h8", "M12 17v4"],
+  // 审查意见与评论气泡。
+  "message-square": ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"],
+  // 自动换行：折行回绕箭头。
+  "wrap-text": ["M3 6h18", "M3 12h15a3 3 0 1 1 0 6h-4", "m16 16-2 2 2 2", "M3 18h7"],
+  // 分支/引用对比：两个提交节点与双向连线。
+  "git-compare": [circle(18, 18, 3), circle(6, 6, 3), "M13 6h3a2 2 0 0 1 2 2v7", "M11 18H8a2 2 0 0 1-2-2V9"],
 } as const;
 
 export type IconName = keyof typeof ICONS;

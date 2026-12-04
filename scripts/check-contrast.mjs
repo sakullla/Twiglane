@@ -116,8 +116,8 @@ const TEXT_PAIRS = [
   ),
 ];
 
-/** 随 --hue 变化的正文对（仓库徽标与作者头像的首字母），逐色相校验，阈值 4.5:1。
- *  色相由每个实例的内联 --hue 提供，因此颜色在元素上合成：
+/** 随 --hue / --badge-hue 变化的正文对（仓库徽标、审查来源徽标与作者头像的首字母），逐色相校验，阈值 4.5:1。
+ *  色相由每个实例的内联 --hue / --badge-hue 提供，因此颜色在元素上合成：
  *  { token: "名" } 取 --名；{ recipe: "名" } 取 --名-sat / --名-light 合成 hsl(--hue …)。 */
 const HUE_TEXT_PAIRS = [
   { fg: { token: "avatar-fg" }, bg: { recipe: "avatar-bg" } },
@@ -322,8 +322,7 @@ const REVIEW_STACKS = [
   { fg: "fg-muted", layers: ["surface", "accent-softer"], site: ".review-source-menu li.current .review-source-order" },
   { fg: "accent-text", layers: ["surface", "accent-softer"], site: '.review-source-menu li.current .review-source-order[data-order="最新发起"]' },
   { fg: "accent-text", layers: ["surface", "accent-softer", "accent-soft"], site: '.review-source-menu li.current .review-source-tag' },
-  { fg: "accent-text", layers: ["surface-2", "accent-soft"], site: ".review-source-badge（左栏来源卡）" },
-  { fg: "accent-text", layers: ["surface", "accent-soft"], site: ".review-source-badge（来源菜单）" },
+  // .review-source-badge 按实例 --badge-hue 复用 --repo-badge-fg/bg 派生公式，24 色相 AA 对比度由 HUE_TEXT_PAIRS 守门。
   { fg: "warning-text", layers: ["surface", "warning-soft"], site: ".review-draft-away" },
   { fg: "info-text", layers: ["surface", "info-soft"], site: ".review-queue-note" },
   { fg: "success-text", layers: ["surface"], site: ".review-comment-feedback" },

@@ -6,4 +6,6 @@ export const BRAND = {
 } as const;
 
 const platform = typeof navigator === "undefined" ? "" : (navigator.platform ?? "");
-export const MODIFIER_LABEL = /Mac|iPhone|iPad/.test(platform) ? "⌘" : "Ctrl";
+const isApplePlatform = /Mac|iPhone|iPad/.test(platform);
+export const MODIFIER_LABEL = isApplePlatform ? "⌘" : "Ctrl";
+export const ALT_LABEL = isApplePlatform ? "⌥" : "Alt";

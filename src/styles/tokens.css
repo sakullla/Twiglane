@@ -62,6 +62,12 @@
   --text-eyebrow: var(--text-xs);
   --tracking-eyebrow: 0.06em;
   --text-section-title: var(--text-base);
+  /* 代码与差异字号及派生行高：默认值对应 12px（由 src/lib/code-prefs.svelte.ts 随设置动态同步至根元素），
+     供差异、只读文件预览、轻量编辑器与逐行追溯统一引用。 */
+  --code-font-size: 12px;
+  --code-gutter-font-size: 11px;
+  --diff-row-height: 18px;
+  --code-row-height: 20px;
 
   /* 动效时长与缓动（丝滑弹簧感，减少动效下由 base.css 自动关闭） */
   --duration-fast: 120ms;

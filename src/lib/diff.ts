@@ -993,3 +993,69 @@ export function buildExpandedDiffLines(
 
   return out;
 }
+
+export interface FormattedPatch {
+  text: string;
+  partial: boolean;
+}
+
+const PATCH_LINE_KINDS = new Set(["hunk", "context", "add", "del", "nonewline"]);
+
+function isDiffPartiallyLoaded(diff: DiffResponse): boolean {
+  return (
+    diff.truncated ||
+    !diff.complete ||
+    diff.offset > 0 ||
+    diff.offset + diff.lines.length < diff.totalLines
+  );
+}
+
+/**
+ * 从原始 diff.lines 提取目标改动块的 Unified Diff 片段（含 `@@ ... @@` 块头、行前缀与无尾换行标记）。
+ * 二进制、无匹配块或无效 hunkIndex 返回 null；若块因分页或体积限制未加载完整，精确标注 partial=true。
+ */
+export function formatHunkPatch(
+  diff: DiffResponse | null | undefined,
+  hunkIndex: number | null | undefined,
+): FormattedPatch | null {
+  if (
+    !diff ||
+    diff.binary ||
+    hunkIndex === null ||
+    hunkIndex === undefined ||
+    !Number.isInteger(hunkIndex) ||
+    hunkIndex < 0
+  ) {
+    return null;
+  }
+  const chunk = diff.lines.filter(
+    (line) => line.hunkIndex === hunkIndex && PATCH_LINE_KINDS.has(line.kind),
+  );
+  if (chunk.length === 0) return null;
+
+  const hunkMeta = diff.hunks.find((item) => item.index === hunkIndex);
+  const lines = chunk.map((line) => line.text);
+  const missingHeader = chunk[0].kind !== "hunk";
+  if (missingHeader && hunkMeta?.header) {
+    lines.unshift(hunkMeta.header);
+  }
+  const partial = hunkMeta
+    ? !hunkMeta.complete || missingHeader || (hunkMeta.lineCount > 0 && chunk.length < hunkMeta.lineCount)
+    : isDiffPartiallyLoaded(diff) || missingHeader;
+
+  return { text: lines.join("\n"), partial };
+}
+
+/**
+ * 从原始 diff.lines 拼接当前文件已加载的 Unified Diff（含已加载的文件头与全部已加载块）。
+ * 二进制或空差异返回 null；分页/体积上限截断或未覆盖完整 totalLines 时精确标注 partial=true。
+ */
+export function formatFilePatch(diff: DiffResponse | null | undefined): FormattedPatch | null {
+  if (!diff || diff.binary) return null;
+  const lines = diff.lines
+    .filter((line) => line.kind === "meta" || PATCH_LINE_KINDS.has(line.kind))
+    .map((line) => line.text);
+  if (lines.length === 0) return null;
+
+  return { text: lines.join("\n"), partial: isDiffPartiallyLoaded(diff) };
+}

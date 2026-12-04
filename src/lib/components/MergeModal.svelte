@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { setContext } from "svelte";
   import type { OpenedRepository, StatusSnapshot } from "../types";
   import MergePanel from "./MergePanel.svelte";
+  import { MERGE_NOTICE_CONTEXT } from "./MergeReview.svelte";
   import type { MergeMode } from "./MergeSetup.svelte";
   import Modal from "./Modal.svelte";
 
@@ -54,6 +56,8 @@
     branchGroups = true,
     returnFocus = null,
   }: Props = $props();
+
+  setContext(MERGE_NOTICE_CONTEXT, () => onNotice);
 
   /** 路由与中止的落点：在标题行里排在标题之后，宽度不依赖标题长度。 */
   let headTarget = $state<HTMLElement | null>(null);

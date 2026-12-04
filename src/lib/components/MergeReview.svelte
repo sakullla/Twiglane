@@ -1,5 +1,11 @@
+<script module lang="ts">
+  export type MergeNoticeGetter = () => ((message: string) => void) | undefined;
+  /** 由顶层 MergeModal 向下提供宿主全局提示回调，使 MergeReview 无需穿透修改中间面板即可走统一 Toast。 */
+  export const MERGE_NOTICE_CONTEXT = Symbol("twiglane.mergeNotice");
+</script>
+
 <script lang="ts">
-  import { onDestroy, tick, untrack } from "svelte";
+  import { getContext, onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { commitFileLabel, formatAuthoredAt, shortOid } from "../history";
@@ -31,6 +37,7 @@
   }
 
   let { opened, preview, disabled, nextId, onGeneration, onFailure, onNotice, onCopyText, postMerge = false, resolvedPaths = [] }: Props = $props();
+  const mergeNoticeFromContext = getContext<MergeNoticeGetter | undefined>(MERGE_NOTICE_CONTEXT);
 
   type Tab = "commits" | "files" | "conflicts";
   type Entry =
@@ -302,8 +309,9 @@
     }
     try {
       await navigator.clipboard.writeText(text);
-      if (onNotice) {
-        onNotice(`已复制${what}`);
+      const notify = onNotice ?? mergeNoticeFromContext?.();
+      if (notify) {
+        notify(`已复制${what}`);
       } else {
         copyNotice = `已复制${what}`;
         clearTimeout(copyNoticeTimer);

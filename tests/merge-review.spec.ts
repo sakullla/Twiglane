@@ -7,14 +7,18 @@ const commitDetail = vi.hoisted(() => vi.fn());
 const commitFileDiff = vi.hoisted(() => vi.fn());
 const compareFileDiff = vi.hoisted(() => vi.fn());
 const commitBranches = vi.hoisted(() => vi.fn());
+const mergeSession = vi.hoisted(() => vi.fn());
+const branchState = vi.hoisted(() => vi.fn());
+const mergePreview = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
-  api: { commitDetail, commitFileDiff, compareFileDiff, commitBranches },
+  api: { commitDetail, commitFileDiff, compareFileDiff, commitBranches, mergeSession, branchState, mergePreview },
 }));
 
 import { trackNameFor } from "../src/lib/branches";
 import CommitBranches from "../src/lib/components/CommitBranches.svelte";
 import { tick } from "svelte";
+import MergeModal from "../src/lib/components/MergeModal.svelte";
 import MergeReview from "../src/lib/components/MergeReview.svelte";
 import MergeSetup from "../src/lib/components/MergeSetup.svelte";
 import TitleBar from "../src/lib/components/TitleBar.svelte";
@@ -102,6 +106,9 @@ describe("合并审阅", () => {
     commitDetail.mockReset();
     commitFileDiff.mockReset();
     compareFileDiff.mockReset();
+    mergeSession.mockReset();
+    branchState.mockReset();
+    mergePreview.mockReset();
     commitDetail.mockImplementation(async (_repo: string, oid: string) => ({
       generation: 4,
       commit: oid === commitA.oid ? commitA : commitB,
@@ -238,6 +245,133 @@ describe("合并审阅", () => {
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
     await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
     await waitFor(() => expect(container.querySelector("[data-merge-copy-notice]")?.textContent).toContain("已复制当前文件差异"));
+  });
+
+  it("MergeModal -> MergePanel -> MergeSetup -> MergeReview 完整生产链路透传宿主 onNotice 与失败上报", async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("clipboard denied"))
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const onNotice = vi.fn();
+    const onFailure = vi.fn();
+
+    mergeSession.mockResolvedValue({
+      generation: 4,
+      operation: "none",
+      canContinue: false,
+      canAbort: false,
+      source: null,
+      target: "main",
+      headOid: "a".repeat(40),
+      unresolved: 0,
+      note: "",
+      conflicts: [],
+      snapshot: opened.snapshot,
+    });
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+        { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    mergePreview.mockResolvedValue(preview());
+
+    const { container } = render(MergeModal, {
+      props: {
+        opened,
+        initialSource: "feature",
+        initialTarget: "main",
+        disabled: false,
+        nextId: () => 1,
+        onClose: vi.fn(),
+        onSnapshot: vi.fn(),
+        onGeneration: vi.fn(),
+        onFailure,
+        onNotice,
+        onOpenStash: vi.fn(),
+      },
+    });
+
+    // 文件页 DiffView 右键复制 Patch 成功 → 经 context 触发 MergeModal 宿主的 onNotice，不退回本地提示条
+    const fileAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".merge-detail-diff .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制此块差异（Patch）" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
+    expect(container.querySelector("[data-merge-copy-notice]")).toBeNull();
+
+    // 剪贴板写入失败 → 上报宿主 onFailure
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() =>
+      expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
+    );
+
+    // 提交页 CommitDiffList 右键复制文件差异 → 同样经 context 触发宿主 onNotice
+    await fireEvent.click(screen.getByRole("tab", { name: /提交/ }));
+    const commitAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".history-multi .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(commitAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
+  });
+
+  it("直接渲染 MergeSetup 时显式传入的 onNotice 会透传给内部 MergeReview", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const onNotice = vi.fn();
+
+    const { container } = render(MergeSetup, {
+      props: {
+        opened,
+        nextId: () => 1,
+        onGeneration: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice,
+        branches: [
+          { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+          { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+        ],
+        mainBranches: ["main"],
+        current: "main",
+        source: "feature",
+        target: "main",
+        mode: "merge",
+        message: "Merge branch 'feature' into main",
+        preview: preview(),
+        previewing: false,
+        previewError: null,
+        blocked: false,
+        onSource: vi.fn(),
+        onTarget: vi.fn(),
+        onSwap: vi.fn(),
+        onPick: vi.fn(),
+        onMode: vi.fn(),
+        onMessage: vi.fn(),
+        onRecheck: vi.fn(),
+        onOpenStash: vi.fn(),
+        onOpenChanges: vi.fn(),
+      },
+    });
+
+    const fileAddRow = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".merge-detail-diff .diff-line.add");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
   });
 });
 

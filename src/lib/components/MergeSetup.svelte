@@ -21,6 +21,7 @@
     nextId: () => number;
     onGeneration: (generation: number) => void;
     onFailure: (error: unknown) => void;
+    onNotice?: (message: string) => void;
     branches: BranchRecord[];
     /** 主干分支，两个分支下拉框里用星标。 */
     mainBranches?: string[];
@@ -51,6 +52,7 @@
     nextId,
     onGeneration,
     onFailure,
+    onNotice,
     branches,
     mainBranches = [],
     current,
@@ -382,7 +384,7 @@
   <!-- ④ 改动明细：占满剩下的空间，逐个文件、逐个提交对照。 -->
   {#if hasContent && preview}
     <div class="ms-review" id="merge-setup-details">
-      <MergeReview {opened} {preview} disabled={blocked} {nextId} {onGeneration} {onFailure} />
+      <MergeReview {opened} {preview} disabled={blocked} {nextId} {onGeneration} {onFailure} {onNotice} />
     </div>
   {:else}
     <div class="ms-review-empty">

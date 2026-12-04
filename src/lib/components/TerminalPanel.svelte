@@ -194,25 +194,35 @@
     return Math.min(current, maxOffset);
   }
 
+  function syncPanelHeight() {
+    reportHeight(measuredPanelHeight());
+  }
+
+  // 订阅效果仅依赖 open 与 panel，避免拖动分隔条高频修改 height 时反复拆装观察者与窗口监听。
   $effect(() => {
     const isOpen = open;
     const target = panel;
-    // 显式追踪 height 与 maximized，确保无布局引擎或样式变更时也能同步上报。
+    if (!isOpen || !target) return;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncPanelHeight);
+    observer?.observe(target);
+    window.addEventListener("resize", syncPanelHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncPanelHeight);
+    };
+  });
+
+  // 轻量高度同步：追踪 open/panel/height/maximized，在展开、收起、拖动或最大化时同步上报高度。
+  $effect(() => {
+    const isOpen = open;
+    const target = panel;
     void height;
     void maximized;
     if (!isOpen || !target) {
       untrack(() => reportHeight(0));
       return;
     }
-    const sync = () => reportHeight(measuredPanelHeight());
-    untrack(sync);
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
-    observer?.observe(target);
-    window.addEventListener("resize", sync);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", sync);
-    };
+    untrack(syncPanelHeight);
   });
 
   onDestroy(() => {

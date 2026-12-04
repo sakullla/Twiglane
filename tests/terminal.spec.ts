@@ -1069,6 +1069,86 @@ describe("终端面板", () => {
     expect(document.querySelector(".terminal-panel")?.classList.contains("maximized")).toBe(false);
     expect(mocks.api.terminalCreate).toHaveBeenCalledTimes(1);
   });
+
+  it("拖动分隔条与切换最大化实时同步高度，不重复拆装 ResizeObserver 与 window resize 监听，关闭与卸载准确上报 0", async () => {
+    localStorage.setItem("twiglane.terminal.height", "220");
+    let panelObserveCount = 0;
+    let panelDisconnectCount = 0;
+    class TrackingResizeObserver {
+      private observingPanel = false;
+      observe(target: Element) {
+        if (target.hasAttribute("data-terminal-panel")) {
+          this.observingPanel = true;
+          panelObserveCount += 1;
+        }
+      }
+      unobserve() {}
+      disconnect() {
+        if (this.observingPanel) {
+          this.observingPanel = false;
+          panelDisconnectCount += 1;
+        }
+      }
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+    const addSpy = vi.spyOn(window, "addEventListener");
+    const removeSpy = vi.spyOn(window, "removeEventListener");
+    const countResize = (calls: readonly unknown[][]) => calls.filter(([type]) => String(type) === "resize").length;
+    const onHeightChange = vi.fn();
+    try {
+      const view = render(TerminalPanel, {
+        props: { path: repoPath, open: true, theme: "dark", onClose: vi.fn(), onFontSize: vi.fn(), onHeightChange },
+      });
+      await waitForTerminal();
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(220));
+      expect(panelObserveCount).toBe(1);
+      expect(panelDisconnectCount).toBe(0);
+
+      const resizeAddsBefore = countResize(addSpy.mock.calls);
+      const resizeRemovesBefore = countResize(removeSpy.mock.calls);
+
+      // 连续 pointermove 拖动分隔条：高度实时上报，但不重建 ResizeObserver / window.resize 监听
+      const resizer = document.querySelector<HTMLElement>(".terminal-resizer")!;
+      await fireEvent.pointerDown(resizer, { button: 0, clientY: 500, pointerId: 1 });
+      await fireEvent.pointerMove(resizer, { clientY: 250, pointerId: 1 });
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(250));
+      await fireEvent.pointerMove(resizer, { clientY: 220, pointerId: 1 });
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(280));
+      await fireEvent.pointerMove(resizer, { clientY: 190, pointerId: 1 });
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(310));
+      await fireEvent.pointerUp(resizer, { pointerId: 1 });
+
+      // 切换最大化与还原：同步上报高度，同样不重建观察者与窗口监听
+      const maxBtn = document.querySelector<HTMLButtonElement>("[data-terminal-maximize]")!;
+      await fireEvent.click(maxBtn);
+      await waitFor(() => expect(onHeightChange.mock.calls.at(-1)?.[0]).toBeGreaterThan(310));
+      await fireEvent.click(maxBtn);
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(310));
+
+      expect(panelObserveCount).toBe(1);
+      expect(panelDisconnectCount).toBe(0);
+      expect(countResize(addSpy.mock.calls)).toBe(resizeAddsBefore);
+      expect(countResize(removeSpy.mock.calls)).toBe(resizeRemovesBefore);
+
+      // 收起面板：准确上报 0 并清理观察者与窗口监听
+      await view.rerender({ path: repoPath, open: false, theme: "dark", onClose: vi.fn(), onFontSize: vi.fn(), onHeightChange });
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(0));
+      expect(panelDisconnectCount).toBe(1);
+      expect(countResize(removeSpy.mock.calls)).toBe(resizeRemovesBefore + 1);
+
+      // 再次展开并直接卸载：准确上报 0 并清理观察者
+      await view.rerender({ path: repoPath, open: true, theme: "dark", onClose: vi.fn(), onFontSize: vi.fn(), onHeightChange });
+      await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(310));
+      expect(panelObserveCount).toBe(2);
+      view.unmount();
+      expect(onHeightChange).toHaveBeenLastCalledWith(0);
+      expect(panelDisconnectCount).toBe(2);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 /* ------------------------------------------------------------------ *

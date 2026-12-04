@@ -358,4 +358,23 @@ describe("文件导航命令", () => {
     expect(shortcutCommand({ key: "?", shiftKey: true })).toBe("dialog.shortcuts");
     expect(shortcutCommand({ key: "?", ctrlKey: true, shiftKey: true })).toBeNull();
   });
+
+  it("task.compare 已注册到任务组，有仓库时可用并在命令面板可检索", () => {
+    const compare = commandById("task.compare")!;
+    expect(compare).toBeTruthy();
+    expect(compare.group).toBe("任务");
+    expect(compare.title).toBe("对比分支或标签…");
+    expect(commandAvailable(compare, state({ hasRepo: true }))).toBe(true);
+    expect(commandAvailable(compare, state({ hasRepo: false }))).toBe(false);
+    expect(commandReason(compare, state({ hasRepo: false }))).toBe("先打开一个仓库");
+
+    const item = paletteItems(state()).find((entry) => entry.id === "task.compare");
+    expect(item).toMatchObject({
+      group: "任务",
+      title: "对比分支或标签…",
+      enabled: true,
+    });
+    expect(item?.keywords).toContain("compare");
+    expect(item?.keywords).toContain("对比");
+  });
 });

@@ -4,7 +4,7 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
-  import type { OpenedRepository, StatusSnapshot, TagRecord, TagState } from "../types";
+  import type { CompareRef, OpenedRepository, StatusSnapshot, TagRecord, TagState } from "../types";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import Icon from "./Icon.svelte";
 
@@ -16,6 +16,8 @@
     onFailure: (error: unknown) => void;
     onNotice: (message: string) => void;
     onOpenHistory: (query: string) => void;
+    /** 将此标签与当前分支只读对比。 */
+    onCompare?: (target: CompareRef) => void;
     nextId: () => number;
     /** 写入在途：宿主据此不切分区、不关闭，结果未定时界面不能看起来已经放弃。 */
     writing?: boolean;
@@ -31,6 +33,7 @@
     onFailure,
     onNotice,
     onOpenHistory,
+    onCompare,
     nextId,
     writing = $bindable(false),
     backgroundClone = false,
@@ -269,6 +272,16 @@
     if (result) onNotice(`已删除本地标签 ${tag.name}，远程上的同名标签不受影响。`);
   }
 
+  function compareReason(tag: TagRecord): string | undefined {
+    if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) {
+      return "当前仓库还没有提交（无 HEAD），暂时无法对比";
+    }
+    if (!tag.targetOid) {
+      return "缺少该标签的目标提交号，无法对比";
+    }
+    return undefined;
+  }
+
   async function copyOid(oid: string) {
     try {
       await navigator.clipboard.writeText(oid);
@@ -378,6 +391,20 @@
               {#if tag.message}<span class="lr-desc">{tag.message}</span>{/if}
             </div>
             <span class="lr-actions">
+              {#if onCompare}
+                {@const reason = compareReason(tag)}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  aria-label={`与当前分支对比 ${tag.name}`}
+                  title={writing ? BUSY_REASON : (reason ?? `将当前分支与标签 ${tag.name} 只读对比`)}
+                  disabled={Boolean(reason) || writing}
+                  onclick={() => {
+                    if (!tag.targetOid) return;
+                    onCompare({ kind: "tag", name: tag.name, oid: tag.targetOid });
+                  }}
+                ><Icon name="git-compare" size={12} />与当前分支对比</button>
+              {/if}
               <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={12} />查看提交</button>
               {#if status.canPush}
                 <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => push(tag)}><Icon name="arrow-up" size={12} />推送</button>

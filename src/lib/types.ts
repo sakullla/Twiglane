@@ -12,16 +12,27 @@ export type WorkspaceView = "changes" | "files" | "history" | "review";
  * 审阅队列、整文件暂存等命令据此作用在任务范围上。
  */
 export type CommandView = WorkspaceView | "task";
-/** 单槽 modal 的八个任务入口（data-task-modal 的取值集合就由它决定）。 */
+/** 单槽 modal 的九个任务入口（data-task-modal 的取值集合就由它决定）。 */
 export type TaskModal =
   | "stash"
   | "merge"
+  | "compare"
   | "branch"
   | "remote"
   | "settings"
   | "scope"
   | "publish"
   | "changeRequest";
+
+/** 独立只读对比的引用类别：区分本地分支、远程分支、标签与游离 HEAD。 */
+export type CompareRefKind = "local" | "remote" | "tag" | "head";
+
+/** 独立只读对比的一个端点引用（使用已解析的目标提交号，不触发写入或网络请求）。 */
+export interface CompareRef {
+  kind: CompareRefKind;
+  name: string;
+  oid: string | null;
+}
 
 export type ChangeKind =
   | "none"

@@ -16,7 +16,7 @@
   import { bucketBranches, filterBranches, groupIsOpen, isDefaultBranch, mainBranchNames, trackNameFor } from "../branches";
   import { recordRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
-  import type { BranchRecord, BranchState, OpenedRepository, RecentRepo, RepoHead, StatusSnapshot } from "../types";
+  import type { BranchRecord, BranchState, CompareRef, OpenedRepository, RecentRepo, RepoHead, StatusSnapshot } from "../types";
   import ConfirmDialog, { type ConfirmNote, type ConfirmTarget } from "./ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest, isContextKey, pointFor } from "./ContextMenu.svelte";
   import BranchPicker from "./BranchPicker.svelte";
@@ -41,6 +41,8 @@
     onMergeInto?: (name: string) => void;
     /** 把当前分支变基到所点分支：所点分支是基底，当前分支会被改写。 */
     onRebaseBranch?: (name: string) => void;
+    /** 与当前分支只读对比：关闭本 modal 并打开只读对比弹窗（关闭后可返回分支管理）。 */
+    onCompare?: (target: CompareRef) => void;
     /** 打开意图：入口本身就是「新建分支」时，打开即展开表单并聚焦名称，不必再点一次。 */
     startCreating?: boolean;
     /** 和 startCreating 一起给出的起点（例如分支弹层里右键「从此分支新建」）；空串表示当前分支。 */
@@ -90,6 +92,7 @@
     onMergeBranch,
     onMergeInto,
     onRebaseBranch,
+    onCompare,
     startCreating = false,
     startBase = "",
     startName = "",
@@ -696,6 +699,16 @@
     }
   }
 
+  function compareReason(branch: BranchRecord): string | undefined {
+    if (current.unborn || !current.headOid) {
+      return "当前仓库还没有提交（无 HEAD），暂时无法对比";
+    }
+    if (!branch.targetOid) {
+      return "缺少该分支的目标提交号，无法对比";
+    }
+    return undefined;
+  }
+
   /** 分支行的操作菜单：右键、菜单键或行尾的「⋯」都打开这一份。 */
   function branchMenu(branch: BranchRecord, point: { x: number; y: number }) {
     if (elsewhereReason(branch)) {
@@ -732,6 +745,22 @@
         run: () => createFrom(branch),
       },
     );
+    if (onCompare && !branch.current) {
+      entries.push({
+        id: "compare",
+        label: "与当前分支对比…",
+        icon: "git-compare",
+        disabledReason: compareReason(branch),
+        run: () => {
+          if (!branch.targetOid) return;
+          onCompare({
+            kind: branch.remote ? "remote" : "local",
+            name: branch.name,
+            oid: branch.targetOid,
+          });
+        },
+      });
+    }
     if (onMergeBranch) {
       entries.push({
         id: "merge",
@@ -798,6 +827,22 @@
       { id: "open-worktree", label: "打开此工作区", icon: "folder-open", disabledReason: busy, run: () => void openWorktree(path) },
       { id: "create", label: "从此分支新建分支…", icon: "plus", disabledReason: busy, run: () => createFrom(branch) },
     ];
+    if (onCompare && !branch.current) {
+      entries.push({
+        id: "compare",
+        label: "与当前分支对比…",
+        icon: "git-compare",
+        disabledReason: compareReason(branch),
+        run: () => {
+          if (!branch.targetOid) return;
+          onCompare({
+            kind: branch.remote ? "remote" : "local",
+            name: branch.name,
+            oid: branch.targetOid,
+          });
+        },
+      });
+    }
     if (onMergeBranch) {
       entries.push({
         id: "merge",
@@ -1285,6 +1330,7 @@
           onClose();
           onOpenHistory?.(query);
         }}
+        {onCompare}
         {nextId}
       />
     {:else if creating}

@@ -1,7 +1,7 @@
 import { hasCommitSummary } from "./ui";
 import { isRemoteRepositoryKey } from "./remote-worktree";
 import type { IconName } from "./icons";
-import { MODIFIER_LABEL } from "./brand";
+import { ALT_LABEL, MODIFIER_LABEL } from "./brand";
 import type { CommandView, RecentRepo, TaskModal, Theme } from "./types";
 
 /**
@@ -198,8 +198,6 @@ function fileStageReason(state: CommandState, action: "stage" | "unstage"): stri
   if (side !== "unstaged") return "当前文件没有已暂存的改动";
   return otherSide ? "选中的是未暂存侧，要取消暂存请先选已暂存侧" : "当前文件没有已暂存的改动";
 }
-/** Alt 在 macOS 键帽上是 ⌥。 */
-const ALT_LABEL = MODIFIER_LABEL === "⌘" ? "⌥" : "Alt";
 const HUNK_MULTI = "多选时在文件之间切换，回到单个文件后可以逐块跳转";
 const HUNK_ABSENT = "当前没有可跳转的改动块";
 
@@ -542,6 +540,14 @@ const TASK_COMMANDS: CommandSpec[] = [
     reason: hasRepoReason,
   },
   {
+    id: "task.compare",
+    group: "任务",
+    title: "对比分支或标签…",
+    hint: "只读查看任意两个分支或标签之间的净文件差异，不改动工作区",
+    available: hasRepo,
+    reason: hasRepoReason,
+  },
+  {
     id: "task.abortMerge",
     group: "任务",
     title: "中止当前操作",
@@ -877,6 +883,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "sync.upstream": "upstream tracking 跟踪分支 设置上游",
   "task.stash": "stash 贮藏 储藏 搁置",
   "task.merge": "merge rebase 合并分支 变基",
+  "task.compare": "compare diff 对比 比较 差异 分支 标签",
   "task.abortMerge": "abort 取消合并 中止合并 中止变基 中止拣选 中止还原 中止当前操作",
   "branch.switch": "checkout switch branch 检出分支",
   "branch.previous": "previous branch last back 上一个分支 切回分支",

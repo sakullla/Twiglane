@@ -7,7 +7,7 @@
   import { getRecentBranches, recordRecentBranch, renameRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
-  import type { BranchRecord, BranchListing, BranchState, BranchTrack, OpenedRepository, StatusSnapshot } from "../types";
+  import type { BranchRecord, BranchListing, BranchState, BranchTrack, CompareRef, OpenedRepository, StatusSnapshot } from "../types";
   import BranchOption from "./BranchOption.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -46,6 +46,8 @@
     onMergeInto?: (name: string) => void;
     /** 把当前分支变基到所点分支。 */
     onRebaseBranch?: (name: string) => void;
+    /** 与当前分支只读对比：打开对比弹窗并预选当前分支与目标分支。 */
+    onCompare?: (target: CompareRef) => void;
     /** 「创建 MR / PR」设置开关；关闭时当前分支创建入口不出现。 */
     changeRequestsEnabled?: boolean;
     /** 当前分支创建 MR/PR 的入口：只在开关开启且当前分支有名字时出现。 */
@@ -81,6 +83,7 @@
     onMergeBranch,
     onMergeInto,
     onRebaseBranch,
+    onCompare,
     changeRequestsEnabled = false,
     onCreateChangeRequest,
     branchGroups = true,
@@ -451,6 +454,16 @@
     });
   }
 
+  function compareReason(branch: BranchRecord): string | undefined {
+    if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) {
+      return "当前仓库还没有提交（无 HEAD），暂时无法对比";
+    }
+    if (!branch.targetOid) {
+      return "缺少该分支的目标提交号，无法对比";
+    }
+    return undefined;
+  }
+
   /** 分支行的操作菜单：拉取 / 推送不切换分支；重命名与删除就地确认。 */
   function openMenu(branch: BranchRecord, point: { x: number; y: number }) {
     const busy = blockedReason ?? (working ? `${working}…` : undefined) ?? (openingWorktree ? "正在打开工作区" : undefined);
@@ -493,6 +506,22 @@
       });
     }
     entries.push({ separator: true });
+    if (onCompare && !current) {
+      entries.push({
+        id: "compare",
+        label: "与当前分支对比…",
+        icon: "git-compare",
+        disabledReason: compareReason(branch),
+        run: () => {
+          if (!branch.targetOid) return;
+          onCompare({
+            kind: branch.remote ? "remote" : "local",
+            name: branch.name,
+            oid: branch.targetOid,
+          });
+        },
+      });
+    }
     if (onMergeBranch) {
       entries.push({
         id: "merge",

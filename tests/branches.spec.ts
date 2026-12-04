@@ -480,6 +480,61 @@ describe("远端桥接：历史、分支、同步、stash、合并都走 op 白�
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("远端只读对比 compareFiles 与 compareFileDiff 走远端桥接白名单且不落回本机 Git", async () => {
+    const repository = await openHost();
+    const baseOid = "1".repeat(40);
+    const headOid = "2".repeat(40);
+    port.call
+      .mockResolvedValueOnce({
+        repo: "repo-a",
+        compare: {
+          generation: 15,
+          base: baseOid,
+          head: headOid,
+          files: [{ path: "src/remote.ts", originalPath: null, status: "modified", additions: 3, deletions: 1 }],
+        },
+      })
+      .mockResolvedValueOnce({
+        repo: "repo-a",
+        compareFileDiff: {
+          generation: 15,
+          path: "src/remote.ts",
+          staged: false,
+          binary: false,
+          text: null,
+          summary: "",
+          additions: 3,
+          deletions: 1,
+          complete: true,
+          truncated: false,
+          snapshot: "snap",
+          hunks: [],
+          lines: [],
+          offset: 0,
+          totalLines: 0,
+        },
+      });
+
+    const files = await api.compareFiles(keyA, baseOid, headOid, repository.generation, 50);
+    expect(port.call.mock.calls[0][0]).toEqual({
+      sessionId: "session-a",
+      op: "compare",
+      fields: { base: baseOid, head: headOid },
+    });
+    expect(files.generation).toBe(repository.generation);
+    expect(files.files[0]?.path).toBe("src/remote.ts");
+
+    const diff = await api.compareFileDiff(keyA, baseOid, headOid, "src/remote.ts", repository.generation, 51, 0, 0);
+    expect(port.call.mock.calls[1][0]).toEqual({
+      sessionId: "session-a",
+      op: "compareFileDiff",
+      fields: { base: baseOid, head: headOid, path: "src/remote.ts", offset: 0 },
+    });
+    expect(diff.generation).toBe(repository.generation);
+    expect(diff.path).toBe("src/remote.ts");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
 });
 
 describe("远端审查：阶段声明与重复点击", () => {

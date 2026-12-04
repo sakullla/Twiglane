@@ -18,6 +18,8 @@ vi.mock("../src/lib/api", () => ({
   pickFile: vi.fn(),
 }));
 
+import { CODE_FONT_DEFAULT, CODE_FONT_MAX, CODE_FONT_MIN, CODE_PREFS_STORAGE_KEY, codePrefs, resetCodePrefs } from "../src/lib/code-prefs.svelte";
+import { ICONS } from "../src/lib/icons";
 import SettingsModal from "../src/lib/components/SettingsModal.svelte";
 
 const entry = { host: "git.dev.example.com", url: "http://git.dev.example.com", savedAtMs: 1, tokenConfigured: true };
@@ -39,6 +41,8 @@ function show(section: string | null = null) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  resetCodePrefs();
   for (const mock of Object.values(mocks)) mock.mockReset();
   mocks.remoteSshSettings.mockResolvedValue({ enabled: false, targets: [] });
   mocks.changeRequestInstances.mockResolvedValue([entry]);
@@ -110,5 +114,56 @@ describe("记住的自建 GitLab 实例", () => {
     await fireEvent.click(screen.getByRole("button", { name: "保存实例" }));
     await waitFor(() => expect(mocks.saveChangeRequestInstance).toHaveBeenCalledWith("git.dev.example.com", "http://git.dev.example.com"));
     expect(await screen.findByRole("list", { name: "记住的 GitLab 实例" })).toBeTruthy();
+  });
+});
+
+describe("外观：跟随系统图标与代码字号调节", () => {
+  it("跟随系统主题按钮使用 monitor 图标（与标题栏一致）", async () => {
+    show();
+    const systemButton = await screen.findByRole("button", { name: "跟随系统" });
+    const paths = [...systemButton.querySelectorAll("svg path")].map((node) => node.getAttribute("d"));
+    expect(paths).toEqual([...ICONS.monitor]);
+  });
+
+  it("支持代码与差异字号步进调节、边界保护、恢复默认、持久化与 CSS 变量同步", async () => {
+    show();
+    const stepper = await screen.findByRole("group", { name: "代码与差异字号" });
+    const dec = within(stepper).getByRole("button", { name: "减小代码字号" }) as HTMLButtonElement;
+    const inc = within(stepper).getByRole("button", { name: "增大代码字号" }) as HTMLButtonElement;
+    const reset = within(stepper).getByRole("button", { name: "恢复默认" }) as HTMLButtonElement;
+    const output = stepper.querySelector("output")!;
+
+    expect(output.textContent?.trim()).toBe(`${CODE_FONT_DEFAULT} px`);
+    expect(reset.disabled).toBe(true);
+
+    // 增大 2 次到 14px，验证持久化与 CSS 变量同步。
+    await fireEvent.click(inc);
+    await fireEvent.click(inc);
+    expect(codePrefs.fontSize).toBe(14);
+    expect(output.textContent?.trim()).toBe("14 px");
+    expect(reset.disabled).toBe(false);
+    expect(JSON.parse(localStorage.getItem(CODE_PREFS_STORAGE_KEY) ?? "{}").fontSize).toBe(14);
+    expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("14px");
+    expect(document.documentElement.style.getPropertyValue("--diff-row-height")).toBe("21px");
+    expect(document.documentElement.style.getPropertyValue("--code-row-height")).toBe("23px");
+
+    // 恢复默认回到 12px 且按钮重新禁用。
+    await fireEvent.click(reset);
+    expect(codePrefs.fontSize).toBe(CODE_FONT_DEFAULT);
+    expect(output.textContent?.trim()).toBe(`${CODE_FONT_DEFAULT} px`);
+    expect(reset.disabled).toBe(true);
+    expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("12px");
+
+    // 步进到下限与上限时按钮正确禁用。
+    for (let i = CODE_FONT_DEFAULT; i > CODE_FONT_MIN; i -= 1) await fireEvent.click(dec);
+    expect(codePrefs.fontSize).toBe(CODE_FONT_MIN);
+    expect(dec.disabled).toBe(true);
+    for (let i = CODE_FONT_MIN; i < CODE_FONT_MAX; i += 1) await fireEvent.click(inc);
+    expect(codePrefs.fontSize).toBe(CODE_FONT_MAX);
+    expect(inc.disabled).toBe(true);
+
+    // 搜索「字号」可命中外观分区。
+    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "字号" } });
+    expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
   });
 });

@@ -370,4 +370,53 @@ describe("标签管理", () => {
     await screen.findByText("v1.0.0");
     expect(screen.queryAllByRole("dialog")).toHaveLength(0);
   });
+
+  it("提供「与当前分支对比」入口，无 HEAD 或缺少 targetOid 时灰显说明原因", async () => {
+    const onCompare = vi.fn();
+    tagState.mockResolvedValue({
+      generation: 3,
+      tags: [existing, { ...existing, name: "v-broken", targetOid: "" }],
+      snapshot: opened.snapshot,
+    });
+    const view = render(TagManager, {
+      props: {
+        opened,
+        disabled: false,
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenHistory: vi.fn(),
+        onCompare,
+        nextId: () => 7,
+      },
+    });
+
+    const compareGood = (await screen.findByRole("button", { name: "与当前分支对比 v1.0.0" })) as HTMLButtonElement;
+    expect(compareGood.disabled).toBe(false);
+    await fireEvent.click(compareGood);
+    expect(onCompare).toHaveBeenCalledWith({ kind: "tag", name: "v1.0.0", oid: existing.targetOid });
+
+    const compareBroken = screen.getByRole("button", { name: "与当前分支对比 v-broken" }) as HTMLButtonElement;
+    expect(compareBroken.disabled).toBe(true);
+    expect(compareBroken.title).toContain("缺少该标签的目标提交号");
+
+    const unbornOpened: OpenedRepository = {
+      ...opened,
+      snapshot: { ...opened.snapshot, branch: { ...opened.snapshot.branch, unborn: true, headOid: null } },
+    };
+    await view.rerender({
+      opened: unbornOpened,
+      disabled: false,
+      onBusy: vi.fn(),
+      onSnapshot: vi.fn(),
+      onFailure: vi.fn(),
+      onNotice: vi.fn(),
+      onOpenHistory: vi.fn(),
+      onCompare,
+      nextId: () => 7,
+    });
+    expect(compareGood.disabled).toBe(true);
+    expect(compareGood.title).toContain("无 HEAD");
+  });
 });

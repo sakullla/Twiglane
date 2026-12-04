@@ -16,6 +16,14 @@
     Theme,
   } from "../types";
   import { TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, clampFontSize } from "../terminal";
+  import {
+    CODE_FONT_DEFAULT,
+    CODE_FONT_MAX,
+    CODE_FONT_MIN,
+    codePrefs,
+    resetCodeFontSize,
+    stepCodeFontSize,
+  } from "../code-prefs.svelte";
   import { LANGUAGE_OPTIONS } from "../syntax/languages";
   import { setSyntaxEnabled, syntaxPrefs } from "../syntax/prefs.svelte";
   import { checkForUpdates, installUpdate, isNativeRuntime, updateState } from "../update.svelte";
@@ -86,7 +94,7 @@
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
     { id: "light", label: "浅色", icon: "sun" },
     { id: "dark", label: "深色", icon: "moon" },
-    { id: "system", label: "跟随系统", icon: "maximize" },
+    { id: "system", label: "跟随系统", icon: "monitor" },
   ];
   const PULLS: { id: PullIntegration; label: string }[] = [
     { id: "merge", label: "合并" },
@@ -102,7 +110,7 @@
 
   type SectionId = "appearance" | "repository" | "change-request" | "terminal" | "remote" | "runtime" | "update";
   const SECTIONS: { id: SectionId; label: string; icon: IconName; keywords: string }[] = [
-    { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 颜色 theme" },
+    { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
     { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase" },
     { id: "change-request", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
     { id: "terminal", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
@@ -845,6 +853,41 @@
               onchange={(event) => setSyntaxEnabled((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
+          <div class="settings-row">
+            <span class="settings-label">代码与差异字号<small>统一作用于差异、只读文件预览、编辑器与逐行追溯（默认 {CODE_FONT_DEFAULT} px）</small></span>
+            <div class="settings-stepper" role="group" aria-label="代码与差异字号" data-settings-code-font>
+              <button
+                type="button"
+                class="icon-btn sm"
+                aria-label="减小代码字号"
+                title={codePrefs.fontSize <= CODE_FONT_MIN ? "已是最小字号" : "减小字号"}
+                disabled={codePrefs.fontSize <= CODE_FONT_MIN}
+                onclick={() => stepCodeFontSize(-1)}
+              >
+                <Icon name="minus" size={12} />
+              </button>
+              <output aria-live="polite">{codePrefs.fontSize} px</output>
+              <button
+                type="button"
+                class="icon-btn sm"
+                aria-label="增大代码字号"
+                title={codePrefs.fontSize >= CODE_FONT_MAX ? "已是最大字号" : "增大字号"}
+                disabled={codePrefs.fontSize >= CODE_FONT_MAX}
+                onclick={() => stepCodeFontSize(1)}
+              >
+                <Icon name="plus" size={12} />
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                title={codePrefs.fontSize === CODE_FONT_DEFAULT ? `当前已是默认字号（${CODE_FONT_DEFAULT} px）` : `恢复默认字号（${CODE_FONT_DEFAULT} px）`}
+                disabled={codePrefs.fontSize === CODE_FONT_DEFAULT}
+                onclick={() => resetCodeFontSize()}
+              >
+                恢复默认
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 

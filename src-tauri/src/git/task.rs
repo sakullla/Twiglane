@@ -1341,6 +1341,79 @@ mod tests {
         assert_eq!(messages, ["second local", "first local"]);
     }
 
+    #[tokio::test]
+    async fn task_scope_resolves_overlapping_fast_forward_import_without_failing() {
+        let fixture = crate::test_support::git_fixture("task-overlapping-ff");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("shared.css"), "a: #111;\nb: #222;\nc: #333;\n").unwrap();
+        fs::write(repo.join("other.txt"), "before\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "start"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+        // Earlier local commit edits line `a` in `shared.css`.
+        fs::write(repo.join("shared.css"), "a: #aaa;\nb: #222;\nc: #333;\n").unwrap();
+        git(&repo, &["commit", "-am", "local theme"]);
+
+        // Fast-forward import built on top of `local theme` edits the SAME line in
+        // `shared.css` plus an unrelated imported-only file `other.txt`.
+        git(&repo, &["switch", "-c", "incoming"]);
+        fs::write(repo.join("shared.css"), "a: #bbb;\nb: #222;\nc: #333;\n").unwrap();
+        fs::write(repo.join("other.txt"), "imported only\n").unwrap();
+        git(&repo, &["commit", "-am", "remote polish"]);
+        git(&repo, &["switch", "main"]);
+        git(&repo, &["pull", "--ff-only", "--no-rebase", "--no-edit", ".", "incoming"]);
+
+        // Plus an uncommitted local edit in the working tree.
+        fs::write(repo.join("mine.txt"), "wip\n").unwrap();
+
+        let (path, generation) = open_repo(&backend, &repo).await;
+        let review = task_review(&backend, &path, &base, generation, 2, true)
+            .await
+            .expect("overlapping fast-forward import should not invalidate task scope");
+        let paths: Vec<_> = review.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"mine.txt"), "uncommitted local file must be visible: {paths:?}");
+        assert!(paths.contains(&"shared.css"), "overlapping local file must not be silently hidden: {paths:?}");
+        assert!(
+            !paths.contains(&"other.txt"),
+            "non-conflicting imported-only file should still be excluded: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_scope_falls_back_cleanly_on_tree_level_import_conflict() {
+        let fixture = crate::test_support::git_fixture("task-modify-delete-ff");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("obsolete.txt"), "v0\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "start"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+
+        // Local commit modifies `obsolete.txt`.
+        fs::write(repo.join("obsolete.txt"), "local edit\n").unwrap();
+        git(&repo, &["commit", "-am", "local tweak"]);
+
+        // Fast-forward import deletes `obsolete.txt` -> modify/delete tree conflict
+        // when reverse-applying the import delta onto `base`.
+        git(&repo, &["switch", "-c", "incoming"]);
+        git(&repo, &["rm", "obsolete.txt"]);
+        git(&repo, &["commit", "-m", "remote delete"]);
+        git(&repo, &["switch", "main"]);
+        git(&repo, &["pull", "--ff-only", ".", "incoming"]);
+
+        fs::write(repo.join("mine.txt"), "wip\n").unwrap();
+
+        let (path, generation) = open_repo(&backend, &repo).await;
+        let review = task_review(&backend, &path, &base, generation, 2, true)
+            .await
+            .expect("modify/delete import conflict should fall back cleanly");
+        assert!(review.files.iter().any(|f| f.path == "mine.txt"));
+    }
+
     /// 仅提交、提交后再改同一路径、暂存 + 未暂存、删除与未跟踪文件合并成一份净结果。
     #[tokio::test]
     async fn task_review_merges_commits_staged_unstaged_and_untracked() {

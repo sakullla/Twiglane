@@ -1138,7 +1138,14 @@
         message: failure?.message ?? "无法读取这次任务，仓库没有被修改。",
         detail: failure?.code ? `错误码 ${failure.code}` : null,
         actions: [
-          { id: "reload", label: "重新读取", icon: "refresh", primary: true, run: reload },
+          {
+            id: "reload",
+            label: reading ? "正在重新读取…" : "重新读取",
+            icon: "refresh",
+            primary: true,
+            disabledReason: reading ? "正在重新读取任务范围" : null,
+            run: reload,
+          },
           ...(invalidRange && onReturnToCliora ? [{ id: "return", label: "返回 Cliora", icon: "arrow-left" as const, run: onReturnToCliora }] : []),
         ],
       };
@@ -1252,8 +1259,8 @@
             {/if}
           {:else if reading}
             <!-- 只有真的在读才说「正在读取」：失败、无起点与空任务下正文已经给出结论，
-                 头部不能再挂一句自相矛盾的话。 -->
-            <span class="review-head-stats muted">正在读取…</span>
+                 头部不能再挂一句自相矛盾的话；从失败态手动重读时明确区分「正在重新读取…」。 -->
+            <span class="review-head-stats muted">{phase === "failed" ? "正在重新读取…" : "正在读取…"}</span>
           {/if}
           <span class="spacer"></span>
           {#if commenting && !block}

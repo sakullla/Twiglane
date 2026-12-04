@@ -4,6 +4,7 @@ use super::{confirm_ancestor, is_full_oid, limit_error, resolve_commit, TaskRead
 use crate::error::AppError;
 use crate::git::command::{show_current_branch_command, task_scope_command};
 use crate::git::ops::{git_failure, Backend};
+use crate::git::runner::ProcessOutput;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -39,13 +40,16 @@ struct ScopeReader<'a, 'b> {
 }
 
 impl ScopeReader<'_, '_> {
-    async fn read(&mut self, args: &[&str]) -> Result<String, AppError> {
+    async fn run(&mut self, args: &[&str]) -> Result<ProcessOutput, AppError> {
         let command = task_scope_command(self.git, self.root, args);
-        let output = self
-            .reads
+        self.reads
             .step(command, false, None)
             .await
-            .map_err(limit_error)?;
+            .map_err(limit_error)
+    }
+
+    async fn read(&mut self, args: &[&str]) -> Result<String, AppError> {
+        let output = self.run(args).await?;
         if output.exit_code != 0 {
             return Err(git_failure(
                 "task_scope_unconfirmed",
@@ -58,8 +62,25 @@ impl ScopeReader<'_, '_> {
             .to_owned())
     }
 
+    fn parse_tree_oid(output: &ProcessOutput) -> Result<String, AppError> {
+        let result = String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        if !is_full_oid(&result) {
+            return Err(super::version_unconfirmed());
+        }
+        Ok(result)
+    }
+
     // Apply only the imported delta to the left side of the final diff. In
     // particular, the imported tip may already contain an earlier local commit.
+    // When an imported commit edits lines that overlap an earlier local commit
+    // (for example a fast-forward pull built on top of local work), `merge-tree`
+    // exits with code 1 on conflict. Retry with `-X ours` so non-conflicting
+    // imported files and hunks are still excluded while overlapping hunks keep
+    // `tree` (never silently hiding local edits); if a tree-level conflict
+    // (such as modify/delete) or an older Git without `-X` still cannot produce
+    // a clean tree, keep `tree` for this step instead of invalidating the task.
     async fn import(
         &mut self,
         tree: String,
@@ -72,20 +93,50 @@ impl ScopeReader<'_, '_> {
         if tree == before {
             return Ok(after.to_owned());
         }
-        let result = self
-            .read(&[
+        let merge_base = format!("--merge-base={before}");
+        let output = self
+            .run(&[
                 "merge-tree",
                 "--write-tree",
                 "--no-messages",
-                &format!("--merge-base={before}"),
+                &merge_base,
                 &tree,
                 after,
             ])
             .await?;
-        if !is_full_oid(&result) {
-            return Err(super::version_unconfirmed());
+        if output.exit_code == 0 {
+            return Self::parse_tree_oid(&output);
         }
-        Ok(result)
+        if output.exit_code == 1 {
+            let retry = self
+                .run(&[
+                    "merge-tree",
+                    "--write-tree",
+                    "--no-messages",
+                    "-X",
+                    "ours",
+                    &merge_base,
+                    &tree,
+                    after,
+                ])
+                .await?;
+            if retry.exit_code == 0 {
+                return Self::parse_tree_oid(&retry);
+            }
+            if retry.exit_code == 1 || retry.exit_code == 129 {
+                return Ok(tree);
+            }
+            return Err(git_failure(
+                "task_scope_unconfirmed",
+                &retry,
+                "无法分离本地改动和引入的内容。请核对任务起点与 Git 操作记录。",
+            ));
+        }
+        Err(git_failure(
+            "task_scope_unconfirmed",
+            &output,
+            "无法分离本地改动和引入的内容。请核对任务起点与 Git 操作记录。",
+        ))
     }
 
     async fn import_side(

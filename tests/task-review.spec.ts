@@ -383,8 +383,13 @@ describe("任务审阅组件", () => {
     expect(screen.queryByRole("listbox", { name: "任务文件" })).toBeNull();
     expect(screen.queryByRole("button", { name: "重选起点" })).toBeNull();
     expect(onSummary).toHaveBeenLastCalledWith(expect.objectContaining({ state: "failed" }));
-    mocks.api.taskReview.mockResolvedValue(taskFixture());
+    let resolveReload!: (value: TaskSnapshot) => void;
+    mocks.api.taskReview.mockImplementationOnce(() => new Promise<TaskSnapshot>((resolve) => { resolveReload = resolve; }));
     await fireEvent.click(screen.getByRole("button", { name: "重新读取" }));
+    const retrying = await screen.findByRole("button", { name: "正在重新读取…" });
+    expect((retrying as HTMLButtonElement).disabled).toBe(true);
+    expect(document.querySelector(".review-head")?.textContent).toContain("正在重新读取…");
+    resolveReload(taskFixture());
     await screen.findByRole("listbox", { name: "任务文件" });
   });
 

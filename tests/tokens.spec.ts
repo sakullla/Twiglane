@@ -103,7 +103,7 @@ describe("主题与无障碍契约", () => {
   });
 
   it("键盘可聚焦的菜单、列表、代码与编辑器保留焦点环", () => {
-    for (const selector of [".menu-item:focus-visible", ".file-list:focus-visible", ".diff-scroll:focus-visible", ".history-list:focus-visible", ".three-way-pane.result textarea:focus-visible"]) {
+    for (const selector of [".menu-item:focus-visible", ".file-list:focus-visible", ".diff-scroll:focus-visible", ".multi-stack-scroll:focus-visible", ".history-list:focus-visible", ".three-way-pane.result textarea:focus-visible"]) {
       expect(rule(components, selector), selector).toMatch(/outline:\s*[^;]*var\(--focus\)/);
     }
   });

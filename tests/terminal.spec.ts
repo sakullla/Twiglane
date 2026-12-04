@@ -364,6 +364,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  document.documentElement.removeAttribute("data-terminal-open");
+  document.documentElement.style.removeProperty("--terminal-toast-offset");
   vi.useRealTimers();
 });
 
@@ -1325,5 +1327,36 @@ describe("外壳终端入口与关窗确认", () => {
     await tick();
     expect(screen.queryByRole("dialog", { name: /结束终端并关闭应用/ })).toBeNull();
     expect(mocks.api.terminateTerminals).not.toHaveBeenCalled();
+  });
+
+  it("终端展开实时同步 data-terminal-open 与 --terminal-toast-offset，调整高度同步更新，收起或卸载彻底清理", async () => {
+    localStorage.setItem("twiglane.terminal.height", "280");
+    await renderShell();
+    expect(document.documentElement.hasAttribute("data-terminal-open")).toBe(false);
+    expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("");
+
+    await openTerminalFromStatus();
+    await waitFor(() => expect(document.documentElement.getAttribute("data-terminal-open")).toBe("true"));
+    expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("280px");
+    expect(document.querySelector("[data-terminal-panel]")?.getAttribute("data-terminal-open")).toBe("true");
+
+    // 键盘调整终端高度：偏移量随之实时更新
+    const resizer = document.querySelector<HTMLElement>(".terminal-resizer")!;
+    await fireEvent.keyDown(resizer, { key: "ArrowUp" });
+    await waitFor(() => expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("304px"));
+
+    // 收起终端：属性与偏移变量必须完整移除，避免 Toast 残留偏移
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-toggle]")!);
+    await waitFor(() => expect(document.documentElement.hasAttribute("data-terminal-open")).toBe(false));
+    expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("");
+    expect(document.querySelector("[data-terminal-panel]")?.hasAttribute("data-terminal-open")).toBe(false);
+
+    // 再次展开后直接卸载 App：cleanup 也必须移除属性与偏移变量
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-toggle]")!);
+    await waitFor(() => expect(document.documentElement.getAttribute("data-terminal-open")).toBe("true"));
+    expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("304px");
+    cleanup();
+    expect(document.documentElement.hasAttribute("data-terminal-open")).toBe(false);
+    expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("");
   });
 });

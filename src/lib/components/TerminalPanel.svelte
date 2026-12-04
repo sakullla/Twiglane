@@ -27,7 +27,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { api, listenEvent } from "../api";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
@@ -88,6 +88,8 @@
     onOpenSettings?: () => void;
     /** 当前仓库的终端数量变化，用于状态栏的数量提示。 */
     onCountChange?: (count: number) => void;
+    /** 展开时的实测高度（px）；收起或卸载时回报 0，供外壳抬升 Toast 避让终端。 */
+    onHeightChange?: (height: number) => void;
   }
 
   let {
@@ -102,6 +104,7 @@
     onFontSize = () => {},
     onOpenSettings,
     onCountChange,
+    onHeightChange,
   }: Props = $props();
 
   interface SessionInfo {
@@ -166,6 +169,54 @@
   $effect(() => {
     const value = count;
     untrack(() => onCountChange?.(value));
+  });
+
+  let lastReportedHeight = -1;
+  function reportHeight(next: number) {
+    if (next === lastReportedHeight) return;
+    lastReportedHeight = next;
+    onHeightChange?.(next);
+  }
+
+  /** 计算终端展开时用于 Toast 避让的实际高度；收起返回 0，最大化时避免把通知顶出视口。 */
+  function measuredPanelHeight(): number {
+    if (!open || !panel) return 0;
+    const rectHeight = Math.round(panel.getBoundingClientRect().height);
+    let current = rectHeight;
+    if (current <= 0) {
+      const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
+      if (maximized) current = Math.max(MIN_HEIGHT, Math.round(viewport - 66));
+      else if (height !== null) current = Math.round(height);
+      else current = Math.round(Math.min(320, Math.max(180, viewport * 0.34)));
+    }
+    const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
+    const maxOffset = Math.max(0, viewport - 180);
+    return Math.min(current, maxOffset);
+  }
+
+  $effect(() => {
+    const isOpen = open;
+    const target = panel;
+    // 显式追踪 height 与 maximized，确保无布局引擎或样式变更时也能同步上报。
+    void height;
+    void maximized;
+    if (!isOpen || !target) {
+      untrack(() => reportHeight(0));
+      return;
+    }
+    const sync = () => reportHeight(measuredPanelHeight());
+    untrack(sync);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
+    observer?.observe(target);
+    window.addEventListener("resize", sync);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", sync);
+    };
+  });
+
+  onDestroy(() => {
+    reportHeight(0);
   });
 
   /**
@@ -843,6 +894,7 @@
   class="terminal-panel"
   class:maximized
   data-terminal-panel
+  data-terminal-open={open ? "true" : undefined}
   aria-label="终端"
   hidden={!open}
   style={height !== null && !maximized ? `height:${height}px` : undefined}

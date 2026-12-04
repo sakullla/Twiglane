@@ -8,6 +8,7 @@ import {
   resetClioraReview,
 } from "../src/lib/cliora-review.svelte";
 import { markReviewedIn, resetReviewProgress, taskReviewScope } from "../src/lib/review-progress.svelte";
+import { resetCodePrefs, setCodeFontSize } from "../src/lib/code-prefs.svelte";
 import type { DiffLine, DiffResponse, FileChange, HistoryCommit, StatusSnapshot, WorktreeItem } from "../src/lib/types";
 import type { RemoteConnectionProgress } from "../src/lib/remote-worktree";
 import type { RemoteOpenFeedback } from "../src/lib/api";
@@ -134,6 +135,8 @@ const mocks = vi.hoisted(() => ({
   historyPage: vi.fn(),
   commitDetail: vi.fn(),
   commitFileDiff: vi.fn(),
+  compareFiles: vi.fn(),
+  compareFileDiff: vi.fn(),
   fileHistory: vi.fn(),
   discardChanges: vi.fn(),
   undoCommit: vi.fn(),
@@ -184,6 +187,10 @@ const mocks = vi.hoisted(() => ({
   changeRequestTokenStatus: vi.fn(),
   createChangeRequest: vi.fn(),
   setChangeRequestsEnabled: vi.fn(),
+  terminalList: vi.fn(),
+  terminalCreate: vi.fn(),
+  terminalClose: vi.fn(),
+  terminalProfiles: vi.fn(),
 }));
 
 const deepLink = vi.hoisted(() => ({
@@ -571,6 +578,7 @@ const ADDED_COMMAND_IDS = [
   "stage.file",
   "unstage.file",
   "sync.upstream",
+  "task.compare",
   "task.abortMerge",
   "branch.switch",
   "branch.previous",
@@ -602,6 +610,7 @@ const ADDED_COMMAND_TITLES = [
   "暂存当前文件",
   "取消暂存当前文件",
   "修改上游分支",
+  "对比分支或标签…",
   "中止当前操作",
   "切换分支",
   "切回上一分支",
@@ -768,6 +777,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   // 命令面板的「最近使用」存在 localStorage：每个用例从空记录开始。
   globalThis.localStorage?.removeItem("twiglane.paletteRecent");
+  // 代码偏好是模块级 $state + localStorage：每个用例复位，避免字号/布局跨用例污染。
+  globalThis.localStorage?.removeItem("twiglane.codePrefs");
+  resetCodePrefs();
   // cliora 来源是模块级会话状态：上一个用例的跳转不能把「返回 cliora」带进下一个用例。
   resetClioraReview();
   deepLink.handler = null;
@@ -858,6 +870,7 @@ beforeEach(() => {
   });
   mocks.saveDraft.mockResolvedValue(undefined);
   mocks.setTheme.mockResolvedValue(undefined);
+  mocks.terminalProfiles.mockResolvedValue([]);
   mocks.setPanelWidths.mockImplementation(async (widths: unknown) => widths);
   mocks.cancelReads.mockResolvedValue(undefined);
   mocks.historyPage.mockImplementation(async (_path: string, query: string, offset: number) => ({
@@ -912,6 +925,9 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   delete document.documentElement.dataset.theme;
+  document.documentElement.removeAttribute("data-terminal-open");
+  document.documentElement.style.removeProperty("--terminal-toast-offset");
+  resetCodePrefs();
   if (originalMatchMedia) Object.defineProperty(window, "matchMedia", originalMatchMedia);
 });
 
@@ -5058,5 +5074,376 @@ describe("全局快捷键一览与最近分支切回", () => {
 
     await fireEvent.keyDown(window, { key: "/", ctrlKey: true });
     expect(await screen.findByRole("dialog", { name: "快捷键一览" })).toBeTruthy();
+  });
+});
+
+describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突与复制、起始页禁用态", () => {
+  const mainOid = "a".repeat(40);
+  const featureOid = "b".repeat(40);
+  const tagOid = "c".repeat(40);
+
+  function compareBranches() {
+    return {
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null, targetOid: mainOid },
+        { name: "develop", remote: false, current: false, upstream: null, worktree: null, targetOid: featureOid },
+        { name: "origin/develop", remote: true, current: false, upstream: null, worktree: null, targetOid: featureOid },
+      ],
+      snapshot,
+    };
+  }
+
+  function compareTags() {
+    return {
+      generation: 4,
+      tags: [
+        { name: "v1.2.0", targetOid: tagOid, message: "发布 1.2.0", createdAt: 1_700_000_000, local: true, remote: false },
+      ],
+      remotes: ["origin"],
+      remoteChecked: false,
+      snapshot,
+    };
+  }
+
+  function compareDiffResponse(path: string): DiffResponse {
+    const lines: DiffLine[] = [
+      { kind: "hunk", text: "@@ -1,1 +1,2 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+      { kind: "context", text: " const a = 1;", oldNo: 1, newNo: 1, hunkIndex: 0 },
+      { kind: "add", text: "+const b = 2;", oldNo: null, newNo: 2, hunkIndex: 0 },
+    ];
+    return {
+      generation: 4,
+      path,
+      staged: false,
+      binary: false,
+      text: null,
+      summary: "+1",
+      additions: 1,
+      deletions: 0,
+      complete: true,
+      truncated: false,
+      snapshot: "cmp-snap",
+      hunks: [{ index: 0, header: "@@ -1,1 +1,2 @@", complete: true, stageable: false, startLine: 0, lineCount: lines.length }],
+      lines,
+      offset: 0,
+      totalLines: lines.length,
+    };
+  }
+
+  it("命令面板与分支弹层打开 CompareModal，支持只读对比、远端 SSH 与统一复制反馈", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      mocks.branchState.mockResolvedValue(compareBranches());
+      mocks.tagState.mockResolvedValue(compareTags());
+      mocks.compareFiles.mockResolvedValue({
+        generation: 4,
+        base: mainOid,
+        head: featureOid,
+        files: [{ path: "src/compare.ts", originalPath: null, status: "modified", binary: false, additions: 1, deletions: 0 }],
+      });
+      mocks.compareFileDiff.mockImplementation(async (_repo: string, _base: string, _head: string, file: string) =>
+        compareDiffResponse(file),
+      );
+
+      render(App);
+      await openRepo();
+
+      // 1) 命令面板打开对比弹窗：默认基线为当前分支，未预选目标
+      const palette = await openPalette();
+      await fireEvent.click(within(palette).getByRole("option", { name: /对比分支或标签/ }));
+      const modal = await screen.findByRole("dialog", { name: "对比分支或标签" });
+      await waitFor(() => expect(modal.querySelector("[data-compare-state='pick-refs']")).toBeTruthy());
+      await fireEvent.click(within(modal).getByRole("button", { name: "关闭" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "对比分支或标签" })).toBeNull());
+
+      // 2) 分支弹层右键非当前分支 → 与当前分支对比：预设目标并加载差异，右键复制走外壳统一反馈
+      await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+      const popover = await screen.findByRole("dialog", { name: "切换分支" });
+      const featureOption = await within(popover).findByRole("option", { name: /develop/ });
+      await fireEvent.contextMenu(featureOption);
+      const menu = rootMenu();
+      await pickMenuItem(menu, /与当前分支对比/);
+
+      const openedModal = await screen.findByRole("dialog", { name: "对比分支或标签" });
+      await waitFor(() =>
+        expect(mocks.compareFiles).toHaveBeenCalledWith(repoPath, mainOid, featureOid, 4, expect.any(Number)),
+      );
+      await waitFor(() =>
+        expect(mocks.compareFileDiff).toHaveBeenCalledWith(repoPath, mainOid, featureOid, "src/compare.ts", 4, expect.any(Number), 0, 0),
+      );
+      const diffRow = await waitFor(() => {
+        const found = openedModal.querySelector<HTMLElement>("[data-diff-row]");
+        if (!found) throw new Error("对比差异行尚未渲染");
+        return found;
+      });
+      await fireEvent.contextMenu(diffRow);
+      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,1 +1,2 @@")));
+      await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
+      await fireEvent.click(within(openedModal).getByRole("button", { name: "关闭" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "对比分支或标签" })).toBeNull());
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+    }
+  });
+
+  it("从分支与标签弹窗（含标签页）进入 CompareModal 后可返回原弹窗并恢复标签分区", async () => {
+    mocks.branchState.mockResolvedValue(compareBranches());
+    mocks.tagState.mockResolvedValue(compareTags());
+    mocks.compareFiles.mockResolvedValue({
+      generation: 4,
+      base: mainOid,
+      head: tagOid,
+      files: [{ path: "CHANGELOG.md", originalPath: null, status: "modified", binary: false, additions: 1, deletions: 0 }],
+    });
+    mocks.compareFileDiff.mockImplementation(async (_repo: string, _base: string, _head: string, file: string) =>
+      compareDiffResponse(file),
+    );
+
+    render(App);
+    await openRepo();
+
+    const palette = await openPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /分支与标签/ }));
+    const branchModal = await screen.findByRole("dialog", { name: "分支与标签" });
+    await fireEvent.click(within(branchModal).getByRole("tab", { name: /标签/ }));
+    const compareTagBtn = await within(branchModal).findByRole("button", { name: "与当前分支对比 v1.2.0" });
+    await fireEvent.click(compareTagBtn);
+
+    const compareModal = await screen.findByRole("dialog", { name: "对比分支或标签" });
+    await waitFor(() =>
+      expect(mocks.compareFiles).toHaveBeenCalledWith(repoPath, mainOid, tagOid, 4, expect.any(Number)),
+    );
+    const backBtn = within(compareModal).getByRole("button", { name: "返回分支与标签" });
+    await fireEvent.click(backBtn);
+
+    const returned = await screen.findByRole("dialog", { name: "分支与标签" });
+    await waitFor(() =>
+      expect(within(returned).getByRole("tab", { name: /标签/ }).getAttribute("aria-selected")).toBe("true"),
+    );
+  });
+
+  it("改动视图多选冲突文件可通过 MultiFileDiff 直接打开冲突解决，且单/多文件 DiffView 复制走外壳反馈", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const conflictedFiles: FileChange[] = [
+        change("src/App.svelte", "none", "modified"),
+        change("src/conflict.ts", "none", "modified", { unmerged: true }),
+      ];
+      const conflictSnapshot: StatusSnapshot = { generation: 4, branch, files: conflictedFiles };
+      mocks.openRepository.mockResolvedValue({
+        summary: { name: "demo", path: repoPath },
+        generation: 4,
+        snapshot: conflictSnapshot,
+        draft: "",
+        watchDegraded: false,
+      });
+      mocks.mergeSession.mockResolvedValue({
+        generation: 4,
+        operation: "merge",
+        canContinue: false,
+        canAbort: true,
+        source: "feature",
+        target: "main",
+        headOid: mainOid,
+        conflicts: [{ path: "src/conflict.ts", kind: "UU", summary: "双方修改" }],
+        unresolved: 1,
+        note: "还有 1 个冲突需要解决。",
+        snapshot: conflictSnapshot,
+      });
+      const side = { present: true, binary: false, truncated: false, text: "conflict\n", summary: "" };
+      mocks.conflictView.mockResolvedValue({
+        path: "src/conflict.ts",
+        generation: 4,
+        kind: "UU",
+        editable: true,
+        ours: side,
+        theirs: side,
+        result: side,
+        note: "",
+      });
+
+      render(App);
+      await openRepo();
+      await waitFor(() => expect(document.querySelectorAll(".file-row")).toHaveLength(2));
+
+      // 单文件 DiffView 右键复制当前文件差异走 App.copyText
+      const singleRow = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>('[data-view-scope="changes"] [data-diff-row]');
+        if (!found) throw new Error("单文件差异尚未加载");
+        return found;
+      });
+      await fireEvent.contextMenu(singleRow);
+      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
+
+      // 多选普通文件 + 冲突文件 → MultiFileDiff 展示冲突块并可点击「解决此文件冲突」进入 MergeModal
+      const rows = [...document.querySelectorAll<HTMLElement>(".file-row")];
+      const normalRow = rows.find((item) => item.getAttribute("title") === "src/App.svelte")!;
+      const conflictRow = rows.find((item) => item.getAttribute("title") === "src/conflict.ts")!;
+      await fireEvent.click(normalRow);
+      await fireEvent.click(conflictRow, { ctrlKey: true });
+      await waitFor(() => expect(document.querySelector(".multi-stack")).toBeTruthy());
+
+      const multiDiffRow = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>('.multi-file[data-path="src/App.svelte"] [data-diff-row]');
+        if (!found) throw new Error("多文件差异行尚未渲染");
+        return found;
+      });
+      await fireEvent.contextMenu(multiDiffRow);
+      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+
+      const resolveBtn = await screen.findByRole("button", { name: "解决此文件冲突" });
+      await fireEvent.click(resolveBtn);
+      await screen.findByRole("dialog", { name: "合并分支" });
+      await waitFor(() =>
+        expect(mocks.conflictView).toHaveBeenCalledWith(repoPath, "src/conflict.ts", 4, expect.any(Number)),
+      );
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+    }
+  });
+
+  it("App 启动与设置页调节代码字号时同步更新根元素 CSS 变量", async () => {
+    setCodeFontSize(16);
+    render(App);
+    await openRepo();
+    expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("16px");
+    expect(document.documentElement.style.getPropertyValue("--code-gutter-font-size")).toBe("15px");
+    expect(document.documentElement.style.getPropertyValue("--diff-row-height")).toBe("24px");
+    expect(document.documentElement.style.getPropertyValue("--code-row-height")).toBe("26px");
+
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settings = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(within(settings).getByRole("button", { name: "增大代码字号" }));
+    await waitFor(() => expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("17px"));
+    expect(document.documentElement.style.getPropertyValue("--code-gutter-font-size")).toBe("16px");
+    expect(document.documentElement.style.getPropertyValue("--diff-row-height")).toBe("26px");
+    expect(document.documentElement.style.getPropertyValue("--code-row-height")).toBe("28px");
+
+    const codeFontGroup = settings.querySelector<HTMLElement>("[data-settings-code-font]")!;
+    await fireEvent.click(within(codeFontGroup).getByRole("button", { name: "恢复默认" }));
+    await waitFor(() => expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("12px"));
+    expect(document.documentElement.style.getPropertyValue("--diff-row-height")).toBe("18px");
+    expect(document.documentElement.style.getPropertyValue("--code-row-height")).toBe("20px");
+  });
+
+  it("起始页 SSH 连接阶段保持最近仓库可改切，进入 adoptingRemoteRead 后禁用最近仓库", async () => {
+    const first = "ssh://host-a/srv/first";
+    const second = "ssh://host-b/srv/second";
+    useRecent([
+      { name: "first", path: first, openedAtMs: 2 },
+      { name: "second", path: second, openedAtMs: 1 },
+    ]);
+    const requests: RemoteOpenFeedback[] = [];
+    mocks.openRepository.mockImplementation((_path, _id, feedback: RemoteOpenFeedback) => {
+      requests.push(feedback);
+      return new Promise(() => {});
+    });
+
+    render(App);
+    const firstBtn = (await screen.findByRole("button", { name: /first/ })) as HTMLButtonElement;
+    const secondBtn = (await screen.findByRole("button", { name: /second/ })) as HTMLButtonElement;
+    const addBtn = screen.getByRole("button", { name: /打开本地仓库/ }) as HTMLButtonElement;
+
+    // 连接阶段：顶部操作卡禁用，但 recentDisabled = switchBlocked(commandState) === false，允许改切另一仓库
+    await fireEvent.click(firstBtn);
+    await waitFor(() => expect(addBtn.disabled).toBe(true));
+    expect(firstBtn.disabled).toBe(false);
+    expect(secondBtn.disabled).toBe(false);
+
+    await fireEvent.click(secondBtn);
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0].signal?.aborted).toBe(true);
+
+    // 进入 adoptingRemoteRead：switchBlocked(commandState) 变为 true，最近仓库按钮同步禁用
+    requests[1].onAdopting?.();
+    await waitFor(() => expect(firstBtn.disabled).toBe(true));
+    expect(secondBtn.disabled).toBe(true);
+    await fireEvent.click(firstBtn);
+    expect(requests).toHaveLength(2);
+    expect(requests[1].signal?.aborted).toBe(false);
+  });
+
+  it("远端 SSH 仓库可通过 BranchSwitcher 打开 CompareModal 并桥接 compareFiles/compareFileDiff", async () => {
+    const remoteRepoKey = "ssh://host-a/srv/remote-demo";
+    mocks.openRepository.mockResolvedValue({
+      summary: { name: "remote-demo", path: remoteRepoKey, host: "host-a", remotePath: "/srv/remote-demo" },
+      generation: 7,
+      snapshot: { ...snapshot, generation: 7 },
+      draft: "",
+      watchDegraded: false,
+    });
+    mocks.remoteRepositoryState.mockReturnValue({
+      key: remoteRepoKey,
+      host: "host-a",
+      path: "/srv/remote-demo",
+      connected: true,
+      pending: false,
+      connectionId: "conn-1",
+    });
+    mocks.branchState.mockResolvedValue({ ...compareBranches(), generation: 7 });
+    mocks.tagState.mockResolvedValue({ ...compareTags(), generation: 7 });
+    mocks.compareFiles.mockResolvedValue({
+      generation: 7,
+      base: mainOid,
+      head: featureOid,
+      files: [{ path: "remote/file.ts", originalPath: null, status: "modified", binary: false, additions: 1, deletions: 0 }],
+    });
+    mocks.compareFileDiff.mockImplementation(async (_repo: string, _base: string, _head: string, file: string) => ({
+      ...compareDiffResponse(file),
+      generation: 7,
+    }));
+
+    render(App);
+    await openRepo();
+
+    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    const popover = await screen.findByRole("dialog", { name: "切换分支" });
+    const featureOption = await within(popover).findByRole("option", { name: /develop/ });
+    await fireEvent.contextMenu(featureOption);
+    await pickMenuItem(rootMenu(), /与当前分支对比/);
+
+    await screen.findByRole("dialog", { name: "对比分支或标签" });
+    await waitFor(() =>
+      expect(mocks.compareFiles).toHaveBeenCalledWith(remoteRepoKey, mainOid, featureOid, 7, expect.any(Number)),
+    );
+    await waitFor(() =>
+      expect(mocks.compareFileDiff).toHaveBeenCalledWith(remoteRepoKey, mainOid, featureOid, "remote/file.ts", 7, expect.any(Number), 0, 0),
+    );
+  });
+
+  it("终端展开时同步 data-terminal-open 与 --terminal-toast-offset，收起或卸载后清零移除", async () => {
+    globalThis.localStorage?.setItem("twiglane.terminal.height", "260");
+    mocks.terminalList.mockResolvedValue([]);
+    mocks.terminalCreate.mockImplementation(() => new Promise(() => {}));
+    try {
+      render(App);
+      await openRepo();
+      expect(document.documentElement.hasAttribute("data-terminal-open")).toBe(false);
+      expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("");
+
+      const toggle = document.querySelector<HTMLButtonElement>("[data-terminal-toggle]")!;
+      await fireEvent.click(toggle);
+      await waitFor(() => expect(document.documentElement.getAttribute("data-terminal-open")).toBe("true"));
+      expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("260px");
+
+      const resizer = document.querySelector<HTMLElement>(".terminal-resizer")!;
+      await fireEvent.keyDown(resizer, { key: "ArrowUp" });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("284px"));
+
+      await fireEvent.click(toggle);
+      await waitFor(() => expect(document.documentElement.hasAttribute("data-terminal-open")).toBe(false));
+      expect(document.documentElement.style.getPropertyValue("--terminal-toast-offset")).toBe("");
+    } finally {
+      globalThis.localStorage?.removeItem("twiglane.terminal.height");
+    }
   });
 });

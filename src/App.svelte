@@ -77,6 +77,7 @@
   import type {
     AppFailure,
     BatchDeleteResult,
+    CompareRef,
     DiffContextSlice,
     DiffHunk,
     DiffSide,
@@ -132,6 +133,7 @@
   import BranchSwitcher from "./lib/components/BranchSwitcher.svelte";
   import ChangeRequestModal from "./lib/components/ChangeRequestModal.svelte";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
+  import CompareModal from "./lib/components/CompareModal.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./lib/components/ContextMenu.svelte";
   import Modal, { openModalCount } from "./lib/components/Modal.svelte";
@@ -184,6 +186,7 @@
   import { createQuietActivity } from "./lib/quiet-activity";
   import { setAbbrevLength } from "./lib/abbrev.svelte";
   import { trackingSummary } from "./lib/branches";
+  import { codePrefs, syncCodePrefsCss } from "./lib/code-prefs.svelte";
 
   /* 外观：三态选择 + 系统解析。documentElement 上只写 light / dark，
      "system" 由 matchMedia 解析，并跟随系统变化（R14/T2 的 Theme 收口在这里）。 */
@@ -219,6 +222,11 @@
 
   $effect(() => {
     if (typeof document !== "undefined") document.documentElement.dataset.theme = resolvedTheme;
+  });
+
+  syncCodePrefsCss(codePrefs.fontSize);
+  $effect(() => {
+    syncCodePrefsCss(codePrefs.fontSize);
   });
 
   let widths = $state<PanelWidths>({ sidebar: 256, files: 360 });
@@ -519,6 +527,24 @@
   let terminalProfiles = $state<TerminalProfile[]>([]);
   /** 当前仓库的终端数量；状态栏在多于一个时显示数量。 */
   let terminalCount = $state(0);
+  /** 底部终端展开时的实测高度（px）；收起或卸载时清零，驱动 Toast 避让偏移。 */
+  let terminalHeight = $state(0);
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    if (!opened || !terminalOpen) {
+      root.removeAttribute("data-terminal-open");
+      root.style.removeProperty("--terminal-toast-offset");
+      return;
+    }
+    root.setAttribute("data-terminal-open", "true");
+    if (terminalHeight > 0) root.style.setProperty("--terminal-toast-offset", `${terminalHeight}px`);
+    else root.style.removeProperty("--terminal-toast-offset");
+    return () => {
+      root.removeAttribute("data-terminal-open");
+      root.style.removeProperty("--terminal-toast-offset");
+    };
+  });
   let terminalPanel = $state<{
     newTerminal: (profile?: string | null) => Promise<void>;
     dragOver: (x: number, y: number) => boolean;
@@ -537,6 +563,9 @@
   let mergeTarget = $state<string | null>(null);
   /** 分叉拉取用设置里的预选；从其他分支变基时固定为 rebase。普通合并不预选。 */
   let mergeMode = $state<MergeMode | null>(null);
+  /** 独立对比弹窗的预选基线与目标；由分支/标签入口传入，命令面板打开时为空。 */
+  let compareBase = $state<CompareRef | null>(null);
+  let compareHead = $state<CompareRef | null>(null);
   let historyPath = $state<string | null>(null);
   let historyQuery = $state("");
   /**
@@ -1548,6 +1577,9 @@
       case "task.publish":
         openTask(id.slice(5) as TaskModal);
         return;
+      case "task.compare":
+        openCompare();
+        return;
       case "branch.switch":
         openBranchSwitcher();
         return;
@@ -1748,6 +1780,14 @@
     openTask("merge");
   }
 
+  /** 打开分支/标签只读对比弹窗；从分支或标签入口传入目标引用，缺省由弹窗内选择。 */
+  function openCompare(target: CompareRef | null = null, base: CompareRef | null = null) {
+    if (!opened) return;
+    compareBase = base;
+    compareHead = target;
+    openTask("compare");
+  }
+
   /** 主界面的「中止合并」：打开分支合并，由面板读到当前会话后弹出同一份中止确认。 */
   function abortMergeFromShell() {
     if (!opened) return;
@@ -1755,7 +1795,7 @@
     if (taskModal === "merge") mergeAbortIntent = true;
   }
 
-  /** 八个任务入口共用单槽：任一时刻只有一个任务 modal。 */
+  /** 任务入口共用单槽：任一时刻只有一个任务 modal。 */
   function openTask(task: TaskModal) {
     if (task !== "settings" && !opened) return;
     mergeAbortIntent = false;
@@ -1763,6 +1803,10 @@
       mergeSource = null;
       mergeTarget = null;
       mergeMode = null;
+    }
+    if (task !== "compare") {
+      compareBase = null;
+      compareHead = null;
     }
     // 单槽：从差异/历史进任务弹窗时先收起阅读窗口，两层任务弹窗不并存。
     // 阅读窗口的触发控件就是这次弹窗的来处：它自己的 Modal 会随单槽一起卸载，
@@ -1973,10 +2017,15 @@
       if (origin !== "branch") branchDialogSaved = null;
       void probeMerge();
     }
+    if (closed === "compare") {
+      compareBase = null;
+      compareHead = null;
+      if (origin !== "branch") branchDialogSaved = null;
+    }
     if (origin && origin !== closed) openTask(origin);
   }
 
-  /** 从「分支与标签」进入合并：关闭合并时回到分支与标签，并恢复进入前的分区、搜索词与滚动位置。 */
+  /** 从「分支与标签」进入合并或对比：关闭后回到分支与标签，并恢复进入前的分区、搜索词与滚动位置。 */
   function mergeFromBranches(start: () => void) {
     const captured = branchDialog?.captureView?.();
     const repoPath = opened?.summary.path ?? null;
@@ -2185,6 +2234,8 @@
     taskReviewNav = null;
     taskReviewNote = null;
     taskModal = null;
+    compareBase = null;
+    compareHead = null;
     paletteOpen = false;
     cloneOpen = false;
     closeSwitcher(false);
@@ -4688,6 +4739,8 @@
         taskReviewNav = null;
         taskReviewNote = null;
         taskModal = null;
+        compareBase = null;
+        compareHead = null;
         cloneOpen = false;
         paletteOpen = false;
         mergeInProgress = false;
@@ -6083,6 +6136,10 @@
         closeSwitcher();
         rebaseCurrentOnto(name);
       }}
+      onCompare={(target) => {
+        closeSwitcher();
+        openCompare(target);
+      }}
       onOpened={rememberOpened}
       beforeOpen={switcherWorktreeGate}
       onTracking={(tracks) => acceptBranchTracking(opened!.summary.path, tracks)}
@@ -6364,6 +6421,8 @@
                   onFileHistory={openFileHistory}
                   onBlame={remoteKey === null ? (path, target) => blameWorktreeLine(path, target) : undefined}
                   onCopyPath={(path) => void copyText(path, "文件路径")}
+                  onCopyText={(text, what) => void copyText(text, what)}
+                  onResolve={(path) => openConflict(path)}
                   onReadDocument={openDocument}
                   onStage={() => void runBatch("stage", batch.stage)}
                   onUnstage={() => void runBatch("unstage", batch.unstage)}
@@ -6404,6 +6463,7 @@
                   onResolve={() => {
                     if (selected) openConflict(selected.path);
                   }}
+                  onCopyText={(text, what) => void copyText(text, what)}
                   onEdit={changesEditPath
                     ? (line) => {
                         if (changesEditPath) void editInFiles(changesEditPath, line, "changes", "unstaged");
@@ -6590,6 +6650,7 @@
           projectName={selectedProject?.manifest.name ?? null}
           onProjects={manageProjects}
           disabled={writeLocked}
+          recentDisabled={switchBlocked(commandState)}
           disabledReason={writeLocked ? switchBlockedReason(commandState) : ""}
           diagnostic={gitDiagnostic}
           onDiagnose={gitDiagnostic ? openGitDiagnostics : undefined}
@@ -6619,6 +6680,7 @@
       onFontSize={(size) => changeTerminalPrefs({ ...terminalPrefs, fontSize: size })}
       onOpenSettings={openTerminalSettings}
       onCountChange={(count) => (terminalCount = count)}
+      onHeightChange={(height) => (terminalHeight = height)}
     />
   {/if}
 
@@ -7117,6 +7179,20 @@
     }}
     onPush={() => void runSync("push", (path, generation) => api.pushBranch(path, generation, nextId()))}
   />
+{:else if opened && taskModal === "compare"}
+  <CompareModal
+    {opened}
+    initialBase={compareBase}
+    initialHead={compareHead}
+    disabled={writeLocked}
+    {nextId}
+    onGeneration={adoptGeneration}
+    onFailure={handleMutationError}
+    onCopyText={(text, what) => void copyText(text, what)}
+    closeLabel={taskReturn === "branch" ? "返回分支与标签" : undefined}
+    returnFocus={taskReturnFocus}
+    onClose={() => closeTask(true)}
+  />
 {:else if opened && taskModal === "branch"}
   <BranchDialog
     bind:this={branchDialog}
@@ -7136,6 +7212,7 @@
     onMergeBranch={(name) => mergeFromBranches(() => mergeBranchIntoCurrent(name))}
     onMergeInto={(name) => mergeFromBranches(() => mergeCurrentInto(name))}
     onRebaseBranch={(name) => mergeFromBranches(() => rebaseCurrentOnto(name))}
+    onCompare={(target) => mergeFromBranches(() => openCompare(target))}
     startCreating={branchCreateIntent}
     startBase={branchCreateBase}
     startName={branchCreateName}

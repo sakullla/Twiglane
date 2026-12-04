@@ -1083,6 +1083,88 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     expect(restoredSplit.getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("ReviewWorkbench 保活期间外部更新 codePrefs.diffLayout 与多来源切换均保持最新全局布局，不被旧来源快照回滚", async () => {
+    const view = render(ReviewWorkbench, {
+      props: {
+        opened: openedAt(WORKTREE),
+        active: true,
+        request: { baseline: BASELINE, origin: "cliora", nonce: 1 },
+        workbenchId: REVIEW_A,
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+      },
+    });
+
+    const unifiedBtn = await screen.findByRole("button", { name: "统一" });
+    const splitBtn = screen.getByRole("button", { name: "并排" });
+    expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(splitBtn.getAttribute("aria-pressed")).toBe("false");
+    // REVIEW_A 的内存快照此时记录的是 unified
+    await waitFor(() => expect(workbenchState(REVIEW_A).diffMode).toBe("unified"));
+
+    // 保活退到后台时外部视图（例如改动视图）修改全局布局偏好为 split
+    await view.rerender({
+      opened: openedAt(WORKTREE),
+      active: false,
+      request: { baseline: BASELINE, origin: "cliora", nonce: 1 },
+      workbenchId: REVIEW_A,
+      nextId: () => 2,
+      fullFile: false,
+      onFullFile: vi.fn(),
+      onGeneration: vi.fn(),
+    });
+    setDiffLayout("split");
+
+    // 切回前台时工作台实时呈现最新全局布局 split，而非停留在旧本地状态
+    await view.rerender({
+      opened: openedAt(WORKTREE),
+      active: true,
+      request: { baseline: BASELINE, origin: "cliora", nonce: 1 },
+      workbenchId: REVIEW_A,
+      nextId: () => 3,
+      fullFile: false,
+      onFullFile: vi.fn(),
+      onGeneration: vi.fn(),
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
+
+    // 切到来源 B 并改回 unified，此时 REVIEW_B 记下 unified，REVIEW_A 仍留有较早的快照
+    await view.rerender({
+      opened: openedAt(WORKTREE),
+      active: true,
+      request: { baseline: BASELINE_B, origin: "cliora", nonce: 2 },
+      workbenchId: REVIEW_B,
+      nextId: () => 4,
+      fullFile: false,
+      onFullFile: vi.fn(),
+      onGeneration: vi.fn(),
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
+    await fireEvent.click(screen.getByRole("button", { name: "统一" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "统一" }).getAttribute("aria-pressed")).toBe("true"));
+    expect(codePrefs.diffLayout).toBe("unified");
+
+    // 在来源 B 切到 split 后再切回来源 A：不能被 REVIEW_A 旧快照回滚为 unified
+    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
+    await waitFor(() => expect(codePrefs.diffLayout).toBe("split"));
+
+    await view.rerender({
+      opened: openedAt(WORKTREE),
+      active: true,
+      request: { baseline: BASELINE, origin: "cliora", nonce: 3 },
+      workbenchId: REVIEW_A,
+      nextId: () => 5,
+      fullFile: false,
+      onFullFile: vi.fn(),
+      onGeneration: vi.fn(),
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "并排" }).getAttribute("aria-pressed")).toBe("true"));
+    expect(codePrefs.diffLayout).toBe("split");
+    expect(workbenchState(REVIEW_A).diffMode).toBe("split");
+  });
+
   it("ReviewWorkbench 透传 onCopyText 至 MultiFileDiff，右键复制 Patch 走统一回调", async () => {
     mocks.api.loadTaskDiff.mockImplementationOnce(async (_worktree: string, _base: string, _head: string, path: string) => ({
       generation: 4,

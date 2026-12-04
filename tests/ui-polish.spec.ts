@@ -748,49 +748,55 @@ describe("UI/UX 交互与视觉细节", () => {
       });
 
       const writeText = vi.fn().mockResolvedValue(undefined);
+      const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: { writeText },
       });
 
-      const onNotice = vi.fn();
-      const onFailure = vi.fn();
+      try {
+        const onNotice = vi.fn();
+        const onFailure = vi.fn();
 
-      render(StashPanel, {
-        props: {
-          opened: baseOpened,
-          disabled: false,
-          nextId: () => 1,
-          onGeneration: vi.fn(),
-          onSnapshot: vi.fn(),
-          onFailure,
-          onNotice,
-          onOpenChanges: vi.fn(),
-        },
-      });
+        render(StashPanel, {
+          props: {
+            opened: baseOpened,
+            disabled: false,
+            nextId: () => 1,
+            onGeneration: vi.fn(),
+            onSnapshot: vi.fn(),
+            onFailure,
+            onNotice,
+            onOpenChanges: vi.fn(),
+          },
+        });
 
-      await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 2222222 内容/ }));
-      const diffLine = await waitFor(() => {
-        const node = document.querySelector<HTMLElement>(".stash-preview-diff .diff-line.add");
-        expect(node).toBeTruthy();
-        return node!;
-      });
+        await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 2222222 内容/ }));
+        const diffLine = await waitFor(() => {
+          const node = document.querySelector<HTMLElement>(".stash-preview-diff .diff-line.add");
+          expect(node).toBeTruthy();
+          return node!;
+        });
 
-      // 成功复制此块 Patch → 触发 onNotice 全局 Toast
-      await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
-      await fireEvent.click(await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ }));
-      await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）。"));
-      expect(writeText).toHaveBeenCalledWith(expect.stringContaining("+const b = 2;"));
+        // 成功复制此块 Patch → 触发 onNotice 全局 Toast
+        await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
+        await fireEvent.click(await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ }));
+        await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）。"));
+        expect(writeText).toHaveBeenCalledWith(expect.stringContaining("+const b = 2;"));
 
-      // 剪贴板写入失败 → 触发 onFailure 全局错误反馈
-      writeText.mockRejectedValueOnce(new Error("denied"));
-      await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
-      await fireEvent.click(await screen.findByRole("menuitem", { name: /复制当前文件差异/ }));
-      await waitFor(() =>
-        expect(onFailure).toHaveBeenCalledWith(
-          expect.objectContaining({ code: "clipboard", message: "无法写入剪贴板，请手动复制当前文件差异。" }),
-        ),
-      );
+        // 剪贴板写入失败 → 触发 onFailure 全局错误反馈
+        writeText.mockRejectedValueOnce(new Error("denied"));
+        await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
+        await fireEvent.click(await screen.findByRole("menuitem", { name: /复制当前文件差异/ }));
+        await waitFor(() =>
+          expect(onFailure).toHaveBeenCalledWith(
+            expect.objectContaining({ code: "clipboard", message: "无法写入剪贴板，请手动复制当前文件差异。" }),
+          ),
+        );
+      } finally {
+        if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+        else delete (navigator as { clipboard?: unknown }).clipboard;
+      }
     });
   });
 

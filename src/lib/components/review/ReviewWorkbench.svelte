@@ -376,10 +376,10 @@
   }
 
   /*
-   * 工作台界面状态随交互按来源保存：当前文件、统一/并排、搜索、意见抽屉与阅读位置。
-   * 切换来源时恢复对应记录，同一来源内切视图时组件继续保留当前状态。
+   * 工作台界面状态随交互按来源保存：当前文件、搜索、意见抽屉与阅读位置。
+   * 统一/并排差异布局直接派生自全局持久化偏好 codePrefs.diffLayout，不在来源切换时被旧快照回滚。
    */
-  let diffMode = $state<ReviewDiffMode>(codePrefs.diffLayout);
+  const diffMode = $derived<ReviewDiffMode>(codePrefs.diffLayout);
   let restorePath: string | null = null;
   /** 最近一次阅读位置（最上面的文件 + 块内偏移）：滚动时更新，换来源、卸载时写回。 */
   let readAnchor: ReviewScrollAnchor | null = null;
@@ -396,7 +396,6 @@
       // 换来源时不沿用上一个来源的选中项：新来源只恢复它自己的记录，没有记录时从第一个文件开始。
       if (previous !== null) selected = null;
       const saved = id ? workbenchState(id) : null;
-      diffMode = saved?.diffMode ?? codePrefs.diffLayout;
       query = saved?.query ?? "";
       queueCollapsed = id ? workbenchExtras(id).queueCollapsed : false;
       viewedNote = null;
@@ -433,7 +432,7 @@
   function persist(id: string): void {
     saveWorkbenchState(id, {
       selectedPath: selected?.path ?? null,
-      diffMode,
+      diffMode: codePrefs.diffLayout,
       query,
       drawerOpen: commentsOpen,
       scrollAnchor: readAnchor,
@@ -1397,10 +1396,7 @@
                 onToggleViewed={canView ? (path) => void toggleViewed(path) : undefined}
                 {viewBusy}
                 layout={diffMode}
-                onLayout={(mode) => {
-                  diffMode = mode;
-                  setDiffLayout(mode);
-                }}
+                onLayout={(mode) => setDiffLayout(mode)}
                 initialAnchor={anchorForMount()}
                 onAnchor={(anchor) => (readAnchor = anchor)}
                 onFocus={followBlock}

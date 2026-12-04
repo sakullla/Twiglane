@@ -12,6 +12,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { codePrefs, codeRowHeight, resetCodePrefs, setCodeFontSize, setEditorWrap } from "../src/lib/code-prefs.svelte";
+import RepositoryTextEditor from "../src/lib/components/RepositoryTextEditor.svelte";
+import type { EditSession } from "../src/lib/file-editor.svelte";
 import type {
   BranchInfo,
   DiffLine,
@@ -818,5 +821,106 @@ describe("进入编辑时定位失败", () => {
     await waitFor(() => expect(document.body.textContent).toContain("没能在文件树里定位 src/app.ts"));
     expect(activeView()).toBe("changes");
     expect(mocks.api.repositoryEditSnapshot).not.toHaveBeenCalled();
+  });
+});
+
+describe("RepositoryTextEditor 自动换行与代码字号行高联动", () => {
+  function makeSession(draft: string): EditSession {
+    return {
+      id: 1,
+      repository: REPO,
+      path: "src/app.ts",
+      phase: "ready",
+      snapshot: editSnap({ text: draft }),
+      baseDigest: DIGEST,
+      baseText: draft,
+      revision: 1,
+      draft,
+      saving: false,
+      reloading: false,
+      error: null,
+      conflict: null,
+      savedAt: null,
+    };
+  }
+
+  afterEach(() => {
+    resetCodePrefs();
+  });
+
+  it("工具条自动换行开关切入流式折行模式（wrap=soft + 镜像行号对齐），不破坏输入与保存", async () => {
+    const onInput = vi.fn();
+    const onSave = vi.fn();
+    const session = makeSession("const a = 'very long line';\nconst b = 2;");
+    const { container } = render(RepositoryTextEditor, {
+      props: {
+        session,
+        name: "app.ts",
+        language: "typescript",
+        onInput,
+        onSave,
+        onRevert: vi.fn(),
+        onReload: vi.fn(),
+        onExit: vi.fn(),
+      },
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>("textarea.text-editor-input")!;
+    expect(textarea.getAttribute("wrap")).toBe("off");
+
+    const wrapBtn = container.querySelector<HTMLButtonElement>("[data-edit-wrap]")!;
+    await fireEvent.click(wrapBtn);
+    expect(codePrefs.editorWrap).toBe(true);
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector(".text-editor-body.wrapping")).toBeTruthy();
+    expect(textarea.getAttribute("wrap")).toBe("soft");
+    expect(container.querySelectorAll(".text-editor-mirror-line").length).toBe(2);
+    expect(container.querySelectorAll(".text-editor-numbers span").length).toBe(2);
+    // 折行模式下隐藏像素锁定语法叠加层。
+    expect(container.querySelector(".text-editor-highlight")).toBeNull();
+
+    // 输入与保存均正常触发，不会因自动换行向草稿写入额外换行符。
+    await fireEvent.input(textarea, { target: { value: "const a = 'updated';\nconst b = 2;" } });
+    expect(onInput).toHaveBeenCalledWith("const a = 'updated';\nconst b = 2;");
+  });
+
+  it("超过 2000 行时自动回退不换行并给出提示；动态字号更新行号与高亮行高坐标", async () => {
+    setEditorWrap(true);
+    const bigDraft = Array.from({ length: 2005 }, (_, i) => `line ${i + 1}`).join("\n");
+    const { container, rerender } = render(RepositoryTextEditor, {
+      props: {
+        session: makeSession(bigDraft),
+        name: "big.ts",
+        onInput: vi.fn(),
+        onSave: vi.fn(),
+        onRevert: vi.fn(),
+        onReload: vi.fn(),
+        onExit: vi.fn(),
+      },
+    });
+
+    expect(container.querySelector("[data-edit-wrap-fallback]")).toBeTruthy();
+    expect(container.querySelector(".text-editor-body.wrapping")).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>("textarea.text-editor-input")?.getAttribute("wrap")).toBe("off");
+
+    // 切回小文件并关闭换行，验证字号变化驱动行号与当前行定位重算。
+    setEditorWrap(false);
+    await rerender({
+      session: makeSession("a\nb\nc"),
+      name: "small.ts",
+      onInput: vi.fn(),
+      onSave: vi.fn(),
+      onRevert: vi.fn(),
+      onReload: vi.fn(),
+      onExit: vi.fn(),
+    });
+    const textarea = container.querySelector<HTMLTextAreaElement>("textarea.text-editor-input")!;
+    textarea.setSelectionRange(2, 2);
+    await fireEvent.click(textarea);
+    const currentBar = () => container.querySelector<HTMLElement>(".text-editor-current")!;
+    expect(currentBar().style.transform).toContain(`${6 + codeRowHeight(12)}px`);
+
+    setCodeFontSize(16);
+    await waitFor(() => expect(currentBar().style.transform).toContain(`${6 + codeRowHeight(16)}px`));
   });
 });

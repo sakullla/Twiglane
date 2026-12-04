@@ -6,6 +6,7 @@ import DiffView from "../src/lib/components/DiffView.svelte";
 import FileList from "../src/lib/components/FileList.svelte";
 import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
 import { shortcutCommand, isTextEntry } from "../src/lib/shortcuts";
+import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { reuseDiffContent } from "../src/lib/diff";
 import {
   batchSummary,
@@ -298,6 +299,7 @@ function commandState(overrides: Partial<CommandState> = {}): CommandState {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetCodePrefs();
   mocks.getSettings.mockResolvedValue({
     theme: "dark",
     panelWidths: { sidebar: 256, files: 360 },

@@ -1,8 +1,14 @@
+<script module lang="ts">
+  /** 全局 CSS.highlights（diff-find / diff-find-current）的当前持有者，避免多文件块互相擦除高亮。 */
+  let activeHighlightOwner: symbol | null = null;
+</script>
+
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { createQuietActivity } from "../quiet-activity";
-  import { MODIFIER_LABEL } from "../brand";
-  import { CONTEXT_EXPAND_STEP, HUNK_LAST, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
+  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
+  import { codePrefs, diffRowHeight, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
+  import { CONTEXT_EXPAND_STEP, HUNK_LAST, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
   import { clearDiffFilterRules, DEFAULT_WHITESPACE_MODE, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
@@ -82,8 +88,10 @@
      */
     embedded?: boolean;
     scrollHost?: HTMLElement | null;
-    /** 外层统一决定的布局；不传时用工具栏自己的切换。 */
+    /** 外层统一决定的布局；不传时读写 codePrefs.diffLayout。 */
     layout?: "unified" | "split";
+    /** 外层统一决定的自动换行；不传时读写 codePrefs.diffWrap。 */
+    wrap?: boolean;
     /** embedded：块重新挂载时恢复的横向位置，以及位置变化的上报。 */
     scrollX?: number;
     onScrollX?: (left: number) => void;
@@ -166,7 +174,7 @@
      * 嵌入块的差异内查找（多文件连续阅读）：关键词与「上一处/下一处」由外层给出，
      * step 每变一次按 direction 走一步；null 表示查找已关闭或不在这一块。
      */
-    find?: { query: string; step: number; direction: 1 | -1 } | null;
+    find?: { query: string; step: number; direction: 1 | -1; caseSensitive?: boolean } | null;
     /** 嵌入块查找的命中行数与当前位置（-1 表示还没定位），交给外层的查找条显示。 */
     onFindCount?: (total: number, cursor: number) => void;
     /**
@@ -175,6 +183,11 @@
      */
     onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
     /**
+     * 复制文字（文件路径、代码行、Patch 等）：传入时走外壳统一剪贴板与 toast 反馈；
+     * 不传时组件内安全降级并就地反馈结果与错误。
+     */
+    onCopyText?: (text: string, what: string) => void;
+    /**
      * embedded：上报本块里每一处改动的纵向位置（相对本块差异区顶部，像素），
      * 外层据此在整列文件之间按改动跳转。完整文件按连续改动段落，平时按块头。
      */
@@ -182,11 +195,12 @@
   }
 
   /**
-   * 行高 18px：R3 要求 1280×840 下同屏差异至少完全可见 40 行。差异滚动区在该尺寸下实测
-   * 738px 高，18px 放下 41 行；16px 能放更多但 12px 代码挤在一起难读，22px 只剩 33 行。
-   * 密度由这里和 `components.css` 的 `.diff.dense` 一起决定，两处必须同步。
+   * 差异行高由 codePrefs.fontSize 派生（默认 12px → 18px，维持 1280×840 默认 ≥40 行密度），
+   * 与 `components.css` 中的 `--diff-row-height` 同源。
    */
-  const ROW_HEIGHT = 18;
+  let rowHeight = $derived(diffRowHeight(codePrefs.fontSize));
+  /** 自动换行保护上限（对齐 FileContent）：超过时自动回退虚拟不换行并就地说明。 */
+  const DIFF_WRAP_LIMIT = 2000;
 
   let {
     onGeneration,
@@ -214,6 +228,7 @@
     embedded = false,
     scrollHost = null,
     layout,
+    wrap,
     scrollX = 0,
     onScrollX,
     sharedX = null,
@@ -235,8 +250,10 @@
     find = null,
     onFindCount,
     onBlame,
+    onCopyText,
     onHunkOffsets,
   }: Props = $props();
+  const highlightOwner = Symbol("diff-find");
   let menu = $state<ContextMenuRequest | null>(null);
   /**
    * 已有内容上的后台重读（文件监听触发的刷新）：多数几百毫秒内结束，直接画出在途状态会让
@@ -245,9 +262,11 @@
   let refreshVisible = $state(false);
   const refreshActivity = createQuietActivity((visible) => (refreshVisible = visible), { showDelay: 700, minVisible: 700 });
   onDestroy(() => refreshActivity.reset());
-  let ownMode = $state<"unified" | "split">("unified");
-  /** 用户选的布局。窄到两列重叠时暂时画统一视图，加宽后若仍是并排则恢复。 */
-  let preferred = $derived<"unified" | "split">(layout ?? ownMode);
+  /** 用户选的布局（默认读写 codePrefs.diffLayout）。窄到两列重叠时暂时画统一视图，绝不改写持久化偏好。 */
+  let preferred = $derived<"unified" | "split">(layout ?? codePrefs.diffLayout);
+  function chooseLayout(next: "unified" | "split"): void {
+    setDiffLayout(next);
+  }
   let paneWidth = $state(0);
   let renderMode = $derived<"unified" | "split">(
     preferred === "split" && !splitColumnsFit(paneWidth, !readOnly) ? "unified" : preferred,
@@ -444,26 +463,26 @@
 
   /** 第 index 行的纵向位置：意见行之后的行让出它的高度。 */
   function rowTop(index: number): number {
-    return index * ROW_HEIGHT + (inlineIndex !== null && index > inlineIndex ? inlineGap : 0);
+    return index * rowHeight + (inlineIndex !== null && index > inlineIndex ? inlineGap : 0);
   }
 
   /** 滚动位置换算回「只有代码行」的坐标，虚拟窗口据此取行。 */
   function rowSpace(y: number): number {
     if (inlineIndex === null) return y;
-    const edge = (inlineIndex + 1) * ROW_HEIGHT;
+    const edge = (inlineIndex + 1) * rowHeight;
     return y <= edge ? y : Math.max(edge, y - inlineGap);
   }
 
   /** 最大滚动位置（像素坐标）：代码行加上意见行的高度。 */
   function maxScrollFor(height: number): number {
-    return Math.max(0, total * ROW_HEIGHT + inlineGap - Math.max(0, height));
+    return Math.max(0, total * rowHeight + inlineGap - Math.max(0, height));
   }
 
   /** 按行滚动：意见行打开时上限加上它的高度，键盘仍能到达最后一行。 */
   function scrollRowsBy(delta: number, height: number): number {
     if (total <= 0) return 0;
-    if (inlineGap === 0) return scrollByRows(scrollTop, delta, total, height, ROW_HEIGHT);
-    const next = scrollTop + delta * ROW_HEIGHT;
+    if (inlineGap === 0) return scrollByRows(scrollTop, delta, total, height, rowHeight);
+    const next = scrollTop + delta * rowHeight;
     const max = maxScrollFor(height);
     return next <= 0 ? 0 : next >= max ? max : next;
   }
@@ -513,8 +532,21 @@
   let moreToRead = $derived(
     Boolean(fullFile && currentDiff && currentDiff.offset + currentDiff.lines.length < currentDiff.totalLines),
   );
+  let wrapRequested = $derived(wrap ?? codePrefs.diffWrap);
+  let canWrap = $derived(total <= DIFF_WRAP_LIMIT);
+  let wrapFallback = $derived(wrapRequested && !canWrap && total > 0);
+  let wrapping = $derived(wrapRequested && canWrap);
+
+  function rowTopActual(index: number): number {
+    if (wrapping && scroller) {
+      const el = scroller.querySelector<HTMLElement>(`[data-row-index="${index}"]`);
+      if (el) return el.offsetTop;
+    }
+    return rowTop(index);
+  }
+
   let hunkState = $derived.by(() => {
-    const state = hunkJump(hunkIndexes, contentTop, ROW_HEIGHT, hunkMax);
+    const state = hunkJump(hunkIndexes, contentTop, rowHeight, hunkMax);
     if (moreToRead && state.nextRow === null && (state.nextReason === HUNK_LAST || state.total === 0)) {
       return { ...state, nextReason: loading ? "正在读取后续内容" : null };
     }
@@ -524,7 +556,7 @@
   let pendingNext = $state(false);
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(pendingTimer));
-  const altLabel = MODIFIER_LABEL === "⌘" ? "⌥" : "Alt";
+  const altLabel = ALT_LABEL;
   let hunkPrev = $state<HTMLButtonElement | null>(null);
   let hunkNext = $state<HTMLButtonElement | null>(null);
   let documents = $derived(buildDiffDocuments(lines));
@@ -538,9 +570,10 @@
   let overflow = $state({ left: false, right: false });
   let range = $derived(
     embedded
-      ? visibleRange(total, rowSpace(hostTop), hostHeight, ROW_HEIGHT)
-      : visibleRange(total, rowSpace(scrollTop), viewport > 0 ? viewport : scrollTop > 0 ? ROW_HEIGHT : 0, ROW_HEIGHT),
+      ? visibleRange(total, rowSpace(hostTop), hostHeight, rowHeight)
+      : visibleRange(total, rowSpace(scrollTop), viewport > 0 ? viewport : scrollTop > 0 ? rowHeight : 0, rowHeight),
   );
+  let displayRange = $derived(wrapping ? { start: 0, end: total } : range);
 
   /* 意见行刚出现（或换了位置）时，若锚点行与编辑器不同屏，把锚点行滚到视口上部三分之一处。 */
   let inlineSeen = "";
@@ -552,8 +585,8 @@
       if (key === inlineSeen) return;
       inlineSeen = key;
       if (at === null || embedded || viewport <= 0) return;
-      const top = rowTop(at);
-      if (top >= scrollTop && top + ROW_HEIGHT + inlineGap <= scrollTop + viewport) return;
+      const top = rowTopActual(at);
+      if (top >= scrollTop && top + rowHeight + inlineGap <= scrollTop + viewport) return;
       applyScroll(Math.max(0, top - Math.floor(viewport / 3)));
     });
   });
@@ -568,8 +601,8 @@
    * 点块头文字回到这一块开头。嵌入的多文件块各自很短，不画这条。
    */
   let stuckHunk = $derived.by<{ row: number; index: number } | null>(() => {
-    if (embedded || !currentDiff || lines.length === 0) return null;
-    const top = Math.floor(rowSpace(scrollTop) / ROW_HEIGHT);
+    if (embedded || wrapping || !currentDiff || lines.length === 0) return null;
+    const top = Math.floor(rowSpace(scrollTop) / rowHeight);
     if (top <= 0) return null;
     if (renderMode === "split") {
       for (let at = Math.min(top, sideRows.length - 1); at >= 0; at -= 1) {
@@ -1025,7 +1058,7 @@
   }
   /** 进入编辑时定位的行：视口里第一条带新侧行号的行，没有就从文件开头。 */
   function editLineHint(): number | null {
-    const start = Math.max(0, Math.floor(rowSpace(scrollTop) / ROW_HEIGHT));
+    const start = Math.max(0, Math.floor(rowSpace(scrollTop) / rowHeight));
     for (let index = start; index < lines.length; index += 1) {
       const no = lines[index]?.newNo;
       if (typeof no === "number" && no > 0) return no;
@@ -1097,7 +1130,7 @@
           icon: "rows",
           selected: preferred === "unified",
           state: preferred === "unified" ? "当前" : undefined,
-          run: () => (ownMode = "unified"),
+          run: () => chooseLayout("unified"),
         },
         {
           id: "layout-split",
@@ -1105,7 +1138,7 @@
           icon: "split",
           selected: preferred === "split",
           state: preferred === "split" ? "当前" : undefined,
-          run: () => (ownMode = "split"),
+          run: () => chooseLayout("split"),
         },
       );
     }
@@ -1134,6 +1167,20 @@
         },
       );
     }
+    if (currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0) {
+      tools.push({
+        id: "word-wrap",
+        label: "自动换行",
+        icon: "wrap-text",
+        selected: wrapRequested,
+        pressed: wrapRequested,
+        state: wrapFallback ? "超出上限" : wrapRequested ? "已开启" : undefined,
+        note: wrapFallback
+          ? `当前可见 ${total} 行，超过 ${DIFF_WRAP_LIMIT} 行已自动回退为不换行`
+          : "长行在视口内自动折行（上限 2000 行）",
+        run: toggleDiffWrap,
+      });
+    }
     if (onFullFile && selection) {
       tools.push({
         id: "full-file",
@@ -1157,7 +1204,7 @@
         label: copiedPath ? "已复制文件路径" : "复制文件路径",
         icon: copiedPath ? "check" : "copy",
         state: copiedPath ? "已复制" : undefined,
-        run: () => void copy(selection.path, true),
+        run: () => void copy(selection.path, "文件路径", true),
       });
     }
     if (documentSides && selection && !inlineReadDocument) {
@@ -1331,9 +1378,29 @@
 
   let copiedPath = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
-  onDestroy(() => clearTimeout(copyTimer));
+  let copyFeedback = $state<{ tone: "ok" | "error"; text: string } | null>(null);
+  let copyFeedbackTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => {
+    clearTimeout(copyTimer);
+    clearTimeout(copyFeedbackTimer);
+  });
 
-  async function copy(text: string, isPath = false) {
+  function showCopyFeedback(tone: "ok" | "error", text: string): void {
+    copyFeedback = { tone, text };
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = setTimeout(() => (copyFeedback = null), 2600);
+  }
+
+  async function copy(text: string, what = "内容", isPath = false) {
+    if (onCopyText) {
+      onCopyText(text, what);
+      if (isPath) {
+        copiedPath = true;
+        clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => (copiedPath = false), 1500);
+      }
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
       if (isPath) {
@@ -1341,8 +1408,9 @@
         clearTimeout(copyTimer);
         copyTimer = setTimeout(() => (copiedPath = false), 1500);
       }
+      showCopyFeedback("ok", `已复制${what}`);
     } catch {
-      // 剪贴板不可用时静默：菜单项本身不承担报错。
+      showCopyFeedback("error", "无法写入剪贴板，请手动复制。");
     }
   }
 
@@ -1360,22 +1428,46 @@
     const line = index >= 0 ? lines[index] : undefined;
     const textSelection = typeof window !== "undefined" ? (window.getSelection()?.toString() ?? "") : "";
     const hunk = index >= 0 ? hunkOf(index) : null;
+    const targetHunkIndex = line?.hunkIndex ?? hunk?.index ?? null;
+    const hunkPatch = formatHunkPatch(currentDiff, targetHunkIndex);
+    const filePatch = formatFilePatch(currentDiff);
+    const noTextDiffReason = !currentDiff || currentDiff.lines.length === 0
+      ? "当前没有可复制的差异"
+      : currentDiff.binary
+        ? "二进制文件没有文本差异可复制"
+        : undefined;
+    const hunkPatchReason = noTextDiffReason ?? (hunkPatch ? undefined : "在某个改动块上右键才能复制此块差异");
+    const filePatchReason = noTextDiffReason ?? (filePatch ? undefined : "当前没有可复制的差异");
     const entries: ContextMenuEntry[] = [
       {
         id: "copy-selection",
         label: "复制选中内容",
         icon: "copy",
         disabledReason: textSelection ? undefined : "先在差异里选中文字",
-        run: () => void copy(textSelection),
+        run: () => void copy(textSelection, "选中内容"),
       },
       {
         id: "copy-line",
         label: "复制此行代码",
         icon: "copy",
         disabledReason: line && CODE_KINDS.has(line.kind) ? undefined : "这里不是代码行",
-        run: () => line && void copy(codeOf(line)),
+        run: () => line && void copy(codeOf(line), "此行代码"),
       },
-      { id: "copy-path", label: "复制文件路径", icon: "copy", run: () => void copy(selection.path, true) },
+      {
+        id: "copy-hunk-patch",
+        label: hunkPatch?.partial ? "复制此块已加载差异（Patch）" : "复制此块差异（Patch）",
+        icon: "copy",
+        disabledReason: hunkPatchReason,
+        run: () => hunkPatch && void copy(hunkPatch.text, hunkPatch.partial ? "此块已加载差异" : "此块差异（Patch）"),
+      },
+      {
+        id: "copy-file-patch",
+        label: filePatch?.partial ? "复制当前文件已加载差异" : "复制当前文件差异",
+        icon: "copy",
+        disabledReason: filePatchReason,
+        run: () => filePatch && void copy(filePatch.text, filePatch.partial ? "当前文件已加载差异" : "当前文件差异"),
+      },
+      { id: "copy-path", label: "复制文件路径", icon: "copy", run: () => void copy(selection.path, "文件路径", true) },
     ];
     if (onBlame || onFullFile || onFileHistory) entries.push({ separator: true });
     if (onBlame) {
@@ -1469,6 +1561,7 @@
   $effect(() => {
     selectionKey;
     copiedPath = false;
+    copyFeedback = null;
     applyScroll(0);
     // 只跟文件切换和容器换新：embedded 的位置由下面恢复，这里不能归零。
     if (scroller && !untrack(() => embedded)) scroller.scrollLeft = 0;
@@ -1481,6 +1574,12 @@
   $effect(() => {
     const node = scroller;
     if (!embedded || !node) return;
+    if (wrapping) {
+      trackWidth = 0;
+      trackView = node.clientWidth;
+      if (shared) onTrack?.(0);
+      return;
+    }
     const measure = () => {
       trackWidth = node.scrollWidth;
       trackView = node.clientWidth;
@@ -1548,6 +1647,11 @@
     const node = scroller;
     const bars = [leftBar, rightBar];
     if (!split || !node) return;
+    if (wrapping) {
+      overflow = { left: false, right: false };
+      if (shared) onTrack?.(0);
+      return;
+    }
     const measure = () => {
       gutter = Math.max(0, node.offsetWidth - node.clientWidth);
       const next = { left: (leftBar?.scrollWidth ?? 0) > (leftBar?.clientWidth ?? 0) + 1, right: (rightBar?.scrollWidth ?? 0) > (rightBar?.clientWidth ?? 0) + 1 };
@@ -1645,9 +1749,9 @@
 
   /* 行钉在视口里（.code-stage），代码文字按 --code-x 平移，并排两栏因此天然联动。 */
   trackCodeScroll(
-    () => scroller,
+    () => (wrapping ? null : scroller),
     () => ruler,
-    () => [selectionKey, renderMode, range.start, range.end],
+    () => [selectionKey, renderMode, range.start, range.end, rowHeight],
     () => codeSize,
   );
 
@@ -1670,7 +1774,7 @@
 
   function scanHiddenChanges(): HiddenChange | null {
     const node = scroller;
-    if (!node || embedded) return null;
+    if (!node || embedded || wrapping) return null;
     const view = node.getBoundingClientRect();
     if (view.width <= 0 || view.height <= 0) return null;
     const cells = new Map<Element, { visible: boolean; first: DOMRect | null; padLeft: number; box: DOMRect }>();
@@ -1771,7 +1875,7 @@
   }
   function captureAnchor(): LineAnchor | null {
     if (embedded || total === 0) return null;
-    const first = Math.max(0, Math.floor(rowSpace(scrollTop) / ROW_HEIGHT));
+    const first = Math.max(0, Math.floor(rowSpace(scrollTop) / rowHeight));
     for (let at = first; at < Math.min(total, first + 60); at += 1) {
       const line = lineAtRow(at);
       if (!line || (line.newNo == null && line.oldNo == null)) continue;
@@ -1867,8 +1971,8 @@
     }
     return marks.length > 600 ? [] : marks;
   });
-  let contentHeight = $derived(total * ROW_HEIGHT + inlineGap);
-  let overviewShown = $derived(!embedded && overviewMarks.length > 0 && viewport > 0 && contentHeight > viewport + ROW_HEIGHT * 4);
+  let contentHeight = $derived(total * rowHeight + inlineGap);
+  let overviewShown = $derived(!embedded && !wrapping && overviewMarks.length > 0 && viewport > 0 && contentHeight > viewport + rowHeight * 4);
   let overviewThumb = $derived(
     contentHeight > 0 ? { top: scrollTop / contentHeight, height: Math.min(1, viewport / contentHeight) } : { top: 0, height: 1 },
   );
@@ -1967,14 +2071,14 @@
       const node = scroller;
       if (!host || !node) return;
       const base = node.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop;
-      const y = base + rowTop(row);
+      const y = base + rowTopActual(row);
       const view = host.clientHeight;
-      if (y < host.scrollTop || y + ROW_HEIGHT > host.scrollTop + view) host.scrollTop = Math.max(0, y - Math.floor(view / 3));
+      if (y < host.scrollTop || y + rowHeight > host.scrollTop + view) host.scrollTop = Math.max(0, y - Math.floor(view / 3));
       return;
     }
     const height = viewport > 0 ? viewport : (scroller?.clientHeight ?? 0);
-    const top = rowTop(row);
-    if (top < scrollTop || top + ROW_HEIGHT > scrollTop + height) {
+    const top = rowTopActual(row);
+    if (top < scrollTop || top + rowHeight > scrollTop + height) {
       applyScroll(Math.max(0, top - Math.floor(height / 3)));
     }
   }
@@ -2022,7 +2126,7 @@
         }
         return;
       }
-      findCase = false;
+      findCase = Boolean(signal.caseSensitive);
       findQuery = signal.query;
       findOpen = true;
       if (findStepSeen === null) {
@@ -2057,18 +2161,23 @@
     if (!registry) return;
     const needle = findOpen ? findQuery : "";
     const sensitive = findCase;
-    void range.start;
-    void range.end;
+    void displayRange.start;
+    void displayRange.end;
     void findCurrentRow;
     void renderMode;
+    void wrapping;
     void scroller;
     const frame = requestAnimationFrame(() => {
       const host = scroller;
       if (!host || !needle) {
-        registry.delete(HIGHLIGHT_NAME);
-        registry.delete(HIGHLIGHT_CURRENT);
+        if (activeHighlightOwner === highlightOwner) {
+          registry.delete(HIGHLIGHT_NAME);
+          registry.delete(HIGHLIGHT_CURRENT);
+          activeHighlightOwner = null;
+        }
         return;
       }
+      activeHighlightOwner = highlightOwner;
       const HighlightCtor = (globalThis as unknown as { Highlight: new (...ranges: Range[]) => unknown }).Highlight;
       const all: Range[] = [];
       const current: Range[] = [];
@@ -2104,9 +2213,11 @@
     return () => cancelAnimationFrame(frame);
   });
   onDestroy(() => {
+    if (activeHighlightOwner !== highlightOwner) return;
     const registry = highlightsApi();
     registry?.delete(HIGHLIGHT_NAME);
     registry?.delete(HIGHLIGHT_CURRENT);
+    activeHighlightOwner = null;
   });
 
   function onSectionKey(event: KeyboardEvent) {
@@ -2125,7 +2236,7 @@
 
   /** 按下时再算一次：滚动可能刚发生，不能用上报那一刻的行号。 */
   function jump(direction: -1 | 1) {
-    const state = hunkJump(hunkIndexes, rowSpace(scrollTop), ROW_HEIGHT, hunkMax);
+    const state = hunkJump(hunkIndexes, rowSpace(scrollTop), rowHeight, hunkMax);
     const row = direction < 0 ? state.prevRow : state.nextRow;
     if (row === null) {
       if (direction > 0 && moreToRead && !loading && !pendingNext) {
@@ -2138,7 +2249,7 @@
       return;
     }
     const max = viewport > 0 ? maxScrollFor(viewport) : Number.POSITIVE_INFINITY;
-    applyScroll(Math.min(rowTop(row), max));
+    applyScroll(Math.min(rowTopActual(row), max));
   }
 
   /** 续读到了新的行（或读取结束）后，接着完成那一次「下一处」；仍没有就再读下一页。 */
@@ -2223,7 +2334,7 @@
       jump(event.key === "]" ? 1 : -1);
       return;
     }
-    const page = Math.max(1, height > 0 ? Math.floor(height / ROW_HEIGHT) : 1);
+    const page = Math.max(1, height > 0 ? Math.floor(height / rowHeight) : 1);
     const delta =
       event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : event.key === "PageDown" ? page : event.key === "PageUp" ? -page : null;
     if (event.key === "j" || event.key === "k") {
@@ -2307,7 +2418,7 @@
               data-copied={copiedPath ? "true" : undefined}
               aria-label={copiedPath ? "已复制文件路径" : "复制文件路径"}
               title={copiedPath ? "已复制路径" : `复制相对路径：${selection.path}`}
-              onclick={() => void copy(selection.path, true)}
+              onclick={() => void copy(selection.path, "文件路径", true)}
             >
               <Icon name={copiedPath ? "check" : "copy"} size={12} />
             </button>
@@ -2436,8 +2547,8 @@
     {#if showLayoutInline}
       <div class="diff-toolbar-group">
         <div class="segmented" role="group" aria-label="差异布局">
-          <button type="button" aria-pressed={preferred === "unified"} title="统一视图" onclick={() => (ownMode = "unified")}><Icon name="rows" size={12} />统一</button>
-          <button type="button" aria-pressed={preferred === "split"} title="并排视图" onclick={() => (ownMode = "split")}><Icon name="split" size={12} />并排</button>
+          <button type="button" aria-pressed={preferred === "unified"} title="统一视图" onclick={() => chooseLayout("unified")}><Icon name="rows" size={12} />统一</button>
+          <button type="button" aria-pressed={preferred === "split"} title="并排视图" onclick={() => chooseLayout("split")}><Icon name="split" size={12} />并排</button>
         </div>
       </div>
     {/if}
@@ -2489,6 +2600,21 @@
           ><Icon name="filter" size={11} /><span>{activeFilterSummary}</span><Icon name="x" size={10} /></button>
         {/if}
         {#if currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0}
+          <button
+            type="button"
+            class="icon-btn sm diff-wrap-btn"
+            data-diff-wrap
+            aria-pressed={wrapRequested}
+            aria-label="自动换行"
+            title={wrapFallback
+              ? `当前可见 ${total} 行，超过 ${DIFF_WRAP_LIMIT} 行已自动回退为不换行；点击关闭自动换行偏好`
+              : wrapRequested
+                ? "关闭自动换行"
+                : "自动换行"}
+            onclick={toggleDiffWrap}
+          >
+            <Icon name="wrap-text" size={14} />
+          </button>
           <button
             type="button"
             class="icon-btn sm diff-find-btn"
@@ -2570,7 +2696,7 @@
     {/if}
   </div>
   {/if}
-  {#if conflicted && selection && !embedded}
+  {#if conflicted && selection}
     <div class="empty" role="status" data-diff-conflict>
       <span class="empty-icon warn"><Icon name="merge" size={24} /></span>
       <strong>这个文件有未解决的冲突</strong>
@@ -2664,6 +2790,16 @@
             }}
           />
           {#if findQuery}
+            <button
+              type="button"
+              class="field-clear"
+              aria-label="清除查找关键词"
+              title="清除"
+              onclick={() => {
+                findQuery = "";
+                findInput?.focus();
+              }}
+            ><Icon name="x" size={11} /></button>
             <span class="find-count" class:none={findRows.length === 0} role="status">
               {findRows.length === 0 ? "没有匹配" : `${findCursor >= 0 ? `${findCursor + 1}/` : ""}${findRows.length} 行`}
             </span>
@@ -2705,17 +2841,41 @@
         <button type="button" class="btn btn-ghost btn-sm" onclick={() => (expandError = null)}>关闭</button>
       </div>
     {/if}
+    {#if wrapFallback}
+      <div class="infobar info" role="status" data-diff-wrap-fallback>
+        <Icon name="info" size={14} />
+        <span class="infobar-text">当前可见 {total} 行，超过 {DIFF_WRAP_LIMIT} 行自动换行上限，已自动回退为不换行模式。</span>
+      </div>
+    {/if}
+    {#if copyFeedback}
+      <div class={`infobar ${copyFeedback.tone === "error" ? "error" : "info"}`} role={copyFeedback.tone === "error" ? "alert" : "status"} data-diff-copy-feedback>
+        <Icon name={copyFeedback.tone === "error" ? "alert-circle" : "check"} size={14} />
+        <span class="infobar-text">{copyFeedback.text}</span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (copyFeedback = null)}>关闭</button>
+      </div>
+    {/if}
     {#if stuckHunk && lines[stuckHunk.index]}
       {@const stuck = stuckHunk}
       {@const caption = hunkCaption(lines[stuck.index].text)}
       {@const hunk = !readOnly && !fullFile ? hunkForLine(stuck.index) : null}
+      {@const stickyCommentHunk = onCommentLine ? headerHunk(stuck.index) : null}
       <div class="hunk-sticky-anchor">
-        <div class="hunk-sticky" data-hunk-sticky>
+        <div class="hunk-sticky" class:with-overview={overviewShown} data-hunk-sticky>
           <button type="button" class="hunk-sticky-caption" title="回到这一块的开头" onclick={() => applyScroll(rowTop(stuck.row))}>
             <Icon name="chevron-up" size={12} />
             <span class="hunk-at">{caption.at}</span>
             {#if caption.context}<span class="hunk-context">{caption.context}</span>{/if}
           </button>
+          {#if stickyCommentHunk !== null && hunkCommentTarget(stickyCommentHunk)}
+            <button
+              type="button"
+              class="btn btn-sm hunk-btn hunk-comment"
+              class:commented={hunkCommented(stickyCommentHunk)}
+              data-hunk-comment={stickyCommentHunk}
+              title="给这一整块改动写一条意见"
+              onclick={() => commentHunk(stickyCommentHunk)}
+            ><Icon name="message-square" size={12} /><span>评论此块</span></button>
+          {/if}
           {#if hunk}
             <span class="hunk-actions">
               {#if showHunkDiscard}
@@ -2759,7 +2919,8 @@
     <div
       class="diff-scroll"
       class:with-overview={overviewShown}
-      class:split-x={split}
+      class:split-x={split && !wrapping}
+      class:diff-wrap={wrapping}
       role="textbox"
       aria-readonly="true"
       aria-multiline="true"
@@ -2790,14 +2951,14 @@
       onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
       bind:clientHeight={viewport}
     >
-      <div class="virtual-space" style={`height:${total * ROW_HEIGHT + inlineGap}px`}>
-        {#if !split}
+      <div class="virtual-space" style={wrapping ? undefined : `height:${total * rowHeight + inlineGap}px`}>
+        {#if !split && !wrapping}
           <div class="code-ruler" aria-hidden="true">{#each ruler as line, i (i)}<span data-text={line.text} style={rulerPadding(line)}></span>{/each}</div>
         {/if}
         <div class="code-stage">
         {#if renderMode === "unified"}
-          {#each lines.slice(range.start, range.end) as line, index (`u-${range.start + index}`)}
-            {@const absolute = range.start + index}
+          {#each lines.slice(displayRange.start, displayRange.end) as line, index (`u-${displayRange.start + index}`)}
+            {@const absolute = displayRange.start + index}
             <div
               class={lineClass(line.kind)}
               class:pickable={canPick(line)}
@@ -2805,8 +2966,9 @@
               class:find-hit={findSet.has(absolute)}
               class:find-current={findCurrentRow === absolute}
               data-diff-row=""
+              data-row-index={absolute}
               data-line={absolute}
-              style={`top:${rowTop(absolute)}px;height:${ROW_HEIGHT}px`}
+              style={wrapping ? undefined : `top:${rowTop(absolute)}px;height:${rowHeight}px`}
               title={canPick(line) ? pickLabel(line) : undefined}
             >
               <span class="ln" class:ln-pickable={isLinePickable(line)} title={isLinePickable(line) ? (pickMode ? pickLabel(line) : "点击行号选择此行（Shift+点击连选）") : undefined}>{line.oldNo ?? ""}</span>
@@ -2865,7 +3027,7 @@
                     data-hunk-comment={headHunk}
                     title="给这一整块改动写一条意见"
                     onclick={() => commentHunk(headHunk)}
-                  ><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg><span>评论此块</span></button>
+                  ><Icon name="message-square" size={12} /><span>评论此块</span></button>
                 {/if}
               {:else}
                 <span class="code"><span class="code-in" data-len={line.text.length || 1}>{line.text.length === 0 ? " " : line.text}</span></span>
@@ -2921,22 +3083,36 @@
                   data-comment-line={absolute}
                   onclick={() => commentAt(line)}
                 >
-                  <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+                  <Icon name="message-square" size={11} />
                 </button>
               {/if}
             </div>
+            {#if wrapping && inlineIndex === absolute && inlinePanel}
+              <div
+                class="diff-inline-comment"
+                data-inline-after={inlineIndex}
+                role="presentation"
+                bind:offsetHeight={inlineHeight}
+                onkeydown={(event) => event.stopPropagation()}
+                onclick={(event) => event.stopPropagation()}
+                oncontextmenu={(event) => event.stopPropagation()}
+              >
+                {@render inlinePanel()}
+              </div>
+            {/if}
           {/each}
         {:else}
-          {#each sideRows.slice(range.start, range.end) as row, index (`s-${range.start + index}`)}
-            {@const absolute = range.start + index}
+          {#each sideRows.slice(displayRange.start, displayRange.end) as row, index (`s-${displayRange.start + index}`)}
+            {@const absolute = displayRange.start + index}
             <div
               class="side-row"
               class:span={row.span}
               class:find-hit={findSet.has(absolute)}
               class:find-current={findCurrentRow === absolute}
               data-diff-row=""
+              data-row-index={absolute}
               data-line={row.right?.index ?? row.left?.index ?? undefined}
-              style={`top:${rowTop(absolute)}px;height:${ROW_HEIGHT}px`}
+              style={wrapping ? undefined : `top:${rowTop(absolute)}px;height:${rowHeight}px`}
             >
               <!-- 占位格用 blank 而不是 empty：.empty 是全局空状态（flex + 32px 内边距），会把单元格撑到 64px，相邻行文字叠在一起。 -->
               {#if row.span && row.left?.kind === "expand" && row.left.index !== undefined && lines[row.left.index]?.expand}
@@ -2992,7 +3168,7 @@
                     data-hunk-comment={sideHunk}
                     title="给这一整块改动写一条意见"
                     onclick={() => commentHunk(sideHunk)}
-                  ><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg><span>评论此块</span></button>
+                  ><Icon name="message-square" size={12} /><span>评论此块</span></button>
                 {/if}
               {:else}
               <span
@@ -3081,7 +3257,7 @@
                       data-comment-line={row.left?.index}
                       onclick={() => commentCell(row.left)}
                     >
-                      <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+                      <Icon name="message-square" size={11} />
                     </button>
                   {/if}
                   {#if canComment(pickLineOf(row.right))}
@@ -3095,22 +3271,35 @@
                       data-comment-line={row.right?.index}
                       onclick={() => commentCell(row.right)}
                     >
-                      <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+                      <Icon name="message-square" size={11} />
                     </button>
                   {/if}
                 </span>
               {/if}
             </div>
+            {#if wrapping && inlineIndex === absolute && inlinePanel}
+              <div
+                class="diff-inline-comment split"
+                data-inline-after={inlineIndex}
+                role="presentation"
+                bind:offsetHeight={inlineHeight}
+                onkeydown={(event) => event.stopPropagation()}
+                onclick={(event) => event.stopPropagation()}
+                oncontextmenu={(event) => event.stopPropagation()}
+              >
+                {@render inlinePanel()}
+              </div>
+            {/if}
           {/each}
         {/if}
-        {#if inlineIndex !== null && inlinePanel}
+        {#if !wrapping && inlineIndex !== null && inlinePanel}
           <!-- 原位意见行：紧跟锚点行（或块标题）之后，统一视图跨整行、并排视图跨两栏。
                它不是差异文本：键盘、点击与右键都不冒泡到差异滚动区的快捷键与行选。 -->
           <div
             class="diff-inline-comment"
             class:split
             data-inline-after={inlineIndex}
-            style={`top:${(inlineIndex + 1) * ROW_HEIGHT}px`}
+            style={`top:${(inlineIndex + 1) * rowHeight}px`}
             role="presentation"
             bind:offsetHeight={inlineHeight}
             onkeydown={(event) => event.stopPropagation()}
@@ -3122,7 +3311,7 @@
         {/if}
         </div>
       </div>
-      {#if hiddenChange}
+      {#if hiddenChange && !wrapping}
         <!-- 0 高的粘性锚点钉在视口右下角，入口浮在代码上方，不占行、不挤动任何内容。 -->
         <div class="hidden-change-anchor">
           <button
@@ -3139,7 +3328,7 @@
         </div>
       {/if}
     </div>
-    {#if split}
+    {#if split && !wrapping}
       <!-- 两栏各一条横向滚动条，按代码栏（行号之后）对齐；内容是本栏的隐藏标尺，宽度由浏览器实测。 -->
       <div class="split-hbars" class:collapsed={shared || (!overflow.left && !overflow.right)} style={`padding-right:${gutter}px`} aria-hidden="true">
         <div class="split-hbar-cell">
@@ -3154,7 +3343,7 @@
         </div>
       </div>
     {/if}
-    {#if embedded && !shared && !split && trackWidth > trackView}
+    {#if embedded && !shared && !split && !wrapping && trackWidth > trackView}
       <div class="diff-hbar" aria-hidden="true" tabindex="-1" bind:this={hbar}><div style={`width:${trackWidth}px`}></div></div>
     {/if}
     {#if currentDiff.offset + currentDiff.lines.length < currentDiff.totalLines}

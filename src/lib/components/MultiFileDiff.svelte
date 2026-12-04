@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
+  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
+  import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { normalizeError } from "../errors";
   import { reuseDiffContent } from "../diff";
   import type { DiffHunk, DiffResponse, FileRow, FileSelection, LineStat, OpenedRepository, PreviewSources } from "../types";
@@ -112,6 +114,10 @@
     onHunkNav?: (nav: HunkNavReport | null) => void;
     /** 复制路径：交给外壳统一反馈；不传时用剪贴板直接写。 */
     onCopyPath?: (path: string) => void;
+    /** 复制差异/补丁文本：交给外壳统一剪贴板与 toast 反馈。 */
+    onCopyText?: (text: string, what: string) => void;
+    /** 处理多选块内的冲突文件：传入时在冲突文件块内提供「解决此文件冲突」入口。 */
+    onResolve?: (path: string) => void;
   }
 
   /** 同时在途的差异读取数：选 100 个文件也不会一次把读取通道占满。 */
@@ -168,6 +174,8 @@
     onBlame,
     onHunkNav,
     onCopyPath,
+    onCopyText,
+    onResolve,
   }: Props = $props();
 
   let scroller = $state<HTMLDivElement | null>(null);
@@ -181,11 +189,10 @@
   let hbarView = $state(0);
   let scrollTop = $state(0);
   let viewport = $state(0);
-  let ownMode = $state<"unified" | "split">("unified");
-  let mode = $derived(layout ?? ownMode);
+  let mode = $derived(layout ?? codePrefs.diffLayout);
   function setMode(next: "unified" | "split") {
     if (onLayout) onLayout(next);
-    else ownMode = next;
+    else setDiffLayout(next);
   }
   let heights = $state.raw<Record<string, number>>({});
   let collapsed = $state.raw<Set<string>>(new Set());
@@ -326,7 +333,9 @@
   function wanted(): FileRow[] {
     let start = span.start;
     while (start < span.end && tops[start] + heightList[start] <= scrollTop) start += 1;
-    return [...rows.slice(start, span.end), ...rows.slice(span.start, start).reverse()].filter((row) => !collapsed.has(selectionKey(row)));
+    return [...rows.slice(start, span.end), ...rows.slice(span.start, start).reverse()].filter(
+      (row) => !row.unmerged && !collapsed.has(selectionKey(row)),
+    );
   }
 
   function pump() {
@@ -748,6 +757,7 @@
       icon: "copy",
       run: () => {
         if (onCopyPath) onCopyPath(row.path);
+        else if (onCopyText) onCopyText(row.path, "文件路径");
         else void navigator.clipboard?.writeText(row.path).catch(() => {});
       },
     });
@@ -803,11 +813,14 @@
      命中计数与当前位置由那一块回报。滚动到别的文件后，查找跟着新的焦点文件走。 */
   let findOpen = $state(false);
   let findQuery = $state("");
+  let findCase = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
   let findStep = $state(0);
   let findDirection = $state<1 | -1>(1);
   let findCount = $state({ total: 0, cursor: -1 });
-  let findSignal = $derived(findQuery ? { query: findQuery, step: findStep, direction: findDirection } : null);
+  let findSignal = $derived(
+    findQuery ? { query: findQuery, step: findStep, direction: findDirection, caseSensitive: findCase } : null,
+  );
 
   function openFind() {
     findOpen = true;
@@ -834,6 +847,7 @@
   // 输入关键词时焦点文件会自动定位到第一处：同样不算用户滚动。
   $effect(() => {
     void findQuery;
+    void findCase;
     untrack(() => {
       spying = false;
     });
@@ -891,10 +905,10 @@
     <div class="diff-toolbar-group">
       {#if onHunkNav}
         <div class="file-nav" role="group" aria-label="跨文件切换改动">
-          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? "上一处改动（Alt ↑）"} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
+          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? `上一处改动（${ALT_LABEL} ↑）`} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
             <Icon name="chevron-up" size={15} />
           </button>
-          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? "下一处改动，跨文件连续往下（Alt ↓）"} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
+          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? `下一处改动，跨文件连续往下（${ALT_LABEL} ↓）`} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
             <Icon name="chevron-down" size={15} />
           </button>
         </div>
@@ -915,8 +929,19 @@
         <button type="button" aria-pressed={mode === "unified"} title="统一视图" onclick={() => setMode("unified")}><Icon name="rows" size={12} />统一</button>
         <button type="button" aria-pressed={mode === "split"} title="并排视图" onclick={() => setMode("split")}><Icon name="split" size={12} />并排</button>
       </div>
+      <button
+        type="button"
+        class="icon-btn sm diff-wrap-btn"
+        data-diff-wrap
+        aria-pressed={codePrefs.diffWrap}
+        aria-label="自动换行"
+        title={codePrefs.diffWrap ? "关闭自动换行" : "自动换行"}
+        onclick={toggleDiffWrap}
+      >
+        <Icon name="wrap-text" size={14} />
+      </button>
       {#if findable}
-        <button type="button" class="icon-btn sm" aria-label="在差异中查找" aria-pressed={findOpen} title="在当前文件的差异里查找（⌘/Ctrl+F）" onclick={() => (findOpen ? closeFind() : openFind())}>
+        <button type="button" class="icon-btn sm diff-find-btn" aria-label="在差异中查找" aria-pressed={findOpen} title={`在当前文件的差异里查找（${MODIFIER_LABEL} F）`} onclick={() => (findOpen ? closeFind() : openFind())}>
           <Icon name="search" size={14} />
         </button>
       {/if}
@@ -952,11 +977,29 @@
           }}
         />
         {#if findQuery}
+          <button
+            type="button"
+            class="field-clear"
+            aria-label="清除查找关键词"
+            title="清除"
+            onclick={() => {
+              findQuery = "";
+              findInput?.focus();
+            }}
+          ><Icon name="x" size={11} /></button>
           <span class="find-count" class:none={findCount.total === 0} role="status">
             {findCount.total === 0 ? "没有匹配" : `${findCount.cursor >= 0 ? `${findCount.cursor + 1}/` : ""}${findCount.total} 行`}
           </span>
         {/if}
       </div>
+      <button
+        type="button"
+        class="icon-btn sm diff-find-case"
+        aria-pressed={findCase}
+        aria-label="区分大小写"
+        title="区分大小写"
+        onclick={() => (findCase = !findCase)}
+      >Aa</button>
       <button type="button" class="icon-btn sm" aria-label="上一处匹配" title="上一处（Shift Enter）" disabled={findCount.total === 0} onclick={() => stepFind(-1)}>
         <Icon name="chevron-up" size={14} />
       </button>
@@ -968,12 +1011,14 @@
       </button>
     </div>
   {/if}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div
     class="multi-stack-scroll"
     bind:this={scroller}
     bind:clientHeight={viewport}
-    role="presentation"
-    tabindex="-1"
+    role="region"
+    aria-label="多文件差异列表"
+    tabindex="0"
     onscroll={(event) => onScroll(event.currentTarget)}
     onwheel={armSpy}
     onpointerdown={armSpy}
@@ -1027,7 +1072,7 @@
             ><Icon name="more" size={14} /></button>
             {#if onToggleViewed}
               {@const seen = viewed?.has(row.path) ?? false}
-              <label class="viewed-check" class:on={seen} class:busy={viewBusy === row.path} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? "取消已看：这个文件重新展开（V 或 Alt+M）" : "标记已看：确认当前快照后折叠，跳到下一个未看文件（V 或 Alt+M）"}>
+              <label class="viewed-check" class:on={seen} class:busy={viewBusy === row.path} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看：这个文件重新展开（V 或 ${ALT_LABEL}+M）` : `标记已看：确认当前快照后折叠，跳到下一个未看文件（V 或 ${ALT_LABEL}+M）`}>
                 <input
                   type="checkbox"
                   checked={seen}
@@ -1054,12 +1099,15 @@
                 embedded
                 scrollHost={scroller}
                 layout={mode}
+                wrap={codePrefs.diffWrap}
                 {sharedX}
                 onTrack={(reach) => setTrack(key, reach)}
                 selection={{ path: row.path, side: row.side }}
                 diff={loaded}
                 error={errors[key] ?? null}
-                loading={!loaded && !errors[key]}
+                loading={!row.unmerged && !loaded && !errors[key]}
+                conflicted={row.unmerged}
+                onResolve={onResolve ? () => onResolve(row.path) : undefined}
                 {disabled}
                 {readOnly}
                 {fullFile}
@@ -1069,6 +1117,7 @@
                 onRetry={errors[key] ? () => retry(row) : undefined}
                 onFileHistory={onFileHistory}
                 onBlame={onBlame}
+                {onCopyText}
                 onHunkOffsets={onHunkNav ? (offsets) => setHunkOffsets(key, offsets) : undefined}
                 find={findable && findOpen && focus?.path === row.path ? findSignal : null}
                 onFindCount={findable && focus?.path === row.path ? (total, cursor) => (findCount = { total, cursor }) : undefined}

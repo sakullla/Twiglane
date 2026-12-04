@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { MODIFIER_LABEL } from "../brand";
+  import { codePrefs, codeRowHeight, toggleEditorWrap } from "../code-prefs.svelte";
   import {
     encodingLabel,
     isDirty,
@@ -66,8 +67,10 @@
     onExit,
   }: Props = $props();
 
-  /** 与 .text-editor-input 的 line-height 一致：行号栏按它虚拟化。 */
-  const LINE_HEIGHT = 20;
+  /** 与 .text-editor-input 的 line-height（--code-row-height）同源：随代码字号动态同步。 */
+  let lineHeight = $derived(codeRowHeight(codePrefs.fontSize));
+  /** 自动换行上限：超出时回退为虚拟不换行以保持流畅编辑。 */
+  const EDITOR_WRAP_LIMIT = 2000;
 
   let textarea = $state<HTMLTextAreaElement | null>(null);
   let scrollTop = $state(0);
@@ -123,7 +126,59 @@
   let dirty = $derived(isDirty(session));
   let blocker = $derived(saveBlocker(session, writeLocked));
   let lineCount = $derived(draftLines.length);
-  let numbers = $derived(visibleRange(lineCount, scrollTop, viewport || 400, LINE_HEIGHT));
+  let canWrap = $derived(lineCount <= EDITOR_WRAP_LIMIT);
+  let wrapRequested = $derived(codePrefs.editorWrap);
+  let wrapFallback = $derived(wrapRequested && !canWrap);
+  let wrapping = $derived(wrapRequested && canWrap);
+  let mirror = $state<HTMLDivElement | null>(null);
+  let textareaClientWidth = $state(0);
+  let wrapHeights = $state.raw<number[]>([]);
+  let numbers = $derived(visibleRange(lineCount, scrollTop, viewport || 400, lineHeight));
+
+  function measureWrapHeights(): void {
+    const host = mirror;
+    if (!wrapping || !host) return;
+    const children = host.children;
+    const next = new Array<number>(children.length);
+    for (let i = 0; i < children.length; i += 1) {
+      const measured = Math.round((children[i] as HTMLElement).getBoundingClientRect().height);
+      next[i] = Math.max(lineHeight, measured);
+    }
+    wrapHeights = next;
+  }
+
+  $effect(() => {
+    const node = textarea;
+    if (!node) return;
+    const syncWidth = () => {
+      const width = node.clientWidth;
+      if (width !== textareaClientWidth) textareaClientWidth = width;
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    void wrapping;
+    void draftLines;
+    void textareaClientWidth;
+    void lineHeight;
+    if (!wrapping) {
+      wrapHeights = [];
+      return;
+    }
+    void tick().then(measureWrapHeights);
+  });
+
+  function lineTopOffset(row: number): number {
+    if (!wrapping) return (row - 1) * lineHeight;
+    let sum = 0;
+    for (let i = 0; i < row - 1; i += 1) sum += wrapHeights[i] ?? lineHeight;
+    return sum;
+  }
   let status = $derived.by(() => {
     if (session.saving) return "正在保存…";
     if (session.reloading) return "正在重新读取…";
@@ -170,11 +225,13 @@
     syncCaret();
     const { line: row } = cursorInfo(node.value, start, start);
     const height = node.clientHeight || 400;
-    const top = (row - 1) * LINE_HEIGHT;
-    if (top < node.scrollTop || top + LINE_HEIGHT > node.scrollTop + height - LINE_HEIGHT) {
+    const top = lineTopOffset(row);
+    const rowH = wrapping ? (wrapHeights[row - 1] ?? lineHeight) : lineHeight;
+    if (top < node.scrollTop || top + rowH > node.scrollTop + height - lineHeight) {
       node.scrollTop = Math.max(0, top - height / 2);
       scrollTop = node.scrollTop;
     }
+    if (wrapping) return;
     await tick();
     const mark = linesLayer?.querySelector<HTMLElement>(".text-editor-hit.current");
     if (!mark) return;
@@ -348,7 +405,7 @@
     node.focus({ preventScroll: true });
     node.setSelectionRange(offset, offset);
     syncCaret();
-    const top = Math.max(0, (target - 1) * LINE_HEIGHT - (align === "top" ? 0 : (node.clientHeight || 400) / 2));
+    const top = Math.max(0, lineTopOffset(target) - (align === "top" ? 0 : (node.clientHeight || 400) / 2));
     node.scrollTop = top;
     scrollTop = top;
   }
@@ -607,6 +664,20 @@
       <span class="text-editor-meta" data-edit-caret title="光标所在的行与列">行 {caret.line}，列 {caret.column}{caret.selected > 0 ? `（选中 ${caret.selected}）` : ""}</span>
       <span class="text-editor-meta" title="保存时按原文件的行尾与编码写回，不改变其他文件">{encodingLabel(session.snapshot)}</span>
       <span class="spacer"></span>
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm text-editor-wrap-btn"
+        class:on={wrapRequested}
+        data-edit-wrap
+        aria-pressed={wrapRequested}
+        aria-label="自动换行"
+        title={wrapFallback
+          ? `当前共 ${lineCount} 行，超过 ${EDITOR_WRAP_LIMIT} 行已自动回退为不换行；点击关闭自动换行偏好`
+          : wrapRequested
+            ? "关闭自动换行"
+            : "自动换行"}
+        onclick={toggleEditorWrap}
+      ><Icon name="wrap-text" size={13} /><span>换行</span></button>
       {#if returnLabel && onReturn}
         <button type="button" class="btn btn-ghost btn-sm" data-edit-return onclick={onReturn}>
           <Icon name="arrow-left" size={13} /><span>{returnLabel}</span>
@@ -655,6 +726,12 @@
         <Icon name="alert-circle" size={13} />
         <span>{session.error}</span>
         <button type="button" class="link-btn" title={blocker ?? "用同一份草稿与基线再保存一次"} disabled={blocker !== null} onclick={save}>重试保存</button>
+      </div>
+    {/if}
+    {#if wrapFallback}
+      <div class="file-note text-editor-wrap-note" role="status" data-edit-wrap-fallback>
+        <Icon name="info" size={13} />
+        <span>当前共 {lineCount} 行，超过 {EDITOR_WRAP_LIMIT} 行上限，已自动回退为不换行模式以保持流畅编辑。</span>
       </div>
     {/if}
     {#if findOpen}
@@ -759,40 +836,61 @@
         <button type="button" class="icon-btn sm" aria-label="关闭跳行" title="关闭（Esc）" onclick={closeGoto}><Icon name="x" size={14} /></button>
       </div>
     {/if}
-    <div class="text-editor-body">
+    <div class="text-editor-body" class:wrapping>
       <div class="text-editor-gutter" aria-hidden="true">
-        <div class="text-editor-numbers" style={`transform:translateY(${numbers.start * LINE_HEIGHT - scrollTop}px)`}>
-          {#each { length: numbers.end - numbers.start } as _, index (numbers.start + index)}
-            <span class:current={numbers.start + index + 1 === caret.line}>{numbers.start + index + 1}</span>
-          {/each}
-        </div>
+        {#if wrapping}
+          <div class="text-editor-numbers" style={`transform:translateY(${-scrollTop}px)`}>
+            {#each draftLines as _, index (index)}
+              <span class:current={index + 1 === caret.line} style={`height:${wrapHeights[index] ?? lineHeight}px`}>{index + 1}</span>
+            {/each}
+          </div>
+        {:else}
+          <div class="text-editor-numbers" style={`transform:translateY(${numbers.start * lineHeight - scrollTop}px)`}>
+            {#each { length: numbers.end - numbers.start } as _, index (numbers.start + index)}
+              <span class:current={numbers.start + index + 1 === caret.line}>{numbers.start + index + 1}</span>
+            {/each}
+          </div>
+        {/if}
       </div>
       <div class="text-editor-stage" class:composing>
-      <div class="text-editor-current" aria-hidden="true" style={`transform:translateY(${6 + (caret.line - 1) * LINE_HEIGHT - scrollTop}px)`}></div>
-      {#if matches.length > 0}
-        <div class="text-editor-highlight text-editor-marks" aria-hidden="true">
-          <div class="text-editor-lines" bind:this={linesLayer} style={`transform:translate(${12 - scrollLeft}px, ${6 + numbers.start * LINE_HEIGHT - scrollTop}px)`}>
+      {#if wrapping}
+        <div
+          class="text-editor-mirror"
+          bind:this={mirror}
+          aria-hidden="true"
+          style={textareaClientWidth > 0 ? `width:${textareaClientWidth}px` : "width:100%"}
+        >
+          {#each draftLines as lineText, index (index)}
+            <div class="text-editor-mirror-line">{lineText.length === 0 ? " " : lineText}</div>
+          {/each}
+        </div>
+      {:else}
+        <div class="text-editor-current" aria-hidden="true" style={`transform:translateY(${6 + (caret.line - 1) * lineHeight - scrollTop}px)`}></div>
+        {#if matches.length > 0}
+          <div class="text-editor-highlight text-editor-marks" aria-hidden="true">
+            <div class="text-editor-lines" bind:this={linesLayer} style={`transform:translate(${12 - scrollLeft}px, ${6 + numbers.start * lineHeight - scrollTop}px)`}>
+              {#each { length: numbers.end - numbers.start } as _, index (numbers.start + index)}
+                {@const parts = markParts(numbers.start + index)}
+                <div class="text-editor-line">{#if parts}{#each parts as part, slot (slot)}<span class={part.k || undefined}>{part.t}</span>{/each}{/if}</div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        <div class="text-editor-highlight" aria-hidden="true">
+          <div class="text-editor-lines" style={`transform:translate(${12 - scrollLeft}px, ${6 + numbers.start * lineHeight - scrollTop}px)`}>
             {#each { length: numbers.end - numbers.start } as _, index (numbers.start + index)}
-              {@const parts = markParts(numbers.start + index)}
-              <div class="text-editor-line">{#if parts}{#each parts as part, slot (slot)}<span class={part.k || undefined}>{part.t}</span>{/each}{/if}</div>
+              {@const at = numbers.start + index}
+              <div class="text-editor-line">{#each lineSegments(draftLines[at] ?? "", syntax.at(at)) as segment, part (part)}<span class={segment.k || undefined}>{segment.t}</span>{/each}</div>
             {/each}
           </div>
         </div>
       {/if}
-      <div class="text-editor-highlight" aria-hidden="true">
-        <div class="text-editor-lines" style={`transform:translate(${12 - scrollLeft}px, ${6 + numbers.start * LINE_HEIGHT - scrollTop}px)`}>
-          {#each { length: numbers.end - numbers.start } as _, index (numbers.start + index)}
-            {@const at = numbers.start + index}
-            <div class="text-editor-line">{#each lineSegments(draftLines[at] ?? "", syntax.at(at)) as segment, part (part)}<span class={segment.k || undefined}>{segment.t}</span>{/each}</div>
-          {/each}
-        </div>
-      </div>
       <textarea
         bind:this={textarea}
         class="text-editor-input"
         aria-label={`${name} 编辑内容`}
         aria-multiline="true"
-        wrap="off"
+        wrap={wrapping ? "soft" : "off"}
         spellcheck="false"
         autocomplete="off"
         autocapitalize="off"

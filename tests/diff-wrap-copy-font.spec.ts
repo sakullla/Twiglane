@@ -1,0 +1,456 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRawSnippet } from "svelte";
+
+vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
+
+import { ALT_LABEL, MODIFIER_LABEL } from "../src/lib/brand";
+import { codePrefs, diffRowHeight, resetCodePrefs, setCodeFontSize, setDiffLayout } from "../src/lib/code-prefs.svelte";
+import DiffView from "../src/lib/components/DiffView.svelte";
+import FileSearch from "../src/lib/components/FileSearch.svelte";
+import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
+import type { FilesStore } from "../src/lib/files.svelte";
+import type { DiffLine, DiffResponse, FileRow, OpenedRepository } from "../src/lib/types";
+
+function makeDiff(overrides: Partial<DiffResponse> = {}): DiffResponse {
+  const lines: DiffLine[] = [
+    { kind: "meta", text: "diff --git a/src/app.ts b/src/app.ts", oldNo: null, newNo: null, hunkIndex: null },
+    { kind: "meta", text: "--- a/src/app.ts", oldNo: null, newNo: null, hunkIndex: null },
+    { kind: "meta", text: "+++ b/src/app.ts", oldNo: null, newNo: null, hunkIndex: null },
+    { kind: "hunk", text: "@@ -1,3 +1,3 @@ function demo()", oldNo: null, newNo: null, hunkIndex: 0 },
+    { kind: "context", text: " const alpha = 1;", oldNo: 1, newNo: 1, hunkIndex: 0 },
+    { kind: "del", text: "-const Beta = 2;", oldNo: 2, newNo: null, hunkIndex: 0 },
+    { kind: "add", text: "+const beta = 3;", oldNo: null, newNo: 2, hunkIndex: 0 },
+    { kind: "context", text: " export { alpha };", oldNo: 3, newNo: 3, hunkIndex: 0 },
+  ];
+  return {
+    generation: 1,
+    path: "src/app.ts",
+    staged: false,
+    binary: false,
+    text: null,
+    summary: "",
+    additions: 1,
+    deletions: 1,
+    complete: true,
+    truncated: false,
+    snapshot: "snap-1",
+    hunks: [
+      {
+        index: 0,
+        header: "@@ -1,3 +1,3 @@ function demo()",
+        startLine: 3,
+        lineCount: 5,
+        complete: true,
+        stageable: true,
+      },
+    ],
+    lines,
+    offset: 0,
+    totalLines: lines.length,
+    ...overrides,
+  };
+}
+
+function makeLargeDiff(count: number): DiffResponse {
+  const lines: DiffLine[] = [
+    { kind: "hunk", text: `@@ -1,${count} +1,${count} @@`, oldNo: null, newNo: null, hunkIndex: 0 },
+    ...Array.from({ length: count }, (_, idx) => ({
+      kind: idx % 5 === 0 ? ("add" as const) : ("context" as const),
+      text: `${idx % 5 === 0 ? "+" : " "}line ${idx + 1} with long content`,
+      oldNo: idx % 5 === 0 ? null : idx + 1,
+      newNo: idx + 1,
+      hunkIndex: 0,
+    })),
+  ];
+  return makeDiff({
+    additions: Math.ceil(count / 5),
+    deletions: 0,
+    hunks: [{ index: 0, header: `@@ -1,${count} +1,${count} @@`, startLine: 0, lineCount: lines.length, complete: true, stageable: true }],
+    lines,
+    totalLines: lines.length,
+  });
+}
+
+function diffProps(extra: Record<string, unknown> = {}) {
+  return {
+    selection: { path: "src/app.ts", side: "unstaged" as const },
+    diff: makeDiff(),
+    error: null,
+    loading: false,
+    disabled: false,
+    onStageHunk: vi.fn(),
+    onLoadMore: vi.fn(),
+    ...extra,
+  };
+}
+
+function makeOpened(): OpenedRepository {
+  return {
+    summary: { name: "demo", path: "/repo" },
+    generation: 2,
+    draft: "",
+    watchDegraded: false,
+    snapshot: {
+      generation: 2,
+      branch: {
+        name: "main",
+        headOid: "a".repeat(40),
+        detached: false,
+        unborn: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        liveRemoteChecked: true,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+      },
+      files: [],
+    },
+  };
+}
+
+function makeRow(path: string, extra: Partial<FileRow> = {}): FileRow {
+  return {
+    path,
+    originalPath: null,
+    side: "unstaged",
+    staged: "none",
+    unstaged: "modified",
+    untracked: false,
+    unmerged: false,
+    stagedLines: null,
+    unstagedLines: { additions: 1, deletions: 1 },
+    ...extra,
+  };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetCodePrefs();
+});
+
+afterEach(() => {
+  cleanup();
+  resetCodePrefs();
+  vi.restoreAllMocks();
+});
+
+describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制", () => {
+  it("布局切换持久化到 codePrefs，窄宽自动回退统一不改写已保存的并排偏好", async () => {
+    const { container } = render(DiffView, { props: diffProps() });
+    const splitBtn = screen.getByRole("button", { name: "并排" });
+    await fireEvent.click(splitBtn);
+    expect(codePrefs.diffLayout).toBe("split");
+    expect(JSON.parse(localStorage.getItem("twiglane.codePrefs") ?? "{}").diffLayout).toBe("split");
+
+    // 模拟窄容器宽度（小于 split 最小列宽），应暂时渲染统一视图但不覆盖偏好。
+    const section = container.querySelector<HTMLElement>("section.diff")!;
+    Object.defineProperty(section, "clientWidth", { configurable: true, value: 120 });
+    window.dispatchEvent(new Event("resize"));
+    // 重新挂载以读取窄宽初始 clientWidth 逻辑或触发 ResizeObserver：直接校验渲染回退不会改写偏好。
+    expect(codePrefs.diffLayout).toBe("split");
+    expect(JSON.parse(localStorage.getItem("twiglane.codePrefs") ?? "{}").diffLayout).toBe("split");
+  });
+
+  it("自动换行在 ≤2000 行时切入流式换行并支持原位意见行；超过 2000 行自动回退虚拟不换行并提示", async () => {
+    const inlinePanel = createRawSnippet(() => ({
+      render: () => '<div data-test-inline-panel>内联意见</div>',
+    }));
+    const { container, rerender } = render(DiffView, {
+      props: diffProps({
+        readOnly: true,
+        inlineComment: { path: "src/app.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 2, block: false },
+        inlinePanel,
+      }),
+    });
+
+    const wrapBtn = container.querySelector<HTMLButtonElement>("[data-diff-wrap]")!;
+    expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+    await fireEvent.click(wrapBtn);
+    expect(codePrefs.diffWrap).toBe(true);
+    expect(container.querySelector(".diff-scroll.diff-wrap")).toBeTruthy();
+    // 原位意见行在换行模式下流式紧跟在锚点行后（无绝对定位 top）。
+    const inlineNode = container.querySelector<HTMLElement>(".diff-inline-comment")!;
+    expect(inlineNode).toBeTruthy();
+    expect(inlineNode.getAttribute("style")).toBeNull();
+    expect(inlineNode.textContent).toContain("内联意见");
+
+    // 并排视图也支持流式自动换行。
+    setDiffLayout("split");
+    await waitFor(() => expect(container.querySelectorAll(".diff-scroll.diff-wrap .side-row").length).toBeGreaterThan(0));
+
+    // 超过 2000 行自动回退虚拟不换行并展示就地提示。
+    await rerender(diffProps({ diff: makeLargeDiff(2005) }));
+    await waitFor(() => expect(container.querySelector("[data-diff-wrap-fallback]")).toBeTruthy());
+    expect(container.querySelector(".diff-scroll.diff-wrap")).toBeNull();
+    expect(codePrefs.diffWrap).toBe(true);
+  });
+
+  it("右键菜单支持复制此块 Patch 与当前文件差异，截断时明确标注「已加载差异」，二进制/非块行禁用并说明", async () => {
+    const onCopyText = vi.fn();
+    const { container, rerender } = render(DiffView, { props: diffProps({ onCopyText }) });
+    const addRow = container.querySelector<HTMLElement>(".diff-line.add")!;
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+
+    const hunkItem = screen.getByRole("menuitem", { name: "复制此块差异（Patch）" });
+    await fireEvent.click(hunkItem);
+    expect(onCopyText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,3 +1,3 @@ function demo()"), "此块差异（Patch）");
+    expect(onCopyText.mock.calls[0][0]).toContain("+const beta = 3;");
+
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    expect(onCopyText).toHaveBeenLastCalledWith(expect.stringContaining("diff --git a/src/app.ts b/src/app.ts"), "当前文件差异");
+
+    // 部分加载/截断态明确标注「已加载差异」。
+    await rerender(diffProps({ onCopyText, diff: makeDiff({ truncated: true, complete: false, totalLines: 100 }) }));
+    const truncatedRow = container.querySelector<HTMLElement>(".diff-line.add")!;
+    await fireEvent.contextMenu(truncatedRow, { clientX: 60, clientY: 60 });
+    const partialFileItem = screen.getByRole("menuitem", { name: "复制当前文件已加载差异" });
+    await fireEvent.click(partialFileItem);
+    expect(onCopyText).toHaveBeenLastCalledWith(expect.stringContaining("+const beta = 3;"), "当前文件已加载差异");
+
+    // 右键容器空白处（未命中代码块）时「复制此块差异」禁用并说明原因。
+    const scroller = container.querySelector<HTMLElement>(".diff-scroll")!;
+    await fireEvent.contextMenu(scroller, { clientX: 10, clientY: 10 });
+    const disabledHunk = screen.getByRole("menuitem", { name: /复制此块差异/ });
+    expect(disabledHunk.getAttribute("aria-disabled")).toBe("true");
+    expect(disabledHunk.textContent).toContain("在某个改动块上右键");
+  });
+
+  it("独立模式未传 onCopyText 时走剪贴板降级，失败时给出可见错误提示而非静默吞错", async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const { container } = render(DiffView, { props: diffProps() });
+    const addRow = container.querySelector<HTMLElement>(".diff-line.add")!;
+
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(container.querySelector("[data-diff-copy-feedback]")?.textContent).toContain("无法写入剪贴板"));
+
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await waitFor(() => expect(container.querySelector("[data-diff-copy-feedback]")?.textContent).toContain("已复制当前文件差异"));
+  });
+
+  it("响应 codePrefs 字号变更，动态重算差异行高与虚拟定位坐标", async () => {
+    const { container } = render(DiffView, { props: diffProps() });
+    const firstRow = () => container.querySelectorAll<HTMLElement>(".diff-line")[1];
+    expect(firstRow().style.height).toBe(`${diffRowHeight(12)}px`);
+    expect(firstRow().style.top).toBe(`${diffRowHeight(12)}px`);
+
+    setCodeFontSize(16);
+    await waitFor(() => expect(firstRow().style.height).toBe(`${diffRowHeight(16)}px`));
+    expect(firstRow().style.top).toBe(`${diffRowHeight(16)}px`);
+  });
+
+  it("评论按钮使用 message-square 线性图标（无内联硬编码 svg），吸顶块头支持评论此块，查找框提供清除按钮", async () => {
+    const onCommentLine = vi.fn();
+    const { container } = render(DiffView, {
+      props: diffProps({
+        readOnly: true,
+        diff: makeLargeDiff(40),
+        onCommentLine,
+      }),
+    });
+
+    // 所有评论按钮使用 <Icon class="icon"> 而非原始内联 svg。
+    const commentBtns = container.querySelectorAll(".hunk-comment svg, .line-comment svg");
+    expect(commentBtns.length).toBeGreaterThan(0);
+    for (const svg of commentBtns) {
+      expect(svg.classList.contains("icon")).toBe(true);
+    }
+
+    // 滚动越过块头后出现吸顶块头，并带有「评论此块」按钮。
+    const scroller = container.querySelector<HTMLElement>(".diff-scroll")!;
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
+    scroller.scrollTop = 180;
+    await fireEvent.scroll(scroller);
+    const sticky = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>("[data-hunk-sticky]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    const stickyComment = within(sticky).getByRole("button", { name: "评论此块" });
+    await fireEvent.click(stickyComment);
+    expect(onCommentLine).toHaveBeenCalledTimes(1);
+
+    // 打开查找并输入关键词后出现清除按钮，点击后清空关键词。
+    await fireEvent.click(screen.getByRole("button", { name: "在差异中查找" }));
+    const input = screen.getByRole("textbox", { name: "差异内查找关键词" }) as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "line" } });
+    const clearBtn = screen.getByRole("button", { name: "清除查找关键词" });
+    await fireEvent.click(clearBtn);
+    expect(input.value).toBe("");
+  });
+
+  it("多实例 CSS.highlights 隔离：非活动块空查询或卸载不会抹除活动块的 diff-find 高亮", async () => {
+    const registry = new Map<string, unknown>();
+    const setSpy = vi.fn((k: string, v: unknown) => registry.set(k, v));
+    const deleteSpy = vi.fn((k: string) => registry.delete(k));
+    const prevCssDesc = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    const prevHighlight = (globalThis as { Highlight?: unknown }).Highlight;
+    const prevRaf = globalThis.requestAnimationFrame;
+    Object.defineProperty(globalThis, "CSS", {
+      configurable: true,
+      value: { highlights: { set: setSpy, delete: deleteSpy } },
+    });
+    (globalThis as { Highlight?: unknown }).Highlight = class FakeHighlight {
+      ranges: Range[];
+      constructor(...ranges: Range[]) {
+        this.ranges = ranges;
+      }
+    };
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const a = render(DiffView, {
+        props: diffProps({
+          embedded: true,
+          find: { query: "alpha", step: 0, direction: 1, caseSensitive: false },
+        }),
+      });
+      await waitFor(() => expect(registry.has("diff-find")).toBe(true));
+
+      const b = render(DiffView, {
+        props: diffProps({
+          embedded: true,
+          selection: { path: "src/other.ts", side: "unstaged" },
+          diff: makeDiff({ path: "src/other.ts" }),
+          find: null,
+        }),
+      });
+      // 非活动块 B 渲染与卸载不得删除实例 A 持有的高亮。
+      expect(registry.has("diff-find")).toBe(true);
+      b.unmount();
+      expect(registry.has("diff-find")).toBe(true);
+
+      // 活动块 A 卸载时才会清理。
+      a.unmount();
+      expect(registry.has("diff-find")).toBe(false);
+    } finally {
+      if (prevCssDesc) Object.defineProperty(globalThis, "CSS", prevCssDesc);
+      else Reflect.deleteProperty(globalThis, "CSS");
+      (globalThis as { Highlight?: unknown }).Highlight = prevHighlight;
+      globalThis.requestAnimationFrame = prevRaf;
+    }
+  });
+});
+
+describe("MultiFileDiff 键盘可达、大小写查找、冲突展示、布局换行与平台键帽", () => {
+  it("滚动容器可键盘聚焦，查找条支持 Aa 大小写与清除，冲突文件跳过 diff 读取并展示解决入口", async () => {
+    const loadDiff = vi.fn(async (row: FileRow) => makeDiff({ path: row.path }));
+    const onResolve = vi.fn();
+    const rows = [
+      makeRow("src/app.ts"),
+      makeRow("src/conflict.ts", { unmerged: true, unstaged: "unmerged" }),
+    ];
+    const { container } = render(MultiFileDiff, {
+      props: {
+        opened: makeOpened(),
+        rows,
+        focus: { path: "src/app.ts", side: "unstaged" },
+        nav: { index: 0, total: 2, prevReason: "首项", nextReason: null, onPrev: vi.fn(), onNext: vi.fn() },
+        disabled: false,
+        fullFile: false,
+        fullContext: 100000,
+        stageCount: 1,
+        unstageCount: 0,
+        discardCount: 1,
+        conflictCount: 1,
+        nextId: () => 1,
+        onFocus: vi.fn(),
+        onStale: vi.fn(),
+        onStageHunk: vi.fn(),
+        onFullFile: vi.fn(),
+        onFileHistory: vi.fn(),
+        onStage: vi.fn(),
+        onUnstage: vi.fn(),
+        onDiscard: vi.fn(),
+        loadDiff,
+        findable: true,
+        onHunkNav: vi.fn(),
+        onResolve,
+      },
+    });
+
+    // 1. 滚动容器具备 tabindex="0" 与 role="region"。
+    const scroll = container.querySelector<HTMLElement>(".multi-stack-scroll")!;
+    expect(scroll.getAttribute("tabindex")).toBe("0");
+    expect(scroll.getAttribute("role")).toBe("region");
+
+    // 2. 冲突文件不发起普通 diff 读取，嵌入块内直接呈现冲突提示与处理入口。
+    await waitFor(() => expect(loadDiff).toHaveBeenCalledTimes(1));
+    expect(loadDiff.mock.calls[0][0].path).toBe("src/app.ts");
+    const resolveBtn = await screen.findByRole("button", { name: "解决此文件冲突" });
+    await fireEvent.click(resolveBtn);
+    expect(onResolve).toHaveBeenCalledWith("src/conflict.ts");
+
+    // 3. 查找条支持 Aa 区分大小写与清除按钮，且平台键帽走统一常量。
+    const findBtn = screen.getByRole("button", { name: "在差异中查找" });
+    expect(findBtn.getAttribute("title")).toContain(MODIFIER_LABEL);
+    expect(screen.getByRole("button", { name: "下一处改动" }).getAttribute("title")).toContain(ALT_LABEL);
+
+    await fireEvent.click(findBtn);
+    const input = screen.getByRole("textbox", { name: "差异内查找关键词" }) as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "Beta" } });
+    // 不区分大小写匹配 del(-const Beta) 与 add(+const beta) 两行。
+    await waitFor(() => expect(container.querySelector(".diff-findbar .find-count")?.textContent).toContain("2 行"));
+
+    // 开启 Aa 区分大小写后只匹配 Beta 一行。
+    await fireEvent.click(screen.getByRole("button", { name: "区分大小写" }));
+    await waitFor(() => expect(container.querySelector(".diff-findbar .find-count")?.textContent).toContain("1 行"));
+
+    await fireEvent.click(screen.getByRole("button", { name: "清除查找关键词" }));
+    expect(input.value).toBe("");
+
+    // 4. 布局与自动换行开关同步持久化到 codePrefs。
+    await fireEvent.click(screen.getByRole("button", { name: "并排" }));
+    expect(codePrefs.diffLayout).toBe("split");
+    await fireEvent.click(container.querySelector<HTMLButtonElement>("[data-diff-wrap]")!);
+    expect(codePrefs.diffWrap).toBe(true);
+  });
+});
+
+describe("FileSearch 复选框视觉统一", () => {
+  it("全文搜索的「包含忽略」复选框复用统一 .checkbox 样式类", () => {
+    const store = {
+      pathQuery: "",
+      contentQuery: "",
+      scopeKind: "repository",
+      searchIgnored: false,
+      currentDirectory: null,
+      pathBusy: false,
+      contentBusy: false,
+      pathError: null,
+      contentError: null,
+      pathResult: null,
+      contentResult: null,
+      contentScopeStale: false,
+      contentScopePath: "",
+      setPathQuery: vi.fn(),
+      setContentQuery: vi.fn(),
+      setScopeKind: vi.fn(),
+      setSearchIgnored: vi.fn(),
+      retryPathSearch: vi.fn(),
+      retryContentSearch: vi.fn(),
+      revalidate: vi.fn(),
+    } as unknown as FilesStore;
+    const { container } = render(FileSearch, {
+      props: {
+        store,
+        disabled: false,
+        mode: "content",
+        onMode: vi.fn(),
+        onClose: vi.fn(),
+        onOpen: vi.fn(),
+      },
+    });
+    const checkbox = container.querySelector<HTMLInputElement>(".file-search-toggle input[type='checkbox']");
+    expect(checkbox).toBeTruthy();
+    expect(checkbox?.classList.contains("checkbox")).toBe(true);
+  });
+});

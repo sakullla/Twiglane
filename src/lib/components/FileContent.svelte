@@ -2,6 +2,7 @@
   import { tick, untrack } from "svelte";
   import { api } from "../api";
   import { MODIFIER_LABEL } from "../brand";
+  import { codePrefs, codeRowHeight } from "../code-prefs.svelte";
   import { fileTone, matchSnippet } from "../file-kind";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { normalizeError } from "../errors";
@@ -130,8 +131,8 @@
     toAbsolute,
   }: Props = $props();
 
-  /** 与 components.css 的 .file-line 行高一致：虚拟窗口按它算，行号与代码同高。 */
-  const ROW_HEIGHT = 20;
+  /** 与 components.css 的 --code-row-height 同步：虚拟窗口按它算，行号与代码同高。 */
+  let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
   /** 距离已读末尾不足这么多行时自动续读：滚动到底之前就把下一页接上。 */
   const PREFETCH_ROWS = 40;
   /** 换行模式下不做虚拟化：超过这个行数只提示，不把整份文件排进 DOM。 */
@@ -332,7 +333,7 @@
    */
   function readingLine(): number | null {
     if (wrap || view !== "source" || (isMarkdown && documentMode === "preview")) return null;
-    const top = Math.floor(scrollTop / ROW_HEIGHT) + 1;
+    const top = Math.floor(scrollTop / rowHeight) + 1;
     return top > 1 ? top : null;
   }
 
@@ -422,7 +423,7 @@
   const codeTexts = $derived(lines);
   const ruler = $derived(codeRuler(codeTexts));
   const codeSize = $derived(codeContentSize(codeTexts));
-  let range = $derived(visibleRange(lines.length, scrollTop, viewport, ROW_HEIGHT));
+  let range = $derived(visibleRange(lines.length, scrollTop, viewport, rowHeight));
   let canWrap = $derived(lines.length <= WRAP_LIMIT);
 
   trackCodeScroll(
@@ -488,7 +489,7 @@
         pageOffset = (append ? pageOffset : offset) + window.dropped;
         if (append && window.dropped > 0) {
           allSelected = false;
-          scrollTop = Math.max(0, scrollTop - window.dropped * ROW_HEIGHT);
+          scrollTop = Math.max(0, scrollTop - window.dropped * rowHeight);
           if (scroller) scroller.scrollTop = scrollTop;
         }
         hasMore = page.hasMore;
@@ -632,7 +633,7 @@
 
   function saveSourcePosition(): void {
     if (!path || !content || content.kind !== "text") return;
-    const line = pageOffset + Math.floor(scrollTop / ROW_HEIGHT) + 1;
+    const line = pageOffset + Math.floor(scrollTop / rowHeight) + 1;
     documentSession.remember(documentSource, {
       mode: "source",
       source: { line, top: scrollTop },
@@ -649,7 +650,7 @@
     const repository = opened.summary.path;
     const source = { revision: "worktree", path };
     const version = content.version ?? null;
-    const line = pageOffset + Math.floor(scrollTop / ROW_HEIGHT) + 1;
+    const line = pageOffset + Math.floor(scrollTop / rowHeight) + 1;
     const top = scrollTop;
     const commit = () => {
       // The captured checkout identity remains authoritative even after the UI switches repositories.
@@ -718,7 +719,7 @@
   /** 保存的 top 与行号是否还落在同一分页坐标里：页面起点变了就只按行恢复。 */
   function alignedSourceTop(line: number, top: number): boolean {
     if (top <= 0 || wrap) return false;
-    return pageOffset + Math.floor(top / ROW_HEIGHT) + 1 === line;
+    return pageOffset + Math.floor(top / rowHeight) + 1 === line;
   }
 
   /*
@@ -767,7 +768,7 @@
     scrollTop = target.scrollTop;
     queueSaveSourcePosition();
     if (!hasMore || loading || loadingMore || error || viewport <= 0) return;
-    if (scrollTop + viewport >= (lines.length - PREFETCH_ROWS) * ROW_HEIGHT) void loadMore();
+    if (scrollTop + viewport >= (lines.length - PREFETCH_ROWS) * rowHeight) void loadMore();
   }
 
   /** 跳到指定行：目标不在已加载页时按偏移重新读取，而不是只滚动 DOM。 */
@@ -792,7 +793,7 @@
     }
     const index = line - 1 - pageOffset;
     if (index < 0) return;
-    const next = Math.max(0, index * ROW_HEIGHT - (viewport || 400) / 2);
+    const next = Math.max(0, index * rowHeight - (viewport || 400) / 2);
     scrollTop = next;
     if (scroller) scroller.scrollTop = next;
   }
@@ -1697,7 +1698,7 @@
           onscroll={onCodeScroll}
           bind:clientHeight={viewport}
         >
-          <div class="virtual-space" style={`height:${lines.length * ROW_HEIGHT}px`}>
+          <div class="virtual-space" style={`height:${lines.length * rowHeight}px`}>
             <div class="code-ruler" aria-hidden="true">{#each ruler as line, i (i)}<span data-text={line.text} style={rulerPadding(line)}></span>{/each}</div>
             <div class="code-stage">
               {#each lines.slice(range.start, range.end) as line, index (`${pageOffset}-${range.start + index}`)}
@@ -1707,7 +1708,7 @@
                   class="diff-line file-line"
                   class:hit={hitLine === no}
                   data-file-line={no}
-                  style={`top:${absolute * ROW_HEIGHT}px;height:${ROW_HEIGHT}px`}
+                  style={`top:${absolute * rowHeight}px;height:${rowHeight}px`}
                 >
                   <span class="ln" aria-hidden="true">{no}</span>
                   <span class="code"><span class="code-in" data-len={line.length || 1}>{#each segmentsAt(absolute) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span></span>

@@ -2,6 +2,7 @@
   import { onDestroy, untrack, type Snippet } from "svelte";
   import { LatestReadQueue } from "../latest-read";
   import { api, type HistoryFilters } from "../api";
+  import { MODIFIER_LABEL } from "../brand";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import {
@@ -248,6 +249,37 @@
     }
   }
 
+  /** 单提交右键「复制完整提交说明」：已加载详情直接复用，否则按需读取（含 stale 重试）；失败绝不写入残缺摘要。 */
+  async function copyFullCommitMessage(commit: HistoryCommit) {
+    if (detail?.commit.oid === commit.oid) {
+      await copyText(detail.body || commit.summary, "完整提交说明");
+      return;
+    }
+    const repo = opened.summary.path;
+    let gen = opened.generation;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const fetched = await api.commitDetail(repo, commit.oid, null, gen, nextId());
+        await copyText(fetched.body || commit.summary, "完整提交说明");
+        return;
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (
+          attempt === 0 &&
+          failure.code === "stale" &&
+          failure.generation !== undefined &&
+          failure.generation !== gen
+        ) {
+          onGeneration(failure.generation);
+          gen = failure.generation;
+          continue;
+        }
+        onFailure(failure);
+        return;
+      }
+    }
+  }
+
   function writeReason(): string | undefined {
     return disabled ? "正在读取或写入，稍后再试" : undefined;
   }
@@ -355,6 +387,7 @@
           { id: "hash", label: "复制提交哈希", icon: "copy", run: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`) },
           { id: "short-summary", label: "复制短哈希 + 摘要", icon: "copy", run: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要") },
           { id: "summary", label: "复制提交说明", icon: "copy", run: () => void copyText(commit.summary, "提交说明") },
+          { id: "full-message", label: "复制完整提交说明", icon: "copy", run: () => void copyFullCommitMessage(commit) },
         ];
     menu = { x: point.x, y: point.y, entries, label: ordered.length > 1 ? `已选 ${ordered.length} 个提交的操作` : `提交 ${shortOid(commit.oid)} 的操作` };
   }
@@ -2391,7 +2424,7 @@
                             unionCollapsedDirs = next;
                           }}
                         >
-                          <Icon name="chevron-down" size={13} class={item.collapsed ? "" : "flip"} />
+                          <Icon name={item.collapsed ? "chevron-right" : "chevron-down"} size={13} />
                           <span>{#each matchParts(item.label, unionFilter) as part, partIndex (partIndex)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                           <span class="count">{item.count}</span>
                         </button>
@@ -2732,7 +2765,7 @@
                             collapsedDirs = next;
                           }}
                         >
-                          <Icon name="chevron-down" size={13} class={item.collapsed ? "" : "flip"} />
+                          <Icon name={item.collapsed ? "chevron-right" : "chevron-down"} size={13} />
                           <span>{#each matchParts(item.label, fileFilter) as part, partIndex (partIndex)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                           <span class="count">{item.count}</span>
                         </button>
@@ -2820,6 +2853,7 @@
                 }}
                 {fileNav}
                 {onHunkNav}
+                onCopyText={(text, what) => void copyText(text, what)}
               />
             {/if}
           </div>
@@ -2830,7 +2864,7 @@
         <div class="empty" role="status">
           <span class="empty-icon"><Icon name="commit" size={24} /></span>
           <strong>未选择提交</strong>
-          <p>选择左侧一条记录查看文件和差异；按住 Ctrl 或 Shift 多选，可看几个提交合起来的最终结果。</p>
+          <p>选择左侧一条记录查看文件和差异；按住 {MODIFIER_LABEL} 或 Shift 多选，可看几个提交合起来的最终结果。</p>
         </div>
       {:else if !loading && !refreshing && !detailError}
         <!-- 列表是空的（没有匹配、读取失败或分支还没有提交）：原因与恢复入口已经在左侧，

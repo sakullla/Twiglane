@@ -281,6 +281,7 @@
       <label class="file-search-toggle" title="只影响本次搜索，不会改动忽略规则">
         <input
           type="checkbox"
+          class="checkbox"
           checked={store.searchIgnored}
           onchange={(event) => store.setSearchIgnored((event.currentTarget as HTMLInputElement).checked)}
         />

@@ -35,6 +35,7 @@ vi.mock("../src/lib/api", () => ({
 const cancelHighlight = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => cancelHighlight) }));
 import FileContent from "../src/lib/components/FileContent.svelte";
+import { codeRowHeight, resetCodePrefs, setCodeFontSize } from "../src/lib/code-prefs.svelte";
 import { resetSyntaxPrefs } from "../src/lib/syntax/prefs.svelte";
 import { createFileEditor } from "../src/lib/file-editor.svelte";
 import type {
@@ -1325,5 +1326,28 @@ describe("代码区右键菜单", () => {
     expect(onSearchRepository).toHaveBeenCalledWith("");
     await codeMenu(container, 1, "查看改动");
     expect(onOpenDiff).toHaveBeenCalledWith("src/App.ts", "unstaged");
+  });
+});
+
+describe("代码字号与动态行高联动", () => {
+  afterEach(() => {
+    resetCodePrefs();
+  });
+
+  it("修改 codePrefs.fontSize 后动态重算虚拟滚动总高度与行定位坐标", async () => {
+    repositoryFileContent.mockResolvedValue(text());
+    const { container } = render(FileContent, { props: props() as never });
+    await waitFor(() => expect(container.querySelector('[data-file-line="2"]')).toBeTruthy());
+
+    const row2 = () => container.querySelector<HTMLElement>('[data-file-line="2"]')!;
+    const space = () => container.querySelector<HTMLElement>(".virtual-space")!;
+    expect(row2().style.height).toBe(`${codeRowHeight(12)}px`);
+    expect(row2().style.top).toBe(`${codeRowHeight(12)}px`);
+    expect(space().style.height).toBe(`${3 * codeRowHeight(12)}px`);
+
+    setCodeFontSize(18);
+    await waitFor(() => expect(row2().style.height).toBe(`${codeRowHeight(18)}px`));
+    expect(row2().style.top).toBe(`${codeRowHeight(18)}px`);
+    expect(space().style.height).toBe(`${3 * codeRowHeight(18)}px`);
   });
 });

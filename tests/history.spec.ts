@@ -1511,6 +1511,7 @@ describe("历史面板", () => {
       "复制提交哈希",
       "复制短哈希 + 摘要",
       "复制提交说明",
+      "复制完整提交说明",
     ]);
     // 复制类菜单项：菜单随点击收起，成功要说明复制了什么。
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -3317,5 +3318,142 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "base change" })).toBeTruthy();
     });
+  });
+
+  it("单提交右键「复制完整提交说明」：已加载详情直接复用，未加载按需读取并处理 stale 重试，失败不写入残缺摘要", async () => {
+    const c0 = commit(0, { summary: "feat: first summary" });
+    const c1 = commit(1, { summary: "fix: second summary" });
+    const full0 = "feat: first summary\n\n第一条完整正文。";
+    const full1 = "fix: second summary\n\n第二条完整正文。";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const onNotice = vi.fn();
+    const onFailure = vi.fn();
+    const onGeneration = vi.fn();
+
+    historyPage.mockResolvedValue({
+      generation: 3,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [c0, c1],
+    });
+    let secondCalls = 0;
+    commitDetail.mockImplementation(async (_repo: string, oid: string) => {
+      if (oid === c0.oid) {
+        return {
+          generation: 3,
+          commit: c0,
+          body: full0,
+          root: false,
+          merge: false,
+          selectedParent: c0.parents[0] ?? null,
+          files: [{ path: "src/lib/a.ts", originalPath: null, status: "modified", additions: 1, deletions: 0, binary: false }],
+        };
+      }
+      secondCalls += 1;
+      if (secondCalls === 1) {
+        // 选中时触发的详情加载先挂起或慢于右键点击；这里模拟第一次按需拉取遇到 stale。
+        throw { code: "stale", message: "仓库状态已更新", generation: 5 };
+      }
+      return {
+        generation: 5,
+        commit: c1,
+        body: full1,
+        root: false,
+        merge: false,
+        selectedParent: c1.parents[0] ?? null,
+        files: [],
+      };
+    });
+
+    render(HistoryPanel, { props: { ...panelProps(), onNotice, onFailure, onGeneration } });
+    await screen.findByRole("heading", { name: "feat: first summary" });
+
+    // 1. 当前提交详情已加载：直接复用 detail.body，不额外请求 commitDetail。
+    const callsBefore = commitDetail.mock.calls.length;
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /feat: first summary/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(full0));
+    expect(onNotice).toHaveBeenCalledWith("已复制完整提交说明");
+    expect(commitDetail.mock.calls.length).toBe(callsBefore);
+
+    // 2. 右键未加载详情的另一提交：按需拉取 commitDetail（支持 stale generation 重试）后写入完整正文。
+    writeText.mockClear();
+    onNotice.mockClear();
+    // 阻断背景选中加载，让菜单点击触发的按需读取自行完成 stale → 重试。
+    let resolveBg: ((val: unknown) => void) | null = null;
+    commitDetail.mockReset();
+    commitDetail
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveBg = resolve; }))
+      .mockRejectedValueOnce({ code: "stale", message: "stale", generation: 6 })
+      .mockResolvedValueOnce({
+        generation: 6,
+        commit: c1,
+        body: full1,
+        root: false,
+        merge: false,
+        selectedParent: null,
+        files: [],
+      });
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /fix: second summary/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(full1));
+    expect(onGeneration).toHaveBeenCalledWith(6);
+    expect(onNotice).toHaveBeenCalledWith("已复制完整提交说明");
+    const finishBg = resolveBg as ((val: unknown) => void) | null;
+    finishBg?.({ generation: 6, commit: c1, body: full1, root: false, merge: false, selectedParent: null, files: [] });
+
+    // 3. 拉取失败时报错且绝不写入残缺摘要。
+    writeText.mockClear();
+    onFailure.mockClear();
+    commitDetail.mockReset();
+    commitDetail.mockRejectedValue({ code: "git_failed", message: "读取提交详情失败" });
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /feat: first summary/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await waitFor(() => expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ message: "读取提交详情失败" })));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("提交变更文件按目录分组时折叠箭头方向统一（折叠向右、展开向下）", async () => {
+    const c0 = commit(0, { summary: "dir arrows" });
+    historyPage.mockResolvedValue({
+      generation: 3,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [c0],
+    });
+    commitDetail.mockResolvedValue({
+      generation: 3,
+      commit: c0,
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: null,
+      files: [
+        { path: "src/lib/a.ts", originalPath: null, status: "modified", additions: 1, deletions: 0, binary: false },
+        { path: "docs/b.md", originalPath: null, status: "added", additions: 2, deletions: 0, binary: false },
+      ],
+    });
+    render(HistoryPanel, { props: panelProps() });
+    await screen.findByRole("heading", { name: "dir arrows" });
+
+    const dirModeBtn = within(screen.getByRole("group", { name: "文件排列" })).getByRole("button", { name: "目录" });
+    await fireEvent.click(dirModeBtn);
+    const dirBtn = await screen.findByRole("button", { name: /src\/lib/ });
+    expect(dirBtn.getAttribute("aria-expanded")).toBe("true");
+    // 展开向下：chevron-down 路径，不使用反转 .flip。
+    expect(dirBtn.querySelector("svg")?.classList.contains("flip")).toBe(false);
+    expect(dirBtn.querySelector("svg path")?.getAttribute("d")).toBe("m6 9 6 6 6-6");
+
+    await fireEvent.click(dirBtn);
+    expect(dirBtn.getAttribute("aria-expanded")).toBe("false");
+    // 折叠向右：chevron-right 路径。
+    expect(dirBtn.querySelector("svg path")?.getAttribute("d")).toBe("m9 18 6-6-6-6");
   });
 });

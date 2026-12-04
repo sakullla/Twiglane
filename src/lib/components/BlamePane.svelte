@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
+  import { ALT_LABEL } from "../brand";
+  import { codePrefs, codeRowHeight } from "../code-prefs.svelte";
   import {
     blameAuthors,
     blameGroups,
@@ -73,7 +75,7 @@
     embedded = false,
   }: Props = $props();
 
-  const ROW = 20;
+  let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
   const OVERSCAN = 24;
   const INFO_WIDTH = 248;
   const NO_WIDTH = 56;
@@ -195,8 +197,8 @@
   let scroller = $state<HTMLDivElement | null>(null);
   let scrollTop = $state(0);
   let viewport = $state(0);
-  let first = $derived(Math.max(1, Math.floor(scrollTop / ROW) + 1 - OVERSCAN));
-  let last = $derived(Math.min(total, Math.ceil((scrollTop + Math.max(viewport, 400)) / ROW) + OVERSCAN));
+  let first = $derived(Math.max(1, Math.floor(scrollTop / rowHeight) + 1 - OVERSCAN));
+  let last = $derived(Math.min(total, Math.ceil((scrollTop + Math.max(viewport, 400)) / rowHeight) + OVERSCAN));
   let rowsShown = $derived.by(() => {
     const out: number[] = [];
     for (let no = first; no <= last; no += 1) out.push(no);
@@ -241,11 +243,11 @@
   function reveal(no: number, how: "center" | "nearest") {
     const host = scroller;
     if (!host) return;
-    const top = (no - 1) * ROW;
+    const top = (no - 1) * rowHeight;
     const height = host.clientHeight;
     if (how === "center") host.scrollTop = Math.max(0, top - Math.floor(height / 3));
-    else if (top < host.scrollTop + ROW) host.scrollTop = Math.max(0, top - ROW);
-    else if (top + ROW > host.scrollTop + height - ROW) host.scrollTop = top + 2 * ROW - height;
+    else if (top < host.scrollTop + rowHeight) host.scrollTop = Math.max(0, top - rowHeight);
+    else if (top + rowHeight > host.scrollTop + height - rowHeight) host.scrollTop = top + 2 * rowHeight - height;
     scrollTop = host.scrollTop;
   }
 
@@ -259,7 +261,7 @@
   function stepGroup(direction: 1 | -1) {
     if (groups.length === 0) return;
     const host = scroller;
-    const from = cursor ?? (host ? Math.floor(host.scrollTop / ROW) + 1 : 1);
+    const from = cursor ?? (host ? Math.floor(host.scrollTop / rowHeight) + 1 : 1);
     const at = owner[from] ?? -1;
     const next = at < 0 ? (direction > 0 ? 0 : groups.length - 1) : cursor === null && direction > 0 ? at + 1 : at + direction;
     if (next < 0 || next >= groups.length) return;
@@ -320,6 +322,7 @@
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let leaveTimer: ReturnType<typeof setTimeout> | undefined;
   let cardReturn: HTMLElement | null = null;
+  let cardSerial = 0;
 
   function rectOf(node: HTMLElement) {
     const rect = node.getBoundingClientRect();
@@ -330,18 +333,24 @@
     clearTimeout(hoverTimer);
     clearTimeout(leaveTimer);
     if (pinned) cardReturn = anchor;
+    const token = ++cardSerial;
     card = { commit, line: no, rect: rectOf(anchor), pinned };
     cardPos = null;
     void loadCardData(commit);
-    void tick().then(placeCard);
+    void tick().then(() => {
+      placeCard();
+      if (pinned && cardSerial === token && card?.pinned) cardNode?.focus({ preventScroll: true });
+    });
   }
 
   function closeCard(refocus = false) {
     clearTimeout(hoverTimer);
     clearTimeout(leaveTimer);
+    cardSerial += 1;
     const back = card?.pinned ? cardReturn : null;
     card = null;
     cardPos = null;
+    cardReturn = null;
     if (refocus) (back?.isConnected && back.tabIndex >= 0 ? back : scroller)?.focus({ preventScroll: true });
   }
 
@@ -519,10 +528,10 @@
     if ((key === "Enter" || key === " ") && target?.closest("button")) return;
     if (key === "ArrowDown") {
       event.preventDefault();
-      moveCursor(cursor === null ? Math.floor(scrollTop / ROW) + 1 : cursor + 1);
+      moveCursor(cursor === null ? Math.floor(scrollTop / rowHeight) + 1 : cursor + 1);
     } else if (key === "ArrowUp") {
       event.preventDefault();
-      moveCursor(cursor === null ? Math.floor(scrollTop / ROW) + 1 : cursor - 1);
+      moveCursor(cursor === null ? Math.floor(scrollTop / rowHeight) + 1 : cursor - 1);
     } else if (key === "]") {
       event.preventDefault();
       stepGroup(1);
@@ -641,8 +650,8 @@
       {/if}
     {/if}
     <div class="blame-head-actions">
-      <button type="button" class="icon-btn sm" aria-label="上一段提交" title="上一段提交（[ 或 Alt ↑）" disabled={!canPrev} onclick={() => stepGroup(-1)}><Icon name="chevron-up" size={14} /></button>
-      <button type="button" class="icon-btn sm" aria-label="下一段提交" title="下一段提交（] 或 Alt ↓）" disabled={!canNext} onclick={() => stepGroup(1)}><Icon name="chevron-down" size={14} /></button>
+      <button type="button" class="icon-btn sm" aria-label="上一段提交" title={`上一段提交（[ 或 ${ALT_LABEL} ↑）`} disabled={!canPrev} onclick={() => stepGroup(-1)}><Icon name="chevron-up" size={14} /></button>
+      <button type="button" class="icon-btn sm" aria-label="下一段提交" title={`下一段提交（] 或 ${ALT_LABEL} ↓）`} disabled={!canNext} onclick={() => stepGroup(1)}><Icon name="chevron-down" size={14} /></button>
       <button type="button" class="btn btn-ghost btn-sm blame-options" class:on={activeOptions.length > 0} aria-haspopup="menu" title={optionsTitle} onclick={openOptions}>
         <Icon name="settings" size={13} /><span>{activeOptions.length > 0 ? activeOptions.join(" · ") : "选项"}</span>
       </button>
@@ -696,9 +705,9 @@
         tabindex="0"
         role="region"
         aria-label={`${level.path} 的代码与归属，方向键逐行，Enter 查看提交`}
-        style={`--gutter:${GUTTER}px;--info:${INFO_WIDTH}px;--row:${ROW}px`}
+        style={`--gutter:${GUTTER}px;--info:${INFO_WIDTH}px;--row:${rowHeight}px`}
       >
-        <div class="blame-canvas" style={`height:${total * ROW}px;--code-w:${widest + 6}ch`}>
+        <div class="blame-canvas" style={`height:${total * rowHeight}px;--code-w:${widest + 6}ch`}>
           <div class="blame-gutter">
             {#each groupsShown as { group, index } (index)}
               {@const commit = commits[group.commit]}
@@ -708,7 +717,7 @@
                   class="blame-group"
                   class:uncommitted={commit.uncommitted}
                   class:focus={focusCommit === group.commit}
-                  style={`top:${(group.start - 1) * ROW}px;height:${tall * ROW}px;--age:${ageColor(group.commit)}`}
+                  style={`top:${(group.start - 1) * rowHeight}px;height:${tall * rowHeight}px;--age:${ageColor(group.commit)}`}
                 >
                   <button
                     type="button"
@@ -760,7 +769,7 @@
                 class:same={focusCommit !== null && commitIndex === focusCommit}
                 class:start={at >= 0 && groups[at].start === no && no > 1}
                 data-line={no}
-                style={`top:${(no - 1) * ROW}px`}
+                style={`top:${(no - 1) * rowHeight}px`}
                 onclick={() => pickLine(no)}
               >
                 <span class="blame-no">{no}</span>

@@ -1,4 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const blameViewMock = vi.hoisted(() => vi.fn());
+const commitDetailMock = vi.hoisted(() => vi.fn());
+const commitFileDiffMock = vi.hoisted(() => vi.fn());
+vi.mock("../src/lib/api", () => ({
+  api: { blameView: blameViewMock, commitDetail: commitDetailMock, commitFileDiff: commitFileDiffMock },
+}));
+vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
+
+import { ALT_LABEL } from "../src/lib/brand";
+import { codeRowHeight, resetCodePrefs, setCodeFontSize } from "../src/lib/code-prefs.svelte";
+import BlamePane from "../src/lib/components/BlamePane.svelte";
 import {
   blameAuthors,
   blameGroups,
@@ -136,5 +149,76 @@ describe("提交卡片里的「这次改动」", () => {
     const excerpt = changeExcerpt(diff(lines), 120, 4)!;
     expect(excerpt.length).toBeLessThanOrEqual(17);
     expect(excerpt.some((item) => item.newNo === 120)).toBe(true);
+  });
+});
+
+describe("BlamePane 焦点闭环、动态字号行高与平台键帽", () => {
+  afterEach(() => {
+    cleanup();
+    resetCodePrefs();
+    document.querySelectorAll(".blame-card").forEach((node) => node.remove());
+  });
+
+  it("固定提交卡片打开后将焦点移入卡片，Esc 关闭归还焦点；响应 codePrefs 字号与 ALT_LABEL", async () => {
+    const alice = commit("a", "Alice", 1_000_000_000);
+    const bob = commit("b", "Bob", 2_000_000_000);
+    blameViewMock.mockResolvedValue({
+      blame: {
+        generation: 3,
+        path: "src/a.ts",
+        lines: 4,
+        commits: [alice, bob],
+        ranges: [
+          { start: 1, count: 2, commit: 0, origStart: 1 },
+          { start: 3, count: 2, commit: 1, origStart: 3 },
+        ],
+      },
+      text: ["line 1", "line 2", "line 3", "line 4"],
+      revision: null,
+      ignoreRevsAvailable: false,
+      options: { ignoreWhitespace: false, detectMoves: false, ignoreRevs: false },
+    });
+    commitDetailMock.mockResolvedValue({ body: "Bob full body" });
+    commitFileDiffMock.mockResolvedValue({ binary: false, lines: [] });
+
+    const { container } = render(BlamePane, {
+      props: {
+        repository: "/repo",
+        path: "src/a.ts",
+        revision: null,
+        line: 3,
+        generation: 3,
+        nextId: () => 1,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+    await waitFor(() => expect(container.querySelectorAll(".blame-line").length).toBe(4));
+
+    // 1. 平台键帽使用 ALT_LABEL。
+    expect(screen.getByRole("button", { name: "上一段提交" }).getAttribute("title")).toContain(ALT_LABEL);
+    expect(screen.getByRole("button", { name: "下一段提交" }).getAttribute("title")).toContain(ALT_LABEL);
+
+    // 2. 响应 codePrefs 字号变更，动态更新 --row 与行坐标。
+    const scroller = container.querySelector<HTMLElement>(".blame-scroll")!;
+    expect(scroller.style.getPropertyValue("--row").trim()).toBe(`${codeRowHeight(12)}px`);
+    setCodeFontSize(16);
+    await waitFor(() => expect(scroller.style.getPropertyValue("--row").trim()).toBe(`${codeRowHeight(16)}px`));
+    const line2 = container.querySelector<HTMLElement>('.blame-line[data-line="2"]')!;
+    expect(line2.style.top).toBe(`${codeRowHeight(16)}px`);
+
+    // 3. 打开固定提交卡片后自动聚焦卡片，Esc 关闭后焦点安全归还到触发按钮。
+    const footTrigger = container.querySelector<HTMLButtonElement>("button.blame-foot-copy")!;
+    await fireEvent.click(footTrigger);
+    const card = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>(".blame-card.pinned");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await waitFor(() => expect(document.activeElement).toBe(card));
+
+    await fireEvent.keyDown(card, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".blame-card")).toBeNull());
+    expect(document.activeElement).toBe(footTrigger);
   });
 });

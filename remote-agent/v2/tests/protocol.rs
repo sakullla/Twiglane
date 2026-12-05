@@ -5451,6 +5451,10 @@ fn sync_writes_accept_a_one_shot_credential_and_never_journal_it() {
 
     let repo = fixture.repo_str();
     let mut agent = fixture.agent();
+    // 握手声明可选特性 syncCredential：桌面端据此决定是否转发凭据、是否弹出就地登录。
+    let hello = agent.ok("hello-cred", "hello", json!({ "client": "test" }));
+    assert!(hello["features"].as_array().unwrap().contains(&json!("syncCredential")), "{hello}");
+    assert!(!hello["capabilities"].as_array().unwrap().contains(&json!("syncCredential")), "特性不是 op");
     open(&mut agent, &repo);
 
     // HTTP 远程拒绝：错误带认证目标，失败回执里没有凭据。

@@ -2404,6 +2404,25 @@ async function remoteBridgeWriteResult(
   return result;
 }
 
+/**
+ * 带一次性凭据的远端同步写入：完成时把远端凭据助手的保存说明（credentialNote）一并带回，
+ * 界面据此如实说明是否已保存。没有凭据时与 remoteBridgeWrite 相同。
+ */
+async function remoteSyncWrite(
+  session: RemoteRepositorySession,
+  generation: number,
+  op: RemoteWriteOp,
+  fields: BridgePayload,
+): Promise<{ snapshot: RemoteWorktreeSnapshot; credentialNote?: string }> {
+  const result = await remoteBridgeWriteResult(session, generation, op, fields);
+  const note = (result as { credentialNote?: unknown }).credentialNote;
+  return typeof note === "string" && note ? { snapshot: result.snapshot, credentialNote: note } : { snapshot: result.snapshot };
+}
+
+function withCredentialNote(status: StatusSnapshot, note: string | undefined): StatusSnapshot {
+  return note ? { ...status, credentialNote: note } : status;
+}
+
 async function remoteGitPreview<T extends { generation: number; snapshot: StatusSnapshot }>(
   session: RemoteRepositorySession,
   op: RemoteCallOp,
@@ -3464,22 +3483,22 @@ const remoteOverrides: Record<string, unknown> = {
   async fetchRemote(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.fetchRemote(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "fetch", withCredential({}, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetch", withCredential({}, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   async pullFastForward(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.pullFastForward(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "pull", withCredential({}, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "pull", withCredential({}, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   async pushBranch(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.pushBranch(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "push", withCredential({}, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "push", withCredential({}, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   async forcePushPreview(path: string, generation: number, requestId: number): Promise<ForcePushPreview> {
@@ -3498,8 +3517,8 @@ const remoteOverrides: Record<string, unknown> = {
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.forcePushWithLease(path, expectedOid, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "forcePushWithLease", withCredential({ expectedOid }, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "forcePushWithLease", withCredential({ expectedOid }, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   /**
@@ -3528,15 +3547,15 @@ const remoteOverrides: Record<string, unknown> = {
   async pushToRemote(path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.pushToRemote(path, remote, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "pushToRemote", withCredential({ remote }, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "pushToRemote", withCredential({ remote }, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   async publishBranch(path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) return apiBase.publishBranch(path, remote, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "publishBranch", withCredential({ remote }, credential));
-    return remoteStatus(snapshot, session.generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "publishBranch", withCredential({ remote }, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 
   async setUpstream(
@@ -3559,7 +3578,9 @@ const remoteOverrides: Record<string, unknown> = {
   async fetchBranches(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<BranchState> {
     if (!isRemoteRepositoryKey(path)) return apiBase.fetchBranches(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "fetchBranches", withCredential({}, credential)));
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetchBranches", withCredential({}, credential));
+    const state = await remoteBranchStateOf(session, snapshot);
+    return { ...state, snapshot: withCredentialNote(state.snapshot, credentialNote) };
   },
 
   async deleteRemoteBranch(
@@ -3575,10 +3596,14 @@ const remoteOverrides: Record<string, unknown> = {
       return apiBase.deleteRemoteBranch(path, remote, name, confirm, generation, requestId, credential);
     }
     const session = remoteBridgeSession(path, generation);
-    return remoteBranchStateOf(
+    const { snapshot, credentialNote } = await remoteSyncWrite(
       session,
-      await remoteBridgeWrite(session, generation, "deleteRemoteBranch", withCredential({ remote, name, confirm }, credential)),
+      generation,
+      "deleteRemoteBranch",
+      withCredential({ remote, name, confirm }, credential),
     );
+    const state = await remoteBranchStateOf(session, snapshot);
+    return { ...state, snapshot: withCredentialNote(state.snapshot, credentialNote) };
   },
 
   /* ---------------------------------------------------------------- *

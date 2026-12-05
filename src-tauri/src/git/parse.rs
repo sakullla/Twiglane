@@ -27,6 +27,7 @@ pub fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, AppError> {
         generation: 0,
         branch,
         files,
+        credential_note: None,
     })
 }
 

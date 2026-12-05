@@ -156,6 +156,9 @@ pub struct StatusSnapshot {
     pub generation: u64,
     pub branch: BranchInfo,
     pub files: Vec<FileChange>,
+    /// 就地登录成功且用户选择「保存」时，凭据助手保存结果的说明（不含凭据本身）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_note: Option<String>,
 }
 
 /// 差异行的行尾类型：普通 LF 省略（不序列化，节省内存与 JSON 体积），只在 CRLF / CR 时标注。

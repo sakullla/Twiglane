@@ -26,7 +26,8 @@
 
   let username = $state("");
   let password = $state("");
-  let remember = $state(true);
+  // 保存到凭据助手需要用户主动勾选。
+  let remember = $state(false);
   let missing = $derived(!username.trim() || !password);
 
   // 被拒绝后清空密码，用户名和「保存」选择保留。

@@ -1200,6 +1200,9 @@
       errorText = null;
       applyBranches(state);
       onNotice(`已删除远程分支 ${remote}/${name}`);
+      if (credential.remember) {
+        onNotice(state.snapshot.credentialNote || "没有拿到凭据助手的保存结果，无法确认凭据是否已保存。");
+      }
       return null;
     } catch (error) {
       const failure = normalizeError(error);

@@ -7498,6 +7498,7 @@ mod tests {
             generation: 1,
             branch: BranchInfo::default(),
             files,
+            credential_note: None,
         };
         let (paths, note) = abort_listing(&snapshot, "merge");
         assert_eq!(paths.len(), 200);
@@ -7514,6 +7515,7 @@ mod tests {
                 ..BranchInfo::default()
             },
             files: Vec::new(),
+            credential_note: None,
         };
         let preview = preview_from(&clean, "feature", None, "none");
         assert!(preview.can_start);
@@ -7536,6 +7538,7 @@ mod tests {
             generation: 2,
             branch: clean.branch.clone(),
             files: dirty_files,
+            credential_note: None,
         };
         let blocked = preview_from(&dirty, "feature", None, "none");
         assert!(!blocked.can_start);

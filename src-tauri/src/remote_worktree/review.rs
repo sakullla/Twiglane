@@ -884,6 +884,7 @@ mod tests {
             baseline: source.baseline.clone(),
             review_id: Some(source.review_id.clone()),
             hunk_stageable: false,
+            sync_credential: false,
             // 这条测试只走 v1 内嵌组件：没有 v2 写入令牌，也没有 v2 私有目录。
             agent_version: "v1".into(),
             state_token: std::sync::Mutex::default(),
@@ -1090,6 +1091,7 @@ mod tests {
             baseline: source.baseline.clone(),
             review_id: Some(source.review_id.clone()),
             hunk_stageable: false,
+            sync_credential: false,
             agent_version: "v1".into(),
             state_token: std::sync::Mutex::default(),
             _session_dir: None,

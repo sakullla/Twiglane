@@ -3839,16 +3839,27 @@
       return;
     }
     if (rejected && rejected.code === "auth") {
+      const target = rejected.authTarget ?? current.target;
+      const otherHost = target.scheme !== current.target.scheme || target.host !== current.target.host;
       syncLogin = {
         ...current,
-        target: rejected.authTarget ?? current.target,
-        message: rejected.message,
+        target,
+        // 另一台主机（例如推送到多个远程）也要登录：已完成的部分不会重做，登录这台后继续。
+        message: otherHost
+          ? `${target.scheme}://${target.host} 也需要登录。输入这台主机的用户名和密码（或访问令牌）后继续${current.action}。`
+          : rejected.message,
         rejections: current.rejections + 1,
         submitting: false,
       };
       return;
     }
     syncLogin = null;
+  }
+
+  /** 就地登录成功且选择保存时，如实转述凭据助手的保存结果（后端没给说明时不猜测）。 */
+  function noteCredentialSaved(credential: HttpCredential | null | undefined, note: string | null | undefined) {
+    if (!credential?.remember) return;
+    notice(note || "没有拿到凭据助手的保存结果，无法确认凭据是否已保存；之后如仍需输入请检查 Git 凭据助手配置。");
   }
 
   const SYNC_LOGIN_ACTION: Record<string, string> = {
@@ -3904,9 +3915,7 @@
                 ? "已关联上游。这一步没有推送。"
                 : "推送已完成，没有强行推送。");
       live = phaseNote;
-      if (credential?.remember) {
-        notice("已把这组凭据交给系统凭据助手保存；没有配置凭据助手时不会保存，之后仍会询问。");
-      }
+      noteCredentialSaved(credential, snapshot.credentialNote);
     } catch (error) {
       if (opened?.summary.path === current.summary.path) {
         if (name === "pull" && openDivergedPull(current, error)) return null;
@@ -3985,17 +3994,24 @@
   function pushToAll() {
     const names = [...remoteNames];
     const upstreamRemote = opened?.snapshot.branch.upstream?.split("/")[0] ?? null;
-    const others = names.filter((name) => name !== upstreamRemote);
+    const order = upstreamRemote ? [upstreamRemote, ...names.filter((name) => name !== upstreamRemote)] : names;
+    // 已推送成功的远程：登录后重试只继续剩下的远程，不同主机分别登录也不会来回循环。
+    const pushed = new Set<string>();
     void runSync(
       "push",
       async (path, generation, credential) => {
-        let snapshot = upstreamRemote
-          ? await api.pushBranch(path, generation, nextId(), ...credentialArgs(credential))
-          : await api.pushToRemote(path, others.shift() ?? names[0], generation, nextId(), ...credentialArgs(credential));
-        for (const remote of others) {
-          live = `正在推送到 ${remote}`;
-          snapshot = await api.pushToRemote(path, remote, snapshot.generation, nextId(), ...credentialArgs(credential));
+        let snapshot: StatusSnapshot | null = null;
+        let current = generation;
+        for (const remote of order) {
+          if (pushed.has(remote)) continue;
+          if (snapshot) live = `正在推送到 ${remote}`;
+          snapshot = remote === upstreamRemote
+            ? await api.pushBranch(path, current, nextId(), ...credentialArgs(credential))
+            : await api.pushToRemote(path, remote, current, nextId(), ...credentialArgs(credential));
+          current = snapshot.generation;
+          pushed.add(remote);
         }
+        if (!snapshot) throw { code: "nothing_to_push", message: "全部远程都已推送。" };
         return snapshot;
       },
       { live: `正在推送到全部 ${names.length} 个远程`, done: `已推送到 ${names.join("、")}，没有强行推送。` },
@@ -4030,6 +4046,7 @@
     closeTask();
     applySnapshot(snapshot);
     void refreshBranchTracking();
+    if (snapshot.credentialNote) notice(snapshot.credentialNote);
     pushRejectedFor = null;
     forceBanner = null;
     pushRetry = false;

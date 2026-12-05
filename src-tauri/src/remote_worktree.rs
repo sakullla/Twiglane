@@ -316,6 +316,9 @@ struct Session {
     /// 远端组件是否声明了按块/按行写入（agent v2 的 `patch`）。只由 `open` 返回的
     /// capabilities 决定：没有声明就一律按整文件暂存处理，不假设远端能力。
     hunk_stageable: bool,
+    /// 远端组件是否在握手 `features` 里声明了 `syncCredential`：同步写入接受一次性凭据、
+    /// 认证失败带 `authTarget`。没有声明时不转发凭据，也不让界面弹出就地登录。
+    sync_credential: bool,
     /// 实际使用的组件版本（v1 为 `v1`，v2 为清单/握手给出的版本）。
     agent_version: String,
     /// v2 写入令牌：open/status/diff 都会刷新，写入必须带最新值。v1 会话始终为空。
@@ -1379,6 +1382,7 @@ async fn connect_planned(
         source.check_tree(&root, &worktree_identity)?;
     }
     let hunk_stageable = capabilities.iter().any(|cap| cap.as_str() == Some("patch"));
+    let sync_credential = agent_supports_sync_credential(&hello);
     let session = Session {
         review_id: request.review_id.clone(),
         peer_revision: plan.peer_revision,
@@ -1400,6 +1404,7 @@ async fn connect_planned(
         target: plan.target,
         baseline: request.baseline.clone(),
         hunk_stageable,
+        sync_credential,
         agent_version: plan.artifact.version,
         state_token: Mutex::default(),
         _session_dir: session_dir,
@@ -2148,6 +2153,7 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
     let session = state.session(&request.session_id)?;
     let kind = bridge_kind(&request.op)?;
     let fields = bridge_fields(&session, &request)?;
+    check_sync_credential(&session, &fields)?;
     if let Some(id) = &session.review_id {
         state
             .reviews
@@ -2571,13 +2577,39 @@ fn pending_unknown(pending: &Pending) -> Value {
     result
 }
 
-/// 明确失败的写入结果。HTTP(S) 认证失败附带 `authTarget`（协议 + 主机），界面据此就地登录。
-fn failed_write(pending: &Pending, error: &AppError) -> Value {
+/// 握手 `features` 里是否声明了同步时的一次性凭据。
+fn agent_supports_sync_credential(hello: &Value) -> bool {
+    hello["features"].as_array().is_some_and(|features| features.iter().any(|feature| feature.as_str() == Some("syncCredential")))
+}
+
+/// 旧组件不认识 `credential` 字段：不转发，直接说明需要更新远端组件，避免反复要求登录。
+fn check_sync_credential(session: &Session, fields: &Value) -> Result<()> {
+    if fields.get("credential").is_some_and(|value| !value.is_null()) && !session.sync_credential {
+        return Err(AppError::new(
+            "remote_unsupported",
+            "当前远端组件不支持在同步时登录，没有执行。请更新远端组件后重试，或在远端主机上配置 Git 凭据助手。",
+        ));
+    }
+    Ok(())
+}
+
+/// 明确失败的写入结果。HTTP(S) 认证失败附带 `authTarget`（协议 + 主机），界面据此就地登录；
+/// 远端组件不支持同步凭据时不带目标，界面不会弹出无法生效的登录窗。
+fn failed_write(session: &Session, pending: &Pending, error: &AppError) -> Value {
     let mut result = json!({"state":"failed","operationId":pending.operation_id,"code":error.code,"message":error.message});
-    if let Some(target) = &error.auth_target {
+    if let Some(target) = error.auth_target.as_ref().filter(|_| session.sync_credential) {
         result["authTarget"] = json!(target);
     }
     result
+}
+
+/// 带凭据的同步写入成功后，远端凭据助手保存结果的说明（不含凭据本身）。
+fn credential_note_of(response: &Value) -> Option<String> {
+    [&response["snapshot"], &response["branches"]["snapshot"]]
+        .into_iter()
+        .find_map(|snapshot| snapshot["credentialNote"].as_str())
+        .filter(|note| !note.is_empty() && note.len() <= 1024 && !note.chars().any(char::is_control))
+        .map(crate::redact::redact_error_text)
 }
 
 fn definitive_error(code: &str) -> bool {
@@ -2762,6 +2794,9 @@ async fn finish_write(
                         }
                     }
                     if !receipt_lookup {
+                        if let Some(note) = credential_note_of(&response) {
+                            result["credentialNote"] = json!(note);
+                        }
                         let field = write_result_field(pending.wire_op());
                         if let Some((field, value)) = field.and_then(|field| response.get(field).map(|value| (field, value))) {
                             result[field] = value.clone();
@@ -2801,7 +2836,7 @@ async fn finish_write(
             return Ok(result);
         }
         Err(error) if !receipt_lookup && definitive_error(&error.code) => {
-            failed_write(pending, &error)
+            failed_write(session, pending, &error)
         }
         Err(error) if !receipt_lookup && session.protocol() == 2 => {
             // A normal rejection (e.g. rejected push) carries an agent failure
@@ -2815,7 +2850,7 @@ async fn finish_write(
             if !confirmed {
                 return Ok(unknown(&pending.operation_id));
             }
-            failed_write(pending, &error)
+            failed_write(session, pending, &error)
         }
         _ => return Ok(unknown(&pending.operation_id)),
     };
@@ -3170,6 +3205,7 @@ printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
             legacy_cliora: Vec::new(),
             baseline: None,
             hunk_stageable: false,
+            sync_credential: true,
             agent_version: "v1".into(),
             state_token: Mutex::default(),
             _session_dir: None,
@@ -3270,10 +3306,53 @@ input.on("line", line => {
             legacy_cliora: Vec::new(),
             baseline: None,
             hunk_stageable: false,
+            sync_credential: true,
             agent_version: "test".into(),
             state_token: Mutex::default(),
             _session_dir: None,
         }
+    }
+
+    #[tokio::test]
+    async fn sync_credential_needs_the_agent_feature_and_notes_pass_through() {
+        assert!(agent_supports_sync_credential(&json!({"features":["syncCredential"]})));
+        assert!(!agent_supports_sync_credential(&json!({"capabilities":["push"]})));
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(fake_agent(dir.path(), "complete"));
+        let pending = Pending {
+            review_id: None,
+            operation_id: "op".into(),
+            op: "push".into(),
+            repo: "repo".into(),
+            worktree_identity: None,
+            push_commit_id: None,
+            draft_digest: None,
+        };
+        let auth = AppError::new("auth", "denied").with_auth_target(Some(crate::error::AuthTarget {
+            scheme: "https".into(),
+            host: "git.example.com".into(),
+        }));
+        let credential = json!({"credential":{"username":"a","password":"b"}});
+        assert!(check_sync_credential(&session, &credential).is_ok());
+        assert_eq!(failed_write(&session, &pending, &auth)["authTarget"]["host"], "git.example.com");
+
+        // 旧组件没有声明这项特性：不转发凭据、不弹登录，说明需要更新远端组件。
+        session.sync_credential = false;
+        let refused = check_sync_credential(&session, &credential).unwrap_err();
+        assert_eq!(refused.code, "remote_unsupported");
+        assert!(refused.message.contains("更新远端组件"));
+        assert!(check_sync_credential(&session, &json!({"remote":"origin"})).is_ok());
+        assert!(failed_write(&session, &pending, &auth).get("authTarget").is_none());
+
+        assert_eq!(
+            credential_note_of(&json!({"snapshot":{"credentialNote":"凭据未保存"}})).as_deref(),
+            Some("凭据未保存")
+        );
+        assert_eq!(
+            credential_note_of(&json!({"branches":{"snapshot":{"credentialNote":"已保存"}}})).as_deref(),
+            Some("已保存")
+        );
+        assert!(credential_note_of(&json!({"snapshot":{}})).is_none());
     }
 
     #[tokio::test]

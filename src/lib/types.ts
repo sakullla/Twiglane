@@ -182,6 +182,8 @@ export interface StatusSnapshot {
   generation: number;
   branch: BranchInfo;
   files: FileChange[];
+  /** 就地登录成功且选择保存时，系统凭据助手的保存结果说明（不含凭据）。 */
+  credentialNote?: string | null;
 }
 
 export interface DiffLine {

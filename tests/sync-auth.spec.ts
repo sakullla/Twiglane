@@ -81,6 +81,7 @@ const mocks = vi.hoisted(() => ({
   commitAndPush: vi.fn(),
   fetchRemote: vi.fn(),
   pushBranch: vi.fn(),
+  pushToRemote: vi.fn(),
   pullFastForward: vi.fn(),
   publishBranch: vi.fn(),
   forcePushPreview: vi.fn(),
@@ -218,6 +219,9 @@ describe("同步时就地登录", () => {
     expect(submitButton().disabled, "没填用户名密码不能提交").toBe(true);
 
     await fillLogin(" alice ", "tok-1");
+    const remember = loginDialog().querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    expect(remember.checked, "保存到凭据助手默认不勾选").toBe(false);
+    await fireEvent.click(remember);
     expect(submitButton().disabled).toBe(false);
     const first = fireEvent.click(submitButton());
     const second = fireEvent.click(submitButton());
@@ -229,10 +233,16 @@ describe("同步时就地登录", () => {
     // 第一次推送不带凭据，调用形状与以前一致。
     expect(mocks.pushBranch.mock.calls[0]).toHaveLength(3);
 
-    finishRetry({ ...snapshot, generation: 6, branch: { ...branch, ahead: 0 } });
+    finishRetry({
+      ...snapshot,
+      generation: 6,
+      branch: { ...branch, ahead: 0 },
+      credentialNote: "没有检测到 Git 凭据助手（credential.helper），凭据未保存。",
+    });
     await waitFor(() => expect(document.querySelector("[data-sync-auth]")).toBeNull());
     expect(mocks.pushBranch).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(document.querySelector(".toast.ok .toast-text")?.textContent).toContain("凭据助手"));
+    // 如实转述后端的保存结果，而不是笼统地说「已交给凭据助手」。
+    await waitFor(() => expect(document.body.textContent).toContain("凭据未保存"));
   });
 
   it("凭据被拒绝时保留登录窗并说明原因，再次提交成功后关闭", async () => {
@@ -285,6 +295,73 @@ describe("同步时就地登录", () => {
     expect(mocks.fetchRemote.mock.calls[2][3]).toMatchObject({ username: "alice", target });
   });
 
+  it("带凭据后权限不足（permission）：关闭登录窗，保留原文说明，不再要求登录", async () => {
+    mocks.pushBranch
+      .mockRejectedValueOnce(authFailure)
+      .mockRejectedValueOnce({ code: "permission", message: "远程拒绝访问。 remote: You do not have permission to push" });
+    render(App);
+    await openRepo();
+    await startPush();
+    await waitFor(() => loginDialog());
+    await fillLogin("alice", "tok");
+    await fireEvent.click(submitButton());
+    await waitFor(() => expect(document.querySelector("[data-sync-auth]")).toBeNull());
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("You do not have permission"));
+    expect(mocks.pushBranch).toHaveBeenCalledTimes(2);
+  });
+
+  it("远端组件不支持同步凭据：关闭登录窗并提示更新远端组件，不反复要求登录", async () => {
+    mocks.fetchRemote
+      .mockRejectedValueOnce(authFailure)
+      .mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持在同步时登录，没有执行。请更新远端组件后重试。" });
+    render(App);
+    await openRepo();
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /获取更新/ }));
+    await waitFor(() => loginDialog());
+    await fillLogin("alice", "tok");
+    await fireEvent.click(submitButton());
+    await waitFor(() => expect(document.querySelector("[data-sync-auth]")).toBeNull());
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("更新远端组件"));
+    expect(mocks.fetchRemote).toHaveBeenCalledTimes(2);
+  });
+
+  it("推送到全部远程跨两台主机：分别登录，已推送的远程不重做，不会来回循环", async () => {
+    const other = { scheme: "https" as const, host: "mirror.example.com" };
+    mocks.remoteState.mockResolvedValue({
+      generation: 4,
+      remotes: [
+        { name: "origin", fetchUrl: "https://git.example.com/a.git", pushUrl: "https://git.example.com/a.git" },
+        { name: "mirror", fetchUrl: "https://mirror.example.com/a.git", pushUrl: "https://mirror.example.com/a.git" },
+      ],
+      snapshot,
+    });
+    mocks.pushBranch
+      .mockRejectedValueOnce(authFailure)
+      .mockResolvedValueOnce({ ...snapshot, generation: 6 });
+    mocks.pushToRemote
+      .mockRejectedValueOnce({ code: "auth", message: "认证失败。", generation: 7, authTarget: other })
+      .mockResolvedValueOnce({ ...snapshot, generation: 8 });
+    render(App);
+    await openRepo();
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /推送到全部 2 个远程/ }));
+    await waitFor(() => loginDialog());
+    expect(loginDialog().textContent).toContain("git.example.com");
+
+    await fillLogin("alice", "tok-a");
+    await fireEvent.click(submitButton());
+    await waitFor(() => expect(loginDialog().textContent).toContain("mirror.example.com 也需要登录"));
+    expect(mocks.pushToRemote.mock.calls[0][1]).toBe("mirror");
+
+    await fillLogin("bob", "tok-b");
+    await fireEvent.click(submitButton());
+    await waitFor(() => expect(document.querySelector("[data-sync-auth]")).toBeNull());
+    expect(mocks.pushBranch, "已推送的 origin 不重做").toHaveBeenCalledTimes(2);
+    expect(mocks.pushToRemote).toHaveBeenCalledTimes(2);
+    expect(mocks.pushToRemote.mock.calls[1][4]).toMatchObject({ username: "bob", target: other });
+  });
+
   it("SSH 认证失败没有可登录目标：不弹登录，照常说明", async () => {
     mocks.pushBranch.mockRejectedValueOnce({ code: "auth", message: "认证失败。请在 SSH agent 中准备可用凭据后重试。" });
     render(App);
@@ -297,16 +374,17 @@ describe("同步时就地登录", () => {
 });
 
 describe("安全强推的就地登录", () => {
-  it("认证失败交给外壳登录，重试用同一期望值并带上凭据；再次被拒交回登录窗", async () => {
+  it("认证失败交给外壳登录，重试用同一期望值、失败后的最新 generation 并带上凭据；再次被拒交回登录窗", async () => {
     const expectedOid = "e".repeat(40);
     mocks.forcePushPreview.mockResolvedValue({
       generation: 5, branch: "main", upstream: "origin/main", remote: "origin", remoteRef: "refs/heads/main",
       expectedOid, headOid: "a".repeat(40), overwritten: [], overwrittenTruncated: false, pushing: [], pushingTruncated: false,
     });
     const rejected = { code: "auth", message: "服务器没有接受这组用户名和密码（或访问令牌）。", authTarget: target };
+    // 首次尝试是一次写入：失败后 generation 前进到 6；带凭据被拒后再前进到 7。
     mocks.forcePushWithLease
-      .mockRejectedValueOnce(authFailure)
-      .mockRejectedValueOnce(rejected)
+      .mockRejectedValueOnce({ ...authFailure, generation: 6 })
+      .mockRejectedValueOnce({ ...rejected, generation: 7 })
       .mockResolvedValueOnce({ ...snapshot, generation: 8 });
     const onDone = vi.fn();
     let retry: ((credential: import("../src/lib/types").HttpCredential) => Promise<unknown>) | null = null;
@@ -327,10 +405,12 @@ describe("安全强推的就地登录", () => {
 
     const credential = { username: "alice", password: "bad", remember: false, target };
     await expect(retry!(credential)).resolves.toMatchObject({ code: "auth", message: rejected.message });
-    expect(mocks.forcePushWithLease.mock.calls[1]).toEqual([repoPath, expectedOid, 5, 7, credential]);
+    // 不能沿用预览的 generation 5：那会被判为过期，登录后永远推不出去。
+    expect(mocks.forcePushWithLease.mock.calls[1]).toEqual([repoPath, expectedOid, 6, 7, credential]);
     expect(onDone).not.toHaveBeenCalled();
 
     await expect(retry!({ ...credential, password: "good" })).resolves.toBeNull();
+    expect(mocks.forcePushWithLease.mock.calls[2]).toEqual([repoPath, expectedOid, 7, 7, { ...credential, password: "good" }]);
     expect(onDone).toHaveBeenCalledWith({ ...snapshot, generation: 8 });
     expect(onAuthRequired, "重试被拒不再次弹出新的登录").toHaveBeenCalledTimes(1);
   });

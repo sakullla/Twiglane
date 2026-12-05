@@ -662,6 +662,8 @@ impl Context {
             "host": host_name(),
             "client": client,
             "capabilities": CAPABILITIES,
+            // 可选特性：不是 op，旧组件没有时桌面端按不支持处理。
+            "features": AGENT_FEATURES,
             "receipts": "git-common-dir",
             "provisionReceiptVersion": crate::remote_provision::PROVISION_RECEIPT_VERSION,
             "journalIdentity": self.journal_identity()?,
@@ -3389,6 +3391,10 @@ fn optional_lines(
     Ok(Some(lines))
 }
 /// 可缺省且允许空串的文本字段：搜索词、提交说明、rebase 基底等都可能被清空。
+/// 握手声明的可选特性（不是 op，不进 capabilities）。
+/// `syncCredential`：同步类写入接受一次性 `credential` 字段，认证失败的错误带 `authTarget`。
+pub const AGENT_FEATURES: &[&str] = &["syncCredential"];
+
 /// 同步类写入的一次性 HTTP(S) 凭据字段。只在这一次 Git 进程的环境变量里使用，
 /// 不进回执、请求摘要或日志。
 const CREDENTIAL_FIELD: &str = "credential";

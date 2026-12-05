@@ -2880,9 +2880,28 @@ fn finish_push(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppEr
     }
 }
 
+/// 带凭据的同步结果可以带回凭据助手保存结果的说明。
+trait CredentialNoted {
+    fn set_credential_note(&mut self, note: String);
+}
+
+impl CredentialNoted for StatusSnapshot {
+    fn set_credential_note(&mut self, note: String) {
+        self.credential_note = Some(note);
+    }
+}
+
+impl CredentialNoted for crate::model::BranchState {
+    fn set_credential_note(&mut self, note: String) {
+        self.snapshot.credential_note = Some(note);
+    }
+}
+
 /// 带凭据的同步操作收尾：服务器不接受这组凭据时说清楚，并保留认证目标供再次登录；
-/// 成功且用户选择「记住」时交给系统凭据助手保存（没有配置凭据助手时不保存）。
-async fn settle_credential<T>(
+/// 失败指向另一台主机时（例如推送到多个远程）保留原说明与那台主机，界面改为登录那台主机；
+/// 已认证但没有权限（permission）时保留权限码与脱敏原文，不带认证目标、不回到登录窗；
+/// 成功且用户选择「记住」时交给系统凭据助手保存（没有配置凭据助手时不保存），结果说明随快照返回。
+async fn settle_credential<T: CredentialNoted>(
     backend: &Backend,
     root: &Path,
     credential: Option<&HttpCredential>,
@@ -2892,15 +2911,29 @@ async fn settle_credential<T>(
         return result;
     };
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
             if let (true, Some(target)) = (credential.remember, credential.target.as_ref()) {
-                if let Ok(git) = require_git(backend).await {
-                    let _ = remember_credential(backend, &git.path, root, &target.origin_url(), credential, None).await;
-                }
+                let note = match require_git(backend).await {
+                    Ok(git) => remember_credential(backend, &git.path, root, &target.origin_url(), credential, None).await,
+                    Err(_) => "没有找到 Git，凭据未保存；之后拉取或推送时需要再次输入。".to_string(),
+                };
+                value.set_credential_note(note);
             }
             Ok(value)
         }
-        Err(error) if matches!(error.code.as_str(), "auth" | "permission") => {
+        Err(mut error) if error.code == "permission" => {
+            error.auth_target = None;
+            Err(error)
+        }
+        Err(error)
+            if error.code == "auth"
+                && error.auth_target.is_some()
+                && error.auth_target.as_deref() != credential.target.as_ref() =>
+        {
+            // 这组凭据只对原主机生效；另一台主机需要单独登录，不说成「凭据被拒绝」。
+            Err(error)
+        }
+        Err(error) if error.code == "auth" => {
             let target = error.auth_target.as_deref().cloned().or_else(|| credential.target.clone());
             let mut rejected = AppError::new(
                 "auth",
@@ -3708,6 +3741,92 @@ mod tests {
             let state = fs::read_to_string(fixture.path().join("state.json")).unwrap_or_default();
             assert!(!state.contains(secret), "应用数据不含凭据");
         }
+    }
+
+    #[tokio::test]
+    async fn force_push_after_auth_failure_retries_with_credential_at_the_failure_generation() {
+        let fixture = crate::test_support::git_fixture("force-lease-http-auth");
+        let backend = fixture.backend();
+        let (origin, work) = seed_bare(&fixture);
+        let (pushed, rewritten) = rewrite_after_push(&work);
+        git(&origin, &["config", "http.receivepack", "true"]);
+        let (port, _seen) = serve_git_http(fixture.path().to_path_buf(), "alice", "s3cret-token");
+        git(&work, &["remote", "set-url", "origin", &format!("http://127.0.0.1:{port}/origin.git")]);
+        let remote_main = || git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let preview = force_push_preview(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        assert_eq!(preview.expected_oid, pushed);
+
+        // 没有凭据：认证失败带上目标与失败后的 generation（写入失败也会推进 generation）。
+        let failed = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.code, "auth", "{}", failed.message);
+        let target = AuthTarget { scheme: "http".into(), host: format!("127.0.0.1:{port}") };
+        assert_eq!(failed.auth_target.as_deref(), Some(&target));
+        let after = failed.generation.expect("认证失败带回 generation");
+        assert!(after > preview.generation);
+        assert_eq!(remote_main(), pushed);
+
+        let credential = HttpCredential {
+            username: "alice".into(),
+            password: "s3cret-token".into(),
+            remember: true,
+            target: Some(target),
+        };
+        // 沿用预览的旧 generation 会被当成过期；界面必须用失败带回的 generation 重试。
+        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 4, Some(&credential))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "stale", "{}", stale.message);
+        assert_eq!(remote_main(), pushed);
+        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, after, 5, Some(&credential))
+            .await
+            .unwrap();
+        assert_eq!(remote_main(), rewritten, "租约期望值仍是预览时的上游提交");
+        // 隔离的 Git 配置没有凭据助手：如实说明没有保存。
+        let note = snapshot.credential_note.clone().expect("选择保存时返回保存结果");
+        assert!(note.contains("未保存"), "{note}");
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["credentialNote"], note);
+    }
+
+    #[tokio::test]
+    async fn settled_credential_keeps_permission_and_other_host_failures_as_they_are() {
+        let fixture = crate::test_support::git_fixture("sync-auth-settle");
+        let backend = fixture.backend();
+        let target = |host: &str| AuthTarget { scheme: "https".into(), host: host.into() };
+        let credential = HttpCredential {
+            username: "alice".into(),
+            password: "pw".into(),
+            remember: true,
+            target: Some(target("a.example")),
+        };
+        let root = fixture.path();
+        let permission = AppError::new("permission", "远程拒绝访问。 remote: You do not have permission")
+            .with_auth_target(Some(target("a.example")))
+            .with_generation(7);
+        let settled = settle_credential::<StatusSnapshot>(&backend, root, Some(&credential), Err(permission))
+            .await
+            .unwrap_err();
+        assert_eq!(settled.code, "permission");
+        assert!(settled.message.contains("You do not have permission"), "{}", settled.message);
+        assert!(settled.auth_target.is_none(), "权限不足不回到登录窗");
+        assert_eq!(settled.generation, Some(7));
+
+        let other = AppError::new("auth", "认证失败。").with_auth_target(Some(target("b.example")));
+        let settled = settle_credential::<StatusSnapshot>(&backend, root, Some(&credential), Err(other))
+            .await
+            .unwrap_err();
+        assert_eq!(settled.code, "auth");
+        assert_eq!(settled.message, "认证失败。");
+        assert_eq!(settled.auth_target.as_deref(), Some(&target("b.example")));
+
+        let same = AppError::new("auth", "认证失败。").with_auth_target(Some(target("a.example")));
+        let settled = settle_credential::<StatusSnapshot>(&backend, root, Some(&credential), Err(same))
+            .await
+            .unwrap_err();
+        assert!(settled.message.contains("用户名和密码"), "{}", settled.message);
     }
 
     #[tokio::test]
@@ -5600,6 +5719,7 @@ mod start_point_tests {
                 generation: 3,
                 branch: BranchInfo::default(),
                 files: Vec::new(),
+                credential_note: None,
             },
             default_branch: None,
             merge_bases: Vec::new(),

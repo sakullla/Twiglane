@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::error::AppError;
-use crate::git::command::{submodule_status_cached_command, submodule_status_command};
+use crate::git::command::{submodule_status_cached_command, submodule_status_command, unmerged_entries_command};
 use crate::git::ops::{git_failure, require_git, safe_relative, Backend};
 use crate::git::parse::parse_status;
 use crate::git::resolve::{repo_root, run_read};
@@ -44,6 +44,22 @@ pub async fn submodule_list(
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut entries = parse_submodule_status(&text);
+    if entries.iter().any(|entry| entry.state != SubmoduleState::Conflict) {
+        // 较旧的 Git 对冲突中的子模块可能仍报告已检出：以索引里未合并的 gitlink 为准。
+        let (unmerged, current) = run_read(
+            backend,
+            &root,
+            generation,
+            internal_request_id(),
+            unmerged_entries_command(&git.path, &root),
+        )
+        .await?;
+        if unmerged.exit_code != 0 {
+            return Err(git_failure("submodule_failed", &unmerged, "无法读取未合并的子模块。未修改仓库。")
+                .with_generation(current));
+        }
+        mark_unmerged(&mut entries, &unmerged.stdout);
+    }
     if !entries.iter().any(|entry| entry.state == SubmoduleState::PointerChanged) {
         return Ok(SubmoduleList { generation, entries });
     }
@@ -67,6 +83,23 @@ pub async fn submodule_list(
     }
     apply_recorded(&mut entries, &parse_submodule_status(&String::from_utf8_lossy(&cached.stdout)));
     Ok(SubmoduleList { generation, entries })
+}
+
+/// 把 `ls-files --unmerged -z` 里出现的 gitlink（模式 160000）标为冲突。
+pub fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
+    let conflicted: Vec<&[u8]> = raw
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            record[..tab].starts_with(b"160000 ").then_some(&record[tab + 1..])
+        })
+        .collect();
+    for entry in entries.iter_mut() {
+        if conflicted.contains(&entry.path.as_bytes()) {
+            entry.state = SubmoduleState::Conflict;
+            entry.recorded_oid = None;
+        }
+    }
 }
 
 /// 把索引记录的提交填到指针不同的条目上；其他状态的 `oid` 已是记录的提交。
@@ -266,6 +299,21 @@ mod tests {
         assert_eq!(entries[2].oid, B);
         assert_eq!(entries[2].recorded_oid.as_deref(), Some(A));
         assert!(entries.iter().enumerate().all(|(index, entry)| index == 2 || entry.recorded_oid.is_none()));
+    }
+
+    #[test]
+    fn unmerged_gitlinks_are_conflicts_even_when_status_says_checked_out() {
+        let mut entries = parse_submodule_status(&format!(" {A} libs/lib\n {B} libs/other\n+{A} libs/moved\n"));
+        entries[2].recorded_oid = Some(B.to_string());
+        let raw = format!(
+            "160000 {A} 2\tlibs/lib\x00160000 {B} 3\tlibs/lib\x00100644 {A} 2\tlibs/other\x00160000 {B} 2\tlibs/moved\x00"
+        );
+        mark_unmerged(&mut entries, raw.as_bytes());
+        assert_eq!(entries[0].state, SubmoduleState::Conflict);
+        // 同路径的普通文件冲突不算子模块冲突。
+        assert_eq!(entries[1].state, SubmoduleState::CheckedOut);
+        assert_eq!(entries[2].state, SubmoduleState::Conflict);
+        assert_eq!(entries[2].recorded_oid, None);
     }
 
     #[test]

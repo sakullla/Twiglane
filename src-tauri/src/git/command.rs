@@ -479,6 +479,14 @@ pub fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStri
     (git.to_path_buf(), args)
 }
 
+/// 只读：索引里未合并的条目（`<mode> <oid> <stage>\t<path>\0`）。较旧的 Git 在子模块冲突时
+/// `submodule status` 不一定给出 `U`，用它确认哪些 gitlink 仍在冲突。
+pub fn unmerged_entries_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([OsString::from("ls-files"), OsString::from("--unmerged"), OsString::from("-z")]);
+    (git.to_path_buf(), args)
+}
+
 /// 只读：子模块在超级仓库索引里记录的提交（与 `submodule status` 同格式）。
 pub fn submodule_status_cached_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);

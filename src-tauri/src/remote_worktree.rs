@@ -4741,6 +4741,7 @@ esac
     /* ---------------- 断线重连：同一会话原地重建传输 ---------------- */
 
     /// 与前端 `RECONNECT_FINAL_CODES`（remote-connection.svelte.ts）一致：遇到这些码不自动重试。
+    #[cfg(unix)]
     const RECONNECT_FINAL_CODES: &[&str] = &[
         "ssh_host_key_untrusted",
         "ssh_host_key_lookup_unavailable",
@@ -4752,6 +4753,7 @@ esac
         "remote_session_closed",
     ];
 
+    #[cfg(unix)]
     fn reconnect_target(target: Target) -> Session {
         let dir = tempfile::tempdir().unwrap();
         let mut session = test_session(fake_agent(dir.path(), "complete"));
@@ -4825,6 +4827,7 @@ esac
         old.agent.close().await;
     }
 
+    #[cfg(unix)]
     const RECONNECT_AGENT: &str = r#"
 const fs = require("node:fs");
 const dir = process.argv[1];
@@ -4965,6 +4968,7 @@ esac
 
     /* ---------------- 打开前浏览远端目录 ---------------- */
 
+    #[cfg(unix)]
     const BROWSE_AGENT: &str = r#"
 const fs = require("node:fs");
 const dir = process.argv[2];

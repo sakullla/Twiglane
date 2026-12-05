@@ -210,6 +210,10 @@ pub fn run() {
             remote_state,
             add_remote,
             set_remote_url,
+            rename_remote,
+            remove_remote_preview,
+            remove_remote,
+            set_remote_push_url,
             fetch_remote,
             fetch_branches,
             pull_fast_forward,
@@ -280,6 +284,7 @@ pub fn run() {
             discard_changes,
             set_theme,
             set_pull_integration,
+            set_auto_fetch,
             set_branch_groups,
             set_files_view,
             set_change_requests_enabled,
@@ -1217,13 +1222,66 @@ async fn set_remote_url(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+async fn rename_remote(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    old_name: String,
+    new_name: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    crate::git::sync::rename_remote(state.inner(), &path, &old_name, &new_name, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn remove_remote_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    name: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::RemoteRemovePreview, AppError> {
+    crate::git::sync::remove_remote_preview(state.inner(), &path, &name, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn remove_remote(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    name: String,
+    expected_branches: Vec<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    crate::git::sync::remove_remote(state.inner(), &path, &name, &expected_branches, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn set_remote_push_url(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    name: String,
+    url: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    crate::git::sync::set_remote_push_url(state.inner(), &path, &name, url.as_deref(), generation, request_id).await
+}
+
+/// `background` 为真是后台自动获取：不接受凭据（认证失败不会进入登录流程），
+/// 同步操作在途时返回 `busy_skipped` 跳过本轮。
+#[tauri::command(rename_all = "camelCase")]
 async fn fetch_remote(
     state: State<'_, Arc<Backend>>,
     path: String,
     generation: u64,
     request_id: u64,
     credential: Option<crate::git::credential::HttpCredential>,
+    background: Option<bool>,
 ) -> Result<StatusSnapshot, AppError> {
+    if background == Some(true) {
+        return crate::git::sync::fetch_remote_background(state.inner(), &path, generation, request_id).await;
+    }
     crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id, credential.as_ref()).await
 }
 
@@ -2667,6 +2725,11 @@ fn set_pull_integration(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+fn set_auto_fetch(state: State<'_, Arc<Backend>>, minutes: u32) -> Result<(), AppError> {
+    ops::set_auto_fetch(state.inner(), minutes)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 fn set_branch_groups(state: State<'_, Arc<Backend>>, branch_groups: bool) -> Result<(), AppError> {
     ops::set_branch_groups(state.inner(), branch_groups)
 }
@@ -3472,6 +3535,10 @@ two
             "remote_state",
             "add_remote",
             "set_remote_url",
+            "rename_remote",
+            "remove_remote_preview",
+            "remove_remote",
+            "set_remote_push_url",
             "fetch_remote",
             "fetch_branches",
             "pull_fast_forward",

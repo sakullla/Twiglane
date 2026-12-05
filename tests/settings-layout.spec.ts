@@ -90,6 +90,38 @@ describe("设置分区目录", () => {
   });
 });
 
+describe("同步：后台自动获取", () => {
+  it("仓库分区的「同步」分组提供 关闭/5/10/15/30/60 分钟，默认关闭，点选后交给外壳保存", async () => {
+    const onAutoFetch = vi.fn();
+    const view = render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: true,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+        onAutoFetch,
+      } as never,
+    });
+    const group = await screen.findByRole("group", { name: "后台自动获取" });
+    expect(group.closest('[data-settings-section="repository"]')).toBeTruthy();
+    const buttons = within(group).getAllByRole("button");
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual(["关闭", "5 分钟", "10 分钟", "15 分钟", "30 分钟", "60 分钟"]);
+    expect(buttons.map((button) => button.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "false", "false", "false"]);
+    // 不是 Git 写入：写锁期间也可以改。
+    await fireEvent.click(within(group).getByRole("button", { name: "15 分钟" }));
+    expect(onAutoFetch).toHaveBeenCalledWith(15);
+    await view.rerender({ autoFetchMinutes: 15 } as never);
+    expect(within(group).getByRole("button", { name: "15 分钟" }).getAttribute("aria-pressed")).toBe("true");
+
+    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "自动获取" } });
+    await waitFor(() => expect(document.querySelector<HTMLElement>('[data-settings-section="repository"]')!.hidden).toBe(false));
+  });
+});
+
 describe("记住的自建 GitLab 实例", () => {
   it("列出实例，删除时可以选择是否连同令牌删除", async () => {
     mocks.deleteChangeRequestInstance.mockResolvedValue([]);

@@ -101,6 +101,8 @@ pub struct AppSettings {
     #[serde(flatten)]
     pub settings: SettingsDto,
     pub pull_integration: PullIntegration,
+    /// 后台自动获取间隔（分钟），0 为关闭。
+    pub auto_fetch_minutes: u32,
     pub branch_groups: bool,
     pub files_view: bool,
     /// 「创建 MR / PR」开关；旧前端缺这个字段时按关闭处理。
@@ -123,6 +125,7 @@ pub async fn get_settings(backend: &Backend) -> Result<AppSettings, AppError> {
             settings_warning: backend.store.settings_warning(),
         },
         pull_integration: snapshot.pull_integration,
+        auto_fetch_minutes: snapshot.auto_fetch_minutes,
         branch_groups: snapshot.branch_groups,
         files_view: snapshot.files_view,
         change_requests_enabled: snapshot.change_requests_enabled,
@@ -141,6 +144,10 @@ pub fn set_pull_integration(
     pull_integration: PullIntegration,
 ) -> Result<(), AppError> {
     backend.store.set_pull_integration(pull_integration)
+}
+
+pub fn set_auto_fetch(backend: &Backend, minutes: u32) -> Result<(), AppError> {
+    backend.store.set_auto_fetch(minutes)
 }
 
 pub fn set_branch_groups(backend: &Backend, branch_groups: bool) -> Result<(), AppError> {

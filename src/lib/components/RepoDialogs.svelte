@@ -308,6 +308,154 @@
     onSnapshot(result.snapshot);
     onNotice(exists ? `已更新远程 ${name}` : `已添加远程 ${name}`);
   }
+
+  /* ---- 远程管理（R6）：每行「⋯」菜单里的重命名、推送地址与删除 ---- */
+
+  /** 展开「⋯」菜单的远程。 */
+  let rowMenu = $state<string | null>(null);
+  /** 行内重命名。 */
+  let renaming = $state<{ from: string; value: string } | null>(null);
+  /** 行内编辑推送地址。 */
+  let pushEditing = $state<{ name: string; value: string } | null>(null);
+  /** 删除确认：先读预览（将失去上游的分支），确认时原样带回让后端核对。 */
+  let removing = $state<{ name: string; branches: string[] | null; generation: number; error: string | null } | null>(null);
+
+  $effect(() => {
+    if (mode !== "remote") {
+      rowMenu = null;
+      renaming = null;
+      pushEditing = null;
+      removing = null;
+    }
+  });
+
+  function applyRemoteState(path: string, result: { remotes: RemoteInfo[]; snapshot: StatusSnapshot }) {
+    if (opened?.summary.path !== path) return;
+    remotes = result.remotes;
+    onRemotes?.(path, result.remotes.map((remote) => remote.name));
+    onSnapshot(result.snapshot);
+  }
+
+  function toggleRowMenu(name: string) {
+    rowMenu = rowMenu === name ? null : name;
+  }
+
+  function startRename(remote: RemoteInfo) {
+    rowMenu = null;
+    pushEditing = null;
+    removing = null;
+    renaming = { from: remote.name, value: remote.name };
+  }
+
+  async function submitRename() {
+    const current = opened;
+    const edit = renaming;
+    if (!current || !edit) return;
+    const next = edit.value.trim();
+    if (!next || next === edit.from) {
+      renaming = null;
+      return;
+    }
+    const result = await runRemoteWrite(() =>
+      api.renameRemote(current.summary.path, edit.from, next, current.generation, nextId()),
+    );
+    if (!result) return;
+    renaming = null;
+    if (remoteName.trim() === edit.from) remoteName = next;
+    applyRemoteState(current.summary.path, result);
+    onNotice(`已将远程 ${edit.from} 重命名为 ${next}，以它为上游的分支已随之更新。`);
+  }
+
+  function startPushUrl(remote: RemoteInfo) {
+    rowMenu = null;
+    renaming = null;
+    removing = null;
+    const current = remote.pushUrl ?? "";
+    pushEditing = { name: remote.name, value: current.includes("[redacted]") ? "" : current };
+  }
+
+  async function submitPushUrl(clear: boolean) {
+    const current = opened;
+    const edit = pushEditing;
+    if (!current || !edit) return;
+    const url = clear ? null : edit.value.trim();
+    if (url === "") {
+      onNotice("请填写推送地址；要恢复为与获取地址相同，请点“清除推送地址”。");
+      return;
+    }
+    const result = await runRemoteWrite(() =>
+      api.setRemotePushUrl(current.summary.path, edit.name, url, current.generation, nextId()),
+    );
+    if (!result) return;
+    pushEditing = null;
+    applyRemoteState(current.summary.path, result);
+    onNotice(url ? `已设置 ${edit.name} 的推送地址` : `已清除 ${edit.name} 的推送地址，推送回到获取地址`);
+  }
+
+  async function startRemove(remote: RemoteInfo) {
+    const current = opened;
+    if (!current) return;
+    rowMenu = null;
+    renaming = null;
+    pushEditing = null;
+    removing = { name: remote.name, branches: null, generation: current.generation, error: null };
+    const preview = await run("remote", () =>
+      api.removeRemotePreview(current.summary.path, remote.name, current.generation, nextId()),
+    );
+    if (removing?.name !== remote.name) return;
+    if (!preview) {
+      removing = null;
+      return;
+    }
+    removing = { name: remote.name, branches: preview.branches, generation: preview.generation, error: null };
+  }
+
+  async function confirmRemove() {
+    const current = opened;
+    const pending = removing;
+    if (!current || !pending || pending.branches === null) return;
+    const result = await runRemoteWrite(() =>
+      api.removeRemote(current.summary.path, pending.name, pending.branches ?? [], current.generation, nextId()),
+    );
+    if (!result) return;
+    removing = null;
+    if (remoteName.trim() === pending.name) remoteName = "";
+    applyRemoteState(current.summary.path, result);
+    onNotice(
+      pending.branches.length > 0
+        ? `已删除远程 ${pending.name}；${pending.branches.join("、")} 已没有上游。`
+        : `已删除远程 ${pending.name}`,
+    );
+  }
+
+  /** 获取全部远程：与同步菜单的「获取更新」同一条命令（fetch --all）。HTTP(S) 认证失败时交给外壳就地登录。 */
+  async function fetchAll(credential: HttpCredential | null = null): Promise<AppFailure | null> {
+    const current = opened;
+    if (!current) return null;
+    const path = current.summary.path;
+    if (blocked) {
+      return credential ? { code: "busy", message: "另一项操作正在进行，这次没有重试。请稍后再提交。" } : null;
+    }
+    localBusy = true;
+    onBusy("fetch");
+    try {
+      const snapshot = await api.fetchRemote(path, current.generation, nextId(), credential);
+      if (opened?.summary.path === path) onSnapshot(snapshot);
+      onNotice(snapshot.credentialNote ?? "已获取全部远程，工作区文件没有改变。");
+      return null;
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (credential && failure.code === "auth") return failure;
+      if (failure.code === "auth" && failure.authTarget && onAuthRequired?.(failure, "获取全部远程", (next) => fetchAll(next))) {
+        return null;
+      }
+      onFailure(failure);
+      return null;
+    } finally {
+      localBusy = false;
+      onBusy(null);
+    }
+  }
 </script>
 
 {#if mode === "clone"}
@@ -420,12 +568,86 @@
             <Icon name="cloud" />
             <div class="lr-main">
               <span class="lr-title">
+                {#if renaming?.from === remote.name}
+                  <input
+                    class="input"
+                    aria-label={`${remote.name} 的新名称`}
+                    data-remote-rename-input
+                    bind:value={renaming.value}
+                    autocomplete="off"
+                    spellcheck="false"
+                    onkeydown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void submitRename();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        renaming = null;
+                      }
+                    }}
+                  />
+                  <button type="button" class="btn btn-primary btn-sm" data-remote-rename-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitRename()}>重命名</button>
+                  <button type="button" class="btn btn-ghost btn-sm" onclick={() => (renaming = null)}>取消</button>
+                {:else}
                 <span>{remote.name}</span>
                 {#if remote.name === upstreamRemote}<span class="chip current" title={`当前分支跟踪 ${opened?.snapshot.branch.upstream}，「推送」默认推到这里`}>当前上游</span>{/if}
+                {/if}
               </span>
               <span class="lr-sub mono" title={remote.fetchUrl}>{remote.fetchUrl}</span>
               {#if remote.pushUrl}
-                <span class="lr-sub mono" title={remote.pushUrl}>推送地址 {remote.pushUrl}</span>
+                <span class="lr-sub mono" title={remote.pushUrl} data-remote-push-url>推送地址 {remote.pushUrl}</span>
+              {/if}
+              {#if pushEditing?.name === remote.name}
+                <span class="row remote-push-edit" style="flex-wrap: nowrap" data-remote-push-edit>
+                  <input
+                    class="input code"
+                    aria-label={`${remote.name} 的推送地址`}
+                    bind:value={pushEditing.value}
+                    placeholder="推送使用的地址，不包含令牌"
+                    autocomplete="off"
+                    spellcheck="false"
+                    onkeydown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void submitPushUrl(false);
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        pushEditing = null;
+                      }
+                    }}
+                  />
+                  <button type="button" class="btn btn-primary btn-sm" data-remote-push-save title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void submitPushUrl(false)}>保存</button>
+                  {#if remote.pushUrl}
+                    <button type="button" class="btn btn-secondary btn-sm" data-remote-push-clear title={blocked ? BUSY_REASON : "推送回到获取地址"} disabled={blocked} onclick={() => void submitPushUrl(true)}>清除推送地址</button>
+                  {/if}
+                  <button type="button" class="btn btn-ghost btn-sm" onclick={() => (pushEditing = null)}>取消</button>
+                </span>
+              {/if}
+              {#if removing?.name === remote.name}
+                <div class="callout warn" role="alertdialog" aria-label={`删除远程 ${remote.name}`} data-remote-remove-confirm>
+                  <Icon name="alert" size={15} />
+                  <div class="callout-body">
+                    {#if removing.branches === null}
+                      <span><span class="spinner"></span> 正在核对以 {remote.name} 为上游的分支…</span>
+                    {:else}
+                      <span>删除远程 {remote.name} 会同时删除它的远程跟踪分支（{remote.name}/…），远程服务器上的内容不受影响。</span>
+                      {#if removing.branches.length > 0}
+                        <small>以下本地分支将失去上游：</small>
+                        <ul class="remote-remove-branches" data-remote-remove-branches>
+                          {#each removing.branches as branch (branch)}<li class="mono">{branch}</li>{/each}
+                        </ul>
+                      {:else}
+                        <small>没有本地分支以它为上游。</small>
+                      {/if}
+                      <span class="row">
+                        <button type="button" class="btn btn-danger btn-sm" data-remote-remove-confirm-button title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void confirmRemove()}>删除远程</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-remote-remove-cancel onclick={() => (removing = null)}>取消</button>
+                      </span>
+                    {/if}
+                  </div>
+                </div>
               {/if}
             </div>
             {#if onPushTo && branchName && remotes.length > 1 && remote.name !== upstreamRemote}
@@ -440,6 +662,42 @@
             <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : `修改 ${remote.name} 的地址`} disabled={blocked} onclick={() => editRemote(remote)}>
               <Icon name="pencil" size={13} />修改
             </button>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                aria-label={`${remote.name} 的更多操作`}
+                aria-haspopup="menu"
+                aria-expanded={rowMenu === remote.name}
+                data-remote-more={remote.name}
+                title={blocked ? BUSY_REASON : "重命名、推送地址、删除"}
+                disabled={blocked}
+                onclick={() => toggleRowMenu(remote.name)}
+              >
+                <Icon name="more" size={14} />
+              </button>
+              {#if rowMenu === remote.name}
+                <div class="menu" role="menu" aria-label={`${remote.name} 的更多操作`} tabindex="-1" data-remote-menu
+                  onkeydown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      rowMenu = null;
+                    }
+                  }}
+                >
+                  <button type="button" class="menu-item" role="menuitem" data-remote-action="rename" onclick={() => startRename(remote)}>
+                    <Icon name="pencil" /><span>重命名<small>以它为上游的分支随之更新</small></span>
+                  </button>
+                  <button type="button" class="menu-item" role="menuitem" data-remote-action="push-url" onclick={() => startPushUrl(remote)}>
+                    <Icon name="upload" /><span>{remote.pushUrl ? "修改或清除推送地址" : "设置推送地址"}<small>推送使用与获取不同的地址</small></span>
+                  </button>
+                  <button type="button" class="menu-item danger" role="menuitem" data-remote-action="remove" onclick={() => void startRemove(remote)}>
+                    <Icon name="trash" /><span>删除…<small>先列出将失去上游的分支再确认</small></span>
+                  </button>
+                </div>
+              {/if}
+            </div>
           </div>
         {/each}
       {/if}
@@ -456,6 +714,16 @@
     </div>
     <p class="hint">名称已存在时会更新地址，否则新增远程。</p>
     {#snippet footer()}
+      <button
+        type="button"
+        class="btn btn-secondary"
+        data-remote-fetch-all
+        title={blocked ? BUSY_REASON : remotes.length === 0 ? "还没有远程" : "从全部远程获取分支与提交，不改本地文件"}
+        disabled={blocked || remotes.length === 0}
+        onclick={() => void fetchAll()}
+      >
+        <Icon name="download" size={14} />获取全部远程
+      </button>
       <span class="spacer"></span>
       <button type="button" class="btn btn-secondary" title={remoteWriting ? BUSY_REASON : undefined} disabled={remoteWriting} onclick={onClose}>关闭</button>
       <button type="button" class="btn btn-primary" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={saveRemote}>

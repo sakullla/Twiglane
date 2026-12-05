@@ -77,6 +77,11 @@ pub const CAPABILITIES: &[&str] = &[
     "changeRequestTracking",
     "remoteAdd",
     "remoteSetUrl",
+    // 远程管理（可选能力）：重命名、删除前预览与删除、推送地址。
+    "remoteRename",
+    "remoteRemovePreview",
+    "remoteRemove",
+    "remoteSetPushUrl",
     "fetch",
     "pull",
     "push",

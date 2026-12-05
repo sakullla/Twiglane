@@ -709,6 +709,81 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("后台自动获取走 agent fetch，不带凭据，并透传远端的核对时间与过期标记", async () => {
+    const repo = await openHost();
+    const checked = {
+      generation: 7,
+      branch: {
+        name: "feature", detached: false, unborn: false, headOid: "a".repeat(40), upstream: "origin/feature",
+        ahead: 0, behind: 2, liveRemoteChecked: true, remoteCheckedAtMs: 1_700_000_000_000, remoteCheckStale: false,
+      },
+      files: [],
+    };
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "bg1", snapshot: snapshot({ generation: "g2", status: checked }) });
+    const fetched = await api.fetchRemote(keyA, repo.generation, 1, null, { background: true });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "fetch", fields: { background: true } });
+    expect(port.call.mock.calls[0][0].fields).not.toHaveProperty("credential");
+    expect(fetched.branch).toMatchObject({ behind: 2, liveRemoteChecked: true, remoteCheckedAtMs: 1_700_000_000_000, remoteCheckStale: false });
+
+    // 旧组件的状态缺核对字段：按未核对处理，不当成已核对。
+    const { liveRemoteChecked: _live, remoteCheckedAtMs: _at, remoteCheckStale: _stale, ...legacy } = checked.branch;
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "bg2", snapshot: snapshot({ generation: "g3", status: { ...checked, branch: legacy } }) });
+    const older = await api.fetchRemote(keyA, fetched.generation, 2, null, { background: true });
+    expect(older.branch).toMatchObject({ liveRemoteChecked: false, remoteCheckedAtMs: null, remoteCheckStale: false });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("后台获取撞上待核对的远端写入时跳过本轮，不发请求", async () => {
+    const repo = await openHost();
+    const hold = deferred<unknown>();
+    port.call.mockReturnValueOnce(hold.promise);
+    const push = api.pushBranch(keyA, repo.generation, 1);
+    await expect(api.fetchRemote(keyA, repo.generation, 2, null, { background: true })).rejects.toMatchObject({ code: "busy_skipped" });
+    expect(port.call).toHaveBeenCalledTimes(1);
+    hold.resolve({ state: "completed", operationId: "push1", snapshot: snapshot({ generation: "g2" }) });
+    await push;
+  });
+
+  it("远程重命名、删除预览与删除、推送地址经 agent 可选能力执行", async () => {
+    const repo = await openHost();
+    const remoteState = (remotes: unknown[]) => ({ repo: "repo-a", remote: { generation: 9, remotes, snapshot: {} } });
+    port.call
+      .mockResolvedValueOnce({ state: "completed", operationId: "r1", snapshot: snapshot({ generation: "g2" }) })
+      .mockResolvedValueOnce(remoteState([{ name: "upstream", fetchUrl: "git@a:x.git", pushUrl: null }]));
+    const renamed = await api.renameRemote(keyA, "origin", "upstream", repo.generation, 1);
+    expect(port.call.mock.calls[0][0]).toMatchObject({ op: "remoteRename", fields: { old: "origin", new: "upstream" } });
+    expect(renamed.remotes.map((remote) => remote.name)).toEqual(["upstream"]);
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", preview: { generation: 3, name: "upstream", branches: ["main", "side"] } });
+    const preview = await api.removeRemotePreview(keyA, "upstream", renamed.generation, 2);
+    expect(port.call.mock.calls[2][0]).toMatchObject({ op: "remoteRemovePreview", fields: { name: "upstream" } });
+    expect(preview).toEqual({ generation: renamed.generation, name: "upstream", branches: ["main", "side"] });
+
+    port.call
+      .mockResolvedValueOnce({ state: "completed", operationId: "r2", snapshot: snapshot({ generation: "g3" }) })
+      .mockResolvedValueOnce(remoteState([{ name: "upstream", fetchUrl: "git@a:x.git", pushUrl: "git@b:x.git" }]));
+    const pushed = await api.setRemotePushUrl(keyA, "upstream", "git@b:x.git", renamed.generation, 3);
+    expect(port.call.mock.calls[3][0]).toMatchObject({ op: "remoteSetPushUrl", fields: { name: "upstream", url: "git@b:x.git" } });
+
+    port.call
+      .mockResolvedValueOnce({ state: "completed", operationId: "r3", snapshot: snapshot({ generation: "g4" }) })
+      .mockResolvedValueOnce(remoteState([{ name: "upstream", fetchUrl: "git@a:x.git", pushUrl: null }]));
+    const cleared = await api.setRemotePushUrl(keyA, "upstream", null, pushed.generation, 4);
+    expect(port.call.mock.calls[5][0].fields).toEqual({ name: "upstream" });
+
+    port.call
+      .mockResolvedValueOnce({ state: "completed", operationId: "r4", snapshot: snapshot({ generation: "g5" }) })
+      .mockResolvedValueOnce(remoteState([]));
+    const removed = await api.removeRemote(keyA, "upstream", ["main", "side"], cleared.generation, 5);
+    expect(port.call.mock.calls[7][0]).toMatchObject({ op: "remoteRemove", fields: { name: "upstream", expectedBranches: ["main", "side"] } });
+    expect(removed.remotes).toEqual([]);
+
+    // 旧组件没有这些可选能力：提示更新组件，不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.removeRemotePreview(keyA, "upstream", removed.generation, 6)).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("asks to update the remote component when an older agent does not know the incoming history scope", async () => {
     const repo = await openHost();
     // 旧组件把 incoming 当成分支名：回 branch_missing。

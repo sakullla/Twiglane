@@ -41,6 +41,8 @@
     remoteState?: "live" | "stale" | "off";
     /** 上次核对远程的时间（毫秒）；没有可信时间时不显示。 */
     remoteCheckedAtMs?: number | null;
+    /** 后台自动获取最近一次失败（R1）：只在同步按钮上标记并在提示里说明原因，成功后由外壳清除。 */
+    autoFetchFailure?: { code: string; message: string; at: number } | null;
     pending?: "fetch" | "pull" | "push" | null;
     theme: Theme;
     disabled?: boolean;
@@ -98,6 +100,7 @@
     behind = 0,
     remoteState = "off",
     remoteCheckedAtMs = null,
+    autoFetchFailure = null,
     pending = null,
     theme,
     disabled = false,
@@ -199,6 +202,9 @@
       : remoteState === "stale"
         ? `远程状态：已过期${checkedText ? `，上次检查 ${checkedText}` : ""}；计数不代表最新`
         : "远程状态：未核对；计数只反映记录的对比",
+  );
+  let autoFetchHint = $derived(
+    autoFetchFailure ? `自动获取失败（${formatCheckedAt(autoFetchFailure.at)}）：${autoFetchFailure.message}` : "",
   );
   let syncSummary = $derived(
     pending !== null
@@ -405,10 +411,10 @@
           class="branch-pill sync-pill"
           data-titlebar-control
           class:busy={pending !== null}
-            aria-label={`同步 ${syncSummary}`}
+            aria-label={`同步 ${syncSummary}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
           aria-haspopup="menu"
           aria-expanded={syncMenu}
-          title={`同步状态：${syncSummary}\n${remoteHint}\n获取、拉取与推送都在这里`}
+          title={`同步状态：${syncSummary}\n${remoteHint}${autoFetchHint ? `\n${autoFetchHint}` : ""}\n获取、拉取与推送都在这里`}
           bind:this={syncTrigger}
           onclick={() => toggleMenu("sync")}
           onkeydown={(event) => onTriggerKey(event, "sync")}
@@ -431,6 +437,10 @@
             <span class="sync-remote" class:stale={remoteState === "stale"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true">
               {remoteState === "stale" ? "过期" : "未核"}
             </span>
+          {/if}
+          {#if autoFetchFailure}
+            <!-- 复用「过期」标记的警示样式：文字说明，不只靠颜色。 -->
+            <span class="sync-remote stale" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true">获取失败</span>
           {/if}
           {#if pending !== null}<span class="spinner"></span>{/if}
           <Icon name="chevron-down" size={13} />

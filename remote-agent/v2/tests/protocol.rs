@@ -2395,6 +2395,80 @@ fn pull_config_hint_reads_pull_rebase_without_changing_it() {
 }
 
 #[test]
+fn remote_management_renames_sets_push_url_and_removes_after_preview() {
+    let fixture = Fixture::new("remote-manage");
+    fixture.init();
+    fixture.write("a.txt", "base\n");
+    fixture.commit_all("base");
+    let base = base_of(&fixture);
+    let origin = base.join("origin.git");
+    let mirror = base.join("mirror.git");
+    git(&base, &fixture.config, &["init", "--bare", "origin.git"]);
+    git(&base, &fixture.config, &["init", "--bare", "mirror.git"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+
+    let renamed = agent.ok("remote-rename", "remoteRename", json!({
+        "repo": repo, "operationId": "op-remote-rename", "stateToken": state["stateToken"],
+        "old": "origin", "new": "upstream",
+    }));
+    assert_eq!(renamed["receipt"]["state"], "completed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "branch.main.remote"]).trim(), "upstream", "上游随之更新");
+
+    let pushed = agent.ok("remote-push-url", "remoteSetPushUrl", json!({
+        "repo": repo, "operationId": "op-remote-push-url", "stateToken": renamed["stateToken"],
+        "name": "upstream", "url": mirror.to_str().unwrap(),
+    }));
+    assert_eq!(pushed["receipt"]["state"], "completed");
+    let listed = git(&fixture.repo, &fixture.config, &["remote", "-v"]);
+    assert!(listed.contains(&format!("{} (push)", mirror.to_str().unwrap())), "{listed}");
+    let cleared = agent.ok("remote-push-clear", "remoteSetPushUrl", json!({
+        "repo": repo, "operationId": "op-remote-push-clear", "stateToken": pushed["stateToken"],
+        "name": "upstream",
+    }));
+    assert_eq!(cleared["receipt"]["state"], "completed");
+    assert!(!git(&fixture.repo, &fixture.config, &["remote", "-v"]).contains("mirror.git"));
+
+    let preview = agent.ok("remote-remove-preview", "remoteRemovePreview", json!({ "repo": repo, "name": "upstream" }));
+    assert_eq!(preview["preview"]["branches"], json!(["main"]));
+    let code = agent.error_code("remote-remove-stale", "remoteRemove", json!({
+        "repo": repo, "operationId": "op-remote-remove-stale", "stateToken": cleared["stateToken"],
+        "name": "upstream", "expectedBranches": [],
+    }));
+    assert_eq!(code, "remote_branches_changed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["remote"]).trim(), "upstream", "清单不一致时不删");
+    let latest = agent.ok("remote-status", "status", json!({ "repo": repo }));
+    let removed = agent.ok("remote-remove", "remoteRemove", json!({
+        "repo": repo, "operationId": "op-remote-remove", "stateToken": latest["stateToken"],
+        "name": "upstream", "expectedBranches": ["main"],
+    }));
+    assert_eq!(removed["receipt"]["state"], "completed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["remote"]).trim(), "");
+}
+
+#[test]
+fn background_fetch_reports_the_remote_check_time() {
+    let fixture = Fixture::new("background-fetch");
+    diverged_origin(&fixture);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let fetched = agent.ok("bg-fetch", "fetch", json!({
+        "repo": repo, "operationId": "op-bg-fetch", "stateToken": state["stateToken"],
+        "background": true,
+    }));
+    assert_eq!(fetched["receipt"]["state"], "completed");
+    assert!(fetched["snapshot"]["branch"]["remoteCheckedAtMs"].as_u64().is_some(), "{fetched}");
+    assert_eq!(fetched["snapshot"]["branch"]["liveRemoteChecked"], json!(true));
+    assert_eq!(fetched["snapshot"]["branch"]["behind"], json!(1));
+    let status = agent.ok("bg-status", "status", json!({ "repo": repo }));
+    assert!(status["snapshot"]["branch"]["remoteCheckedAtMs"].as_u64().is_some(), "状态读取同样带上核对时间");
+}
+
+#[test]
 fn a_configured_push_can_update_one_ref_and_fail_another() {
     let fixture = Fixture::new("push-partial");
     let origin = diverged_origin(&fixture);

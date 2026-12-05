@@ -157,6 +157,7 @@
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
   import SyncAuthDialog from "./lib/components/SyncAuthDialog.svelte";
+  import { AUTO_FETCH_CHOICES, AutoFetchScheduler } from "./lib/auto-fetch.svelte";
   import ShortcutHelpModal from "./lib/components/ShortcutHelpModal.svelte";
   import { scopedSelectAll } from "./lib/select-scope";
   import ProjectManager from "./lib/components/ProjectManager.svelte";
@@ -218,6 +219,8 @@
   let systemDark = $state(systemPrefersDark());
   let theme = $state<Theme>(initialTheme());
   let pullIntegration = $state<PullIntegration>("merge");
+  /** 后台自动获取间隔（分钟），0 为关闭（默认）。 */
+  let autoFetchMinutes = $state(0);
   let branchGroups = $state(true);
   /** 设置里的「显示文件视图」：关闭后左栏只有改动与历史，文件视图不挂载。 */
   let filesViewEnabled = $state(true);
@@ -2138,6 +2141,7 @@
       const settings = await api.getSettings();
       applyTheme(settings.theme);
       pullIntegration = settings.pullIntegration === "rebase" ? "rebase" : "merge";
+      autoFetchMinutes = AUTO_FETCH_CHOICES.includes(settings.autoFetchMinutes ?? 0) ? (settings.autoFetchMinutes ?? 0) : 0;
       branchGroups = settings.branchGroups !== false;
       filesViewEnabled = settings.filesView !== false;
       changeRequestsEnabled = settings.changeRequestsEnabled === true;
@@ -3869,12 +3873,45 @@
     publish: "发布分支",
   };
 
+  /**
+   * 后台自动获取（R1）：不占用 pending、不显示进行中，结果只用来刷新状态；
+   * 失败由调度器记在同步按钮上，不弹通知、不弹登录（background 获取不带凭据）。
+   */
+  const autoFetch = new AutoFetchScheduler({
+    canRun: () => opened !== null && pending === null && !reading && !syncLogin,
+    run: backgroundFetch,
+  });
+
+  async function backgroundFetch(): Promise<"fetched" | "skipped"> {
+    const current = opened;
+    if (!current) return "skipped";
+    const path = current.summary.path;
+    const snapshot = await api.fetchRemote(path, current.generation, nextId(), null, { background: true });
+    if (opened?.summary.path === path) {
+      applySnapshot(snapshot);
+      void refreshBranchTracking();
+    }
+    return "fetched";
+  }
+
+  $effect(() => {
+    const minutes = autoFetchMinutes;
+    untrack(() => autoFetch.configure(minutes));
+  });
+
+  $effect(() => {
+    const repo = opened?.summary.path ?? null;
+    untrack(() => autoFetch.setRepo(repo));
+  });
+
   async function runSync(
     name: string,
     action: (path: string, generation: number, credential: HttpCredential | null) => Promise<StatusSnapshot>,
     labels?: { live: string; done: string },
     credential: HttpCredential | null = null,
   ): Promise<AppFailure | null> {
+    // 后台获取在途时先等它结束，手动同步不会因撞上同一把同步锁而报「正在执行」。
+    if (autoFetch.running) await autoFetch.idle();
     const current = opened;
     if (!current || pending || reading) {
       // 登录窗的重试撞上其他操作：没有发出请求，窗口保留让用户稍后再提交。
@@ -3904,6 +3941,7 @@
         pushRejectedFor = null;
         forceBanner = null;
       }
+      autoFetch.noteSuccess(name === "fetch" || name === "pull");
       phaseNote = labels?.done ?? (
         name === "fetch"
           ? "远程检查已完成，工作区文件没有因为检查而改变。"
@@ -5468,6 +5506,17 @@
     }
   }
 
+  async function changeAutoFetch(next: number) {
+    const previous = autoFetchMinutes;
+    autoFetchMinutes = next;
+    try {
+      await api.setAutoFetch(next);
+    } catch (error) {
+      autoFetchMinutes = previous;
+      showError(error);
+    }
+  }
+
   async function changePullIntegration(next: PullIntegration) {
     pullIntegration = next;
     try {
@@ -6035,6 +6084,7 @@
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("focus", onWindowFocus);
+    const stopAutoFetch = autoFetch.start();
     window.addEventListener("mousedown", onMouseSideButton);
     window.addEventListener("mouseup", onMouseSideButton);
     if (typeof window.matchMedia === "function") {
@@ -6147,6 +6197,7 @@
       window.removeEventListener("keydown", scopedSelectAll);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("focus", onWindowFocus);
+      stopAutoFetch();
       window.removeEventListener("mousedown", onMouseSideButton);
       window.removeEventListener("mouseup", onMouseSideButton);
       window.clearInterval(poll);
@@ -6182,6 +6233,7 @@
     {behind}
     remoteState={remoteState}
     remoteCheckedAtMs={opened?.snapshot.branch.remoteCheckedAtMs ?? null}
+    autoFetchFailure={autoFetch.failure}
     pending={syncPending}
     remoteBusy={pending !== null && REMOTE_PENDING.has(pending)}
     {theme}
@@ -7442,6 +7494,8 @@
     onClose={closeTask}
     onTheme={(next) => runCommand(`theme.${next}`)}
     {pullIntegration}
+    {autoFetchMinutes}
+    onAutoFetch={(next) => void changeAutoFetch(next)}
     {branchGroups}
     filesView={filesViewEnabled}
     changeRequestsEnabled={changeRequestsEnabled}

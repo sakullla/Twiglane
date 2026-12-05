@@ -523,6 +523,45 @@ pub fn remote_set_url_command(
     (git.to_path_buf(), args)
 }
 
+/// 重命名远程：Git 同时改写 `remote.<old>.*`、远程跟踪引用与 `branch.<b>.remote`（上游随之更新）。
+pub fn remote_rename_command(git: &Path, root: &Path, old: &str, new: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend(["remote", "rename", "--", old, new].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
+/// 删除远程：Git 同时删除它的跟踪引用，并清掉以它为上游的分支配置。
+pub fn remote_remove_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend(["remote", "remove", "--", name].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
+/// 设置推送地址（`remote.<name>.pushurl`），获取地址不变。
+pub fn remote_set_push_url_command(git: &Path, root: &Path, name: &str, url: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend(["remote", "set-url", "--push", "--", name, url].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
+/// 清除推送地址：之后推送回到获取地址。没有配置时 Git 以 5 退出，调用方按「本来就没有」处理。
+pub fn remote_unset_push_url_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("config"),
+        OsString::from("--unset-all"),
+        OsString::from(format!("remote.{name}.pushurl")),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 读取每个本地分支配置的上游远程：`branch.<b>.remote`，以 NUL 分隔，键与值之间是换行。
+pub fn branch_remotes_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend(["config", "-z", "--get-regexp", r"^branch\..*\.remote$"].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
 pub fn fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
@@ -2452,9 +2491,30 @@ mod tests {
             commit_brief_log_command(git, root, "a..b", 10).1,
             pull_rebase_config_command(git, root).1,
             push_to_upstream_command(git, root).1,
+            remote_rename_command(git, root, "origin", "upstream").1,
+            remote_remove_command(git, root, "origin").1,
+            remote_set_push_url_command(git, root, "origin", "https://example.com/a.git").1,
+            remote_unset_push_url_command(git, root, "origin").1,
+            branch_remotes_command(git, root).1,
         ] {
             assert_no_force(&builder);
         }
+    }
+
+    #[test]
+    fn remote_management_commands_separate_options_from_names() {
+        let git = Path::new("/usr/bin/git");
+        let root = Path::new("/tmp/demo");
+        let tail = |args: Vec<OsString>, n: usize| -> Vec<String> {
+            args[args.len() - n..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(tail(remote_rename_command(git, root, "a", "b").1, 5), ["remote", "rename", "--", "a", "b"]);
+        assert_eq!(tail(remote_remove_command(git, root, "a").1, 4), ["remote", "remove", "--", "a"]);
+        assert_eq!(
+            tail(remote_set_push_url_command(git, root, "a", "u").1, 6),
+            ["remote", "set-url", "--push", "--", "a", "u"]
+        );
+        assert_eq!(tail(remote_unset_push_url_command(git, root, "a").1, 3), ["config", "--unset-all", "remote.a.pushurl"]);
     }
 
     fn assert_no_force(args: &[OsString]) {

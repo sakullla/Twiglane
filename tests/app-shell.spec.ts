@@ -3430,6 +3430,39 @@ describe("应用外壳", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("后台自动获取：聚焦时超时补一次，失败只在同步按钮标记、不弹登录不弹通知，手动获取成功后清除", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, autoFetchMinutes: 5 });
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    try {
+      render(App);
+      await openRepo();
+      const failure = { code: "auth", message: "远程需要登录。", authTarget: { scheme: "https", host: "git.example" } };
+      mocks.fetchRemote.mockRejectedValueOnce(failure);
+      offset = 6 * 60_000;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() =>
+        expect(mocks.fetchRemote).toHaveBeenCalledWith(repoPath, expect.any(Number), expect.any(Number), null, { background: true }),
+      );
+      const sync = screen.getByRole("button", { name: /^同步/ });
+      await waitFor(() => expect(sync.querySelector("[data-auto-fetch-failed]")).toBeTruthy());
+      expect(sync.getAttribute("title")).toContain("远程需要登录。");
+      expect(screen.queryByRole("dialog", { name: "登录 git.example" }), "后台获取永不弹登录").toBeNull();
+      expect(screen.queryByRole("alert"), "不弹通知").toBeNull();
+
+      // 手动获取成功：标记清除。
+      mocks.fetchRemote.mockResolvedValueOnce(snapshot);
+      await fireEvent.click(sync);
+      await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
+      await waitFor(() => expect(sync.querySelector("[data-auto-fetch-failed]")).toBeNull());
+    } finally {
+      clock.mockRestore();
+      focused.mockRestore();
+    }
+  });
+
   it("分叉拉取并列两侧提交，标注与 pull.rebase 一致的方式，确认变基后才开始", async () => {
     mocks.getSettings.mockResolvedValue({ ...appSettings, pullIntegration: "rebase" });
     mocks.branchState.mockResolvedValue(branchFixture());

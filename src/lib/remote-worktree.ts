@@ -167,6 +167,7 @@ export const REMOTE_READ_OPS = [
   "remoteState",
   "forcePushPreview",
   "pullConfigHint",
+  "remoteRemovePreview",
   "stashState",
   "mergePreview",
   "mergeSession",
@@ -211,6 +212,9 @@ export const REMOTE_WRITE_OPS = [
   "tagPush",
   "remoteAdd",
   "remoteSetUrl",
+  "remoteRename",
+  "remoteRemove",
+  "remoteSetPushUrl",
   "fetch",
   "pull",
   "push",
@@ -601,7 +605,21 @@ export function remoteBranch(snapshot: RemoteWorktreeSnapshot): BranchInfo {
 }
 
 export function remoteStatus(snapshot: RemoteWorktreeSnapshot, generation: number): StatusSnapshot {
-  if (snapshot.status) return { ...snapshot.status, generation };
+  if (snapshot.status) {
+    // agent 的状态快照带着远端一侧的核对时间与过期标记（比如后台自动获取之后）：原样透传，
+    // 旧组件缺这些字段时按「未核对」处理，不把缺省当成已核对。
+    const branch = snapshot.status.branch;
+    return {
+      ...snapshot.status,
+      generation,
+      branch: {
+        ...branch,
+        liveRemoteChecked: branch.liveRemoteChecked === true,
+        remoteCheckedAtMs: typeof branch.remoteCheckedAtMs === "number" ? branch.remoteCheckedAtMs : null,
+        remoteCheckStale: branch.remoteCheckStale === true,
+      },
+    };
+  }
   return { generation, branch: remoteBranch(snapshot), files: remoteChanges(snapshot.files) };
 }
 

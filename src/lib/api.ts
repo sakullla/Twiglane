@@ -124,6 +124,7 @@ import type {
   TerminalSnapshot,
   Theme,
   PullIntegration,
+  RemoteRemovePreview,
   UndoResult,
   RevertOutcome,
   AmendOutcome,
@@ -131,6 +132,11 @@ import type {
   AppFailure,
   RepositoryLocation,
 } from "./types";
+
+/** 获取选项：background 为后台自动获取（不带凭据、不弹登录、同步在途时跳过）。 */
+export interface FetchOptions {
+  background?: boolean;
+}
 
 /** 历史筛选。缺省字段不传，后端按当前分支、无作者、无日期、无路径处理。 */
 export interface HistoryFilters {
@@ -1278,12 +1284,36 @@ const apiBase = {
     invoke<RemoteState>("add_remote", { path, name, url, generation, requestId }),
   setRemoteUrl: (path: string, name: string, url: string, generation: number, requestId: number) =>
     invoke<RemoteState>("set_remote_url", { path, name, url, generation, requestId }),
+  /** 重命名远程：以它为上游的分支随之改到新名字。 */
+  renameRemote: (path: string, oldName: string, newName: string, generation: number, requestId: number) =>
+    invoke<RemoteState>("rename_remote", { path, oldName, newName, generation, requestId }),
+  /** 删除远程前的只读预览：列出将失去上游的本地分支。 */
+  removeRemotePreview: (path: string, name: string, generation: number, requestId: number) =>
+    invoke<RemoteRemovePreview>("remove_remote_preview", { path, name, generation, requestId }),
+  /** 删除远程；expectedBranches 原样带回预览清单，后端核对不一致时不删。 */
+  removeRemote: (path: string, name: string, expectedBranches: string[], generation: number, requestId: number) =>
+    invoke<RemoteState>("remove_remote", { path, name, expectedBranches, generation, requestId }),
+  /** 设置推送地址；url 为 null 时清除，推送回到获取地址。 */
+  setRemotePushUrl: (path: string, name: string, url: string | null, generation: number, requestId: number) =>
+    invoke<RemoteState>("set_remote_push_url", { path, name, url, generation, requestId }),
   /*
    * 同步类命令的 credential：HTTP(S) 认证失败后就地登录的一次性凭据（带 authTarget）。
    * 只作为这一次 Git 进程的认证头，不进参数、配置或应用数据；没有时不传这个字段。
    */
-  fetchRemote: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
-    invoke<StatusSnapshot>("fetch_remote", withCredential({ path, generation, requestId }, credential)),
+  /**
+   * background：后台自动获取。永不携带凭据（认证失败不进入登录流程）；
+   * 同步操作在途时后端以 busy_skipped 跳过本轮。
+   */
+  fetchRemote: (
+    path: string,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+    options: FetchOptions = {},
+  ) =>
+    options.background
+      ? invoke<StatusSnapshot>("fetch_remote", { path, generation, requestId, background: true })
+      : invoke<StatusSnapshot>("fetch_remote", withCredential({ path, generation, requestId }, credential)),
   pullFastForward: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
     invoke<StatusSnapshot>("pull_fast_forward", withCredential({ path, generation, requestId }, credential)),
   pushBranch: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
@@ -1909,6 +1939,8 @@ const apiBase = {
   setTheme: (theme: Theme) => invoke<void>("set_theme", { theme }),
   setPullIntegration: (pullIntegration: PullIntegration) =>
     invoke<void>("set_pull_integration", { pullIntegration }),
+  /** 后台自动获取间隔（分钟）：0（关闭）、5、10、15、30、60。 */
+  setAutoFetch: (minutes: number) => invoke<void>("set_auto_fetch", { minutes }),
   setBranchGroups: (branchGroups: boolean) => invoke<void>("set_branch_groups", { branchGroups }),
   setFilesView: (filesView: boolean) => invoke<void>("set_files_view", { filesView }),
   setChangeRequestsEnabled: (changeRequestsEnabled: boolean) =>
@@ -3476,13 +3508,62 @@ const remoteOverrides: Record<string, unknown> = {
     return await remoteRemoteStateOf(session, snapshot);
   },
 
+  async renameRemote(path: string, oldName: string, newName: string, generation: number, requestId: number): Promise<RemoteState> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.renameRemote(path, oldName, newName, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const snapshot = await remoteBridgeWrite(session, generation, "remoteRename", { old: oldName, new: newName });
+    return await remoteRemoteStateOf(session, snapshot);
+  },
+
+  async removeRemotePreview(path: string, name: string, generation: number, requestId: number): Promise<RemoteRemovePreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.removeRemotePreview(path, name, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "remoteRemovePreview", { name });
+    return { ...bridgeField<RemoteRemovePreview>(result, "preview"), generation: session.generation };
+  },
+
+  async removeRemote(
+    path: string,
+    name: string,
+    expectedBranches: string[],
+    generation: number,
+    requestId: number,
+  ): Promise<RemoteState> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.removeRemote(path, name, expectedBranches, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const snapshot = await remoteBridgeWrite(session, generation, "remoteRemove", { name, expectedBranches });
+    return await remoteRemoteStateOf(session, snapshot);
+  },
+
+  async setRemotePushUrl(path: string, name: string, url: string | null, generation: number, requestId: number): Promise<RemoteState> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.setRemotePushUrl(path, name, url, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { name };
+    if (url) fields.url = url;
+    const snapshot = await remoteBridgeWrite(session, generation, "remoteSetPushUrl", fields);
+    return await remoteRemoteStateOf(session, snapshot);
+  },
+
   /* ---------------------------------------------------------------- *
    * 远端桥接：同步
    * ---------------------------------------------------------------- */
 
-  async fetchRemote(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.fetchRemote(path, generation, requestId, credential);
+  async fetchRemote(
+    path: string,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+    options: FetchOptions = {},
+  ): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.fetchRemote(path, generation, requestId, credential, options);
     const session = remoteBridgeSession(path, generation);
+    if (options.background) {
+      // 后台获取不排队：上一条远端写入还没核对完时直接跳过本轮，不留下待核对的写入。
+      if (session.pending) throw remoteError("busy_skipped", "另一项远端操作正在进行，这一轮自动获取已跳过。", session.generation);
+      // 核对时间与过期标记由 agent 的状态快照带回（remoteCheckedAtMs/remoteCheckStale），remoteStatus 原样透传。
+      const snapshot = await remoteBridgeWrite(session, generation, "fetch", { background: true });
+      return remoteStatus(snapshot, session.generation);
+    }
     const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetch", withCredential({}, credential));
     return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },

@@ -679,6 +679,16 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "push_tracking_unfinished" => "请刷新分支列表并核对上游。如需建立跟踪，请从分支列表设置。",
         "push_target_changed" => "原推送目标已变化。请恢复提交时的远程地址和上游分支后再重试。",
         "push_intent_changed" => "原提交回执与当前分支或提交不符，请重新打开仓库核对。",
+        "busy_skipped" => "另一项同步操作正在进行，这一轮自动获取已跳过。",
+        "duplicate" => "该操作正在执行，未重复启动。",
+        "remote_exists" => "已有同名远程，没有修改远程配置。",
+        "remote_missing" => "没有这个远程，没有修改远程配置。",
+        "remote_name" => "远程名称无效，没有修改远程配置。",
+        "remote_url" => "远程地址无效，没有修改远程配置。",
+        "remote_secret" => "远程地址包含凭据或令牌，没有写入 Git 配置。",
+        "remote_failed" => "Git 没有完成这次远程配置修改。",
+        "remote_unverified" => "远程配置与预期不一致，请刷新后核对。",
+        "remote_branches_changed" => "以这个远程为上游的分支已变化，没有删除。请重新确认。",
         _ => {
             return AppError::new(
                 "ssh_failed",
@@ -1978,6 +1988,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "remoteState",
     "forcePushPreview",
     "pullConfigHint",
+    "remoteRemovePreview",
     "stashState",
     "mergePreview",
     "mergeSession",
@@ -2023,6 +2034,9 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "tagPush",
     "remoteAdd",
     "remoteSetUrl",
+    "remoteRename",
+    "remoteRemove",
+    "remoteSetPushUrl",
     "fetch",
     "pull",
     "push",
@@ -2053,7 +2067,15 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
-const BRIDGE_OPTIONAL_OPS: &[&str] = &["forcePushPreview", "forcePushWithLease", "pullConfigHint"];
+const BRIDGE_OPTIONAL_OPS: &[&str] = &[
+    "forcePushPreview",
+    "forcePushWithLease",
+    "pullConfigHint",
+    "remoteRename",
+    "remoteRemovePreview",
+    "remoteRemove",
+    "remoteSetPushUrl",
+];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
 fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
@@ -3521,6 +3543,22 @@ input.on("line", line => {
         }
         for op in BRIDGE_READ_OPS.iter().chain(BRIDGE_WRITE_OPS.iter()) {
             assert!(bridge_kind(op).is_ok(), "{op}");
+        }
+    }
+
+    #[test]
+    fn remote_management_ops_are_optional_bridge_capabilities() {
+        assert!(matches!(bridge_kind("remoteRemovePreview"), Ok(BridgeKind::Read)));
+        for op in ["remoteRename", "remoteRemove", "remoteSetPushUrl"] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Write)), "{op}");
+        }
+        for op in ["remoteRename", "remoteRemovePreview", "remoteRemove", "remoteSetPushUrl"] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported");
+        }
+        for code in ["busy_skipped", "remote_exists", "remote_branches_changed"] {
+            assert_eq!(remote_error(code).code, code, "{code} 保留原分类");
         }
     }
 

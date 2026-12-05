@@ -303,6 +303,15 @@ pub struct RemoteInfo {
     pub push_url: Option<String>,
 }
 
+/// 删除远程前的预览：以它为上游的本地分支会失去上游，确认时原样带回以核对没有变化。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRemovePreview {
+    pub generation: u64,
+    pub name: String,
+    pub branches: Vec<String>,
+}
+
 /// 强推预览与分叉拉取里列出的一条提交。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

@@ -120,6 +120,9 @@ enum WriteOp {
     TagPush,
     RemoteAdd,
     RemoteSetUrl,
+    RemoteRename,
+    RemoteRemove,
+    RemoteSetPushUrl,
     Fetch,
     FetchBranches,
     Pull,
@@ -173,6 +176,9 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::TagPush,
     WriteOp::RemoteAdd,
     WriteOp::RemoteSetUrl,
+    WriteOp::RemoteRename,
+    WriteOp::RemoteRemove,
+    WriteOp::RemoteSetPushUrl,
     WriteOp::Fetch,
     WriteOp::FetchBranches,
     WriteOp::Pull,
@@ -245,6 +251,9 @@ impl WriteOp {
             Self::TagPush => "tagPush",
             Self::RemoteAdd => "remoteAdd",
             Self::RemoteSetUrl => "remoteSetUrl",
+            Self::RemoteRename => "remoteRename",
+            Self::RemoteRemove => "remoteRemove",
+            Self::RemoteSetPushUrl => "remoteSetPushUrl",
             Self::Fetch => "fetch",
             Self::FetchBranches => "fetchBranches",
             Self::Pull => "pull",
@@ -592,6 +601,7 @@ impl Context {
             "remoteState" => self.remote_state(&request.fields, cancel).await,
             "forcePushPreview" => self.force_push_preview(&request.fields, cancel).await,
             "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
+            "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1331,6 +1341,28 @@ impl Context {
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "integration": hint.integration }))
+    }
+
+    /// 删除远程前的只读预览：列出以它为上游、删除后会失去上游的本地分支。
+    async fn remote_remove_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let name = string_field(fields, "name")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = sync::remove_remote_preview(
+            &self.backend,
+            &session.key,
+            &name,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
     }
 
     async fn merge_preview(
@@ -2616,9 +2648,40 @@ impl Context {
                 .await?;
                 Ok(("remote".to_string(), to_value(state)?))
             }
+            WriteOp::RemoteRename => {
+                let old = string_field(fields, "old")?;
+                let new = string_field(fields, "new")?;
+                let state = sync::rename_remote(backend, path, &old, &new, generation, request_id).await?;
+                Ok(("remote".to_string(), to_value(state)?))
+            }
+            WriteOp::RemoteRemove => {
+                let name = string_field(fields, "name")?;
+                let expected = string_list_field(fields, "expectedBranches")?;
+                let state =
+                    sync::remove_remote(backend, path, &name, &expected, generation, request_id).await?;
+                Ok(("remote".to_string(), to_value(state)?))
+            }
+            WriteOp::RemoteSetPushUrl => {
+                // 缺省或空串表示清除推送地址。
+                let url = optional_text_field(fields, "url")?.filter(|url| !url.is_empty());
+                let state = sync::set_remote_push_url(
+                    backend,
+                    path,
+                    &string_field(fields, "name")?,
+                    url.as_deref(),
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("remote".to_string(), to_value(state)?))
+            }
             WriteOp::Fetch => {
-                let snapshot =
-                    sync::fetch_remote(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
+                // 后台自动获取：不带凭据，同步在途时以 busy_skipped 跳过本轮。
+                let snapshot = if bool_field(fields, "background") {
+                    sync::fetch_remote_background(backend, path, generation, request_id).await?
+                } else {
+                    sync::fetch_remote(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?
+                };
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::FetchBranches => {
@@ -3390,7 +3453,6 @@ fn optional_lines(
         .map_err(|_| AppError::new("invalid_request", "字段 lines 不是有效的行选择。"))?;
     Ok(Some(lines))
 }
-/// 可缺省且允许空串的文本字段：搜索词、提交说明、rebase 基底等都可能被清空。
 /// 握手声明的可选特性（不是 op，不进 capabilities）。
 /// `syncCredential`：同步类写入接受一次性 `credential` 字段，认证失败的错误带 `authTarget`。
 pub const AGENT_FEATURES: &[&str] = &["syncCredential"];
@@ -3410,6 +3472,7 @@ fn credential_field(
     }
 }
 
+/// 可缺省且允许空串的文本字段：搜索词、提交说明、rebase 基底等都可能被清空。
 fn optional_text_field(
     fields: &Map<String, Value>,
     key: &str,

@@ -19,6 +19,8 @@ use crate::git::command::{
     fetch_command, publish_command, pull_ff_command, push_command, remote_names_command,
     push_to_remote_command, push_to_upstream_command,
     remote_add_command, remote_set_url_command, remote_verbose_command, verify_ref_command,
+    branch_remotes_command, remote_remove_command, remote_rename_command,
+    remote_set_push_url_command, remote_unset_push_url_command,
     change_request_log_command, commit_brief_log_command, force_push_with_lease_command,
     pull_rebase_config_command, unpushed_tips_command,
     rename_branch_command, worktree_add_command,
@@ -441,6 +443,184 @@ pub async fn set_remote_url(
     settle_read!(backend, &root, scheduled.generation, |current| {
         load_remote_state(backend, &root, current, internal_request_id()).await
     })
+}
+
+/// 重命名远程。以它为上游的分支由 Git 一并改到新名字，远程跟踪引用也随之搬迁。
+pub async fn rename_remote(
+    backend: &Backend,
+    path: &str,
+    old: &str,
+    new: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    let root = repo_root(path)?;
+    let _guard = backend
+        .actions
+        .enter(action_key("remote", &repo_key(&root)))?;
+    validate_remote_name(old)?;
+    validate_remote_name(new)?;
+    let git = require_git(backend).await?;
+    let (pairs, generation) =
+        remote_pairs(backend, &root, &git.path, generation, request_id).await?;
+    if !pairs.iter().any(|remote| remote.name == old) {
+        return Err(AppError::new("remote_missing", "没有这个远程，未重命名。").with_generation(generation));
+    }
+    if pairs.iter().any(|remote| remote.name == new) {
+        return Err(AppError::new("remote_exists", "已有同名远程，未重命名。").with_generation(generation));
+    }
+    let (program, args) = remote_rename_command(&git.path, &root, old, new);
+    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    if scheduled.output.exit_code != 0 {
+        return Err(finish_remote("remote_failed", &scheduled, "没有重命名远程。"));
+    }
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        confirm_remote_presence(backend, &root, &git.path, new, true, current).await
+    })?;
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        confirm_remote_presence(backend, &root, &git.path, old, false, current).await
+    })?;
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        load_remote_state(backend, &root, current, internal_request_id()).await
+    })
+}
+
+/// 删除远程前的只读预览：列出 `branch.<b>.remote` 指向它的本地分支（删除后它们失去上游）。
+pub async fn remove_remote_preview(
+    backend: &Backend,
+    path: &str,
+    name: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::RemoteRemovePreview, AppError> {
+    let root = repo_root(path)?;
+    validate_remote_name(name)?;
+    let git = require_git(backend).await?;
+    let (pairs, generation) =
+        remote_pairs(backend, &root, &git.path, generation, request_id).await?;
+    if !pairs.iter().any(|remote| remote.name == name) {
+        return Err(AppError::new("remote_missing", "没有这个远程。").with_generation(generation));
+    }
+    let (branches, generation) = branches_tracking(backend, &root, &git.path, name, generation).await?;
+    Ok(crate::model::RemoteRemovePreview {
+        generation,
+        name: name.to_string(),
+        branches,
+    })
+}
+
+/// 删除远程。`expected_branches` 是预览里展示给用户的「将失去上游的分支」，
+/// 写入前在同一把远程锁内重读核对；不一致就不删，让用户看到最新清单再确认。
+pub async fn remove_remote(
+    backend: &Backend,
+    path: &str,
+    name: &str,
+    expected_branches: &[String],
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    let root = repo_root(path)?;
+    let _guard = backend
+        .actions
+        .enter(action_key("remote", &repo_key(&root)))?;
+    validate_remote_name(name)?;
+    let git = require_git(backend).await?;
+    let (pairs, generation) =
+        remote_pairs(backend, &root, &git.path, generation, request_id).await?;
+    if !pairs.iter().any(|remote| remote.name == name) {
+        return Err(AppError::new("remote_missing", "没有这个远程，未删除。").with_generation(generation));
+    }
+    let (branches, generation) = branches_tracking(backend, &root, &git.path, name, generation).await?;
+    let mut expected = expected_branches.to_vec();
+    expected.sort();
+    expected.dedup();
+    if branches != expected {
+        return Err(AppError::new(
+            "remote_branches_changed",
+            "以这个远程为上游的分支已变化，未删除。请重新确认。",
+        )
+        .with_generation(generation));
+    }
+    let (program, args) = remote_remove_command(&git.path, &root, name);
+    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    if scheduled.output.exit_code != 0 {
+        return Err(finish_remote("remote_failed", &scheduled, "没有删除远程。"));
+    }
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        confirm_remote_presence(backend, &root, &git.path, name, false, current).await
+    })?;
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        load_remote_state(backend, &root, current, internal_request_id()).await
+    })
+}
+
+/// 设置（`Some`）或清除（`None`）远程的推送地址；获取地址不变，写后按 `remote -v` 回读确认。
+pub async fn set_remote_push_url(
+    backend: &Backend,
+    path: &str,
+    name: &str,
+    url: Option<&str>,
+    generation: u64,
+    request_id: u64,
+) -> Result<RemoteState, AppError> {
+    let root = repo_root(path)?;
+    let _guard = backend
+        .actions
+        .enter(action_key("remote", &repo_key(&root)))?;
+    validate_remote_name(name)?;
+    if let Some(url) = url {
+        validate_remote_url(url)?;
+    }
+    let git = require_git(backend).await?;
+    let (pairs, generation) =
+        remote_pairs(backend, &root, &git.path, generation, request_id).await?;
+    if !pairs.iter().any(|remote| remote.name == name) {
+        return Err(AppError::new("remote_missing", "没有这个远程，未写入推送地址。").with_generation(generation));
+    }
+    let (program, args) = match url {
+        Some(url) => remote_set_push_url_command(&git.path, &root, name, url),
+        None => remote_unset_push_url_command(&git.path, &root, name),
+    };
+    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    // `config --unset-all` 在没有这项配置时以 5 退出：本来就没有推送地址，等同于已清除。
+    let cleared_already = url.is_none() && scheduled.output.exit_code == 5;
+    if scheduled.output.exit_code != 0 && !cleared_already {
+        return Err(finish_remote("remote_failed", &scheduled, "没有修改推送地址。"));
+    }
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        confirm_push_url(backend, &root, &git.path, name, url, current).await
+    })?;
+    settle_read!(backend, &root, scheduled.generation, |current| {
+        load_remote_state(backend, &root, current, internal_request_id()).await
+    })
+}
+
+/// 后台自动获取（R1）：与手动获取同一条命令，但不接受凭据；同步类操作在途时不排队，
+/// 直接以 `busy_skipped` 跳过本轮，调用方把它当作「这次没做」，不是失败。
+pub async fn fetch_remote_background(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    let root = repo_root(path)?;
+    let key = repo_key(&root);
+    let _guard = match backend.actions.enter(action_key("sync", &key)) {
+        Ok(guard) => guard,
+        Err(error) if error.code == "duplicate" => return Err(busy_skipped()),
+        Err(error) => return Err(error),
+    };
+    let generation = fetch_refs(backend, &root, generation, request_id, Vec::new()).await?;
+    settle_read!(backend, &root, generation, |current| snapshot_at(
+        backend, &root, current, internal_request_id()
+    ).await).map_err(sync_readback)
+}
+
+pub(crate) fn busy_skipped() -> AppError {
+    AppError::new(
+        "busy_skipped",
+        "另一项同步操作正在进行，这一轮自动获取已跳过。",
+    )
 }
 
 pub async fn fetch_remote(
@@ -1912,6 +2092,84 @@ async fn confirm_remote_url(
         ));
     }
     Ok(())
+}
+
+async fn confirm_remote_presence(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    name: &str,
+    present: bool,
+    generation: u64,
+) -> Result<(), AppError> {
+    let (pairs, _) = remote_pairs(backend, root, git, generation, internal_request_id()).await?;
+    if pairs.iter().any(|remote| remote.name == name) != present {
+        return Err(AppError::new(
+            "remote_unverified",
+            "远程配置与预期不一致，未把它当作已更新。请刷新后核对。",
+        ));
+    }
+    Ok(())
+}
+
+async fn confirm_push_url(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    name: &str,
+    url: Option<&str>,
+    generation: u64,
+) -> Result<(), AppError> {
+    let (pairs, _) = remote_pairs(backend, root, git, generation, internal_request_id()).await?;
+    let Some(found) = pairs.iter().find(|remote| remote.name == name) else {
+        return Err(AppError::new("remote_unverified", "Git 没有留下这个远程，请刷新后重试。"));
+    };
+    let push = found.push.as_deref().unwrap_or(&found.fetch);
+    let ok = match url {
+        Some(url) => push == url,
+        None => push == found.fetch,
+    };
+    if !ok {
+        return Err(AppError::new(
+            "remote_unverified",
+            format!("推送地址与 Git 记录不一致，未把它当作已更新。当前记录是 {}。", redact(push)),
+        ));
+    }
+    Ok(())
+}
+
+/// `branch.<b>.remote == name` 的本地分支，按名称排序去重。
+async fn branches_tracking(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    name: &str,
+    generation: u64,
+) -> Result<(Vec<String>, u64), AppError> {
+    let (program, args) = branch_remotes_command(git, root);
+    let read = read_repo(backend, root, generation, internal_request_id(), program, args).await?;
+    match read.output.exit_code {
+        0 => Ok((parse_branch_remotes(&read.output.stdout, name), read.generation)),
+        // 没有任何分支配置了上游远程。
+        1 => Ok((Vec::new(), read.generation)),
+        _ => Err(git_failure("remote_failed", &read.output, "无法读取分支的上游配置。")
+            .with_generation(read.generation)),
+    }
+}
+
+fn parse_branch_remotes(bytes: &[u8], name: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut branches: Vec<String> = text
+        .split('\0')
+        .filter_map(|record| {
+            let (key, value) = record.split_once('\n')?;
+            let branch = key.strip_prefix("branch.")?.strip_suffix(".remote")?;
+            (value == name && !branch.is_empty()).then(|| branch.to_string())
+        })
+        .collect();
+    branches.sort();
+    branches.dedup();
+    branches
 }
 
 async fn load_remote_state(
@@ -4010,6 +4268,115 @@ mod tests {
         let shown = &hidden.remotes[0].fetch_url;
         assert!(!shown.contains("ghp_abcdefghijklmnopqrstuvwxyz1234"));
         assert!(shown.contains("[redacted]"));
+    }
+
+    #[tokio::test]
+    async fn remote_rename_remove_and_push_url_update_git_config() {
+        let fixture = crate::test_support::git_fixture("remote-manage");
+        let backend = fixture.backend();
+        let (origin, work) = seed_bare(&fixture);
+        git(&work, &["branch", "--set-upstream-to", "origin/main", "main"]);
+        git(&work, &["branch", "side"]);
+        git(&work, &["config", "branch.side.remote", "origin"]);
+        git(&work, &["config", "branch.side.merge", "refs/heads/main"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+
+        // 重命名：上游随之改到新名字。
+        let renamed = rename_remote(&backend, &path, "origin", "upstream", opened.generation, 2)
+            .await
+            .unwrap();
+        assert_eq!(renamed.remotes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["upstream"]);
+        assert_eq!(git_text(&work, &["config", "branch.main.remote"]), "upstream");
+        assert_eq!(renamed.snapshot.branch.upstream.as_deref(), Some("upstream/main"));
+        let taken = rename_remote(&backend, &path, "upstream", "upstream", renamed.generation, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(taken.code, "remote_exists");
+        let missing = rename_remote(&backend, &path, "nope", "other", renamed.generation, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "remote_missing");
+        let invalid = rename_remote(&backend, &path, "upstream", "-x", renamed.generation, 5)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "remote_name");
+
+        // 推送地址：设置后 `remote -v` 的 push 行不同于 fetch，清除后回到获取地址。
+        let mirror = fixture.path().join("mirror.git");
+        git(fixture.path(), &["clone", "--bare", repo_key(&origin).as_str(), "mirror.git"]);
+        let pushed = set_remote_push_url(&backend, &path, "upstream", Some(&repo_key(&mirror)), renamed.generation, 6)
+            .await
+            .unwrap();
+        assert_eq!(pushed.remotes[0].push_url.as_deref(), Some(repo_key(&mirror).as_str()));
+        assert_eq!(pushed.remotes[0].fetch_url, repo_key(&origin));
+        assert!(git_text(&work, &["remote", "-v"]).contains(&format!("{} (push)", repo_key(&mirror))));
+        let secret = "https://user:ghp_abcdefghijklmnopqrstuvwxyz1234@github.com/acme/app.git";
+        let rejected = set_remote_push_url(&backend, &path, "upstream", Some(secret), pushed.generation, 7)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "remote_secret");
+        let cleared = set_remote_push_url(&backend, &path, "upstream", None, pushed.generation, 8)
+            .await
+            .unwrap();
+        assert_eq!(cleared.remotes[0].push_url, None);
+        assert!(!git_text(&work, &["config", "--list", "--local"]).contains("pushurl"));
+        // 本来就没有推送地址时再清除一次也算成功。
+        let cleared = set_remote_push_url(&backend, &path, "upstream", None, cleared.generation, 9)
+            .await
+            .unwrap();
+
+        // 删除：预览列出将失去上游的分支，清单不一致时不删。
+        let preview = remove_remote_preview(&backend, &path, "upstream", cleared.generation, 10)
+            .await
+            .unwrap();
+        assert_eq!(preview.branches, ["main", "side"]);
+        let stale = remove_remote(&backend, &path, "upstream", &["main".to_string()], preview.generation, 11)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "remote_branches_changed");
+        assert_eq!(git_text(&work, &["remote"]), "upstream");
+        let removed = remove_remote(&backend, &path, "upstream", &preview.branches, preview.generation, 12)
+            .await
+            .unwrap();
+        assert!(removed.remotes.is_empty());
+        assert_eq!(removed.snapshot.branch.upstream, None);
+        assert_eq!(git_text(&work, &["remote"]), "");
+        let gone = remove_remote_preview(&backend, &path, "upstream", removed.generation, 13)
+            .await
+            .unwrap_err();
+        assert_eq!(gone.code, "remote_missing");
+    }
+
+    #[tokio::test]
+    async fn background_fetch_skips_while_a_sync_is_running() {
+        let fixture = crate::test_support::git_fixture("auto-fetch-busy");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let held = backend
+            .actions
+            .enter(action_key("sync", &opened.summary.path))
+            .unwrap();
+        let skipped = fetch_remote_background(&backend, &opened.summary.path, opened.generation, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(skipped.code, "busy_skipped");
+        assert!(backend.remote_checks.get(&opened.summary.path).is_none(), "跳过的一轮没有核对远程");
+        drop(held);
+        let fetched = fetch_remote_background(&backend, &opened.summary.path, opened.generation, 3)
+            .await
+            .unwrap();
+        assert!(fetched.branch.remote_checked_at_ms.is_some());
+        assert!(fetched.branch.live_remote_checked);
+    }
+
+    #[test]
+    fn branch_remote_config_lists_only_branches_on_that_remote() {
+        let raw = b"branch.main.remote\norigin\0branch.feat/x.y.remote\norigin\0branch.other.remote\nfork\0";
+        assert_eq!(parse_branch_remotes(raw, "origin"), ["feat/x.y", "main"]);
+        assert_eq!(parse_branch_remotes(raw, "fork"), ["other"]);
+        assert!(parse_branch_remotes(b"", "origin").is_empty());
     }
 
     #[tokio::test]

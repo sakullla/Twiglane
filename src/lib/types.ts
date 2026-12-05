@@ -790,6 +790,8 @@ export interface SettingsDto {
   settingsWarning: string | null;
   /** 旧响应可能缺省；外壳按 merge 处理。 */
   pullIntegration?: PullIntegration;
+  /** 后台自动获取间隔（分钟），0 为关闭；旧响应缺省时按关闭处理。 */
+  autoFetchMinutes?: number;
   /** 旧响应可能缺省；外壳按开启处理。 */
   branchGroups?: boolean;
   /** 左栏是否显示「文件」视图；旧响应缺省时按显示处理。 */
@@ -924,6 +926,13 @@ export interface RemoteState {
   generation: number;
   remotes: RemoteInfo[];
   snapshot: StatusSnapshot;
+}
+
+/** 删除远程前的预览：以它为上游、删除后会失去上游的本地分支。确认时原样带回核对。 */
+export interface RemoteRemovePreview {
+  generation: number;
+  name: string;
+  branches: string[];
 }
 
 export interface BranchRecord {

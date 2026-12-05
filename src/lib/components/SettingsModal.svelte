@@ -42,6 +42,9 @@
     pullIntegration?: PullIntegration;
     branchGroups?: boolean;
     onPullIntegration?: (mode: PullIntegration) => void;
+    /** 后台自动获取间隔（分钟），0 为关闭（默认）。 */
+    autoFetchMinutes?: number;
+    onAutoFetch?: (minutes: number) => void;
     onBranchGroups?: (enabled: boolean) => void;
     /** 左栏是否显示「文件」视图。 */
     filesView?: boolean;
@@ -75,6 +78,8 @@
     pullIntegration = "merge",
     branchGroups = true,
     onPullIntegration = () => {},
+    autoFetchMinutes = 0,
+    onAutoFetch = () => {},
     onBranchGroups = () => {},
     filesView = true,
     onFilesView = () => {},
@@ -101,6 +106,16 @@
     { id: "rebase", label: "变基" },
   ];
 
+  /** 自动获取的几档间隔：与后端 AUTO_FETCH_MINUTES 一致。 */
+  const AUTO_FETCHES: { minutes: number; label: string }[] = [
+    { minutes: 0, label: "关闭" },
+    { minutes: 5, label: "5 分钟" },
+    { minutes: 10, label: "10 分钟" },
+    { minutes: 15, label: "15 分钟" },
+    { minutes: 30, label: "30 分钟" },
+    { minutes: 60, label: "60 分钟" },
+  ];
+
   let runtimeSection = $state<HTMLElement | null>(null);
   let updateSection = $state<HTMLElement | null>(null);
   let terminalSection = $state<HTMLElement | null>(null);
@@ -111,7 +126,7 @@
   type SectionId = "appearance" | "repository" | "change-request" | "terminal" | "remote" | "runtime" | "update";
   const SECTIONS: { id: SectionId; label: string; icon: IconName; keywords: string }[] = [
     { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
-    { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase" },
+    { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
     { id: "change-request", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
     { id: "terminal", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
     { id: "remote", label: "远程 SSH", icon: "cloud", keywords: "远程 SSH 主机 密钥 密码 ssh-agent 远端组件 连接" },
@@ -922,6 +937,25 @@
               onchange={(event) => onFilesView((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
+        </div>
+
+        <div class="settings-subhead">
+          <div>
+            <h3>同步</h3>
+            <p>窗口在前台时按间隔在后台获取远程更新，不改本地文件；有同步操作进行时跳过这一轮。失败只在同步按钮上标记，不弹窗、不要求登录。</p>
+          </div>
+        </div>
+        <div class="settings-group" data-settings-group="sync">
+          <div class="settings-row">
+            <span class="settings-label">后台自动获取<small>失焦时暂停，回到窗口时如已超过间隔会立即补一次</small></span>
+            <div class="segmented" role="group" aria-label="后台自动获取">
+              {#each AUTO_FETCHES as option (option.minutes)}
+                <button type="button" aria-pressed={autoFetchMinutes === option.minutes} data-auto-fetch={option.minutes} onclick={() => onAutoFetch(option.minutes)}>
+                  {option.label}
+                </button>
+              {/each}
+            </div>
+          </div>
         </div>
       </section>
 

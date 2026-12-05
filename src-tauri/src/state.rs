@@ -199,6 +199,9 @@ pub struct Persisted {
     pub theme: Theme,
     #[serde(default)]
     pub pull_integration: PullIntegration,
+    /// 后台自动获取间隔（分钟）；0 为关闭。旧设置文件缺省关闭。
+    #[serde(default)]
+    pub auto_fetch_minutes: u32,
     #[serde(default = "default_branch_groups")]
     pub branch_groups: bool,
     /// 左栏是否显示「文件」视图；旧设置文件缺省为显示。
@@ -236,6 +239,7 @@ impl Default for Persisted {
             version: STATE_VERSION,
             theme: Theme::Dark,
             pull_integration: PullIntegration::Merge,
+            auto_fetch_minutes: 0,
             branch_groups: true,
             files_view: true,
             change_requests_enabled: false,
@@ -253,6 +257,9 @@ impl Default for Persisted {
         }
     }
 }
+
+/// 自动获取的可选间隔（分钟），0 表示关闭。
+pub const AUTO_FETCH_MINUTES: [u32; 6] = [0, 5, 10, 15, 30, 60];
 
 /// 主机记录的文本字段：去掉首尾空白后必须非空、无控制字符、长度有限，
 /// 且不能以 `-` 开头（避免被 OpenSSH 当成选项）。
@@ -403,6 +410,20 @@ impl AppStore {
     pub fn set_pull_integration(&self, pull_integration: PullIntegration) -> Result<(), AppError> {
         self.update(|data| {
             data.pull_integration = pull_integration;
+            Ok(())
+        })
+    }
+
+    /// 只接受设置页提供的几档：关闭/5/10/15/30/60 分钟，其他值不写入。
+    pub fn set_auto_fetch(&self, minutes: u32) -> Result<(), AppError> {
+        if !AUTO_FETCH_MINUTES.contains(&minutes) {
+            return Err(AppError::new(
+                "invalid_setting",
+                "自动获取间隔只能是关闭、5、10、15、30 或 60 分钟，设置未修改。",
+            ));
+        }
+        self.update(|data| {
+            data.auto_fetch_minutes = minutes;
             Ok(())
         })
     }
@@ -933,6 +954,31 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(again.path()).unwrap()).unwrap();
         assert_eq!(saved["pullIntegration"], "rebase");
         assert_eq!(saved["branchGroups"], false);
+    }
+
+    #[test]
+    fn auto_fetch_defaults_off_and_only_accepts_offered_intervals() {
+        let dir = crate::test_support::TempDir::new("state-auto-fetch");
+        let path = dir.path().join("state.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"theme":"light","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
+        )
+        .unwrap();
+        let store = AppStore::open(path.clone());
+        assert_eq!(Persisted::default().auto_fetch_minutes, 0);
+        assert_eq!(store.snapshot().auto_fetch_minutes, 0, "旧设置文件默认关闭");
+        let rejected = store.set_auto_fetch(7).unwrap_err();
+        assert_eq!(rejected.code, "invalid_setting");
+        assert_eq!(store.snapshot().auto_fetch_minutes, 0);
+        store.set_auto_fetch(15).unwrap();
+        let again = AppStore::open(path);
+        assert_eq!(again.snapshot().auto_fetch_minutes, 15);
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(again.path()).unwrap()).unwrap();
+        assert_eq!(saved["autoFetchMinutes"], 15);
+        again.set_auto_fetch(0).unwrap();
+        assert_eq!(again.snapshot().auto_fetch_minutes, 0);
     }
 
     #[test]

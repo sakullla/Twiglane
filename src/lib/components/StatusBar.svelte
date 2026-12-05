@@ -36,6 +36,12 @@
     /** 当前仓库的终端数量；多于一个时在入口上显示，收起时也知道有几个在跑。 */
     terminalCount?: number;
     onToggleTerminal?: () => void;
+    /**
+     * SSH 远端仓库的连接状态（本机仓库为 null，不显示）：connected / reconnecting / disconnected。
+     * 断开时按钮立即重新连接；正在重连时只显示进度。
+     */
+    remoteConnection?: { status: "connected" | "reconnecting" | "disconnected"; label: string; detail?: string | null } | null;
+    onReconnect?: () => void;
   }
 
   let {
@@ -58,6 +64,8 @@
     terminalOpen = false,
     terminalCount = 0,
     onToggleTerminal,
+    remoteConnection = null,
+    onReconnect,
   }: Props = $props();
 
   let dotClass = $derived(degraded || warning ? "stale" : hasRepo ? "" : "off");
@@ -134,6 +142,37 @@
   </button>
   {#if healthTipOpen}
     <span class="sb-item sb-health-note" role="status" aria-live="polite">{healthText}</span>
+  {/if}
+  {#if hasRepo && remoteConnection}
+    {@const tip = remoteConnection.detail ? `${remoteConnection.label}：${remoteConnection.detail}` : remoteConnection.label}
+    {#if remoteConnection.status === "disconnected" && onReconnect}
+      <button
+        type="button"
+        class="sb-item sb-connection disconnected"
+        data-remote-connection="disconnected"
+        aria-label={`SSH ${remoteConnection.label}，重新连接`}
+        title={`${tip}。点击重新连接`}
+        onclick={onReconnect}
+      >
+        <span class="sb-dot stale" aria-hidden="true"></span>
+        <span class="sb-text">SSH {remoteConnection.label} · 重新连接</span>
+      </button>
+    {:else}
+      <span
+        class={`sb-item sb-connection ${remoteConnection.status}`}
+        data-remote-connection={remoteConnection.status}
+        role="status"
+        aria-live="polite"
+        title={tip}
+      >
+        {#if remoteConnection.status === "reconnecting"}
+          <span class="spinner" aria-hidden="true"></span>
+        {:else}
+          <span class="sb-dot" aria-hidden="true"></span>
+        {/if}
+        <span class="sb-text">SSH {remoteConnection.label}</span>
+      </span>
+    {/if}
   {/if}
   {#if updateVersion && onOpenUpdate}
     <!-- 新版本入口循 .sb-merge 常驻按钮惯例：有 offer 就在，点开设置的应用更新分区；offer 清空即消失。 -->

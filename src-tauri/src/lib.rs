@@ -135,6 +135,8 @@ pub fn run() {
             remote_worktree::remote_worktree_targets,
             remote_worktree::remote_worktree_open,
             remote_worktree::remote_worktree_cancel_open,
+            remote_worktree::remote_worktree_reconnect,
+            remote_worktree::remote_worktree_cancel_reconnect,
             remote_worktree::remote_worktree_close,
             remote_worktree::remote_worktree_status,
             remote_worktree::remote_worktree_diff,

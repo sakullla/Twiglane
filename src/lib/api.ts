@@ -624,8 +624,27 @@ interface RemoteRepositorySession {
    * 直到重新打开这个远端仓库。绝不因为断线改用本机 Git。
    */
   disconnected: boolean;
+  /** 导致断线的错误码：前端按它决定是否自动重连（不可重试码只保留手动重连）。 */
+  disconnectCode: string | null;
+  /** 正在原地重连：重连与核对待确认写入完成前保持断线只读。 */
+  reconnecting: boolean;
+  /** 传输代数：每次重连加一。旧传输上迟到的失败不再把新连接判成断线。 */
+  connection: number;
   diffs: ReturnType<typeof newRemoteDiffCache>;
   terminals: Set<string>;
+}
+
+/** 把会话判为断线；`connection` 给出时只认同一代传输上的失败。 */
+function markRemoteDisconnected(session: RemoteRepositorySession, code: string, connection = session.connection): void {
+  if (connection !== session.connection || session.disconnected) return;
+  session.disconnected = true;
+  session.disconnectCode = code;
+  noteRemoteState();
+}
+
+/** 终端与外壳看到的连接身份：重连后换新值，旧终端随之失效。 */
+function remoteConnectionKey(session: RemoteRepositorySession): string {
+  return session.connection === 0 ? session.sessionId : `${session.sessionId}~${session.connection}`;
 }
 
 /** 传输层错误：连接已不可用，界面转入只读。 */
@@ -737,16 +756,14 @@ async function remoteStatusOf(session: RemoteRepositorySession): Promise<RemoteW
   }
   const request = ++session.statusRequest;
   const generation = session.generation;
+  const connection = session.connection;
   let snapshot: RemoteWorktreeSnapshot;
   try {
     snapshot = await remoteWorktreePort.status(session.sessionId);
   } catch (error) {
     checkRemoteResponse(session, generation);
     const failure = normalizeError(error);
-    if (DISCONNECT_CODES.has(failure.code) && !session.disconnected) {
-      session.disconnected = true;
-      noteRemoteState();
-    }
+    if (DISCONNECT_CODES.has(failure.code)) markRemoteDisconnected(session, failure.code, connection);
     session.diffs = newRemoteDiffCache();
     throw failure;
   }
@@ -754,8 +771,9 @@ async function remoteStatusOf(session: RemoteRepositorySession): Promise<RemoteW
   if (request !== session.statusRequest) {
     throw remoteError("cancelled", "已收到较新的远端状态请求，这次结果已丢弃。");
   }
-  if (session.disconnected) {
+  if (session.disconnected && !session.reconnecting && connection === session.connection) {
     session.disconnected = false;
+    session.disconnectCode = null;
     noteRemoteState();
   }
   if (snapshot.repo !== session.repo) {
@@ -782,6 +800,7 @@ async function loadRemotePatch(
   const cache = session.diffs;
   const version = session.token;
   const stagedHunks = new Set<number>();
+  const connection = session.connection;
   let snapshot: string | null = null;
   let canStage = false;
   let reason: string | null = null;
@@ -799,10 +818,7 @@ async function loadRemotePatch(
     } catch (error) {
       checkRemoteDiffResponse(session, generation, cache);
       const failure = normalizeError(error);
-      if (DISCONNECT_CODES.has(failure.code)) {
-        session.disconnected = true;
-        noteRemoteState();
-      }
+      if (DISCONNECT_CODES.has(failure.code)) markRemoteDisconnected(session, failure.code, connection);
       throw failure;
     }
     checkRemoteDiffResponse(session, generation, cache);
@@ -1091,6 +1107,10 @@ export interface RemoteRepositoryState {
   pending: boolean;
   reviewId: string | null;
   connected: boolean;
+  /** 断线原因码（已连接时为 null）。 */
+  disconnectCode: string | null;
+  /** 正在原地重连并核对待确认写入。 */
+  reconnecting: boolean;
   connectionId: string;
   pushContinuation: RemotePushContinuation | null;
   recoveryNotice: string | null;
@@ -1202,6 +1222,9 @@ async function openRemote(
     unrecordedHeadOp: null,
     returnedOutcome: null,
     disconnected: false,
+    disconnectCode: null,
+    reconnecting: false,
+    connection: 0,
     diffs: newRemoteDiffCache(),
     terminals: new Set(),
   };
@@ -1248,6 +1271,83 @@ export async function openRemoteRepository(
   return openRemote(location, options);
 }
 
+export interface RemoteReconnectFeedback {
+  onProgress?: (value: RemoteConnectionProgress) => void;
+}
+
+/**
+ * 断线后原地重连当前远端仓库（会话 ID 与仓库键不变）。
+ *
+ * 顺序固定：后端重建传输并核对身份 → 先按持久记录核对待确认写入（只查回执、不重发），
+ * 核对完成前会话保持断线只读、写入禁用 → 再恢复连接并刷新状态。旧终端随旧传输结束，
+ * 连接身份换新值，界面可以新建终端。不可重试的错误码原样抛出，由调用方决定是否再试。
+ */
+export async function reconnectRemoteRepository(key: string, feedback: RemoteReconnectFeedback = {}): Promise<void> {
+  const session = remoteSessions.get(key);
+  if (!session) throw remoteError("remote_session_closed", "这个远端仓库已关闭，请重新打开。");
+  if (!session.disconnected) return;
+  if (session.reconnecting) throw remoteError("remote_busy", "正在重连这个远端仓库。");
+  const live = () => remoteSessions.get(key) === session;
+  const gone = () => remoteError("cancelled", "远端仓库已切换，这次重连已丢弃。");
+  session.reconnecting = true;
+  noteRemoteState();
+  try {
+    let opened: RemoteOpenResult;
+    try {
+      opened = await remoteWorktreePort.reconnect(session.sessionId, (value) => {
+        if (live()) feedback.onProgress?.(value);
+      });
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (live()) session.disconnectCode = failure.code;
+      throw failure;
+    }
+    if (!live()) throw gone();
+    if (opened.kind !== "open" || opened.sessionId !== session.sessionId) {
+      throw remoteError("remote_protocol", "远端重连返回了另一条会话。");
+    }
+    if (opened.snapshot.root !== session.root) {
+      session.disconnectCode = "target_changed";
+      throw remoteError("target_changed", "远端工作树路径已变化，请重新打开这个远端仓库。");
+    }
+    // 新传输：仓库句柄以新会话为准，旧终端全部作废，缓存的差异与代次一并失效。
+    session.connection += 1;
+    session.repo = opened.snapshot.repo;
+    session.terminals.clear();
+    session.diffs = newRemoteDiffCache();
+    session.pending = opened.pendingWrite ?? null;
+    if (opened.pushContinuations) session.pushContinuations = opened.pushContinuations;
+    session.token = opened.snapshot.generation;
+    session.generation = remoteGeneration += 1;
+    session.latest = opened.snapshot;
+    noteRemoteState();
+    if (session.pending?.operationId) {
+      // 只按原操作 ID 查回执；仍未知时保留待确认，写入继续禁用。
+      await recoverRemoteWrite(session).catch(() => undefined);
+    }
+    if (!live()) throw gone();
+    session.disconnected = false;
+    session.disconnectCode = null;
+    session.reconnecting = false;
+    noteRemoteState();
+    if (opened.events) void readRemoteEvents(session);
+    await remoteStatusOf(session).catch(() => undefined);
+    if (live()) publishRemoteEvent("repo-changed", { path: key, generation: session.generation, degraded: false });
+  } finally {
+    if (session.reconnecting) {
+      session.reconnecting = false;
+      noteRemoteState();
+    }
+  }
+}
+
+/** 取消在途的重连：会话保持断线只读，可以稍后再试。 */
+export async function cancelRemoteReconnect(key: string): Promise<void> {
+  const session = remoteSessions.get(key);
+  if (!session?.reconnecting) return;
+  await remoteWorktreePort.cancelReconnect(session.sessionId).catch(() => undefined);
+}
+
 /** 远端主机列表（只读）：主机簿里的显示名与默认目录，不含秘密。 */
 export async function remoteTargets(): Promise<RemoteTarget[]> {
   try {
@@ -1268,7 +1368,9 @@ export function remoteRepositoryState(key: string): RemoteRepositoryState | null
     pending: session.pending !== null && !(backgroundFetchInFlight(session.key) && session.pending.op === "fetch"),
     reviewId: session.reviewId,
     connected: !session.disconnected,
-    connectionId: session.sessionId,
+    disconnectCode: session.disconnected ? session.disconnectCode : null,
+    reconnecting: session.reconnecting,
+    connectionId: remoteConnectionKey(session),
     pushContinuation: currentPushContinuation(session),
     recoveryNotice: session.recoveryNotice,
   };
@@ -2584,13 +2686,13 @@ const rawTerminalId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
 
 function remoteTerminalId(session: RemoteRepositorySession, id: string): string {
-  return `${REMOTE_TERMINAL_PREFIX}${session.sessionId}:${id}`;
+  return `${REMOTE_TERMINAL_PREFIX}${remoteConnectionKey(session)}:${id}`;
 }
 
 function terminalRoute(id: string): { session: RemoteRepositorySession; raw: string } | null {
   if (!id.startsWith(REMOTE_TERMINAL_PREFIX)) return null;
   const [connection, raw, ...rest] = id.slice(REMOTE_TERMINAL_PREFIX.length).split(":");
-  const session = [...remoteSessions.values()].find((current) => current.sessionId === connection);
+  const session = [...remoteSessions.values()].find((current) => remoteConnectionKey(current) === connection);
   if (!session || session.disconnected || !rawTerminalId(raw) || rest.length || !session.terminals.has(raw)) {
     throw remoteError("terminal_closed", "远端终端已失效；请重新连接仓库后新建终端。");
   }
@@ -2610,7 +2712,8 @@ async function remoteTerminalCall(
   op: RemoteTerminalOp,
   fields: BridgePayload = {},
 ): Promise<BridgePayload> {
-  if (session.disconnected) throw remoteError("remote_disconnected", "远端终端连接已断开。请重新打开仓库。");
+  if (session.disconnected) throw remoteError("remote_disconnected", "远端终端连接已断开。请重新连接后新建终端。");
+  const connection = session.connection;
   try {
     const payload = bridgePayload(await remoteWorktreePort.call({ sessionId: session.sessionId, op, fields }), op);
     checkRemoteResponse(session);
@@ -2621,8 +2724,7 @@ async function remoteTerminalCall(
   } catch (error) {
     const failure = normalizeError(error);
     if (DISCONNECT_CODES.has(failure.code) && remoteSessions.get(session.key) === session) {
-      session.disconnected = true;
-      noteRemoteState();
+      markRemoteDisconnected(session, failure.code, connection);
     }
     throw failure;
   }
@@ -2639,15 +2741,17 @@ function publishRemoteEvent(name: string, detail: object): void {
 }
 
 async function readRemoteEvents(session: RemoteRepositorySession): Promise<void> {
+  const connection = session.connection;
+  const current = () => remoteSessions.get(session.key) === session && session.connection === connection;
   const chunks = new Map<string, { seq: number; parts: number; chunks: string[] }>();
   let changeSeq = 0;
   const resync = (raw: string) => publishRemoteEvent(TERMINAL_OUTPUT_EVENT, {
     sessionId: remoteTerminalId(session, raw), seq: 0, data: "", replay: true,
   });
   try {
-    while (remoteSessions.get(session.key) === session && !session.disconnected) {
+    while (current() && !session.disconnected) {
       const batch = await remoteWorktreePort.events(session.sessionId);
-      if (remoteSessions.get(session.key) !== session || session.disconnected) return;
+      if (!current() || session.disconnected || batch.replaced) return;
       let changed = batch.overflow;
       if (batch.overflow) {
         chunks.clear();
@@ -2690,8 +2794,7 @@ async function readRemoteEvents(session: RemoteRepositorySession): Promise<void>
         }
       }
       if (batch.disconnected) {
-        session.disconnected = true;
-        noteRemoteState();
+        markRemoteDisconnected(session, "remote_disconnected", connection);
         return;
       }
       if (changed) {
@@ -2701,10 +2804,10 @@ async function readRemoteEvents(session: RemoteRepositorySession): Promise<void>
       }
     }
   } catch (error) {
-    if (remoteSessions.get(session.key) !== session || session.disconnected) return;
-    if (DISCONNECT_CODES.has(normalizeError(error).code)) {
-      session.disconnected = true;
-      noteRemoteState();
+    if (!current() || session.disconnected) return;
+    const code = normalizeError(error).code;
+    if (DISCONNECT_CODES.has(code)) {
+      markRemoteDisconnected(session, code, connection);
       return;
     }
     session.latest = { ...session.latest, watchDegraded: true };
@@ -2725,6 +2828,7 @@ async function remoteBridgeRead(
   readId?: number,
 ): Promise<BridgePayload> {
   const generation = session.generation;
+  const connection = session.connection;
   let result: unknown;
   try {
     result = await remoteWorktreePort.call({
@@ -2736,10 +2840,7 @@ async function remoteBridgeRead(
   } catch (error) {
     checkRemoteResponse(session, generation);
     const failure = normalizeError(error);
-    if (DISCONNECT_CODES.has(failure.code) && !session.disconnected) {
-      session.disconnected = true;
-      noteRemoteState();
-    }
+    if (DISCONNECT_CODES.has(failure.code)) markRemoteDisconnected(session, failure.code, connection);
     throw failure;
   }
   checkRemoteResponse(session, generation);
@@ -3135,6 +3236,8 @@ const apiExtras = {
   cancelRemoteProjectCandidates,
   remoteTargets,
   openRemoteRepository,
+  reconnectRemoteRepository,
+  cancelRemoteReconnect,
   remoteReturnReview,
   remoteRepositoryState,
   saveRemoteReviewProgress,

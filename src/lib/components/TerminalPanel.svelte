@@ -250,7 +250,7 @@
         booting[repo] = false;
         creating = false;
         profiles.delete(previous);
-        actionError = "旧 SSH 连接的终端已结束。";
+        actionError = "SSH 连接已更换，旧终端已结束，可以新建终端。";
       }
       if (connection) connections.set(repo, connection);
       const current = layouts[repo];

@@ -328,6 +328,7 @@ struct Session {
     _session_dir: Option<tempfile::TempDir>,
 }
 
+#[derive(Clone)]
 struct LegacyCliora {
     helper: PathBuf,
     target: Target,
@@ -1248,6 +1249,8 @@ async fn connect(
 ) -> Result<Opened> {
     publish(progress, "connecting", None, None);
     let plan = plan_v2(explicit_helper, access, request, source, progress).await?;
+    // 已连上主机并读到组件状态：接下来核对（必要时安装）远端组件。
+    publish(progress, "verifying", None, None);
     connect_planned(plan, request, confirm, source, progress, access).await
 }
 
@@ -1399,6 +1402,7 @@ async fn connect_planned(
     let snapshot = tokio::time::timeout(Duration::from_secs(120), agent.rpc("open", fields))
         .await
         .map_err(|_| AppError::new("remote_timeout", "等待远端仓库状态超时。"))??;
+    publish(progress, "reading", None, None);
     let repo = snapshot["repo"].as_str().filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
         .ok_or_else(protocol_mismatch)?.to_owned();
     let root = snapshot["worktreePath"].as_str().filter(|value| valid_path(value, true))
@@ -1811,6 +1815,169 @@ pub fn remote_worktree_cancel_open(state: Managed<'_>, request_id: String) {
     }
 }
 
+fn reconnect_request(session: &Session) -> OpenRequest {
+    OpenRequest {
+        request_id: Uuid::new_v4().to_string(),
+        target_id: session.target.target_id.clone(),
+        target_revision: session.target.target_revision.clone(),
+        path: session.root.clone(),
+        baseline: session.baseline.clone(),
+        allow_install: false,
+        install_confirmation: None,
+        review_id: session.review_id.clone(),
+        provision: None,
+        replace_pending_provision: None,
+        project_host_id: Some(session.project_host_id()),
+    }
+}
+
+fn peer_changed() -> AppError {
+    AppError::new("target_changed", "SSH 对端的身份已变化，不会自动重连。请核对主机后重新打开仓库。")
+}
+
+/// 对同一目标、同一路径新建传输并重新 hello/open，核对对端、账号与工作树身份都未变。
+/// 只读建连：不安装组件（需要确认时返回不可重试码），也不重发任何写入。
+async fn reconnect_session(
+    old: &Session,
+    explicit_helper: Option<&Path>,
+    source: Option<&review::Source>,
+    progress: &Channel<Progress>,
+    access: &V2Access<'_>,
+) -> Result<(Box<Session>, Value)> {
+    if old.target.target_id.starts_with(NATIVE_TARGET_PREFIX) && !access.store.remote_ssh_enabled() {
+        return Err(AppError::new(
+            "remote_ssh_disabled",
+            "远程 SSH 已在设置中关闭，不会自动重连。开启总开关后重新打开仓库。",
+        ));
+    }
+    let request = reconnect_request(old);
+    publish(progress, "connecting", None, None);
+    let plan = plan_v2(explicit_helper, access, &request, source, progress).await?;
+    if plan.peer_identity != old.peer_identity || plan.host_identity != old.host_identity {
+        return Err(peer_changed());
+    }
+    publish(progress, "verifying", None, None);
+    let (mut session, view) = match connect_planned(plan, &request, None, source, progress, access).await? {
+        Opened::Worktree(session, view) => (session, view),
+        Opened::NeedsInstall(_) => {
+            return Err(AppError::new(
+                "agent_install_required",
+                "远端组件需要重新安装，不会自动重连。请重新打开仓库并确认安装。",
+            ));
+        }
+        Opened::ProvisionPending { .. } => return Err(protocol_mismatch()),
+    };
+    if session.journal_identity != old.journal_identity
+        || session.worktree_identity != old.worktree_identity
+        || session.root != old.root
+        || session.protocol() != old.protocol()
+    {
+        session.agent.close().await;
+        return Err(AppError::new(
+            "target_changed",
+            "远端仓库的身份已变化，不会自动重连。请重新打开仓库。",
+        ));
+    }
+    // 旧会话已经核实过的 Cliora 旧记录绑定原样保留，重连后仍能核对老回执。
+    for binding in &old.legacy_cliora {
+        if !session.legacy_cliora.iter().any(|known| known.target.target_id == binding.target.target_id) {
+            session.legacy_cliora.push(binding.clone());
+        }
+    }
+    Ok((session, view))
+}
+
+/// 断线后原地重建同一会话的传输：会话 ID 不变，旧传输关闭，旧终端记录作废。
+/// 返回与打开相同形状的摘要，并带回持久的 `pendingWrite`，由前端先核对再恢复写入。
+#[tauri::command]
+pub async fn remote_worktree_reconnect(
+    state: Managed<'_>,
+    backend: State<'_, Arc<crate::git::ops::Backend>>,
+    ssh: State<'_, Arc<RemoteSsh>>,
+    session_id: String,
+    on_progress: Channel<Progress>,
+) -> Result<Value> {
+    let closed = || AppError::new("remote_session_closed", "这个远端会话已关闭，请重新打开仓库。");
+    let old = state.sessions.lock().unwrap().get(&session_id).cloned().ok_or_else(closed)?;
+    let source = old
+        .review_id
+        .as_deref()
+        .map(|id| state.reviews.lock().unwrap().source(id))
+        .transpose()
+        .map_err(|_| AppError::new("remote_session_closed", "审查来源已结束，请从 Cliora 重新打开。"))?;
+    let key = format!("reconnect:{session_id}");
+    let join = {
+        let mut openings = state.openings.lock().unwrap();
+        if openings.contains_key(&key) {
+            return Err(AppError::new("remote_busy", "这个远端仓库正在重连。"));
+        }
+        let backend = Arc::clone(backend.inner());
+        let ssh = Arc::clone(ssh.inner());
+        let previous = Arc::clone(&old);
+        let progress = on_progress.clone();
+        let join = tokio::spawn(async move {
+            let access = V2Access::new(&backend.store, &ssh);
+            reconnect_session(&previous, None, source.as_ref(), &progress, &access).await
+        });
+        openings.insert(key.clone(), join.abort_handle());
+        join
+    };
+    let response = join.await;
+    if state.openings.lock().unwrap().remove(&key).is_none() {
+        return Err(AppError::new("remote_cancelled", "远端重连已取消。"));
+    }
+    let (session, snapshot) =
+        response.map_err(|_| AppError::new("remote_cancelled", "远端重连已取消。"))??;
+    let session: Arc<Session> = Arc::from(session);
+    let replaced = {
+        let mut sessions = state.sessions.lock().unwrap();
+        match sessions.get(&session_id) {
+            Some(current) if Arc::ptr_eq(current, &old) => {
+                sessions.insert(session_id.clone(), Arc::clone(&session));
+                true
+            }
+            _ => false,
+        }
+    };
+    if !replaced {
+        session.agent.close().await;
+        return Err(closed());
+    }
+    // 终端 PTY 属于旧 agent 进程：旧记录作废，前端可以在新传输上新建。
+    state.terminals.lock().unwrap().retain(|(connection, _), _| connection != &session_id);
+    old.agent.close().await;
+    let (pending, push_continuations) = {
+        let _guard = state.mutations.lock().unwrap();
+        (
+            find_pending(&state.data, &session)?.map(|file| file.record),
+            read_push_continuations(&session.push_continuation_path(&state.data))?,
+        )
+    };
+    publish(&on_progress, "reading", None, None);
+    let protocol = session.protocol();
+    Ok(json!({
+        "kind":"open",
+        "reconnected":true,
+        "hostName":session.target.name,
+        "sessionId":session_id,
+        "snapshot":snapshot,
+        "projectHostId":session.project_host_id(),
+        "pendingWrite":pending,
+        "pushContinuations":push_continuations,
+        "protocol":protocol,
+        "events":protocol == 2,
+        "agentVersion":session.agent_version,
+    }))
+}
+
+/// 取消尚在进行的重连：只终止重连任务，旧会话保持断线只读。
+#[tauri::command]
+pub fn remote_worktree_cancel_reconnect(state: Managed<'_>, session_id: String) {
+    if let Some(abort) = state.openings.lock().unwrap().remove(&format!("reconnect:{session_id}")) {
+        abort.abort();
+    }
+}
+
 #[tauri::command]
 pub async fn remote_worktree_close(state: Managed<'_>, session_id: String) -> Result<()> {
     let session = state.sessions.lock().unwrap().remove(&session_id);
@@ -1830,6 +1997,11 @@ pub async fn remote_worktree_status(state: Managed<'_>, session_id: String) -> R
 pub async fn remote_worktree_events(state: Managed<'_>, session_id: String) -> Result<Value> {
     let session = state.session(&session_id)?;
     let (mut events, overflow, disconnected) = session.agent.next_events().await;
+    let replaced = state.sessions.lock().unwrap().get(&session_id).is_some_and(|current| !Arc::ptr_eq(current, &session));
+    if replaced {
+        // 等待期间会话已重连到新传输：旧传输的断开不属于当前会话，交给新一轮读取。
+        return Ok(json!({"events": [], "overflow": false, "disconnected": false, "replaced": true}));
+    }
     events.retain(|event| event["repo"].as_str() == Some(session.repo.as_str()));
     if disconnected {
         state.terminals.lock().unwrap().retain(|(connection, _), _| connection != &session_id);
@@ -4258,5 +4430,230 @@ esac
         let upgraded = connect(Some(&helper), &request, None, None, &progress, &access).await;
         assert!(!matches!(upgraded, Ok(Opened::NeedsInstall(_))), "an existing older component is upgraded without asking again");
         assert!(root.join("wrote").exists(), "upgrade transfers the bundled component");
+    }
+
+    /* ---------------- 断线重连：同一会话原地重建传输 ---------------- */
+
+    /// 与前端 `RECONNECT_FINAL_CODES`（remote-connection.svelte.ts）一致：遇到这些码不自动重试。
+    const RECONNECT_FINAL_CODES: &[&str] = &[
+        "ssh_host_key_untrusted",
+        "ssh_host_key_lookup_unavailable",
+        "ssh_peer_unverified",
+        "target_changed",
+        "target_unavailable",
+        "remote_ssh_disabled",
+        "agent_install_required",
+        "remote_session_closed",
+    ];
+
+    fn reconnect_target(target: Target) -> Session {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(fake_agent(dir.path(), "complete"));
+        session.target = target;
+        session.root = "/repo".into();
+        session
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnect_stops_for_disabled_switch_or_host_without_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStore::open(dir.path().join("state.json"));
+        let ssh = RemoteSsh::with_exec(dir.path().join("artifacts"), dir.path().join("missing-ssh"), Vec::new());
+        let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
+        let host = store.save_remote_ssh_target(SshTarget {
+            id: "host-a".into(), display_name: "A".into(), host: "a.invalid".into(), port: 22,
+            user: "deploy".into(), auth_method: "agent".into(), identity_file: None, ssh_config: None,
+            default_path: None, enabled: true, shared_host_id: None, revision: 0,
+        }).unwrap();
+        let old = reconnect_target(Target::native(&host));
+        let progress = Channel::new(|_| Ok(()));
+
+        // 总开关关闭：不可重试。
+        let error = reconnect_session(&old, None, None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "remote_ssh_disabled");
+        assert!(RECONNECT_FINAL_CODES.contains(&error.code.as_str()));
+
+        // 主机在主机簿里停用：不可重试，也不会去调用 ssh（这里的 ssh 路径根本不存在）。
+        store.set_remote_ssh_enabled(true).unwrap();
+        let mut stopped = host.clone();
+        stopped.enabled = false;
+        store.save_remote_ssh_target(stopped).unwrap();
+        let error = reconnect_session(&old, None, None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "target_unavailable");
+        assert!(RECONNECT_FINAL_CODES.contains(&error.code.as_str()));
+
+        // 主机已删除：同样不可重试。
+        store.delete_remote_ssh_target("host-a").unwrap();
+        let error = reconnect_session(&old, None, None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "target_unavailable");
+        old.agent.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnect_with_an_untrusted_host_key_is_final() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let profile = root.join("profile");
+        std::fs::write(&profile, "host a.invalid\nhostname 10.0.0.9\nuser deploy\nport 22\nuserknownhostsfile none\nglobalknownhostsfile none\nrevokedhostkeys none\nproxyjump none\n").unwrap();
+        let ssh_path = root.join("ssh");
+        std::fs::write(&ssh_path, "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"-G\" ] && { cat \"$STUB_PROFILE\"; exit 0; }; done\necho 'Host key verification failed.' >&2\nexit 255\n").unwrap();
+        std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = AppStore::open(root.join("state.json"));
+        store.set_remote_ssh_enabled(true).unwrap();
+        let host = store.save_remote_ssh_target(SshTarget {
+            id: "host-a".into(), display_name: "A".into(), host: "a.invalid".into(), port: 22,
+            user: "deploy".into(), auth_method: "agent".into(), identity_file: None, ssh_config: None,
+            default_path: None, enabled: true, shared_host_id: None, revision: 0,
+        }).unwrap();
+        let ssh = RemoteSsh::with_exec(root.join("artifacts"), ssh_path, vec![
+            ("STUB_PROFILE".into(), profile.display().to_string()),
+        ]);
+        let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
+        let old = reconnect_target(Target::native(&host));
+        let error = reconnect_session(&old, None, None, &Channel::new(|_| Ok(())), &access).await.err().unwrap();
+        assert_eq!(error.code, "ssh_host_key_untrusted");
+        assert!(RECONNECT_FINAL_CODES.contains(&error.code.as_str()));
+        old.agent.close().await;
+    }
+
+    const RECONNECT_AGENT: &str = r#"
+const fs = require("node:fs");
+const dir = process.argv[1];
+const input = require("node:readline").createInterface({input:process.stdin});
+const read = name => fs.readFileSync(dir + "/" + name, "utf8").trim();
+const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+fs.appendFileSync(dir + "/connects", "x\n");
+input.on("line", line => {
+    const req = JSON.parse(line);
+    const ok = result => send({v:2, id:req.id, ok:true, result});
+    if (req.op === "hello") {
+        return ok({protocol:2, version:"1.0.0", os:"linux", arch:"x86_64",
+            journalIdentity:read("journal"), capabilities:JSON.parse(read("caps.json")), features:[]});
+    }
+    if (req.op === "open" || req.op === "status") {
+        return ok({repo:"repo-" + read("connects").length, worktreePath:"/repo", worktreeIdentity:read("worktree"),
+            journalIdentity:read("journal"), generation:1, stateToken:"t1",
+            snapshot:{generation:1, branch:{name:"main", headOid:"a".repeat(40)}, files:[]}});
+    }
+    send({v:2, id:req.id, ok:false, error:{code:"unsupported_operation", message:"no"}});
+});
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnect_rebuilds_the_transport_and_checks_peer_and_worktree_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let helper = root.join("cliora");
+        std::fs::write(&helper, r#"#!/bin/sh
+cd -- "$(dirname "$0")" || exit 1
+case "$2" in
+  version|list|probe-v2) cat "$2.json" ;;
+  connect-v2) exec node agent.js "$(pwd)" ;;
+  *) touch wrote; exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("agent.js"), RECONNECT_AGENT.replace("process.argv[1]", "process.argv[2]")).unwrap();
+        let write = |name: &str, value: String| std::fs::write(root.join(name), value).unwrap();
+        let capabilities: Vec<&str> = ["open", "status", "diff", "reviewIdentity", "receipt", "commit",
+            "changeRequestGitState", "changeRequestRemotes", "changeRequestTracking", "fileCopy"]
+            .into_iter().chain(BRIDGE_READ_OPS.iter().copied()).chain(BRIDGE_WRITE_OPS.iter().copied())
+            .chain(TERMINAL_OPS.iter().copied()).collect();
+        write("caps.json", json!(capabilities).to_string());
+        write("journal", "4".repeat(64));
+        write("worktree", "1".repeat(64));
+        write("connects", String::new());
+        let target = json!({
+            "targetId": "host-a", "targetRevision": "catalog-a", "name": "A",
+            "host": "test.invalid", "port": 22, "user": "test", "authMethod": "key",
+        });
+        write("version.json", json!({"protocol":1,"capabilities":["agentV2"]}).to_string());
+        write("list.json", json!({"protocol":1,"targets":[target]}).to_string());
+        let artifacts = root.join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        std::fs::write(artifacts.join("agent"), b"artifact").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"artifact"));
+        std::fs::write(artifacts.join("manifest.json"), json!({
+            "format":1,"artifacts":[{"system":"Linux","architecture":"x86_64","file":"agent",
+                "version":"1.0.0","sha256":digest,"signature":"c2ln","digestSignature":"YXR0"}],
+        }).to_string()).unwrap();
+        let mut probe = json!({
+            "system":"Linux","architecture":"x86_64","peerRevision":"b".repeat(64),
+            "peerIdentity":"c".repeat(64),"agentSha256":digest,
+        });
+        write("probe-v2.json", probe.to_string());
+        let store = AppStore::open(root.join("state.json"));
+        let ssh = RemoteSsh::with_exec(artifacts, root.join("unused"), Vec::new());
+        let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
+        let request = OpenRequest {
+            request_id: Uuid::new_v4().to_string(),
+            target_id: "host-a".into(),
+            target_revision: "catalog-a".into(),
+            path: "/repo".into(),
+            baseline: None,
+            allow_install: false,
+            install_confirmation: None,
+            review_id: None,
+            provision: None,
+            replace_pending_provision: None,
+            project_host_id: None,
+        };
+        let phases = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&phases);
+        let progress: Channel<Progress> = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(text) = body {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                recorded.lock().unwrap().push(value["phase"].as_str().unwrap().to_owned());
+            }
+            Ok(())
+        });
+        let Opened::Worktree(original, _) = connect(Some(&helper), &request, None, None, &progress, &access).await.unwrap() else {
+            panic!("fixture opens the repository");
+        };
+        // 打开按阶段上报：连接主机 → 核对组件 → 打开仓库 → 读取状态。
+        assert_eq!(*phases.lock().unwrap(), ["connecting", "verifying", "opening", "reading"]);
+        phases.lock().unwrap().clear();
+
+        // 原传输断开后重连：新建一条传输，身份与路径不变，旧传输不再使用。
+        original.agent.close().await;
+        assert!(!original.agent.is_connected());
+        let (session, view) = reconnect_session(&original, Some(&helper), None, &progress, &access).await.unwrap();
+        assert!(session.agent.is_connected());
+        assert_eq!(session.root, original.root);
+        assert_eq!(session.worktree_identity, original.worktree_identity);
+        assert_eq!(session.journal_identity, original.journal_identity);
+        assert_eq!(view["root"], "/repo");
+        assert_eq!(std::fs::read_to_string(root.join("connects")).unwrap().lines().count(), 2);
+        assert_eq!(*phases.lock().unwrap(), ["connecting", "verifying", "opening", "reading"]);
+        assert!(!root.join("wrote").exists(), "reconnect never installs or writes");
+        session.agent.close().await;
+
+        // 同一主机上路径对应的工作树换了身份：不可重试，并关闭刚建的传输。
+        write("worktree", "2".repeat(64));
+        let error = reconnect_session(&original, Some(&helper), None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "target_changed");
+        assert!(RECONNECT_FINAL_CODES.contains(&error.code.as_str()));
+        write("worktree", "1".repeat(64));
+
+        // SSH 对端身份变了：不再建立会话传输。
+        probe["peerIdentity"] = json!("d".repeat(64));
+        write("probe-v2.json", probe.to_string());
+        let before = std::fs::read_to_string(root.join("connects")).unwrap().lines().count();
+        let error = reconnect_session(&original, Some(&helper), None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "target_changed");
+        assert_eq!(std::fs::read_to_string(root.join("connects")).unwrap().lines().count(), before);
+
+        // 组件被替换成需要确认的版本：不自动安装，返回不可重试码。
+        probe["peerIdentity"] = json!("c".repeat(64));
+        probe.as_object_mut().unwrap().remove("agentSha256");
+        write("probe-v2.json", probe.to_string());
+        let error = reconnect_session(&original, Some(&helper), None, &progress, &access).await.err().unwrap();
+        assert_eq!(error.code, "agent_install_required");
+        assert!(!root.join("wrote").exists());
     }
 }

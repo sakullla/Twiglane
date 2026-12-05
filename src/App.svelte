@@ -134,6 +134,7 @@
   } from "./lib/ui";
   import BranchDialog from "./lib/components/BranchDialog.svelte";
   import RemoteOpenStatus from "./lib/components/RemoteOpenStatus.svelte";
+  import RemoteOpenProgress, { remoteOpenNextStep, remoteOpenPhases } from "./lib/components/RemoteOpenProgress.svelte";
   import type { RemoteOpenFeedback } from "./lib/api";
   import type { MergeMode } from "./lib/components/MergeSetup.svelte";
   import BranchSwitcher from "./lib/components/BranchSwitcher.svelte";
@@ -163,6 +164,7 @@
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
   import SyncAuthDialog from "./lib/components/SyncAuthDialog.svelte";
   import { AUTO_FETCH_CHOICES, AutoFetchScheduler } from "./lib/auto-fetch.svelte";
+  import { RemoteConnectionMonitor } from "./lib/remote-connection.svelte";
   import ShortcutHelpModal from "./lib/components/ShortcutHelpModal.svelte";
   import { scopedSelectAll } from "./lib/select-scope";
   import ProjectManager from "./lib/components/ProjectManager.svelte";
@@ -189,6 +191,7 @@
     remoteReviewPort,
     repositoryBaseName,
     type RemoteConnectionProgress,
+    type RemoteOpenPhase,
     type RemoteProvision,
     type RemoteReviewSource,
     type RemoteTarget,
@@ -636,6 +639,13 @@
   let remoteInstall = $state<{ version: string; size: number; confirmationId: string | null; replacePendingProvision?: string } | null>(null);
   let remoteProvisionPending = $state<{ key: string; operationId: string } | null>(null);
   let remoteProgress = $state<string | null>(null);
+  /** 选择层这次连接的阶段：当前阶段、要经过的阶段，以及失败时停在哪一阶段（R9）。 */
+  let remotePhase = $state<RemoteOpenPhase | null>(null);
+  let remotePhaseList = $state<RemoteOpenPhase[]>([]);
+  let remoteFailure = $state<{ phases: RemoteOpenPhase[]; phase: RemoteOpenPhase; next: string } | null>(null);
+  /** 这次连接的取消开关；交接旧会话开始后不再可取消。 */
+  let remoteOpenController = $state.raw<AbortController | null>(null);
+  let remoteAdopting = $state(false);
   let remoteReviewSource = $state<RemoteReviewSource | null>(null);
   let remoteReviewHostName = $state("");
   let remoteReturning = $state(false);
@@ -656,6 +666,41 @@
     void remoteStateNonce;
     return remoteKey ? api.remoteRepositoryState(remoteKey) : null;
   });
+  /*
+   * SSH 断线自动重连（R7）：断线且可重试时按 1/2/5/10/30 秒重试 5 次，之后停在“重新连接”。
+   * 实际重连由 api 完成：先核对待确认写入、核对前写入禁用，再刷新；旧终端随连接身份更换而失效。
+   */
+  const remoteConnection = new RemoteConnectionMonitor({
+    reconnect: async (key) => {
+      if (!api.reconnectRemoteRepository) throw { code: "remote_session_closed", message: "当前版本无法重连。" };
+      await api.reconnectRemoteRepository(key);
+    },
+    onReconnected: (key) => {
+      if (remoteKey !== key) return;
+      const state = api.remoteRepositoryState(key);
+      notice(state?.pending
+        ? "已重新连接 SSH 主机。上一次远端操作的结果仍待确认，写入保持禁用。"
+        : "已重新连接 SSH 主机。旧终端已结束，可以新建终端。", state?.pending ? "warn" : "ok");
+    },
+  });
+  onDestroy(() => remoteConnection.dispose());
+  $effect(() => {
+    const key = remoteKey;
+    const state = remoteRepoState;
+    untrack(() => remoteConnection.update(key, state ? {
+      connected: state.connected,
+      disconnectCode: state.disconnectCode ?? null,
+      reconnecting: state.reconnecting ?? false,
+    } : null));
+  });
+  const remoteConnectionStatus = $derived(remoteKey ? {
+    status: remoteConnection.status,
+    label: remoteConnection.label,
+    detail: remoteConnection.status === "connected" ? null : remoteConnection.failure?.message ?? null,
+  } : null);
+  function reconnectRemoteNow() {
+    void remoteConnection.reconnectNow();
+  }
   const visiblePushFailure = $derived(!remoteKey || (
     opened && remotePushFailure?.branch === opened.snapshot.branch.name &&
     remotePushFailure?.head === opened.snapshot.branch.headOid
@@ -4361,6 +4406,8 @@
    */
   function remoteProgressLabel(value: RemoteConnectionProgress): string {
     if (value.phase === "connecting") return "正在连接主机…";
+    if (value.phase === "verifying") return "正在核对远端组件…";
+    if (value.phase === "reading") return "正在读取仓库状态…";
     if (value.phase === "provisioning") return remotePickerAction === "clone" ? "正在 SSH 主机上克隆仓库…" : "正在 SSH 主机上创建仓库…";
     if (value.phase === "opening") return "正在打开远端工作树…";
     if (value.totalBytes && value.sentBytes !== undefined) {
@@ -4394,6 +4441,18 @@
     remoteCloneRemember = false;
   }
 
+  /** 连接期间可以取消，除非远端创建/克隆已经开始或已在交接会话。 */
+  const remoteCancelBlocked = $derived(
+    remoteOpenController === null ? "正在准备连接，完成后才能取消" :
+    remotePhase === "provisioning" ? (remotePickerAction === "clone" ? "远端克隆已开始，可在后台继续" : "远端创建已开始，完成后才能关闭") :
+    remoteAdopting ? "正在切换到这个远端仓库，无法取消" : "",
+  );
+
+  function cancelRemoteOpen() {
+    if (!remotePickerBusy || remoteCancelBlocked) return;
+    remoteOpenController?.abort();
+  }
+
   function continueRemoteCloneInBackground() {
     if (!remoteOpenAttempt || !remoteCloneCanDetach) return;
     remoteOpenAttempt.background = true;
@@ -4402,6 +4461,7 @@
     remotePickerOpen = false;
     remotePickerBusy = false;
     remotePickerError = null;
+    remoteFailure = null;
     remoteInstall = null;
     remoteProgress = null;
     clearRemoteCloneFields();
@@ -4438,6 +4498,7 @@
     remoteReviewSource = null;
     remotePickerOpen = true;
     remotePickerError = null;
+    remoteFailure = null;
     remoteProgress = null;
     remoteInstall = null;
     remoteProvisionPending = null;
@@ -4460,6 +4521,7 @@
         if (!remotePath) remotePath = first?.defaultPath ?? "";
       }
     } catch (error) {
+      remoteFailure = null;
       remotePickerError = normalizeError(error).message;
     } finally {
       remotePickerBusy = false;
@@ -4490,14 +4552,22 @@
       reading = false;
     }
     const attempt = { background: false, started: performance.now() };
+    const controller = new AbortController();
     remoteOpenAttempt = attempt;
     remotePickerBusy = true;
     remotePickerError = null;
+    remoteFailure = null;
+    remoteAdopting = false;
+    remoteOpenController = null;
+    remotePhase = null;
+    remotePhaseList = remoteOpenPhases({ install: options.allowInstall === true, provision: Boolean(spec.provision) });
     remoteProgress = options.prepare ? "正在准备连接…" : "正在连接主机…";
     remoteCloneCanDetach = false;
     try {
       if (options.prepare && !(await options.prepare())) return false;
       remoteProgress = "正在连接主机…";
+      remotePhase = "connecting";
+      remoteOpenController = controller;
       const outcome = await api.openRemoteRepository(
         { kind: "ssh", hostId: spec.hostId, hostRevision: spec.hostRevision, path: spec.path },
         {
@@ -4516,10 +4586,18 @@
           // 安装始终显式：缺省为 false，只有用户确认后的那一次请求才是 true。
           allowInstall: options.allowInstall === true,
           ...(options.installConfirmation ? { installConfirmation: options.installConfirmation } : {}),
+          signal: controller.signal,
+          onAdopting: () => {
+            if (remoteOpenAttempt === attempt) remoteAdopting = true;
+          },
           onProgress: (value) => {
             if (remoteOpenAttempt !== attempt) return;
             if (spec.source && value.hostName) remoteReviewHostName = value.hostName;
             remoteProgress = remoteProgressLabel(value);
+            remotePhase = value.phase;
+            if (value.phase === "installing" && !remotePhaseList.includes("installing")) {
+              remotePhaseList = remoteOpenPhases({ install: true, provision: Boolean(spec.provision) });
+            }
             remoteCloneCanDetach = spec.provision?.kind === "clone" && value.phase === "provisioning";
           },
         },
@@ -4581,8 +4659,13 @@
     } catch (error) {
       const { code, message } = normalizeError(error);
       if (attempt.background) notice(`远端克隆失败：${message}`, "warn");
-      else if (remoteOpenAttempt === attempt) {
+      else if (remoteOpenAttempt === attempt && controller.signal.aborted) {
+        // 用户取消：后端已终止这次连接并关闭未完成的会话，当前仓库保持不变。
+        remotePickerError = "已取消连接，当前仓库保持不变。";
+      } else if (remoteOpenAttempt === attempt) {
         remotePickerError = message;
+        const phase = remotePhase ?? "connecting";
+        remoteFailure = { phases: remotePhaseList, phase, next: remoteOpenNextStep(phase, code) };
         if (spec.source && (code === "target_changed" || code === "target_unavailable")) {
           remoteTargetId = "";
           remoteInstall = null;
@@ -4596,6 +4679,9 @@
         remoteOpenAttempt = null;
         remotePickerBusy = false;
         remoteCloneCanDetach = false;
+        remotePhase = null;
+        remoteOpenController = null;
+        remoteAdopting = false;
       }
     }
   }
@@ -4670,6 +4756,7 @@
     if (remotePickerBusy) return;
     remotePickerOpen = false;
     remotePickerError = null;
+    remoteFailure = null;
     remoteInstall = null;
     remoteProvisionPending = null;
     remoteProgress = null;
@@ -4740,6 +4827,7 @@
     clearRemoteCloneFields();
     remotePickerOpen = true;
     remotePickerError = null;
+    remoteFailure = null;
     remoteProgress = null;
     remoteInstall = null;
     remoteTargetId = source.targetId;
@@ -6578,13 +6666,27 @@
         {#if remoteRepoState?.pending}
           远端操作结果待确认：写入已禁用，重新打开这个远端仓库可核对原操作。
         {:else if remoteRepoState?.connected === false}
-          远端连接已断开。重新打开仓库可继续读取和编辑，旧终端已失效。
+          {#if remoteConnection.status === "reconnecting"}
+            远端连接已断开，{remoteConnection.label}写入已暂停，重连成功后先核对未确认的写入。
+          {:else}
+            远端连接已断开{remoteConnection.failure && remoteConnection.failure.message !== "远端连接已断开。" ? `：${remoteConnection.failure.message}` : "。"}当前内容只读，旧终端已失效。
+          {/if}
         {:else if remoteRepoState?.recoveryNotice}
           {remoteRepoState.recoveryNotice}
         {:else}
           远端仓库 {remoteRepoState?.host ?? opened?.summary.host ?? ""} · {remoteRepoState?.path ?? opened?.summary.remotePath ?? ""}
         {/if}
       </span>
+      {#if remoteRepoState?.connected === false}
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-remote-reconnect
+          disabled={remoteConnection.running}
+          title={remoteConnection.running ? "正在重连" : "立即重新连接这台 SSH 主机"}
+          onclick={reconnectRemoteNow}
+        >{remoteConnection.running ? "正在重连…" : "重新连接"}</button>
+      {/if}
     </div>
   {/if}
 
@@ -7096,6 +7198,8 @@
     {terminalOpen}
     {terminalCount}
     onToggleTerminal={() => runCommand("terminal.toggle")}
+    remoteConnection={remoteConnectionStatus}
+    onReconnect={reconnectRemoteNow}
   />
 </div>
 
@@ -7220,9 +7324,15 @@
         <p class="hint">这条审查绑定原主机与远端工作树；任一项已变化时请从 Cliora 重新发起。</p>
       {/if}
       {#if remoteProgress && remoteOpenAttempt}
-        <p class="hint">
-          <RemoteOpenStatus label={remoteProgress} started={remoteOpenAttempt.started} />
-        </p>
+        {#if remotePhase}
+          <RemoteOpenProgress phases={remotePhaseList} current={remotePhase} label={remoteProgress} started={remoteOpenAttempt.started} />
+        {:else}
+          <p class="hint">
+            <RemoteOpenStatus label={remoteProgress} started={remoteOpenAttempt.started} />
+          </p>
+        {/if}
+      {:else if remoteFailure && remotePickerError}
+        <RemoteOpenProgress phases={remoteFailure.phases} failed={remoteFailure.phase} next={remoteFailure.next} />
       {/if}
       {#if remoteInstall && !remoteProgress}
         <p class="hint" role="status">
@@ -7245,9 +7355,18 @@
         <button
           type="button"
           class="btn btn-secondary"
-          title="继续在 SSH 主机克隆，保留当前仓库"
+          title="远端克隆已开始，可在后台继续；当前仓库保持不变"
           onclick={continueRemoteCloneInBackground}
         >在后台继续</button>
+      {:else if remotePickerBusy && remoteOpenAttempt}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          data-remote-open-cancel
+          title={remoteCancelBlocked || "停止这次连接，当前仓库保持不变"}
+          disabled={remoteCancelBlocked !== ""}
+          onclick={cancelRemoteOpen}
+        >取消连接</button>
       {:else}
         <button
           type="button"

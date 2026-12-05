@@ -175,6 +175,26 @@ describe("直接 OpenSSH 连接的边界", () => {
     expect(config).toContain("MAX_HOPS");
   });
 
+  it("冻结配置在用户未设置时补心跳，断线约 45 秒内暴露", () => {
+    const config = read("src-tauri/src/remote_ssh/config.rs");
+    expect(config).toContain('KEEPALIVE_INTERVAL: &str = "15"');
+    expect(config).toContain('KEEPALIVE_COUNT_MAX: &str = "3"');
+    expect(config).toContain("serveraliveinterval");
+    expect(config).toContain("serveralivecountmax");
+  });
+
+  it("原地重连与取消重连经独立命令，并在 build.rs 与主窗口 capability 中登记", () => {
+    const port = read("src/lib/remote-worktree.ts");
+    expect(port).toContain('call<RemoteOpenResult>("remote_worktree_reconnect", { sessionId, onProgress })');
+    expect(port).toContain('invoke("remote_worktree_cancel_reconnect", { sessionId })');
+    const build = read("src-tauri/build.rs");
+    const capabilities = read("src-tauri/capabilities/default.json");
+    for (const command of ["remote_worktree_reconnect", "remote_worktree_cancel_reconnect"]) {
+      expect(build).toContain(`"${command}"`);
+      expect(capabilities).toContain(`allow-${command.replace(/_/g, "-")}`);
+    }
+  });
+
   it("不查找也不调用 Cliora 连接器", () => {
     for (const path of [
       "src-tauri/src/remote_ssh/mod.rs",

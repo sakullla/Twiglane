@@ -100,6 +100,8 @@ const mocks = vi.hoisted(() => ({
   remoteTargets: vi.fn(),
   openRemoteRepository: vi.fn(),
   remoteRepositoryState: vi.fn(),
+  reconnectRemoteRepository: vi.fn(),
+  onRemoteStateChange: vi.fn(),
   remoteReturnReview: vi.fn(),
   closeRemoteRepository: vi.fn(),
   addRepository: vi.fn(),
@@ -2965,6 +2967,116 @@ describe("应用外壳", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("SSH 打开分阶段显示进度：连接中可取消且不切换当前仓库，失败标出阶段与下一步", async () => {
+      await openRemoteRepo();
+      let progress!: (value: RemoteConnectionProgress) => void;
+      let fail!: (reason: unknown) => void;
+      mocks.openRemoteRepository.mockImplementationOnce((_location, options) => new Promise((_resolve, reject) => {
+        progress = options.onProgress;
+        options.signal?.addEventListener("abort", () => reject({ code: "cancelled", message: "已取消这次远端连接。" }));
+      }));
+      const palette = await openPalette();
+      await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
+      const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
+      await dialog.findByRole("option", { name: /构建主机 A/ });
+      await fireEvent.click(dialog.getByRole("button", { name: "打开仓库" }));
+      const steps = await dialog.findByRole("list", { name: "连接阶段" });
+      expect(within(steps).getAllByRole("listitem").map((item) => item.dataset.phase))
+        .toEqual(["connecting", "verifying", "opening", "reading"]);
+      progress({ phase: "verifying" });
+      await tick();
+      expect(steps.querySelector('[data-phase="verifying"]')?.getAttribute("aria-current")).toBe("step");
+      expect(steps.querySelector('[data-phase="connecting"]')?.getAttribute("data-state")).toBe("done");
+      expect(dialog.getByText("正在核对远端组件…")).toBeTruthy();
+      const cancel = dialog.getByRole("button", { name: "取消连接" });
+      expect(cancel.hasAttribute("disabled")).toBe(false);
+      await fireEvent.click(cancel);
+      await dialog.findByText("已取消连接，当前仓库保持不变。");
+      expect(screen.getByRole("button", { name: /^当前仓库 repo/, hidden: true }), "取消不切换当前仓库").toBeTruthy();
+      expect(document.querySelector("[data-remote-repository]")?.getAttribute("data-remote-repository")).toBe(remoteKey);
+      expect(dialog.queryByRole("list", { name: "连接阶段" })).toBeNull();
+
+      mocks.openRemoteRepository.mockImplementationOnce((_location, options) => new Promise((_resolve, reject) => {
+        progress = options.onProgress;
+        fail = reject;
+      }));
+      await fireEvent.click(dialog.getByRole("button", { name: "打开仓库" }));
+      await dialog.findByRole("list", { name: "连接阶段" });
+      progress({ phase: "opening" });
+      await tick();
+      fail({ code: "not_repository", message: "该目录不是 Git 仓库。" });
+      await dialog.findByRole("alert");
+      const failed = document.querySelector<HTMLElement>("[data-remote-failed-phase]");
+      expect(failed?.dataset.remoteFailedPhase).toBe("opening");
+      expect(failed?.textContent).toContain("在「打开仓库」阶段失败。下一步：确认路径是 Git 仓库且当前账号可读后重试。");
+      expect(document.querySelector('[data-phase="opening"]')?.getAttribute("data-state")).toBe("failed");
+      expect(screen.getByRole("button", { name: /^当前仓库 repo/, hidden: true })).toBeTruthy();
+    });
+
+    it("SSH 远端创建开始后不能取消，提示完成后才能关闭", async () => {
+      await openRemoteRepo();
+      let progress!: (value: RemoteConnectionProgress) => void;
+      mocks.openRemoteRepository.mockImplementationOnce((_location, options) => new Promise(() => {
+        progress = options.onProgress;
+      }));
+      const palette = await openPalette();
+      await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
+      const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
+      await dialog.findByRole("option", { name: /构建主机 A/ });
+      const mode = dialog.getByLabelText<HTMLSelectElement>("远端仓库操作");
+      mode.value = "create";
+      await fireEvent.change(mode);
+      await fireEvent.click(dialog.getByRole("button", { name: "创建并打开" }));
+      await dialog.findByRole("list", { name: "连接阶段" });
+      expect(dialog.getByRole("button", { name: "取消连接" }).hasAttribute("disabled")).toBe(false);
+      progress({ phase: "provisioning" });
+      await tick();
+      const cancel = dialog.getByRole("button", { name: "取消连接" });
+      expect(cancel.hasAttribute("disabled")).toBe(true);
+      expect(cancel.title).toContain("远端创建已开始");
+      expect(document.querySelector('[data-phase="provisioning"]')?.getAttribute("aria-current")).toBe("step");
+    });
+
+    it("SSH 断线：状态栏显示正在重连并自动重连；不可重试码只保留手动重新连接", async () => {
+      let notify: () => void = () => {};
+      mocks.onRemoteStateChange.mockImplementation((listener: () => void) => {
+        notify = listener;
+        return () => undefined;
+      });
+      await openRemoteRepo();
+      expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接");
+      let state: { key: string; host: string; path: string; pending: boolean; reviewId: null; connected: boolean; disconnectCode: string | null; reconnecting: boolean; connectionId: string } = {
+        key: remoteKey, host: "构建主机 A", path: "/srv/repo", pending: false, reviewId: null,
+        connected: false, disconnectCode: "remote_disconnected", reconnecting: false, connectionId: "c1",
+      };
+      mocks.remoteRepositoryState.mockImplementation(() => state);
+      let finishReconnect!: () => void;
+      mocks.reconnectRemoteRepository.mockReturnValueOnce(new Promise<void>((resolve) => (finishReconnect = resolve)));
+      notify();
+      await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.getAttribute("data-remote-connection")).toBe("reconnecting"));
+      expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 正在重连");
+      expect(document.querySelector("[data-remote-repository]")?.textContent).toContain("写入已暂停");
+      await waitFor(() => expect(mocks.reconnectRemoteRepository).toHaveBeenCalledWith(remoteKey), { timeout: 2500 });
+      state = { ...state, connected: true, disconnectCode: null, connectionId: "c2" };
+      finishReconnect();
+      notify();
+      await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接"));
+      await waitFor(() => expect(document.body.textContent).toContain("已重新连接 SSH 主机"));
+
+      // 主机密钥不受信：不自动重连，状态栏与提示条保留“重新连接”。
+      mocks.reconnectRemoteRepository.mockClear();
+      state = { ...state, connected: false, disconnectCode: "ssh_host_key_untrusted" };
+      notify();
+      const manual = await screen.findByRole("button", { name: /^SSH 已断开.*重新连接$/ });
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(mocks.reconnectRemoteRepository).not.toHaveBeenCalled();
+      expect(document.querySelector("[data-remote-reconnect]")).toBeTruthy();
+      mocks.reconnectRemoteRepository.mockRejectedValueOnce({ code: "ssh_host_key_untrusted", message: "主机密钥不受信" });
+      await fireEvent.click(manual);
+      await waitFor(() => expect(mocks.reconnectRemoteRepository).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(document.querySelector("[data-remote-repository]")?.textContent).toContain("主机密钥不受信"));
     });
 
     it("SSH 创建待确认时只核对旧操作，明确开始后保留确认至安装完成", async () => {

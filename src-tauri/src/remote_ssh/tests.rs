@@ -531,6 +531,57 @@ async fn key_auth_never_falls_back_to_interactive_prompts() {
     assert!(config.contains(&folder.path().join("trust-0").display().to_string()));
 }
 
+#[tokio::test]
+async fn frozen_config_adds_keepalive_only_when_the_user_did_not_set_it() {
+    let harness = Harness::new("ssh-keepalive");
+    let credentials = FakeStore::default();
+    let context = harness.context(&credentials);
+
+    // 未设置：profile 里没有心跳项，冻结配置补 15 秒 × 3 次。
+    let snapshot = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    snapshot
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert!(config.contains("serveraliveinterval 15\n"), "{config}");
+    assert!(config.contains("serveralivecountmax 3\n"), "{config}");
+
+    // ssh -G 对未设置的间隔打印 0：同样按未设置补默认值，且只出现一次。
+    let profile = harness.dir.path().join("profile");
+    let base = fs::read_to_string(&profile).unwrap();
+    fs::write(
+        &profile,
+        format!("{base}serveraliveinterval 0\nserveralivecountmax 3\n"),
+    )
+    .unwrap();
+    let defaults = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    defaults
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert_eq!(config.matches("serveraliveinterval").count(), 1, "{config}");
+    assert!(config.contains("serveraliveinterval 15\n"), "{config}");
+    assert_eq!(config.matches("serveralivecountmax").count(), 1, "{config}");
+
+    // 用户明确设置的值原样保留。
+    fs::write(
+        &profile,
+        format!("{base}serveraliveinterval 60\nserveralivecountmax 9\n"),
+    )
+    .unwrap();
+    let custom = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    custom
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert!(config.contains("serveraliveinterval 60\n"), "{config}");
+    assert!(config.contains("serveralivecountmax 9\n"), "{config}");
+    assert!(!config.contains("serveraliveinterval 15"), "{config}");
+}
+
 #[test]
 fn fresh_and_legacy_state_read_ssh_as_disabled() {
     let dir = crate::test_support::TempDir::new("ssh-defaults");

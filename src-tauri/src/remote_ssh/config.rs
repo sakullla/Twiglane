@@ -44,6 +44,12 @@ const FROZEN: [&str; 4] = [
     "NoHostAuthenticationForLocalhost no",
 ];
 
+/// 用户未设置心跳时补的默认值：约 45 秒内暴露静默断线，供前端自动重连。
+/// `ssh -G` 对未设置的 ServerAliveInterval 打印 0（关闭），因此 0 按“未设置”处理。
+/// 只在写出冻结配置时补，不进入配置修订，升级后已确认的主机不需要重新确认。
+pub(crate) const KEEPALIVE_INTERVAL: &str = "15";
+pub(crate) const KEEPALIVE_COUNT_MAX: &str = "3";
+
 /// ProxyJump 最多展开的跳板层级；超过就明确失败，不猜。
 const MAX_HOPS: usize = 4;
 
@@ -357,12 +363,23 @@ impl Snapshot {
                     quoted(&executable), super::HOST_KEY_FLAG
                 ));
             }
+            let mut interval_set = false;
+            let mut count_set = false;
             for line in body.lines() {
                 let Some((key, value)) = line.split_once(' ') else {
                     output.push_str(line);
                     output.push('\n');
                     continue;
                 };
+                if key == "serveraliveinterval" {
+                    interval_set = true;
+                    let value = if value.trim() == "0" { KEEPALIVE_INTERVAL } else { value };
+                    output.push_str(&format!("serveraliveinterval {value}\n"));
+                    continue;
+                }
+                if key == "serveralivecountmax" {
+                    count_set = true;
+                }
                 if matches!(
                     key,
                     "userknownhostsfile" | "globalknownhostsfile" | "revokedhostkeys"
@@ -383,6 +400,12 @@ impl Snapshot {
                 }
                 output.push_str(line);
                 output.push('\n');
+            }
+            if !interval_set {
+                output.push_str(&format!("serveraliveinterval {KEEPALIVE_INTERVAL}\n"));
+            }
+            if !count_set {
+                output.push_str(&format!("serveralivecountmax {KEEPALIVE_COUNT_MAX}\n"));
             }
         }
         let config = folder.join("config");

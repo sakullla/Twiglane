@@ -38,6 +38,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-remote-worktree-targets",
         "allow-remote-worktree-open",
         "allow-remote-worktree-cancel-open",
+        "allow-remote-worktree-reconnect",
+        "allow-remote-worktree-cancel-reconnect",
         "allow-remote-worktree-close",
         "allow-remote-worktree-status",
         "allow-remote-worktree-diff",

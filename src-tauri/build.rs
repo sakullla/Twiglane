@@ -62,6 +62,8 @@ fn main() {
             "remote_worktree_targets",
             "remote_worktree_open",
             "remote_worktree_cancel_open",
+            "remote_worktree_reconnect",
+            "remote_worktree_cancel_reconnect",
             "remote_worktree_close",
             "remote_worktree_status",
             "remote_worktree_diff",

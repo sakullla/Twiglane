@@ -72,8 +72,14 @@ export type RemoteProvision =
   | { kind: "create" }
   | { kind: "clone"; url: string; name: string; credential?: import("./types").HttpCredential };
 
+/**
+ * 打开/克隆/新建的阶段：连接主机 → 核对组件 →（安装组件）→（创建或克隆）→ 打开仓库 → 读取状态。
+ * 后端按顺序推送；旧后端没有 verifying/reading 时界面照常从下一个已知阶段继续。
+ */
+export type RemoteOpenPhase = "connecting" | "verifying" | "installing" | "provisioning" | "opening" | "reading";
+
 export interface RemoteConnectionProgress {
-  phase: "connecting" | "installing" | "provisioning" | "opening";
+  phase: RemoteOpenPhase;
   hostName?: string;
   sentBytes?: number;
   totalBytes?: number;
@@ -293,6 +299,8 @@ export interface RemoteEventBatch {
   events: Record<string, unknown>[];
   overflow: boolean;
   disconnected: boolean;
+  /** 等待期间这条会话已重连到新传输：旧一轮读取到此为止。 */
+  replaced?: boolean;
 }
 
 /**
@@ -311,6 +319,9 @@ export interface RemoteWorktreePort {
   targets: () => Promise<RemoteTarget[]>;
   open: (request: RemoteOpenRequest, progress: (value: RemoteConnectionProgress) => void) => Promise<RemoteOpenResult>;
   cancelOpen: (requestId: string) => Promise<void>;
+  /** 断线后原地重建同一会话的传输：会话 ID 不变，返回与打开同形的摘要与持久的待确认写入。 */
+  reconnect: (sessionId: string, progress: (value: RemoteConnectionProgress) => void) => Promise<RemoteOpenResult>;
+  cancelReconnect: (sessionId: string) => Promise<void>;
   close: (sessionId: string) => Promise<void>;
   status: (sessionId: string) => Promise<RemoteWorktreeSnapshot>;
   diff: (request: RemoteDiffRequest) => Promise<RemoteDiffPage>;
@@ -335,6 +346,12 @@ export const remoteWorktreePort: RemoteWorktreePort = {
     return call<RemoteOpenResult>("remote_worktree_open", { request, onProgress });
   },
   cancelOpen: (requestId) => invoke("remote_worktree_cancel_open", { requestId }),
+  async reconnect(sessionId, progress) {
+    const { Channel, invoke: call } = await import("@tauri-apps/api/core");
+    const onProgress = new Channel<RemoteConnectionProgress>(progress);
+    return call<RemoteOpenResult>("remote_worktree_reconnect", { sessionId, onProgress });
+  },
+  cancelReconnect: (sessionId) => invoke("remote_worktree_cancel_reconnect", { sessionId }),
   close: (sessionId) => invoke("remote_worktree_close", { sessionId }),
   status: (sessionId) => invoke("remote_worktree_status", { sessionId }),
   diff: (request) => invoke("remote_worktree_diff", { request }),

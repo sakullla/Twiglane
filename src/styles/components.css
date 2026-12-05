@@ -3244,3 +3244,19 @@ button.blame-foot-copy:hover { background: var(--hover); }
 .irb-message { display: flex; flex-direction: column; gap: 2px; padding-left: calc(var(--space-8) * 3); color: var(--fg-muted); }
 .irb-message textarea { width: 100%; min-height: 3.5em; resize: vertical; font-family: var(--mono); font-size: var(--text-xs); }
 .irb-problem { margin: var(--space-8) 0 0; color: var(--warning-text, var(--fg-muted)); font-size: var(--text-xs); }
+
+/* 远端打开/克隆/新建的分阶段进度（R9）：阶段横排，当前阶段强调，失败阶段标红并在下方给下一步。 */
+.remote-open-progress { display: flex; flex-direction: column; gap: var(--space-6); min-width: 0; }
+.remote-open-steps { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); margin: 0; padding: 0; list-style: none; font-size: var(--text-xs); color: var(--fg-subtle); }
+.remote-open-step { display: inline-flex; align-items: center; gap: var(--space-4); }
+.remote-open-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: var(--radius-pill); box-shadow: inset 0 0 0 1px currentColor; font-size: 0.85em; line-height: 1; }
+.remote-open-step.done { color: var(--success-text); }
+.remote-open-step.current { color: var(--accent-text); font-weight: var(--weight-medium); }
+.remote-open-step.failed { color: var(--danger-text); font-weight: var(--weight-medium); }
+.remote-open-failed { margin: 0; color: var(--danger-text); }
+
+/* 状态栏里的 SSH 连接状态：只在远端仓库出现；断开时是可点的“重新连接”。 */
+.statusbar .sb-connection { gap: var(--space-4); max-width: min(30vw, 260px); }
+.statusbar .sb-connection .sb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.statusbar .sb-connection.reconnecting { color: var(--accent-text); }
+.statusbar .sb-connection.disconnected { color: var(--warning-text); }

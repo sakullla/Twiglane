@@ -1,9 +1,27 @@
 <script module lang="ts">
+  import type { PullIntegration } from "../types";
+
   export type MergeMode = "merge" | "ff-only" | "rebase";
+
+  /**
+   * 分叉拉取（R2）：快进拉取因分叉失败后打开合并窗口时，由外壳经 MergeModal 提供。
+   * preferred 是设置里的拉取方式（只作预选，仍需用户确认才执行）。
+   */
+  export interface DivergedPull {
+    upstream: string;
+    branch: string;
+    preferred: PullIntegration;
+  }
+
+  export const DIVERGED_PULL_CONTEXT = Symbol("diverged-pull");
 </script>
 
 <script lang="ts">
-  import type { BranchRecord, MergePreview, OpenedRepository } from "../types";
+  import { getContext } from "svelte";
+  import { api } from "../api";
+  import { normalizeError } from "../errors";
+  import { shortOid } from "../history";
+  import type { BranchRecord, HistoryCommit, MergePreview, OpenedRepository } from "../types";
   import { BUSY_REASON, splitPath } from "../ui";
   import BranchPicker from "./BranchPicker.svelte";
   import Icon from "./Icon.svelte";
@@ -78,6 +96,53 @@
 
   /** 合并说明默认收成一行摘要：多数人用默认说明就好，需要时再展开改。 */
   let editingMessage = $state(false);
+
+  /* ---------------- 分叉拉取：两侧提交与仓库配置提示 ---------------- */
+  const divergedContext = getContext<(() => DivergedPull | null) | undefined>(DIVERGED_PULL_CONTEXT);
+  let pull = $derived(divergedContext?.() ?? null);
+  /** 只在方向仍是「上游 → 当前分支」时按分叉拉取展示；用户改了方向就回到普通合并。 */
+  let pullActive = $derived(Boolean(pull && source === pull.upstream && target === pull.branch && current === pull.branch));
+  type CommitSide = { commits: HistoryCommit[]; more: boolean; error: string | null; loading: boolean };
+  const emptySide = (): CommitSide => ({ commits: [], more: false, error: null, loading: true });
+  let incomingSide = $state<CommitSide>(emptySide());
+  let localSide = $state<CommitSide>(emptySide());
+  /** 仓库 `pull.rebase` 对应的方式；没有配置或读取失败时不标注。 */
+  let configIntegration = $state<"merge" | "rebase" | null>(null);
+  let pullKey = $derived(pullActive && pull ? `${opened.summary.path}\u0000${pull.upstream}\u0000${pull.branch}` : "");
+
+  $effect(() => {
+    const key = pullKey;
+    if (!key) return;
+    const path = opened.summary.path;
+    const generation = opened.generation;
+    let alive = true;
+    incomingSide = emptySide();
+    localSide = emptySide();
+    configIntegration = null;
+    const read = async (scope: "incoming" | "unpushed"): Promise<CommitSide> => {
+      try {
+        const page = await api.historyPage(path, "", 0, generation, nextId(), { scope });
+        return { commits: page.commits, more: page.hasMore, error: null, loading: false };
+      } catch (error) {
+        return { commits: [], more: false, error: normalizeError(error).message, loading: false };
+      }
+    };
+    void read("incoming").then((side) => { if (alive) incomingSide = side; });
+    void read("unpushed").then((side) => { if (alive) localSide = side; });
+    const readHint = async () => {
+      try {
+        const hint = await api.pullConfigHint(path, generation, nextId());
+        if (alive) configIntegration = hint.integration;
+      } catch {
+        // 读不到配置只是少一个标注，不影响选择与执行。
+        if (alive) configIntegration = null;
+      }
+    };
+    void readHint();
+    return () => {
+      alive = false;
+    };
+  });
 
   let sourceRecord = $derived(branches.find((branch) => branch.name === source) ?? null);
   let swapReason = $derived(
@@ -353,11 +418,13 @@
       <section class="ms-method" aria-label="合并方式与说明">
         <span class="ms-row-label">方式</span>
         <div class="ms-seg" role="radiogroup" aria-label="方式">
-          <button type="button" role="radio" aria-checked={mode !== "rebase"} title={blocked ? BUSY_REASON : "保留两边的历史，多一条合并记录"} disabled={blocked} onclick={() => onMode("merge")}>
-            创建合并提交<span class="merge-mode-tag">推荐</span>
+          <button type="button" role="radio" aria-checked={mode !== "rebase"} data-pull-option="merge" title={blocked ? BUSY_REASON : "保留两边的历史，多一条合并记录"} disabled={blocked} onclick={() => onMode("merge")}>
+            {pullActive ? "合并上游（创建合并提交）" : "创建合并提交"}{#if !pullActive}<span class="merge-mode-tag">推荐</span>{/if}
+            {#if pullActive && configIntegration === "merge"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
           </button>
-          <button type="button" role="radio" aria-checked={mode === "rebase"} aria-label="变基" title={blocked ? BUSY_REASON : rebaseReady ? "把当前分支的提交接到来源之后，历史保持一条直线，会改写当前分支" : `变基只改写当前分支，请先把目标设为当前分支${current ? `（${current}）` : ""}`} disabled={blocked || !rebaseReady} onclick={() => onMode("rebase")}>
-            变基
+          <button type="button" role="radio" aria-checked={mode === "rebase"} aria-label={pullActive ? "变基到上游" : "变基"} data-pull-option="rebase" title={blocked ? BUSY_REASON : rebaseReady ? "把当前分支的提交接到来源之后，历史保持一条直线，会改写当前分支" : `变基只改写当前分支，请先把目标设为当前分支${current ? `（${current}）` : ""}`} disabled={blocked || !rebaseReady} onclick={() => onMode("rebase")}>
+            {pullActive ? "变基到上游" : "变基"}
+            {#if pullActive && configIntegration === "rebase"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
           </button>
         </div>
         {#if mode === "rebase"}
@@ -379,7 +446,43 @@
         {/if}
       </section>
     {/if}
+
+    <!-- 分叉拉取：两侧各自的提交，帮助决定变基还是合并；不点底部确认就不会执行。 -->
+    {#if pullActive && pull}
+      <section class="ms-diverged" aria-label="分叉拉取" data-diverged-pull>
+        <p class="merge-mode-note" data-diverged-note>
+          <Icon name="info" size={13} /><span>本地与 {pull.upstream} 已分叉。已按设置预选「{pull.preferred === "rebase" ? "变基到上游" : "合并上游"}」，点底部按钮确认后才会执行，当前分支现在没有移动。</span>
+        </p>
+        <div class="pd-columns">
+          {@render commitSide("将带入的上游提交", incomingSide, "incoming")}
+          {@render commitSide(mode === "rebase" ? "将重放的本地提交" : "本地独有的提交", localSide, "local")}
+        </div>
+      </section>
+    {/if}
   </div>
+
+  {#snippet commitSide(label: string, side: CommitSide, kind: string)}
+    <div class="pd-section" role="group" aria-label={label} data-pull-side={kind}>
+      <span class="ms-row-label">{label}{#if !side.loading && !side.error}（{side.more ? `至少 ${side.commits.length}` : side.commits.length}）{/if}</span>
+      {#if side.loading}
+        <span class="hint"><span class="spinner muted"></span> 正在读取…</span>
+      {:else if side.error}
+        <span class="hint" role="alert">{side.error}</span>
+      {:else if side.commits.length === 0}
+        <span class="hint">没有。</span>
+      {:else}
+        <ul class="fp-list">
+          {#each side.commits as commit (commit.oid)}
+            <li class="fp-row" title={`${commit.oid}\n${commit.summary}`}>
+              <code class="fp-oid">{shortOid(commit.oid)}</code>
+              <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
+              <span class="fp-meta">{commit.authorName}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/snippet}
 
   <!-- ④ 改动明细：占满剩下的空间，逐个文件、逐个提交对照。 -->
   {#if hasContent && preview}
@@ -421,6 +524,8 @@
     min-width: 0;
   }
   .ms-top > section + section { border-top: 1px solid var(--border); }
+  .ms-diverged { display: flex; flex-direction: column; min-width: 0; }
+  .ms-diverged > .merge-mode-note { margin: 0; padding: var(--space-8) var(--space-16) 0; align-items: center; }
 
   /* ① 方向条 */
   .ms-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8) var(--space-12); padding: var(--space-12) var(--space-16); min-width: 0; }

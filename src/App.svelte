@@ -68,7 +68,7 @@
     unmarkReviewedIn,
     type ReviewTarget,
   } from "./lib/review-progress.svelte";
-  import { branchLabel, commitScope, createSelectionResolver, dependencyNote, fileStageSide, filterRows, groupFiles, hasSide, retainSelection, selectionAfterEdit } from "./lib/labels";
+  import { branchLabel, commitScope, createSelectionResolver, dependencyNote, fileStageSide, filterRows, forcePushOffered, groupFiles, hasSide, retainSelection, selectionAfterEdit } from "./lib/labels";
   import { startDesktopMeasure } from "./lib/measure";
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
   import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
@@ -100,6 +100,7 @@
     RepoHead,
     RemoteProjectHost,
     StatusSnapshot,
+    HistoryCommit,
     PullIntegration,
     RepositoryEditSnapshot,
     TaskModal,
@@ -149,6 +150,7 @@
   import BlamePane from "./lib/components/BlamePane.svelte";
   import PaneResizer from "./lib/components/PaneResizer.svelte";
   import PublishModal from "./lib/components/PublishModal.svelte";
+  import ForcePushDialog from "./lib/components/ForcePushDialog.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
@@ -563,6 +565,26 @@
   let mergeTarget = $state<string | null>(null);
   /** 分叉拉取用设置里的预选；从其他分支变基时固定为 rebase。普通合并不预选。 */
   let mergeMode = $state<MergeMode | null>(null);
+  /** 分叉拉取（R2）：合并窗口据此显示两侧提交与仓库配置提示，按设置预选、仍需确认。 */
+  let divergedPull = $state<{ upstream: string; branch: string; preferred: PullIntegration } | null>(null);
+  /** 最近一次普通推送被拒绝（push_rejected）的仓库：安全强推入口只在这时或分叉时出现（R3）。 */
+  let pushRejectedFor = $state<string | null>(null);
+  /** 带「强制推送（安全）…」动作的那条错误提示。 */
+  let forceBanner = $state<string | null>(null);
+  /** 同步菜单里展开的待推送提交（R4）：按仓库与代次缓存，代次变化后重新读取。 */
+  let pendingPush = $state<{ repo: string; generation: number; commits: HistoryCommit[]; truncated: boolean; loading: boolean; error: string | null } | null>(null);
+  /** 安全强推入口：推送刚被拒绝或本地与上游分叉时才有。 */
+  let forcePushAvailable = $derived(
+    opened !== null &&
+      forcePushOffered({
+        failureCode: pushRejectedFor === opened.summary.path ? "push_rejected" : null,
+        ahead: opened.snapshot.branch.ahead ?? 0,
+        behind: opened.snapshot.branch.behind ?? 0,
+        upstream: opened.snapshot.branch.upstream,
+        detached: opened.snapshot.branch.detached,
+      }),
+  );
+
   /** 独立对比弹窗的预选基线与目标；由分支/标签入口传入，命令面板打开时为空。 */
   let compareBase = $state<CompareRef | null>(null);
   let compareHead = $state<CompareRef | null>(null);
@@ -1270,6 +1292,7 @@
     // 远程操作只是在等网络，切换时先停下它，不挡切换。
     switchingBlocked: adoptingRemoteRead || (pending !== null && !SWITCH_INTERRUPTIBLE.has(pending)),
     upstreamMissing,
+    forcePushAvailable,
     upstreamEditable: opened ? Boolean(opened.snapshot.branch.name) && !opened.snapshot.branch.detached && !opened.snapshot.branch.unborn : false,
     mergeAbortable,
     previousBranch,
@@ -1622,6 +1645,9 @@
       case "sync.push":
         void runSync("push", (path, generation) => api.pushBranch(path, generation, nextId()));
         return;
+      case "sync.forcePush":
+        openForcePush();
+        return;
       case "rail.toggle":
         // 没有仓库时没有左栏可隐藏，这里记下状态会让下次打开仓库时看不到左栏。
         if (opened) sidebarHidden = !sidebarHidden;
@@ -1799,6 +1825,7 @@
   function openTask(task: TaskModal) {
     if (task !== "settings" && !opened) return;
     mergeAbortIntent = false;
+    divergedPull = null;
     if (task !== "merge") {
       mergeSource = null;
       mergeTarget = null;
@@ -2014,6 +2041,7 @@
       mergeSource = null;
       mergeTarget = null;
       mergeMode = null;
+      divergedPull = null;
       if (origin !== "branch") branchDialogSaved = null;
       void probeMerge();
     }
@@ -2216,6 +2244,9 @@
     commitError = null;
     pushRetry = false;
     pushFailure = null;
+    pushRejectedFor = null;
+    forceBanner = null;
+    pendingPush = null;
     stopRefreshIndicator();
     phaseNote = null;
     workspaceView = context?.view ?? "changes";
@@ -3765,6 +3796,8 @@
       if (name === "push" || name === "publish") {
         pushRetry = false;
         pushFailure = null;
+        pushRejectedFor = null;
+        forceBanner = null;
       }
       phaseNote = labels?.done ?? (
         name === "fetch"
@@ -3795,7 +3828,12 @@
             : remoteKey && failure.message === remoteRepoState?.recoveryNotice
               ? "请核对 Git 状态后再处理剩余操作。"
               : context?.next;
-        handleMutationError(failure, context?.stage, next);
+        const described = handleMutationError(failure, context?.stage, next);
+        if (name === "push" && failure.code === "push_rejected") {
+          // 推送被拒：提示里给出「强制推送（安全）…」，同步菜单与命令面板同时出现这一入口。
+          pushRejectedFor = current.summary.path;
+          forceBanner = described.message;
+        }
       }
     } finally {
       pending = null;
@@ -3872,7 +3910,45 @@
     phaseNote = "本地和上游都有新提交，当前分支还没有移动。请选择合并或变基。";
     live = phaseNote;
     openTask("merge");
+    divergedPull = { upstream: branch.upstream, branch: branch.name, preferred: pullIntegration };
     return true;
+  }
+
+  function openForcePush() {
+    if (!opened || !forcePushAvailable || pending) return;
+    banner = null;
+    forceBanner = null;
+    openTask("forcePush");
+  }
+
+  function forcePushDone(snapshot: StatusSnapshot) {
+    closeTask();
+    applySnapshot(snapshot);
+    void refreshBranchTracking();
+    pushRejectedFor = null;
+    forceBanner = null;
+    pushRetry = false;
+    pushFailure = null;
+    banner = null;
+    phaseNote = "已安全强制推送：远程已更新为本地提交。";
+    live = phaseNote;
+  }
+
+  /** 同步菜单展开待推送列表时读一次「未推送」范围；同一代次不重复读。 */
+  async function loadPendingPush() {
+    const current = opened;
+    if (!current) return;
+    const repo = current.summary.path;
+    if (pendingPush && pendingPush.repo === repo && pendingPush.generation === current.generation && !pendingPush.error) return;
+    pendingPush = { repo, generation: current.generation, commits: [], truncated: false, loading: true, error: null };
+    try {
+      const page = await api.historyPage(repo, "", 0, current.generation, nextId(), { scope: "unpushed" });
+      if (opened?.summary.path !== repo || pendingPush?.repo !== repo) return;
+      pendingPush = { repo, generation: current.generation, commits: page.commits, truncated: page.hasMore, loading: false, error: null };
+    } catch (error) {
+      if (opened?.summary.path !== repo) return;
+      pendingPush = { repo, generation: current.generation, commits: [], truncated: false, loading: false, error: normalizeError(error).message };
+    }
   }
 
   async function addRepo() {
@@ -5999,6 +6075,11 @@
     upstream={opened?.snapshot.branch.upstream ?? null}
     cancelling={syncCancelling}
     onSyncOpen={() => void loadRemoteNames()}
+    pendingCommits={pendingPush && opened && pendingPush.repo === opened.summary.path ? pendingPush : null}
+    onLoadPending={() => void loadPendingPush()}
+    onRevealCommit={(oid) => openCommitSearch(oid)}
+    {forcePushAvailable}
+    onForcePush={() => runCommand("sync.forcePush")}
     onPushTo={pushTo}
     onPushAll={pushToAll}
     onCancelSync={cancelSync}
@@ -7159,6 +7240,7 @@
     initialTarget={mergeTarget}
     initialMode={mergeMode}
     initialAbort={mergeAbortIntent}
+    {divergedPull}
     {branchGroups}
     disabled={writeLocked}
     {nextId}
@@ -7277,6 +7359,16 @@
       runSync("associate", (path, generation) => api.associateUpstream(path, "", generation, nextId()));
     }}
   />
+{:else if opened && taskModal === "forcePush"}
+  <ForcePushDialog
+    {opened}
+    returnFocus={taskReturnFocus}
+    disabled={writeLocked}
+    {nextId}
+    onClose={closeTask}
+    onDone={forcePushDone}
+    onGeneration={adoptGeneration}
+  />
 {:else if opened && taskModal === "changeRequest"}
   <!-- 创建 MR/PR：平台、令牌和网页回退都在原生侧；这里只挂对话框并交回通知与关闭。 -->
   <ChangeRequestModal
@@ -7342,6 +7434,9 @@
     <div class="toast {bannerTone}" role={bannerTone === "error" ? "alert" : "status"}>
       <span class="toast-icon"><Icon name={bannerTone === "error" ? "alert-circle" : "alert"} size={16} /></span>
       <span class="toast-text">{banner}{#if bannerDetail && bannerDetail.banner === banner}<details class="toast-detail"><summary>详情</summary><span class="toast-detail-text">{bannerDetail.text}</span></details>{/if}</span>
+      {#if forceBanner === banner && forcePushAvailable}
+        <button type="button" class="btn btn-secondary btn-sm" title={writeLocked ? "正在执行其他操作" : "先预览将覆盖的远程提交，确认后才执行"} disabled={writeLocked} onclick={openForcePush}>强制推送（安全）…</button>
+      {/if}
       <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => (banner = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}

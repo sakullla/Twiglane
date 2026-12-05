@@ -2327,6 +2327,47 @@ fn diverged_origin(fixture: &Fixture) -> PathBuf {
 }
 
 #[test]
+fn force_push_with_lease_refuses_unseen_remote_commits_and_overwrites_after_refresh() {
+    let fixture = Fixture::new("force-lease");
+    let origin = diverged_origin(&fixture);
+    let upstream = git(&origin, &fixture.config, &["rev-parse", "refs/heads/main"]).trim().to_string();
+    let local = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    let stale_tracking = git(&fixture.repo, &fixture.config, &["rev-parse", "refs/remotes/origin/main"]).trim().to_string();
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+
+    // 本地跟踪记录还没看到别人推的提交：预览以它为期望值，Git 拒绝覆盖。
+    let preview = agent.ok("force-preview", "forcePushPreview", json!({ "repo": repo }));
+    assert_eq!(preview["preview"]["expectedOid"], json!(stale_tracking));
+    assert_eq!(preview["preview"]["headOid"], json!(local));
+    assert_eq!(preview["preview"]["pushing"][0]["summary"], json!("local commit"));
+    let code = agent.error_code("force-stale", "forcePushWithLease", json!({
+        "repo": repo, "operationId": "op-force-stale", "stateToken": state["stateToken"],
+        "expectedOid": stale_tracking,
+    }));
+    assert_eq!(code, "lease_rejected");
+    assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/main"]).trim(), upstream, "远程提交保留");
+    let failed = agent.ok("force-receipt", "receipt", json!({ "repo": repo, "operationId": "op-force-stale" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+
+    // 获取后重新预览：将被覆盖的是别人的提交，确认后远程指向本地提交。
+    let latest = agent.ok("force-status", "status", json!({ "repo": repo }));
+    let fetched = agent.ok("force-fetch", "fetch", json!({
+        "repo": repo, "operationId": "op-force-fetch", "stateToken": latest["stateToken"],
+    }));
+    let preview = agent.ok("force-preview-2", "forcePushPreview", json!({ "repo": repo }));
+    assert_eq!(preview["preview"]["expectedOid"], json!(upstream));
+    assert_eq!(preview["preview"]["overwritten"][0]["summary"], json!("upstream commit"));
+    let pushed = agent.ok("force-push", "forcePushWithLease", json!({
+        "repo": repo, "operationId": "op-force-ok", "stateToken": fetched["stateToken"],
+        "expectedOid": upstream,
+    }));
+    assert_eq!(pushed["receipt"]["state"], "completed");
+    assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/main"]).trim(), local);
+}
+
+#[test]
 fn a_configured_push_can_update_one_ref_and_fail_another() {
     let fixture = Fixture::new("push-partial");
     let origin = diverged_origin(&fixture);

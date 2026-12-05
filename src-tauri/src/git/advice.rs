@@ -9,6 +9,7 @@ pub enum GitProblem {
     Network,
     Diverged,
     PushRejected,
+    LeaseRejected,
     LocalChanges,
     UnmergedBranch,
 }
@@ -40,6 +41,10 @@ pub fn classify_problem(text: &str) -> Option<GitProblem> {
         ],
     ) {
         return Some(GitProblem::Diverged);
+    }
+    // 带期望值的安全强推被拒：远程引用已经不是预览时的提交，Git 没有覆盖。
+    if contains_any(&lower, &["(stale info)", "stale info"]) {
+        return Some(GitProblem::LeaseRejected);
     }
     if contains_any(
         &lower,
@@ -142,6 +147,10 @@ pub fn problem_error(problem: GitProblem, detail: &str) -> AppError {
             "push_rejected",
             "推送被拒绝，因为远程已有新提交。没有强行推送。若还没有上游，请先只关联上游（不会推送），再快进拉取；已经有上游时请先快进拉取。不能快进时请走分支合并，不要强行推送。",
         ),
+        GitProblem::LeaseRejected => (
+            "lease_rejected",
+            "远程已有新提交，未覆盖。强制推送只在远程仍是预览时的提交时生效；请先获取并查看这些新提交，再决定如何处理。",
+        ),
         GitProblem::LocalChanges => (
             "local_changes",
             "此操作会覆盖未提交的修改，已停止。这些修改仍留在工作区。请先提交，或先临时保存，然后再继续。",
@@ -228,6 +237,14 @@ mod tests {
         assert_eq!(
             classify_problem("error: Your local changes to the following files would be overwritten by checkout:\nPlease commit your changes or stash them before you switch branches.").unwrap(),
             GitProblem::LocalChanges
+        );
+        assert_eq!(
+            classify_problem("! [rejected]        main -> main (stale info)").unwrap(),
+            GitProblem::LeaseRejected
+        );
+        assert_eq!(
+            problem_error(GitProblem::LeaseRejected, "").code,
+            "lease_rejected"
         );
         assert_eq!(
             classify_problem("error: the branch 'topic' is not fully merged").unwrap(),

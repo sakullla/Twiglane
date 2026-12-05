@@ -239,3 +239,28 @@ export function dependencyNote(platform: string): string {
     "首版不包含研发平台业务、游戏资源专用管理或 AI 聊天。",
   ].join("\n");
 }
+
+/**
+ * 同步菜单里待推送提交列表的标题：有上游时是「待推送」，没有上游时发布会把这些提交一起带上。
+ * truncated 表示只读到了前一页。
+ */
+export function pendingPushTitle(count: number, hasUpstream: boolean, truncated = false): string {
+  const amount = truncated ? `至少 ${count}` : String(count);
+  return hasUpstream ? `待推送 ${amount} 个提交` : `将发布 ${amount} 个提交`;
+}
+
+/**
+ * 安全强推的入口只在两种情形出现：普通推送刚被拒绝（push_rejected），或本地与上游已分叉。
+ * 游离 HEAD、没有上游时都不提供，其他推送路径照旧拒绝强推。
+ */
+export function forcePushOffered(input: {
+  failureCode: string | null;
+  ahead: number;
+  behind: number;
+  upstream: string | null;
+  detached: boolean;
+}): boolean {
+  if (input.detached || !input.upstream) return false;
+  if (input.failureCode === "push_rejected") return true;
+  return input.ahead > 0 && input.behind > 0;
+}

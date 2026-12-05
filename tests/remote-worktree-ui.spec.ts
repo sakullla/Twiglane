@@ -672,6 +672,28 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(port.call).toHaveBeenCalledTimes(1);
   });
 
+  it("bridges the safe force push as an optional preview + lease write on the SSH host", async () => {
+    const repo = await openHost();
+    const expectedOid = "e".repeat(40);
+    const preview = {
+      generation: 99, branch: "main", upstream: "origin/main", remote: "origin", remoteRef: "refs/heads/main",
+      expectedOid, headOid: "a".repeat(40), overwritten: [], overwrittenTruncated: false, pushing: [], pushingTruncated: false,
+    };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", preview });
+    const read = await api.forcePushPreview(keyA, repo.generation, 1);
+    expect(read).toMatchObject({ expectedOid, generation: repo.generation });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "forcePushPreview" });
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "force1", snapshot: snapshot({ generation: "g2" }) });
+    const pushed = await api.forcePushWithLease(keyA, expectedOid, repo.generation, 2);
+    expect(port.call.mock.calls[1][0]).toMatchObject({ sessionId: "session-a", op: "forcePushWithLease", fields: { expectedOid } });
+    // 旧组件没有这项可选能力：提示更新组件，不当成协议不匹配，也不回退本机 Git。
+    const latest = { generation: pushed.generation };
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.forcePushPreview(keyA, latest.generation, 3)).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(await api.pullConfigHint(keyA, latest.generation, 4)).toEqual({ generation: latest.generation, integration: null });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("keeps linked-worktree actions on the active SSH host and checks the deletion preview", async () => {
     const repo = await openHost();
     const target = "/srv/other";

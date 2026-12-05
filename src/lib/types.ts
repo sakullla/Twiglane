@@ -22,7 +22,8 @@ export type TaskModal =
   | "settings"
   | "scope"
   | "publish"
-  | "changeRequest";
+  | "changeRequest"
+  | "forcePush";
 
 /** 独立只读对比的引用类别：区分本地分支、远程分支、标签与游离 HEAD。 */
 export type CompareRefKind = "local" | "remote" | "tag" | "head";
@@ -883,6 +884,38 @@ export interface RemoteInfo {
   name: string;
   fetchUrl: string;
   pushUrl: string | null;
+}
+
+/** 强推预览与分叉拉取里列出的一条提交。 */
+export interface CommitBrief {
+  oid: string;
+  summary: string;
+  authorName: string;
+  authoredAt: number;
+}
+
+/**
+ * 安全强推预览：expectedOid 是预览时本地远程跟踪引用指向的提交，确认时作为 lease 期望值；
+ * overwritten 是强推后远程不再包含的提交，pushing 是将推送的本地提交。
+ */
+export interface ForcePushPreview {
+  generation: number;
+  branch: string;
+  upstream: string;
+  remote: string;
+  remoteRef: string;
+  expectedOid: string;
+  headOid: string;
+  overwritten: CommitBrief[];
+  overwrittenTruncated: boolean;
+  pushing: CommitBrief[];
+  pushingTruncated: boolean;
+}
+
+/** 仓库 `pull.rebase` 对应的整合方式，只用于标注；没有配置时为 null。 */
+export interface PullConfigHint {
+  generation: number;
+  integration: PullIntegration | null;
 }
 
 export interface RemoteState {

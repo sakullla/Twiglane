@@ -19,7 +19,8 @@ use crate::git::command::{
     fetch_command, publish_command, pull_ff_command, push_command, remote_names_command,
     push_to_remote_command, push_to_upstream_command,
     remote_add_command, remote_set_url_command, remote_verbose_command, verify_ref_command,
-    change_request_log_command,
+    change_request_log_command, commit_brief_log_command, force_push_with_lease_command,
+    pull_rebase_config_command, unpushed_tips_command,
     rename_branch_command, worktree_add_command,
     set_upstream_to_command, status_command, switch_command, switch_track_as_command,
     switch_track_command,
@@ -2212,6 +2213,271 @@ pub async fn push_to_remote(
         internal_request_id()
     )
     .await).map_err(sync_readback)
+}
+
+/* ------------------------------------------------------------------ *
+ * 安全强推：只在用户看过预览并确认后执行，只带 `--force-with-lease=<引用>:<期望值>`。
+ * 期望值取自预览时的本地远程跟踪引用；确认时跟踪引用已变（例如又获取过）就不推送，
+ * 远程在预览后被别人更新时由 Git 拒绝覆盖（lease_rejected）。其他推送路径仍由 reject_force 拒绝强推。
+ * ------------------------------------------------------------------ */
+
+const FORCE_PREVIEW_LIMIT: usize = 100;
+
+struct ForcePlan {
+    generation: u64,
+    branch: String,
+    upstream: String,
+    remote: String,
+    remote_ref: String,
+    expected_oid: String,
+    head_oid: String,
+}
+
+fn full_oid(text: &str) -> Option<String> {
+    let text = text.trim();
+    (matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
+async fn load_force_plan(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    generation: u64,
+    request_id: u64,
+) -> Result<ForcePlan, AppError> {
+    let before = snapshot_at(backend, root, generation, request_id).await?;
+    if before.branch.unborn {
+        return Err(AppError::new("no_commit", "还没有提交，不能推送。").with_generation(before.generation));
+    }
+    if before.branch.detached {
+        return Err(detached_error().with_generation(before.generation));
+    }
+    let Some(branch) = before.branch.name.clone() else {
+        return Err(detached_error().with_generation(before.generation));
+    };
+    validate_branch_input(&branch)?;
+    let (lines, generation) = read_tracking(backend, root, git, before.generation, internal_request_id()).await?;
+    let line = lines.into_iter().find(|line| line.track.name == branch);
+    let Some((line, upstream)) = line.and_then(|line| line.track.upstream.clone().map(|upstream| (line, upstream))) else {
+        return Err(AppError::new(
+            "no_upstream",
+            "当前分支没有上游，不需要强制推送。请直接发布。远程没有改动。",
+        )
+        .with_generation(generation));
+    };
+    if line.track.gone {
+        return Err(AppError::new(
+            "upstream_gone",
+            format!("上游 {upstream} 已经不在远程上，不能强制推送。远程没有改动。"),
+        )
+        .with_generation(generation));
+    }
+    if line.remote.is_empty() || line.remote == "." {
+        return Err(AppError::new(
+            "upstream_invalid",
+            "上游不是远程分支，不能强制推送。远程没有改动。",
+        )
+        .with_generation(generation));
+    }
+    validate_remote_name(&line.remote)?;
+    validate_remote_ref(&line.remote_ref)?;
+    let (program, args) = unpushed_tips_command(git, root);
+    let tips = read_repo(backend, root, generation, internal_request_id(), program, args).await?;
+    let text = String::from_utf8_lossy(&tips.output.stdout).into_owned();
+    let mut tip_lines = text.lines();
+    let head_oid = tip_lines.next().and_then(full_oid);
+    let expected_oid = tip_lines.next().and_then(full_oid);
+    let (Some(head_oid), Some(expected_oid)) = (head_oid, expected_oid) else {
+        return Err(AppError::new(
+            "upstream_missing",
+            format!("本地没有 {upstream} 的跟踪记录，请先获取更新。远程没有改动。"),
+        )
+        .with_generation(tips.generation));
+    };
+    Ok(ForcePlan {
+        generation: tips.generation,
+        branch,
+        upstream,
+        remote: line.remote,
+        remote_ref: line.remote_ref,
+        expected_oid,
+        head_oid,
+    })
+}
+
+async fn read_commit_briefs(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    range: &str,
+    generation: u64,
+) -> Result<(Vec<crate::model::CommitBrief>, bool, u64), AppError> {
+    let (program, args) = commit_brief_log_command(git, root, range, FORCE_PREVIEW_LIMIT + 1);
+    let read = read_repo(backend, root, generation, internal_request_id(), program, args).await?;
+    if read.output.exit_code != 0 {
+        return Err(git_failure("history_failed", &read.output, "无法读取提交列表。")
+            .with_generation(read.generation));
+    }
+    let mut commits = parse_commit_briefs(&read.output.stdout);
+    let truncated = commits.len() > FORCE_PREVIEW_LIMIT || read.output.stdout_truncated;
+    commits.truncate(FORCE_PREVIEW_LIMIT);
+    Ok((commits, truncated, read.generation))
+}
+
+fn parse_commit_briefs(bytes: &[u8]) -> Vec<crate::model::CommitBrief> {
+    String::from_utf8_lossy(bytes)
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let record = record.trim_start_matches(['\n', '\r']);
+            let mut fields = record.splitn(4, '\u{1f}');
+            let oid = full_oid(fields.next()?)?;
+            let author_name = fields.next()?.to_string();
+            let authored_at = fields.next()?.trim().parse().unwrap_or(0);
+            let summary = fields.next().unwrap_or("").trim_end().to_string();
+            Some(crate::model::CommitBrief { oid, summary, author_name, authored_at })
+        })
+        .collect()
+}
+
+/// 只读：强制推送会覆盖哪些远程提交、会推送哪些本地提交，以及确认时使用的期望值。
+pub async fn force_push_preview(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ForcePushPreview, AppError> {
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let plan = load_force_plan(backend, &root, &git.path, generation, request_id).await?;
+    if plan.head_oid == plan.expected_oid {
+        return Err(AppError::new(
+            "nothing_to_push",
+            "本地与上游一致，不需要强制推送。",
+        )
+        .with_generation(plan.generation));
+    }
+    let (overwritten, overwritten_truncated, generation) = read_commit_briefs(
+        backend, &root, &git.path, &format!("{}..{}", plan.head_oid, plan.expected_oid), plan.generation,
+    ).await?;
+    let (pushing, pushing_truncated, generation) = read_commit_briefs(
+        backend, &root, &git.path, &format!("{}..{}", plan.expected_oid, plan.head_oid), generation,
+    ).await?;
+    Ok(crate::model::ForcePushPreview {
+        generation,
+        branch: plan.branch,
+        upstream: plan.upstream,
+        remote: plan.remote,
+        remote_ref: plan.remote_ref,
+        expected_oid: plan.expected_oid,
+        head_oid: plan.head_oid,
+        overwritten,
+        overwritten_truncated,
+        pushing,
+        pushing_truncated,
+    })
+}
+
+/// 确认后的安全强推。`expected_oid` 必须是预览时的上游提交，且仍是当前远程跟踪引用的值。
+pub async fn force_push_with_lease(
+    backend: &Backend,
+    path: &str,
+    expected_oid: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    let root = repo_root(path)?;
+    let key = repo_key(&root);
+    let _guard = backend.actions.enter(action_key("sync", &key))?;
+    let Some(expected_oid) = full_oid(expected_oid).filter(|oid| oid == expected_oid) else {
+        return Err(AppError::new("force_invalid", "强制推送的期望提交无效，没有推送。"));
+    };
+    let git = require_git(backend).await?;
+    let plan = load_force_plan(backend, &root, &git.path, generation, request_id).await?;
+    if plan.expected_oid != expected_oid {
+        return Err(AppError::new(
+            "stale_preview",
+            format!(
+                "{} 的跟踪记录在预览后已经变化，没有推送。请重新打开强制推送预览核对。",
+                plan.upstream
+            ),
+        )
+        .with_generation(plan.generation));
+    }
+    if plan.head_oid == plan.expected_oid {
+        return Err(AppError::new("nothing_to_push", "本地与上游一致，不需要强制推送。")
+            .with_generation(plan.generation));
+    }
+    let (program, args) = force_push_with_lease_command(
+        &git.path, &root, &plan.remote, &plan.remote_ref, &plan.expected_oid, &plan.head_oid,
+    );
+    require_lease_only(&args, &plan.remote_ref, &plan.expected_oid)?;
+    let scheduled = remote_write_repo(backend, &root, plan.generation, internal_request_id(), program, args).await?;
+    if scheduled.output.exit_code != 0 {
+        let text = output_text(&scheduled.output);
+        let error = finish_push("push_failed", &scheduled, "没有强制推送，远程保持原样。");
+        if error.code != "lease_rejected" && text.to_ascii_lowercase().contains("remote rejected") {
+            // 平台侧拒绝（例如受保护分支）：附上脱敏后的原文，不重试。
+            let detail = crate::redact::redact_error_text(text.trim());
+            return Err(AppError::new(
+                "push_rejected",
+                format!("远程拒绝了强制推送（可能是受保护分支），远程没有被覆盖。 {detail}"),
+            )
+            .with_generation(scheduled.generation));
+        }
+        return Err(error);
+    }
+    backend.remote_checks.note(&key, now_ms());
+    settle_read!(backend, &root, scheduled.generation, |current| snapshot_at(
+        backend,
+        &root,
+        current,
+        internal_request_id()
+    )
+    .await).map_err(sync_readback)
+}
+
+/// 强推命令的运行时自检：只允许一个带期望值的 lease，没有 `--force`、`-f` 或 `+` refspec。
+fn require_lease_only(args: &[OsString], remote_ref: &str, expected_oid: &str) -> Result<(), AppError> {
+    let lease = format!("--force-with-lease={remote_ref}:{expected_oid}");
+    let mut leases = 0;
+    for arg in args {
+        let text = arg.to_string_lossy();
+        if text == lease {
+            leases += 1;
+        } else if text.starts_with("--force") || text == "-f" || text.starts_with('+') || text.contains(":+") {
+            leases = usize::MAX;
+            break;
+        }
+    }
+    if leases == 1 {
+        Ok(())
+    } else {
+        Err(AppError::new("force_rejected", "强制推送只允许带期望值的安全模式，没有推送。"))
+    }
+}
+
+/// 只读：仓库 `pull.rebase` 对应的整合方式，只用于标注。
+pub async fn pull_config_hint(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::PullConfigHint, AppError> {
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let (program, args) = pull_rebase_config_command(&git.path, &root);
+    let read = read_repo(backend, &root, generation, request_id, program, args).await?;
+    let value = String::from_utf8_lossy(&read.output.stdout).trim().to_ascii_lowercase();
+    let integration = match (read.output.exit_code, value.as_str()) {
+        (0, "true" | "yes" | "on" | "1" | "merges" | "interactive" | "i" | "m") => Some("rebase"),
+        (0, "false" | "no" | "off" | "0") => Some("merge"),
+        _ => None,
+    };
+    Ok(crate::model::PullConfigHint {
+        generation: read.generation,
+        integration: integration.map(str::to_string),
+    })
 }
 
 /// 一条本地分支的上游跟踪信息（含快进/推送需要的远程名与远程引用名）。
@@ -4724,6 +4990,202 @@ mod tests {
             remote_dev,
             "不强推"
         );
+    }
+
+    /// 工作区推过一条提交后又变基到另一条，本地与上游分叉。
+    fn rewrite_after_push(work: &Path) -> (String, String) {
+        fs::write(work.join("file.txt"), "base\npushed\n").unwrap();
+        git(work, &["commit", "-am", "pushed"]);
+        git(work, &["push"]);
+        let pushed = git_text(work, &["rev-parse", "HEAD"]);
+        git(work, &["reset", "--hard", "HEAD~1"]);
+        fs::write(work.join("file.txt"), "base\nrewritten\n").unwrap();
+        git(work, &["commit", "-am", "rewritten"]);
+        (pushed, git_text(work, &["rev-parse", "HEAD"]))
+    }
+
+    #[tokio::test]
+    async fn force_push_with_lease_previews_both_sides_and_overwrites_after_confirmation() {
+        let fixture = crate::test_support::git_fixture("force-lease-ok");
+        let trace = fixture.path().join("trace.log");
+        let backend = fixture
+            .backend_with_extra_env(vec![("GIT_TRACE".into(), trace.as_os_str().to_os_string())]);
+        let (_origin, work) = seed_bare(&fixture);
+        let (pushed, rewritten) = rewrite_after_push(&work);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+
+        // 普通推送仍然被拒绝、不强推。
+        let rejected = push_branch(&backend, &opened.summary.path, opened.generation, 2).await.unwrap_err();
+        assert_eq!(rejected.code, "push_rejected");
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), pushed);
+
+        let preview = force_push_preview(&backend, &opened.summary.path, rejected.generation.unwrap(), 3).await.unwrap();
+        assert_eq!(preview.branch, "main");
+        assert_eq!(preview.upstream, "origin/main");
+        assert_eq!(preview.remote_ref, "refs/heads/main");
+        assert_eq!(preview.expected_oid, pushed);
+        assert_eq!(preview.head_oid, rewritten);
+        assert_eq!(preview.overwritten.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), vec![pushed.as_str()]);
+        assert_eq!(preview.overwritten[0].summary, "pushed");
+        assert_eq!(preview.pushing.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), vec![rewritten.as_str()]);
+        assert!(!preview.overwritten_truncated && !preview.pushing_truncated);
+
+        let invalid = force_push_with_lease(&backend, &opened.summary.path, "HEAD", preview.generation, 4).await.unwrap_err();
+        assert_eq!(invalid.code, "force_invalid");
+
+        let before = fs::read_to_string(&trace).unwrap_or_default().len();
+        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 5)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.branch.ahead, Some(0));
+        assert_eq!(snapshot.branch.behind, Some(0));
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), rewritten);
+        let traced = fs::read_to_string(&trace).unwrap();
+        let push_lines: Vec<&str> = traced[before..].lines().filter(|line| line.contains("git push") || line.contains("built-in: git push")).collect();
+        assert!(!push_lines.is_empty());
+        for line in push_lines {
+            assert!(line.contains(&format!("--force-with-lease=refs/heads/main:{pushed}")), "{line}");
+            assert!(!line.contains(" --force ") && !line.contains(" -f ") && !line.contains("--force-with-lease "), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn force_push_with_lease_refuses_when_remote_moved_after_preview() {
+        let fixture = crate::test_support::git_fixture("force-lease-rejected");
+        let backend = fixture.backend();
+        let (origin, work) = seed_bare(&fixture);
+        let (_pushed, rewritten) = rewrite_after_push(&work);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let preview = force_push_preview(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+
+        // 别人在预览之后又推了一条提交，本地没有获取。
+        let other = fixture.path().join("other");
+        git(fixture.path(), &["clone", repo_key(&origin).as_str(), "other"]);
+        fs::write(other.join("file.txt"), "base\npushed\nother\n").unwrap();
+        git(&other, &["commit", "-am", "other"]);
+        git(&other, &["push"]);
+        let theirs = git_text(&other, &["rev-parse", "HEAD"]);
+
+        let error = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "lease_rejected", "{}", error.message);
+        assert!(error.message.contains("未覆盖"));
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), theirs, "远程提交保留");
+        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), rewritten);
+
+        // 获取之后跟踪引用已变：旧预览的期望值不再接受，也不推送。
+        let fetched = fetch_remote(&backend, &opened.summary.path, error.generation.unwrap(), 4).await.unwrap();
+        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, fetched.generation, 5)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "stale_preview");
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), theirs);
+    }
+
+    /// 分叉后快进拉取失败，用户确认方式后走现有的合并/变基；冲突时中止回到执行前。
+    async fn diverged_pull_fixture(
+        name: &str,
+        upstream_file: &str,
+        local_file: &str,
+    ) -> (crate::test_support::GitFixture, Arc<Backend>, PathBuf, String, u64) {
+        let fixture = crate::test_support::git_fixture(name);
+        let backend = fixture.backend();
+        let (origin, work) = seed_bare(&fixture);
+        let other = fixture.path().join("other");
+        git(fixture.path(), &["clone", repo_key(&origin).as_str(), "other"]);
+        fs::write(other.join(upstream_file), "theirs\n").unwrap();
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-m", "upstream"]);
+        git(&other, &["push"]);
+        fs::write(work.join(local_file), "ours\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "local"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let error = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2).await.unwrap_err();
+        assert_eq!(error.code, "diverged");
+        let path = opened.summary.path.clone();
+        (fixture, Arc::new(backend), work, path, error.generation.unwrap())
+    }
+
+    #[tokio::test]
+    async fn diverged_pull_rebases_or_merges_after_choice_and_conflicts_abort_to_the_start() {
+        use crate::git::resolve::{abort_merge, complete_merge, start_merge};
+        for mode in ["rebase", "merge"] {
+            let (_fixture, backend, work, path, generation) =
+                diverged_pull_fixture(&format!("diverged-{mode}"), "up.txt", "local.txt").await;
+            // 两侧改的是不同文件：变基与合并都不会冲突。
+            let upstream = git_text(&work, &["rev-parse", "origin/main"]);
+            let mut session = start_merge(&backend, &path, "origin/main", Some("main"), Some(mode), generation, 3)
+                .await
+                .unwrap();
+            if mode == "merge" && session.operation == "merge" {
+                assert_eq!(session.unresolved, 0, "{}", session.note);
+                let done = complete_merge(&backend, &path, "Merge origin/main", session.generation, 4).await.unwrap();
+                session.operation = done.operation.clone();
+            }
+            assert!(matches!(session.operation.as_str(), "none" | "merge"), "{mode}: {}", session.note);
+            let contains = Command::new(crate::test_support::system_git())
+                .current_dir(&work)
+                .args(["merge-base", "--is-ancestor", &upstream, "HEAD"])
+                .status()
+                .unwrap();
+            assert!(contains.success(), "{mode} 后当前分支包含上游");
+            if mode == "rebase" {
+                assert!(session.rebased || git_text(&work, &["rev-parse", "HEAD"]) == upstream);
+            } else {
+                assert!(git_text(&work, &["rev-list", "--count", "--merges", "HEAD"]) == "1");
+            }
+        }
+
+        for mode in ["rebase", "merge"] {
+            let (_fixture, backend, work, path, generation) =
+                diverged_pull_fixture(&format!("diverged-conflict-{mode}"), "up.txt", "up.txt").await;
+            let head = git_text(&work, &["rev-parse", "HEAD"]);
+            let session = start_merge(&backend, &path, "origin/main", Some("main"), Some(mode), generation, 3)
+                .await
+                .unwrap();
+            assert_ne!(session.operation, "none", "{mode} 应停在冲突");
+            assert!(session.unresolved > 0);
+            let aborted = abort_merge(&backend, &path, true, session.generation, 4).await.unwrap();
+            assert!(aborted.wrote);
+            assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), head, "{mode} 中止后回到执行前");
+            assert_eq!(git_text(&work, &["branch", "--show-current"]), "main");
+            assert_eq!(fs::read_to_string(work.join("up.txt")).unwrap(), "ours\n");
+        }
+    }
+
+    #[test]
+    fn lease_guard_accepts_only_the_expected_lease() {
+        let oid = "c".repeat(40);
+        let good = crate::git::command::force_push_with_lease_command(
+            Path::new("git"), Path::new("/tmp/x"), "origin", "refs/heads/main", &oid, &"d".repeat(40),
+        ).1;
+        assert!(require_lease_only(&good, "refs/heads/main", &oid).is_ok());
+        assert!(reject_force(&good).is_err(), "其他路径的拒绝规则不放行 lease");
+        let mut forced = good.clone();
+        forced.push(OsString::from("--force"));
+        assert_eq!(require_lease_only(&forced, "refs/heads/main", &oid).unwrap_err().code, "force_rejected");
+        let bare = vec![OsString::from("push"), OsString::from("--force-with-lease")];
+        assert!(require_lease_only(&bare, "refs/heads/main", &oid).is_err());
+        let plus = vec![OsString::from(format!("--force-with-lease=refs/heads/main:{oid}")), OsString::from("+HEAD:refs/heads/main")];
+        assert!(require_lease_only(&plus, "refs/heads/main", &oid).is_err());
+    }
+
+    #[tokio::test]
+    async fn pull_config_hint_reads_pull_rebase_without_changing_it() {
+        let fixture = crate::test_support::git_fixture("pull-hint");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let hint = pull_config_hint(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        assert_eq!(hint.integration, None);
+        git(&work, &["config", "pull.rebase", "true"]);
+        let hint = pull_config_hint(&backend, &opened.summary.path, hint.generation, 3).await.unwrap();
+        assert_eq!(hint.integration.as_deref(), Some("rebase"));
+        git(&work, &["config", "pull.rebase", "false"]);
+        let hint = pull_config_hint(&backend, &opened.summary.path, hint.generation, 4).await.unwrap();
+        assert_eq!(hint.integration.as_deref(), Some("merge"));
     }
 }
 

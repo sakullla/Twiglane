@@ -191,6 +191,10 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-save-draft",
         "allow-cancel-reads",
         "allow-push-to-remote",
+        // 安全强推只有预览与带期望值的 lease 推送两个结构化命令，外加只读的 pull.rebase 提示。
+        "allow-force-push-preview",
+        "allow-force-push-with-lease",
+        "allow-pull-config-hint",
         "allow-track-remote-as",
         "allow-cancel-remote",
         "allow-repo-heads",

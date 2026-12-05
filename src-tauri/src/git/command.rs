@@ -562,6 +562,57 @@ pub fn push_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
+/// 安全强推：唯一允许出现强推参数的命令。只带期望值的 `--force-with-lease=<远程引用>:<期望提交>`，
+/// 不带 `--force`/`-f`/无值 lease，refspec 不带 `+`；远程引用在期望值之后被别人更新时 Git 拒绝覆盖。
+/// 推送源是预览时已校验的完整提交标识，目的地是上游的完整远程引用名。
+pub fn force_push_with_lease_command(
+    git: &Path,
+    root: &Path,
+    remote: &str,
+    remote_ref: &str,
+    expected_oid: &str,
+    head_oid: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("push"),
+        OsString::from("--porcelain"),
+        OsString::from("--no-follow-tags"),
+        OsString::from("--recurse-submodules=no"),
+        OsString::from(format!("--force-with-lease={remote_ref}:{expected_oid}")),
+        OsString::from("--"),
+        OsString::from(remote),
+        OsString::from(format!("{head_oid}:{remote_ref}")),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 读取某个提交范围的简要提交（完整标识、作者、时间、摘要），按 `--max-count` 截断。
+pub fn commit_brief_log_command(
+    git: &Path,
+    root: &Path,
+    range: &str,
+    limit: usize,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from(format!("--max-count={limit}")),
+        OsString::from("--format=%H%x1f%an%x1f%at%x1f%s%x1e"),
+        OsString::from(range),
+        OsString::from("--"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 只读 `pull.rebase`：用于在分叉拉取时标注与仓库配置一致的选项，不改变任何配置。
+pub fn pull_rebase_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend(["config", "--get", "--", "pull.rebase"].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
 /// 上游分支与本地分支不同名时（例如 feature 跟踪 origin/develop），`push.default=simple` 会拒绝推送。
 /// 这里只对这一次调用改用 `upstream` 模式，把当前分支推到它跟踪的那条远程分支；不改用户配置，也不强推。
 pub fn push_to_upstream_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
@@ -2377,6 +2428,33 @@ mod tests {
             let text = arg.to_string_lossy();
             text == "sh" || text == "bash" || text == "cmd" || text == "cmd.exe"
         }));
+    }
+
+    #[test]
+    fn force_push_command_only_carries_a_lease_with_an_expected_value() {
+        let git = Path::new("/usr/bin/git");
+        let root = Path::new("/tmp/demo");
+        let expected = "a".repeat(40);
+        let head = "b".repeat(40);
+        let args = force_push_with_lease_command(git, root, "origin", "refs/heads/feature", &expected, &head).1;
+        let forced: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .filter(|text| text.starts_with("--force") || text == "-f" || text.starts_with('+'))
+            .collect();
+        assert_eq!(forced, vec![format!("--force-with-lease=refs/heads/feature:{expected}")]);
+        assert!(args.iter().any(|arg| arg == "--"));
+        assert_eq!(
+            args.last().map(|arg| arg.to_string_lossy().into_owned()),
+            Some(format!("{head}:refs/heads/feature"))
+        );
+        for builder in [
+            commit_brief_log_command(git, root, "a..b", 10).1,
+            pull_rebase_config_command(git, root).1,
+            push_to_upstream_command(git, root).1,
+        ] {
+            assert_no_force(&builder);
+        }
     }
 
     fn assert_no_force(args: &[OsString]) {

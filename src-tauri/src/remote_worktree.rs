@@ -669,6 +669,10 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "diverged" => "当前分支和上游已分叉，请选择合并或变基。",
         "local_changes" => "未提交的工作区改动阻止整合。请提交或贮藏这些改动后再拉取。",
         "push_rejected" => "Git 拒绝更新部分或全部远程引用，请核对最新远程状态。",
+        "lease_rejected" => "远程已有新提交，未覆盖。请先获取并查看这些新提交。",
+        "stale_preview" => "远程跟踪记录在预览后已经变化，没有推送。请重新打开强制推送预览核对。",
+        "force_invalid" | "force_rejected" => "强制推送只允许带期望值的安全模式，没有推送。",
+        "nothing_to_push" => "本地与上游一致，不需要强制推送。",
         "push_tracking_unfinished" => "请刷新分支列表并核对上游。如需建立跟踪，请从分支列表设置。",
         "push_target_changed" => "原推送目标已变化。请恢复提交时的远程地址和上游分支后再重试。",
         "push_intent_changed" => "原提交回执与当前分支或提交不符，请重新打开仓库核对。",
@@ -1286,6 +1290,7 @@ async fn connect_planned(
         || ["open", "status", "diff", "reviewIdentity", "receipt", "commit"]
             .iter().copied().chain(BRIDGE_READ_OPS.iter().copied())
             .chain(BRIDGE_WRITE_OPS.iter().copied()).chain(TERMINAL_OPS.iter().copied())
+            .filter(|op| !BRIDGE_OPTIONAL_OPS.contains(op))
             .chain(["changeRequestGitState", "changeRequestRemotes", "changeRequestTracking", "fileCopy"])
             .any(|required| !capabilities.iter().any(|value| value.as_str() == Some(required)))
     {
@@ -1966,6 +1971,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "tagState",
     "tagRemoteState",
     "remoteState",
+    "forcePushPreview",
     "stashState",
     "mergePreview",
     "mergeSession",
@@ -2016,6 +2022,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "push",
     "resumePush",
     "pushToRemote",
+    "forcePushWithLease",
     "publishBranch",
     "stashSave",
     "stashApply",
@@ -2038,6 +2045,20 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "moveEntry",
     "deleteEntries",
 ];
+
+/// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
+const BRIDGE_OPTIONAL_OPS: &[&str] = &["forcePushPreview", "forcePushWithLease"];
+
+/// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
+fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
+    match response {
+        Err(error) if BRIDGE_OPTIONAL_OPS.contains(&op) && error.code == "unsupported_op" => Err(AppError::new(
+            "remote_unsupported",
+            "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。",
+        )),
+        other => other,
+    }
+}
 
 const FILE_READ_OPS: &[&str] = &[
     "directory", "fileContent", "filePreview", "document", "documentResource",
@@ -2147,7 +2168,7 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
             return session.agent.rpc_read(&request.op, fields, id).await;
         }
         let id = fields["sessionId"].as_str().map(str::to_owned);
-        let result = session.agent.rpc(&request.op, fields).await?;
+        let result = optional_unsupported(&request.op, session.agent.rpc(&request.op, fields).await)?;
         if kind == BridgeKind::Terminal {
             match request.op.as_str() {
                 "terminalCreate" | "terminalAttach" | "terminalRestart" => {
@@ -2212,7 +2233,7 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
         }
         save_pending(&journal, &pending)?;
     }
-    let response = session.agent.rpc(&pending.op, fields).await;
+    let response = optional_unsupported(&pending.op, session.agent.rpc(&pending.op, fields).await);
     finish_write(state, &session, &journal, &pending, response, false, None).await
 }
 
@@ -2748,7 +2769,7 @@ async fn finish_write(
                         ("associateUpstream", Some("fetched")) => ("fetched", "已获取远程引用，上游关联尚未确认。"),
                         ("pull", Some("fetched")) => ("fetched", "已获取远程引用，拉取未全部完成。"),
                         ("resumePush", Some("pushed")) => ("pushed", "原提交已推送，上游跟踪尚未确认。"),
-                        ("push" | "publishBranch" | "pushToRemote" | "branchPublish" | "deleteRemoteBranch" | "tagPush", Some("refs_pushed")) =>
+                        ("push" | "publishBranch" | "pushToRemote" | "forcePushWithLease" | "branchPublish" | "deleteRemoteBranch" | "tagPush", Some("refs_pushed")) =>
                             ("refs_pushed", "部分远程引用已更新。"),
                         _ => return Ok(pending_unknown(pending)),
                     };
@@ -3412,6 +3433,28 @@ input.on("line", line => {
         for op in BRIDGE_READ_OPS.iter().chain(BRIDGE_WRITE_OPS.iter()) {
             assert!(bridge_kind(op).is_ok(), "{op}");
         }
+    }
+
+    #[test]
+    fn force_push_ops_are_optional_bridge_capabilities() {
+        assert!(matches!(bridge_kind("forcePushPreview"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("forcePushWithLease"), Ok(BridgeKind::Write)));
+        for op in BRIDGE_OPTIONAL_OPS {
+            assert!(BRIDGE_READ_OPS.contains(op) || BRIDGE_WRITE_OPS.contains(op), "{op}");
+        }
+        let missing = optional_unsupported(
+            "forcePushWithLease",
+            Err(AppError::new("unsupported_op", "v2 不支持操作 forcePushWithLease。")),
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "remote_unsupported");
+        assert!(missing.message.contains("更新远端组件"));
+        assert!(definitive_error(&missing.code), "旧组件拒绝时这次写入一定没有生效");
+        // 必需能力缺失仍按原样返回，不被改写成「请更新组件」。
+        let required = optional_unsupported("push", Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+        assert_eq!(required.code, "unsupported_op");
+        assert_eq!(remote_error("lease_rejected").code, "lease_rejected");
+        assert!(remote_error("lease_rejected").message.contains("未覆盖"));
     }
 
     #[tokio::test(flavor = "current_thread")]

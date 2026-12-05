@@ -93,6 +93,8 @@ import type {
   RepoHead,
   WorktreeOverview,
   RemoteState,
+  ForcePushPreview,
+  PullConfigHint,
   RemoteTag,
   SettingsDto,
   StashDetail,
@@ -1274,6 +1276,15 @@ const apiBase = {
   /** 推送当前分支到指定远程的同名分支：不强推，不改上游。 */
   pushToRemote: (path: string, remote: string, generation: number, requestId: number) =>
     invoke<StatusSnapshot>("push_to_remote", { path, remote, generation, requestId }),
+  /** 安全强推预览：只读，列出将被覆盖与将推送的提交，以及确认时使用的期望值。 */
+  forcePushPreview: (path: string, generation: number, requestId: number) =>
+    invoke<ForcePushPreview>("force_push_preview", { path, generation, requestId }),
+  /** 确认后的安全强推：只带 `--force-with-lease=<引用>:<expectedOid>`，远程已变化时由 Git 拒绝覆盖。 */
+  forcePushWithLease: (path: string, expectedOid: string, generation: number, requestId: number) =>
+    invoke<StatusSnapshot>("force_push_with_lease", { path, expectedOid, generation, requestId }),
+  /** 只读 `pull.rebase`：分叉拉取时标注与仓库配置一致的方式。 */
+  pullConfigHint: (path: string, generation: number, requestId: number) =>
+    invoke<PullConfigHint>("pull_config_hint", { path, generation, requestId }),
   /** 停止这个仓库正在进行的远程操作（推送、获取、删除远程分支）。 */
   cancelRemote: (path: string) => invoke<void>("cancel_remote", { path }),
   publishBranch: (path: string, remote: string, generation: number, requestId: number) =>
@@ -3438,6 +3449,31 @@ const remoteOverrides: Record<string, unknown> = {
     const session = remoteBridgeSession(path, generation);
     const snapshot = await remoteBridgeWrite(session, generation, "push");
     return remoteStatus(snapshot, session.generation);
+  },
+
+  async forcePushPreview(path: string, generation: number, requestId: number): Promise<ForcePushPreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.forcePushPreview(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "forcePushPreview");
+    return { ...bridgeField<ForcePushPreview>(result, "preview"), generation: session.generation };
+  },
+
+  async forcePushWithLease(
+    path: string,
+    expectedOid: string,
+    generation: number,
+    requestId: number,
+  ): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.forcePushWithLease(path, expectedOid, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const snapshot = await remoteBridgeWrite(session, generation, "forcePushWithLease", { expectedOid });
+    return remoteStatus(snapshot, session.generation);
+  },
+
+  /** 远端仓库不读取 `pull.rebase`：只是少一个标注，不影响分叉拉取本身。 */
+  async pullConfigHint(path: string, generation: number, requestId: number): Promise<PullConfigHint> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.pullConfigHint(path, generation, requestId);
+    return { generation, integration: null };
   },
 
   async cancelRemote(path: string): Promise<void> {

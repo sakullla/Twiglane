@@ -215,6 +215,9 @@ pub fn run() {
             pull_fast_forward,
             push_branch,
             push_to_remote,
+            force_push_preview,
+            force_push_with_lease,
+            pull_config_hint,
             track_remote_as,
             cancel_remote,
             repo_heads,
@@ -1262,6 +1265,37 @@ async fn push_to_remote(
     request_id: u64,
 ) -> Result<StatusSnapshot, AppError> {
     crate::git::sync::push_to_remote(state.inner(), &path, &remote, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn force_push_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ForcePushPreview, AppError> {
+    crate::git::sync::force_push_preview(state.inner(), &path, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn force_push_with_lease(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    expected_oid: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    crate::git::sync::force_push_with_lease(state.inner(), &path, &expected_oid, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn pull_config_hint(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::PullConfigHint, AppError> {
+    crate::git::sync::pull_config_hint(state.inner(), &path, generation, request_id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3432,6 +3466,9 @@ two
             "fetch_branches",
             "pull_fast_forward",
             "push_branch",
+            "force_push_preview",
+            "force_push_with_lease",
+            "pull_config_hint",
             "publish_branch",
             "associate_upstream",
             "set_upstream",

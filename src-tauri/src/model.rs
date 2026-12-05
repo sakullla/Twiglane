@@ -300,6 +300,42 @@ pub struct RemoteInfo {
     pub push_url: Option<String>,
 }
 
+/// 强推预览与分叉拉取里列出的一条提交。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitBrief {
+    pub oid: String,
+    pub summary: String,
+    pub author_name: String,
+    pub authored_at: i64,
+}
+
+/// 安全强推预览：期望值是本地远程跟踪引用当前指向的提交。
+/// overwritten 是强推后远程将不再包含的提交（HEAD..@{u}），pushing 是将推送的提交（@{u}..HEAD）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForcePushPreview {
+    pub generation: u64,
+    pub branch: String,
+    pub upstream: String,
+    pub remote: String,
+    pub remote_ref: String,
+    pub expected_oid: String,
+    pub head_oid: String,
+    pub overwritten: Vec<CommitBrief>,
+    pub overwritten_truncated: bool,
+    pub pushing: Vec<CommitBrief>,
+    pub pushing_truncated: bool,
+}
+
+/// 仓库 `pull.rebase` 的只读提示：merge/rebase，没有配置或无法对应时为空。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullConfigHint {
+    pub generation: u64,
+    pub integration: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteState {

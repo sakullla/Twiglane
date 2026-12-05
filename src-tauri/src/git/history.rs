@@ -1052,6 +1052,8 @@ struct ResolvedHistory {
     /// 「未推送」：当前分支上还没到远程的提交。有上游时是 `@{upstream}..HEAD`，
     /// 没有上游时是 `HEAD --not --remotes`；由 ensure_scope 在读取前确定。
     unpushed: bool,
+    /// 「将带入」：上游上有、当前分支还没有的提交，即 `HEAD..@{upstream}`；没有上游时为空。
+    incoming: bool,
     unpushed_tips_equal: bool,
     /// 任务范围：`<起点>..HEAD`。起点是已校验的完整提交标识，不是分支名，不走分支存在性校验。
     task_commits: Option<HashSet<String>>,
@@ -1068,6 +1070,7 @@ fn resolve_history(request: &HistoryRequest, file_path: Option<PathBuf>) -> Resu
     let author = normalize_query(&request.author)?;
     let raw = request.scope.trim();
     let unpushed = raw == "unpushed";
+    let incoming = raw == "incoming";
     let range_base = raw.strip_prefix("range:");
     let (scope_all, revision, scope_label, head_scope) = if raw.is_empty() || raw == "current" {
         (false, None, "current".to_string(), true)
@@ -1076,6 +1079,8 @@ fn resolve_history(request: &HistoryRequest, file_path: Option<PathBuf>) -> Resu
         (false, Some(format!("{base}..HEAD")), format!("range:{base}"), false)
     } else if unpushed {
         (false, None, "unpushed".to_string(), false)
+    } else if incoming {
+        (false, None, "incoming".to_string(), false)
     } else if raw == "all" {
         (true, None, "all".to_string(), false)
     } else {
@@ -1096,6 +1101,7 @@ fn resolve_history(request: &HistoryRequest, file_path: Option<PathBuf>) -> Resu
         scope_label,
         head_scope,
         unpushed,
+        incoming,
         unpushed_tips_equal: false,
         task_commits: None,
         exclude_remotes: false,
@@ -1176,7 +1182,7 @@ async fn ensure_scope(
     generation: u64,
     request_id: u64,
 ) -> Result<u64, AppError> {
-    if resolved.unpushed {
+    if resolved.unpushed || resolved.incoming {
         let (output, generation) = read_output(
             backend,
             root,
@@ -1188,10 +1194,22 @@ async fn ensure_scope(
         let mut tips = output.stdout.split(|byte| *byte == b'\n');
         let head = String::from_utf8_lossy(tips.next().unwrap_or_default());
         let Ok(head) = validate_oid(&head) else {
-            // 未出生分支交给 git log 区分无提交与实际读取错误。
+            // 未出生分支没有可带入的提交；「未推送」交给 git log 区分无提交与实际读取错误。
+            resolved.unpushed_tips_equal = resolved.incoming;
             return Ok(generation);
         };
         let upstream = String::from_utf8_lossy(tips.next().unwrap_or_default());
+        if resolved.incoming {
+            match (output.exit_code, validate_oid(&upstream)) {
+                (0, Ok(upstream)) => {
+                    resolved.unpushed_tips_equal = upstream == head;
+                    resolved.revision = Some(format!("{head}..{upstream}"));
+                }
+                // 没有上游就没有可带入的提交：按空结果返回，不回退到其他范围。
+                _ => resolved.unpushed_tips_equal = true,
+            }
+            return Ok(generation);
+        }
         if let (0, Ok(upstream)) = (output.exit_code, validate_oid(&upstream)) {
             resolved.unpushed_tips_equal = upstream == head;
             resolved.revision = Some(format!("{upstream}..{head}"));
@@ -1460,7 +1478,7 @@ async fn classify_history(
     if !empty_page || offset > 0 {
         return Ok((generation, "ok".to_string()));
     }
-    if resolved.unpushed && resolved.revision.is_some() {
+    if (resolved.unpushed && resolved.revision.is_some()) || resolved.incoming {
         return Ok((generation, "no_match".to_string()));
     }
     let (bytes, generation) = read_bytes(
@@ -3314,6 +3332,52 @@ mod tests {
             .unwrap();
         assert_eq!(oids(&page), vec![c, b]);
         assert!(page.head.is_none());
+    }
+
+    #[tokio::test]
+    async fn incoming_scope_lists_upstream_only_commits_and_is_empty_without_upstream() {
+        let fixture = crate::test_support::git_fixture("history-incoming");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        let commit = |message: &str| {
+            fs::write(repo.join("file.txt"), message).unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", message]);
+            git_text(&repo, &["rev-parse", "HEAD"])
+        };
+        let base = commit("base");
+        let up1 = commit("up1");
+        let up2 = commit("up2");
+        git(&repo, &["reset", "--hard", &base]);
+        let local = commit("local");
+        let root = canonical_existing(&repo).unwrap();
+        let request = HistoryRequest { scope: "incoming".to_string(), ..HistoryRequest::default() };
+        let oids = |page: &HistoryPage| page.commits.iter().map(|commit| commit.oid.clone()).collect::<Vec<_>>();
+
+        // 没有上游：没有可带入的提交，不回退到当前分支历史。
+        let page = history_page(&backend, &repo_key(&root), &request, generation(&backend, &root), 1)
+            .await
+            .unwrap();
+        assert!(page.commits.is_empty());
+        assert_eq!(page.scope, "incoming");
+        assert_eq!(page.state, "no_match");
+
+        git(&repo, &["remote", "add", "origin", "../nowhere"]);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &up2]);
+        git(&repo, &["branch", "--set-upstream-to=origin/main", "main"]);
+        let page = history_page(&backend, &repo_key(&root), &request, generation(&backend, &root), 2)
+            .await
+            .unwrap();
+        assert_eq!(oids(&page), vec![up2.clone(), up1.clone()], "只列上游有、本地没有的提交");
+        assert!(!oids(&page).contains(&local));
+
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &local]);
+        let page = history_page(&backend, &repo_key(&root), &request, generation(&backend, &root), 3)
+            .await
+            .unwrap();
+        assert!(page.commits.is_empty());
+        assert_eq!(page.state, "no_match");
     }
 
     #[tokio::test]

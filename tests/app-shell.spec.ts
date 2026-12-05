@@ -124,6 +124,9 @@ const mocks = vi.hoisted(() => ({
   pullFastForward: vi.fn(),
   pushBranch: vi.fn(),
   pushToRemote: vi.fn(),
+  forcePushPreview: vi.fn(),
+  forcePushWithLease: vi.fn(),
+  pullConfigHint: vi.fn(),
   publishBranch: vi.fn(),
   associateUpstream: vi.fn(),
   mergeSession: vi.fn(),
@@ -578,6 +581,7 @@ const ADDED_COMMAND_IDS = [
   "stage.file",
   "unstage.file",
   "sync.upstream",
+  "sync.forcePush",
   "task.compare",
   "task.abortMerge",
   "branch.switch",
@@ -610,6 +614,7 @@ const ADDED_COMMAND_TITLES = [
   "暂存当前文件",
   "取消暂存当前文件",
   "修改上游分支",
+  "强制推送（安全）…",
   "对比分支或标签…",
   "中止当前操作",
   "切换分支",
@@ -3423,6 +3428,144 @@ describe("应用外壳", () => {
     expect(mocks.startMerge).not.toHaveBeenCalled();
     expect(document.querySelector(".branch-pill")?.textContent).toContain("main");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("分叉拉取并列两侧提交，标注与 pull.rebase 一致的方式，确认变基后才开始", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, pullIntegration: "rebase" });
+    mocks.branchState.mockResolvedValue(branchFixture());
+    mocks.pullFastForward.mockRejectedValue({
+      code: "diverged",
+      message: "本地和远程都有新提交，不能快进。当前分支没有移动。",
+      generation: 4,
+    });
+    mocks.pullConfigHint.mockResolvedValue({ generation: 4, integration: "rebase" });
+    const incoming = { ...commits[0], oid: "1".repeat(40), summary: "上游的提交", authorName: "Bob" };
+    const local = { ...commits[1], oid: "2".repeat(40), summary: "本地的提交", authorName: "Ada" };
+    mocks.historyPage.mockImplementation(async (_path: string, query: string, offset: number, _g: number, _id: number, filters?: { scope?: string }) => ({
+      generation: 4,
+      query,
+      offset,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: filters?.scope === "incoming" ? [incoming] : filters?.scope === "unpushed" ? [local] : commits,
+      scope: filters?.scope ?? "current",
+      branches: ["main"],
+      head: "main",
+    }));
+    mocks.startMerge.mockResolvedValue({ ...mergeSessionWith("none"), rebased: true, snapshot });
+    render(App);
+    await openRepo();
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    const dialog = await screen.findByRole("dialog", { name: "合并分支" });
+    const incomingSide = await within(dialog).findByRole("group", { name: "将带入的上游提交" });
+    await waitFor(() => expect(incomingSide.textContent).toContain("上游的提交"));
+    expect(incomingSide.textContent).toContain("1111111");
+    const localSide = within(dialog).getByRole("group", { name: "将重放的本地提交" });
+    await waitFor(() => expect(localSide.textContent).toContain("本地的提交"));
+    expect(mocks.historyPage).toHaveBeenCalledWith(repoPath, "", 0, expect.any(Number), expect.any(Number), { scope: "incoming" });
+    const rebase = await within(dialog).findByRole("radio", { name: /变基到上游/ });
+    expect(rebase.getAttribute("aria-checked"), "按设置预选").toBe("true");
+    await waitFor(() => expect(rebase.textContent).toContain("与仓库配置一致"));
+    expect(within(dialog).getByRole("radio", { name: /合并上游/ }).textContent).not.toContain("与仓库配置一致");
+    expect(dialog.querySelector("[data-diverged-note]")?.textContent).toContain("确认后才会执行");
+    expect(mocks.startMerge, "只预选不执行").not.toHaveBeenCalled();
+
+    await fireEvent.click(within(dialog).getByRole("button", { name: "变基并改写当前分支" }));
+    const confirm = await screen.findByRole("dialog", { name: "确认变基" });
+    await fireEvent.click(within(confirm).getByRole("button", { name: "确认变基" }));
+    await waitFor(() => expect(mocks.startMerge).toHaveBeenCalledTimes(1));
+    expect(mocks.startMerge.mock.calls[0][1]).toBe("origin/main");
+    expect(mocks.startMerge.mock.calls[0][3]).toBe("rebase");
+  });
+
+  it("推送被拒后提示里给出安全强推，预览两份清单，确认后只带预览的期望值", async () => {
+    mocks.pushBranch.mockRejectedValue({ code: "push_rejected", message: "推送被拒绝，因为远程已有新提交。没有强行推送。", generation: 4 });
+    const expectedOid = "e".repeat(40);
+    mocks.forcePushPreview.mockResolvedValue({
+      generation: 5,
+      branch: "main",
+      upstream: "origin/main",
+      remote: "origin",
+      remoteRef: "refs/heads/main",
+      expectedOid,
+      headOid: branch.headOid,
+      overwritten: [{ oid: "3".repeat(40), summary: "远程上被覆盖的提交", authorName: "Bob", authoredAt: 1_700_000_000 }],
+      overwrittenTruncated: false,
+      pushing: [{ oid: branch.headOid, summary: "变基后的本地提交", authorName: "Ada", authoredAt: 1_700_000_000 }],
+      pushingTruncated: false,
+    });
+    mocks.forcePushWithLease.mockResolvedValue({ ...snapshot, generation: 6, branch: { ...branch, ahead: 0, behind: 0 } });
+    render(App);
+    await openRepo();
+
+    // 没有被拒、也没有分叉：同步菜单不提供强推。
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    expect(screen.queryByRole("menuitem", { name: /强制推送/ })).toBeNull();
+    await fireEvent.click(screen.getByRole("menuitem", { name: /^推送/ }));
+    const alert = await screen.findByRole("alert");
+    const offer = within(alert).getByRole("button", { name: "强制推送（安全）…" });
+    expect(mocks.forcePushPreview).not.toHaveBeenCalled();
+
+    await fireEvent.click(offer);
+    const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
+    const removed = await within(dialog).findByRole("region", { name: "将从远程移除的提交" });
+    expect(removed.textContent).toContain("远程上被覆盖的提交");
+    expect(within(dialog).getByRole("region", { name: "将推送的本地提交" }).textContent).toContain("变基后的本地提交");
+    expect(mocks.forcePushWithLease, "预览本身不推送").not.toHaveBeenCalled();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "确认强制推送" }));
+    await waitFor(() => expect(mocks.forcePushWithLease).toHaveBeenCalledWith(repoPath, expectedOid, 5, expect.any(Number)));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "强制推送（安全）" })).toBeNull());
+    expect(document.body.textContent).toContain("已安全强制推送");
+  });
+
+  it("安全强推遇到远程新提交时不覆盖：就地说明并要求重新预览", async () => {
+    mocks.openRepository.mockResolvedValue({
+      summary: { name: "demo", path: repoPath },
+      generation: 4,
+      snapshot: { ...snapshot, branch: { ...branch, ahead: 2, behind: 1 } },
+      draft: "",
+      watchDegraded: false,
+    });
+    mocks.forcePushPreview.mockResolvedValue({
+      generation: 4, branch: "main", upstream: "origin/main", remote: "origin", remoteRef: "refs/heads/main",
+      expectedOid: "e".repeat(40), headOid: branch.headOid, overwritten: [], overwrittenTruncated: false, pushing: [], pushingTruncated: false,
+    });
+    mocks.forcePushWithLease.mockRejectedValue({ code: "lease_rejected", message: "远程已有新提交，未覆盖。", generation: 4 });
+    render(App);
+    await openRepo();
+    // 分叉时同步菜单直接给出入口（仍需预览与确认）。
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /强制推送（安全）/ }));
+    const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
+    const confirm = await within(dialog).findByRole("button", { name: "确认强制推送" });
+    await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(confirm);
+    const failure = await within(dialog).findByRole("alert");
+    expect(failure.textContent).toContain("未覆盖");
+    expect((within(dialog).getByRole("button", { name: "确认强制推送" }) as HTMLButtonElement).disabled, "旧期望值不能再用").toBe(true);
+    expect(within(dialog).getByRole("button", { name: /重新预览/ })).toBeTruthy();
+  });
+
+  it("同步菜单展开待推送提交：短 Hash、摘要、作者，点一行到提交历史定位", async () => {
+    const pendingCommit = { ...commits[0], oid: "4".repeat(40), summary: "待推送的提交", authorName: "Ada" };
+    mocks.historyPage.mockImplementation(async (_path: string, query: string, offset: number, _g: number, _id: number, filters?: { scope?: string }) => ({
+      generation: 4, query, offset, pageSize: 100, hasMore: false, state: "ok",
+      commits: filters?.scope === "unpushed" ? [pendingCommit] : commits,
+      scope: filters?.scope ?? "current", branches: ["main"], head: "main",
+    }));
+    render(App);
+    await openRepo();
+    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "查看 1 个待推送提交 短 Hash、摘要与作者；点一行到提交历史定位" }));
+    const list = await screen.findByRole("group", { name: "待推送 1 个提交" });
+    expect(mocks.historyPage).toHaveBeenCalledWith(repoPath, "", 0, 4, expect.any(Number), { scope: "unpushed" });
+    const row = await within(list).findByRole("menuitem", { name: /待推送的提交/ });
+    expect(row.textContent).toContain("4444444");
+    expect(row.textContent).toContain("Ada");
+    await fireEvent.click(row);
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="history"]')).toBeTruthy());
   });
 
   it("没有拉取方式设置时分叉预选合并", async () => {

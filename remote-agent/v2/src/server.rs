@@ -126,6 +126,7 @@ enum WriteOp {
     Push,
     ResumePush,
     PushToRemote,
+    ForcePushWithLease,
     PublishBranch,
     DeleteRemoteBranch,
     StashSave,
@@ -178,6 +179,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::Push,
     WriteOp::ResumePush,
     WriteOp::PushToRemote,
+    WriteOp::ForcePushWithLease,
     WriteOp::PublishBranch,
     WriteOp::DeleteRemoteBranch,
     WriteOp::StashSave,
@@ -216,6 +218,7 @@ impl WriteOp {
                 | Self::Push
                 | Self::ResumePush
                 | Self::PushToRemote
+                | Self::ForcePushWithLease
                 | Self::PublishBranch
                 | Self::DeleteRemoteBranch
                 | Self::TagPush
@@ -248,6 +251,7 @@ impl WriteOp {
             Self::Push => "push",
             Self::ResumePush => "resumePush",
             Self::PushToRemote => "pushToRemote",
+            Self::ForcePushWithLease => "forcePushWithLease",
             Self::PublishBranch => "publishBranch",
             Self::DeleteRemoteBranch => "deleteRemoteBranch",
             Self::StashSave => "stashSave",
@@ -586,6 +590,7 @@ impl Context {
             "branchList" => self.branches(&request.fields, cancel).await,
             "tagState" => self.tag_state(&request.fields, cancel).await,
             "remoteState" => self.remote_state(&request.fields, cancel).await,
+            "forcePushPreview" => self.force_push_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1285,6 +1290,26 @@ impl Context {
     }
 
     /// 合并预览：只读，供危险操作确认界面显示将要发生的变化。
+    /// 安全强推预览：只读本地远程跟踪引用，不访问网络。
+    async fn force_push_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = sync::force_push_preview(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
     async fn merge_preview(
         &self,
         fields: &Map<String, Value>,
@@ -2612,6 +2637,12 @@ impl Context {
                 let remote = string_field(fields, "remote")?;
                 let snapshot =
                     sync::push_to_remote(backend, path, &remote, generation, request_id).await?;
+                Ok(("snapshot".to_string(), to_value(snapshot)?))
+            }
+            WriteOp::ForcePushWithLease => {
+                let expected = string_field(fields, "expectedOid")?;
+                let snapshot =
+                    sync::force_push_with_lease(backend, path, &expected, generation, request_id).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::PublishBranch => {

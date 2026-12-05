@@ -3,7 +3,7 @@
   import type { OpenedRepository, StatusSnapshot } from "../types";
   import MergePanel from "./MergePanel.svelte";
   import { MERGE_NOTICE_CONTEXT } from "./MergeReview.svelte";
-  import type { MergeMode } from "./MergeSetup.svelte";
+  import { DIVERGED_PULL_CONTEXT, type DivergedPull, type MergeMode } from "./MergeSetup.svelte";
   import Modal from "./Modal.svelte";
 
   interface Props {
@@ -14,6 +14,8 @@
     initialMode?: MergeMode | null;
     /** 打开后直接弹出中止确认（主界面「中止合并」入口）。 */
     initialAbort?: boolean;
+    /** 分叉拉取（R2）：显示两侧提交与仓库配置提示；按设置预选，仍需确认。 */
+    divergedPull?: DivergedPull | null;
     disabled: boolean;
     nextId: () => number;
     onClose: () => void;
@@ -41,6 +43,7 @@
     initialTarget = null,
     initialMode = null,
     initialAbort = false,
+    divergedPull = null,
     disabled,
     nextId,
     onClose,
@@ -58,6 +61,7 @@
   }: Props = $props();
 
   setContext(MERGE_NOTICE_CONTEXT, () => onNotice);
+  setContext(DIVERGED_PULL_CONTEXT, () => divergedPull);
 
   /** 路由与中止的落点：在标题行里排在标题之后，宽度不依赖标题长度。 */
   let headTarget = $state<HTMLElement | null>(null);

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick, type Snippet } from "svelte";
   import { BRAND, MODIFIER_LABEL } from "../brand";
-  import type { RepoSummary, Theme } from "../types";
+  import type { HistoryCommit, RepoSummary, Theme } from "../types";
   import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter } from "../ui";
   import {
     WINDOW_PLATFORM,
@@ -12,7 +12,8 @@
     watchWindowMaximized,
     type WindowPlatform,
   } from "../window";
-  import { formatCheckedAt } from "../labels";
+  import { formatCheckedAt, pendingPushTitle } from "../labels";
+  import { shortOid } from "../history";
   import BrandMark from "./BrandMark.svelte";
   import Icon from "./Icon.svelte";
   import type { IconName } from "../icons";
@@ -73,6 +74,17 @@
      * 只给数量，不列明细；明细在分支弹层的 ↑↓ 徽标里。
      */
     branchSync?: { pull: number; push: number } | null;
+    /**
+     * 待推送提交的预览（R4）：展开时由外壳读取当前分支的「未推送」范围。
+     * 有上游时是 @{upstream}..HEAD，没有上游时是任何远程都还没有的提交（发布时会带上）。
+     */
+    pendingCommits?: { commits: HistoryCommit[]; truncated: boolean; loading: boolean; error: string | null } | null;
+    onLoadPending?: () => void;
+    /** 点击待推送的一行：切到提交历史并定位这个提交。 */
+    onRevealCommit?: (oid: string) => void;
+    /** 安全强推入口（R3）：只在推送被拒绝或本地与上游分叉时由外壳打开。 */
+    forcePushAvailable?: boolean;
+    onForcePush?: () => void;
     onTheme: (theme: Theme) => void;
     onSettings: () => void;
   }
@@ -109,6 +121,11 @@
     onCancelSync,
     onRemote,
     branchSync = null,
+    pendingCommits = null,
+    onLoadPending,
+    onRevealCommit,
+    forcePushAvailable = false,
+    onForcePush,
     onTheme,
     onSettings,
   }: Props = $props();
@@ -128,6 +145,19 @@
   let themeTrigger = $state<HTMLButtonElement | null>(null);
   let syncTrigger = $state<HTMLButtonElement | null>(null);
   let maximized = $state(false);
+  /** 同步菜单里待推送提交列表是否展开；菜单每次打开都从收起开始。 */
+  let pendingOpen = $state(false);
+  let showPending = $derived(Boolean(onLoadPending) && Boolean(branch) && !detached && (ahead > 0 || upstreamMissing));
+  let pendingToggle = $derived(
+    upstreamMissing ? "查看将发布的提交" : `查看 ${ahead} 个待推送提交`,
+  );
+  let pendingHeading = $derived(
+    pendingCommits && !pendingCommits.loading && !pendingCommits.error
+      ? pendingPushTitle(pendingCommits.commits.length, !upstreamMissing, pendingCommits.truncated)
+      : upstreamMissing
+        ? "将发布的提交"
+        : `待推送 ${ahead} 个提交`,
+  );
   /** 「有 X 个分支需要拉取 · Y 个需要推送」；都为 0 时为空。 */
   let branchSyncText = $derived(
     [
@@ -228,6 +258,7 @@
 
   function toggleMenu(which: "theme" | "sync", focusEdge: "first" | "last" = "first") {
     openMenu = openMenu === which ? null : which;
+    pendingOpen = false;
     if (openMenu === "sync") onSyncOpen?.();
     if (openMenu) {
       void tick().then(() => {
@@ -283,6 +314,11 @@
     openMenu = null;
     themeTrigger?.focus();
     onTheme(next);
+  }
+
+  function togglePending() {
+    pendingOpen = !pendingOpen;
+    if (pendingOpen) onLoadPending?.();
   }
 
   function runSync(action: () => void) {
@@ -416,6 +452,66 @@
               <span>推送{ahead > 0 ? ` ${ahead} 个提交` : ""}<small>{pushTarget ? `到 ${pushTarget}，` : ""}不会强行推送</small></span>
               <kbd class="menu-key" aria-hidden="true">{MODIFIER_LABEL} ⇧ U</kbd>
             </button>
+            {#if showPending}
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                aria-expanded={pendingOpen}
+                aria-controls="sync-pending-list"
+                data-sync-pending-toggle
+                onclick={togglePending}
+              >
+                <Icon name="list" />
+                <span>{pendingToggle}<small>短 Hash、摘要与作者；点一行到提交历史定位</small></span>
+                <Icon name={pendingOpen ? "chevron-up" : "chevron-down"} size={13} />
+              </button>
+              {#if pendingOpen}
+                <div class="sync-pending" id="sync-pending-list" role="group" aria-label={pendingHeading} data-sync-pending>
+                  <div class="sync-pending-head">
+                    <strong>{pendingHeading}</strong>
+                    {#if remoteState !== "live"}<span class="sync-pending-note" data-sync-pending-local>基于本地记录</span>{/if}
+                  </div>
+                  {#if !pendingCommits || pendingCommits.loading}
+                    <span class="sync-pending-note" role="status"><span class="spinner"></span> 正在读取…</span>
+                  {:else if pendingCommits.error}
+                    <span class="sync-pending-note" role="alert">{pendingCommits.error}</span>
+                  {:else if pendingCommits.commits.length === 0}
+                    <span class="sync-pending-note">没有待推送的提交。</span>
+                  {:else}
+                    <div class="sync-pending-list">
+                      {#each pendingCommits.commits as commit (commit.oid)}
+                        <button
+                          type="button"
+                          class="menu-item"
+                          role="menuitem"
+                          title={`${commit.oid}\n${commit.summary}\n${commit.authorName}\n点击在提交历史中定位`}
+                          data-pending-commit={commit.oid}
+                          onclick={() => runSync(() => onRevealCommit?.(commit.oid))}
+                        >
+                          <code class="fp-oid">{shortOid(commit.oid)}</code>
+                          <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
+                          <span class="fp-meta">{commit.authorName}</span>
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            {/if}
+            {#if forcePushAvailable && onForcePush}
+              <button
+                type="button"
+                class="menu-item danger"
+                role="menuitem"
+                title={disabled ? BUSY_REASON : "先预览将覆盖的远程提交，确认后才执行；远程已有新提交时不会覆盖"}
+                disabled={disabled}
+                onclick={() => runSync(onForcePush)}
+              >
+                <Icon name="alert" />
+                <span>强制推送（安全）…<small>先预览，确认后才执行；远程有新提交时不覆盖</small></span>
+              </button>
+            {/if}
             {#if remotes.length > 1 && branch && otherRemotes.length > 0}
               <div class="menu-sep" role="separator"></div>
               <div class="menu-label" aria-hidden="true">推送到其他远程</div>

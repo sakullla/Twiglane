@@ -81,6 +81,9 @@ pub const CAPABILITIES: &[&str] = &[
     "pull",
     "push",
     "pushToRemote",
+    // 安全强推（可选能力）：预览只读，确认后只带期望值的 lease。
+    "forcePushPreview",
+    "forcePushWithLease",
     "publishBranch",
     // stash、合并/变基/拣选/回退、修订撤销、worktree（T2）
     "stashState",

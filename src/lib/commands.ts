@@ -47,6 +47,8 @@ export interface CommandState {
    */
   switchingBlocked: boolean;
   upstreamMissing: boolean;
+  /** 安全强推入口：普通推送刚被拒绝，或本地与上游已分叉（R3）。缺省视为没有。 */
+  forcePushAvailable?: boolean;
   /** 当前分支有名字（不是游离 HEAD、也不是还没有提交）：只有这时才能修改上游。 */
   upstreamEditable?: boolean;
   /** 仓库里有可以中止的合并、变基或拣选。 */
@@ -520,6 +522,15 @@ const SYNC_COMMANDS: CommandSpec[] = [
     available: (state) => hasRepo(state) && idle(state) && state.upstreamEditable !== false,
     reason: (state) => (state.hasRepo && !state.writeLocked ? "当前不在有提交的分支上" : repoBusyReason(state)),
   },
+  {
+    id: "sync.forcePush",
+    group: "同步",
+    title: "强制推送（安全）…",
+    hint: "先预览将覆盖的提交，确认后才执行；远程有新提交时不覆盖",
+    available: (state) => hasRepo(state) && idle(state) && state.forcePushAvailable === true,
+    reason: (state) =>
+      state.hasRepo && !state.writeLocked ? "只在推送被拒绝或本地与上游分叉时可用" : repoBusyReason(state),
+  },
 ];
 
 const TASK_COMMANDS: CommandSpec[] = [
@@ -881,6 +892,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "sync.pull": "pull 更新代码 下拉",
   "sync.push": "push 上传",
   "sync.upstream": "upstream tracking 跟踪分支 设置上游",
+  "sync.forcePush": "force push lease 强推 强制推送 覆盖远程",
   "task.stash": "stash 贮藏 储藏 搁置",
   "task.merge": "merge rebase 合并分支 变基",
   "task.compare": "compare diff 对比 比较 差异 分支 标签",

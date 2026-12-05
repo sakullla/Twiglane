@@ -99,6 +99,9 @@ const mocks = vi.hoisted(() => ({
   openRepository: vi.fn(),
   remoteTargets: vi.fn(),
   openRemoteRepository: vi.fn(),
+  openRemoteBrowse: vi.fn(),
+  listRemoteDirectory: vi.fn(),
+  closeRemoteBrowse: vi.fn(),
   remoteRepositoryState: vi.fn(),
   reconnectRemoteRepository: vi.fn(),
   onRemoteStateChange: vi.fn(),
@@ -3296,6 +3299,110 @@ describe("应用外壳", () => {
     expect(screen.queryByRole("dialog", { name: "远端仓库" })).toBeNull();
     expect(screen.queryByRole("dialog", { name: "Cliora 远端审查" })).toBeNull();
     expect(screen.getByText(/构建主机 A · \/srv\/repo/)).toBeTruthy();
+  });
+
+  describe("远端选择器里的浏览面板（R10）", () => {
+    const hostA = {
+      targetId: "host-a",
+      targetRevision: "a".repeat(64),
+      name: "构建主机 A",
+      host: "builder-a.example",
+      user: "dev",
+      port: 22,
+      authMethod: "key",
+      defaultPath: "/srv/repo",
+    };
+
+    async function openPicker() {
+      mocks.remoteTargets.mockResolvedValue([hostA]);
+      mocks.openRemoteBrowse.mockResolvedValue({ kind: "browse", browseId: "b-1" });
+      mocks.closeRemoteBrowse.mockResolvedValue(undefined);
+      mocks.listRemoteDirectory.mockImplementation(async (_id: string, path: string | null) => ({
+        path: path ?? "/home/dev",
+        parent: "/",
+        home: "/home/dev",
+        isRepository: path === "/srv/repo",
+        entries: [
+          { name: "app", isDir: true, isRepository: true, readable: true },
+          { name: "work", isDir: true, isRepository: false, readable: true },
+        ],
+        truncated: false,
+        hiddenCount: 0,
+        limit: 2000,
+      }));
+      render(App);
+      await fireEvent.click(await screen.findByRole("button", { name: /打开远端仓库/ }));
+      const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
+      await dialog.findByRole("option", { name: /构建主机 A/ });
+      return dialog;
+    }
+
+    it("浏览面板选中仓库可直接打开；手动输入的路径保留，关闭选择器即关闭浏览会话", async () => {
+      const dialog = await openPicker();
+      const path = dialog.getByLabelText<HTMLInputElement>("远端路径");
+      await fireEvent.input(path, { target: { value: "/srv/typed" } });
+      await fireEvent.click(dialog.getByRole("button", { name: "浏览…" }));
+      await waitFor(() => expect(mocks.listRemoteDirectory).toHaveBeenCalled());
+      expect(mocks.openRemoteBrowse).toHaveBeenCalledWith(
+        { hostId: "host-a", hostRevision: "a".repeat(64) },
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(path.value, "浏览不改动手动输入").toBe("/srv/typed");
+      // 收起面板即关闭会话。
+      await fireEvent.click(dialog.getByRole("button", { name: "收起浏览" }));
+      await waitFor(() => expect(mocks.closeRemoteBrowse).toHaveBeenCalledWith("b-1"));
+      expect(path.value).toBe("/srv/typed");
+
+      await fireEvent.click(dialog.getByRole("button", { name: "浏览…" }));
+      const list = await dialog.findByRole("list", { name: "远端目录" });
+      mocks.openRemoteRepository.mockReturnValueOnce(new Promise(() => {}));
+      await fireEvent.click(within(list).getByText("app"));
+      await fireEvent.click(dialog.getByRole("button", { name: "打开此仓库" }));
+      await waitFor(() =>
+        expect(mocks.openRemoteRepository).toHaveBeenCalledWith(
+          { kind: "ssh", hostId: "host-a", hostRevision: "a".repeat(64), path: "/srv/typed/app" },
+          expect.objectContaining({ allowInstall: false }),
+        ),
+      );
+      expect(mocks.listRemoteDirectory, "从手动输入的路径开始浏览").toHaveBeenCalledWith("b-1", "/srv/typed", false);
+      expect(path.value).toBe("/srv/typed/app");
+      expect(mocks.closeRemoteBrowse).toHaveBeenCalledTimes(2);
+    });
+
+    it("关闭选择器会关闭浏览会话", async () => {
+      const dialog = await openPicker();
+      await fireEvent.click(dialog.getByRole("button", { name: "浏览…" }));
+      await dialog.findByRole("list", { name: "远端目录" });
+      await fireEvent.click(dialog.getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "打开远端仓库" })).toBeNull());
+      await waitFor(() => expect(mocks.closeRemoteBrowse).toHaveBeenCalledWith("b-1"));
+    });
+
+    it("克隆与新建选择父目录：克隆直接填父目录，新建填入父目录后等待输入目录名", async () => {
+      const dialog = await openPicker();
+      const mode = dialog.getByLabelText<HTMLSelectElement>("远端仓库操作");
+      mode.value = "clone";
+      await fireEvent.change(mode);
+      await fireEvent.click(dialog.getByRole("button", { name: "浏览…" }));
+      let list = await dialog.findByRole("list", { name: "远端目录" });
+      expect(dialog.queryByRole("button", { name: "打开此仓库" })).toBeNull();
+      await fireEvent.click(within(list).getByText("work"));
+      await fireEvent.click(dialog.getByRole("button", { name: "选为父目录" }));
+      const path = dialog.getByLabelText<HTMLInputElement>("远端路径");
+      expect(path.value).toBe("/srv/repo/work");
+      expect(mocks.openRemoteRepository).not.toHaveBeenCalled();
+
+      mode.value = "create";
+      await fireEvent.change(mode);
+      await fireEvent.click(dialog.getByRole("button", { name: "浏览…" }));
+      list = await dialog.findByRole("list", { name: "远端目录" });
+      await fireEvent.click(dialog.getByRole("button", { name: "选为父目录" }));
+      expect(path.value).toBe("/srv/repo/work/");
+      expect(dialog.getByText("请在父目录后输入新仓库的目录名。")).toBeTruthy();
+      expect((dialog.getByRole("button", { name: "创建并打开" }) as HTMLButtonElement).disabled).toBe(true);
+      await fireEvent.input(path, { target: { value: "/srv/repo/work/fresh" } });
+      expect((dialog.getByRole("button", { name: "创建并打开" }) as HTMLButtonElement).disabled).toBe(false);
+    });
   });
 
   it("起始页空状态保留四个仓库入口", async () => {

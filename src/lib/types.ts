@@ -1703,3 +1703,31 @@ export interface BlameView {
   /** 这次结果实际用上的选项。 */
   options?: BlameOptions;
 }
+
+/** 打开远端仓库前浏览到的一个条目（R10）：只读事实，不含任何文件内容。 */
+export interface RemoteDirectoryEntry {
+  name: string;
+  isDir: boolean;
+  /** 含 `.git` 文件或目录。 */
+  isRepository: boolean;
+  /** 目录能否列出；不能时 reason 给出原因（例如没有读取权限）。 */
+  readable: boolean;
+  reason?: string;
+}
+
+/** 一个远端目录的列表：最多 limit 条，超出时 truncated 为 true。 */
+export interface RemoteDirectoryListing {
+  path: string;
+  parent: string | null;
+  home: string | null;
+  isRepository: boolean;
+  entries: RemoteDirectoryEntry[];
+  truncated: boolean;
+  hiddenCount: number;
+  limit: number;
+}
+
+/** 建立浏览会话的结果：首次需要安装组件时与打开仓库共用同一份确认。 */
+export type RemoteBrowseOpenOutcome =
+  | { kind: "browse"; browseId: string }
+  | { kind: "install_required"; version: string; size: number; confirmationId: string };

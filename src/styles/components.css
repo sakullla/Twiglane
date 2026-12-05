@@ -3260,3 +3260,31 @@ button.blame-foot-copy:hover { background: var(--hover); }
 .statusbar .sb-connection .sb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .statusbar .sb-connection.reconnecting { color: var(--accent-text); }
 .statusbar .sb-connection.disconnected { color: var(--warning-text); }
+
+/* 打开远端仓库前的目录浏览（R10）：面包屑 + 目录列表，仓库带标记，无权限行置灰并给原因。 */
+.remote-browser { display: flex; flex-direction: column; gap: var(--space-6); min-width: 0; padding: var(--space-8); border-radius: var(--radius); box-shadow: inset 0 0 0 1px var(--border); }
+.remote-browser-bar { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
+.remote-browser-crumbs { display: flex; flex: 1; align-items: center; flex-wrap: wrap; gap: 2px; min-width: 0; font-size: var(--text-xs); }
+.remote-browser-crumb { padding: 0 var(--space-4); border: 0; border-radius: var(--radius-xs); background: none; color: var(--fg-muted); font: inherit; font-family: var(--mono); cursor: pointer; }
+.remote-browser-crumb:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.remote-browser-crumb[aria-current="location"] { color: var(--fg); font-weight: var(--weight-medium); }
+.remote-browser-sep { color: var(--fg-subtle); }
+.remote-browser-hidden { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); color: var(--fg-muted); font-size: var(--text-xs); }
+.remote-browser-install { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); }
+.remote-browser-error { margin: 0; color: var(--danger-text); }
+.remote-browser-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; max-height: 240px; overflow: auto; border-radius: var(--radius-sm); box-shadow: inset 0 0 0 1px var(--border); }
+.remote-browser-row { display: flex; align-items: center; gap: var(--space-4); min-height: 28px; padding: 0 var(--space-4); font-size: var(--text-xs); min-width: 0; }
+.remote-browser-row + .remote-browser-row { border-top: 1px solid var(--border); }
+.remote-browser-row.selected { background: var(--accent-soft); }
+.remote-browser-row.unreadable { color: var(--fg-subtle); }
+.remote-browser-name { display: flex; flex: 1; align-items: center; gap: var(--space-6); min-width: 0; padding: var(--space-4); border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.remote-browser-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+.remote-browser-tag { flex: none; padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--success-soft); color: var(--success-text); font-weight: var(--weight-medium); }
+.remote-browser-reason { flex: none; color: var(--warning-text); }
+.remote-browser-empty { padding: var(--space-8); color: var(--fg-subtle); font-size: var(--text-xs); }
+.remote-browser-meta { margin: 0; }
+.remote-browser-meta:empty { display: none; }
+.remote-browser-actions { display: flex; align-items: center; gap: var(--space-6); min-width: 0; }
+.remote-browser-chosen { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-family: var(--mono); font-size: var(--text-xs); }
+.remote-path-row { display: flex; gap: var(--space-6); min-width: 0; }
+.remote-path-row .input { flex: 1; min-width: 0; }

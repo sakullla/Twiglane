@@ -34,6 +34,8 @@ type Managed<'a> = State<'a, Arc<RemoteWorktrees>>;
 pub(crate) struct RemoteWorktrees {
     data: PathBuf,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// 打开仓库前的目录浏览会话：只有传输与 hello，没有仓库会话，也不承载任何写入。
+    browses: Mutex<HashMap<String, Arc<Browse>>>,
     openings: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     installs: Mutex<HashMap<String, InstallTarget>>,
     mutations: Mutex<()>,
@@ -52,6 +54,7 @@ impl RemoteWorktrees {
         Self {
             data,
             sessions: Mutex::default(),
+            browses: Mutex::default(),
             openings: Mutex::default(),
             installs: Mutex::default(),
             mutations: Mutex::default(),
@@ -1254,14 +1257,27 @@ async fn connect(
     connect_planned(plan, request, confirm, source, progress, access).await
 }
 
-async fn connect_planned(
-    plan: V2Plan,
+/// 已核对握手的 v2 传输：仓库打开与目录浏览共用同一段建连、安装与能力核对。
+struct Established {
+    agent: AgentTransport,
+    session_dir: Option<tempfile::TempDir>,
+    hello: Value,
+    journal_identity: String,
+}
+
+enum Establish {
+    Ready(Box<Established>),
+    NeedsInstall(Box<InstallTarget>),
+}
+
+/// 建立传输并完成 hello：需要首次安装且未确认时返回 `NeedsInstall`，不传输任何字节。
+async fn establish(
+    plan: &V2Plan,
     request: &OpenRequest,
     confirm: Option<InstallTarget>,
-    source: Option<&review::Source>,
     progress: &Channel<Progress>,
     access: &V2Access<'_>,
-) -> Result<Opened> {
+) -> Result<Establish> {
     let selected = InstallTarget {
         review_id: request.review_id.clone(),
         target_id: plan.target.target_id.clone(),
@@ -1287,7 +1303,7 @@ async fn connect_planned(
     // 不再每次弹出安装确认。传输仍然核对摘要、原子替换，失败时保留原组件。
     let upgrade = needs_install && plan.installed.is_some();
     if needs_install && !request.allow_install && !upgrade {
-        return Ok(Opened::NeedsInstall(Box::new(selected)));
+        return Ok(Establish::NeedsInstall(Box::new(selected)));
     }
     if needs_install {
         match &plan.route {
@@ -1337,6 +1353,23 @@ async fn connect_planned(
     {
         return Err(protocol_mismatch());
     }
+    Ok(Establish::Ready(Box::new(Established { agent, session_dir, hello, journal_identity })))
+}
+
+async fn connect_planned(
+    plan: V2Plan,
+    request: &OpenRequest,
+    confirm: Option<InstallTarget>,
+    source: Option<&review::Source>,
+    progress: &Channel<Progress>,
+    access: &V2Access<'_>,
+) -> Result<Opened> {
+    let Established { agent, session_dir, hello, journal_identity } =
+        match establish(&plan, request, confirm, progress, access).await? {
+            Establish::Ready(established) => *established,
+            Establish::NeedsInstall(selected) => return Ok(Opened::NeedsInstall(selected)),
+        };
+    let capabilities = hello["capabilities"].as_array().ok_or_else(protocol_mismatch)?;
     if request.project_host_id.as_ref().is_some_and(|expected| expected != &project_host_id(&journal_identity)) {
         return Err(AppError::new("target_changed", "SSH 主机的账号身份与项目记录不一致。"));
     }
@@ -1683,14 +1716,7 @@ pub async fn remote_worktree_open(
     }
     let review_id = request.review_id.clone();
     let key = request.request_id.clone();
-    let confirm = if request.allow_install {
-        request
-            .install_confirmation
-            .as_deref()
-            .and_then(|id| state.installs.lock().unwrap().remove(id))
-    } else {
-        None
-    };
+    let confirm = state.take_install(request.allow_install, request.install_confirmation.as_deref());
     let join = {
         let mut openings = state.openings.lock().unwrap();
         if openings.contains_key(&key) || openings.len() >= 4 {
@@ -1736,23 +1762,7 @@ pub async fn remote_worktree_open(
         Opened::ProvisionPending { operation_id, message } => {
             return Ok(json!({"kind":"provision_pending", "operationId":operation_id, "message":message}));
         }
-        Opened::NeedsInstall(offer) => {
-            let mut installs = state.installs.lock().unwrap();
-            // The UI carries only one offer. Keep a small bounded set for resumed requests.
-            if installs.len() >= 16 {
-                installs.clear();
-            }
-            let id = Uuid::new_v4().to_string();
-            let version = offer.version.clone();
-            let size = offer.size;
-            installs.insert(id.clone(), *offer);
-            return Ok(json!({
-                "kind":"install_required",
-                "version":version,
-                "size":size,
-                "confirmationId":id,
-            }));
-        }
+        Opened::NeedsInstall(offer) => return Ok(state.offer_install(*offer)),
     };
     let (pending, push_continuations) = {
         let _guard = state.mutations.lock().unwrap();
@@ -1813,6 +1823,227 @@ pub fn remote_worktree_cancel_open(state: Managed<'_>, request_id: String) {
     if let Some(abort) = state.openings.lock().unwrap().remove(&request_id) {
         abort.abort();
     }
+}
+
+/// 一台主机上的目录浏览会话：持有传输与私有会话目录，关闭选择器即关闭。
+struct Browse {
+    agent: AgentTransport,
+    _session_dir: Option<tempfile::TempDir>,
+}
+
+/// 同时存在的浏览会话上限：选择器一次只用一个，留一点余量给尚未关闭的旧会话。
+const MAX_BROWSE_SESSIONS: usize = 4;
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseOpenRequest {
+    request_id: String,
+    target_id: String,
+    target_revision: String,
+    #[serde(default)]
+    allow_install: bool,
+    install_confirmation: Option<String>,
+}
+
+impl BrowseOpenRequest {
+    /// 浏览复用打开仓库的建连与安装确认；路径留空，确认因此不会被仓库打开冒用，反之亦然。
+    fn as_open(&self) -> OpenRequest {
+        OpenRequest {
+            request_id: self.request_id.clone(),
+            target_id: self.target_id.clone(),
+            target_revision: self.target_revision.clone(),
+            path: String::new(),
+            baseline: None,
+            allow_install: self.allow_install,
+            install_confirmation: self.install_confirmation.clone(),
+            review_id: None,
+            provision: None,
+            replace_pending_provision: None,
+            project_host_id: None,
+        }
+    }
+}
+
+fn browse_closed() -> AppError {
+    AppError::new("remote_browse_closed", "远端目录浏览已结束，请重新打开浏览。")
+}
+
+fn browse_busy() -> AppError {
+    AppError::new("remote_busy", "已有多个远端目录浏览未关闭，请先关闭后再试。")
+}
+
+/// 浏览建连：与打开仓库同一份计划、安装确认与握手核对，但不发 `open`。
+async fn browse_establish(
+    explicit_helper: Option<&Path>,
+    request: &BrowseOpenRequest,
+    confirm: Option<InstallTarget>,
+    access: &V2Access<'_>,
+) -> Result<Establish> {
+    let open = request.as_open();
+    let progress = Channel::new(|_| Ok(()));
+    let plan = plan_v2(explicit_helper, access, &open, None, &progress).await?;
+    establish(&plan, &open, confirm, &progress, access).await
+}
+
+impl RemoteWorktrees {
+    /// 记下一份待确认的安装：界面只带回 `confirmationId`，确认时原样取出核对。
+    fn offer_install(&self, offer: InstallTarget) -> Value {
+        let mut installs = self.installs.lock().unwrap();
+        // The UI carries only one offer. Keep a small bounded set for resumed requests.
+        if installs.len() >= 16 {
+            installs.clear();
+        }
+        let id = Uuid::new_v4().to_string();
+        let (version, size) = (offer.version.clone(), offer.size);
+        installs.insert(id.clone(), offer);
+        json!({"kind":"install_required", "version":version, "size":size, "confirmationId":id})
+    }
+
+    fn take_install(&self, allow: bool, confirmation: Option<&str>) -> Option<InstallTarget> {
+        if !allow {
+            return None;
+        }
+        confirmation.and_then(|id| self.installs.lock().unwrap().remove(id))
+    }
+
+    /// 把建好的传输登记为浏览会话；组件不支持列目录时如实拒绝并关闭传输。
+    async fn adopt_browse(&self, established: Established) -> Result<Value> {
+        let Established { agent, session_dir, hello, .. } = established;
+        let supported = hello["capabilities"].as_array()
+            .is_some_and(|capabilities| capabilities.iter().any(|value| value.as_str() == Some("listDirectory")));
+        if !supported {
+            agent.close().await;
+            return Err(AppError::new(
+                "remote_unsupported",
+                "这台主机上的远端组件不支持浏览目录，请直接输入远端路径。",
+            ));
+        }
+        let browse_id = Uuid::new_v4().to_string();
+        let browse = Arc::new(Browse { agent, _session_dir: session_dir });
+        let rejected = {
+            let mut browses = self.browses.lock().unwrap();
+            if browses.len() >= MAX_BROWSE_SESSIONS {
+                Some(browse)
+            } else {
+                browses.insert(browse_id.clone(), browse);
+                None
+            }
+        };
+        if let Some(browse) = rejected {
+            browse.agent.close().await;
+            return Err(browse_busy());
+        }
+        Ok(json!({"kind":"browse", "browseId":browse_id}))
+    }
+
+    async fn browse_list(&self, browse_id: &str, path: Option<String>, show_hidden: bool) -> Result<Value> {
+        let path = path.filter(|path| !path.is_empty());
+        if path.as_deref().is_some_and(|path| !valid_path(path, true)) {
+            return Err(AppError::new("invalid_path", "请选择有效的远端绝对目录。"));
+        }
+        let browse = self.browses.lock().unwrap().get(browse_id).cloned().ok_or_else(browse_closed)?;
+        let mut fields = json!({"showHidden": show_hidden});
+        if let Some(path) = &path {
+            fields["path"] = json!(path);
+        }
+        let listed = tokio::time::timeout(Duration::from_secs(60), browse.agent.rpc("listDirectory", fields))
+            .await
+            .map_err(|_| AppError::new("remote_timeout", "等待远端目录列表超时。"))??;
+        check_listing(&listed, path.as_deref())?;
+        Ok(listed)
+    }
+
+    async fn browse_close(&self, browse_id: &str) {
+        let browse = self.browses.lock().unwrap().remove(browse_id);
+        if let Some(browse) = browse {
+            browse.agent.close().await;
+        }
+    }
+}
+
+/// 为目录浏览建立 SSH 传输并握手，不打开任何仓库。需要首次安装组件时返回
+/// `install_required`，确认后带 `confirmationId` 再调用一次（与打开仓库同一套确认）。
+/// 进行中的建连可以用 `remote_worktree_cancel_open(requestId)` 取消。
+#[tauri::command]
+pub async fn remote_ssh_browse_open(
+    state: Managed<'_>,
+    backend: State<'_, Arc<crate::git::ops::Backend>>,
+    ssh: State<'_, Arc<RemoteSsh>>,
+    request: BrowseOpenRequest,
+) -> Result<Value> {
+    if !uuid(&request.request_id) {
+        return Err(AppError::new("invalid_request", "浏览请求标识无效。"));
+    }
+    let confirm = state.take_install(request.allow_install, request.install_confirmation.as_deref());
+    let key = request.request_id.clone();
+    let join = {
+        let mut openings = state.openings.lock().unwrap();
+        if openings.contains_key(&key) || openings.len() >= 4 {
+            return Err(AppError::new("remote_busy", "其他远端连接仍在进行。"));
+        }
+        if state.browses.lock().unwrap().len() >= MAX_BROWSE_SESSIONS {
+            return Err(browse_busy());
+        }
+        let backend = Arc::clone(backend.inner());
+        let ssh = Arc::clone(ssh.inner());
+        let join = tokio::spawn(async move {
+            let access = V2Access::new(&backend.store, &ssh);
+            browse_establish(None, &request, confirm, &access).await
+        });
+        openings.insert(key.clone(), join.abort_handle());
+        join
+    };
+    let response = join.await;
+    let cancelled = state.openings.lock().unwrap().remove(&key).is_none();
+    if cancelled {
+        if let Ok(Ok(Establish::Ready(established))) = response {
+            established.agent.close().await;
+        }
+        return Err(AppError::new("remote_cancelled", "远端目录浏览已取消。"));
+    }
+    match response.map_err(|_| AppError::new("remote_cancelled", "远端目录浏览已取消。"))?? {
+        Establish::Ready(established) => state.adopt_browse(*established).await,
+        Establish::NeedsInstall(offer) => Ok(state.offer_install(*offer)),
+    }
+}
+
+/// 列出浏览会话里的一个远端目录；`path` 缺省时列远端用户的主目录。只读。
+#[tauri::command]
+pub async fn remote_ssh_browse_list(
+    state: Managed<'_>,
+    browse_id: String,
+    path: Option<String>,
+    show_hidden: Option<bool>,
+) -> Result<Value> {
+    state.browse_list(&browse_id, path, show_hidden.unwrap_or(false)).await
+}
+
+/// 核对 agent 返回的目录列表形状：路径必须是绝对路径，条目名不能带分隔符。
+fn check_listing(listed: &Value, requested: Option<&str>) -> Result<()> {
+    let path = listed["path"].as_str().filter(|path| valid_path(path, true)).ok_or_else(protocol_mismatch)?;
+    if requested.is_some_and(|requested| requested.trim_end_matches('/') != path.trim_end_matches('/')) {
+        return Err(protocol_mismatch());
+    }
+    if !listed["parent"].is_null() && !listed["parent"].as_str().is_some_and(|parent| valid_path(parent, true)) {
+        return Err(protocol_mismatch());
+    }
+    let entries = listed["entries"].as_array().ok_or_else(protocol_mismatch)?;
+    let valid = entries.iter().all(|entry| {
+        entry["name"].as_str().is_some_and(|name| {
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
+        }) && entry["isDir"].is_boolean() && entry["isRepository"].is_boolean() && entry["readable"].is_boolean()
+    });
+    if !valid || !listed["truncated"].is_boolean() {
+        return Err(protocol_mismatch());
+    }
+    Ok(())
+}
+
+/// 关闭浏览会话并结束其传输；已关闭的会话再关一次也是成功。
+#[tauri::command]
+pub async fn remote_ssh_browse_close(state: Managed<'_>, browse_id: String) -> Result<()> {
+    state.browse_close(&browse_id).await;
+    Ok(())
 }
 
 fn reconnect_request(session: &Session) -> OpenRequest {
@@ -4655,5 +4886,164 @@ esac
         let error = reconnect_session(&original, Some(&helper), None, &progress, &access).await.err().unwrap();
         assert_eq!(error.code, "agent_install_required");
         assert!(!root.join("wrote").exists());
+    }
+
+    /* ---------------- 打开前浏览远端目录 ---------------- */
+
+    const BROWSE_AGENT: &str = r#"
+const fs = require("node:fs");
+const dir = process.argv[2];
+const input = require("node:readline").createInterface({input:process.stdin});
+const read = name => fs.readFileSync(dir + "/" + name, "utf8").trim();
+const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
+input.on("line", line => {
+    const req = JSON.parse(line);
+    fs.appendFileSync(dir + "/ops", JSON.stringify(req) + "\n");
+    const ok = result => send({v:2, id:req.id, ok:true, result});
+    if (req.op === "hello") {
+        return ok({protocol:2, version:"1.0.0", os:"linux", arch:"x86_64",
+            journalIdentity:"4".repeat(64), capabilities:JSON.parse(read("caps.json")), features:[]});
+    }
+    if (req.op === "listDirectory") {
+        if (req.path === "/root") {
+            return send({v:2, id:req.id, ok:false, error:{code:"permission_denied", message:"没有权限读取远端目录 /root。"}});
+        }
+        const path = req.path || "/home/dev";
+        const reply = path === "/bad" ? "/elsewhere" : path;
+        return ok({path:reply, parent:"/home", home:"/home/dev", isRepository:false, truncated:false, hiddenCount:0, limit:2000,
+            entries:[{name:"app", isDir:true, isRepository:true, readable:true},
+                     {name:"locked", isDir:true, isRepository:false, readable:false, reason:"没有读取权限"}]});
+    }
+    send({v:2, id:req.id, ok:false, error:{code:"unsupported_operation", message:"no"}});
+});
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_opens_a_session_without_a_repository_and_reuses_install_confirmation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let helper = root.join("cliora");
+        std::fs::write(&helper, r#"#!/bin/sh
+cd -- "$(dirname "$0")" || exit 1
+case "$2" in
+  version|list|probe-v2) cat "$2.json" ;;
+  connect-v2) exec node agent.js "$(pwd)" ;;
+  *) touch wrote; exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(root.join("agent.js"), BROWSE_AGENT).unwrap();
+        let write = |name: &str, value: String| std::fs::write(root.join(name), value).unwrap();
+        let capabilities: Vec<&str> = ["open", "status", "diff", "reviewIdentity", "receipt", "commit",
+            "changeRequestGitState", "changeRequestRemotes", "changeRequestTracking", "fileCopy", "listDirectory"]
+            .into_iter().chain(BRIDGE_READ_OPS.iter().copied()).chain(BRIDGE_WRITE_OPS.iter().copied())
+            .chain(TERMINAL_OPS.iter().copied()).collect();
+        write("caps.json", json!(capabilities).to_string());
+        let target = json!({
+            "targetId": "host-a", "targetRevision": "catalog-a", "name": "A",
+            "host": "test.invalid", "port": 22, "user": "test", "authMethod": "key",
+        });
+        write("version.json", json!({"protocol":1,"capabilities":["agentV2"]}).to_string());
+        write("list.json", json!({"protocol":1,"targets":[target]}).to_string());
+        let artifacts = root.join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        std::fs::write(artifacts.join("agent"), b"artifact").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"artifact"));
+        std::fs::write(artifacts.join("manifest.json"), json!({
+            "format":1,"artifacts":[{"system":"Linux","architecture":"x86_64","file":"agent",
+                "version":"1.0.0","sha256":digest,"signature":"c2ln","digestSignature":"YXR0"}],
+        }).to_string()).unwrap();
+        let mut probe = json!({
+            "system":"Linux","architecture":"x86_64","peerRevision":"b".repeat(64),
+            "peerIdentity":"c".repeat(64),
+        });
+        write("probe-v2.json", probe.to_string());
+        let store = AppStore::open(root.join("state.json"));
+        let ssh = RemoteSsh::with_exec(artifacts, root.join("unused"), Vec::new());
+        let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
+        let state = RemoteWorktrees::new(root.join("data"));
+        let mut request = BrowseOpenRequest {
+            request_id: Uuid::new_v4().to_string(),
+            target_id: "host-a".into(),
+            target_revision: "catalog-a".into(),
+            allow_install: false,
+            install_confirmation: None,
+        };
+
+        // 主机上没有组件：停在安装确认，不传输、不连接。
+        let Establish::NeedsInstall(offer) = browse_establish(Some(&helper), &request, None, &access).await.unwrap() else {
+            panic!("missing component requires confirmation before browsing");
+        };
+        assert!(!root.join("wrote").exists() && !root.join("ops").exists());
+        let offered = state.offer_install(*offer);
+        assert_eq!(offered["kind"], "install_required");
+        assert_eq!(offered["version"], "1.0.0");
+        let confirmation = offered["confirmationId"].as_str().unwrap().to_owned();
+        // 浏览的确认只对浏览有效：拿去打开仓库会被当成目标已变化。
+        let offer = state.take_install(true, Some(&confirmation)).unwrap();
+        let open = OpenRequest { path: "/repo".into(), allow_install: true, ..request.as_open() };
+        let error = connect(Some(&helper), &open, Some(offer.clone()), None, &Channel::new(|_| Ok(())), &access).await.err().unwrap();
+        assert_eq!(error.code, "target_changed");
+        assert!(state.take_install(true, Some(&confirmation)).is_none(), "一次确认只能取出一次");
+        // 确认后的浏览请求走同一安装路径（本用例的连接器在 install-v2 上记下写入并失败）。
+        request.allow_install = true;
+        request.install_confirmation = Some(confirmation);
+        assert!(browse_establish(Some(&helper), &request, Some(offer), &access).await.is_err());
+        assert!(root.join("wrote").exists(), "confirmed browse installs the bundled component");
+        std::fs::remove_file(root.join("wrote")).unwrap();
+
+        // 组件已就绪：只握手，不发送 open。
+        probe["agentSha256"] = json!(digest);
+        write("probe-v2.json", probe.to_string());
+        request.allow_install = false;
+        request.install_confirmation = None;
+        let Establish::Ready(established) = browse_establish(Some(&helper), &request, None, &access).await.unwrap() else {
+            panic!("installed component connects directly");
+        };
+        let opened = state.adopt_browse(*established).await.unwrap();
+        assert_eq!(opened["kind"], "browse");
+        let browse_id = opened["browseId"].as_str().unwrap().to_owned();
+        assert!(state.sessions.lock().unwrap().is_empty(), "浏览不建立仓库会话");
+
+        let home = state.browse_list(&browse_id, None, false).await.unwrap();
+        assert_eq!(home["path"], "/home/dev");
+        assert_eq!(home["entries"][0]["isRepository"], true);
+        assert_eq!(home["entries"][1]["readable"], false);
+        let listed = state.browse_list(&browse_id, Some("/srv".into()), true).await.unwrap();
+        assert_eq!(listed["path"], "/srv");
+        let denied = state.browse_list(&browse_id, Some("/root".into()), false).await.err().unwrap();
+        assert_eq!(denied.code, "permission_denied");
+        assert!(denied.message.contains("没有权限"));
+        // 路径在本机先校验；回答的路径不是所问目录时按协议不符拒绝。
+        assert_eq!(state.browse_list(&browse_id, Some("srv".into()), false).await.err().unwrap().code, "invalid_path");
+        assert_eq!(state.browse_list(&browse_id, Some("/srv/../etc".into()), false).await.err().unwrap().code, "invalid_path");
+        assert_eq!(state.browse_list(&browse_id, Some("/bad".into()), false).await.err().unwrap().code, "remote_protocol_mismatch");
+
+        let ops: Vec<Value> = std::fs::read_to_string(root.join("ops")).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let names: Vec<&str> = ops.iter().map(|op| op["op"].as_str().unwrap()).collect();
+        assert_eq!(names, ["hello", "listDirectory", "listDirectory", "listDirectory", "listDirectory"]);
+        assert!(ops[1].get("path").is_none(), "缺省路径交给远端解析主目录");
+        assert_eq!(ops[1]["showHidden"], false);
+        assert_eq!(ops[2]["path"], "/srv");
+        assert_eq!(ops[2]["showHidden"], true);
+
+        // 关闭即结束传输；之后的列举明确失败，重复关闭无害。
+        let transport = Arc::clone(state.browses.lock().unwrap().get(&browse_id).unwrap());
+        state.browse_close(&browse_id).await;
+        assert!(!transport.agent.is_connected());
+        assert_eq!(state.browse_list(&browse_id, None, false).await.err().unwrap().code, "remote_browse_closed");
+        state.browse_close(&browse_id).await;
+
+        // 组件没有声明 listDirectory：如实拒绝并关闭传输。
+        let without: Vec<&str> = capabilities.iter().copied().filter(|op| *op != "listDirectory").collect();
+        write("caps.json", json!(without).to_string());
+        let Establish::Ready(established) = browse_establish(Some(&helper), &request, None, &access).await.unwrap() else {
+            panic!("installed component connects directly");
+        };
+        assert_eq!(state.adopt_browse(*established).await.err().unwrap().code, "remote_unsupported");
+        assert!(state.browses.lock().unwrap().is_empty());
     }
 }

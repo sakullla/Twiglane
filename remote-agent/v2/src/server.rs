@@ -555,7 +555,7 @@ impl Context {
         tokio::spawn(async move {
             let id = request.id.clone();
             let limit = file_response_limit(&request);
-            let result = if matches!(request.op.as_str(), "directory" | "fileContent" | "filePreview" | "fileCopy" | "projectCandidates"
+            let result = if matches!(request.op.as_str(), "listDirectory" | "directory" | "fileContent" | "filePreview" | "fileCopy" | "projectCandidates"
                 | "document" | "documentResource" | "documentRemoteImage" | "pathSearch" | "contentSearch" | "editSnapshot")
             {
                 tokio::select! {
@@ -614,6 +614,8 @@ impl Context {
                 check_cancel(cancel)?;
                 crate::provision::run(&self.backend, &path, &operation_id, operation).await
             }
+            // 打开仓库之前的目录浏览：不需要仓库会话，只读。
+            "listDirectory" => list_directory_request(&request.fields, cancel).await,
             "status" => self.status(&request.fields, cancel).await,
             "diff" => self.diff(&request.fields, cancel).await,
             "taskReview" => self.task_review(&request.fields, cancel).await,
@@ -3993,4 +3995,161 @@ fn optional_u64_field(fields: &Map<String, Value>, key: &str) -> Result<Option<u
 
 fn bool_field(fields: &Map<String, Value>, key: &str) -> bool {
     field(fields, key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// 打开仓库前的目录浏览一次最多返回的条目数；超出只标 `truncated`，不分页。
+const MAX_DIRECTORY_ENTRIES: usize = 2000;
+/// 排序前最多收集的名字：巨型目录不会把全部条目读进内存。
+const MAX_DIRECTORY_SCAN: usize = 100_000;
+
+/// `listDirectory {path?, showHidden?}`：免仓库会话的只读目录列举。
+///
+/// 只调用 `metadata`/`read_dir`，不创建、不修改任何文件；路径缺省或为空时列用户主目录。
+/// 条目只给选择器需要的事实：名字、是否目录、是否 Git 仓库（含 `.git` 文件或目录）、
+/// 能否读取（不能时附原因）。
+async fn list_directory_request(
+    fields: &Map<String, Value>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Value, AppError> {
+    let raw = optional_text_field(fields, "path")?.filter(|path| !path.is_empty());
+    let show_hidden = bool_field(fields, "showHidden");
+    let path = match raw {
+        Some(raw) => browse_path(&raw)?,
+        None => home_directory().ok_or_else(|| {
+            AppError::new("home_unavailable", "无法确定远端用户的主目录，请直接输入绝对路径。")
+        })?,
+    };
+    check_cancel(cancel)?;
+    let cancel = Arc::clone(cancel);
+    tokio::task::spawn_blocking(move || list_directory(&path, show_hidden, &cancel))
+        .await
+        .map_err(|_| AppError::new("browse_failed", "读取远端目录时出错。"))?
+}
+
+fn home_directory() -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// 只接受绝对路径，且不含 `.`/`..` 段：上一级由返回的 `parent` 给出，不靠拼接 `..`。
+fn browse_path(raw: &str) -> Result<PathBuf, AppError> {
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || raw.chars().any(char::is_control)
+        || raw.split(['/', '\\']).any(|part| part == "." || part == "..")
+    {
+        return Err(AppError::new("invalid_path", "请提供远端绝对目录路径。"));
+    }
+    // 去掉多余与结尾的分隔符，返回的 `path` 与 `parent` 都是规整形式。
+    Ok(path.components().collect())
+}
+
+/// 线上的路径统一用 `/` 分隔（Windows 为 `C:/...`），与桌面端的绝对路径校验一致。
+fn wire_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if cfg!(windows) {
+        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+        Some(text.replace('\\', "/"))
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+fn directory_error(path: &str, error: &std::io::Error) -> AppError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => AppError::new(
+            "permission_denied",
+            format!("没有权限读取远端目录 {path}。"),
+        ),
+        std::io::ErrorKind::NotFound => {
+            AppError::new("path_not_found", format!("远端目录 {path} 不存在。"))
+        }
+        std::io::ErrorKind::NotADirectory => {
+            AppError::new("not_a_directory", format!("{path} 不是目录。"))
+        }
+        _ => AppError::new("browse_failed", format!("无法读取远端目录 {path}。")),
+    }
+}
+
+fn unreadable_reason(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "没有读取权限",
+        std::io::ErrorKind::NotFound => "目录已不存在",
+        _ => "无法读取",
+    }
+}
+
+fn list_directory(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Value, AppError> {
+    let shown = wire_path(path)
+        .ok_or_else(|| AppError::new("invalid_path", "远端目录路径不是有效的 UTF-8。"))?;
+    let metadata = std::fs::metadata(path).map_err(|error| directory_error(&shown, &error))?;
+    if !metadata.is_dir() {
+        return Err(AppError::new("not_a_directory", format!("{shown} 不是目录。")));
+    }
+    let reader = std::fs::read_dir(path).map_err(|error| directory_error(&shown, &error))?;
+    let mut names = Vec::new();
+    let mut hidden = 0usize;
+    let mut truncated = false;
+    for item in reader {
+        check_cancel(cancel)?;
+        let Ok(item) = item else { continue };
+        // 非 UTF-8 名字无法作为路径交回桌面端，直接略过。
+        let Ok(name) = item.file_name().into_string() else { continue };
+        if name.starts_with('.') && !show_hidden {
+            hidden += 1;
+            continue;
+        }
+        if names.len() >= MAX_DIRECTORY_SCAN {
+            truncated = true;
+            break;
+        }
+        let is_dir = std::fs::metadata(item.path()).is_ok_and(|meta| meta.is_dir());
+        names.push((is_dir, name));
+    }
+    // 目录在前，再按名字（不分大小写）排序；截断只发生在排序之后，结果稳定。
+    names.sort_by(|(left_dir, left), (right_dir, right)| {
+        right_dir
+            .cmp(left_dir)
+            .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
+            .then_with(|| left.cmp(right))
+    });
+    if names.len() > MAX_DIRECTORY_ENTRIES {
+        names.truncate(MAX_DIRECTORY_ENTRIES);
+        truncated = true;
+    }
+    let mut entries = Vec::with_capacity(names.len());
+    for (is_dir, name) in names {
+        check_cancel(cancel)?;
+        let full = path.join(&name);
+        let mut entry = json!({
+            "name": name,
+            "isDir": is_dir,
+            "isRepository": false,
+            "readable": true,
+        });
+        if is_dir {
+            match std::fs::read_dir(&full) {
+                Ok(_) => {
+                    entry["isRepository"] = json!(std::fs::symlink_metadata(full.join(".git")).is_ok());
+                }
+                Err(error) => {
+                    entry["readable"] = json!(false);
+                    entry["reason"] = json!(unreadable_reason(&error));
+                }
+            }
+        }
+        entries.push(entry);
+    }
+    Ok(json!({
+        "path": shown,
+        "parent": path.parent().and_then(wire_path),
+        "home": home_directory().as_deref().and_then(wire_path),
+        "isRepository": std::fs::symlink_metadata(path.join(".git")).is_ok(),
+        "entries": entries,
+        "truncated": truncated,
+        "hiddenCount": hidden,
+        "limit": MAX_DIRECTORY_ENTRIES,
+    }))
 }

@@ -134,6 +134,7 @@
   } from "./lib/ui";
   import BranchDialog from "./lib/components/BranchDialog.svelte";
   import RemoteOpenStatus from "./lib/components/RemoteOpenStatus.svelte";
+  import RemoteDirectoryBrowser, { remoteChildPath } from "./lib/components/RemoteDirectoryBrowser.svelte";
   import RemoteOpenProgress, { remoteOpenNextStep, remoteOpenPhases } from "./lib/components/RemoteOpenProgress.svelte";
   import type { RemoteOpenFeedback, RemoteReconnectResult } from "./lib/api";
   import type { MergeMode } from "./lib/components/MergeSetup.svelte";
@@ -628,6 +629,8 @@
   let remotePath = $state("");
   let remotePickerAction = $state<"open" | "create" | "clone">("open");
   let remotePickerProjectHostId = $state<string | null>(null);
+  /** 选择器里的远端目录浏览面板：关闭选择器或换主机即卸载，面板随之关闭浏览会话。 */
+  let remoteBrowsing = $state(false);
   let remoteCloneUrl = $state("");
   let remoteCloneName = $state("");
   let remoteCloneAuth = $state(false);
@@ -4433,6 +4436,8 @@
     !remoteReviewSource && !remoteTarget ? "请选择一台 SSH 主机。" :
     !remoteReviewSource && remoteTarget?.unavailableReason ? remoteTarget.unavailableReason :
     remoteOpenPath === null ? "请输入远端绝对路径。" :
+    remotePickerAction === "create" && remotePath.trim().length > 1 && remotePath.trim().endsWith("/")
+      ? "请在父目录后输入新仓库的目录名。" :
     remotePickerAction === "clone" && !remoteCloneUrl.trim() ? "请输入克隆地址。" :
     remotePickerAction === "clone" && remoteCloneAuth && (!remoteCloneUser.trim() || !remoteClonePassword)
       ? "请填写 HTTP 用户名和密码或令牌。" : "",
@@ -4465,6 +4470,7 @@
     remoteOpenAttempt = null;
     remoteCloneCanDetach = false;
     remotePickerOpen = false;
+    remoteBrowsing = false;
     remotePickerBusy = false;
     remotePickerError = null;
     remoteFailure = null;
@@ -4510,6 +4516,7 @@
     remoteProvisionPending = null;
     remoteTargetId = prefill?.hostId ?? "";
     remotePath = prefill?.path ?? "";
+    remoteBrowsing = false;
     remotePickerAction = "open";
     remotePickerProjectHostId = prefill?.projectHostId ?? null;
     clearRemoteCloneFields();
@@ -4647,6 +4654,7 @@
       remoteInstall = null;
       remoteProvisionPending = null;
       remotePickerOpen = false;
+      remoteBrowsing = false;
       remotePickerError = null;
       clearRemoteCloneFields();
       remoteReviewSource = spec.source;
@@ -4757,10 +4765,20 @@
     );
   }
 
+  /** 浏览面板选中路径：打开模式可直接打开；新建时填入父目录并等待输入目录名。 */
+  function pickRemoteBrowsePath(path: string, open: boolean) {
+    if (remotePickerBusy) return;
+    remoteInstall = null;
+    remotePath = remotePickerAction === "create" ? remoteChildPath(path, "") : path;
+    remoteBrowsing = false;
+    if (open && remotePickerAction === "open") void openRemoteFromPicker();
+  }
+
   /** 关闭选择层：正在连接时不关闭；审查来源尚未打开则如实回送取消。 */
   async function closeRemotePicker() {
     if (remotePickerBusy) return;
     remotePickerOpen = false;
+    remoteBrowsing = false;
     remotePickerError = null;
     remoteFailure = null;
     remoteInstall = null;
@@ -4837,6 +4855,7 @@
     remoteProgress = null;
     remoteInstall = null;
     remoteTargetId = source.targetId;
+    remoteBrowsing = false;
     remoteReviewHostName = "";
     remotePath = source.worktreePath;
     await attemptRemoteOpen({
@@ -7234,7 +7253,10 @@
             aria-label="SSH 主机"
             title={remotePickerBusy ? "正在连接远端，完成后才能换主机" : "选择要连接的 SSH 主机"}
             bind:value={remoteTargetId}
-            onchange={() => (remoteInstall = null)}
+            onchange={() => {
+              remoteInstall = null;
+              remoteBrowsing = false;
+            }}
             disabled={remotePickerBusy}
           >
             {#each remotePickerTargets as target (target.targetId)}
@@ -7270,21 +7292,46 @@
       {/if}
       <div>
         <span class="hint">{remotePickerAction === "clone" ? "远端父目录" : "远端路径"}</span>
-        <input
-          class="input"
-          aria-label="远端路径"
-          bind:value={remotePath}
-          oninput={() => (remoteInstall = null)}
-          placeholder="/srv/repo 或 C:/repo"
-          title={remotePickerBusy
-            ? "正在连接远端，完成后才能修改路径"
-            : remoteReviewSource
-              ? "审查来源绑定原远端工作树，不能在这里改动"
-              : "远端工作树的绝对路径"}
-          readonly={remoteReviewSource !== null}
-          disabled={remotePickerBusy}
-        />
+        <div class="remote-path-row">
+          <input
+            class="input"
+            aria-label="远端路径"
+            bind:value={remotePath}
+            oninput={() => (remoteInstall = null)}
+            placeholder="/srv/repo 或 C:/repo"
+            title={remotePickerBusy
+              ? "正在连接远端，完成后才能修改路径"
+              : remoteReviewSource
+                ? "审查来源绑定原远端工作树，不能在这里改动"
+                : "远端工作树的绝对路径"}
+            readonly={remoteReviewSource !== null}
+            disabled={remotePickerBusy}
+          />
+          {#if !remoteReviewSource}
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-remote-browse-toggle
+              aria-expanded={remoteBrowsing}
+              title={remotePickerBusy ? "正在连接远端" : !remoteTarget ? "请先选择一台 SSH 主机" : remoteTarget.unavailableReason ?? "浏览这台主机上的目录"}
+              disabled={remotePickerBusy || !remoteTarget || Boolean(remoteTarget.unavailableReason)}
+              onclick={() => (remoteBrowsing = !remoteBrowsing)}
+            >{remoteBrowsing ? "收起浏览" : "浏览…"}</button>
+          {/if}
+        </div>
       </div>
+      {#if remoteBrowsing && remoteTarget && !remoteReviewSource}
+        {#key remoteTarget.targetId + remoteTarget.targetRevision}
+          <RemoteDirectoryBrowser
+            hostId={remoteTarget.targetId}
+            hostRevision={remoteTarget.targetRevision}
+            mode={remotePickerAction === "open" ? "open" : "parent"}
+            initialPath={remotePath}
+            onSelect={pickRemoteBrowsePath}
+            onClose={() => (remoteBrowsing = false)}
+          />
+        {/key}
+      {/if}
       {#if remotePickerAction === "clone" && !remoteReviewSource}
         <label>
           <span class="hint">克隆地址</span>

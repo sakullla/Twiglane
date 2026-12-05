@@ -5962,3 +5962,152 @@ fn worktrees_are_created_and_removed_with_their_branches_through_the_agent() {
     assert!(git(&fixture.repo, &fixture.config, &["branch", "--list", "topic"]).trim().is_empty());
     assert!(git(&base.join("remote.git"), &fixture.config, &["branch", "--list", "topic"]).trim().is_empty());
 }
+
+/// agent 线上的路径统一用 `/` 分隔。
+fn wire(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
+/// 目录树的只读指纹：名字、类型、长度与修改时间。浏览前后必须完全一致。
+fn tree_fingerprint(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(reader) = std::fs::read_dir(&dir) else { continue };
+        for item in reader.flatten() {
+            let path = item.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            out.push(format!("{}|{}|{}|{:?}", path.display(), meta.is_dir(), meta.len(), meta.modified().ok()));
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn list_directory_browses_without_a_repository_session_and_never_writes() {
+    let fixture = Fixture::new("browse");
+    let base = base_of(&fixture);
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join("projects/app")).unwrap();
+    git(&home.join("projects/app"), &fixture.config, &["init", "-b", "main"]);
+    std::fs::create_dir_all(home.join("projects/linked")).unwrap();
+    std::fs::write(home.join("projects/linked/.git"), "gitdir: /elsewhere\n").unwrap();
+    std::fs::create_dir_all(home.join("projects/plain")).unwrap();
+    std::fs::create_dir_all(home.join("projects/.secret")).unwrap();
+    std::fs::write(home.join("projects/notes.txt"), "x").unwrap();
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    let home_str = home.to_string_lossy().into_owned();
+    let mut agent = Agent::start_with(&fixture.state, &fixture.config, &[("HOME", &home_str), ("USERPROFILE", &home_str)]);
+
+    let hello = agent.ok("hello", "hello", json!({}));
+    assert!(hello["capabilities"].as_array().unwrap().contains(&json!("listDirectory")));
+    let before = tree_fingerprint(&home);
+
+    // 空路径（或缺省）返回主目录；没有打开任何仓库也能用。
+    let listed = agent.ok("ls-home", "listDirectory", json!({}));
+    assert_eq!(listed["path"], json!(wire(&home)));
+    assert_eq!(listed["home"], json!(wire(&home)));
+    assert_eq!(listed["parent"], json!(wire(&base)));
+    let names: Vec<&str> = listed["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Documents", "projects"]);
+    assert_eq!(agent.ok("ls-empty", "listDirectory", json!({ "path": "" }))["path"], json!(wire(&home)));
+
+    let projects = home.join("projects");
+    let listed = agent.ok("ls-projects", "listDirectory", json!({ "path": format!("{}/", projects.display()) }));
+    assert_eq!(listed["path"], json!(wire(&projects)), "结尾分隔符被规整掉");
+    assert_eq!(listed["isRepository"], json!(false));
+    assert_eq!(listed["truncated"], json!(false));
+    assert_eq!(listed["hiddenCount"], json!(1));
+    let entries = listed["entries"].as_array().unwrap();
+    let entry = |name: &str| entries.iter().find(|e| e["name"] == json!(name)).cloned().unwrap_or_else(|| panic!("缺少 {name}: {listed}"));
+    // 目录在前，文件在后；仓库标记覆盖 .git 目录与 .git 文件两种形态。
+    assert_eq!(entries.last().unwrap()["name"], json!("notes.txt"));
+    assert_eq!(entry("app"), json!({ "name": "app", "isDir": true, "isRepository": true, "readable": true }));
+    assert_eq!(entry("linked")["isRepository"], json!(true));
+    assert_eq!(entry("plain")["isRepository"], json!(false));
+    assert_eq!(entry("notes.txt")["isDir"], json!(false));
+    assert!(entries.iter().all(|e| e["name"] != json!(".secret")), "默认隐藏点开头条目");
+    let shown = agent.ok("ls-hidden", "listDirectory", json!({ "path": projects.to_string_lossy(), "showHidden": true }));
+    assert!(shown["entries"].as_array().unwrap().iter().any(|e| e["name"] == json!(".secret")));
+    assert_eq!(shown["hiddenCount"], json!(0));
+    let app = agent.ok("ls-app", "listDirectory", json!({ "path": projects.join("app").to_string_lossy() }));
+    assert_eq!(app["isRepository"], json!(true));
+
+    // 只收绝对路径，`.`/`..` 段与相对路径都拒绝；不存在与非目录给出明确原因。
+    assert_eq!(agent.error_code("ls-rel", "listDirectory", json!({ "path": "projects" })), "invalid_path");
+    assert_eq!(
+        agent.error_code("ls-dotdot", "listDirectory", json!({ "path": format!("{}/../etc", projects.display()) })),
+        "invalid_path"
+    );
+    assert_eq!(
+        agent.error_code("ls-missing", "listDirectory", json!({ "path": home.join("missing").to_string_lossy() })),
+        "path_not_found"
+    );
+    assert_eq!(
+        agent.error_code("ls-file", "listDirectory", json!({ "path": projects.join("notes.txt").to_string_lossy() })),
+        "not_a_directory"
+    );
+    assert_eq!(
+        agent.error_code("ls-exec", "listDirectory", json!({ "path": home_str, "command": "ls" })),
+        "invalid_request"
+    );
+
+    assert_eq!(tree_fingerprint(&home), before, "浏览不得写远端");
+    // 浏览不建立仓库会话：仓库 op 仍要求先 open。
+    assert_ne!(
+        agent.call("status-none", "status", json!({ "repo": projects.join("app").to_string_lossy() }))["ok"],
+        json!(true)
+    );
+}
+
+#[test]
+fn list_directory_caps_entries_and_marks_truncation() {
+    let fixture = Fixture::new("browse-cap");
+    let base = base_of(&fixture);
+    let big = base.join("big");
+    std::fs::create_dir_all(&big).unwrap();
+    for index in 0..2005 {
+        std::fs::write(big.join(format!("f{index:05}")), "").unwrap();
+    }
+    std::fs::create_dir_all(big.join("zz-dir")).unwrap();
+    let mut agent = fixture.agent();
+    let listed = agent.ok("ls-big", "listDirectory", json!({ "path": big.to_string_lossy() }));
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2000);
+    assert_eq!(listed["truncated"], json!(true));
+    assert_eq!(listed["limit"], json!(2000));
+    assert_eq!(entries[0]["name"], json!("zz-dir"), "排序先于截断，目录总在前面");
+}
+
+#[cfg(unix)]
+#[test]
+fn list_directory_reports_unreadable_directories_with_a_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("browse-perm");
+    let base = base_of(&fixture);
+    let root = base.join("perm");
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // root 用户无视权限位：这时无法构造无权限目录，只核对能正常列出。
+    let effective = std::fs::read_dir(&locked).is_err();
+    let mut agent = fixture.agent();
+    let listed = agent.ok("ls-root", "listDirectory", json!({ "path": root.to_string_lossy() }));
+    let entry = listed["entries"][0].clone();
+    assert_eq!(entry["name"], json!("locked"));
+    if effective {
+        assert_eq!(entry["readable"], json!(false));
+        assert_eq!(entry["isRepository"], json!(false));
+        assert!(entry["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        let response = agent.call("ls-locked", "listDirectory", json!({ "path": locked.to_string_lossy() }));
+        assert_eq!(response["ok"], json!(false));
+        assert_eq!(response["error"]["code"], json!("permission_denied"));
+        assert!(response["error"]["message"].as_str().unwrap().contains("没有权限"));
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

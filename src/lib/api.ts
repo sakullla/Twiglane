@@ -54,6 +54,8 @@ import type {
   DiffLineSelection,
   PreviewSource,
   DocumentSource,
+  RemoteBrowseOpenOutcome,
+  RemoteDirectoryListing,
   RepositoryDocument,
   FilePreview,
   CloneResult,
@@ -1447,6 +1449,67 @@ export async function cancelRemoteReconnect(key: string): Promise<void> {
 }
 
 /** 远端主机列表（只读）：主机簿里的显示名与默认目录，不含秘密。 */
+/*
+ * 打开远端仓库前的目录浏览（R10）：建立只有传输、没有仓库的会话，只读列目录。
+ * 首次需要安装组件时返回 install_required，确认沿用打开仓库的同一套 confirmationId。
+ * 关闭选择器（或浏览面板）时调用 closeRemoteBrowse 结束会话。
+ */
+export async function openRemoteBrowse(
+  target: { hostId: string; hostRevision: string },
+  options: { allowInstall?: boolean; installConfirmation?: string | null; signal?: AbortSignal } = {},
+): Promise<RemoteBrowseOpenOutcome> {
+  const cancelled = () => remoteError("cancelled", "已取消远端目录浏览。");
+  if (options.signal?.aborted) throw cancelled();
+  const requestId = newOperationId();
+  const abort = () => { void invoke<void>("remote_worktree_cancel_open", { requestId }).catch(() => undefined); };
+  options.signal?.addEventListener("abort", abort, { once: true });
+  let outcome: RemoteBrowseOpenOutcome;
+  try {
+    outcome = await invoke<RemoteBrowseOpenOutcome>("remote_ssh_browse_open", {
+      request: {
+        requestId,
+        targetId: target.hostId,
+        targetRevision: target.hostRevision,
+        // 安装始终显式：只有用户确认后的那一次才是 true。
+        allowInstall: options.allowInstall === true,
+        ...(options.installConfirmation ? { installConfirmation: options.installConfirmation } : {}),
+      },
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw cancelled();
+    throw normalizeError(error);
+  } finally {
+    options.signal?.removeEventListener("abort", abort);
+  }
+  if (options.signal?.aborted) {
+    if (outcome.kind === "browse") await closeRemoteBrowse(outcome.browseId);
+    throw cancelled();
+  }
+  return outcome;
+}
+
+/** 列出一个远端目录；path 为空时列远端用户的主目录。 */
+export async function listRemoteDirectory(
+  browseId: string,
+  path: string | null,
+  showHidden = false,
+): Promise<RemoteDirectoryListing> {
+  try {
+    return await invoke<RemoteDirectoryListing>("remote_ssh_browse_list", {
+      browseId,
+      ...(path ? { path } : {}),
+      showHidden,
+    });
+  } catch (error) {
+    throw normalizeError(error);
+  }
+}
+
+/** 结束浏览会话；会话已关闭或连接已断开时静默成功。 */
+export async function closeRemoteBrowse(browseId: string): Promise<void> {
+  await invoke<void>("remote_ssh_browse_close", { browseId }).catch(() => undefined);
+}
+
 export async function remoteTargets(): Promise<RemoteTarget[]> {
   try {
     return await remoteWorktreePort.targets();
@@ -3329,6 +3392,9 @@ async function cancelRemoteProjectCandidates(path: string, requestId: number) {
 }
 
 const apiExtras = {
+  openRemoteBrowse,
+  listRemoteDirectory,
+  closeRemoteBrowse,
   openRemoteFileCopy,
   remoteProjectCandidates,
   cancelRemoteProjectCandidates,

@@ -142,6 +142,8 @@ pub const CAPABILITIES: &[&str] = &[
     "worktreeCreate",
     "worktreeBranchPlan",
     "worktreeRemoveWithBranches",
+    // 打开前浏览远端目录（可选能力）：免仓库会话、只读，给选择器列目录与仓库标记。
+    "listDirectory",
     // 文件树、正文与资源、文档来源、路径/全文搜索、内容版本（T3）
     "directory",
     "fileContent",

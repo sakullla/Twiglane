@@ -1311,6 +1311,32 @@ pub fn commit_detail_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
+/// 读取提交对象原文，只用来判断头部是否带签名（`gpgsig`/`gpgsig-sha256`）。
+/// `%G?` 在未配置 `gpg.ssh.allowedSignersFile` 时对已签名提交也返回 `N`，不能单靠它区分“未签名”。
+pub fn commit_object_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("cat-file"),
+        OsString::from("commit"),
+        OsString::from(oid),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 让 Git 校验提交签名：结果码、签名者、密钥与指纹，以 0x1f 分隔。
+pub fn commit_signature_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("log"),
+        OsString::from("-1"),
+        OsString::from("--no-walk"),
+        OsString::from("--pretty=format:%G?%x1f%GS%x1f%GK%x1f%GF"),
+        OsString::from(oid),
+        OsString::from("--"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 pub fn any_commit_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([

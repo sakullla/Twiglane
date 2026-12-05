@@ -1412,6 +1412,9 @@ fn classify_commit(root: &Path, output: &ProcessOutput) -> AppError {
             "索引锁仍在，提交没有创建。未删除该锁。说明和暂存区都还保留。",
         );
     }
+    if is_signing_failure(&detail) {
+        return signing_error(&detail, "说明和已暂存内容都还保留。");
+    }
     let hook = detail.to_ascii_lowercase().contains("hook")
         || hook_executable(root, "pre-commit")
         || hook_executable(root, "commit-msg");
@@ -1454,6 +1457,9 @@ pub(crate) fn classify_amend(root: &Path, output: &ProcessOutput) -> AppError {
             "索引锁仍在，修订没有创建。未删除该锁。修订草稿和暂存区都还保留。",
         );
     }
+    if is_signing_failure(&detail) {
+        return signing_error(&detail, "修订草稿和暂存区都还保留。");
+    }
     let hook = detail.to_ascii_lowercase().contains("hook")
         || hook_executable(root, "pre-commit")
         || hook_executable(root, "commit-msg");
@@ -1477,6 +1483,39 @@ pub(crate) fn classify_amend(root: &Path, output: &ProcessOutput) -> AppError {
         "commit_failed",
         format!("{reason} 修订草稿和暂存区都还保留。"),
     )
+}
+
+/// 提交签名失败：commit.gpgsign 打开后签名程序缺失、密钥不可用或签名被拒。
+/// Git 在钩子通过之后才签名，所以要先于钩子判定，避免把签名失败说成钩子拒绝。
+pub(crate) fn is_signing_failure(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    let write_failed =
+        lower.contains("failed to write commit object") || detail.contains("无法写提交对象");
+    lower.contains("gpg failed to sign")
+        || lower.contains("failed to sign the data")
+        || lower.contains("couldn't load public key")
+        || lower.contains("user.signingkey")
+        || lower.contains("signing key")
+        || lower.contains("ssh-keygen")
+        || detail.contains("无法为数据签名")
+        || (write_failed
+            && (lower.contains("gpg")
+                || lower.contains("sign")
+                || detail.contains("签名")
+                || lower.contains("cannot exec")
+                || lower.contains("cannot run")))
+}
+
+pub(crate) fn signing_error(detail: &str, kept: &str) -> AppError {
+    let base = format!(
+        "提交签名失败，没有创建提交。请检查 commit.gpgsign、gpg.format、gpg.program 与 user.signingkey 配置，或在 Git 配置里关闭提交签名。{kept}"
+    );
+    let detail = redact_error_text(detail.trim());
+    if detail.is_empty() {
+        AppError::new("signing_failed", base)
+    } else {
+        AppError::new("signing_failed", format!("{base} {detail}"))
+    }
 }
 
 fn identity_error(detail: &str) -> AppError {
@@ -1709,6 +1748,74 @@ mod tests {
             fs::read(repo.join("demo.txt")).unwrap(),
             b"ONE\nTWO\nthree\n"
         );
+    }
+
+    #[tokio::test]
+    async fn signing_failure_is_reported_as_signing_failed_and_keeps_the_index() {
+        let fixture = crate::test_support::git_fixture("commit-signing-fail");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Twiglane Test"]);
+        git(
+            &repo,
+            &["config", "user.email", "twiglane-test@example.com"],
+        );
+        fs::write(repo.join("file.txt"), "keep\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        git(&repo, &["commit", "-m", "init"]);
+        let head_before = git_bytes(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["config", "commit.gpgsign", "true"]);
+        git(&repo, &["config", "gpg.format", "openpgp"]);
+        let missing = fixture.path().join("no-such-gpg-program");
+        git(
+            &repo,
+            &["config", "gpg.program", missing.to_str().unwrap()],
+        );
+        // 钩子存在且通过时也不能把签名失败说成钩子拒绝。
+        let hook = repo.join(".git").join("hooks").join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&hook).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&hook, permissions).unwrap();
+        }
+        fs::write(repo.join("file.txt"), "changed\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        let index_before = git_bytes(&repo, &["diff", "--cached"]);
+        let tree_before = git_bytes(&repo, &["write-tree"]);
+        let (path, generation) = open_repo(&backend, &repo).await;
+        backend.store.save_draft(&path, "签名说明").unwrap();
+        let error = commit_index(&backend, &path, "签名说明", generation, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "signing_failed", "{}", error.message);
+        assert!(error.message.contains("签名"));
+        assert!(error.message.contains("保留"));
+        assert_eq!(backend.store.draft(&path), "签名说明");
+        assert_eq!(git_bytes(&repo, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(git_bytes(&repo, &["diff", "--cached"]), index_before);
+        assert_eq!(git_bytes(&repo, &["write-tree"]), tree_before);
+    }
+
+    #[test]
+    fn signing_failure_detection_covers_gpg_and_ssh_messages() {
+        assert!(is_signing_failure(
+            "error: gpg failed to sign the data\nfatal: failed to write commit object"
+        ));
+        assert!(is_signing_failure(
+            "错误：gpg 无法为数据签名：\n致命错误：无法写提交对象"
+        ));
+        assert!(is_signing_failure(
+            "error: Couldn't load public key /k.pub: No such file or directory?\nfatal: failed to write commit object"
+        ));
+        assert!(is_signing_failure(
+            "fatal: cannot exec '/x': No such file or directory\nerror: \nfatal: failed to write commit object"
+        ));
+        assert!(!is_signing_failure("hook refused the commit"));
+        assert!(!is_signing_failure("Author identity unknown"));
     }
 
     #[tokio::test]

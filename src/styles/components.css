@@ -669,6 +669,8 @@
 .composer-meta > .composer-error { order: 1; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-meta > .composer-error.expanded { order: 3; flex: 1 1 100%; overflow: visible; text-overflow: clip; white-space: pre-wrap; overflow-wrap: anywhere; line-height: var(--leading-normal); }
 .composer-meta.expanded { align-items: flex-start; flex-wrap: wrap; }
+/* 签名失败的分类标记：与钩子拒绝区分，展开时仍和图标留在第一行。 */
+.composer-meta > .composer-error-kind { flex: none; padding: 0 5px; border-radius: var(--radius-xs); background: var(--danger-soft); color: var(--danger-text); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: 16px; }
 .composer-meta.expanded > .icon { margin-top: 2px; }
 /* 展开/收起与「全部暂存」「重试推送」同属行内动作；后面还有动作时紧跟其后。 */
 .composer-expand { order: 2; margin-left: auto; }
@@ -1337,6 +1339,11 @@ label.list-row .checkbox { margin-top: 2px; }
 .ref-pill.branch.current { background: var(--accent); color: var(--accent-fg); box-shadow: inset 0 0 0 1px var(--on-accent-line); }
 .ref-pill.remote { background: var(--info-soft); color: var(--info-text); }
 .ref-pill.tag { background: var(--warning-soft); color: var(--warning-text); }
+.signature-badge { display: inline-flex; align-items: center; gap: 3px; flex: none; height: var(--control-pill-sm); padding: 0 6px; border-radius: var(--radius-xs); font-size: var(--text-xs); font-weight: var(--weight-medium); background: var(--surface-3); color: var(--fg-muted); white-space: nowrap; }
+.signature-badge > .icon { flex: none; }
+.signature-badge.valid { background: var(--success-soft); color: var(--success-text); }
+.signature-badge.invalid { background: var(--danger-soft); color: var(--danger-text); }
+.signature-badge.unverifiable { background: var(--warning-soft); color: var(--warning-text); }
 .ref-pill.head { background: var(--purple-soft); color: var(--purple); box-shadow: inset 0 0 0 1px currentColor; }
 .ref-more { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); }
 

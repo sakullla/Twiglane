@@ -6,7 +6,7 @@ use crate::error::AppError;
 use crate::git::changes::response_from_diff;
 use crate::git::command::{
     any_commit_command, commit_detail_command, commit_diff_command, commit_header_command,
-    commit_numstat_command, diff_tree_command, history_details_command, history_log_command,
+    commit_numstat_command, commit_object_command, commit_signature_command, diff_tree_command, history_details_command, history_log_command,
     ignored_files_command, local_branch_names_command, ref_labels_command, rev_parse_command,
     show_current_branch_command, stash_apply_command, stash_drop_command, stash_list_command,
     stash_push_command, status_command, unpushed_tips_command, verify_local_branch_command,
@@ -26,7 +26,7 @@ use crate::git::patch::{
 use crate::git::runner::{ProcessOutput, RealRunner};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
-    ChangeKind, CommitDetail, CommitFileChange, FileHistoryPage, HistoryCommit, HistoryLabel,
+    ChangeKind, CommitDetail, CommitFileChange, CommitSignature, FileHistoryPage, HistoryCommit, HistoryLabel,
     HistoryPage, StashApplyResult, StashDetail, StashFileChange, StashPreview, StashRecord,
     StashSaveResult, StashState, StatusSnapshot,
 };
@@ -175,6 +175,8 @@ pub async fn commit_detail(
         load_labels(backend, &root, &git.path, generation, internal_request_id()).await?;
     attach_labels(std::slice::from_mut(&mut commit), &labels);
     let selected = choose_parent(&commit, parent)?;
+    let (signature, generation) =
+        load_signature(backend, &root, &git.path, &oid, generation).await?;
     let (files, generation) = load_commit_files(
         backend,
         &root,
@@ -192,7 +194,125 @@ pub async fn commit_detail(
         body,
         commit,
         files: files.as_ref().clone(),
+        signature: Some(signature),
     })
+}
+
+/// 读取提交签名状态。先看提交对象头部有没有签名，只有带签名时才让 Git 调用校验程序。
+/// 校验程序缺失或运行失败不影响详情本身，统一记为“无法验证”。
+async fn load_signature(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    oid: &str,
+    generation: u64,
+) -> Result<(CommitSignature, u64), AppError> {
+    let (object, generation) = read_output(
+        backend,
+        root,
+        generation,
+        internal_request_id(),
+        commit_object_command(git, root, oid),
+    )
+    .await?;
+    if object.exit_code != 0 {
+        return Ok((
+            signature_result("unverifiable", None, None, "无法读取提交对象，未能检查签名。"),
+            generation,
+        ));
+    }
+    if !commit_has_signature(&object.stdout) {
+        return Ok((
+            signature_result("unsigned", None, None, "这个提交没有签名。"),
+            generation,
+        ));
+    }
+    let (output, generation) = read_output(
+        backend,
+        root,
+        generation,
+        internal_request_id(),
+        commit_signature_command(git, root, oid),
+    )
+    .await?;
+    if output.exit_code != 0 {
+        return Ok((
+            signature_result(
+                "unverifiable",
+                None,
+                None,
+                "提交带有签名，但 Git 无法运行签名校验。",
+            ),
+            generation,
+        ));
+    }
+    Ok((parse_signature(&output.stdout), generation))
+}
+
+/// 提交对象头部（第一个空行之前）是否带 `gpgsig`/`gpgsig-sha256` 签名。
+pub(crate) fn commit_has_signature(object: &[u8]) -> bool {
+    let header_end = object
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .unwrap_or(object.len());
+    object[..header_end]
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "))
+}
+
+/// 把 `%G?%x1f%GS%x1f%GK%x1f%GF` 解析成签名状态。调用前已确认提交带签名。
+pub(crate) fn parse_signature(bytes: &[u8]) -> CommitSignature {
+    let text = String::from_utf8_lossy(bytes);
+    let mut fields = text.trim_matches(['\n', '\r']).split('\u{1f}');
+    let code = fields.next().unwrap_or("").trim().to_string();
+    let signer = signature_field(fields.next());
+    let key_id = signature_field(fields.next());
+    let fingerprint = signature_field(fields.next());
+    let key = fingerprint.or(key_id);
+    let (status, note) = match code.as_str() {
+        "G" => ("valid", "签名有效，签名者已受信任。"),
+        "B" => (
+            "invalid",
+            "签名与提交内容不符：提交可能被篡改，或签名校验程序没有正常运行。",
+        ),
+        "R" => ("invalid", "签名所用密钥已被吊销。"),
+        "U" => (
+            "unverifiable",
+            "签名完整，但签名者不在受信任列表中（gpg.ssh.allowedSignersFile 或 GPG 信任库）。",
+        ),
+        "X" => ("unverifiable", "签名已过期，无法确认当前有效。"),
+        "Y" => ("unverifiable", "签名所用密钥已过期，无法确认当前有效。"),
+        "E" => ("unverifiable", "无法校验签名：缺少对应公钥或签名校验程序。"),
+        _ => (
+            "unverifiable",
+            "提交带有签名，但无法校验：未配置 gpg.ssh.allowedSignersFile，或签名格式不受支持。",
+        ),
+    };
+    signature_result(status, signer, key, note)
+}
+
+fn signature_field(value: Option<&str>) -> Option<String> {
+    let cleaned: String = value?
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(256)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn signature_result(
+    status: &str,
+    signer: Option<String>,
+    key: Option<String>,
+    note: &str,
+) -> CommitSignature {
+    CommitSignature {
+        status: status.to_string(),
+        signer,
+        key,
+        note: note.to_string(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3256,6 +3376,105 @@ mod tests {
 
     fn generation(backend: &Backend, root: &Path) -> u64 {
         backend.scheduler.current_generation(&repo_key(root))
+    }
+
+    #[tokio::test]
+    async fn commit_detail_reports_valid_invalid_unverifiable_and_unsigned_signatures() {
+        let fixture = crate::test_support::git_fixture("history-signature");
+        let keys = fixture.path().join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        let key = keys.join("signer");
+        let keygen = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "signer@example.com", "-f"])
+            .arg(&key)
+            .status()
+            .expect("需要 ssh-keygen 生成测试签名密钥");
+        assert!(keygen.success());
+        let public = keys.join("signer.pub");
+        let allowed = keys.join("allowed_signers");
+        fs::write(
+            &allowed,
+            format!("signer@example.com {}", fs::read_to_string(&public).unwrap()),
+        )
+        .unwrap();
+
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "gpg.format", "ssh"]);
+        git(&repo, &["config", "user.signingkey", public.to_str().unwrap()]);
+        fs::write(repo.join("file.txt"), "signed\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        git(&repo, &["commit", "-S", "-m", "signed"]);
+        let signed = git_text(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("file.txt"), "plain\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        git(&repo, &["commit", "--no-gpg-sign", "-m", "plain"]);
+        let unsigned = git_text(&repo, &["rev-parse", "HEAD"]);
+        // 篡改：保留原签名，只改提交说明，再写回对象库。
+        let object = git_text(&repo, &["cat-file", "commit", &signed]);
+        assert!(commit_has_signature(object.as_bytes()));
+        let forged = format!("{}\n", object.replacen("\n\nsigned", "\n\nsigned-but-edited", 1));
+        let forged_path = fixture.path().join("forged-commit");
+        fs::write(&forged_path, forged).unwrap();
+        let tampered = git_text(
+            &repo,
+            &["hash-object", "-t", "commit", "-w", forged_path.to_str().unwrap()],
+        );
+        assert_ne!(tampered, signed);
+
+        let backend = fixture.backend();
+        let root = canonical_existing(&repo).unwrap();
+        let before = stamp(&root);
+        let detail = |oid: String, request: u64| {
+            let backend = &backend;
+            let root = &root;
+            async move {
+                let generation = generation(backend, root);
+                commit_detail(backend, &repo_key(root), &oid, None, generation, request)
+                    .await
+                    .unwrap()
+                    .signature
+                    .unwrap()
+            }
+        };
+
+        // 未配置 allowedSignersFile：Git 对带签名的提交也给 N，必须记为无法验证而不是未签名。
+        let missing = detail(signed.clone(), 1).await;
+        assert_eq!(missing.status, "unverifiable", "{missing:?}");
+        assert!(missing.note.contains("allowedSignersFile"));
+        let plain = detail(unsigned.clone(), 2).await;
+        assert_eq!(plain.status, "unsigned");
+        assert!(plain.signer.is_none() && plain.key.is_none());
+
+        git(
+            &repo,
+            &["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()],
+        );
+        let valid = detail(signed.clone(), 3).await;
+        assert_eq!(valid.status, "valid", "{valid:?}");
+        assert_eq!(valid.signer.as_deref(), Some("signer@example.com"));
+        assert!(valid.key.as_deref().unwrap_or("").starts_with("SHA256:"));
+        let invalid = detail(tampered, 4).await;
+        assert_eq!(invalid.status, "invalid", "{invalid:?}");
+        let plain = detail(unsigned, 5).await;
+        assert_eq!(plain.status, "unsigned");
+        assert_eq!(stamp(&root), before);
+    }
+
+    #[test]
+    fn signature_codes_map_to_four_states() {
+        assert_eq!(parse_signature(b"G\x1fa@b\x1fK\x1fFP").status, "valid");
+        assert_eq!(parse_signature(b"G\x1fa@b\x1fK\x1fFP").key.as_deref(), Some("FP"));
+        assert_eq!(parse_signature(b"B\x1f\x1f\x1f").status, "invalid");
+        assert_eq!(parse_signature(b"R\x1f\x1f\x1f").status, "invalid");
+        for code in ["U", "X", "Y", "E", "N", ""] {
+            assert_eq!(
+                parse_signature(format!("{code}\x1f\x1f\x1f").as_bytes()).status,
+                "unverifiable"
+            );
+        }
+        assert!(!commit_has_signature(b"tree x\nauthor a\n\ngpgsig in body\n"));
+        assert!(commit_has_signature(b"tree x\ngpgsig-sha256 -----BEGIN\n\nmsg\n"));
     }
 
     #[tokio::test]

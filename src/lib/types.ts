@@ -1124,6 +1124,18 @@ export interface CommitDetail {
   merge: boolean;
   selectedParent: string | null;
   files: CommitFileChange[];
+  /** 提交签名状态；旧版远端组件不返回。 */
+  signature?: CommitSignature | null;
+}
+
+/** 提交签名校验结果。 */
+export type CommitSignatureStatus = "valid" | "invalid" | "unverifiable" | "unsigned";
+
+export interface CommitSignature {
+  status: CommitSignatureStatus;
+  signer: string | null;
+  key: string | null;
+  note: string;
 }
 
 export interface FileHistoryPage {

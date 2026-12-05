@@ -207,6 +207,8 @@
   let errorOpen = $derived(error !== null && expandedError !== null && expandedError === error);
   let pushOpen = $derived(pushError !== null && expandedError !== null && expandedError === pushError);
   let errorLong = $derived(error !== null && needsExpansion(error));
+  /** 签名失败（signing_failed）的原因单独标出：它不是钩子拒绝，要改的是签名程序或密钥配置。 */
+  let signingError = $derived(error !== null && error.includes("签名失败"));
   let pushLong = $derived(pushError !== null && needsExpansion(pushError));
 
   function needsExpansion(text: string): boolean {
@@ -868,6 +870,9 @@
            优先级低于 blocker：按钮又变成灰的时候，「为什么点不动」更要紧。
            R3：长原因默认仍是一行，但给出可见、可键盘访问的展开/收起，不再只有 title 能读全。 -->
       <Icon name="alert-circle" size={12} />
+      {#if signingError}
+        <span class="composer-error-kind" data-commit-error-kind="signing" title="提交签名失败：检查 commit.gpgsign、gpg.program 与 user.signingkey，或关闭提交签名">签名</span>
+      {/if}
       <span class="composer-error" class:expanded={errorOpen} data-commit-error title={error}>{error}</span>
       {#if errorLong}
         <button

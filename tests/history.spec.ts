@@ -407,6 +407,52 @@ describe("历史面板", () => {
     }
   });
 
+  it("提交详情按签名状态显示徽标与说明，旧版远端不返回签名时不显示", async () => {
+    const row = commit(0);
+    historyPage.mockResolvedValue({ generation: 3, commits: [row], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
+    const cases = [
+      { status: "valid", label: "签名有效", signer: "signer@example.com", key: "SHA256:abc", note: "签名有效，签名者已受信任。" },
+      { status: "invalid", label: "签名无效", signer: null, key: null, note: "签名与提交内容不符：提交可能被篡改。" },
+      { status: "unverifiable", label: "签名无法验证", signer: null, key: null, note: "未配置 gpg.ssh.allowedSignersFile。" },
+      { status: "unsigned", label: "未签名", signer: null, key: null, note: "这个提交没有签名。" },
+    ] as const;
+    for (const item of cases) {
+      commitDetail.mockResolvedValue({
+        generation: 3,
+        commit: row,
+        body: "",
+        root: false,
+        merge: false,
+        selectedParent: "parent0",
+        files: [],
+        signature: { status: item.status, signer: item.signer, key: item.key, note: item.note },
+      });
+      const { unmount } = render(HistoryPanel, panelProps());
+      const badge = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>("[data-signature-status]");
+        expect(node).toBeTruthy();
+        return node!;
+      });
+      expect(badge.dataset.signatureStatus).toBe(item.status);
+      expect(badge.className).toContain(item.status);
+      expect(badge.textContent?.trim()).toBe(item.label);
+      expect(badge.title).toContain(item.note);
+      expect(badge.getAttribute("aria-label")).toBe(`${item.label}：${badge.title}`);
+      if (item.signer) expect(badge.title).toContain(`签名者：${item.signer}`);
+      if (item.key) expect(badge.title).toContain(`密钥：${item.key}`);
+      unmount();
+      document.body.innerHTML = "";
+    }
+
+    commitDetail.mockResolvedValue({
+      generation: 3, commit: row, body: "", root: false, merge: false, selectedParent: "parent0", files: [],
+    });
+    const { unmount } = render(HistoryPanel, panelProps());
+    await waitFor(() => expect(document.querySelector(".commit-head .commit-title")).toBeTruthy());
+    expect(document.querySelector("[data-signature-status]")).toBeNull();
+    unmount();
+  });
+
   it("相对时间只在下一个文字边界需要刷新", () => {
     const seconds = 1_700_000_000;
     for (const age of [-60, 0, 44, 45, 89, 90, 3599, 3600, 86399, 86400, 29.9 * 86400]) {

@@ -3665,6 +3665,9 @@ fn classify_commit(output: &ProcessOutput) -> AppError {
             format!("缺少提交身份，合并没有完成。说明和已标记的结果都还保留。{detail}"),
         );
     }
+    if crate::git::changes::is_signing_failure(&detail) {
+        return crate::git::changes::signing_error(&detail, "合并没有完成。说明和已标记的结果都还保留。");
+    }
     if lower.contains("hook") {
         return AppError::new(
             "hook_rejected",

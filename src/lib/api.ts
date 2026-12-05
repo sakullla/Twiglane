@@ -520,7 +520,11 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "nothing_staged",
   "unmerged",
   "git_operation_active",
+  // 钩子拒绝与签名失败都发生在写入提交对象之前：远端 v1 组件回 hook_failed，
+  // 本机分类与 v2 组件回 hook_rejected / signing_failed，三者都表示没有写进去。
+  "hook_rejected",
   "hook_failed",
+  "signing_failed",
   "empty_message",
 ]);
 

@@ -666,7 +666,8 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "index_locked" => "远端 Git 正在写入暂存区，请等待后刷新。",
         "nothing_staged" => "远端暂存区没有可提交的内容。",
         "unmerged" | "git_operation_active" => "远端存在进行中的 Git 操作或冲突，请先处理。",
-        "hook_failed" => "远端的 Git hook 拒绝了此次提交。",
+        "hook_failed" | "hook_rejected" => "远端的 Git hook 拒绝了此次提交。",
+        "signing_failed" => "远端提交签名失败，没有创建提交。请检查远端的签名程序与密钥配置。",
         "upstream_missing" => "远程还没有对应分支。可以选择已有上游或发布当前分支。",
         "upstream_failed" | "upstream_unconfirmed" => "Git 未确认上游关联，请在分支列表核对。",
         "diverged" => "当前分支和上游已分叉，请选择合并或变基。",
@@ -2650,7 +2651,9 @@ fn definitive_error(code: &str) -> bool {
             | "nothing_staged"
             | "unmerged"
             | "git_operation_active"
+            | "hook_rejected"
             | "hook_failed"
+            | "signing_failed"
             | "empty_message"
             // 远端组件明确说「没有这个操作」或在执行前拒绝：请求没有生效，不算结果未知。
             // 这里同时收 v1/v2 的原始码与翻译后的码，避免先在 remote_error 里翻过一遍而漏判。
@@ -3263,6 +3266,14 @@ printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
         assert!(!journal.exists());
         assert!(definitive_error("remote_busy"));
         assert!(!definitive_error("remote_disconnected"));
+        // 钩子拒绝与签名失败：两种钩子码（v1 hook_failed、本机/v2 hook_rejected）与签名失败都算没写进去。
+        for code in ["hook_rejected", "hook_failed", "signing_failed"] {
+            assert!(definitive_error(code), "{code}");
+            // 码表也要认识它们：不能被兜底成 ssh_failed，否则就丢了“确定没写入”的语义。
+            let mapped = remote_error(code);
+            assert_eq!(mapped.code, code);
+            assert!(definitive_error(&mapped.code), "{code}");
+        }
         session.agent.close().await;
         let rejected = session.agent.rpc("commit", json!({})).await.unwrap_err();
         assert_eq!(rejected.code, "remote_not_sent");

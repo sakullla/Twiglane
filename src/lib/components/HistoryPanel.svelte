@@ -34,6 +34,8 @@
   import type {
     CommitDetail,
     CommitFileChange,
+    CommitSignature,
+    CommitSignatureStatus,
     DiffHunk,
     DiffResponse,
     FileSelection,
@@ -675,6 +677,28 @@
   /** 整次提交的增删行数：只加文本文件，二进制和没有统计的文件不计入，全都没有统计时不显示。 */
   let lineTotals = $derived(commitLineTotals(detail?.files ?? []));
   let bodyRest = $derived(detail ? commitBodyRest(detail.body, detail.commit.summary) : "");
+
+  /** 提交签名徽标的短文字：四种状态各自可辨，“未签名”不冒充失败。 */
+  function signatureLabel(status: CommitSignatureStatus): string {
+    switch (status) {
+      case "valid":
+        return "签名有效";
+      case "invalid":
+        return "签名无效";
+      case "unverifiable":
+        return "签名无法验证";
+      default:
+        return "未签名";
+    }
+  }
+
+  /** 悬停与读屏说明：Git 给出的原因，加上签名者与密钥（有则附上）。 */
+  function signatureDescription(signature: CommitSignature): string {
+    const parts = [signature.note];
+    if (signature.signer) parts.push(`签名者：${signature.signer}`);
+    if (signature.key) parts.push(`密钥：${signature.key}`);
+    return parts.filter(Boolean).join(" ");
+  }
   /**
    * 折叠态的一行预览：逐行去掉列表符号再用「·」连起来，而不是让换行被空白折叠成「主界面: - 顶栏 - 列表」。
    * 以冒号结尾的引导句后面只接一个空格，读起来仍是一句话；展开后照原文排版。
@@ -2539,6 +2563,21 @@
               </span>
               <span class="byline-sep" aria-hidden="true"></span>
               <time class="commit-time" title={formatAuthoredAt(detail.commit.authoredAt)}>{relativeTime(detail.commit.authoredAt, historyNow)}<span class="commit-time-abs"> · {formatAuthoredAt(detail.commit.authoredAt)}</span></time>
+              {#if detail.signature}
+                {@const signature = detail.signature}
+                {@const signatureText = signatureLabel(signature.status)}
+                {@const signatureTitle = signatureDescription(signature)}
+                <span class="byline-sep" aria-hidden="true"></span>
+                <span
+                  class={`signature-badge ${signature.status}`}
+                  data-signature-status={signature.status}
+                  title={signatureTitle}
+                  aria-label={`${signatureText}：${signatureTitle}`}
+                >
+                  <Icon name={signature.status === "valid" ? "check-circle" : signature.status === "unsigned" ? "info" : "alert-circle"} size={11} />
+                  <span>{signatureText}</span>
+                </span>
+              {/if}
               <span class="byline-sep" aria-hidden="true"></span>
               <span class="commit-parents">
                 {#if detail.root || detail.commit.parents.length === 0}

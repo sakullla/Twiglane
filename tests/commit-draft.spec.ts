@@ -480,6 +480,22 @@ describe("提交区", () => {
     expect(document.querySelector<HTMLElement>("[data-commit-error]")!.className).not.toContain("expanded");
   });
 
+  it("签名失败在提交区就地说明并标出类别，草稿不动；其他失败不带签名标记", async () => {
+    const signing =
+      "本地提交失败：提交签名失败，没有创建提交。请检查 commit.gpgsign、gpg.format、gpg.program 与 user.signingkey 配置，或在 Git 配置里关闭提交签名。说明和已暂存内容都还保留。";
+    const { rerender } = renderDraft({ value: "签名说明", error: signing });
+    const error = document.querySelector<HTMLElement>("[data-commit-error]")!;
+    expect(error.textContent).toBe(signing);
+    const kind = document.querySelector<HTMLElement>("[data-commit-error-kind]")!;
+    expect(kind.dataset.commitErrorKind).toBe("signing");
+    expect(kind.textContent?.trim()).toBe("签名");
+    expect(kind.title).toContain("commit.gpgsign");
+    expect(message().value).toBe("签名说明");
+
+    await rerender({ value: "签名说明", error: "本地提交失败：提交钩子拒绝了这次提交。" });
+    expect(document.querySelector("[data-commit-error-kind]"), "钩子拒绝不冒充签名失败").toBeNull();
+  });
+
   it("短原因不出现展开入口；新的失败原因到达时旧展开状态不再生效", async () => {
     renderDraft({ value: "说明", error: "index.lock 已存在" });
     expect(screen.queryByRole("button", { name: /展开完整提交失败原因/ })).toBeNull();

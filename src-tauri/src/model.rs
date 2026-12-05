@@ -547,6 +547,19 @@ pub struct CommitDetail {
     /// Parent used for the file list. `None` compares the first commit with the empty tree.
     pub selected_parent: Option<String>,
     pub files: Vec<CommitFileChange>,
+    /// 提交签名状态；旧版远端组件不返回此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<CommitSignature>,
+}
+
+/// 提交签名的校验结果。`status` 为 `valid`、`invalid`、`unverifiable` 或 `unsigned`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSignature {
+    pub status: String,
+    pub signer: Option<String>,
+    pub key: Option<String>,
+    pub note: String,
 }
 
 /// 两点之间的净文件清单：`base` 为空表示与空树比较。

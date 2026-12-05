@@ -547,6 +547,17 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(remoteRepositoryState(keyA)?.pushContinuation).toBeNull();
   });
 
+  it("hook_rejected、hook_failed 与 signing_failed 都是确定没写入：不留待核对，可以直接重试", async () => {
+    const repo = await openHost();
+    for (const [index, code] of ["hook_rejected", "hook_failed", "signing_failed"].entries()) {
+      port.write.mockRejectedValueOnce({ code, message: `远端拒绝：${code}` });
+      await expect(api.commitChanges(keyA, "远端提交", repo.generation, 20 + index)).rejects.toMatchObject({ code });
+      expect(remoteRepositoryState(keyA)?.pending, `${code} 不等于结果未知`).toBe(false);
+    }
+    expect(port.write).toHaveBeenCalledTimes(3);
+    expect(port.recover).not.toHaveBeenCalled();
+  });
+
   it("reconciles the original uncertain push after reconnect without repeating either stage", async () => {
     const repo = await openHost();
     const head = "c".repeat(40);

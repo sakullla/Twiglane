@@ -150,8 +150,14 @@ enum WriteOp {
     CheckoutCommit,
     AmendCommit,
     Discard,
+    // 按块/按行放弃（可选能力）：与 patch 同一份快照令牌核对，只改这一个文件。
+    DiscardHunks,
+    DiscardLines,
+    StashPop,
+    WorktreeCreate,
     WorktreeRemove,
     WorktreeRemoveTarget,
+    WorktreeRemoveWithBranches,
     // 文件与目录写入（T3）：与 Git 写入同一套锁、令牌与回执顺序。
     EditSave,
     IgnorePath,
@@ -209,8 +215,13 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::CheckoutCommit,
     WriteOp::AmendCommit,
     WriteOp::Discard,
+    WriteOp::DiscardHunks,
+    WriteOp::DiscardLines,
+    WriteOp::StashPop,
+    WriteOp::WorktreeCreate,
     WriteOp::WorktreeRemove,
     WriteOp::WorktreeRemoveTarget,
+    WriteOp::WorktreeRemoveWithBranches,
     WriteOp::EditSave,
     WriteOp::IgnorePath,
     WriteOp::CreateEntry,
@@ -237,6 +248,8 @@ impl WriteOp {
                 | Self::PublishBranch
                 | Self::DeleteRemoteBranch
                 | Self::TagPush
+                // 顺手删除远程分支会 push --delete：取消要能停掉这条远程命令。
+                | Self::WorktreeRemoveWithBranches
         )
     }
 
@@ -288,8 +301,13 @@ impl WriteOp {
             Self::CheckoutCommit => "checkoutCommit",
             Self::AmendCommit => "amendCommit",
             Self::Discard => "discard",
+            Self::DiscardHunks => "discardHunks",
+            Self::DiscardLines => "discardLines",
+            Self::StashPop => "stashPop",
+            Self::WorktreeCreate => "worktreeCreate",
             Self::WorktreeRemove => "worktreeRemove",
             Self::WorktreeRemoveTarget => "worktreeRemoveTarget",
+            Self::WorktreeRemoveWithBranches => "worktreeRemoveWithBranches",
             Self::EditSave => "editSave",
             Self::IgnorePath => "ignorePath",
             Self::CreateEntry => "createEntry",
@@ -617,6 +635,13 @@ impl Context {
             "interactiveRebasePlan" => self.interactive_rebase_plan(&request.fields, cancel).await,
             "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
             "submoduleList" => self.submodule_list(&request.fields, cancel).await,
+            // 逐行追溯、展开上下文与临时保存预览（可选能力）：只读，调用共享实现。
+            "fileBlame" => self.file_blame(&request.fields, cancel).await,
+            "blameView" => self.blame_view(&request.fields, cancel).await,
+            "diffContextLines" => self.diff_context_lines(&request.fields, cancel).await,
+            "stashDetail" => self.stash_detail(&request.fields, cancel).await,
+            "stashFileDiff" => self.stash_file_diff(&request.fields, cancel).await,
+            "worktreeBranchPlan" => self.worktree_branch_plan(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
@@ -1365,6 +1390,124 @@ impl Context {
         let list = crate::git::submodule::submodule_list(&self.backend, &session.key, generation, internal_request_id()).await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "submodules": list }))
+    }
+
+    /// 逐行追溯（旧入口）：每段行归属的提交。
+    async fn file_blame(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let relative = string_field(fields, "path")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let blame = crate::git::blame::file_blame(&self.backend, &session.key, &relative, generation, internal_request_id()).await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "blame": blame }))
+    }
+
+    /// 逐行追溯窗口：同一次 blame 带回每行内容；revision 为完整提交号时追溯那个版本。
+    async fn blame_view(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let relative = string_field(fields, "path")?;
+        let revision = optional_text_field(fields, "revision")?;
+        let options: crate::model::BlameOptions = match field(fields, "options") {
+            None | Some(Value::Null) => Default::default(),
+            Some(_) => deserialize_field(fields, "options")?,
+        };
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let view = crate::git::blame::blame_view(
+            &self.backend,
+            &session.key,
+            &relative,
+            revision.as_deref(),
+            options,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "blame": view }))
+    }
+
+    /// 差异里两块之间被折叠的上下文：按文件行号读一段，只读。
+    async fn diff_context_lines(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let relative = string_field(fields, "path")?;
+        let original = optional_text_field(fields, "original")?.filter(|value| !value.is_empty());
+        let staged = bool_field(fields, "staged");
+        let start_line = u32::try_from(optional_u64_field(fields, "startLine")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "起始行超出范围。"))?;
+        let count = u32::try_from(optional_u64_field(fields, "count")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "行数超出范围。"))?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let slice = changes::diff_context_lines(
+            &self.backend,
+            &session.key,
+            &relative,
+            original.as_deref(),
+            staged,
+            start_line,
+            count,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "context": slice }))
+    }
+
+    /// 一条临时保存记录的文件清单：只读，不恢复、不删除。
+    async fn stash_detail(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let oid = string_field(fields, "oid")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let detail = history::stash_detail(&self.backend, &session.key, &oid, generation, internal_request_id()).await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "stash": detail }))
+    }
+
+    /// 临时保存记录里一个文件的只读差异（分页与 diff 同一默认值和上限）。
+    async fn stash_file_diff(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let oid = string_field(fields, "oid")?;
+        let relative = string_field(fields, "path")?;
+        let original = optional_text_field(fields, "original")?.filter(|value| !value.is_empty());
+        let untracked = bool_field(fields, "untracked");
+        let offset = u32::try_from(optional_u64_field(fields, "offset")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "差异偏移超出范围。"))?;
+        // 0 表示不分页（与桌面命令同义）；给了上限就按 diff 的上限收紧。
+        let limit = optional_u64_field(fields, "limit")?
+            .map(|limit| limit.min(u64::from(MAX_DIFF_LINES)) as u32)
+            .unwrap_or(0);
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let diff = history::stash_file_diff(
+            &self.backend,
+            &session.key,
+            &oid,
+            &relative,
+            original.as_deref(),
+            untracked,
+            generation,
+            internal_request_id(),
+            offset,
+            limit,
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "diff": diff }))
+    }
+
+    /// 删除附属工作区前的分支预览：同一仓库的另一棵工作区检出的分支与同名远程分支。
+    async fn worktree_branch_plan(&self, fields: &Map<String, Value>, cancel: &AtomicBool) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let target = string_field(fields, "target")?;
+        check_cancel(cancel)?;
+        let (identity, _) = self.linked_worktree_state(&session, &target).await?;
+        let plan = worktree_ops::worktree_branch_plan(&self.backend, &identity.path).await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "target": identity.path, "plan": plan }))
     }
 
     /// 交互式变基计划：只读，`base..HEAD` 的提交与是否已推送（只看本地记录，不联网）。
@@ -2881,6 +3024,11 @@ impl Context {
                     history::apply_stash(backend, path, &oid, generation, request_id).await?;
                 Ok(("stash".to_string(), to_value(result)?))
             }
+            WriteOp::StashPop => {
+                let oid = string_field(fields, "oid")?;
+                let result = history::pop_stash(backend, path, &oid, generation, request_id).await?;
+                Ok(("stash".to_string(), to_value(result)?))
+            }
             WriteOp::StashDelete => {
                 let oid = string_field(fields, "oid")?;
                 let confirm = bool_field(fields, "confirm");
@@ -3061,6 +3209,40 @@ impl Context {
                 .await?;
                 Ok(("discard".to_string(), to_value(result)?))
             }
+            WriteOp::DiscardHunks | WriteOp::DiscardLines => {
+                let relative = string_field(fields, "path")?;
+                let original = optional_text_field(fields, "original")?.filter(|value| !value.is_empty());
+                let staged = bool_field(fields, "staged");
+                let snapshot_token = string_field(fields, "snapshot")?;
+                let snapshot = if op == WriteOp::DiscardHunks {
+                    let hunks = optional_u32_list(fields, "hunks")?.unwrap_or_default();
+                    changes::discard_hunks(
+                        backend, path, &relative, original.as_deref(), staged, &hunks, &snapshot_token, generation, request_id,
+                    )
+                    .await?
+                } else {
+                    let lines = optional_lines(fields)?.unwrap_or_default();
+                    changes::discard_lines(
+                        backend, path, &relative, original.as_deref(), staged, &lines, &snapshot_token, generation, request_id,
+                    )
+                    .await?
+                };
+                Ok(("snapshot".to_string(), to_value(snapshot)?))
+            }
+            WriteOp::WorktreeCreate => {
+                let name = string_field(fields, "name")?;
+                let start = string_field(fields, "start")?;
+                let parent = string_field(fields, "parent")?;
+                let directory = string_field(fields, "directory")?;
+                let created = sync::create_worktree(
+                    backend, path, &name, &start, &parent, &directory, generation, request_id,
+                )
+                .await?;
+                Ok(("worktree".to_string(), to_value(created)?))
+            }
+            // 分支计划、删除工作区、远程与本地分支几段共享实现的 future 都很大：单独装箱，
+            // 不把它们并进 execute 的状态机（调试构建下会撑爆工作线程的栈）。
+            WriteOp::WorktreeRemoveWithBranches => Box::pin(self.remove_worktree_with_branches(fields, session)).await,
             WriteOp::WorktreeRemove => {
                 let force = bool_field(fields, "force");
                 let recent =
@@ -3175,6 +3357,78 @@ impl Context {
                 Ok(("delete".to_string(), to_value(result)?))
             }
         }
+    }
+
+    /// 删除附属工作区并按选择删除它的分支：先读分支计划，再删工作区，然后远程分支、本地分支。
+    async fn remove_worktree_with_branches(
+        &self,
+        fields: &Map<String, Value>,
+        session: &Session,
+    ) -> Result<(String, Value), AppError> {
+        let backend = &self.backend;
+        let path = session.key.as_str();
+        let request_id = internal_request_id();
+        let target = string_field(fields, "target")?;
+        let expected = string_field(fields, "targetToken")?;
+        let delete_branch = bool_field(fields, "deleteBranch");
+        let delete_remote = bool_field(fields, "deleteRemote");
+        let stale = || AppError::new("stale_worktree", "附属工作区已变化，请重新预览后确认。");
+        let (identity, state) = self.linked_worktree_state(session, &target).await?;
+        if identity.path != target || worktree_removal_token(&identity, &state) != expected {
+            return Err(stale());
+        }
+        // 先读分支计划再删工作区：删掉之后就看不出它检出的是哪个分支。
+        let plan = if delete_branch || delete_remote {
+            Some(worktree_ops::worktree_branch_plan(backend, &identity.path).await?)
+        } else {
+            None
+        };
+        let target_path = Path::new(&identity.path);
+        session.git_dir_identity.check(&session.git_dir)?;
+        identity.check_root(target_path).map_err(|_| stale())?;
+        worktree_ops::remove_linked_worktree(
+            backend,
+            &session.root,
+            Some(&session.git_dir),
+            target_path,
+            bool_field(fields, "force"),
+            request_id,
+        ).await?;
+        // 与本机同一顺序：先删远程分支，再用 git branch -d 删本地分支（未合入时 Git 拒绝并保留）。
+        // 工作区已经删掉：后面的分支步骤失败不回滚，如实写进结果。
+        let mut outcome = worktree_ops::WorktreeRemoval {
+            recent: Vec::new(),
+            branch: plan.as_ref().and_then(|plan| plan.branch.clone()),
+            branch_deleted: false,
+            branch_error: None,
+            remote_branch: plan.as_ref().and_then(|plan| plan.remote_branch.clone()),
+            remote_deleted: false,
+            remote_error: None,
+        };
+        if delete_remote {
+            if let Some((remote, name)) = outcome.remote_branch.clone().as_deref().and_then(|full| full.split_once('/')) {
+                let current = backend.scheduler.current_generation(path);
+                match sync::delete_remote_branch(backend, path, remote, name, true, current, internal_request_id(), None).await {
+                    Ok(_) => outcome.remote_deleted = true,
+                    Err(error) => outcome.remote_error = Some(error),
+                }
+            }
+        }
+        if delete_branch {
+            if let Some(name) = outcome.branch.clone() {
+                let current = backend.scheduler.current_generation(path);
+                match sync::delete_branch(backend, path, &name, false, current, internal_request_id()).await {
+                    Ok(_) => outcome.branch_deleted = true,
+                    Err(error) => outcome.branch_error = Some(error),
+                }
+            }
+        }
+        let mut value = to_value(outcome)?;
+        if let Value::Object(map) = &mut value {
+            map.remove("recent");
+            map.insert("removedWorktree".into(), json!(identity.path));
+        }
+        Ok(("removal".to_string(), value))
     }
 
     fn receipt(&self, fields: &Map<String, Value>) -> Result<Value, AppError> {

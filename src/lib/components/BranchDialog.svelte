@@ -2,7 +2,7 @@
   import { BUSY_REASON } from "../ui";
   import { tick, untrack } from "svelte";
   import { api, pickDirectory, type LinkedWorktreeRemoval } from "../api";
-  import { isRemoteRepositoryKey } from "../remote-worktree";
+  import { isRemoteRepositoryKey, parseRemoteRepositoryKey } from "../remote-worktree";
   import {
     joinPath,
     rememberWorktreeParent,
@@ -143,8 +143,11 @@
   /** 新分支的起点：空串表示当前分支（或游离 HEAD 的当前提交）。 */
   let createBase = $state(untrack(() => (startCreating ? startBase : "")));
   let createCheckout = $state(true);
-  /** 新分支放进新的附属工作区（git worktree）：当前工作区不切换、不动未提交改动。只支持本机仓库。 */
-  let createInWorktree = $state(untrack(() => startCreating && startInWorktree && !isRemoteRepositoryKey(opened.summary.path)));
+  /**
+   * 新分支放进新的附属工作区（git worktree）：当前工作区不切换、不动未提交改动。
+   * SSH 远端仓库同样可用：位置是远端主机上的完整路径，由远端组件创建（旧组件提示更新）。
+   */
+  let createInWorktree = $state(untrack(() => startCreating && startInWorktree));
   /** 新工作区的完整路径；用户没手改过时 = 父目录 + 随分支名生成的文件夹名。 */
   let worktreeDir = $state("");
   let worktreeDirTouched = $state(false);
@@ -152,20 +155,23 @@
   let worktreeParentPick = $state<{ repo: string; path: string } | null>(null);
   let pickingWorktreeParent = $state(false);
   let worktreeDirInput = $state<HTMLInputElement | null>(null);
-  let worktreeSupported = $derived(!isRemoteRepositoryKey(opened.summary.path));
-  let siblingParent = $derived(repoParentOf(opened.summary.path));
+  /** SSH 远端仓库：本机文件夹选择器选不到远端目录，只能直接填写远端完整路径。 */
+  let remoteRepo = $derived(isRemoteRepositoryKey(opened.summary.path));
+  /** 路径拼装用的仓库位置：远端仓库键换成远端主机上的真实路径。 */
+  let repoLocation = $derived(parseRemoteRepositoryKey(opened.summary.path)?.path ?? opened.summary.path);
+  let siblingParent = $derived(repoParentOf(repoLocation));
   let worktreeParent = $derived(
     worktreeParentPick?.repo === opened.summary.path
       ? worktreeParentPick.path
       : (rememberedWorktreeParent(opened.summary.path) ?? siblingParent),
   );
   let worktreeTarget = $derived(splitWorktreeDir(worktreeDir));
-  let worktreeIssue = $derived(worktreeDirIssue(worktreeDir, opened.summary.path));
+  let worktreeIssue = $derived(worktreeDirIssue(worktreeDir, repoLocation));
   /** 位置已经不在仓库旁边（挑过目录、沿用上次的目录或手改过）：给出一键放回。 */
   let worktreeCustomized = $derived(
     worktreeDirTouched || !sameDirectory(worktreeParent, siblingParent),
   );
-  let worktreeBlockReason = $derived(createInWorktree && worktreeSupported ? worktreeIssue : null);
+  let worktreeBlockReason = $derived(createInWorktree ? worktreeIssue : null);
   let renaming = $state<{ name: string; value: string } | null>(null);
   let menu = $state<ContextMenuRequest | null>(null);
   let nameInput = $state<HTMLInputElement | null>(null);
@@ -548,7 +554,7 @@
 
   /** 没手改过位置时：父目录 + <仓库名>-<分支名>，随分支名和所选父目录实时更新。 */
   $effect(() => {
-    const next = joinPath(worktreeParent, worktreeFolderName(opened.summary.path, branchName));
+    const next = joinPath(worktreeParent, worktreeFolderName(repoLocation, branchName));
     if (!worktreeDirTouched) worktreeDir = next;
   });
 
@@ -557,7 +563,7 @@
    * 手改过文件夹名时保留那个名字，只换父目录；否则名字继续跟随分支名。
    */
   async function chooseWorktreeParent() {
-    if (pickingWorktreeParent || writing) return;
+    if (pickingWorktreeParent || writing || remoteRepo) return;
     const repo = opened.summary.path;
     const target = splitWorktreeDir(worktreeDir);
     pickingWorktreeParent = true;
@@ -571,7 +577,7 @@
     }
     if (!picked || opened.summary.path !== repo || !creating || !createInWorktree) return;
     if (worktreeDirTouched) {
-      worktreeDir = joinPath(picked, target?.directory || worktreeFolderName(repo, branchName));
+      worktreeDir = joinPath(picked, target?.directory || worktreeFolderName(repoLocation, branchName));
     } else {
       worktreeParentPick = { repo, path: picked };
     }
@@ -583,7 +589,7 @@
   function resetWorktreeDir() {
     worktreeParentPick = { repo: opened.summary.path, path: siblingParent };
     worktreeDirTouched = false;
-    worktreeDir = joinPath(siblingParent, worktreeFolderName(opened.summary.path, branchName));
+    worktreeDir = joinPath(siblingParent, worktreeFolderName(repoLocation, branchName));
     worktreeDirInput?.focus();
   }
 
@@ -592,7 +598,7 @@
     const name = branchName.trim();
     if (!name) return;
     const target = splitWorktreeDir(worktreeDir);
-    const issue = worktreeDirIssue(worktreeDir, currentRepo.summary.path);
+    const issue = worktreeDirIssue(worktreeDir, parseRemoteRepositoryKey(currentRepo.summary.path)?.path ?? currentRepo.summary.path);
     if (issue || !target) {
       errorText = `${issue ?? "工作区位置无效"}。未创建工作区。`;
       worktreeDirInput?.focus();
@@ -615,7 +621,7 @@
   }
 
   async function createNamedBranch() {
-    if (createInWorktree && worktreeSupported) {
+    if (createInWorktree) {
       await createBranchInWorktree();
       return;
     }
@@ -1428,13 +1434,11 @@
             />
           </div>
           <div class="branch-create-switches">
-            {#if worktreeSupported}
-              <label class="switch branch-worktree" title="在新目录里检出新分支（git worktree），当前工作区和未提交改动都不动">
-                <input type="checkbox" bind:checked={createInWorktree} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-                <span>放到新工作区</span>
-              </label>
-            {/if}
-            {#if !(createInWorktree && worktreeSupported)}
+            <label class="switch branch-worktree" title="在新目录里检出新分支（git worktree），当前工作区和未提交改动都不动">
+              <input type="checkbox" bind:checked={createInWorktree} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
+              <span>放到新工作区</span>
+            </label>
+            {#if !createInWorktree}
               <label class="switch branch-checkout">
                 <input type="checkbox" bind:checked={createCheckout} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
                 <span>创建后切换过去</span>
@@ -1442,7 +1446,7 @@
             {/if}
           </div>
         </div>
-        {#if createInWorktree && worktreeSupported}
+        {#if createInWorktree}
           <div class="branch-worktree-dir" data-worktree-dir>
             <div class="branch-worktree-head">
               <label class="label" for="branch-worktree-dir">工作区位置</label>
@@ -1471,15 +1475,15 @@
                   worktreeDir = (event.currentTarget as HTMLInputElement).value;
                   worktreeDirTouched = true;
                 }}
-                placeholder="新工作区的完整路径"
+                placeholder={remoteRepo ? "新工作区在远端主机上的完整路径" : "新工作区的完整路径"}
                 autocomplete="off"
                 spellcheck="false"
               />
               <button
                 type="button"
                 class="btn btn-secondary"
-                title={writing ? BUSY_REASON : "选一个已有目录，新工作区会建在它里面"}
-                disabled={writing || pickingWorktreeParent}
+                title={remoteRepo ? "SSH 远端仓库请直接填写远端主机上的完整路径" : writing ? BUSY_REASON : "选一个已有目录，新工作区会建在它里面"}
+                disabled={writing || pickingWorktreeParent || remoteRepo}
                 aria-busy={pickingWorktreeParent ? "true" : undefined}
                 onclick={chooseWorktreeParent}
               >
@@ -1507,7 +1511,7 @@
             title={blocked ? BUSY_REASON : branchName.trim().length === 0 ? "先填写分支名称" : (worktreeBlockReason ?? undefined)}
             disabled={blocked || pickingWorktreeParent || branchName.trim().length === 0 || !!worktreeBlockReason}
           >
-            <Icon name="plus" size={14} />{createInWorktree && worktreeSupported ? "创建并打开工作区" : createCheckout ? "创建并切换" : "创建分支"}
+            <Icon name="plus" size={14} />{createInWorktree ? "创建并打开工作区" : createCheckout ? "创建并切换" : "创建分支"}
           </button>
         </div>
       </form>

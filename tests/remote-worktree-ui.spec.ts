@@ -780,6 +780,117 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(plain.submodule).toBeUndefined();
   });
 
+  it("bridges blame, context expansion and stash preview reads to the SSH host", async () => {
+    const repo = await openHost();
+    const blame = { generation: 99, path: "a.ts", ranges: [], commits: {} };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", blame });
+    expect(await api.fileBlame(keyA, "a.ts", repo.generation, 1)).toMatchObject({ generation: repo.generation, path: "a.ts" });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "fileBlame", fields: { path: "a.ts" } });
+
+    const head = "c".repeat(40);
+    port.call.mockResolvedValueOnce({ repo: "repo-a", blame: { blame, text: ["x"], revision: head, ignoreRevsAvailable: false, options: {} } });
+    const view = await api.blameView(keyA, "a.ts", head, repo.generation, 2, { ignoreWhitespace: true, detectMoves: false, ignoreRevs: false });
+    expect(view.blame.generation).toBe(repo.generation);
+    expect(view.text).toEqual(["x"]);
+    expect(port.call.mock.calls[1][0]).toMatchObject({
+      op: "blameView", fields: { path: "a.ts", revision: head, options: { ignoreWhitespace: true } },
+    });
+    port.call.mockResolvedValueOnce({ repo: "repo-a", blame: { blame, text: [], revision: null } });
+    await api.blameView(keyA, "a.ts", null, repo.generation, 3);
+    expect(port.call.mock.calls[2][0].fields).toEqual({ path: "a.ts" });
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", context: { generation: 99, path: "a.ts", startLine: 4, lines: ["l4", "l5"], totalLines: 9 } });
+    const slice = await api.diffContextLines(keyA, "a.ts", false, 4, 2, repo.generation, 4);
+    expect(slice).toMatchObject({ generation: repo.generation, startLine: 4, lines: ["l4", "l5"] });
+    expect(port.call.mock.calls[3][0]).toMatchObject({
+      op: "diffContextLines", fields: { path: "a.ts", staged: false, startLine: 4, count: 2, original: null },
+    });
+
+    const oid = "1".repeat(40);
+    port.call.mockResolvedValueOnce({ repo: "repo-a", stash: { generation: 99, oid, message: "wip", committedAt: 1, files: [] } });
+    expect(await api.stashDetail(keyA, oid, repo.generation, 5)).toMatchObject({ generation: repo.generation, oid });
+    expect(port.call.mock.calls[4][0]).toMatchObject({ op: "stashDetail", fields: { oid } });
+    port.call.mockResolvedValueOnce({ repo: "repo-a", diff: { generation: 99, path: "a.ts", hunks: [], lines: [] } });
+    expect(await api.stashFileDiff(keyA, oid, "a.ts", true, repo.generation, 6)).toMatchObject({ generation: repo.generation, path: "a.ts" });
+    expect(port.call.mock.calls[5][0].fields).toEqual({ oid, path: "a.ts", untracked: true });
+
+    // 旧组件没有这些可选能力：桥接翻成 remote_unsupported，界面提示更新组件，不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.fileBlame(keyA, "a.ts", repo.generation, 7)).rejects.toMatchObject({
+      code: "remote_unsupported", message: expect.stringContaining("更新远端组件"),
+    });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("bridges hunk/line discard and stash pop as SSH writes with receipts", async () => {
+    const repo = await openHost();
+    const after = snapshot({ generation: "g2" });
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "d1", snapshot: after });
+    const discarded = await api.discardHunks(keyA, "small.txt", false, [0], "snap-1", repo.generation, 1);
+    expect(port.call.mock.calls[0][0]).toMatchObject({
+      sessionId: "session-a", op: "discardHunks", fields: { path: "small.txt", staged: false, snapshot: "snap-1", hunks: [0] },
+    });
+    expect(discarded.generation).toBeGreaterThan(repo.generation);
+
+    const lines = [{ hunk: 0, line: 1 }] as never;
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "d2", snapshot: snapshot({ generation: "g3" }) });
+    const byLine = await api.discardLines(keyA, "small.txt", false, lines, "snap-2", discarded.generation, 2);
+    expect(port.call.mock.calls[1][0]).toMatchObject({ op: "discardLines", fields: { path: "small.txt", snapshot: "snap-2", lines } });
+
+    // 快照已变：远端整体拒绝，明确没有放弃任何内容，不留待确认记录。
+    port.call.mockResolvedValueOnce({ state: "failed", operationId: "d3", code: "stale_patch", message: "差异已变化，未写入。" });
+    await expect(api.discardHunks(keyA, "small.txt", false, [0], "old", byLine.generation, 3)).rejects.toMatchObject({ code: "stale_patch" });
+    expect(remoteRepositoryState(keyA)).toMatchObject({ pending: false });
+
+    const oid = "1".repeat(40);
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "p1", snapshot: snapshot({ generation: "g4" }),
+      stash: { generation: 100, oid, kept: false, operation: "stash", conflicted: false, conflictPaths: [], canAbortMerge: false, note: "", snapshot: {} },
+    });
+    const popped = await api.popStash(keyA, oid, byLine.generation, 4);
+    expect(port.call.mock.calls[3][0]).toMatchObject({ op: "stashPop", fields: { oid } });
+    expect(popped).toMatchObject({ kept: false, conflicted: false });
+    expect(popped.snapshot.generation).toBe(popped.generation);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("creates a linked worktree on the SSH host and removes one together with its branches from the anchor session", async () => {
+    const repo = await openHost();
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "w1", snapshot: snapshot({ generation: "g2" }),
+      worktree: { path: "/srv/repo-spike", branch: "spike", generation: 100 },
+    });
+    const created = await api.createWorktree(keyA, "spike", "main", "/srv", "repo-spike", repo.generation, 1);
+    expect(port.call.mock.calls[0][0]).toMatchObject({
+      sessionId: "session-a", op: "worktreeCreate", fields: { name: "spike", start: "main", parent: "/srv", directory: "repo-spike" },
+    });
+    expect(created).toMatchObject({ path: "/srv/repo-spike", branch: "spike" });
+
+    const target = "/srv/repo-spike";
+    const plan = { branch: "spike", branchMerged: true, remoteBranch: "origin/spike", remoteMerged: true, mergeBases: ["main"] };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", target, plan });
+    expect(await api.linkedWorktreeBranchPlan(keyA, target)).toEqual(plan);
+    expect(port.call.mock.calls[1][0]).toMatchObject({ op: "worktreeBranchPlan", fields: { target } });
+    port.call.mockResolvedValueOnce({ repo: "repo-a", target: "/srv/other", plan });
+    await expect(api.linkedWorktreeBranchPlan(keyA, target)).rejects.toMatchObject({ code: "remote_protocol" });
+
+    const preview = { target, token: "f".repeat(64), branch: "spike", head: "a".repeat(40) };
+    const removal = { branch: "spike", branchDeleted: true, remoteBranch: "origin/spike", remoteDeleted: true, removedWorktree: target };
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "w2", snapshot: snapshot({ generation: "g3" }), removal });
+    const outcome = await api.removeLinkedWorktreeWithBranches(keyA, preview, false, true, true, created.generation);
+    expect(port.call.mock.calls[3][0]).toMatchObject({
+      op: "worktreeRemoveWithBranches",
+      fields: { target, targetToken: preview.token, force: false, deleteBranch: true, deleteRemote: true },
+    });
+    expect(outcome.removal).toMatchObject({ branchDeleted: true, remoteDeleted: true });
+    expect(outcome.snapshot.generation).toBeGreaterThan(created.generation);
+
+    // 按工作区路径直接调用：要求在所属仓库核对，不再是“暂不支持”。
+    const linkedKey = remoteRepositoryKey(hostA.targetId, target);
+    await expect(api.worktreeBranchPlan(linkedKey)).rejects.toMatchObject({ message: expect.not.stringContaining("暂不支持") });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("bridges the reflog list, restore preview and reset --keep restore as optional SSH capabilities", async () => {
     const repo = await openHost();
     const head = "a".repeat(40);

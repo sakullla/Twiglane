@@ -73,7 +73,6 @@
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
   import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
   import { getRecentBranches, previousRecentBranch, recordRecentBranch, removeRecentBranch } from "./lib/recent-branches";
-  import { REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON } from "./lib/types";
   import { SUBMODULE_STATE_LABEL, submoduleRepositoryPath } from "./lib/submodule";
   import type {
     AppFailure,
@@ -1274,7 +1273,6 @@
   let blameCommandState = $derived.by<{ open: boolean; reason: string | null } | null>(() => {
     if (!opened) return null;
     if (blameRequest) return { open: true, reason: null };
-    if (remoteKey !== null) return { open: false, reason: "SSH 远端仓库暂不支持逐行追溯" };
     if (workspaceView === "files") return { open: false, reason: null };
     if (workspaceView === "review") return { open: false, reason: taskSelectedPath ? null : "先在审查目录里选中一个文件" };
     if (workspaceView === "changes") {
@@ -1903,10 +1901,6 @@
    */
   function openBlameView(path: string, revision: string | null, line: number | null, label: string | null = null) {
     if (!opened) return;
-    if (remoteKey !== null) {
-      notice("SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。", "warn");
-      return;
-    }
     taskModal = null;
     taskReturn = null;
     closeSwitcher();
@@ -5287,7 +5281,7 @@
       },
     });
     entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => openFileHistory(row.path) });
-    if (filesViewEnabled && remoteKey === null) {
+    if (filesViewEnabled) {
       const gone = row.unstaged === "deleted" || (row.unstaged === "none" && row.staged === "deleted");
       entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", disabledReason: gone ? "文件已删除，工作区里没有它" : undefined, run: () => openBlameView(row.path, null, null) });
     }
@@ -5399,6 +5393,12 @@
     void api.previewLinkedWorktreeRemoval(anchor, target.path, current.generation).then((preview) => {
       if (request === worktreeRemovalRequest && worktreeRemoval?.repo.path === repo.path) {
         worktreeRemoval = { ...worktreeRemoval, checking: false, preview };
+        // 分支预览只是附加选项：旧远端组件没有这项能力或读不到时，仍可以只删工作区。
+        void api.linkedWorktreeBranchPlan(anchor, preview.target).then((plan) => {
+          if (request === worktreeRemovalRequest && worktreeRemoval?.repo.path === repo.path && plan) {
+            worktreeRemoval = { ...worktreeRemoval, plan };
+          }
+        }).catch(() => {});
       }
     }).catch((error) => {
       if (request === worktreeRemovalRequest && worktreeRemoval?.repo.path === repo.path) {
@@ -5415,7 +5415,16 @@
     try {
       const dropBranch = Boolean(pending.plan?.branch && pending.dropBranch);
       const dropRemote = Boolean(pending.plan?.remoteBranch && pending.dropRemote);
-      if (pending.preview && pending.anchor && opened) {
+      if (pending.preview && pending.anchor && opened && (dropBranch || dropRemote)) {
+        const outcome = await api.removeLinkedWorktreeWithBranches(
+          pending.anchor, pending.preview, pending.force, dropBranch, dropRemote, opened.generation,
+        );
+        applySnapshot(outcome.snapshot);
+        recent = recent.filter((repo) => repo.path !== pending.repo.path);
+        worktreeRemoval = null;
+        notice(...worktreeRemovalNotice(pending.repo.name, outcome.removal, dropBranch, dropRemote));
+        return;
+      } else if (pending.preview && pending.anchor && opened) {
         applySnapshot(await api.removeLinkedWorktree(pending.anchor, pending.preview, pending.force, opened.generation));
         recent = recent.filter((repo) => repo.path !== pending.repo.path);
       } else if (dropBranch || dropRemote) {
@@ -5442,7 +5451,7 @@
   }
 
   /** 删除工作区并处理分支后的说明：成功的部分一句话，没完成的部分如实说原因。 */
-  function worktreeRemovalNotice(name: string, outcome: WorktreeRemoval, dropBranch: boolean, dropRemote: boolean): [string, "warn"?] {
+  function worktreeRemovalNotice(name: string, outcome: Omit<WorktreeRemoval, "recent">, dropBranch: boolean, dropRemote: boolean): [string, "warn"?] {
     const done: string[] = [`已删除工作区 ${name}`];
     const problems: string[] = [];
     if (dropRemote && outcome.remoteBranch) {
@@ -6496,7 +6505,7 @@
       onNotice={notice}
       onCommand={runFromSwitcher}
       onCreateBranch={runBranchCreate}
-      onCreateWorktree={isRemoteRepositoryKey(opened.summary.path) ? undefined : (name) => runBranchCreate(undefined, name, true)}
+      onCreateWorktree={(name) => runBranchCreate(undefined, name, true)}
       onDeleteBranch={runBranchDelete}
       onMergeBranch={(name) => {
         closeSwitcher();
@@ -6796,7 +6805,7 @@
                   onStageHunk={stageHunkOf}
                   onFullFile={setFullFile}
                   onFileHistory={openFileHistory}
-                  onBlame={remoteKey === null ? (path, target) => blameWorktreeLine(path, target) : undefined}
+                  onBlame={(path, target) => blameWorktreeLine(path, target)}
                   onCopyPath={(path) => void copyText(path, "文件路径")}
                   onCopyText={(text, what) => void copyText(text, what)}
                   onResolve={(path) => openConflict(path)}
@@ -6821,12 +6830,11 @@
                   onDiscardHunk={selected && diff ? (hunk) => discardHunkOf(selected!, diff!, hunk) : undefined}
                   onDiscardLines={selected && diff ? (lines) => discardLinesOf(selected!, diff!, lines) : undefined}
                   untracked={selected ? (filesByPath.get(selected.path)?.untracked ?? false) : false}
-                  discardBlockedReason={remoteKey ? REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON : null}
                   onExpandContext={selected && !filesByPath.get(selected.path)?.untracked ? expandDiffContext : undefined}
                   hunksStageableReason={diff?.hunksStageableReason ?? null}
                   onLoadMore={loadMoreDiff}
                   onFileHistory={openFileHistory}
-                  onBlame={remoteKey === null && selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path, target) => blameWorktreeLine(path, target) : undefined}
+                  onBlame={selected && filesByPath.get(selected.path)?.unstaged !== "deleted" && !(selected.side === "staged" && filesByPath.get(selected.path)?.staged === "deleted") ? (path, target) => blameWorktreeLine(path, target) : undefined}
                   onReadDocument={openDocument}
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
@@ -6923,7 +6931,7 @@
                   onFilePath={openFileHistory}
                   onRevealFile={(path) => void revealInFolder(path)}
                   onReadDocument={openDocument}
-                  onBlame={remoteKey === null ? (path, revision, line, label) => openBlameView(path, revision, line, label) : undefined}
+                  onBlame={(path, revision, line, label) => openBlameView(path, revision, line, label)}
                   onOpenReflog={() => runCommand("task.reflog")}
                   onInteractiveRebase={openInteractiveRebase}
                   onClearFile={() => (historyPath = null)}
@@ -6964,7 +6972,7 @@
                 onNotice={notice}
                 onFailure={announceTaskFailure}
                 onFileHistory={openFileHistory}
-                onBlameFile={remoteKey === null ? (path, revision = null, line = null, label = null) => openBlameView(path, revision, line, label) : undefined}
+                onBlameFile={(path, revision = null, line = null, label = null) => openBlameView(path, revision, line, label)}
                 onCopyPath={(path) => void copyText(path, "相对路径")}
                 onReadDocument={openDocument}
                 onFileNav={(nav) => (taskNav = nav)}

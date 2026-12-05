@@ -2,9 +2,7 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid, stashPathBadge } from "../history";
-  import { isRemoteRepositoryKey } from "../remote-worktree";
   import {
-    REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
     type DiffResponse,
     type OpenedRepository,
     type StashApplyResult,
@@ -78,7 +76,6 @@
   let detailToken = 0;
   let fileDiffToken = 0;
 
-  let isRemoteRepo = $derived(isRemoteRepositoryKey(opened.summary.path));
   let preview = $derived(stash?.preview ?? null);
   let filteredRecords = $derived.by(() => {
     const records = stash?.records ?? [];
@@ -687,7 +684,7 @@
                   class="stash-record-toggle"
                   aria-expanded={isExpanded}
                   aria-label={isExpanded ? `收起临时保存 ${shortOid(record.oid)} 预览` : `预览临时保存 ${shortOid(record.oid)} 内容`}
-                  title={isRemoteRepo ? REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON : isExpanded ? "收起内容预览" : "展开查看变更文件与只读差异"}
+                  title={isExpanded ? "收起内容预览" : "展开查看变更文件与只读差异"}
                   onclick={() => void togglePreview(record)}
                 >
                   <span class="sr-chevron"><Icon name="chevron-right" size={13} class={isExpanded ? "rot90" : ""} /></span>
@@ -706,8 +703,8 @@
                     type="button"
                     class="btn btn-secondary btn-sm"
                     data-stash-pop
-                    title={isRemoteRepo ? REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON : disabled || busy ? BUSY_REASON : "恢复到工作区；若无冲突则自动删除此记录，发生冲突时保留记录"}
-                    disabled={disabled || busy || isRemoteRepo}
+                    title={disabled || busy ? BUSY_REASON : "恢复到工作区；若无冲突则自动删除此记录，发生冲突时保留记录"}
+                    disabled={disabled || busy}
                     onclick={() => pop(record.oid)}
                   >恢复并删除</button>
                   <button

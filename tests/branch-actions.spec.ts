@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
   repoHeads: vi.fn(),
   removeWorktree: vi.fn(),
   createWorktree: vi.fn(),
+  openLinkedWorktree: vi.fn(),
+  linkedWorktreeHeads: vi.fn(),
 }));
 const pickDirectory = vi.hoisted(() => vi.fn());
 
@@ -239,7 +241,7 @@ describe("分支右键菜单", () => {
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("当前工作区没有切换"));
   });
 
-  it("工作区位置可以改；远端仓库不提供新工作区选项", async () => {
+  it("工作区位置可以改；SSH 远端仓库同样可以放到新工作区（填写远端完整路径）", async () => {
     api.createWorktree.mockResolvedValue({ path: "D:/elsewhere/wt", branch: "spike", generation: 5 });
     api.openRepository.mockResolvedValue(opened);
     const view = render(BranchDialog, {
@@ -264,7 +266,22 @@ describe("分支右键菜单", () => {
     });
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
     await fireEvent.click(screen.getByRole("button", { name: "新建分支" }));
-    expect(screen.queryByRole("checkbox", { name: "放到新工作区" })).toBeNull();
+    await fireEvent.click(screen.getByRole("checkbox", { name: "放到新工作区" }));
+    // 默认位置按远端主机上的真实路径拼：放在仓库旁边；本机文件夹选择器选不到远端目录。
+    const location = screen.getByLabelText("工作区位置") as HTMLInputElement;
+    expect(location.value).toBe("/repo-worktree");
+    const pick = screen.getByRole("button", { name: /选择目录/ }) as HTMLButtonElement;
+    expect(pick.disabled).toBe(true);
+    expect(pick.getAttribute("title")).toContain("远端主机上的完整路径");
+    await fireEvent.input(screen.getByLabelText("新建分支"), { target: { value: "spike" } });
+    expect(location.value).toBe("/repo-spike");
+    api.createWorktree.mockResolvedValueOnce({ path: "/repo-spike", branch: "spike", generation: 5 });
+    api.openLinkedWorktree.mockResolvedValueOnce(opened);
+    await fireEvent.click(screen.getByRole("button", { name: /创建并打开工作区/ }));
+    await waitFor(() => expect(api.createWorktree).toHaveBeenLastCalledWith("ssh://host/repo", "spike", "feature/ui", "/", "repo-spike", 4, 7));
+    // 新工作区在同一主机上由所属仓库的会话打开，不当作本机路径。
+    await waitFor(() => expect(api.openLinkedWorktree).toHaveBeenCalledWith("ssh://host/repo", "/repo-spike"));
+    expect(pickDirectory).not.toHaveBeenCalled();
   });
 
   it("选择目录：新工作区建在所选目录里，文件夹名继续跟随分支名，下次沿用该目录", async () => {

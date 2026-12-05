@@ -129,6 +129,19 @@ pub const CAPABILITIES: &[&str] = &[
     "worktreeRemove",
     "worktreeRemovalPreview",
     "worktreeRemoveTarget",
+    // SSH 远端补齐（可选能力）：逐行追溯、按块/行放弃、展开上下文、临时保存预览与恢复并删除、
+    // 新建工作区、删除工作区并删分支。读取只读，写入带回执。
+    "fileBlame",
+    "blameView",
+    "discardHunks",
+    "discardLines",
+    "diffContextLines",
+    "stashDetail",
+    "stashFileDiff",
+    "stashPop",
+    "worktreeCreate",
+    "worktreeBranchPlan",
+    "worktreeRemoveWithBranches",
     // 文件树、正文与资源、文档来源、路径/全文搜索、内容版本（T3）
     "directory",
     "fileContent",

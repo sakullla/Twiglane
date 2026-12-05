@@ -36,12 +36,7 @@ import {
 } from "./remote-worktree";
 import { submoduleDiffFromPatch } from "./submodule";
 import { TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT } from "./terminal";
-import {
-  REMOTE_CONTEXT_EXPAND_UNSUPPORTED_REASON,
-  REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON,
-  REMOTE_HUNKS_UNSTAGEABLE_REASON,
-  REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
-} from "./types";
+import { REMOTE_HUNKS_UNSTAGEABLE_REASON } from "./types";
 import type {
   BatchDeleteResult,
   BranchState,
@@ -262,6 +257,8 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   "discard", "branchDelete", "tagDelete", "deleteRemoteBranch", "remoteRemove", "stashDelete",
   "mergeAbort", "undoCommit", "reflogRestore", "interactiveRebaseStart", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
   "resolveConflict", "stashApply", "revert", "amendCommit",
+  // SSH 远端补齐的写入：放弃按块/行、恢复并删除、删工作区（带分支）不换代次；新建工作区的起点同 branchCreate 带 start。
+  "discardHunks", "discardLines", "stashPop", "worktreeCreate", "worktreeRemoveWithBranches",
 ]);
 
 /** agent 的 change 事件最多列出这么多条路径：列满时清单可能被截断，不能据此归属获取。 */
@@ -2991,6 +2988,9 @@ export async function closeRemoteRepository(key: string): Promise<void> {
   await closeRemoteSession(session, "cancelled");
 }
 
+/** 按路径调用附属工作区删除时的说明：SSH 工作区要由所属仓库的会话核对删除预览。 */
+const LINKED_WORKTREE_ANCHOR_REASON = "请在所属 SSH 仓库核对这棵工作区的删除预览。";
+
 export interface LinkedWorktreeRemoval {
   target: string;
   token: string;
@@ -3050,6 +3050,38 @@ async function removeLinkedWorktree(anchor: string, preview: LinkedWorktreeRemov
     target: preview.target, targetToken: preview.token, force,
   });
   return remoteStatus(snapshot, session.generation);
+}
+
+/** 删除前的分支预览：由所属仓库的会话读取同一仓库另一棵附属工作区检出的分支与同名远程分支。 */
+async function linkedWorktreeBranchPlan(anchor: string, target: string): Promise<WorktreeBranchPlan> {
+  const session = remoteSession(anchor);
+  const result = await remoteBridgeRead(session, "worktreeBranchPlan", { target });
+  if (typeof result.target !== "string" || !sameRemoteWorktreePath(result.target, target)) {
+    throw remoteError("remote_protocol", "远端返回了另一棵工作区的分支预览。");
+  }
+  return bridgeField<WorktreeBranchPlan>(result, "plan");
+}
+
+/** 远端「删除工作区并删分支」的结果：分支各步骤的成败与删除后的状态。最近列表由后端同步移除。 */
+export interface LinkedWorktreeRemovalOutcome {
+  removal: Omit<WorktreeRemoval, "recent">;
+  snapshot: StatusSnapshot;
+}
+
+async function removeLinkedWorktreeWithBranches(
+  anchor: string,
+  preview: LinkedWorktreeRemoval,
+  force: boolean,
+  deleteBranch: boolean,
+  deleteRemote: boolean,
+  generation: number,
+): Promise<LinkedWorktreeRemovalOutcome> {
+  const session = remoteBridgeSession(anchor, generation);
+  const result = await remoteBridgeWriteResult(session, generation, "worktreeRemoveWithBranches", {
+    target: preview.target, targetToken: preview.token, force, deleteBranch, deleteRemote,
+  });
+  const removal = bridgeField<Omit<WorktreeRemoval, "recent">>(result, "removal");
+  return { removal, snapshot: remoteStatus(result.snapshot, session.generation) };
 }
 
 async function openLinkedWorktree(anchor: string, target: string, feedback?: RemoteOpenFeedback): Promise<OpenedRepository> {
@@ -3113,6 +3145,8 @@ const apiExtras = {
   linkedWorktreeOverview,
   previewLinkedWorktreeRemoval,
   removeLinkedWorktree,
+  linkedWorktreeBranchPlan,
+  removeLinkedWorktreeWithBranches,
   openLinkedWorktree,
   openRemoteProjectRepository,
 };
@@ -3631,14 +3665,24 @@ const remoteOverrides: Record<string, unknown> = {
     return { ...page, generation: session.generation };
   },
 
+  /** 逐行追溯（可选能力）：旧组件没有时后端翻成 remote_unsupported，提示更新远端组件。 */
   async fileBlame(path: string, relative: string, generation: number, requestId: number): Promise<FileBlame> {
     if (!isRemoteRepositoryKey(path)) return apiBase.fileBlame(path, relative, generation, requestId);
-    throw remoteError("remote_unsupported", "SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。");
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "fileBlame", { path: relative });
+    return { ...bridgeField<FileBlame>(result, "blame"), generation: session.generation };
   },
 
   async blameView(path: string, relative: string, revision: string | null, generation: number, requestId: number, options?: BlameOptions): Promise<BlameView> {
     if (!isRemoteRepositoryKey(path)) return apiBase.blameView(path, relative, revision, generation, requestId, options);
-    throw remoteError("remote_unsupported", "SSH 远端仓库暂不支持逐行追溯，可在远端终端里运行 git blame。");
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { path: relative };
+    if (revision) fields.revision = revision;
+    if (options) fields.options = { ...options };
+    const result = await remoteBridgeRead(session, "blameView", fields);
+    const view = bridgeField<BlameView>(result, "blame");
+    // 代次在内层 blame 上：换成本会话的数值代次，旧响应比较与其它仓库一致。
+    return { ...view, blame: { ...view.blame, generation: session.generation } };
   },
 
   async commitDetail(
@@ -4192,14 +4236,18 @@ const remoteOverrides: Record<string, unknown> = {
     return remoteGitResult(session, generation, "stashApply", "stash", { oid });
   },
 
+  /** 恢复并删除（可选能力）：无冲突时删除记录，有冲突时保留记录，与本机同一份实现。 */
   async popStash(path: string, oid: string, generation: number, requestId: number): Promise<StashApplyResult> {
     if (!isRemoteRepositoryKey(path)) return apiBase.popStash(path, oid, generation, requestId);
-    throw remoteError("remote_unsupported", REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON, generation);
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "stashPop", "stash", { oid });
   },
 
   async stashDetail(path: string, oid: string, generation: number, requestId: number): Promise<StashDetail> {
     if (!isRemoteRepositoryKey(path)) return apiBase.stashDetail(path, oid, generation, requestId);
-    throw remoteError("remote_unsupported", REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON, generation);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "stashDetail", { oid });
+    return { ...bridgeField<StashDetail>(result, "stash"), generation: session.generation };
   },
 
   async stashFileDiff(
@@ -4216,7 +4264,13 @@ const remoteOverrides: Record<string, unknown> = {
     if (!isRemoteRepositoryKey(path)) {
       return apiBase.stashFileDiff(path, oid, relative, untracked, generation, requestId, original, offset, limit);
     }
-    throw remoteError("remote_unsupported", REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON, generation);
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { oid, path: relative, untracked };
+    if (original) fields.original = original;
+    if (offset) fields.offset = offset;
+    if (limit) fields.limit = limit;
+    const result = await remoteBridgeRead(session, "stashFileDiff", fields);
+    return { ...bridgeField<DiffResponse>(result, "diff"), generation: session.generation };
   },
 
   async deleteStash(
@@ -4456,17 +4510,41 @@ const remoteOverrides: Record<string, unknown> = {
 
   async removeWorktree(path: string, force: boolean, requestId: number): Promise<RecentRepo[]> {
     if (!isRemoteRepositoryKey(path)) return apiBase.removeWorktree(path, force, requestId);
-    throw remoteError("remote_unsupported", "请在所属 SSH 仓库核对这棵工作区的删除预览。");
+    throw remoteError("remote_unsupported", LINKED_WORKTREE_ANCHOR_REASON);
   },
 
+  /**
+   * SSH 附属工作区的分支预览与「删除并删分支」由所属仓库的会话执行（核对同一 common Git dir 与删除令牌）：
+   * 用 linkedWorktreeBranchPlan / removeLinkedWorktreeWithBranches，不按工作区路径另开会话。
+   */
   async worktreeBranchPlan(path: string): Promise<WorktreeBranchPlan> {
     if (!isRemoteRepositoryKey(path)) return apiBase.worktreeBranchPlan(path);
-    throw remoteError("remote_unsupported", "远端工作区暂不支持顺手删除分支。");
+    throw remoteError("remote_unsupported", LINKED_WORKTREE_ANCHOR_REASON);
   },
 
   async removeWorktreeWithBranches(path: string, force: boolean, deleteBranch: boolean, deleteRemote: boolean, requestId: number): Promise<WorktreeRemoval> {
     if (!isRemoteRepositoryKey(path)) return apiBase.removeWorktreeWithBranches(path, force, deleteBranch, deleteRemote, requestId);
-    throw remoteError("remote_unsupported", "远端工作区暂不支持顺手删除分支。");
+    throw remoteError("remote_unsupported", LINKED_WORKTREE_ANCHOR_REASON);
+  },
+
+  /**
+   * 新建分支并放进新的附属工作区（可选能力）：parent 是远端绝对路径，返回的 path 也是远端路径，
+   * 由 openLinkedWorktree 在同一主机上打开。
+   */
+  async createWorktree(
+    path: string,
+    name: string,
+    start: string,
+    parent: string,
+    directory: string,
+    generation: number,
+    requestId: number,
+  ): Promise<CreatedWorktree> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.createWorktree(path, name, start, parent, directory, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeWriteResult(session, generation, "worktreeCreate", { name, start, parent, directory });
+    const created = bridgeField<CreatedWorktree>(result, "worktree");
+    return { ...created, generation: session.generation };
   },
 
   async stageHunks(
@@ -4520,7 +4598,9 @@ const remoteOverrides: Record<string, unknown> = {
     if (!isRemoteRepositoryKey(path)) {
       return apiBase.diffContextLines(path, relative, staged, startLine, count, generation, requestId, original);
     }
-    throw remoteError("remote_unsupported", REMOTE_CONTEXT_EXPAND_UNSUPPORTED_REASON, generation);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "diffContextLines", { path: relative, original, staged, startLine, count });
+    return { ...bridgeField<DiffContextSlice>(result, "context"), generation: session.generation };
   },
 
   async discardHunks(
@@ -4536,7 +4616,11 @@ const remoteOverrides: Record<string, unknown> = {
     if (!isRemoteRepositoryKey(path)) {
       return apiBase.discardHunks(path, relative, staged, hunks, snapshot, generation, requestId, original);
     }
-    throw remoteError("remote_unsupported", REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON, generation);
+    // 与 patch 同一份快照令牌：差异读取后文件又变了，远端整体拒绝，不放弃任何内容。
+    const session = remoteBridgeSession(path, generation);
+    return remoteStatus(await remoteBridgeWrite(session, generation, "discardHunks", {
+      path: relative, original, staged, snapshot, hunks,
+    }), session.generation);
   },
 
   async discardLines(
@@ -4552,7 +4636,10 @@ const remoteOverrides: Record<string, unknown> = {
     if (!isRemoteRepositoryKey(path)) {
       return apiBase.discardLines(path, relative, staged, lines, snapshot, generation, requestId, original);
     }
-    throw remoteError("remote_unsupported", REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON, generation);
+    const session = remoteBridgeSession(path, generation);
+    return remoteStatus(await remoteBridgeWrite(session, generation, "discardLines", {
+      path: relative, original, staged, snapshot, lines,
+    }), session.generation);
   },
 
   async commitAndPush(

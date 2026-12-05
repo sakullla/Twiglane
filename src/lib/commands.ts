@@ -1,5 +1,4 @@
 import { hasCommitSummary } from "./ui";
-import { isRemoteRepositoryKey } from "./remote-worktree";
 import type { IconName } from "./icons";
 import { ALT_LABEL, MODIFIER_LABEL } from "./brand";
 import type { CommandView, RecentRepo, TaskModal, Theme } from "./types";
@@ -127,8 +126,6 @@ export interface CommandSpec {
 }
 
 const hasRepo = (state: CommandState) => state.hasRepo;
-/** 新建附属工作区只支持本机仓库：与分支对话框里「放到新工作区」开关的可见条件同源。 */
-export const REMOTE_WORKTREE_REASON = "远端仓库暂不支持新建工作区";
 const hasRepoReason = () => "先打开一个仓库";
 /** 文件视图的入口：要有仓库，并且没在设置里关闭文件视图。 */
 export const FILES_VIEW_OFF = "文件视图已在设置里关闭";
@@ -612,8 +609,9 @@ const TASK_COMMANDS: CommandSpec[] = [
     group: "任务",
     title: "新建工作区",
     hint: "在新目录里检出新分支（git worktree），当前工作区不动",
-    available: (state) => state.hasRepo && !isRemoteRepositoryKey(state.currentRepoPath),
-    reason: (state) => (state.hasRepo ? REMOTE_WORKTREE_REASON : "先打开一个仓库"),
+    // SSH 远端仓库同样可用：由远端组件在远端主机上创建（旧组件提示更新）。
+    available: hasRepo,
+    reason: hasRepoReason,
   },
   {
     id: "task.branch",

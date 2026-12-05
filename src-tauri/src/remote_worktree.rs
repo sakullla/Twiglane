@@ -2030,6 +2030,12 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "cancelRemote",
     "worktrees",
     "worktreeRemovalPreview",
+    "worktreeBranchPlan",
+    "fileBlame",
+    "blameView",
+    "diffContextLines",
+    "stashDetail",
+    "stashFileDiff",
     "directory",
     "fileContent",
     "filePreview",
@@ -2089,7 +2095,12 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "checkoutCommit",
     "amendCommit",
     "discard",
+    "discardHunks",
+    "discardLines",
+    "stashPop",
+    "worktreeCreate",
     "worktreeRemoveTarget",
+    "worktreeRemoveWithBranches",
     "editSave",
     "ignorePath",
     "createEntry",
@@ -2114,6 +2125,18 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "interactiveRebaseStart",
     "submoduleList",
     "submoduleUpdate",
+    // SSH 远端补齐：逐行追溯、按块/行放弃、展开上下文、临时保存预览与恢复并删除、新建工作区、删除工作区并删分支。
+    "fileBlame",
+    "blameView",
+    "discardHunks",
+    "discardLines",
+    "diffContextLines",
+    "stashDetail",
+    "stashFileDiff",
+    "stashPop",
+    "worktreeCreate",
+    "worktreeBranchPlan",
+    "worktreeRemoveWithBranches",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2351,7 +2374,7 @@ pub async fn remote_worktree_call(
             fields.insert("known".into(), json!(known.into_iter().take(400).collect::<Vec<_>>()));
             bridge_call(&state, request).await
         }
-        "worktreeRemoveTarget" => {
+        "worktreeRemoveTarget" | "worktreeRemoveWithBranches" => {
             let target = state.session(&request.session_id)?.target.target_id.clone();
             let path = request.fields["target"].as_str().map(str::to_owned);
             let result = bridge_call(&state, request).await?;
@@ -2817,7 +2840,9 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "deleteEntries" => Some("delete"),
         "commit" => Some("commit"),
         "mergeStart" | "mergeComplete" | "mergeAbort" | "resolveConflict" => Some("merge"),
-        "stashSave" | "stashApply" | "stashDelete" => Some("stash"),
+        "stashSave" | "stashApply" | "stashPop" | "stashDelete" => Some("stash"),
+        "worktreeCreate" => Some("worktree"),
+        "worktreeRemoveWithBranches" => Some("removal"),
         "cherryPick" => Some("cherryPick"),
         "revert" => Some("revert"),
         "undoCommit" => Some("undo"),
@@ -3661,6 +3686,30 @@ input.on("line", line => {
         assert_eq!(required.code, "unsupported_op");
         assert_eq!(remote_error("lease_rejected").code, "lease_rejected");
         assert!(remote_error("lease_rejected").message.contains("未覆盖"));
+    }
+
+    #[test]
+    fn ssh_parity_ops_are_optional_bridge_capabilities() {
+        for op in ["fileBlame", "blameView", "diffContextLines", "stashDetail", "stashFileDiff", "worktreeBranchPlan"] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op} 是只读桥接");
+        }
+        for op in ["discardHunks", "discardLines", "stashPop", "worktreeCreate", "worktreeRemoveWithBranches"] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Write)), "{op} 是带回执的写入");
+        }
+        for op in [
+            "fileBlame", "blameView", "discardHunks", "discardLines", "diffContextLines", "stashDetail",
+            "stashFileDiff", "stashPop", "worktreeCreate", "worktreeBranchPlan", "worktreeRemoveWithBranches",
+        ] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported");
+            assert!(missing.message.contains("更新远端组件"), "{op}: {}", missing.message);
+        }
+        // 完成后把结果 DTO 带回界面：恢复并删除的 stash 结果、新工作区位置、分支处理结果。
+        assert_eq!(write_result_field("stashPop"), Some("stash"));
+        assert_eq!(write_result_field("worktreeCreate"), Some("worktree"));
+        assert_eq!(write_result_field("worktreeRemoveWithBranches"), Some("removal"));
+        assert_eq!(write_result_field("discardHunks"), None, "按块放弃只回新状态");
     }
 
     #[test]

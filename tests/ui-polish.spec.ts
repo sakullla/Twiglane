@@ -37,11 +37,6 @@ import type { ReviewSourceEntry } from "../src/lib/review-actions.svelte";
 import type { ReviewComment, StaleCommentBatch } from "../src/lib/review-comments.svelte";
 import { reviewCompletion } from "../src/lib/review-completion";
 import type { DiffResponse, FileChange, OpenedRepository, StashState } from "../src/lib/types";
-import {
-  REMOTE_CONTEXT_EXPAND_UNSUPPORTED_REASON,
-  REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON,
-  REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
-} from "../src/lib/types";
 
 const styles = path.resolve(__dirname, "../src/styles");
 /** 去掉注释后的样式文本：只按真实规则判定。 */
@@ -595,32 +590,25 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(screen.queryByRole("button", { name: "重新读取这条记录" })).toBeNull();
     });
 
-    it("远端 SSH 仓库对新增补丁/上下文/Stash 扩展命令明确返回中文限制说明", async () => {
-      const remoteKey = "ssh://host-1/srv/app";
-      await expect(api.diffContextLines(remoteKey, "a.ts", false, 1, 20, 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_CONTEXT_EXPAND_UNSUPPORTED_REASON,
-      });
-      await expect(api.discardHunks(remoteKey, "a.ts", false, [0], "snap", 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON,
-      });
-      await expect(api.discardLines(remoteKey, "a.ts", false, [], "snap", 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON,
-      });
-      await expect(api.stashDetail(remoteKey, "a".repeat(40), 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
-      });
-      await expect(api.stashFileDiff(remoteKey, "a".repeat(40), "a.ts", false, 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
-      });
-      await expect(api.popStash(remoteKey, "a".repeat(40), 1, 1)).rejects.toMatchObject({
-        code: "remote_unsupported",
-        message: REMOTE_STASH_EXTENDED_UNSUPPORTED_REASON,
-      });
+    it("SSH 远端仓库不再有逐行追溯、按块/行放弃、展开上下文、临时保存预览/恢复并删除与工作区的“暂不支持”分支", () => {
+      // 这些操作改由远端组件的可选能力提供：旧组件缺少能力时由桥接回 remote_unsupported（「请更新远端组件」），
+      // 界面不再预先按「远端仓库」关掉入口。能力缺失的行为见 remote-worktree-ui.spec.ts。
+      const source = (file: string) => readFileSync(path.resolve(__dirname, "..", file), "utf8");
+      for (const file of [
+        "src/App.svelte",
+        "src/lib/api.ts",
+        "src/lib/types.ts",
+        "src/lib/commands.ts",
+        "src/lib/components/StashPanel.svelte",
+        "src/lib/components/BranchDialog.svelte",
+        "src/lib/components/FileTree.svelte",
+      ]) {
+        const text = source(file);
+        expect(text, file).not.toMatch(/暂不支持(逐行追溯|按块|按段展开|预览临时保存|新建工作区|顺手删除分支)/);
+        expect(text, file).not.toContain("REMOTE_WORKTREE_REASON");
+        expect(text, file).not.toMatch(/REMOTE_(DISCARD_PATCH|CONTEXT_EXPAND|STASH_EXTENDED)_UNSUPPORTED_REASON/);
+      }
+      expect(source("src/lib/components/StashPanel.svelte")).not.toContain("isRemoteRepositoryKey");
     });
 
     it("展开预览文件清单统一使用 .st 状态徽标而非未定义的 .badge.status-*", async () => {

@@ -612,7 +612,7 @@
           id: "blame",
           label: "逐行追溯（Blame）",
           icon: "user",
-          disabledReason: row.deleted ? "文件已删除，工作区里没有它" : remote ? "SSH 远端仓库暂不支持逐行追溯" : undefined,
+          disabledReason: row.deleted ? "文件已删除，工作区里没有它" : undefined,
           run: () => onBlame?.(row.path),
         });
       }

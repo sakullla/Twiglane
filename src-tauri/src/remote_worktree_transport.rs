@@ -374,14 +374,20 @@ impl AgentTransport {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).failure.is_none()
     }
 
+    pub(crate) fn wait_stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut stopped = self.stopped.clone();
+        async move {
+            let _ = stopped.wait_for(|value| *value).await;
+        }
+    }
+
     pub async fn close(&self) {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .close(disconnected());
         self.stop.send_replace(true);
-        let mut stopped = self.stopped.clone();
-        let _ = stopped.wait_for(|value| *value).await;
+        self.wait_stopped().await;
     }
 }
 

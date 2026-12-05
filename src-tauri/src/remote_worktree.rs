@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tauri::{ipc::Channel, AppHandle, Runtime, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::change_request;
@@ -1838,10 +1839,13 @@ impl Browse {
         *self.last_used.lock().unwrap() = Instant::now();
     }
 
+    fn idle_deadline(&self) -> Instant {
+        *self.last_used.lock().unwrap() + BROWSE_IDLE_TIMEOUT
+    }
+
     /// 传输已断开，或超过空闲时限没有列举：应当回收。
     fn expired(&self, now: Instant) -> bool {
-        !self.agent.is_connected()
-            || now.saturating_duration_since(*self.last_used.lock().unwrap()) >= BROWSE_IDLE_TIMEOUT
+        !self.agent.is_connected() || now >= self.idle_deadline()
     }
 }
 
@@ -1849,8 +1853,6 @@ impl Browse {
 const MAX_BROWSE_SESSIONS: usize = 4;
 /// 浏览会话的空闲时限：这么久没有列举就关闭传输并移除。
 const BROWSE_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// 后台检查空闲会话的间隔。
-const BROWSE_REAP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1939,7 +1941,7 @@ impl RemoteWorktrees {
     }
 
     /// 把建好的传输登记为浏览会话；组件不支持列目录时如实拒绝并关闭传输。
-    async fn adopt_browse(&self, established: Established) -> Result<Value> {
+    async fn adopt_browse(self: &Arc<Self>, established: Established) -> Result<Value> {
         let Established { agent, session_dir, hello, .. } = established;
         let supported = hello["capabilities"].as_array()
             .is_some_and(|capabilities| capabilities.iter().any(|value| value.as_str() == Some("listDirectory")));
@@ -1953,20 +1955,20 @@ impl RemoteWorktrees {
         self.reap_browses(Instant::now()).await;
         let browse_id = Uuid::new_v4().to_string();
         let browse = Arc::new(Browse { agent, _session_dir: session_dir, last_used: Mutex::new(Instant::now()) });
-        spawn_browse_idle_reaper(Arc::downgrade(&browse));
-        let rejected = {
+        let accepted = {
             let mut browses = self.browses.lock().unwrap();
             if browses.len() >= MAX_BROWSE_SESSIONS {
-                Some(browse)
+                false
             } else {
-                browses.insert(browse_id.clone(), browse);
-                None
+                browses.insert(browse_id.clone(), Arc::clone(&browse));
+                true
             }
         };
-        if let Some(browse) = rejected {
+        if !accepted {
             browse.agent.close().await;
             return Err(browse_busy());
         }
+        self.spawn_browse_reaper(browse_id.clone(), &browse);
         Ok(json!({"kind":"browse", "browseId":browse_id}))
     }
 
@@ -1975,9 +1977,12 @@ impl RemoteWorktrees {
         if path.as_deref().is_some_and(|path| !valid_path(path, true)) {
             return Err(AppError::new("invalid_path", "请选择有效的远端绝对目录。"));
         }
-        self.reap_browses(Instant::now()).await;
-        let browse = self.browses.lock().unwrap().get(browse_id).cloned().ok_or_else(browse_closed)?;
-        browse.touch();
+        let browse = {
+            let browses = self.browses.lock().unwrap();
+            let browse = browses.get(browse_id).filter(|browse| !browse.expired(Instant::now())).ok_or_else(browse_closed)?;
+            browse.touch();
+            Arc::clone(browse)
+        };
         let mut fields = json!({"showHidden": show_hidden});
         if let Some(path) = &path {
             fields["path"] = json!(path);
@@ -2011,24 +2016,36 @@ impl RemoteWorktrees {
             browse.agent.close().await;
         }
     }
-}
 
-/// 后台按间隔检查一个浏览会话：空闲超时后关闭传输（登记由下一次浏览操作的回收移除）。
-/// 会话已被关闭或释放时结束。
-fn spawn_browse_idle_reaper(browse: std::sync::Weak<Browse>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(BROWSE_REAP_INTERVAL).await;
-            let Some(browse) = browse.upgrade() else { return };
-            if !browse.agent.is_connected() {
+    /// 超时或断开后移出登记，使传输和私有会话目录都能释放。
+    fn spawn_browse_reaper(self: &Arc<Self>, browse_id: String, browse: &Browse) {
+        let state = Arc::downgrade(self);
+        let stopped = browse.agent.wait_stopped();
+        let mut deadline = browse.idle_deadline();
+        tokio::spawn(async move {
+            tokio::pin!(stopped);
+            loop {
+                let disconnected = tokio::select! {
+                    _ = &mut stopped => true,
+                    _ = tokio::time::sleep_until(deadline) => false,
+                };
+                let Some(state) = state.upgrade() else { return };
+                let expired = {
+                    let mut browses = state.browses.lock().unwrap();
+                    let Some(browse) = browses.get(&browse_id) else { return };
+                    deadline = browse.idle_deadline();
+                    if !disconnected && Instant::now() < deadline {
+                        continue;
+                    }
+                    browses.remove(&browse_id)
+                };
+                if let Some(browse) = expired {
+                    browse.agent.close().await;
+                }
                 return;
             }
-            if browse.expired(Instant::now()) {
-                browse.agent.close().await;
-                return;
-            }
-        }
-    });
+        });
+    }
 }
 
 /// 为目录浏览建立 SSH 传输并握手，不打开任何仓库。需要首次安装组件时返回
@@ -5043,7 +5060,7 @@ esac
         let store = AppStore::open(root.join("state.json"));
         let ssh = RemoteSsh::with_exec(artifacts, root.join("unused"), Vec::new());
         let access = V2Access { store: &store, ssh: &ssh, v2_dir: None };
-        let state = RemoteWorktrees::new(root.join("data"));
+        let state = Arc::new(RemoteWorktrees::new(root.join("data")));
         let mut request = BrowseOpenRequest {
             request_id: Uuid::new_v4().to_string(),
             target_id: "host-a".into(),
@@ -5137,13 +5154,15 @@ esac
         let transport = Arc::clone(state.browses.lock().unwrap().get(&idle).unwrap());
         assert_eq!(state.reap_browses(Instant::now()).await, 0, "仍在使用中的会话不回收");
         assert!(state.browse_list(&idle, None, false).await.is_ok());
-        let later = Instant::now() + BROWSE_IDLE_TIMEOUT + Duration::from_secs(1);
-        assert_eq!(state.reap_browses(later).await, 1);
+        tokio::time::pause();
+        tokio::time::advance(BROWSE_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
         assert!(!transport.agent.is_connected(), "回收时关闭传输");
         assert!(state.browses.lock().unwrap().is_empty());
         assert_eq!(state.browse_list(&idle, None, false).await.err().unwrap().code, "remote_browse_closed");
 
-        // 已断开但还在登记里的会话：下一次浏览操作前回收，不再占名额。
+        // 传输在两次列举之间断开时，后台也会主动回收。
         let Establish::Ready(established) = browse_establish(Some(&helper), &request, None, &access).await.unwrap() else {
             panic!("installed component connects directly");
         };
@@ -5151,9 +5170,11 @@ esac
         let stale = opened["browseId"].as_str().unwrap().to_owned();
         let transport = Arc::clone(state.browses.lock().unwrap().get(&stale).unwrap());
         transport.agent.close().await;
-        assert!(state.browses.lock().unwrap().contains_key(&stale));
-        assert_eq!(state.reap_browses(Instant::now()).await, 1);
-        assert!(state.browses.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.browses.lock().unwrap().contains_key(&stale) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("断开的会话应被后台回收");
 
         // 组件没有声明 listDirectory：如实拒绝并关闭传输。
         let without: Vec<&str> = capabilities.iter().copied().filter(|op| *op != "listDirectory").collect();

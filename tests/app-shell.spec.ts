@@ -117,6 +117,7 @@ const mocks = vi.hoisted(() => ({
   worktreeBranchPlan: vi.fn(),
   removeWorktreeWithBranches: vi.fn(),
   refreshStatus: vi.fn(),
+  submoduleList: vi.fn(),
   loadDiff: vi.fn(),
   stageFiles: vi.fn(),
   unstageFiles: vi.fn(),
@@ -850,6 +851,7 @@ beforeEach(() => {
     watchDegraded: false,
   });
   mocks.refreshStatus.mockResolvedValue(snapshot);
+  mocks.submoduleList.mockImplementation(async (_path: string, generation: number) => ({ generation, entries: [] }));
   mocks.loadDiff.mockImplementation(async (_repo: string, path: string, staged: boolean) => diffFor(path, staged));
   // 只读文档正文：按请求的来源回正文，来源标签与版本由外壳与阅读窗口显示。
   mocks.repositoryDocument.mockImplementation(async (_repo: string, source: { revision: string; path: string }, generation: number, _id: number, mode = "document", offset = 0) => ({
@@ -1232,6 +1234,44 @@ describe("应用外壳", () => {
     const before = mocks.refreshStatus.mock.calls.length;
     await fireEvent.click(refresh);
     await waitFor(() => expect(mocks.refreshStatus.mock.calls.length).toBe(before + 1));
+  });
+
+  it("子模块状态按代次去重，HEAD 变化时能发现新分支里未初始化的子模块", async () => {
+    render(App);
+    await openRepo();
+    await waitFor(() => expect(mocks.submoduleList).toHaveBeenCalledTimes(1));
+    const refresh = screen.getByRole("button", { name: "刷新工作区" });
+    await fireEvent.click(refresh);
+    await waitFor(() => expect(mocks.refreshStatus).toHaveBeenCalled());
+    await tick();
+    expect(mocks.submoduleList).toHaveBeenCalledTimes(1);
+
+    mocks.submoduleList.mockResolvedValueOnce({ generation: 5, entries: [
+      { path: "libs/new", oid: "c".repeat(40), state: "uninitialized" },
+    ] });
+    mocks.refreshStatus.mockResolvedValue({ generation: 5, branch: { ...branch, headOid: "b".repeat(40) }, files: [] });
+    await fireEvent.click(refresh);
+    await screen.findByText("1 个子模块需要初始化或更新");
+    expect(mocks.submoduleList).toHaveBeenCalledTimes(2);
+
+    await fireEvent.click(refresh);
+    await tick();
+    expect(mocks.submoduleList).toHaveBeenCalledTimes(2);
+  });
+
+  it("监听降级时刷新同一代次也重新读取子模块", async () => {
+    mocks.openRepository.mockResolvedValueOnce({
+      summary: { name: "demo", path: repoPath }, generation: 4, snapshot, draft: "", watchDegraded: true,
+    });
+    render(App);
+    await openRepo();
+    await waitFor(() => expect(mocks.submoduleList).toHaveBeenCalledTimes(1));
+    mocks.submoduleList.mockResolvedValueOnce({ generation: 4, entries: [
+      { path: "libs/new", oid: "c".repeat(40), state: "uninitialized" },
+    ] });
+    await fireEvent.click(screen.getByRole("button", { name: "刷新工作区" }));
+    await screen.findByText("1 个子模块需要初始化或更新");
+    expect(mocks.submoduleList).toHaveBeenCalledTimes(2);
   });
 
   it("远程未核对/过期时同步按钮自己说明状态，不把缓存计数当成刚刚验证", async () => {

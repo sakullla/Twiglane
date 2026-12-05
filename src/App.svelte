@@ -3936,41 +3936,52 @@
   };
 
   /*
-   * 子模块（R13）：顶层子模块与状态。打开仓库时读一次；之后只在已有子模块、
-   * 或状态里出现子模块行时随代次重读，没有子模块的仓库不反复运行 `submodule status`。
+   * 子模块（R13）：监听正常时每个仓库代次只读一次，已知为空则等 HEAD 变化或出现子模块改动行。
+   * 监听降级时，即使代次没有推进，工作区刷新也会重新读取。
    */
-  let submodules = $state<SubmoduleEntry[]>([]);
-  let submodulesKey: string | null = null;
-  let submoduleSerial = 0;
+  let submodules = $state.raw<SubmoduleEntry[]>([]);
+  let submoduleRead: { path: string; generation: number; headOid: string | null; empty: boolean; pending: boolean } | null = null;
   let submoduleConfirm = $state<{ paths: string[] } | null>(null);
 
-  async function loadSubmodules(path: string, generation: number) {
-    const serial = ++submoduleSerial;
+  async function loadSubmodules(path: string, generation: number, headOid: string | null, watchDegraded: boolean) {
+    const previous = submoduleRead;
+    if (previous?.path === path && previous.generation === generation && previous.headOid === headOid && (previous.pending || !watchDegraded)) return;
+    const read = { path, generation, headOid, empty: false, pending: true };
+    submoduleRead = read;
+    const isCurrent = () => submoduleRead === read && opened?.summary.path === path &&
+      opened.generation === generation && opened.snapshot.branch.headOid === headOid;
     try {
       const list = await api.submoduleList(path, generation, nextId());
-      if (serial !== submoduleSerial || opened?.summary.path !== path) return;
+      if (!isCurrent()) return;
       submodules = list.entries;
+      read.empty = list.entries.length === 0;
     } catch {
       // 读不到（旧远端组件、.gitmodules 配置不全、代次已变）：不显示子模块入口，不打断其他操作。
-      if (serial !== submoduleSerial || opened?.summary.path !== path) return;
+      if (!isCurrent()) return;
       submodules = [];
+    } finally {
+      read.pending = false;
     }
-    submodulesKey = path;
   }
 
   $effect(() => {
     const current = opened;
     if (!current) {
       submodules = [];
-      submodulesKey = null;
+      submoduleRead = null;
       return;
     }
     const path = current.summary.path;
     const generation = current.generation;
+    const headOid = current.snapshot.branch.headOid;
     const hasRow = current.snapshot.files.some((file) => file.submodule);
+    const watchDegraded = degraded;
     untrack(() => {
-      if (submodulesKey !== path) submodules = [];
-      if (submodulesKey !== path || submodules.length > 0 || hasRow) void loadSubmodules(path, generation);
+      const read = submoduleRead;
+      if (read?.path !== path) submodules = [];
+      if (watchDegraded || !read?.empty || read.path !== path || read.headOid !== headOid || hasRow) {
+        void loadSubmodules(path, generation, headOid, watchDegraded);
+      }
     });
   });
 
@@ -3994,8 +4005,6 @@
       (path, generation, credential) => api.submoduleUpdate(path, paths, generation, nextId(), ...credentialArgs(credential)),
       { live: `正在初始化或更新 ${paths.length} 个子模块`, done: "子模块已检出仓库记录的提交。" },
     );
-    const current = opened;
-    if (current) void loadSubmodules(current.summary.path, current.generation);
   }
 
   /** 把子模块作为独立仓库打开：本机拼出子目录，SSH 远端保持同一台主机。 */

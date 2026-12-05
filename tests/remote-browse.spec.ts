@@ -203,6 +203,35 @@ describe("RemoteDirectoryBrowser", () => {
     }));
   });
 
+  it("切换隐藏项失败时恢复复选框，保留已读取的列表", async () => {
+    handlers.remote_ssh_browse_list = ({ showHidden }) => {
+      if (showHidden) throw { code: "browse_failed", message: "无法读取目录。" };
+      return HOME;
+    };
+    mount();
+    const list = await rows();
+    const checkbox = screen.getByRole<HTMLInputElement>("checkbox");
+    await fireEvent.click(checkbox);
+    await screen.findByRole("alert");
+    expect(checkbox.checked).toBe(false);
+    expect(within(list).getByText("app")).toBeTruthy();
+    expect(screen.getByText(/2 个隐藏项/)).toBeTruthy();
+  });
+
+  it("读取子目录期间不会再次发出导航请求", async () => {
+    let complete!: (result: RemoteDirectoryListing) => void;
+    handlers.remote_ssh_browse_list = ({ path }) => path
+      ? new Promise<RemoteDirectoryListing>((resolve) => { complete = resolve; })
+      : HOME;
+    mount();
+    const list = await rows();
+    await fireEvent.click(within(list).getByRole("button", { name: "进入 app" }));
+    await fireEvent.dblClick(within(list).getByText("work"));
+    expect(calls("remote_ssh_browse_list")).toHaveLength(2);
+    complete(listing("/home/dev/app"));
+    await screen.findByText("这里没有子目录。");
+  });
+
   it("打开模式：选中仓库可填入路径或直接打开，非仓库目录不能直接打开", async () => {
     const { onSelect } = mount();
     const list = await rows();
@@ -277,13 +306,13 @@ describe("RemoteDirectoryBrowser", () => {
     expect(calls("remote_ssh_browse_list")).toHaveLength(0);
   });
 
-  it("截断时提示只显示前 2000 项", async () => {
+  it("截断时提示最多显示 2000 项", async () => {
     handlers.remote_ssh_browse_list = () => listing("/home/dev", {
       truncated: true,
       entries: [{ name: "a", isDir: true, isRepository: false, readable: true }],
     });
     mount();
     await rows();
-    expect(screen.getByText(/只显示前 2000 项/)).toBeTruthy();
+    expect(screen.getByText(/最多显示 2000 项/)).toBeTruthy();
   });
 });

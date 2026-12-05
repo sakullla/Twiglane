@@ -66,7 +66,6 @@
   let selected = $state<string | null>(null);
   let showHidden = $state(false);
   let destroyed = false;
-  let listSerial = 0;
   const controller = new AbortController();
 
   const crumbs = $derived(listing ? remoteBreadcrumbs(listing.path) : []);
@@ -113,23 +112,22 @@
 
   async function list(path: string | null, options: { quiet?: boolean } = {}): Promise<boolean> {
     const id = browseId;
-    if (!id) return false;
-    const serial = ++listSerial;
+    if (!id || loading || destroyed) return false;
     loading = true;
     try {
       const next = await api.listRemoteDirectory(id, path, showHidden);
-      if (destroyed || serial !== listSerial) return false;
+      if (destroyed) return false;
       listing = next;
       selected = null;
       error = null;
       return true;
     } catch (failure) {
-      if (destroyed || serial !== listSerial) return false;
+      if (destroyed) return false;
       const message = normalizeError(failure).message;
       error = options.quiet ? `无法打开 ${path ?? "主目录"}：${message}` : message;
       return false;
     } finally {
-      if (!destroyed && serial === listSerial) loading = false;
+      if (!destroyed) loading = false;
     }
   }
 
@@ -144,9 +142,11 @@
     selected = selected === path ? null : path;
   }
 
-  function toggleHidden() {
-    showHidden = !showHidden;
-    if (listing) void list(listing.path);
+  async function toggleHidden() {
+    if (!listing || loading) return;
+    const previous = showHidden;
+    showHidden = !previous;
+    if (!(await list(listing.path)) && !destroyed) showHidden = previous;
   }
 
   function useChosen(open: boolean) {
@@ -239,6 +239,7 @@
             class="remote-browser-name"
             aria-pressed={selected === path}
             title={entry.readable ? "单击选中，双击进入" : entry.reason ?? "无法读取"}
+            disabled={loading}
             onclick={() => choose(entry)}
             ondblclick={() => enter(entry)}
           >
@@ -260,7 +261,7 @@
       {/each}
     </ul>
     <p class="hint remote-browser-meta">
-      {#if listing.truncated}只显示前 {listing.limit} 项，请直接输入更深的路径。{/if}
+      {#if listing.truncated}结果已截断，最多显示 {listing.limit} 项。可直接输入更深的路径。{/if}
       {#if fileCount > 0}{fileCount} 个文件未列出。{/if}
       {#if listing.hiddenCount > 0 && !showHidden}{listing.hiddenCount} 个隐藏项。{/if}
     </p>

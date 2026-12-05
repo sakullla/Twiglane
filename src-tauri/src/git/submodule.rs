@@ -3,7 +3,7 @@
 //! 初始化/更新本身访问远程，放在 `sync.rs` 与获取、拉取共用同一条可取消、可带一次性凭据的
 //! 远程写入通道；这里只放解析与核对，桌面与远端 agent 共用同一份实现。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::error::AppError;
@@ -46,7 +46,7 @@ pub async fn submodule_list(
     let mut entries = parse_submodule_status(&text);
     if entries.iter().any(|entry| entry.state != SubmoduleState::Conflict) {
         // 较旧的 Git 对冲突中的子模块可能仍报告已检出：以索引里未合并的 gitlink 为准。
-        let (unmerged, current) = run_read(
+        let (unmerged, next) = run_read(
             backend,
             &root,
             generation,
@@ -56,7 +56,7 @@ pub async fn submodule_list(
         .await?;
         if unmerged.exit_code != 0 {
             return Err(git_failure("submodule_failed", &unmerged, "无法读取未合并的子模块。未修改仓库。")
-                .with_generation(current));
+                .with_generation(next));
         }
         mark_unmerged(&mut entries, &unmerged.stdout);
     }
@@ -81,13 +81,13 @@ pub async fn submodule_list(
         )
         .with_generation(generation));
     }
-    apply_recorded(&mut entries, &parse_submodule_status(&String::from_utf8_lossy(&cached.stdout)));
+    apply_recorded(&mut entries, parse_submodule_status(&String::from_utf8_lossy(&cached.stdout)));
     Ok(SubmoduleList { generation, entries })
 }
 
 /// 把 `ls-files --unmerged -z` 里出现的 gitlink（模式 160000）标为冲突。
 pub fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
-    let conflicted: Vec<&[u8]> = raw
+    let conflicted: HashSet<&[u8]> = raw
         .split(|byte| *byte == 0)
         .filter_map(|record| {
             let tab = record.iter().position(|byte| *byte == b'\t')?;
@@ -95,7 +95,7 @@ pub fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
         })
         .collect();
     for entry in entries.iter_mut() {
-        if conflicted.contains(&entry.path.as_bytes()) {
+        if conflicted.contains(entry.path.as_bytes()) {
             entry.state = SubmoduleState::Conflict;
             entry.recorded_oid = None;
         }
@@ -103,13 +103,10 @@ pub fn mark_unmerged(entries: &mut [SubmoduleEntry], raw: &[u8]) {
 }
 
 /// 把索引记录的提交填到指针不同的条目上；其他状态的 `oid` 已是记录的提交。
-pub fn apply_recorded(entries: &mut [SubmoduleEntry], cached: &[SubmoduleEntry]) {
+fn apply_recorded(entries: &mut [SubmoduleEntry], cached: Vec<SubmoduleEntry>) {
+    let mut recorded_by_path: HashMap<_, _> = cached.into_iter().map(|entry| (entry.path, entry.oid)).collect();
     for entry in entries.iter_mut().filter(|entry| entry.state == SubmoduleState::PointerChanged) {
-        entry.recorded_oid = cached
-            .iter()
-            .find(|recorded| recorded.path == entry.path)
-            .map(|recorded| recorded.oid.clone())
-            .filter(|oid| oid != &entry.oid);
+        entry.recorded_oid = recorded_by_path.remove(&entry.path).filter(|oid| oid != &entry.oid);
     }
 }
 
@@ -130,7 +127,12 @@ pub fn parse_submodule_status(text: &str) -> Vec<SubmoduleEntry> {
             if !(oid.len() == 40 || oid.len() == 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return None;
             }
-            let (path, describe) = match rest.strip_suffix(')').and_then(|body| body.rsplit_once(" (")) {
+            let suffix = if matches!(state, SubmoduleState::CheckedOut | SubmoduleState::PointerChanged) {
+                rest.strip_suffix(')').and_then(|body| body.rsplit_once(" ("))
+            } else {
+                None
+            };
+            let (path, describe) = match suffix {
                 Some((path, describe)) if !path.is_empty() => (path, Some(describe.to_string())),
                 _ => (rest, None),
             };
@@ -295,10 +297,23 @@ mod tests {
         // --cached 给出索引记录的提交：只填到指针不同的条目上。
         let mut entries = entries;
         let cached = parse_submodule_status(&format!("-{A} libs/uninit\n {A} libs/ok\n+{A} libs/moved\n"));
-        apply_recorded(&mut entries, &cached);
+        apply_recorded(&mut entries, cached);
         assert_eq!(entries[2].oid, B);
         assert_eq!(entries[2].recorded_oid.as_deref(), Some(A));
         assert!(entries.iter().enumerate().all(|(index, entry)| index == 2 || entry.recorded_oid.is_none()));
+    }
+
+    #[test]
+    fn keeps_parentheses_in_submodule_paths_without_a_describe_suffix() {
+        let entries = parse_submodule_status(&format!(
+            "-{A} libs/shared (demo)\nU{B} libs/merge (demo)\n {A} libs/ready (demo) (heads/main)\n"
+        ));
+        assert_eq!(entries[0].path, "libs/shared (demo)");
+        assert!(entries[0].describe.is_none());
+        assert_eq!(entries[1].path, "libs/merge (demo)");
+        assert!(entries[1].describe.is_none());
+        assert_eq!(entries[2].path, "libs/ready (demo)");
+        assert_eq!(entries[2].describe.as_deref(), Some("heads/main"));
     }
 
     #[test]
@@ -314,6 +329,7 @@ mod tests {
         assert_eq!(entries[1].state, SubmoduleState::CheckedOut);
         assert_eq!(entries[2].state, SubmoduleState::Conflict);
         assert_eq!(entries[2].recorded_oid, None);
+        mark_unmerged(&mut entries, b"");
     }
 
     #[test]

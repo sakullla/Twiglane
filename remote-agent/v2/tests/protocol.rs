@@ -1937,9 +1937,11 @@ fn opens_a_worktree_whose_common_git_directory_ends_in_a_space() {
 fn task_diff_cursors_round_trip_with_a_long_path() {
     let fixture = Fixture::new("long-diff-path");
     fixture.init();
-    let directory = vec!["a".repeat(218); 14].join("/");
+    // macOS 上还要为临时目录前缀留出空间，测试路径仍须长过游标的字节上限。
+    let depth = if cfg!(target_os = "macos") { 4 } else { 14 };
+    let directory = vec!["a".repeat(218); depth].join("/");
     let path = format!("{directory}/note.txt");
-    assert!(path.len() > 3000);
+    assert!(path.len() > 256);
     fixture.write(&path, "old\n");
     fixture.commit_all("base");
     let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]);
@@ -6094,7 +6096,8 @@ fn list_directory_caps_entries_and_marks_truncation() {
     let big = base.join("big");
     std::fs::create_dir_all(&big).unwrap();
     for index in 0..2005 {
-        std::fs::write(big.join(format!("f{index:05}")), "").unwrap();
+        let prefix = if index % 2 == 0 { 'f' } else { 'F' };
+        std::fs::write(big.join(format!("{prefix}{index:05}")), "").unwrap();
     }
     std::fs::create_dir_all(big.join("zz-dir")).unwrap();
     let mut agent = fixture.agent();
@@ -6104,6 +6107,31 @@ fn list_directory_caps_entries_and_marks_truncation() {
     assert_eq!(listed["truncated"], json!(true));
     assert_eq!(listed["limit"], json!(2000));
     assert_eq!(entries[0]["name"], json!("zz-dir"), "排序先于截断，目录总在前面");
+    assert_eq!(entries[1]["name"], json!("f00000"));
+    assert_eq!(entries[2]["name"], json!("F00001"));
+    assert_eq!(entries[1999]["name"], json!("f01998"));
+}
+
+#[cfg(unix)]
+#[test]
+fn list_directory_preserves_symlink_targets_and_skips_unusable_names() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("browse-names");
+    let root = base_of(&fixture).join("browse");
+    std::fs::create_dir_all(root.join("target/.git")).unwrap();
+    symlink("target", root.join("linked-repo")).unwrap();
+    symlink("missing", root.join("broken-link")).unwrap();
+    std::fs::create_dir(root.join("bad\\name")).unwrap();
+    std::fs::create_dir(root.join("bad\nname")).unwrap();
+
+    let listed = fixture.agent().ok("ls-names", "listDirectory", json!({ "path": wire(&root) }));
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0], json!({ "name": "linked-repo", "isDir": true, "isRepository": true, "readable": true }));
+    assert_eq!(entries[1]["name"], "target");
+    assert_eq!(entries[2]["name"], "broken-link");
+    assert_eq!(entries[2]["isDir"], false);
 }
 
 #[cfg(unix)]

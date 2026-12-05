@@ -132,7 +132,7 @@ v1 的安装、版本握手和写入记录保持可读；v2 不读取也不 rein
 | `isRepository` | 这个目录本身含 `.git`（文件或目录） |
 | `entries[]` | `{name,isDir,isRepository,readable,reason?}`：目录在前，再按名字（不分大小写）排序；`isRepository` 只对可读目录判断；不能读的目录 `readable:false` 并附 `reason`（“没有读取权限”“目录已不存在”“无法读取”） |
 | `truncated` | 条目超过上限或扫描超过上限时为真；不分页 |
-| `hiddenCount` | 因 `showHidden:false` 略过的隐藏条目数 |
+| `hiddenCount` | 已扫描条目中因 `showHidden:false` 略过的隐藏条目数 |
 | `limit` | 本次返回的条目上限（2000） |
 
 错误码：`invalid_path`、`home_unavailable`、`permission_denied`、`path_not_found`、
@@ -140,11 +140,11 @@ v1 的安装、版本握手和写入记录保持可读；v2 不读取也不 rein
 
 边界与限制：
 
-- 只读：只调用 `metadata`/`read_dir`，不创建、不修改远端任何文件，不需要也不建立仓库会话
+- 目录浏览只读目录与元数据，不创建、不修改远端任何文件，不需要也不建立仓库会话
   （不发 `open`、不写回执与 journal）。回归见
   `list_directory_browses_without_a_repository_session_and_never_writes`。
-- 一次最多返回 2000 条；排序前最多收集 100000 个名字，巨型目录不会整份读进内存。
-- 名字不是合法 UTF-8 的条目直接略过（无法作为路径交回桌面端）；符号链接按目标判断是否目录。
+- 一次最多扫描 100000 条（含隐藏项），仅在内存中保留排序最靠前的 2000 条。
+- 跳过含反斜杠、控制字符或非 UTF-8 的名字；符号链接按目标判断是否目录。
 - 可以用 `cancel` 中止在途的列举。
 - 桌面端只接受 `/` 开头或盘符形式（`C:/`）的绝对路径：结果的 `path`/`parent` 不是这两种形式
   （例如 Windows 远端主目录在 UNC 路径上）时按 `remote_protocol_mismatch` 拒绝，需要直接输入

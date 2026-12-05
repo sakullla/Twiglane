@@ -3,7 +3,7 @@
 //! 所有仓库语义都调用共享的 Rust 实现（git::ops、git::changes、git::patch）：本模块只负责
 //! 协议、会话身份、跨进程写锁和回执，不重新实现 Git 行为。
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -4003,7 +4003,7 @@ fn bool_field(fields: &Map<String, Value>, key: &str) -> bool {
 
 /// 打开仓库前的目录浏览一次最多返回的条目数；超出只标 `truncated`，不分页。
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
-/// 排序前最多收集的名字：巨型目录不会把全部条目读进内存。
+/// 最多扫描的目录条目数（含隐藏项）。
 const MAX_DIRECTORY_SCAN: usize = 100_000;
 
 /// `listDirectory {path?, showHidden?}`：免仓库会话的只读目录列举。
@@ -4093,47 +4093,51 @@ fn list_directory(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result
         return Err(AppError::new("not_a_directory", format!("{shown} 不是目录。")));
     }
     let reader = std::fs::read_dir(path).map_err(|error| directory_error(&shown, &error))?;
-    let mut names = Vec::new();
+    let mut names = BinaryHeap::new();
     let mut hidden = 0usize;
     let mut truncated = false;
-    for item in reader {
+    for (index, item) in reader.enumerate() {
         check_cancel(cancel)?;
+        if index == MAX_DIRECTORY_SCAN {
+            truncated = true;
+            break;
+        }
         let Ok(item) = item else { continue };
-        // 非 UTF-8 名字无法作为路径交回桌面端，直接略过。
+        // 跳过桌面端不能作为路径分段接收的名字。
         let Ok(name) = item.file_name().into_string() else { continue };
+        if name.contains('\\') || name.chars().any(char::is_control) {
+            continue;
+        }
         if name.starts_with('.') && !show_hidden {
             hidden += 1;
             continue;
         }
-        if names.len() >= MAX_DIRECTORY_SCAN {
+        let is_dir = match item.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => std::fs::metadata(item.path()).is_ok_and(|meta| meta.is_dir()),
+        };
+        // 目录优先，不区分大小写排序，同名时比较原始名字。堆顶是保留项中排序最靠后的条目。
+        let candidate = (!is_dir, name.to_lowercase(), name);
+        if names.len() < MAX_DIRECTORY_ENTRIES {
+            names.push(candidate);
+        } else if let Some(mut last) = names.peek_mut() {
             truncated = true;
-            break;
+            if candidate < *last {
+                *last = candidate;
+            }
         }
-        let is_dir = std::fs::metadata(item.path()).is_ok_and(|meta| meta.is_dir());
-        names.push((is_dir, name));
-    }
-    // 目录在前，再按名字（不分大小写）排序；截断只发生在排序之后，结果稳定。
-    names.sort_by(|(left_dir, left), (right_dir, right)| {
-        right_dir
-            .cmp(left_dir)
-            .then_with(|| left.to_lowercase().cmp(&right.to_lowercase()))
-            .then_with(|| left.cmp(right))
-    });
-    if names.len() > MAX_DIRECTORY_ENTRIES {
-        names.truncate(MAX_DIRECTORY_ENTRIES);
-        truncated = true;
     }
     let mut entries = Vec::with_capacity(names.len());
-    for (is_dir, name) in names {
+    for (not_directory, _, name) in names.into_sorted_vec() {
         check_cancel(cancel)?;
-        let full = path.join(&name);
         let mut entry = json!({
             "name": name,
-            "isDir": is_dir,
+            "isDir": !not_directory,
             "isRepository": false,
             "readable": true,
         });
-        if is_dir {
+        if !not_directory {
+            let full = path.join(&name);
             match std::fs::read_dir(&full) {
                 Ok(_) => {
                     entry["isRepository"] = json!(std::fs::symlink_metadata(full.join(".git")).is_ok());

@@ -130,6 +130,29 @@ describe("交互式变基计划（纯函数）", () => {
     expect(stepsOf(fixup, {}).every((step) => step.message === undefined)).toBe(true);
   });
 
+  it("以 # 开头的说明行按原样进入预览与步骤（后端按原文写入，不当作注释删掉）", () => {
+    const rows = rowsOf(plan({
+      commits: [
+        { oid: C1, message: "c1\n\n# kept heading", summary: "c1", authorName: "Ada", authoredAt: 1 },
+        { oid: C2, message: "c2", summary: "c2", authorName: "Ada", authoredAt: 1 },
+        { oid: C3, message: "#7 c3", summary: "#7 c3", authorName: "Ada", authoredAt: 1 },
+        { oid: C4, message: "c4", summary: "c4", authorName: "Ada", authoredAt: 1 },
+      ],
+    }));
+    rows[1] = { ...rows[1], action: "reword" };
+    rows[2] = { ...rows[2], action: "squash" };
+    const messages = { [C2]: "c2 new\n\n# Heading in body\nline" };
+    const result = previewOf(rows, messages);
+    // c1 不改：原文（含 # 行）保留；c2 改说明并吸收 c3：说明是编辑后的全文。
+    expect(result.map((item) => item.message)).toEqual(["c1\n\n# kept heading", "c2 new\n\n# Heading in body\nline", "c4"]);
+    const steps = stepsOf(rows, messages);
+    expect(steps[1]).toEqual({ oid: C2, action: "reword", message: "c2 new\n\n# Heading in body\nline" });
+    // 没有编辑说明的压缩组：默认说明拼接原文，# 开头的行同样保留。
+    const merged = previewOf(rows, {});
+    expect(merged[1].message).toBe("c2\n\n#7 c3");
+    expect(stepsOf(rows, {})[1].message).toBe("c2\n\n#7 c3");
+  });
+
   it("拦下首个保留步骤被压缩、全部丢弃、空说明与没有改动的计划", () => {
     const original = [C1, C2, C3, C4];
     const rows = rowsOf(plan());

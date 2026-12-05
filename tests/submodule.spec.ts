@@ -16,6 +16,7 @@ import RepoDialogs from "../src/lib/components/RepoDialogs.svelte";
 import { remoteRepositoryKey } from "../src/lib/remote-worktree";
 import {
   submoduleChangeLabel,
+  submoduleCommitDetail,
   submoduleDiffFromPatch,
   submoduleNeedsUpdate,
   submoduleRepositoryPath,
@@ -72,6 +73,17 @@ describe("子模块辅助规则", () => {
     expect(submoduleNeedsUpdate(entry("conflict"))).toBe(false);
     expect(submoduleChangeLabel({ commitChanged: true, modified: true, untracked: true })).toBe("子模块 · 指针变化、内有修改、内有未跟踪文件");
     expect(submoduleChangeLabel({ commitChanged: false, modified: false, untracked: false }, entry("uninitialized"))).toBe("子模块 · 未初始化");
+  });
+
+  it("提交说明区分当前检出与仓库记录：指针变化时 oid 是当前检出的提交", () => {
+    expect(submoduleCommitDetail({ path: "x", oid: OLD, state: "checkedOut" })).toBe("仓库记录 11111111");
+    expect(submoduleCommitDetail({ path: "x", oid: OLD, state: "uninitialized" })).toBe("仓库记录 11111111");
+    expect(submoduleCommitDetail({ path: "x", oid: NEW, state: "pointerChanged", recordedOid: OLD })).toBe(
+      "当前检出 22222222 · 仓库记录 11111111",
+    );
+    // 旧远端组件没有 recordedOid：只说当前检出，不把它冒称为记录的提交。
+    expect(submoduleCommitDetail({ path: "x", oid: NEW, state: "pointerChanged" })).toBe("当前检出 22222222");
+    expect(submoduleCommitDetail({ path: "x", oid: "0".repeat(40), state: "conflict" })).not.toContain("00000000");
   });
 });
 

@@ -164,6 +164,10 @@ pub struct SubmoduleEntry {
     /// 未初始化与已检出时是超级仓库记录的提交；指针不同时是子模块当前检出的提交。冲突时为全 0。
     pub oid: String,
     pub state: SubmoduleState,
+    /// 指针不同时超级仓库（索引）记录的提交，即更新会检出的提交（`git submodule status --cached`）。
+    /// 其他状态与 `oid` 相同，不重复给出；旧远端组件也不提供。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_oid: Option<String>,
     /// `git describe` 的结果（例如标签名），没有时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub describe: Option<String>,

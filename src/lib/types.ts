@@ -180,8 +180,11 @@ export type SubmoduleState = "uninitialized" | "checkedOut" | "pointerChanged" |
 
 export interface SubmoduleEntry {
   path: string;
+  /** 未初始化与已检出时是仓库记录的提交；指针变化时是子模块当前检出的提交。 */
   oid: string;
   state: SubmoduleState;
+  /** 指针变化时仓库（索引）记录、更新会检出的提交；其他状态与旧远端组件没有这一项。 */
+  recordedOid?: string | null;
   describe?: string | null;
 }
 

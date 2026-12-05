@@ -2359,9 +2359,18 @@ fn force_push_with_lease_refuses_unseen_remote_commits_and_overwrites_after_refr
     let preview = agent.ok("force-preview-2", "forcePushPreview", json!({ "repo": repo }));
     assert_eq!(preview["preview"]["expectedOid"], json!(upstream));
     assert_eq!(preview["preview"]["overwritten"][0]["summary"], json!("upstream commit"));
+    assert_eq!(preview["preview"]["headOid"], json!(local));
+    // 预览时的本地 HEAD 不是当前 HEAD（预览后本地提交已变）：以 stale_preview 拒绝，不推送。
+    let code = agent.error_code("force-head-moved", "forcePushWithLease", json!({
+        "repo": repo, "operationId": "op-force-head", "stateToken": fetched["stateToken"],
+        "expectedOid": upstream, "expectedHead": stale_tracking,
+    }));
+    assert_eq!(code, "stale_preview");
+    assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/main"]).trim(), upstream, "远程保持原样");
+    let latest = agent.ok("force-status-2", "status", json!({ "repo": repo }));
     let pushed = agent.ok("force-push", "forcePushWithLease", json!({
-        "repo": repo, "operationId": "op-force-ok", "stateToken": fetched["stateToken"],
-        "expectedOid": upstream,
+        "repo": repo, "operationId": "op-force-ok", "stateToken": latest["stateToken"],
+        "expectedOid": upstream, "expectedHead": local,
     }));
     assert_eq!(pushed["receipt"]["state"], "completed");
     assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/main"]).trim(), local);
@@ -2525,6 +2534,19 @@ fn submodules_are_listed_and_updated_with_receipts_and_dirty_refusal() {
     assert_eq!(std::fs::read_to_string(fixture.repo.join("libs/lib/a.txt")).unwrap(), "one\n");
     let list = agent.ok("sub-list-2", "submoduleList", json!({ "repo": repo }));
     assert_eq!(list["submodules"]["entries"][0]["state"], json!("checkedOut"));
+    assert!(list["submodules"]["entries"][0].get("recordedOid").is_none());
+
+    // 子模块里检出别的提交：oid 是当前检出的提交，recordedOid 是仓库记录、更新会检出的提交。
+    let sub = fixture.repo.join("libs/lib");
+    std::fs::write(sub.join("b.txt"), "two\n").unwrap();
+    git(&sub, &fixture.config, &["add", "-A"]);
+    git(&sub, &fixture.config, &["commit", "-m", "two"]);
+    let c2 = git(&sub, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    let list = agent.ok("sub-list-3", "submoduleList", json!({ "repo": repo }));
+    let moved = &list["submodules"]["entries"][0];
+    assert_eq!(moved["state"], json!("pointerChanged"));
+    assert_eq!(moved["oid"], json!(c2));
+    assert_eq!(moved["recordedOid"], json!(c1));
 
     // 子模块内有未提交修改：整体拒绝，回执登记失败，文件原样保留。
     std::fs::write(fixture.repo.join("libs/lib/a.txt"), "local\n").unwrap();

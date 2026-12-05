@@ -6,7 +6,7 @@
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { BUSY_REASON } from "../ui";
   import type { FileEntryAction, SubmoduleEntry } from "../types";
-  import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleMap, submoduleNeedsUpdate } from "../submodule";
+  import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleCommitDetail, submoduleMap, submoduleNeedsUpdate } from "../submodule";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
 
@@ -758,7 +758,7 @@
     if (row.kind === "symlink") return "符号链接：不跟随读取";
     if (row.kind === "special") return "特殊文件：不作为文本读取";
     const submodule = submoduleByPath.get(row.path);
-    if (submodule) return `子模块：${SUBMODULE_STATE_LABEL[submodule.state]}（${submodule.oid.slice(0, 8)}）`;
+    if (submodule) return `子模块：${SUBMODULE_STATE_LABEL[submodule.state]}（${submoduleCommitDetail(submodule)}）`;
     if (row.kind === "nestedRepository") return "嵌套仓库：不递归读取";
     if (row.kind === "error") return "这个条目读取失败";
     return row.path;
@@ -1063,7 +1063,7 @@
                 class="tree-tag submodule"
                 class:attention={submodule.state !== "checkedOut"}
                 data-submodule-tag={submodule.state}
-                title={`子模块，记录的提交 ${submodule.oid.slice(0, 12)}`}
+                title={`子模块，${submoduleCommitDetail(submodule, 12)}`}
               >子模块 · {SUBMODULE_STATE_LABEL[submodule.state]}</span>
               {#if onSubmoduleUpdate && submoduleNeedsUpdate(submodule)}
                 <button

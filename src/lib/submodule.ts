@@ -30,6 +30,20 @@ export function submoduleChangeLabel(change: SubmoduleChange, entry?: SubmoduleE
   return parts.length ? `子模块 · ${parts.join("、")}` : "子模块";
 }
 
+/**
+ * 子模块提交的说明：指针变化时 `oid` 是子模块当前检出的提交，`recordedOid` 是仓库记录、
+ * 更新会检出的提交，两者分开写；其他状态的 `oid` 就是仓库记录的提交。
+ */
+export function submoduleCommitDetail(entry: SubmoduleEntry, length = 8): string {
+  const short = (oid: string) => oid.slice(0, length);
+  if (entry.state === "pointerChanged") {
+    const current = `当前检出 ${short(entry.oid)}`;
+    return entry.recordedOid ? `${current} · 仓库记录 ${short(entry.recordedOid)}` : current;
+  }
+  if (entry.state === "conflict") return "仓库记录的提交有冲突";
+  return `仓库记录 ${short(entry.oid)}`;
+}
+
 export function submoduleMap(entries: readonly SubmoduleEntry[] | null | undefined): Map<string, SubmoduleEntry> {
   return new Map((entries ?? []).map((entry) => [entry.path, entry]));
 }

@@ -2977,8 +2977,12 @@ impl Context {
             }
             WriteOp::ForcePushWithLease => {
                 let expected = string_field(fields, "expectedOid")?;
-                let snapshot =
-                    sync::force_push_with_lease(backend, path, &expected, generation, request_id, credential_field(fields)?.as_ref()).await?;
+                // 预览时的本地 HEAD：给出时 HEAD 已变化就以 stale_preview 拒绝，不推送。
+                let expected_head = optional_text_field(fields, "expectedHead")?;
+                let snapshot = sync::force_push_with_lease(
+                    backend, path, &expected, expected_head.as_deref(), generation, request_id,
+                    credential_field(fields)?.as_ref(),
+                ).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::PublishBranch => {

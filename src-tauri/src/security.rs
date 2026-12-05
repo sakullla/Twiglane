@@ -38,6 +38,10 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-remote-worktree-targets",
         "allow-remote-worktree-open",
         "allow-remote-worktree-cancel-open",
+        // 打开远端仓库前的目录浏览：只读列目录，会话随选择器关闭。
+        "allow-remote-ssh-browse-open",
+        "allow-remote-ssh-browse-list",
+        "allow-remote-ssh-browse-close",
         "allow-remote-worktree-reconnect",
         "allow-remote-worktree-cancel-reconnect",
         "allow-remote-worktree-close",

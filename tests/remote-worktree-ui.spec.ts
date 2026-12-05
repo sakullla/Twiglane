@@ -704,8 +704,11 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(read).toMatchObject({ expectedOid, generation: repo.generation });
     expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "forcePushPreview" });
     port.call.mockResolvedValueOnce({ state: "completed", operationId: "force1", snapshot: snapshot({ generation: "g2" }) });
-    const pushed = await api.forcePushWithLease(keyA, expectedOid, repo.generation, 2);
-    expect(port.call.mock.calls[1][0]).toMatchObject({ sessionId: "session-a", op: "forcePushWithLease", fields: { expectedOid } });
+    const expectedHead = "a".repeat(40);
+    const pushed = await api.forcePushWithLease(keyA, expectedOid, expectedHead, repo.generation, 2);
+    expect(port.call.mock.calls[1][0]).toMatchObject({
+      sessionId: "session-a", op: "forcePushWithLease", fields: { expectedOid, expectedHead },
+    });
     // 旧组件没有这项可选能力：提示更新组件，不当成协议不匹配，也不回退本机 Git。
     const latest = { generation: pushed.generation };
     port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
@@ -731,7 +734,11 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
 
   it("bridges the submodule list and update as optional SSH capabilities with one-shot credentials", async () => {
     const repo = await openHost();
-    const entries = [{ path: "libs/lib", oid: "1".repeat(40), state: "uninitialized" }];
+    const entries = [
+      { path: "libs/lib", oid: "1".repeat(40), state: "uninitialized" },
+      // 指针变化：当前检出与仓库记录的提交都原样带过来。
+      { path: "libs/moved", oid: "2".repeat(40), state: "pointerChanged", recordedOid: "3".repeat(40) },
+    ];
     port.call.mockResolvedValueOnce({ repo: "repo-a", submodules: { generation: 99, entries } });
     const listed = await api.submoduleList(keyA, repo.generation, 1);
     expect(listed).toEqual({ generation: repo.generation, entries });
@@ -1102,6 +1109,38 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     await background;
     await expect(discard).rejects.toMatchObject({ code: "stale" });
     expect(port.call.mock.calls.map(([request]) => request.op)).toEqual(["fetch"]);
+  });
+
+  it("远端不换代次名单（解决冲突、应用临时保存、还原、修订提交）：以获取前代次发送仍以 stale 拒绝、不发送", async () => {
+    const send: Array<[string, (generation: number, requestId: number) => Promise<unknown>]> = [
+      ["resolveConflict", (generation, id) => api.resolveConflict(keyA, "a.txt", "ours", null, generation, id)],
+      ["stashApply", (generation, id) => api.applyStash(keyA, "f".repeat(40), generation, id)],
+      ["revert", (generation, id) => api.revertCommits(keyA, ["f".repeat(40)], "e".repeat(40), true, generation, id)],
+      ["amendCommit", (generation, id) => api.amendCommit(keyA, "e".repeat(40), "msg", false, null, true, generation, id)],
+    ];
+    let id = 10;
+    for (const [op, run] of send) {
+      await api.closeRepository().catch(() => undefined);
+      resetBackgroundFetchRounds();
+      port.call.mockReset();
+      const repo = await openHost();
+      // 获取在途时发起：等获取结束，但不把获取前的代次换成获取后的代次。
+      const hold = deferred<unknown>();
+      port.call.mockReturnValueOnce(hold.promise);
+      const background = api.fetchRemote(keyA, repo.generation, id++, null, { background: true });
+      const during = run(repo.generation, id++);
+      hold.resolve({ state: "completed", operationId: `bg-${op}`, snapshot: snapshot({ generation: "g2" }) });
+      const fetched = await background;
+      await expect(during, `${op} 在获取期间`).rejects.toMatchObject({ code: "stale" });
+      // 获取已经结束后再拿获取前的代次发起：同样不换代次。
+      await expect(run(repo.generation, id++), `${op} 在获取之后`).rejects.toMatchObject({ code: "stale" });
+      expect(port.call.mock.calls.map(([request]) => request.op), op).toEqual(["fetch"]);
+      expect(remoteRepositoryState(keyA)?.pending, op).toBe(false);
+      // 对照：拿获取后的代次照常发送。
+      port.call.mockResolvedValueOnce({ state: "failed", operationId: `w-${op}`, code: "nothing", message: "x" });
+      await run(fetched.generation, id++).catch(() => undefined);
+      expect(port.call.mock.calls.at(-1)?.[0], op).toMatchObject({ op });
+    }
   });
 
   describe("后台获取自身写入的远程跟踪引用（agent change 事件）", () => {
@@ -1835,7 +1874,7 @@ describe("后台自动获取让行（本地仓库）", () => {
   it("安全强推：后台获取已完成时沿用获取后的代次，lease 期望值原样带上", async () => {
     cancelRejects = null;
     const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
-    const pushed = api.forcePushWithLease("/repo", "e".repeat(40), 5, 2);
+    const pushed = api.forcePushWithLease("/repo", "e".repeat(40), "a".repeat(40), 5, 2);
     await flush();
     // 取消没能打断（例如进程已在收尾）：等获取自己结束，不并发发出强推。
     expect(calls().map(([command]) => command)).toEqual(["fetch_remote", "cancel_remote"]);
@@ -1843,7 +1882,10 @@ describe("后台自动获取让行（本地仓库）", () => {
     // 后端的 fetchedGeneration 不出现在返回给界面的状态里。
     expect(await background).not.toHaveProperty("fetchedGeneration");
     await pushed;
-    expect(calls()[2]).toEqual(["force_push_with_lease", { path: "/repo", expectedOid: "e".repeat(40), generation: 6, requestId: 2 }]);
+    expect(calls()[2]).toEqual([
+      "force_push_with_lease",
+      { path: "/repo", expectedOid: "e".repeat(40), expectedHead: "a".repeat(40), generation: 6, requestId: 2 },
+    ]);
     // 获取结束后才到达、仍拿着获取前代次的写入同样换代次，不再取消。
     await api.stageFiles("/repo", ["a.txt"], 5, 3);
     expect(calls()[3]).toEqual(["stage_files", { path: "/repo", paths: ["a.txt"], generation: 6, requestId: 3 }]);

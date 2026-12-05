@@ -7,10 +7,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::error::AppError;
-use crate::git::command::submodule_status_command;
+use crate::git::command::{submodule_status_cached_command, submodule_status_command};
 use crate::git::ops::{git_failure, require_git, safe_relative, Backend};
 use crate::git::parse::parse_status;
 use crate::git::resolve::{repo_root, run_read};
+use crate::git::schedule::internal_request_id;
 use crate::model::{SubmoduleDiff, SubmoduleEntry, SubmoduleList, SubmoduleState};
 
 /// 一次最多更新的子模块数。
@@ -42,10 +43,41 @@ pub async fn submodule_list(
         .with_generation(generation));
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(SubmoduleList {
+    let mut entries = parse_submodule_status(&text);
+    if !entries.iter().any(|entry| entry.state == SubmoduleState::PointerChanged) {
+        return Ok(SubmoduleList { generation, entries });
+    }
+    // 指针不同：`submodule status` 给的是子模块当前检出的提交，再读一次索引记录的提交，
+    // 让界面分清“当前检出”与“更新会检出”。同一代次读取，代次变化时整体按过期处理。
+    let (cached, generation) = run_read(
+        backend,
+        &root,
         generation,
-        entries: parse_submodule_status(&text),
-    })
+        internal_request_id(),
+        submodule_status_cached_command(&git.path, &root),
+    )
+    .await?;
+    if cached.exit_code != 0 {
+        return Err(git_failure(
+            "submodule_failed",
+            &cached,
+            "无法读取子模块记录的提交。未修改仓库。",
+        )
+        .with_generation(generation));
+    }
+    apply_recorded(&mut entries, &parse_submodule_status(&String::from_utf8_lossy(&cached.stdout)));
+    Ok(SubmoduleList { generation, entries })
+}
+
+/// 把索引记录的提交填到指针不同的条目上；其他状态的 `oid` 已是记录的提交。
+pub fn apply_recorded(entries: &mut [SubmoduleEntry], cached: &[SubmoduleEntry]) {
+    for entry in entries.iter_mut().filter(|entry| entry.state == SubmoduleState::PointerChanged) {
+        entry.recorded_oid = cached
+            .iter()
+            .find(|recorded| recorded.path == entry.path)
+            .map(|recorded| recorded.oid.clone())
+            .filter(|oid| oid != &entry.oid);
+    }
 }
 
 /// 解析 `git submodule status`：`<状态字符><提交> <路径>[ (<describe>)]`。
@@ -76,6 +108,7 @@ pub fn parse_submodule_status(text: &str) -> Vec<SubmoduleEntry> {
                 path: path.to_string(),
                 oid: oid.to_ascii_lowercase(),
                 state,
+                recorded_oid: None,
                 describe: describe.filter(|value| !value.is_empty()),
             })
         })
@@ -225,6 +258,14 @@ mod tests {
         assert_eq!(entries[0].describe, None);
         assert_eq!(entries[2].oid, B);
         assert!(parse_submodule_status("garbage\n").is_empty());
+
+        // --cached 给出索引记录的提交：只填到指针不同的条目上。
+        let mut entries = entries;
+        let cached = parse_submodule_status(&format!("-{A} libs/uninit\n {A} libs/ok\n+{A} libs/moved\n"));
+        apply_recorded(&mut entries, &cached);
+        assert_eq!(entries[2].oid, B);
+        assert_eq!(entries[2].recorded_oid.as_deref(), Some(A));
+        assert!(entries.iter().enumerate().all(|(index, entry)| index == 2 || entry.recorded_oid.is_none()));
     }
 
     #[test]
@@ -247,7 +288,8 @@ mod tests {
 
     #[test]
     fn update_targets_refuse_unknown_conflicted_and_dirty_submodules() {
-        let entry = |path: &str, state| SubmoduleEntry { path: path.into(), oid: A.into(), state, describe: None };
+        let entry =
+            |path: &str, state| SubmoduleEntry { path: path.into(), oid: A.into(), state, recorded_oid: None, describe: None };
         let list = vec![
             entry("a", SubmoduleState::Uninitialized),
             entry("b", SubmoduleState::PointerChanged),

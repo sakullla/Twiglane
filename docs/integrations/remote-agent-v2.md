@@ -89,6 +89,7 @@ v1 的安装、版本握手和写入记录保持可读；v2 不读取也不 rein
 | events | `repo,after?` | `{repo,seq,watchDegraded,resync,events[]}`；见「变化事件」 |
 | receipt | `repo,operationId` | `{receipt,operationId,repo}` 或 `{receipt:null,state:"unknown",reason:"not_recorded",operationId,repo}` |
 | cancel | `targetId` | `{targetId,cancelled:bool,remoteStopped?:bool}` |
+| listDirectory | `path?,showHidden?`（不需要 `repo`） | `{path,parent,home,isRepository,entries[],truncated,hiddenCount,limit}`；见「目录浏览（listDirectory）」 |
 
 - `snapshot` 就是桌面的 `StatusSnapshot`（数值 generation、`BranchInfo`、带重命名/冲突/行统计的
   `FileChange`），差异就是 `DiffResponse`（`hunks`、`lines`、`snapshot`、`offset`、
@@ -107,6 +108,57 @@ v1 的安装、版本握手和写入记录保持可读；v2 不读取也不 rein
   调度器里那条远程命令（等价于桌面端 `cancel_remote`，排队中或运行中的子进程都会停）。因此
   `remoteStopped:true` 才表示「在途 fetch/pull/push 真的被中止」；远程可能已经收到部分请求，
   回答只说明不再等待，结果以刷新后的状态与回执为准。
+
+## 目录浏览（listDirectory）
+
+打开、克隆或新建远端仓库前，桌面端用它在选择器里浏览远端目录。它是 `hello.capabilities`
+里声明的独立能力：桌面只在组件声明了 `listDirectory` 时提供浏览，否则返回 `remote_unsupported`
+（“请直接输入远端路径”）。
+
+请求字段：
+
+- `path`：远端绝对路径。缺省或空串时列远端用户的主目录（POSIX 读 `HOME`，Windows 读
+  `USERPROFILE`；拿不到绝对路径时报 `home_unavailable`）。必须是绝对路径，不能含控制字符，
+  也不能有 `.`、`..` 段——上一级由结果里的 `parent` 给出，不靠拼 `..`。不符合时报 `invalid_path`。
+- `showHidden`：为真时列出 `.` 开头的条目；缺省为假，只计入 `hiddenCount`。
+
+结果字段：
+
+| 字段 | 含义 |
+|---|---|
+| `path` | 实际列出的目录，规整形式（去掉多余与结尾分隔符；Windows 统一为 `C:/...`） |
+| `parent` | 上一级目录；根目录（`/` 或 `C:/`）为 `null` |
+| `home` | 远端用户主目录；拿不到时为 `null` |
+| `isRepository` | 这个目录本身含 `.git`（文件或目录） |
+| `entries[]` | `{name,isDir,isRepository,readable,reason?}`：目录在前，再按名字（不分大小写）排序；`isRepository` 只对可读目录判断；不能读的目录 `readable:false` 并附 `reason`（“没有读取权限”“目录已不存在”“无法读取”） |
+| `truncated` | 条目超过上限或扫描超过上限时为真；不分页 |
+| `hiddenCount` | 因 `showHidden:false` 略过的隐藏条目数 |
+| `limit` | 本次返回的条目上限（2000） |
+
+错误码：`invalid_path`、`home_unavailable`、`permission_denied`、`path_not_found`、
+`not_a_directory`、`browse_failed`，被 `cancel` 中止时为 `cancelled`。
+
+边界与限制：
+
+- 只读：只调用 `metadata`/`read_dir`，不创建、不修改远端任何文件，不需要也不建立仓库会话
+  （不发 `open`、不写回执与 journal）。回归见
+  `list_directory_browses_without_a_repository_session_and_never_writes`。
+- 一次最多返回 2000 条；排序前最多收集 100000 个名字，巨型目录不会整份读进内存。
+- 名字不是合法 UTF-8 的条目直接略过（无法作为路径交回桌面端）；符号链接按目标判断是否目录。
+- 可以用 `cancel` 中止在途的列举。
+- 桌面端只接受 `/` 开头或盘符形式（`C:/`）的绝对路径：结果的 `path`/`parent` 不是这两种形式
+  （例如 Windows 远端主目录在 UNC 路径上）时按 `remote_protocol_mismatch` 拒绝，需要直接输入
+  路径。Windows 远端浏览目前没有实机验证。
+
+桌面端的浏览会话（`remote_ssh_browse_open` / `remote_ssh_browse_list` / `remote_ssh_browse_close`）：
+
+- 与打开仓库同一套建连、安装确认与握手核对，但不发 `open`；浏览的安装确认不能被仓库打开冒用。
+- 选择器收起浏览面板或关闭时关闭会话并结束传输。同时最多 4 个浏览会话。
+- 选择器没能关闭会话时（例如界面重载）也会回收：传输在列举中断开、或一次列举 60 秒没有回答时，
+  会话立即移除；10 分钟没有列举的会话由后台关闭传输，并在下一次浏览操作前移出登记。
+  已回收的会话再列举返回 `remote_browse_closed`，需要重新打开浏览。
+- 新建仓库时在浏览面板“选为父目录”只填入以 `/` 结尾的父目录（包括根目录 `/`），
+  仍须输入新目录名，新建按钮在此之前保持禁用。
 
 ## 写入操作
 

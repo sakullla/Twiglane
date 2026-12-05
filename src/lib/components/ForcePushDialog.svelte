@@ -95,10 +95,11 @@
     let reload = false;
     try {
       // 登录后的重试：首次尝试本身是一次写入，失败也会推进 generation，沿用预览时的值必然被判为过期。
-      // 改用见过的最新 generation；覆盖范围仍由预览时的期望提交（expectedOid）把关，远程变化时 Git 会拒绝。
+      // 改用见过的最新 generation；覆盖范围仍由预览时的期望提交（expectedOid）把关，远程变化时 Git 会拒绝；
+      // 推送内容由预览时的本地 HEAD（headOid）把关，本地 HEAD 已变化时后端返回 stale_preview，不推送。
       const snapshot = credential
-        ? await api.forcePushWithLease(opened.summary.path, checked.expectedOid, currentGeneration(), nextId(), credential)
-        : await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.generation, nextId());
+        ? await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.headOid, currentGeneration(), nextId(), credential)
+        : await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.headOid, checked.generation, nextId());
       onDone(snapshot);
     } catch (error) {
       const normalized = normalizeError(error);

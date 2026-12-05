@@ -3771,7 +3771,9 @@ describe("应用外壳", () => {
     expect(within(dialog).getByRole("region", { name: "将推送的本地提交" }).textContent).toContain("变基后的本地提交");
     expect(mocks.forcePushWithLease, "预览本身不推送").not.toHaveBeenCalled();
     await fireEvent.click(within(dialog).getByRole("button", { name: "确认强制推送" }));
-    await waitFor(() => expect(mocks.forcePushWithLease).toHaveBeenCalledWith(repoPath, expectedOid, 5, expect.any(Number)));
+    await waitFor(() =>
+      expect(mocks.forcePushWithLease).toHaveBeenCalledWith(repoPath, expectedOid, branch.headOid, 5, expect.any(Number)),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "强制推送（安全）" })).toBeNull());
     expect(document.body.textContent).toContain("已安全强制推送");
   });

@@ -401,16 +401,18 @@ describe("安全强推的就地登录", () => {
     await waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
     expect(onAuthRequired.mock.calls[0][0]).toMatchObject({ code: "auth", authTarget: target });
     expect(onAuthRequired.mock.calls[0][1]).toBe("强制推送");
-    expect(mocks.forcePushWithLease.mock.calls[0]).toEqual([repoPath, expectedOid, 5, 7]);
+    const headOid = "a".repeat(40);
+    expect(mocks.forcePushWithLease.mock.calls[0]).toEqual([repoPath, expectedOid, headOid, 5, 7]);
 
     const credential = { username: "alice", password: "bad", remember: false, target };
     await expect(retry!(credential)).resolves.toMatchObject({ code: "auth", message: rejected.message });
     // 不能沿用预览的 generation 5：那会被判为过期，登录后永远推不出去。
-    expect(mocks.forcePushWithLease.mock.calls[1]).toEqual([repoPath, expectedOid, 6, 7, credential]);
+    // 登录重试换成最新 generation，但仍带预览时的本地 HEAD：HEAD 变了后端会以 stale_preview 拒绝。
+    expect(mocks.forcePushWithLease.mock.calls[1]).toEqual([repoPath, expectedOid, headOid, 6, 7, credential]);
     expect(onDone).not.toHaveBeenCalled();
 
     await expect(retry!({ ...credential, password: "good" })).resolves.toBeNull();
-    expect(mocks.forcePushWithLease.mock.calls[2]).toEqual([repoPath, expectedOid, 7, 7, { ...credential, password: "good" }]);
+    expect(mocks.forcePushWithLease.mock.calls[2]).toEqual([repoPath, expectedOid, headOid, 7, 7, { ...credential, password: "good" }]);
     expect(onDone).toHaveBeenCalledWith({ ...snapshot, generation: 8 });
     expect(onAuthRequired, "重试被拒不再次弹出新的登录").toHaveBeenCalledTimes(1);
   });

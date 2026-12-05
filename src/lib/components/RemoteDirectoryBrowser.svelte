@@ -17,6 +17,14 @@
   export function remoteChildPath(parent: string, name: string): string {
     return parent.endsWith("/") ? parent + name : parent + "/" + name;
   }
+
+  /**
+   * 新建仓库的路径还缺目录名时的提示：以 `/` 结尾（包括远端根目录 `/` 与 `C:/`）表示只选了父目录。
+   * 返回空串表示可以新建。
+   */
+  export function remoteCreatePathReason(path: string): string {
+    return path.trim().endsWith("/") ? "请在父目录后输入新仓库的目录名。" : "";
+  }
 </script>
 
 <script lang="ts">

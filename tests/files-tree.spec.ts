@@ -205,7 +205,7 @@ describe("目录树交互", () => {
     ]);
     const submodules = [
       { path: "deps", oid: "1".repeat(40), state: "uninitialized" },
-      { path: "vendor", oid: "2".repeat(40), state: "pointerChanged" },
+      { path: "vendor", oid: "2".repeat(40), state: "pointerChanged", recordedOid: "3".repeat(40) },
     ];
     const props = { ...baseProps(), rows, submodules, onSubmoduleUpdate: vi.fn(), onOpenSubmodule: vi.fn() };
     render(FileTree, { props: props as never });
@@ -214,7 +214,12 @@ describe("目录树交互", () => {
     const vendor = within(treeEl).getByRole("treeitem", { name: "vendor" });
     expect(deps.textContent).toContain("子模块 · 未初始化");
     expect(vendor.textContent).toContain("子模块 · 指针变化");
-    expect(vendor.getAttribute("title")).toContain("22222222");
+    // 指针变化：行提示与标签分清当前检出（oid）与仓库记录（recordedOid）的提交。
+    expect(vendor.getAttribute("title")).toBe("子模块：指针变化（当前检出 22222222 · 仓库记录 33333333）");
+    expect(vendor.querySelector("[data-submodule-tag]")?.getAttribute("title")).toBe(
+      `子模块，当前检出 ${"2".repeat(12)} · 仓库记录 ${"3".repeat(12)}`,
+    );
+    expect(deps.querySelector("[data-submodule-tag]")?.getAttribute("title")).toBe(`子模块，仓库记录 ${"1".repeat(12)}`);
     expect(within(treeEl).getByRole("treeitem", { name: "README.md" }).querySelector("[data-submodule-tag]")).toBeNull();
 
     // 未初始化：只有「初始化」，不能作为仓库打开。

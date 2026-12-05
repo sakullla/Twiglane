@@ -14,6 +14,7 @@ import { api } from "../src/lib/api";
 import RemoteDirectoryBrowser, {
   remoteBreadcrumbs,
   remoteChildPath,
+  remoteCreatePathReason,
 } from "../src/lib/components/RemoteDirectoryBrowser.svelte";
 
 const HOST = { hostId: "native:aG9zdA", hostRevision: "7" };
@@ -101,6 +102,17 @@ describe("路径工具", () => {
     expect(remoteChildPath("/", "srv")).toBe("/srv");
     expect(remoteChildPath("C:/", "repo")).toBe("C:/repo");
     expect(remoteChildPath("/home/dev", "app")).toBe("/home/dev/app");
+  });
+
+  it("新建模式选中根目录 / 时同样等待输入目录名，不以 / 为目标新建", () => {
+    const reason = "请在父目录后输入新仓库的目录名。";
+    // 浏览面板选为父目录后填入的路径：根目录、盘符根与普通父目录都以 / 结尾。
+    expect(remoteCreatePathReason(remoteChildPath("/", ""))).toBe(reason);
+    expect(remoteCreatePathReason(remoteChildPath("C:/", ""))).toBe(reason);
+    expect(remoteCreatePathReason(remoteChildPath("/srv/work", ""))).toBe(reason);
+    expect(remoteCreatePathReason(" / ")).toBe(reason);
+    expect(remoteCreatePathReason("/fresh")).toBe("");
+    expect(remoteCreatePathReason("/srv/work/fresh")).toBe("");
   });
 });
 

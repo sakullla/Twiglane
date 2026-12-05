@@ -479,6 +479,13 @@ pub fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsStri
     (git.to_path_buf(), args)
 }
 
+/// 只读：子模块在超级仓库索引里记录的提交（与 `submodule status` 同格式）。
+pub fn submodule_status_cached_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([OsString::from("submodule"), OsString::from("status"), OsString::from("--cached")]);
+    (git.to_path_buf(), args)
+}
+
 /// 只读：更新前核对子模块内是否有未提交修改。`--ignore-submodules=none` 让仓库里
 /// `submodule.<name>.ignore` 之类的配置不能把子模块内的修改藏起来。
 pub fn submodule_dirty_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
@@ -1881,13 +1888,15 @@ pub fn rebase_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
 }
 
 /// 交互式变基：唯一带 `-i` 的序列命令。待办清单与提交说明由本程序的编辑器助手按确认过的计划写入（见
-/// `rebase_editor`）。关掉 autosquash/autostash，并在 Git 支持时关掉 update-refs，只改写当前分支。
+/// `rebase_editor`）。关掉 autosquash/autostash，并在 Git 支持时关掉 update-refs 与 rebase-merges
+/// （`rebase.rebaseMerges=true` 会生成 label/reset 指令，与确认的计划不符），只改写当前分支。
 /// `base` 由调用方校验为完整提交标识。不跳过、不推送。
 pub fn interactive_rebase_command(
     git: &Path,
     root: &Path,
     base: &str,
     no_update_refs: bool,
+    no_rebase_merges: bool,
 ) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
@@ -1898,6 +1907,9 @@ pub fn interactive_rebase_command(
     ]);
     if no_update_refs {
         args.push(OsString::from("--no-update-refs"));
+    }
+    if no_rebase_merges {
+        args.push(OsString::from("--no-rebase-merges"));
     }
     args.push(OsString::from(base));
     (git.to_path_buf(), args)
@@ -2571,11 +2583,13 @@ mod tests {
         }
         // 只有交互式变基命令本身被豁免 `--interactive`：它仍不得跳过、执行命令、自动压缩、自动临时保存或强推。
         for update_refs in [true, false] {
-            let interactive = interactive_rebase_command(git, root, &"c".repeat(40), update_refs).1;
+            let interactive =
+                interactive_rebase_command(git, root, &"c".repeat(40), update_refs, update_refs).1;
             assert!(interactive.iter().any(|arg| arg == "--interactive"));
             assert!(interactive.iter().any(|arg| arg == "--no-autosquash"));
             assert!(interactive.iter().any(|arg| arg == "--no-autostash"));
             assert_eq!(interactive.iter().any(|arg| arg == "--no-update-refs"), update_refs);
+            assert_eq!(interactive.iter().any(|arg| arg == "--no-rebase-merges"), update_refs);
             assert_eq!(interactive.last().unwrap(), &OsString::from("c".repeat(40)));
             assert!(!interactive.iter().any(|arg| {
                 let text = arg.to_string_lossy();
@@ -2586,6 +2600,7 @@ mod tests {
                     || text == "--autostash"
                     || text == "--root"
                     || text == "--update-refs"
+                    || text == "--rebase-merges"
                     || text == "--edit-todo"
             }));
             assert_no_force(&interactive);

@@ -1935,14 +1935,18 @@ const apiBase = {
   /** 安全强推预览：只读，列出将被覆盖与将推送的提交，以及确认时使用的期望值。 */
   forcePushPreview: (path: string, generation: number, requestId: number) =>
     invoke<ForcePushPreview>("force_push_preview", { path, generation, requestId }),
-  /** 确认后的安全强推：只带 `--force-with-lease=<引用>:<expectedOid>`，远程已变化时由 Git 拒绝覆盖。 */
+  /**
+   * 确认后的安全强推：只带 `--force-with-lease=<引用>:<expectedOid>`，远程已变化时由 Git 拒绝覆盖；
+   * `expectedHead` 是预览时的本地 HEAD，本地 HEAD 已变化时返回 `stale_preview`，不推送。
+   */
   forcePushWithLease: (
     path: string,
     expectedOid: string,
+    expectedHead: string,
     generation: number,
     requestId: number,
     credential: HttpCredential | null = null,
-  ) => invoke<StatusSnapshot>("force_push_with_lease", withCredential({ path, expectedOid, generation, requestId }, credential)),
+  ) => invoke<StatusSnapshot>("force_push_with_lease", withCredential({ path, expectedOid, expectedHead, generation, requestId }, credential)),
   /** 只读 `pull.rebase`：分叉拉取时标注与仓库配置一致的方式。 */
   pullConfigHint: (path: string, generation: number, requestId: number) =>
     invoke<PullConfigHint>("pull_config_hint", { path, generation, requestId }),
@@ -4367,13 +4371,18 @@ const remoteOverrides: Record<string, unknown> = {
   async forcePushWithLease(
     path: string,
     expectedOid: string,
+    expectedHead: string,
     generation: number,
     requestId: number,
     credential: HttpCredential | null = null,
   ): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.forcePushWithLease(path, expectedOid, generation, requestId, credential);
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.forcePushWithLease(path, expectedOid, expectedHead, generation, requestId, credential);
+    }
     const session = remoteBridgeSession(path, generation);
-    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "forcePushWithLease", withCredential({ expectedOid }, credential));
+    const { snapshot, credentialNote } = await remoteSyncWrite(
+      session, generation, "forcePushWithLease", withCredential({ expectedOid, expectedHead }, credential),
+    );
     return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 

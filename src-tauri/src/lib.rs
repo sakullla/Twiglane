@@ -1392,11 +1392,21 @@ async fn force_push_with_lease(
     state: State<'_, Arc<Backend>>,
     path: String,
     expected_oid: String,
+    expected_head: Option<String>,
     generation: u64,
     request_id: u64,
     credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::force_push_with_lease(state.inner(), &path, &expected_oid, generation, request_id, credential.as_ref()).await
+    crate::git::sync::force_push_with_lease(
+        state.inner(),
+        &path,
+        &expected_oid,
+        expected_head.as_deref(),
+        generation,
+        request_id,
+        credential.as_ref(),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]

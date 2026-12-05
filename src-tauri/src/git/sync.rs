@@ -2931,11 +2931,13 @@ pub async fn force_push_preview(
     })
 }
 
-/// 确认后的安全强推。`expected_oid` 必须是预览时的上游提交，且仍是当前远程跟踪引用的值。
+/// 确认后的安全强推。`expected_oid` 必须是预览时的上游提交，且仍是当前远程跟踪引用的值；
+/// `expected_head` 是预览时的本地 HEAD，给出时本地 HEAD 必须仍是它（推送的提交集合与预览一致）。
 pub async fn force_push_with_lease(
     backend: &Backend,
     path: &str,
     expected_oid: &str,
+    expected_head: Option<&str>,
     generation: u64,
     request_id: u64,
     credential: Option<&HttpCredential>,
@@ -2944,15 +2946,17 @@ pub async fn force_push_with_lease(
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
-    let result = force_push_at(backend, &root, &key, expected_oid, generation, request_id, auth).await;
+    let result = force_push_at(backend, &root, &key, expected_oid, expected_head, generation, request_id, auth).await;
     settle_credential(backend, &root, credential, result).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn force_push_at(
     backend: &Backend,
     root: &Path,
     key: &str,
     expected_oid: &str,
+    expected_head: Option<&str>,
     generation: u64,
     request_id: u64,
     auth: Vec<(OsString, OsString)>,
@@ -2962,8 +2966,24 @@ async fn force_push_at(
     let Some(expected_oid) = full_oid(expected_oid).filter(|oid| oid == expected_oid) else {
         return Err(AppError::new("force_invalid", "强制推送的期望提交无效，没有推送。"));
     };
+    let expected_head = match expected_head {
+        None => None,
+        Some(head) => match full_oid(head).filter(|oid| oid == head) {
+            Some(head) => Some(head),
+            None => return Err(AppError::new("force_invalid", "预览时的本地提交无效，没有推送。")),
+        },
+    };
     let git = require_git(backend).await?;
     let plan = load_force_plan(backend, &root, &git.path, generation, request_id).await?;
+    if expected_head.as_ref().is_some_and(|head| head != &plan.head_oid) {
+        // 本地 HEAD 在预览后变化（例如在外部终端提交或重置，工作区监视不一定推进代次）：
+        // 要推送的提交已不是预览里列出的那些，不推送。
+        return Err(AppError::new(
+            "stale_preview",
+            format!("本地 {} 的提交在预览后已经变化，没有推送。请重新打开强制推送预览核对。", plan.branch),
+        )
+        .with_generation(plan.generation));
+    }
     if plan.expected_oid != expected_oid {
         return Err(AppError::new(
             "stale_preview",
@@ -4233,7 +4253,7 @@ mod tests {
         assert_eq!(preview.expected_oid, pushed);
 
         // 没有凭据：认证失败带上目标与失败后的 generation（写入失败也会推进 generation）。
-        let failed = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3, None)
+        let failed = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), preview.generation, 3, None)
             .await
             .unwrap_err();
         assert_eq!(failed.code, "auth", "{}", failed.message);
@@ -4250,12 +4270,12 @@ mod tests {
             target: Some(target),
         };
         // 沿用预览的旧 generation 会被当成过期；界面必须用失败带回的 generation 重试。
-        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 4, Some(&credential))
+        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), preview.generation, 4, Some(&credential))
             .await
             .unwrap_err();
         assert_eq!(stale.code, "stale", "{}", stale.message);
         assert_eq!(remote_main(), pushed);
-        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, after, 5, Some(&credential))
+        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), after, 5, Some(&credential))
             .await
             .unwrap();
         assert_eq!(remote_main(), rewritten, "租约期望值仍是预览时的上游提交");
@@ -6334,11 +6354,11 @@ mod tests {
         assert_eq!(preview.pushing.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), vec![rewritten.as_str()]);
         assert!(!preview.overwritten_truncated && !preview.pushing_truncated);
 
-        let invalid = force_push_with_lease(&backend, &opened.summary.path, "HEAD", preview.generation, 4, None).await.unwrap_err();
+        let invalid = force_push_with_lease(&backend, &opened.summary.path, "HEAD", None, preview.generation, 4, None).await.unwrap_err();
         assert_eq!(invalid.code, "force_invalid");
 
         let before = fs::read_to_string(&trace).unwrap_or_default().len();
-        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 5, None)
+        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), preview.generation, 5, None)
             .await
             .unwrap();
         assert_eq!(snapshot.branch.ahead, Some(0));
@@ -6370,7 +6390,7 @@ mod tests {
         git(&other, &["push"]);
         let theirs = git_text(&other, &["rev-parse", "HEAD"]);
 
-        let error = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3, None)
+        let error = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), preview.generation, 3, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "lease_rejected", "{}", error.message);
@@ -6380,11 +6400,62 @@ mod tests {
 
         // 获取之后跟踪引用已变：旧预览的期望值不再接受，也不推送。
         let fetched = fetch_remote(&backend, &opened.summary.path, error.generation.unwrap(), 4, None).await.unwrap();
-        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, fetched.generation, 5, None)
+        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), fetched.generation, 5, None)
             .await
             .unwrap_err();
         assert_eq!(stale.code, "stale_preview");
         assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), theirs);
+    }
+
+    #[tokio::test]
+    async fn force_push_with_lease_refuses_when_local_head_moved_after_preview() {
+        let fixture = crate::test_support::git_fixture("force-lease-head");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let (pushed, rewritten) = rewrite_after_push(&work);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let preview = force_push_preview(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        assert_eq!(preview.head_oid, rewritten);
+
+        // 预览之后在外部终端又提交了一次：没有经过本程序，代次不一定推进，跟踪记录也没变。
+        fs::write(work.join("file.txt"), "base\nrewritten\nmore\n").unwrap();
+        git(&work, &["commit", "-am", "more"]);
+        assert_eq!(backend.scheduler.current_generation(&opened.summary.path), preview.generation);
+
+        let stale = force_push_with_lease(
+            &backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), preview.generation, 3, None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, "stale_preview", "{}", stale.message);
+        assert!(stale.message.contains("没有推送"), "{}", stale.message);
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), pushed, "远程保持原样");
+
+        // 登录后的重试同样带预览时的 HEAD：换成最新代次也不会推送预览以外的提交。
+        let generation = backend.scheduler.current_generation(&opened.summary.path);
+        let retried = force_push_with_lease(
+            &backend, &opened.summary.path, &preview.expected_oid, Some(&preview.head_oid), generation, 4, None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(retried.code, "stale_preview");
+        let invalid = force_push_with_lease(
+            &backend, &opened.summary.path, &preview.expected_oid, Some("HEAD"), generation, 5, None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.code, "force_invalid");
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), pushed);
+
+        // 重新预览后按新的 HEAD 确认：推送成功。
+        let again = force_push_preview(&backend, &opened.summary.path, generation, 6).await.unwrap();
+        assert_ne!(again.head_oid, rewritten);
+        force_push_with_lease(
+            &backend, &opened.summary.path, &again.expected_oid, Some(&again.head_oid), again.generation, 7, None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), again.head_oid);
     }
 
     /// 分叉后快进拉取失败，用户确认方式后走现有的合并/变基；冲突时中止回到执行前。
@@ -6559,6 +6630,7 @@ mod tests {
         let list = submodule_list(&backend, &cloned.path, updated.generation, 4).await.unwrap();
         assert_eq!(submodule_states(&list), [("libs/lib".to_string(), CheckedOut, c1.clone())]);
         assert_eq!(fs::read_to_string(work.join("libs/lib/a.txt")).unwrap(), "one\n");
+        assert_eq!(list.entries[0].recorded_oid, None);
 
         // 子模块里检出别的提交：状态标出指针变化，差异给出新旧提交。
         git(&work.join("libs/lib"), &["checkout", "-q", &c2]);
@@ -6567,6 +6639,8 @@ mod tests {
         assert_eq!(change.submodule, Some(crate::model::SubmoduleChange { commit_changed: true, modified: false, untracked: false }));
         let list = submodule_list(&backend, &cloned.path, status.generation, 6).await.unwrap();
         assert_eq!(submodule_states(&list), [("libs/lib".to_string(), PointerChanged, c2.clone())]);
+        // 指针不同：oid 是子模块当前检出的提交，recorded_oid 是超级仓库记录、更新会检出的提交。
+        assert_eq!(list.entries[0].recorded_oid.as_deref(), Some(c1.as_str()));
         let diff = crate::git::changes::load_diff(&backend, &cloned.path, "libs/lib", None, false, list.generation, 7, 0, 1000)
             .await
             .unwrap();

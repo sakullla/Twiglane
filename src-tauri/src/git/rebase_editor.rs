@@ -242,6 +242,18 @@ pub fn editor_env(plan_dir: &Path) -> Result<Vec<(OsString, OsString)>, AppError
     ])
 }
 
+/// 按计划执行时附加的 Git 全局配置：提交说明原样保留（`verbatim`），不按注释字符删行——
+/// 计划里的说明就是预览给用户看的全文，以 `#` 开头的行也属于说明。注释字符固定为 `#`，
+/// 使 Git 生成的待办清单注释与 `check_generated_todo` 的约定一致。
+pub fn plan_config_args() -> [OsString; 4] {
+    [
+        OsString::from("-c"),
+        OsString::from("commit.cleanup=verbatim"),
+        OsString::from("-c"),
+        OsString::from("core.commentChar=#"),
+    ]
+}
+
 /// 在已持有的写锁内运行一条带编辑器助手环境的 Git 写命令。
 pub(crate) async fn run_with_editor(
     guard: &mut WriteGuard<'_, RealRunner>,
@@ -251,7 +263,9 @@ pub(crate) async fn run_with_editor(
 ) -> Result<ProcessOutput, AppError> {
     let env = editor_env(plan_dir)?;
     guard.mark_written();
-    let (program, args) = command;
+    let (program, command_args) = command;
+    let mut args: Vec<OsString> = plan_config_args().into();
+    args.extend(command_args);
     let mut request = backend.runner.base_request(program, args, backend.shutdown.clone());
     request.extra_env.extend(env);
     run_process(request).await.map_err(|error| match error {
@@ -412,17 +426,39 @@ pub fn build_plan(
             _ => groups.push(vec![*index]),
         }
     }
+    // 每一组都记下最终说明（随组写入每个成员）：没有填写说明时，压缩组按预览拼接第一步与各 squash 的说明，
+    // 其余沿用第一步原文。Git 在任何时候（含冲突后继续）打开编辑器，助手都写入这份说明，
+    // 不留下 Git 生成的注释行。
+    let original: BTreeMap<&str, &str> =
+        commits.iter().map(|commit| (commit.oid.as_str(), commit.message.trim())).collect();
     let mut messages = BTreeMap::new();
     for group in &groups {
         let head = group[0];
         let has_squash = group.iter().skip(1).any(|index| normalized[*index].1 == "squash");
-        if let Some(message) = normalized[head].2.clone() {
-            if !has_squash {
-                normalized[head].1 = "reword".to_string();
+        let message = match normalized[head].2.clone() {
+            Some(message) => {
+                if !has_squash {
+                    normalized[head].1 = "reword".to_string();
+                }
+                message
             }
-            for index in group {
-                messages.insert(normalized[*index].0.clone(), message.clone());
+            None => {
+                let parts = std::iter::once(head).chain(
+                    group.iter().skip(1).copied().filter(|index| normalized[*index].1 == "squash"),
+                );
+                let joined = parts
+                    .filter_map(|index| original.get(normalized[index].0.as_str()).copied())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if joined.is_empty() {
+                    continue;
+                }
+                joined
             }
+        };
+        for index in group {
+            messages.insert(normalized[*index].0.clone(), message.clone());
         }
     }
     let todo = normalized
@@ -717,6 +753,8 @@ pub async fn interactive_rebase_start(
     let _gate = backend.actions.enter(action_key("merge", &repo_key(&root)))?;
     let mut guard = write_lock(backend, &root, generation, request_id).await?;
     let no_update_refs = (git.major, git.minor) >= (2, 38);
+    // rebase.rebaseMerges 配置自 Git 2.42 起存在；更早的版本默认就是线性清单。
+    let no_rebase_merges = (git.major, git.minor) >= (2, 42);
     let outcome = start_in_guard(
         &mut guard,
         backend,
@@ -727,6 +765,7 @@ pub async fn interactive_rebase_start(
         steps,
         allow_published,
         no_update_refs,
+        no_rebase_merges,
     )
     .await;
     let generation = guard.finish();
@@ -760,6 +799,7 @@ async fn start_in_guard(
     steps: &[RebaseStep],
     allow_published: bool,
     no_update_refs: bool,
+    no_rebase_merges: bool,
 ) -> Result<Started, AppError> {
     let snapshot = status_in_guard(guard, backend, git, root).await?;
     let operation = operation_in_guard(guard, git, root, &snapshot).await?;
@@ -798,7 +838,7 @@ async fn start_in_guard(
     let output = run_with_editor(
         guard,
         backend,
-        interactive_rebase_command(git, root, base, no_update_refs),
+        interactive_rebase_command(git, root, base, no_update_refs, no_rebase_merges),
         &plan_dir,
     )
     .await;
@@ -1005,7 +1045,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.todo[0].action, "reword");
-        assert_eq!(plan.messages.len(), 2);
+        assert_eq!(plan.messages.get(&a).map(String::as_str), Some("x"));
+        assert_eq!(plan.messages.get(&b).map(String::as_str), Some("x"));
+        // 没有填写说明的组沿用原文（冲突后继续时 Git 会打开编辑器，助手写回原文）。
+        assert_eq!(plan.messages.get(&c).map(String::as_str), Some("c"));
+        assert_eq!(plan.todo[2].action, "pick");
+
+        // 压缩组没有填写说明：按预览拼接第一步与 squash 的原文，fixup 的说明丢弃。
+        let plan = build_plan(
+            &commits,
+            &[step(&a, "pick", None), step(&b, "squash", None), step(&c, "fixup", None), step(&d, "pick", None)],
+            &d,
+            &"e".repeat(40),
+        )
+        .unwrap();
+        assert_eq!(plan.todo[0].action, "pick");
+        assert_eq!(plan.messages.get(&a).map(String::as_str), Some("a\n\nb"));
+        assert_eq!(plan.messages.get(&c).map(String::as_str), Some("a\n\nb"));
 
         let base = "e".repeat(40);
         let error = |steps: &[RebaseStep]| build_plan(&commits, steps, &d, &base).unwrap_err().code;
@@ -1076,10 +1132,16 @@ mod tests {
         fs::write(git_dir.join("rebase-merge").join("done"), format!("reword {b}\n")).unwrap();
         run_editor("message", &message, &plan_dir).unwrap();
         assert_eq!(fs::read_to_string(&message).unwrap(), "b renamed\n");
-        fs::write(&message, "one\n").unwrap();
+        // 未改说明的提交（例如冲突后继续）：写回计划里的原文，不留 Git 附加的注释。
+        fs::write(&message, "one\n\n# Conflicts:\n#\ta.txt\n").unwrap();
         fs::write(git_dir.join("rebase-merge").join("done"), format!("reword {b}\npick {a}\n")).unwrap();
         run_editor("message", &message, &plan_dir).unwrap();
-        assert_eq!(fs::read_to_string(&message).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(&message).unwrap(), "a\n");
+        // 计划外的提交：保持 Git 给出的原文。
+        fs::write(&message, "other\n").unwrap();
+        fs::write(git_dir.join("rebase-merge").join("done"), format!("pick {}\n", "c3".repeat(20))).unwrap();
+        run_editor("message", &message, &plan_dir).unwrap();
+        assert_eq!(fs::read_to_string(&message).unwrap(), "other\n");
 
         // 计划目录名不对、未知模式、缺参数：都失败。
         assert!(run_editor("message", &message, dir.path()).is_err());
@@ -1162,6 +1224,80 @@ mod tests {
         assert!(!repo.join(".git").join("rebase-merge").exists());
     }
 
+    #[tokio::test]
+    async fn comment_lines_survive_and_rebase_merges_config_does_not_change_the_plan() {
+        install_test_editor();
+        let fixture = crate::test_support::git_fixture("irebase-comments");
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let base = commit_file(&repo, "base.txt", "base\n", "base");
+        let c1 = commit_file(&repo, "one.txt", "1\n", "c1\n\n# kept heading in c1");
+        let c2 = commit_file(&repo, "two.txt", "2\n", "c2");
+        let c3 = commit_file(&repo, "three.txt", "3\n", "c3\n\n#7 kept in c3");
+        let c4 = commit_file(&repo, "four.txt", "4\n", "c4");
+        // 用户配置：变基保留合并结构、注释字符改为分号、提交说明按注释删行——都不能改变确认的计划。
+        git(&repo, &["config", "rebase.rebaseMerges", "true"]);
+        git(&repo, &["config", "core.commentChar", ";"]);
+        git(&repo, &["config", "commit.cleanup", "strip"]);
+
+        let backend = std::sync::Arc::new(fixture.backend());
+        let path = repo.to_string_lossy().to_string();
+        open_repository(&backend, &path, 1).await.unwrap();
+        let key = repo_key(&repo.canonicalize().unwrap());
+        plan_for(&backend, &path, &base, &key).await.unwrap();
+
+        // c2 改说明（含 # 与 ; 开头的行）；c3 不填说明压缩进 c1：拼接原文；c4 保持。
+        let reworded = "c2 renamed\n\n# Heading in body\n; semicolon line\nline";
+        let steps = [
+            step(&c2, "reword", Some(reworded)),
+            step(&c1, "pick", None),
+            step(&c3, "squash", None),
+            step(&c4, "pick", None),
+        ];
+        let result = interactive_rebase_start(
+            &backend,
+            &path,
+            &base,
+            &c4,
+            &steps,
+            false,
+            backend.scheduler.current_generation(&key),
+            internal_request_id(),
+        )
+        .await
+        .unwrap();
+        assert!(result.completed, "{}", result.note);
+        assert_eq!(
+            subjects(&repo, &format!("{base}..HEAD")),
+            [reworded, "c1\n\n# kept heading in c1\n\nc3\n\n#7 kept in c3", "c4"]
+        );
+
+        // 整条说明都是注释字符开头的行：原样写入，不因“说明为空”而停下。
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let commits: Vec<String> =
+            git(&repo, &["rev-list", "--reverse", &format!("{base}..HEAD")]).lines().map(str::to_string).collect();
+        let steps = [
+            step(&commits[0], "pick", None),
+            step(&commits[1], "pick", None),
+            step(&commits[2], "reword", Some("# only a comment-like line")),
+        ];
+        let result = interactive_rebase_start(
+            &backend,
+            &path,
+            &base,
+            &head,
+            &steps,
+            false,
+            backend.scheduler.current_generation(&key),
+            internal_request_id(),
+        )
+        .await
+        .unwrap();
+        assert!(result.completed, "{}", result.note);
+        assert_eq!(git(&repo, &["log", "-1", "--format=%B"]), "# only a comment-like line");
+        assert!(!repo.join(".git").join("rebase-merge").exists());
+    }
+
     /// c1: a.txt base→one；c2: a.txt one→two；c3: b.txt。计划 [c3, c2 改说明, 丢弃 c1] 在 c2 处冲突。
     fn conflicting(repo: &Path) -> (String, String, String, String) {
         git(repo, &["init", "-q", "-b", "main"]);
@@ -1182,7 +1318,11 @@ mod tests {
         let path = repo.to_string_lossy().to_string();
         open_repository(&backend, &path, 1).await.unwrap();
         let key = repo_key(&repo.canonicalize().unwrap());
-        let steps = [step(&c3, "pick", None), step(&c2, "reword", Some("two renamed")), step(&c1, "drop", None)];
+        let steps = [
+            step(&c3, "pick", None),
+            step(&c2, "reword", Some("two renamed\n\n# kept after conflict")),
+            step(&c1, "drop", None),
+        ];
         let result = interactive_rebase_start(
             &backend, &path, &base, &c3, &steps, false,
             backend.scheduler.current_generation(&key), internal_request_id(),
@@ -1202,10 +1342,40 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(done.operation, "rebase");
-        assert_eq!(subjects(&repo, &format!("{base}..HEAD")), ["c3", "two renamed"]);
+        assert_eq!(
+            subjects(&repo, &format!("{base}..HEAD")),
+            ["c3", "two renamed\n\n# kept after conflict"]
+        );
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "two\n");
         assert!(!repo.join(".git").join(PLAN_DIR).exists(), "完成后删除计划目录");
         assert!(!repo.join(".git").join("rebase-merge").exists());
+    }
+
+    #[tokio::test]
+    async fn conflict_on_a_plain_pick_keeps_the_original_message_without_git_comments() {
+        install_test_editor();
+        let fixture = crate::test_support::git_fixture("irebase-pick-continue");
+        let repo = fixture.repo("demo");
+        let (base, c1, c2, c3) = conflicting(&repo);
+        let backend = std::sync::Arc::new(fixture.backend());
+        let path = repo.to_string_lossy().to_string();
+        open_repository(&backend, &path, 1).await.unwrap();
+        let key = repo_key(&repo.canonicalize().unwrap());
+        let steps = [step(&c3, "pick", None), step(&c2, "pick", None), step(&c1, "drop", None)];
+        let result = interactive_rebase_start(
+            &backend, &path, &base, &c3, &steps, false,
+            backend.scheduler.current_generation(&key), internal_request_id(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.completed);
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        complete_merge(&backend, &path, "", backend.scheduler.current_generation(&key), internal_request_id())
+            .await
+            .unwrap();
+        // 原说明保留，Git 冲突时附加的注释（Conflicts: …）不写进提交。
+        assert_eq!(subjects(&repo, &format!("{base}..HEAD")), ["c3", "c2"]);
     }
 
     #[tokio::test]
@@ -1218,7 +1388,11 @@ mod tests {
         let path = repo.to_string_lossy().to_string();
         open_repository(&backend, &path, 1).await.unwrap();
         let key = repo_key(&repo.canonicalize().unwrap());
-        let steps = [step(&c3, "pick", None), step(&c2, "reword", Some("two renamed")), step(&c1, "drop", None)];
+        let steps = [
+            step(&c3, "pick", None),
+            step(&c2, "reword", Some("two renamed\n\n# kept after conflict")),
+            step(&c1, "drop", None),
+        ];
         let result = interactive_rebase_start(
             &backend, &path, &base, &c3, &steps, false,
             backend.scheduler.current_generation(&key), internal_request_id(),

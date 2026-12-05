@@ -73,7 +73,7 @@
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
   import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
   import { getRecentBranches, previousRecentBranch, recordRecentBranch, removeRecentBranch } from "./lib/recent-branches";
-  import { SUBMODULE_STATE_LABEL, submoduleRepositoryPath } from "./lib/submodule";
+  import { SUBMODULE_STATE_LABEL, submoduleCommitDetail, submoduleRepositoryPath } from "./lib/submodule";
   import type {
     AppFailure,
     AuthTarget,
@@ -134,7 +134,7 @@
   } from "./lib/ui";
   import BranchDialog from "./lib/components/BranchDialog.svelte";
   import RemoteOpenStatus from "./lib/components/RemoteOpenStatus.svelte";
-  import RemoteDirectoryBrowser, { remoteChildPath } from "./lib/components/RemoteDirectoryBrowser.svelte";
+  import RemoteDirectoryBrowser, { remoteChildPath, remoteCreatePathReason } from "./lib/components/RemoteDirectoryBrowser.svelte";
   import RemoteOpenProgress, { remoteOpenNextStep, remoteOpenPhases } from "./lib/components/RemoteOpenProgress.svelte";
   import type { RemoteOpenFeedback, RemoteReconnectResult } from "./lib/api";
   import type { MergeMode } from "./lib/components/MergeSetup.svelte";
@@ -4436,8 +4436,8 @@
     !remoteReviewSource && !remoteTarget ? "请选择一台 SSH 主机。" :
     !remoteReviewSource && remoteTarget?.unavailableReason ? remoteTarget.unavailableReason :
     remoteOpenPath === null ? "请输入远端绝对路径。" :
-    remotePickerAction === "create" && remotePath.trim().length > 1 && remotePath.trim().endsWith("/")
-      ? "请在父目录后输入新仓库的目录名。" :
+    // 新建：以 / 结尾（含远端根目录 /）表示只选了父目录，还要输入新仓库的目录名。
+    remotePickerAction === "create" && remoteCreatePathReason(remotePath) ? remoteCreatePathReason(remotePath) :
     remotePickerAction === "clone" && !remoteCloneUrl.trim() ? "请输入克隆地址。" :
     remotePickerAction === "clone" && remoteCloneAuth && (!remoteCloneUser.trim() || !remoteClonePassword)
       ? "请填写 HTTP 用户名和密码或令牌。" : "",
@@ -7517,7 +7517,7 @@
       return {
         icon: "package" as const,
         name: path,
-        detail: entry ? `${SUBMODULE_STATE_LABEL[entry.state]} · 记录的提交 ${entry.oid.slice(0, 8)}` : undefined,
+        detail: entry ? `${SUBMODULE_STATE_LABEL[entry.state]} · ${submoduleCommitDetail(entry)}` : undefined,
       };
     })}
     targetsLabel="要初始化或更新的子模块"

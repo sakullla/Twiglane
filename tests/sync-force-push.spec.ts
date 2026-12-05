@@ -111,7 +111,35 @@ describe("强制推送确认对话框", () => {
 
     await fireEvent.click(within(dialog).getByRole("button", { name: "确认强制推送" }));
     await waitFor(() => expect(onDone).toHaveBeenCalledWith(snapshot));
-    expect(forcePushWithLease).toHaveBeenCalledWith("/repo", "e".repeat(40), 5, 7);
+    // 带上预览时的本地 HEAD：本地提交在预览后变化时后端拒绝，不推送预览以外的提交。
+    expect(forcePushWithLease).toHaveBeenCalledWith("/repo", "e".repeat(40), "a".repeat(40), 5, 7);
+  });
+
+  it("本地 HEAD 在预览后变化时返回 stale_preview：不推送，旧预览作废，重新预览后按新 HEAD 确认", async () => {
+    forcePushPreview.mockResolvedValueOnce(preview());
+    forcePushWithLease.mockRejectedValueOnce({
+      code: "stale_preview", message: "本地 main 的提交在预览后已经变化，没有推送。请重新打开强制推送预览核对。", generation: 5,
+    });
+    const onDone = vi.fn();
+    render(ForcePushDialog, { props: { opened, disabled: false, nextId: () => 3, onClose: vi.fn(), onDone } });
+    const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
+    await within(dialog).findByRole("region", { name: "将从远程移除的提交" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "确认强制推送" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("本地 main 的提交在预览后已经变化");
+    expect(forcePushWithLease).toHaveBeenCalledWith("/repo", "e".repeat(40), "a".repeat(40), 5, 3);
+    expect(onDone).not.toHaveBeenCalled();
+    const confirm = within(dialog).getByRole("button", { name: "确认强制推送" }) as HTMLButtonElement;
+    expect(confirm.disabled, "旧预览不能再确认").toBe(true);
+
+    const moved = "c".repeat(40);
+    forcePushPreview.mockResolvedValueOnce(preview({ headOid: moved, generation: 6 }));
+    const snapshot = { ...opened.snapshot, generation: 7 };
+    forcePushWithLease.mockResolvedValueOnce(snapshot);
+    await fireEvent.click(within(dialog).getByRole("button", { name: /重新预览/ }));
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    await fireEvent.click(confirm);
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith(snapshot));
+    expect(forcePushWithLease).toHaveBeenLastCalledWith("/repo", "e".repeat(40), moved, 6, 3);
   });
 
   it("跟踪记录在预览后变化时不推送，要求重新预览后才能再确认", async () => {
@@ -155,7 +183,7 @@ describe("强制推送确认对话框", () => {
     await waitFor(() => expect(confirm.disabled).toBe(false));
     await fireEvent.click(confirm);
     await waitFor(() => expect(onDone).toHaveBeenCalledWith(snapshot));
-    expect(forcePushWithLease).toHaveBeenLastCalledWith("/repo", "e".repeat(40), 9, 1);
+    expect(forcePushWithLease).toHaveBeenLastCalledWith("/repo", "e".repeat(40), "a".repeat(40), 9, 1);
   });
 
   it("预览读取期间遇到 stale 时按最新 generation 重读一次", async () => {

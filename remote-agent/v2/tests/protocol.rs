@@ -2368,6 +2368,58 @@ fn force_push_with_lease_refuses_unseen_remote_commits_and_overwrites_after_refr
 }
 
 #[test]
+fn reflog_lists_previews_and_restores_with_reset_keep() {
+    let fixture = Fixture::new("reflog");
+    fixture.init();
+    fixture.write("a.txt", "one\n");
+    fixture.commit_all("one");
+    fixture.write("a.txt", "one\ntwo\n");
+    fixture.commit_all("two");
+    let lost = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fixture.repo, &fixture.config, &["reset", "--hard", "HEAD~1"]);
+    let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let list = agent.ok("reflog-list", "reflogList", json!({ "repo": repo }));
+    let entries = list["reflog"]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["action"], json!("reset"));
+    assert_eq!(entries[0]["oid"], json!(head));
+    assert!(entries.iter().any(|entry| entry["oid"] == json!(lost) && entry["action"] == json!("commit")));
+    assert_eq!(list["reflog"]["branch"], json!("main"));
+
+    let preview = agent.ok("reflog-preview", "reflogRestorePreview", json!({ "repo": repo, "target": lost }));
+    assert_eq!(preview["preview"]["canRestore"], json!(true));
+    assert_eq!(preview["preview"]["recovered"][0]["summary"], json!("two"));
+    assert_eq!(preview["preview"]["dropped"].as_array().unwrap().len(), 0);
+
+    // 已跟踪文件有未提交改动：整体拒绝，回执登记失败，文件原样保留。
+    fixture.write("a.txt", "local\n");
+    let state = agent.ok("reflog-status", "status", json!({ "repo": repo }));
+    let code = agent.error_code("reflog-dirty", "reflogRestore", json!({
+        "repo": repo, "operationId": "op-reflog-dirty", "stateToken": state["stateToken"],
+        "target": lost, "expectedHead": head,
+    }));
+    assert_eq!(code, "reflog_dirty");
+    let failed = agent.ok("reflog-receipt", "receipt", json!({ "repo": repo, "operationId": "op-reflog-dirty" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "local\n");
+
+    git(&fixture.repo, &fixture.config, &["checkout", "--", "a.txt"]);
+    let state = agent.ok("reflog-status-2", "status", json!({ "repo": repo }));
+    let restored = agent.ok("reflog-restore", "reflogRestore", json!({
+        "repo": repo, "operationId": "op-reflog-ok", "stateToken": state["stateToken"],
+        "target": lost, "expectedHead": head,
+    }));
+    assert_eq!(restored["receipt"]["state"], "completed");
+    assert_eq!(restored["reflog"]["headOid"], json!(lost));
+    assert_eq!(restored["reflog"]["previousHead"], json!(head));
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim(), lost);
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "one\ntwo\n");
+}
+
+#[test]
 fn pull_config_hint_reads_pull_rebase_without_changing_it() {
     let fixture = Fixture::new("pull-hint");
     fixture.init();

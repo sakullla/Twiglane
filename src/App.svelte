@@ -77,6 +77,7 @@
   import type {
     AppFailure,
     AuthTarget,
+    ReflogRestoreResult,
     BatchDeleteResult,
     CompareRef,
     DiffContextSlice,
@@ -153,6 +154,7 @@
   import PaneResizer from "./lib/components/PaneResizer.svelte";
   import PublishModal from "./lib/components/PublishModal.svelte";
   import ForcePushDialog from "./lib/components/ForcePushDialog.svelte";
+  import ReflogModal from "./lib/components/ReflogModal.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
@@ -1608,6 +1610,9 @@
         return;
       case "task.compare":
         openCompare();
+        return;
+      case "task.reflog":
+        openTask("reflog");
         return;
       case "branch.switch":
         openBranchSwitcher();
@@ -4090,6 +4095,15 @@
     pushFailure = null;
     banner = null;
     phaseNote = "已安全强制推送：远程已更新为本地提交。";
+    live = phaseNote;
+  }
+
+  /** 操作记录恢复完成：只移动了当前分支（reset --keep），没有推送。 */
+  function reflogDone(result: ReflogRestoreResult) {
+    closeTask();
+    mergeSnapshot(result.snapshot);
+    void refreshBranchTracking();
+    phaseNote = `已把 ${result.branch} 恢复到 ${shortOid(result.headOid)}，没有推送。可在操作记录里再恢复回 ${shortOid(result.previousHead)}。`;
     live = phaseNote;
   }
 
@@ -6797,6 +6811,7 @@
                   onRevealFile={(path) => void revealInFolder(path)}
                   onReadDocument={openDocument}
                   onBlame={remoteKey === null ? (path, revision, line, label) => openBlameView(path, revision, line, label) : undefined}
+                  onOpenReflog={() => runCommand("task.reflog")}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -7546,6 +7561,16 @@
     onDone={forcePushDone}
     onGeneration={adoptGeneration}
     onAuthRequired={offerSyncLogin}
+  />
+{:else if opened && taskModal === "reflog"}
+  <ReflogModal
+    {opened}
+    returnFocus={taskReturnFocus}
+    disabled={writeLocked}
+    {nextId}
+    onClose={closeTask}
+    onDone={reflogDone}
+    onGeneration={adoptGeneration}
   />
 {:else if opened && taskModal === "changeRequest"}
   <!-- 创建 MR/PR：平台、令牌和网页回退都在原生侧；这里只挂对话框并交回通知与关闭。 -->

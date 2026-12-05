@@ -377,4 +377,19 @@ describe("文件导航命令", () => {
     expect(item?.keywords).toContain("compare");
     expect(item?.keywords).toContain("对比");
   });
+
+  it("task.reflog 操作记录已注册到任务组，命令面板可用 reflog/撤销/恢复检索", () => {
+    const reflog = commandById("task.reflog")!;
+    expect(reflog).toBeTruthy();
+    expect(reflog.group).toBe("任务");
+    expect(reflog.title).toBe("操作记录…");
+    expect(reflog.hint).toContain("不会推送");
+    expect(commandAvailable(reflog, state())).toBe(true);
+    expect(commandAvailable(reflog, state({ hasRepo: false }))).toBe(false);
+    expect(commandReason(reflog, state({ hasRepo: false }))).toBe("先打开一个仓库");
+    const item = paletteItems(state()).find((entry) => entry.id === "task.reflog");
+    expect(item).toMatchObject({ group: "任务", title: "操作记录…", enabled: true });
+    expect(item?.keywords).toContain("reflog");
+    expect(item?.keywords).toContain("恢复");
+  });
 });

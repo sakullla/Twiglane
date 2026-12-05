@@ -116,6 +116,8 @@
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     /** 逐行追溯：revision 为提交号（新侧是这个提交，删除行是父提交），line 是右键命中的行。 */
     onBlame?: (path: string, revision: string | null, line: number | null, label: string) => void;
+    /** 历史工具栏菜单「操作记录…」：由外壳打开 HEAD 操作记录；不传时不显示入口。 */
+    onOpenReflog?: () => void;
   }
 
   const pageReads = new LatestReadQueue();
@@ -196,6 +198,7 @@
     onFileNav,
     onHunkNav,
     onActivity,
+    onOpenReflog,
     paneHead,
     paneResizer,
     branchGroups = true,
@@ -1880,6 +1883,16 @@
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: `复制提交 ${short}` };
   }
 
+  /** 历史工具栏的「更多」菜单：低频的仓库级入口（操作记录）。 */
+  function openToolsMenu(trigger: HTMLElement) {
+    if (!onOpenReflog) return;
+    const rect = trigger.getBoundingClientRect();
+    const entries: ContextMenuEntry[] = [
+      { id: "reflog", label: "操作记录…", icon: "history", run: () => onOpenReflog?.() },
+    ];
+    menu = { x: rect.left, y: rect.bottom + 4, entries, label: "历史工具" };
+  }
+
 
   function fileTitle(file: { path: string; originalPath: string | null }): string {
     return file.originalPath ? `${file.originalPath} → ${file.path}` : file.path;
@@ -1975,6 +1988,19 @@
             >
               <Icon name="branch" size={15} />
             </button>
+            {#if onOpenReflog}
+              <button
+                type="button"
+                class="icon-btn history-tools-menu"
+                aria-haspopup="menu"
+                aria-expanded={menu !== null && menu.label === "历史工具"}
+                aria-label="更多历史工具"
+                title="操作记录等更多工具"
+                onclick={(event) => openToolsMenu(event.currentTarget)}
+              >
+                <Icon name="more" size={15} />
+              </button>
+            {/if}
           </div>
           {#if moreFilters}
           {@const dateError = dateProblem()}

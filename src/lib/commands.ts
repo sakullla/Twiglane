@@ -559,6 +559,14 @@ const TASK_COMMANDS: CommandSpec[] = [
     reason: hasRepoReason,
   },
   {
+    id: "task.reflog",
+    group: "任务",
+    title: "操作记录…",
+    hint: "查看 HEAD 最近的提交、切换、变基与重置记录，可恢复到某一步；不会推送",
+    available: hasRepo,
+    reason: hasRepoReason,
+  },
+  {
     id: "task.abortMerge",
     group: "任务",
     title: "中止当前操作",
@@ -896,6 +904,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "task.stash": "stash 贮藏 储藏 搁置",
   "task.merge": "merge rebase 合并分支 变基",
   "task.compare": "compare diff 对比 比较 差异 分支 标签",
+  "task.reflog": "reflog undo history restore 操作记录 撤销 恢复 找回 重置 变基前",
   "task.abortMerge": "abort 取消合并 中止合并 中止变基 中止拣选 中止还原 中止当前操作",
   "branch.switch": "checkout switch branch 检出分支",
   "branch.previous": "previous branch last back 上一个分支 切回分支",

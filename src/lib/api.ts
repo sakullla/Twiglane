@@ -126,6 +126,9 @@ import type {
   PullIntegration,
   RemoteRemovePreview,
   UndoResult,
+  ReflogList,
+  ReflogRestorePreview,
+  ReflogRestoreResult,
   RevertOutcome,
   AmendOutcome,
   ChangeKind,
@@ -230,6 +233,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "conflict_view", "diff_context_lines", "document_remote_image", "document_resource",
   "file_blame", "file_history", "file_preview", "force_push_preview", "history_page",
   "load_diff", "load_task_diff", "merge_preview", "merge_session", "pull_config_hint",
+  "reflog_list", "reflog_restore_preview",
   "refresh_status", "remote_state", "remove_remote_preview", "repo_heads",
   "repository_content_search", "repository_directory", "repository_document",
   "repository_edit_snapshot", "repository_file_content", "repository_path_search",
@@ -242,7 +246,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
 const BACKGROUND_FETCH_NO_REMAP = new Set([
   "start_merge", "create_branch_from", "track_remote_as", "switch_branch", "update_branch",
   // 破坏性操作：明确列出，下面的前缀规则再兜底。
-  "checkout_commit", "undo_commit", "abort_merge",
+  "checkout_commit", "undo_commit", "abort_merge", "reflog_restore",
   "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
 ]);
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
@@ -250,7 +254,7 @@ const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|reposito
 const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   "mergeStart", "branchTrack", "branchSwitch", "branchUpdate",
   "discard", "branchDelete", "tagDelete", "deleteRemoteBranch", "remoteRemove", "stashDelete",
-  "mergeAbort", "undoCommit", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
+  "mergeAbort", "undoCommit", "reflogRestore", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
   "resolveConflict", "stashApply", "revert", "amendCommit",
 ]);
 
@@ -526,6 +530,14 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "hook_failed",
   "signing_failed",
   "empty_message",
+  // 操作记录恢复在写锁内复查后整体拒绝：都表示没有执行 reset。
+  "reflog_dirty",
+  "reflog_detached",
+  "reflog_head_changed",
+  "reflog_operation",
+  "reflog_same",
+  "reflog_target",
+  "reflog_failed",
 ]);
 
 /**
@@ -2224,6 +2236,15 @@ const apiBase = {
     invoke<AbortImpact>("abort_merge", { path, confirm, generation, requestId }),
   undoCommit: (path: string, expectedHead: string, confirm: boolean, generation: number, requestId: number) =>
     invoke<UndoResult>("undo_commit", { path, expectedHead, confirm, generation, requestId }),
+  /** HEAD 操作记录：只读，最近 100 条。 */
+  reflogList: (path: string, generation: number, requestId: number) =>
+    invoke<ReflogList>("reflog_list", { path, generation, requestId }),
+  /** 恢复预览：只读，列出恢复后不再包含与重新找回的提交，以及能否恢复。 */
+  reflogRestorePreview: (path: string, target: string, generation: number, requestId: number) =>
+    invoke<ReflogRestorePreview>("reflog_restore_preview", { path, target, generation, requestId }),
+  /** 确认后的恢复：写锁内复查后 `reset --keep <target>`，不推送。 */
+  reflogRestore: (path: string, target: string, expectedHead: string, generation: number, requestId: number) =>
+    invoke<ReflogRestoreResult>("reflog_restore", { path, target, expectedHead, generation, requestId }),
   discardChanges: (path: string, paths: string[], confirm: boolean, generation: number, requestId: number) =>
     invoke<DiscardResult>("discard_changes", { path, paths, confirm, generation, requestId }),
   setTheme: (theme: Theme) => invoke<void>("set_theme", { theme }),
@@ -4272,6 +4293,32 @@ const remoteOverrides: Record<string, unknown> = {
     return confirm
       ? remoteGitResult(session, generation, "undoCommit", "undo", fields)
       : remoteGitPreview(session, "undoCommitPreview", "undo", fields);
+  },
+
+  async reflogList(path: string, generation: number, requestId: number): Promise<ReflogList> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.reflogList(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "reflogList");
+    return { ...bridgeField<ReflogList>(result, "reflog"), generation: session.generation };
+  },
+
+  async reflogRestorePreview(path: string, target: string, generation: number, requestId: number): Promise<ReflogRestorePreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.reflogRestorePreview(path, target, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "reflogRestorePreview", { target });
+    return { ...bridgeField<ReflogRestorePreview>(result, "preview"), generation: session.generation };
+  },
+
+  async reflogRestore(
+    path: string,
+    target: string,
+    expectedHead: string,
+    generation: number,
+    requestId: number,
+  ): Promise<ReflogRestoreResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.reflogRestore(path, target, expectedHead, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "reflogRestore", "reflog", { target, expectedHead });
   },
 
   async amendCommit(

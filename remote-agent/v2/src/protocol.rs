@@ -110,6 +110,10 @@ pub const CAPABILITIES: &[&str] = &[
     "revertPreview",
     "undoCommit",
     "undoCommitPreview",
+    // 操作记录（可选能力）：列表与恢复预览只读，恢复只用 reset --keep。
+    "reflogList",
+    "reflogRestorePreview",
+    "reflogRestore",
     "checkoutCommit",
     "amendCommit",
     "amendCommitPreview",

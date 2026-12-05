@@ -2083,6 +2083,35 @@ pub fn reset_soft_command(git: &Path, root: &Path, parent: &str) -> (PathBuf, Ve
     (git.to_path_buf(), args)
 }
 
+/// HEAD 的操作记录（reflog），最新的在前。`--date=unix` 让 `%gd` 带出记录时间：`HEAD@{<秒>}`。
+/// 只读，不写入仓库。
+pub fn reflog_list_command(git: &Path, root: &Path, limit: usize) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("reflog"),
+        OsString::from("show"),
+        OsString::from("--no-color"),
+        OsString::from("--date=unix"),
+        OsString::from(format!("--max-count={limit}")),
+        OsString::from("--format=%H%x1f%gd%x1f%gs%x1f%s%x1e"),
+        OsString::from("HEAD"),
+        OsString::from("--"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 操作记录恢复：只用 `reset --keep`，不使用 `--hard`/`--mixed`。
+/// `--keep` 遇到会被覆盖的本地改动时整体拒绝，不丢任何未提交内容。`target` 由调用方校验为完整提交标识。
+pub fn reset_keep_command(git: &Path, root: &Path, target: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("reset"),
+        OsString::from("--keep"),
+        OsString::from(target),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 pub fn checkout_index_stage_command(
     git: &Path,
     root: &Path,
@@ -2423,6 +2452,17 @@ mod tests {
         assert!(!reset_args
             .iter()
             .any(|arg| arg == "--hard" || arg == "--mixed"));
+        // 操作记录恢复只用 --keep：同样不得出现 --hard/--mixed，也不得带强制选项。
+        let keep_args = reset_keep_command(git, root, &"a".repeat(40)).1;
+        assert!(keep_args.iter().any(|arg| arg == "--keep"));
+        assert!(!keep_args
+            .iter()
+            .any(|arg| arg == "--hard" || arg == "--mixed" || arg == "--merge" || arg == "--soft"));
+        assert_no_force(&keep_args);
+        let reflog_args = reflog_list_command(git, root, 101).1;
+        assert!(reflog_args.iter().any(|arg| arg == "reflog"));
+        assert!(reflog_args.iter().any(|arg| arg == "--max-count=101"));
+        assert!(!reflog_args.iter().any(|arg| arg == "expire" || arg == "delete"));
         let clean_args = clean_files_command(git, root, &[PathBuf::from("only.txt")]).1;
         assert!(clean_args.iter().any(|arg| arg == "-f"));
         assert!(!clean_args

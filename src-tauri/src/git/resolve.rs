@@ -3965,7 +3965,7 @@ fn parse_stash_oids(bytes: &[u8]) -> Result<Vec<String>, AppError> {
     Ok(oids)
 }
 
-fn repo_root(path: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn repo_root(path: &str) -> Result<PathBuf, AppError> {
     let root = canonical_existing(&validate_input_path(path)?)?;
     if !root.join(".git").exists() {
         return Err(AppError::new(
@@ -3976,7 +3976,7 @@ fn repo_root(path: &str) -> Result<PathBuf, AppError> {
     Ok(root)
 }
 
-fn ensure_no_index_lock(root: &Path) -> Result<(), AppError> {
+pub(crate) fn ensure_no_index_lock(root: &Path) -> Result<(), AppError> {
     if root.join(".git").join("index.lock").exists() {
         return Err(AppError::new(
             "index_lock",
@@ -3990,7 +3990,7 @@ fn capture_limit(backend: &Backend) -> usize {
     backend.runner.output_limit.min(DIFF_PREVIEW_BYTES)
 }
 
-async fn write_lock<'a>(
+pub(crate) async fn write_lock<'a>(
     backend: &'a Backend,
     root: &Path,
     generation: u64,
@@ -4002,7 +4002,7 @@ async fn write_lock<'a>(
         .await
 }
 
-async fn run_spec(
+pub(crate) async fn run_spec(
     guard: &mut WriteGuard<'_, RealRunner>,
     command: (PathBuf, Vec<std::ffi::OsString>),
     writes: bool,
@@ -4031,7 +4031,7 @@ async fn run_spec_with_input(
         .await
 }
 
-async fn run_read(
+pub(crate) async fn run_read(
     backend: &Backend,
     root: &Path,
     generation: u64,
@@ -4052,7 +4052,7 @@ async fn run_read(
     Ok((scheduled.output, scheduled.generation))
 }
 
-async fn read_status(
+pub(crate) async fn read_status(
     backend: &Backend,
     root: &Path,
     generation: u64,
@@ -4080,7 +4080,7 @@ async fn read_status(
     .await
 }
 
-async fn status_in_guard(
+pub(crate) async fn status_in_guard(
     guard: &mut WriteGuard<'_, RealRunner>,
     backend: &Backend,
     git: &Path,
@@ -4107,7 +4107,7 @@ async fn operation_kind(
     operation_from_snapshot(backend, root, git, &snapshot, internal_request_id()).await
 }
 
-async fn operation_from_snapshot(
+pub(crate) async fn operation_from_snapshot(
     backend: &Backend,
     root: &Path,
     git: &Path,
@@ -4127,7 +4127,7 @@ async fn operation_from_snapshot(
     operation_from_paths(root, snapshot, &output)
 }
 
-async fn operation_in_guard(
+pub(crate) async fn operation_in_guard(
     guard: &mut WriteGuard<'_, RealRunner>,
     git: &Path,
     root: &Path,
@@ -4858,7 +4858,7 @@ fn command_text(output: &ProcessOutput) -> String {
     )
 }
 
-fn attach_generation(error: AppError, generation: u64) -> AppError {
+pub(crate) fn attach_generation(error: AppError, generation: u64) -> AppError {
     if error.generation.is_some() {
         error
     } else {

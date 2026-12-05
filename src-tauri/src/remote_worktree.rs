@@ -690,6 +690,13 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "remote_failed" => "Git 没有完成这次远程配置修改。",
         "remote_unverified" => "远程配置与预期不一致，请刷新后核对。",
         "remote_branches_changed" => "以这个远程为上游的分支已变化，没有删除。请重新确认。",
+        "reflog_dirty" => "暂存区或工作区有未提交改动。请先提交或临时保存，未恢复。",
+        "reflog_detached" => "当前不在本地分支上（游离 HEAD），未恢复。",
+        "reflog_head_changed" => "当前提交在预览后已经变化，未恢复。请重新打开操作记录核对。",
+        "reflog_operation" => "仓库有进行中的合并、变基或冲突。请先完成或中止，未恢复。",
+        "reflog_same" => "当前分支已经在这个提交上，不需要恢复。",
+        "reflog_target" => "这条记录指向的提交已不存在或无效，未恢复。",
+        "reflog_failed" => "Git 没有完成恢复，当前分支与工作区保持原样。",
         _ => {
             return AppError::new(
                 "ssh_failed",
@@ -1997,6 +2004,8 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "mergeAbortPreview",
     "revertPreview",
     "undoCommitPreview",
+    "reflogList",
+    "reflogRestorePreview",
     "amendCommitPreview",
     "discardPreview",
     "cancelRemote",
@@ -2055,6 +2064,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "cherryPick",
     "revert",
     "undoCommit",
+    "reflogRestore",
     "checkoutCommit",
     "amendCommit",
     "discard",
@@ -2076,6 +2086,9 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "remoteRemovePreview",
     "remoteRemove",
     "remoteSetPushUrl",
+    "reflogList",
+    "reflogRestorePreview",
+    "reflogRestore",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2655,6 +2668,14 @@ fn definitive_error(code: &str) -> bool {
             | "hook_failed"
             | "signing_failed"
             | "empty_message"
+            // 操作记录恢复在写锁内复查后整体拒绝：这些码都表示没有执行 reset。
+            | "reflog_dirty"
+            | "reflog_detached"
+            | "reflog_head_changed"
+            | "reflog_operation"
+            | "reflog_same"
+            | "reflog_target"
+            | "reflog_failed"
             // 远端组件明确说「没有这个操作」或在执行前拒绝：请求没有生效，不算结果未知。
             // 这里同时收 v1/v2 的原始码与翻译后的码，避免先在 remote_error 里翻过一遍而漏判。
             | "remote_unsupported"
@@ -2757,6 +2778,7 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "cherryPick" => Some("cherryPick"),
         "revert" => Some("revert"),
         "undoCommit" => Some("undo"),
+        "reflogRestore" => Some("reflog"),
         "amendCommit" => Some("amend"),
         "discard" => Some("discard"),
         _ => None,
@@ -3595,6 +3617,28 @@ input.on("line", line => {
         assert_eq!(required.code, "unsupported_op");
         assert_eq!(remote_error("lease_rejected").code, "lease_rejected");
         assert!(remote_error("lease_rejected").message.contains("未覆盖"));
+    }
+
+    #[test]
+    fn reflog_ops_are_optional_bridge_capabilities() {
+        assert!(matches!(bridge_kind("reflogList"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("reflogRestorePreview"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("reflogRestore"), Ok(BridgeKind::Write)));
+        assert_eq!(write_result_field("reflogRestore"), Some("reflog"));
+        for op in ["reflogList", "reflogRestorePreview", "reflogRestore"] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported");
+        }
+        for code in [
+            "reflog_dirty", "reflog_detached", "reflog_head_changed", "reflog_operation",
+            "reflog_same", "reflog_target", "reflog_failed",
+        ] {
+            let mapped = remote_error(code);
+            assert_eq!(mapped.code, code, "{code} 保留原分类");
+            assert!(mapped.message.contains("恢复"), "{code}: {}", mapped.message);
+            assert!(definitive_error(code), "{code} 表示没有执行 reset");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

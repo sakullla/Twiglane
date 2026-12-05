@@ -23,7 +23,8 @@ export type TaskModal =
   | "scope"
   | "publish"
   | "changeRequest"
-  | "forcePush";
+  | "forcePush"
+  | "reflog";
 
 /** 独立只读对比的引用类别：区分本地分支、远程分支、标签与游离 HEAD。 */
 export type CompareRefKind = "local" | "remote" | "tag" | "head";
@@ -1452,6 +1453,52 @@ export interface AbortImpact {
   paths: string[];
   stashOids: string[];
   note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** HEAD 操作记录的一条：index 是 HEAD@{index}，0 为当前。 */
+export interface ReflogEntry {
+  index: number;
+  oid: string;
+  /** commit、amend、checkout、rebase、reset、merge、pull、cherry-pick、revert、clone、branch、other。 */
+  action: string;
+  /** Git 记录的原始说明。 */
+  message: string;
+  /** 记录时间（秒）。 */
+  at: number;
+  summary: string;
+}
+
+export interface ReflogList {
+  generation: number;
+  headOid: string | null;
+  branch: string | null;
+  detached: boolean;
+  entries: ReflogEntry[];
+  truncated: boolean;
+}
+
+/** 恢复预览：dropped 为恢复后当前分支不再包含的提交，recovered 为重新找回的提交。 */
+export interface ReflogRestorePreview {
+  generation: number;
+  target: string;
+  headOid: string | null;
+  branch: string | null;
+  dropped: CommitBrief[];
+  droppedTruncated: boolean;
+  recovered: CommitBrief[];
+  recoveredTruncated: boolean;
+  canRestore: boolean;
+  blocker: string | null;
+  note: string;
+  localPaths: string[];
+}
+
+export interface ReflogRestoreResult {
+  generation: number;
+  previousHead: string;
+  headOid: string;
+  branch: string;
   snapshot: StatusSnapshot;
 }
 

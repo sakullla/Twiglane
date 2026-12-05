@@ -713,6 +713,52 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("bridges the reflog list, restore preview and reset --keep restore as optional SSH capabilities", async () => {
+    const repo = await openHost();
+    const head = "a".repeat(40);
+    const target = "b".repeat(40);
+    const reflog = {
+      generation: 99, headOid: head, branch: "main", detached: false, truncated: false,
+      entries: [{ index: 0, oid: head, action: "reset", message: "reset: moving to HEAD~1", at: 1, summary: "one" }],
+    };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", reflog });
+    const listed = await api.reflogList(keyA, repo.generation, 1);
+    expect(listed).toMatchObject({ generation: repo.generation, entries: reflog.entries });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "reflogList" });
+
+    const preview = {
+      generation: 99, target, headOid: head, branch: "main", dropped: [], droppedTruncated: false,
+      recovered: [{ oid: target, summary: "two", authorName: "Ada", authoredAt: 1 }], recoveredTruncated: false,
+      canRestore: true, blocker: null, note: "", localPaths: [],
+    };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", preview });
+    const previewed = await api.reflogRestorePreview(keyA, target, repo.generation, 2);
+    expect(previewed).toMatchObject({ target, canRestore: true, generation: repo.generation });
+    expect(port.call.mock.calls[1][0]).toMatchObject({ sessionId: "session-a", op: "reflogRestorePreview", fields: { target } });
+
+    const after = snapshot({ head: target, generation: "g2" });
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "reflog1", snapshot: after,
+      reflog: { generation: 100, previousHead: head, headOid: target, branch: "main", snapshot: {} },
+    });
+    const done = await api.reflogRestore(keyA, target, head, repo.generation, 3);
+    expect(port.call.mock.calls[2][0]).toMatchObject({
+      sessionId: "session-a", op: "reflogRestore", fields: { target, expectedHead: head },
+    });
+    expect(done).toMatchObject({ headOid: target, previousHead: head, branch: "main" });
+    expect(done.snapshot.generation).toBe(done.generation);
+
+    // 写锁内复查拒绝：明确没有执行，不留待确认记录。
+    port.call.mockResolvedValueOnce({ state: "failed", operationId: "reflog2", code: "reflog_dirty", message: "暂存区或工作区有未提交改动。请先提交或临时保存，未恢复。" });
+    await expect(api.reflogRestore(keyA, target, head, done.generation, 4)).rejects.toMatchObject({ code: "reflog_dirty" });
+    expect(remoteRepositoryState(keyA)).toMatchObject({ pending: false });
+
+    // 旧组件没有这项可选能力：提示更新组件，不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.reflogList(keyA, done.generation, 5)).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("reads pull.rebase on the SSH host for the diverged-pull label and degrades to null on older agents", async () => {
     const repo = await openHost();
     port.call.mockResolvedValueOnce({ repo: "repo-a", integration: "rebase" });

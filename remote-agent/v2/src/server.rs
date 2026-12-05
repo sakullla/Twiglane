@@ -24,6 +24,7 @@ use crate::git::gate::RepoWriteLock;
 use crate::git::heads;
 use crate::git::history::{self, HistoryRequest};
 use crate::git::ops::{self, Backend, RepoState};
+use crate::git::reflog;
 use crate::git::resolve;
 use crate::git::runner::RealRunner;
 use crate::git::schedule::{internal_request_id, JobKind};
@@ -142,6 +143,7 @@ enum WriteOp {
     CherryPick,
     Revert,
     UndoCommit,
+    ReflogRestore,
     CheckoutCommit,
     AmendCommit,
     Discard,
@@ -198,6 +200,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::CherryPick,
     WriteOp::Revert,
     WriteOp::UndoCommit,
+    WriteOp::ReflogRestore,
     WriteOp::CheckoutCommit,
     WriteOp::AmendCommit,
     WriteOp::Discard,
@@ -273,6 +276,7 @@ impl WriteOp {
             Self::CherryPick => "cherryPick",
             Self::Revert => "revert",
             Self::UndoCommit => "undoCommit",
+            Self::ReflogRestore => "reflogRestore",
             Self::CheckoutCommit => "checkoutCommit",
             Self::AmendCommit => "amendCommit",
             Self::Discard => "discard",
@@ -600,6 +604,8 @@ impl Context {
             "tagState" => self.tag_state(&request.fields, cancel).await,
             "remoteState" => self.remote_state(&request.fields, cancel).await,
             "forcePushPreview" => self.force_push_preview(&request.fields, cancel).await,
+            "reflogList" => self.reflog_list(&request.fields, cancel).await,
+            "reflogRestorePreview" => self.reflog_restore_preview(&request.fields, cancel).await,
             "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
@@ -1315,6 +1321,42 @@ impl Context {
         let preview = sync::force_push_preview(
             &self.backend,
             &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    /// 操作记录：只读 HEAD reflog 最近 100 条。
+    async fn reflog_list(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let list = reflog::reflog_list(&self.backend, &session.key, generation, internal_request_id()).await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "reflog": list }))
+    }
+
+    /// 操作记录恢复预览：只读，列出将不再包含与重新找回的提交。
+    async fn reflog_restore_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let target = string_field(fields, "target")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = reflog::reflog_restore_preview(
+            &self.backend,
+            &session.key,
+            &target,
             generation,
             internal_request_id(),
         )
@@ -2882,6 +2924,20 @@ impl Context {
                 )
                 .await?;
                 Ok(("undo".to_string(), to_value(result)?))
+            }
+            WriteOp::ReflogRestore => {
+                let target = string_field(fields, "target")?;
+                let expected_head = string_field(fields, "expectedHead")?;
+                let result = reflog::reflog_restore(
+                    backend,
+                    path,
+                    &target,
+                    &expected_head,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("reflog".to_string(), to_value(result)?))
             }
             WriteOp::CheckoutCommit => {
                 let oid = string_field(fields, "oid")?;

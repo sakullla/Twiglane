@@ -960,6 +960,63 @@ pub struct AbortImpact {
     pub snapshot: StatusSnapshot,
 }
 
+/// HEAD 操作记录的一条：`index` 是 `HEAD@{index}` 的序号，0 为当前。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogEntry {
+    pub index: u32,
+    pub oid: String,
+    /// 动作分类：commit、checkout、rebase、reset、merge、pull、cherry-pick、revert、amend 等。
+    pub action: String,
+    /// Git 记录的原始说明（`%gs`）。
+    pub message: String,
+    /// 记录时间（秒）。
+    pub at: i64,
+    /// 该提交的摘要。
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogList {
+    pub generation: u64,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub entries: Vec<ReflogEntry>,
+    pub truncated: bool,
+}
+
+/// 恢复预览：dropped 是恢复后当前分支不再包含的提交（target..HEAD），
+/// recovered 是恢复后重新找回的提交（HEAD..target）。`blocker` 为空时才能恢复。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogRestorePreview {
+    pub generation: u64,
+    pub target: String,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+    pub dropped: Vec<CommitBrief>,
+    pub dropped_truncated: bool,
+    pub recovered: Vec<CommitBrief>,
+    pub recovered_truncated: bool,
+    pub can_restore: bool,
+    pub blocker: Option<String>,
+    pub note: String,
+    /// 阻止恢复的已跟踪改动（最多 200 条）。
+    pub local_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogRestoreResult {
+    pub generation: u64,
+    pub previous_head: String,
+    pub head_oid: String,
+    pub branch: String,
+    pub snapshot: StatusSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UndoResult {

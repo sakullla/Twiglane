@@ -280,6 +280,9 @@ pub fn run() {
             complete_merge,
             abort_merge,
             undo_commit,
+            reflog_list,
+            reflog_restore_preview,
+            reflog_restore,
             amend_commit,
             discard_changes,
             set_theme,
@@ -2661,6 +2664,39 @@ async fn undo_commit(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+async fn reflog_list(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ReflogList, AppError> {
+    crate::git::reflog::reflog_list(state.inner(), &path, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn reflog_restore_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ReflogRestorePreview, AppError> {
+    crate::git::reflog::reflog_restore_preview(state.inner(), &path, &target, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn reflog_restore(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target: String,
+    expected_head: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ReflogRestoreResult, AppError> {
+    crate::git::reflog::reflog_restore(state.inner(), &path, &target, &expected_head, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
 #[allow(clippy::too_many_arguments)]
 async fn amend_commit(
     state: State<'_, Arc<Backend>>,
@@ -3593,6 +3629,9 @@ two
             "complete_merge",
             "abort_merge",
             "undo_commit",
+            "reflog_list",
+            "reflog_restore_preview",
+            "reflog_restore",
             "discard_changes",
         ] {
             let payload = payload_after(command);

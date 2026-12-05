@@ -40,7 +40,7 @@ vi.mock("../src/lib/remote-worktree", async (importOriginal) => {
   return { ...actual, remoteWorktreePort: port, remoteReviewPort: review };
 });
 
-import { api, listenEvent, openRemoteRepository, remoteRepositoryState } from "../src/lib/api";
+import { api, listenEvent, openRemoteRepository, remoteRepositoryState, resetBackgroundFetchRounds } from "../src/lib/api";
 import {
   REMOTE_READ_OPS,
   REMOTE_TERMINAL_OPS,
@@ -744,6 +744,86 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     await push;
   });
 
+  it("后台获取在途时手动暂存、提交等它结束再写入，代次随获取推进，不被 write_pending 拒绝", async () => {
+    const repo = await openHost();
+    const hold = deferred<unknown>();
+    port.call.mockReturnValueOnce(hold.promise);
+    const background = api.fetchRemote(keyA, repo.generation, 1, null, { background: true });
+    // 在途的后台获取不算「待核对」，界面不显示重新打开提示。
+    expect(remoteRepositoryState(keyA)?.pending).toBe(false);
+
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "stage1", snapshot: snapshot({ generation: "g3" }) });
+    port.write.mockResolvedValueOnce({
+      state: "completed", operationId: "commit1", snapshot: snapshot({ generation: "g4", files: [], head: "b".repeat(40) }),
+    });
+    const staged = api.stageFiles(keyA, ["small.txt"], repo.generation, 2);
+    const committed = staged.then((next) => api.commitChanges(keyA, "提交", next.generation, 3));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 获取没结束前不发出任何手动写入。
+    expect(port.call).toHaveBeenCalledTimes(1);
+    expect(port.write).not.toHaveBeenCalled();
+
+    hold.resolve({ state: "completed", operationId: "bg1", snapshot: snapshot({ generation: "g2" }) });
+    const fetched = await background;
+    expect(fetched.generation).toBeGreaterThan(repo.generation);
+    // 暂存拿的是获取前的代次：只隔了这一轮获取，换成获取后的代次与令牌。
+    const afterStage = await staged;
+    expect(port.call.mock.calls[1][0]).toMatchObject({ op: "stage", fields: { paths: ["small.txt"] }, generation: "g2" });
+    await expect(committed).resolves.toMatchObject({ oid: "b".repeat(40), pushed: false });
+    expect(port.write.mock.calls[0][0]).toMatchObject({ op: "commit", generation: "g3" });
+    expect(afterStage.generation).toBeGreaterThan(fetched.generation);
+    expect(remoteRepositoryState(keyA)?.pending).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("后台获取在途时提交并推送等待其结束后照常完成", async () => {
+    const repo = await openHost();
+    const head = "c".repeat(40);
+    const hold = deferred<unknown>();
+    port.call.mockReturnValueOnce(hold.promise);
+    const background = api.fetchRemote(keyA, repo.generation, 1, null, { background: true });
+    const committed = snapshot({ generation: "g3", head, files: [] });
+    const continuation = { head, branch: "feature", commitOperationId: "commit1" };
+    port.write.mockResolvedValueOnce({ state: "completed", operationId: "commit1", snapshot: committed, pushContinuations: [continuation] });
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "push1", snapshot: committed, pushContinuations: [] });
+    const report = api.commitAndPush(keyA, "new commit", repo.generation, 2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(port.write).not.toHaveBeenCalled();
+    hold.resolve({ state: "completed", operationId: "bg1", snapshot: snapshot({ generation: "g2" }) });
+    await background;
+    await expect(report).resolves.toMatchObject({ committed: true, pushed: true, oid: head, pushUnconfirmed: false });
+    expect(port.call.mock.calls.map(([request]) => request.op)).toEqual(["fetch", "resumePush"]);
+  });
+
+  it("后台获取回「未知」时按操作 ID 查回执：确认未生效即清除待核对，后续写入照常", async () => {
+    const repo = await openHost();
+    port.call.mockResolvedValueOnce({ state: "unknown", operationId: "bg1", op: "fetch", message: "连接抖动" });
+    port.recover.mockResolvedValueOnce({ state: "failed", operationId: "bg1", code: "fetch_failed", message: "获取没有执行。" });
+    await expect(api.fetchRemote(keyA, repo.generation, 1, null, { background: true }))
+      .rejects.toMatchObject({ code: "fetch_failed" });
+    expect(port.recover).toHaveBeenCalledWith("session-a", "bg1");
+    expect(remoteRepositoryState(keyA)?.pending).toBe(false);
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "stage1", snapshot: snapshot({ generation: "g2" }) });
+    const staged = await api.stageFiles(keyA, ["small.txt"], repo.generation, 2);
+
+    // 回执确认已完成：这一轮算成功，状态随之推进。
+    port.call.mockResolvedValueOnce({ state: "unknown", operationId: "bg2", op: "fetch", message: "连接抖动" });
+    port.recover.mockResolvedValueOnce({ state: "completed", operationId: "bg2", snapshot: snapshot({ generation: "g3" }) });
+    const fetched = await api.fetchRemote(keyA, staged.generation, 3, null, { background: true });
+    expect(fetched.generation).toBeGreaterThan(staged.generation);
+    expect(port.recover).toHaveBeenLastCalledWith("session-a", "bg2");
+    expect(remoteRepositoryState(keyA)?.pending).toBe(false);
+  });
+
+  it("后台获取连回执都拿不到时保留待核对并以 write_pending 报出（同步按钮标注），不静默", async () => {
+    const repo = await openHost();
+    port.call.mockRejectedValueOnce({ code: "remote_io", message: "broken pipe" });
+    await expect(api.fetchRemote(keyA, repo.generation, 1, null, { background: true }))
+      .rejects.toMatchObject({ code: "write_pending", message: expect.stringContaining("后台获取的结果没有确认") });
+    expect(remoteRepositoryState(keyA)?.pending).toBe(true);
+    expect(port.recover).not.toHaveBeenCalled();
+  });
+
   it("远程重命名、删除预览与删除、推送地址经 agent 可选能力执行", async () => {
     const repo = await openHost();
     const remoteState = (remotes: unknown[]) => ({ repo: "repo-a", remote: { generation: 9, remotes, snapshot: {} } });
@@ -1323,3 +1403,104 @@ describe("远端桥接：op 白名单与块级可暂存标记", () => {
   });
 });
 
+describe("后台自动获取让行（本地仓库）", () => {
+  type Call = [string, Record<string, unknown> | undefined];
+  let fetchHold: { resolve: (value: unknown) => void; reject: (reason: unknown) => void };
+  let cancelRejects: unknown;
+  const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    resetBackgroundFetchRounds();
+    invoke.mockReset();
+    cancelRejects = { code: "cancelled", message: "已取消远程操作。", generation: 6 };
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "fetch_remote" && args?.background) {
+        return new Promise((resolve, reject) => {
+          fetchHold = { resolve, reject };
+        });
+      }
+      if (command === "cancel_remote") {
+        // 后端取消在途的获取进程：获取以 cancelled 结束，代次已推进一格。
+        if (cancelRejects) fetchHold.reject(cancelRejects);
+        return undefined;
+      }
+      return { generation: (args?.generation as number) + 1, committed: true };
+    });
+  });
+
+  afterEach(() => {
+    invoke.mockReset();
+    invoke.mockImplementation(async () => ({ ok: true }));
+  });
+
+  function calls(): Call[] {
+    return invoke.mock.calls as Call[];
+  }
+
+  it("提交并推送：先取消后台获取再执行，代次换成获取后的值，不报「正在执行」或「状态已变化」", async () => {
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    const report = api.commitAndPush("/repo", "msg", 5, 2);
+    await expect(background).rejects.toMatchObject({ code: "cancelled" });
+    await expect(report).resolves.toMatchObject({ committed: true });
+    expect(calls().map(([command]) => command)).toEqual(["fetch_remote", "cancel_remote", "commit_and_push"]);
+    expect(calls()[1][1]).toEqual({ path: "/repo" });
+    expect(calls()[2][1]).toMatchObject({ path: "/repo", message: "msg", generation: 6, requestId: 2 });
+  });
+
+  it("安全强推：后台获取已完成时沿用获取后的代次，lease 期望值原样带上", async () => {
+    cancelRejects = null;
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    const pushed = api.forcePushWithLease("/repo", "e".repeat(40), 5, 2);
+    await flush();
+    // 取消没能打断（例如进程已在收尾）：等获取自己结束，不并发发出强推。
+    expect(calls().map(([command]) => command)).toEqual(["fetch_remote", "cancel_remote"]);
+    fetchHold.resolve({ generation: 6, branch: null, files: [] });
+    await background;
+    await pushed;
+    expect(calls()[2]).toEqual(["force_push_with_lease", { path: "/repo", expectedOid: "e".repeat(40), generation: 6, requestId: 2 }]);
+    // 获取结束后才到达、仍拿着获取前代次的写入同样换代次，不再取消。
+    await api.stageFiles("/repo", ["a.txt"], 5, 3);
+    expect(calls()[3]).toEqual(["stage_files", { path: "/repo", paths: ["a.txt"], generation: 6, requestId: 3 }]);
+    expect(calls().filter(([command]) => command === "cancel_remote")).toHaveLength(1);
+  });
+
+  it("只读命令不等待也不取消；代次不是获取前那一格的写入不换代次", async () => {
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    await api.refreshStatus("/repo", 5, 2);
+    expect(calls().map(([command]) => command)).toEqual(["fetch_remote", "refresh_status"]);
+    const stale = api.stageFiles("/repo", ["a.txt"], 4, 3);
+    await expect(background).rejects.toMatchObject({ code: "cancelled" });
+    await stale;
+    expect(calls().at(-1)).toEqual(["stage_files", { path: "/repo", paths: ["a.txt"], generation: 4, requestId: 3 }]);
+  });
+
+  it("多个手动写入同时等待时只取消一次，都换成获取后的代次", async () => {
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    const first = api.pushBranch("/repo", 5, 2);
+    const second = api.stageFiles("/repo", ["a.txt"], 5, 3);
+    await expect(background).rejects.toMatchObject({ code: "cancelled" });
+    await Promise.all([first, second]);
+    expect(calls().filter(([command]) => command === "cancel_remote")).toHaveLength(1);
+    expect(calls().filter(([command]) => command !== "fetch_remote" && command !== "cancel_remote").map(([command, args]) => [command, args?.generation]).sort())
+      .toEqual([["push_branch", 6], ["stage_files", 6]]);
+  });
+
+  it("按引用名合并：等待后台获取结束但不换代次，由代次检查拒绝后重新确认", async () => {
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    const merge = api.startMerge("/repo", "origin/main", null, "merge", 5, 2);
+    await expect(background).rejects.toMatchObject({ code: "cancelled" });
+    await merge;
+    expect(calls().at(-1)?.[0]).toBe("start_merge");
+    expect(calls().at(-1)?.[1]).toMatchObject({ generation: 5 });
+  });
+
+  it("后台获取本轮没有执行（跳过、代次过期）时不替调用方换代次；其他仓库不受影响", async () => {
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    await api.stageFiles("/other", ["a.txt"], 5, 2);
+    expect(calls().map(([command]) => command)).toEqual(["fetch_remote", "stage_files"]);
+    fetchHold.reject({ code: "busy_skipped", message: "跳过", generation: 9 });
+    await expect(background).rejects.toMatchObject({ code: "busy_skipped" });
+    await api.stageFiles("/repo", ["a.txt"], 5, 3);
+    expect(calls().at(-1)?.[1]).toMatchObject({ generation: 5 });
+  });
+});

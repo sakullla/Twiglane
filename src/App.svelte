@@ -3910,8 +3910,7 @@
     labels?: { live: string; done: string },
     credential: HttpCredential | null = null,
   ): Promise<AppFailure | null> {
-    // 后台获取在途时先等它结束，手动同步不会因撞上同一把同步锁而报「正在执行」。
-    if (autoFetch.running) await autoFetch.idle();
+    // 后台获取在途时的让行由 api 层统一处理（本地取消后等待、远端等待，代次随之更新）。
     const current = opened;
     if (!current || pending || reading) {
       // 登录窗的重试撞上其他操作：没有发出请求，窗口保留让用户稍后再提交。

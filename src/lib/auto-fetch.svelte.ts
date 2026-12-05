@@ -135,7 +135,7 @@ export class AutoFetchScheduler {
     }
   }
 
-  /** 等待在途的一轮结束（手动同步开始前调用，避免与后台获取撞车）。 */
+  /** 等待在途的一轮结束。手动操作的让行由 api 层统一处理（见 api.ts 的后台获取让行），这里只供调用方观察。 */
   async idle(): Promise<void> {
     while (this.inflight) await this.inflight;
   }

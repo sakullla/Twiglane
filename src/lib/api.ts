@@ -160,9 +160,166 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
   return payload;
 }
 
-async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke: call } = await import("@tauri-apps/api/core");
+/* ---------------------------------------------------------------- *
+ * 后台自动获取让行（R1）
+ *
+ * 后台获取永远让手动操作先走：本地仓库在途时先取消它（获取被打断不改工作区、索引与 HEAD，
+ * 只少更新一次远程跟踪引用），远端仓库等它结束（agent 的写入不能半路撤回）。
+ * 后台获取本身是一次写入，会把仓库代次推进一格；手动操作拿着获取前的代次进来时，
+ * 只要中间只隔了这一轮获取，就换成获取后的代次，不因为后台获取报「状态已变化」。
+ * 结果依赖远程跟踪引用、又没有期望值把关的操作（按引用名合并、从引用建分支、跟踪远程分支）
+ * 只等待不换代次，仍由代次检查拒绝，界面刷新后由用户重新确认。
+ * ---------------------------------------------------------------- */
+
+interface BackgroundFetchRound {
+  /** 这一轮开始时调用方给的代次。 */
+  from: number;
+  /** 这一轮实际写入后的代次；没有真正执行（跳过、代次已过期）时为 null，不换代次。 */
+  to: number | null;
+  settled: boolean;
+  /** 已有手动操作请求取消这一轮：后来的等待者不再重复取消，免得误伤随后开始的手动远程操作。 */
+  cancelRequested: boolean;
+  done: Promise<void>;
+}
+
+const backgroundFetchRounds = new Map<string, BackgroundFetchRound>();
+
+/** 这些结果说明这一轮没有执行到写入：不推进代次，也不能替调用方换代次。 */
+const BACKGROUND_FETCH_NOT_RUN = new Set([
+  "busy_skipped",
+  "duplicate",
+  "stale",
+  "stale_state",
+  "no_remote",
+  "remote_disconnected",
+  "write_pending",
+  "busy",
+]);
+
+/** 本地仓库只读命令：后台获取在途时照常执行，既不等待也不取消它。 */
+const BACKGROUND_FETCH_READ_COMMANDS = new Set([
+  "blame_view", "branch_list", "branch_state", "branch_tracking",
+  "change_request_draft", "change_request_prepare", "change_request_token_status", "change_request_instances",
+  "commit_branches", "commit_detail", "commit_file_diff", "compare_file_diff", "compare_files",
+  "conflict_view", "diff_context_lines", "document_remote_image", "document_resource",
+  "file_blame", "file_history", "file_preview", "force_push_preview", "history_page",
+  "load_diff", "load_task_diff", "merge_preview", "merge_session", "pull_config_hint",
+  "refresh_status", "remote_state", "remove_remote_preview", "repo_heads",
+  "repository_content_search", "repository_directory", "repository_document",
+  "repository_edit_snapshot", "repository_file_content", "repository_path_search",
+  "stash_detail", "stash_file_diff", "stash_state", "tag_remote_state", "tag_state",
+  "task_review", "task_review_token", "worktree_branch_plan", "worktree_overview",
+  "cancel_remote", "cancel_reads", "cancel_document_resources",
+]);
+
+/** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
+const BACKGROUND_FETCH_NO_REMAP = new Set(["start_merge", "create_branch_from", "track_remote_as"]);
+const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set(["mergeStart", "branchTrack"]);
+
+/** 登记一轮后台获取；run 的结果与错误原样返回，to 由 settledAt 从结果推出。 */
+async function runBackgroundFetch<T>(
+  key: string,
+  generation: number,
+  run: () => Promise<T>,
+  settledAt: (value: T) => number | null,
+): Promise<T> {
+  let finish!: () => void;
+  const round: BackgroundFetchRound = {
+    from: generation,
+    to: null,
+    settled: false,
+    cancelRequested: false,
+    done: new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  };
+  backgroundFetchRounds.set(key, round);
   try {
+    const value = await run();
+    round.to = settledAt(value);
+    return value;
+  } catch (error) {
+    const failure = normalizeError(error);
+    round.to = BACKGROUND_FETCH_NOT_RUN.has(failure.code) ? null : failure.generation ?? null;
+    throw error;
+  } finally {
+    round.settled = true;
+    finish();
+  }
+}
+
+function backgroundFetchInFlight(key: string): boolean {
+  const round = backgroundFetchRounds.get(key);
+  return round !== undefined && !round.settled;
+}
+
+/** 调用方的代次是否正好停在某一轮后台获取之前（在途，或已完成且推进了代次）。 */
+function behindBackgroundFetch(key: string, generation: number): boolean {
+  const round = backgroundFetchRounds.get(key);
+  return round !== undefined && round.from === generation && (!round.settled || round.to !== null);
+}
+
+/**
+ * 手动操作开始前让后台获取先退出：在途就（可选地取消并）等它结束；
+ * 调用方的代次只落后这一轮获取时返回获取后的代次，否则原样返回。
+ */
+async function yieldToBackgroundFetch(
+  key: string,
+  generation: number,
+  remap: boolean,
+  cancel?: () => Promise<unknown>,
+): Promise<number> {
+  let round = backgroundFetchRounds.get(key);
+  while (round && !round.settled) {
+    if (cancel && !round.cancelRequested) {
+      round.cancelRequested = true;
+      await cancel().catch(() => undefined);
+    }
+    await round.done;
+    round = backgroundFetchRounds.get(key);
+  }
+  return remapAfterBackgroundFetch(key, generation, remap);
+}
+
+/** 同步部分：后台获取已结束时按它的结果换代次（没有在途的一轮就不让出事件循环）。 */
+function remapAfterBackgroundFetch(key: string, generation: number, remap: boolean): number {
+  const round = backgroundFetchRounds.get(key);
+  if (remap && round && round.settled && round.to !== null && round.from === generation) return round.to;
+  return generation;
+}
+
+/** 测试用：清掉各仓库的后台获取记录。 */
+export function resetBackgroundFetchRounds(): void {
+  backgroundFetchRounds.clear();
+}
+
+let tauriCore: Promise<typeof import("@tauri-apps/api/core")> | null = null;
+
+async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  // 模块只加载一次：后台获取在途时会有多个命令并发等待加载。
+  tauriCore ??= import("@tauri-apps/api/core").catch((error: unknown) => {
+    tauriCore = null;
+    throw error;
+  });
+  const { invoke: call } = await tauriCore;
+  try {
+    if (
+      args &&
+      typeof args.path === "string" &&
+      typeof args.generation === "number" &&
+      !BACKGROUND_FETCH_READ_COMMANDS.has(command) &&
+      !(command === "fetch_remote" && args.background === true) &&
+      backgroundFetchRounds.has(args.path)
+    ) {
+      const path = args.path;
+      const generation = await yieldToBackgroundFetch(
+        path,
+        args.generation,
+        !BACKGROUND_FETCH_NO_REMAP.has(command),
+        () => invoke<void>("cancel_remote", { path }),
+      );
+      if (generation !== args.generation) args = { ...args, generation };
+    }
     return await call<T>(command, args);
   } catch (error) {
     throw normalizeError(error);
@@ -659,6 +816,10 @@ async function remoteWrite(
   action: RemoteWriteAction,
   generation: number,
 ): Promise<Extract<RemoteWriteResult, { state: "completed" }>> {
+  // 后台获取在途时让它先结束（远端写入不能半路撤回，只等待），代次只落后这一轮获取时换成新代次。
+  generation = backgroundFetchInFlight(session.key)
+    ? await yieldToBackgroundFetch(session.key, generation, true)
+    : remapAfterBackgroundFetch(session.key, generation, true);
   if (session.disconnected) {
     throw remoteError("remote_disconnected", "远端连接已断开，本次写入没有发送；请重新打开这个远端仓库。");
   }
@@ -947,7 +1108,8 @@ export function remoteRepositoryState(key: string): RemoteRepositoryState | null
     key: session.key,
     host: session.host,
     path: session.root,
-    pending: session.pending !== null,
+    // 在途的后台获取也占着 pending，但它结束前手动写入会等它，不是「待核对」。
+    pending: session.pending !== null && !(backgroundFetchInFlight(session.key) && session.pending.op === "fetch"),
     reviewId: session.reviewId,
     connected: !session.disconnected,
     connectionId: session.sessionId,
@@ -1312,7 +1474,12 @@ const apiBase = {
     options: FetchOptions = {},
   ) =>
     options.background
-      ? invoke<StatusSnapshot>("fetch_remote", { path, generation, requestId, background: true })
+      ? runBackgroundFetch(
+        path,
+        generation,
+        () => invoke<StatusSnapshot>("fetch_remote", { path, generation, requestId, background: true }),
+        (snapshot) => snapshot.generation,
+      )
       : invoke<StatusSnapshot>("fetch_remote", withCredential({ path, generation, requestId }, credential)),
   pullFastForward: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
     invoke<StatusSnapshot>("pull_fast_forward", withCredential({ path, generation, requestId }, credential)),
@@ -2162,7 +2329,8 @@ function remoteBridgeSession(path: string, generation: number): RemoteRepository
   if (session.disconnected) {
     throw remoteError("remote_disconnected", "远端连接已断开，这次操作没有发送；请重新打开这个远端仓库。");
   }
-  if (generation !== session.generation) {
+  // 代次只落后一轮后台获取时放行：写入在 remoteWrite/remoteBridgeWriteResult 里先等它结束再换代次。
+  if (generation !== session.generation && !behindBackgroundFetch(session.key, generation)) {
     throw remoteError("stale", "远端仓库已有变化，请刷新后重试。", session.generation);
   }
   return session;
@@ -2380,8 +2548,9 @@ async function remoteBridgeWrite(
   generation: number,
   op: RemoteWriteOp,
   fields: BridgePayload = {},
+  options: { background?: boolean } = {},
 ): Promise<RemoteWorktreeSnapshot> {
-  return (await remoteBridgeWriteResult(session, generation, op, fields)).snapshot;
+  return (await remoteBridgeWriteResult(session, generation, op, fields, options)).snapshot;
 }
 
 async function remoteBridgeWriteResult(
@@ -2389,7 +2558,15 @@ async function remoteBridgeWriteResult(
   generation: number,
   op: RemoteWriteOp,
   fields: BridgePayload,
+  options: { background?: boolean } = {},
 ): Promise<Extract<RemoteWriteResult, { state: "completed" }>> {
+  // 没有在途的后台获取时不让出事件循环：pending 与原来一样同步占上，后台获取据此跳过。
+  if (!options.background) {
+    const remap = !BACKGROUND_FETCH_NO_REMAP_REMOTE.has(op) && !(op === "branchCreate" && fields.start != null);
+    generation = backgroundFetchInFlight(session.key)
+      ? await yieldToBackgroundFetch(session.key, generation, remap)
+      : remapAfterBackgroundFetch(session.key, generation, remap);
+  }
   if (session.disconnected) {
     throw remoteError("remote_disconnected", "远端连接已断开，本次写入没有发送。");
   }
@@ -2434,6 +2611,41 @@ async function remoteBridgeWriteResult(
     throw remoteError("remote_protocol", "远端写入回执格式无效。");
   }
   return result;
+}
+
+/**
+ * 后台获取（SSH 远端）：走 agent 的 fetch 写入，核对时间与过期标记由状态快照带回
+ * （remoteCheckedAtMs/remoteCheckStale），remoteStatus 原样透传。
+ *
+ * 结果落定规则：agent 明确失败时 settleRemoteWrite 已清掉 pending；agent 回「未知」但给了
+ * 操作 ID 时立即按 ID 查一次回执，回执说已完成或未生效都就此落定。只有连回执也拿不到
+ * （传输中断、没有操作 ID）时才保留 pending，等重新打开或重连核对；错误码 write_pending
+ * 不是跳过码，调度器会把它标在同步按钮上，而不是静默挡住后面的写入。
+ */
+async function remoteBackgroundFetch(session: RemoteRepositorySession, generation: number): Promise<StatusSnapshot> {
+  try {
+    const snapshot = await remoteBridgeWrite(session, generation, "fetch", { background: true }, { background: true });
+    return remoteStatus(snapshot, session.generation);
+  } catch (error) {
+    const failure = normalizeError(error);
+    if (failure.code !== "write_pending" || !session.pending) throw failure;
+    if (session.pending.operationId && !session.disconnected && remoteSessions.get(session.key) === session) {
+      let recovered: RemoteWorktreeSnapshot | null = null;
+      try {
+        recovered = await recoverRemoteWrite(session);
+      } catch (recoverError) {
+        // 回执确认未生效：pending 已清，如实报失败；仍是未知则落到下面的说明。
+        const recoverFailure = normalizeError(recoverError);
+        if (recoverFailure.code !== "write_pending" || !session.pending) throw recoverFailure;
+      }
+      if (recovered) return remoteStatus(recovered, session.generation);
+    }
+    throw remoteError(
+      "write_pending",
+      "后台获取的结果没有确认（连接中断或没有回执）。远端写入已暂停，请重新打开这个远端仓库核对。",
+      session.generation,
+    );
+  }
 }
 
 /**
@@ -3559,10 +3771,16 @@ const remoteOverrides: Record<string, unknown> = {
     const session = remoteBridgeSession(path, generation);
     if (options.background) {
       // 后台获取不排队：上一条远端写入还没核对完时直接跳过本轮，不留下待核对的写入。
-      if (session.pending) throw remoteError("busy_skipped", "另一项远端操作正在进行，这一轮自动获取已跳过。", session.generation);
-      // 核对时间与过期标记由 agent 的状态快照带回（remoteCheckedAtMs/remoteCheckStale），remoteStatus 原样透传。
-      const snapshot = await remoteBridgeWrite(session, generation, "fetch", { background: true });
-      return remoteStatus(snapshot, session.generation);
+      if (session.pending || generation !== session.generation) {
+        throw remoteError("busy_skipped", "另一项远端操作正在进行，这一轮自动获取已跳过。", session.generation);
+      }
+      // 手动写入在 remoteWrite/remoteBridgeWriteResult 入口等这一轮结束，不会撞上它留下的 pending。
+      return runBackgroundFetch(
+        session.key,
+        generation,
+        () => remoteBackgroundFetch(session, generation),
+        (status) => status.generation,
+      );
     }
     const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetch", withCredential({}, credential));
     return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);

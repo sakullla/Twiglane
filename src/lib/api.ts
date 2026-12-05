@@ -1276,16 +1276,67 @@ export interface RemoteReconnectFeedback {
 }
 
 /**
+ * 重连后核对待确认写入的实际结果（只查回执、不重发）：
+ * - completed：已完成；not_executed：远端核实没有执行（附原因）；
+ * - partial：只完成了一部分；unknown：仍无法确认，写入保持禁用。
+ */
+export interface RemoteReconnectWriteOutcome {
+  op: RemotePendingWrite["op"];
+  state: "completed" | "not_executed" | "partial" | "unknown";
+  /** 可以直接展示给用户的一句话。 */
+  message: string;
+  /** not_executed / partial / unknown 时远端给出的原因。 */
+  reason: string | null;
+}
+
+export interface RemoteReconnectResult {
+  /** 重连前没有待确认写入时为 null。 */
+  write: RemoteReconnectWriteOutcome | null;
+}
+
+const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
+  commit: "提交",
+  commitAndPush: "提交并推送",
+  stage: "暂存",
+  unstage: "取消暂存",
+  push: "推送",
+  pull: "拉取",
+  fetch: "获取",
+  checkout: "切换分支",
+  merge: "合并",
+  amend: "修订提交",
+};
+
+function reconnectWriteOutcome(
+  op: RemotePendingWrite["op"],
+  state: RemoteReconnectWriteOutcome["state"],
+  reason: string | null,
+): RemoteReconnectWriteOutcome {
+  const label = REMOTE_WRITE_OP_LABELS[op];
+  const subject = label ? `上一次远端操作（${label}）` : "上一次远端操作";
+  const detail = reason ? `：${reason}${/[。！？.!?]$/.test(reason) ? "" : "。"}` : "。";
+  const message =
+    state === "completed" ? `${subject}已完成。`
+    : state === "not_executed" ? `${subject}没有执行${detail}`
+    : state === "partial" ? `${subject}只完成了一部分${detail}`
+    : `${subject}的结果仍无法确认，写入保持禁用${detail}`;
+  return { op, state, message, reason };
+}
+
+/**
  * 断线后原地重连当前远端仓库（会话 ID 与仓库键不变）。
  *
  * 顺序固定：后端重建传输并核对身份 → 先按持久记录核对待确认写入（只查回执、不重发），
  * 核对完成前会话保持断线只读、写入禁用 → 再恢复连接并刷新状态。旧终端随旧传输结束，
  * 连接身份换新值，界面可以新建终端。不可重试的错误码原样抛出，由调用方决定是否再试。
  */
-export async function reconnectRemoteRepository(key: string, feedback: RemoteReconnectFeedback = {}): Promise<void> {
+export async function reconnectRemoteRepository(
+  key: string,
+  feedback: RemoteReconnectFeedback = {},
+): Promise<RemoteReconnectResult> {
   const session = remoteSessions.get(key);
   if (!session) throw remoteError("remote_session_closed", "这个远端仓库已关闭，请重新打开。");
-  if (!session.disconnected) return;
+  if (!session.disconnected) return { write: null };
   if (session.reconnecting) throw remoteError("remote_busy", "正在重连这个远端仓库。");
   const live = () => remoteSessions.get(key) === session;
   const gone = () => remoteError("cancelled", "远端仓库已切换，这次重连已丢弃。");
@@ -1321,9 +1372,31 @@ export async function reconnectRemoteRepository(key: string, feedback: RemoteRec
     session.generation = remoteGeneration += 1;
     session.latest = opened.snapshot;
     noteRemoteState();
-    if (session.pending?.operationId) {
-      // 只按原操作 ID 查回执；仍未知时保留待确认，写入继续禁用。
-      await recoverRemoteWrite(session).catch(() => undefined);
+    let write: RemoteReconnectWriteOutcome | null = null;
+    const pending = session.pending;
+    if (pending?.operationId) {
+      // 只按原操作 ID 查回执，结果如实返回给外壳展示；仍未知时保留待确认，写入继续禁用。
+      try {
+        await recoverRemoteWrite(session);
+        write = reconnectWriteOutcome(pending.op, "completed", null);
+      } catch (error) {
+        if (!live()) throw gone();
+        const failure = normalizeError(error);
+        if (failure.code === "write_pending") {
+          write = reconnectWriteOutcome(session.pending?.op ?? pending.op, "unknown", failure.message || null);
+        } else if (session.pending) {
+          // 回执没有查到（回执本身没有落定）：传输问题算这次重连失败，其余保留待确认。
+          if (DISCONNECT_CODES.has(failure.code)) {
+            session.disconnectCode = failure.code;
+            throw failure;
+          }
+          write = reconnectWriteOutcome(pending.op, "unknown", failure.message || null);
+        } else if (session.recoveryNotice && failure.message === session.recoveryNotice) {
+          write = reconnectWriteOutcome(pending.op, "partial", failure.message);
+        } else {
+          write = reconnectWriteOutcome(pending.op, "not_executed", failure.message || null);
+        }
+      }
     }
     if (!live()) throw gone();
     session.disconnected = false;
@@ -1331,8 +1404,15 @@ export async function reconnectRemoteRepository(key: string, feedback: RemoteRec
     session.reconnecting = false;
     noteRemoteState();
     if (opened.events) void readRemoteEvents(session);
-    await remoteStatusOf(session).catch(() => undefined);
-    if (live()) publishRemoteEvent("repo-changed", { path: key, generation: session.generation, degraded: false });
+    try {
+      await remoteStatusOf(session);
+    } catch (error) {
+      // 刷新时又断开：这次重连算失败，由调用方按重试计数继续，而不是当成已连接。
+      if (live() && session.disconnected) throw normalizeError(error);
+    }
+    if (!live()) throw gone();
+    publishRemoteEvent("repo-changed", { path: key, generation: session.generation, degraded: false });
+    return { write };
   } finally {
     if (session.reconnecting) {
       session.reconnecting = false;

@@ -46,6 +46,7 @@ import { remoteRepositoryKey } from "../src/lib/remote-worktree";
 import {
   RECONNECT_DELAYS_MS,
   RECONNECT_FINAL_CODES,
+  RECONNECT_STABLE_MS,
   RemoteConnectionMonitor,
 } from "../src/lib/remote-connection.svelte";
 import StatusBar from "../src/lib/components/StatusBar.svelte";
@@ -175,7 +176,7 @@ describe("自动重连调度", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(reconnect).toHaveBeenCalledTimes(2);
     expect(monitor.status).toBe("connected");
-    expect(onReconnected).toHaveBeenCalledExactlyOnceWith(key);
+    expect(onReconnected).toHaveBeenCalledExactlyOnceWith(key, undefined);
     monitor.update(key, { connected: true, disconnectCode: null });
     expect(monitor.status).toBe("connected");
     monitor.dispose();
@@ -194,6 +195,41 @@ describe("自动重连调度", () => {
     expect(reconnect).toHaveBeenCalledTimes(1);
     expect(monitor.status).toBe("connected");
     monitor.dispose();
+  });
+
+  it("重连在途时的中间状态不清零计数；连上又立刻断开沿用计数，5 次后停止", async () => {
+    vi.useFakeTimers();
+    let monitor!: RemoteConnectionMonitor<void>;
+    // 每次“重连”都连上又立刻断开：在途时外壳先喂一次已连接，随后又断开。
+    const reconnect = vi.fn(async () => {
+      monitor.update(key, { connected: true, disconnectCode: null });
+      monitor.update(key, { connected: false, disconnectCode: "remote_disconnected" });
+    });
+    const onReconnected = vi.fn();
+    monitor = new RemoteConnectionMonitor({ reconnect, onReconnected });
+    monitor.update(key, { connected: false, disconnectCode: "remote_disconnected" });
+    for (let round = 0; round < 10; round += 1) {
+      await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[Math.min(round, RECONNECT_DELAYS_MS.length - 1)]);
+      // 成功返回后外壳看到的仍是断线：按断线重新调度，但计数沿用。
+      monitor.update(key, { connected: false, disconnectCode: "remote_disconnected" });
+    }
+    expect(reconnect).toHaveBeenCalledTimes(5);
+    expect(monitor.status).toBe("disconnected");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reconnect).toHaveBeenCalledTimes(5);
+    monitor.dispose();
+
+    // 连接稳定超过一段时间后再断开：重新开始一轮。
+    const stable = vi.fn(async () => undefined);
+    const steady = new RemoteConnectionMonitor({ reconnect: stable });
+    steady.update(key, { connected: false, disconnectCode: "remote_disconnected" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(steady.status).toBe("connected");
+    await vi.advanceTimersByTimeAsync(RECONNECT_STABLE_MS);
+    steady.update(key, { connected: false, disconnectCode: "remote_disconnected" });
+    expect(steady.attempt).toBe(0);
+    expect(steady.label).toContain("1/5");
+    steady.dispose();
   });
 
   it("重试中遇到不可重试码立即停止；切换仓库丢弃旧的计划", async () => {
@@ -253,7 +289,9 @@ describe("原地重连", () => {
     expect(port.status).toHaveBeenCalledTimes(1);
 
     receipt.resolve({ state: "completed", operationId: "op-1", snapshot: snapshot({ repo: "repo-a2", generation: "g3" }) });
-    await reconnecting;
+    const result = await reconnecting;
+    // 断线时在途的提交已完成：结果如实返回给外壳展示。
+    expect(result.write).toMatchObject({ op: "commit", state: "completed", message: "上一次远端操作（提交）已完成。" });
     // 回执核对在刷新状态之前。
     expect(port.status).toHaveBeenCalledTimes(2);
     expect(port.recover.mock.invocationCallOrder[0]).toBeLessThan(port.status.mock.invocationCallOrder[1]);
@@ -267,12 +305,73 @@ describe("原地重连", () => {
       pendingWrite: { operationId: "op-2", op: "stage" }, events: false,
     });
     port.recover.mockResolvedValueOnce({ state: "unknown", operationId: "op-2", message: "回执未知" });
-    await reconnectRemoteRepository(key);
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toMatchObject({ op: "stage", state: "unknown", reason: "回执未知" });
+    expect(result.write?.message).toContain("仍无法确认");
     expect(remoteRepositoryState(key)).toMatchObject({ connected: true, pending: true });
     port.write.mockClear();
     const { generation } = await api.refreshStatus(key, 0, 4);
     await expect(api.stageFiles(key, ["small.txt"], generation, 5)).rejects.toMatchObject({ code: "write_pending" });
     expect(port.write).not.toHaveBeenCalled();
+  });
+
+  it("在途提交远端核实没有执行：返回未执行及原因，待确认清除、写入恢复", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-3", op: "commit" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({ state: "failed", operationId: "op-3", code: "hook_rejected", message: "钩子拒绝了提交" });
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toEqual({
+      op: "commit", state: "not_executed", reason: "钩子拒绝了提交",
+      message: "上一次远端操作（提交）没有执行：钩子拒绝了提交。",
+    });
+    expect(remoteRepositoryState(key)).toMatchObject({ connected: true, pending: false });
+    expect(port.recover).toHaveBeenCalledExactlyOnceWith("session-a", "op-3");
+    expect(port.write).not.toHaveBeenCalled();
+  });
+
+  it("在途写入只完成一部分：返回部分完成及说明", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-4", op: "commitAndPush" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({
+      state: "partial", operationId: "op-4", code: "push_failed", message: "已提交，推送没有完成。",
+      snapshot: snapshot({ generation: "g3" }),
+    });
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toMatchObject({ op: "commitAndPush", state: "partial", reason: "已提交，推送没有完成。" });
+    expect(result.write?.message).toBe("上一次远端操作（提交并推送）只完成了一部分：已提交，推送没有完成。");
+    expect(remoteRepositoryState(key)).toMatchObject({ connected: true, pending: false });
+  });
+
+  it("没有待确认写入时不查回执，结果为空", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({ kind: "open", sessionId: "session-a", snapshot: snapshot(), pendingWrite: null, events: false });
+    await expect(reconnectRemoteRepository(key)).resolves.toEqual({ write: null });
+    expect(port.recover).not.toHaveBeenCalled();
+  });
+
+  it("查回执时传输断开：这次重连算失败，保持断线与待确认", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-5", op: "commit" }, events: false,
+    });
+    port.recover.mockRejectedValueOnce({ code: "remote_disconnected", message: "SSH 又断开了" });
+    await expect(reconnectRemoteRepository(key)).rejects.toMatchObject({ code: "remote_disconnected" });
+    expect(remoteRepositoryState(key)).toMatchObject({ connected: false, reconnecting: false, pending: true, disconnectCode: "remote_disconnected" });
+  });
+
+  it("连上后刷新状态时又断开：这次重连算失败，不当成已连接", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({ kind: "open", sessionId: "session-a", snapshot: snapshot(), pendingWrite: null, events: false });
+    port.status.mockRejectedValueOnce({ code: "remote_disconnected", message: "SSH 又断开了" });
+    await expect(reconnectRemoteRepository(key)).rejects.toMatchObject({ code: "remote_disconnected" });
+    expect(remoteRepositoryState(key)).toMatchObject({ connected: false, reconnecting: false, disconnectCode: "remote_disconnected" });
   });
 
   it("旧终端失效，可以在新连接上新建终端", async () => {

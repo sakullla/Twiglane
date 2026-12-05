@@ -3053,7 +3053,9 @@ describe("应用外壳", () => {
       };
       mocks.remoteRepositoryState.mockImplementation(() => state);
       let finishReconnect!: () => void;
-      mocks.reconnectRemoteRepository.mockReturnValueOnce(new Promise<void>((resolve) => (finishReconnect = resolve)));
+      // 断线时在途的提交：重连后如实显示核对结果（这里是远端核实没有执行及原因）。
+      const write = { op: "commit", state: "not_executed", message: "上一次远端操作（提交）没有执行：钩子拒绝了提交。", reason: "钩子拒绝了提交。" };
+      mocks.reconnectRemoteRepository.mockReturnValueOnce(new Promise<unknown>((resolve) => (finishReconnect = () => resolve({ write }))));
       notify();
       await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.getAttribute("data-remote-connection")).toBe("reconnecting"));
       expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 正在重连");
@@ -3063,7 +3065,7 @@ describe("应用外壳", () => {
       finishReconnect();
       notify();
       await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 已连接"));
-      await waitFor(() => expect(document.body.textContent).toContain("已重新连接 SSH 主机"));
+      await waitFor(() => expect(document.body.textContent).toContain("已重新连接 SSH 主机。上一次远端操作（提交）没有执行：钩子拒绝了提交。"));
 
       // 主机密钥不受信：不自动重连，状态栏与提示条保留“重新连接”。
       mocks.reconnectRemoteRepository.mockClear();

@@ -135,7 +135,7 @@
   import BranchDialog from "./lib/components/BranchDialog.svelte";
   import RemoteOpenStatus from "./lib/components/RemoteOpenStatus.svelte";
   import RemoteOpenProgress, { remoteOpenNextStep, remoteOpenPhases } from "./lib/components/RemoteOpenProgress.svelte";
-  import type { RemoteOpenFeedback } from "./lib/api";
+  import type { RemoteOpenFeedback, RemoteReconnectResult } from "./lib/api";
   import type { MergeMode } from "./lib/components/MergeSetup.svelte";
   import BranchSwitcher from "./lib/components/BranchSwitcher.svelte";
   import ChangeRequestModal from "./lib/components/ChangeRequestModal.svelte";
@@ -670,17 +670,23 @@
    * SSH 断线自动重连（R7）：断线且可重试时按 1/2/5/10/30 秒重试 5 次，之后停在“重新连接”。
    * 实际重连由 api 完成：先核对待确认写入、核对前写入禁用，再刷新；旧终端随连接身份更换而失效。
    */
-  const remoteConnection = new RemoteConnectionMonitor({
+  const remoteConnection = new RemoteConnectionMonitor<RemoteReconnectResult | void>({
     reconnect: async (key) => {
       if (!api.reconnectRemoteRepository) throw { code: "remote_session_closed", message: "当前版本无法重连。" };
-      await api.reconnectRemoteRepository(key);
+      return api.reconnectRemoteRepository(key);
     },
-    onReconnected: (key) => {
+    onReconnected: (key, result) => {
       if (remoteKey !== key) return;
-      const state = api.remoteRepositoryState(key);
-      notice(state?.pending
-        ? "已重新连接 SSH 主机。上一次远端操作的结果仍待确认，写入保持禁用。"
-        : "已重新连接 SSH 主机。旧终端已结束，可以新建终端。", state?.pending ? "warn" : "ok");
+      // 断线时在途的写入：如实展示核对结果（已完成 / 未执行及原因 / 部分完成 / 仍未知）。
+      const write = result ? result.write : null;
+      const pending = !write && api.remoteRepositoryState(key)?.pending;
+      const detail = write?.message
+        ?? (pending ? "上一次远端操作的结果仍待确认，写入保持禁用。" : null);
+      const ok = write ? write.state === "completed" : !pending;
+      notice(
+        `已重新连接 SSH 主机。${detail ?? ""}旧终端已结束，可以新建终端。`,
+        ok ? "ok" : "warn",
+      );
     },
   });
   onDestroy(() => remoteConnection.dispose());

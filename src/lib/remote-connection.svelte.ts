@@ -15,6 +15,12 @@ export type RemoteConnectionStatus = "connected" | "reconnecting" | "disconnecte
 /** 自动重连的等待间隔（毫秒），长度即自动重试次数。 */
 export const RECONNECT_DELAYS_MS: readonly number[] = [1000, 2000, 5000, 10000, 30000];
 
+/**
+ * 自动重连成功后，连接要保持这么久才算稳定；期间再断开时沿用上一轮的重试计数，
+ * 避免“连上又立刻断开”的主机绕开 5 次上限无限重连。
+ */
+export const RECONNECT_STABLE_MS = 10_000;
+
 /** 与后端 `remote_worktree.rs` 测试里的列表一致：重试也不会好转的错误码。 */
 export const RECONNECT_FINAL_CODES: ReadonlySet<string> = new Set([
   "ssh_host_key_untrusted",
@@ -40,11 +46,11 @@ export interface RemoteConnectionFailure {
   message: string;
 }
 
-export interface RemoteConnectionOptions {
-  /** 原地重连一次；抛错表示这次没有连上。 */
-  reconnect: (key: string) => Promise<void>;
-  /** 重连成功（会话已恢复为已连接）后通知外壳，例如提示“已重新连接”。 */
-  onReconnected?: (key: string) => void;
+export interface RemoteConnectionOptions<R = void> {
+  /** 原地重连一次；抛错表示这次没有连上（包括连上后刷新时又断开）。 */
+  reconnect: (key: string) => Promise<R>;
+  /** 重连成功（会话已恢复为已连接）后通知外壳，带上重连结果（例如待确认写入的核对结果）。 */
+  onReconnected?: (key: string, result: R) => void;
   now?: () => number;
 }
 
@@ -63,7 +69,7 @@ export function reconnectRetryable(code: string | null | undefined): boolean {
   return !code || !RECONNECT_FINAL_CODES.has(code);
 }
 
-export class RemoteConnectionMonitor {
+export class RemoteConnectionMonitor<R = void> {
   /** 当前远端仓库的连接状态；没有远端仓库时为 connected 且 key 为 null。 */
   status = $state<RemoteConnectionStatus>("connected");
   key = $state<string | null>(null);
@@ -80,12 +86,14 @@ export class RemoteConnectionMonitor {
 
   readonly maxAttempts = RECONNECT_DELAYS_MS.length;
 
-  #options: RemoteConnectionOptions;
+  #options: RemoteConnectionOptions<R>;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #epoch = 0;
   #disposed = false;
+  /** 最近一次自动重连成功的时间与当时已用的重试次数。 */
+  #recovered: { at: number; attempts: number } | null = null;
 
-  constructor(options: RemoteConnectionOptions) {
+  constructor(options: RemoteConnectionOptions<R>) {
     this.#options = options;
   }
 
@@ -108,6 +116,7 @@ export class RemoteConnectionMonitor {
     this.running = false;
     this.failure = null;
     this.final = false;
+    this.#recovered = null;
   }
 
   /**
@@ -121,6 +130,9 @@ export class RemoteConnectionMonitor {
       if (this.status !== "connected") this.#reset(key);
       return;
     }
+    // 重连请求在途：中间状态（例如刚恢复、刷新时又断开）只由这次请求的结果决定，
+    // 不能在这里把计数清零或另起一轮，否则“又断开”的主机会被无限重连。
+    if (this.running) return;
     if (input.connected) {
       if (this.status !== "connected") {
         this.#clearTimer();
@@ -131,7 +143,7 @@ export class RemoteConnectionMonitor {
       }
       return;
     }
-    if (this.status !== "connected" || this.running || input.reconnecting) return;
+    if (this.status !== "connected" || input.reconnecting) return;
     const code = input.disconnectCode ?? "remote_disconnected";
     this.failure = { code, message: "远端连接已断开。" };
     if (!reconnectRetryable(code)) {
@@ -140,7 +152,9 @@ export class RemoteConnectionMonitor {
       return;
     }
     this.final = false;
-    this.attempt = 0;
+    const recent = this.#recovered;
+    this.#recovered = null;
+    this.attempt = recent && this.#now() - recent.at < RECONNECT_STABLE_MS ? recent.attempts : 0;
     this.#schedule();
   }
 
@@ -168,14 +182,15 @@ export class RemoteConnectionMonitor {
     this.status = "reconnecting";
     if (!manual) this.attempt += 1;
     try {
-      await this.#options.reconnect(key);
+      const result = await this.#options.reconnect(key);
       if (epoch !== this.#epoch || this.#disposed) return;
       this.running = false;
       this.status = "connected";
+      this.#recovered = manual ? null : { at: this.#now(), attempts: this.attempt };
       this.attempt = 0;
       this.failure = null;
       this.final = false;
-      this.#options.onReconnected?.(key);
+      this.#options.onReconnected?.(key, result);
     } catch (error) {
       if (epoch !== this.#epoch || this.#disposed) return;
       this.running = false;

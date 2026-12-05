@@ -6759,14 +6759,10 @@ mod tests {
     async fn submodule_update_is_cancelled_through_the_remote_channel() {
         let fixture = crate::test_support::git_fixture("submodule-cancel");
         let backend = Arc::new(fixture.backend());
-        // 一个只接受连接、从不应答的地址：更新会一直等远程，直到被取消。
+        // 远端接到一次连接后不应答，等测试发出取消。
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let _hold = std::thread::spawn(move || {
-            let streams: Vec<_> = listener.incoming().take(4).filter_map(Result::ok).collect();
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            drop(streams);
-        });
         let sup = fixture.repo("super");
         git(&sup, &["init", "-b", "main"]);
         fs::write(sup.join(".gitmodules"), format!("[submodule \"lib\"]\n\tpath = lib\n\turl = http://127.0.0.1:{port}/lib.git\n")).unwrap();
@@ -6782,9 +6778,25 @@ mod tests {
                 submodule_update(&backend, &path, &["lib".to_string()], opened.generation, 2, None).await
             })
         };
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let stream = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("accept submodule connection: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("submodule update should connect before cancellation");
+        drop(listener);
         cancel_remote(&backend, &path).unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+        // 关闭连接，避免失败时 Git 的子进程仍等着服务器应答。
+        drop(stream);
+        let result = result.expect("cancelled submodule update should return").unwrap();
         assert_eq!(result.unwrap_err().code, "cancelled");
     }
 }

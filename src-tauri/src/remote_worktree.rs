@@ -1972,6 +1972,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "tagRemoteState",
     "remoteState",
     "forcePushPreview",
+    "pullConfigHint",
     "stashState",
     "mergePreview",
     "mergeSession",
@@ -2047,7 +2048,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
-const BRIDGE_OPTIONAL_OPS: &[&str] = &["forcePushPreview", "forcePushWithLease"];
+const BRIDGE_OPTIONAL_OPS: &[&str] = &["forcePushPreview", "forcePushWithLease", "pullConfigHint"];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
 fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
@@ -3439,6 +3440,8 @@ input.on("line", line => {
     fn force_push_ops_are_optional_bridge_capabilities() {
         assert!(matches!(bridge_kind("forcePushPreview"), Ok(BridgeKind::Read)));
         assert!(matches!(bridge_kind("forcePushWithLease"), Ok(BridgeKind::Write)));
+        assert!(matches!(bridge_kind("pullConfigHint"), Ok(BridgeKind::Read)));
+        assert!(BRIDGE_OPTIONAL_OPS.contains(&"pullConfigHint"), "旧组件没有 pullConfigHint 也能打开仓库");
         for op in BRIDGE_OPTIONAL_OPS {
             assert!(BRIDGE_READ_OPS.contains(op) || BRIDGE_WRITE_OPS.contains(op), "{op}");
         }

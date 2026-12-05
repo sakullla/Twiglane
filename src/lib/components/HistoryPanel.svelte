@@ -76,6 +76,12 @@
     active?: boolean;
     filePath: string | null;
     searchQuery?: string;
+    /**
+     * 外壳请求精确定位某个提交（例如同步菜单里的待推送提交）：清掉搜索与筛选，
+     * 按完整 oid 选中那一行，不经消息搜索（否则说明里引用该 oid 的提交可能被选中）。
+     * serial 每次请求递增，同一提交可再次定位。
+     */
+    revealRequest?: { oid: string; serial: number } | null;
     disabled: boolean;
     nextId: () => number;
     onGeneration: (generation: number) => void;
@@ -174,6 +180,7 @@
     active = true,
     filePath,
     searchQuery = "",
+    revealRequest = null,
     disabled,
     nextId,
     onGeneration,
@@ -1796,6 +1803,21 @@
     if (filePath) onClearFile();
     clearAllFilters();
   }
+
+  let lastRevealSerial = 0;
+  $effect(() => {
+    const request = revealRequest;
+    if (!request || request.serial === lastRevealSerial) return;
+    untrack(() => {
+      lastRevealSerial = request.serial;
+      pendingJumpOid = request.oid;
+      parentJumpNotice = null;
+      if (filePath) onClearFile();
+      clearAllFilters();
+      // 浏览条件可能本来就没变：强制重读一次，由读取结果按 pendingJumpOid 精确选中。
+      retryTick += 1;
+    });
+  });
 
   function locateParentByHash(oid: string) {
     pendingJumpOid = oid;

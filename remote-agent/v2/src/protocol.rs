@@ -84,6 +84,8 @@ pub const CAPABILITIES: &[&str] = &[
     // 安全强推（可选能力）：预览只读，确认后只带期望值的 lease。
     "forcePushPreview",
     "forcePushWithLease",
+    // 分叉拉取标注（可选能力）：只读 pull.rebase，不改配置。
+    "pullConfigHint",
     "publishBranch",
     // stash、合并/变基/拣选/回退、修订撤销、worktree（T2）
     "stashState",

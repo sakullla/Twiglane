@@ -3088,11 +3088,21 @@ const remoteOverrides: Record<string, unknown> = {
       return apiBase.historyPage(path, query, offset, generation, requestId, filters);
     }
     const session = remoteBridgeSession(path, generation);
-    const result = await remoteBridgeRead(session, "history", {
-      query,
-      offset,
-      ...historyFilterPayload(filters, false),
-    });
+    let result: BridgePayload;
+    try {
+      result = await remoteBridgeRead(session, "history", {
+        query,
+        offset,
+        ...historyFilterPayload(filters, false),
+      });
+    } catch (error) {
+      // 旧组件不认识 incoming 范围，会把它当成分支名并回 branch_missing；
+      // 新组件读 incoming 不校验分支，不会回这个码。翻成「请更新远端组件」，不显示原始错误。
+      if (filters?.scope === "incoming" && normalizeError(error).code === "branch_missing") {
+        throw remoteError("remote_unsupported", "当前远端组件不能列出将带入的上游提交。请更新远端组件后重试。", session.generation);
+      }
+      throw error;
+    }
     const page = bridgeField<HistoryPage>(result, "page");
     return { ...page, generation: session.generation };
   },
@@ -3470,10 +3480,22 @@ const remoteOverrides: Record<string, unknown> = {
     return remoteStatus(snapshot, session.generation);
   },
 
-  /** 远端仓库不读取 `pull.rebase`：只是少一个标注，不影响分叉拉取本身。 */
+  /**
+   * 远端仓库经 agent 只读 `pull.rebase`。旧组件没有这项能力（remote_unsupported）时
+   * 只是少一个标注，不影响分叉拉取本身，降级为空。
+   */
   async pullConfigHint(path: string, generation: number, requestId: number): Promise<PullConfigHint> {
     if (!isRemoteRepositoryKey(path)) return apiBase.pullConfigHint(path, generation, requestId);
-    return { generation, integration: null };
+    const session = remoteBridgeSession(path, generation);
+    let result: BridgePayload;
+    try {
+      result = await remoteBridgeRead(session, "pullConfigHint");
+    } catch (error) {
+      if (normalizeError(error).code === "remote_unsupported") return { generation: session.generation, integration: null };
+      throw error;
+    }
+    const integration = result.integration === "rebase" || result.integration === "merge" ? result.integration : null;
+    return { generation: session.generation, integration };
   },
 
   async cancelRemote(path: string): Promise<void> {

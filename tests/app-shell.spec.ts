@@ -3550,9 +3550,11 @@ describe("应用外壳", () => {
 
   it("同步菜单展开待推送提交：短 Hash、摘要、作者，点一行到提交历史定位", async () => {
     const pendingCommit = { ...commits[0], oid: "4".repeat(40), summary: "待推送的提交", authorName: "Ada" };
+    // 更新的提交说明里引用了这个 oid：按搜索定位会先选中它，精确定位必须选中目标本身。
+    const decoy = { ...commits[0], oid: "5".repeat(40), summary: `Revert ${"4".repeat(40)}` };
     mocks.historyPage.mockImplementation(async (_path: string, query: string, offset: number, _g: number, _id: number, filters?: { scope?: string }) => ({
       generation: 4, query, offset, pageSize: 100, hasMore: false, state: "ok",
-      commits: filters?.scope === "unpushed" ? [pendingCommit] : commits,
+      commits: filters?.scope === "unpushed" ? [pendingCommit] : [decoy, pendingCommit, ...commits.slice(1)],
       scope: filters?.scope ?? "current", branches: ["main"], head: "main",
     }));
     render(App);
@@ -3565,7 +3567,13 @@ describe("应用外壳", () => {
     expect(row.textContent).toContain("4444444");
     expect(row.textContent).toContain("Ada");
     await fireEvent.click(row);
-    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="history"]')).toBeTruthy());
+    await waitFor(() => {
+      const selected = document.querySelector<HTMLElement>('.workbench-view[data-view-scope="history"] .history-row[aria-selected="true"]');
+      expect(selected?.textContent).toContain("待推送的提交");
+    });
+    // 精确定位不经搜索框：历史读取不带 oid 查询。
+    const historyReads = mocks.historyPage.mock.calls.filter((call) => (call[5] as { scope?: string } | undefined)?.scope !== "unpushed");
+    expect(historyReads.every((call) => call[1] === "")).toBe(true);
   });
 
   it("没有拉取方式设置时分叉预选合并", async () => {

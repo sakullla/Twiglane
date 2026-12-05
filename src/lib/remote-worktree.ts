@@ -166,6 +166,7 @@ export const REMOTE_READ_OPS = [
   "tagRemoteState",
   "remoteState",
   "forcePushPreview",
+  "pullConfigHint",
   "stashState",
   "mergePreview",
   "mergeSession",

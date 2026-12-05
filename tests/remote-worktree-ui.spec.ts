@@ -690,8 +690,36 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     const latest = { generation: pushed.generation };
     port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
     await expect(api.forcePushPreview(keyA, latest.generation, 3)).rejects.toMatchObject({ code: "remote_unsupported" });
-    expect(await api.pullConfigHint(keyA, latest.generation, 4)).toEqual({ generation: latest.generation, integration: null });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("reads pull.rebase on the SSH host for the diverged-pull label and degrades to null on older agents", async () => {
+    const repo = await openHost();
+    port.call.mockResolvedValueOnce({ repo: "repo-a", integration: "rebase" });
+    expect(await api.pullConfigHint(keyA, repo.generation, 1)).toEqual({ generation: repo.generation, integration: "rebase" });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "pullConfigHint" });
+    port.call.mockResolvedValueOnce({ repo: "repo-a", integration: null });
+    expect(await api.pullConfigHint(keyA, repo.generation, 2)).toEqual({ generation: repo.generation, integration: null });
+    // 旧组件没有这项可选能力：只是少一个标注，不报错，也不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    expect(await api.pullConfigHint(keyA, repo.generation, 3)).toEqual({ generation: repo.generation, integration: null });
+    // 其他读取失败照常抛出，不被吞成「没有配置」。
+    port.call.mockRejectedValueOnce({ code: "git_failed", message: "读取失败。" });
+    await expect(api.pullConfigHint(keyA, repo.generation, 4)).rejects.toMatchObject({ code: "git_failed" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks to update the remote component when an older agent does not know the incoming history scope", async () => {
+    const repo = await openHost();
+    // 旧组件把 incoming 当成分支名：回 branch_missing。
+    port.call.mockRejectedValueOnce({ code: "branch_missing", message: "没有这个分支，未读取历史，仓库没有改动。" });
+    const failure = await api.historyPage(keyA, "", 0, repo.generation, 1, { scope: "incoming" }).catch((error) => error);
+    expect(failure).toMatchObject({ code: "remote_unsupported" });
+    expect(failure.message).toContain("更新远端组件");
+    expect(port.call.mock.calls[0][0]).toMatchObject({ op: "history", fields: { scope: "incoming" } });
+    // 普通分支范围的 branch_missing 照常传出。
+    port.call.mockRejectedValueOnce({ code: "branch_missing", message: "没有这个分支。" });
+    await expect(api.historyPage(keyA, "", 0, repo.generation, 2, { scope: "branch:gone" })).rejects.toMatchObject({ code: "branch_missing" });
   });
 
   it("keeps linked-worktree actions on the active SSH host and checks the deletion preview", async () => {

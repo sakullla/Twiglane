@@ -2253,6 +2253,8 @@
     fileQuery = context?.query ?? "";
     historyPath = context?.historyPath ?? null;
     historyQuery = context?.historyQuery ?? "";
+    // 定位请求只属于发起它的仓库。
+    historyReveal = null;
     if (workspaceView === "history") historyPanel ??= import("./lib/components/HistoryPanel.svelte");
     filesNav = null;
     // 换仓库清掉任务起点、导航与已解析范围：旧仓库的起点对新仓库不成立。
@@ -2983,6 +2985,16 @@
   function openCommitSearch(query: string) {
     historyPath = null;
     historyQuery = query;
+    useView("history");
+  }
+
+  /** 精确定位一个提交：交给历史面板按完整 oid 选中，不经搜索框。 */
+  let historyReveal = $state<{ oid: string; serial: number } | null>(null);
+  let historyRevealSerial = 0;
+  function revealCommit(oid: string) {
+    historyPath = null;
+    historyQuery = "";
+    historyReveal = { oid, serial: ++historyRevealSerial };
     useView("history");
   }
 
@@ -6077,7 +6089,7 @@
     onSyncOpen={() => void loadRemoteNames()}
     pendingCommits={pendingPush && opened && pendingPush.repo === opened.summary.path ? pendingPush : null}
     onLoadPending={() => void loadPendingPush()}
-    onRevealCommit={(oid) => openCommitSearch(oid)}
+    onRevealCommit={revealCommit}
     {forcePushAvailable}
     onForcePush={() => runCommand("sync.forcePush")}
     onPushTo={pushTo}
@@ -6615,6 +6627,7 @@
                   {opened}
                   filePath={historyPath}
                   searchQuery={historyQuery}
+                  revealRequest={historyReveal}
                   disabled={writeLocked}
                   {nextId}
                   onGeneration={adoptGeneration}

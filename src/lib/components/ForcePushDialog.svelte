@@ -30,23 +30,43 @@
   let loading = $state(false);
   let working = $state(false);
   let failure = $state<{ code: string; message: string } | null>(null);
+  let notice = $state<string | null>(null);
 
   let blocked = $derived(disabled || loading || working);
   let canConfirm = $derived(Boolean(preview) && !blocked);
 
-  async function load() {
+  /** 本窗口见过的最新 generation：父组件经 onGeneration 更新 opened 之前也不会再用旧值。 */
+  let seenGeneration = 0;
+
+  function noteGeneration(generation: number | undefined) {
+    if (generation === undefined || generation <= seenGeneration) return;
+    seenGeneration = generation;
+    onGeneration?.(generation);
+  }
+
+  function currentGeneration(): number {
+    return Math.max(opened.generation, seenGeneration);
+  }
+
+  async function load(retried = false) {
     const path = opened.summary.path;
     loading = true;
     failure = null;
     try {
-      const next = await api.forcePushPreview(path, opened.generation, nextId());
+      const next = await api.forcePushPreview(path, currentGeneration(), nextId());
       if (opened.summary.path !== path) return;
       preview = next;
-      if (next.generation > opened.generation) onGeneration?.(next.generation);
+      noteGeneration(next.generation);
     } catch (error) {
       const normalized = normalizeError(error);
-      if (normalized.generation !== undefined) onGeneration?.(normalized.generation);
+      noteGeneration(normalized.generation);
       preview = null;
+      // 预览只读：读取期间工作区变化（stale）时按最新 generation 重读一次。
+      if (normalized.code === "stale" && !retried && opened.summary.path === path) {
+        loading = false;
+        await load(true);
+        return;
+      }
       failure = { code: normalized.code, message: normalized.message };
     } finally {
       loading = false;
@@ -58,17 +78,30 @@
     if (!checked || blocked) return;
     working = true;
     failure = null;
+    notice = null;
+    let reload = false;
     try {
       const snapshot = await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.generation, nextId());
       onDone(snapshot);
     } catch (error) {
       const normalized = normalizeError(error);
-      if (normalized.generation !== undefined) onGeneration?.(normalized.generation);
-      // 期望值已失效（远程有新提交或跟踪记录已变）：旧预览不能再用于确认。
-      if (normalized.code === "lease_rejected" || normalized.code === "stale_preview") preview = null;
-      failure = { code: normalized.code, message: normalized.message };
+      noteGeneration(normalized.generation);
+      if (normalized.code === "stale") {
+        // 仓库在预览后有变化（例如工作区文件被修改，generation 已前进）：这次没有推送，
+        // 旧预览带着旧 generation 不能再用于确认；自动按最新状态重新预览，用户核对后再确认。
+        preview = null;
+        reload = true;
+      } else {
+        // 期望值已失效（远程有新提交或跟踪记录已变）：旧预览作废，就地说明并允许手动重新预览。
+        if (normalized.code === "lease_rejected" || normalized.code === "stale_preview") preview = null;
+        failure = { code: normalized.code, message: normalized.message };
+      }
     } finally {
       working = false;
+    }
+    if (reload) {
+      await load();
+      if (preview) notice = "仓库在预览后有变化，没有推送。已按最新状态重新预览，请核对后再确认。";
     }
   }
 
@@ -130,6 +163,12 @@
     <div class="callout warn">
       <Icon name="alert" size={15} />
       <span>强制推送会改写 {preview.upstream} 的历史，其他人已基于这些提交的工作需要重新整合。清单以最近一次获取为准；如果远程在此之后有新提交，Git 会拒绝覆盖。</span>
+    </div>
+  {/if}
+  {#if notice && preview && !failure}
+    <div class="callout info" role="status">
+      <Icon name="info" size={15} />
+      <span>{notice}</span>
     </div>
   {/if}
   {#if failure}

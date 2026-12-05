@@ -130,6 +130,45 @@ describe("强制推送确认对话框", () => {
     expect(dialog.textContent).toContain("fffffff");
   });
 
+  it("预览后工作区变化（generation 前进）时确认返回 stale：自动按最新状态重新预览，再确认即可完成", async () => {
+    forcePushPreview.mockResolvedValueOnce(preview({ generation: 5 }));
+    const snapshot = { ...opened.snapshot, generation: 10 };
+    forcePushWithLease
+      .mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化，请刷新后重试。", generation: 9 })
+      .mockResolvedValueOnce(snapshot);
+    const onDone = vi.fn();
+    const onGeneration = vi.fn();
+    render(ForcePushDialog, { props: { opened, disabled: false, nextId: () => 1, onClose: vi.fn(), onDone, onGeneration } });
+    const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
+    await within(dialog).findByRole("region", { name: "将从远程移除的提交" });
+
+    forcePushPreview.mockResolvedValueOnce(preview({ generation: 9 }));
+    await fireEvent.click(within(dialog).getByRole("button", { name: "确认强制推送" }));
+    // 不需要关闭重开：用错误带回的最新 generation 重新预览，提示用户核对。
+    await waitFor(() => expect(forcePushPreview).toHaveBeenCalledTimes(2));
+    expect(forcePushPreview).toHaveBeenLastCalledWith("/repo", 9, 1);
+    expect(onGeneration).toHaveBeenCalledWith(9);
+    expect((await within(dialog).findByRole("status")).textContent).toContain("没有推送");
+    expect(onDone).not.toHaveBeenCalled();
+
+    const confirm = within(dialog).getByRole("button", { name: "确认强制推送" }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    await fireEvent.click(confirm);
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith(snapshot));
+    expect(forcePushWithLease).toHaveBeenLastCalledWith("/repo", "e".repeat(40), 9, 1);
+  });
+
+  it("预览读取期间遇到 stale 时按最新 generation 重读一次", async () => {
+    forcePushPreview
+      .mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化。", generation: 6 })
+      .mockResolvedValueOnce(preview({ generation: 6 }));
+    render(ForcePushDialog, { props: { opened, disabled: false, nextId: () => 1, onClose: vi.fn(), onDone: vi.fn() } });
+    const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
+    await within(dialog).findByRole("region", { name: "将从远程移除的提交" });
+    expect(forcePushPreview).toHaveBeenNthCalledWith(2, "/repo", 6, 1);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+  });
+
   it("预览失败时说明原因，不提供确认", async () => {
     forcePushPreview.mockRejectedValue({ code: "nothing_to_push", message: "本地与上游一致，不需要强制推送。" });
     render(ForcePushDialog, { props: { opened, disabled: false, nextId: () => 1, onClose: vi.fn(), onDone: vi.fn() } });

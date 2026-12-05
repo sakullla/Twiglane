@@ -591,6 +591,7 @@ impl Context {
             "tagState" => self.tag_state(&request.fields, cancel).await,
             "remoteState" => self.remote_state(&request.fields, cancel).await,
             "forcePushPreview" => self.force_push_preview(&request.fields, cancel).await,
+            "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1308,6 +1309,26 @@ impl Context {
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    /// 分叉拉取标注：只读仓库 `pull.rebase`，返回 merge/rebase 或空。
+    async fn pull_config_hint(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let hint = sync::pull_config_hint(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "integration": hint.integration }))
     }
 
     async fn merge_preview(

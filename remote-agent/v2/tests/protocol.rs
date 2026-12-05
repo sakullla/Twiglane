@@ -2368,6 +2368,33 @@ fn force_push_with_lease_refuses_unseen_remote_commits_and_overwrites_after_refr
 }
 
 #[test]
+fn pull_config_hint_reads_pull_rebase_without_changing_it() {
+    let fixture = Fixture::new("pull-hint");
+    fixture.init();
+    fixture.write("readme.txt", "base\n");
+    fixture.commit_all("init");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let unset = agent.ok("hint-unset", "pullConfigHint", json!({ "repo": repo }));
+    assert_eq!(unset["integration"], Value::Null);
+
+    git(&fixture.repo, &fixture.config, &["config", "pull.rebase", "true"]);
+    let rebase = agent.ok("hint-rebase", "pullConfigHint", json!({ "repo": repo }));
+    assert_eq!(rebase["integration"], json!("rebase"));
+
+    git(&fixture.repo, &fixture.config, &["config", "pull.rebase", "false"]);
+    let merge = agent.ok("hint-merge", "pullConfigHint", json!({ "repo": repo }));
+    assert_eq!(merge["integration"], json!("merge"));
+    assert_eq!(
+        git(&fixture.repo, &fixture.config, &["config", "--get", "pull.rebase"]).trim(),
+        "false",
+        "只读，不改配置"
+    );
+}
+
+#[test]
 fn a_configured_push_can_update_one_ref_and_fail_another() {
     let fixture = Fixture::new("push-partial");
     let origin = diverged_origin(&fixture);

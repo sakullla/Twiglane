@@ -3,7 +3,7 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
-  import type { CommitBrief, ForcePushPreview, OpenedRepository, StatusSnapshot } from "../types";
+  import type { AppFailure, CommitBrief, ForcePushPreview, HttpCredential, OpenedRepository, StatusSnapshot } from "../types";
   import { BUSY_REASON } from "../ui";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -22,9 +22,18 @@
     onGeneration?: (generation: number) => void;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
+    /**
+     * HTTP(S) 认证失败：外壳弹出就地登录，用同一期望值带凭据重试一次。
+     * 返回 false 表示没有接手（例如没有可登录的目标），按普通失败说明。
+     */
+    onAuthRequired?: (
+      failure: AppFailure,
+      action: string,
+      retry: (credential: HttpCredential) => Promise<AppFailure | null>,
+    ) => boolean;
   }
 
-  let { opened, disabled, nextId, onClose, onDone, onGeneration, returnFocus = null }: Props = $props();
+  let { opened, disabled, nextId, onClose, onDone, onGeneration, returnFocus = null, onAuthRequired }: Props = $props();
 
   let preview = $state<ForcePushPreview | null>(null);
   let loading = $state(false);
@@ -73,19 +82,32 @@
     }
   }
 
-  async function confirm() {
+  /**
+   * 确认执行；`credential` 来自就地登录的重试。带凭据仍被拒绝时把那次失败交回登录窗（窗口保留），
+   * 其他结果在这里照常说明并返回 null。
+   */
+  async function confirm(credential: HttpCredential | null = null): Promise<AppFailure | null> {
     const checked = preview;
-    if (!checked || blocked) return;
+    if (!checked || blocked) return null;
     working = true;
     failure = null;
     notice = null;
     let reload = false;
     try {
-      const snapshot = await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.generation, nextId());
+      const snapshot = credential
+        ? await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.generation, nextId(), credential)
+        : await api.forcePushWithLease(opened.summary.path, checked.expectedOid, checked.generation, nextId());
       onDone(snapshot);
     } catch (error) {
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
+      if (normalized.code === "auth" && normalized.authTarget) {
+        if (credential) return normalized;
+        if (onAuthRequired?.(normalized, "强制推送", (next) => confirm(next))) {
+          notice = "需要登录远程，登录后会用同一预览重试强制推送。";
+          return null;
+        }
+      }
       if (normalized.code === "stale") {
         // 仓库在预览后有变化（例如工作区文件被修改，generation 已前进）：这次没有推送，
         // 旧预览带着旧 generation 不能再用于确认；自动按最新状态重新预览，用户核对后再确认。
@@ -103,6 +125,7 @@
       await load();
       if (preview) notice = "仓库在预览后有变化，没有推送。已按最新状态重新预览，请核对后再确认。";
     }
+    return null;
   }
 
   onMount(() => {

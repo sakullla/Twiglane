@@ -2571,6 +2571,15 @@ fn pending_unknown(pending: &Pending) -> Value {
     result
 }
 
+/// 明确失败的写入结果。HTTP(S) 认证失败附带 `authTarget`（协议 + 主机），界面据此就地登录。
+fn failed_write(pending: &Pending, error: &AppError) -> Value {
+    let mut result = json!({"state":"failed","operationId":pending.operation_id,"code":error.code,"message":error.message});
+    if let Some(target) = &error.auth_target {
+        result["authTarget"] = json!(target);
+    }
+    result
+}
+
 fn definitive_error(code: &str) -> bool {
     matches!(
         code,
@@ -2792,7 +2801,7 @@ async fn finish_write(
             return Ok(result);
         }
         Err(error) if !receipt_lookup && definitive_error(&error.code) => {
-            json!({"state":"failed","operationId":pending.operation_id,"code":error.code,"message":error.message})
+            failed_write(pending, &error)
         }
         Err(error) if !receipt_lookup && session.protocol() == 2 => {
             // A normal rejection (e.g. rejected push) carries an agent failure
@@ -2806,7 +2815,7 @@ async fn finish_write(
             if !confirmed {
                 return Ok(unknown(&pending.operation_id));
             }
-            json!({"state":"failed","operationId":pending.operation_id,"code":error.code,"message":error.message})
+            failed_write(pending, &error)
         }
         _ => return Ok(unknown(&pending.operation_id)),
     };

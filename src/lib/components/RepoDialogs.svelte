@@ -2,8 +2,9 @@
   import { BUSY_REASON } from "../ui";
   import { api, pickDirectory } from "../api";
   import { normalizeError } from "../errors";
-  import type { HttpCredential, OpenedRepository, RemoteInfo, StatusSnapshot } from "../types";
+  import type { AppFailure, HttpCredential, OpenedRepository, RemoteInfo, StatusSnapshot } from "../types";
   import BranchDialog from "./BranchDialog.svelte";
+  import HttpAuthForm from "./HttpAuthForm.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
 
@@ -30,6 +31,12 @@
     onRemotes?: (path: string, names: string[]) => void;
     /** 把当前分支推送到指定远程（不改上游）；有多个远程时在列表里提供入口。 */
     onPushTo?: (remote: string) => void;
+    /** 分支窗口里删除远程分支遇到 HTTP(S) 认证失败：交给外壳就地登录并重试。 */
+    onAuthRequired?: (
+      failure: AppFailure,
+      action: string,
+      retry: (credential: HttpCredential) => Promise<AppFailure | null>,
+    ) => boolean;
   }
 
   let {
@@ -49,6 +56,7 @@
     nextId,
     onRemotes,
     onPushTo,
+    onAuthRequired,
   }: Props = $props();
 
   let cloneUrl = $state("");
@@ -339,38 +347,21 @@
       </div>
       {#if authActive && authPrompt}
         <div class="clone-auth" data-clone-auth>
-          <div class={`callout ${authPrompt.retried ? "error" : "warn"}`} role="alert">
-            <Icon name="user" size={15} />
-            <span>{authPrompt.message}</span>
-          </div>
-          <div class="form-group">
-            <label class="label" for="clone-user">用户名</label>
-            <!-- svelte-ignore a11y_autofocus -->
-            <input id="clone-user" class="input" bind:value={authUser} autocomplete="username" spellcheck="false" autofocus={!authUser} />
-          </div>
-          <div class="form-group">
-            <label class="label" for="clone-password">密码或访问令牌</label>
-            <!-- svelte-ignore a11y_autofocus -->
-            <input
-              id="clone-password"
-              class="input"
-              type="password"
-              bind:value={authPassword}
-              autocomplete="current-password"
-              autofocus={Boolean(authUser)}
-              onkeydown={(event) => {
-                if (event.key === "Enter" && !event.isComposing && !blocked && !authMissing && cloneParent) {
-                  event.preventDefault();
-                  void startClone();
-                }
-              }}
-            />
-          </div>
-          <label class="confirm-option">
-            <input type="checkbox" class="checkbox" bind:checked={authRemember} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-            <span>克隆成功后保存到系统凭据助手<small>之后拉取、推送不再询问；没有配置凭据助手时不会保存，并会提示</small></span>
-          </label>
-          <p class="hint">凭据只作为这次克隆的认证头发给该主机，不写进地址、Git 配置或 Twiglane 的数据。启用了双重验证的平台请使用访问令牌。</p>
+          <HttpAuthForm
+            idPrefix="clone"
+            message={authPrompt.message}
+            rejected={authPrompt.retried}
+            bind:username={authUser}
+            bind:password={authPassword}
+            bind:remember={authRemember}
+            disabled={blocked}
+            rememberLabel="克隆成功后保存到系统凭据助手"
+            rememberHint="之后拉取、推送不再询问；没有配置凭据助手时不会保存，并会提示"
+            hint="凭据只作为这次克隆的认证头发给该主机，不写进地址、Git 配置或 Twiglane 的数据。启用了双重验证的平台请使用访问令牌。"
+            onSubmit={() => {
+              if (!blocked && !authMissing && cloneParent) void startClone();
+            }}
+          />
         </div>
       {:else}
         <div class="callout info">
@@ -473,5 +464,5 @@
     {/snippet}
   </Modal>
 {:else if mode === "branch" && opened}
-  <BranchDialog {opened} {disabled} {branchGroups} {onClose} {onBusy} {onSnapshot} {onFailure} {onNotice} {onOpenHistory} onOpened={onOpenWorktree} beforeOpen={beforeOpenWorktree} {nextId} />
+  <BranchDialog {opened} {disabled} {branchGroups} {onClose} {onBusy} {onSnapshot} {onFailure} {onNotice} {onOpenHistory} onOpened={onOpenWorktree} beforeOpen={beforeOpenWorktree} {nextId} {onAuthRequired} />
 {/if}

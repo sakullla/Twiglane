@@ -9,6 +9,9 @@ static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}").expect("bearer regex"));
+/// 一次性认证头 `Authorization: Basic <base64>`（同步就地登录、克隆登录）。
+static BASIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(authorization\s*:\s*)Basic\s+[A-Za-z0-9+/]{8,}={0,2}").expect("basic regex"));
 static GH_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").expect("gh token regex")
 });
@@ -39,6 +42,7 @@ pub fn redact(input: &str) -> String {
         .replace_all(&text, "$1://[redacted]@")
         .into_owned();
     text = BEARER.replace_all(&text, "Bearer [redacted]").into_owned();
+    text = BASIC.replace_all(&text, "${1}Basic [redacted]").into_owned();
     text = GH_TOKEN.replace_all(&text, "[redacted-token]").into_owned();
     text = GH_PAT.replace_all(&text, "[redacted-token]").into_owned();
     text = GL_PAT.replace_all(&text, "[redacted-token]").into_owned();
@@ -50,6 +54,7 @@ pub fn contains_secret(input: &str) -> bool {
         || PEM_HEADER.is_match(input)
         || URL_USERINFO.is_match(input)
         || BEARER.is_match(input)
+        || BASIC.is_match(input)
         || GH_TOKEN.is_match(input)
         || GH_PAT.is_match(input)
         || GL_PAT.is_match(input)
@@ -91,6 +96,15 @@ mod tests {
         assert!(!cleaned.contains("BEGIN OPENSSH"));
         assert!(cleaned.contains("https://[redacted]@github.com/acme/app"));
         assert!(cleaned.contains("[redacted-private-key]"));
+    }
+
+    #[test]
+    fn redacts_basic_auth_headers() {
+        let raw = "http.extraHeader=Authorization: Basic YWxpY2U6czNjcmV0LXRva2Vu failed";
+        let cleaned = redact(raw);
+        assert!(!cleaned.contains("YWxpY2U6czNjcmV0LXRva2Vu"), "{cleaned}");
+        assert!(contains_secret(raw));
+        assert!(!contains_secret("basic implementation details"));
     }
 
     #[test]

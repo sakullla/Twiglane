@@ -2616,21 +2616,22 @@ impl Context {
             }
             WriteOp::Fetch => {
                 let snapshot =
-                    sync::fetch_remote(backend, path, generation, request_id).await?;
+                    sync::fetch_remote(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::FetchBranches => {
                 let state =
-                    sync::fetch_branches(backend, path, generation, request_id).await?;
+                    sync::fetch_branches(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("branches".to_string(), to_value(state)?))
             }
             WriteOp::Pull => {
                 let snapshot =
-                    sync::pull_fast_forward(backend, path, generation, request_id).await?;
+                    sync::pull_fast_forward(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::Push => {
-                let snapshot = sync::push_branch(backend, path, generation, request_id).await?;
+                let snapshot =
+                    sync::push_branch(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::ResumePush => {
@@ -2657,19 +2658,19 @@ impl Context {
             WriteOp::PushToRemote => {
                 let remote = string_field(fields, "remote")?;
                 let snapshot =
-                    sync::push_to_remote(backend, path, &remote, generation, request_id).await?;
+                    sync::push_to_remote(backend, path, &remote, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::ForcePushWithLease => {
                 let expected = string_field(fields, "expectedOid")?;
                 let snapshot =
-                    sync::force_push_with_lease(backend, path, &expected, generation, request_id).await?;
+                    sync::force_push_with_lease(backend, path, &expected, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::PublishBranch => {
                 let remote = optional_text_field(fields, "remote")?.unwrap_or_default();
                 let snapshot =
-                    sync::publish_branch(backend, path, &remote, generation, request_id).await?;
+                    sync::publish_branch(backend, path, &remote, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::DeleteRemoteBranch => {
@@ -2684,6 +2685,7 @@ impl Context {
                     confirm,
                     generation,
                     request_id,
+                    credential_field(fields)?.as_ref(),
                 )
                 .await?;
                 Ok(("branches".to_string(), to_value(state)?))
@@ -3227,7 +3229,10 @@ fn request_digest(op: WriteOp, fields: &Map<String, Value>) -> String {
     hasher.update(op.name().as_bytes());
     hasher.update([0]);
     // serde_json 的 Map 默认按 key 排序，同一个请求得到同一个摘要。
-    if let Ok(bytes) = serde_json::to_vec(fields) {
+    // 一次性凭据不进摘要：回执（journal）里连密码的散列也不留，换一组凭据重试仍是同一个请求。
+    let mut fields = fields.clone();
+    fields.remove(CREDENTIAL_FIELD);
+    if let Ok(bytes) = serde_json::to_vec(&fields) {
         hasher.update(bytes);
     }
     let digest = hasher.finalize();
@@ -3384,6 +3389,21 @@ fn optional_lines(
     Ok(Some(lines))
 }
 /// 可缺省且允许空串的文本字段：搜索词、提交说明、rebase 基底等都可能被清空。
+/// 同步类写入的一次性 HTTP(S) 凭据字段。只在这一次 Git 进程的环境变量里使用，
+/// 不进回执、请求摘要或日志。
+const CREDENTIAL_FIELD: &str = "credential";
+
+fn credential_field(
+    fields: &Map<String, Value>,
+) -> Result<Option<crate::git::credential::HttpCredential>, AppError> {
+    match fields.get(CREDENTIAL_FIELD) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone()).map(Some).map_err(|_| {
+            AppError::new("credential_invalid", "凭据格式无效，未写入仓库。")
+        }),
+    }
+}
+
 fn optional_text_field(
     fields: &Map<String, Value>,
     key: &str,

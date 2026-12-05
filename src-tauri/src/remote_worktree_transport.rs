@@ -654,6 +654,9 @@ struct AgentError {
     // Agent generations are not the desktop's translated UI generations.
     #[serde(default, rename = "generation", deserialize_with = "present")]
     _generation: Option<u64>,
+    /// HTTP(S) 认证失败的协议与主机：界面据此就地登录，凭据随重试的写入一次性带回。
+    #[serde(default, rename = "authTarget")]
+    auth_target: Option<crate::error::AuthTarget>,
 }
 
 /// 读一帧：解析成通用 JSON 后先分流事件帧，再按会话期望的协议版本校验响应。
@@ -736,7 +739,10 @@ async fn read_responses(
                     }
                     _ => crate::redact::redact_error_text(&err.message),
                 };
-                Err(AppError::new(err.code, message))
+                let auth_target = err.auth_target.filter(|target| {
+                    crate::git::credential::AuthTarget::from_url(&target.origin_url()).as_ref() == Some(target)
+                });
+                Err(AppError::new(err.code, message).with_auth_target(auth_target))
             }
             _ => return protocol_error(),
         };
@@ -906,6 +912,28 @@ function receive(req) {
         assert!(failure.generation.is_none());
         let receipt = agent.rpc("receipt", json!({})).await.unwrap();
         assert_eq!(receipt["receipt"]["state"], "failed");
+        agent.close().await;
+    }
+
+    #[tokio::test]
+    async fn auth_error_keeps_only_a_valid_http_auth_target() {
+        let (agent, _) = helper_version(r#"
+function receive(req) {
+    if (req.op === 'push') {
+        send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'https',host:'git.example.com'}}});
+        return;
+    }
+    send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'ssh',host:'git.example.com'}}});
+}"#, 2);
+        let failure = agent.rpc("push", json!({})).await.unwrap_err();
+        assert_eq!(failure.code, "auth");
+        assert_eq!(
+            failure.auth_target.as_deref(),
+            Some(&crate::error::AuthTarget { scheme: "https".into(), host: "git.example.com".into() })
+        );
+        let bogus = agent.rpc("fetch", json!({})).await.unwrap_err();
+        assert_eq!(bogus.code, "auth");
+        assert!(bogus.auth_target.is_none());
         agent.close().await;
     }
 

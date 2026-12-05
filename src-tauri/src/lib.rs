@@ -1222,8 +1222,9 @@ async fn fetch_remote(
     path: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id).await
+    crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1232,8 +1233,9 @@ async fn fetch_branches(
     path: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<BranchState, AppError> {
-    crate::git::sync::fetch_branches(state.inner(), &path, generation, request_id).await
+    crate::git::sync::fetch_branches(state.inner(), &path, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1242,8 +1244,9 @@ async fn pull_fast_forward(
     path: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::pull_fast_forward(state.inner(), &path, generation, request_id).await
+    crate::git::sync::pull_fast_forward(state.inner(), &path, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1252,8 +1255,9 @@ async fn push_branch(
     path: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::push_branch(state.inner(), &path, generation, request_id).await
+    crate::git::sync::push_branch(state.inner(), &path, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1263,8 +1267,9 @@ async fn push_to_remote(
     remote: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::push_to_remote(state.inner(), &path, &remote, generation, request_id).await
+    crate::git::sync::push_to_remote(state.inner(), &path, &remote, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1284,8 +1289,9 @@ async fn force_push_with_lease(
     expected_oid: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::force_push_with_lease(state.inner(), &path, &expected_oid, generation, request_id).await
+    crate::git::sync::force_push_with_lease(state.inner(), &path, &expected_oid, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1378,8 +1384,9 @@ async fn publish_branch(
     remote: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::sync::publish_branch(state.inner(), &path, &remote, generation, request_id).await
+    crate::git::sync::publish_branch(state.inner(), &path, &remote, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1997,6 +2004,7 @@ async fn delete_branch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn delete_remote_branch(
     state: State<'_, Arc<Backend>>,
@@ -2006,6 +2014,7 @@ async fn delete_remote_branch(
     confirm: bool,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<BranchState, AppError> {
     crate::git::sync::delete_remote_branch(
         state.inner(),
@@ -2015,6 +2024,7 @@ async fn delete_remote_branch(
         confirm,
         generation,
         request_id,
+        credential.as_ref(),
     )
     .await
 }

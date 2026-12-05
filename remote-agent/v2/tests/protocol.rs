@@ -5398,3 +5398,107 @@ fn terminal_close_cannot_reach_a_session_from_another_repository() {
     );
     assert_eq!(closed["closed"], json!(true));
 }
+
+/// 目录下（递归）所有文件内容是否出现某段文本。
+fn files_contain(dir: &Path, needle: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            files_contain(&path, needle)
+        } else {
+            std::fs::read(&path)
+                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+        }
+    })
+}
+
+#[test]
+fn sync_writes_accept_a_one_shot_credential_and_never_journal_it() {
+    use base64::Engine;
+    let fixture = Fixture::new("sync-credential");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let base = base_of(&fixture);
+    git(&base, &fixture.config, &["init", "--bare", "remote.git"]);
+    let bare = base.join("remote.git");
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+
+    // 一个总是回 401 的 HTTP 远程。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let secret = "agent-s3cret-pass";
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("alice:{secret}"));
+    let host = format!("127.0.0.1:{port}");
+    let credential = json!({
+        "username": "alice", "password": secret, "remember": false,
+        "target": { "scheme": "http", "host": host },
+    });
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    // HTTP 远程拒绝：错误带认证目标，失败回执里没有凭据。
+    let http_url = format!("http://{host}/remote.git");
+    git(&fixture.repo, &fixture.config, &["remote", "add", "web", &http_url]);
+    let state = agent.ok("status-web", "status", json!({ "repo": repo }));
+    let response = agent.call("push-web", "pushToRemote", json!({
+        "repo": repo, "operationId": "op-web-push-01", "stateToken": state["stateToken"],
+        "remote": "web", "credential": credential,
+    }));
+    assert_eq!(response["ok"], json!(false), "{response}");
+    assert_eq!(response["error"]["code"], json!("auth"), "{response}");
+    assert_eq!(response["error"]["authTarget"], json!({ "scheme": "http", "host": host }));
+    let receipt = agent.ok("receipt-web", "receipt", json!({ "repo": repo, "operationId": "op-web-push-01" }));
+    assert_eq!(receipt["receipt"]["state"], json!("failed"));
+
+    // 本机远程：带着凭据的推送照常完成；同一操作 ID 换一组凭据重放仍是同一个请求。
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("second");
+    let state = agent.ok("status-2", "status", json!({ "repo": repo }));
+    let fields = json!({
+        "repo": repo, "operationId": "op-cred-push-01", "stateToken": state["stateToken"],
+        "credential": credential,
+    });
+    let pushed = agent.ok("push-cred", "push", fields.clone());
+    assert_eq!(pushed["receipt"]["state"], json!("completed"));
+    assert_eq!(
+        git(&bare, &fixture.config, &["rev-parse", "refs/heads/main"]),
+        git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]),
+    );
+    let mut other = fields;
+    other["credential"]["password"] = json!("another-pass");
+    let replay = agent.ok("push-replay", "push", other);
+    assert_eq!(replay["replayed"], json!(true));
+
+    // 格式不对的凭据：明确拒绝。
+    let state = agent.ok("status-3", "status", json!({ "repo": repo }));
+    let code = agent.error_code("push-bad", "push", json!({
+        "repo": repo, "operationId": "op-cred-push-02", "stateToken": state["stateToken"],
+        "credential": { "username": 1 },
+    }));
+    assert_eq!(code, "credential_invalid");
+
+    let journal = fixture.repo.join(".git").join("twiglane-agent-v2");
+    assert!(files_contain(&journal, "op-cred-push-01"), "回执已落盘");
+    for needle in [secret, "another-pass", token.as_str()] {
+        assert!(!files_contain(&journal, needle), "回执不含凭据：{needle}");
+        assert!(!files_contain(&fixture.state, needle), "agent 状态不含凭据：{needle}");
+        assert!(!files_contain(&fixture.repo.join(".git"), needle), "仓库配置不含凭据：{needle}");
+    }
+}

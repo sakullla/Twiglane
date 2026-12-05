@@ -168,7 +168,7 @@ pub async fn remove_worktree_with_branches(
     if delete_remote {
         if let Some((remote, name)) = outcome.remote_branch.as_deref().and_then(|full| full.split_once('/')) {
             let generation = backend.scheduler.current_generation(&key);
-            match crate::git::sync::delete_remote_branch(backend, &key, remote, name, true, generation, internal_request_id()).await {
+            match crate::git::sync::delete_remote_branch(backend, &key, remote, name, true, generation, internal_request_id(), None).await {
                 Ok(_) => outcome.remote_deleted = true,
                 Err(error) => outcome.remote_error = Some(error),
             }

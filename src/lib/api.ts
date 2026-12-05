@@ -1,6 +1,6 @@
 import type { Projects, WorkspacePreview, WorkspaceManifest, WorkspaceCandidate, WorkspaceDiscovery } from "./workspaces";
 import { captureClioraReview, recordClioraCommit, recordClioraMerge, type ClioraSourceSnapshot } from "./cliora-review.svelte";
-import { normalizeError } from "./errors";
+import { normalizeError, parseAuthTarget } from "./errors";
 import {
   isRemoteRepositoryKey,
   parseRemotePatch,
@@ -357,6 +357,14 @@ function remoteError(code: string, message: string, generation?: number): AppFai
   return generation === undefined ? { code, message } : { code, message, generation };
 }
 
+/** 只有真的带了凭据才附上 `credential` 字段：没有凭据的请求形状与以前完全一致。 */
+function withCredential<T extends Record<string, unknown>>(
+  args: T,
+  credential: HttpCredential | null | undefined,
+): T & { credential?: HttpCredential } {
+  return credential ? { ...args, credential } : args;
+}
+
 function newOperationId(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   if (uuid) return uuid;
@@ -617,7 +625,10 @@ async function settleRemoteWrite(
     // 远端已核实这次写入没有生效：清掉待确认记录，错误如实上报。
     session.pending = null;
     noteRemoteState();
-    throw remoteError(result.code ?? "remote_write_failed", result.message || "远端操作失败，工作树没有被改动。", session.generation);
+    const failure = remoteError(result.code ?? "remote_write_failed", result.message || "远端操作失败，工作树没有被改动。", session.generation);
+    // HTTP(S) 认证失败：远端 Git 访问的远程需要登录，凭据随重试的写入一次性带给 agent。
+    const authTarget = parseAuthTarget((result as { authTarget?: unknown }).authTarget);
+    throw authTarget ? { ...failure, authTarget } : failure;
   }
   session.pending = { operationId: result.operationId, op: result.op ?? op };
   noteRemoteState();
@@ -1267,28 +1278,37 @@ const apiBase = {
     invoke<RemoteState>("add_remote", { path, name, url, generation, requestId }),
   setRemoteUrl: (path: string, name: string, url: string, generation: number, requestId: number) =>
     invoke<RemoteState>("set_remote_url", { path, name, url, generation, requestId }),
-  fetchRemote: (path: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("fetch_remote", { path, generation, requestId }),
-  pullFastForward: (path: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("pull_fast_forward", { path, generation, requestId }),
-  pushBranch: (path: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("push_branch", { path, generation, requestId }),
+  /*
+   * 同步类命令的 credential：HTTP(S) 认证失败后就地登录的一次性凭据（带 authTarget）。
+   * 只作为这一次 Git 进程的认证头，不进参数、配置或应用数据；没有时不传这个字段。
+   */
+  fetchRemote: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("fetch_remote", withCredential({ path, generation, requestId }, credential)),
+  pullFastForward: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("pull_fast_forward", withCredential({ path, generation, requestId }, credential)),
+  pushBranch: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("push_branch", withCredential({ path, generation, requestId }, credential)),
   /** 推送当前分支到指定远程的同名分支：不强推，不改上游。 */
-  pushToRemote: (path: string, remote: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("push_to_remote", { path, remote, generation, requestId }),
+  pushToRemote: (path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("push_to_remote", withCredential({ path, remote, generation, requestId }, credential)),
   /** 安全强推预览：只读，列出将被覆盖与将推送的提交，以及确认时使用的期望值。 */
   forcePushPreview: (path: string, generation: number, requestId: number) =>
     invoke<ForcePushPreview>("force_push_preview", { path, generation, requestId }),
   /** 确认后的安全强推：只带 `--force-with-lease=<引用>:<expectedOid>`，远程已变化时由 Git 拒绝覆盖。 */
-  forcePushWithLease: (path: string, expectedOid: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("force_push_with_lease", { path, expectedOid, generation, requestId }),
+  forcePushWithLease: (
+    path: string,
+    expectedOid: string,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ) => invoke<StatusSnapshot>("force_push_with_lease", withCredential({ path, expectedOid, generation, requestId }, credential)),
   /** 只读 `pull.rebase`：分叉拉取时标注与仓库配置一致的方式。 */
   pullConfigHint: (path: string, generation: number, requestId: number) =>
     invoke<PullConfigHint>("pull_config_hint", { path, generation, requestId }),
   /** 停止这个仓库正在进行的远程操作（推送、获取、删除远程分支）。 */
   cancelRemote: (path: string) => invoke<void>("cancel_remote", { path }),
-  publishBranch: (path: string, remote: string, generation: number, requestId: number) =>
-    invoke<StatusSnapshot>("publish_branch", { path, remote, generation, requestId }),
+  publishBranch: (path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("publish_branch", withCredential({ path, remote, generation, requestId }, credential)),
   associateUpstream: (path: string, remote: string, generation: number, requestId: number) =>
     invoke<StatusSnapshot>("associate_upstream", { path, remote, generation, requestId }),
   /** 把当前分支的上游改成任意远程跟踪分支（可以不同名）。只改配置，不推送。 */
@@ -1519,8 +1539,8 @@ const apiBase = {
     invoke<BranchState>("push_local_branch", { path, name, generation, requestId }),
   branchState: (path: string, generation: number, requestId: number) =>
     invoke<BranchState>("branch_state", { path, generation, requestId }),
-  fetchBranches: (path: string, generation: number, requestId: number) =>
-    invoke<BranchState>("fetch_branches", { path, generation, requestId }),
+  fetchBranches: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<BranchState>("fetch_branches", withCredential({ path, generation, requestId }, credential)),
   createBranch: (path: string, name: string, generation: number, requestId: number) =>
     invoke<BranchState>("create_branch", { path, name, generation, requestId }),
   /** 从指定起点（分支名或提交标识）创建分支，checkout 为 true 时创建后立即切换。 */
@@ -1580,15 +1600,16 @@ const apiBase = {
     confirm: boolean,
     generation: number,
     requestId: number,
+    credential: HttpCredential | null = null,
   ) =>
-    invoke<BranchState>("delete_remote_branch", {
+    invoke<BranchState>("delete_remote_branch", withCredential({
       path,
       remote,
       name,
       confirm,
       generation,
       requestId,
-    }),
+    }, credential)),
   tagState: (path: string, generation: number, requestId: number) =>
     invoke<TagState>("tag_state", { path, generation, requestId }),
   /** 只读查询远程标签：不校验也不推进 generation，过期响应由调用方丢弃。 */
@@ -3440,24 +3461,24 @@ const remoteOverrides: Record<string, unknown> = {
    * 远端桥接：同步
    * ---------------------------------------------------------------- */
 
-  async fetchRemote(path: string, generation: number, requestId: number): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.fetchRemote(path, generation, requestId);
+  async fetchRemote(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.fetchRemote(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "fetch");
+    const snapshot = await remoteBridgeWrite(session, generation, "fetch", withCredential({}, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
-  async pullFastForward(path: string, generation: number, requestId: number): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.pullFastForward(path, generation, requestId);
+  async pullFastForward(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.pullFastForward(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "pull");
+    const snapshot = await remoteBridgeWrite(session, generation, "pull", withCredential({}, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
-  async pushBranch(path: string, generation: number, requestId: number): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.pushBranch(path, generation, requestId);
+  async pushBranch(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.pushBranch(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "push");
+    const snapshot = await remoteBridgeWrite(session, generation, "push", withCredential({}, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
@@ -3473,10 +3494,11 @@ const remoteOverrides: Record<string, unknown> = {
     expectedOid: string,
     generation: number,
     requestId: number,
+    credential: HttpCredential | null = null,
   ): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.forcePushWithLease(path, expectedOid, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) return apiBase.forcePushWithLease(path, expectedOid, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "forcePushWithLease", { expectedOid });
+    const snapshot = await remoteBridgeWrite(session, generation, "forcePushWithLease", withCredential({ expectedOid }, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
@@ -3503,17 +3525,17 @@ const remoteOverrides: Record<string, unknown> = {
     await remoteBridgeRead(remoteSession(path), "cancelRemote");
   },
 
-  async pushToRemote(path: string, remote: string, generation: number, requestId: number): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.pushToRemote(path, remote, generation, requestId);
+  async pushToRemote(path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.pushToRemote(path, remote, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "pushToRemote", { remote });
+    const snapshot = await remoteBridgeWrite(session, generation, "pushToRemote", withCredential({ remote }, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
-  async publishBranch(path: string, remote: string, generation: number, requestId: number): Promise<StatusSnapshot> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.publishBranch(path, remote, generation, requestId);
+  async publishBranch(path: string, remote: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.publishBranch(path, remote, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "publishBranch", { remote });
+    const snapshot = await remoteBridgeWrite(session, generation, "publishBranch", withCredential({ remote }, credential));
     return remoteStatus(snapshot, session.generation);
   },
 
@@ -3534,10 +3556,10 @@ const remoteOverrides: Record<string, unknown> = {
     return remoteStatus(await remoteBridgeWrite(session, generation, "associateUpstream", { remote }), session.generation);
   },
 
-  async fetchBranches(path: string, generation: number, requestId: number): Promise<BranchState> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.fetchBranches(path, generation, requestId);
+  async fetchBranches(path: string, generation: number, requestId: number, credential: HttpCredential | null = null): Promise<BranchState> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.fetchBranches(path, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "fetchBranches"));
+    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "fetchBranches", withCredential({}, credential)));
   },
 
   async deleteRemoteBranch(
@@ -3547,12 +3569,16 @@ const remoteOverrides: Record<string, unknown> = {
     confirm: boolean,
     generation: number,
     requestId: number,
+    credential: HttpCredential | null = null,
   ): Promise<BranchState> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.deleteRemoteBranch(path, remote, name, confirm, generation, requestId);
+      return apiBase.deleteRemoteBranch(path, remote, name, confirm, generation, requestId, credential);
     }
     const session = remoteBridgeSession(path, generation);
-    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "deleteRemoteBranch", { remote, name, confirm }));
+    return remoteBranchStateOf(
+      session,
+      await remoteBridgeWrite(session, generation, "deleteRemoteBranch", withCredential({ remote, name, confirm }, credential)),
+    );
   },
 
   /* ---------------------------------------------------------------- *

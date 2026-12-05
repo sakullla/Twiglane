@@ -16,7 +16,7 @@
   import { bucketBranches, filterBranches, groupIsOpen, isDefaultBranch, mainBranchNames, trackNameFor } from "../branches";
   import { recordRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
-  import type { BranchRecord, BranchState, CompareRef, OpenedRepository, RecentRepo, RepoHead, StatusSnapshot } from "../types";
+  import type { AppFailure, BranchRecord, BranchState, CompareRef, HttpCredential, OpenedRepository, RecentRepo, RepoHead, StatusSnapshot } from "../types";
   import ConfirmDialog, { type ConfirmNote, type ConfirmTarget } from "./ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest, isContextKey, pointFor } from "./ContextMenu.svelte";
   import BranchPicker from "./BranchPicker.svelte";
@@ -78,6 +78,15 @@
       scrollTop: number;
     } | null;
     nextId: () => number;
+    /**
+     * 删除远程分支遇到 HTTP(S) 认证失败：外壳弹出就地登录，带凭据重试同一次删除。
+     * 返回 false 表示没有接手，按普通失败说明。
+     */
+    onAuthRequired?: (
+      failure: AppFailure,
+      action: string,
+      retry: (credential: HttpCredential) => Promise<AppFailure | null>,
+    ) => boolean;
   }
 
   let {
@@ -107,6 +116,7 @@
     returnFocus = null,
     initialView = null,
     nextId,
+    onAuthRequired,
   }: Props = $props();
 
   let branches = $state<BranchRecord[]>([]);
@@ -1165,6 +1175,40 @@
     });
   }
 
+  /** 删除远程分支；认证失败且外壳接手登录时，说明会在登录后重试，原失败不再当成终点。 */
+  async function deleteRemoteOrLogin(path: string, remote: string, name: string, generation: number): Promise<BranchState> {
+    try {
+      return await api.deleteRemoteBranch(path, remote, name, true, generation, nextId());
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (
+        failure.code === "auth" && failure.authTarget
+        && onAuthRequired?.(failure, "删除远程分支", (credential) => retryRemoteDelete(path, remote, name, credential))
+      ) {
+        throw { ...failure, message: `删除远程分支 ${remote}/${name} 需要登录远程，登录后会重试。` };
+      }
+      throw error;
+    }
+  }
+
+  /** 登录窗提交后的重试：再次被拒绝时把失败交回登录窗；成功或其他失败在这里照常说明。 */
+  async function retryRemoteDelete(path: string, remote: string, name: string, credential: HttpCredential): Promise<AppFailure | null> {
+    if (opened.summary.path !== path) return null;
+    try {
+      const state = await api.deleteRemoteBranch(path, remote, name, true, opened.generation, nextId(), credential);
+      if (opened.summary.path !== path) return null;
+      errorText = null;
+      applyBranches(state);
+      onNotice(`已删除远程分支 ${remote}/${name}`);
+      return null;
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code === "auth") return failure;
+      onFailure(failure);
+      return null;
+    }
+  }
+
   async function confirmRemoval() {
     const currentRepo = opened;
     const target = confirmDelete;
@@ -1176,7 +1220,7 @@
     abortingRemoval = false;
     const result = await write(async () => {
       if (target.kind === "remote") {
-        return api.deleteRemoteBranch(currentRepo.summary.path, target.remote, target.name, true, currentRepo.generation, nextId());
+        return deleteRemoteOrLogin(currentRepo.summary.path, target.remote, target.name, currentRepo.generation);
       }
       const local = await deleteLocalBranch(currentRepo, target.name, target.force);
       if (!twin) return local;

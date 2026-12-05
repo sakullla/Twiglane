@@ -1000,12 +1000,20 @@ export interface CloneResult {
   credentialNote?: string | null;
 }
 
-/** HTTP(S) 克隆用的一次性凭据；不进入应用数据。 */
+/** HTTP(S) 认证失败的目标：只有协议与主机（含端口），不含路径、用户名或凭据。 */
+export interface AuthTarget {
+  scheme: "http" | "https";
+  host: string;
+}
+
+/** HTTP(S) 克隆与同步用的一次性凭据；只作为这一次 Git 进程的认证头，不进入应用数据。 */
 export interface HttpCredential {
   username: string;
   password: string;
-  /** 克隆成功后交给系统凭据助手保存。 */
+  /** 成功后交给系统凭据助手保存（没有配置凭据助手时不保存）。 */
   remember: boolean;
+  /** 同步操作的认证目标（来自上一次失败的 authTarget）；克隆用克隆地址本身，不需要它。 */
+  target?: AuthTarget;
 }
 
 export interface CommitPushReport {
@@ -1025,6 +1033,8 @@ export interface AppFailure {
   code: string;
   message: string;
   generation?: number;
+  /** HTTP(S) 认证失败时可就地登录的协议与主机；SSH 等其他失败没有。 */
+  authTarget?: AuthTarget;
 }
 
 export type DiffSide = "staged" | "unstaged";

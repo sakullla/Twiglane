@@ -282,6 +282,7 @@ pub(crate) async fn create_repository_in(
         None,
         false,
         directory,
+        Vec::new(),
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -1000,10 +1001,12 @@ pub(crate) async fn run_git(
     args: Vec<std::ffi::OsString>,
     generation: Option<u64>,
 ) -> Result<ScheduledOutput, AppError> {
-    run_git_job(backend, repo_key, kind, request_id, program, args, generation, false, None).await
+    run_git_job(backend, repo_key, kind, request_id, program, args, generation, false, None, Vec::new()).await
 }
 
 /// 访问远程的命令：用户可以通过 cancel_remote 中途取消。
+/// `env` 只给这一个 Git 进程（例如一次性的认证头），不进参数，也不写入配置。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_remote_git(
     backend: &Backend,
     repo_key: &str,
@@ -1012,8 +1015,9 @@ pub(crate) async fn run_remote_git(
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
     generation: Option<u64>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<ScheduledOutput, AppError> {
-    run_git_job(backend, repo_key, kind, request_id, program, args, generation, true, None).await
+    run_git_job(backend, repo_key, kind, request_id, program, args, generation, true, None, env).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1027,6 +1031,7 @@ async fn run_git_job(
     generation: Option<u64>,
     remote: bool,
     directory: Option<Arc<PinnedDirectory>>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<ScheduledOutput, AppError> {
     let mut attempt = 0_u64;
     let mut current = generation.unwrap_or_else(|| backend.scheduler.current_generation(repo_key));
@@ -1041,7 +1046,7 @@ async fn run_git_job(
             stdin: None,
             truncate_stdout: false,
             output_limit: None,
-            env: Vec::new(),
+            env: env.clone(),
         };
         let result = if remote {
             backend.scheduler.execute_remote(job).await

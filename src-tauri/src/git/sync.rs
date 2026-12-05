@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::error::{AppError, SyncEffect};
-use crate::git::advice::{classify_problem, problem_error, remote_timeout};
+use crate::git::advice::{classify_problem, problem_error, remote_timeout, GitProblem};
 use crate::git::changes::commit_index;
 use crate::git::command::{
     branch_list_command, check_branch_command, credential_approve_command, credential_helper_command, merged_branches_command, clone_command, create_branch_at_command,
@@ -25,7 +25,7 @@ use crate::git::command::{
     set_upstream_to_command, status_command, switch_command, switch_track_as_command,
     switch_track_command,
 };
-use crate::git::credential::{approve_input, auth_env, HttpCredential};
+use crate::git::credential::{approve_input, auth_env, auth_target_in, sync_auth_env, HttpCredential};
 use crate::git::gate::action_key;
 use crate::git::ops::{
     canonical_existing, ensure_directory, git_failure, open_repository, repo_key, require_git,
@@ -448,14 +448,19 @@ pub async fn fetch_remote(
     path: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
-    let generation = fetch_refs(backend, &root, generation, request_id).await?;
-    settle_read!(backend, &root, generation, |current| snapshot_at(
-        backend, &root, current, internal_request_id()
-    ).await).map_err(sync_readback)
+    let result = async {
+        let generation = fetch_refs(backend, &root, generation, request_id, auth).await?;
+        settle_read!(backend, &root, generation, |current| snapshot_at(
+            backend, &root, current, internal_request_id()
+        ).await).map_err(sync_readback)
+    }.await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 pub async fn fetch_branches(
@@ -463,13 +468,18 @@ pub async fn fetch_branches(
     path: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<BranchState, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let _guard = backend.actions.enter(action_key("sync", &repo_key(&root)))?;
-    let generation = fetch_refs(backend, &root, generation, request_id).await?;
-    settle_read!(backend, &root, generation, |current| {
-        load_branch_state(backend, &root, current, internal_request_id()).await
-    }).map_err(sync_readback)
+    let result = async {
+        let generation = fetch_refs(backend, &root, generation, request_id, auth).await?;
+        settle_read!(backend, &root, generation, |current| {
+            load_branch_state(backend, &root, current, internal_request_id()).await
+        }).map_err(sync_readback)
+    }.await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 async fn fetch_refs(
@@ -477,6 +487,7 @@ async fn fetch_refs(
     root: &Path,
     generation: u64,
     request_id: u64,
+    auth: Vec<(OsString, OsString)>,
 ) -> Result<u64, AppError> {
     let git = require_git(backend).await?;
     let (program, args) = remote_names_command(&git.path, root);
@@ -492,13 +503,14 @@ async fn fetch_refs(
         ));
     }
     let (program, args) = fetch_command(&git.path, root);
-    let scheduled = remote_write_repo(
+    let scheduled = remote_write_repo_env(
         backend,
         root,
         remotes.generation,
         internal_request_id(),
         program,
         args,
+        auth,
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -517,10 +529,26 @@ pub async fn pull_fast_forward(
     path: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
+    let result = pull_fast_forward_at(backend, &root, &key, generation, request_id, auth).await;
+    settle_credential(backend, &root, credential, result).await
+}
+
+async fn pull_fast_forward_at(
+    backend: &Backend,
+    root: &Path,
+    key: &str,
+    generation: u64,
+    request_id: u64,
+    auth: Vec<(OsString, OsString)>,
+) -> Result<StatusSnapshot, AppError> {
+    let root = root.to_path_buf();
+    let key = key.to_string();
     let git = require_git(backend).await?;
     let before = snapshot_at(backend, &root, generation, request_id).await?;
     if before.branch.detached || before.branch.name.is_none() {
@@ -535,13 +563,14 @@ pub async fn pull_fast_forward(
     }
     let initial_fetch = fetch_evidence(backend, &root, &git.path, before.generation).await;
     let (program, args) = pull_ff_command(&git.path, &root);
-    let scheduled = remote_write_repo(
+    let scheduled = remote_write_repo_env(
         backend,
         &root,
         before.generation,
         internal_request_id(),
         program,
         args,
+        auth,
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -654,11 +683,14 @@ pub async fn push_branch(
     path: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
-    push_with_upstream(backend, &root, generation, request_id).await
+    let result = push_with_upstream(backend, &root, generation, request_id, auth).await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 pub async fn publish_branch(
@@ -667,11 +699,14 @@ pub async fn publish_branch(
     remote: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
-    publish_to(backend, &root, remote, generation, request_id).await
+    let result = publish_to(backend, &root, remote, generation, request_id, auth).await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 pub async fn associate_upstream(
@@ -1372,6 +1407,7 @@ pub async fn delete_branch(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_remote_branch(
     backend: &Backend,
     path: &str,
@@ -1380,6 +1416,7 @@ pub async fn delete_remote_branch(
     confirm: bool,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<BranchState, AppError> {
     if !confirm {
         return Err(AppError::new(
@@ -1387,6 +1424,7 @@ pub async fn delete_remote_branch(
             "删除远程分支会从远程移除它。尚未确认，未执行。",
         ));
     }
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let _guard = backend
         .actions
@@ -1395,18 +1433,22 @@ pub async fn delete_remote_branch(
     validate_branch_input(name)?;
     let git = require_git(backend).await?;
     let (program, args) = delete_remote_branch_command(&git.path, &root, remote, name);
-    let scheduled = remote_write_repo(backend, &root, generation, request_id, program, args).await?;
-    if scheduled.output.exit_code != 0 {
-        return Err(finish_push(
-            "delete_failed",
-            &scheduled,
-            "没有删除远程分支。",
-        ));
-    }
-    // push 按远程的 fetch refspec 同步本地跟踪引用。
-    settle_read!(backend, &root, scheduled.generation, |current| {
-        load_branch_state(backend, &root, current, internal_request_id()).await
-    }).map_err(sync_readback)
+    let result = async {
+        let scheduled =
+            remote_write_repo_env(backend, &root, generation, request_id, program, args, auth).await?;
+        if scheduled.output.exit_code != 0 {
+            return Err(finish_push(
+                "delete_failed",
+                &scheduled,
+                "没有删除远程分支。",
+            ));
+        }
+        // push 按远程的 fetch refspec 同步本地跟踪引用。
+        settle_read!(backend, &root, scheduled.generation, |current| {
+            load_branch_state(backend, &root, current, internal_request_id()).await
+        }).map_err(sync_readback)
+    }.await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 async fn push_after_commit(
@@ -1416,9 +1458,9 @@ async fn push_after_commit(
 ) -> Result<StatusSnapshot, AppError> {
     let before = snapshot_at(backend, root, generation, internal_request_id()).await?;
     if before.branch.upstream.is_some() {
-        return push_with_upstream(backend, root, before.generation, internal_request_id()).await;
+        return push_with_upstream(backend, root, before.generation, internal_request_id(), Vec::new()).await;
     }
-    publish_to(backend, root, "", before.generation, internal_request_id()).await
+    publish_to(backend, root, "", before.generation, internal_request_id(), Vec::new()).await
 }
 
 async fn push_with_upstream(
@@ -1426,13 +1468,14 @@ async fn push_with_upstream(
     root: &Path,
     generation: u64,
     request_id: u64,
+    auth: Vec<(OsString, OsString)>,
 ) -> Result<StatusSnapshot, AppError> {
     let before = snapshot_at(backend, root, generation, request_id).await?;
     if before.branch.detached || before.branch.name.is_none() {
         return Err(detached_error());
     }
     let Some(upstream) = before.branch.upstream.clone() else {
-        return publish_to(backend, root, "", before.generation, internal_request_id()).await;
+        return publish_to(backend, root, "", before.generation, internal_request_id(), auth).await;
     };
     let git = require_git(backend).await?;
     let branch = before.branch.name.clone().unwrap_or_default();
@@ -1441,13 +1484,14 @@ async fn push_with_upstream(
     } else {
         push_to_upstream_command(&git.path, root)
     };
-    let scheduled = remote_write_repo(
+    let scheduled = remote_write_repo_env(
         backend,
         root,
         before.generation,
         internal_request_id(),
         program,
         args,
+        auth,
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -1473,6 +1517,7 @@ async fn publish_to(
     remote: &str,
     generation: u64,
     request_id: u64,
+    auth: Vec<(OsString, OsString)>,
 ) -> Result<StatusSnapshot, AppError> {
     let git = require_git(backend).await?;
     let before = snapshot_at(backend, root, generation, request_id).await?;
@@ -1487,13 +1532,14 @@ async fn publish_to(
     };
     let remote = resolve_remote(backend, root, &git.path, remote, before.generation).await?;
     let (program, args) = publish_command(&git.path, root, &remote, &branch);
-    let scheduled = remote_write_repo(
+    let scheduled = remote_write_repo_env(
         backend,
         root,
         before.generation,
         internal_request_id(),
         program,
         args,
+        auth,
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -2131,6 +2177,19 @@ async fn remote_write_repo(
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
 ) -> Result<ScheduledOutput, AppError> {
+    remote_write_repo_env(backend, root, generation, request_id, program, args, Vec::new()).await
+}
+
+/// 带一次性环境变量（认证头）的远程写入。环境变量只给这一个 Git 进程。
+async fn remote_write_repo_env(
+    backend: &Backend,
+    root: &Path,
+    generation: u64,
+    request_id: u64,
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<ScheduledOutput, AppError> {
     match run_remote_git(
         backend,
         &repo_key(root),
@@ -2139,6 +2198,7 @@ async fn remote_write_repo(
         program,
         args,
         Some(generation),
+        env,
     )
     .await
     {
@@ -2170,10 +2230,27 @@ pub async fn push_to_remote(
     remote: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
+    let result = push_to_remote_at(backend, &root, &key, remote, generation, request_id, auth).await;
+    settle_credential(backend, &root, credential, result).await
+}
+
+async fn push_to_remote_at(
+    backend: &Backend,
+    root: &Path,
+    key: &str,
+    remote: &str,
+    generation: u64,
+    request_id: u64,
+    auth: Vec<(OsString, OsString)>,
+) -> Result<StatusSnapshot, AppError> {
+    let root = root.to_path_buf();
+    let key = key.to_string();
     let git = require_git(backend).await?;
     let before = snapshot_at(backend, &root, generation, request_id).await?;
     if before.branch.unborn {
@@ -2189,13 +2266,14 @@ pub async fn push_to_remote(
     let remote = resolve_remote(backend, &root, &git.path, remote, before.generation).await?;
     let (program, args) = push_to_remote_command(&git.path, &root, &remote, &branch);
     reject_force(&args)?;
-    let scheduled = remote_write_repo(
+    let scheduled = remote_write_repo_env(
         backend,
         &root,
         before.generation,
         internal_request_id(),
         program,
         args,
+        auth,
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -2385,10 +2463,27 @@ pub async fn force_push_with_lease(
     expected_oid: &str,
     generation: u64,
     request_id: u64,
+    credential: Option<&HttpCredential>,
 ) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
+    let result = force_push_at(backend, &root, &key, expected_oid, generation, request_id, auth).await;
+    settle_credential(backend, &root, credential, result).await
+}
+
+async fn force_push_at(
+    backend: &Backend,
+    root: &Path,
+    key: &str,
+    expected_oid: &str,
+    generation: u64,
+    request_id: u64,
+    auth: Vec<(OsString, OsString)>,
+) -> Result<StatusSnapshot, AppError> {
+    let root = root.to_path_buf();
+    let key = key.to_string();
     let Some(expected_oid) = full_oid(expected_oid).filter(|oid| oid == expected_oid) else {
         return Err(AppError::new("force_invalid", "强制推送的期望提交无效，没有推送。"));
     };
@@ -2412,7 +2507,8 @@ pub async fn force_push_with_lease(
         &git.path, &root, &plan.remote, &plan.remote_ref, &plan.expected_oid, &plan.head_oid,
     );
     require_lease_only(&args, &plan.remote_ref, &plan.expected_oid)?;
-    let scheduled = remote_write_repo(backend, &root, plan.generation, internal_request_id(), program, args).await?;
+    let scheduled =
+        remote_write_repo_env(backend, &root, plan.generation, internal_request_id(), program, args, auth).await?;
     if scheduled.output.exit_code != 0 {
         let text = output_text(&scheduled.output);
         let error = finish_push("push_failed", &scheduled, "没有强制推送，远程保持原样。");
@@ -2744,7 +2840,13 @@ fn repo_root(path: &str) -> Result<PathBuf, AppError> {
 fn finish_remote(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppError {
     let text = output_text(&scheduled.output);
     let error = if let Some(problem) = classify_problem(&text) {
-        problem_error(problem, &text)
+        let error = problem_error(problem, &text);
+        if problem == GitProblem::Auth {
+            // 只有 HTTP(S) 地址有可登录的目标；SSH 的 publickey 失败不带目标，界面也不弹登录。
+            error.with_auth_target(auth_target_in(&text))
+        } else {
+            error
+        }
     } else {
         git_failure(code, &scheduled.output, fallback)
     };
@@ -2775,6 +2877,42 @@ fn finish_push(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppEr
         finish_remote(code, scheduled, "推送回执不完整。").after_unconfirmed_write()
     } else {
         finish_remote(code, scheduled, fallback)
+    }
+}
+
+/// 带凭据的同步操作收尾：服务器不接受这组凭据时说清楚，并保留认证目标供再次登录；
+/// 成功且用户选择「记住」时交给系统凭据助手保存（没有配置凭据助手时不保存）。
+async fn settle_credential<T>(
+    backend: &Backend,
+    root: &Path,
+    credential: Option<&HttpCredential>,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    let Some(credential) = credential else {
+        return result;
+    };
+    match result {
+        Ok(value) => {
+            if let (true, Some(target)) = (credential.remember, credential.target.as_ref()) {
+                if let Ok(git) = require_git(backend).await {
+                    let _ = remember_credential(backend, &git.path, root, &target.origin_url(), credential, None).await;
+                }
+            }
+            Ok(value)
+        }
+        Err(error) if matches!(error.code.as_str(), "auth" | "permission") => {
+            let target = error.auth_target.as_deref().cloned().or_else(|| credential.target.clone());
+            let mut rejected = AppError::new(
+                "auth",
+                "服务器没有接受这组用户名和密码（或访问令牌）。请核对后重试；启用了双重验证的平台需要使用访问令牌代替密码。",
+            )
+            .with_auth_target(target);
+            rejected.generation = error.generation;
+            rejected.write_unconfirmed = error.write_unconfirmed;
+            rejected.sync_effect = error.sync_effect;
+            Err(rejected)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3224,6 +3362,7 @@ mod tests {
     use std::process::Command;
 
     use crate::git::changes::stage_files;
+    use crate::git::credential::AuthTarget;
     use crate::git::ops::{add_repository, refresh_status};
 
     fn git(dir: &Path, args: &[&str]) {
@@ -3322,7 +3461,7 @@ mod tests {
 
         let (port, server) = capture_http_once();
         let url = format!("http://127.0.0.1:{port}/group/app.git");
-        let credential = HttpCredential { username: "alice".into(), password: "s3cret-token".into(), remember: true };
+        let credential = HttpCredential { username: "alice".into(), password: "s3cret-token".into(), remember: true, target: None };
         let rejected = clone_repository(&backend, &url, &repo_key(&parent), "with-auth", Some(&credential), 2)
             .await
             .unwrap_err();
@@ -3339,6 +3478,246 @@ mod tests {
         // SSH / 本机地址不接受用户名密码，直接拒绝，不启动克隆。
         let local = fixture.repo("local");
         let refused = clone_repository(&backend, &repo_key(&local), &repo_key(&parent), "x", Some(&credential), 3)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "credential_scheme");
+    }
+
+    /// 本机最小 Git HTTP 服务：先核对 Basic 认证（不对就回 401），再交给 `git http-backend`。
+    /// 记下每个请求带来的 Authorization 头（没有时记空串）。
+    fn serve_git_http(
+        project_root: PathBuf,
+        username: &str,
+        password: &str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use base64::Engine;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+        );
+        let log = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let root = project_root.clone();
+                let expected = expected.clone();
+                let log = std::sync::Arc::clone(&log);
+                std::thread::spawn(move || {
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 8192];
+                    let head_end = loop {
+                        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request_line = lines.next().unwrap_or("").split(' ');
+                    let method = request_line.next().unwrap_or("").to_string();
+                    let target = request_line.next().unwrap_or("").to_string();
+                    let headers: Vec<(String, String)> = lines
+                        .filter_map(|line| line.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                        .collect();
+                    let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+                    let mut body = raw[head_end..].to_vec();
+                    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+                        let mut decoded = Vec::new();
+                        loop {
+                            while !body.windows(2).any(|w| w == b"\r\n") {
+                                let read = stream.read(&mut buffer).unwrap_or(0);
+                                if read == 0 { break; }
+                                body.extend_from_slice(&buffer[..read]);
+                            }
+                            let line_end = body.windows(2).position(|w| w == b"\r\n").unwrap();
+                            let size = usize::from_str_radix(
+                                String::from_utf8_lossy(&body[..line_end]).split(';').next().unwrap().trim(),
+                                16,
+                            )
+                            .unwrap();
+                            while body.len() < line_end + 2 + size + 2 {
+                                let read = stream.read(&mut buffer).unwrap_or(0);
+                                if read == 0 { break; }
+                                body.extend_from_slice(&buffer[..read]);
+                            }
+                            decoded.extend_from_slice(&body[line_end + 2..line_end + 2 + size]);
+                            body.drain(..line_end + 2 + size + 2);
+                            if size == 0 { break; }
+                        }
+                        body = decoded;
+                    } else {
+                        let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        while body.len() < length {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => body.extend_from_slice(&buffer[..read]),
+                            }
+                        }
+                    }
+                    let authorization = header("authorization").unwrap_or_default();
+                    log.lock().unwrap().push(authorization.clone());
+                    if authorization != expected {
+                        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    let mut command = Command::new(crate::test_support::system_git());
+                    command
+                        .arg("http-backend")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                        .env("GIT_PROJECT_ROOT", &root)
+                        .env("GIT_HTTP_EXPORT_ALL", "1")
+                        .env("REMOTE_USER", "tester")
+                        .env("REMOTE_ADDR", "127.0.0.1")
+                        .env("REQUEST_METHOD", &method)
+                        .env("PATH_INFO", path)
+                        .env("QUERY_STRING", query)
+                        .env("CONTENT_LENGTH", body.len().to_string())
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null());
+                    for (name, env) in [
+                        ("content-type", "CONTENT_TYPE"),
+                        ("content-encoding", "HTTP_CONTENT_ENCODING"),
+                        ("git-protocol", "GIT_PROTOCOL"),
+                    ] {
+                        if let Some(value) = header(name) {
+                            command.env(env, value);
+                        }
+                    }
+                    let mut child = command.spawn().unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    let writer = std::thread::spawn(move || {
+                        let _ = stdin.write_all(&body);
+                    });
+                    let output = child.wait_with_output().unwrap();
+                    writer.join().unwrap();
+                    let out = output.stdout;
+                    let (split, skip) = match out.windows(4).position(|w| w == b"\r\n\r\n") {
+                        Some(at) => (at, 4),
+                        None => (out.windows(2).position(|w| w == b"\n\n").unwrap_or(out.len()), 2),
+                    };
+                    let cgi_head = String::from_utf8_lossy(&out[..split]).into_owned();
+                    let content = &out[(split + skip).min(out.len())..];
+                    let mut status = "200 OK".to_string();
+                    let mut response = Vec::new();
+                    let mut extra = String::new();
+                    for line in cgi_head.lines() {
+                        let Some((key, value)) = line.split_once(':') else { continue };
+                        if key.trim().eq_ignore_ascii_case("status") {
+                            status = value.trim().to_string();
+                        } else {
+                            extra.push_str(&format!("{}: {}\r\n", key.trim(), value.trim()));
+                        }
+                    }
+                    response.extend_from_slice(
+                        format!(
+                            "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            content.len()
+                        )
+                        .as_bytes(),
+                    );
+                    response.extend_from_slice(content);
+                    let _ = stream.write_all(&response);
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn sync_over_http_asks_for_login_and_retries_with_one_shot_credential() {
+        use base64::Engine;
+        let fixture = crate::test_support::git_fixture("sync-http-auth");
+        let trace = fixture.path().join("trace.log");
+        let backend = fixture
+            .backend_with_extra_env(vec![("GIT_TRACE".into(), trace.as_os_str().to_os_string())]);
+        let (origin, work) = seed_bare(&fixture);
+        git(&origin, &["config", "http.receivepack", "true"]);
+        let (port, seen) = serve_git_http(fixture.path().to_path_buf(), "alice", "s3cret-token");
+        let url = format!("http://127.0.0.1:{port}/origin.git");
+        git(&work, &["remote", "set-url", "origin", &url]);
+        fs::write(work.join("file.txt"), "base\nlocal\n").unwrap();
+        git(&work, &["commit", "-am", "local"]);
+        let head = git_text(&work, &["rev-parse", "HEAD"]);
+        let remote_main = || git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]);
+        let before = remote_main();
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let target = Some(AuthTarget { scheme: "http".into(), host: format!("127.0.0.1:{port}") });
+
+        // 没有凭据：认证失败并带上可登录的目标，远程没有变化。
+        let plain = push_branch(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap_err();
+        assert_eq!(plain.code, "auth", "{}", plain.message);
+        assert_eq!(plain.auth_target.as_deref(), target.as_ref());
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json["authTarget"]["host"], format!("127.0.0.1:{port}"));
+        assert_eq!(remote_main(), before);
+        assert!(seen.lock().unwrap().iter().all(String::is_empty), "没有凭据时不发认证头");
+
+        // 错误凭据：说清楚是这组凭据不被接受，保留目标，远程仍没有变化。
+        let wrong = HttpCredential {
+            username: "alice".into(),
+            password: "wrong-password".into(),
+            remember: false,
+            target: target.clone(),
+        };
+        let generation = backend.scheduler.current_generation(&opened.summary.path);
+        let rejected = push_branch(&backend, &opened.summary.path, generation, 3, Some(&wrong)).await.unwrap_err();
+        assert_eq!(rejected.code, "auth");
+        assert!(rejected.message.contains("用户名和密码"), "{}", rejected.message);
+        assert!(!rejected.message.contains("wrong-password"));
+        assert_eq!(rejected.auth_target.as_deref(), target.as_ref());
+        assert_eq!(remote_main(), before);
+
+        // 正确凭据：同一操作重试成功；获取同样可以带凭据。
+        let right = HttpCredential {
+            username: "alice".into(),
+            password: "s3cret-token".into(),
+            remember: false,
+            target: target.clone(),
+        };
+        let generation = backend.scheduler.current_generation(&opened.summary.path);
+        let pushed = push_branch(&backend, &opened.summary.path, generation, 4, Some(&right)).await.unwrap();
+        assert_eq!(remote_main(), head);
+        assert_eq!(pushed.branch.ahead, Some(0));
+        let fetch_plain = fetch_remote(&backend, &opened.summary.path, pushed.generation, 5, None).await.unwrap_err();
+        assert_eq!(fetch_plain.code, "auth");
+        assert_eq!(fetch_plain.auth_target.as_deref(), target.as_ref());
+        let generation = backend.scheduler.current_generation(&opened.summary.path);
+        fetch_remote(&backend, &opened.summary.path, generation, 6, Some(&right)).await.unwrap();
+
+        // 认证头只经环境变量交给 Git：服务器收到了，但进程参数、仓库配置与应用数据里都没有。
+        let token = base64::engine::general_purpose::STANDARD.encode("alice:s3cret-token");
+        assert!(seen.lock().unwrap().iter().any(|header| header == &format!("Basic {token}")));
+        let traced = fs::read_to_string(&trace).unwrap();
+        assert!(traced.contains("push"), "trace 记录了进程参数");
+        for secret in ["s3cret-token", "wrong-password", token.as_str()] {
+            assert!(!traced.contains(secret), "进程参数不含凭据");
+            let config = fs::read_to_string(work.join(".git").join("config")).unwrap();
+            assert!(!config.contains(secret), ".git/config 不含凭据");
+            let state = fs::read_to_string(fixture.path().join("state.json")).unwrap_or_default();
+            assert!(!state.contains(secret), "应用数据不含凭据");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_credential_without_target_is_refused_before_running_git() {
+        let fixture = crate::test_support::git_fixture("sync-auth-target");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let credential = HttpCredential { username: "a".into(), password: "b".into(), remember: false, target: None };
+        let refused = push_branch(&backend, &opened.summary.path, opened.generation, 2, Some(&credential))
             .await
             .unwrap_err();
         assert_eq!(refused.code, "credential_scheme");
@@ -3530,7 +3909,7 @@ mod tests {
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
         let before = fs::read(work.join("file.txt")).unwrap();
         let head = git_text(&work, &["rev-parse", "HEAD"]);
-        let fetched = fetch_remote(&backend, &opened.summary.path, opened.generation, 2)
+        let fetched = fetch_remote(&backend, &opened.summary.path, opened.generation, 2, None)
             .await
             .unwrap();
         assert_eq!(fs::read(work.join("file.txt")).unwrap(), before);
@@ -3539,7 +3918,7 @@ mod tests {
         assert!(fetched.branch.live_remote_checked);
         assert!(!fetched.branch.remote_check_stale);
         assert!(fetched.branch.remote_checked_at_ms.is_some());
-        let pulled = pull_fast_forward(&backend, &opened.summary.path, fetched.generation, 3)
+        let pulled = pull_fast_forward(&backend, &opened.summary.path, fetched.generation, 3, None)
             .await
             .unwrap();
         assert_eq!(
@@ -3587,7 +3966,7 @@ mod tests {
             fixture.path(),
             &["--git-dir", "origin.git", "rev-parse", "main"],
         );
-        let pulled = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2)
+        let pulled = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2, None)
             .await
             .unwrap_err();
         assert_eq!(pulled.code, "diverged");
@@ -3601,6 +3980,7 @@ mod tests {
             &opened.summary.path,
             pulled.generation.unwrap(),
             3,
+            None,
         )
         .await
         .unwrap_err();
@@ -3622,6 +4002,7 @@ mod tests {
             &opened.summary.path,
             pushed.generation.unwrap(),
             4,
+            None,
         )
         .await
         .unwrap_err();
@@ -3640,7 +4021,7 @@ mod tests {
         git(&repo, &["checkout", "--detach"]);
         let opened = add_repository(&backend, &repo_key(&repo), 1).await.unwrap();
         let head = git_text(&repo, &["rev-parse", "HEAD"]);
-        let pulled = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2)
+        let pulled = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2, None)
             .await
             .unwrap_err();
         assert_eq!(pulled.code, "detached");
@@ -3681,6 +4062,7 @@ mod tests {
             "origin",
             added.generation,
             3,
+            None,
         )
         .await
         .unwrap();
@@ -3752,7 +4134,7 @@ mod tests {
             fixture.path(),
             &["--git-dir", "origin.git", "rev-parse", "main"],
         );
-        let again = push_branch(&backend, &opened.summary.path, failed.generation, 8)
+        let again = push_branch(&backend, &opened.summary.path, failed.generation, 8, None)
             .await
             .unwrap_err();
         assert_eq!(again.code, "push_rejected");
@@ -3965,6 +4347,7 @@ mod tests {
             false,
             opened.generation,
             2,
+            None,
         )
         .await
         .unwrap_err();
@@ -3978,6 +4361,7 @@ mod tests {
             true,
             opened.generation,
             3,
+            None,
         )
         .await
         .unwrap();
@@ -3997,6 +4381,7 @@ mod tests {
             true,
             removed.generation,
             4,
+            None,
         )
         .await
         .unwrap();
@@ -4015,7 +4400,7 @@ mod tests {
         git(&origin, &["branch", "new-topic", "main"]);
         git(&work, &["update-ref", "refs/remotes/origin/old-topic", "HEAD"]);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let state = fetch_branches(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        let state = fetch_branches(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap();
         assert!(state.branches.iter().any(|b| b.remote && b.name == "origin/new-topic"));
         assert!(!state.branches.iter().any(|b| b.remote && b.name == "origin/old-topic"));
         assert_eq!(state.snapshot.generation, state.generation);
@@ -4036,12 +4421,12 @@ mod tests {
         git(&work, &["commit", "-am", "next"]);
         let head = git_text(&work, &["rev-parse", "HEAD"]);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let missing = push_to_remote(&backend, &opened.summary.path, "nowhere", opened.generation, 2)
+        let missing = push_to_remote(&backend, &opened.summary.path, "nowhere", opened.generation, 2, None)
             .await
             .unwrap_err();
         assert_eq!(missing.code, "remote_missing");
         let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let pushed = push_to_remote(&backend, &opened.summary.path, "mirror", generation, 3)
+        let pushed = push_to_remote(&backend, &opened.summary.path, "mirror", generation, 3, None)
             .await
             .unwrap();
         assert_eq!(
@@ -4057,7 +4442,7 @@ mod tests {
         // 没有进行中的远程操作时取消不报错，也不影响随后的推送。
         cancel_remote(&backend, &opened.summary.path).unwrap();
         let generation = backend.scheduler.current_generation(&repo_key(&work));
-        push_branch(&backend, &opened.summary.path, generation, 4).await.unwrap();
+        push_branch(&backend, &opened.summary.path, generation, 4, None).await.unwrap();
         assert_eq!(
             git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]).trim(),
             head.trim()
@@ -4301,7 +4686,7 @@ mod tests {
         assert_ne!(local_oid, remote_oid);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
         assert!(opened.snapshot.branch.upstream.is_none());
-        let published = publish_branch(&backend, &opened.summary.path, "", opened.generation, 2)
+        let published = publish_branch(&backend, &opened.summary.path, "", opened.generation, 2, None)
             .await
             .unwrap_err();
         assert_eq!(published.code, "push_rejected");
@@ -4322,6 +4707,7 @@ mod tests {
             &opened.summary.path,
             published.generation.expect("publish generation"),
             3,
+            None,
         )
         .await
         .unwrap_err();
@@ -4334,6 +4720,7 @@ mod tests {
             &opened.summary.path,
             pulled.generation.expect("pull generation"),
             4,
+            None,
         )
         .await
         .unwrap_err();
@@ -4368,7 +4755,7 @@ mod tests {
             ),
             remote_oid
         );
-        let forwarded = pull_fast_forward(&backend, &opened.summary.path, associated.generation, 6)
+        let forwarded = pull_fast_forward(&backend, &opened.summary.path, associated.generation, 6, None)
             .await
             .unwrap();
         assert_eq!(fs::read(work.join("file.txt")).unwrap(), b"base\nremote\n");
@@ -4406,7 +4793,7 @@ mod tests {
         );
         let local_oid = git_text(&work, &["rev-parse", "HEAD"]);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let published = publish_branch(&backend, &opened.summary.path, "", opened.generation, 2)
+        let published = publish_branch(&backend, &opened.summary.path, "", opened.generation, 2, None)
             .await
             .unwrap_err();
         assert_eq!(published.code, "push_rejected");
@@ -4423,7 +4810,7 @@ mod tests {
         assert_eq!(associated.branch.upstream.as_deref(), Some("origin/main"));
         assert_eq!(fs::read(work.join("file.txt")).unwrap(), b"base\nlocal\n");
         assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), local_oid);
-        let diverged = pull_fast_forward(&backend, &opened.summary.path, associated.generation, 4)
+        let diverged = pull_fast_forward(&backend, &opened.summary.path, associated.generation, 4, None)
             .await
             .unwrap_err();
         assert_eq!(diverged.code, "diverged");
@@ -4513,7 +4900,7 @@ mod tests {
         git(&work, &["commit", "-am", "topic"]);
         let head = git_text(&work, &["rev-parse", "HEAD"]);
         let generation = backend.scheduler.current_generation(&repo_key(&work));
-        let pushed = push_branch(&backend, &opened.summary.path, generation, 5).await.unwrap();
+        let pushed = push_branch(&backend, &opened.summary.path, generation, 5, None).await.unwrap();
         assert_eq!(pushed.branch.upstream.as_deref(), Some("origin/develop"));
         assert_eq!(
             git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "develop"]).trim(),
@@ -4901,7 +5288,7 @@ mod tests {
         let (origin, work) = seed_bare(&fixture);
         let other = seed_dev_behind(&fixture, &origin, &work);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let fetched = fetch_remote(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        let fetched = fetch_remote(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap();
         let tracking = branch_tracking(&backend, &opened.summary.path, fetched.generation, 3).await.unwrap();
         let dev = tracking.branches.iter().find(|item| item.name == "dev").unwrap();
         assert_eq!((dev.ahead, dev.behind, dev.gone), (0, 1, false));
@@ -5015,7 +5402,7 @@ mod tests {
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
 
         // 普通推送仍然被拒绝、不强推。
-        let rejected = push_branch(&backend, &opened.summary.path, opened.generation, 2).await.unwrap_err();
+        let rejected = push_branch(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap_err();
         assert_eq!(rejected.code, "push_rejected");
         assert_eq!(git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "main"]), pushed);
 
@@ -5030,11 +5417,11 @@ mod tests {
         assert_eq!(preview.pushing.iter().map(|c| c.oid.as_str()).collect::<Vec<_>>(), vec![rewritten.as_str()]);
         assert!(!preview.overwritten_truncated && !preview.pushing_truncated);
 
-        let invalid = force_push_with_lease(&backend, &opened.summary.path, "HEAD", preview.generation, 4).await.unwrap_err();
+        let invalid = force_push_with_lease(&backend, &opened.summary.path, "HEAD", preview.generation, 4, None).await.unwrap_err();
         assert_eq!(invalid.code, "force_invalid");
 
         let before = fs::read_to_string(&trace).unwrap_or_default().len();
-        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 5)
+        let snapshot = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 5, None)
             .await
             .unwrap();
         assert_eq!(snapshot.branch.ahead, Some(0));
@@ -5066,7 +5453,7 @@ mod tests {
         git(&other, &["push"]);
         let theirs = git_text(&other, &["rev-parse", "HEAD"]);
 
-        let error = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3)
+        let error = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, preview.generation, 3, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "lease_rejected", "{}", error.message);
@@ -5075,8 +5462,8 @@ mod tests {
         assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), rewritten);
 
         // 获取之后跟踪引用已变：旧预览的期望值不再接受，也不推送。
-        let fetched = fetch_remote(&backend, &opened.summary.path, error.generation.unwrap(), 4).await.unwrap();
-        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, fetched.generation, 5)
+        let fetched = fetch_remote(&backend, &opened.summary.path, error.generation.unwrap(), 4, None).await.unwrap();
+        let stale = force_push_with_lease(&backend, &opened.summary.path, &preview.expected_oid, fetched.generation, 5, None)
             .await
             .unwrap_err();
         assert_eq!(stale.code, "stale_preview");
@@ -5102,7 +5489,7 @@ mod tests {
         git(&work, &["add", "."]);
         git(&work, &["commit", "-m", "local"]);
         let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
-        let error = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2).await.unwrap_err();
+        let error = pull_fast_forward(&backend, &opened.summary.path, opened.generation, 2, None).await.unwrap_err();
         assert_eq!(error.code, "diverged");
         let path = opened.summary.path.clone();
         (fixture, Arc::new(backend), work, path, error.generation.unwrap())

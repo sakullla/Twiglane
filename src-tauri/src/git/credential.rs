@@ -8,24 +8,87 @@
 //! - 用户选择「记住」时，克隆成功后用 `git credential approve` 交给用户已配置的凭据助手保存，
 //!   之后的拉取、推送照常走凭据助手；没有配置凭据助手时不保存，并如实说明；
 //! - 用户名和密码不得含换行或 NUL，避免拼进凭据协议时被解释成额外字段。
+//!
+//! 获取、拉取、推送等同步操作复用同一条通道：认证失败的错误带上 `authTarget`
+//! （协议 + 主机），用户就地登录后，凭据连同这个目标一起回来，认证头只对这个目标生效。
 
 use std::ffi::OsString;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+pub use crate::error::AuthTarget;
 use crate::error::AppError;
 
 const MAX_FIELD: usize = 4096;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpCredential {
     pub username: String,
     pub password: String,
-    /// 克隆成功后交给系统凭据助手保存。
+    /// 成功后交给系统凭据助手保存。
     #[serde(default)]
     pub remember: bool,
+    /// 同步操作的认证目标（来自上一次失败的 `authTarget`）。克隆用克隆地址本身，不需要它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AuthTarget>,
+}
+
+/// 调试输出不带密码，避免凭据经日志或 panic 信息外泄。
+impl std::fmt::Debug for HttpCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpCredential")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("remember", &self.remember)
+            .field("target", &self.target)
+            .finish()
+    }
+}
+
+impl AuthTarget {
+    /// 只认 HTTP(S)；SSH、本机路径、带用户信息的地址都没有可登录的目标。
+    pub fn from_url(url: &str) -> Option<Self> {
+        http_origin(url).map(|(scheme, host)| Self { scheme: scheme.to_string(), host })
+    }
+
+    /// `scheme://host/`：只用于限定认证头作用范围与凭据助手保存，不会被访问。
+    pub fn origin_url(&self) -> String {
+        format!("{}://{}/", self.scheme, self.host)
+    }
+}
+
+/// 从 Git 的认证失败输出里找出被拒绝的 HTTP(S) 地址的协议与主机。
+/// Git 的提示形如 `Authentication failed for 'https://host/a.git/'`、
+/// `could not read Username for 'https://host': terminal prompts disabled`。
+/// 地址里的用户信息（可能已被脱敏）不进入目标。
+pub fn auth_target_in(text: &str) -> Option<AuthTarget> {
+    text.split('\'').find_map(|part| {
+        let lower = part.trim().to_ascii_lowercase();
+        let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
+            ("https", rest)
+        } else {
+            ("http", lower.strip_prefix("http://")?)
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        AuthTarget::from_url(&format!("{scheme}://{host}/"))
+    })
+}
+
+/// 同步操作这一次 Git 进程的认证环境变量。没有凭据时为空；有凭据但缺少认证目标时拒绝。
+pub fn sync_auth_env(credential: Option<&HttpCredential>) -> Result<Vec<(OsString, OsString)>, AppError> {
+    let Some(credential) = credential else {
+        return Ok(Vec::new());
+    };
+    let target = credential.target.as_ref().ok_or_else(|| {
+        AppError::new(
+            "credential_scheme",
+            "没有可登录的 HTTP(S) 远程地址；SSH 地址请使用 SSH agent。",
+        )
+    })?;
+    auth_env(&target.origin_url(), credential)
 }
 
 /// `https://host[:port]/…` 的协议与主机；带用户信息或不是 HTTP(S) 时为空。
@@ -101,7 +164,38 @@ mod tests {
     use super::*;
 
     fn credential(username: &str, password: &str) -> HttpCredential {
-        HttpCredential { username: username.into(), password: password.into(), remember: false }
+        HttpCredential { username: username.into(), password: password.into(), remember: false, target: None }
+    }
+
+    #[test]
+    fn auth_target_is_found_in_git_failures_without_userinfo() {
+        let target = |scheme: &str, host: &str| Some(AuthTarget { scheme: scheme.into(), host: host.into() });
+        assert_eq!(
+            auth_target_in("fatal: Authentication failed for 'https://Git.Example.com/g/a.git/'"),
+            target("https", "git.example.com")
+        );
+        assert_eq!(
+            auth_target_in("fatal: could not read Username for 'http://127.0.0.1:8080': terminal prompts disabled"),
+            target("http", "127.0.0.1:8080")
+        );
+        assert_eq!(
+            auth_target_in("fatal: Authentication failed for 'https://[redacted]@host.test/a.git/'"),
+            target("https", "host.test")
+        );
+        assert_eq!(auth_target_in("git@host: Permission denied (publickey)."), None);
+        assert_eq!(auth_target_in("fatal: 'ssh://host/a.git' does not appear"), None);
+    }
+
+    #[test]
+    fn sync_env_needs_a_target_and_scopes_to_it() {
+        assert!(sync_auth_env(None).unwrap().is_empty());
+        let mut with = credential("alice", "pw");
+        assert_eq!(sync_auth_env(Some(&with)).unwrap_err().code, "credential_scheme");
+        with.target = Some(AuthTarget { scheme: "https".into(), host: "git.example.com:8443".into() });
+        let env = sync_auth_env(Some(&with)).unwrap();
+        assert_eq!(env[1].1, OsString::from("http.https://git.example.com:8443/.extraHeader"));
+        let shown = format!("{with:?}");
+        assert!(!shown.contains("pw\""), "{shown}");
     }
 
     #[test]

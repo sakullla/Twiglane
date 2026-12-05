@@ -76,6 +76,7 @@
   import { REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON } from "./lib/types";
   import type {
     AppFailure,
+    AuthTarget,
     BatchDeleteResult,
     CompareRef,
     DiffContextSlice,
@@ -90,6 +91,7 @@
     FileSelection,
     GitInfo,
     FileChange,
+    HttpCredential,
     OpenedRepository,
     PanelWidths,
     PreviewSources,
@@ -154,6 +156,7 @@
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
+  import SyncAuthDialog from "./lib/components/SyncAuthDialog.svelte";
   import ShortcutHelpModal from "./lib/components/ShortcutHelpModal.svelte";
   import { scopedSelectAll } from "./lib/select-scope";
   import ProjectManager from "./lib/components/ProjectManager.svelte";
@@ -1637,13 +1640,13 @@
         void commitAndPush();
         return;
       case "sync.fetch":
-        void runSync("fetch", (path, generation) => api.fetchRemote(path, generation, nextId()));
+        void runSync("fetch", (path, generation, credential) => api.fetchRemote(path, generation, nextId(), ...credentialArgs(credential)));
         return;
       case "sync.pull":
-        void runSync("pull", (path, generation) => api.pullFastForward(path, generation, nextId()));
+        void runSync("pull", (path, generation, credential) => api.pullFastForward(path, generation, nextId(), ...credentialArgs(credential)));
         return;
       case "sync.push":
-        void runSync("push", (path, generation) => api.pushBranch(path, generation, nextId()));
+        void runSync("push", (path, generation, credential) => api.pushBranch(path, generation, nextId(), ...credentialArgs(credential)));
         return;
       case "sync.forcePush":
         openForcePush();
@@ -3780,13 +3783,92 @@
     }
   }
 
+  /** 有凭据时才多传一个参数：没有凭据的调用形状与以前完全一致。 */
+  function credentialArgs(credential: HttpCredential | null | undefined): [] | [HttpCredential] {
+    return credential ? [credential] : [];
+  }
+
+  /**
+   * 同步时的就地登录（R5）：HTTP(S) 认证失败且带 authTarget 时弹出登录窗。
+   * `retry` 用同一参数带凭据重试一次：再次被拒绝时返回那次失败（窗口保留并说明），
+   * 成功或其他失败（已由原入口处理）返回 null，窗口关闭。SSH 失败没有 authTarget，不弹。
+   */
+  type SyncLoginRetry = (credential: HttpCredential) => Promise<AppFailure | null | undefined>;
+  let syncLogin = $state<{
+    target: AuthTarget;
+    action: string;
+    message: string;
+    rejections: number;
+    submitting: boolean;
+    retry: SyncLoginRetry;
+  } | null>(null);
+
+  function offerSyncLogin(failure: AppFailure, action: string, retry: SyncLoginRetry): boolean {
+    const target = failure.authTarget;
+    if (failure.code !== "auth" || !target || syncLogin) return false;
+    syncLogin = {
+      target,
+      action,
+      message: `${target.scheme}://${target.host} 需要登录。输入用户名和密码（或访问令牌）后重试${action}。`,
+      rejections: 0,
+      submitting: false,
+      retry,
+    };
+    live = `${action}需要登录 ${target.host}`;
+    return true;
+  }
+
+  async function submitSyncLogin(credential: HttpCredential) {
+    const current = syncLogin;
+    if (!current || current.submitting) return;
+    syncLogin = { ...current, submitting: true };
+    let rejected: AppFailure | null | undefined;
+    try {
+      rejected = await current.retry(credential);
+    } catch (error) {
+      rejected = normalizeError(error);
+      if (rejected.code !== "auth") {
+        syncLogin = null;
+        showError(error);
+        return;
+      }
+    }
+    if (syncLogin?.retry !== current.retry) return;
+    if (rejected?.code === "busy") {
+      syncLogin = { ...current, message: rejected.message, submitting: false };
+      return;
+    }
+    if (rejected && rejected.code === "auth") {
+      syncLogin = {
+        ...current,
+        target: rejected.authTarget ?? current.target,
+        message: rejected.message,
+        rejections: current.rejections + 1,
+        submitting: false,
+      };
+      return;
+    }
+    syncLogin = null;
+  }
+
+  const SYNC_LOGIN_ACTION: Record<string, string> = {
+    fetch: "获取更新",
+    pull: "快进拉取",
+    push: "推送",
+    publish: "发布分支",
+  };
+
   async function runSync(
     name: string,
-    action: (path: string, generation: number) => Promise<StatusSnapshot>,
+    action: (path: string, generation: number, credential: HttpCredential | null) => Promise<StatusSnapshot>,
     labels?: { live: string; done: string },
-  ) {
+    credential: HttpCredential | null = null,
+  ): Promise<AppFailure | null> {
     const current = opened;
-    if (!current || pending || reading) return;
+    if (!current || pending || reading) {
+      // 登录窗的重试撞上其他操作：没有发出请求，窗口保留让用户稍后再提交。
+      return credential ? { code: "busy", message: "另一项操作正在进行，这次没有重试。请稍后再提交。" } : null;
+    }
     pending = name;
     syncCancelling = false;
     live = labels?.live ?? (
@@ -3800,8 +3882,8 @@
               ? "正在关联上游，不会推送"
                 : "正在推送");
     try {
-      const snapshot = await action(current.summary.path, current.generation);
-      if (opened?.summary.path !== current.summary.path) return;
+      const snapshot = await action(current.summary.path, current.generation, credential);
+      if (opened?.summary.path !== current.summary.path) return null;
       applySnapshot(snapshot);
       void refreshBranchTracking();
       banner = null;
@@ -3822,15 +3904,25 @@
                 ? "已关联上游。这一步没有推送。"
                 : "推送已完成，没有强行推送。");
       live = phaseNote;
+      if (credential?.remember) {
+        notice("已把这组凭据交给系统凭据助手保存；没有配置凭据助手时不会保存，之后仍会询问。");
+      }
     } catch (error) {
       if (opened?.summary.path === current.summary.path) {
-        if (name === "pull" && openDivergedPull(current, error)) return;
+        if (name === "pull" && openDivergedPull(current, error)) return null;
         const failure = normalizeError(error);
         if (failure.code === "cancelled" && syncCancelling) {
           if (failure.generation !== undefined) adoptGeneration(failure.generation);
           notice(failure.message);
           void refresh();
-          return;
+          return null;
+        }
+        const loginAction = SYNC_LOGIN_ACTION[name];
+        if (loginAction && failure.code === "auth" && failure.authTarget) {
+          if (failure.generation !== undefined) adoptGeneration(failure.generation);
+          // 带着凭据仍被拒绝：交回登录窗就地说明，表单保留。
+          if (credential) return failure;
+          if (offerSyncLogin(failure, loginAction, (next) => runSync(name, action, labels, next))) return null;
         }
         const context = SYNC_FAILURE[name];
         const next = remoteKey && failure.code === "write_pending"
@@ -3851,6 +3943,7 @@
       pending = null;
       syncCancelling = false;
     }
+    return null;
   }
 
   /** 远程操作卡在网络或凭据上时由用户停下：只停这个仓库的远程命令，结果按刷新后的实际状态显示。 */
@@ -3882,7 +3975,7 @@
 
   /** 推送到指定远程的同名分支；不改上游。 */
   function pushTo(remote: string) {
-    void runSync("push", (path, generation) => api.pushToRemote(path, remote, generation, nextId()), {
+    void runSync("push", (path, generation, credential) => api.pushToRemote(path, remote, generation, nextId(), ...credentialArgs(credential)), {
       live: `正在推送到 ${remote}`,
       done: `已推送到 ${remote}，没有强行推送，上游保持不变。`,
     });
@@ -3895,13 +3988,13 @@
     const others = names.filter((name) => name !== upstreamRemote);
     void runSync(
       "push",
-      async (path, generation) => {
+      async (path, generation, credential) => {
         let snapshot = upstreamRemote
-          ? await api.pushBranch(path, generation, nextId())
-          : await api.pushToRemote(path, others.shift() ?? names[0], generation, nextId());
+          ? await api.pushBranch(path, generation, nextId(), ...credentialArgs(credential))
+          : await api.pushToRemote(path, others.shift() ?? names[0], generation, nextId(), ...credentialArgs(credential));
         for (const remote of others) {
           live = `正在推送到 ${remote}`;
-          snapshot = await api.pushToRemote(path, remote, snapshot.generation, nextId());
+          snapshot = await api.pushToRemote(path, remote, snapshot.generation, nextId(), ...credentialArgs(credential));
         }
         return snapshot;
       },
@@ -5659,7 +5752,7 @@
             ? cloneRepo(cloneUrl, cloneParent, `feedback-${index}`)
             : Promise.reject(new Error("没有克隆目标"))
           : kind === "sync"
-            ? runSync("fetch", (path, generation) => api.fetchRemote(path, generation, nextId()))
+            ? runSync("fetch", (path, generation, credential) => api.fetchRemote(path, generation, nextId(), ...credentialArgs(credential)))
             : commitMeasured(`测量反馈 ${index}`);
       const guarded = Promise.resolve(task).then(
         () => undefined,
@@ -7272,7 +7365,7 @@
       closeTask();
       showHistory();
     }}
-    onPush={() => void runSync("push", (path, generation) => api.pushBranch(path, generation, nextId()))}
+    onPush={() => void runSync("push", (path, generation, credential) => api.pushBranch(path, generation, nextId(), ...credentialArgs(credential)))}
   />
 {:else if opened && taskModal === "compare"}
   <CompareModal
@@ -7320,6 +7413,7 @@
     beforeOpen={branchWorktreeGate}
     onRecent={replaceLocalRecents}
     {nextId}
+    onAuthRequired={offerSyncLogin}
   />
 {:else if taskModal === "settings"}
   <SettingsModal
@@ -7365,7 +7459,7 @@
     onClose={closeTask}
     onPublish={() => {
       closeTask();
-      runSync("publish", (path, generation) => api.publishBranch(path, "", generation, nextId()));
+      runSync("publish", (path, generation, credential) => api.publishBranch(path, "", generation, nextId(), ...credentialArgs(credential)));
     }}
     onAssociate={() => {
       closeTask();
@@ -7381,6 +7475,7 @@
     onClose={closeTask}
     onDone={forcePushDone}
     onGeneration={adoptGeneration}
+    onAuthRequired={offerSyncLogin}
   />
 {:else if opened && taskModal === "changeRequest"}
   <!-- 创建 MR/PR：平台、令牌和网页回退都在原生侧；这里只挂对话框并交回通知与关闭。 -->
@@ -7410,12 +7505,27 @@
   beforeOpenWorktree={worktreeLeaveGate}
   {nextId}
   onPushTo={pushTo}
+  onAuthRequired={offerSyncLogin}
   onRemotes={(path, names) => {
     if (opened?.summary.path !== path) return;
     remoteNames = names;
     remoteNamesFor = path;
   }}
 />
+
+{#if syncLogin}
+  <SyncAuthDialog
+    target={syncLogin.target}
+    action={syncLogin.action}
+    message={syncLogin.message}
+    rejections={syncLogin.rejections}
+    submitting={syncLogin.submitting}
+    onSubmit={(credential) => void submitSyncLogin(credential)}
+    onClose={() => {
+      if (!syncLogin?.submitting) syncLogin = null;
+    }}
+  />
+{/if}
 
 {#if dependencyOpen}
   <DetailDialog

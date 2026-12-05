@@ -78,6 +78,7 @@
     AppFailure,
     AuthTarget,
     ReflogRestoreResult,
+    InteractiveRebaseResult,
     BatchDeleteResult,
     CompareRef,
     DiffContextSlice,
@@ -155,6 +156,7 @@
   import PublishModal from "./lib/components/PublishModal.svelte";
   import ForcePushDialog from "./lib/components/ForcePushDialog.svelte";
   import ReflogModal from "./lib/components/ReflogModal.svelte";
+  import InteractiveRebaseModal from "./lib/components/InteractiveRebaseModal.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
@@ -595,6 +597,8 @@
 
   /** 独立对比弹窗的预选基线与目标；由分支/标签入口传入，命令面板打开时为空。 */
   let compareBase = $state<CompareRef | null>(null);
+  /** 交互式变基的起点（所选提交的父提交）；只在 interactiveRebase 任务窗口打开期间有值。 */
+  let rebaseBase = $state<string | null>(null);
   let compareHead = $state<CompareRef | null>(null);
   let historyPath = $state<string | null>(null);
   let historyQuery = $state("");
@@ -1846,6 +1850,7 @@
       compareBase = null;
       compareHead = null;
     }
+    if (task !== "interactiveRebase") rebaseBase = null;
     // 单槽：从差异/历史进任务弹窗时先收起阅读窗口，两层任务弹窗不并存。
     // 阅读窗口的触发控件就是这次弹窗的来处：它自己的 Modal 会随单槽一起卸载，
     // 所以先把焦点归还目标定下来，关掉任务弹窗后回到「阅读文档」，而不是落到 body。
@@ -4105,6 +4110,28 @@
     void refreshBranchTracking();
     phaseNote = `已把 ${result.branch} 恢复到 ${shortOid(result.headOid)}，没有推送。可在操作记录里再恢复回 ${shortOid(result.previousHead)}。`;
     live = phaseNote;
+  }
+
+  /** 历史右键「从这里交互式变基…」：所选提交是第一行，起点是它的父提交。 */
+  function openInteractiveRebase(commit: HistoryCommit) {
+    const base = commit.parents[0];
+    if (!opened || !base) return;
+    openTask("interactiveRebase");
+    if (taskModal === "interactiveRebase") rebaseBase = base;
+  }
+
+  /** 交互式变基结束：完成时提示；停在冲突上时交给现有合并界面继续或中止。不推送。 */
+  function interactiveRebaseDone(result: InteractiveRebaseResult) {
+    closeTask();
+    mergeSnapshot(result.snapshot);
+    void refreshBranchTracking();
+    phaseNote = result.note;
+    live = phaseNote;
+    if (result.completed) {
+      void probeMerge();
+    } else {
+      openTask("merge");
+    }
   }
 
   /** 同步菜单展开待推送列表时读一次「未推送」范围；同一代次不重复读。 */
@@ -6812,6 +6839,7 @@
                   onReadDocument={openDocument}
                   onBlame={remoteKey === null ? (path, revision, line, label) => openBlameView(path, revision, line, label) : undefined}
                   onOpenReflog={() => runCommand("task.reflog")}
+                  onInteractiveRebase={openInteractiveRebase}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -7570,6 +7598,17 @@
     {nextId}
     onClose={closeTask}
     onDone={reflogDone}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "interactiveRebase" && rebaseBase}
+  <InteractiveRebaseModal
+    {opened}
+    base={rebaseBase}
+    returnFocus={taskReturnFocus}
+    disabled={writeLocked}
+    {nextId}
+    onClose={closeTask}
+    onDone={interactiveRebaseDone}
     onGeneration={adoptGeneration}
   />
 {:else if opened && taskModal === "changeRequest"}

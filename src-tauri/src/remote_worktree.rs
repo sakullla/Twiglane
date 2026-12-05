@@ -697,6 +697,19 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "reflog_same" => "当前分支已经在这个提交上，不需要恢复。",
         "reflog_target" => "这条记录指向的提交已不存在或无效，未恢复。",
         "reflog_failed" => "Git 没有完成恢复，当前分支与工作区保持原样。",
+        "rebase_dirty" => "暂存区或工作区有未提交改动。请先提交或临时保存，未开始变基。",
+        "rebase_detached" => "当前不在本地分支上（游离 HEAD），未开始变基。",
+        "rebase_head_changed" => "当前提交在预览后已经变化，未开始变基。请重新打开交互式变基核对。",
+        "rebase_operation" => "仓库有进行中的合并、变基或冲突。请先完成或中止，未开始变基。",
+        "rebase_base" => "变基起点无效或不在当前分支的历史上，未开始变基。",
+        "rebase_empty" => "起点之后没有提交，未开始变基。",
+        "rebase_too_many" => "起点之后的提交过多，未开始变基。请选择更近的起点。",
+        "rebase_merge_commits" => "范围内有合并提交，未开始变基。",
+        "rebase_plan_invalid" => "变基计划无效，未开始变基。请重新打开交互式变基。",
+        "rebase_noop" => "计划与当前历史相同，未开始变基。",
+        "rebase_published" => "这些提交已经推送到远程，需要确认后才能改写，未开始变基。",
+        "rebase_editor" => "远端组件无法作为变基编辑器运行，未开始变基。",
+        "rebase_failed" => "Git 没有完成变基，当前分支与工作区应保持原样。",
         _ => {
             return AppError::new(
                 "ssh_failed",
@@ -2006,6 +2019,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "undoCommitPreview",
     "reflogList",
     "reflogRestorePreview",
+    "interactiveRebasePlan",
     "amendCommitPreview",
     "discardPreview",
     "cancelRemote",
@@ -2065,6 +2079,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "revert",
     "undoCommit",
     "reflogRestore",
+    "interactiveRebaseStart",
     "checkoutCommit",
     "amendCommit",
     "discard",
@@ -2089,6 +2104,8 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "reflogList",
     "reflogRestorePreview",
     "reflogRestore",
+    "interactiveRebasePlan",
+    "interactiveRebaseStart",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2676,6 +2693,20 @@ fn definitive_error(code: &str) -> bool {
             | "reflog_same"
             | "reflog_target"
             | "reflog_failed"
+            // 交互式变基在写锁内复查后整体拒绝，或 Git 已放弃变基：都表示没有改写提交。
+            | "rebase_dirty"
+            | "rebase_detached"
+            | "rebase_head_changed"
+            | "rebase_operation"
+            | "rebase_base"
+            | "rebase_empty"
+            | "rebase_too_many"
+            | "rebase_merge_commits"
+            | "rebase_plan_invalid"
+            | "rebase_noop"
+            | "rebase_published"
+            | "rebase_editor"
+            | "draft_secret"
             // 远端组件明确说「没有这个操作」或在执行前拒绝：请求没有生效，不算结果未知。
             // 这里同时收 v1/v2 的原始码与翻译后的码，避免先在 remote_error 里翻过一遍而漏判。
             | "remote_unsupported"
@@ -2779,6 +2810,7 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "revert" => Some("revert"),
         "undoCommit" => Some("undo"),
         "reflogRestore" => Some("reflog"),
+        "interactiveRebaseStart" => Some("rebase"),
         "amendCommit" => Some("amend"),
         "discard" => Some("discard"),
         _ => None,
@@ -3639,6 +3671,30 @@ input.on("line", line => {
             assert!(mapped.message.contains("恢复"), "{code}: {}", mapped.message);
             assert!(definitive_error(code), "{code} 表示没有执行 reset");
         }
+    }
+
+    #[test]
+    fn interactive_rebase_ops_are_optional_bridge_capabilities() {
+        assert!(matches!(bridge_kind("interactiveRebasePlan"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("interactiveRebaseStart"), Ok(BridgeKind::Write)));
+        assert_eq!(write_result_field("interactiveRebaseStart"), Some("rebase"));
+        for op in ["interactiveRebasePlan", "interactiveRebaseStart"] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported");
+        }
+        for code in [
+            "rebase_dirty", "rebase_detached", "rebase_head_changed", "rebase_operation", "rebase_base",
+            "rebase_empty", "rebase_too_many", "rebase_merge_commits", "rebase_plan_invalid", "rebase_noop",
+            "rebase_published", "rebase_editor",
+        ] {
+            let mapped = remote_error(code);
+            assert_eq!(mapped.code, code, "{code} 保留原分类");
+            assert!(mapped.message.contains("变基"), "{code}: {}", mapped.message);
+            assert!(definitive_error(code), "{code} 表示没有改写提交");
+        }
+        // 「结果未核实」不算确定没有写入。
+        assert!(!definitive_error("rebase_unverified"));
     }
 
     #[tokio::test(flavor = "current_thread")]

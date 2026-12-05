@@ -759,6 +759,44 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("bridges the interactive rebase plan and start as optional SSH capabilities", async () => {
+    const repo = await openHost();
+    const base = "0".repeat(40);
+    const head = "a".repeat(40);
+    const plan = {
+      generation: 99, base, headOid: head, branch: "main", published: false, publishedRefs: [], note: "",
+      commits: [{ oid: head, summary: "one", message: "one", authorName: "Ada", authoredAt: 1 }],
+    };
+    port.call.mockResolvedValueOnce({ repo: "repo-a", plan });
+    const planned = await api.interactiveRebasePlan(keyA, base, repo.generation, 1);
+    expect(planned).toMatchObject({ generation: repo.generation, headOid: head, commits: plan.commits });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "interactiveRebasePlan", fields: { base } });
+
+    const steps = [{ oid: head, action: "reword" as const, message: "renamed" }];
+    const after = snapshot({ head: "b".repeat(40), generation: "g2" });
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "rebase1", snapshot: after,
+      rebase: { generation: 100, completed: true, previousHead: head, headOid: "b".repeat(40), branch: "main", note: "done", snapshot: {} },
+    });
+    const done = await api.interactiveRebaseStart(keyA, base, head, steps, false, repo.generation, 2);
+    expect(port.call.mock.calls[1][0]).toMatchObject({
+      sessionId: "session-a", op: "interactiveRebaseStart",
+      fields: { base, expectedHead: head, steps, allowPublished: false },
+    });
+    expect(done).toMatchObject({ completed: true, previousHead: head, branch: "main" });
+    expect(done.snapshot.generation).toBe(done.generation);
+
+    // 写锁内复查拒绝：明确没有改写，不留待确认记录。
+    port.call.mockResolvedValueOnce({ state: "failed", operationId: "rebase2", code: "rebase_published", message: "这些提交已经推送到远程，需要确认后才能改写，未开始变基。" });
+    await expect(api.interactiveRebaseStart(keyA, base, head, steps, false, done.generation, 3)).rejects.toMatchObject({ code: "rebase_published" });
+    expect(remoteRepositoryState(keyA)).toMatchObject({ pending: false });
+
+    // 旧组件没有这项可选能力：提示更新组件，不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.interactiveRebasePlan(keyA, base, done.generation, 4)).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it("reads pull.rebase on the SSH host for the diverged-pull label and degrades to null on older agents", async () => {
     const repo = await openHost();
     port.call.mockResolvedValueOnce({ repo: "repo-a", integration: "rebase" });

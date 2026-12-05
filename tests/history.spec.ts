@@ -486,6 +486,35 @@ describe("历史面板", () => {
     expect(onSnapshot).toHaveBeenCalledWith(expect.objectContaining({ generation: 4 }));
   });
 
+  it("历史右键「从这里交互式变基…」交给外壳打开编辑窗口，根提交与合并提交不可用", async () => {
+    const head = commit(0, { oid: "abc" });
+    const middle = commit(1);
+    const root = commit(2, { parents: [] });
+    const merge = commit(3, { parents: ["a".repeat(40), "b".repeat(40)] });
+    historyPage.mockResolvedValue({ generation: 3, commits: [head, middle, root, merge], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
+    const onInteractiveRebase = vi.fn();
+    render(HistoryPanel, { ...panelProps(), onInteractiveRebase });
+    await fireEvent.contextMenu(await screen.findByRole("option", { name: /commit-1/ }));
+    const entry = screen.getByRole("menuitem", { name: "从这里交互式变基…" });
+    expect(entry.getAttribute("aria-disabled")).not.toBe("true");
+    await fireEvent.click(entry);
+    expect(onInteractiveRebase).toHaveBeenCalledWith(expect.objectContaining({ oid: middle.oid }));
+
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-2/ }));
+    expect(screen.getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-3/ }));
+    expect(screen.getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
+    expect(onInteractiveRebase).toHaveBeenCalledTimes(1);
+  });
+
+  it("外壳不提供交互式变基时不显示入口", async () => {
+    historyPage.mockResolvedValue({ generation: 3, commits: [commit(0, { oid: "abc" }), commit(1)], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
+    render(HistoryPanel, { props: panelProps() });
+    await fireEvent.contextMenu(await screen.findByRole("option", { name: /commit-1/ }));
+    expect(screen.queryByRole("menuitem", { name: /交互式变基/ })).toBeNull();
+  });
+
   it("只有 HEAD 提供修订入口，非 HEAD 与合并 HEAD 不提供可执行修订", async () => {
     const head = commit(0, { oid: "abc" });
     historyPage.mockResolvedValue({

@@ -159,6 +159,8 @@
     "allow-reflog-list",
     "allow-reflog-restore-preview",
     "allow-reflog-restore",
+    "allow-interactive-rebase-plan",
+    "allow-interactive-rebase-start",
     "allow-amend-commit",
     "allow-discard-changes",
     "allow-set-theme",

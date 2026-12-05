@@ -24,6 +24,7 @@ use crate::git::gate::RepoWriteLock;
 use crate::git::heads;
 use crate::git::history::{self, HistoryRequest};
 use crate::git::ops::{self, Backend, RepoState};
+use crate::git::rebase_editor;
 use crate::git::reflog;
 use crate::git::resolve;
 use crate::git::runner::RealRunner;
@@ -144,6 +145,7 @@ enum WriteOp {
     Revert,
     UndoCommit,
     ReflogRestore,
+    InteractiveRebaseStart,
     CheckoutCommit,
     AmendCommit,
     Discard,
@@ -201,6 +203,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::Revert,
     WriteOp::UndoCommit,
     WriteOp::ReflogRestore,
+    WriteOp::InteractiveRebaseStart,
     WriteOp::CheckoutCommit,
     WriteOp::AmendCommit,
     WriteOp::Discard,
@@ -277,6 +280,7 @@ impl WriteOp {
             Self::Revert => "revert",
             Self::UndoCommit => "undoCommit",
             Self::ReflogRestore => "reflogRestore",
+            Self::InteractiveRebaseStart => "interactiveRebaseStart",
             Self::CheckoutCommit => "checkoutCommit",
             Self::AmendCommit => "amendCommit",
             Self::Discard => "discard",
@@ -606,6 +610,7 @@ impl Context {
             "forcePushPreview" => self.force_push_preview(&request.fields, cancel).await,
             "reflogList" => self.reflog_list(&request.fields, cancel).await,
             "reflogRestorePreview" => self.reflog_restore_preview(&request.fields, cancel).await,
+            "interactiveRebasePlan" => self.interactive_rebase_plan(&request.fields, cancel).await,
             "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
@@ -1341,6 +1346,28 @@ impl Context {
         let list = reflog::reflog_list(&self.backend, &session.key, generation, internal_request_id()).await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "reflog": list }))
+    }
+
+    /// 交互式变基计划：只读，`base..HEAD` 的提交与是否已推送（只看本地记录，不联网）。
+    async fn interactive_rebase_plan(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let base = string_field(fields, "base")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let plan = rebase_editor::interactive_rebase_plan(
+            &self.backend,
+            &session.key,
+            &base,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "plan": plan }))
     }
 
     /// 操作记录恢复预览：只读，列出将不再包含与重新找回的提交。
@@ -2416,6 +2443,9 @@ impl Context {
                 WriteOp::MergeStart
                     if (value["fastForwarded"].as_bool() == Some(true) || value["rebased"].as_bool() == Some(true))
                         && receipt.before_head.as_deref() != Some(head) => Some("merged"),
+                WriteOp::InteractiveRebaseStart
+                    if value["completed"].as_bool() == Some(true)
+                        && receipt.before_head.as_deref() != Some(head) => Some("merged"),
                 WriteOp::MergeComplete if value["oid"].as_str() == Some(head) => match value["operation"].as_str() {
                     Some("merge" | "rebase") => Some("merged"),
                     Some("cherry-pick" | "revert") => Some("committed"),
@@ -2938,6 +2968,24 @@ impl Context {
                 )
                 .await?;
                 Ok(("reflog".to_string(), to_value(result)?))
+            }
+            WriteOp::InteractiveRebaseStart => {
+                let base = string_field(fields, "base")?;
+                let expected_head = string_field(fields, "expectedHead")?;
+                let steps: Vec<crate::model::RebaseStep> = deserialize_field(fields, "steps")?;
+                let allow_published = bool_field(fields, "allowPublished");
+                let result = rebase_editor::interactive_rebase_start(
+                    backend,
+                    path,
+                    &base,
+                    &expected_head,
+                    &steps,
+                    allow_published,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("rebase".to_string(), to_value(result)?))
             }
             WriteOp::CheckoutCommit => {
                 let oid = string_field(fields, "oid")?;

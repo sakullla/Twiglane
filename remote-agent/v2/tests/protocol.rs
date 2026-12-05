@@ -2420,6 +2420,73 @@ fn reflog_lists_previews_and_restores_with_reset_keep() {
 }
 
 #[test]
+fn interactive_rebase_plans_rewrites_and_continues_through_the_agent_editor_helper() {
+    let fixture = Fixture::new("interactive-rebase");
+    fixture.init();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_all("base");
+    let base = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    fixture.write("a.txt", "one\n");
+    fixture.commit_all("c1");
+    let c1 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    fixture.write("a.txt", "two\n");
+    fixture.commit_all("c2");
+    let c2 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("c3");
+    let c3 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let plan = agent.ok("irebase-plan", "interactiveRebasePlan", json!({ "repo": repo, "base": base }));
+    let commits: Vec<&str> = plan["plan"]["commits"].as_array().unwrap().iter().map(|c| c["oid"].as_str().unwrap()).collect();
+    assert_eq!(commits, [c1.as_str(), c2.as_str(), c3.as_str()]);
+    assert_eq!(plan["plan"]["published"], json!(false));
+    assert_eq!(plan["plan"]["headOid"], json!(c3));
+
+    // 调整顺序 + 改说明 + 丢弃：c2 先于 c1 应用会冲突，继续时仍按计划写入新说明（助手是 agent 自己）。
+    let state = agent.ok("irebase-status", "status", json!({ "repo": repo }));
+    let started = agent.ok("irebase-start", "interactiveRebaseStart", json!({
+        "repo": repo, "operationId": "op-irebase", "stateToken": state["stateToken"],
+        "base": base, "expectedHead": c3, "allowPublished": false,
+        "steps": [
+            { "oid": c3, "action": "pick" },
+            { "oid": c2, "action": "reword", "message": "two renamed" },
+            { "oid": c1, "action": "drop" },
+        ],
+    }));
+    assert_eq!(started["receipt"]["state"], "completed");
+    assert_eq!(started["rebase"]["completed"], json!(false), "{started}");
+    assert!(fixture.repo.join(".git").join("twiglane-rebase").join("plan.json").exists());
+
+    fixture.write("a.txt", "two\n");
+    git(&fixture.repo, &fixture.config, &["add", "--", "a.txt"]);
+    let state = agent.ok("irebase-status-2", "status", json!({ "repo": repo }));
+    let done = agent.ok("irebase-continue", "mergeComplete", json!({
+        "repo": repo, "operationId": "op-irebase-continue", "stateToken": state["stateToken"], "message": "",
+    }));
+    assert_eq!(done["receipt"]["state"], "completed", "{done}");
+    let log = git(&fixture.repo, &fixture.config, &["log", "--format=%s", &format!("{base}..HEAD")]);
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["two renamed", "c3"]);
+    assert!(!fixture.repo.join(".git").join("twiglane-rebase").exists());
+
+    // 进行中操作之外的拒绝：已跟踪改动。
+    fixture.write("b.txt", "dirty\n");
+    let code = agent.error_code("irebase-dirty", "interactiveRebasePlan", json!({ "repo": repo, "base": base }));
+    assert_eq!(code, "rebase_dirty");
+
+    // 助手模式由同一个二进制提供：缺计划目录时以失败退出（Git 随即放弃变基），不当成未知参数。
+    let helper = Command::new(env!("CARGO_BIN_EXE_twiglane-agent-v2"))
+        .args(["--twiglane-rebase-editor", "todo", "missing-todo"])
+        .env_remove("TWIGLANE_REBASE_PLAN")
+        .output()
+        .unwrap();
+    assert_eq!(helper.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&helper.stderr).contains("rebase editor"));
+}
+
+#[test]
 fn pull_config_hint_reads_pull_rebase_without_changing_it() {
     let fixture = Fixture::new("pull-hint");
     fixture.init();

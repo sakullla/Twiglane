@@ -114,6 +114,9 @@ pub const CAPABILITIES: &[&str] = &[
     "reflogList",
     "reflogRestorePreview",
     "reflogRestore",
+    // 交互式变基（可选能力）：计划只读；开始经同一份编辑器助手（本二进制 --twiglane-rebase-editor）执行。
+    "interactiveRebasePlan",
+    "interactiveRebaseStart",
     "checkoutCommit",
     "amendCommit",
     "amendCommitPreview",

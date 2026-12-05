@@ -1017,6 +1017,58 @@ pub struct ReflogRestoreResult {
     pub snapshot: StatusSnapshot,
 }
 
+/// 交互式变基计划里的一条提交（按应用顺序，从最旧到最新）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasePlanCommit {
+    pub oid: String,
+    pub summary: String,
+    /// 完整提交说明（去掉末尾换行），用于改说明与压缩时预填。
+    pub message: String,
+    pub author_name: String,
+    pub authored_at: i64,
+}
+
+/// 交互式变基计划：`base..HEAD` 的提交，以及是否已推送、能否开始。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveRebasePlan {
+    pub generation: u64,
+    pub base: String,
+    pub head_oid: String,
+    pub branch: String,
+    pub commits: Vec<RebasePlanCommit>,
+    /// 范围内的提交已出现在远程跟踪分支或本地推送记录里：改写后需要安全强推。
+    pub published: bool,
+    /// 已推送时命中的远程跟踪分支（例如 origin/main），只用于提示。
+    pub published_refs: Vec<String>,
+    pub note: String,
+}
+
+/// 交互式变基的一步：pick | reword | squash | fixup | drop，加可选新说明。
+/// 说明写在一组（pick/reword 加其后连续的 squash/fixup）的第一步上，作为这一组最终提交的说明。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebaseStep {
+    pub oid: String,
+    pub action: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// 交互式变基的结果：完成或停在冲突上（completed = false，走现有合并界面继续/中止）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveRebaseResult {
+    pub generation: u64,
+    pub completed: bool,
+    pub previous_head: String,
+    pub head_oid: Option<String>,
+    pub branch: String,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UndoResult {

@@ -892,7 +892,7 @@ fn operation_note(operation: &str, source: Option<&str>, unresolved: u32) -> Str
             format!("正在把 {source} 合并到当前分支。还有 {unresolved} 个未解决冲突，不能完成。中止会撤销合并中的编辑，并恢复合并前的状态。")
         }
         "rebase" if unresolved == 0 => {
-            "正在变基（rebase）。冲突已全部标记，可以继续把尚未进入基底的提交接上去。不会逐条挑选、压缩或改写说明，也不能跳过。中止会让当前分支回到变基前。不会推送。".to_string()
+            "正在变基（rebase）。冲突已全部标记，可以继续应用后续提交；交互式变基会按确认的计划写入说明。不能跳过。中止会让当前分支回到变基前。不会推送。".to_string()
         }
         "rebase" => format!(
             "正在变基（rebase）。还有 {unresolved} 个未解决冲突，不能完成。解决后可以继续，也可以中止回到变基前。不能跳过。"
@@ -1687,6 +1687,13 @@ async fn continue_sequencer(
         .filter(|file| file.staged != ChangeKind::None || file.unstaged != ChangeKind::None)
         .map(|file| file.path.clone())
         .collect();
+    // 本程序按计划发起的交互式变基：不自行提交，交给 `rebase --continue` 按当前指令（改说明/压缩）
+    // 提交暂存内容，说明由编辑器助手按计划写入。
+    let plan_dir = if operation == "rebase" {
+        crate::git::rebase_editor::active_plan_in_guard(guard, git, root).await?
+    } else {
+        None
+    };
     let quiet = run_spec(guard, cached_diff_quiet_command(git, root), false, false).await?;
     if quiet.exit_code > 1 {
         return Err(git_failure(
@@ -1695,7 +1702,7 @@ async fn continue_sequencer(
             "无法确认暂存内容，未继续。",
         ));
     }
-    if quiet.exit_code == 1 {
+    if quiet.exit_code == 1 && plan_dir.is_none() {
         let committed = run_spec(guard, commit_no_edit_command(git, root), true, false).await?;
         if committed.exit_code != 0 {
             let text = command_text(&committed).to_ascii_lowercase();
@@ -1745,9 +1752,17 @@ async fn continue_sequencer(
             ))
         }
     };
-    let output = run_spec(guard, command, true, false).await?;
+    let output = match plan_dir.as_deref() {
+        Some(plan_dir) => {
+            crate::git::rebase_editor::run_with_editor(guard, backend, command, plan_dir).await?
+        }
+        None => run_spec(guard, command, true, false).await?,
+    };
     let after = status_in_guard(guard, backend, git, root).await?;
     let after_op = operation_in_guard(guard, git, root, &after).await?;
+    if after_op == "none" && plan_dir.is_some() {
+        crate::git::rebase_editor::remove_plan_in_guard(guard, git, root).await?;
+    }
     if after_op == "none" && output.exit_code == 0 {
         if matches!(operation, "cherry-pick" | "revert")
             && sequencer_todo_pending(guard, git, root, operation).await?
@@ -1813,7 +1828,7 @@ fn continue_summary(operation: &str) -> String {
     }
 }
 
-fn classified_git(code: &str, output: &ProcessOutput, fallback: &str) -> AppError {
+pub(crate) fn classified_git(code: &str, output: &ProcessOutput, fallback: &str) -> AppError {
     let text = command_text(output);
     if let Some(problem) = classify_problem(&text) {
         return problem_error(problem, &text);
@@ -1889,6 +1904,10 @@ async fn abort_in_guard(
     }
     let refreshed = status_in_guard(guard, backend, git, root).await?;
     let after_op = operation_in_guard(guard, git, root, &refreshed).await?;
+    if operation == "rebase" && after_op == "none" {
+        // 交互式变基的计划只服务这一次变基：中止后一并清理。
+        crate::git::rebase_editor::remove_plan_in_guard(guard, git, root).await?;
+    }
     if after_op != "none" {
         return Err(AppError::new(
             "merge_abort_failed",
@@ -3780,7 +3799,7 @@ fn parse_remote_refs(bytes: &[u8], remote: &str) -> Result<Vec<String>, ()> {
     Ok(refs)
 }
 
-fn parse_push_reflog(bytes: &[u8], oid: &str) -> Result<bool, ()> {
+pub(crate) fn parse_push_reflog(bytes: &[u8], oid: &str) -> Result<bool, ()> {
     if bytes.is_empty() {
         return Ok(false);
     }

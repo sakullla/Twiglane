@@ -24,7 +24,8 @@ export type TaskModal =
   | "publish"
   | "changeRequest"
   | "forcePush"
-  | "reflog";
+  | "reflog"
+  | "interactiveRebase";
 
 /** 独立只读对比的引用类别：区分本地分支、远程分支、标签与游离 HEAD。 */
 export type CompareRefKind = "local" | "remote" | "tag" | "head";
@@ -1499,6 +1500,48 @@ export interface ReflogRestoreResult {
   previousHead: string;
   headOid: string;
   branch: string;
+  snapshot: StatusSnapshot;
+}
+
+/** 交互式变基计划里的一条提交（由旧到新，即应用顺序）。 */
+export interface RebasePlanCommit {
+  oid: string;
+  summary: string;
+  /** 完整提交说明，用于改说明与压缩时预填。 */
+  message: string;
+  authorName: string;
+  authoredAt: number;
+}
+
+/** 交互式变基计划：base..HEAD 的提交，以及是否已推送（只看本地远程跟踪记录）。 */
+export interface InteractiveRebasePlan {
+  generation: number;
+  base: string;
+  headOid: string;
+  branch: string;
+  commits: RebasePlanCommit[];
+  published: boolean;
+  publishedRefs: string[];
+  note: string;
+}
+
+export type RebaseAction = "pick" | "reword" | "squash" | "fixup" | "drop";
+
+/** 交互式变基的一步；message 只写在一组（pick/reword 加其后的 squash/fixup）的第一步上。 */
+export interface RebaseStep {
+  oid: string;
+  action: RebaseAction;
+  message?: string | null;
+}
+
+/** 交互式变基结果：completed 为 false 时停在冲突或暂停上，走现有合并界面继续/中止。 */
+export interface InteractiveRebaseResult {
+  generation: number;
+  completed: boolean;
+  previousHead: string;
+  headOid: string | null;
+  branch: string;
+  note: string;
   snapshot: StatusSnapshot;
 }
 

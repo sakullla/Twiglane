@@ -175,6 +175,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-reflog-list",
         "allow-reflog-restore-preview",
         "allow-reflog-restore",
+        "allow-interactive-rebase-plan",
+        "allow-interactive-rebase-start",
         "allow-amend-commit",
         "allow-discard-changes",
         "allow-set-theme",

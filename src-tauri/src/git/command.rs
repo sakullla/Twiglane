@@ -1830,6 +1830,60 @@ pub fn rebase_abort_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>)
     (git.to_path_buf(), args)
 }
 
+/// 交互式变基：唯一带 `-i` 的序列命令。待办清单与提交说明由本程序的编辑器助手按确认过的计划写入（见
+/// `rebase_editor`）。关掉 autosquash/autostash，并在 Git 支持时关掉 update-refs，只改写当前分支。
+/// `base` 由调用方校验为完整提交标识。不跳过、不推送。
+pub fn interactive_rebase_command(
+    git: &Path,
+    root: &Path,
+    base: &str,
+    no_update_refs: bool,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("rebase"),
+        OsString::from("--interactive"),
+        OsString::from("--no-autosquash"),
+        OsString::from("--no-autostash"),
+    ]);
+    if no_update_refs {
+        args.push(OsString::from("--no-update-refs"));
+    }
+    args.push(OsString::from(base));
+    (git.to_path_buf(), args)
+}
+
+/// 交互式变基计划的提交：`%H \x1f %P \x1f %an \x1f %at \x1f %B \x1e`，由新到旧。只读。
+pub fn interactive_rebase_log_command(
+    git: &Path,
+    root: &Path,
+    range: &str,
+    limit: usize,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from("--topo-order"),
+        OsString::from(format!("--max-count={limit}")),
+        OsString::from("--format=%H%x1f%P%x1f%an%x1f%at%x1f%B%x1e"),
+        OsString::from(range),
+        OsString::from("--"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 各远程上与当前分支同名的远程跟踪引用（`refs/remotes/*/<branch>`）。只读，用于查本地推送记录。
+pub fn remote_branch_refs_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(refname)"),
+        OsString::from(format!("refs/remotes/*/{branch}")),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 pub fn cherry_pick_continue_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([OsString::from("cherry-pick"), OsString::from("--continue")]);
@@ -2437,6 +2491,7 @@ mod tests {
             revert_args.1.clone(),
             revert_continue_command(git, root).1,
             revert_abort_command(git, root).1,
+            interactive_rebase_log_command(git, root, "a..b", 201).1,
         ] {
             assert!(!sequencer.iter().any(|arg| {
                 let text = arg.to_string_lossy();
@@ -2446,6 +2501,27 @@ mod tests {
                     || text == "--squash"
                     || text == "squash"
             }));
+        }
+        // 只有交互式变基命令本身被豁免 `--interactive`：它仍不得跳过、执行命令、自动压缩、自动临时保存或强推。
+        for update_refs in [true, false] {
+            let interactive = interactive_rebase_command(git, root, &"c".repeat(40), update_refs).1;
+            assert!(interactive.iter().any(|arg| arg == "--interactive"));
+            assert!(interactive.iter().any(|arg| arg == "--no-autosquash"));
+            assert!(interactive.iter().any(|arg| arg == "--no-autostash"));
+            assert_eq!(interactive.iter().any(|arg| arg == "--no-update-refs"), update_refs);
+            assert_eq!(interactive.last().unwrap(), &OsString::from("c".repeat(40)));
+            assert!(!interactive.iter().any(|arg| {
+                let text = arg.to_string_lossy();
+                text == "--skip"
+                    || text.starts_with("--exec")
+                    || text == "-x"
+                    || text == "--autosquash"
+                    || text == "--autostash"
+                    || text == "--root"
+                    || text == "--update-refs"
+                    || text == "--edit-todo"
+            }));
+            assert_no_force(&interactive);
         }
         let reset_args = reset_soft_command(git, root, "abc123").1;
         assert!(reset_args.iter().any(|arg| arg == "--soft"));

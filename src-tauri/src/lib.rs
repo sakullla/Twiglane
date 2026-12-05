@@ -10,6 +10,7 @@ mod redact;
 mod remote_ssh;
 #[doc(hidden)]
 pub use remote_ssh::handle_ssh_host_key_callback;
+pub use git::rebase_editor::handle_rebase_editor;
 mod remote_ssh_sync;
 mod remote_worktree;
 mod remote_provision;
@@ -283,6 +284,8 @@ pub fn run() {
             reflog_list,
             reflog_restore_preview,
             reflog_restore,
+            interactive_rebase_plan,
+            interactive_rebase_start,
             amend_commit,
             discard_changes,
             set_theme,
@@ -2697,6 +2700,42 @@ async fn reflog_restore(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+async fn interactive_rebase_plan(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    base: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::InteractiveRebasePlan, AppError> {
+    crate::git::rebase_editor::interactive_rebase_plan(state.inner(), &path, &base, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+#[allow(clippy::too_many_arguments)]
+async fn interactive_rebase_start(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    base: String,
+    expected_head: String,
+    steps: Vec<crate::model::RebaseStep>,
+    allow_published: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::InteractiveRebaseResult, AppError> {
+    crate::git::rebase_editor::interactive_rebase_start(
+        state.inner(),
+        &path,
+        &base,
+        &expected_head,
+        &steps,
+        allow_published,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "camelCase")]
 #[allow(clippy::too_many_arguments)]
 async fn amend_commit(
     state: State<'_, Arc<Backend>>,
@@ -3632,6 +3671,8 @@ two
             "reflog_list",
             "reflog_restore_preview",
             "reflog_restore",
+            "interactive_rebase_plan",
+            "interactive_rebase_start",
             "discard_changes",
         ] {
             let payload = payload_after(command);

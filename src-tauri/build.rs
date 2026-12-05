@@ -193,6 +193,8 @@ fn main() {
             "reflog_list",
             "reflog_restore_preview",
             "reflog_restore",
+            "interactive_rebase_plan",
+            "interactive_rebase_start",
             "amend_commit",
             "discard_changes",
             "set_theme",

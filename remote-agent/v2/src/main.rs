@@ -71,6 +71,8 @@ pub const AGENT_NAME: &str = "twiglane-agent/2";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
+    // 交互式变基时 Git 把本程序当作编辑器调用：与桌面同一份助手，处理完即退出。
+    git::rebase_editor::handle_rebase_editor();
     let args: Vec<String> = std::env::args().skip(1).collect();
     for arg in &args {
         match arg.as_str() {

@@ -118,6 +118,8 @@
     onBlame?: (path: string, revision: string | null, line: number | null, label: string) => void;
     /** 历史工具栏菜单「操作记录…」：由外壳打开 HEAD 操作记录；不传时不显示入口。 */
     onOpenReflog?: () => void;
+    /** 提交右键「从这里交互式变基…」：由外壳打开编辑窗口（起点为所选提交的父提交）；不传时不显示入口。 */
+    onInteractiveRebase?: (commit: HistoryCommit) => void;
   }
 
   const pageReads = new LatestReadQueue();
@@ -199,6 +201,7 @@
     onHunkNav,
     onActivity,
     onOpenReflog,
+    onInteractiveRebase,
     paneHead,
     paneResizer,
     branchGroups = true,
@@ -314,6 +317,17 @@
     return undefined;
   }
 
+  /** 交互式变基从所选提交（含）开始改写当前分支；根提交和游离/未出生分支没有可用入口。 */
+  function interactiveRebaseReason(commit: HistoryCommit): string | undefined {
+    const write = writeReason();
+    if (write) return write;
+    if (opened.snapshot.branch.detached) return "请先切换到本地分支";
+    if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return "当前分支还没有提交";
+    if (commit.parents.length === 0) return "根提交没有父提交，不能作为交互式变基的起点";
+    if (commit.parents.length > 1) return "合并提交不能作为交互式变基的起点";
+    return undefined;
+  }
+
   function orderedSelection(ids: string[]): string[] {
     const chosen = new Set(ids);
     return commits.filter((commit) => chosen.has(commit.oid)).map((commit) => commit.oid);
@@ -389,6 +403,15 @@
             run: () => void recovery.undoLatest(commit.oid),
           },
           ...(amendEntry ? [amendEntry] : []),
+          ...(onInteractiveRebase
+            ? [{
+                id: "interactive-rebase",
+                label: "从这里交互式变基…",
+                icon: "list",
+                disabledReason: interactiveRebaseReason(commit),
+                run: () => onInteractiveRebase?.(commit),
+              } satisfies ContextMenuEntry]
+            : []),
           {
             id: "branch",
             label: "从此提交新建分支",

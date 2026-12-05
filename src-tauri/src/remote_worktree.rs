@@ -697,6 +697,10 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "reflog_same" => "当前分支已经在这个提交上，不需要恢复。",
         "reflog_target" => "这条记录指向的提交已不存在或无效，未恢复。",
         "reflog_failed" => "Git 没有完成恢复，当前分支与工作区保持原样。",
+        "submodule_dirty" => "子模块内有未提交的修改。请先在子模块里提交或临时保存，未更新。",
+        "submodule_conflict" => "子模块处于合并冲突。请先解决冲突，未更新。",
+        "submodule_missing" => "所选路径不是这个仓库的子模块，未更新。请刷新后重试。",
+        "submodule_failed" => "子模块没有完成初始化或更新。已检出的文件以刷新后的状态为准。",
         "rebase_dirty" => "暂存区或工作区有未提交改动。请先提交或临时保存，未开始变基。",
         "rebase_detached" => "当前不在本地分支上（游离 HEAD），未开始变基。",
         "rebase_head_changed" => "当前提交在预览后已经变化，未开始变基。请重新打开交互式变基核对。",
@@ -2010,6 +2014,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "forcePushPreview",
     "pullConfigHint",
     "remoteRemovePreview",
+    "submoduleList",
     "stashState",
     "mergePreview",
     "mergeSession",
@@ -2062,6 +2067,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "remoteRemove",
     "remoteSetPushUrl",
     "fetch",
+    "submoduleUpdate",
     "pull",
     "push",
     "resumePush",
@@ -2106,6 +2112,8 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "reflogRestore",
     "interactiveRebasePlan",
     "interactiveRebaseStart",
+    "submoduleList",
+    "submoduleUpdate",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2693,6 +2701,10 @@ fn definitive_error(code: &str) -> bool {
             | "reflog_same"
             | "reflog_target"
             | "reflog_failed"
+            // 子模块更新前的核对拒绝：没有运行 submodule update。
+            | "submodule_dirty"
+            | "submodule_conflict"
+            | "submodule_missing"
             // 交互式变基在写锁内复查后整体拒绝，或 Git 已放弃变基：都表示没有改写提交。
             | "rebase_dirty"
             | "rebase_detached"
@@ -3649,6 +3661,25 @@ input.on("line", line => {
         assert_eq!(required.code, "unsupported_op");
         assert_eq!(remote_error("lease_rejected").code, "lease_rejected");
         assert!(remote_error("lease_rejected").message.contains("未覆盖"));
+    }
+
+    #[test]
+    fn submodule_ops_are_optional_bridge_capabilities() {
+        assert!(matches!(bridge_kind("submoduleList"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("submoduleUpdate"), Ok(BridgeKind::Write)));
+        for op in ["submoduleList", "submoduleUpdate"] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported");
+        }
+        for code in ["submodule_dirty", "submodule_conflict", "submodule_missing"] {
+            let mapped = remote_error(code);
+            assert_eq!(mapped.code, code, "{code} 保留原分类");
+            assert!(mapped.message.contains("未更新"), "{code}: {}", mapped.message);
+            assert!(definitive_error(code), "{code} 表示没有运行更新");
+        }
+        // 更新命令已经运行过：结果以刷新后为准，不算明确未执行。
+        assert!(!definitive_error("submodule_failed"));
     }
 
     #[test]

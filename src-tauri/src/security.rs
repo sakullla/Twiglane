@@ -120,6 +120,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-remove-remote",
         "allow-set-remote-push-url",
         "allow-fetch-remote",
+        "allow-submodule-list",
+        "allow-submodule-update",
         "allow-fetch-branches",
         "allow-pull-fast-forward",
         "allow-push-branch",

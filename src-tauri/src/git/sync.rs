@@ -14,7 +14,7 @@ use crate::error::{AppError, SyncEffect};
 use crate::git::advice::{classify_problem, problem_error, remote_timeout, GitProblem};
 use crate::git::changes::commit_index;
 use crate::git::command::{
-    branch_list_command, check_branch_command, credential_approve_command, credential_helper_command, merged_branches_command, clone_command, create_branch_at_command,
+    branch_list_command, check_branch_command, credential_approve_command, credential_helper_command, merged_branches_command, clone_command_with, create_branch_at_command,
     create_branch_command, delete_branch_command, delete_remote_branch_command,
     fetch_command, publish_command, pull_ff_command, push_command, remote_names_command,
     push_to_remote_command, push_to_upstream_command,
@@ -25,7 +25,8 @@ use crate::git::command::{
     pull_rebase_config_command, unpushed_tips_command,
     rename_branch_command, worktree_add_command,
     set_upstream_to_command, status_command, switch_command, switch_track_as_command,
-    switch_track_command,
+    switch_track_command, submodule_dirty_command, submodule_status_command,
+    submodule_update_command,
 };
 use crate::git::credential::{approve_input, auth_env, auth_target_in, sync_auth_env, HttpCredential};
 use crate::git::gate::action_key;
@@ -47,6 +48,7 @@ fn sync_readback(error: AppError) -> AppError {
     error.after_sync_effect(SyncEffect::Completed)
 }
 
+#[cfg(test)]
 pub async fn clone_repository(
     backend: &Backend,
     url: &str,
@@ -55,9 +57,23 @@ pub async fn clone_repository(
     credential: Option<&HttpCredential>,
     request_id: u64,
 ) -> Result<CloneResult, AppError> {
-    clone_repository_in(backend, url, parent, name, credential, request_id, None).await
+    clone_repository_in(backend, url, parent, name, credential, request_id, None, false).await
 }
 
+/// 克隆并按需同时初始化子模块（`--recurse-submodules`）。子模块访问同一主机时沿用这组一次性凭据。
+pub async fn clone_repository_with_submodules(
+    backend: &Backend,
+    url: &str,
+    parent: &str,
+    name: &str,
+    credential: Option<&HttpCredential>,
+    request_id: u64,
+    recurse_submodules: bool,
+) -> Result<CloneResult, AppError> {
+    clone_repository_in(backend, url, parent, name, credential, request_id, None, recurse_submodules).await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn clone_repository_in(
     backend: &Backend,
     url: &str,
@@ -66,6 +82,7 @@ pub(crate) async fn clone_repository_in(
     credential: Option<&HttpCredential>,
     request_id: u64,
     pinned: Option<Arc<PinnedDirectory>>,
+    recurse_submodules: bool,
 ) -> Result<CloneResult, AppError> {
     validate_remote_url(url)?;
     let auth = match credential {
@@ -90,7 +107,7 @@ pub(crate) async fn clone_repository_in(
         .enter(action_key("clone", &destination.to_string_lossy()))?;
     let git = require_git(backend).await?;
     let working_path = if pinned.is_some() { Path::new(".") } else { &destination };
-    let (program, args) = clone_command(&git.path, url, working_path);
+    let (program, args) = clone_command_with(&git.path, url, working_path, recurse_submodules);
     let key = destination.to_string_lossy().into_owned();
     let scheduled = match backend
         .scheduler
@@ -770,6 +787,72 @@ pub async fn fetch_remote(
     let result = async {
         let generation = fetch_refs(backend, &root, generation, request_id, auth, internal_request_id()).await?;
         settle_read!(backend, &root, generation, |current| snapshot_at(
+            backend, &root, current, internal_request_id()
+        ).await).map_err(sync_readback)
+    }.await;
+    settle_credential(backend, &root, credential, result).await
+}
+
+/// 初始化并更新所选子模块：与获取同走可取消的远程写入，HTTP(S) 认证失败时可就地登录重试。
+/// 先在同步锁内核对：路径必须是子模块、不处于冲突、子模块内没有未提交修改，任一不满足都
+/// 整体拒绝，不运行 `submodule update`，也不覆盖任何文件。
+pub async fn submodule_update(
+    backend: &Backend,
+    path: &str,
+    paths: &[String],
+    generation: u64,
+    request_id: u64,
+    credential: Option<&HttpCredential>,
+) -> Result<StatusSnapshot, AppError> {
+    let auth = sync_auth_env(credential)?;
+    let root = repo_root(path)?;
+    let key = repo_key(&root);
+    let _guard = backend.actions.enter(action_key("sync", &key))?;
+    let result = async {
+        let git = require_git(backend).await?;
+        let (program, args) = submodule_status_command(&git.path, &root);
+        let listed = read_repo(backend, &root, generation, request_id, program, args).await?;
+        if listed.output.exit_code != 0 {
+            return Err(git_failure(
+                "submodule_failed",
+                &listed.output,
+                "无法读取子模块状态，未更新。",
+            )
+            .with_generation(listed.generation));
+        }
+        let list = crate::git::submodule::parse_submodule_status(&String::from_utf8_lossy(&listed.output.stdout));
+        let candidates: Vec<PathBuf> = paths.iter().filter_map(|path| crate::git::ops::safe_relative(path).ok()).collect();
+        let (program, args) = submodule_dirty_command(&git.path, &root, &candidates);
+        let dirty = read_repo(backend, &root, listed.generation, internal_request_id(), program, args).await?;
+        if dirty.output.exit_code != 0 {
+            return Err(git_failure(
+                "submodule_failed",
+                &dirty.output,
+                "无法核对子模块内的修改，未更新。",
+            )
+            .with_generation(dirty.generation));
+        }
+        let targets = crate::git::submodule::check_update_targets(paths, &list, &dirty.output.stdout)
+            .map_err(|error| error.with_generation(dirty.generation))?;
+        let (program, args) = submodule_update_command(&git.path, &root, &targets);
+        let scheduled = remote_write_repo_env(
+            backend,
+            &root,
+            dirty.generation,
+            internal_request_id(),
+            program,
+            args,
+            auth,
+        )
+        .await?;
+        if scheduled.output.exit_code != 0 {
+            return Err(finish_remote(
+                "submodule_failed",
+                &scheduled,
+                "子模块没有完成初始化或更新。已检出的文件以刷新后的状态为准。",
+            ));
+        }
+        settle_read!(backend, &root, scheduled.generation, |current| snapshot_at(
             backend, &root, current, internal_request_id()
         ).await).map_err(sync_readback)
     }.await;
@@ -6407,6 +6490,218 @@ mod tests {
         git(&work, &["config", "pull.rebase", "false"]);
         let hint = pull_config_hint(&backend, &opened.summary.path, hint.generation, 4).await.unwrap();
         assert_eq!(hint.integration.as_deref(), Some("merge"));
+    }
+
+    /// 测试里的子模块地址是本机路径：Git 默认不让子模块走 file 协议，只在测试进程里放开。
+    fn submodule_backend(fixture: &crate::test_support::GitFixture) -> Backend {
+        fixture.backend_with_extra_env(vec![
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "protocol.file.allow".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "always".into()),
+        ])
+    }
+
+    /// lib：main 上 c1 → c2，side 分支从 c1 分出 c3。super 记录 lib 的 c1。
+    fn seed_submodule(fixture: &crate::test_support::GitFixture) -> (PathBuf, [String; 3]) {
+        let lib = fixture.repo("lib");
+        git(&lib, &["init", "-b", "main"]);
+        fs::write(lib.join("a.txt"), "one\n").unwrap();
+        git(&lib, &["add", "--", "a.txt"]);
+        git(&lib, &["commit", "-m", "one"]);
+        let c1 = git_text(&lib, &["rev-parse", "HEAD"]);
+        fs::write(lib.join("a.txt"), "two\n").unwrap();
+        git(&lib, &["commit", "-am", "two"]);
+        let c2 = git_text(&lib, &["rev-parse", "HEAD"]);
+        git(&lib, &["checkout", "-q", "-b", "side", &c1]);
+        fs::write(lib.join("a.txt"), "three\n").unwrap();
+        git(&lib, &["commit", "-am", "three"]);
+        let c3 = git_text(&lib, &["rev-parse", "HEAD"]);
+        git(&lib, &["checkout", "-q", "main"]);
+        let sup = fixture.repo("super");
+        git(&sup, &["init", "-b", "main"]);
+        fs::write(sup.join("readme.txt"), "super\n").unwrap();
+        git(&sup, &["add", "--", "readme.txt"]);
+        git(&sup, &["commit", "-m", "base"]);
+        git(&sup, &["-c", "protocol.file.allow=always", "submodule", "add", "--", repo_key(&lib).as_str(), "libs/lib"]);
+        git(&sup.join("libs/lib"), &["checkout", "-q", &c1]);
+        git(&sup, &["add", "--", "libs/lib"]);
+        git(&sup, &["commit", "-m", "add lib"]);
+        (sup, [c1, c2, c3])
+    }
+
+    fn submodule_states(list: &crate::model::SubmoduleList) -> Vec<(String, crate::model::SubmoduleState, String)> {
+        list.entries.iter().map(|entry| (entry.path.clone(), entry.state, entry.oid.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn submodules_are_listed_updated_and_diffed_with_their_commits() {
+        use crate::git::submodule::submodule_list;
+        use crate::model::SubmoduleState::*;
+        let fixture = crate::test_support::git_fixture("submodule-flow");
+        let backend = submodule_backend(&fixture);
+        let (sup, [c1, c2, c3]) = seed_submodule(&fixture);
+        let parent = fixture.repo("clones");
+
+        // 普通克隆：子模块未初始化。
+        let cloned = clone_repository_with_submodules(&backend, &repo_key(&sup), &repo_key(&parent), "plain", None, 1, false)
+            .await
+            .unwrap();
+        let work = PathBuf::from(&cloned.path);
+        let list = submodule_list(&backend, &cloned.path, cloned.opened.generation, 2).await.unwrap();
+        assert_eq!(submodule_states(&list), [("libs/lib".to_string(), Uninitialized, c1.clone())]);
+        assert!(!work.join("libs/lib/a.txt").exists());
+
+        // 初始化并更新：检出记录的提交。
+        let updated = submodule_update(&backend, &cloned.path, &["libs/lib".to_string()], list.generation, 3, None)
+            .await
+            .unwrap();
+        assert!(updated.files.is_empty(), "{:?}", updated.files);
+        let list = submodule_list(&backend, &cloned.path, updated.generation, 4).await.unwrap();
+        assert_eq!(submodule_states(&list), [("libs/lib".to_string(), CheckedOut, c1.clone())]);
+        assert_eq!(fs::read_to_string(work.join("libs/lib/a.txt")).unwrap(), "one\n");
+
+        // 子模块里检出别的提交：状态标出指针变化，差异给出新旧提交。
+        git(&work.join("libs/lib"), &["checkout", "-q", &c2]);
+        let status = refresh_status(&backend, &cloned.path, backend.scheduler.current_generation(&cloned.path), 5).await.unwrap();
+        let change = status.files.iter().find(|file| file.path == "libs/lib").expect("gitlink row");
+        assert_eq!(change.submodule, Some(crate::model::SubmoduleChange { commit_changed: true, modified: false, untracked: false }));
+        let list = submodule_list(&backend, &cloned.path, status.generation, 6).await.unwrap();
+        assert_eq!(submodule_states(&list), [("libs/lib".to_string(), PointerChanged, c2.clone())]);
+        let diff = crate::git::changes::load_diff(&backend, &cloned.path, "libs/lib", None, false, list.generation, 7, 0, 1000)
+            .await
+            .unwrap();
+        let gitlink = diff.submodule.expect("gitlink diff");
+        assert_eq!((gitlink.old_oid.as_deref(), gitlink.new_oid.as_deref(), gitlink.dirty), (Some(c1.as_str()), Some(c2.as_str()), false));
+        assert!(diff.summary.contains(&c1[..8]) && diff.summary.contains(&c2[..8]), "{}", diff.summary);
+
+        // 子模块内有未提交修改：拒绝更新，不覆盖文件，也不移动子模块的提交。
+        fs::write(work.join("libs/lib/a.txt"), "local\n").unwrap();
+        let status = refresh_status(&backend, &cloned.path, backend.scheduler.current_generation(&cloned.path), 8).await.unwrap();
+        let change = status.files.iter().find(|file| file.path == "libs/lib").unwrap();
+        assert!(change.submodule.is_some_and(|sub| sub.modified && sub.commit_changed));
+        let refused = submodule_update(&backend, &cloned.path, &["libs/lib".to_string()], status.generation, 9, None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "submodule_dirty", "{}", refused.message);
+        assert_eq!(fs::read_to_string(work.join("libs/lib/a.txt")).unwrap(), "local\n");
+        assert_eq!(git_text(&work.join("libs/lib"), &["rev-parse", "HEAD"]), c2);
+
+        // 放弃修改后再更新：回到记录的提交。
+        git(&work.join("libs/lib"), &["checkout", "--", "a.txt"]);
+        let generation = backend.scheduler.current_generation(&cloned.path);
+        let updated = submodule_update(&backend, &cloned.path, &["libs/lib".to_string()], generation, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(git_text(&work.join("libs/lib"), &["rev-parse", "HEAD"]), c1);
+        assert!(updated.files.is_empty(), "{:?}", updated.files);
+        let missing = submodule_update(&backend, &cloned.path, &["readme.txt".to_string()], updated.generation, 11, None)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "submodule_missing");
+
+        // 两边把子模块指到分叉的提交再合并：子模块处于冲突，更新被拒绝。
+        git(&work, &["checkout", "-q", "-b", "x"]);
+        git(&work.join("libs/lib"), &["checkout", "-q", &c2]);
+        git(&work, &["commit", "-qam", "to c2"]);
+        git(&work, &["checkout", "-q", "main"]);
+        git(&work.join("libs/lib"), &["checkout", "-q", &c3]);
+        git(&work, &["commit", "-qam", "to c3"]);
+        let merged = Command::new(crate::test_support::system_git())
+            .current_dir(&work)
+            .args(["merge", "--no-edit", "x"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            .output()
+            .unwrap();
+        assert!(!merged.status.success());
+        let status = refresh_status(&backend, &cloned.path, backend.scheduler.current_generation(&cloned.path), 12).await.unwrap();
+        let list = submodule_list(&backend, &cloned.path, status.generation, 13).await.unwrap();
+        assert_eq!(list.entries[0].state, Conflict);
+        let conflict = submodule_update(&backend, &cloned.path, &["libs/lib".to_string()], list.generation, 14, None)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, "submodule_conflict");
+
+        // 克隆时勾选同时初始化子模块：克隆完就是已检出。
+        let recursive = clone_repository_with_submodules(&backend, &repo_key(&sup), &repo_key(&parent), "recursive", None, 15, true)
+            .await
+            .unwrap();
+        let list = submodule_list(&backend, &recursive.path, recursive.opened.generation, 16).await.unwrap();
+        assert_eq!(submodule_states(&list), [("libs/lib".to_string(), CheckedOut, c1.clone())]);
+        assert_eq!(fs::read_to_string(PathBuf::from(&recursive.path).join("libs/lib/a.txt")).unwrap(), "one\n");
+    }
+
+    #[tokio::test]
+    async fn submodule_update_over_http_asks_for_login_and_retries_with_one_shot_credential() {
+        let fixture = crate::test_support::git_fixture("submodule-http");
+        let backend = fixture.backend();
+        let (origin, _work) = seed_bare(&fixture);
+        fs::rename(&origin, fixture.path().join("lib.git")).unwrap();
+        let oid = git_text(fixture.path(), &["--git-dir", "lib.git", "rev-parse", "main"]);
+        let (port, seen) = serve_git_http(fixture.path().to_path_buf(), "alice", "s3cret-token");
+        let sup = fixture.repo("super");
+        git(&sup, &["init", "-b", "main"]);
+        fs::write(
+            sup.join(".gitmodules"),
+            format!("[submodule \"lib\"]\n\tpath = lib\n\turl = http://127.0.0.1:{port}/lib.git\n"),
+        )
+        .unwrap();
+        git(&sup, &["add", "--", ".gitmodules"]);
+        git(&sup, &["update-index", "--add", "--cacheinfo", &format!("160000,{oid},lib")]);
+        git(&sup, &["commit", "-m", "lib"]);
+        let opened = add_repository(&backend, &repo_key(&sup), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+        let target = Some(AuthTarget { scheme: "http".into(), host: format!("127.0.0.1:{port}") });
+
+        let plain = submodule_update(&backend, &path, &["lib".to_string()], opened.generation, 2, None).await.unwrap_err();
+        assert_eq!(plain.code, "auth", "{}", plain.message);
+        assert_eq!(plain.auth_target.as_deref(), target.as_ref());
+
+        let right = HttpCredential { username: "alice".into(), password: "s3cret-token".into(), remember: false, target };
+        let generation = backend.scheduler.current_generation(&path);
+        submodule_update(&backend, &path, &["lib".to_string()], generation, 3, Some(&right)).await.unwrap();
+        assert_eq!(fs::read_to_string(sup.join("lib/file.txt")).unwrap(), "base\n");
+        assert!(seen.lock().unwrap().iter().any(|header| header.starts_with("Basic ")));
+        let list = crate::git::submodule::submodule_list(&backend, &path, backend.scheduler.current_generation(&path), 4)
+            .await
+            .unwrap();
+        assert_eq!(list.entries[0].state, crate::model::SubmoduleState::CheckedOut);
+        for config in [sup.join(".git/config"), sup.join(".git/modules/lib/config")] {
+            assert!(!fs::read_to_string(&config).unwrap().contains("s3cret-token"), "{}", config.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn submodule_update_is_cancelled_through_the_remote_channel() {
+        let fixture = crate::test_support::git_fixture("submodule-cancel");
+        let backend = Arc::new(fixture.backend());
+        // 一个只接受连接、从不应答的地址：更新会一直等远程，直到被取消。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _hold = std::thread::spawn(move || {
+            let streams: Vec<_> = listener.incoming().take(4).filter_map(Result::ok).collect();
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            drop(streams);
+        });
+        let sup = fixture.repo("super");
+        git(&sup, &["init", "-b", "main"]);
+        fs::write(sup.join(".gitmodules"), format!("[submodule \"lib\"]\n\tpath = lib\n\turl = http://127.0.0.1:{port}/lib.git\n")).unwrap();
+        git(&sup, &["add", "--", ".gitmodules"]);
+        git(&sup, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,lib"]);
+        git(&sup, &["commit", "-m", "lib"]);
+        let opened = add_repository(&backend, &repo_key(&sup), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+        let task = {
+            let backend = Arc::clone(&backend);
+            let path = path.clone();
+            tokio::spawn(async move {
+                submodule_update(&backend, &path, &["lib".to_string()], opened.generation, 2, None).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        cancel_remote(&backend, &path).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
+        assert_eq!(result.unwrap_err().code, "cancelled");
     }
 }
 

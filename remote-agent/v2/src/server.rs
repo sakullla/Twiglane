@@ -126,6 +126,7 @@ enum WriteOp {
     RemoteRemove,
     RemoteSetPushUrl,
     Fetch,
+    SubmoduleUpdate,
     FetchBranches,
     Pull,
     Push,
@@ -184,6 +185,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::RemoteRemove,
     WriteOp::RemoteSetPushUrl,
     WriteOp::Fetch,
+    WriteOp::SubmoduleUpdate,
     WriteOp::FetchBranches,
     WriteOp::Pull,
     WriteOp::Push,
@@ -222,6 +224,7 @@ impl WriteOp {
         matches!(
             self,
             Self::Fetch
+                | Self::SubmoduleUpdate
                 | Self::FetchBranches
                 | Self::AssociateUpstream
                 | Self::BranchUpdate
@@ -261,6 +264,7 @@ impl WriteOp {
             Self::RemoteRemove => "remoteRemove",
             Self::RemoteSetPushUrl => "remoteSetPushUrl",
             Self::Fetch => "fetch",
+            Self::SubmoduleUpdate => "submoduleUpdate",
             Self::FetchBranches => "fetchBranches",
             Self::Pull => "pull",
             Self::Push => "push",
@@ -612,6 +616,7 @@ impl Context {
             "reflogRestorePreview" => self.reflog_restore_preview(&request.fields, cancel).await,
             "interactiveRebasePlan" => self.interactive_rebase_plan(&request.fields, cancel).await,
             "pullConfigHint" => self.pull_config_hint(&request.fields, cancel).await,
+            "submoduleList" => self.submodule_list(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
@@ -1346,6 +1351,20 @@ impl Context {
         let list = reflog::reflog_list(&self.backend, &session.key, generation, internal_request_id()).await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "reflog": list }))
+    }
+
+    /// 子模块列表：只读，顶层子模块与状态。
+    async fn submodule_list(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let list = crate::git::submodule::submodule_list(&self.backend, &session.key, generation, internal_request_id()).await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "submodules": list }))
     }
 
     /// 交互式变基计划：只读，`base..HEAD` 的提交与是否已推送（只看本地记录，不联网）。
@@ -2754,6 +2773,19 @@ impl Context {
                 } else {
                     sync::fetch_remote(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?
                 };
+                Ok(("snapshot".to_string(), to_value(snapshot)?))
+            }
+            WriteOp::SubmoduleUpdate => {
+                let paths = string_list_field(fields, "paths")?;
+                let snapshot = sync::submodule_update(
+                    backend,
+                    path,
+                    &paths,
+                    generation,
+                    request_id,
+                    credential_field(fields)?.as_ref(),
+                )
+                .await?;
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::FetchBranches => {

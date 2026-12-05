@@ -165,6 +165,36 @@ export interface FileChange {
    * 行数只统计重建后的文件，不能当作纯新增，界面必须标出这层语义。
    */
   rebuilt?: boolean;
+  /** 子模块（gitlink）行：指针变化、内部已跟踪文件有修改、内部有未跟踪文件。普通文件缺省。 */
+  submodule?: SubmoduleChange | null;
+}
+
+export interface SubmoduleChange {
+  commitChanged: boolean;
+  modified: boolean;
+  untracked: boolean;
+}
+
+/** 未初始化、已检出、检出的提交与记录不同、合并冲突。 */
+export type SubmoduleState = "uninitialized" | "checkedOut" | "pointerChanged" | "conflict";
+
+export interface SubmoduleEntry {
+  path: string;
+  oid: string;
+  state: SubmoduleState;
+  describe?: string | null;
+}
+
+export interface SubmoduleList {
+  generation: number;
+  entries: SubmoduleEntry[];
+}
+
+/** gitlink 差异：新旧两侧记录的子模块提交。新增没有旧提交，删除没有新提交。 */
+export interface SubmoduleDiff {
+  oldOid: string | null;
+  newOid: string | null;
+  dirty: boolean;
 }
 
 export interface BranchInfo {
@@ -674,6 +704,8 @@ export interface DiffResponse {
    * 缺省表示没有远端层面的限制，按块不可暂存仍按块自身的截断状态说明。
    */
   hunksStageableReason?: string | null;
+  /** 子模块指针（gitlink）差异：显示新旧提交卡片，而不是「Subproject commit」文本。 */
+  submodule?: SubmoduleDiff | null;
 }
 
 export interface CommitResult {

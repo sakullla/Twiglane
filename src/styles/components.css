@@ -760,6 +760,16 @@
 .diff-stats.binary { color: var(--fg-muted); font-family: var(--font); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .empty .binary-size { display: inline-flex; align-items: baseline; gap: var(--space-8); color: var(--fg); font-family: var(--mono); font-size: var(--text-base); font-weight: var(--weight-semibold); }
 .empty .binary-delta { color: var(--fg-muted); font-family: var(--font); font-size: var(--text-sm); font-weight: var(--weight-normal); }
+/* 子模块（gitlink）差异：新旧提交卡片，代替一行「Subproject commit」文本。 */
+.submodule-diff { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-12); padding: var(--space-16); }
+.submodule-diff-head { display: flex; align-items: center; gap: var(--space-8); color: var(--fg); }
+.submodule-diff-path { color: var(--fg-muted); font-family: var(--mono); font-size: var(--text-sm); }
+.submodule-diff-cards { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-12); color: var(--fg-subtle); }
+.submodule-commit { display: flex; flex-direction: column; gap: var(--space-4); min-width: 160px; padding: var(--space-8) var(--space-12); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.submodule-commit.old { border-color: var(--danger-soft); }
+.submodule-commit.new { border-color: var(--accent-soft); }
+.submodule-commit-label { color: var(--fg-subtle); font-size: var(--text-xs); }
+.submodule-commit code { color: var(--fg); font-family: var(--mono); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
 .diff-summary { font-size: var(--text-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 230px; }
 .diff-toolbar .segmented { padding: 2px; border-radius: var(--radius); }
 /* 差异工具条的分段比主体收紧到 22px（工具条高度更紧、与相邻 icon-btn 对齐）：与 24px 的
@@ -2940,6 +2950,17 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 
 /* ---------- 任务文件标签 ---------- */
 .file-tag.rebuilt { background: var(--info-soft); color: var(--info-text); }
+.file-tag.submodule, .tree-tag.submodule { background: var(--accent-soft); color: var(--accent-text); }
+.tree-tag.submodule.attention, .file-tag.submodule.attention { background: var(--warning-soft); color: var(--warning-text); }
+.tree-submodule-action { flex: none; padding: 0 6px; border: 1px solid var(--control-border); border-radius: var(--radius-xs); background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; cursor: pointer; }
+.tree-submodule-action:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.tree-submodule-action:disabled { opacity: 0.5; cursor: default; }
+/* 改动视图顶部的子模块条：只列需要初始化或更新的子模块（它们可能不在改动列表里）。 */
+.submodule-bar { display: flex; flex-direction: column; gap: var(--space-4); margin: var(--space-4) var(--space-8); padding: var(--space-6) var(--space-8); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); font-size: var(--text-xs); }
+.submodule-bar-head { display: flex; align-items: center; gap: var(--space-6); color: var(--fg-muted); }
+.submodule-bar-head .spacer { flex: 1; }
+.submodule-bar-row { display: flex; align-items: center; gap: var(--space-6); min-width: 0; }
+.submodule-bar-row code { min-width: 0; overflow: hidden; color: var(--fg); font-family: var(--mono); text-overflow: ellipsis; white-space: nowrap; }
 .diff-side.task { background: var(--info-soft); color: var(--info-text); }
 .task-files .file-tools { padding-bottom: var(--space-6); }
 .task-files .file-group { color: var(--fg-muted); }

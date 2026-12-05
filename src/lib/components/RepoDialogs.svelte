@@ -62,6 +62,8 @@
   let cloneUrl = $state("");
   let cloneParent = $state("");
   let cloneName = $state("");
+  /** 克隆时同时初始化并检出子模块（`--recurse-submodules`）。缺省不勾选，与普通 `git clone` 一致。 */
+  let cloneSubmodules = $state(false);
   /**
    * HTTP(S) 克隆被要求登录：就地展开用户名和密码（或访问令牌），用这组凭据重试。
    * 只对出错时的那个地址生效；改了地址就回到普通克隆。密码只留在内存里，关窗或成功后清掉。
@@ -206,7 +208,10 @@
       : null;
     const result = await runClone(async () => {
       try {
-        return await api.cloneRepository(url, cloneParent, cloneName.trim(), nextId(), credential);
+        // 只在勾选时多带一个参数：不勾选的调用与以前完全一致。
+        return cloneSubmodules
+          ? await api.cloneRepository(url, cloneParent, cloneName.trim(), nextId(), credential, true)
+          : await api.cloneRepository(url, cloneParent, cloneName.trim(), nextId(), credential);
       } catch (error) {
         const failure = normalizeError(error);
         // 窗口还开着、是 HTTP(S) 地址：不弹通知，就地引导输入凭据；收起窗口后照常走失败通知。
@@ -493,6 +498,10 @@
         <label class="label" for="clone-name">目录名</label>
         <input id="clone-name" class="input" bind:value={cloneName} oninput={() => (cloneError = null)} placeholder="可留空，从地址推断" autocomplete="off" spellcheck="false" />
       </div>
+      <label class="confirm-option" data-clone-submodules>
+        <input type="checkbox" class="checkbox" bind:checked={cloneSubmodules} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
+        <span>同时初始化子模块<small>克隆后立即检出仓库记录的子模块（含嵌套子模块）；不勾选时可稍后在改动或文件列表里初始化。</small></span>
+      </label>
       {#if authActive && authPrompt}
         <div class="clone-auth" data-clone-auth>
           <HttpAuthForm

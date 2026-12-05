@@ -713,6 +713,73 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("local submodule commands keep camelCase arguments and only add optional fields when used", async () => {
+    await api.submoduleList("/repo", 3, 7);
+    expect(invoke).toHaveBeenLastCalledWith("submodule_list", { path: "/repo", generation: 3, requestId: 7 });
+    await api.submoduleUpdate("/repo", ["libs/a", "libs/b"], 3, 8);
+    expect(invoke).toHaveBeenLastCalledWith("submodule_update", { path: "/repo", paths: ["libs/a", "libs/b"], generation: 3, requestId: 8 });
+    const credential = { username: "u", password: "p", remember: false, target: { scheme: "https" as const, host: "h" } };
+    await api.submoduleUpdate("/repo", ["libs/a"], 3, 9, credential);
+    expect(invoke).toHaveBeenLastCalledWith("submodule_update", { path: "/repo", paths: ["libs/a"], generation: 3, requestId: 9, credential });
+    await api.cloneRepository("https://e.com/r.git", "/parent", "r", 10, null, true);
+    expect(invoke).toHaveBeenLastCalledWith("clone_repository", {
+      url: "https://e.com/r.git", parent: "/parent", name: "r", credential: null, requestId: 10, recurseSubmodules: true,
+    });
+    await api.cloneRepository("https://e.com/r.git", "/parent", "r", 11);
+    expect(invoke.mock.lastCall?.[1]).not.toHaveProperty("recurseSubmodules");
+  });
+
+  it("bridges the submodule list and update as optional SSH capabilities with one-shot credentials", async () => {
+    const repo = await openHost();
+    const entries = [{ path: "libs/lib", oid: "1".repeat(40), state: "uninitialized" }];
+    port.call.mockResolvedValueOnce({ repo: "repo-a", submodules: { generation: 99, entries } });
+    const listed = await api.submoduleList(keyA, repo.generation, 1);
+    expect(listed).toEqual({ generation: repo.generation, entries });
+    expect(port.call.mock.calls[0][0]).toMatchObject({ sessionId: "session-a", op: "submoduleList" });
+
+    const after = snapshot({ generation: "g2" });
+    port.call.mockResolvedValueOnce({ state: "completed", operationId: "sub1", snapshot: after, credentialNote: "凭据已保存" });
+    const credential = { username: "alice", password: "pw", remember: true, target: { scheme: "https" as const, host: "git.example" } };
+    const updated = await api.submoduleUpdate(keyA, ["libs/lib"], repo.generation, 2, credential);
+    expect(port.call.mock.calls[1][0]).toMatchObject({
+      sessionId: "session-a", op: "submoduleUpdate", fields: { paths: ["libs/lib"], credential },
+    });
+    expect(updated.credentialNote).toBe("凭据已保存");
+    expect(updated.generation).toBeGreaterThan(repo.generation);
+
+    // 子模块内有未提交修改：明确没有执行，不留待确认记录。
+    port.call.mockResolvedValueOnce({ state: "failed", operationId: "sub2", code: "submodule_dirty", message: "子模块内有未提交的修改。请先在子模块里提交或临时保存，未更新。" });
+    await expect(api.submoduleUpdate(keyA, ["libs/lib"], updated.generation, 3)).rejects.toMatchObject({ code: "submodule_dirty" });
+    expect(remoteRepositoryState(keyA)).toMatchObject({ pending: false });
+    expect(port.call.mock.calls[2][0].fields).not.toHaveProperty("credential");
+
+    // 旧组件没有这项可选能力：提示更新组件，不回退本机 Git。
+    port.call.mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+    await expect(api.submoduleList(keyA, updated.generation, 4)).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("recognises gitlink diffs on the SSH host and reports the old and new submodule commits", async () => {
+    const repository = await openHost();
+    const before = "1".repeat(40);
+    const after = "2".repeat(40);
+    port.diff.mockResolvedValueOnce(page([
+      "diff --git a/libs/lib b/libs/lib",
+      "index 1111111..2222222 160000",
+      "--- a/libs/lib",
+      "+++ b/libs/lib",
+      "@@ -1 +1 @@",
+      `-Subproject commit ${before}`,
+      `+Subproject commit ${after}-dirty`,
+      "",
+    ].join("\n")));
+    const diff = await api.loadDiff(keyA, "libs/lib", false, repository.generation, 4);
+    expect(diff.submodule).toEqual({ oldOid: before, newOid: after, dirty: true });
+    port.diff.mockResolvedValueOnce(page("diff --git a/small.txt b/small.txt\n--- a/small.txt\n+++ b/small.txt\n@@ -1 +1 @@\n-old\n+new\n"));
+    const plain = await api.loadDiff(keyA, "small.txt", false, repository.generation, 5);
+    expect(plain.submodule).toBeUndefined();
+  });
+
   it("bridges the reflog list, restore preview and reset --keep restore as optional SSH capabilities", async () => {
     const repo = await openHost();
     const head = "a".repeat(40);

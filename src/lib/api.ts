@@ -34,6 +34,7 @@ import {
   type RemoteWriteRequest,
   type RemoteWriteResult,
 } from "./remote-worktree";
+import { submoduleDiffFromPatch } from "./submodule";
 import { TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT } from "./terminal";
 import {
   REMOTE_CONTEXT_EXPAND_UNSUPPORTED_REASON,
@@ -127,6 +128,8 @@ import type {
   RemoteRemovePreview,
   UndoResult,
   ReflogList,
+  SubmoduleDiff,
+  SubmoduleList,
   ReflogRestorePreview,
   ReflogRestoreResult,
   InteractiveRebasePlan,
@@ -236,7 +239,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "conflict_view", "diff_context_lines", "document_remote_image", "document_resource",
   "file_blame", "file_history", "file_preview", "force_push_preview", "history_page",
   "load_diff", "load_task_diff", "merge_preview", "merge_session", "pull_config_hint",
-  "reflog_list", "reflog_restore_preview", "interactive_rebase_plan",
+  "reflog_list", "reflog_restore_preview", "interactive_rebase_plan", "submodule_list",
   "refresh_status", "remote_state", "remove_remote_preview", "repo_heads",
   "repository_content_search", "repository_directory", "repository_document",
   "repository_edit_snapshot", "repository_file_content", "repository_path_search",
@@ -541,6 +544,10 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "reflog_same",
   "reflog_target",
   "reflog_failed",
+  // 子模块更新前的核对拒绝：没有运行 submodule update。
+  "submodule_dirty",
+  "submodule_conflict",
+  "submodule_missing",
   // 交互式变基在写锁内复查后整体拒绝，或 Git 已放弃变基：都表示没有改写提交。
   "rebase_dirty",
   "rebase_detached",
@@ -565,6 +572,8 @@ const DEFINITIVE_WRITE_CODES = new Set([
 interface RemoteDiffCacheEntry {
   document: RemoteDiffDocument;
   hunksStageableReason: string | null;
+  /** gitlink 差异的新旧提交：与本机 `DiffResponse.submodule` 同义。 */
+  submodule: SubmoduleDiff | null;
 }
 
 function newRemoteDiffCache() {
@@ -766,7 +775,7 @@ async function loadRemotePatch(
   path: string,
   view: RemoteDiffView,
   options: RemoteDiffOptions,
-): Promise<RemotePatch & { snapshot: string | null; hunksStageableReason: string | null }> {
+): Promise<RemotePatch & { snapshot: string | null; hunksStageableReason: string | null; submodule: SubmoduleDiff | null }> {
   const chunks: Uint8Array[] = [];
   let cursor: string | null = null;
   let pages = 0;
@@ -824,7 +833,8 @@ async function loadRemotePatch(
     joined.set(chunk, at);
     at += chunk.length;
   }
-  const patch = parseRemotePatch(new TextDecoder().decode(joined), {
+  const text = new TextDecoder().decode(joined);
+  const patch = parseRemotePatch(text, {
     hunksStageable: canStage && snapshot !== null && !truncated,
   });
   for (const hunk of patch.hunks) hunk.stageable &&= stagedHunks.has(hunk.index);
@@ -832,6 +842,7 @@ async function loadRemotePatch(
     ...patch,
     snapshot,
     hunksStageableReason: patch.hunks.some((hunk) => hunk.stageable) ? null : reason ?? REMOTE_HUNKS_UNSTAGEABLE_REASON,
+    submodule: submoduleDiffFromPatch(text),
     ...(truncated ? { truncated: true } : {}),
   };
 }
@@ -862,6 +873,7 @@ async function loadRemoteDiffPage(
         const loaded = {
           document: remoteDiffDocument(patch, generation, path, view === "staged", snapshot),
           hunksStageableReason: patch.hunksStageableReason ?? (view === "task" ? REMOTE_HUNKS_UNSTAGEABLE_REASON : null),
+          submodule: patch.submodule,
         };
         if (cache.entries.size >= REMOTE_DIFF_CACHE_LIMIT) cache.entries.clear();
         cache.entries.set(key, loaded);
@@ -872,7 +884,8 @@ async function loadRemoteDiffPage(
     entry = await pending;
     checkRemoteDiffResponse(session, generation, cache);
   }
-  return { ...remoteDiffPage(entry.document, offset, limit), hunksStageableReason: entry.hunksStageableReason };
+  const page = { ...remoteDiffPage(entry.document, offset, limit), hunksStageableReason: entry.hunksStageableReason };
+  return entry.submodule ? { ...page, submodule: entry.submodule } : page;
 }
 
 /** 兼容未单独返回审查阶段的提交回执。 */
@@ -1584,8 +1597,27 @@ const apiBase = {
    * 克隆。HTTP(S) 地址认证失败后可带上用户名和密码（或访问令牌）重试：
    * 后端只把它作为这一次 Git 进程的认证头，remember 为真时成功后交给系统凭据助手保存。
    */
-  cloneRepository: (url: string, parent: string, name: string, requestId: number, credential: HttpCredential | null = null) =>
-    invoke<CloneResult>("clone_repository", { url, parent, name, credential, requestId }),
+  cloneRepository: (
+    url: string,
+    parent: string,
+    name: string,
+    requestId: number,
+    credential: HttpCredential | null = null,
+    recurseSubmodules = false,
+  ) =>
+    // 只在需要时附上 recurseSubmodules：普通克隆的请求形状与以前一致。
+    invoke<CloneResult>("clone_repository", recurseSubmodules
+      ? { url, parent, name, credential, requestId, recurseSubmodules: true }
+      : { url, parent, name, credential, requestId }),
+  /** 只读：顶层子模块与状态（未初始化、已检出、指针不同、冲突）。 */
+  submoduleList: (path: string, generation: number, requestId: number) =>
+    invoke<SubmoduleList>("submodule_list", { path, generation, requestId }),
+  /**
+   * 初始化并更新所选子模块（检出超级仓库记录的提交）：可用 cancelRemote 取消；
+   * HTTP(S) 认证失败后可带一次性凭据重试。子模块内有未提交修改时后端拒绝，不覆盖。
+   */
+  submoduleUpdate: (path: string, paths: string[], generation: number, requestId: number, credential: HttpCredential | null = null) =>
+    invoke<StatusSnapshot>("submodule_update", withCredential({ path, paths, generation, requestId }, credential)),
   remoteState: (path: string, generation: number, requestId: number) =>
     invoke<RemoteState>("remote_state", { path, generation, requestId }),
   addRemote: (path: string, name: string, url: string, generation: number, requestId: number) =>
@@ -3525,8 +3557,11 @@ const remoteOverrides: Record<string, unknown> = {
     name: string,
     requestId: number,
     credential: HttpCredential | null = null,
+    recurseSubmodules = false,
   ): Promise<CloneResult> {
-    return apiBase.cloneRepository(url, parent, name, requestId, credential);
+    return recurseSubmodules
+      ? apiBase.cloneRepository(url, parent, name, requestId, credential, true)
+      : apiBase.cloneRepository(url, parent, name, requestId, credential);
   },
 
   async forgetRecent(path: string): Promise<RecentRepo[]> {
@@ -3974,6 +4009,26 @@ const remoteOverrides: Record<string, unknown> = {
       );
     }
     const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetch", withCredential({}, credential));
+    return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
+  },
+
+  async submoduleList(path: string, generation: number, requestId: number): Promise<SubmoduleList> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.submoduleList(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "submoduleList");
+    return { ...bridgeField<SubmoduleList>(result, "submodules"), generation: session.generation };
+  },
+
+  async submoduleUpdate(
+    path: string,
+    paths: string[],
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ): Promise<StatusSnapshot> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.submoduleUpdate(path, paths, generation, requestId, credential);
+    const session = remoteBridgeSession(path, generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "submoduleUpdate", withCredential({ paths }, credential));
     return withCredentialNote(remoteStatus(snapshot, session.generation), credentialNote);
   },
 

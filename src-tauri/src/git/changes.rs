@@ -1056,6 +1056,7 @@ pub(crate) fn response_from_diff(
         .and_then(|(_, deleted)| deleted)
         .unwrap_or(parsed.deletions);
     let snapshot = snapshot_token(raw, parsed.truncated, relative, staged);
+    let submodule = crate::git::submodule::submodule_diff(raw);
     if binary {
         let summary = if parsed.undecodable {
             "差异无法按文本解码，没有文本预览。".to_string()
@@ -1082,10 +1083,13 @@ pub(crate) fn response_from_diff(
             total_lines: 0,
             old_size: sizes.0,
             new_size: sizes.1,
+            submodule,
         });
     }
     let (lines, hunks, total_lines) = view_lines(parsed, offset, limit);
-    let summary = if parsed.hunks.is_empty() && parsed.preamble.contains("rename ") {
+    let summary = if let Some(change) = &submodule {
+        crate::git::submodule::submodule_summary(change)
+    } else if parsed.hunks.is_empty() && parsed.preamble.contains("rename ") {
         "这是重命名，没有行级文本差异。".to_string()
     } else if parsed.hunks.is_empty() && parsed.preamble.trim().is_empty() {
         "没有文本差异。".to_string()
@@ -1121,6 +1125,7 @@ pub(crate) fn response_from_diff(
         total_lines,
         old_size: None,
         new_size: None,
+        submodule,
     })
 }
 

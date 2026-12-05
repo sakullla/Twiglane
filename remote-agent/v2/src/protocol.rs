@@ -92,6 +92,9 @@ pub const CAPABILITIES: &[&str] = &[
     // 分叉拉取标注（可选能力）：只读 pull.rebase，不改配置。
     "pullConfigHint",
     "publishBranch",
+    // 子模块（可选能力）：列表只读；初始化/更新与获取同走可取消、可带一次性凭据的远程写入。
+    "submoduleList",
+    "submoduleUpdate",
     // stash、合并/变基/拣选/回退、修订撤销、worktree（T2）
     "stashState",
     "stashSave",

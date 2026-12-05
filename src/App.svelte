@@ -74,9 +74,11 @@
   import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
   import { getRecentBranches, previousRecentBranch, recordRecentBranch, removeRecentBranch } from "./lib/recent-branches";
   import { REMOTE_DISCARD_PATCH_UNSUPPORTED_REASON } from "./lib/types";
+  import { SUBMODULE_STATE_LABEL, submoduleRepositoryPath } from "./lib/submodule";
   import type {
     AppFailure,
     AuthTarget,
+    SubmoduleEntry,
     ReflogRestoreResult,
     InteractiveRebaseResult,
     BatchDeleteResult,
@@ -780,7 +782,7 @@
   }
   let syncCancelling = $state(false);
   /** 会访问远程、可以取消的同步动作。 */
-  const REMOTE_PENDING = new Set(["fetch", "pull", "push", "publish", "associate"]);
+  const REMOTE_PENDING = new Set(["fetch", "pull", "push", "publish", "associate", "submodule"]);
 
   /**
    * 切换仓库时可以让路的动作：只等网络的远程操作。
@@ -797,6 +799,7 @@
     push: { stage: "推送", next: "本地提交已保留；重试只推送，不会再次提交。" },
     publish: { stage: "发布分支", next: "本地提交已保留；重试只推送，不会再次提交。" },
     associate: { stage: "关联上游", next: "这次没有推送；可以重试关联。" },
+    submodule: { stage: "初始化或更新子模块", next: "子模块内未提交的修改不会被覆盖；可以重试，已检出的部分以刷新后的状态为准。" },
   };
   const drafts = new DraftBuffer();
   let draftTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3881,7 +3884,83 @@
     pull: "快进拉取",
     push: "推送",
     publish: "发布分支",
+    submodule: "初始化子模块",
   };
+
+  /*
+   * 子模块（R13）：顶层子模块与状态。打开仓库时读一次；之后只在已有子模块、
+   * 或状态里出现子模块行时随代次重读，没有子模块的仓库不反复运行 `submodule status`。
+   */
+  let submodules = $state<SubmoduleEntry[]>([]);
+  let submodulesKey: string | null = null;
+  let submoduleSerial = 0;
+  let submoduleConfirm = $state<{ paths: string[] } | null>(null);
+
+  async function loadSubmodules(path: string, generation: number) {
+    const serial = ++submoduleSerial;
+    try {
+      const list = await api.submoduleList(path, generation, nextId());
+      if (serial !== submoduleSerial || opened?.summary.path !== path) return;
+      submodules = list.entries;
+    } catch {
+      // 读不到（旧远端组件、.gitmodules 配置不全、代次已变）：不显示子模块入口，不打断其他操作。
+      if (serial !== submoduleSerial || opened?.summary.path !== path) return;
+      submodules = [];
+    }
+    submodulesKey = path;
+  }
+
+  $effect(() => {
+    const current = opened;
+    if (!current) {
+      submodules = [];
+      submodulesKey = null;
+      return;
+    }
+    const path = current.summary.path;
+    const generation = current.generation;
+    const hasRow = current.snapshot.files.some((file) => file.submodule);
+    untrack(() => {
+      if (submodulesKey !== path) submodules = [];
+      if (submodulesKey !== path || submodules.length > 0 || hasRow) void loadSubmodules(path, generation);
+    });
+  });
+
+  /** 初始化/更新前先说明影响：确认窗口列出子模块，并写明不会覆盖子模块内的未提交修改。 */
+  function requestSubmoduleUpdate(paths: string[]) {
+    if (!opened || paths.length === 0) return;
+    if (pending !== null || reading) {
+      notice(BUSY_REASON);
+      return;
+    }
+    submoduleConfirm = { paths: [...paths] };
+  }
+
+  async function confirmSubmoduleUpdate() {
+    const request = submoduleConfirm;
+    submoduleConfirm = null;
+    if (!request) return;
+    const paths = request.paths;
+    await runSync(
+      "submodule",
+      (path, generation, credential) => api.submoduleUpdate(path, paths, generation, nextId(), ...credentialArgs(credential)),
+      { live: `正在初始化或更新 ${paths.length} 个子模块`, done: "子模块已检出仓库记录的提交。" },
+    );
+    const current = opened;
+    if (current) void loadSubmodules(current.summary.path, current.generation);
+  }
+
+  /** 把子模块作为独立仓库打开：本机拼出子目录，SSH 远端保持同一台主机。 */
+  function openSubmodule(relative: string) {
+    const current = opened;
+    if (!current) return;
+    const target = submoduleRepositoryPath(current.summary.path, relative);
+    if (!target) {
+      notice("无法确定子模块的位置，没有打开。");
+      return;
+    }
+    void openRecent(target);
+  }
 
   /**
    * 后台自动获取（R1）：不占用 pending、不显示进行中，结果只用来刷新状态；
@@ -6636,6 +6715,9 @@
                   onUnstageAll={unstagePaths}
                   onResolve={(path) => openConflict(path)}
                   onContextMenu={fileContextMenu}
+                  {submodules}
+                  onSubmoduleUpdate={requestSubmoduleUpdate}
+                  onOpenSubmodule={openSubmodule}
                 />
                 <CommitDraft
                   branch={branchText}
@@ -6728,6 +6810,7 @@
                 <DiffView onGeneration={adoptGeneration}
                   selection={selected}
                   {diff}
+                  onOpenSubmodule={openSubmodule}
                   error={diffError}
                   loading={diffLoading}
                   disabled={writeLocked}
@@ -6806,6 +6889,9 @@
               onEditFailed={handleEditFailed}
               onEntry={runEntryAction}
               draftPaths={entryDrafts}
+              {submodules}
+              onSubmoduleUpdate={requestSubmoduleUpdate}
+              onOpenSubmodule={openSubmodule}
             />
           </div>
           {/if}
@@ -7239,6 +7325,35 @@
   </Modal>
 {/if}
 
+{#if submoduleConfirm}
+  {@const request = submoduleConfirm}
+  <ConfirmDialog
+    title={request.paths.length > 1 ? `初始化或更新 ${request.paths.length} 个子模块` : "初始化或更新子模块"}
+    titleId="submodule-update-title"
+    icon="package"
+    message="子模块会检出仓库记录的提交；需要时先从子模块的远程获取。"
+    targets={request.paths.map((path) => {
+      const entry = submodules.find((item) => item.path === path);
+      return {
+        icon: "package" as const,
+        name: path,
+        detail: entry ? `${SUBMODULE_STATE_LABEL[entry.state]} · 记录的提交 ${entry.oid.slice(0, 8)}` : undefined,
+      };
+    })}
+    targetsLabel="要初始化或更新的子模块"
+    notes={[
+      { tone: "info", text: "子模块的工作区会切换到记录的提交（游离 HEAD）；子模块里其他本地提交不会删除。" },
+      { tone: "ok", text: "子模块内有未提交的修改时整体不更新，不会覆盖任何文件。" },
+      { tone: "info", text: "联网获取时可以随时取消；HTTP(S) 认证失败会提示登录。" },
+    ]}
+    confirmLabel="初始化并更新"
+    confirmIcon="download"
+    focus="confirm"
+    impact="submodule-update"
+    onConfirm={() => void confirmSubmoduleUpdate()}
+    onCancel={() => (submoduleConfirm = null)}
+  />
+{/if}
 {#if reviewClose}
   {@const pendingClose = reviewClose}
   {@const unsent = pendingClose.impacts.reduce((sum, impact) => sum + impact.unsent, 0)}

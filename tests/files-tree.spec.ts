@@ -197,6 +197,55 @@ describe("目录树交互", () => {
     expect(await screen.findByRole("menu")).toBeTruthy();
   });
 
+  it("子模块目录标出状态，并给出初始化/更新与作为仓库打开", async () => {
+    const rows = flattenTree([
+      node("deps", "directory", []),
+      node("vendor", "nestedRepository", [], "vendor"),
+      node("README.md", "file", null, "README.md"),
+    ]);
+    const submodules = [
+      { path: "deps", oid: "1".repeat(40), state: "uninitialized" },
+      { path: "vendor", oid: "2".repeat(40), state: "pointerChanged" },
+    ];
+    const props = { ...baseProps(), rows, submodules, onSubmoduleUpdate: vi.fn(), onOpenSubmodule: vi.fn() };
+    render(FileTree, { props: props as never });
+    const treeEl = screen.getByRole("tree", { name: "仓库文件" });
+    const deps = within(treeEl).getByRole("treeitem", { name: "deps" });
+    const vendor = within(treeEl).getByRole("treeitem", { name: "vendor" });
+    expect(deps.textContent).toContain("子模块 · 未初始化");
+    expect(vendor.textContent).toContain("子模块 · 指针变化");
+    expect(vendor.getAttribute("title")).toContain("22222222");
+    expect(within(treeEl).getByRole("treeitem", { name: "README.md" }).querySelector("[data-submodule-tag]")).toBeNull();
+
+    // 未初始化：只有「初始化」，不能作为仓库打开。
+    expect(deps.querySelector("[data-submodule-open]")).toBeNull();
+    await fireEvent.click(within(deps).getByRole("button", { name: "初始化" }));
+    expect(props.onSubmoduleUpdate).toHaveBeenLastCalledWith(["deps"]);
+    // 点按钮不触发行的选择/展开。
+    expect(props.onToggle).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(vendor).getByRole("button", { name: "更新" }));
+    expect(props.onSubmoduleUpdate).toHaveBeenLastCalledWith(["vendor"]);
+    await fireEvent.click(within(vendor).getByRole("button", { name: "打开" }));
+    expect(props.onOpenSubmodule).toHaveBeenCalledWith("vendor");
+
+    // 右键菜单同样给出两个入口；嵌套仓库说明改为「子模块」。
+    await fireEvent.contextMenu(vendor, { clientX: 40, clientY: 48 });
+    const menu = rootMenu();
+    expect(within(menu).getByRole("menuitem", { name: "更新子模块…" })).toBeTruthy();
+    await pickMenuItem(menu, "作为仓库打开");
+    expect(props.onOpenSubmodule).toHaveBeenCalledTimes(2);
+  });
+
+  it("子模块入口在写入进行中禁用", () => {
+    const rows = flattenTree([node("deps", "directory", [])]);
+    const submodules = [{ path: "deps", oid: "1".repeat(40), state: "uninitialized" }];
+    render(FileTree, { props: { ...baseProps(), rows, submodules, disabled: true, onSubmoduleUpdate: vi.fn() } as never });
+    const button = within(screen.getByRole("treeitem", { name: "deps" })).getByRole("button", { name: "初始化" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(BUSY_REASON);
+  });
+
   it("长列表只渲染可见行", () => {
     const entries = Array.from({ length: 2000 }, (_, index) => node(`src/gen/file-${index}.ts`, "file", null, `file-${index}.ts`));
     const rows = flattenTree([{ ...node("src/gen", "directory", entries), expanded: true }]);

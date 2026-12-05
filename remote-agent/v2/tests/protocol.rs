@@ -2487,6 +2487,61 @@ fn interactive_rebase_plans_rewrites_and_continues_through_the_agent_editor_help
 }
 
 #[test]
+fn submodules_are_listed_and_updated_with_receipts_and_dirty_refusal() {
+    let fixture = Fixture::new("submodule");
+    // 夹具的子模块地址是本机路径：只在测试的全局配置里放开 file 协议。
+    let mut config = std::fs::read_to_string(&fixture.config).unwrap();
+    config.push_str("[protocol \"file\"]\n\tallow = always\n");
+    std::fs::write(&fixture.config, config).unwrap();
+    let lib = fixture.repo.parent().unwrap().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    git(&lib, &fixture.config, &["init", "-b", "main"]);
+    std::fs::write(lib.join("a.txt"), "one\n").unwrap();
+    git(&lib, &fixture.config, &["add", "-A"]);
+    git(&lib, &fixture.config, &["commit", "-m", "one"]);
+    let c1 = git(&lib, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    fixture.init();
+    fixture.write("readme.txt", "super\n");
+    fixture.commit_all("base");
+    git(&fixture.repo, &fixture.config, &["submodule", "add", "--", lib.to_str().unwrap(), "libs/lib"]);
+    fixture.commit_all("add lib");
+    git(&fixture.repo, &fixture.config, &["submodule", "deinit", "-f", "--", "libs/lib"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let list = agent.ok("sub-list", "submoduleList", json!({ "repo": repo }));
+    let entries = list["submodules"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"], json!("libs/lib"));
+    assert_eq!(entries[0]["state"], json!("uninitialized"));
+    assert_eq!(entries[0]["oid"], json!(c1));
+
+    let state = agent.ok("sub-status", "status", json!({ "repo": repo }));
+    let updated = agent.ok("sub-update", "submoduleUpdate", json!({
+        "repo": repo, "operationId": "op-sub-update", "stateToken": state["stateToken"], "paths": ["libs/lib"],
+    }));
+    assert_eq!(updated["receipt"]["state"], "completed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("libs/lib/a.txt")).unwrap(), "one\n");
+    let list = agent.ok("sub-list-2", "submoduleList", json!({ "repo": repo }));
+    assert_eq!(list["submodules"]["entries"][0]["state"], json!("checkedOut"));
+
+    // 子模块内有未提交修改：整体拒绝，回执登记失败，文件原样保留。
+    std::fs::write(fixture.repo.join("libs/lib/a.txt"), "local\n").unwrap();
+    let state = agent.ok("sub-status-2", "status", json!({ "repo": repo }));
+    let files = state["snapshot"]["files"].as_array().unwrap();
+    let row = files.iter().find(|file| file["path"] == json!("libs/lib")).expect("gitlink row");
+    assert_eq!(row["submodule"]["modified"], json!(true));
+    let code = agent.error_code("sub-dirty", "submoduleUpdate", json!({
+        "repo": repo, "operationId": "op-sub-dirty", "stateToken": state["stateToken"], "paths": ["libs/lib"],
+    }));
+    assert_eq!(code, "submodule_dirty");
+    let failed = agent.ok("sub-receipt", "receipt", json!({ "repo": repo, "operationId": "op-sub-dirty" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("libs/lib/a.txt")).unwrap(), "local\n");
+}
+
+#[test]
 fn pull_config_hint_reads_pull_rebase_without_changing_it() {
     let fixture = Fixture::new("pull-hint");
     fixture.init();

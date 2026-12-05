@@ -274,6 +274,7 @@ async fn perform(
             credential.as_ref(),
             internal_request_id(),
             Some(Arc::clone(&pinned)),
+            false,
         )
         .await
         .map(|result| result.credential_note),

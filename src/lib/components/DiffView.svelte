@@ -192,6 +192,8 @@
      * 外层据此在整列文件之间按改动跳转。完整文件按连续改动段落，平时按块头。
      */
     onHunkOffsets?: (offsets: number[]) => void;
+    /** 子模块（gitlink）差异的「打开子模块」：把子模块作为独立仓库打开；不传时不显示入口。 */
+    onOpenSubmodule?: (path: string) => void;
   }
 
   /**
@@ -256,6 +258,7 @@
     onBlame,
     onCopyText,
     onHunkOffsets,
+    onOpenSubmodule,
   }: Props = $props();
   const highlightOwner = Symbol("diff-find");
   let menu = $state<ContextMenuRequest | null>(null);
@@ -2854,6 +2857,42 @@
       <span class="empty-icon"><span class="spinner"></span></span>
       <strong>正在读取差异</strong>
       <p>{selection.path}</p>
+    </div>
+  {:else if currentDiff?.submodule}
+    {@const gitlink = currentDiff.submodule}
+    <div class="submodule-diff" role="group" aria-label={`子模块 ${selection.path} 的指针变化`} data-submodule-diff oncontextmenu={onNonTextContextMenu}>
+      <div class="submodule-diff-head">
+        <Icon name="package" size={16} />
+        <strong>子模块指针变化</strong>
+        <code class="submodule-diff-path">{selection.path}</code>
+      </div>
+      <div class="submodule-diff-cards">
+        <div class="submodule-commit old" data-submodule-old>
+          <span class="submodule-commit-label">旧提交</span>
+          {#if gitlink.oldOid}
+            <code title={gitlink.oldOid}>{gitlink.oldOid.slice(0, 12)}</code>
+          {:else}
+            <span class="muted">（新增子模块，没有旧提交）</span>
+          {/if}
+        </div>
+        <Icon name="arrow-right" size={14} />
+        <div class="submodule-commit new" data-submodule-new>
+          <span class="submodule-commit-label">新提交</span>
+          {#if gitlink.newOid}
+            <code title={gitlink.newOid}>{gitlink.newOid.slice(0, 12)}</code>
+          {:else}
+            <span class="muted">（子模块已移除）</span>
+          {/if}
+        </div>
+      </div>
+      {#if gitlink.dirty}
+        <p class="hint" data-submodule-dirty>子模块内还有未提交的修改；它们不在这里显示，需要打开子模块查看。</p>
+      {/if}
+      {#if onOpenSubmodule && gitlink.newOid}
+        <button type="button" class="btn btn-secondary btn-sm" data-open-submodule onclick={() => onOpenSubmodule?.(selection.path)}>
+          <Icon name="folder-open" size={13} />打开子模块
+        </button>
+      {/if}
     </div>
   {:else if currentDiff?.preview}
     <div class="diff-preview-host" role="presentation" oncontextmenu={onNonTextContextMenu}>

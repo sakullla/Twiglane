@@ -4,7 +4,14 @@
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { matchParts } from "../history";
   import { bucketByDirectory, filterRows, groupFiles } from "../labels";
-  import type { DiffSide, FileChange, FileRow, FileSelection } from "../types";
+  import type { DiffSide, FileChange, FileRow, FileSelection, SubmoduleEntry } from "../types";
+  import {
+    SUBMODULE_STATE_LABEL,
+    submoduleActionLabel,
+    submoduleChangeLabel,
+    submoduleMap,
+    submoduleNeedsUpdate,
+  } from "../submodule";
   import {
     BUSY_REASON,
     batchTargets,
@@ -68,6 +75,12 @@
     onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
     /** 搜索框的 id：多个列表同时保活时 id 不能重复。 */
     searchId?: string;
+    /** 当前仓库的顶层子模块与状态：未初始化的子模块不在改动里，由列表上方的子模块条列出。 */
+    submodules?: SubmoduleEntry[];
+    /** 初始化或更新子模块（外壳先说明影响再执行）。不传时不显示入口。 */
+    onSubmoduleUpdate?: (paths: string[]) => void;
+    /** 把子模块作为独立仓库打开。 */
+    onOpenSubmodule?: (path: string) => void;
   }
 
   type SectionSide = DiffSide | "conflicted";
@@ -115,7 +128,13 @@
     onResolve,
     onContextMenu,
     searchId = "file-search",
+    submodules = [],
+    onSubmoduleUpdate,
+    onOpenSubmodule,
   }: Props = $props();
+  let submoduleByPath = $derived(submoduleMap(submodules));
+  /** 需要初始化或更新的子模块：它们可能不在改动列表里（未初始化的子模块没有状态行）。 */
+  let pendingSubmodules = $derived(submodules.filter(submoduleNeedsUpdate));
   let groups = $derived(fileGroups ?? groupFiles(files));
   let conflictedRows = $derived(filterRows(groups.conflicted, query));
   let unstagedRows = $derived(filterRows(groups.unstaged, query));
@@ -649,6 +668,39 @@
     </button>
   </div>
 {/if}
+{#if pendingSubmodules.length > 0 && onSubmoduleUpdate}
+  <div class="submodule-bar" role="region" aria-label="子模块" data-submodule-bar>
+    <div class="submodule-bar-head">
+      <Icon name="package" size={12} />
+      <span>{pendingSubmodules.length} 个子模块需要初始化或更新</span>
+      <span class="spacer"></span>
+      {#if pendingSubmodules.length > 1}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          disabled={disabled}
+          title={disabled ? BUSY_REASON : "初始化并更新全部所列子模块"}
+          data-submodule-update-all
+          onclick={() => onSubmoduleUpdate?.(pendingSubmodules.map((entry) => entry.path))}
+        >全部</button>
+      {/if}
+    </div>
+    {#each pendingSubmodules as entry (entry.path)}
+      <div class="submodule-bar-row" data-submodule-row={entry.path}>
+        <code title={entry.path}>{entry.path}</code>
+        <span class="file-tag submodule attention" data-submodule-state={entry.state}>{SUBMODULE_STATE_LABEL[entry.state]}</span>
+        <span class="spacer"></span>
+        <button
+          type="button"
+          class="tree-submodule-action"
+          disabled={disabled}
+          title={disabled ? BUSY_REASON : `${submoduleActionLabel(entry)}子模块 ${entry.path}`}
+          onclick={() => onSubmoduleUpdate?.([entry.path])}
+        >{submoduleActionLabel(entry)}</button>
+      </div>
+    {/each}
+  </div>
+{/if}
 {#if multi}
   <div class="file-batch-bar" role="region" aria-label="多选批量操作">
     <div class="file-batch-summary">
@@ -913,6 +965,26 @@
                 <span class="fd"><bdi>{#if query.trim()}{#each matchParts(parts.dir, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{:else}{parts.dir}{/if}</bdi></span>
               {/if}
             </span>
+            {#if row.submodule}
+              {@const entry = submoduleByPath.get(row.path)}
+              <span
+                class="file-tag submodule"
+                class:attention={row.submodule.modified || row.submodule.commitChanged}
+                data-submodule-tag
+                title="子模块（gitlink）：差异显示新旧提交；子模块内的修改需要打开子模块查看"
+              >{submoduleChangeLabel(row.submodule, entry)}</span>
+              {#if onOpenSubmodule && entry && entry.state !== "uninitialized"}
+                <button
+                  type="button"
+                  class="tree-submodule-action"
+                  title="把子模块作为独立仓库打开"
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    onOpenSubmodule?.(row.path);
+                  }}
+                >打开</button>
+              {/if}
+            {/if}
             {#if row.rebuilt}
               <span class="file-tag rebuilt" title="起点里有这个路径，工作区里现在是重建后的未跟踪文件；行数只统计重建后的内容，不是纯新增">工作区重建</span>
             {/if}

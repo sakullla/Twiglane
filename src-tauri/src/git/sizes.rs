@@ -596,6 +596,7 @@ mod tests {
                 unmerged: false,
                 staged_lines: Some(binary),
                 unstaged_lines: None,
+                submodule: None,
             },
             FileChange {
                 path: "logo.png".into(),
@@ -606,6 +607,7 @@ mod tests {
                 unmerged: false,
                 staged_lines: None,
                 unstaged_lines: Some(binary),
+                submodule: None,
             },
             FileChange {
                 path: "a.txt".into(),
@@ -616,6 +618,7 @@ mod tests {
                 unmerged: false,
                 staged_lines: Some(text),
                 unstaged_lines: None,
+                submodule: None,
             },
         ];
         assert_eq!(

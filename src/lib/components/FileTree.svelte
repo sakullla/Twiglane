@@ -5,7 +5,8 @@
   import { FILTER_EXTRA_LIMIT, FILE_ROW_HEIGHT, rowIndex, type ChangeDecorations, type FileSelectionMode, type FileTreeRow, type NameDirection } from "../files.svelte";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { BUSY_REASON } from "../ui";
-  import type { FileEntryAction } from "../types";
+  import type { FileEntryAction, SubmoduleEntry } from "../types";
+  import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleMap, submoduleNeedsUpdate } from "../submodule";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
 
@@ -99,6 +100,13 @@
      * 与改动列表的右键菜单同一组入口，写入与状态刷新都由外壳执行。
      */
     onIgnore?: (path: string, local: boolean) => void;
+    /**
+     * 当前仓库的顶层子模块：对应的目录（已检出的是嵌套仓库，未初始化的是空目录）
+     * 标出「子模块」与状态，并给出初始化/更新与「作为仓库打开」。
+     */
+    submodules?: SubmoduleEntry[];
+    onSubmoduleUpdate?: (paths: string[]) => void;
+    onOpenSubmodule?: (path: string) => void;
   }
 
   let {
@@ -145,7 +153,11 @@
     onEntryAction,
     onBatchEntry,
     onIgnore,
+    submodules = [],
+    onSubmoduleUpdate,
+    onOpenSubmodule,
   }: Props = $props();
+  let submoduleByPath = $derived(submoduleMap(submodules));
 
   /** 缩进宽度：与 components.css 的缩进引导线周期一致。 */
   const INDENT = 14;
@@ -406,7 +418,7 @@
     if (row.deleted) return "文件已从工作区删除，不能在这里操作";
     if (row.kind === "symlink") return "符号链接不参与文件操作";
     if (row.kind === "special") return "特殊文件不参与文件操作";
-    if (row.kind === "nestedRepository") return "嵌套仓库不参与文件操作";
+    if (row.kind === "nestedRepository") return submoduleByPath.has(row.path) ? "子模块不参与文件操作" : "嵌套仓库不参与文件操作";
     if (row.kind === "error") return "这个条目读取失败，不能在这里操作";
     return null;
   }
@@ -585,7 +597,7 @@
 
   function menuEntries(row: FileTreeRow): ContextMenuEntry[] {
     if (selectedPaths.has(row.path) && selectedRows.length > 1) return batchMenuEntries();
-    const head: ContextMenuEntry[] = [];
+    const head: ContextMenuEntry[] = [...submoduleEntries(row)];
     if (row.expandable) {
       head.push(...createEntries(row), ...directorySearchEntries(row));
     } else {
@@ -620,6 +632,36 @@
       entryActionEntries(row),
       moreEntries(row),
     );
+  }
+
+  /** 子模块行：初始化/更新与「作为仓库打开」放在菜单最前面。 */
+  function submoduleEntries(row: FileTreeRow): ContextMenuEntry[] {
+    const entry = submoduleByPath.get(row.path);
+    if (!entry) return [];
+    const items: ContextMenuEntry[] = [];
+    if (onSubmoduleUpdate) {
+      items.push({
+        id: "submodule-update",
+        label: `${submoduleActionLabel(entry)}子模块…`,
+        icon: "download",
+        disabledReason: disabled
+          ? BUSY_REASON
+          : entry.state === "conflict"
+            ? "子模块处于合并冲突，请先解决冲突"
+            : undefined,
+        run: () => onSubmoduleUpdate?.([entry.path]),
+      });
+    }
+    if (onOpenSubmodule) {
+      items.push({
+        id: "submodule-open",
+        label: "作为仓库打开",
+        icon: "folder-open",
+        disabledReason: entry.state === "uninitialized" ? "子模块还没有初始化，先初始化再打开" : undefined,
+        run: () => onOpenSubmodule?.(entry.path),
+      });
+    }
+    return items;
   }
 
   /** 空白区域右键：仓库根目录的新建与全文搜索、文件树显示选项，以及仓库路径。 */
@@ -715,6 +757,8 @@
     if (row.failure) return row.failure;
     if (row.kind === "symlink") return "符号链接：不跟随读取";
     if (row.kind === "special") return "特殊文件：不作为文本读取";
+    const submodule = submoduleByPath.get(row.path);
+    if (submodule) return `子模块：${SUBMODULE_STATE_LABEL[submodule.state]}（${submodule.oid.slice(0, 8)}）`;
     if (row.kind === "nestedRepository") return "嵌套仓库：不递归读取";
     if (row.kind === "error") return "这个条目读取失败";
     return row.path;
@@ -1013,6 +1057,42 @@
             {#if row.deleted}<span class="tree-tag danger" title="工作区里没有这个文件，只能看改动或历史">已删除</span>{/if}
             {#if row.extra}<span class="tree-tag" title="匹配路径还没展开：点开时逐级读取">全仓库</span>{/if}
             {#if row.ignored}<span class="tree-tag" title="被 .gitignore 忽略">忽略</span>{/if}
+            {#if submoduleByPath.get(row.path)}
+              {@const submodule = submoduleByPath.get(row.path)!}
+              <span
+                class="tree-tag submodule"
+                class:attention={submodule.state !== "checkedOut"}
+                data-submodule-tag={submodule.state}
+                title={`子模块，记录的提交 ${submodule.oid.slice(0, 12)}`}
+              >子模块 · {SUBMODULE_STATE_LABEL[submodule.state]}</span>
+              {#if onSubmoduleUpdate && submoduleNeedsUpdate(submodule)}
+                <button
+                  type="button"
+                  class="tree-submodule-action"
+                  tabindex="-1"
+                  disabled={disabled}
+                  title={disabled ? BUSY_REASON : `${submoduleActionLabel(submodule)}子模块 ${submodule.path}`}
+                  data-submodule-update={submodule.path}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    onSubmoduleUpdate?.([submodule.path]);
+                  }}
+                >{submoduleActionLabel(submodule)}</button>
+              {/if}
+              {#if onOpenSubmodule && submodule.state !== "uninitialized"}
+                <button
+                  type="button"
+                  class="tree-submodule-action"
+                  tabindex="-1"
+                  title="把子模块作为独立仓库打开"
+                  data-submodule-open={submodule.path}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    onOpenSubmodule?.(submodule.path);
+                  }}
+                >打开</button>
+              {/if}
+            {/if}
             {#if row.error}<span class="tree-note danger">{row.error}</span>{/if}
             {#if row.failure}<span class="tree-note danger" title={row.failure}>读取失败</span>{/if}
             {#if row.empty}<span class="tree-note">空目录</span>{/if}

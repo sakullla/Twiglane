@@ -216,6 +216,8 @@ pub fn run() {
             remove_remote,
             set_remote_push_url,
             fetch_remote,
+            submodule_list,
+            submodule_update,
             fetch_branches,
             pull_fast_forward,
             push_branch,
@@ -1174,6 +1176,7 @@ async fn commit_changes(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+#[allow(clippy::too_many_arguments)]
 async fn clone_repository<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, Arc<Backend>>,
@@ -1182,15 +1185,17 @@ async fn clone_repository<R: Runtime>(
     name: String,
     credential: Option<crate::git::credential::HttpCredential>,
     request_id: u64,
+    recurse_submodules: Option<bool>,
 ) -> Result<CloneResult, AppError> {
     let backend = Arc::clone(state.inner());
-    let mut cloned = crate::git::sync::clone_repository(
+    let mut cloned = crate::git::sync::clone_repository_with_submodules(
         &backend,
         &url,
         &parent,
         &name,
         credential.as_ref(),
         request_id,
+        recurse_submodules == Some(true),
     )
     .await?;
     cloned.opened.watch_degraded = start_watch(&app, &backend, &cloned.opened.summary.path);
@@ -1296,6 +1301,30 @@ async fn fetch_remote(
     // 手动获取没有 fetchedGeneration，序列化结果与 StatusSnapshot 相同。
     let snapshot = crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id, credential.as_ref()).await?;
     Ok(crate::git::sync::BackgroundFetched { snapshot, fetched_generation: None })
+}
+
+/// 只读：顶层子模块与状态（未初始化、已检出、指针不同、冲突）。
+#[tauri::command(rename_all = "camelCase")]
+async fn submodule_list(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::SubmoduleList, AppError> {
+    crate::git::submodule::submodule_list(state.inner(), &path, generation, request_id).await
+}
+
+/// 初始化并更新所选子模块：可取消（cancel_remote），HTTP(S) 认证失败后可带一次性凭据重试。
+#[tauri::command(rename_all = "camelCase")]
+async fn submodule_update(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    paths: Vec<String>,
+    generation: u64,
+    request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
+) -> Result<StatusSnapshot, AppError> {
+    crate::git::sync::submodule_update(state.inner(), &path, &paths, generation, request_id, credential.as_ref()).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3628,6 +3657,8 @@ two
             "remove_remote",
             "set_remote_push_url",
             "fetch_remote",
+            "submodule_list",
+            "submodule_update",
             "fetch_branches",
             "pull_fast_forward",
             "push_branch",

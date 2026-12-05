@@ -139,6 +139,8 @@ fn main() {
             "remove_remote",
             "set_remote_push_url",
             "fetch_remote",
+            "submodule_list",
+            "submodule_update",
             "fetch_branches",
             "pull_fast_forward",
             "push_branch",

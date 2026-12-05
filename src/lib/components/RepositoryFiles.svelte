@@ -2,7 +2,7 @@
   import { tick, untrack } from "svelte";
   import type { Snippet } from "svelte";
   import { changeDecorations, createFilesStore, isDeletedChange, isDirectoryKind, type FileSelectionMode, type FileTreeRow } from "../files.svelte";
-  import type { DiffSide, FileEntryAction, FileEntryRequest, FileEntryResult, OpenedRepository, RepositoryEditSnapshot, RepositoryEntryKind } from "../types";
+  import type { DiffSide, FileEntryAction, FileEntryRequest, FileEntryResult, OpenedRepository, RepositoryEditSnapshot, RepositoryEntryKind, SubmoduleEntry } from "../types";
   import { fileNavState, type FileNavState } from "../ui";
   import FileContent from "./FileContent.svelte";
   import FileOperationDialog, { type EntryTarget } from "./FileOperationDialog.svelte";
@@ -58,6 +58,10 @@
     draftPaths?: string[];
     /** 手动重新读取目录时同步刷新仓库 Git 状态（装饰点、仅改动树、索引缓存）。 */
     onRefreshRepo?: () => void | Promise<void>;
+    /** 子模块：原样交给文件树标出状态并给出初始化/更新与「作为仓库打开」。 */
+    submodules?: SubmoduleEntry[];
+    onSubmoduleUpdate?: (paths: string[]) => void;
+    onOpenSubmodule?: (path: string) => void;
   }
 
   let {
@@ -89,6 +93,9 @@
     onIgnore,
     draftPaths = [],
     onRefreshRepo,
+    submodules = [],
+    onSubmoduleUpdate,
+    onOpenSubmodule,
   }: Props = $props();
 
   const store = createFilesStore({
@@ -385,6 +392,9 @@
         {hasChange}
         onViewDiff={viewDiff}
         {onIgnore}
+        {submodules}
+        {onSubmoduleUpdate}
+        {onOpenSubmodule}
       />
     {:else}
       <FileSearch

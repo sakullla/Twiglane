@@ -7514,6 +7514,7 @@ mod tests {
                 unmerged: false,
                 staged_lines: None,
                 unstaged_lines: None,
+                submodule: None,
             });
         }
         let snapshot = StatusSnapshot {
@@ -7554,6 +7555,7 @@ mod tests {
                 unmerged: false,
                 staged_lines: None,
                 unstaged_lines: None,
+                submodule: None,
             });
         }
         let dirty = StatusSnapshot {

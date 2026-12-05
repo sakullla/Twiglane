@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::model::{BranchInfo, ChangeKind, FileChange, StatusSnapshot};
+use crate::model::{BranchInfo, ChangeKind, FileChange, StatusSnapshot, SubmoduleChange};
 
 #[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
@@ -21,6 +21,7 @@ pub fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, AppError> {
             unmerged: file.unmerged,
             staged_lines: None,
             unstaged_lines: None,
+            submodule: file.submodule,
         });
     })?;
     Ok(StatusSnapshot {
@@ -63,6 +64,7 @@ struct StatusFile<'a> {
     unstaged: ChangeKind,
     untracked: bool,
     unmerged: bool,
+    submodule: Option<SubmoduleChange>,
 }
 
 /// Borrow the process output and visit records without copying or indexing it.
@@ -110,6 +112,7 @@ fn visit_status(bytes: &[u8], mut visit: impl FnMut(StatusFile<'_>)) -> Result<B
                 unstaged: ChangeKind::None,
                 untracked: true,
                 unmerged: false,
+                submodule: None,
             });
             continue;
         }
@@ -186,6 +189,7 @@ fn parse_ordinary(record: &str) -> Result<StatusFile<'_>, AppError> {
         unstaged,
         untracked: false,
         unmerged: staged == ChangeKind::Unmerged || unstaged == ChangeKind::Unmerged,
+        submodule: submodule_field(fields[2], &fields[3..6]),
     })
 }
 
@@ -199,6 +203,7 @@ fn parse_rename<'a>(record: &'a str, original: &'a str) -> Result<StatusFile<'a>
         unstaged,
         untracked: false,
         unmerged: false,
+        submodule: submodule_field(fields[2], &fields[3..6]),
     })
 }
 
@@ -212,7 +217,27 @@ fn parse_unmerged(record: &str) -> Result<StatusFile<'_>, AppError> {
         unstaged,
         untracked: false,
         unmerged: true,
+        submodule: submodule_field(fields[2], &fields[3..7]),
     })
+}
+
+/// gitlink 的文件模式。
+const GITLINK_MODE: &str = "160000";
+
+/// porcelain v2 的 `<sub>` 字段：`N...` 是普通文件；`S<c><m><u>` 是子模块，
+/// 三位分别表示指针变化（C）、内部已跟踪文件有修改（M）、内部有未跟踪文件（U）。
+/// 子模块目录不存在（例如已删除或尚未检出）时 Git 仍可能给 `N...`，这时靠任一侧模式是
+/// 160000 认出它是 gitlink。
+fn submodule_field(sub: &str, modes: &[&str]) -> Option<SubmoduleChange> {
+    let bytes = sub.as_bytes();
+    if bytes.len() == 4 && bytes[0] == b'S' {
+        return Some(SubmoduleChange {
+            commit_changed: bytes[1] == b'C',
+            modified: bytes[2] == b'M',
+            untracked: bytes[3] == b'U',
+        });
+    }
+    modes.contains(&GITLINK_MODE).then(SubmoduleChange::default)
 }
 
 fn parse_divergence(token: &str) -> Option<u64> {
@@ -327,6 +352,26 @@ mod tests {
         assert_eq!(status.files[1].staged, ChangeKind::Renamed);
         assert!(status.files[2].untracked);
         assert_eq!(status.files[2].path, "new file.txt");
+    }
+
+    #[test]
+    fn parses_submodule_field_and_gitlink_mode() {
+        let raw = concat!(
+            "1 .M SC.. 160000 160000 160000 aaa aaa pointer\0",
+            "1 .M S.MU 160000 160000 160000 aaa aaa dirty sub\0",
+            "1 D. N... 160000 000000 000000 aaa 000 removed\0",
+            "1 .M N... 100644 100644 100644 aaa bbb plain.txt\0",
+            "u UU S... 160000 160000 160000 160000 aaa bbb ccc clash\0",
+        );
+        let status = parse_status(raw.as_bytes()).unwrap();
+        let sub = |index: usize| status.files[index].submodule;
+        assert_eq!(sub(0), Some(SubmoduleChange { commit_changed: true, modified: false, untracked: false }));
+        assert_eq!(status.files[1].path, "dirty sub");
+        assert_eq!(sub(1), Some(SubmoduleChange { commit_changed: false, modified: true, untracked: true }));
+        assert_eq!(sub(2), Some(SubmoduleChange::default()));
+        assert_eq!(sub(3), None);
+        assert_eq!(sub(4), Some(SubmoduleChange::default()));
+        assert!(status.files[4].unmerged);
     }
 
     #[test]

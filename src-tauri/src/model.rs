@@ -129,6 +129,61 @@ pub struct FileChange {
     /// 未暂存一侧。未跟踪文本文件的新增行数是文件当前行数，删除为 0。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unstaged_lines: Option<LineStat>,
+    /// 这一行是子模块（gitlink，mode 160000）时的状态；普通文件不填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleChange>,
+}
+
+/// porcelain v2 的 `S<c><m><u>` 字段：指针变化、子模块内已跟踪文件有修改、子模块内有未跟踪文件。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleChange {
+    pub commit_changed: bool,
+    pub modified: bool,
+    pub untracked: bool,
+}
+
+/// 子模块在超级仓库中的状态（`git submodule status` 的前缀字符）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SubmoduleState {
+    /// `-`：还没有初始化（工作区里没有检出）。
+    Uninitialized,
+    /// ` `：已检出，且检出的提交就是超级仓库记录的提交。
+    CheckedOut,
+    /// `+`：已检出，但检出的提交与超级仓库记录的不同。
+    PointerChanged,
+    /// `U`：合并冲突中。
+    Conflict,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleEntry {
+    pub path: String,
+    /// 未初始化与已检出时是超级仓库记录的提交；指针不同时是子模块当前检出的提交。冲突时为全 0。
+    pub oid: String,
+    pub state: SubmoduleState,
+    /// `git describe` 的结果（例如标签名），没有时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub describe: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleList {
+    pub generation: u64,
+    pub entries: Vec<SubmoduleEntry>,
+}
+
+/// gitlink 差异：新旧两侧记录的子模块提交。新增子模块没有旧提交，删除没有新提交。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmoduleDiff {
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+    /// 工作区一侧带 `-dirty`：子模块内有未提交的修改。
+    pub dirty: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -230,6 +285,9 @@ pub struct DiffResponse {
     pub old_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_size: Option<u64>,
+    /// 子模块指针（gitlink）差异：显示新旧提交卡片，而不是一行「Subproject commit」文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule: Option<SubmoduleDiff>,
 }
 
 /// 差异上下文按段展开返回的行切片（1 起算）。只读，不改动原始差异快照与块索引。

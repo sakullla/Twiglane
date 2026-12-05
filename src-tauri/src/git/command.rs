@@ -453,16 +453,66 @@ pub fn ls_files_command(git: &Path, root: &Path, relative: &Path) -> (PathBuf, V
     (git.to_path_buf(), args)
 }
 
-pub fn clone_command(git: &Path, url: &str, destination: &Path) -> (PathBuf, Vec<OsString>) {
-    (
-        git.to_path_buf(),
-        vec![
-            OsString::from("clone"),
-            OsString::from("--"),
-            OsString::from(url),
-            destination.as_os_str().to_os_string(),
-        ],
-    )
+/// 克隆；`recurse_submodules` 为真时同时初始化并检出子模块（`--recurse-submodules`）。
+pub fn clone_command_with(
+    git: &Path,
+    url: &str,
+    destination: &Path,
+    recurse_submodules: bool,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = vec![OsString::from("clone")];
+    if recurse_submodules {
+        args.push(OsString::from("--recurse-submodules"));
+    }
+    args.extend([
+        OsString::from("--"),
+        OsString::from(url),
+        destination.as_os_str().to_os_string(),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 只读：列出顶层子模块及其状态（`-` 未初始化、` ` 已检出、`+` 指针不同、`U` 冲突）。
+pub fn submodule_status_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([OsString::from("submodule"), OsString::from("status")]);
+    (git.to_path_buf(), args)
+}
+
+/// 只读：更新前核对子模块内是否有未提交修改。`--ignore-submodules=none` 让仓库里
+/// `submodule.<name>.ignore` 之类的配置不能把子模块内的修改藏起来。
+pub fn submodule_dirty_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("status"),
+        OsString::from("--porcelain=v2"),
+        OsString::from("-z"),
+        OsString::from("--ignore-submodules=none"),
+        OsString::from("--untracked-files=no"),
+        OsString::from("--"),
+    ]);
+    for path in paths {
+        args.push(path.as_os_str().to_os_string());
+    }
+    (git.to_path_buf(), args)
+}
+
+/// 初始化并更新所选子模块：`--checkout` 固定为检出超级仓库记录的提交，不按仓库配置
+/// 走 merge/rebase/自定义命令；`--recursive` 让嵌套子模块随之就位。
+pub fn submodule_update_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("submodule"),
+        OsString::from("update"),
+        OsString::from("--init"),
+        OsString::from("--checkout"),
+        OsString::from("--recursive"),
+        OsString::from("--"),
+    ]);
+    for path in paths {
+        args.push(path.as_os_str().to_os_string());
+    }
+    (git.to_path_buf(), args)
 }
 
 /// 读取生效的凭据助手配置（全局与仓库级）。
@@ -2419,10 +2469,27 @@ mod tests {
             .any(|pair| pair[0] == "-c" && pair[1] == "core.quotePath=false"));
         let destination = Path::new("/tmp/new repo");
         let (_program, clone_args) =
-            clone_command(git, "https://example.com/acme/app.git", destination);
+            clone_command_with(git, "https://example.com/acme/app.git", destination, false);
         assert_structured(git, &clone_args);
         assert_eq!(clone_args[2], "https://example.com/acme/app.git");
         assert_eq!(clone_args[3], destination.as_os_str());
+        let (_program, recurse_args) =
+            clone_command_with(git, "https://example.com/acme/app.git", destination, true);
+        assert_eq!(recurse_args[..3], [OsString::from("clone"), OsString::from("--recurse-submodules"), OsString::from("--")]);
+        assert_eq!(recurse_args.last().unwrap(), destination.as_os_str());
+        let subs = [PathBuf::from("libs/one"), PathBuf::from("-x")];
+        let update_args = submodule_update_command(git, root, &subs).1;
+        let split = update_args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(&update_args[split + 1..], subs.map(PathBuf::into_os_string).as_slice());
+        for flag in ["--init", "--checkout", "--recursive"] {
+            assert!(update_args[..split].iter().any(|arg| arg == flag), "{flag}");
+        }
+        assert!(!update_args.iter().any(|arg| arg == "--force" || arg == "-f" || arg == "--merge" || arg == "--rebase"));
+        let dirty_args = submodule_dirty_command(git, root, &[PathBuf::from("libs/one")]).1;
+        assert!(dirty_args.iter().any(|arg| arg == "--ignore-submodules=none"));
+        assert!(dirty_args.iter().any(|arg| arg == "--no-optional-locks"));
+        let status_args = submodule_status_command(git, root).1;
+        assert!(status_args.ends_with(&[OsString::from("submodule"), OsString::from("status")]));
         let upstream_args = set_upstream_to_command(git, root, "origin/main", "main").1;
         assert!(upstream_args
             .iter()

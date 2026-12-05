@@ -1278,11 +1278,13 @@ async fn fetch_remote(
     request_id: u64,
     credential: Option<crate::git::credential::HttpCredential>,
     background: Option<bool>,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<crate::git::sync::BackgroundFetched, AppError> {
     if background == Some(true) {
         return crate::git::sync::fetch_remote_background(state.inner(), &path, generation, request_id).await;
     }
-    crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id, credential.as_ref()).await
+    // 手动获取没有 fetchedGeneration，序列化结果与 StatusSnapshot 相同。
+    let snapshot = crate::git::sync::fetch_remote(state.inner(), &path, generation, request_id, credential.as_ref()).await?;
+    Ok(crate::git::sync::BackgroundFetched { snapshot, fetched_generation: None })
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1382,8 +1384,13 @@ async fn track_remote_as(
     .await
 }
 
+/// `background` 为真时只取消这个仓库正在进行的后台自动获取；没有后台获取在途时不做任何事，
+/// 不会打断用户自己发起的远程操作。
 #[tauri::command]
-fn cancel_remote(state: State<'_, Arc<Backend>>, path: String) -> Result<(), AppError> {
+fn cancel_remote(state: State<'_, Arc<Backend>>, path: String, background: Option<bool>) -> Result<(), AppError> {
+    if background == Some(true) {
+        return crate::git::sync::cancel_background_fetch(state.inner(), &path).map(|_| ());
+    }
     crate::git::sync::cancel_remote(state.inner(), &path)
 }
 
@@ -3467,7 +3474,8 @@ two
     fn cliora_cherry_pick_failure_preserves_existing_result() { cliora_cherry_pick_case("failure-preserve"); }
 
     fn payload_after(command: &str) -> &str {
-        let marker = format!("\"{command}\"");
+        // 定位 invoke 调用处（`invoke<T>("command"`），不被命令名清单等其他引用干扰。
+        let marker = format!(">(\"{command}\"");
         let start = API_SOURCE
             .find(&marker)
             .unwrap_or_else(|| panic!("missing {command}"));

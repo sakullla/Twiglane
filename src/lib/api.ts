@@ -163,22 +163,36 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
 /* ---------------------------------------------------------------- *
  * 后台自动获取让行（R1）
  *
- * 后台获取永远让手动操作先走：本地仓库在途时先取消它（获取被打断不改工作区、索引与 HEAD，
- * 只少更新一次远程跟踪引用），远端仓库等它结束（agent 的写入不能半路撤回）。
- * 后台获取本身是一次写入，会把仓库代次推进一格；手动操作拿着获取前的代次进来时，
- * 只要中间只隔了这一轮获取，就换成获取后的代次，不因为后台获取报「状态已变化」。
- * 结果依赖远程跟踪引用、又没有期望值把关的操作（按引用名合并、从引用建分支、跟踪远程分支）
- * 只等待不换代次，仍由代次检查拒绝，界面刷新后由用户重新确认。
+ * 后台获取永远让手动操作先走：本地仓库在途时只取消这一轮后台获取（cancel_remote 带 background，
+ * 后端确认后台获取仍在途才取消，不会打断用户自己的远程操作；获取被打断不改工作区、索引与 HEAD），
+ * 远端仓库等它结束（agent 的写入不能半路撤回）。
+ *
+ * 后台获取本身是一次写入，会把仓库代次推进一格。手动操作拿着获取前的代次进来时，只有确认
+ * 「获取前代次 → 获取后代次」之间唯一的变化就是这次获取，才换成获取后的代次：
+ * - 本地：后端返回获取写入自己产生的代次（fetchedGeneration，失败时为 error.generation），且只在
+ *   它正好是获取前代次 + 1、读回状态时代次没再变时才给；这一轮期间收到同仓库的 repo-changed
+ *   （外部文件变更推进了代次）就不换。换过去的代次之后若又有变化，后端写锁的代次检查照常拒绝。
+ * - 远端：获取回执推进代次前的值必须等于获取前代次，换代次时会话代次仍须等于获取推进后的值。
+ * 不满足时不换，按原代次发送，由代次检查以「状态已变化」拒绝，界面刷新后让用户重新确认。
+ *
+ * 不换代次（只等待）的操作：
+ * - 结果依赖远程跟踪引用的当前位置、又没有期望值把关的（按引用名合并、从引用建分支、跟踪远程分支、
+ *   切换到远程分支、更新本地分支）；
+ * - 破坏性操作（放弃修改、删除、移除、检出提交、撤销提交、中止合并等）：一律要求用户看过最新状态。
  * ---------------------------------------------------------------- */
 
 interface BackgroundFetchRound {
   /** 这一轮开始时调用方给的代次。 */
   from: number;
-  /** 这一轮实际写入后的代次；没有真正执行（跳过、代次已过期）时为 null，不换代次。 */
+  /** 可以替调用方换成的代次：只有这次获取是唯一变化时才有值，否则为 null（不换代次）。 */
   to: number | null;
   settled: boolean;
-  /** 已有手动操作请求取消这一轮：后来的等待者不再重复取消，免得误伤随后开始的手动远程操作。 */
+  /** 这一轮开始后收到同仓库的外部变更：不再换代次。 */
+  tainted: boolean;
+  /** 已有手动操作请求取消这一轮：后来的等待者不再重复取消。 */
   cancelRequested: boolean;
+  /** 远端仓库：当前会话代次，换代次时必须仍等于 to。 */
+  current?: () => number;
   done: Promise<void>;
 }
 
@@ -213,22 +227,43 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
 ]);
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
-const BACKGROUND_FETCH_NO_REMAP = new Set(["start_merge", "create_branch_from", "track_remote_as"]);
-const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set(["mergeStart", "branchTrack"]);
+const BACKGROUND_FETCH_NO_REMAP = new Set([
+  "start_merge", "create_branch_from", "track_remote_as", "switch_branch", "update_branch",
+  // 破坏性操作：明确列出，下面的前缀规则再兜底。
+  "checkout_commit", "undo_commit", "abort_merge",
+]);
+/** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
+const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
+const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
+  "mergeStart", "branchTrack", "branchSwitch", "branchUpdate",
+  "discard", "branchDelete", "tagDelete", "deleteRemoteBranch", "remoteRemove", "stashDelete",
+  "mergeAbort", "undoCommit", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
+]);
 
-/** 登记一轮后台获取；run 的结果与错误原样返回，to 由 settledAt 从结果推出。 */
+function remapsAfterBackgroundFetch(command: string): boolean {
+  return !BACKGROUND_FETCH_NO_REMAP.has(command) && !BACKGROUND_FETCH_DESTRUCTIVE.test(command);
+}
+
+/**
+ * 登记一轮后台获取；run 的结果与错误原样返回。settledAt/failedAt 从结果推出可换成的代次，
+ * 推不出（不能确认这次获取是唯一变化）时返回 null。
+ */
 async function runBackgroundFetch<T>(
   key: string,
   generation: number,
   run: () => Promise<T>,
   settledAt: (value: T) => number | null,
+  failedAt: (failure: ReturnType<typeof normalizeError>) => number | null,
+  current?: () => number,
 ): Promise<T> {
   let finish!: () => void;
   const round: BackgroundFetchRound = {
     from: generation,
     to: null,
     settled: false,
+    tainted: false,
     cancelRequested: false,
+    current,
     done: new Promise<void>((resolve) => {
       finish = resolve;
     }),
@@ -240,7 +275,7 @@ async function runBackgroundFetch<T>(
     return value;
   } catch (error) {
     const failure = normalizeError(error);
-    round.to = BACKGROUND_FETCH_NOT_RUN.has(failure.code) ? null : failure.generation ?? null;
+    round.to = BACKGROUND_FETCH_NOT_RUN.has(failure.code) ? null : failedAt(failure);
     throw error;
   } finally {
     round.settled = true;
@@ -248,12 +283,21 @@ async function runBackgroundFetch<T>(
   }
 }
 
+/**
+ * 同仓库出现了外部变更（repo-changed）：这一轮开始之后的变更都让它不再换代次。
+ * 事件代次不超过获取前代次的是旧变化（调用方的代次已经包含），不算。
+ */
+function noteRepoChangedForBackgroundFetch(path: string, generation: number, degraded: boolean): void {
+  const round = backgroundFetchRounds.get(path);
+  if (round && (degraded || generation > round.from)) round.tainted = true;
+}
+
 function backgroundFetchInFlight(key: string): boolean {
   const round = backgroundFetchRounds.get(key);
   return round !== undefined && !round.settled;
 }
 
-/** 调用方的代次是否正好停在某一轮后台获取之前（在途，或已完成且推进了代次）。 */
+/** 调用方的代次是否正好停在某一轮后台获取之前（在途，或已完成且可以换代次）。 */
 function behindBackgroundFetch(key: string, generation: number): boolean {
   const round = backgroundFetchRounds.get(key);
   return round !== undefined && round.from === generation && (!round.settled || round.to !== null);
@@ -261,7 +305,7 @@ function behindBackgroundFetch(key: string, generation: number): boolean {
 
 /**
  * 手动操作开始前让后台获取先退出：在途就（可选地取消并）等它结束；
- * 调用方的代次只落后这一轮获取时返回获取后的代次，否则原样返回。
+ * 调用方的代次只落后这一轮获取、且这次获取是唯一变化时返回获取后的代次，否则原样返回。
  */
 async function yieldToBackgroundFetch(
   key: string,
@@ -284,7 +328,17 @@ async function yieldToBackgroundFetch(
 /** 同步部分：后台获取已结束时按它的结果换代次（没有在途的一轮就不让出事件循环）。 */
 function remapAfterBackgroundFetch(key: string, generation: number, remap: boolean): number {
   const round = backgroundFetchRounds.get(key);
-  if (remap && round && round.settled && round.to !== null && round.from === generation) return round.to;
+  if (
+    remap &&
+    round &&
+    round.settled &&
+    round.to !== null &&
+    round.from === generation &&
+    !round.tainted &&
+    (round.current === undefined || round.current() === round.to)
+  ) {
+    return round.to;
+  }
   return generation;
 }
 
@@ -315,8 +369,9 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
       const generation = await yieldToBackgroundFetch(
         path,
         args.generation,
-        !BACKGROUND_FETCH_NO_REMAP.has(command),
-        () => invoke<void>("cancel_remote", { path }),
+        remapsAfterBackgroundFetch(command),
+        // 只取消后台获取：后端确认它仍在途才取消，不会打断用户自己在途的远程操作。
+        () => invoke<void>("cancel_remote", { path, background: true }),
       );
       if (generation !== args.generation) args = { ...args, generation };
     }
@@ -331,7 +386,15 @@ export async function listenEvent<T>(
   handler: (payload: T) => void,
 ): Promise<() => void> {
   const { listen } = await import("@tauri-apps/api/event");
-  const unlisten = await listen<T>(name, (event) => handler(event.payload));
+  const unlisten = await listen<T>(name, (event) => {
+    if (name === "repo-changed") {
+      const change = event.payload as { path?: unknown; generation?: unknown; degraded?: unknown };
+      if (typeof change.path === "string" && typeof change.generation === "number") {
+        noteRepoChangedForBackgroundFetch(change.path, change.generation, change.degraded === true);
+      }
+    }
+    handler(event.payload);
+  });
   const dispatch = (event: Event) => handler((event as CustomEvent<T>).detail);
   remoteEvents.addEventListener(name, dispatch);
   return () => {
@@ -756,6 +819,9 @@ function noteRemoteOutcome(session: RemoteRepositorySession, op: string, recorde
   }
 }
 
+/** 最近一次获取回执落定时，代次从哪一格推进到哪一格（后台获取据此确认自己是唯一变化）。 */
+const remoteFetchAdvances = new WeakMap<RemoteRepositorySession, { before: number; after: number }>();
+
 async function settleRemoteWrite(
   session: RemoteRepositorySession,
   result: RemoteWriteResult,
@@ -772,7 +838,9 @@ async function settleRemoteWrite(
     if ((op === "commit" || op === "commitAndPush") && result.draftCleared !== false) session.draft = "";
     noteRemoteOutcome(session, op, result.reviewOutcome);
     session.diffs = newRemoteDiffCache();
+    const before = session.generation;
     advanceRemoteGeneration(session, result.snapshot);
+    if (op === "fetch") remoteFetchAdvances.set(session, { before, after: session.generation });
     noteRemoteState();
     return result.snapshot;
   }
@@ -1477,9 +1545,15 @@ const apiBase = {
       ? runBackgroundFetch(
         path,
         generation,
-        () => invoke<StatusSnapshot>("fetch_remote", { path, generation, requestId, background: true }),
-        (snapshot) => snapshot.generation,
-      )
+        () => invoke<StatusSnapshot & { fetchedGeneration?: number | null }>(
+          "fetch_remote",
+          { path, generation, requestId, background: true },
+        ),
+        // 后端只在获取是唯一变化时给 fetchedGeneration；这里再核对一遍，不信任缺字段或对不上的值。
+        ({ fetchedGeneration, generation: settled }) =>
+          fetchedGeneration === generation + 1 && settled === fetchedGeneration ? fetchedGeneration : null,
+        (failure) => (failure.generation === generation + 1 ? failure.generation : null),
+      ).then(({ fetchedGeneration: _own, ...snapshot }) => snapshot as StatusSnapshot)
       : invoke<StatusSnapshot>("fetch_remote", withCredential({ path, generation, requestId }, credential)),
   pullFastForward: (path: string, generation: number, requestId: number, credential: HttpCredential | null = null) =>
     invoke<StatusSnapshot>("pull_fast_forward", withCredential({ path, generation, requestId }, credential)),
@@ -2423,6 +2497,12 @@ async function remoteTerminalCall(
 }
 
 function publishRemoteEvent(name: string, detail: object): void {
+  if (name === "repo-changed") {
+    const change = detail as { path?: unknown; generation?: unknown; degraded?: unknown };
+    if (typeof change.path === "string" && typeof change.generation === "number") {
+      noteRepoChangedForBackgroundFetch(change.path, change.generation, change.degraded === true);
+    }
+  }
   remoteEvents.dispatchEvent(new CustomEvent(name, { detail }));
 }
 
@@ -3775,11 +3855,18 @@ const remoteOverrides: Record<string, unknown> = {
         throw remoteError("busy_skipped", "另一项远端操作正在进行，这一轮自动获取已跳过。", session.generation);
       }
       // 手动写入在 remoteWrite/remoteBridgeWriteResult 入口等这一轮结束，不会撞上它留下的 pending。
+      remoteFetchAdvances.delete(session);
       return runBackgroundFetch(
         session.key,
         generation,
         () => remoteBackgroundFetch(session, generation),
-        (status) => status.generation,
+        () => {
+          // 获取回执推进代次之前会话代次必须仍是获取前的值（期间没有外部变更），且确实推进了。
+          const advance = remoteFetchAdvances.get(session);
+          return advance && advance.before === generation && advance.after !== advance.before ? advance.after : null;
+        },
+        () => null,
+        () => session.generation,
       );
     }
     const { snapshot, credentialNote } = await remoteSyncWrite(session, generation, "fetch", withCredential({}, credential));

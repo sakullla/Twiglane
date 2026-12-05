@@ -597,12 +597,17 @@ pub async fn set_remote_push_url(
 
 /// 后台自动获取（R1）：与手动获取同一条命令，但不接受凭据；同步类操作在途时不排队，
 /// 直接以 `busy_skipped` 跳过本轮，调用方把它当作「这次没做」，不是失败。
+///
+/// 返回值额外带 `fetched_generation`：只有获取的写入确实执行、且它是从调用方代次到当前代次
+/// 之间唯一的一次推进（获取写入正好推进一格，读回状态时代次没再变化）时才有值。前端据此决定
+/// 能否把「获取前代次」换成获取后的代次；期间有外部变更（watcher 推进代次）时为 None，
+/// 手动写入照常被代次检查拒绝。失败时同样只在这一条件成立时带 generation，否则不带。
 pub async fn fetch_remote_background(
     backend: &Backend,
     path: &str,
     generation: u64,
     request_id: u64,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<BackgroundFetched, AppError> {
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = match backend.actions.enter(action_key("sync", &key)) {
@@ -610,10 +615,82 @@ pub async fn fetch_remote_background(
         Err(error) if error.code == "duplicate" => return Err(busy_skipped()),
         Err(error) => return Err(error),
     };
-    let generation = fetch_refs(backend, &root, generation, request_id, Vec::new()).await?;
-    settle_read!(backend, &root, generation, |current| snapshot_at(
-        backend, &root, current, internal_request_id()
-    ).await).map_err(sync_readback)
+    // 在 action gate 之后登记、在它之前撤销（局部变量逆序析构）：登记期间同仓库不会有别的
+    // 同步类远程操作，cancel_background_fetch 只会打断这一轮。
+    let _active = backend.background_fetches.enter(&key);
+    let write_request = internal_request_id();
+    let result = async {
+        let fetched = fetch_refs(backend, &root, generation, request_id, Vec::new(), write_request).await?;
+        settle_read!(backend, &root, fetched, |current| snapshot_at(
+            backend, &root, current, internal_request_id()
+        ).await).map_err(sync_readback)
+    }
+    .await;
+    let own = backend
+        .scheduler
+        .written_generation(&key, write_request)
+        .filter(|written| *written == generation + 1);
+    match result {
+        Ok(snapshot) => {
+            let fetched_generation = own.filter(|written| *written == snapshot.generation);
+            Ok(BackgroundFetched { snapshot, fetched_generation })
+        }
+        Err(mut error) => {
+            let current = backend.scheduler.current_generation(&key);
+            error.generation = own.filter(|written| *written == current);
+            Err(error)
+        }
+    }
+}
+
+/// 后台获取的结果：状态快照与「获取自身产生的代次」。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundFetched {
+    #[serde(flatten)]
+    pub snapshot: StatusSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched_generation: Option<u64>,
+}
+
+/// 正在进行后台获取的仓库。登记与取消在同一把锁下，取消不会落到登记撤销后才开始的手动操作上。
+#[derive(Default)]
+pub struct BackgroundFetches {
+    active: std::sync::Mutex<HashSet<String>>,
+}
+
+pub struct BackgroundFetchEntry<'a> {
+    owner: &'a BackgroundFetches,
+    key: String,
+}
+
+impl BackgroundFetches {
+    fn enter(&self, key: &str) -> BackgroundFetchEntry<'_> {
+        self.lock().insert(key.to_string());
+        BackgroundFetchEntry { owner: self, key: key.to_string() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.active.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl Drop for BackgroundFetchEntry<'_> {
+    fn drop(&mut self) {
+        self.owner.lock().remove(&self.key);
+    }
+}
+
+/// 只取消这个仓库正在进行的后台获取；没有后台获取在途时什么都不做，不会打断用户的远程操作。
+pub fn cancel_background_fetch(backend: &Backend, path: &str) -> Result<bool, AppError> {
+    let root = repo_root(path)?;
+    let key = repo_key(&root);
+    let active = backend.background_fetches.lock();
+    if !active.contains(&key) {
+        return Ok(false);
+    }
+    backend.scheduler.cancel_remote(&key);
+    Ok(true)
 }
 
 pub(crate) fn busy_skipped() -> AppError {
@@ -635,7 +712,7 @@ pub async fn fetch_remote(
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
     let result = async {
-        let generation = fetch_refs(backend, &root, generation, request_id, auth).await?;
+        let generation = fetch_refs(backend, &root, generation, request_id, auth, internal_request_id()).await?;
         settle_read!(backend, &root, generation, |current| snapshot_at(
             backend, &root, current, internal_request_id()
         ).await).map_err(sync_readback)
@@ -654,7 +731,7 @@ pub async fn fetch_branches(
     let root = repo_root(path)?;
     let _guard = backend.actions.enter(action_key("sync", &repo_key(&root)))?;
     let result = async {
-        let generation = fetch_refs(backend, &root, generation, request_id, auth).await?;
+        let generation = fetch_refs(backend, &root, generation, request_id, auth, internal_request_id()).await?;
         settle_read!(backend, &root, generation, |current| {
             load_branch_state(backend, &root, current, internal_request_id()).await
         }).map_err(sync_readback)
@@ -668,6 +745,7 @@ async fn fetch_refs(
     generation: u64,
     request_id: u64,
     auth: Vec<(OsString, OsString)>,
+    write_request: u64,
 ) -> Result<u64, AppError> {
     let git = require_git(backend).await?;
     let (program, args) = remote_names_command(&git.path, root);
@@ -687,7 +765,7 @@ async fn fetch_refs(
         backend,
         root,
         remotes.generation,
-        internal_request_id(),
+        write_request,
         program,
         args,
         auth,
@@ -4367,8 +4445,70 @@ mod tests {
         let fetched = fetch_remote_background(&backend, &opened.summary.path, opened.generation, 3)
             .await
             .unwrap();
-        assert!(fetched.branch.remote_checked_at_ms.is_some());
-        assert!(fetched.branch.live_remote_checked);
+        assert!(fetched.snapshot.branch.remote_checked_at_ms.is_some());
+        assert!(fetched.snapshot.branch.live_remote_checked);
+        // 没有外部变更：获取自己推进了正好一格，代次可以替调用方换过去。
+        assert_eq!(fetched.fetched_generation, Some(opened.generation + 1));
+        assert_eq!(fetched.snapshot.generation, opened.generation + 1);
+        // 没有后台获取在途：后台取消什么都不做。
+        assert!(!cancel_background_fetch(&backend, &opened.summary.path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn background_fetch_cancel_only_targets_an_active_background_round() {
+        let fixture = crate::test_support::git_fixture("auto-fetch-cancel-scope");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let key = opened.summary.path.clone();
+        // 手动远程操作在途（没有后台登记）时，后台取消不碰仓库级的远程取消令牌。
+        let before = backend.scheduler.remote_token_for_test(&key);
+        assert!(!cancel_background_fetch(&backend, &key).unwrap());
+        assert!(!before.is_cancelled());
+        let entry = backend.background_fetches.enter(&key);
+        assert!(cancel_background_fetch(&backend, &key).unwrap());
+        assert!(before.is_cancelled());
+        drop(entry);
+        assert!(!cancel_background_fetch(&backend, &key).unwrap());
+    }
+
+    /// 后台获取进行中仓库被外部改动（watcher 推进代次）：不给出「获取自身代次」，
+    /// 拿着获取前代次换算出来的值去放弃修改会被代次检查拒绝，文件不动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_fetch_withholds_its_generation_after_an_external_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = crate::test_support::git_fixture("auto-fetch-external-change");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let script = fixture.path().join("slow-upload-pack.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 1\nexec git-upload-pack \"$@\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        git(&work, &["config", "remote.origin.uploadpack", script.to_str().unwrap()]);
+        fs::write(work.join("file.txt"), "base\nlocal edit\n").unwrap();
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+        let from = opened.generation;
+        let external = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            // 编辑器保存了文件：watcher 推进代次。
+            fs::write(work.join("file.txt"), "base\nlocal edit\nsaved again\n").unwrap();
+            backend.scheduler.bump_generation(&path)
+        };
+        let (result, _bumped) = tokio::join!(fetch_remote_background(&backend, &path, from, 2), external);
+        match result {
+            Ok(fetched) => {
+                assert_eq!(fetched.fetched_generation, None);
+                assert!(fetched.snapshot.generation > from + 1);
+            }
+            Err(error) => assert_eq!(error.generation, None, "{error:?}"),
+        }
+        // 前端若仍把获取前代次换成 from + 1，这次放弃修改必须被拒绝。
+        let rejected = crate::git::resolve::discard_changes(&backend, &path, &["file.txt".to_string()], true, from + 1, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "stale");
+        assert_eq!(fs::read_to_string(work.join("file.txt")).unwrap(), "base\nlocal edit\nsaved again\n");
     }
 
     #[test]

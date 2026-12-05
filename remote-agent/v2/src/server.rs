@@ -2678,7 +2678,7 @@ impl Context {
             WriteOp::Fetch => {
                 // 后台自动获取：不带凭据，同步在途时以 busy_skipped 跳过本轮。
                 let snapshot = if bool_field(fields, "background") {
-                    sync::fetch_remote_background(backend, path, generation, request_id).await?
+                    sync::fetch_remote_background(backend, path, generation, request_id).await?.snapshot
                 } else {
                     sync::fetch_remote(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?
                 };

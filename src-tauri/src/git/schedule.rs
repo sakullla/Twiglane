@@ -62,6 +62,9 @@ struct RepoLane {
     generation: AtomicU64,
     /// 远程操作（推送、获取、删除远程分支）的取消令牌：用户主动取消时只停这个仓库的网络命令。
     remote_cancel: StdMutex<Arc<Shutdown>>,
+    /// 最近一次写入任务（请求 id，它自己把代次推进到的值）。代次只在写入任务里加一，
+    /// 调用方据此确认「这次写入确实执行了、推进到哪一格」，不被同时发生的外部变更混淆。
+    last_write: StdMutex<(u64, u64)>,
 }
 
 pub struct GitScheduler<R> {
@@ -124,6 +127,11 @@ impl<R: ProcessRunner> GitScheduler<R> {
         *slot = Arc::new(Shutdown::new());
     }
 
+    #[cfg(test)]
+    pub(crate) fn remote_token_for_test(&self, repo_key: &str) -> Arc<Shutdown> {
+        Self::remote_cancel_token(&self.lane(repo_key))
+    }
+
     fn remote_cancel_token(lane: &RepoLane) -> Arc<Shutdown> {
         lane.remote_cancel
             .lock()
@@ -133,6 +141,14 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     pub fn current_generation(&self, repo_key: &str) -> u64 {
         self.lane(repo_key).generation.load(Ordering::SeqCst)
+    }
+
+    /// 这个请求 id 的写入任务是否真正执行过（已进入运行、推进了代次），以及它推进到的代次。
+    /// 只认最近一次写入：之后又有别的写入时返回 None，调用方按「无法确认」处理。
+    pub fn written_generation(&self, repo_key: &str, request_id: u64) -> Option<u64> {
+        let lane = self.lane(repo_key);
+        let (request, written) = *lane.last_write.lock().unwrap_or_else(|error| error.into_inner());
+        (request == request_id && written != 0).then_some(written)
     }
 
     pub fn bump_generation(&self, repo_key: &str) -> u64 {
@@ -351,7 +367,8 @@ impl<R: ProcessRunner> GitScheduler<R> {
             })
             .await;
         if job.kind == JobKind::Write {
-            lane.generation.fetch_add(1, Ordering::SeqCst);
+            let written = lane.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *lane.last_write.lock().unwrap_or_else(|error| error.into_inner()) = (job.request_id, written);
         }
         let output = map_runner(result)?;
         let after = lane.generation.load(Ordering::SeqCst);
@@ -376,6 +393,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
                     write: Arc::new(Mutex::new(())),
                     generation: AtomicU64::new(1),
                     remote_cancel: StdMutex::new(Arc::new(Shutdown::new())),
+                    last_write: StdMutex::new((0, 0)),
                 })
             })
             .clone()

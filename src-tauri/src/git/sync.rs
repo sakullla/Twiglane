@@ -6685,9 +6685,19 @@ mod tests {
             .args(["merge", "--no-edit", "x"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            // CI 主机推导不出提交身份：不给身份时合并会在产生冲突前就失败。
+            .env("GIT_AUTHOR_NAME", "Twiglane Test")
+            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Twiglane Test")
+            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
             .output()
             .unwrap();
         assert!(!merged.status.success());
+        assert!(
+            !git_text(&work, &["ls-files", "--unmerged"]).is_empty(),
+            "merge must stop on a submodule conflict: {}",
+            String::from_utf8_lossy(&merged.stderr)
+        );
         let status = refresh_status(&backend, &cloned.path, backend.scheduler.current_generation(&cloned.path), 12).await.unwrap();
         let list = submodule_list(&backend, &cloned.path, status.generation, 13).await.unwrap();
         assert_eq!(list.entries[0].state, Conflict);

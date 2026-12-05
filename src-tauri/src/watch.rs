@@ -14,8 +14,57 @@ pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchMsg {
-    Event,
+    /// 一条需要处理的变化；`remote_refs` 表示它的全部路径都落在远程跟踪引用（或其 reflog、内部噪声）上。
+    Event { remote_refs: bool, at: Instant },
     Error,
+}
+
+/// 一次去抖窗口内合并的变化。
+///
+/// `remote_refs_only` 只在窗口内每一条事件的全部路径都落在 `.git/refs/remotes/**` 或
+/// `.git/logs/refs/remotes/**`（及内部噪声）上、且窗口内没有因队列满而丢事件时为真；
+/// 工作区、索引、HEAD、本地分支、packed-refs、配置等任何其他路径，以及无路径、重扫事件都让它为假。
+/// `first`/`last` 是窗口内第一条与最后一条事件被收到的时刻，调用方据此判断变化是否落在某个
+/// 已登记的回合（后台获取）之内。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeBatch {
+    pub remote_refs_only: bool,
+    pub first: Instant,
+    pub last: Instant,
+}
+
+#[derive(Debug, Default)]
+struct BatchState {
+    window: Option<ChangeBatch>,
+}
+
+impl BatchState {
+    fn record(&mut self, remote_refs: bool, at: Instant) {
+        match &mut self.window {
+            Some(batch) => {
+                batch.remote_refs_only &= remote_refs;
+                batch.first = batch.first.min(at);
+                batch.last = batch.last.max(at);
+            }
+            None => {
+                self.window = Some(ChangeBatch {
+                    remote_refs_only: remote_refs,
+                    first: at,
+                    last: at,
+                })
+            }
+        }
+    }
+
+    /// 取出这一窗口；期间发生过丢事件（队列满）时不能确认只有远程引用变化。
+    fn take(&mut self, lost: bool) -> Option<ChangeBatch> {
+        self.window.take().map(|mut batch| {
+            if lost {
+                batch.remote_refs_only = false;
+            }
+            batch
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -90,6 +139,32 @@ fn is_noise_path(root: &Path, path: &Path) -> bool {
     }
 }
 
+/// 远程跟踪引用及其 reflog：`.git/refs/remotes/**` 与 `.git/logs/refs/remotes/**`（含目录自身）。
+/// `packed-refs`、本地分支、HEAD 等都不在其中。
+fn is_remote_ref_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<&OsStr> = relative.components().map(Component::as_os_str).collect();
+    let prefix: &[&str] = match parts.get(1).and_then(|part| part.to_str()) {
+        Some("refs") => &[".git", "refs", "remotes"],
+        Some("logs") => &[".git", "logs", "refs", "remotes"],
+        _ => return false,
+    };
+    parts.len() >= prefix.len()
+        && parts.iter().zip(prefix).all(|(part, expected)| *part == OsStr::new(expected))
+}
+
+/// 一条（未被忽略的）事件是否只触及远程跟踪引用：必须带路径、不是重扫，且每条路径都是远程引用或内部噪声。
+pub(crate) fn touches_only_remote_refs(root: &Path, event: &Event) -> bool {
+    !event.need_rescan()
+        && !event.paths.is_empty()
+        && event
+            .paths
+            .iter()
+            .all(|path| is_remote_ref_path(root, path) || is_noise_path(root, path))
+}
+
 /// 带重扫标记的事件说明有事件丢失（macOS 上还带路径），不能按路径或类型判断，必须放行。
 pub(crate) fn is_ignored(root: &Path, event: &Event) -> bool {
     !event.need_rescan() && (is_read_access(&event.kind) || is_internal_noise(root, &event.paths))
@@ -126,7 +201,7 @@ impl WatchHub {
     pub fn watch(
         &self,
         path: PathBuf,
-        on_quiet: Arc<dyn Fn() + Send + Sync>,
+        on_quiet: Arc<dyn Fn(ChangeBatch) + Send + Sync>,
         on_degraded: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), AppError> {
         self.stop();
@@ -136,16 +211,23 @@ impl WatchHub {
         let (tx, mut rx) = mpsc::channel(32);
         let tx_events = tx.clone();
         let root = path.clone();
+        // 队列满丢掉的事件可能是任何路径：之后发出的这一窗口不能再按「只有远程引用」处理。
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_events = Arc::clone(&lost);
         let mut watcher =
             notify::recommended_watcher(move |result: Result<notify::Event, notify::Error>| {
                 let message = match &result {
                     Ok(event) if is_ignored(&root, event) => return,
-                    Ok(_) => WatchMsg::Event,
+                    Ok(event) => WatchMsg::Event {
+                        remote_refs: touches_only_remote_refs(&root, event),
+                        at: Instant::now(),
+                    },
                     Err(_) => WatchMsg::Error,
                 };
                 match tx_events.try_send(message) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
+                        lost_events.store(true, Ordering::SeqCst);
                         let _ = tx_events.try_send(WatchMsg::Error);
                     }
                     Err(TrySendError::Closed(_)) => {}
@@ -160,24 +242,29 @@ impl WatchHub {
         let quiet = on_quiet;
         let handle = tokio::spawn(async move {
             let mut clock = DebounceClock::new(WATCH_DEBOUNCE);
+            let mut batch = BatchState::default();
             loop {
                 if let Some(deadline) = clock.deadline() {
                     let wait = deadline.saturating_duration_since(Instant::now());
                     tokio::select! {
                         message = rx.recv() => {
-                            if !handle_message(message, &mut clock, &announced, &degraded) {
+                            if !handle_message(message, &mut clock, &mut batch, &announced, &degraded) {
                                 break;
                             }
                         }
                         _ = tokio::time::sleep(wait) => {
                             if clock.poll(Instant::now()) {
-                                quiet();
+                                let now = Instant::now();
+                                let window = batch
+                                    .take(lost.swap(false, Ordering::SeqCst))
+                                    .unwrap_or(ChangeBatch { remote_refs_only: false, first: now, last: now });
+                                quiet(window);
                             }
                         }
                     }
                 } else {
                     let message = rx.recv().await;
-                    if !handle_message(message, &mut clock, &announced, &degraded) {
+                    if !handle_message(message, &mut clock, &mut batch, &announced, &degraded) {
                         break;
                     }
                 }
@@ -201,11 +288,13 @@ impl Default for WatchHub {
 fn handle_message(
     message: Option<WatchMsg>,
     clock: &mut DebounceClock,
+    batch: &mut BatchState,
     announced: &AtomicBool,
     degraded: &Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
     match message {
-        Some(WatchMsg::Event) => {
+        Some(WatchMsg::Event { remote_refs, at }) => {
+            batch.record(remote_refs, at);
             clock.touch(Instant::now());
             true
         }
@@ -308,6 +397,75 @@ mod tests {
     }
 
     #[test]
+    fn only_remote_tracking_refs_and_their_reflogs_count_as_remote_refs() {
+        use notify::event::{Flag, ModifyKind};
+
+        let root = Path::new("/repo");
+        let event = |paths: &[&str]| {
+            paths.iter().fold(Event::new(EventKind::Modify(ModifyKind::Any)), |event, path| {
+                event.add_path(root.join(path))
+            })
+        };
+        for paths in [
+            &[".git/refs/remotes/origin/main"][..],
+            &[".git/refs/remotes"],
+            &[".git/refs/remotes/origin"],
+            &[".git/logs/refs/remotes/origin/feature/x"],
+            &[".git/refs/remotes/origin/main.lock", ".git/refs/remotes/origin/main"],
+            &[".git/logs/refs/remotes/origin/main", ".git/objects/ab/cdef", ".git/FETCH_HEAD"],
+        ] {
+            assert!(touches_only_remote_refs(root, &event(paths)), "{paths:?}");
+        }
+        for paths in [
+            &[".git/packed-refs"][..],
+            &[".git/refs/heads/main"],
+            &[".git/logs/refs/heads/main"],
+            &[".git/logs/HEAD"],
+            &[".git/HEAD"],
+            &[".git/index"],
+            &[".git/config"],
+            &[".git/refs"],
+            &[".git/logs/refs"],
+            &[".git/refs/remotes-old/x"],
+            &["refs/remotes/origin/main"],
+            &["src/main.rs"],
+            &[".git/refs/remotes/origin/main", "src/main.rs"],
+            &[".git/refs/remotes/origin/main", ".git/packed-refs"],
+            &[],
+        ] {
+            assert!(!touches_only_remote_refs(root, &event(paths)), "{paths:?}");
+        }
+        assert!(!touches_only_remote_refs(
+            root,
+            &event(&[".git/refs/remotes/origin/main"]).set_flag(Flag::Rescan)
+        ));
+        assert!(!touches_only_remote_refs(
+            root,
+            &Event::new(EventKind::Any).add_path(PathBuf::from("/other/.git/refs/remotes/origin/main"))
+        ));
+    }
+
+    #[test]
+    fn a_window_is_remote_refs_only_when_every_event_is() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(100);
+        let mut batch = BatchState::default();
+        assert_eq!(batch.take(false), None);
+        batch.record(true, later);
+        batch.record(true, start);
+        assert_eq!(
+            batch.take(false),
+            Some(ChangeBatch { remote_refs_only: true, first: start, last: later })
+        );
+        batch.record(true, start);
+        batch.record(false, later);
+        assert!(!batch.take(false).unwrap().remote_refs_only);
+        // 队列满丢过事件：不能确认只有远程引用。
+        batch.record(true, start);
+        assert!(!batch.take(true).unwrap().remote_refs_only);
+    }
+
+    #[test]
     fn read_access_is_ignored_but_writes_are_not() {
         use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind};
 
@@ -373,7 +531,7 @@ mod tests {
         let hub = WatchHub::new();
         hub.watch(
             dir.path().to_path_buf(),
-            Arc::new(move || {
+            Arc::new(move |_| {
                 hits_callback.fetch_add(1, Ordering::SeqCst);
             }),
             Arc::new(|| {}),
@@ -413,7 +571,7 @@ mod tests {
         let hub = WatchHub::new();
         hub.watch(
             dir.path().to_path_buf(),
-            Arc::new(move || {
+            Arc::new(move |_| {
                 hits_callback.fetch_add(1, Ordering::SeqCst);
             }),
             Arc::new(|| {}),

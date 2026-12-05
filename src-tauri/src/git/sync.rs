@@ -1,7 +1,7 @@
 // The shared Git implementation also compiles in the Agent crate, which defines `agent`.
 #![allow(unexpected_cfgs)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -654,10 +654,25 @@ pub struct BackgroundFetched {
 }
 
 /// 正在进行后台获取的仓库。登记与取消在同一把锁下，取消不会落到登记撤销后才开始的手动操作上。
+///
+/// 同时记下每个仓库最近一轮后台获取的起止时刻：获取自己写入的远程跟踪引用要经过文件监听的
+/// 去抖才报出来，常常在这一轮结束之后，监听回调据此判断变化是否落在已登记的回合内
+/// （见 [`note_watch_batch`]）。
 #[derive(Default)]
 pub struct BackgroundFetches {
     active: std::sync::Mutex<HashSet<String>>,
+    rounds: std::sync::Mutex<HashMap<String, FetchRound>>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct FetchRound {
+    started: std::time::Instant,
+    ended: Option<std::time::Instant>,
+}
+
+/// 监听回调收到事件的时刻可能略晚于获取写完引用（平台的事件投递延迟）。只放宽这一段，
+/// 不放宽到去抖窗口：去抖只推迟回调，事件时刻在收到时就已记下。
+const FETCH_ROUND_EVENT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub struct BackgroundFetchEntry<'a> {
     owner: &'a BackgroundFetches,
@@ -667,18 +682,59 @@ pub struct BackgroundFetchEntry<'a> {
 impl BackgroundFetches {
     fn enter(&self, key: &str) -> BackgroundFetchEntry<'_> {
         self.lock().insert(key.to_string());
+        self.rounds_lock().insert(
+            key.to_string(),
+            FetchRound { started: std::time::Instant::now(), ended: None },
+        );
         BackgroundFetchEntry { owner: self, key: key.to_string() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.active.lock().unwrap_or_else(|error| error.into_inner())
     }
+
+    fn rounds_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, FetchRound>> {
+        self.rounds.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// `[first, last]` 这段时间收到的变化是否完全落在这个仓库最近一轮后台获取之内
+    /// （在途，或结束后不超过投递延迟余量）。
+    pub fn covers(&self, key: &str, first: std::time::Instant, last: std::time::Instant) -> bool {
+        let Some(round) = self.rounds_lock().get(key).copied() else {
+            return false;
+        };
+        first >= round.started
+            && round
+                .ended
+                .is_none_or(|ended| last <= ended + FETCH_ROUND_EVENT_GRACE)
+    }
 }
 
 impl Drop for BackgroundFetchEntry<'_> {
     fn drop(&mut self) {
+        if let Some(round) = self.owner.rounds_lock().get_mut(&self.key) {
+            round.ended.get_or_insert_with(std::time::Instant::now);
+        }
         self.owner.lock().remove(&self.key);
     }
+}
+
+/// 文件监听报出一窗口变化时调用：要推进代次时返回新代次（调用方随后发 repo-changed），
+/// 变化归属后台获取自身写入时返回 None，代次不动、也不发事件。
+///
+/// 归属条件同时成立才算（R1）：这一窗口的全部路径都落在 `.git/refs/remotes/**` 与
+/// `.git/logs/refs/remotes/**`（见 `watch::touches_only_remote_refs`），且收到时刻落在这个仓库
+/// 已登记的后台获取回合内。获取写这些引用时已由自己的写入任务推进过一格代次，这里再推进
+/// 就会让「获取是唯一变化」不成立，获取确有更新时同时发起的手动推送被当成外部变更拒绝。
+/// 工作区、索引、HEAD、本地分支、packed-refs 等任何其他路径都照常推进代次。
+///
+/// 限制：同一回合内另一个进程（如终端里的 `git fetch`）只改远程跟踪引用时无法与本次获取区分，
+/// 同样归属获取；`fetch --prune` 删除 packed-refs 里的远程引用会改 packed-refs，仍按外部变更处理。
+pub fn note_watch_batch(backend: &Backend, key: &str, batch: &crate::watch::ChangeBatch) -> Option<u64> {
+    if batch.remote_refs_only && backend.background_fetches.covers(key, batch.first, batch.last) {
+        return None;
+    }
+    Some(backend.scheduler.bump_generation(key))
 }
 
 /// 只取消这个仓库正在进行的后台获取；没有后台获取在途时什么都不做，不会打断用户的远程操作。
@@ -4509,6 +4565,158 @@ mod tests {
             .unwrap_err();
         assert_eq!(rejected.code, "stale");
         assert_eq!(fs::read_to_string(work.join("file.txt")).unwrap(), "base\nlocal edit\nsaved again\n");
+    }
+
+    /// 用真实文件监听把变化窗口交给 note_watch_batch，记下每次推进出的代次。
+    fn watch_like_app(backend: &Arc<Backend>, path: &str) -> (crate::watch::WatchHub, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let bumps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hub = crate::watch::WatchHub::new();
+        let (watched, events_backend, recorded) = (path.to_string(), Arc::clone(backend), Arc::clone(&bumps));
+        hub.watch(
+            PathBuf::from(path),
+            Arc::new(move |batch: crate::watch::ChangeBatch| {
+                if let Some(generation) = note_watch_batch(&events_backend, &watched, &batch) {
+                    recorded.lock().unwrap().push(generation);
+                }
+            }),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        (hub, bumps)
+    }
+
+    /// 等监听把已经发生的写入报完（去抖 300ms）：一段时间内没有新的推进就算安静。
+    async fn settle_watch(bumps: &std::sync::Mutex<Vec<u64>>) {
+        let mut seen = usize::MAX;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let now = bumps.lock().unwrap().len();
+            if now == seen {
+                return;
+            }
+            seen = now;
+        }
+    }
+
+    /// R1：后台获取确有新提交（写入 .git/refs/remotes 与其 reflog）时，监听报出的这些写入归属获取，
+    /// 不再推进代次；拿获取换出的代次（获取前 + 1）同时发起的推送成功。
+    #[tokio::test]
+    async fn background_fetch_own_remote_ref_writes_do_not_block_a_concurrent_push() {
+        let fixture = crate::test_support::git_fixture("auto-fetch-own-refs");
+        let backend = Arc::new(fixture.backend());
+        let (origin, work) = seed_bare(&fixture);
+        // 另一位协作者推送了新分支：获取会真的写入新的远程跟踪引用。
+        git(fixture.path(), &["clone", repo_key(&origin).as_str(), "other"]);
+        let other = fixture.path().join("other");
+        git(&other, &["switch", "-c", "feature"]);
+        fs::write(other.join("feature.txt"), "feature\n").unwrap();
+        git(&other, &["add", "--", "feature.txt"]);
+        git(&other, &["commit", "-m", "feature"]);
+        git(&other, &["push", "origin", "feature"]);
+        // 本地领先一个提交，等着推送。
+        fs::write(work.join("local.txt"), "local\n").unwrap();
+        git(&work, &["add", "--", "local.txt"]);
+        git(&work, &["commit", "-m", "local"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+        let (hub, bumps) = watch_like_app(&backend, &path);
+        settle_watch(&bumps).await;
+        let from = backend.scheduler.current_generation(&path);
+        bumps.lock().unwrap().clear();
+
+        let fetched = fetch_remote_background(&backend, &path, from, 2).await.unwrap();
+        assert_eq!(fetched.fetched_generation, Some(from + 1));
+        assert!(work.join(".git/refs/remotes/origin/feature").exists(), "获取应写入新的远程跟踪引用");
+        settle_watch(&bumps).await;
+        assert!(bumps.lock().unwrap().is_empty(), "获取自身的远程引用写入被当成外部变更: {:?}", bumps.lock().unwrap());
+        assert_eq!(backend.scheduler.current_generation(&path), from + 1);
+
+        let pushed = push_branch(&backend, &path, from + 1, 3, None).await.unwrap();
+        assert_eq!(pushed.branch.ahead, Some(0));
+        assert_eq!(
+            git_text(&origin, &["rev-parse", "main"]),
+            git_text(&work, &["rev-parse", "HEAD"])
+        );
+        // 回合结束后再改远程跟踪引用（如终端里另行获取）仍按外部变更推进代次。
+        bumps.lock().unwrap().clear();
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        git(&work, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+        settle_watch(&bumps).await;
+        assert!(!bumps.lock().unwrap().is_empty(), "回合外的远程引用变化必须推进代次");
+        hub.stop();
+    }
+
+    /// 后台获取期间工作区被外部改动：这一窗口不只有远程引用，照常推进代次；
+    /// 拿获取前代次换出的值放弃修改被代次检查拒绝，文件不动。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_fetch_round_still_reports_external_worktree_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = crate::test_support::git_fixture("auto-fetch-own-refs-external");
+        let backend = Arc::new(fixture.backend());
+        let (origin, work) = seed_bare(&fixture);
+        git(fixture.path(), &["clone", repo_key(&origin).as_str(), "other"]);
+        let other = fixture.path().join("other");
+        git(&other, &["switch", "-c", "feature"]);
+        git(&other, &["commit", "--allow-empty", "-m", "feature"]);
+        git(&other, &["push", "origin", "feature"]);
+        let script = fixture.path().join("slow-upload-pack.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 1\nexec git-upload-pack \"$@\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        git(&work, &["config", "remote.origin.uploadpack", script.to_str().unwrap()]);
+        fs::write(work.join("file.txt"), "base\nlocal edit\n").unwrap();
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let path = opened.summary.path.clone();
+        let (hub, bumps) = watch_like_app(&backend, &path);
+        settle_watch(&bumps).await;
+        let from = backend.scheduler.current_generation(&path);
+        bumps.lock().unwrap().clear();
+        let external = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fs::write(work.join("file.txt"), "base\nlocal edit\nsaved again\n").unwrap();
+        };
+        let (result, ()) = tokio::join!(fetch_remote_background(&backend, &path, from, 2), external);
+        settle_watch(&bumps).await;
+        assert!(!bumps.lock().unwrap().is_empty(), "获取期间的工作区变化必须推进代次");
+        if let Ok(fetched) = &result {
+            // 外部变更与获取同在一个回合：获取不能再被当成唯一变化。
+            assert!(fetched.fetched_generation.is_none() || backend.scheduler.current_generation(&path) > from + 1);
+        }
+        let rejected = crate::git::resolve::discard_changes(&backend, &path, &["file.txt".to_string()], true, from + 1, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, "stale");
+        assert_eq!(fs::read_to_string(work.join("file.txt")).unwrap(), "base\nlocal edit\nsaved again\n");
+        hub.stop();
+    }
+
+    #[test]
+    fn watch_batches_are_owned_only_inside_a_background_round() {
+        use crate::watch::ChangeBatch;
+        use std::time::{Duration, Instant};
+        let fixture = crate::test_support::git_fixture("auto-fetch-round-window");
+        let backend = fixture.backend();
+        let key = "/repo";
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let batch = |remote_refs_only: bool, first: Instant, last: Instant| ChangeBatch { remote_refs_only, first, last };
+        // 没有登记过回合：照常推进。
+        let now = Instant::now();
+        let base = backend.scheduler.current_generation(key);
+        assert_eq!(note_watch_batch(&backend, key, &batch(true, now, now)), Some(base + 1));
+        let entry = backend.background_fetches.enter(key);
+        let inside = Instant::now();
+        assert_eq!(note_watch_batch(&backend, key, &batch(true, inside, inside)), None);
+        // 其他路径（工作区、索引、packed-refs 等）在回合内也照常推进。
+        assert_eq!(note_watch_batch(&backend, key, &batch(false, inside, inside)), Some(base + 2));
+        // 窗口起点早于回合开始：不能确认是这次获取写的。
+        assert_eq!(note_watch_batch(&backend, key, &batch(true, before, inside)), Some(base + 3));
+        drop(entry);
+        let after = Instant::now();
+        assert_eq!(note_watch_batch(&backend, key, &batch(true, inside, after)), None, "投递余量内仍归属获取");
+        let late = after + FETCH_ROUND_EVENT_GRACE + Duration::from_millis(1);
+        assert_eq!(note_watch_batch(&backend, key, &batch(true, inside, late)), Some(base + 4));
+        assert!(note_watch_batch(&backend, "/other", &batch(true, inside, inside)).is_some());
     }
 
     #[test]

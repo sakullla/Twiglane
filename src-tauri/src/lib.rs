@@ -846,8 +846,13 @@ fn start_watch<R: Runtime>(app: &AppHandle<R>, backend: &Arc<Backend>, path: &st
         .watches
         .watch(
             PathBuf::from(&watched),
-            Arc::new(move || {
-                let generation = backend_for_event.scheduler.bump_generation(&watched);
+            Arc::new(move |batch: crate::watch::ChangeBatch| {
+                // 后台获取自身写入的远程跟踪引用不算外部变更：不推进代次、不发事件。
+                let Some(generation) =
+                    crate::git::sync::note_watch_batch(&backend_for_event, &watched, &batch)
+                else {
+                    return;
+                };
                 let _ = app_for_event.emit(
                     "repo-changed",
                     RepoChanged {

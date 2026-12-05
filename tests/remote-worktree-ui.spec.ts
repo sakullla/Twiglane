@@ -831,6 +831,81 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
     expect(port.call.mock.calls.map(([request]) => request.op)).toEqual(["fetch"]);
   });
 
+  describe("后台获取自身写入的远程跟踪引用（agent change 事件）", () => {
+    const owned = { event: "change", kind: "git", paths: [".git/refs/remotes/origin/feature", ".git/logs/refs/remotes/origin/feature"] };
+
+    /** 打开带事件流的远端仓库；deliver 推送一批事件并等它被处理。 */
+    async function openWithEvents() {
+      let next = deferred<RemoteEventBatch>();
+      port.events.mockImplementation(() => next.promise);
+      port.open.mockResolvedValueOnce({ ...opened(), hostName: hostA.name, events: true });
+      const repo = await api.openRepository(keyA, 1);
+      const deliver = async (events: Record<string, unknown>[]) => {
+        const current = next;
+        next = deferred<RemoteEventBatch>();
+        current.resolve({ events: events.map((event) => ({ repo: "repo-a", ...event })), overflow: false, disconnected: false });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      };
+      return { repo, deliver };
+    }
+
+    /** 后台获取完成后收到 events，再用获取前代次提交并推送。 */
+    async function commitAndPushAfterFetch(events: Record<string, unknown>[], before?: () => void) {
+      const { repo, deliver } = await openWithEvents();
+      const changes: unknown[] = [];
+      const stop = await listenEvent("repo-changed", (payload) => changes.push(payload));
+      const head = "c".repeat(40);
+      const hold = deferred<unknown>();
+      port.call.mockReturnValueOnce(hold.promise);
+      const background = api.fetchRemote(keyA, repo.generation, 1, null, { background: true });
+      hold.resolve({ state: "completed", operationId: "bg1", snapshot: snapshot({ generation: "g2" }) });
+      await background;
+      before?.();
+      await deliver(events);
+      const committed = snapshot({ generation: "g3", head, files: [] });
+      port.write.mockResolvedValueOnce({
+        state: "completed", operationId: "commit1", snapshot: committed,
+        pushContinuations: [{ head, branch: "feature", commitOperationId: "commit1" }],
+      });
+      port.call.mockResolvedValueOnce({ state: "completed", operationId: "push1", snapshot: committed, pushContinuations: [] });
+      const report = api.commitAndPush(keyA, "new commit", repo.generation, 2);
+      stop();
+      return { report, changes };
+    }
+
+    it("获取带来远程更新后同时发起的提交并推送照常完成，不发 repo-changed", async () => {
+      const { report, changes } = await commitAndPushAfterFetch([{ ...owned, seq: 1 }]);
+      await expect(report).resolves.toMatchObject({ committed: true, pushed: true, pushUnconfirmed: false });
+      expect(changes).toEqual([]);
+      expect(port.write.mock.calls[0][0]).toMatchObject({ op: "commit", generation: "g2" });
+    });
+
+    it("事件里有工作区或其他 Git 路径、路径清单可能被截断、或不在获取回合内时仍是外部变更", async () => {
+      const cases: Array<[string, Record<string, unknown>, (() => void)?]> = [
+        ["工作区路径", { ...owned, kind: "mixed", paths: [...owned.paths, "src/a.txt"] }],
+        ["packed-refs", { ...owned, paths: [...owned.paths, ".git/packed-refs"] }],
+        ["本地分支", { ...owned, paths: [".git/refs/heads/feature"] }],
+        ["工作树外的路径", { ...owned, paths: [...owned.paths, ""] }],
+        ["清单列满", { ...owned, paths: Array.from({ length: 16 }, (_, i) => `.git/refs/remotes/origin/b${i}`) }],
+        ["回合结束太久", owned, () => {
+          const now = Date.now();
+          vi.spyOn(Date, "now").mockReturnValue(now + 10_000);
+        }],
+      ];
+      for (const [label, event, before] of cases) {
+        await api.closeRepository().catch(() => undefined);
+        resetBackgroundFetchRounds();
+        port.write.mockReset();
+        const { report, changes } = await commitAndPushAfterFetch([{ ...event, seq: 1 }], before);
+        vi.restoreAllMocks();
+        await expect(report, label).rejects.toMatchObject({ code: "stale" });
+        expect(changes, label).toHaveLength(1);
+        expect(port.write, label).not.toHaveBeenCalled();
+      }
+    });
+  });
+
   it("后台获取回「未知」时按操作 ID 查回执：确认未生效即清除待核对，后续写入照常", async () => {
     const repo = await openHost();
     port.call.mockResolvedValueOnce({ state: "unknown", operationId: "bg1", op: "fetch", message: "连接抖动" });
@@ -1542,6 +1617,22 @@ describe("后台自动获取让行（本地仓库）", () => {
     expect(calls().at(-1)?.[1]).toMatchObject({ generation: 5 });
   });
 
+  it("获取带来远程更新时同时发起的提交并推送：获取自身的远程引用写入不发 repo-changed，推送换成获取后的代次并完成", async () => {
+    cancelRejects = null;
+    const changes: unknown[] = [];
+    const stop = await listenEvent("repo-changed", (payload) => changes.push(payload));
+    const background = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    const report = api.commitAndPush("/repo", "msg", 5, 2);
+    await flush();
+    // 获取写入了新的 origin/feature：后端监听把它归属这次获取，不推进代次、不发事件。
+    fetchHold.resolve({ generation: 6, fetchedGeneration: 6, branch: { behind: 1 }, files: [] });
+    await background;
+    await expect(report).resolves.toMatchObject({ committed: true });
+    expect(changes).toEqual([]);
+    expect(calls().find(([command]) => command === "commit_and_push")?.[1]).toMatchObject({ generation: 6, requestId: 2 });
+    stop();
+  });
+
   it("获取期间外部文件变更（repo-changed）后不换代次：放弃修改与暂存按原代次发送，由后端以 stale 拒绝", async () => {
     const changes: unknown[] = [];
     const stop = await listenEvent("repo-changed", (payload) => changes.push(payload));
@@ -1598,6 +1689,11 @@ describe("后台自动获取让行（本地仓库）", () => {
       ["undo_commit", (generation, id) => api.undoCommit("/repo", "f".repeat(40), true, generation, id)],
       ["switch_branch", (generation, id) => api.switchBranch("/repo", "origin/feature", generation, id)],
       ["update_branch", (generation, id) => api.updateBranch("/repo", "feature", generation, id)],
+      ["resolve_conflict", (generation, id) => api.resolveConflict("/repo", "a.txt", "ours", null, generation, id)],
+      ["pop_stash", (generation, id) => api.popStash("/repo", "f".repeat(40), generation, id)],
+      ["apply_stash", (generation, id) => api.applyStash("/repo", "f".repeat(40), generation, id)],
+      ["revert_commits", (generation, id) => api.revertCommits("/repo", ["f".repeat(40)], "e".repeat(40), true, generation, id)],
+      ["amend_commit", (generation, id) => api.amendCommit("/repo", "e".repeat(40), "msg", false, null, true, generation, id)],
     ];
     let id = 10;
     for (const [command, run] of send) {

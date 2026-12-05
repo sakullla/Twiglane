@@ -178,7 +178,17 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
  * 不换代次（只等待）的操作：
  * - 结果依赖远程跟踪引用的当前位置、又没有期望值把关的（按引用名合并、从引用建分支、跟踪远程分支、
  *   切换到远程分支、更新本地分支）；
- * - 破坏性操作（放弃修改、删除、移除、检出提交、撤销提交、中止合并等）：一律要求用户看过最新状态。
+ * - 破坏性操作（放弃修改、删除、移除、检出提交、撤销提交、中止合并、解决冲突、应用/弹出储藏、
+ *   还原提交、修改上一次提交等）：一律要求用户看过最新状态。
+ *
+ * 获取自身写入的远程跟踪引用（.git/refs/remotes/** 与 .git/logs/refs/remotes/**）不算外部变更：
+ * - 本地：后端监听把「全部路径都落在这两处、且收到时刻落在已登记的后台获取回合内」的变化归属
+ *   这次获取，不推进代次、不发 repo-changed（见 sync::note_watch_batch）；其他路径照常推进并发事件。
+ * - 远端：agent 的 change 事件带仓库相对路径（最多 16 条）。kind 为 git、路径清单完整（不足上限、
+ *   没有工作树外的空路径）且全部是远程跟踪引用（或 Git 内部噪声）、并在这一轮后台获取在途或
+ *   结束后 REMOTE_FETCH_EVENT_GRACE_MS 内收到时，归属获取，不推进会话代次。
+ *   限制：同一时段远端主机上另一个进程（如终端里的 git fetch）只改远程跟踪引用时无法区分，
+ *   同样归属获取；工作树的 Git 目录不在工作树内（链接工作树）时路径无法核对，一律按外部变更处理。
  * ---------------------------------------------------------------- */
 
 interface BackgroundFetchRound {
@@ -187,6 +197,8 @@ interface BackgroundFetchRound {
   /** 可以替调用方换成的代次：只有这次获取是唯一变化时才有值，否则为 null（不换代次）。 */
   to: number | null;
   settled: boolean;
+  /** 这一轮结束的时刻（Date.now）；远端判断迟到的远程引用事件是否仍属于这一轮。 */
+  settledAt: number | null;
   /** 这一轮开始后收到同仓库的外部变更：不再换代次。 */
   tainted: boolean;
   /** 已有手动操作请求取消这一轮：后来的等待者不再重复取消。 */
@@ -231,6 +243,7 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
   "start_merge", "create_branch_from", "track_remote_as", "switch_branch", "update_branch",
   // 破坏性操作：明确列出，下面的前缀规则再兜底。
   "checkout_commit", "undo_commit", "abort_merge",
+  "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
 ]);
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
 const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
@@ -238,7 +251,37 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   "mergeStart", "branchTrack", "branchSwitch", "branchUpdate",
   "discard", "branchDelete", "tagDelete", "deleteRemoteBranch", "remoteRemove", "stashDelete",
   "mergeAbort", "undoCommit", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
+  "resolveConflict", "stashApply", "revert", "amendCommit",
 ]);
+
+/** agent 的 change 事件最多列出这么多条路径：列满时清单可能被截断，不能据此归属获取。 */
+const REMOTE_EVENT_PATH_LIMIT = 16;
+/** 远端事件经 agent 去抖（300ms，持续写入最多 900ms）与传输才到：结束后这段时间内仍算这一轮。 */
+const REMOTE_FETCH_EVENT_GRACE_MS = 3000;
+const REMOTE_REF_PATH = /^\.git\/(?:logs\/)?refs\/remotes(?:\/|$)/;
+/** 与 watch::is_noise_path 一致的 Git 内部噪声：对象、LFS、FETCH_HEAD 与 .git 下的锁文件。 */
+const REMOTE_GIT_NOISE_PATH = /^\.git(?:$|\/(?:objects|lfs|FETCH_HEAD)(?:\/|$)|\/.*\.lock$)/;
+
+/**
+ * 远端 change 事件是否只是这一轮后台获取写入的远程跟踪引用（见文件头说明）。
+ * 路径清单不完整、含工作区或其他 Git 路径、没有可对应的获取回合时都返回 false。
+ */
+function remoteChangeOwnedByBackgroundFetch(key: string, event: Record<string, unknown>): boolean {
+  const round = backgroundFetchRounds.get(key);
+  if (!round || round.current === undefined) return false;
+  if (round.settled && (round.settledAt === null || Date.now() - round.settledAt > REMOTE_FETCH_EVENT_GRACE_MS)) return false;
+  const paths = event.paths;
+  if (event.kind !== "git" || !Array.isArray(paths) || paths.length === 0 || paths.length >= REMOTE_EVENT_PATH_LIMIT) {
+    return false;
+  }
+  let remoteRef = false;
+  for (const path of paths) {
+    if (typeof path !== "string" || path === "") return false;
+    if (REMOTE_REF_PATH.test(path)) remoteRef = true;
+    else if (!REMOTE_GIT_NOISE_PATH.test(path)) return false;
+  }
+  return remoteRef;
+}
 
 function remapsAfterBackgroundFetch(command: string): boolean {
   return !BACKGROUND_FETCH_NO_REMAP.has(command) && !BACKGROUND_FETCH_DESTRUCTIVE.test(command);
@@ -261,6 +304,7 @@ async function runBackgroundFetch<T>(
     from: generation,
     to: null,
     settled: false,
+    settledAt: null,
     tainted: false,
     cancelRequested: false,
     current,
@@ -279,6 +323,7 @@ async function runBackgroundFetch<T>(
     throw error;
   } finally {
     round.settled = true;
+    round.settledAt = Date.now();
     finish();
   }
 }
@@ -2526,7 +2571,8 @@ async function readRemoteEvents(session: RemoteRepositorySession): Promise<void>
         const seq = event.seq;
         if (event.event === "change" && seq > changeSeq) {
           changeSeq = seq;
-          changed = true;
+          // 后台获取自己写入的远程跟踪引用：不推进会话代次，也不发 repo-changed。
+          if (!remoteChangeOwnedByBackgroundFetch(session.key, event)) changed = true;
         }
         const raw = event.sessionId;
         if (!rawTerminalId(raw) || !session.terminals.has(raw)) continue;

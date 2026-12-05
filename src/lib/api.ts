@@ -628,6 +628,11 @@ interface RemoteRepositorySession {
   disconnectCode: string | null;
   /** 正在原地重连：重连与核对待确认写入完成前保持断线只读。 */
   reconnecting: boolean;
+  /**
+   * 重连时核对到的写入结果（已完成、没有执行或只完成一部分）：回执一落定就记下，
+   * 只有某次重连成功把它交给调用方之后才清掉，刷新时又断线也不会丢。
+   */
+  reconnectOutcome: RemoteReconnectWriteOutcome | null;
   /** 传输代数：每次重连加一。旧传输上迟到的失败不再把新连接判成断线。 */
   connection: number;
   diffs: ReturnType<typeof newRemoteDiffCache>;
@@ -970,7 +975,10 @@ async function settleRemoteWrite(
   throw remoteError("write_pending", result.message || "远端操作结果待确认，请重新打开这个远端仓库核对。", session.generation);
 }
 
-async function recoverRemoteWrite(session: RemoteRepositorySession): Promise<RemoteWorktreeSnapshot | null> {
+async function recoverRemoteWrite(
+  session: RemoteRepositorySession,
+  onReceipt?: (state: RemoteWriteResult["state"]) => void,
+): Promise<RemoteWorktreeSnapshot | null> {
   const pending = session.pending;
   if (!pending) return null;
   let result: RemoteWriteResult;
@@ -980,6 +988,8 @@ async function recoverRemoteWrite(session: RemoteRepositorySession): Promise<Rem
   } catch (error) {
     throw normalizeError(error);
   }
+  // 回执状态显式交给调用方，不靠错误文本反推（partial 的消息可能为空或与旧提示重合）。
+  onReceipt?.(result.state);
   return settleRemoteWrite(session, result, pending.op);
 }
 
@@ -1224,6 +1234,7 @@ async function openRemote(
     disconnected: false,
     disconnectCode: null,
     reconnecting: false,
+    reconnectOutcome: null,
     connection: 0,
     diffs: newRemoteDiffCache(),
     terminals: new Set(),
@@ -1372,31 +1383,37 @@ export async function reconnectRemoteRepository(
     session.generation = remoteGeneration += 1;
     session.latest = opened.snapshot;
     noteRemoteState();
-    let write: RemoteReconnectWriteOutcome | null = null;
+    // 上一次重连已经落定、却因刷新断线没能交出去的结果，这次继续交。
+    let write: RemoteReconnectWriteOutcome | null = session.reconnectOutcome;
     const pending = session.pending;
     if (pending?.operationId) {
       // 只按原操作 ID 查回执，结果如实返回给外壳展示；仍未知时保留待确认，写入继续禁用。
+      let receipt = null as RemoteWriteResult["state"] | null;
       try {
-        await recoverRemoteWrite(session);
+        await recoverRemoteWrite(session, (state) => { receipt = state; });
         write = reconnectWriteOutcome(pending.op, "completed", null);
       } catch (error) {
         if (!live()) throw gone();
         const failure = normalizeError(error);
-        if (failure.code === "write_pending") {
+        // 回执已落定（pending 已清）：按回执状态归类，而不是按错误文本。
+        const settled = session.pending ? null : receipt;
+        if (settled === "partial") {
+          write = reconnectWriteOutcome(pending.op, "partial", failure.message || null);
+        } else if (settled === "failed") {
+          write = reconnectWriteOutcome(pending.op, "not_executed", failure.message || null);
+        } else if (failure.code === "write_pending") {
           write = reconnectWriteOutcome(session.pending?.op ?? pending.op, "unknown", failure.message || null);
-        } else if (session.pending) {
+        } else {
           // 回执没有查到（回执本身没有落定）：传输问题算这次重连失败，其余保留待确认。
           if (DISCONNECT_CODES.has(failure.code)) {
             session.disconnectCode = failure.code;
             throw failure;
           }
           write = reconnectWriteOutcome(pending.op, "unknown", failure.message || null);
-        } else if (session.recoveryNotice && failure.message === session.recoveryNotice) {
-          write = reconnectWriteOutcome(pending.op, "partial", failure.message);
-        } else {
-          write = reconnectWriteOutcome(pending.op, "not_executed", failure.message || null);
         }
       }
+      // 已落定的结果先记在会话上：后面刷新再断线、下一次重连成功时仍要交给用户。
+      if (write.state !== "unknown") session.reconnectOutcome = write;
     }
     if (!live()) throw gone();
     session.disconnected = false;
@@ -1411,6 +1428,7 @@ export async function reconnectRemoteRepository(
       if (live() && session.disconnected) throw normalizeError(error);
     }
     if (!live()) throw gone();
+    session.reconnectOutcome = null;
     publishRemoteEvent("repo-changed", { path: key, generation: session.generation, degraded: false });
     return { write };
   } finally {

@@ -348,6 +348,71 @@ describe("原地重连", () => {
     expect(remoteRepositoryState(key)).toMatchObject({ connected: true, pending: false });
   });
 
+  it.each([
+    ["completed", { state: "completed", operationId: "op-6", snapshot: snapshot({ generation: "g3" }) }, "上一次远端操作（提交）已完成。"],
+    ["not_executed", { state: "failed", operationId: "op-6", code: "hook_rejected", message: "钩子拒绝了提交" }, "上一次远端操作（提交）没有执行：钩子拒绝了提交。"],
+  ])("回执落定为 %s 后刷新又断开：下一次重连成功仍报告该结果，交出后清除", async (state, receipt, message) => {
+    const repository = await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-6", op: "commit" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce(receipt);
+    port.status.mockRejectedValueOnce({ code: "remote_disconnected", message: "SSH 又断开了" });
+    await expect(reconnectRemoteRepository(key)).rejects.toMatchObject({ code: "remote_disconnected" });
+    expect(remoteRepositoryState(key)).toMatchObject({ connected: false, pending: false });
+
+    // 后端日志已被消费：第二次重连不再带待确认写入，但落定的结果仍要交给用户。
+    port.reconnect.mockResolvedValueOnce({ kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g4" }), pendingWrite: null, events: false });
+    port.status.mockResolvedValueOnce(snapshot({ generation: "g4" }));
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toMatchObject({ op: "commit", state, message });
+    expect(port.recover).toHaveBeenCalledTimes(1);
+
+    // 已交出：之后的重连不会重复报告。
+    port.status.mockRejectedValueOnce({ code: "remote_disconnected", message: "SSH 已断开" });
+    await expect(api.refreshStatus(key, 0, 9)).rejects.toMatchObject({ code: "remote_disconnected" });
+    port.reconnect.mockResolvedValueOnce({ kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g5" }), pendingWrite: null, events: false });
+    port.status.mockResolvedValueOnce(snapshot({ generation: "g5" }));
+    await expect(reconnectRemoteRepository(key)).resolves.toEqual({ write: null });
+  });
+
+  it("部分完成按回执状态判定：消息为空也不当成没有执行", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-7", op: "commitAndPush" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({ state: "partial", operationId: "op-7", code: "push_failed", phase: "fetched", message: "" });
+    port.status.mockResolvedValue(snapshot({ generation: "g3" }));
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toMatchObject({ op: "commitAndPush", state: "partial", reason: null });
+    expect(result.write?.message).toBe("上一次远端操作（提交并推送）只完成了一部分。");
+  });
+
+  it("核实未执行的消息恰好等于旧的部分完成提示：仍报告没有执行", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-7", op: "commitAndPush" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({ state: "partial", operationId: "op-7", code: "push_failed", phase: "fetched", message: "推送没有完成" });
+    port.status.mockResolvedValue(snapshot({ generation: "g3" }));
+    expect((await reconnectRemoteRepository(key)).write).toMatchObject({ state: "partial", reason: "推送没有完成" });
+    expect(remoteRepositoryState(key)).toMatchObject({ recoveryNotice: "推送没有完成" });
+
+    port.status.mockReset();
+    port.status.mockRejectedValueOnce({ code: "remote_disconnected", message: "SSH 已断开" });
+    await expect(api.refreshStatus(key, 0, 9)).rejects.toMatchObject({ code: "remote_disconnected" });
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g4" }),
+      pendingWrite: { operationId: "op-8", op: "commit" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({ state: "failed", operationId: "op-8", code: "hook_rejected", message: "推送没有完成" });
+    port.status.mockResolvedValue(snapshot({ generation: "g5" }));
+    expect((await reconnectRemoteRepository(key)).write).toMatchObject({ op: "commit", state: "not_executed", reason: "推送没有完成" });
+  });
+
   it("没有待确认写入时不查回执，结果为空", async () => {
     await openAndDisconnect();
     port.reconnect.mockResolvedValueOnce({ kind: "open", sessionId: "session-a", snapshot: snapshot(), pendingWrite: null, events: false });

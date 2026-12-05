@@ -720,7 +720,7 @@ function decodeBase64(value: string): Uint8Array {
 function remoteSession(key: string): RemoteRepositorySession {
   const session = remoteSessions.get(key);
   if (!session) {
-    throw remoteError("remote_disconnected", "远端仓库连接已断开，请重新打开这个远端仓库。");
+    throw remoteError("remote_disconnected", "远端仓库连接已断开，请重新连接或重新打开这个远端仓库。");
   }
   return session;
 }
@@ -759,7 +759,7 @@ function openedRemote(session: RemoteRepositorySession): OpenedRepository {
 
 async function remoteStatusOf(session: RemoteRepositorySession): Promise<RemoteWorktreeSnapshot> {
   if (session.disconnected) {
-    throw remoteError("remote_disconnected", "远端连接已断开，请重新打开这个远端仓库；当前内容只读。");
+    throw remoteError("remote_disconnected", "远端连接已断开，正在自动重连或可在状态栏重新连接；当前内容只读。");
   }
   const request = ++session.statusRequest;
   const generation = session.generation;
@@ -974,7 +974,7 @@ async function settleRemoteWrite(
   }
   session.pending = { operationId: result.operationId, op: result.op ?? op };
   noteRemoteState();
-  throw remoteError("write_pending", result.message || "远端操作结果待确认，请重新打开这个远端仓库核对。", session.generation);
+  throw remoteError("write_pending", result.message || "远端操作结果待确认，重新连接后会先核对这次操作的结果。", session.generation);
 }
 
 async function recoverRemoteWrite(
@@ -1005,7 +1005,7 @@ async function remoteWrite(
     ? await yieldToBackgroundFetch(session.key, generation, true)
     : remapAfterBackgroundFetch(session.key, generation, true);
   if (session.disconnected) {
-    throw remoteError("remote_disconnected", "远端连接已断开，本次写入没有发送；请重新打开这个远端仓库。");
+    throw remoteError("remote_disconnected", "远端连接已断开，本次写入没有发送；重连成功后可以再试。");
   }
   if (generation !== session.generation) {
     throw remoteError("stale", "远端仓库已有变化，请刷新后重试。", session.generation);
@@ -1013,7 +1013,7 @@ async function remoteWrite(
   if (session.pending) {
     throw remoteError(
       "write_pending",
-      "上一次远端操作的结果还没有核对，请重新打开这个远端仓库核对后再写入。",
+      "上一次远端操作的结果还没有核对，重新连接核对后才能再写入。",
       session.generation,
     );
   }
@@ -2800,7 +2800,7 @@ const BRIDGE_DEFINITIVE_CODES = new Set([
 function remoteBridgeSession(path: string, generation: number): RemoteRepositorySession {
   const session = remoteSession(path);
   if (session.disconnected) {
-    throw remoteError("remote_disconnected", "远端连接已断开，这次操作没有发送；请重新打开这个远端仓库。");
+    throw remoteError("remote_disconnected", "远端连接已断开，这次操作没有发送；重连成功后可以再试。");
   }
   // 代次只落后一轮后台获取时放行：写入在 remoteWrite/remoteBridgeWriteResult 里先等它结束再换代次。
   if (generation !== session.generation && !behindBackgroundFetch(session.key, generation)) {
@@ -3055,7 +3055,7 @@ async function remoteBridgeWriteResult(
   if (session.pending) {
     throw remoteError(
       "write_pending",
-      "上一次远端操作的结果还没有核对，请重新打开这个远端仓库核对后再写入。",
+      "上一次远端操作的结果还没有核对，重新连接核对后才能再写入。",
       session.generation,
     );
   }
@@ -3081,7 +3081,7 @@ async function remoteBridgeWriteResult(
     }
     throw remoteError(
       "write_pending",
-      failure.message || "远端操作结果待确认，请重新打开这个远端仓库核对。",
+      failure.message || "远端操作结果待确认，重新连接后会先核对这次操作的结果。",
       session.generation,
     );
   }
@@ -3121,7 +3121,7 @@ async function remoteBackgroundFetch(session: RemoteRepositorySession, generatio
     }
     throw remoteError(
       "write_pending",
-      "后台获取的结果没有确认（连接中断或没有回执）。远端写入已暂停，请重新打开这个远端仓库核对。",
+      "后台获取的结果没有确认（连接中断或没有回执）。远端写入已暂停，重新连接后会先核对结果。",
       session.generation,
     );
   }

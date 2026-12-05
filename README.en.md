@@ -36,13 +36,14 @@ Stage, commit, merge, resolve conflicts and browse history without memorizing Gi
 
 - **Changes** – grouped file list, unified/split diffs, hunk staging, batch actions, full-file view, size changes for binary files
 - **Commits** – summary length hints, auto-saved drafts, clear in-place messages when identity or hooks fail; amend or undo the latest unpushed commit
-- **History** – branch graph; search all history by message, author, hash or path; file history
+- **History** – branch graph; search all history by message, author, hash or path; file history; signature status in commit details; interactive rebase (reorder, squash, reword, drop); a reflog-based operation log to restore earlier states
 - **Branches and tags** – quick switcher in the title bar; create, rename and delete branches, with optional slash grouping; push status for tags
 - **Merge and conflicts** – preview before merging; per-conflict resolution with three-pane and two-side diff views; continue or abort rebase, cherry-pick and revert
-- **Sync** – fetch, pull and push, with ahead/behind counts in the title bar and one-click branch publishing
+- **Sync** – fetch, pull and push, with ahead/behind counts in the title bar and one-click branch publishing; optional background fetch; preview both sides before rebasing or merging a diverged branch; preview commits before pushing; confirmed safe force push using only `--force-with-lease`; in-place HTTP(S) login on auth failure; rename, remove and set push URLs for remotes
 - **Files** – full tree, repository-wide text search, Markdown reading view and lightweight text editing
 - **Terminal** – built-in terminal panel with tabs, split panes and file drag-and-drop; sessions keep running across views
-- **Worktrees** – manage git worktrees, with instant search across hundreds of repositories
+- **Worktrees and submodules** – manage git worktrees, with instant search across hundreds of repositories; submodule status, init and update
+- **SSH remote repositories** – automatic reconnect that reconciles unconfirmed writes first; staged, cancellable open progress; browse remote directories to pick a repository; blame, hunk discard and more work as they do locally
 - **Create MR/PR** (off by default) – when enabled in settings, open a merge/pull request from the current branch on GitHub, GitLab or Gitea (including self-hosted). Pick a remote when several are ambiguous, confirm the target branch, title and description, then submit explicitly
 - **Speed** – `⌘/Ctrl K` command palette, keyboard shortcuts, light/dark/system themes and in-app updates
 

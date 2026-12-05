@@ -4015,7 +4015,9 @@
    * 失败由调度器记在同步按钮上，不弹通知、不弹登录（background 获取不带凭据）。
    */
   const autoFetch = new AutoFetchScheduler({
-    canRun: () => opened !== null && pending === null && !reading && !syncLogin,
+    // SSH 远端断线或重连期间跳过本轮：获取注定失败，只会在同步按钮上留下噪声。
+    canRun: () =>
+      opened !== null && pending === null && !reading && !syncLogin && !(remoteKey !== null && remoteRepoState?.connected === false),
     run: backgroundFetch,
   });
 
@@ -4109,7 +4111,7 @@
         }
         const context = SYNC_FAILURE[name];
         const next = remoteKey && failure.code === "write_pending"
-          ? "请重新打开仓库核对远端回执。"
+          ? "重新连接或重新打开仓库后会核对远端回执。"
           : remoteKey && name === "associate" && failure.message === remoteRepoState?.recoveryNotice
             ? "可在分支列表选择已获取的上游，或发布尚不存在的远程分支。"
             : remoteKey && failure.message === remoteRepoState?.recoveryNotice

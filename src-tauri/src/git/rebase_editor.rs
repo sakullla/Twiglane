@@ -1178,8 +1178,7 @@ mod tests {
 
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         let plan = plan_for(&backend, &path, &base, &key).await.unwrap();
         assert_eq!(plan.branch, "main");
         assert_eq!(plan.head_oid, c4);
@@ -1242,8 +1241,7 @@ mod tests {
 
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         plan_for(&backend, &path, &base, &key).await.unwrap();
 
         // c2 改说明（含 # 与 ; 开头的行）；c3 不填说明压缩进 c1：拼接原文；c4 保持。
@@ -1316,8 +1314,7 @@ mod tests {
         let (base, c1, c2, c3) = conflicting(&repo);
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         let steps = [
             step(&c3, "pick", None),
             step(&c2, "reword", Some("two renamed\n\n# kept after conflict")),
@@ -1359,8 +1356,7 @@ mod tests {
         let (base, c1, c2, c3) = conflicting(&repo);
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         let steps = [step(&c3, "pick", None), step(&c2, "pick", None), step(&c1, "drop", None)];
         let result = interactive_rebase_start(
             &backend, &path, &base, &c3, &steps, false,
@@ -1386,8 +1382,7 @@ mod tests {
         let (base, c1, c2, c3) = conflicting(&repo);
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         let steps = [
             step(&c3, "pick", None),
             step(&c2, "reword", Some("two renamed\n\n# kept after conflict")),
@@ -1429,8 +1424,7 @@ mod tests {
         let c2 = commit_file(&repo, "b.txt", "b\n", "c2");
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
-        open_repository(&backend, &path, 1).await.unwrap();
-        let key = repo_key(&repo.canonicalize().unwrap());
+        let key = open_repository(&backend, &path, 1).await.unwrap().summary.path;
         let generation = || backend.scheduler.current_generation(&key);
         let steps = [step(&c2, "pick", None), step(&c1, "pick", None)];
 

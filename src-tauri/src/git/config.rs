@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::AppError;
 use crate::git::command::{
@@ -10,7 +10,8 @@ use crate::git::command::{
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
-    canonical_existing, git_failure, repo_key, require_git, run_git, validate_input_path, Backend,
+    canonical_existing, git_failure, repo_key, require_git, run_git, safe_relative,
+    validate_input_path, Backend,
 };
 use crate::git::runner::{run_process, ProcessOutput, RunnerError};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind};
@@ -341,22 +342,121 @@ pub async fn commit_template(
             warning: None,
         });
     }
-    let resolved = {
-        let candidate = PathBuf::from(&raw_path);
-        if candidate.is_absolute() {
-            candidate
-        } else {
-            root.join(candidate)
-        }
+    if let Some(warning) = check_template_path_syntax(&raw_path) {
+        return Ok(CommitTemplateResult {
+            configured: true,
+            path: Some(raw_path),
+            content: None,
+            warning: Some(warning),
+        });
+    }
+    let candidate = PathBuf::from(&raw_path);
+    let is_relative = !candidate.is_absolute();
+    let resolved = if is_relative {
+        let Ok(relative) = safe_relative(&raw_path) else {
+            return Ok(CommitTemplateResult {
+                configured: true,
+                path: Some(raw_path),
+                content: None,
+                warning: Some(
+                    "commit.template 相对路径存在越界或非法字符，已跳过自动加载。".to_string(),
+                ),
+            });
+        };
+        root.join(relative)
+    } else {
+        candidate
     };
-    let display_path = raw_path.clone();
-    tokio::task::spawn_blocking(move || read_template_file(&resolved, display_path))
-        .await
-        .map_err(|_| AppError::new("template_read", "读取提交模板被中断。"))
+    let display_path = raw_path;
+    let repo_root_owned = root;
+    tokio::task::spawn_blocking(move || {
+        read_template_file(&repo_root_owned, &resolved, is_relative, display_path)
+    })
+    .await
+    .map_err(|_| AppError::new("template_read", "读取提交模板被中断。"))
 }
 
-fn read_template_file(resolved: &Path, display_path: String) -> CommitTemplateResult {
-    let meta = match fs::metadata(resolved) {
+fn check_template_path_syntax(raw_path: &str) -> Option<String> {
+    if raw_path.contains('\0') || raw_path.contains('\n') || raw_path.contains('\r') {
+        return Some("commit.template 路径包含非法控制字符，已跳过自动加载。".to_string());
+    }
+    if Path::new(raw_path)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Some("commit.template 路径包含上级目录穿越（..），已跳过自动加载。".to_string());
+    }
+    None
+}
+
+fn read_template_file(
+    repo_root: &Path,
+    resolved: &Path,
+    require_inside_repo: bool,
+    display_path: String,
+) -> CommitTemplateResult {
+    // 先探测路径是否存在，区分缺失与越界。
+    if let Err(error) = fs::symlink_metadata(resolved) {
+        return match error.kind() {
+            ErrorKind::NotFound => CommitTemplateResult {
+                configured: true,
+                path: Some(display_path),
+                content: None,
+                warning: Some(
+                    "找不到 commit.template 指向的模板文件，仍可正常填写提交说明。".to_string(),
+                ),
+            },
+            _ => CommitTemplateResult {
+                configured: true,
+                path: Some(display_path),
+                content: None,
+                warning: Some(format!(
+                    "无法读取 commit.template 模板文件：{}",
+                    redact_error_text(&error.to_string())
+                )),
+            },
+        };
+    }
+    let target_path = if require_inside_repo {
+        let canonical_target = match dunce::canonicalize(resolved) {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return CommitTemplateResult {
+                    configured: true,
+                    path: Some(display_path),
+                    content: None,
+                    warning: Some(
+                        "找不到 commit.template 指向的模板文件，仍可正常填写提交说明。".to_string(),
+                    ),
+                };
+            }
+            Err(error) => {
+                return CommitTemplateResult {
+                    configured: true,
+                    path: Some(display_path),
+                    content: None,
+                    warning: Some(format!(
+                        "无法解析 commit.template 模板路径：{}",
+                        redact_error_text(&error.to_string())
+                    )),
+                };
+            }
+        };
+        if !canonical_target.starts_with(repo_root) {
+            return CommitTemplateResult {
+                configured: true,
+                path: Some(display_path),
+                content: None,
+                warning: Some(
+                    "commit.template 指向仓库目录之外（越界），已跳过自动加载。".to_string(),
+                ),
+            };
+        }
+        canonical_target
+    } else {
+        resolved.to_path_buf()
+    };
+    let meta = match fs::metadata(&target_path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return CommitTemplateResult {
@@ -396,7 +496,7 @@ fn read_template_file(resolved: &Path, display_path: String) -> CommitTemplateRe
             warning: Some("commit.template 超过 64 KiB 上限，已跳过自动加载。".to_string()),
         };
     }
-    let mut file = match fs::File::open(resolved) {
+    let mut file = match fs::File::open(&target_path) {
         Ok(file) => file,
         Err(error) => {
             return CommitTemplateResult {
@@ -816,6 +916,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(idempotent.entries.len(), ALLOWED_GIT_CONFIG_KEYS.len());
+
+        // 已有重复配置行时，--replace-all 仍可顺利覆写为单值
+        for dup in ["dup1@example.com", "dup2@example.com"] {
+            let status = std::process::Command::new(crate::test_support::system_git())
+                .current_dir(&repo)
+                .args(["config", "--local", "--add", "user.email", dup])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global_cfg)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let replaced = git_config_set(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "user.email",
+            "single@example.com",
+            idempotent.generation,
+            15,
+        )
+        .await
+        .unwrap();
+        let email = replaced
+            .entries
+            .iter()
+            .find(|e| e.key == "user.email")
+            .unwrap();
+        assert_eq!(email.local_value.as_deref(), Some("single@example.com"));
+        assert_eq!(email.effective_value.as_deref(), Some("single@example.com"));
+        assert_eq!(email.source, GitConfigSource::Local);
     }
 
     #[tokio::test]
@@ -879,5 +1010,102 @@ mod tests {
         assert!(missing.configured);
         assert_eq!(missing.content, None);
         assert!(missing.warning.is_some());
+
+        // 相对路径含 `..` 越界 -> 拦截并返回 warning，不泄露仓外文件内容
+        let outside = repo.parent().unwrap().join("outside-secret-template.txt");
+        fs::write(&outside, "OUTSIDE_CONTENT_SHOULD_NOT_LOAD\n").unwrap();
+        let cfg_rel_escape = git_config_set(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "commit.template",
+            "../outside-secret-template.txt",
+            cfg.generation,
+            7,
+        )
+        .await
+        .unwrap();
+        let rel_escaped = commit_template(
+            &backend,
+            &repo_key(&repo),
+            cfg_rel_escape.generation.unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        assert!(rel_escaped.configured);
+        assert_eq!(rel_escaped.content, None);
+        assert!(rel_escaped.warning.as_deref().unwrap_or("").contains(".."));
+
+        // 绝对路径含未规范 `..` 穿越 -> 同样拦截
+        let unnormalized_abs = format!(
+            "{}/sub/../outside-secret-template.txt",
+            repo.parent().unwrap().to_string_lossy().replace('\\', "/")
+        );
+        let cfg_abs_escape = git_config_set(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "commit.template",
+            &unnormalized_abs,
+            cfg_rel_escape.generation,
+            9,
+        )
+        .await
+        .unwrap();
+        let abs_escaped = commit_template(
+            &backend,
+            &repo_key(&repo),
+            cfg_abs_escape.generation.unwrap(),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(abs_escaped.configured);
+        assert_eq!(abs_escaped.content, None);
+        assert!(abs_escaped.warning.as_deref().unwrap_or("").contains(".."));
+
+        // 仓内符号链接指向仓外 -> canonicalize 归属校验拦截越界
+        let link_path = repo.join(".gitmessage-link");
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&outside, &link_path);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&outside, &link_path);
+        if symlink_res.is_ok() {
+            let cfg_sym = git_config_set(
+                &backend,
+                Some(&repo_key(&repo)),
+                GitConfigScope::Local,
+                "commit.template",
+                ".gitmessage-link",
+                cfg_abs_escape.generation,
+                11,
+            )
+            .await
+            .unwrap();
+            let sym_escaped = commit_template(
+                &backend,
+                &repo_key(&repo),
+                cfg_sym.generation.unwrap(),
+                12,
+            )
+            .await
+            .unwrap();
+            assert!(sym_escaped.configured);
+            assert_eq!(sym_escaped.content, None);
+            assert!(sym_escaped.warning.as_deref().unwrap_or("").contains("越界"));
+        } else {
+            // 非管理员 Windows 未启用符号链接权限时，直接验证 read_template_file 的仓外归属拦截
+            let canonical_repo = canonical_existing(&repo).unwrap();
+            let direct = read_template_file(
+                &canonical_repo,
+                &outside,
+                true,
+                ".gitmessage-link".to_string(),
+            );
+            assert!(direct.configured);
+            assert_eq!(direct.content, None);
+            assert!(direct.warning.as_deref().unwrap_or("").contains("越界"));
+        }
     }
 }

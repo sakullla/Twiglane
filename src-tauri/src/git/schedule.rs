@@ -60,6 +60,7 @@ pub struct ScheduledOutput {
 }
 
 struct RepoLane {
+    repo_key: String,
     write: Arc<Mutex<()>>,
     generation: AtomicU64,
     /// 远程操作（推送、获取、删除远程分支）的取消令牌：用户主动取消时只停这个仓库的网络命令。
@@ -310,99 +311,103 @@ impl<R: ProcessRunner> GitScheduler<R> {
     async fn run_job(
         &self, job: GitJob, remote: bool, directory: Option<Arc<PinnedDirectory>>,
     ) -> Result<ScheduledOutput, AppError> {
-        if self.shutdown.is_cancelled() {
-            return Err(AppError::new("cancelled", "操作已取消。"));
-        }
-        let _request = RequestGuard::enter(&self.inflight, job.request_id)?;
-        let lane = self.lane(&job.repo_key);
-        // 取消令牌必须在入队前取得，否则旧队列会在取消后拿到新令牌，继续启动 Git。
-        let cancel = match job.kind {
-            JobKind::Read if remote => Some(Self::remote_cancel_token(&lane)),
-            JobKind::Read => Some(self.read_cancel_token()),
-            JobKind::Write if remote => Some(Self::remote_cancel_token(&lane)),
-            JobKind::Write => None,
-        };
-        let _read_permit;
-        let _write_guard;
-        match job.kind {
-            JobKind::Read => {
-                let token = cancel.as_ref().expect("read cancellation token");
-                _read_permit = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => return Err(AppError::new("cancelled", "读取已取消。")),
-                    _ = self.shutdown.cancelled() => return Err(AppError::new("cancelled", "读取调度已关闭。")),
-                    permit = self.read_limit.clone().acquire_owned() => permit
-                        .map_err(|_| AppError::new("cancelled", "读取调度已关闭。"))?,
-                };
+        // 装箱异步主体，避免在 remote-agent/v2 等大型多分支分发器内联展开导致调试构建工作线程栈溢出。
+        Box::pin(async move {
+            if self.shutdown.is_cancelled() {
+                return Err(AppError::new("cancelled", "操作已取消。"));
             }
-            JobKind::Write => {
-                _write_guard = match cancel.as_ref() {
-                    Some(token) => tokio::select! {
+            let _request = RequestGuard::enter(&self.inflight, job.request_id)?;
+            let lane = self.lane(&job.repo_key);
+            // 取消令牌必须在入队前取得，否则旧队列会在取消后拿到新令牌，继续启动 Git。
+            let cancel = match job.kind {
+                JobKind::Read if remote => Some(Self::remote_cancel_token(&lane)),
+                JobKind::Read => Some(self.read_cancel_token()),
+                JobKind::Write if remote => Some(Self::remote_cancel_token(&lane)),
+                JobKind::Write => None,
+            };
+            let _read_permit;
+            let _write_guard;
+            match job.kind {
+                JobKind::Read => {
+                    let token = cancel.as_ref().expect("read cancellation token");
+                    _read_permit = tokio::select! {
                         biased;
-                        _ = token.cancelled() => return Err(AppError::new("cancelled", "操作已取消。")),
-                        guard = lane.write.lock() => guard,
-                    },
-                    None => lane.write.lock().await,
-                };
+                        _ = token.cancelled() => return Err(AppError::new("cancelled", "读取已取消。")),
+                        _ = self.shutdown.cancelled() => return Err(AppError::new("cancelled", "读取调度已关闭。")),
+                        permit = self.read_limit.clone().acquire_owned() => permit
+                            .map_err(|_| AppError::new("cancelled", "读取调度已关闭。"))?,
+                    };
+                }
+                JobKind::Write => {
+                    _write_guard = match cancel.as_ref() {
+                        Some(token) => tokio::select! {
+                            biased;
+                            _ = token.cancelled() => return Err(AppError::new("cancelled", "操作已取消。")),
+                            guard = lane.write.lock() => guard,
+                        },
+                        None => lane.write.lock().await,
+                    };
+                }
             }
-        }
-        let generation = lane.generation.load(Ordering::SeqCst);
-        if generation != job.generation {
-            return Err(
-                AppError::new("stale", "仓库状态已变化，请查看刷新后的结果。")
-                    .with_generation(generation),
+            let generation = lane.generation.load(Ordering::SeqCst);
+            if generation != job.generation {
+                return Err(
+                    AppError::new("stale", "仓库状态已变化，请查看刷新后的结果。")
+                        .with_generation(generation),
+                );
+            }
+            if self.shutdown.is_cancelled() {
+                return Err(AppError::new("cancelled", "操作已取消。"));
+            }
+            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return Err(AppError::new("cancelled", "操作已取消。"));
+            }
+            let log_args = job.args.clone();
+            let activity_kind = match job.kind {
+                JobKind::Read => GitActivityKind::Read,
+                JobKind::Write => GitActivityKind::Write,
+            };
+            let started = Instant::now();
+            let result = self
+                .runner
+                .run(RunRequest {
+                    program: job.program,
+                    args: job.args,
+                    directory,
+                    extra_env: self.extra_env.iter().cloned().chain(job.env).collect(),
+                    timeout: self.timeout,
+                    output_limit: job.output_limit.unwrap_or(self.output_limit),
+                    shutdown: self.shutdown.clone(),
+                    cancel,
+                    stdin: job.stdin,
+                    truncate_stdout: job.truncate_stdout,
+                })
+                .await;
+            self.activity.record_outcome(
+                &job.repo_key,
+                activity_kind,
+                &log_args,
+                started.elapsed(),
+                &result,
             );
-        }
-        if self.shutdown.is_cancelled() {
-            return Err(AppError::new("cancelled", "操作已取消。"));
-        }
-        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-            return Err(AppError::new("cancelled", "操作已取消。"));
-        }
-        let log_args = job.args.clone();
-        let activity_kind = match job.kind {
-            JobKind::Read => GitActivityKind::Read,
-            JobKind::Write => GitActivityKind::Write,
-        };
-        let started = Instant::now();
-        let result = self
-            .runner
-            .run(RunRequest {
-                program: job.program,
-                args: job.args,
-                directory,
-                extra_env: self.extra_env.iter().cloned().chain(job.env).collect(),
-                timeout: self.timeout,
-                output_limit: job.output_limit.unwrap_or(self.output_limit),
-                shutdown: self.shutdown.clone(),
-                cancel,
-                stdin: job.stdin,
-                truncate_stdout: job.truncate_stdout,
+            if job.kind == JobKind::Write {
+                let written = lane.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                *lane.last_write.lock().unwrap_or_else(|error| error.into_inner()) = (job.request_id, written);
+            }
+            let output = map_runner(result)?;
+            let after = lane.generation.load(Ordering::SeqCst);
+            if job.kind == JobKind::Read && after != job.generation {
+                return Err(
+                    AppError::new("stale", "仓库状态已变化，请查看刷新后的结果。")
+                        .with_generation(after),
+                );
+            }
+            Ok(ScheduledOutput {
+                output,
+                generation: after,
             })
-            .await;
-        self.activity.record_outcome(
-            &job.repo_key,
-            activity_kind,
-            &log_args,
-            started.elapsed(),
-            &result,
-        );
-        if job.kind == JobKind::Write {
-            let written = lane.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            *lane.last_write.lock().unwrap_or_else(|error| error.into_inner()) = (job.request_id, written);
-        }
-        let output = map_runner(result)?;
-        let after = lane.generation.load(Ordering::SeqCst);
-        if job.kind == JobKind::Read && after != job.generation {
-            return Err(
-                AppError::new("stale", "仓库状态已变化，请查看刷新后的结果。")
-                    .with_generation(after),
-            );
-        }
-        Ok(ScheduledOutput {
-            output,
-            generation: after,
         })
+        .await
     }
 
     fn lane(&self, repo_key: &str) -> Arc<RepoLane> {
@@ -411,6 +416,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
             .entry(repo_key.to_string())
             .or_insert_with(|| {
                 Arc::new(RepoLane {
+                    repo_key: repo_key.to_string(),
                     write: Arc::new(Mutex::new(())),
                     generation: AtomicU64::new(1),
                     remote_cancel: StdMutex::new(Arc::new(Shutdown::new())),
@@ -423,7 +429,6 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
 pub struct WriteGuard<'a, R: ProcessRunner> {
     scheduler: &'a GitScheduler<R>,
-    repo_key: String,
     lane: Arc<RepoLane>,
     _write: OwnedMutexGuard<()>,
     _request: RequestGuard<'a>,
@@ -432,47 +437,51 @@ pub struct WriteGuard<'a, R: ProcessRunner> {
 
 impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
     pub fn repo_key(&self) -> &str {
-        &self.repo_key
+        &self.lane.repo_key
     }
 
     pub async fn run(&mut self, spec: CommandSpec) -> Result<ProcessOutput, AppError> {
-        if self.scheduler.shutdown.is_cancelled() {
-            return Err(AppError::new("cancelled", "操作已取消。"));
-        }
-        if spec.writes {
-            self.wrote = true;
-        }
-        let log_args = spec.args.clone();
-        let activity_kind = if spec.writes {
-            GitActivityKind::Write
-        } else {
-            GitActivityKind::Read
-        };
-        let started = Instant::now();
-        let output = self
-            .scheduler
-            .runner
-            .run(RunRequest {
-                program: spec.program,
-                args: spec.args,
-                directory: None,
-                extra_env: self.scheduler.extra_env.clone(),
-                timeout: self.scheduler.timeout,
-                output_limit: spec.output_limit.unwrap_or(self.scheduler.output_limit),
-                shutdown: self.scheduler.shutdown.clone(),
-                cancel: None,
-                stdin: spec.stdin,
-                truncate_stdout: spec.truncate_stdout,
-            })
-            .await;
-        self.scheduler.activity.record_outcome(
-            &self.repo_key,
-            activity_kind,
-            &log_args,
-            started.elapsed(),
-            &output,
-        );
-        map_runner(output)
+        // 装箱异步主体，控制多步写操作状态机栈占用。
+        Box::pin(async move {
+            if self.scheduler.shutdown.is_cancelled() {
+                return Err(AppError::new("cancelled", "操作已取消。"));
+            }
+            if spec.writes {
+                self.wrote = true;
+            }
+            let log_args = spec.args.clone();
+            let activity_kind = if spec.writes {
+                GitActivityKind::Write
+            } else {
+                GitActivityKind::Read
+            };
+            let started = Instant::now();
+            let output = self
+                .scheduler
+                .runner
+                .run(RunRequest {
+                    program: spec.program,
+                    args: spec.args,
+                    directory: None,
+                    extra_env: self.scheduler.extra_env.clone(),
+                    timeout: self.scheduler.timeout,
+                    output_limit: spec.output_limit.unwrap_or(self.scheduler.output_limit),
+                    shutdown: self.scheduler.shutdown.clone(),
+                    cancel: None,
+                    stdin: spec.stdin,
+                    truncate_stdout: spec.truncate_stdout,
+                })
+                .await;
+            self.scheduler.activity.record_outcome(
+                &self.lane.repo_key,
+                activity_kind,
+                &log_args,
+                started.elapsed(),
+                &output,
+            );
+            map_runner(output)
+        })
+        .await
     }
 
     /// 标记这次持锁期间写了仓库（例如直接改写 .gitignore 这类非 Git 命令的写入），
@@ -521,7 +530,6 @@ impl<R: ProcessRunner> GitScheduler<R> {
         }
         Ok(WriteGuard {
             scheduler: self,
-            repo_key: repo_key.to_string(),
             lane,
             _write: write,
             _request: request,

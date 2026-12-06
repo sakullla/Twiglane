@@ -742,7 +742,7 @@ pub fn git_config_list_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec
     (git.to_path_buf(), args)
 }
 
-/// 按参数数组写入白名单 Git 配置项（调用方必须先经白名单校验）。
+/// 按参数数组写入白名单 Git 配置项（调用方必须先经白名单校验；使用 `--replace-all` 兼容已有重复行）。
 #[allow(dead_code)]
 pub fn git_config_set_command(
     git: &Path,
@@ -758,6 +758,7 @@ pub fn git_config_set_command(
     args.extend([
         OsString::from("config"),
         OsString::from(if global { "--global" } else { "--local" }),
+        OsString::from("--replace-all"),
         OsString::from("--"),
         OsString::from(key),
         OsString::from(value),
@@ -2970,9 +2971,14 @@ mod tests {
         assert!(!repo_list.iter().any(|arg| arg == "--global"));
 
         let set_local = git_config_set_command(git, Some(root), false, "user.name", "Ada").1;
-        assert!(set_local
-            .windows(5)
-            .any(|w| w[0] == "config" && w[1] == "--local" && w[2] == "--" && w[3] == "user.name" && w[4] == "Ada"));
+        assert!(set_local.windows(6).any(|w| {
+            w[0] == "config"
+                && w[1] == "--local"
+                && w[2] == "--replace-all"
+                && w[3] == "--"
+                && w[4] == "user.name"
+                && w[5] == "Ada"
+        }));
 
         let unset_global = git_config_unset_command(git, None, true, "user.email").1;
         assert_eq!(

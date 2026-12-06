@@ -262,36 +262,39 @@ pub(crate) async fn run_with_editor(
     command: (PathBuf, Vec<OsString>),
     plan_dir: &Path,
 ) -> Result<ProcessOutput, AppError> {
-    let env = editor_env(plan_dir)?;
-    guard.mark_written();
-    let (program, command_args) = command;
-    let mut args: Vec<OsString> = plan_config_args().into();
-    args.extend(command_args);
-    let mut request = backend.runner.base_request(program, args, backend.shutdown.clone());
-    let log_args = request.args.clone();
-    request.extra_env.extend(env);
-    let started = Instant::now();
-    let result = run_process(request).await;
-    backend.scheduler.activity().record_outcome(
-        guard.repo_key(),
-        GitActivityKind::Write,
-        &log_args,
-        started.elapsed(),
-        &result,
-    );
-    result.map_err(|error| match error {
-        RunnerError::Timeout => AppError::new("timeout", "操作超时并已停止。"),
-        RunnerError::OutputLimit => AppError::new("output_limit", "命令输出超过上限，已停止读取。"),
-        RunnerError::Cancelled => AppError::new("cancelled", "操作已取消。"),
-        RunnerError::Spawn(message) => AppError::new(
-            "git_spawn",
-            format!("无法启动 Git：{}", crate::redact::redact_error_text(&message)),
-        ),
-        RunnerError::Io(message) => AppError::new(
-            "git_io",
-            format!("读取 Git 输出失败：{}", crate::redact::redact_error_text(&message)),
-        ),
+    Box::pin(async move {
+        let env = editor_env(plan_dir)?;
+        guard.mark_written();
+        let (program, command_args) = command;
+        let mut args: Vec<OsString> = plan_config_args().into();
+        args.extend(command_args);
+        let mut request = backend.runner.base_request(program, args, backend.shutdown.clone());
+        let log_args = request.args.clone();
+        request.extra_env.extend(env);
+        let started = Instant::now();
+        let result = run_process(request).await;
+        backend.scheduler.activity().record_outcome(
+            guard.repo_key(),
+            GitActivityKind::Write,
+            &log_args,
+            started.elapsed(),
+            &result,
+        );
+        result.map_err(|error| match error {
+            RunnerError::Timeout => AppError::new("timeout", "操作超时并已停止。"),
+            RunnerError::OutputLimit => AppError::new("output_limit", "命令输出超过上限，已停止读取。"),
+            RunnerError::Cancelled => AppError::new("cancelled", "操作已取消。"),
+            RunnerError::Spawn(message) => AppError::new(
+                "git_spawn",
+                format!("无法启动 Git：{}", crate::redact::redact_error_text(&message)),
+            ),
+            RunnerError::Io(message) => AppError::new(
+                "git_io",
+                format!("读取 Git 输出失败：{}", crate::redact::redact_error_text(&message)),
+            ),
+        })
     })
+    .await
 }
 
 // ---------------------------------------------------------------------------

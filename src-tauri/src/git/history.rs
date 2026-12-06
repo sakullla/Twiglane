@@ -2897,9 +2897,9 @@ fn fallback_diff_lines(patch: &str) -> Vec<DiffLine> {
         } else if raw.starts_with('-') {
             "del"
         } else if raw.starts_with('\\') {
-            "meta"
+            "nonewline"
         } else {
-            "ctx"
+            "context"
         };
         out.push(DiffLine {
             kind: kind.to_string(),
@@ -6067,5 +6067,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(bad_base_diff.code, "commit_missing");
+    }
+
+    #[test]
+    fn fallback_diff_lines_matches_standard_diff_line_kinds() {
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@@ -1,2 -1,2 +1,2 @@@\n  ctx\n-old\n+new\n\\ No newline at end of file\n";
+        let lines = fallback_diff_lines(patch);
+        let kinds: Vec<&str> = lines.iter().map(|line| line.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["hunk", "context", "del", "add", "nonewline"]);
     }
 }

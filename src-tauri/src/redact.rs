@@ -30,6 +30,10 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(password|passwd|token|secret|api[_-]?key|authorization)\b(\s*[:=]\s*)(\S+)")
         .expect("assignment regex")
 });
+/// Git `-c http.extraHeader=...` 或 `http.<url>.extraHeader=...` 参数值一律遮蔽，避免自定义头泄露凭据。
+static HTTP_EXTRA_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(http(?:\.[^=]+)?\.extraheader\s*=\s*)(.+)$").expect("extraheader regex")
+});
 
 pub fn redact(input: &str) -> String {
     let mut text = PEM
@@ -47,6 +51,53 @@ pub fn redact(input: &str) -> String {
     text = GH_PAT.replace_all(&text, "[redacted-token]").into_owned();
     text = GL_PAT.replace_all(&text, "[redacted-token]").into_owned();
     ASSIGNMENT.replace_all(&text, "$1$2[redacted]").into_owned()
+}
+
+/// 活动日志与诊断文本统一脱敏入口。
+#[allow(dead_code)]
+pub fn redact_text(input: &str) -> String {
+    redact(input)
+}
+
+/// 对单条命令参数做脱敏：先遮蔽 `http.*.extraHeader=...`，再过通用凭据脱敏管道。
+pub fn redact_arg(arg: &str) -> String {
+    let masked = HTTP_EXTRA_HEADER.replace(arg, "${1}[redacted]");
+    redact(&masked)
+}
+
+/// 先脱敏再按 UTF-8 字符边界截断到 `max_bytes` 字节以内，供活动日志 stdout/stderr 摘要使用。
+pub fn redact_excerpt(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    // 先取有界窗口（至少 16 KiB）做脱敏，避免对 8 MiB 输出跑全量正则，同时覆盖跨 2 KiB 边界的密钥块。
+    let scan_limit = max_bytes.saturating_mul(8).max(16 * 1024);
+    let was_clipped_raw = bytes.len() > scan_limit;
+    let slice = if was_clipped_raw {
+        &bytes[..scan_limit]
+    } else {
+        bytes
+    };
+    let normalized = String::from_utf8_lossy(slice).replace('\0', " ");
+    let redacted = redact(&normalized);
+    if !was_clipped_raw && redacted.len() <= max_bytes {
+        return redacted;
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_len = ELLIPSIS.len();
+    if max_bytes < ellipsis_len {
+        let mut end = max_bytes.min(redacted.len());
+        while end > 0 && !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        return redacted[..end].to_string();
+    }
+    let budget = max_bytes - ellipsis_len;
+    let mut end = budget.min(redacted.len());
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", &redacted[..end])
 }
 
 pub fn contains_secret(input: &str) -> bool {
@@ -112,5 +163,44 @@ mod tests {
         let raw = "pathspec 'src/app.ts' did not match /Users/me/project";
         assert_eq!(redact(raw), raw);
         assert!(!contains_secret("修正 token 解析逻辑"));
+    }
+
+    #[test]
+    fn redacts_args_and_bounded_excerpts_safely() {
+        assert_eq!(
+            redact_arg("http.extraHeader=X-Custom-Auth: super-secret-value"),
+            "http.extraHeader=[redacted]"
+        );
+        assert_eq!(
+            redact_arg("http.https://git.example.com.extraHeader=Cookie: session=abc"),
+            "http.https://git.example.com.extraHeader=[redacted]"
+        );
+        assert_eq!(
+            redact_arg("https://alice:topsecret@example.com/repo.git"),
+            "https://[redacted]@example.com/repo.git"
+        );
+        assert_eq!(redact_arg("--porcelain=v2"), "--porcelain=v2");
+
+        // 多字节 UTF-8 截断与脱敏先于截断
+        let long_utf8 = format!(
+            "{}https://user:pass1234@example.com/repo.git\0{}",
+            "汉".repeat(700),
+            "字".repeat(400)
+        );
+        let excerpt = redact_excerpt(long_utf8.as_bytes(), 2048);
+        assert!(excerpt.len() <= 2048);
+        assert!(excerpt.ends_with('…'));
+        assert!(!excerpt.contains("pass1234"));
+        assert!(!excerpt.contains('\0'));
+
+        // 凭据在 2 KiB 窗口内先被完整脱敏
+        let secret_prefix = format!(
+            "token=very_secret_value_123 {}",
+            "a".repeat(3000)
+        );
+        let excerpt = redact_excerpt(secret_prefix.as_bytes(), 2048);
+        assert!(excerpt.len() <= 2048);
+        assert!(!excerpt.contains("very_secret_value_123"));
+        assert!(excerpt.contains("token=[redacted]"));
     }
 }

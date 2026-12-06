@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,8 +37,8 @@ use crate::git::resolve::{
 use crate::git::runner::{run_process, ProcessOutput, RealRunner, RunnerError};
 use crate::git::schedule::{internal_request_id, WriteGuard};
 use crate::model::{
-    InteractiveRebasePlan, InteractiveRebaseResult, RebasePlanCommit, RebaseStep, StatusSnapshot,
-    MAX_DRAFT_CHARS,
+    GitActivityKind, InteractiveRebasePlan, InteractiveRebaseResult, RebasePlanCommit, RebaseStep,
+    StatusSnapshot, MAX_DRAFT_CHARS,
 };
 use crate::redact::contains_secret;
 
@@ -267,8 +268,18 @@ pub(crate) async fn run_with_editor(
     let mut args: Vec<OsString> = plan_config_args().into();
     args.extend(command_args);
     let mut request = backend.runner.base_request(program, args, backend.shutdown.clone());
+    let log_args = request.args.clone();
     request.extra_env.extend(env);
-    run_process(request).await.map_err(|error| match error {
+    let started = Instant::now();
+    let result = run_process(request).await;
+    backend.scheduler.activity().record_outcome(
+        guard.repo_key(),
+        GitActivityKind::Write,
+        &log_args,
+        started.elapsed(),
+        &result,
+    );
+    result.map_err(|error| match error {
         RunnerError::Timeout => AppError::new("timeout", "操作超时并已停止。"),
         RunnerError::OutputLimit => AppError::new("output_limit", "命令输出超过上限，已停止读取。"),
         RunnerError::Cancelled => AppError::new("cancelled", "操作已取消。"),

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{AppError, SyncEffect};
 use crate::git::advice::{classify_problem, problem_error};
@@ -15,7 +15,7 @@ use crate::git::ops::{
 };
 use crate::git::runner::{run_process, RunnerError};
 use crate::git::schedule::{internal_request_id, JobKind};
-use crate::model::{RemoteTag, TagRecord, TagState};
+use crate::model::{GitActivityKind, RemoteTag, TagRecord, TagState};
 
 /// 网络不通时不等满通用的 Git 超时：列表早已显示，这里只决定状态多久变成“未知”。
 const REMOTE_TAG_TIMEOUT: Duration = Duration::from_secs(20);
@@ -39,9 +39,10 @@ pub async fn tag_remote_state(
     remote: &str,
 ) -> Result<Vec<RemoteTag>, AppError> {
     let root = repo_root(path)?;
+    let key = repo_key(&root);
     let _guard = backend
         .actions
-        .enter(action_key("tag-remote", &repo_key(&root)))?;
+        .enter(action_key("tag-remote", &key))?;
     validate_remote(remote)
         .map_err(|_| AppError::new("remote_invalid", "远程名称无效，未读取远程标签。"))?;
     let git = require_git(backend).await?;
@@ -50,7 +51,17 @@ pub async fn tag_remote_state(
         .runner
         .base_request(program, args, backend.shutdown.clone());
     request.timeout = request.timeout.min(REMOTE_TAG_TIMEOUT);
-    let output = run_process(request).await.map_err(remote_read_error)?;
+    let log_args = request.args.clone();
+    let started = Instant::now();
+    let result = run_process(request).await;
+    backend.scheduler.activity().record_outcome(
+        &key,
+        GitActivityKind::Read,
+        &log_args,
+        started.elapsed(),
+        &result,
+    );
+    let output = result.map_err(remote_read_error)?;
     if output.exit_code != 0 {
         return Err(git_failure(
             "tag_remote_failed",
@@ -476,6 +487,13 @@ mod tests {
         // generation 不变：沿用旧值的读取不会被判为过期。
         let after = tag_state(&backend, &path, local.generation, 3).await.unwrap();
         assert_eq!(after.generation, opened.generation);
+        let activity = backend.scheduler.activity().list(&repo_key(&repo));
+        assert!(
+            activity
+                .iter()
+                .any(|entry| entry.args.iter().any(|arg| arg == "ls-remote")),
+            "tag_remote_state should record ls-remote in activity log: {activity:?}"
+        );
         backend.watches.stop();
     }
 

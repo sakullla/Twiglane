@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 use crate::error::AppError;
+use crate::git::activity::ActivityLogStore;
 use crate::git::runner::{PinnedDirectory, ProcessOutput, ProcessRunner, RunRequest, RunnerError};
+use crate::model::GitActivityKind;
 use crate::shutdown::Shutdown;
 
 pub const MAX_CONCURRENT_READS: usize = 2;
@@ -77,6 +79,7 @@ pub struct GitScheduler<R> {
     output_limit: usize,
     extra_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     read_cancel: StdMutex<Arc<Shutdown>>,
+    activity: ActivityLogStore,
 }
 
 impl<R: ProcessRunner> GitScheduler<R> {
@@ -97,7 +100,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
             output_limit,
             extra_env,
             read_cancel: StdMutex::new(Arc::new(Shutdown::new())),
+            activity: ActivityLogStore::new(),
         }
+    }
+
+    pub fn activity(&self) -> &ActivityLogStore {
+        &self.activity
     }
 
     pub fn cancel_reads(&self) {
@@ -351,6 +359,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
         if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
             return Err(AppError::new("cancelled", "操作已取消。"));
         }
+        let log_args = job.args.clone();
+        let activity_kind = match job.kind {
+            JobKind::Read => GitActivityKind::Read,
+            JobKind::Write => GitActivityKind::Write,
+        };
+        let started = Instant::now();
         let result = self
             .runner
             .run(RunRequest {
@@ -366,6 +380,13 @@ impl<R: ProcessRunner> GitScheduler<R> {
                 truncate_stdout: job.truncate_stdout,
             })
             .await;
+        self.activity.record_outcome(
+            &job.repo_key,
+            activity_kind,
+            &log_args,
+            started.elapsed(),
+            &result,
+        );
         if job.kind == JobKind::Write {
             let written = lane.generation.fetch_add(1, Ordering::SeqCst) + 1;
             *lane.last_write.lock().unwrap_or_else(|error| error.into_inner()) = (job.request_id, written);
@@ -402,6 +423,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
 pub struct WriteGuard<'a, R: ProcessRunner> {
     scheduler: &'a GitScheduler<R>,
+    repo_key: String,
     lane: Arc<RepoLane>,
     _write: OwnedMutexGuard<()>,
     _request: RequestGuard<'a>,
@@ -409,6 +431,10 @@ pub struct WriteGuard<'a, R: ProcessRunner> {
 }
 
 impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
+    pub fn repo_key(&self) -> &str {
+        &self.repo_key
+    }
+
     pub async fn run(&mut self, spec: CommandSpec) -> Result<ProcessOutput, AppError> {
         if self.scheduler.shutdown.is_cancelled() {
             return Err(AppError::new("cancelled", "操作已取消。"));
@@ -416,6 +442,13 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
         if spec.writes {
             self.wrote = true;
         }
+        let log_args = spec.args.clone();
+        let activity_kind = if spec.writes {
+            GitActivityKind::Write
+        } else {
+            GitActivityKind::Read
+        };
+        let started = Instant::now();
         let output = self
             .scheduler
             .runner
@@ -432,6 +465,13 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
                 truncate_stdout: spec.truncate_stdout,
             })
             .await;
+        self.scheduler.activity.record_outcome(
+            &self.repo_key,
+            activity_kind,
+            &log_args,
+            started.elapsed(),
+            &output,
+        );
         map_runner(output)
     }
 
@@ -481,6 +521,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
         }
         Ok(WriteGuard {
             scheduler: self,
+            repo_key: repo_key.to_string(),
             lane,
             _write: write,
             _request: request,
@@ -999,5 +1040,58 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "stale");
         assert_eq!(error.generation, Some(2));
+    }
+
+    #[tokio::test]
+    async fn activity_log_records_run_job_and_write_guard_without_env_or_stdin() {
+        let scheduler = gated(GateRunner {
+            current: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+            started: StdMutex::new(None),
+            release: None,
+        });
+        let mut read_job = job("repo-x", JobKind::Read, 100, 1);
+        read_job.args = vec![
+            "-c".into(),
+            "http.extraHeader=Authorization: Basic c2VjcmV0X2Jhc2lj".into(),
+            "fetch".into(),
+        ];
+        read_job.env = vec![(
+            "GIT_CONFIG_VALUE_0".into(),
+            "ENV_SECRET_DO_NOT_RECORD".into(),
+        )];
+        read_job.stdin = Some(b"password=STDIN_SECRET_DO_NOT_RECORD\n".to_vec());
+        scheduler.execute(read_job).await.unwrap();
+
+        let mut guard = scheduler.lock_write("repo-x", 101, 1).await.unwrap();
+        guard
+            .run(CommandSpec {
+                program: PathBuf::from("git"),
+                args: vec!["commit".into(), "-m".into(), "demo".into()],
+                stdin: Some(b"ANOTHER_STDIN_SECRET".to_vec()),
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await
+            .unwrap();
+        let next_gen = guard.finish();
+        assert_eq!(next_gen, 2);
+
+        let entries = scheduler.activity().list("repo-x");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, GitActivityKind::Write);
+        assert_eq!(entries[0].args, vec!["commit", "-m", "demo"]);
+        assert_eq!(entries[1].kind, GitActivityKind::Read);
+        assert_eq!(
+            entries[1].args,
+            vec!["-c", "http.extraHeader=[redacted]", "fetch"]
+        );
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(!serialized.contains("ENV_SECRET_DO_NOT_RECORD"));
+        assert!(!serialized.contains("STDIN_SECRET_DO_NOT_RECORD"));
+        assert!(!serialized.contains("ANOTHER_STDIN_SECRET"));
+        assert!(!serialized.contains("c2VjcmV0X2Jhc2lj"));
     }
 }

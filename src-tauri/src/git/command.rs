@@ -717,6 +717,86 @@ pub fn pull_rebase_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsSt
     (git.to_path_buf(), args)
 }
 
+/// 严格匹配 R8 白名单 8 个配置项的正则表达式：从源头避免 `git config` 输出 `credential.*` 或含凭据的远程 URL。
+#[allow(dead_code)]
+pub const GIT_CONFIG_WHITELIST_REGEX: &str =
+    r"^(user\.(name|email|signingkey)|commit\.(gpgsign|template)|gpg\.format|core\.autocrlf|pull\.rebase)$";
+
+/// 读取白名单 Git 配置项及作用域来源。无仓库时显式限定 `--global`，不依赖进程当前目录。
+#[allow(dead_code)]
+pub fn git_config_list_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec<OsString>) {
+    let mut args = match root {
+        Some(root) => repo_prefix(root, true),
+        None => Vec::new(),
+    };
+    args.push(OsString::from("config"));
+    if root.is_none() {
+        args.push(OsString::from("--global"));
+    }
+    args.extend([
+        OsString::from("--show-scope"),
+        OsString::from("--null"),
+        OsString::from("--get-regexp"),
+        OsString::from(GIT_CONFIG_WHITELIST_REGEX),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 按参数数组写入白名单 Git 配置项（调用方必须先经白名单校验）。
+#[allow(dead_code)]
+pub fn git_config_set_command(
+    git: &Path,
+    root: Option<&Path>,
+    global: bool,
+    key: &str,
+    value: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = match root {
+        Some(root) => repo_prefix(root, false),
+        None => Vec::new(),
+    };
+    args.extend([
+        OsString::from("config"),
+        OsString::from(if global { "--global" } else { "--local" }),
+        OsString::from("--"),
+        OsString::from(key),
+        OsString::from(value),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 按参数数组清除指定作用域下的白名单 Git 配置项。
+#[allow(dead_code)]
+pub fn git_config_unset_command(
+    git: &Path,
+    root: Option<&Path>,
+    global: bool,
+    key: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = match root {
+        Some(root) => repo_prefix(root, false),
+        None => Vec::new(),
+    };
+    args.extend([
+        OsString::from("config"),
+        OsString::from(if global { "--global" } else { "--local" }),
+        OsString::from("--unset-all"),
+        OsString::from("--"),
+        OsString::from(key),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// 只读解析 `commit.template` 路径（`--path` 自动展开 `~`）。
+#[allow(dead_code)]
+pub fn commit_template_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend(
+        ["config", "--get", "--path", "--", "commit.template"].map(OsString::from),
+    );
+    (git.to_path_buf(), args)
+}
+
 /// 上游分支与本地分支不同名时（例如 feature 跟踪 origin/develop），`push.default=simple` 会拒绝推送。
 /// 这里只对这一次调用改用 `upstream` 模式，把当前分支推到它跟踪的那条远程分支；不改用户配置，也不强推。
 pub fn push_to_upstream_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
@@ -1167,6 +1247,18 @@ pub struct HistoryLog {
     pub revision: Option<String>,
     pub author: Option<String>,
     pub grep: Option<String>,
+    /// R5 Pickaxe 代码改动检索模式（配合 `pickaxe_regex` 选择 `-S` 或 `-G`）。
+    pub pickaxe: Option<String>,
+    /// 为 true 时使用 `-G<regex>`，否则使用 `-S<string>`。
+    pub pickaxe_regex: bool,
+    /// 为 true 时提交说明检索使用 `--extended-regexp`，否则使用 `--fixed-strings`。
+    pub grep_regex: bool,
+    /// 为 true 时区分大小写（省略 `-i`）。
+    pub case_sensitive: bool,
+    /// 仅主线第一父提交（`--first-parent`）。
+    pub first_parent: bool,
+    /// 隐藏合并提交（`--no-merges`）。
+    pub no_merges: bool,
     pub path: Option<PathBuf>,
     pub follow: bool,
     pub skip: Option<u32>,
@@ -1190,15 +1282,36 @@ pub fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBu
     } else {
         args.push(history_format());
     }
-    if log.author.is_some() || log.grep.is_some() {
+    if !log.case_sensitive
+        && (log.author.is_some() || log.grep.is_some() || log.pickaxe.is_some())
+    {
         args.push(OsString::from("-i"));
-        args.push(OsString::from("--fixed-strings"));
+    }
+    if log.author.is_some() || log.grep.is_some() {
+        if log.grep_regex {
+            args.push(OsString::from("--extended-regexp"));
+        } else {
+            args.push(OsString::from("--fixed-strings"));
+        }
     }
     if let Some(author) = &log.author {
         args.push(OsString::from(format!("--author={author}")));
     }
     if let Some(grep) = &log.grep {
         args.push(OsString::from(format!("--grep={grep}")));
+    }
+    if let Some(pickaxe) = &log.pickaxe {
+        if log.pickaxe_regex {
+            args.push(OsString::from(format!("-G{pickaxe}")));
+        } else {
+            args.push(OsString::from(format!("-S{pickaxe}")));
+        }
+    }
+    if log.first_parent {
+        args.push(OsString::from("--first-parent"));
+    }
+    if log.no_merges {
+        args.push(OsString::from("--no-merges"));
     }
     if log.follow {
         args.push(OsString::from("--follow"));
@@ -1228,6 +1341,39 @@ pub fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBu
     if let Some(path) = &log.path {
         args.push(path.as_os_str().to_os_string());
     }
+    (git.to_path_buf(), args)
+}
+
+/// R5 行历史自定义提交头标记（与 diff 行正交，避免被文件内容伪造）。
+#[allow(dead_code)]
+pub const LINE_HISTORY_MARKER: &str = "TWIGLANE_LH";
+
+/// R5：`git log -L <start>,<end>:<file>` 选区行历史命令构造器。
+#[allow(dead_code)]
+pub fn line_history_command(
+    git: &Path,
+    root: &Path,
+    relative: &Path,
+    start_line: u32,
+    end_line: u32,
+    rev: Option<&str>,
+    max_count: u32,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("log"),
+        OsString::from("--date=unix"),
+        OsString::from(format!(
+            "--pretty=format:%x1e{LINE_HISTORY_MARKER}%x1f%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
+        )),
+        OsString::from(format!("--max-count={max_count}")),
+    ]);
+    if let Some(rev) = rev {
+        args.push(OsString::from(rev));
+    }
+    let posix_path = relative.to_string_lossy().replace('\\', "/");
+    args.push(OsString::from("-L"));
+    args.push(OsString::from(format!("{start_line},{end_line}:{posix_path}")));
     (git.to_path_buf(), args)
 }
 
@@ -2757,5 +2903,86 @@ mod tests {
             assert_ne!(text, "--force-with-lease");
             assert!(!text.starts_with("--force"));
         }
+    }
+
+    #[test]
+    fn history_log_supports_pickaxe_regex_case_and_topology_flags() {
+        let git = Path::new("git");
+        let root = Path::new("/repo");
+        let advanced = HistoryLog {
+            grep: Some("^feat:".to_string()),
+            grep_regex: true,
+            case_sensitive: true,
+            pickaxe: Some("fn_name".to_string()),
+            pickaxe_regex: true,
+            first_parent: true,
+            no_merges: true,
+            ..Default::default()
+        };
+        let args = history_log_command(git, root, &advanced).1;
+        assert!(!args.iter().any(|arg| arg == "-i"));
+        assert!(args.iter().any(|arg| arg == "--extended-regexp"));
+        assert!(!args.iter().any(|arg| arg == "--fixed-strings"));
+        assert!(args.iter().any(|arg| arg == "-Gfn_name"));
+        assert!(args.iter().any(|arg| arg == "--first-parent"));
+        assert!(args.iter().any(|arg| arg == "--no-merges"));
+
+        let exact_pickaxe = HistoryLog {
+            pickaxe: Some("-dashed".to_string()),
+            pickaxe_regex: false,
+            case_sensitive: false,
+            ..Default::default()
+        };
+        let pickaxe_args = history_log_command(git, root, &exact_pickaxe).1;
+        assert!(pickaxe_args.iter().any(|arg| arg == "-i"));
+        assert!(pickaxe_args.iter().any(|arg| arg == "-S-dashed"));
+
+        let lh = line_history_command(
+            git,
+            root,
+            Path::new("src\\app.rs"),
+            10,
+            25,
+            Some("deadbeef"),
+            51,
+        )
+        .1;
+        assert!(lh.iter().any(|arg| arg == "--max-count=51"));
+        assert!(lh.iter().any(|arg| arg == "deadbeef"));
+        assert!(lh
+            .windows(2)
+            .any(|pair| pair[0] == "-L" && pair[1] == "10,25:src/app.rs"));
+    }
+
+    #[test]
+    fn git_config_and_commit_template_commands_use_parameter_arrays() {
+        let git = Path::new("git");
+        let root = Path::new("/repo");
+        let global_only = git_config_list_command(git, None).1;
+        assert_eq!(global_only[0], "config");
+        assert_eq!(global_only[1], "--global");
+        assert!(global_only.iter().any(|arg| arg == "--show-scope"));
+        assert!(global_only.iter().any(|arg| arg == "--null"));
+        assert!(global_only.iter().any(|arg| arg == "--get-regexp"));
+
+        let repo_list = git_config_list_command(git, Some(root)).1;
+        assert!(repo_list.windows(2).any(|w| w[0] == "-C" && w[1] == "/repo"));
+        assert!(!repo_list.iter().any(|arg| arg == "--global"));
+
+        let set_local = git_config_set_command(git, Some(root), false, "user.name", "Ada").1;
+        assert!(set_local
+            .windows(5)
+            .any(|w| w[0] == "config" && w[1] == "--local" && w[2] == "--" && w[3] == "user.name" && w[4] == "Ada"));
+
+        let unset_global = git_config_unset_command(git, None, true, "user.email").1;
+        assert_eq!(
+            unset_global,
+            ["config", "--global", "--unset-all", "--", "user.email"]
+        );
+
+        let tpl = commit_template_command(git, root).1;
+        assert!(tpl
+            .windows(5)
+            .any(|w| w[0] == "config" && w[1] == "--get" && w[2] == "--path" && w[3] == "--" && w[4] == "commit.template"));
     }
 }

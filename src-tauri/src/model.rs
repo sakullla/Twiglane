@@ -1531,3 +1531,144 @@ pub struct BatchDeleteResult {
     pub skipped: Vec<String>,
     pub failures: Vec<BatchDeleteFailure>,
 }
+
+/// R12：Git 命令活动日志来源（本地桌面 / SSH 远端 agent）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitActivitySource {
+    Local,
+    Remote,
+}
+
+/// R12：Git 命令活动日志操作类型（读取 / 写入）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitActivityKind {
+    Read,
+    Write,
+}
+
+/// R12：Git 命令活动日志结果状态。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitActivityStatus {
+    Ok,
+    Error,
+    Cancelled,
+}
+
+/// R12：单条脱敏后的 Git 命令执行记录（仅驻留内存，不落盘，不含 extra_env / stdin）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActivityEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub source: GitActivitySource,
+    pub kind: GitActivityKind,
+    pub args: Vec<String>,
+    pub duration_ms: u64,
+    pub status: GitActivityStatus,
+    pub exit_code: Option<i32>,
+    pub stdout_excerpt: String,
+    pub stderr_excerpt: String,
+}
+
+/// R8：Git 配置修改作用域。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitConfigScope {
+    Local,
+    Global,
+}
+
+/// R8：单个白名单配置项在当前上下文的生效来源。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitConfigSource {
+    Local,
+    Global,
+    System,
+    Unset,
+}
+
+/// R8：单个白名单 Git 配置项的多作用域视图。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfigEntry {
+    pub key: String,
+    pub local_value: Option<String>,
+    pub global_value: Option<String>,
+    pub effective_value: Option<String>,
+    pub source: GitConfigSource,
+}
+
+/// R8：Git 配置白名单快照。无仓库时 `has_repo = false` 且 `generation = None`。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfigSnapshot {
+    pub has_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub entries: Vec<GitConfigEntry>,
+}
+
+/// R4：`commit.template` 读取结果。缺失、不可读或超过 64 KiB 上限时只返回 `warning` 不阻塞提交。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitTemplateResult {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// R5：`git log -L` 行历史中的单条提交及对应片段差异。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineHistoryEntry {
+    pub commit: HistoryCommit,
+    pub file_path: String,
+    pub patch: String,
+    pub lines: Vec<DiffLine>,
+}
+
+/// R5：选区行历史响应。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LineHistory {
+    pub generation: u64,
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    pub entries: Vec<LineHistoryEntry>,
+    pub has_more: bool,
+}
+
+/// R5：任意提交引用解析结果（`git rev-parse --verify <rev>^{commit}`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedRevision {
+    pub generation: u64,
+    pub input: String,
+    pub oid: String,
+    pub summary: String,
+    pub author_name: String,
+    pub authored_at: i64,
+}

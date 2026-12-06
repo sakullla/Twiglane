@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ use crate::git::ops::{
 use crate::git::preview::{self, FilePreview};
 use crate::git::runner::ProcessOutput;
 use crate::git::schedule::{internal_request_id, GitJob, JobKind};
+use crate::model::{GitActivityKind, GitActivityStatus};
 use crate::shutdown::Shutdown;
 
 const DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
@@ -691,10 +692,21 @@ async fn source_page(
     }
     result.version = Some(oid.clone());
     result.size = size;
-    let mut result = backend
+    let key = repo_key(root);
+    let stream_args: Vec<OsString> = vec![
+        OsString::from("-C"),
+        root.as_os_str().to_owned(),
+        "cat-file".into(),
+        "blob".into(),
+        oid.into(),
+    ];
+    let log_args = stream_args.clone();
+    let started = Instant::now();
+    let recorded = std::sync::atomic::AtomicBool::new(false);
+    let stream_result = backend
         .scheduler
         .execute_streaming_read(
-            &repo_key(root),
+            &key,
             internal_request_id(),
             generation,
             |_| async {
@@ -702,22 +714,30 @@ async fn source_page(
                 #[cfg(windows)]
                 command.creation_flags(0x0800_0000);
                 command
-                    .args([
-                        OsString::from("-C"),
-                        root.as_os_str().to_owned(),
-                        "cat-file".into(),
-                        "blob".into(),
-                        oid.into(),
-                    ])
+                    .args(&stream_args)
                     .envs(backend.runner.extra_env.iter().cloned())
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
-                let mut child = command
-                    .spawn()
-                    .map_err(|_| AppError::new("document_read", "无法读取版本源码。"))?;
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        recorded.store(true, std::sync::atomic::Ordering::Relaxed);
+                        backend.scheduler.activity().record_custom(
+                            &key,
+                            GitActivityKind::Read,
+                            &log_args,
+                            started.elapsed(),
+                            GitActivityStatus::Error,
+                            None,
+                            &[],
+                            error.to_string().as_bytes(),
+                        );
+                        return Err(AppError::new("document_read", "无法读取版本源码。"));
+                    }
+                };
                 let stdout = child
                     .stdout
                     .take()
@@ -793,11 +813,37 @@ async fn source_page(
                         .is_empty();
                 if has_more {
                     let _ = child.kill().await;
+                    recorded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    backend.scheduler.activity().record_custom(
+                        &key,
+                        GitActivityKind::Read,
+                        &log_args,
+                        started.elapsed(),
+                        GitActivityStatus::Ok,
+                        Some(0),
+                        &[],
+                        &[],
+                    );
                 } else {
                     let status = child
                         .wait()
                         .await
                         .map_err(|_| AppError::new("document_read", "源码读取中断。"))?;
+                    recorded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    backend.scheduler.activity().record_custom(
+                        &key,
+                        GitActivityKind::Read,
+                        &log_args,
+                        started.elapsed(),
+                        if status.success() {
+                            GitActivityStatus::Ok
+                        } else {
+                            GitActivityStatus::Error
+                        },
+                        status.code(),
+                        &[],
+                        &[],
+                    );
                     if !status.success() {
                         return Err(AppError::new("document_read", "无法读取版本源码。"));
                     }
@@ -813,7 +859,30 @@ async fn source_page(
                 Ok(result)
             },
         )
-        .await?;
+        .await;
+    let mut result = match stream_result {
+        Ok(page) => page,
+        Err(error) => {
+            if !recorded.load(std::sync::atomic::Ordering::Relaxed) && error.code != "stale" {
+                let status = if error.code == "cancelled" {
+                    GitActivityStatus::Cancelled
+                } else {
+                    GitActivityStatus::Error
+                };
+                backend.scheduler.activity().record_custom(
+                    &key,
+                    GitActivityKind::Read,
+                    &log_args,
+                    started.elapsed(),
+                    status,
+                    None,
+                    &[],
+                    error.message.as_bytes(),
+                );
+            }
+            return Err(error);
+        }
+    };
     verify_snapshot(backend, root, git, &source, generation).await?;
     // Resource formats still route to the existing resource reader instead of binary-looking source.
     if preview::wants_preview(&source.path, &[])
@@ -2190,5 +2259,53 @@ mod tests {
         assert_eq!(fast.unwrap().kind, "image");
         server.join().unwrap();
         fast_thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_page_records_cat_file_in_activity_log() {
+        let fixture = crate::test_support::git_fixture("document-activity");
+        let root = fixture.repo("repo");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new(crate::test_support::system_git())
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(root.join("note.txt"), "line one\nline two\n").unwrap();
+        run(&["add", "note.txt"]);
+        run(&["commit", "-m", "init note"]);
+
+        let backend = fixture.backend();
+        let src = source("HEAD", "note.txt");
+        let page = repository_document(
+            &backend,
+            root.to_str().unwrap(),
+            &src,
+            1,
+            1501,
+            "source",
+            0,
+            Some(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.kind, "text");
+        let entries = backend.scheduler.activity().list(&repo_key(&root));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.args.windows(2).any(|w| w[0] == "cat-file" && w[1] == "blob")),
+            "source_page should record cat-file blob in activity log: {entries:?}"
+        );
     }
 }

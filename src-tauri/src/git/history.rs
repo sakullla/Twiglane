@@ -6,12 +6,12 @@ use crate::error::AppError;
 use crate::git::changes::response_from_diff;
 use crate::git::command::{
     any_commit_command, commit_detail_command, commit_diff_command, commit_header_command,
-    commit_numstat_command, commit_object_command, commit_signature_command, diff_tree_command, history_details_command, history_log_command,
-    ignored_files_command, local_branch_names_command, ref_labels_command, rev_parse_command,
-    show_current_branch_command, stash_apply_command, stash_drop_command, stash_list_command,
-    stash_push_command, status_command, unpushed_tips_command, verify_local_branch_command,
-    HistoryLog, EMPTY_TREE_OID,
-    HISTORY_PAGE_SIZE,
+    commit_numstat_command, commit_object_command, commit_signature_command, diff_tree_command,
+    history_details_command, history_log_command, ignored_files_command, line_history_command,
+    local_branch_names_command, ref_labels_command, rev_parse_command, show_current_branch_command,
+    stash_apply_command, stash_drop_command, stash_list_command, stash_push_command,
+    status_command, unpushed_tips_command, verify_local_branch_command, HistoryLog, EMPTY_TREE_OID,
+    HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -26,9 +26,10 @@ use crate::git::patch::{
 use crate::git::runner::{ProcessOutput, RealRunner};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
-    ChangeKind, CommitDetail, CommitFileChange, CommitSignature, FileHistoryPage, HistoryCommit, HistoryLabel,
-    HistoryPage, StashApplyResult, StashDetail, StashFileChange, StashPreview, StashRecord,
-    StashSaveResult, StashState, StatusSnapshot,
+    ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffLine, FileHistoryPage,
+    HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResolvedRevision,
+    StashApplyResult, StashDetail, StashFileChange, StashPreview, StashRecord, StashSaveResult,
+    StashState, StatusSnapshot,
 };
 use crate::redact::contains_secret;
 
@@ -39,6 +40,10 @@ const MAX_PREVIEW_PATHS: usize = 200;
 const MAX_IGNORED_NAMES: usize = 20;
 const MAX_LABELS: usize = 32;
 const MAX_CONTAINING_BRANCHES: usize = 300;
+#[allow(dead_code)]
+const DEFAULT_LINE_HISTORY_LIMIT: u32 = 50;
+#[allow(dead_code)]
+const MAX_LINE_HISTORY_LIMIT: u32 = 200;
 
 // 多提交浏览复用文件目录；按条目数和估算字节数淘汰，generation 变化后失效。
 const COMMIT_FILES_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -79,6 +84,18 @@ impl Default for HistoryRequest {
     }
 }
 
+/// R5 历史深度检索与拓扑筛选扩展参数（保持既有 `HistoryRequest` 构造兼容，T3 统一接入 IPC 与远端协议）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryOptions {
+    pub pickaxe: Option<String>,
+    pub pickaxe_regex: bool,
+    pub grep_regex: bool,
+    pub case_sensitive: bool,
+    pub first_parent: bool,
+    pub no_merges: bool,
+}
+
 pub async fn history_page(
     backend: &Backend,
     path: &str,
@@ -86,8 +103,27 @@ pub async fn history_page(
     generation: u64,
     request_id: u64,
 ) -> Result<HistoryPage, AppError> {
+    history_page_with_options(
+        backend,
+        path,
+        request,
+        &HistoryOptions::default(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+pub async fn history_page_with_options(
+    backend: &Backend,
+    path: &str,
+    request: &HistoryRequest,
+    options: &HistoryOptions,
+    generation: u64,
+    request_id: u64,
+) -> Result<HistoryPage, AppError> {
     let root = repo_root(path)?;
-    let mut resolved = resolve_history(request, None)?;
+    let mut resolved = resolve_history(request, options, None)?;
     let git = require_git(backend).await?;
     let generation = ensure_scope(backend, &root, &git.path, &mut resolved, generation, request_id).await?;
     let (mut commits, has_more, generation) = load_history_page(
@@ -357,7 +393,7 @@ pub async fn commit_file_diff(
     .await
 }
 
-/// 任意两个提交之间某个文件的差异：合并预览里查看「来源相对共同祖先带入了什么」。
+/// 任意两个提交之间某个文件的差异（默认 `as_text = false`，供既有调用方保持签名兼容）。
 #[allow(clippy::too_many_arguments)]
 pub async fn compare_file_diff(
     backend: &Backend,
@@ -371,36 +407,81 @@ pub async fn compare_file_diff(
     limit: u32,
     context: u32,
 ) -> Result<crate::model::DiffResponse, AppError> {
-    let root = repo_root(path)?;
-    // 空起点按空树比较：历史多选的最早一个是首个提交时没有父提交。
-    let base = if base.trim().is_empty() { EMPTY_TREE_OID.to_string() } else { validate_oid(base)? };
-    let head = validate_oid(head)?;
-    let requested = safe_relative(relative)?;
-    let git = require_git(backend).await?;
-    // 先确认两个提交都存在：同时作为本次读取的 generation 校验。
-    let (header, generation) = read_log(
+    compare_file_diff_with_text(
         backend,
-        &root,
-        &git.path,
+        path,
+        base,
+        head,
+        relative,
         generation,
         request_id,
-        commit_header_command(&git.path, &root, &head),
-    )
-    .await?;
-    if parse_history_records(&header)?.is_empty() {
-        return Err(AppError::new(
-            "commit_missing",
-            "找不到来源分支的提交，可能已被移动。请重新检查。",
-        ));
-    }
-    diff_file_between(
-        backend, &root, &git.path, head, Some(base), relative, &requested, generation, offset, limit, context,
+        offset,
+        limit,
+        context,
         false,
     )
     .await
 }
 
-/// 任意两点之间的净文件清单：历史多选时只看这批提交合起来的最终结果。
+/// R5：任意两个提交之间某个文件的差异，同时校验 `base` 与 `head` 并透传 `as_text`。
+#[allow(clippy::too_many_arguments)]
+pub async fn compare_file_diff_with_text(
+    backend: &Backend,
+    path: &str,
+    base: &str,
+    head: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+) -> Result<crate::model::DiffResponse, AppError> {
+    let root = repo_root(path)?;
+    // 空起点按空树比较：历史多选的最早一个是首个提交时没有父提交。
+    let base = if base.trim().is_empty() {
+        EMPTY_TREE_OID.to_string()
+    } else {
+        validate_oid(base)?
+    };
+    let head = validate_oid(head)?;
+    let requested = safe_relative(relative)?;
+    let git = require_git(backend).await?;
+    // 先确认两个提交都存在：同时作为本次读取的 generation 校验。
+    let generation =
+        verify_commit_exists(backend, &root, &git.path, &head, generation, request_id).await?;
+    let generation = if base == EMPTY_TREE_OID {
+        generation
+    } else {
+        verify_commit_exists(
+            backend,
+            &root,
+            &git.path,
+            &base,
+            generation,
+            internal_request_id(),
+        )
+        .await?
+    };
+    diff_file_between(
+        backend,
+        &root,
+        &git.path,
+        head,
+        Some(base),
+        relative,
+        &requested,
+        generation,
+        offset,
+        limit,
+        context,
+        as_text,
+    )
+    .await
+}
+
+/// 任意两点之间的净文件清单：历史多选或任意两提交对比时只看净变更结果。
 /// `base` 为 `None` 时按空树比较（最早所选是首个提交）。只读，不碰工作区与暂存区。
 pub async fn compare_files(
     backend: &Backend,
@@ -419,21 +500,21 @@ pub async fn compare_files(
     // 没有起点时显式和空树比：`diff-tree --root` 对非根提交比的是它自己的父提交。
     let compare_base = base.clone().unwrap_or_else(|| EMPTY_TREE_OID.to_string());
     let git = require_git(backend).await?;
-    let (header, generation) = read_log(
-        backend,
-        &root,
-        &git.path,
-        generation,
-        request_id,
-        commit_header_command(&git.path, &root, &head),
-    )
-    .await?;
-    if parse_history_records(&header)?.is_empty() {
-        return Err(AppError::new(
-            "commit_missing",
-            "找不到这个提交，未改变当前分支、暂存区或工作区。",
-        ));
-    }
+    let generation =
+        verify_commit_exists(backend, &root, &git.path, &head, generation, request_id).await?;
+    let generation = if compare_base == EMPTY_TREE_OID {
+        generation
+    } else {
+        verify_commit_exists(
+            backend,
+            &root,
+            &git.path,
+            &compare_base,
+            generation,
+            internal_request_id(),
+        )
+        .await?
+    };
     let (files, generation) =
         load_commit_files(backend, &root, &git.path, &head, Some(&compare_base), generation).await?;
     Ok(crate::model::CompareFiles {
@@ -441,6 +522,230 @@ pub async fn compare_files(
         base,
         head,
         files: files.as_ref().clone(),
+    })
+}
+
+async fn verify_commit_exists(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    oid: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<u64, AppError> {
+    let (header, generation) = read_log(
+        backend,
+        root,
+        git,
+        generation,
+        request_id,
+        commit_header_command(git, root, oid),
+    )
+    .await?;
+    if parse_history_records(&header)?.is_empty() {
+        return Err(AppError::new(
+            "commit_missing",
+            "找不到指定的提交，可能已被移动或清理，请重新选择。",
+        ));
+    }
+    Ok(generation)
+}
+
+/// R5：将任意短/长提交 OID、分支名或标签解析为完整提交标识及摘要。
+// T3 接入 Tauri IPC 与 remote-agent/v2 前仅由本模块测试调用。
+#[allow(dead_code)]
+pub async fn resolve_revision(
+    backend: &Backend,
+    path: &str,
+    rev: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<ResolvedRevision, AppError> {
+    let root = repo_root(path)?;
+    let input = validate_revision_input(rev)?;
+    let git = require_git(backend).await?;
+    let spec = format!("{input}^{{commit}}");
+    let (output, generation) = read_output(
+        backend,
+        &root,
+        generation,
+        request_id,
+        rev_parse_command(&git.path, &root, &spec),
+    )
+    .await?;
+    if output.exit_code != 0 {
+        return Err(AppError::new(
+            "commit_missing",
+            "找不到对应的提交，请检查提交哈希或引用名称。",
+        )
+        .with_generation(generation));
+    }
+    let oid = validate_oid(&normalized_oid(&output.stdout)).map_err(|_| {
+        AppError::new(
+            "commit_missing",
+            "找不到对应的提交，请检查提交哈希或引用名称。",
+        )
+        .with_generation(generation)
+    })?;
+    let (header, generation) = read_log(
+        backend,
+        &root,
+        &git.path,
+        generation,
+        internal_request_id(),
+        commit_header_command(&git.path, &root, &oid),
+    )
+    .await?;
+    let mut commits = parse_history_records(&header)?;
+    let Some(commit) = commits.pop() else {
+        return Err(AppError::new(
+            "commit_missing",
+            "找不到对应的提交，请检查提交哈希或引用名称。",
+        )
+        .with_generation(generation));
+    };
+    Ok(ResolvedRevision {
+        generation,
+        input,
+        oid: commit.oid,
+        summary: commit.summary,
+        author_name: commit.author_name,
+        authored_at: commit.authored_at,
+    })
+}
+
+/// R5：按选区行范围执行 `git log -L <start>,<end>:<file>`，返回影响该代码区间的历史提交及片段差异。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn line_history(
+    backend: &Backend,
+    path: &str,
+    file_path: &str,
+    start_line: u32,
+    end_line: u32,
+    rev: Option<&str>,
+    limit: Option<u32>,
+    generation: u64,
+    request_id: u64,
+) -> Result<LineHistory, AppError> {
+    let root = repo_root(path)?;
+    let relative = safe_relative(file_path)?;
+    if start_line == 0 || end_line < start_line {
+        return Err(AppError::new(
+            "invalid_range",
+            "选区行号范围无效（起始行须大于等于 1 且不大于结束行）。",
+        ));
+    }
+    let limit = limit
+        .unwrap_or(DEFAULT_LINE_HISTORY_LIMIT)
+        .clamp(1, MAX_LINE_HISTORY_LIMIT);
+    let git = require_git(backend).await?;
+    let (resolved_rev, generation) = match rev.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(raw) => {
+            let input = validate_revision_input(raw)?;
+            let spec = format!("{input}^{{commit}}");
+            let (output, next_gen) = read_output(
+                backend,
+                &root,
+                generation,
+                request_id,
+                rev_parse_command(&git.path, &root, &spec),
+            )
+            .await?;
+            if output.exit_code != 0 {
+                return Err(AppError::new(
+                    "commit_missing",
+                    "找不到指定的提交，无法读取行历史。",
+                )
+                .with_generation(next_gen));
+            }
+            let oid = validate_oid(&normalized_oid(&output.stdout)).map_err(|_| {
+                AppError::new("commit_missing", "找不到指定的提交，无法读取行历史。")
+                    .with_generation(next_gen)
+            })?;
+            (Some(oid), next_gen)
+        }
+        None => (None, generation),
+    };
+    let fetch_id = if resolved_rev.is_some() {
+        internal_request_id()
+    } else {
+        request_id
+    };
+    let (output, generation) = read_output(
+        backend,
+        &root,
+        generation,
+        fetch_id,
+        line_history_command(
+            &git.path,
+            &root,
+            &relative,
+            start_line,
+            end_line,
+            resolved_rev.as_deref(),
+            limit.saturating_add(1),
+        ),
+    )
+    .await?;
+    if output.exit_code != 0 {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr.contains("does not have any commits") && resolved_rev.is_none() {
+            return Ok(LineHistory {
+                generation,
+                path: file_path.to_string(),
+                start_line,
+                end_line,
+                rev: None,
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+        if (stderr.contains("has only") && stderr.contains("lines"))
+            || stderr.contains("invalid line range")
+            || stderr.contains("empty range")
+        {
+            return Err(AppError::new(
+                "invalid_range",
+                "选区行号超出文件范围，请重新选择有效行号。",
+            )
+            .with_generation(generation));
+        }
+        if stderr.contains("there is no path") && stderr.contains("in the commit") {
+            return Err(AppError::new(
+                "path_missing",
+                "目标提交中不存在该文件，无法读取行历史。",
+            )
+            .with_generation(generation));
+        }
+        if stderr.contains("bad object")
+            || stderr.contains("unknown revision")
+            || stderr.contains("ambiguous argument")
+            || stderr.contains("not a valid object name")
+        {
+            return Err(AppError::new(
+                "commit_missing",
+                "找不到指定的提交，无法读取行历史。",
+            )
+            .with_generation(generation));
+        }
+        return Err(git_failure(
+            "line_history_failed",
+            &output,
+            "无法读取选中行的提交历史，未修改仓库。",
+        )
+        .with_generation(generation));
+    }
+    let mut entries = parse_line_history(&output.stdout, file_path)?;
+    let has_more = entries.len() > limit as usize;
+    entries.truncate(limit as usize);
+    Ok(LineHistory {
+        generation,
+        path: file_path.to_string(),
+        start_line,
+        end_line,
+        rev: resolved_rev,
+        entries,
+        has_more,
     })
 }
 
@@ -663,9 +968,31 @@ pub async fn file_history(
     generation: u64,
     request_id: u64,
 ) -> Result<FileHistoryPage, AppError> {
+    file_history_with_options(
+        backend,
+        path,
+        relative,
+        request,
+        &HistoryOptions::default(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn file_history_with_options(
+    backend: &Backend,
+    path: &str,
+    relative: &str,
+    request: &HistoryRequest,
+    options: &HistoryOptions,
+    generation: u64,
+    request_id: u64,
+) -> Result<FileHistoryPage, AppError> {
     let root = repo_root(path)?;
     let relative_path = safe_relative(relative)?;
-    let mut resolved = resolve_history(request, Some(relative_path))?;
+    let mut resolved = resolve_history(request, options, Some(relative_path))?;
     let git = require_git(backend).await?;
     let generation = ensure_scope(backend, &root, &git.path, &mut resolved, generation, request_id).await?;
     let (mut commits, has_more, generation) = load_history_page(
@@ -1183,11 +1510,32 @@ struct ResolvedHistory {
     since: Option<i64>,
     until: Option<i64>,
     query: String,
+    pickaxe: Option<String>,
+    pickaxe_regex: bool,
+    grep_regex: bool,
+    case_sensitive: bool,
+    first_parent: bool,
+    no_merges: bool,
 }
 
-fn resolve_history(request: &HistoryRequest, file_path: Option<PathBuf>) -> Result<ResolvedHistory, AppError> {
+fn resolve_history(
+    request: &HistoryRequest,
+    options: &HistoryOptions,
+    file_path: Option<PathBuf>,
+) -> Result<ResolvedHistory, AppError> {
     let query = normalize_query(&request.query)?;
     let author = normalize_query(&request.author)?;
+    let pickaxe = match options.pickaxe.as_deref() {
+        Some(raw) => {
+            let normalized = normalize_query(raw)?;
+            if normalized.is_empty() {
+                None
+            } else {
+                Some(normalized)
+            }
+        }
+        None => None,
+    };
     let raw = request.scope.trim();
     let unpushed = raw == "unpushed";
     let incoming = raw == "incoming";
@@ -1230,6 +1578,12 @@ fn resolve_history(request: &HistoryRequest, file_path: Option<PathBuf>) -> Resu
         since: request.since,
         until: request.until,
         query,
+        pickaxe,
+        pickaxe_regex: options.pickaxe_regex,
+        grep_regex: options.grep_regex,
+        case_sensitive: options.case_sensitive,
+        first_parent: options.first_parent,
+        no_merges: options.no_merges,
     })
 }
 
@@ -1259,6 +1613,12 @@ fn history_log(resolved: &ResolvedHistory, follow: bool, skip: Option<u32>, max_
         revision: resolved.revision.clone(),
         author: resolved.author.clone(),
         grep,
+        pickaxe: resolved.pickaxe.clone(),
+        pickaxe_regex: resolved.pickaxe_regex,
+        grep_regex: resolved.grep_regex,
+        case_sensitive: resolved.case_sensitive,
+        first_parent: resolved.first_parent,
+        no_merges: resolved.no_merges,
         path: resolved.path.clone(),
         follow,
         skip,
@@ -1378,7 +1738,11 @@ async fn load_history_page(
     if resolved.unpushed_tips_equal || resolved.task_commits.as_ref().is_some_and(HashSet::is_empty) {
         return Ok((Vec::new(), false, generation));
     }
-    let prefix = is_oid_prefix(&resolved.query);
+    // 启用正则、Pickaxe 或 --first-parent 时绕过 OID 前缀无界扫描重排，保持精确拓扑顺序与正则语义。
+    let prefix = !resolved.grep_regex
+        && resolved.pickaxe.is_none()
+        && !resolved.first_parent
+        && is_oid_prefix(&resolved.query);
     let dated = resolved.since.is_some() || resolved.until.is_some();
     // 无日期、非文件历史仍是一条带 --skip 和 --max-count 的日志。文件历史不能走这条，
     // 因为 --follow 和 --skip 不能同时使用。
@@ -1614,6 +1978,9 @@ async fn classify_history(
     }
     let narrowing = !resolved.query.is_empty()
         || resolved.author.is_some()
+        || resolved.pickaxe.is_some()
+        || resolved.first_parent
+        || resolved.no_merges
         || resolved.since.is_some()
         || resolved.until.is_some()
         || (!file_history && resolved.path.is_some())
@@ -2327,6 +2694,12 @@ fn log_bytes(output: &ProcessOutput) -> Result<Vec<u8>, AppError> {
     if stderr.contains("does not have any commits") {
         return Ok(Vec::new());
     }
+    if is_invalid_regex_stderr(&stderr) {
+        return Err(AppError::new(
+            "invalid_regex",
+            "正则表达式语法无效，请检查筛选条件后重试。",
+        ));
+    }
     if stderr.contains("bad object")
         || stderr.contains("unknown revision")
         || stderr.contains("ambiguous argument")
@@ -2342,6 +2715,202 @@ fn log_bytes(output: &ProcessOutput) -> Result<Vec<u8>, AppError> {
         output,
         "无法读取提交历史，未修改仓库。",
     ))
+}
+
+fn is_invalid_regex_stderr(stderr: &str) -> bool {
+    stderr.contains("invalid regex")
+        || stderr.contains("invalid regular expression")
+        || stderr.contains("command line, '")
+        || stderr.contains("unmatched [")
+        || stderr.contains("unmatched (")
+        || stderr.contains("unmatched )")
+        || stderr.contains("unmatched {")
+        || stderr.contains("unmatched }")
+        || stderr.contains("invalid range end")
+        || stderr.contains("invalid content of")
+        || stderr.contains("invalid preceding regular expression")
+        || stderr.contains("invalid back reference")
+        || stderr.contains("invalid character class")
+        || stderr.contains("invalid collation")
+        || stderr.contains("trailing backslash")
+        || stderr.contains("repetition-operator")
+        || stderr.contains("nothing to repeat")
+        || stderr.contains("parentheses not balanced")
+        || stderr.contains("brackets not balanced")
+}
+
+#[allow(dead_code)]
+fn validate_revision_input(rev: &str) -> Result<String, AppError> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_QUERY_CHARS
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(AppError::new(
+            "invalid_revision",
+            "提交标识无效，未读取或修改仓库。",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_line_history(
+    bytes: &[u8],
+    default_path: &str,
+) -> Result<Vec<LineHistoryEntry>, AppError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let prefix = format!("\u{1e}{LINE_HISTORY_MARKER}\u{1f}");
+    let mut entries = Vec::new();
+    let mut current_commit: Option<HistoryCommit> = None;
+    let mut current_patch = String::new();
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(body) = trimmed
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix('\u{1e}'))
+        {
+            if let Some(commit) = current_commit.take() {
+                entries.push(build_line_history_entry(commit, &current_patch, default_path));
+                current_patch.clear();
+            }
+            let fields: Vec<&str> = body.split('\u{1f}').collect();
+            if fields.len() < 6 {
+                return Err(AppError::new(
+                    "history_parse",
+                    "无法解析行历史提交信息，未修改仓库。",
+                ));
+            }
+            let oid = validate_oid(fields[0])?;
+            let parents = if fields[1].is_empty() {
+                Vec::new()
+            } else {
+                fields[1]
+                    .split_whitespace()
+                    .map(|parent| parent.to_ascii_lowercase())
+                    .collect()
+            };
+            let authored_at = fields[4].trim().parse::<i64>().map_err(|_| {
+                AppError::new("history_parse", "无法解析行历史提交时间，未修改仓库。")
+            })?;
+            current_commit = Some(HistoryCommit {
+                oid,
+                parents,
+                author_name: fields[2].to_string(),
+                author_email: fields[3].to_string(),
+                authored_at,
+                summary: fields[5].to_string(),
+                labels: Vec::new(),
+            });
+        } else if current_commit.is_some() {
+            current_patch.push_str(line);
+        }
+    }
+
+    if let Some(commit) = current_commit {
+        entries.push(build_line_history_entry(commit, &current_patch, default_path));
+    }
+    Ok(entries)
+}
+
+#[allow(dead_code)]
+fn build_line_history_entry(
+    commit: HistoryCommit,
+    raw_patch: &str,
+    default_path: &str,
+) -> LineHistoryEntry {
+    let patch = raw_patch.trim_end_matches(['\r', '\n']).to_string();
+    let file_path = extract_patch_path(&patch).unwrap_or_else(|| default_path.to_string());
+    let lines = match parse_diff(patch.as_bytes(), false) {
+        Ok(parsed) if !parsed.hunks.is_empty() => parsed
+            .hunks
+            .into_iter()
+            .flat_map(|hunk| hunk.lines)
+            .collect(),
+        _ => fallback_diff_lines(&patch),
+    };
+    LineHistoryEntry {
+        commit,
+        file_path,
+        patch,
+        lines,
+    }
+}
+
+#[allow(dead_code)]
+fn extract_patch_path(patch: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed != "/dev/null" {
+                let path = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            let trimmed = rest.trim();
+            if trimmed != "/dev/null" {
+                let path = trimmed.strip_prefix("a/").unwrap_or(trimmed);
+                if !path.is_empty() {
+                    fallback = Some(path.to_string());
+                }
+            }
+        }
+    }
+    fallback
+}
+
+#[allow(dead_code)]
+fn fallback_diff_lines(patch: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    let mut in_hunk = false;
+    let mut hunk_index: u32 = 0;
+    for raw in patch.lines() {
+        if raw.starts_with("@@") {
+            let current = hunk_index;
+            hunk_index = hunk_index.saturating_add(1);
+            in_hunk = true;
+            out.push(DiffLine {
+                kind: "hunk".to_string(),
+                text: raw.to_string(),
+                old_no: None,
+                new_no: None,
+                hunk_index: Some(current),
+                eol: None,
+            });
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let kind = if raw.starts_with('+') {
+            "add"
+        } else if raw.starts_with('-') {
+            "del"
+        } else if raw.starts_with('\\') {
+            "meta"
+        } else {
+            "ctx"
+        };
+        out.push(DiffLine {
+            kind: kind.to_string(),
+            text: raw.to_string(),
+            old_no: None,
+            new_no: None,
+            hunk_index: Some(hunk_index.saturating_sub(1)),
+            eol: None,
+        });
+    }
+    out
 }
 
 pub(crate) fn parse_history_records(bytes: &[u8]) -> Result<Vec<HistoryCommit>, AppError> {
@@ -5072,5 +5641,431 @@ mod tests {
         assert!(!popped_conflict.can_abort_merge);
         assert!(git_text(&repo, &["stash", "list", "--format=%H"]).contains(&saved_conflict.oid));
         assert!(!repo.join(".git/MERGE_HEAD").exists());
+    }
+
+    #[tokio::test]
+    async fn pickaxe_grep_regex_case_sensitive_and_topology_filters() {
+        let fixture = crate::test_support::git_fixture("history-r5-filters");
+        let repo = fixture.repo("app");
+        git(&repo, &["init", "-b", "main"]);
+        let root = canonical_existing(&repo).unwrap();
+        let backend = fixture.backend();
+
+        fs::write(repo.join("code.rs"), "fn computeAlpha() {}\n").unwrap();
+        git(&repo, &["add", "code.rs"]);
+        git(&repo, &["commit", "-m", "Init Alpha"]);
+
+        git(&repo, &["checkout", "-b", "topic"]);
+        fs::write(repo.join("beta.rs"), "fn computeBeta() {}\n").unwrap();
+        git(&repo, &["add", "beta.rs"]);
+        git(&repo, &["commit", "-m", "feat(beta): add 1234"]);
+
+        git(&repo, &["checkout", "-"]);
+        fs::write(repo.join("code.rs"), "fn computeAlpha() { /* updated */ }\n").unwrap();
+        git(&repo, &["add", "code.rs"]);
+        git(&repo, &["commit", "-m", "fix: alpha lowercase"]);
+
+        git(&repo, &["merge", "--no-ff", "topic", "-m", "Merge topic"]);
+
+        let opened = crate::git::ops::open_repository(&backend, &repo_key(&root), 1)
+            .await
+            .unwrap();
+        let gen = opened.generation;
+
+        // 1. Pickaxe -S 精确检索
+        let pickaxe_s = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                pickaxe: Some("computeBeta".to_string()),
+                ..Default::default()
+            },
+            gen,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pickaxe_s.commits.len(), 1);
+        assert_eq!(pickaxe_s.commits[0].summary, "feat(beta): add 1234");
+
+        // 2. Pickaxe -G 正则检索
+        let pickaxe_g = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                pickaxe: Some("compute(Alpha|Beta)".to_string()),
+                pickaxe_regex: true,
+                ..Default::default()
+            },
+            gen,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(pickaxe_g.commits.len() >= 2);
+        assert!(pickaxe_g
+            .commits
+            .iter()
+            .any(|c| c.summary == "feat(beta): add 1234"));
+        assert!(pickaxe_g
+            .commits
+            .iter()
+            .any(|c| c.summary == "Init Alpha"));
+
+        // 3. Pickaxe 非法正则明确返回 invalid_regex
+        let bad_pickaxe = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                pickaxe: Some("[unclosed".to_string()),
+                pickaxe_regex: true,
+                ..Default::default()
+            },
+            gen,
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_pickaxe.code, "invalid_regex");
+
+        // 4. grep 正则与非法正则
+        let grep_re = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest {
+                query: r"^feat\(beta\): add [0-9]{4}$".to_string(),
+                ..Default::default()
+            },
+            &HistoryOptions {
+                grep_regex: true,
+                ..Default::default()
+            },
+            gen,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grep_re.commits.len(), 1);
+        assert_eq!(grep_re.commits[0].summary, "feat(beta): add 1234");
+
+        let bad_grep = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest {
+                query: "[unclosed".to_string(),
+                ..Default::default()
+            },
+            &HistoryOptions {
+                grep_regex: true,
+                ..Default::default()
+            },
+            gen,
+            6,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_grep.code, "invalid_regex");
+
+        // 5. 区分大小写 vs 忽略大小写
+        let case_exact = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest {
+                query: "Alpha".to_string(),
+                ..Default::default()
+            },
+            &HistoryOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+            gen,
+            7,
+        )
+        .await
+        .unwrap();
+        assert_eq!(case_exact.commits.len(), 1);
+        assert_eq!(case_exact.commits[0].summary, "Init Alpha");
+
+        let case_insensitive = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest {
+                query: "Alpha".to_string(),
+                ..Default::default()
+            },
+            &HistoryOptions::default(),
+            gen,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(case_insensitive.commits.len(), 2);
+
+        // 6. --no-merges 与 --first-parent
+        let no_merges = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                no_merges: true,
+                ..Default::default()
+            },
+            gen,
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_merges.commits.len(), 3);
+        assert!(no_merges.commits.iter().all(|c| c.parents.len() <= 1));
+
+        let first_parent = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                first_parent: true,
+                ..Default::default()
+            },
+            gen,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_parent.commits.len(), 3);
+        assert!(!first_parent
+            .commits
+            .iter()
+            .any(|c| c.summary == "feat(beta): add 1234"));
+
+        // 7. 无匹配返回 no_match（不误报 empty_branch）
+        let no_match = history_page_with_options(
+            &backend,
+            &repo_key(&root),
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                pickaxe: Some("never_existed_symbol_xyz".to_string()),
+                ..Default::default()
+            },
+            gen,
+            11,
+        )
+        .await
+        .unwrap();
+        assert!(no_match.commits.is_empty());
+        assert_eq!(no_match.state, "no_match");
+    }
+
+    #[tokio::test]
+    async fn line_history_tracks_range_and_classifies_errors() {
+        let fixture = crate::test_support::git_fixture("history-r5-line");
+        let repo = fixture.repo("app");
+        git(&repo, &["init", "-b", "main"]);
+        let root = canonical_existing(&repo).unwrap();
+        let backend = fixture.backend();
+
+        fs::write(repo.join("doc.txt"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        git(&repo, &["add", "doc.txt"]);
+        git(&repo, &["commit", "-m", "initial doc"]);
+
+        fs::write(
+            repo.join("doc.txt"),
+            "line1\nline2-edited\nline3\nline4\nline5\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "doc.txt"]);
+        git(&repo, &["commit", "-m", "edit line 2"]);
+
+        fs::write(
+            repo.join("doc.txt"),
+            "line1\nline2-edited\nline3\nline4\nline5-edited\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "doc.txt"]);
+        git(&repo, &["commit", "-m", "edit line 5"]);
+
+        let opened = crate::git::ops::open_repository(&backend, &repo_key(&root), 1)
+            .await
+            .unwrap();
+        let gen = opened.generation;
+
+        let lh = line_history(
+            &backend,
+            &repo_key(&root),
+            "doc.txt",
+            2,
+            2,
+            None,
+            Some(10),
+            gen,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lh.entries.len(), 2);
+        assert_eq!(lh.entries[0].commit.summary, "edit line 2");
+        assert_eq!(lh.entries[1].commit.summary, "initial doc");
+        assert!(!lh.entries[0].lines.is_empty());
+        assert!(lh.entries[0].patch.contains("line2-edited"));
+        assert!(!lh.has_more);
+
+        // 限制条数时正确报告 has_more
+        let limited = line_history(
+            &backend,
+            &repo_key(&root),
+            "doc.txt",
+            2,
+            2,
+            None,
+            Some(1),
+            gen,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(limited.entries.len(), 1);
+        assert!(limited.has_more);
+
+        // 起始/结束行非法与越界 -> invalid_range
+        let inverted = line_history(&backend, &repo_key(&root), "doc.txt", 3, 1, None, None, gen, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(inverted.code, "invalid_range");
+
+        let out_of_bounds =
+            line_history(&backend, &repo_key(&root), "doc.txt", 50, 60, None, None, gen, 5)
+                .await
+                .unwrap_err();
+        assert_eq!(out_of_bounds.code, "invalid_range");
+
+        // 提交不存在 -> commit_missing
+        let missing_rev = line_history(
+            &backend,
+            &repo_key(&root),
+            "doc.txt",
+            1,
+            2,
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            None,
+            gen,
+            6,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_rev.code, "commit_missing");
+
+        // 文件不存在于提交 -> path_missing
+        let missing_path =
+            line_history(&backend, &repo_key(&root), "missing.txt", 1, 1, None, None, gen, 7)
+                .await
+                .unwrap_err();
+        assert_eq!(missing_path.code, "path_missing");
+    }
+
+    #[tokio::test]
+    async fn resolve_revision_and_compare_validate_base_and_as_text() {
+        let fixture = crate::test_support::git_fixture("history-r5-compare");
+        let repo = fixture.repo("app");
+        git(&repo, &["init", "-b", "main"]);
+        let root = canonical_existing(&repo).unwrap();
+        let backend = fixture.backend();
+
+        fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&repo, &["add", "shared.txt"]);
+        git(&repo, &["commit", "-m", "root commit"]);
+
+        git(&repo, &["checkout", "-b", "branch-a"]);
+        fs::write(repo.join("shared.txt"), "from-a\n").unwrap();
+        git(&repo, &["add", "shared.txt"]);
+        git(&repo, &["commit", "-m", "commit on A"]);
+        let oid_a = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-"]);
+        git(&repo, &["checkout", "-b", "branch-b"]);
+        fs::write(repo.join("shared.txt"), "from-b\n").unwrap();
+        git(&repo, &["add", "shared.txt"]);
+        git(&repo, &["commit", "-m", "commit on B"]);
+        let oid_b = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        let opened = crate::git::ops::open_repository(&backend, &repo_key(&root), 1)
+            .await
+            .unwrap();
+        let gen = opened.generation;
+
+        // resolve_revision 支持短 OID 与分支名，拦截非法参数与不存在提交
+        let resolved_short =
+            resolve_revision(&backend, &repo_key(&root), &oid_a[..7], gen, 2)
+                .await
+                .unwrap();
+        assert_eq!(resolved_short.oid, oid_a);
+        assert_eq!(resolved_short.summary, "commit on A");
+
+        let resolved_branch =
+            resolve_revision(&backend, &repo_key(&root), "branch-b", gen, 3)
+                .await
+                .unwrap();
+        assert_eq!(resolved_branch.oid, oid_b);
+
+        let missing_rev = resolve_revision(&backend, &repo_key(&root), "no-such-ref", gen, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_rev.code, "commit_missing");
+
+        let flag_rev = resolve_revision(&backend, &repo_key(&root), "--all", gen, 5)
+            .await
+            .unwrap_err();
+        assert_eq!(flag_rev.code, "invalid_revision");
+
+        // 任意两条分叉提交直接对比（非祖先关系）
+        let net = compare_files(&backend, &repo_key(&root), Some(&oid_a), &oid_b, gen, 6)
+            .await
+            .unwrap();
+        assert_eq!(net.files.len(), 1);
+        assert_eq!(net.files[0].path, "shared.txt");
+
+        let diff = compare_file_diff_with_text(
+            &backend,
+            &repo_key(&root),
+            &oid_a,
+            &oid_b,
+            "shared.txt",
+            gen,
+            7,
+            0,
+            200,
+            3,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!diff.binary);
+        assert!(diff.lines.iter().any(|line| line.text.contains("from-a")));
+        assert!(diff.lines.iter().any(|line| line.text.contains("from-b")));
+
+        // base 不存在时明确返回 commit_missing（不再漏检）
+        let ghost = "000000000000000000000000000000000000dead";
+        let bad_base_files = compare_files(&backend, &repo_key(&root), Some(ghost), &oid_b, gen, 8)
+            .await
+            .unwrap_err();
+        assert_eq!(bad_base_files.code, "commit_missing");
+
+        let bad_base_diff = compare_file_diff_with_text(
+            &backend,
+            &repo_key(&root),
+            ghost,
+            &oid_b,
+            "shared.txt",
+            gen,
+            9,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_base_diff.code, "commit_missing");
     }
 }

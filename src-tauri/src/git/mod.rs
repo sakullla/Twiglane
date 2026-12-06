@@ -22,10 +22,12 @@ macro_rules! settle_read {
     }};
 }
 
+pub mod activity;
 pub mod advice;
 pub mod blame;
 pub mod changes;
 pub mod command;
+pub mod config;
 pub mod credential;
 pub(crate) mod diff_cache;
 pub mod document;

@@ -33,6 +33,7 @@
   import { normalizeError } from "../errors";
   import { normalizeRemotePath } from "../remote-worktree";
   import type { RemoteDirectoryEntry, RemoteDirectoryListing } from "../types";
+  import Icon from "./Icon.svelte";
 
   /**
    * 远端目录浏览面板（R10）：只读列目录，标出 Git 仓库与无权限目录。
@@ -46,7 +47,6 @@
     mode = "open",
     initialPath = "",
     onSelect,
-    onClose,
   }: {
     hostId: string;
     hostRevision: string;
@@ -54,6 +54,7 @@
     initialPath?: string;
     /** 选中一个绝对路径；open 为 true 时调用方随即打开它。 */
     onSelect: (path: string, open: boolean) => void;
+    /** 外层路径行已有「收起浏览」，面板内不再重复放收起按钮；保留该参数以兼容调用方。 */
     onClose?: () => void;
   } = $props();
 
@@ -149,6 +150,36 @@
     if (!(await list(listing.path)) && !destroyed) showHidden = previous;
   }
 
+  let listEl = $state<HTMLUListElement | null>(null);
+
+  /**
+   * 列表键盘操作：↑/↓ 在目录间移动焦点，→ 进入焦点所在目录，← 或 Backspace 回到上一级。
+   * Enter/空格仍是按钮本身的「选中」。
+   */
+  function onListKeydown(event: KeyboardEvent) {
+    if (!listing || loading) return;
+    const buttons = [...(listEl?.querySelectorAll<HTMLButtonElement>(".remote-browser-name") ?? [])];
+    const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = event.key === "ArrowDown" ? Math.min(buttons.length - 1, index + 1) : Math.max(0, index - 1);
+      buttons[next]?.focus();
+      return;
+    }
+    if (event.key === "ArrowRight" && index >= 0) {
+      const entry = directories[index];
+      if (entry?.readable) {
+        event.preventDefault();
+        enter(entry);
+      }
+      return;
+    }
+    if ((event.key === "ArrowLeft" || event.key === "Backspace") && listing.parent) {
+      event.preventDefault();
+      void list(listing.parent);
+    }
+  }
+
   function useChosen(open: boolean) {
     if (!chosenPath) return;
     onSelect(chosenPath, open);
@@ -173,10 +204,20 @@
       type="button"
       class="btn btn-ghost btn-sm"
       data-remote-browse-up
-      title={listing?.parent ? "上一级：" + listing.parent : "已经是最上层"}
+      title={listing?.parent ? "上一级：" + listing.parent + "（← 或 Backspace）" : "已经是最上层"}
       disabled={!listing?.parent || loading}
       onclick={() => listing?.parent && void list(listing.parent)}
-    >上一级</button>
+    ><Icon name="arrow-up" size={13} />上一级</button>
+    {#if listing?.home}
+      <button
+        type="button"
+        class="icon-btn remote-browser-home"
+        aria-label="主目录"
+        title={loading ? "正在读取目录" : "回到主目录：" + listing.home}
+        disabled={loading || listing.path === listing.home}
+        onclick={() => listing?.home && void list(listing.home)}
+      ><Icon name="folder" size={14} /></button>
+    {/if}
     <nav class="remote-browser-crumbs" aria-label="远端路径">
       {#each crumbs as crumb, index (crumb.path)}
         {#if index > 1}<span class="remote-browser-sep" aria-hidden="true">/</span>{/if}
@@ -203,7 +244,7 @@
   </div>
 
   {#if connecting && !install}
-    <p class="hint" role="status">正在连接主机并核对远端组件…</p>
+    <p class="hint remote-browser-status" role="status"><span class="spinner"></span>正在连接主机并核对远端组件…</p>
   {:else if install}
     <div class="remote-browser-install" role="status">
       <p class="hint">
@@ -225,7 +266,8 @@
   {/if}
 
   {#if listing}
-    <ul class="remote-browser-list" aria-label="远端目录" aria-busy={loading}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <ul class="remote-browser-list" class:loading aria-label="远端目录" aria-busy={loading} bind:this={listEl} onkeydown={onListKeydown}>
       {#each directories as entry (entry.name)}
         {@const path = remoteChildPath(listing.path, entry.name)}
         <li
@@ -238,23 +280,26 @@
             type="button"
             class="remote-browser-name"
             aria-pressed={selected === path}
-            title={entry.readable ? "单击选中，双击进入" : entry.reason ?? "无法读取"}
+            title={entry.readable ? "单击选中，双击或按 → 进入" : entry.reason ?? "无法读取"}
             disabled={loading}
             onclick={() => choose(entry)}
             ondblclick={() => enter(entry)}
           >
+            <span class="remote-browser-icon" class:repo={entry.isRepository} aria-hidden="true">
+              <Icon name={!entry.readable ? "alert" : entry.isRepository ? "branch" : "folder"} size={14} />
+            </span>
             <span class="remote-browser-label">{entry.name}</span>
             {#if entry.isRepository}<span class="remote-browser-tag" data-remote-repo-tag>Git 仓库</span>{/if}
             {#if !entry.readable}<span class="remote-browser-reason" data-remote-unreadable>{entry.reason ?? "无法读取"}</span>{/if}
           </button>
           <button
             type="button"
-            class="btn btn-ghost btn-sm"
+            class="icon-btn remote-browser-enter"
             aria-label={"进入 " + entry.name}
             title={entry.readable ? "进入这个目录" : entry.reason ?? "无法读取"}
             disabled={!entry.readable || loading}
             onclick={() => enter(entry)}
-          >进入</button>
+          ><Icon name="chevron-right" size={14} /></button>
         </li>
       {:else}
         <li class="remote-browser-empty">这里没有子目录。</li>
@@ -266,10 +311,11 @@
       {#if listing.hiddenCount > 0 && !showHidden}{listing.hiddenCount} 个隐藏项。{/if}
     </p>
     <div class="remote-browser-actions">
-      <span class="remote-browser-chosen" title={chosenPath ?? undefined}>{chosenPath}</span>
-      {#if onClose}
-        <button type="button" class="btn btn-ghost btn-sm" onclick={() => onClose?.()}>收起</button>
-      {/if}
+      <span class="remote-browser-chosen" title={chosenPath ?? undefined}>
+        <span class="remote-browser-chosen-label">{selected ? "已选" : "当前"}</span>
+        {#if chosenIsRepository}<Icon name="branch" size={12} />{/if}
+        <span class="truncate">{chosenPath}</span>
+      </span>
       {#if mode === "parent"}
         <button
           type="button"

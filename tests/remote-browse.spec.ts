@@ -179,6 +179,25 @@ describe("RemoteDirectoryBrowser", () => {
     await waitFor(() => expect((screen.getByRole("button", { name: "上一级" }) as HTMLButtonElement).disabled).toBe(true));
   });
 
+  it("键盘：↓ 在目录间移动焦点，→ 进入焦点目录，← 回到上一级；不可读目录按 → 不进入；主目录按钮回到 home", async () => {
+    mount();
+    const list = await rows();
+    const names = () => [...list.querySelectorAll<HTMLButtonElement>(".remote-browser-name")];
+    names()[0].focus();
+    await fireEvent.keyDown(names()[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(names()[1]);
+    const before = calls("remote_ssh_browse_list").length;
+    await fireEvent.keyDown(names()[1], { key: "ArrowRight" });
+    expect(calls("remote_ssh_browse_list"), "locked 不可读，不进入").toHaveLength(before);
+    await fireEvent.keyDown(names()[1], { key: "ArrowDown" });
+    await fireEvent.keyDown(names()[2], { key: "ArrowRight" });
+    await waitFor(() => expect(calls("remote_ssh_browse_list").at(-1)?.path).toBe("/home/dev/work"));
+    await waitFor(() => expect(names()[0]?.textContent).toContain("dev"));
+    await fireEvent.keyDown(names()[0], { key: "ArrowLeft" });
+    await waitFor(() => expect(calls("remote_ssh_browse_list").at(-1)?.path).toBe("/home/dev"));
+    await waitFor(() => expect((screen.getByRole("button", { name: "主目录" }) as HTMLButtonElement).disabled).toBe(true));
+  });
+
   it("双击进入目录；无权限目录列举失败时显示原因并保留当前列表", async () => {
     handlers.remote_ssh_browse_list = (args) => {
       const path = (args.path as string | undefined) ?? "/home/dev";

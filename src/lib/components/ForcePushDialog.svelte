@@ -3,8 +3,9 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
-  import type { AppFailure, CommitBrief, ForcePushPreview, HttpCredential, OpenedRepository, StatusSnapshot } from "../types";
+  import type { AppFailure, ForcePushPreview, HttpCredential, OpenedRepository, StatusSnapshot } from "../types";
   import { BUSY_REASON } from "../ui";
+  import CommitBriefList from "./CommitBriefList.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
 
@@ -134,34 +135,7 @@
   onMount(() => {
     void load();
   });
-
-  function when(seconds: number): string {
-    if (!seconds) return "";
-    const date = new Date(seconds * 1000);
-    const pad = (value: number) => String(value).padStart(2, "0");
-    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-  }
 </script>
-
-{#snippet commitList(label: string, commits: CommitBrief[], truncated: boolean, tone: "danger" | "default")}
-  <section class={`fp-section ${tone}`} aria-label={label}>
-    <h3 class="fp-heading">{label}<span class="fp-count">{truncated ? `至少 ${commits.length}` : commits.length}</span></h3>
-    {#if commits.length === 0}
-      <p class="fp-empty">没有。</p>
-    {:else}
-      <ul class="fp-list">
-        {#each commits as commit (commit.oid)}
-          <li class="fp-row" title={`${commit.oid}\n${commit.summary}`}>
-            <code class="fp-oid">{shortOid(commit.oid)}</code>
-            <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
-            <span class="fp-meta">{commit.authorName}{#if commit.authoredAt} · {when(commit.authoredAt)}{/if}</span>
-          </li>
-        {/each}
-        {#if truncated}<li class="fp-more">只列出前 {commits.length} 个。</li>{/if}
-      </ul>
-    {/if}
-  </section>
-{/snippet}
 
 <Modal
   title="强制推送（安全）"
@@ -179,13 +153,35 @@
   {#if loading}
     <p class="fp-loading" role="status"><span class="spinner"></span>正在读取将覆盖与将推送的提交…</p>
   {:else if preview}
-    <ul class="scope-list fp-facts" style="max-height: none" aria-label="强制推送对象">
-      <li title={preview.branch}>当前分支 · {preview.branch}</li>
-      <li title={preview.upstream}>覆盖目标 · {preview.upstream}</li>
-      <li title={preview.expectedOid}>期望远程仍是 · {shortOid(preview.expectedOid)}</li>
+    <!-- 本地 → 远程：一眼看出推送方向、覆盖目标与 lease 期望值。 -->
+    <ul class="fp-flow" aria-label="强制推送对象">
+      <li class="fp-flow-node" title={`${preview.branch}\n${preview.headOid}`}>
+        <span class="fp-flow-label">本地分支</span>
+        <span class="fp-flow-ref"><Icon name="branch" size={13} /><span class="truncate">{preview.branch}</span></span>
+        <span class="fp-flow-sub">当前 <code>{shortOid(preview.headOid)}</code></span>
+      </li>
+      <li class="fp-flow-arrow" aria-hidden="true"><Icon name="arrow-right" size={16} /></li>
+      <li class="fp-flow-node target" title={`${preview.upstream}\n${preview.expectedOid}`}>
+        <span class="fp-flow-label">覆盖远程</span>
+        <span class="fp-flow-ref"><Icon name="cloud" size={13} /><span class="truncate">{preview.upstream}</span></span>
+        <span class="fp-flow-sub">仅当远程仍是 <code>{shortOid(preview.expectedOid)}</code></span>
+      </li>
     </ul>
-    {@render commitList("将从远程移除的提交", preview.overwritten, preview.overwrittenTruncated, "danger")}
-    {@render commitList("将推送的本地提交", preview.pushing, preview.pushingTruncated, "default")}
+    <CommitBriefList
+      label="将从远程移除的提交"
+      commits={preview.overwritten}
+      truncated={preview.overwrittenTruncated}
+      tone="danger"
+      empty="没有：远程的提交都会保留。"
+      showDate
+    />
+    <CommitBriefList
+      label="将推送的本地提交"
+      commits={preview.pushing}
+      truncated={preview.pushingTruncated}
+      tone="success"
+      showDate
+    />
     <div class="callout warn">
       <Icon name="alert" size={15} />
       <span>强制推送会改写 {preview.upstream} 的历史，其他人已基于这些提交的工作需要重新整合。清单以最近一次获取为准；如果远程在此之后有新提交，Git 会拒绝覆盖。</span>

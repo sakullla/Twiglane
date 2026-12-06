@@ -273,6 +273,37 @@ describe("交互式变基窗口", () => {
     expect((screen.getByRole("combobox", { name: "1111111 的动作" }) as HTMLSelectElement).value).toBe("pick");
   });
 
+  it("行内快捷键：P/R/S/F/D 改动作，Alt+↑/↓ 移动一步且焦点留在同一行；说明输入框里不拦截", async () => {
+    interactiveRebasePlan.mockResolvedValueOnce(plan());
+    render(InteractiveRebaseModal, props());
+    const list = await screen.findByRole("list", { name: "变基步骤" });
+    const action = (short: string) => screen.getByRole("combobox", { name: `${short} 的动作` }) as HTMLSelectElement;
+
+    await fireEvent.keyDown(action("2222222"), { key: "d" });
+    expect(action("2222222").value).toBe("drop");
+    await fireEvent.keyDown(action("4444444"), { key: "S" });
+    expect(action("4444444").value).toBe("squash");
+    await fireEvent.keyDown(action("3333333"), { key: "r" });
+    expect(action("3333333").value).toBe("reword");
+
+    // 在说明输入框里打字不改动作。
+    const message = screen.getByRole("textbox", { name: "3333333 的说明" });
+    await fireEvent.keyDown(message, { key: "d" });
+    expect(action("3333333").value).toBe("reword");
+
+    // Alt+↑ 把 c3 移到 c2 之前，焦点回到 c3 的动作下拉。
+    action("3333333").focus();
+    await fireEvent.keyDown(action("3333333"), { key: "ArrowUp", altKey: true });
+    await waitFor(() => {
+      const order = within(list).getAllByRole("listitem").map((item) => item.getAttribute("data-irb-oid"));
+      expect(order).toEqual([C1, C3, C2, C4]);
+    });
+    await waitFor(() => expect(document.activeElement).toBe(action("3333333")));
+    // 带 Ctrl 的组合键不当作动作快捷键。
+    await fireEvent.keyDown(action("1111111"), { key: "d", ctrlKey: true });
+    expect(action("1111111").value).toBe("pick");
+  });
+
   it("计划被拒绝时显示原因，不提供开始", async () => {
     interactiveRebasePlan.mockRejectedValueOnce({ code: "rebase_merge_commits", message: "范围内有合并提交。交互式变基不会重放合并提交，未开始变基。" });
     render(InteractiveRebaseModal, props());

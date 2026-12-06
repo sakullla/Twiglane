@@ -682,7 +682,7 @@
           title={disabled ? BUSY_REASON : "初始化并更新全部所列子模块"}
           data-submodule-update-all
           onclick={() => onSubmoduleUpdate?.(pendingSubmodules.map((entry) => entry.path))}
-        >全部</button>
+        ><Icon name="download" size={12} />全部更新</button>
       {/if}
     </div>
     {#each pendingSubmodules as entry (entry.path)}

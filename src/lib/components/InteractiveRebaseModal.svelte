@@ -101,7 +101,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
@@ -138,12 +138,25 @@
   let failure = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let dragging = $state<string | null>(null);
+  /** 拖动时悬停的目标行：画一条插入线提示放下后的位置。 */
+  let dropTarget = $state<number | null>(null);
+  let rowsEl = $state<HTMLOListElement | null>(null);
 
   let groups = $derived(groupsOf(rows));
   let preview = $derived(previewOf(rows, messages));
   let problem = $derived(plan && rows.length > 0 ? planProblem(rows, messages, plan.commits.map((commit) => commit.oid)) : null);
   let blocked = $derived(disabled || loading || working);
   let dropped = $derived(rows.filter((row) => row.action === "drop").length);
+  let reordered = $derived(Boolean(plan) && rows.map((row) => row.oid).join() !== plan!.commits.map((commit) => commit.oid).join());
+  let squashed = $derived(rows.filter((row) => row.action === "squash" || row.action === "fixup").length);
+  let reworded = $derived(rows.filter((row) => row.action === "reword").length);
+  let dragFrom = $derived(dragging ? rows.findIndex((row) => row.oid === dragging) : -1);
+
+  /** 行内快捷键：与 git rebase -i 的动作首字母一致。 */
+  const ACTION_KEYS: Record<string, RebaseAction> = { p: "pick", r: "reword", s: "squash", f: "fixup", d: "drop" };
+  const ACTION_KEY_HINT: Record<RebaseAction, string> = { pick: "P", reword: "R", squash: "S", fixup: "F", drop: "D" };
+  /** 下拉里的短标签（完整含义在选项的 title 与快捷键说明里），保证窄列里不被截断。 */
+  const ACTION_SHORT: Record<RebaseAction, string> = { pick: "保留", reword: "改说明", squash: "压缩到上一个", fixup: "并入上一个", drop: "丢弃" };
 
   const WORKING_REASON = "变基进行中，结束后才能修改";
   let seenGeneration = 0;
@@ -207,7 +220,40 @@
   function onDrop(target: number) {
     const from = rows.findIndex((row) => row.oid === dragging);
     dragging = null;
+    dropTarget = null;
     if (from >= 0) move(from, target);
+  }
+
+  /** 移动后把焦点放回同一行的同一个控件（到边界被禁用时退回动作下拉）。 */
+  async function moveAndKeepFocus(index: number, to: number, part: "action" | "up" | "down") {
+    const oid = rows[index]?.oid;
+    move(index, to);
+    if (!oid) return;
+    await tick();
+    const row = rowsEl?.querySelector<HTMLElement>(`[data-irb-oid="${oid}"]`);
+    const preferred = row?.querySelector<HTMLElement>(`[data-irb-part="${part}"]`);
+    const target = preferred && !(preferred as HTMLButtonElement).disabled ? preferred : row?.querySelector<HTMLElement>('[data-irb-part="action"]');
+    target?.focus();
+    row?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** P/R/S/F/D 改动作，Alt+↑/↓ 移动一步；在说明输入框里不拦截。 */
+  function onRowKeydown(event: KeyboardEvent, index: number) {
+    if (working || event.isComposing) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.tagName === "TEXTAREA") return;
+    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      const to = event.key === "ArrowUp" ? index - 1 : index + 1;
+      const part = target?.dataset.irbPart === "up" || target?.dataset.irbPart === "down" ? target.dataset.irbPart : "action";
+      void moveAndKeepFocus(index, to, part as "action" | "up" | "down");
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const action = ACTION_KEYS[event.key.toLowerCase()];
+    if (!action) return;
+    event.preventDefault();
+    setAction(index, action);
   }
 
   function groupOf(oid: string): RebaseRow[] | null {
@@ -223,11 +269,15 @@
     confirming = false;
   }
 
-  /** 第一步：已推送时先进入确认；未推送直接开始（本窗口即是预览）。 */
-  function begin() {
+  let confirmEl = $state<HTMLElement | null>(null);
+
+  /** 第一步：已推送时先进入确认（滚到确认说明）；未推送直接开始（本窗口即是预览）。 */
+  async function begin() {
     if (!plan || problem || blocked) return;
     if (plan.published && !confirming) {
       confirming = true;
+      await tick();
+      confirmEl?.scrollIntoView?.({ block: "nearest" });
       return;
     }
     void start();
@@ -284,102 +334,146 @@
   {#if loading && !plan}
     <p class="fp-loading" role="status"><span class="spinner"></span>正在读取要改写的提交…</p>
   {:else if plan}
-    <ul class="scope-list fp-facts" style="max-height: none" aria-label="变基对象">
-      <li>当前分支 · {plan.branch}</li>
-      <li title={plan.base}>起点 · {shortOid(plan.base)}（不改动）</li>
+    <ul class="irb-facts" aria-label="变基对象">
+      <li title={plan.branch}><Icon name="branch" size={13} /><span class="truncate">{plan.branch}</span></li>
+      <li title={plan.base}>起点 <code>{shortOid(plan.base)}</code>（不改动）</li>
       <li>提交 · {plan.commits.length} 个</li>
+      {#if plan.published}<li class="warn" title={plan.publishedRefs.join("\n")}><Icon name="cloud" size={13} />已推送</li>{/if}
     </ul>
 
-    <ol class="irb-rows" aria-label="变基步骤">
-      {#each rows as row, index (row.oid)}
-        {@const group = groupOf(row.oid)}
-        <li
-          class="irb-row"
-          class:dropped={row.action === "drop"}
-          class:member={row.action === "squash" || row.action === "fixup"}
-          class:dragging={dragging === row.oid}
-          draggable={!working}
-          ondragstart={() => (dragging = row.oid)}
-          ondragend={() => (dragging = null)}
-          ondragover={(event) => event.preventDefault()}
-          ondrop={(event) => {
-            event.preventDefault();
-            onDrop(index);
-          }}
-          aria-label={`${shortOid(row.oid)} ${row.commit.summary}`}
-        >
-          <div class="irb-line">
-            <span class="irb-grip" aria-hidden="true">⋮⋮</span>
-            <select
-              class="select irb-action"
-              aria-label={`${shortOid(row.oid)} 的动作`}
-              value={row.action}
-              title={working ? WORKING_REASON : "这一步的动作"}
-              disabled={working}
-              onchange={(event) => setAction(index, event.currentTarget.value as RebaseAction)}
+    <div class="irb-layout">
+      <div class="irb-editor">
+        <div class="irb-col-head">
+          <span>应用顺序：最早在上，最新在下</span>
+          <span class="irb-keys" aria-hidden="true">
+            <kbd>P</kbd>保留 <kbd>R</kbd>改说明 <kbd>S</kbd>压缩 <kbd>F</kbd>并入（丢弃说明） <kbd>D</kbd>丢弃 · <kbd>Alt</kbd>+<kbd>↑↓</kbd>移动
+          </span>
+        </div>
+        <ol class="irb-rows" aria-label="变基步骤" bind:this={rowsEl}>
+          {#each rows as row, index (row.oid)}
+            {@const group = groupOf(row.oid)}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <li
+              class={`irb-row action-${row.action}`}
+              class:dropped={row.action === "drop"}
+              class:member={row.action === "squash" || row.action === "fixup"}
+              class:dragging={dragging === row.oid}
+              class:drop-above={dropTarget === index && dragFrom > index}
+              class:drop-below={dropTarget === index && dragFrom >= 0 && dragFrom < index}
+              data-irb-oid={row.oid}
+              draggable={!working}
+              ondragstart={(event) => {
+                dragging = row.oid;
+                if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+              }}
+              ondragend={() => {
+                dragging = null;
+                dropTarget = null;
+              }}
+              ondragover={(event) => {
+                event.preventDefault();
+                if (dragging) dropTarget = index;
+              }}
+              ondrop={(event) => {
+                event.preventDefault();
+                onDrop(index);
+              }}
+              onkeydown={(event) => onRowKeydown(event, index)}
+              aria-label={`${shortOid(row.oid)} ${row.commit.summary}`}
             >
-              {#each Object.entries(ACTION_LABELS) as [value, label] (value)}
-                <option {value}>{label}</option>
-              {/each}
-            </select>
-            <code class="fp-oid">{shortOid(row.oid)}</code>
-            <span class="fp-summary truncate" title={row.commit.message}>{row.commit.summary || "（无说明）"}</span>
-            <span class="fp-meta">{row.commit.authorName}</span>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label={`上移 ${shortOid(row.oid)}`}
-              title={working ? WORKING_REASON : index === 0 ? "已经是第一步" : "上移一步（更早应用）"}
-              disabled={working || index === 0}
-              onclick={() => move(index, index - 1)}
-            ><Icon name="arrow-up" size={14} /></button>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label={`下移 ${shortOid(row.oid)}`}
-              title={working ? WORKING_REASON : index === rows.length - 1 ? "已经是最后一步" : "下移一步（更晚应用）"}
-              disabled={working || index === rows.length - 1}
-              onclick={() => move(index, index + 1)}
-            ><Icon name="arrow-down" size={14} /></button>
-          </div>
-          {#if group && groupNeedsMessage(group)}
-            <label class="irb-message">
-              <span>{group.length > 1 && group.slice(1).some((member) => member.action === "squash") ? `合并后的说明（${group.length} 个提交）` : "新说明"}</span>
-              <textarea
-                class="textarea"
-                rows="3"
-                aria-label={`${shortOid(row.oid)} 的说明`}
-                value={messageValue(group)}
-                title={working ? WORKING_REASON : undefined}
-                disabled={working}
-                oninput={(event) => setMessage(row.oid, event.currentTarget.value)}
-              ></textarea>
-            </label>
-          {/if}
-        </li>
-      {/each}
-    </ol>
-
-    <section class="fp-section" aria-label="变基后预览">
-      <h3 class="fp-heading">
-        变基后（由旧到新）<span class="fp-count">{preview.length}</span>
-        {#if dropped > 0}<span class="fp-meta">丢弃 {dropped} 个</span>{/if}
-      </h3>
-      {#if preview.length === 0}
-        <p class="fp-empty">没有保留的提交。</p>
-      {:else}
-        <ol class="fp-list" aria-label="变基后的提交">
-          {#each preview as result (result.head)}
-            <li class="fp-row" title={result.message}>
-              <span class="fp-summary truncate">{result.summary || "（无说明）"}</span>
-              {#if result.members.length > 1}<span class="fp-count">合并 {result.members.length} 个</span>{/if}
-              {#if result.reworded}<span class="fp-meta">新说明</span>{/if}
-              <span class="fp-meta">{result.members.map((oid) => shortOid(oid)).join(" + ")}</span>
+              <div class="irb-line">
+                <span class="irb-grip" aria-hidden="true" title="拖动调整顺序">⋮⋮</span>
+                <span class="irb-step" aria-hidden="true">{index + 1}</span>
+                <select
+                  class="select irb-action"
+                  aria-label={`${shortOid(row.oid)} 的动作`}
+                  data-irb-part="action"
+                  value={row.action}
+                  title={working ? WORKING_REASON : "这一步的动作（快捷键 P/R/S/F/D）"}
+                  disabled={working}
+                  onchange={(event) => setAction(index, event.currentTarget.value as RebaseAction)}
+                >
+                  {#each Object.entries(ACTION_LABELS) as [value, label] (value)}
+                    <option {value} title={label}>{ACTION_SHORT[value as RebaseAction]} · {ACTION_KEY_HINT[value as RebaseAction]}</option>
+                  {/each}
+                </select>
+                <code class="fp-oid">{shortOid(row.oid)}</code>
+                <span class="fp-summary truncate" title={row.commit.message}>{row.commit.summary || "（无说明）"}</span>
+                <span class="fp-meta">{row.commit.authorName}</span>
+                <span class="irb-move">
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    data-irb-part="up"
+                    aria-label={`上移 ${shortOid(row.oid)}`}
+                    title={working ? WORKING_REASON : index === 0 ? "已经是第一步" : "上移一步（更早应用，Alt+↑）"}
+                    disabled={working || index === 0}
+                    onclick={() => void moveAndKeepFocus(index, index - 1, "up")}
+                  ><Icon name="arrow-up" size={14} /></button>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    data-irb-part="down"
+                    aria-label={`下移 ${shortOid(row.oid)}`}
+                    title={working ? WORKING_REASON : index === rows.length - 1 ? "已经是最后一步" : "下移一步（更晚应用，Alt+↓）"}
+                    disabled={working || index === rows.length - 1}
+                    onclick={() => void moveAndKeepFocus(index, index + 1, "down")}
+                  ><Icon name="arrow-down" size={14} /></button>
+                </span>
+              </div>
+              {#if group && groupNeedsMessage(group)}
+                <label class="irb-message">
+                  <span>{group.length > 1 && group.slice(1).some((member) => member.action === "squash") ? `合并后的说明（${group.length} 个提交）` : "新说明"}</span>
+                  <textarea
+                    class="textarea"
+                    rows="3"
+                    aria-label={`${shortOid(row.oid)} 的说明`}
+                    value={messageValue(group)}
+                    title={working ? WORKING_REASON : undefined}
+                    disabled={working}
+                    oninput={(event) => setMessage(row.oid, event.currentTarget.value)}
+                  ></textarea>
+                </label>
+              {/if}
             </li>
           {/each}
         </ol>
-      {/if}
-    </section>
+      </div>
+
+      <section class="irb-result" aria-label="变基后预览">
+        <h3 class="fp-heading">
+          <span>变基后（由旧到新）</span><span class="fp-count">{preview.length}</span>
+        </h3>
+        <div class="irb-tally">
+          {#if !reordered && reworded === 0 && squashed === 0 && dropped === 0}
+            <span class="irb-tag">尚未调整</span>
+          {/if}
+          {#if reordered}<span class="irb-tag info">顺序已调整</span>{/if}
+          {#if reworded > 0}<span class="irb-tag info">改说明 {reworded} 个</span>{/if}
+          {#if squashed > 0}<span class="irb-tag accent">压缩 {squashed} 个</span>{/if}
+          {#if dropped > 0}<span class="irb-tag danger">丢弃 {dropped} 个</span>{/if}
+        </div>
+        {#if preview.length === 0}
+          <p class="fp-empty">没有保留的提交。</p>
+        {:else}
+          <ol class="irb-result-list" aria-label="变基后的提交">
+            {#each preview as result, position (result.head)}
+              <li class="irb-result-row" title={result.message}>
+                <span class="irb-step" aria-hidden="true">{position + 1}</span>
+                <span class="irb-result-main">
+                  <span class="fp-summary truncate">{result.summary || "（无说明）"}</span>
+                  <span class="irb-result-sub">
+                    <span class="fp-meta">{result.members.map((oid) => shortOid(oid)).join(" + ")}</span>
+                    {#if result.members.length > 1}<span class="fp-count">合并 {result.members.length} 个</span>{/if}
+                    {#if result.reworded}<span class="fp-meta irb-new">新说明</span>{/if}
+                  </span>
+                </span>
+              </li>
+            {/each}
+          </ol>
+        {/if}
+      </section>
+    </div>
 
     {#if plan.published}
       <div class="callout warn" role="status">
@@ -392,13 +486,10 @@
         <span>{plan.note}</span>
       </div>
     {/if}
-    {#if problem}
-      <p class="irb-problem" role="status">{problem}</p>
-    {/if}
   {/if}
 
   {#if confirming && plan}
-    <div class="callout warn" role="alert">
+    <div class="callout warn" role="alert" bind:this={confirmEl}>
       <Icon name="alert" size={15} />
       <span>
         确认改写已推送的 {plan.commits.length} 个提交？变基后本地与远程会分叉，之后需要用「强制推送（安全）」更新远程；
@@ -423,6 +514,9 @@
     <button type="button" class="btn btn-ghost" title={disabled ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void load()}>
       <Icon name="refresh" size={14} />重新读取
     </button>
+    {#if problem && plan && !confirming}
+      <span class="irb-problem" role="status" title={problem}><Icon name="info" size={13} /><span class="truncate">{problem}</span></span>
+    {/if}
     <span class="spacer"></span>
     {#if confirming}
       <button type="button" class="btn btn-secondary" title={working ? WORKING_REASON : undefined} disabled={working} onclick={() => (confirming = false)}>返回</button>
@@ -437,7 +531,7 @@
         class="btn btn-primary"
         title={disabled ? BUSY_REASON : problem ?? undefined}
         disabled={blocked || !plan || !!problem}
-        onclick={begin}
+        onclick={() => void begin()}
       >
         {#if working}<span class="spinner"></span>{:else}<Icon name="check" size={14} />{/if}
         {plan?.published ? "开始变基…" : "开始变基"}

@@ -36,6 +36,9 @@
     hint,
     onSubmit,
   }: Props = $props();
+
+  /** 临时显示明文：粘贴访问令牌后核对用；只改输入框类型，不保存。 */
+  let reveal = $state(false);
 </script>
 
 <div class={`callout ${rejected ? "error" : "warn"}`} role="alert">
@@ -49,21 +52,33 @@
 </div>
 <div class="form-group">
   <label class="label" for={`${idPrefix}-password`}>密码或访问令牌</label>
-  <!-- svelte-ignore a11y_autofocus -->
-  <input
-    id={`${idPrefix}-password`}
-    class="input"
-    type="password"
-    bind:value={password}
-    autocomplete="current-password"
-    autofocus={Boolean(username)}
-    onkeydown={(event) => {
-      if (event.key === "Enter" && !event.isComposing) {
-        event.preventDefault();
-        onSubmit();
-      }
-    }}
-  />
+  <div class="input-reveal">
+    <!-- svelte-ignore a11y_autofocus -->
+    <input
+      id={`${idPrefix}-password`}
+      class="input"
+      type={reveal ? "text" : "password"}
+      bind:value={password}
+      autocomplete="current-password"
+      spellcheck="false"
+      autofocus={Boolean(username)}
+      onkeydown={(event) => {
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          onSubmit();
+        }
+      }}
+    />
+    <button
+      type="button"
+      class="icon-btn input-reveal-toggle"
+      aria-label={reveal ? "隐藏密码" : "显示密码"}
+      aria-pressed={reveal}
+      aria-controls={`${idPrefix}-password`}
+      title={reveal ? "隐藏密码" : "显示密码，核对粘贴的令牌"}
+      onclick={() => (reveal = !reveal)}
+    ><Icon name="eye" size={14} /></button>
+  </div>
 </div>
 <label class="confirm-option">
   <input type="checkbox" class="checkbox" bind:checked={remember} title={disabled ? BUSY_REASON : undefined} {disabled} />

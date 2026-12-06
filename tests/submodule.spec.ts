@@ -179,7 +179,7 @@ describe("改动列表里的子模块", () => {
     expect(pending.querySelector("[data-submodule-state]")?.textContent).toBe("未初始化");
     await fireEvent.click(within(pending).getByRole("button", { name: "初始化" }));
     expect(onSubmoduleUpdate).toHaveBeenLastCalledWith(["libs/new"]);
-    await fireEvent.click(within(bar).getByRole("button", { name: "全部" }));
+    await fireEvent.click(within(bar).getByRole("button", { name: "全部更新" }));
     expect(onSubmoduleUpdate).toHaveBeenLastCalledWith(["libs/lib", "libs/new"]);
   });
 

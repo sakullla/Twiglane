@@ -24,6 +24,7 @@ curl -s http://127.0.0.1:1430/__ui-preview/health
   - `?commitdoc=1`：给提交详情补一个 `README.md`，用来走「历史差异 → 阅读文档」入口（默认数据不变，不影响既有对照截图）；
   - `?edit=conflict` / `?edit=fail` / `?edit=mixed`：轻量编辑的保存冲突（草稿保留、不能按旧基线再保存）、写入失败（草稿保留、可就地重试）与混合行尾只读；不带参数时保存只改写 mock 内存里的文件内容，不代表真实写入；
   - `?terminal=error` / `?terminal=exited` / `?terminal=write`：底部终端的启动失败、打开时已退出（可重新启动）与写入失败。默认 mock 只在内存里回显输入，输入 `exit` 回车后给出退出码 0；它不执行真实命令，也不代表桌面 PTY 行为；
+  - 同步增强与历史工具（只给界面呈现用的样例数据）：同步菜单的「强制推送（安全）…」、历史工具栏「更多 → 操作记录…」、提交右键「从这里交互式变基…」默认即可打开；`?reflog=blocked` 让恢复预览因未提交改动而不可恢复，`?rebase=local` 让变基计划标为未推送，`?submodule=1` 在改动视图顶部给出待初始化/更新的子模块，`?sync=auth` 让「获取更新」先报 HTTP(S) 认证失败以预览就地登录。起始页「打开远端仓库 → 浏览…」用 mock 目录树预览远端目录浏览（不建立任何 SSH 连接）；
   - `?recent=many`、`?recent=empty`、`?git=missing`、`?merge=conflict`、`?filter=truncated`、`?filter=error`、`?search=error` 等按异常状态展开。`?filter=error` 让树过滤的全仓补齐整体失败（说明里给「重试补齐」），`?search=error` 让全仓库文本搜索与文件内查找都失败（各自给出「重试搜索 / 重新读取目录」与「重试查找 / 重新读取文件」）。
 - `mock-files.ts` / `samples.ts`：目录、文档与差异样例。`README.md` 覆盖中文标题、同名重复标题、GFM 表格、只读任务列表、相对/缺失/外链、本地图片与远程图片占位。
 - `baseline-shots.mjs` 驱动 Chrome 截取精选图集，包含起始页、改动、历史、审查工作台、工作区、提交、合并、设置、Markdown、项目与关键失败状态。改动、历史、文件、设置、合并，审查组（`review`：工作台、原位意见编辑展开态、多来源菜单）与审查失败态（`review-error`、`review-feedback-error`）在深浅 × 1280×840/900×600 四种组合里都采。每张图都记录页面级横向溢出（`horizontalOverflow`）与关键操作裁切（`clippedActions`）；每种组合还在工作区与审查工作台里真实按 Tab，把焦点是否可见写进 manifest 的 `focusChecks`。命令面板走标题栏搜索框（品牌标识只是标识，不再打开命令面板）。覆盖深浅主题和 1280×840、900×600 两种窗口。加 `--full` 复跑原来的主题尺寸矩阵，或用 `--failure-targets dark:1280x840,light:900x600` 指定失败态组合。输出 `index.html` 与逐图记录尺寸和 SHA-256 的 `manifest.json`。

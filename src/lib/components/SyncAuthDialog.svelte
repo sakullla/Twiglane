@@ -46,7 +46,7 @@
   titleId="sync-auth-title"
   icon="user"
   size="sm"
-  description={`${action}需要登录 ${target.scheme}://${target.host}。登录后会重试一次${action}。`}
+  description={`${target.scheme}://${target.host} · 登录后自动重试一次${action}`}
   locked={submitting}
   lockedAction={action}
   {onClose}

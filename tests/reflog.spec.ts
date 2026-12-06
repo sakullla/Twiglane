@@ -164,6 +164,27 @@ describe("操作记录 modal", () => {
     expect(forcePushWithLease).not.toHaveBeenCalled();
   });
 
+  it("未选中时右侧给出说明；在列表里按 ↓/↑ 切换记录并预览焦点所在的一条", async () => {
+    reflogList.mockResolvedValue(list());
+    reflogRestorePreview.mockResolvedValue(preview());
+    render(ReflogModal, props());
+    const rows = await screen.findByRole("list", { name: "操作记录列表" });
+    expect(document.body.textContent).toContain("选择左侧一条记录");
+    const entries = within(rows).getAllByRole("button");
+    entries[0].focus();
+    await fireEvent.keyDown(entries[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(entries[1]);
+    await waitFor(() => expect(reflogRestorePreview).toHaveBeenCalledWith("/repo", BEFORE, 5, 1));
+    expect(entries[1].getAttribute("aria-pressed")).toBe("true");
+    await screen.findByRole("region", { name: "恢复预览" });
+    // 已在最后一条：再按 ↓ 不重复请求。
+    await fireEvent.keyDown(entries[1], { key: "ArrowDown" });
+    expect(reflogRestorePreview).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(entries[1], { key: "Home" });
+    expect(document.activeElement).toBe(entries[0]);
+    await waitFor(() => expect(reflogRestorePreview).toHaveBeenCalledTimes(2));
+  });
+
   it("工作区有未提交改动时只说明原因并列出文件，不能恢复", async () => {
     reflogList.mockResolvedValue(list());
     reflogRestorePreview.mockResolvedValue(preview({

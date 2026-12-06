@@ -351,6 +351,30 @@ const commits: HistoryCommit[] = Array.from({ length: 60 }, (_, i) => ({
         : [],
 }));
 
+const brief = (commit: HistoryCommit) => ({ oid: commit.oid, summary: commit.summary, authorName: commit.authorName, authoredAt: commit.authoredAt });
+
+/** 操作记录样例：覆盖常见动作；?reflog=blocked 让恢复预览因未提交改动而不可恢复。 */
+const mockReflog = [
+  { action: "commit", message: "commit: 重做界面：现代化布局与深色模式", at: 0 },
+  { action: "rebase", message: "rebase (finish): returning to refs/heads/feature/modern-ui", at: 1 },
+  { action: "rebase", message: "rebase (pick): 提交区支持草稿自动保存", at: 2 },
+  { action: "checkout", message: "checkout: moving from main to feature/modern-ui", at: 3 },
+  { action: "pull", message: "pull: Fast-forward", at: 4 },
+  { action: "reset", message: "reset: moving to HEAD~1", at: 5 },
+  { action: "amend", message: "commit (amend): 优化长差异的虚拟滚动性能", at: 6 },
+  { action: "merge", message: "merge feature/history: Merge made by the 'ort' strategy.", at: 7 },
+  { action: "cherry-pick", message: "cherry-pick: 新增分支搜索与远程分支删除确认", at: 8 },
+  { action: "branch", message: "branch: Created from HEAD", at: 9 },
+  { action: "clone", message: "clone: from https://github.com/sakullla/twiglane.git", at: 10 },
+].map((entry, index) => ({
+  index,
+  oid: commitOid(entry.at),
+  action: entry.action,
+  message: entry.message,
+  at: now - index * 3700 - 60,
+  summary: commits[entry.at].summary,
+}));
+
 let mockTags = [
   { name: "v0.1.0", targetOid: commits[3].oid, message: "首个公开测试版本", createdAt: commits[3].authoredAt },
   { name: "v0.2.0-rc.1", targetOid: commits[1].oid, message: "现代化工作区候选版本", createdAt: commits[1].authoredAt },
@@ -975,7 +999,11 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   pushToRemote: (_repo: string, remote: string) => slowRemote(() => snapshot(), 900, `推送到 ${remote}`),
   addRemote: () => ok({ generation, remotes: [], snapshot: snapshot() }),
   setRemoteUrl: () => ok({ generation, remotes: [], snapshot: snapshot() }),
-  fetchRemote: () => ok(snapshot(), 900),
+  // ?sync=auth：获取在没有凭据时报 HTTP(S) 认证失败，用来预览就地登录；带凭据重试即成功。
+  fetchRemote: (...args: unknown[]) =>
+    previewParams.get("sync") === "auth" && !args.some((arg) => arg && typeof arg === "object" && "username" in (arg as object))
+      ? wait(500).then(() => Promise.reject({ code: "auth", message: "远程 github.com 拒绝了认证：需要用户名和密码或访问令牌。", authTarget: { scheme: "https", host: "github.com" } }))
+      : ok(snapshot(), 900),
   pullFastForward: () => {
     branch.behind = 0;
     return ok(snapshot(), 700);
@@ -2027,6 +2055,116 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   deleteChangeRequestToken: () => {
     changeRequestToken = false;
     return ok({ configured: false }, 0);
+  },
+  // 同步增强、操作记录、交互式变基与子模块：只给界面呈现用的样例数据，不代表真实 Git 行为。
+  forcePushPreview: () => ok({
+    generation,
+    branch: branch.name,
+    upstream: branch.upstream,
+    remote: "origin",
+    remoteRef: `refs/heads/${branch.name}`,
+    expectedOid: commitOid(7),
+    headOid: commitOid(0),
+    overwritten: [commits[7], commits[8]].map(brief),
+    overwrittenTruncated: false,
+    pushing: commits.slice(0, 3).map(brief),
+    pushingTruncated: false,
+  }, 400),
+  forcePushWithLease: () => slowRemote(() => snapshot(), 900, "强制推送"),
+  pullConfigHint: () => ok({ generation, integration: null }, 0),
+  reflogList: () => ok({
+    generation,
+    headOid: commitOid(0),
+    branch: branch.name,
+    detached: false,
+    entries: mockReflog,
+    truncated: false,
+  }, 300),
+  reflogRestorePreview: (_path: string, target: string) => {
+    const at = commits.findIndex((commit) => commit.oid === target);
+    const blocked = previewParams.get("reflog") === "blocked";
+    return ok({
+      generation,
+      target,
+      headOid: commitOid(0),
+      branch: branch.name,
+      dropped: at > 0 ? commits.slice(0, Math.min(at, 4)).map(brief) : [],
+      droppedTruncated: at > 4,
+      recovered: at === 0 ? [] : [brief(commits[at + 10] ?? commits[12])],
+      recoveredTruncated: false,
+      canRestore: !blocked && at !== 0,
+      blocker: blocked ? "local_changes" : at === 0 ? "same" : null,
+      note: blocked
+        ? "有未提交的改动会被恢复覆盖：先提交或临时保存再恢复。"
+        : at === 0 ? "当前分支已经在这一步，无需恢复。" : "恢复会把当前分支移到所选提交。",
+      localPaths: blocked ? ["src/App.svelte", "src/app.css"] : [],
+    }, 250);
+  },
+  reflogRestore: (_path: string, target: string) => {
+    generation += 1;
+    return ok({ generation, previousHead: commitOid(0), headOid: target, branch: branch.name, snapshot: snapshot() }, 500);
+  },
+  interactiveRebasePlan: (_path: string, base: string) => {
+    const at = commits.findIndex((commit) => commit.oid === base);
+    const picked = commits.slice(0, at > 0 ? Math.min(at, 12) : 5).reverse();
+    return ok({
+      generation,
+      base,
+      headOid: commitOid(0),
+      branch: branch.name,
+      commits: picked.map((commit) => ({
+        oid: commit.oid,
+        summary: commit.summary,
+        message: `${commit.summary}\n\n补充说明：${commit.summary}`,
+        authorName: commit.authorName,
+        authoredAt: commit.authoredAt,
+      })),
+      published: previewParams.get("rebase") !== "local",
+      publishedRefs: ["origin/feature/modern-ui"],
+      note: previewParams.get("rebase") === "local"
+        ? "这些提交还没有推送，变基只改写本地历史。"
+        : "其中有提交已推送到 origin/feature/modern-ui：变基后需要强制推送（安全）才能更新远程。",
+    }, 300);
+  },
+  interactiveRebaseStart: () => {
+    generation += 1;
+    return ok({ generation, completed: true, previousHead: commitOid(0), headOid: commitOid(0), branch: branch.name, note: "变基完成。", snapshot: snapshot() }, 700);
+  },
+  submoduleList: () => ok({
+    generation,
+    entries: previewParams.get("submodule") === "1"
+      ? [
+          { path: "vendor/libgit-helpers", oid: commitOid(20), state: "uninitialized", recordedOid: null, describe: null },
+          { path: "third_party/icons", oid: commitOid(21), state: "pointerChanged", recordedOid: commitOid(22), describe: "v2.4.1-3-g" + commitOid(21).slice(0, 7) },
+          { path: "docs/theme", oid: commitOid(23), state: "checkedOut", recordedOid: null, describe: "v1.0.0" },
+        ]
+      : [],
+  }, 200),
+  submoduleUpdate: () => ok(snapshot(), 900),
+  setAutoFetch: (value: unknown) => ok(value, 0),
+  // SSH 远端：只供「打开远端仓库 → 浏览」预览目录列表；不建立任何连接。
+  remoteTargets: () => ok([
+    { targetId: "build-a", targetRevision: "r1", name: "构建主机 A", host: "build-a.internal", user: "dev", port: 22, authMethod: "agent", defaultPath: "/srv" },
+    { targetId: "win-b", targetRevision: "r1", name: "Windows 开发机", host: "win-b.internal", user: "dev", port: 22, authMethod: "password", defaultPath: null },
+  ], 100),
+  openRemoteBrowse: () => ok({ kind: "browse", browseId: "mock-browse" }, 600),
+  closeRemoteBrowse: () => ok(undefined, 0),
+  listRemoteDirectory: (_id: string, path: string | null, showHidden: boolean) => {
+    const at = (path ?? "/home/dev").replace(/\/+$/, "") || "/";
+    const dirs: Record<string, { name: string; isRepository?: boolean; readable?: boolean; reason?: string }[]> = {
+      "/": [{ name: "home" }, { name: "srv" }, { name: "opt" }, { name: "root", readable: false, reason: "没有读取权限" }],
+      "/home": [{ name: "dev" }],
+      "/home/dev": [{ name: "projects" }, { name: "twiglane", isRepository: true }, { name: "notes" }, { name: "private", readable: false, reason: "没有读取权限" }],
+      "/home/dev/projects": [{ name: "api-gateway", isRepository: true }, { name: "design-system", isRepository: true }, { name: "scratch" }],
+      "/srv": [{ name: "repo", isRepository: true }, { name: "data" }],
+    };
+    const hidden = [{ name: ".cache" }, { name: ".config" }];
+    const entries = [...(dirs[at] ?? []), ...(showHidden ? hidden : [])].map((entry) => ({
+      name: entry.name, isDir: true, isRepository: entry.isRepository ?? false, readable: entry.readable ?? true, reason: entry.reason,
+    }));
+    const files = [{ name: "README.md", isDir: false, isRepository: false, readable: true }];
+    const parent = at === "/" ? null : at.slice(0, at.lastIndexOf("/")) || "/";
+    return ok({ path: at, parent, home: "/home/dev", isRepository: at === "/home/dev/twiglane", entries: [...entries, ...files], truncated: false, hiddenCount: showHidden ? 0 : 2, limit: 500 }, 250);
   },
   setPanelWidths: (widths: unknown) => ok(widths, 0),
   measureProbe: () => ok({ enabled: false, elapsedMs: 0, script: null }, 0),

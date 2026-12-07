@@ -311,7 +311,7 @@ pub async fn delete_remote_tag(
                     internal_request_id(),
                     del_program,
                     del_args,
-                    Some(next_generation),
+                    None,
                 )
                 .await
                 .map_err(sync_readback)?;

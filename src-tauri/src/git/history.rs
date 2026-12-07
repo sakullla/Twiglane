@@ -8,12 +8,12 @@ use crate::git::changes::response_from_diff;
 use crate::git::command::{
     any_commit_command, check_branch_command, commit_detail_command, commit_diff_command,
     commit_header_command, commit_numstat_command, commit_object_command, commit_signature_command,
-    diff_tree_command, history_details_command, history_log_command, ignored_files_command,
-    line_history_command, local_branch_names_command, ref_labels_command, rev_parse_command,
-    show_current_branch_command, stash_apply_command, stash_branch_command, stash_drop_command,
-    stash_list_command, stash_push_options_command, status_command, unpushed_tips_command,
-    verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
-    LINE_HISTORY_MARKER,
+    delete_branch_command, detach_at_command, diff_tree_command, history_details_command,
+    history_log_command, ignored_files_command, line_history_command, local_branch_names_command,
+    ref_labels_command, rev_parse_command, show_current_branch_command, stash_apply_command,
+    stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
+    status_command, switch_command, unpushed_tips_command, verify_local_branch_command, HistoryLog,
+    EMPTY_TREE_OID, HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -2526,6 +2526,23 @@ async fn stash_branch_in_guard(
         ));
     }
     let before = status_in_guard(guard, backend, git, root).await?;
+    let operation = crate::git::resolve::operation_in_guard(guard, git, root, &before).await?;
+    if operation != "none" {
+        return Err(AppError::new(
+            "stash_branch_blocked",
+            "仓库存在进行中的合并、变基、拣选、还原或未解决冲突，无法从临时保存新建分支。原分支与临时保存记录保持不变。",
+        ));
+    }
+    if before.files.iter().any(|file| !file.untracked) {
+        return Err(AppError::new(
+            "local_changes",
+            "工作区或暂存区存在未提交改动，无法安全切换并从临时保存新建分支。请先提交或临时保存后再试，原分支与临时保存记录保持不变。",
+        ));
+    }
+    let original_branch = (!before.branch.detached && !before.branch.unborn)
+        .then(|| before.branch.name.clone())
+        .flatten();
+    let original_head = before.branch.head_oid.clone();
     let before_unmerged = unmerged_path_set(&before);
     let (program, args) = stash_branch_command(git, root, branch_name, &stash_ref);
     let output = guard
@@ -2544,6 +2561,19 @@ async fn stash_branch_in_guard(
     let conflict_paths = new_unmerged_paths(&after, &before_unmerged);
     let kept = after_records.iter().any(|record| record.oid == oid);
     if output.exit_code != 0 && (!switched || conflict_paths.is_empty()) {
+        // 若 Git 已创建并切至新分支后在应用阶段失败（如与工作区未跟踪文件冲突），
+        // 先切回原分支并删除本次新建分支，确保原分支与原临时保存都保持不变。
+        if switched {
+            rollback_stash_branch_in_guard(
+                guard,
+                git,
+                root,
+                original_branch.as_deref(),
+                original_head.as_deref(),
+                branch_name,
+            )
+            .await;
+        }
         let text = command_text(&output);
         if let Some(problem) = classify_problem(&text) {
             return Err(problem_error(problem, &text));
@@ -2559,6 +2589,58 @@ async fn stash_branch_in_guard(
         conflicted: !conflict_paths.is_empty(),
         conflict_paths,
     })
+}
+
+async fn rollback_stash_branch_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    git: &Path,
+    root: &Path,
+    original_branch: Option<&str>,
+    original_head: Option<&str>,
+    created_branch: &str,
+) {
+    let returned = if let Some(branch) = original_branch {
+        let (program, args) = switch_command(git, root, branch);
+        guard
+            .run(CommandSpec {
+                program,
+                args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await
+            .is_ok_and(|out| out.exit_code == 0)
+    } else if let Some(head) = original_head {
+        let (program, args) = detach_at_command(git, root, head);
+        guard
+            .run(CommandSpec {
+                program,
+                args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await
+            .is_ok_and(|out| out.exit_code == 0)
+    } else {
+        false
+    };
+    if returned {
+        let (program, args) = delete_branch_command(git, root, created_branch, true);
+        let _ = guard
+            .run(CommandSpec {
+                program,
+                args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await;
+    }
 }
 
 struct StashApplyAttempt {
@@ -6645,5 +6727,178 @@ mod tests {
             .await
             .unwrap();
         assert!(remaining.records.iter().all(|r| r.oid != saved_partial.oid));
+    }
+
+    #[tokio::test]
+    async fn stash_branch_refuses_dirty_overlapping_worktree_untracked_collision_and_in_progress_op() {
+        let fixture = crate::test_support::git_fixture("stash-branch-failure-boundaries");
+        let root = fixture.repo("demo");
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("a.txt"), "base\n").unwrap();
+        git(&root, &["add", "--", "a.txt"]);
+        git(&root, &["commit", "-m", "base"]);
+
+        let backend = fixture.backend();
+        let path = repo_key(&root);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // Stash a tracked modification and an untracked file on the same baseline commit.
+        fs::write(root.join("a.txt"), "from-stash\n").unwrap();
+        fs::write(root.join("new.txt"), "stashed-new\n").unwrap();
+        let saved = save_stash_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                include_untracked: true,
+                ..Default::default()
+            },
+            "with-untracked",
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+
+        // 1. Same baseline + dirty tracked modification on `a.txt`: must refuse, stay on `main`,
+        //    not create `dirty-branch`, and preserve both worktree edit and stash.
+        fs::write(root.join("a.txt"), "local-dirty\n").unwrap();
+        let dirty_err = stash_branch(
+            &backend,
+            &path,
+            &saved.oid,
+            "dirty-branch",
+            saved.state.generation,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dirty_err.code, "local_changes");
+        assert_eq!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--show-current"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "main"
+        );
+        assert!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--list", "dirty-branch"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim()
+            .is_empty(),
+            "failed stash_branch must not leave a created branch behind"
+        );
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "local-dirty\n");
+        let after_dirty = stash_state(
+            &backend,
+            &path,
+            false,
+            dirty_err.generation.unwrap_or(saved.state.generation),
+            4,
+        )
+        .await
+        .unwrap();
+        assert!(after_dirty.records.iter().any(|r| r.oid == saved.oid));
+
+        // 2. Clean tracked worktree, but colliding untracked `new.txt`: even though git stash branch
+        //    initially creates & checks out the new branch before apply fails, rollback restores `main`
+        //    and removes `untracked-branch`, preserving `new.txt` and stash!
+        git(&root, &["checkout", "--", "a.txt"]);
+        fs::write(root.join("new.txt"), "local-untracked\n").unwrap();
+        let untracked_err = stash_branch(
+            &backend,
+            &path,
+            &saved.oid,
+            "untracked-branch",
+            after_dirty.generation,
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            untracked_err.code == "local_changes" || untracked_err.code == "stash_branch_failed",
+            "unexpected code: {}",
+            untracked_err.code
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--show-current"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "main"
+        );
+        assert!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--list", "untracked-branch"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim()
+            .is_empty(),
+            "rollback must delete newly created branch when apply fails"
+        );
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "local-untracked\n");
+
+        // 3. Ongoing merge conflict blocks stash_branch upfront without mutating repository.
+        fs::remove_file(root.join("new.txt")).unwrap();
+        git(&root, &["checkout", "-b", "other"]);
+        fs::write(root.join("a.txt"), "other\n").unwrap();
+        git(&root, &["commit", "-am", "other"]);
+        git(&root, &["checkout", "main"]);
+        fs::write(root.join("a.txt"), "main-edit\n").unwrap();
+        git(&root, &["commit", "-am", "main-edit"]);
+        let merge_out = std::process::Command::new(crate::test_support::system_git())
+            .current_dir(&root)
+            .args(["merge", "other"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            .env("GIT_AUTHOR_NAME", "Twiglane Test")
+            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Twiglane Test")
+            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            !merge_out.status.success() && root.join(".git/MERGE_HEAD").exists(),
+            "expected merge conflict precondition, got: {}",
+            String::from_utf8_lossy(&merge_out.stderr)
+        );
+        let merge_gen = backend.scheduler.current_generation(&path);
+        let merge_err = stash_branch(&backend, &path, &saved.oid, "during-merge", merge_gen, 6)
+            .await
+            .unwrap_err();
+        assert_eq!(merge_err.code, "stash_branch_blocked");
+        assert!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--list", "during-merge"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim()
+            .is_empty()
+        );
     }
 }

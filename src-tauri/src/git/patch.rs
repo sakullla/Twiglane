@@ -967,6 +967,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// R7：校验补丁文本大小（≤ 4 MiB）、基础格式以及头路径安全（拦截路径穿越 `..`、绝对路径与 `.git` 目标）。
+/// 按 Unified Diff 的 `@@ -old +new @@` 块计数跟踪 hunk 状态，仅在 hunk 外校验文件头，
+/// 避免把 hunk 内删除 `-- /path`（呈现为 `--- /path`）或新增 `++ /path`（呈现为 `+++ /path`）误判为文件头；
+/// 同时完整解码 Git C 引号八进制转义（如 `\056\056`）防止绕过。
 #[allow(dead_code)]
 pub fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
     if patch_text.trim().is_empty() {
@@ -987,31 +990,58 @@ pub fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
     let mut has_git_diff = false;
     let mut has_minus_header = false;
     let mut has_plus_header = false;
+    let mut old_rem: u32 = 0;
+    let mut new_rem: u32 = 0;
+
     for raw_line in patch_text.lines() {
         let line = raw_line.trim_end_matches('\r');
+        if old_rem > 0 || new_rem > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('-') {
+                old_rem = old_rem.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('+') {
+                new_rem = new_rem.saturating_sub(1);
+                continue;
+            }
+            // 非 hunk 正文行提前结束当前块，回落到块外头解析。
+            old_rem = 0;
+            new_rem = 0;
+        }
+
+        if line.starts_with("@@ ") {
+            if let Some((_, old_count, _, new_count)) = parse_hunk_header(line) {
+                old_rem = old_count;
+                new_rem = new_count;
+                continue;
+            }
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             has_git_diff = true;
-            for token in split_diff_git_paths(rest) {
+            for token in split_diff_git_paths(rest)? {
                 validate_patch_header_path(&token, true)?;
             }
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            // 仅把文件头解析为路径，跳过 hunk 正文中的普通 `--- `（若前面已进入 hunk 且无 `+++ ` 仍检查安全）。
             let candidate = rest.split('\t').next().unwrap_or(rest).trim();
             if candidate != "/dev/null" && candidate != "dev/null" && !candidate.is_empty() {
-                if looks_like_patch_path_header(candidate) {
-                    has_minus_header = true;
-                    validate_patch_header_path(candidate, true)?;
-                }
+                has_minus_header = true;
+                validate_patch_header_path(candidate, true)?;
             } else {
                 has_minus_header = true;
             }
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             let candidate = rest.split('\t').next().unwrap_or(rest).trim();
             if candidate != "/dev/null" && candidate != "dev/null" && !candidate.is_empty() {
-                if looks_like_patch_path_header(candidate) {
-                    has_plus_header = true;
-                    validate_patch_header_path(candidate, true)?;
-                }
+                has_plus_header = true;
+                validate_patch_header_path(candidate, true)?;
             } else {
                 has_plus_header = true;
             }
@@ -1033,66 +1063,123 @@ pub fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn looks_like_patch_path_header(candidate: &str) -> bool {
-    !candidate.is_empty() && !candidate.starts_with('-') && !candidate.starts_with('+')
-}
-
-fn split_diff_git_paths(rest: &str) -> Vec<String> {
+fn split_diff_git_paths(rest: &str) -> Result<Vec<String>, AppError> {
     let mut tokens = Vec::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        if ch == '"' {
-            chars.next();
-            let mut buf = String::new();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        buf.push(escaped);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Err(AppError::new(
+                            "patch_invalid",
+                            "补丁头路径引号转义不完整，已拒绝应用。",
+                        ));
                     }
-                } else if c == '"' {
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
                     break;
                 } else {
-                    buf.push(c);
+                    i += 1;
                 }
             }
-            tokens.push(buf);
+            if !closed {
+                return Err(AppError::new(
+                    "patch_invalid",
+                    "补丁头路径引号未闭合，已拒绝应用。",
+                ));
+            }
+            tokens.push(rest[start..i].to_string());
         } else {
-            let mut buf = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                buf.push(c);
-                chars.next();
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
-            tokens.push(buf);
+            tokens.push(rest[start..i].to_string());
         }
     }
-    tokens
+    Ok(tokens)
 }
 
-fn unquote_patch_path(raw: &str) -> String {
+/// 解码 Git C-style 引号路径，完整支持 1–3 位八进制转义（如 `\056\056` -> `..`）与常规转义。
+fn decode_git_c_quoted(inner: &str) -> Result<String, AppError> {
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return Err(AppError::new(
+                    "patch_invalid",
+                    "补丁路径转义不完整，已拒绝应用。",
+                ));
+            }
+            let escaped = bytes[i];
+            if (b'0'..=b'7').contains(&escaped) {
+                let mut val: u16 = 0;
+                let mut digits = 0;
+                while i < bytes.len() && digits < 3 && (b'0'..=b'7').contains(&bytes[i]) {
+                    val = val * 8 + u16::from(bytes[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                if val == 0 || val > 255 {
+                    return Err(AppError::new(
+                        "patch_path_traversal",
+                        "补丁包含非法八进制路径转义，已安全拦截，未修改仓库。",
+                    ));
+                }
+                out.push(val as u8);
+            } else {
+                let decoded = match escaped {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    other => other,
+                };
+                out.push(decoded);
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if out.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err(AppError::new(
+            "patch_path_traversal",
+            "补丁包含非法控制字符路径，已安全拦截，未修改仓库。",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn unquote_patch_path(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
+        decode_git_c_quoted(&trimmed[1..trimmed.len() - 1])
     } else {
-        trimmed.to_string()
+        Ok(trimmed.to_string())
     }
 }
 
@@ -1102,7 +1189,7 @@ fn has_windows_drive_prefix(path: &str) -> bool {
 }
 
 fn validate_patch_header_path(raw: &str, strip_ab: bool) -> Result<(), AppError> {
-    let unquoted = unquote_patch_path(raw);
+    let unquoted = unquote_patch_path(raw)?;
     if unquoted.is_empty() {
         return Err(AppError::new(
             "patch_path_traversal",
@@ -2196,6 +2283,11 @@ index 1111111..2222222 100644
             "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n+x\n",
             "--- C:\\Windows\\win.ini\n+++ C:\\Windows\\win.ini\n@@ -1 +1 @@\n+x\n",
             "diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n+x\n",
+            // Octal C-quoted traversal and rename bypass attempts must be decoded and blocked.
+            "diff --git \"a/\\056\\056/secret.txt\" b/out.txt\nrename from \"\\056\\056/secret.txt\"\nrename to out.txt\n",
+            "--- \"a/\\056\\056/secret.txt\"\n+++ \"b/\\056\\056/secret.txt\"\n@@ -1 +1 @@\n+x\n",
+            "--- \"\\057etc/passwd\"\n+++ b/out.txt\n@@ -1 +1 @@\n+x\n",
+            "diff --git \"a/\\056git/config\" \"b/\\056git/config\"\n--- \"a/\\056git/config\"\n+++ \"b/\\056git/config\"\n@@ -1 +1 @@\n+x\n",
             "not a patch at all",
         ] {
             let err = validate_patch_text(bad).unwrap_err();
@@ -2205,6 +2297,118 @@ index 1111111..2222222 100644
                 err.code
             );
         }
+
+        // Legitimate C-quoted UTF-8 filename passes validation.
+        let utf8_quoted = "diff --git \"a/\\344\\270\\255\\346\\226\\207.txt\" \"b/\\344\\270\\255\\346\\226\\207.txt\"\n--- \"a/\\344\\270\\255\\346\\226\\207.txt\"\n+++ \"b/\\344\\270\\255\\346\\226\\207.txt\"\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(validate_patch_text(utf8_quoted).is_ok());
+
+        // Deleting `-- /etc/hosts` or `-- ../README.md` inside a hunk produces `--- /etc/hosts`
+        // in hunk body and MUST NOT be misclassified as a path-traversal file header.
+        let sql_hunk_patch = concat!(
+            "diff --git a/query.sql b/query.sql\n",
+            "--- a/query.sql\n",
+            "+++ b/query.sql\n",
+            "@@ -1,4 +1,3 @@\n",
+            " SELECT 1;\n",
+            "--- /etc/hosts\n",
+            "--- ../README.md\n",
+            "--- C:\\Windows\\win.ini\n",
+            "+++ /etc/hosts\n",
+            "+++ ../.git/config\n",
+        );
+        assert!(validate_patch_text(sql_hunk_patch).is_ok());
+    }
+
+    #[tokio::test]
+    async fn export_preview_and_apply_roundtrips_sql_patch_deleting_double_dash_paths() {
+        use std::fs;
+        use std::path::Path;
+        use std::process::Command;
+
+        fn git(dir: &Path, args: &[&str]) {
+            let output = Command::new(crate::test_support::system_git())
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let fixture = crate::test_support::git_fixture("patch-r7-sql-hunk-roundtrip");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(
+            repo.join("notes.sql"),
+            "SELECT 1;\n-- /etc/hosts\n-- ../README.md\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "--", "notes.sql"]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        let path = repo_key(&repo);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // Delete the `-- /etc/hosts` and `-- ../README.md` lines and add `++ /etc/hosts`.
+        fs::write(repo.join("notes.sql"), "SELECT 1;\n++ /etc/hosts\n").unwrap();
+        let exported = export_patch(
+            &backend,
+            &path,
+            &PatchExportSource::Worktree {
+                paths: vec!["notes.sql".to_string()],
+                staged_only: false,
+            },
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(exported.patch_text.contains("--- /etc/hosts"));
+        assert!(exported.patch_text.contains("--- ../README.md"));
+        assert!(exported.patch_text.contains("+++ /etc/hosts"));
+
+        // Reset and roundtrip preview + apply.
+        git(&repo, &["checkout", "--", "notes.sql"]);
+        let preview = apply_patch_preview(
+            &backend,
+            &path,
+            &exported.patch_text,
+            exported.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(preview.can_apply_clean);
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "notes.sql");
+
+        let applied = apply_patch(
+            &backend,
+            &path,
+            &exported.patch_text,
+            PatchApplyMode::Worktree,
+            preview.generation,
+            4,
+        )
+        .await
+        .unwrap();
+        assert!(!applied.has_conflicts);
+        assert_eq!(
+            fs::read_to_string(repo.join("notes.sql")).unwrap(),
+            "SELECT 1;\n++ /etc/hosts\n"
+        );
     }
 
     #[tokio::test]

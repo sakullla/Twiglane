@@ -3692,3 +3692,156 @@ describe("历史全部文件：布局持久化、自动换行与统一复制反�
     );
   });
 });
+
+describe("R5 历史深度检索、双提交直接对比与提交扩展入口", () => {
+  beforeEach(() => {
+    historyPage.mockReset();
+    commitDetail.mockReset();
+    commitFileDiff.mockReset();
+    compareFiles.mockReset();
+    compareFileDiff.mockReset();
+    commitDetail.mockResolvedValue({
+      generation: 3,
+      commit: commit(0),
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: commit(0).parents[0],
+      files: [],
+    });
+  });
+
+  it("支持 Pickaxe（-S/-G）、正则、大小写、仅第一父提交、隐藏合并提交并显式区分 invalid_regex 语法错误", async () => {
+    const rows = chain(2);
+    historyPage.mockResolvedValue({ generation: 3, commits: rows, offset: 0, pageSize: 100, hasMore: false, state: "ok" });
+    render(HistoryPanel, { props: panelProps() });
+    await screen.findByRole("option", { name: /commit-0/ });
+
+    // 展开更多筛选。
+    await fireEvent.click(screen.getByRole("button", { name: /更多筛选/ }));
+    const pickaxeInput = screen.getByLabelText(/内容变更|Pickaxe/);
+    await fireEvent.input(pickaxeInput, { target: { value: "authToken" } });
+    await fireEvent.click(document.querySelector("[data-history-grep-regex]")!);
+    await fireEvent.click(document.querySelector("[data-history-case-sensitive]")!);
+    await fireEvent.click(document.querySelector("[data-history-first-parent]")!);
+    await fireEvent.click(document.querySelector("[data-history-no-merges]")!);
+
+    await waitFor(() =>
+      expect(historyPage).toHaveBeenLastCalledWith(
+        "/repo",
+        "",
+        0,
+        3,
+        expect.any(Number),
+        expect.objectContaining({
+          pickaxe: "authToken",
+          grepRegex: true,
+          caseSensitive: true,
+          firstParent: true,
+          noMerges: true,
+        }),
+      ),
+    );
+
+    // 后端返回 invalid_regex 时显示明确的语法错误状态，不伪装成无匹配结果。
+    historyPage.mockRejectedValueOnce({ code: "invalid_regex", message: "正则表达式语法无效：[unclosed" });
+    await fireEvent.input(screen.getByLabelText("搜索说明或提交哈希"), { target: { value: "[unclosed" } });
+    await waitFor(() => expect(document.querySelector("[data-history-problem]")).toBeTruthy());
+    expect(document.querySelector("[data-history-problem]")?.textContent).toContain("正则表达式语法无效");
+  });
+
+  it("多选两个提交可切换为直接对比（A..B）与方向交换，右键菜单触发重置/标签/fixup/导出补丁/对比弹窗回调", async () => {
+    const rows = chain(3);
+    historyPage.mockResolvedValue({ generation: 3, commits: rows, offset: 0, pageSize: 100, hasMore: false, state: "ok" });
+    compareFiles.mockResolvedValue({
+      generation: 3,
+      base: rows[2].oid,
+      head: rows[0].oid,
+      files: [{ path: "diff.ts", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    });
+    compareFileDiff.mockResolvedValue({
+      generation: 3,
+      path: "diff.ts",
+      staged: false,
+      binary: false,
+      text: null,
+      summary: "",
+      additions: 1,
+      deletions: 0,
+      complete: true,
+      truncated: false,
+      snapshot: "s",
+      hunks: [],
+      lines: [],
+      offset: 0,
+      totalLines: 0,
+    });
+    const onResetCommit = vi.fn();
+    const onCreateTag = vi.fn();
+    const onFixupCommit = vi.fn();
+    const onExportPatch = vi.fn();
+    const onCompareCommits = vi.fn();
+    const onOpenLocalReview = vi.fn();
+
+    render(HistoryPanel, {
+      props: {
+        ...panelProps(),
+        onResetCommit,
+        onCreateTag,
+        onFixupCommit,
+        onExportPatch,
+        onCompareCommits,
+        onOpenLocalReview,
+      },
+    });
+
+    const row0 = await screen.findByRole("option", { name: /commit-0/ });
+    const row2 = screen.getByRole("option", { name: /commit-2/ });
+
+    // 单提交右键触发新建标签、重置、fixup!、导出补丁。
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /重置当前分支到此提交/ }));
+    expect(onResetCommit).toHaveBeenCalledWith(rows[0]);
+
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /在此提交新建标签/ }));
+    expect(onCreateTag).toHaveBeenCalledWith(rows[0]);
+
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /创建 fixup! 提交/ }));
+    expect(onFixupCommit).toHaveBeenCalledWith(rows[0], "fixup!");
+
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /导出为 \.patch/ }));
+    expect(onExportPatch).toHaveBeenCalledWith([rows[0].oid]);
+
+    // Ctrl+点击选中两个提交，切到「直接对比 (A..B)」调用 compareFiles(repo, rows[2].oid, rows[0].oid)。
+    await fireEvent.click(row2, { ctrlKey: true });
+    const directBtn = await waitFor(() => {
+      const el = document.querySelector<HTMLButtonElement>('[data-compare-two="direct"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.click(directBtn);
+    await waitFor(() => expect(compareFiles).toHaveBeenLastCalledWith("/repo", rows[2].oid, rows[0].oid, 3, expect.any(Number)));
+
+    // 交换方向反转为 rows[0].oid..rows[2].oid。
+    await fireEvent.click(document.querySelector("[data-direct-compare-swap]")!);
+    await waitFor(() => expect(compareFiles).toHaveBeenLastCalledWith("/repo", rows[0].oid, rows[2].oid, 3, expect.any(Number)));
+
+    // 双提交右键菜单可打开独立对比弹窗与审阅工作台。
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /在独立对比弹窗中打开/ }));
+    expect(onCompareCommits).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "commit", oid: rows[2].oid }),
+      expect.objectContaining({ kind: "commit", oid: rows[0].oid }),
+    );
+
+    await fireEvent.contextMenu(row0);
+    await fireEvent.click(screen.getByRole("menuitem", { name: /在审阅工作台打开此范围/ }));
+    expect(onOpenLocalReview).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "commit", oid: rows[2].oid }),
+      expect.objectContaining({ kind: "commit", oid: rows[0].oid }),
+    );
+  });
+});

@@ -36,6 +36,7 @@
     CommitFileChange,
     CommitSignature,
     CommitSignatureStatus,
+    CompareRef,
     DiffHunk,
     DiffResponse,
     FileSelection,
@@ -120,6 +121,20 @@
     onOpenReflog?: () => void;
     /** 提交右键「从这里交互式变基…」：由外壳打开编辑窗口（起点为所选提交的父提交）；不传时不显示入口。 */
     onInteractiveRebase?: (commit: HistoryCommit) => void;
+    /** R1 提交右键「重置当前分支到此提交…」：打开 ResetModal。 */
+    onResetCommit?: (commit: HistoryCommit) => void;
+    /** R6 提交右键「在此提交新建标签…」：打开 TagManager 新建表单并锁定该提交。 */
+    onCreateTag?: (commit: HistoryCommit) => void;
+    /** R4 提交右键「创建 fixup! / squash! 提交」：填入提交草稿首行并切回改动视图。 */
+    onFixupCommit?: (commit: HistoryCommit, kind: "fixup!" | "squash!") => void;
+    /** R7 提交右键「导出为 .patch 补丁…」。 */
+    onExportPatch?: (oids: string[]) => void;
+    /** R5 选中两个提交在独立对比弹窗中打开（A..B）。 */
+    onCompareCommits?: (base: CompareRef, head: CompareRef) => void;
+    /** R11 选中两个提交在本地独立审阅工作台打开。 */
+    onOpenLocalReview?: (base: CompareRef, head: CompareRef) => void;
+    /** R5 在提交差异中查看选中行历史（git log -L）。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
   }
 
   const pageReads = new LatestReadQueue();
@@ -202,6 +217,13 @@
     onActivity,
     onOpenReflog,
     onInteractiveRebase,
+    onResetCommit,
+    onCreateTag,
+    onFixupCommit,
+    onExportPatch,
+    onCompareCommits,
+    onOpenLocalReview,
+    onLineHistory,
     paneHead,
     paneResizer,
     branchGroups = true,
@@ -328,6 +350,15 @@
     return undefined;
   }
 
+  /** 重置只适用于本地分支；游离/空仓给出清晰原因。 */
+  function resetReason(): string | undefined {
+    const write = writeReason();
+    if (write) return write;
+    if (opened.snapshot.branch.detached) return "当前处于游离 HEAD，请先切换到本地分支";
+    if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return "空仓库没有可重置的分支";
+    return undefined;
+  }
+
   function orderedSelection(ids: string[]): string[] {
     const chosen = new Set(ids);
     return commits.filter((commit) => chosen.has(commit.oid)).map((commit) => commit.oid);
@@ -350,8 +381,53 @@
           run: () => void recovery.amendLatest(commit.oid),
         }
       : null;
+    const twoSelected = ordered.length === 2 ? selectedCommits : [];
     const entries: ContextMenuEntry[] = ordered.length > 1
       ? [
+          ...(twoSelected.length === 2 && (onCompareCommits || onOpenLocalReview)
+            ? [
+                {
+                  id: "direct-compare",
+                  label: "直接对比这两个提交（A..B）",
+                  icon: "git-compare" as const,
+                  run: () => {
+                    compareTwoMode = "direct";
+                    directCompareSwapped = false;
+                  },
+                },
+                ...(onCompareCommits
+                  ? [{
+                      id: "open-compare-modal",
+                      label: "在独立对比弹窗中打开…",
+                      icon: "git-compare" as const,
+                      run: () => {
+                        const base = twoSelected[1];
+                        const head = twoSelected[0];
+                        onCompareCommits?.(
+                          { kind: "commit", name: `${shortOid(base.oid)} ${base.summary}`.trim(), oid: base.oid },
+                          { kind: "commit", name: `${shortOid(head.oid)} ${head.summary}`.trim(), oid: head.oid },
+                        );
+                      },
+                    } satisfies ContextMenuEntry]
+                  : []),
+                ...(onOpenLocalReview
+                  ? [{
+                      id: "open-local-review",
+                      label: "在审阅工作台打开此范围…",
+                      icon: "eye" as const,
+                      run: () => {
+                        const base = twoSelected[1];
+                        const head = twoSelected[0];
+                        onOpenLocalReview?.(
+                          { kind: "commit", name: shortOid(base.oid), oid: base.oid },
+                          { kind: "commit", name: shortOid(head.oid), oid: head.oid },
+                        );
+                      },
+                    } satisfies ContextMenuEntry]
+                  : []),
+                { separator: true as const },
+              ]
+            : []),
           {
             id: "pick",
             label: "拣选这些提交",
@@ -366,9 +442,27 @@
             disabledReason: revertReason(),
             run: () => void recovery.revertCommits(selectedCommits),
           },
+          ...(onExportPatch
+            ? [{
+                id: "export-patch",
+                label: "导出为 .patch 补丁…",
+                icon: "download" as const,
+                disabledReason: writeReason(),
+                run: () => onExportPatch?.(ordered),
+              } satisfies ContextMenuEntry]
+            : []),
           { id: "hash", label: "复制哈希", icon: "copy", run: () => void copyText(ordered.join("\n"), ` ${ordered.length} 个提交哈希`) },
         ]
       : [
+          ...(onResetCommit
+            ? [{
+                id: "reset",
+                label: "重置当前分支到此提交…",
+                icon: "undo" as const,
+                disabledReason: resetReason(),
+                run: () => onResetCommit?.(commit),
+              } satisfies ContextMenuEntry]
+            : []),
           {
             id: "pick",
             label: "拣选到当前分支",
@@ -419,6 +513,40 @@
             disabledReason: writeReason(),
             run: () => (branchFrom = { oid: commit.oid, summary: commit.summary, name: "", checkout: true, busy: false, error: null }),
           },
+          ...(onCreateTag
+            ? [{
+                id: "create-tag",
+                label: "在此提交新建标签…",
+                icon: "tag" as const,
+                disabledReason: writeReason(),
+                run: () => onCreateTag?.(commit),
+              } satisfies ContextMenuEntry]
+            : []),
+          ...(onFixupCommit
+            ? [
+                {
+                  id: "fixup",
+                  label: "创建 fixup! 提交",
+                  icon: "pencil" as const,
+                  run: () => onFixupCommit?.(commit, "fixup!"),
+                } satisfies ContextMenuEntry,
+                {
+                  id: "squash",
+                  label: "创建 squash! 提交",
+                  icon: "pencil" as const,
+                  run: () => onFixupCommit?.(commit, "squash!"),
+                } satisfies ContextMenuEntry,
+              ]
+            : []),
+          ...(onExportPatch
+            ? [{
+                id: "export-patch",
+                label: "导出为 .patch 补丁…",
+                icon: "download" as const,
+                disabledReason: writeReason(),
+                run: () => onExportPatch?.([commit.oid]),
+              } satisfies ContextMenuEntry]
+            : []),
           { id: "hash", label: "复制提交哈希", icon: "copy", run: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`) },
           { id: "short-summary", label: "复制短哈希 + 摘要", icon: "copy", run: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要") },
           { id: "summary", label: "复制提交说明", icon: "copy", run: () => void copyText(commit.summary, "提交说明") },
@@ -510,9 +638,22 @@
   let pathFilter = $state("");
   let sinceDay = $state("");
   let untilDay = $state("");
-  /** 作者、日期、路径这几项低频筛选默认收起，左栏首屏留给提交列表；有生效条件时由计数提示。 */
+  /** R5 深度检索：Pickaxe（-S/-G）、说明正则/大小写、拓扑筛选（--first-parent / --no-merges）。 */
+  let pickaxe = $state("");
+  let pickaxeRegex = $state(false);
+  let grepRegex = $state(false);
+  let caseSensitive = $state(false);
+  let firstParent = $state(false);
+  let noMerges = $state(false);
+  /** 作者、日期、路径与深度检索这几项筛选默认收起，左栏首屏留给提交列表；有生效条件时由计数提示。 */
   let moreFilters = $state(false);
-  let advancedCount = $derived([author, pathFilter, sinceDay, untilDay].filter((value) => value.trim() !== "").length);
+  let advancedCount = $derived(
+    [author, pathFilter, sinceDay, untilDay, pickaxe].filter((value) => value.trim() !== "").length +
+      Number(grepRegex) +
+      Number(caseSensitive) +
+      Number(firstParent) +
+      Number(noMerges),
+  );
   let scope = $state("current");
   let viewMode = $state<"single" | "multi">("single");
   let activeQuery = $state("");
@@ -520,11 +661,35 @@
   let activePath = $state("");
   let activeSince = $state("");
   let activeUntil = $state("");
+  let activePickaxe = $state("");
   let activeScope = $state("current");
-  /** 收起时仍列出已生效的作者、日期、路径：不用展开面板也知道列表被什么条件收窄，并能逐项清除。 */
-  let filterChips = $derived(
-    historyFilterChips({ author: activeAuthor, path: filePath ? "" : activePath, since: activeSince, until: activeUntil }),
-  );
+  /** R5 任意两提交直接对比：range 按所选范围（oldest^..newest），direct 按两提交直接对比（A..B，可互换）。 */
+  let compareTwoMode = $state<"range" | "direct">("range");
+  let directCompareSwapped = $state(false);
+  /** 收起时仍列出已生效的高级条件：不用展开面板也知道列表被什么条件收窄，并能逐项清除。 */
+  type ExtraChipKind = "author" | "path" | "since" | "until" | "pickaxe" | "grepRegex" | "caseSensitive" | "firstParent" | "noMerges";
+  let filterChips = $derived.by<{ kind: ExtraChipKind; label: string; title: string }[]>(() => {
+    const base: { kind: ExtraChipKind; label: string; title: string }[] = historyFilterChips({
+      author: activeAuthor,
+      path: filePath ? "" : activePath,
+      since: activeSince,
+      until: activeUntil,
+    });
+    if (!filePath) {
+      if (activePickaxe) {
+        base.push({
+          kind: "pickaxe",
+          label: `${pickaxeRegex ? "-G" : "-S"} ${activePickaxe}`,
+          title: `代码改动检索（${pickaxeRegex ? "-G 正则" : "-S 字面"}）：${activePickaxe}`,
+        });
+      }
+      if (grepRegex) base.push({ kind: "grepRegex", label: "正则说明", title: "提交说明正则表达式匹配" });
+      if (caseSensitive) base.push({ kind: "caseSensitive", label: "区分大小写", title: "区分大小写" });
+      if (firstParent) base.push({ kind: "firstParent", label: "--first-parent", title: "仅主线第一父提交（--first-parent）" });
+      if (noMerges) base.push({ kind: "noMerges", label: "--no-merges", title: "隐藏合并提交（--no-merges）" });
+    }
+    return base;
+  });
   let lastSearchSeed = "";
   let page = $state.raw<{
     generation: number;
@@ -838,7 +1003,20 @@
   });
 
   /** 除范围以外的筛选条件：「未推送」为空时据此区分「全推送了」和「被筛掉了」。 */
-  let hasNarrowing = $derived(Boolean(activeQuery || activeAuthor || activePath || activeSince || activeUntil));
+  let hasNarrowing = $derived(
+    Boolean(
+      activeQuery ||
+        activeAuthor ||
+        activePath ||
+        activeSince ||
+        activeUntil ||
+        activePickaxe ||
+        grepRegex ||
+        caseSensitive ||
+        firstParent ||
+        noMerges,
+    ),
+  );
   let statusText = $derived(
     !listError && page && commits.length === 0
       ? activeScope === "unpushed" && page.state === "no_match" && !hasNarrowing
@@ -847,7 +1025,7 @@
       : null,
   );
   let hasActiveFilters = $derived(
-    Boolean(activeQuery || activeAuthor || activePath || activeSince || activeUntil || activeScope !== "current"),
+    Boolean(hasNarrowing || activeScope !== "current"),
   );
   let showConditions = $derived(
     Boolean(page && commits.length === 0 && (page.state === "no_match" || page.state === "empty_branch" || page.state === "no_file_history" || listError)),
@@ -910,13 +1088,20 @@
   let unionViewport = $state(0);
   let unionList = $state<HTMLDivElement | null>(null);
   /**
-   * 多选的比较两端：最新所选（列表里最上面那个）与最早所选的第一父提交。
-   * 所选提交在同一条第一父链上首尾相接时是「连续」的；否则中间未选的提交也计入净结果，界面要说清楚。
+   * 多选的比较两端：
+   * - 默认（range）：最新所选与最早所选的第一父提交（合并展示连续/范围内提交的净变更）；
+   * - 选中恰好 2 个提交且切换为 direct 模式：直接对比这两个提交（A..B，支持一键互换方向），不限于线性祖先链。
    */
+  let canDirectCompare = $derived(selectedCommits.length === 2);
   let multiRange = $derived.by(() => {
     if (selectedCommits.length < 2) return null;
     const newest = selectedCommits[0];
     const oldest = selectedCommits[selectedCommits.length - 1];
+    if (selectedCommits.length === 2 && compareTwoMode === "direct") {
+      const baseCommit = directCompareSwapped ? newest : oldest;
+      const headCommit = directCompareSwapped ? oldest : newest;
+      return { head: headCommit.oid, base: baseCommit.oid, linear: true, direct: true };
+    }
     let linear = true;
     for (let index = 0; index < selectedCommits.length - 1; index += 1) {
       if (selectedCommits[index].parents[0] !== selectedCommits[index + 1].oid) {
@@ -924,7 +1109,7 @@
         break;
       }
     }
-    return { head: newest.oid, base: oldest.parents[0] ?? null, linear };
+    return { head: newest.oid, base: oldest.parents[0] ?? null, linear, direct: false };
   });
   let multiKey = $derived(multiRange ? `${multiRange.base ?? ""}..${multiRange.head}` : "");
   let unionRange = $derived(visibleRange(
@@ -988,6 +1173,16 @@
     if (until != null) filters.until = until;
     if (!forFile && activePath) filters.path = activePath;
     if (forFile && activeQuery) filters.query = activeQuery;
+    if (!forFile) {
+      if (activePickaxe) {
+        filters.pickaxe = activePickaxe;
+        if (pickaxeRegex) filters.pickaxeRegex = true;
+      }
+      if (grepRegex) filters.grepRegex = true;
+      if (caseSensitive) filters.caseSensitive = true;
+      if (firstParent) filters.firstParent = true;
+      if (noMerges) filters.noMerges = true;
+    }
     return Object.keys(filters).length > 0 ? filters : undefined;
   }
 
@@ -1001,7 +1196,10 @@
 
   interface HistoryReading {
     query: string; author: string; pathFilter: string; sinceDay: string; untilDay: string; scope: string;
+    pickaxe: string; pickaxeRegex: boolean; grepRegex: boolean; caseSensitive: boolean; firstParent: boolean; noMerges: boolean;
     activeQuery: string; activeAuthor: string; activePath: string; activeSince: string; activeUntil: string; activeScope: string;
+    activePickaxe: string;
+    compareTwoMode: "range" | "direct"; directCompareSwapped: boolean;
     commits: HistoryCommit[]; selectedOids: string[]; anchorOid: string | null; parentChoice: string | null;
     manualPath: string | null; multiFocus: string | null; scrollTop: number; fileScroll: number;
     viewMode: "single" | "multi"; fileFilter: string; lastReadSignature: string | null; lastSearchSeed: string;
@@ -1014,7 +1212,10 @@
     if (loadedRepo === repo) return;
     if (loadedRepo) readings.set(loadedRepo, {
       query, author, pathFilter, sinceDay, untilDay, scope,
+      pickaxe, pickaxeRegex, grepRegex, caseSensitive, firstParent, noMerges,
       activeQuery, activeAuthor, activePath, activeSince, activeUntil, activeScope,
+      activePickaxe,
+      compareTwoMode, directCompareSwapped,
       commits, selectedOids, anchorOid, parentChoice, manualPath, multiFocus,
       scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page,
     });
@@ -1022,8 +1223,13 @@
     const saved = readings.get(repo);
     query = saved?.query ?? ""; author = saved?.author ?? ""; pathFilter = saved?.pathFilter ?? "";
     sinceDay = saved?.sinceDay ?? ""; untilDay = saved?.untilDay ?? ""; scope = saved?.scope ?? "current";
+    pickaxe = saved?.pickaxe ?? ""; pickaxeRegex = saved?.pickaxeRegex ?? false;
+    grepRegex = saved?.grepRegex ?? false; caseSensitive = saved?.caseSensitive ?? false;
+    firstParent = saved?.firstParent ?? false; noMerges = saved?.noMerges ?? false;
     activeQuery = saved?.activeQuery ?? ""; activeAuthor = saved?.activeAuthor ?? ""; activePath = saved?.activePath ?? "";
     activeSince = saved?.activeSince ?? ""; activeUntil = saved?.activeUntil ?? ""; activeScope = saved?.activeScope ?? "current";
+    activePickaxe = saved?.activePickaxe ?? "";
+    compareTwoMode = saved?.compareTwoMode ?? "range"; directCompareSwapped = saved?.directCompareSwapped ?? false;
     commits = saved?.commits ?? []; selectedOids = saved?.selectedOids ?? []; anchorOid = saved?.anchorOid ?? null;
     parentChoice = saved?.parentChoice ?? null; manualPath = saved?.manualPath ?? null; multiFocus = saved?.multiFocus ?? null;
     scrollTop = saved?.scrollTop ?? 0; fileScroll = saved?.fileScroll ?? 0; viewMode = saved?.viewMode ?? "single";
@@ -1062,7 +1268,23 @@
     const filters = historyFilters(Boolean(relative));
     // 回到顶部只看「浏览条件」是否变化（仓库、文件、搜索、范围、筛选、重试）；generation 只是
     // 新鲜度令牌，刷新会改它但不改浏览条件，不能把它算进来，否则每次刷新都把列表拉回顶部（R3）。
-    const signature = [repo, relative ?? "", q, scopeName, activeAuthor, activeSince, activeUntil, activePath, retryTick].join("\u0000");
+    const signature = [
+      repo,
+      relative ?? "",
+      q,
+      scopeName,
+      activeAuthor,
+      activeSince,
+      activeUntil,
+      activePath,
+      activePickaxe,
+      pickaxeRegex ? "1" : "0",
+      grepRegex ? "1" : "0",
+      caseSensitive ? "1" : "0",
+      firstParent ? "1" : "0",
+      noMerges ? "1" : "0",
+      retryTick,
+    ].join("\u0000");
     const previousPage = untrack(() => page);
     const serial = ++loadSerial;
     appendStopped = false;
@@ -1166,6 +1388,12 @@
         if (failure.code === "cancelled") return;
         if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== generation) {
           onGeneration(failure.generation);
+          return;
+        }
+        if (failure.code === "invalid_regex") {
+          commits = [];
+          listProblem = failure.message || "正则表达式语法有误，请检查后重试。";
+          listError = listProblem;
           return;
         }
         listError = failure.message;
@@ -1435,6 +1663,7 @@
       activeQuery = query.trim();
       activeAuthor = author.trim();
       activePath = pathFilter.trim();
+      activePickaxe = pickaxe.trim();
     }, HISTORY_SEARCH_DEBOUNCE_MS);
   }
 
@@ -1491,7 +1720,7 @@
     }
   }
 
-  function clearFilter(kind: "query" | "author" | "path" | "since" | "until") {
+  function clearFilter(kind: "query" | ExtraChipKind) {
     if (kind === "query") query = "";
     if (kind === "author") {
       author = "";
@@ -1501,14 +1730,20 @@
     if (kind === "path") pathFilter = "";
     if (kind === "since") sinceDay = "";
     if (kind === "until") untilDay = "";
+    if (kind === "pickaxe") pickaxe = "";
+    if (kind === "grepRegex") grepRegex = false;
+    if (kind === "caseSensitive") caseSensitive = false;
+    if (kind === "firstParent") firstParent = false;
+    if (kind === "noMerges") noMerges = false;
     activeQuery = query.trim();
     activeAuthor = author.trim();
     activePath = pathFilter.trim();
     activeSince = sinceDay;
     activeUntil = untilDay;
+    activePickaxe = pickaxe.trim();
   }
 
-  /** 只清作者、日期、路径：保留搜索词与范围，「更多筛选」面板里的一键清除。 */
+  /** 只清作者、日期、路径与深度筛选：保留搜索词与范围，「更多筛选」面板里的一键清除。 */
   function clearAdvancedFilters() {
     author = "";
     authorOpen = false;
@@ -1516,10 +1751,17 @@
     if (!filePath) pathFilter = "";
     sinceDay = "";
     untilDay = "";
+    pickaxe = "";
+    pickaxeRegex = false;
+    grepRegex = false;
+    caseSensitive = false;
+    firstParent = false;
+    noMerges = false;
     activeAuthor = "";
     activePath = pathFilter.trim();
     activeSince = "";
     activeUntil = "";
+    activePickaxe = "";
   }
 
   /** 无匹配时一次清掉全部筛选，回到可读的当前范围。 */
@@ -1531,11 +1773,18 @@
     pathFilter = "";
     sinceDay = "";
     untilDay = "";
+    pickaxe = "";
+    pickaxeRegex = false;
+    grepRegex = false;
+    caseSensitive = false;
+    firstParent = false;
+    noMerges = false;
     activeQuery = "";
     activeAuthor = "";
     activePath = "";
     activeSince = "";
     activeUntil = "";
+    activePickaxe = "";
     scope = "current";
     activeScope = "current";
   }
@@ -2174,9 +2423,68 @@
                 {/if}
               </div>
             </div>
+            {#if !filePath}
+              <div class="history-filter-field">
+                <label for="history-pickaxe">代码改动检索 <span>{pickaxeRegex ? "正则（-G）" : "精确字符串（-S）"}</span></label>
+                <div class="history-pickaxe-row">
+                  <div class="field sm">
+                    <Icon name="search" size={14} />
+                    <input
+                      id="history-pickaxe"
+                      aria-label="代码改动检索（Pickaxe）"
+                      placeholder={pickaxeRegex ? "按正则检索增删代码（-G）" : "按精确文本检索增删代码（-S）"}
+                      autocomplete="off"
+                      spellcheck="false"
+                      value={pickaxe}
+                      onkeydown={(event) => {
+                        if (event.key === "Escape" && pickaxe) {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          clearFilter("pickaxe");
+                        }
+                      }}
+                      oninput={(event) => {
+                        pickaxe = event.currentTarget.value;
+                        scheduleText();
+                      }}
+                    />
+                    {#if pickaxe}
+                      <button type="button" class="field-clear" aria-label="清除代码改动检索" onclick={() => clearFilter("pickaxe")}><Icon name="x" size={12} /></button>
+                    {/if}
+                  </div>
+                  <div class="segmented" role="group" aria-label="代码检索模式">
+                    <button type="button" aria-pressed={!pickaxeRegex} data-pickaxe-mode="S" title="精确字符串匹配（git log -S）" onclick={() => (pickaxeRegex = false)}>-S</button>
+                    <button type="button" aria-pressed={pickaxeRegex} data-pickaxe-mode="G" title="正则表达式匹配（git log -G）" onclick={() => (pickaxeRegex = true)}>-G</button>
+                  </div>
+                </div>
+              </div>
+              <div class="history-filter-toggles" role="group" aria-label="匹配与拓扑选项">
+                <label class="history-opt-check" title="按正则表达式匹配提交说明（--extended-regexp）">
+                  <input type="checkbox" data-history-grep-regex bind:checked={grepRegex} />
+                  <span>说明正则</span>
+                </label>
+                <label class="history-opt-check" title="检索提交说明与代码改动时区分大小写">
+                  <input type="checkbox" data-history-case-sensitive bind:checked={caseSensitive} />
+                  <span>区分大小写</span>
+                </label>
+                <label class="history-opt-check" title="仅沿主线第一父提交追踪（--first-parent）">
+                  <input type="checkbox" data-history-first-parent bind:checked={firstParent} />
+                  <span>仅第一父提交</span>
+                </label>
+                <label class="history-opt-check" title="隐藏合并提交（--no-merges）">
+                  <input type="checkbox" data-history-no-merges bind:checked={noMerges} />
+                  <span>隐藏合并提交</span>
+                </label>
+              </div>
+            {/if}
             {#if advancedCount > 0}
               <div class="history-filter-actions">
-                <button type="button" class="btn btn-ghost btn-sm" onclick={clearAdvancedFilters}>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  title="清除作者、日期、路径与深度筛选"
+                  onclick={clearAdvancedFilters}
+                >
                   <Icon name="x" size={12} />清除作者、日期与路径
                 </button>
               </div>
@@ -2404,8 +2712,14 @@
       {#if selectedOids.length > 1}
         <header class="commit-head union-head">
           <div class="commit-head-main">
-            <h2 class="commit-title">已选择 {selectedOids.length} 个提交 · 最终结果</h2>
-            {#if multiRange && !multiRange.linear}
+            <h2 class="commit-title">
+              {multiRange?.direct ? "直接对比两个提交" : `已选择 ${selectedOids.length} 个提交 · 最终结果`}
+            </h2>
+            {#if multiRange?.direct}
+              <p class="hint union-hint" data-direct-compare-note>
+                直接对比两个提交间的净文件差异（不限于线性祖先链），支持一键互换方向。
+              </p>
+            {:else if multiRange && !multiRange.linear}
               <p class="hint union-hint warn" role="note">
                 所选提交不连续：按「最早所选之前 → 最新所选」比较，中间没选中的提交也会计入最终结果。
               </p>
@@ -2414,6 +2728,63 @@
             {/if}
           </div>
           <div class="commit-facts">
+            {#if canDirectCompare}
+              <div class="segmented" role="group" aria-label="两提交对比方式">
+                <button
+                  type="button"
+                  aria-pressed={compareTwoMode === "range"}
+                  data-compare-two="range"
+                  onclick={() => (compareTwoMode = "range")}
+                >所选范围</button>
+                <button
+                  type="button"
+                  aria-pressed={compareTwoMode === "direct"}
+                  data-compare-two="direct"
+                  onclick={() => (compareTwoMode = "direct")}
+                >直接对比</button>
+              </div>
+              {#if compareTwoMode === "direct"}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  data-direct-compare-swap
+                  title="互换基线与目标提交（A..B ↔ B..A）"
+                  onclick={() => (directCompareSwapped = !directCompareSwapped)}
+                >
+                  <Icon name="swap" size={13} />互换方向
+                </button>
+              {/if}
+              {#if onCompareCommits && multiRange?.base}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => {
+                    if (!multiRange?.base) return;
+                    onCompareCommits?.(
+                      { kind: "commit", name: shortOid(multiRange.base), oid: multiRange.base },
+                      { kind: "commit", name: shortOid(multiRange.head), oid: multiRange.head },
+                    );
+                  }}
+                >
+                  <Icon name="git-compare" size={13} />独立对比
+                </button>
+              {/if}
+              {#if onOpenLocalReview && multiRange?.base}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => {
+                    if (!multiRange?.base) return;
+                    onOpenLocalReview?.(
+                      { kind: "commit", name: shortOid(multiRange.base), oid: multiRange.base },
+                      { kind: "commit", name: shortOid(multiRange.head), oid: multiRange.head },
+                    );
+                  }}
+                >
+                  <Icon name="eye" size={13} />审阅此范围
+                </button>
+              {/if}
+            {/if}
             {#if multiRange}
               <span class="oid-chip" title={`${multiRange.base ?? "空树"} → ${multiRange.head}`}>
                 <Icon name="commit" size={12} />
@@ -2956,6 +3327,12 @@
                   if (!revision) return;
                   onBlame?.(old ? (activeFile?.originalPath ?? path) : path, revision, target?.no ?? null, old ? `父提交 ${revision.slice(0, 7)}` : `提交 ${detail.commit.oid.slice(0, 7)}`);
                 } : undefined}
+                onLineHistory={onLineHistory && detail && activeFile ? (path, startLine, endLine, side) => {
+                  if (!detail) return;
+                  const parent = parentChoice ?? detail.selectedParent;
+                  const rev = side === "old" ? parent : detail.commit.oid;
+                  onLineHistory?.(side === "old" ? (activeFile?.originalPath ?? path) : path, startLine, endLine, rev ?? null);
+                } : undefined}
                 {fullFile}
                 {onFullFile}
                 {onReadDocument}
@@ -3129,6 +3506,33 @@
     font-size: var(--text-xs);
   }
   .refs-toggle:hover { border-color: var(--control-border-hover); background: var(--hover); color: var(--fg); }
+
+  .history-pickaxe-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+  }
+  .history-pickaxe-row > .field {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .history-filter-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-6) var(--space-12);
+    padding-top: var(--space-2);
+  }
+  .history-opt-check {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    cursor: pointer;
+  }
+  .history-opt-check input {
+    margin: 0;
+  }
 
   /* 左栏收到很窄时先让出拓扑宽度，把横向空间留给提交说明。 */
   @container history-list (max-width: 260px) {

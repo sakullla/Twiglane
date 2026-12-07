@@ -80,6 +80,9 @@
      * 返回 true 表示宿主已接管（切到别的文件）；false 表示没有别的文件可去。
      */
     onExhausted?: (direction: 1 | -1, stay: boolean) => boolean;
+    /** R9 外部 Merge 工具（仅本地仓库）。 */
+    onOpenExternalMerge?: () => void;
+    externalMergeDisabledReason?: string | null;
   }
 
   let {
@@ -98,6 +101,8 @@
     fileTotal = 1,
     pendingElsewhere = 0,
     onExhausted,
+    onOpenExternalMerge,
+    externalMergeDisabledReason = null,
   }: Props = $props();
 
   const ROW = 20;
@@ -1043,6 +1048,18 @@
     <span class="spacer"></span>
 
     <LanguagePicker path={view.path} />
+    {#if onOpenExternalMerge || externalMergeDisabledReason}
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        data-external-merge-tool
+        disabled={disabled || Boolean(externalMergeDisabledReason) || !onOpenExternalMerge}
+        title={disabled ? BUSY_REASON : (externalMergeDisabledReason ?? "在外部 Merge 工具中解决此冲突文件")}
+        onclick={() => onOpenExternalMerge?.()}
+      >
+        <Icon name="external-link" size={13} /><span>外部 Merge 工具</span>
+      </button>
+    {/if}
     {#if hunkMode && effectiveMode === "hunks" && simple.length > 0}
       <button
         type="button"

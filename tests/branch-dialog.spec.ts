@@ -17,6 +17,13 @@ const renameBranch = vi.hoisted(() => vi.fn());
 const cloneRepository = vi.hoisted(() => vi.fn());
 const deleteTag = vi.hoisted(() => vi.fn());
 const openRepository = vi.hoisted(() => vi.fn());
+const createWorktree = vi.hoisted(() => vi.fn());
+const worktreeOverview = vi.hoisted(() => vi.fn());
+const worktreePrunePreview = vi.hoisted(() => vi.fn());
+const worktreePrune = vi.hoisted(() => vi.fn());
+const lockWorktree = vi.hoisted(() => vi.fn());
+const unlockWorktree = vi.hoisted(() => vi.fn());
+const repoHeads = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
   api: {
@@ -39,6 +46,13 @@ vi.mock("../src/lib/api", () => ({
     setRemoteUrl: vi.fn(),
     cloneRepository,
     openRepository,
+    createWorktree,
+    worktreeOverview,
+    worktreePrunePreview,
+    worktreePrune,
+    lockWorktree,
+    unlockWorktree,
+    repoHeads,
   },
   pickDirectory: vi.fn(),
 }));
@@ -1303,5 +1317,164 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
     expect(screen.getByRole("tab", { name: /远程分支/ }).getAttribute("aria-selected")).toBe("true");
     expect((screen.getByRole("textbox", { name: "搜索分支" }) as HTMLInputElement).value).toBe("hual");
+  });
+});
+
+describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock）", () => {
+  beforeEach(() => {
+    branchState.mockReset();
+    createWorktree.mockReset();
+    worktreeOverview.mockReset();
+    worktreePrunePreview.mockReset();
+    worktreePrune.mockReset();
+    lockWorktree.mockReset();
+    unlockWorktree.mockReset();
+    repoHeads.mockReset();
+    repoHeads.mockResolvedValue([]);
+    worktreeOverview.mockResolvedValue({ items: [] });
+    vi.mocked(pickDirectory).mockReset();
+  });
+
+  it("支持检出已有分支（检测已被占用的分支）与游离提交模式创建工作区", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/repo" },
+        { name: "feat/free", remote: false, current: false, upstream: null, worktree: null },
+        { name: "feat/busy", remote: false, current: false, upstream: null, worktree: "/wt/busy" },
+      ],
+      snapshot: opened.snapshot,
+    });
+    repoHeads.mockResolvedValue([{ path: "/wt/busy", branch: "feat/busy", headOid: "b".repeat(40), detached: false, worktree: true, missing: false }]);
+    createWorktree.mockResolvedValue({ path: "/wt/free", branch: "feat/free", detached: false });
+    vi.mocked(pickDirectory).mockResolvedValue("/wt/free");
+
+    render(BranchDialog, {
+      props: {
+        ...props(),
+        branchGroups: false,
+        startCreating: true,
+        startInWorktree: true,
+      },
+    });
+
+    await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-worktree-mode="existing-branch"]');
+      expect(btn && !btn.disabled).toBe(true);
+    });
+
+    // 切到「检出已有分支」模式，默认自动选中第一个空闲分支 feat/free。
+    await fireEvent.click(document.querySelector('[data-worktree-mode="existing-branch"]')!);
+    const picker = await screen.findByRole("button", { name: "要检出的已有本地分支" });
+    await fireEvent.click(picker);
+    const busyOpt = await screen.findByRole("option", { name: /feat\/busy/ });
+    await fireEvent.click(busyOpt);
+    expect(document.querySelector("[data-worktree-occupied]")).toBeTruthy();
+
+    // 切回空闲分支 + 选择目录并提交。
+    await fireEvent.click(picker);
+    await fireEvent.click(await screen.findByRole("option", { name: /feat\/free/ }));
+    const dirInput = document.querySelector<HTMLInputElement>("[data-worktree-dir] input")!;
+    await fireEvent.input(dirInput, { target: { value: "/wt/free" } });
+    await fireEvent.submit(document.querySelector<HTMLFormElement>("[data-branch-create]")!);
+
+    await waitFor(() =>
+      expect(createWorktree).toHaveBeenCalledWith(
+        "/repo",
+        null,
+        "feat/free",
+        "/wt",
+        "free",
+        4,
+        9,
+        "existing-branch",
+      ),
+    );
+  });
+
+  it("清理失效工作区（prune）先只读预览，确认后才执行真实清理", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/repo" },
+        { name: "feat/stale", remote: false, current: false, upstream: null, worktree: "/wt/stale" },
+      ],
+      snapshot: opened.snapshot,
+    });
+    repoHeads.mockResolvedValue([{ path: "/wt/stale", branch: "feat/stale", headOid: null, detached: false, worktree: true, missing: true }]);
+    worktreeOverview.mockResolvedValue({
+      items: [{ path: "/wt/stale", branch: "feat/stale", headOid: null, detached: false, main: false, locked: false, lockReason: null, prunable: true, prunableReason: "目录不存在" }],
+    });
+    worktreePrunePreview.mockResolvedValue({
+      generation: 4,
+      entries: [{ path: "/wt/stale", reason: "gitdir file points to non-existent location" }],
+      note: "可清理 1 条记录",
+    });
+    worktreePrune.mockResolvedValue({
+      generation: 5,
+      pruned: ["/wt/stale"],
+      note: "已清理 1 条失效工作区记录。",
+    });
+
+    const base = props();
+    render(BranchDialog, { props: { ...base, branchGroups: false } });
+    await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-worktree-prune]");
+      expect(btn && !btn.disabled).toBe(true);
+    });
+
+    await fireEvent.click(document.querySelector("[data-worktree-prune]")!);
+    await waitFor(() => expect(worktreePrunePreview).toHaveBeenCalledWith("/repo", 4, 9));
+    expect(document.querySelector("[data-worktree-prune-dialog]")?.textContent).toContain("/wt/stale");
+
+    await fireEvent.click(document.querySelector("[data-worktree-prune-confirm]")!);
+    await waitFor(() => expect(worktreePrune).toHaveBeenCalledWith("/repo", 4, 9));
+    expect(base.onNotice).toHaveBeenCalledWith(expect.stringContaining("已清理"));
+  });
+
+  it("工作区锁定与解锁：锁定后展示已锁定标记并保护删除，解锁调用 unlockWorktree", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/repo" },
+        { name: "feat/wt", remote: false, current: false, upstream: null, worktree: "/wt/feat" },
+      ],
+      snapshot: opened.snapshot,
+    });
+    repoHeads.mockResolvedValue([{ path: "/wt/feat", branch: "feat/wt", headOid: "b".repeat(40), detached: false, worktree: true, missing: false }]);
+    worktreeOverview
+      .mockResolvedValueOnce({
+        items: [{ path: "/wt/feat", branch: "feat/wt", headOid: "b".repeat(40), detached: false, main: false, locked: false, lockReason: null, prunable: false, prunableReason: null }],
+      })
+      .mockResolvedValue({
+        items: [{ path: "/wt/feat", branch: "feat/wt", headOid: "b".repeat(40), detached: false, main: false, locked: true, lockReason: "移动硬盘", prunable: false, prunableReason: null }],
+      });
+    lockWorktree.mockResolvedValue({ generation: 5, path: "/wt/feat", locked: true, reason: "移动硬盘", note: "已锁定工作区 feat。" });
+    unlockWorktree.mockResolvedValue({ generation: 6, path: "/wt/feat", locked: false, reason: null, note: "已解锁工作区 feat。" });
+
+    render(BranchDialog, { props: { ...props(), branchGroups: false } });
+    await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
+
+    const wtRow = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((r) => r.textContent?.includes("feat/wt"))!;
+    await fireEvent.contextMenu(wtRow, { clientX: 60, clientY: 60 });
+    await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "锁定工作区…" }));
+
+    const form = await waitFor(() => {
+      const f = document.querySelector<HTMLFormElement>("[data-worktree-lock-form]");
+      expect(f).toBeTruthy();
+      return f!;
+    });
+    await fireEvent.input(within(form).getByRole("textbox"), { target: { value: "移动硬盘" } });
+    await fireEvent.submit(form);
+
+    await waitFor(() => expect(lockWorktree).toHaveBeenCalledWith("/repo", "/wt/feat", "移动硬盘", 4, 9));
+    await waitFor(() => expect(document.querySelector('[data-worktree-locked="/wt/feat"]')).toBeTruthy());
+
+    // 锁定后删除工作区受保护禁用，菜单提供解锁入口。
+    await fireEvent.contextMenu(wtRow, { clientX: 60, clientY: 60 });
+    const lockedMenu = screen.getByRole("menu");
+    const unlockItem = within(lockedMenu).getByRole("menuitem", { name: "解锁工作区" });
+    await fireEvent.click(unlockItem);
+    await waitFor(() => expect(unlockWorktree).toHaveBeenCalledWith("/repo", "/wt/feat", 4, 9));
   });
 });

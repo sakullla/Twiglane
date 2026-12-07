@@ -16,7 +16,20 @@
   import { bucketBranches, filterBranches, groupIsOpen, isDefaultBranch, mainBranchNames, trackNameFor } from "../branches";
   import { recordRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
-  import type { AppFailure, BranchRecord, BranchState, CompareRef, HttpCredential, OpenedRepository, RecentRepo, RepoHead, StatusSnapshot } from "../types";
+  import type {
+    AppFailure,
+    BranchRecord,
+    BranchState,
+    CompareRef,
+    HttpCredential,
+    OpenedRepository,
+    RecentRepo,
+    RepoHead,
+    StatusSnapshot,
+    WorktreeCreateMode,
+    WorktreeItem,
+    WorktreePrunePreview,
+  } from "../types";
   import ConfirmDialog, { type ConfirmNote, type ConfirmTarget } from "./ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest, isContextKey, pointFor } from "./ContextMenu.svelte";
   import BranchPicker from "./BranchPicker.svelte";
@@ -53,6 +66,8 @@
     startInWorktree?: boolean;
     /** 打开后直接对这个分支弹出删除确认（分支弹层右键「删除」）；列表读完才执行，只执行一次。 */
     startDelete?: { name: string; remote: boolean } | null;
+    /** R6 从历史右键「在此提交新建标签…」进入时直接切到标签分页并锁定目标提交。 */
+    initialTagTarget?: { oid: string; summary: string } | null;
     /** 写锁来自后台克隆：它不碰当前仓库，读取照常，写入仍被拦住。 */
     backgroundClone?: boolean;
     /** 设置里的分支分组。缺省开启，与持久化缺省一致。 */
@@ -107,6 +122,7 @@
     startName = "",
     startInWorktree = false,
     startDelete = null,
+    initialTagTarget = null,
     backgroundClone = false,
     branchGroups = true,
     blockedReason = null,
@@ -128,6 +144,15 @@
    * 只有附属工作区能在这里删除；主工作区和已经不存在的目录给出原因，不发请求。
    */
   let worktreeHeads = $state<Record<string, RepoHead>>({});
+  /** R6：工作区元数据（锁定状态、锁定原因、可清理标记）。 */
+  let worktreeMeta = $state<Record<string, WorktreeItem>>({});
+  /** R6：新建工作区的三种模式（新建分支 / 检出已有分支 / 游离提交）。 */
+  let worktreeMode = $state<WorktreeCreateMode>("new-branch");
+  /** R6：清理失效工作区记录（git worktree prune）的预览确认弹窗状态。 */
+  let prunePrompt = $state<{ loading: boolean; preview: WorktreePrunePreview | null; error: string | null } | null>(null);
+  /** R6：锁定工作区（git worktree lock）的输入弹窗状态。 */
+  let lockPrompt = $state<{ path: string; branchName: string; reason: string; error: string | null } | null>(null);
+  let lockReasonInput = $state<HTMLInputElement | null>(null);
   /** 删除工作区的确认：force 在 Git 报告有未提交改动后才置真，由用户再确认一次。 */
   let worktreePrompt = $state<{ branch: BranchRecord; path: string; force: boolean; error: string | null; preview?: LinkedWorktreeRemoval } | null>(null);
   let worktreePreviewRequest = 0;
@@ -185,7 +210,7 @@
   let tagWriting = $state(false);
   /** 确认区打开前的焦点和列表滚动位置，收起时原样还回去。 */
   let promptOrigin: { focus: HTMLElement | null; scrollTop: number } | null = null;
-  let tab = $state<BranchTab>(untrack(() => (startCreating ? "local" : (initialView?.tab ?? "local"))));
+  let tab = $state<BranchTab>(untrack(() => (initialTagTarget ? "tags" : startCreating ? "local" : (initialView?.tab ?? "local"))));
 
   /** 跳转到合并分支前捕获当前浏览上下文，返回时原样恢复分区、搜索词与滚动位置。 */
   export function captureView() {
@@ -397,30 +422,151 @@
     void readWorktreeHeads(result.branches);
   }
 
-  /** 读一次占用分支的目录身份（只读本地文件，不跑 Git）；失败时菜单按「未知」处理，删除时由后端再判一次。 */
+  /** 读一次占用分支的目录身份与锁定/可清理元数据；失败时按「未知」处理。 */
   async function readWorktreeHeads(list: BranchRecord[]) {
     const paths = [...new Set(list.filter((branch) => branch.worktree && !branch.current).map((branch) => branch.worktree as string))];
     if (paths.length === 0) {
       worktreeHeads = {};
+      worktreeMeta = {};
       return;
     }
+    const anchor = opened.summary.path;
     try {
-      const anchor = opened.summary.path;
       const heads = isRemoteRepositoryKey(anchor) ? await api.linkedWorktreeHeads(anchor, paths) : await api.repoHeads(paths);
       if (opened.summary.path !== anchor) return;
       worktreeHeads = Object.fromEntries(heads.map((head) => [head.path, head]));
     } catch {
       worktreeHeads = {};
     }
+    if (!isRemoteRepositoryKey(anchor) && typeof api.worktreeOverview === "function") {
+      try {
+        const overview = await api.worktreeOverview([anchor, ...paths], nextId());
+        if (opened.summary.path !== anchor) return;
+        worktreeMeta = Object.fromEntries(overview.items.map((item) => [item.path, item]));
+      } catch {
+        // 读取总览失败不阻断列表展示
+      }
+    }
   }
 
   /** 这个工作区为什么不能在这里删除；能删时返回 undefined。 */
   function worktreeRemoveReason(path: string): string | undefined {
+    const meta = worktreeMeta[path];
+    if (meta?.locked) {
+      return `工作区已锁定${meta.lockReason ? `（${meta.lockReason}）` : ""}，请先解锁后再删除`;
+    }
     const head = worktreeHeads[path];
-    if (!head) return undefined;
-    if (head.missing) return "目录已经不存在；在命令行运行 git worktree prune 可以清掉这条记录";
-    if (!head.worktree) return "这是主工作区，不能删除；只能删除 git worktree add 建出来的附属工作区";
+    if (head?.missing || meta?.prunable) {
+      return "目录已经不存在，请点击「清理失效工作区」预览并移除记录";
+    }
+    if (head && !head.worktree) return "这是主工作区，不能删除；只能删除 git worktree add 建出来的附属工作区";
     return undefined;
+  }
+
+  async function openPruneWorktrees() {
+    if (blocked) return;
+    menu = null;
+    const anchor = opened.summary.path;
+    prunePrompt = { loading: true, preview: null, error: null };
+    try {
+      const preview = await withFreshGeneration(opened, (generation) =>
+        api.worktreePrunePreview(anchor, generation, nextId()),
+      );
+      if (opened.summary.path !== anchor) return;
+      prunePrompt = { loading: false, preview, error: null };
+    } catch (error) {
+      if (opened.summary.path !== anchor) return;
+      prunePrompt = { loading: false, preview: null, error: normalizeError(error).message };
+    }
+  }
+
+  async function confirmPruneWorktrees() {
+    const prompt = prunePrompt;
+    if (!prompt?.preview || prompt.preview.entries.length === 0 || blocked) return;
+    const anchor = opened.summary.path;
+    const result = await write(() =>
+      api.worktreePrune(anchor, prompt.preview!.generation, nextId()),
+    );
+    if (opened.summary.path !== anchor) return;
+    if (!result) return;
+    prunePrompt = null;
+    onNotice(result.note || `已清理 ${result.pruned.length} 条失效工作区记录。`);
+    await loadBranches();
+  }
+
+  async function openLockWorktree(branch: BranchRecord) {
+    const path = branch.worktree;
+    if (!path || blocked) return;
+    menu = null;
+    lockPrompt = { path, branchName: branch.name, reason: "", error: null };
+    await tick();
+    lockReasonInput?.focus();
+  }
+
+  async function confirmLockWorktree() {
+    const prompt = lockPrompt;
+    if (!prompt || blocked) return;
+    const anchor = opened.summary.path;
+    const reason = prompt.reason.trim() || null;
+    const result = await write(() =>
+      api.lockWorktree(anchor, prompt.path, reason, opened.generation, nextId()),
+    );
+    if (opened.summary.path !== anchor) return;
+    if (!result) {
+      if (lockPrompt) lockPrompt = { ...lockPrompt, error: errorText ?? "锁定工作区失败" };
+      return;
+    }
+    const existing = worktreeMeta[prompt.path];
+    worktreeMeta = {
+      ...worktreeMeta,
+      [prompt.path]: {
+        ...(existing ?? {
+          path: prompt.path,
+          mainPath: anchor,
+          branch: prompt.branchName,
+          detached: null,
+          missing: false,
+          linked: true,
+          recent: false,
+          dirty: null,
+          changed: null,
+          staged: null,
+          unstaged: null,
+          untracked: null,
+          conflicted: null,
+          upstream: null,
+          ahead: null,
+          behind: null,
+          liveRemoteChecked: false,
+          remoteCheckedAtMs: null,
+          remoteCheckStale: false,
+          status: "unknown",
+          note: "",
+          checkedAtMs: null,
+        }),
+        locked: true,
+        lockReason: result.reason ?? reason,
+      },
+    };
+    lockPrompt = null;
+    onNotice(result.note || `已锁定工作区 ${worktreeName(prompt.path)}。`);
+  }
+
+  async function unlockWorktree(branch: BranchRecord) {
+    const path = branch.worktree;
+    if (!path || blocked) return;
+    menu = null;
+    const anchor = opened.summary.path;
+    const result = await write(() =>
+      api.unlockWorktree(anchor, path, opened.generation, nextId()),
+    );
+    if (opened.summary.path !== anchor) return;
+    if (!result) return;
+    const existing = worktreeMeta[path];
+    if (existing) {
+      worktreeMeta = { ...worktreeMeta, [path]: { ...existing, locked: false, lockReason: null } };
+    }
+    onNotice(result.note || `已解锁工作区 ${worktreeName(path)}。`);
   }
 
   function worktreeName(path: string): string {
@@ -552,10 +698,25 @@
     return createBase || current.name || current.headOid || "HEAD";
   }
 
-  /** 没手改过位置时：父目录 + <仓库名>-<分支名>，随分支名和所选父目录实时更新。 */
+  /** 没手改过位置时：父目录 + <仓库名>-<分支或起点名>，随输入和所选父目录实时更新。 */
+  let worktreeFolderSeed = $derived(
+    worktreeMode === "new-branch"
+      ? branchName
+      : worktreeMode === "existing-branch"
+        ? createBase
+        : (createBase || "detached"),
+  );
   $effect(() => {
-    const next = joinPath(worktreeParent, worktreeFolderName(repoLocation, branchName));
+    const next = joinPath(worktreeParent, worktreeFolderName(repoLocation, worktreeFolderSeed));
     if (!worktreeDirTouched) worktreeDir = next;
+  });
+  let existingBranchOccupied = $derived.by(() => {
+    if (!createInWorktree || worktreeMode !== "existing-branch" || !createBase) return null;
+    const matched = branches.find((item) => !item.remote && item.name === createBase);
+    if (!matched) return null;
+    if (matched.current) return `分支 ${matched.name} 正在当前工作区中检出，无法重复检出`;
+    if (matched.worktree) return `分支 ${matched.name} 已被其他工作区占用：${matched.worktree}`;
+    return null;
   });
 
   /**
@@ -595,8 +756,17 @@
 
   async function createBranchInWorktree() {
     const currentRepo = opened;
+    const mode = worktreeMode;
     const name = branchName.trim();
-    if (!name) return;
+    if (mode === "new-branch" && !name) return;
+    if (mode === "existing-branch" && !createBase) {
+      errorText = "请先选择一个要检出的已有本地分支。";
+      return;
+    }
+    if (existingBranchOccupied) {
+      errorText = existingBranchOccupied;
+      return;
+    }
     const target = splitWorktreeDir(worktreeDir);
     const issue = worktreeDirIssue(worktreeDir, parseRemoteRepositoryKey(currentRepo.summary.path)?.path ?? currentRepo.summary.path);
     if (issue || !target) {
@@ -604,17 +774,25 @@
       worktreeDirInput?.focus();
       return;
     }
-    const start = startPoint();
+    const start = mode === "existing-branch" ? createBase : startPoint();
     nameInput?.focus();
     const created = await write(() =>
-      api.createWorktree(currentRepo.summary.path, name, start, target.parent, target.directory, currentRepo.generation, nextId()),
+      mode === "new-branch"
+        ? api.createWorktree(currentRepo.summary.path, name, start, target.parent, target.directory, currentRepo.generation, nextId())
+        : api.createWorktree(currentRepo.summary.path, null, start, target.parent, target.directory, currentRepo.generation, nextId(), mode),
     );
     if (opened.summary.path !== currentRepo.summary.path) return;
     if (!created) return;
     rememberWorktreeParent(currentRepo.summary.path, target.parent);
     resetCreate();
-    onNotice(`已从 ${start} 创建分支 ${name}，并放进新工作区 ${created.path}。当前工作区没有切换。`);
-    // 原仓库多了一个分支：先重读列表（打开新工作区失败时对话框仍显示最新状态），再打开新工作区。
+    onNotice(
+      mode === "new-branch"
+        ? `已从 ${start} 创建分支 ${name}，并放进新工作区 ${created.path}。当前工作区没有切换。`
+        : mode === "existing-branch"
+          ? `已将已有分支 ${start} 检出到新工作区 ${created.path}。当前工作区没有切换。`
+          : `已以游离 HEAD（${start}）创建新工作区 ${created.path}。当前工作区没有切换。`,
+    );
+    // 原仓库多了一个工作区/分支：先重读列表（打开新工作区失败时对话框仍显示最新状态），再打开新工作区。
     await loadBranches();
     if (opened.summary.path !== currentRepo.summary.path) return;
     await openWorktree(created.path);
@@ -662,6 +840,7 @@
     branchName = "";
     createBase = "";
     createInWorktree = false;
+    worktreeMode = "new-branch";
     worktreeDirTouched = false;
     worktreeParentPick = null;
   }
@@ -877,11 +1056,46 @@
         run: () => onRebaseBranch?.(branch.name),
       });
     }
+    const head = worktreeHeads[path];
+    const meta = worktreeMeta[path];
+    const isMissing = Boolean(head?.missing || meta?.prunable);
+    const isLinked = head ? head.worktree : true;
+    const isLocked = Boolean(meta?.locked);
     entries.push(
       { separator: true },
       { id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) },
       { id: "copy-worktree", label: "复制工作区路径", icon: "copy", run: () => void copyText(path, "工作区路径") },
       { separator: true },
+      ...(isLinked && !isMissing
+        ? [
+            isLocked
+              ? {
+                  id: "unlock-worktree",
+                  label: "解锁工作区",
+                  icon: "check-circle" as const,
+                  disabledReason: busy,
+                  run: () => void unlockWorktree(branch),
+                }
+              : {
+                  id: "lock-worktree",
+                  label: "锁定工作区…",
+                  icon: "alert" as const,
+                  disabledReason: busy,
+                  run: () => void openLockWorktree(branch),
+                },
+          ]
+        : []),
+      ...(isMissing
+        ? [
+            {
+              id: "prune-worktree",
+              label: "清理失效工作区记录…",
+              icon: "trash" as const,
+              disabledReason: busy,
+              run: () => void openPruneWorktrees(),
+            },
+          ]
+        : []),
       {
         id: "remove-worktree",
         label: "删除工作区…",
@@ -1379,6 +1593,9 @@
         {onSnapshot}
         {onFailure}
         {onNotice}
+        initialTarget={initialTagTarget?.oid ?? null}
+        initialTargetSummary={initialTagTarget?.summary ?? null}
+        {onAuthRequired}
         onOpenHistory={(query) => {
           onClose();
           onOpenHistory?.(query);
@@ -1403,31 +1620,76 @@
           if (!writing) void closeCreate();
         }}
       >
-        <label class="label" for="branch-name">新建分支</label>
-        <!-- 不随 blocked 禁用：打开时列表正在读取，禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
-        <input
-          id="branch-name"
-          class="input"
-          data-autofocus
-          readonly={writing}
-          bind:this={nameInput}
-          bind:value={branchName}
-          placeholder="例如 feature/login"
-          autocomplete="off"
-          spellcheck="false"
-        />
+        {#if !createInWorktree || worktreeMode === "new-branch"}
+          <label class="label" for="branch-name">新建分支</label>
+          <!-- 不随 blocked 禁用：打开时列表正在读取，禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
+          <input
+            id="branch-name"
+            class="input"
+            data-autofocus
+            readonly={writing}
+            bind:this={nameInput}
+            bind:value={branchName}
+            placeholder="例如 feature/login"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        {/if}
+        {#if createInWorktree}
+          <div class="worktree-mode-row" role="radiogroup" aria-label="工作区创建模式">
+            <button
+              type="button"
+              role="radio"
+              class="btn btn-ghost btn-sm"
+              aria-checked={worktreeMode === "new-branch"}
+              data-worktree-mode="new-branch"
+              disabled={blocked}
+              onclick={() => (worktreeMode = "new-branch")}
+            >新建分支</button>
+            <button
+              type="button"
+              role="radio"
+              class="btn btn-ghost btn-sm"
+              aria-checked={worktreeMode === "existing-branch"}
+              data-worktree-mode="existing-branch"
+              disabled={blocked}
+              onclick={() => {
+                worktreeMode = "existing-branch";
+                if (!createBase) {
+                  const firstFree = branches.find((item) => !item.remote && !item.current && !item.worktree);
+                  if (firstFree) createBase = firstFree.name;
+                }
+              }}
+            >检出已有分支</button>
+            <button
+              type="button"
+              role="radio"
+              class="btn btn-ghost btn-sm"
+              aria-checked={worktreeMode === "detach"}
+              data-worktree-mode="detach"
+              disabled={blocked}
+              onclick={() => (worktreeMode = "detach")}
+            >游离提交（--detach）</button>
+          </div>
+        {/if}
         <div class="branch-create-options">
           <div class="branch-base">
-            <span id="branch-base-label">起点</span>
+            <span id="branch-base-label">
+              {createInWorktree && worktreeMode === "existing-branch" ? "已有分支" : createInWorktree && worktreeMode === "detach" ? "目标提交/分支" : "起点"}
+            </span>
             <BranchPicker
-              label="新分支的起点"
+              label={createInWorktree && worktreeMode === "existing-branch" ? "要检出的已有本地分支" : "新分支的起点"}
               size="md"
-              branches={branches.filter((branch) => !branch.current)}
+              branches={createInWorktree && worktreeMode === "existing-branch"
+                ? branches.filter((branch) => !branch.remote)
+                : branches.filter((branch) => !branch.current)}
               value={createBase}
               current={null}
               {defaultBranch}
               mainBranches={[...mainNames]}
-              extras={[{ value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" }]}
+              extras={createInWorktree && worktreeMode === "existing-branch"
+                ? []
+                : [{ value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" }]}
               disabled={blocked}
               {branchGroups}
               onChange={(name) => (createBase = name)}
@@ -1503,13 +1765,29 @@
         {:else}
           <p class="hint">{createCheckout ? "切换沿用分支切换的保护：会覆盖未提交修改时停下，工作区保持原样。" : "只创建分支，当前分支和工作区都不变。"}</p>
         {/if}
+        {#if existingBranchOccupied}
+          <div class="callout warn" role="alert" data-worktree-occupied>
+            <Icon name="alert" size={14} /><span>{existingBranchOccupied}</span>
+          </div>
+        {/if}
         <div class="create-form-actions">
           <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={closeCreate}>取消</button>
           <button
             type="submit"
             class="btn btn-primary"
-            title={blocked ? BUSY_REASON : branchName.trim().length === 0 ? "先填写分支名称" : (worktreeBlockReason ?? undefined)}
-            disabled={blocked || pickingWorktreeParent || branchName.trim().length === 0 || !!worktreeBlockReason}
+            title={blocked
+              ? BUSY_REASON
+              : (!createInWorktree || worktreeMode === "new-branch") && branchName.trim().length === 0
+                ? "先填写分支名称"
+                : createInWorktree && worktreeMode === "existing-branch" && !createBase
+                  ? "先选择一个已有本地分支"
+                  : (existingBranchOccupied ?? worktreeBlockReason ?? undefined)}
+            disabled={blocked ||
+              pickingWorktreeParent ||
+              ((!createInWorktree || worktreeMode === "new-branch") && branchName.trim().length === 0) ||
+              (createInWorktree && worktreeMode === "existing-branch" && !createBase) ||
+              Boolean(existingBranchOccupied) ||
+              !!worktreeBlockReason}
           >
             <Icon name="plus" size={14} />{createInWorktree ? "创建并打开工作区" : createCheckout ? "创建并切换" : "创建分支"}
           </button>
@@ -1554,6 +1832,18 @@
         >
           {#if refreshing || (!listReady && !listFailed)}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
         </button>
+        {#if listScope === "local"}
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-worktree-prune
+            disabled={blocked}
+            title={blocked ? BUSY_REASON : "预览并清理失效的工作区记录（git worktree prune）"}
+            onclick={() => void openPruneWorktrees()}
+          >
+            <Icon name="trash" size={13} />清理失效工作区…
+          </button>
+        {/if}
         <button
           type="button"
           class="btn btn-secondary"
@@ -1641,7 +1931,15 @@
                   {#if branch.merged}<span class="merged-badge" data-merged-branch role="img" aria-label="已合入主干" title={`已合入主干：${mergedNote(branch.remote)}`}><Icon name="check" size={10} /></span>{/if}
                   {#if isDefault(branch)}<span class="chip default-branch" data-default-branch>默认</span>{/if}
                   {#if branch.current}<span class="chip current">当前</span>{/if}
-                  {#if branch.worktree && !branch.current}<span class="chip">其他工作区</span>{/if}
+                  {#if branch.worktree && !branch.current}
+                    {@const wtMeta = worktreeMeta[branch.worktree]}
+                    <span class="chip">其他工作区</span>
+                    {#if wtMeta?.locked}
+                      <span class="chip warn" data-worktree-locked={branch.worktree} title={wtMeta.lockReason ? `已锁定：${wtMeta.lockReason}` : "工作区已锁定"}>
+                        <Icon name="lock" size={10} />已锁定
+                      </span>
+                    {/if}
+                  {/if}
 
                 </span>
                 <span class="lr-sub">
@@ -1859,8 +2157,145 @@
       {/if}
     </ConfirmDialog>
   {/if}
+  {#if prunePrompt}
+    <Modal
+      title="清理失效工作区记录"
+      titleId="worktree-prune-title"
+      icon="trash"
+      size="md"
+      description="预览将被 git worktree prune 移除的失效附属工作区记录，确认后才执行清理。"
+      locked={writing}
+      lockedAction="清理工作区"
+      onClose={() => { if (!writing) prunePrompt = null; }}
+    >
+      <div class="worktree-prune-body" data-worktree-prune-dialog>
+        {#if prunePrompt.loading}
+          <p class="hint" role="status"><span class="spinner"></span>正在检查失效工作区记录…</p>
+        {:else if prunePrompt.error}
+          <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{prunePrompt.error}</span></div>
+        {:else if prunePrompt.preview && prunePrompt.preview.entries.length === 0}
+          <div class="callout ok" role="status">
+            <Icon name="check-circle" size={15} />
+            <span>{prunePrompt.preview.note || "没有失效的工作区记录，无需清理。"}</span>
+          </div>
+        {:else if prunePrompt.preview}
+          <p class="hint">{prunePrompt.preview.note || `发现 ${prunePrompt.preview.entries.length} 条失效工作区记录：`}</p>
+          <ul class="worktree-prune-list" aria-label="将被清理的失效工作区记录">
+            {#each prunePrompt.preview.entries as entry (entry.path)}
+              <li>
+                <code class="truncate" title={entry.path}>{entry.path}</code>
+                <span class="hint">{entry.reason}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+      {#snippet footer()}
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-secondary" disabled={writing} onclick={() => (prunePrompt = null)}>关闭</button>
+        {#if prunePrompt?.preview && prunePrompt.preview.entries.length > 0}
+          <button
+            type="button"
+            class="btn btn-danger"
+            data-worktree-prune-confirm
+            disabled={blocked}
+            onclick={() => void confirmPruneWorktrees()}
+          >
+            {#if writing}<span class="spinner"></span>{:else}<Icon name="trash" size={14} />{/if}
+            确认清理（{prunePrompt.preview.entries.length}）
+          </button>
+        {/if}
+      {/snippet}
+    </Modal>
+  {/if}
+  {#if lockPrompt}
+    <Modal
+      title="锁定工作区"
+      titleId="worktree-lock-title"
+      icon="alert"
+      size="sm"
+      description={`锁定工作区 ${worktreeName(lockPrompt.path)}，防止误删或被自动清理。`}
+      locked={writing}
+      lockedAction="锁定工作区"
+      onClose={() => { if (!writing) lockPrompt = null; }}
+    >
+      <form
+        class="worktree-lock-form"
+        data-worktree-lock-form
+        onsubmit={(event) => {
+          event.preventDefault();
+          void confirmLockWorktree();
+        }}
+      >
+        <div class="form-group">
+          <label class="label" for="worktree-lock-reason">锁定原因（可选）</label>
+          <input
+            id="worktree-lock-reason"
+            class="input"
+            aria-label="锁定原因（可选）"
+            placeholder="例如：正在进行长期发布验证"
+            bind:this={lockReasonInput}
+            value={lockPrompt.reason}
+            disabled={writing}
+            oninput={(event) => {
+              if (lockPrompt) lockPrompt = { ...lockPrompt, reason: (event.currentTarget as HTMLInputElement).value, error: null };
+            }}
+          />
+        </div>
+        {#if lockPrompt.error}
+          <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{lockPrompt.error}</span></div>
+        {/if}
+        <div class="create-form-actions">
+          <button type="button" class="btn btn-secondary" disabled={writing} onclick={() => (lockPrompt = null)}>取消</button>
+          <button type="submit" class="btn btn-primary" disabled={blocked}>
+            {#if writing}<span class="spinner"></span>{:else}<Icon name="lock" size={14} />{/if}
+            确认锁定
+          </button>
+        </div>
+      </form>
+    </Modal>
+  {/if}
   {#snippet footer()}
     <span class="spacer"></span>
     <button type="button" class="btn btn-secondary" disabled={writeInFlight} title={writeInFlight ? "写入完成后才能关闭" : undefined} onclick={onClose}>关闭</button>
   {/snippet}
 </Modal>
+
+<style>
+  .worktree-mode-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+  .worktree-mode-row button[aria-checked="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .worktree-prune-body,
+  .worktree-lock-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-12);
+  }
+  .worktree-prune-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    max-height: 240px;
+    overflow: auto;
+  }
+  .worktree-prune-list li {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-size: var(--text-xs);
+  }
+</style>

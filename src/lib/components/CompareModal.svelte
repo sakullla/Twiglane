@@ -42,6 +42,10 @@
     onFailure?: (error: unknown) => void;
     /** 复制文字（Patch / 路径 / 代码行）：接入外壳统一剪贴板与 toast 反馈。 */
     onCopyText?: (text: string, what: string) => void;
+    /** R11 在独立审阅工作台打开当前对比范围。 */
+    onOpenReview?: (base: CompareRef, head: CompareRef) => void;
+    /** R5 查看选中行历史（git log -L）。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
     /** 关闭按钮文案：从「分支与标签」打开时可传「返回分支与标签」。 */
     closeLabel?: string;
     /** 关闭后焦点去处（命令面板或上层入口打开时传入）。 */
@@ -58,6 +62,8 @@
     onGeneration,
     onFailure,
     onCopyText,
+    onOpenReview,
+    onLineHistory,
     closeLabel,
     returnFocus = null,
     onClose,
@@ -103,7 +109,7 @@
   function iconForKind(kind: CompareRefKind): IconName {
     if (kind === "remote") return "cloud";
     if (kind === "tag") return "tag";
-    if (kind === "head") return "commit";
+    if (kind === "head" || kind === "commit") return "commit";
     return "branch";
   }
 
@@ -111,6 +117,7 @@
     if (kind === "remote") return "远程分支";
     if (kind === "tag") return "标签";
     if (kind === "head") return "当前提交";
+    if (kind === "commit") return "提交";
     return "本地分支";
   }
 
@@ -330,6 +337,8 @@
   let openPicker = $state<"base" | "head" | null>(null);
   let pickerQuery = $state("");
   let pickerActive = $state(0);
+  let resolvingRevision = $state(false);
+  let resolveError = $state<string | null>(null);
   let baseTrigger = $state<HTMLButtonElement | null>(null);
   let headTrigger = $state<HTMLButtonElement | null>(null);
 
@@ -368,6 +377,7 @@
 
   $effect(() => {
     void pickerQuery;
+    resolveError = null;
     const firstValid = pickerGroups.flat.findIndex((item) => !item.disabledReason);
     pickerActive = firstValid >= 0 ? firstValid : 0;
   });
@@ -378,6 +388,7 @@
       return;
     }
     pickerQuery = "";
+    resolveError = null;
     openPicker = side;
     const selectedRef = side === "base" ? baseRef : headRef;
     if (selectedRef) {
@@ -386,6 +397,47 @@
     } else {
       const firstValid = pickerGroups.flat.findIndex((item) => !item.disabledReason);
       pickerActive = firstValid >= 0 ? firstValid : 0;
+    }
+  }
+
+  async function resolveCustomRevision(retried = false) {
+    const input = pickerQuery.trim();
+    const side = openPicker;
+    if (!input || !side || resolvingRevision) return;
+    if (typeof api.resolveRevision !== "function") {
+      resolveError = "当前环境不支持解析任意提交引用。";
+      return;
+    }
+    const repo = opened.summary.path;
+    resolvingRevision = true;
+    resolveError = null;
+    try {
+      const resolved = await api.resolveRevision(repo, input, currentGeneration, nextId());
+      if (!mounted || opened.summary.path !== repo) return;
+      if (resolved.generation > currentGeneration) adoptGeneration(resolved.generation);
+      const next: CompareRef = {
+        kind: "commit",
+        name: resolved.summary ? `${shortOid(resolved.oid)} ${resolved.summary}` : shortOid(resolved.oid),
+        oid: resolved.oid,
+      };
+      if (side === "base") baseRef = next;
+      else headRef = next;
+      const trigger = side === "base" ? baseTrigger : headTrigger;
+      openPicker = null;
+      pickerQuery = "";
+      void tick().then(() => trigger?.focus({ preventScroll: true }));
+    } catch (error) {
+      if (!mounted || opened.summary.path !== repo) return;
+      const failure = normalizeError(error);
+      if (failure.code === "stale" && failure.generation !== undefined && !retried) {
+        adoptGeneration(failure.generation);
+        resolvingRevision = false;
+        await resolveCustomRevision(true);
+        return;
+      }
+      resolveError = failure.message || `无法解析提交或引用「${input}」`;
+    } finally {
+      resolvingRevision = false;
     }
   }
 
@@ -596,16 +648,20 @@
   let loadingMore = $state(false);
   let diffError = $state<string | null>(null);
   let diffRetryNonce = $state(0);
+  let compareAsText = $state<string | null>(null);
   let diffToken = 0;
 
   let diffKey = $derived(
     canRunCompare && filesLoaded && selectedFile && baseRef?.oid && headRef?.oid
-      ? `${opened.summary.path}\0${baseRef.oid}\0${headRef.oid}\0${selectedFile.path}\0${diffRetryNonce}`
+      ? `${opened.summary.path}\0${baseRef.oid}\0${headRef.oid}\0${selectedFile.path}\0${compareAsText === selectedFile.path ? "1" : "0"}\0${diffRetryNonce}`
       : null,
   );
 
-  async function runFileDiff(repo: string, baseOid: string, headOid: string, relative: string, mine: number) {
-    const ask = (generation: number) => api.compareFileDiff(repo, baseOid, headOid, relative, generation, nextId(), 0, 0);
+  async function runFileDiff(repo: string, baseOid: string, headOid: string, relative: string, mine: number, asText = false) {
+    const ask = (generation: number) =>
+      asText
+        ? api.compareFileDiff(repo, baseOid, headOid, relative, generation, nextId(), 0, 0, undefined, true)
+        : api.compareFileDiff(repo, baseOid, headOid, relative, generation, nextId(), 0, 0);
     try {
       const result = await diffReads.run(() => ask(currentGeneration));
       if (!mounted || mine !== diffToken || opened.summary.path !== repo) return;
@@ -653,7 +709,7 @@
         return;
       }
       diffLoading = true;
-      void runFileDiff(opened.summary.path, baseRef.oid, headRef.oid, selectedFile.path, mine);
+      void runFileDiff(opened.summary.path, baseRef.oid, headRef.oid, selectedFile.path, mine, compareAsText === selectedFile.path);
     });
   });
 
@@ -810,6 +866,20 @@
           {#if totals.additions > 0}<span class="add">+{totals.additions}</span>{/if}
           {#if totals.deletions > 0}<span class="del">-{totals.deletions}</span>{/if}
         </div>
+        {#if onOpenReview && baseRef && headRef}
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-compare-open-review
+            onclick={() => {
+              if (!baseRef || !headRef) return;
+              onOpenReview?.(baseRef, headRef);
+              onClose();
+            }}
+          >
+            <Icon name="eye" size={13} />在审阅工作台打开
+          </button>
+        {/if}
       {/if}
 
       <button
@@ -1019,6 +1089,14 @@
                   readOnly={true}
                   readOnlyLabel="分支对比"
                   {fileNav}
+                  asText={Boolean(selectedFile && compareAsText === selectedFile.path)}
+                  onViewAsText={(next) => {
+                    compareAsText = next && selectedFile ? selectedFile.path : null;
+                  }}
+                  onLineHistory={onLineHistory && baseRef?.oid && headRef?.oid ? (path, startLine, endLine, side) => {
+                    const rev = side === "old" ? (baseRef?.oid ?? null) : (headRef?.oid ?? null);
+                    onLineHistory?.(side === "old" ? (selectedFile?.originalPath ?? path) : path, startLine, endLine, rev);
+                  } : undefined}
                   onStageHunk={() => {}}
                   onLoadMore={() => void loadMoreDiff()}
                   onRetry={() => (diffRetryNonce += 1)}
@@ -1037,21 +1115,28 @@
       <Popover
         {anchor}
         label={openPicker === "base" ? "选择基线引用" : "选择目标引用"}
-        placeholder="搜索本地分支、远程分支或标签"
+        placeholder="搜索分支、标签，或输入任意提交 OID / 引用"
         bind:query={pickerQuery}
         bind:active={pickerActive}
         count={pickerGroups.flat.length}
         width={380}
         matchAnchor
-        onChoose={(index) => chooseCandidate(pickerGroups.flat[index])}
+        onChoose={(index) => {
+          const picked = pickerGroups.flat[index];
+          if (picked) chooseCandidate(picked);
+          else if (pickerQuery.trim()) void resolveCustomRevision();
+        }}
         onClose={() => (openPicker = null)}
       >
         {#snippet list(listId)}
           {#if refsLoading && candidates.length === 0}
             <p class="branch-popover-empty"><span class="spinner"></span> 正在读取分支与标签</p>
-          {:else if pickerGroups.flat.length === 0}
-            <p class="branch-popover-empty">{pickerQuery.trim() ? "没有匹配的分支或标签" : "暂无可选引用"}</p>
+          {:else if pickerGroups.flat.length === 0 && !pickerQuery.trim()}
+            <p class="branch-popover-empty">暂无可选引用</p>
           {:else}
+            {#if pickerGroups.flat.length === 0 && pickerQuery.trim()}
+              <p class="branch-popover-empty">列表中没有匹配的分支或标签，可直接按提交 OID 解析。</p>
+            {/if}
             {#each pickerGroups.groups as group (group.id)}
               <div class="compare-picker-heading">{group.label}</div>
               {#each group.items as { candidate, index } (candidate.key)}
@@ -1086,6 +1171,23 @@
                 </div>
               {/each}
             {/each}
+            {#if pickerQuery.trim().length > 0 && typeof api.resolveRevision === "function"}
+              <div class="compare-resolve-box" data-compare-resolve-box>
+                <button
+                  type="button"
+                  class="compare-resolve-btn"
+                  data-compare-resolve-btn
+                  disabled={resolvingRevision}
+                  onclick={() => void resolveCustomRevision()}
+                >
+                  {#if resolvingRevision}<span class="spinner"></span>{:else}<Icon name="commit" size={13} />{/if}
+                  <span class="truncate">按提交 / 引用解析：<code>{pickerQuery.trim()}</code></span>
+                </button>
+                {#if resolveError}
+                  <p class="compare-resolve-error" role="alert">{resolveError}</p>
+                {/if}
+              </div>
+            {/if}
           {/if}
         {/snippet}
       </Popover>
@@ -1303,6 +1405,47 @@
     flex: none;
     color: var(--fg-muted);
     font-family: var(--mono);
+    font-size: var(--text-xs);
+  }
+  .compare-resolve-box {
+    margin-top: var(--space-6);
+    padding-top: var(--space-6);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .compare-resolve-btn {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    width: 100%;
+    padding: var(--space-6) var(--space-8);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--fg);
+    font-size: var(--text-xs);
+    text-align: left;
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .compare-resolve-btn:hover:not(:disabled) {
+    border-color: var(--control-border-hover);
+    background: var(--hover);
+  }
+  .compare-resolve-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+  .compare-resolve-btn code {
+    font-family: var(--mono);
+    color: var(--accent-text);
+  }
+  .compare-resolve-error {
+    margin: 0;
+    padding: 0 var(--space-4);
+    color: var(--danger-text);
     font-size: var(--text-xs);
   }
 </style>

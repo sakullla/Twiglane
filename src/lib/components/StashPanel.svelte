@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid, stashPathBadge } from "../history";
@@ -6,8 +7,10 @@
     type DiffResponse,
     type OpenedRepository,
     type StashApplyResult,
+    type StashBranchResult,
     type StashDetail,
     type StashFileChange,
+    type StashOptions,
     type StashRecord,
     type StashState,
     type StatusSnapshot,
@@ -18,6 +21,7 @@
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
+  import Modal from "./Modal.svelte";
 
   interface Props {
     opened: OpenedRepository;
@@ -32,6 +36,8 @@
     embedded?: boolean;
     /** 保存范围里的文件右键（或菜单键 / Shift+F10）。 */
     onFileContextMenu?: (path: string, kind: "tracked" | "untracked" | "ignored", point: { x: number; y: number }) => void;
+    /** R3 局部 Stash：传入时默认限定仅保存这些路径，不自动夹带未选中文件。 */
+    initialPaths?: string[] | null;
   }
 
   let {
@@ -45,14 +51,21 @@
     onOpenChanges,
     embedded = false,
     onFileContextMenu,
+    initialPaths = null,
   }: Props = $props();
 
   let includeUntracked = $state(false);
+  let stagedOnly = $state(false);
+  let keepIndex = $state(false);
+  let selectedPaths = $state<string[]>(untrack(() => (initialPaths && initialPaths.length > 0 ? [...initialPaths] : [])));
   let message = $state("");
   let stash = $state<StashState | null>(null);
   let applied = $state<StashApplyResult | null>(null);
+  let branched = $state<StashBranchResult | null>(null);
   let errorText = $state<string | null>(null);
   let busy = $state(false);
+  let branchPrompt = $state<{ record: StashRecord; name: string; error: string | null } | null>(null);
+  let branchInput = $state<HTMLInputElement | null>(null);
   /**
    * 读取状态与「读到为空」必须分开：读取失败时预览与记录都不可信，
    * 不能让摘要行停在「正在确认」、也不能把保存按钮说成「没有可保存的改动」。
@@ -108,8 +121,45 @@
     if (repo === seenRepo) return;
     seenRepo = repo;
     recordQuery = "";
+    branchPrompt = null;
+    branched = null;
     clearPreview();
   });
+
+  let seenInitialPathsKey = untrack(() => (initialPaths && initialPaths.length > 0 ? initialPaths.join("\0") : ""));
+  $effect(() => {
+    const nextKey = initialPaths && initialPaths.length > 0 ? initialPaths.join("\0") : "";
+    if (nextKey === seenInitialPathsKey) return;
+    seenInitialPathsKey = nextKey;
+    selectedPaths = initialPaths && initialPaths.length > 0 ? [...initialPaths] : [];
+  });
+
+  function currentStashOptions(): Pick<StashOptions, "stagedOnly" | "keepIndex" | "paths"> | undefined {
+    if (!stagedOnly && !keepIndex && selectedPaths.length === 0) return undefined;
+    return {
+      ...(stagedOnly ? { stagedOnly: true } : {}),
+      ...(keepIndex ? { keepIndex: true } : {}),
+      ...(selectedPaths.length > 0 ? { paths: selectedPaths } : {}),
+    };
+  }
+
+  function setStagedOnly(checked: boolean) {
+    stagedOnly = checked;
+    if (checked) {
+      includeUntracked = false;
+      keepIndex = false;
+    }
+  }
+
+  function setKeepIndex(checked: boolean) {
+    keepIndex = checked;
+    if (checked) stagedOnly = false;
+  }
+
+  function setIncludeUntracked(checked: boolean) {
+    includeUntracked = checked;
+    if (checked) stagedOnly = false;
+  }
 
   type ScopeKind = "tracked" | "untracked" | "ignored";
   /**
@@ -140,8 +190,15 @@
   let activeScope = $derived(scopes.find((scope) => scope.id === scopeChoice) ?? scopes[0] ?? null);
   let fileQuery = $state("");
   /** 主按钮写明这次会收起多少个文件：几千个时一眼就知道不是只保存了列出来的那些。 */
+  let willSaveCount = $derived(
+    preview
+      ? (preview.willSaveCount ?? (stagedOnly ? (preview.stagedCount ?? 0) : preview.trackedCount + (includeUntracked ? preview.untrackedCount : 0)))
+      : 0,
+  );
+  let stagedEmptyBlocker = $derived(Boolean(stagedOnly && preview && (preview.stagedCount ?? preview.willSaveCount ?? 0) === 0));
+  let canSaveNow = $derived(Boolean(preview?.canSave && !stagedEmptyBlocker));
   let saveLabel = $derived(
-    preview?.canSave ? `临时保存 ${preview.trackedCount + (includeUntracked ? preview.untrackedCount : 0)} 个文件` : "临时保存",
+    canSaveNow ? `临时保存 ${willSaveCount} 个文件` : "临时保存",
   );
   /** 摘要行按「读取中 / 读取失败 / 读到结果」三种状态说话，失败不冒充「正在确认」。 */
   let summaryText = $derived(
@@ -149,11 +206,21 @@
       ? stash
         ? "重新读取失败：下面仍是上次读到的范围，可能已经过期。"
         : "没有读到可保存的范围：读取失败，重新读取后才会给出结论。"
-      : (preview?.summary ?? "正在确认将保存的范围。"),
+      : stagedEmptyBlocker
+        ? "暂存区为空，无法使用「仅保存已暂存改动（--staged）」。请先暂存文件或关闭该选项。"
+        : (preview?.summary ?? "正在确认将保存的范围。"),
   );
   /** 保存按钮为什么不可用：读取失败与「没有可保存的改动」是两回事，标题要说清是哪一种。 */
   let saveBlockedReason = $derived(
-    disabled || busy ? BUSY_REASON : readFailed && !stash ? "还没读到可保存的范围，先重新读取" : !preview?.canSave ? "没有可保存的改动" : undefined,
+    disabled || busy
+      ? BUSY_REASON
+      : readFailed && !stash
+        ? "还没读到可保存的范围，先重新读取"
+        : stagedEmptyBlocker
+          ? "暂存区为空，无法执行 --staged"
+          : !preview?.canSave
+            ? "没有可保存的改动"
+            : undefined,
   );
   /** 键盘游标：清单是一个可聚焦的列表，↑/↓ 移动，菜单键或 Shift+F10 打开这一行的操作。 */
   let activeFile = $state(0);
@@ -191,6 +258,7 @@
     const repo = opened.summary.path;
     const generation = opened.generation;
     const include = includeUntracked;
+    const options = currentStashOptions();
     // 手动「重新读取」也走这条路径：不另起一条绕过代次校验的读取。
     reloadToken;
     let cancelled = false;
@@ -199,7 +267,9 @@
     readFailed = false;
     void (async () => {
       try {
-        const result = await api.stashState(repo, include, generation, nextId());
+        const result = options
+          ? await api.stashState(repo, include, generation, nextId(), options)
+          : await api.stashState(repo, include, generation, nextId());
         if (cancelled || opened.summary.path !== repo) return;
         stash = result;
         errorText = null;
@@ -244,7 +314,10 @@
   /** 写操作失败后按最新状态重读列表：失败提示之外，界面要反映仓库里真实存在的记录。 */
   async function reloadAfterFailure(repo: string) {
     try {
-      const fresh = await api.stashState(repo, includeUntracked, opened.generation, nextId());
+      const options = currentStashOptions();
+      const fresh = options
+        ? await api.stashState(repo, includeUntracked, opened.generation, nextId(), options)
+        : await api.stashState(repo, includeUntracked, opened.generation, nextId());
       if (opened.summary.path === repo) stash = fresh;
     } catch {
       // 重读失败不覆盖原有错误提示。
@@ -263,26 +336,78 @@
 
   function save() {
     const current = stash;
-    if (!current?.preview.canSave) return;
+    if (!current?.preview.canSave || stagedEmptyBlocker) return;
     const repo = opened.summary.path;
     const generation = opened.generation;
     const include = includeUntracked;
     const note = message;
+    const options = currentStashOptions();
     void withBusy(async () => {
       try {
         const result = await callWithStale(
-          (gen) => api.saveStash(repo, include, note, gen, nextId()),
+          (gen) =>
+            options
+              ? api.saveStash(repo, include, note, gen, nextId(), options)
+              : api.saveStash(repo, include, note, gen, nextId()),
           generation,
         );
         if (opened.summary.path !== repo) return;
         stash = result.state;
         applied = null;
+        branched = null;
         errorText = null;
         onSnapshot(result.state.snapshot);
         onNotice(result.note);
       } catch (error) {
         const failure = normalizeError(error);
         errorText = failure.message;
+        onFailure(failure);
+        await reloadAfterFailure(repo);
+      }
+    });
+  }
+
+  async function openBranchPrompt(record: StashRecord) {
+    branchPrompt = { record, name: "", error: null };
+    await tick();
+    branchInput?.focus();
+  }
+
+  function submitStashBranch() {
+    const prompt = branchPrompt;
+    if (!prompt || busy || disabled) return;
+    const name = prompt.name.trim();
+    if (!name) {
+      branchPrompt = { ...prompt, error: "请先填写合法的分支名称。" };
+      return;
+    }
+    const repo = opened.summary.path;
+    const generation = opened.generation;
+    void withBusy(async () => {
+      try {
+        const result = await callWithStale(
+          (gen) => api.stashBranch(repo, prompt.record.oid, name, gen, nextId()),
+          generation,
+        );
+        if (opened.summary.path !== repo) return;
+        branchPrompt = null;
+        applied = null;
+        branched = result;
+        errorText = null;
+        onSnapshot(result.snapshot);
+        onNotice(result.note);
+        if (!result.kept && expandedOid === prompt.record.oid) clearPreview();
+        const options = currentStashOptions();
+        stash = options
+          ? await api.stashState(repo, includeUntracked, result.generation, nextId(), options)
+          : await api.stashState(repo, includeUntracked, result.generation, nextId());
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (branchPrompt && branchPrompt.record.oid === prompt.record.oid) {
+          branchPrompt = { ...branchPrompt, error: failure.message };
+        } else {
+          errorText = failure.message;
+        }
         onFailure(failure);
         await reloadAfterFailure(repo);
       }
@@ -487,17 +612,57 @@
         <div class="stash-section-head">
           <h2 id="stash-new-title">保存当前改动</h2>
           <span class="spacer"></span>
-          <label class="switch">
+          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : undefined}>
             <input
               type="checkbox"
               checked={includeUntracked}
-              title={busy || disabled ? BUSY_REASON : undefined}
-              disabled={busy || disabled}
-              onchange={(event) => (includeUntracked = (event.currentTarget as HTMLInputElement).checked)}
+              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : undefined}
+              disabled={busy || disabled || stagedOnly}
+              onchange={(event) => setIncludeUntracked((event.currentTarget as HTMLInputElement).checked)}
             />
             包含未跟踪文件
           </label>
         </div>
+        <div class="stash-extra-options" role="group" aria-label="高级暂存选项">
+          <label class="switch" title="仅收起已暂存改动，工作区未暂存改动与未跟踪文件保持不动（与「包含未跟踪文件」「保留暂存区」互斥）">
+            <input
+              type="checkbox"
+              data-stash-staged-only
+              checked={stagedOnly}
+              disabled={busy || disabled}
+              onchange={(event) => setStagedOnly((event.currentTarget as HTMLInputElement).checked)}
+            />
+            仅保存已暂存改动（--staged）
+          </label>
+          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : "保存后保留已暂存改动在暂存区，仅收起未暂存改动"}>
+            <input
+              type="checkbox"
+              data-stash-keep-index
+              checked={keepIndex}
+              disabled={busy || disabled || stagedOnly}
+              onchange={(event) => setKeepIndex((event.currentTarget as HTMLInputElement).checked)}
+            />
+            保留已暂存改动在暂存区（--keep-index）
+          </label>
+        </div>
+        {#if stagedOnly}
+          <p class="hint stash-option-hint" data-stash-mutex-note>已启用 --staged：与「包含未跟踪文件」及「保留暂存区」互斥，仅收起暂存区内的改动。</p>
+        {:else if keepIndex}
+          <p class="hint stash-option-hint" data-stash-mutex-note>已启用 --keep-index：暂存区内的改动将保留在暂存区中，不会随工作区一并清空。</p>
+        {/if}
+        {#if selectedPaths.length > 0}
+          <div class="stash-selected-scope" data-stash-selected-paths role="status">
+            <Icon name="filter" size={13} />
+            <span>仅保存所选的 <strong>{selectedPaths.length}</strong> 个文件：{selectedPaths.slice(0, 4).join("、")}{selectedPaths.length > 4 ? ` 等 ${selectedPaths.length} 个` : ""}</span>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={busy || disabled}
+              onclick={() => (selectedPaths = [])}
+            >改为保存全部改动</button>
+          </div>
+        {/if}
         <p class="stash-summary" class:failed={readFailed} aria-busy={reading && !stash ? "true" : undefined}>
           {#if reading && !stash && !readFailed}<span class="spinner muted" aria-hidden="true"></span>{/if}
           <span>{summaryText}</span>
@@ -605,7 +770,7 @@
               if (event.key === "Enter") save();
             }}
           />
-          <button type="button" class="btn btn-primary" title={saveBlockedReason} disabled={disabled || busy || !preview?.canSave} onclick={save}>
+          <button type="button" class="btn btn-primary" title={saveBlockedReason} disabled={disabled || busy || !canSaveNow} onclick={save}>
             {#if busy}<span class="spinner"></span>{:else}<Icon name="archive" size={14} />{/if}
             {saveLabel}
           </button>
@@ -617,6 +782,22 @@
           <Icon name="alert-circle" size={15} />
           <span>{errorText}</span>
           <button type="button" class="btn btn-secondary btn-sm callout-action" data-stash-reload disabled={reading} title={reading ? "正在重新读取" : "按当前仓库状态重新读取可保存范围与已有记录"} onclick={reload}>重新读取</button>
+        </div>
+      {/if}
+      {#if branched}
+        <div class={`callout ${branched.conflicted ? "warn" : "ok"}`} role="status" data-stash-branch-result>
+          <Icon name={branched.conflicted ? "alert" : "check-circle"} size={15} />
+          <div class="callout-body">
+            <p>{branched.note}</p>
+            {#if branched.kept}<p>由于应用发生冲突，原临时保存记录 {shortOid(branched.oid)} 已保留。</p>{/if}
+            {#if branched.conflicted && branched.conflictPaths.length > 0}
+              <div class="row">
+                {#each branched.conflictPaths as path (path)}
+                  <button type="button" class="btn btn-secondary btn-sm" onclick={() => onOpenChanges(path)}>查看冲突 {path}</button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
       {/if}
       {#if applied}
@@ -699,6 +880,14 @@
                 <!-- 每条记录的动作都用次级按钮：弹窗里唯一的实心主按钮留给「临时保存」，
                      列表里逐行重复的高亮按钮会互相抢视线。 -->
                 <div class="stash-record-actions">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    data-stash-branch={record.oid}
+                    title={disabled || busy ? BUSY_REASON : "从该临时保存的原始基线创建并切换到新分支，同时应用此记录（git stash branch）"}
+                    disabled={disabled || busy}
+                    onclick={() => void openBranchPrompt(record)}
+                  >新建分支…</button>
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm"
@@ -792,6 +981,62 @@
       </section>
     </div>
   </div>
+  {#if branchPrompt}
+    <Modal
+      title="从临时保存新建分支"
+      titleId="stash-branch-title"
+      icon="branch"
+      size="sm"
+      description={`从记录 ${shortOid(branchPrompt.record.oid)} 的原始基线创建并切换新分支，同时应用该临时保存。`}
+      locked={busy}
+      lockedAction="创建分支"
+      onClose={() => { if (!busy) branchPrompt = null; }}
+    >
+      <form
+        class="stash-branch-form"
+        data-stash-branch-form
+        onsubmit={(event) => {
+          event.preventDefault();
+          submitStashBranch();
+        }}
+      >
+        <div class="form-group">
+          <label class="label" for="stash-branch-name">新分支名称</label>
+          <input
+            id="stash-branch-name"
+            class="input"
+            aria-label="新分支名称"
+            placeholder="例如 feature/from-stash"
+            autocomplete="off"
+            spellcheck="false"
+            disabled={busy}
+            bind:this={branchInput}
+            value={branchPrompt.name}
+            oninput={(event) => {
+              if (branchPrompt) branchPrompt = { ...branchPrompt, name: (event.currentTarget as HTMLInputElement).value, error: null };
+            }}
+          />
+        </div>
+        <p class="hint">
+          应用成功且无冲突时，按 Git 语义移除记录 <code>{shortOid(branchPrompt.record.oid)}</code>；若发生冲突则保留原记录并提示冲突文件。
+        </p>
+        {#if branchPrompt.error}
+          <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{branchPrompt.error}</span></div>
+        {/if}
+        <div class="stash-branch-actions">
+          <button type="button" class="btn btn-secondary" disabled={busy} onclick={() => (branchPrompt = null)}>取消</button>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            disabled={busy || disabled || !branchPrompt.name.trim()}
+          >
+            {#if busy}<span class="spinner"></span>{:else}<Icon name="branch" size={14} />{/if}
+            创建分支并应用
+          </button>
+        </div>
+      </form>
+    </Modal>
+  {/if}
   {#if confirmRecord}
     <ConfirmDialog
       title="删除临时保存"
@@ -810,3 +1055,37 @@
     />
   {/if}
 </section>
+
+<style>
+  .stash-extra-options {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-8) var(--space-16);
+  }
+  .stash-option-hint {
+    margin: 0;
+  }
+  .stash-selected-scope {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+    padding: var(--space-6) var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--accent-softer);
+    color: var(--fg);
+    font-size: var(--text-xs);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .stash-branch-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-12);
+  }
+  .stash-branch-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-8);
+  }
+</style>

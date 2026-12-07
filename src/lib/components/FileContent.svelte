@@ -98,6 +98,11 @@
     onSearchRepository?: (text: string) => void;
     /** 仓库相对路径 → 本机完整路径（右键「复制完整路径」）；远端仓库不传。 */
     toAbsolute?: (relative: string) => string;
+    /** R5 查看选中行历史（git log -L）。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
+    /** R9 在外部编辑器打开（仅本地仓库）。 */
+    onOpenExternalEditor?: (path: string, line: number | null) => void;
+    externalEditorDisabledReason?: string | null;
   }
 
   let {
@@ -129,6 +134,9 @@
     onCopyText,
     onSearchRepository,
     toAbsolute,
+    onLineHistory,
+    onOpenExternalEditor,
+    externalEditorDisabledReason = null,
   }: Props = $props();
 
   /** 与 components.css 的 --code-row-height 同步：虚拟窗口按它算，行号与代码同高。 */
@@ -1112,10 +1120,35 @@
     entries.push({ separator: true });
     entries.push({ heading: "Git" });
     entries.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: `${MODIFIER_LABEL === "⌘" ? "⌥" : "Alt"} B`, run: () => toggleBlame(no) });
+    if (onLineHistory) {
+      const selectedSpan = selectionLines("data-file-line");
+      const start = selectedSpan?.start ?? no;
+      const end = selectedSpan?.end ?? no;
+      entries.push({
+        id: "line-history",
+        label: start && end
+          ? (start === end ? `查看第 ${start} 行历史（git log -L）` : `查看第 ${start}–${end} 行历史（git log -L）`)
+          : "查看选中行历史（git log -L）",
+        icon: "history",
+        disabledReason: start && end ? undefined : "请在代码行上右键或先选中行范围",
+        run: () => {
+          if (start && end) onLineHistory?.(target, start, end, null);
+        },
+      });
+    }
     if (onFileHistory) entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
     if (onOpenDiff && primarySide) {
       const side = primarySide;
       entries.push({ id: "diff", label: side === "unstaged" ? "查看改动" : "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, side) });
+    }
+    if (onOpenExternalEditor || externalEditorDisabledReason) {
+      entries.push({
+        id: "external-editor",
+        label: "在外部编辑器打开",
+        icon: "code",
+        disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
+        run: () => onOpenExternalEditor?.(target, no),
+      });
     }
 
     entries.push({ separator: true });
@@ -1169,8 +1202,30 @@
     if (onFileHistory) {
       entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
     }
+    if (onLineHistory && content?.kind === "text" && !editing) {
+      const selectedSpan = selectionLines("data-file-line");
+      const at = selectedSpan ?? (() => {
+        const lineNo = hitLine ?? readingLine() ?? 1;
+        return { start: lineNo, end: lineNo };
+      })();
+      entries.push({
+        id: "line-history",
+        label: at.start === at.end ? `查看第 ${at.start} 行历史` : `查看第 ${at.start}–${at.end} 行历史`,
+        icon: "history",
+        run: () => onLineHistory?.(target, at.start, at.end, null),
+      });
+    }
     if (content?.kind === "text" && !editing) {
       entries.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", run: () => toggleBlame() });
+    }
+    if (onOpenExternalEditor || externalEditorDisabledReason) {
+      entries.push({
+        id: "external-editor",
+        label: "在外部编辑器打开",
+        icon: "code",
+        disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
+        run: () => onOpenExternalEditor?.(target, readingLine()),
+      });
     }
     if (entries.length > 0) entries.push({ separator: true });
     entries.push({ id: "copy", label: "复制路径", icon: "copy", run: () => void copyPath() });
@@ -1617,6 +1672,7 @@
         onClose={() => toggleBlame()}
         onOpenCommit={onOpenCommit}
         onCopy={onCopyText ? (text, label) => onCopyText?.(text, label) : undefined}
+        {onLineHistory}
       />
     {:else if isMarkdown && documentMode === "preview" && path}
       <!-- 普通打开 Markdown 默认进排版预览；源码仍是同一个工作区版本，切换不离开这个文件。 -->

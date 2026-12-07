@@ -6,6 +6,8 @@ import type { BranchInfo, MergeSession, OpenedRepository } from "../src/lib/type
 const mergeSession = vi.hoisted(() => vi.fn());
 const branchState = vi.hoisted(() => vi.fn());
 const mergePreview = vi.hoisted(() => vi.fn());
+const startMerge = vi.hoisted(() => vi.fn());
+const abortMerge = vi.hoisted(() => vi.fn());
 const conflictView = vi.hoisted(() => vi.fn());
 const resolveConflict = vi.hoisted(() => vi.fn());
 const completeMerge = vi.hoisted(() => vi.fn());
@@ -13,7 +15,7 @@ const openPath = vi.hoisted(() => vi.fn());
 const revealPath = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
-  api: { mergeSession, branchState, mergePreview, conflictView, resolveConflict, completeMerge, openPath, revealPath },
+  api: { mergeSession, branchState, mergePreview, startMerge, abortMerge, conflictView, resolveConflict, completeMerge, openPath, revealPath },
 }));
 
 import MergePanel, { clearConflictDrafts } from "../src/lib/components/MergePanel.svelte";
@@ -272,5 +274,146 @@ describe("合并面板：冲突文件右键与完成页", () => {
     await view.rerender({ ...props, opened: { ...opened, snapshot: { ...opened.snapshot, branch: { ...branch, ahead: 0 } } } });
     await vi.waitFor(() => expect(screen.getByLabelText("本次合并概览").textContent).toContain("已推送 · 与 origin/main 一致"));
     expect(screen.queryByRole("button", { name: "推送" })).toBeNull();
+  });
+
+  it("R2 快进条件下也可切换 --no-ff 与 Squash，选择 --no-ff 可编辑合并说明并执行非快进合并", async () => {
+    startMerge.mockReset();
+    completeMerge.mockReset();
+    mergeSession.mockResolvedValue(session({ operation: "none", canAbort: false, canContinue: false }));
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+        { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    mergePreview.mockResolvedValue({
+      generation: 4,
+      source: "feature",
+      target: "main",
+      targetIsCurrent: true,
+      canStart: true,
+      blocker: null,
+      fastForward: true,
+      conflictCheck: "clean",
+      incoming: 2,
+      outgoing: 0,
+      commits: [{ oid: "1".repeat(40), summary: "feat: one", authorName: "A", authoredAt: 1 }],
+      commitsTruncated: false,
+      files: [{ path: "src/a.ts", status: "modified", additions: 1, deletions: 0 }],
+      filesTotal: 1,
+      filesTruncated: false,
+      conflictPaths: [],
+      localPaths: [],
+      note: "可以直接快进。",
+      defaultMessage: "Merge branch 'feature' into main",
+    });
+    startMerge.mockResolvedValue(
+      session({
+        generation: 5,
+        operation: "merge",
+        unresolved: 0,
+        conflicts: [],
+        snapshot: opened.snapshot,
+      }),
+    );
+    completeMerge.mockResolvedValue({
+      operation: "merge",
+      oid: "e".repeat(40),
+      generation: 6,
+      summary: "已完成非快进合并。",
+      files: ["src/a.ts"],
+      snapshot: opened.snapshot,
+    });
+
+    renderPanel({ initialSource: "feature" });
+    await vi.waitFor(() => expect(document.querySelector('[data-merge-mode="merge"]')).toBeTruthy());
+
+    const noFfRadio = document.querySelector<HTMLButtonElement>('[data-merge-mode="merge"]')!;
+    const squashRadio = document.querySelector<HTMLButtonElement>('[data-merge-mode="squash"]')!;
+    expect(noFfRadio).toBeTruthy();
+    expect(squashRadio).toBeTruthy();
+
+    await fireEvent.click(noFfRadio);
+    await fireEvent.click(await screen.findByRole("button", { name: "编辑合并说明" }));
+    const msgInput = await screen.findByRole("textbox", { name: "合并说明" });
+    await fireEvent.input(msgInput, { target: { value: "Merge feature with --no-ff" } });
+    await fireEvent.click(screen.getByRole("button", { name: /创建合并提交|开始合并|合并/ }));
+
+    await vi.waitFor(() =>
+      expect(startMerge).toHaveBeenCalledWith("/repo", "feature", null, "merge", 4, 9),
+    );
+    await vi.waitFor(() =>
+      expect(completeMerge).toHaveBeenCalledWith("/repo", "Merge feature with --no-ff", 5, 9),
+    );
+  });
+
+  it("R2 压缩合并（Squash）无冲突时回调 onSquashDone；冲突会话支持全部解决后前往改动视图提交", async () => {
+    startMerge.mockReset();
+    abortMerge.mockReset();
+    mergeSession.mockResolvedValueOnce(session({ operation: "none", canAbort: false, canContinue: false }));
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+        { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    mergePreview.mockResolvedValue({
+      generation: 4,
+      source: "feature",
+      target: "main",
+      targetIsCurrent: true,
+      canStart: true,
+      blocker: null,
+      fastForward: false,
+      conflictCheck: "clean",
+      incoming: 2,
+      outgoing: 1,
+      commits: [{ oid: "1".repeat(40), summary: "feat: squash me", authorName: "A", authoredAt: 1 }],
+      commitsTruncated: false,
+      files: [{ path: "src/a.ts", status: "modified", additions: 1, deletions: 0 }],
+      filesTotal: 1,
+      filesTruncated: false,
+      conflictPaths: [],
+      localPaths: [],
+      note: "两条分支已分叉，可以合并。",
+      defaultMessage: "Merge branch 'feature' into main",
+    });
+    startMerge.mockResolvedValue(
+      session({
+        generation: 5,
+        operation: "none",
+        canAbort: false,
+        canContinue: false,
+        squashed: true,
+        squashMessage: "Squashed commit of the following:\n\nfeat: squash me",
+        conflicts: [],
+        unresolved: 0,
+        snapshot: opened.snapshot,
+      }),
+    );
+    const onSquashDone = vi.fn();
+    renderPanel({ initialSource: "feature", onSquashDone });
+
+    await vi.waitFor(() => expect(document.querySelector('[data-merge-mode="squash"]')).toBeTruthy());
+    await fireEvent.click(document.querySelector('[data-merge-mode="squash"]')!);
+    await fireEvent.click(screen.getByRole("button", { name: /压缩合并/ }));
+
+    await vi.waitFor(() =>
+      expect(startMerge).toHaveBeenCalledWith("/repo", "feature", null, "squash", 4, 9),
+    );
+    expect(onSquashDone).toHaveBeenCalledWith("Squashed commit of the following:\n\nfeat: squash me");
+
+    // 渲染已解决全部冲突的 squash 会话，支持前往改动视图提交。
+    document.body.innerHTML = "";
+    mergeSession.mockResolvedValue(session({ operation: "squash", unresolved: 0, conflicts: [] }));
+    const onSquashDone2 = vi.fn();
+    renderPanel({ onSquashDone: onSquashDone2 });
+    const gotoBtn = await screen.findByRole("button", { name: /前往改动视图提交/ });
+    await fireEvent.click(gotoBtn);
+    expect(onSquashDone2).toHaveBeenCalledTimes(1);
   });
 });

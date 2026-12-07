@@ -4,13 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTextDiff } from "../src/lib/diff";
 import { hasCommitSummary } from "../src/lib/ui";
 import CommitDraft, {
+  DEFAULT_COMMIT_OPTIONS,
   MESSAGE_HEIGHT_COMPACT,
   MESSAGE_HEIGHT_DEFAULT,
   MESSAGE_HEIGHT_MAX,
   MESSAGE_HEIGHT_MIN,
+  appendCoAuthor,
   applyConventionalPrefix,
+  applyFixupPrefix,
   clampMessageHeight,
+  countActiveCommitOptions,
   extractConventionalPrefixes,
+  isIdentityOrSigningError,
 } from "../src/lib/components/CommitDraft.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 
@@ -868,5 +873,157 @@ describe("并排差异", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("R4 提交选项与写作辅助", () => {
+  it("纯函数工具正确统计激活项、追加 Co-authored-by、应用 fixup!/squash! 并识别身份/签名错误", () => {
+    expect(countActiveCommitOptions(DEFAULT_COMMIT_OPTIONS)).toBe(0);
+    expect(
+      countActiveCommitOptions({ signoff: true, gpgSign: "sign", allowEmpty: true, noVerify: true }),
+    ).toBe(4);
+
+    const first = appendCoAuthor("feat: init", "Alice", "alice@example.com");
+    expect(first).toBe("feat: init\n\nCo-authored-by: Alice <alice@example.com>");
+    // 去重不重复追加同一共同作者。
+    expect(appendCoAuthor(first, "Alice", "alice@example.com")).toBe(first);
+    const second = appendCoAuthor(first, "Bob", "bob@example.com");
+    expect(second).toContain("Co-authored-by: Alice <alice@example.com>\nCo-authored-by: Bob <bob@example.com>");
+
+    expect(applyFixupPrefix("", "fixup!", "feat: login")).toBe("fixup! feat: login");
+    expect(applyFixupPrefix("old line\n\nbody text", "squash!", "fix: cache")).toBe(
+      "squash! fix: cache\n\nbody text",
+    );
+
+    expect(isIdentityOrSigningError("请先配置 user.name 和 user.email")).toBe(true);
+    expect(isIdentityOrSigningError("gpg failed to sign the data")).toBe(true);
+    expect(isIdentityOrSigningError("普通钩子退出码 1")).toBe(false);
+  });
+
+  it("提交选项栏默认折叠且无额外 input；展开后支持 signoff、签名策略、--allow-empty 与 --no-verify 警示与提交后自动复位", async () => {
+    let opts = { ...DEFAULT_COMMIT_OPTIONS };
+    const onOptionsChange = vi.fn((next) => {
+      opts = next;
+    });
+    const view = renderDraft({
+      paths: [],
+      value: "chore: empty trigger",
+      options: opts,
+      onOptionsChange,
+    });
+
+    // 默认折叠：不增加输入控件，暂存区为空时提交按钮禁用。
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+    expect((screen.getByRole("button", { name: "提交到本地" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 展开选项栏，勾选 --allow-empty 与 --no-verify，调整签名策略。
+    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    expect(document.querySelector("[data-commit-options-panel]")).toBeTruthy();
+
+    await fireEvent.click(document.querySelector("[data-commit-opt-allow-empty]")!);
+    expect(onOptionsChange).toHaveBeenLastCalledWith(expect.objectContaining({ allowEmpty: true }));
+    await view.rerender({
+      branch: "feature/ui",
+      scope: "提交到 feature/ui · 0 个已暂存文件",
+      paths: [],
+      value: "chore: empty trigger",
+      disabled: false,
+      options: opts,
+      onInput: view.onInput,
+      onBlur: () => {},
+      onCommit: view.onCommit,
+      onScope: () => {},
+      onOptionsChange,
+    });
+    expect((screen.getByRole("button", { name: "提交到本地" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(document.querySelector("[data-commit-allow-empty-note]")).toBeTruthy();
+
+    await fireEvent.click(document.querySelector("[data-commit-opt-noverify]")!);
+    await view.rerender({
+      branch: "feature/ui",
+      scope: "提交到 feature/ui · 0 个已暂存文件",
+      paths: [],
+      value: "chore: empty trigger",
+      disabled: false,
+      options: opts,
+      onInput: view.onInput,
+      onBlur: () => {},
+      onCommit: view.onCommit,
+      onScope: () => {},
+      onOptionsChange,
+    });
+    // 折叠选项栏后，--no-verify 风险横幅仍持续可见。
+    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+    expect(document.querySelector("[data-commit-noverify-warning]")).toBeTruthy();
+
+    // 模拟一次提交开始到成功完成：--no-verify 自动复位为 false。
+    await view.rerender({
+      branch: "feature/ui",
+      scope: "提交到 feature/ui · 0 个已暂存文件",
+      paths: [],
+      value: "chore: empty trigger",
+      disabled: true,
+      busy: "commit",
+      options: opts,
+      onInput: view.onInput,
+      onBlur: () => {},
+      onCommit: view.onCommit,
+      onScope: () => {},
+      onOptionsChange,
+    });
+    await view.rerender({
+      branch: "feature/ui",
+      scope: "提交到 feature/ui · 0 个已暂存文件",
+      paths: [],
+      value: "",
+      disabled: false,
+      busy: null,
+      error: null,
+      options: opts,
+      onInput: view.onInput,
+      onBlur: () => {},
+      onCommit: view.onCommit,
+      onScope: () => {},
+      onOptionsChange,
+    });
+    expect(onOptionsChange).toHaveBeenLastCalledWith(expect.objectContaining({ noVerify: false }));
+  });
+
+  it("支持共同作者面板、fixup!/squash! 辅助、模板重载警示以及身份/签名失败时直达 Git 配置", async () => {
+    const onReloadTemplate = vi.fn();
+    const onOpenGitConfig = vi.fn();
+    const { onInput } = renderDraft({
+      value: "feat: demo",
+      recentMessages: [{ oid: "1234567890", summary: "fix: auth token", authorName: "Alice", authorEmail: "alice@example.com" }],
+      templateWarning: "commit.template 指向的文件不存在，已保留默认空草稿。",
+      onReloadTemplate,
+      error: "未配置 Git 提交者姓名（user.name）与邮箱（user.email）",
+      onOpenGitConfig,
+    });
+
+    // 非阻断模板警告可见且可点击重新载入。
+    expect(document.querySelector("[data-template-warning]")?.textContent).toContain("commit.template");
+    await fireEvent.focus(message());
+    await fireEvent.click(document.querySelector("[data-reload-template]")!);
+    expect(onReloadTemplate).toHaveBeenCalledTimes(1);
+
+    // 共同作者子面板支持点击近期作者快捷插入。
+    await fireEvent.click(document.querySelector("[data-coauthor-toggle]")!);
+    expect(document.querySelector("[data-coauthor-panel]")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Alice" }));
+    expect(onInput).toHaveBeenLastCalledWith("feat: demo\n\nCo-authored-by: Alice <alice@example.com>");
+
+    // fixup! / squash! 子面板支持切换前缀类型并写入首行。
+    await fireEvent.click(document.querySelector("[data-fixup-toggle]")!);
+    expect(document.querySelector("[data-fixup-panel]")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "squash!" }));
+    await fireEvent.click(screen.getByRole("button", { name: /fix: auth token/ }));
+    expect(onInput).toHaveBeenLastCalledWith("squash! fix: auth token");
+
+    // 身份或签名错误就地提供「打开 Git 配置」入口。
+    const gitCfgBtn = screen.getByRole("button", { name: "打开 Git 配置" });
+    await fireEvent.click(gitCfgBtn);
+    expect(onOpenGitConfig).toHaveBeenCalledTimes(1);
   });
 });

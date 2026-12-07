@@ -21,6 +21,7 @@
     type BlameGroup,
   } from "../blame";
   import { normalizeError } from "../errors";
+  import { selectionLines } from "../find-seed";
   import { portal } from "../portal";
   import { createHighlight } from "../syntax/highlight.svelte";
   import { effectiveLanguage } from "../syntax/prefs.svelte";
@@ -55,6 +56,8 @@
     onOpenCommit?: (oid: string) => void;
     onCopy?: (text: string, label: string) => void;
     onFileHistory?: (path: string) => void;
+    /** R5 查看选中行历史（git log -L）。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
     /** 嵌在文件视图里：外层已经有文件标题，这里不再重复路径。 */
     embedded?: boolean;
   }
@@ -72,6 +75,7 @@
     onOpenCommit,
     onCopy,
     onFileHistory,
+    onLineHistory,
     embedded = false,
   }: Props = $props();
 
@@ -215,11 +219,17 @@
 
   /* ---------- 当前行与同提交高亮 ---------- */
   let cursor = $state<number | null>(null);
+  let rangeAnchor = $state<number | null>(null);
   let hoverCommit = $state<number | null>(null);
   let cursorGroup = $derived(cursor !== null ? (owner[cursor] ?? -1) : -1);
   let cursorCommit = $derived(cursorGroup >= 0 ? groups[cursorGroup].commit : null);
   let focusCommit = $derived(hoverCommit ?? cursorCommit);
   let current = $derived(cursorCommit !== null ? (commits[cursorCommit] ?? null) : null);
+  let selectedRange = $derived.by<{ start: number; end: number } | null>(() => {
+    if (cursor === null) return null;
+    if (rangeAnchor === null) return { start: cursor, end: cursor };
+    return { start: Math.min(rangeAnchor, cursor), end: Math.max(rangeAnchor, cursor) };
+  });
 
   function restore(target: Level) {
     const host = scroller;
@@ -554,12 +564,45 @@
     }
   }
 
-  function pickLine(no: number) {
+  function pickLine(no: number, shiftKey = false) {
     // 拖选代码时不改当前行：复制一段代码是常见操作。
     const selection = window.getSelection?.();
-    if (selection && !selection.isCollapsed && selection.toString().length > 0) return;
-    cursor = no;
+    if (!shiftKey && selection && !selection.isCollapsed && selection.toString().length > 0) return;
+    if (shiftKey && cursor !== null) {
+      rangeAnchor ??= cursor;
+      cursor = no;
+    } else {
+      rangeAnchor = null;
+      cursor = no;
+    }
     if (card && card.commit !== (groups[owner[no] ?? -1]?.commit ?? -1)) closeCard();
+  }
+
+  function openLineContextMenu(event: MouseEvent, no: number) {
+    if (!onLineHistory && !onOpenCommit && !onCopy) return;
+    event.preventDefault();
+    const domSpan = selectionLines("data-line");
+    const span = domSpan ?? (selectedRange && no >= selectedRange.start && no <= selectedRange.end ? selectedRange : { start: no, end: no });
+    const at = owner[no] ?? -1;
+    const commit = at >= 0 ? commits[groups[at].commit] : null;
+    const entries: ContextMenuEntry[] = [];
+    if (onLineHistory) {
+      entries.push({
+        id: "line-history",
+        label: span.start === span.end ? `查看第 ${span.start} 行历史（git log -L）` : `查看第 ${span.start}–${span.end} 行历史（git log -L）`,
+        icon: "history",
+        run: () => onLineHistory?.(level.path, span.start, span.end, level.revision),
+      });
+    }
+    if (commit && !commit.uncommitted && onOpenCommit) {
+      entries.push({ id: "open-commit", label: `在历史中查看 ${commit.oid.slice(0, 7)}`, icon: "commit", run: () => onOpenCommit?.(commit.oid) });
+    }
+    if (commit && !commit.uncommitted && onCopy) {
+      entries.push({ id: "copy-oid", label: "复制提交号", icon: "copy", run: () => onCopy?.(commit.oid, "提交号") });
+    }
+    if (entries.length > 0) {
+      menu = { x: event.clientX, y: event.clientY, entries, label: `第 ${no} 行的追溯操作` };
+    }
   }
 
   // 悬停卡片跟着锚点会乱跳：滚动时收起（固定卡片留着，它说明的是选中的那一行）。
@@ -765,12 +808,13 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 class="blame-line"
-                class:cursor={cursor === no}
+                class:cursor={cursor === no || Boolean(selectedRange && no >= selectedRange.start && no <= selectedRange.end)}
                 class:same={focusCommit !== null && commitIndex === focusCommit}
                 class:start={at >= 0 && groups[at].start === no && no > 1}
                 data-line={no}
                 style={`top:${(no - 1) * rowHeight}px`}
-                onclick={() => pickLine(no)}
+                onclick={(event) => pickLine(no, event.shiftKey)}
+                oncontextmenu={(event) => openLineContextMenu(event, no)}
               >
                 <span class="blame-no">{no}</span>
                 <span class="blame-code">{#each segmentsAt(no - 1) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span>
@@ -804,6 +848,18 @@
             <button type="button" class="btn btn-ghost btn-sm" title={reason ?? "在这次改动之前的版本上继续追溯这一行（P）"} disabled={reason !== null} onclick={() => cursor !== null && goPrior(cursor)}>
               <Icon name="history" size={13} /><span class="label">追溯此前版本</span>
             </button>
+            {#if onLineHistory && selectedRange}
+              {@const span = selectedRange}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-blame-line-history
+                title={span.start === span.end ? `查看第 ${span.start} 行历史（git log -L）` : `查看第 ${span.start}–${span.end} 行历史（git log -L）`}
+                onclick={() => onLineHistory?.(level.path, span.start, span.end, level.revision)}
+              >
+                <Icon name="history" size={13} /><span class="label">{span.start === span.end ? "此行历史" : `${span.start}–${span.end} 行历史`}</span>
+              </button>
+            {/if}
             {#if onOpenCommit}
               <button type="button" class="btn btn-ghost btn-sm" title="在历史中打开这个提交（H）" onclick={() => onOpenCommit?.(current.oid)}><Icon name="commit" size={13} /><span class="label">在历史中查看</span></button>
             {/if}

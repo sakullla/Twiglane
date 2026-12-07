@@ -17,6 +17,8 @@
     returnFocus?: HTMLElement | null;
     /** 保存范围里的文件右键（或菜单键 / Shift+F10）：由外壳给出与改动列表一致的文件操作。 */
     onFileContextMenu?: (path: string, kind: "tracked" | "untracked" | "ignored", point: { x: number; y: number }) => void;
+    /** 局部 Stash（R3）：从改动列表选中单个或多个文件打开时限定保存路径范围。 */
+    initialPaths?: string[] | null;
   }
 
   let {
@@ -30,6 +32,7 @@
     onNotice,
     onOpenChanges,
     onFileContextMenu,
+    initialPaths = null,
     returnFocus = null,
   }: Props = $props();
 </script>
@@ -53,6 +56,7 @@
     {onNotice}
     {onOpenChanges}
     {onFileContextMenu}
+    {initialPaths}
     embedded
   />
   {#snippet footer()}

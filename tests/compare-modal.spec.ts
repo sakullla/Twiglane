@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   compareFiles: vi.fn(),
   compareFileDiff: vi.fn(),
   repoHeads: vi.fn(),
+  resolveRevision: vi.fn(),
 }));
 
 vi.mock("../src/lib/api", () => ({
@@ -596,5 +597,48 @@ describe("分支弹层与分支管理页的「与当前分支对比」入口", (
     expect(writingCompare.getAttribute("aria-disabled")).toBe("true");
     expect(writingCompare.getAttribute("title")).toBeTruthy();
     finishSwitch({ generation: 5, branches: sampleBranches, snapshot: makeOpened().snapshot });
+  });
+
+  it("R5/R11：支持在引用选择器中解析任意提交 OID（git rev-parse）对比，并提供进入审阅工作台入口", async () => {
+    const OID_COMMIT = "9".repeat(40);
+    mocks.resolveRevision.mockResolvedValueOnce({
+      generation: 4,
+      input: "9999999",
+      oid: OID_COMMIT,
+      summary: "fix: arbitrary commit",
+      authorName: "Alice",
+      authoredAt: 1_700_000_000,
+    });
+    const onOpenReview = vi.fn();
+
+    render(CompareModal, {
+      props: {
+        opened: makeOpened(),
+        initialBase: { kind: "local", name: "main", oid: OID_MAIN },
+        initialHead: null,
+        nextId: () => 25,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+        onOpenReview,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "目标引用" }));
+    const dialog = await screen.findByRole("dialog", { name: "选择目标引用" });
+    const searchInput = within(dialog).getByRole("combobox");
+    await fireEvent.input(searchInput, { target: { value: "9999999" } });
+
+    const resolveBtn = await within(dialog).findByRole("button", { name: /解析.*9999999|按提交号/ });
+    await fireEvent.click(resolveBtn);
+
+    await waitFor(() => expect(mocks.resolveRevision).toHaveBeenCalledWith("/repo", "9999999", 4, 25));
+    await waitFor(() => expect(mocks.compareFiles).toHaveBeenCalledWith("/repo", OID_MAIN, OID_COMMIT, 4, 25));
+
+    const reviewBtn = await screen.findByRole("button", { name: /在审阅工作台打开|本地审阅/ });
+    await fireEvent.click(reviewBtn);
+    expect(onOpenReview).toHaveBeenCalledWith(
+      expect.objectContaining({ oid: OID_MAIN }),
+      expect.objectContaining({ kind: "commit", oid: OID_COMMIT }),
+    );
   });
 });

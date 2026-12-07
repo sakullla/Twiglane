@@ -1,7 +1,7 @@
 <script module lang="ts">
-  import type { PullIntegration } from "../types";
+  import type { MergeMode, PullIntegration } from "../types";
 
-  export type MergeMode = "merge" | "ff-only" | "rebase";
+  export type { MergeMode };
 
   /**
    * 分叉拉取（R2）：快进拉取因分叉失败后打开合并窗口时，由外壳经 MergeModal 提供。
@@ -169,12 +169,12 @@
   });
 
   let ready = $derived(Boolean(preview && preview.source === source && preview.target === target));
-  /** 目标上没有来源缺少的提交：只能快进，合并与变基都没有意义，方式选择整块不出现。 */
+  /** 目标上没有来源缺少的提交：可快进，同时也允许选择 --no-ff 强制合并提交或 Squash 压缩合并。 */
   let ffOnly = $derived(Boolean(ready && preview?.fastForward));
   /** 变基只改写当前分支：目标不是当前分支时这个选择不成立，不作为可选项。 */
   let rebaseReady = $derived(Boolean(current) && target === current);
   let hasContent = $derived(Boolean(ready && preview && preview.incoming > 0));
-  let showMethod = $derived(Boolean(ready && preview && preview.incoming > 0 && preview.canStart && !ffOnly));
+  let showMethod = $derived(Boolean(ready && preview && preview.incoming > 0 && preview.canStart));
   /** 每种结论只给一句“下一步”，底部主操作和当前选择是同一件事。 */
   let nextStep = $derived.by(() => {
     if (previewError) return "重试检查不会修改任何文件；检查通过前，底部主操作保持不可用。";
@@ -182,7 +182,13 @@
     if (!preview.canStart) {
       return preview.blocker === "dirty" ? null : "按上面的原因调整选择；修正后会自动重新检查。";
     }
-    if (ffOnly) return `开始后会把 ${preview.target} 直接快进到 ${preview.source}，不产生合并记录，也不会推送。`;
+    if (mode === "squash") {
+      return preview.conflictCheck === "conflicts"
+        ? `开始后会尝试压缩合并，请先解决 ${preview.conflictPaths.length} 个文件中的冲突，再前往改动视图显式提交。`
+        : `开始后会把 ${preview.source} 的净改动汇总到 ${preview.target} 的暂存区，不会自动创建提交，也不会推送。`;
+    }
+    if (ffOnly && mode === "ff-only") return `开始后会把 ${preview.target} 直接快进到 ${preview.source}，不产生合并记录，也不会推送。`;
+    if (ffOnly && mode === "merge") return `开始后会以 --no-ff 强制创建保留双父节点的合并提交，不会推送。`;
     if (preview.conflictCheck === "conflicts") {
       return `开始后逐处解决 ${preview.conflictPaths.length} 个文件里的冲突，全部解决后才能完成。`;
     }
@@ -409,25 +415,63 @@
       {/if}
     </section>
 
-    <!-- ③ 方式与说明：分叉时一行选完；快进只有一句结论。 -->
-    {#if ready && preview && preview.incoming > 0 && preview.canStart && ffOnly}
-      <section class="ms-method" aria-label="合并方式与说明">
-        <span class="merge-options-ff"><Icon name="arrow-right" size={13} />快进：直接前移 {preview.target}，不产生合并记录</span>
-      </section>
-    {:else if showMethod}
+    <!-- ③ 方式与说明：快进与分叉均提供完整模式选择（--no-ff / Squash / 快进或变基）。 -->
+    {#if showMethod && preview}
       <section class="ms-method" aria-label="合并方式与说明">
         <span class="ms-row-label">方式</span>
         <div class="ms-seg" role="radiogroup" aria-label="方式">
-          <button type="button" role="radio" aria-checked={mode !== "rebase"} data-pull-option="merge" title={blocked ? BUSY_REASON : "保留两边的历史，多一条合并记录"} disabled={blocked} onclick={() => onMode("merge")}>
-            {pullActive ? "合并上游（创建合并提交）" : "创建合并提交"}{#if !pullActive}<span class="merge-mode-tag">推荐</span>{/if}
-            {#if pullActive && configIntegration === "merge"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
-          </button>
-          <button type="button" role="radio" aria-checked={mode === "rebase"} aria-label={pullActive ? "变基到上游" : "变基"} data-pull-option="rebase" title={blocked ? BUSY_REASON : rebaseReady ? "把当前分支的提交接到来源之后，历史保持一条直线，会改写当前分支" : `变基只改写当前分支，请先把目标设为当前分支${current ? `（${current}）` : ""}`} disabled={blocked || !rebaseReady} onclick={() => onMode("rebase")}>
-            {pullActive ? "变基到上游" : "变基"}
-            {#if pullActive && configIntegration === "rebase"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
+          {#if ffOnly}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "ff-only"}
+              data-merge-mode="ff-only"
+              title={blocked ? BUSY_REASON : `直接把 ${preview.target} 快进到 ${preview.source}，不产生合并提交`}
+              disabled={blocked}
+              onclick={() => onMode("ff-only")}
+            >
+              快进<span class="merge-mode-tag">推荐</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "merge"}
+              data-merge-mode="merge"
+              title={blocked ? BUSY_REASON : "强制创建保留双父节点的合并提交（--no-ff）"}
+              disabled={blocked}
+              onclick={() => onMode("merge")}
+            >
+              强制创建合并提交（--no-ff）
+            </button>
+          {:else}
+            <button type="button" role="radio" aria-checked={mode === "merge"} data-pull-option="merge" data-merge-mode="merge" title={blocked ? BUSY_REASON : "保留两边的历史，多一条合并记录"} disabled={blocked} onclick={() => onMode("merge")}>
+              {pullActive ? "合并上游（创建合并提交）" : "创建合并提交"}{#if !pullActive}<span class="merge-mode-tag">推荐</span>{/if}
+              {#if pullActive && configIntegration === "merge"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
+            </button>
+            <button type="button" role="radio" aria-checked={mode === "rebase"} aria-label={pullActive ? "变基到上游" : "变基"} data-pull-option="rebase" data-merge-mode="rebase" title={blocked ? BUSY_REASON : rebaseReady ? "把当前分支的提交接到来源之后，历史保持一条直线，会改写当前分支" : `变基只改写当前分支，请先把目标设为当前分支${current ? `（${current}）` : ""}`} disabled={blocked || !rebaseReady} onclick={() => onMode("rebase")}>
+              {pullActive ? "变基到上游" : "变基"}
+              {#if pullActive && configIntegration === "rebase"}<span class="pd-tag" data-pull-config>与仓库配置一致</span>{/if}
+            </button>
+          {/if}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mode === "squash"}
+            data-merge-mode="squash"
+            title={blocked ? BUSY_REASON : "将来源分支的净改动汇总到当前分支的暂存区，不自动创建提交，也不记录合并父指针"}
+            disabled={blocked}
+            onclick={() => onMode("squash")}
+          >
+            压缩合并（Squash）
           </button>
         </div>
-        {#if mode === "rebase"}
+        {#if mode === "ff-only" && ffOnly}
+          <span class="merge-options-ff"><Icon name="arrow-right" size={13} />快进：直接前移 {preview.target}，不产生合并记录</span>
+        {:else if mode === "squash"}
+          <p class="merge-mode-note" data-squash-note title="压缩合并会将来源分支的净改动汇总到暂存区，不会自动创建提交，也不记录合并父指针，确认后回到改动视图审核并显式提交。">
+            <Icon name="info" size={13} /><span>将来源分支的净改动汇总到当前分支暂存区，不会自动创建提交，也不记录合并父指针；确认后回到改动视图审核并显式提交。</span>
+          </p>
+        {:else if mode === "rebase" && !ffOnly}
           <p class="merge-mode-note warn" title={`将改写当前分支上尚未进入 ${source} 的提交。远程不会改变，也不会推送。`}>
             <Icon name="alert" size={13} /><span class="truncate">将改写当前分支上尚未进入 {source} 的提交，不会推送。</span>
           </p>

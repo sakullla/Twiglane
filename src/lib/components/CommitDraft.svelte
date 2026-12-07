@@ -1,4 +1,6 @@
 <script module lang="ts">
+  import type { CommitGpgSign, CommitOptions } from "../types";
+
   /** 说明框高度（px）：可拖动提交区上沿调整，记在本机，重启后保持。 */
   export const MESSAGE_HEIGHT_DEFAULT = 112;
   export const MESSAGE_HEIGHT_MIN = 56;
@@ -7,11 +9,70 @@
   export const MESSAGE_HEIGHT_COMPACT = 36;
   const STORAGE_KEY = "twiglane.commitMessageHeight";
 
+  export const DEFAULT_COMMIT_OPTIONS: CommitOptions = {
+    signoff: false,
+    gpgSign: "default",
+    allowEmpty: false,
+    noVerify: false,
+  };
+
   export interface RecentCommitMessage {
     oid: string;
     summary: string;
     /** 完整提交说明（含正文）；缺省时退回 summary。 */
     message?: string;
+    authorName?: string;
+    authorEmail?: string;
+  }
+
+  export interface CommitAuthorSuggestion {
+    name: string;
+    email: string;
+  }
+
+  export function countActiveCommitOptions(options?: CommitOptions | null): number {
+    if (!options) return 0;
+    let count = 0;
+    if (options.signoff) count += 1;
+    if (options.gpgSign && options.gpgSign !== "default") count += 1;
+    if (options.allowEmpty) count += 1;
+    if (options.noVerify) count += 1;
+    return count;
+  }
+
+  /** 按 Git 尾行规范插入 `Co-authored-by: Name <email>`，已存在同条时不重复追加。 */
+  export function appendCoAuthor(current: string, name: string, email: string): string {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().replace(/^<|>$/g, "");
+    if (!cleanName || !cleanEmail) return current;
+    const trailer = `Co-authored-by: ${cleanName} <${cleanEmail}>`;
+    const normalized = current.replace(/\r\n/g, "\n");
+    const lines = normalized.split("\n");
+    if (lines.some((line) => line.trim().toLowerCase() === trailer.toLowerCase())) {
+      return current;
+    }
+    const trimmedEnd = normalized.replace(/\s+$/u, "");
+    if (!trimmedEnd) return `\n\n${trailer}`;
+    const trimmedLines = trimmedEnd.split("\n");
+    const lastLine = trimmedLines[trimmedLines.length - 1] ?? "";
+    // 只有不在首行（首行可能是 `feat: ...` 等规范提交前缀）且符合 Git trailer 形态时，才紧跟上一行续写；否则空一行开启 trailer 段。
+    const looksLikeTrailer = trimmedLines.length > 1 && /^[A-Za-z][A-Za-z0-9-]+:\s+\S/.test(lastLine.trim());
+    return looksLikeTrailer ? `${trimmedEnd}\n${trailer}` : `${trimmedEnd}\n\n${trailer}`;
+  }
+
+  /** 在提交说明首行生成或替换规范 `fixup!` / `squash!` 前缀（配合交互式变基 autosquash）。 */
+  export function applyFixupPrefix(current: string, kind: "fixup!" | "squash!", targetSummary: string): string {
+    const cleanTarget = targetSummary.trim().replace(/^(?:fixup!|squash!)\s+/i, "");
+    if (!cleanTarget) return current;
+    const newline = current.indexOf("\n");
+    const rest = newline === -1 ? "" : current.slice(newline);
+    return `${kind} ${cleanTarget}${rest}`;
+  }
+
+  /** 判断提交失败是否与 Git 身份（user.name / user.email）或签名配置有关，用于展示直达「打开 Git 配置」入口。 */
+  export function isIdentityOrSigningError(error: string | null): boolean {
+    if (!error) return false;
+    return /签名失败|user\.name|user\.email|提交身份|作者身份|未配置.*身份|gpg|signingkey|commit\.gpgsign/i.test(error);
   }
 
   export const DEFAULT_CONVENTIONAL_PREFIXES = ["feat:", "fix:", "refactor:", "docs:", "chore:"] as const;
@@ -124,6 +185,20 @@
     canAmend?: boolean;
     /** 触发修订最近提交（Amend）预览与确认流。 */
     onAmend?: () => void;
+    /** R4 单次提交选项（--signoff / 签名策略 / --allow-empty / --no-verify）。 */
+    options?: CommitOptions;
+    /** 提交选项变化回调。 */
+    onOptionsChange?: (next: CommitOptions) => void;
+    /** 旧版远端组件不支持新增提交参数时的禁用说明。 */
+    optionsDisabledReason?: string | null;
+    /** R4 commit.template 读取失败/超限时的非阻塞提示。 */
+    templateWarning?: string | null;
+    /** R4 重新载入 commit.template 回调。 */
+    onReloadTemplate?: () => void | Promise<void>;
+    /** R4 Co-authors 候选作者列表（来自近期提交）。 */
+    recentAuthors?: CommitAuthorSuggestion[];
+    /** R4 / R8 提交身份或签名报错时直达「设置 → Git 配置」的入口。 */
+    onOpenGitConfig?: () => void;
     /** 溢出菜单内容：由外壳注入，参数用来收起菜单并把焦点还给「更多」按钮。 */
     overflow?: Snippet<[() => void]>;
   }
@@ -148,6 +223,13 @@
     onLoadRecentMessages,
     canAmend = false,
     onAmend,
+    options,
+    onOptionsChange,
+    optionsDisabledReason = null,
+    templateWarning = null,
+    onReloadTemplate,
+    recentAuthors = [],
+    onOpenGitConfig,
     overflow,
   }: Props = $props();
 
@@ -192,13 +274,103 @@
   let recentSource = $derived((loadedRecent ?? recentMessages ?? []).slice(0, 10));
   let hasHistoryEntry = $derived(Boolean(onLoadRecentMessages || (recentMessages && recentMessages.length > 0)));
   let prefixes = $derived(extractConventionalPrefixes(recentSource));
+  let activeOptions = $derived<CommitOptions>(options ?? DEFAULT_COMMIT_OPTIONS);
+  let activeOptionCount = $derived(countActiveCommitOptions(activeOptions));
+  let optionsOpen = $state(false);
+  let coAuthorOpen = $state(false);
+  let coAuthorName = $state("");
+  let coAuthorEmail = $state("");
+  let fixupOpen = $state(false);
+  let fixupKind = $state<"fixup!" | "squash!">("fixup!");
+  let fixupLoading = $state(false);
+  let fixupError = $state<string | null>(null);
   let committing = $derived(busy === "commit" || busy === "commit-push");
   let retryingPush = $derived(busy === "push");
-  let ready = $derived(hasCommitSummary(value) && paths.length > 0 && !disabled);
+  let allowEmpty = $derived(Boolean(activeOptions.allowEmpty));
+  let ready = $derived(hasCommitSummary(value) && (paths.length > 0 || allowEmpty) && !disabled);
   let blocker = $derived(
-    paths.length === 0 ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
+    paths.length === 0 && !allowEmpty ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
   );
   let counterTone = $derived(summaryChars > SUMMARY_HARD ? "over" : summaryChars > SUMMARY_SOFT ? "near" : "");
+  /** 合并近期作者候选：优先外部传入的 recentAuthors，其次从 recentSource 提取。 */
+  let authorCandidates = $derived.by<CommitAuthorSuggestion[]>(() => {
+    const seen = new Set<string>();
+    const list: CommitAuthorSuggestion[] = [];
+    const add = (name?: string, email?: string) => {
+      const n = (name ?? "").trim();
+      const e = (email ?? "").trim();
+      if (!n || !e) return;
+      const key = `${n.toLowerCase()}\0${e.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push({ name: n, email: e });
+    };
+    for (const item of recentAuthors) add(item.name, item.email);
+    for (const item of recentSource) add(item.authorName, item.authorEmail);
+    return list.slice(0, 8);
+  });
+  let wasCommitting = false;
+  $effect(() => {
+    if (committing) {
+      wasCommitting = true;
+      return;
+    }
+    if (wasCommitting) {
+      wasCommitting = false;
+      // R4：--no-verify 在本次提交完成后自动复位为关闭，不跨次持久化。
+      if (!error && value.trim() === "" && activeOptions.noVerify && onOptionsChange) {
+        onOptionsChange({ ...activeOptions, noVerify: false });
+      }
+    }
+  });
+
+  function updateOptions(patch: Partial<CommitOptions>) {
+    if (!onOptionsChange || optionsDisabledReason) return;
+    onOptionsChange({ ...activeOptions, ...patch });
+  }
+
+  function addCoAuthor(name: string, email: string) {
+    const next = appendCoAuthor(value, name, email);
+    if (next === value) return;
+    onInput(next);
+    coAuthorName = "";
+    coAuthorEmail = "";
+    coAuthorOpen = false;
+    active = true;
+    void tick().then(() => textarea?.focus());
+  }
+
+  async function toggleFixup() {
+    if (fixupOpen) {
+      fixupOpen = false;
+      return;
+    }
+    coAuthorOpen = false;
+    fixupOpen = true;
+    fixupError = null;
+    if (onLoadRecentMessages && loadedRecent === null) {
+      const seq = ++historyRequestSeq;
+      fixupLoading = true;
+      try {
+        const loaded = (await onLoadRecentMessages()).slice(0, 10);
+        if (seq !== historyRequestSeq) return;
+        loadedRecent = loaded;
+      } catch (caught) {
+        if (seq !== historyRequestSeq) return;
+        fixupError = caught instanceof Error ? caught.message : "读取近期提交失败";
+      } finally {
+        if (seq === historyRequestSeq) fixupLoading = false;
+      }
+    }
+  }
+
+  function pickFixupCommit(item: RecentCommitMessage) {
+    const next = applyFixupPrefix(value, fixupKind, item.summary);
+    onInput(next);
+    fixupOpen = false;
+    active = true;
+    void tick().then(() => textarea?.focus());
+  }
   /**
    * 展开的是哪一条原因（提交失败 / 推送失败）。用原因文本本身做键：新的失败原因到达时
    * 旧展开状态自动失效，不会把上一条错误的展开结果套到这一条上。
@@ -209,6 +381,7 @@
   let errorLong = $derived(error !== null && needsExpansion(error));
   /** 签名失败（signing_failed）的原因单独标出：它不是钩子拒绝，要改的是签名程序或密钥配置。 */
   let signingError = $derived(error !== null && error.includes("签名失败"));
+  let configError = $derived(isIdentityOrSigningError(error));
   let pushLong = $derived(pushError !== null && needsExpansion(pushError));
 
   function needsExpansion(text: string): boolean {
@@ -662,6 +835,25 @@
         <span>修订</span>
       </button>
     {/if}
+    {#if onOptionsChange || optionsDisabledReason}
+      <button
+        type="button"
+        class="icon-btn sm composer-options-btn"
+        class:active={optionsOpen || activeOptionCount > 0}
+        data-commit-options-toggle
+        disabled={disabled}
+        aria-label={activeOptionCount > 0 ? `提交选项（已启用 ${activeOptionCount} 项）` : "提交选项"}
+        aria-expanded={optionsOpen}
+        aria-controls="composer-options-panel"
+        title={disabled ? BUSY_REASON : optionsDisabledReason ?? "展开提交选项（--signoff、签名策略、--allow-empty、--no-verify）"}
+        onclick={() => (optionsOpen = !optionsOpen)}
+      >
+        <Icon name="sliders" size={13} />
+        {#if activeOptionCount > 0}
+          <span class="composer-options-badge" aria-hidden="true">{activeOptionCount}</span>
+        {/if}
+      </button>
+    {/if}
     {#if hasHistoryEntry}
       <div class="menu-anchor composer-history-anchor" bind:this={historyAnchor}>
         <button
@@ -842,26 +1034,232 @@
       }}
     ></textarea>
     {#if expanded}
-      <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
-        {#each prefixes as prefix (prefix)}
+      <div class="composer-prefix-row">
+        <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
+          {#each prefixes as prefix (prefix)}
+            <button
+              type="button"
+              class="composer-prefix-chip"
+              disabled={disabled}
+              aria-label={`插入前缀 ${prefix}`}
+              title={disabled ? BUSY_REASON : `在首行插入或替换为 ${prefix}`}
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => void insertPrefix(prefix)}
+            >{prefix}</button>
+          {/each}
+        </div>
+        <div class="composer-helpers" role="group" aria-label="提交辅助">
           <button
             type="button"
-            class="composer-prefix-chip"
+            class="composer-prefix-chip composer-helper-chip"
+            class:active={coAuthorOpen}
+            data-coauthor-toggle
             disabled={disabled}
-            aria-label={`插入前缀 ${prefix}`}
-            title={disabled ? BUSY_REASON : `在首行插入或替换为 ${prefix}`}
+            aria-expanded={coAuthorOpen}
+            title="插入 Co-authored-by 共同作者尾行"
             onmousedown={(event) => event.preventDefault()}
-            onclick={() => void insertPrefix(prefix)}
-          >{prefix}</button>
-        {/each}
+            onclick={() => {
+              fixupOpen = false;
+              coAuthorOpen = !coAuthorOpen;
+            }}
+          >+ 共同作者</button>
+          {#if hasHistoryEntry}
+            <button
+              type="button"
+              class="composer-prefix-chip composer-helper-chip"
+              class:active={fixupOpen}
+              data-fixup-toggle
+              disabled={disabled}
+              aria-expanded={fixupOpen}
+              title="选择近期提交生成 fixup! / squash! 标题前缀"
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => void toggleFixup()}
+            >fixup!</button>
+          {/if}
+          {#if onReloadTemplate}
+            <button
+              type="button"
+              class="composer-prefix-chip composer-helper-chip"
+              data-reload-template
+              disabled={disabled}
+              title="从仓库配置的 commit.template 重新载入提交模板"
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => void onReloadTemplate?.()}
+            >载入模板</button>
+          {/if}
+        </div>
       </div>
     {/if}
   </div>
 
-  <!-- 状态行只在有话要说时出现（没暂存 / 提交失败），平时不占高度。 -->
-  {#if paths.length === 0 || error}
-  <div class="composer-meta" class:warn={paths.length === 0} class:expanded={errorOpen}>
-    {#if paths.length === 0}
+  {#if coAuthorOpen}
+    <div class="composer-subpanel" data-coauthor-panel role="region" aria-label="添加共同作者">
+      <div class="composer-subpanel-head">
+        <strong>添加共同作者（Co-authored-by）</strong>
+        <button type="button" class="icon-btn sm" aria-label="关闭共同作者面板" onclick={() => (coAuthorOpen = false)}>
+          <Icon name="x" size={12} />
+        </button>
+      </div>
+      {#if authorCandidates.length > 0}
+        <div class="composer-author-chips" role="list" aria-label="近期提交作者">
+          {#each authorCandidates as person (`${person.name}\0${person.email}`)}
+            <button
+              type="button"
+              class="composer-prefix-chip"
+              title={`插入 Co-authored-by: ${person.name} <${person.email}>`}
+              onclick={() => addCoAuthor(person.name, person.email)}
+            >{person.name}</button>
+          {/each}
+        </div>
+      {/if}
+      <div class="composer-coauthor-form">
+        <input
+          class="input sm"
+          aria-label="共同作者姓名"
+          placeholder="姓名"
+          bind:value={coAuthorName}
+          disabled={disabled}
+        />
+        <input
+          class="input sm"
+          aria-label="共同作者邮箱"
+          placeholder="email@example.com"
+          bind:value={coAuthorEmail}
+          disabled={disabled}
+          onkeydown={(event) => {
+            if (event.key === "Enter" && coAuthorName.trim() && coAuthorEmail.trim()) {
+              event.preventDefault();
+              addCoAuthor(coAuthorName, coAuthorEmail);
+            }
+          }}
+        />
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          disabled={disabled || !coAuthorName.trim() || !coAuthorEmail.trim()}
+          onclick={() => addCoAuthor(coAuthorName, coAuthorEmail)}
+        >添加</button>
+      </div>
+    </div>
+  {/if}
+
+  {#if fixupOpen}
+    <div class="composer-subpanel" data-fixup-panel role="region" aria-label="创建 fixup 或 squash 提交">
+      <div class="composer-subpanel-head">
+        <div class="segmented" role="group" aria-label="前缀类型">
+          <button type="button" aria-pressed={fixupKind === "fixup!"} onclick={() => (fixupKind = "fixup!")}>fixup!</button>
+          <button type="button" aria-pressed={fixupKind === "squash!"} onclick={() => (fixupKind = "squash!")}>squash!</button>
+        </div>
+        <span class="spacer"></span>
+        <button type="button" class="icon-btn sm" aria-label="关闭 fixup 选择" onclick={() => (fixupOpen = false)}>
+          <Icon name="x" size={12} />
+        </button>
+      </div>
+      {#if fixupLoading}
+        <p class="composer-subpanel-empty" role="status"><span class="spinner"></span>正在读取近期提交…</p>
+      {:else if fixupError}
+        <p class="composer-subpanel-empty danger" role="alert">{fixupError}</p>
+      {:else if recentSource.length === 0}
+        <p class="composer-subpanel-empty">暂无可选择的近期提交。</p>
+      {:else}
+        <div class="composer-fixup-list" role="list">
+          {#each recentSource as item (item.oid)}
+            <button
+              type="button"
+              class="composer-history-item"
+              title={`${fixupKind} ${item.summary}`}
+              onclick={() => pickFixupCommit(item)}
+            >
+              <span class="composer-history-oid">{item.oid.slice(0, 7)}</span>
+              <span class="composer-history-summary">{item.summary}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if optionsOpen && (onOptionsChange || optionsDisabledReason)}
+    <div class="composer-options-panel" id="composer-options-panel" data-commit-options-panel role="region" aria-label="提交选项">
+      {#if optionsDisabledReason}
+        <p class="composer-options-disabled" role="status">
+          <Icon name="info" size={12} /><span>{optionsDisabledReason}</span>
+        </p>
+      {/if}
+      <div class="composer-options-grid">
+        <label class="composer-opt-check">
+          <input
+            type="checkbox"
+            data-commit-opt-signoff
+            checked={activeOptions.signoff}
+            disabled={disabled || Boolean(optionsDisabledReason)}
+            onchange={(event) => updateOptions({ signoff: (event.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>署名（--signoff）</span>
+        </label>
+        <label class="composer-opt-check">
+          <input
+            type="checkbox"
+            data-commit-opt-allow-empty
+            checked={activeOptions.allowEmpty}
+            disabled={disabled || Boolean(optionsDisabledReason)}
+            onchange={(event) => updateOptions({ allowEmpty: (event.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>允许空提交（--allow-empty）</span>
+        </label>
+        <label class="composer-opt-check danger">
+          <input
+            type="checkbox"
+            data-commit-opt-noverify
+            checked={activeOptions.noVerify}
+            disabled={disabled || Boolean(optionsDisabledReason)}
+            onchange={(event) => updateOptions({ noVerify: (event.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>跳过提交钩子（--no-verify）</span>
+        </label>
+        <label class="composer-opt-select">
+          <span>签名策略</span>
+          <select
+            aria-label="本次签名策略"
+            data-commit-opt-gpg
+            value={activeOptions.gpgSign}
+            disabled={disabled || Boolean(optionsDisabledReason)}
+            onchange={(event) => updateOptions({ gpgSign: (event.currentTarget as HTMLSelectElement).value as CommitGpgSign })}
+          >
+            <option value="default">跟随仓库默认</option>
+            <option value="sign">强制签名（-S）</option>
+            <option value="no-sign">本次不签名（--no-gpg-sign）</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  {/if}
+
+  {#if activeOptions.noVerify}
+    <div class="composer-meta composer-noverify-warn" data-commit-noverify-warning role="status">
+      <Icon name="alert" size={12} />
+      <span>已启用 --no-verify：本次提交将跳过 pre-commit 与 commit-msg 等本地钩子，提交完成后将自动复位。</span>
+    </div>
+  {/if}
+
+  {#if allowEmpty && paths.length === 0}
+    <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status">
+      <Icon name="info" size={12} />
+      <span>允许空提交（--allow-empty）：当前暂存区为空，将创建一条不含文件改动的空提交。</span>
+    </div>
+  {/if}
+
+  {#if templateWarning}
+    <div class="composer-meta warn" data-template-warning role="status">
+      <Icon name="alert" size={12} />
+      <span class="truncate" title={templateWarning}>提交模板未载入：{templateWarning}</span>
+    </div>
+  {/if}
+
+  <!-- 状态行只在有话要说时出现（没暂存且未允许空提交 / 提交失败），平时不占高度。 -->
+  {#if (paths.length === 0 && !allowEmpty) || error}
+  <div class="composer-meta" class:warn={paths.length === 0 && !allowEmpty} class:expanded={errorOpen}>
+    {#if paths.length === 0 && !allowEmpty}
       <!-- 只有「没暂存」这种看不出来的原因才就地写一行；说明框空着一眼可见，原因留在按钮提示里。 -->
       <Icon name="info" size={12} />
       <span class="truncate" data-commit-blocker title={blocker}>{blocker}</span>
@@ -874,6 +1272,15 @@
         <span class="composer-error-kind" data-commit-error-kind="signing" title="提交签名失败：检查 commit.gpgsign、gpg.program 与 user.signingkey，或关闭提交签名">签名</span>
       {/if}
       <span class="composer-error" class:expanded={errorOpen} data-commit-error title={error}>{error}</span>
+      {#if onOpenGitConfig && configError}
+        <button
+          type="button"
+          class="composer-inline-action"
+          data-open-git-config
+          title="前往设置中的 Git 配置检查身份或签名配置"
+          onclick={onOpenGitConfig}
+        >打开 Git 配置</button>
+      {/if}
       {#if errorLong}
         <button
           type="button"
@@ -1121,7 +1528,7 @@
     gap: var(--space-6);
   }
 
-  .composer-prefixes {
+  .composer-prefix-row {
     display: flex;
     align-items: center;
     gap: var(--space-4);
@@ -1129,6 +1536,14 @@
     border-top: 1px solid var(--border);
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .composer-prefixes,
+  .composer-helpers {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex: none;
   }
 
   .composer-prefix-chip {
@@ -1159,5 +1574,163 @@
   .composer-prefix-chip:disabled {
     opacity: var(--opacity-disabled);
     cursor: not-allowed;
+  }
+
+  .composer-helper-chip {
+    font-family: var(--font);
+  }
+
+  .composer-helper-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .composer-options-btn {
+    position: relative;
+  }
+
+  .composer-options-btn.active {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
+  .composer-options-badge {
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-semibold);
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .composer-options-panel,
+  .composer-subpanel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    padding: var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
+  .composer-options-disabled {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    margin: 0;
+    color: var(--warning-text);
+    font-size: var(--text-xs);
+  }
+
+  .composer-options-grid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+  }
+
+  .composer-opt-check {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--fg);
+    cursor: pointer;
+  }
+
+  .composer-opt-check.danger {
+    color: var(--danger-text);
+  }
+
+  .composer-opt-select {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-8);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+
+  .composer-opt-select select {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--control-height-xs);
+    padding: 0 var(--space-6);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-xs);
+    background: var(--surface);
+    color: var(--fg);
+    font-size: var(--text-xs);
+  }
+
+  .composer-noverify-warn {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    padding: var(--space-4) var(--space-6);
+    border-radius: var(--radius-xs);
+  }
+
+  .composer-empty-commit-note {
+    background: var(--info-soft);
+    color: var(--info-text);
+    padding: var(--space-4) var(--space-6);
+    border-radius: var(--radius-xs);
+  }
+
+  .composer-subpanel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--fg);
+  }
+
+  .composer-author-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+
+  .composer-coauthor-form {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+  }
+
+  .composer-coauthor-form .input {
+    flex: 1 1 0;
+    min-width: 0;
+    height: var(--control-height-sm);
+    font-size: var(--text-xs);
+  }
+
+  .composer-fixup-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    max-height: 160px;
+    overflow-y: auto;
+  }
+
+  .composer-subpanel-empty {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+
+  .composer-subpanel-empty.danger {
+    color: var(--danger-text);
   }
 </style>

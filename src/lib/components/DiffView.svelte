@@ -182,6 +182,14 @@
      * 调用方据此决定追溯哪个版本并定位到这一行；删除的文件不传。
      */
     onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
+    /** R5 选中行历史（git log -L）：在右键菜单与选行工具条提供入口。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, side: "old" | "new") => void;
+    /** R9 外部 Diff 工具（仅本地仓库）。 */
+    onOpenExternalDiff?: () => void;
+    externalDiffDisabledReason?: string | null;
+    /** R9 外部编辑器（仅本地仓库）。 */
+    onOpenExternalEditor?: (line: number | null) => void;
+    externalEditorDisabledReason?: string | null;
     /**
      * 复制文字（文件路径、代码行、Patch 等）：传入时走外壳统一剪贴板与 toast 反馈；
      * 不传时组件内安全降级并就地反馈结果与错误。
@@ -256,6 +264,11 @@
     find = null,
     onFindCount,
     onBlame,
+    onLineHistory,
+    onOpenExternalDiff,
+    externalDiffDisabledReason = null,
+    onOpenExternalEditor,
+    externalEditorDisabledReason = null,
     onCopyText,
     onHunkOffsets,
     onOpenSubmodule,
@@ -1279,6 +1292,41 @@
     if (onBlame && selection) {
       tools.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", note: "每一行最后由哪个提交写入", run: () => onBlame?.(selection.path, null) });
     }
+    if (onLineHistory && selection) {
+      const pickedNums = picked
+        .map((item) => item.newNo ?? item.oldNo)
+        .filter((no): no is number => no !== null && no >= 1);
+      const firstCode = lines.find((item) => CODE_KINDS.has(item.kind) && (item.newNo || item.oldNo));
+      const fallbackNo = firstCode ? (firstCode.newNo ?? firstCode.oldNo ?? 1) : 1;
+      const start = pickedNums.length > 0 ? Math.min(...pickedNums) : fallbackNo;
+      const end = pickedNums.length > 0 ? Math.max(...pickedNums) : fallbackNo;
+      const side: "old" | "new" = picked.length > 0 && picked.every((item) => item.kind === "del") ? "old" : "new";
+      tools.push({
+        id: "line-history",
+        label: start === end ? `查看第 ${start} 行历史` : `查看第 ${start}–${end} 行历史`,
+        icon: "history",
+        note: "git log -L 选中行演进",
+        run: () => onLineHistory?.(selection.path, start, end, side),
+      });
+    }
+    if (selection && (onOpenExternalDiff || externalDiffDisabledReason)) {
+      tools.push({
+        id: "external-diff",
+        label: "在外部 Diff 工具查看",
+        icon: "file-diff",
+        reason: externalDiffDisabledReason ?? (!onOpenExternalDiff ? "未配置外部 Diff 工具" : undefined),
+        run: () => onOpenExternalDiff?.(),
+      });
+    }
+    if (selection && (onOpenExternalEditor || externalEditorDisabledReason)) {
+      tools.push({
+        id: "external-editor",
+        label: "在外部编辑器打开",
+        icon: "code",
+        reason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
+        run: () => onOpenExternalEditor?.(editLineHint()),
+      });
+    }
     if (selection) {
       tools.push({
         id: "copy-path",
@@ -1564,6 +1612,31 @@
         label: target ? `逐行追溯（Blame）· 第 ${target.no} 行` : "逐行追溯（Blame）",
         icon: "user",
         run: () => onBlame?.(selection.path, target),
+      });
+    }
+    if (onLineHistory) {
+      const pickedNums = picked
+        .map((item) => (item.kind === "del" ? item.oldNo : item.newNo))
+        .filter((no): no is number => no !== null && no >= 1);
+      const hitNo = line && CODE_KINDS.has(line.kind)
+        ? (line.kind === "del" ? line.oldNo : line.newNo)
+        : null;
+      const start = pickedNums.length > 0 ? Math.min(...pickedNums) : hitNo;
+      const end = pickedNums.length > 0 ? Math.max(...pickedNums) : hitNo;
+      const side: "old" | "new" =
+        pickedNums.length > 0
+          ? (picked.every((item) => item.kind === "del") ? "old" : "new")
+          : (line?.kind === "del" ? "old" : "new");
+      entries.push({
+        id: "line-history",
+        label: start && end
+          ? (start === end ? `查看第 ${start} 行历史（git log -L）` : `查看第 ${start}–${end} 行历史（git log -L）`)
+          : "查看选中行历史（git log -L）",
+        icon: "history",
+        disabledReason: start && end ? undefined : "请在代码行上右键或先选中行",
+        run: () => {
+          if (start && end) onLineHistory?.(selection.path, start, end, side);
+        },
       });
     }
     if (onFullFile) {
@@ -2671,6 +2744,21 @@
               disabled={disabled || Boolean(discardBlocker) || picked.length === 0}
               onclick={requestDiscardLines}
             >放弃选中行</button>
+          {/if}
+          {#if onLineHistory && selection && picked.length > 0}
+            {@const nums = picked.map((item) => (item.kind === "del" ? item.oldNo : item.newNo)).filter((n): n is number => n !== null && n >= 1)}
+            {#if nums.length > 0}
+              {@const minNo = Math.min(...nums)}
+              {@const maxNo = Math.max(...nums)}
+              {@const side = picked.every((item) => item.kind === "del") ? "old" : "new"}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-diff-line-history
+                title={`查看第 ${minNo}–${maxNo} 行历史（git log -L）`}
+                onclick={() => selection && onLineHistory?.(selection.path, minNo, maxNo, side)}
+              ><Icon name="history" size={12} />选中行历史</button>
+            {/if}
           {/if}
         {/if}
       </div>

@@ -108,6 +108,11 @@
     branchGroups?: boolean;
     /** 会话操作变化时上报给宿主的窗口标题：还原不能被标题写成“合并分支”。 */
     onOperation?: (operation: string, unresolved: number) => void;
+    /** 压缩合并（Squash）干净完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
+    onSquashDone?: (summary: string | null) => void;
+    /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口。 */
+    onOpenExternalMerge?: (path: string) => void;
+    externalMergeDisabledReason?: string | null;
   }
 
   let {
@@ -133,6 +138,9 @@
     closeLabel,
     branchGroups = true,
     onOperation,
+    onSquashDone,
+    onOpenExternalMerge,
+    externalMergeDisabledReason = null,
   }: Props = $props();
 
   interface Finished {
@@ -140,6 +148,8 @@
     target: string;
     fastForwarded: boolean;
     rebased: boolean;
+    squashed?: boolean;
+    squashMessage?: string | null;
     oid: string | null;
     commits: number;
     outgoing?: number;
@@ -158,6 +168,7 @@
   let source = $state(untrack(() => initialSource ?? ""));
   let target = $state(untrack(() => initialTarget ?? ""));
   let mode = $state<MergeMode>(untrack(() => initialMode ?? "merge"));
+  let modeTouched = $state(untrack(() => initialMode !== null));
   let confirmingRebase = $state(false);
   let setupMessage = $state("");
   let messageTouched = $state(false);
@@ -201,11 +212,15 @@
   let current = $derived(opened.snapshot.branch.detached || opened.snapshot.branch.unborn ? null : opened.snapshot.branch.name);
   let active = $derived(
     session?.operation === "merge" ||
+      session?.operation === "squash" ||
       session?.operation === "unmerged" ||
       session?.operation === "rebase" ||
       session?.operation === "cherry-pick" ||
       session?.operation === "revert",
   );
+  function canAbortSession(op: string, canAbort: boolean): boolean {
+    return showMergeAbort(op, canAbort) || (op === "squash" && canAbort);
+  }
   /** 合并进行中：头部和底部都收成一条细条，把高度让给冲突内容。 */
   let strip = $derived(Boolean(session && active));
   let external = $derived(Boolean(session && session.operation !== "none" && !active));
@@ -394,7 +409,7 @@
       }
       if (!abortRequested) {
         abortRequested = true;
-        if (showMergeAbort(next.operation, next.canAbort)) {
+        if (canAbortSession(next.operation, next.canAbort)) {
           askAbort();
         } else {
           onNotice("当前没有可以中止的合并、变基、拣选或还原。");
@@ -476,7 +491,11 @@
       preview = result;
       previewedState = state;
       if (result.generation > opened.generation) onGeneration(result.generation);
-      if (mode === "ff-only" && !result.fastForward) mode = "merge";
+      if (result.fastForward) {
+        if (!modeTouched || mode === "rebase") mode = "ff-only";
+      } else if (mode === "ff-only") {
+        mode = "merge";
+      }
     } catch (error) {
       if (token !== previewToken) return;
       const failure = normalizeError(error);
@@ -507,12 +526,14 @@
 
   function setSource(value: string) {
     source = value;
+    modeTouched = false;
     staleText = null;
     preview = null;
   }
 
   function setTarget(value: string) {
     target = value;
+    modeTouched = false;
     staleText = null;
     preview = null;
   }
@@ -522,20 +543,27 @@
     const from = source;
     source = target;
     target = from;
+    modeTouched = false;
     preview = null;
   }
 
   function pick(from: string, into: string) {
     source = from;
     target = into;
+    modeTouched = false;
     preview = null;
   }
 
   /**
-   * 实际执行的方式。快进不是让用户挑的选项，而是仓库状态的结论：目标上没有来源缺少的提交时
-   * 只能快进（合并或变基都没有意义），分叉时快进不可能，只在合并与变基里选。
+   * 实际执行的方式：
+   * - 可快进时允许在「快进（ff-only）」「强制合并提交（merge / --no-ff）」「压缩合并（squash）」之间选择；
+   * - 分叉时允许在「创建合并提交（merge）」「变基（rebase）」「压缩合并（squash）」之间选择。
    */
-  let effectiveMode = $derived<MergeMode>(readyPreview?.fastForward ? "ff-only" : mode === "ff-only" ? "merge" : mode);
+  let effectiveMode = $derived<MergeMode>(
+    readyPreview?.fastForward
+      ? (mode === "merge" || mode === "squash" ? mode : "ff-only")
+      : (mode === "ff-only" ? "merge" : mode),
+  );
 
   function confirmStart() {
     if (!readyPreview?.canStart) return;
@@ -550,7 +578,7 @@
   function beginIntegration() {
     const checked = readyPreview;
     if (!checked?.canStart) return;
-    const chosenMode: MergeMode = checked.fastForward ? "ff-only" : mode === "rebase" ? "rebase" : "merge";
+    const chosenMode: MergeMode = effectiveMode;
     if (chosenMode === "rebase" && target !== current) return;
     confirmingRebase = false;
     lastPreview = checked;
@@ -578,6 +606,25 @@
       resolvedPaths = [];
       view = null;
       preview = null;
+      if (started.squashed) {
+        session = started;
+        finished = {
+          source: checked.source,
+          target: checked.target,
+          fastForwarded: false,
+          rebased: false,
+          squashed: true,
+          squashMessage: started.squashMessage ?? null,
+          oid: started.snapshot.branch.headOid,
+          commits: checked.incoming,
+          outgoing: checked.outgoing,
+          filesTotal: checked.filesTotal,
+          resolvedPaths: [],
+          switchedFrom: started.switchedFrom ?? null,
+        };
+        onSquashDone?.(started.squashMessage ?? null);
+        return;
+      }
       if (started.rebased) {
         session = started;
         finished = {
@@ -676,7 +723,7 @@
     const path = focusPath;
     const state = session;
     if (!path || !state) return;
-    if (state.operation !== "merge" && state.operation !== "unmerged" && state.operation !== "rebase" && state.operation !== "cherry-pick" && state.operation !== "revert") return;
+    if (state.operation !== "merge" && state.operation !== "squash" && state.operation !== "unmerged" && state.operation !== "rebase" && state.operation !== "cherry-pick" && state.operation !== "revert") return;
     const key = `${state.generation}:${path}`;
     if (openedFocus === key) return;
     if (!state.conflicts.some((entry) => entry.path === path)) return;
@@ -916,16 +963,18 @@
   }
 
   function abortLabel(operation: string): string {
+    if (operation === "squash") return "中止压缩合并";
     return abortActionLabel(operation);
   }
 
   function continueLabel(operation: string): string {
+    if (operation === "squash") return "前往改动视图提交";
     return continueActionLabel(operation);
   }
 
   function askAbort() {
     const state = session;
-    if (!state || !showMergeAbort(state.operation, state.canAbort)) return;
+    if (!state || !canAbortSession(state.operation, state.canAbort)) return;
     void run(async () => {
       const impact = await api.abortMerge(opened.summary.path, false, state.generation, nextId());
       abortNote = impact.note;
@@ -960,9 +1009,14 @@
 
   function primaryLabel(checked: MergePreview | null): string {
     if (effectiveMode === "rebase") return "变基并改写当前分支";
+    if (effectiveMode === "squash") {
+      if (!checked || !checked.canStart) return "压缩合并";
+      return checked.conflictCheck === "conflicts" ? "开始压缩合并并解决冲突" : `压缩合并到 ${checked.target}`;
+    }
     if (!checked) return "合并";
     if (!checked.canStart) return "合并";
-    if (checked.fastForward) return `快进 ${checked.target}`;
+    if (effectiveMode === "ff-only" && checked.fastForward) return `快进 ${checked.target}`;
+    if (effectiveMode === "merge" && checked.fastForward) return "强制创建合并提交（--no-ff）";
     if (checked.conflictCheck === "conflicts") return "开始合并并解决冲突";
     return `合并到 ${checked.target}`;
   }
@@ -982,7 +1036,7 @@
         <span class="mp-note truncate" title={session.note}>{session.note}</span>
       {/if}
       <span class="spacer"></span>
-      {#if session && active && showMergeAbort(session.operation, session.canAbort)}
+      {#if session && active && canAbortSession(session.operation, session.canAbort)}
         <button type="button" class="btn btn-ghost btn-sm mp-abort" title={blocked ? BUSY_REASON : "撤销这次操作，回到开始之前（会先确认）"} disabled={blocked} onclick={askAbort}><Icon name="x" size={14} />{abortLabel(session.operation)}</button>
       {/if}
     </div>
@@ -1153,6 +1207,8 @@
                 fileTotal={conflictTotal}
                 {pendingElsewhere}
                 onExhausted={leaveFile}
+                onOpenExternalMerge={onOpenExternalMerge && view ? () => view && onOpenExternalMerge(view.path) : undefined}
+                {externalMergeDisabledReason}
               >
                 {#snippet lead()}
                   {#if view}
@@ -1211,6 +1267,8 @@
                   {:else}
                     还原序列停在后续目标，无法继续应用。可以在上方中止回到本次还原开始前；已经创建的还原提交会一并撤销。
                   {/if}
+                {:else if session.operation === "squash"}
+                  压缩合并的冲突已全部解决，改动已汇总到暂存区，HEAD 尚未前移。请前往改动视图审核并显式提交。
                 {:else}
                   确认右下角的合并说明，点「完成合并」。只在本地提交，不会推送。
                 {/if}
@@ -1224,17 +1282,19 @@
       </div>
     </div>
   {:else if finished}
-    {@const kind = finished.revert ? "还原提交" : finished.rebased ? "当前位置" : finished.fastForwarded ? "新位置" : "合并提交"}
+    {@const kind = finished.revert ? "还原提交" : finished.squashed ? "当前基线（未前移）" : finished.rebased ? "当前位置" : finished.fastForwarded ? "新位置" : "合并提交"}
     {@const resolvedCount = finished.resolvedPaths?.length ?? 0}
     <!-- 完成页只回答：结果是什么、带进来多少、推没推，以及下一步。代码明细去提交历史里看。 -->
     <div class="panel-scroll mp-scroll">
-      <div class="merge-done" role="status">
+      <div class="merge-done" role="status" data-merge-finished={finished.squashed ? "squash" : "done"}>
         <span class="merge-done-icon"><Icon name="check" size={28} stroke={2.4} /></span>
         <div class="merge-done-copy">
-          <h2>{finished.revert ? "已继续还原" : finished.rebased ? `已把 ${finished.target} 接到 ${finished.source} 顶端` : finished.fastForwarded ? `已把 ${finished.target} 快进到 ${finished.source}` : `已把 ${finished.source} 合并到 ${finished.target}`}</h2>
+          <h2>{finished.revert ? "已继续还原" : finished.squashed ? `已将 ${finished.source} 压缩合并到暂存区` : finished.rebased ? `已把 ${finished.target} 接到 ${finished.source} 顶端` : finished.fastForwarded ? `已把 ${finished.target} 快进到 ${finished.source}` : `已把 ${finished.source} 合并到 ${finished.target}`}</h2>
           <p>
             {#if finished.revert}
               后续目标已处理，还原提交已创建。
+            {:else if finished.squashed}
+              来源分支的净改动已汇总到暂存区，HEAD 未前移且未记录合并父指针，请前往改动视图审核并显式提交。
             {:else if finished.rebased}
               当前分支的提交已接到 {finished.source} 之后，历史已改写。
             {:else if finished.fastForwarded}
@@ -1280,7 +1340,18 @@
         </dl>
 
         <div class="merge-done-actions">
-          {#if onPush && finishedPush?.canPush}
+          {#if finished.squashed && (onOpenChanges || onClose)}
+            <button
+              type="button"
+              class="btn btn-primary"
+              onclick={() => {
+                onOpenChanges?.();
+                onClose?.();
+              }}
+            >
+              <Icon name="commit" size={14} />前往改动视图提交
+            </button>
+          {:else if onPush && finishedPush?.canPush}
             <button type="button" class="btn btn-primary" title={blocked ? BUSY_REASON : `推送到 ${opened.snapshot.branch.upstream}`} disabled={blocked} onclick={push}>
               {#if pushPhase !== "idle"}<span class="spinner"></span>{:else}<Icon name="upload" size={14} />{/if}推送
             </button>
@@ -1331,7 +1402,10 @@
           onTarget={setTarget}
           onSwap={swap}
           onPick={pick}
-          onMode={(next) => (mode = next)}
+          onMode={(next) => {
+            modeTouched = true;
+            mode = next;
+          }}
           onMessage={(value) => {
             setupMessage = value;
             messageTouched = true;
@@ -1414,6 +1488,14 @@
         {@const reason = "冲突已全部处理。继续还原不会推送，也不能跳过。"}
         <span class="mp-status ok" title={reason}><Icon name="check-circle" size={13} /><span class="truncate">{reason}</span></span>
       {/if}
+    {:else if session?.operation === "squash"}
+      {#if session.unresolved > 0}
+        {@const reason = `压缩合并还有 ${session.unresolved} 个未解决冲突，全部解决后请前往改动视图显式提交，或中止压缩合并。`}
+        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
+      {:else}
+        {@const reason = "压缩合并冲突已全部解决，改动已在暂存区，请前往改动视图审核并显式提交。"}
+        <span class="mp-status ok" title={reason}><Icon name="check-circle" size={13} /><span class="truncate">{reason}</span></span>
+      {/if}
     {:else if session?.operation === "unmerged"}
       {@const reason = "标记后的文件可以在改动区提交，临时保存记录不会被删除。"}
       <span class="mp-status" title={reason}><Icon name="info" size={13} /><span class="truncate">{reason}</span></span>
@@ -1421,7 +1503,21 @@
     {/if}
     <span class="spacer"></span>
     {#if onClose}<button type="button" class={`btn ${finished && !(onPush && finishedPush?.canPush) ? "btn-primary" : "btn-secondary"} ${strip ? "btn-sm" : ""}`} onclick={() => onClose?.()}>{#if closeLabel && !finished}<Icon name="arrow-left" size={14} />{closeLabel}{:else}{finished ? "完成" : "关闭"}{/if}</button>{/if}
-    {#if session?.operation === "merge" || session?.operation === "rebase" || session?.operation === "cherry-pick" || session?.operation === "revert"}
+    {#if session?.operation === "squash"}
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        disabled={blocked || session.unresolved > 0}
+        title={blocked ? BUSY_REASON : session.unresolved > 0 ? `还有 ${session.unresolved} 个未解决冲突` : "前往改动视图审核暂存改动并创建提交"}
+        onclick={() => {
+          onSquashDone?.(session?.squashMessage ?? null);
+          onOpenChanges?.();
+          onClose?.();
+        }}
+      >
+        <Icon name="commit" size={14} />前往改动视图提交
+      </button>
+    {:else if session?.operation === "merge" || session?.operation === "rebase" || session?.operation === "cherry-pick" || session?.operation === "revert"}
       <button
         type="button"
         class="btn btn-primary btn-sm"

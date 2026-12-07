@@ -63,6 +63,8 @@
     onBatchStage?: (paths: string[]) => void;
     onBatchUnstage?: (paths: string[]) => void;
     onBatchDiscard?: (paths: string[]) => void;
+    onBatchStash?: (paths: string[]) => void;
+    onBatchExportPatch?: (paths: string[]) => void;
     onBatchCopyPaths?: (paths: string[]) => void;
     onClearMultiSelect?: () => void;
     onStage: (path: string) => void;
@@ -119,6 +121,8 @@
     onBatchStage,
     onBatchUnstage,
     onBatchDiscard,
+    onBatchStash,
+    onBatchExportPatch,
     onBatchCopyPaths,
     onClearMultiSelect,
     onStage,
@@ -762,6 +766,36 @@
           onclick={() => onBatchDiscard?.(multiTargets.discard)}
         >
           <Icon name="undo" size={12} /><span>放弃</span>
+        </button>
+      {/if}
+      {#if onBatchStash && multiPaths.length > 0}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-batch-stash
+          disabled={disabled || multiTargets.conflicts > 0}
+          aria-label="仅临时保存所选文件"
+          title={disabled
+            ? BUSY_REASON
+            : multiTargets.conflicts > 0
+              ? "所选文件包含冲突，无法局部临时保存"
+              : `仅临时保存选中的 ${multiPaths.length} 个文件`}
+          onclick={() => onBatchStash?.(multiPaths)}
+        >
+          <Icon name="archive" size={12} /><span>临时保存所选</span>
+        </button>
+      {/if}
+      {#if onBatchExportPatch && multiPaths.length > 0}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-batch-export-patch
+          disabled={disabled}
+          aria-label="导出所选文件为补丁"
+          title={disabled ? BUSY_REASON : `将选中的 ${multiPaths.length} 个文件导出为 .patch 补丁`}
+          onclick={() => onBatchExportPatch?.(multiPaths)}
+        >
+          <Icon name="download" size={12} /><span>导出补丁</span>
         </button>
       {/if}
       <button

@@ -1,15 +1,19 @@
 import { tick } from "svelte";
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenedRepository } from "../src/lib/types";
+import type { AppFailure, HttpCredential, OpenedRepository } from "../src/lib/types";
 
 const tagState = vi.hoisted(() => vi.fn());
 const createTag = vi.hoisted(() => vi.fn());
 const deleteTag = vi.hoisted(() => vi.fn());
+const deleteRemoteTag = vi.hoisted(() => vi.fn());
 const pushTag = vi.hoisted(() => vi.fn());
 const tagRemoteState = vi.hoisted(() => vi.fn());
+const remoteState = vi.hoisted(() => vi.fn());
 
-vi.mock("../src/lib/api", () => ({ api: { tagState, tagRemoteState, createTag, deleteTag, pushTag } }));
+vi.mock("../src/lib/api", () => ({
+  api: { tagState, tagRemoteState, createTag, deleteTag, deleteRemoteTag, pushTag, remoteState },
+}));
 
 import TagManager from "../src/lib/components/TagManager.svelte";
 
@@ -418,5 +422,98 @@ describe("标签管理", () => {
     });
     expect(compareGood.disabled).toBe(true);
     expect(compareGood.title).toContain("无 HEAD");
+  });
+
+  it("R6：支持签名标签（-s）、指定初始目标提交、多远程选择、受保护删除远程标签与 HTTP(S) 凭据重试", async () => {
+    remoteState.mockResolvedValue({
+      generation: 3,
+      remotes: [
+        { name: "origin", fetchUrl: "https://example.com/a.git", pushUrl: "https://example.com/a.git" },
+        { name: "upstream", fetchUrl: "https://example.com/u.git", pushUrl: "https://example.com/u.git" },
+      ],
+      snapshot: opened.snapshot,
+    });
+    tagRemoteState.mockResolvedValue([{ name: "v1.0.0", oid: existing.targetOid }]);
+    createTag.mockResolvedValue({
+      generation: 4,
+      tags: [{ name: "v2.0.0", targetOid: "b".repeat(40), message: "signed release", createdAt: 1_700_000_100 }, existing],
+      snapshot: { ...opened.snapshot, generation: 4 },
+    });
+    deleteRemoteTag
+      .mockRejectedValueOnce({
+        code: "auth",
+        message: "需要认证",
+        authTarget: { scheme: "https", host: "example.com" },
+      })
+      .mockResolvedValueOnce({
+        generation: 5,
+        tags: [existing],
+        snapshot: { ...opened.snapshot, generation: 5 },
+      });
+    const onAuthRequired = vi.fn(
+      (_failure: AppFailure, _title: string, retry: (cred: HttpCredential) => Promise<AppFailure | null>) => {
+        void retry({ username: "alice", password: "tok", remember: false });
+        return true;
+      },
+    );
+    const onNotice = vi.fn();
+
+    render(TagManager, {
+      props: {
+        opened,
+        disabled: false,
+        initialTarget: "b".repeat(40),
+        initialTargetSummary: "release: cut v2.0.0",
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice,
+        onOpenHistory: vi.fn(),
+        onAuthRequired,
+        nextId: () => 7,
+      },
+    });
+
+    // 传入 initialTarget 时自动展开新建表单并展示目标摘要。
+    expect(await screen.findByText("release: cut v2.0.0")).toBeTruthy();
+    await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v2.0.0" } });
+    await fireEvent.input(screen.getByLabelText("标签附注"), { target: { value: "signed release" } });
+    await fireEvent.click(document.querySelector("[data-tag-sign]")!);
+    await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
+
+    await vi.waitFor(() =>
+      expect(createTag).toHaveBeenCalledWith("/repo", "v2.0.0", "b".repeat(40), "signed release", 3, 7, true),
+    );
+
+    // 切换目标远程为 upstream。
+    const remoteSelect = await vi.waitFor(() => {
+      const el = document.querySelector<HTMLSelectElement>("[data-tag-remote-select]");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.change(remoteSelect, { target: { value: "upstream" } });
+
+    // 删除远程标签需确认，遇到 auth 失败自动触发 onAuthRequired 并携凭据重试；默认不删除本地标签。
+    const delRemoteBtn = await screen.findByRole("button", { name: /删除远程标签 v1\.0\.0/ });
+    await fireEvent.click(delRemoteBtn);
+    const dialog = await screen.findByRole("dialog", { name: /删除远程标签/ });
+    expect(dialog.textContent).toContain("upstream");
+    await fireEvent.click(within(dialog).getByRole("button", { name: /^删除远程标签$/ }));
+
+    await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(deleteRemoteTag).toHaveBeenLastCalledWith(
+        "/repo",
+        "upstream",
+        "v1.0.0",
+        false,
+        true,
+        3,
+        7,
+        { username: "alice", password: "tok", remember: false },
+      ),
+    );
+    expect(deleteTag).not.toHaveBeenCalled();
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("upstream"));
   });
 });

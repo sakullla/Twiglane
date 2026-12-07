@@ -9,7 +9,7 @@
   import Icon from "./Icon.svelte";
 
   type Side = "old" | "new";
-  type Mode = Side | "compare";
+  type Mode = Side | "compare" | "swipe" | "onion";
   type Pane = {
     result: FilePreview | null;
     error: string | null;
@@ -42,6 +42,10 @@
   let panes = $state<Record<Side, Pane>>({ old: emptyPane(0), new: emptyPane(0) });
   let retries = $state<Record<Side, number>>({ old: 0, new: 0 });
   let zoom = $state(false);
+  let swipePos = $state(50);
+  let onionOpacity = $state(50);
+  let draggingSwipe = $state(false);
+  let swipeFrame = $state<HTMLDivElement | null>(null);
   let serials: Record<Side, number> = { old: 0, new: 0 };
   let previousKey = "";
 
@@ -50,8 +54,33 @@
     const source = sources[side];
     return source ? `${sources.repository}\u0000${source.revision}\u0000${source.path}` : "";
   }
-  let visibleSides = $derived<Side[]>(mode === "compare" ? ["old", "new"] : [mode]);
+  let visibleSides = $derived<Side[]>(
+    mode === "compare" || mode === "swipe" || mode === "onion" ? ["old", "new"] : [mode],
+  );
   let comparing = $derived(mode === "compare" && !!sources.old && !!sources.new);
+  let oldImageReady = $derived(
+    panes.old.result?.kind === "image" && Boolean(panes.old.result.dataUrl) && !panes.old.error,
+  );
+  let newImageReady = $derived(
+    panes.new.result?.kind === "image" && Boolean(panes.new.result.dataUrl) && !panes.new.error,
+  );
+  let canImageOverlay = $derived(Boolean(sources.old && sources.new && oldImageReady && newImageReady));
+  let overlayDisabledReason = $derived.by(() => {
+    if (canImageOverlay) return "";
+    if (!sources.old || !sources.new) return "仅单侧存在图片，无法叠加对比";
+    if (panes.old.loading || panes.new.loading) return "两侧图片加载完成后可用";
+    if (panes.old.error || panes.new.error) return "单侧加载或解码失败，无法叠加对比";
+    if (panes.old.result?.kind === "lfs" || panes.new.result?.kind === "lfs") return "LFS 内容尚未下载，无法叠加对比";
+    return "仅两侧均为图片时可用";
+  });
+  let dimensionsDiffer = $derived(
+    panes.old.width != null &&
+      panes.old.height != null &&
+      panes.new.width != null &&
+      panes.new.height != null &&
+      (panes.old.width !== panes.new.width || panes.old.height !== panes.new.height),
+  );
+  let overlayMode = $derived(mode === "swipe" || mode === "onion");
   /**
    * 单当前文件语境：只有工作区版本（文件视图的资源页就是这种）。
    * 这时版本选择与「没有改动前版本」都没有意义，隐藏它们，标签改成「当前文件」。
@@ -169,9 +198,33 @@
     if (key !== previousKey) {
       previousKey = key;
       zoom = false;
+      swipePos = 50;
+      onionOpacity = 50;
       mode = sources.old && sources.new ? "compare" : sources.old ? "old" : "new";
       // 单当前文件只有一侧，不给版本切换留下可点的入口。
     }
+  });
+  // 单侧缺失、加载/解码失败或切换为非图片时自动退出卷帘/洋葱皮，避免渲染破损画布。
+  $effect(() => {
+    if ((mode === "swipe" || mode === "onion") && !canImageOverlay) {
+      mode = sources.old && sources.new ? "compare" : sources.old ? "old" : "new";
+    }
+  });
+  // 拖拽卷帘时绑定全局移动与松手事件，确保光标移出画布也能平滑跟手并在卸载时清理。
+  $effect(() => {
+    if (!draggingSwipe) return;
+    const onMove = (event: MouseEvent) => updateSwipeFromClientX(event.clientX);
+    const onStop = () => { draggingSwipe = false; };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("pointerup", onStop);
+    window.addEventListener("mouseup", onStop);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("pointerup", onStop);
+      window.removeEventListener("mouseup", onStop);
+    };
   });
 
   async function download(side: Side) {
@@ -220,9 +273,61 @@
     panes[side].height = null;
   }
 
+  function clampPercent(value: number): number {
+    return Math.max(0, Math.min(100, Math.round(value)));
+  }
+
+  function updateSwipeFromClientX(clientX: number) {
+    if (!swipeFrame) return;
+    const rect = swipeFrame.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    swipePos = clampPercent(((clientX - rect.left) / rect.width) * 100);
+  }
+
+  function startSwipeDrag(event: MouseEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    draggingSwipe = true;
+    updateSwipeFromClientX(event.clientX);
+  }
+
+  function swipeKeydown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 10 : 2;
+    if (event.key === "ArrowLeft") {
+      swipePos = clampPercent(swipePos - step);
+    } else if (event.key === "ArrowRight") {
+      swipePos = clampPercent(swipePos + step);
+    } else if (event.key === "Home") {
+      swipePos = 0;
+    } else if (event.key === "End") {
+      swipePos = 100;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function onionKeydown(event: KeyboardEvent) {
+    if (!event.shiftKey) return;
+    if (event.key === "ArrowLeft") {
+      onionOpacity = clampPercent(onionOpacity - 10);
+      event.preventDefault();
+    } else if (event.key === "ArrowRight") {
+      onionOpacity = clampPercent(onionOpacity + 10);
+      event.preventDefault();
+    }
+  }
+
   function keyboard(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey || (event.target as HTMLElement)?.matches("input, textarea, select")) return;
-    const next: Record<string, Mode | undefined> = { "1": sources.old ? "old" : undefined, "2": sources.new ? "new" : undefined, "3": sources.old && sources.new ? "compare" : undefined };
+    const next: Record<string, Mode | undefined> = {
+      "1": sources.old ? "old" : undefined,
+      "2": sources.new ? "new" : undefined,
+      "3": sources.old && sources.new ? "compare" : undefined,
+      "4": canImageOverlay ? "swipe" : undefined,
+      "5": canImageOverlay ? "onion" : undefined,
+    };
     if (event.key in next) {
       const value = next[event.key];
       if (value) { mode = value; event.preventDefault(); }
@@ -233,7 +338,7 @@
   }
 </script>
 
-<!-- 这里只监听 1/2/3/0 冒泡来切换比较方式与缩放，容器本身不是可交互控件。 -->
+<!-- 这里只监听 1/2/3/4/5/0 冒泡来切换比较方式与缩放，容器本身不是可交互控件。 -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <section class="binary-preview" aria-label="文件内容预览" tabindex="0" onkeydown={keyboard}>
   <div class="preview-toolbar">
@@ -244,6 +349,8 @@
         {#if sources.old && sources.new}
           <button type="button" aria-pressed={mode === "compare"} title="并排比较（3）" onclick={() => (mode = "compare")}>并排比较</button>
         {/if}
+        <button type="button" aria-pressed={mode === "swipe"} title={canImageOverlay ? "卷帘滑块对比（4）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "swipe")}>卷帘</button>
+        <button type="button" aria-pressed={mode === "onion"} title={canImageOverlay ? "洋葱皮透明度对比（5）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "onion")}>洋葱皮</button>
       </div>
     {:else}
       <span class="preview-current" title={sources.new?.path ?? ""}>当前文件</span>
@@ -265,6 +372,108 @@
       {/if}
     </p>
   {/if}
+  {#if overlayMode && canImageOverlay}
+    <div class="overlay-compare" data-mode={mode}>
+      <div class="overlay-bar">
+        <div class="overlay-meta">
+          <span>改动前：{panes.old.width != null && panes.old.height != null ? `${panes.old.width} × ${panes.old.height}` : "—"}</span>
+          <span>改动后：{panes.new.width != null && panes.new.height != null ? `${panes.new.width} × ${panes.new.height}` : "—"}</span>
+          {#if dimensionsDiffer}
+            <span class="overlay-size-diff" role="status">
+              尺寸不同（改动前 {panes.old.width} × {panes.old.height} → 改动后 {panes.new.width} × {panes.new.height}，等比居中对齐，不拉伸）
+            </span>
+          {/if}
+        </div>
+        {#if mode === "swipe"}
+          <div class="overlay-control">
+            <span>分割位置</span>
+            <strong class="overlay-value">{swipePos}%</strong>
+            <button type="button" class="btn btn-ghost btn-xs" onclick={() => (swipePos = 50)}>居中</button>
+          </div>
+        {:else}
+          <label class="overlay-control">
+            <span>改动前</span>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              aria-label="洋葱皮透明度"
+              bind:value={onionOpacity}
+              onkeydown={onionKeydown}
+            />
+            <span>改动后</span>
+            <strong class="overlay-value">{onionOpacity}%</strong>
+          </label>
+        {/if}
+      </div>
+      {#if panes.old.refreshing || panes.new.refreshing}
+        <p class="preview-message inline" role="status"><span class="spinner"></span> 正在刷新图片对比…</p>
+      {/if}
+      <div class="image-preview overlay-stage" class:original={zoom}>
+        {#if mode === "swipe"}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="overlay-frame swipe-frame" class:dragging={draggingSwipe} bind:this={swipeFrame} onmousedown={startSwipeDrag}>
+            <img
+              class="overlay-img overlay-base"
+              src={panes.new.result?.dataUrl ?? ""}
+              alt={`改动后：${sources.new?.path ?? ""}`}
+              draggable="false"
+              onload={(event) => imageLoaded("new", event)}
+              onerror={() => imageError("new")}
+            />
+            <div class="swipe-clip" style={`clip-path: inset(0 ${100 - swipePos}% 0 0)`}>
+              <img
+                class="overlay-img overlay-top"
+                src={panes.old.result?.dataUrl ?? ""}
+                alt={`改动前：${sources.old?.path ?? ""}`}
+                draggable="false"
+                onload={(event) => imageLoaded("old", event)}
+                onerror={() => imageError("old")}
+              />
+            </div>
+            <span class="overlay-tag left" aria-hidden="true">改动前</span>
+            <span class="overlay-tag right" aria-hidden="true">改动后</span>
+            <div
+              class="swipe-handle"
+              role="slider"
+              tabindex="0"
+              aria-label="卷帘对比分割位置"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={swipePos}
+              aria-valuetext={`${swipePos}%`}
+              style={`left: ${swipePos}%`}
+              onmousedown={startSwipeDrag}
+              onkeydown={swipeKeydown}
+            >
+              <span class="swipe-grip" aria-hidden="true">⇆</span>
+            </div>
+          </div>
+        {:else}
+          <div class="overlay-frame onion-frame">
+            <img
+              class="overlay-img overlay-base"
+              src={panes.old.result?.dataUrl ?? ""}
+              alt={`改动前：${sources.old?.path ?? ""}`}
+              draggable="false"
+              onload={(event) => imageLoaded("old", event)}
+              onerror={() => imageError("old")}
+            />
+            <img
+              class="overlay-img overlay-top onion-top"
+              src={panes.new.result?.dataUrl ?? ""}
+              alt={`改动后：${sources.new?.path ?? ""}`}
+              style={`opacity: ${onionOpacity / 100}`}
+              draggable="false"
+              onload={(event) => imageLoaded("new", event)}
+              onerror={() => imageError("new")}
+            />
+          </div>
+        {/if}
+      </div>
+    </div>
+  {:else}
   <div class="preview-panes" class:comparing>
     {#each visibleSides as side (side)}
       {@const pane = panes[side]}
@@ -321,6 +530,7 @@
       </section>
     {/each}
   </div>
+  {/if}
 </section>
 
 <style>
@@ -343,6 +553,26 @@
   .image-preview.placeholder p { margin: 0; }
   .image-preview img { max-width: 100%; max-height: 60vh; object-fit: contain; }
   .image-preview.original img { max-width: none; max-height: none; }
+  .overlay-compare { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+  .overlay-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-8) var(--space-12); padding: var(--space-6) var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface-2); font-size: var(--text-xs); color: var(--fg-muted); flex-shrink: 0; }
+  .overlay-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
+  .overlay-size-diff { display: inline-flex; align-items: center; padding: var(--space-2) var(--space-8); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-weight: var(--weight-medium); }
+  .overlay-control { display: inline-flex; align-items: center; gap: var(--space-8); color: var(--fg-muted); }
+  .overlay-control input[type="range"] { width: 140px; accent-color: var(--accent); cursor: pointer; }
+  .overlay-value { min-width: 34px; text-align: right; font-family: var(--mono); color: var(--fg); font-weight: var(--weight-medium); }
+  .overlay-stage { display: flex; align-items: center; justify-content: center; }
+  .overlay-frame { position: relative; display: inline-grid; place-items: center; max-width: 100%; user-select: none; }
+  .overlay-frame.swipe-frame { cursor: ew-resize; }
+  .overlay-frame.dragging { cursor: grabbing; }
+  .overlay-img { grid-area: 1 / 1; display: block; object-fit: contain; }
+  .swipe-clip { grid-area: 1 / 1; display: grid; place-items: center; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
+  .onion-top { pointer-events: none; }
+  .overlay-tag { position: absolute; top: var(--space-8); z-index: 2; padding: var(--space-2) var(--space-8); border-radius: var(--radius-sm); background: var(--surface-glass); border: 1px solid var(--border); color: var(--fg); font-size: var(--text-xs); pointer-events: none; }
+  .overlay-tag.left { left: var(--space-8); }
+  .overlay-tag.right { right: var(--space-8); }
+  .swipe-handle { position: absolute; top: 0; bottom: 0; z-index: 3; width: 2px; transform: translateX(-50%); background: var(--accent); cursor: ew-resize; outline: none; }
+  .swipe-handle:focus-visible { box-shadow: var(--focus-ring); }
+  .swipe-grip { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow-sm); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
   .archive-list { flex: 1; min-height: 120px; overflow: auto; }
   .archive-entry { display: flex; gap: 8px; align-items: center; height: 30px; padding: 0 14px; font-size: var(--text-sm); }
   .archive-entry span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

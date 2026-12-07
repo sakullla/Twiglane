@@ -2,6 +2,7 @@ import type {
   BranchInfo,
   BatchDeleteResult,
   ChangeKind,
+  CommitOptions,
   DiffHunk,
   DiffLine,
   DiffResponse,
@@ -93,6 +94,8 @@ export type RemoteOpenResult =
     preferences?: { draft: string; reviewProgress: import("./types").StoredReviewProgress };
     preferencesWarning?: string | null;
     projectHostId?: string;
+    capabilities?: string[];
+    features?: string[];
   }
   | { kind: "provision_pending"; operationId: string; message: string }
   | { kind: "install_required"; version: string; size: number; confirmationId?: string };
@@ -130,7 +133,7 @@ export interface RemoteDiffPage {
 
 export type RemoteWriteAction =
   | { op: "stage" | "unstage"; path: string }
-  | { op: "commit"; message: string; pushAfter?: boolean };
+  | { op: "commit"; message: string; pushAfter?: boolean; options?: CommitOptions };
 
 export interface RemotePushContinuation {
   head: string;
@@ -206,6 +209,16 @@ export const REMOTE_READ_OPS = [
   "pathSearch",
   "contentSearch",
   "editSnapshot",
+  "resetPreview",
+  "commitTemplate",
+  "lineHistory",
+  "resolveRevision",
+  "worktreePrunePreview",
+  "exportPatch",
+  "applyPatchPreview",
+  "gitConfigList",
+  "gitActivityLog",
+  "clearGitActivityLog",
 ] as const;
 
 export const REMOTE_WRITE_OPS = [
@@ -266,7 +279,30 @@ export const REMOTE_WRITE_OPS = [
   "copyEntry",
   "moveEntry",
   "deleteEntries",
+  "resetBranch",
+  "stashBranch",
+  "deleteRemoteTag",
+  "worktreePrune",
+  "lockWorktree",
+  "unlockWorktree",
+  "applyPatch",
+  "gitConfigSet",
+  "gitConfigUnset",
 ] as const;
+
+/** 远端 agent v2 握手 `features` 中的细粒度特性标识。 */
+export const REMOTE_AGENT_FEATURES = [
+  "syncCredential",
+  "mergeSquash",
+  "stashOptions",
+  "commitOptions",
+  "historyAdvanced",
+  "tagSignAuth",
+  "worktreeModes",
+  "activityLog",
+] as const;
+
+export type RemoteAgentFeature = (typeof REMOTE_AGENT_FEATURES)[number];
 
 export const REMOTE_TERMINAL_OPS = [
   "terminalProfiles",

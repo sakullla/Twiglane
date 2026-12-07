@@ -56,6 +56,10 @@ export interface CommandState {
   previousBranch?: string | null;
   /** 提交范围口径的已暂存文件数，与提交区 paths.length 同源。 */
   stagedCount: number;
+  /** 是否开启了「允许空提交（--allow-empty）」：开启时暂存区为空且草稿非空即可提交。 */
+  allowEmptyCommit?: boolean;
+  /** 当前仓库是否为 SSH 远端仓库：为真时禁用仅限本机的外部工具入口。 */
+  isRemoteRepo?: boolean;
   /** 「全部暂存」的精确目标：列表当前可见、未暂存且非冲突的文件路径。 */
   stageTargets: string[];
   /** 「全部取消暂存」的精确目标：列表当前可见、已暂存且非冲突的文件路径。 */
@@ -162,12 +166,16 @@ export const switchBlockedReason = (state: CommandState) => busyReason(state);
  * 面板里因此不会出现「按钮是灰的、面板里却看起来能点」的分叉（R11）。
  */
 const canCommit = (state: CommandState) =>
-  hasRepo(state) && idle(state) && state.stagedCount > 0 && hasCommitSummary(state.draft);
+  hasRepo(state) && idle(state) && (state.stagedCount > 0 || state.allowEmptyCommit === true) && hasCommitSummary(state.draft);
 const commitReason = (state: CommandState) => {
   if (!state.hasRepo) return "先打开一个仓库";
   if (state.writeLocked) return busyReason(state);
-  return state.stagedCount === 0 ? "先暂存要提交的文件" : "填写提交说明后即可提交";
+  return state.stagedCount === 0 && !state.allowEmptyCommit ? "先暂存要提交的文件" : "填写提交说明后即可提交";
 };
+
+const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库，SSH 远端仓库不可用";
+const localToolAvailable = (state: CommandState) => hasRepo(state) && !state.isRemoteRepo;
+const localToolReason = (state: CommandState) => (!state.hasRepo ? "先打开一个仓库" : EXTERNAL_TOOL_REMOTE_REASON);
 
 const NO_FILE_REASON = "先选择一个文件";
 /** 审查工作台只在有审查目标时存在。 */
@@ -636,6 +644,44 @@ const TASK_COMMANDS: CommandSpec[] = [
     hint: "外观与运行环境",
     available: () => true,
   },
+  {
+    id: "task.reset",
+    group: "任务",
+    title: "重置当前分支…",
+    hint: "将当前分支重置到指定提交（soft / mixed / hard），执行前先预览影响",
+    available: (state) => hasRepo(state) && idle(state),
+    reason: repoBusyReason,
+  },
+  {
+    id: "task.patch",
+    group: "任务",
+    title: "补丁导出与应用…",
+    hint: "将工作区改动或提交导出为 .patch，或预检后应用本地补丁",
+    available: hasRepo,
+    reason: hasRepoReason,
+  },
+  {
+    id: "task.localReview",
+    group: "任务",
+    title: "本地审阅工作区改动",
+    hint: "在独立审阅工作台逐文件检视并批注当前工作区改动，与 Cliora 来源隔离",
+    available: hasRepo,
+    reason: hasRepoReason,
+  },
+  {
+    id: "task.gitConfig",
+    group: "任务",
+    title: "Git 配置…",
+    hint: "查看与修改白名单内的全局与当前仓库 Git 配置（作者、签名、模板等）",
+    available: () => true,
+  },
+  {
+    id: "task.externalTools",
+    group: "任务",
+    title: "外部工具配置…",
+    hint: "探测并配置本机外部编辑器、终端、Diff 与 Merge 工具（仅限本地仓库）",
+    available: () => true,
+  },
 ];
 
 const REPO_COMMANDS: CommandSpec[] = [
@@ -686,6 +732,22 @@ const REPO_COMMANDS: CommandSpec[] = [
     hint: "创建本地项目或打开与 Cliora 共用的 .dev-workspace.json 清单",
     available: idle,
     reason: busyReason,
+  },
+  {
+    id: "external.openEditor",
+    group: "仓库",
+    title: "在外部编辑器中打开",
+    hint: "使用已配置的本机编辑器打开当前仓库或选中文件（仅限本地仓库）",
+    available: localToolAvailable,
+    reason: localToolReason,
+  },
+  {
+    id: "external.openTerminal",
+    group: "仓库",
+    title: "在外部终端中打开",
+    hint: "使用已配置的本机外部终端在当前仓库根目录打开（仅限本地仓库）",
+    available: localToolAvailable,
+    reason: localToolReason,
   },
 ];
 
@@ -776,6 +838,15 @@ const SHELL_COMMANDS: CommandSpec[] = [
     hint: "在仓库根目录新开一个终端标签页",
     shortcut: `${MODIFIER_LABEL} ⇧ \``,
     keywords: "terminal shell new tab 新终端 标签",
+    available: hasRepo,
+    reason: hasRepoReason,
+  },
+  {
+    id: "activityLog.toggle",
+    group: "界面",
+    title: "Git 活动日志",
+    hint: "展开或收起底部脱敏 Git 命令活动日志抽屉",
+    keywords: "activity log git console command output 活动日志 命令日志 诊断",
     available: hasRepo,
     reason: hasRepoReason,
   },
@@ -911,11 +982,18 @@ const PALETTE_ALIASES: Record<string, string> = {
   "task.branch": "branch tag 管理分支 删除分支 重命名分支 管理标签 新建标签",
   "task.remote": "remote origin url 远端 远程地址",
   "task.settings": "settings preferences 偏好 首选项 配置 应用更新",
+  "task.reset": "reset soft mixed hard 重置 回退 提交",
+  "task.patch": "patch diff export apply format-patch 补丁 导出 应用",
+  "task.localReview": "review local worktree 审阅 本地审阅 批注 检视",
+  "task.gitConfig": "git config user email gpg signing template 配置 作者 签名 模板",
+  "task.externalTools": "external tools editor diff merge terminal 外部工具 编辑器 对比工具",
   "repo.add": "open 打开仓库 打开本地仓库",
   "repo.clone": "clone",
   "repo.create": "init 初始化仓库",
   "repo.copyPath": "copy path 仓库路径",
   "project.manage": "project workspace manifest 管理项目 项目清单 多仓库 cliora",
+  "external.openEditor": "open editor vscode cursor zed 外部编辑器 打开",
+  "external.openTerminal": "open external terminal 外部终端 打开",
   "theme.light": "theme light 主题 亮色 白天",
   "theme.dark": "theme dark 主题 暗色 夜间",
   "theme.system": "theme system auto 主题 自动",

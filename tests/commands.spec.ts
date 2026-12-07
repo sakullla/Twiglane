@@ -392,4 +392,71 @@ describe("文件导航命令", () => {
     expect(item?.keywords).toContain("reflog");
     expect(item?.keywords).toContain("恢复");
   });
+
+  it("支持 --allow-empty 下的提交可用性判定与原因区分", () => {
+    const local = commandById("commit.local")!;
+    const push = commandById("commit.push")!;
+    // 默认关闭 --allow-empty：暂存区为空时禁止提交。
+    const emptyStaged = state({ stagedCount: 0, draft: "chore: trigger CI" });
+    expect(commandAvailable(local, emptyStaged)).toBe(false);
+    expect(commandAvailable(push, emptyStaged)).toBe(false);
+    expect(commandReason(local, emptyStaged)).toBe("先暂存要提交的文件");
+
+    // 开启 --allow-empty 且有提交说明：允许提交。
+    const allowEmpty = state({ stagedCount: 0, draft: "chore: trigger CI", allowEmptyCommit: true });
+    expect(commandAvailable(local, allowEmpty)).toBe(true);
+    expect(commandAvailable(push, allowEmpty)).toBe(true);
+
+    // 开启 --allow-empty 但草稿为空：提示填写说明而不是提示暂存。
+    const emptyDraft = state({ stagedCount: 0, draft: "   ", allowEmptyCommit: true });
+    expect(commandAvailable(local, emptyDraft)).toBe(false);
+    expect(commandReason(local, emptyDraft)).toBe("填写提交说明后即可提交");
+  });
+
+  it("注册重置、补丁、Git 配置、外部工具、本地审阅与活动日志命令并保持分组连续", () => {
+    // 分组连续性约束：同一 group 只能在 COMMANDS 中连续出现一次。
+    const seenGroups = new Set<string>();
+    let prevGroup = "";
+    for (const command of COMMANDS) {
+      if (command.group !== prevGroup) {
+        expect(seenGroups.has(command.group), `分组 ${command.group} 交错出现`).toBe(false);
+        seenGroups.add(command.group);
+        prevGroup = command.group;
+      }
+    }
+
+    // 任务组新增命令。
+    expect(commandAvailable(commandById("task.reset")!, state())).toBe(true);
+    expect(commandAvailable(commandById("task.reset")!, state({ writeLocked: true, writing: true }))).toBe(false);
+    expect(commandAvailable(commandById("task.patch")!, state())).toBe(true);
+    expect(commandAvailable(commandById("task.patch")!, state({ hasRepo: false }))).toBe(false);
+    expect(commandAvailable(commandById("task.localReview")!, state())).toBe(true);
+    expect(commandAvailable(commandById("task.localReview")!, state({ hasRepo: false }))).toBe(false);
+    // Git 配置与外部工具配置在未打开仓库时仍可访问（全局配置 / 本机工具探测）。
+    expect(commandAvailable(commandById("task.gitConfig")!, state({ hasRepo: false }))).toBe(true);
+    expect(commandAvailable(commandById("task.externalTools")!, state({ hasRepo: false }))).toBe(true);
+
+    // 外部工具启动命令对 SSH 远端仓库禁用并说明仅支持本地仓库。
+    for (const id of ["external.openEditor", "external.openTerminal"]) {
+      const cmd = commandById(id)!;
+      expect(commandAvailable(cmd, state({ hasRepo: true, isRemoteRepo: false })), id).toBe(true);
+      expect(commandAvailable(cmd, state({ hasRepo: true, isRemoteRepo: true })), id).toBe(false);
+      expect(commandReason(cmd, state({ hasRepo: true, isRemoteRepo: true })), id).toContain("本地仓库");
+      expect(commandAvailable(cmd, state({ hasRepo: false })), id).toBe(false);
+      expect(commandReason(cmd, state({ hasRepo: false })), id).toBe("先打开一个仓库");
+    }
+
+    // 活动日志命令。
+    const log = commandById("activityLog.toggle")!;
+    expect(log.group).toBe("界面");
+    expect(commandAvailable(log, state())).toBe(true);
+    expect(commandAvailable(log, state({ hasRepo: false }))).toBe(false);
+    const items = paletteItems(state());
+    expect(items.find((entry) => entry.id === "task.reset")?.keywords).toContain("reset");
+    expect(items.find((entry) => entry.id === "task.patch")?.keywords).toContain("patch");
+    expect(items.find((entry) => entry.id === "task.gitConfig")?.keywords).toContain("config");
+    expect(items.find((entry) => entry.id === "task.externalTools")?.keywords).toContain("external");
+    expect(items.find((entry) => entry.id === "task.localReview")?.keywords).toContain("本地审阅");
+    expect(items.find((entry) => entry.id === "activityLog.toggle")?.keywords).toContain("活动日志");
+  });
 });

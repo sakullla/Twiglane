@@ -273,3 +273,109 @@ describe("图片预览的刷新稳定性", () => {
     expect(nextImage.parentElement?.classList.contains("original")).toBe(false);
   });
 });
+
+describe("R10：图片差异卷帘与洋葱皮对比", () => {
+  beforeEach(() => { filePreview.mockReset(); });
+
+  it("支持卷帘滑块（鼠标拖动、键盘微调与快捷键 4）及洋葱皮（透明度滑块与快捷键 5）并提示尺寸差", async () => {
+    filePreview.mockImplementation((_path, source) => Promise.resolve(image(source === sources.old ? "old" : "new")));
+    render(BinaryPreview, { sources, generation: 1, disabled: false });
+    const oldImg = await screen.findByAltText("改动前：old.png");
+    const newImg = await screen.findByAltText("改动后：new.png");
+    Object.defineProperties(oldImg, { naturalWidth: { value: 640 }, naturalHeight: { value: 480 } });
+    Object.defineProperties(newImg, { naturalWidth: { value: 320 }, naturalHeight: { value: 200 } });
+    await fireEvent.load(oldImg);
+    await fireEvent.load(newImg);
+
+    const region = screen.getByRole("region", { name: "文件内容预览" });
+    await fireEvent.keyDown(region, { key: "4" });
+    expect(screen.getByRole("button", { name: "卷帘" }).getAttribute("aria-pressed")).toBe("true");
+    // 尺寸不同提示包含双侧原始尺寸且说明不拉伸。
+    expect(screen.getByText(/尺寸不同.*640 × 480.*320 × 200/)).toBeTruthy();
+
+    const slider = screen.getByRole("slider", { name: "卷帘对比分割位置" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("50");
+    const clip = document.querySelector<HTMLElement>(".swipe-clip")!;
+    expect(clip.style.clipPath).toBe("inset(0 50% 0 0)");
+
+    // 键盘微调（普通 2%，Shift 10%，Home/End 边界）。
+    await fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("48");
+    await fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    expect(slider.getAttribute("aria-valuenow")).toBe("58");
+    await fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("0");
+    await fireEvent.keyDown(slider, { key: "End" });
+    expect(slider.getAttribute("aria-valuenow")).toBe("100");
+    await fireEvent.click(screen.getByRole("button", { name: "居中" }));
+    expect(slider.getAttribute("aria-valuenow")).toBe("50");
+
+    // 鼠标拖动分割位置。
+    const frame = document.querySelector<HTMLElement>(".swipe-frame")!;
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue({
+      left: 100, right: 300, top: 0, bottom: 200, width: 200, height: 200, x: 100, y: 0, toJSON: () => ({}),
+    });
+    await fireEvent.mouseDown(frame, { button: 0, clientX: 150 });
+    expect(slider.getAttribute("aria-valuenow")).toBe("25");
+    await fireEvent.mouseMove(window, { clientX: 260 });
+    expect(slider.getAttribute("aria-valuenow")).toBe("80");
+    await fireEvent.mouseUp(window);
+    await fireEvent.mouseMove(window, { clientX: 100 });
+    expect(slider.getAttribute("aria-valuenow")).toBe("80");
+
+    // 快捷键 5 切换至洋葱皮，调节透明度滑块与 Shift 键盘步进。
+    await fireEvent.keyDown(region, { key: "5" });
+    expect(screen.getByRole("button", { name: "洋葱皮" }).getAttribute("aria-pressed")).toBe("true");
+    const range = screen.getByLabelText("洋葱皮透明度") as HTMLInputElement;
+    expect(range.value).toBe("50");
+    const onionTop = document.querySelector<HTMLElement>(".onion-top")!;
+    expect(onionTop.style.opacity).toBe("0.5");
+
+    await fireEvent.input(range, { target: { value: "75" } });
+    expect(onionTop.style.opacity).toBe("0.75");
+    await fireEvent.keyDown(range, { key: "ArrowLeft", shiftKey: true });
+    expect(range.value).toBe("65");
+    expect(onionTop.style.opacity).toBe("0.65");
+  });
+
+  it("单侧缺失、LFS 未下载或解码失败时禁用卷帘/洋葱皮并自动回退", async () => {
+    // 删除文件（仅旧侧）：卷帘与洋葱皮禁用并说明原因。
+    filePreview.mockResolvedValue(image("old"));
+    const deletedView = render(BinaryPreview, { sources: { ...sources, new: null }, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    const swipeBtn = screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement;
+    const onionBtn = screen.getByRole("button", { name: "洋葱皮" }) as HTMLButtonElement;
+    expect(swipeBtn.disabled).toBe(true);
+    expect(onionBtn.disabled).toBe(true);
+    expect(swipeBtn.title).toContain("仅单侧存在图片");
+    deletedView.unmount();
+
+    // LFS 未下载一侧：禁用叠加对比。
+    filePreview.mockImplementation((_path, source) =>
+      Promise.resolve(
+        source === sources.old
+          ? image("old")
+          : image("new", { kind: "lfs", dataUrl: null, lfsOid: "abc", canDownload: true, message: "LFS 内容尚未下载。" }),
+      ),
+    );
+    const lfsView = render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    expect((screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "卷帘" }).title).toContain("LFS");
+    lfsView.unmount();
+
+    // 已进入卷帘后若单侧图片解码失败，自动退回并排模式且禁用卷帘/洋葱皮。
+    filePreview.mockImplementation((_path, source) => Promise.resolve(image(source === sources.old ? "old" : "new")));
+    render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    await screen.findByAltText("改动后：new.png");
+    await fireEvent.click(screen.getByRole("button", { name: "卷帘" }));
+    expect(screen.getByRole("slider", { name: "卷帘对比分割位置" })).toBeTruthy();
+
+    await fireEvent.error(screen.getByAltText("改动前：old.png"));
+    await waitFor(() => expect(screen.queryByRole("slider", { name: "卷帘对比分割位置" })).toBeNull());
+    expect((screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "洋葱皮" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("alert")).textContent).toContain("图片损坏");
+  });
+});

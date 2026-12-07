@@ -5,7 +5,10 @@ import type {
   BranchRecord,
   DiffLine,
   DiffResponse,
+  ExternalToolsConfig,
   FileChange,
+  GitActivityEntry,
+  GitConfigEntry,
   HistoryCommit,
   OpenedRepository,
   PreviewSources,
@@ -463,14 +466,25 @@ let stashRecords = [
   { oid: "deadbeef34567890deadbeef34567890deadbeef", message: "", committedAt: now - 86400 * 2 },
 ];
 
-function stashData(include: boolean) {
+function stashData(include: boolean, options?: { stagedOnly?: boolean; keepIndex?: boolean; paths?: string[] }) {
   const many = previewParams.get("stash") === "many";
   const allTracked = many
     ? Array.from({ length: 3200 }, (_, index) => `src/generated/feature-${index % 40}/module-${index}.ts`)
     : files.filter((item) => !item.untracked && !item.unmerged).map((item) => item.path);
+  const stagedPaths = files.filter((item) => item.staged !== "none" && !item.unmerged).map((item) => item.path);
   const trackedPaths = allTracked.slice(0, 200);
   const untrackedPaths = files.filter((item) => item.untracked).map((item) => item.path);
-  const canSave = trackedPaths.length > 0 || (include && untrackedPaths.length > 0);
+  const stagedOnly = options?.stagedOnly === true;
+  const keepIndex = options?.keepIndex === true;
+  const selectedPaths = options?.paths ?? [];
+  const willSavePaths = stagedOnly
+    ? stagedPaths
+    : selectedPaths.length > 0
+      ? selectedPaths
+      : [...trackedPaths, ...(include ? untrackedPaths : [])];
+  const canSave = stagedOnly
+    ? stagedPaths.length > 0
+    : willSavePaths.length > 0;
   return {
     generation,
     preview: {
@@ -481,8 +495,17 @@ function stashData(include: boolean) {
       untrackedPaths,
       ignoredPaths: ["debug.log"],
       includeUntracked: include,
+      stagedOnly,
+      keepIndex,
+      stagedCount: stagedPaths.length,
+      stagedPaths,
+      selectedPaths,
+      willSaveCount: willSavePaths.length,
+      willSavePaths,
       canSave,
-      summary: `将保存已跟踪的暂存和未暂存改动 ${allTracked.length} 个。未跟踪文件 ${untrackedPaths.length} 个${include ? "会一并保存" : "这次不保存"}。忽略文件 1 个不会保存。`,
+      summary: stagedOnly
+        ? `仅保存已暂存改动 ${stagedPaths.length} 个。`
+        : `将保存已跟踪的暂存和未暂存改动 ${allTracked.length} 个。未跟踪文件 ${untrackedPaths.length} 个${include ? "会一并保存" : "这次不保存"}。忽略文件 1 个不会保存。`,
     },
     records: stashRecords.map((item) => ({ ...item })),
     snapshot: snapshot(),
@@ -547,6 +570,56 @@ export async function pickFile() {
 }
 export async function saveWorkspaceFile() { return "/work/shared/new-project.dev-workspace.json"; }
 export async function pickDirectories() { return ["/work/discovered/service-one", "/work/discovered/service-two"]; }
+export async function pickPatchFile() { return "/work/changes.patch"; }
+export async function savePatchFile() { return "/work/exported.patch"; }
+export async function saveMarkdownFile() { return "/work/review.md"; }
+export function remoteHasCapability() { return true; }
+export function remoteHasFeature() { return true; }
+
+let mockExternalTools: ExternalToolsConfig = {
+  editor: { presetId: "vscode", executable: "C:/Program Files/Microsoft VS Code/Code.exe", args: ["{repo}", "--goto", "{file}:{line}:{col}"] },
+  terminal: { presetId: "windows-terminal", executable: "C:/Windows/System32/wt.exe", args: ["-d", "{repo}"] },
+  diffTool: { presetId: null, executable: "", args: [] },
+  mergeTool: { presetId: null, executable: "", args: [] },
+};
+
+let mockGitConfig: GitConfigEntry[] = [
+  { key: "user.name", localValue: null, globalValue: "林知远", effectiveValue: "林知远", source: "global" },
+  { key: "user.email", localValue: "dev@twiglane.local", globalValue: "dev@example.com", effectiveValue: "dev@twiglane.local", source: "local" },
+  { key: "commit.gpgsign", localValue: null, globalValue: "false", effectiveValue: "false", source: "global" },
+  { key: "gpg.format", localValue: null, globalValue: "openpgp", effectiveValue: "openpgp", source: "global" },
+  { key: "user.signingkey", localValue: null, globalValue: null, effectiveValue: null, source: "unset" },
+  { key: "commit.template", localValue: null, globalValue: null, effectiveValue: null, source: "unset" },
+  { key: "core.autocrlf", localValue: null, globalValue: "input", effectiveValue: "input", source: "global" },
+  { key: "pull.rebase", localValue: null, globalValue: "false", effectiveValue: "false", source: "global" },
+];
+
+let mockActivityLog: GitActivityEntry[] = [
+  {
+    id: 1,
+    timestampMs: Date.now() - 45_000,
+    source: "local",
+    kind: "read",
+    args: ["status", "--porcelain=v2", "--branch", "-z"],
+    durationMs: 14,
+    status: "ok",
+    exitCode: 0,
+    stdoutExcerpt: "# branch.head feature/modern-ui",
+    stderrExcerpt: "",
+  },
+  {
+    id: 2,
+    timestampMs: Date.now() - 12_000,
+    source: "local",
+    kind: "write",
+    args: ["fetch", "--prune"],
+    durationMs: 420,
+    status: "ok",
+    exitCode: 0,
+    stdoutExcerpt: "",
+    stderrExcerpt: "From https://github.com/example/twiglane",
+  },
+];
 const workspaceHost = "11111111-1111-4111-8111-111111111111";
 let projectData: Projects = { hostId: workspaceHost, projects: previewParams.has("projects") ? [{
   manifest: { schemaVersion: 1, workspaceId: "22222222-2222-4222-8222-222222222222", name: "北辰业务平台 · 多仓库", revision: 1,
@@ -753,6 +826,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       recent,
       settingsWarning: null,
       terminal: { profile: null, fontSize: 13 },
+      externalTools: structuredClone(mockExternalTools),
       changeRequestsEnabled,
     }),
   addRepository: () => ok(opened(recent[0].path)),
@@ -1830,6 +1904,16 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       mergeOperation = "none";
       return ok({ ...mergeData(), switchedFrom: target && target !== from ? from : null, fastForwarded: true }, 400);
     }
+    if (mode === "squash") {
+      mergeOperation = "none";
+      return ok({
+        ...mergeData(),
+        switchedFrom: target && target !== from ? from : null,
+        fastForwarded: false,
+        squashed: true,
+        squashMessage: `Squashed commit of ${source}\n\n- 汇总来源分支净改动到暂存区`,
+      }, 400);
+    }
     mergeOperation = "merge";
     if (source !== "main") files = files.filter((item) => !item.unmerged);
     return ok({ ...mergeData(), switchedFrom: target && target !== from ? from : null, fastForwarded: false }, 400);
@@ -2171,4 +2255,203 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   measureSample: () => ok(undefined, 0),
   measureFinish: () => ok(undefined, 0),
   measureWait: () => ok(undefined, 0),
+  resetPreview: (_path: string, target: string) => {
+    const index = Math.max(1, commits.findIndex((item) => item.oid === target));
+    const targetCommit = commits[index] ?? commits[1];
+    const stagedPaths = files.filter((item) => item.staged !== "none" && !item.unmerged).map((item) => item.path);
+    const unstagedPaths = files.filter((item) => item.unstaged !== "none" && !item.untracked && !item.unmerged).map((item) => item.path);
+    const untrackedPaths = files.filter((item) => item.untracked).map((item) => item.path);
+    return ok({
+      generation,
+      target: targetCommit.oid,
+      targetSummary: targetCommit.summary,
+      targetAuthorName: targetCommit.authorName,
+      targetAuthoredAt: targetCommit.authoredAt,
+      headOid: commits[0].oid,
+      headSummary: commits[0].summary,
+      branch: branch.name,
+      dropped: commits.slice(0, Math.min(index, 5)).map(brief),
+      droppedTruncated: index > 5,
+      recovered: [],
+      recoveredTruncated: false,
+      stagedPaths,
+      unstagedPaths,
+      untrackedPaths,
+      stagedCount: stagedPaths.length,
+      unstagedCount: unstagedPaths.length,
+      untrackedCount: untrackedPaths.length,
+      hasDirtyTracked: stagedPaths.length > 0 || unstagedPaths.length > 0,
+      canReset: true,
+      blocker: null,
+      note: `将把 ${branch.name} 重置到 ${targetCommit.oid.slice(0, 7)}。`,
+    }, 180);
+  },
+  resetBranch: (_path: string, target: string, mode: string) => {
+    generation += 1;
+    return ok({
+      generation,
+      mode,
+      previousHead: commits[0].oid,
+      headOid: target,
+      branch: branch.name,
+      note: `已按 --${mode} 重置 ${branch.name}。`,
+      snapshot: snapshot(),
+    }, 240);
+  },
+  stashBranch: (_path: string, oid: string, branchName: string) => {
+    stashRecords = stashRecords.filter((item) => item.oid !== oid);
+    branch.name = branchName;
+    generation += 1;
+    return ok({
+      generation,
+      oid,
+      branch: branchName,
+      kept: false,
+      conflicted: false,
+      conflictPaths: [],
+      note: `已从临时保存创建并切换到分支 ${branchName}。`,
+      snapshot: snapshot(),
+    }, 220);
+  },
+  commitTemplate: () => ok({ configured: false, path: null, content: null, warning: null }, 60),
+  lineHistory: (_path: string, filePath: string, startLine: number, endLine: number, rev: string | null) =>
+    ok({
+      generation,
+      path: filePath,
+      startLine,
+      endLine,
+      rev,
+      entries: [
+        {
+          commit: commits[0],
+          filePath,
+          patch: `@@ -${startLine},2 +${startLine},3 @@\n-const prev = true;\n+const next = true;`,
+          lines: [
+            { kind: "hunk", text: `@@ -${startLine},2 +${startLine},3 @@`, oldNo: null, newNo: null, hunkIndex: 0 },
+            { kind: "del", text: "const prev = true;", oldNo: startLine, newNo: null, hunkIndex: 0 },
+            { kind: "add", text: "const next = true;", oldNo: null, newNo: startLine, hunkIndex: 0 },
+          ],
+        },
+      ],
+      hasMore: false,
+    }, 180),
+  resolveRevision: (_path: string, rev: string) => {
+    const matched = commits.find((item) => item.oid.startsWith(rev.trim())) ?? commits[0];
+    return ok({
+      generation,
+      input: rev,
+      oid: matched.oid,
+      summary: matched.summary,
+      authorName: matched.authorName,
+      authoredAt: matched.authoredAt,
+    }, 80);
+  },
+  deleteRemoteTag: (_path: string, _remote: string, name: string, deleteLocal: boolean) => {
+    remoteTagOids.delete(name);
+    if (deleteLocal) mockTags = mockTags.filter((tag) => tag.name !== name);
+    generation += 1;
+    return ok({ generation, tags: mockTags.map((tag) => ({ ...tag })), snapshot: snapshot() }, 200);
+  },
+  worktreePrunePreview: () =>
+    ok({
+      generation,
+      entries: [{ path: "C:/Users/dev/wt/stale-branch", reason: "gitdir file points to non-existent location" }],
+      note: "发现 1 条可清理的失效工作区记录。",
+    }, 120),
+  worktreePrune: () => {
+    generation += 1;
+    return ok({
+      generation,
+      pruned: [{ path: "C:/Users/dev/wt/stale-branch", reason: "gitdir file points to non-existent location" }],
+      note: "已清理 1 条失效工作区记录。",
+    }, 180);
+  },
+  lockWorktree: (_path: string, targetPath: string, reason: string | null) => {
+    generation += 1;
+    return ok({ generation, path: targetPath, locked: true, reason: reason ?? null, note: "已锁定工作区。" }, 120);
+  },
+  unlockWorktree: (_path: string, targetPath: string) => {
+    generation += 1;
+    return ok({ generation, path: targetPath, locked: false, reason: null, note: "已解锁工作区。" }, 120);
+  },
+  exportPatch: () =>
+    ok({
+      generation,
+      patchText: "diff --git a/src/App.svelte b/src/App.svelte\n--- a/src/App.svelte\n+++ b/src/App.svelte\n@@ -1 +1 @@\n-old\n+new\n",
+      byteLen: 112,
+      fileCount: 1,
+      note: "已导出 1 个文件的补丁。",
+    }, 140),
+  readPatchFile: (filePath: string) =>
+    ok({
+      path: filePath,
+      content: "diff --git a/src/App.svelte b/src/App.svelte\n--- a/src/App.svelte\n+++ b/src/App.svelte\n@@ -1 +1 @@\n-old\n+new\n",
+      byteLen: 112,
+    }, 60),
+  applyPatchPreview: () =>
+    ok({
+      generation,
+      files: [{ path: "src/App.svelte", additions: 1, deletions: 1, binary: false }],
+      additions: 1,
+      deletions: 1,
+      canApplyClean: true,
+      canApplyIndex: true,
+      canApplyThreeWay: true,
+      note: "补丁可干净应用到工作区（1 个文件）。",
+      errorDetail: null,
+    }, 140),
+  applyPatch: (_path: string, _patchText: string, mode: string) => {
+    generation += 1;
+    return ok({
+      generation,
+      mode,
+      appliedFiles: ["src/App.svelte"],
+      hasConflicts: false,
+      conflictPaths: [],
+      note: "补丁已应用。",
+      snapshot: snapshot(),
+    }, 200);
+  },
+  gitConfigList: (path: string | null) =>
+    ok({ hasRepo: Boolean(path), generation: path ? generation : null, entries: structuredClone(mockGitConfig) }, 80),
+  gitConfigSet: (path: string | null, scope: "local" | "global", key: string, value: string) => {
+    mockGitConfig = mockGitConfig.map((entry) => {
+      if (entry.key !== key) return entry;
+      const next = { ...entry, ...(scope === "local" ? { localValue: value } : { globalValue: value }) };
+      const effectiveValue = next.localValue ?? next.globalValue;
+      const source = next.localValue != null ? "local" : next.globalValue != null ? "global" : "unset";
+      return { ...next, effectiveValue, source };
+    });
+    if (path && scope === "local") generation += 1;
+    return ok({ hasRepo: Boolean(path), generation: path ? generation : null, entries: structuredClone(mockGitConfig) }, 100);
+  },
+  gitConfigUnset: (path: string | null, scope: "local" | "global", key: string) => {
+    mockGitConfig = mockGitConfig.map((entry) => {
+      if (entry.key !== key) return entry;
+      const next = { ...entry, ...(scope === "local" ? { localValue: null } : { globalValue: null }) };
+      const effectiveValue = next.localValue ?? next.globalValue;
+      const source = next.localValue != null ? "local" : next.globalValue != null ? "global" : "unset";
+      return { ...next, effectiveValue, source };
+    });
+    if (path && scope === "local") generation += 1;
+    return ok({ hasRepo: Boolean(path), generation: path ? generation : null, entries: structuredClone(mockGitConfig) }, 100);
+  },
+  detectExternalTools: () =>
+    ok([
+      { kind: "editor", presetId: "vscode", name: "Visual Studio Code", executable: "C:/Program Files/Microsoft VS Code/Code.exe", defaultArgs: ["{repo}", "--goto", "{file}:{line}:{col}"] },
+      { kind: "terminal", presetId: "windows-terminal", name: "Windows Terminal", executable: "C:/Windows/System32/wt.exe", defaultArgs: ["-d", "{repo}"] },
+    ], 120),
+  setExternalTools: (config: ExternalToolsConfig) => {
+    mockExternalTools = structuredClone(config);
+    return ok(structuredClone(mockExternalTools), 60);
+  },
+  openExternalTool: (request: { kind: string }) =>
+    ok({ kind: request.kind, executable: "mock-tool", launchedArgs: [], note: "已在预览 mock 中模拟启动外部工具。" }, 80),
+  saveReviewMarkdown: (filePath: string, content: string) =>
+    ok({ path: filePath, byteLen: new TextEncoder().encode(content).length }, 60),
+  gitActivityLog: () => ok(structuredClone(mockActivityLog), 40),
+  clearGitActivityLog: () => {
+    mockActivityLog = [];
+    return ok(undefined, 20);
+  },
 };

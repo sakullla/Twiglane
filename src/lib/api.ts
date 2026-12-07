@@ -64,22 +64,48 @@ import type {
   CommitBranches,
   CommitDetail,
   CompareFiles,
+  CommitOptions,
   CommitPushReport,
   CommitResult,
+  CommitTemplateResult,
+  DetectedExternalTool,
   DiffResponse,
+  ExternalToolLaunchRequest,
+  ExternalToolLaunchResult,
+  ExternalToolsConfig,
   FileHistoryPage,
   FileBlame,
   BlameView,
   BlameOptions,
+  GitActivityEntry,
+  GitConfigScope,
+  GitConfigSnapshot,
   GitInfo,
   GitLabInstanceEntry,
   CherryPickOutcome,
   HistoryPage,
   IgnoreOutcome,
+  LineHistory,
+  MergeMode,
   OpenedRepository,
   PanelWidths,
+  PatchApplyMode,
+  PatchApplyPreview,
+  PatchApplyResult,
+  PatchExportResult,
+  PatchExportSource,
+  ReadPatchFileResult,
   RecentRepo,
+  ResetMode,
+  ResetPreview,
+  ResetResult,
+  ResolvedRevision,
+  SaveReviewMarkdownResult,
   WorktreeBranchPlan,
+  WorktreeCreateMode,
+  WorktreeLockResult,
+  WorktreePrunePreview,
+  WorktreePruneResult,
   WorktreeRemoval,
   RemoteRecentRepo,
   RepositoryContentSearch,
@@ -95,7 +121,9 @@ import type {
   PullConfigHint,
   RemoteTag,
   SettingsDto,
+  StashBranchResult,
   StashDetail,
+  StashOptions,
   RemoteSshSettings,
   SshInstallOutcome,
   SshInstallProgress,
@@ -144,7 +172,7 @@ export interface FetchOptions {
   background?: boolean;
 }
 
-/** 历史筛选。缺省字段不传，后端按当前分支、无作者、无日期、无路径处理。 */
+/** 历史筛选。缺省字段不传，后端按当前分支、无作者、无日期、无路径与默认选项处理。 */
 export interface HistoryFilters {
   scope?: string;
   author?: string;
@@ -152,6 +180,12 @@ export interface HistoryFilters {
   until?: number;
   path?: string;
   query?: string;
+  pickaxe?: string;
+  pickaxeRegex?: boolean;
+  grepRegex?: boolean;
+  caseSensitive?: boolean;
+  firstParent?: boolean;
+  noMerges?: boolean;
 }
 
 function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: boolean): Record<string, unknown> {
@@ -163,6 +197,30 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
   if (filters.until != null) payload.until = filters.until;
   if (!fileHistory && filters.path) payload.pathFilter = filters.path;
   if (fileHistory && filters.query) payload.query = filters.query;
+  if (!fileHistory) {
+    if (filters.pickaxe) payload.pickaxe = filters.pickaxe;
+    if (filters.pickaxeRegex) payload.pickaxeRegex = true;
+    if (filters.grepRegex) payload.grepRegex = true;
+    if (filters.caseSensitive) payload.caseSensitive = true;
+    if (filters.firstParent) payload.firstParent = true;
+    if (filters.noMerges) payload.noMerges = true;
+  }
+  return payload;
+}
+
+function isDefaultCommitOptions(options?: CommitOptions | null): boolean {
+  if (!options) return true;
+  return !options.signoff && (options.gpgSign ?? "default") === "default" && !options.allowEmpty && !options.noVerify;
+}
+
+type StashExtraOptions = Pick<StashOptions, "stagedOnly" | "keepIndex" | "paths">;
+
+function stashOptionsPayload(options?: StashExtraOptions | null): Record<string, unknown> {
+  if (!options) return {};
+  const payload: Record<string, unknown> = {};
+  if (options.stagedOnly) payload.stagedOnly = true;
+  if (options.keepIndex) payload.keepIndex = true;
+  if (options.paths && options.paths.length > 0) payload.paths = options.paths;
   return payload;
 }
 
@@ -243,6 +301,9 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "stash_detail", "stash_file_diff", "stash_state", "tag_remote_state", "tag_state",
   "task_review", "task_review_token", "worktree_branch_plan", "worktree_overview",
   "cancel_remote", "cancel_reads", "cancel_document_resources",
+  "reset_preview", "commit_template", "line_history", "resolve_revision",
+  "worktree_prune_preview", "export_patch", "apply_patch_preview",
+  "git_config_list", "git_activity_log", "clear_git_activity_log",
 ]);
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
@@ -251,6 +312,7 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
   // 破坏性操作：明确列出，下面的前缀规则再兜底。
   "checkout_commit", "undo_commit", "abort_merge", "reflog_restore", "interactive_rebase_start",
   "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
+  "stash_branch", "apply_patch", "worktree_prune",
 ]);
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
 const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
@@ -261,6 +323,7 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   "resolveConflict", "stashApply", "revert", "amendCommit",
   // SSH 远端补齐的写入：放弃按块/行、恢复并删除、删工作区（带分支）不换代次；新建工作区的起点同 branchCreate 带 start。
   "discardHunks", "discardLines", "stashPop", "worktreeCreate", "worktreeRemoveWithBranches",
+  "resetBranch", "stashBranch", "deleteRemoteTag", "worktreePrune", "applyPatch",
 ]);
 
 /** agent 的 change 事件最多列出这么多条路径：列满时清单可能被截断，不能据此归属获取。 */
@@ -502,6 +565,38 @@ export async function pickDirectories(): Promise<string[]> {
   return Array.isArray(selected) ? selected : typeof selected === "string" ? [selected] : [];
 }
 
+/** 选择本机补丁文件（.patch / .diff）。 */
+export async function pickPatchFile(): Promise<string | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    title: "选择补丁文件",
+    directory: false,
+    multiple: false,
+    filters: [{ name: "补丁文件", extensions: ["patch", "diff"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+/** 选择补丁导出保存路径。 */
+export async function savePatchFile(defaultPath = "changes.patch"): Promise<string | null> {
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  return save({
+    title: "导出补丁文件",
+    defaultPath,
+    filters: [{ name: "补丁文件", extensions: ["patch", "diff"] }],
+  });
+}
+
+/** 选择审阅意见 Markdown 导出保存路径。 */
+export async function saveMarkdownFile(defaultPath = "review.md"): Promise<string | null> {
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  return save({
+    title: "导出审阅意见（Markdown）",
+    defaultPath,
+    filters: [{ name: "Markdown 文档", extensions: ["md", "markdown"] }],
+  });
+}
+
 /* ------------------------------------------------------------------ *
  * 仓库位置分派（T6）：本机仓库继续走原生命令，SSH 工作树走远端端口。
  * 两条路径在这一个 API 边界返回同一套 DTO，界面不需要第二套页面；
@@ -561,6 +656,12 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "rebase_published",
   "rebase_editor",
   "draft_secret",
+  "remote_unsupported",
+  "dirty_hard_confirmation_required",
+  "config_key_forbidden",
+  "patch_unsafe_path",
+  "patch_too_large",
+  "patch_empty",
 ]);
 
 /**
@@ -637,6 +738,9 @@ interface RemoteRepositorySession {
   reconnectOutcome: RemoteReconnectWriteOutcome | null;
   /** 传输代数：每次重连加一。旧传输上迟到的失败不再把新连接判成断线。 */
   connection: number;
+  /** 远端组件在握手时声明的能力与特性列表（旧版远端可能为空）。 */
+  capabilities: string[];
+  features: string[];
   diffs: ReturnType<typeof newRemoteDiffCache>;
   terminals: Set<string>;
 }
@@ -1126,6 +1230,10 @@ export interface RemoteRepositoryState {
   connectionId: string;
   pushContinuation: RemotePushContinuation | null;
   recoveryNotice: string | null;
+  /** 远端组件在握手时声明的能力列表。 */
+  capabilities: string[];
+  /** 远端组件在握手时声明的细粒度特性列表。 */
+  features: string[];
 }
 
 async function openRemote(
@@ -1238,6 +1346,8 @@ async function openRemote(
     reconnecting: false,
     reconnectOutcome: null,
     connection: 0,
+    capabilities: opened.capabilities ?? [],
+    features: opened.features ?? [],
     diffs: newRemoteDiffCache(),
     terminals: new Set(),
   };
@@ -1318,6 +1428,15 @@ const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
   checkout: "切换分支",
   merge: "合并",
   amend: "修订提交",
+  resetBranch: "重置分支",
+  stashBranch: "从临时保存新建分支",
+  deleteRemoteTag: "删除远程标签",
+  worktreePrune: "清理失效工作区",
+  lockWorktree: "锁定工作区",
+  unlockWorktree: "解锁工作区",
+  applyPatch: "应用补丁",
+  gitConfigSet: "保存 Git 配置",
+  gitConfigUnset: "清除 Git 配置",
 };
 
 function reconnectWriteOutcome(
@@ -1384,6 +1503,8 @@ export async function reconnectRemoteRepository(
     session.token = opened.snapshot.generation;
     session.generation = remoteGeneration += 1;
     session.latest = opened.snapshot;
+    if (opened.capabilities) session.capabilities = opened.capabilities;
+    if (opened.features) session.features = opened.features;
     noteRemoteState();
     // 上一次重连已经落定、却因刷新断线没能交出去的结果，这次继续交。
     let write: RemoteReconnectWriteOutcome | null = session.reconnectOutcome;
@@ -1534,7 +1655,23 @@ export function remoteRepositoryState(key: string): RemoteRepositoryState | null
     connectionId: remoteConnectionKey(session),
     pushContinuation: currentPushContinuation(session),
     recoveryNotice: session.recoveryNotice,
+    capabilities: [...session.capabilities],
+    features: [...session.features],
   };
+}
+
+/** 远端仓库是否声明了某项 op 能力（非远端仓库恒为 true）。 */
+export function remoteHasCapability(key: string, capability: string): boolean {
+  if (!isRemoteRepositoryKey(key)) return true;
+  const session = remoteSessions.get(key);
+  return session ? session.capabilities.includes(capability) : false;
+}
+
+/** 远端仓库是否声明了某项细粒度 feature（非远端仓库恒为 true）。 */
+export function remoteHasFeature(key: string, feature: string): boolean {
+  if (!isRemoteRepositoryKey(key)) return true;
+  const session = remoteSessions.get(key);
+  return session ? session.features.includes(feature) : false;
 }
 
 function recentWithRemote(recent: RecentRepo[], remotes: RemoteRecentRepo[] = []): RecentRepo[] {
@@ -1847,9 +1984,22 @@ const apiBase = {
    * 提交成功后记录 cliora 审查结果：只有当前来源就是这条路径的工作树时才记录，
    * 独立仓库与失败、取消都不写结果。记录只是待复核声明，cliora 会重新读取 HEAD。
    */
-  commitChanges: async (path: string, message: string, generation: number, requestId: number) => {
+  commitChanges: async (
+    path: string,
+    message: string,
+    generation: number,
+    requestId: number,
+    options?: CommitOptions,
+  ) => {
     const reviewId = captureClioraReview(path);
-    const result = await invoke<CommitResult>("commit_changes", { path, message, generation, requestId, ...(reviewId ? { reviewId } : {}) });
+    const result = await invoke<CommitResult>("commit_changes", {
+      path,
+      message,
+      generation,
+      requestId,
+      ...(reviewId ? { reviewId } : {}),
+      ...(!isDefaultCommitOptions(options) ? { options } : {}),
+    });
     recordClioraCommit(path, result.oid, reviewId);
     return result;
   },
@@ -1963,9 +2113,22 @@ const apiBase = {
    * 提交并推送：只在 committed 为真时记录提交阶段的结果。推送失败不抹掉已完成的提交，
    * 也不声称推送成功。
    */
-  commitAndPush: async (path: string, message: string, generation: number, requestId: number) => {
+  commitAndPush: async (
+    path: string,
+    message: string,
+    generation: number,
+    requestId: number,
+    options?: CommitOptions,
+  ) => {
     const reviewId = captureClioraReview(path);
-    const report = await invoke<CommitPushReport>("commit_and_push", { path, message, generation, requestId, ...(reviewId ? { reviewId } : {}) });
+    const report = await invoke<CommitPushReport>("commit_and_push", {
+      path,
+      message,
+      generation,
+      requestId,
+      ...(reviewId ? { reviewId } : {}),
+      ...(!isDefaultCommitOptions(options) ? { options } : {}),
+    });
     if (report.committed && report.oid) recordClioraCommit(path, report.oid, reviewId);
     return report;
   },
@@ -2203,13 +2366,24 @@ const apiBase = {
    */
   createWorktree: (
     path: string,
-    name: string,
+    name: string | null,
     start: string,
     parent: string,
     directory: string,
     generation: number,
     requestId: number,
-  ) => invoke<CreatedWorktree>("create_worktree", { path, name, start, parent, directory, generation, requestId }),
+    mode?: WorktreeCreateMode,
+  ) =>
+    invoke<CreatedWorktree>("create_worktree", {
+      path,
+      name,
+      start,
+      parent,
+      directory,
+      generation,
+      requestId,
+      ...(mode && mode !== "new-branch" ? { mode } : {}),
+    }),
   renameBranch: (path: string, oldName: string, newName: string, generation: number, requestId: number) =>
     invoke<BranchState>("rename_branch", { path, old: oldName, new: newName, generation, requestId }),
   /** 在系统文件管理器里显示仓库内的文件（relative 为空时显示仓库根目录）。 */
@@ -2259,12 +2433,34 @@ const apiBase = {
     invoke<TagState>("tag_state", { path, generation, requestId }),
   /** 只读查询远程标签：不校验也不推进 generation，过期响应由调用方丢弃。 */
   tagRemoteState: (path: string, remote: string) => invoke<RemoteTag[]>("tag_remote_state", { path, remote }),
-  createTag: (path: string, name: string, target: string, message: string, generation: number, requestId: number) =>
-    invoke<TagState>("create_tag", { path, name, target, message, generation, requestId }),
+  createTag: (
+    path: string,
+    name: string,
+    target: string,
+    message: string,
+    generation: number,
+    requestId: number,
+    sign?: boolean,
+  ) =>
+    invoke<TagState>("create_tag", {
+      path,
+      name,
+      target,
+      message,
+      generation,
+      requestId,
+      ...(sign ? { sign: true } : {}),
+    }),
   deleteTag: (path: string, name: string, confirm: boolean, generation: number, requestId: number) =>
     invoke<TagState>("delete_tag", { path, name, confirm, generation, requestId }),
-  pushTag: (path: string, remote: string, name: string, generation: number, requestId: number) =>
-    invoke<TagState>("push_tag", { path, remote, name, generation, requestId }),
+  pushTag: (
+    path: string,
+    remote: string,
+    name: string,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ) => invoke<TagState>("push_tag", withCredential({ path, remote, name, generation, requestId }, credential)),
   historyPage: (
     path: string,
     query: string,
@@ -2327,6 +2523,7 @@ const apiBase = {
     offset = 0,
     limit = 0,
     context?: number,
+    asText?: boolean,
   ) =>
     invoke<DiffResponse>("compare_file_diff", {
       path,
@@ -2338,6 +2535,7 @@ const apiBase = {
       offset,
       limit,
       ...(context === undefined ? {} : { context }),
+      ...(asText ? { asText } : {}),
     }),
   /**
    * 两点之间的净文件清单：历史多选时只看这批提交合起来的最终结果。
@@ -2439,14 +2637,27 @@ const apiBase = {
   },
   checkoutCommit: (path: string, oid: string, generation: number, requestId: number) =>
     invoke<StatusSnapshot>("checkout_commit", { path, oid, generation, requestId }),
-  stashState: (path: string, includeUntracked: boolean, generation: number, requestId: number) =>
-    invoke<StashState>("stash_state", { path, includeUntracked, generation, requestId }),
+  stashState: (
+    path: string,
+    includeUntracked: boolean,
+    generation: number,
+    requestId: number,
+    options?: StashExtraOptions,
+  ) =>
+    invoke<StashState>("stash_state", {
+      path,
+      includeUntracked,
+      generation,
+      requestId,
+      ...stashOptionsPayload(options),
+    }),
   saveStash: (
     path: string,
     includeUntracked: boolean,
     message: string,
     generation: number,
     requestId: number,
+    options?: StashExtraOptions,
   ) =>
     invoke<StashSaveResult>("save_stash", {
       path,
@@ -2454,6 +2665,7 @@ const apiBase = {
       message,
       generation,
       requestId,
+      ...stashOptionsPayload(options),
     }),
   applyStash: (path: string, oid: string, generation: number, requestId: number) =>
     invoke<StashApplyResult>("apply_stash", { path, oid, generation, requestId }),
@@ -2496,13 +2708,13 @@ const apiBase = {
     path: string,
     source: string,
     target: string | null,
-    mode: "merge" | "ff-only" | "rebase",
+    mode: MergeMode,
     generation: number,
     requestId: number,
   ) => {
     const reviewId = captureClioraReview(path);
     const session = await invoke<MergeSession>("start_merge", { path, source, target, mode, generation, requestId, ...(reviewId ? { reviewId } : {}) });
-    // 只有快进或变基真正完成才算合入；留在冲突状态的结果不记录。
+    // 只有快进或变基真正完成才算合入；压缩合并（Squash）与冲突状态都不推进 HEAD，不记录。
     if ((session.fastForwarded || session.rebased) && session.headOid) {
       recordClioraMerge(path, session.headOid, reviewId);
     }
@@ -2764,6 +2976,187 @@ const apiBase = {
    */
   prepareReviewFeedback: (request: ReviewFeedbackRequest) =>
     invoke<ReviewFeedbackPrepared>("prepare_review_feedback", { request }),
+  /** R1：受保护任意提交 Reset 只读预览。 */
+  resetPreview: (path: string, target: string, generation: number, requestId: number) =>
+    invoke<ResetPreview>("reset_preview", { path, target, generation, requestId }),
+  /** R1：受保护任意提交 Reset（写锁内复核分支、HEAD 与脏工作区 `--hard` 二次确认）。 */
+  resetBranch: (
+    path: string,
+    target: string,
+    mode: ResetMode,
+    expectedBranch: string,
+    expectedHead: string,
+    confirmDirtyHard: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<ResetResult>("reset_branch", {
+      path,
+      target,
+      mode,
+      expectedBranch,
+      expectedHead,
+      confirmDirtyHard,
+      generation,
+      requestId,
+    }),
+  /** R3：从指定 Stash 记录创建新分支并应用（`git stash branch`）。 */
+  stashBranch: (path: string, oid: string, branchName: string, generation: number, requestId: number) =>
+    invoke<StashBranchResult>("stash_branch", { path, oid, branchName, generation, requestId }),
+  /** R4：读取当前仓库生效的 `commit.template` 文件（上限 64 KiB）。 */
+  commitTemplate: (path: string, generation: number, requestId: number) =>
+    invoke<CommitTemplateResult>("commit_template", { path, generation, requestId }),
+  /** R5：选区行历史（`git log -L`）。 */
+  lineHistory: (
+    path: string,
+    filePath: string,
+    startLine: number,
+    endLine: number,
+    rev: string | null,
+    limit: number | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<LineHistory>("line_history", {
+      path,
+      filePath,
+      startLine,
+      endLine,
+      ...(rev ? { rev } : {}),
+      ...(limit != null ? { limit } : {}),
+      generation,
+      requestId,
+    }),
+  /** R5：将任意短/长 OID 或引用解析为完整提交信息。 */
+  resolveRevision: (path: string, rev: string, generation: number, requestId: number) =>
+    invoke<ResolvedRevision>("resolve_revision", { path, rev, generation, requestId }),
+  /** R6：受保护删除远程标签（可选同步删本地，支持 HTTP(S) 一次性凭据）。 */
+  deleteRemoteTag: (
+    path: string,
+    remote: string,
+    name: string,
+    deleteLocal: boolean,
+    confirm: boolean,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ) =>
+    invoke<TagState>(
+      "delete_remote_tag",
+      withCredential({ path, remote, name, deleteLocal, confirm, generation, requestId }, credential),
+    ),
+  /** R6：失效附属工作区清理只读预览（`git worktree prune --dry-run`）。 */
+  worktreePrunePreview: (path: string, generation: number, requestId: number) =>
+    invoke<WorktreePrunePreview>("worktree_prune_preview", { path, generation, requestId }),
+  /** R6：清理失效附属工作区记录（`git worktree prune`）。 */
+  worktreePrune: (path: string, generation: number, requestId: number) =>
+    invoke<WorktreePruneResult>("worktree_prune", { path, generation, requestId }),
+  /** R6：锁定附属工作区（可选原因）。 */
+  lockWorktree: (
+    path: string,
+    targetPath: string,
+    reason: string | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<WorktreeLockResult>("lock_worktree", {
+      path,
+      targetPath,
+      ...(reason ? { reason } : {}),
+      generation,
+      requestId,
+    }),
+  /** R6：解锁附属工作区。 */
+  unlockWorktree: (path: string, targetPath: string, generation: number, requestId: number) =>
+    invoke<WorktreeLockResult>("unlock_worktree", { path, targetPath, generation, requestId }),
+  /** R7：从工作区改动或提交列表导出 `.patch`，可选原子落盘至 `destPath`。 */
+  exportPatch: (
+    path: string,
+    source: PatchExportSource,
+    destPath: string | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<PatchExportResult>("export_patch", {
+      path,
+      source,
+      ...(destPath ? { destPath } : {}),
+      generation,
+      requestId,
+    }),
+  /** R7：桌面端受控只读读取本机 `.patch`/`.diff` 文件（上限 4 MiB，不开启 `fs:*`）。 */
+  readPatchFile: (filePath: string) => invoke<ReadPatchFileResult>("read_patch_file", { filePath }),
+  /** R7：应用补丁前的只读预检（含 4 MiB 与路径穿越拦截）。 */
+  applyPatchPreview: (path: string, patchText: string, generation: number, requestId: number) =>
+    invoke<PatchApplyPreview>("apply_patch_preview", { path, patchText, generation, requestId }),
+  /** R7：应用补丁到工作区、暂存区（`--index`）或三方合并（`--3way`）。 */
+  applyPatch: (
+    path: string,
+    patchText: string,
+    mode: PatchApplyMode,
+    generation: number,
+    requestId: number,
+  ) => invoke<PatchApplyResult>("apply_patch", { path, patchText, mode, generation, requestId }),
+  /** R8：读取严格白名单内的 Git 配置项（无仓库时仅读本机 `--global`）。 */
+  gitConfigList: (path: string | null, generation: number | null, requestId: number) =>
+    invoke<GitConfigSnapshot>("git_config_list", {
+      ...(path ? { path } : {}),
+      ...(generation != null ? { generation } : {}),
+      requestId,
+    }),
+  /** R8：写入严格白名单内的 Git 配置项。 */
+  gitConfigSet: (
+    path: string | null,
+    scope: GitConfigScope,
+    key: string,
+    value: string,
+    generation: number | null,
+    requestId: number,
+  ) =>
+    invoke<GitConfigSnapshot>("git_config_set", {
+      ...(path ? { path } : {}),
+      scope,
+      key,
+      value,
+      ...(generation != null ? { generation } : {}),
+      requestId,
+    }),
+  /** R8：清除指定作用域下白名单内的 Git 配置项。 */
+  gitConfigUnset: (
+    path: string | null,
+    scope: GitConfigScope,
+    key: string,
+    generation: number | null,
+    requestId: number,
+  ) =>
+    invoke<GitConfigSnapshot>("git_config_unset", {
+      ...(path ? { path } : {}),
+      scope,
+      key,
+      ...(generation != null ? { generation } : {}),
+      requestId,
+    }),
+  /** R9：只读探测本机常见外部工具（编辑器、终端、Diff、Merge）。 */
+  detectExternalTools: () => invoke<DetectedExternalTool[]>("detect_external_tools"),
+  /** R9：校验并持久化外部工具配置到 `state.json`。 */
+  setExternalTools: (config: ExternalToolsConfig) =>
+    invoke<ExternalToolsConfig>("set_external_tools", { config }),
+  /** R9：在本地仓库以纯参数数组安全启动外部工具（对 `ssh://` 严格 fail-closed）。 */
+  openExternalTool: (request: ExternalToolLaunchRequest) => {
+    if (isRemoteRepositoryKey(request.repoPath)) {
+      return Promise.reject(
+        remoteError("remote_unsupported", "外部本机工具仅支持本地仓库，SSH 远端仓库无法启动本机外部工具。"),
+      );
+    }
+    return invoke<ExternalToolLaunchResult>("open_external_tool", { request });
+  },
+  /** R11：受控原子写出本地审阅 Markdown 文件（上限 4 MiB，不开启 `fs:*`）。 */
+  saveReviewMarkdown: (filePath: string, content: string) =>
+    invoke<SaveReviewMarkdownResult>("save_review_markdown", { filePath, content }),
+  /** R12：读取当前仓库的内存态脱敏 Git 活动日志。 */
+  gitActivityLog: (path: string) => invoke<GitActivityEntry[]>("git_activity_log", { path }),
+  /** R12：清空当前仓库的内存态 Git 活动日志。 */
+  clearGitActivityLog: (path: string) => invoke<void>("clear_git_activity_log", { path }),
 };
 
 /* ------------------------------------------------------------------ *
@@ -3214,8 +3607,12 @@ async function remoteStashStateOf(
   session: RemoteRepositorySession,
   snapshot: RemoteWorktreeSnapshot,
   includeUntracked: boolean,
+  options?: StashExtraOptions,
 ): Promise<StashState> {
-  const result = await remoteBridgeRead(session, "stashState", { includeUntracked });
+  const result = await remoteBridgeRead(session, "stashState", {
+    includeUntracked,
+    ...stashOptionsPayload(options),
+  });
   const state = bridgeField<StashState>(result, "stash");
   return { ...state, generation: session.generation, snapshot: remoteStatus(snapshot, session.generation) };
 }
@@ -3809,13 +4206,24 @@ const remoteOverrides: Record<string, unknown> = {
     return remoteStageMany(path, paths, generation, "unstage");
   },
 
-  async commitChanges(path: string, message: string, generation: number, requestId: number): Promise<CommitResult> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.commitChanges(path, message, generation, requestId);
+  async commitChanges(
+    path: string,
+    message: string,
+    generation: number,
+    requestId: number,
+    options?: CommitOptions,
+  ): Promise<CommitResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.commitChanges(path, message, generation, requestId, options);
+    }
     const session = remoteSession(path);
     const staged = remoteChanges(session.latest.files)
       .filter((file) => file.staged !== "none")
       .map((file) => file.path);
-    const { snapshot } = await remoteWrite(session, { op: "commit", message }, generation);
+    const action: RemoteWriteAction = isDefaultCommitOptions(options)
+      ? { op: "commit", message }
+      : { op: "commit", message, options };
+    const { snapshot } = await remoteWrite(session, action, generation);
     return {
       oid: snapshot.head ?? "",
       generation: session.generation,
@@ -3898,11 +4306,16 @@ const remoteOverrides: Record<string, unknown> = {
     const session = remoteBridgeSession(path, generation);
     let result: BridgePayload;
     try {
-      result = await remoteBridgeRead(session, "history", {
-        query,
-        offset,
-        ...historyFilterPayload(filters, false),
-      });
+      result = await remoteBridgeRead(
+        session,
+        "history",
+        {
+          query,
+          offset,
+          ...historyFilterPayload(filters, false),
+        },
+        requestId,
+      );
     } catch (error) {
       // 旧组件不认识 incoming 范围，会把它当成分支名并回 branch_missing；
       // 新组件读 incoming 不校验分支，不会回这个码。翻成「请更新远端组件」，不显示原始错误。
@@ -4022,9 +4435,10 @@ const remoteOverrides: Record<string, unknown> = {
     offset = 0,
     limit = 0,
     context?: number,
+    asText?: boolean,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.compareFileDiff(path, base, head, relative, generation, requestId, offset, limit, context);
+      return apiBase.compareFileDiff(path, base, head, relative, generation, requestId, offset, limit, context, asText);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(session, "compareFileDiff", {
@@ -4034,6 +4448,7 @@ const remoteOverrides: Record<string, unknown> = {
       offset,
       ...(limit > 0 ? { limit } : {}),
       ...(context === undefined ? {} : { context }),
+      ...(asText ? { asText } : {}),
     });
     return { ...bridgeField<DiffResponse>(result, "compareFileDiff"), generation: session.generation };
   },
@@ -4191,13 +4606,15 @@ const remoteOverrides: Record<string, unknown> = {
     message: string,
     generation: number,
     requestId: number,
+    sign?: boolean,
   ): Promise<TagState> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.createTag(path, name, target, message, generation, requestId);
+      return apiBase.createTag(path, name, target, message, generation, requestId, sign);
     }
     const session = remoteBridgeSession(path, generation);
     const fields: BridgePayload = { name, target };
     if (message) fields.message = message;
+    if (sign) fields.sign = true;
     const snapshot = await remoteBridgeWrite(session, generation, "tagCreate", fields);
     return await remoteTagStateOf(session, snapshot);
   },
@@ -4221,11 +4638,42 @@ const remoteOverrides: Record<string, unknown> = {
     name: string,
     generation: number,
     requestId: number,
+    credential: HttpCredential | null = null,
   ): Promise<TagState> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.pushTag(path, remote, name, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) return apiBase.pushTag(path, remote, name, generation, requestId, credential);
     const session = remoteBridgeSession(path, generation);
-    const snapshot = await remoteBridgeWrite(session, generation, "tagPush", { remote, name });
-    return await remoteTagStateOf(session, snapshot);
+    const { snapshot, credentialNote } = await remoteSyncWrite(
+      session,
+      generation,
+      "tagPush",
+      withCredential({ remote, name }, credential),
+    );
+    const state = await remoteTagStateOf(session, snapshot);
+    return { ...state, snapshot: withCredentialNote(state.snapshot, credentialNote) };
+  },
+
+  async deleteRemoteTag(
+    path: string,
+    remote: string,
+    name: string,
+    deleteLocal: boolean,
+    confirm: boolean,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ): Promise<TagState> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.deleteRemoteTag(path, remote, name, deleteLocal, confirm, generation, requestId, credential);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(
+      session,
+      generation,
+      "deleteRemoteTag",
+      withCredential({ remote, name, deleteLocal, confirm }, credential),
+    );
+    const state = await remoteTagStateOf(session, snapshot);
+    return { ...state, snapshot: withCredentialNote(state.snapshot, credentialNote) };
   },
 
   async addRemote(
@@ -4480,10 +4928,13 @@ const remoteOverrides: Record<string, unknown> = {
     includeUntracked: boolean,
     generation: number,
     requestId: number,
+    options?: StashExtraOptions,
   ): Promise<StashState> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.stashState(path, includeUntracked, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.stashState(path, includeUntracked, generation, requestId, options);
+    }
     const session = remoteBridgeSession(path, generation);
-    return await remoteStashStateOf(session, session.latest, includeUntracked);
+    return await remoteStashStateOf(session, session.latest, includeUntracked, options);
   },
 
   async saveStash(
@@ -4492,18 +4943,33 @@ const remoteOverrides: Record<string, unknown> = {
     message: string,
     generation: number,
     requestId: number,
+    options?: StashExtraOptions,
   ): Promise<StashSaveResult> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.saveStash(path, includeUntracked, message, generation, requestId);
+      return apiBase.saveStash(path, includeUntracked, message, generation, requestId, options);
     }
     const session = remoteBridgeSession(path, generation);
-    const fields: BridgePayload = { includeUntracked };
+    const fields: BridgePayload = { includeUntracked, ...stashOptionsPayload(options) };
     if (message) fields.message = message;
     const result = await remoteBridgeWriteResult(session, generation, "stashSave", fields);
     const stash = bridgeField<StashSaveResult>(result, "stash");
     return { ...stash, state: {
       ...stash.state, generation: session.generation, snapshot: remoteStatus(result.snapshot, session.generation),
     } };
+  },
+
+  async stashBranch(
+    path: string,
+    oid: string,
+    branchName: string,
+    generation: number,
+    requestId: number,
+  ): Promise<StashBranchResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.stashBranch(path, oid, branchName, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "stashBranch", "stash", { oid, branchName });
   },
 
   async applyStash(path: string, oid: string, generation: number, requestId: number): Promise<StashApplyResult> {
@@ -4588,7 +5054,7 @@ const remoteOverrides: Record<string, unknown> = {
     path: string,
     source: string,
     target: string | null,
-    mode: "merge" | "ff-only" | "rebase",
+    mode: MergeMode,
     generation: number,
     requestId: number,
   ): Promise<MergeSession> {
@@ -4809,16 +5275,22 @@ const remoteOverrides: Record<string, unknown> = {
    */
   async createWorktree(
     path: string,
-    name: string,
+    name: string | null,
     start: string,
     parent: string,
     directory: string,
     generation: number,
     requestId: number,
+    mode?: WorktreeCreateMode,
   ): Promise<CreatedWorktree> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.createWorktree(path, name, start, parent, directory, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.createWorktree(path, name, start, parent, directory, generation, requestId, mode);
+    }
     const session = remoteBridgeSession(path, generation);
-    const result = await remoteBridgeWriteResult(session, generation, "worktreeCreate", { name, start, parent, directory });
+    const fields: BridgePayload = { start, parent, directory };
+    if (name) fields.name = name;
+    if (mode && mode !== "new-branch") fields.mode = mode;
+    const result = await remoteBridgeWriteResult(session, generation, "worktreeCreate", fields);
     const created = bridgeField<CreatedWorktree>(result, "worktree");
     return { ...created, generation: session.generation };
   },
@@ -4923,13 +5395,17 @@ const remoteOverrides: Record<string, unknown> = {
     message: string,
     generation: number,
     requestId: number,
+    options?: CommitOptions,
   ): Promise<CommitPushReport> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.commitAndPush(path, message, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) return apiBase.commitAndPush(path, message, generation, requestId, options);
     const session = remoteBridgeSession(path, generation);
     if (currentPushContinuation(session)) {
       throw remoteError("push_pending", "上一条提交已完成，请使用重试推送。", generation);
     }
-    const result = await remoteWrite(session, { op: "commit", message, pushAfter: true }, generation);
+    const action: RemoteWriteAction = isDefaultCommitOptions(options)
+      ? { op: "commit", message, pushAfter: true }
+      : { op: "commit", message, pushAfter: true, options };
+    const result = await remoteWrite(session, action, generation);
     const committed = result.snapshot;
     const oid = committed.head;
     if (!oid) throw remoteError("remote_protocol", "远端提交回执缺少提交身份。", session.generation);
@@ -4958,6 +5434,231 @@ const remoteOverrides: Record<string, unknown> = {
       generation: session.generation,
       snapshot: remoteStatus(session.latest, session.generation),
     };
+  },
+
+  /* ---------------------------------------------------------------- *
+   * 远端桥接：R1 Reset、R4 模板、R5 行历史/引用解析、R6 Worktree 补齐、
+   * R7 补丁导出/应用、R8 Git 配置、R12 活动日志
+   * ---------------------------------------------------------------- */
+
+  async resetPreview(path: string, target: string, generation: number, requestId: number): Promise<ResetPreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.resetPreview(path, target, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "resetPreview", { target });
+    return { ...bridgeField<ResetPreview>(result, "preview"), generation: session.generation };
+  },
+
+  async resetBranch(
+    path: string,
+    target: string,
+    mode: ResetMode,
+    expectedBranch: string,
+    expectedHead: string,
+    confirmDirtyHard: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<ResetResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.resetBranch(
+        path,
+        target,
+        mode,
+        expectedBranch,
+        expectedHead,
+        confirmDirtyHard,
+        generation,
+        requestId,
+      );
+    }
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "resetBranch", "reset", {
+      target,
+      mode,
+      expectedBranch,
+      expectedHead,
+      confirmDirtyHard,
+    });
+  },
+
+  async commitTemplate(path: string, generation: number, requestId: number): Promise<CommitTemplateResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.commitTemplate(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "commitTemplate");
+    return bridgeField<CommitTemplateResult>(result, "template");
+  },
+
+  async lineHistory(
+    path: string,
+    filePath: string,
+    startLine: number,
+    endLine: number,
+    rev: string | null,
+    limit: number | null,
+    generation: number,
+    requestId: number,
+  ): Promise<LineHistory> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.lineHistory(path, filePath, startLine, endLine, rev, limit, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { path: filePath, startLine, endLine };
+    if (rev) fields.rev = rev;
+    if (limit != null) fields.limit = limit;
+    const result = await remoteBridgeRead(session, "lineHistory", fields, requestId);
+    return { ...bridgeField<LineHistory>(result, "lineHistory"), generation: session.generation };
+  },
+
+  async resolveRevision(path: string, rev: string, generation: number, requestId: number): Promise<ResolvedRevision> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.resolveRevision(path, rev, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "resolveRevision", { rev });
+    return { ...bridgeField<ResolvedRevision>(result, "revision"), generation: session.generation };
+  },
+
+  async worktreePrunePreview(path: string, generation: number, requestId: number): Promise<WorktreePrunePreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.worktreePrunePreview(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "worktreePrunePreview");
+    return { ...bridgeField<WorktreePrunePreview>(result, "preview"), generation: session.generation };
+  },
+
+  async worktreePrune(path: string, generation: number, requestId: number): Promise<WorktreePruneResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.worktreePrune(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeWriteResult(session, generation, "worktreePrune", {});
+    return { ...bridgeField<WorktreePruneResult>(result, "prune"), generation: session.generation };
+  },
+
+  async lockWorktree(
+    path: string,
+    targetPath: string,
+    reason: string | null,
+    generation: number,
+    requestId: number,
+  ): Promise<WorktreeLockResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.lockWorktree(path, targetPath, reason, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { targetPath };
+    if (reason) fields.reason = reason;
+    const result = await remoteBridgeWriteResult(session, generation, "lockWorktree", fields);
+    return { ...bridgeField<WorktreeLockResult>(result, "lock"), generation: session.generation };
+  },
+
+  async unlockWorktree(
+    path: string,
+    targetPath: string,
+    generation: number,
+    requestId: number,
+  ): Promise<WorktreeLockResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.unlockWorktree(path, targetPath, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeWriteResult(session, generation, "unlockWorktree", { targetPath });
+    return { ...bridgeField<WorktreeLockResult>(result, "lock"), generation: session.generation };
+  },
+
+  async exportPatch(
+    path: string,
+    source: PatchExportSource,
+    destPath: string | null,
+    generation: number,
+    requestId: number,
+  ): Promise<PatchExportResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.exportPatch(path, source, destPath, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { source };
+    if (destPath) fields.destPath = destPath;
+    const result = await remoteBridgeRead(session, "exportPatch", fields);
+    return { ...bridgeField<PatchExportResult>(result, "patch"), generation: session.generation };
+  },
+
+  async applyPatchPreview(
+    path: string,
+    patchText: string,
+    generation: number,
+    requestId: number,
+  ): Promise<PatchApplyPreview> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.applyPatchPreview(path, patchText, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "applyPatchPreview", { patchText });
+    return { ...bridgeField<PatchApplyPreview>(result, "preview"), generation: session.generation };
+  },
+
+  async applyPatch(
+    path: string,
+    patchText: string,
+    mode: PatchApplyMode,
+    generation: number,
+    requestId: number,
+  ): Promise<PatchApplyResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.applyPatch(path, patchText, mode, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "applyPatch", "patch", { patchText, mode });
+  },
+
+  async gitConfigList(
+    path: string | null,
+    generation: number | null,
+    requestId: number,
+  ): Promise<GitConfigSnapshot> {
+    if (!path || !isRemoteRepositoryKey(path)) return apiBase.gitConfigList(path, generation, requestId);
+    const session = generation != null ? remoteBridgeSession(path, generation) : remoteSession(path);
+    if (session.disconnected) {
+      throw remoteError("remote_disconnected", "远端连接已断开，这次 Git 配置读取没有发送。");
+    }
+    const result = await remoteBridgeRead(session, "gitConfigList");
+    return { ...bridgeField<GitConfigSnapshot>(result, "config"), generation: session.generation };
+  },
+
+  async gitConfigSet(
+    path: string | null,
+    scope: GitConfigScope,
+    key: string,
+    value: string,
+    generation: number | null,
+    requestId: number,
+  ): Promise<GitConfigSnapshot> {
+    if (!path || !isRemoteRepositoryKey(path)) {
+      return apiBase.gitConfigSet(path, scope, key, value, generation, requestId);
+    }
+    const activeGen = generation ?? remoteSession(path).generation;
+    const session = remoteBridgeSession(path, activeGen);
+    const result = await remoteBridgeWriteResult(session, activeGen, "gitConfigSet", { scope, key, value });
+    return { ...bridgeField<GitConfigSnapshot>(result, "config"), generation: session.generation };
+  },
+
+  async gitConfigUnset(
+    path: string | null,
+    scope: GitConfigScope,
+    key: string,
+    generation: number | null,
+    requestId: number,
+  ): Promise<GitConfigSnapshot> {
+    if (!path || !isRemoteRepositoryKey(path)) {
+      return apiBase.gitConfigUnset(path, scope, key, generation, requestId);
+    }
+    const activeGen = generation ?? remoteSession(path).generation;
+    const session = remoteBridgeSession(path, activeGen);
+    const result = await remoteBridgeWriteResult(session, activeGen, "gitConfigUnset", { scope, key });
+    return { ...bridgeField<GitConfigSnapshot>(result, "config"), generation: session.generation };
+  },
+
+  async gitActivityLog(path: string): Promise<GitActivityEntry[]> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.gitActivityLog(path);
+    const session = remoteSession(path);
+    if (session.disconnected) {
+      throw remoteError("remote_disconnected", "远端连接已断开，无法读取远端活动日志。");
+    }
+    const result = await remoteBridgeRead(session, "gitActivityLog");
+    return bridgeField<GitActivityEntry[]>(result, "entries");
+  },
+
+  async clearGitActivityLog(path: string): Promise<void> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.clearGitActivityLog(path);
+    const session = remoteSession(path);
+    if (session.disconnected) {
+      throw remoteError("remote_disconnected", "远端连接已断开，无法清空远端活动日志。");
+    }
+    await remoteBridgeRead(session, "clearGitActivityLog");
   },
 };
 

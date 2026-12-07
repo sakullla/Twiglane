@@ -49,7 +49,7 @@ vi.mock("../src/lib/remote-worktree", async (importOriginal) => {
   return { ...actual, remoteWorktreePort: port, remoteReviewPort: review };
 });
 
-import { api, listenEvent, openRemoteRepository, remoteRepositoryState, resetBackgroundFetchRounds } from "../src/lib/api";
+import { api, listenEvent, openRemoteRepository, remoteHasCapability, remoteHasFeature, remoteRepositoryState, resetBackgroundFetchRounds } from "../src/lib/api";
 import {
   REMOTE_READ_OPS,
   REMOTE_TERMINAL_OPS,
@@ -2019,5 +2019,141 @@ describe("后台自动获取让行（本地仓库）", () => {
       const sent = calls().filter(([name]) => name === command).at(-1);
       expect(sent?.[1], command).toMatchObject({ generation: 5 });
     }
+  });
+});
+
+describe("R1–R12 SSH 远端桥接对齐、能力暴露与旧版门禁", () => {
+  it("打开远端仓库后向前端暴露 capabilities 与 features，并能按项查询", async () => {
+    port.open.mockResolvedValueOnce({
+      ...opened("session-cap", snapshot()),
+      capabilities: ["open", "status", "resetPreview", "resetBranch", "gitActivityLog"],
+      features: ["syncCredential", "mergeSquash", "commitOptions", "historyAdvanced"],
+    });
+    const repo = await api.openRepository(keyA, 1);
+    expect(remoteRepositoryState(repo.summary.path)).toMatchObject({
+      capabilities: ["open", "status", "resetPreview", "resetBranch", "gitActivityLog"],
+      features: ["syncCredential", "mergeSquash", "commitOptions", "historyAdvanced"],
+    });
+    expect(remoteHasCapability(keyA, "resetPreview")).toBe(true);
+    expect(remoteHasCapability(keyA, "applyPatch")).toBe(false);
+    expect(remoteHasFeature(keyA, "commitOptions")).toBe(true);
+    expect(remoteHasFeature(keyA, "worktreeModes")).toBe(false);
+    expect(remoteHasCapability("/local/repo", "anything")).toBe(true);
+    expect(remoteHasFeature("/local/repo", "anything")).toBe(true);
+  });
+
+  it("桥接 R1–R8 与 R12 新 op 到远端端口，且不触碰本机 Git", async () => {
+    const repo = await openHost();
+    let gen = repo.generation;
+    const snap2 = snapshot({ generation: "g2" });
+    const snap3 = snapshot({ generation: "g3" });
+    const snap4 = snapshot({ generation: "g4" });
+
+    // R1 Reset preview & branch
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      preview: {
+        generation: 1, target: "b".repeat(40), targetSummary: "prev", targetAuthorName: "a", targetAuthoredAt: 1,
+        headOid: "a".repeat(40), headSummary: "cur", branch: "feature", dropped: [], droppedTruncated: false,
+        recovered: [], recoveredTruncated: false, stagedPaths: [], unstagedPaths: [], untrackedPaths: [],
+        stagedCount: 0, unstagedCount: 0, untrackedCount: 0, hasDirtyTracked: false, canReset: true, blocker: null, note: "",
+      },
+    });
+    await expect(api.resetPreview(keyA, "b".repeat(40), gen, 1)).resolves.toMatchObject({ generation: gen, target: "b".repeat(40) });
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({ op: "resetPreview", fields: { target: "b".repeat(40) } }));
+
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "op-reset", snapshot: snap2,
+      reset: { generation: 2, mode: "mixed", previousHead: "a".repeat(40), headOid: "b".repeat(40), branch: "feature", note: "ok", snapshot: {} },
+    });
+    const resetRes = await api.resetBranch(keyA, "b".repeat(40), "mixed", "feature", "a".repeat(40), false, gen, 2);
+    gen = resetRes.generation;
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "resetBranch",
+      fields: { target: "b".repeat(40), mode: "mixed", expectedBranch: "feature", expectedHead: "a".repeat(40), confirmDirtyHard: false },
+    }));
+
+    // R3 Stash options & stashBranch
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      stash: { generation: 2, preview: { stagedOnly: true, canSave: true }, records: [], snapshot: {} },
+    });
+    await api.stashState(keyA, false, gen, 3, { stagedOnly: true, paths: ["small.txt"] });
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "stashState",
+      fields: { includeUntracked: false, stagedOnly: true, paths: ["small.txt"] },
+    }));
+
+    port.call.mockResolvedValueOnce({
+      state: "completed", operationId: "op-stash-br", snapshot: snap3,
+      stash: { generation: 3, oid: "c".repeat(40), branch: "from-stash", kept: false, conflicted: false, conflictPaths: [], note: "ok", snapshot: {} },
+    });
+    const sb = await api.stashBranch(keyA, "c".repeat(40), "from-stash", gen, 4);
+    gen = sb.generation;
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "stashBranch", fields: { oid: "c".repeat(40), branchName: "from-stash" },
+    }));
+
+    // R4 commitTemplate & commit options
+    port.call.mockResolvedValueOnce({ repo: "repo-a", template: { configured: true, content: "feat: " } });
+    await expect(api.commitTemplate(keyA, gen, 5)).resolves.toMatchObject({ configured: true, content: "feat: " });
+
+    // 旧版远端对 commitOptions 返回 remote_unsupported 时必须清掉 pending，不卡死在 write_pending。
+    port.write.mockRejectedValueOnce({ code: "remote_unsupported", message: "请更新远端组件" });
+    await expect(
+      api.commitChanges(keyA, "msg", gen, 6, { signoff: true, gpgSign: "default", allowEmpty: false, noVerify: false }),
+    ).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(remoteRepositoryState(keyA)?.pending).toBe(false);
+
+    // R5 history advanced + lineHistory (with readId) + resolveRevision + compareFileDiff(asText)
+    port.call.mockResolvedValueOnce({ repo: "repo-a", page: { commits: [], hasMore: false, state: "ok" } });
+    await api.historyPage(keyA, "fix", 0, gen, 77, { pickaxe: "foo", pickaxeRegex: true, firstParent: true, noMerges: true });
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "history",
+      readId: 77,
+      fields: expect.objectContaining({ pickaxe: "foo", pickaxeRegex: true, firstParent: true, noMerges: true }),
+    }));
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", lineHistory: { path: "small.txt", startLine: 1, endLine: 5, entries: [], hasMore: false } });
+    await api.lineHistory(keyA, "small.txt", 1, 5, "HEAD", 20, gen, 78);
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "lineHistory", readId: 78, fields: { path: "small.txt", startLine: 1, endLine: 5, rev: "HEAD", limit: 20 },
+    }));
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", revision: { input: "HEAD", oid: "a".repeat(40), summary: "s", authorName: "u", authoredAt: 1 } });
+    await expect(api.resolveRevision(keyA, "HEAD", gen, 79)).resolves.toMatchObject({ generation: gen, oid: "a".repeat(40) });
+
+    // R6 deleteRemoteTag + worktree prune/lock/unlock
+    port.call
+      .mockResolvedValueOnce({ state: "completed", operationId: "op-del-tag", snapshot: snap4, credentialNote: "saved" })
+      .mockResolvedValueOnce({ repo: "repo-a", tags: { generation: 4, tags: [], snapshot: {} } });
+    const tagRes = await api.deleteRemoteTag(keyA, "origin", "v1.0", false, true, gen, 80, { username: "u", password: "p", remember: true });
+    gen = tagRes.generation;
+    expect(tagRes.snapshot.credentialNote).toBe("saved");
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", preview: { entries: [], note: "clean" } });
+    await expect(api.worktreePrunePreview(keyA, gen, 81)).resolves.toMatchObject({ generation: gen, note: "clean" });
+
+    // R7 exportPatch (with destPath), applyPatchPreview, applyPatch
+    port.call.mockResolvedValueOnce({ repo: "repo-a", patch: { patchText: "diff", byteLen: 4, fileCount: 1, note: "ok" } });
+    await api.exportPatch(keyA, { kind: "commits", oids: ["a".repeat(40)] }, "/local/out.patch", gen, 82);
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({
+      op: "exportPatch", fields: { source: { kind: "commits", oids: ["a".repeat(40)] }, destPath: "/local/out.patch" },
+    }));
+
+    // R8 gitConfigList + R12 gitActivityLog & clearGitActivityLog
+    port.call.mockResolvedValueOnce({ repo: "repo-a", config: { hasRepo: true, entries: [] } });
+    await expect(api.gitConfigList(keyA, gen, 83)).resolves.toMatchObject({ hasRepo: true, generation: gen });
+
+    port.call.mockResolvedValueOnce({ repo: "repo-a", entries: [{ id: 1, source: "remote", kind: "read", args: ["status"] }] });
+    await expect(api.gitActivityLog(keyA)).resolves.toMatchObject([{ id: 1, source: "remote" }]);
+    port.call.mockResolvedValueOnce({ repo: "repo-a", cleared: true });
+    await api.clearGitActivityLog(keyA);
+
+    // R9 外部工具对 ssh:// 严格 fail-closed，不触碰本机也不走远端 bridge。
+    const callCountBefore = port.call.mock.calls.length;
+    await expect(api.openExternalTool({ kind: "terminal", repoPath: keyA })).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(port.call.mock.calls.length).toBe(callCountBefore);
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

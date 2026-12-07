@@ -25,10 +25,13 @@ export type TaskModal =
   | "changeRequest"
   | "forcePush"
   | "reflog"
-  | "interactiveRebase";
+  | "interactiveRebase"
+  | "reset"
+  | "patch"
+  | "lineHistory";
 
-/** 独立只读对比的引用类别：区分本地分支、远程分支、标签与游离 HEAD。 */
-export type CompareRefKind = "local" | "remote" | "tag" | "head";
+/** 独立只读对比的引用类别：区分本地分支、远程分支、标签、游离 HEAD 与任意提交。 */
+export type CompareRefKind = "local" | "remote" | "tag" | "head" | "commit";
 
 /** 独立只读对比的一个端点引用（使用已解析的目标提交号，不触发写入或网络请求）。 */
 export interface CompareRef {
@@ -825,6 +828,8 @@ export interface SettingsDto {
   changeRequestsEnabled?: boolean;
   /** 终端偏好；旧响应缺省时按平台默认与 13 号字处理。 */
   terminal?: TerminalPrefs;
+  /** 本机外部工具配置（仅本地仓库）；旧响应缺省时按未配置处理。 */
+  externalTools?: ExternalToolsConfig;
 }
 
 /** 多远程时的候选：用户显式选择前不会向任何实例发起平台请求。 */
@@ -1026,6 +1031,8 @@ export interface TagState {
 export interface CreatedWorktree {
   path: string;
   branch: string;
+  /** 是否以游离 HEAD 模式创建（`git worktree add --detach`）。 */
+  detached?: boolean;
   generation: number;
 }
 
@@ -1261,6 +1268,13 @@ export interface StashPreview {
   untrackedPaths: string[];
   ignoredPaths: string[];
   includeUntracked: boolean;
+  stagedOnly?: boolean;
+  keepIndex?: boolean;
+  stagedCount?: number;
+  stagedPaths?: string[];
+  selectedPaths?: string[];
+  willSaveCount?: number;
+  willSavePaths?: string[];
   canSave: boolean;
   summary: string;
 }
@@ -1376,6 +1390,12 @@ export interface WorktreeItem {
   /** 是 git worktree add 建出来的附属工作区。 */
   linked: boolean;
   locked: boolean;
+  /** `git worktree lock --reason` 附带的锁定原因。 */
+  lockReason?: string | null;
+  /** Git 标记为可清理（prunable）的失效工作区记录。 */
+  prunable?: boolean;
+  /** Git 给出的可清理原因文本。 */
+  prunableReason?: string | null;
   /** 这一项来自最近仓库列表；枚举出来的附属工作区可能不在其中。 */
   recent: boolean;
   /** 未提交状态读不到时为 null，界面显示未知而不是「干净」。 */
@@ -1439,6 +1459,10 @@ export interface MergeSession {
   fastForwarded?: boolean;
   /** 变基已完成，没有推送。 */
   rebased?: boolean;
+  /** 压缩合并（Squash）已完成：来源分支净改动已汇总到暂存区，HEAD 未前移，等待用户显式提交。 */
+  squashed?: boolean;
+  /** 压缩合并默认摘要（来自 `.git/SQUASH_MSG`）。 */
+  squashMessage?: string | null;
 }
 
 export interface ConflictSide {
@@ -1734,3 +1758,299 @@ export interface RemoteDirectoryListing {
 export type RemoteBrowseOpenOutcome =
   | { kind: "browse"; browseId: string }
   | { kind: "install_required"; version: string; size: number; confirmationId: string };
+
+/** R12：Git 命令活动日志来源（本地桌面 / SSH 远端 agent）。 */
+export type GitActivitySource = "local" | "remote";
+/** R12：Git 命令活动日志操作类型（读取 / 写入）。 */
+export type GitActivityKind = "read" | "write";
+/** R12：Git 命令活动日志结果状态。 */
+export type GitActivityStatus = "ok" | "error" | "cancelled";
+
+/** R12：单条脱敏后的 Git 命令执行记录（仅驻留内存，不落盘，不含 extra_env / stdin）。 */
+export interface GitActivityEntry {
+  id: number;
+  timestampMs: number;
+  source: GitActivitySource;
+  kind: GitActivityKind;
+  args: string[];
+  durationMs: number;
+  status: GitActivityStatus;
+  exitCode: number | null;
+  stdoutExcerpt: string;
+  stderrExcerpt: string;
+}
+
+/** R8：Git 配置修改作用域。 */
+export type GitConfigScope = "local" | "global";
+/** R8：单个白名单配置项在当前上下文的生效来源。 */
+export type GitConfigSource = "local" | "global" | "system" | "unset";
+
+/** R8：单个白名单 Git 配置项的多作用域视图。 */
+export interface GitConfigEntry {
+  key: string;
+  localValue: string | null;
+  globalValue: string | null;
+  effectiveValue: string | null;
+  source: GitConfigSource;
+}
+
+/** R8：Git 配置白名单快照。无仓库时 hasRepo 为 false 且 generation 为 null/缺省。 */
+export interface GitConfigSnapshot {
+  hasRepo: boolean;
+  generation?: number | null;
+  entries: GitConfigEntry[];
+}
+
+/** R4：`commit.template` 读取结果。缺失、不可读或超限时只返回 warning 不阻塞提交。 */
+export interface CommitTemplateResult {
+  configured: boolean;
+  path?: string | null;
+  content?: string | null;
+  warning?: string | null;
+}
+
+/** R4：单次提交的 GPG/SSH 签名策略。 */
+export type CommitGpgSign = "default" | "sign" | "no-sign";
+
+/** R4：单次提交的可选参数。 */
+export interface CommitOptions {
+  signoff: boolean;
+  gpgSign: CommitGpgSign;
+  allowEmpty: boolean;
+  noVerify: boolean;
+}
+
+/** R5：`git log -L` 行历史中的单条提交及对应片段差异。 */
+export interface LineHistoryEntry {
+  commit: HistoryCommit;
+  filePath: string;
+  patch: string;
+  lines: DiffLine[];
+}
+
+/** R5：选区行历史响应。 */
+export interface LineHistory {
+  generation: number;
+  path: string;
+  startLine: number;
+  endLine: number;
+  rev?: string | null;
+  entries: LineHistoryEntry[];
+  hasMore: boolean;
+}
+
+/** R5：任意提交引用解析结果（`git rev-parse --verify <rev>^{commit}`）。 */
+export interface ResolvedRevision {
+  generation: number;
+  input: string;
+  oid: string;
+  summary: string;
+  authorName: string;
+  authoredAt: number;
+}
+
+/** R1：受保护任意提交重置模式。 */
+export type ResetMode = "soft" | "mixed" | "hard";
+
+/** R1：任意提交重置前的只读预览。 */
+export interface ResetPreview {
+  generation: number;
+  target: string;
+  targetSummary: string;
+  targetAuthorName: string;
+  targetAuthoredAt: number;
+  headOid: string | null;
+  headSummary: string | null;
+  branch: string | null;
+  dropped: CommitBrief[];
+  droppedTruncated: boolean;
+  recovered: CommitBrief[];
+  recoveredTruncated: boolean;
+  stagedPaths: string[];
+  unstagedPaths: string[];
+  untrackedPaths: string[];
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  hasDirtyTracked: boolean;
+  canReset: boolean;
+  blocker: string | null;
+  note: string;
+}
+
+/** R1：任意提交重置执行结果。 */
+export interface ResetResult {
+  generation: number;
+  mode: ResetMode;
+  previousHead: string;
+  headOid: string;
+  branch: string;
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R2：合并模式（创建合并提交 / 仅快进 / 变基 / 压缩合并）。 */
+export type MergeMode = "merge" | "ff-only" | "rebase" | "squash";
+
+/** R3：精细化 Stash 预览与保存选项。 */
+export interface StashOptions {
+  includeUntracked?: boolean;
+  stagedOnly?: boolean;
+  keepIndex?: boolean;
+  paths?: string[];
+}
+
+/** R3：从指定 Stash 记录新建分支并应用的结果（`git stash branch`）。 */
+export interface StashBranchResult {
+  generation: number;
+  oid: string;
+  branch: string;
+  /** 若应用发生冲突，原 Stash 记录按 Git 语义保留。 */
+  kept: boolean;
+  conflicted: boolean;
+  conflictPaths: string[];
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R6：创建附属工作区的模式。 */
+export type WorktreeCreateMode = "new-branch" | "existing-branch" | "detach";
+
+/** R6：单条可清理的失效工作区记录。 */
+export interface WorktreePruneEntry {
+  path: string;
+  reason: string;
+}
+
+/** R6：`git worktree prune --dry-run` 只读预览。 */
+export interface WorktreePrunePreview {
+  generation: number;
+  entries: WorktreePruneEntry[];
+  note: string;
+}
+
+/** R6：`git worktree prune` 清理结果。 */
+export interface WorktreePruneResult {
+  generation: number;
+  pruned: WorktreePruneEntry[];
+  note: string;
+}
+
+/** R6：`git worktree lock/unlock` 操作结果。 */
+export interface WorktreeLockResult {
+  generation: number;
+  path: string;
+  locked: boolean;
+  reason?: string | null;
+  note: string;
+}
+
+/** R7：导出补丁的来源（工作区未提交改动或提交列表）。 */
+export type PatchExportSource =
+  | { kind: "worktree"; paths?: string[]; stagedOnly?: boolean }
+  | { kind: "commits"; oids: string[] };
+
+/** R7：导出补丁结果。 */
+export interface PatchExportResult {
+  generation: number;
+  patchText: string;
+  byteLen: number;
+  fileCount: number;
+  note: string;
+}
+
+/** R7：应用补丁模式。 */
+export type PatchApplyMode = "worktree" | "index" | "three-way";
+
+/** R7：补丁预检中的单文件统计。 */
+export interface PatchFileStat {
+  path: string;
+  additions?: number | null;
+  deletions?: number | null;
+  binary: boolean;
+}
+
+/** R7：应用补丁只读预检结果。 */
+export interface PatchApplyPreview {
+  generation: number;
+  files: PatchFileStat[];
+  additions: number;
+  deletions: number;
+  canApplyClean: boolean;
+  canApplyIndex: boolean;
+  canApplyThreeWay: boolean;
+  note: string;
+  errorDetail?: string | null;
+}
+
+/** R7：应用补丁执行结果。 */
+export interface PatchApplyResult {
+  generation: number;
+  mode: PatchApplyMode;
+  appliedFiles: string[];
+  hasConflicts: boolean;
+  conflictPaths: string[];
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R7：桌面端受控只读读取本机 `.patch`/`.diff` 文件的结果。 */
+export interface ReadPatchFileResult {
+  path: string;
+  content: string;
+  byteLen: number;
+}
+
+/** R11：桌面端受控原子写出审阅 Markdown 文件的结果。 */
+export interface SaveReviewMarkdownResult {
+  path: string;
+  byteLen: number;
+}
+
+/** R9：外部工具类别（仅本地仓库）。 */
+export type ExternalToolKind = "editor" | "terminal" | "diffTool" | "mergeTool";
+
+/** R9：单个外部工具配置项（预设标识、可执行文件绝对路径与纯参数数组模板）。 */
+export interface ExternalToolEntry {
+  presetId?: string | null;
+  executable: string;
+  args: string[];
+}
+
+/** R9：持久化于 `state.json` 的外部工具配置集合。 */
+export interface ExternalToolsConfig {
+  editor: ExternalToolEntry;
+  terminal: ExternalToolEntry;
+  diffTool: ExternalToolEntry;
+  mergeTool: ExternalToolEntry;
+}
+
+/** R9：只读探测到的已安装本机外部工具。 */
+export interface DetectedExternalTool {
+  kind: ExternalToolKind;
+  presetId: string;
+  name: string;
+  executable: string;
+  defaultArgs: string[];
+}
+
+/** R9：启动本地外部工具的结构化请求。 */
+export interface ExternalToolLaunchRequest {
+  kind: ExternalToolKind;
+  repoPath: string;
+  relativePath?: string | null;
+  originalPath?: string | null;
+  line?: number | null;
+  col?: number | null;
+  staged?: boolean | null;
+  oldRev?: string | null;
+  newRev?: string | null;
+}
+
+/** R9：启动本地外部工具的结果摘要。 */
+export interface ExternalToolLaunchResult {
+  kind: ExternalToolKind;
+  executable: string;
+  launchedArgs: string[];
+  note: string;
+}

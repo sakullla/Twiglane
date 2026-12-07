@@ -1032,3 +1032,188 @@ describe("cliora 审查接线", () => {
     expect(invoke).toHaveBeenLastCalledWith("workspace_open_in_cliora", { path: "/work/shared.dev-workspace.json", repositoryId: "22222222-2222-4222-8222-222222222222" });
   });
 });
+
+describe("核心 Git 短板补齐与体验增强（R1–R12）本地 IPC 参数契约", () => {
+  beforeEach(() => {
+    invoke.mockClear();
+  });
+
+  it("R1–R4：reset、squash 合并、精细 stash、提交模板与提交选项按 camelCase 传参", async () => {
+    await api.resetPreview("/repo", "abc123", 4, 1);
+    expect(invoke).toHaveBeenLastCalledWith("reset_preview", {
+      path: "/repo", target: "abc123", generation: 4, requestId: 1,
+    });
+
+    await api.resetBranch("/repo", "abc123", "hard", "main", "def456", true, 4, 2);
+    expect(invoke).toHaveBeenLastCalledWith("reset_branch", {
+      path: "/repo",
+      target: "abc123",
+      mode: "hard",
+      expectedBranch: "main",
+      expectedHead: "def456",
+      confirmDirtyHard: true,
+      generation: 4,
+      requestId: 2,
+    });
+
+    invoke.mockResolvedValueOnce({ squashed: true, squashMessage: "Squashed", headOid: "def456" });
+    await api.startMerge("/repo", "feature", "main", "squash", 4, 3);
+    expect(invoke).toHaveBeenLastCalledWith("start_merge", {
+      path: "/repo", source: "feature", target: "main", mode: "squash", generation: 4, requestId: 3,
+    });
+
+    await api.stashState("/repo", false, 4, 4, { stagedOnly: true, paths: ["src/a.ts"] });
+    expect(invoke).toHaveBeenLastCalledWith("stash_state", {
+      path: "/repo", includeUntracked: false, generation: 4, requestId: 4, stagedOnly: true, paths: ["src/a.ts"],
+    });
+
+    await api.saveStash("/repo", false, "wip", 4, 5, { keepIndex: true, paths: ["src/a.ts"] });
+    expect(invoke).toHaveBeenLastCalledWith("save_stash", {
+      path: "/repo", includeUntracked: false, message: "wip", generation: 4, requestId: 5, keepIndex: true, paths: ["src/a.ts"],
+    });
+
+    await api.stashBranch("/repo", "deadbeef", "feat/from-stash", 4, 6);
+    expect(invoke).toHaveBeenLastCalledWith("stash_branch", {
+      path: "/repo", oid: "deadbeef", branchName: "feat/from-stash", generation: 4, requestId: 6,
+    });
+
+    await api.commitTemplate("/repo", 4, 7);
+    expect(invoke).toHaveBeenLastCalledWith("commit_template", { path: "/repo", generation: 4, requestId: 7 });
+
+    // 默认提交选项不改变既有 wire 形状。
+    invoke.mockResolvedValueOnce({ oid: "a".repeat(40) });
+    await api.commitChanges("/repo", "msg", 4, 8, { signoff: false, gpgSign: "default", allowEmpty: false, noVerify: false });
+    expect(invoke).toHaveBeenLastCalledWith("commit_changes", { path: "/repo", message: "msg", generation: 4, requestId: 8 });
+
+    // 非默认提交选项随 options 字段传出。
+    const opts = { signoff: true, gpgSign: "sign" as const, allowEmpty: true, noVerify: true };
+    invoke.mockResolvedValueOnce({ oid: "a".repeat(40) });
+    await api.commitChanges("/repo", "msg", 4, 9, opts);
+    expect(invoke).toHaveBeenLastCalledWith("commit_changes", {
+      path: "/repo", message: "msg", generation: 4, requestId: 9, options: opts,
+    });
+    invoke.mockResolvedValueOnce({ committed: true, oid: "a".repeat(40) });
+    await api.commitAndPush("/repo", "msg", 4, 10, opts);
+    expect(invoke).toHaveBeenLastCalledWith("commit_and_push", {
+      path: "/repo", message: "msg", generation: 4, requestId: 10, options: opts,
+    });
+  });
+
+  it("R5–R8、R11–R12：历史深度检索/行历史、Tag/Worktree、Patch、Git 配置、Markdown 保存与活动日志按 camelCase 传参", async () => {
+    await api.historyPage("/repo", "fix", 0, 5, 11, {
+      pickaxe: "render",
+      pickaxeRegex: true,
+      grepRegex: true,
+      caseSensitive: true,
+      firstParent: true,
+      noMerges: true,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("history_page", {
+      path: "/repo",
+      query: "fix",
+      offset: 0,
+      generation: 5,
+      requestId: 11,
+      pickaxe: "render",
+      pickaxeRegex: true,
+      grepRegex: true,
+      caseSensitive: true,
+      firstParent: true,
+      noMerges: true,
+    });
+
+    await api.lineHistory("/repo", "src/App.svelte", 10, 25, "HEAD", 50, 5, 12);
+    expect(invoke).toHaveBeenLastCalledWith("line_history", {
+      path: "/repo", filePath: "src/App.svelte", startLine: 10, endLine: 25, rev: "HEAD", limit: 50, generation: 5, requestId: 12,
+    });
+
+    await api.resolveRevision("/repo", "v1.0.0", 5, 13);
+    expect(invoke).toHaveBeenLastCalledWith("resolve_revision", { path: "/repo", rev: "v1.0.0", generation: 5, requestId: 13 });
+
+    await api.compareFileDiff("/repo", "a".repeat(40), "b".repeat(40), "bin.dat", 5, 14, 0, 100, 3, true);
+    expect(invoke).toHaveBeenLastCalledWith("compare_file_diff", {
+      path: "/repo", base: "a".repeat(40), head: "b".repeat(40), relative: "bin.dat", generation: 5, requestId: 14, offset: 0, limit: 100, context: 3, asText: true,
+    });
+
+    const cred = { username: "u", password: "p", remember: false };
+    await api.createTag("/repo", "v2.0", "HEAD", "release", 5, 15, true);
+    expect(invoke).toHaveBeenLastCalledWith("create_tag", {
+      path: "/repo", name: "v2.0", target: "HEAD", message: "release", generation: 5, requestId: 15, sign: true,
+    });
+    await api.pushTag("/repo", "origin", "v2.0", 5, 16, cred);
+    expect(invoke).toHaveBeenLastCalledWith("push_tag", {
+      path: "/repo", remote: "origin", name: "v2.0", generation: 5, requestId: 16, credential: cred,
+    });
+    await api.deleteRemoteTag("/repo", "origin", "v2.0", true, true, 5, 17, cred);
+    expect(invoke).toHaveBeenLastCalledWith("delete_remote_tag", {
+      path: "/repo", remote: "origin", name: "v2.0", deleteLocal: true, confirm: true, generation: 5, requestId: 17, credential: cred,
+    });
+
+    await api.createWorktree("/repo", null, "HEAD", "/wt", "detached-dir", 5, 18, "detach");
+    expect(invoke).toHaveBeenLastCalledWith("create_worktree", {
+      path: "/repo", name: null, start: "HEAD", parent: "/wt", directory: "detached-dir", generation: 5, requestId: 18, mode: "detach",
+    });
+    await api.worktreePrunePreview("/repo", 5, 19);
+    expect(invoke).toHaveBeenLastCalledWith("worktree_prune_preview", { path: "/repo", generation: 5, requestId: 19 });
+    await api.worktreePrune("/repo", 5, 20);
+    expect(invoke).toHaveBeenLastCalledWith("worktree_prune", { path: "/repo", generation: 5, requestId: 20 });
+    await api.lockWorktree("/repo", "/wt/a", "CI build", 5, 21);
+    expect(invoke).toHaveBeenLastCalledWith("lock_worktree", { path: "/repo", targetPath: "/wt/a", reason: "CI build", generation: 5, requestId: 21 });
+    await api.unlockWorktree("/repo", "/wt/a", 5, 22);
+    expect(invoke).toHaveBeenLastCalledWith("unlock_worktree", { path: "/repo", targetPath: "/wt/a", generation: 5, requestId: 22 });
+
+    await api.exportPatch("/repo", { kind: "worktree", paths: ["a.ts"], stagedOnly: true }, "/tmp/out.patch", 5, 23);
+    expect(invoke).toHaveBeenLastCalledWith("export_patch", {
+      path: "/repo", source: { kind: "worktree", paths: ["a.ts"], stagedOnly: true }, destPath: "/tmp/out.patch", generation: 5, requestId: 23,
+    });
+    await api.readPatchFile("/tmp/in.patch");
+    expect(invoke).toHaveBeenLastCalledWith("read_patch_file", { filePath: "/tmp/in.patch" });
+    await api.applyPatchPreview("/repo", "diff --git a/a b/a", 5, 24);
+    expect(invoke).toHaveBeenLastCalledWith("apply_patch_preview", { path: "/repo", patchText: "diff --git a/a b/a", generation: 5, requestId: 24 });
+    await api.applyPatch("/repo", "diff --git a/a b/a", "three-way", 5, 25);
+    expect(invoke).toHaveBeenLastCalledWith("apply_patch", { path: "/repo", patchText: "diff --git a/a b/a", mode: "three-way", generation: 5, requestId: 25 });
+
+    await api.gitConfigList(null, null, 26);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_list", { requestId: 26 });
+    await api.gitConfigSet("/repo", "local", "user.email", "dev@example.com", 5, 27);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_set", {
+      path: "/repo", scope: "local", key: "user.email", value: "dev@example.com", generation: 5, requestId: 27,
+    });
+    await api.gitConfigUnset("/repo", "local", "user.email", 5, 28);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_unset", {
+      path: "/repo", scope: "local", key: "user.email", generation: 5, requestId: 28,
+    });
+
+    await api.saveReviewMarkdown("/tmp/review.md", "# Review");
+    expect(invoke).toHaveBeenLastCalledWith("save_review_markdown", { filePath: "/tmp/review.md", content: "# Review" });
+    await api.gitActivityLog("/repo");
+    expect(invoke).toHaveBeenLastCalledWith("git_activity_log", { path: "/repo" });
+    await api.clearGitActivityLog("/repo");
+    expect(invoke).toHaveBeenLastCalledWith("clear_git_activity_log", { path: "/repo" });
+  });
+
+  it("R9 外部工具：本地仓库可探测/保存/启动，SSH 远端路径严格 fail-closed", async () => {
+    await api.detectExternalTools();
+    expect(invoke).toHaveBeenLastCalledWith("detect_external_tools", undefined);
+
+    const cfg = {
+      editor: { presetId: "vscode", executable: "/usr/bin/code", args: ["{repo}"] },
+      terminal: { presetId: null, executable: "", args: [] },
+      diffTool: { presetId: null, executable: "", args: [] },
+      mergeTool: { presetId: null, executable: "", args: [] },
+    };
+    await api.setExternalTools(cfg);
+    expect(invoke).toHaveBeenLastCalledWith("set_external_tools", { config: cfg });
+
+    await api.openExternalTool({ kind: "editor", repoPath: "/repo", relativePath: "src/a.ts", line: 12 });
+    expect(invoke).toHaveBeenLastCalledWith("open_external_tool", {
+      request: { kind: "editor", repoPath: "/repo", relativePath: "src/a.ts", line: 12 },
+    });
+
+    const callsBefore = invoke.mock.calls.length;
+    await expect(
+      api.openExternalTool({ kind: "editor", repoPath: "ssh://host-a/srv/repo", relativePath: "src/a.ts" }),
+    ).rejects.toMatchObject({ code: "remote_unsupported" });
+    expect(invoke.mock.calls.length).toBe(callsBefore);
+  });
+});

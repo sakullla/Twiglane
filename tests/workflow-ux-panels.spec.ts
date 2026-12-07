@@ -61,7 +61,7 @@ import {
   startLocalWorktreeReview,
 } from "../src/lib/local-review.svelte";
 import { addComment, commentsIn, resetReviewComments, type CommentScope } from "../src/lib/review-comments.svelte";
-import { createReviewActions, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
+import { createReviewActions, worktreeFallbackToken, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
 import { reviewCompletion } from "../src/lib/review-completion";
 import { isReviewedIn, localReviewScope, markReviewedIn, resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
@@ -291,6 +291,41 @@ describe("R8 SettingsModal Git 配置可视化管理", () => {
     // 失败时用户输入保留。
     expect(input.value).toBe("Bob Global");
   });
+
+  it("Git 配置下拉框遇到已存的非预设合法值（如 pull.rebase=interactive）时保留当前值选项而不显示空白", async () => {
+    mocks.api.gitConfigList.mockResolvedValue(
+      makeConfigSnapshot({
+        entries: makeConfigSnapshot().entries.map((entry) =>
+          entry.key === "pull.rebase"
+            ? { ...entry, localValue: "interactive", effectiveValue: "interactive", source: "local" }
+            : entry,
+        ),
+      }),
+    );
+    render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: false,
+        section: "gitConfig",
+        repoPath: REPO_A,
+        repoGeneration: 5,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+      },
+    });
+    const row = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-git-config-key="pull.rebase"]');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    const select = within(row).getByRole("combobox") as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe("interactive"));
+    expect([...select.options].some((opt) => opt.value === "interactive")).toBe(true);
+  });
 });
 
 describe("R9 SettingsModal 外部工具配置", () => {
@@ -423,7 +458,21 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
     });
     expect(exported.saved).toBe(true);
     expect(mocks.api.saveReviewMarkdown).toHaveBeenCalledWith("C:/export/review.md", expect.stringContaining("# 本地代码审阅：main..feature/x"));
+
+    // 同一仓库直接从 worktree 切到 compare 不会在 localReview.sessions 残留孤立旧会话。
+    selectLocalReviewRepo(REPO_A);
+    const sessionsBefore = localReview.sessions.length;
+    const replaced = startLocalCompareReview({
+      repoPath: REPO_A,
+      baseOid: BASE_OID,
+      headOid: HEAD_OID,
+    });
+    expect(localReview.sessions.some((item) => item.reviewId === worktreeSession.reviewId)).toBe(false);
+    expect(localReview.sessions.some((item) => item.reviewId === replaced.reviewId)).toBe(true);
+    expect(localReview.sessions).toHaveLength(sessionsBefore);
+
     closeLocalReview(compareSession.reviewId);
+    closeLocalReview(replaced.reviewId);
     expect(localReview.session).toBeNull();
   });
 
@@ -521,6 +570,218 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
     await fireEvent.click(within(drawer).getByRole("button", { name: "导出 Markdown…" }));
     expect(onCopyMarkdown).toHaveBeenCalledTimes(1);
     expect(onExportMarkdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("SSH 远端仓库本地 worktree 审阅走 worktreeFallback + loadDiff（不调 taskReview），且部分暂存文件重验覆盖两侧快照", async () => {
+    const remoteSession = startLocalWorktreeReview(REMOTE_REPO);
+    const remoteOpened = makeOpened(REMOTE_REPO, HEAD_OID);
+    remoteOpened.snapshot.files = [
+      {
+        path: "src/partial.ts",
+        originalPath: null,
+        staged: "modified",
+        unstaged: "modified",
+        untracked: false,
+        unmerged: false,
+        stagedLines: { additions: 1, deletions: 0 },
+        unstagedLines: { additions: 2, deletions: 0 },
+      },
+    ];
+    mocks.api.loadDiff.mockImplementation(async (_p: string, rel: string, staged: boolean) => ({
+      ...makeDiff(rel),
+      staged,
+      snapshot: staged ? "staged-v1" : "unstaged-v1",
+    }));
+    const onSnapshot = vi.fn();
+
+    render(ReviewWorkbench, {
+      props: {
+        opened: remoteOpened,
+        request: null,
+        localSession: remoteSession,
+        workbenchId: remoteSession.reviewId,
+        reviewed: new Set<string>(),
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        onSnapshot,
+      },
+    });
+
+    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    expect(list.querySelector('.review-outline-row[data-path="src/partial.ts"]')).toBeTruthy();
+    expect(mocks.api.taskReview).not.toHaveBeenCalled();
+    expect(mocks.api.loadTaskDiff).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(onSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({
+          worktree: REMOTE_REPO,
+          baselineOid: HEAD_OID,
+          headOid: HEAD_OID,
+          rangeVersion: expect.stringMatching(/^worktree:/),
+        }),
+      ),
+    );
+
+    // 验证部分暂存文件的 worktreeFallbackToken 与 reverifyTaskReviewed：两侧未变时保留，任一侧变化即撤销。
+    const initialToken = await worktreeFallbackToken(REMOTE_REPO, remoteOpened.snapshot.files[0], 5, () => 1);
+    expect(initialToken).toBe("staged:staged-v1|unstaged:unstaged-v1");
+    const target = { worktree: REMOTE_REPO, scope: localReviewScope(remoteSession.reviewId) };
+    markReviewedIn(target, "src/partial.ts", initialToken!);
+
+    const setTaskReviewNote = vi.fn();
+    const setTaskReviewInvalidations = vi.fn();
+    const worktreeScope = onSnapshot.mock.calls.at(-1)![0];
+    const actions = createReviewActions({
+      opened: () => remoteOpened,
+      taskScope: () => worktreeScope,
+      taskTarget: () => target,
+      commentScope: () => null,
+      commentScopeOutdated: () => false,
+      nextId: () => 2,
+      notice: vi.fn(),
+      showError: vi.fn(),
+      setTaskReviewNote,
+      setTaskReviewInvalidations,
+      confirmEditorLeave: vi.fn(async () => true),
+      refresh: vi.fn(async () => true),
+      switchBlocked: () => false,
+      openRecent: vi.fn(async () => undefined),
+      openTaskReview: vi.fn(),
+      closeTask: vi.fn(),
+      closeReviewManager: vi.fn(),
+      clearSourcesNotice: vi.fn(),
+    });
+
+    await actions.reverifyTaskReviewed();
+    expect(mocks.api.taskReviewToken).not.toHaveBeenCalled();
+    expect(isReviewedIn(target, "src/partial.ts")).toBe(true);
+
+    // 模拟未暂存侧快照变化：已审阅标记应被自动撤销。
+    mocks.api.loadDiff.mockImplementation(async (_p: string, rel: string, staged: boolean) => ({
+      ...makeDiff(rel),
+      staged,
+      snapshot: staged ? "staged-v1" : "unstaged-v2",
+    }));
+    await actions.reverifyTaskReviewed();
+    expect(isReviewedIn(target, "src/partial.ts")).toBe(false);
+    expect(setTaskReviewInvalidations).toHaveBeenCalledWith([
+      expect.objectContaining({ path: "src/partial.ts", kind: "changed" }),
+    ]);
+  });
+
+  it("不可变 compare 范围在工作区代次推进（commentScopeOutdated=true）后仍允许添加批注；定位已审阅文件的批注自动取消「仅看未审阅」", async () => {
+    const compareSession = startLocalCompareReview({
+      repoPath: REPO_A,
+      baseOid: BASE_OID,
+      headOid: HEAD_OID,
+      baseLabel: "main",
+      headLabel: "feat",
+    });
+    const compareScope: CommentScope = {
+      reviewId: compareSession.reviewId,
+      sessionId: compareSession.reviewId,
+      worktree: REPO_A,
+      baselineOid: BASE_OID,
+      headOid: HEAD_OID,
+      rangeVersion: `compare:${BASE_OID}..${HEAD_OID}`,
+      generation: 5,
+    };
+    const actions = createReviewActions({
+      opened: () => makeOpened(REPO_A),
+      taskScope: () => null,
+      taskTarget: () => null,
+      commentScope: () => compareScope,
+      commentScopeOutdated: () => true,
+      nextId: () => 1,
+      notice: vi.fn(),
+      showError: vi.fn(),
+      setTaskReviewNote: vi.fn(),
+      confirmEditorLeave: vi.fn(async () => true),
+      refresh: vi.fn(async () => true),
+      switchBlocked: () => false,
+      openRecent: vi.fn(async () => undefined),
+      openTaskReview: vi.fn(),
+      closeTask: vi.fn(),
+      closeReviewManager: vi.fn(),
+      clearSourcesNotice: vi.fn(),
+    });
+
+    // compare: 范围即使 commentScopeOutdated() 为 true 也能正常添加行内批注。
+    actions.addComment(
+      { path: "src/a.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 2, quote: "+const b = 2;" },
+      "compare 范围批注不受工作区代次影响。",
+    );
+    expect(commentsIn(compareScope)).toHaveLength(1);
+
+    // 启用「仅看未审阅」后，在意见抽屉点「定位」已审阅文件 src/a.ts，应自动取消筛选并展示该文件。
+    mocks.api.compareFiles.mockResolvedValue({
+      generation: 5,
+      base: BASE_OID,
+      head: HEAD_OID,
+      files: [
+        { path: "src/a.ts", originalPath: null, status: "modified", additions: 1, deletions: 0 },
+        { path: "src/b.ts", originalPath: null, status: "added", additions: 1, deletions: 0 },
+      ],
+    });
+    mocks.api.compareFileDiff.mockImplementation(async (_p: string, _b: string, _h: string, path: string) => makeDiff(path));
+    render(ReviewWorkbench, {
+      props: {
+        opened: makeOpened(REPO_A),
+        request: null,
+        localSession: compareSession,
+        workbenchId: compareSession.reviewId,
+        reviewed: new Set(["src/a.ts"]),
+        comments: commentsIn(compareScope),
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        onAddComment: vi.fn(),
+      },
+    });
+    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-filter-unreviewed]")!);
+    await waitFor(() => expect(list.querySelectorAll(".review-outline-row")).toHaveLength(1));
+
+    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
+    const drawer = await screen.findByLabelText("意见列表");
+    await fireEvent.click(within(drawer).getByRole("button", { name: "定位" }));
+    await waitFor(() => expect(list.querySelectorAll(".review-outline-row")).toHaveLength(2));
+    expect(document.querySelector<HTMLButtonElement>("[data-filter-unreviewed]")?.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("ReviewSourceCard 在 SSH 远端 Cliora 来源（remote）与本地独立审阅（standalone）共存时支持菜单内切回远程 Cliora 来源", async () => {
+    const onChoose = vi.fn();
+    render(ReviewSourceCard, {
+      props: {
+        entries: [],
+        remote: { host: "dev@box", path: "/srv/repo", reviewId: "remote-cliora-1" },
+        standalone: {
+          reviewId: "local:worktree-1",
+          kind: "worktree",
+          label: "工作区改动",
+          repoName: "repo",
+          active: true,
+        },
+        onChoose,
+        onClose: vi.fn(),
+        onCloseStandalone: vi.fn(),
+      },
+    });
+
+    const trigger = screen.getByRole("button", { name: "选择审查来源" });
+    expect(trigger.textContent).toContain("共 2 个");
+    await fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "审查来源" });
+    expect(dialog.textContent).toContain("本地审阅");
+    expect(dialog.textContent).toContain("Cliora 远程审查来源");
+    const remoteItem = dialog.querySelector<HTMLElement>('[data-remote-review-source="remote-cliora-1"]')!;
+    expect(remoteItem).toBeTruthy();
+    await fireEvent.click(remoteItem.querySelector<HTMLButtonElement>(".review-source-switch")!);
+    expect(onChoose).toHaveBeenCalledWith("remote-cliora-1");
   });
 
   it("ReviewSourceCard 与 ReviewActions 严格隔离本地审阅与 Cliora 来源（关闭本地审阅不碰 Cliora，prepareFeedback 拒绝 local:）", async () => {
@@ -811,5 +1072,36 @@ describe("R12 ActivityLogPanel 与 StatusBar", () => {
     const diag = formatActivityDiagnostic([sampleEntries[0]], REPO_A);
     expect(diag).toContain("pre-commit hook rejected");
     expect(diag).toContain('args: ["git","commit","-m","feat: demo"]');
+  });
+
+  it("刷新在途期间点击清空会作废旧刷新请求，迟到的旧日志不会回填已清空列表", async () => {
+    let resolveRefresh!: (entries: GitActivityEntry[]) => void;
+    const inflightRefresh = new Promise<GitActivityEntry[]>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    mocks.api.gitActivityLog
+      .mockResolvedValueOnce(sampleEntries)
+      .mockReturnValueOnce(inflightRefresh);
+
+    render(ActivityLogPanel, {
+      props: {
+        path: REPO_A,
+        open: true,
+        generation: 1,
+        onClose: vi.fn(),
+      },
+    });
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(3));
+
+    // 触发一次未返回的刷新，紧接着点击清空。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-refresh]")!);
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-clear]")!);
+    await waitFor(() => expect(mocks.api.clearGitActivityLog).toHaveBeenCalledWith(REPO_A));
+    expect(document.querySelector("[data-activity-empty]")).toBeTruthy();
+
+    // 旧刷新迟到返回，不应把旧记录写回已清空面板。
+    resolveRefresh(sampleEntries);
+    await Promise.resolve();
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(0));
   });
 });

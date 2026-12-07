@@ -55,7 +55,33 @@ import {
 import { forgetWorkbenchState } from "./review-workbench.svelte";
 import { hueOf } from "./ui";
 import { checkoutKey, projectInitial, type Projects } from "./workspaces";
-import type { OpenedRepository } from "./types";
+import type { FileChange, OpenedRepository } from "./types";
+
+/**
+ * 为本地独立 worktree 审阅（SSH 远端仓库或 unborn 仓库）生成单文件快照 token：
+ * 兼容部分暂存文件（同时读取 staged 与 unstaged 两侧快照，任一侧变化即触发已审阅失效）。
+ */
+export async function worktreeFallbackToken(
+  worktree: string,
+  file: FileChange,
+  generation: number,
+  nextId: () => number,
+): Promise<string | null> {
+  const hasStaged = file.staged !== "none";
+  const hasUnstaged = file.unstaged !== "none" || file.untracked || file.unmerged;
+  const parts: string[] = [];
+  if (hasStaged) {
+    const stagedDiff = await api.loadDiff(worktree, file.path, true, generation, nextId(), file.originalPath ?? null, 0, 1);
+    if (!stagedDiff.snapshot) return null;
+    parts.push(`staged:${stagedDiff.snapshot}`);
+  }
+  if (hasUnstaged || !hasStaged) {
+    const unstagedDiff = await api.loadDiff(worktree, file.path, false, generation, nextId(), file.originalPath ?? null, 0, 1);
+    if (!unstagedDiff.snapshot) return null;
+    parts.push(`unstaged:${unstagedDiff.snapshot}`);
+  }
+  return parts.length > 0 ? parts.join("|") : null;
+}
 
 /**
  * 任务页报告的已解析范围。`generation` 是这次读取被校验过的仓库代次：起点、HEAD 与
@@ -277,27 +303,17 @@ export class ReviewActions {
     const results: { path: string; token: string | null; reason?: string }[] = [];
     /** 逐文件的撤销分类：token 变化 = 内容变化；不再有净改动或已删除 = 路径消失；其余 = 无法确认。 */
     const kinds = new Map<string, "changed" | "missing" | "unconfirmed">();
-    const isUnborn = scope.baselineOid === "unborn" || scope.headOid === "unborn";
+    const isWorktreeFallback =
+      scope.rangeVersion.startsWith("worktree:") || scope.baselineOid === "unborn" || scope.headOid === "unborn";
     for (const path of marked) {
       try {
-        if (isUnborn) {
+        if (isWorktreeFallback) {
           const file = host.opened()?.snapshot.files.find((entry) => entry.path === path);
           if (!file) {
             results.push({ path, token: null, reason: "工作区中不再存在该改动文件" });
             kinds.set(path, "missing");
           } else {
-            const stagedOnly = file.staged !== "none" && file.unstaged === "none";
-            const diff = await api.loadDiff(
-              scope.worktree,
-              path,
-              stagedOnly,
-              host.opened()?.generation ?? 0,
-              host.nextId(),
-              file.originalPath ?? null,
-              0,
-              1,
-            );
-            const snap = diff.snapshot || null;
+            const snap = await worktreeFallbackToken(scope.worktree, file, host.opened()?.generation ?? 0, () => host.nextId());
             results.push({
               path,
               token: snap,
@@ -364,7 +380,10 @@ export class ReviewActions {
     const scope = this.host.commentScope();
     if (!scope) throw new Error("当前没有任务范围，这条意见没有保存。");
     // 读取代次落后时先别往过期批次里写：那批意见马上会整体失效，写了也会丢。
-    if (this.host.commentScopeOutdated()) throw new Error("工作区在这次读取之后又变化了，先重新读取任务再写意见。");
+    // 不可变的 compare: 提交范围不受工作区代次推进影响，与 reverifyTaskReviewed 保持同一不变量。
+    if (!scope.rangeVersion.startsWith("compare:") && this.host.commentScopeOutdated()) {
+      throw new Error("工作区在这次读取之后又变化了，先重新读取任务再写意见。");
+    }
     addCommentRecord(scope, anchor, body);
     this.clearFeedbackNotice(scope.reviewId);
   }

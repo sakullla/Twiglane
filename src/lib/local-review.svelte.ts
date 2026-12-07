@@ -123,7 +123,10 @@ export function startLocalWorktreeReview(repoPath: string, label = "工作区改
     headLabel: null,
     createdAt: Date.now(),
   };
-  store.sessions = { ...store.sessions, [reviewId]: session };
+  const nextSessions = { ...store.sessions };
+  if (existing) delete nextSessions[existing.reviewId];
+  nextSessions[reviewId] = session;
+  store.sessions = nextSessions;
   store.activeByRepo = { ...store.activeByRepo, [key]: reviewId };
   store.currentPath = repoPath;
   return session;
@@ -164,7 +167,10 @@ export function startLocalCompareReview(input: {
     headLabel,
     createdAt: Date.now(),
   };
-  store.sessions = { ...store.sessions, [reviewId]: session };
+  const nextSessions = { ...store.sessions };
+  if (existing) delete nextSessions[existing.reviewId];
+  nextSessions[reviewId] = session;
+  store.sessions = nextSessions;
   store.activeByRepo = { ...store.activeByRepo, [key]: reviewId };
   store.currentPath = input.repoPath;
   return session;

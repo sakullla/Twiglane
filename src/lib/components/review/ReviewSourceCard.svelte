@@ -147,6 +147,16 @@
     if (!entry.active || standaloneActive) onChoose(entry.reviewId);
   }
 
+  function chooseRemote(): void {
+    const target = remote;
+    close(false);
+    if (target && standaloneActive) onChoose(target.reviewId);
+  }
+
+  function remoteRepoName(path: string): string {
+    return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+  }
+
   function chooseStandalone(): void {
     close(false);
     if (!standaloneActive) onChooseStandalone?.();
@@ -206,9 +216,11 @@
       aria-label={standalone ? "选择审查来源" : "选择 Cliora 审查来源"}
       title={standaloneActive && standalone
         ? `本地审阅 · ${standalone.repoName} · ${standalone.label}（共 ${totalSourcesCount} 个来源）`
-        : active
-          ? `${active.projectLabel} · ${active.repoName}（共 ${totalSourcesCount} 个来源）`
-          : "选择审查来源"}
+        : remote
+          ? `Cliora 远程审查 · ${remote.host} · ${remote.path}（共 ${totalSourcesCount} 个来源）`
+          : active
+            ? `${active.projectLabel} · ${active.repoName}（共 ${totalSourcesCount} 个来源）`
+            : "选择审查来源"}
       bind:this={trigger}
       onclick={toggle}
     >
@@ -280,6 +292,35 @@
                 onclick={requestCloseStandalone}
               >关闭</button>
             {/if}
+          </div>
+        </li>
+      </ul>
+    {/if}
+    {#if remote}
+      <div class="review-source-group-head">Cliora 远程审查来源</div>
+      <ul aria-label="Cliora 远程审查来源">
+        <li data-review-source-id={remote.reviewId} data-remote-review-source={remote.reviewId} class:current={!standaloneActive}>
+          <div class="review-source-row">
+            <button
+              type="button"
+              class="review-source-switch"
+              aria-current={!standaloneActive ? "true" : undefined}
+              disabled={Boolean(blockedReason)}
+              title={blockedReason ?? (!standaloneActive ? "当前 Cliora 远程审查来源" : `切回 Cliora 远程审查 · ${remote.host} · ${remote.path}`)}
+              onclick={chooseRemote}
+            >
+              <span class="review-source-badge" aria-hidden="true"><Icon name="cloud" size={12} /></span>
+              <span class="review-source-main">
+                <strong>{remoteRepoName(remote.path)}</strong>
+                <small>
+                  <span>远程 · {remote.host}</span>
+                  {#if !standaloneActive}<span class="review-source-tag" data-tag="current">当前</span>{/if}
+                </small>
+                <small>
+                  <span>{remote.path}</span>
+                </small>
+              </span>
+            </button>
           </div>
         </li>
       </ul>

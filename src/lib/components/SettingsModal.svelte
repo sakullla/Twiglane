@@ -1529,6 +1529,7 @@
                   </div>
                   <div class="st-config-controls">
                     {#if field.control === "select" && field.options}
+                      {@const hasCustomOption = currentVal !== "" && !field.options.some((opt) => opt.value === currentVal)}
                       <select
                         id={`git-config-${field.key}`}
                         class="select st-config-input"
@@ -1540,6 +1541,9 @@
                         {#each field.options as opt (opt.value)}
                           <option value={opt.value}>{opt.label}</option>
                         {/each}
+                        {#if hasCustomOption}
+                          <option value={currentVal}>{currentVal}（当前值）</option>
+                        {/if}
                       </select>
                     {:else}
                       <input

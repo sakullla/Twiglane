@@ -269,6 +269,9 @@
   async function clearLog(): Promise<void> {
     if (!path || clearing || typeof api.clearGitActivityLog !== "function") return;
     const repoPath = path;
+    // 作废所有尚未返回的刷新请求，避免清空后被旧刷新结果回填。
+    loadSerial += 1;
+    loading = false;
     clearing = true;
     error = null;
     try {

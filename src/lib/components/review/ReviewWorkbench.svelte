@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { api } from "../../api";
+  import { isRemoteRepositoryKey } from "../../remote-worktree";
   import { codePrefs, setDiffLayout } from "../../code-prefs.svelte";
   import { FULL_FILE_CONTEXT, type HunkNavReport } from "../../diff";
   import { normalizeError } from "../../errors";
@@ -915,7 +916,10 @@
   function locateInDiff(comment: ReviewComment): void {
     const go = () => {
       const row = rowOf(comment.anchor.path);
-      if (row && !rows.some((item) => item.path === row.path)) query = "";
+      if (row && !rows.some((item) => item.path === row.path)) {
+        query = "";
+        onlyUnreviewed = false;
+      }
       if (row) goToRow(row);
       commentsOpen = false;
       openThread(comment.anchor);
@@ -960,7 +964,10 @@
     }
     threadAnchor = null;
     const row = rowOf(anchor.path);
-    if (row && !rows.some((item) => item.path === row.path)) query = "";
+    if (row && !rows.some((item) => item.path === row.path)) {
+      query = "";
+      onlyUnreviewed = false;
+    }
     if (row) goToRow(row);
   }
 
@@ -1047,12 +1054,13 @@
         rebuilt: file.rebuilt,
       });
     }
+    const headOid = repo.snapshot.branch.headOid ?? "unborn";
     return {
       generation: repo.generation,
       worktree: repo.summary.path,
       baselineRef: "HEAD",
-      baselineOid: "unborn",
-      headOid: "unborn",
+      baselineOid: headOid,
+      headOid,
       branch: repo.snapshot.branch,
       commits: [],
       commitCount: 0,
@@ -1127,7 +1135,8 @@
       let result: TaskReview;
       if (session.kind === "worktree") {
         const headOid = opened.snapshot.branch.headOid;
-        if (opened.snapshot.branch.unborn || !headOid) {
+        // SSH 远端仓库的 task_review 强绑定 Cliora 打开会话时下发的 baseline，本地独立 worktree 审阅与 unborn 仓库统一走工作区快照 + loadDiff。
+        if (opened.snapshot.branch.unborn || !headOid || isRemoteRepositoryKey(opened.summary.path)) {
           result = worktreeFallbackReview(opened);
         } else {
           try {
@@ -1378,7 +1387,7 @@
         false,
       );
     }
-    if (localSession?.kind === "worktree" && current.baselineOid === "unborn") {
+    if (localSession?.kind === "worktree" && current.rangeVersion.startsWith("worktree:")) {
       const file = opened.snapshot.files.find((entry) => entry.path === row.path);
       const stagedOnly = file ? file.staged !== "none" && file.unstaged === "none" : false;
       return api.loadDiff(

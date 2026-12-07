@@ -8,6 +8,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiffLine, DiffResponse, FileChange, StatusSnapshot } from "../src/lib/types";
 import { clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
+import { resetLocalReview } from "../src/lib/local-review.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
 import { resetReviewComments } from "../src/lib/review-comments.svelte";
 import { CODE_PREFS_STORAGE_KEY, codePrefs, resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
@@ -22,7 +23,7 @@ const mocks = vi.hoisted(() => {
       return created.get(name)!;
     },
   });
-  return { api, created, listenEvent: vi.fn(), pickDirectory: vi.fn(), pickFile: vi.fn() };
+  return { api, created, listenEvent: vi.fn(), pickDirectory: vi.fn(), pickFile: vi.fn(), saveMarkdownFile: vi.fn() };
 });
 
 const deepLink = vi.hoisted(() => ({
@@ -36,6 +37,7 @@ vi.mock("../src/lib/api", () => ({
   listenEvent: mocks.listenEvent,
   pickDirectory: mocks.pickDirectory,
   pickFile: mocks.pickFile,
+  saveMarkdownFile: mocks.saveMarkdownFile,
 }));
 
 import App from "../src/App.svelte";
@@ -288,15 +290,19 @@ beforeEach(() => {
   resetShellMocks(mocks, deepLink);
   resetCodePrefs();
   resetClioraReview();
+  resetLocalReview();
   resetReviewProgress();
   resetReviewComments();
   resetReviewWorkbench();
+  mocks.saveMarkdownFile.mockReset();
+  mocks.saveMarkdownFile.mockResolvedValue(null);
 });
 
 afterEach(() => {
   cleanup();
   resetCodePrefs();
   resetClioraReview();
+  resetLocalReview();
   resetReviewComments();
 });
 
@@ -1216,5 +1222,95 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     expect(onCopyText).toHaveBeenCalledTimes(1);
     expect(onCopyText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,1 +1,2 @@"), "此块差异（Patch）");
     expect(onCopyText.mock.calls[0][0]).toContain("+src/a.ts");
+  });
+});
+
+describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
+  it("无 Cliora 深链时可从左栏发起本地工作区独立审阅、标记已看、导出 Markdown，且不触发 Cliora 回执", async () => {
+    mocks.saveMarkdownFile.mockResolvedValue("C:/work/review.md");
+    mocks.api.saveReviewMarkdown.mockResolvedValue({ path: "C:/work/review.md", byteLen: 128 });
+    render(App);
+    // 打开最近仓库进入改动视图
+    const recentBtn = await screen.findByRole("button", { name: /demo/ });
+    await fireEvent.click(recentBtn);
+    await waitFor(() => expect(activeViewId()).toBe("changes"));
+
+    // 通过改动视图左栏头部按钮发起本地独立审阅
+    const localBtn = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.click(localBtn);
+
+    await waitFor(() => expect(activeViewId()).toBe("review"));
+    await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
+
+    // 底部完成栏显示本地审阅专属动作（复制 Markdown / 导出 Markdown / 关闭本地审阅），不显示 Cliora 动作
+    const exportBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-completion [data-completion-action="export-markdown"]');
+    const copyBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-completion [data-completion-action="copy-markdown"]');
+    const closeBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-completion [data-completion-action="close-local"]');
+    expect(exportBtn).toBeTruthy();
+    expect(copyBtn).toBeTruthy();
+    expect(closeBtn).toBeTruthy();
+    expect(completionAction("feedback")).toBeNull();
+    expect(completionAction("return")).toBeNull();
+
+    // 标记当前文件为已看并导出 Markdown
+    const toggleReviewedBtn = workbench()!.querySelector<HTMLButtonElement>('[data-review-toggle]');
+    if (toggleReviewedBtn) {
+      await fireEvent.click(toggleReviewedBtn);
+    }
+    await fireEvent.click(exportBtn!);
+    await waitFor(() => expect(mocks.api.saveReviewMarkdown).toHaveBeenCalledTimes(1));
+    expect(mocks.api.saveReviewMarkdown.mock.calls[0][0]).toBe("C:/work/review.md");
+    expect(mocks.api.saveReviewMarkdown.mock.calls[0][1]).toContain("src/a.ts");
+    expect(mocks.api.clioraReviewReceipt).not.toHaveBeenCalled();
+    expect(mocks.api.clioraReviewReturn).not.toHaveBeenCalled();
+  });
+
+  it("Cliora 审查与本地独立审阅在同一仓库共存时可互相切换，关闭本地审阅不影响 Cliora 来源", async () => {
+    await coldStart(reviewUrl(REVIEW_A, SESSION_A, BASELINE));
+    await waitFor(() => expect(mocks.api.taskReview).toHaveBeenCalled());
+    // 确认当前是 Cliora 完成栏
+    expect(completionAction("return")).toBeTruthy();
+    const receiptCallsAfterColdStart = mocks.api.clioraReviewReceipt.mock.calls.length;
+
+    // 切到改动视图并发起本地独立审阅
+    await switchView("changes");
+    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
+    await fireEvent.click(localBtn);
+    await waitFor(() => expect(activeViewId()).toBe("review"));
+
+    // 此时处于本地独立审阅：完成栏只有本地动作，无 Cliora 返回
+    expect(document.querySelector('.workbench-view[data-active="true"] .review-completion [data-completion-action="export-markdown"]')).toBeTruthy();
+    expect(completionAction("return")).toBeNull();
+
+    // 来源切换器中同时可见本地独立审阅与 Cliora 来源，切回 Cliora 来源后恢复 Cliora 完成栏
+    const sourceTrigger = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-source-trigger');
+    expect(sourceTrigger, "共存时来源切换按钮出现").toBeTruthy();
+    await fireEvent.click(sourceTrigger!);
+    const sourceDialog = await screen.findByRole("dialog", { name: "审查来源" });
+    const clioraSwitch = sourceDialog.querySelector<HTMLButtonElement>(`[data-review-source-id="${REVIEW_A}"] .review-source-switch`);
+    expect(clioraSwitch).toBeTruthy();
+    await fireEvent.click(clioraSwitch!);
+    await waitFor(() => expect(completionAction("return")).toBeTruthy());
+
+    // 再切回本地独立审阅并显式关闭它：自动回到 Cliora 来源且不调用 clioraReviewForget
+    const triggerAgain = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-source-trigger')!;
+    await fireEvent.click(triggerAgain);
+    const dialogAgain = await screen.findByRole("dialog", { name: "审查来源" });
+    const localSwitch = dialogAgain.querySelector<HTMLButtonElement>('[data-local-review-source] .review-source-switch');
+    expect(localSwitch).toBeTruthy();
+    await fireEvent.click(localSwitch!);
+    await waitFor(() =>
+      expect(document.querySelector('.workbench-view[data-active="true"] .review-completion [data-completion-action="close-local"]')).toBeTruthy(),
+    );
+
+    const closeLocalBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-completion [data-completion-action="close-local"]')!;
+    await fireEvent.click(closeLocalBtn);
+    await waitFor(() => expect(completionAction("return")).toBeTruthy());
+    expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
+    expect(mocks.api.clioraReviewReceipt).toHaveBeenCalledTimes(receiptCallsAfterColdStart);
   });
 });

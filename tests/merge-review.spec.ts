@@ -430,12 +430,16 @@ describe("合并准备", () => {
     document.body.innerHTML = "";
   });
 
-  it("快进只说明会直接前移，不要求选择合并方式", () => {
+  it("快进场景默认展示快进/强制合并/压缩合并方式选择，选快进时说明直接前移不产生合并记录", () => {
     renderSetup({
       preview: preview({ fastForward: true, outgoing: 0, incoming: 3, conflictCheck: "clean", conflictPaths: [] }),
+      mode: "ff-only",
     });
     expect(screen.getByText("可以快进，没有冲突")).toBeTruthy();
-    expect(screen.queryByRole("radiogroup", { name: "合并方式" })).toBeNull();
+    const group = screen.getByRole("radiogroup", { name: "方式" });
+    expect(within(group).getByRole("radio", { name: /快进/ }).getAttribute("aria-checked")).toBe("true");
+    expect(within(group).getByRole("radio", { name: /--no-ff/ }).getAttribute("aria-checked")).toBe("false");
+    expect(within(group).getByRole("radio", { name: /压缩合并/ }).getAttribute("aria-checked")).toBe("false");
     const next = document.querySelector(".merge-next")?.textContent ?? "";
     expect(next).toContain("直接快进");
     expect(next).toContain("不产生合并记录");

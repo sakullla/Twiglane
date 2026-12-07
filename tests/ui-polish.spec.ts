@@ -661,7 +661,7 @@ describe("UI/UX 交互与视觉细节", () => {
       await waitFor(() => expect(document.querySelectorAll(".stash-preview-file .st").length).toBe(5));
       expect(document.querySelector(".stash-preview-file .badge")).toBeNull();
       const badges = [...document.querySelectorAll<HTMLElement>(".stash-preview-file .st")].map((node) => ({
-        className: node.className,
+        className: [...node.classList].filter((cls) => !cls.startsWith("svelte-")).join(" "),
         letter: node.textContent?.trim(),
       }));
       expect(badges).toEqual([

@@ -595,10 +595,18 @@ const ADDED_COMMAND_IDS = [
   "branch.previous",
   "branch.create",
   "branch.worktree",
+  "task.reset",
+  "task.patch",
+  "task.localReview",
+  "task.gitConfig",
+  "task.externalTools",
   "project.manage",
+  "external.openEditor",
+  "external.openTerminal",
   "dialog.shortcuts",
   "terminal.toggle",
   "terminal.new",
+  "activityLog.toggle",
 ];
 const ADDED_COMMAND_TITLES = [
   "审查",
@@ -629,10 +637,18 @@ const ADDED_COMMAND_TITLES = [
   "切回上一分支",
   "新建分支",
   "新建工作区",
+  "重置当前分支…",
+  "补丁导出与应用…",
+  "本地审阅工作区改动",
+  "Git 配置…",
+  "外部工具配置…",
   "业务项目",
+  "在外部编辑器中打开",
+  "在外部终端中打开",
   "快捷键一览",
   "终端",
   "新建终端",
+  "Git 活动日志",
 ];
 
 /** 注册表状态夹具：暂存区有 2 个文件、草稿已填，是「看起来都能用」的那一侧。 */
@@ -1827,7 +1843,7 @@ describe("应用外壳", () => {
     await fireEvent.click(trigger);
     const again = await screen.findByRole("dialog", { name: "切换仓库" });
     await fireEvent.contextMenu(within(again).getByRole("option", { name: /other/ }));
-    const openItem = await screen.findByRole("menuitem", { name: /打开/ });
+    const openItem = await screen.findByRole("menuitem", { name: /^打开$/ });
     expect(openItem.getAttribute("aria-disabled") ?? String((openItem as HTMLButtonElement).disabled)).toBe("true");
     await fireEvent.click(openItem);
     expect(clicked(), "右键菜单同样不发请求").toBe(openedBefore);

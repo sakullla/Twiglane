@@ -62,6 +62,13 @@
     submodules?: SubmoduleEntry[];
     onSubmoduleUpdate?: (paths: string[]) => void;
     onOpenSubmodule?: (path: string) => void;
+    /** R5 文件内容选区行历史（git log -L）。 */
+    onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
+    /** R9 外部工具入口（仅本地仓库；SSH 远端仓库统一灰显并说明仅限本地）。 */
+    onOpenExternalEditor?: (path: string, line?: number | null) => void;
+    onOpenExternalTerminal?: (path: string) => void;
+    externalEditorDisabledReason?: string | null;
+    externalTerminalDisabledReason?: string | null;
   }
 
   let {
@@ -96,6 +103,11 @@
     submodules = [],
     onSubmoduleUpdate,
     onOpenSubmodule,
+    onLineHistory,
+    onOpenExternalEditor,
+    onOpenExternalTerminal,
+    externalEditorDisabledReason = null,
+    externalTerminalDisabledReason = null,
   }: Props = $props();
 
   const store = createFilesStore({
@@ -395,6 +407,10 @@
         {submodules}
         {onSubmoduleUpdate}
         {onOpenSubmodule}
+        onOpenExternalEditor={onOpenExternalEditor ? (path) => onOpenExternalEditor(path, null) : undefined}
+        {onOpenExternalTerminal}
+        {externalEditorDisabledReason}
+        {externalTerminalDisabledReason}
       />
     {:else}
       <FileSearch
@@ -444,6 +460,9 @@
     onCopyText={onCopyPath}
     onSearchRepository={(text) => void focusSearch("content", text || undefined)}
     toAbsolute={remote ? undefined : toAbsolute}
+    {onLineHistory}
+    onOpenExternalEditor={onOpenExternalEditor ? (path, line) => onOpenExternalEditor(path, line) : undefined}
+    {externalEditorDisabledReason}
   />
   {#if entryRequest && onEntry}
     {#key entryRequest.serial}

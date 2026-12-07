@@ -107,6 +107,11 @@
     submodules?: SubmoduleEntry[];
     onSubmoduleUpdate?: (paths: string[]) => void;
     onOpenSubmodule?: (path: string) => void;
+    /** R9 外部工具入口（仅本地仓库；SSH 远端仓库统一灰显并说明仅限本地）。 */
+    onOpenExternalEditor?: (path: string) => void;
+    onOpenExternalTerminal?: (path: string) => void;
+    externalEditorDisabledReason?: string | null;
+    externalTerminalDisabledReason?: string | null;
   }
 
   let {
@@ -156,6 +161,10 @@
     submodules = [],
     onSubmoduleUpdate,
     onOpenSubmodule,
+    onOpenExternalEditor,
+    onOpenExternalTerminal,
+    externalEditorDisabledReason = null,
+    externalTerminalDisabledReason = null,
   }: Props = $props();
   let submoduleByPath = $derived(submoduleMap(submodules));
 
@@ -376,6 +385,38 @@
    * 系统定位：本机仓库在资源管理器/访达里显示；远端仓库没有本机目录，
    * 目录本身就在这棵树里，「定位」没有意义，只给文件留「在本机显示临时副本」。
    */
+  function externalToolEntries(row: FileTreeRow): ContextMenuEntry[] {
+    const entries: ContextMenuEntry[] = [];
+    const remoteReason = remote ? "外部本机工具仅支持本地仓库" : undefined;
+    if (onOpenExternalEditor) {
+      const blocked =
+        externalEditorDisabledReason ??
+        remoteReason ??
+        (row.deleted ? "文件已删除，工作区里没有它" : undefined);
+      entries.push({
+        id: "open-external-editor",
+        label: "在外部编辑器中打开",
+        icon: "code",
+        disabledReason: blocked,
+        run: () => onOpenExternalEditor?.(row.path),
+      });
+    }
+    if (onOpenExternalTerminal) {
+      const blocked =
+        externalTerminalDisabledReason ??
+        remoteReason ??
+        (row.deleted ? "目标已从工作区删除" : undefined);
+      entries.push({
+        id: "open-external-terminal",
+        label: "在外部终端中打开",
+        icon: "terminal",
+        disabledReason: blocked,
+        run: () => onOpenExternalTerminal?.(row.path),
+      });
+    }
+    return entries;
+  }
+
   function revealEntries(row: FileTreeRow): ContextMenuEntry[] {
     if (!onReveal) return [];
     if (remote && (row.expandable || row.deleted)) return [];
@@ -628,6 +669,7 @@
     }
     return groups(
       head,
+      externalToolEntries(row),
       [...copyPathEntries(row), ...revealEntries(row)],
       entryActionEntries(row),
       moreEntries(row),
@@ -709,7 +751,27 @@
     if (onInsertToTerminal) {
       paths.push({ id: "insert-root-terminal", label: "插入仓库路径到终端", icon: "terminal", run: () => onInsertToTerminal?.([""]) });
     }
-    return groups(head, viewOptionEntries(), paths);
+    const external: ContextMenuEntry[] = [];
+    const remoteReason = remote ? "外部本机工具仅支持本地仓库" : undefined;
+    if (onOpenExternalEditor) {
+      external.push({
+        id: "open-root-external-editor",
+        label: "在外部编辑器中打开仓库",
+        icon: "code",
+        disabledReason: externalEditorDisabledReason ?? remoteReason,
+        run: () => onOpenExternalEditor?.(""),
+      });
+    }
+    if (onOpenExternalTerminal) {
+      external.push({
+        id: "open-root-external-terminal",
+        label: "在外部终端中打开仓库",
+        icon: "terminal",
+        disabledReason: externalTerminalDisabledReason ?? remoteReason,
+        run: () => onOpenExternalTerminal?.(""),
+      });
+    }
+    return groups(head, viewOptionEntries(), external, paths);
   }
 
   /** 筛选框旁的「文件树选项」：只放显示开关、折叠与重新读取。 */

@@ -1478,6 +1478,7 @@
                 type="button"
                 class="btn btn-ghost btn-sm"
                 disabled={gitConfigLoading || gitConfigBusyKey !== null || !gitConfigSupported}
+                title={!gitConfigSupported ? "当前环境不支持读取 Git 配置" : gitConfigLoading ? "正在读取 Git 配置" : gitConfigBusyKey !== null ? BUSY_REASON : "重新读取 Git 配置"}
                 onclick={() => void loadGitConfig()}
               >{gitConfigLoading ? "读取中…" : "重新读取"}</button>
             </div>
@@ -1534,6 +1535,7 @@
                         id={`git-config-${field.key}`}
                         class="select st-config-input"
                         aria-label={`${field.label} (${field.key})`}
+                        title={busy ? BUSY_REASON : gitConfigScope === "local" && !gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : `${field.label}（${field.key}）`}
                         disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
                         value={currentVal}
                         onchange={(event) => setGitConfigDraft(field.key, (event.currentTarget as HTMLSelectElement).value)}
@@ -1554,6 +1556,7 @@
                         spellcheck="false"
                         aria-label={`${field.label} (${field.key})`}
                         placeholder={field.placeholder}
+                        title={busy ? BUSY_REASON : gitConfigScope === "local" && !gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : `${field.label}（${field.key}）`}
                         disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
                         value={currentVal}
                         oninput={(event) => setGitConfigDraft(field.key, (event.currentTarget as HTMLInputElement).value)}
@@ -1563,6 +1566,7 @@
                       <button
                         type="button"
                         class="btn btn-secondary btn-sm"
+                        title={busy ? BUSY_REASON : gitConfigScope === "local" && !gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : "选择本机提交模板文件"}
                         disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
                         onclick={() => void pickCommitTemplateFile()}
                       >选择文件</button>
@@ -1615,6 +1619,7 @@
               type="button"
               class="btn btn-secondary btn-sm"
               data-external-tools-detect
+              title={typeof api.detectExternalTools !== "function" ? "当前环境不支持探测本机外部工具" : externalDetecting ? "正在探测本机已安装工具" : externalSaving ? BUSY_REASON : "只读探测本机常见已安装外部工具"}
               disabled={externalDetecting || externalSaving || typeof api.detectExternalTools !== "function"}
               onclick={() => void runDetectExternalTools()}
             ><Icon name="search" size={12} />{externalDetecting ? "探测中…" : "自动探测本机工具"}</button>
@@ -1679,6 +1684,7 @@
                   spellcheck="false"
                   aria-label={`${meta.label}可执行文件路径`}
                   placeholder="可执行文件绝对路径（不支持 .bat/.cmd 脚本包装）"
+                  title={externalSaving ? BUSY_REASON : `${meta.label}可执行文件绝对路径`}
                   disabled={externalSaving}
                   value={entry.executable}
                   oninput={(event) => updateExternalTool(meta.kind, { executable: (event.currentTarget as HTMLInputElement).value, presetId: null })}
@@ -1686,12 +1692,14 @@
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
+                  title={externalSaving ? BUSY_REASON : `选择${meta.label}可执行文件`}
                   disabled={externalSaving}
                   onclick={() => void pickExternalExecutable(meta.kind, meta.label)}
                 >选择…</button>
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm"
+                  title={externalSaving ? BUSY_REASON : !entry.executable && entry.args.length === 0 ? "当前工具配置为空" : `清空${meta.label}配置`}
                   disabled={externalSaving || (!entry.executable && entry.args.length === 0)}
                   onclick={() => clearExternalTool(meta.kind)}
                 >清空</button>
@@ -1708,6 +1716,7 @@
                   spellcheck="false"
                   aria-label={`${meta.label}参数模板`}
                   placeholder={meta.placeholders.join("\n")}
+                  title={externalSaving ? BUSY_REASON : `${meta.label}参数数组模板，每行一个独立参数`}
                   disabled={externalSaving}
                   value={externalArgsText[meta.kind]}
                   oninput={(event) => updateExternalToolArgs(meta.kind, (event.currentTarget as HTMLTextAreaElement).value)}
@@ -1718,6 +1727,7 @@
                     <button
                       type="button"
                       class="btn btn-ghost btn-sm st-ph-btn"
+                      title={externalSaving ? BUSY_REASON : `追加白名单占位符 ${ph}`}
                       disabled={externalSaving}
                       onclick={() => appendPlaceholder(meta.kind, ph)}
                     ><code>{ph}</code></button>
@@ -1731,6 +1741,7 @@
             <button
               type="button"
               class="btn btn-ghost btn-sm"
+              title={externalSaving ? BUSY_REASON : !externalDirty ? "没有未保存的修改" : "还原为已保存的外部工具配置"}
               disabled={externalSaving || !externalDirty}
               onclick={revertExternalTools}
             >还原修改</button>
@@ -1738,6 +1749,7 @@
               type="button"
               class="btn btn-primary btn-sm"
               data-external-tools-save
+              title={!externalToolsSupported ? "当前环境不支持保存外部工具配置" : externalSaving ? BUSY_REASON : !externalDirty ? "没有未保存的修改" : "保存外部工具配置"}
               disabled={externalSaving || !externalDirty || !externalToolsSupported}
               onclick={() => void saveExternalToolsConfig()}
             >{externalSaving ? "保存中…" : "保存外部工具配置"}</button>

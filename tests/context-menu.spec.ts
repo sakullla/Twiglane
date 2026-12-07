@@ -313,7 +313,7 @@ describe("文件树右键菜单（文件视图整合）", () => {
     await waitFor(() => expect(row("src/App.svelte").getAttribute("aria-selected")).toBe("true"));
   });
 
-  it("文件树右键菜单只做结构操作与忽略规则，不含暂存、提交、放弃与编辑器入口（R8/R9）", async () => {
+  it("文件树右键菜单只做结构操作、忽略规则与本机外部工具打开，不含暂存、提交、放弃与内置编辑（R8/R9）", async () => {
     const treeEl = await openFilesView();
     await expandSrc(treeEl);
     // 新建在目录行上，忽略规则收在「更多」里：文件行、目录行连同子菜单一起检查。
@@ -323,15 +323,27 @@ describe("文件树右键菜单（文件视图整合）", () => {
     const menu = await menuFor(treeEl, "src/App.svelte");
     const more = await openSubmenu(menu, "更多");
     const moreItems = within(more).getAllByRole("menuitem").map((item) => item.textContent ?? "");
-    const text = [...dirItems, ...within(menu).getAllByRole("menuitem").map((item) => item.textContent ?? ""), ...moreItems].join(" ");
+    const allItems = [...dirItems, ...within(menu).getAllByRole("menuitem").map((item) => item.textContent ?? ""), ...moreItems];
+    const text = allItems.join(" ");
     // 新建/复制/移动/删除是文件视图自己的结构操作入口（T3 接入）；
     // 加入 .gitignore / .git/info/exclude 是文件视图自己的忽略入口；
-    // 暂存、提交、放弃与编辑器仍不在这个菜单里，写 Git 的命令也不会因此多出来。
+    // R9 外部工具入口仅用于拉起本机外部编辑器/终端，不包含任何内置编辑器或写 Git 操作；
     // 永久删除不再单独占一行：落点由确认框里的「移到系统回收站」选项决定。
+    const nonExternalText = allItems.filter((item) => !item.includes("外部编辑器") && !item.includes("外部终端")).join(" ");
     for (const forbidden of ["暂存", "提交", "放弃", "保存", "编辑", "永久删除"]) {
-      expect(text.includes(forbidden), `不应含「${forbidden}」`).toBe(false);
+      expect(nonExternalText.includes(forbidden), `不应含「${forbidden}」`).toBe(false);
     }
-    for (const expected of ["新建文件…", "新建目录…", "复制到…", "重命名或移动…", "删除…", "加入 .gitignore", "仅本地忽略（.git/info/exclude）"]) {
+    for (const expected of [
+      "新建文件…",
+      "新建目录…",
+      "复制到…",
+      "重命名或移动…",
+      "删除…",
+      "在外部编辑器中打开",
+      "在外部终端中打开",
+      "加入 .gitignore",
+      "仅本地忽略（.git/info/exclude）",
+    ]) {
       expect(text.includes(expected), `应含「${expected}」`).toBe(true);
     }
     expect(mocks.stageFiles).not.toHaveBeenCalled();

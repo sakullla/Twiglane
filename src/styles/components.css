@@ -1067,9 +1067,11 @@
 
 /* ---------- toast ---------- */
 .toasts { position: fixed; right: 18px; bottom: 44px; z-index: var(--z-toast); display: flex; flex-direction: column; gap: 9px; width: min(400px, calc(100vw - 36px)); pointer-events: none; }
-/* 底部终端展开时把通知抬到终端面板之上，避免遮挡终端底行与滚动条；弹窗打开时仍走下方弹窗位置规则。 */
+/* 底部终端或 Git 活动日志抽屉展开时把通知抬到抽屉面板之上，避免遮挡底行与滚动条；弹窗打开时仍走下方弹窗位置规则。 */
 :root[data-terminal-open="true"]:not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts,
-:root:has([data-terminal-open="true"]):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: calc(44px + var(--terminal-toast-offset, 240px)); }
+:root:has([data-terminal-open="true"]):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts,
+:root[data-activity-log-open="true"]:not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts,
+:root:has([data-activity-log-open="true"]):not(:has([data-modal-backdrop])):not(:has(.modal-fill)) .toasts { bottom: calc(44px + var(--terminal-toast-offset, 240px)); }
 /* 弹窗打开时通知不能盖住操作：全屏弹窗底部有一条操作条，抬到它上面；
    其余弹窗的按钮在卡片底部，通知挪到右上角。两者同时存在时（全屏弹窗上的确认层）按全屏算。 */
 :root:has([data-modal-backdrop]) .toasts { top: var(--space-8); bottom: auto; }

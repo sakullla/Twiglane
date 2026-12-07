@@ -301,6 +301,8 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
      不再堆成整宽横条把最近仓库挤到折叠线附近。 */
   .welcome-actions.has-remote-action { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .action-card { flex-direction: row; align-items: center; padding: var(--space-12); }
+  .statusbar { gap: var(--space-6); padding-inline: var(--space-6); }
+  .statusbar .sb-refresh { min-width: 0; }
 }
 
 /* ==========================================================================

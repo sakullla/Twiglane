@@ -19,6 +19,12 @@
   z-index: 1;
 }
 .terminal-panel[hidden] { display: none; }
+@media (max-height: 660px) {
+  .terminal-panel {
+    height: clamp(140px, 30vh, 240px);
+    max-height: calc(100% - var(--titlebar-height, 40px) - 140px);
+  }
+}
 /* 最大化：覆盖在工作台之上（标题栏与状态栏之间），工作台本身不卸载也不重排。 */
 .terminal-panel.maximized {
   position: absolute;

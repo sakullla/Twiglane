@@ -44,10 +44,20 @@
   import {
     createReviewActions,
     reviewSourceEntries,
+    worktreeFallbackToken,
     type CommentDraftPurpose,
     type ReviewCloseImpact,
     type TaskScopeSnapshot,
   } from "./lib/review-actions.svelte";
+  import {
+    exportLocalReviewMarkdownFile,
+    formatLocalReviewMarkdown,
+    localReview,
+    localReviewMatches,
+    selectLocalReviewRepo,
+    startLocalCompareReview,
+    startLocalWorktreeReview,
+  } from "./lib/local-review.svelte";
   import { reviewCompletion, type ReviewCompletionModel, type ReviewWorktreeState } from "./lib/review-completion";
   import { BUSY_REASON, displayPath, relativeTime } from "./lib/ui";
   import type { ReviewQueueControl, ReviewWorkbenchBlock } from "./lib/components/review/ReviewWorkbench.svelte";
@@ -60,6 +70,7 @@
   import {
     beginReviewProgress,
     isReviewedIn,
+    localReviewScope,
     markReviewedIn,
     hydrateStoredReviewProgress,
     onStoredReviewProgressChanged,
@@ -77,6 +88,11 @@
   import type {
     AppFailure,
     AuthTarget,
+    CommitOptions,
+    ExternalToolLaunchRequest,
+    ExternalToolsConfig,
+    PatchExportSource,
+    ResetResult,
     SubmoduleEntry,
     ReflogRestoreResult,
     InteractiveRebaseResult,
@@ -108,6 +124,7 @@
     HistoryCommit,
     PullIntegration,
     RepositoryEditSnapshot,
+    TaskFileChange,
     TaskModal,
     TaskRequest,
     TaskSummary,
@@ -145,7 +162,13 @@
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./lib/components/ContextMenu.svelte";
   import Modal, { openModalCount } from "./lib/components/Modal.svelte";
-  import CommitDraft, { type RecentCommitMessage } from "./lib/components/CommitDraft.svelte";
+  import CommitDraft, {
+    applyFixupPrefix,
+    countActiveCommitOptions,
+    DEFAULT_COMMIT_OPTIONS,
+    type CommitAuthorSuggestion,
+    type RecentCommitMessage,
+  } from "./lib/components/CommitDraft.svelte";
   import DetailDialog from "./lib/components/DetailDialog.svelte";
   import DiffView from "./lib/components/DiffView.svelte";
   import DocumentDialog from "./lib/components/DocumentDialog.svelte";
@@ -160,6 +183,10 @@
   import ForcePushDialog from "./lib/components/ForcePushDialog.svelte";
   import ReflogModal from "./lib/components/ReflogModal.svelte";
   import InteractiveRebaseModal from "./lib/components/InteractiveRebaseModal.svelte";
+  import ResetModal from "./lib/components/ResetModal.svelte";
+  import LineHistoryModal from "./lib/components/LineHistoryModal.svelte";
+  import PatchModal from "./lib/components/PatchModal.svelte";
+  import ActivityLogPanel from "./lib/components/ActivityLogPanel.svelte";
   import RepositoryFiles from "./lib/components/RepositoryFiles.svelte";
   import RecoveryActions from "./lib/components/RecoveryActions.svelte";
   import RepoDialogs from "./lib/components/RepoDialogs.svelte";
@@ -178,7 +205,7 @@
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import StashModal from "./lib/components/StashModal.svelte";
   import ReviewWorkbench from "./lib/components/review/ReviewWorkbench.svelte";
-  import ReviewSourceCard from "./lib/components/review/ReviewSourceCard.svelte";
+  import ReviewSourceCard, { type StandaloneReviewSummary } from "./lib/components/review/ReviewSourceCard.svelte";
   import ReviewCompletionBar from "./lib/components/review/ReviewCompletionBar.svelte";
   import TerminalPanel, { TERMINAL_CLOSE_REQUESTED_EVENT } from "./lib/components/TerminalPanel.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
@@ -520,8 +547,23 @@
   let windowWidth = $state(currentWindowWidth());
   let sidebarHidden = $state(false);
   let paneWidth = $derived(fitPaneWidth(widths.files, windowWidth));
-  /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update，其余入口为空。 */
-  let settingsSection = $state<"appearance" | "runtime" | "update" | "terminal" | "changeRequest" | null>(null);
+  /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools。 */
+  let settingsSection = $state<"appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null>(null);
+  /** R9 持久化的本机外部工具配置（仅本地仓库可用）。 */
+  let externalTools = $state<ExternalToolsConfig | null>(null);
+  const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库";
+  /** R4 提交选项、commit.template 警告与近期作者补全候选。 */
+  let commitOptions = $state<CommitOptions>({ ...DEFAULT_COMMIT_OPTIONS });
+  let commitTemplateWarning = $state<string | null>(null);
+  let recentAuthors = $state<CommitAuthorSuggestion[]>([]);
+  let commitTemplateSerial = 0;
+  /** R1/R3/R5/R6/R7 新增任务弹窗的上下文参数。 */
+  let resetTarget = $state<string | null>(null);
+  let lineHistoryTarget = $state<{ filePath: string; startLine: number; endLine: number; rev: string | null } | null>(null);
+  let patchTab = $state<"export" | "apply">("apply");
+  let patchExportSource = $state<PatchExportSource | null>(null);
+  let stashPaths = $state<string[] | null>(null);
+  let branchTagTarget = $state<{ oid: string; summary: string } | null>(null);
   /** 当前打开的标题栏弹层；anchor 是触发按钮，关闭后焦点回到这里。 */
   let switcher = $state.raw<{ kind: "repo" | "branch"; anchor: HTMLElement } | null>(null);
   let confirmPath = $state<string | null>(null);
@@ -537,8 +579,19 @@
   let diffToken = 0;
   let fileQuery = $state("");
   let workspaceView = $state<WorkspaceView>("changes");
-  /** 底部终端展开状态只在内存里；切换视图不改变它，切换仓库时面板重新附着该仓库的会话。 */
+  /** 底部终端与 Git 活动日志抽屉互斥协调；展开状态只在内存里，实测高度统一驱动 Toast 避让偏移。 */
   let terminalOpen = $state(false);
+  let activityLogOpen = $state(false);
+  let activityLogHeight = $state(0);
+  let activityErrorCount = $state(0);
+  function setTerminalDrawer(open: boolean) {
+    if (open) activityLogOpen = false;
+    terminalOpen = open;
+  }
+  function setActivityLogDrawer(open: boolean) {
+    if (open) terminalOpen = false;
+    activityLogOpen = open;
+  }
   /** 终端偏好（设置里保存）与本机探测到的终端类型（设置打开时才探测）。 */
   let terminalPrefs = $state<TerminalPrefs>({ profile: null, fontSize: TERMINAL_FONT_DEFAULT });
   let terminalProfiles = $state<TerminalProfile[]>([]);
@@ -549,16 +602,21 @@
   $effect(() => {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
-    if (!opened || !terminalOpen) {
-      root.removeAttribute("data-terminal-open");
+    const termActive = Boolean(opened && terminalOpen);
+    const logActive = Boolean(opened && !terminalOpen && activityLogOpen);
+    const drawerHeight = termActive ? terminalHeight : logActive ? activityLogHeight : 0;
+    if (termActive) root.setAttribute("data-terminal-open", "true");
+    else root.removeAttribute("data-terminal-open");
+    if (logActive) root.setAttribute("data-activity-log-open", "true");
+    else root.removeAttribute("data-activity-log-open");
+    if ((termActive || logActive) && drawerHeight > 0) {
+      root.style.setProperty("--terminal-toast-offset", `${drawerHeight}px`);
+    } else {
       root.style.removeProperty("--terminal-toast-offset");
-      return;
     }
-    root.setAttribute("data-terminal-open", "true");
-    if (terminalHeight > 0) root.style.setProperty("--terminal-toast-offset", `${terminalHeight}px`);
-    else root.style.removeProperty("--terminal-toast-offset");
     return () => {
       root.removeAttribute("data-terminal-open");
+      root.removeAttribute("data-activity-log-open");
       root.style.removeProperty("--terminal-toast-offset");
     };
   });
@@ -669,6 +727,12 @@
     void remoteStateNonce;
     return remoteKey ? api.remoteRepositoryState(remoteKey) : null;
   });
+  let externalToolDisabledReason = $derived(remoteKey ? EXTERNAL_TOOL_REMOTE_REASON : null);
+  let commitOptionsDisabledReason = $derived(
+    remoteKey && remoteRepoState && Array.isArray(remoteRepoState.features) && !remoteRepoState.features.includes("commitOptions")
+      ? "当前远端组件版本不支持高级提交选项，请升级 remote-agent 后使用"
+      : null,
+  );
   /*
    * SSH 断线自动重连（R7）：断线且可重试时按 1/2/5/10/30 秒重试 5 次，之后停在“重新连接”。
    * 实际重连由 api 完成：先核对待确认写入、核对前写入禁用，再刷新；旧终端随连接身份更换而失效。
@@ -878,14 +942,33 @@
   let taskReviewNote = $state<string | null>(null);
   /** 任务页报告的已解析范围：只有后端校验过的起点与 HEAD 才能作为任务快照 token 的依据。 */
   let taskScope = $state.raw<TaskScopeSnapshot | null>(null);
+  /** R11 本地独立审阅与 Cliora 来源共存隔离：按用户当前选中的来源模式切换，互不写回。 */
+  let reviewSourceMode = $state<"cliora" | "standalone">("cliora");
+  let localReviewFiles = $state.raw<readonly TaskFileChange[]>([]);
+  let localReviewExportBusy = $state(false);
+  let repoLocalSession = $derived(opened && localReviewMatches(opened.summary.path) ? localReview.session : null);
+  let activeLocalSession = $derived(reviewSourceMode === "standalone" ? repoLocalSession : null);
   /**
-   * 任务审阅意见（R5）：只在当前来源的当前任务范围里成立。范围一变就整批失效，
-   * 不把旧行号映射到新内容上；准备送回是唯一会写交接文件与打开深链的动作。
+   * 任务审阅意见（R5 / R11）：只在当前来源的当前任务范围里成立。范围一变就整批失效，
+   * 本地独立审阅使用 `local:` 前缀 reviewId，与 Cliora 来源完全隔离，绝不触发交接或回执。
    */
   let commentScope = $derived.by<CommentScope | null>(() => {
-    const source = clioraReview.source;
     const scope = taskScope;
-    if (!source || !scope) return null;
+    if (!scope) return null;
+    if (activeLocalSession) {
+      if (!sameWorktreePath(scope.worktree, activeLocalSession.repoPath)) return null;
+      return {
+        reviewId: activeLocalSession.reviewId,
+        sessionId: "local",
+        worktree: scope.worktree,
+        baselineOid: scope.baselineOid,
+        headOid: scope.headOid,
+        rangeVersion: scope.rangeVersion,
+        generation: scope.generation,
+      };
+    }
+    const source = clioraReview.source;
+    if (!source) return null;
     // 意见只属于同一条来源工作树：别的仓库里打开的同名任务不会借用这次审查的身份。
     if (!sameWorktreePath(scope.worktree, source.worktreePath)) return null;
     return {
@@ -901,12 +984,13 @@
   });
   /**
    * 任务读取代次已经落后于仓库代次：读完之后工作区又变了，而任务页还没重读完。
-   * 这一小段窗口里这批意见锚的行可能已经不同，所以不能准备送回。
+   * 不可变的 compare: 提交范围不受工作区代次推进影响。
    */
   let commentScopeOutdated = $derived(
     Boolean(
       commentScope &&
         taskScope &&
+        !taskScope.rangeVersion.startsWith("compare:") &&
         opened &&
         sameWorktreePath(taskScope.worktree, opened.summary.path) &&
         taskScope.generation !== opened.generation,
@@ -914,9 +998,10 @@
   );
   let taskComments = $derived(commentScope ? commentsIn(commentScope) : []);
   let taskCommentKeys = $derived(commentScope ? commentLines(commentScope) : new Set<string>());
+  let activeCommentReviewId = $derived(activeLocalSession?.reviewId ?? clioraReview.source?.reviewId ?? null);
   /** 上一条失效说明：只有来源还在时才成立，用户换会话后不冒充新意见的结论。 */
   let staleCommentNotice = $derived(
-    clioraReview.source ? staleCommentBatches(clioraReview.source.reviewId)[0]?.reason ?? null : null,
+    activeCommentReviewId ? staleCommentBatches(activeCommentReviewId)[0]?.reason ?? null : null,
   );
   /** 读取代次落后于仓库代次时的就地说明：只有真的还有意见会被误送出时才提示。 */
   let commentScopeOutdatedNotice = $derived(
@@ -959,30 +1044,63 @@
   /** 审查进度控制面：已看计数与切换（Alt+M 走这里，勾选后折叠并跳到下一个未看）。 */
   let taskQueue = $state.raw<ReviewQueueControl | null>(null);
   let taskTarget = $derived<ReviewTarget | null>(
-    taskScope ? { worktree: taskScope.worktree, scope: taskReviewScope(taskScope.baselineOid) } : null,
+    taskScope
+      ? {
+          worktree: taskScope.worktree,
+          scope: activeLocalSession ? localReviewScope(activeLocalSession.reviewId) : taskReviewScope(taskScope.baselineOid),
+        }
+      : null,
   );
   let taskReviewedSet = $derived(new Set(taskTarget ? Object.keys(reviewTokens(taskTarget)) : []));
-  /** 任务净差异是否就是当前审阅对象：审查视图里有任务范围请求时成立。 */
-  let inTask = $derived(workspaceView === "review" && taskRequest !== null);
+  /** 任务净差异或本地独立审阅是否就是当前审阅对象：审查视图里有任务范围或本地审阅会话时成立。 */
+  let inTask = $derived(workspaceView === "review" && (taskRequest !== null || activeLocalSession !== null));
   /** 命令与按钮作用的文件：任务视图用任务页自己的选择，改动视图用改动列表的选择。 */
   let activeSelectedPath = $derived(inTask ? taskSelectedPath : (selected?.path ?? null));
   /** 未审阅导航与已看标记只在审查视图里成立：改动视图没有审阅队列。 */
   let activeReviewNav = $derived(inTask ? taskReviewNav : null);
 
   /*
-   * 审查工作台（R1、R6、R7）：审查目标、来源菜单、完成栏模型与关闭确认都从这里派生。
-   * 审查目标 = 本地已接受来源或远程审查来源；没有目标时「审查」视图不出现。
+   * 审查工作台（R1、R6、R7、R11）：审查目标、来源菜单、完成栏模型与关闭确认都从这里派生。
+   * 审查目标 = 本地已接受 Cliora 来源、远程审查来源或当前仓库的本地独立审阅会话；彼此严格隔离。
    */
   let remoteReviewId = $derived(remoteRepoState?.reviewId ?? null);
-  let hasReviewTarget = $derived(clioraReview.sources.length > 0 || remoteReviewId !== null);
-  /** 当前工作台的来源身份：远程来源用其 reviewId，本地用当前选中的来源。 */
-  let workbenchId = $derived(remoteReviewId ?? clioraReview.source?.reviewId ?? null);
-  let reviewSourceKind = $derived<"local" | "remote" | "none">(
-    remoteReviewId ? "remote" : clioraReview.source && opened && sameWorktreePath(clioraReview.source.worktreePath, opened.summary.path) ? "local" : "none",
+  let hasReviewTarget = $derived(clioraReview.sources.length > 0 || remoteReviewId !== null || repoLocalSession !== null);
+  /** 当前工作台的来源身份：本地独立审阅用 local: id，远程来源用其 reviewId，本地 Cliora 用当前选中的来源。 */
+  let workbenchId = $derived(activeLocalSession?.reviewId ?? remoteReviewId ?? clioraReview.source?.reviewId ?? null);
+  let reviewSourceKind = $derived<"local" | "remote" | "standalone" | "none">(
+    activeLocalSession
+      ? "standalone"
+      : remoteReviewId
+        ? "remote"
+        : clioraReview.source && opened && sameWorktreePath(clioraReview.source.worktreePath, opened.summary.path)
+          ? "local"
+          : "none",
   );
   let staleCommentCount = $derived(
-    clioraReview.source ? staleCommentBatches(clioraReview.source.reviewId).reduce((sum, batch) => sum + batch.comments.length, 0) : 0,
+    activeCommentReviewId ? staleCommentBatches(activeCommentReviewId).reduce((sum, batch) => sum + batch.comments.length, 0) : 0,
   );
+  let standaloneSourceSummary = $derived.by<StandaloneReviewSummary | null>(() => {
+    const session = repoLocalSession;
+    if (!session || !opened) return null;
+    const isCurrent = activeLocalSession?.reviewId === session.reviewId;
+    const reviewed = Object.keys(reviewTokens({ worktree: session.repoPath, scope: localReviewScope(session.reviewId) })).length;
+    const total = isCurrent && taskQueue ? taskQueue.total : isCurrent ? localReviewFiles.length : null;
+    const comments = isCurrent ? taskComments.length : reviewActions.commentCounts(session.reviewId).comments;
+    return {
+      reviewId: session.reviewId,
+      kind: session.kind,
+      label: session.label,
+      repoName: opened.summary.name,
+      detail:
+        session.kind === "compare"
+          ? `${session.baseLabel ?? shortOid(session.baseOid ?? "")}..${session.headLabel ?? shortOid(session.headOid ?? "")}`
+          : branchText,
+      reviewed,
+      total,
+      comments,
+      active: isCurrent,
+    };
+  });
   /** 当前来源工作树的真实状态：只用来源工作树自己的快照，别的仓库或没读到时按未知处理。 */
   let reviewWorktree = $derived.by<ReviewWorktreeState>(() => {
     const source = clioraReview.source;
@@ -994,6 +1112,24 @@
   const BUSY_COMPLETION_REASON = "正在读取或写入，完成后再试。";
   let completionModel = $derived.by<ReviewCompletionModel>(() => {
     const kind = reviewSourceKind;
+    if (kind === "standalone" && activeLocalSession) {
+      return reviewCompletion({
+        source: "standalone",
+        commentCount: taskComments.length,
+        draftCount: commentDraftCount(activeLocalSession.reviewId),
+        staleCount: staleCommentCount,
+        handoff: { state: "idle" },
+        gitResult: { kind: "none" },
+        worktree: { state: "unknown" },
+        returnState: { state: "idle" },
+        writeLocked: false,
+        canFeedback: false,
+        reviewLabel: activeLocalSession.label,
+        reviewedCount: taskQueue?.reviewed ?? taskReviewedSet.size,
+        totalFiles: taskQueue?.total ?? localReviewFiles.length,
+        exportBusy: localReviewExportBusy,
+      });
+    }
     if (kind === "remote") {
       const returned = remoteReturnState?.reviewId === remoteReviewId ? remoteReturnState : null;
       return reviewCompletion({
@@ -1040,8 +1176,11 @@
         : "任务范围还没有读取完成，先等读取结束。",
     });
   });
-  /** 命令面板里两个完成动作的禁用原因：与完成栏按钮同源。 */
+  /** 命令面板里两个完成动作的禁用原因：与完成栏按钮同源；本地独立审阅严格禁止向 Cliora 发送回执。 */
   function completionReason(model: ReviewCompletionModel, id: "feedback" | "return"): string | null {
+    if (reviewSourceKind === "standalone") {
+      return "本地独立审阅不向 Cliora 发送意见或回执，请使用复制或导出 Markdown";
+    }
     const action = model.primary?.id === id ? model.primary : model.secondary?.id === id ? model.secondary : null;
     if (!action) {
       if (id === "feedback") return reviewSourceKind === "none" ? "当前仓库没有选中的审查来源" : "先写一条意见，再送回原任务";
@@ -1069,7 +1208,7 @@
 
   /** 工作台的整页状态（外壳层面）：没有来源、未选择来源、来源失效、版本不兼容。 */
   let reviewBlock = $derived.by<ReviewWorkbenchBlock | null>(() => {
-    if (reviewSourceKind === "remote") return null;
+    if (reviewSourceKind === "standalone" || reviewSourceKind === "remote") return null;
     const source = clioraReview.source;
     if (!source || reviewSourceKind === "none") {
       const some = clioraReview.sources.length > 0;
@@ -1364,6 +1503,8 @@
     mergeAbortable,
     previousBranch,
     stagedCount: scope.paths.length,
+    allowEmptyCommit: commitOptions.allowEmpty,
+    isRemoteRepo: remoteKey !== null,
     stageTargets,
     unstageTargets,
     fileNav: activeNav,
@@ -1660,6 +1801,8 @@
         void copyPath(absolutePath(""));
         return;
       case "task.stash":
+        openStash(null);
+        return;
       case "task.merge":
       case "task.branch":
       case "task.remote":
@@ -1672,6 +1815,35 @@
         return;
       case "task.reflog":
         openTask("reflog");
+        return;
+      case "task.reset":
+        openReset(opened?.snapshot.branch.headOid ?? "HEAD");
+        return;
+      case "task.patch":
+        openPatch("apply", null);
+        return;
+      case "task.localReview":
+        startLocalWorktree();
+        return;
+      case "task.gitConfig":
+        openSettings("gitConfig");
+        return;
+      case "task.externalTools":
+        openSettings("externalTools");
+        return;
+      case "external.openEditor":
+        if (opened) {
+          void openExternalTool({
+            kind: "editor",
+            repoPath: opened.summary.path,
+            relativePath: workspaceView === "changes" ? (selected?.path ?? null) : null,
+          });
+        }
+        return;
+      case "external.openTerminal":
+        if (opened) {
+          void openExternalTool({ kind: "terminal", repoPath: opened.summary.path });
+        }
         return;
       case "branch.switch":
         openBranchSwitcher();
@@ -1724,12 +1896,15 @@
         return;
       case "terminal.toggle":
         // 没有仓库时命令不可用；这里也守住程序化入口，不展开一个没有工作目录的终端。
-        if (opened) terminalOpen = !terminalOpen;
+        if (opened) setTerminalDrawer(!terminalOpen);
         return;
       case "terminal.new":
         if (!opened) return;
-        terminalOpen = true;
+        setTerminalDrawer(true);
         void terminalPanel?.newTerminal(null);
+        return;
+      case "activityLog.toggle":
+        if (opened) setActivityLogDrawer(!activityLogOpen);
         return;
       case "palette.open":
         openPalette();
@@ -1884,6 +2059,197 @@
     openTask("compare");
   }
 
+  /** R1 打开受保护任意提交重置弹窗。 */
+  function openReset(target: string) {
+    if (!opened || !target.trim()) return;
+    resetTarget = target.trim();
+    openTask("reset");
+  }
+
+  function resetDone(result: ResetResult) {
+    closeTask();
+    mergeSnapshot(result.snapshot);
+    void refreshBranchTracking();
+    phaseNote = result.note;
+    live = result.note;
+  }
+
+  /** R5 打开选中行历史弹窗（git log -L）。 */
+  function openLineHistory(filePath: string, startLine: number, endLine: number, rev: string | null = null) {
+    if (!opened || !filePath) return;
+    lineHistoryTarget = { filePath, startLine, endLine, rev };
+    openTask("lineHistory");
+  }
+
+  /** R7 打开补丁导出/应用弹窗。 */
+  function openPatch(tab: "export" | "apply", source: PatchExportSource | null = null) {
+    if (!opened) return;
+    patchTab = tab;
+    patchExportSource = source;
+    openTask("patch");
+  }
+
+  /** R3 打开临时保存弹窗；传入 paths 时限定为局部暂存范围。 */
+  function openStash(paths: string[] | null = null) {
+    if (!opened) return;
+    stashPaths = paths && paths.length > 0 ? [...paths] : null;
+    openTask("stash");
+  }
+
+  /** R6 从提交历史右键「在此提交新建标签…」进入分支与标签弹窗的标签页并锁定目标提交。 */
+  function openCreateTagFromCommit(commit: HistoryCommit) {
+    if (!opened) return;
+    branchTagTarget = { oid: commit.oid, summary: commit.summary };
+    openTask("branch");
+  }
+
+  /** R2 压缩合并（Squash）完成后切回改动视图，并在提交草稿为空时预填默认摘要供用户审核提交。 */
+  function handleSquashDone(summary: string | null) {
+    closeTask();
+    showChanges();
+    if (!draft.trim() && summary?.trim()) {
+      onDraftInput(summary.trim());
+    }
+    void refresh();
+    notice("压缩合并改动已放入暂存区，请审核后显式提交。");
+  }
+
+  /** R9 安全启动本机外部工具（严格限定本地仓库，SSH 远端 fail-closed）。 */
+  async function openExternalTool(request: ExternalToolLaunchRequest): Promise<void> {
+    if (isRemoteRepositoryKey(request.repoPath)) {
+      notice(EXTERNAL_TOOL_REMOTE_REASON, "warn");
+      return;
+    }
+    if (typeof api.openExternalTool !== "function") {
+      notice("当前环境不支持启动本机外部工具。", "warn");
+      return;
+    }
+    try {
+      const result = await api.openExternalTool(request);
+      if (result?.note) notice(result.note);
+    } catch (error) {
+      const failure = normalizeError(error);
+      showError(failure);
+      if (failure.code === "external_tool_not_configured" || failure.code === "external_tool_missing") {
+        live = `${failure.message} 可在「设置 → 外部工具」中配置或探测。`;
+      }
+    }
+  }
+
+  /** R4 自动/手动读取 commit.template：自动加载不覆盖非空草稿，手动重载会更新草稿并反馈。 */
+  async function loadCommitTemplate(repoPath: string, generation: number, explicit: boolean): Promise<void> {
+    if (typeof api.commitTemplate !== "function") return;
+    const serial = ++commitTemplateSerial;
+    try {
+      const result = await api.commitTemplate(repoPath, generation, nextId());
+      if (serial !== commitTemplateSerial || opened?.summary.path !== repoPath) return;
+      commitTemplateWarning = result.warning ?? null;
+      if (!result.configured || !result.content) {
+        if (explicit) {
+          notice(result.warning ?? "当前仓库未配置 commit.template。", "warn");
+        }
+        return;
+      }
+      if (explicit) {
+        onDraftInput(result.content);
+        notice("已重新载入提交模板。");
+      } else if (!draft.trim()) {
+        draft = result.content;
+      }
+    } catch (error) {
+      if (serial !== commitTemplateSerial || opened?.summary.path !== repoPath) return;
+      const failure = normalizeError(error);
+      if (explicit) showError(failure);
+      else if (failure.code !== "remote_unsupported") commitTemplateWarning = failure.message;
+    }
+  }
+
+  /** R11 在当前仓库启动本地独立工作区审阅（与 Cliora 来源完全隔离）。 */
+  function startLocalWorktree() {
+    if (!opened) return;
+    startLocalWorktreeReview(opened.summary.path, "工作区改动");
+    reviewSourceMode = "standalone";
+    useView("review");
+  }
+
+  /** R11 从独立对比或提交历史多选启动本地独立范围审阅。 */
+  function startLocalCompare(base: CompareRef, head: CompareRef) {
+    if (!opened || !base.oid || !head.oid) return;
+    closeTask();
+    startLocalCompareReview({
+      repoPath: opened.summary.path,
+      baseOid: base.oid,
+      headOid: head.oid,
+      baseLabel: base.name,
+      headLabel: head.name,
+      label: `${base.name}..${head.name}`,
+    });
+    reviewSourceMode = "standalone";
+    useView("review");
+  }
+
+  function buildLocalReviewMarkdownInput() {
+    const session = activeLocalSession;
+    const current = opened;
+    if (!session || !current) return null;
+    const target: ReviewTarget = { worktree: session.repoPath, scope: localReviewScope(session.reviewId) };
+    const tokens = reviewTokens(target);
+    return {
+      session,
+      repoName: current.summary.name,
+      branchLabel: branchText,
+      files: localReviewFiles.map((file) => ({
+        path: file.path,
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        reviewed: typeof tokens[file.path] === "string",
+      })),
+      comments: taskComments,
+      staleComments: staleCommentBatches(session.reviewId),
+    };
+  }
+
+  function copyLocalReviewMarkdown() {
+    const input = buildLocalReviewMarkdownInput();
+    if (!input) return;
+    const md = formatLocalReviewMarkdown(input);
+    void copyText(md, "本地审阅 Markdown 意见");
+  }
+
+  async function exportLocalReviewMarkdown() {
+    const input = buildLocalReviewMarkdownInput();
+    if (!input || localReviewExportBusy) return;
+    localReviewExportBusy = true;
+    try {
+      const outcome = await exportLocalReviewMarkdownFile(input);
+      if (outcome.saved) {
+        notice(`已导出审阅意见至 ${outcome.path ?? "Markdown 文件"}。`);
+      }
+    } catch (error) {
+      showError(error);
+    } finally {
+      localReviewExportBusy = false;
+    }
+  }
+
+  function closeActiveLocalReview() {
+    const session = repoLocalSession;
+    if (!session) return;
+    reviewActions.closeLocalSession(session.reviewId);
+    localReviewFiles = [];
+    if (activeLocalSession?.reviewId === session.reviewId) {
+      adoptTaskScope(null);
+      taskNav = null;
+      taskHunk = null;
+    }
+    const hasCliora = clioraReview.sources.length > 0 || remoteReviewId !== null;
+    reviewSourceMode = "cliora";
+    if (!hasCliora && workspaceView === "review") {
+      showChanges();
+    }
+  }
+
   /** 主界面的「中止合并」：打开分支合并，由面板读到当前会话后弹出同一份中止确认。 */
   function abortMergeFromShell() {
     if (!opened) return;
@@ -1906,6 +2272,14 @@
       compareHead = null;
     }
     if (task !== "interactiveRebase") rebaseBase = null;
+    if (task !== "reset") resetTarget = null;
+    if (task !== "lineHistory") lineHistoryTarget = null;
+    if (task !== "patch") {
+      patchTab = "apply";
+      patchExportSource = null;
+    }
+    if (task !== "stash") stashPaths = null;
+    if (task !== "branch") branchTagTarget = null;
     // 单槽：从差异/历史进任务弹窗时先收起阅读窗口，两层任务弹窗不并存。
     // 阅读窗口的触发控件就是这次弹窗的来处：它自己的 Modal 会随单槽一起卸载，
     // 所以先把焦点归还目标定下来，关掉任务弹窗后回到「阅读文档」，而不是落到 body。
@@ -2058,8 +2432,8 @@
     openBlameView(path, null, target?.no ?? null, null);
   }
 
-  /** 设置 modal：默认落在外观首屏，Git 诊断/更新入口另行指定分区（R10、R1）。 */
-  function openSettings(section: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | null = null) {
+  /** 设置 modal：默认落在外观首屏，Git 诊断/更新/Git 配置/外部工具入口另行指定分区。 */
+  function openSettings(section: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null = null) {
     settingsSection = section;
     openTask("settings");
   }
@@ -2101,7 +2475,15 @@
     settingsSection = null;
     if (closed === "branch") {
       branchDialogSaved = null;
+      branchTagTarget = null;
     }
+    if (closed === "reset") resetTarget = null;
+    if (closed === "lineHistory") lineHistoryTarget = null;
+    if (closed === "patch") {
+      patchTab = "apply";
+      patchExportSource = null;
+    }
+    if (closed === "stash") stashPaths = null;
     if (closed === "merge") {
       conflictFocus = null;
       mergeAbortIntent = false;
@@ -2217,6 +2599,7 @@
       };
       recent = settings.recent;
       remoteProjectHosts = settings.remoteProjectHosts ?? [];
+      externalTools = settings.externalTools ?? null;
       git = settings.git;
       warning = settings.settingsWarning;
       live = settings.git.available ? "已准备就绪" : settings.git.message;
@@ -2273,8 +2656,15 @@
     const closingClone = cloneOpen;
     saveReadingContext();
     const context = readingContexts.restore(next.summary.path);
-    // 切仓只切换活动审查来源，保留各来源的结果和基线。
+    // 切仓只切换活动审查来源，保留各来源的结果和基线；本地独立审阅按仓库隔离。
     forgetClioraSourceUnless(next.summary.path);
+    selectLocalReviewRepo(next.summary.path);
+    reviewSourceMode = clioraReview.source && sameWorktreePath(clioraReview.source.worktreePath, next.summary.path)
+      ? "cliora"
+      : localReviewMatches(next.summary.path)
+        ? "standalone"
+        : "cliora";
+    localReviewFiles = [];
     // 编辑会话按仓库归属：别的仓库里干净的会话结束。用户发起的换仓库入口都先过草稿关卡；
     // 关卡之外仍残留的未保存草稿（例如测量钩子直接克隆打开）也不丢，回到那个仓库后仍可保存或放弃。
     const keptDrafts = fileEditor.retainRepository(next.summary.path);
@@ -2310,6 +2700,10 @@
     diff = null;
     diffError = null;
     commitError = null;
+    commitOptions = { ...DEFAULT_COMMIT_OPTIONS };
+    commitTemplateWarning = null;
+    recentAuthors = [];
+    activityErrorCount = 0;
     pushRetry = false;
     pushFailure = null;
     pushRejectedFor = null;
@@ -2364,6 +2758,7 @@
     live = `已打开 ${next.summary.name}`;
     void probeMerge();
     void loadSelectedDiff();
+    if (!draft.trim()) void loadCommitTemplate(next.summary.path, next.generation, false);
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
     if (keptDrafts.length > 0) {
@@ -2729,7 +3124,7 @@
     }
   }
 
-  /** 按需加载当前仓库最近 10 条提交说明，供提交区参考与填入。 */
+  /** 按需加载当前仓库最近 10 条提交说明，供提交区参考、fixup/squash 与 Co-authors 补全。 */
   async function loadRecentCommitMessages(): Promise<RecentCommitMessage[]> {
     const repo = opened;
     if (!repo || typeof api.historyPage !== "function") return [];
@@ -2737,9 +3132,25 @@
     if (opened?.summary.path === repo.summary.path && result.generation !== repo.generation) {
       adoptGeneration(result.generation);
     }
-    return (result.commits ?? []).slice(0, 10).map((commit) => ({
+    const commits = result.commits ?? [];
+    if (opened?.summary.path === repo.summary.path) {
+      const seen = new Set<string>();
+      const authors: CommitAuthorSuggestion[] = [];
+      for (const commit of commits) {
+        if (!commit.authorName || !commit.authorEmail) continue;
+        const key = `${commit.authorName}\0${commit.authorEmail}`.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        authors.push({ name: commit.authorName, email: commit.authorEmail });
+        if (authors.length >= 20) break;
+      }
+      recentAuthors = authors;
+    }
+    return commits.slice(0, 10).map((commit) => ({
       oid: commit.oid,
       summary: commit.summary,
+      authorName: commit.authorName,
+      authorEmail: commit.authorEmail,
     }));
   }
 
@@ -3025,6 +3436,7 @@
    */
   function openTaskReview(baseline: string | null) {
     const value = baseline?.trim() ?? "";
+    reviewSourceMode = "cliora";
     taskRequestNonce += 1;
     taskRequest = value === "" ? null : { baseline: value, origin: "cliora", nonce: taskRequestNonce };
     useView("review");
@@ -3147,16 +3559,36 @@
     reviewBusy = path;
     note(null);
     try {
-      const result = await api.taskReviewToken(scope.worktree, scope.baselineOid, scope.headOid, path, current.generation, nextId());
+      let token: string | null = null;
+      if (scope.rangeVersion.startsWith("compare:")) {
+        token = `${scope.rangeVersion}:${path}`;
+      } else if (scope.rangeVersion.startsWith("worktree:") || scope.baselineOid === "unborn" || scope.headOid === "unborn") {
+        const file = current.snapshot.files.find((entry) => entry.path === path);
+        if (!file) {
+          note("工作区中不再存在该改动文件，无法标记已审阅。");
+          return;
+        }
+        token = await worktreeFallbackToken(scope.worktree, file, current.generation, nextId);
+        if (!token) {
+          note("无法确认当前文件的改动快照。");
+          return;
+        }
+      } else {
+        const result = await api.taskReviewToken(scope.worktree, scope.baselineOid, scope.headOid, path, current.generation, nextId());
+        if (result.state !== "current" || !result.token) {
+          const afterCheck = taskTarget;
+          if (!afterCheck || afterCheck.worktree !== target.worktree || afterCheck.scope !== target.scope) return;
+          if (opened?.summary.path !== current.summary.path) return;
+          note(result.message);
+          return;
+        }
+        token = result.token;
+      }
       // 确认期间换了范围或仓库：这次结果不属于当前范围，不能拿来标记。
       const after = taskTarget;
       if (!after || after.worktree !== target.worktree || after.scope !== target.scope) return;
       if (opened?.summary.path !== current.summary.path) return;
-      if (result.state !== "current" || !result.token) {
-        note(result.message);
-        return;
-      }
-      markReviewedIn(target, path, result.token);
+      markReviewedIn(target, path, token);
     } catch (error) {
       note(`无法标记已审阅：${normalizeError(error).message}`);
     } finally {
@@ -3680,7 +4112,7 @@
       live = banner;
       return;
     }
-    if (commitScope(branchText, current.snapshot.files).paths.length === 0) {
+    if (!commitOptions.allowEmpty && commitScope(branchText, current.snapshot.files).paths.length === 0) {
       banner = "暂存区是空的，没有可以提交的内容。";
       live = banner;
       return;
@@ -3693,11 +4125,16 @@
     pushRetry = false;
     try {
       await flushDraft(current.summary.path);
-      const result = await api.commitChanges(current.summary.path, message, current.generation, nextId());
+      const optionsArgs: [] | [CommitOptions] = countActiveCommitOptions(commitOptions) > 0 ? [{ ...commitOptions }] : [];
+      const result = await api.commitChanges(current.summary.path, message, current.generation, nextId(), ...optionsArgs);
       if (opened?.summary.path !== current.summary.path) return;
       if (result.pushed) {
         banner = "本地提交不应触发推送，请刷新后确认远程没有变化。";
         live = banner;
+      }
+      // R4：--no-verify 仅对本次提交生效，提交成功后自动复位为关闭。
+      if (commitOptions.noVerify || commitOptions.allowEmpty) {
+        commitOptions = { ...commitOptions, noVerify: false, allowEmpty: false };
       }
       draft = "";
       drafts.clear(current.summary.path);
@@ -3740,7 +4177,7 @@
       live = banner;
       return;
     }
-    if (commitScope(branchText, current.snapshot.files).paths.length === 0) {
+    if (!commitOptions.allowEmpty && commitScope(branchText, current.snapshot.files).paths.length === 0) {
       banner = "暂存区是空的，没有可以提交的内容。";
       live = banner;
       return;
@@ -3753,8 +4190,12 @@
     pushFailure = null;
     try {
       await flushDraft(current.summary.path);
-      const result = await api.commitAndPush(current.summary.path, message, current.generation, nextId());
+      const optionsArgs: [] | [CommitOptions] = countActiveCommitOptions(commitOptions) > 0 ? [{ ...commitOptions }] : [];
+      const result = await api.commitAndPush(current.summary.path, message, current.generation, nextId(), ...optionsArgs);
       if (opened?.summary.path !== current.summary.path) return;
+      if (commitOptions.noVerify || commitOptions.allowEmpty) {
+        commitOptions = { ...commitOptions, noVerify: false, allowEmpty: false };
+      }
       draft = "";
       drafts.clear(current.summary.path);
       drafts.load(current.summary.path);
@@ -5192,6 +5633,14 @@
         editOrigin = null;
         editRequest = null;
         opened = null;
+        selectLocalReviewRepo(null);
+        localReviewFiles = [];
+        reviewSourceMode = "cliora";
+        commitOptions = { ...DEFAULT_COMMIT_OPTIONS };
+        commitTemplateWarning = null;
+        recentAuthors = [];
+        activityLogOpen = false;
+        activityErrorCount = 0;
         selected = null;
         selectedSet = [];
         diff = null;
@@ -5281,7 +5730,7 @@
       notice("路径包含终端控制字符，无法安全插入。");
       return;
     }
-    terminalOpen = true;
+    setTerminalDrawer(true);
     await tick();
     if (opened?.summary.path !== repo || remoteRepoState?.connectionId !== connection) return;
     await terminalPanel?.insertPaths(paths);
@@ -5363,6 +5812,23 @@
     if (stage.length > 0) entries.push({ id: "stage", label: `暂存 ${stage.length} 个文件`, icon: "plus", shortcut: "空格", disabledReason: busy, run: () => void runBatch("stage", stage) });
     if (unstage.length > 0) entries.push({ id: "unstage", label: `取消暂存 ${unstage.length} 个文件`, icon: "minus", disabledReason: busy, run: () => void runBatch("unstage", unstage) });
     if (discard.length > 0) entries.push({ id: "discard", label: `放弃 ${discard.length} 个文件的更改…`, icon: "trash", danger: true, disabledReason: busy, run: () => void recovery?.discard(discard) });
+    const stashablePaths = [...new Set(selectedRows.filter((item) => !item.unmerged).map((item) => item.path))];
+    if (stashablePaths.length > 0) {
+      entries.push({
+        id: "stash-selected",
+        label: `仅临时保存所选 ${stashablePaths.length} 个文件…`,
+        icon: "archive",
+        disabledReason: busy,
+        run: () => openStash(stashablePaths),
+      });
+      entries.push({
+        id: "export-patch-selected",
+        label: `导出所选 ${stashablePaths.length} 个文件为 .patch…`,
+        icon: "download",
+        disabledReason: busy,
+        run: () => openPatch("export", { kind: "worktree", paths: stashablePaths }),
+      });
+    }
     if (conflicts > 0) entries.push({ heading: `已排除 ${conflicts} 个冲突文件，请到分支合并里处理` });
     entries.push({ separator: true });
     entries.push({ id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void copyText(selectedRows.map((item) => item.path).join("\n"), "相对路径") });
@@ -5385,6 +5851,20 @@
       entries.push({ id: "unstage", label: "取消暂存", icon: "minus", shortcut: "空格", disabledReason: busy, run: () => void unstagePath(row.path) });
     }
     if (!row.unmerged) {
+      entries.push({
+        id: "stash-file",
+        label: "仅临时保存所选文件…",
+        icon: "archive",
+        disabledReason: busy,
+        run: () => openStash([row.path]),
+      });
+      entries.push({
+        id: "export-patch-file",
+        label: "导出为 .patch 文件…",
+        icon: "download",
+        disabledReason: busy,
+        run: () => openPatch("export", { kind: "worktree", paths: [row.path] }),
+      });
       entries.push({
         id: "discard",
         label: row.untracked ? "删除未跟踪文件…" : "放弃更改…",
@@ -5418,6 +5898,13 @@
       });
     }
     entries.push({ separator: true });
+    entries.push({
+      id: "external-editor",
+      label: "在外部编辑器中打开",
+      icon: "code",
+      disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
+      run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: row.path }),
+    });
     entries.push(...systemFileMenu(row.path, deleted));
     entries.push({ id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void copyText(row.path, "相对路径") });
     entries.push({ id: "copy-abs", label: "复制完整路径", icon: "copy", run: () => void copyText(absolutePath(row.path), "完整路径") });
@@ -6514,6 +7001,9 @@
     onTheme={(next) => runCommand(`theme.${next}`)}
     onSettings={() => runCommand("task.settings")}
     repoNames={badgeNames}
+    onOpenExternalEditor={opened ? () => runCommand("external.openEditor") : undefined}
+    onOpenExternalTerminal={opened ? () => runCommand("external.openTerminal") : undefined}
+    externalToolsDisabledReason={externalToolDisabledReason}
   >
     {#snippet context()}
       <!-- 业务项目只在建过项目后出现：没有项目的用户不必看到这个概念，管理入口留在仓库弹层与命令面板里。
@@ -6735,6 +7225,26 @@
           <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
           {#if stash}
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-pane-local-review
+              aria-label="本地审阅工作区改动"
+              title="在独立审阅工作台逐文件检视并批注当前工作区改动"
+              onclick={() => runCommand("task.localReview")}
+            >
+              <Icon name="eye" size={15} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-pane-patch
+              aria-label="补丁导出与应用"
+              title="导出当前改动为 .patch 或预检后应用本地补丁"
+              onclick={() => runCommand("task.patch")}
+            >
+              <Icon name="file-diff" size={15} />
+            </button>
             <!-- ADR-4 #7：临时保存只在改动视图的头部出现；其它视图走命令面板「临时保存」。 -->
             <button
               type="button"
@@ -6757,16 +7267,50 @@
         <ReviewSourceCard
           entries={reviewSources}
           remote={reviewSourceKind === "remote" && remoteRepoState ? { host: remoteRepoState.host, path: remoteRepoState.path, reviewId: remoteRepoState.reviewId ?? "" } : null}
+          standalone={standaloneSourceSummary}
           blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
-          onChoose={(reviewId) => void chooseClioraReview(reviewId)}
+          onChoose={(reviewId) => {
+            reviewSourceMode = "cliora";
+            void chooseClioraReview(reviewId);
+          }}
           onClose={requestCloseSources}
+          onChooseStandalone={() => {
+            reviewSourceMode = "standalone";
+            useView("review");
+          }}
+          onCloseStandalone={closeActiveLocalReview}
         />
       {/snippet}
       {#snippet reviewHeadDetails(close: () => void)}
         <!-- 审查头部详情里的来源部分：会话/审查 ID、Git 结果与关闭当前来源（单来源没有来源菜单）。 -->
         {@const current = reviewSources.find((entry) => entry.active) ?? null}
         {@const outcome = clioraReturnOutcome()}
-        {#if reviewSourceKind === "remote" && remoteRepoState}
+        {#if reviewSourceKind === "standalone" && activeLocalSession}
+          <dl class="review-facts">
+            <dt>来源</dt>
+            <dd>本地独立审阅（只读 · 不向 Cliora 发送回执）</dd>
+            <dt>审阅范围</dt>
+            <dd><bdi>{activeLocalSession.label}</bdi></dd>
+            <dt>仓库路径</dt>
+            <dd><bdi>{activeLocalSession.repoPath}</bdi></dd>
+            {#if activeLocalSession.kind === "compare" && activeLocalSession.baseOid && activeLocalSession.headOid}
+              <dt>提交区间</dt>
+              <dd><code>{shortOid(activeLocalSession.baseOid)}..{shortOid(activeLocalSession.headOid)}</code></dd>
+            {/if}
+          </dl>
+          <p class="review-facts-note">批注与已审阅进度仅驻留当前应用会话内存，可通过复制或导出 Markdown 留存。</p>
+          <div class="review-facts-actions">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              title="关闭当前本地独立审阅会话，不影响仓库状态或 Cliora 审查来源"
+              onclick={() => {
+                close();
+                closeActiveLocalReview();
+              }}
+            >关闭本地审阅</button>
+          </div>
+        {:else if reviewSourceKind === "remote" && remoteRepoState}
           <dl class="review-facts">
             <dt>来源</dt>
             <dd>远程审查 · {remoteRepoState.host}</dd>
@@ -6810,7 +7354,14 @@
         {/if}
       {/snippet}
       {#snippet reviewCompletionBar()}
-        {#if reviewSourceKind !== "none"}
+        {#if reviewSourceKind === "standalone"}
+          <ReviewCompletionBar
+            model={completionModel}
+            onCopyMarkdown={copyLocalReviewMarkdown}
+            onExportMarkdown={() => void exportLocalReviewMarkdown()}
+            onCloseLocal={closeActiveLocalReview}
+          />
+        {:else if reviewSourceKind !== "none"}
           <ReviewCompletionBar model={completionModel} onFeedback={() => void prepareTaskFeedback()} onReturn={() => void returnFromReview()} />
         {/if}
       {/snippet}
@@ -6854,6 +7405,8 @@
                   onBatchStage={(paths) => void runBatch("stage", paths)}
                   onBatchUnstage={(paths) => void runBatch("unstage", paths)}
                   onBatchDiscard={(paths) => void recovery?.discard(paths)}
+                  onBatchStash={(paths) => openStash(paths)}
+                  onBatchExportPatch={(paths) => openPatch("export", { kind: "worktree", paths })}
                   onBatchCopyPaths={(paths) => void copyText(paths.join("\n"), `${paths.length} 个文件路径`)}
                   onClearMultiSelect={() => selected && selectFile(selected)}
                   onStage={stagePath}
@@ -6885,6 +7438,15 @@
                   onLoadRecentMessages={loadRecentCommitMessages}
                   canAmend={canAmendLatest}
                   onAmend={() => void recovery?.amendLatest(opened?.snapshot.branch.headOid ?? undefined)}
+                  options={commitOptions}
+                  onOptionsChange={(next) => (commitOptions = next)}
+                  optionsDisabledReason={commitOptionsDisabledReason}
+                  templateWarning={commitTemplateWarning}
+                  onReloadTemplate={() => {
+                    if (opened) void loadCommitTemplate(opened.summary.path, opened.generation, true);
+                  }}
+                  {recentAuthors}
+                  onOpenGitConfig={() => openSettings("gitConfig")}
                 >
                   {#snippet overflow(closeMore: () => void)}
                     <div class="menu-label" role="presentation">撤销与恢复</div>
@@ -6988,6 +7550,33 @@
                     if (selected) openConflict(selected.path);
                   }}
                   onCopyText={(text, what) => void copyText(text, what)}
+                  onLineHistory={(path, startLine, endLine, side) =>
+                    openLineHistory(path, startLine, endLine, side === "old" ? (opened?.snapshot.branch.headOid ?? null) : null)}
+                  onOpenExternalDiff={selected
+                    ? () => {
+                        if (!opened || !selected) return;
+                        void openExternalTool({
+                          kind: "diffTool",
+                          repoPath: opened.summary.path,
+                          relativePath: selected.path,
+                          originalPath: filesByPath.get(selected.path)?.originalPath ?? null,
+                          staged: selected.side === "staged",
+                        });
+                      }
+                    : undefined}
+                  externalDiffDisabledReason={externalToolDisabledReason}
+                  onOpenExternalEditor={selected
+                    ? (line) => {
+                        if (!opened || !selected) return;
+                        void openExternalTool({
+                          kind: "editor",
+                          repoPath: opened.summary.path,
+                          relativePath: selected.path,
+                          line,
+                        });
+                      }
+                    : undefined}
+                  externalEditorDisabledReason={externalToolDisabledReason}
                   onEdit={changesEditPath
                     ? (line) => {
                         if (changesEditPath) void editInFiles(changesEditPath, line, "changes", "unstaged");
@@ -7038,6 +7627,13 @@
               {submodules}
               onSubmoduleUpdate={requestSubmoduleUpdate}
               onOpenSubmodule={openSubmodule}
+              onLineHistory={(path, startLine, endLine, rev) => openLineHistory(path, startLine, endLine, rev)}
+              onOpenExternalEditor={(path, line = null) =>
+                opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: path || null, line })}
+              onOpenExternalTerminal={(path) =>
+                opened && void openExternalTool({ kind: "terminal", repoPath: opened.summary.path, relativePath: path || null })}
+              externalEditorDisabledReason={externalToolDisabledReason}
+              externalTerminalDisabledReason={externalToolDisabledReason}
             />
           </div>
           {/if}
@@ -7072,6 +7668,16 @@
                   onBlame={(path, revision, line, label) => openBlameView(path, revision, line, label)}
                   onOpenReflog={() => runCommand("task.reflog")}
                   onInteractiveRebase={openInteractiveRebase}
+                  onResetCommit={(commit) => openReset(commit.oid)}
+                  onCreateTag={openCreateTagFromCommit}
+                  onFixupCommit={(commit, kind) => {
+                    showChanges();
+                    onDraftInput(applyFixupPrefix(draft, kind, commit.summary));
+                  }}
+                  onExportPatch={(oids) => openPatch("export", { kind: "commits", oids })}
+                  onCompareCommits={(base, head) => openCompare(head, base)}
+                  onOpenLocalReview={startLocalCompare}
+                  onLineHistory={(path, startLine, endLine, rev) => openLineHistory(path, startLine, endLine, rev)}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -7102,7 +7708,13 @@
                 {opened}
                 active={workspaceView === "review"}
                 watchDegraded={degraded}
-                request={taskRequest}
+                request={activeLocalSession ? null : taskRequest}
+                localSession={activeLocalSession}
+                onFilesSnapshot={(files) => (localReviewFiles = files)}
+                onCopyMarkdown={activeLocalSession ? copyLocalReviewMarkdown : undefined}
+                onExportMarkdown={activeLocalSession ? () => void exportLocalReviewMarkdown() : undefined}
+                exportBusy={localReviewExportBusy}
+                onCloseLocal={activeLocalSession ? closeActiveLocalReview : undefined}
                 {nextId}
                 fullFile={diffFullFile}
                 onFullFile={setFullFile}
@@ -7134,7 +7746,7 @@
                 onAddComment={addReviewComment}
                 onEditComment={editReviewComment}
                 onDeleteComment={deleteReviewComment}
-                staleComments={clioraReview.source && reviewSourceKind === "local" ? staleCommentBatches(clioraReview.source.reviewId) : []}
+                staleComments={activeCommentReviewId && (reviewSourceKind === "local" || reviewSourceKind === "standalone") ? staleCommentBatches(activeCommentReviewId) : []}
                 onCopyText={(text, label) => void copyText(text, label)}
                 {workbenchId}
                 sourceCard={reviewSourceCard}
@@ -7168,6 +7780,10 @@
                 onOpenCommit={(oid) => {
                   closeBlame(false);
                   openCommitSearch(oid);
+                }}
+                onLineHistory={(path, startLine, endLine, rev) => {
+                  closeBlame(false);
+                  openLineHistory(path, startLine, endLine, rev);
                 }}
               />
             </div>
@@ -7206,11 +7822,20 @@
       theme={resolvedTheme}
       fontSize={terminalPrefs.fontSize}
       defaultProfile={terminalPrefs.profile ?? null}
-      onClose={() => (terminalOpen = false)}
+      onClose={() => setTerminalDrawer(false)}
       onFontSize={(size) => changeTerminalPrefs({ ...terminalPrefs, fontSize: size })}
       onOpenSettings={openTerminalSettings}
       onCountChange={(count) => (terminalCount = count)}
       onHeightChange={(height) => (terminalHeight = height)}
+    />
+    <ActivityLogPanel
+      path={opened.summary.path}
+      open={activityLogOpen}
+      generation={opened.generation}
+      onClose={() => setActivityLogDrawer(false)}
+      onCopyText={(text, label) => void copyText(text, label)}
+      onHeightChange={(height) => (activityLogHeight = height)}
+      onErrorCountChange={(count) => (activityErrorCount = count)}
     />
   {/if}
 
@@ -7234,6 +7859,9 @@
     {terminalOpen}
     {terminalCount}
     onToggleTerminal={() => runCommand("terminal.toggle")}
+    {activityLogOpen}
+    {activityErrorCount}
+    onToggleActivityLog={() => runCommand("activityLog.toggle")}
     remoteConnection={remoteConnectionStatus}
     onReconnect={reconnectRemoteNow}
   />
@@ -7753,6 +8381,7 @@
     onNotice={notice}
     onOpenChanges={openConflict}
     onFileContextMenu={stashFileMenu}
+    initialPaths={stashPaths}
   />
 {:else if opened && taskModal === "merge"}
   <MergeModal
@@ -7783,6 +8412,9 @@
       showHistory();
     }}
     onPush={() => void runSync("push", (path, generation, credential) => api.pushBranch(path, generation, nextId(), ...credentialArgs(credential)))}
+    onSquashDone={handleSquashDone}
+    onOpenExternalMerge={(path) => opened && void openExternalTool({ kind: "mergeTool", repoPath: opened.summary.path, relativePath: path })}
+    externalMergeDisabledReason={externalToolDisabledReason}
   />
 {:else if opened && taskModal === "compare"}
   <CompareModal
@@ -7794,6 +8426,8 @@
     onGeneration={adoptGeneration}
     onFailure={handleMutationError}
     onCopyText={(text, what) => void copyText(text, what)}
+    onOpenReview={startLocalCompare}
+    onLineHistory={(path, startLine, endLine, rev) => openLineHistory(path, startLine, endLine, rev)}
     closeLabel={taskReturn === "branch" ? "返回分支与标签" : undefined}
     returnFocus={taskReturnFocus}
     onClose={() => closeTask(true)}
@@ -7823,6 +8457,7 @@
     startName={branchCreateName}
     startInWorktree={branchCreateWorktree}
     startDelete={branchDeleteIntent}
+    initialTagTarget={branchTagTarget}
     backgroundClone={pending === "clone"}
     {branchGroups}
     blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
@@ -7858,6 +8493,12 @@
     onRedetect={redetectGit}
     onChooseGit={chooseGit}
     onClearGit={clearGit}
+    repoPath={opened?.summary.path ?? null}
+    repoGeneration={opened?.generation ?? null}
+    onRepoGeneration={adoptGeneration}
+    {nextId}
+    {externalTools}
+    onExternalTools={(next) => (externalTools = next)}
   />
 {:else if opened && taskModal === "scope"}
   <ScopeModal
@@ -7926,6 +8567,52 @@
     onClose={closeTask}
     onNotice={notice}
     onOpenSettings={() => openSettings("changeRequest")}
+  />
+{:else if opened && taskModal === "reset" && resetTarget}
+  <ResetModal
+    {opened}
+    target={resetTarget}
+    returnFocus={taskReturnFocus}
+    disabled={writeLocked}
+    {nextId}
+    onClose={closeTask}
+    onDone={resetDone}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "lineHistory" && lineHistoryTarget}
+  <LineHistoryModal
+    {opened}
+    filePath={lineHistoryTarget.filePath}
+    startLine={lineHistoryTarget.startLine}
+    endLine={lineHistoryTarget.endLine}
+    rev={lineHistoryTarget.rev}
+    returnFocus={taskReturnFocus}
+    {nextId}
+    onGeneration={adoptGeneration}
+    onOpenCommit={(oid) => {
+      closeTask();
+      revealCommit(oid);
+    }}
+    onCopyText={(text, what) => void copyText(text, what)}
+    onClose={closeTask}
+  />
+{:else if opened && taskModal === "patch"}
+  <PatchModal
+    {opened}
+    initialTab={patchTab}
+    initialExportSource={patchExportSource}
+    returnFocus={taskReturnFocus}
+    disabled={writeLocked}
+    {nextId}
+    onClose={closeTask}
+    onSnapshot={mergeSnapshot}
+    onGeneration={adoptGeneration}
+    onNotice={notice}
+    onFailure={handleMutationError}
+    onOpenMerge={() => {
+      closeTask();
+      openTask("merge");
+    }}
   />
 {/if}
 

@@ -119,6 +119,7 @@ describe("合并与恢复文案", () => {
     expect(operationCaption("rebase")).toBe("正在变基");
     expect(operationCaption("cherry-pick")).toBe("正在拣选");
     expect(operationCaption("revert")).toBe("正在还原提交");
+    expect(operationCaption("squash")).toBe("正在进行压缩合并");
     expect(operationCaption("unmerged")).toContain("不是分支合并");
     expect(operationCaption("none")).toContain("没有进行中的合并");
     expect(conflictKindLabel("binary")).toBe("二进制冲突");
@@ -136,11 +137,17 @@ describe("合并与恢复文案", () => {
     expect(showMergeAbort("rebase", true)).toBe(true);
     expect(showMergeAbort("cherry-pick", false)).toBe(false);
     expect(showMergeAbort("revert", true)).toBe(true);
+    expect(showMergeAbort("squash", true)).toBe(true);
+    expect(showMergeAbort("squash", false)).toBe(false);
+    expect(canCompleteMerge("squash", 0)).toBe(false);
     expect(showMergeAbort("unmerged", true)).toBe(false);
     expect(showMergeAbort("merge", true)).toBe(true);
     expect(operationVerb("revert")).toBe("还原");
+    expect(operationVerb("squash")).toBe("压缩合并");
     expect(continueActionLabel("revert")).toBe("继续还原");
+    expect(continueActionLabel("squash")).toBe("前往改动视图提交");
     expect(abortActionLabel("revert")).toBe("中止还原");
+    expect(abortActionLabel("squash")).toBe("中止压缩合并");
     expect(undoActionLabel()).toContain("撤销最近提交");
     expect(undoActionLabel()).not.toBe(discardActionLabel());
     expect(amendActionLabel()).toContain("修订最近提交");
@@ -837,10 +844,12 @@ describe("合并面板", () => {
     // 从「把当前分支合并到此分支」进入：来源默认是当前分支，目标是所选分支。
     await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledWith("/repo", "main", "feature", 4, 1));
     expect(await screen.findByText(/开始时会先切换到 feature/)).toBeTruthy();
-    // 目标没有自己的新提交：只能快进，方式选择和合并说明都不出现，主按钮直接就是快进。
+    // 目标没有自己的新提交：默认选中快进（同时允许切换到 --no-ff 或压缩合并），快进模式下不展示合并说明，主按钮直接就是快进。
     expect(await screen.findByText("可以快进，没有冲突")).toBeTruthy();
-    expect(screen.queryByRole("radiogroup", { name: "合并方式" })).toBeNull();
-    expect(screen.queryByRole("radio")).toBeNull();
+    const modeGroup = screen.getByRole("radiogroup", { name: "方式" });
+    expect(within(modeGroup).getByRole("radio", { name: /快进/ }).getAttribute("aria-checked")).toBe("true");
+    expect(within(modeGroup).getByRole("radio", { name: /--no-ff/ }).getAttribute("aria-checked")).toBe("false");
+    expect(within(modeGroup).getByRole("radio", { name: /压缩合并/ }).getAttribute("aria-checked")).toBe("false");
     expect(document.querySelector(".merge-message-preview")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "快进 feature" }));
     await vi.waitFor(() => expect(startMerge).toHaveBeenCalledWith("/repo", "main", "feature", "ff-only", 5, 1));
@@ -1932,7 +1941,8 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
       expect(note.open, "默认收起").toBe(false);
       expect(screen.getByText("Git 可用").className).toContain("ok");
       expect(screen.getByRole("list", { name: "Git 诊断" }).textContent, "诊断列表只有状态").not.toContain("安装");
-      expect(container.querySelector("textarea"), "说明不再是常驻文本框").toBeNull();
+      const runtimeSection = container.querySelector('[data-settings-section="runtime"]')!;
+      expect(runtimeSection.querySelector("textarea"), "运行环境说明不再是常驻文本框").toBeNull();
       note.open = true;
       expect(note.querySelectorAll("p").length).toBeGreaterThan(1);
     });

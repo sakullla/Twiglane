@@ -146,6 +146,7 @@ describe("远端桥接：历史、分支、同步、stash、合并都走 op 白�
     expect(port.call).toHaveBeenCalledWith({
       sessionId: "session-a",
       op: "history",
+      readId: 30,
       fields: { query: "", offset: 40, pathFilter: "src/a.ts" },
     });
     // 代次换成本会话的数值代次：界面按它比较新旧响应。

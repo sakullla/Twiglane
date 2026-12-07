@@ -32,6 +32,11 @@
     onPush?: () => void;
     /** 设置里的分支分组，传给来源与目标两个分支选择器。 */
     branchGroups?: boolean;
+    /** 压缩合并（Squash）完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
+    onSquashDone?: (summary: string | null) => void;
+    /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口。 */
+    onOpenExternalMerge?: (path: string) => void;
+    externalMergeDisabledReason?: string | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
   }
@@ -57,6 +62,9 @@
     onOpenHistory,
     onPush,
     branchGroups = true,
+    onSquashDone,
+    onOpenExternalMerge,
+    externalMergeDisabledReason = null,
     returnFocus = null,
   }: Props = $props();
 
@@ -73,7 +81,11 @@
       ? sessionUnresolved > 0
         ? "还原冲突"
         : "还原提交"
-      : "合并分支",
+      : sessionOperation === "squash"
+        ? sessionUnresolved > 0
+          ? "压缩合并冲突"
+          : "压缩合并"
+        : "合并分支",
   );
   let modalIcon = $derived<"undo" | "merge">(sessionOperation === "revert" ? "undo" : "merge");
 </script>
@@ -111,6 +123,9 @@
     {onOpenHistory}
     {onPush}
     {branchGroups}
+    {onSquashDone}
+    {onOpenExternalMerge}
+    {externalMergeDisabledReason}
     onOperation={(operation, unresolved) => {
       sessionOperation = operation;
       sessionUnresolved = unresolved;

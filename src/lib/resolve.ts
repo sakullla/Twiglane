@@ -2,6 +2,8 @@ export function operationCaption(operation: string): string {
   switch (operation) {
     case "merge":
       return "正在进行分支合并";
+    case "squash":
+      return "正在进行压缩合并";
     case "rebase":
       return "正在变基";
     case "cherry-pick":
@@ -26,6 +28,8 @@ export function operationVerb(operation: string): string {
       return "拣选";
     case "revert":
       return "还原";
+    case "squash":
+      return "压缩合并";
     default:
       return "合并";
   }
@@ -35,6 +39,7 @@ export function continueActionLabel(operation: string): string {
   if (operation === "rebase") return "继续变基";
   if (operation === "cherry-pick") return "继续拣选";
   if (operation === "revert") return "继续还原";
+  if (operation === "squash") return "前往改动视图提交";
   return "完成合并";
 }
 
@@ -42,6 +47,7 @@ export function abortActionLabel(operation: string): string {
   if (operation === "rebase") return "中止变基";
   if (operation === "cherry-pick") return "中止拣选";
   if (operation === "revert") return "中止还原";
+  if (operation === "squash") return "中止压缩合并";
   return "中止合并";
 }
 
@@ -79,6 +85,7 @@ export function canCompleteMerge(operation: string, unresolved: number, canConti
 export function showMergeAbort(operation: string, canAbort: boolean): boolean {
   return (
     (operation === "merge" ||
+      operation === "squash" ||
       operation === "rebase" ||
       operation === "cherry-pick" ||
       operation === "revert") &&

@@ -15,6 +15,7 @@
   import { formatCheckedAt, pendingPushTitle } from "../labels";
   import { shortOid } from "../history";
   import BrandMark from "./BrandMark.svelte";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import type { IconName } from "../icons";
 
@@ -89,6 +90,10 @@
     onForcePush?: () => void;
     onTheme: (theme: Theme) => void;
     onSettings: () => void;
+    /** R9 外部工具入口（仅本地仓库；SSH 远端仓库下由外壳传入禁用原因，灰显并说明仅限本地）。 */
+    onOpenExternalEditor?: () => void;
+    onOpenExternalTerminal?: () => void;
+    externalToolsDisabledReason?: string | null;
   }
 
   let {
@@ -131,6 +136,9 @@
     onForcePush,
     onTheme,
     onSettings,
+    onOpenExternalEditor,
+    onOpenExternalTerminal,
+    externalToolsDisabledReason = null,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -141,6 +149,7 @@
 
   // 两个下拉共用一份关闭逻辑：点外面或按 Esc 都收起，Esc 还把焦点还给触发按钮。
   let openMenu = $state<"theme" | "sync" | null>(null);
+  let repoMenu = $state<ContextMenuRequest | null>(null);
   let themeMenu = $derived(openMenu === "theme");
   let syncMenu = $derived(openMenu === "sync");
   let themeAnchor = $state<HTMLDivElement | null>(null);
@@ -332,6 +341,54 @@
     syncTrigger?.focus();
     action();
   }
+
+  function repoExternalEntries(): ContextMenuEntry[] {
+    if (!repo) return [];
+    const entries: ContextMenuEntry[] = [];
+    if (onOpenExternalEditor) {
+      entries.push({
+        id: "external-editor",
+        label: "在外部编辑器中打开",
+        icon: "code",
+        disabledReason: externalToolsDisabledReason ?? undefined,
+        run: () => onOpenExternalEditor?.(),
+      });
+    }
+    if (onOpenExternalTerminal) {
+      entries.push({
+        id: "external-terminal",
+        label: "在外部终端中打开",
+        icon: "terminal",
+        disabledReason: externalToolsDisabledReason ?? undefined,
+        run: () => onOpenExternalTerminal?.(),
+      });
+    }
+    return entries;
+  }
+
+  function openRepoContextMenu(point: { x: number; y: number }) {
+    const entries = repoExternalEntries();
+    if (entries.length === 0 || !repo) return;
+    openMenu = null;
+    repoMenu = { x: point.x, y: point.y, entries, label: `${repo.name} 仓库操作` };
+  }
+
+  function onRepoContextMenu(event: MouseEvent) {
+    const entries = repoExternalEntries();
+    if (entries.length === 0 || !repo) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openRepoContextMenu({ x: event.clientX, y: event.clientY });
+  }
+
+  function onRepoKeydown(event: KeyboardEvent) {
+    if (!isContextKey(event)) return;
+    const entries = repoExternalEntries();
+    if (entries.length === 0 || !repo) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openRepoContextMenu(pointFor(event.currentTarget as HTMLElement));
+  }
 </script>
 
 <header
@@ -355,6 +412,8 @@
       aria-expanded={openSwitcher === "repo"}
       title={repo ? `${displayPath(repo.path)}\n点击切换仓库` : "打开一个仓库"}
       onclick={(event) => onRepo(event.currentTarget)}
+      oncontextmenu={onRepoContextMenu}
+      onkeydown={onRepoKeydown}
     >
       {#if repo}
         <span class="repo-badge" style={`--hue:${hueOf(repo.path)}`} aria-hidden="true">{badgeLetter}</span>
@@ -633,3 +692,6 @@
     {/if}
   </div>
 </header>
+{#if repoMenu}
+  <ContextMenu request={repoMenu} onClose={() => (repoMenu = null)} />
+{/if}

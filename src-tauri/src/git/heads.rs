@@ -142,6 +142,15 @@ pub struct WorktreeItem {
     pub linked: bool,
     /// `git worktree lock` 锁定；删除保护不受影响。
     pub locked: bool,
+    /// `git worktree lock --reason` 附带的锁定原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    /// Git 标记为可清理（`prunable`）的失效工作区记录。
+    #[serde(default)]
+    pub prunable: bool,
+    /// Git 给出的可清理原因文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prunable_reason: Option<String>,
     /// 这一项来自最近仓库列表（枚举出来的附属工作区可能不在其中）。
     pub recent: bool,
     /// 未提交状态是否读到；读不到时为空，界面显示未知而不是「干净」。
@@ -182,7 +191,9 @@ pub struct WorktreeEntry {
     pub branch: Option<String>,
     pub bare: bool,
     pub locked: bool,
+    pub lock_reason: Option<String>,
     pub prunable: bool,
+    pub prunable_reason: Option<String>,
 }
 
 /// 解析工作区列表：空行分隔记录，路径原样给出（porcelain 不做引号转义）。
@@ -213,7 +224,9 @@ pub fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
                         branch: None,
                         bare: false,
                         locked: false,
+                        lock_reason: None,
                         prunable: false,
+                        prunable_reason: None,
                     });
                 }
             }
@@ -236,11 +249,19 @@ pub fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
             "locked" => {
                 if let Some(entry) = current.as_mut() {
                     entry.locked = true;
+                    let reason = value.trim();
+                    if !reason.is_empty() {
+                        entry.lock_reason = Some(reason.to_string());
+                    }
                 }
             }
             "prunable" => {
                 if let Some(entry) = current.as_mut() {
                     entry.prunable = true;
+                    let reason = value.trim();
+                    if !reason.is_empty() {
+                        entry.prunable_reason = Some(reason.to_string());
+                    }
                 }
             }
             _ => {}
@@ -280,6 +301,9 @@ fn blank_item(path: String, main_path: Option<String>) -> WorktreeItem {
         missing: false,
         linked: false,
         locked: false,
+        lock_reason: None,
+        prunable: false,
+        prunable_reason: None,
         recent: false,
         dirty: None,
         changed: None,
@@ -471,6 +495,9 @@ async fn worktree_overview_with(
             let mut item = blank_item(repo_key(&canonical), Some(main_path.clone()));
             item.linked = linked;
             item.locked = entry.locked;
+            item.lock_reason = entry.lock_reason;
+            item.prunable = entry.prunable;
+            item.prunable_reason = entry.prunable_reason;
             item.branch = entry.branch;
             if item.branch.is_none() {
                 item.detached = entry.head.as_deref().and_then(short_oid);
@@ -728,8 +755,13 @@ mod overview_tests {
         assert_eq!(entries[0].path, PathBuf::from("/repo"));
         assert!(entries[1].branch.is_none());
         assert!(entries[1].locked);
+        assert_eq!(entries[1].lock_reason.as_deref(), Some("held by me"));
         assert_eq!(entries[1].head.as_deref(), Some("abcdef0123456789"));
         assert!(entries[2].prunable);
+        assert_eq!(
+            entries[2].prunable_reason.as_deref(),
+            Some("gitdir file points to non-existent location")
+        );
         assert!(entries[3].bare);
         // 空输入不会伪造记录。
         assert!(parse_worktree_list("").is_empty());

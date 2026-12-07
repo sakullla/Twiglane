@@ -11,18 +11,18 @@ use crate::git::command::{
     cached_diff_quiet_command, cached_raw_diff_command, cat_blob_command,
     checkout_index_stage_command, checkout_side_command, cherry_pick_abort_command,
     cherry_pick_continue_command, cherry_pick_range_command, clean_files_command,
-    commit_amend_command, commit_command, commit_no_edit_command,
-    commits_between_count_command, detach_at_command, diff_tree_command, fetch_one_command,
-    git_path_command, git_paths_command, hash_object_command, head_command, head_message_command,
-    history_details_command,
-    head_match_command, head_record_command, ls_remote_tags_command, merge_abort_command,
-    merge_base_command, merge_divergence_command, merge_ff_only_command, merge_incoming_files_command,
-    merge_incoming_log_command, merge_no_commit_command, merge_tree_command, push_reflog_command,
+    commit_amend_command, commit_brief_log_command, commit_command, commit_header_command,
+    commit_no_edit_command, commits_between_count_command, detach_at_command, diff_tree_command,
+    fetch_one_command, git_path_command, git_paths_command, hash_object_command, head_command,
+    head_match_command, head_message_command, head_record_command, history_details_command,
+    ls_remote_tags_command, merge_abort_command, merge_base_command, merge_divergence_command,
+    merge_ff_only_command, merge_incoming_files_command, merge_incoming_log_command,
+    merge_no_commit_command, merge_squash_command, merge_tree_command, push_reflog_command,
     rebase_abort_command, rebase_command, rebase_continue_command, remote_names_command,
-    remote_tracking_command, remove_path_command, reset_soft_command, restore_worktree_command,
-    rev_parse_command, revert_abort_command, revert_command, revert_continue_command,
-    stash_list_command, status_command, switch_command, unmerged_index_command,
-    update_index_info_command,
+    remote_tracking_command, remove_path_command, reset_branch_command, reset_merge_head_command,
+    reset_soft_command, restore_worktree_command, rev_parse_command, revert_abort_command,
+    revert_command, revert_continue_command, stash_list_command, status_command, switch_command,
+    unmerged_index_command, update_index_info_command,
 };
 use crate::git::changes::classify_amend;
 use crate::git::gate::action_key;
@@ -36,10 +36,10 @@ use crate::git::patch::DIFF_PREVIEW_BYTES;
 use crate::git::runner::{ProcessOutput, RealRunner};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
-    AbortImpact, AmendOutcome, ChangeKind, CherryPickOutcome, CommitFileChange, ConflictEntry,
-    ConflictSide, ConflictView,
-    DiscardFilePlan, DiscardResult, FileChange, HistoryCommit, MergeComplete, MergePreview,
-    MergeSession, RevertOutcome, RevertTarget, StatusSnapshot, UndoResult, MAX_DRAFT_CHARS,
+    AbortImpact, AmendOutcome, ChangeKind, CherryPickOutcome, CommitBrief, CommitFileChange,
+    ConflictEntry, ConflictSide, ConflictView, DiscardFilePlan, DiscardResult, FileChange,
+    HistoryCommit, MergeComplete, MergePreview, MergeSession, ResetMode, ResetPreview, ResetResult,
+    RevertOutcome, RevertTarget, StatusSnapshot, UndoResult, MAX_DRAFT_CHARS,
 };
 use crate::redact::{contains_secret, redact_error_text};
 use sha2::{Digest, Sha256};
@@ -158,6 +158,7 @@ pub async fn start_merge(
         "merge" | "no-ff" => IntegrationMode::Merge,
         "ff-only" => IntegrationMode::FastForward,
         "rebase" => IntegrationMode::Rebase,
+        "squash" => IntegrationMode::Squash,
         _ => {
             return Err(AppError::new(
                 "merge_mode_invalid",
@@ -192,6 +193,13 @@ pub async fn start_merge(
     session.switched_from = started.switched_from;
     session.fast_forwarded = started.fast_forwarded;
     session.rebased = started.rebased;
+    session.squashed = started.squashed;
+    if started.squash_message.is_some() {
+        session.squash_message = started.squash_message;
+    }
+    if session.squashed {
+        session.note = "已完成压缩合并（Squash），来源分支的净改动已汇总到暂存区，当前分支尚未创建提交。请回到改动视图核对后提交。".to_string();
+    }
     Ok(session)
 }
 
@@ -229,6 +237,16 @@ pub async fn merge_session(
             internal_request_id(),
         )
         .await?
+    } else if operation == "squash" {
+        read_named_file(
+            backend,
+            &root,
+            &git.path,
+            "SQUASH_MSG",
+            stages.0,
+            internal_request_id(),
+        )
+        .await?
     } else {
         (stages.0, String::new())
     };
@@ -237,6 +255,9 @@ pub async fn merge_session(
     let mut session = session_from(
         &snapshot, &operation, &stages.1, &message.1, message.0,
     );
+    if operation == "squash" && !message.1.trim().is_empty() {
+        session.squash_message = Some(message.1);
+    }
     if stalled {
         // 没有 REVERT_HEAD/CHERRY_PICK_HEAD 但 sequencer 仍有指令：
         // Git 的 --continue 只会清理序列，不会应用剩余目标，因此不能再算可继续。
@@ -327,14 +348,33 @@ pub async fn resolve_conflict(
     )
     .await;
     let generation = guard.finish();
-    outcome.map_err(|error| attach_generation(error, generation))?;
-    settle_read!(backend, &root, generation, |current| merge_session(
+    let was_squash = outcome.map_err(|error| attach_generation(error, generation))?;
+    let mut session = settle_read!(backend, &root, generation, |current| merge_session(
         backend,
         path,
         current,
         internal_request_id()
     )
-    .await)
+    .await)?;
+    if was_squash && session.operation == "none" {
+        if let Ok((_, msg)) = read_named_file(
+            backend,
+            &root,
+            &git.path,
+            "SQUASH_MSG",
+            session.generation,
+            internal_request_id(),
+        )
+        .await
+        {
+            if !msg.trim().is_empty() {
+                session.squash_message = Some(msg);
+            }
+        }
+        session.squashed = true;
+        session.note = "压缩合并（Squash）的冲突已全部解决，改动已汇总到暂存区，当前分支尚未创建提交。请回到改动视图核对后提交。".to_string();
+    }
+    Ok(session)
 }
 
 pub async fn complete_merge(
@@ -849,7 +889,7 @@ fn session_from(
     let unresolved = u32::try_from(conflicts.len()).unwrap_or(u32::MAX);
     let source = parse_merge_source(merge_message);
     let can_abort = abortable_operation(operation);
-    let can_continue = abortable_operation(operation) && unresolved == 0;
+    let can_continue = abortable_operation(operation) && operation != "squash" && unresolved == 0;
     let note = operation_note(operation, source.as_deref(), unresolved);
     MergeSession {
         generation,
@@ -866,15 +906,23 @@ fn session_from(
         switched_from: None,
         fast_forwarded: false,
         rebased: false,
+        squashed: false,
+        squash_message: None,
     }
 }
 
 fn conflict_operation(operation: &str) -> bool {
-    matches!(operation, "merge" | "unmerged" | "rebase" | "cherry-pick" | "revert")
+    matches!(
+        operation,
+        "merge" | "squash" | "unmerged" | "rebase" | "cherry-pick" | "revert"
+    )
 }
 
 fn abortable_operation(operation: &str) -> bool {
-    matches!(operation, "merge" | "rebase" | "cherry-pick" | "revert")
+    matches!(
+        operation,
+        "merge" | "squash" | "rebase" | "cherry-pick" | "revert"
+    )
 }
 
 fn resolvable_operation(operation: &str) -> bool {
@@ -891,6 +939,9 @@ fn operation_note(operation: &str, source: Option<&str>, unresolved: u32) -> Str
             let source = source.unwrap_or("来源分支");
             format!("正在把 {source} 合并到当前分支。还有 {unresolved} 个未解决冲突，不能完成。中止会撤销合并中的编辑，并恢复合并前的状态。")
         }
+        "squash" => format!(
+            "正在进行压缩合并（Squash）。还有 {unresolved} 个未解决冲突。全部解决后改动会留在暂存区供核对提交；中止会恢复到合并前的状态并保留已有临时保存。"
+        ),
         "rebase" if unresolved == 0 => {
             "正在变基（rebase）。冲突已全部标记，可以继续应用后续提交；交互式变基会按确认的计划写入说明。不能跳过。中止会让当前分支回到变基前。不会推送。".to_string()
         }
@@ -1043,12 +1094,15 @@ enum IntegrationMode {
     Merge,
     FastForward,
     Rebase,
+    Squash,
 }
 
 struct StartedMerge {
     switched_from: Option<String>,
     fast_forwarded: bool,
     rebased: bool,
+    squashed: bool,
+    squash_message: Option<String>,
 }
 
 async fn start_in_guard(
@@ -1156,7 +1210,38 @@ async fn start_in_guard(
             switched_from,
             fast_forwarded: true,
             rebased: false,
+            squashed: false,
+            squash_message: None,
         });
+    }
+    if matches!(mode, IntegrationMode::Squash) {
+        let output = run_spec(guard, merge_squash_command(git, root, source), true, false).await?;
+        let after = status_in_guard(guard, backend, git, root).await?;
+        let has_unmerged = after.files.iter().any(|file| file.unmerged);
+        let has_squash_msg = path_exists_in_guard(guard, git, root, "SQUASH_MSG").await?;
+        if has_unmerged && has_squash_msg {
+            return Ok(StartedMerge {
+                switched_from,
+                fast_forwarded: false,
+                rebased: false,
+                squashed: false,
+                squash_message: None,
+            });
+        }
+        if output.exit_code == 0 {
+            let squash_message = read_named_file_in_guard(guard, git, root, "SQUASH_MSG")
+                .await
+                .filter(|msg| !msg.trim().is_empty());
+            return Ok(StartedMerge {
+                switched_from,
+                fast_forwarded: false,
+                rebased: false,
+                squashed: true,
+                squash_message,
+            });
+        }
+        let error = git_failure("merge_failed", &output, "压缩合并没有开始，工作区应保持原样。");
+        return Err(AppError::new(error.code, landed(error.message)));
     }
     let output = run_spec(
         guard,
@@ -1171,6 +1256,8 @@ async fn start_in_guard(
             switched_from,
             fast_forwarded: false,
             rebased: false,
+            squashed: false,
+            squash_message: None,
         });
     }
     let error = git_failure("merge_failed", &output, "合并没有开始，工作区应保持原样。");
@@ -1222,6 +1309,8 @@ async fn start_rebase(
             switched_from: None,
             fast_forwarded: false,
             rebased: false,
+            squashed: false,
+            squash_message: None,
         });
     }
     if output.exit_code == 0 && still == "none" {
@@ -1229,6 +1318,8 @@ async fn start_rebase(
             switched_from: None,
             fast_forwarded: false,
             rebased: true,
+            squashed: false,
+            squash_message: None,
         });
     }
     Err(classified_git(
@@ -1246,7 +1337,7 @@ async fn resolve_in_guard(
     relative: &Path,
     choice: &str,
     content: Option<&str>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let snapshot = status_in_guard(guard, backend, git, root).await?;
     let operation = operation_in_guard(guard, git, root, &snapshot).await?;
     if !resolvable_operation(&operation) {
@@ -1263,6 +1354,7 @@ async fn resolve_in_guard(
             "这个文件已经不在冲突列表中，未再次写入。",
         ));
     };
+    let is_squash = operation == "squash";
     apply_choice(
         guard,
         git,
@@ -1272,10 +1364,12 @@ async fn resolve_in_guard(
             entry,
             choice,
             content,
-            sequencer: abortable_operation(&operation),
+            // Squash 冲突没有 MERGE_HEAD，沿用无 MERGE_HEAD 的安全索引写回路径。
+            sequencer: abortable_operation(&operation) && !is_squash,
         },
     )
-    .await
+    .await?;
+    Ok(is_squash)
 }
 
 struct ConflictResolution<'a> {
@@ -1902,6 +1996,9 @@ async fn abort_in_guard(
             "没有中止。编辑和临时保存都还保留。",
         ));
     }
+    if operation == "squash" {
+        remove_git_file_in_guard(guard, git, root, "SQUASH_MSG").await?;
+    }
     let refreshed = status_in_guard(guard, backend, git, root).await?;
     let after_op = operation_in_guard(guard, git, root, &refreshed).await?;
     if operation == "rebase" && after_op == "none" {
@@ -1944,6 +2041,7 @@ fn abort_command(
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>), AppError> {
     Ok(match operation {
         "merge" => merge_abort_command(git, root),
+        "squash" => reset_merge_head_command(git, root),
         "rebase" => rebase_abort_command(git, root),
         "cherry-pick" => cherry_pick_abort_command(git, root),
         "revert" => revert_abort_command(git, root),
@@ -1961,6 +2059,7 @@ fn operation_verb(operation: &str) -> &'static str {
         "rebase" => "变基",
         "cherry-pick" => "拣选",
         "revert" => "还原",
+        "squash" => "压缩合并",
         _ => "合并",
     }
 }
@@ -4135,6 +4234,7 @@ pub(crate) async fn operation_from_snapshot(
 ) -> Result<String, AppError> {
     let mut names: Vec<_> = sequencer_markers().iter().map(|(name, _)| *name).collect();
     names.push(SEQUENCER_TODO);
+    names.push(SQUASH_MSG);
     let (output, _) = run_read(
         backend,
         root,
@@ -4154,6 +4254,7 @@ pub(crate) async fn operation_in_guard(
 ) -> Result<String, AppError> {
     let mut names: Vec<_> = sequencer_markers().iter().map(|(name, _)| *name).collect();
     names.push(SEQUENCER_TODO);
+    names.push(SQUASH_MSG);
     let output = run_spec(guard, git_paths_command(git, root, &names), false, false).await?;
     operation_from_paths(root, snapshot, &output)
 }
@@ -4173,7 +4274,7 @@ fn operation_from_paths(
     let text = String::from_utf8_lossy(&output.stdout);
     let paths: Vec<_> = text.lines().collect();
     let markers = sequencer_markers();
-    if paths.len() != markers.len() + 1 {
+    if paths.len() != markers.len() + 2 {
         return Err(AppError::new(
             "operation_failed",
             "仓库操作状态路径不完整，未修改仓库。",
@@ -4186,18 +4287,24 @@ fn operation_from_paths(
     }
     // 没有 REVERT_HEAD/CHERRY_PICK_HEAD 时，sequencer/todo 仍可能停在某个目标上。
     // 按未完成指令的类型继续把它当作进行中的操作，避免把它误判为空闲后破坏仓库。
-    if let Some(todo) = paths.last() {
+    if let Some(todo) = paths.get(markers.len()) {
         if let Some(kind) = sequencer_todo_kind(root, todo.as_bytes())? {
             return Ok(kind);
         }
     }
-    Ok(if snapshot.files.iter().any(|file| file.unmerged) {
-        "unmerged"
-    } else {
-        "none"
+    if snapshot.files.iter().any(|file| file.unmerged) {
+        if paths
+            .get(markers.len() + 1)
+            .is_some_and(|squash| git_path_exists(root, squash.as_bytes()))
+        {
+            return Ok("squash".to_string());
+        }
+        return Ok("unmerged".to_string());
     }
-    .to_string())
+    Ok("none".to_string())
 }
+
+const SQUASH_MSG: &str = "SQUASH_MSG";
 
 fn sequencer_markers() -> [(&'static str, &'static str); 6] {
     [
@@ -5646,6 +5753,491 @@ fn conflict_note(skipped: &[String]) -> String {
         format!("已跳过已在当前分支中的提交：{}。", oid_list(skipped))
     };
     format!("{skipped}拣选停在冲突，更晚的提交还没有应用。解决后可以继续，也可以中止回到拣选前。不能跳过。")
+}
+
+async fn read_named_file_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    git: &Path,
+    root: &Path,
+    name: &str,
+) -> Option<String> {
+    let output = run_spec(guard, git_path_command(git, root, name), false, false)
+        .await
+        .ok()?;
+    if output.exit_code != 0 {
+        return None;
+    }
+    let full = resolved_git_path(root, &output.stdout)?;
+    if !full.is_file() {
+        return None;
+    }
+    let (bytes, _) = read_prefix(&full, MERGE_MSG_LIMIT).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn remove_git_file_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    git: &Path,
+    root: &Path,
+    name: &str,
+) -> Result<(), AppError> {
+    let output = run_spec(guard, git_path_command(git, root, name), false, false).await?;
+    if output.exit_code != 0 {
+        return Ok(());
+    }
+    let Some(full) = resolved_git_path(root, &output.stdout) else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&full) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(AppError::new(
+            "merge_abort_failed",
+            format!("无法清理 {name}，请刷新后确认仓库状态。"),
+        )),
+    }
+}
+
+const RESET_PREVIEW_LIMIT: usize = 100;
+
+/// R1：受保护任意提交重置只读预览。
+#[allow(dead_code)]
+pub async fn reset_preview(
+    backend: &Backend,
+    path: &str,
+    target: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<ResetPreview, AppError> {
+    let target_input = validate_reset_target_input(target)?;
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let snapshot = read_status(backend, &root, generation, request_id).await?;
+    let operation =
+        operation_from_snapshot(backend, &root, &git.path, &snapshot, internal_request_id())
+            .await?;
+    let (verified, mut generation) = run_read(
+        backend,
+        &root,
+        snapshot.generation,
+        internal_request_id(),
+        rev_parse_command(&git.path, &root, &format!("{target_input}^{{commit}}")),
+    )
+    .await?;
+    if verified.exit_code != 0 {
+        return Err(reset_missing_target().with_generation(generation));
+    }
+    let resolved_target = String::from_utf8_lossy(&verified.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !is_oid(&resolved_target) {
+        return Err(reset_missing_target().with_generation(generation));
+    }
+
+    let (target_header, next_gen) = read_commit_header_brief(
+        backend,
+        &root,
+        &git.path,
+        &resolved_target,
+        generation,
+    )
+    .await?;
+    generation = next_gen;
+
+    let head = snapshot.branch.head_oid.clone();
+    let head_summary = if let Some(head_oid) = head.as_deref() {
+        let (brief, next_gen) =
+            read_commit_header_brief(backend, &root, &git.path, head_oid, generation).await?;
+        generation = next_gen;
+        Some(brief.summary)
+    } else {
+        None
+    };
+
+    let (mut dropped, mut dropped_truncated, mut recovered, mut recovered_truncated) =
+        (Vec::new(), false, Vec::new(), false);
+    if let Some(head_oid) = head.as_deref().filter(|head_oid| *head_oid != resolved_target) {
+        (dropped, dropped_truncated, generation) = read_reset_briefs(
+            backend,
+            &root,
+            &git.path,
+            &format!("{resolved_target}..{head_oid}"),
+            generation,
+        )
+        .await?;
+        (recovered, recovered_truncated, generation) = read_reset_briefs(
+            backend,
+            &root,
+            &git.path,
+            &format!("{head_oid}..{resolved_target}"),
+            generation,
+        )
+        .await?;
+    }
+
+    let (staged_all, unstaged_all, untracked_all, has_dirty_tracked) =
+        partition_reset_files(&snapshot);
+    let branch = reset_current_branch(&snapshot);
+    let blocked = reset_blocker(&snapshot, &operation, None, None);
+    let (can_reset, blocker_code, note) = match blocked {
+        Some(error) => (false, Some(error.code), error.message),
+        None => (
+            true,
+            None,
+            format!(
+                "将把分支 {} 重置到 {}（{}）。仅在当前仓库生效，不会自动推送。",
+                branch.as_deref().unwrap_or(""),
+                &resolved_target[..resolved_target.len().min(7)],
+                target_header.summary
+            ),
+        ),
+    };
+
+    Ok(ResetPreview {
+        generation,
+        target: resolved_target,
+        target_summary: target_header.summary,
+        target_author_name: target_header.author_name,
+        target_authored_at: target_header.authored_at,
+        head_oid: head,
+        head_summary,
+        branch,
+        dropped,
+        dropped_truncated,
+        recovered,
+        recovered_truncated,
+        staged_count: u32::try_from(staged_all.len()).unwrap_or(u32::MAX),
+        unstaged_count: u32::try_from(unstaged_all.len()).unwrap_or(u32::MAX),
+        untracked_count: u32::try_from(untracked_all.len()).unwrap_or(u32::MAX),
+        staged_paths: staged_all.into_iter().take(MAX_LISTED_PATHS).collect(),
+        unstaged_paths: unstaged_all.into_iter().take(MAX_LISTED_PATHS).collect(),
+        untracked_paths: untracked_all.into_iter().take(MAX_LISTED_PATHS).collect(),
+        has_dirty_tracked,
+        can_reset,
+        blocker: blocker_code,
+        note,
+    })
+}
+
+/// R1：受保护任意提交重置写入。写锁内重新核对分支、HEAD、进行中操作与 `--hard` 脏工作区二次确认。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn reset_branch(
+    backend: &Backend,
+    path: &str,
+    target: &str,
+    mode: ResetMode,
+    expected_branch: &str,
+    expected_head: &str,
+    confirm_dirty_hard: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<ResetResult, AppError> {
+    let target_input = validate_reset_target_input(target)?;
+    let expected_branch = expected_branch.trim();
+    if expected_branch.is_empty() {
+        return Err(AppError::new(
+            "reset_branch_changed",
+            "预览时的分支信息缺失，未重置。请重新预览。",
+        ));
+    }
+    let expected_head = validate_oid(expected_head).map_err(|_| {
+        AppError::new(
+            "reset_head_changed",
+            "预览时的当前提交标识无效，未重置。请重新预览。",
+        )
+    })?;
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    ensure_no_index_lock(&root)?;
+    let _gate = backend
+        .actions
+        .enter(action_key("reset", &repo_key(&root)))?;
+    let mut guard = write_lock(backend, &root, generation, request_id).await?;
+    let outcome = reset_in_guard(
+        &mut guard,
+        backend,
+        &git.path,
+        &root,
+        &target_input,
+        mode,
+        expected_branch,
+        &expected_head,
+        confirm_dirty_hard,
+    )
+    .await;
+    let generation = guard.finish();
+    let (branch, resolved_target) =
+        outcome.map_err(|error| attach_generation(error, generation))?;
+    let snapshot = settle_read!(backend, &root, generation, |current| read_status(
+        backend,
+        &root,
+        current,
+        internal_request_id()
+    )
+    .await)?;
+    if snapshot.branch.head_oid.as_deref() != Some(resolved_target.as_str())
+        || reset_current_branch(&snapshot).as_deref() != Some(branch.as_str())
+    {
+        return Err(AppError::new(
+            "reset_unverified",
+            "重置命令已返回，但当前分支或提交与预期不一致。请刷新后核对，不要重复重置。",
+        )
+        .with_generation(snapshot.generation));
+    }
+    let note = format!(
+        "已将分支 {branch} 以 {} 模式重置到 {}。未自动推送。",
+        mode.as_flag(),
+        &resolved_target[..resolved_target.len().min(7)]
+    );
+    Ok(ResetResult {
+        generation: snapshot.generation,
+        mode,
+        previous_head: expected_head,
+        head_oid: resolved_target,
+        branch,
+        note,
+        snapshot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reset_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    backend: &Backend,
+    git: &Path,
+    root: &Path,
+    target_input: &str,
+    mode: ResetMode,
+    expected_branch: &str,
+    expected_head: &str,
+    confirm_dirty_hard: bool,
+) -> Result<(String, String), AppError> {
+    let snapshot = status_in_guard(guard, backend, git, root).await?;
+    let operation = operation_in_guard(guard, git, root, &snapshot).await?;
+    if let Some(error) = reset_blocker(
+        &snapshot,
+        &operation,
+        Some(expected_branch),
+        Some(expected_head),
+    ) {
+        return Err(error);
+    }
+    let verified = run_spec(
+        guard,
+        rev_parse_command(git, root, &format!("{target_input}^{{commit}}")),
+        false,
+        false,
+    )
+    .await?;
+    if verified.exit_code != 0 {
+        return Err(reset_missing_target());
+    }
+    let resolved_target = String::from_utf8_lossy(&verified.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !is_oid(&resolved_target) {
+        return Err(reset_missing_target());
+    }
+    let (_, _, _, has_dirty_tracked) = partition_reset_files(&snapshot);
+    if mode == ResetMode::Hard && has_dirty_tracked && !confirm_dirty_hard {
+        return Err(AppError::new(
+            "dirty_hard_confirmation_required",
+            "暂存区或工作区存在未提交改动，执行 --hard 重置将永久丢弃这些改动且无法找回。请完成二次确认后再试。",
+        ));
+    }
+    let branch = reset_current_branch(&snapshot).unwrap_or_default();
+    let output = run_spec(
+        guard,
+        reset_branch_command(git, root, mode, &resolved_target),
+        true,
+        false,
+    )
+    .await?;
+    if output.exit_code != 0 {
+        return Err(classified_git(
+            "reset_failed",
+            &output,
+            "没有完成重置，当前分支与工作区保持原样。",
+        ));
+    }
+    Ok((branch, resolved_target))
+}
+
+fn validate_reset_target_input(target: &str) -> Result<String, AppError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(AppError::new(
+            "reset_target",
+            "目标提交标识无效，未重置。",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn reset_missing_target() -> AppError {
+    AppError::new(
+        "reset_target",
+        "目标提交不存在或不是有效提交，未重置。",
+    )
+}
+
+fn reset_current_branch(snapshot: &StatusSnapshot) -> Option<String> {
+    if snapshot.branch.detached || snapshot.branch.unborn {
+        None
+    } else {
+        snapshot.branch.name.clone().filter(|name| !name.is_empty())
+    }
+}
+
+fn reset_blocker(
+    snapshot: &StatusSnapshot,
+    operation: &str,
+    expected_branch: Option<&str>,
+    expected_head: Option<&str>,
+) -> Option<AppError> {
+    if snapshot.branch.unborn {
+        return Some(AppError::new(
+            "reset_empty",
+            "当前仓库还没有任何提交，不能重置。",
+        ));
+    }
+    let branch = reset_current_branch(snapshot);
+    if snapshot.branch.detached || branch.is_none() {
+        return Some(AppError::new(
+            "reset_detached",
+            "当前处于游离 HEAD，不在本地分支上，不能重置。请先切换到本地分支。",
+        ));
+    }
+    if operation != "none" {
+        return Some(AppError::new(
+            "reset_operation",
+            "当前仓库存在进行中的合并、变基、拣选、还原或冲突操作，不能重置。请先完成或中止。",
+        ));
+    }
+    if let Some(expected) = expected_branch {
+        if branch.as_deref() != Some(expected) {
+            return Some(AppError::new(
+                "reset_branch_changed",
+                "当前分支在预览后已变化，未重置。请重新预览后再试。",
+            ));
+        }
+    }
+    if let Some(expected) = expected_head {
+        if snapshot.branch.head_oid.as_deref() != Some(expected) {
+            return Some(AppError::new(
+                "reset_head_changed",
+                "当前提交在预览后已变化，未重置。请重新预览后再试。",
+            ));
+        }
+    }
+    None
+}
+
+fn partition_reset_files(snapshot: &StatusSnapshot) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    let mut untracked = Vec::new();
+    let mut has_unmerged = false;
+    for file in &snapshot.files {
+        if file.unmerged {
+            has_unmerged = true;
+        }
+        if file.untracked {
+            untracked.push(file.path.clone());
+            continue;
+        }
+        if file.staged != ChangeKind::None {
+            staged.push(file.path.clone());
+        }
+        if file.unstaged != ChangeKind::None {
+            unstaged.push(file.path.clone());
+        }
+    }
+    let has_dirty_tracked = !staged.is_empty() || !unstaged.is_empty() || has_unmerged;
+    (staged, unstaged, untracked, has_dirty_tracked)
+}
+
+async fn read_commit_header_brief(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    oid: &str,
+    generation: u64,
+) -> Result<(CommitBrief, u64), AppError> {
+    let (output, generation) = run_read(
+        backend,
+        root,
+        generation,
+        internal_request_id(),
+        commit_header_command(git, root, oid),
+    )
+    .await?;
+    if output.exit_code != 0 {
+        return Err(reset_missing_target().with_generation(generation));
+    }
+    let commits = parse_history_records(&output.stdout)?;
+    let Some(commit) = commits.into_iter().next() else {
+        return Err(reset_missing_target().with_generation(generation));
+    };
+    Ok((
+        CommitBrief {
+            oid: commit.oid,
+            summary: commit.summary,
+            author_name: commit.author_name,
+            authored_at: commit.authored_at,
+        },
+        generation,
+    ))
+}
+
+async fn read_reset_briefs(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    range: &str,
+    generation: u64,
+) -> Result<(Vec<CommitBrief>, bool, u64), AppError> {
+    let (output, generation) = run_read(
+        backend,
+        root,
+        generation,
+        internal_request_id(),
+        commit_brief_log_command(git, root, range, RESET_PREVIEW_LIMIT + 1),
+    )
+    .await?;
+    if output.exit_code != 0 {
+        return Err(git_failure(
+            "reset_preview_failed",
+            &output,
+            "无法读取受影响的提交列表，未重置。",
+        )
+        .with_generation(generation));
+    }
+    let mut commits = Vec::new();
+    for record in String::from_utf8_lossy(&output.stdout).split('\u{1e}') {
+        let record = record.trim_matches(['\r', '\n']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(4, '\u{1f}');
+        let (Some(oid), Some(author_name), Some(authored_at), Some(summary)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        commits.push(CommitBrief {
+            oid: oid.to_string(),
+            summary: summary.to_string(),
+            author_name: author_name.to_string(),
+            authored_at: authored_at.parse::<i64>().unwrap_or(0),
+        });
+    }
+    let truncated = commits.len() > RESET_PREVIEW_LIMIT || output.stdout_truncated;
+    commits.truncate(RESET_PREVIEW_LIMIT);
+    Ok((commits, truncated, generation))
 }
 
 #[cfg(test)]
@@ -9704,5 +10296,273 @@ mod tests {
         assert!(preview.message.is_empty());
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), oid);
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD^{tree}"]), tree);
+    }
+
+    #[tokio::test]
+    async fn reset_preview_and_branch_enforce_soft_mixed_hard_and_guards() {
+        let fixture = crate::test_support::git_fixture("reset-protected");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "first"]);
+        let c1 = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "second"]);
+        let c2 = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("a.txt"), "v3\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "third"]);
+        let c3 = git_text(&repo, &["rev-parse", "HEAD"]);
+        let path = repo_key(&repo);
+
+        // Preview c1 from c3: 2 dropped commits, clean worktree.
+        let preview = reset_preview(&backend, &path, &c1, generation(&backend, &repo), 1)
+            .await
+            .unwrap();
+        assert!(preview.can_reset);
+        assert_eq!(preview.branch.as_deref(), Some("main"));
+        assert_eq!(preview.target, c1);
+        assert_eq!(preview.dropped.len(), 2);
+        assert!(!preview.has_dirty_tracked);
+
+        // Soft reset to c2 keeps c3 changes staged.
+        let soft = reset_branch(
+            &backend,
+            &path,
+            &c2,
+            ResetMode::Soft,
+            "main",
+            &c3,
+            false,
+            preview.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(soft.head_oid, c2);
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), c2);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v3\n");
+        assert!(soft
+            .snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "a.txt" && f.staged == ChangeKind::Modified));
+
+        // Mixed reset to c1 unstages changes while keeping worktree content.
+        let mixed = reset_branch(
+            &backend,
+            &path,
+            &c1,
+            ResetMode::Mixed,
+            "main",
+            &c2,
+            false,
+            soft.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.head_oid, c1);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v3\n");
+        assert!(mixed
+            .snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "a.txt" && f.staged == ChangeKind::None && f.unstaged == ChangeKind::Modified));
+
+        // Dirty --hard without confirm_dirty_hard is rejected in the write guard!
+        let rejected = reset_branch(
+            &backend,
+            &path,
+            &c1,
+            ResetMode::Hard,
+            "main",
+            &c1,
+            false,
+            mixed.generation,
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.code, "dirty_hard_confirmation_required");
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v3\n");
+
+        // Dirty --hard with confirm_dirty_hard=true discards tracked changes.
+        let hard = reset_branch(
+            &backend,
+            &path,
+            &c1,
+            ResetMode::Hard,
+            "main",
+            &c1,
+            true,
+            rejected.generation.unwrap_or(mixed.generation),
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hard.head_oid, c1);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
+        assert!(hard.snapshot.files.is_empty());
+
+        // Mismatched expected_head is rejected without writing.
+        let head_changed = reset_branch(
+            &backend,
+            &path,
+            &c3,
+            ResetMode::Mixed,
+            "main",
+            &c2,
+            false,
+            hard.generation,
+            6,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(head_changed.code, "reset_head_changed");
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), c1);
+
+        // Detached HEAD blocks both preview and write.
+        git(&repo, &["checkout", "--detach", &c1]);
+        let detached_gen = generation(&backend, &repo);
+        let detached_preview = reset_preview(&backend, &path, &c1, detached_gen, 7)
+            .await
+            .unwrap();
+        assert!(!detached_preview.can_reset);
+        assert_eq!(detached_preview.blocker.as_deref(), Some("reset_detached"));
+        let detached_err = reset_branch(
+            &backend,
+            &path,
+            &c1,
+            ResetMode::Mixed,
+            "main",
+            &c1,
+            false,
+            detached_preview.generation,
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(detached_err.code, "reset_detached");
+    }
+
+    #[tokio::test]
+    async fn squash_merge_supports_clean_flow_conflict_abort_with_stash_and_resolution() {
+        let fixture = crate::test_support::git_fixture("merge-squash-flow");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "base"]);
+        let base_oid = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        // Clean squash from feature branch: changes staged, HEAD unchanged, squash_message populated.
+        git(&repo, &["checkout", "-b", "clean-feat"]);
+        fs::write(repo.join("feat.txt"), "hello\n").unwrap();
+        git(&repo, &["add", "--", "feat.txt"]);
+        git(&repo, &["commit", "-m", "add feat"]);
+        git(&repo, &["checkout", "main"]);
+
+        let path = repo_key(&repo);
+        let clean = start_merge(
+            &backend,
+            &path,
+            "clean-feat",
+            Some("main"),
+            Some("squash"),
+            generation(&backend, &repo),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(clean.squashed);
+        assert_eq!(clean.operation, "none");
+        assert!(clean.squash_message.as_deref().unwrap_or("").contains("add feat"));
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), base_oid);
+        assert!(clean
+            .snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "feat.txt" && f.staged == ChangeKind::Added));
+
+        // Reset clean squash back to base before testing conflicted squash.
+        git(&repo, &["reset", "--hard", "HEAD"]);
+        let _ = fs::remove_file(repo.join(".git/SQUASH_MSG"));
+
+        // Create a pre-existing stash that must survive squash abort untouched.
+        fs::write(repo.join("a.txt"), "stashed\n").unwrap();
+        git(&repo, &["stash", "push", "-m", "keep-me"]);
+        let stash_before = git_text(&repo, &["stash", "list", "--format=%H"]);
+
+        // Create conflicting branch.
+        git(&repo, &["checkout", "-b", "conflict-feat"]);
+        fs::write(repo.join("a.txt"), "theirs\n").unwrap();
+        git(&repo, &["commit", "-am", "theirs change"]);
+        git(&repo, &["checkout", "main"]);
+        fs::write(repo.join("a.txt"), "ours\n").unwrap();
+        git(&repo, &["commit", "-am", "ours change"]);
+        let main_head = git_text(&repo, &["rev-parse", "HEAD"]);
+
+        let conflicted = start_merge(
+            &backend,
+            &path,
+            "conflict-feat",
+            Some("main"),
+            Some("squash"),
+            generation(&backend, &repo),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(!conflicted.squashed);
+        assert_eq!(conflicted.operation, "squash");
+        assert!(conflicted.can_abort);
+        assert_eq!(conflicted.unresolved, 1);
+
+        // Abort conflicted squash: restores worktree, removes SQUASH_MSG, preserves stash!
+        let aborted = abort_merge(&backend, &path, true, conflicted.generation, 3)
+            .await
+            .unwrap();
+        assert!(aborted.wrote);
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "ours\n");
+        assert!(!repo.join(".git/SQUASH_MSG").exists());
+        assert_eq!(git_text(&repo, &["stash", "list", "--format=%H"]), stash_before);
+
+        // Start conflicted squash again and resolve the conflict using ours/text.
+        let conflicted2 = start_merge(
+            &backend,
+            &path,
+            "conflict-feat",
+            Some("main"),
+            Some("squash"),
+            aborted.generation,
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflicted2.operation, "squash");
+        let resolved = resolve_conflict(
+            &backend,
+            &path,
+            "a.txt",
+            "text",
+            Some("merged-content\n".to_string()),
+            conflicted2.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(resolved.squashed);
+        assert_eq!(resolved.operation, "none");
+        assert_eq!(resolved.unresolved, 0);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "merged-content\n");
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), main_head);
     }
 }

@@ -12,21 +12,21 @@ use tokio::io::AsyncReadExt;
 
 use crate::error::{AppError, SyncEffect};
 use crate::git::advice::{classify_problem, problem_error, remote_timeout, GitProblem};
-use crate::git::changes::commit_index;
+use crate::git::changes::commit_index_with_options;
 use crate::git::command::{
-    branch_list_command, check_branch_command, credential_approve_command, credential_helper_command, merged_branches_command, clone_command_with, create_branch_at_command,
-    create_branch_command, delete_branch_command, delete_remote_branch_command,
-    fetch_command, publish_command, pull_ff_command, push_command, remote_names_command,
-    push_to_remote_command, push_to_upstream_command,
-    remote_add_command, remote_set_url_command, remote_verbose_command, verify_ref_command,
-    branch_remotes_command, remote_remove_command, remote_rename_command,
-    remote_set_push_url_command, remote_unset_push_url_command,
-    change_request_log_command, commit_brief_log_command, force_push_with_lease_command,
-    pull_rebase_config_command, unpushed_tips_command,
-    rename_branch_command, worktree_add_command,
-    set_upstream_to_command, status_command, switch_command, switch_track_as_command,
-    switch_track_command, submodule_dirty_command, submodule_status_command,
-    submodule_update_command,
+    branch_list_command, branch_remotes_command, change_request_log_command, check_branch_command,
+    clone_command_with, commit_brief_log_command, create_branch_at_command, create_branch_command,
+    credential_approve_command, credential_helper_command, delete_branch_command,
+    delete_remote_branch_command, fetch_command, force_push_with_lease_command,
+    merged_branches_command, publish_command, pull_ff_command, pull_rebase_config_command,
+    push_command, push_to_remote_command, push_to_upstream_command, remote_add_command,
+    remote_names_command, remote_remove_command, remote_rename_command,
+    remote_set_push_url_command, remote_set_url_command, remote_unset_push_url_command,
+    remote_verbose_command, rename_branch_command, rev_parse_command, set_upstream_to_command,
+    status_command, submodule_dirty_command, submodule_status_command, submodule_update_command,
+    switch_command, switch_track_as_command, switch_track_command, unpushed_tips_command,
+    verify_ref_command, worktree_add_command, worktree_add_detach_command,
+    worktree_add_existing_command,
 };
 use crate::git::credential::{approve_input, auth_env, auth_target_in, sync_auth_env, HttpCredential};
 use crate::git::gate::action_key;
@@ -37,14 +37,13 @@ use crate::git::ops::{
 use crate::git::runner::{PinnedDirectory, ProcessOutput};
 use crate::git::schedule::{internal_request_id, GitJob, JobKind, ScheduledOutput};
 use crate::model::{
-    BranchRecord, BranchState, CloneResult, CommitPushReport, CreatedWorktree, RemoteInfo,
-    RemoteState,
-    StatusSnapshot,
+    BranchRecord, BranchState, CloneResult, CommitOptions, CommitPushReport, CreatedWorktree,
+    RemoteInfo, RemoteState, StatusSnapshot, WorktreeCreateMode,
 };
 use crate::redact::{contains_secret, redact};
 use crate::state::now_ms;
 
-fn sync_readback(error: AppError) -> AppError {
+pub(crate) fn sync_readback(error: AppError) -> AppError {
     error.after_sync_effect(SyncEffect::Completed)
 }
 
@@ -1279,10 +1278,32 @@ pub async fn commit_and_push(
     generation: u64,
     request_id: u64,
 ) -> Result<CommitPushReport, AppError> {
+    commit_and_push_with_options(
+        backend,
+        path,
+        message,
+        &CommitOptions::default(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R4：支持透传 `CommitOptions` 的提交并推送。
+#[allow(dead_code)]
+pub async fn commit_and_push_with_options(
+    backend: &Backend,
+    path: &str,
+    message: &str,
+    options: &CommitOptions,
+    generation: u64,
+    request_id: u64,
+) -> Result<CommitPushReport, AppError> {
     let root = repo_root(path)?;
     let key = repo_key(&root);
     let _guard = backend.actions.enter(action_key("sync", &key))?;
-    let commit = commit_index(backend, path, message, generation, request_id).await?;
+    let commit =
+        commit_index_with_options(backend, path, message, options, generation, request_id).await?;
     match push_after_commit(backend, &root, commit.generation).await {
         Ok(snapshot) => Ok(CommitPushReport {
             summary: format!(
@@ -1475,8 +1496,34 @@ pub async fn create_worktree(
     generation: u64,
     request_id: u64,
 ) -> Result<CreatedWorktree, AppError> {
+    create_worktree_with_mode(
+        backend,
+        path,
+        WorktreeCreateMode::NewBranch,
+        Some(name),
+        start,
+        parent,
+        directory,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R6：支持新建分支（`new-branch`）、检出已有本地分支（`existing-branch`）与游离提交（`detach`）三种模式创建附属工作区。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn create_worktree_with_mode(
+    backend: &Backend,
+    path: &str,
+    mode: WorktreeCreateMode,
+    name: Option<&str>,
+    start: &str,
+    parent: &str,
+    directory: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<CreatedWorktree, AppError> {
     let root = repo_root(path)?;
-    validate_branch_input(name)?;
     validate_worktree_directory(directory)?;
     let parent = canonical_existing(&validate_input_path(parent)?)?;
     ensure_directory(&parent)?;
@@ -1492,21 +1539,102 @@ pub async fn create_worktree(
         .actions
         .enter(action_key("branch", &repo_key(&root)))?;
     let git = require_git(backend).await?;
-    ensure_branch_format(backend, &root, &git.path, name, generation, request_id).await?;
-    let current = load_branch_state(backend, &root, generation, internal_request_id()).await?;
-    if current
-        .branches
-        .iter()
-        .any(|branch| !branch.remote && branch.name == name)
-    {
-        return Err(duplicate_branch().with_generation(current.generation));
-    }
-    let start = validate_start_point(&current, start)?;
-    let (program, args) = worktree_add_command(&git.path, &root, name, &target, &start);
+
+    let (program, args, result_branch, detached, write_generation) = match mode {
+        WorktreeCreateMode::NewBranch => {
+            let branch_name = name.map(str::trim).unwrap_or("");
+            validate_branch_input(branch_name)?;
+            ensure_branch_format(backend, &root, &git.path, branch_name, generation, request_id)
+                .await?;
+            let current =
+                load_branch_state(backend, &root, generation, internal_request_id()).await?;
+            if current
+                .branches
+                .iter()
+                .any(|branch| !branch.remote && branch.name == branch_name)
+            {
+                return Err(duplicate_branch().with_generation(current.generation));
+            }
+            let start = validate_start_point(&current, start)?;
+            let (program, args) =
+                worktree_add_command(&git.path, &root, branch_name, &target, &start);
+            (program, args, branch_name.to_string(), false, current.generation)
+        }
+        WorktreeCreateMode::ExistingBranch => {
+            let branch_name = name
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| start.trim());
+            validate_branch_input(branch_name)?;
+            let current = load_branch_state(backend, &root, generation, request_id).await?;
+            let Some(branch) = current
+                .branches
+                .iter()
+                .find(|branch| !branch.remote && branch.name == branch_name)
+            else {
+                return Err(AppError::new(
+                    "branch_missing",
+                    format!("找不到本地分支 {branch_name}，未创建工作区。"),
+                )
+                .with_generation(current.generation));
+            };
+            if let Some(occupied) = &branch.worktree {
+                return Err(AppError::new(
+                    "worktree_branch_in_use",
+                    format!("分支 {branch_name} 已在工作区 {occupied} 中检出，不能重复检出，未创建工作区。"),
+                )
+                .with_generation(current.generation));
+            }
+            let (program, args) =
+                worktree_add_existing_command(&git.path, &root, &target, branch_name);
+            (program, args, branch_name.to_string(), false, current.generation)
+        }
+        WorktreeCreateMode::Detach => {
+            let commit_input = start.trim();
+            if commit_input.is_empty()
+                || commit_input.starts_with('-')
+                || commit_input
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(AppError::new(
+                    "branch_start_invalid",
+                    "游离工作区的目标提交标识无效，未创建工作区。",
+                )
+                .with_generation(generation));
+            }
+            let (rev_program, rev_args) =
+                rev_parse_command(&git.path, &root, &format!("{commit_input}^{{commit}}"));
+            let verified = run_git(
+                backend,
+                &repo_key(&root),
+                JobKind::Read,
+                request_id,
+                rev_program,
+                rev_args,
+                Some(generation),
+            )
+            .await?;
+            if verified.output.exit_code != 0 {
+                return Err(AppError::new(
+                    "branch_start_invalid",
+                    "目标提交不存在或不是有效提交，未创建工作区。",
+                )
+                .with_generation(verified.generation));
+            }
+            let oid = String::from_utf8_lossy(&verified.output.stdout)
+                .trim()
+                .to_ascii_lowercase();
+            let (program, args) =
+                worktree_add_detach_command(&git.path, &root, &target, &oid);
+            (program, args, String::new(), true, verified.generation)
+        }
+    };
+
     let scheduled = write_repo(
         backend,
         &root,
-        current.generation,
+        write_generation,
         internal_request_id(),
         program,
         args,
@@ -1514,7 +1642,15 @@ pub async fn create_worktree(
     .await?;
     if scheduled.output.exit_code != 0 {
         let text = output_text(&scheduled.output);
-        if text.to_ascii_lowercase().contains("already exists") || text.contains("已经存在") {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("already checked out") || lower.contains("already used by worktree") {
+            return Err(AppError::new(
+                "worktree_branch_in_use",
+                "目标分支已被其他工作区检出，未创建工作区。",
+            )
+            .with_generation(scheduled.generation));
+        }
+        if lower.contains("already exists") || text.contains("已经存在") {
             return Err(AppError::new(
                 "worktree_exists",
                 "分支或目标目录已经存在，未创建工作区。",
@@ -1533,7 +1669,8 @@ pub async fn create_worktree(
     })?;
     Ok(CreatedWorktree {
         path: repo_key(&created),
-        branch: name.to_string(),
+        branch: result_branch,
+        detached,
         generation: scheduled.generation,
     })
 }
@@ -2656,7 +2793,7 @@ async fn remote_write_repo(
 }
 
 /// 带一次性环境变量（认证头）的远程写入。环境变量只给这一个 Git 进程。
-async fn remote_write_repo_env(
+pub(crate) async fn remote_write_repo_env(
     backend: &Backend,
     root: &Path,
     generation: u64,
@@ -3364,7 +3501,7 @@ pub(super) fn push_ref_updated(output: &ProcessOutput) -> bool {
     })
 }
 
-fn finish_push(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppError {
+pub(crate) fn finish_push(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppError {
     if push_ref_updated(&scheduled.output) {
         finish_remote(code, scheduled, "还有远程引用未能更新。")
             .after_sync_effect(SyncEffect::PushRefsUpdated)
@@ -3376,7 +3513,7 @@ fn finish_push(code: &str, scheduled: &ScheduledOutput, fallback: &str) -> AppEr
 }
 
 /// 带凭据的同步结果可以带回凭据助手保存结果的说明。
-trait CredentialNoted {
+pub(crate) trait CredentialNoted {
     fn set_credential_note(&mut self, note: String);
 }
 
@@ -3392,11 +3529,17 @@ impl CredentialNoted for crate::model::BranchState {
     }
 }
 
+impl CredentialNoted for crate::model::TagState {
+    fn set_credential_note(&mut self, note: String) {
+        self.snapshot.credential_note = Some(note);
+    }
+}
+
 /// 带凭据的同步操作收尾：服务器不接受这组凭据时说清楚，并保留认证目标供再次登录；
 /// 失败指向另一台主机时（例如推送到多个远程）保留原说明与那台主机，界面改为登录那台主机；
 /// 已认证但没有权限（permission）时保留权限码与脱敏原文，不带认证目标、不回到登录窗；
 /// 成功且用户选择「记住」时交给系统凭据助手保存（没有配置凭据助手时不保存），结果说明随快照返回。
-async fn settle_credential<T: CredentialNoted>(
+pub(crate) async fn settle_credential<T: CredentialNoted>(
     backend: &Backend,
     root: &Path,
     credential: Option<&HttpCredential>,
@@ -6853,5 +6996,114 @@ mod start_point_tests {
             let error = validate_start_point(&known, bad).unwrap_err();
             assert_eq!(error.code, "branch_start_invalid", "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn commit_and_push_with_options_and_worktree_modes_work_on_real_git() {
+        fn git(dir: &Path, args: &[&str]) {
+            let output = std::process::Command::new(crate::test_support::system_git())
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let fixture = crate::test_support::git_fixture("sync-r4-r6-modes");
+        let backend = fixture.backend();
+        let origin = fixture.path().join("origin.git");
+        let repo = fixture.repo("demo");
+        git(fixture.path(), &["init", "--bare", "-b", "main", &repo_key(&origin)]);
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Ada"]);
+        git(&repo, &["config", "user.email", "ada@example.com"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "base"]);
+        git(&repo, &["remote", "add", "origin", &repo_key(&origin)]);
+        git(&repo, &["push", "-u", "origin", "main"]);
+        git(&repo, &["branch", "topic"]);
+
+        let path = repo_key(&repo);
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+
+        // R4: commit_and_push_with_options with --allow-empty and --signoff.
+        let report = commit_and_push_with_options(
+            &backend,
+            &path,
+            "chore: empty pushed",
+            &CommitOptions {
+                signoff: true,
+                allow_empty: true,
+                ..Default::default()
+            },
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(report.committed && report.pushed);
+        let head_oid = report.oid.clone();
+
+        // R6: existing-branch mode rejects branch already checked out in main worktree (`main`).
+        let occupied = create_worktree_with_mode(
+            &backend,
+            &path,
+            WorktreeCreateMode::ExistingBranch,
+            Some("main"),
+            "main",
+            &repo_key(fixture.path()),
+            "wt-main-dup",
+            report.generation,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(occupied.code, "worktree_branch_in_use");
+
+        // R6: existing-branch mode checks out free local branch `topic`.
+        let wt_existing = create_worktree_with_mode(
+            &backend,
+            &path,
+            WorktreeCreateMode::ExistingBranch,
+            Some("topic"),
+            "topic",
+            &repo_key(fixture.path()),
+            "wt-topic",
+            occupied.generation.unwrap_or(report.generation),
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wt_existing.branch, "topic");
+        assert!(!wt_existing.detached);
+        assert!(Path::new(&wt_existing.path).join("a.txt").is_file());
+
+        // R6: detach mode creates detached worktree at commit OID.
+        let wt_detach = create_worktree_with_mode(
+            &backend,
+            &path,
+            WorktreeCreateMode::Detach,
+            None,
+            &head_oid,
+            &repo_key(fixture.path()),
+            "wt-detach",
+            wt_existing.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(wt_detach.detached);
+        assert!(wt_detach.branch.is_empty());
+        assert!(Path::new(&wt_detach.path).join("a.txt").is_file());
     }
 }

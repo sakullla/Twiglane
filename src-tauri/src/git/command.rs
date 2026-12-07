@@ -357,12 +357,33 @@ pub fn apply_worktree_command(
 }
 
 pub fn commit_command(git: &Path, root: &Path, message: &str) -> (PathBuf, Vec<OsString>) {
+    commit_command_with_options(git, root, message, &crate::model::CommitOptions::default())
+}
+
+/// R4：带提交选项的 `git commit`（`--signoff`、`-S`/`--no-gpg-sign`、`--allow-empty`、`--no-verify`）。
+pub fn commit_command_with_options(
+    git: &Path,
+    root: &Path,
+    message: &str,
+    options: &crate::model::CommitOptions,
+) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
-    args.extend([
-        OsString::from("commit"),
-        OsString::from("-m"),
-        OsString::from(message),
-    ]);
+    args.push(OsString::from("commit"));
+    if options.signoff {
+        args.push(OsString::from("--signoff"));
+    }
+    match options.gpg_sign {
+        crate::model::CommitGpgSign::Default => {}
+        crate::model::CommitGpgSign::Sign => args.push(OsString::from("-S")),
+        crate::model::CommitGpgSign::NoSign => args.push(OsString::from("--no-gpg-sign")),
+    }
+    if options.allow_empty {
+        args.push(OsString::from("--allow-empty"));
+    }
+    if options.no_verify {
+        args.push(OsString::from("--no-verify"));
+    }
+    args.extend([OsString::from("-m"), OsString::from(message)]);
     (git.to_path_buf(), args)
 }
 
@@ -1009,6 +1030,97 @@ pub fn worktree_add_command(
     (git.to_path_buf(), args)
 }
 
+/// R6：基于已有本地分支检出到新附属工作区：`git worktree add -- <path> <branch>`。
+#[allow(dead_code)]
+pub fn worktree_add_existing_command(
+    git: &Path,
+    root: &Path,
+    target: &Path,
+    branch: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("worktree"),
+        OsString::from("add"),
+        OsString::from("--"),
+        target.as_os_str().to_os_string(),
+        OsString::from(branch),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R6：以游离 HEAD 模式基于指定提交创建附属工作区：`git worktree add --detach -- <path> <commit>`。
+#[allow(dead_code)]
+pub fn worktree_add_detach_command(
+    git: &Path,
+    root: &Path,
+    target: &Path,
+    commit: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("worktree"),
+        OsString::from("add"),
+        OsString::from("--detach"),
+        OsString::from("--"),
+        target.as_os_str().to_os_string(),
+        OsString::from(commit),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R6：预览或执行失效工作区元数据清理：`git worktree prune [--dry-run] --verbose`。
+#[allow(dead_code)]
+pub fn worktree_prune_command(
+    git: &Path,
+    root: &Path,
+    dry_run: bool,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, dry_run);
+    args.extend([OsString::from("worktree"), OsString::from("prune")]);
+    if dry_run {
+        args.push(OsString::from("--dry-run"));
+    }
+    args.push(OsString::from("--verbose"));
+    (git.to_path_buf(), args)
+}
+
+/// R6：锁定附属工作区并可选附带原因：`git worktree lock [--reason <reason>] -- <path>`。
+#[allow(dead_code)]
+pub fn worktree_lock_command(
+    git: &Path,
+    root: &Path,
+    target: &Path,
+    reason: Option<&str>,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([OsString::from("worktree"), OsString::from("lock")]);
+    if let Some(reason) = reason.map(str::trim).filter(|text| !text.is_empty()) {
+        args.push(OsString::from("--reason"));
+        args.push(OsString::from(reason));
+    }
+    args.push(OsString::from("--"));
+    args.push(target.as_os_str().to_os_string());
+    (git.to_path_buf(), args)
+}
+
+/// R6：解锁附属工作区：`git worktree unlock -- <path>`。
+#[allow(dead_code)]
+pub fn worktree_unlock_command(
+    git: &Path,
+    root: &Path,
+    target: &Path,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("worktree"),
+        OsString::from("unlock"),
+        OsString::from("--"),
+        target.as_os_str().to_os_string(),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 /// 重命名本地分支：`git branch -m -- <old> <new>`（不加 -M，目标已存在时由 Git 拒绝）。
 pub fn rename_branch_command(
     git: &Path,
@@ -1160,6 +1272,7 @@ pub fn check_tag_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<O
     (git.to_path_buf(), args)
 }
 
+#[allow(dead_code)]
 pub fn create_tag_command(
     git: &Path,
     root: &Path,
@@ -1167,9 +1280,27 @@ pub fn create_tag_command(
     target: &str,
     message: &str,
 ) -> (PathBuf, Vec<OsString>) {
+    create_tag_command_with_sign(git, root, name, target, message, false)
+}
+
+/// R6：创建轻量、附注（`-a`）或签名（`-s`）标签。
+pub fn create_tag_command_with_sign(
+    git: &Path,
+    root: &Path,
+    name: &str,
+    target: &str,
+    message: &str,
+    sign: bool,
+) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.push(OsString::from("tag"));
-    if !message.trim().is_empty() {
+    if sign {
+        args.extend([
+            OsString::from("-s"),
+            OsString::from("-m"),
+            OsString::from(message),
+        ]);
+    } else if !message.trim().is_empty() {
         args.extend([
             OsString::from("-a"),
             OsString::from("-m"),
@@ -1205,6 +1336,26 @@ pub fn push_tag_command(
     args.extend([
         OsString::from("push"),
         OsString::from("--porcelain"),
+        OsString::from("--"),
+        OsString::from(remote),
+        OsString::from(format!("refs/tags/{name}")),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R6：受保护删除远程标签：`git push --porcelain --delete -- <remote> refs/tags/<name>`。
+#[allow(dead_code)]
+pub fn delete_remote_tag_command(
+    git: &Path,
+    root: &Path,
+    remote: &str,
+    name: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("push"),
+        OsString::from("--porcelain"),
+        OsString::from("--delete"),
         OsString::from("--"),
         OsString::from(remote),
         OsString::from(format!("refs/tags/{name}")),
@@ -1673,21 +1824,67 @@ fn stash_prefix(root: &Path) -> Vec<OsString> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn stash_push_command(
     git: &Path,
     root: &Path,
     include_untracked: bool,
     message: Option<&str>,
 ) -> (PathBuf, Vec<OsString>) {
+    stash_push_options_command(git, root, include_untracked, false, false, message, &[])
+}
+
+/// R3：支持局部路径（`:(literal)` 前缀防 pathspec magic）、`--staged` 与 `--keep-index` 的 `git stash push`。
+pub fn stash_push_options_command(
+    git: &Path,
+    root: &Path,
+    include_untracked: bool,
+    staged_only: bool,
+    keep_index: bool,
+    message: Option<&str>,
+    paths: &[String],
+) -> (PathBuf, Vec<OsString>) {
     let mut args = stash_prefix(root);
     args.extend([OsString::from("stash"), OsString::from("push")]);
-    if include_untracked {
-        args.push(OsString::from("--include-untracked"));
+    if staged_only {
+        args.push(OsString::from("--staged"));
+    } else {
+        if include_untracked {
+            args.push(OsString::from("--include-untracked"));
+        }
+        if keep_index {
+            args.push(OsString::from("--keep-index"));
+        }
     }
     if let Some(message) = message {
         args.push(OsString::from("-m"));
         args.push(OsString::from(message));
     }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        for path in paths {
+            let normalized = path.replace('\\', "/");
+            args.push(OsString::from(format!(":(literal){normalized}")));
+        }
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R3：从指定 `stash@{index}` 创建并切换到新分支：`git stash branch <branch> <stash_ref>`。
+#[allow(dead_code)]
+pub fn stash_branch_command(
+    git: &Path,
+    root: &Path,
+    branch_name: &str,
+    stash_ref: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = stash_prefix(root);
+    args.extend([
+        OsString::from("stash"),
+        OsString::from("branch"),
+        OsString::from(branch_name),
+        OsString::from(stash_ref),
+    ]);
     (git.to_path_buf(), args)
 }
 
@@ -1878,6 +2075,29 @@ pub fn merge_ff_only_command(git: &Path, root: &Path, branch: &str) -> (PathBuf,
         OsString::from("--no-edit"),
         OsString::from("--"),
         OsString::from(branch),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R2：压缩合并（Squash Merge）：将来源分支的净改动汇总到当前分支暂存区，不自动创建提交。
+pub fn merge_squash_command(git: &Path, root: &Path, branch: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("merge"),
+        OsString::from("--squash"),
+        OsString::from("--"),
+        OsString::from(branch),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R2：安全中止冲突中的 Squash 合并：`git reset --merge HEAD`。
+pub fn reset_merge_head_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("reset"),
+        OsString::from("--merge"),
+        OsString::from("HEAD"),
     ]);
     (git.to_path_buf(), args)
 }
@@ -2380,6 +2600,111 @@ pub fn reset_keep_command(git: &Path, root: &Path, target: &str) -> (PathBuf, Ve
         OsString::from("--keep"),
         OsString::from(target),
     ]);
+    (git.to_path_buf(), args)
+}
+
+/// R1：受保护任意提交重置（`--soft` / `--mixed` / `--hard`）。
+/// 与 `reset_soft_command`（撤销最近提交）及 `reset_keep_command`（操作记录恢复）严格独立。
+#[allow(dead_code)]
+pub fn reset_branch_command(
+    git: &Path,
+    root: &Path,
+    mode: crate::model::ResetMode,
+    target: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("reset"),
+        OsString::from(mode.as_flag()),
+        OsString::from(target),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R7：导出工作区或暂存区未提交改动为标准 Unified Diff 补丁（含 `--binary`）。
+#[allow(dead_code)]
+pub fn export_worktree_patch_command(
+    git: &Path,
+    root: &Path,
+    staged_only: bool,
+    has_head: bool,
+    paths: &[PathBuf],
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("diff"),
+        OsString::from("--binary"),
+        OsString::from("--no-color"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+    ]);
+    if staged_only {
+        args.push(OsString::from("--cached"));
+    } else if has_head {
+        args.push(OsString::from("HEAD"));
+    } else {
+        args.push(OsString::from("--cached"));
+    }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        for path in paths {
+            args.push(path.as_os_str().to_os_string());
+        }
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R7：导出单个提交为标准 mailbox/format-patch 格式补丁（stdout 输出，含 `--binary`）。
+#[allow(dead_code)]
+pub fn format_patch_single_command(
+    git: &Path,
+    root: &Path,
+    oid: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("format-patch"),
+        OsString::from("-1"),
+        OsString::from("--stdout"),
+        OsString::from("--binary"),
+        OsString::from(oid),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R7：只读统计补丁涉及的文件清单与增删行数（stdin 传入补丁文本）。
+#[allow(dead_code)]
+pub fn apply_patch_numstat_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("apply"),
+        OsString::from("--numstat"),
+        OsString::from("-z"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R7：预检或应用补丁（工作区、`--index` 或 `--3way`，stdin 传入补丁文本）。
+#[allow(dead_code)]
+pub fn apply_patch_command(
+    git: &Path,
+    root: &Path,
+    mode: crate::model::PatchApplyMode,
+    check: bool,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, check);
+    args.extend([
+        OsString::from("apply"),
+        OsString::from("--whitespace=nowarn"),
+    ]);
+    if check {
+        args.push(OsString::from("--check"));
+    }
+    match mode {
+        crate::model::PatchApplyMode::Worktree => {}
+        crate::model::PatchApplyMode::Index => args.push(OsString::from("--index")),
+        crate::model::PatchApplyMode::ThreeWay => args.push(OsString::from("--3way")),
+    }
     (git.to_path_buf(), args)
 }
 
@@ -2990,5 +3315,127 @@ mod tests {
         assert!(tpl
             .windows(5)
             .any(|w| w[0] == "config" && w[1] == "--get" && w[2] == "--path" && w[3] == "--" && w[4] == "commit.template"));
+    }
+
+    #[test]
+    fn t2_core_git_commands_preserve_safety_invariants() {
+        let git = Path::new("git");
+        let root = Path::new("/repo");
+        let target = "0123456789abcdef0123456789abcdef01234567";
+
+        // R1: reset_branch_command is independent and supports soft/mixed/hard;
+        // reset_soft_command and reset_keep_command remain untouched.
+        assert!(reset_branch_command(git, root, crate::model::ResetMode::Soft, target)
+            .1
+            .windows(3)
+            .any(|w| w[0] == "reset" && w[1] == "--soft" && w[2] == target));
+        assert!(reset_branch_command(git, root, crate::model::ResetMode::Mixed, target)
+            .1
+            .windows(3)
+            .any(|w| w[0] == "reset" && w[1] == "--mixed" && w[2] == target));
+        assert!(reset_branch_command(git, root, crate::model::ResetMode::Hard, target)
+            .1
+            .windows(3)
+            .any(|w| w[0] == "reset" && w[1] == "--hard" && w[2] == target));
+
+        // R2: merge --squash and reset --merge HEAD.
+        let squash = merge_squash_command(git, root, "feature").1;
+        assert!(squash
+            .windows(4)
+            .any(|w| w[0] == "merge" && w[1] == "--squash" && w[2] == "--" && w[3] == "feature"));
+        let abort_squash = reset_merge_head_command(git, root).1;
+        assert!(abort_squash
+            .windows(3)
+            .any(|w| w[0] == "reset" && w[1] == "--merge" && w[2] == "HEAD"));
+
+        // R3: stash push with :(literal) paths, --staged, --keep-index, and stash branch.
+        let partial = stash_push_options_command(
+            git,
+            root,
+            false,
+            false,
+            true,
+            Some("wip"),
+            &["dir\\file[1].txt".to_string()],
+        )
+        .1;
+        assert!(partial.iter().any(|a| a == "--keep-index"));
+        assert!(!partial.iter().any(|a| a == "--staged"));
+        assert!(partial
+            .windows(2)
+            .any(|w| w[0] == "--" && w[1] == ":(literal)dir/file[1].txt"));
+        let staged = stash_push_options_command(git, root, true, true, true, None, &[]).1;
+        assert!(staged.iter().any(|a| a == "--staged"));
+        assert!(!staged.iter().any(|a| a == "--include-untracked"));
+        assert!(!staged.iter().any(|a| a == "--keep-index"));
+        let sb = stash_branch_command(git, root, "from-stash", "stash@{2}").1;
+        assert!(sb
+            .windows(4)
+            .any(|w| w[0] == "stash" && w[1] == "branch" && w[2] == "from-stash" && w[3] == "stash@{2}"));
+
+        // R4: commit_command_with_options flags.
+        let opts = crate::model::CommitOptions {
+            signoff: true,
+            gpg_sign: crate::model::CommitGpgSign::Sign,
+            allow_empty: true,
+            no_verify: true,
+        };
+        let commit_args = commit_command_with_options(git, root, "msg", &opts).1;
+        for flag in ["--signoff", "-S", "--allow-empty", "--no-verify"] {
+            assert!(commit_args.iter().any(|a| a == flag), "missing {flag}");
+        }
+        let no_sign_opts = crate::model::CommitOptions {
+            gpg_sign: crate::model::CommitGpgSign::NoSign,
+            ..Default::default()
+        };
+        assert!(commit_command_with_options(git, root, "msg", &no_sign_opts)
+            .1
+            .iter()
+            .any(|a| a == "--no-gpg-sign"));
+
+        // R6: signed tag, remote tag delete, worktree modes/prune/lock/unlock.
+        let signed_tag = create_tag_command_with_sign(git, root, "v1.0", "HEAD", "signed", true).1;
+        assert!(signed_tag
+            .windows(3)
+            .any(|w| w[0] == "-s" && w[1] == "-m" && w[2] == "signed"));
+        let del_remote_tag = delete_remote_tag_command(git, root, "origin", "v1.0").1;
+        assert!(del_remote_tag
+            .windows(5)
+            .any(|w| w[0] == "push" && w[1] == "--porcelain" && w[2] == "--delete" && w[3] == "--" && w[4] == "origin"));
+        assert_eq!(del_remote_tag.last().unwrap(), "refs/tags/v1.0");
+        let wt_existing = worktree_add_existing_command(git, root, Path::new("/wt"), "main").1;
+        assert!(wt_existing
+            .windows(4)
+            .any(|w| w[0] == "worktree" && w[1] == "add" && w[2] == "--" && w[3] == "/wt"));
+        let wt_detach = worktree_add_detach_command(git, root, Path::new("/wt"), target).1;
+        assert!(wt_detach.iter().any(|a| a == "--detach"));
+        assert!(worktree_prune_command(git, root, true)
+            .1
+            .iter()
+            .any(|a| a == "--dry-run"));
+        assert!(worktree_lock_command(git, root, Path::new("/wt"), Some("hold"))
+            .1
+            .windows(2)
+            .any(|w| w[0] == "--reason" && w[1] == "hold"));
+        assert!(worktree_unlock_command(git, root, Path::new("/wt"))
+            .1
+            .windows(3)
+            .any(|w| w[0] == "worktree" && w[1] == "unlock" && w[2] == "--"));
+
+        // R7: patch export and apply commands.
+        let exp = export_worktree_patch_command(git, root, false, true, &[PathBuf::from("a.txt")]).1;
+        assert!(exp.iter().any(|a| a == "--binary"));
+        assert!(exp.iter().any(|a| a == "HEAD"));
+        assert_eq!(exp.last().unwrap(), "a.txt");
+        let fp = format_patch_single_command(git, root, target).1;
+        assert!(fp
+            .windows(5)
+            .any(|w| w[0] == "format-patch" && w[1] == "-1" && w[2] == "--stdout" && w[3] == "--binary" && w[4] == target));
+        let apply_idx = apply_patch_command(git, root, crate::model::PatchApplyMode::Index, true).1;
+        assert!(apply_idx.iter().any(|a| a == "--check"));
+        assert!(apply_idx.iter().any(|a| a == "--index"));
+        let apply_3w = apply_patch_command(git, root, crate::model::PatchApplyMode::ThreeWay, false).1;
+        assert!(apply_3w.iter().any(|a| a == "--3way"));
+        assert!(!apply_3w.iter().any(|a| a == "--check"));
     }
 }

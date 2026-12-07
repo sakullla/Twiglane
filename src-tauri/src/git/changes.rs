@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 use crate::git::command::{
-    add_command, apply_cached_command, apply_worktree_command, cat_blob_command, commit_command,
-    file_diff_command, head_command, identity_command, ls_files_command, restore_staged_command,
-    status_command, unstage_unborn_command,
+    add_command, apply_cached_command, apply_worktree_command, cat_blob_command,
+    commit_command_with_options, file_diff_command, head_command, identity_command,
+    ls_files_command, restore_staged_command, status_command, unstage_unborn_command,
 };
 use crate::git::ops::{
     canonical_existing, git_failure, repo_key, require_git, run_git, safe_relative,
@@ -18,8 +18,8 @@ use crate::git::patch::{
 use crate::git::runner::ProcessOutput;
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
-    CommitResult, DiffContextSlice, DiffLineSelection, DiffResponse, FileChange, StatusSnapshot,
-    MAX_DRAFT_CHARS,
+    CommitOptions, CommitResult, DiffContextSlice, DiffLineSelection, DiffResponse, FileChange,
+    StatusSnapshot, MAX_DRAFT_CHARS,
 };
 use crate::redact::{redact_error_text, reject_secret_draft};
 
@@ -925,6 +925,27 @@ pub async fn commit_index(
     generation: u64,
     request_id: u64,
 ) -> Result<CommitResult, AppError> {
+    commit_index_with_options(
+        backend,
+        path,
+        message,
+        &CommitOptions::default(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R4：支持 `--signoff`、`-S`/`--no-gpg-sign`、`--allow-empty`、`--no-verify` 的提交写入。
+#[allow(dead_code)]
+pub async fn commit_index_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    message: &str,
+    options: &CommitOptions,
+    generation: u64,
+    request_id: u64,
+) -> Result<CommitResult, AppError> {
     if message.trim().is_empty() {
         return Err(AppError::new(
             "empty_message",
@@ -954,7 +975,7 @@ pub async fn commit_index(
         .filter(|file| file.staged != crate::model::ChangeKind::None)
         .map(|file| file.path.clone())
         .collect();
-    if files.is_empty() {
+    if files.is_empty() && !options.allow_empty {
         return Err(AppError::new(
             "empty_index",
             "暂存区是空的，没有可以提交的内容。说明草稿未改动。",
@@ -962,7 +983,7 @@ pub async fn commit_index(
     }
     ensure_identity(backend, &git.path, &root, status.generation).await?;
     ensure_no_index_lock(&root)?;
-    let (program, args) = commit_command(&git.path, &root, message);
+    let (program, args) = commit_command_with_options(&git.path, &root, message, options);
     let scheduled = run_git(
         backend,
         &repo_key(&root),
@@ -974,7 +995,10 @@ pub async fn commit_index(
     )
     .await?;
     if scheduled.output.exit_code != 0 {
-        return Err(classify_commit(&root, &scheduled.output).with_generation(scheduled.generation));
+        return Err(
+            classify_commit_with_options(&root, &scheduled.output, options.no_verify)
+                .with_generation(scheduled.generation),
+        );
     }
     let _ = backend.store.save_draft(&repo_key(&root), "");
     let head = settle_read!(backend, &root, scheduled.generation, |current| {
@@ -1016,10 +1040,14 @@ pub async fn commit_index(
         .name
         .clone()
         .unwrap_or_else(|| "当前 HEAD".to_string());
-    let summary = format!(
-        "已在 {branch} 创建本地提交，包含 {} 个文件，没有推送。",
-        files.len()
-    );
+    let summary = if files.is_empty() {
+        format!("已在 {branch} 创建空提交，没有推送。")
+    } else {
+        format!(
+            "已在 {branch} 创建本地提交，包含 {} 个文件，没有推送。",
+            files.len()
+        )
+    };
     Ok(CommitResult {
         oid,
         generation: snapshot.generation,
@@ -1406,7 +1434,11 @@ fn classify_write(code: &str, output: &ProcessOutput, fallback: &str) -> AppErro
     git_failure(code, output, fallback)
 }
 
-fn classify_commit(root: &Path, output: &ProcessOutput) -> AppError {
+fn classify_commit_with_options(
+    root: &Path,
+    output: &ProcessOutput,
+    no_verify: bool,
+) -> AppError {
     let detail = redact_error_text(command_text(output).trim());
     if is_identity_error(&detail) {
         return identity_error(&detail);
@@ -1420,9 +1452,11 @@ fn classify_commit(root: &Path, output: &ProcessOutput) -> AppError {
     if is_signing_failure(&detail) {
         return signing_error(&detail, "说明和已暂存内容都还保留。");
     }
-    let hook = detail.to_ascii_lowercase().contains("hook")
-        || hook_executable(root, "pre-commit")
-        || hook_executable(root, "commit-msg");
+    // 启用 `--no-verify` 时 Git 已跳过 pre-commit/commit-msg，绝不能因钩子文件存在而误判为 hook_rejected。
+    let hook = !no_verify
+        && (detail.to_ascii_lowercase().contains("hook")
+            || hook_executable(root, "pre-commit")
+            || hook_executable(root, "commit-msg"));
     if hook {
         let reason = if detail.is_empty() {
             "提交钩子拒绝了这次提交。".to_string()
@@ -1494,15 +1528,20 @@ pub(crate) fn classify_amend(root: &Path, output: &ProcessOutput) -> AppError {
 /// Git 在钩子通过之后才签名，所以要先于钩子判定，避免把签名失败说成钩子拒绝。
 pub(crate) fn is_signing_failure(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    let write_failed =
-        lower.contains("failed to write commit object") || detail.contains("无法写提交对象");
+    let write_failed = lower.contains("failed to write commit object")
+        || detail.contains("无法写提交对象")
+        || lower.contains("unable to sign the tag")
+        || lower.contains("failed to sign the tag");
     lower.contains("gpg failed to sign")
         || lower.contains("failed to sign the data")
+        || lower.contains("unable to sign the tag")
+        || lower.contains("failed to sign the tag")
         || lower.contains("couldn't load public key")
         || lower.contains("user.signingkey")
         || lower.contains("signing key")
         || lower.contains("ssh-keygen")
         || detail.contains("无法为数据签名")
+        || detail.contains("无法对标签签名")
         || (write_failed
             && (lower.contains("gpg")
                 || lower.contains("sign")
@@ -3344,5 +3383,130 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(stale_err.code, "stale");
+    }
+
+    #[tokio::test]
+    async fn commit_options_support_signoff_allow_empty_no_verify_and_accurate_error_classification() {
+        let fixture = crate::test_support::git_fixture("commit-options-r4");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Ada Lovelace"]);
+        git(&repo, &["config", "user.email", "ada@example.com"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        let (path, gen) = open_repo(&backend, &repo).await;
+
+        // Default commit on empty index is rejected with empty_index.
+        let empty_err = commit_index_with_options(
+            &backend,
+            &path,
+            "should fail",
+            &CommitOptions::default(),
+            gen,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err.code, "empty_index");
+
+        // --allow-empty + --signoff succeeds on empty index and adds Signed-off-by trailer.
+        let empty_ok = commit_index_with_options(
+            &backend,
+            &path,
+            "chore: empty signoff",
+            &CommitOptions {
+                signoff: true,
+                allow_empty: true,
+                ..Default::default()
+            },
+            gen,
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(empty_ok.files.is_empty());
+        let body = String::from_utf8_lossy(
+            &Command::new(crate::test_support::system_git())
+                .current_dir(&repo)
+                .args(["log", "-1", "--format=%B"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned();
+        assert!(
+            body.contains("Signed-off-by: ") && body.contains("<") && body.contains(">"),
+            "body was: {body}"
+        );
+
+        // Install an always-failing pre-commit hook.
+        let hook_path = repo.join(".git/hooks/pre-commit");
+        fs::write(&hook_path, "#!/bin/sh\necho 'blocked by hook' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        // Without --no-verify, classify_commit_with_options classifies as hook_rejected.
+        let fake_fail = ProcessOutput {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: b"unrelated failure".to_vec(),
+            stdout_truncated: false,
+        };
+        assert_eq!(
+            classify_commit_with_options(&repo, &fake_fail, false).code,
+            "hook_rejected"
+        );
+        // With --no-verify active, hook presence must NOT misclassify as hook_rejected!
+        assert_eq!(
+            classify_commit_with_options(&repo, &fake_fail, true).code,
+            "commit_failed"
+        );
+
+        // Real git commit with --no-verify bypasses the failing pre-commit hook.
+        fs::write(repo.join("a.txt"), "bypassed\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        let bypassed = commit_index_with_options(
+            &backend,
+            &path,
+            "feat: bypass hook",
+            &CommitOptions {
+                no_verify: true,
+                ..Default::default()
+            },
+            empty_ok.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bypassed.files, vec!["a.txt"]);
+
+        // Forced -S with missing gpg.program returns signing_failed and keeps staged changes.
+        git(&repo, &["config", "gpg.program", "twiglane-nonexistent-gpg-bin"]);
+        fs::write(repo.join("a.txt"), "signed-attempt\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        let sign_err = commit_index_with_options(
+            &backend,
+            &path,
+            "feat: sign fail",
+            &CommitOptions {
+                gpg_sign: crate::model::CommitGpgSign::Sign,
+                no_verify: true,
+                ..Default::default()
+            },
+            bypassed.generation,
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sign_err.code, "signing_failed");
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "signed-attempt\n");
     }
 }

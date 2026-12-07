@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::AppError;
+use crate::git::advice::{classify_problem, problem_error};
 use crate::git::changes::response_from_diff;
 use crate::git::command::{
-    any_commit_command, commit_detail_command, commit_diff_command, commit_header_command,
-    commit_numstat_command, commit_object_command, commit_signature_command, diff_tree_command,
-    history_details_command, history_log_command, ignored_files_command, line_history_command,
-    local_branch_names_command, ref_labels_command, rev_parse_command, show_current_branch_command,
-    stash_apply_command, stash_drop_command, stash_list_command, stash_push_command,
-    status_command, unpushed_tips_command, verify_local_branch_command, HistoryLog, EMPTY_TREE_OID,
-    HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
+    any_commit_command, check_branch_command, commit_detail_command, commit_diff_command,
+    commit_header_command, commit_numstat_command, commit_object_command, commit_signature_command,
+    diff_tree_command, history_details_command, history_log_command, ignored_files_command,
+    line_history_command, local_branch_names_command, ref_labels_command, rev_parse_command,
+    show_current_branch_command, stash_apply_command, stash_branch_command, stash_drop_command,
+    stash_list_command, stash_push_options_command, status_command, unpushed_tips_command,
+    verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
+    LINE_HISTORY_MARKER,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -28,8 +30,8 @@ use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard
 use crate::model::{
     ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffLine, FileHistoryPage,
     HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResolvedRevision,
-    StashApplyResult, StashDetail, StashFileChange, StashPreview, StashRecord, StashSaveResult,
-    StashState, StatusSnapshot,
+    StashApplyResult, StashBranchResult, StashDetail, StashFileChange, StashOptions, StashPreview,
+    StashRecord, StashSaveResult, StashState, StatusSnapshot,
 };
 use crate::redact::contains_secret;
 
@@ -1054,17 +1056,32 @@ pub async fn stash_state(
     generation: u64,
     request_id: u64,
 ) -> Result<StashState, AppError> {
-    let root = repo_root(path)?;
-    let git = require_git(backend).await?;
-    load_stash_state(
+    stash_state_with_options(
         backend,
-        &root,
-        &git.path,
-        include_untracked,
+        path,
+        &StashOptions {
+            include_untracked,
+            ..Default::default()
+        },
         generation,
         request_id,
     )
     .await
+}
+
+/// R3：支持局部路径、`--staged` 与 `--keep-index` 的临时保存状态与范围预览。
+#[allow(dead_code)]
+pub async fn stash_state_with_options(
+    backend: &Backend,
+    path: &str,
+    options: &StashOptions,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashState, AppError> {
+    let options = validate_stash_options(options)?;
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    load_stash_state(backend, &root, &git.path, &options, generation, request_id).await
 }
 
 pub async fn save_stash(
@@ -1075,6 +1092,31 @@ pub async fn save_stash(
     generation: u64,
     request_id: u64,
 ) -> Result<StashSaveResult, AppError> {
+    save_stash_with_options(
+        backend,
+        path,
+        &StashOptions {
+            include_untracked,
+            ..Default::default()
+        },
+        message,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R3：支持局部路径（`:(literal)`）、`--staged` 与 `--keep-index` 的临时保存写入。
+#[allow(dead_code)]
+pub async fn save_stash_with_options(
+    backend: &Backend,
+    path: &str,
+    options: &StashOptions,
+    message: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashSaveResult, AppError> {
+    let options = validate_stash_options(options)?;
     let root = repo_root(path)?;
     ensure_no_index_lock(&root)?;
     let message = normalize_stash_message(message)?;
@@ -1088,7 +1130,7 @@ pub async fn save_stash(
         backend,
         &git.path,
         &root,
-        include_untracked,
+        &options,
         message.as_deref(),
     )
     .await;
@@ -1096,6 +1138,15 @@ pub async fn save_stash(
     let (before, pushed) = outcome.map_err(|error| attach_generation(error, generation))?;
     if pushed.exit_code != 0 {
         let text = command_text(&pushed).to_ascii_lowercase();
+        if options.staged_only
+            && (text.contains("unknown option") || text.contains("usage: git stash"))
+        {
+            return Err(AppError::new(
+                "git_unsupported",
+                "当前系统 Git 版本不支持 --staged（需要 Git 2.35 或更高版本），未保存改动。",
+            )
+            .with_generation(generation));
+        }
         if text.contains("no local changes") {
             return Err(AppError::new("stash_empty", before.summary).with_generation(generation));
         }
@@ -1104,11 +1155,15 @@ pub async fn save_stash(
                 .with_generation(generation),
         );
     }
+    let refresh_options = StashOptions {
+        include_untracked: options.include_untracked,
+        ..Default::default()
+    };
     let state = settle_read!(backend, &root, generation, |current| load_stash_state(
         backend,
         &root,
         &git.path,
-        include_untracked,
+        &refresh_options,
         current,
         internal_request_id(),
     )
@@ -1123,6 +1178,57 @@ pub async fn save_stash(
         })?;
     let note = format!("已按保存前的范围完成临时保存。{}", before.summary);
     Ok(StashSaveResult { oid, note, state })
+}
+
+/// R3：从指定 Stash 记录新建分支并切换应用（`git stash branch <branch> stash@{index}`）。
+#[allow(dead_code)]
+pub async fn stash_branch(
+    backend: &Backend,
+    path: &str,
+    oid: &str,
+    branch_name: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashBranchResult, AppError> {
+    let root = repo_root(path)?;
+    ensure_no_index_lock(&root)?;
+    let oid = validate_oid(oid)?;
+    let branch_name = validate_stash_branch_name(branch_name)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("stash", &repo_key(&root)))?;
+    let mut guard = stash_lock(backend, &root, generation, request_id).await?;
+    let outcome =
+        stash_branch_in_guard(&mut guard, backend, &git.path, &root, &oid, &branch_name).await;
+    let generation = guard.finish();
+    let result = outcome.map_err(|error| attach_generation(error, generation))?;
+    let snapshot = settle_read!(backend, &root, generation, |current| read_status(
+        backend,
+        &root,
+        current,
+        internal_request_id(),
+    )
+    .await)?;
+    let note = if result.conflicted {
+        format!(
+            "已创建并切换到分支 {branch_name}，但应用临时保存时发生冲突，原临时保存记录已保留。请在改动视图处理冲突。"
+        )
+    } else if result.kept {
+        format!("已创建并切换到分支 {branch_name}，临时保存记录仍保留。")
+    } else {
+        format!("已从临时保存创建并切换到分支 {branch_name}，原临时保存记录已按 Git 语义移除。")
+    };
+    Ok(StashBranchResult {
+        generation: snapshot.generation,
+        oid,
+        branch: branch_name,
+        kept: result.kept,
+        conflicted: result.conflicted,
+        conflict_paths: result.conflict_paths,
+        note,
+        snapshot,
+    })
 }
 
 pub async fn apply_stash(
@@ -1215,11 +1321,12 @@ pub async fn delete_stash(
     let outcome = delete_in_guard(&mut guard, &git.path, &root, &oid).await;
     let generation = guard.finish();
     outcome.map_err(|error| attach_generation(error, generation))?;
+    let refresh_options = StashOptions::default();
     settle_read!(backend, &root, generation, |current| load_stash_state(
         backend,
         &root,
         &git.path,
-        false,
+        &refresh_options,
         current,
         internal_request_id(),
     )
@@ -2226,7 +2333,7 @@ async fn load_stash_state(
     backend: &Backend,
     root: &Path,
     git: &Path,
-    include_untracked: bool,
+    options: &StashOptions,
     generation: u64,
     request_id: u64,
 ) -> Result<StashState, AppError> {
@@ -2240,11 +2347,10 @@ async fn load_stash_state(
     )
     .await?;
     let (ignored, generation) = ignored_paths(backend, root, git, snapshot.generation).await?;
-    let (tracked, untracked) = classify_changes(&snapshot);
-    let blocked = snapshot.files.iter().any(|file| file.unmerged);
+    let preview = build_preview_from_snapshot(&snapshot, &ignored, options);
     Ok(StashState {
         generation,
-        preview: build_preview(&tracked, &untracked, &ignored, include_untracked, blocked),
+        preview,
         records,
         snapshot,
     })
@@ -2308,7 +2414,7 @@ async fn save_in_guard(
     backend: &Backend,
     git: &Path,
     root: &Path,
-    include_untracked: bool,
+    options: &StashOptions,
     message: Option<&str>,
 ) -> Result<(StashPreview, ProcessOutput), AppError> {
     let snapshot = status_in_guard(guard, backend, git, root).await?;
@@ -2319,12 +2425,20 @@ async fn save_in_guard(
         ));
     }
     let ignored = ignored_in_guard(guard, git, root).await?;
-    let (tracked, untracked) = classify_changes(&snapshot);
-    let preview = build_preview(&tracked, &untracked, &ignored, include_untracked, false);
+    let preview = build_preview_from_snapshot(&snapshot, &ignored, options);
     if !preview.can_save {
         return Err(AppError::new("stash_empty", preview.summary));
     }
-    let (program, args) = stash_push_command(git, root, include_untracked, message);
+    let effective_paths = expand_stash_paths(&snapshot, &options.paths);
+    let (program, args) = stash_push_options_command(
+        git,
+        root,
+        options.include_untracked,
+        options.staged_only,
+        options.keep_index,
+        message,
+        &effective_paths,
+    );
     let output = guard
         .run(CommandSpec {
             program,
@@ -2336,6 +2450,115 @@ async fn save_in_guard(
         })
         .await?;
     Ok((preview, output))
+}
+
+struct StashBranchOutcome {
+    kept: bool,
+    conflicted: bool,
+    conflict_paths: Vec<String>,
+}
+
+async fn stash_branch_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    backend: &Backend,
+    git: &Path,
+    root: &Path,
+    oid: &str,
+    branch_name: &str,
+) -> Result<StashBranchOutcome, AppError> {
+    let (program, args) = check_branch_command(git, root, branch_name);
+    let checked = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if checked.exit_code != 0 {
+        return Err(AppError::new(
+            "branch_invalid",
+            "分支名称无效，未创建分支，临时保存记录保持不变。",
+        ));
+    }
+    let (program, args) = verify_local_branch_command(git, root, branch_name);
+    let exists = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if exists.exit_code == 0 {
+        return Err(AppError::new(
+            "branch_duplicate",
+            "已有同名本地分支，未创建分支，临时保存记录保持不变。",
+        ));
+    }
+    let records = stash_records_in_guard(guard, git, root).await?;
+    let Some(index) = records.iter().position(|record| record.oid == oid) else {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存（可能已过期或被删除），未创建分支。",
+        ));
+    };
+    let stash_ref = format!("stash@{{{index}}}");
+    let (program, args) = rev_parse_command(git, root, &stash_ref);
+    let resolved = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if resolved.exit_code != 0 || normalized_oid(&resolved.stdout) != oid {
+        return Err(AppError::new(
+            "stash_identity",
+            "这条记录的身份已经变化，未创建分支，临时保存记录保持不变。",
+        ));
+    }
+    let before = status_in_guard(guard, backend, git, root).await?;
+    let before_unmerged = unmerged_path_set(&before);
+    let (program, args) = stash_branch_command(git, root, branch_name, &stash_ref);
+    let output = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await?;
+    let after = status_in_guard(guard, backend, git, root).await?;
+    let after_records = stash_records_in_guard(guard, git, root).await?;
+    let switched = after.branch.name.as_deref() == Some(branch_name);
+    let conflict_paths = new_unmerged_paths(&after, &before_unmerged);
+    let kept = after_records.iter().any(|record| record.oid == oid);
+    if output.exit_code != 0 && (!switched || conflict_paths.is_empty()) {
+        let text = command_text(&output);
+        if let Some(problem) = classify_problem(&text) {
+            return Err(problem_error(problem, &text));
+        }
+        return Err(git_failure(
+            "stash_branch_failed",
+            &output,
+            "无法从临时保存创建分支，原分支与临时保存记录应保持不变。",
+        ));
+    }
+    Ok(StashBranchOutcome {
+        kept,
+        conflicted: !conflict_paths.is_empty(),
+        conflict_paths,
+    })
 }
 
 struct StashApplyAttempt {
@@ -3350,47 +3573,203 @@ fn diff_paths(file: &CommitFileChange, requested: &Path) -> Result<Vec<PathBuf>,
     Ok(paths)
 }
 
-fn classify_changes(snapshot: &StatusSnapshot) -> (Vec<String>, Vec<String>) {
-    let mut tracked = Vec::new();
-    let mut untracked = Vec::new();
-    for file in &snapshot.files {
-        if file.untracked {
-            untracked.push(file.path.clone());
-        } else if file.staged != ChangeKind::None || file.unstaged != ChangeKind::None {
-            tracked.push(file.path.clone());
+fn validate_stash_options(options: &StashOptions) -> Result<StashOptions, AppError> {
+    if options.staged_only && options.include_untracked {
+        return Err(AppError::new(
+            "stash_options_conflict",
+            "「仅保存已暂存改动（--staged）」不能与「包含未跟踪文件」同时使用。",
+        ));
+    }
+    if options.staged_only && options.keep_index {
+        return Err(AppError::new(
+            "stash_options_conflict",
+            "「仅保存已暂存改动（--staged）」不能与「保留已暂存改动（--keep-index）」同时使用。",
+        ));
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &options.paths {
+        let relative = safe_relative(raw)?;
+        let normalized = relative.to_string_lossy().replace('\\', "/");
+        if seen.insert(normalized.clone()) {
+            paths.push(normalized);
         }
     }
-    (tracked, untracked)
+    Ok(StashOptions {
+        include_untracked: options.include_untracked,
+        staged_only: options.staged_only,
+        keep_index: options.keep_index,
+        paths,
+    })
 }
 
-fn build_preview(
-    tracked: &[String],
-    untracked: &[String],
+fn validate_stash_branch_name(name: &str) -> Result<String, AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Err(AppError::new(
+            "branch_invalid",
+            "分支名称无效，未创建分支，临时保存记录保持不变。",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn matches_selected_stash_path(file: &crate::model::FileChange, selected: &[String]) -> bool {
+    if selected.is_empty() {
+        return true;
+    }
+    let path = file.path.replace('\\', "/");
+    let original = file
+        .original_path
+        .as_deref()
+        .map(|orig| orig.replace('\\', "/"));
+    selected
+        .iter()
+        .any(|item| item == &path || original.as_deref() == Some(item.as_str()))
+}
+
+fn expand_stash_paths(snapshot: &StatusSnapshot, selected: &[String]) -> Vec<String> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in selected {
+        if seen.insert(path.clone()) {
+            out.push(path.clone());
+        }
+    }
+    for file in &snapshot.files {
+        if matches_selected_stash_path(file, selected) {
+            if let Some(orig) = file.original_path.as_deref() {
+                let normalized = orig.replace('\\', "/");
+                if seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_preview_from_snapshot(
+    snapshot: &StatusSnapshot,
     ignored: &[String],
-    include_untracked: bool,
-    blocked: bool,
+    options: &StashOptions,
 ) -> StashPreview {
+    let mut tracked = Vec::new();
+    let mut staged = Vec::new();
+    let mut untracked = Vec::new();
+    let blocked = snapshot.files.iter().any(|file| file.unmerged);
+    for file in &snapshot.files {
+        if !matches_selected_stash_path(file, &options.paths) {
+            continue;
+        }
+        if file.untracked {
+            untracked.push(file.path.clone());
+        } else {
+            if file.staged != ChangeKind::None {
+                staged.push(file.path.clone());
+            }
+            if file.staged != ChangeKind::None || file.unstaged != ChangeKind::None {
+                tracked.push(file.path.clone());
+            }
+        }
+    }
+    let will_save: Vec<String> = if options.staged_only {
+        staged.clone()
+    } else {
+        let mut combined = tracked.clone();
+        if options.include_untracked {
+            combined.extend(untracked.iter().cloned());
+        }
+        combined
+    };
     let (can_save, summary) = if blocked {
         (
             false,
             "工作区有未解决冲突，不能临时保存。忽略文件也不会被保存。".to_string(),
         )
+    } else if options.staged_only {
+        let can_save = !staged.is_empty();
+        let summary = if can_save {
+            if options.paths.is_empty() {
+                format!(
+                    "将仅保存已暂存改动 {} 个（--staged），未暂存改动与未跟踪文件留在工作区。忽略文件 {} 个不会保存。",
+                    staged.len(),
+                    ignored.len()
+                )
+            } else {
+                format!(
+                    "将仅保存所选路径内的已暂存改动 {} 个（--staged），其余改动留在工作区。忽略文件 {} 个不会保存。",
+                    staged.len(),
+                    ignored.len()
+                )
+            }
+        } else if options.paths.is_empty() {
+            format!(
+                "暂存区为空，没有可按 --staged 保存的改动。忽略文件 {} 个不会保存。",
+                ignored.len()
+            )
+        } else {
+            format!(
+                "所选路径内没有已暂存改动，无法按 --staged 保存。忽略文件 {} 个不会保存。",
+                ignored.len()
+            )
+        };
+        (can_save, summary)
     } else {
-        scope_summary(
+        let (can_save, mut summary) = scope_summary(
             tracked.len(),
             untracked.len(),
             ignored.len(),
-            include_untracked,
-        )
+            options.include_untracked,
+        );
+        if !options.paths.is_empty() {
+            summary = if can_save {
+                format!(
+                    "仅限定在所选 {} 个路径内：将保存 {} 个文件。{}",
+                    options.paths.len(),
+                    will_save.len(),
+                    summary
+                )
+            } else {
+                format!(
+                    "所选 {} 个路径内没有可保存的改动。{}",
+                    options.paths.len(),
+                    summary
+                )
+            };
+        }
+        if options.keep_index && can_save {
+            summary.push_str("已暂存改动将保留在暂存区（--keep-index）。");
+        }
+        (can_save, summary)
     };
     StashPreview {
         tracked_count: tracked.len() as u32,
         untracked_count: untracked.len() as u32,
         ignored_count: ignored.len() as u32,
-        tracked_paths: take_paths(tracked, MAX_PREVIEW_PATHS),
-        untracked_paths: take_paths(untracked, MAX_PREVIEW_PATHS),
+        tracked_paths: take_paths(&tracked, MAX_PREVIEW_PATHS),
+        untracked_paths: take_paths(&untracked, MAX_PREVIEW_PATHS),
         ignored_paths: take_paths(ignored, MAX_IGNORED_NAMES),
-        include_untracked,
+        include_untracked: options.include_untracked,
+        staged_only: options.staged_only,
+        keep_index: options.keep_index,
+        staged_count: staged.len() as u32,
+        staged_paths: take_paths(&staged, MAX_PREVIEW_PATHS),
+        selected_paths: take_paths(&options.paths, MAX_PREVIEW_PATHS),
+        will_save_count: will_save.len() as u32,
+        will_save_paths: take_paths(&will_save, MAX_PREVIEW_PATHS),
         can_save,
         summary,
     }
@@ -6075,5 +6454,196 @@ mod tests {
         let lines = fallback_diff_lines(patch);
         let kinds: Vec<&str> = lines.iter().map(|line| line.kind.as_str()).collect();
         assert_eq!(kinds, vec!["hunk", "context", "del", "add", "nonewline"]);
+    }
+
+    #[tokio::test]
+    async fn stash_options_support_partial_literal_staged_keep_index_and_stash_branch() {
+        let fixture = crate::test_support::git_fixture("stash-r3-enhanced");
+        let root = fixture.repo("demo");
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("a[1].txt"), "a0\n").unwrap();
+        fs::write(root.join("b.txt"), "b0\n").unwrap();
+        git(&root, &["add", "--", "a[1].txt", "b.txt"]);
+        git(&root, &["commit", "-m", "base"]);
+
+        let backend = fixture.backend();
+        let path = repo_key(&root);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // Mutually exclusive combinations are rejected.
+        let conflict1 = stash_state_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                include_untracked: true,
+                staged_only: true,
+                keep_index: false,
+                paths: Vec::new(),
+            },
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict1.code, "stash_options_conflict");
+
+        let conflict2 = save_stash_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                include_untracked: false,
+                staged_only: true,
+                keep_index: true,
+                paths: Vec::new(),
+            },
+            "bad",
+            opened.generation,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict2.code, "stash_options_conflict");
+
+        // Partial stash on a file with pathspec magic characters (`a[1].txt`), leaving `b.txt` untouched.
+        fs::write(root.join("a[1].txt"), "a1\n").unwrap();
+        fs::write(root.join("b.txt"), "b1\n").unwrap();
+        let partial_opts = StashOptions {
+            paths: vec!["a[1].txt".to_string()],
+            ..Default::default()
+        };
+        let preview = stash_state_with_options(&backend, &path, &partial_opts, opened.generation, 4)
+            .await
+            .unwrap();
+        assert!(preview.preview.can_save);
+        assert_eq!(preview.preview.will_save_paths, vec!["a[1].txt"]);
+
+        let saved_partial = save_stash_with_options(
+            &backend,
+            &path,
+            &partial_opts,
+            "partial-a",
+            preview.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a[1].txt")).unwrap(), "a0\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b1\n");
+        let detail = stash_detail(
+            &backend,
+            &path,
+            &saved_partial.oid,
+            saved_partial.state.generation,
+            6,
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.files.len(), 1);
+        assert_eq!(detail.files[0].path, "a[1].txt");
+
+        // --staged on empty index is rejected with stash_empty.
+        let empty_staged = save_stash_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                staged_only: true,
+                ..Default::default()
+            },
+            "empty-staged",
+            detail.generation,
+            7,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_staged.code, "stash_empty");
+
+        // --keep-index keeps staged change in index while stashing unstaged change.
+        fs::write(root.join("a[1].txt"), "a-staged\n").unwrap();
+        git(&root, &["add", "--", "a[1].txt"]);
+        // b.txt is still unstaged ("b1\n").
+        let keep_res = save_stash_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                keep_index: true,
+                ..Default::default()
+            },
+            "keep-index-test",
+            empty_staged.generation.unwrap_or(detail.generation),
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a[1].txt")).unwrap(), "a-staged\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b0\n");
+
+        // --staged saves only staged a[1].txt and leaves unstaged b.txt in worktree.
+        fs::write(root.join("b.txt"), "b-unstaged\n").unwrap();
+        let staged_res = save_stash_with_options(
+            &backend,
+            &path,
+            &StashOptions {
+                staged_only: true,
+                ..Default::default()
+            },
+            "staged-only-test",
+            keep_res.state.generation,
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a[1].txt")).unwrap(), "a0\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b-unstaged\n");
+        // Clean worktree before stash branch.
+        fs::write(root.join("b.txt"), "b0\n").unwrap();
+
+        // Duplicate branch name is rejected and stash record stays intact.
+        let dup_err = stash_branch(
+            &backend,
+            &path,
+            &saved_partial.oid,
+            "main",
+            staged_res.state.generation,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup_err.code, "branch_duplicate");
+
+        // Missing oid is rejected.
+        let missing_err = stash_branch(
+            &backend,
+            &path,
+            "000000000000000000000000000000000000dead",
+            "new-from-missing",
+            dup_err.generation.unwrap_or(staged_res.state.generation),
+            11,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, "stash_missing");
+
+        // Valid stash_branch creates and checks out the new branch, applies stash, and drops it per Git semantics.
+        let branched = stash_branch(
+            &backend,
+            &path,
+            &saved_partial.oid,
+            "from-partial-stash",
+            missing_err.generation.unwrap_or(staged_res.state.generation),
+            12,
+        )
+        .await
+        .unwrap();
+        assert_eq!(branched.branch, "from-partial-stash");
+        assert!(!branched.conflicted);
+        assert!(!branched.kept);
+        assert_eq!(branched.snapshot.branch.name.as_deref(), Some("from-partial-stash"));
+        assert_eq!(fs::read_to_string(root.join("a[1].txt")).unwrap(), "a1\n");
+        let remaining = stash_state(&backend, &path, false, branched.generation, 13)
+            .await
+            .unwrap();
+        assert!(remaining.records.iter().all(|r| r.oid != saved_partial.oid));
     }
 }

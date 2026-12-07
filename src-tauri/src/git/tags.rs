@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::error::{AppError, SyncEffect};
+use crate::error::AppError;
 use crate::git::advice::{classify_problem, problem_error};
+use crate::git::changes::is_signing_failure;
 use crate::git::command::{
-    check_tag_command, create_tag_command, delete_tag_command, ls_remote_tags_command,
-    push_tag_command, rev_parse_command, status_command, tag_list_command,
+    check_tag_command, create_tag_command_with_sign, delete_remote_tag_command, delete_tag_command,
+    ls_remote_tags_command, push_tag_command, rev_parse_command, status_command, tag_list_command,
 };
+use crate::git::credential::{sync_auth_env, HttpCredential};
 use crate::git::gate::action_key;
 use crate::git::ops::{
     canonical_existing, git_failure, repo_key, require_git, run_git, status_from_output,
@@ -15,7 +17,11 @@ use crate::git::ops::{
 };
 use crate::git::runner::{run_process, RunnerError};
 use crate::git::schedule::{internal_request_id, JobKind};
+use crate::git::sync::{
+    finish_push, remote_write_repo_env, settle_credential, sync_readback,
+};
 use crate::model::{GitActivityKind, RemoteTag, TagRecord, TagState};
+use crate::redact::redact_error_text;
 
 /// 网络不通时不等满通用的 Git 超时：列表早已显示，这里只决定状态多久变成“未知”。
 const REMOTE_TAG_TIMEOUT: Duration = Duration::from_secs(20);
@@ -81,6 +87,24 @@ pub async fn create_tag(
     generation: u64,
     request_id: u64,
 ) -> Result<TagState, AppError> {
+    create_tag_with_options(
+        backend, path, name, target, message, false, generation, request_id,
+    )
+    .await
+}
+
+/// R6：支持轻量、附注（`-a`）与签名（`-s`）标签创建，含签名错误分类。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn create_tag_with_options(
+    backend: &Backend,
+    path: &str,
+    name: &str,
+    target: &str,
+    message: &str,
+    sign: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<TagState, AppError> {
     let root = repo_root(path)?;
     let _guard = backend.actions.enter(action_key("tag", &repo_key(&root)))?;
     validate_tag_name(name)?;
@@ -110,7 +134,7 @@ pub async fn create_tag(
     if verified.output.exit_code != 0 {
         return Err(AppError::new("tag_target", "目标提交不存在或不是有效提交，未创建标签。").with_generation(verified.generation));
     }
-    let (program, args) = create_tag_command(&git.path, &root, name, target, message);
+    let (program, args) = create_tag_command_with_sign(&git.path, &root, name, target, message, sign);
     let scheduled = run_git(
         backend,
         &repo_key(&root),
@@ -171,6 +195,21 @@ pub async fn push_tag(
     generation: u64,
     request_id: u64,
 ) -> Result<TagState, AppError> {
+    push_tag_with_credential(backend, path, remote, name, generation, request_id, None).await
+}
+
+/// R6：推送标签，复用 `sync.rs` 的可取消远端调度与 HTTP(S) 凭据登录重试收尾。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn push_tag_with_credential(
+    backend: &Backend,
+    path: &str,
+    remote: &str,
+    name: &str,
+    generation: u64,
+    request_id: u64,
+    credential: Option<&HttpCredential>,
+) -> Result<TagState, AppError> {
+    let auth = sync_auth_env(credential)?;
     let root = repo_root(path)?;
     let _guard = backend.actions.enter(action_key("sync", &repo_key(&root)))?;
     validate_tag_name(name)?;
@@ -181,28 +220,123 @@ pub async fn push_tag(
         return Err(AppError::new("tag_missing", "这个标签已不存在，没有推送。").with_generation(current.generation));
     }
     let (program, args) = push_tag_command(&git.path, &root, remote, name);
-    let scheduled = run_git(
-        backend,
-        &repo_key(&root),
-        JobKind::Write,
-        internal_request_id(),
-        program,
-        args,
-        Some(current.generation),
-    )
-    .await?;
-    if scheduled.output.exit_code != 0 {
-        let error = tag_failure("tag_push_failed", &scheduled.output, scheduled.generation, "标签推送没有全部完成。");
-        return Err(if crate::git::sync::push_ref_updated(&scheduled.output) {
-            error.after_sync_effect(SyncEffect::PushRefsUpdated)
-        } else if scheduled.output.stdout_truncated {
-            error.after_unconfirmed_write()
-        } else {
-            error
-        });
+    let result = async {
+        let scheduled = remote_write_repo_env(
+            backend,
+            &root,
+            current.generation,
+            internal_request_id(),
+            program,
+            args,
+            auth,
+        )
+        .await?;
+        if scheduled.output.exit_code != 0 {
+            return Err(finish_push(
+                "tag_push_failed",
+                &scheduled,
+                "标签推送没有全部完成。",
+            ));
+        }
+        settle_read!(backend, &root, scheduled.generation, |current| load_tags(
+            backend,
+            &root,
+            current,
+            internal_request_id(),
+        )
+        .await)
+        .map_err(sync_readback)
     }
-    settle_read!(backend, &root, scheduled.generation, |current| load_tags(backend, &root, current, internal_request_id()).await)
-        .map_err(|error| error.after_sync_effect(SyncEffect::Completed))
+    .await;
+    settle_credential(backend, &root, credential, result).await
+}
+
+/// R6：受保护删除远程标签，可选同步删除本地同名标签；复用可取消远端调度与 HTTP(S) 登录收尾。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn delete_remote_tag(
+    backend: &Backend,
+    path: &str,
+    remote: &str,
+    name: &str,
+    delete_local: bool,
+    confirm: bool,
+    generation: u64,
+    request_id: u64,
+    credential: Option<&HttpCredential>,
+) -> Result<TagState, AppError> {
+    if !confirm {
+        return Err(AppError::new(
+            "confirm_required",
+            "删除远程标签需要明确确认，未执行。",
+        ));
+    }
+    let auth = sync_auth_env(credential)?;
+    let root = repo_root(path)?;
+    let _guard = backend.actions.enter(action_key("sync", &repo_key(&root)))?;
+    validate_tag_name(name)?;
+    validate_remote(remote)?;
+    let git = require_git(backend).await?;
+    let (program, args) = delete_remote_tag_command(&git.path, &root, remote, name);
+    let result = async {
+        let scheduled = remote_write_repo_env(
+            backend,
+            &root,
+            generation,
+            request_id,
+            program,
+            args,
+            auth,
+        )
+        .await?;
+        if scheduled.output.exit_code != 0 {
+            return Err(finish_push(
+                "tag_remote_delete_failed",
+                &scheduled,
+                "没有删除远程标签。",
+            ));
+        }
+        let mut next_generation = scheduled.generation;
+        if delete_local {
+            let local_state = settle_read!(backend, &root, next_generation, |current| {
+                load_tags(backend, &root, current, internal_request_id()).await
+            })
+            .map_err(sync_readback)?;
+            next_generation = local_state.generation;
+            if local_state.tags.iter().any(|tag| tag.name == name) {
+                let (del_program, del_args) = delete_tag_command(&git.path, &root, name);
+                let deleted = run_git(
+                    backend,
+                    &repo_key(&root),
+                    JobKind::Write,
+                    internal_request_id(),
+                    del_program,
+                    del_args,
+                    Some(next_generation),
+                )
+                .await
+                .map_err(sync_readback)?;
+                if deleted.output.exit_code != 0 {
+                    return Err(sync_readback(tag_failure(
+                        "tag_delete_failed",
+                        &deleted.output,
+                        deleted.generation,
+                        "远程标签已删除，但本地同名标签删除失败。",
+                    )));
+                }
+                next_generation = deleted.generation;
+            }
+        }
+        settle_read!(backend, &root, next_generation, |current| load_tags(
+            backend,
+            &root,
+            current,
+            internal_request_id(),
+        )
+        .await)
+        .map_err(sync_readback)
+    }
+    .await;
+    settle_credential(backend, &root, credential, result).await
 }
 
 async fn load_tags(
@@ -343,6 +477,16 @@ fn validate_remote(remote: &str) -> Result<(), AppError> {
 
 fn tag_failure(code: &str, output: &crate::git::runner::ProcessOutput, generation: u64, fallback: &str) -> AppError {
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
+    if is_signing_failure(&text) {
+        let detail = redact_error_text(text.trim());
+        let base = "标签签名失败，未创建标签。请检查 gpg.format、gpg.program 与 user.signingkey 配置。";
+        let message = if detail.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base} {detail}")
+        };
+        return AppError::new("signing_failed", message).with_generation(generation);
+    }
     if let Some(problem) = classify_problem(&text) {
         return problem_error(problem, &text).with_generation(generation);
     }
@@ -537,6 +681,112 @@ mod tests {
             .unwrap()
             .tags
             .is_empty());
+        backend.watches.stop();
+    }
+
+    #[tokio::test]
+    async fn signed_tag_classifies_signing_failure_and_delete_remote_tag_respects_local_choice() {
+        let fixture = crate::test_support::git_fixture("tag-r6-signed-remote-delete");
+        let repo = fixture.repo("demo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("file.txt"), "content\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let origin = fixture.path().join("origin.git");
+        let mirror = fixture.path().join("mirror.git");
+        git(fixture.path(), &["init", "--bare", origin.to_string_lossy().as_ref()]);
+        git(fixture.path(), &["init", "--bare", mirror.to_string_lossy().as_ref()]);
+        git(&repo, &["remote", "add", "origin", origin.to_string_lossy().as_ref()]);
+        git(&repo, &["remote", "add", "mirror", mirror.to_string_lossy().as_ref()]);
+
+        let backend = std::sync::Arc::new(fixture.backend());
+        let path = repo.to_string_lossy().to_string();
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+
+        // Missing gpg.program on signed tag returns signing_failed and creates no tag.
+        git(&repo, &["config", "gpg.program", "twiglane-nonexistent-gpg-bin"]);
+        let sign_err = super::create_tag_with_options(
+            &backend,
+            &path,
+            "v-signed",
+            "HEAD",
+            "signed release",
+            true,
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sign_err.code, "signing_failed");
+        let after_sign_fail =
+            tag_state(&backend, &path, sign_err.generation.unwrap_or(opened.generation), 3)
+                .await
+                .unwrap();
+        assert!(after_sign_fail.tags.is_empty());
+
+        // Create and push tag to both remotes.
+        let created = create_tag(&backend, &path, "v2.0.0", "HEAD", "release 2", after_sign_fail.generation, 4)
+            .await
+            .unwrap();
+        let pushed1 = push_tag(&backend, &path, "origin", "v2.0.0", created.generation, 5)
+            .await
+            .unwrap();
+        let pushed2 = push_tag(&backend, &path, "mirror", "v2.0.0", pushed1.generation, 6)
+            .await
+            .unwrap();
+
+        // Unconfirmed delete_remote_tag is rejected.
+        let unconfirmed = super::delete_remote_tag(
+            &backend,
+            &path,
+            "mirror",
+            "v2.0.0",
+            false,
+            false,
+            pushed2.generation,
+            7,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unconfirmed.code, "confirm_required");
+
+        // Delete on `mirror` with delete_local=false: removed from mirror, kept on origin & locally!
+        let after_mirror = super::delete_remote_tag(
+            &backend,
+            &path,
+            "mirror",
+            "v2.0.0",
+            false,
+            true,
+            pushed2.generation,
+            8,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_mirror.tags.len(), 1);
+        assert!(tag_remote_state(&backend, &path, "mirror").await.unwrap().is_empty());
+        assert_eq!(tag_remote_state(&backend, &path, "origin").await.unwrap().len(), 1);
+
+        // Delete on `origin` with delete_local=true: removed from both origin and local!
+        let after_origin = super::delete_remote_tag(
+            &backend,
+            &path,
+            "origin",
+            "v2.0.0",
+            true,
+            true,
+            after_mirror.generation,
+            9,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(after_origin.tags.is_empty());
+        assert!(tag_remote_state(&backend, &path, "origin").await.unwrap().is_empty());
         backend.watches.stop();
     }
 }

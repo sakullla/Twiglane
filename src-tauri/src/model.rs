@@ -507,6 +507,9 @@ pub struct TagState {
 pub struct CreatedWorktree {
     pub path: String,
     pub branch: String,
+    /// 是否以游离 HEAD 模式创建（`git worktree add --detach`）。
+    #[serde(default)]
+    pub detached: bool,
     /// 原仓库写入后的 generation：界面据此刷新原仓库的分支列表。
     pub generation: u64,
 }
@@ -730,6 +733,20 @@ pub struct StashPreview {
     pub untracked_paths: Vec<String>,
     pub ignored_paths: Vec<String>,
     pub include_untracked: bool,
+    #[serde(default)]
+    pub staged_only: bool,
+    #[serde(default)]
+    pub keep_index: bool,
+    #[serde(default)]
+    pub staged_count: u32,
+    #[serde(default)]
+    pub staged_paths: Vec<String>,
+    #[serde(default)]
+    pub selected_paths: Vec<String>,
+    #[serde(default)]
+    pub will_save_count: u32,
+    #[serde(default)]
+    pub will_save_paths: Vec<String>,
     pub can_save: bool,
     pub summary: String,
 }
@@ -971,6 +988,12 @@ pub struct MergeSession {
     /// 变基已完成：当前分支上尚未进入基底的提交已接到基底顶端。没有推送。
     #[serde(default)]
     pub rebased: bool,
+    /// 压缩合并（Squash）已完成：来源分支净改动已汇总到暂存区，HEAD 未前移，等待用户显式提交。
+    #[serde(default)]
+    pub squashed: bool,
+    /// 压缩合并默认摘要（来自 `.git/SQUASH_MSG`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1671,4 +1694,273 @@ pub struct ResolvedRevision {
     pub summary: String,
     pub author_name: String,
     pub authored_at: i64,
+}
+
+/// R1：受保护任意提交重置模式。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ResetMode {
+    Soft,
+    #[default]
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    #[allow(dead_code)]
+    pub fn as_flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Mixed => "mixed",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+/// R1：任意提交重置前的只读预览。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPreview {
+    pub generation: u64,
+    pub target: String,
+    pub target_summary: String,
+    pub target_author_name: String,
+    pub target_authored_at: i64,
+    pub head_oid: Option<String>,
+    pub head_summary: Option<String>,
+    pub branch: Option<String>,
+    pub dropped: Vec<CommitBrief>,
+    pub dropped_truncated: bool,
+    pub recovered: Vec<CommitBrief>,
+    pub recovered_truncated: bool,
+    pub staged_paths: Vec<String>,
+    pub unstaged_paths: Vec<String>,
+    pub untracked_paths: Vec<String>,
+    pub staged_count: u32,
+    pub unstaged_count: u32,
+    pub untracked_count: u32,
+    pub has_dirty_tracked: bool,
+    pub can_reset: bool,
+    pub blocker: Option<String>,
+    pub note: String,
+}
+
+/// R1：任意提交重置执行结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetResult {
+    pub generation: u64,
+    pub mode: ResetMode,
+    pub previous_head: String,
+    pub head_oid: String,
+    pub branch: String,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R3：精细化 Stash 预览与保存选项。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StashOptions {
+    pub include_untracked: bool,
+    pub staged_only: bool,
+    pub keep_index: bool,
+    pub paths: Vec<String>,
+}
+
+/// R3：从指定 Stash 记录新建分支并应用的结果（`git stash branch`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashBranchResult {
+    pub generation: u64,
+    pub oid: String,
+    pub branch: String,
+    /// 若应用发生冲突，原 Stash 记录按 Git 语义保留。
+    pub kept: bool,
+    pub conflicted: bool,
+    pub conflict_paths: Vec<String>,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R4：单次提交的 GPG/SSH 签名策略。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommitGpgSign {
+    #[default]
+    Default,
+    Sign,
+    NoSign,
+}
+
+/// R4：单次提交的可选参数。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CommitOptions {
+    pub signoff: bool,
+    pub gpg_sign: CommitGpgSign,
+    pub allow_empty: bool,
+    pub no_verify: bool,
+}
+
+impl CommitOptions {
+    #[allow(dead_code)]
+    pub fn is_default(&self) -> bool {
+        !self.signoff
+            && self.gpg_sign == CommitGpgSign::Default
+            && !self.allow_empty
+            && !self.no_verify
+    }
+}
+
+/// R6：创建附属工作区的模式。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeCreateMode {
+    #[default]
+    NewBranch,
+    ExistingBranch,
+    Detach,
+}
+
+/// R6：单条可清理的失效工作区记录。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePruneEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// R6：`git worktree prune --dry-run` 只读预览。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePrunePreview {
+    pub generation: u64,
+    pub entries: Vec<WorktreePruneEntry>,
+    pub note: String,
+}
+
+/// R6：`git worktree prune` 清理结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePruneResult {
+    pub generation: u64,
+    pub pruned: Vec<WorktreePruneEntry>,
+    pub note: String,
+}
+
+/// R6：`git worktree lock/unlock` 操作结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeLockResult {
+    pub generation: u64,
+    pub path: String,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub note: String,
+}
+
+/// R7：导出补丁的来源（工作区未提交改动或提交列表）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum PatchExportSource {
+    Worktree {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        staged_only: bool,
+    },
+    Commits {
+        oids: Vec<String>,
+    },
+}
+
+/// R7：导出补丁结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchExportResult {
+    pub generation: u64,
+    pub patch_text: String,
+    pub byte_len: u64,
+    pub file_count: u32,
+    pub note: String,
+}
+
+/// R7：应用补丁模式。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PatchApplyMode {
+    #[default]
+    Worktree,
+    Index,
+    ThreeWay,
+}
+
+/// R7：补丁预检中的单文件统计。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchFileStat {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    pub binary: bool,
+}
+
+/// R7：应用补丁只读预检结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchApplyPreview {
+    pub generation: u64,
+    pub files: Vec<PatchFileStat>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub can_apply_clean: bool,
+    pub can_apply_index: bool,
+    pub can_apply_three_way: bool,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+}
+
+/// R7：应用补丁执行结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchApplyResult {
+    pub generation: u64,
+    pub mode: PatchApplyMode,
+    pub applied_files: Vec<String>,
+    pub has_conflicts: bool,
+    pub conflict_paths: Vec<String>,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
 }

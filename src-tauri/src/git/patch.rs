@@ -3,13 +3,32 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
+use crate::git::command::{
+    ancestor_command, apply_patch_command, apply_patch_numstat_command,
+    export_worktree_patch_command, format_patch_single_command, rev_parse_command,
+};
+use crate::git::gate::action_key;
+use crate::git::ops::{
+    git_failure, repo_key, require_git, safe_relative, Backend,
+};
+use crate::git::resolve::{
+    attach_generation, ensure_no_index_lock, read_status, repo_root, status_in_guard, write_lock,
+};
+use crate::git::schedule::{internal_request_id, CommandSpec, GitJob, JobKind};
 use crate::model::{
     ChangeKind, CommitFileChange, DiffHunk, DiffLine, DiffLineEnding, DiffLineSelection,
-    FileChange, LineStat,
+    FileChange, LineStat, PatchApplyMode, PatchApplyPreview, PatchApplyResult, PatchExportResult,
+    PatchExportSource, PatchFileStat,
 };
+use crate::redact::redact_error_text;
 
 pub const DIFF_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 pub const DIFF_VIEW_LINE_LIMIT: u32 = 2_000;
+/// R7：补丁导出、读取与应用的安全体积上限（4 MiB）。
+#[allow(dead_code)]
+pub const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
+const MAX_EXPORT_COMMITS: usize = 100;
 // 字节上限不能约束大量空行的对象开销，也不能保护单个超长 DOM 文本节点。
 const DIFF_PARSE_LINE_LIMIT: usize = 100_000;
 const DIFF_DISPLAY_LINE_BYTES: usize = 64 * 1024;
@@ -947,6 +966,745 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// R7：校验补丁文本大小（≤ 4 MiB）、基础格式以及头路径安全（拦截路径穿越 `..`、绝对路径与 `.git` 目标）。
+#[allow(dead_code)]
+pub fn validate_patch_text(patch_text: &str) -> Result<(), AppError> {
+    if patch_text.trim().is_empty() {
+        return Err(AppError::new("patch_empty", "补丁内容为空，未执行操作。"));
+    }
+    if patch_text.len() > MAX_PATCH_BYTES {
+        return Err(AppError::new(
+            "patch_too_large",
+            "补丁体积超过 4 MiB 上限，已拒绝读取或应用。",
+        ));
+    }
+    if patch_text.contains('\0') {
+        return Err(AppError::new(
+            "patch_invalid",
+            "补丁包含非法空字节，已拒绝应用。",
+        ));
+    }
+    let mut has_git_diff = false;
+    let mut has_minus_header = false;
+    let mut has_plus_header = false;
+    for raw_line in patch_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            has_git_diff = true;
+            for token in split_diff_git_paths(rest) {
+                validate_patch_header_path(&token, true)?;
+            }
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            // 仅把文件头解析为路径，跳过 hunk 正文中的普通 `--- `（若前面已进入 hunk 且无 `+++ ` 仍检查安全）。
+            let candidate = rest.split('\t').next().unwrap_or(rest).trim();
+            if candidate != "/dev/null" && candidate != "dev/null" && !candidate.is_empty() {
+                if looks_like_patch_path_header(candidate) {
+                    has_minus_header = true;
+                    validate_patch_header_path(candidate, true)?;
+                }
+            } else {
+                has_minus_header = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            let candidate = rest.split('\t').next().unwrap_or(rest).trim();
+            if candidate != "/dev/null" && candidate != "dev/null" && !candidate.is_empty() {
+                if looks_like_patch_path_header(candidate) {
+                    has_plus_header = true;
+                    validate_patch_header_path(candidate, true)?;
+                }
+            } else {
+                has_plus_header = true;
+            }
+        } else if let Some(rest) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            validate_patch_header_path(rest.trim(), false)?;
+        }
+    }
+    if !has_git_diff && !(has_minus_header && has_plus_header) {
+        return Err(AppError::new(
+            "patch_invalid",
+            "无法识别的补丁格式，请提供标准的 Unified Diff 或 Git 补丁。",
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_patch_path_header(candidate: &str) -> bool {
+    !candidate.is_empty() && !candidate.starts_with('-') && !candidate.starts_with('+')
+}
+
+fn split_diff_git_paths(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut buf = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        buf.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    buf.push(c);
+                }
+            }
+            tokens.push(buf);
+        } else {
+            let mut buf = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                buf.push(c);
+                chars.next();
+            }
+            tokens.push(buf);
+        }
+    }
+    tokens
+}
+
+fn unquote_patch_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_patch_header_path(raw: &str, strip_ab: bool) -> Result<(), AppError> {
+    let unquoted = unquote_patch_path(raw);
+    if unquoted.is_empty() {
+        return Err(AppError::new(
+            "patch_path_traversal",
+            "补丁包含空路径，已安全拦截，未修改仓库。",
+        ));
+    }
+    if unquoted.starts_with('/')
+        || unquoted.starts_with('\\')
+        || has_windows_drive_prefix(&unquoted)
+    {
+        return Err(AppError::new(
+            "patch_path_traversal",
+            "补丁包含绝对路径，已安全拦截，未修改仓库。",
+        ));
+    }
+    let stripped = if strip_ab {
+        unquoted
+            .strip_prefix("a/")
+            .or_else(|| unquoted.strip_prefix("b/"))
+            .or_else(|| unquoted.strip_prefix("a\\"))
+            .or_else(|| unquoted.strip_prefix("b\\"))
+            .unwrap_or(&unquoted)
+    } else {
+        unquoted.as_str()
+    };
+    if stripped.is_empty()
+        || stripped.starts_with('/')
+        || stripped.starts_with('\\')
+        || has_windows_drive_prefix(stripped)
+    {
+        return Err(AppError::new(
+            "patch_path_traversal",
+            "补丁包含绝对路径，已安全拦截，未修改仓库。",
+        ));
+    }
+    for segment in stripped.split(['/', '\\']) {
+        if segment == ".." || segment.eq_ignore_ascii_case(".git") {
+            return Err(AppError::new(
+                "patch_path_traversal",
+                "补丁包含越界路径（..）或 .git 目标，已安全拦截，未修改仓库。",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// R7：从当前工作区改动或指定提交导出标准 `.patch` 文本（上限 4 MiB）。
+#[allow(dead_code)]
+pub async fn export_patch(
+    backend: &Backend,
+    path: &str,
+    source: &PatchExportSource,
+    generation: u64,
+    request_id: u64,
+) -> Result<PatchExportResult, AppError> {
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let snapshot = read_status(backend, &root, generation, request_id).await?;
+    let mut current_gen = snapshot.generation;
+    let key = repo_key(&root);
+
+    match source {
+        PatchExportSource::Worktree { paths, staged_only } => {
+            let mut rel_paths = Vec::with_capacity(paths.len());
+            for raw in paths {
+                rel_paths.push(safe_relative(raw)?);
+            }
+            let (program, args) = export_worktree_patch_command(
+                &git.path,
+                &root,
+                *staged_only,
+                !snapshot.branch.unborn,
+                &rel_paths,
+            );
+            let scheduled = backend
+                .scheduler
+                .execute(GitJob {
+                    repo_key: key,
+                    kind: JobKind::Read,
+                    request_id: internal_request_id(),
+                    generation: current_gen,
+                    program,
+                    args,
+                    stdin: None,
+                    truncate_stdout: true,
+                    output_limit: Some(MAX_PATCH_BYTES + 1),
+                    env: Vec::new(),
+                })
+                .await?;
+            current_gen = scheduled.generation;
+            if scheduled.output.stdout_truncated || scheduled.output.stdout.len() > MAX_PATCH_BYTES
+            {
+                return Err(AppError::new(
+                    "patch_too_large",
+                    "导出的补丁体积超过 4 MiB 上限，请缩小导出文件范围。",
+                )
+                .with_generation(current_gen));
+            }
+            if scheduled.output.exit_code != 0 {
+                return Err(git_failure(
+                    "patch_export_failed",
+                    &scheduled.output,
+                    "无法导出工作区改动补丁。",
+                )
+                .with_generation(current_gen));
+            }
+            let patch_text = String::from_utf8(scheduled.output.stdout).map_err(|_| {
+                AppError::new(
+                    "patch_encoding",
+                    "补丁包含无法以 UTF-8 表示的内容，导出已停止。",
+                )
+                .with_generation(current_gen)
+            })?;
+            if patch_text.trim().is_empty() {
+                return Err(AppError::new(
+                    "patch_empty",
+                    "当前所选范围内没有可导出的已跟踪改动。",
+                )
+                .with_generation(current_gen));
+            }
+            let file_count = count_patch_files(&patch_text);
+            let byte_len = patch_text.len() as u64;
+            let note = format!("已生成工作区补丁（{file_count} 个文件，{byte_len} 字节）。");
+            Ok(PatchExportResult {
+                generation: current_gen,
+                patch_text,
+                byte_len,
+                file_count,
+                note,
+            })
+        }
+        PatchExportSource::Commits { oids } => {
+            if oids.is_empty() {
+                return Err(AppError::new("patch_empty", "请至少选择一个提交再导出补丁。")
+                    .with_generation(current_gen));
+            }
+            if oids.len() > MAX_EXPORT_COMMITS {
+                return Err(AppError::new(
+                    "patch_too_large",
+                    format!("一次最多导出 {MAX_EXPORT_COMMITS} 个提交的补丁。"),
+                )
+                .with_generation(current_gen));
+            }
+            let mut resolved = Vec::with_capacity(oids.len());
+            let mut seen = HashSet::new();
+            for raw in oids {
+                let candidate = raw.trim();
+                if candidate.is_empty()
+                    || candidate.starts_with('-')
+                    || candidate
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+                {
+                    return Err(AppError::new(
+                        "commit_missing",
+                        "所选提交标识无效，无法导出补丁。",
+                    )
+                    .with_generation(current_gen));
+                }
+                let (program, args) =
+                    rev_parse_command(&git.path, &root, &format!("{candidate}^{{commit}}"));
+                let verified = backend
+                    .scheduler
+                    .execute(GitJob {
+                        repo_key: key.clone(),
+                        kind: JobKind::Read,
+                        request_id: internal_request_id(),
+                        generation: current_gen,
+                        program,
+                        args,
+                        stdin: None,
+                        truncate_stdout: false,
+                        output_limit: None,
+                        env: Vec::new(),
+                    })
+                    .await?;
+                current_gen = verified.generation;
+                if verified.output.exit_code != 0 {
+                    return Err(AppError::new(
+                        "commit_missing",
+                        "找不到指定的提交，无法导出补丁。",
+                    )
+                    .with_generation(current_gen));
+                }
+                let full = String::from_utf8_lossy(&verified.output.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
+                if seen.insert(full.clone()) {
+                    resolved.push(full);
+                }
+            }
+            // 若调用方按历史列表（新到旧）传入多个提交，转为从旧到新输出以便顺序应用。
+            if resolved.len() >= 2 {
+                let first = &resolved[0];
+                let last = &resolved[resolved.len() - 1];
+                let (program, args) = ancestor_command(&git.path, &root, last, first);
+                let check = backend
+                    .scheduler
+                    .execute(GitJob {
+                        repo_key: key.clone(),
+                        kind: JobKind::Read,
+                        request_id: internal_request_id(),
+                        generation: current_gen,
+                        program,
+                        args,
+                        stdin: None,
+                        truncate_stdout: false,
+                        output_limit: None,
+                        env: Vec::new(),
+                    })
+                    .await?;
+                current_gen = check.generation;
+                if check.output.exit_code == 0 {
+                    resolved.reverse();
+                }
+            }
+            let mut combined = String::new();
+            for oid in &resolved {
+                let (program, args) = format_patch_single_command(&git.path, &root, oid);
+                let scheduled = backend
+                    .scheduler
+                    .execute(GitJob {
+                        repo_key: key.clone(),
+                        kind: JobKind::Read,
+                        request_id: internal_request_id(),
+                        generation: current_gen,
+                        program,
+                        args,
+                        stdin: None,
+                        truncate_stdout: true,
+                        output_limit: Some(MAX_PATCH_BYTES + 1),
+                        env: Vec::new(),
+                    })
+                    .await?;
+                current_gen = scheduled.generation;
+                if scheduled.output.stdout_truncated
+                    || combined.len().saturating_add(scheduled.output.stdout.len())
+                        > MAX_PATCH_BYTES
+                {
+                    return Err(AppError::new(
+                        "patch_too_large",
+                        "导出的补丁体积超过 4 MiB 上限，请减少选择的提交数量。",
+                    )
+                    .with_generation(current_gen));
+                }
+                if scheduled.output.exit_code != 0 {
+                    return Err(git_failure(
+                        "patch_export_failed",
+                        &scheduled.output,
+                        "无法导出提交补丁。",
+                    )
+                    .with_generation(current_gen));
+                }
+                let chunk = String::from_utf8(scheduled.output.stdout).map_err(|_| {
+                    AppError::new(
+                        "patch_encoding",
+                        "提交补丁包含无法以 UTF-8 表示的内容，导出已停止。",
+                    )
+                    .with_generation(current_gen)
+                })?;
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&chunk);
+            }
+            if combined.trim().is_empty() {
+                return Err(AppError::new(
+                    "patch_empty",
+                    "所选提交没有可导出的补丁内容。",
+                )
+                .with_generation(current_gen));
+            }
+            let file_count = count_patch_files(&combined);
+            let byte_len = combined.len() as u64;
+            let note = format!(
+                "已生成 {} 个提交的补丁（涉及 {file_count} 处文件改动，{byte_len} 字节）。",
+                resolved.len()
+            );
+            Ok(PatchExportResult {
+                generation: current_gen,
+                patch_text: combined,
+                byte_len,
+                file_count,
+                note,
+            })
+        }
+    }
+}
+
+/// R7：只读预检补丁（含路径穿越与 4 MiB 安全校验、文件统计与 clean / --index / --3way 可行性判断）。
+#[allow(dead_code)]
+pub async fn apply_patch_preview(
+    backend: &Backend,
+    path: &str,
+    patch_text: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<PatchApplyPreview, AppError> {
+    validate_patch_text(patch_text)?;
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let snapshot = read_status(backend, &root, generation, request_id).await?;
+    let key = repo_key(&root);
+    let patch_bytes = patch_text.as_bytes().to_vec();
+
+    let (num_program, num_args) = apply_patch_numstat_command(&git.path, &root);
+    let numstat = backend
+        .scheduler
+        .execute(GitJob {
+            repo_key: key.clone(),
+            kind: JobKind::Read,
+            request_id: internal_request_id(),
+            generation: snapshot.generation,
+            program: num_program,
+            args: num_args,
+            stdin: Some(patch_bytes.clone()),
+            truncate_stdout: false,
+            output_limit: None,
+            env: Vec::new(),
+        })
+        .await?;
+    if numstat.output.exit_code != 0 {
+        return Err(git_failure(
+            "patch_invalid",
+            &numstat.output,
+            "补丁格式损坏或无法解析，未修改仓库。",
+        )
+        .with_generation(numstat.generation));
+    }
+    let parsed_stats = parse_numstat_list(&numstat.output.stdout);
+    if parsed_stats.is_empty() {
+        return Err(AppError::new(
+            "patch_empty",
+            "补丁不包含任何文件改动，未修改仓库。",
+        )
+        .with_generation(numstat.generation));
+    }
+    let mut files = Vec::with_capacity(parsed_stats.len());
+    let mut additions = 0_u64;
+    let mut deletions = 0_u64;
+    for entry in parsed_stats {
+        validate_patch_header_path(&entry.path, false)?;
+        let binary = entry.additions.is_none() || entry.deletions.is_none();
+        additions = additions.saturating_add(entry.additions.unwrap_or(0));
+        deletions = deletions.saturating_add(entry.deletions.unwrap_or(0));
+        files.push(PatchFileStat {
+            path: entry.path,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            binary,
+        });
+    }
+
+    let (wt_program, wt_args) = apply_patch_command(&git.path, &root, PatchApplyMode::Worktree, true);
+    let check_wt = backend
+        .scheduler
+        .execute(GitJob {
+            repo_key: key.clone(),
+            kind: JobKind::Read,
+            request_id: internal_request_id(),
+            generation: numstat.generation,
+            program: wt_program,
+            args: wt_args,
+            stdin: Some(patch_bytes.clone()),
+            truncate_stdout: false,
+            output_limit: None,
+            env: Vec::new(),
+        })
+        .await?;
+    let can_apply_clean = check_wt.output.exit_code == 0;
+
+    let (idx_program, idx_args) = apply_patch_command(&git.path, &root, PatchApplyMode::Index, true);
+    let check_idx = backend
+        .scheduler
+        .execute(GitJob {
+            repo_key: key,
+            kind: JobKind::Read,
+            request_id: internal_request_id(),
+            generation: check_wt.generation,
+            program: idx_program,
+            args: idx_args,
+            stdin: Some(patch_bytes),
+            truncate_stdout: false,
+            output_limit: None,
+            env: Vec::new(),
+        })
+        .await?;
+    let can_apply_index = check_idx.output.exit_code == 0;
+    let has_index_oids = patch_text
+        .lines()
+        .any(|line| line.trim_end_matches('\r').starts_with("index "));
+    let can_apply_three_way = can_apply_clean || (!snapshot.branch.unborn && has_index_oids);
+
+    let error_detail = if can_apply_clean {
+        None
+    } else {
+        let raw = redact_error_text(String::from_utf8_lossy(&check_wt.output.stderr).trim());
+        (!raw.is_empty()).then_some(raw)
+    };
+    let note = if can_apply_clean {
+        format!(
+            "预检通过：补丁可干净应用到工作区（共 {} 个文件，+{additions} / -{deletions}）。",
+            files.len()
+        )
+    } else if can_apply_three_way {
+        format!(
+            "补丁无法直接干净应用到当前工作区（共 {} 个文件）；可尝试「三方合并回退（--3way）」模式并在冲突视图解决。",
+            files.len()
+        )
+    } else {
+        format!(
+            "补丁无法干净应用到当前工作区（共 {} 个文件），请检查上下文差异后重试。",
+            files.len()
+        )
+    };
+    Ok(PatchApplyPreview {
+        generation: check_idx.generation,
+        files,
+        additions,
+        deletions,
+        can_apply_clean,
+        can_apply_index,
+        can_apply_three_way,
+        note,
+        error_detail,
+    })
+}
+
+/// R7：在写锁内复核并应用补丁（`worktree` / `index` / `three-way`）。
+#[allow(dead_code)]
+pub async fn apply_patch(
+    backend: &Backend,
+    path: &str,
+    patch_text: &str,
+    mode: PatchApplyMode,
+    generation: u64,
+    request_id: u64,
+) -> Result<PatchApplyResult, AppError> {
+    validate_patch_text(patch_text)?;
+    let root = repo_root(path)?;
+    ensure_no_index_lock(&root)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("patch", &repo_key(&root)))?;
+    let mut guard = write_lock(backend, &root, generation, request_id).await?;
+    let patch_bytes = patch_text.as_bytes().to_vec();
+
+    let outcome = async {
+        let before = status_in_guard(&mut guard, backend, &git.path, &root).await?;
+        let before_unmerged: HashSet<String> = before
+            .files
+            .iter()
+            .filter(|file| file.unmerged)
+            .map(|file| file.path.clone())
+            .collect();
+
+        let (num_program, num_args) = apply_patch_numstat_command(&git.path, &root);
+        let numstat = guard
+            .run(CommandSpec {
+                program: num_program,
+                args: num_args,
+                stdin: Some(patch_bytes.clone()),
+                truncate_stdout: false,
+                output_limit: None,
+                writes: false,
+            })
+            .await?;
+        if numstat.exit_code != 0 {
+            return Err(git_failure(
+                "patch_invalid",
+                &numstat,
+                "补丁格式损坏或无法解析，未修改仓库。",
+            ));
+        }
+        let stats = parse_numstat_list(&numstat.stdout);
+        if stats.is_empty() {
+            return Err(AppError::new(
+                "patch_empty",
+                "补丁不包含任何文件改动，未修改仓库。",
+            ));
+        }
+        let mut applied_files = Vec::with_capacity(stats.len());
+        for entry in stats {
+            validate_patch_header_path(&entry.path, false)?;
+            applied_files.push(entry.path);
+        }
+
+        if mode != PatchApplyMode::ThreeWay {
+            let (chk_program, chk_args) = apply_patch_command(&git.path, &root, mode, true);
+            let check = guard
+                .run(CommandSpec {
+                    program: chk_program,
+                    args: chk_args,
+                    stdin: Some(patch_bytes.clone()),
+                    truncate_stdout: false,
+                    output_limit: None,
+                    writes: false,
+                })
+                .await?;
+            if check.exit_code != 0 {
+                return Err(git_failure(
+                    "patch_apply_failed",
+                    &check,
+                    "补丁预检未通过，工作区与暂存区保持原样。",
+                ));
+            }
+        }
+
+        let (apply_program, apply_args) = apply_patch_command(&git.path, &root, mode, false);
+        let applied = guard
+            .run(CommandSpec {
+                program: apply_program,
+                args: apply_args,
+                stdin: Some(patch_bytes),
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await?;
+        let after = status_in_guard(&mut guard, backend, &git.path, &root).await?;
+        let conflict_paths: Vec<String> = after
+            .files
+            .iter()
+            .filter(|file| file.unmerged && !before_unmerged.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        if applied.exit_code != 0 {
+            if mode == PatchApplyMode::ThreeWay && !conflict_paths.is_empty() {
+                return Ok((applied_files, true, conflict_paths));
+            }
+            return Err(git_failure(
+                "patch_apply_failed",
+                &applied,
+                "应用补丁失败，未能完成更改。",
+            ));
+        }
+        let has_conflicts = !conflict_paths.is_empty();
+        Ok((applied_files, has_conflicts, conflict_paths))
+    }
+    .await;
+
+    let generation = guard.finish();
+    let (applied_files, has_conflicts, conflict_paths) =
+        outcome.map_err(|error| attach_generation(error, generation))?;
+    let snapshot = settle_read!(backend, &root, generation, |current| read_status(
+        backend,
+        &root,
+        current,
+        internal_request_id()
+    )
+    .await)?;
+    let note = if has_conflicts {
+        format!(
+            "已按 --3way 应用补丁，但产生了 {} 个冲突文件。请在冲突解决视图逐个处理。",
+            conflict_paths.len()
+        )
+    } else {
+        match mode {
+            PatchApplyMode::Worktree => {
+                format!("已将补丁应用到工作区（共 {} 个文件）。", applied_files.len())
+            }
+            PatchApplyMode::Index => {
+                format!(
+                    "已将补丁同时应用到工作区和暂存区（--index，共 {} 个文件）。",
+                    applied_files.len()
+                )
+            }
+            PatchApplyMode::ThreeWay => {
+                format!(
+                    "已通过三方合并（--3way）干净应用补丁（共 {} 个文件）。",
+                    applied_files.len()
+                )
+            }
+        }
+    };
+    Ok(PatchApplyResult {
+        generation: snapshot.generation,
+        mode,
+        applied_files,
+        has_conflicts,
+        conflict_paths,
+        note,
+        snapshot,
+    })
+}
+
+fn count_patch_files(patch_text: &str) -> u32 {
+    let git_diff_count = patch_text
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .count();
+    if git_diff_count > 0 {
+        return u32::try_from(git_diff_count).unwrap_or(u32::MAX);
+    }
+    let plus_count = patch_text
+        .lines()
+        .filter(|line| line.starts_with("+++ "))
+        .count();
+    u32::try_from(plus_count).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1421,5 +2179,193 @@ index 1111111..2222222 100644
         assert_eq!(lines[2].eol, Some(DiffLineEnding::Crlf));
         assert_eq!(lines[3].kind, "context");
         assert_eq!(lines[3].eol, None);
+    }
+
+    #[test]
+    fn validate_patch_text_blocks_empty_oversized_and_path_traversal() {
+        assert_eq!(validate_patch_text("   \n").unwrap_err().code, "patch_empty");
+        let huge = format!(
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n+{}\n",
+            "x".repeat(MAX_PATCH_BYTES + 1)
+        );
+        assert_eq!(validate_patch_text(&huge).unwrap_err().code, "patch_too_large");
+
+        for bad in [
+            "diff --git a/../escape.txt b/../escape.txt\n--- a/../escape.txt\n+++ b/../escape.txt\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/sub/../../escape.txt b/sub/../../escape.txt\n--- a/sub/../../escape.txt\n+++ b/sub/../../escape.txt\n@@ -0,0 +1 @@\n+x\n",
+            "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n+x\n",
+            "--- C:\\Windows\\win.ini\n+++ C:\\Windows\\win.ini\n@@ -1 +1 @@\n+x\n",
+            "diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n+x\n",
+            "not a patch at all",
+        ] {
+            let err = validate_patch_text(bad).unwrap_err();
+            assert!(
+                err.code == "patch_path_traversal" || err.code == "patch_invalid",
+                "unexpected code {} for {bad:?}",
+                err.code
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn export_preview_and_apply_patch_work_across_worktree_index_and_three_way() {
+        use std::fs;
+        use std::path::Path;
+        use std::process::Command;
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let output = Command::new(crate::test_support::system_git())
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        let fixture = crate::test_support::git_fixture("patch-r7-export-apply");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "line1\nline2\nline3\n").unwrap();
+        fs::write(repo.join("b.txt"), "beta\n").unwrap();
+        git(&repo, &["add", "--", "a.txt", "b.txt"]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        let path = repo_key(&repo);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // 1. Export selected worktree file patch (only a.txt, ignoring b.txt).
+        fs::write(repo.join("a.txt"), "line1\nline2-edited\nline3\n").unwrap();
+        fs::write(repo.join("b.txt"), "beta-edited\n").unwrap();
+        let wt_patch = export_patch(
+            &backend,
+            &path,
+            &PatchExportSource::Worktree {
+                paths: vec!["a.txt".to_string()],
+                staged_only: false,
+            },
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wt_patch.file_count, 1);
+        assert!(wt_patch.patch_text.contains("line2-edited"));
+        assert!(!wt_patch.patch_text.contains("beta-edited"));
+
+        // Reset worktree to clean base, preview and apply with --index.
+        git(&repo, &["checkout", "--", "a.txt", "b.txt"]);
+        let preview = apply_patch_preview(
+            &backend,
+            &path,
+            &wt_patch.patch_text,
+            wt_patch.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(preview.can_apply_clean);
+        assert!(preview.can_apply_index);
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "a.txt");
+
+        let applied_idx = apply_patch(
+            &backend,
+            &path,
+            &wt_patch.patch_text,
+            PatchApplyMode::Index,
+            preview.generation,
+            4,
+        )
+        .await
+        .unwrap();
+        assert!(!applied_idx.has_conflicts);
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "line1\nline2-edited\nline3\n"
+        );
+        assert!(applied_idx
+            .snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "a.txt" && f.staged == ChangeKind::Modified));
+
+        // 2. Commit and export commit patch via format-patch.
+        git(&repo, &["commit", "-m", "edit a"]);
+        let commit_oid = git(&repo, &["rev-parse", "HEAD"]);
+        let commit_patch = export_patch(
+            &backend,
+            &path,
+            &PatchExportSource::Commits {
+                oids: vec![commit_oid],
+            },
+            applied_idx.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(commit_patch.patch_text.contains("Subject: [PATCH] edit a"));
+
+        // Go back to base and introduce a conflicting change on a.txt.
+        git(&repo, &["checkout", "-b", "alt", "HEAD~1"]);
+        fs::write(repo.join("a.txt"), "line1\nline2-conflicting\nline3\n").unwrap();
+        git(&repo, &["commit", "-am", "conflicting edit"]);
+
+        let conflict_gen = backend.scheduler.current_generation(&path);
+        let conflict_preview = apply_patch_preview(
+            &backend,
+            &path,
+            &commit_patch.patch_text,
+            conflict_gen,
+            6,
+        )
+        .await
+        .unwrap();
+        assert!(!conflict_preview.can_apply_clean);
+        assert!(conflict_preview.can_apply_three_way);
+
+        // Worktree mode refuses conflicting patch without leaving dirt.
+        let refused = apply_patch(
+            &backend,
+            &path,
+            &commit_patch.patch_text,
+            PatchApplyMode::Worktree,
+            conflict_preview.generation,
+            7,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "patch_apply_failed");
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "line1\nline2-conflicting\nline3\n"
+        );
+
+        // Three-way mode produces a resolvable conflict state.
+        let three_way = apply_patch(
+            &backend,
+            &path,
+            &commit_patch.patch_text,
+            PatchApplyMode::ThreeWay,
+            refused.generation.unwrap_or(conflict_preview.generation),
+            8,
+        )
+        .await
+        .unwrap();
+        assert!(three_way.has_conflicts);
+        assert_eq!(three_way.conflict_paths, vec!["a.txt"]);
     }
 }

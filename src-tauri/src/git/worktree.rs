@@ -12,13 +12,22 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::AppError;
-use crate::git::command::worktree_remove_command;
-use crate::git::heads::{linked_main, resolve_git_dir};
-use crate::git::ops::{
-    canonical_existing, forget_recent, repo_key, require_git, run_git, validate_input_path, Backend,
+use crate::git::command::{
+    worktree_list_command, worktree_lock_command, worktree_prune_command, worktree_remove_command,
+    worktree_unlock_command,
 };
+use crate::git::gate::action_key;
+use crate::git::heads::{linked_main, parse_worktree_list, resolve_git_dir};
+use crate::git::ops::{
+    canonical_existing, forget_recent, git_failure, repo_key, require_git, run_git,
+    validate_input_path, Backend,
+};
+use crate::git::resolve::{attach_generation, run_spec, write_lock};
 use crate::git::schedule::{internal_request_id, JobKind};
-use crate::model::{BranchListing, RecentRepo};
+use crate::model::{
+    BranchListing, RecentRepo, WorktreeLockResult, WorktreePruneEntry, WorktreePrunePreview,
+    WorktreePruneResult,
+};
 use crate::redact::redact_error_text;
 
 pub async fn remove_worktree(
@@ -215,7 +224,7 @@ pub(crate) async fn remove_linked_worktree(
         return Err(if lower.contains("cannot remove a locked working tree") {
             AppError::new(
                 "worktree_locked",
-                "该工作区已被锁定（git worktree lock），未删除。请先在命令行解锁后再试。",
+                "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
             )
         } else if lower.contains("contains modified or untracked files") {
             AppError::new(
@@ -237,6 +246,377 @@ pub(crate) async fn remove_linked_worktree(
         });
     }
     Ok(())
+}
+
+const MAX_LOCK_REASON_CHARS: usize = 500;
+
+fn repo_anchor(path: &str) -> Result<(PathBuf, PathBuf), AppError> {
+    let input = validate_input_path(path)?;
+    let root = canonical_existing(&input)?;
+    let Some(git_dir) = resolve_git_dir(&root) else {
+        return Err(AppError::new(
+            "not_repository",
+            "该目录不是 Git 仓库，未执行工作区操作。",
+        ));
+    };
+    let main = linked_main(&root, &git_dir).unwrap_or_else(|| root.clone());
+    Ok((root, main))
+}
+
+fn normalize_worktree_key(path: &Path) -> String {
+    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        canonical.to_string_lossy().replace('\\', "/").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        repo_key(&canonical)
+    }
+}
+
+fn parse_prune_entries(list_stdout: &[u8], prune_output: &str) -> Vec<WorktreePruneEntry> {
+    let listed = parse_worktree_list(&String::from_utf8_lossy(list_stdout));
+    let mut entries: Vec<WorktreePruneEntry> = listed
+        .into_iter()
+        .filter(|entry| entry.prunable)
+        .map(|entry| WorktreePruneEntry {
+            path: repo_key(&entry.path),
+            reason: entry
+                .prunable_reason
+                .unwrap_or_else(|| "工作区目录已不存在，可清理元数据。".to_string()),
+        })
+        .collect();
+    // 某些损坏或手动删除的 admin 记录可能只在 `prune --dry-run --verbose` 里出现。
+    if entries.is_empty() {
+        for line in prune_output.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix("Removing ") else {
+                continue;
+            };
+            let (name, reason) = match rest.split_once(':') {
+                Some((name, reason)) => (name.trim(), reason.trim()),
+                None => (rest.trim(), "失效的工作区管理记录"),
+            };
+            if !name.is_empty() {
+                entries.push(WorktreePruneEntry {
+                    path: name.to_string(),
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn validate_lock_reason(reason: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(raw) = reason else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_LOCK_REASON_CHARS {
+        return Err(AppError::new(
+            "worktree_lock_reason_invalid",
+            "锁定原因过长（最多 500 个字符），未锁定工作区。",
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err(AppError::new(
+            "worktree_lock_reason_invalid",
+            "锁定原因包含无法安全传递的控制字符，未锁定工作区。",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// R6：只读预览可清理的失效工作区记录（`git worktree prune --dry-run --verbose`）。
+#[allow(dead_code)]
+pub async fn worktree_prune_preview(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<WorktreePrunePreview, AppError> {
+    let (root, _) = repo_anchor(path)?;
+    let git = require_git(backend).await?;
+    let key = repo_key(&root);
+    let (list_program, list_args) = worktree_list_command(&git.path, &root);
+    let listed = run_git(
+        backend,
+        &key,
+        JobKind::Read,
+        request_id,
+        list_program,
+        list_args,
+        Some(generation),
+    )
+    .await?;
+    if listed.output.exit_code != 0 {
+        return Err(git_failure(
+            "worktree_prune_failed",
+            &listed.output,
+            "无法读取工作区列表，未执行清理预览。",
+        )
+        .with_generation(listed.generation));
+    }
+    let (prune_program, prune_args) = worktree_prune_command(&git.path, &root, true);
+    let dry = run_git(
+        backend,
+        &key,
+        JobKind::Read,
+        internal_request_id(),
+        prune_program,
+        prune_args,
+        Some(listed.generation),
+    )
+    .await?;
+    if dry.output.exit_code != 0 {
+        return Err(git_failure(
+            "worktree_prune_failed",
+            &dry.output,
+            "无法预览可清理的失效工作区记录。",
+        )
+        .with_generation(dry.generation));
+    }
+    let prune_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&dry.output.stdout),
+        String::from_utf8_lossy(&dry.output.stderr)
+    );
+    let entries = parse_prune_entries(&listed.output.stdout, &prune_text);
+    let note = if entries.is_empty() {
+        "没有需要清理的失效工作区记录。".to_string()
+    } else {
+        format!(
+            "发现 {} 条失效工作区记录，确认后将清理这些元数据记录（不会删除已有文件）。",
+            entries.len()
+        )
+    };
+    Ok(WorktreePrunePreview {
+        generation: dry.generation,
+        entries,
+        note,
+    })
+}
+
+/// R6：执行失效工作区记录清理（`git worktree prune --verbose`）。
+#[allow(dead_code)]
+pub async fn worktree_prune(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<WorktreePruneResult, AppError> {
+    let (root, main) = repo_anchor(path)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("worktree", &repo_key(&main)))?;
+    let mut guard = write_lock(backend, &root, generation, request_id).await?;
+    let outcome = async {
+        let listed = run_spec(
+            &mut guard,
+            worktree_list_command(&git.path, &root),
+            false,
+            false,
+        )
+        .await?;
+        if listed.exit_code != 0 {
+            return Err(git_failure(
+                "worktree_prune_failed",
+                &listed,
+                "无法读取工作区列表，未执行清理。",
+            ));
+        }
+        let dry = run_spec(
+            &mut guard,
+            worktree_prune_command(&git.path, &root, true),
+            false,
+            false,
+        )
+        .await?;
+        if dry.exit_code != 0 {
+            return Err(git_failure(
+                "worktree_prune_failed",
+                &dry,
+                "无法检查失效工作区记录，未执行清理。",
+            ));
+        }
+        let dry_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&dry.stdout),
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let pruned = parse_prune_entries(&listed.stdout, &dry_text);
+        if pruned.is_empty() {
+            return Ok(pruned);
+        }
+        let run = run_spec(
+            &mut guard,
+            worktree_prune_command(&git.path, &root, false),
+            true,
+            false,
+        )
+        .await?;
+        if run.exit_code != 0 {
+            return Err(git_failure(
+                "worktree_prune_failed",
+                &run,
+                "清理失效工作区记录失败。",
+            ));
+        }
+        Ok(pruned)
+    }
+    .await;
+    let generation = guard.finish();
+    let pruned = outcome.map_err(|error| attach_generation(error, generation))?;
+    let note = if pruned.is_empty() {
+        "没有需要清理的失效工作区记录。".to_string()
+    } else {
+        format!("已清理 {} 条失效工作区记录。", pruned.len())
+    };
+    Ok(WorktreePruneResult {
+        generation,
+        pruned,
+        note,
+    })
+}
+
+/// R6：锁定附属工作区（可选填写锁定原因）。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn lock_worktree(
+    backend: &Backend,
+    path: &str,
+    target_path: &str,
+    reason: Option<&str>,
+    generation: u64,
+    request_id: u64,
+) -> Result<WorktreeLockResult, AppError> {
+    let reason = validate_lock_reason(reason)?;
+    set_worktree_lock(backend, path, target_path, true, reason, generation, request_id).await
+}
+
+/// R6：解锁附属工作区。
+#[allow(dead_code)]
+pub async fn unlock_worktree(
+    backend: &Backend,
+    path: &str,
+    target_path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<WorktreeLockResult, AppError> {
+    set_worktree_lock(backend, path, target_path, false, None, generation, request_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn set_worktree_lock(
+    backend: &Backend,
+    path: &str,
+    target_path: &str,
+    lock: bool,
+    reason: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<WorktreeLockResult, AppError> {
+    let (root, main) = repo_anchor(path)?;
+    let target_input = validate_input_path(target_path)?;
+    let target_canonical = canonical_existing(&target_input).unwrap_or(target_input);
+    let target_key = normalize_worktree_key(&target_canonical);
+    let main_key = normalize_worktree_key(&main);
+    if target_key == main_key {
+        return Err(AppError::new(
+            "worktree_main_not_lockable",
+            "主工作区不支持锁定或解锁，只有附属工作区可以锁定。",
+        )
+        .with_generation(generation));
+    }
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("worktree", &repo_key(&main)))?;
+    let mut guard = write_lock(backend, &root, generation, request_id).await?;
+    let outcome = async {
+        let listed = run_spec(
+            &mut guard,
+            worktree_list_command(&git.path, &root),
+            false,
+            false,
+        )
+        .await?;
+        if listed.exit_code != 0 {
+            return Err(git_failure(
+                "worktree_lock_failed",
+                &listed,
+                "无法读取工作区列表，未修改锁定状态。",
+            ));
+        }
+        let entries = parse_worktree_list(&String::from_utf8_lossy(&listed.stdout));
+        let Some(matched) = entries
+            .into_iter()
+            .find(|entry| normalize_worktree_key(&entry.path) == target_key)
+        else {
+            return Err(AppError::new(
+                "not_worktree",
+                "目标目录不属于当前仓库的附属工作区，未修改锁定状态。",
+            ));
+        };
+        let command = if lock {
+            worktree_lock_command(&git.path, &root, &matched.path, reason.as_deref())
+        } else {
+            worktree_unlock_command(&git.path, &root, &matched.path)
+        };
+        let output = run_spec(&mut guard, command, true, false).await?;
+        if output.exit_code != 0 {
+            let detail = redact_error_text(String::from_utf8_lossy(&output.stderr).trim());
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("already locked") {
+                return Err(AppError::new(
+                    "worktree_already_locked",
+                    "该工作区已经处于锁定状态。",
+                ));
+            }
+            if lower.contains("is not locked") {
+                return Err(AppError::new(
+                    "worktree_not_locked",
+                    "该工作区当前未锁定，无需解锁。",
+                ));
+            }
+            if lower.contains("main working tree") {
+                return Err(AppError::new(
+                    "worktree_main_not_lockable",
+                    "主工作区不支持锁定或解锁，只有附属工作区可以锁定。",
+                ));
+            }
+            let fallback = if lock {
+                "锁定工作区失败。"
+            } else {
+                "解锁工作区失败。"
+            };
+            return Err(git_failure("worktree_lock_failed", &output, fallback));
+        }
+        Ok(repo_key(&matched.path))
+    }
+    .await;
+    let generation = guard.finish();
+    let canonical_target = outcome.map_err(|error| attach_generation(error, generation))?;
+    let note = if lock {
+        match &reason {
+            Some(text) => format!("已锁定工作区（原因：{text}）。"),
+            None => "已锁定工作区，删除保护已生效。".to_string(),
+        }
+    } else {
+        "已解锁工作区。".to_string()
+    };
+    Ok(WorktreeLockResult {
+        generation,
+        path: canonical_target,
+        locked: lock,
+        reason: if lock { reason } else { None },
+        note,
+    })
 }
 
 #[cfg(test)]
@@ -400,5 +780,102 @@ mod tests {
         let error = remove_worktree(&backend, &repo_key(&linked), true, 1).await.unwrap_err();
         assert_eq!(error.code, "worktree_locked");
         assert!(linked.join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_lock_unlock_and_prune_preview_execute_on_real_git() {
+        let fixture = crate::test_support::git_fixture("wt-r6-lock-prune");
+        let backend = fixture.backend();
+        let main = fixture.repo("main");
+        git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("a.txt"), "a\n").unwrap();
+        git(&main, &["add", "--", "a.txt"]);
+        git(&main, &["commit", "-m", "base"]);
+
+        let linked = fixture.path().join("wt-lockable");
+        git(&main, &["worktree", "add", "-b", "feat-lock", repo_key(&linked).as_str()]);
+        let stale = fixture.path().join("wt-stale");
+        git(&main, &["worktree", "add", "-b", "feat-stale", repo_key(&stale).as_str()]);
+
+        let main_path = repo_key(&main);
+        let opened = crate::git::ops::open_repository(&backend, &main_path, 1)
+            .await
+            .unwrap();
+
+        // Main worktree cannot be locked.
+        let main_lock_err = lock_worktree(
+            &backend,
+            &main_path,
+            &main_path,
+            Some("nope"),
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(main_lock_err.code, "worktree_main_not_lockable");
+
+        // Lock linked worktree with a reason; verify overview sees lock_reason and remove is blocked.
+        let locked = lock_worktree(
+            &backend,
+            &main_path,
+            &repo_key(&linked),
+            Some("on removable drive"),
+            opened.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(locked.locked);
+        assert_eq!(locked.reason.as_deref(), Some("on removable drive"));
+
+        let overview =
+            crate::git::heads::worktree_overview(&backend, std::slice::from_ref(&main_path), 4)
+                .await
+                .unwrap();
+        let item = overview
+            .items
+            .iter()
+            .find(|it| it.branch.as_deref() == Some("feat-lock"))
+            .unwrap();
+        assert!(item.locked);
+        assert_eq!(item.lock_reason.as_deref(), Some("on removable drive"));
+
+        // Unlock linked worktree.
+        let unlocked = unlock_worktree(
+            &backend,
+            &main_path,
+            &repo_key(&linked),
+            locked.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(!unlocked.locked);
+
+        // No prunable worktrees before directory removal.
+        let empty_preview = worktree_prune_preview(&backend, &main_path, unlocked.generation, 6)
+            .await
+            .unwrap();
+        assert!(empty_preview.entries.is_empty());
+
+        // Manually delete `wt-stale` directory to make it prunable.
+        fs::remove_dir_all(&stale).unwrap();
+        let preview = worktree_prune_preview(&backend, &main_path, empty_preview.generation, 7)
+            .await
+            .unwrap();
+        assert_eq!(preview.entries.len(), 1);
+        assert!(preview.entries[0].path.contains("wt-stale"));
+
+        let pruned = worktree_prune(&backend, &main_path, preview.generation, 8)
+            .await
+            .unwrap();
+        assert_eq!(pruned.pruned.len(), 1);
+
+        // After prune, preview is empty again.
+        let after = worktree_prune_preview(&backend, &main_path, pruned.generation, 9)
+            .await
+            .unwrap();
+        assert!(after.entries.is_empty());
     }
 }

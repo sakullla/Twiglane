@@ -790,7 +790,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       }),
     );
 
-    // 模拟外部 Merge 工具保存后返回应用：repo-changed 与 refreshStatus 将 generation 推进到 5，且 conflictView 返回保存后的新文本
+    // 第一次外部保存（例如工具写出临时文件或中途 Auto Save）：generation 4 -> 5
     mocks.api.mergeSession.mockResolvedValue(makeConflictSession(5));
     mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([conflictFile], 5));
     mocks.api.conflictView.mockResolvedValue({
@@ -800,7 +800,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       editable: true,
       ours: side("ours line\n"),
       theirs: side("theirs line\n"),
-      result: side("const mergedByExternalTool = true;\n"),
+      result: side("const intermediateExternalSave = 1;\n"),
       note: "",
     });
 
@@ -810,13 +810,36 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     expect(repoChangedHandler).toBeTruthy();
     repoChangedHandler!({ path: LOCAL_REPO, generation: 5, degraded: false });
 
-    // MergeModal 检测到外部 Merge 后 generation 推进，自动按新 generation 重读 conflictView 并以新内容重建 ConflictResolver
     await waitFor(() =>
       expect(mocks.api.conflictView).toHaveBeenCalledWith(LOCAL_REPO, "src/conflict.ts", 5, expect.any(Number)),
     );
     await waitFor(() => {
       const editor = mergeDialog.querySelector<HTMLTextAreaElement>("textarea");
-      expect(editor?.value).toContain("mergedByExternalTool");
+      expect(editor?.value).toContain("intermediateExternalSave");
+    });
+
+    // 第二次外部保存（用户最终保存并返回）：generation 5 -> 6，不能停留在 gen 5 旧内容
+    mocks.api.mergeSession.mockResolvedValue(makeConflictSession(6));
+    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([conflictFile], 6));
+    mocks.api.conflictView.mockResolvedValue({
+      path: "src/conflict.ts",
+      generation: 6,
+      kind: "both_modified",
+      editable: true,
+      ours: side("ours line\n"),
+      theirs: side("theirs line\n"),
+      result: side("const finalExternalMergedResult = 2;\n"),
+      note: "",
+    });
+
+    repoChangedHandler!({ path: LOCAL_REPO, generation: 6, degraded: false });
+
+    await waitFor(() =>
+      expect(mocks.api.conflictView).toHaveBeenCalledWith(LOCAL_REPO, "src/conflict.ts", 6, expect.any(Number)),
+    );
+    await waitFor(() => {
+      const editor = mergeDialog.querySelector<HTMLTextAreaElement>("textarea");
+      expect(editor?.value).toContain("finalExternalMergedResult");
     });
     expect(mergeDialog.textContent).toContain("文件里没有冲突标记");
   });

@@ -100,6 +100,11 @@
   let externalMergeReloadEpoch = $state(0);
   let effectiveFocusPath = $derived(externalMergeReloadFocus ?? focusPath);
 
+  function clearExternalMerge() {
+    pendingExternalMerge = null;
+    externalMergeReloadFocus = null;
+  }
+
   function handleOpenExternalMerge(path: string) {
     if (!onOpenExternalMerge) return;
     const pending = { repo: opened.summary.path, path, generation: opened.generation };
@@ -109,12 +114,12 @@
       void (outcome as Promise<unknown>).then(
         (ok) => {
           if (ok === false && pendingExternalMerge === pending) {
-            pendingExternalMerge = null;
+            clearExternalMerge();
           }
         },
         () => {
           if (pendingExternalMerge === pending) {
-            pendingExternalMerge = null;
+            clearExternalMerge();
           }
         },
       );
@@ -127,13 +132,12 @@
     const pending = pendingExternalMerge;
     if (!pending) return;
     if (pending.repo !== repo) {
-      pendingExternalMerge = null;
-      externalMergeReloadFocus = null;
+      clearExternalMerge();
       return;
     }
     if (gen > pending.generation) {
       externalMergeReloadFocus = pending.path;
-      pendingExternalMerge = null;
+      pendingExternalMerge = { ...pending, generation: gen };
       externalMergeReloadEpoch += 1;
     }
   });
@@ -161,12 +165,12 @@
       {initialSource}
       {initialTarget}
       {initialMode}
-      {initialAbort}
+      initialAbort={externalMergeReloadEpoch === 0 && initialAbort}
       {disabled}
       {nextId}
       onSnapshot={(snapshot) => {
-        if (pendingExternalMerge && snapshot.generation > pendingExternalMerge.generation) {
-          pendingExternalMerge = null;
+        if (pendingExternalMerge) {
+          clearExternalMerge();
         }
         onSnapshot(snapshot);
       }}
@@ -184,6 +188,9 @@
       onOperation={(operation, unresolved) => {
         sessionOperation = operation;
         sessionUnresolved = unresolved;
+        if (pendingExternalMerge && (operation === "none" || unresolved === 0)) {
+          clearExternalMerge();
+        }
       }}
       {onClose}
       {closeLabel}

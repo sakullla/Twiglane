@@ -844,6 +844,89 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     expect(mergeDialog.textContent).toContain("文件里没有冲突标记");
   });
 
+  it("R9（T7-A4）：外部 Merge 工具启动失败后清理挂起态，后续 repo-changed 不重读 conflictView 也不重建 MergePanel 丢失编辑态", async () => {
+    const conflictFile: FileChange = {
+      path: "src/conflict.ts",
+      originalPath: null,
+      staged: "none",
+      unstaged: "none",
+      untracked: false,
+      unmerged: true,
+    };
+    const makeConflictSession = (gen: number) => ({
+      generation: gen,
+      operation: "merge",
+      canContinue: false,
+      canAbort: true,
+      source: "feature",
+      target: "main",
+      headOid: HEAD_OID,
+      conflicts: [{ path: "src/conflict.ts", kind: "both_modified", summary: "双边修改冲突" }],
+      unresolved: 1,
+      note: "还有 1 个冲突待处理。",
+      snapshot: makeSnapshot([conflictFile], gen),
+    });
+    const side = (text: string) => ({ present: true, binary: false, truncated: false, text, summary: "" });
+
+    mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, "", [conflictFile], 4));
+    mocks.api.mergeSession.mockResolvedValue(makeConflictSession(4));
+    mocks.api.conflictView.mockResolvedValue({
+      path: "src/conflict.ts",
+      generation: 4,
+      kind: "both_modified",
+      editable: true,
+      ours: side("ours line\n"),
+      theirs: side("theirs line\n"),
+      result: side("const initialText = 1;\n"),
+      note: "",
+    });
+    mocks.api.openExternalTool.mockRejectedValueOnce({
+      code: "external_tool_unconfigured",
+      message: "尚未配置本机外部 Merge 工具。",
+    });
+
+    await openLocalRepo();
+    const palette = await openCommandPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /分支合并/ }));
+    const mergeDialog = await screen.findByRole("dialog", { name: /合并分支/ });
+    await waitFor(() =>
+      expect(mocks.api.conflictView).toHaveBeenCalledWith(LOCAL_REPO, "src/conflict.ts", 4, expect.any(Number)),
+    );
+
+    // 点击「外部 Merge 工具」但启动失败（openExternalTool reject -> App 返回 false）
+    const externalMergeBtn = await waitFor(() => {
+      const btn = mergeDialog.querySelector<HTMLButtonElement>("[data-external-merge-tool]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(externalMergeBtn);
+    await waitFor(() => expect(document.querySelector(".toasts [data-toast-external-tools]")).toBeTruthy());
+
+    // 用户改用应用内编辑修改了结果文本
+    const editorBefore = await waitFor(() => {
+      const el = mergeDialog.querySelector<HTMLTextAreaElement>("textarea");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    await fireEvent.input(editorBefore, { target: { value: "const localInAppEdit = 42;\n" } });
+    expect(editorBefore.value).toBe("const localInAppEdit = 42;\n");
+
+    // 之后仓库收到无关后台 repo-changed 推进到 generation = 5
+    const conflictCallsBefore = mocks.api.conflictView.mock.calls.length;
+    mocks.api.mergeSession.mockResolvedValue(makeConflictSession(5));
+    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([conflictFile], 5));
+    const repoChangedHandler = mocks.listenEvent.mock.calls.find(([eventName]) => eventName === "repo-changed")?.[1] as
+      | ((payload: { path: string; generation: number; degraded: boolean }) => void)
+      | undefined;
+    expect(repoChangedHandler).toBeTruthy();
+    repoChangedHandler!({ path: LOCAL_REPO, generation: 5, degraded: false });
+
+    await waitFor(() => expect(mocks.api.refreshStatus).toHaveBeenCalled());
+    // 确认未触发 MergePanel 重建、未重读 conflictView、应用内编辑草稿完好保留
+    expect(mocks.api.conflictView).toHaveBeenCalledTimes(conflictCallsBefore);
+    expect(mergeDialog.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("const localInAppEdit = 42;\n");
+  });
+
   it("R9（Finding #3）：外部工具返回真实错误码（未配置/路径无效/启动失败）时在 .toasts 展示「外部工具设置…」直达按钮", async () => {
     mocks.api.openExternalTool.mockRejectedValueOnce({
       code: "external_tool_unconfigured",

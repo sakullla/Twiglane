@@ -95,7 +95,8 @@
    * 递增重挂载 epoch 以按最新 generation 重读 mergeSession 与 conflictView 并重建 ConflictResolver。
    * 仅在挂起外部 Merge 时生效，不影响正常编辑态或面板内部写入。
    */
-  let pendingExternalMerge = $state<{ repo: string; path: string; generation: number } | null>(null);
+  let pendingExternalMerge = $state.raw<{ token: number; repo: string; path: string; generation: number } | null>(null);
+  let externalMergeToken = 0;
   let externalMergeReloadFocus = $state<string | null>(null);
   let externalMergeReloadEpoch = $state(0);
   let effectiveFocusPath = $derived(externalMergeReloadFocus ?? focusPath);
@@ -107,18 +108,18 @@
 
   function handleOpenExternalMerge(path: string) {
     if (!onOpenExternalMerge) return;
-    const pending = { repo: opened.summary.path, path, generation: opened.generation };
-    pendingExternalMerge = pending;
+    const token = ++externalMergeToken;
+    pendingExternalMerge = { token, repo: opened.summary.path, path, generation: opened.generation };
     const outcome = onOpenExternalMerge(path);
     if (outcome && typeof (outcome as Promise<unknown>).then === "function") {
       void (outcome as Promise<unknown>).then(
         (ok) => {
-          if (ok === false && pendingExternalMerge === pending) {
+          if (ok === false && pendingExternalMerge?.token === token) {
             clearExternalMerge();
           }
         },
         () => {
-          if (pendingExternalMerge === pending) {
+          if (pendingExternalMerge?.token === token) {
             clearExternalMerge();
           }
         },

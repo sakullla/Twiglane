@@ -345,7 +345,7 @@
     }
     if (stay) return false;
     const left = state.unresolved;
-    const finish = continueActionLabel(state.operation);
+    const finish = continueLabel(state.operation);
     onNotice(
       filePending(here.path)
         ? `没有其他未处理的文件。明确标记这个文件后可以${finish}。`

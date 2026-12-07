@@ -175,6 +175,7 @@
           min="1"
           class="input lh-num"
           aria-label="起始行号"
+          title={loading ? "正在读取选中行历史…" : "输入起始行号（从 1 开始）"}
           bind:value={startInput}
           disabled={loading}
         />
@@ -187,11 +188,12 @@
           min="1"
           class="input lh-num"
           aria-label="结束行号"
+          title={loading ? "正在读取选中行历史…" : "输入结束行号"}
           bind:value={endInput}
           disabled={loading}
         />
       </label>
-      <button type="submit" class="btn btn-secondary btn-sm" disabled={loading}>
+      <button type="submit" class="btn btn-secondary btn-sm" title={loading ? "正在读取选中行历史…" : "按输入的起止行号重新查询"} disabled={loading}>
         <Icon name="search" size={13} />查询区间
       </button>
     </form>
@@ -291,6 +293,7 @@
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
+                title={loading ? "正在读取更多提交…" : "加载更早的选中行历史提交"}
                 disabled={loading}
                 onclick={() => void load(Math.min(100, limit + 20))}
               >

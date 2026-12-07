@@ -136,7 +136,7 @@
     } catch (error) {
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
-      if (normalized.code === "stale" && !retried) {
+      if ((normalized.code === "stale" || normalized.code === "stale_state") && !retried) {
         working = false;
         await runExport(destPath, true);
         return;
@@ -217,7 +217,7 @@
     } catch (error) {
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
-      if (normalized.code === "stale" && !retried) {
+      if ((normalized.code === "stale" || normalized.code === "stale_state") && !retried) {
         previewing = false;
         await runApplyPreview(true);
         return;
@@ -259,7 +259,7 @@
     } catch (error) {
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
-      if (normalized.code === "stale") {
+      if (normalized.code === "stale" || normalized.code === "stale_state") {
         preview = null;
         reloadPreview = true;
         applyNotice = "仓库在预检后发生变化，本次未应用补丁。已按最新状态重新预检，请核对后再应用。";
@@ -294,6 +294,7 @@
         type="button"
         role="tab"
         aria-selected={tab === "export"}
+        title={working ? BUSY_REASON : "导出工作区或提交补丁"}
         disabled={working}
         onclick={() => (tab = "export")}
       >
@@ -303,6 +304,7 @@
         type="button"
         role="tab"
         aria-selected={tab === "apply"}
+        title={working ? BUSY_REASON : "预检并应用本机补丁或文本"}
         disabled={working}
         onclick={() => (tab = "apply")}
       >
@@ -318,6 +320,7 @@
               <button
                 type="button"
                 aria-pressed={exportKind === "commits"}
+                title={blocked ? BUSY_REASON : "导出所选提交的标准 format-patch 补丁"}
                 disabled={blocked}
                 onclick={() => {
                   exportKind = "commits";
@@ -329,6 +332,7 @@
               <button
                 type="button"
                 aria-pressed={exportKind === "worktree"}
+                title={blocked ? BUSY_REASON : "导出当前工作区未提交改动"}
                 disabled={blocked}
                 onclick={() => {
                   exportKind = "worktree";
@@ -363,6 +367,7 @@
               <input
                 type="checkbox"
                 bind:checked={exportStagedOnly}
+                title={blocked ? BUSY_REASON : "仅导出已暂存改动（--staged）"}
                 disabled={blocked}
                 onchange={() => (exported = null)}
               />
@@ -380,6 +385,7 @@
           <button
             type="button"
             class="btn btn-secondary"
+            title={blocked ? BUSY_REASON : "生成只读补丁文本预览"}
             disabled={blocked}
             onclick={() => void runExport(null)}
           >
@@ -389,6 +395,7 @@
           <button
             type="button"
             class="btn btn-primary"
+            title={blocked ? BUSY_REASON : "选择保存路径并导出为 .patch 文件"}
             disabled={blocked}
             onclick={() => void saveExportToFile()}
           >
@@ -431,6 +438,7 @@
           <button
             type="button"
             class="btn btn-secondary btn-sm"
+            title={blocked ? BUSY_REASON : "从本机选择 .patch 或 .diff 补丁文件"}
             disabled={blocked}
             onclick={() => void loadPatchFromFile()}
           >
@@ -445,6 +453,7 @@
           <button
             type="button"
             class="btn btn-secondary btn-sm"
+            title={blocked ? BUSY_REASON : !patchText.trim() ? "请先选择补丁文件或粘贴补丁内容" : "只读预检补丁受影响文件与可行模式"}
             disabled={blocked || !patchText.trim()}
             onclick={() => void runApplyPreview()}
           >
@@ -458,6 +467,7 @@
           aria-label="补丁内容"
           placeholder="在此粘贴 .patch / .diff 内容，或点击上方按钮从本机读取…"
           spellcheck="false"
+          title={working ? BUSY_REASON : undefined}
           disabled={working}
           value={patchText}
           oninput={(event) => {
@@ -589,7 +599,7 @@
 
   {#snippet footer()}
     <span class="spacer"></span>
-    <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>关闭</button>
+    <button type="button" class="btn btn-secondary" title={working ? BUSY_REASON : undefined} disabled={working} onclick={onClose}>关闭</button>
     {#if tab === "apply"}
       <button
         type="button"

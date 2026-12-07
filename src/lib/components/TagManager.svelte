@@ -527,7 +527,7 @@
       {/if}
       <input class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
       <label class="switch">
-        <input type="checkbox" data-tag-sign bind:checked={signTag} disabled={blocked} />
+        <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "调用 git tag -s 创建签名标签"} disabled={blocked} />
         <span>GPG / SSH 签名标签（-s）</span>
       </label>
       <p class="hint">{signTag ? "将调用 git tag -s 对标签签名；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
@@ -566,6 +566,7 @@
           aria-label="目标远程"
           data-tag-remote-select
           value={remote}
+          title={writing ? BUSY_REASON : "选择推送或删除远程标签的目标远程"}
           disabled={writing}
           onchange={(event) => (selectedRemote = (event.currentTarget as HTMLSelectElement).value)}
         >
@@ -696,7 +697,7 @@
       }}
     >
       <label class="confirm-option">
-        <input type="checkbox" class="checkbox" data-delete-remote-tag-local bind:checked={alsoDeleteLocalTag} disabled={writing} />
+        <input type="checkbox" class="checkbox" data-delete-remote-tag-local bind:checked={alsoDeleteLocalTag} title={writing ? BUSY_REASON : "勾选后同时删除本地同名标签"} disabled={writing} />
         <span>同时删除本地同名标签 <code>{pending.tag.name}</code><small>不勾选时本地标签不受影响</small></span>
       </label>
     </ConfirmDialog>

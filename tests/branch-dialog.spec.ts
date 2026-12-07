@@ -24,6 +24,8 @@ const worktreePrune = vi.hoisted(() => vi.fn());
 const lockWorktree = vi.hoisted(() => vi.fn());
 const unlockWorktree = vi.hoisted(() => vi.fn());
 const repoHeads = vi.hoisted(() => vi.fn());
+const linkedWorktreeHeads = vi.hoisted(() => vi.fn());
+const linkedWorktreeOverview = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
   api: {
@@ -53,11 +55,14 @@ vi.mock("../src/lib/api", () => ({
     lockWorktree,
     unlockWorktree,
     repoHeads,
+    linkedWorktreeHeads,
+    linkedWorktreeOverview,
   },
   pickDirectory: vi.fn(),
 }));
 
 import { pickDirectory } from "../src/lib/api";
+import { remoteRepositoryKey } from "../src/lib/remote-worktree";
 import { resetRecentBranchesMemory } from "../src/lib/recent-branches";
 import BranchDialog from "../src/lib/components/BranchDialog.svelte";
 import BranchPicker from "../src/lib/components/BranchPicker.svelte";
@@ -1330,8 +1335,12 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     lockWorktree.mockReset();
     unlockWorktree.mockReset();
     repoHeads.mockReset();
+    linkedWorktreeHeads.mockReset();
+    linkedWorktreeOverview.mockReset();
     repoHeads.mockResolvedValue([]);
+    linkedWorktreeHeads.mockResolvedValue([]);
     worktreeOverview.mockResolvedValue({ items: [] });
+    linkedWorktreeOverview.mockResolvedValue({ items: [] });
     vi.mocked(pickDirectory).mockReset();
   });
 
@@ -1476,5 +1485,122 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     const unlockItem = within(lockedMenu).getByRole("menuitem", { name: "解锁工作区" });
     await fireEvent.click(unlockItem);
     await waitFor(() => expect(unlockWorktree).toHaveBeenCalledWith("/repo", "/wt/feat", 4, 9));
+  });
+
+  it("R6 SSH 远端仓库通过 linkedWorktreeOverview 加载工作区锁定元数据、保护删除并提供解锁入口", async () => {
+    const remoteRepo = remoteRepositoryKey("host-1", "/srv/repo");
+    const remoteWtKey = remoteRepositoryKey("host-1", "/srv/wt/locked");
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/srv/repo" },
+        { name: "feat/remote-wt", remote: false, current: false, upstream: null, worktree: "/srv/wt/locked" },
+      ],
+      snapshot: opened.snapshot,
+    });
+    linkedWorktreeHeads.mockResolvedValue([
+      { path: "/srv/wt/locked", branch: "feat/remote-wt", headOid: "b".repeat(40), detached: false, worktree: true, missing: false },
+    ]);
+    linkedWorktreeOverview.mockResolvedValue({
+      items: [
+        {
+          path: remoteWtKey,
+          branch: "feat/remote-wt",
+          headOid: "b".repeat(40),
+          detached: false,
+          main: false,
+          locked: true,
+          lockReason: "远端发布锁定",
+          prunable: false,
+          prunableReason: null,
+        },
+      ],
+    });
+    unlockWorktree.mockResolvedValue({
+      generation: 5,
+      path: "/srv/wt/locked",
+      locked: false,
+      reason: null,
+      note: "已解锁工作区 locked。",
+    });
+
+    const remoteOpened: OpenedRepository = {
+      ...opened,
+      summary: { name: "demo", path: remoteRepo },
+    };
+    render(BranchDialog, { props: { ...props(), opened: remoteOpened, branchGroups: false } });
+
+    await waitFor(() => expect(linkedWorktreeOverview).toHaveBeenCalledWith(remoteRepo));
+    const badge = await waitFor(() => {
+      const el = document.querySelector('[data-worktree-locked="/srv/wt/locked"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(badge.getAttribute("title")).toContain("远端发布锁定");
+
+    const wtRow = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((r) =>
+      r.textContent?.includes("feat/remote-wt"),
+    )!;
+    await fireEvent.contextMenu(wtRow, { clientX: 60, clientY: 60 });
+    const menu = screen.getByRole("menu");
+    const removeItem = within(menu).getByRole("menuitem", { name: /删除.*工作区/ });
+    expect(removeItem.getAttribute("aria-disabled")).toBe("true");
+    expect(removeItem.getAttribute("title")).toContain("已锁定");
+
+    const unlockItem = within(menu).getByRole("menuitem", { name: "解锁工作区" });
+    await fireEvent.click(unlockItem);
+    await waitFor(() => expect(unlockWorktree).toHaveBeenCalledWith(remoteRepo, "/srv/wt/locked", 4, 9));
+  });
+
+  it("R6 --detach 模式允许输入任意提交 OID 并以 detach 模式创建工作区", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/repo" },
+        { name: "feat/free", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    createWorktree.mockResolvedValue({ path: "/wt/detached-dir", branch: null, detached: true });
+
+    render(BranchDialog, {
+      props: {
+        ...props(),
+        branchGroups: false,
+        startCreating: true,
+        startInWorktree: true,
+      },
+    });
+
+    await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-worktree-mode="detach"]');
+      expect(btn && !btn.disabled).toBe(true);
+    });
+    await fireEvent.click(document.querySelector('[data-worktree-mode="detach"]')!);
+
+    // 在「新分支的起点」选择器里输入任意提交 OID，选择自定义项。
+    const picker = await screen.findByRole("button", { name: "新分支的起点" });
+    await fireEvent.click(picker);
+    const search = await screen.findByRole("combobox");
+    await fireEvent.input(search, { target: { value: "deadbeef1234" } });
+    const customOpt = await screen.findByRole("option", { name: /deadbeef1234/ });
+    await fireEvent.click(customOpt);
+
+    const dirInput = document.querySelector<HTMLInputElement>("[data-worktree-dir] input")!;
+    await fireEvent.input(dirInput, { target: { value: "/wt/detached-dir" } });
+    await fireEvent.submit(document.querySelector<HTMLFormElement>("[data-branch-create]")!);
+
+    await waitFor(() =>
+      expect(createWorktree).toHaveBeenCalledWith(
+        "/repo",
+        null,
+        "deadbeef1234",
+        "/wt",
+        "detached-dir",
+        4,
+        9,
+        "detach",
+      ),
+    );
   });
 });

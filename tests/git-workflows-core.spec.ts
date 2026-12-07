@@ -406,6 +406,31 @@ describe("R1 ResetModal：受保护任意提交重置", () => {
     expect(screen.getByText(/游离 HEAD 状态/)).toBeTruthy();
     expect(screen.queryByRole("radiogroup", { name: "重置模式" })).toBeNull();
   });
+
+  it("远端返回 stale_state 时走中性重读预览流程，不显示红色错误横幅", async () => {
+    mocks.resetPreview
+      .mockResolvedValueOnce(makeResetPreview())
+      .mockResolvedValueOnce(makeResetPreview({ generation: 5 }));
+    mocks.resetBranch.mockRejectedValueOnce({ code: "stale_state", message: "远端状态已变化", generation: 5 });
+
+    render(ResetModal, {
+      props: {
+        opened: makeOpened(),
+        target: OID_TARGET,
+        disabled: false,
+        nextId: () => 14,
+        onClose: vi.fn(),
+        onDone: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(mocks.resetPreview).toHaveBeenCalledTimes(1));
+    await fireEvent.click(screen.getByRole("button", { name: "混合重置到 bbbbbbb" }));
+
+    await waitFor(() => expect(mocks.resetPreview).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(/仓库在预览后已发生变化/)).toBeTruthy();
+    expect(document.querySelector(".callout.error")).toBeNull();
+  });
 });
 
 /* ========================================================================= */
@@ -508,6 +533,50 @@ describe("R3 Stash 进阶能力与文件列表批量入口", () => {
     await waitFor(() =>
       expect(mocks.saveStash).toHaveBeenCalledWith("/repo", false, "", 4, 21, { keepIndex: true }),
     );
+  });
+
+  it("--staged 启用时文件范围预览仅展示实际会被收起的已暂存文件，不列出仅未暂存的已跟踪文件", async () => {
+    mocks.stashState.mockImplementation(async (_repo: string, _inc: boolean, _gen: number, _reqId: number, opts?: { stagedOnly?: boolean }) =>
+      makeStashState({
+        preview: {
+          canSave: true,
+          trackedCount: 2,
+          untrackedCount: 0,
+          ignoredCount: 0,
+          trackedPaths: ["src/staged.ts", "src/unstaged-only.ts"],
+          untrackedPaths: [],
+          ignoredPaths: [],
+          includeUntracked: false,
+          stagedOnly: Boolean(opts?.stagedOnly),
+          stagedCount: 1,
+          stagedPaths: ["src/staged.ts"],
+          willSaveCount: opts?.stagedOnly ? 1 : 2,
+          willSavePaths: opts?.stagedOnly ? ["src/staged.ts"] : ["src/staged.ts", "src/unstaged-only.ts"],
+          summary: opts?.stagedOnly ? "将仅保存 1 个已暂存文件。" : "将保存 2 个已跟踪文件。",
+        },
+      }),
+    );
+
+    render(StashPanel, {
+      props: {
+        opened: makeOpened(),
+        disabled: false,
+        nextId: () => 23,
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenChanges: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(screen.getByText("staged.ts")).toBeTruthy());
+    expect(screen.getByText("unstaged-only.ts")).toBeTruthy();
+
+    await fireEvent.click(document.querySelector<HTMLInputElement>("[data-stash-staged-only]")!);
+    await waitFor(() => expect(screen.getByText("将仅保存 1 个已暂存文件。")).toBeTruthy());
+    expect(screen.getByText("staged.ts")).toBeTruthy();
+    expect(screen.queryByText("unstaged-only.ts")).toBeNull();
   });
 
   it("从临时保存记录新建分支（git stash branch）：校验空名、成功创建并更新快照", async () => {
@@ -1011,6 +1080,43 @@ describe("R7 PatchModal：补丁导出与预检应用", () => {
     await fireEvent.click(screen.getByRole("button", { name: /预检补丁/ }));
     await waitFor(() => expect(screen.getByText(/补丁格式损坏/)).toBeTruthy());
     expect(document.querySelector<HTMLButtonElement>("[data-patch-apply-submit]")!.disabled).toBe(true);
+  });
+
+  it("应用补丁遇到远端 stale_state 时自动重新预检，不报红错", async () => {
+    const cleanPreview: PatchApplyPreview = {
+      generation: 4,
+      canApplyClean: true,
+      canApplyIndex: true,
+      canApplyThreeWay: true,
+      additions: 1,
+      deletions: 0,
+      files: [{ path: "src/a.ts", additions: 1, deletions: 0, binary: false }],
+      note: "可干净应用。",
+      errorDetail: null,
+    };
+    mocks.applyPatchPreview
+      .mockResolvedValueOnce(cleanPreview)
+      .mockResolvedValueOnce({ ...cleanPreview, generation: 5 });
+    mocks.applyPatch.mockRejectedValueOnce({ code: "stale_state", message: "远端状态已变更", generation: 5 });
+
+    render(PatchModal, {
+      props: {
+        opened: makeOpened(),
+        initialTab: "apply",
+        disabled: false,
+        nextId: () => 43,
+        onClose: vi.fn(),
+      },
+    });
+
+    await fireEvent.input(screen.getByLabelText("补丁内容"), { target: { value: "diff --git a/a b/a\n+x\n" } });
+    await fireEvent.click(screen.getByRole("button", { name: /预检补丁/ }));
+    await waitFor(() => expect(document.querySelector<HTMLButtonElement>("[data-patch-apply-submit]")!.disabled).toBe(false));
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-patch-apply-submit]")!);
+    await waitFor(() => expect(mocks.applyPatchPreview).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(/仓库在预检后发生变化/)).toBeTruthy();
+    expect(document.querySelector(".callout.error")).toBeNull();
   });
 });
 

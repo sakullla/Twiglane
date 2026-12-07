@@ -438,7 +438,19 @@
     } catch {
       worktreeHeads = {};
     }
-    if (!isRemoteRepositoryKey(anchor) && typeof api.worktreeOverview === "function") {
+    if (isRemoteRepositoryKey(anchor)) {
+      if (typeof api.linkedWorktreeOverview === "function") {
+        try {
+          const overview = await api.linkedWorktreeOverview(anchor);
+          if (opened.summary.path !== anchor) return;
+          worktreeMeta = Object.fromEntries(
+            overview.items.map((item) => [parseRemoteRepositoryKey(item.path)?.path ?? item.path, item]),
+          );
+        } catch {
+          // 读取远端工作区总览失败不阻断列表展示
+        }
+      }
+    } else if (typeof api.worktreeOverview === "function") {
       try {
         const overview = await api.worktreeOverview([anchor, ...paths], nextId());
         if (opened.summary.path !== anchor) return;
@@ -1643,6 +1655,7 @@
               class="btn btn-ghost btn-sm"
               aria-checked={worktreeMode === "new-branch"}
               data-worktree-mode="new-branch"
+              title={blocked ? BUSY_REASON : "在新目录里新建分支并检出"}
               disabled={blocked}
               onclick={() => (worktreeMode = "new-branch")}
             >新建分支</button>
@@ -1652,6 +1665,7 @@
               class="btn btn-ghost btn-sm"
               aria-checked={worktreeMode === "existing-branch"}
               data-worktree-mode="existing-branch"
+              title={blocked ? BUSY_REASON : "在新目录里检出已有本地分支"}
               disabled={blocked}
               onclick={() => {
                 worktreeMode = "existing-branch";
@@ -1667,6 +1681,7 @@
               class="btn btn-ghost btn-sm"
               aria-checked={worktreeMode === "detach"}
               data-worktree-mode="detach"
+              title={blocked ? BUSY_REASON : "以游离 HEAD 检出指定分支或提交 OID（--detach）"}
               disabled={blocked}
               onclick={() => (worktreeMode = "detach")}
             >游离提交（--detach）</button>
@@ -1691,6 +1706,7 @@
                 ? []
                 : [{ value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" }]}
               disabled={blocked}
+              allowCustom={createInWorktree && worktreeMode === "detach"}
               {branchGroups}
               onChange={(name) => (createBase = name)}
             />
@@ -2192,12 +2208,13 @@
       </div>
       {#snippet footer()}
         <span class="spacer"></span>
-        <button type="button" class="btn btn-secondary" disabled={writing} onclick={() => (prunePrompt = null)}>关闭</button>
+        <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={() => (prunePrompt = null)}>关闭</button>
         {#if prunePrompt?.preview && prunePrompt.preview.entries.length > 0}
           <button
             type="button"
             class="btn btn-danger"
             data-worktree-prune-confirm
+            title={blocked ? BUSY_REASON : "移除上述失效工作区的元数据记录"}
             disabled={blocked}
             onclick={() => void confirmPruneWorktrees()}
           >
@@ -2236,6 +2253,7 @@
             placeholder="例如：正在进行长期发布验证"
             bind:this={lockReasonInput}
             value={lockPrompt.reason}
+            title={writing ? BUSY_REASON : undefined}
             disabled={writing}
             oninput={(event) => {
               if (lockPrompt) lockPrompt = { ...lockPrompt, reason: (event.currentTarget as HTMLInputElement).value, error: null };
@@ -2246,8 +2264,8 @@
           <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{lockPrompt.error}</span></div>
         {/if}
         <div class="create-form-actions">
-          <button type="button" class="btn btn-secondary" disabled={writing} onclick={() => (lockPrompt = null)}>取消</button>
-          <button type="submit" class="btn btn-primary" disabled={blocked}>
+          <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={() => (lockPrompt = null)}>取消</button>
+          <button type="submit" class="btn btn-primary" title={blocked ? BUSY_REASON : undefined} disabled={blocked}>
             {#if writing}<span class="spinner"></span>{:else}<Icon name="lock" size={14} />{/if}
             确认锁定
           </button>

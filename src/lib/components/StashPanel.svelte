@@ -169,8 +169,23 @@
    */
   let scopes = $derived.by(() => {
     if (!preview) return [];
+    const trackedScope = stagedOnly
+      ? {
+          id: "tracked" as const,
+          label: "已暂存改动（将保存）",
+          tone: "save",
+          count: preview.stagedCount ?? preview.willSaveCount ?? 0,
+          paths: preview.stagedPaths ?? preview.willSavePaths ?? [],
+        }
+      : {
+          id: "tracked" as const,
+          label: "已跟踪改动",
+          tone: "save",
+          count: preview.trackedCount,
+          paths: preview.trackedPaths,
+        };
     const list: { id: ScopeKind; label: string; tone: string; count: number; paths: string[] }[] = [
-      { id: "tracked", label: "已跟踪改动", tone: "save", count: preview.trackedCount, paths: preview.trackedPaths },
+      trackedScope,
       {
         id: "untracked",
         label: includeUntracked ? "未跟踪文件" : "未跟踪文件（不保存）",
@@ -629,6 +644,7 @@
               type="checkbox"
               data-stash-staged-only
               checked={stagedOnly}
+              title={busy || disabled ? BUSY_REASON : "仅收起已暂存改动，工作区未暂存改动保持不动"}
               disabled={busy || disabled}
               onchange={(event) => setStagedOnly((event.currentTarget as HTMLInputElement).checked)}
             />
@@ -639,6 +655,7 @@
               type="checkbox"
               data-stash-keep-index
               checked={keepIndex}
+              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : "保存后保留已暂存改动在暂存区"}
               disabled={busy || disabled || stagedOnly}
               onchange={(event) => setKeepIndex((event.currentTarget as HTMLInputElement).checked)}
             />
@@ -658,6 +675,7 @@
             <button
               type="button"
               class="btn btn-ghost btn-sm"
+              title={busy || disabled ? BUSY_REASON : "取消局部路径限定，改为保存全部改动"}
               disabled={busy || disabled}
               onclick={() => (selectedPaths = [])}
             >改为保存全部改动</button>
@@ -1009,6 +1027,7 @@
             placeholder="例如 feature/from-stash"
             autocomplete="off"
             spellcheck="false"
+            title={busy ? BUSY_REASON : undefined}
             disabled={busy}
             bind:this={branchInput}
             value={branchPrompt.name}
@@ -1024,10 +1043,11 @@
           <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{branchPrompt.error}</span></div>
         {/if}
         <div class="stash-branch-actions">
-          <button type="button" class="btn btn-secondary" disabled={busy} onclick={() => (branchPrompt = null)}>取消</button>
+          <button type="button" class="btn btn-secondary" title={busy ? BUSY_REASON : undefined} disabled={busy} onclick={() => (branchPrompt = null)}>取消</button>
           <button
             type="submit"
             class="btn btn-primary"
+            title={busy || disabled ? BUSY_REASON : !branchPrompt.name.trim() ? "请先填写新分支名称" : undefined}
             disabled={busy || disabled || !branchPrompt.name.trim()}
           >
             {#if busy}<span class="spinner"></span>{:else}<Icon name="branch" size={14} />{/if}

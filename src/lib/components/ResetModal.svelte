@@ -121,7 +121,7 @@
       if (serial !== previewSerial || opened.summary.path !== path) return;
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
-      if (normalized.code === "stale" && !retried) {
+      if ((normalized.code === "stale" || normalized.code === "stale_state") && !retried) {
         loading = false;
         await loadPreview(true);
         return;
@@ -178,6 +178,7 @@
         notice = "检测到工作区或暂存区存在未提交改动，执行 --hard 前必须完成二次强确认。";
       } else if (
         normalized.code === "stale" ||
+        normalized.code === "stale_state" ||
         normalized.code === "reset_head_changed" ||
         normalized.code === "reset_branch_changed"
       ) {
@@ -287,6 +288,7 @@
                 class:danger={item.id === "hard"}
                 aria-checked={mode === item.id}
                 data-reset-mode={item.id}
+                title={working ? BUSY_REASON : `${item.label}（${item.flag}）：${item.summary}`}
                 disabled={working}
                 onclick={() => selectMode(item.id)}
               >
@@ -382,6 +384,7 @@
           type="checkbox"
           class="checkbox"
           bind:checked={dirtyHardAck}
+          title={working ? BUSY_REASON : "勾选确认了解 --hard 将永久丢弃未提交改动"}
           disabled={working}
           data-reset-hard-ack
         />
@@ -419,6 +422,7 @@
       <button
         type="button"
         class="btn btn-secondary"
+        title={working ? BUSY_REASON : undefined}
         disabled={working}
         onclick={() => {
           confirmingDirtyHard = false;
@@ -437,7 +441,7 @@
         确认硬重置并丢弃改动
       </button>
     {:else}
-      <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>取消</button>
+      <button type="button" class="btn btn-secondary" title={working ? BUSY_REASON : undefined} disabled={working} onclick={onClose}>取消</button>
       <button
         type="button"
         class={`btn ${mode === "hard" ? "btn-danger" : "btn-primary"}`}

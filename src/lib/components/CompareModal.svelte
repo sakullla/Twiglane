@@ -1177,6 +1177,7 @@
                   type="button"
                   class="compare-resolve-btn"
                   data-compare-resolve-btn
+                  title={resolvingRevision ? "正在解析提交引用…" : `解析 ${pickerQuery.trim()} 指向的提交`}
                   disabled={resolvingRevision}
                   onclick={() => void resolveCustomRevision()}
                 >

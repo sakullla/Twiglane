@@ -1118,6 +1118,7 @@
           aria-label="共同作者姓名"
           placeholder="姓名"
           bind:value={coAuthorName}
+          title={disabled ? BUSY_REASON : undefined}
           disabled={disabled}
         />
         <input
@@ -1125,6 +1126,7 @@
           aria-label="共同作者邮箱"
           placeholder="email@example.com"
           bind:value={coAuthorEmail}
+          title={disabled ? BUSY_REASON : undefined}
           disabled={disabled}
           onkeydown={(event) => {
             if (event.key === "Enter" && coAuthorName.trim() && coAuthorEmail.trim()) {
@@ -1136,6 +1138,7 @@
         <button
           type="button"
           class="btn btn-secondary btn-sm"
+          title={disabled ? BUSY_REASON : !coAuthorName.trim() || !coAuthorEmail.trim() ? "请填写共同作者的姓名和邮箱" : "添加 Co-authored-by 尾行"}
           disabled={disabled || !coAuthorName.trim() || !coAuthorEmail.trim()}
           onclick={() => addCoAuthor(coAuthorName, coAuthorEmail)}
         >添加</button>
@@ -1192,6 +1195,7 @@
             type="checkbox"
             data-commit-opt-signoff
             checked={activeOptions.signoff}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "在提交说明末尾追加 Signed-off-by 行"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ signoff: (event.currentTarget as HTMLInputElement).checked })}
           />
@@ -1202,6 +1206,7 @@
             type="checkbox"
             data-commit-opt-allow-empty
             checked={activeOptions.allowEmpty}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "允许在暂存区为空时创建空提交"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ allowEmpty: (event.currentTarget as HTMLInputElement).checked })}
           />
@@ -1212,6 +1217,7 @@
             type="checkbox"
             data-commit-opt-noverify
             checked={activeOptions.noVerify}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "跳过本地 pre-commit / commit-msg 钩子，提交后自动复位"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ noVerify: (event.currentTarget as HTMLInputElement).checked })}
           />
@@ -1223,6 +1229,7 @@
             aria-label="本次签名策略"
             data-commit-opt-gpg
             value={activeOptions.gpgSign}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "选择本次提交的 GPG / SSH 签名策略"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ gpgSign: (event.currentTarget as HTMLSelectElement).value as CommitGpgSign })}
           >

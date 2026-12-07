@@ -10,10 +10,11 @@ use crate::git::command::{
     commit_header_command, commit_numstat_command, commit_object_command, commit_signature_command,
     delete_branch_command, detach_at_command, diff_tree_command, history_details_command,
     history_log_command, ignored_files_command, line_history_command, local_branch_names_command,
-    ref_labels_command, rev_parse_command, show_current_branch_command, stash_apply_command,
-    stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
-    status_command, switch_command, unpushed_tips_command, verify_local_branch_command, HistoryLog,
-    EMPTY_TREE_OID, HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
+    ref_labels_command, reset_branch_command, rev_parse_command, show_current_branch_command,
+    stash_apply_command, stash_branch_command, stash_drop_command, stash_list_command,
+    stash_push_options_command, status_command, switch_command, unpushed_tips_command,
+    verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
+    LINE_HISTORY_MARKER,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -29,9 +30,9 @@ use crate::git::runner::{ProcessOutput, RealRunner};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
     ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffLine, FileHistoryPage,
-    HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResolvedRevision,
-    StashApplyResult, StashBranchResult, StashDetail, StashFileChange, StashOptions, StashPreview,
-    StashRecord, StashSaveResult, StashState, StatusSnapshot,
+    HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResetMode,
+    ResolvedRevision, StashApplyResult, StashBranchResult, StashDetail, StashFileChange,
+    StashOptions, StashPreview, StashRecord, StashSaveResult, StashState, StatusSnapshot,
 };
 use crate::redact::contains_secret;
 
@@ -2562,8 +2563,9 @@ async fn stash_branch_in_guard(
     let kept = after_records.iter().any(|record| record.oid == oid);
     if output.exit_code != 0 && (!switched || conflict_paths.is_empty()) {
         // 若 Git 已创建并切至新分支后在应用阶段失败（如与工作区未跟踪文件冲突），
-        // 先切回原分支并删除本次新建分支，确保原分支与原临时保存都保持不变。
-        if switched {
+        // 因前置已核验已跟踪工作区与暂存区完全干净，先用 `reset --hard HEAD` 清理本次半应用的
+        // 已跟踪/暂存改动（不触碰未跟踪文件），再切回原分支并删除本次新建分支。
+        let rolled_back = if switched {
             rollback_stash_branch_in_guard(
                 guard,
                 git,
@@ -2572,7 +2574,17 @@ async fn stash_branch_in_guard(
                 original_head.as_deref(),
                 branch_name,
             )
-            .await;
+            .await
+        } else {
+            true
+        };
+        if !rolled_back {
+            return Err(git_failure(
+                "stash_branch_failed",
+                &output,
+                "从临时保存创建分支失败，且自动回滚到原分支未完全完成，请刷新后核对当前分支与工作区。",
+            )
+            .after_unconfirmed_write());
         }
         let text = command_text(&output);
         if let Some(problem) = classify_problem(&text) {
@@ -2598,7 +2610,22 @@ async fn rollback_stash_branch_in_guard(
     original_branch: Option<&str>,
     original_head: Option<&str>,
     created_branch: &str,
-) {
+) -> bool {
+    let (program, args) = reset_branch_command(git, root, ResetMode::Hard, "HEAD");
+    let reset_ok = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await
+        .is_ok_and(|out| out.exit_code == 0);
+    if !reset_ok {
+        return false;
+    }
     let returned = if let Some(branch) = original_branch {
         let (program, args) = switch_command(git, root, branch);
         guard
@@ -2628,19 +2655,21 @@ async fn rollback_stash_branch_in_guard(
     } else {
         false
     };
-    if returned {
-        let (program, args) = delete_branch_command(git, root, created_branch, true);
-        let _ = guard
-            .run(CommandSpec {
-                program,
-                args,
-                stdin: None,
-                truncate_stdout: false,
-                output_limit: None,
-                writes: true,
-            })
-            .await;
+    if !returned {
+        return false;
     }
+    let (program, args) = delete_branch_command(git, root, created_branch, true);
+    guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await
+        .is_ok_and(|out| out.exit_code == 0)
 }
 
 struct StashApplyAttempt {
@@ -6744,8 +6773,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Stash a tracked modification and an untracked file on the same baseline commit.
+        // Stash a tracked modification, a staged new file, and an untracked file on the same baseline commit.
         fs::write(root.join("a.txt"), "from-stash\n").unwrap();
+        fs::write(root.join("added.txt"), "staged-new\n").unwrap();
+        git(&root, &["add", "--", "added.txt"]);
         fs::write(root.join("new.txt"), "stashed-new\n").unwrap();
         let saved = save_stash_with_options(
             &backend,
@@ -6858,6 +6889,92 @@ mod tests {
             "rollback must delete newly created branch when apply fails"
         );
         assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "local-untracked\n");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "base\n",
+            "rollback must clean half-applied tracked edit before switching back to main"
+        );
+        assert!(
+            !root.join("added.txt").exists(),
+            "rollback must clean half-applied staged new file"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "?? new.txt"
+        );
+
+        // 2b. Diverged main (modified `a.txt`) + colliding untracked `new.txt`:
+        //     without pre-switch hard reset, switching back to diverged `main` would fail!
+        fs::remove_file(root.join("new.txt")).unwrap();
+        fs::write(root.join("a.txt"), "main-diverged\n").unwrap();
+        git(&root, &["commit", "-am", "advance main on a.txt"]);
+        fs::write(root.join("new.txt"), "local-untracked-diverged\n").unwrap();
+        let diverged_gen = backend.scheduler.current_generation(&path);
+        let diverged_err = stash_branch(
+            &backend,
+            &path,
+            &saved.oid,
+            "diverged-untracked-branch",
+            diverged_gen,
+            55,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            diverged_err.code == "local_changes" || diverged_err.code == "stash_branch_failed",
+            "unexpected code: {}",
+            diverged_err.code
+        );
+        assert!(!diverged_err.write_unconfirmed);
+        assert_eq!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--show-current"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "main"
+        );
+        assert!(
+            String::from_utf8_lossy(
+                &std::process::Command::new(crate::test_support::system_git())
+                    .current_dir(&root)
+                    .args(["branch", "--list", "diverged-untracked-branch"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim()
+            .is_empty(),
+            "rollback on diverged main must delete created branch"
+        );
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "main-diverged\n");
+        assert!(!root.join("added.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("new.txt")).unwrap(),
+            "local-untracked-diverged\n"
+        );
+        let after_diverged = stash_state(
+            &backend,
+            &path,
+            false,
+            diverged_err.generation.unwrap_or(diverged_gen),
+            56,
+        )
+        .await
+        .unwrap();
+        assert!(after_diverged.records.iter().any(|r| r.oid == saved.oid));
 
         // 3. Ongoing merge conflict blocks stash_branch upfront without mutating repository.
         fs::remove_file(root.join("new.txt")).unwrap();

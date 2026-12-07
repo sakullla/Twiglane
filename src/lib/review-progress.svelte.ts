@@ -14,12 +14,26 @@
 import { sameWorktreePath } from "./cliora-review.svelte";
 import type { FileChange, StoredReviewProgress } from "./types";
 
-/** 任务范围身份的前缀：只有这一种范围会被读取、显示与保存。 */
+/** 任务范围身份的前缀：会随 Cliora / 远端会话持久保存与恢复。 */
 const TASK_SCOPE_PREFIX = "task:";
+/** 本地独立审阅范围的前缀：仅驻留当前应用会话内存，绝不写回或干扰 Cliora 持久化进度。 */
+const LOCAL_SCOPE_PREFIX = "local:";
 
 /** 任务范围身份：绑定后端的完整起点提交标识，不同起点不共享进度。 */
 export function taskReviewScope(baselineOid: string): string {
   return `${TASK_SCOPE_PREFIX}${baselineOid}`;
+}
+
+/** 本地独立审阅范围身份：仅用于会话内存态已审阅标记，不进入持久化或 Cliora 进度。 */
+export function localReviewScope(reviewId: string): string {
+  const id = reviewId.trim();
+  if (!id) return "";
+  return id.startsWith(LOCAL_SCOPE_PREFIX) ? id : `${LOCAL_SCOPE_PREFIX}${id}`;
+}
+
+/** 是否为内存态本地独立审阅范围。 */
+export function isLocalReviewScope(scope: string): boolean {
+  return scope.startsWith(LOCAL_SCOPE_PREFIX) && scope.length > LOCAL_SCOPE_PREFIX.length;
 }
 
 /** 一条进度记录指向的范围：canonical worktree + 范围身份。 */
@@ -72,15 +86,18 @@ function storedTokens(tokens: unknown): Record<string, string> {
 export function hydrateStoredReviewProgress(worktree: string, progress: StoredReviewProgress): void {
   const key = keyOf(worktree);
   const stored = progress && typeof progress === "object" ? progress : {};
+  // 保留同一工作树里已在内存运行的 local: 独立审阅进度，绝不让远端/Cliora 水合冲掉本地审阅。
+  const existingLocal = Object.entries(reviewProgress.worktrees[key]?.scopes ?? {}).filter(([scope]) =>
+    isLocalReviewScope(scope),
+  );
+  const hydratedTasks = Object.entries(stored)
+    .filter(([scope]) => isTaskScope(scope))
+    .map(([scope, tokens]) => [scope, { tokens: storedTokens(tokens) }] as const);
   reviewProgress.worktrees = {
     ...reviewProgress.worktrees,
     [key]: {
       path: worktree,
-      scopes: Object.fromEntries(
-        Object.entries(stored)
-          .filter(([scope]) => isTaskScope(scope))
-          .map(([scope, tokens]) => [scope, { tokens: storedTokens(tokens) }]),
-      ),
+      scopes: Object.fromEntries([...existingLocal, ...hydratedTasks]),
       updatedAtMs: Date.now(),
     },
   };
@@ -116,9 +133,35 @@ function writeTokens(
     },
   };
   const scopes = reviewProgress.worktrees[key].scopes;
-  if (progressListeners.size > 0) {
+  // 只有 task: 范围参与持久化监听；local: 范围仅驻留内存，绝不外泄到 Cliora / 远端持久化进度。
+  if (progressListeners.size > 0 && isTaskScope(target.scope)) {
     const progress = Object.fromEntries(
       Object.entries(scopes)
+        .filter(([scope]) => isTaskScope(scope))
+        .map(([scope, record]) => [scope, { ...record.tokens }]),
+    );
+    for (const listener of progressListeners) listener(target.worktree, progress);
+  }
+}
+
+/** 显式关闭某个审阅范围时清理其进度记录（主要供本地独立审阅关闭会话使用）。 */
+export function forgetReviewScopeIn(target: ReviewTarget): void {
+  const key = keyOf(target.worktree);
+  const existing = reviewProgress.worktrees[key];
+  if (!existing || !Object.hasOwn(existing.scopes, target.scope)) return;
+  const nextScopes = { ...existing.scopes };
+  delete nextScopes[target.scope];
+  reviewProgress.worktrees = {
+    ...reviewProgress.worktrees,
+    [key]: {
+      ...existing,
+      scopes: nextScopes,
+      updatedAtMs: Date.now(),
+    },
+  };
+  if (progressListeners.size > 0 && isTaskScope(target.scope)) {
+    const progress = Object.fromEntries(
+      Object.entries(nextScopes)
         .filter(([scope]) => isTaskScope(scope))
         .map(([scope, record]) => [scope, { ...record.tokens }]),
     );

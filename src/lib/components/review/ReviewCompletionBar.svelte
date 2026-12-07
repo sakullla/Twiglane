@@ -13,16 +13,28 @@
     model: ReviewCompletionModel;
     onFeedback?: () => void;
     onReturn?: () => void;
+    onCopyMarkdown?: () => void;
+    onExportMarkdown?: () => void;
+    onCloseLocal?: () => void;
   }
 
-  let { model, onFeedback, onReturn }: Props = $props();
+  let { model, onFeedback, onReturn, onCopyMarkdown, onExportMarkdown, onCloseLocal }: Props = $props();
 
   let status = $derived(primaryStatus(model));
 
   function run(action: ReviewCompletionAction): void {
     if (action.disabled) return;
     if (action.id === "feedback") onFeedback?.();
+    else if (action.id === "copy-markdown") onCopyMarkdown?.();
+    else if (action.id === "export-markdown") onExportMarkdown?.();
     else onReturn?.();
+  }
+
+  function actionIcon(id: ReviewCompletionAction["id"]): "sparkle" | "arrow-left" | "copy" | "download" {
+    if (id === "feedback") return "sparkle";
+    if (id === "export-markdown") return "download";
+    if (id === "copy-markdown") return "copy";
+    return "arrow-left";
   }
 
   const ICON: Record<ReviewCompletionStatusItem["tone"], "info" | "check-circle" | "alert" | "alert-circle"> = {
@@ -61,6 +73,15 @@
         {/if}
       {/snippet}
     </ReviewPopover>
+    {#if onCloseLocal}
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        data-completion-action="close-local"
+        title="关闭当前本地独立审阅会话，不影响仓库状态或 Cliora 审查来源"
+        onclick={onCloseLocal}
+      >关闭本地审阅</button>
+    {/if}
     {#if model.secondary}
       <button
         type="button"
@@ -80,7 +101,7 @@
         title={model.primary.reason ?? model.primary.label}
         onclick={() => model.primary && run(model.primary)}
       >
-        <Icon name={model.primary.id === "feedback" ? "sparkle" : "arrow-left"} size={13} /><span>{model.primary.label}</span>
+        <Icon name={actionIcon(model.primary.id)} size={13} /><span>{model.primary.label}</span>
       </button>
     {/if}
   </div>

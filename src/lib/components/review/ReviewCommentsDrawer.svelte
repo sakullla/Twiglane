@@ -41,6 +41,12 @@
     active?: boolean;
     /** 收起抽屉（覆盖层右上角的关闭按钮）；不传时不显示。 */
     onClose?: () => void;
+    /** 审阅来源模式：cliora 为 Cliora 交接模式，standalone 为本地独立审阅（Markdown 导出）。 */
+    mode?: "cliora" | "standalone";
+    /** 本地独立审阅：复制或导出结构化 Markdown。 */
+    onCopyMarkdown?: () => void;
+    onExportMarkdown?: () => void;
+    exportBusy?: boolean;
   }
 
   let {
@@ -60,6 +66,10 @@
     onCopy,
     active = true,
     onClose,
+    mode = "cliora",
+    onCopyMarkdown,
+    onExportMarkdown,
+    exportBusy = false,
   }: Props = $props();
 
   let host = $state<HTMLElement | null>(null);
@@ -120,12 +130,34 @@
 
 <div class="task-comments-panel review-drawer review-comments-drawer" aria-label="意见列表" bind:this={host}>
   <header class="review-drawer-head">
-    <strong>意见</strong>
+    <strong>{mode === "standalone" ? "行内批注" : "意见"}</strong>
     <span class="review-drawer-count">{comments.length} 条 · {groups.length} 个文件</span>
     {#if onClose}
       <button type="button" class="icon-btn sm review-drawer-close" aria-label="关闭意见列表" title="关闭意见列表（Esc）" onclick={onClose}><Icon name="x" size={13} /></button>
     {/if}
   </header>
+  {#if mode === "standalone" && (onCopyMarkdown || onExportMarkdown)}
+    <div class="review-drawer-export" role="group" aria-label="导出本地审阅意见">
+      {#if onCopyMarkdown}
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          disabled={exportBusy}
+          title="将审阅范围、文件清单、进度与全部批注复制为 Markdown"
+          onclick={onCopyMarkdown}
+        ><Icon name="copy" size={12} /><span>复制 Markdown</span></button>
+      {/if}
+      {#if onExportMarkdown}
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          disabled={exportBusy}
+          title="保存结构化 Markdown 审阅意见文件"
+          onclick={onExportMarkdown}
+        ><Icon name="download" size={12} /><span>{exportBusy ? "正在导出…" : "导出 Markdown…"}</span></button>
+      {/if}
+    </div>
+  {/if}
   {#if comments.length === 0}
     <p class="task-comment-note">还没有意见。点块标题上的「评论此块」一次说一整块，或用行尾气泡说某一行。</p>
   {:else}
@@ -170,7 +202,7 @@
                 {/if}
               </div>
               <details class="review-comment-sent">
-                <summary>预览送回内容</summary>
+                <summary>{mode === "standalone" ? "预览批注内容" : "预览送回内容"}</summary>
                 <div class="review-comment-sent-body">{sentCommentBody(comment)}</div>
               </details>
             {/if}
@@ -207,3 +239,14 @@
     </section>
   {/if}
 </div>
+
+<style>
+  .review-drawer-export {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-8) var(--space-12);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+</style>

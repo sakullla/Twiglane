@@ -1,0 +1,815 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  CompareFiles,
+  DetectedExternalTool,
+  DiffResponse,
+  ExternalToolsConfig,
+  GitActivityEntry,
+  GitConfigSnapshot,
+  OpenedRepository,
+} from "../src/lib/types";
+
+const mocks = vi.hoisted(() => ({
+  api: {
+    remoteSshSettings: vi.fn(),
+    changeRequestInstances: vi.fn(),
+    gitConfigList: vi.fn(),
+    gitConfigSet: vi.fn(),
+    gitConfigUnset: vi.fn(),
+    detectExternalTools: vi.fn(),
+    setExternalTools: vi.fn(),
+    gitActivityLog: vi.fn(),
+    clearGitActivityLog: vi.fn(),
+    taskReview: vi.fn(),
+    loadTaskDiff: vi.fn(),
+    taskReviewToken: vi.fn(),
+    compareFiles: vi.fn(),
+    compareFileDiff: vi.fn(),
+    loadDiff: vi.fn(),
+    saveReviewMarkdown: vi.fn(),
+    prepareReviewFeedback: vi.fn(),
+    clioraReviewForget: vi.fn(),
+  },
+  pickFile: vi.fn(),
+  saveMarkdownFile: vi.fn(),
+}));
+
+vi.mock("../src/lib/api", () => ({
+  api: mocks.api,
+  appVersion: () => Promise.resolve("0.3.70"),
+  pickFile: mocks.pickFile,
+  saveMarkdownFile: mocks.saveMarkdownFile,
+}));
+
+import SettingsModal from "../src/lib/components/SettingsModal.svelte";
+import ActivityLogPanel, { formatActivityDiagnostic } from "../src/lib/components/ActivityLogPanel.svelte";
+import StatusBar from "../src/lib/components/StatusBar.svelte";
+import ReviewWorkbench from "../src/lib/components/review/ReviewWorkbench.svelte";
+import ReviewSourceCard from "../src/lib/components/review/ReviewSourceCard.svelte";
+import ReviewCompletionBar from "../src/lib/components/review/ReviewCompletionBar.svelte";
+import { beginClioraReview, clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
+import {
+  closeLocalReview,
+  exportLocalReviewMarkdownFile,
+  formatLocalReviewMarkdown,
+  isLocalReviewId,
+  localReview,
+  resetLocalReview,
+  selectLocalReviewRepo,
+  startLocalCompareReview,
+  startLocalWorktreeReview,
+} from "../src/lib/local-review.svelte";
+import { addComment, commentsIn, resetReviewComments, type CommentScope } from "../src/lib/review-comments.svelte";
+import { createReviewActions, type ReviewActionsHost } from "../src/lib/review-actions.svelte";
+import { reviewCompletion } from "../src/lib/review-completion";
+import { isReviewedIn, localReviewScope, markReviewedIn, resetReviewProgress } from "../src/lib/review-progress.svelte";
+import { resetReviewWorkbench } from "../src/lib/review-workbench.svelte";
+
+const REPO_A = "C:/work/repo-a";
+const REPO_B = "C:/work/repo-b";
+const REMOTE_REPO = "ssh://host-1/srv/repo";
+const BASE_OID = "1".repeat(40);
+const HEAD_OID = "2".repeat(40);
+
+function makeConfigSnapshot(overrides: Partial<GitConfigSnapshot> = {}): GitConfigSnapshot {
+  return {
+    hasRepo: true,
+    generation: 5,
+    entries: [
+      { key: "user.name", localValue: null, globalValue: "Alice Global", effectiveValue: "Alice Global", source: "global" },
+      { key: "user.email", localValue: "alice@repo.dev", globalValue: "alice@global.dev", effectiveValue: "alice@repo.dev", source: "local" },
+      { key: "commit.gpgsign", localValue: null, globalValue: null, effectiveValue: null, source: "unset" },
+      { key: "gpg.format", localValue: null, globalValue: "ssh", effectiveValue: "ssh", source: "global" },
+      { key: "user.signingkey", localValue: null, globalValue: null, effectiveValue: null, source: "unset" },
+      { key: "commit.template", localValue: null, globalValue: null, effectiveValue: null, source: "unset" },
+      { key: "core.autocrlf", localValue: null, globalValue: "true", effectiveValue: "true", source: "global" },
+      { key: "pull.rebase", localValue: null, globalValue: "false", effectiveValue: "false", source: "global" },
+    ],
+    ...overrides,
+  };
+}
+
+function makeOpened(path = REPO_A, headOid: string | null = HEAD_OID): OpenedRepository {
+  return {
+    summary: { name: "repo-a", path },
+    generation: 5,
+    draft: "",
+    watchDegraded: false,
+    snapshot: {
+      generation: 5,
+      branch: {
+        name: "main",
+        detached: false,
+        unborn: headOid === null,
+        headOid,
+        upstream: "origin/main",
+        ahead: 0,
+        behind: 0,
+        liveRemoteChecked: false,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+      },
+      files: [
+        {
+          path: "src/app.ts",
+          originalPath: null,
+          staged: "none",
+          unstaged: "modified",
+          untracked: false,
+          unmerged: false,
+          unstagedLines: { additions: 3, deletions: 1 },
+        },
+      ],
+    },
+  };
+}
+
+function makeDiff(path: string): DiffResponse {
+  return {
+    generation: 5,
+    path,
+    staged: false,
+    binary: false,
+    text: null,
+    summary: "1 行新增。",
+    additions: 1,
+    deletions: 0,
+    complete: true,
+    truncated: false,
+    snapshot: `snap-${path}`,
+    hunks: [{ index: 0, header: "@@ -1,1 +1,2 @@", complete: true, stageable: false, startLine: 0, lineCount: 2 }],
+    lines: [
+      { kind: "context", text: " const a = 1;", oldNo: 1, newNo: 1, hunkIndex: 0 },
+      { kind: "add", text: "+const b = 2;", oldNo: null, newNo: 2, hunkIndex: 0 },
+    ],
+    offset: 0,
+    totalLines: 2,
+  };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetClioraReview();
+  resetLocalReview();
+  resetReviewProgress();
+  resetReviewComments();
+  resetReviewWorkbench();
+  for (const fn of Object.values(mocks.api)) fn.mockReset();
+  mocks.pickFile.mockReset();
+  mocks.saveMarkdownFile.mockReset();
+  mocks.api.remoteSshSettings.mockResolvedValue({ enabled: false, targets: [] });
+  mocks.api.changeRequestInstances.mockResolvedValue([]);
+  mocks.api.gitConfigList.mockResolvedValue(makeConfigSnapshot());
+  mocks.api.gitActivityLog.mockResolvedValue([]);
+  mocks.api.clearGitActivityLog.mockResolvedValue(undefined);
+  Element.prototype.scrollIntoView = () => {};
+});
+
+afterEach(() => {
+  cleanup();
+  document.body.innerHTML = "";
+});
+
+describe("R8 SettingsModal Git 配置可视化管理", () => {
+  it("展示白名单键的生效来源（本地覆盖 / 继承全局 / 未设置），支持保存修改与清除本地覆盖", async () => {
+    const onRepoGeneration = vi.fn();
+    mocks.api.gitConfigSet.mockResolvedValue(
+      makeConfigSnapshot({
+        generation: 6,
+        entries: makeConfigSnapshot().entries.map((entry) =>
+          entry.key === "user.name"
+            ? { ...entry, localValue: "Alice Repo", effectiveValue: "Alice Repo", source: "local" }
+            : entry,
+        ),
+      }),
+    );
+    mocks.api.gitConfigUnset.mockResolvedValue(
+      makeConfigSnapshot({
+        generation: 7,
+        entries: makeConfigSnapshot().entries.map((entry) =>
+          entry.key === "user.email"
+            ? { ...entry, localValue: null, effectiveValue: "alice@global.dev", source: "global" }
+            : entry,
+        ),
+      }),
+    );
+
+    render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: false,
+        section: "gitConfig",
+        repoPath: REPO_A,
+        repoGeneration: 5,
+        onRepoGeneration,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalledWith(REPO_A, 5, expect.any(Number)));
+
+    const emailRow = document.querySelector<HTMLElement>('[data-git-config-key="user.email"]')!;
+    expect(within(emailRow).getByText("本地覆盖")).toBeTruthy();
+    expect(emailRow.textContent).toContain("alice@repo.dev");
+    expect(emailRow.textContent).toContain("alice@global.dev");
+
+    const nameRow = document.querySelector<HTMLElement>('[data-git-config-key="user.name"]')!;
+    expect(within(nameRow).getByText("继承全局")).toBeTruthy();
+
+    // 在当前仓库覆写 user.name 并保存。
+    await fireEvent.input(within(nameRow).getByRole("textbox"), { target: { value: "Alice Repo" } });
+    await fireEvent.click(within(nameRow).getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(mocks.api.gitConfigSet).toHaveBeenCalledWith(REPO_A, "local", "user.name", "Alice Repo", 5, expect.any(Number)),
+    );
+    expect(onRepoGeneration).toHaveBeenCalledWith(6);
+    expect(within(nameRow).getByText("本地覆盖")).toBeTruthy();
+
+    // 清除 user.email 的本地覆盖，即时恢复继承全局。
+    await fireEvent.click(within(emailRow).getByRole("button", { name: "清除本地覆盖" }));
+    await waitFor(() =>
+      expect(mocks.api.gitConfigUnset).toHaveBeenCalledWith(REPO_A, "local", "user.email", 6, expect.any(Number)),
+    );
+    expect(within(emailRow).getByText("继承全局")).toBeTruthy();
+    expect(emailRow.textContent).toContain("alice@global.dev");
+  });
+
+  it("未打开仓库时禁用 --local 作用域并仅读写 --global；保存失败保留用户输入并就地提示", async () => {
+    mocks.api.gitConfigList.mockResolvedValue(
+      makeConfigSnapshot({
+        hasRepo: false,
+        generation: null,
+        entries: makeConfigSnapshot().entries.map((entry) => ({
+          ...entry,
+          localValue: null,
+          effectiveValue: entry.globalValue,
+          source: entry.globalValue ? "global" : "unset",
+        })),
+      }),
+    );
+    mocks.api.gitConfigSet.mockRejectedValue({ code: "config_write_failed", message: "配置文件只读，无法写入。" });
+
+    render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: false,
+        section: "gitConfig",
+        repoPath: null,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalled());
+    const localBtn = document.querySelector<HTMLButtonElement>('[data-git-config-scope="local"]')!;
+    const globalBtn = document.querySelector<HTMLButtonElement>('[data-git-config-scope="global"]')!;
+    expect(localBtn.disabled).toBe(true);
+    expect(globalBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const nameRow = document.querySelector<HTMLElement>('[data-git-config-key="user.name"]')!;
+    const input = within(nameRow).getByRole("textbox") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "Bob Global" } });
+    await fireEvent.click(within(nameRow).getByRole("button", { name: "保存" }));
+
+    const alert = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-git-config-message="error"]');
+      expect(node?.textContent).toContain("配置文件只读");
+      return node!;
+    });
+    expect(alert.getAttribute("role")).toBe("alert");
+    // 失败时用户输入保留。
+    expect(input.value).toBe("Bob Global");
+  });
+});
+
+describe("R9 SettingsModal 外部工具配置", () => {
+  it("支持自动探测、一键应用预设、插入占位符并保存纯参数数组配置，SSH 远端展示仅本地限制提示", async () => {
+    const detected: DetectedExternalTool[] = [
+      {
+        kind: "editor",
+        presetId: "vscode",
+        name: "Visual Studio Code",
+        executable: "C:/Programs/Code.exe",
+        defaultArgs: ["{repo}", "--goto", "{file}:{line}:{col}"],
+      },
+    ];
+    mocks.api.detectExternalTools.mockResolvedValue(detected);
+    mocks.api.setExternalTools.mockImplementation(async (cfg: ExternalToolsConfig) => cfg);
+    mocks.pickFile.mockResolvedValue("C:/Tools/WinMergeU.exe");
+    const onExternalTools = vi.fn();
+
+    render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: false,
+        section: "externalTools",
+        repoPath: REMOTE_REPO,
+        onExternalTools,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+      },
+    });
+
+    // SSH 远端显示仅限本地提示。
+    expect(document.querySelector('[data-external-tools-remote-note]')?.textContent).toContain("仅支持本地仓库");
+
+    // 触发自动探测并应用探测到的编辑器预设。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tools-detect]")!);
+    await waitFor(() => expect(mocks.api.detectExternalTools).toHaveBeenCalledTimes(1));
+
+    const presetBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-apply-detected="editor:vscode"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(presetBtn);
+
+    // 手动选择外部 Diff 工具可执行文件并点击占位符芯片。
+    const diffCard = document.querySelector<HTMLElement>('[data-external-tool-kind="diffTool"]')!;
+    await fireEvent.click(within(diffCard).getByRole("button", { name: "选择…" }));
+    await waitFor(() => expect(mocks.pickFile).toHaveBeenCalled());
+    await fireEvent.click(within(diffCard).getByRole("button", { name: "{local}" }));
+    await fireEvent.click(within(diffCard).getByRole("button", { name: "{remote}" }));
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tools-save]")!);
+    await waitFor(() => expect(mocks.api.setExternalTools).toHaveBeenCalledTimes(1));
+    const savedPayload = mocks.api.setExternalTools.mock.calls[0][0] as ExternalToolsConfig;
+    expect(savedPayload.editor).toEqual({
+      presetId: "vscode",
+      executable: "C:/Programs/Code.exe",
+      args: ["{repo}", "--goto", "{file}:{line}:{col}"],
+    });
+    expect(savedPayload.diffTool).toEqual({
+      presetId: null,
+      executable: "C:/Tools/WinMergeU.exe",
+      args: ["{local}", "{remote}"],
+    });
+    expect(onExternalTools).toHaveBeenCalledWith(savedPayload);
+  });
+});
+
+describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
+  it("本地审阅会话按仓库隔离，支持工作区与范围审阅并导出结构化 Markdown", async () => {
+    const worktreeSession = startLocalWorktreeReview(REPO_A);
+    expect(isLocalReviewId(worktreeSession.reviewId)).toBe(true);
+    expect(localReview.session?.reviewId).toBe(worktreeSession.reviewId);
+
+    // 切换仓库时不会串出 Repo A 的会话。
+    selectLocalReviewRepo(REPO_B);
+    expect(localReview.session).toBeNull();
+    const compareSession = startLocalCompareReview({
+      repoPath: REPO_B,
+      baseOid: BASE_OID,
+      headOid: HEAD_OID,
+      baseLabel: "main",
+      headLabel: "feature/x",
+    });
+    expect(localReview.session?.label).toBe("main..feature/x");
+
+    const scope: CommentScope = {
+      reviewId: compareSession.reviewId,
+      sessionId: compareSession.reviewId,
+      worktree: REPO_B,
+      baselineOid: BASE_OID,
+      headOid: HEAD_OID,
+      rangeVersion: `compare:${BASE_OID}..${HEAD_OID}`,
+      generation: 5,
+    };
+    addComment(
+      scope,
+      { path: "src/app.ts", hunkIndex: 0, kind: "add", oldNo: null, newNo: 2, quote: "+const b = 2;" },
+      "建议把常量命名更具体一些。",
+    );
+
+    const markdown = formatLocalReviewMarkdown({
+      session: compareSession,
+      repoName: "repo-b",
+      files: [
+        { path: "src/app.ts", status: "modified", additions: 1, deletions: 0, reviewed: true },
+        { path: "README.md", status: "modified", additions: 2, deletions: 1, reviewed: false },
+      ],
+      comments: commentsIn(scope),
+      exportedAt: new Date("2026-12-06T12:00:00.000Z"),
+    });
+    expect(markdown).toContain("# 本地代码审阅：main..feature/x");
+    expect(markdown).toContain("- [x] `src/app.ts` (modified, +1 / -0)");
+    expect(markdown).toContain("- [ ] `README.md` (modified, +2 / -1)");
+    expect(markdown).toContain("### `src/app.ts`");
+    expect(markdown).toContain("新增第 2 行");
+    expect(markdown).toContain("建议把常量命名更具体一些。");
+
+    mocks.saveMarkdownFile.mockResolvedValue("C:/export/review.md");
+    mocks.api.saveReviewMarkdown.mockResolvedValue({ path: "C:/export/review.md", byteLen: markdown.length });
+    const exported = await exportLocalReviewMarkdownFile({
+      session: compareSession,
+      repoName: "repo-b",
+      files: [{ path: "src/app.ts", status: "modified", additions: 1, deletions: 0, reviewed: true }],
+      comments: commentsIn(scope),
+    });
+    expect(exported.saved).toBe(true);
+    expect(mocks.api.saveReviewMarkdown).toHaveBeenCalledWith("C:/export/review.md", expect.stringContaining("# 本地代码审阅：main..feature/x"));
+    closeLocalReview(compareSession.reviewId);
+    expect(localReview.session).toBeNull();
+  });
+
+  it("ReviewWorkbench 支持本地 compare 范围加载与「仅看未审阅」筛选，且不触发 Cliora 接口", async () => {
+    const compareSession = startLocalCompareReview({
+      repoPath: REPO_A,
+      baseOid: BASE_OID,
+      headOid: HEAD_OID,
+      baseLabel: "main",
+      headLabel: "feat",
+    });
+    const compared: CompareFiles = {
+      generation: 5,
+      base: BASE_OID,
+      head: HEAD_OID,
+      files: [
+        { path: "src/a.ts", originalPath: null, status: "modified", additions: 2, deletions: 1 },
+        { path: "src/b.ts", originalPath: null, status: "added", additions: 5, deletions: 0 },
+      ],
+    };
+    mocks.api.compareFiles.mockResolvedValue(compared);
+    mocks.api.compareFileDiff.mockImplementation(async (_p: string, _b: string, _h: string, path: string) => makeDiff(path));
+    const onSnapshot = vi.fn();
+
+    render(ReviewWorkbench, {
+      props: {
+        opened: makeOpened(REPO_A),
+        request: null,
+        localSession: compareSession,
+        workbenchId: compareSession.reviewId,
+        reviewed: new Set(["src/a.ts"]),
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        onSnapshot,
+        onToggleReview: vi.fn(),
+      },
+    });
+
+    await waitFor(() => expect(mocks.api.compareFiles).toHaveBeenCalledWith(REPO_A, BASE_OID, HEAD_OID, 5, expect.any(Number)));
+    expect(mocks.api.taskReview).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(onSnapshot).toHaveBeenCalledWith(
+        expect.objectContaining({
+          worktree: REPO_A,
+          baselineOid: BASE_OID,
+          headOid: HEAD_OID,
+          rangeVersion: `compare:${BASE_OID}..${HEAD_OID}`,
+        }),
+      ),
+    );
+
+    // 两个文件都出现在目录里。
+    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    expect(list.querySelectorAll(".review-outline-row")).toHaveLength(2);
+
+    // 点击「仅看未审阅」后隐藏已审阅的 src/a.ts，仅留 src/b.ts。
+    const filterBtn = document.querySelector<HTMLButtonElement>("[data-filter-unreviewed]")!;
+    await fireEvent.click(filterBtn);
+    await waitFor(() => expect(list.querySelectorAll(".review-outline-row")).toHaveLength(1));
+    expect(list.querySelector('.review-outline-row[data-path="src/b.ts"]')).toBeTruthy();
+  });
+
+  it("ReviewWorkbench 支持本地 worktree 模式（含 unborn 回退）与批注抽屉 Markdown 导出按钮", async () => {
+    const worktreeSession = startLocalWorktreeReview(REPO_A);
+    mocks.api.loadDiff.mockImplementation(async (_p: string, rel: string) => makeDiff(rel));
+    const onCopyMarkdown = vi.fn();
+    const onExportMarkdown = vi.fn();
+
+    render(ReviewWorkbench, {
+      props: {
+        opened: makeOpened(REPO_A, null),
+        request: null,
+        localSession: worktreeSession,
+        workbenchId: worktreeSession.reviewId,
+        reviewed: new Set<string>(),
+        nextId: () => 1,
+        fullFile: false,
+        onFullFile: vi.fn(),
+        onGeneration: vi.fn(),
+        onAddComment: vi.fn(),
+        onCopyMarkdown,
+        onExportMarkdown,
+      },
+    });
+
+    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    expect(list.querySelector('.review-outline-row[data-path="src/app.ts"]')).toBeTruthy();
+
+    // 打开批注抽屉并验证本地审阅模式的复制/导出 Markdown 入口。
+    await fireEvent.click(screen.getByRole("button", { name: "查看意见列表" }));
+    const drawer = await screen.findByLabelText("意见列表");
+    await fireEvent.click(within(drawer).getByRole("button", { name: "复制 Markdown" }));
+    await fireEvent.click(within(drawer).getByRole("button", { name: "导出 Markdown…" }));
+    expect(onCopyMarkdown).toHaveBeenCalledTimes(1);
+    expect(onExportMarkdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("ReviewSourceCard 与 ReviewActions 严格隔离本地审阅与 Cliora 来源（关闭本地审阅不碰 Cliora，prepareFeedback 拒绝 local:）", async () => {
+    beginClioraReview({
+      reviewId: "cliora-uuid-1",
+      sessionId: "sess-1",
+      worktreePath: REPO_A,
+      baseline: BASE_OID,
+    });
+    const localSession = startLocalWorktreeReview(REPO_A);
+    const localTarget = { worktree: REPO_A, scope: localReviewScope(localSession.reviewId) };
+    markReviewedIn(localTarget, "src/app.ts", "tok-1");
+
+    const notice = vi.fn();
+    const localScope: CommentScope = {
+      reviewId: localSession.reviewId,
+      sessionId: localSession.reviewId,
+      worktree: REPO_A,
+      baselineOid: HEAD_OID,
+      headOid: HEAD_OID,
+      rangeVersion: "local-v1",
+      generation: 5,
+    };
+    const host: ReviewActionsHost = {
+      opened: () => makeOpened(REPO_A),
+      taskScope: () => null,
+      taskTarget: () => localTarget,
+      commentScope: () => localScope,
+      commentScopeOutdated: () => false,
+      nextId: () => 1,
+      notice,
+      showError: vi.fn(),
+      setTaskReviewNote: vi.fn(),
+      confirmEditorLeave: vi.fn(async () => true),
+      refresh: vi.fn(async () => true),
+      switchBlocked: () => false,
+      openRecent: vi.fn(async () => undefined),
+      openTaskReview: vi.fn(),
+      closeTask: vi.fn(),
+      closeReviewManager: vi.fn(),
+      clearSourcesNotice: vi.fn(),
+    };
+    const actions = createReviewActions(host);
+
+    // 本地审阅严禁触发 Cliora feedback IPC。
+    await actions.prepareFeedback();
+    expect(mocks.api.prepareReviewFeedback).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("Markdown"), "warn");
+
+    // ReviewSourceCard 共存展示本地审阅与 Cliora 来源，并允许显式关闭本地审阅。
+    const onCloseStandalone = vi.fn();
+    const onChoose = vi.fn();
+    render(ReviewSourceCard, {
+      props: {
+        entries: [
+          {
+            reviewId: "cliora-uuid-1",
+            repoName: "repo-a",
+            projectLabel: "独立仓库",
+            active: true,
+            inCurrentRepo: true,
+            order: null,
+            acceptedLabel: "刚刚",
+            acceptedAt: Date.now(),
+            comments: 0,
+            unsent: 0,
+            drafts: 0,
+            reviewed: 0,
+            total: 1,
+            hue: 200,
+            badge: "R",
+            details: [],
+          },
+        ],
+        standalone: {
+          reviewId: localSession.reviewId,
+          kind: "worktree",
+          label: "工作区改动",
+          repoName: "repo-a",
+          reviewed: 1,
+          total: 2,
+          comments: 1,
+          active: true,
+        },
+        onChoose,
+        onClose: vi.fn(),
+        onCloseStandalone,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "选择审查来源" }));
+    const dialog = await screen.findByRole("dialog", { name: "审查来源" });
+    expect(dialog.textContent).toContain("本地审阅");
+    expect(dialog.textContent).toContain("Cliora 审查来源");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "关闭本地审阅" }));
+    expect(onCloseStandalone).toHaveBeenCalledTimes(1);
+
+    // 显式关闭本地独立审阅只清理 local: 状态，不触碰 Cliora 来源。
+    actions.closeLocalSession(localSession.reviewId);
+    expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
+    expect(clioraReview.sources).toHaveLength(1);
+    expect(isReviewedIn(localTarget, "src/app.ts")).toBe(false);
+
+    // ReviewCompletionBar 在 standalone 模型下分发导出与复制 Markdown 回调。
+    cleanup();
+    const onCopyMarkdown = vi.fn();
+    const onExportMarkdown = vi.fn();
+    const onCloseLocal = vi.fn();
+    render(ReviewCompletionBar, {
+      props: {
+        model: reviewCompletion({
+          source: "standalone",
+          commentCount: 1,
+          draftCount: 0,
+          staleCount: 0,
+          handoff: { state: "idle" },
+          gitResult: { kind: "none" },
+          worktree: { state: "clean" },
+          returnState: { state: "idle" },
+          writeLocked: false,
+          canFeedback: false,
+        }),
+        onCopyMarkdown,
+        onExportMarkdown,
+        onCloseLocal,
+      },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "复制 Markdown" }));
+    await fireEvent.click(screen.getByRole("button", { name: "导出 Markdown…" }));
+    await fireEvent.click(screen.getByRole("button", { name: "关闭本地审阅" }));
+    expect(onCopyMarkdown).toHaveBeenCalledTimes(1);
+    expect(onExportMarkdown).toHaveBeenCalledTimes(1);
+    expect(onCloseLocal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("R12 ActivityLogPanel 与 StatusBar", () => {
+  const sampleEntries: GitActivityEntry[] = [
+    {
+      id: 3,
+      timestampMs: Date.UTC(2026, 11, 6, 10, 0, 5),
+      source: "local",
+      kind: "write",
+      args: ["commit", "-m", "feat: demo"],
+      durationMs: 42,
+      status: "error",
+      exitCode: 1,
+      stdoutExcerpt: "",
+      stderrExcerpt: "pre-commit hook rejected",
+    },
+    {
+      id: 2,
+      timestampMs: Date.UTC(2026, 11, 6, 10, 0, 2),
+      source: "remote",
+      kind: "write",
+      args: ["push", "origin", "main"],
+      durationMs: 1250,
+      status: "ok",
+      exitCode: 0,
+      stdoutExcerpt: "Everything up-to-date",
+      stderrExcerpt: "",
+    },
+    {
+      id: 1,
+      timestampMs: Date.UTC(2026, 11, 6, 10, 0, 0),
+      source: "local",
+      kind: "read",
+      args: ["status", "--porcelain=v2"],
+      durationMs: 12,
+      status: "ok",
+      exitCode: 0,
+      stdoutExcerpt: "1 .M N...",
+      stderrExcerpt: "",
+    },
+  ];
+
+  it("StatusBar 提供活动日志入口按钮，无仓库时禁用，有失败记录时展示计数", async () => {
+    const onToggleActivityLog = vi.fn();
+    const view = render(StatusBar, {
+      props: {
+        hasRepo: false,
+        activityLogOpen: false,
+        activityErrorCount: 2,
+        onToggleActivityLog,
+      },
+    });
+    const btn = document.querySelector<HTMLButtonElement>("[data-activity-log-toggle]")!;
+    expect(btn.disabled).toBe(true);
+    expect(document.querySelector("[data-activity-error-count]")).toBeNull();
+
+    await view.rerender({ hasRepo: true, activityLogOpen: true, activityErrorCount: 2, onToggleActivityLog });
+    expect(btn.disabled).toBe(false);
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector("[data-activity-error-count]")?.textContent?.trim()).toBe("2");
+    await fireEvent.click(btn);
+    expect(onToggleActivityLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("ActivityLogPanel 支持全部/仅写入/仅失败筛选、关键字过滤、展开脱敏参数与输出、复制诊断、清空与高度回报，且不抢焦点", async () => {
+    mocks.api.gitActivityLog.mockResolvedValue(sampleEntries);
+    const onCopyText = vi.fn();
+    const onHeightChange = vi.fn();
+    const onErrorCountChange = vi.fn();
+
+    // 在页面上放一个聚焦中的输入框，验证展开日志不抢夺输入焦点。
+    const focusInput = document.createElement("input");
+    document.body.appendChild(focusInput);
+    focusInput.focus();
+
+    const view = render(ActivityLogPanel, {
+      props: {
+        path: REPO_A,
+        open: true,
+        generation: 1,
+        onClose: vi.fn(),
+        onCopyText,
+        onHeightChange,
+        onErrorCountChange,
+      },
+    });
+
+    await waitFor(() => expect(mocks.api.gitActivityLog).toHaveBeenCalledWith(REPO_A));
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(3));
+    expect(document.activeElement).toBe(focusInput);
+    expect(onErrorCountChange).toHaveBeenCalledWith(1);
+    expect(onHeightChange).toHaveBeenCalled();
+    expect(onHeightChange.mock.calls.at(-1)?.[0]).toBeGreaterThan(0);
+
+    // 切换「仅写入」筛选。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-activity-filter="write"]')!);
+    expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(2);
+
+    // 切换「仅失败」筛选，精准定位钩子失败记录并展开查看脱敏参数数组与 stderr 摘要。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-activity-filter="error"]')!);
+    expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(1);
+    const failedRow = document.querySelector<HTMLElement>('[data-activity-id="3"]')!;
+    await fireEvent.click(failedRow.querySelector<HTMLButtonElement>(".activity-row-toggle")!);
+    const detail = document.querySelector<HTMLElement>('[data-activity-detail="3"]')!;
+    expect(detail.textContent).toContain("pre-commit hook rejected");
+    expect(detail.textContent).toContain("feat: demo");
+
+    // 关键字过滤。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-activity-filter="all"]')!);
+    await fireEvent.input(screen.getByLabelText("过滤 Git 活动日志"), { target: { value: "origin" } });
+    expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(1);
+    expect(document.querySelector('[data-activity-id="2"]')).toBeTruthy();
+
+    // 复制诊断详情。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-copy-all]")!);
+    expect(onCopyText).toHaveBeenCalledWith(expect.stringContaining('args: ["git","push","origin","main"]'), expect.any(String));
+
+    // 清空记录。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-clear]")!);
+    await waitFor(() => expect(mocks.api.clearGitActivityLog).toHaveBeenCalledWith(REPO_A));
+    expect(document.querySelector("[data-activity-empty]")).toBeTruthy();
+
+    // 收起面板回报 0 高度。
+    await view.rerender({ path: REPO_A, open: false, generation: 1, onClose: vi.fn(), onCopyText, onHeightChange, onErrorCountChange });
+    expect(onHeightChange.mock.calls.at(-1)?.[0]).toBe(0);
+  });
+
+  it("切换仓库立即清空旧仓记录并丢弃旧仓迟到响应，formatActivityDiagnostic 输出脱敏结构", async () => {
+    let resolveOld!: (entries: GitActivityEntry[]) => void;
+    const oldPromise = new Promise<GitActivityEntry[]>((resolve) => {
+      resolveOld = resolve;
+    });
+    mocks.api.gitActivityLog.mockReturnValueOnce(oldPromise).mockResolvedValueOnce([]);
+
+    const view = render(ActivityLogPanel, {
+      props: {
+        path: REPO_A,
+        open: true,
+        generation: 1,
+        onClose: vi.fn(),
+      },
+    });
+    await waitFor(() => expect(mocks.api.gitActivityLog).toHaveBeenCalledWith(REPO_A));
+
+    // 在 Repo A 响应返回前切换到 Repo B。
+    await view.rerender({ path: REPO_B, open: true, generation: 1, onClose: vi.fn() });
+    await waitFor(() => expect(mocks.api.gitActivityLog).toHaveBeenCalledWith(REPO_B));
+
+    // 旧仓迟到结果不应污染 Repo B。
+    resolveOld(sampleEntries);
+    await Promise.resolve();
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(0));
+
+    const diag = formatActivityDiagnostic([sampleEntries[0]], REPO_A);
+    expect(diag).toContain("pre-commit hook rejected");
+    expect(diag).toContain('args: ["git","commit","-m","feat: demo"]');
+  });
+});

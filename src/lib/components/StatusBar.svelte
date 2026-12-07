@@ -36,6 +36,11 @@
     /** 当前仓库的终端数量；多于一个时在入口上显示，收起时也知道有几个在跑。 */
     terminalCount?: number;
     onToggleTerminal?: () => void;
+    /** 底部 Git 活动日志抽屉当前是否展开。 */
+    activityLogOpen?: boolean;
+    /** 当前仓库活动日志中的失败条数；大于 0 时显示弱化提醒计数。 */
+    activityErrorCount?: number;
+    onToggleActivityLog?: () => void;
     /**
      * SSH 远端仓库的连接状态（本机仓库为 null，不显示）：connected / reconnecting / disconnected。
      * 断开时按钮立即重新连接；正在重连时只显示进度。
@@ -64,6 +69,9 @@
     terminalOpen = false,
     terminalCount = 0,
     onToggleTerminal,
+    activityLogOpen = false,
+    activityErrorCount = 0,
+    onToggleActivityLog,
     remoteConnection = null,
     onReconnect,
   }: Props = $props();
@@ -233,6 +241,25 @@
       <span class="sb-text">终端</span>
       {#if hasRepo && terminalCount > 1}
         <span class="sb-count" aria-label={`${terminalCount} 个终端`}>{terminalCount}</span>
+      {/if}
+    </button>
+  {/if}
+  {#if onToggleActivityLog}
+    <button
+      type="button"
+      class="sb-item sb-activity"
+      class:active={activityLogOpen}
+      data-activity-log-toggle
+      aria-label={activityLogOpen ? "收起 Git 活动日志" : "展开 Git 活动日志"}
+      aria-expanded={activityLogOpen}
+      title={hasRepo ? (activityLogOpen ? "收起底部 Git 活动日志抽屉" : "展开底部 Git 活动日志，查看本会话脱敏命令记录") : "先打开一个仓库"}
+      disabled={!hasRepo}
+      onclick={onToggleActivityLog}
+    >
+      <Icon name="activity-log" size={12} />
+      <span class="sb-text">活动日志</span>
+      {#if hasRepo && activityErrorCount > 0}
+        <span class="sb-count" data-activity-error-count aria-label={`${activityErrorCount} 条失败记录`}>{activityErrorCount}</span>
       {/if}
     </button>
   {/if}

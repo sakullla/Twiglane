@@ -42,9 +42,16 @@ import {
 import type { ReviewHandoffState, ReviewReturnState, ReviewWorktreeState } from "./review-completion";
 import {
   applyReviewReverificationIn,
+  forgetReviewScopeIn,
+  localReviewScope,
   reviewTokens,
   type ReviewTarget,
 } from "./review-progress.svelte";
+import {
+  closeLocalReview,
+  isLocalReviewId,
+  type LocalReviewSession,
+} from "./local-review.svelte";
 import { forgetWorkbenchState } from "./review-workbench.svelte";
 import { hueOf } from "./ui";
 import { checkoutKey, projectInitial, type Projects } from "./workspaces";
@@ -262,31 +269,61 @@ export class ReviewActions {
     const scope = host.taskScope();
     const target = host.taskTarget();
     if (!scope || !target) return;
+    // compare 模式是不可变提交范围，无需按工作区 token 重验；unborn 仓库走工作区 diff 快照重验。
+    if (scope.rangeVersion.startsWith("compare:")) return;
     const marked = Object.keys(reviewTokens(target));
     if (marked.length === 0) return;
     const serial = ++this.taskReviewSerial;
     const results: { path: string; token: string | null; reason?: string }[] = [];
     /** 逐文件的撤销分类：token 变化 = 内容变化；不再有净改动或已删除 = 路径消失；其余 = 无法确认。 */
     const kinds = new Map<string, "changed" | "missing" | "unconfirmed">();
+    const isUnborn = scope.baselineOid === "unborn" || scope.headOid === "unborn";
     for (const path of marked) {
       try {
-        const result = await api.taskReviewToken(
-          scope.worktree,
-          scope.baselineOid,
-          scope.headOid,
-          path,
-          host.opened()?.generation ?? 0,
-          host.nextId(),
-        );
-        results.push({
-          path,
-          token: result.state === "current" ? result.token : null,
-          reason: result.message,
-        });
-        kinds.set(
-          path,
-          result.state === "current" ? "changed" : result.state === "missing" || result.state === "unchanged" ? "missing" : "unconfirmed",
-        );
+        if (isUnborn) {
+          const file = host.opened()?.snapshot.files.find((entry) => entry.path === path);
+          if (!file) {
+            results.push({ path, token: null, reason: "工作区中不再存在该改动文件" });
+            kinds.set(path, "missing");
+          } else {
+            const stagedOnly = file.staged !== "none" && file.unstaged === "none";
+            const diff = await api.loadDiff(
+              scope.worktree,
+              path,
+              stagedOnly,
+              host.opened()?.generation ?? 0,
+              host.nextId(),
+              file.originalPath ?? null,
+              0,
+              1,
+            );
+            const snap = diff.snapshot || null;
+            results.push({
+              path,
+              token: snap,
+              reason: snap ? "文件内容或改动已变化" : "无法确认文件快照",
+            });
+            kinds.set(path, snap ? "changed" : "unconfirmed");
+          }
+        } else {
+          const result = await api.taskReviewToken(
+            scope.worktree,
+            scope.baselineOid,
+            scope.headOid,
+            path,
+            host.opened()?.generation ?? 0,
+            host.nextId(),
+          );
+          results.push({
+            path,
+            token: result.state === "current" ? result.token : null,
+            reason: result.message,
+          });
+          kinds.set(
+            path,
+            result.state === "current" ? "changed" : result.state === "missing" || result.state === "unchanged" ? "missing" : "unconfirmed",
+          );
+        }
       } catch (error) {
         const failure = normalizeError(error);
         if (failure.code === "stale") return;
@@ -352,6 +389,10 @@ export class ReviewActions {
   async prepareFeedback(): Promise<void> {
     const host = this.host;
     let scope = host.commentScope();
+    if (scope && isLocalReviewId(scope.reviewId)) {
+      host.notice("本地独立审阅不会向 Cliora 发送意见，请使用复制或导出 Markdown。", "warn");
+      return;
+    }
     const source = clioraReview.source;
     if (!scope || !source) {
       host.notice("当前没有可送回的任务来源。", "warn");
@@ -574,6 +615,21 @@ export class ReviewActions {
       host.notice((expired > 0 ? `已关闭全部审查来源（其中 ${expired} 个来源已失效，已从列表移除）` : "已关闭全部审查来源") +
         "；仓库与阅读记录已保留。需要审查时从 Cliora 重新发起。");
     }
+  }
+
+  /**
+   * 显式关闭一条本地独立审阅会话：仅清理该会话的本地审阅进度、内存批注与界面状态，
+   * 绝不触碰 Cliora 来源，也不执行任何 Git 写入或远端调用。
+   */
+  closeLocalSession(reviewId?: string | null): LocalReviewSession | null {
+    const closed = closeLocalReview(reviewId);
+    if (!closed) return null;
+    forgetComments(closed.reviewId);
+    forgetWorkbenchState(closed.reviewId);
+    forgetReviewScopeIn({ worktree: closed.repoPath, scope: localReviewScope(closed.reviewId) });
+    this.forgetLocal(closed.reviewId);
+    this.host.notice("已关闭本地独立审阅，仓库状态与 Cliora 审查来源均未受影响。");
+    return closed;
   }
 }
 

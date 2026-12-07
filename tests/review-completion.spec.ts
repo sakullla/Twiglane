@@ -211,7 +211,7 @@ describe("reviewCompletion 禁止文案（全组合）", () => {
     const gits: ReviewGitResult[] = [{ kind: "none" }, { kind: "committed", oid: OID }, { kind: "merged", oid: OID }];
     const trees: ReviewWorktreeState[] = [{ state: "clean" }, { state: "dirty", count: 2 }, { state: "unknown" }];
     let checked = 0;
-    for (const source of ["local", "remote", "none"] as const)
+    for (const source of ["local", "remote", "standalone", "none"] as const)
       for (const commentCount of [0, 2])
         for (const handoff of handoffs)
           for (const returnState of returns)
@@ -221,7 +221,7 @@ describe("reviewCompletion 禁止文案（全组合）", () => {
                   expectNoForbidden(reviewCompletion(input({ source, commentCount, handoff, returnState, gitResult, worktree, writeLocked, draftCount: 1, staleCount: 1 })));
                   checked += 1;
                 }
-    expect(checked).toBe(3 * 2 * 4 * 4 * 3 * 3 * 2);
+    expect(checked).toBe(4 * 2 * 4 * 4 * 3 * 3 * 2);
   });
 });
 
@@ -286,5 +286,35 @@ describe("primaryStatus：单行完成栏常驻的那一句", () => {
       const model = reviewCompletion(input(overrides));
       expect(model.statusItems).toContain(primaryStatus(model));
     }
+  });
+});
+
+describe("R11 本地独立审阅（standalone）完成栏模型", () => {
+  it("提供导出与复制 Markdown 动作，绝不出现 Cliora 送回或返回动作", () => {
+    const model = reviewCompletion(input({
+      source: "standalone",
+      commentCount: 2,
+      reviewLabel: "main..feature",
+      reviewedCount: 1,
+      totalFiles: 3,
+    }));
+    expect(model.primary).toMatchObject({ id: "export-markdown", label: "导出 Markdown…", disabled: false });
+    expect(model.secondary).toMatchObject({ id: "copy-markdown", label: "复制 Markdown", disabled: false });
+    expect(labels(model)).toEqual(expect.arrayContaining(["2 条行内批注", "本地独立审阅（只读 · 不发送至 Cliora）"]));
+    expect(model.detailItems.join("\n")).toContain("main..feature");
+    expect(model.detailItems.join("\n")).toContain("已看 1 / 3 个文件");
+    expectNoForbidden(model);
+  });
+
+  it("导出进行中禁用导出与复制按钮；存在未保存草稿或过期批注时给出告警色调", () => {
+    const busy = reviewCompletion(input({ source: "standalone", exportBusy: true }));
+    expect(busy.primary).toMatchObject({ id: "export-markdown", label: "正在导出…", disabled: true });
+    expect(busy.secondary).toMatchObject({ id: "copy-markdown", disabled: true });
+    expect(busy.tone).toBe("info");
+
+    const warn = reviewCompletion(input({ source: "standalone", draftCount: 1, staleCount: 2 }));
+    expect(warn.tone).toBe("warn");
+    expect(primaryStatus(warn)?.id).toBe("drafts");
+    expectNoForbidden(warn);
   });
 });

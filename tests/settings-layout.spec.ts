@@ -59,7 +59,7 @@ describe("设置分区目录", () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
     expect(within(nav).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
-      "外观", "仓库", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
+      "外观", "仓库", "Git 配置", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
     ]);
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "gitlab" } });
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(1));
@@ -71,6 +71,17 @@ describe("设置分区目录", () => {
     show("changeRequest");
     const section = document.querySelector<HTMLElement>('[data-settings-section="change-request"]')!;
     await waitFor(() => expect(section.contains(document.activeElement)).toBe(true));
+  });
+
+  it("section=gitConfig 与 section=externalTools 时首焦点落在对应分区", async () => {
+    show("gitConfig");
+    const gitSection = document.querySelector<HTMLElement>('[data-settings-section="git-config"]')!;
+    await waitFor(() => expect(gitSection.contains(document.activeElement)).toBe(true));
+    cleanup();
+
+    show("externalTools");
+    const extSection = document.querySelector<HTMLElement>('[data-settings-section="external-tools"]')!;
+    await waitFor(() => expect(extSection.contains(document.activeElement)).toBe(true));
   });
 
   it("搜索没有匹配时就地给出清空入口：设置里的搜索框没有清空按钮，不能让人回去逐字删", async () => {
@@ -85,7 +96,7 @@ describe("设置分区目录", () => {
     await waitFor(() => expect(within(nav).queryAllByRole("button")).toHaveLength(0));
 
     await fireEvent.click(within(empty).getByRole("button", { name: "清空搜索" }));
-    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(7));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(9));
     expect(document.querySelector(".settings-empty.large")).toBeNull();
   });
 });

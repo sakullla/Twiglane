@@ -23,9 +23,11 @@
   import ReviewCommentsDrawer from "./ReviewCommentsDrawer.svelte";
   import ReviewOutline from "./ReviewOutline.svelte";
   import ReviewPopover from "./ReviewPopover.svelte";
+  import type { LocalReviewSession } from "../../local-review.svelte";
   import type {
     AppFailure,
     ChangeKind,
+    CompareFiles,
     DiffResponse,
     FileChange,
     FileRow,
@@ -195,6 +197,15 @@
     onMarkReviewed?: (path: string) => Promise<boolean>;
     /** 审查进度控制面（已看计数与切换）：交给外壳的命令与快捷键。 */
     onQueue?: (queue: ReviewQueueControl | null) => void;
+    /** 本地独立审阅会话（R11）：非空时按工作区改动或两引用/提交范围只读加载，与 Cliora 来源隔离。 */
+    localSession?: LocalReviewSession | null;
+    /** 当前已读到的文件清单（供本地独立审阅导出 Markdown 使用）。 */
+    onFilesSnapshot?: (files: readonly TaskFileChange[]) => void;
+    /** 本地独立审阅：复制/导出结构化 Markdown 与显式关闭本地审阅。 */
+    onCopyMarkdown?: () => void;
+    onExportMarkdown?: () => void;
+    exportBusy?: boolean;
+    onCloseLocal?: () => void;
   }
 
   let {
@@ -245,6 +256,12 @@
     onReturnToCliora,
     onMarkReviewed,
     onQueue,
+    localSession = null,
+    onFilesSnapshot,
+    onCopyMarkdown,
+    onExportMarkdown,
+    exportBusy = false,
+    onCloseLocal,
   }: Props = $props();
 
   /** 这些错误说明「任务范围不再成立」，要撤下结果而不是把它当成一次普通读取失败。 */
@@ -312,6 +329,8 @@
   /** 任务范围失效（而不是一次可重试的读取失败）：重选起点是首要恢复动作。 */
   let invalidRange = $state(false);
   let query = $state("");
+  /** 本地独立审阅支持筛选仅看未审阅文件；Cliora 模式下始终为 false，不改变既有审阅行为。 */
+  let onlyUnreviewed = $state(false);
   let selected = $state<FileSelection | null>(null);
   /** 目录里点了一下：让右侧重新定位到这个文件的块首（即使它已经是当前文件）。 */
   let focusNonce = $state(0);
@@ -397,6 +416,7 @@
       if (previous !== null) selected = null;
       const saved = id ? workbenchState(id) : null;
       query = saved?.query ?? "";
+      onlyUnreviewed = false;
       queueCollapsed = id ? workbenchExtras(id).queueCollapsed : false;
       viewedNote = null;
       commentsOpen = saved?.drawerOpen ?? false;
@@ -477,8 +497,11 @@
     const groups = groupFiles(files);
     return [...groups.conflicted, ...groups.unstaged, ...groups.staged];
   });
-  /** 目录与连续差异的行：只受文件名搜索影响。 */
-  let rows = $derived(filterRows(allRows, query));
+  /** 目录与连续差异的行：文件名搜索 + 本地审阅可选的「仅看未审阅」筛选。 */
+  let rows = $derived.by(() => {
+    const matched = filterRows(allRows, query);
+    return localSession && onlyUnreviewed ? matched.filter((row) => !reviewed.has(row.path)) : matched;
+  });
   let rowsByPath = $derived(new Map(allRows.map((row) => [row.path, row])));
   /** 失效撤销的原因：只对仍未重新勾选的文件显示。 */
   let revoked = $derived(workbenchId ? workbenchExtras(workbenchId).revoked : {});
@@ -943,10 +966,19 @@
 
   let fileMenu = $state<ContextMenuRequest | null>(null);
 
-  /** 差异里的逐行追溯：新侧是工作区当前内容，删除行看任务起点里的那一版。 */
+  /** 差异里的逐行追溯：compare 模式看两端提交，任务/工作区新侧看当前工作区、删除行看起点。 */
   function blameTask(path: string, target?: { side: "old" | "new"; no: number } | null): void {
     if (!onBlameFile) return;
-    if (target?.side === "old" && task) {
+    if (localSession?.kind === "compare" && task) {
+      const row = rowOf(path);
+      if (target?.side === "old") {
+        onBlameFile(row?.originalPath ?? path, task.baselineOid, target.no, `基线 ${shortOid(task.baselineOid)}`);
+      } else {
+        onBlameFile(path, task.headOid, target?.no ?? null, `目标 ${shortOid(task.headOid)}`);
+      }
+      return;
+    }
+    if (target?.side === "old" && task && task.baselineOid !== "unborn") {
       const row = rowOf(path);
       onBlameFile(row?.originalPath ?? path, task.baselineOid, target.no, `任务起点 ${shortOid(task.baselineOid)}`);
       return;
@@ -968,6 +1000,219 @@
     fileMenu = { ...point, entries, label: `${row.path} 的操作` };
   }
 
+  /** 无提交的空仓库（unborn HEAD）做本地工作区审阅时，直接基于当前快照构建只读文件清单。 */
+  function worktreeFallbackReview(repo: OpenedRepository): TaskReview {
+    const byPath = new Map<string, FileChange>();
+    for (const file of repo.snapshot.files) {
+      if (!byPath.has(file.path)) byPath.set(file.path, file);
+    }
+    const list: TaskFileChange[] = [];
+    let additions = 0;
+    let deletions = 0;
+    let untrackedFiles = 0;
+    let conflicted = false;
+    for (const file of byPath.values()) {
+      const status = file.unmerged
+        ? "unmerged"
+        : file.unstaged !== "none"
+          ? file.unstaged
+          : file.staged !== "none"
+            ? file.staged
+            : file.untracked
+              ? "added"
+              : "modified";
+      const binary = Boolean(
+        (file.stagedLines && file.stagedLines.additions === null && file.stagedLines.deletions === null) ||
+          (file.unstagedLines && file.unstagedLines.additions === null && file.unstagedLines.deletions === null),
+      );
+      const add = (file.stagedLines?.additions ?? 0) + (file.unstagedLines?.additions ?? 0);
+      const del = (file.stagedLines?.deletions ?? 0) + (file.unstagedLines?.deletions ?? 0);
+      if (!binary) {
+        additions += add;
+        deletions += del;
+      }
+      if (file.untracked) untrackedFiles += 1;
+      if (file.unmerged) conflicted = true;
+      list.push({
+        path: file.path,
+        originalPath: file.originalPath,
+        status,
+        additions: binary ? null : add,
+        deletions: binary ? null : del,
+        binary,
+        oldSize: file.unstagedLines?.oldSize ?? file.stagedLines?.oldSize ?? null,
+        newSize: file.unstagedLines?.newSize ?? file.stagedLines?.newSize ?? null,
+        untracked: file.untracked,
+        unmerged: file.unmerged,
+        rebuilt: file.rebuilt,
+      });
+    }
+    return {
+      generation: repo.generation,
+      worktree: repo.summary.path,
+      baselineRef: "HEAD",
+      baselineOid: "unborn",
+      headOid: "unborn",
+      branch: repo.snapshot.branch,
+      commits: [],
+      commitCount: 0,
+      commitsTruncated: false,
+      files: list,
+      filesTotal: list.length,
+      filesTruncated: false,
+      additions,
+      deletions,
+      dirty: list.length > 0,
+      untrackedFiles,
+      conflicted,
+      empty: list.length === 0,
+      rangeVersion: `worktree:${repo.generation}:${list.map((file) => `${file.path}:${file.status}`).join(",")}`,
+      message: list.length === 0 ? "当前工作区没有未提交改动。" : `读取成功：共 ${list.length} 个工作区改动文件。`,
+    };
+  }
+
+  function compareToTaskReview(repo: OpenedRepository, session: LocalReviewSession, compared: CompareFiles): TaskReview {
+    const list: TaskFileChange[] = compared.files.map((file) => ({
+      path: file.path,
+      originalPath: file.originalPath,
+      status: file.status,
+      additions: file.additions ?? null,
+      deletions: file.deletions ?? null,
+      binary: file.binary ?? false,
+      oldSize: file.oldSize ?? null,
+      newSize: file.newSize ?? null,
+      untracked: false,
+      unmerged: false,
+    }));
+    let additions = 0;
+    let deletions = 0;
+    for (const file of list) {
+      if (!file.binary) {
+        additions += file.additions ?? 0;
+        deletions += file.deletions ?? 0;
+      }
+    }
+    const baseOid = compared.base ?? session.baseOid ?? "";
+    const headOid = compared.head || session.headOid || "";
+    return {
+      generation: compared.generation,
+      worktree: repo.summary.path,
+      baselineRef: session.baseLabel ?? baseOid,
+      baselineOid: baseOid,
+      headOid,
+      branch: repo.snapshot.branch,
+      commits: [],
+      commitCount: 0,
+      commitsTruncated: false,
+      files: list,
+      filesTotal: list.length,
+      filesTruncated: false,
+      additions,
+      deletions,
+      dirty: false,
+      untrackedFiles: 0,
+      conflicted: false,
+      empty: list.length === 0,
+      rangeVersion: `compare:${baseOid}..${headOid}`,
+      message: list.length === 0 ? "所选的两个引用/提交之间没有文件差异。" : `读取成功：共 ${list.length} 个范围差异文件。`,
+    };
+  }
+
+  async function readLocalSession(session: LocalReviewSession): Promise<void> {
+    const at = ++readSerial;
+    canReuseTask = false;
+    reading = true;
+    if (phase === "no-baseline") phase = "reading";
+    try {
+      let result: TaskReview;
+      if (session.kind === "worktree") {
+        const headOid = opened.snapshot.branch.headOid;
+        if (opened.snapshot.branch.unborn || !headOid) {
+          result = worktreeFallbackReview(opened);
+        } else {
+          try {
+            result = await taskReads.run(() => {
+              if (at !== readSerial) throw { code: "cancelled" };
+              return api.taskReview(opened.summary.path, headOid, opened.generation, nextId());
+            });
+          } catch (error) {
+            const normalized = normalizeError(error);
+            if (normalized.code !== "stale" || normalized.generation === undefined) throw error;
+            if (at !== readSerial) return;
+            onGeneration(normalized.generation);
+            result = await taskReads.run(() => {
+              if (at !== readSerial) throw { code: "cancelled" };
+              return api.taskReview(
+                opened.summary.path,
+                headOid,
+                Math.max(normalized.generation!, opened.generation),
+                nextId(),
+              );
+            });
+          }
+          if (result.empty) {
+            result = { ...result, message: "当前工作区没有未提交改动。" };
+          }
+        }
+      } else {
+        const base = session.baseOid;
+        const head = session.headOid;
+        if (!base || !head) {
+          throw { code: "invalid_range", message: "本地范围审阅缺少有效的基线或目标提交。" };
+        }
+        let compared: CompareFiles;
+        try {
+          compared = await taskReads.run(() => {
+            if (at !== readSerial) throw { code: "cancelled" };
+            return api.compareFiles(opened.summary.path, base, head, opened.generation, nextId());
+          });
+        } catch (error) {
+          const normalized = normalizeError(error);
+          if (normalized.code !== "stale" || normalized.generation === undefined) throw error;
+          if (at !== readSerial) return;
+          onGeneration(normalized.generation);
+          compared = await taskReads.run(() => {
+            if (at !== readSerial) throw { code: "cancelled" };
+            return api.compareFiles(
+              opened.summary.path,
+              base,
+              head,
+              Math.max(normalized.generation!, opened.generation),
+              nextId(),
+            );
+          });
+        }
+        result = compareToTaskReview(opened, session, compared);
+      }
+      if (at !== readSerial) return;
+      canReuseTask = session.kind === "compare";
+      task = result;
+      phase = "ready";
+      failure = null;
+      invalidRange = false;
+      reportSnapshot(result);
+      onFilesSnapshot?.(result.files);
+      const keptFocus = keep(selected);
+      const restored = restorePath && rowOf(restorePath) ? { path: restorePath, side: "unstaged" as const } : null;
+      restorePath = null;
+      if (readAnchor && !rowOf(readAnchor.path)) readAnchor = null;
+      selected = restored ?? keptFocus ?? (rows[0] ? { path: rows[0].path, side: rows[0].side } : null);
+    } catch (error) {
+      if (at !== readSerial) return;
+      const normalized = normalizeError(error);
+      task = null;
+      phase = "failed";
+      failure = normalized;
+      invalidRange = RANGE_INVALID.has(normalized.code) || normalized.code === "commit_missing" || normalized.code === "invalid_range";
+      selected = null;
+      onSnapshot?.(null);
+      onFilesSnapshot?.([]);
+      onFailure?.(error);
+    } finally {
+      if (at === readSerial) reading = false;
+    }
+  }
+
   async function readTask(baseline: string | null): Promise<void> {
     const at = ++readSerial;
     canReuseTask = false;
@@ -979,6 +1224,7 @@
       reading = false;
       selected = null;
       onSnapshot?.(null);
+      onFilesSnapshot?.([]);
       return;
     }
     reading = true;
@@ -1016,6 +1262,7 @@
       invalidRange = false;
       // 范围身份交给外壳：任务快照 token 与已看记录都绑定这份解析结果。
       reportSnapshot(result);
+      onFilesSnapshot?.(result.files);
       // 刷新后按路径保留仍然存在的当前文件；切回某个来源时优先恢复它上次的当前文件。
       const keptFocus = keep(selected);
       const restored = restorePath && rowOf(restorePath) ? { path: restorePath, side: "unstaged" as const } : null;
@@ -1032,6 +1279,7 @@
       invalidRange = RANGE_INVALID.has(normalized.code);
       selected = null;
       onSnapshot?.(null);
+      onFilesSnapshot?.([]);
       onFailure?.(error);
     } finally {
       if (at === readSerial) reading = false;
@@ -1050,8 +1298,11 @@
   $effect(() => {
     const isBlocked = block !== null;
     const isActive = active && !isBlocked;
-    const baseline = request?.baseline ?? null;
-    const key = JSON.stringify([opened.summary.path, workbenchId, request?.nonce, baseline]);
+    const session = localSession;
+    const baseline = session ? null : (request?.baseline ?? null);
+    const key = session
+      ? JSON.stringify([opened.summary.path, "local", session.reviewId, session.kind, session.baseOid, session.headOid])
+      : JSON.stringify([opened.summary.path, workbenchId, request?.nonce, baseline]);
     const generation = opened.generation;
     const snapshot = opened.snapshot;
     const degraded = watchDegraded ?? opened.watchDegraded;
@@ -1067,7 +1318,7 @@
         task = null;
         failure = null;
         invalidRange = false;
-        phase = baseline ? "reading" : "no-baseline";
+        phase = session || baseline ? "reading" : "no-baseline";
         fileMenu = null;
       }
       if (!isActive) {
@@ -1081,23 +1332,67 @@
         return;
       }
       const stillActive = wasActive && !sourceChanged && !snapshotChanged;
+      const reuseCompare = session?.kind === "compare" && canReuseTask && task !== null && !sourceChanged;
       // A watched, unchanged snapshot can be reused for an immutable baseline.
-      const reuse = canReuseTask && task?.generation === generation && !sourceChanged && !snapshotChanged &&
-        !degraded && baseline !== null && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(baseline);
+      const reuse = reuseCompare || (
+        !session &&
+        canReuseTask &&
+        task?.generation === generation &&
+        !sourceChanged &&
+        !snapshotChanged &&
+        !degraded &&
+        baseline !== null &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(baseline)
+      );
       wasActive = true;
       if (stillActive) return;
-      if (reuse && task) reportSnapshot(task);
-      else void readTask(baseline);
+      if (reuse && task) {
+        reportSnapshot(task);
+        onFilesSnapshot?.(task.files);
+      } else if (session) {
+        void readLocalSession(session);
+      } else {
+        void readTask(baseline);
+      }
     });
   });
 
-  /** MultiFileDiff 的读取入口：同一份任务范围、同一套分页与预览语义。 */
+  /** MultiFileDiff 的读取入口：根据审阅来源路由至 compareFileDiff / loadDiff / loadTaskDiff。 */
   function taskLoader(
     row: FileRow,
     page: { generation: number; requestId: number; offset: number; limit: number; context?: number },
   ): Promise<DiffResponse> {
     const current = task;
-    if (!current) return Promise.reject(new Error("任务范围已经失效，请重新读取。"));
+    if (!current) return Promise.reject(new Error("审阅范围已经失效，请重新读取。"));
+    if (localSession?.kind === "compare") {
+      return api.compareFileDiff(
+        current.worktree,
+        current.baselineOid,
+        current.headOid,
+        row.path,
+        page.generation,
+        page.requestId,
+        page.offset,
+        page.limit,
+        page.context,
+        false,
+      );
+    }
+    if (localSession?.kind === "worktree" && current.baselineOid === "unborn") {
+      const file = opened.snapshot.files.find((entry) => entry.path === row.path);
+      const stagedOnly = file ? file.staged !== "none" && file.unstaged === "none" : false;
+      return api.loadDiff(
+        current.worktree,
+        row.path,
+        stagedOnly,
+        page.generation,
+        page.requestId,
+        row.originalPath ?? null,
+        page.offset,
+        page.limit,
+        page.context,
+      );
+    }
     return api.loadTaskDiff(
       current.worktree,
       current.baselineOid,
@@ -1114,7 +1409,8 @@
   }
 
   function reload(): void {
-    void readTask(request?.baseline ?? null);
+    if (localSession) void readLocalSession(localSession);
+    else void readTask(request?.baseline ?? null);
   }
 
   /** 任务读取状态对应的整页状态；ready 且有文件时为 null，交给差异区。 */
@@ -1134,8 +1430,10 @@
     if (phase === "failed") {
       return {
         kind: invalidRange ? "range-invalid" : "read-failed",
-        title: invalidRange ? "任务范围已失效" : "读取任务范围失败",
-        message: failure?.message ?? "无法读取这次任务，仓库没有被修改。",
+        title: localSession
+          ? (invalidRange ? "本地审阅范围已失效" : "读取本地审阅范围失败")
+          : (invalidRange ? "任务范围已失效" : "读取任务范围失败"),
+        message: failure?.message ?? "无法读取这次审阅范围，仓库没有被修改。",
         detail: failure?.code ? `错误码 ${failure.code}` : null,
         actions: [
           {
@@ -1143,15 +1441,41 @@
             label: reading ? "正在重新读取…" : "重新读取",
             icon: "refresh",
             primary: true,
-            disabledReason: reading ? "正在重新读取任务范围" : null,
+            disabledReason: reading ? "正在重新读取审阅范围" : null,
             run: reload,
           },
-          ...(invalidRange && onReturnToCliora ? [{ id: "return", label: "返回 Cliora", icon: "arrow-left" as const, run: onReturnToCliora }] : []),
+          ...(localSession && onCloseLocal
+            ? [{ id: "close-local", label: "关闭本地审阅", icon: "x" as const, run: onCloseLocal }]
+            : invalidRange && onReturnToCliora
+              ? [{ id: "return", label: "返回 Cliora", icon: "arrow-left" as const, run: onReturnToCliora }]
+              : []),
         ],
       };
     }
-    if (!task) return { kind: "reading", title: "正在读取任务范围", message: "正在读取起点到当前工作区的最终结果，仓库不会被修改。" };
-    if (task.empty) return { kind: "empty", title: "这个任务没有净改动", message: task.message };
+    if (!task) {
+      return {
+        kind: "reading",
+        title: localSession ? "正在读取本地审阅范围" : "正在读取任务范围",
+        message: localSession?.kind === "compare"
+          ? "正在读取两个引用/提交之间的只读文件差异，仓库不会被修改。"
+          : "正在读取起点到当前工作区的最终结果，仓库不会被修改。",
+      };
+    }
+    if (task.empty) {
+      return {
+        kind: "empty",
+        title: localSession
+          ? (localSession.kind === "compare" ? "所选范围没有文件差异" : "当前工作区没有未提交改动")
+          : "这个任务没有净改动",
+        message: task.message,
+        actions: localSession
+          ? [
+              { id: "reload", label: "重新读取", icon: "refresh", run: reload },
+              ...(onCloseLocal ? [{ id: "close-local", label: "关闭本地审阅", icon: "x" as const, run: onCloseLocal }] : []),
+            ]
+          : [],
+      };
+    }
     return null;
   });
 
@@ -1263,6 +1587,19 @@
             <span class="review-head-stats muted">{phase === "failed" ? "正在重新读取…" : "正在读取…"}</span>
           {/if}
           <span class="spacer"></span>
+          {#if localSession && !block && task && !task.empty}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              class:active={onlyUnreviewed}
+              data-filter-unreviewed
+              aria-pressed={onlyUnreviewed}
+              title={onlyUnreviewed ? "当前只显示未审阅文件，点击恢复显示全部文件" : "隐藏已标记为已审阅的文件"}
+              onclick={() => (onlyUnreviewed = !onlyUnreviewed)}
+            >
+              <Icon name="filter" size={12} /><span>仅看未审阅</span>
+            </button>
+          {/if}
           {#if commenting && !block}
             <button
               type="button"
@@ -1280,13 +1617,21 @@
           <ReviewPopover id="review-head-details" label="任务范围详情" text="详情" buttonClass="review-details-btn" title="起点与 HEAD、提交数、来源与会话 ID 等" alignEnd>
             {#snippet children(close)}
               <dl class="review-facts">
+                {#if localSession}
+                  <dt>来源</dt>
+                  <dd>本地独立审阅（{localSession.kind === "compare" ? "引用/提交范围对比" : "当前工作区改动"} · 不发送至 Cliora）</dd>
+                  <dt>范围</dt>
+                  <dd>{localSession.label}</dd>
+                {/if}
                 <dt>起点</dt>
                 <dd><code>{task ? task.baselineOid : (request?.baseline ?? "未选择")}</code></dd>
                 {#if task}
-                  <dt>当前</dt>
-                  <dd>{branchLabel(task.branch)} · <code>{task.headOid}</code>{#if task.dirty} + 未提交改动{/if}</dd>
-                  <dt>提交</dt>
-                  <dd>{task.commitCount} 个（按本地 Git 操作记录统计，排除拉取或合并带入的内容）</dd>
+                  <dt>{localSession?.kind === "compare" ? "目标" : "当前"}</dt>
+                  <dd>{localSession?.kind === "compare" ? "" : `${branchLabel(task.branch)} · `}<code>{task.headOid}</code>{#if task.dirty} + 未提交改动{/if}</dd>
+                  {#if !localSession}
+                    <dt>提交</dt>
+                    <dd>{task.commitCount} 个（按本地 Git 操作记录统计，排除拉取或合并带入的内容）</dd>
+                  {/if}
                   <dt>文件</dt>
                   <dd>{task.filesTotal} 个{#if task.untrackedFiles > 0} · 未跟踪 {task.untrackedFiles} 个{/if}{#if task.conflicted} · 有冲突{/if}</dd>
                   {#if task.filesTruncated}
@@ -1295,8 +1640,20 @@
                   {/if}
                 {/if}
                 <dt>只读</dt>
-                <dd>任务净差异只读：不会写入暂存区，也不改变提交范围；暂存、按块操作与编辑在「改动」里做。</dd>
+                <dd>审阅工作台全程只读：不会写入暂存区，也不改变提交范围；暂存、按块操作与编辑在「改动」里做。</dd>
               </dl>
+              {#if localSession && onCloseLocal}
+                <div class="review-facts-actions">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onclick={() => {
+                      close();
+                      onCloseLocal?.();
+                    }}
+                  >关闭本地审阅</button>
+                </div>
+              {/if}
               {@render headDetails?.(close)}
             {/snippet}
           </ReviewPopover>
@@ -1426,6 +1783,12 @@
                 onInlinePlaced={(placed) => (inlinePlaced = placed)}
               />
             </div>
+          {:else if task && localSession && onlyUnreviewed && !query.trim()}
+            <div class="empty task-placeholder" role="status">
+              <span class="empty-icon"><Icon name="check-circle" size={22} /></span>
+              <strong>当前范围内所有文件都已标记为已审阅</strong>
+              <button type="button" class="btn btn-ghost btn-sm" onclick={() => (onlyUnreviewed = false)}>显示全部文件</button>
+            </div>
           {:else if task}
             <div class="empty task-placeholder" role="status">
               <span class="empty-icon"><Icon name="search" size={22} /></span>
@@ -1437,6 +1800,7 @@
         {#if !block && commentsOpen}
           <ReviewCommentsDrawer
             active={detailActive}
+            mode={localSession ? "standalone" : "cliora"}
             {comments}
             stale={staleComments}
             focusId={drawerFocus}
@@ -1454,6 +1818,9 @@
             onCancelEdit={cancelDraft}
             onDelete={onDeleteComment ? removeComment : undefined}
             onCopy={onCopyText}
+            {onCopyMarkdown}
+            {onExportMarkdown}
+            {exportBusy}
             onClose={() => closeDrawer(true)}
           />
         {/if}

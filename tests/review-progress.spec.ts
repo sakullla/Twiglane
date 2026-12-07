@@ -11,8 +11,11 @@ import * as progress from "../src/lib/review-progress.svelte";
 import {
   applyReviewReverificationIn,
   beginReviewProgress,
+  forgetReviewScopeIn,
   hydrateStoredReviewProgress,
+  isLocalReviewScope,
   isReviewedIn,
+  localReviewScope,
   markReviewedIn,
   onStoredReviewProgressChanged,
   pruneReviewProgressIn,
@@ -158,8 +161,11 @@ describe("R8-R10 边界", () => {
     expect(exported).toEqual([
       "applyReviewReverificationIn",
       "beginReviewProgress",
+      "forgetReviewScopeIn",
       "hydrateStoredReviewProgress",
+      "isLocalReviewScope",
       "isReviewedIn",
+      "localReviewScope",
       "markReviewedIn",
       "onStoredReviewProgressChanged",
       "pruneReviewProgressIn",
@@ -225,6 +231,49 @@ describe("R8-R10 边界", () => {
       expect(listener).toHaveBeenCalledExactlyOnceWith(remote, {
         [scope]: { "src/app.ts": "task-token", "README.md": "task-token-2" },
       });
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("R11 local: 本地独立审阅进度仅驻留内存，绝不触发持久化监听、不被远端水合冲掉，且与 task: 范围隔离", () => {
+    const repo = "ssh://host-a/srv/repo";
+    const taskTarget = task(repo, BASE_A);
+    const localTarget: ReviewTarget = { worktree: repo, scope: localReviewScope("local:worktree-1") };
+    expect(isLocalReviewScope(localTarget.scope)).toBe(true);
+    expect(isLocalReviewScope(taskTarget.scope)).toBe(false);
+
+    const listener = vi.fn();
+    const unsubscribe = onStoredReviewProgressChanged(listener);
+    try {
+      beginReviewProgress(repo);
+      markReviewedIn(localTarget, "src/app.ts", "local-snap-1");
+      expect(isReviewedIn(localTarget, "src/app.ts")).toBe(true);
+      expect(isReviewedIn(taskTarget, "src/app.ts")).toBe(false);
+      // local: 写入不触发持久化回调。
+      expect(listener).not.toHaveBeenCalled();
+
+      // 水合远端 Cliora 进度时忽略传入的 local: 假数据，同时保留内存中已有的 local: 进度。
+      hydrateStoredReviewProgress(repo, {
+        [taskTarget.scope]: { "README.md": "task-token" },
+        "local:forged": { "hack.ts": "forged" },
+      });
+      expect(isReviewedIn(localTarget, "src/app.ts")).toBe(true);
+      expect(isReviewedIn({ worktree: repo, scope: "local:forged" }, "hack.ts")).toBe(false);
+      expect(isReviewedIn(taskTarget, "README.md")).toBe(true);
+
+      // 持久化 task: 进度时不会把 local: 混入回传。
+      markReviewedIn(taskTarget, "src/app.ts", "task-token-2");
+      expect(listener).toHaveBeenCalledExactlyOnceWith(repo, {
+        [taskTarget.scope]: { "README.md": "task-token", "src/app.ts": "task-token-2" },
+      });
+
+      // 关闭本地独立审阅清理 local: 范围时不影响 task: 进度，也不触发持久化写入。
+      listener.mockClear();
+      forgetReviewScopeIn(localTarget);
+      expect(isReviewedIn(localTarget, "src/app.ts")).toBe(false);
+      expect(isReviewedIn(taskTarget, "src/app.ts")).toBe(true);
+      expect(listener).not.toHaveBeenCalled();
     } finally {
       unsubscribe();
     }

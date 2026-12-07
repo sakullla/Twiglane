@@ -8,7 +8,7 @@
  * - 阅读进度不等于批准，这里不出现「批准」。
  */
 
-export type ReviewSourceKind = "local" | "remote" | "none";
+export type ReviewSourceKind = "local" | "remote" | "standalone" | "none";
 
 export type ReviewHandoffState =
   | { state: "idle" }
@@ -55,12 +55,17 @@ export interface ReviewCompletionInput {
   /** 当前能否准备送回（例如范围已读取、代次未落后）。 */
   canFeedback: boolean;
   feedbackBlockedReason?: string | null;
+  /** 本地独立审阅（standalone）的展示范围与进度信息。 */
+  reviewLabel?: string | null;
+  reviewedCount?: number;
+  totalFiles?: number;
+  exportBusy?: boolean;
 }
 
 export type ReviewCompletionTone = "neutral" | "info" | "success" | "warn" | "error";
 
 export interface ReviewCompletionAction {
-  id: "feedback" | "return";
+  id: "feedback" | "return" | "copy-markdown" | "export-markdown";
   label: string;
   disabled: boolean;
   /** 禁用原因或动作说明（用作 title）。 */
@@ -123,8 +128,56 @@ export function reviewCompletion(input: ReviewCompletionInput): ReviewCompletion
       primary: null,
       secondary: null,
       statusItems: [{ id: "source", label: "没有审查来源", tone: "neutral" }],
-      detailItems: ["从 Cliora 发起审查后，这里会显示送回意见与返回入口。"],
+      detailItems: ["从 Cliora 发起审查，或在改动视图/对比中启动本地独立审阅后，这里会显示可用动作。"],
       tone: "neutral",
+    };
+  }
+
+  if (input.source === "standalone") {
+    const comments = Math.max(0, input.commentCount);
+    const drafts = Math.max(0, input.draftCount);
+    const stale = Math.max(0, input.staleCount);
+    const exporting = Boolean(input.exportBusy);
+
+    const statusItems: ReviewCompletionStatusItem[] = [];
+    if (comments > 0) {
+      statusItems.push({ id: "comments", label: `${comments} 条行内批注`, tone: "neutral" });
+    } else {
+      statusItems.push({ id: "comments", label: "还没有行内批注", tone: "neutral" });
+    }
+    if (drafts > 0) statusItems.push({ id: "drafts", label: `${drafts} 条草稿未保存`, tone: "warn" });
+    if (stale > 0) statusItems.push({ id: "stale", label: `${stale} 条批注已过期，仅保留作参考`, tone: "warn" });
+    statusItems.push({ id: "source", label: "本地独立审阅（只读 · 不发送至 Cliora）", tone: "neutral" });
+
+    const detailItems: string[] = [
+      "本地独立审阅全程只读，不会修改工作区、暂存区或提交历史，也不向 Cliora 发送任何回执。",
+      "已审阅进度与行内批注仅保存在当前应用会话内存中，可通过复制或导出 Markdown 留存。",
+    ];
+    if (input.reviewLabel) detailItems.push(`当前审阅范围：${input.reviewLabel}`);
+    if (typeof input.totalFiles === "number" && typeof input.reviewedCount === "number") {
+      detailItems.push(`阅读进度：已看 ${input.reviewedCount} / ${input.totalFiles} 个文件`);
+    }
+
+    const exportAction: ReviewCompletionAction = {
+      id: "export-markdown",
+      label: exporting ? "正在导出…" : "导出 Markdown…",
+      disabled: exporting,
+      reason: exporting ? "正在保存 Markdown 审阅意见…" : "将当前审阅范围、文件清单、进度与全部行内批注保存为 Markdown 文件",
+    };
+    const copyAction: ReviewCompletionAction = {
+      id: "copy-markdown",
+      label: "复制 Markdown",
+      disabled: exporting,
+      reason: exporting ? "正在导出，请稍候。" : "将当前审阅意见整理为 Markdown 并复制到剪贴板",
+    };
+
+    const tone: ReviewCompletionTone = exporting ? "info" : drafts > 0 || stale > 0 ? "warn" : "neutral";
+    return {
+      primary: exportAction,
+      secondary: copyAction,
+      statusItems,
+      detailItems,
+      tone,
     };
   }
 
@@ -257,7 +310,7 @@ export function primaryStatus(model: ReviewCompletionModel): ReviewCompletionSta
     if (item.id === "drafts") return 2;
     if (item.id === "stale") return 3;
     if (isFlow(item)) return 4;
-    const none = item.label.startsWith("没有") || item.label.startsWith("本次没有");
+    const none = item.label.startsWith("没有") || item.label.startsWith("本次没有") || item.label.startsWith("还没有");
     if (item.id === "comments" && !none) return 5;
     if (item.id === "git" && !none) return 6;
     if (item.id === "worktree" && item.tone !== "neutral") return 7;

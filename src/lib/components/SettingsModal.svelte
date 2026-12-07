@@ -3,7 +3,15 @@
   import { BUSY_REASON } from "../ui";
   import { dependencyNote } from "../labels";
   import { api, appVersion, pickFile } from "../api";
+  import { isRemoteRepositoryKey } from "../remote-worktree";
   import type {
+    DetectedExternalTool,
+    ExternalToolEntry,
+    ExternalToolKind,
+    ExternalToolsConfig,
+    GitConfigEntry,
+    GitConfigScope,
+    GitConfigSnapshot,
     GitInfo,
     GitLabInstanceEntry,
     PullIntegration,
@@ -64,9 +72,21 @@
      * 打开时定位的分区：Git 不可用的诊断入口指向 "runtime"，更新提示入口指向
      * "update"，其余入口不传（等价于现在的首屏：外观在运行环境之上）。不改任何按钮行为。
      */
-    section?: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | null;
+    section?: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
+    /** 当前活跃仓库键（本地路径或 ssh://...）；未打开仓库时为 null，Git 配置仅读写 --global。 */
+    repoPath?: string | null;
+    /** 当前活跃仓库的 generation（可选，用于 Git 配置本地写入代次校验）。 */
+    repoGeneration?: number | null;
+    /** 当前仓库本地 Git 配置写入推进 generation 后回传外壳。 */
+    onRepoGeneration?: (generation: number) => void;
+    /** 请求序号生成器（可选）。 */
+    nextId?: () => number;
+    /** 已持久化的本机外部工具配置（仅本地仓库可用）。 */
+    externalTools?: ExternalToolsConfig | null;
+    /** 保存外部工具配置成功后的回调。 */
+    onExternalTools?: (config: ExternalToolsConfig) => void;
   }
 
   let {
@@ -94,6 +114,12 @@
     onClearGit,
     section = null,
     returnFocus = null,
+    repoPath = null,
+    repoGeneration = null,
+    onRepoGeneration,
+    nextId,
+    externalTools = null,
+    onExternalTools,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -120,13 +146,27 @@
   let updateSection = $state<HTMLElement | null>(null);
   let terminalSection = $state<HTMLElement | null>(null);
   let changeRequestSection = $state<HTMLElement | null>(null);
+  let gitConfigSection = $state<HTMLElement | null>(null);
+  let externalToolsSection = $state<HTMLElement | null>(null);
 
   /* ---- 分区导航：左侧目录 + 右侧单页滚动；搜索按关键词收窄分区 ---- */
 
-  type SectionId = "appearance" | "repository" | "change-request" | "terminal" | "remote" | "runtime" | "update";
-  const SECTIONS: { id: SectionId; label: string; icon: IconName; keywords: string }[] = [
+  type SectionId =
+    | "appearance"
+    | "repository"
+    | "git-config"
+    | "external-tools"
+    | "change-request"
+    | "terminal"
+    | "remote"
+    | "runtime"
+    | "update";
+  type SettingsIconName = IconName | "sliders" | "external-link";
+  const SECTIONS: { id: SectionId; label: string; icon: SettingsIconName; keywords: string }[] = [
     { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
     { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
+    { id: "git-config", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase local global" },
+    { id: "external-tools", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
     { id: "change-request", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
     { id: "terminal", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
     { id: "remote", label: "远程 SSH", icon: "cloud", keywords: "远程 SSH 主机 密钥 密码 ssh-agent 远端组件 连接" },
@@ -138,6 +178,8 @@
   let scroller = $state<HTMLElement | null>(null);
   function sectionIdOf(entry: typeof section): SectionId {
     if (entry === "runtime" || entry === "update" || entry === "terminal") return entry;
+    if (entry === "gitConfig") return "git-config";
+    if (entry === "externalTools") return "external-tools";
     return entry === "changeRequest" ? "change-request" : "appearance";
   }
   let activeSection = $state<SectionId>(untrack(() => sectionIdOf(section)));
@@ -293,10 +335,19 @@
     onTerminalPrefs({ ...terminalPrefs, fontSize: clampFontSize(terminalPrefs.fontSize + delta) });
   }
 
-  /* 诊断入口要真的落到运行环境分区：Modal 的首焦点读 [data-autofocus]，
+  /* 诊断入口要真的落到对应分区：Modal 的首焦点读 [data-autofocus]，
      这里再补一次滚动，避免那一块在 modal 滚动区之外。 */
   $effect(() => {
-    if (section !== "runtime" && section !== "update" && section !== "terminal" && section !== "changeRequest") return;
+    if (
+      section !== "runtime" &&
+      section !== "update" &&
+      section !== "terminal" &&
+      section !== "changeRequest" &&
+      section !== "gitConfig" &&
+      section !== "externalTools"
+    ) {
+      return;
+    }
     const target =
       section === "update"
         ? updateSection
@@ -304,7 +355,11 @@
           ? terminalSection
           : section === "changeRequest"
             ? changeRequestSection
-            : runtimeSection;
+            : section === "gitConfig"
+              ? gitConfigSection
+              : section === "externalTools"
+                ? externalToolsSection
+                : runtimeSection;
     if (!target || typeof target.scrollIntoView !== "function") return;
     target.scrollIntoView({ block: "start" });
   });
@@ -768,6 +823,423 @@
 
   let sshTestRunning = $derived(sshTest?.status === "running");
 
+  /* ---- Git 配置可视化管理（R8：严格白名单键、local/global 切换与生效来源标注） ---- */
+
+  interface GitConfigFieldSpec {
+    key: string;
+    group: "身份" | "提交与签名" | "换行与同步";
+    label: string;
+    hint: string;
+    control: "text" | "select" | "path";
+    placeholder?: string;
+    options?: { value: string; label: string }[];
+  }
+
+  const GIT_CONFIG_FIELDS: readonly GitConfigFieldSpec[] = [
+    { key: "user.name", group: "身份", label: "提交作者名", hint: "写入新提交的作者与提交者名称（user.name）", control: "text", placeholder: "例如 Alice" },
+    { key: "user.email", group: "身份", label: "提交邮箱", hint: "写入新提交的联系邮箱（user.email）", control: "text", placeholder: "例如 alice@example.com" },
+    {
+      key: "commit.gpgsign",
+      group: "提交与签名",
+      label: "默认签名提交",
+      hint: "是否在提交时默认启用签名（commit.gpgsign）",
+      control: "select",
+      options: [
+        { value: "", label: "未设置" },
+        { value: "true", label: "true（默认签名）" },
+        { value: "false", label: "false（默认不签名）" },
+      ],
+    },
+    {
+      key: "gpg.format",
+      group: "提交与签名",
+      label: "签名格式",
+      hint: "Git 签名后端格式（gpg.format）",
+      control: "select",
+      options: [
+        { value: "", label: "未设置（默认 openpgp）" },
+        { value: "openpgp", label: "openpgp（GPG）" },
+        { value: "ssh", label: "ssh（SSH 密钥）" },
+        { value: "x509", label: "x509（S/MIME）" },
+      ],
+    },
+    { key: "user.signingkey", group: "提交与签名", label: "签名密钥", hint: "GPG 密钥指纹或 SSH 公钥路径（user.signingkey）", control: "text", placeholder: "例如 ~/.ssh/id_ed25519.pub 或密钥指纹" },
+    { key: "commit.template", group: "提交与签名", label: "提交说明模板", hint: "提交框为空时自动预填的模板文件路径（commit.template）", control: "path", placeholder: "模板文件路径（≤ 64 KiB）" },
+    {
+      key: "core.autocrlf",
+      group: "换行与同步",
+      label: "换行符转换",
+      hint: "检出与提交时的 CRLF/LF 转换策略（core.autocrlf）",
+      control: "select",
+      options: [
+        { value: "", label: "未设置" },
+        { value: "true", label: "true（Windows 推荐）" },
+        { value: "input", label: "input（macOS / Linux 推荐）" },
+        { value: "false", label: "false（保持原样）" },
+      ],
+    },
+    {
+      key: "pull.rebase",
+      group: "换行与同步",
+      label: "拉取整合策略",
+      hint: "执行 git pull 时的默认整合方式（pull.rebase）",
+      control: "select",
+      options: [
+        { value: "", label: "未设置" },
+        { value: "false", label: "false（合并 merge）" },
+        { value: "true", label: "true（变基 rebase）" },
+        { value: "merges", label: "merges（保留合并节点变基）" },
+      ],
+    },
+  ];
+
+  const GIT_CONFIG_GROUPS: readonly GitConfigFieldSpec["group"][] = ["身份", "提交与签名", "换行与同步"];
+
+  let localRequestSeq = 1;
+  function allocRequestId(): number {
+    return nextId ? nextId() : localRequestSeq++;
+  }
+
+  let isRemoteRepo = $derived(Boolean(repoPath && isRemoteRepositoryKey(repoPath)));
+  let gitConfigSupported = typeof api.gitConfigList === "function";
+  let gitConfigSnapshot = $state<GitConfigSnapshot | null>(null);
+  let gitConfigLoading = $state(false);
+  let gitConfigBusyKey = $state<string | null>(null);
+  let gitConfigMessage = $state<{ tone: "error" | "info"; text: string } | null>(null);
+  let gitConfigScope = $state<GitConfigScope>(untrack(() => (repoPath ? "local" : "global")));
+  let gitConfigGeneration = $state<number | null>(untrack(() => repoGeneration));
+  /** 按 `${scope}:${key}` 暂存用户输入：保存失败时不丢草稿，切换作用域也不互相覆盖。 */
+  let gitConfigDrafts = $state<Record<string, string>>({});
+  let gitConfigLoadSerial = 0;
+
+  let gitConfigHasRepo = $derived(gitConfigSnapshot ? gitConfigSnapshot.hasRepo : Boolean(repoPath));
+  let gitConfigEntryMap = $derived(new Map((gitConfigSnapshot?.entries ?? []).map((entry) => [entry.key, entry])));
+
+  $effect(() => {
+    gitConfigGeneration = repoGeneration;
+  });
+
+  function gitConfigDraftKey(scope: GitConfigScope, key: string): string {
+    return `${scope}:${key}`;
+  }
+
+  function gitConfigSavedValue(entry: GitConfigEntry | undefined, scope: GitConfigScope): string {
+    if (!entry) return "";
+    return (scope === "local" ? entry.localValue : entry.globalValue) ?? "";
+  }
+
+  function gitConfigCurrentValue(key: string): string {
+    const draftKey = gitConfigDraftKey(gitConfigScope, key);
+    if (Object.hasOwn(gitConfigDrafts, draftKey)) return gitConfigDrafts[draftKey];
+    return gitConfigSavedValue(gitConfigEntryMap.get(key), gitConfigScope);
+  }
+
+  function setGitConfigDraft(key: string, value: string): void {
+    const draftKey = gitConfigDraftKey(gitConfigScope, key);
+    gitConfigDrafts = { ...gitConfigDrafts, [draftKey]: value };
+    gitConfigMessage = null;
+  }
+
+  function clearGitConfigDraft(scope: GitConfigScope, key: string): void {
+    const draftKey = gitConfigDraftKey(scope, key);
+    if (!Object.hasOwn(gitConfigDrafts, draftKey)) return;
+    const next = { ...gitConfigDrafts };
+    delete next[draftKey];
+    gitConfigDrafts = next;
+  }
+
+  function isGitConfigDirty(key: string): boolean {
+    const draftKey = gitConfigDraftKey(gitConfigScope, key);
+    if (!Object.hasOwn(gitConfigDrafts, draftKey)) return false;
+    return gitConfigDrafts[draftKey] !== gitConfigSavedValue(gitConfigEntryMap.get(key), gitConfigScope);
+  }
+
+  function gitConfigSourceBadge(entry: GitConfigEntry | undefined): { tone: string; label: string } {
+    if (!entry || entry.source === "unset") return { tone: "skip", label: "未设置" };
+    if (entry.source === "local") return { tone: "ok", label: "本地覆盖" };
+    if (entry.source === "global") return { tone: "save", label: "继承全局" };
+    return { tone: "skip", label: "系统默认" };
+  }
+
+  async function loadGitConfig(): Promise<void> {
+    if (!gitConfigSupported) return;
+    const serial = ++gitConfigLoadSerial;
+    const path = repoPath ?? null;
+    gitConfigLoading = true;
+    gitConfigMessage = null;
+    try {
+      const loaded = await api.gitConfigList(path, gitConfigGeneration, allocRequestId());
+      if (serial !== gitConfigLoadSerial) return;
+      if (loaded && Array.isArray(loaded.entries)) {
+        gitConfigSnapshot = loaded;
+        if (typeof loaded.generation === "number") {
+          gitConfigGeneration = loaded.generation;
+          onRepoGeneration?.(loaded.generation);
+        }
+        if (!loaded.hasRepo && gitConfigScope === "local") gitConfigScope = "global";
+      }
+    } catch (error) {
+      if (serial !== gitConfigLoadSerial) return;
+      gitConfigMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      if (serial === gitConfigLoadSerial) gitConfigLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const currentPath = repoPath;
+    untrack(() => {
+      if (!currentPath) gitConfigScope = "global";
+      void loadGitConfig();
+    });
+  });
+
+  async function saveGitConfigKey(key: string): Promise<void> {
+    if (gitConfigBusyKey !== null || !gitConfigSupported) return;
+    const scope = gitConfigScope;
+    if (scope === "local" && !gitConfigHasRepo) return;
+    const value = gitConfigCurrentValue(key);
+    if (value === "") {
+      gitConfigMessage = { tone: "error", text: `要移除 ${key} 请使用「清除」按钮。` };
+      return;
+    }
+    gitConfigBusyKey = key;
+    gitConfigMessage = null;
+    try {
+      const updated = await api.gitConfigSet(repoPath ?? null, scope, key, value, gitConfigGeneration, allocRequestId());
+      gitConfigSnapshot = updated;
+      if (typeof updated.generation === "number") {
+        gitConfigGeneration = updated.generation;
+        onRepoGeneration?.(updated.generation);
+      }
+      clearGitConfigDraft(scope, key);
+      gitConfigMessage = {
+        tone: "info",
+        text: `已保存 ${key}（${scope === "local" ? "当前仓库 --local" : "全局用户 --global"}）。`,
+      };
+    } catch (error) {
+      // 保存失败保留草稿，就地展示错误原因。
+      gitConfigMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      gitConfigBusyKey = null;
+    }
+  }
+
+  async function unsetGitConfigKey(key: string): Promise<void> {
+    if (gitConfigBusyKey !== null || !gitConfigSupported) return;
+    const scope = gitConfigScope;
+    if (scope === "local" && !gitConfigHasRepo) return;
+    gitConfigBusyKey = key;
+    gitConfigMessage = null;
+    try {
+      const updated = await api.gitConfigUnset(repoPath ?? null, scope, key, gitConfigGeneration, allocRequestId());
+      gitConfigSnapshot = updated;
+      if (typeof updated.generation === "number") {
+        gitConfigGeneration = updated.generation;
+        onRepoGeneration?.(updated.generation);
+      }
+      clearGitConfigDraft(scope, key);
+      gitConfigMessage = {
+        tone: "info",
+        text: scope === "local"
+          ? `已清除 ${key} 的本地覆盖，已回退全局或默认配置。`
+          : `已清除全局配置 ${key}。`,
+      };
+    } catch (error) {
+      gitConfigMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      gitConfigBusyKey = null;
+    }
+  }
+
+  async function pickCommitTemplateFile(): Promise<void> {
+    if (isRemoteRepo) return;
+    const picked = await pickFile("选择 commit.template 模板文件");
+    if (picked) setGitConfigDraft("commit.template", picked);
+  }
+
+  /* ---- 外部工具配置（R9：仅本地仓库、自动探测、路径选择与纯参数数组模板） ---- */
+
+  const EXTERNAL_TOOL_META: readonly {
+    kind: ExternalToolKind;
+    label: string;
+    hint: string;
+    placeholders: readonly string[];
+  }[] = [
+    { kind: "editor", label: "外部编辑器", hint: "从标题栏、文件树或差异区打开仓库并定位行号", placeholders: ["{repo}", "{file}", "{line}", "{col}"] },
+    { kind: "terminal", label: "外部终端", hint: "在本地仓库根目录启动独立本机终端", placeholders: ["{repo}"] },
+    { kind: "diffTool", label: "外部 Diff 工具", hint: "通过受控只读临时文件对比改动前后版本", placeholders: ["{repo}", "{local}", "{remote}", "{base}"] },
+    { kind: "mergeTool", label: "外部 Merge 工具", hint: "使用外部三方合并工具处理冲突并回写工作区", placeholders: ["{repo}", "{local}", "{remote}", "{base}", "{merged}"] },
+  ];
+
+  function emptyToolEntry(): ExternalToolEntry {
+    return { presetId: null, executable: "", args: [] };
+  }
+
+  function cloneExternalTools(config: ExternalToolsConfig | null | undefined): ExternalToolsConfig {
+    const copy = (entry?: ExternalToolEntry | null): ExternalToolEntry =>
+      entry
+        ? { presetId: entry.presetId ?? null, executable: entry.executable ?? "", args: [...(entry.args ?? [])] }
+        : emptyToolEntry();
+    return {
+      editor: copy(config?.editor),
+      terminal: copy(config?.terminal),
+      diffTool: copy(config?.diffTool),
+      mergeTool: copy(config?.mergeTool),
+    };
+  }
+
+  const externalToolsSupported = typeof api.setExternalTools === "function";
+  const initialExternalTools = cloneExternalTools(untrack(() => externalTools));
+  let externalSaved = $state<ExternalToolsConfig>(cloneExternalTools(initialExternalTools));
+  let externalDraft = $state<ExternalToolsConfig>(cloneExternalTools(initialExternalTools));
+  let externalArgsText = $state<Record<ExternalToolKind, string>>({
+    editor: initialExternalTools.editor.args.join("\n"),
+    terminal: initialExternalTools.terminal.args.join("\n"),
+    diffTool: initialExternalTools.diffTool.args.join("\n"),
+    mergeTool: initialExternalTools.mergeTool.args.join("\n"),
+  });
+  let externalDirty = $state(false);
+  let externalSaving = $state(false);
+  let externalDetecting = $state(false);
+  let detectedExternalTools = $state<DetectedExternalTool[]>([]);
+  let externalMessage = $state<{ tone: "error" | "info"; text: string } | null>(null);
+
+  $effect(() => {
+    const incoming = externalTools;
+    untrack(() => {
+      if (!incoming || externalDirty) return;
+      const cloned = cloneExternalTools(incoming);
+      externalSaved = cloned;
+      externalDraft = cloneExternalTools(cloned);
+      externalArgsText = {
+        editor: cloned.editor.args.join("\n"),
+        terminal: cloned.terminal.args.join("\n"),
+        diffTool: cloned.diffTool.args.join("\n"),
+        mergeTool: cloned.mergeTool.args.join("\n"),
+      };
+    });
+  });
+
+  function parseArgsLines(text: string): string[] {
+    return text
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  }
+
+  function updateExternalTool(kind: ExternalToolKind, patch: Partial<ExternalToolEntry>): void {
+    externalDraft = {
+      ...externalDraft,
+      [kind]: { ...externalDraft[kind], ...patch },
+    };
+    if (patch.args !== undefined) {
+      externalArgsText = { ...externalArgsText, [kind]: patch.args.join("\n") };
+    }
+    externalDirty = true;
+    externalMessage = null;
+  }
+
+  function updateExternalToolArgs(kind: ExternalToolKind, text: string): void {
+    externalArgsText = { ...externalArgsText, [kind]: text };
+    externalDraft = {
+      ...externalDraft,
+      [kind]: { ...externalDraft[kind], args: parseArgsLines(text) },
+    };
+    externalDirty = true;
+    externalMessage = null;
+  }
+
+  function appendPlaceholder(kind: ExternalToolKind, placeholder: string): void {
+    const current = externalArgsText[kind];
+    const next = current.trim().length === 0 ? placeholder : `${current.replace(/\s+$/, "")}\n${placeholder}`;
+    updateExternalToolArgs(kind, next);
+  }
+
+  function applyDetectedTool(tool: DetectedExternalTool): void {
+    updateExternalTool(tool.kind, {
+      presetId: tool.presetId,
+      executable: tool.executable,
+      args: [...tool.defaultArgs],
+    });
+    externalMessage = { tone: "info", text: `已填入探测到的 ${tool.name}，点击「保存外部工具配置」生效。` };
+  }
+
+  function clearExternalTool(kind: ExternalToolKind): void {
+    updateExternalTool(kind, emptyToolEntry());
+  }
+
+  function revertExternalTools(): void {
+    externalDraft = cloneExternalTools(externalSaved);
+    externalArgsText = {
+      editor: externalSaved.editor.args.join("\n"),
+      terminal: externalSaved.terminal.args.join("\n"),
+      diffTool: externalSaved.diffTool.args.join("\n"),
+      mergeTool: externalSaved.mergeTool.args.join("\n"),
+    };
+    externalDirty = false;
+    externalMessage = null;
+  }
+
+  async function pickExternalExecutable(kind: ExternalToolKind, label: string): Promise<void> {
+    const picked = await pickFile(`选择${label}可执行文件`);
+    if (picked) {
+      updateExternalTool(kind, { executable: picked, presetId: null });
+    }
+  }
+
+  async function runDetectExternalTools(): Promise<void> {
+    if (externalDetecting || typeof api.detectExternalTools !== "function") return;
+    externalDetecting = true;
+    externalMessage = null;
+    try {
+      const found = await api.detectExternalTools();
+      detectedExternalTools = Array.isArray(found) ? found : [];
+      externalMessage = {
+        tone: "info",
+        text: detectedExternalTools.length > 0
+          ? `探测到 ${detectedExternalTools.length} 个已安装的本机外部工具，可按类别一键填入。`
+          : "未自动探测到常见外部工具，可点击「选择…」手动指定可执行文件。",
+      };
+    } catch (error) {
+      externalMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      externalDetecting = false;
+    }
+  }
+
+  async function saveExternalToolsConfig(): Promise<void> {
+    if (externalSaving || !externalToolsSupported) return;
+    externalSaving = true;
+    externalMessage = null;
+    const payload: ExternalToolsConfig = {
+      editor: { ...externalDraft.editor, executable: externalDraft.editor.executable.trim(), args: parseArgsLines(externalArgsText.editor) },
+      terminal: { ...externalDraft.terminal, executable: externalDraft.terminal.executable.trim(), args: parseArgsLines(externalArgsText.terminal) },
+      diffTool: { ...externalDraft.diffTool, executable: externalDraft.diffTool.executable.trim(), args: parseArgsLines(externalArgsText.diffTool) },
+      mergeTool: { ...externalDraft.mergeTool, executable: externalDraft.mergeTool.executable.trim(), args: parseArgsLines(externalArgsText.mergeTool) },
+    };
+    try {
+      const saved = await api.setExternalTools(payload);
+      const cloned = cloneExternalTools(saved);
+      externalSaved = cloned;
+      externalDraft = cloneExternalTools(cloned);
+      externalArgsText = {
+        editor: cloned.editor.args.join("\n"),
+        terminal: cloned.terminal.args.join("\n"),
+        diffTool: cloned.diffTool.args.join("\n"),
+        mergeTool: cloned.mergeTool.args.join("\n"),
+      };
+      externalDirty = false;
+      onExternalTools?.(cloned);
+      externalMessage = { tone: "info", text: "外部工具配置已保存（仅适用于本地仓库）。" };
+    } catch (error) {
+      externalMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      externalSaving = false;
+    }
+  }
+
 </script>
 
 {#snippet sectionHead(id: SectionId, description: string)}
@@ -955,6 +1427,316 @@
                 </button>
               {/each}
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        class="settings-section"
+        data-settings-section="git-config"
+        hidden={!visibleSections.has("git-config")}
+        aria-labelledby="settings-git-config-title"
+        tabindex="-1"
+        data-autofocus={section === "gitConfig" ? "" : undefined}
+        bind:this={gitConfigSection}
+      >
+        {@render sectionHead("git-config", "可视化查看与编辑常用 Git 白名单配置（通过参数数组调用 git config，不触及凭据项）。")}
+        <div class="settings-group" data-git-config-panel>
+          <div class="settings-row">
+            <span class="settings-label">
+              配置作用域
+              <small>
+                {#if !gitConfigHasRepo}
+                  未打开仓库，当前仅可管理全局用户（--global）配置
+                {:else if isRemoteRepo}
+                  当前为 SSH 远端仓库：修改将作用于远端仓库（--local）或远端用户（--global）配置
+                {:else}
+                  切换查看当前仓库（--local）或全局用户（--global）配置
+                {/if}
+              </small>
+            </span>
+            <div class="settings-actions">
+              <div class="segmented" role="group" aria-label="Git 配置作用域">
+                <button
+                  type="button"
+                  data-git-config-scope="local"
+                  aria-pressed={gitConfigScope === "local"}
+                  disabled={!gitConfigHasRepo || gitConfigBusyKey !== null}
+                  title={!gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : "编辑当前仓库（--local）配置"}
+                  onclick={() => (gitConfigScope = "local")}
+                >当前仓库</button>
+                <button
+                  type="button"
+                  data-git-config-scope="global"
+                  aria-pressed={gitConfigScope === "global"}
+                  disabled={gitConfigBusyKey !== null}
+                  title="编辑全局用户（--global）配置"
+                  onclick={() => (gitConfigScope = "global")}
+                >全局用户</button>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={gitConfigLoading || gitConfigBusyKey !== null || !gitConfigSupported}
+                onclick={() => void loadGitConfig()}
+              >{gitConfigLoading ? "读取中…" : "重新读取"}</button>
+            </div>
+          </div>
+        </div>
+
+        {#if gitConfigMessage}
+          <p
+            class={`settings-inline-note ${gitConfigMessage.tone}`}
+            role={gitConfigMessage.tone === "error" ? "alert" : "status"}
+            data-git-config-message={gitConfigMessage.tone}
+          >
+            <Icon name={gitConfigMessage.tone === "error" ? "alert-circle" : "check-circle"} size={13} />{gitConfigMessage.text}
+          </p>
+        {/if}
+
+        {#if !gitConfigSupported}
+          <p class="settings-empty">当前环境不支持可视化管理 Git 配置。</p>
+        {:else}
+          {#each GIT_CONFIG_GROUPS as groupName (groupName)}
+            <div class="settings-subhead">
+              <div>
+                <h3>{groupName}</h3>
+              </div>
+            </div>
+            <div class="settings-group">
+              {#each GIT_CONFIG_FIELDS.filter((field) => field.group === groupName) as field (field.key)}
+                {@const entry = gitConfigEntryMap.get(field.key)}
+                {@const badge = gitConfigSourceBadge(entry)}
+                {@const currentVal = gitConfigCurrentValue(field.key)}
+                {@const dirty = isGitConfigDirty(field.key)}
+                {@const hasScopeVal = gitConfigScope === "local" ? entry?.localValue != null : entry?.globalValue != null}
+                {@const busy = gitConfigBusyKey !== null}
+                <div class="settings-row stacked" data-git-config-key={field.key}>
+                  <div class="st-config-head">
+                    <label class="settings-label" for={`git-config-${field.key}`}>
+                      <span>{field.label} <code>{field.key}</code></span>
+                      <small>{field.hint}</small>
+                    </label>
+                    <span class="chip-row">
+                      <span class={`chip ${badge.tone}`} data-git-config-source={entry?.source ?? "unset"}>{badge.label}</span>
+                    </span>
+                  </div>
+                  <div class="st-config-meta">
+                    <span>当前生效：<code>{entry?.effectiveValue ?? "未设置"}</code></span>
+                    {#if entry?.source === "local" && entry.globalValue !== null}
+                      <span>全局值：<code>{entry.globalValue}</code></span>
+                    {/if}
+                  </div>
+                  <div class="st-config-controls">
+                    {#if field.control === "select" && field.options}
+                      <select
+                        id={`git-config-${field.key}`}
+                        class="select st-config-input"
+                        aria-label={`${field.label} (${field.key})`}
+                        disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
+                        value={currentVal}
+                        onchange={(event) => setGitConfigDraft(field.key, (event.currentTarget as HTMLSelectElement).value)}
+                      >
+                        {#each field.options as opt (opt.value)}
+                          <option value={opt.value}>{opt.label}</option>
+                        {/each}
+                      </select>
+                    {:else}
+                      <input
+                        id={`git-config-${field.key}`}
+                        class="input st-config-input"
+                        type="text"
+                        autocomplete="off"
+                        spellcheck="false"
+                        aria-label={`${field.label} (${field.key})`}
+                        placeholder={field.placeholder}
+                        disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
+                        value={currentVal}
+                        oninput={(event) => setGitConfigDraft(field.key, (event.currentTarget as HTMLInputElement).value)}
+                      />
+                    {/if}
+                    {#if field.control === "path" && !isRemoteRepo}
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        disabled={busy || (gitConfigScope === "local" && !gitConfigHasRepo)}
+                        onclick={() => void pickCommitTemplateFile()}
+                      >选择文件</button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      data-git-config-save={field.key}
+                      disabled={busy || !dirty || currentVal === "" || (gitConfigScope === "local" && !gitConfigHasRepo)}
+                      title={!dirty ? "尚未修改" : currentVal === "" ? "如需移除该配置请点击清除" : `保存 ${field.key}`}
+                      onclick={() => void saveGitConfigKey(field.key)}
+                    >{gitConfigBusyKey === field.key ? "保存中…" : "保存"}</button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      data-git-config-unset={field.key}
+                      disabled={busy || !hasScopeVal || (gitConfigScope === "local" && !gitConfigHasRepo)}
+                      title={!hasScopeVal
+                        ? (gitConfigScope === "local" ? "当前仓库没有本地覆盖" : "全局配置尚未设置此项")
+                        : gitConfigScope === "local"
+                          ? "清除当前仓库本地覆盖，回退继承全局配置（--unset）"
+                          : "清除全局配置（--unset）"}
+                      onclick={() => void unsetGitConfigKey(field.key)}
+                    >{gitConfigScope === "local" ? "清除本地覆盖" : "清除"}</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/each}
+        {/if}
+      </section>
+
+      <section
+        class="settings-section"
+        data-settings-section="external-tools"
+        hidden={!visibleSections.has("external-tools")}
+        aria-labelledby="settings-external-tools-title"
+        tabindex="-1"
+        data-autofocus={section === "externalTools" ? "" : undefined}
+        bind:this={externalToolsSection}
+      >
+        {@render sectionHead("external-tools", "配置本机外部编辑器、外部终端与 Diff / Merge 工具。")}
+        <div class="settings-group" data-external-tools-panel>
+          <div class="settings-row">
+            <span class="settings-label">
+              仅支持本地仓库（零 shell 启动）
+              <small>外部工具严格以纯参数数组与白名单占位符启动本机进程，不支持自由 shell 片段；SSH 远端仓库下所有外部工具入口均为禁用态。</small>
+            </span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-external-tools-detect
+              disabled={externalDetecting || externalSaving || typeof api.detectExternalTools !== "function"}
+              onclick={() => void runDetectExternalTools()}
+            ><Icon name="search" size={12} />{externalDetecting ? "探测中…" : "自动探测本机工具"}</button>
+          </div>
+          {#if isRemoteRepo}
+            <p class="settings-inline-note error" role="status" data-external-tools-remote-note>
+              <Icon name="alert" size={13} />外部本机工具仅支持本地仓库；当前为 SSH 远端仓库，执行入口已灰显禁用。
+            </p>
+          {/if}
+        </div>
+
+        {#if externalMessage}
+          <p
+            class={`settings-inline-note ${externalMessage.tone}`}
+            role={externalMessage.tone === "error" ? "alert" : "status"}
+            data-external-tools-message={externalMessage.tone}
+          >
+            <Icon name={externalMessage.tone === "error" ? "alert-circle" : "check-circle"} size={13} />{externalMessage.text}
+          </p>
+        {/if}
+
+        <div class="settings-group">
+          {#each EXTERNAL_TOOL_META as meta (meta.kind)}
+            {@const entry = externalDraft[meta.kind]}
+            {@const detected = detectedExternalTools.filter((item) => item.kind === meta.kind)}
+            <div class="settings-row stacked" data-external-tool-kind={meta.kind}>
+              <div class="st-config-head">
+                <label class="settings-label" for={`ext-tool-exe-${meta.kind}`}>
+                  <span>{meta.label}</span>
+                  <small>{meta.hint}</small>
+                </label>
+                {#if entry.presetId}
+                  <span class="chip ok">预设：{entry.presetId}</span>
+                {:else if entry.executable.trim()}
+                  <span class="chip save">已配置</span>
+                {:else}
+                  <span class="chip skip">未配置</span>
+                {/if}
+              </div>
+
+              {#if detected.length > 0}
+                <div class="st-tool-presets" role="group" aria-label={`探测到的${meta.label}`}>
+                  <small>已探测：</small>
+                  {#each detected as tool (tool.presetId)}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      data-apply-detected={`${meta.kind}:${tool.presetId}`}
+                      title={`填入 ${tool.name}（${tool.executable}）`}
+                      onclick={() => applyDetectedTool(tool)}
+                    >{tool.name}</button>
+                  {/each}
+                </div>
+              {/if}
+
+              <div class="st-config-controls">
+                <input
+                  id={`ext-tool-exe-${meta.kind}`}
+                  class="input st-config-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label={`${meta.label}可执行文件路径`}
+                  placeholder="可执行文件绝对路径（不支持 .bat/.cmd 脚本包装）"
+                  disabled={externalSaving}
+                  value={entry.executable}
+                  oninput={(event) => updateExternalTool(meta.kind, { executable: (event.currentTarget as HTMLInputElement).value, presetId: null })}
+                />
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={externalSaving}
+                  onclick={() => void pickExternalExecutable(meta.kind, meta.label)}
+                >选择…</button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  disabled={externalSaving || (!entry.executable && entry.args.length === 0)}
+                  onclick={() => clearExternalTool(meta.kind)}
+                >清空</button>
+              </div>
+
+              <div class="st-tool-args">
+                <label class="st-tool-args-label" for={`ext-tool-args-${meta.kind}`}>
+                  参数数组模板（每行一个独立参数，不经 shell 分词）
+                </label>
+                <textarea
+                  id={`ext-tool-args-${meta.kind}`}
+                  class="input st-tool-textarea"
+                  rows="2"
+                  spellcheck="false"
+                  aria-label={`${meta.label}参数模板`}
+                  placeholder={meta.placeholders.join("\n")}
+                  disabled={externalSaving}
+                  value={externalArgsText[meta.kind]}
+                  oninput={(event) => updateExternalToolArgs(meta.kind, (event.currentTarget as HTMLTextAreaElement).value)}
+                ></textarea>
+                <div class="st-tool-placeholders" role="group" aria-label={`${meta.label}可用占位符`}>
+                  <small>插入占位符：</small>
+                  {#each meta.placeholders as ph (ph)}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm st-ph-btn"
+                      disabled={externalSaving}
+                      onclick={() => appendPlaceholder(meta.kind, ph)}
+                    ><code>{ph}</code></button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+          {/each}
+
+          <div class="settings-actions end st-tool-foot">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              disabled={externalSaving || !externalDirty}
+              onclick={revertExternalTools}
+            >还原修改</button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-external-tools-save
+              disabled={externalSaving || !externalDirty || !externalToolsSupported}
+              onclick={() => void saveExternalToolsConfig()}
+            >{externalSaving ? "保存中…" : "保存外部工具配置"}</button>
           </div>
         </div>
       </section>
@@ -1653,3 +2435,72 @@
     </div>
   </div>
 </Modal>
+
+<style>
+  .st-config-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-8);
+    width: 100%;
+  }
+  .st-config-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-12);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+  .st-config-meta code {
+    font-family: var(--mono);
+    color: var(--fg);
+  }
+  .st-config-controls {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .st-config-input {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+  .st-tool-presets,
+  .st-tool-placeholders {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+  .st-tool-args {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    width: 100%;
+  }
+  .st-tool-args-label {
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+  .st-tool-textarea {
+    width: 100%;
+    min-height: 48px;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    resize: vertical;
+  }
+  .st-ph-btn {
+    padding: 0 var(--space-6);
+  }
+  .st-ph-btn code {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+  }
+  .st-tool-foot {
+    padding: var(--space-8) var(--space-12);
+  }
+</style>

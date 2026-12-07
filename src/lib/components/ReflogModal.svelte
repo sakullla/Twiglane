@@ -180,6 +180,10 @@
 
   onMount(() => {
     void load();
+    // 按键监听挂在 document：WebKit（macOS 的 Tauri）点击按钮不会让它获得焦点，
+    // 打开时焦点也只落在卡片上，绑在列表上的 keydown 收不到 ↑/↓。
+    document.addEventListener("keydown", onListKeydown);
+    return () => document.removeEventListener("keydown", onListKeydown);
   });
 
   function when(seconds: number): string {
@@ -197,21 +201,44 @@
     return TONES[action] ?? "other";
   }
 
-  /** 列表里用 ↑/↓/Home/End 在记录间移动，焦点到哪一条就预览哪一条。 */
+  /** 按键是否发生在可输入的控件里：那里的方向键留给控件自己。 */
+  function isEditable(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    return target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+  }
+
+  /**
+   * ↑/↓ 在记录间移动并预览（焦点在操作记录弹窗内任意位置均可）；Home/End 只在焦点位于列表里时生效。
+   * 当前位置优先取焦点所在的一条，没有时取已选中的一条。
+   */
   function onListKeydown(event: KeyboardEvent) {
-    if (!list || list.entries.length === 0 || working) return;
+    if (!list || list.entries.length === 0 || working || confirming) return;
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
-    if (!keys.includes(event.key)) return;
+    if (!keys.includes(event.key) || !listEl) return;
+    const active = document.activeElement;
+    const inList = active instanceof Node && listEl.contains(active);
+    if (!inList) {
+      if (event.key === "Home" || event.key === "End") return;
+      if (isEditable(event.target)) return;
+      // 焦点在本弹窗之外（例如上层还有别的弹窗）时不接管。
+      const card = listEl.closest(".modal-card");
+      if (active instanceof Node && active !== document.body && card && !card.contains(active)) return;
+    }
     event.preventDefault();
-    const buttons = [...(listEl?.querySelectorAll<HTMLButtonElement>(".reflog-entry") ?? [])];
-    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const buttons = [...listEl.querySelectorAll<HTMLButtonElement>(".reflog-entry")];
+    const focused = buttons.indexOf(active as HTMLButtonElement);
+    const current = focused >= 0 ? focused : selected ? list.entries.findIndex((entry) => entry.index === selected?.index) : -1;
     const last = buttons.length - 1;
     const next =
       event.key === "Home" ? 0
       : event.key === "End" ? last
       : event.key === "ArrowDown" ? Math.min(last, current < 0 ? 0 : current + 1)
       : Math.max(0, current < 0 ? 0 : current - 1);
-    if (next === current) return;
+    if (next === current) {
+      if (focused < 0) buttons[next]?.focus();
+      return;
+    }
     buttons[next]?.focus();
     buttons[next]?.scrollIntoView({ block: "nearest" });
     const entry = list.entries[next];
@@ -250,8 +277,7 @@
         {#if list.entries.length === 0}
           <p class="fp-empty">还没有操作记录。</p>
         {:else}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <ul class="reflog-list" aria-label="操作记录列表" bind:this={listEl} onkeydown={onListKeydown}>
+          <ul class="reflog-list" aria-label="操作记录列表" bind:this={listEl}>
             {#each list.entries as entry (entry.index)}
               <li class="reflog-item" class:active={selected?.index === entry.index}>
                 <button
@@ -260,7 +286,11 @@
                   aria-pressed={selected?.index === entry.index}
                   title={`${entry.oid}\n${entry.message}`}
                   disabled={working}
-                  onclick={() => void choose(entry)}
+                  onclick={(event) => {
+                    // WebKit 点击按钮不聚焦，这里显式聚焦，让后续 ↑/↓ 从这一条接着走。
+                    event.currentTarget.focus();
+                    void choose(entry);
+                  }}
                 >
                   <span class={`reflog-action tone-${actionTone(entry.action)}`}>{actionLabel(entry.action)}</span>
                   <span class="reflog-detail truncate">{detailOf(entry) || entry.summary}</span>

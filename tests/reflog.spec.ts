@@ -185,6 +185,28 @@ describe("操作记录 modal", () => {
     await waitFor(() => expect(reflogRestorePreview).toHaveBeenCalledTimes(2));
   });
 
+  it("焦点不在列表里（WebKit 点击不聚焦）时 ↑/↓ 仍从已选中的一条切换", async () => {
+    reflogList.mockResolvedValue(list());
+    reflogRestorePreview.mockResolvedValue(preview());
+    render(ReflogModal, props());
+    const rows = await screen.findByRole("list", { name: "操作记录列表" });
+    const entries = within(rows).getAllByRole("button");
+    // 没有任何选中、焦点在列表外：↓ 选中第一条。
+    (document.activeElement as HTMLElement | null)?.blur();
+    await fireEvent.keyDown(document.body, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(entries[0]);
+    await waitFor(() => expect(entries[0].getAttribute("aria-pressed")).toBe("true"));
+    // 焦点离开列表后：↓/↑ 从已选中的一条接着走。
+    entries[0].blur();
+    await fireEvent.keyDown(document.body, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(entries[1]);
+    await waitFor(() => expect(entries[1].getAttribute("aria-pressed")).toBe("true"));
+    entries[1].blur();
+    await fireEvent.keyDown(document.body, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(entries[0]);
+    await waitFor(() => expect(entries[0].getAttribute("aria-pressed")).toBe("true"));
+  });
+
   it("工作区有未提交改动时只说明原因并列出文件，不能恢复", async () => {
     reflogList.mockResolvedValue(list());
     reflogRestorePreview.mockResolvedValue(preview({

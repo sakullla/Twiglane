@@ -1313,4 +1313,91 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
     expect(mocks.api.clioraReviewReceipt).toHaveBeenCalledTimes(receiptCallsAfterColdStart);
   });
+
+  it("R10（Finding #6）：本地独立审阅头部「详情」浮层不重复渲染来源字段与「关闭本地审阅」按钮", async () => {
+    render(App);
+    const recentBtn = await screen.findByRole("button", { name: /demo/ });
+    await fireEvent.click(recentBtn);
+    await waitFor(() => expect(activeViewId()).toBe("changes"));
+
+    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
+    await fireEvent.click(localBtn);
+    await waitFor(() => expect(activeViewId()).toBe("review"));
+    await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
+
+    const details = await openHeadDetails();
+    const closeButtons = within(details).getAllByRole("button", { name: "关闭本地审阅" });
+    expect(closeButtons, "详情浮层内仅保留一处关闭本地审阅按钮").toHaveLength(1);
+    const sourceTerms = [...details.querySelectorAll("dt")].filter((dt) => dt.textContent?.trim() === "来源");
+    expect(sourceTerms, "详情浮层内仅保留一处来源条目").toHaveLength(1);
+    expect(details.textContent).toContain(WORKTREE);
+  });
+
+  it("R11（Finding #2）：SSH 远端仓库存在 Cliora 远程审查时，与本地独立审阅共存且可通过来源切换器切回远端 Cliora", async () => {
+    const REMOTE_KEY = "ssh://prod-host/srv/app";
+    const REMOTE_REVIEW_ID = "remote-rev-1234";
+    const remoteOpened = {
+      summary: { name: "app", path: REMOTE_KEY, remote: true, host: "prod-host", remotePath: "/srv/app" },
+      generation: 4,
+      snapshot,
+      draft: "",
+      watchDegraded: false,
+    };
+    mocks.api.getSettings.mockResolvedValue({
+      theme: "dark",
+      panelWidths: { sidebar: 256, files: 360 },
+      git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "Git 2.49.0 可用" },
+      recent: [{ name: "app", path: REMOTE_KEY, openedAtMs: 1, remote: true, host: "prod-host", remotePath: "/srv/app" }],
+      settingsWarning: null,
+    });
+    mocks.api.openRepository.mockResolvedValue(remoteOpened);
+    mocks.api.remoteRepositoryState.mockImplementation((key: string) =>
+      key === REMOTE_KEY
+        ? {
+            sessionId: "remote-sess-1",
+            hostId: "prod-host",
+            host: "prod-host",
+            path: "/srv/app",
+            connected: true,
+            status: "connected",
+            reviewId: REMOTE_REVIEW_ID,
+            reviewBaseline: BASELINE,
+            features: ["commitOptions"],
+          }
+        : null,
+    );
+    mocks.api.onRemoteStateChange.mockResolvedValue(() => {});
+
+    render(App);
+    const recentBtn = await screen.findByRole("button", { name: /app/ });
+    await fireEvent.click(recentBtn);
+    await waitFor(() => expect(activeViewId()).toBe("changes"));
+
+    // 在 SSH 远端仓库上发起本地独立工作区审阅
+    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
+    await fireEvent.click(localBtn);
+    await waitFor(() => expect(activeViewId()).toBe("review"));
+
+    // 确认此时处于本地独立审阅模式
+    expect(document.querySelector('.workbench-view[data-active="true"] .review-completion [data-completion-action="export-markdown"]')).toBeTruthy();
+
+    // 顶部来源切换器仍然保留 Cliora 远程审查来源，共存可切回
+    const sourceTrigger = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] .review-source-trigger');
+    expect(sourceTrigger, "SSH 远端 Cliora 与本地审阅共存时应显示来源切换按钮").toBeTruthy();
+    await fireEvent.click(sourceTrigger!);
+    const sourceDialog = await screen.findByRole("dialog", { name: "审查来源" });
+    expect(sourceDialog.querySelector('[data-local-review-source]')).toBeTruthy();
+    const remoteSwitch = sourceDialog.querySelector<HTMLButtonElement>(
+      `[data-remote-review-source="${REMOTE_REVIEW_ID}"] .review-source-switch`,
+    );
+    expect(remoteSwitch, "来源菜单内应列出 Cliora 远程审查来源").toBeTruthy();
+
+    // 点击远端 Cliora 来源：切回远端 Cliora 完成栏（不再显示本地导出按钮），且不触发本地遗忘
+    await fireEvent.click(remoteSwitch!);
+    await waitFor(() =>
+      expect(document.querySelector('.workbench-view[data-active="true"] .review-completion [data-completion-action="export-markdown"]')).toBeNull(),
+    );
+    expect(completionAction("return")).toBeTruthy();
+    expect(mocks.api.clioraReviewForget).not.toHaveBeenCalled();
+  });
 });

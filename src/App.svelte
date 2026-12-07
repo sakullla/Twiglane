@@ -557,6 +557,7 @@
   let commitTemplateWarning = $state<string | null>(null);
   let recentAuthors = $state<CommitAuthorSuggestion[]>([]);
   let commitTemplateSerial = 0;
+  let recentAuthorsSerial = 0;
   /** R1/R3/R5/R6/R7 新增任务弹窗的上下文参数。 */
   let resetTarget = $state<string | null>(null);
   let lineHistoryTarget = $state<{ filePath: string; startLine: number; endLine: number; rev: string | null } | null>(null);
@@ -644,6 +645,8 @@
   let pushRejectedFor = $state<string | null>(null);
   /** 带「强制推送（安全）…」动作的那条错误提示。 */
   let forceBanner = $state<string | null>(null);
+  /** 带「外部工具设置…」引导动作的那条错误提示（R9）。 */
+  let externalToolBanner = $state<string | null>(null);
   /** 同步菜单里展开的待推送提交（R4）：按仓库与代次缓存，代次变化后重新读取。 */
   let pendingPush = $state<{ repo: string; generation: number; commits: HistoryCommit[]; truncated: boolean; loading: boolean; error: string | null } | null>(null);
   /** 安全强推入口：推送刚被拒绝或本地与上游分叉时才有。 */
@@ -1657,6 +1660,7 @@
     const normalized = failure?.message ? failure : normalizeError(error);
     // 失败结论与上一次的成功提示不能同时挂着：error toast 出现时把旧成功 toast 收起。
     phaseNote = null;
+    externalToolBanner = null;
     banner = normalized.message;
     bannerTone = "error";
     live = normalized.message;
@@ -1833,10 +1837,18 @@
         return;
       case "external.openEditor":
         if (opened) {
+          let targetPath: string | null = null;
+          if (workspaceView === "changes" && selected) {
+            const entry = filesByPath.get(selected.path);
+            const deletedInWorktree =
+              entry !== undefined &&
+              (entry.unstaged === "deleted" || (entry.staged === "deleted" && entry.unstaged === "none"));
+            targetPath = deletedInWorktree ? null : selected.path;
+          }
           void openExternalTool({
             kind: "editor",
             repoPath: opened.summary.path,
-            relativePath: workspaceView === "changes" ? (selected?.path ?? null) : null,
+            relativePath: targetPath,
           });
         }
         return;
@@ -2114,25 +2126,35 @@
     notice("压缩合并改动已放入暂存区，请审核后显式提交。");
   }
 
+  const EXTERNAL_TOOL_SETTINGS_ERROR_CODES = new Set([
+    "external_tool_unconfigured",
+    "external_tool_invalid_executable",
+    "external_tool_spawn_failed",
+    "external_tool_invalid_placeholder",
+  ]);
+
   /** R9 安全启动本机外部工具（严格限定本地仓库，SSH 远端 fail-closed）。 */
-  async function openExternalTool(request: ExternalToolLaunchRequest): Promise<void> {
+  async function openExternalTool(request: ExternalToolLaunchRequest): Promise<boolean> {
     if (isRemoteRepositoryKey(request.repoPath)) {
       notice(EXTERNAL_TOOL_REMOTE_REASON, "warn");
-      return;
+      return false;
     }
     if (typeof api.openExternalTool !== "function") {
       notice("当前环境不支持启动本机外部工具。", "warn");
-      return;
+      return false;
     }
     try {
       const result = await api.openExternalTool(request);
       if (result?.note) notice(result.note);
+      return true;
     } catch (error) {
       const failure = normalizeError(error);
       showError(failure);
-      if (failure.code === "external_tool_not_configured" || failure.code === "external_tool_missing") {
-        live = `${failure.message} 可在「设置 → 外部工具」中配置或探测。`;
+      if (EXTERNAL_TOOL_SETTINGS_ERROR_CODES.has(failure.code)) {
+        externalToolBanner = banner;
+        live = `${failure.message} 可前往「设置 → 外部工具」检查配置。`;
       }
+      return false;
     }
   }
 
@@ -2703,11 +2725,13 @@
     commitOptions = { ...DEFAULT_COMMIT_OPTIONS };
     commitTemplateWarning = null;
     recentAuthors = [];
+    recentAuthorsSerial += 1;
     activityErrorCount = 0;
     pushRetry = false;
     pushFailure = null;
     pushRejectedFor = null;
     forceBanner = null;
+    externalToolBanner = null;
     pendingPush = null;
     stopRefreshIndicator();
     phaseNote = null;
@@ -2759,6 +2783,7 @@
     void probeMerge();
     void loadSelectedDiff();
     if (!draft.trim()) void loadCommitTemplate(next.summary.path, next.generation, false);
+    if (!next.snapshot.branch.unborn) void warmRecentAuthors(next.summary.path, next.generation);
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
     if (keptDrafts.length > 0) {
@@ -3124,27 +3149,46 @@
     }
   }
 
+  function extractRecentAuthors(commits: readonly HistoryCommit[]): CommitAuthorSuggestion[] {
+    const seen = new Set<string>();
+    const authors: CommitAuthorSuggestion[] = [];
+    for (const commit of commits) {
+      if (!commit.authorName || !commit.authorEmail) continue;
+      const key = `${commit.authorName}\0${commit.authorEmail}`.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      authors.push({ name: commit.authorName, email: commit.authorEmail });
+      if (authors.length >= 20) break;
+    }
+    return authors;
+  }
+
+  /** R4 打开/切换仓库或提交成功后后台预热近期提交作者，保证直接点击「+ 共同作者」即可看到候选。 */
+  async function warmRecentAuthors(repoPath: string, generation: number): Promise<void> {
+    if (typeof api.historyPage !== "function") return;
+    const serial = ++recentAuthorsSerial;
+    try {
+      const result = await api.historyPage(repoPath, "", 0, generation, nextId());
+      if (serial !== recentAuthorsSerial || opened?.summary.path !== repoPath) return;
+      if (!result || !Array.isArray(result.commits)) return;
+      recentAuthors = extractRecentAuthors(result.commits);
+    } catch {
+      // 仅用于共同作者候选预热：只读失败静默降级，不打断主流程。
+    }
+  }
+
   /** 按需加载当前仓库最近 10 条提交说明，供提交区参考、fixup/squash 与 Co-authors 补全。 */
   async function loadRecentCommitMessages(): Promise<RecentCommitMessage[]> {
     const repo = opened;
     if (!repo || typeof api.historyPage !== "function") return [];
+    const serial = ++recentAuthorsSerial;
     const result = await api.historyPage(repo.summary.path, "", 0, repo.generation, nextId());
     if (opened?.summary.path === repo.summary.path && result.generation !== repo.generation) {
       adoptGeneration(result.generation);
     }
     const commits = result.commits ?? [];
-    if (opened?.summary.path === repo.summary.path) {
-      const seen = new Set<string>();
-      const authors: CommitAuthorSuggestion[] = [];
-      for (const commit of commits) {
-        if (!commit.authorName || !commit.authorEmail) continue;
-        const key = `${commit.authorName}\0${commit.authorEmail}`.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        authors.push({ name: commit.authorName, email: commit.authorEmail });
-        if (authors.length >= 20) break;
-      }
-      recentAuthors = authors;
+    if (serial === recentAuthorsSerial && opened?.summary.path === repo.summary.path) {
+      recentAuthors = extractRecentAuthors(commits);
     }
     return commits.slice(0, 10).map((commit) => ({
       oid: commit.oid,
@@ -4148,6 +4192,7 @@
       if (!result.pushed) phaseNote = result.summary;
       live = result.summary;
       void probeMerge();
+      void warmRecentAuthors(current.summary.path, result.generation);
       await loadSelectedDiff();
     } catch (error) {
       if (opened?.summary.path === current.summary.path) {
@@ -4224,6 +4269,7 @@
         live = pushFailure;
       }
       void probeMerge();
+      void warmRecentAuthors(current.summary.path, result.generation);
       await loadSelectedDiff();
     } catch (error) {
       if (opened?.summary.path === current.summary.path) {
@@ -7001,7 +7047,11 @@
     onTheme={(next) => runCommand(`theme.${next}`)}
     onSettings={() => runCommand("task.settings")}
     repoNames={badgeNames}
-    onOpenExternalEditor={opened ? () => runCommand("external.openEditor") : undefined}
+    onOpenExternalEditor={opened
+      ? () => {
+          if (opened) void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: null });
+        }
+      : undefined}
     onOpenExternalTerminal={opened ? () => runCommand("external.openTerminal") : undefined}
     externalToolsDisabledReason={externalToolDisabledReason}
   >
@@ -7266,11 +7316,15 @@
       {#snippet reviewSourceCard()}
         <ReviewSourceCard
           entries={reviewSources}
-          remote={reviewSourceKind === "remote" && remoteRepoState ? { host: remoteRepoState.host, path: remoteRepoState.path, reviewId: remoteRepoState.reviewId ?? "" } : null}
+          remote={remoteReviewId && remoteRepoState ? { host: remoteRepoState.host, path: remoteRepoState.path, reviewId: remoteReviewId } : null}
           standalone={standaloneSourceSummary}
           blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
           onChoose={(reviewId) => {
-            reviewSourceMode = "cliora";
+            if (remoteReviewId && reviewId === remoteReviewId) {
+              reviewSourceMode = "cliora";
+              useView("review");
+              return;
+            }
             void chooseClioraReview(reviewId);
           }}
           onClose={requestCloseSources}
@@ -7286,11 +7340,8 @@
         {@const current = reviewSources.find((entry) => entry.active) ?? null}
         {@const outcome = clioraReturnOutcome()}
         {#if reviewSourceKind === "standalone" && activeLocalSession}
+          <!-- ReviewWorkbench 已渲染本地独立审阅的来源/范围与关闭按钮，这里仅补充仓库路径、提交区间与内存态说明。 -->
           <dl class="review-facts">
-            <dt>来源</dt>
-            <dd>本地独立审阅（只读 · 不向 Cliora 发送回执）</dd>
-            <dt>审阅范围</dt>
-            <dd><bdi>{activeLocalSession.label}</bdi></dd>
             <dt>仓库路径</dt>
             <dd><bdi>{activeLocalSession.repoPath}</bdi></dd>
             {#if activeLocalSession.kind === "compare" && activeLocalSession.baseOid && activeLocalSession.headOid}
@@ -7299,17 +7350,6 @@
             {/if}
           </dl>
           <p class="review-facts-note">批注与已审阅进度仅驻留当前应用会话内存，可通过复制或导出 Markdown 留存。</p>
-          <div class="review-facts-actions">
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              title="关闭当前本地独立审阅会话，不影响仓库状态或 Cliora 审查来源"
-              onclick={() => {
-                close();
-                closeActiveLocalReview();
-              }}
-            >关闭本地审阅</button>
-          </div>
         {:else if reviewSourceKind === "remote" && remoteRepoState}
           <dl class="review-facts">
             <dt>来源</dt>
@@ -8413,7 +8453,8 @@
     }}
     onPush={() => void runSync("push", (path, generation, credential) => api.pushBranch(path, generation, nextId(), ...credentialArgs(credential)))}
     onSquashDone={handleSquashDone}
-    onOpenExternalMerge={(path) => opened && void openExternalTool({ kind: "mergeTool", repoPath: opened.summary.path, relativePath: path })}
+    onOpenExternalMerge={(path) =>
+      opened ? openExternalTool({ kind: "mergeTool", repoPath: opened.summary.path, relativePath: path }) : Promise.resolve(false)}
     externalMergeDisabledReason={externalToolDisabledReason}
   />
 {:else if opened && taskModal === "compare"}
@@ -8687,7 +8728,20 @@
       {#if forceBanner === banner && forcePushAvailable}
         <button type="button" class="btn btn-secondary btn-sm" title={writeLocked ? "正在执行其他操作" : "先预览将覆盖的远程提交，确认后才执行"} disabled={writeLocked} onclick={openForcePush}>强制推送（安全）…</button>
       {/if}
-      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => (banner = null)}><Icon name="x" size={14} /></button>
+      {#if externalToolBanner === banner}
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-toast-external-tools
+          title="前往「设置 → 外部工具」探测或检查可执行文件与参数模板"
+          onclick={() => {
+            banner = null;
+            externalToolBanner = null;
+            openSettings("externalTools");
+          }}
+        >外部工具设置…</button>
+      {/if}
+      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => { banner = null; externalToolBanner = null; }}><Icon name="x" size={14} /></button>
     </div>
   {/if}
   {#if phaseNote}

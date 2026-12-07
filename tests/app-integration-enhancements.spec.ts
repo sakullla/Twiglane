@@ -726,4 +726,185 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
     expect(document.documentElement.dataset.terminalOpen).toBeUndefined();
   });
+
+  it("R9（Finding #1）：外部 Merge 工具保存返回触发 generation 推进时自动重读 conflictView 并刷新冲突内容", async () => {
+    const conflictFile: FileChange = {
+      path: "src/conflict.ts",
+      originalPath: null,
+      staged: "none",
+      unstaged: "none",
+      untracked: false,
+      unmerged: true,
+    };
+    const makeConflictSession = (gen: number) => ({
+      generation: gen,
+      operation: "merge",
+      canContinue: false,
+      canAbort: true,
+      source: "feature",
+      target: "main",
+      headOid: HEAD_OID,
+      conflicts: [{ path: "src/conflict.ts", kind: "both_modified", summary: "双边修改冲突" }],
+      unresolved: 1,
+      note: "还有 1 个冲突待处理。",
+      snapshot: makeSnapshot([conflictFile], gen),
+    });
+    const side = (text: string) => ({ present: true, binary: false, truncated: false, text, summary: "" });
+
+    mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, "", [conflictFile], 4));
+    mocks.api.mergeSession.mockResolvedValue(makeConflictSession(4));
+    mocks.api.conflictView.mockResolvedValue({
+      path: "src/conflict.ts",
+      generation: 4,
+      kind: "both_modified",
+      editable: true,
+      ours: side("ours line\n"),
+      theirs: side("theirs line\n"),
+      result: side("<<<<<<< HEAD\nours line\n=======\ntheirs line\n>>>>>>> feature\n"),
+      note: "",
+    });
+
+    await openLocalRepo();
+
+    // 打开分支合并冲突弹窗并等待旧冲突内容渲染
+    const palette = await openCommandPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /分支合并/ }));
+    const mergeDialog = await screen.findByRole("dialog", { name: /合并分支/ });
+    await waitFor(() =>
+      expect(mocks.api.conflictView).toHaveBeenCalledWith(LOCAL_REPO, "src/conflict.ts", 4, expect.any(Number)),
+    );
+
+    // 点击「外部 Merge 工具」按钮启动本机外部 Merge 工具
+    const externalMergeBtn = await waitFor(() => {
+      const btn = mergeDialog.querySelector<HTMLButtonElement>("[data-external-merge-tool]");
+      expect(btn).toBeTruthy();
+      expect(btn!.disabled).toBe(false);
+      return btn!;
+    });
+    await fireEvent.click(externalMergeBtn);
+    await waitFor(() =>
+      expect(mocks.api.openExternalTool).toHaveBeenCalledWith({
+        kind: "mergeTool",
+        repoPath: LOCAL_REPO,
+        relativePath: "src/conflict.ts",
+      }),
+    );
+
+    // 模拟外部 Merge 工具保存后返回应用：repo-changed 与 refreshStatus 将 generation 推进到 5，且 conflictView 返回保存后的新文本
+    mocks.api.mergeSession.mockResolvedValue(makeConflictSession(5));
+    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([conflictFile], 5));
+    mocks.api.conflictView.mockResolvedValue({
+      path: "src/conflict.ts",
+      generation: 5,
+      kind: "both_modified",
+      editable: true,
+      ours: side("ours line\n"),
+      theirs: side("theirs line\n"),
+      result: side("const mergedByExternalTool = true;\n"),
+      note: "",
+    });
+
+    const repoChangedHandler = mocks.listenEvent.mock.calls.find(([eventName]) => eventName === "repo-changed")?.[1] as
+      | ((payload: { path: string; generation: number; degraded: boolean }) => void)
+      | undefined;
+    expect(repoChangedHandler).toBeTruthy();
+    repoChangedHandler!({ path: LOCAL_REPO, generation: 5, degraded: false });
+
+    // MergeModal 检测到外部 Merge 后 generation 推进，自动按新 generation 重读 conflictView 并以新内容重建 ConflictResolver
+    await waitFor(() =>
+      expect(mocks.api.conflictView).toHaveBeenCalledWith(LOCAL_REPO, "src/conflict.ts", 5, expect.any(Number)),
+    );
+    await waitFor(() => {
+      const editor = mergeDialog.querySelector<HTMLTextAreaElement>("textarea");
+      expect(editor?.value).toContain("mergedByExternalTool");
+    });
+    expect(mergeDialog.textContent).toContain("文件里没有冲突标记");
+  });
+
+  it("R9（Finding #3）：外部工具返回真实错误码（未配置/路径无效/启动失败）时在 .toasts 展示「外部工具设置…」直达按钮", async () => {
+    mocks.api.openExternalTool.mockRejectedValueOnce({
+      code: "external_tool_unconfigured",
+      message: "尚未配置本机外部编辑器。",
+    });
+
+    await openLocalRepo();
+    const palette = await openCommandPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /在外部编辑器中打开/ }));
+
+    const settingsBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(".toasts [data-toast-external-tools]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    expect(settingsBtn.textContent).toContain("外部工具设置");
+
+    await fireEvent.click(settingsBtn);
+    const settingsDialog = await screen.findByRole("dialog", { name: /设置/ });
+    expect(settingsDialog.querySelector('[data-settings-section="external-tools"]')).toBeTruthy();
+    expect(document.querySelector(".toasts [data-toast-external-tools]")).toBeNull();
+  });
+
+  it("R4（Finding #4）：打开仓库后直接点击「+ 共同作者」即可看到近期提交作者候选并一键插入", async () => {
+    await openLocalRepo();
+    // 等待后台预热近期提交作者完成
+    await waitFor(() => expect(mocks.api.historyPage).toHaveBeenCalled());
+
+    // 聚焦提交说明框展开辅助条（未点开最近提交说明或 fixup!），直接点击「+ 共同作者」
+    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    await fireEvent.focus(textarea);
+    const coAuthorBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(".composer [data-coauthor-toggle]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(coAuthorBtn);
+
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-coauthor-panel]");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const adaChip = within(panel).getByRole("button", { name: "Ada" });
+    const bobChip = within(panel).getByRole("button", { name: "Bob" });
+    expect(adaChip.getAttribute("title")).toContain("ada@example.com");
+    expect(bobChip.getAttribute("title")).toContain("bob@example.com");
+
+    await fireEvent.click(adaChip);
+    expect(textarea.value).toContain("Co-authored-by: Ada <ada@example.com>");
+  });
+
+  it("R9（Finding #5）：改动视图选中已删除文件时，标题栏右键与 external.openEditor 均以仓库根目录（relativePath: null）打开", async () => {
+    const deletedOnly: FileChange[] = [
+      { path: "src/removed.ts", originalPath: null, staged: "none", unstaged: "deleted", untracked: false, unmerged: false },
+    ];
+    mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, "", deletedOnly, 4));
+
+    await openLocalRepo();
+    await waitFor(() => expect(mocks.api.loadDiff).toHaveBeenCalled());
+    expect(mocks.api.loadDiff.mock.calls[0][1]).toBe("src/removed.ts");
+
+    // 1. 标题栏仓库右键「在外部编辑器中打开」始终打开仓库根目录（relativePath: null）
+    const appRepoSwitch = document.querySelector<HTMLButtonElement>(".titlebar .repo-switch")!;
+    await fireEvent.contextMenu(appRepoSwitch, { clientX: 30, clientY: 20 });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /在外部编辑器中打开/ }));
+    await waitFor(() =>
+      expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith({
+        kind: "editor",
+        repoPath: LOCAL_REPO,
+        relativePath: null,
+      }),
+    );
+
+    // 2. 命令面板 external.openEditor 遇到工作区已删除文件时回退到 relativePath: null
+    mocks.api.openExternalTool.mockClear();
+    const palette = await openCommandPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /在外部编辑器中打开/ }));
+    await waitFor(() =>
+      expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith({
+        kind: "editor",
+        repoPath: LOCAL_REPO,
+        relativePath: null,
+      }),
+    );
+  });
 });

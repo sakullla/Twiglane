@@ -35,7 +35,7 @@
     /** 压缩合并（Squash）完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
     onSquashDone?: (summary: string | null) => void;
     /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口。 */
-    onOpenExternalMerge?: (path: string) => void;
+    onOpenExternalMerge?: (path: string) => void | Promise<void> | Promise<boolean>;
     externalMergeDisabledReason?: string | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
@@ -88,6 +88,55 @@
         : "合并分支",
   );
   let modalIcon = $derived<"undo" | "merge">(sessionOperation === "revert" ? "undo" : "merge");
+
+  /**
+   * R9 外部 Merge 工具保存返回自动刷新冲突视图：
+   * 记录拉起外部 Merge 工具时的文件路径与代次，一旦外部保存触发仓库 generation 推进，
+   * 递增重挂载 epoch 以按最新 generation 重读 mergeSession 与 conflictView 并重建 ConflictResolver。
+   * 仅在挂起外部 Merge 时生效，不影响正常编辑态或面板内部写入。
+   */
+  let pendingExternalMerge = $state<{ repo: string; path: string; generation: number } | null>(null);
+  let externalMergeReloadFocus = $state<string | null>(null);
+  let externalMergeReloadEpoch = $state(0);
+  let effectiveFocusPath = $derived(externalMergeReloadFocus ?? focusPath);
+
+  function handleOpenExternalMerge(path: string) {
+    if (!onOpenExternalMerge) return;
+    const pending = { repo: opened.summary.path, path, generation: opened.generation };
+    pendingExternalMerge = pending;
+    const outcome = onOpenExternalMerge(path);
+    if (outcome && typeof (outcome as Promise<unknown>).then === "function") {
+      void (outcome as Promise<unknown>).then(
+        (ok) => {
+          if (ok === false && pendingExternalMerge === pending) {
+            pendingExternalMerge = null;
+          }
+        },
+        () => {
+          if (pendingExternalMerge === pending) {
+            pendingExternalMerge = null;
+          }
+        },
+      );
+    }
+  }
+
+  $effect(() => {
+    const repo = opened.summary.path;
+    const gen = opened.generation;
+    const pending = pendingExternalMerge;
+    if (!pending) return;
+    if (pending.repo !== repo) {
+      pendingExternalMerge = null;
+      externalMergeReloadFocus = null;
+      return;
+    }
+    if (gen > pending.generation) {
+      externalMergeReloadFocus = pending.path;
+      pendingExternalMerge = null;
+      externalMergeReloadEpoch += 1;
+    }
+  });
 </script>
 
 <!-- 合并内容接近全屏，但仍是 modal 语义：标题、关闭入口与 Esc 都在。
@@ -105,34 +154,41 @@
   {#snippet headExtra()}
     <div class="mp-head-slot" bind:this={headTarget}></div>
   {/snippet}
-  <MergePanel
-    {opened}
-    {focusPath}
-    {initialSource}
-    {initialTarget}
-    {initialMode}
-    {initialAbort}
-    {disabled}
-    {nextId}
-    {onSnapshot}
-    {onGeneration}
-    {onFailure}
-    {onNotice}
-    {onOpenStash}
-    {onOpenChanges}
-    {onOpenHistory}
-    {onPush}
-    {branchGroups}
-    {onSquashDone}
-    {onOpenExternalMerge}
-    {externalMergeDisabledReason}
-    onOperation={(operation, unresolved) => {
-      sessionOperation = operation;
-      sessionUnresolved = unresolved;
-    }}
-    {onClose}
-    {closeLabel}
-    embedded
-    {headTarget}
-  />
+  {#key externalMergeReloadEpoch}
+    <MergePanel
+      {opened}
+      focusPath={effectiveFocusPath}
+      {initialSource}
+      {initialTarget}
+      {initialMode}
+      {initialAbort}
+      {disabled}
+      {nextId}
+      onSnapshot={(snapshot) => {
+        if (pendingExternalMerge && snapshot.generation > pendingExternalMerge.generation) {
+          pendingExternalMerge = null;
+        }
+        onSnapshot(snapshot);
+      }}
+      {onGeneration}
+      {onFailure}
+      {onNotice}
+      {onOpenStash}
+      {onOpenChanges}
+      {onOpenHistory}
+      {onPush}
+      {branchGroups}
+      {onSquashDone}
+      onOpenExternalMerge={onOpenExternalMerge ? handleOpenExternalMerge : undefined}
+      {externalMergeDisabledReason}
+      onOperation={(operation, unresolved) => {
+        sessionOperation = operation;
+        sessionUnresolved = unresolved;
+      }}
+      {onClose}
+      {closeLabel}
+      embedded
+      {headTarget}
+    />
+  {/key}
 </Modal>

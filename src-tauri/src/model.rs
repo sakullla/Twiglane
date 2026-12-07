@@ -1885,7 +1885,7 @@ pub struct WorktreeLockResult {
 /// R7：导出补丁的来源（工作区未提交改动或提交列表）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum PatchExportSource {
     Worktree {
         #[serde(default)]

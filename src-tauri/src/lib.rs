@@ -4941,7 +4941,9 @@ two
         fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
         git(&repo, &["add", "--", "a.txt"]);
         git(&repo, &["commit", "-m", "first"]);
-        fs::write(repo.join("a.txt"), "one\ntwo-changed\n").unwrap();
+        fs::write(repo.join("a.txt"), "one\ntwo-staged\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        fs::write(repo.join("a.txt"), "one\ntwo-staged\ntwo-unstaged\n").unwrap();
 
         let backend = Arc::new(fixture.backend());
         let temps = Arc::new(crate::external_tools::ExternalDiffTemps::default());
@@ -5026,7 +5028,22 @@ two
         .expect("line_history");
         assert_eq!(line_hist["entries"].as_array().unwrap().len(), 1);
 
-        // R7: export_patch 原子写出 + read_patch_file 校验
+        // R7: export_patch 原子写出 + stagedOnly: true 区分暂存与未暂存 + read_patch_file 校验
+        let staged_exported = invoke(
+            &window,
+            "export_patch",
+            serde_json::json!({
+                "path": repo_path,
+                "source": { "kind": "worktree", "paths": ["a.txt"], "stagedOnly": true },
+                "generation": generation,
+                "requestId": 1031
+            }),
+        )
+        .expect("export_patch stagedOnly");
+        let staged_text = staged_exported["patchText"].as_str().unwrap();
+        assert!(staged_text.contains("+two-staged"), "{staged_text}");
+        assert!(!staged_text.contains("two-unstaged"), "{staged_text}");
+
         let patch_dest = fixture.path().join("exported.patch");
         let exported = invoke(
             &window,
@@ -5040,7 +5057,7 @@ two
             }),
         )
         .expect("export_patch");
-        assert!(exported["patchText"].as_str().unwrap().contains("+two-changed"));
+        assert!(exported["patchText"].as_str().unwrap().contains("+two-unstaged"));
         assert!(patch_dest.is_file());
 
         let read_back = invoke(

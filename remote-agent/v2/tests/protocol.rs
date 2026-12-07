@@ -6580,7 +6580,23 @@ fn remote_agent_supports_r5_history_r6_tags_worktree_r7_patch_r8_config_and_r12_
     );
     assert!(!pruned["prune"]["pruned"].as_array().unwrap().is_empty());
 
-    // R7: exportPatch + applyPatchPreview（含路径穿越拦截与 >4KiB 大补丁）+ applyPatch
+    // R7: exportPatch（含 stagedOnly: true 区分暂存与未暂存）+ applyPatchPreview（含路径穿越拦截与 >4KiB 大补丁）+ applyPatch
+    fixture.write("code.txt", "alpha\nSTAGED_ONLY_LINE\ngamma\n");
+    git(&fixture.repo, &fixture.config, &["add", "--", "code.txt"]);
+    fixture.write("code.txt", "alpha\nSTAGED_ONLY_LINE\nUNSTAGED_EXTRA\ngamma\n");
+    let exported_staged = agent.ok(
+        "export-patch-staged",
+        "exportPatch",
+        json!({
+            "repo": repo,
+            "source": { "kind": "worktree", "paths": ["code.txt"], "stagedOnly": true },
+        }),
+    );
+    let staged_patch_text = exported_staged["patch"]["patchText"].as_str().unwrap();
+    assert!(staged_patch_text.contains("+STAGED_ONLY_LINE"), "{staged_patch_text}");
+    assert!(!staged_patch_text.contains("UNSTAGED_EXTRA"), "{staged_patch_text}");
+    git(&fixture.repo, &fixture.config, &["reset", "--hard", "HEAD"]);
+
     let big_line = "x".repeat(5000);
     fixture.write("code.txt", &format!("alpha\n{big_line}\ngamma\n"));
     let exported = agent.ok(

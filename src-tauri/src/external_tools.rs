@@ -1044,6 +1044,14 @@ fn resolve_inside(root: &Path, relative: &str) -> Result<(PathBuf, bool), AppErr
     let mut candidate = root.join(&rel);
     let mut exact = true;
     while !candidate.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::new(
+                    "invalid_path",
+                    "外部工具不能打开悬空或越界的符号链接路径，已拒绝。",
+                ));
+            }
+        }
         exact = false;
         if !candidate.pop() || !candidate.starts_with(root) {
             candidate = root.to_path_buf();
@@ -1608,5 +1616,19 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
         temps.clear();
         assert!(!local_temp.exists());
         assert!(!remote_temp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_rejects_broken_symlink_escaping_repo() {
+        use std::os::unix::fs::symlink;
+        let fixture = crate::test_support::git_fixture("external-tools-symlink");
+        let repo = fixture.repo("repo");
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        let root = canonical_existing(&repo).unwrap();
+        let outside = fixture.path().join("outside-missing.txt");
+        symlink(&outside, root.join("dangling.txt")).unwrap();
+        let err = resolve_inside(&root, "dangling.txt").unwrap_err();
+        assert_eq!(err.code, "invalid_path");
     }
 }

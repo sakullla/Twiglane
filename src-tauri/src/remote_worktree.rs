@@ -3359,7 +3359,11 @@ fn failed_write(session: &Session, pending: &Pending, error: &AppError) -> Value
 
 /// 带凭据的同步写入成功后，远端凭据助手保存结果的说明（不含凭据本身）。
 fn credential_note_of(response: &Value) -> Option<String> {
-    [&response["snapshot"], &response["branches"]["snapshot"]]
+    [
+        &response["snapshot"],
+        &response["branches"]["snapshot"],
+        &response["tags"]["snapshot"],
+    ]
         .into_iter()
         .find_map(|snapshot| snapshot["credentialNote"].as_str())
         .filter(|note| !note.is_empty() && note.len() <= 1024 && !note.chars().any(char::is_control))
@@ -4203,6 +4207,10 @@ input.on("line", line => {
         assert_eq!(
             credential_note_of(&json!({"branches":{"snapshot":{"credentialNote":"已保存"}}})).as_deref(),
             Some("已保存")
+        );
+        assert_eq!(
+            credential_note_of(&json!({"tags":{"snapshot":{"credentialNote":"已保存标签凭据"}}})).as_deref(),
+            Some("已保存标签凭据")
         );
         assert!(credential_note_of(&json!({"snapshot":{}})).is_none());
     }

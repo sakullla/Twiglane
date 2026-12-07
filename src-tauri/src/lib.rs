@@ -3,6 +3,7 @@ mod change_request;
 mod cliora;
 mod cliora_feedback;
 mod error;
+mod external_tools;
 mod git;
 mod measure;
 mod model;
@@ -118,6 +119,8 @@ pub fn run() {
             ))));
             // cliora 审查来源只在内存里：返回时按它读取真实工作区状态。
             app.manage(cliora::ReviewSources::default());
+            // 外部 Diff/Merge 只读临时文件池：仓库切换或退出时统一清理。
+            app.manage(Arc::new(external_tools::ExternalDiffTemps::default()));
             create_main_window(app, theme)?;
             // 启动 20 秒后静默检查一次更新：失败不打断当前版本使用。
             let update_handle = app.handle().clone();
@@ -334,7 +337,31 @@ pub fn run() {
             set_terminal_prefs,
             terminal_write,
             terminal_resize,
-            terminate_terminals
+            terminate_terminals,
+            reset_preview,
+            reset_branch,
+            stash_branch,
+            commit_template,
+            line_history,
+            resolve_revision,
+            delete_remote_tag,
+            worktree_prune_preview,
+            worktree_prune,
+            lock_worktree,
+            unlock_worktree,
+            export_patch,
+            read_patch_file,
+            apply_patch_preview,
+            apply_patch,
+            git_config_list,
+            git_config_set,
+            git_config_unset,
+            detect_external_tools,
+            set_external_tools,
+            open_external_tool,
+            save_review_markdown,
+            git_activity_log,
+            clear_git_activity_log
         ])
         .build(tauri::generate_context!())
         .expect("启动 Twiglane 失败");
@@ -840,6 +867,9 @@ fn terminate_terminals_best_effort(app: &AppHandle) {
 }
 
 fn stop_backend(app: &AppHandle, fallback: &Shutdown) {
+    if let Some(temps) = app.try_state::<Arc<external_tools::ExternalDiffTemps>>() {
+        temps.clear();
+    }
     if let Some(backend) = app.try_state::<Arc<Backend>>() {
         backend.watches.stop();
         backend.shutdown.cancel();
@@ -922,6 +952,9 @@ async fn add_repository<R: Runtime>(
     path: String,
     request_id: u64,
 ) -> Result<OpenedRepository, AppError> {
+    if let Some(temps) = app.try_state::<Arc<external_tools::ExternalDiffTemps>>() {
+        temps.clear();
+    }
     let backend = Arc::clone(state.inner());
     let mut opened = ops::add_repository(&backend, &path, request_id).await?;
     opened.watch_degraded = start_watch(&app, &backend, &opened.summary.path);
@@ -935,6 +968,9 @@ async fn create_repository<R: Runtime>(
     path: String,
     request_id: u64,
 ) -> Result<OpenedRepository, AppError> {
+    if let Some(temps) = app.try_state::<Arc<external_tools::ExternalDiffTemps>>() {
+        temps.clear();
+    }
     let backend = Arc::clone(state.inner());
     let mut opened = ops::create_repository(&backend, &path, request_id).await?;
     opened.watch_degraded = start_watch(&app, &backend, &opened.summary.path);
@@ -948,6 +984,9 @@ async fn open_repository<R: Runtime>(
     path: String,
     request_id: u64,
 ) -> Result<OpenedRepository, AppError> {
+    if let Some(temps) = app.try_state::<Arc<external_tools::ExternalDiffTemps>>() {
+        temps.clear();
+    }
     let backend = Arc::clone(state.inner());
     let mut opened = ops::open_repository(&backend, &path, request_id).await?;
     opened.watch_degraded = start_watch(&app, &backend, &opened.summary.path);
@@ -955,7 +994,10 @@ async fn open_repository<R: Runtime>(
 }
 
 #[tauri::command]
-fn close_repository(state: State<'_, Arc<Backend>>) {
+fn close_repository<R: Runtime>(app: AppHandle<R>, state: State<'_, Arc<Backend>>) {
+    if let Some(temps) = app.try_state::<Arc<external_tools::ExternalDiffTemps>>() {
+        temps.clear();
+    }
     ops::close_repository(state.inner());
 }
 
@@ -1165,6 +1207,7 @@ async fn discard_lines(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn commit_changes(
     state: State<'_, Arc<Backend>>,
@@ -1174,8 +1217,25 @@ async fn commit_changes(
     message: String,
     generation: u64,
     request_id: u64,
+    options: Option<crate::model::CommitOptions>,
 ) -> Result<CommitResult, AppError> {
-    let result = crate::git::changes::commit_index(state.inner(), &path, &message, generation, request_id).await?;
+    let result = match options.filter(|opts| !opts.is_default()) {
+        Some(opts) => {
+            crate::git::changes::commit_index_with_options(
+                state.inner(),
+                &path,
+                &message,
+                &opts,
+                generation,
+                request_id,
+            )
+            .await?
+        }
+        None => {
+            crate::git::changes::commit_index(state.inner(), &path, &message, generation, request_id)
+                .await?
+        }
+    };
     sources.record_git_result(review_id.as_deref(), &path, cliora::Outcome::Committed, &result.oid);
     Ok(result)
 }
@@ -1532,6 +1592,7 @@ async fn set_upstream(
     crate::git::sync::set_upstream(state.inner(), &path, &upstream, generation, request_id).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn commit_and_push(
     state: State<'_, Arc<Backend>>,
@@ -1541,8 +1602,25 @@ async fn commit_and_push(
     message: String,
     generation: u64,
     request_id: u64,
+    options: Option<crate::model::CommitOptions>,
 ) -> Result<CommitPushReport, AppError> {
-    let report = crate::git::sync::commit_and_push(state.inner(), &path, &message, generation, request_id).await?;
+    let report = match options.filter(|opts| !opts.is_default()) {
+        Some(opts) => {
+            crate::git::sync::commit_and_push_with_options(
+                state.inner(),
+                &path,
+                &message,
+                &opts,
+                generation,
+                request_id,
+            )
+            .await?
+        }
+        None => {
+            crate::git::sync::commit_and_push(state.inner(), &path, &message, generation, request_id)
+                .await?
+        }
+    };
     if report.committed { sources.record_git_result(review_id.as_deref(), &path, cliora::Outcome::Committed, &report.oid); }
     Ok(report)
 }
@@ -2020,17 +2098,35 @@ async fn create_branch_from(
 async fn create_worktree(
     state: State<'_, Arc<Backend>>,
     path: String,
-    name: String,
+    name: Option<String>,
     start: String,
     parent: String,
     directory: String,
     generation: u64,
     request_id: u64,
+    mode: Option<crate::model::WorktreeCreateMode>,
 ) -> Result<crate::model::CreatedWorktree, AppError> {
-    crate::git::sync::create_worktree(
+    let mode = mode.unwrap_or_default();
+    if mode == crate::model::WorktreeCreateMode::NewBranch {
+        if let Some(branch_name) = name.as_deref() {
+            return crate::git::sync::create_worktree(
+                state.inner(),
+                &path,
+                branch_name,
+                &start,
+                &parent,
+                &directory,
+                generation,
+                request_id,
+            )
+            .await;
+        }
+    }
+    crate::git::sync::create_worktree_with_mode(
         state.inner(),
         &path,
-        &name,
+        mode,
+        name.as_deref(),
         &start,
         &parent,
         &directory,
@@ -2168,6 +2264,7 @@ async fn tag_remote_state(
     crate::git::tags::tag_remote_state(state.inner(), &path, &remote).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn create_tag(
     state: State<'_, Arc<Backend>>,
@@ -2177,17 +2274,32 @@ async fn create_tag(
     message: String,
     generation: u64,
     request_id: u64,
+    sign: Option<bool>,
 ) -> Result<TagState, AppError> {
-    crate::git::tags::create_tag(
-        state.inner(),
-        &path,
-        &name,
-        &target,
-        &message,
-        generation,
-        request_id,
-    )
-    .await
+    if sign == Some(true) {
+        crate::git::tags::create_tag_with_options(
+            state.inner(),
+            &path,
+            &name,
+            &target,
+            &message,
+            true,
+            generation,
+            request_id,
+        )
+        .await
+    } else {
+        crate::git::tags::create_tag(
+            state.inner(),
+            &path,
+            &name,
+            &target,
+            &message,
+            generation,
+            request_id,
+        )
+        .await
+    }
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2202,6 +2314,7 @@ async fn delete_tag(
     crate::git::tags::delete_tag(state.inner(), &path, &name, confirm, generation, request_id).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn push_tag(
     state: State<'_, Arc<Backend>>,
@@ -2210,8 +2323,23 @@ async fn push_tag(
     name: String,
     generation: u64,
     request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<TagState, AppError> {
-    crate::git::tags::push_tag(state.inner(), &path, &remote, &name, generation, request_id).await
+    if credential.is_some() {
+        crate::git::tags::push_tag_with_credential(
+            state.inner(),
+            &path,
+            &remote,
+            &name,
+            generation,
+            request_id,
+            credential.as_ref(),
+        )
+        .await
+    } else {
+        crate::git::tags::push_tag(state.inner(), &path, &remote, &name, generation, request_id)
+            .await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2228,6 +2356,12 @@ async fn history_page(
     since: Option<i64>,
     until: Option<i64>,
     path_filter: Option<String>,
+    pickaxe: Option<String>,
+    pickaxe_regex: Option<bool>,
+    grep_regex: Option<bool>,
+    case_sensitive: Option<bool>,
+    first_parent: Option<bool>,
+    no_merges: Option<bool>,
 ) -> Result<HistoryPage, AppError> {
     let request = crate::git::history::HistoryRequest {
         query,
@@ -2238,7 +2372,28 @@ async fn history_page(
         until,
         path: path_filter.unwrap_or_default(),
     };
-    crate::git::history::history_page(state.inner(), &path, &request, generation, request_id).await
+    let options = crate::git::history::HistoryOptions {
+        pickaxe,
+        pickaxe_regex: pickaxe_regex.unwrap_or(false),
+        grep_regex: grep_regex.unwrap_or(false),
+        case_sensitive: case_sensitive.unwrap_or(false),
+        first_parent: first_parent.unwrap_or(false),
+        no_merges: no_merges.unwrap_or(false),
+    };
+    if options == crate::git::history::HistoryOptions::default() {
+        crate::git::history::history_page(state.inner(), &path, &request, generation, request_id)
+            .await
+    } else {
+        crate::git::history::history_page_with_options(
+            state.inner(),
+            &path,
+            &request,
+            &options,
+            generation,
+            request_id,
+        )
+        .await
+    }
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2305,20 +2460,38 @@ async fn compare_file_diff(
     offset: Option<u32>,
     limit: Option<u32>,
     context: Option<u32>,
+    as_text: Option<bool>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::history::compare_file_diff(
-        state.inner(),
-        &path,
-        &base,
-        &head,
-        &relative,
-        generation,
-        request_id,
-        offset.unwrap_or(0),
-        limit.unwrap_or(0),
-        context.unwrap_or(3),
-    )
-    .await
+    if as_text == Some(true) {
+        crate::git::history::compare_file_diff_with_text(
+            state.inner(),
+            &path,
+            &base,
+            &head,
+            &relative,
+            generation,
+            request_id,
+            offset.unwrap_or(0),
+            limit.unwrap_or(0),
+            context.unwrap_or(3),
+            true,
+        )
+        .await
+    } else {
+        crate::git::history::compare_file_diff(
+            state.inner(),
+            &path,
+            &base,
+            &head,
+            &relative,
+            generation,
+            request_id,
+            offset.unwrap_or(0),
+            limit.unwrap_or(0),
+            context.unwrap_or(3),
+        )
+        .await
+    }
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2473,6 +2646,7 @@ async fn checkout_commit(
     crate::git::resolve::checkout_commit(state.inner(), &path, &oid, generation, request_id).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn stash_state(
     state: State<'_, Arc<Backend>>,
@@ -2480,17 +2654,38 @@ async fn stash_state(
     include_untracked: bool,
     generation: u64,
     request_id: u64,
+    staged_only: Option<bool>,
+    keep_index: Option<bool>,
+    paths: Option<Vec<String>>,
 ) -> Result<StashState, AppError> {
-    crate::git::history::stash_state(
-        state.inner(),
-        &path,
+    let options = crate::model::StashOptions {
         include_untracked,
-        generation,
-        request_id,
-    )
-    .await
+        staged_only: staged_only.unwrap_or(false),
+        keep_index: keep_index.unwrap_or(false),
+        paths: paths.unwrap_or_default(),
+    };
+    if !options.staged_only && !options.keep_index && options.paths.is_empty() {
+        crate::git::history::stash_state(
+            state.inner(),
+            &path,
+            include_untracked,
+            generation,
+            request_id,
+        )
+        .await
+    } else {
+        crate::git::history::stash_state_with_options(
+            state.inner(),
+            &path,
+            &options,
+            generation,
+            request_id,
+        )
+        .await
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn save_stash(
     state: State<'_, Arc<Backend>>,
@@ -2499,16 +2694,37 @@ async fn save_stash(
     message: String,
     generation: u64,
     request_id: u64,
+    staged_only: Option<bool>,
+    keep_index: Option<bool>,
+    paths: Option<Vec<String>>,
 ) -> Result<StashSaveResult, AppError> {
-    crate::git::history::save_stash(
-        state.inner(),
-        &path,
+    let options = crate::model::StashOptions {
         include_untracked,
-        &message,
-        generation,
-        request_id,
-    )
-    .await
+        staged_only: staged_only.unwrap_or(false),
+        keep_index: keep_index.unwrap_or(false),
+        paths: paths.unwrap_or_default(),
+    };
+    if !options.staged_only && !options.keep_index && options.paths.is_empty() {
+        crate::git::history::save_stash(
+            state.inner(),
+            &path,
+            include_untracked,
+            &message,
+            generation,
+            request_id,
+        )
+        .await
+    } else {
+        crate::git::history::save_stash_with_options(
+            state.inner(),
+            &path,
+            &options,
+            &message,
+            generation,
+            request_id,
+        )
+        .await
+    }
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3195,6 +3411,547 @@ async fn terminate_terminals<R: Runtime>(
         terminated.extend(remote.terminate_terminals().await?);
     }
     Ok(terminated)
+}
+
+/// R11：本地审阅 Markdown 导出文件大小上限（4 MiB）。
+const MAX_REVIEW_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn validate_local_save_path(path: &str) -> Result<PathBuf, AppError> {
+    let target = ops::validate_input_path(path)?;
+    if target.is_dir() {
+        return Err(AppError::new(
+            "not_file",
+            "目标路径是目录，未写入文件。",
+        ));
+    }
+    let Some(parent) = target.parent() else {
+        return Err(AppError::new(
+            "invalid_path",
+            "目标文件路径缺少父目录，未写入文件。",
+        ));
+    };
+    if !parent.exists() || !parent.is_dir() {
+        return Err(AppError::new(
+            "path_missing",
+            "目标目录不存在，未写入文件。",
+        ));
+    }
+    Ok(target)
+}
+
+pub(crate) fn write_bounded_local_file(
+    path: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+    label: &str,
+) -> Result<(PathBuf, u64), AppError> {
+    if bytes.len() > max_bytes {
+        return Err(AppError::new(
+            "file_too_large",
+            format!("{label}超过 4 MiB 上限，未写入文件。"),
+        ));
+    }
+    let target = validate_local_save_path(path)?;
+    crate::atomic::atomic_write(&target, bytes).map_err(|error| {
+        AppError::new(
+            "file_write_failed",
+            format!(
+                "无法保存{label}：{}",
+                crate::redact::redact_error_text(&error.to_string())
+            ),
+        )
+    })?;
+    Ok((target, bytes.len() as u64))
+}
+
+fn read_bounded_patch_file(path: &str) -> Result<crate::model::ReadPatchFileResult, AppError> {
+    use std::io::Read;
+    let target = ops::validate_input_path(path)?;
+    let meta = std::fs::metadata(&target).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => AppError::new("path_missing", "所选补丁文件不存在。"),
+        std::io::ErrorKind::PermissionDenied => {
+            AppError::new("permission", "没有权限读取所选补丁文件。")
+        }
+        _ => AppError::new(
+            "path_unreadable",
+            format!(
+                "无法读取补丁文件信息：{}",
+                crate::redact::redact_error_text(&error.to_string())
+            ),
+        ),
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::new(
+            "patch_not_file",
+            "所选路径不是普通文件，未读取。",
+        ));
+    }
+    let max_bytes = crate::git::patch::MAX_PATCH_BYTES;
+    if meta.len() > max_bytes as u64 {
+        return Err(AppError::new(
+            "patch_too_large",
+            "补丁文件超过 4 MiB 上限，未读取。",
+        ));
+    }
+    let file = std::fs::File::open(&target).map_err(|error| {
+        AppError::new(
+            "path_unreadable",
+            format!(
+                "无法打开补丁文件：{}",
+                crate::redact::redact_error_text(&error.to_string())
+            ),
+        )
+    })?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            AppError::new(
+                "path_unreadable",
+                format!(
+                    "读取补丁文件失败：{}",
+                    crate::redact::redact_error_text(&error.to_string())
+                ),
+            )
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(AppError::new(
+            "patch_too_large",
+            "补丁文件超过 4 MiB 上限，未读取。",
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(AppError::new(
+            "patch_binary",
+            "补丁文件包含二进制空字节，未读取。",
+        ));
+    }
+    let byte_len = bytes.len() as u64;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        AppError::new(
+            "patch_encoding",
+            "补丁文件不是有效的 UTF-8 文本，未读取。",
+        )
+    })?;
+    let resolved = dunce::canonicalize(&target).unwrap_or(target);
+    Ok(crate::model::ReadPatchFileResult {
+        path: resolved.display().to_string(),
+        content,
+        byte_len,
+    })
+}
+
+/// R1：受保护任意提交 Reset 只读预览。
+#[tauri::command(rename_all = "camelCase")]
+async fn reset_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ResetPreview, AppError> {
+    crate::git::resolve::reset_preview(state.inner(), &path, &target, generation, request_id).await
+}
+
+/// R1：受保护任意提交 Reset（写锁内复核分支、HEAD 与脏工作区 `--hard` 二次确认）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn reset_branch(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target: String,
+    mode: crate::model::ResetMode,
+    expected_branch: String,
+    expected_head: String,
+    confirm_dirty_hard: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ResetResult, AppError> {
+    crate::git::resolve::reset_branch(
+        state.inner(),
+        &path,
+        &target,
+        mode,
+        &expected_branch,
+        &expected_head,
+        confirm_dirty_hard,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R3：从指定 Stash 记录创建新分支并应用（`git stash branch`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn stash_branch(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    oid: String,
+    branch_name: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::StashBranchResult, AppError> {
+    crate::git::history::stash_branch(
+        state.inner(),
+        &path,
+        &oid,
+        &branch_name,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R4：读取当前仓库生效的 `commit.template` 文件（上限 64 KiB）。
+#[tauri::command(rename_all = "camelCase")]
+async fn commit_template(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::CommitTemplateResult, AppError> {
+    crate::git::config::commit_template(state.inner(), &path, generation, request_id).await
+}
+
+/// R5：选区行历史（`git log -L`）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn line_history(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    file_path: String,
+    start_line: u32,
+    end_line: u32,
+    rev: Option<String>,
+    limit: Option<u32>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::LineHistory, AppError> {
+    crate::git::history::line_history(
+        state.inner(),
+        &path,
+        &file_path,
+        start_line,
+        end_line,
+        rev.as_deref(),
+        limit,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R5：将任意短/长 OID 或引用解析为完整提交信息。
+#[tauri::command(rename_all = "camelCase")]
+async fn resolve_revision(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    rev: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::ResolvedRevision, AppError> {
+    crate::git::history::resolve_revision(state.inner(), &path, &rev, generation, request_id).await
+}
+
+/// R6：受保护删除远程标签（支持可选同步删除本地标签与 HTTP(S) 一次性凭据）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn delete_remote_tag(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    remote: String,
+    name: String,
+    delete_local: bool,
+    confirm: bool,
+    generation: u64,
+    request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
+) -> Result<TagState, AppError> {
+    crate::git::tags::delete_remote_tag(
+        state.inner(),
+        &path,
+        &remote,
+        &name,
+        delete_local,
+        confirm,
+        generation,
+        request_id,
+        credential.as_ref(),
+    )
+    .await
+}
+
+/// R6：失效附属工作区清理只读预览（`git worktree prune --dry-run`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn worktree_prune_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::WorktreePrunePreview, AppError> {
+    crate::git::worktree::worktree_prune_preview(state.inner(), &path, generation, request_id).await
+}
+
+/// R6：清理失效附属工作区记录（`git worktree prune`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn worktree_prune(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::WorktreePruneResult, AppError> {
+    crate::git::worktree::worktree_prune(state.inner(), &path, generation, request_id).await
+}
+
+/// R6：锁定附属工作区（可选原因）。
+#[tauri::command(rename_all = "camelCase")]
+async fn lock_worktree(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target_path: String,
+    reason: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::WorktreeLockResult, AppError> {
+    crate::git::worktree::lock_worktree(
+        state.inner(),
+        &path,
+        &target_path,
+        reason.as_deref(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R6：解锁附属工作区。
+#[tauri::command(rename_all = "camelCase")]
+async fn unlock_worktree(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    target_path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::WorktreeLockResult, AppError> {
+    crate::git::worktree::unlock_worktree(
+        state.inner(),
+        &path,
+        &target_path,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R7：从工作区改动或提交列表导出 `.patch`，可选原子落盘至 `dest_path`。
+#[tauri::command(rename_all = "camelCase")]
+async fn export_patch(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    source: crate::model::PatchExportSource,
+    dest_path: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::PatchExportResult, AppError> {
+    let dest = dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(target) = dest.as_deref() {
+        validate_local_save_path(target)?;
+    }
+    let result =
+        crate::git::patch::export_patch(state.inner(), &path, &source, generation, request_id)
+            .await?;
+    if let Some(target) = dest {
+        let bytes = result.patch_text.as_bytes().to_vec();
+        tauri::async_runtime::spawn_blocking(move || {
+            write_bounded_local_file(&target, &bytes, crate::git::patch::MAX_PATCH_BYTES, "补丁文件")
+        })
+        .await
+        .map_err(|_| AppError::new("file_write_failed", "保存补丁文件已中断。"))??;
+    }
+    Ok(result)
+}
+
+/// R7：桌面端受控只读读取本机 `.patch`/`.diff` 文件（上限 4 MiB，不开启 `fs:*`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn read_patch_file(
+    file_path: String,
+) -> Result<crate::model::ReadPatchFileResult, AppError> {
+    tauri::async_runtime::spawn_blocking(move || read_bounded_patch_file(&file_path))
+        .await
+        .map_err(|_| AppError::new("path_unreadable", "读取补丁文件已中断。"))?
+}
+
+/// R7：应用补丁前的只读预检（含 4 MiB 与路径穿越拦截）。
+#[tauri::command(rename_all = "camelCase")]
+async fn apply_patch_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    patch_text: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::PatchApplyPreview, AppError> {
+    crate::git::patch::apply_patch_preview(
+        state.inner(),
+        &path,
+        &patch_text,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R7：应用补丁到工作区、暂存区（`--index`）或三方合并（`--3way`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn apply_patch(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    patch_text: String,
+    mode: crate::model::PatchApplyMode,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::PatchApplyResult, AppError> {
+    crate::git::patch::apply_patch(
+        state.inner(),
+        &path,
+        &patch_text,
+        mode,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R8：读取严格白名单内的 Git 配置项（无仓库时仅读本机 `--global`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn git_config_list(
+    state: State<'_, Arc<Backend>>,
+    path: Option<String>,
+    generation: Option<u64>,
+    request_id: u64,
+) -> Result<crate::model::GitConfigSnapshot, AppError> {
+    crate::git::config::git_config_list(state.inner(), path.as_deref(), generation, request_id)
+        .await
+}
+
+/// R8：写入严格白名单内的 Git 配置项。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn git_config_set(
+    state: State<'_, Arc<Backend>>,
+    path: Option<String>,
+    scope: crate::model::GitConfigScope,
+    key: String,
+    value: String,
+    generation: Option<u64>,
+    request_id: u64,
+) -> Result<crate::model::GitConfigSnapshot, AppError> {
+    crate::git::config::git_config_set(
+        state.inner(),
+        path.as_deref(),
+        scope,
+        &key,
+        &value,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R8：清除指定作用域下白名单内的 Git 配置项。
+#[tauri::command(rename_all = "camelCase")]
+async fn git_config_unset(
+    state: State<'_, Arc<Backend>>,
+    path: Option<String>,
+    scope: crate::model::GitConfigScope,
+    key: String,
+    generation: Option<u64>,
+    request_id: u64,
+) -> Result<crate::model::GitConfigSnapshot, AppError> {
+    crate::git::config::git_config_unset(
+        state.inner(),
+        path.as_deref(),
+        scope,
+        &key,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R9：只读探测本机常见外部工具（编辑器、终端、Diff、Merge）。
+#[tauri::command(rename_all = "camelCase")]
+async fn detect_external_tools() -> Result<Vec<crate::model::DetectedExternalTool>, AppError> {
+    tauri::async_runtime::spawn_blocking(external_tools::detect_external_tools)
+        .await
+        .map_err(|_| AppError::new("external_tool_detect", "探测外部工具已中断。"))
+}
+
+/// R9：校验并持久化外部工具配置到 `state.json`。
+#[tauri::command(rename_all = "camelCase")]
+fn set_external_tools(
+    state: State<'_, Arc<Backend>>,
+    config: crate::model::ExternalToolsConfig,
+) -> Result<crate::model::ExternalToolsConfig, AppError> {
+    let validated = external_tools::validate_external_tools_config(config)?;
+    state.store.set_external_tools(validated)
+}
+
+/// R9：在本地仓库以纯参数数组安全启动外部工具（不支持 SSH 远端）。
+#[tauri::command(rename_all = "camelCase")]
+async fn open_external_tool(
+    state: State<'_, Arc<Backend>>,
+    temps: State<'_, Arc<external_tools::ExternalDiffTemps>>,
+    request: crate::model::ExternalToolLaunchRequest,
+) -> Result<crate::model::ExternalToolLaunchResult, AppError> {
+    external_tools::open_external_tool(state.inner(), temps.inner(), request).await
+}
+
+/// R11：受控原子写出本地审阅 Markdown 文件（上限 4 MiB，不开启 `fs:*`）。
+#[tauri::command(rename_all = "camelCase")]
+async fn save_review_markdown(
+    file_path: String,
+    content: String,
+) -> Result<crate::model::SaveReviewMarkdownResult, AppError> {
+    if content.contains('\0') {
+        return Err(AppError::new(
+            "invalid_content",
+            "Markdown 内容包含非法空字节，未写入文件。",
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let (target, byte_len) = write_bounded_local_file(
+            &file_path,
+            content.as_bytes(),
+            MAX_REVIEW_MARKDOWN_BYTES,
+            "审阅 Markdown 文件",
+        )?;
+        let resolved = dunce::canonicalize(&target).unwrap_or(target);
+        Ok(crate::model::SaveReviewMarkdownResult {
+            path: resolved.display().to_string(),
+            byte_len,
+        })
+    })
+    .await
+    .map_err(|_| AppError::new("file_write_failed", "保存审阅 Markdown 已中断。"))?
+}
+
+/// R12：读取当前仓库的内存态脱敏 Git 活动日志。
+#[tauri::command(rename_all = "camelCase")]
+fn git_activity_log(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+) -> Result<Vec<crate::model::GitActivityEntry>, AppError> {
+    crate::git::activity::git_activity_log(state.inner(), &path)
+}
+
+/// R12：清空当前仓库的内存态 Git 活动日志。
+#[tauri::command(rename_all = "camelCase")]
+fn clear_git_activity_log(state: State<'_, Arc<Backend>>, path: String) -> Result<(), AppError> {
+    crate::git::activity::clear_git_activity_log(state.inner(), &path)
 }
 
 #[derive(serde::Serialize)]
@@ -4173,6 +4930,245 @@ two
         )
         .expect_err("prepare on non-repository");
         assert!(error.contains("不是 Git 仓库"), "{error}");
+        backend.watches.stop();
+    }
+
+    #[test]
+    fn core_git_enhancement_ipc_and_controlled_file_io_work_without_fs_plugin() {
+        let fixture = crate::test_support::git_fixture("ipc-enhancements");
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "first"]);
+        fs::write(repo.join("a.txt"), "one\ntwo-changed\n").unwrap();
+
+        let backend = Arc::new(fixture.backend());
+        let temps = Arc::new(crate::external_tools::ExternalDiffTemps::default());
+        let app = tauri::test::mock_builder()
+            .manage(Arc::clone(&backend))
+            .manage(Arc::clone(&temps))
+            .invoke_handler(tauri::generate_handler![
+                super::get_settings,
+                super::open_repository,
+                super::reset_preview,
+                super::commit_template,
+                super::resolve_revision,
+                super::line_history,
+                super::export_patch,
+                super::read_patch_file,
+                super::apply_patch_preview,
+                super::apply_patch,
+                super::git_config_list,
+                super::git_config_set,
+                super::git_config_unset,
+                super::detect_external_tools,
+                super::set_external_tools,
+                super::save_review_markdown,
+                super::git_activity_log,
+                super::clear_git_activity_log,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let settings = invoke(&window, "get_settings", serde_json::json!({})).expect("settings");
+        assert!(settings.get("externalTools").is_some());
+
+        let repo_path = repo_key(&crate::git::ops::canonical_existing(&repo).unwrap());
+        let opened = invoke(
+            &window,
+            "open_repository",
+            serde_json::json!({ "path": repo_path, "requestId": 100 }),
+        )
+        .expect("open");
+        let generation = opened["generation"].as_u64().unwrap();
+
+        // camelCase 校验：snake_case 必须被拒绝
+        let bad_case = invoke(
+            &window,
+            "reset_preview",
+            serde_json::json!({ "path": repo_path, "target": "HEAD", "generation": generation, "request_id": 101 }),
+        )
+        .expect_err("snake_case");
+        assert!(bad_case.contains("requestId"), "{bad_case}");
+
+        let preview = invoke(
+            &window,
+            "reset_preview",
+            serde_json::json!({ "path": repo_path, "target": "HEAD", "generation": generation, "requestId": 101 }),
+        )
+        .expect("reset_preview");
+        assert_eq!(preview["canReset"], true);
+
+        let resolved = invoke(
+            &window,
+            "resolve_revision",
+            serde_json::json!({ "path": repo_path, "rev": "HEAD", "generation": generation, "requestId": 102 }),
+        )
+        .expect("resolve_revision");
+        assert_eq!(resolved["summary"], "first");
+
+        let line_hist = invoke(
+            &window,
+            "line_history",
+            serde_json::json!({
+                "path": repo_path,
+                "filePath": "a.txt",
+                "startLine": 1,
+                "endLine": 2,
+                "generation": generation,
+                "requestId": 103
+            }),
+        )
+        .expect("line_history");
+        assert_eq!(line_hist["entries"].as_array().unwrap().len(), 1);
+
+        // R7: export_patch 原子写出 + read_patch_file 校验
+        let patch_dest = fixture.path().join("exported.patch");
+        let exported = invoke(
+            &window,
+            "export_patch",
+            serde_json::json!({
+                "path": repo_path,
+                "source": { "kind": "worktree", "paths": ["a.txt"], "stagedOnly": false },
+                "destPath": repo_key(&patch_dest),
+                "generation": generation,
+                "requestId": 104
+            }),
+        )
+        .expect("export_patch");
+        assert!(exported["patchText"].as_str().unwrap().contains("+two-changed"));
+        assert!(patch_dest.is_file());
+
+        let read_back = invoke(
+            &window,
+            "read_patch_file",
+            serde_json::json!({ "filePath": repo_key(&patch_dest) }),
+        )
+        .expect("read_patch_file");
+        assert_eq!(read_back["content"], exported["patchText"]);
+
+        // read_patch_file 拒绝目录、二进制 NUL 与 > 4 MiB 超限文件
+        let dir_err = invoke(
+            &window,
+            "read_patch_file",
+            serde_json::json!({ "filePath": repo_key(fixture.path()) }),
+        )
+        .expect_err("directory rejected");
+        assert!(dir_err.contains("patch_not_file"), "{dir_err}");
+
+        let bin_patch = fixture.path().join("bin.patch");
+        fs::write(&bin_patch, b"diff\0binary").unwrap();
+        let bin_err = invoke(
+            &window,
+            "read_patch_file",
+            serde_json::json!({ "filePath": repo_key(&bin_patch) }),
+        )
+        .expect_err("binary rejected");
+        assert!(bin_err.contains("patch_binary"), "{bin_err}");
+
+        let huge_patch = fixture.path().join("huge.patch");
+        fs::write(&huge_patch, vec![b'a'; crate::git::patch::MAX_PATCH_BYTES + 1]).unwrap();
+        let huge_err = invoke(
+            &window,
+            "read_patch_file",
+            serde_json::json!({ "filePath": repo_key(&huge_patch) }),
+        )
+        .expect_err("oversized rejected");
+        assert!(huge_err.contains("patch_too_large"), "{huge_err}");
+
+        // R11: save_review_markdown 原子写出 + 拒绝目录与 NUL
+        let md_dest = fixture.path().join("review.md");
+        let saved_md = invoke(
+            &window,
+            "save_review_markdown",
+            serde_json::json!({ "filePath": repo_key(&md_dest), "content": "# Review\n- Looks good\n" }),
+        )
+        .expect("save_review_markdown");
+        assert_eq!(fs::read_to_string(&md_dest).unwrap(), "# Review\n- Looks good\n");
+        assert_eq!(saved_md["byteLen"], "# Review\n- Looks good\n".len() as u64);
+
+        let nul_md_err = invoke(
+            &window,
+            "save_review_markdown",
+            serde_json::json!({ "filePath": repo_key(&md_dest), "content": "bad\0md" }),
+        )
+        .expect_err("nul rejected");
+        assert!(nul_md_err.contains("invalid_content"), "{nul_md_err}");
+
+        // R8: git_config_list / set / unset
+        let set_cfg = invoke(
+            &window,
+            "git_config_set",
+            serde_json::json!({
+                "path": repo_path,
+                "scope": "local",
+                "key": "user.name",
+                "value": "IPC User",
+                "generation": generation,
+                "requestId": 105
+            }),
+        )
+        .expect("git_config_set");
+        let gen2 = set_cfg["generation"].as_u64().unwrap();
+        let entry = set_cfg["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == "user.name")
+            .unwrap();
+        assert_eq!(entry["localValue"], "IPC User");
+
+        let unset_cfg = invoke(
+            &window,
+            "git_config_unset",
+            serde_json::json!({
+                "path": repo_path,
+                "scope": "local",
+                "key": "user.name",
+                "generation": gen2,
+                "requestId": 106
+            }),
+        )
+        .expect("git_config_unset");
+        let entry_after = unset_cfg["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == "user.name")
+            .unwrap();
+        assert!(entry_after["localValue"].is_null());
+
+        // R12: git_activity_log & clear_git_activity_log
+        let log = invoke(
+            &window,
+            "git_activity_log",
+            serde_json::json!({ "path": repo_path }),
+        )
+        .expect("git_activity_log");
+        assert!(!log.as_array().unwrap().is_empty());
+        invoke(
+            &window,
+            "clear_git_activity_log",
+            serde_json::json!({ "path": repo_path }),
+        )
+        .expect("clear_git_activity_log");
+        let log_empty = invoke(
+            &window,
+            "git_activity_log",
+            serde_json::json!({ "path": repo_path }),
+        )
+        .expect("git_activity_log empty");
+        assert!(log_empty.as_array().unwrap().is_empty());
+
+        // R9: detect_external_tools
+        let detected = invoke(&window, "detect_external_tools", serde_json::json!({}))
+            .expect("detect_external_tools");
+        assert!(detected.is_array());
+
         backend.watches.stop();
     }
 }

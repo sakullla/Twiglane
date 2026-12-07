@@ -112,6 +112,8 @@ pub struct AppSettings {
     pub change_requests_enabled: bool,
     /// 终端默认类型与字号。
     pub terminal: TerminalPrefs,
+    /// 外部工具配置（仅本地仓库）。
+    pub external_tools: crate::model::ExternalToolsConfig,
     pub remote_recent: Vec<crate::state::RemoteRecentRepo>,
     pub remote_project_hosts: Vec<crate::state::RemoteProjectHost>,
 }
@@ -133,6 +135,7 @@ pub async fn get_settings(backend: &Backend) -> Result<AppSettings, AppError> {
         files_view: snapshot.files_view,
         change_requests_enabled: snapshot.change_requests_enabled,
         terminal: snapshot.terminal,
+        external_tools: snapshot.external_tools,
         remote_recent: snapshot.remote_recent,
         remote_project_hosts: snapshot.remote_project_hosts,
     })

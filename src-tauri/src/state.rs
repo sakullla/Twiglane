@@ -231,6 +231,9 @@ pub struct Persisted {
     /// 记住的自建 GitLab 实例（按远程主机）；旧设置文件缺省为空。
     #[serde(default)]
     pub gitlab_instances: Vec<GitLabInstanceEntry>,
+    /// 外部工具配置（仅本地仓库使用）；旧设置文件缺省为空。
+    #[serde(default)]
+    pub external_tools: crate::model::ExternalToolsConfig,
 }
 
 impl Default for Persisted {
@@ -254,6 +257,7 @@ impl Default for Persisted {
             workspaces: Vec::new(),
             remote_ssh: RemoteSsh::default(),
             gitlab_instances: Vec::new(),
+            external_tools: crate::model::ExternalToolsConfig::default(),
         }
     }
 }
@@ -592,6 +596,18 @@ impl AppStore {
         let saved = prefs.clone();
         self.update(|data| {
             data.terminal = prefs;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    pub fn set_external_tools(
+        &self,
+        config: crate::model::ExternalToolsConfig,
+    ) -> Result<crate::model::ExternalToolsConfig, AppError> {
+        let saved = config.clone();
+        self.update(|data| {
+            data.external_tools = config;
             Ok(())
         })?;
         Ok(saved)

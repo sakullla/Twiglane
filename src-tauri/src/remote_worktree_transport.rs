@@ -321,7 +321,7 @@ impl AgentTransport {
         frame.insert("op".into(), Value::String(op.into()));
         let large_reply = self.protocol == 2 && matches!(
             op, "fileContent" | "filePreview" | "document" | "documentResource"
-                | "documentRemoteImage" | "editSnapshot" | "editSave"
+                | "documentRemoteImage" | "editSnapshot" | "editSave" | "exportPatch"
         );
         if large_reply {
             frame.insert("largeFileResponse".into(), Value::Bool(true));

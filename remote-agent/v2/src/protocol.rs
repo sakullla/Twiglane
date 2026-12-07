@@ -175,6 +175,26 @@ pub const CAPABILITIES: &[&str] = &[
     "terminalResize",
     "terminalRestart",
     "terminalClose",
+    // 核心 Git 短板补齐与体验增强（R1–R8、R12，可选能力）
+    "resetPreview",
+    "resetBranch",
+    "stashBranch",
+    "commitTemplate",
+    "lineHistory",
+    "resolveRevision",
+    "deleteRemoteTag",
+    "worktreePrunePreview",
+    "worktreePrune",
+    "lockWorktree",
+    "unlockWorktree",
+    "exportPatch",
+    "applyPatchPreview",
+    "applyPatch",
+    "gitConfigList",
+    "gitConfigSet",
+    "gitConfigUnset",
+    "gitActivityLog",
+    "clearGitActivityLog",
 ];
 
 pub struct Request {

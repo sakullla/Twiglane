@@ -16,14 +16,17 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::error::{AppError, SyncEffect};
 use crate::events::{self, ChangeFeed};
+use crate::git::activity;
 use crate::git::changes;
 use crate::git::command::common_dir_command;
+use crate::git::config;
 use crate::git::document::{self, DocumentSource};
 use crate::git::files::{self, DeleteMode, RepositoryCreateEntryKind};
 use crate::git::gate::RepoWriteLock;
 use crate::git::heads;
-use crate::git::history::{self, HistoryRequest};
+use crate::git::history::{self, HistoryOptions, HistoryRequest};
 use crate::git::ops::{self, Backend, RepoState};
+use crate::git::patch as patch_ops;
 use crate::git::rebase_editor;
 use crate::git::reflog;
 use crate::git::resolve;
@@ -34,7 +37,10 @@ use crate::git::tags;
 use crate::git::task;
 use crate::git::worktree as worktree_ops;
 use crate::identity::{git_path, worktree_changed, WorktreeIdentity};
-use crate::model::{DiffLineSelection, RepositorySearchScope, TaskReview};
+use crate::model::{
+    CommitOptions, DiffLineSelection, GitConfigScope, PatchApplyMode, PatchExportSource,
+    RepositorySearchScope, ResetMode, StashOptions, TaskReview, WorktreeCreateMode,
+};
 use crate::protocol::{self, Request, CAPABILITIES, MAX_IN_FLIGHT, MAX_REQUEST_BYTES, PROTOCOL};
 use crate::pty::{self, FrameEvents};
 use crate::receipts::{Receipt, ReceiptStore, COMPLETED, FAILED, PARTIAL};
@@ -165,6 +171,16 @@ enum WriteOp {
     CopyEntry,
     MoveEntry,
     DeleteEntries,
+    // 核心 Git 短板补齐与体验增强（R1–R8）：可选写入能力，带跨进程写锁与回执。
+    ResetBranch,
+    StashBranch,
+    DeleteRemoteTag,
+    WorktreePrune,
+    LockWorktree,
+    UnlockWorktree,
+    ApplyPatch,
+    GitConfigSet,
+    GitConfigUnset,
 }
 
 /// 全部写入操作：`parse` 与 `name` 用同一份清单，避免协议名和执行分支各记一份。
@@ -228,6 +244,15 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::CopyEntry,
     WriteOp::MoveEntry,
     WriteOp::DeleteEntries,
+    WriteOp::ResetBranch,
+    WriteOp::StashBranch,
+    WriteOp::DeleteRemoteTag,
+    WriteOp::WorktreePrune,
+    WriteOp::LockWorktree,
+    WriteOp::UnlockWorktree,
+    WriteOp::ApplyPatch,
+    WriteOp::GitConfigSet,
+    WriteOp::GitConfigUnset,
 ];
 
 impl WriteOp {
@@ -248,6 +273,7 @@ impl WriteOp {
                 | Self::PublishBranch
                 | Self::DeleteRemoteBranch
                 | Self::TagPush
+                | Self::DeleteRemoteTag
                 // 顺手删除远程分支会 push --delete：取消要能停掉这条远程命令。
                 | Self::WorktreeRemoveWithBranches
         )
@@ -314,6 +340,15 @@ impl WriteOp {
             Self::CopyEntry => "copyEntry",
             Self::MoveEntry => "moveEntry",
             Self::DeleteEntries => "deleteEntries",
+            Self::ResetBranch => "resetBranch",
+            Self::StashBranch => "stashBranch",
+            Self::DeleteRemoteTag => "deleteRemoteTag",
+            Self::WorktreePrune => "worktreePrune",
+            Self::LockWorktree => "lockWorktree",
+            Self::UnlockWorktree => "unlockWorktree",
+            Self::ApplyPatch => "applyPatch",
+            Self::GitConfigSet => "gitConfigSet",
+            Self::GitConfigUnset => "gitConfigUnset",
         }
     }
 
@@ -556,7 +591,7 @@ impl Context {
             let id = request.id.clone();
             let limit = file_response_limit(&request);
             let result = if matches!(request.op.as_str(), "listDirectory" | "directory" | "fileContent" | "filePreview" | "fileCopy" | "projectCandidates"
-                | "document" | "documentResource" | "documentRemoteImage" | "pathSearch" | "contentSearch" | "editSnapshot")
+                | "document" | "documentResource" | "documentRemoteImage" | "pathSearch" | "contentSearch" | "editSnapshot" | "history" | "lineHistory")
             {
                 tokio::select! {
                     biased;
@@ -645,6 +680,17 @@ impl Context {
             "stashFileDiff" => self.stash_file_diff(&request.fields, cancel).await,
             "worktreeBranchPlan" => self.worktree_branch_plan(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
+            // 核心 Git 短板补齐与体验增强（R1–R8、R12）只读入口。
+            "resetPreview" => self.reset_preview(&request.fields, cancel).await,
+            "commitTemplate" => self.commit_template(&request.fields, cancel).await,
+            "lineHistory" => self.line_history(&request.fields, cancel).await,
+            "resolveRevision" => self.resolve_revision(&request.fields, cancel).await,
+            "worktreePrunePreview" => self.worktree_prune_preview(&request.fields, cancel).await,
+            "exportPatch" => self.export_patch(&request.fields, cancel).await,
+            "applyPatchPreview" => self.apply_patch_preview(&request.fields, cancel).await,
+            "gitConfigList" => self.git_config_list(&request.fields, cancel).await,
+            "gitActivityLog" => self.git_activity_log(&request.fields),
+            "clearGitActivityLog" => self.clear_git_activity_log(&request.fields),
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1078,12 +1124,14 @@ impl Context {
     ) -> Result<Value, AppError> {
         let session = self.repo_session(fields).await?;
         let request = history_request(fields)?;
+        let options = history_options(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let page = history::history_page(
+        let page = history::history_page_with_options(
             &self.backend,
             &session.key,
             &request,
+            &options,
             generation,
             internal_request_id(),
         )
@@ -1328,21 +1376,205 @@ impl Context {
         cancel: &AtomicBool,
     ) -> Result<Value, AppError> {
         let session = self.repo_session(fields).await?;
-        let include_untracked = field(fields, "includeUntracked")
-            .map(|value| value.as_bool().unwrap_or(true))
-            .unwrap_or(true);
+        let options = stash_options(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let state = history::stash_state(
+        let state = history::stash_state_with_options(
             &self.backend,
             &session.key,
-            include_untracked,
+            &options,
             generation,
             internal_request_id(),
         )
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "stash": state }))
+    }
+
+    async fn reset_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let target = string_field(fields, "target")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = resolve::reset_preview(
+            &self.backend,
+            &session.key,
+            &target,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    async fn commit_template(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let template = config::commit_template(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "template": template }))
+    }
+
+    async fn line_history(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let file_path = string_field(fields, "path")?;
+        let start_line = optional_u64_field(fields, "startLine")?
+            .ok_or_else(|| AppError::new("invalid_request", "缺少字段 startLine。"))?
+            as u32;
+        let end_line = optional_u64_field(fields, "endLine")?
+            .ok_or_else(|| AppError::new("invalid_request", "缺少字段 endLine。"))?
+            as u32;
+        let rev = optional_text_field(fields, "rev")?;
+        let limit = optional_u64_field(fields, "limit")?.map(|v| v as u32);
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let result = history::line_history(
+            &self.backend,
+            &session.key,
+            &file_path,
+            start_line,
+            end_line,
+            rev.as_deref(),
+            limit,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "lineHistory": result }))
+    }
+
+    async fn resolve_revision(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let rev = string_field(fields, "rev")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let resolved = history::resolve_revision(
+            &self.backend,
+            &session.key,
+            &rev,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "revision": resolved }))
+    }
+
+    async fn worktree_prune_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = worktree_ops::worktree_prune_preview(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    async fn export_patch(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let source: PatchExportSource = deserialize_field(fields, "source")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let exported = patch_ops::export_patch(
+            &self.backend,
+            &session.key,
+            &source,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "patch": exported }))
+    }
+
+    async fn apply_patch_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let patch_text = raw_text_field(fields, "patchText")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = patch_ops::apply_patch_preview(
+            &self.backend,
+            &session.key,
+            &patch_text,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    async fn git_config_list(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let snapshot = config::git_config_list(
+            &self.backend,
+            Some(&session.key),
+            Some(generation),
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "config": snapshot }))
+    }
+
+    fn git_activity_log(&self, fields: &Map<String, Value>) -> Result<Value, AppError> {
+        let session = self.session(fields)?;
+        let entries = activity::git_activity_log(&self.backend, &session.key)?;
+        Ok(json!({ "repo": session.key, "entries": entries }))
+    }
+
+    fn clear_git_activity_log(&self, fields: &Map<String, Value>) -> Result<Value, AppError> {
+        let session = self.session(fields)?;
+        activity::clear_git_activity_log(&self.backend, &session.key)?;
+        Ok(json!({ "repo": session.key, "cleared": true }))
     }
 
     /// 合并预览：只读，供危险操作确认界面显示将要发生的变化。
@@ -1815,9 +2047,10 @@ impl Context {
         let context = optional_u64_field(fields, "context")?
             .map(|context| (context as u32).min(MAX_CONTEXT))
             .unwrap_or(3);
+        let as_text = bool_field(fields, "asText");
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let diff = history::compare_file_diff(
+        let diff = history::compare_file_diff_with_text(
             &self.backend,
             &session.key,
             &base,
@@ -1828,6 +2061,7 @@ impl Context {
             offset,
             limit,
             context,
+            as_text,
         )
         .await?;
         check_cancel(cancel)?;
@@ -2718,8 +2952,21 @@ impl Context {
                         "提交说明过长，未创建提交。",
                     ));
                 }
-                let result =
-                    changes::commit_index(backend, path, &message, generation, request_id).await?;
+                let options: CommitOptions = match field(fields, "options") {
+                    None => CommitOptions::default(),
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                        AppError::new("invalid_request", "字段 options 的形状无效。")
+                    })?,
+                };
+                let result = changes::commit_index_with_options(
+                    backend,
+                    path,
+                    &message,
+                    &options,
+                    generation,
+                    request_id,
+                )
+                .await?;
                 Ok(("commit".to_string(), to_value(result)?))
             }
             WriteOp::BranchCreate => {
@@ -2816,12 +3063,14 @@ impl Context {
                 let name = string_field(fields, "name")?;
                 let target = string_field(fields, "target")?;
                 let message = optional_text_field(fields, "message")?.unwrap_or_default();
-                let state = tags::create_tag(
+                let sign = bool_field(fields, "sign");
+                let state = tags::create_tag_with_options(
                     backend,
                     path,
                     &name,
                     &target,
                     &message,
+                    sign,
                     generation,
                     request_id,
                 )
@@ -2845,13 +3094,33 @@ impl Context {
             WriteOp::TagPush => {
                 let remote = string_field(fields, "remote")?;
                 let name = string_field(fields, "name")?;
-                let state = tags::push_tag(
+                let state = tags::push_tag_with_credential(
                     backend,
                     path,
                     &remote,
                     &name,
                     generation,
                     request_id,
+                    credential_field(fields)?.as_ref(),
+                )
+                .await?;
+                Ok(("tags".to_string(), to_value(state)?))
+            }
+            WriteOp::DeleteRemoteTag => {
+                let remote = string_field(fields, "remote")?;
+                let name = string_field(fields, "name")?;
+                let delete_local = bool_field(fields, "deleteLocal");
+                let confirm = bool_field(fields, "confirm");
+                let state = tags::delete_remote_tag(
+                    backend,
+                    path,
+                    &remote,
+                    &name,
+                    delete_local,
+                    confirm,
+                    generation,
+                    request_id,
+                    credential_field(fields)?.as_ref(),
                 )
                 .await?;
                 Ok(("tags".to_string(), to_value(state)?))
@@ -3009,15 +3278,27 @@ impl Context {
                 Ok(("branches".to_string(), to_value(state)?))
             }
             WriteOp::StashSave => {
-                let include_untracked = field(fields, "includeUntracked")
-                    .map(|value| value.as_bool().unwrap_or(true))
-                    .unwrap_or(true);
+                let options = stash_options(fields)?;
                 let message = optional_text_field(fields, "message")?.unwrap_or_default();
-                let result = history::save_stash(
+                let result = history::save_stash_with_options(
                     backend,
                     path,
-                    include_untracked,
+                    &options,
                     &message,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("stash".to_string(), to_value(result)?))
+            }
+            WriteOp::StashBranch => {
+                let oid = string_field(fields, "oid")?;
+                let branch_name = string_field(fields, "branchName")?;
+                let result = history::stash_branch(
+                    backend,
+                    path,
+                    &oid,
+                    &branch_name,
                     generation,
                     request_id,
                 )
@@ -3236,15 +3517,124 @@ impl Context {
                 Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::WorktreeCreate => {
-                let name = string_field(fields, "name")?;
+                let mode: WorktreeCreateMode = match field(fields, "mode") {
+                    None => WorktreeCreateMode::NewBranch,
+                    Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                        AppError::new("invalid_request", "字段 mode 的形状无效。")
+                    })?,
+                };
+                let name = optional_text_field(fields, "name")?;
                 let start = string_field(fields, "start")?;
                 let parent = string_field(fields, "parent")?;
                 let directory = string_field(fields, "directory")?;
-                let created = sync::create_worktree(
-                    backend, path, &name, &start, &parent, &directory, generation, request_id,
+                let created = sync::create_worktree_with_mode(
+                    backend,
+                    path,
+                    mode,
+                    name.as_deref(),
+                    &start,
+                    &parent,
+                    &directory,
+                    generation,
+                    request_id,
                 )
                 .await?;
                 Ok(("worktree".to_string(), to_value(created)?))
+            }
+            WriteOp::WorktreePrune => {
+                let pruned =
+                    worktree_ops::worktree_prune(backend, path, generation, request_id).await?;
+                Ok(("prune".to_string(), to_value(pruned)?))
+            }
+            WriteOp::LockWorktree => {
+                let target_path = string_field(fields, "targetPath")?;
+                let reason = optional_text_field(fields, "reason")?;
+                let result = worktree_ops::lock_worktree(
+                    backend,
+                    path,
+                    &target_path,
+                    reason.as_deref(),
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("lock".to_string(), to_value(result)?))
+            }
+            WriteOp::UnlockWorktree => {
+                let target_path = string_field(fields, "targetPath")?;
+                let result = worktree_ops::unlock_worktree(
+                    backend,
+                    path,
+                    &target_path,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("lock".to_string(), to_value(result)?))
+            }
+            WriteOp::ResetBranch => {
+                let target = string_field(fields, "target")?;
+                let mode: ResetMode = deserialize_field(fields, "mode")?;
+                let expected_branch = string_field(fields, "expectedBranch")?;
+                let expected_head = string_field(fields, "expectedHead")?;
+                let confirm_dirty_hard = bool_field(fields, "confirmDirtyHard");
+                let result = resolve::reset_branch(
+                    backend,
+                    path,
+                    &target,
+                    mode,
+                    &expected_branch,
+                    &expected_head,
+                    confirm_dirty_hard,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("reset".to_string(), to_value(result)?))
+            }
+            WriteOp::ApplyPatch => {
+                let patch_text = raw_text_field(fields, "patchText")?;
+                let mode: PatchApplyMode = deserialize_field(fields, "mode")?;
+                let result = patch_ops::apply_patch(
+                    backend,
+                    path,
+                    &patch_text,
+                    mode,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("patch".to_string(), to_value(result)?))
+            }
+            WriteOp::GitConfigSet => {
+                let scope: GitConfigScope = deserialize_field(fields, "scope")?;
+                let key = string_field(fields, "key")?;
+                let value = optional_text_field(fields, "value")?.unwrap_or_default();
+                let snapshot = config::git_config_set(
+                    backend,
+                    Some(path),
+                    scope,
+                    &key,
+                    &value,
+                    Some(generation),
+                    request_id,
+                )
+                .await?;
+                Ok(("config".to_string(), to_value(snapshot)?))
+            }
+            WriteOp::GitConfigUnset => {
+                let scope: GitConfigScope = deserialize_field(fields, "scope")?;
+                let key = string_field(fields, "key")?;
+                let snapshot = config::git_config_unset(
+                    backend,
+                    Some(path),
+                    scope,
+                    &key,
+                    Some(generation),
+                    request_id,
+                )
+                .await?;
+                Ok(("config".to_string(), to_value(snapshot)?))
             }
             // 分支计划、删除工作区、远程与本地分支几段共享实现的 future 都很大：单独装箱，
             // 不把它们并进 execute 的状态机（调试构建下会撑爆工作线程的栈）。
@@ -3579,7 +3969,7 @@ fn file_response_limit(request: &Request) -> usize {
         && matches!(
             request.op.as_str(),
             "fileContent" | "filePreview" | "document" | "documentResource"
-                | "documentRemoteImage" | "editSnapshot" | "editSave"
+                | "documentRemoteImage" | "editSnapshot" | "editSave" | "exportPatch"
         )
     {
         protocol::MAX_FILE_RESPONSE_BYTES
@@ -3850,8 +4240,24 @@ fn optional_lines(
     Ok(Some(lines))
 }
 /// 握手声明的可选特性（不是 op，不进 capabilities）。
-/// `syncCredential`：同步类写入接受一次性 `credential` 字段，认证失败的错误带 `authTarget`。
-pub const AGENT_FEATURES: &[&str] = &["syncCredential"];
+/// - `syncCredential`：同步类写入接受一次性 `credential` 字段，认证失败的错误带 `authTarget`。
+/// - `mergeSquash`：`mergeStart` 支持 `mode: "squash"` 及 `SQUASH_MSG` 冲突中止闭环。
+/// - `stashOptions`：`stashState`/`stashSave` 支持 `stagedOnly`/`keepIndex`/`paths` 精细化暂存。
+/// - `commitOptions`：`commit` 支持 `options`（`--signoff`/GPG 签名/`--allow-empty`/`--no-verify`）。
+/// - `historyAdvanced`：`history` 支持 Pickaxe/正则/大小写/拓扑筛选，`compareFileDiff` 支持 `asText`。
+/// - `tagSignAuth`：`tagCreate` 支持 `sign`，`tagPush` 支持一次性 `credential`。
+/// - `worktreeModes`：`worktreeCreate` 支持 `existing-branch` / `detach` 模式。
+/// - `activityLog`：支持每仓脱敏内存态 Git 活动日志读取与清空。
+pub const AGENT_FEATURES: &[&str] = &[
+    "syncCredential",
+    "mergeSquash",
+    "stashOptions",
+    "commitOptions",
+    "historyAdvanced",
+    "tagSignAuth",
+    "worktreeModes",
+    "activityLog",
+];
 
 /// 同步类写入的一次性 HTTP(S) 凭据字段。只在这一次 Git 进程的环境变量里使用，
 /// 不进回执、请求摘要或日志。
@@ -3903,6 +4309,35 @@ fn history_request(fields: &Map<String, Value>) -> Result<HistoryRequest, AppErr
         since: optional_i64_field(fields, "since")?,
         until: optional_i64_field(fields, "until")?,
         path: optional_text_field(fields, "pathFilter")?.unwrap_or_default(),
+    })
+}
+
+fn history_options(fields: &Map<String, Value>) -> Result<HistoryOptions, AppError> {
+    Ok(HistoryOptions {
+        pickaxe: optional_text_field(fields, "pickaxe")?.filter(|value| !value.is_empty()),
+        pickaxe_regex: bool_field(fields, "pickaxeRegex"),
+        grep_regex: bool_field(fields, "grepRegex"),
+        case_sensitive: bool_field(fields, "caseSensitive"),
+        first_parent: bool_field(fields, "firstParent"),
+        no_merges: bool_field(fields, "noMerges"),
+    })
+}
+
+fn stash_options(fields: &Map<String, Value>) -> Result<StashOptions, AppError> {
+    let include_untracked = field(fields, "includeUntracked")
+        .map(|value| value.as_bool().unwrap_or(true))
+        .unwrap_or(true);
+    let staged_only = bool_field(fields, "stagedOnly");
+    let keep_index = bool_field(fields, "keepIndex");
+    let paths = match field(fields, "paths") {
+        None => Vec::new(),
+        Some(_) => string_list_field(fields, "paths")?,
+    };
+    Ok(StashOptions {
+        include_untracked,
+        staged_only,
+        keep_index,
+        paths,
     })
 }
 

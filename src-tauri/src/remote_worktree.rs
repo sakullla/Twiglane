@@ -323,6 +323,9 @@ struct Session {
     /// 远端组件是否在握手 `features` 里声明了 `syncCredential`：同步写入接受一次性凭据、
     /// 认证失败带 `authTarget`。没有声明时不转发凭据，也不让界面弹出就地登录。
     sync_credential: bool,
+    /// 远端组件在握手时声明的全部能力与细粒度特性，供桌面桥接门禁与前端功能降级使用。
+    capabilities: Vec<String>,
+    features: Vec<String>,
     /// 实际使用的组件版本（v1 为 `v1`，v2 为清单/握手给出的版本）。
     agent_version: String,
     /// v2 写入令牌：open/status/diff 都会刷新，写入必须带最新值。v1 会话始终为空。
@@ -373,6 +376,10 @@ impl Session {
 
     fn protocol(&self) -> u32 {
         self.agent.protocol()
+    }
+
+    fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|item| item == feature)
     }
 
     /// 写入/读取请求的版本上下文。v1 用字符串 `generation`；v2 只认数字 generation
@@ -1456,6 +1463,16 @@ async fn connect_planned(
     }
     let hunk_stageable = capabilities.iter().any(|cap| cap.as_str() == Some("patch"));
     let sync_credential = agent_supports_sync_credential(&hello);
+    let capabilities_list: Vec<String> = capabilities
+        .iter()
+        .filter_map(|cap| cap.as_str().map(str::to_owned))
+        .collect();
+    let features_list: Vec<String> = hello["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|feature| feature.as_str().map(str::to_owned))
+        .collect();
     let session = Session {
         review_id: request.review_id.clone(),
         peer_revision: plan.peer_revision,
@@ -1478,6 +1495,8 @@ async fn connect_planned(
         baseline: request.baseline.clone(),
         hunk_stageable,
         sync_credential,
+        capabilities: capabilities_list,
+        features: features_list,
         agent_version: plan.artifact.version,
         state_token: Mutex::default(),
         _session_dir: session_dir,
@@ -1793,6 +1812,8 @@ pub async fn remote_worktree_open(
         host: session.target.name.clone(),
     }).err().map(|error| error.message);
     let agent_version = session.agent_version.clone();
+    let capabilities = session.capabilities.clone();
+    let features = session.features.clone();
     let review_outcome = session.review_id.as_deref()
         .and_then(|id| state.reviews.lock().unwrap().latest(id))
         .map(review::Outcome::name);
@@ -1815,6 +1836,8 @@ pub async fn remote_worktree_open(
         "protocol":protocol,
         "events":protocol == 2,
         "agentVersion":agent_version,
+        "capabilities":capabilities,
+        "features":features,
         "reviewOutcome":review_outcome,
     }))
 }
@@ -2290,6 +2313,8 @@ pub async fn remote_worktree_reconnect(
         "protocol":protocol,
         "events":protocol == 2,
         "agentVersion":session.agent_version,
+        "capabilities":session.capabilities,
+        "features":session.features,
     }))
 }
 
@@ -2541,6 +2566,17 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "pathSearch",
     "contentSearch",
     "editSnapshot",
+    // 核心 Git 短板补齐与体验增强（R1–R8、R12）只读 op
+    "resetPreview",
+    "commitTemplate",
+    "lineHistory",
+    "resolveRevision",
+    "worktreePrunePreview",
+    "exportPatch",
+    "applyPatchPreview",
+    "gitConfigList",
+    "gitActivityLog",
+    "clearGitActivityLog",
 ];
 
 /// 写入 op：每类写入自成一类回执，因此 op 名原样进入 journal，不作为「同类」合并。
@@ -2602,6 +2638,16 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "copyEntry",
     "moveEntry",
     "deleteEntries",
+    // 核心 Git 短板补齐与体验增强（R1–R8）写入 op
+    "resetBranch",
+    "stashBranch",
+    "deleteRemoteTag",
+    "worktreePrune",
+    "lockWorktree",
+    "unlockWorktree",
+    "applyPatch",
+    "gitConfigSet",
+    "gitConfigUnset",
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
@@ -2632,6 +2678,26 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "worktreeCreate",
     "worktreeBranchPlan",
     "worktreeRemoveWithBranches",
+    // 核心 Git 短板补齐与体验增强（R1–R8、R12）：旧组件没有也能打开仓库，调用时提示升级。
+    "resetPreview",
+    "resetBranch",
+    "stashBranch",
+    "commitTemplate",
+    "lineHistory",
+    "resolveRevision",
+    "deleteRemoteTag",
+    "worktreePrunePreview",
+    "worktreePrune",
+    "lockWorktree",
+    "unlockWorktree",
+    "exportPatch",
+    "applyPatchPreview",
+    "applyPatch",
+    "gitConfigList",
+    "gitConfigSet",
+    "gitConfigUnset",
+    "gitActivityLog",
+    "clearGitActivityLog",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2648,6 +2714,7 @@ fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
 const FILE_READ_OPS: &[&str] = &[
     "directory", "fileContent", "filePreview", "document", "documentResource",
     "documentRemoteImage", "pathSearch", "contentSearch", "editSnapshot", "projectCandidates",
+    "history", "lineHistory",
 ];
 const TERMINAL_OPS: &[&str] = &[
     "terminalProfiles", "terminalList", "terminalCreate", "terminalAttach",
@@ -2733,6 +2800,7 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
     let kind = bridge_kind(&request.op)?;
     let fields = bridge_fields(&session, &request)?;
     check_sync_credential(&session, &fields)?;
+    check_bridge_features(&session, &request.op, &fields)?;
     if let Some(id) = &session.review_id {
         state
             .reviews
@@ -2751,7 +2819,7 @@ async fn bridge_call(state: &RemoteWorktrees, request: CallRequest) -> Result<Va
             if !FILE_READ_OPS.contains(&request.op.as_str()) {
                 return Err(AppError::new("invalid_request", "这个操作不能作为文件读取取消。"));
             }
-            return session.agent.rpc_read(&request.op, fields, id).await;
+            return optional_unsupported(&request.op, session.agent.rpc_read(&request.op, fields, id).await);
         }
         let id = fields["sessionId"].as_str().map(str::to_owned);
         let result = optional_unsupported(&request.op, session.agent.rpc(&request.op, fields).await)?;
@@ -2877,6 +2945,38 @@ pub async fn remote_worktree_call(
                 if let Some(path) = path {
                     let _ = backend.store.forget_remote_recent(&target, &path);
                 }
+            }
+            Ok(result)
+        }
+        "exportPatch" => {
+            // SSH 远端导出补丁并保存至本机文件：先在桌面校验目标路径、剥离 destPath，
+            // 从远端取回补丁文本后再由桌面端经 atomic_write 落盘。
+            let dest_path = request
+                .fields
+                .as_object_mut()
+                .and_then(|map| map.remove("destPath"))
+                .and_then(|value| value.as_str().map(|s| s.trim().to_owned()))
+                .filter(|path| !path.is_empty());
+            if let Some(target) = dest_path.as_deref() {
+                crate::validate_local_save_path(target)?;
+            }
+            let result = bridge_call(&state, request).await?;
+            if let Some(target) = dest_path {
+                let text = result["patch"]["patchText"]
+                    .as_str()
+                    .ok_or_else(protocol_mismatch)?
+                    .as_bytes()
+                    .to_vec();
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::write_bounded_local_file(
+                        &target,
+                        &text,
+                        crate::git::patch::MAX_PATCH_BYTES,
+                        "补丁文件",
+                    )
+                })
+                .await
+                .map_err(|_| AppError::new("file_write_failed", "保存补丁文件已中断。"))??;
             }
             Ok(result)
         }
@@ -3144,6 +3244,8 @@ pub struct WriteRequest {
     message: Option<String>,
     #[serde(default)]
     push_after: bool,
+    #[serde(default)]
+    options: Option<crate::model::CommitOptions>,
 }
 
 fn unknown(operation_id: &str) -> Value {
@@ -3168,6 +3270,79 @@ fn check_sync_credential(session: &Session, fields: &Value) -> Result<()> {
             "remote_unsupported",
             "当前远端组件不支持在同步时登录，没有执行。请更新远端组件后重试，或在远端主机上配置 Git 凭据助手。",
         ));
+    }
+    Ok(())
+}
+
+/// 既有 op 携带新增语义敏感参数时，必须先核对远端握手声明的细粒度 `features`，
+/// 避免旧版远端组件静默忽略 `--squash`、`--staged`、`-s`、`--no-verify` 等参数。
+fn check_bridge_features(session: &Session, op: &str, fields: &Value) -> Result<()> {
+    let unsupported = |detail: &str| {
+        Err(AppError::new(
+            "remote_unsupported",
+            format!("当前远端组件不支持{detail}，没有执行。请更新远端组件后重试。"),
+        ))
+    };
+    match op {
+        "mergeStart"
+            if fields.get("mode").and_then(Value::as_str) == Some("squash")
+                && !session.has_feature("mergeSquash") =>
+        {
+            return unsupported("压缩合并（Squash）");
+        }
+        "stashState" | "stashSave" => {
+            let uses_advanced = fields.get("stagedOnly").and_then(Value::as_bool) == Some(true)
+                || fields.get("keepIndex").and_then(Value::as_bool) == Some(true)
+                || fields
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| !paths.is_empty());
+            if uses_advanced && !session.has_feature("stashOptions") {
+                return unsupported("精细化暂存选项（局部路径 / --staged / --keep-index）");
+            }
+        }
+        "history" => {
+            let uses_advanced = fields
+                .get("pickaxe")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || fields.get("pickaxeRegex").and_then(Value::as_bool) == Some(true)
+                || fields.get("grepRegex").and_then(Value::as_bool) == Some(true)
+                || fields.get("caseSensitive").and_then(Value::as_bool) == Some(true)
+                || fields.get("firstParent").and_then(Value::as_bool) == Some(true)
+                || fields.get("noMerges").and_then(Value::as_bool) == Some(true);
+            if uses_advanced && !session.has_feature("historyAdvanced") {
+                return unsupported("历史高级检索与拓扑筛选");
+            }
+        }
+        "compareFileDiff"
+            if fields.get("asText").and_then(Value::as_bool) == Some(true)
+                && !session.has_feature("historyAdvanced") =>
+        {
+            return unsupported("按文本查看对比差异");
+        }
+        "tagCreate"
+            if fields.get("sign").and_then(Value::as_bool) == Some(true)
+                && !session.has_feature("tagSignAuth") =>
+        {
+            return unsupported("签名标签（git tag -s）");
+        }
+        "tagPush"
+            if fields.get("credential").is_some_and(|v| !v.is_null())
+                && !session.has_feature("tagSignAuth") =>
+        {
+            return unsupported("标签推送时携带临时凭据");
+        }
+        "worktreeCreate"
+            if fields
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode != "new-branch")
+                && !session.has_feature("worktreeModes") =>
+        {
+            return unsupported("已有分支或游离 HEAD 模式创建附属工作区");
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -3258,6 +3433,45 @@ fn definitive_error(code: &str) -> bool {
             | "unsupported_entry"
             | "invalid_request"
             | "file_path"
+            // R1–R8 新增写入的明确前置校验与拒绝码：表示没有写入或已由 Git 原样中止。
+            | "reset_detached"
+            | "reset_unborn"
+            | "reset_operation"
+            | "reset_target_invalid"
+            | "reset_branch_changed"
+            | "reset_head_changed"
+            | "dirty_hard_confirmation_required"
+            | "reset_failed"
+            | "stash_options_conflict"
+            | "stash_empty"
+            | "stash_conflicts"
+            | "stash_staged_unsupported"
+            | "stash_missing"
+            | "branch_exists"
+            | "invalid_branch_name"
+            | "confirm_required"
+            | "tag_missing"
+            | "tag_duplicate"
+            | "tag_invalid"
+            | "tag_target"
+            | "remote_invalid"
+            | "worktree_branch_in_use"
+            | "worktree_dir_not_empty"
+            | "worktree_locked"
+            | "worktree_not_locked"
+            | "worktree_main_not_lockable"
+            | "worktree_missing"
+            | "worktree_lock_reason_invalid"
+            | "patch_empty"
+            | "patch_too_large"
+            | "patch_path_traversal"
+            | "patch_invalid"
+            | "patch_apply_failed"
+            | "config_key_forbidden"
+            | "config_value_invalid"
+            | "config_secret"
+            | "config_no_repository"
+            | "config_write_failed"
     )
 }
 
@@ -3335,9 +3549,12 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "deleteEntries" => Some("delete"),
         "commit" => Some("commit"),
         "mergeStart" | "mergeComplete" | "mergeAbort" | "resolveConflict" => Some("merge"),
-        "stashSave" | "stashApply" | "stashPop" | "stashDelete" => Some("stash"),
+        "stashSave" | "stashApply" | "stashPop" | "stashDelete" | "stashBranch" => Some("stash"),
+        "tagCreate" | "tagDelete" | "tagPush" | "deleteRemoteTag" => Some("tags"),
         "worktreeCreate" => Some("worktree"),
         "worktreeRemoveWithBranches" => Some("removal"),
+        "worktreePrune" => Some("prune"),
+        "lockWorktree" | "unlockWorktree" => Some("lock"),
         "cherryPick" => Some("cherryPick"),
         "revert" => Some("revert"),
         "undoCommit" => Some("undo"),
@@ -3345,6 +3562,9 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "interactiveRebaseStart" => Some("rebase"),
         "amendCommit" => Some("amend"),
         "discard" => Some("discard"),
+        "resetBranch" => Some("reset"),
+        "applyPatch" => Some("patch"),
+        "gitConfigSet" | "gitConfigUnset" => Some("config"),
         _ => None,
     }
 }
@@ -3425,7 +3645,7 @@ async fn finish_write(
                         ("associateUpstream", Some("fetched")) => ("fetched", "已获取远程引用，上游关联尚未确认。"),
                         ("pull", Some("fetched")) => ("fetched", "已获取远程引用，拉取未全部完成。"),
                         ("resumePush", Some("pushed")) => ("pushed", "原提交已推送，上游跟踪尚未确认。"),
-                        ("push" | "publishBranch" | "pushToRemote" | "forcePushWithLease" | "branchPublish" | "deleteRemoteBranch" | "tagPush", Some("refs_pushed")) =>
+                        ("push" | "publishBranch" | "pushToRemote" | "forcePushWithLease" | "branchPublish" | "deleteRemoteBranch" | "tagPush" | "deleteRemoteTag", Some("refs_pushed")) =>
                             ("refs_pushed", "部分远程引用已更新。"),
                         _ => return Ok(pending_unknown(pending)),
                     };
@@ -3537,6 +3757,15 @@ pub async fn remote_worktree_write(
                 return Ok(fail("请输入有效的提交说明。"));
             };
             fields["message"] = json!(message);
+            if let Some(options) = request.options.filter(|opts| !opts.is_default()) {
+                if !session.has_feature("commitOptions") {
+                    return Err(AppError::new(
+                        "remote_unsupported",
+                        "当前远端组件不支持提交选项（如 --signoff、签名、--allow-empty、--no-verify），没有执行。请更新远端组件后重试。",
+                    ));
+                }
+                fields["options"] = json!(options);
+            }
             if request.push_after && session.protocol() == 2 {
                 fields["recordPushIntent"] = json!(true);
             }
@@ -3817,6 +4046,8 @@ printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
             baseline: None,
             hunk_stageable: false,
             sync_credential: true,
+            capabilities: Vec::new(),
+            features: vec!["syncCredential".into()],
             agent_version: "v1".into(),
             state_token: Mutex::default(),
             _session_dir: None,
@@ -3926,6 +4157,8 @@ input.on("line", line => {
             baseline: None,
             hunk_stageable: false,
             sync_credential: true,
+            capabilities: Vec::new(),
+            features: vec!["syncCredential".into()],
             agent_version: "test".into(),
             state_token: Mutex::default(),
             _session_dir: None,
@@ -5184,5 +5417,98 @@ esac
         };
         assert_eq!(state.adopt_browse(*established).await.err().unwrap().code, "remote_unsupported");
         assert!(state.browses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn core_git_enhancement_ops_are_optional_and_cancellable_where_needed() {
+        for op in [
+            "resetPreview",
+            "commitTemplate",
+            "lineHistory",
+            "resolveRevision",
+            "worktreePrunePreview",
+            "exportPatch",
+            "applyPatchPreview",
+            "gitConfigList",
+            "gitActivityLog",
+            "clearGitActivityLog",
+        ] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op} 应为只读桥接");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "{op} 应为可选能力");
+        }
+        for op in [
+            "resetBranch",
+            "stashBranch",
+            "deleteRemoteTag",
+            "worktreePrune",
+            "lockWorktree",
+            "unlockWorktree",
+            "applyPatch",
+            "gitConfigSet",
+            "gitConfigUnset",
+        ] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Write)), "{op} 应为写入桥接");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "{op} 应为可选能力");
+            assert!(write_result_field(op).is_some(), "{op} 应透传结果载荷");
+        }
+        assert!(FILE_READ_OPS.contains(&"history"));
+        assert!(FILE_READ_OPS.contains(&"lineHistory"));
+        // R9 外部工具仅限本地，绝不进入远端桥接白名单。
+        for local_only in ["detectExternalTools", "setExternalTools", "openExternalTool", "readPatchFile", "saveReviewMarkdown"] {
+            assert!(bridge_kind(local_only).is_err(), "{local_only} 不得进入远端桥接");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_agent_missing_features_blocks_new_semantic_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(fake_agent(dir.path(), "complete"));
+        session.features = vec!["syncCredential".into()];
+
+        let cases: &[(&str, Value, &str)] = &[
+            ("mergeStart", json!({"mode": "squash"}), "mergeSquash"),
+            ("stashState", json!({"stagedOnly": true}), "stashOptions"),
+            ("stashSave", json!({"keepIndex": true}), "stashOptions"),
+            ("stashSave", json!({"paths": ["a.txt"]}), "stashOptions"),
+            ("history", json!({"pickaxe": "needle"}), "historyAdvanced"),
+            ("history", json!({"grepRegex": true}), "historyAdvanced"),
+            ("history", json!({"firstParent": true}), "historyAdvanced"),
+            ("history", json!({"noMerges": true}), "historyAdvanced"),
+            ("compareFileDiff", json!({"asText": true}), "historyAdvanced"),
+            ("tagCreate", json!({"sign": true}), "tagSignAuth"),
+            ("tagPush", json!({"credential": {"username": "a", "password": "b"}}), "tagSignAuth"),
+            ("worktreeCreate", json!({"mode": "detach"}), "worktreeModes"),
+        ];
+
+        for (op, fields, feature) in cases {
+            let err = check_bridge_features(&session, op, fields).unwrap_err();
+            assert_eq!(err.code, "remote_unsupported", "{op} without {feature}");
+            assert!(err.message.contains("更新远端组件"), "{op}: {}", err.message);
+        }
+
+        // 默认参数不触发 feature 门禁，旧组件仍可照常使用既有能力。
+        assert!(check_bridge_features(&session, "mergeStart", &json!({"mode": "merge"})).is_ok());
+        assert!(check_bridge_features(&session, "stashState", &json!({"includeUntracked": true})).is_ok());
+        assert!(check_bridge_features(&session, "history", &json!({"query": "fix"})).is_ok());
+        assert!(check_bridge_features(&session, "compareFileDiff", &json!({"asText": false})).is_ok());
+        assert!(check_bridge_features(&session, "tagCreate", &json!({"sign": false})).is_ok());
+        assert!(check_bridge_features(&session, "worktreeCreate", &json!({"mode": "new-branch"})).is_ok());
+
+        // 声明全部新 feature 后放行。
+        session.features.extend([
+            "mergeSquash".into(),
+            "stashOptions".into(),
+            "commitOptions".into(),
+            "historyAdvanced".into(),
+            "tagSignAuth".into(),
+            "worktreeModes".into(),
+            "activityLog".into(),
+        ]);
+        for (op, fields, feature) in cases {
+            assert!(
+                check_bridge_features(&session, op, fields).is_ok(),
+                "{op} should pass with {feature}"
+            );
+        }
     }
 }

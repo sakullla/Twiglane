@@ -1964,3 +1964,103 @@ pub struct PatchApplyResult {
     pub note: String,
     pub snapshot: StatusSnapshot,
 }
+
+/// R7：桌面端受控只读读取本机 `.patch`/`.diff` 文件的结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadPatchFileResult {
+    pub path: String,
+    pub content: String,
+    pub byte_len: u64,
+}
+
+/// R11：桌面端受控原子写出审阅 Markdown 文件的结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveReviewMarkdownResult {
+    pub path: String,
+    pub byte_len: u64,
+}
+
+/// R9：外部工具类别（仅本地仓库）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ExternalToolKind {
+    Editor,
+    Terminal,
+    DiffTool,
+    MergeTool,
+}
+
+/// R9：单个外部工具配置项（预设标识、可执行文件绝对路径与纯参数数组模板）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalToolEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// R9：持久化于 `state.json` 的外部工具配置集合。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalToolsConfig {
+    pub editor: ExternalToolEntry,
+    pub terminal: ExternalToolEntry,
+    pub diff_tool: ExternalToolEntry,
+    pub merge_tool: ExternalToolEntry,
+}
+
+/// R9：只读探测到的已安装本机外部工具。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedExternalTool {
+    pub kind: ExternalToolKind,
+    pub preset_id: String,
+    pub name: String,
+    pub executable: String,
+    pub default_args: Vec<String>,
+}
+
+/// R9：启动本地外部工具的结构化请求。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalToolLaunchRequest {
+    pub kind: ExternalToolKind,
+    pub repo_path: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub original_path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub col: Option<u32>,
+    #[serde(default)]
+    pub staged: Option<bool>,
+    #[serde(default)]
+    pub old_rev: Option<String>,
+    #[serde(default)]
+    pub new_rev: Option<String>,
+}
+
+/// R9：启动本地外部工具的结果摘要。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalToolLaunchResult {
+    pub kind: ExternalToolKind,
+    pub executable: String,
+    pub launched_args: Vec<String>,
+    pub note: String,
+}

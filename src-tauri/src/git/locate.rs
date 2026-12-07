@@ -271,7 +271,7 @@ fn known_locations() -> Vec<PathBuf> {
     paths
 }
 
-fn is_executable(path: &Path) -> bool {
+pub fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(path) else {
         return false;
     };

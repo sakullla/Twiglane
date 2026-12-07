@@ -6161,3 +6161,546 @@ fn list_directory_reports_unreadable_directories_with_a_reason() {
     }
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[test]
+fn hello_declares_core_git_enhancement_capabilities_and_features() {
+    let fixture = Fixture::new("enhancements-hello");
+    let mut agent = fixture.agent();
+    let hello = agent.ok("hello", "hello", json!({ "client": "test" }));
+    let caps: Vec<&str> = hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected_op in [
+        "resetPreview",
+        "resetBranch",
+        "stashBranch",
+        "commitTemplate",
+        "lineHistory",
+        "resolveRevision",
+        "deleteRemoteTag",
+        "worktreePrunePreview",
+        "worktreePrune",
+        "lockWorktree",
+        "unlockWorktree",
+        "exportPatch",
+        "applyPatchPreview",
+        "applyPatch",
+        "gitConfigList",
+        "gitConfigSet",
+        "gitConfigUnset",
+        "gitActivityLog",
+        "clearGitActivityLog",
+    ] {
+        assert!(caps.contains(&expected_op), "missing capability {expected_op}");
+    }
+    let features: Vec<&str> = hello["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected_feature in [
+        "syncCredential",
+        "mergeSquash",
+        "stashOptions",
+        "commitOptions",
+        "historyAdvanced",
+        "tagSignAuth",
+        "worktreeModes",
+        "activityLog",
+    ] {
+        assert!(
+            features.contains(&expected_feature),
+            "missing feature {expected_feature}"
+        );
+    }
+}
+
+#[test]
+fn remote_agent_supports_r1_reset_r2_squash_r3_stash_options_and_r4_commit_options() {
+    let fixture = Fixture::new("enhancements-r1-r4");
+    fixture.init();
+    fixture.write("a.txt", "v1\n");
+    fixture.commit_all("first");
+    let first_oid = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    fixture.write("a.txt", "v2\n");
+    fixture.commit_all("second");
+    let second_oid = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 分支用于测试 R2 Squash 合并
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat"]);
+    fixture.write("feat.txt", "feature line\n");
+    fixture.commit_all("feat commit");
+    git(&fixture.repo, &fixture.config, &["checkout", "main"]);
+
+    // R4 commit.template
+    let template_file = fixture.repo.join(".gitmessage");
+    std::fs::write(&template_file, "feat: template header\n").unwrap();
+    git(
+        &fixture.repo,
+        &fixture.config,
+        &["config", "--local", "commit.template", ".gitmessage"],
+    );
+
+    let mut agent = fixture.agent();
+    let repo = fixture.repo_str();
+    let opened = open(&mut agent, &repo);
+    let mut token = opened["stateToken"].as_str().unwrap().to_string();
+
+    // R4: commitTemplate 读取
+    let tpl = agent.ok("tpl", "commitTemplate", json!({ "repo": repo }));
+    assert_eq!(tpl["template"]["configured"], json!(true));
+    assert_eq!(
+        tpl["template"]["content"],
+        json!("feat: template header\n")
+    );
+
+    // R2: mergeStart with mode: "squash"
+    let squashed = agent.ok(
+        "squash",
+        "mergeStart",
+        json!({
+            "repo": repo,
+            "operationId": "op-squash-1",
+            "stateToken": token,
+            "source": "feat",
+            "mode": "squash",
+        }),
+    );
+    assert_eq!(squashed["merge"]["squashed"], json!(true));
+    assert!(squashed["receipt"]["reviewOutcome"].is_null());
+    token = token_of(&squashed);
+
+    // R4: commit with options (signoff)
+    let committed = agent.ok(
+        "commit-signoff",
+        "commit",
+        json!({
+            "repo": repo,
+            "operationId": "op-commit-signoff-1",
+            "stateToken": token,
+            "message": "feat: squash feat",
+            "options": { "signoff": true },
+        }),
+    );
+    let commit_oid = committed["commit"]["oid"].as_str().unwrap().to_string();
+    let msg = git(&fixture.repo, &fixture.config, &["log", "-1", "--format=%B"]);
+    assert!(msg.contains("Signed-off-by:"), "{msg}");
+    token = token_of(&committed);
+
+    // R4: commit with allowEmpty
+    let empty_commit = agent.ok(
+        "commit-empty",
+        "commit",
+        json!({
+            "repo": repo,
+            "operationId": "op-commit-empty-1",
+            "stateToken": token,
+            "message": "chore: empty marker",
+            "options": { "allowEmpty": true },
+        }),
+    );
+    let head_before_reset = empty_commit["commit"]["oid"].as_str().unwrap().to_string();
+    assert_ne!(head_before_reset, commit_oid);
+
+    // R1: resetPreview & dirty --hard guard & resetBranch
+    let preview = agent.ok(
+        "reset-preview",
+        "resetPreview",
+        json!({ "repo": repo, "target": first_oid }),
+    );
+    assert_eq!(preview["preview"]["canReset"], json!(true));
+    assert_eq!(preview["preview"]["target"], json!(first_oid));
+
+    // 制造脏工作区测试 --hard 二次确认拦截
+    fixture.write("a.txt", "dirty\n");
+    let status = agent.ok("status-dirty", "status", json!({ "repo": repo }));
+    token = status["stateToken"].as_str().unwrap().to_string();
+    let blocked_hard = agent.call(
+        "reset-hard-unconfirmed",
+        "resetBranch",
+        json!({
+            "repo": repo,
+            "operationId": "op-reset-hard-blocked",
+            "stateToken": token,
+            "target": second_oid,
+            "mode": "hard",
+            "expectedBranch": "main",
+            "expectedHead": head_before_reset,
+            "confirmDirtyHard": false,
+        }),
+    );
+    assert_eq!(blocked_hard["ok"], json!(false));
+    assert_eq!(
+        blocked_hard["error"]["code"],
+        json!("dirty_hard_confirmation_required")
+    );
+
+    // 确认后执行 hard reset
+    let reset_done = agent.ok(
+        "reset-hard-confirmed",
+        "resetBranch",
+        json!({
+            "repo": repo,
+            "operationId": "op-reset-hard-ok",
+            "stateToken": token,
+            "target": second_oid,
+            "mode": "hard",
+            "expectedBranch": "main",
+            "expectedHead": head_before_reset,
+            "confirmDirtyHard": true,
+        }),
+    );
+    assert_eq!(reset_done["reset"]["headOid"], json!(second_oid));
+
+    // R3: 局部路径 Stash + stashBranch
+    fixture.write("a.txt", "modified-a\n");
+    fixture.write("keep.txt", "keep-untracked\n");
+    let st = agent.ok("status-stash", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let stash_preview = agent.ok(
+        "stash-state-paths",
+        "stashState",
+        json!({
+            "repo": repo,
+            "includeUntracked": false,
+            "paths": ["a.txt"],
+        }),
+    );
+    assert_eq!(stash_preview["stash"]["preview"]["trackedCount"], json!(1));
+    assert_eq!(stash_preview["stash"]["preview"]["trackedPaths"], json!(["a.txt"]));
+    let stashed = agent.ok(
+        "stash-save-paths",
+        "stashSave",
+        json!({
+            "repo": repo,
+            "operationId": "op-stash-paths-1",
+            "stateToken": token,
+            "includeUntracked": false,
+            "paths": ["a.txt"],
+            "message": "partial a",
+        }),
+    );
+    let stash_oid = stashed["stash"]["state"]["records"][0]["oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    token = token_of(&stashed);
+    let branched = agent.ok(
+        "stash-branch",
+        "stashBranch",
+        json!({
+            "repo": repo,
+            "operationId": "op-stash-branch-1",
+            "stateToken": token,
+            "oid": stash_oid,
+            "branchName": "from-stash",
+        }),
+    );
+    assert_eq!(branched["stash"]["branch"], json!("from-stash"));
+    assert_eq!(
+        git(&fixture.repo, &fixture.config, &["branch", "--show-current"]).trim(),
+        "from-stash"
+    );
+}
+
+#[test]
+fn remote_agent_supports_r5_history_r6_tags_worktree_r7_patch_r8_config_and_r12_activity() {
+    let fixture = Fixture::new("enhancements-r5-r12");
+    fixture.init();
+    fixture.write("code.txt", "alpha\nbeta\ngamma\n");
+    fixture.commit_all("add alpha");
+    let c1 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    fixture.write("code.txt", "alpha\nBETA_NEEDLE\ngamma\n");
+    fixture.commit_all("change beta");
+    let c2 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 裸远程用于测试 R6 deleteRemoteTag
+    let base = base_of(&fixture);
+    let bare = base.join("origin.git");
+    git(&base, &fixture.config, &["init", "--bare", bare.to_str().unwrap()]);
+    git(
+        &fixture.repo,
+        &fixture.config,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    git(&fixture.repo, &fixture.config, &["tag", "v1.0.0", &c2]);
+    git(
+        &fixture.repo,
+        &fixture.config,
+        &["push", "origin", "refs/tags/v1.0.0"],
+    );
+
+    let mut agent = fixture.agent();
+    let repo = fixture.repo_str();
+    let opened = open(&mut agent, &repo);
+    let mut token = opened["stateToken"].as_str().unwrap().to_string();
+
+    // R5: history Pickaxe + resolveRevision + lineHistory + compareFileDiff asText
+    let hist = agent.ok(
+        "hist-pickaxe",
+        "history",
+        json!({
+            "repo": repo,
+            "pickaxe": "BETA_NEEDLE",
+            "caseSensitive": true,
+            "firstParent": true,
+            "noMerges": true,
+        }),
+    );
+    let commits = hist["page"]["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["oid"], json!(c2));
+
+    let resolved = agent.ok(
+        "resolve-rev",
+        "resolveRevision",
+        json!({ "repo": repo, "rev": &c1[..7] }),
+    );
+    assert_eq!(resolved["revision"]["oid"], json!(c1));
+
+    let line_hist = agent.ok(
+        "line-hist",
+        "lineHistory",
+        json!({ "repo": repo, "path": "code.txt", "startLine": 2, "endLine": 2 }),
+    );
+    assert!(!line_hist["lineHistory"]["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let cmp = agent.ok(
+        "cmp-text",
+        "compareFileDiff",
+        json!({ "repo": repo, "base": c1, "head": c2, "path": "code.txt", "asText": true }),
+    );
+    assert!(cmp["compareFileDiff"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("BETA_NEEDLE"));
+
+    // R6: deleteRemoteTag
+    let del_tag = agent.ok(
+        "del-remote-tag",
+        "deleteRemoteTag",
+        json!({
+            "repo": repo,
+            "operationId": "op-del-rtag-1",
+            "stateToken": token,
+            "remote": "origin",
+            "name": "v1.0.0",
+            "deleteLocal": false,
+            "confirm": true,
+        }),
+    );
+    assert_eq!(del_tag["receipt"]["state"], json!("completed"));
+    assert!(git(&bare, &fixture.config, &["tag", "-l", "v1.0.0"])
+        .trim()
+        .is_empty());
+    token = token_of(&del_tag);
+
+    // R6: worktreeCreate(detach) + lockWorktree + unlockWorktree + worktreePrunePreview + worktreePrune
+    let wt_parent = base.join("wt-parent");
+    std::fs::create_dir_all(&wt_parent).unwrap();
+    let created_wt = agent.ok(
+        "wt-detach",
+        "worktreeCreate",
+        json!({
+            "repo": repo,
+            "operationId": "op-wt-detach-1",
+            "stateToken": token,
+            "mode": "detach",
+            "start": c1,
+            "parent": wt_parent.to_string_lossy(),
+            "directory": "detached-wt",
+        }),
+    );
+    let wt_path = created_wt["worktree"]["path"].as_str().unwrap().to_string();
+    token = token_of(&created_wt);
+
+    let locked = agent.ok(
+        "wt-lock",
+        "lockWorktree",
+        json!({
+            "repo": repo,
+            "operationId": "op-wt-lock-1",
+            "stateToken": token,
+            "targetPath": wt_path,
+            "reason": "keep safe",
+        }),
+    );
+    assert_eq!(locked["lock"]["locked"], json!(true));
+    assert_eq!(locked["lock"]["reason"], json!("keep safe"));
+    token = token_of(&locked);
+
+    let unlocked = agent.ok(
+        "wt-unlock",
+        "unlockWorktree",
+        json!({
+            "repo": repo,
+            "operationId": "op-wt-unlock-1",
+            "stateToken": token,
+            "targetPath": wt_path,
+        }),
+    );
+    assert_eq!(unlocked["lock"]["locked"], json!(false));
+    token = token_of(&unlocked);
+
+    // 删除目录使工作区失效，验证 prune preview & prune
+    std::fs::remove_dir_all(&wt_path).unwrap();
+    let prune_preview = agent.ok(
+        "wt-prune-preview",
+        "worktreePrunePreview",
+        json!({ "repo": repo }),
+    );
+    assert!(!prune_preview["preview"]["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let pruned = agent.ok(
+        "wt-prune",
+        "worktreePrune",
+        json!({
+            "repo": repo,
+            "operationId": "op-wt-prune-1",
+            "stateToken": token,
+        }),
+    );
+    assert!(!pruned["prune"]["pruned"].as_array().unwrap().is_empty());
+
+    // R7: exportPatch + applyPatchPreview（含路径穿越拦截与 >4KiB 大补丁）+ applyPatch
+    let big_line = "x".repeat(5000);
+    fixture.write("code.txt", &format!("alpha\n{big_line}\ngamma\n"));
+    let exported = agent.ok(
+        "export-patch",
+        "exportPatch",
+        json!({
+            "repo": repo,
+            "source": { "kind": "worktree", "paths": ["code.txt"], "stagedOnly": false },
+        }),
+    );
+    let patch_text = exported["patch"]["patchText"].as_str().unwrap().to_string();
+    assert!(patch_text.len() > 4096, "exercises raw_text_field > MAX_FIELD");
+
+    // 路径穿越必须被拦截
+    assert_eq!(
+        agent.error_code(
+            "patch-traversal",
+            "applyPatchPreview",
+            json!({
+                "repo": repo,
+                "patchText": "diff --git a/../evil.txt b/../evil.txt\n--- a/../evil.txt\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+x\n",
+            })
+        ),
+        "patch_path_traversal"
+    );
+
+    // 还原工作区后再预检并应用刚才导出的大补丁
+    git(&fixture.repo, &fixture.config, &["checkout", "--", "code.txt"]);
+    let st = agent.ok("st-patch", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let patch_preview = agent.ok(
+        "patch-preview",
+        "applyPatchPreview",
+        json!({ "repo": repo, "patchText": patch_text }),
+    );
+    assert_eq!(patch_preview["preview"]["canApplyClean"], json!(true));
+    let applied = agent.ok(
+        "patch-apply",
+        "applyPatch",
+        json!({
+            "repo": repo,
+            "operationId": "op-apply-patch-1",
+            "stateToken": token,
+            "patchText": patch_text,
+            "mode": "worktree",
+        }),
+    );
+    assert_eq!(applied["patch"]["hasConflicts"], json!(false));
+    assert!(std::fs::read_to_string(fixture.repo.join("code.txt"))
+        .unwrap()
+        .contains(&big_line));
+    token = token_of(&applied);
+
+    // R8: gitConfigList / gitConfigSet / gitConfigUnset + 非白名单拒绝
+    assert_eq!(
+        agent.error_code(
+            "cfg-forbidden",
+            "gitConfigSet",
+            json!({
+                "repo": repo,
+                "operationId": "op-cfg-bad-1",
+                "stateToken": token,
+                "scope": "local",
+                "key": "credential.helper",
+                "value": "store",
+            })
+        ),
+        "config_key_forbidden"
+    );
+    let set_cfg = agent.ok(
+        "cfg-set",
+        "gitConfigSet",
+        json!({
+            "repo": repo,
+            "operationId": "op-cfg-set-1",
+            "stateToken": token,
+            "scope": "local",
+            "key": "user.name",
+            "value": "Remote Tester",
+        }),
+    );
+    let user_name = set_cfg["config"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == json!("user.name"))
+        .unwrap();
+    assert_eq!(user_name["localValue"], json!("Remote Tester"));
+    assert_eq!(user_name["source"], json!("local"));
+    token = token_of(&set_cfg);
+
+    let listed_cfg = agent.ok("cfg-list", "gitConfigList", json!({ "repo": repo }));
+    assert_eq!(listed_cfg["config"]["hasRepo"], json!(true));
+
+    let unset_cfg = agent.ok(
+        "cfg-unset",
+        "gitConfigUnset",
+        json!({
+            "repo": repo,
+            "operationId": "op-cfg-unset-1",
+            "stateToken": token,
+            "scope": "local",
+            "key": "user.name",
+        }),
+    );
+    let after_unset = unset_cfg["config"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == json!("user.name"))
+        .unwrap();
+    assert!(after_unset["localValue"].is_null());
+
+    // R12: gitActivityLog & clearGitActivityLog (source == "remote")
+    let log = agent.ok("act-log", "gitActivityLog", json!({ "repo": repo }));
+    let entries = log["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert_eq!(entries[0]["source"], json!("remote"));
+    let cleared = agent.ok("act-clear", "clearGitActivityLog", json!({ "repo": repo }));
+    assert_eq!(cleared["cleared"], json!(true));
+    let log_after = agent.ok("act-log-empty", "gitActivityLog", json!({ "repo": repo }));
+    assert!(log_after["entries"].as_array().unwrap().is_empty());
+}

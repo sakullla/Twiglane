@@ -64,13 +64,32 @@
   let newImageReady = $derived(
     panes.new.result?.kind === "image" && Boolean(panes.new.result.dataUrl) && !panes.new.error,
   );
+  let oldMissing = $derived(!sources.old || panes.old.result?.kind === "missing");
+  let newMissing = $derived(!sources.new || panes.new.result?.kind === "missing");
   let canImageOverlay = $derived(Boolean(sources.old && sources.new && oldImageReady && newImageReady));
   let overlayDisabledReason = $derived.by(() => {
     if (canImageOverlay) return "";
-    if (!sources.old || !sources.new) return "仅单侧存在图片，无法叠加对比";
+    if (oldMissing && newMissing) return "两侧均无图片，无法叠加对比";
+    if (oldMissing || newMissing) return "仅单侧存在图片，无法叠加对比";
     if (panes.old.loading || panes.new.loading) return "两侧图片加载完成后可用";
     if (panes.old.error || panes.new.error) return "单侧加载或解码失败，无法叠加对比";
-    if (panes.old.result?.kind === "lfs" || panes.new.result?.kind === "lfs") return "LFS 内容尚未下载，无法叠加对比";
+    for (const side of ["old", "new"] as const) {
+      const result = panes[side].result;
+      if (!result) continue;
+      if (result.kind === "error") {
+        const detail = result.message.trim().replace(/[。.]$/, "");
+        return detail ? `${detail}，无法叠加对比` : "单侧图片损坏或格式不受支持，无法叠加对比";
+      }
+      if (result.kind === "lfs") {
+        if (result.canDownload) return "LFS 内容尚未下载，无法叠加对比";
+        const detail = result.message.trim().replace(/[。.]$/, "");
+        return detail ? `${detail}，无法叠加对比` : "LFS 内容暂不可用，无法叠加对比";
+      }
+      if (result.kind === "unsupported" && result.message.includes("上限")) {
+        const detail = result.message.trim().replace(/[。.]$/, "");
+        return `${detail}，无法叠加对比`;
+      }
+    }
     return "仅两侧均为图片时可用";
   });
   let dimensionsDiffer = $derived(
@@ -165,8 +184,12 @@
       pane.result = value;
       pane.version = value.generation;
       if (value.generation !== current) onGeneration?.(value.generation);
-      // Deleted files open on their previous version automatically.
-      if (value.kind === "missing" && side === "new" && sources.old) mode = "old";
+      // Deleted or added files open on their valid side automatically.
+      if (value.kind === "missing" && side === "new" && sources.old && panes.old.result?.kind !== "missing") {
+        mode = "old";
+      } else if (value.kind === "missing" && side === "old" && sources.new && panes.new.result?.kind !== "missing") {
+        mode = "new";
+      }
     }).catch((failure) => {
       if (serials[side] !== token) return;
       const message = normalizeError(failure).message;
@@ -207,7 +230,13 @@
   // 单侧缺失、加载/解码失败或切换为非图片时自动退出卷帘/洋葱皮，避免渲染破损画布。
   $effect(() => {
     if ((mode === "swipe" || mode === "onion") && !canImageOverlay) {
-      mode = sources.old && sources.new ? "compare" : sources.old ? "old" : "new";
+      if (!oldMissing && newMissing) {
+        mode = "old";
+      } else if (oldMissing && !newMissing) {
+        mode = "new";
+      } else {
+        mode = sources.old && sources.new ? "compare" : sources.old ? "old" : "new";
+      }
     }
   });
   // 拖拽卷帘时绑定全局移动与松手事件，确保光标移出画布也能平滑跟手并在卸载时清理。
@@ -560,8 +589,9 @@
   .overlay-control { display: inline-flex; align-items: center; gap: var(--space-8); color: var(--fg-muted); }
   .overlay-control input[type="range"] { width: 140px; accent-color: var(--accent); cursor: pointer; }
   .overlay-value { min-width: 34px; text-align: right; font-family: var(--mono); color: var(--fg); font-weight: var(--weight-medium); }
-  .overlay-stage { display: flex; align-items: center; justify-content: center; }
-  .overlay-frame { position: relative; display: inline-grid; place-items: center; max-width: 100%; user-select: none; }
+  .overlay-stage { display: flex; }
+  .overlay-frame { position: relative; display: inline-grid; place-items: center; margin: auto; max-width: 100%; user-select: none; }
+  .image-preview.original .overlay-frame { max-width: none; }
   .overlay-frame.swipe-frame { cursor: ew-resize; }
   .overlay-frame.dragging { cursor: grabbing; }
   .overlay-img { grid-area: 1 / 1; display: block; object-fit: contain; }

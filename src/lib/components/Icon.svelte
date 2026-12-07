@@ -27,7 +27,7 @@
       "M18 16h4",
     ],
     shield: ["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"],
-    "activity-log": ["M4 6h16", "M4 12h10", "M4 18h14", "M18 12l2 2 4-4"],
+    "activity-log": ["M4 6h16", "M4 12h9", "M4 18h11", "M16 12l2 2 4-4"],
   } as const;
 
   type ExtraIconName = keyof typeof EXTRA_ICONS;

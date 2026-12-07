@@ -659,7 +659,7 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "remote_unsupported",
   "dirty_hard_confirmation_required",
   "config_key_forbidden",
-  "patch_unsafe_path",
+  "patch_path_traversal",
   "patch_too_large",
   "patch_empty",
 ]);

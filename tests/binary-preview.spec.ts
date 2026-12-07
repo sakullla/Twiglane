@@ -378,4 +378,94 @@ describe("R10：图片差异卷帘与洋葱皮对比", () => {
     expect((screen.getByRole("button", { name: "洋葱皮" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("alert")).textContent).toContain("图片损坏");
   });
+
+  it("双源下新增/删除图片（单侧 kind=missing）自动落到有效侧并说明仅单侧存在图片", async () => {
+    // 新增图片：后端给出双源，old 返回 kind="missing"。
+    filePreview.mockImplementation((_path, source) =>
+      Promise.resolve(
+        source === sources.old
+          ? image("old", { kind: "missing", dataUrl: null, size: null, message: "此版本中没有文件。" })
+          : image("new"),
+      ),
+    );
+    const addedView = render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动后：new.png");
+    await waitFor(() => expect(screen.getByRole("button", { name: "改动后" }).getAttribute("aria-pressed")).toBe("true"));
+    const swipeBtn = screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement;
+    const onionBtn = screen.getByRole("button", { name: "洋葱皮" }) as HTMLButtonElement;
+    expect(swipeBtn.disabled).toBe(true);
+    expect(onionBtn.disabled).toBe(true);
+    expect(swipeBtn.title).toBe("仅单侧存在图片，无法叠加对比");
+    expect(onionBtn.title).toBe("仅单侧存在图片，无法叠加对比");
+    addedView.unmount();
+
+    // 已处于卷帘模式后，刷新变为旧侧缺失（kind="missing"）：自动退回并优先切至有效的新侧。
+    filePreview.mockImplementation((_path, source, gen) => Promise.resolve(image(source === sources.old ? "old" : "new", { generation: gen })));
+    const liveView = render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    await screen.findByAltText("改动后：new.png");
+    await fireEvent.click(screen.getByRole("button", { name: "卷帘" }));
+    expect(screen.getByRole("slider", { name: "卷帘对比分割位置" })).toBeTruthy();
+
+    filePreview.mockImplementation((_path, source, gen) =>
+      Promise.resolve(
+        source === sources.old
+          ? image("old", { generation: gen, kind: "missing", dataUrl: null, size: null, message: "此版本中没有文件。" })
+          : image("new", { generation: gen }),
+      ),
+    );
+    await liveView.rerender({ sources, generation: 2, disabled: false });
+    await waitFor(() => expect(screen.queryByRole("slider", { name: "卷帘对比分割位置" })).toBeNull());
+    expect(screen.getByRole("button", { name: "改动后" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "卷帘" }).title).toBe("仅单侧存在图片，无法叠加对比");
+    liveView.unmount();
+  });
+
+  it("超限图片（16 MB / 1600 万像素 / 超限 LFS）禁用卷帘与洋葱皮并透出具体超限原因", async () => {
+    // 1600 万像素超限（unsupported）。
+    filePreview.mockImplementation((_path, source) =>
+      Promise.resolve(
+        source === sources.old
+          ? image("old")
+          : image("new", { kind: "unsupported", dataUrl: null, message: "图片超过 1600 万像素预览上限。" }),
+      ),
+    );
+    const pixelView = render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    await waitFor(() => expect(screen.getByRole("button", { name: "卷帘" }).title).toBe("图片超过 1600 万像素预览上限，无法叠加对比"));
+    expect((screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "洋葱皮" }) as HTMLButtonElement).disabled).toBe(true);
+    pixelView.unmount();
+
+    // 超限 LFS（kind="lfs", canDownload=false）：不能误报「LFS 内容尚未下载」。
+    filePreview.mockImplementation((_path, source) =>
+      Promise.resolve(
+        source === sources.old
+          ? image("old")
+          : image("new", { kind: "lfs", dataUrl: null, lfsOid: "abc", canDownload: false, message: "文件超过 16 MB 预览上限。" }),
+      ),
+    );
+    const lfsLimitView = render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    await waitFor(() => expect(screen.getByRole("button", { name: "卷帘" }).title).toBe("文件超过 16 MB 预览上限，无法叠加对比"));
+    expect(screen.getByRole("button", { name: "卷帘" }).title).not.toContain("尚未下载");
+    lfsLimitView.unmount();
+  });
+
+  it("卷帘与洋葱皮切换原始大小时解除外框宽度上限并保持滚动可达", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const source = readFileSync(path.resolve(__dirname, "../src/lib/components/BinaryPreview.svelte"), "utf8");
+    expect(source).toMatch(/\.overlay-stage\s*\{\s*display:\s*flex;\s*\}/);
+    expect(source).toMatch(/\.overlay-frame\s*\{[^}]*margin:\s*auto;/);
+    expect(source).toMatch(/\.image-preview\.original\s+\.overlay-frame\s*\{\s*max-width:\s*none;\s*\}/);
+
+    filePreview.mockImplementation((_path, source) => Promise.resolve(image(source === sources.old ? "old" : "new")));
+    render(BinaryPreview, { sources, generation: 1, disabled: false });
+    await screen.findByAltText("改动前：old.png");
+    await screen.findByAltText("改动后：new.png");
+    await fireEvent.click(screen.getByRole("button", { name: "卷帘" }));
+    await fireEvent.click(screen.getByRole("button", { name: "原始大小" }));
+    expect(document.querySelector(".overlay-stage")?.classList.contains("original")).toBe(true);
+  });
 });

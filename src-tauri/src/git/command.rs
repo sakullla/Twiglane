@@ -1808,7 +1808,7 @@ pub fn stash_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     args.extend([
         OsString::from("stash"),
         OsString::from("list"),
-        OsString::from("--format=%H%x1f%ct%x1f%gs"),
+        OsString::from("--format=%H%x1f%ct%x1f%P%x1f%gs"),
     ]);
     (git.to_path_buf(), args)
 }
@@ -2400,6 +2400,17 @@ pub fn cat_blob_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsS
     (git.to_path_buf(), args)
 }
 
+#[allow(dead_code)]
+pub fn cat_file_size_command(git: &Path, root: &Path, oid: &str) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("cat-file"),
+        OsString::from("-s"),
+        OsString::from(oid),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 pub fn git_path_command(git: &Path, root: &Path, name: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
@@ -2822,6 +2833,134 @@ pub fn clean_files_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathB
         OsString::from("-f"),
         OsString::from("--"),
     ]);
+    for path in paths {
+        args.push(path.as_os_str().to_os_string());
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R3：枚举 `refs/bisect/` 下的全部二分排查标记（bad / good-* / skip-*），兼容外部终端启动的 bisect。
+#[allow(dead_code)]
+pub fn bisect_refs_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("for-each-ref"),
+        OsString::from("--format=%(refname)%09%(objectname)"),
+        OsString::from("refs/bisect/"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R3：只读计算剩余待测提交数与估计步数（`git rev-list --bisect-vars <bad> --not <good...>`）。
+#[allow(dead_code)]
+pub fn bisect_vars_command(
+    git: &Path,
+    root: &Path,
+    bad_oid: &str,
+    good_oids: &[String],
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("rev-list"),
+        OsString::from("--bisect-vars"),
+        OsString::from(bad_oid),
+        OsString::from("--not"),
+    ]);
+    for oid in good_oids {
+        args.push(OsString::from(oid));
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R3：启动 Git Bisect（`git bisect start <bad> <good>`），仅传递参数数组。
+#[allow(dead_code)]
+pub fn bisect_start_command(
+    git: &Path,
+    root: &Path,
+    bad_oid: &str,
+    good_oid: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = stash_prefix(root);
+    args.extend([
+        OsString::from("bisect"),
+        OsString::from("start"),
+        OsString::from(bad_oid),
+        OsString::from(good_oid),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R3：标记二分排查结果（`git bisect good|bad|skip [oid]`）。
+#[allow(dead_code)]
+pub fn bisect_mark_command(
+    git: &Path,
+    root: &Path,
+    verdict: &str,
+    oid: Option<&str>,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = stash_prefix(root);
+    args.extend([OsString::from("bisect"), OsString::from(verdict)]);
+    if let Some(oid) = oid {
+        args.push(OsString::from(oid));
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R3：结束并重置 Git Bisect，回到 `BISECT_START` 记录的原分支/提交。
+#[allow(dead_code)]
+pub fn bisect_reset_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = stash_prefix(root);
+    args.extend([OsString::from("bisect"), OsString::from("reset")]);
+    (git.to_path_buf(), args)
+}
+
+/// R4：只读 `git clean -n` 预览命令（绝不传 `-f` / `-ff`，天然跳过嵌套 Git 仓库）。
+#[allow(dead_code)]
+pub fn clean_preview_command(
+    git: &Path,
+    root: &Path,
+    include_directories: bool,
+    include_ignored: bool,
+    only_ignored: bool,
+    paths: &[PathBuf],
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([OsString::from("clean"), OsString::from("-n")]);
+    if include_directories {
+        args.push(OsString::from("-d"));
+    }
+    if only_ignored {
+        args.push(OsString::from("-X"));
+    } else if include_ignored {
+        args.push(OsString::from("-x"));
+    }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        for path in paths {
+            args.push(path.as_os_str().to_os_string());
+        }
+    }
+    (git.to_path_buf(), args)
+}
+
+/// R4：精确路径清理未跟踪文件（单 `-f`，绝不传 `-ff` 以跳过嵌套 Git 仓库）。
+#[allow(dead_code)]
+pub fn clean_untracked_command(
+    git: &Path,
+    root: &Path,
+    include_directories: bool,
+    include_ignored: bool,
+    paths: &[PathBuf],
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([OsString::from("clean"), OsString::from("-f")]);
+    if include_directories {
+        args.push(OsString::from("-d"));
+    }
+    if include_ignored {
+        args.push(OsString::from("-x"));
+    }
+    args.push(OsString::from("--"));
     for path in paths {
         args.push(path.as_os_str().to_os_string());
     }

@@ -23,22 +23,30 @@ use crate::git::command::{
     remote_names_command, remote_remove_command, remote_rename_command,
     remote_set_push_url_command, remote_set_url_command, remote_unset_push_url_command,
     remote_verbose_command, rename_branch_command, rev_parse_command, set_upstream_to_command,
-    status_command, submodule_dirty_command, submodule_status_command, submodule_update_command,
+    status_command, stash_apply_command, stash_list_command, stash_push_options_command,
+    submodule_dirty_command, submodule_status_command, submodule_update_command,
     switch_command, switch_track_as_command, switch_track_command, unpushed_tips_command,
     verify_ref_command, worktree_add_command, worktree_add_detach_command,
     worktree_add_existing_command,
 };
 use crate::git::credential::{approve_input, auth_env, auth_target_in, sync_auth_env, HttpCredential};
 use crate::git::gate::action_key;
+use crate::git::history::parse_stash_list;
 use crate::git::ops::{
     canonical_existing, ensure_directory, git_failure, open_repository, repo_key, require_git,
     run_git, run_remote_git, status_from_output, validate_input_path, Backend,
 };
+use crate::git::parse::parse_status;
+use crate::git::resolve::{
+    attach_generation as attach_error_generation, ensure_no_index_lock, operation_in_guard,
+};
 use crate::git::runner::{PinnedDirectory, ProcessOutput};
-use crate::git::schedule::{internal_request_id, GitJob, JobKind, ScheduledOutput};
+use crate::git::schedule::{
+    internal_request_id, CommandSpec, GitJob, JobKind, ScheduledOutput, WriteGuard,
+};
 use crate::model::{
     BranchRecord, BranchState, CloneResult, CommitOptions, CommitPushReport, CreatedWorktree,
-    RemoteInfo, RemoteState, StatusSnapshot, WorktreeCreateMode,
+    RemoteInfo, RemoteState, StatusSnapshot, SwitchWithStashResult, WorktreeCreateMode,
 };
 use crate::redact::{contains_secret, redact};
 use crate::state::now_ms;
@@ -1883,6 +1891,470 @@ pub async fn switch_branch(
     }
     settle_read!(backend, &root, scheduled.generation, |current| {
         load_branch_state(backend, &root, current, internal_request_id()).await
+    })
+}
+
+/// R1：在单写锁内完成「暂存工作区改动 → 切换分支 → 可选带回改动（Apply）」。
+///
+/// - 切分支失败时保留刚创建的储藏并在错误说明中给出 `stash_oid`，绝不静默丢弃用户改动；
+/// - `mode == "apply"` 发生冲突时保留原储藏记录并返回冲突路径，交由既有冲突处理流程解决；
+/// - 拦截进行中操作（合并/变基/拣选/还原/bisect/冲突）、`index.lock` 与过期 generation。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_branch_with_stash(
+    backend: &Backend,
+    path: &str,
+    name: &str,
+    track_as_name: Option<&str>,
+    mode: &str,
+    include_untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<SwitchWithStashResult, AppError> {
+    let root = repo_root(path)?;
+    validate_branch_input(name)?;
+    let track_as = match track_as_name.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(local) => {
+            validate_branch_input(local)?;
+            Some(local.to_string())
+        }
+        None => None,
+    };
+    let mode = match mode.trim() {
+        "keep" => "keep",
+        "apply" => "apply",
+        _ => {
+            return Err(AppError::new(
+                "invalid_mode",
+                "无效的暂存并切换模式，仅支持 keep 或 apply，未修改仓库。",
+            ));
+        }
+    };
+    ensure_no_index_lock(&root)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("branch", &repo_key(&root)))?;
+    let mut guard = backend
+        .scheduler
+        .lock_write(&repo_key(&root), request_id, generation)
+        .await?;
+    let outcome = switch_with_stash_in_guard(
+        &mut guard,
+        &git.path,
+        &root,
+        name,
+        track_as.as_deref(),
+        mode,
+        include_untracked,
+    )
+    .await;
+    let generation = guard.finish();
+    let switched = outcome.map_err(|error| attach_error_generation(error, generation))?;
+    let branch_state = settle_read!(backend, &root, generation, |current| {
+        load_branch_state(backend, &root, current, internal_request_id()).await
+    })?;
+    let snapshot = branch_state.snapshot.clone();
+    Ok(SwitchWithStashResult {
+        generation: branch_state.generation,
+        branch_state,
+        snapshot,
+        stash_oid: switched.stash_oid,
+        mode: mode.to_string(),
+        applied: switched.applied,
+        kept: true,
+        conflicted: switched.conflicted,
+        conflict_paths: switched.conflict_paths,
+        note: switched.note,
+    })
+}
+
+struct SwitchWithStashOutcome {
+    stash_oid: String,
+    applied: bool,
+    conflicted: bool,
+    conflict_paths: Vec<String>,
+    note: String,
+}
+
+async fn status_in_guard_sync(
+    guard: &mut WriteGuard<'_, crate::git::runner::RealRunner>,
+    git: &Path,
+    root: &Path,
+) -> Result<StatusSnapshot, AppError> {
+    let (program, args) = status_command(git, root);
+    let output = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if output.exit_code != 0 {
+        return Err(git_failure(
+            "status_failed",
+            &output,
+            "无法读取工作区状态，未修改仓库。",
+        ));
+    }
+    parse_status(&output.stdout)
+}
+
+async fn branches_in_guard_sync(
+    guard: &mut WriteGuard<'_, crate::git::runner::RealRunner>,
+    git: &Path,
+    root: &Path,
+) -> Result<Vec<BranchRecord>, AppError> {
+    let (program, args) = branch_list_command(git, root);
+    let output = guard
+        .run(CommandSpec {
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if output.exit_code != 0 {
+        return Err(git_failure(
+            "branch_list_failed",
+            &output,
+            "无法读取分支列表，未切换分支。",
+        ));
+    }
+    Ok(parse_branches(&output.stdout)?.branches)
+}
+
+fn operation_display_name(operation: &str) -> &'static str {
+    match operation {
+        "merge" => "合并",
+        "rebase" => "变基",
+        "cherry-pick" => "拣选",
+        "revert" => "还原",
+        "bisect" => "二分排查（bisect）",
+        "squash" => "压缩合并",
+        "unmerged" => "未解决冲突",
+        _ => "进行中操作",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn switch_with_stash_in_guard(
+    guard: &mut WriteGuard<'_, crate::git::runner::RealRunner>,
+    git: &Path,
+    root: &Path,
+    name: &str,
+    track_as: Option<&str>,
+    mode: &str,
+    include_untracked: bool,
+) -> Result<SwitchWithStashOutcome, AppError> {
+    ensure_no_index_lock(root)?;
+    let snapshot = status_in_guard_sync(guard, git, root).await?;
+    let operation = operation_in_guard(guard, git, root, &snapshot).await?;
+    if operation != "none" {
+        return Err(AppError::new(
+            "switch_blocked_operation",
+            format!(
+                "仓库正在进行{}，不能暂存并切换分支。请先完成或中止当前操作，工作区保持原样。",
+                operation_display_name(&operation)
+            ),
+        ));
+    }
+    if snapshot.files.iter().any(|file| file.unmerged) {
+        return Err(AppError::new(
+            "switch_blocked_operation",
+            "工作区存在未解决的冲突，不能暂存并切换分支。请先解决冲突。",
+        ));
+    }
+    if snapshot.branch.unborn {
+        return Err(AppError::new(
+            "stash_empty",
+            "当前分支还没有任何提交，无法创建储藏，未切换分支。",
+        ));
+    }
+
+    let branches = branches_in_guard_sync(guard, git, root).await?;
+    let (switch_cmd, target_label) = if let Some(local) = track_as {
+        let (check_prog, check_args) = check_branch_command(git, root, local);
+        let checked = guard
+            .run(CommandSpec {
+                program: check_prog,
+                args: check_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: false,
+            })
+            .await?;
+        if checked.exit_code != 0 {
+            return Err(AppError::new(
+                "branch_invalid",
+                "本地分支名称不符合 Git 规则，未创建储藏或切换分支。",
+            ));
+        }
+        if !branches
+            .iter()
+            .any(|branch| branch.remote && branch.name == name)
+        {
+            return Err(AppError::new("branch_missing", "没有这个远程分支，未切换。"));
+        }
+        if branches
+            .iter()
+            .any(|branch| !branch.remote && branch.name == local)
+        {
+            return Err(duplicate_branch());
+        }
+        (
+            switch_track_as_command(git, root, local, name),
+            local.to_string(),
+        )
+    } else {
+        match switch_plan(&branches, name) {
+            SwitchPlan::Local(local) => {
+                if !snapshot.branch.detached
+                    && snapshot.branch.name.as_deref() == Some(local.as_str())
+                {
+                    return Err(AppError::new(
+                        "branch_same",
+                        "当前已经位于该分支，未创建储藏或切换。",
+                    ));
+                }
+                (switch_command(git, root, &local), local)
+            }
+            SwitchPlan::Track(remote) => {
+                (switch_track_command(git, root, &remote), remote)
+            }
+            SwitchPlan::UpstreamMismatch { local, selected } => {
+                return Err(AppError::new(
+                    "branch_upstream_mismatch",
+                    format!(
+                        "本地分支 {local} 已占用这个短名，但它的上游不是 {selected}。没有切换，HEAD 和工作区保持原样。"
+                    ),
+                ));
+            }
+            SwitchPlan::Missing => {
+                return Err(AppError::new("branch_missing", "没有这个分支，未切换。"));
+            }
+        }
+    };
+
+    let has_tracked = snapshot
+        .files
+        .iter()
+        .any(|file| !file.untracked && !file.unmerged);
+    let has_untracked = snapshot.files.iter().any(|file| file.untracked);
+    if !has_tracked && !(include_untracked && has_untracked) {
+        return Err(AppError::new(
+            "stash_empty",
+            "工作区没有可暂存的改动，无需暂存并切换。",
+        ));
+    }
+
+    let (list_prog, list_args) = stash_list_command(git, root);
+    let before_list = guard
+        .run(CommandSpec {
+            program: list_prog,
+            args: list_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    let before_top = if before_list.exit_code == 0 {
+        parse_stash_list(&before_list.stdout)?
+            .first()
+            .map(|record| record.oid.clone())
+    } else {
+        None
+    };
+
+    let stash_message = format!("twiglane: 切换至 {target_label} 前暂存");
+    let (push_prog, push_args) = stash_push_options_command(
+        git,
+        root,
+        include_untracked,
+        false,
+        false,
+        Some(&stash_message),
+        &[],
+    );
+    let pushed = guard
+        .run(CommandSpec {
+            program: push_prog,
+            args: push_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await?;
+    if pushed.exit_code != 0 {
+        let lower = output_text(&pushed).to_ascii_lowercase();
+        if lower.contains("no local changes") {
+            return Err(AppError::new(
+                "stash_empty",
+                "工作区没有可暂存的改动，未切换分支。",
+            ));
+        }
+        return Err(git_failure(
+            "stash_failed",
+            &pushed,
+            "暂存工作区改动失败，未切换分支，工作区保持原样。",
+        ));
+    }
+
+    let (list_prog, list_args) = stash_list_command(git, root);
+    let after_list = guard
+        .run(CommandSpec {
+            program: list_prog,
+            args: list_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if after_list.exit_code != 0 {
+        return Err(git_failure(
+            "stash_failed",
+            &after_list,
+            "暂存已执行，但无法核验新储藏记录，已中止切换分支。",
+        ));
+    }
+    let records = parse_stash_list(&after_list.stdout)?;
+    let stash_oid = match records.first() {
+        Some(top) if before_top.as_deref() != Some(top.oid.as_str()) => top.oid.clone(),
+        _ => {
+            return Err(AppError::new(
+                "stash_failed",
+                "暂存命令已结束，但没有生成新的储藏记录，未切换分支。",
+            ));
+        }
+    };
+
+    let (switch_prog, switch_args) = switch_cmd;
+    let switched = guard
+        .run(CommandSpec {
+            program: switch_prog,
+            args: switch_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await?;
+    if switched.exit_code != 0 {
+        let detail = git_failure("switch_failed", &switched, "").message;
+        let reason = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("原因：{detail}")
+        };
+        return Err(AppError::new(
+            "switch_after_stash_failed",
+            format!(
+                "切换至分支 {target_label} 失败，已保留刚创建的储藏 {stash_oid}，你的改动没有丢失。{reason}"
+            ),
+        ));
+    }
+
+    if mode == "keep" {
+        return Ok(SwitchWithStashOutcome {
+            stash_oid,
+            applied: false,
+            conflicted: false,
+            conflict_paths: Vec::new(),
+            note: format!("已暂存未提交改动并切换到分支 {target_label}，改动保留在临时保存中。"),
+        });
+    }
+
+    let before_apply = status_in_guard_sync(guard, git, root).await?;
+    let before_unmerged: HashSet<String> = before_apply
+        .files
+        .iter()
+        .filter(|file| file.unmerged)
+        .map(|file| file.path.clone())
+        .collect();
+    let (apply_prog, apply_args) = stash_apply_command(git, root, &stash_oid);
+    let applied = guard
+        .run(CommandSpec {
+            program: apply_prog,
+            args: apply_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await?;
+
+    let after_apply = status_in_guard_sync(guard, git, root).await?;
+    let conflict_paths: Vec<String> = after_apply
+        .files
+        .iter()
+        .filter(|file| file.unmerged && !before_unmerged.contains(&file.path))
+        .map(|file| file.path.clone())
+        .collect();
+
+    let (verify_prog, verify_args) = stash_list_command(git, root);
+    let verify_list = guard
+        .run(CommandSpec {
+            program: verify_prog,
+            args: verify_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if verify_list.exit_code != 0
+        || !parse_stash_list(&verify_list.stdout)?
+            .iter()
+            .any(|record| record.oid == stash_oid)
+    {
+        return Err(AppError::new(
+            "stash_lost",
+            "已切换分支并尝试带回改动，但未能再核对到原储藏记录。请刷新后核对工作区。",
+        ));
+    }
+
+    if !conflict_paths.is_empty() {
+        return Ok(SwitchWithStashOutcome {
+            stash_oid,
+            applied: true,
+            conflicted: true,
+            conflict_paths,
+            note: format!(
+                "已切换到分支 {target_label} 并尝试带回改动，但产生冲突；原储藏记录已保留。请在改动视图处理冲突文件。"
+            ),
+        });
+    }
+
+    if applied.exit_code != 0 {
+        let detail = git_failure("stash_apply_failed", &applied, "").message;
+        return Ok(SwitchWithStashOutcome {
+            stash_oid,
+            applied: false,
+            conflicted: false,
+            conflict_paths: Vec::new(),
+            note: format!(
+                "已切换到分支 {target_label}，但未能自动带回改动（{detail}）。原储藏记录已保留，可在临时保存中手动恢复。"
+            ),
+        });
+    }
+
+    Ok(SwitchWithStashOutcome {
+        stash_oid,
+        applied: true,
+        conflicted: false,
+        conflict_paths: Vec::new(),
+        note: format!(
+            "已暂存改动、切换到分支 {target_label} 并带回工作区；原储藏记录仍保留，需要移除时可在临时保存中删除。"
+        ),
     })
 }
 
@@ -7105,5 +7577,185 @@ mod start_point_tests {
         assert!(wt_detach.detached);
         assert!(wt_detach.branch.is_empty());
         assert!(Path::new(&wt_detach.path).join("a.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn switch_branch_with_stash_keep_apply_conflict_failure_and_guards() {
+        use crate::test_support::{git_fixture, isolated_gitconfig, system_git};
+        fn git(repo: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new(system_git())
+                .current_dir(repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        let fixture = git_fixture("switch-with-stash");
+        let repo = fixture.repo("repo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        fs::write(repo.join("clean.txt"), "clean\n").unwrap();
+        git(&repo, &["add", "shared.txt", "clean.txt"]);
+        git(&repo, &["commit", "-m", "base"]);
+
+        git(&repo, &["checkout", "-b", "feature-clean"]);
+        fs::write(repo.join("feature.txt"), "feature\n").unwrap();
+        git(&repo, &["add", "feature.txt"]);
+        git(&repo, &["commit", "-m", "feature commit"]);
+
+        git(&repo, &["checkout", "-b", "feature-conflict", "main"]);
+        fs::write(repo.join("shared.txt"), "branch-version\n").unwrap();
+        git(&repo, &["add", "shared.txt"]);
+        git(&repo, &["commit", "-m", "conflicting branch"]);
+
+        git(&repo, &["checkout", "main"]);
+        let backend = fixture.backend();
+        let path = repo.to_str().unwrap().to_string();
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+
+        // 1. Stale generation rejected without creating stash or switching branch.
+        fs::write(repo.join("shared.txt"), "dirty-keep\n").unwrap();
+        fs::write(repo.join("extra.txt"), "untracked-keep\n").unwrap();
+        let stale = switch_branch_with_stash(
+            &backend,
+            &path,
+            "feature-clean",
+            None,
+            "keep",
+            true,
+            opened.generation + 99,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, "stale");
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+        assert!(git(&repo, &["stash", "list"]).is_empty());
+
+        // 2. Keep mode: stashes tracked + untracked and switches cleanly.
+        let kept = switch_branch_with_stash(
+            &backend,
+            &path,
+            "feature-clean",
+            None,
+            "keep",
+            true,
+            opened.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.mode, "keep");
+        assert!(!kept.applied);
+        assert!(kept.kept);
+        assert!(!kept.conflicted);
+        assert_eq!(kept.snapshot.branch.name.as_deref(), Some("feature-clean"));
+        assert!(kept.snapshot.files.is_empty());
+        assert!(!repo.join("extra.txt").exists());
+        assert!(git(&repo, &["stash", "list", "--format=%H"]).contains(&kept.stash_oid));
+
+        // 3. Apply mode (clean): stashes and applies back onto main while keeping stash record.
+        fs::write(repo.join("clean.txt"), "clean-edited\n").unwrap();
+        let applied = switch_branch_with_stash(
+            &backend,
+            &path,
+            "main",
+            None,
+            "apply",
+            false,
+            kept.generation,
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.mode, "apply");
+        assert!(applied.applied);
+        assert!(applied.kept);
+        assert!(!applied.conflicted);
+        assert!(applied.conflict_paths.is_empty());
+        assert_eq!(applied.snapshot.branch.name.as_deref(), Some("main"));
+        assert_eq!(
+            fs::read_to_string(repo.join("clean.txt")).unwrap(),
+            "clean-edited\n"
+        );
+        assert!(git(&repo, &["stash", "list", "--format=%H"]).contains(&applied.stash_oid));
+
+        // Reset clean.txt, create conflicting worktree change, apply onto feature-conflict.
+        git(&repo, &["checkout", "--", "clean.txt"]);
+        fs::write(repo.join("shared.txt"), "local-conflict-edit\n").unwrap();
+        let conflicted = switch_branch_with_stash(
+            &backend,
+            &path,
+            "feature-conflict",
+            None,
+            "apply",
+            false,
+            applied.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(conflicted.applied);
+        assert!(conflicted.kept);
+        assert!(conflicted.conflicted);
+        assert_eq!(conflicted.conflict_paths, vec!["shared.txt".to_string()]);
+        assert_eq!(
+            conflicted.snapshot.branch.name.as_deref(),
+            Some("feature-conflict")
+        );
+        assert!(git(&repo, &["stash", "list", "--format=%H"]).contains(&conflicted.stash_oid));
+
+        // 4. Ongoing conflict blocks switch_branch_with_stash.
+        let blocked = switch_branch_with_stash(
+            &backend,
+            &path,
+            "main",
+            None,
+            "keep",
+            false,
+            conflicted.generation,
+            6,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.code, "switch_blocked_operation");
+
+        // Resolve conflict and test switch failure after stash (target branch checked out in worktree).
+        git(&repo, &["reset", "--hard", "HEAD"]);
+        let wt_dir = fixture.repo("wt-main");
+        git(&repo, &["worktree", "add", wt_dir.to_str().unwrap(), "main"]);
+        fs::write(repo.join("shared.txt"), "precious-local-work\n").unwrap();
+        let fail_err = switch_branch_with_stash(
+            &backend,
+            &path,
+            "main",
+            None,
+            "keep",
+            false,
+            conflicted.generation,
+            7,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(fail_err.code, "switch_after_stash_failed");
+        let top_stash = git(&repo, &["stash", "list", "-1", "--format=%H"]);
+        assert!(
+            fail_err.message.contains(&top_stash),
+            "expected preserved stash_oid {top_stash} in error: {}",
+            fail_err.message
+        );
+        assert!(git(&repo, &["stash", "show", "-p", &top_stash]).contains("precious-local-work"));
     }
 }

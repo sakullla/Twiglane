@@ -441,6 +441,15 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
     }
 
     pub async fn run(&mut self, spec: CommandSpec) -> Result<ProcessOutput, AppError> {
+        self.run_with_env(spec, Vec::new()).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn run_with_env(
+        &mut self,
+        spec: CommandSpec,
+        env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<ProcessOutput, AppError> {
         // 装箱异步主体，控制多步写操作状态机栈占用。
         Box::pin(async move {
             if self.scheduler.shutdown.is_cancelled() {
@@ -463,7 +472,13 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
                     program: spec.program,
                     args: spec.args,
                     directory: None,
-                    extra_env: self.scheduler.extra_env.clone(),
+                    extra_env: self
+                        .scheduler
+                        .extra_env
+                        .iter()
+                        .cloned()
+                        .chain(env)
+                        .collect(),
                     timeout: self.scheduler.timeout,
                     output_limit: spec.output_limit.unwrap_or(self.scheduler.output_limit),
                     shutdown: self.scheduler.shutdown.clone(),

@@ -757,6 +757,9 @@ pub struct StashRecord {
     pub oid: String,
     pub message: String,
     pub committed_at: i64,
+    /// 储藏记录的首个父提交 OID（基线提交），用于历史视图标注储藏徽标；旧版远端缺失时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2063,4 +2066,134 @@ pub struct ExternalToolLaunchResult {
     pub executable: String,
     pub launched_args: Vec<String>,
     pub note: String,
+}
+
+/// R1：脏工作区「暂存并切换（Stash & Switch）」执行结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchWithStashResult {
+    pub generation: u64,
+    pub branch_state: BranchState,
+    pub snapshot: StatusSnapshot,
+    pub stash_oid: String,
+    /// `keep`（留在储藏）或 `apply`（切换后尝试带回改动）。
+    pub mode: String,
+    pub applied: bool,
+    /// 始终保留刚创建的储藏记录，不静默丢弃改动。
+    pub kept: bool,
+    pub conflicted: bool,
+    pub conflict_paths: Vec<String>,
+    pub note: String,
+}
+
+/// R2：历史单文件恢复到工作区的只读预览。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreCommitFilePreview {
+    pub generation: u64,
+    pub commit_oid: String,
+    pub source_oid: String,
+    /// `at`（恢复到此提交版本）或 `before`（恢复到此提交之前/父提交版本）。
+    pub mode: String,
+    pub path: String,
+    /// `write`（写入目标版本内容）或 `delete`（目标版本中不存在该文件，从工作区删除）。
+    pub action: String,
+    pub worktree_exists: bool,
+    pub worktree_dirty: bool,
+    pub staged_dirty: bool,
+    pub will_overwrite_worktree: bool,
+    pub note: String,
+}
+
+/// R2：历史单文件恢复到工作区的执行结果（仅写工作区，不写索引与 HEAD）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreCommitFileResult {
+    pub generation: u64,
+    pub commit_oid: String,
+    pub source_oid: String,
+    /// `at` 或 `before`。
+    pub mode: String,
+    pub path: String,
+    /// `write` 或 `delete`。
+    pub action: String,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R3：可视化 Git Bisect 当前状态（支持自动接管外部终端启动的 bisect 会话）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BisectState {
+    pub active: bool,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad_oid: Option<String>,
+    pub good_oids: Vec<String>,
+    pub skip_oids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_commits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culprit_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub culprit_summary: Option<String>,
+    pub status_note: String,
+}
+
+/// R3：Git Bisect 写操作（start / mark / reset）的统一返回结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BisectActionResult {
+    pub generation: u64,
+    pub bisect_state: BisectState,
+    pub snapshot: StatusSnapshot,
+    pub note: String,
+}
+
+/// R4：预览式清理未跟踪文件的单条待清理项。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub ignored: bool,
+}
+
+/// R4：`git clean` 只读 dry-run 预览结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanPreview {
+    pub generation: u64,
+    pub include_directories: bool,
+    pub include_ignored: bool,
+    pub entries: Vec<CleanEntry>,
+    pub total_count: u32,
+    pub truncated: bool,
+    pub note: String,
+}
+
+/// R4：`git clean` 精确路径清理结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanResult {
+    pub generation: u64,
+    pub removed_paths: Vec<String>,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
 }

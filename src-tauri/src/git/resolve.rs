@@ -3611,10 +3611,12 @@ async fn discard_in_guard(
         || operation == "rebase"
         || operation == "cherry-pick"
         || operation == "revert"
+        || operation == "bisect"
+        || operation == "squash"
     {
         return Err(AppError::new(
             "discard_busy",
-            "有进行中的合并或其他操作时，不能放弃文件。未写入。",
+            "有进行中的合并、变基或二分排查等操作时，不能放弃文件。未写入。",
         ));
     }
     let plan = discard_plan(&snapshot, paths)?;

@@ -1,18 +1,21 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::AppError;
 use crate::git::advice::{classify_problem, problem_error};
 use crate::git::changes::response_from_diff;
 use crate::git::command::{
-    any_commit_command, check_branch_command, commit_detail_command, commit_diff_command,
-    commit_header_command, commit_numstat_command, commit_object_command, commit_signature_command,
-    delete_branch_command, detach_at_command, diff_tree_command, history_details_command,
-    history_log_command, ignored_files_command, line_history_command, local_branch_names_command,
-    ref_labels_command, reset_branch_command, rev_parse_command, show_current_branch_command,
-    stash_apply_command, stash_branch_command, stash_drop_command, stash_list_command,
-    stash_push_options_command, status_command, switch_command, unpushed_tips_command,
+    any_commit_command, cat_blob_command, cat_file_size_command, check_branch_command,
+    commit_detail_command, commit_diff_command, commit_header_command, commit_numstat_command,
+    commit_object_command, commit_signature_command, delete_branch_command, detach_at_command,
+    diff_tree_command, history_details_command, history_log_command, ignored_files_command,
+    line_history_command, local_branch_names_command, ls_tree_entry_command, ref_labels_command,
+    reset_branch_command, rev_parse_command, show_current_branch_command, stash_apply_command,
+    stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
+    status_command, switch_command, task_diff_command, unpushed_tips_command,
     verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
     LINE_HISTORY_MARKER,
 };
@@ -31,8 +34,9 @@ use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard
 use crate::model::{
     ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffLine, FileHistoryPage,
     HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResetMode,
-    ResolvedRevision, StashApplyResult, StashBranchResult, StashDetail, StashFileChange,
-    StashOptions, StashPreview, StashRecord, StashSaveResult, StashState, StatusSnapshot,
+    ResolvedRevision, RestoreCommitFilePreview, RestoreCommitFileResult, StashApplyResult,
+    StashBranchResult, StashDetail, StashFileChange, StashOptions, StashPreview, StashRecord,
+    StashSaveResult, StashState, StatusSnapshot,
 };
 use crate::redact::contains_secret;
 
@@ -394,6 +398,877 @@ pub async fn commit_file_diff(
         as_text,
     )
     .await
+}
+
+const RESTORE_BLOB_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct TreeEntryInfo {
+    mode: String,
+    kind: String,
+    oid: String,
+}
+
+#[derive(Debug, Clone)]
+struct RestorePlan {
+    commit_oid: String,
+    source_oid: String,
+    mode: String,
+    display_path: String,
+    action: String,
+    blob_oid: Option<String>,
+    executable: bool,
+    worktree_exists: bool,
+    worktree_dirty: bool,
+    staged_dirty: bool,
+    will_overwrite_worktree: bool,
+    note: String,
+}
+
+fn validate_restore_relative(relative: &str) -> Result<(PathBuf, String), AppError> {
+    let requested = safe_relative(relative)?;
+    let mut parts = Vec::new();
+    for component in requested.components() {
+        match component {
+            Component::Normal(name) => {
+                let text = name.to_string_lossy();
+                if text.eq_ignore_ascii_case(".git") {
+                    return Err(AppError::new(
+                        "invalid_path",
+                        "不能访问或恢复 .git 目录下的路径。",
+                    ));
+                }
+                parts.push(text.into_owned());
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(AppError::new(
+                    "invalid_path",
+                    "恢复路径必须留在仓库内部。",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(AppError::new("invalid_path", "路径不能为空。"));
+    }
+    let normalized = parts.join("/");
+    Ok((PathBuf::from(&normalized), normalized))
+}
+
+fn parse_ls_tree_entry(stdout: &[u8], expected_path: &str) -> Result<Option<TreeEntryInfo>, AppError> {
+    let mut dir_prefix = String::with_capacity(expected_path.len() + 1);
+    dir_prefix.push_str(expected_path);
+    dir_prefix.push('/');
+    for record in stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&record[..tab]).map_err(|_| {
+            AppError::new("history_parse", "无法解析历史树条目，未修改仓库。")
+        })?;
+        let entry_path = std::str::from_utf8(&record[tab + 1..]).map_err(|_| {
+            AppError::new("history_encoding", "历史文件路径无法安全解析，未修改仓库。")
+        })?;
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("").to_string();
+        let kind = fields.next().unwrap_or("").to_string();
+        let oid = fields.next().unwrap_or("").to_ascii_lowercase();
+        if entry_path == expected_path {
+            return Ok(Some(TreeEntryInfo { mode, kind, oid }));
+        }
+        if entry_path.starts_with(&dir_prefix) {
+            return Ok(Some(TreeEntryInfo {
+                mode: "040000".to_string(),
+                kind: "tree".to_string(),
+                oid,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn inspect_worktree_target(root: &Path, relative: &Path) -> Result<bool, AppError> {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() {
+        return Err(AppError::new("invalid_path", "目标路径不能为空。"));
+    }
+    for component in &components[..components.len() - 1] {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::new(
+                        "restore_unsupported_entry",
+                        "目标路径经过符号链接，拒绝写入工作区。",
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(AppError::new(
+                        "restore_unsupported_entry",
+                        "目标路径的父级不是目录，无法恢复该文件。",
+                    ));
+                }
+                if current.join(".git").symlink_metadata().is_ok() {
+                    return Err(AppError::new(
+                        "restore_unsupported_entry",
+                        "目标路径位于嵌套 Git 仓库内，拒绝恢复。",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(AppError::new(
+                    "path_unreadable",
+                    format!("无法检查目标路径目录：{error}"),
+                ));
+            }
+        }
+    }
+    let target = root.join(relative);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::new(
+                    "restore_unsupported_entry",
+                    "工作区当前目标为符号链接，不支持覆盖或删除。",
+                ));
+            }
+            if meta.is_dir() {
+                if target.join(".git").symlink_metadata().is_ok() {
+                    return Err(AppError::new(
+                        "restore_unsupported_entry",
+                        "工作区当前目标为嵌套 Git 仓库，不支持恢复。",
+                    ));
+                }
+                return Err(AppError::new(
+                    "restore_unsupported_entry",
+                    "工作区当前目标为目录，不支持作为普通文件恢复。",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(AppError::new(
+                    "restore_unsupported_entry",
+                    "工作区当前目标为特殊文件，不支持恢复。",
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(AppError::new(
+            "path_unreadable",
+            format!("无法读取工作区目标文件状态：{error}"),
+        )),
+    }
+}
+
+fn validate_tree_entry_kind(entry: &TreeEntryInfo) -> Result<bool, AppError> {
+    match (entry.mode.as_str(), entry.kind.as_str()) {
+        ("100644", "blob") => Ok(false),
+        ("100755", "blob") => Ok(true),
+        ("160000", _) => Err(AppError::new(
+            "restore_unsupported_entry",
+            "不支持恢复子模块（gitlink）条目。",
+        )),
+        ("120000", _) => Err(AppError::new(
+            "restore_unsupported_entry",
+            "不支持恢复符号链接条目。",
+        )),
+        ("040000", _) | (_, "tree") => Err(AppError::new(
+            "restore_unsupported_entry",
+            "仅支持恢复普通文件，不支持目录条目。",
+        )),
+        _ => Err(AppError::new(
+            "restore_unsupported_entry",
+            "仅支持恢复普通文件，不支持该类型条目。",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_restore_plan(
+    root: &Path,
+    commit: &HistoryCommit,
+    parent_oid: Option<&str>,
+    mode: &str,
+    requested: &Path,
+    display: &str,
+    snapshot: &StatusSnapshot,
+    source_entry: Option<TreeEntryInfo>,
+    commit_entry: Option<TreeEntryInfo>,
+) -> Result<RestorePlan, AppError> {
+    if snapshot.files.iter().any(|file| file.unmerged) {
+        return Err(AppError::new(
+            "restore_conflicted",
+            "工作区存在未解决的冲突，不能恢复历史文件。请先解决冲突。",
+        ));
+    }
+    let status_file = snapshot.files.iter().find(|file| file.path == display);
+    if status_file.is_some_and(|file| file.submodule.is_some()) {
+        return Err(AppError::new(
+            "restore_unsupported_entry",
+            "不支持恢复子模块（gitlink）条目。",
+        ));
+    }
+    let source_oid = resolve_restore_source_oid(commit, parent_oid, mode)?;
+    let (action, blob_oid, executable) = match source_entry {
+        Some(entry) => {
+            let executable = validate_tree_entry_kind(&entry)?;
+            ("write".to_string(), Some(entry.oid), executable)
+        }
+        None => {
+            if let Some(entry) = commit_entry {
+                validate_tree_entry_kind(&entry)?;
+            }
+            ("delete".to_string(), None, false)
+        }
+    };
+    let worktree_exists = inspect_worktree_target(root, requested)?;
+    let worktree_dirty = status_file
+        .is_some_and(|file| file.unstaged != ChangeKind::None || file.untracked);
+    let staged_dirty = status_file.is_some_and(|file| file.staged != ChangeKind::None);
+    let will_overwrite_worktree = worktree_exists;
+    let short_source = &source_oid[..source_oid.len().min(7)];
+    let note = if action == "write" {
+        let mut text = format!(
+            "将把 {display} 的工作区内容恢复为提交 {short_source} 中的版本（仅写工作区，不修改暂存区与 HEAD）。"
+        );
+        if worktree_dirty {
+            text.push_str("注意：当前工作区对该文件有未提交修改，确认后将被覆盖。");
+        }
+        if staged_dirty {
+            text.push_str("暂存区中的已有改动不会被覆盖或清空。");
+        }
+        text
+    } else if worktree_exists {
+        let mut text = format!(
+            "提交 {short_source} 中不存在 {display}，确认后将从工作区删除该文件（不修改暂存区与 HEAD）。"
+        );
+        if worktree_dirty {
+            text.push_str("注意：当前工作区对该文件有未提交修改，删除后无法从 Git 历史恢复未提交内容。");
+        }
+        text
+    } else {
+        format!(
+            "提交 {short_source} 与当前工作区中均不存在 {display}；确认后工作区、暂存区与 HEAD 均保持不变。"
+        )
+    };
+    Ok(RestorePlan {
+        commit_oid: commit.oid.clone(),
+        source_oid,
+        mode: mode.to_string(),
+        display_path: display.to_string(),
+        action,
+        blob_oid,
+        executable,
+        worktree_exists,
+        worktree_dirty,
+        staged_dirty,
+        will_overwrite_worktree,
+        note,
+    })
+}
+
+fn resolve_restore_source_oid(
+    commit: &HistoryCommit,
+    parent_oid: Option<&str>,
+    mode: &str,
+) -> Result<String, AppError> {
+    match mode {
+        "at" => Ok(commit.oid.clone()),
+        "before" => {
+            if commit.parents.is_empty() {
+                return Err(AppError::new(
+                    "restore_no_parent",
+                    "首个提交没有父提交，无法恢复到此提交之前。",
+                ));
+            }
+            match parent_oid {
+                Some(requested) => {
+                    if !commit.parents.iter().any(|parent| parent == requested) {
+                        return Err(AppError::new(
+                            "invalid_revision",
+                            "指定的父提交不属于该提交，未修改仓库。",
+                        ));
+                    }
+                    Ok(requested.to_string())
+                }
+                None => Ok(commit.parents[0].clone()),
+            }
+        }
+        _ => Err(AppError::new(
+            "invalid_mode",
+            "无效的历史文件恢复模式，仅支持 at 或 before。",
+        )),
+    }
+}
+
+/// R2：历史单文件恢复到工作区的只读预览（不写入磁盘、索引或 HEAD）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_commit_file_preview(
+    backend: &Backend,
+    path: &str,
+    commit_oid: &str,
+    parent_oid: Option<&str>,
+    mode: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<RestoreCommitFilePreview, AppError> {
+    let root = repo_root(path)?;
+    let commit_oid = validate_oid(commit_oid)?;
+    let parent_oid = parent_oid
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(validate_oid)
+        .transpose()?;
+    let mode = match mode.trim() {
+        "at" => "at",
+        "before" => "before",
+        _ => {
+            return Err(AppError::new(
+                "invalid_mode",
+                "无效的历史文件恢复模式，仅支持 at 或 before。",
+            ));
+        }
+    };
+    let (requested, display) = validate_restore_relative(relative)?;
+    let git = require_git(backend).await?;
+
+    let snapshot = read_status(backend, &root, generation, request_id).await?;
+    let generation = snapshot.generation;
+    let (header, generation) = read_log(
+        backend,
+        &root,
+        &git.path,
+        generation,
+        internal_request_id(),
+        commit_header_command(&git.path, &root, &commit_oid),
+    )
+    .await?;
+    let mut commits = parse_history_records(&header)?;
+    let Some(commit) = commits.pop() else {
+        return Err(AppError::new(
+            "commit_missing",
+            "找不到这个提交，未修改仓库。",
+        ));
+    };
+    let source_oid = resolve_restore_source_oid(&commit, parent_oid.as_deref(), mode)?;
+    let (tree_out, generation) = read_output(
+        backend,
+        &root,
+        generation,
+        internal_request_id(),
+        ls_tree_entry_command(&git.path, &root, &source_oid, &requested),
+    )
+    .await?;
+    if tree_out.exit_code != 0 {
+        return Err(git_failure(
+            "history_failed",
+            &tree_out,
+            "无法读取目标历史提交中的文件条目。",
+        ));
+    }
+    let source_entry = parse_ls_tree_entry(&tree_out.stdout, &display)?;
+    let (commit_entry, generation) = if source_entry.is_none() && mode == "before" {
+        let (commit_tree_out, generation) = read_output(
+            backend,
+            &root,
+            generation,
+            internal_request_id(),
+            ls_tree_entry_command(&git.path, &root, &commit_oid, &requested),
+        )
+        .await?;
+        if commit_tree_out.exit_code != 0 {
+            return Err(git_failure(
+                "history_failed",
+                &commit_tree_out,
+                "无法读取历史提交中的文件条目。",
+            ));
+        }
+        (
+            parse_ls_tree_entry(&commit_tree_out.stdout, &display)?,
+            generation,
+        )
+    } else {
+        (None, generation)
+    };
+    let plan = build_restore_plan(
+        &root,
+        &commit,
+        parent_oid.as_deref(),
+        mode,
+        &requested,
+        &display,
+        &snapshot,
+        source_entry,
+        commit_entry,
+    )?;
+    Ok(RestoreCommitFilePreview {
+        generation,
+        commit_oid: plan.commit_oid,
+        source_oid: plan.source_oid,
+        mode: plan.mode,
+        path: plan.display_path,
+        action: plan.action,
+        worktree_exists: plan.worktree_exists,
+        worktree_dirty: plan.worktree_dirty,
+        staged_dirty: plan.staged_dirty,
+        will_overwrite_worktree: plan.will_overwrite_worktree,
+        note: plan.note,
+    })
+}
+
+/// R2：历史单文件恢复到工作区（仅写工作区，绝不改写暂存区索引或 HEAD）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_commit_file(
+    backend: &Backend,
+    path: &str,
+    commit_oid: &str,
+    parent_oid: Option<&str>,
+    mode: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<RestoreCommitFileResult, AppError> {
+    let root = repo_root(path)?;
+    let commit_oid = validate_oid(commit_oid)?;
+    let parent_oid = parent_oid
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(validate_oid)
+        .transpose()?;
+    let mode = match mode.trim() {
+        "at" => "at",
+        "before" => "before",
+        _ => {
+            return Err(AppError::new(
+                "invalid_mode",
+                "无效的历史文件恢复模式，仅支持 at 或 before。",
+            ));
+        }
+    };
+    let (requested, display) = validate_restore_relative(relative)?;
+    ensure_no_index_lock(&root)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("files", &repo_key(&root)))?;
+    let mut guard = backend
+        .scheduler
+        .lock_write(&repo_key(&root), request_id, generation)
+        .await?;
+    let outcome = restore_commit_file_in_guard(
+        &mut guard,
+        backend,
+        &git.path,
+        &root,
+        &commit_oid,
+        parent_oid.as_deref(),
+        mode,
+        &requested,
+        &display,
+    )
+    .await;
+    let generation = guard.finish();
+    let plan = outcome.map_err(|error| attach_generation(error, generation))?;
+    let snapshot = settle_read!(backend, &root, generation, |current| {
+        read_status(backend, &root, current, internal_request_id()).await
+    })?;
+    let short_source = &plan.source_oid[..plan.source_oid.len().min(7)];
+    let note = if plan.action == "write" {
+        format!("已将 {} 恢复为提交 {short_source} 中的版本（仅写工作区，暂存区与 HEAD 未变）。", plan.display_path)
+    } else {
+        format!("已按提交 {short_source} 状态从工作区移除 {}（暂存区与 HEAD 未变）。", plan.display_path)
+    };
+    Ok(RestoreCommitFileResult {
+        generation: snapshot.generation,
+        commit_oid: plan.commit_oid,
+        source_oid: plan.source_oid,
+        mode: plan.mode,
+        path: plan.display_path,
+        action: plan.action,
+        note,
+        snapshot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_commit_file_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    backend: &Backend,
+    git: &Path,
+    root: &Path,
+    commit_oid: &str,
+    parent_oid: Option<&str>,
+    mode: &str,
+    requested: &Path,
+    display: &str,
+) -> Result<RestorePlan, AppError> {
+    ensure_no_index_lock(root)?;
+    let snapshot = status_in_guard(guard, backend, git, root).await?;
+    let (header_prog, header_args) = commit_header_command(git, root, commit_oid);
+    let header_out = guard
+        .run(CommandSpec {
+            program: header_prog,
+            args: header_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if header_out.exit_code != 0 {
+        return Err(AppError::new("commit_missing", "找不到这个提交，未修改仓库。"));
+    }
+    let mut commits = parse_history_records(&header_out.stdout)?;
+    let Some(commit) = commits.pop() else {
+        return Err(AppError::new("commit_missing", "找不到这个提交，未修改仓库。"));
+    };
+    let source_oid = resolve_restore_source_oid(&commit, parent_oid, mode)?;
+    let (tree_prog, tree_args) = ls_tree_entry_command(git, root, &source_oid, requested);
+    let tree_out = guard
+        .run(CommandSpec {
+            program: tree_prog,
+            args: tree_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if tree_out.exit_code != 0 {
+        return Err(git_failure(
+            "history_failed",
+            &tree_out,
+            "无法读取目标历史提交中的文件条目，未修改工作区。",
+        ));
+    }
+    let source_entry = parse_ls_tree_entry(&tree_out.stdout, display)?;
+    let commit_entry = if source_entry.is_none() && mode == "before" {
+        let (c_prog, c_args) = ls_tree_entry_command(git, root, commit_oid, requested);
+        let c_out = guard
+            .run(CommandSpec {
+                program: c_prog,
+                args: c_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: false,
+            })
+            .await?;
+        if c_out.exit_code != 0 {
+            return Err(git_failure(
+                "history_failed",
+                &c_out,
+                "无法读取历史提交中的文件条目，未修改工作区。",
+            ));
+        }
+        parse_ls_tree_entry(&c_out.stdout, display)?
+    } else {
+        None
+    };
+
+    let plan = build_restore_plan(
+        root,
+        &commit,
+        parent_oid,
+        mode,
+        requested,
+        display,
+        &snapshot,
+        source_entry,
+        commit_entry,
+    )?;
+
+    let target = root.join(requested);
+    if plan.action == "write" {
+        let Some(blob_oid) = plan.blob_oid.as_deref() else {
+            return Err(AppError::new(
+                "history_failed",
+                "缺少历史文件内容标识，未写入工作区。",
+            ));
+        };
+        let (blob_prog, blob_args) = cat_blob_command(git, root, blob_oid);
+        let blob_out = guard
+            .run(CommandSpec {
+                program: blob_prog,
+                args: blob_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: Some(RESTORE_BLOB_MAX_BYTES),
+                writes: false,
+            })
+            .await?;
+        if blob_out.exit_code != 0 {
+            return Err(git_failure(
+                "restore_failed",
+                &blob_out,
+                "读取历史文件内容失败，未修改工作区。",
+            ));
+        }
+        // 写入前再次确认父级没有符号链接或嵌套仓库。
+        inspect_worktree_target(root, requested)?;
+        crate::atomic::atomic_write(&target, &blob_out.stdout).map_err(|error| {
+            AppError::new(
+                "restore_failed",
+                format!("写入工作区文件失败：{error}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = fs::Permissions::from_mode(if plan.executable { 0o755 } else { 0o644 });
+            let _ = fs::set_permissions(&target, perm);
+        }
+        guard.mark_written();
+    } else if plan.worktree_exists {
+        inspect_worktree_target(root, requested)?;
+        fs::remove_file(&target).map_err(|error| {
+            AppError::new(
+                "restore_failed",
+                format!("从工作区删除文件失败：{error}"),
+            )
+        })?;
+        guard.mark_written();
+    }
+    Ok(plan)
+}
+
+/// R2：只读对比「历史提交中的文件版本」与「当前工作区文件」（支持单侧缺失与二进制统计）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_worktree_file_diff(
+    backend: &Backend,
+    path: &str,
+    commit_oid: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+) -> Result<crate::model::DiffResponse, AppError> {
+    let root = repo_root(path)?;
+    let commit_oid = validate_oid(commit_oid)?;
+    let (requested, display) = validate_restore_relative(relative)?;
+    let git = require_git(backend).await?;
+    let context = context.min(crate::git::changes::FULL_FILE_CONTEXT);
+
+    let generation =
+        verify_commit_exists(backend, &root, &git.path, &commit_oid, generation, request_id)
+            .await?;
+
+    let (tree_out, generation) = read_output(
+        backend,
+        &root,
+        generation,
+        internal_request_id(),
+        ls_tree_entry_command(&git.path, &root, &commit_oid, &requested),
+    )
+    .await?;
+    if tree_out.exit_code != 0 {
+        return Err(git_failure(
+            "diff_failed",
+            &tree_out,
+            "无法读取历史提交中的文件信息。",
+        ));
+    }
+    let commit_entry = parse_ls_tree_entry(&tree_out.stdout, &display)?;
+    if commit_entry
+        .as_ref()
+        .is_some_and(|entry| entry.mode == "040000" || entry.kind == "tree")
+    {
+        return Err(AppError::new(
+            "diff_failed",
+            "无法对目录条目生成单文件工作区对比。",
+        ));
+    }
+    let commit_exists = commit_entry.is_some();
+
+    let (worktree_exists, worktree_size) = inspect_worktree_diff_side(&root, &requested)?;
+
+    if !commit_exists && !worktree_exists {
+        let parsed = parse_diff(&[], false)?;
+        let mut response = response_from_diff(
+            generation,
+            &display,
+            false,
+            &parsed,
+            &[],
+            None,
+            (None, None),
+            offset,
+            limit,
+        )?;
+        response.summary = "该文件在所选历史提交与当前工作区中均不存在。".to_string();
+        return Ok(response);
+    }
+
+    let use_no_index = !commit_exists && worktree_exists;
+    let paths = vec![requested.clone()];
+    let (program, args) = task_diff_command(
+        &git.path,
+        &root,
+        &commit_oid,
+        &paths,
+        use_no_index,
+        context,
+        as_text,
+    );
+    let output_limit = capture_limit(backend);
+    let scheduled = backend
+        .scheduler
+        .execute(crate::git::schedule::GitJob {
+            repo_key: repo_key(&root),
+            kind: JobKind::Read,
+            request_id: internal_request_id(),
+            generation,
+            program,
+            args,
+            stdin: None,
+            truncate_stdout: true,
+            output_limit: Some(output_limit),
+            env: Vec::new(),
+        })
+        .await
+        .map_err(history_limit)?;
+    if diff_failed(&scheduled.output) {
+        return Err(git_failure(
+            "diff_failed",
+            &scheduled.output,
+            "无法读取历史提交与当前工作区的差异，未修改仓库。",
+        ));
+    }
+    let raw = first_file_diff(&scheduled.output.stdout);
+    let truncated = scheduled.output.stdout_truncated || raw.len() != scheduled.output.stdout.len();
+    let parsed = if as_text {
+        crate::git::patch::parse_diff_as_text(raw, truncated)?
+    } else {
+        parse_diff(raw, truncated)?
+    };
+    let sizes = if crate::git::changes::diff_is_binary(&parsed, None) {
+        let old_size = match commit_entry.as_ref().filter(|entry| entry.kind == "blob") {
+            Some(entry) => {
+                let (size_out, _) = read_output(
+                    backend,
+                    &root,
+                    scheduled.generation,
+                    internal_request_id(),
+                    cat_file_size_command(&git.path, &root, &entry.oid),
+                )
+                .await?;
+                if size_out.exit_code == 0 {
+                    String::from_utf8_lossy(&size_out.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        (old_size, worktree_size)
+    } else {
+        (None, None)
+    };
+    let mut response = response_from_diff(
+        scheduled.generation,
+        &display,
+        false,
+        &parsed,
+        raw,
+        None,
+        sizes,
+        offset,
+        limit,
+    )?;
+    if raw.is_empty() {
+        response.summary = if commit_exists && worktree_exists {
+            "所选历史提交与当前工作区内容一致。".to_string()
+        } else if !commit_exists && worktree_exists {
+            "所选历史提交中不存在该文件，当前工作区为空文件。".to_string()
+        } else {
+            "所选历史提交存在该文件，但当前工作区中已不存在。".to_string()
+        };
+    }
+    if !as_text && crate::git::preview::wants_preview(&display, raw) {
+        response.preview = Some(crate::git::preview::PreviewSources {
+            repository: root.to_string_lossy().into_owned(),
+            old: commit_exists.then(|| crate::git::preview::PreviewSource {
+                revision: commit_oid.clone(),
+                path: display.clone(),
+            }),
+            new: worktree_exists.then(|| crate::git::preview::PreviewSource {
+                revision: "worktree".into(),
+                path: display.clone(),
+            }),
+        });
+    }
+    if crate::git::document::is_markdown(&display) {
+        response.document = Some(crate::git::preview::PreviewSources {
+            repository: root.to_string_lossy().into_owned(),
+            old: commit_exists.then(|| crate::git::preview::PreviewSource {
+                revision: commit_oid,
+                path: display.clone(),
+            }),
+            new: worktree_exists.then(|| crate::git::preview::PreviewSource {
+                revision: "worktree".into(),
+                path: display,
+            }),
+        });
+    }
+    Ok(response)
+}
+
+fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<(bool, Option<u64>), AppError> {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AppError::new(
+                    "invalid_path",
+                    "路径经过符号链接，无法读取工作区文件。",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((false, None)),
+            Err(error) => {
+                return Err(AppError::new(
+                    "path_unreadable",
+                    format!("无法检查工作区路径：{error}"),
+                ));
+            }
+        }
+    }
+    let target = root.join(relative);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => Ok((true, Some(meta.len()))),
+        Ok(meta) if meta.file_type().is_symlink() => Ok((true, None)),
+        Ok(meta) if meta.is_dir() => {
+            if target.join(".git").symlink_metadata().is_ok() {
+                Ok((true, None))
+            } else {
+                Ok((false, None))
+            }
+        }
+        Ok(_) => Ok((false, None)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok((false, None)),
+        Err(error) => Err(AppError::new(
+            "path_unreadable",
+            format!("无法读取工作区文件状态：{error}"),
+        )),
+    }
 }
 
 /// 任意两个提交之间某个文件的差异（默认 `as_text = false`，供既有调用方保持签名兼容）。
@@ -3608,7 +4483,7 @@ fn status_name(kind: char) -> String {
     .to_string()
 }
 
-fn parse_stash_list(bytes: &[u8]) -> Result<Vec<StashRecord>, AppError> {
+pub(crate) fn parse_stash_list(bytes: &[u8]) -> Result<Vec<StashRecord>, AppError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -3623,10 +4498,21 @@ fn parse_stash_list(bytes: &[u8]) -> Result<Vec<StashRecord>, AppError> {
         if line.trim().is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '\u{1f}');
+        let mut parts = line.splitn(4, '\u{1f}');
         let oid = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let at = parts.next().unwrap_or("0").trim().parse().unwrap_or(0);
-        let message = parts.next().unwrap_or("").trim().to_string();
+        let third = parts.next().unwrap_or("");
+        let (parent_oid, message) = match parts.next() {
+            Some(msg) => {
+                let first_parent = third
+                    .split_whitespace()
+                    .next()
+                    .map(|parent| parent.trim().to_ascii_lowercase())
+                    .filter(|parent| validate_oid(parent).is_ok());
+                (first_parent, msg.trim().to_string())
+            }
+            None => (None, third.trim().to_string()),
+        };
         if validate_oid(&oid).is_err() {
             return Err(AppError::new(
                 "stash_failed",
@@ -3637,6 +4523,7 @@ fn parse_stash_list(bytes: &[u8]) -> Result<Vec<StashRecord>, AppError> {
             oid,
             message,
             committed_at: at,
+            parent_oid,
         });
     }
     Ok(records)
@@ -7017,5 +7904,369 @@ mod tests {
             .trim()
             .is_empty()
         );
+    }
+
+    fn git_out(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new(crate::test_support::system_git())
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            .env("GIT_AUTHOR_NAME", "Twiglane Test")
+            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Twiglane Test")
+            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn stash_list_parses_parent_oid_for_history_badges() {
+        let fixture = crate::test_support::git_fixture("stash-parent-oid");
+        let root = fixture.repo("repo");
+        git_out(&root, &["init", "-b", "main"]);
+        fs::write(root.join("note.txt"), "v1\n").unwrap();
+        git_out(&root, &["add", "note.txt"]);
+        git_out(&root, &["commit", "-m", "first"]);
+        let base_head = git_out(&root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("note.txt"), "v1-dirty\n").unwrap();
+        let backend = fixture.backend();
+        let path = root.to_str().unwrap().to_string();
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+        let saved = save_stash(&backend, &path, false, "wip badge", opened.generation, 2)
+            .await
+            .unwrap();
+        let record = saved
+            .state
+            .records
+            .iter()
+            .find(|r| r.oid == saved.oid)
+            .expect("saved stash record");
+        assert_eq!(record.parent_oid.as_deref(), Some(base_head.as_str()));
+    }
+
+    #[tokio::test]
+    async fn restore_commit_file_writes_worktree_only_and_guards_edge_cases() {
+        let fixture = crate::test_support::git_fixture("restore-commit-file");
+        let root = fixture.repo("repo");
+        git_out(&root, &["init", "-b", "main"]);
+        fs::write(root.join("app.txt"), "v1\n").unwrap();
+        git_out(&root, &["add", "app.txt"]);
+        git_out(&root, &["commit", "-m", "c1"]);
+        let c1 = git_out(&root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("app.txt"), "v2\n").unwrap();
+        fs::write(root.join("added.txt"), "added in c2\n").unwrap();
+        git_out(&root, &["add", "app.txt", "added.txt"]);
+        git_out(&root, &["commit", "-m", "c2"]);
+        let c2 = git_out(&root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("app.txt"), "v3\n").unwrap();
+        git_out(&root, &["add", "app.txt"]);
+        git_out(&root, &["commit", "-m", "c3"]);
+        let c3 = git_out(&root, &["rev-parse", "HEAD"]);
+
+        let backend = fixture.backend();
+        let path = root.to_str().unwrap().to_string();
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // 1. Root commit with mode="before" rejected with restore_no_parent.
+        let no_parent = restore_commit_file_preview(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "before",
+            "app.txt",
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_parent.code, "restore_no_parent");
+
+        // 2. Preview & restore app.txt at c1: writes worktree ONLY; index & HEAD stay untouched.
+        let preview = restore_commit_file_preview(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "at",
+            "app.txt",
+            opened.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.action, "write");
+        assert_eq!(preview.source_oid, c1);
+        assert!(preview.will_overwrite_worktree);
+
+        // Stale generation leaves worktree unchanged.
+        let stale = restore_commit_file(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "at",
+            "app.txt",
+            opened.generation + 42,
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale.code, "stale");
+        assert_eq!(fs::read_to_string(root.join("app.txt")).unwrap(), "v3\n");
+
+        let restored = restore_commit_file(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "at",
+            "app.txt",
+            opened.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.action, "write");
+        assert_eq!(fs::read_to_string(root.join("app.txt")).unwrap(), "v1\n");
+        assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), c3);
+        assert!(
+            git_out(&root, &["diff", "--cached"]).is_empty(),
+            "restore must not modify index"
+        );
+        let app_change = restored
+            .snapshot
+            .files
+            .iter()
+            .find(|f| f.path == "app.txt")
+            .expect("unstaged diff for app.txt");
+        assert_eq!(app_change.staged, ChangeKind::None);
+        assert_eq!(app_change.unstaged, ChangeKind::Modified);
+
+        // 3. Restore added.txt with mode="before" at c2 (where it was added): deletes worktree file only.
+        let before_preview = restore_commit_file_preview(
+            &backend,
+            &path,
+            &c2,
+            None,
+            "before",
+            "added.txt",
+            restored.generation,
+            6,
+        )
+        .await
+        .unwrap();
+        assert_eq!(before_preview.action, "delete");
+        assert_eq!(before_preview.source_oid, c1);
+        assert!(before_preview.worktree_exists);
+
+        let deleted = restore_commit_file(
+            &backend,
+            &path,
+            &c2,
+            None,
+            "before",
+            "added.txt",
+            restored.generation,
+            7,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.action, "delete");
+        assert!(!root.join("added.txt").exists());
+        assert!(
+            git_out(&root, &["diff", "--cached"]).is_empty(),
+            "delete restore must not touch index"
+        );
+
+        // 4. Symlink entry rejected with restore_unsupported_entry.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("app.txt", root.join("link.txt")).unwrap();
+            git_out(&root, &["add", "link.txt"]);
+            git_out(&root, &["commit", "-m", "add symlink"]);
+            let c_link = git_out(&root, &["rev-parse", "HEAD"]);
+            let link_err = restore_commit_file_preview(
+                &backend,
+                &path,
+                &c_link,
+                None,
+                "at",
+                "link.txt",
+                deleted.generation,
+                8,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(link_err.code, "restore_unsupported_entry");
+        }
+
+        // 5. Submodule gitlink (mode 160000) rejected with restore_unsupported_entry.
+        let sub_oid = c1.clone();
+        git_out(
+            &root,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{sub_oid},submod")],
+        );
+        git_out(&root, &["commit", "-m", "add gitlink"]);
+        let c_sub = git_out(&root, &["rev-parse", "HEAD"]);
+        let sub_err = restore_commit_file_preview(
+            &backend,
+            &path,
+            &c_sub,
+            None,
+            "at",
+            "submod",
+            deleted.generation,
+            9,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sub_err.code, "restore_unsupported_entry");
+
+        // 6. Conflict state rejected with restore_conflicted.
+        git_out(&root, &["reset", "--hard", &c3]);
+        git_out(&root, &["checkout", "-b", "side", &c1]);
+        fs::write(root.join("app.txt"), "side\n").unwrap();
+        git_out(&root, &["commit", "-am", "side"]);
+        git_out(&root, &["checkout", "main"]);
+        let merge_out = std::process::Command::new(crate::test_support::system_git())
+            .current_dir(&root)
+            .args(["merge", "side"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            .env("GIT_AUTHOR_NAME", "Twiglane Test")
+            .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Twiglane Test")
+            .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            !merge_out.status.success() && root.join(".git/MERGE_HEAD").exists(),
+            "expected merge conflict precondition, got: {}",
+            String::from_utf8_lossy(&merge_out.stderr)
+        );
+        let conf_err = restore_commit_file_preview(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "at",
+            "app.txt",
+            deleted.generation,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conf_err.code, "restore_conflicted");
+    }
+
+    #[tokio::test]
+    async fn commit_worktree_file_diff_handles_modified_identical_and_missing_sides() {
+        let fixture = crate::test_support::git_fixture("commit-worktree-diff");
+        let root = fixture.repo("repo");
+        git_out(&root, &["init", "-b", "main"]);
+        fs::write(root.join("doc.txt"), "line 1\nline 2\n").unwrap();
+        git_out(&root, &["add", "doc.txt"]);
+        git_out(&root, &["commit", "-m", "c1"]);
+        let c1 = git_out(&root, &["rev-parse", "HEAD"]);
+
+        let backend = fixture.backend();
+        let path = root.to_str().unwrap().to_string();
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        // 1. Both present and modified.
+        fs::write(root.join("doc.txt"), "line 1\nline 2 worktree\n").unwrap();
+        let modified = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "doc.txt",
+            opened.generation,
+            2,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(modified.additions, 1);
+        assert_eq!(modified.deletions, 1);
+        assert!(modified.lines.iter().any(|l| l.text.contains("line 2 worktree")));
+
+        // 2. Present in commit, missing in worktree (deleted side).
+        fs::remove_file(root.join("doc.txt")).unwrap();
+        let deleted_side = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "doc.txt",
+            opened.generation,
+            3,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted_side.additions, 0);
+        assert_eq!(deleted_side.deletions, 2);
+
+        // 3. Missing in commit, present as untracked in worktree (added side).
+        fs::write(root.join("brand-new.txt"), "hello\nworld\n").unwrap();
+        let added_side = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "brand-new.txt",
+            opened.generation,
+            4,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_side.additions, 2);
+        assert_eq!(added_side.deletions, 0);
+
+        // 4. Missing on both sides -> empty diff with clear summary, no error.
+        let both_missing = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "never-existed.txt",
+            opened.generation,
+            5,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(both_missing.additions, 0);
+        assert_eq!(both_missing.deletions, 0);
+        assert!(both_missing.lines.is_empty());
+        assert!(both_missing.summary.contains("均不存在"));
     }
 }

@@ -439,7 +439,7 @@ describe("合并准备", () => {
     expect(screen.getByText("可以快进，没有冲突")).toBeTruthy();
     const group = screen.getByRole("radiogroup", { name: "方式" });
     expect(within(group).getByRole("radio", { name: /快进/ }).getAttribute("aria-checked")).toBe("true");
-    expect(within(group).getByRole("radio", { name: /--no-ff/ }).getAttribute("aria-checked")).toBe("false");
+    expect(within(group).getByRole("radio", { name: /强制创建合并提交/ }).getAttribute("aria-checked")).toBe("false");
     expect(within(group).getByRole("radio", { name: /压缩合并/ }).getAttribute("aria-checked")).toBe("false");
     const next = document.querySelector(".merge-next")?.textContent ?? "";
     expect(next).toContain("直接快进");

@@ -526,9 +526,10 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
       ),
     );
 
-    // 两个文件都出现在目录里，且本地审阅头部不残留 Cliora / 任务范围 / 任务净差异措辞。
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    // 两个文件都出现在目录里，且本地审阅头部与目录不残留 Cliora / 任务范围 / 任务净差异 / 任务文件措辞。
+    const list = await screen.findByRole("listbox", { name: "文件" });
     expect(list.querySelectorAll(".review-outline-row")).toHaveLength(2);
+    expect(screen.getByLabelText("搜索文件")).toBeTruthy();
     const head = document.querySelector(".review-head")!;
     expect(head.getAttribute("aria-label")).toBe("本地审阅范围");
     expect(head.textContent).not.toContain("任务净差异");
@@ -565,7 +566,7 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
       },
     });
 
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    const list = await screen.findByRole("listbox", { name: "文件" });
     expect(list.querySelector('.review-outline-row[data-path="src/app.ts"]')).toBeTruthy();
 
     // 打开批注抽屉并验证本地审阅模式的复制/导出 Markdown 入口。
@@ -614,7 +615,7 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
       },
     });
 
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    const list = await screen.findByRole("listbox", { name: "文件" });
     expect(list.querySelector('.review-outline-row[data-path="src/partial.ts"]')).toBeTruthy();
     expect(mocks.api.taskReview).not.toHaveBeenCalled();
     expect(mocks.api.loadTaskDiff).not.toHaveBeenCalled();
@@ -746,7 +747,7 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
         onAddComment: vi.fn(),
       },
     });
-    const list = await screen.findByRole("listbox", { name: "任务文件" });
+    const list = await screen.findByRole("listbox", { name: "文件" });
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-filter-unreviewed]")!);
     await waitFor(() => expect(list.querySelectorAll(".review-outline-row")).toHaveLength(1));
 

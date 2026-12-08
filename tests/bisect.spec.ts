@@ -317,6 +317,17 @@ describe("R3 BisectBanner 进度横幅与 MergeBanner 互斥", () => {
     expect(onRevealCommit).toHaveBeenCalledWith(C3);
   });
 
+  it("紧凑模式定义基于令牌的 .btn-xs 尺寸且保持动作条可折行，避免 240–340px 窄栏水平裁切", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const source = readFileSync(path.resolve(__dirname, "../src/lib/components/BisectBanner.svelte"), "utf8");
+    expect(source).toMatch(
+      /\.bisect-banner\s+\.btn-xs\s*\{[^}]*height:\s*var\(--control-height-xs\);[^}]*padding:\s*0 var\(--space-6\);[^}]*gap:\s*var\(--space-4\);[^}]*font-size:\s*var\(--text-xs\);[^}]*border-radius:\s*var\(--radius-sm\);/s,
+    );
+    expect(source).toMatch(/\.bisect-banner\.compact\s+\.bisect-actions\s*\{[^}]*flex-wrap:\s*wrap;/s);
+    expect(source).not.toMatch(/\.bisect-banner\.compact\s+\.bisect-actions\s*\{[^}]*flex-wrap:\s*nowrap;/s);
+  });
+
   it("MergeBanner 在 operation === 'bisect' 时返回 null 且不渲染，避免与 BisectBanner 冲突重复", () => {
     expect(mergeNotice(0, true, "bisect")).toBeNull();
     expect(mergeNotice(1, true, "bisect")).toBeNull();

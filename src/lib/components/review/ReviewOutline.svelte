@@ -34,6 +34,8 @@
     notes?: ReadonlyMap<string, { label: string; reason: string }>;
     /** 每个文件上的意见数。 */
     commentCounts?: ReadonlyMap<string, number>;
+    /** 目录项名称（Cliora 模式为「任务文件」，本地审阅模式可传「文件」）。 */
+    itemLabel?: string;
     onSelect: (row: FileRow) => void;
     onToggleViewed?: (path: string) => void;
     onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
@@ -49,6 +51,7 @@
     viewBusy = null,
     notes,
     commentCounts,
+    itemLabel = "任务文件",
     onSelect,
     onToggleViewed,
     onContextMenu,
@@ -146,7 +149,7 @@
       <input
         id="task-file-search"
         type="search"
-        aria-label="搜索任务文件"
+        aria-label={`搜索${itemLabel}`}
         placeholder="搜索文件"
         autocomplete="off"
         spellcheck="false"
@@ -184,7 +187,7 @@
   <div
     class="review-outline-list"
     role="listbox"
-    aria-label="任务文件"
+    aria-label={itemLabel}
     aria-activedescendant={currentIndex >= 0 && currentMounted ? rowId(currentIndex) : undefined}
     tabindex="0"
     bind:this={list}
@@ -197,7 +200,7 @@
     {#if rows.length === 0}
       <div class="empty review-outline-empty" role="status">
         <span class="empty-icon"><Icon name="search" size={20} /></span>
-        <strong>{query.trim() ? `没有匹配“${query.trim()}”的任务文件` : "没有任务文件"}</strong>
+        <strong>{query.trim() ? `没有匹配“${query.trim()}”的${itemLabel}` : `没有${itemLabel}`}</strong>
         {#if query.trim() && total > 0}
           <button type="button" class="btn btn-ghost btn-sm" onclick={() => onQuery("")}>清除搜索</button>
         {/if}

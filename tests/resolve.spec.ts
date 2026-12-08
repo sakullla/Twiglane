@@ -848,7 +848,7 @@ describe("合并面板", () => {
     expect(await screen.findByText("可以快进，没有冲突")).toBeTruthy();
     const modeGroup = screen.getByRole("radiogroup", { name: "方式" });
     expect(within(modeGroup).getByRole("radio", { name: /快进/ }).getAttribute("aria-checked")).toBe("true");
-    expect(within(modeGroup).getByRole("radio", { name: /--no-ff/ }).getAttribute("aria-checked")).toBe("false");
+    expect(within(modeGroup).getByRole("radio", { name: /强制创建合并提交/ }).getAttribute("aria-checked")).toBe("false");
     expect(within(modeGroup).getByRole("radio", { name: /压缩合并/ }).getAttribute("aria-checked")).toBe("false");
     expect(document.querySelector(".merge-message-preview")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "快进 feature" }));

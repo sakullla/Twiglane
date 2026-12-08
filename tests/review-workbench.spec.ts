@@ -255,9 +255,9 @@ function completionAction(id: "feedback" | "return"): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>(`.workbench-view[data-active="true"] .review-completion [data-completion-action="${id}"]`);
 }
 
-/** 任务目录里的当前文件。 */
+/** 目录里的当前文件（兼容 Cliora 模式「任务文件」与本地审阅模式「文件」）。 */
 function selectedTaskPath(): string | null {
-  const list = workbench()?.querySelector<HTMLElement>('[role="listbox"][aria-label="任务文件"]');
+  const list = workbench()?.querySelector<HTMLElement>('.review-outline-list[role="listbox"]');
   return list?.querySelector<HTMLElement>('[aria-selected="true"]')?.dataset.path ?? null;
 }
 
@@ -1338,6 +1338,8 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     expect(workbench()!.querySelector(".review-head")?.textContent).not.toContain("任务净差异");
     expect(workbench()!.querySelector(".review-progress")?.getAttribute("title")).not.toContain("Cliora");
     expect(workbench()!.querySelector(".review-progress")?.getAttribute("aria-label")).toBe("已看 0 个，共 3 个文件");
+    expect(workbench()!.querySelector('.review-outline-list[role="listbox"]')?.getAttribute("aria-label")).toBe("文件");
+    expect(workbench()!.querySelector("#task-file-search")?.getAttribute("aria-label")).toBe("搜索文件");
   });
 
   it("R11（Finding #2）：SSH 远端仓库存在 Cliora 远程审查时，与本地独立审阅共存且可通过来源切换器切回远端 Cliora", async () => {

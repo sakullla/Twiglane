@@ -336,9 +336,16 @@
     max-width: 11em;
     font-size: var(--text-xs);
   }
+  .bisect-banner .btn-xs {
+    height: var(--control-height-xs);
+    padding: 0 var(--space-6);
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+    border-radius: var(--radius-sm);
+  }
   .bisect-banner.compact .bisect-actions {
     gap: var(--space-4);
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
   .bisect-banner.compact .bisect-btn-end {
     margin-left: auto;

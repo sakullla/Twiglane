@@ -1554,6 +1554,7 @@
             {viewBusy}
             notes={revokedNotes}
             {commentCounts}
+            itemLabel={localSession ? "文件" : "任务文件"}
             onSelect={goToRow}
             onToggleViewed={canView ? (path) => void toggleViewed(path) : undefined}
             onContextMenu={openFileMenu}

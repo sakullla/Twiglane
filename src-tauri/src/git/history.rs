@@ -418,6 +418,7 @@ struct RestorePlan {
     display_path: String,
     action: String,
     blob_oid: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     executable: bool,
     worktree_exists: bool,
     worktree_dirty: bool,

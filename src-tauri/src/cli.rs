@@ -288,92 +288,114 @@ mod tests {
         );
     }
 
+    fn test_root() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    }
+
     #[test]
     fn resolves_dot_relative_parent_and_absolute_paths() {
-        let cwd = Path::new("/srv/projects/demo/sub");
+        let root = test_root();
+        let cwd = root.join("srv").join("projects").join("demo").join("sub");
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "."]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", "."]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/projects/demo/sub".to_string()
+                path: cwd.to_string_lossy().into_owned()
             })
         );
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", ".."]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", ".."]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/projects/demo".to_string()
+                path: root
+                    .join("srv")
+                    .join("projects")
+                    .join("demo")
+                    .to_string_lossy()
+                    .into_owned()
             })
         );
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "./nested/dir"]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", "./nested/dir"]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/projects/demo/sub/nested/dir".to_string()
+                path: cwd.join("nested").join("dir").to_string_lossy().into_owned()
             })
         );
+        let opt_repo = root.join("opt").join("repo");
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "/opt/repo"]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", opt_repo.to_str().unwrap()]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/opt/repo".to_string()
+                path: opt_repo.to_string_lossy().into_owned()
             })
         );
         // 支持通过 `--` 打开以 `-` 开头的目录名，且过滤 macOS -psn_ 参数。
         assert_eq!(
             parse_cli_launch(
                 &argv(&["twiglane", "-psn_0_99", "--", "-weird-repo"]),
-                Some(cwd)
+                Some(&cwd)
             ),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/projects/demo/sub/-weird-repo".to_string()
+                path: cwd.join("-weird-repo").to_string_lossy().into_owned()
             })
         );
     }
 
     #[test]
     fn rejects_ssh_unknown_options_multiple_args_and_invalid_inputs() {
-        let cwd = Path::new("/srv/work");
+        let root = test_root();
+        let cwd = root.join("srv").join("work");
 
-        let ssh = parse_cli_launch(&argv(&["twiglane", "ssh://user@host/repo"]), Some(cwd));
+        let ssh = parse_cli_launch(&argv(&["twiglane", "ssh://user@host/repo"]), Some(&cwd));
         assert!(matches!(ssh, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH")));
 
         let scp_git = parse_cli_launch(
             &argv(&["twiglane", "git@github.com:org/repo.git"]),
-            Some(cwd),
+            Some(&cwd),
         );
         assert!(
             matches!(scp_git, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH"))
         );
 
-        let scp_abs = parse_cli_launch(&argv(&["twiglane", "user@host:/srv/repo"]), Some(cwd));
+        let scp_abs = parse_cli_launch(&argv(&["twiglane", "user@host:/srv/repo"]), Some(&cwd));
         assert!(
             matches!(scp_abs, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH"))
         );
 
-        // 含 `@` 的本地目录路径不得被误判为 SCP SSH 地址。
+        // 含 `@` 的本地目录路径与 Windows 盘符路径不得被误判为 SCP SSH 地址。
+        let at_org = root.join("srv").join("@org").join("repo");
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "/srv/@org/repo"]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", at_org.to_str().unwrap()]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/@org/repo".to_string()
+                path: at_org.to_string_lossy().into_owned()
             })
         );
         assert_eq!(
-            parse_cli_launch(&argv(&["twiglane", "./@scope/pkg"]), Some(cwd)),
+            parse_cli_launch(&argv(&["twiglane", "./@scope/pkg"]), Some(&cwd)),
             Some(CliLaunchRequest::OpenPath {
-                path: "/srv/work/@scope/pkg".to_string()
+                path: cwd.join("@scope").join("pkg").to_string_lossy().into_owned()
             })
         );
+        let win_drive = parse_cli_launch(&argv(&["twiglane", r"C:\Users\dev\repo"]), Some(&cwd));
+        assert!(matches!(win_drive, Some(CliLaunchRequest::OpenPath { .. })));
 
-        let http = parse_cli_launch(&argv(&["twiglane", "https://example.com/repo.git"]), Some(cwd));
+        let http = parse_cli_launch(&argv(&["twiglane", "https://example.com/repo.git"]), Some(&cwd));
         assert!(matches!(http, Some(CliLaunchRequest::Error { .. })));
 
-        let opt = parse_cli_launch(&argv(&["twiglane", "--unknown"]), Some(cwd));
+        let opt = parse_cli_launch(&argv(&["twiglane", "--unknown"]), Some(&cwd));
         assert!(matches!(opt, Some(CliLaunchRequest::Error { ref message }) if message.contains("--unknown")));
 
-        let multi = parse_cli_launch(&argv(&["twiglane", "/a", "/b"]), Some(cwd));
+        let multi = parse_cli_launch(&argv(&["twiglane", "/a", "/b"]), Some(&cwd));
         assert!(matches!(multi, Some(CliLaunchRequest::Error { ref message }) if message.contains("单个")));
 
-        let only_dash = parse_cli_launch(&argv(&["twiglane", "--"]), Some(cwd));
+        let only_dash = parse_cli_launch(&argv(&["twiglane", "--"]), Some(&cwd));
         assert!(matches!(only_dash, Some(CliLaunchRequest::Error { .. })));
 
-        let ctrl = parse_cli_launch(&argv(&["twiglane", "bad\npath"]), Some(cwd));
+        let ctrl = parse_cli_launch(&argv(&["twiglane", "bad\npath"]), Some(&cwd));
         assert!(matches!(ctrl, Some(CliLaunchRequest::Error { .. })));
 
         let no_cwd = parse_cli_launch(&argv(&["twiglane", "."]), None);

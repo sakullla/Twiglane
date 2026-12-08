@@ -11,7 +11,7 @@ export function operationCaption(operation: string): string {
     case "revert":
       return "正在还原提交";
     case "bisect":
-      return "正在进行二分排查（Bisect）";
+      return "正在进行二分排查";
     case "unmerged":
       return "有未合并文件，但不是分支合并";
     default:

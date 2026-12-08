@@ -400,8 +400,10 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
     await fireEvent.click(confirmBtn);
 
-    // 草稿关卡弹出，先测试点击「放弃修改」后继续完成暂存并切换
+    // 草稿关卡弹出，验证文案已统一为「临时保存改动并切换分支」，点击「放弃修改」后继续完成切换
     const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+    expect(leaveDialog.textContent).toContain("临时保存改动并切换分支");
+    expect(leaveDialog.textContent).not.toContain("暂存改动并切换分支");
     const discardBtn = within(leaveDialog).getByRole("button", { name: "放弃修改" });
     await fireEvent.mouseDown(discardBtn);
     await fireEvent.click(discardBtn);

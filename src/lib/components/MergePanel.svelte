@@ -1016,7 +1016,7 @@
     if (!checked) return "合并";
     if (!checked.canStart) return "合并";
     if (effectiveMode === "ff-only" && checked.fastForward) return `快进 ${checked.target}`;
-    if (effectiveMode === "merge" && checked.fastForward) return "强制创建合并提交（--no-ff）";
+    if (effectiveMode === "merge" && checked.fastForward) return "强制创建合并提交";
     if (checked.conflictCheck === "conflicts") return "开始合并并解决冲突";
     return `合并到 ${checked.target}`;
   }
@@ -1551,7 +1551,9 @@
               ? "变基只会改写当前分支"
               : effectiveMode === "merge" && setupMessage.trim() === ""
                 ? "填写合并说明后才能开始"
-                : undefined}
+                : effectiveMode === "merge" && readyPreview.fastForward
+                  ? "强制创建保留双父节点的合并提交（git merge --no-ff）"
+                  : undefined}
         disabled={blocked || !readyPreview?.canStart || (effectiveMode === "rebase" && target !== current) || (effectiveMode === "merge" && setupMessage.trim() === "")}
         onclick={confirmStart}
       >

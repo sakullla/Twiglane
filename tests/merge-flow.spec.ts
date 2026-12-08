@@ -134,7 +134,8 @@ describe("冲突文件右键菜单", () => {
 
   it("按平台给出文件管理器的叫法；仍有冲突标记的内容不能直接标记", () => {
     expect(revealLabel("MacIntel")).toBe("在访达中显示");
-    expect(revealLabel("Win32")).toBe("在文件管理器中显示");
+    expect(revealLabel("Win32")).toBe("在资源管理器中显示");
+    expect(revealLabel("Linux x86_64")).toBe("在资源管理器中显示");
     expect(markerFreeText("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n")).toBe(false);
     expect(markerFreeText("resolved\n")).toBe(true);
     expect(markerFreeText(null)).toBe(false);
@@ -339,7 +340,10 @@ describe("合并面板：冲突文件右键与完成页", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "编辑合并说明" }));
     const msgInput = await screen.findByRole("textbox", { name: "合并说明" });
     await fireEvent.input(msgInput, { target: { value: "Merge feature with --no-ff" } });
-    await fireEvent.click(screen.getByRole("button", { name: /创建合并提交|开始合并|合并/ }));
+    const startBtn = screen.getByRole("button", { name: "强制创建合并提交" });
+    expect(startBtn.textContent).not.toContain("--no-ff");
+    expect(startBtn.getAttribute("title")).toContain("--no-ff");
+    await fireEvent.click(startBtn);
 
     await vi.waitFor(() =>
       expect(startMerge).toHaveBeenCalledWith("/repo", "feature", null, "merge", 4, 9),

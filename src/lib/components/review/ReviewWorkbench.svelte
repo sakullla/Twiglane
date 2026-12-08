@@ -8,6 +8,7 @@
   import { shortOid } from "../../history";
   import { branchLabel, filterRows, groupFiles, parentDirectory } from "../../labels";
   import { LatestReadQueue } from "../../latest-read";
+  import { revealInSystemLabel } from "../../menu-helpers";
   import {
     anchorKey,
     anchorLabel,
@@ -231,7 +232,7 @@
     onToggleReview,
     onCopyPaths,
     onReveal,
-    revealLabel = "在文件管理器中显示",
+    revealLabel = revealInSystemLabel(false),
     onSnapshot,
     onSelection,
     onReviewNav,

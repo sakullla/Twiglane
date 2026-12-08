@@ -390,6 +390,20 @@ describe("原地重连", () => {
     expect(result.write?.message).toBe("上一次远端操作（提交并推送）只完成了一部分。");
   });
 
+  it("branchSwitchWithStash 重连回执文案统一为「临时保存并切换分支」", async () => {
+    await openAndDisconnect();
+    port.reconnect.mockResolvedValueOnce({
+      kind: "open", sessionId: "session-a", snapshot: snapshot({ generation: "g2" }),
+      pendingWrite: { operationId: "op-stash-switch", op: "branchSwitchWithStash" }, events: false,
+    });
+    port.recover.mockResolvedValueOnce({ state: "completed", operationId: "op-stash-switch", snapshot: snapshot({ generation: "g3" }) });
+    port.status.mockResolvedValue(snapshot({ generation: "g3" }));
+    const result = await reconnectRemoteRepository(key);
+    expect(result.write).toMatchObject({ op: "branchSwitchWithStash", state: "completed" });
+    expect(result.write?.message).toBe("上一次远端操作（临时保存并切换分支）已完成。");
+    expect(result.write?.message).not.toContain("暂存并切换分支");
+  });
+
   it("核实未执行的消息恰好等于旧的部分完成提示：仍报告没有执行", async () => {
     await openAndDisconnect();
     port.reconnect.mockResolvedValueOnce({

@@ -120,6 +120,8 @@ describe("合并与恢复文案", () => {
     expect(operationCaption("cherry-pick")).toBe("正在拣选");
     expect(operationCaption("revert")).toBe("正在还原提交");
     expect(operationCaption("squash")).toBe("正在进行压缩合并");
+    expect(operationCaption("bisect")).toBe("正在进行二分排查");
+    expect(operationCaption("bisect")).not.toContain("Bisect");
     expect(operationCaption("unmerged")).toContain("不是分支合并");
     expect(operationCaption("none")).toContain("没有进行中的合并");
     expect(conflictKindLabel("binary")).toBe("二进制冲突");

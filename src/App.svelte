@@ -4757,6 +4757,7 @@
         phaseNote = null;
         banner = pushFailure;
         live = pushFailure;
+        void refreshActivityErrorCount(current.summary.path);
       }
       void probeMerge();
       void warmRecentAuthors(current.summary.path, result.generation);
@@ -7866,7 +7867,7 @@
       onOpened={rememberOpened}
       beforeOpen={switcherWorktreeGate}
       onTracking={(tracks) => acceptBranchTracking(opened!.summary.path, tracks)}
-      beforeStashSwitch={() => confirmEditorLeave("暂存改动并切换分支")}
+      beforeStashSwitch={() => confirmEditorLeave("临时保存改动并切换分支")}
       onStashSwitchResult={handleStashSwitchResult}
       onOpenMerge={() => runCommand("task.merge")}
       {changeRequestsEnabled}
@@ -9245,7 +9246,7 @@
     onRecent={replaceLocalRecents}
     {nextId}
     onGeneration={adoptGeneration}
-    beforeStashSwitch={() => confirmEditorLeave("暂存改动并切换分支")}
+    beforeStashSwitch={() => confirmEditorLeave("临时保存改动并切换分支")}
     onStashSwitchResult={handleStashSwitchResult}
     onOpenMerge={() => openTask("merge")}
     onAuthRequired={offerSyncLogin}

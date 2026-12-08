@@ -1479,7 +1479,7 @@ const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
   applyPatch: "应用补丁",
   gitConfigSet: "保存 Git 配置",
   gitConfigUnset: "清除 Git 配置",
-  branchSwitchWithStash: "暂存并切换分支",
+  branchSwitchWithStash: "临时保存并切换分支",
   restoreCommitFile: "恢复历史文件到工作区",
   bisectStart: "开始二分排查",
   bisectMark: "标记二分排查结果",

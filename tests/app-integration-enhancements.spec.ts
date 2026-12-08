@@ -787,6 +787,52 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
   });
 
+  it("R11（T6-A3）：提交并推送部分失败（本地提交成功但推送失败）时，活动日志抽屉关闭期间也会刷新状态栏异常计数", async () => {
+    mocks.api.gitActivityLog.mockResolvedValue([]);
+    await openLocalRepo();
+    expect(document.querySelector("[data-activity-log-toggle]")).toBeNull();
+
+    const nextSnap = makeSnapshot([], 5);
+    mocks.api.commitAndPush.mockResolvedValueOnce({
+      oid: HEAD_OID,
+      branch: "main",
+      generation: 5,
+      summary: "已提交到本地，但推送失败。",
+      pushed: false,
+      retryPush: true,
+      pushUnconfirmed: false,
+      pushError: "远端拒绝推送（non-fast-forward）",
+      snapshot: nextSnap,
+    });
+    mocks.api.gitActivityLog.mockResolvedValue([
+      {
+        id: 3,
+        timestampMs: 1_700_000_002_000,
+        source: "local",
+        kind: "write",
+        args: ["push"],
+        status: "error",
+        exitCode: 1,
+        durationMs: 40,
+        stdoutExcerpt: "",
+        stderrExcerpt: "non-fast-forward",
+      },
+    ]);
+
+    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    await fireEvent.input(textarea, { target: { value: "feat: partial push fail" } });
+    await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
+
+    const toggle = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-activity-log-toggle]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    expect(document.querySelector("[data-activity-error-count]")?.textContent?.trim()).toBe("1");
+    expect(document.documentElement.dataset.activityLogOpen).toBeUndefined();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("R9（Finding #1）：外部 Merge 工具保存返回触发 generation 推进时自动重读 conflictView 并刷新冲突内容", async () => {
     const conflictFile: FileChange = {
       path: "src/conflict.ts",

@@ -4,6 +4,7 @@
  */
 import type { ContextMenuEntry } from "./components/ContextMenu.svelte";
 import { hasConflictMarkers } from "./conflict";
+import { revealInSystemLabel } from "./menu-helpers";
 import type { BranchInfo } from "./types";
 
 export type MergeStepId = "choose" | "resolve" | "done";
@@ -106,8 +107,8 @@ export interface ConflictMenuInput {
   externalLabel?: string;
 }
 
-export function revealLabel(platform = typeof navigator !== "undefined" ? navigator.platform ?? "" : ""): string {
-  return platform.toLowerCase().includes("mac") ? "在访达中显示" : "在文件管理器中显示";
+export function revealLabel(platform?: string): string {
+  return revealInSystemLabel(false, false, platform);
 }
 
 /**

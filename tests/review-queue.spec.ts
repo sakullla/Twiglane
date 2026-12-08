@@ -10,6 +10,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { tick } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { revealInSystemLabel } from "../src/lib/menu-helpers";
 import type { BranchInfo, DiffLine, DiffResponse, FileRow, OpenedRepository, StatusSnapshot, TaskFileChange, TaskReview } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => {
@@ -351,7 +352,8 @@ describe("单一阅读模式与被删入口（R3、R4）", () => {
     const menu = await screen.findByRole("menu");
     expect(within(menu).getByRole("menuitem", { name: "查看文件历史" })).toBeTruthy();
     expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
-    expect(within(menu).getByRole("menuitem", { name: "在文件管理器中显示" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: revealInSystemLabel(false) })).toBeTruthy();
+    expect(within(menu).queryByRole("menuitem", { name: "在文件管理器中显示" })).toBeNull();
     expect(within(menu).queryByRole("menuitem", { name: /暂存|已审阅|编辑/ })).toBeNull();
   });
 });

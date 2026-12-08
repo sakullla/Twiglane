@@ -5574,7 +5574,9 @@ two
             serde_json::json!({ "path": repo_path, "requestId": 201 }),
         )
         .expect("open_repository");
-        let mut generation = opened["generation"].as_u64().unwrap();
+        // 停止后台文件监视器，避免测试内直接 fs::write/remove_file 触发异步代次递增导致竞态 stale
+        backend.watches.stop();
+        let mut generation = backend.scheduler.current_generation(&repo_path).max(opened["generation"].as_u64().unwrap());
 
         // R4: clean_preview & clean_untracked
         fs::write(repo.join("junk.txt"), "junk\n").unwrap();
@@ -5691,7 +5693,8 @@ two
             serde_json::json!({ "path": repo_path, "requestId": 208 }),
         )
         .expect("reopen");
-        generation = reopened["generation"].as_u64().unwrap();
+        backend.watches.stop();
+        generation = backend.scheduler.current_generation(&repo_path).max(reopened["generation"].as_u64().unwrap());
 
         // R3: bisect_state / bisect_start / bisect_mark / bisect_reset
         let inactive = invoke(

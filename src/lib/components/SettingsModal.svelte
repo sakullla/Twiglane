@@ -212,6 +212,7 @@
   ];
 
   let search = $state("");
+  let searchInput = $state<HTMLInputElement | null>(null);
   let scroller = $state<HTMLElement | null>(null);
   function sectionIdOf(entry: typeof section): SectionId {
     if (entry === "shortcuts" || entry === "runtime" || entry === "update" || entry === "terminal") return entry;
@@ -269,9 +270,11 @@
 
   function clearSearch() {
     search = "";
-    if (!scroller) return;
-    if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
-    else scroller.scrollTop = 0;
+    if (scroller) {
+      if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
+      else scroller.scrollTop = 0;
+    }
+    searchInput?.focus();
   }
 
   /* ---- 合并请求：记住的自建 GitLab 实例 ---- */
@@ -1487,6 +1490,7 @@
           aria-label="搜索设置"
           autocomplete="off"
           spellcheck="false"
+          bind:this={searchInput}
           bind:value={search}
           onkeydown={(event) => {
             if (event.key === "Escape" && search) {

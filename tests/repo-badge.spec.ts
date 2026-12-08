@@ -252,9 +252,10 @@ describe("设置里的拉取方式与分支分组", () => {
     const onPullIntegration = vi.fn();
     const onBranchGroups = vi.fn();
     open({ onPullIntegration, onBranchGroups });
-    await screen.findByRole("dialog");
-    const pull = screen.getByRole("group", { name: "分叉时的拉取" });
+    const dialog = await screen.findByRole("dialog");
     expect(within(screen.getByRole("group", { name: "外观" })).getAllByRole("button")[0]).toBe(document.activeElement);
+    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+    const pull = screen.getByRole("group", { name: "分叉时的拉取" });
     expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true");
     expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("false");
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);
@@ -266,7 +267,8 @@ describe("设置里的拉取方式与分支分组", () => {
 
   it("已保存的变基和关闭分组会显示出来", async () => {
     open({ pullIntegration: "rebase", branchGroups: false });
-    await screen.findByRole("dialog");
+    const dialog = await screen.findByRole("dialog");
+    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const pull = screen.getByRole("group", { name: "分叉时的拉取" });
     expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("true");
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(false);
@@ -405,6 +407,8 @@ describe("外壳接线", () => {
     await waitFor(() => expect(badgeText(document.querySelector(".popover") ?? document)).toEqual(["W", "A"]));
 
     await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
     await waitFor(() => expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("true"));
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(false);
@@ -429,6 +433,8 @@ describe("外壳接线", () => {
     expect(document.querySelector('.view-switcher [data-view="changes"]')?.getAttribute("aria-current")).toBe("page");
 
     await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const toggle = (await screen.findByRole("checkbox", { name: /显示文件视图/ })) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
     await fireEvent.click(toggle);
@@ -448,6 +454,8 @@ describe("外壳接线", () => {
     render(App);
     await waitFor(() => expect(mocks.getSettings).toHaveBeenCalled());
     await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
     await waitFor(() => expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true"));
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);

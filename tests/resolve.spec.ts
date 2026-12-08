@@ -1914,6 +1914,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
     await fireEvent.click(options[2]);
     expect(onTheme).toHaveBeenCalledWith("system");
 
+    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="runtime"]')!);
     const diagnostics = screen.getByRole("list", { name: "Git 诊断" }).textContent ?? "";
     expect(diagnostics).toContain("没有找到 Git");
     expect(screen.getByText("Git 不可用")).toBeTruthy();
@@ -1930,7 +1931,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
     const oldGit = { ...healthyGit, version: "2.30.0", belowBaseline: true, message: "Git 2.30.0 低于基线 2.48" };
     const open = (git: GitInfo | null) =>
       render(SettingsModal, {
-        props: { theme: "dark", git, disabled: false, onClose: () => {}, onTheme: () => {}, onRedetect: () => {}, onChooseGit: () => {}, onClearGit: () => {} },
+        props: { theme: "dark", git, disabled: false, section: "runtime" as const, onClose: () => {}, onTheme: () => {}, onRedetect: () => {}, onChooseGit: () => {}, onClearGit: () => {} },
       });
     const noteOf = (container: HTMLElement) => container.querySelector<HTMLDetailsElement>('[data-settings-section="runtime"] details')!;
 
@@ -1978,6 +1979,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
       const follows = (a: Element, b: Element) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
       expect(follows(list, redetect), "问题说明在操作之前").toBe(true);
       expect(follows(redetect, noteOf(container)), "操作在长说明之前").toBe(true);
+      await fireEvent.click(container.querySelector<HTMLButtonElement>('[data-settings-nav="appearance"]')!);
       expect(screen.getByRole("checkbox", { name: /代码语法高亮/ })).toBeTruthy();
     });
   });

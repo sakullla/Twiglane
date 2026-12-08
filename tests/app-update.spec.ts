@@ -83,7 +83,7 @@ function fakeUpdate(overrides: Partial<{ version: string; body: string; download
 }
 
 /** 直接渲染设置弹窗的最小 props（tests/modal.spec.ts 先例）。 */
-function renderSettings(options: { section?: "update" } = {}) {
+function renderSettings(options: { section?: "update" | null } = {}) {
   const view = render(SettingsModal, {
     props: {
       theme: "dark" as const,
@@ -94,7 +94,7 @@ function renderSettings(options: { section?: "update" } = {}) {
       onRedetect: vi.fn(),
       onChooseGit: vi.fn(),
       onClearGit: vi.fn(),
-      section: options.section ?? null,
+      section: options.section === undefined ? "update" : options.section,
     },
   });
   const section = document.querySelector<HTMLElement>('[data-settings-section="update"]')!;

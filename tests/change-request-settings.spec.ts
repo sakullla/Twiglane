@@ -59,6 +59,8 @@ async function openSettings() {
   render(App);
   await waitFor(() => expect(mocks.getSettings).toHaveBeenCalled());
   await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+  const dialog = await screen.findByRole("dialog", { name: "设置" });
+  await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="change-request"]')!);
   return (await screen.findByRole("checkbox", { name: /创建 MR \/ PR/ })) as HTMLInputElement;
 }
 

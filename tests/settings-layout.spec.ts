@@ -103,11 +103,13 @@ describe("设置分区目录与聚焦架构", () => {
     expect(document.querySelector<HTMLElement>('[data-settings-section="change-request"]')!.hidden).toBe(false);
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(true);
 
-    // 点击搜索条一键清空，回归默认聚焦态（仅外观分区可见）。
+    // 点击搜索条一键清空，回归默认聚焦态（仅外观分区可见），且焦点回到搜索输入框。
+    const searchInput = screen.getByLabelText("搜索设置");
     const banner = document.querySelector<HTMLElement>("[data-settings-search-banner]")!;
     await fireEvent.click(within(banner).getByRole("button", { name: "清空搜索" }));
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
     expect(document.querySelector("[data-settings-search-banner]")).toBeNull();
+    expect(document.activeElement).toBe(searchInput);
     expect(
       [...document.querySelectorAll<HTMLElement>("[data-settings-section]")]
         .filter((node) => !node.hidden)
@@ -156,12 +158,14 @@ describe("设置分区目录与聚焦架构", () => {
     });
     await waitFor(() => expect(within(nav).queryAllByRole("button")).toHaveLength(0));
 
+    const searchInput = screen.getByLabelText("搜索设置");
     await fireEvent.click(within(empty).getByRole("button", { name: "清空搜索" }));
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
     expect(document.querySelector(".settings-empty.large")).toBeNull();
+    expect(document.activeElement).toBe(searchInput);
 
-    // 搜索框内嵌清空按钮同样一键回归聚焦态。
-    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "终端" } });
+    // 搜索框内嵌清空按钮同样一键回归聚焦态，且焦点保留在搜索输入框。
+    await fireEvent.input(searchInput, { target: { value: "终端" } });
     const inlineClear = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>("[data-settings-search-clear]");
       expect(btn).toBeTruthy();
@@ -169,6 +173,7 @@ describe("设置分区目录与聚焦架构", () => {
     });
     await fireEvent.click(inlineClear);
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    expect(document.activeElement).toBe(searchInput);
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
     expect(document.querySelector<HTMLElement>('[data-settings-section="terminal"]')!.hidden).toBe(true);
   });

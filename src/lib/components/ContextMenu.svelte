@@ -210,11 +210,14 @@
     if (levels[depth + 1]?.owner !== index) {
       closeFrom(depth + 1);
       const anchor = itemElement(depth, index)?.getBoundingClientRect();
-      const parent = panels[depth]?.getBoundingClientRect();
+      const parentPanel = panels[depth];
+      const parentRect = parentPanel?.getBoundingClientRect();
+      const parentWidth = parentPanel?.offsetWidth || parentRect?.width || 0;
+      const parentLeft = levels[depth]?.placed ? levels[depth].left : (parentRect?.left ?? 0);
       levels.push({
         entries: entry.submenu,
         label: entry.label,
-        left: parent && parent.width > 0 ? parent.right + 2 : anchor ? anchor.right + 2 : 0,
+        left: parentWidth > 0 ? parentLeft + parentWidth + 2 : anchor ? anchor.right + 2 : 0,
         top: anchor ? anchor.top - 7 : 0,
         active: -1,
         owner: index,
@@ -232,17 +235,22 @@
   /** 把一层钳到视口内：子菜单右侧放不下时翻到父菜单左侧。 */
   function place(depth: number) {
     const level = levels[depth];
-    const rect = panels[depth]?.getBoundingClientRect();
-    if (!level || !rect || typeof window === "undefined") {
+    const panel = panels[depth];
+    if (!level || !panel || typeof window === "undefined") {
       if (level) level.placed = true;
       return;
     }
-    const maxLeft = Math.max(MARGIN, window.innerWidth - rect.width - MARGIN);
-    const maxTop = Math.max(MARGIN, window.innerHeight - rect.height - MARGIN);
+    const rect = panel.getBoundingClientRect();
+    // 优先使用不受 CSS transform 缩放影响的布局尺寸；无真实布局引擎的测试环境回退到 rect。
+    const width = panel.offsetWidth || rect.width;
+    const height = panel.offsetHeight || rect.height;
+    const maxLeft = Math.max(MARGIN, window.innerWidth - width - MARGIN);
+    const maxTop = Math.max(MARGIN, window.innerHeight - height - MARGIN);
     let left = level.left;
-    if (depth > 0 && left + rect.width > window.innerWidth - MARGIN) {
-      const parent = panels[depth - 1]?.getBoundingClientRect();
-      if (parent) left = parent.left - rect.width - 2;
+    if (depth > 0 && left + width > window.innerWidth - MARGIN) {
+      const parentRect = panels[depth - 1]?.getBoundingClientRect();
+      const parentLeft = levels[depth - 1]?.placed ? levels[depth - 1].left : parentRect?.left;
+      if (parentLeft !== undefined) left = parentLeft - width - 2;
     }
     // 四条边都要钳制：键盘唤起或指针落在贴边/贴底的行上时，坐标可能越界甚至为负。
     level.left = Math.min(Math.max(left, MARGIN), maxLeft);

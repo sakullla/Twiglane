@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "../src/lib/components/ContextMenu.svelte";
@@ -212,6 +214,103 @@ describe("右键菜单的二级菜单", () => {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
       Object.defineProperty(window, "innerHeight", { configurable: true, value: origHeight });
     }
+  });
+
+  it("900×600 下即使首帧 rect 受缩放影响，仍以真实布局尺寸 offsetWidth/offsetHeight 钳制不裁切底边", async () => {
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+
+    const origOffsetW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    const origOffsetH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.dataset.depth === "0") return 240;
+        if (this.dataset.depth === "1") return 220;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.dataset.depth === "0") return 554;
+        if (this.dataset.depth === "1") return 140;
+        return 0;
+      },
+    });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      // 模拟 scale(0.98) 导致的缩水 rect：若错误读取 rect.height (542.92)，会导致 top=49 进而底边 49+554=603 超出 600。
+      if (this.dataset.depth === "0") return new DOMRect(840, 540, 235.2, 542.92);
+      if (this.dataset.depth === "1") return new DOMRect(0, 0, 215.6, 137.2);
+      if (this.dataset.entry === "1") return new DOMRect(658, 340, 228, 30);
+      return new DOMRect(0, 0, 0, 0);
+    });
+
+    try {
+      render(ContextMenu, { props: { request: request(entries(), "长菜单边缘", { x: 840, y: 540 }), onClose: vi.fn() } });
+      const root = screen.getByRole("menu", { name: "长菜单边缘" });
+      await waitFor(() => {
+        expect(Number.parseFloat(root.style.left)).toBe(652); // 652 + 240 = 892 (8px 右边距)
+        expect(Number.parseFloat(root.style.top)).toBe(38); // 38 + 554 = 592 (8px 下边距)
+      });
+
+      await fireEvent.click(within(root).getByRole("menuitem", { name: "更多" }));
+      const sub = await screen.findByRole("menu", { name: "更多" });
+      await waitFor(() => {
+        expect(Number.parseFloat(sub.style.left)).toBe(430); // 652 - 220 - 2
+        expect(Number.parseFloat(sub.style.top)).toBe(333);
+      });
+    } finally {
+      rectSpy.mockRestore();
+      if (origOffsetW) Object.defineProperty(HTMLElement.prototype, "offsetWidth", origOffsetW);
+      if (origOffsetH) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetH);
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origHeight });
+    }
+  });
+
+  it("禁用危险项保持灰显与无红底悬停，ContextMenu 使用无缩放淡入且 .modal-choice-card 悬停不覆盖选中态", async () => {
+    const run = vi.fn();
+    render(ContextMenu, {
+      props: {
+        request: request([
+          { id: "drop", label: "丢弃此提交…", icon: "trash", danger: true, disabledReason: "当前写入进行中", run },
+        ]),
+        onClose: vi.fn(),
+      },
+    });
+    const item = screen.getByRole("menuitem", { name: "丢弃此提交…" });
+    expect(item.classList.contains("danger")).toBe(true);
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(item.title).toBe("当前写入进行中");
+    const reason = screen.getByText("当前写入进行中");
+    expect(reason.classList.contains("sr-only")).toBe(true);
+    expect(item.getAttribute("aria-describedby")).toBe(reason.id);
+    await fireEvent.click(item);
+    expect(run).not.toHaveBeenCalled();
+
+    const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    // 1. 禁用危险项不会命中 --danger-text 或 --danger-soft。
+    const dangerRules = [...css.matchAll(/([^{}]*(?:context-item|menu-item)\.danger[^{}]*)\{([^}]*)\}/g)];
+    expect(dangerRules.length).toBeGreaterThan(0);
+    for (const [, selector] of dangerRules) {
+      for (const part of selector.split(",")) {
+        if (part.includes(".danger")) {
+          expect(part, `危险项规则必须排除 aria-disabled="true": ${part.trim()}`).toContain(':not([aria-disabled="true"])');
+        }
+      }
+    }
+    expect(css.indexOf('.context-item.danger:not([aria-disabled="true"])')).toBeLessThan(
+      css.indexOf('.context-item[aria-disabled="true"] .context-label'),
+    );
+    // 2. .context-menu 覆盖 .menu 的 pop(scale) 为无缩放 fade。
+    expect(css).toMatch(/\.context-menu\s*\{[^}]*animation:\s*fade\s+var\(--duration-fast\)/);
+    // 3. .modal-choice-card 默认悬停规则排除已选中状态，防止覆盖选中强调边框与底色。
+    expect(css).toMatch(
+      /\.modal-choice-card:hover:not\(:disabled\):not\(\[aria-checked="true"\]\):not\(\[aria-pressed="true"\]\):not\(\.selected\)/,
+    );
   });
 
   it("关闭时把焦点还给仍在 DOM 中的触发元素；触发元素已卸载时安全关闭不报错", async () => {

@@ -106,6 +106,14 @@
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
 
+  function isRebaseFinish(entry: ReflogEntry | null): boolean {
+    return Boolean(entry && /^rebase\s*\(finish\)/i.test(entry.message.trim()));
+  }
+
+  function isRebaseStart(entry: ReflogEntry): boolean {
+    return /^rebase\s*\(start\)/i.test(entry.message.trim());
+  }
+
   async function load(retried = false) {
     if (!canReflog) return;
     const path = opened.summary.path;
@@ -131,7 +139,23 @@
         localBlocker = "当前仓库没有可回退的 HEAD 操作记录。";
         return;
       }
-      const candidate = reflog.entries.find((entry) => entry.oid !== reflog.headOid) ?? null;
+      let candidate: ReflogEntry | null = null;
+      if (isRebaseFinish(latest)) {
+        const startIdx = reflog.entries.findIndex((entry, index) => index > 0 && isRebaseStart(entry));
+        if (startIdx < 0 || startIdx + 1 >= reflog.entries.length) {
+          targetEntry = null;
+          localBlocker = "未能定位本次变基开始前的提交记录（可能超出已加载的操作记录范围），请打开「查看全部操作记录…」手动选择要恢复的位置。";
+          return;
+        }
+        candidate = reflog.entries[startIdx + 1];
+        if (candidate.oid === reflog.headOid) {
+          targetEntry = null;
+          localBlocker = "本次变基前后 HEAD 提交相同，没有需要回退的提交。";
+          return;
+        }
+      } else {
+        candidate = reflog.entries.find((entry) => entry.oid !== reflog.headOid) ?? null;
+      }
       targetEntry = candidate;
       if (!candidate) {
         localBlocker = "没有找到与当前 HEAD 不同的可回退记录。";

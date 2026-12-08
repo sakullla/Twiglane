@@ -652,8 +652,8 @@ describe("共用组件状态反馈", () => {
     expect(reason.textContent).toBe("当前操作完成后才能刷新");
     await view.rerender({ busy: false, warning: null });
     expect(refresh.hasAttribute("disabled")).toBe(false);
-    expect(refresh.getAttribute("title")).toBe("重新读取工作区与当前差异");
-    expect(document.getElementById(describedby)?.textContent).toBe("重新读取工作区与当前差异");
+    expect(refresh.getAttribute("title")).toMatch(/^重新读取工作区与当前差异（.+）$/);
+    expect(document.getElementById(describedby)?.textContent).toMatch(/^重新读取工作区与当前差异（.+）$/);
   });
 });
 

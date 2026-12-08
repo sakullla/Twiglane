@@ -59,7 +59,7 @@ describe("设置分区目录", () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
     expect(within(nav).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
-      "外观", "仓库", "Git 配置", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
+      "外观", "快捷键", "仓库", "Git 配置", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
     ]);
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "gitlab" } });
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(1));
@@ -96,7 +96,7 @@ describe("设置分区目录", () => {
     await waitFor(() => expect(within(nav).queryAllByRole("button")).toHaveLength(0));
 
     await fireEvent.click(within(empty).getByRole("button", { name: "清空搜索" }));
-    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(9));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
     expect(document.querySelector(".settings-empty.large")).toBeNull();
   });
 });

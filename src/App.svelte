@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { api, listenEvent, pickDirectory, pickFile, type ClioraReviewRequest, type LinkedWorktreeRemoval } from "./lib/api";
+  import { api, listenEvent, pickDirectory, pickFile, remoteHasCapability, type ClioraReviewRequest, type LinkedWorktreeRemoval } from "./lib/api";
   import {
     commandAvailable,
     commandById,
@@ -82,18 +82,28 @@
   import { branchLabel, commitScope, createSelectionResolver, dependencyNote, fileStageSide, filterRows, forcePushOffered, groupFiles, hasSide, retainSelection, selectionAfterEdit } from "./lib/labels";
   import { startDesktopMeasure } from "./lib/measure";
   import { updateState, watchUpdateAvailable } from "./lib/update.svelte";
-  import { isTextEntry, shortcutCommand } from "./lib/shortcuts";
+  import { isImeComposing, isTextEntry, shortcutCommand } from "./lib/shortcuts";
+  import { loadShortcutOverrides } from "./lib/shortcut-bindings.svelte";
   import { getRecentBranches, previousRecentBranch, recordRecentBranch, removeRecentBranch } from "./lib/recent-branches";
   import { SUBMODULE_STATE_LABEL, submoduleCommitDetail, submoduleRepositoryPath } from "./lib/submodule";
   import type {
     AppFailure,
     AuthTarget,
+    BisectActionResult,
+    BisectState,
+    BisectVerdict,
+    CleanResult,
+    CliLaunchRequest,
+    CommitFileChange,
     CommitOptions,
     ExternalToolLaunchRequest,
     ExternalToolsConfig,
     PatchExportSource,
     ResetResult,
+    RestoreCommitFileMode,
+    RestoreCommitFilePreview,
     SubmoduleEntry,
+    SwitchWithStashResult,
     ReflogRestoreResult,
     InteractiveRebaseResult,
     BatchDeleteResult,
@@ -176,6 +186,16 @@
   import Icon from "./lib/components/Icon.svelte";
   import MergeBanner from "./lib/components/MergeBanner.svelte";
   import MergeModal from "./lib/components/MergeModal.svelte";
+  import BisectBanner from "./lib/components/BisectBanner.svelte";
+  import BisectModal from "./lib/components/BisectModal.svelte";
+  import CleanModal from "./lib/components/CleanModal.svelte";
+  import CommitWorktreeDiffModal from "./lib/components/CommitWorktreeDiffModal.svelte";
+  import QuickUndoModal from "./lib/components/QuickUndoModal.svelte";
+  import QuickCommitRewriteModal, {
+    type QuickRewriteCommit,
+    type QuickRewriteMode,
+    type QuickRewriteOutcome,
+  } from "./lib/components/QuickCommitRewriteModal.svelte";
   import MultiFileDiff from "./lib/components/MultiFileDiff.svelte";
   import BlamePane from "./lib/components/BlamePane.svelte";
   import PaneResizer from "./lib/components/PaneResizer.svelte";
@@ -547,8 +567,8 @@
   let windowWidth = $state(currentWindowWidth());
   let sidebarHidden = $state(false);
   let paneWidth = $derived(fitPaneWidth(widths.files, windowWidth));
-  /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools。 */
-  let settingsSection = $state<"appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null>(null);
+  /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools、快捷键置为 shortcuts。 */
+  let settingsSection = $state<"appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null>(null);
   /** R9 持久化的本机外部工具配置（仅本地仓库可用）。 */
   let externalTools = $state<ExternalToolsConfig | null>(null);
   const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库";
@@ -564,7 +584,37 @@
   let patchTab = $state<"export" | "apply">("apply");
   let patchExportSource = $state<PatchExportSource | null>(null);
   let stashPaths = $state<string[] | null>(null);
+  let stashInitialOid = $state<string | null>(null);
   let branchTagTarget = $state<{ oid: string; summary: string } | null>(null);
+  /** R2：历史单文件与当前工作区只读对比目标，以及恢复历史单文件前的预览确认状态。 */
+  let commitWorktreeDiffTarget = $state<{ commitOid: string; commitSummary: string; relativePath: string } | null>(null);
+  let restoreFilePrompt = $state<{
+    repoPath: string;
+    commitOid: string;
+    commitSummary: string;
+    parentOid: string | null;
+    mode: RestoreCommitFileMode;
+    path: string;
+    loading: boolean;
+    working: boolean;
+    preview: RestoreCommitFilePreview | null;
+    draftBlocked: string[];
+    error: string | null;
+    notice: string | null;
+  } | null>(null);
+  let restorePreviewSerial = 0;
+  /** R3：可视化 Git Bisect 状态与启动向导预填参数。 */
+  let bisectState = $state.raw<BisectState | null>(null);
+  let bisectBusyAction = $state<"good" | "bad" | "skip" | "reset" | null>(null);
+  let bisectDirtyResetConfirm = $state(false);
+  let bisectError = $state<string | null>(null);
+  let bisectInitialBad = $state<string | null>(null);
+  let bisectInitialGood = $state<string | null>(null);
+  let bisectProbeSerial = 0;
+  /** R5：单提交快捷 Reword / Drop 目标。 */
+  let quickRewriteTarget = $state<{ commit: QuickRewriteCommit; mode: QuickRewriteMode } | null>(null);
+  /** R8：本机 CLI 命令行唤起串行消费队列。 */
+  let cliLaunchQueue = Promise.resolve();
   /** 当前打开的标题栏弹层；anchor 是触发按钮，关闭后焦点回到这里。 */
   let switcher = $state.raw<{ kind: "repo" | "branch"; anchor: HTMLElement } | null>(null);
   let confirmPath = $state<string | null>(null);
@@ -803,7 +853,15 @@
    * 键盘、命令分发与写入入口都用这一份判定，不逐个列举 documentRequest（漏一处就会让
    * Ctrl+Enter 真的提交、Alt+箭头改掉底下的差异选择）。
    */
-  let taskLayerOpen = $derived(taskModal !== null || documentRequest !== null || remotePickerOpen || shortcutsOpen);
+  function hasRemoteCapability(key: string, cap: string): boolean {
+    return typeof remoteHasCapability === "function" ? remoteHasCapability(key, cap) : true;
+  }
+  let canWriteBisect = $derived(
+    !remoteKey || (hasRemoteCapability(remoteKey, "bisectMark") && hasRemoteCapability(remoteKey, "bisectReset")),
+  );
+  let taskLayerOpen = $derived(
+    taskModal !== null || documentRequest !== null || remotePickerOpen || shortcutsOpen || restoreFilePrompt !== null,
+  );
   /** 阅读位置按「仓库 + 版本 + 路径」保存在这里，关闭再打开仍能接着读。 */
   const documentSession = createDocumentSession({ repository: () => opened?.summary.path ?? null });
   /** 从哪个任务 modal 跳过来的：例如从「分支与标签」打开合并，关闭合并时回到那里。 */
@@ -1504,6 +1562,7 @@
     forcePushAvailable,
     upstreamEditable: opened ? Boolean(opened.snapshot.branch.name) && !opened.snapshot.branch.detached && !opened.snapshot.branch.unborn : false,
     mergeAbortable,
+    bisectActive: Boolean(bisectState?.active),
     previousBranch,
     stagedCount: scope.paths.length,
     allowEmptyCommit: commitOptions.allowEmpty,
@@ -1835,6 +1894,18 @@
       case "task.externalTools":
         openSettings("externalTools");
         return;
+      case "task.bisect":
+        openBisect();
+        return;
+      case "task.clean":
+        openTask("clean");
+        return;
+      case "task.quickUndo":
+        openTask("quickUndo");
+        return;
+      case "task.shortcuts":
+        openSettings("shortcuts");
+        return;
       case "external.openEditor":
         if (opened) {
           let targetPath: string | null = null;
@@ -2101,11 +2172,347 @@
     openTask("patch");
   }
 
-  /** R3 打开临时保存弹窗；传入 paths 时限定为局部暂存范围。 */
-  function openStash(paths: string[] | null = null) {
+  /** R3/R6 打开临时保存弹窗；传入 paths 时限定为局部暂存范围，传入 initialOid 时自动展开并定位到该储藏记录。 */
+  function openStash(paths: string[] | null = null, initialOid: string | null = null) {
     if (!opened) return;
     stashPaths = paths && paths.length > 0 ? [...paths] : null;
+    stashInitialOid = initialOid;
     openTask("stash");
+  }
+
+  /** R1 脏工作区暂存并切换完成后的外壳联动：刷新分支同步统计并同步合并/冲突横幅状态。 */
+  function handleStashSwitchResult(_result: SwitchWithStashResult) {
+    void refreshBranchTracking();
+    void probeMerge();
+  }
+
+  /** R2 读取历史单文件恢复预览（先拦截未保存编辑器草稿）。 */
+  async function loadRestoreCommitFilePreview(retried = false) {
+    const prompt = restoreFilePrompt;
+    const current = opened;
+    if (!prompt || !current || current.summary.path !== prompt.repoPath) return;
+    const conflicts = draftConflicts([prompt.path], entryDrafts);
+    if (conflicts.length > 0) {
+      restoreFilePrompt = { ...prompt, loading: false, draftBlocked: conflicts, preview: null, error: null };
+      return;
+    }
+    const serial = ++restorePreviewSerial;
+    restoreFilePrompt = { ...prompt, loading: true, error: null, draftBlocked: [] };
+    try {
+      const preview = await api.restoreCommitFilePreview(
+        current.summary.path,
+        prompt.commitOid,
+        prompt.parentOid,
+        prompt.mode,
+        prompt.path,
+        current.generation,
+        nextId(),
+      );
+      if (serial !== restorePreviewSerial || !restoreFilePrompt || opened?.summary.path !== current.summary.path) return;
+      adoptGeneration(preview.generation);
+      restoreFilePrompt = { ...restoreFilePrompt, loading: false, preview, error: null };
+    } catch (error) {
+      if (serial !== restorePreviewSerial || !restoreFilePrompt || opened?.summary.path !== current.summary.path) return;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptGeneration(failure.generation);
+      if ((failure.code === "stale" || failure.code === "stale_state") && !retried) {
+        await loadRestoreCommitFilePreview(true);
+        return;
+      }
+      restoreFilePrompt = { ...restoreFilePrompt, loading: false, preview: null, error: failure.message };
+    }
+  }
+
+  /** R2 从历史视图打开单文件恢复预览确认弹窗。 */
+  function openRestoreCommitFile(request: {
+    commit: HistoryCommit;
+    parentOid: string | null;
+    file: CommitFileChange;
+    mode: RestoreCommitFileMode;
+  }) {
+    const current = opened;
+    if (!current) return;
+    const conflicts = draftConflicts([request.file.path], entryDrafts);
+    restoreFilePrompt = {
+      repoPath: current.summary.path,
+      commitOid: request.commit.oid,
+      commitSummary: request.commit.summary,
+      parentOid: request.parentOid,
+      mode: request.mode,
+      path: request.file.path,
+      loading: conflicts.length === 0,
+      working: false,
+      preview: null,
+      draftBlocked: conflicts,
+      error: null,
+      notice: null,
+    };
+    if (conflicts.length === 0) {
+      void loadRestoreCommitFilePreview();
+    }
+  }
+
+  /** R2 确认执行历史单文件恢复（仅写工作区，不写索引与 HEAD）。 */
+  async function confirmRestoreCommitFile() {
+    const prompt = restoreFilePrompt;
+    const current = opened;
+    if (!prompt || !current || prompt.working || prompt.loading || !prompt.preview || writeLocked) return;
+    const conflicts = draftConflicts([prompt.path], entryDrafts);
+    if (conflicts.length > 0) {
+      restoreFilePrompt = { ...prompt, draftBlocked: conflicts };
+      return;
+    }
+    if (current.generation > prompt.preview.generation) {
+      restoreFilePrompt = {
+        ...prompt,
+        notice: "仓库在预览后已发生变化，本次未恢复文件。已重新读取最新状态，请核对后再确认。",
+      };
+      await loadRestoreCommitFilePreview();
+      return;
+    }
+    restoreFilePrompt = { ...prompt, working: true, error: null, notice: null };
+    pending = "restore-file";
+    live = `正在恢复 ${prompt.path}`;
+    let shouldReload = false;
+    try {
+      const result = await api.restoreCommitFile(
+        current.summary.path,
+        prompt.commitOid,
+        prompt.parentOid,
+        prompt.mode,
+        prompt.path,
+        prompt.preview.generation,
+        nextId(),
+      );
+      if (opened?.summary.path !== current.summary.path) return;
+      restoreFilePrompt = null;
+      mergeSnapshot(result.snapshot);
+      notice(result.note || `已将 ${prompt.path} 恢复到工作区（暂存区与 HEAD 不变）。`);
+    } catch (error) {
+      if (opened?.summary.path !== current.summary.path) return;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptGeneration(failure.generation);
+      if (failure.code === "stale" || failure.code === "stale_state") {
+        shouldReload = true;
+        if (restoreFilePrompt) {
+          restoreFilePrompt = {
+            ...restoreFilePrompt,
+            working: false,
+            preview: null,
+            notice: "仓库在预览后已发生变化，本次未恢复文件。已重新读取最新状态，请核对后再确认。",
+          };
+        }
+      } else if (restoreFilePrompt) {
+        restoreFilePrompt = { ...restoreFilePrompt, working: false, error: failure.message };
+      }
+    } finally {
+      pending = null;
+      if (restoreFilePrompt?.working) {
+        restoreFilePrompt = { ...restoreFilePrompt, working: false };
+      }
+    }
+    if (shouldReload) {
+      await loadRestoreCommitFilePreview();
+    }
+  }
+
+  /** R2 打开历史提交与当前工作区只读对比弹窗。 */
+  function openCommitWorktreeDiff(request: { commit: HistoryCommit; file: CommitFileChange }) {
+    if (!opened) return;
+    commitWorktreeDiffTarget = {
+      commitOid: request.commit.oid,
+      commitSummary: request.commit.summary,
+      relativePath: request.file.path,
+    };
+    openTask("commitWorktreeDiff");
+  }
+
+  /** R3 探测当前仓库的 Git Bisect 状态（含外部终端启动的 bisect 自动接管）。 */
+  async function probeBisect(repoPath: string, generation: number, retried = false) {
+    if (typeof api.bisectState !== "function") return;
+    const serial = ++bisectProbeSerial;
+    try {
+      const state = await api.bisectState(repoPath, generation, nextId());
+      if (serial !== bisectProbeSerial || opened?.summary.path !== repoPath) return;
+      if (state.generation < opened.generation || (bisectState && state.generation < bisectState.generation)) return;
+      adoptGeneration(state.generation);
+      if (state.active) {
+        // 同代次下保留刚刚从 bisectMark stdout 解析出的 culprit 信息，避免被滞后探测冲掉。
+        const prevBisect = bisectState;
+        bisectState =
+          prevBisect && state.generation === prevBisect.generation && prevBisect.culpritOid && !state.culpritOid
+            ? { ...state, culpritOid: prevBisect.culpritOid, culpritSummary: prevBisect.culpritSummary }
+            : state;
+      } else {
+        bisectState = null;
+        bisectDirtyResetConfirm = false;
+        bisectError = null;
+      }
+    } catch (error) {
+      if (serial !== bisectProbeSerial || opened?.summary.path !== repoPath) return;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptGeneration(failure.generation);
+      if ((failure.code === "stale" || failure.code === "stale_state") && !retried && failure.generation !== undefined) {
+        await probeBisect(repoPath, failure.generation, true);
+        return;
+      }
+      if (failure.code === "remote_unsupported" && mergeOperation === "bisect") {
+        // 旧版 SSH 远端缺少 bisectState 时仍保留只读识别并提示升级。
+        bisectState = {
+          active: true,
+          generation,
+          originalRef: null,
+          currentOid: opened?.snapshot.branch.headOid ?? null,
+          currentSummary: null,
+          badOid: null,
+          goodOids: [],
+          skipOids: [],
+          remainingSteps: null,
+          remainingCommits: null,
+          culpritOid: null,
+          culpritSummary: null,
+          statusNote: "检测到外部二分排查进行中；当前 SSH 远端组件版本过旧，仅支持只读识别，请升级远端组件。",
+        };
+      }
+    }
+  }
+
+  /** R3 打开二分排查启动向导；若已在进行中则展开侧栏并切到历史视图查看进度。 */
+  function openBisect(commit?: HistoryCommit | null) {
+    if (!opened) return;
+    if (bisectState?.active) {
+      sidebarHidden = false;
+      const target = bisectState.culpritOid ?? bisectState.currentOid;
+      if (target) revealCommit(target);
+      else showHistory();
+      return;
+    }
+    const headOid = opened.snapshot.branch.headOid ?? "HEAD";
+    if (commit) {
+      if (commit.oid === headOid) {
+        bisectInitialBad = commit.oid;
+        bisectInitialGood = null;
+      } else {
+        bisectInitialBad = headOid;
+        bisectInitialGood = commit.oid;
+      }
+    } else {
+      bisectInitialBad = headOid;
+      bisectInitialGood = null;
+    }
+    openTask("bisect");
+  }
+
+  function bisectStarted(result: BisectActionResult) {
+    closeTask();
+    bisectProbeSerial += 1;
+    bisectState = result.bisectState.active ? result.bisectState : null;
+    bisectDirtyResetConfirm = false;
+    bisectError = null;
+    applySnapshot(result.snapshot);
+    mergeOperation = bisectState?.active ? "bisect" : "none";
+    notice(result.note || "已开始二分排查。");
+    showHistory();
+  }
+
+  async function runBisectMark(verdict: BisectVerdict) {
+    const current = opened;
+    if (!current || writeLocked || bisectBusyAction !== null || !canWriteBisect) return;
+    pending = "bisect";
+    bisectBusyAction = verdict;
+    bisectError = null;
+    bisectDirtyResetConfirm = false;
+    live = verdict === "good" ? "正在标记当前提交为好" : verdict === "bad" ? "正在标记当前提交为坏" : "正在跳过当前提交";
+    try {
+      const result = await api.bisectMark(current.summary.path, verdict, null, current.generation, nextId());
+      if (opened?.summary.path !== current.summary.path) return;
+      bisectProbeSerial += 1;
+      bisectState = result.bisectState.active ? result.bisectState : null;
+      mergeOperation = bisectState?.active ? "bisect" : "none";
+      applySnapshot(result.snapshot);
+      notice(result.note || "已更新二分排查进度。");
+    } catch (error) {
+      if (opened?.summary.path === current.summary.path) {
+        bisectError = handleMutationError(error).message;
+      }
+    } finally {
+      pending = null;
+      bisectBusyAction = null;
+    }
+  }
+
+  async function runBisectReset(confirmDirty = false) {
+    const current = opened;
+    if (!current || writeLocked || bisectBusyAction !== null || !canWriteBisect) return;
+    pending = "bisect";
+    bisectBusyAction = "reset";
+    bisectError = null;
+    live = "正在结束二分排查并回到原分支";
+    try {
+      const result = await api.bisectReset(current.summary.path, confirmDirty, current.generation, nextId());
+      if (opened?.summary.path !== current.summary.path) return;
+      bisectProbeSerial += 1;
+      bisectState = result.bisectState.active ? result.bisectState : null;
+      bisectDirtyResetConfirm = false;
+      mergeOperation = bisectState?.active ? "bisect" : "none";
+      applySnapshot(result.snapshot);
+      void probeMerge();
+      void refreshBranchTracking();
+      notice(result.note || "已结束二分排查并回到原分支。");
+    } catch (error) {
+      if (opened?.summary.path === current.summary.path) {
+        const failure = normalizeError(error);
+        if (failure.generation !== undefined) adoptGeneration(failure.generation);
+        if (failure.code === "bisect_dirty" && !confirmDirty) {
+          bisectDirtyResetConfirm = true;
+          bisectError = null;
+        } else {
+          bisectError = handleMutationError(failure).message;
+        }
+      }
+    } finally {
+      pending = null;
+      bisectBusyAction = null;
+    }
+  }
+
+  /** R4 清理未跟踪文件完成。 */
+  function cleanDone(result: CleanResult) {
+    closeTask();
+    mergeSnapshot(result.snapshot);
+    notice(result.note || `已清理 ${result.removedPaths.length} 项未跟踪文件。`);
+  }
+
+  /** R5 从历史右键打开单提交快捷 Reword / Drop 弹窗。 */
+  function openQuickCommitRewrite(commit: HistoryCommit, mode: QuickRewriteMode) {
+    if (!opened) return;
+    quickRewriteTarget = {
+      commit: {
+        oid: commit.oid,
+        summary: commit.summary,
+        parents: [...commit.parents],
+        authorName: commit.authorName,
+        authoredAt: commit.authoredAt,
+      },
+      mode,
+    };
+    openTask("quickCommitRewrite");
+  }
+
+  /** R5 单提交快捷 Reword / Drop 完成（变基冲突自动转入既有 MergeModal）。 */
+  function quickCommitRewriteDone(outcome: QuickRewriteOutcome) {
+    if (outcome.kind === "rebase") {
+      interactiveRebaseDone(outcome.result);
+      return;
+    }
+    if (outcome.kind === "dropHead") {
+      reflogDone(outcome.result);
+      return;
+    }
+    closeTask();
+    mergeSnapshot(outcome.result.snapshot);
+    void refreshBranchTracking();
+    notice(outcome.result.note || "已更新提交说明，未推送。");
   }
 
   /** R6 从提交历史右键「在此提交新建标签…」进入分支与标签弹窗的标签页并锁定目标提交。 */
@@ -2300,8 +2707,18 @@
       patchTab = "apply";
       patchExportSource = null;
     }
-    if (task !== "stash") stashPaths = null;
+    if (task !== "stash") {
+      stashPaths = null;
+      stashInitialOid = null;
+    }
     if (task !== "branch") branchTagTarget = null;
+    if (task !== "bisect") {
+      bisectInitialBad = null;
+      bisectInitialGood = null;
+    }
+    if (task !== "quickCommitRewrite") quickRewriteTarget = null;
+    if (task !== "commitWorktreeDiff") commitWorktreeDiffTarget = null;
+    restoreFilePrompt = null;
     // 单槽：从差异/历史进任务弹窗时先收起阅读窗口，两层任务弹窗不并存。
     // 阅读窗口的触发控件就是这次弹窗的来处：它自己的 Modal 会随单槽一起卸载，
     // 所以先把焦点归还目标定下来，关掉任务弹窗后回到「阅读文档」，而不是落到 body。
@@ -2454,8 +2871,8 @@
     openBlameView(path, null, target?.no ?? null, null);
   }
 
-  /** 设置 modal：默认落在外观首屏，Git 诊断/更新/Git 配置/外部工具入口另行指定分区。 */
-  function openSettings(section: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null = null) {
+  /** 设置 modal：默认落在外观首屏，Git 诊断/更新/Git 配置/外部工具/快捷键入口另行指定分区。 */
+  function openSettings(section: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null = null) {
     settingsSection = section;
     openTask("settings");
   }
@@ -2505,7 +2922,16 @@
       patchTab = "apply";
       patchExportSource = null;
     }
-    if (closed === "stash") stashPaths = null;
+    if (closed === "stash") {
+      stashPaths = null;
+      stashInitialOid = null;
+    }
+    if (closed === "bisect") {
+      bisectInitialBad = null;
+      bisectInitialGood = null;
+    }
+    if (closed === "quickCommitRewrite") quickRewriteTarget = null;
+    if (closed === "commitWorktreeDiff") commitWorktreeDiffTarget = null;
     if (closed === "merge") {
       conflictFocus = null;
       mergeAbortIntent = false;
@@ -2622,6 +3048,7 @@
       recent = settings.recent;
       remoteProjectHosts = settings.remoteProjectHosts ?? [];
       externalTools = settings.externalTools ?? null;
+      loadShortcutOverrides(settings.keybindings ?? {});
       git = settings.git;
       warning = settings.settingsWarning;
       live = settings.git.available ? "已准备就绪" : settings.git.message;
@@ -2639,6 +3066,7 @@
       mergeAbortable = false;
       mergeOperation = "none";
       mergeCanContinue = false;
+      bisectState = null;
       return;
     }
     try {
@@ -2648,6 +3076,9 @@
       mergeAbortable = showMergeAbort(session.operation, session.canAbort);
       mergeOperation = session.operation;
       mergeCanContinue = session.canContinue;
+      if (session.operation === "bisect" || bisectState?.active) {
+        void probeBisect(current.summary.path, current.generation);
+      }
     } catch (error) {
       if (serial !== mergeProbeSerial || opened?.summary.path !== current.summary.path) return;
       // stale 只说明这次探测用了旧 generation，不代表合并结束，提示不能因此消失。
@@ -2766,6 +3197,16 @@
     mergeAbortable = false;
     mergeOperation = "none";
     mergeCanContinue = false;
+    bisectState = null;
+    bisectBusyAction = null;
+    bisectDirtyResetConfirm = false;
+    bisectError = null;
+    bisectInitialBad = null;
+    bisectInitialGood = null;
+    restoreFilePrompt = null;
+    commitWorktreeDiffTarget = null;
+    quickRewriteTarget = null;
+    stashInitialOid = null;
     // 远端仓库的最近记录要带上主机与远端路径：只留 {name,path} 会让重开后的标题显示内部仓库键。
     recent = [
       {
@@ -5715,6 +6156,16 @@
         mergeAbortable = false;
         mergeOperation = "none";
         mergeCanContinue = false;
+        bisectState = null;
+        bisectBusyAction = null;
+        bisectDirtyResetConfirm = false;
+        bisectError = null;
+        bisectInitialBad = null;
+        bisectInitialGood = null;
+        restoreFilePrompt = null;
+        commitWorktreeDiffTarget = null;
+        quickRewriteTarget = null;
+        stashInitialOid = null;
       }
     } catch (error) {
       showError(error);
@@ -6429,8 +6880,74 @@
     return true;
   }
 
+  /**
+   * R8：消费本机 CLI 命令行唤起请求（冷启动与单实例热唤起共走同一串行队列）。
+   * - 非法参数 / 非本地路径由 Rust 侧返回 error，仅展示明确提示，不改动当前仓库；
+   * - 有活动对话框、写入锁或未保存编辑器草稿时严格遵守保护关卡，绝不静默打断或丢失草稿；
+   * - 非 Git 目录由 addRepository 返回 not_repository，不执行 git init，原仓库保持不变。
+   */
+  async function handleCliLaunch(request: CliLaunchRequest) {
+    if (request.kind === "error") {
+      showError({ code: "cli_launch", message: request.message });
+      return;
+    }
+    const targetPath = request.path?.trim();
+    if (!targetPath) {
+      showError({ code: "cli_launch", message: "命令行参数缺少有效的本地仓库路径。" });
+      return;
+    }
+    if (
+      openModalCount() > 0 ||
+      taskModal !== null ||
+      cloneOpen ||
+      remotePickerOpen ||
+      dependencyOpen ||
+      confirmPath !== null ||
+      restoreFilePrompt !== null
+    ) {
+      notice("请先关闭当前对话框，再从命令行打开其他仓库。", "warn");
+      return;
+    }
+    if (switchBlocked(commandState)) {
+      notice(switchBlockedReason(commandState), "warn");
+      return;
+    }
+    if (opened && !samePath(opened.summary.path, targetPath)) {
+      if (!(await confirmEditorLeave("按命令行参数打开仓库"))) return;
+      if (switchBlocked(commandState)) {
+        notice(switchBlockedReason(commandState), "warn");
+        return;
+      }
+      if (pending !== null && SWITCH_INTERRUPTIBLE.has(pending)) {
+        if (!(await stopRemoteForSwitch(opened.summary.path))) return;
+      }
+    }
+    if (pending || reading) {
+      notice(switchBlockedReason(commandState), "warn");
+      return;
+    }
+    pending = "add";
+    live = "正在打开命令行指定的仓库";
+    try {
+      if ((await flushDraft(drafts.path)) === false) return;
+      await api.cancelReads().catch(() => undefined);
+      const openedRepo = await api.addRepository(targetPath, nextId());
+      if (opened && !samePath(opened.summary.path, openedRepo.summary.path)) {
+        await closeCurrentRemoteSession();
+      }
+      banner = null;
+      rememberOpened(openedRepo);
+    } catch (error) {
+      showError(error);
+    } finally {
+      pending = null;
+    }
+  }
+
   /** 键盘层：把按键翻成命令 id，再走与四个入口相同的 runCommand。 */
   function onWindowKeydown(event: KeyboardEvent) {
+    // R7：输入法（IME）组字期间一律放行，不拦截任何全局按键。
+    if (isImeComposing(event)) return;
     if (paletteOpen || remotePickerOpen) return;
     // 任务级 modal 层占着单槽（任务弹窗或只读阅读窗口）时按键全部让位：
     // 阅读窗口同样由 Modal 占层并让背景 inert，外壳键盘不能落到 inert 底下（R3/R6）。
@@ -6852,6 +7369,8 @@
     let stopUpdate = () => {};
     let stopClioraLink = () => {};
     let stopTerminalClose = () => {};
+    let stopCliOpenRepo = () => {};
+    let cliEventReceived = false;
     const keyListener = (event: KeyboardEvent) => onWindowKeydown(event);
     const layerListener = () => {
       layerAtKey = anyLayerOpen();
@@ -6880,6 +7399,15 @@
       media.addEventListener("change", onChange);
       stopMedia = () => media.removeEventListener("change", onChange);
     }
+    // R8：单实例热唤起事件优先注册，确保在 takeCliLaunch 消费冷启动之前就已就位，不遗漏热唤起。
+    const cliListenerReady = listenEvent<CliLaunchRequest>("cli-open-repo", (payload) => {
+      if (!payload || disposed) return;
+      cliEventReceived = true;
+      cliLaunchQueue = cliLaunchQueue.then(() => handleCliLaunch(payload)).catch(showError);
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopCliOpenRepo = stop;
+    });
     void (async () => {
       stopFocus = await listenEvent("window-focused", () => {
         windowFocused = true;
@@ -6948,7 +7476,14 @@
     const poll = window.setInterval(() => {
       if (shouldPoll(degraded, windowFocused, opened !== null)) void refresh();
     }, FALLBACK_POLL_MS);
-    void loadSettings().then(() =>
+    void Promise.all([loadSettings(), cliListenerReady]).then(async () => {
+      if (!disposed && typeof api.takeCliLaunch === "function") {
+        const initialCli = await Promise.resolve(api.takeCliLaunch()).catch(() => null);
+        if (!disposed && initialCli && !cliEventReceived) {
+          cliLaunchQueue = cliLaunchQueue.then(() => handleCliLaunch(initialCli)).catch(showError);
+        }
+      }
+      if (disposed) return;
       startDesktopMeasure({
         openRepo: openRecent,
         cloneRepo,
@@ -6972,8 +7507,8 @@
                 generation: opened.generation,
               }
             : null,
-      }),
-    );
+      });
+    });
     return () => {
       disposed = true;
       stopDrag.forEach((stop) => stop());
@@ -6996,6 +7531,7 @@
       stopUpdate();
       stopClioraLink();
       stopTerminalClose();
+      stopCliOpenRepo();
     };
   });
 </script>
@@ -7160,6 +7696,7 @@
       anchor={switcher.anchor}
       {opened}
       blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
+      operation={mergeOperation}
       {branchGroups}
       {nextId}
       onBusy={(name) => (pending = name)}
@@ -7190,9 +7727,15 @@
       onOpened={rememberOpened}
       beforeOpen={switcherWorktreeGate}
       onTracking={(tracks) => acceptBranchTracking(opened!.summary.path, tracks)}
+      beforeStashSwitch={() => confirmEditorLeave("暂存改动并切换分支")}
+      onStashSwitchResult={handleStashSwitchResult}
+      onOpenMerge={() => runCommand("task.merge")}
       {changeRequestsEnabled}
       onCreateChangeRequest={openChangeRequest}
-      onClose={closeSwitcher}
+      onClose={(refocus) => {
+        if (editLeave) return;
+        closeSwitcher(refocus);
+      }}
     />
   {/if}
 
@@ -7270,7 +7813,7 @@
     <!-- 命令面板从 body 打开时，弹窗关闭后的焦点落到这里：主内容区本身可编程聚焦（不进 Tab 序），
          比回到 body 更接近用户离开的地方。 -->
     <main class="content" data-app-main tabindex="-1">
-      {#snippet paneHeadFor(stash: boolean)}
+      {#snippet paneHeadFor(stash: boolean, showBisect = true)}
         <div class="pane-head">
           <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
@@ -7309,9 +7852,43 @@
           {/if}
         </div>
         <MergeBanner {conflictCount} {mergeInProgress} operation={mergeOperation} canContinue={mergeCanContinue} canAbort={mergeAbortable} abortBlocked={writeLocked} onOpen={() => runCommand("task.merge")} onAbort={() => runCommand("task.abortMerge")} />
+        {#if showBisect && bisectState?.active}
+          <BisectBanner
+            state={bisectState}
+            compact
+            disabled={writeLocked}
+            busyAction={bisectBusyAction}
+            canWrite={canWriteBisect}
+            dirtyResetConfirm={bisectDirtyResetConfirm}
+            errorText={bisectError}
+            onMark={(verdict) => void runBisectMark(verdict)}
+            onReset={(confirmDirty) => void runBisectReset(confirmDirty)}
+            onCancelDirtyReset={() => (bisectDirtyResetConfirm = false)}
+            onRevealCommit={revealCommit}
+          />
+        {/if}
       {/snippet}
       {#snippet paneHead()}
-        {@render paneHeadFor(false)}
+        {@render paneHeadFor(false, true)}
+      {/snippet}
+      {#snippet historyPaneHead()}
+        {@render paneHeadFor(false, false)}
+      {/snippet}
+      {#snippet historyBisectBanner()}
+        {#if bisectState?.active}
+          <BisectBanner
+            state={bisectState}
+            disabled={writeLocked}
+            busyAction={bisectBusyAction}
+            canWrite={canWriteBisect}
+            dirtyResetConfirm={bisectDirtyResetConfirm}
+            errorText={bisectError}
+            onMark={(verdict) => void runBisectMark(verdict)}
+            onReset={(confirmDirty) => void runBisectReset(confirmDirty)}
+            onCancelDirtyReset={() => (bisectDirtyResetConfirm = false)}
+            onRevealCommit={revealCommit}
+          />
+        {/if}
       {/snippet}
       {#snippet reviewSourceCard()}
         <ReviewSourceCard
@@ -7687,7 +8264,7 @@
             {#if historyPanel}
               {#await historyPanel}
                 <div class="history-layout">
-                  <aside class="pane">{@render paneHead()}</aside>
+                  <aside class="pane">{@render historyPaneHead()}</aside>
                   {@render paneResizer()}
                   <div class="view-loading"><span class="spinner"></span></div>
                 </div>
@@ -7718,6 +8295,16 @@
                   onCompareCommits={(base, head) => openCompare(head, base)}
                   onOpenLocalReview={startLocalCompare}
                   onLineHistory={(path, startLine, endLine, rev) => openLineHistory(path, startLine, endLine, rev)}
+                  onRestoreCommitFile={openRestoreCommitFile}
+                  onCompareCommitWorktree={openCommitWorktreeDiff}
+                  {bisectState}
+                  bisectBanner={historyBisectBanner}
+                  onStartBisect={(commit) => openBisect(commit)}
+                  onQuickUndo={() => runCommand("task.quickUndo")}
+                  onQuickCommitRewrite={openQuickCommitRewrite}
+                  activeOperation={mergeOperation}
+                  onOpenChanges={showChanges}
+                  onOpenStash={(oid) => openStash(null, oid)}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -7728,7 +8315,7 @@
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
                   {branchGroups}
-                  {paneHead}
+                  paneHead={historyPaneHead}
                   {paneResizer}
                 />
               {/await}
@@ -7894,6 +8481,11 @@
     mergeOperation={mergeOperation}
     mergeCanContinue={mergeCanContinue}
     onOpenMerge={() => runCommand("task.merge")}
+    {bisectState}
+    onOpenBisect={() => {
+      sidebarHidden = false;
+      showHistory();
+    }}
     updateVersion={updateState.offer?.version ?? null}
     onOpenUpdate={() => openSettings("update")}
     {terminalOpen}
@@ -8422,6 +9014,7 @@
     onOpenChanges={openConflict}
     onFileContextMenu={stashFileMenu}
     initialPaths={stashPaths}
+    initialOid={stashInitialOid}
   />
 {:else if opened && taskModal === "merge"}
   <MergeModal
@@ -8502,10 +9095,15 @@
     backgroundClone={pending === "clone"}
     {branchGroups}
     blockedReason={writeLocked ? switchBlockedReason(commandState) : null}
+    operation={mergeOperation}
     onOpened={rememberOpened}
     beforeOpen={branchWorktreeGate}
     onRecent={replaceLocalRecents}
     {nextId}
+    onGeneration={adoptGeneration}
+    beforeStashSwitch={() => confirmEditorLeave("暂存改动并切换分支")}
+    onStashSwitchResult={handleStashSwitchResult}
+    onOpenMerge={() => openTask("merge")}
     onAuthRequired={offerSyncLogin}
   />
 {:else if taskModal === "settings"}
@@ -8540,6 +9138,7 @@
     {nextId}
     {externalTools}
     onExternalTools={(next) => (externalTools = next)}
+    onKeybindings={(overrides) => loadShortcutOverrides(overrides)}
   />
 {:else if opened && taskModal === "scope"}
   <ScopeModal
@@ -8655,6 +9254,195 @@
       openTask("merge");
     }}
   />
+{:else if opened && taskModal === "bisect"}
+  <BisectModal
+    {opened}
+    initialBad={bisectInitialBad}
+    initialGood={bisectInitialGood}
+    disabled={writeLocked}
+    operation={mergeOperation}
+    {nextId}
+    returnFocus={taskReturnFocus}
+    onClose={closeTask}
+    onStarted={bisectStarted}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "clean"}
+  <CleanModal
+    {opened}
+    disabled={writeLocked}
+    draftPaths={entryDrafts}
+    {nextId}
+    returnFocus={taskReturnFocus}
+    onClose={closeTask}
+    onDone={cleanDone}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "quickUndo"}
+  <QuickUndoModal
+    {opened}
+    disabled={writeLocked}
+    {nextId}
+    returnFocus={taskReturnFocus}
+    onClose={closeTask}
+    onDone={reflogDone}
+    onOpenReflog={() => openTask("reflog")}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "quickCommitRewrite" && quickRewriteTarget}
+  <QuickCommitRewriteModal
+    {opened}
+    commit={quickRewriteTarget.commit}
+    mode={quickRewriteTarget.mode}
+    disabled={writeLocked}
+    operation={mergeOperation}
+    {nextId}
+    returnFocus={taskReturnFocus}
+    onClose={closeTask}
+    onDone={quickCommitRewriteDone}
+    onOpenInteractiveRebase={(base) => {
+      closeTask();
+      openTask("interactiveRebase");
+      if (taskModal === "interactiveRebase") rebaseBase = base;
+    }}
+    onGeneration={adoptGeneration}
+  />
+{:else if opened && taskModal === "commitWorktreeDiff" && commitWorktreeDiffTarget}
+  <CommitWorktreeDiffModal
+    {opened}
+    commitOid={commitWorktreeDiffTarget.commitOid}
+    commitSummary={commitWorktreeDiffTarget.commitSummary}
+    relativePath={commitWorktreeDiffTarget.relativePath}
+    disabled={writeLocked}
+    {nextId}
+    onGeneration={adoptGeneration}
+    onFailure={handleMutationError}
+    onCopyText={(text, what) => void copyText(text, what)}
+    onFileHistory={(path) => {
+      closeTask();
+      openFileHistory(path);
+    }}
+    fullFile={diffFullFile}
+    onFullFile={setFullFile}
+    onReadDocument={openDocument}
+    returnFocus={taskReturnFocus}
+    onClose={closeTask}
+  />
+{/if}
+
+{#if restoreFilePrompt}
+  {@const prompt = restoreFilePrompt}
+  {@const hasDrafts = prompt.draftBlocked.length > 0}
+  {@const isDelete = prompt.preview?.action === "delete"}
+  <Modal
+    title={prompt.mode === "at" ? "恢复文件到此版本" : "恢复文件到此提交之前"}
+    titleId="restore-commit-file-title"
+    icon="undo"
+    tone={isDelete ? "danger" : "warning"}
+    size="md"
+    description="仅改写当前工作区文件，不会自动暂存、提交或推送。"
+    locked={prompt.working}
+    lockedAction="恢复文件"
+    onClose={() => {
+      if (!prompt.working) restoreFilePrompt = null;
+    }}
+  >
+    <div class="confirm-body" data-modal-impact="restore-commit-file">
+      <dl class="restore-preview-facts" aria-label="恢复范围概览">
+        <div>
+          <dt>目标文件</dt>
+          <dd class="truncate" title={prompt.path}><code>{prompt.path}</code></dd>
+        </div>
+        <div>
+          <dt>来源提交</dt>
+          <dd class="truncate" title={prompt.preview?.sourceOid ?? prompt.commitOid}>
+            <code>{shortOid(prompt.preview?.sourceOid ?? (prompt.mode === "before" && prompt.parentOid ? prompt.parentOid : prompt.commitOid))}</code>
+            <span>{prompt.mode === "before" ? "（父提交版本）" : prompt.commitSummary}</span>
+          </dd>
+        </div>
+        {#if prompt.preview}
+          <div>
+            <dt>写入方式</dt>
+            <dd>{isDelete ? "从工作区删除此文件" : "将历史内容写入工作区"}</dd>
+          </div>
+        {/if}
+      </dl>
+
+      {#if hasDrafts}
+        <div class="callout error" role="alert" data-restore-draft-blocker>
+          <Icon name="alert-circle" size={15} />
+          <span>目标文件在编辑器中有未保存草稿，恢复已被拦截。请先保存或放弃草稿后再重试。</span>
+        </div>
+        <ul class="confirm-targets" aria-label="存在未保存草稿的路径">
+          {#each prompt.draftBlocked as draftPath (draftPath)}
+            <li title={draftPath}>
+              <span class="confirm-target-icon"><Icon name="pencil" size={14} /></span>
+              <span class="confirm-target-main"><span class="confirm-target-name">{draftPath}</span></span>
+            </li>
+          {/each}
+        </ul>
+      {:else if prompt.loading && !prompt.preview}
+        <p class="hint" role="status"><span class="spinner"></span>正在预览恢复影响…</p>
+      {:else if prompt.preview}
+        <ul class="confirm-notes">
+          {#if isDelete}
+            <li class="warn"><Icon name="alert" size={14} /><span>该文件在来源提交中不存在，确认后将从工作区删除（暂存区与 HEAD 不变）。</span></li>
+          {/if}
+          {#if prompt.preview.willOverwriteWorktree || prompt.preview.worktreeDirty}
+            <li class="warn"><Icon name="alert" size={14} /><span>当前工作区对该文件有未提交改动，确认恢复将覆盖工作区内容。</span></li>
+          {/if}
+          {#if prompt.preview.stagedDirty}
+            <li class="info"><Icon name="info" size={14} /><span>暂存区存在该文件的已暂存改动，本次恢复不会改动暂存区。</span></li>
+          {/if}
+          {#if prompt.preview.note}
+            <li class="info"><Icon name="info" size={14} /><span>{prompt.preview.note}</span></li>
+          {/if}
+        </ul>
+      {/if}
+
+      {#if prompt.notice && !prompt.error}
+        <div class="callout info" role="status" data-restore-notice>
+          <Icon name="info" size={15} />
+          <span>{prompt.notice}</span>
+        </div>
+      {/if}
+      {#if prompt.error}
+        <div class="callout error" role="alert" data-restore-error>
+          <Icon name="alert-circle" size={15} />
+          <span>{prompt.error}</span>
+        </div>
+      {/if}
+    </div>
+    {#snippet footer()}
+      <span class="spacer"></span>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        disabled={prompt.working}
+        title={prompt.working ? BUSY_REASON : "取消恢复，工作区与 Git 状态保持原样"}
+        onclick={() => (restoreFilePrompt = null)}
+      >取消</button>
+      <button
+        type="button"
+        class={`btn ${isDelete ? "btn-danger" : "btn-primary"}`}
+        data-restore-confirm
+        disabled={prompt.working || prompt.loading || hasDrafts || !prompt.preview || writeLocked}
+        title={hasDrafts
+          ? "存在未保存编辑器草稿，请先保存或放弃草稿"
+          : writeLocked || prompt.working
+            ? BUSY_REASON
+            : prompt.loading || !prompt.preview
+              ? "请等待恢复预览完成"
+              : isDelete
+                ? "确认从工作区删除此文件"
+                : "确认将历史版本写入当前工作区"}
+        onclick={() => void confirmRestoreCommitFile()}
+      >
+        {#if prompt.working}<span class="spinner"></span>{:else}<Icon name={isDelete ? "trash" : "undo"} size={14} />{/if}
+        {isDelete ? "确认从工作区删除" : "确认恢复到工作区"}
+      </button>
+    {/snippet}
+  </Modal>
 {/if}
 
 <RepoDialogs

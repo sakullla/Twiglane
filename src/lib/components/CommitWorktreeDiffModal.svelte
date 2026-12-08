@@ -94,6 +94,8 @@
   let noDiff = $derived(
     !loading && !error && !remoteUnsupported && diff !== null && diff.lines.length === 0 && !diff.binary && !diff.submodule,
   );
+  let emptySummary = $derived(diff?.summary?.trim() ?? "");
+  let missingSide = $derived(noDiff && /(不存在|已删除|缺失)/.test(emptySummary));
 
   function mergeHunks(current: DiffHunk[], extra: DiffHunk[], base: number): DiffHunk[] {
     const merged = new Map(current.map((hunk) => [hunk.index, hunk]));
@@ -251,10 +253,21 @@
         <p>该 SSH 远端主机的远端组件版本较旧，缺少 commitWorktreeFileDiff 能力。请在设置中升级远端组件后重试。</p>
       </div>
     {:else if noDiff}
-      <div class="empty compact" role="status" data-cw-identical>
-        <span class="empty-icon"><Icon name="check-circle" size={22} /></span>
-        <strong>没有差异</strong>
-        <p>文件 <code>{relativePath}</code> 在提交 <code>{short}</code> 与当前工作区中的内容一致。</p>
+      <div
+        class="empty compact"
+        role="status"
+        data-cw-identical={missingSide ? undefined : ""}
+        data-cw-missing={missingSide ? "" : undefined}
+      >
+        <span class="empty-icon" class:warn={missingSide}>
+          <Icon name={missingSide ? "alert" : "check-circle"} size={22} />
+        </span>
+        <strong>{missingSide ? "目标文件在单侧或双侧不存在" : "没有差异"}</strong>
+        {#if emptySummary}
+          <p data-cw-summary>{emptySummary}</p>
+        {:else}
+          <p>文件 <code>{relativePath}</code> 在提交 <code>{short}</code> 与当前工作区中的内容一致。</p>
+        {/if}
         <button type="button" class="btn btn-secondary btn-sm" onclick={() => (retryTick += 1)}>重新对比</button>
       </div>
     {:else}

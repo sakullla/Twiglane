@@ -41,6 +41,8 @@
     opened: OpenedRepository;
     /** 切换被禁止的原因（读取或写入中）。 */
     blockedReason: string | null;
+    /** 仓库当前进行中的操作（none / merge / rebase / cherry-pick / revert / bisect 等）。 */
+    operation?: string | null;
     nextId: () => number;
     onBusy: (name: string | null) => void;
     onGeneration: (generation: number) => void;
@@ -90,6 +92,7 @@
     anchor,
     opened,
     blockedReason,
+    operation = null,
     nextId,
     onBusy,
     onGeneration,
@@ -179,6 +182,14 @@
   }
 
   let canStashSwitch = $derived(supportsStashSwitch(opened.summary.path));
+
+  function canOfferStashSwitch(): boolean {
+    return (
+      !(operation && operation !== "none") &&
+      !opened.snapshot.branch.unborn &&
+      !opened.snapshot.files.some((file) => file.unmerged)
+    );
+  }
 
   function fallbackStashPreview(includeUntracked: boolean): StashPreview {
     const files = opened.snapshot.files ?? [];
@@ -283,7 +294,7 @@
 
   async function confirmStashSwitch() {
     const flow = stashSwitch;
-    if (!flow || working || blockedReason || !canStashSwitch) return;
+    if (!flow || working || blockedReason || !canStashSwitch || (flow.preview && !flow.preview.canSave)) return;
     const repo = opened;
     if (repo.generation > flow.previewGeneration) {
       stashSwitch = {
@@ -876,7 +887,7 @@
         mismatch = { remote: branch.name, local: short, suggested: trackNameFor(branch.name, branches) };
         return;
       }
-      if (failure.code === "local_changes") {
+      if (failure.code === "local_changes" && canOfferStashSwitch()) {
         if (failure.generation !== undefined) onGeneration(failure.generation);
         openStashSwitch(branch.name, null, failure.message, failure.generation);
         return;
@@ -906,7 +917,7 @@
       if (mounted) onClose();
     } catch (error) {
       const failure = normalizeError(error);
-      if (failure.code === "local_changes") {
+      if (failure.code === "local_changes" && canOfferStashSwitch()) {
         if (failure.generation !== undefined) onGeneration(failure.generation);
         openStashSwitch(remote, local, failure.message, failure.generation);
         return;
@@ -1023,6 +1034,7 @@
     {#if stashSwitch}
       {@const flow = stashSwitch}
       {@const preview = flow.preview}
+      {@const emptyPreview = Boolean(preview && !preview.canSave)}
       {@const trackedCount = preview?.trackedCount ?? 0}
       {@const untrackedCount = preview?.untrackedCount ?? 0}
       {@const previewPaths = preview
@@ -1166,10 +1178,14 @@
               type="button"
               class="btn btn-primary btn-sm"
               data-stash-switch-confirm
-              disabled={working !== null || blockedReason !== null || flow.loadingPreview || !canStashSwitch}
+              disabled={working !== null || blockedReason !== null || flow.loadingPreview || !canStashSwitch || emptyPreview}
               title={!canStashSwitch
                 ? "请先升级 SSH 远端组件以启用暂存并切换"
-                : blockedReason ?? (flow.mode === "apply" ? "暂存改动、切换分支并尝试带回改动" : "暂存改动并切换分支")}
+                : emptyPreview
+                  ? (untrackedCount > 0 && !flow.includeUntracked
+                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再暂存并切换"
+                    : "当前没有可暂存的工作区改动")
+                  : blockedReason ?? (flow.mode === "apply" ? "暂存改动、切换分支并尝试带回改动" : "暂存改动并切换分支")}
               onclick={() => void confirmStashSwitch()}
             >
               {#if working}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}

@@ -274,6 +274,8 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 .statusbar .sb-busy, .statusbar .sb-warn { max-width: min(32vw, 320px); overflow: hidden; text-overflow: ellipsis; }
 .statusbar .sb-update { max-width: min(30vw, 240px); }
 .statusbar .sb-update > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.statusbar .sb-bisect { max-width: min(32vw, 240px); }
+.statusbar .sb-bisect > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 状态点除语义色外补形状线索：关闭颜色辨识后仍能分辨 live / stale / off（R1）。
    dot 本身 aria-hidden，读法由所在 .sb-health 的 title 与 sr-only 文字完整表达；形状差异是给看得见
    但难辨色的用户的冗余线索——live 实心、stale 空心环、off 仅描边。 */
@@ -301,7 +303,8 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
      不再堆成整宽横条把最近仓库挤到折叠线附近。 */
   .welcome-actions.has-remote-action { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .action-card { flex-direction: row; align-items: center; padding: var(--space-12); }
-  .statusbar { gap: var(--space-6); padding-inline: var(--space-6); }
+  .statusbar { gap: var(--space-6); padding-inline: var(--space-6); overflow: hidden; }
+  .statusbar .sb-bisect { max-width: min(26vw, 180px); }
   .statusbar .sb-refresh { min-width: 0; }
 }
 

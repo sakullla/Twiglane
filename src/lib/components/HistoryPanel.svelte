@@ -433,6 +433,90 @@
     return undefined;
   }
 
+  /** R5：基于已加载的提交图推导已推送提交集合与当前分支线性未推送链，用于右键菜单级快速拦截。 */
+  let quickRewriteGraph = $derived.by(() => {
+    const byOid = new Map<string, HistoryCommit>();
+    for (const item of commits) byOid.set(item.oid, item);
+
+    const upstream = opened.snapshot.branch.upstream;
+    const pushed = new Set<string>();
+    if (upstream) {
+      const stack: string[] = [];
+      for (const item of commits) {
+        if (item.labels?.some((label) => label.kind === "remote" && label.name === upstream)) {
+          stack.push(item.oid);
+        }
+      }
+      while (stack.length > 0) {
+        const oid = stack.pop()!;
+        if (pushed.has(oid)) continue;
+        pushed.add(oid);
+        const node = byOid.get(oid);
+        if (!node) continue;
+        for (const parent of node.parents) {
+          if (byOid.has(parent) && !pushed.has(parent)) stack.push(parent);
+        }
+      }
+    }
+
+    const headOid = opened.snapshot.branch.headOid;
+    const unfiltered = !filePath && !hasNarrowing;
+    const linearUnpushed = new Set<string>();
+    const behindMerge = new Set<string>();
+    let linearReachedBoundary = false;
+
+    if (unfiltered && headOid && byOid.has(headOid)) {
+      let cursor: string | null = headOid;
+      let mergeBoundary: string | null = null;
+      const visited = new Set<string>();
+      while (cursor) {
+        if (visited.has(cursor)) {
+          linearReachedBoundary = true;
+          break;
+        }
+        visited.add(cursor);
+        if (pushed.has(cursor)) {
+          linearReachedBoundary = true;
+          break;
+        }
+        const node = byOid.get(cursor);
+        if (!node) break;
+        if (node.parents.length > 1) {
+          mergeBoundary = node.oid;
+          linearReachedBoundary = true;
+          break;
+        }
+        linearUnpushed.add(node.oid);
+        if (node.parents.length === 0) {
+          linearReachedBoundary = true;
+          break;
+        }
+        const nextParent = node.parents[0];
+        if (!byOid.has(nextParent)) {
+          if (page?.hasMore === false) linearReachedBoundary = true;
+          break;
+        }
+        cursor = nextParent;
+      }
+
+      if (mergeBoundary) {
+        const stack = [...(byOid.get(mergeBoundary)?.parents ?? [])];
+        while (stack.length > 0) {
+          const oid = stack.pop()!;
+          if (behindMerge.has(oid)) continue;
+          behindMerge.add(oid);
+          const node = byOid.get(oid);
+          if (!node) continue;
+          for (const parent of node.parents) {
+            if (byOid.has(parent) && !behindMerge.has(parent)) stack.push(parent);
+          }
+        }
+      }
+    }
+
+    return { pushed, linearUnpushed, behindMerge, linearReachedBoundary };
+  });
+
   /** R5：菜单级快速拦截单提交快捷 Reword / Drop。 */
   function quickRewriteReason(commit: HistoryCommit, mode: "reword" | "drop"): string | undefined {
     const write = writeReason();
@@ -450,12 +534,18 @@
     if (opened.snapshot.files.some((item) => !item.untracked)) {
       return "工作区存在未提交的已跟踪改动，请先提交或暂存";
     }
-    if (
-      opened.snapshot.branch.upstream &&
-      opened.snapshot.branch.ahead === 0 &&
-      activeScope === "current"
-    ) {
+    const graphInfo = quickRewriteGraph;
+    if (graphInfo.pushed.has(commit.oid)) {
       return "该提交已推送至上游，快捷改写仅支持未推送提交（请改用「从这里交互式变基…」）";
+    }
+    if (graphInfo.behindMerge.has(commit.oid)) {
+      return "该提交与 HEAD 之间存在合并提交，不能使用快捷改写（请改用完整交互式变基）";
+    }
+    if (graphInfo.linearReachedBoundary && !graphInfo.linearUnpushed.has(commit.oid)) {
+      return "该提交不在当前分支 HEAD 的可改写线性历史中，无法快捷改写";
+    }
+    if (opened.snapshot.branch.upstream && opened.snapshot.branch.ahead === 0) {
+      return "当前分支没有未推送提交，快捷改写仅支持未推送提交（请改用「从这里交互式变基…」）";
     }
     const isRootHeadReword =
       mode === "reword" && commit.parents.length === 0 && commit.oid === opened.snapshot.branch.headOid;

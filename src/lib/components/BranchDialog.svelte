@@ -80,6 +80,8 @@
     branchGroups?: boolean;
     /** 写入或读取进行中时，打开其他工作区被拒绝的原因。 */
     blockedReason?: string | null;
+    /** 仓库当前进行中的操作（none / merge / rebase / cherry-pick / revert / bisect 等）。 */
+    operation?: string | null;
     /** 打开其他工作区成功后交给外壳切换当前仓库。 */
     onOpened?: (repo: OpenedRepository) => void;
     /**
@@ -140,6 +142,7 @@
     backgroundClone = false,
     branchGroups = true,
     blockedReason = null,
+    operation = null,
     onOpened,
     beforeOpen,
     onRecent,
@@ -367,7 +370,11 @@
   });
 
   /** 列表读取只占本组件的读取状态；只有实际写入才占宿主写锁。 */
-  async function run<T>(action: () => Promise<T>, reading = false): Promise<T | undefined> {
+  async function run<T>(
+    action: () => Promise<T>,
+    reading = false,
+    suppressFailure?: (failure: AppFailure) => boolean,
+  ): Promise<T | undefined> {
     if (reading ? readBlocked : blocked) return undefined;
     const quiet = reading;
     localBusy = true;
@@ -384,6 +391,8 @@
       if (failure.generation !== undefined) onGeneration?.(failure.generation);
       // 用户主动取消的远程删除不算失败：结果在确认框关闭后用提示说明，不弹错误。
       if (failure.code === "cancelled" && abortingRemoval) return undefined;
+      // 已被调用方接管为就地恢复流（如 local_changes → 暂存并切换、stale → 重新预览）的错误不再重复弹失败通知。
+      if (suppressFailure?.(failure)) return undefined;
       errorText = failure.message;
       onFailure(failure);
       return undefined;
@@ -394,11 +403,14 @@
   }
 
   /** 被拦下的重复动作不能碰 writing：它属于正在途中的那次写入，复位会让取消重新可用。 */
-  async function write<T>(action: () => Promise<T>): Promise<T | undefined> {
+  async function write<T>(
+    action: () => Promise<T>,
+    suppressFailure?: (failure: AppFailure) => boolean,
+  ): Promise<T | undefined> {
     if (blocked) return undefined;
     writing = true;
     try {
-      return await run(action);
+      return await run(action, false, suppressFailure);
     } finally {
       writing = false;
     }
@@ -1384,6 +1396,14 @@
 
   let canStashSwitch = $derived(supportsStashSwitch(opened.summary.path));
 
+  function canOfferStashSwitch(): boolean {
+    return (
+      !(operation && operation !== "none") &&
+      !opened.snapshot.branch.unborn &&
+      !opened.snapshot.files.some((file) => file.unmerged)
+    );
+  }
+
   function fallbackStashPreview(includeUntracked: boolean): StashPreview {
     const files = opened.snapshot.files ?? [];
     const trackedPaths = files.filter((file) => !file.untracked).map((file) => file.path);
@@ -1487,7 +1507,7 @@
 
   async function confirmStashSwitch() {
     const flow = stashSwitch;
-    if (!flow || blocked || !canStashSwitch) return;
+    if (!flow || blocked || !canStashSwitch || (flow.preview && !flow.preview.canSave)) return;
     const currentRepo = opened;
     if (currentRepo.generation > flow.previewGeneration) {
       stashSwitch = {
@@ -1506,16 +1526,20 @@
       }
       if (!proceed || !stashSwitch || opened.summary.path !== currentRepo.summary.path) return;
     }
-    const result = await write(() =>
-      api.switchBranchWithStash(
-        currentRepo.summary.path,
-        flow.targetName,
-        flow.trackAsName,
-        flow.mode,
-        flow.includeUntracked,
-        flow.previewGeneration,
-        nextId(),
-      ),
+    const result = await write(
+      () =>
+        api.switchBranchWithStash(
+          currentRepo.summary.path,
+          flow.targetName,
+          flow.trackAsName,
+          flow.mode,
+          flow.includeUntracked,
+          flow.previewGeneration,
+          nextId(),
+        ),
+      (failure) =>
+        opened.summary.path === currentRepo.summary.path &&
+        (failure.code === "stale" || failure.code === "stale_state"),
     );
     if (!result) {
       if (
@@ -1559,13 +1583,19 @@
     const currentRepo = opened;
     mismatch = null;
     stashSwitch = null;
-    const result = await write(() => api.switchBranch(currentRepo.summary.path, name, currentRepo.generation, nextId()));
+    const result = await write(
+      () => api.switchBranch(currentRepo.summary.path, name, currentRepo.generation, nextId()),
+      (failure) =>
+        opened.summary.path === currentRepo.summary.path &&
+        failure.code === "local_changes" &&
+        canOfferStashSwitch(),
+    );
     if (!result && lastFailureCode === "branch_upstream_mismatch" && opened.summary.path === currentRepo.summary.path) {
       const short = name.slice(name.indexOf("/") + 1);
       mismatch = { remote: name, local: short, suggested: trackNameFor(name, branches) };
       return;
     }
-    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path) {
+    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path && canOfferStashSwitch()) {
       openStashSwitch(name, null, lastFailure?.message ?? "当前工作区存在未提交改动，切换分支被拦截。", lastFailure?.generation);
       return;
     }
@@ -1592,8 +1622,14 @@
   async function trackAs(remote: string, local: string) {
     const currentRepo = opened;
     stashSwitch = null;
-    const result = await write(() => api.trackRemoteAs(currentRepo.summary.path, remote, local, currentRepo.generation, nextId()));
-    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path) {
+    const result = await write(
+      () => api.trackRemoteAs(currentRepo.summary.path, remote, local, currentRepo.generation, nextId()),
+      (failure) =>
+        opened.summary.path === currentRepo.summary.path &&
+        failure.code === "local_changes" &&
+        canOfferStashSwitch(),
+    );
+    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path && canOfferStashSwitch()) {
       openStashSwitch(remote, local, lastFailure?.message ?? "当前工作区存在未提交改动，切换分支被拦截。", lastFailure?.generation);
       return;
     }
@@ -2314,6 +2350,7 @@
     {#if stashSwitch}
       {@const flow = stashSwitch}
       {@const preview = flow.preview}
+      {@const emptyPreview = Boolean(preview && !preview.canSave)}
       {@const trackedCount = preview?.trackedCount ?? 0}
       {@const untrackedCount = preview?.untrackedCount ?? 0}
       {@const previewPaths = preview
@@ -2450,10 +2487,16 @@
               type="button"
               class="btn btn-primary btn-sm"
               data-stash-switch-confirm
-              disabled={blocked || flow.loadingPreview || !canStashSwitch}
+              disabled={blocked || flow.loadingPreview || !canStashSwitch || emptyPreview}
               title={!canStashSwitch
                 ? "请先升级 SSH 远端组件以启用暂存并切换"
-                : blocked ? (blockedReason ?? BUSY_REASON) : undefined}
+                : emptyPreview
+                  ? (untrackedCount > 0 && !flow.includeUntracked
+                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再暂存并切换"
+                    : "当前没有可暂存的工作区改动")
+                  : blocked
+                    ? (blockedReason ?? BUSY_REASON)
+                    : (flow.mode === "apply" ? "暂存改动、切换分支并尝试带回改动" : "暂存改动并切换分支")}
               onclick={() => void confirmStashSwitch()}
             >
               {#if writing}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}

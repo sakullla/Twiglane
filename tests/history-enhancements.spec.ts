@@ -321,9 +321,23 @@ describe("R2：历史文件右键恢复与工作区对比", () => {
     await waitFor(() => expect(document.querySelector(".cw-diff-body")?.textContent).toContain("const newVal = 2;"));
 
     // 相同内容时展示无差异空态。
-    mocks.commitWorktreeFileDiff.mockResolvedValueOnce({ ...sampleDiff, lines: [], hunks: [], totalLines: 0 });
+    mocks.commitWorktreeFileDiff.mockResolvedValueOnce({ ...sampleDiff, lines: [], hunks: [], totalLines: 0, summary: "所选历史提交与当前工作区内容一致。" });
     await fireEvent.click(screen.getByRole("button", { name: "重新对比" }));
     await waitFor(() => expect(document.querySelector("[data-cw-identical]")).toBeTruthy());
+    expect(document.querySelector("[data-cw-summary]")?.textContent).toContain("内容一致");
+
+    // 单侧或双侧文件不存在导致 lines 为空时：如实展示缺失提示与后端 summary，不误报「内容一致」。
+    mocks.commitWorktreeFileDiff.mockResolvedValueOnce({
+      ...sampleDiff,
+      lines: [],
+      hunks: [],
+      totalLines: 0,
+      summary: "该文件在所选历史提交与当前工作区中均不存在。",
+    });
+    await fireEvent.click(screen.getAllByRole("button", { name: "重新对比" })[0]);
+    await waitFor(() => expect(document.querySelector("[data-cw-missing]")).toBeTruthy());
+    expect(document.querySelector("[data-cw-identical]")).toBeNull();
+    expect(document.querySelector("[data-cw-summary]")?.textContent).toContain("均不存在");
 
     // 旧版远端缺少 commitWorktreeFileDiff 能力时给出明确升级提示，不再调用后端。
     mocks.commitWorktreeFileDiff.mockClear();
@@ -434,6 +448,115 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
     expect(mergeReword.getAttribute("aria-disabled")).toBe("true");
     expect(mergeReword.getAttribute("title")).toContain("合并提交");
     expect(mergeDrop.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("R5 quickRewriteReason 精确识别 ahead>0 时的已推送提交、all 范围且 ahead===0 以及其他分支提交", async () => {
+    const c0 = makeCommit(0, { labels: [{ name: "main", kind: "branch", current: true }] });
+    const c1 = makeCommit(1, { labels: [{ name: "origin/main", kind: "remote", current: false }] });
+    const c2 = makeCommit(2, { labels: [] });
+    const c3 = makeCommit(3, { parents: [], labels: [] });
+    const otherBranch = makeCommit(9, {
+      parents: [c1.oid],
+      labels: [{ name: "feature/other", kind: "branch", current: false }],
+    });
+
+    // 1. ahead > 0 且 scope === "all"：未推送 HEAD 可改写；已推送 c1/c2 与其他分支 otherBranch 均禁用
+    mocks.historyPage.mockResolvedValue({
+      generation: 5,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [c0, otherBranch, c1, c2, c3],
+      scope: "all",
+      branches: ["main", "feature/other"],
+      head: "main",
+    });
+    mocks.commitDetail.mockResolvedValue({
+      generation: 5,
+      commit: c0,
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: c0.parents[0],
+      files: [],
+    });
+
+    const view = render(HistoryPanel, {
+      props: {
+        opened: makeOpened(),
+        filePath: null,
+        disabled: false,
+        nextId: () => 1,
+        onGeneration: vi.fn(),
+        onFailure: vi.fn(),
+        onFilePath: vi.fn(),
+        onClearFile: vi.fn(),
+        onQuickCommitRewrite: vi.fn(),
+      },
+    });
+
+    const rows = await waitFor(() => {
+      const items = screen.getAllByRole("option");
+      expect(items).toHaveLength(5);
+      return items;
+    });
+
+    // c0（未推送当前分支 HEAD）-> 可用
+    await fireEvent.contextMenu(rows[0]);
+    expect(screen.getByRole("menuitem", { name: /修改此提交说明/ }).getAttribute("aria-disabled")).not.toBe("true");
+
+    // otherBranch（其他分支提交）-> 禁用且说明不在当前分支线性历史
+    await fireEvent.contextMenu(rows[1]);
+    const otherReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    expect(otherReword.getAttribute("aria-disabled")).toBe("true");
+    expect(otherReword.getAttribute("title")).toContain("不在当前分支");
+
+    // c1（带有 origin/main 标签）与 c2（origin/main 祖先）-> 禁用且说明已推送
+    await fireEvent.contextMenu(rows[2]);
+    const pushedReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    expect(pushedReword.getAttribute("aria-disabled")).toBe("true");
+    expect(pushedReword.getAttribute("title")).toContain("已推送至上游");
+
+    await fireEvent.contextMenu(rows[3]);
+    const pushedAncestorDrop = screen.getByRole("menuitem", { name: /丢弃此提交/ });
+    expect(pushedAncestorDrop.getAttribute("aria-disabled")).toBe("true");
+    expect(pushedAncestorDrop.getAttribute("title")).toContain("已推送至上游");
+
+    // 2. scope === "all" 且 ahead === 0（即使未打上 origin/main 标签）-> 一律禁用
+    const unlabeledCommit = makeCommit(0, { parents: [], labels: [] });
+    mocks.historyPage.mockResolvedValue({
+      generation: 6,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [unlabeledCommit],
+      scope: "all",
+      branches: ["main"],
+      head: "main",
+    });
+    await view.rerender({
+      opened: makeOpened({
+        generation: 6,
+        snapshot: {
+          ...makeOpened().snapshot,
+          generation: 6,
+          branch: { ...makeOpened().snapshot.branch, upstream: "origin/main", ahead: 0 },
+        },
+      }),
+    });
+    const allZeroRows = await waitFor(() => {
+      const items = screen.getAllByRole("option");
+      expect(items).toHaveLength(1);
+      return items;
+    });
+    await fireEvent.contextMenu(allZeroRows[0]);
+    const zeroAheadReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    expect(zeroAheadReword.getAttribute("aria-disabled")).toBe("true");
+    expect(zeroAheadReword.getAttribute("title")).toContain("未推送");
   });
 
   it("StatusBar 在侧栏隐藏且 Bisect 进行中或已定位时显示 Bisect 入口且不重复显示合并提示", async () => {

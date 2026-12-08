@@ -330,9 +330,107 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
 
     await fireEvent.click(await screen.findByText("feature"));
     const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
-    expect(card.querySelector("[data-stash-switch-unsupported]")).toBeTruthy();
+    await waitFor(() => expect(card.querySelector("[data-stash-switch-unsupported]")).toBeTruthy());
     expect(card.textContent).toContain("升级远端组件");
     expect((card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("存在进行中操作（merge/bisect）、未合并冲突或空仓时不进入暂存并切换流；预览无可暂存改动时禁用确认并给出提示", async () => {
+    // 1. 进行中的 merge：即使后端返回 local_changes 也不展开暂存并切换，按普通失败上报
+    api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "合并进行中无法切换", generation: 4 });
+    const onFailure = vi.fn();
+    const mergeView = render(BranchSwitcher, {
+      props: {
+        anchor: makeAnchor(),
+        opened: makeOpened(),
+        blockedReason: null,
+        operation: "merge",
+        nextId: () => 1,
+        onBusy: vi.fn(),
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure,
+        onNotice: vi.fn(),
+        onCommand: vi.fn(),
+        onCreateBranch: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+    await fireEvent.click(await screen.findByText("feature"));
+    await waitFor(() => expect(onFailure).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    mergeView.unmount();
+
+    // 2. 存在未合并冲突文件：不进入暂存并切换流
+    api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "存在未解决冲突", generation: 4 });
+    const onFailureConflict = vi.fn();
+    const conflictView = render(BranchSwitcher, {
+      props: {
+        anchor: makeAnchor(),
+        opened: makeOpened({
+          snapshot: {
+            ...makeOpened().snapshot,
+            files: [{ path: "c.ts", originalPath: null, staged: "unmerged", unstaged: "unmerged", untracked: false, unmerged: true }],
+          },
+        }),
+        blockedReason: null,
+        operation: "none",
+        nextId: () => 1,
+        onBusy: vi.fn(),
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: onFailureConflict,
+        onNotice: vi.fn(),
+        onCommand: vi.fn(),
+        onCreateBranch: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+    await fireEvent.click(await screen.findByText("feature"));
+    await waitFor(() => expect(onFailureConflict).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    conflictView.unmount();
+
+    // 3. 预览 canSave === false（例如仅有未跟踪文件且未勾选包含未跟踪）-> 确认按钮禁用并写明原因
+    api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "本地存在改动", generation: 4 });
+    api.stashState.mockResolvedValueOnce({
+      ...makeStashState(false, 5),
+      preview: {
+        trackedCount: 0,
+        untrackedCount: 1,
+        ignoredCount: 0,
+        trackedPaths: [],
+        untrackedPaths: ["notes.tmp"],
+        ignoredPaths: [],
+        includeUntracked: false,
+        willSaveCount: 0,
+        willSavePaths: [],
+        canSave: false,
+        summary: "没有可暂存的已跟踪改动",
+      },
+    });
+    render(BranchSwitcher, {
+      props: {
+        anchor: makeAnchor(),
+        opened: makeOpened(),
+        blockedReason: null,
+        operation: "none",
+        nextId: () => 1,
+        onBusy: vi.fn(),
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onCommand: vi.fn(),
+        onCreateBranch: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+    await fireEvent.click(await screen.findByText("feature"));
+    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
+    await waitFor(() => expect(confirmBtn.getAttribute("title")).toContain("勾选「包含未跟踪文件」"));
+    expect(confirmBtn.disabled).toBe(true);
   });
 });
 
@@ -375,5 +473,57 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     );
     expect(onSnapshot).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("BranchDialog 接管 local_changes 与 stale 重新预览时不重复上报 onFailure；有进行中操作时不进入暂存切换流", async () => {
+    api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "存在未提交修改", generation: 4 });
+    api.switchBranchWithStash.mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化", generation: 7 });
+    const onFailure = vi.fn();
+
+    const view = render(BranchDialog, {
+      props: {
+        opened: makeOpened(),
+        disabled: false,
+        operation: "none",
+        onClose: vi.fn(),
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure,
+        onNotice: vi.fn(),
+        nextId: () => 1,
+      },
+    });
+
+    await fireEvent.click(await screen.findByText("feature"));
+    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    expect(onFailure, "local_changes 被接管为暂存并切换流，不应触发 onFailure").not.toHaveBeenCalled();
+
+    const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
+    await waitFor(() => expect(confirmBtn.disabled).toBe(false));
+    await fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(card.querySelector("[data-stash-switch-stale]")).toBeTruthy());
+    expect(onFailure, "stale 被接管为重新预览提示，不应触发 onFailure").not.toHaveBeenCalled();
+    view.unmount();
+
+    // 进行中的 bisect：拦截暂存并切换，按普通失败上报
+    api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "bisect 期间不能切换", generation: 4 });
+    const onFailureBisect = vi.fn();
+    render(BranchDialog, {
+      props: {
+        opened: makeOpened(),
+        disabled: false,
+        operation: "bisect",
+        onClose: vi.fn(),
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: onFailureBisect,
+        onNotice: vi.fn(),
+        nextId: () => 1,
+      },
+    });
+    await fireEvent.click(await screen.findByText("feature"));
+    await waitFor(() => expect(onFailureBisect).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
   });
 });

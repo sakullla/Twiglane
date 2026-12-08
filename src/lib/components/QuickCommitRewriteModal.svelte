@@ -244,20 +244,20 @@
           });
       }
 
-      if (nextPlan.published) {
-        const refs = nextPlan.publishedRefs.length > 0 ? `（${nextPlan.publishedRefs.join("、")}）` : "";
-        loadBlocker = {
-          kind: "published",
-          text: `该提交已推送至远程${refs}，快捷${isReword ? "改说明" : "丢弃"}不支持改写已推送历史。若确需改写，请显式使用「从这里交互式变基…」。`,
-        };
-        return;
-      }
-
       const target = nextPlan.commits.find((item) => item.oid === commit.oid);
       if (!target) {
         loadBlocker = {
           kind: "not_in_range",
           text: "该提交不在当前分支 HEAD 的可改写祖先链中，无法快捷改写。",
+        };
+        return;
+      }
+
+      if (nextPlan.published) {
+        const refs = nextPlan.publishedRefs.length > 0 ? `（${nextPlan.publishedRefs.join("、")}）` : "";
+        loadBlocker = {
+          kind: "published",
+          text: `该提交已推送至远程${refs}，快捷${isReword ? "改说明" : "丢弃"}不支持改写已推送历史。若确需改写，请显式使用「从这里交互式变基…」。`,
         };
         return;
       }

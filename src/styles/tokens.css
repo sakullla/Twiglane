@@ -97,6 +97,7 @@
   --control-height: 32px;
   --control-height-sm: 26px;
   --control-height-xs: 22px;
+  --menu-item-height: 30px;
   --modal-pad: 18px;
 
   /* 同类控件高度的单一事实源（R1 控件语言收敛）。

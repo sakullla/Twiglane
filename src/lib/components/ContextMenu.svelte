@@ -88,8 +88,9 @@
 
   /**
    * 右键菜单：跟随指针定位，四条边靠近窗口边缘时都向内收，菜单始终完整留在视口内；方向键 / Home / End 移动，回车执行，
-   * Esc、点外面、滚动或窗口失焦时关闭，关闭后把焦点还给唤起它的元素。
-   * 不可用的条目不隐藏，而是灰显并在提示里说明原因——动作在哪里、为什么点不动都看得见。
+   * Esc、点外面、在菜单外滚动或窗口失焦时关闭（菜单内滚轮仅滚动菜单内容），关闭后把焦点安全还给唤起它的元素。
+   * 临时受阻的条目保持紧凑单行灰显，不可用原因通过悬停提示（title）与屏幕阅读器描述（sr-only + aria-describedby）提供，
+   * 不再在条目下方渲染撑高菜单的多行说明文本。
    *
    * 二级菜单：带 submenu 的条目悬停片刻、点击、回车或 → 展开，子菜单贴在条目右侧（右侧放不下时翻到左侧）；
    * ← 或 Esc 只收回这一层并把焦点还给父条目。各层按栈管理，任何时候最多一条展开链。
@@ -133,6 +134,7 @@
   // 只需要打开那一刻的位置：组件由 {#key} 重建，关闭时用的仍是这一份。
   const returnFocus = untrack(() => returnFocusProp) ?? fallbackFocus;
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
 
   function hasIcons(entries: ContextMenuEntry[]): boolean {
     return entries.some((entry) => isItem(entry) && entry.icon);
@@ -166,6 +168,7 @@
   }
 
   function close(restore = true) {
+    closed = true;
     clearHover();
     onClose();
     if (restore && returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
@@ -177,9 +180,11 @@
 
   function focusIndex(depth: number, index: number) {
     const level = levels[depth];
-    if (!level) return;
+    if (!level || closed) return;
     level.active = index;
-    void tick().then(() => itemElement(depth, index)?.focus({ preventScroll: true }));
+    void tick().then(() => {
+      if (!closed) itemElement(depth, index)?.focus({ preventScroll: true });
+    });
   }
 
   /** 收起 depth 及更深的各层（depth ≥ 1）。 */
@@ -205,11 +210,12 @@
     if (levels[depth + 1]?.owner !== index) {
       closeFrom(depth + 1);
       const anchor = itemElement(depth, index)?.getBoundingClientRect();
+      const parent = panels[depth]?.getBoundingClientRect();
       levels.push({
         entries: entry.submenu,
         label: entry.label,
-        left: anchor ? anchor.right + 2 : 0,
-        top: anchor ? anchor.top - 5 : 0,
+        left: parent && parent.width > 0 ? parent.right + 2 : anchor ? anchor.right + 2 : 0,
+        top: anchor ? anchor.top - 7 : 0,
         active: -1,
         owner: index,
         placed: false,
@@ -346,6 +352,7 @@
     if (next === shownRequest) return;
     shownRequest = next;
     untrack(() => {
+      closed = false;
       clearHover();
       levels = [{ entries: next.entries, label: next.label, left: next.x, top: next.y, active: -1, owner: -1, placed: false }];
       void tick().then(() => place(0));
@@ -361,22 +368,27 @@
       // Esc 就会落到外层（例如合并 modal）把整个窗口关掉。等显示后再聚焦。
       panels[0]?.focus({ preventScroll: true });
       void tick().then(() => {
-        if (!panels[0]?.contains(document.activeElement)) panels[0]?.focus({ preventScroll: true });
+        if (!closed && !panels[0]?.contains(document.activeElement)) panels[0]?.focus({ preventScroll: true });
       });
     }
 
+    const isInsideMenu = (target: EventTarget | null) =>
+      target instanceof Node && panels.some((panel) => Boolean(panel?.isConnected && panel.contains(target)));
     const outside = (event: MouseEvent) => {
-      if (!panels.some((panel) => panel?.contains(event.target as Node))) close(false);
+      if (!isInsideMenu(event.target)) close(false);
+    };
+    const outsideWheel = (event: WheelEvent) => {
+      if (!isInsideMenu(event.target)) close(false);
     };
     const dismiss = () => close(false);
     window.addEventListener("mousedown", outside, true);
-    window.addEventListener("wheel", dismiss, { passive: true });
+    window.addEventListener("wheel", outsideWheel, { capture: true, passive: true });
     window.addEventListener("resize", dismiss);
     window.addEventListener("blur", dismiss);
     return () => {
       clearHover();
       window.removeEventListener("mousedown", outside, true);
-      window.removeEventListener("wheel", dismiss);
+      window.removeEventListener("wheel", outsideWheel, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
     };
@@ -400,8 +412,16 @@
     bind:this={panels[depth]}
     onkeydown={(event) => onKey(event, depth)}
     onmouseenter={() => {
-      // 指针进入子菜单：取消「收起这一层」的计时，父条目保持高亮。
-      if (depth > 0) clearHover();
+      // 指针进入子菜单：取消「收起这一层」的计时，父层活动项回归展开它的父条目，避免斜向经过别的条目时留下双高亮。
+      if (depth > 0) {
+        clearHover();
+        const parent = levels[depth - 1];
+        if (parent && level.owner >= 0) parent.active = level.owner;
+      }
+    }}
+    onscroll={() => {
+      // 滚动外层长菜单时收起已展开的子菜单，避免子菜单脱离父条目悬空；滚动最深层子菜单本身不收起。
+      if (levels.length > depth + 1) closeFrom(depth + 1);
     }}
     onmouseleave={() => {
       // 指针移出菜单时不再假装「停在某一项上」；展开着子菜单的父条目和键盘导航中的当前项保持不动。
@@ -440,7 +460,7 @@
           {#if icons}<span class="context-icon">{#if entry.icon}<Icon name={entry.icon} size={14} />{/if}</span>{/if}
           <span class="context-copy">
             <span class="context-label">{entry.label}</span>
-            {#if entry.disabledReason && reasonOwner(level.entries, index) === index}<small id={`context-reason-${depth}-${index}`}>{entry.disabledReason}</small>{/if}
+            {#if entry.disabledReason && reasonOwner(level.entries, index) === index}<span class="sr-only" id={`context-reason-${depth}-${index}`}>{entry.disabledReason}</span>{/if}
           </span>
           {#if entry.shortcut}<kbd class="context-key">{entry.shortcut}</kbd>{/if}
           {#if entry.checked !== undefined}

@@ -408,34 +408,38 @@
 .branch-row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
 /* ---------- 右键菜单 ---------- */
-/* 固定定位到指针处（由组件按窗口边缘翻转），条目单行、紧凑；不可用条目灰显并在提示里给原因。
-   条目用固定列网格：图标列（菜单里有任一图标才留）→ 文字 → 快捷键/勾选，有无图标的条目文字都左对齐。 */
-.context-menu { position: fixed; right: auto; width: max-content; min-width: 220px; max-width: min(400px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: var(--space-4); outline: none; z-index: var(--z-toast); }
+/* 现代浮层视觉体系：固定定位到指针处（由组件按视口边缘钳制与左右翻转），条目严格单行紧凑（30px）；
+   临时受阻条目灰显并通过悬停提示与 sr-only 描述说明原因，不再撑高菜单。
+   条目用固定列网格：图标列（菜单里有任一图标才留）→ 文字 → 快捷键/勾选/箭头，有无图标的条目文字均左对齐。 */
+.context-menu { position: fixed; right: auto; width: max-content; min-width: 212px; max-width: min(360px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; overscroll-behavior: contain; padding: var(--space-6); border-radius: var(--radius-lg); background: var(--surface-glass); backdrop-filter: blur(20px) saturate(1.4); border: 1px solid var(--border-strong); box-shadow: var(--shadow-md); outline: none; z-index: var(--z-toast); }
+.context-menu.context-submenu { animation: fade var(--duration-fast) var(--ease-out); }
 /* 菜单内没有任何可执行项时焦点落在菜单容器本身；容器也必须有可见焦点，不能只剩一条 outline:none。 */
 .context-menu:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 /* 指针唤起或正在用指针操作时，当前项只用底色标出（同系统菜单）；一按键组件就切回 keyboard，焦点环随之出现。 */
 .context-menu[data-input="pointer"]:focus-visible, .context-menu[data-input="pointer"] .context-item:focus-visible { outline: none; }
-.menu-item.context-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: start; column-gap: var(--space-8); min-height: 30px; padding: 5px var(--space-8); }
+.menu-item.context-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: var(--space-8); min-height: var(--menu-item-height); height: var(--menu-item-height); padding: 0 var(--space-8); border-radius: var(--radius-sm); transition: var(--transition-colors); }
 .context-menu.has-icons .menu-item.context-item { grid-template-columns: 16px minmax(0, 1fr) auto auto; }
-.menu-item.context-item > .context-icon { display: inline-flex; align-items: center; justify-content: center; flex-direction: row; width: 16px; height: 20px; color: var(--fg-muted); }
-.context-item .context-copy { flex: 1; min-width: 0; }
+.menu-item.context-item > .context-icon { display: inline-flex; align-items: center; justify-content: center; flex-direction: row; width: 16px; height: 20px; color: var(--fg-muted); transition: color var(--duration-fast) var(--ease); }
+.context-item .context-copy { position: relative; display: block; flex: 1; min-width: 0; }
 .context-item .context-label { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: var(--weight-normal); line-height: 20px; color: var(--fg); }
-.context-item .context-copy small { overflow-wrap: anywhere; }
+/* 覆盖 .menu-item span 的 flex 布局，确保无障碍禁用说明完全脱离文档流、不改变单行高度也不产生滚动条。 */
+.menu-item.context-item .sr-only { position: absolute; top: 0; left: 0; display: block; flex: none; width: 1px; height: 1px; padding: 0; margin: 0; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); border: 0; white-space: nowrap; pointer-events: none; }
 /* 快捷键只是提示：去掉键帽边框，用弱化文字靠右对齐，和系统菜单一致，不抢条目名的视线。 */
 .context-item .context-key { height: 20px; margin-left: var(--space-16); padding: 0; border: 0; background: none; box-shadow: none; color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-normal); line-height: 20px; letter-spacing: 0.02em; }
-.context-item.active { background: var(--active); }
+.context-item.active, .context-item[aria-expanded="true"] { background: var(--active); }
+.context-item.active > .context-icon, .context-item[aria-expanded="true"] > .context-icon, .context-item:hover:not([aria-disabled="true"]) > .context-icon { color: var(--fg); }
 /* 键盘焦点与 hover 当前项同一底色，但补可见焦点环；环画在条目内部，不被菜单滚动容器裁掉。 */
 .context-item:focus-visible { background: var(--active); outline: 2px solid var(--focus); outline-offset: -2px; }
 .context-item[aria-disabled="true"] { cursor: not-allowed; background: transparent; }
 .context-item[aria-disabled="true"]:hover { background: transparent; }
 .context-item[aria-disabled="true"] .context-label, .menu-item.context-item[aria-disabled="true"] > .context-icon { color: var(--fg-subtle); }
-.context-item[aria-disabled="true"] .context-key { opacity: var(--opacity-disabled); }
-.context-item.danger .context-label, .menu-item.context-item.danger > .context-icon { color: var(--danger-text); }
-.context-item.danger.active { background: var(--danger-soft); }
-.context-menu .menu-label { padding: var(--space-6) var(--space-8) var(--space-2); }
+.context-item[aria-disabled="true"] .context-key, .menu-item.context-item[aria-disabled="true"] > .context-arrow { opacity: var(--opacity-disabled); }
+.context-item.danger .context-label, .menu-item.context-item.danger > .context-icon, .context-item.danger.active > .context-icon, .context-item.danger:hover:not([aria-disabled="true"]) > .context-icon { color: var(--danger-text); }
+.context-item.danger.active, .context-item.danger:hover:not([aria-disabled="true"]) { background: var(--danger-soft); }
+.context-menu .menu-label { padding: var(--space-6) var(--space-8) var(--space-2); font-size: var(--text-xs); font-weight: var(--weight-semibold); color: var(--fg-subtle); letter-spacing: 0.02em; }
 /* 分组标题与条目文字对齐（跳过图标列）。 */
 .context-menu.has-icons .menu-label { padding-left: calc(var(--space-8) * 2 + 16px); }
-.context-menu .menu-sep { margin: var(--space-4) var(--space-2); }
+.context-menu .menu-sep { margin: var(--space-4) var(--space-4); }
 
 /* ---------- 面板骨架：文件列表 ---------- */
 .pane-head { display: flex; align-items: center; gap: var(--space-6); min-height: 44px; padding: var(--space-8) var(--space-8) var(--space-6); flex: none; container-type: inline-size; container-name: pane-head; }
@@ -1133,6 +1137,41 @@
 .confirm-option .checkbox { margin-top: 2px; }
 .confirm-list { max-height: 360px; overflow: hidden; }
 .confirm-progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
+
+/* 统一弹窗现代视觉骨架（R5/R8）：目标摘要 → 影响预览 → 模式/范围卡 → 风险确认区。
+   严格复用 tokens.css 语义令牌，供风险预览类与工具类弹窗共享，消除各弹窗散写重复样式。 */
+.modal-section { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }
+.modal-section-card { display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); min-width: 0; }
+.modal-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; }
+.modal-section-title { margin: 0; font-size: var(--text-xs); font-weight: var(--weight-semibold); color: var(--fg-muted); letter-spacing: var(--tracking-eyebrow); }
+.modal-facts { display: grid; gap: var(--space-6); margin: 0; padding: var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); font-size: var(--text-xs); min-width: 0; }
+.modal-facts > div { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); align-items: center; gap: var(--space-8); min-width: 0; }
+.modal-facts dt { color: var(--fg-subtle); }
+.modal-facts dd { display: flex; align-items: center; gap: var(--space-6); min-width: 0; margin: 0; color: var(--fg); }
+.modal-facts code { font-family: var(--mono); font-size: var(--text-xs); color: var(--fg); }
+.modal-summary-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-8); padding: var(--space-8) var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); color: var(--fg-muted); font-size: var(--text-xs); min-width: 0; }
+.modal-summary-strip strong { color: var(--fg); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
+.modal-choice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--space-8); min-width: 0; }
+.modal-choice-card { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-12); border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--surface); color: var(--fg); text-align: left; cursor: pointer; transition: var(--transition-interactive); min-width: 0; }
+.modal-choice-card:hover:not(:disabled) { border-color: var(--control-border-hover); background: var(--hover); }
+.modal-choice-card:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
+.modal-choice-card[aria-checked="true"], .modal-choice-card[aria-pressed="true"], .modal-choice-card.selected { border-color: var(--accent); background: var(--accent-softer); box-shadow: var(--focus-ring); }
+.modal-choice-card.danger[aria-checked="true"], .modal-choice-card.danger[aria-pressed="true"], .modal-choice-card.danger.selected { border-color: var(--danger); background: var(--danger-soft); box-shadow: none; }
+.modal-choice-card:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+.modal-choice-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-6); min-width: 0; }
+.modal-choice-head strong { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--fg); }
+.modal-choice-desc { margin: 0; font-size: var(--text-xs); color: var(--fg-muted); line-height: var(--leading-normal); }
+.modal-preview-list { display: flex; flex-direction: column; margin: 0; padding: var(--space-4); list-style: none; max-height: 220px; overflow: auto; border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); min-width: 0; }
+.modal-preview-row { display: flex; align-items: center; gap: var(--space-8); min-height: 28px; padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-xs); color: var(--fg); min-width: 0; }
+.modal-preview-row + .modal-preview-row { border-top: 1px solid var(--border); }
+.modal-risk-box { display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-12); border-radius: var(--radius); background: var(--danger-soft); box-shadow: inset 0 0 0 1px var(--danger); color: var(--fg); font-size: var(--text-sm); min-width: 0; }
+.modal-risk-head { display: flex; align-items: center; gap: var(--space-6); color: var(--danger-text); font-weight: var(--weight-semibold); }
+.modal-risk-box p { margin: 0; font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--fg); }
+.modal-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-8); padding: var(--space-24) var(--space-16); border-radius: var(--radius); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-sm); text-align: center; }
+.modal-loading-inline { display: flex; align-items: center; justify-content: center; gap: var(--space-8); padding: var(--space-24); margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
+@media (max-width: 720px) {
+  .modal-choice-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .confirm-list-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .confirm-list .list-row { box-sizing: border-box; overflow: hidden; }
 .confirm-list .list-row .lr-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2831,8 +2870,8 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .menu-item.context-item > .context-check { display: inline-flex; align-items: center; justify-content: center; flex-direction: row; width: 14px; height: 20px; color: var(--accent-text); visibility: hidden; }
 .menu-item.context-item > .context-check.on { visibility: visible; }
 /* 二级菜单入口：右侧箭头；子菜单展开时父条目保持高亮。 */
-.menu-item.context-item > .context-arrow { display: inline-flex; align-items: center; justify-content: center; flex-direction: row; width: 14px; height: 20px; margin-left: var(--space-16); color: var(--fg-subtle); }
-.menu-item.context-item[aria-expanded="true"] > .context-arrow { color: var(--fg-muted); }
+.menu-item.context-item > .context-arrow { display: inline-flex; align-items: center; justify-content: center; flex-direction: row; width: 14px; height: 20px; margin-left: var(--space-16); color: var(--fg-subtle); transition: color var(--duration-fast) var(--ease); }
+.menu-item.context-item[aria-expanded="true"] > .context-arrow, .menu-item.context-item.active:not([aria-disabled="true"]) > .context-arrow { color: var(--fg); }
 @media (prefers-reduced-motion: reduce) {
   .file-search-row, .file-search-group, .file-nav-recent, .file-tree-row, .tree-chevron > .icon { transition: none; animation: none; }
   .file-tree-skeleton > span, .file-skeleton .sk-code, .file-skeleton .sk-ln { animation: none; }

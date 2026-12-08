@@ -1,9 +1,18 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
 import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "../src/lib/components/ContextMenu.svelte";
+import {
+  copyCommitSubmenu,
+  copyPathSubmenu,
+  ignoreSubmenu,
+  joinMenuGroups,
+  openWithDefaultLabel,
+  openWithSubmenu,
+  revealInSystemLabel,
+} from "../src/lib/menu-helpers";
 
-function request(entries: ContextMenuEntry[], label = "测试菜单"): ContextMenuRequest {
-  return { x: 40, y: 40, entries, label };
+function request(entries: ContextMenuEntry[], label = "测试菜单", point = { x: 40, y: 40 }): ContextMenuRequest {
+  return { x: point.x, y: point.y, entries, label };
 }
 
 function entries(spy = vi.fn()): ContextMenuEntry[] {
@@ -65,15 +74,28 @@ describe("右键菜单的二级菜单", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("悬停片刻展开，移到同层普通条目后收起", async () => {
+  it("悬停片刻展开，移到同层普通条目后收起；斜向移入子菜单时保持展开且不留双高亮", async () => {
     vi.useFakeTimers();
     try {
       render(ContextMenu, { props: { request: request(entries()), onClose: vi.fn() } });
-      await fireEvent.mouseMove(screen.getByRole("menuitem", { name: "更多" }));
+      const top = screen.getByRole("menuitem", { name: "顶层动作" });
+      const more = screen.getByRole("menuitem", { name: "更多" });
+      await fireEvent.mouseMove(more);
       expect(screen.queryByRole("menu", { name: "更多" })).toBeNull();
       await vi.advanceTimersByTimeAsync(200);
+      const sub = screen.getByRole("menu", { name: "更多" });
+      expect(sub).toBeTruthy();
+
+      // 斜向经过同层普通条目再进入子菜单：取消收起并让父层活动态回到子菜单入口。
+      await fireEvent.mouseMove(top);
+      await fireEvent.mouseEnter(sub);
+      await vi.advanceTimersByTimeAsync(200);
       expect(screen.getByRole("menu", { name: "更多" })).toBeTruthy();
-      await fireEvent.mouseMove(screen.getByRole("menuitem", { name: "顶层动作" }));
+      expect(top.classList.contains("active")).toBe(false);
+      expect(more.classList.contains("active")).toBe(true);
+
+      // 停留在同层普通条目超过延迟后，子菜单收起。
+      await fireEvent.mouseMove(top);
       await vi.advanceTimersByTimeAsync(200);
       expect(screen.queryByRole("menu", { name: "更多" })).toBeNull();
     } finally {
@@ -81,13 +103,137 @@ describe("右键菜单的二级菜单", () => {
     }
   });
 
-  it("不可用的子菜单入口不展开，原因写在菜单里", async () => {
-    render(ContextMenu, { props: { request: request(entries()), onClose: vi.fn() } });
+  it("不可用的条目保持单行无可见 small，原因保留在 title 与 sr-only aria-describedby 中且相邻同因去重", async () => {
+    render(ContextMenu, {
+      props: {
+        request: request([
+          { id: "cut", label: "剪切", disabledReason: "没有选中的文本", run: vi.fn() },
+          { id: "copy", label: "复制", disabledReason: "没有选中的文本", run: vi.fn() },
+          { id: "off", label: "不可用", disabledReason: "没有目标", submenu: [{ id: "x", label: "藏起来的", run: vi.fn() }] },
+        ]),
+        onClose: vi.fn(),
+      },
+    });
+    const root = screen.getByRole("menu", { name: "测试菜单" });
+    expect(root.querySelector("small")).toBeNull();
+
+    const cut = screen.getByRole("menuitem", { name: "剪切" });
+    const copy = screen.getByRole("menuitem", { name: "复制" });
+    expect(cut.getAttribute("aria-disabled")).toBe("true");
+    expect(copy.getAttribute("aria-disabled")).toBe("true");
+    expect(cut.title).toBe("没有选中的文本");
+    expect(copy.title).toBe("没有选中的文本");
+    const sharedReasonId = copy.getAttribute("aria-describedby");
+    expect(sharedReasonId).toBeTruthy();
+    expect(cut.getAttribute("aria-describedby")).toBe(sharedReasonId);
+    expect(within(root).getAllByText("没有选中的文本")).toHaveLength(1);
+    const sharedReason = document.getElementById(sharedReasonId!)!;
+    expect(sharedReason.classList.contains("sr-only")).toBe(true);
+
     const off = screen.getByRole("menuitem", { name: "不可用" });
     expect(off.getAttribute("aria-disabled")).toBe("true");
-    expect(screen.getByText("没有目标")).toBeTruthy();
+    expect(off.title).toBe("没有目标");
+    const offReason = screen.getByText("没有目标");
+    expect(offReason.classList.contains("sr-only")).toBe(true);
+    expect(off.getAttribute("aria-describedby")).toBe(offReason.id);
     await fireEvent.click(off);
     expect(screen.queryByRole("menu", { name: "不可用" })).toBeNull();
+  });
+
+  it("菜单内滚轮滚动不关闭菜单（含二级子菜单），菜单外滚动立即关闭", async () => {
+    const onClose = vi.fn();
+    render(ContextMenu, { props: { request: request(entries()), onClose } });
+    const root = screen.getByRole("menu", { name: "测试菜单" });
+    const trigger = screen.getByRole("menuitem", { name: "更多" });
+
+    // 根菜单面板与条目内滚轮均不关闭。
+    await fireEvent.wheel(root, { deltaY: 80 });
+    await fireEvent.wheel(trigger, { deltaY: 80 });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 展开二级子菜单后，在子菜单内滚轮也不关闭。
+    await fireEvent.click(trigger);
+    const sub = await screen.findByRole("menu", { name: "更多" });
+    await fireEvent.wheel(sub, { deltaY: 60 });
+    await fireEvent.wheel(within(sub).getByRole("menuitem", { name: "子项甲" }), { deltaY: 60 });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 菜单外部滚轮立即关闭。
+    const outside = document.createElement("div");
+    document.body.appendChild(outside);
+    try {
+      await fireEvent.wheel(outside, { deltaY: 120 });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("900×600 视口边缘自动钳制，且右侧放不下时二级子菜单向左翻转", async () => {
+    const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.depth === "0") {
+        const left = Number.parseFloat(this.style.left || "0");
+        const top = Number.parseFloat(this.style.top || "0");
+        return new DOMRect(left, top, 240, 300);
+      }
+      if (this.dataset.depth === "1") {
+        const left = Number.parseFloat(this.style.left || "0");
+        const top = Number.parseFloat(this.style.top || "0");
+        return new DOMRect(left, top, 220, 140);
+      }
+      if (this.dataset.entry === "1") {
+        return new DOMRect(658, 340, 228, 30);
+      }
+      return new DOMRect(0, 0, 0, 0);
+    });
+
+    try {
+      render(ContextMenu, { props: { request: request(entries(), "边缘测试", { x: 840, y: 540 }), onClose: vi.fn() } });
+      const root = screen.getByRole("menu", { name: "边缘测试" });
+      await waitFor(() => {
+        expect(Number.parseFloat(root.style.left)).toBe(652); // 900 - 240 - 8
+        expect(Number.parseFloat(root.style.top)).toBe(292); // 600 - 300 - 8
+      });
+
+      await fireEvent.click(within(root).getByRole("menuitem", { name: "更多" }));
+      const sub = await screen.findByRole("menu", { name: "更多" });
+      await waitFor(() => {
+        // 根菜单位于 652..892，右侧放不下 220px 子菜单，翻至左侧：652 - 220 - 2 = 430。
+        expect(Number.parseFloat(sub.style.left)).toBe(430);
+        expect(Number.parseFloat(sub.style.top)).toBe(333);
+      });
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origHeight });
+    }
+  });
+
+  it("关闭时把焦点还给仍在 DOM 中的触发元素；触发元素已卸载时安全关闭不报错", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "触发";
+    document.body.appendChild(trigger);
+    try {
+      const onClose = vi.fn();
+      const view = render(ContextMenu, { props: { request: request(entries()), onClose, returnFocus: trigger } });
+      await fireEvent.keyDown(screen.getByRole("menu", { name: "测试菜单" }), { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(trigger);
+      view.unmount();
+
+      const detached = document.createElement("button");
+      const onCloseDetached = vi.fn();
+      render(ContextMenu, { props: { request: request(entries()), onClose: onCloseDetached, returnFocus: detached } });
+      await fireEvent.keyDown(screen.getByRole("menu", { name: "测试菜单" }), { key: "Escape" });
+      expect(onCloseDetached).toHaveBeenCalledTimes(1);
+    } finally {
+      trigger.remove();
+    }
   });
 
   it("菜单开着时换了 request：子菜单收起，根层换成新条目", async () => {
@@ -97,5 +243,88 @@ describe("右键菜单的二级菜单", () => {
     await view.rerender({ request: request([{ id: "n", label: "新条目", run: () => {} }], "新菜单"), onClose: vi.fn() });
     expect(screen.queryByRole("menu", { name: "更多" })).toBeNull();
     expect(within(screen.getByRole("menu", { name: "新菜单" })).getByRole("menuitem", { name: "新条目" })).toBeTruthy();
+  });
+});
+
+describe("共享菜单工厂 menu-helpers", () => {
+  it("revealInSystemLabel 与 openWithDefaultLabel 统一平台与远端文案", () => {
+    expect(revealInSystemLabel(false, false, "MacIntel")).toBe("在访达中显示");
+    expect(revealInSystemLabel(false, false, "Win32")).toBe("在资源管理器中显示");
+    expect(revealInSystemLabel(false, false, "Linux x86_64")).toBe("在资源管理器中显示");
+    expect(revealInSystemLabel(true, false, "MacIntel")).toBe("在本机显示临时副本");
+    expect(revealInSystemLabel(true, true, "Win32")).toBe("在文件树中显示所在目录");
+    expect(openWithDefaultLabel(false)).toBe("用默认程序打开");
+    expect(openWithDefaultLabel(true)).toBe("用本机默认程序打开临时副本");
+  });
+
+  it("copyPathSubmenu / openWithSubmenu / ignoreSubmenu / copyCommitSubmenu 构造规范子菜单", () => {
+    const spy = vi.fn();
+    const copyMenu = copyPathSubmenu({
+      onCopyRelative: () => spy("rel"),
+      onCopyAbsolute: () => spy("abs"),
+      onCopyName: () => spy("name"),
+    });
+    expect(copyMenu.label).toBe("复制");
+    expect(copyMenu.submenu?.map((entry) => ("id" in entry ? entry.label : null))).toEqual([
+      "复制相对路径",
+      "复制完整路径",
+      "复制文件名",
+    ]);
+
+    const openMenu = openWithSubmenu({
+      remote: false,
+      deleted: true,
+      platform: "Win32",
+      externalEditor: { run: () => spy("editor") },
+      defaultApp: { run: () => spy("default") },
+      reveal: { run: () => spy("reveal") },
+    });
+    expect(openMenu?.label).toBe("打开方式");
+    const defaultItem = openMenu?.submenu?.find((entry) => "id" in entry && entry.id === "open-default");
+    expect(defaultItem && "disabledReason" in defaultItem ? defaultItem.disabledReason : undefined).toBe("文件已删除，工作区里没有它");
+    const revealItem = openMenu?.submenu?.find((entry) => "id" in entry && entry.id === "reveal");
+    expect(revealItem && "label" in revealItem ? revealItem.label : undefined).toBe("在资源管理器中显示");
+    expect(openWithSubmenu({})).toBeNull();
+
+    const ignoreMenu = ignoreSubmenu({
+      disabledReason: "写入中",
+      onIgnoreGitignore: () => spy("gitignore"),
+      onIgnoreLocal: () => spy("local"),
+    });
+    expect(ignoreMenu.label).toBe("忽略");
+    expect(ignoreMenu.disabledReason).toBe("写入中");
+    expect(ignoreMenu.submenu?.map((entry) => ("id" in entry ? entry.label : null))).toEqual([
+      "加入 .gitignore",
+      "仅本机忽略",
+    ]);
+
+    const commitCopy = copyCommitSubmenu({
+      onCopyHash: () => spy("hash"),
+      onCopyShortSummary: () => spy("short"),
+      onCopySummary: () => spy("summary"),
+      onCopyFullMessage: () => spy("full"),
+    });
+    expect(commitCopy.label).toBe("复制");
+    expect(commitCopy.submenu?.map((entry) => ("id" in entry ? entry.label : null))).toEqual([
+      "提交哈希",
+      "短哈希与摘要",
+      "提交说明",
+      "完整提交说明",
+    ]);
+  });
+
+  it("joinMenuGroups 自动跳过空分组并避免首尾或重复分隔线", () => {
+    const joined = joinMenuGroups(
+      [],
+      [{ id: "a", label: "甲" }, null, undefined],
+      null,
+      [{ id: "b", label: "乙" }],
+      [{ separator: true }],
+    );
+    expect(joined).toEqual([
+      { id: "a", label: "甲" },
+      { separator: true },
+      { id: "b", label: "乙" },
+    ]);
   });
 });

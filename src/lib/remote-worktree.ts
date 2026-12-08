@@ -219,6 +219,10 @@ export const REMOTE_READ_OPS = [
   "gitConfigList",
   "gitActivityLog",
   "clearGitActivityLog",
+  "restoreCommitFilePreview",
+  "commitWorktreeFileDiff",
+  "bisectState",
+  "cleanPreview",
 ] as const;
 
 export const REMOTE_WRITE_OPS = [
@@ -288,6 +292,12 @@ export const REMOTE_WRITE_OPS = [
   "applyPatch",
   "gitConfigSet",
   "gitConfigUnset",
+  "branchSwitchWithStash",
+  "restoreCommitFile",
+  "bisectStart",
+  "bisectMark",
+  "bisectReset",
+  "cleanUntracked",
 ] as const;
 
 /** 远端 agent v2 握手 `features` 中的细粒度特性标识。 */

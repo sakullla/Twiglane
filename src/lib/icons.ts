@@ -152,6 +152,14 @@ export const ICONS = {
   "wrap-text": ["M3 6h18", "M3 12h15a3 3 0 1 1 0 6h-4", "m16 16-2 2 2 2", "M3 18h7"],
   // 分支/引用对比：两个提交节点与双向连线。
   "git-compare": [circle(18, 18, 3), circle(6, 6, 3), "M13 6h3a2 2 0 0 1 2 2v7", "M11 18H8a2 2 0 0 1-2-2V9"],
+  // R3 二分排查（Bisect）：准星定位回归提交。
+  bisect: [circle(12, 12, 9), circle(12, 12, 3), "M12 2v4", "M12 18v4", "M2 12h4", "M18 12h4"],
+  // R3 跳过当前提交（Skip）。
+  "skip-forward": ["m5 4 10 8-10 8V4Z", "M19 5v14"],
+  // R4 清理未跟踪文件。
+  eraser: ["m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21", "M22 21H7", "m5 11 9 9"],
+  // R2 历史单文件恢复到指定版本。
+  "rotate-ccw": ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5"],
 } as const;
 
 export type IconName = keyof typeof ICONS;

@@ -11,6 +11,7 @@ import {
 import ShortcutHelpModal, { buildShortcutSections, filterShortcutSections } from "../src/lib/components/ShortcutHelpModal.svelte";
 import BranchSwitcher from "../src/lib/components/BranchSwitcher.svelte";
 import { api } from "../src/lib/api";
+import { resetAllShortcutBindings, setShortcutBinding } from "../src/lib/shortcut-bindings.svelte";
 import type { BranchListing, OpenedRepository } from "../src/lib/types";
 
 function makeOpened(path = "/repo/demo", branch = "main"): OpenedRepository {
@@ -163,6 +164,7 @@ describe("BranchSwitcher 最近访问分区", () => {
 
 describe("ShortcutHelpModal 快捷键一览面板", () => {
   afterEach(() => {
+    resetAllShortcutBindings();
     cleanup();
   });
 
@@ -245,5 +247,17 @@ describe("ShortcutHelpModal 快捷键一览面板", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
 
     trigger.remove();
+  });
+
+  it("自定义快捷键修改或清除后，快捷键一览立即同步最新生效键帽", () => {
+    expect(setShortcutBinding("sync.pull", "Mod+Shift+J").ok).toBe(true);
+    expect(setShortcutBinding("rail.toggle", null).ok).toBe(true);
+
+    const winShortcuts = buildShortcutSections("Ctrl").flatMap((section) => section.items);
+    const macShortcuts = buildShortcutSections("⌘").flatMap((section) => section.items);
+
+    expect(winShortcuts.find((item) => item.id === "sync.pull")?.keyGroups).toEqual([["Ctrl", "⇧", "J"]]);
+    expect(macShortcuts.find((item) => item.id === "sync.pull")?.keyGroups).toEqual([["⌘", "⇧", "J"]]);
+    expect(winShortcuts.find((item) => item.id === "rail.toggle")).toBeUndefined();
   });
 });

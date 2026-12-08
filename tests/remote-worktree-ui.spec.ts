@@ -2156,4 +2156,310 @@ describe("R1–R12 SSH 远端桥接对齐、能力暴露与旧版门禁", () => 
     expect(port.call.mock.calls.length).toBe(callCountBefore);
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it("桥接 R1–R4 新 op（暂存切换/历史恢复与对比/Bisect/预览清理）到远端端口，并校对能力门禁与预写拒绝码", async () => {
+    port.open.mockResolvedValueOnce({
+      ...opened("session-r1r4", snapshot()),
+      capabilities: [
+        "open",
+        "status",
+        "branchSwitchWithStash",
+        "restoreCommitFilePreview",
+        "restoreCommitFile",
+        "commitWorktreeFileDiff",
+        "bisectState",
+        "bisectStart",
+        "bisectMark",
+        "bisectReset",
+        "cleanPreview",
+      ],
+      features: ["syncCredential"],
+    });
+    const repo = await api.openRepository(keyA, 1);
+    let gen = repo.generation;
+
+    // 能力门禁查询：已声明为 true，旧版缺失（如 cleanUntracked）为 false，本地恒为 true
+    expect(remoteHasCapability(keyA, "branchSwitchWithStash")).toBe(true);
+    expect(remoteHasCapability(keyA, "bisectStart")).toBe(true);
+    expect(remoteHasCapability(keyA, "cleanUntracked")).toBe(false);
+    expect(remoteHasCapability("/local/repo", "cleanUntracked")).toBe(true);
+
+    const oidA = "a".repeat(40);
+    const oidB = "b".repeat(40);
+    const snap2 = snapshot({ generation: "g2", branch: "feat-local" });
+    const snap3 = snapshot({ generation: "g3" });
+    const snap4 = snapshot({ generation: "g4" });
+    const snap5 = snapshot({ generation: "g5" });
+    const snap6 = snapshot({ generation: "g6" });
+    const snap7 = snapshot({ generation: "g7" });
+
+    // R1: switchBranchWithStash -> branchSwitchWithStash（同步顶层、snapshot 与 branchState 代次）
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-sws",
+      snapshot: snap2,
+      switchWithStash: {
+        generation: 99,
+        branchState: { generation: 99, branches: [], snapshot: {} },
+        snapshot: {},
+        stashOid: oidB,
+        mode: "apply",
+        applied: true,
+        kept: true,
+        conflicted: false,
+        conflictPaths: [],
+        note: "ok",
+      },
+    });
+    const sws = await api.switchBranchWithStash(keyA, "origin/feat", "feat-local", "apply", true, gen, 10);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionId: "session-r1r4",
+        op: "branchSwitchWithStash",
+        fields: { name: "origin/feat", trackAsName: "feat-local", mode: "apply", includeUntracked: true },
+      }),
+    );
+    expect(sws.generation).toBeGreaterThan(gen);
+    expect(sws.branchState.generation).toBe(sws.generation);
+    expect(sws.branchState.snapshot.generation).toBe(sws.generation);
+    gen = sws.generation;
+
+    // R2: restoreCommitFilePreview / restoreCommitFile / commitWorktreeFileDiff（relative 映射为 path）
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      preview: {
+        generation: 99,
+        commitOid: oidA,
+        sourceOid: oidB,
+        mode: "before",
+        path: "small.txt",
+        action: "write",
+        worktreeExists: true,
+        worktreeDirty: true,
+        stagedDirty: false,
+        willOverwriteWorktree: true,
+        note: "preview",
+      },
+    });
+    await expect(api.restoreCommitFilePreview(keyA, oidA, oidB, "before", "small.txt", gen, 11)).resolves.toMatchObject({
+      generation: gen,
+      path: "small.txt",
+      action: "write",
+    });
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: "restoreCommitFilePreview",
+        readId: 11,
+        fields: { commitOid: oidA, parentOid: oidB, mode: "before", path: "small.txt" },
+      }),
+    );
+
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-restore",
+      snapshot: snap3,
+      restore: {
+        generation: 99,
+        commitOid: oidA,
+        sourceOid: oidA,
+        mode: "at",
+        path: "small.txt",
+        action: "write",
+        note: "restored",
+        snapshot: {},
+      },
+    });
+    const restored = await api.restoreCommitFile(keyA, oidA, null, "at", "small.txt", gen, 12);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: "restoreCommitFile",
+        fields: { commitOid: oidA, mode: "at", path: "small.txt" },
+      }),
+    );
+    expect(restored.generation).toBeGreaterThan(gen);
+    gen = restored.generation;
+
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      path: "small.txt",
+      diff: { generation: 99, path: "small.txt", staged: false, binary: false, lines: [], hunks: [], additions: 1, deletions: 0, offset: 0, totalLines: 1, complete: true, truncated: false, snapshot: "", summary: "", text: null },
+      generation: 99,
+    });
+    await expect(api.commitWorktreeFileDiff(keyA, oidA, "small.txt", gen, 13, 0, 50, 5, true)).resolves.toMatchObject({
+      generation: gen,
+      path: "small.txt",
+    });
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: "commitWorktreeFileDiff",
+        readId: 13,
+        fields: { commitOid: oidA, path: "small.txt", offset: 0, limit: 50, context: 5, asText: true },
+      }),
+    );
+
+    // R3: bisectState / bisectStart / bisectMark / bisectReset
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      bisect: { active: false, generation: 99, goodOids: [], skipOids: [], statusNote: "idle" },
+    });
+    await expect(api.bisectState(keyA, gen, 14)).resolves.toMatchObject({ active: false, generation: gen });
+    expect(port.call).toHaveBeenLastCalledWith(expect.objectContaining({ op: "bisectState", readId: 14 }));
+
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-bstart",
+      snapshot: snap4,
+      bisect: {
+        generation: 99,
+        bisectState: { active: true, generation: 99, badOid: oidA, goodOids: [oidB], skipOids: [], statusNote: "started" },
+        snapshot: {},
+        note: "started",
+      },
+    });
+    const bStart = await api.bisectStart(keyA, oidA, oidB, gen, 15);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({ op: "bisectStart", fields: { badRev: oidA, goodRev: oidB } }),
+    );
+    expect(bStart.bisectState.generation).toBe(bStart.generation);
+    gen = bStart.generation;
+
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-bmark",
+      snapshot: snap5,
+      bisect: {
+        generation: 99,
+        bisectState: { active: true, generation: 99, badOid: oidA, goodOids: [oidB], skipOids: [oidA], statusNote: "marked" },
+        snapshot: {},
+        note: "marked",
+      },
+    });
+    const bMark = await api.bisectMark(keyA, "skip", oidA, gen, 16);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({ op: "bisectMark", fields: { verdict: "skip", oid: oidA } }),
+    );
+    gen = bMark.generation;
+
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-breset",
+      snapshot: snap6,
+      bisect: {
+        generation: 99,
+        bisectState: { active: false, generation: 99, goodOids: [], skipOids: [], statusNote: "reset" },
+        snapshot: {},
+        note: "reset",
+      },
+    });
+    const bReset = await api.bisectReset(keyA, true, gen, 17);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({ op: "bisectReset", fields: { confirmDirty: true } }),
+    );
+    gen = bReset.generation;
+
+    // R4: cleanPreview / cleanUntracked
+    port.call.mockResolvedValueOnce({
+      repo: "repo-a",
+      preview: {
+        generation: 99,
+        includeDirectories: true,
+        includeIgnored: false,
+        entries: [{ path: "new.txt", isDir: false, ignored: false }],
+        totalCount: 1,
+        truncated: false,
+        note: "1 item",
+      },
+    });
+    await expect(api.cleanPreview(keyA, true, false, gen, 18)).resolves.toMatchObject({
+      generation: gen,
+      totalCount: 1,
+    });
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: "cleanPreview",
+        readId: 18,
+        fields: { includeDirectories: true, includeIgnored: false },
+      }),
+    );
+
+    port.call.mockResolvedValueOnce({
+      state: "completed",
+      operationId: "op-clean",
+      snapshot: snap7,
+      clean: { generation: 99, removedPaths: ["new.txt"], note: "cleaned", snapshot: {} },
+    });
+    const cleaned = await api.cleanUntracked(keyA, ["new.txt"], true, false, gen, 19);
+    expect(port.call).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: "cleanUntracked",
+        fields: { paths: ["new.txt"], includeDirectories: true, includeIgnored: false },
+      }),
+    );
+    gen = cleaned.generation;
+
+    // 预写拒绝码（如 bisect_dirty / restore_no_parent / clean_empty / switch_blocked_operation）清除 pending，不卡死在 write_pending
+    for (const code of ["bisect_dirty", "restore_no_parent", "clean_empty", "switch_blocked_operation"]) {
+      port.call.mockRejectedValueOnce({ code, message: `预写拒绝：${code}` });
+      await expect(api.cleanUntracked(keyA, ["new.txt"], false, false, gen, 20)).rejects.toMatchObject({ code });
+      expect(remoteRepositoryState(keyA)?.pending, code).toBe(false);
+    }
+
+    // 远端仓库绝不落回本机 invoke
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("R1–R4 后台获取保护：新只读命令不等待取消，新破坏性写命令等待但不换代次", async () => {
+    resetBackgroundFetchRounds();
+    const fetchHold = deferred<unknown>();
+    const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      recorded.push([command, args]);
+      if (command === "fetch_remote") return fetchHold.promise;
+      if (command === "cancel_remote") {
+        fetchHold.reject({ code: "cancelled", message: "已取消", generation: 6 });
+        return undefined;
+      }
+      return { ok: true };
+    });
+
+    // 只读命令在后台获取在途时直接放行，不触发 cancel_remote
+    const bgRead = api.fetchRemote("/repo", 5, 1, null, { background: true });
+    await api.bisectState("/repo", 5, 2);
+    await api.cleanPreview("/repo", false, false, 5, 3);
+    await api.restoreCommitFilePreview("/repo", "a".repeat(40), null, "at", "a.txt", 5, 4);
+    await api.commitWorktreeFileDiff("/repo", "a".repeat(40), "a.txt", 5, 5);
+    expect(recorded.filter(([cmd]) => cmd === "cancel_remote")).toHaveLength(0);
+    fetchHold.resolve({ generation: 6, fetchedGeneration: 6, branch: null, files: [] });
+    await bgRead;
+
+    // 写命令等待后台获取结束但不换代次（保持原 generation = 5）
+    const writes: Array<[string, (generation: number, id: number) => Promise<unknown>]> = [
+      ["switch_branch_with_stash", (g, id) => api.switchBranchWithStash("/repo", "main", null, "keep", false, g, id)],
+      ["restore_commit_file", (g, id) => api.restoreCommitFile("/repo", "a".repeat(40), null, "at", "a.txt", g, id)],
+      ["bisect_start", (g, id) => api.bisectStart("/repo", "HEAD", "a".repeat(40), g, id)],
+      ["bisect_mark", (g, id) => api.bisectMark("/repo", "good", null, g, id)],
+      ["bisect_reset", (g, id) => api.bisectReset("/repo", false, g, id)],
+      ["clean_untracked", (g, id) => api.cleanUntracked("/repo", ["a.txt"], false, false, g, id)],
+    ];
+    let seq = 20;
+    for (const [cmd, run] of writes) {
+      let currentHold = deferred<unknown>();
+      invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+        recorded.push([command, args]);
+        if (command === "fetch_remote") return currentHold.promise;
+        if (command === "cancel_remote") {
+          currentHold.reject({ code: "cancelled", message: "已取消", generation: 6 });
+          return undefined;
+        }
+        return { ok: true };
+      });
+      const bg = api.fetchRemote("/repo", 5, seq++, null, { background: true });
+      const op = run(5, seq++);
+      await expect(bg).rejects.toMatchObject({ code: "cancelled" });
+      await op;
+      const last = recorded.filter(([name]) => name === cmd).at(-1);
+      expect(last?.[1], cmd).toMatchObject({ generation: 5 });
+    }
+    resetBackgroundFetchRounds();
+  });
 });

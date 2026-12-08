@@ -165,6 +165,18 @@ import type {
   ChangeKind,
   AppFailure,
   RepositoryLocation,
+  SwitchWithStashMode,
+  SwitchWithStashResult,
+  RestoreCommitFileMode,
+  RestoreCommitFilePreview,
+  RestoreCommitFileResult,
+  BisectVerdict,
+  BisectState,
+  BisectActionResult,
+  CleanPreview,
+  CleanResult,
+  KeybindingOverrides,
+  CliLaunchRequest,
 } from "./types";
 
 /** 获取选项：background 为后台自动获取（不带凭据、不弹登录、同步在途时跳过）。 */
@@ -304,6 +316,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "reset_preview", "commit_template", "line_history", "resolve_revision",
   "worktree_prune_preview", "export_patch", "apply_patch_preview",
   "git_config_list", "git_activity_log", "clear_git_activity_log",
+  "restore_commit_file_preview", "commit_worktree_file_diff", "bisect_state", "clean_preview",
 ]);
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
@@ -313,6 +326,8 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
   "checkout_commit", "undo_commit", "abort_merge", "reflog_restore", "interactive_rebase_start",
   "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
   "stash_branch", "apply_patch", "worktree_prune",
+  "switch_branch_with_stash", "restore_commit_file",
+  "bisect_start", "bisect_mark", "bisect_reset", "clean_untracked",
 ]);
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
 const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
@@ -324,6 +339,8 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   // SSH 远端补齐的写入：放弃按块/行、恢复并删除、删工作区（带分支）不换代次；新建工作区的起点同 branchCreate 带 start。
   "discardHunks", "discardLines", "stashPop", "worktreeCreate", "worktreeRemoveWithBranches",
   "resetBranch", "stashBranch", "deleteRemoteTag", "worktreePrune", "applyPatch",
+  "branchSwitchWithStash", "restoreCommitFile",
+  "bisectStart", "bisectMark", "bisectReset", "cleanUntracked",
 ]);
 
 /** agent 的 change 事件最多列出这么多条路径：列满时清单可能被截断，不能据此归属获取。 */
@@ -662,6 +679,31 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "patch_path_traversal",
   "patch_too_large",
   "patch_empty",
+  // R1–R4 预写拒绝码：均在修改磁盘/引用前整体拦截，确定未生效。
+  "invalid_mode",
+  "switch_blocked_operation",
+  "stash_empty",
+  "branch_exists",
+  "invalid_branch_name",
+  "branch_invalid",
+  "branch_missing",
+  "branch_same",
+  "branch_upstream_mismatch",
+  "commit_missing",
+  "restore_no_parent",
+  "restore_conflicted",
+  "restore_unsupported_entry",
+  "invalid_revision",
+  "bisect_invalid_rev",
+  "bisect_busy",
+  "bisect_dirty",
+  "bisect_same_commit",
+  "bisect_invalid_range",
+  "bisect_invalid_verdict",
+  "bisect_not_active",
+  "clean_empty",
+  "clean_conflicted",
+  "clean_nothing",
 ]);
 
 /**
@@ -1437,6 +1479,12 @@ const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
   applyPatch: "应用补丁",
   gitConfigSet: "保存 Git 配置",
   gitConfigUnset: "清除 Git 配置",
+  branchSwitchWithStash: "暂存并切换分支",
+  restoreCommitFile: "恢复历史文件到工作区",
+  bisectStart: "开始二分排查",
+  bisectMark: "标记二分排查结果",
+  bisectReset: "结束并重置二分排查",
+  cleanUntracked: "清理未跟踪文件",
 };
 
 function reconnectWriteOutcome(
@@ -3157,6 +3205,152 @@ const apiBase = {
   gitActivityLog: (path: string) => invoke<GitActivityEntry[]>("git_activity_log", { path }),
   /** R12：清空当前仓库的内存态 Git 活动日志。 */
   clearGitActivityLog: (path: string) => invoke<void>("clear_git_activity_log", { path }),
+  /** R1：脏工作区「暂存并切换（Stash & Switch）」（单写锁内暂存、切换与可选带回）。 */
+  switchBranchWithStash: (
+    path: string,
+    name: string,
+    trackAsName: string | null,
+    mode: SwitchWithStashMode,
+    includeUntracked: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<SwitchWithStashResult>("switch_branch_with_stash", {
+      path,
+      name,
+      trackAsName,
+      mode,
+      includeUntracked,
+      generation,
+      requestId,
+    }),
+  /** R2：历史单文件恢复到工作区的只读预览（不写磁盘与索引）。 */
+  restoreCommitFilePreview: (
+    path: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<RestoreCommitFilePreview>("restore_commit_file_preview", {
+      path,
+      commitOid,
+      parentOid,
+      mode,
+      relative,
+      generation,
+      requestId,
+    }),
+  /** R2：历史单文件恢复到工作区（仅写工作区，不写索引与 HEAD）。 */
+  restoreCommitFile: (
+    path: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<RestoreCommitFileResult>("restore_commit_file", {
+      path,
+      commitOid,
+      parentOid,
+      mode,
+      relative,
+      generation,
+      requestId,
+    }),
+  /** R2：只读对比历史提交中的指定文件与当前工作区。 */
+  commitWorktreeFileDiff: (
+    path: string,
+    commitOid: string,
+    relative: string,
+    generation: number,
+    requestId: number,
+    offset = 0,
+    limit = 0,
+    context?: number,
+    asText?: boolean,
+  ) =>
+    invoke<DiffResponse>("commit_worktree_file_diff", {
+      path,
+      commitOid,
+      relative,
+      generation,
+      requestId,
+      offset,
+      limit,
+      ...(context === undefined ? {} : { context }),
+      ...(asText ? { asText } : {}),
+    }),
+  /** R3：只读读取当前仓库 Git Bisect 状态（自动接管外部终端启动的 bisect）。 */
+  bisectState: (path: string, generation: number, requestId: number) =>
+    invoke<BisectState>("bisect_state", { path, generation, requestId }),
+  /** R3：启动可视化 Git Bisect。 */
+  bisectStart: (
+    path: string,
+    badRev: string,
+    goodRev: string,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<BisectActionResult>("bisect_start", { path, badRev, goodRev, generation, requestId }),
+  /** R3：标记当前或指定提交为 good / bad / skip。 */
+  bisectMark: (
+    path: string,
+    verdict: BisectVerdict,
+    oid: string | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<BisectActionResult>("bisect_mark", { path, verdict, oid, generation, requestId }),
+  /** R3：结束并重置当前 Git Bisect 回到原分支/位置。 */
+  bisectReset: (
+    path: string,
+    confirmDirty: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<BisectActionResult>("bisect_reset", { path, confirmDirty, generation, requestId }),
+  /** R4：只读 dry-run 预览待清理的未跟踪文件/目录。 */
+  cleanPreview: (
+    path: string,
+    includeDirectories: boolean,
+    includeIgnored: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<CleanPreview>("clean_preview", {
+      path,
+      includeDirectories,
+      includeIgnored,
+      generation,
+      requestId,
+    }),
+  /** R4：精确清理已勾选的未跟踪路径（跳过嵌套 Git 仓库，不触碰已跟踪文件）。 */
+  cleanUntracked: (
+    path: string,
+    paths: string[],
+    includeDirectories: boolean,
+    includeIgnored: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<CleanResult>("clean_untracked", {
+      path,
+      paths,
+      includeDirectories,
+      includeIgnored,
+      generation,
+      requestId,
+    }),
+  /** R7：校验并持久化本机自定义全局快捷键映射。 */
+  setKeybindings: (keybindings: KeybindingOverrides) =>
+    invoke<KeybindingOverrides>("set_keybindings", { keybindings }),
+  /** R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。 */
+  takeCliLaunch: () => invoke<CliLaunchRequest | null>("take_cli_launch"),
 };
 
 /* ------------------------------------------------------------------ *
@@ -5659,6 +5853,189 @@ const remoteOverrides: Record<string, unknown> = {
       throw remoteError("remote_disconnected", "远端连接已断开，无法清空远端活动日志。");
     }
     await remoteBridgeRead(session, "clearGitActivityLog");
+  },
+
+  /* ---------------------------------------------------------------- *
+   * 远端桥接：高频体验打磨与核心短板补齐（R1–R4）
+   * ---------------------------------------------------------------- */
+
+  async switchBranchWithStash(
+    path: string,
+    name: string,
+    trackAsName: string | null,
+    mode: SwitchWithStashMode,
+    includeUntracked: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<SwitchWithStashResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.switchBranchWithStash(path, name, trackAsName, mode, includeUntracked, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { name, mode, includeUntracked };
+    if (trackAsName) fields.trackAsName = trackAsName;
+    const result = await remoteBridgeWriteResult(session, generation, "branchSwitchWithStash", fields);
+    const value = bridgeField<SwitchWithStashResult>(result, "switchWithStash");
+    const snapshot = remoteStatus(result.snapshot, session.generation);
+    return {
+      ...value,
+      generation: session.generation,
+      snapshot,
+      branchState: {
+        ...value.branchState,
+        generation: session.generation,
+        snapshot,
+      },
+    };
+  },
+
+  async restoreCommitFilePreview(
+    path: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+    generation: number,
+    requestId: number,
+  ): Promise<RestoreCommitFilePreview> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.restoreCommitFilePreview(path, commitOid, parentOid, mode, relative, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { commitOid, mode, path: relative };
+    if (parentOid) fields.parentOid = parentOid;
+    const result = await remoteBridgeRead(session, "restoreCommitFilePreview", fields, requestId);
+    return { ...bridgeField<RestoreCommitFilePreview>(result, "preview"), generation: session.generation };
+  },
+
+  async restoreCommitFile(
+    path: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+    generation: number,
+    requestId: number,
+  ): Promise<RestoreCommitFileResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.restoreCommitFile(path, commitOid, parentOid, mode, relative, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { commitOid, mode, path: relative };
+    if (parentOid) fields.parentOid = parentOid;
+    return remoteGitResult(session, generation, "restoreCommitFile", "restore", fields);
+  },
+
+  async commitWorktreeFileDiff(
+    path: string,
+    commitOid: string,
+    relative: string,
+    generation: number,
+    requestId: number,
+    offset = 0,
+    limit = 0,
+    context?: number,
+    asText?: boolean,
+  ): Promise<DiffResponse> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.commitWorktreeFileDiff(path, commitOid, relative, generation, requestId, offset, limit, context, asText);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(
+      session,
+      "commitWorktreeFileDiff",
+      {
+        commitOid,
+        path: relative,
+        offset,
+        ...(limit > 0 ? { limit } : {}),
+        ...(context === undefined ? {} : { context }),
+        ...(asText ? { asText } : {}),
+      },
+      requestId,
+    );
+    return { ...bridgeField<DiffResponse>(result, "diff"), generation: session.generation };
+  },
+
+  async bisectState(path: string, generation: number, requestId: number): Promise<BisectState> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.bisectState(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "bisectState", {}, requestId);
+    return { ...bridgeField<BisectState>(result, "bisect"), generation: session.generation };
+  },
+
+  async bisectStart(
+    path: string,
+    badRev: string,
+    goodRev: string,
+    generation: number,
+    requestId: number,
+  ): Promise<BisectActionResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.bisectStart(path, badRev, goodRev, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const value = await remoteGitResult<BisectActionResult>(session, generation, "bisectStart", "bisect", { badRev, goodRev });
+    return { ...value, bisectState: { ...value.bisectState, generation: session.generation } };
+  },
+
+  async bisectMark(
+    path: string,
+    verdict: BisectVerdict,
+    oid: string | null,
+    generation: number,
+    requestId: number,
+  ): Promise<BisectActionResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.bisectMark(path, verdict, oid, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { verdict };
+    if (oid) fields.oid = oid;
+    const value = await remoteGitResult<BisectActionResult>(session, generation, "bisectMark", "bisect", fields);
+    return { ...value, bisectState: { ...value.bisectState, generation: session.generation } };
+  },
+
+  async bisectReset(
+    path: string,
+    confirmDirty: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<BisectActionResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.bisectReset(path, confirmDirty, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const value = await remoteGitResult<BisectActionResult>(session, generation, "bisectReset", "bisect", { confirmDirty });
+    return { ...value, bisectState: { ...value.bisectState, generation: session.generation } };
+  },
+
+  async cleanPreview(
+    path: string,
+    includeDirectories: boolean,
+    includeIgnored: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<CleanPreview> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.cleanPreview(path, includeDirectories, includeIgnored, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "cleanPreview", { includeDirectories, includeIgnored }, requestId);
+    return { ...bridgeField<CleanPreview>(result, "preview"), generation: session.generation };
+  },
+
+  async cleanUntracked(
+    path: string,
+    paths: string[],
+    includeDirectories: boolean,
+    includeIgnored: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<CleanResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.cleanUntracked(path, paths, includeDirectories, includeIgnored, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "cleanUntracked", "clean", {
+      paths,
+      includeDirectories,
+      includeIgnored,
+    });
   },
 };
 

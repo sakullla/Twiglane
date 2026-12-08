@@ -28,7 +28,12 @@ export type TaskModal =
   | "interactiveRebase"
   | "reset"
   | "patch"
-  | "lineHistory";
+  | "lineHistory"
+  | "bisect"
+  | "clean"
+  | "quickUndo"
+  | "quickCommitRewrite"
+  | "commitWorktreeDiff";
 
 /** 独立只读对比的引用类别：区分本地分支、远程分支、标签、游离 HEAD 与任意提交。 */
 export type CompareRefKind = "local" | "remote" | "tag" | "head" | "commit";
@@ -830,6 +835,8 @@ export interface SettingsDto {
   terminal?: TerminalPrefs;
   /** 本机外部工具配置（仅本地仓库）；旧响应缺省时按未配置处理。 */
   externalTools?: ExternalToolsConfig;
+  /** R7：持久化于 `state.json` 的自定义快捷键覆盖表；旧响应缺省时按全默认处理。 */
+  keybindings?: KeybindingOverrides;
 }
 
 /** 多远程时的候选：用户显式选择前不会向任何实例发起平台请求。 */
@@ -1283,6 +1290,8 @@ export interface StashRecord {
   oid: string;
   message: string;
   committedAt: number;
+  /** R6：储藏记录的首个父提交 OID（基线提交），用于历史视图标注储藏徽标；旧版远端缺失时缺省。 */
+  parentOid?: string | null;
 }
 
 export interface StashState {
@@ -2054,3 +2063,120 @@ export interface ExternalToolLaunchResult {
   launchedArgs: string[];
   note: string;
 }
+
+/* ------------------------------------------------------------------ *
+ * 高频体验打磨与核心短板补齐（R1–R8）
+ * ------------------------------------------------------------------ */
+
+/** R1：脏工作区「暂存并切换（Stash & Switch）」模式：留在储藏或切换后尝试带回。 */
+export type SwitchWithStashMode = "keep" | "apply";
+
+/** R1：脏工作区「暂存并切换（Stash & Switch）」执行结果。 */
+export interface SwitchWithStashResult {
+  generation: number;
+  branchState: BranchState;
+  snapshot: StatusSnapshot;
+  stashOid: string;
+  mode: SwitchWithStashMode | string;
+  applied: boolean;
+  /** 始终保留刚创建的储藏记录，不静默丢弃改动。 */
+  kept: boolean;
+  conflicted: boolean;
+  conflictPaths: string[];
+  note: string;
+}
+
+/** R2：历史单文件恢复目标：`at`（此提交版本）或 `before`（此提交之前/父提交版本）。 */
+export type RestoreCommitFileMode = "at" | "before";
+
+/** R2：历史单文件恢复到工作区的实际动作：`write`（写入内容）或 `delete`（删除工作区文件）。 */
+export type RestoreCommitFileAction = "write" | "delete";
+
+/** R2：历史单文件恢复到工作区的只读预览。 */
+export interface RestoreCommitFilePreview {
+  generation: number;
+  commitOid: string;
+  sourceOid: string;
+  mode: RestoreCommitFileMode;
+  path: string;
+  action: RestoreCommitFileAction;
+  worktreeExists: boolean;
+  worktreeDirty: boolean;
+  stagedDirty: boolean;
+  willOverwriteWorktree: boolean;
+  note: string;
+}
+
+/** R2：历史单文件恢复到工作区的执行结果（仅写工作区，不写索引与 HEAD）。 */
+export interface RestoreCommitFileResult {
+  generation: number;
+  commitOid: string;
+  sourceOid: string;
+  mode: RestoreCommitFileMode;
+  path: string;
+  action: RestoreCommitFileAction;
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R3：Git Bisect 单步标记结论。 */
+export type BisectVerdict = "good" | "bad" | "skip";
+
+/** R3：可视化 Git Bisect 当前状态（支持自动接管外部终端启动的 bisect 会话）。 */
+export interface BisectState {
+  active: boolean;
+  generation: number;
+  originalRef?: string | null;
+  currentOid?: string | null;
+  currentSummary?: string | null;
+  badOid?: string | null;
+  goodOids: string[];
+  skipOids: string[];
+  remainingSteps?: number | null;
+  remainingCommits?: number | null;
+  culpritOid?: string | null;
+  culpritSummary?: string | null;
+  statusNote: string;
+}
+
+/** R3：Git Bisect 写操作（start / mark / reset）的统一返回结果。 */
+export interface BisectActionResult {
+  generation: number;
+  bisectState: BisectState;
+  snapshot: StatusSnapshot;
+  note: string;
+}
+
+/** R4：预览式清理未跟踪文件的单条待清理项。 */
+export interface CleanEntry {
+  path: string;
+  isDir: boolean;
+  ignored: boolean;
+}
+
+/** R4：`git clean` 只读 dry-run 预览结果。 */
+export interface CleanPreview {
+  generation: number;
+  includeDirectories: boolean;
+  includeIgnored: boolean;
+  entries: CleanEntry[];
+  totalCount: number;
+  truncated: boolean;
+  note: string;
+}
+
+/** R4：`git clean` 精确路径清理结果。 */
+export interface CleanResult {
+  generation: number;
+  removedPaths: string[];
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R7：持久化于 `state.json` 的自定义全局快捷键覆盖表（规范化键位串，null 表示显式清除默认绑定）。 */
+export type KeybindingOverrides = Record<string, string | null>;
+
+/** R8：本机 CLI 命令行唤起请求（冷启动或单实例热唤起）。 */
+export type CliLaunchRequest =
+  | { kind: "openPath"; path: string }
+  | { kind: "error"; message: string };

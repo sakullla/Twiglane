@@ -11,7 +11,7 @@ export function operationCaption(operation: string): string {
     case "revert":
       return "正在还原提交";
     case "bisect":
-      return "检测到 bisect 进行中";
+      return "正在进行二分排查（Bisect）";
     case "unmerged":
       return "有未合并文件，但不是分支合并";
     default:
@@ -30,6 +30,8 @@ export function operationVerb(operation: string): string {
       return "还原";
     case "squash":
       return "压缩合并";
+    case "bisect":
+      return "二分排查";
     default:
       return "合并";
   }
@@ -91,6 +93,10 @@ export function showMergeAbort(operation: string, canAbort: boolean): boolean {
       operation === "revert") &&
     canAbort
   );
+}
+
+export function isBisectOperation(operation: string): boolean {
+  return operation === "bisect";
 }
 
 export function discardBoundary(): string {

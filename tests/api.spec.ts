@@ -1216,4 +1216,115 @@ describe("核心 Git 短板补齐与体验增强（R1–R12）本地 IPC 参数�
     ).rejects.toMatchObject({ code: "remote_unsupported" });
     expect(invoke.mock.calls.length).toBe(callsBefore);
   });
+
+  it("高频体验打磨与核心短板补齐（R1–R4、R7、R8）本地 IPC 按 camelCase 传参", async () => {
+    // R1: 暂存并切换分支
+    await api.switchBranchWithStash("/repo", "origin/feat", "feat-local", "apply", true, 7, 101);
+    expect(invoke).toHaveBeenLastCalledWith("switch_branch_with_stash", {
+      path: "/repo",
+      name: "origin/feat",
+      trackAsName: "feat-local",
+      mode: "apply",
+      includeUntracked: true,
+      generation: 7,
+      requestId: 101,
+    });
+
+    // R2: 历史单文件恢复预览/写入与工作区对比
+    await api.restoreCommitFilePreview("/repo", "a".repeat(40), "b".repeat(40), "before", "src/a.ts", 7, 102);
+    expect(invoke).toHaveBeenLastCalledWith("restore_commit_file_preview", {
+      path: "/repo",
+      commitOid: "a".repeat(40),
+      parentOid: "b".repeat(40),
+      mode: "before",
+      relative: "src/a.ts",
+      generation: 7,
+      requestId: 102,
+    });
+
+    await api.restoreCommitFile("/repo", "a".repeat(40), null, "at", "src/a.ts", 7, 103);
+    expect(invoke).toHaveBeenLastCalledWith("restore_commit_file", {
+      path: "/repo",
+      commitOid: "a".repeat(40),
+      parentOid: null,
+      mode: "at",
+      relative: "src/a.ts",
+      generation: 7,
+      requestId: 103,
+    });
+
+    await api.commitWorktreeFileDiff("/repo", "a".repeat(40), "src/a.ts", 7, 104, 10, 200, 5, true);
+    expect(invoke).toHaveBeenLastCalledWith("commit_worktree_file_diff", {
+      path: "/repo",
+      commitOid: "a".repeat(40),
+      relative: "src/a.ts",
+      generation: 7,
+      requestId: 104,
+      offset: 10,
+      limit: 200,
+      context: 5,
+      asText: true,
+    });
+
+    // R3: 可视化 Git Bisect
+    await api.bisectState("/repo", 7, 105);
+    expect(invoke).toHaveBeenLastCalledWith("bisect_state", { path: "/repo", generation: 7, requestId: 105 });
+
+    await api.bisectStart("/repo", "HEAD", "a".repeat(40), 7, 106);
+    expect(invoke).toHaveBeenLastCalledWith("bisect_start", {
+      path: "/repo",
+      badRev: "HEAD",
+      goodRev: "a".repeat(40),
+      generation: 7,
+      requestId: 106,
+    });
+
+    await api.bisectMark("/repo", "skip", "b".repeat(40), 7, 107);
+    expect(invoke).toHaveBeenLastCalledWith("bisect_mark", {
+      path: "/repo",
+      verdict: "skip",
+      oid: "b".repeat(40),
+      generation: 7,
+      requestId: 107,
+    });
+
+    await api.bisectReset("/repo", true, 7, 108);
+    expect(invoke).toHaveBeenLastCalledWith("bisect_reset", {
+      path: "/repo",
+      confirmDirty: true,
+      generation: 7,
+      requestId: 108,
+    });
+
+    // R4: 预览式清理未跟踪文件
+    await api.cleanPreview("/repo", true, false, 7, 109);
+    expect(invoke).toHaveBeenLastCalledWith("clean_preview", {
+      path: "/repo",
+      includeDirectories: true,
+      includeIgnored: false,
+      generation: 7,
+      requestId: 109,
+    });
+
+    await api.cleanUntracked("/repo", ["tmp/a.log", "build/"], true, true, 7, 110);
+    expect(invoke).toHaveBeenLastCalledWith("clean_untracked", {
+      path: "/repo",
+      paths: ["tmp/a.log", "build/"],
+      includeDirectories: true,
+      includeIgnored: true,
+      generation: 7,
+      requestId: 110,
+    });
+
+    // R7: 自定义快捷键持久化
+    await api.setKeybindings({ "sync.pull": "Mod+Shift+J", "rail.toggle": null });
+    expect(invoke).toHaveBeenLastCalledWith("set_keybindings", {
+      keybindings: { "sync.pull": "Mod+Shift+J", "rail.toggle": null },
+    });
+
+    // R8: 消费本机 CLI 唤起队列
+    invoke.mockResolvedValueOnce({ kind: "openPath", path: "/srv/demo" });
+    await expect(api.takeCliLaunch()).resolves.toEqual({ kind: "openPath", path: "/srv/demo" });
+    expect(invoke).toHaveBeenLastCalledWith("take_cli_launch", undefined);
+  });
 });

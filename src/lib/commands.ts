@@ -1,6 +1,6 @@
 import { hasCommitSummary } from "./ui";
 import type { IconName } from "./icons";
-import { ALT_LABEL, MODIFIER_LABEL } from "./brand";
+import { effectiveShortcutLabel, registerShortcutCommandIds } from "./shortcut-bindings.svelte";
 import type { CommandView, RecentRepo, TaskModal, Theme } from "./types";
 
 /**
@@ -52,6 +52,8 @@ export interface CommandState {
   upstreamEditable?: boolean;
   /** 仓库里有可以中止的合并、变基或拣选。 */
   mergeAbortable?: boolean;
+  /** R3：仓库当前是否处于 Git Bisect 二分排查状态。 */
+  bisectActive?: boolean;
   /** 当前仓库最近访问过的上一个本地分支（排除当前分支）；为空表示尚无记录。 */
   previousBranch?: string | null;
   /** 提交范围口径的已暂存文件数，与提交区 paths.length 同源。 */
@@ -224,7 +226,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "改动",
     hint: "同屏看文件列表与差异",
-    shortcut: `${MODIFIER_LABEL} 1`,
     available: hasRepo,
     reason: hasRepoReason,
   },
@@ -233,7 +234,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "提交历史",
     hint: "浏览提交，不改动工作区",
-    shortcut: `${MODIFIER_LABEL} 2`,
     available: hasRepo,
     reason: hasRepoReason,
   },
@@ -243,7 +243,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "文件",
     hint: "按目录浏览仓库中的文件，只读预览内容",
-    shortcut: `${MODIFIER_LABEL} 3`,
     available: filesAvailable,
     reason: filesReason,
   },
@@ -253,7 +252,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "审查",
     hint: "打开 Cliora 审查工作台：任务净差异、意见与返回",
-    shortcut: `${MODIFIER_LABEL} 4`,
     available: (state) => hasRepo(state) && Boolean(state.reviewWorkbench?.available),
     reason: (state) => (state.hasRepo ? NO_REVIEW_TARGET : "先打开一个仓库"),
   },
@@ -280,7 +278,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "上一个文件",
     hint: "按列表顺序切到上一个文件，多选时在选中文件之间切换",
-    shortcut: `${ALT_LABEL} ←`,
     available: (state) => hasRepo(state) && Boolean(state.fileNav) && !state.fileNav?.prevReason,
     reason: (state) => (state.hasRepo ? (state.fileNav?.prevReason ?? NO_FILE_REASON) : "先打开一个仓库"),
   },
@@ -289,7 +286,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "下一个文件",
     hint: "按列表顺序切到下一个文件，多选时在选中文件之间切换",
-    shortcut: `${ALT_LABEL} →`,
     available: (state) => hasRepo(state) && Boolean(state.fileNav) && !state.fileNav?.nextReason,
     reason: (state) => (state.hasRepo ? (state.fileNav?.nextReason ?? NO_FILE_REASON) : "先打开一个仓库"),
   },
@@ -298,7 +294,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "上一个未看文件",
     hint: "审查视图里只在未看文件之间往回走；到队首停下，不循环",
-    shortcut: `${ALT_LABEL} ⇧ ←`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.prevReason,
     reason: (state) => {
       if (!state.hasRepo) return "先打开一个仓库";
@@ -311,7 +306,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "下一个未看文件",
     hint: "审查视图里只在未看文件之间往前走；到队尾说明没有更多，不循环",
-    shortcut: `${ALT_LABEL} ⇧ →`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.nextReason,
     reason: (state) => {
       if (!state.hasRepo) return "先打开一个仓库";
@@ -324,7 +318,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "标记/取消已看",
     hint: "审查视图里标记当前文件已看：先确认文件的当前完整快照，折叠后跳到下一个未看文件；只改变本地阅读记录，不暂存、不提交",
-    shortcut: `${ALT_LABEL} M`,
     available: (state) => hasRepo(state) && reviewQueueOf(state) !== null && !state.review?.toggleReason,
     reason: (state) => {
       if (!state.hasRepo) return "先打开一个仓库";
@@ -337,7 +330,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "上一处改动",
     hint: "滚到当前差异里上一处改动块的开头",
-    shortcut: `${ALT_LABEL} ↑`,
     available: (state) => hunkSide(state, "prev").ok,
     reason: (state) => hunkSide(state, "prev").reason,
   },
@@ -346,7 +338,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "下一处改动",
     hint: "滚到当前差异里下一处改动块的开头",
-    shortcut: `${ALT_LABEL} ↓`,
     available: (state) => hunkSide(state, "next").ok,
     reason: (state) => hunkSide(state, "next").reason,
   },
@@ -355,7 +346,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "聚焦搜索",
     hint: "把焦点放到当前视图的搜索框",
-    shortcut: `${MODIFIER_LABEL} F`,
     available: () => true,
   },
   {
@@ -364,7 +354,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "按路径打开文件",
     hint: "输入路径片段，在文件视图里直接打开这个文件",
-    shortcut: `${MODIFIER_LABEL} P`,
     available: filesAvailable,
     reason: filesReason,
   },
@@ -373,7 +362,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "全仓库搜索",
     hint: "搜索文件内容：在工作区文本里查找固定字符串，结果按文件分组",
-    shortcut: `${MODIFIER_LABEL} ⇧ F`,
     available: filesAvailable,
     reason: filesReason,
   },
@@ -390,7 +378,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "逐行追溯",
     hint: "当前文件的每一行最后由哪个提交写入：作者、时间、提交说明，可继续追溯此前版本；再执行一次关闭",
-    shortcut: `${ALT_LABEL} B`,
     available: (state) => state.hasRepo && Boolean(state.blame) && (state.blame?.open === true || state.blame?.reason === null),
     reason: (state) => (!state.hasRepo ? "先打开一个仓库" : state.blame?.reason ?? "先选中一个文件"),
   },
@@ -399,7 +386,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "后退",
     hint: "回到本次会话上一个打开的文件",
-    shortcut: `${MODIFIER_LABEL} ⇧ ←`,
     available: (state) => Boolean(state.fileHistory) && !state.fileHistory?.backReason,
     reason: (state) => state.fileHistory?.backReason ?? "文件视图里才有打开历史",
   },
@@ -408,7 +394,6 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "前进",
     hint: "回到本次会话下一个打开的文件",
-    shortcut: `${MODIFIER_LABEL} ⇧ →`,
     available: (state) => Boolean(state.fileHistory) && !state.fileHistory?.forwardReason,
     reason: (state) => state.fileHistory?.forwardReason ?? "文件视图里才有打开历史",
   },
@@ -470,7 +455,6 @@ const COMMIT_COMMANDS: CommandSpec[] = [
     group: "提交",
     title: "提交到本地",
     hint: "只创建本地提交，不推送",
-    shortcut: `${MODIFIER_LABEL} ↵`,
     available: canCommit,
     reason: commitReason,
   },
@@ -506,7 +490,6 @@ const SYNC_COMMANDS: CommandSpec[] = [
     group: "同步",
     title: "拉取",
     hint: "能快进就快进；分叉时再选择合并或变基",
-    shortcut: `${MODIFIER_LABEL} ⇧ L`,
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
   },
@@ -515,7 +498,6 @@ const SYNC_COMMANDS: CommandSpec[] = [
     group: "同步",
     title: "推送",
     hint: "不强行推送",
-    shortcut: `${MODIFIER_LABEL} ⇧ U`,
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
   },
@@ -588,7 +570,6 @@ const TASK_COMMANDS: CommandSpec[] = [
     group: "任务",
     title: "切换分支",
     hint: "搜索本地或远程分支并切换",
-    shortcut: `${MODIFIER_LABEL} ⇧ B`,
     available: hasRepo,
     reason: hasRepoReason,
   },
@@ -680,6 +661,37 @@ const TASK_COMMANDS: CommandSpec[] = [
     group: "任务",
     title: "外部工具配置…",
     hint: "探测并配置本机外部编辑器、终端、Diff 与 Merge 工具（仅限本地仓库）",
+    available: () => true,
+  },
+  {
+    id: "task.bisect",
+    group: "任务",
+    title: "二分排查（Bisect）…",
+    hint: "通过二分法定位引入问题的首个提交",
+    available: (state) => hasRepo(state) && idle(state),
+    reason: repoBusyReason,
+  },
+  {
+    id: "task.clean",
+    group: "任务",
+    title: "清理未跟踪文件…",
+    hint: "先 dry-run 预览并勾选，确认后永久删除未跟踪文件或目录",
+    available: (state) => hasRepo(state) && idle(state),
+    reason: repoBusyReason,
+  },
+  {
+    id: "task.quickUndo",
+    group: "任务",
+    title: "撤销上一步操作…",
+    hint: "定位最近一次 HEAD 操作并预览影响，确认后安全恢复；不会推送",
+    available: (state) => hasRepo(state) && idle(state),
+    reason: repoBusyReason,
+  },
+  {
+    id: "task.shortcuts",
+    group: "任务",
+    title: "快捷键设置…",
+    hint: "自定义全局快捷键、查看冲突并一键恢复默认",
     available: () => true,
   },
 ];
@@ -784,7 +796,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "刷新工作区",
     hint: "重新读取状态与当前差异",
-    shortcut: `${MODIFIER_LABEL} R`,
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
   },
@@ -793,7 +804,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "隐藏/显示侧栏",
     hint: "隐藏左栏让主内容铺满，再次执行恢复原宽度",
-    shortcut: `${MODIFIER_LABEL} B`,
     available: () => true,
   },
   {
@@ -801,7 +811,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "命令面板",
     hint: "搜索并执行任一动作",
-    shortcut: `${MODIFIER_LABEL} K`,
     available: () => true,
   },
   {
@@ -809,7 +818,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "快捷键一览",
     hint: "查看并搜索全部键盘快捷键",
-    shortcut: `${MODIFIER_LABEL} /`,
     available: () => true,
   },
   {
@@ -825,7 +833,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "终端",
     hint: "在仓库根目录展开或收起底部交互终端",
-    shortcut: `${MODIFIER_LABEL} \``,
     keywords: "terminal shell console 命令行 构建 测试 运行",
     available: hasRepo,
     reason: hasRepoReason,
@@ -836,7 +843,6 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "新建终端",
     hint: "在仓库根目录新开一个终端标签页",
-    shortcut: `${MODIFIER_LABEL} ⇧ \``,
     keywords: "terminal shell new tab 新终端 标签",
     available: hasRepo,
     reason: hasRepoReason,
@@ -852,7 +858,18 @@ const SHELL_COMMANDS: CommandSpec[] = [
   },
 ];
 
-/** 静态部分：标题栏、溢出菜单与键盘层按 id 查的就是这一份。 */
+function bindEffectiveShortcut(command: CommandSpec): CommandSpec {
+  Object.defineProperty(command, "shortcut", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return effectiveShortcutLabel(command.id);
+    },
+  });
+  return command;
+}
+
+/** 静态部分：标题栏、溢出菜单与键盘层按 id 查的就是这一份；shortcut 动态消费单一事实源。 */
 export const COMMANDS: CommandSpec[] = [
   ...VIEW_COMMANDS,
   ...COMMIT_COMMANDS,
@@ -861,7 +878,9 @@ export const COMMANDS: CommandSpec[] = [
   ...REPO_COMMANDS,
   ...THEME_COMMANDS,
   ...SHELL_COMMANDS,
-];
+].map(bindEffectiveShortcut);
+
+registerShortcutCommandIds(COMMANDS.map((command) => command.id));
 
 /** 仓库切换类命令的 id 前缀，后面直接接仓库路径。 */
 export const REPO_SWITCH_PREFIX = "repo.switch:";
@@ -987,6 +1006,10 @@ const PALETTE_ALIASES: Record<string, string> = {
   "task.localReview": "review local worktree 审阅 本地审阅 批注 检视",
   "task.gitConfig": "git config user email gpg signing template 配置 作者 签名 模板",
   "task.externalTools": "external tools editor diff merge terminal 外部工具 编辑器 对比工具",
+  "task.bisect": "bisect 二分 排查 定位 回归 提交",
+  "task.clean": "clean untracked ignored 清理 删除 未跟踪 忽略 文件",
+  "task.quickUndo": "undo reflog restore 撤销 回退 上一步 操作记录 恢复",
+  "task.shortcuts": "shortcuts keybindings hotkeys keys 快捷键 自定义 键位 设置",
   "repo.add": "open 打开仓库 打开本地仓库",
   "repo.clone": "clone",
   "repo.create": "init 初始化仓库",
@@ -1027,7 +1050,7 @@ export function paletteItems(state: CommandState): PaletteItem[] {
       id: command.id,
       group: command.group,
       title: command.title,
-      shortcut: command.shortcut,
+      shortcut: effectiveShortcutLabel(command.id),
       keywords: command.keywords ?? PALETTE_ALIASES[command.id],
       detail: command.detail,
       hint: command.id.startsWith(REPO_SWITCH_PREFIX) ? undefined : command.hint,
@@ -1040,6 +1063,7 @@ export function paletteItems(state: CommandState): PaletteItem[] {
 /** 改动视图的溢出菜单：低频动作集中在这里，不占首屏。 */
 export const OVERFLOW_COMMAND_IDS = [
   "task.scope",
+  "task.clean",
   "task.publish",
   "sync.fetch",
   "sync.pull",
@@ -1050,6 +1074,7 @@ export const OVERFLOW_COMMAND_IDS = [
 /** 溢出菜单里每条动作的图标：菜单项要一眼看出是什么，不再统一用箭头。 */
 export const OVERFLOW_COMMAND_ICONS: Record<(typeof OVERFLOW_COMMAND_IDS)[number], IconName> = {
   "task.scope": "layers",
+  "task.clean": "eraser",
   "task.publish": "upload",
   "sync.fetch": "download",
   "sync.pull": "arrow-down",

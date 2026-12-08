@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { MODIFIER_LABEL } from "../src/lib/brand";
-import { COMMANDS, commandAvailable, commandById, commandReason, paletteItems, type CommandState } from "../src/lib/commands";
+import {
+  COMMANDS,
+  OVERFLOW_COMMAND_ICONS,
+  OVERFLOW_COMMAND_IDS,
+  commandAvailable,
+  commandById,
+  commandReason,
+  paletteItems,
+  type CommandState,
+} from "../src/lib/commands";
 import { fileStageSide } from "../src/lib/labels";
+import { resetAllShortcutBindings, setShortcutBinding } from "../src/lib/shortcut-bindings.svelte";
 import { isTextEntry, shortcutCommand } from "../src/lib/shortcuts";
 import type { FileChange } from "../src/lib/types";
 
@@ -459,4 +469,47 @@ describe("文件导航命令", () => {
     expect(items.find((entry) => entry.id === "task.localReview")?.keywords).toContain("本地审阅");
     expect(items.find((entry) => entry.id === "activityLog.toggle")?.keywords).toContain("活动日志");
   });
+
+  it("注册 R3/R4/R5/R7 新任务命令（二分排查、清理未跟踪、撤销上一步、快捷键设置）并同步自定义快捷键", () => {
+    try {
+      // 溢出菜单包含清理未跟踪文件且具备图标映射
+      expect(OVERFLOW_COMMAND_IDS).toContain("task.clean");
+      expect(OVERFLOW_COMMAND_ICONS["task.clean"]).toBe("eraser");
+
+      // 任务组新命令可用性与禁用原因
+      for (const id of ["task.bisect", "task.clean", "task.quickUndo"]) {
+        const cmd = commandById(id)!;
+        expect(cmd, id).toBeTruthy();
+        expect(cmd.group, id).toBe("任务");
+        expect(commandAvailable(cmd, state()), id).toBe(true);
+        expect(commandAvailable(cmd, state({ hasRepo: false })), id).toBe(false);
+        expect(commandReason(cmd, state({ hasRepo: false })), id).toBe("先打开一个仓库");
+        expect(commandAvailable(cmd, state({ writeLocked: true, writing: true })), id).toBe(false);
+        expect(commandReason(cmd, state({ writeLocked: true, writing: true })), id).toBe("正在写入，稍后再试");
+      }
+
+      const shortcutsCmd = commandById("task.shortcuts")!;
+      expect(shortcutsCmd.group).toBe("任务");
+      expect(commandAvailable(shortcutsCmd, state({ hasRepo: false }))).toBe(true);
+
+      // 命令面板检索别名完备
+      const items = paletteItems(state());
+      expect(items.find((entry) => entry.id === "task.bisect")?.keywords).toContain("bisect");
+      expect(items.find((entry) => entry.id === "task.clean")?.keywords).toContain("clean");
+      expect(items.find((entry) => entry.id === "task.quickUndo")?.keywords).toContain("undo");
+      expect(items.find((entry) => entry.id === "task.shortcuts")?.keywords).toContain("shortcuts");
+
+      // commands.ts 与 shortcuts.ts 共享同一生效快捷键映射
+      expect(setShortcutBinding("task.clean", "Mod+Shift+X").ok).toBe(true);
+      expect(commandById("task.clean")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ X`);
+      expect(paletteItems(state()).find((entry) => entry.id === "task.clean")?.shortcut).toBe(`${MODIFIER_LABEL} ⇧ X`);
+      expect(shortcutCommand({ key: "X", ctrlKey: true, shiftKey: true })).toBe("task.clean");
+    } finally {
+      resetAllShortcutBindings();
+    }
+  });
+});
+
+afterEach(() => {
+  resetAllShortcutBindings();
 });

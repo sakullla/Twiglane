@@ -2,7 +2,10 @@ import { captureClioraReview, recordClioraCommit, type ClioraReviewSource, type 
 import type { Projects, WorkspacePreview, WorkspaceManifest, WorkspaceCandidate } from "../../src/lib/workspaces";
 // 仅用于浏览器里预览界面（npm run preview:ui）。不会进入 Tauri 构建，也不代表真实 Git 行为。
 import type {
+  BisectState,
+  BisectVerdict,
   BranchRecord,
+  CliLaunchRequest,
   DiffLine,
   DiffResponse,
   ExternalToolsConfig,
@@ -10,9 +13,12 @@ import type {
   GitActivityEntry,
   GitConfigEntry,
   HistoryCommit,
+  KeybindingOverrides,
   OpenedRepository,
   PreviewSources,
+  RestoreCommitFileMode,
   StatusSnapshot,
+  SwitchWithStashMode,
   TerminalSnapshot,
   Theme,
 } from "../../src/lib/types";
@@ -461,10 +467,30 @@ function branchData() {
   return { generation, branches: branches.map((item) => ({ ...item })), snapshot: snapshot(), defaultBranch: "main", mergeBases: ["main", "origin/main"] };
 }
 
-let stashRecords = [
-  { oid: "c0ffee1234567890c0ffee1234567890c0ffee12", message: "WIP: 顶栏布局实验", committedAt: now - 7200 },
-  { oid: "deadbeef34567890deadbeef34567890deadbeef", message: "", committedAt: now - 86400 * 2 },
+let stashRecords: Array<{ oid: string; message: string; committedAt: number; parentOid?: string | null }> = [
+  { oid: "c0ffee1234567890c0ffee1234567890c0ffee12", message: "WIP: 顶栏布局实验", committedAt: now - 7200, parentOid: commits[0].oid },
+  { oid: "deadbeef34567890deadbeef34567890deadbeef", message: "", committedAt: now - 86400 * 2, parentOid: commits[2].oid },
 ];
+
+let mockKeybindings: KeybindingOverrides = {};
+let mockCliLaunch: CliLaunchRequest | null = previewParams.get("cli")
+  ? { kind: "openPath", path: previewParams.get("cli")! }
+  : null;
+let mockBisect: BisectState = {
+  active: false,
+  generation,
+  originalRef: null,
+  currentOid: null,
+  currentSummary: null,
+  badOid: null,
+  goodOids: [],
+  skipOids: [],
+  remainingSteps: null,
+  remainingCommits: null,
+  culpritOid: null,
+  culpritSummary: null,
+  statusNote: "当前没有进行中的二分排查。",
+};
 
 function stashData(include: boolean, options?: { stagedOnly?: boolean; keepIndex?: boolean; paths?: string[] }) {
   const many = previewParams.get("stash") === "many";
@@ -827,6 +853,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       settingsWarning: null,
       terminal: { profile: null, fontSize: 13 },
       externalTools: structuredClone(mockExternalTools),
+      keybindings: { ...mockKeybindings },
       changeRequestsEnabled,
     }),
   addRepository: () => ok(opened(recent[0].path)),
@@ -1775,7 +1802,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   stashState: (_repo: string, include: boolean) => ok(stashData(include)),
   saveStash: (_repo: string, include: boolean, message: string) => {
     const oid = "12345678abcdef12345678abcdef12345678abcd";
-    stashRecords.unshift({ oid, message, committedAt: now });
+    stashRecords.unshift({ oid, message, committedAt: now, parentOid: branch.headOid });
     files = [];
     generation += 1;
     return ok({ oid, note: "当前改动已临时保存，工作区已恢复干净。", state: stashData(include) });
@@ -2453,5 +2480,222 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   clearGitActivityLog: () => {
     mockActivityLog = [];
     return ok(undefined, 20);
+  },
+  switchBranchWithStash: (
+    _repo: string,
+    name: string,
+    trackAsName: string | null,
+    mode: SwitchWithStashMode,
+    includeUntracked: boolean,
+  ) => {
+    const stashOid = "57a541234567890abcdef1234567890abcdef123";
+    const selected = branches.find((item) => item.name === name);
+    const localName = trackAsName || (selected?.remote ? name.slice(name.indexOf("/") + 1) : name);
+    stashRecords.unshift({
+      oid: stashOid,
+      message: `twiglane: 切换至 ${localName} 前暂存`,
+      committedAt: now,
+      parentOid: branch.headOid,
+    });
+    let local = branches.find((item) => !item.remote && item.name === localName);
+    if (!local) {
+      local = { name: localName, remote: false, current: false, upstream: selected?.remote ? name : null, worktree: null };
+      branches.push(local);
+    }
+    for (const item of branches) item.current = item === local;
+    branch.name = localName;
+    branch.upstream = local.upstream;
+    branch.ahead = 0;
+    branch.behind = 0;
+    if (mode === "keep") {
+      files = includeUntracked ? [] : files.filter((item) => item.untracked);
+    }
+    generation += 1;
+    const nextBranches = branchData();
+    return ok({
+      generation,
+      branchState: nextBranches,
+      snapshot: nextBranches.snapshot,
+      stashOid,
+      mode,
+      applied: mode === "apply",
+      kept: true,
+      conflicted: false,
+      conflictPaths: [],
+      note: mode === "apply"
+        ? `已暂存改动并切换到 ${localName}，并尝试带回改动（原储藏已保留）。`
+        : `已暂存改动并切换到 ${localName}，原改动保留在储藏列表中。`,
+    }, 220);
+  },
+  restoreCommitFilePreview: (
+    _repo: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+  ) => {
+    if (mode === "before" && !parentOid) {
+      return Promise.reject({ code: "restore_no_parent", message: "首个提交没有父提交，无法恢复到此提交之前。" });
+    }
+    const sourceOid = mode === "before" ? parentOid! : commitOid;
+    const dirtyEntry = files.find((item) => item.path === relative);
+    const worktreeDirty = Boolean(dirtyEntry && (dirtyEntry.unstaged !== "none" || dirtyEntry.untracked));
+    const stagedDirty = Boolean(dirtyEntry && dirtyEntry.staged !== "none");
+    return ok({
+      generation,
+      commitOid,
+      sourceOid,
+      mode,
+      path: relative,
+      action: "write" as const,
+      worktreeExists: true,
+      worktreeDirty,
+      stagedDirty,
+      willOverwriteWorktree: worktreeDirty,
+      note: `将把 ${relative} 恢复为 ${sourceOid.slice(0, 7)} 中的版本（仅写工作区，不改索引与 HEAD）。`,
+    }, 100);
+  },
+  restoreCommitFile: (
+    _repo: string,
+    commitOid: string,
+    parentOid: string | null,
+    mode: RestoreCommitFileMode,
+    relative: string,
+  ) => {
+    if (mode === "before" && !parentOid) {
+      return Promise.reject({ code: "restore_no_parent", message: "首个提交没有父提交，无法恢复到此提交之前。" });
+    }
+    const sourceOid = mode === "before" ? parentOid! : commitOid;
+    if (!files.some((item) => item.path === relative)) {
+      files.unshift(file(relative, "none", "modified"));
+    }
+    generation += 1;
+    return ok({
+      generation,
+      commitOid,
+      sourceOid,
+      mode,
+      path: relative,
+      action: "write" as const,
+      note: `已将 ${relative} 恢复到工作区（来源 ${sourceOid.slice(0, 7)}），索引与 HEAD 未改变。`,
+      snapshot: snapshot(),
+    }, 140);
+  },
+  commitWorktreeFileDiff: (repo: string, commitOid: string, relative: string) => {
+    const base = withHeaders(diffFor(relative, false));
+    base.preview = {
+      repository: repo,
+      old: { revision: commitOid, path: relative },
+      new: { revision: "worktree", path: relative },
+    };
+    return ok(base, 140);
+  },
+  bisectState: () => ok({ ...mockBisect, generation }, 60),
+  bisectStart: (_repo: string, badRev: string, goodRev: string) => {
+    const bad = commits.find((item) => item.oid.startsWith(badRev)) ?? commits[0];
+    const good = commits.find((item) => item.oid.startsWith(goodRev)) ?? commits[6];
+    const mid = commits[3];
+    generation += 1;
+    mockBisect = {
+      active: true,
+      generation,
+      originalRef: branch.name,
+      currentOid: mid.oid,
+      currentSummary: mid.summary,
+      badOid: bad.oid,
+      goodOids: [good.oid],
+      skipOids: [],
+      remainingSteps: 2,
+      remainingCommits: 3,
+      culpritOid: null,
+      culpritSummary: null,
+      statusNote: `正在排查 ${mid.oid.slice(0, 7)}，预计还需约 2 步。`,
+    };
+    return ok({ generation, bisectState: { ...mockBisect }, snapshot: snapshot(), note: mockBisect.statusNote }, 160);
+  },
+  bisectMark: (_repo: string, verdict: BisectVerdict, oid: string | null) => {
+    if (!mockBisect.active) {
+      return Promise.reject({ code: "bisect_not_active", message: "当前没有进行中的二分排查。" });
+    }
+    const targetOid = oid ?? mockBisect.currentOid ?? commits[3].oid;
+    generation += 1;
+    const nextGood = verdict === "good" ? [...mockBisect.goodOids, targetOid] : [...mockBisect.goodOids];
+    const nextSkip = verdict === "skip" ? [...mockBisect.skipOids, targetOid] : [...mockBisect.skipOids];
+    const nextBad = verdict === "bad" ? targetOid : mockBisect.badOid;
+    const stepsLeft = Math.max(0, (mockBisect.remainingSteps ?? 1) - 1);
+    const culprit = stepsLeft === 0 ? commits[2] : null;
+    const nextCurrent = culprit ?? commits[2];
+    mockBisect = {
+      ...mockBisect,
+      generation,
+      badOid: nextBad,
+      goodOids: nextGood,
+      skipOids: nextSkip,
+      currentOid: nextCurrent.oid,
+      currentSummary: nextCurrent.summary,
+      remainingSteps: stepsLeft,
+      remainingCommits: stepsLeft,
+      culpritOid: culprit ? culprit.oid : null,
+      culpritSummary: culprit ? culprit.summary : null,
+      statusNote: culprit
+        ? `已定位首个坏提交 ${culprit.oid.slice(0, 7)}：${culprit.summary}`
+        : `已标记为 ${verdict}，预计还需约 ${stepsLeft} 步。`,
+    };
+    return ok({ generation, bisectState: { ...mockBisect }, snapshot: snapshot(), note: mockBisect.statusNote }, 140);
+  },
+  bisectReset: () => {
+    generation += 1;
+    mockBisect = {
+      active: false,
+      generation,
+      originalRef: null,
+      currentOid: null,
+      currentSummary: null,
+      badOid: null,
+      goodOids: [],
+      skipOids: [],
+      remainingSteps: null,
+      remainingCommits: null,
+      culpritOid: null,
+      culpritSummary: null,
+      statusNote: "已结束二分排查并回到原分支。",
+    };
+    return ok({ generation, bisectState: { ...mockBisect }, snapshot: snapshot(), note: mockBisect.statusNote }, 140);
+  },
+  cleanPreview: (_repo: string, includeDirectories: boolean, includeIgnored: boolean) => {
+    const entries = [
+      ...files.filter((item) => item.untracked).map((item) => ({ path: item.path, isDir: false, ignored: false })),
+      ...(includeDirectories ? [{ path: "tmp/preview-cache/", isDir: true, ignored: false }] : []),
+      ...(includeIgnored ? [{ path: "dist/bundle.js", isDir: false, ignored: true }] : []),
+    ];
+    return ok({
+      generation,
+      includeDirectories,
+      includeIgnored,
+      entries,
+      totalCount: entries.length,
+      truncated: false,
+      note: entries.length > 0 ? `发现 ${entries.length} 个可清理的未跟踪条目。` : "没有可清理的未跟踪条目。",
+    }, 100);
+  },
+  cleanUntracked: (_repo: string, paths: string[]) => {
+    const removed = new Set(paths);
+    files = files.filter((item) => !(item.untracked && removed.has(item.path)));
+    generation += 1;
+    return ok({
+      generation,
+      removedPaths: [...paths],
+      note: `已永久删除 ${paths.length} 个未跟踪条目。`,
+      snapshot: snapshot(),
+    }, 160);
+  },
+  setKeybindings: (keybindings: KeybindingOverrides) => {
+    mockKeybindings = { ...keybindings };
+    return ok({ ...mockKeybindings }, 40);
+  },
+  takeCliLaunch: () => {
+    const current = mockCliLaunch;
+    mockCliLaunch = null;
+    return ok(current, 20);
   },
 };

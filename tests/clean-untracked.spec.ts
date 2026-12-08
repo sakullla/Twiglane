@@ -116,6 +116,10 @@ describe("R4 CleanModal 预览式清理未跟踪文件", () => {
     await waitFor(() => expect(api.cleanPreview).toHaveBeenCalledWith("/repo", false, false, 4, 1));
     await screen.findByRole("list", { name: "待清理路径列表" });
     expect(document.querySelector("[data-clean-permanent-warning]")?.textContent).toContain("无法从 Git 历史或临时保存");
+    expect(document.querySelector("[data-clean-permanent-warning]")?.textContent).not.toContain("Stash");
+    const dirLabel = document.querySelector("[data-clean-directories]")?.closest("label");
+    expect(dirLabel?.textContent?.trim()).toBe("包含未跟踪目录");
+    expect(dirLabel?.textContent).not.toContain("-d");
 
     const submitBtn = document.querySelector("[data-clean-submit]") as HTMLButtonElement;
     expect(submitBtn.textContent).toContain("永久删除 2 项");

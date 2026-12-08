@@ -42,6 +42,7 @@
     id: ResetMode;
     flag: string;
     label: string;
+    tag: string;
     summary: string;
     detail: string;
   }[] = [
@@ -49,6 +50,7 @@
       id: "soft",
       flag: "--soft",
       label: "软重置",
+      tag: "保留暂存",
       summary: "保留暂存区与工作区改动",
       detail: "仅移动分支指针，回退提交的差异与既有改动保留在暂存区与工作区。",
     },
@@ -56,6 +58,7 @@
       id: "mixed",
       flag: "--mixed",
       label: "混合重置",
+      tag: "保留工作区",
       summary: "保留工作区改动，清空暂存区",
       detail: "移动分支指针并重置暂存区，工作区文件保持不变，需重新暂存后提交。",
     },
@@ -63,6 +66,7 @@
       id: "hard",
       flag: "--hard",
       label: "硬重置",
+      tag: "丢弃改动",
       summary: "重置暂存区与工作区至目标提交",
       detail: "将分支、暂存区与工作区全部重置为目标提交；未提交的已跟踪改动将被永久丢弃。",
     },
@@ -175,7 +179,7 @@
         confirmingDirtyHard = true;
         dirtyHardAck = false;
         shouldReload = true;
-        notice = "检测到工作区或暂存区存在未提交改动，执行 --hard 前必须完成二次强确认。";
+        notice = "检测到工作区或暂存区存在未提交改动，执行硬重置前必须完成二次强确认。";
       } else if (
         normalized.code === "stale" ||
         normalized.code === "stale_state" ||
@@ -245,10 +249,10 @@
   {onClose}
 >
   {#if loading && !preview}
-    <p class="reset-loading" role="status"><span class="spinner"></span>正在读取重置预览…</p>
+    <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在读取重置预览…</p>
   {:else if preview}
     <div class="reset-body" data-reset-preview>
-      <dl class="reset-facts" aria-label="重置目标概览">
+      <dl class="modal-facts reset-facts" aria-label="重置目标概览">
         <div>
           <dt>当前分支</dt>
           <dd class="truncate" title={preview.branch ?? undefined}>{preview.branch ?? "（游离 HEAD）"}</dd>
@@ -278,13 +282,16 @@
           <span>{preview.note}</span>
         </div>
       {:else}
-        <section class="reset-section" aria-label="选择重置模式">
-          <div class="reset-mode-grid" role="radiogroup" aria-label="重置模式">
+        <section class="modal-section" aria-label="选择重置模式">
+          <div class="modal-section-head">
+            <h3 class="modal-section-title">重置方式</h3>
+          </div>
+          <div class="modal-choice-grid reset-mode-grid" role="radiogroup" aria-label="重置模式">
             {#each MODES as item (item.id)}
               <button
                 type="button"
                 role="radio"
-                class="reset-mode-card"
+                class="modal-choice-card reset-mode-card"
                 class:danger={item.id === "hard"}
                 aria-checked={mode === item.id}
                 data-reset-mode={item.id}
@@ -292,18 +299,18 @@
                 disabled={working}
                 onclick={() => selectMode(item.id)}
               >
-                <div class="reset-mode-head">
+                <div class="modal-choice-head">
                   <strong>{item.label}</strong>
-                  <code>{item.flag}</code>
+                  <span class="reset-mode-tag" class:danger={item.id === "hard"}>{item.tag}</span>
                 </div>
                 <span class="reset-mode-summary">{item.summary}</span>
-                <span class="reset-mode-detail">{item.detail}</span>
+                <span class="modal-choice-desc">{item.detail}</span>
               </button>
             {/each}
           </div>
         </section>
 
-        <section class="reset-impact" aria-label="工作区与暂存区影响" data-reset-impact={mode}>
+        <section class="modal-section reset-impact" aria-label="工作区与暂存区影响" data-reset-impact={mode}>
           <div class={`callout ${mode === "hard" && hasDirtyTracked ? "warn" : "info"}`} role="status">
             <Icon name={mode === "hard" && hasDirtyTracked ? "alert" : "info"} size={15} />
             <span>{modeImpactText(mode, preview)}</span>
@@ -347,7 +354,7 @@
           {/if}
         </section>
 
-        <section class="reset-commits" aria-label="受影响的提交">
+        <section class="modal-section reset-commits" aria-label="受影响的提交">
           <CommitBriefList
             label="重置后当前分支不再包含的提交"
             commits={preview.dropped}
@@ -370,21 +377,21 @@
   {/if}
 
   {#if confirmingDirtyHard && preview && mode === "hard"}
-    <div class="reset-hard-confirm" role="alert" data-reset-hard-confirm bind:this={confirmEl}>
-      <div class="reset-hard-confirm-head">
+    <div class="modal-risk-box reset-hard-confirm" role="alert" data-reset-hard-confirm bind:this={confirmEl}>
+      <div class="modal-risk-head">
         <Icon name="alert" size={16} />
         <strong>二次强确认：即将永久丢弃未提交的改动</strong>
       </div>
       <p>
         当前工作区或暂存区共有 <strong>{totalTrackedDirty}</strong> 处已跟踪未提交改动（已暂存 {preview.stagedCount}、未暂存 {preview.unstagedCount}）。
-        执行 <code>git reset --hard {shortOid(preview.target)}</code> 后，这些未提交内容将被立即丢弃且<strong>无法从操作记录（Reflog）找回</strong>。
+        硬重置到提交 <code>{shortOid(preview.target)}</code> 后，这些未提交内容将被立即丢弃且<strong>无法从操作记录找回</strong>。
       </p>
       <label class="reset-hard-ack">
         <input
           type="checkbox"
           class="checkbox"
           bind:checked={dirtyHardAck}
-          title={working ? BUSY_REASON : "勾选确认了解 --hard 将永久丢弃未提交改动"}
+          title={working ? BUSY_REASON : "勾选确认了解硬重置（--hard）将永久丢弃未提交改动"}
           disabled={working}
           data-reset-hard-ack
         />
@@ -458,14 +465,6 @@
 </Modal>
 
 <style>
-  .reset-loading {
-    display: flex;
-    align-items: center;
-    gap: var(--space-8);
-    padding: var(--space-16);
-    color: var(--fg-muted);
-    font-size: var(--text-sm);
-  }
   .reset-body {
     display: flex;
     flex-direction: column;
@@ -474,37 +473,8 @@
     overflow: auto;
     padding-right: var(--space-2);
   }
-  .reset-facts {
-    display: grid;
-    gap: var(--space-6);
-    margin: 0;
-    padding: var(--space-12);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
-    font-size: var(--text-xs);
-  }
-  .reset-facts > div {
-    display: grid;
-    grid-template-columns: 5.5em minmax(0, 1fr);
-    align-items: center;
-    gap: var(--space-8);
-  }
-  .reset-facts dt {
-    color: var(--fg-subtle);
-  }
-  .reset-facts dd {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-    min-width: 0;
-    margin: 0;
-    color: var(--fg);
-  }
   .reset-facts code {
     flex: none;
-    font-family: var(--mono);
-    font-size: var(--text-xs);
   }
   .reset-summary {
     flex: 1 1 auto;
@@ -517,59 +487,19 @@
     font-size: var(--text-xs);
   }
   .reset-mode-grid {
-    display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-8);
   }
-  .reset-mode-card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-    padding: var(--space-12);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius);
-    background: var(--surface);
-    color: var(--fg);
-    text-align: left;
-    cursor: pointer;
-    transition: var(--transition-interactive);
-  }
-  .reset-mode-card:hover:not(:disabled) {
-    border-color: var(--control-border-hover);
-    background: var(--hover);
-  }
-  .reset-mode-card[aria-checked="true"] {
-    border-color: var(--accent);
-    background: var(--accent-softer);
-    box-shadow: var(--focus-ring);
-  }
-  .reset-mode-card.danger[aria-checked="true"] {
-    border-color: var(--danger);
-    background: var(--danger-soft);
-  }
-  .reset-mode-card:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -1px;
-  }
-  .reset-mode-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-6);
-  }
-  .reset-mode-head strong {
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-  }
-  .reset-mode-head code {
-    padding: 0 var(--space-4);
-    border-radius: var(--radius-xs);
+  .reset-mode-tag {
+    flex: none;
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-pill);
     background: var(--surface-3);
     color: var(--fg-muted);
-    font-family: var(--mono);
     font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    line-height: 18px;
   }
-  .reset-mode-card.danger .reset-mode-head code {
+  .reset-mode-tag.danger {
     background: var(--danger-soft);
     color: var(--danger-text);
   }
@@ -577,17 +507,6 @@
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
     color: var(--fg);
-  }
-  .reset-mode-detail {
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
-    line-height: var(--leading-normal);
-  }
-  .reset-impact,
-  .reset-commits {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-8);
   }
   .reset-file-buckets {
     display: grid;
@@ -623,27 +542,11 @@
     color: var(--fg-subtle);
   }
   .reset-hard-confirm {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-8);
     margin-top: var(--space-12);
-    padding: var(--space-12);
-    border-radius: var(--radius);
-    background: var(--danger-soft);
-    border: 1px solid var(--danger);
-    color: var(--danger-text);
-    font-size: var(--text-sm);
   }
-  .reset-hard-confirm-head {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-  }
-  .reset-hard-confirm p {
-    margin: 0;
+  .reset-hard-confirm code {
+    font-family: var(--mono);
     font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--fg);
   }
   .reset-hard-ack {
     display: inline-flex;

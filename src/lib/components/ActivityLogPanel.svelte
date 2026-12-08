@@ -370,11 +370,11 @@
     onkeydown={onResizerKey}
   ></div>
 
-  <header class="activity-head">
+  <header class="activity-head" data-activity-header>
     <div class="activity-title">
       <Icon name="activity-log" size={13} />
-      <strong>Git 活动日志</strong>
-      <span class="activity-total">{entries.length} 条</span>
+      <strong>活动日志</strong>
+      <span class="activity-total" title={`当前仓库共 ${entries.length} 条记录`}>{entries.length}</span>
     </div>
 
     <div class="segmented activity-filters" role="group" aria-label="活动日志筛选">
@@ -383,19 +383,19 @@
         data-activity-filter="all"
         aria-pressed={filter === "all"}
         onclick={() => (filter = "all")}
-      >全部 ({entries.length})</button>
+      >全部 {entries.length}</button>
       <button
         type="button"
         data-activity-filter="write"
         aria-pressed={filter === "write"}
         onclick={() => (filter = "write")}
-      >仅写入 ({writeCount})</button>
+      >写入 {writeCount}</button>
       <button
         type="button"
         data-activity-filter="error"
         aria-pressed={filter === "error"}
         onclick={() => (filter = "error")}
-      >仅失败 ({errorCount})</button>
+      >失败 {errorCount}</button>
     </div>
 
     <label class="activity-search">
@@ -423,28 +423,32 @@
     <div class="activity-actions">
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="icon-btn sm"
         data-activity-refresh
         disabled={loading}
-        title="重新读取当前仓库的 Git 活动日志"
+        aria-label="刷新活动日志"
+        title={loading ? "正在读取活动日志…" : "刷新当前仓库的 Git 活动日志"}
         onclick={() => void refreshLog()}
-      ><Icon name="refresh" size={12} /><span>{loading ? "读取中…" : "刷新"}</span></button>
+      >{#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={13} />{/if}</button>
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="icon-btn sm"
         data-activity-copy-all
         disabled={filteredEntries.length === 0}
+        aria-label="复制诊断详情"
         title={filteredEntries.length === 0 ? "当前没有可复制的活动记录" : `复制当前显示的 ${filteredEntries.length} 条诊断详情`}
         onclick={() => copyDiagnostic(filteredEntries, `${filteredEntries.length} 条 Git 活动诊断详情`)}
-      ><Icon name="copy" size={12} /><span>复制诊断详情</span></button>
+      ><Icon name="copy" size={13} /></button>
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="icon-btn sm"
         data-activity-clear
         disabled={clearing || entries.length === 0}
-        title={entries.length === 0 ? "当前仓库没有活动记录" : "清空当前仓库的活动日志显示"}
+        aria-label="清空活动日志"
+        title={entries.length === 0 ? "当前仓库没有活动记录" : "清空当前仓库的活动日志"}
         onclick={() => void clearLog()}
-      ><Icon name="trash" size={12} /><span>清空</span></button>
+      ><Icon name="trash" size={13} /></button>
+      <span class="activity-actions-sep" aria-hidden="true"></span>
       <button
         type="button"
         class="icon-btn sm"
@@ -524,8 +528,8 @@
             {#if expanded}
               <div class="activity-detail" data-activity-detail={entry.id}>
                 <div class="activity-detail-section">
-                  <span class="activity-detail-label">脱敏参数数组</span>
-                  <div class="activity-args-list" role="list" aria-label="命令参数数组">
+                  <span class="activity-detail-label" title="已脱敏的 Git 命令参数">命令参数</span>
+                  <div class="activity-args-list" role="list" aria-label="命令参数">
                     <code class="activity-arg" role="listitem">git</code>
                     {#each entry.args as arg, index (index)}
                       <code class="activity-arg" role="listitem">{arg}</code>
@@ -534,13 +538,13 @@
                 </div>
                 {#if entry.stdoutExcerpt.trim()}
                   <div class="activity-detail-section">
-                    <span class="activity-detail-label">标准输出（截断摘要）</span>
+                    <span class="activity-detail-label">标准输出</span>
                     <pre class="activity-output">{entry.stdoutExcerpt}</pre>
                   </div>
                 {/if}
                 {#if entry.stderrExcerpt.trim()}
                   <div class="activity-detail-section">
-                    <span class="activity-detail-label">标准错误（截断摘要）</span>
+                    <span class="activity-detail-label">标准错误</span>
                     <pre class="activity-output stderr">{entry.stderrExcerpt}</pre>
                   </div>
                 {/if}
@@ -619,10 +623,11 @@
     display: flex;
     align-items: center;
     gap: var(--space-8);
-    min-height: 36px;
-    padding: var(--space-4) var(--space-8);
+    height: 36px;
+    padding: 0 var(--space-8);
     flex: none;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow: hidden;
     background: var(--surface-2);
     box-shadow: inset 0 -1px 0 var(--border);
     font-size: var(--text-xs);
@@ -632,11 +637,21 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-6);
+    flex: none;
     color: var(--fg);
     white-space: nowrap;
   }
   .activity-total {
-    color: var(--fg-subtle);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-pill);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .activity-filters {
@@ -652,9 +667,9 @@
     border: 1px solid var(--control-border);
     border-radius: var(--radius-sm);
     color: var(--fg-subtle);
-    min-width: 140px;
-    max-width: 240px;
-    flex: 0 1 200px;
+    min-width: 110px;
+    max-width: 220px;
+    flex: 1 1 150px;
   }
   .activity-search:focus-within {
     border-color: var(--focus);
@@ -672,7 +687,14 @@
   .activity-actions {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-4);
+    gap: var(--space-2);
+    flex: none;
+  }
+  .activity-actions-sep {
+    width: 1px;
+    height: 14px;
+    margin: 0 var(--space-2);
+    background: var(--border);
     flex: none;
   }
   .activity-body {

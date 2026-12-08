@@ -283,7 +283,7 @@ async function openHeadDetails(): Promise<HTMLElement> {
     return found;
   });
   await fireEvent.click(trigger);
-  return screen.findByRole("dialog", { name: "任务范围详情" });
+  return screen.findByRole("dialog", { name: /任务范围详情|审阅范围详情/ });
 }
 
 beforeEach(() => {
@@ -1216,6 +1216,8 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     });
 
     await fireEvent.contextMenu(diffLine, { clientX: 80, clientY: 60 });
+    const copySubmenuTrigger = await screen.findByRole("menuitem", { name: "复制" });
+    await fireEvent.click(copySubmenuTrigger);
     const copyPatchBtn = await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ });
     await fireEvent.click(copyPatchBtn);
 
@@ -1331,6 +1333,11 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     const sourceTerms = [...details.querySelectorAll("dt")].filter((dt) => dt.textContent?.trim() === "来源");
     expect(sourceTerms, "详情浮层内仅保留一处来源条目").toHaveLength(1);
     expect(details.textContent).toContain(WORKTREE);
+    expect(details.textContent).not.toContain("Cliora");
+    expect(workbench()!.querySelector(".review-head")?.getAttribute("aria-label")).toBe("本地审阅范围");
+    expect(workbench()!.querySelector(".review-head")?.textContent).not.toContain("任务净差异");
+    expect(workbench()!.querySelector(".review-progress")?.getAttribute("title")).not.toContain("Cliora");
+    expect(workbench()!.querySelector(".review-progress")?.getAttribute("aria-label")).toBe("已看 0 个，共 3 个文件");
   });
 
   it("R11（Finding #2）：SSH 远端仓库存在 Cliora 远程审查时，与本地独立审阅共存且可通过来源切换器切回远端 Cliora", async () => {

@@ -314,98 +314,100 @@
 
     {#if tab === "export"}
       <div class="patch-pane" role="tabpanel" aria-label="导出补丁" data-patch-panel="export">
-        <div class="patch-source-bar">
-          {#if exportCommitOids.length > 0}
-            <div class="segmented" role="group" aria-label="导出范围">
-              <button
-                type="button"
-                aria-pressed={exportKind === "commits"}
-                title={blocked ? BUSY_REASON : "导出所选提交的标准 format-patch 补丁"}
-                disabled={blocked}
-                onclick={() => {
-                  exportKind = "commits";
-                  exported = null;
-                }}
-              >
-                所选提交（{exportCommitOids.length}）
-              </button>
-              <button
-                type="button"
-                aria-pressed={exportKind === "worktree"}
-                title={blocked ? BUSY_REASON : "导出当前工作区未提交改动"}
-                disabled={blocked}
-                onclick={() => {
-                  exportKind = "worktree";
-                  exported = null;
-                }}
-              >
-                工作区改动
-              </button>
-            </div>
-          {/if}
-
-          {#if exportKind === "worktree"}
-            {#if exportPaths.length > 0}
-              <span class="chip" data-patch-export-paths>
-                已限定 {exportPaths.length} 个文件
+        <div class="modal-section-card patch-export-card">
+          <div class="patch-source-bar">
+            {#if exportCommitOids.length > 0}
+              <div class="segmented" role="group" aria-label="导出范围">
                 <button
                   type="button"
-                  class="patch-chip-clear"
-                  aria-label="改为导出全部工作区改动"
+                  aria-pressed={exportKind === "commits"}
+                  title={blocked ? BUSY_REASON : "导出所选提交的补丁（git format-patch）"}
+                  disabled={blocked}
                   onclick={() => {
-                    exportPaths = [];
+                    exportKind = "commits";
                     exported = null;
                   }}
                 >
-                  <Icon name="x" size={11} />
+                  所选提交（{exportCommitOids.length}）
                 </button>
-              </span>
-            {:else}
-              <span class="hint">范围：当前工作区全部改动</span>
+                <button
+                  type="button"
+                  aria-pressed={exportKind === "worktree"}
+                  title={blocked ? BUSY_REASON : "导出当前工作区未提交改动"}
+                  disabled={blocked}
+                  onclick={() => {
+                    exportKind = "worktree";
+                    exported = null;
+                  }}
+                >
+                  工作区改动
+                </button>
+              </div>
             {/if}
-            <label class="switch">
-              <input
-                type="checkbox"
-                bind:checked={exportStagedOnly}
-                title={blocked ? BUSY_REASON : "仅导出已暂存改动（--staged）"}
-                disabled={blocked}
-                onchange={() => (exported = null)}
-              />
-              <span>仅导出已暂存改动（--staged）</span>
-            </label>
-          {:else}
-            <span class="hint">
-              基于标准 format-patch 格式导出：
-              <code>{exportCommitOids.map((oid) => shortOid(oid)).join(", ")}</code>
-            </span>
-          {/if}
-        </div>
 
-        <div class="patch-export-actions">
-          <button
-            type="button"
-            class="btn btn-secondary"
-            title={blocked ? BUSY_REASON : "生成只读补丁文本预览"}
-            disabled={blocked}
-            onclick={() => void runExport(null)}
-          >
-            {#if working}<span class="spinner"></span>{:else}<Icon name="eye" size={14} />{/if}
-            生成补丁预览
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            title={blocked ? BUSY_REASON : "选择保存路径并导出为 .patch 文件"}
-            disabled={blocked}
-            onclick={() => void saveExportToFile()}
-          >
-            <Icon name="download" size={14} />导出为 .patch 文件…
-          </button>
-          {#if exported?.patchText}
-            <button type="button" class="btn btn-ghost" onclick={() => void copyExportedPatch()}>
-              <Icon name="copy" size={14} />复制补丁文本
+            {#if exportKind === "worktree"}
+              {#if exportPaths.length > 0}
+                <span class="chip" data-patch-export-paths>
+                  已限定 {exportPaths.length} 个文件
+                  <button
+                    type="button"
+                    class="patch-chip-clear"
+                    aria-label="改为导出全部工作区改动"
+                    onclick={() => {
+                      exportPaths = [];
+                      exported = null;
+                    }}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </span>
+              {:else}
+                <span class="hint">范围：当前工作区全部改动</span>
+              {/if}
+              <label class="switch" title={blocked ? BUSY_REASON : "仅导出已暂存的改动（git diff --staged）"}>
+                <input
+                  type="checkbox"
+                  bind:checked={exportStagedOnly}
+                  title={blocked ? BUSY_REASON : "仅导出已暂存的改动（git diff --staged）"}
+                  disabled={blocked}
+                  onchange={() => (exported = null)}
+                />
+                <span>仅导出已暂存改动</span>
+              </label>
+            {:else}
+              <span class="hint" title="使用标准补丁格式（git format-patch）导出所选提交">
+                将导出以下提交的补丁：
+                <code>{exportCommitOids.map((oid) => shortOid(oid)).join(", ")}</code>
+              </span>
+            {/if}
+          </div>
+
+          <div class="patch-export-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              title={blocked ? BUSY_REASON : "生成只读补丁文本预览"}
+              disabled={blocked}
+              onclick={() => void runExport(null)}
+            >
+              {#if working}<span class="spinner"></span>{:else}<Icon name="eye" size={14} />{/if}
+              生成补丁预览
             </button>
-          {/if}
+            <button
+              type="button"
+              class="btn btn-primary"
+              title={blocked ? BUSY_REASON : "选择保存路径并导出为 .patch 文件"}
+              disabled={blocked}
+              onclick={() => void saveExportToFile()}
+            >
+              <Icon name="download" size={14} />导出为 .patch 文件…
+            </button>
+            {#if exported?.patchText}
+              <button type="button" class="btn btn-ghost" onclick={() => void copyExportedPatch()}>
+                <Icon name="copy" size={14} />复制补丁文本
+              </button>
+            {/if}
+          </div>
         </div>
 
         {#if exportNotice}
@@ -422,9 +424,9 @@
         {/if}
 
         {#if exported}
-          <div class="patch-preview-box" data-patch-export-preview>
+          <div class="modal-section-card" data-patch-export-preview>
             <div class="patch-preview-head">
-              <span>补丁预览</span>
+              <span class="modal-section-title">补丁预览</span>
               <span class="spacer"></span>
               <span class="mono">{exported.fileCount} 个文件 · {formatBytes(exported.byteLen)}</span>
             </div>
@@ -447,7 +449,7 @@
           {#if loadedFilePath}
             <span class="patch-file-path truncate mono" title={loadedFilePath}>{loadedFilePath}</span>
           {:else}
-            <span class="hint">或直接在下方粘贴标准 Unified Diff / Patch 文本</span>
+            <span class="hint">或直接在下方粘贴补丁文本</span>
           {/if}
           <span class="spacer"></span>
           <button
@@ -486,11 +488,14 @@
         {/if}
 
         {#if preview}
-          <section class="patch-check" aria-label="补丁预检结果" data-patch-apply-preview>
+          <section class="modal-section-card" aria-label="补丁预检结果" data-patch-apply-preview>
             <div class="patch-check-head">
               <strong>预检结果</strong>
-              <span class={`chip ${preview.canApplyClean ? "ok" : preview.canApplyThreeWay ? "warn" : "danger"}`}>
-                {preview.canApplyClean ? "可干净应用" : preview.canApplyThreeWay ? "存在冲突（可尝试 --3way）" : "预检未通过"}
+              <span
+                class={`chip ${preview.canApplyClean ? "ok" : preview.canApplyThreeWay ? "warn" : "danger"}`}
+                title={!preview.canApplyClean && preview.canApplyThreeWay ? "可切换为三方合并回退（git apply --3way）" : undefined}
+              >
+                {preview.canApplyClean ? "可干净应用" : preview.canApplyThreeWay ? "存在冲突（可尝试三方合并）" : "预检未通过"}
               </span>
               <span class="spacer"></span>
               <span class="patch-stats mono">
@@ -523,42 +528,42 @@
               </ul>
             {/if}
 
-            <div class="patch-modes" role="radiogroup" aria-label="应用模式">
+            <div class="modal-choice-grid patch-modes" role="radiogroup" aria-label="应用模式">
               <button
                 type="button"
                 role="radio"
-                class="patch-mode-btn"
+                class="modal-choice-card patch-mode-btn"
                 aria-checked={applyMode === "worktree"}
                 disabled={working || !preview.canApplyClean}
-                title={preview.canApplyClean ? "将补丁改动应用到工作区文件" : "补丁无法干净应用到工作区，可改用 --3way 或先核对改动"}
+                title={preview.canApplyClean ? "将补丁改动应用到工作区文件" : "补丁无法干净应用到工作区，可改用三方合并回退（--3way）或先核对改动"}
                 onclick={() => (applyMode = "worktree")}
               >
-                <strong>仅应用到工作区</strong>
-                <span>不改动暂存区</span>
+                <div class="modal-choice-head"><strong>仅应用到工作区</strong></div>
+                <span class="modal-choice-desc">不改动暂存区</span>
               </button>
               <button
                 type="button"
                 role="radio"
-                class="patch-mode-btn"
+                class="modal-choice-card patch-mode-btn"
                 aria-checked={applyMode === "index"}
                 disabled={working || !preview.canApplyIndex}
                 title={preview.canApplyIndex ? "同步更新工作区与暂存区（git apply --index）" : "当前状态无法直接更新暂存区"}
                 onclick={() => (applyMode = "index")}
               >
-                <strong>应用并更新暂存区（--index）</strong>
-                <span>同时写入工作区与索引</span>
+                <div class="modal-choice-head"><strong>应用并更新暂存区</strong></div>
+                <span class="modal-choice-desc">同时写入工作区与暂存区</span>
               </button>
               <button
                 type="button"
                 role="radio"
-                class="patch-mode-btn"
+                class="modal-choice-card patch-mode-btn"
                 aria-checked={applyMode === "three-way"}
                 disabled={working || (!preview.canApplyThreeWay && !preview.canApplyClean)}
-                title="无法干净应用时回退三方合并，冲突将进入既有冲突解决流程"
+                title="无法干净应用时回退三方合并（git apply --3way），冲突将进入冲突解决流程"
                 onclick={() => (applyMode = "three-way")}
               >
-                <strong>允许三方合并回退（--3way）</strong>
-                <span>遇冲突时引导解决</span>
+                <div class="modal-choice-head"><strong>允许三方合并回退</strong></div>
+                <span class="modal-choice-desc">遇冲突时引导解决</span>
               </button>
             </div>
           </section>
@@ -610,7 +615,7 @@
           : !preview
             ? "请先点击「预检补丁」核对受影响文件"
             : !selectedModeAllowed
-              ? "当前应用模式预检未通过，请切换为 --3way 或检查补丁内容"
+              ? "当前应用模式预检未通过，请切换为三方合并回退或检查补丁内容"
               : undefined}
         disabled={blocked || !preview || !selectedModeAllowed}
         onclick={() => void confirmApply()}
@@ -680,16 +685,6 @@
     outline: 2px solid var(--focus);
     outline-offset: -1px;
   }
-  .patch-preview-box,
-  .patch-check {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-8);
-    padding: var(--space-12);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
-  }
   .patch-preview-head,
   .patch-check-head {
     display: flex;
@@ -757,43 +752,11 @@
     color: var(--del-fg);
   }
   .patch-modes {
-    display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--space-8);
   }
   .patch-mode-btn {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
     padding: var(--space-8) var(--space-12);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--fg);
-    text-align: left;
-    cursor: pointer;
-    transition: var(--transition-interactive);
-  }
-  .patch-mode-btn strong {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-semibold);
-  }
-  .patch-mode-btn span {
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
-  }
-  .patch-mode-btn[aria-checked="true"] {
-    border-color: var(--accent);
-    background: var(--accent-softer);
-    box-shadow: var(--focus-ring);
-  }
-  .patch-mode-btn:disabled {
-    opacity: var(--opacity-disabled);
-    cursor: not-allowed;
-  }
-  .patch-mode-btn:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -1px;
+    gap: var(--space-2);
   }
   @media (max-width: 780px) {
     .patch-modes {

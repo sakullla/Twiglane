@@ -104,9 +104,9 @@
   let goodTrimmed = $derived(goodRev.trim());
 
   let inputProblem = $derived.by((): string | null => {
-    if (!badTrimmed) return "请指定坏提交（Bad）。";
-    if (!goodTrimmed) return "请指定好提交（Good）。";
-    if (badTrimmed === goodTrimmed) return "好提交与坏提交不能相同，请选择更早的正常提交。";
+    if (!badTrimmed) return "请指定有问题的提交。";
+    if (!goodTrimmed) return "请指定正常的提交。";
+    if (badTrimmed === goodTrimmed) return "正常提交与有问题提交不能相同，请选择更早的正常提交。";
     return null;
   });
 
@@ -195,12 +195,12 @@
 </script>
 
 <Modal
-  title="开始二分排查（Bisect）"
+  title="开始二分排查"
   titleId="bisect-modal-title"
   icon="bisect"
   size="lg"
   task="bisect"
-  description="指定已知有问题的坏提交（Bad）与更早正常的提交（Good），Git 将二分检出候选提交定位首次引入回归的提交。"
+  description="指定已知有问题的提交与更早正常的提交，系统将通过二分检出候选提交定位首次引入回归的提交。"
   locked={working}
   lockedAction="启动二分排查"
   {returnFocus}
@@ -214,75 +214,77 @@
   {/if}
 
   <div class="bisect-form">
-    <div class="bisect-pair">
-      <label class="bisect-field">
-        <span class="bisect-field-head">
-          <span class="bisect-tag bad">坏提交（Bad）</span>
-          {#if opened.snapshot.branch.headOid && badTrimmed !== opened.snapshot.branch.headOid}
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs"
-              disabled={working}
-              title={working ? BUSY_REASON : "将坏提交设为当前 HEAD"}
-              onclick={() => { badRev = opened.snapshot.branch.headOid ?? "HEAD"; failure = null; }}
-            >设为当前 HEAD</button>
+    <div class="modal-section-card bisect-pair-card">
+      <div class="bisect-pair">
+        <label class="bisect-field">
+          <span class="bisect-field-head">
+            <span class="bisect-tag bad" title="对应 git bisect bad">有问题提交</span>
+            {#if opened.snapshot.branch.headOid && badTrimmed !== opened.snapshot.branch.headOid}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                disabled={working}
+                title={working ? BUSY_REASON : "将有问题提交设为当前 HEAD"}
+                onclick={() => { badRev = opened.snapshot.branch.headOid ?? "HEAD"; failure = null; }}
+              >设为当前提交</button>
+            {/if}
+          </span>
+          <input
+            class="input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="有问题提交"
+            placeholder="输入提交哈希、分支或 HEAD"
+            data-bisect-bad-input
+            disabled={working || Boolean(blocker)}
+            title={working ? BUSY_REASON : blocker ?? "输入已知有问题的提交标识（git bisect bad）"}
+            bind:value={badRev}
+            oninput={() => { failure = null; }}
+          />
+          {#if badCommit}
+            <span class="bisect-picked truncate" title={badCommit.summary}>
+              <code>{shortOid(badCommit.oid)}</code> {badCommit.summary}
+            </span>
           {/if}
-        </span>
-        <input
-          class="input"
-          type="text"
-          spellcheck="false"
-          autocomplete="off"
-          aria-label="坏提交（Bad）"
-          placeholder="输入提交哈希、分支或 HEAD"
-          data-bisect-bad-input
-          disabled={working || Boolean(blocker)}
-          title={working ? BUSY_REASON : blocker ?? "输入已知有问题的坏提交标识"}
-          bind:value={badRev}
-          oninput={() => { failure = null; }}
-        />
-        {#if badCommit}
-          <span class="bisect-picked truncate" title={badCommit.summary}>
-            <code>{shortOid(badCommit.oid)}</code> {badCommit.summary}
-          </span>
-        {/if}
-      </label>
+        </label>
 
-      <button
-        type="button"
-        class="icon-btn bisect-swap"
-        aria-label="互换好提交与坏提交"
-        title="互换好提交与坏提交"
-        disabled={working || Boolean(blocker)}
-        onclick={swapRefs}
-      >
-        <Icon name="swap" size={15} />
-      </button>
-
-      <label class="bisect-field">
-        <span class="bisect-field-head">
-          <span class="bisect-tag good">好提交（Good）</span>
-        </span>
-        <input
-          class="input"
-          type="text"
-          spellcheck="false"
-          autocomplete="off"
-          aria-label="好提交（Good）"
-          placeholder="选择下方历史提交或输入提交哈希 / 标签"
-          data-autofocus
-          data-bisect-good-input
+        <button
+          type="button"
+          class="icon-btn bisect-swap"
+          aria-label="互换正常提交与有问题提交"
+          title="互换正常提交与有问题提交"
           disabled={working || Boolean(blocker)}
-          title={working ? BUSY_REASON : blocker ?? "输入更早正常的提交标识"}
-          bind:value={goodRev}
-          oninput={() => { failure = null; }}
-        />
-        {#if goodCommit}
-          <span class="bisect-picked truncate" title={goodCommit.summary}>
-            <code>{shortOid(goodCommit.oid)}</code> {goodCommit.summary}
+          onclick={swapRefs}
+        >
+          <Icon name="swap" size={15} />
+        </button>
+
+        <label class="bisect-field">
+          <span class="bisect-field-head">
+            <span class="bisect-tag good" title="对应 git bisect good">正常提交</span>
           </span>
-        {/if}
-      </label>
+          <input
+            class="input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="正常提交"
+            placeholder="选择下方历史提交或输入提交哈希 / 标签"
+            data-autofocus
+            data-bisect-good-input
+            disabled={working || Boolean(blocker)}
+            title={working ? BUSY_REASON : blocker ?? "输入更早正常的提交标识（git bisect good）"}
+            bind:value={goodRev}
+            oninput={() => { failure = null; }}
+          />
+          {#if goodCommit}
+            <span class="bisect-picked truncate" title={goodCommit.summary}>
+              <code>{shortOid(goodCommit.oid)}</code> {goodCommit.summary}
+            </span>
+          {/if}
+        </label>
+      </div>
     </div>
 
     {#if inputProblem && !blocker && (badTrimmed || goodTrimmed)}
@@ -292,9 +294,9 @@
       </p>
     {/if}
 
-    <section class="bisect-picker" aria-label="从当前分支提交中选择">
-      <div class="bisect-picker-head">
-        <span>从近期提交中快速选取</span>
+    <section class="modal-section bisect-picker" aria-label="从当前分支提交中选择">
+      <div class="modal-section-head bisect-picker-head">
+        <span class="modal-section-title">从近期提交中快速选取</span>
         <input
           class="input bisect-filter"
           type="search"
@@ -306,14 +308,14 @@
         />
       </div>
       {#if loading && commits.length === 0}
-        <p class="bisect-empty" role="status"><span class="spinner"></span>正在读取当前分支提交…</p>
+        <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在读取当前分支提交…</p>
       {:else if loadError}
         <div class="callout warn" role="status">
           <Icon name="alert" size={14} />
           <span>读取提交列表失败（仍可手动输入提交标识）：{loadError}</span>
         </div>
       {:else if filteredCommits.length === 0}
-        <p class="bisect-empty">没有匹配的提交。</p>
+        <div class="modal-state"><p>没有匹配的提交。</p></div>
       {:else}
         <ul class="bisect-commit-list" aria-label="候选提交列表">
           {#each filteredCommits as commit (commit.oid)}
@@ -331,17 +333,17 @@
                   class={`btn btn-xs ${isBad ? "btn-danger" : "btn-ghost"}`}
                   aria-pressed={isBad}
                   disabled={working || Boolean(blocker)}
-                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为坏提交`}
+                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为有问题提交`}
                   onclick={() => { badRev = commit.oid; failure = null; }}
-                >设为坏</button>
+                >有问题</button>
                 <button
                   type="button"
                   class={`btn btn-xs ${isGood ? "btn-primary" : "btn-secondary"}`}
                   aria-pressed={isGood}
                   disabled={working || Boolean(blocker)}
-                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为好提交`}
+                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为正常提交`}
                   onclick={() => { goodRev = commit.oid; failure = null; }}
-                >设为好</button>
+                >正常</button>
               </div>
             </li>
           {/each}
@@ -513,18 +515,6 @@
     align-items: center;
     gap: var(--space-4);
     flex-shrink: 0;
-  }
-  .bisect-empty {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-6);
-    margin: 0;
-    padding: var(--space-16);
-    font-size: var(--text-xs);
-    color: var(--fg-subtle);
-    border-radius: var(--radius);
-    background: var(--surface-2);
   }
   @media (max-width: 640px) {
     .bisect-pair {

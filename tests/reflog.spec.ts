@@ -123,6 +123,7 @@ describe("操作记录 modal", () => {
     expect(reflogList).toHaveBeenCalledWith("/repo", 4, 1);
     expect(document.body.textContent).toContain("未提交的内容无法找回");
     expect(document.body.textContent).toContain("不会推送");
+    expect(document.querySelector(".reflog-footnote")?.textContent).not.toContain("reset --keep");
 
     const restoreButton = screen.getByRole("button", { name: /恢复到这一步/ });
     expect((restoreButton as HTMLButtonElement).disabled, "未选中时不能恢复").toBe(true);

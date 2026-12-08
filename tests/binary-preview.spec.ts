@@ -468,4 +468,44 @@ describe("R10：图片差异卷帘与洋葱皮对比", () => {
     await fireEvent.click(screen.getByRole("button", { name: "原始大小" }));
     expect(document.querySelector(".overlay-stage")?.classList.contains("original")).toBe(true);
   });
+
+  it("非图片二进制文件（压缩包 / PDF 等不支持叠加的类型）不渲染卷帘与洋葱皮按钮", async () => {
+    const archiveSources: PreviewSources = {
+      repository: "/repo",
+      old: { revision: "a".repeat(40), path: "bundle.zip" },
+      new: { revision: "b".repeat(40), path: "bundle.zip" },
+    };
+    filePreview.mockResolvedValue({
+      ...preview,
+      kind: "archive",
+      dataUrl: null,
+      entries: [{ name: "a.txt", size: 12, directory: false }],
+    });
+    const archiveView = render(BinaryPreview, { sources: archiveSources, generation: 1, disabled: false });
+    await screen.findByRole("list", { name: "改动前压缩包文件" });
+    expect(screen.queryByRole("button", { name: "卷帘" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "洋葱皮" })).toBeNull();
+    const region = screen.getByRole("region", { name: "文件内容预览" });
+    await fireEvent.keyDown(region, { key: "4" });
+    await fireEvent.keyDown(region, { key: "5" });
+    expect(document.querySelector(".overlay-compare")).toBeNull();
+    archiveView.unmount();
+
+    const pdfSources: PreviewSources = {
+      repository: "/repo",
+      old: { revision: "a".repeat(40), path: "spec.pdf" },
+      new: { revision: "b".repeat(40), path: "spec.pdf" },
+    };
+    filePreview.mockResolvedValue({
+      ...preview,
+      kind: "unsupported",
+      dataUrl: null,
+      entries: [],
+      message: "暂不支持预览此二进制文件。",
+    });
+    render(BinaryPreview, { sources: pdfSources, generation: 1, disabled: false });
+    await waitFor(() => expect(screen.getAllByText("暂不支持预览此二进制文件。")).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: "卷帘" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "洋葱皮" })).toBeNull();
+  });
 });

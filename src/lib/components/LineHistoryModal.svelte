@@ -308,9 +308,9 @@
   </div>
 
   {#snippet footer()}
-    <span class="hint">
+    <span class="hint" title="底层按行号区间追溯历史（git log -L）">
       <Icon name="info" size={13} />
-      <span>基于 git log -L 的只读演进视图，不修改工作区、暂存区或 HEAD。</span>
+      <span>只读行历史演进视图，不修改工作区、暂存区或当前分支。</span>
     </span>
     <span class="spacer"></span>
     <button type="button" class="btn btn-secondary" onclick={onClose}>关闭</button>
@@ -371,6 +371,8 @@
   }
   .lh-state {
     flex: 1;
+    border-radius: var(--radius);
+    background: var(--surface-2);
   }
   .lh-error-box {
     max-width: 560px;

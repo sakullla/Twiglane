@@ -526,9 +526,14 @@ describe("R11 本地独立审阅工作台与 Cliora 隔离", () => {
       ),
     );
 
-    // 两个文件都出现在目录里。
+    // 两个文件都出现在目录里，且本地审阅头部不残留 Cliora / 任务范围 / 任务净差异措辞。
     const list = await screen.findByRole("listbox", { name: "任务文件" });
     expect(list.querySelectorAll(".review-outline-row")).toHaveLength(2);
+    const head = document.querySelector(".review-head")!;
+    expect(head.getAttribute("aria-label")).toBe("本地审阅范围");
+    expect(head.textContent).not.toContain("任务净差异");
+    expect(head.querySelector(".review-progress")?.getAttribute("title")).not.toContain("Cliora");
+    expect(head.querySelector(".review-progress")?.getAttribute("aria-label")).toBe("已看 1 个，共 2 个文件");
 
     // 点击「仅看未审阅」后隐藏已审阅的 src/a.ts，仅留 src/b.ts。
     const filterBtn = document.querySelector<HTMLButtonElement>("[data-filter-unreviewed]")!;
@@ -1022,6 +1027,13 @@ describe("R12 ActivityLogPanel 与 StatusBar", () => {
     const detail = document.querySelector<HTMLElement>('[data-activity-detail="3"]')!;
     expect(detail.textContent).toContain("pre-commit hook rejected");
     expect(detail.textContent).toContain("feat: demo");
+    expect(detail.textContent).toContain("命令参数");
+    expect(detail.textContent).not.toContain("脱敏参数数组");
+    // 头部工具按钮收拢为单行紧凑图标按钮，适配 900px 窄窗。
+    expect(document.querySelector("[data-activity-header]")).toBeTruthy();
+    expect(document.querySelector<HTMLButtonElement>("[data-activity-refresh]")?.getAttribute("aria-label")).toBe("刷新活动日志");
+    expect(document.querySelector<HTMLButtonElement>("[data-activity-copy-all]")?.getAttribute("aria-label")).toBe("复制诊断详情");
+    expect(document.querySelector<HTMLButtonElement>("[data-activity-clear]")?.getAttribute("aria-label")).toBe("清空活动日志");
 
     // 关键字过滤。
     await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-activity-filter="all"]')!);

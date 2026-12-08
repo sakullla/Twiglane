@@ -53,13 +53,13 @@
   let writeDisabled = $derived(disabled || busyAction !== null || !canWrite);
   let writeDisabledTitle = $derived(
     !canWrite
-      ? "当前 SSH 远端组件版本过旧，请升级远端组件后再执行 Bisect 操作"
+      ? "当前 SSH 远端组件版本过旧，请升级远端组件后再执行二分排查操作"
       : disabled || busyAction !== null
         ? BUSY_REASON
         : undefined,
   );
   let remainingText = $derived.by(() => {
-    if (converged) return "已定位首个坏提交";
+    if (converged) return "已定位首个有问题提交";
     if (bisect.remainingSteps !== null && bisect.remainingSteps !== undefined) {
       const commitsPart =
         bisect.remainingCommits !== null && bisect.remainingCommits !== undefined
@@ -69,6 +69,16 @@
     }
     return bisect.statusNote || "二分排查进行中";
   });
+  let compactRemainingText = $derived.by(() => {
+    if (converged) return "已定位";
+    if (bisect.remainingSteps !== null && bisect.remainingSteps !== undefined) {
+      return `约剩 ${bisect.remainingSteps} 步`;
+    }
+    return bisect.statusNote || "进行中";
+  });
+  let statsTitle = $derived(
+    `${bisect.originalRef ? `原位置 ${bisect.originalRef} · ` : ""}正常 ${goodCount} · 有问题 ${badCount} · 跳过 ${skipCount}`,
+  );
 </script>
 
 {#if bisect.active}
@@ -77,37 +87,30 @@
     class:compact
     class:converged
     data-bisect-banner
+    data-bisect-compact={compact ? "true" : "false"}
     data-bisect-converged={converged ? "true" : "false"}
-    aria-label={converged ? "二分排查已定位首个坏提交" : "二分排查进行中"}
+    aria-label={converged ? "二分排查已定位首个有问题提交" : "二分排查进行中"}
   >
-    <div class="bisect-banner-top">
-      <span class="bisect-badge" class:converged>
-        <Icon name="bisect" size={13} />
-        <span>{converged ? "已找到首个坏提交" : "二分排查中"}</span>
-      </span>
-      {#if bisect.originalRef}
-        <span class="bisect-ref truncate" title={`开始前位置：${bisect.originalRef}`}>
-          原位置 <code>{bisect.originalRef}</code>
+    {#if compact}
+      <!-- 紧凑模式（左栏顶部）：清爽两行——第一行状态/待测提交/步数/定位，第二行操作按钮。 -->
+      <div class="bisect-compact-row" data-bisect-compact-row="info">
+        <span class="bisect-badge" class:converged title={statsTitle}>
+          <Icon name="bisect" size={12} />
+          <span>{converged ? "已定位" : "二分排查"}</span>
         </span>
-      {/if}
-      <span class="bisect-remaining truncate" data-bisect-remaining title={remainingText}>{remainingText}</span>
-    </div>
-
-    {#if converged && culpritOid}
-      <div class="bisect-commit-box culprit" data-bisect-culprit={culpritOid}>
-        <code class="bisect-oid">{shortOid(culpritOid)}</code>
-        <span class="bisect-summary truncate" title={bisect.culpritSummary ?? culpritOid}>
-          {bisect.culpritSummary || "（无提交说明）"}
-        </span>
-      </div>
-    {:else if bisect.currentOid}
-      <div class="bisect-commit-box" data-bisect-current={bisect.currentOid}>
-        <span class="bisect-current-label">当前待测</span>
-        <code class="bisect-oid">{shortOid(bisect.currentOid)}</code>
-        <span class="bisect-summary truncate" title={bisect.currentSummary ?? bisect.currentOid}>
-          {bisect.currentSummary || "（无提交说明）"}
-        </span>
-        {#if onRevealCommit}
+        {#if converged && culpritOid}
+          <span class="bisect-compact-commit" data-bisect-culprit={culpritOid} title={bisect.culpritSummary ?? culpritOid}>
+            <code class="bisect-oid">{shortOid(culpritOid)}</code>
+            <span class="bisect-summary truncate">{bisect.culpritSummary || "（无提交说明）"}</span>
+          </span>
+        {:else if bisect.currentOid}
+          <span class="bisect-compact-commit" data-bisect-current={bisect.currentOid} title={bisect.currentSummary ?? bisect.currentOid}>
+            <code class="bisect-oid">{shortOid(bisect.currentOid)}</code>
+            <span class="bisect-summary truncate">{bisect.currentSummary || "（无提交说明）"}</span>
+          </span>
+        {/if}
+        <span class="bisect-remaining truncate" data-bisect-remaining title={remainingText}>{compactRemainingText}</span>
+        {#if !converged && bisect.currentOid && onRevealCommit}
           <button
             type="button"
             class="btn btn-ghost btn-xs bisect-locate-btn"
@@ -117,22 +120,65 @@
           >定位</button>
         {/if}
       </div>
-    {/if}
+      <div class="sr-only" aria-label="二分排查进度统计" data-bisect-stats>
+        <span data-bisect-count-good={goodCount}>正常 {goodCount}</span>
+        <span data-bisect-count-bad={badCount}>有问题 {badCount}</span>
+        <span data-bisect-count-skip={skipCount}>跳过 {skipCount}</span>
+      </div>
+    {:else}
+      <div class="bisect-banner-top">
+        <span class="bisect-badge" class:converged>
+          <Icon name="bisect" size={13} />
+          <span>{converged ? "已定位问题提交" : "二分排查中"}</span>
+        </span>
+        {#if bisect.originalRef}
+          <span class="bisect-ref truncate" title={`开始前位置：${bisect.originalRef}`}>
+            原位置 <code>{bisect.originalRef}</code>
+          </span>
+        {/if}
+        <div class="bisect-stats" aria-label="二分排查进度统计" data-bisect-stats>
+          <span class="bisect-stat good" data-bisect-count-good={goodCount}>正常 {goodCount}</span>
+          <span class="bisect-stat bad" data-bisect-count-bad={badCount}>有问题 {badCount}</span>
+          <span class="bisect-stat skip" data-bisect-count-skip={skipCount}>跳过 {skipCount}</span>
+        </div>
+        <span class="bisect-remaining truncate" data-bisect-remaining title={remainingText}>{remainingText}</span>
+      </div>
 
-    <div class="bisect-stats" aria-label="二分排查进度统计" data-bisect-stats>
-      <span class="bisect-stat good" data-bisect-count-good={goodCount}>好 {goodCount}</span>
-      <span class="bisect-stat bad" data-bisect-count-bad={badCount}>坏 {badCount}</span>
-      <span class="bisect-stat skip" data-bisect-count-skip={skipCount}>跳过 {skipCount}</span>
-    </div>
+      {#if converged && culpritOid}
+        <div class="bisect-commit-box culprit" data-bisect-culprit={culpritOid}>
+          <code class="bisect-oid">{shortOid(culpritOid)}</code>
+          <span class="bisect-summary truncate" title={bisect.culpritSummary ?? culpritOid}>
+            {bisect.culpritSummary || "（无提交说明）"}
+          </span>
+        </div>
+      {:else if bisect.currentOid}
+        <div class="bisect-commit-box" data-bisect-current={bisect.currentOid}>
+          <span class="bisect-current-label">当前待测</span>
+          <code class="bisect-oid">{shortOid(bisect.currentOid)}</code>
+          <span class="bisect-summary truncate" title={bisect.currentSummary ?? bisect.currentOid}>
+            {bisect.currentSummary || "（无提交说明）"}
+          </span>
+          {#if onRevealCommit}
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs bisect-locate-btn"
+              data-bisect-reveal-current
+              title="在提交历史中定位当前待测提交"
+              onclick={() => onRevealCommit?.(bisect.currentOid!)}
+            >定位</button>
+          {/if}
+        </div>
+      {/if}
+    {/if}
 
     {#if !canWrite}
       <p class="bisect-readonly-note" role="status" data-bisect-readonly>
         <Icon name="info" size={13} />
-        <span>当前 SSH 远端组件版本过旧，仅支持只读查看 Bisect 状态，请升级远端组件后再标记或重置。</span>
+        <span>当前 SSH 远端组件版本过旧，仅支持只读查看二分排查状态，请升级远端组件后再操作。</span>
       </p>
     {/if}
 
-    <div class="bisect-actions">
+    <div class="bisect-actions" data-bisect-compact-row={compact ? "actions" : undefined}>
       {#if converged && culpritOid}
         {#if onRevealCommit}
           <button
@@ -141,7 +187,7 @@
             data-bisect-reveal
             onclick={() => onRevealCommit?.(culpritOid)}
           >
-            <Icon name="eye" size={12} />查看提交详情
+            <Icon name="eye" size={12} />{compact ? "查看提交" : "查看提交详情"}
           </button>
         {/if}
         <button
@@ -149,11 +195,11 @@
           class="btn btn-secondary btn-xs"
           data-bisect-action="reset"
           disabled={writeDisabled}
-          title={writeDisabledTitle ?? (bisect.originalRef ? `结束二分排查并回到 ${bisect.originalRef}` : "结束并重置回原分支")}
+          title={writeDisabledTitle ?? (bisect.originalRef ? `结束二分排查并回到 ${bisect.originalRef}` : "结束排查并回到原分支")}
           onclick={() => onReset?.(false)}
         >
           {#if busyAction === "reset"}<span class="spinner"></span>{:else}<Icon name="rotate-ccw" size={12} />{/if}
-          结束并重置回原分支
+          {compact ? "结束排查" : "结束排查并回原分支"}
         </button>
       {:else}
         <button
@@ -168,7 +214,7 @@
           }}
         >
           {#if busyAction === "good"}<span class="spinner"></span>{:else}<Icon name="check" size={12} />{/if}
-          好 (Good)
+          正常
         </button>
         <button
           type="button"
@@ -182,7 +228,7 @@
           }}
         >
           {#if busyAction === "bad"}<span class="spinner"></span>{:else}<Icon name="alert-circle" size={12} />{/if}
-          坏 (Bad)
+          有问题
         </button>
         <button
           type="button"
@@ -196,18 +242,18 @@
           }}
         >
           {#if busyAction === "skip"}<span class="spinner"></span>{:else}<Icon name="skip-forward" size={12} />{/if}
-          跳过 (Skip)
+          跳过
         </button>
         <button
           type="button"
-          class="btn btn-ghost btn-xs"
+          class="btn btn-ghost btn-xs bisect-btn-end"
           data-bisect-action="reset"
           disabled={writeDisabled}
           title={writeDisabledTitle ?? "结束二分排查并回到开始前的分支（git bisect reset）"}
           onclick={() => onReset?.(false)}
         >
           {#if busyAction === "reset"}<span class="spinner"></span>{:else}<Icon name="x" size={12} />{/if}
-          结束并重置
+          结束排查
         </button>
       {/if}
     </div>
@@ -264,8 +310,38 @@
     background: var(--danger-soft);
   }
   .bisect-banner.compact {
-    padding: var(--space-8);
+    gap: var(--space-4);
+    padding: var(--space-6) var(--space-8);
     border-radius: var(--radius-sm);
+  }
+  .bisect-compact-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    min-width: 0;
+  }
+  .bisect-compact-commit {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .bisect-banner.compact .bisect-summary {
+    font-size: var(--text-xs);
+  }
+  .bisect-banner.compact .bisect-remaining {
+    margin-left: 0;
+    flex-shrink: 1;
+    max-width: 11em;
+    font-size: var(--text-xs);
+  }
+  .bisect-banner.compact .bisect-actions {
+    gap: var(--space-4);
+    flex-wrap: nowrap;
+  }
+  .bisect-banner.compact .bisect-btn-end {
+    margin-left: auto;
   }
   .bisect-banner-top {
     display: flex;

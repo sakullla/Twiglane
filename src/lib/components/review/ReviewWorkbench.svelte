@@ -593,7 +593,7 @@
 
   let nav: FileNavState = $derived.by(() => {
     const index = rows.findIndex((row) => sameSelection(row, selected));
-    return fileNavState(rows, index, goToRow, "任务文件");
+    return fileNavState(rows, index, goToRow, localSession ? "审阅文件" : "任务文件");
   });
 
   $effect(() => {
@@ -826,7 +826,11 @@
       commentError = error instanceof Error ? error.message : "这条意见没有保存。";
       return;
     }
-    commentFeedback = editing ? `已保存对 ${placeOf(anchor)} 意见的修改。` : `已添加意见：${placeOf(anchor)}。只存在本窗口，没有发送。`;
+    commentFeedback = editing
+      ? `已保存对 ${placeOf(anchor)} 意见的修改。`
+      : localSession
+        ? `已添加意见：${placeOf(anchor)}。仅保存于本窗口。`
+        : `已添加意见：${placeOf(anchor)}。只存在本窗口，没有发送。`;
     resetDraft();
   }
 
@@ -987,7 +991,12 @@
     }
     if (target?.side === "old" && task && task.baselineOid !== "unborn") {
       const row = rowOf(path);
-      onBlameFile(row?.originalPath ?? path, task.baselineOid, target.no, `任务起点 ${shortOid(task.baselineOid)}`);
+      onBlameFile(
+        row?.originalPath ?? path,
+        task.baselineOid,
+        target.no,
+        localSession ? `审阅起点 ${shortOid(task.baselineOid)}` : `任务起点 ${shortOid(task.baselineOid)}`,
+      );
       return;
     }
     onBlameFile(path, null, target?.no ?? null, null);
@@ -1467,7 +1476,9 @@
         title: localSession ? "正在读取本地审阅范围" : "正在读取任务范围",
         message: localSession?.kind === "compare"
           ? "正在读取两个引用/提交之间的只读文件差异，仓库不会被修改。"
-          : "正在读取起点到当前工作区的最终结果，仓库不会被修改。",
+          : localSession
+            ? "正在读取当前工作区的只读改动差异，仓库不会被修改。"
+            : "正在读取起点到当前工作区的最终结果，仓库不会被修改。",
       };
     }
     if (task.empty) {
@@ -1499,13 +1510,21 @@
     if (!state) return null;
     switch (state.kind) {
       case "reading":
-        return "正在读取任务范围，读到后这里会列出文件。";
+        return localSession
+          ? "正在读取审阅范围，读到后这里会列出文件。"
+          : "正在读取任务范围，读到后这里会列出文件。";
       case "no-baseline":
-        return "没有任务范围，这里没有可列出的文件。";
+        return localSession
+          ? "没有可审阅的范围，这里没有可列出的文件。"
+          : "没有任务范围，这里没有可列出的文件。";
       case "empty":
-        return "这个任务没有净改动，这里没有可列出的文件。";
+        return localSession
+          ? "当前审阅范围没有文件改动，这里没有可列出的文件。"
+          : "这个任务没有净改动，这里没有可列出的文件。";
       default:
-        return "任务范围没有读到，这里没有可列出的文件；重新读取成功后会列出来。";
+        return localSession
+          ? "审阅范围没有读到，这里没有可列出的文件；重新读取成功后会列出来。"
+          : "任务范围没有读到，这里没有可列出的文件；重新读取成功后会列出来。";
     }
   });
   let progressRatio = $derived(reviewTotal > 0 ? Math.min(1, reviewReviewed / reviewTotal) : 0);
@@ -1513,7 +1532,7 @@
 </script>
 
 <!-- 后台重读不在界面上插提示或转圈：旧结果原地保留到新结果就绪，只用 aria-busy 告诉读屏。 -->
-<div class="task-detail review-workbench" aria-label="审查工作台" aria-busy={reading && task ? "true" : undefined} style:display={visible ? null : "none"}>
+<div class="task-detail review-workbench" aria-label={localSession ? "本地审阅工作台" : "审查工作台"} aria-busy={reading && task ? "true" : undefined} style:display={visible ? null : "none"}>
   <div
     class="task-split review-layout"
     class:queue-hidden={queueHidden}
@@ -1521,7 +1540,7 @@
     style={`--task-files:${taskFilesShown}px`}
     use:measureWidth
   >
-    <aside class="task-files review-side" aria-label="审查目录">
+    <aside class="task-files review-side" aria-label={localSession ? "审阅目录" : "审查目录"}>
       {@render paneHead?.()}
       {#if !block && task && !task.empty}
         <div class="review-queue" id="review-queue">
@@ -1547,15 +1566,15 @@
     <PaneResizer
       value={taskFilesShown}
       saved={taskFilesWidth}
-      label="调整任务文件栏宽度"
+      label={localSession ? "调整审阅文件栏宽度" : "调整任务文件栏宽度"}
       fit={(width) => fitTaskFilesWidth(width, taskSplitWidth)}
       onResize={(width) => (taskFilesWidth = width)}
       onCommit={saveTaskFilesWidth}
       reset={DEFAULT_TASK_FILES_WIDTH}
     />
     <div class="review-main">
-      <header class="review-head" aria-label="任务范围">
-          <h2 class="sr-only">任务净差异</h2>
+      <header class="review-head" aria-label={localSession ? "本地审阅范围" : "任务范围"}>
+          <h2 class="sr-only">{localSession ? "本地审阅差异" : "任务净差异"}</h2>
           {#if !block && task && !task.empty}
             <button
               type="button"
@@ -1580,8 +1599,8 @@
                 class="review-progress"
                 class:done={reviewTotal > 0 && reviewReviewed >= reviewTotal}
                 role="group"
-                aria-label={`已看 ${reviewReviewed} 个，共 ${reviewTotal} 个任务文件`}
-                title="已看只是你自己的阅读进度，不是批准，也不是送回意见或返回 Cliora 的前提"
+                aria-label={localSession ? `已看 ${reviewReviewed} 个，共 ${reviewTotal} 个文件` : `已看 ${reviewReviewed} 个，共 ${reviewTotal} 个任务文件`}
+                title={localSession ? "已看仅记录你自己的阅读进度，不会改动仓库文件" : "已看只是你自己的阅读进度，不是批准，也不是送回意见或返回 Cliora 的前提"}
               >
                 <span class="review-progress-bar" aria-hidden="true"><span style={`width:${Math.round(progressRatio * 100)}%`}></span></span>
                 <span class="review-progress-text">{progressText}</span>
@@ -1623,12 +1642,19 @@
             </button>
           {/if}
           {#if !block}
-          <ReviewPopover id="review-head-details" label="任务范围详情" text="详情" buttonClass="review-details-btn" title="起点与 HEAD、提交数、来源与会话 ID 等" alignEnd>
+          <ReviewPopover
+            id="review-head-details"
+            label={localSession ? "审阅范围详情" : "任务范围详情"}
+            text="详情"
+            buttonClass="review-details-btn"
+            title={localSession ? "查看审阅起点、目标与文件统计" : "起点与 HEAD、提交数、来源与会话 ID 等"}
+            alignEnd
+          >
             {#snippet children(close)}
               <dl class="review-facts">
                 {#if localSession}
                   <dt>来源</dt>
-                  <dd>本地独立审阅（{localSession.kind === "compare" ? "引用/提交范围对比" : "当前工作区改动"} · 不发送至 Cliora）</dd>
+                  <dd>本地独立审阅（{localSession.kind === "compare" ? "引用/提交范围对比" : "当前工作区改动"} · 仅本地只读）</dd>
                   <dt>范围</dt>
                   <dd>{localSession.label}</dd>
                 {/if}
@@ -1749,7 +1775,9 @@
                 active={detailActive}
                 {opened}
                 {rows}
-                countLabel={rows.length === files.length ? `${rows.length} 个任务文件` : `${rows.length} / ${files.length} 个任务文件`}
+                countLabel={localSession
+                  ? (rows.length === files.length ? `${rows.length} 个文件` : `${rows.length} / ${files.length} 个文件`)
+                  : (rows.length === files.length ? `${rows.length} 个任务文件` : `${rows.length} / ${files.length} 个任务文件`)}
                 focus={selected}
                 {focusNonce}
                 {nav}
@@ -1801,7 +1829,7 @@
           {:else if task}
             <div class="empty task-placeholder" role="status">
               <span class="empty-icon"><Icon name="search" size={22} /></span>
-              <strong>没有匹配“{query.trim()}”的任务文件</strong>
+              <strong>没有匹配“{query.trim()}”的{localSession ? "文件" : "任务文件"}</strong>
               <button type="button" class="btn btn-ghost btn-sm" onclick={() => (query = "")}>清除搜索</button>
             </div>
           {/if}

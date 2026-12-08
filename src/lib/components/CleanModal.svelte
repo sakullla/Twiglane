@@ -255,21 +255,21 @@
       <span>当前 SSH 远端组件版本过旧，缺少预览式清理未跟踪文件能力，请先升级远端组件。</span>
     </div>
   {:else}
-    <div class="clean-controls">
+    <div class="modal-section-card clean-controls">
       <div class="clean-toggles">
-        <label class="clean-toggle">
+        <label class="clean-toggle" title={working ? BUSY_REASON : "将未跟踪目录一并纳入预览与清理（git clean -d）"}>
           <input
             type="checkbox"
             class="checkbox"
             data-clean-directories
             checked={includeDirectories}
             disabled={working}
-            title={working ? BUSY_REASON : "是否将未跟踪目录一并纳入预览与清理"}
+            title={working ? BUSY_REASON : "是否将未跟踪目录一并纳入预览与清理（git clean -d）"}
             onchange={(event) => onOptionChange("directories", event.currentTarget.checked)}
           />
-          <span>包含未跟踪目录（<code>-d</code>）</span>
+          <span>包含未跟踪目录</span>
         </label>
-        <label class="clean-toggle">
+        <label class="clean-toggle" title={working ? BUSY_REASON : "将 .gitignore 规则忽略的文件一并纳入预览与清理"}>
           <input
             type="checkbox"
             class="checkbox"
@@ -279,7 +279,7 @@
             title={working ? BUSY_REASON : "是否将 .gitignore 忽略的文件一并纳入预览与清理"}
             onchange={(event) => onOptionChange("ignored", event.currentTarget.checked)}
           />
-          <span>包含已忽略文件（<code>.gitignore</code> 匹配）</span>
+          <span>包含已忽略文件</span>
         </label>
       </div>
 
@@ -304,7 +304,7 @@
     </div>
 
     {#if loading && !preview}
-      <p class="clean-loading" role="status"><span class="spinner"></span>正在预览可清理的未跟踪文件…</p>
+      <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在预览可清理的未跟踪文件…</p>
     {:else if previewError}
       <div class="callout error" role="alert" data-clean-preview-error>
         <Icon name="alert-circle" size={15} />
@@ -316,7 +316,7 @@
         </div>
       </div>
     {:else if preview}
-      <div class="clean-summary-bar" data-clean-summary>
+      <div class="modal-summary-strip clean-summary-bar" data-clean-summary>
         <span>
           {#if loading}
             <span class="spinner"></span>正在刷新预览…
@@ -336,12 +336,12 @@
       {/if}
 
       {#if entries.length === 0}
-        <div class="clean-empty" data-clean-empty>
+        <div class="modal-state" data-clean-empty>
           <Icon name="check-circle" size={18} />
           <p>当前选项下没有可清理的未跟踪文件。</p>
         </div>
       {:else if filteredEntries.length === 0}
-        <div class="clean-empty">
+        <div class="modal-state">
           <p>没有匹配「{query.trim()}」的待清理路径。</p>
         </div>
       {:else}
@@ -387,9 +387,12 @@
         </div>
       {/if}
 
-      <div class="clean-danger-note" role="note" data-clean-permanent-warning>
-        <Icon name="alert" size={15} />
-        <span>永久删除声明：已勾选的未跟踪文件与目录将被直接永久删除，<strong>无法从 Git 历史或临时保存（Stash）中恢复</strong>。取消不会删除任何文件。</span>
+      <div class="modal-risk-box clean-danger-note" role="note" data-clean-permanent-warning>
+        <div class="modal-risk-head">
+          <Icon name="alert" size={15} />
+          <span>永久删除声明</span>
+        </div>
+        <p>已勾选的未跟踪文件与目录将被直接永久删除，<strong>无法从 Git 历史或临时保存中恢复</strong>。取消不会删除任何文件。</p>
       </div>
     {/if}
   {/if}
@@ -435,10 +438,7 @@
 
 <style>
   .clean-controls {
-    display: flex;
-    flex-direction: column;
     gap: var(--space-8);
-    margin-bottom: var(--space-8);
   }
   .clean-toggles {
     display: flex;
@@ -453,10 +453,6 @@
     font-size: var(--text-sm);
     color: var(--fg);
     cursor: pointer;
-  }
-  .clean-toggle code {
-    font-family: var(--mono);
-    font-size: var(--text-xs);
   }
   .clean-filter-bar {
     display: flex;
@@ -475,21 +471,11 @@
     align-items: center;
     gap: var(--space-4);
   }
-  .clean-summary-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-8);
-    flex-wrap: wrap;
-    margin-bottom: var(--space-6);
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
-  }
   .clean-safe-hint {
     color: var(--fg-subtle);
   }
   .clean-list {
-    margin: 0 0 var(--space-8);
+    margin: 0;
     padding: 0;
     list-style: none;
     max-height: 250px;
@@ -549,22 +535,6 @@
     background: var(--danger-soft);
     color: var(--danger-text);
   }
-  .clean-loading,
-  .clean-empty {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-8);
-    margin: 0 0 var(--space-8);
-    padding: var(--space-24);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    color: var(--fg-subtle);
-    font-size: var(--text-sm);
-  }
-  .clean-empty p {
-    margin: 0;
-  }
   .clean-error-body,
   .clean-draft-body {
     display: flex;
@@ -584,14 +554,7 @@
     font-size: var(--text-xs);
   }
   .clean-danger-note {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--space-8);
+    gap: var(--space-4);
     padding: var(--space-8) var(--space-12);
-    border-radius: var(--radius);
-    background: var(--danger-soft);
-    color: var(--danger-text);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
   }
 </style>

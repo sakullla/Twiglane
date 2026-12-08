@@ -237,7 +237,7 @@
   icon="undo"
   size="md"
   task="quickUndo"
-  description="自动定位最近一次可回退的 HEAD 操作并安全恢复当前分支，不会推送到远程。"
+  description="自动定位最近一次可回退的操作记录并安全恢复当前分支，不会推送到远程。"
   locked={working}
   lockedAction="撤销"
   {returnFocus}
@@ -249,12 +249,12 @@
       <span>当前 SSH 远端组件版本过旧，缺少操作记录恢复能力，请先升级远端组件。</span>
     </div>
   {:else if loading && !preview && !localBlocker}
-    <p class="qu-loading" role="status"><span class="spinner"></span>正在读取最近一次 HEAD 操作…</p>
+    <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在读取最近一次操作记录…</p>
   {:else}
     <div class="qu-body" data-quick-undo-body>
       {#if latestEntry}
-        <section class="qu-card" aria-label="刚执行的操作" data-quick-undo-last>
-          <span class="qu-card-label">刚执行的操作</span>
+        <section class="modal-section-card" aria-label="刚执行的操作" data-quick-undo-last>
+          <span class="modal-section-title">刚执行的操作</span>
           <div class="qu-last-row">
             <span class="qu-action-badge">{actionLabel(latestEntry.action)}</span>
             <span class="qu-detail truncate" title={latestEntry.message}>{detailOf(latestEntry) || latestEntry.summary}</span>
@@ -269,7 +269,7 @@
           <span>{localBlocker}</span>
         </div>
       {:else if preview && targetEntry}
-        <dl class="qu-facts" aria-label="回退目标概览">
+        <dl class="modal-facts" aria-label="回退目标概览">
           <div>
             <dt>当前分支</dt>
             <dd class="truncate">{preview.branch ?? list?.branch ?? "（游离 HEAD）"}</dd>
@@ -295,9 +295,9 @@
             <span>{preview.note}</span>
           </div>
           {#if preview.localPaths.length > 0}
-            <ul class="qu-paths" aria-label="未提交的改动">
+            <ul class="modal-preview-list qu-paths" aria-label="未提交的改动">
               {#each preview.localPaths as path (path)}
-                <li class="truncate" title={path}><Icon name="file" size={12} /><span>{path}</span></li>
+                <li class="modal-preview-row truncate" title={path}><Icon name="file" size={12} /><span class="truncate">{path}</span></li>
               {/each}
             </ul>
           {/if}
@@ -321,9 +321,9 @@
         {/if}
       {/if}
 
-      <p class="qu-boundary" data-quick-undo-boundary>
+      <p class="qu-boundary" data-quick-undo-boundary title="底层使用 git reset --keep 安全移动当前分支">
         <Icon name="info" size={13} />
-        <span>恢复使用 <code>reset --keep</code>，仅移动当前分支且不会推送；已放弃的未提交工作区改动无法通过此入口找回。</span>
+        <span>恢复仅安全移动当前分支且不会推送；已放弃的未提交工作区改动无法通过此入口找回。</span>
       </p>
     </div>
   {/if}
@@ -368,34 +368,11 @@
 </Modal>
 
 <style>
-  .qu-loading {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-8);
-    padding: var(--space-24);
-    margin: 0;
-    color: var(--fg-subtle);
-    font-size: var(--text-sm);
-  }
   .qu-body {
     display: flex;
     flex-direction: column;
     gap: var(--space-12);
     min-width: 0;
-  }
-  .qu-card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-6);
-    padding: var(--space-8) var(--space-12);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
-  }
-  .qu-card-label {
-    font-size: var(--text-xs);
-    color: var(--fg-subtle);
   }
   .qu-last-row {
     display: flex;
@@ -426,37 +403,6 @@
     color: var(--fg-subtle);
     white-space: nowrap;
   }
-  .qu-facts {
-    display: grid;
-    gap: var(--space-4);
-    margin: 0;
-    padding: var(--space-8) var(--space-12);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    font-size: var(--text-xs);
-  }
-  .qu-facts > div {
-    display: grid;
-    grid-template-columns: 5.5em minmax(0, 1fr);
-    align-items: center;
-    gap: var(--space-8);
-  }
-  .qu-facts dt {
-    color: var(--fg-subtle);
-  }
-  .qu-facts dd {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-    min-width: 0;
-    margin: 0;
-    color: var(--fg);
-  }
-  .qu-facts code,
-  .qu-boundary code {
-    font-family: var(--mono);
-    font-size: var(--text-xs);
-  }
   .qu-target-summary {
     color: var(--fg-muted);
     min-width: 0;
@@ -467,25 +413,9 @@
     gap: var(--space-8);
   }
   .qu-paths {
-    margin: 0;
-    padding: var(--space-6) var(--space-8);
-    list-style: none;
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
     font-family: var(--mono);
-    font-size: var(--text-xs);
     color: var(--fg-muted);
     max-height: 140px;
-    overflow: auto;
-  }
-  .qu-paths li {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
   }
   .qu-boundary {
     display: flex;

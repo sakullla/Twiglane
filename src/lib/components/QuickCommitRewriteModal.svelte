@@ -389,7 +389,7 @@
   {onClose}
 >
   <div class="qcr-body">
-    <dl class="qcr-facts" aria-label="目标提交信息">
+    <dl class="modal-facts" aria-label="目标提交信息">
       <div>
         <dt>当前分支</dt>
         <dd class="truncate">{plan?.branch ?? opened.snapshot.branch.name ?? "（游离 HEAD）"}</dd>
@@ -412,7 +412,7 @@
     </dl>
 
     {#if loading && !effectiveBlocker && !ready}
-      <p class="qcr-loading" role="status"><span class="spinner"></span>正在校验提交是否可安全改写…</p>
+      <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在校验提交是否可安全改写…</p>
     {:else if effectiveBlocker}
       <div class="callout warn" role="alert" data-quick-rewrite-blocker={effectiveBlocker.kind}>
         <Icon name="alert" size={15} />
@@ -431,8 +431,8 @@
         </div>
       </div>
     {:else if isReword}
-      <label class="qcr-editor">
-        <span class="qcr-editor-label">完整提交说明</span>
+      <label class="modal-section qcr-editor">
+        <span class="modal-section-title">完整提交说明</span>
         <textarea
           class="textarea qcr-textarea"
           rows="6"
@@ -452,40 +452,41 @@
         </p>
       {/if}
     {:else}
-      <div class="callout warn" role="alert" data-quick-drop-warning>
-        <Icon name="alert" size={15} />
-        <span>
-          确认丢弃提交 <code>{shortOid(commit.oid)}</code>？该提交将从当前分支历史移除（未提交的工作区改动不受影响；被丢弃的提交仍可在操作记录中找回）。
-        </span>
+      <div class="modal-risk-box" role="alert" data-quick-drop-warning>
+        <div class="modal-risk-head">
+          <Icon name="alert" size={15} />
+          <span>确认丢弃提交 <code>{shortOid(commit.oid)}</code>？</span>
+        </div>
+        <p>该提交将从当前分支历史移除（未提交的工作区改动不受影响；被丢弃的提交仍可在操作记录中找回）。</p>
       </div>
       {#if detail && detail.files.length > 0}
-        <section class="qcr-impact" aria-label="该提交修改的文件">
-          <span class="qcr-impact-head">该提交修改了 {detail.files.length} 个文件</span>
-          <ul class="qcr-file-list">
+        <section class="modal-section" aria-label="该提交修改的文件">
+          <span class="modal-section-title">该提交修改了 {detail.files.length} 个文件</span>
+          <ul class="modal-preview-list qcr-file-list">
             {#each detail.files.slice(0, 8) as file (file.path)}
-              <li class="truncate" title={file.path}>
+              <li class="modal-preview-row truncate" title={file.path}>
                 <Icon name="file" size={12} />
-                <code>{file.path}</code>
+                <code class="truncate">{file.path}</code>
               </li>
             {/each}
             {#if detail.files.length > 8}
-              <li class="more">还有 {detail.files.length - 8} 个文件…</li>
+              <li class="modal-preview-row more">还有 {detail.files.length - 8} 个文件…</li>
             {/if}
           </ul>
         </section>
       {/if}
       {#if subsequentCommits.length > 0}
-        <section class="qcr-impact" aria-label="后续将重新应用的提交">
-          <span class="qcr-impact-head">后续将按顺序重新应用 {subsequentCommits.length} 个提交（若产生冲突将转入冲突解决）</span>
-          <ul class="qcr-commit-list">
+        <section class="modal-section" aria-label="后续将重新应用的提交">
+          <span class="modal-section-title">后续将按顺序重新应用 {subsequentCommits.length} 个提交（若产生冲突将转入冲突解决）</span>
+          <ul class="modal-preview-list qcr-commit-list">
             {#each subsequentCommits.slice(0, 5) as nextCommit (nextCommit.oid)}
-              <li class="truncate">
+              <li class="modal-preview-row truncate">
                 <code>{shortOid(nextCommit.oid)}</code>
-                <span>{nextCommit.summary}</span>
+                <span class="truncate">{nextCommit.summary}</span>
               </li>
             {/each}
             {#if subsequentCommits.length > 5}
-              <li class="more">还有 {subsequentCommits.length - 5} 个提交…</li>
+              <li class="modal-preview-row more">还有 {subsequentCommits.length - 5} 个提交…</li>
             {/if}
           </ul>
         </section>
@@ -529,33 +530,6 @@
     gap: var(--space-12);
     min-width: 0;
   }
-  .qcr-facts {
-    display: grid;
-    gap: var(--space-4);
-    margin: 0;
-    padding: var(--space-8) var(--space-12);
-    border-radius: var(--radius);
-    background: var(--surface-2);
-    font-size: var(--text-xs);
-  }
-  .qcr-facts > div {
-    display: grid;
-    grid-template-columns: 5.5em minmax(0, 1fr);
-    align-items: center;
-    gap: var(--space-8);
-  }
-  .qcr-facts dt {
-    color: var(--fg-subtle);
-  }
-  .qcr-facts dd {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-    min-width: 0;
-    margin: 0;
-    color: var(--fg);
-  }
-  .qcr-facts code,
   .qcr-file-list code,
   .qcr-commit-list code {
     font-family: var(--mono);
@@ -568,32 +542,12 @@
   .qcr-meta {
     color: var(--fg-muted);
   }
-  .qcr-loading {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-8);
-    margin: 0;
-    padding: var(--space-24);
-    color: var(--fg-subtle);
-    font-size: var(--text-sm);
-  }
   .qcr-blocker-body {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-8);
     min-width: 0;
-  }
-  .qcr-editor {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-6);
-  }
-  .qcr-editor-label {
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    color: var(--fg-muted);
   }
   .qcr-textarea {
     width: 100%;
@@ -611,37 +565,9 @@
     font-size: var(--text-xs);
     color: var(--fg-subtle);
   }
-  .qcr-impact {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-6);
-  }
-  .qcr-impact-head {
-    font-size: var(--text-xs);
-    color: var(--fg-subtle);
-  }
   .qcr-file-list,
   .qcr-commit-list {
-    margin: 0;
-    padding: var(--space-6) var(--space-8);
-    list-style: none;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
     max-height: 150px;
-    overflow: auto;
-  }
-  .qcr-file-list li,
-  .qcr-commit-list li {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-    min-width: 0;
   }
   .qcr-file-list .more,
   .qcr-commit-list .more {

@@ -66,6 +66,10 @@
   );
   let oldMissing = $derived(!sources.old || panes.old.result?.kind === "missing");
   let newMissing = $derived(!sources.new || panes.new.result?.kind === "missing");
+  /** 仅当至少一侧为图片时才渲染卷帘与洋葱皮模式按钮，避免在 PDF/压缩包等非图片二进制文件中展示灰显的图像对比模式。 */
+  let hasImageSide = $derived(
+    panes.old.result?.kind === "image" || panes.new.result?.kind === "image",
+  );
   let canImageOverlay = $derived(Boolean(sources.old && sources.new && oldImageReady && newImageReady));
   let overlayDisabledReason = $derived.by(() => {
     if (canImageOverlay) return "";
@@ -378,8 +382,10 @@
         {#if sources.old && sources.new}
           <button type="button" aria-pressed={mode === "compare"} title="并排比较（3）" onclick={() => (mode = "compare")}>并排比较</button>
         {/if}
-        <button type="button" aria-pressed={mode === "swipe"} title={canImageOverlay ? "卷帘滑块对比（4）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "swipe")}>卷帘</button>
-        <button type="button" aria-pressed={mode === "onion"} title={canImageOverlay ? "洋葱皮透明度对比（5）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "onion")}>洋葱皮</button>
+        {#if hasImageSide}
+          <button type="button" aria-pressed={mode === "swipe"} title={canImageOverlay ? "卷帘滑块对比（4）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "swipe")}>卷帘</button>
+          <button type="button" aria-pressed={mode === "onion"} title={canImageOverlay ? "洋葱皮透明度对比（5）" : overlayDisabledReason} disabled={!canImageOverlay} onclick={() => (mode = "onion")}>洋葱皮</button>
+        {/if}
       </div>
     {:else}
       <span class="preview-current" title={sources.new?.path ?? ""}>当前文件</span>

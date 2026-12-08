@@ -118,6 +118,10 @@ describe("R3 BisectModal 启动向导", () => {
 
     const list = await screen.findByRole("list", { name: "候选提交列表" });
     expect(list.textContent).toContain("feat: broken change");
+    expect(screen.getByRole("heading", { name: "开始二分排查" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("（Bisect）");
+    expect(document.body.textContent).not.toContain("（Bad）");
+    expect(document.body.textContent).not.toContain("（Good）");
 
     const badInput = document.querySelector("[data-bisect-bad-input]") as HTMLInputElement;
     expect(badInput.value).toBe(C4);
@@ -216,10 +220,15 @@ describe("R3 BisectBanner 进度横幅与 MergeBanner 互斥", () => {
     const banner = document.querySelector("[data-bisect-banner]") as HTMLElement;
     expect(banner.textContent).toContain("3333333");
     expect(banner.textContent).toContain("feat: middle");
-    expect(banner.textContent).toContain("好 2");
-    expect(banner.textContent).toContain("坏 1");
+    expect(banner.textContent).toContain("正常 2");
+    expect(banner.textContent).toContain("有问题 1");
     expect(banner.textContent).toContain("跳过 1");
     expect(banner.textContent).toContain("约剩 1 步");
+    expect(banner.querySelector('[data-bisect-action="good"]')?.textContent?.trim()).toBe("正常");
+    expect(banner.querySelector('[data-bisect-action="bad"]')?.textContent?.trim()).toBe("有问题");
+    expect(banner.querySelector('[data-bisect-action="skip"]')?.textContent?.trim()).toBe("跳过");
+    expect(banner.querySelector('[data-bisect-action="reset"]')?.textContent?.trim()).toBe("结束排查");
+    expect(banner.textContent).not.toMatch(/\(Good\)|\(Bad\)|\(Skip\)|\bBisect\b/);
 
     await fireEvent.click(banner.querySelector('[data-bisect-action="good"]') as HTMLButtonElement);
     await fireEvent.click(banner.querySelector('[data-bisect-action="bad"]') as HTMLButtonElement);
@@ -276,8 +285,36 @@ describe("R3 BisectBanner 进度横幅与 MergeBanner 互斥", () => {
       onReset,
     });
     expect(document.querySelector("[data-bisect-readonly]")?.textContent).toContain("升级远端组件");
+    expect(document.querySelector("[data-bisect-readonly]")?.textContent).not.toContain("Bisect");
     expect((document.querySelector('[data-bisect-action="good"]') as HTMLButtonElement).disabled).toBe(true);
     expect((document.querySelector('[data-bisect-action="reset"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("紧凑模式压缩为两行并去除中英混排（正常/有问题/跳过/结束排查）", async () => {
+    const onMark = vi.fn();
+    const onReset = vi.fn();
+    const onRevealCommit = vi.fn();
+
+    render(BisectBanner, {
+      state: makeBisectState(),
+      compact: true,
+      onMark,
+      onReset,
+      onRevealCommit,
+    });
+
+    const banner = document.querySelector('[data-bisect-banner][data-bisect-compact="true"]') as HTMLElement;
+    expect(banner).toBeTruthy();
+    expect(banner.querySelectorAll("[data-bisect-compact-row]")).toHaveLength(2);
+    expect(banner.querySelector(".bisect-commit-box")).toBeNull();
+    expect(banner.querySelector('[data-bisect-action="good"]')?.textContent?.trim()).toBe("正常");
+    expect(banner.querySelector('[data-bisect-action="bad"]')?.textContent?.trim()).toBe("有问题");
+    expect(banner.querySelector('[data-bisect-action="skip"]')?.textContent?.trim()).toBe("跳过");
+    expect(banner.querySelector('[data-bisect-action="reset"]')?.textContent?.trim()).toBe("结束排查");
+    expect(banner.textContent).not.toMatch(/\(Good\)|\(Bad\)|\(Skip\)|\bBisect\b/);
+
+    await fireEvent.click(banner.querySelector("[data-bisect-reveal-current]") as HTMLButtonElement);
+    expect(onRevealCommit).toHaveBeenCalledWith(C3);
   });
 
   it("MergeBanner 在 operation === 'bisect' 时返回 null 且不渲染，避免与 BisectBanner 冲突重复", () => {

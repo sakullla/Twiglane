@@ -150,7 +150,9 @@ describe("R5 QuickUndoModal 快捷撤销上一步 HEAD 操作", () => {
 
     await waitFor(() => expect(api.reflogRestorePreview).toHaveBeenCalledWith("/repo", C1, 5, 1));
     expect(document.querySelector("[data-quick-undo-last]")?.textContent).toContain("feat: second");
-    expect(document.querySelector("[data-quick-undo-boundary]")?.textContent).toContain("未提交工作区改动无法通过此入口找回");
+    const boundaryText = document.querySelector("[data-quick-undo-boundary]")?.textContent ?? "";
+    expect(boundaryText).toContain("未提交工作区改动无法通过此入口找回");
+    expect(boundaryText).not.toContain("reset --keep");
 
     const submitBtn = document.querySelector("[data-quick-undo-submit]") as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(false);

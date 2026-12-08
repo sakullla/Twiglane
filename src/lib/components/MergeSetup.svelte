@@ -188,7 +188,7 @@
         : `开始后会把 ${preview.source} 的净改动汇总到 ${preview.target} 的暂存区，不会自动创建提交，也不会推送。`;
     }
     if (ffOnly && mode === "ff-only") return `开始后会把 ${preview.target} 直接快进到 ${preview.source}，不产生合并记录，也不会推送。`;
-    if (ffOnly && mode === "merge") return `开始后会以 --no-ff 强制创建保留双父节点的合并提交，不会推送。`;
+    if (ffOnly && mode === "merge") return `开始后会强制创建保留双父节点的合并提交，不会推送。`;
     if (preview.conflictCheck === "conflicts") {
       return `开始后逐处解决 ${preview.conflictPaths.length} 个文件里的冲突，全部解决后才能完成。`;
     }
@@ -437,11 +437,11 @@
               role="radio"
               aria-checked={mode === "merge"}
               data-merge-mode="merge"
-              title={blocked ? BUSY_REASON : "强制创建保留双父节点的合并提交（--no-ff）"}
+              title={blocked ? BUSY_REASON : "强制创建保留双父节点的合并提交（git merge --no-ff）"}
               disabled={blocked}
               onclick={() => onMode("merge")}
             >
-              强制创建合并提交（--no-ff）
+              强制创建合并提交
             </button>
           {:else}
             <button type="button" role="radio" aria-checked={mode === "merge"} data-pull-option="merge" data-merge-mode="merge" title={blocked ? BUSY_REASON : "保留两边的历史，多一条合并记录"} disabled={blocked} onclick={() => onMode("merge")}>
@@ -458,11 +458,11 @@
             role="radio"
             aria-checked={mode === "squash"}
             data-merge-mode="squash"
-            title={blocked ? BUSY_REASON : "将来源分支的净改动汇总到当前分支的暂存区，不自动创建提交，也不记录合并父指针"}
+            title={blocked ? BUSY_REASON : "压缩合并（Squash）：将来源分支的净改动汇总到当前分支的暂存区，不自动创建提交，也不记录合并父指针"}
             disabled={blocked}
             onclick={() => onMode("squash")}
           >
-            压缩合并（Squash）
+            压缩合并
           </button>
         </div>
         {#if mode === "ff-only" && ffOnly}
@@ -611,6 +611,7 @@
   .ms-seg { flex: none; display: inline-flex; padding: 2px; border-radius: var(--radius); background: var(--surface-3); }
   .ms-seg button { display: inline-flex; align-items: center; height: 26px; padding: 0 var(--space-12); border-radius: var(--radius-sm); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
   .ms-seg button:hover:not(:disabled) { color: var(--fg); }
+  .ms-seg button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .ms-seg button[aria-checked="true"] { background: var(--surface); color: var(--fg); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border); }
   .ms-seg button:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
   .ms-seg .merge-mode-tag { line-height: 16px; }

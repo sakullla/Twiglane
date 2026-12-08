@@ -247,14 +247,14 @@
 >
   <div class="cw-diff-shell" data-commit-worktree-diff>
     {#if remoteUnsupported}
-      <div class="empty compact" role="status" data-cw-remote-unsupported>
+      <div class="empty compact cw-diff-state" role="status" data-cw-remote-unsupported>
         <span class="empty-icon warn"><Icon name="alert" size={22} /></span>
         <strong>当前远端组件不支持与工作区对比</strong>
-        <p>该 SSH 远端主机的远端组件版本较旧，缺少 commitWorktreeFileDiff 能力。请在设置中升级远端组件后重试。</p>
+        <p>该 SSH 远端主机的远端组件版本较旧，暂不支持历史提交与工作区直接对比。请在设置中升级远端组件后重试。</p>
       </div>
     {:else if noDiff}
       <div
-        class="empty compact"
+        class="empty compact cw-diff-state"
         role="status"
         data-cw-identical={missingSide ? undefined : ""}
         data-cw-missing={missingSide ? "" : undefined}
@@ -330,5 +330,11 @@
     flex: 1 1 auto;
     min-height: 0;
     min-width: 0;
+  }
+  .cw-diff-state {
+    flex: 1 1 auto;
+    margin: var(--space-16);
+    border-radius: var(--radius);
+    background: var(--surface-2);
   }
 </style>

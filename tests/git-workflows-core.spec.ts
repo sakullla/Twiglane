@@ -52,6 +52,8 @@ const mocks = vi.hoisted(() => ({
   revealPath: vi.fn(),
   pickPatchFile: vi.fn(),
   savePatchFile: vi.fn(),
+  commitWorktreeFileDiff: vi.fn(),
+  remoteHasCapability: vi.fn(() => true),
 }));
 
 vi.mock("../src/lib/api", () => ({
@@ -74,6 +76,7 @@ vi.mock("../src/lib/api", () => ({
     blameView: mocks.blameView,
     commitDetail: mocks.commitDetail,
     commitFileDiff: mocks.commitFileDiff,
+    commitWorktreeFileDiff: mocks.commitWorktreeFileDiff,
     repositoryFileContent: mocks.repositoryFileContent,
     repositoryEditSnapshot: mocks.repositoryEditSnapshot,
     repositoryEditSave: mocks.repositoryEditSave,
@@ -90,6 +93,7 @@ vi.mock("../src/lib/api", () => ({
   },
   pickPatchFile: mocks.pickPatchFile,
   savePatchFile: mocks.savePatchFile,
+  remoteHasCapability: mocks.remoteHasCapability,
 }));
 
 vi.mock("../src/lib/syntax/client", () => ({
@@ -106,6 +110,8 @@ import DiffView from "../src/lib/components/DiffView.svelte";
 import FileContent from "../src/lib/components/FileContent.svelte";
 import BlamePane from "../src/lib/components/BlamePane.svelte";
 import ConflictResolver from "../src/lib/components/ConflictResolver.svelte";
+import CommitWorktreeDiffModal from "../src/lib/components/CommitWorktreeDiffModal.svelte";
+import MergeSetup from "../src/lib/components/MergeSetup.svelte";
 
 const OID_HEAD = "a".repeat(40);
 const OID_TARGET = "b".repeat(40);
@@ -239,6 +245,7 @@ beforeEach(() => {
   localStorage.clear();
   for (const fn of Object.values(mocks)) fn.mockReset();
   mocks.cancelDocumentResources.mockResolvedValue(undefined);
+  mocks.remoteHasCapability.mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -281,7 +288,12 @@ describe("R1 ResetModal：受保护任意提交重置", () => {
     expect(screen.getAllByText("feat: latest").length).toBeGreaterThan(0);
     expect(screen.getByText("scratch.tmp")).toBeTruthy();
 
-    // 切换到 --soft 模式并执行。
+    // 模式卡主标签不裸露 --soft / --mixed / --hard，仅保留于 tooltip 供参考。
+    const modeGroup = screen.getByRole("radiogroup", { name: "重置模式" });
+    expect(modeGroup.textContent).not.toMatch(/--soft|--mixed|--hard/);
+    expect(document.querySelector('[data-reset-mode="soft"]')?.getAttribute("title")).toContain("--soft");
+
+    // 切换到软重置模式并执行。
     await fireEvent.click(document.querySelector('[data-reset-mode="soft"]')!);
     expect(document.querySelector('[data-reset-impact="soft"]')).toBeTruthy();
 
@@ -332,6 +344,7 @@ describe("R1 ResetModal：受保护任意提交重置", () => {
 
     const confirmBox = document.querySelector("[data-reset-hard-confirm]")!;
     expect(confirmBox).toBeTruthy();
+    expect(confirmBox.textContent).not.toContain("--hard");
     const finalBtn = document.querySelector<HTMLButtonElement>("[data-reset-hard-submit]")!;
     expect(finalBtn.disabled).toBe(true);
 
@@ -378,7 +391,7 @@ describe("R1 ResetModal：受保护任意提交重置", () => {
     await fireEvent.click(screen.getByRole("button", { name: "确认硬重置到 bbbbbbb" }));
 
     await waitFor(() => expect(document.querySelector("[data-reset-hard-confirm]")).toBeTruthy());
-    expect(screen.getByText(/执行 --hard 前必须完成二次强确认/)).toBeTruthy();
+    expect(screen.getByText(/执行硬重置前必须完成二次强确认/)).toBeTruthy();
     expect(mocks.resetPreview).toHaveBeenCalledTimes(2);
   });
 
@@ -606,7 +619,9 @@ describe("R3 Stash 进阶能力与文件列表批量入口", () => {
     });
 
     await screen.findByText("WIP on main: feature work");
-    await fireEvent.click(screen.getByRole("button", { name: /新建分支/ }));
+    const moreBtn = document.querySelector<HTMLButtonElement>("[data-stash-more]")!;
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /从此记录新建分支/ }));
     const dialog = await screen.findByRole("dialog", { name: /从临时保存新建分支/ });
     const nameInput = within(dialog).getByLabelText("新分支名称");
 
@@ -739,6 +754,7 @@ describe("R5 选中行历史弹窗与多入口触发", () => {
     );
     expect(await screen.findByText("refactor: extract helper")).toBeTruthy();
     expect(screen.getByText("路径 src/legacy.ts")).toBeTruthy();
+    expect(document.querySelector(".modal-foot")?.textContent).not.toContain("git log -L");
 
     // 修改行号区间重新查询。
     await fireEvent.input(screen.getByLabelText("起始行号"), { target: { value: "20" } });
@@ -841,7 +857,7 @@ describe("R5 选中行历史弹窗与多入口触发", () => {
     expect(onOpenExternalDiff).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(moreBtn);
-    await fireEvent.click(await screen.findByRole("option", { name: /在外部编辑器打开/ }));
+    await fireEvent.click(await screen.findByRole("option", { name: /在外部编辑器中打开/ }));
     expect(onOpenExternalEditor).toHaveBeenCalledTimes(1);
   });
 
@@ -885,7 +901,7 @@ describe("R5 选中行历史弹窗与多入口触发", () => {
 
     await fireEvent.contextMenu(line2.closest(".file-line, .code-line, .fc-row") ?? line2);
     const menu2 = await screen.findByRole("menu");
-    await fireEvent.click(within(menu2).getByRole("menuitem", { name: "在外部编辑器打开" }));
+    await fireEvent.click(within(menu2).getByRole("menuitem", { name: "在外部编辑器中打开" }));
     expect(onOpenExternalEditor).toHaveBeenCalledWith("src/app.ts", 2);
   });
 
@@ -976,6 +992,8 @@ describe("R7 PatchModal：补丁导出与预检应用", () => {
     });
 
     expect(document.querySelector("[data-patch-export-paths]")).toBeTruthy();
+    expect(document.querySelector('[data-patch-panel="export"]')?.textContent).not.toContain("--staged");
+    expect(document.querySelector('[data-patch-panel="export"]')?.textContent).not.toContain("format-patch");
     await fireEvent.click(screen.getByRole("button", { name: /生成补丁预览/ }));
     await waitFor(() =>
       expect(mocks.exportPatch).toHaveBeenCalledWith("/repo", { kind: "worktree", paths: ["src/a.ts"] }, null, 4, 40),
@@ -1040,6 +1058,9 @@ describe("R7 PatchModal：补丁导出与预检应用", () => {
     // 选择本机 .patch 文件后自动预检，因无法干净应用自动切到 three-way 模式。
     await fireEvent.click(screen.getByRole("button", { name: /选择 \.patch \/ \.diff 文件/ }));
     await waitFor(() => expect(mocks.applyPatchPreview).toHaveBeenCalled());
+    const modeGroup = screen.getByRole("radiogroup", { name: "应用模式" });
+    expect(modeGroup.textContent).not.toContain("--index");
+    expect(modeGroup.textContent).not.toContain("--3way");
     const threeWayBtn = screen.getByRole("radio", { name: /允许三方合并回退/ });
     expect(threeWayBtn.getAttribute("aria-checked")).toBe("true");
     expect(applyBtn.disabled).toBe(false);
@@ -1152,5 +1173,90 @@ describe("R9 ConflictResolver 外部合并工具入口", () => {
     expect(btn).toBeTruthy();
     await fireEvent.click(btn);
     expect(onOpenExternalMerge).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("R5 & R6 近期弹窗人话文案与内部名清理", () => {
+  it("CommitWorktreeDiffModal 旧版 SSH 远端降级提示不暴露内部 RPC 名 commitWorktreeFileDiff", () => {
+    mocks.remoteHasCapability.mockReturnValue(false);
+    render(CommitWorktreeDiffModal, {
+      props: {
+        opened: {
+          ...makeOpened(),
+          summary: { name: "remote", path: "ssh://host1/srv/repo" },
+        },
+        commitOid: OID_HEAD,
+        commitSummary: "feat: demo",
+        relativePath: "src/app.ts",
+        nextId: () => 50,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+    const unsupported = document.querySelector("[data-cw-remote-unsupported]")!;
+    expect(unsupported).toBeTruthy();
+    expect(unsupported.textContent).toContain("升级远端组件");
+    expect(unsupported.textContent).not.toContain("commitWorktreeFileDiff");
+    expect(mocks.commitWorktreeFileDiff).not.toHaveBeenCalled();
+  });
+
+  it("MergeSetup 合并方式主标签不裸露 --no-ff 与 Squash，且保留提示说明", () => {
+    render(MergeSetup, {
+      props: {
+        opened: makeOpened(),
+        nextId: () => 51,
+        onGeneration: vi.fn(),
+        onFailure: vi.fn(),
+        branches: [
+          { name: "main", remote: false, current: true, upstream: null, worktree: null },
+          { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+        ],
+        current: "main",
+        source: "feature",
+        target: "main",
+        mode: "merge",
+        message: "Merge branch 'feature'",
+        preview: {
+          generation: 4,
+          source: "feature",
+          target: "main",
+          headOid: OID_HEAD,
+          dirty: false,
+          localPaths: [],
+          canStart: true,
+          operation: "none",
+          note: "可以直接快进。",
+          current: "main",
+          needsSwitch: false,
+          incoming: 2,
+          outgoing: 0,
+          upToDate: false,
+          fastForward: true,
+          commits: [{ oid: OID_HEAD, parents: [], summary: "feat: demo", authorName: "Alice", authorEmail: "a@example.com", authoredAt: 1, labels: [] }],
+          files: [{ path: "src/app.ts", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+          filesTotal: 1,
+          conflictCheck: "clean",
+          conflictPaths: [],
+          blocker: null,
+        },
+        previewing: false,
+        previewError: null,
+        blocked: false,
+        onSource: vi.fn(),
+        onTarget: vi.fn(),
+        onSwap: vi.fn(),
+        onPick: vi.fn(),
+        onMode: vi.fn(),
+        onMessage: vi.fn(),
+        onRecheck: vi.fn(),
+        onOpenStash: vi.fn(),
+      },
+    });
+    const modeGroup = screen.getByRole("radiogroup", { name: "方式" });
+    expect(modeGroup.textContent).not.toContain("--no-ff");
+    expect(modeGroup.textContent).not.toContain("Squash");
+    const forceMerge = within(modeGroup).getByRole("radio", { name: "强制创建合并提交" });
+    expect(forceMerge.getAttribute("title")).toContain("--no-ff");
+    expect(document.querySelector(".merge-next")?.textContent).not.toContain("--no-ff");
   });
 });

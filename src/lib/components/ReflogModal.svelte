@@ -266,7 +266,7 @@
   {onClose}
 >
   {#if loading && !list}
-    <p class="fp-loading" role="status"><span class="spinner"></span>正在读取操作记录…</p>
+    <p class="modal-loading-inline" role="status"><span class="spinner"></span>正在读取操作记录…</p>
   {:else if list}
     <div class="reflog-layout">
       <div class="reflog-pane reflog-pane-list">
@@ -275,7 +275,7 @@
           {#if list.entries.length > 1}<span class="reflog-keys" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 切换</span>{/if}
         </div>
         {#if list.entries.length === 0}
-          <p class="fp-empty">还没有操作记录。</p>
+          <div class="modal-state"><p>还没有操作记录。</p></div>
         {:else}
           <ul class="reflog-list" aria-label="操作记录列表" bind:this={listEl}>
             {#each list.entries as entry (entry.index)}
@@ -309,10 +309,10 @@
 
       <div class="reflog-pane reflog-pane-preview">
         {#if previewing}
-          <p class="fp-loading reflog-placeholder" role="status"><span class="spinner"></span>正在核对恢复的影响…</p>
+          <p class="modal-loading-inline reflog-placeholder" role="status"><span class="spinner"></span>正在核对恢复的影响…</p>
         {:else if preview && selected}
           <section class="reflog-preview" aria-label="恢复预览">
-            <dl class="reflog-facts" aria-label="恢复对象">
+            <dl class="modal-facts reflog-facts" aria-label="恢复对象">
               <div><dt>当前分支</dt><dd class="truncate" title={preview.branch ?? undefined}>{preview.branch ?? "（游离 HEAD）"}</dd></div>
               {#if preview.headOid}<div><dt>当前提交</dt><dd title={preview.headOid}><code>{shortOid(preview.headOid)}</code></dd></div>{/if}
               <div>
@@ -358,21 +358,23 @@
             <p>选择左侧一条记录，查看把当前分支恢复到那一步会移除和找回哪些提交。</p>
           </div>
         {/if}
-        <p class="reflog-footnote">
+        <p class="reflog-footnote" title="底层使用 git reset --keep 安全移动当前分支">
           <Icon name="info" size={13} />
-          <span>恢复使用 reset --keep，只移动当前分支，不会推送。未提交的内容无法找回：恢复前请先提交或临时保存。</span>
+          <span>恢复仅安全移动当前分支，不会推送。未提交的内容无法找回：恢复前请先提交或临时保存。</span>
         </p>
       </div>
     </div>
   {/if}
 
   {#if confirming && preview}
-    <div class="callout warn" role="alert" bind:this={confirmEl}>
-      <Icon name="alert" size={15} />
-      <span>
-        确认把 {preview.branch} 恢复到 {shortOid(preview.target)}？
-        {#if preview.dropped.length > 0}当前分支将不再包含 {preview.droppedTruncated ? "至少 " : ""}{preview.dropped.length} 个提交（仍可在操作记录里找回）。{/if}
-      </span>
+    <div class="modal-risk-box" role="alert" bind:this={confirmEl}>
+      <div class="modal-risk-head">
+        <Icon name="alert" size={15} />
+        <span>确认把 {preview.branch} 恢复到 {shortOid(preview.target)}？</span>
+      </div>
+      {#if preview.dropped.length > 0}
+        <p>当前分支将不再包含 {preview.droppedTruncated ? "至少 " : ""}{preview.dropped.length} 个提交（仍可在操作记录里找回）。</p>
+      {/if}
     </div>
   {/if}
   {#if notice && !failure}
@@ -559,27 +561,10 @@
     gap: var(--space-12);
   }
   .reflog-facts {
-    display: grid;
-    gap: var(--space-4);
-    margin: 0;
-    font-size: var(--text-xs);
-  }
-  .reflog-facts > div {
-    display: grid;
-    grid-template-columns: 5em minmax(0, 1fr);
-    align-items: center;
-    gap: var(--space-8);
-  }
-  .reflog-facts dt {
-    color: var(--fg-subtle);
+    padding: var(--space-8) var(--space-12);
+    background: var(--surface);
   }
   .reflog-facts dd {
-    display: flex;
-    align-items: center;
-    gap: var(--space-6);
-    min-width: 0;
-    margin: 0;
-    color: var(--fg);
     font-family: var(--mono);
   }
   .reflog-facts dd .reflog-action {

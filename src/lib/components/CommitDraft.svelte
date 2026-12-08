@@ -421,7 +421,7 @@
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || openModalCount() > 0 || moreMenu?.querySelector("[data-modal-backdrop]")) return;
       event.preventDefault();
-      void closeMore();
+      closeMore();
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", key);
@@ -689,10 +689,9 @@
     items[next]?.focus();
   }
 
-  async function closeMore() {
+  function closeMore(restoreFocus = true) {
+    if (restoreFocus) moreButton?.focus();
     moreOpen = false;
-    await tick();
-    moreButton?.focus();
   }
 
   /**

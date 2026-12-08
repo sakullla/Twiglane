@@ -223,7 +223,7 @@ function resetMocks() {
   mocks.api.gitConfigList.mockResolvedValue({ generation: 4, scope: "repo", entries: [] });
   mocks.api.detectExternalTools.mockResolvedValue({ editor: [], terminal: [], diffTool: [], mergeTool: [] });
   mocks.api.openExternalTool.mockResolvedValue({ launched: true, tool: "VS Code", command: "code" });
-  mocks.api.gitActivityLog.mockResolvedValue({ entries: [], truncated: false });
+  mocks.api.gitActivityLog.mockResolvedValue([]);
   mocks.api.terminalDefaultShell.mockResolvedValue({ id: "pwsh", label: "PowerShell", path: "pwsh.exe" });
   mocks.api.terminalAvailableShells.mockResolvedValue([{ id: "pwsh", label: "PowerShell", path: "pwsh.exe" }]);
   mocks.api.terminalSpawn.mockResolvedValue({ sessionId: "term-1", pid: 1001, shell: "PowerShell" });
@@ -704,23 +704,20 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
   });
 
   it("R11：状态栏默认隐藏活动日志按钮，通过工作区工具菜单展开后与终端互斥切换并同步 data-activity-log-open", async () => {
-    mocks.api.gitActivityLog.mockResolvedValue({
-      entries: [
-        {
-          id: 1,
-          timestampMs: 1_700_000_000_000,
-          source: "local",
-          kind: "read",
-          args: ["status", "--porcelain"],
-          status: "ok",
-          exitCode: 0,
-          durationMs: 12,
-          stdoutExcerpt: "",
-          stderrExcerpt: "",
-        },
-      ],
-      truncated: false,
-    });
+    mocks.api.gitActivityLog.mockResolvedValue([
+      {
+        id: 1,
+        timestampMs: 1_700_000_000_000,
+        source: "local",
+        kind: "read",
+        args: ["status", "--porcelain"],
+        status: "ok",
+        exitCode: 0,
+        durationMs: 12,
+        stdoutExcerpt: "",
+        stderrExcerpt: "",
+      },
+    ]);
 
     await openLocalRepo();
     // 默认无错误且未展开时，状态栏不渲染常驻活动日志按钮
@@ -748,6 +745,46 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Git 活动日志" }));
     await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
     expect(document.documentElement.dataset.terminalOpen).toBeUndefined();
+  });
+
+  it("R11（T6-A2）：活动日志抽屉默认关闭期间发生 Git 失败，状态栏自动浮现失败计数入口并可点击展开", async () => {
+    mocks.api.gitActivityLog.mockResolvedValue([]);
+    await openLocalRepo();
+    expect(document.querySelector("[data-activity-log-toggle]")).toBeNull();
+
+    // 模拟在抽屉关闭状态下执行提交失败，后端活动日志新增 1 条 error 记录
+    mocks.api.commitChanges.mockRejectedValueOnce({ code: "git", message: "提交钩子拒绝" });
+    mocks.api.gitActivityLog.mockResolvedValue([
+      {
+        id: 2,
+        timestampMs: 1_700_000_001_000,
+        source: "local",
+        kind: "write",
+        args: ["commit", "-m", "feat: fail"],
+        status: "error",
+        exitCode: 1,
+        durationMs: 25,
+        stdoutExcerpt: "",
+        stderrExcerpt: "hook declined",
+      },
+    ]);
+
+    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    await fireEvent.input(textarea, { target: { value: "feat: fail" } });
+    await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
+
+    // 抽屉仍关闭，但状态栏自动浮现活动日志按钮及失败计数 1
+    const toggle = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-activity-log-toggle]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    expect(document.querySelector("[data-activity-error-count]")?.textContent?.trim()).toBe("1");
+    expect(document.documentElement.dataset.activityLogOpen).toBeUndefined();
+
+    // 点击状态栏按钮即可直接展开活动日志抽屉
+    await fireEvent.click(toggle);
+    await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
   });
 
   it("R9（Finding #1）：外部 Merge 工具保存返回触发 generation 推进时自动重读 conflictView 并刷新冲突内容", async () => {

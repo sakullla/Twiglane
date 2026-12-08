@@ -730,7 +730,27 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     render(App);
     await openDemoRepo();
 
-    // 1. R4 CleanModal
+    // 1. R4 CleanModal：从提交区「更多提交操作」打开弹窗时，焦点留在弹窗内（不被异步抢回），Esc 关闭后精准归还给触发按钮
+    const moreBtn = screen.getByRole("button", { name: "更多提交操作" });
+    moreBtn.focus();
+    await fireEvent.click(moreBtn);
+    const overflowMenu = await screen.findByRole("menu", { name: "更多提交操作" });
+    await fireEvent.click(within(overflowMenu).getByRole("menuitem", { name: /清理未跟踪文件/ }));
+    const cleanModal = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-task-modal="clean"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(screen.queryByRole("menu", { name: "更多提交操作" })).toBeNull();
+    await waitFor(() => expect(cleanModal.contains(document.activeElement)).toBe(true));
+    // 等待一轮微任务确认不会被滞后的 focus() 抢回背景按钮
+    await Promise.resolve();
+    expect(cleanModal.contains(document.activeElement)).toBe(true);
+    await fireEvent.keyDown(cleanModal, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector('[data-task-modal="clean"]')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(moreBtn));
+
+    // 重新通过命令面板打开并执行清理
     await runPaletteCommand(/清理未跟踪文件/);
     await waitFor(() => expect(document.querySelector('[data-task-modal="clean"]')).toBeTruthy());
     const cleanBtn = await waitFor(() => {

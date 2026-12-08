@@ -824,14 +824,20 @@ describe("UI/UX 交互与视觉细节", () => {
         },
       });
 
-      // 设置按钮提示为简洁的「打开设置」，仓库按钮右键补齐资源管理器与复制路径
+      // 设置按钮提示为简洁的「打开设置」，仓库按钮右键补齐资源管理器与复制路径；显式非 macOS 平台不受宿主 navigator.platform 干扰
       expect(screen.getByRole("button", { name: "设置" }).getAttribute("title")).toBe("打开设置");
-      await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
-      await fireEvent.click(await screen.findByRole("menuitem", { name: "在资源管理器中显示" }));
-      expect(onRevealRepo).toHaveBeenCalledTimes(1);
-      await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
-      await fireEvent.click(await screen.findByRole("menuitem", { name: "复制仓库路径" }));
-      expect(onCopyRepoPath).toHaveBeenCalledTimes(1);
+      const platformDesc = Object.getOwnPropertyDescriptor(navigator, "platform");
+      Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+      try {
+        await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
+        await fireEvent.click(await screen.findByRole("menuitem", { name: "在资源管理器中显示" }));
+        expect(onRevealRepo).toHaveBeenCalledTimes(1);
+        await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
+        await fireEvent.click(await screen.findByRole("menuitem", { name: "复制仓库路径" }));
+        expect(onCopyRepoPath).toHaveBeenCalledTimes(1);
+      } finally {
+        if (platformDesc) Object.defineProperty(navigator, "platform", platformDesc);
+      }
 
       // 系统主题按钮使用 monitor 图标（非 eye）
       const themeTrigger = screen.getByRole("button", { name: "主题：跟随系统" });

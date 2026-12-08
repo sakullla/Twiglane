@@ -388,7 +388,7 @@
         id: "reveal-repo",
         label: remote
           ? "在远端文件树中显示"
-          : revealInSystemLabel(false, false, platform === "macos" ? "MacIntel" : undefined),
+          : revealInSystemLabel(false, false, platform === "macos" ? "MacIntel" : ""),
         icon: "folder-open",
         run: () => onRevealRepo?.(),
       });

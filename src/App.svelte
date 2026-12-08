@@ -643,6 +643,25 @@
   let activityLogOpen = $state(false);
   let activityLogHeight = $state(0);
   let activityErrorCount = $state(0);
+  let activityErrorSerial = 0;
+
+  /**
+   * 轻量同步当前仓库的 Git 活动日志失败计数（即使底部活动日志抽屉关闭）：
+   * 带跨仓与序号守卫，防止迟到响应回填旧仓库或覆盖用户在抽屉内清空后的归零状态。
+   */
+  async function refreshActivityErrorCount(repoPath: string): Promise<void> {
+    if (!repoPath || typeof api.gitActivityLog !== "function") return;
+    const serial = ++activityErrorSerial;
+    try {
+      const list = await api.gitActivityLog(repoPath);
+      if (serial !== activityErrorSerial || opened?.summary.path !== repoPath) return;
+      activityErrorCount = Array.isArray(list)
+        ? list.filter((entry) => entry.status === "error").length
+        : 0;
+    } catch {
+      // 计数探测失败时静默忽略，避免在错误处理链路上引发新一轮报错循环。
+    }
+  }
   function setTerminalDrawer(open: boolean) {
     if (open) activityLogOpen = false;
     terminalOpen = open;
@@ -1724,6 +1743,7 @@
    */
   function announceTaskFailure(error: unknown) {
     live = normalizeError(error).message;
+    if (opened) void refreshActivityErrorCount(opened.summary.path);
   }
 
   function showError(error: unknown) {
@@ -1735,6 +1755,7 @@
     banner = normalized.message;
     bannerTone = "error";
     live = normalized.message;
+    if (opened) void refreshActivityErrorCount(opened.summary.path);
   }
 
   /** 审查链接失败：路径类错误先说原因与恢复动作，原始诊断收进详情；其他错误走通用提示。 */
@@ -3184,6 +3205,7 @@
     recentAuthors = [];
     recentAuthorsSerial += 1;
     activityErrorCount = 0;
+    activityErrorSerial += 1;
     pushRetry = false;
     pushFailure = null;
     pushRejectedFor = null;
@@ -3250,6 +3272,7 @@
     void probeMerge();
     void loadSelectedDiff();
     void loadCommitTemplate(next.summary.path, next.generation, false);
+    void refreshActivityErrorCount(next.summary.path);
     if (!next.snapshot.branch.unborn) void warmRecentAuthors(next.summary.path, next.generation);
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
@@ -6155,6 +6178,7 @@
         recentAuthors = [];
         activityLogOpen = false;
         activityErrorCount = 0;
+        activityErrorSerial += 1;
         selected = null;
         selectedSet = [];
         diff = null;
@@ -8577,7 +8601,12 @@
       onClose={() => setActivityLogDrawer(false)}
       onCopyText={(text, label) => void copyText(text, label)}
       onHeightChange={(height) => (activityLogHeight = height)}
-      onErrorCountChange={(count) => (activityErrorCount = count)}
+      onErrorCountChange={(count) => {
+        if (activityLogOpen) {
+          activityErrorSerial += 1;
+          activityErrorCount = count;
+        }
+      }}
     />
   {/if}
 

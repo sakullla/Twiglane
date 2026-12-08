@@ -3549,9 +3549,11 @@
                 {@const signatureText = signatureLabel(signature.status)}
                 {@const signatureTitle = signatureDescription(signature)}
                 <span class="byline-sep" aria-hidden="true"></span>
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                 <span
                   class={`signature-badge ${signature.status}`}
                   data-signature-status={signature.status}
+                  tabindex="0"
                   title={signatureTitle}
                   aria-label={`${signatureText}：${signatureTitle}`}
                 >
@@ -4077,6 +4079,10 @@
     font-size: var(--text-xs);
   }
   .refs-toggle:hover { border-color: var(--control-border-hover); background: var(--hover); color: var(--fg); }
+  .signature-badge:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
 
   .history-filter-section {
     display: flex;

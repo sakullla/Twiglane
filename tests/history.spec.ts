@@ -439,6 +439,9 @@ describe("历史面板", () => {
       expect(badge.textContent?.trim()).toBe(item.label);
       expect(badge.title).toContain(item.note);
       expect(badge.getAttribute("aria-label")).toBe(`${item.label}：${badge.title}`);
+      expect(badge.getAttribute("tabindex")).toBe("0");
+      badge.focus();
+      expect(document.activeElement).toBe(badge);
       if (item.signer) expect(badge.title).toContain(`签名者：${item.signer}`);
       if (item.key) expect(badge.title).toContain(`密钥：${item.key}`);
       expect(document.querySelectorAll(".commit-byline .byline-sep")).toHaveLength(3);

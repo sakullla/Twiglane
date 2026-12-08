@@ -3,6 +3,7 @@ import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet } from "svelte";
+import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
 
@@ -202,28 +203,26 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const { container, rerender } = render(DiffView, { props: diffProps({ onCopyText }) });
     const addRow = container.querySelector<HTMLElement>(".diff-line.add")!;
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-
-    const hunkItem = screen.getByRole("menuitem", { name: "复制此块差异（Patch）" });
-    await fireEvent.click(hunkItem);
+    await pickMenuItem(rootMenu(), "复制", "复制此块差异（Patch）");
     expect(onCopyText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,3 +1,3 @@ function demo()"), "此块差异（Patch）");
     expect(onCopyText.mock.calls[0][0]).toContain("+const beta = 3;");
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
     expect(onCopyText).toHaveBeenLastCalledWith(expect.stringContaining("diff --git a/src/app.ts b/src/app.ts"), "当前文件差异");
 
     // 部分加载/截断态明确标注「已加载差异」。
     await rerender(diffProps({ onCopyText, diff: makeDiff({ truncated: true, complete: false, totalLines: 100 }) }));
     const truncatedRow = container.querySelector<HTMLElement>(".diff-line.add")!;
     await fireEvent.contextMenu(truncatedRow, { clientX: 60, clientY: 60 });
-    const partialFileItem = screen.getByRole("menuitem", { name: "复制当前文件已加载差异" });
-    await fireEvent.click(partialFileItem);
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件已加载差异");
     expect(onCopyText).toHaveBeenLastCalledWith(expect.stringContaining("+const beta = 3;"), "当前文件已加载差异");
 
-    // 右键容器空白处（未命中代码块）时「复制此块差异」禁用并说明原因。
+    // 右键容器空白处（未命中代码块）时「复制 ▸」子菜单中的「复制此块差异」禁用并说明原因。
     const scroller = container.querySelector<HTMLElement>(".diff-scroll")!;
     await fireEvent.contextMenu(scroller, { clientX: 10, clientY: 10 });
-    const disabledHunk = screen.getByRole("menuitem", { name: /复制此块差异/ });
+    const copySubmenu = await openSubmenu(rootMenu(), "复制");
+    const disabledHunk = within(copySubmenu).getByRole("menuitem", { name: /复制此块差异/ });
     expect(disabledHunk.getAttribute("aria-disabled")).toBe("true");
     expect(disabledHunk.textContent).toContain("在某个改动块上右键");
   });
@@ -241,13 +240,15 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     };
     const binaryEmpty = container.querySelector<HTMLElement>("[data-diff-binary]")!;
     await fireEvent.contextMenu(binaryEmpty, { clientX: 40, clientY: 40 });
-    const binaryHunkItem = screen.getByRole("menuitem", { name: /复制此块差异/ });
-    const binaryFileItem = screen.getByRole("menuitem", { name: /复制当前文件差异/ });
+    const binaryCopyMenu = await openSubmenu(rootMenu(), "复制");
+    const binaryHunkItem = within(binaryCopyMenu).getByRole("menuitem", { name: /复制此块差异/ });
+    const binaryFileItem = within(binaryCopyMenu).getByRole("menuitem", { name: /复制当前文件差异/ });
     expect(binaryHunkItem.getAttribute("aria-disabled")).toBe("true");
     expect(binaryFileItem.getAttribute("aria-disabled")).toBe("true");
     expect(describedText(binaryHunkItem)).toContain("二进制文件没有文本差异可复制");
     expect(binaryFileItem.textContent).toContain("二进制文件没有文本差异可复制");
-    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await fireEvent.keyDown(binaryCopyMenu, { key: "Escape" });
+    await fireEvent.keyDown(rootMenu(), { key: "Escape" });
 
     await rerender(
       diffProps({
@@ -256,8 +257,9 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     );
     const emptyBox = container.querySelector<HTMLElement>("[data-diff-empty]")!;
     await fireEvent.contextMenu(emptyBox, { clientX: 40, clientY: 40 });
-    const emptyHunkItem = screen.getByRole("menuitem", { name: /复制此块差异/ });
-    const emptyFileItem = screen.getByRole("menuitem", { name: /复制当前文件差异/ });
+    const emptyCopyMenu = await openSubmenu(rootMenu(), "复制");
+    const emptyHunkItem = within(emptyCopyMenu).getByRole("menuitem", { name: /复制此块差异/ });
+    const emptyFileItem = within(emptyCopyMenu).getByRole("menuitem", { name: /复制当前文件差异/ });
     expect(emptyHunkItem.getAttribute("aria-disabled")).toBe("true");
     expect(emptyFileItem.getAttribute("aria-disabled")).toBe("true");
     expect(describedText(emptyHunkItem)).toContain("当前没有可复制的差异");
@@ -399,11 +401,11 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const addRow = container.querySelector<HTMLElement>(".diff-line.add")!;
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
     await waitFor(() => expect(container.querySelector("[data-diff-copy-feedback]")?.textContent).toContain("无法写入剪贴板"));
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
     await waitFor(() => expect(container.querySelector("[data-diff-copy-feedback]")?.textContent).toContain("已复制当前文件差异"));
   });
 

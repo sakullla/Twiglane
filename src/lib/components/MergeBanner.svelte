@@ -7,6 +7,7 @@
     canContinue = true,
   ): { text: string; label: string } | null {
     if (!mergeInProgress && conflictCount === 0) return null;
+    if (operation === "bisect") return null;
     if (operation === "revert") {
       if (conflictCount === 0 && !canContinue) {
         const text = "还原停在后续目标，可以中止";

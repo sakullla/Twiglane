@@ -1,8 +1,11 @@
 <script lang="ts">
   import { BUSY_REASON } from "../ui";
   import { tick, untrack } from "svelte";
-  import { api, pickDirectory, type LinkedWorktreeRemoval } from "../api";
+  import * as apiModule from "../api";
+  import { pickDirectory, type LinkedWorktreeRemoval } from "../api";
   import { isRemoteRepositoryKey, parseRemoteRepositoryKey } from "../remote-worktree";
+  import { shortOid } from "../history";
+  const { api } = apiModule;
   import {
     joinPath,
     rememberWorktreeParent,
@@ -25,7 +28,10 @@
     OpenedRepository,
     RecentRepo,
     RepoHead,
+    StashPreview,
     StatusSnapshot,
+    SwitchWithStashMode,
+    SwitchWithStashResult,
     WorktreeCreateMode,
     WorktreeItem,
     WorktreePrunePreview,
@@ -93,6 +99,14 @@
       scrollTop: number;
     } | null;
     nextId: () => number;
+    /** 同步更新仓库代次（如只读预览或失败附带最新 generation）。 */
+    onGeneration?: (generation: number) => void;
+    /** R1：确认「暂存并切换」前的外壳关卡（例如检查未保存编辑器草稿）。返回 false 时不写入。 */
+    beforeStashSwitch?: () => Promise<boolean>;
+    /** R1：「暂存并切换」执行成功后的完整结果回调（含冲突状态与保留的储藏 OID）。 */
+    onStashSwitchResult?: (result: SwitchWithStashResult) => void;
+    /** R1：带回改动发生冲突时，直接打开冲突解决面板的入口。 */
+    onOpenMerge?: () => void;
     /**
      * 删除远程分支遇到 HTTP(S) 认证失败：外壳弹出就地登录，带凭据重试同一次删除。
      * 返回 false 表示没有接手，按普通失败说明。
@@ -132,6 +146,10 @@
     returnFocus = null,
     initialView = null,
     nextId,
+    onGeneration,
+    beforeStashSwitch,
+    onStashSwitchResult,
+    onOpenMerge,
     onAuthRequired,
   }: Props = $props();
 
@@ -229,6 +247,7 @@
    * 认证、网络、权限等失败不能把用户带向更危险的动作。
    */
   let lastFailureCode = $state<string | null>(null);
+  let lastFailure = $state<AppFailure | null>(null);
   /**
    * 列表读取的结果：只有真正读完才写入，写锁期间跳过的那次不算。
    * ok 为假时不再自动重读（失败也会释放锁，否则会循环），由「重试」清空。
@@ -354,12 +373,15 @@
     localBusy = true;
     errorText = null;
     lastFailureCode = null;
+    lastFailure = null;
     if (!quiet) onBusy("branch");
     try {
       return await action();
     } catch (error) {
       const failure = normalizeError(error);
       lastFailureCode = failure.code;
+      lastFailure = failure;
+      if (failure.generation !== undefined) onGeneration?.(failure.generation);
       // 用户主动取消的远程删除不算失败：结果在确认框关闭后用提示说明，不弹错误。
       if (failure.code === "cancelled" && abortingRemoval) return undefined;
       errorText = failure.message;
@@ -1336,13 +1358,215 @@
   /** 远程分支的短名已被跟踪别处的本地分支占用时，提供以新名称检出。 */
   let mismatch = $state<{ remote: string; local: string; suggested: string } | null>(null);
 
+  /** R1：因本地未提交改动导致切换被拦截时，就地展开「暂存并切换」确认流。 */
+  interface StashSwitchFlow {
+    targetName: string;
+    trackAsName: string | null;
+    displayTarget: string;
+    reason: string;
+    mode: SwitchWithStashMode;
+    includeUntracked: boolean;
+    untrackedConflictHint: boolean;
+    loadingPreview: boolean;
+    preview: StashPreview | null;
+    previewError: string | null;
+    previewGeneration: number;
+    staleNotice: string | null;
+    conflictResult: SwitchWithStashResult | null;
+  }
+  let stashSwitch = $state<StashSwitchFlow | null>(null);
+  let stashPreviewSerial = 0;
+
+  function supportsStashSwitch(path: string): boolean {
+    const check = (apiModule as { remoteHasCapability?: (key: string, capability: string) => boolean }).remoteHasCapability;
+    return typeof check === "function" ? check(path, "branchSwitchWithStash") : true;
+  }
+
+  let canStashSwitch = $derived(supportsStashSwitch(opened.summary.path));
+
+  function fallbackStashPreview(includeUntracked: boolean): StashPreview {
+    const files = opened.snapshot.files ?? [];
+    const trackedPaths = files.filter((file) => !file.untracked).map((file) => file.path);
+    const untrackedPaths = files.filter((file) => file.untracked).map((file) => file.path);
+    const willSavePaths = includeUntracked ? [...trackedPaths, ...untrackedPaths] : trackedPaths;
+    return {
+      trackedCount: trackedPaths.length,
+      untrackedCount: untrackedPaths.length,
+      ignoredCount: 0,
+      trackedPaths,
+      untrackedPaths,
+      ignoredPaths: [],
+      includeUntracked,
+      willSaveCount: willSavePaths.length,
+      willSavePaths,
+      canSave: willSavePaths.length > 0,
+      summary: `已跟踪 ${trackedPaths.length} 个、未跟踪 ${untrackedPaths.length} 个`,
+    };
+  }
+
+  async function loadStashSwitchPreview(includeUntracked: boolean, startGeneration?: number, retried = false) {
+    if (!stashSwitch) return;
+    const path = opened.summary.path;
+    const serial = ++stashPreviewSerial;
+    const gen = startGeneration ?? Math.max(opened.generation, stashSwitch.previewGeneration);
+    if (typeof api.stashState !== "function") {
+      stashSwitch = {
+        ...stashSwitch,
+        loadingPreview: false,
+        preview: fallbackStashPreview(includeUntracked),
+        previewError: null,
+        previewGeneration: gen,
+      };
+      return;
+    }
+    stashSwitch = { ...stashSwitch, loadingPreview: true, previewError: null };
+    try {
+      const state = await api.stashState(path, includeUntracked, gen, nextId());
+      if (serial !== stashPreviewSerial || opened.summary.path !== path || !stashSwitch) return;
+      onGeneration?.(state.generation);
+      stashSwitch = {
+        ...stashSwitch,
+        loadingPreview: false,
+        preview: state.preview,
+        previewError: null,
+        previewGeneration: state.generation,
+      };
+    } catch (error) {
+      if (serial !== stashPreviewSerial || opened.summary.path !== path || !stashSwitch) return;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) onGeneration?.(failure.generation);
+      if ((failure.code === "stale" || failure.code === "stale_state") && !retried && failure.generation !== undefined) {
+        await loadStashSwitchPreview(includeUntracked, failure.generation, true);
+        return;
+      }
+      stashSwitch = {
+        ...stashSwitch,
+        loadingPreview: false,
+        preview: fallbackStashPreview(includeUntracked),
+        previewError: failure.message,
+        previewGeneration: Math.max(opened.generation, failure.generation ?? gen),
+      };
+    }
+  }
+
+  function openStashSwitch(targetName: string, trackAsName: string | null, reason: string, failureGeneration?: number) {
+    const untrackedConflictHint = /未跟踪|untracked/i.test(reason);
+    const initialGeneration = Math.max(opened.generation, failureGeneration ?? 0);
+    errorText = null;
+    mismatch = null;
+    stashSwitch = {
+      targetName,
+      trackAsName,
+      displayTarget: trackAsName ?? targetName,
+      reason,
+      mode: "keep",
+      includeUntracked: untrackedConflictHint,
+      untrackedConflictHint,
+      loadingPreview: false,
+      preview: null,
+      previewError: null,
+      previewGeneration: initialGeneration,
+      staleNotice: null,
+      conflictResult: null,
+    };
+    void loadStashSwitchPreview(untrackedConflictHint, initialGeneration);
+  }
+
+  function cancelStashSwitch() {
+    if (writing) return;
+    stashPreviewSerial += 1;
+    stashSwitch = null;
+    errorText = null;
+  }
+
+  function toggleStashUntracked(checked: boolean) {
+    if (!stashSwitch || writing) return;
+    stashSwitch = { ...stashSwitch, includeUntracked: checked, staleNotice: null };
+    void loadStashSwitchPreview(checked);
+  }
+
+  async function confirmStashSwitch() {
+    const flow = stashSwitch;
+    if (!flow || blocked || !canStashSwitch) return;
+    const currentRepo = opened;
+    if (currentRepo.generation > flow.previewGeneration) {
+      stashSwitch = {
+        ...flow,
+        staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+      };
+      await loadStashSwitchPreview(flow.includeUntracked, currentRepo.generation);
+      return;
+    }
+    if (beforeStashSwitch) {
+      let proceed = false;
+      try {
+        proceed = await beforeStashSwitch();
+      } catch {
+        proceed = false;
+      }
+      if (!proceed || !stashSwitch || opened.summary.path !== currentRepo.summary.path) return;
+    }
+    const result = await write(() =>
+      api.switchBranchWithStash(
+        currentRepo.summary.path,
+        flow.targetName,
+        flow.trackAsName,
+        flow.mode,
+        flow.includeUntracked,
+        flow.previewGeneration,
+        nextId(),
+      ),
+    );
+    if (!result) {
+      if (
+        (lastFailureCode === "stale" || lastFailureCode === "stale_state") &&
+        opened.summary.path === currentRepo.summary.path &&
+        stashSwitch
+      ) {
+        errorText = null;
+        stashSwitch = {
+          ...flow,
+          staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+        };
+        void loadStashSwitchPreview(flow.includeUntracked, lastFailure?.generation ?? opened.generation);
+      }
+      return;
+    }
+    if (opened.summary.path !== currentRepo.summary.path) return;
+    if (!currentRepo.snapshot.branch.detached && currentRepo.snapshot.branch.name && currentRepo.snapshot.branch.name !== result.snapshot.branch.name) {
+      recordRecentBranch(currentRepo.summary.path, currentRepo.snapshot.branch.name);
+    }
+    onGeneration?.(result.generation);
+    applyBranches(result.branchState);
+    onStashSwitchResult?.(result);
+    const target = result.snapshot.branch.name ?? flow.displayTarget;
+    if (result.conflicted) {
+      onNotice(result.note || `已切换到 ${target}，带回改动时发生 ${result.conflictPaths.length} 个冲突，原储藏已保留。`);
+      stashSwitch = { ...flow, staleNotice: null, conflictResult: result };
+      return;
+    }
+    stashSwitch = null;
+    onNotice(
+      result.note ||
+        (result.applied
+          ? `已暂存、切换到 ${target} 并带回改动（原储藏已保留）。`
+          : `已暂存改动并切换到 ${target}（改动留在储藏中）。`),
+    );
+    onClose();
+  }
+
   async function switchTo(name: string) {
     const currentRepo = opened;
     mismatch = null;
+    stashSwitch = null;
     const result = await write(() => api.switchBranch(currentRepo.summary.path, name, currentRepo.generation, nextId()));
     if (!result && lastFailureCode === "branch_upstream_mismatch" && opened.summary.path === currentRepo.summary.path) {
       const short = name.slice(name.indexOf("/") + 1);
       mismatch = { remote: name, local: short, suggested: trackNameFor(name, branches) };
+      return;
+    }
+    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path) {
+      openStashSwitch(name, null, lastFailure?.message ?? "当前工作区存在未提交改动，切换分支被拦截。", lastFailure?.generation);
       return;
     }
     if (!result || opened.summary.path !== currentRepo.summary.path) return;
@@ -1367,7 +1591,12 @@
 
   async function trackAs(remote: string, local: string) {
     const currentRepo = opened;
+    stashSwitch = null;
     const result = await write(() => api.trackRemoteAs(currentRepo.summary.path, remote, local, currentRepo.generation, nextId()));
+    if (!result && lastFailureCode === "local_changes" && opened.summary.path === currentRepo.summary.path) {
+      openStashSwitch(remote, local, lastFailure?.message ?? "当前工作区存在未提交改动，切换分支被拦截。", lastFailure?.generation);
+      return;
+    }
     if (!result || opened.summary.path !== currentRepo.summary.path) return;
     mismatch = null;
     if (!currentRepo.snapshot.branch.detached && currentRepo.snapshot.branch.name && currentRepo.snapshot.branch.name !== result.snapshot.branch.name) {
@@ -2082,6 +2311,156 @@
       {/if}
 
     {/if}
+    {#if stashSwitch}
+      {@const flow = stashSwitch}
+      {@const preview = flow.preview}
+      {@const trackedCount = preview?.trackedCount ?? 0}
+      {@const untrackedCount = preview?.untrackedCount ?? 0}
+      {@const previewPaths = preview
+        ? (flow.includeUntracked ? [...preview.trackedPaths, ...preview.untrackedPaths] : preview.trackedPaths)
+        : []}
+      <div class="branch-stash-switch" role="region" aria-label="暂存改动并切换分支" data-stash-switch-card>
+        {#if flow.conflictResult}
+          {@const conflict = flow.conflictResult}
+          <div class="branch-stash-head">
+            <Icon name="alert" size={15} />
+            <strong>已切换到 <code>{conflict.snapshot.branch.name ?? flow.displayTarget}</code>，带回改动出现冲突</strong>
+          </div>
+          <p class="branch-stash-desc">
+            原储藏记录 <code>{shortOid(conflict.stashOid)}</code> 已保留，不会丢弃你的改动。
+          </p>
+          {#if conflict.conflictPaths.length > 0}
+            <ul class="branch-stash-paths" aria-label="带回冲突文件">
+              {#each conflict.conflictPaths.slice(0, 8) as path (path)}
+                <li class="truncate" title={path}>{path}</li>
+              {/each}
+              {#if conflict.conflictPaths.length > 8}
+                <li class="more">还有 {conflict.conflictPaths.length - 8} 个冲突文件…</li>
+              {/if}
+            </ul>
+          {/if}
+          <div class="branch-stash-actions">
+            {#if onOpenMerge}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                data-stash-switch-resolve
+                onclick={() => {
+                  stashSwitch = null;
+                  onClose();
+                  onOpenMerge?.();
+                }}
+              >
+                <Icon name="merge" size={13} />打开冲突解决
+              </button>
+            {/if}
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => { stashSwitch = null; onClose(); }}>关闭</button>
+          </div>
+        {:else}
+          <div class="branch-stash-head">
+            <Icon name="archive" size={15} />
+            <strong>暂存改动并切换到 <code>{flow.displayTarget}</code></strong>
+          </div>
+          <p class="branch-stash-desc">{flow.reason}</p>
+          {#if !canStashSwitch}
+            <div class="callout warn" role="status" data-stash-switch-unsupported>
+              <Icon name="alert" size={14} />
+              <span>当前 SSH 远端组件版本过旧，缺少「暂存并切换」能力，请先升级远端组件。</span>
+            </div>
+          {/if}
+          {#if flow.loadingPreview}
+            <p class="branch-stash-meta" role="status"><span class="spinner"></span>正在统计受影响改动…</p>
+          {:else if preview}
+            <p class="branch-stash-meta" data-stash-switch-counts>
+              受影响改动：已跟踪 <strong>{trackedCount}</strong> 个{#if untrackedCount > 0}，未跟踪 <strong>{untrackedCount}</strong> 个{/if}
+            </p>
+            {#if previewPaths.length > 0}
+              <ul class="branch-stash-paths" aria-label="受影响文件">
+                {#each previewPaths.slice(0, 6) as path (path)}
+                  <li class="truncate" title={path}>{path}</li>
+                {/each}
+                {#if previewPaths.length > 6}
+                  <li class="more">还有 {previewPaths.length - 6} 个文件…</li>
+                {/if}
+              </ul>
+            {/if}
+          {/if}
+          {#if flow.previewError}
+            <p class="branch-stash-meta">预览提示：{flow.previewError}</p>
+          {/if}
+          {#if untrackedCount > 0 || flow.untrackedConflictHint}
+            <label class="branch-stash-check">
+              <input
+                type="checkbox"
+                class="checkbox"
+                data-stash-switch-untracked
+                checked={flow.includeUntracked}
+                disabled={writing || !canStashSwitch}
+                onchange={(event) => toggleStashUntracked(event.currentTarget.checked)}
+              />
+              <span>
+                包含未跟踪文件{#if untrackedCount > 0}（{untrackedCount} 个）{/if}
+                {#if flow.untrackedConflictHint}<small>检测到未跟踪文件冲突，已默认勾选</small>{/if}
+              </span>
+            </label>
+          {/if}
+          <div class="branch-stash-modes" role="radiogroup" aria-label="暂存并切换方式">
+            <label class="branch-stash-mode" class:selected={flow.mode === "keep"}>
+              <input
+                type="radio"
+                name="dialog-stash-mode"
+                value="keep"
+                data-stash-switch-mode="keep"
+                checked={flow.mode === "keep"}
+                disabled={writing || !canStashSwitch}
+                onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "keep" }; }}
+              />
+              <span>
+                <strong>暂存并切换（改动留在储藏中）</strong>
+                <small>切换后工作区干净，可在临时保存中随时取回</small>
+              </span>
+            </label>
+            <label class="branch-stash-mode" class:selected={flow.mode === "apply"}>
+              <input
+                type="radio"
+                name="dialog-stash-mode"
+                value="apply"
+                data-stash-switch-mode="apply"
+                checked={flow.mode === "apply"}
+                disabled={writing || !canStashSwitch}
+                onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "apply" }; }}
+              />
+              <span>
+                <strong>暂存、切换并尝试带回改动（Apply）</strong>
+                <small>切完后尝试应用储藏；若冲突将保留原储藏并提示解决</small>
+              </span>
+            </label>
+          </div>
+          {#if flow.staleNotice}
+            <div class="callout warn" role="alert" data-stash-switch-stale>
+              <Icon name="alert" size={14} />
+              <span>{flow.staleNotice}</span>
+            </div>
+          {/if}
+          <div class="branch-stash-actions">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-stash-switch-confirm
+              disabled={blocked || flow.loadingPreview || !canStashSwitch}
+              title={!canStashSwitch
+                ? "请先升级 SSH 远端组件以启用暂存并切换"
+                : blocked ? (blockedReason ?? BUSY_REASON) : undefined}
+              onclick={() => void confirmStashSwitch()}
+            >
+              {#if writing}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}
+              {flow.mode === "apply" ? "暂存并带回改动" : "暂存并切换"}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" data-stash-switch-cancel disabled={writing} onclick={cancelStashSwitch}>取消</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
     {#if errorText}
       <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>
     {/if}
@@ -2315,5 +2694,108 @@
     background: var(--surface-2);
     box-shadow: inset 0 0 0 1px var(--border);
     font-size: var(--text-xs);
+  }
+  .branch-stash-switch {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+    padding: var(--space-12);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-size: var(--text-xs);
+    color: var(--fg);
+  }
+  .branch-stash-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    font-size: var(--text-sm);
+    color: var(--fg);
+  }
+  .branch-stash-head code,
+  .branch-stash-desc code {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+  }
+  .branch-stash-desc,
+  .branch-stash-meta {
+    margin: 0;
+    color: var(--fg-muted);
+    line-height: var(--leading-normal);
+  }
+  .branch-stash-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+  }
+  .branch-stash-paths {
+    margin: 0;
+    padding: var(--space-6) var(--space-8);
+    list-style: none;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    max-height: 120px;
+    overflow: auto;
+  }
+  .branch-stash-paths .more {
+    font-family: var(--font);
+    color: var(--fg-subtle);
+  }
+  .branch-stash-check {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-6);
+    cursor: pointer;
+    color: var(--fg);
+  }
+  .branch-stash-check small {
+    display: block;
+    color: var(--warning-text);
+    font-size: var(--text-xs);
+  }
+  .branch-stash-modes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: var(--space-8);
+  }
+  .branch-stash-mode {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-8);
+    padding: var(--space-8);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--control-border);
+    background: var(--surface);
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .branch-stash-mode.selected {
+    border-color: var(--accent);
+    background: var(--accent-softer);
+  }
+  .branch-stash-mode strong {
+    display: block;
+    font-size: var(--text-xs);
+    color: var(--fg);
+  }
+  .branch-stash-mode small {
+    display: block;
+    color: var(--fg-subtle);
+    line-height: var(--leading-normal);
+  }
+  .branch-stash-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    flex-wrap: wrap;
   }
 </style>

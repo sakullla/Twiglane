@@ -162,7 +162,10 @@
           data-bisect-action="good"
           disabled={writeDisabled}
           title={writeDisabledTitle ?? "标记当前提交为正常（git bisect good）"}
-          onclick={() => onMark?.("good")}
+          onclick={() => {
+            if (dirtyResetConfirm) onCancelDirtyReset?.();
+            onMark?.("good");
+          }}
         >
           {#if busyAction === "good"}<span class="spinner"></span>{:else}<Icon name="check" size={12} />{/if}
           好 (Good)
@@ -173,7 +176,10 @@
           data-bisect-action="bad"
           disabled={writeDisabled}
           title={writeDisabledTitle ?? "标记当前提交为有问题（git bisect bad）"}
-          onclick={() => onMark?.("bad")}
+          onclick={() => {
+            if (dirtyResetConfirm) onCancelDirtyReset?.();
+            onMark?.("bad");
+          }}
         >
           {#if busyAction === "bad"}<span class="spinner"></span>{:else}<Icon name="alert-circle" size={12} />{/if}
           坏 (Bad)
@@ -184,7 +190,10 @@
           data-bisect-action="skip"
           disabled={writeDisabled}
           title={writeDisabledTitle ?? "跳过无法测试的当前提交（git bisect skip）"}
-          onclick={() => onMark?.("skip")}
+          onclick={() => {
+            if (dirtyResetConfirm) onCancelDirtyReset?.();
+            onMark?.("skip");
+          }}
         >
           {#if busyAction === "skip"}<span class="spinner"></span>{:else}<Icon name="skip-forward" size={12} />{/if}
           跳过 (Skip)
@@ -215,12 +224,14 @@
             class="btn btn-danger btn-xs"
             data-bisect-confirm-dirty-reset
             disabled={writeDisabled}
+            title={writeDisabledTitle ?? "确认在工作区存在改动时强制结束并重置二分排查"}
             onclick={() => onReset?.(true)}
           >确认结束并重置</button>
           <button
             type="button"
             class="btn btn-ghost btn-xs"
             disabled={busyAction === "reset"}
+            title={busyAction === "reset" ? BUSY_REASON : "取消重置，继续当前二分排查"}
             onclick={() => onCancelDirtyReset?.()}
           >取消</button>
         </div>

@@ -366,6 +366,9 @@ describe("R5 QuickCommitRewriteModal 单提交快捷 Reword / Drop", () => {
     await fireEvent.click(document.querySelector("[data-quick-rewrite-submit]") as HTMLButtonElement);
 
     await waitFor(() =>
+      expect(api.amendCommit).toHaveBeenNthCalledWith(1, "/repo", C1, null, false, null, false, 5, 1),
+    );
+    await waitFor(() =>
       expect(api.amendCommit).toHaveBeenNthCalledWith(2, "/repo", C1, "chore: init v2", false, "tok-1", true, 6, 1),
     );
     expect(onDone).toHaveBeenCalledWith({ kind: "amend", result: amendDone });

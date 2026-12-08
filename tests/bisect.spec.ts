@@ -231,16 +231,20 @@ describe("R3 BisectBanner 进度横幅与 MergeBanner 互斥", () => {
     expect(onMark).toHaveBeenNthCalledWith(3, "skip");
     expect(onReset).toHaveBeenCalledWith(false);
 
-    // 脏工作区 reset 二次确认
+    // 脏工作区 reset 二次确认，及继续点击 Good 时自动清理脏重置确认
+    const onCancelDirtyReset = vi.fn();
     await rerender({
       state: makeBisectState(),
       dirtyResetConfirm: true,
       onMark,
       onReset,
+      onCancelDirtyReset,
       onRevealCommit,
     });
     const confirmDirtyBtn = document.querySelector("[data-bisect-confirm-dirty-reset]") as HTMLButtonElement;
     expect(confirmDirtyBtn).toBeTruthy();
+    await fireEvent.click(banner.querySelector('[data-bisect-action="good"]') as HTMLButtonElement);
+    expect(onCancelDirtyReset).toHaveBeenCalledTimes(1);
     await fireEvent.click(confirmDirtyBtn);
     expect(onReset).toHaveBeenLastCalledWith(true);
   });

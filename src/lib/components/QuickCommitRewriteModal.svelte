@@ -207,7 +207,7 @@
     try {
       if (useRootAmend) {
         const headOid = opened.snapshot.branch.headOid ?? commit.oid;
-        const outcome = await api.amendCommit(path, headOid, "", false, null, false, currentGeneration(), nextId());
+        const outcome = await api.amendCommit(path, headOid, null, false, null, false, currentGeneration(), nextId());
         if (serial !== loadSerial || opened.summary.path !== path) return;
         noteGeneration(outcome.generation);
         amendPreview = outcome;
@@ -440,6 +440,7 @@
           data-autofocus
           data-quick-reword-input
           disabled={working}
+          title={working ? BUSY_REASON : "编辑完整的提交说明"}
           bind:value={messageDraft}
           oninput={() => { failure = null; }}
         ></textarea>
@@ -506,7 +507,7 @@
   {/if}
 
   {#snippet footer()}
-    <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>取消</button>
+    <button type="button" class="btn btn-secondary" disabled={working} title={working ? BUSY_REASON : "取消且不改写历史"} onclick={onClose}>取消</button>
     <button
       type="button"
       class={`btn ${isReword ? "btn-primary" : "btn-danger"}`}

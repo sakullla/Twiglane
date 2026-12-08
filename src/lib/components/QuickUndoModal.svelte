@@ -319,12 +319,12 @@
 
   {#snippet footer()}
     {#if onOpenReflog}
-      <button type="button" class="btn btn-ghost" disabled={working} onclick={onOpenReflog}>
+      <button type="button" class="btn btn-ghost" disabled={working} title={working ? BUSY_REASON : "打开完整操作记录列表"} onclick={onOpenReflog}>
         <Icon name="history" size={14} />查看全部操作记录…
       </button>
     {/if}
     <span class="spacer"></span>
-    <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>取消</button>
+    <button type="button" class="btn btn-secondary" disabled={working} title={working ? BUSY_REASON : "取消且不恢复"} onclick={onClose}>取消</button>
     <button
       type="button"
       class="btn btn-danger"

@@ -1112,6 +1112,7 @@
                 data-stash-switch-untracked
                 checked={flow.includeUntracked}
                 disabled={working !== null || !canStashSwitch}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "是否将未跟踪文件一并暂存"}
                 onchange={(event) => toggleStashUntracked(event.currentTarget.checked)}
               />
               <span>
@@ -1129,6 +1130,7 @@
                 data-stash-switch-mode="keep"
                 checked={flow.mode === "keep"}
                 disabled={working !== null || !canStashSwitch}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "暂存改动并切换，改动留在储藏中"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "keep" }; }}
               />
               <span>
@@ -1144,6 +1146,7 @@
                 data-stash-switch-mode="apply"
                 checked={flow.mode === "apply"}
                 disabled={working !== null || !canStashSwitch}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "暂存、切换并尝试将改动带回目标分支"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "apply" }; }}
               />
               <span>
@@ -1172,7 +1175,7 @@
               {#if working}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}
               {flow.mode === "apply" ? "暂存并带回改动" : "暂存并切换"}
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" data-stash-switch-cancel disabled={working !== null} onclick={cancelStashSwitch}>取消</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-stash-switch-cancel disabled={working !== null} title={working ? `${working}…` : "取消暂存并切换"} onclick={cancelStashSwitch}>取消</button>
           </div>
         {/if}
       </div>

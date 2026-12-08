@@ -264,6 +264,7 @@
             data-clean-directories
             checked={includeDirectories}
             disabled={working}
+            title={working ? BUSY_REASON : "是否将未跟踪目录一并纳入预览与清理"}
             onchange={(event) => onOptionChange("directories", event.currentTarget.checked)}
           />
           <span>包含未跟踪目录（<code>-d</code>）</span>
@@ -275,6 +276,7 @@
             data-clean-ignored
             checked={includeIgnored}
             disabled={working}
+            title={working ? BUSY_REASON : "是否将 .gitignore 忽略的文件一并纳入预览与清理"}
             onchange={(event) => onOptionChange("ignored", event.currentTarget.checked)}
           />
           <span>包含已忽略文件（<code>.gitignore</code> 匹配）</span>
@@ -290,12 +292,13 @@
           data-autofocus
           data-clean-filter
           disabled={working}
+          title={working ? BUSY_REASON : "按路径关键词筛选待清理项"}
           bind:value={query}
         />
         <div class="clean-bulk-actions">
-          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} onclick={selectAllVisible}>全选</button>
-          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} onclick={invertVisible}>反选</button>
-          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} onclick={clearVisible}>清空选择</button>
+          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} title={blocked ? BUSY_REASON : filteredEntries.length === 0 ? "没有可勾选的筛选结果" : "勾选当前筛选显示的全部条目"} onclick={selectAllVisible}>全选</button>
+          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} title={blocked ? BUSY_REASON : filteredEntries.length === 0 ? "没有可反选的筛选结果" : "反选当前筛选显示的条目"} onclick={invertVisible}>反选</button>
+          <button type="button" class="btn btn-ghost btn-xs" disabled={blocked || filteredEntries.length === 0} title={blocked ? BUSY_REASON : filteredEntries.length === 0 ? "没有可清空的筛选结果" : "取消勾选当前筛选显示的全部条目"} onclick={clearVisible}>清空选择</button>
         </div>
       </div>
     </div>
@@ -307,7 +310,7 @@
         <Icon name="alert-circle" size={15} />
         <div class="clean-error-body">
           <span>预览读取失败：{previewError}</span>
-          <button type="button" class="btn btn-secondary btn-xs" disabled={loading || working} onclick={() => void loadPreview()}>
+          <button type="button" class="btn btn-secondary btn-xs" disabled={loading || working} title={loading || working ? BUSY_REASON : "重新读取待清理预览"} onclick={() => void loadPreview()}>
             <Icon name="refresh" size={12} />重试预览
           </button>
         </div>
@@ -353,6 +356,7 @@
                   class="checkbox"
                   {checked}
                   disabled={working}
+                  title={working ? BUSY_REASON : checked ? `取消勾选以保留 ${entry.path}` : `勾选以纳入永久删除：${entry.path}`}
                   onchange={(event) => togglePath(entry.path, event.currentTarget.checked)}
                 />
                 <Icon name={entry.isDir ? "folder" : "file"} size={14} />
@@ -414,7 +418,7 @@
       <Icon name="refresh" size={14} />重新预览
     </button>
     <span class="spacer"></span>
-    <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>取消</button>
+    <button type="button" class="btn btn-secondary" disabled={working} title={working ? BUSY_REASON : "取消且不删除任何文件"} onclick={onClose}>取消</button>
     <button
       type="button"
       class="btn btn-danger"

@@ -223,6 +223,7 @@
               type="button"
               class="btn btn-ghost btn-xs"
               disabled={working}
+              title={working ? BUSY_REASON : "将坏提交设为当前 HEAD"}
               onclick={() => { badRev = opened.snapshot.branch.headOid ?? "HEAD"; failure = null; }}
             >设为当前 HEAD</button>
           {/if}
@@ -236,6 +237,7 @@
           placeholder="输入提交哈希、分支或 HEAD"
           data-bisect-bad-input
           disabled={working || Boolean(blocker)}
+          title={working ? BUSY_REASON : blocker ?? "输入已知有问题的坏提交标识"}
           bind:value={badRev}
           oninput={() => { failure = null; }}
         />
@@ -271,6 +273,7 @@
           data-autofocus
           data-bisect-good-input
           disabled={working || Boolean(blocker)}
+          title={working ? BUSY_REASON : blocker ?? "输入更早正常的提交标识"}
           bind:value={goodRev}
           oninput={() => { failure = null; }}
         />
@@ -298,6 +301,7 @@
           aria-label="筛选近期提交"
           placeholder="按提交说明、作者或哈希筛选…"
           disabled={working}
+          title={working ? BUSY_REASON : "按提交说明、作者或哈希筛选"}
           bind:value={filterText}
         />
       </div>
@@ -327,6 +331,7 @@
                   class={`btn btn-xs ${isBad ? "btn-danger" : "btn-ghost"}`}
                   aria-pressed={isBad}
                   disabled={working || Boolean(blocker)}
+                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为坏提交`}
                   onclick={() => { badRev = commit.oid; failure = null; }}
                 >设为坏</button>
                 <button
@@ -334,6 +339,7 @@
                   class={`btn btn-xs ${isGood ? "btn-primary" : "btn-secondary"}`}
                   aria-pressed={isGood}
                   disabled={working || Boolean(blocker)}
+                  title={working ? BUSY_REASON : blocker ?? `将 ${shortOid(commit.oid)} 设为好提交`}
                   onclick={() => { goodRev = commit.oid; failure = null; }}
                 >设为好</button>
               </div>
@@ -358,7 +364,7 @@
   {/if}
 
   {#snippet footer()}
-    <button type="button" class="btn btn-secondary" disabled={working} onclick={onClose}>取消</button>
+    <button type="button" class="btn btn-secondary" disabled={working} title={working ? BUSY_REASON : "取消并关闭"} onclick={onClose}>取消</button>
     <button
       type="button"
       class="btn btn-primary"

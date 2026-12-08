@@ -181,7 +181,7 @@ const localToolReason = (state: CommandState) => (!state.hasRepo ? "先打开一
 
 const NO_FILE_REASON = "先选择一个文件";
 /** 审查工作台只在有审查目标时存在。 */
-const NO_REVIEW_TARGET = "没有审查来源：从 Cliora 发起审查后可用";
+const NO_REVIEW_TARGET = "没有审查来源：可在本地发起工作区审阅，或从 Cliora 发起审查";
 /** 只有改动视图与历史里的任务净差异有审阅队列；其它位置说明原因，而不是说「先选文件」。 */
 const NO_REVIEW_QUEUE = "只在审查视图里可用";
 
@@ -251,7 +251,7 @@ const VIEW_COMMANDS: CommandSpec[] = [
     id: "view.review",
     group: "视图",
     title: "审查",
-    hint: "打开 Cliora 审查工作台：任务净差异、意见与返回",
+    hint: "打开审查工作台：逐文件检视改动与批注",
     available: (state) => hasRepo(state) && Boolean(state.reviewWorkbench?.available),
     reason: (state) => (state.hasRepo ? NO_REVIEW_TARGET : "先打开一个仓库"),
   },
@@ -597,7 +597,7 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "branch.worktree",
     group: "任务",
     title: "新建工作区",
-    hint: "在新目录里检出新分支（git worktree），当前工作区不动",
+    hint: "在新目录里检出新分支，当前工作区不动",
     // SSH 远端仓库同样可用：由远端组件在远端主机上创建（旧组件提示更新）。
     available: hasRepo,
     reason: hasRepoReason,
@@ -622,14 +622,14 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "task.settings",
     group: "任务",
     title: "设置",
-    hint: "外观与运行环境",
+    hint: "外观、快捷键、Git 配置与外部工具",
     available: () => true,
   },
   {
     id: "task.reset",
     group: "任务",
     title: "重置当前分支…",
-    hint: "将当前分支重置到指定提交（soft / mixed / hard），执行前先预览影响",
+    hint: "将当前分支重置到指定提交，执行前先预览影响",
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
   },
@@ -645,7 +645,7 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "task.localReview",
     group: "任务",
     title: "本地审阅工作区改动",
-    hint: "在独立审阅工作台逐文件检视并批注当前工作区改动，与 Cliora 来源隔离",
+    hint: "在独立审阅工作台逐文件检视并批注当前工作区改动",
     available: hasRepo,
     reason: hasRepoReason,
   },
@@ -653,20 +653,20 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "task.gitConfig",
     group: "任务",
     title: "Git 配置…",
-    hint: "查看与修改白名单内的全局与当前仓库 Git 配置（作者、签名、模板等）",
+    hint: "查看与修改全局与当前仓库常用 Git 配置（作者、签名、模板等）",
     available: () => true,
   },
   {
     id: "task.externalTools",
     group: "任务",
     title: "外部工具配置…",
-    hint: "探测并配置本机外部编辑器、终端、Diff 与 Merge 工具（仅限本地仓库）",
+    hint: "探测并配置本机外部编辑器、终端与对比/合并工具（仅限本地仓库）",
     available: () => true,
   },
   {
     id: "task.bisect",
     group: "任务",
-    title: "二分排查（Bisect）…",
+    title: "二分排查…",
     hint: "通过二分法定位引入问题的首个提交",
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
@@ -675,7 +675,7 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "task.clean",
     group: "任务",
     title: "清理未跟踪文件…",
-    hint: "先 dry-run 预览并勾选，确认后永久删除未跟踪文件或目录",
+    hint: "先预览并勾选，确认后永久删除未跟踪文件或目录",
     available: (state) => hasRepo(state) && idle(state),
     reason: repoBusyReason,
   },
@@ -851,7 +851,7 @@ const SHELL_COMMANDS: CommandSpec[] = [
     id: "activityLog.toggle",
     group: "界面",
     title: "Git 活动日志",
-    hint: "展开或收起底部脱敏 Git 命令活动日志抽屉",
+    hint: "展开或收起底部 Git 活动日志抽屉",
     keywords: "activity log git console command output 活动日志 命令日志 诊断",
     available: hasRepo,
     reason: hasRepoReason,
@@ -1060,24 +1060,16 @@ export function paletteItems(state: CommandState): PaletteItem[] {
   });
 }
 
-/** 改动视图的溢出菜单：低频动作集中在这里，不占首屏。 */
+/** 改动视图的溢出菜单：工作区维护类低频动作集中在这里，移除与主界面/顶栏重复的同步与范围项。 */
 export const OVERFLOW_COMMAND_IDS = [
-  "task.scope",
   "task.clean",
   "task.publish",
-  "sync.fetch",
-  "sync.pull",
-  "sync.push",
   "dialog.dependencies",
 ] as const;
 
 /** 溢出菜单里每条动作的图标：菜单项要一眼看出是什么，不再统一用箭头。 */
 export const OVERFLOW_COMMAND_ICONS: Record<(typeof OVERFLOW_COMMAND_IDS)[number], IconName> = {
-  "task.scope": "layers",
   "task.clean": "eraser",
   "task.publish": "upload",
-  "sync.fetch": "download",
-  "sync.pull": "arrow-down",
-  "sync.push": "arrow-up",
   "dialog.dependencies": "package",
 };

@@ -15,6 +15,7 @@
   } from "../window";
   import { formatCheckedAt, pendingPushTitle } from "../labels";
   import { shortOid } from "../history";
+  import { joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
   import BrandMark from "./BrandMark.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -95,6 +96,9 @@
     onOpenExternalEditor?: () => void;
     onOpenExternalTerminal?: () => void;
     externalToolsDisabledReason?: string | null;
+    /** 仓库右键补齐：在系统文件管理器/远端文件树中显示、复制仓库路径。 */
+    onRevealRepo?: () => void;
+    onCopyRepoPath?: () => void;
   }
 
   let {
@@ -140,6 +144,8 @@
     onOpenExternalEditor,
     onOpenExternalTerminal,
     externalToolsDisabledReason = null,
+    onRevealRepo,
+    onCopyRepoPath,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -357,9 +363,10 @@
 
   function repoExternalEntries(): ContextMenuEntry[] {
     if (!repo) return [];
-    const entries: ContextMenuEntry[] = [];
+    const remote = Boolean(repo.host || repo.remotePath);
+    const openGroup: ContextMenuEntry[] = [];
     if (onOpenExternalEditor) {
-      entries.push({
+      openGroup.push({
         id: "external-editor",
         label: "在外部编辑器中打开",
         icon: "code",
@@ -368,7 +375,7 @@
       });
     }
     if (onOpenExternalTerminal) {
-      entries.push({
+      openGroup.push({
         id: "external-terminal",
         label: "在外部终端中打开",
         icon: "terminal",
@@ -376,7 +383,26 @@
         run: () => onOpenExternalTerminal?.(),
       });
     }
-    return entries;
+    if (onRevealRepo) {
+      openGroup.push({
+        id: "reveal-repo",
+        label: remote
+          ? "在远端文件树中显示"
+          : revealInSystemLabel(false, false, platform === "macos" ? "MacIntel" : undefined),
+        icon: "folder-open",
+        run: () => onRevealRepo?.(),
+      });
+    }
+    const copyGroup: ContextMenuEntry[] = [];
+    if (onCopyRepoPath) {
+      copyGroup.push({
+        id: "copy-repo-path",
+        label: "复制仓库路径",
+        icon: "copy",
+        run: () => onCopyRepoPath?.(),
+      });
+    }
+    return joinMenuGroups(openGroup, copyGroup);
   }
 
   function openRepoContextMenu(point: { x: number; y: number }) {
@@ -678,7 +704,7 @@
       class="icon-btn titlebar-settings"
       data-titlebar-control
       aria-label="设置"
-      title="设置：外观与运行环境"
+      title="打开设置"
       onclick={onSettings}
     >
       <Icon name="settings" size={16} />

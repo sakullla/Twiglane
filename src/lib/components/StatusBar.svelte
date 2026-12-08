@@ -220,12 +220,12 @@
       data-bisect-status
       aria-label={bisectLabel}
       title={culprit
-        ? `已定位首个坏提交 ${culprit}${bisectState.culpritSummary ? `：${bisectState.culpritSummary}` : ""}；点击查看详情或重置`
+        ? `已定位首个问题提交 ${culprit}${bisectState.culpritSummary ? `：${bisectState.culpritSummary}` : ""}；点击查看详情或结束排查`
         : `${bisectState.statusNote || "二分排查进行中"}；点击打开排查控制面板`}
       onclick={onOpenBisect}
     >
       <Icon name="bisect" size={12} />
-      <span>{culprit ? `Bisect 已定位 ${culprit}` : `Bisect${current ? ` ${current}` : " 进行中"}${bisectState.remainingSteps != null ? ` · ~${bisectState.remainingSteps} 步` : ""}`}</span>
+      <span>{culprit ? `二分排查已定位 ${culprit}` : `二分排查${current ? ` ${current}` : "进行中"}${bisectState.remainingSteps != null ? ` · ~${bisectState.remainingSteps} 步` : ""}`}</span>
     </button>
   {/if}
   {#if notice}
@@ -280,7 +280,7 @@
       {/if}
     </button>
   {/if}
-  {#if onToggleActivityLog}
+  {#if onToggleActivityLog && (activityLogOpen || activityErrorCount > 0)}
     <button
       type="button"
       class="sb-item sb-activity"
@@ -288,7 +288,7 @@
       data-activity-log-toggle
       aria-label={activityLogOpen ? "收起 Git 活动日志" : "展开 Git 活动日志"}
       aria-expanded={activityLogOpen}
-      title={hasRepo ? (activityLogOpen ? "收起底部 Git 活动日志抽屉" : "展开底部 Git 活动日志，查看本会话脱敏命令记录") : "先打开一个仓库"}
+      title={hasRepo ? (activityLogOpen ? "收起底部 Git 活动日志" : "展开底部 Git 活动日志，查看本会话命令记录") : "先打开一个仓库"}
       disabled={!hasRepo}
       onclick={onToggleActivityLog}
     >

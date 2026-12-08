@@ -2321,7 +2321,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       previousHead: commits[0].oid,
       headOid: target,
       branch: branch.name,
-      note: `已按 --${mode} 重置 ${branch.name}。`,
+      note: `已对 ${branch.name} 执行${mode === "soft" ? "软重置" : mode === "hard" ? "硬重置" : "混合重置"}。`,
       snapshot: snapshot(),
     }, 240);
   },
@@ -2493,7 +2493,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     const localName = trackAsName || (selected?.remote ? name.slice(name.indexOf("/") + 1) : name);
     stashRecords.unshift({
       oid: stashOid,
-      message: `twiglane: 切换至 ${localName} 前暂存`,
+      message: `twiglane: 切换至 ${localName} 前临时保存`,
       committedAt: now,
       parentOid: branch.headOid,
     });
@@ -2523,8 +2523,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       conflicted: false,
       conflictPaths: [],
       note: mode === "apply"
-        ? `已暂存改动并切换到 ${localName}，并尝试带回改动（原储藏已保留）。`
-        : `已暂存改动并切换到 ${localName}，原改动保留在储藏列表中。`,
+        ? `已临时保存改动并切换到 ${localName}，并尝试带回改动（原临时保存记录已保留）。`
+        : `已临时保存改动并切换到 ${localName}，原改动保留在临时保存列表中。`,
     }, 220);
   },
   restoreCommitFilePreview: (

@@ -21,6 +21,8 @@
       comments: number;
       /** 来源状态点：ok 正常，warn 需要注意（来源失效、读取失败等）。 */
       tone: "ok" | "warn";
+      /** 区分本地独立审阅与 Cliora 审查提示。 */
+      mode?: "local" | "cliora";
     } | null;
     onView: (view: WorkspaceView) => void;
   }
@@ -44,12 +46,13 @@
     {@const notes = reviewItem ? [count > 0 ? `${count} 条意见` : null, warn ? "需要处理" : null].filter(Boolean) : []}
     {@const shortcutTokens = effectiveShortcutTokens(item.commandId)}
     {@const shortcutText = shortcutTokens.length > 0 ? `（${shortcutTokens.join("+")}）` : ""}
+    {@const reviewTitle = review?.mode === "local" ? "本地审阅工作台" : "Cliora 审查工作台"}
     <button
       type="button"
       data-view={item.id}
       aria-current={view === item.id ? "page" : undefined}
       aria-label={reviewItem ? (notes.length > 0 ? `${item.label}（${notes.join("，")}）` : item.label) : count > 0 ? `${item.label} ${count}` : item.label}
-      title={reviewItem ? `${item.label}${shortcutText}：Cliora 审查工作台${warn ? "，来源需要处理" : ""}` : `${item.label}${shortcutText}`}
+      title={reviewItem ? `${item.label}${shortcutText}：${reviewTitle}${warn ? "，来源需要处理" : ""}` : `${item.label}${shortcutText}`}
       onclick={() => onView(item.id)}
     >
       <Icon name={item.icon} size={13} />

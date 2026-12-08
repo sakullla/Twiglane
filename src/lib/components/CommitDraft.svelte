@@ -340,11 +340,30 @@
     void tick().then(() => textarea?.focus());
   }
 
+  function toggleOptions() {
+    const next = !optionsOpen;
+    optionsOpen = next;
+    if (next) {
+      coAuthorOpen = false;
+      fixupOpen = false;
+    }
+  }
+
+  function toggleCoAuthor() {
+    const next = !coAuthorOpen;
+    coAuthorOpen = next;
+    if (next) {
+      optionsOpen = false;
+      fixupOpen = false;
+    }
+  }
+
   async function toggleFixup() {
     if (fixupOpen) {
       fixupOpen = false;
       return;
     }
+    optionsOpen = false;
     coAuthorOpen = false;
     fixupOpen = true;
     fixupError = null;
@@ -845,8 +864,8 @@
         aria-label={activeOptionCount > 0 ? `提交选项（已启用 ${activeOptionCount} 项）` : "提交选项"}
         aria-expanded={optionsOpen}
         aria-controls="composer-options-panel"
-        title={disabled ? BUSY_REASON : optionsDisabledReason ?? "展开提交选项（--signoff、签名策略、--allow-empty、--no-verify）"}
-        onclick={() => (optionsOpen = !optionsOpen)}
+        title={disabled ? BUSY_REASON : optionsDisabledReason ?? "展开提交选项（署名、签名策略、允许空提交、跳过提交钩子）"}
+        onclick={toggleOptions}
       >
         <Icon name="sliders" size={13} />
         {#if activeOptionCount > 0}
@@ -965,7 +984,7 @@
           aria-label="更多提交操作"
           aria-haspopup="menu"
           aria-expanded={moreOpen}
-          title="更多：处理冲突、撤销提交、放弃修改与同步"
+          title="更多提交与工作区维护操作"
           bind:this={moreButton}
           onclick={(event) => void toggleMore(event.detail === 0 ? "first" : undefined)}
           onkeydown={(event) => {
@@ -1058,10 +1077,7 @@
             aria-expanded={coAuthorOpen}
             title="插入 Co-authored-by 共同作者尾行"
             onmousedown={(event) => event.preventDefault()}
-            onclick={() => {
-              fixupOpen = false;
-              coAuthorOpen = !coAuthorOpen;
-            }}
+            onclick={toggleCoAuthor}
           >+ 共同作者</button>
           {#if hasHistoryEntry}
             <button
@@ -1071,10 +1087,10 @@
               data-fixup-toggle
               disabled={disabled}
               aria-expanded={fixupOpen}
-              title="选择近期提交生成 fixup! / squash! 标题前缀"
+              title="选择近期提交生成关联修复或合并修正前缀（fixup! / squash!）"
               onmousedown={(event) => event.preventDefault()}
               onclick={() => void toggleFixup()}
-            >fixup!</button>
+            >关联修复</button>
           {/if}
           {#if onReloadTemplate}
             <button
@@ -1082,7 +1098,7 @@
               class="composer-prefix-chip composer-helper-chip"
               data-reload-template
               disabled={disabled}
-              title="从仓库配置的 commit.template 重新载入提交模板"
+              title="从仓库配置的提交模板重新载入说明（commit.template）"
               onmousedown={(event) => event.preventDefault()}
               onclick={() => void onReloadTemplate?.()}
             >载入模板</button>
@@ -1095,7 +1111,7 @@
   {#if coAuthorOpen}
     <div class="composer-subpanel" data-coauthor-panel role="region" aria-label="添加共同作者">
       <div class="composer-subpanel-head">
-        <strong>添加共同作者（Co-authored-by）</strong>
+        <strong title="在提交说明末尾追加 Co-authored-by 尾行">添加共同作者</strong>
         <button type="button" class="icon-btn sm" aria-label="关闭共同作者面板" onclick={() => (coAuthorOpen = false)}>
           <Icon name="x" size={12} />
         </button>
@@ -1147,14 +1163,26 @@
   {/if}
 
   {#if fixupOpen}
-    <div class="composer-subpanel" data-fixup-panel role="region" aria-label="创建 fixup 或 squash 提交">
+    <div class="composer-subpanel" data-fixup-panel role="region" aria-label="关联修复或合并修正提交">
       <div class="composer-subpanel-head">
-        <div class="segmented" role="group" aria-label="前缀类型">
-          <button type="button" aria-pressed={fixupKind === "fixup!"} onclick={() => (fixupKind = "fixup!")}>fixup!</button>
-          <button type="button" aria-pressed={fixupKind === "squash!"} onclick={() => (fixupKind = "squash!")}>squash!</button>
+        <div class="segmented" role="group" aria-label="关联类型">
+          <button
+            type="button"
+            data-fixup-kind="fixup!"
+            aria-pressed={fixupKind === "fixup!"}
+            title="生成 fixup! 前缀，交互式变基时自动合并且保留原说明"
+            onclick={() => (fixupKind = "fixup!")}
+          >修复提交</button>
+          <button
+            type="button"
+            data-fixup-kind="squash!"
+            aria-pressed={fixupKind === "squash!"}
+            title="生成 squash! 前缀，交互式变基时自动合并并可编辑说明"
+            onclick={() => (fixupKind = "squash!")}
+          >合并修正</button>
         </div>
         <span class="spacer"></span>
-        <button type="button" class="icon-btn sm" aria-label="关闭 fixup 选择" onclick={() => (fixupOpen = false)}>
+        <button type="button" class="icon-btn sm" aria-label="关闭关联修复选择" onclick={() => (fixupOpen = false)}>
           <Icon name="x" size={12} />
         </button>
       </div>
@@ -1190,38 +1218,38 @@
         </p>
       {/if}
       <div class="composer-options-grid">
-        <label class="composer-opt-check">
+        <label class="composer-opt-check" title="在提交说明末尾追加 Signed-off-by 署名行（--signoff）">
           <input
             type="checkbox"
             data-commit-opt-signoff
             checked={activeOptions.signoff}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "在提交说明末尾追加 Signed-off-by 行"}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "在提交说明末尾追加 Signed-off-by 署名行（--signoff）"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ signoff: (event.currentTarget as HTMLInputElement).checked })}
           />
-          <span>署名（--signoff）</span>
+          <span>附加署名</span>
         </label>
-        <label class="composer-opt-check">
+        <label class="composer-opt-check" title="允许在暂存区为空时创建空提交（--allow-empty）">
           <input
             type="checkbox"
             data-commit-opt-allow-empty
             checked={activeOptions.allowEmpty}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "允许在暂存区为空时创建空提交"}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "允许在暂存区为空时创建空提交（--allow-empty）"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ allowEmpty: (event.currentTarget as HTMLInputElement).checked })}
           />
-          <span>允许空提交（--allow-empty）</span>
+          <span>允许空提交</span>
         </label>
-        <label class="composer-opt-check danger">
+        <label class="composer-opt-check danger" title="跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）">
           <input
             type="checkbox"
             data-commit-opt-noverify
             checked={activeOptions.noVerify}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "跳过本地 pre-commit / commit-msg 钩子，提交后自动复位"}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ noVerify: (event.currentTarget as HTMLInputElement).checked })}
           />
-          <span>跳过提交钩子（--no-verify）</span>
+          <span>跳过提交钩子</span>
         </label>
         <label class="composer-opt-select">
           <span>签名策略</span>
@@ -1229,13 +1257,13 @@
             aria-label="本次签名策略"
             data-commit-opt-gpg
             value={activeOptions.gpgSign}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "选择本次提交的 GPG / SSH 签名策略"}
+            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "选择本次提交的签名策略（默认 / -S / --no-gpg-sign）"}
             disabled={disabled || Boolean(optionsDisabledReason)}
             onchange={(event) => updateOptions({ gpgSign: (event.currentTarget as HTMLSelectElement).value as CommitGpgSign })}
           >
             <option value="default">跟随仓库默认</option>
-            <option value="sign">强制签名（-S）</option>
-            <option value="no-sign">本次不签名（--no-gpg-sign）</option>
+            <option value="sign">本次强制签名</option>
+            <option value="no-sign">本次不签名</option>
           </select>
         </label>
       </div>
@@ -1243,16 +1271,16 @@
   {/if}
 
   {#if activeOptions.noVerify}
-    <div class="composer-meta composer-noverify-warn" data-commit-noverify-warning role="status">
+    <div class="composer-meta composer-noverify-warn" data-commit-noverify-warning role="status" title="已启用 --no-verify，本次提交将跳过本地钩子">
       <Icon name="alert" size={12} />
-      <span>已启用 --no-verify：本次提交将跳过 pre-commit 与 commit-msg 等本地钩子，提交完成后将自动复位。</span>
+      <span>本次提交将跳过本地提交钩子，提交完成后将自动复位。</span>
     </div>
   {/if}
 
   {#if allowEmpty && paths.length === 0}
-    <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status">
+    <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status" title="已启用 --allow-empty">
       <Icon name="info" size={12} />
-      <span>允许空提交（--allow-empty）：当前暂存区为空，将创建一条不含文件改动的空提交。</span>
+      <span>已允许空提交：当前暂存区为空，将创建一条不含文件改动的提交。</span>
     </div>
   {/if}
 
@@ -1537,20 +1565,19 @@
 
   .composer-prefix-row {
     display: flex;
-    align-items: center;
+    flex-direction: column;
     gap: var(--space-4);
     padding: var(--space-6) var(--space-8);
     border-top: 1px solid var(--border);
-    overflow-x: auto;
-    scrollbar-width: none;
   }
 
   .composer-prefixes,
   .composer-helpers {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-4);
-    flex: none;
+    min-width: 0;
   }
 
   .composer-prefix-chip {
@@ -1623,6 +1650,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-6);
+    max-height: 200px;
+    overflow-y: auto;
     padding: var(--space-8);
     border-radius: var(--radius-sm);
     background: var(--surface-2);

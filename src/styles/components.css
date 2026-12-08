@@ -2523,8 +2523,22 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
    基础层（T1）的取值保持不变。
    ========================================================================== */
 
-/* 提交区「更多」菜单：固定定位在按钮上方（由 CommitDraft 计算），宽度不再受文件列表栏宽限制。 */
-.composer-more-menu { width: 300px; min-width: 0; max-width: calc(100vw - 16px); overflow: auto; }
+/* 提交区「更多」菜单：固定定位在按钮上方（由 CommitDraft 计算），条目紧凑单行，说明退入悬停提示与读屏。 */
+.composer-more-menu { width: 248px; min-width: 0; max-width: calc(100vw - 16px); overflow: auto; }
+.composer-more-menu .menu-item { position: relative; min-height: var(--menu-item-height); align-items: center; }
+.composer-more-menu .menu-item small,
+.composer-more-menu .menu-item .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 /* 菜单里的放弃/撤销会叠出确认 modal：modal 打开期间把菜单本身藏起来，modal 仍可见。 */
 .composer-more-menu:has([data-modal-backdrop]) { visibility: hidden; }
 .composer-more-menu [data-modal-backdrop] { visibility: visible; }

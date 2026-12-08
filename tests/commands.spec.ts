@@ -472,9 +472,10 @@ describe("文件导航命令", () => {
 
   it("注册 R3/R4/R5/R7 新任务命令（二分排查、清理未跟踪、撤销上一步、快捷键设置）并同步自定义快捷键", () => {
     try {
-      // 溢出菜单包含清理未跟踪文件且具备图标映射
-      expect(OVERFLOW_COMMAND_IDS).toContain("task.clean");
+      // 溢出菜单精简为工作区维护项（移除与顶栏/主界面重复的同步与提交范围项）
+      expect(OVERFLOW_COMMAND_IDS).toEqual(["task.clean", "task.publish", "dialog.dependencies"]);
       expect(OVERFLOW_COMMAND_ICONS["task.clean"]).toBe("eraser");
+      expect(commandById("task.bisect")!.title).toBe("二分排查…");
 
       // 任务组新命令可用性与禁用原因
       for (const id of ["task.bisect", "task.clean", "task.quickUndo"]) {

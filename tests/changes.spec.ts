@@ -458,7 +458,9 @@ describe("主工作台", () => {
     await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
     const healthy = screen.getByRole("menu", { name: "更多提交操作" });
     expect(healthy.textContent).not.toContain("运行依赖");
-    expect(healthy.textContent).toContain("获取更新");
+    expect(healthy.textContent).not.toContain("获取更新");
+    expect(healthy.textContent).toContain("清理未跟踪文件");
+    expect(healthy.textContent).toContain("发布分支");
     cleanup();
 
     mocks.getSettings.mockResolvedValue({

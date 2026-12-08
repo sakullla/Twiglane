@@ -397,7 +397,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       return el!;
     });
     await fireEvent.contextMenu(row, { clientX: 60, clientY: 60 });
-    const stashItem = await screen.findByRole("menuitem", { name: /仅临时保存所选文件/ });
+    const stashItem = await screen.findByRole("menuitem", { name: /临时保存此文件/ });
     await fireEvent.click(stashItem);
 
     const dialog = await screen.findByRole("dialog", { name: /临时保存/ });
@@ -432,8 +432,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       ?? screen.getByRole("button", { name: /提交选项/ });
     await fireEvent.click(optionsToggle);
 
-    const allowEmptyBox = screen.getByRole("checkbox", { name: /允许空提交|--allow-empty/ });
-    const noVerifyBox = screen.getByRole("checkbox", { name: /跳过钩子|--no-verify/ });
+    const allowEmptyBox = screen.getByRole("checkbox", { name: /允许空提交/ });
+    const noVerifyBox = screen.getByRole("checkbox", { name: /跳过提交钩子/ });
     await fireEvent.click(allowEmptyBox);
     await fireEvent.click(noVerifyBox);
 
@@ -465,7 +465,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     expect(settingsDialog.querySelector('[data-settings-section="git-config"]')).toBeTruthy();
   });
 
-  it("R4：打开仓库时已有未保存草稿，commit.template 不覆盖现有草稿", async () => {
+  it("R4：打开仓库时已有未保存草稿，commit.template 只探测配置态且不覆盖现有草稿；未配置仓库隐藏「载入模板」", async () => {
     mocks.api.commitTemplate.mockResolvedValue({
       configured: true,
       path: ".gitmessage",
@@ -475,11 +475,26 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, "用户正在写的草稿"));
 
     await openLocalRepo();
-    await waitFor(() => {
-      const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea");
-      expect(textarea?.value).toBe("用户正在写的草稿");
+    await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
+    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    expect(textarea.value).toBe("用户正在写的草稿");
+    await fireEvent.focus(textarea);
+    expect(document.querySelector("[data-reload-template]")).toBeTruthy();
+
+    // 未配置 commit.template 的仓库彻底隐藏「载入模板」按钮
+    cleanup();
+    resetMocks();
+    mocks.api.commitTemplate.mockResolvedValue({
+      configured: false,
+      path: null,
+      content: null,
+      warning: null,
     });
-    expect(mocks.api.commitTemplate).not.toHaveBeenCalled();
+    mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, ""));
+    await openLocalRepo();
+    await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
+    await fireEvent.focus(document.querySelector<HTMLTextAreaElement>(".composer textarea")!);
+    expect(document.querySelector("[data-reload-template]")).toBeNull();
   });
 
   it("R6：从 DiffView 右键触发「查看此行历史」唤起 LineHistoryModal 并请求 lineHistory", async () => {
@@ -527,7 +542,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     );
   });
 
-  it("R7：从改动左栏按钮打开 PatchModal 并调用 exportPatch 导出补丁", async () => {
+  it("R7：改动左栏顶条仅留临时保存与工作区工具菜单，通过工具菜单打开 PatchModal 并调用 exportPatch 导出补丁", async () => {
     mocks.savePatchFile.mockResolvedValue("C:/work/changes.patch");
     mocks.api.exportPatch.mockResolvedValue({
       generation: 4,
@@ -538,9 +553,12 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     });
 
     await openLocalRepo();
-    const patchBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-patch]')!;
-    expect(patchBtn).toBeTruthy();
-    await fireEvent.click(patchBtn);
+    expect(document.querySelector('.workbench-view[data-active="true"] [data-pane-local-review]')).toBeNull();
+    expect(document.querySelector('.workbench-view[data-active="true"] [data-pane-patch]')).toBeNull();
+    const toolsBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]')!;
+    expect(toolsBtn).toBeTruthy();
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "补丁导出与应用…" }));
 
     const dialog = await screen.findByRole("dialog", { name: /补丁/ });
     const exportTab = within(dialog).getByRole("tab", { name: /导出/ });
@@ -685,7 +703,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     ftRemote.unmount();
   });
 
-  it("R11：底部 Git 活动日志抽屉与终端互斥展开，且同步 data-activity-log-open 与 --terminal-toast-offset", async () => {
+  it("R11：状态栏默认隐藏活动日志按钮，通过工作区工具菜单展开后与终端互斥切换并同步 data-activity-log-open", async () => {
     mocks.api.gitActivityLog.mockResolvedValue({
       entries: [
         {
@@ -705,24 +723,29 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     });
 
     await openLocalRepo();
-    const activityToggle = document.querySelector<HTMLButtonElement>("[data-activity-log-toggle]")!;
+    // 默认无错误且未展开时，状态栏不渲染常驻活动日志按钮
+    expect(document.querySelector("[data-activity-log-toggle]")).toBeNull();
     const terminalToggle = document.querySelector<HTMLButtonElement>("[data-terminal-toggle]")!;
-    expect(activityToggle).toBeTruthy();
     expect(terminalToggle).toBeTruthy();
 
-    // 展开 Git 活动日志抽屉
-    await fireEvent.click(activityToggle);
+    // 从改动左栏「更多工作区工具」展开 Git 活动日志抽屉，状态栏随之浮现活动日志收起入口
+    const toolsBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]')!;
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Git 活动日志" }));
     await waitFor(() => expect(mocks.api.gitActivityLog).toHaveBeenCalledWith(LOCAL_REPO));
     await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
     expect(document.documentElement.dataset.terminalOpen).not.toBe("true");
+    expect(document.querySelector("[data-activity-log-toggle]")).toBeTruthy();
 
-    // 点击底部终端开关：自动收起活动日志抽屉，打开终端
+    // 点击底部终端开关：自动收起活动日志抽屉（且无失败计数时状态栏按钮随之隐藏），打开终端
     await fireEvent.click(terminalToggle);
     await waitFor(() => expect(document.documentElement.dataset.terminalOpen).toBe("true"));
     expect(document.documentElement.dataset.activityLogOpen).toBeUndefined();
+    expect(document.querySelector("[data-activity-log-toggle]")).toBeNull();
 
-    // 再次点击活动日志开关：自动收起终端，重新展开活动日志抽屉
-    await fireEvent.click(activityToggle);
+    // 再次通过工作区工具菜单展开活动日志：自动收起终端，重新展开活动日志抽屉
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Git 活动日志" }));
     await waitFor(() => expect(document.documentElement.dataset.activityLogOpen).toBe("true"));
     expect(document.documentElement.dataset.terminalOpen).toBeUndefined();
   });

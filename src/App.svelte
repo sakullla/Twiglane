@@ -171,6 +171,13 @@
   import CompareModal from "./lib/components/CompareModal.svelte";
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./lib/components/ContextMenu.svelte";
+  import {
+    copyPathSubmenu,
+    ignoreSubmenu,
+    joinMenuGroups,
+    openWithSubmenu,
+    revealInSystemLabel,
+  } from "./lib/menu-helpers";
   import Modal, { openModalCount } from "./lib/components/Modal.svelte";
   import CommitDraft, {
     applyFixupPrefix,
@@ -572,9 +579,10 @@
   /** R9 持久化的本机外部工具配置（仅本地仓库可用）。 */
   let externalTools = $state<ExternalToolsConfig | null>(null);
   const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库";
-  /** R4 提交选项、commit.template 警告与近期作者补全候选。 */
+  /** R4 提交选项、commit.template 配置态/警告与近期作者补全候选。 */
   let commitOptions = $state<CommitOptions>({ ...DEFAULT_COMMIT_OPTIONS });
   let commitTemplateWarning = $state<string | null>(null);
+  let commitTemplateConfigured = $state(false);
   let recentAuthors = $state<CommitAuthorSuggestion[]>([]);
   let commitTemplateSerial = 0;
   let recentAuthorsSerial = 0;
@@ -1312,10 +1320,14 @@
     return null;
   });
 
-  /** 审查视图在切换条上的标记：意见数与状态点。审查视图本身打开着时也保留这一项。 */
+  /** 审查视图在切换条上的标记：意见数、状态点与本地/Cliora 模式。审查视图本身打开着时也保留这一项。 */
   let reviewSwitch = $derived(
     hasReviewTarget || workspaceView === "review"
-      ? { comments: taskComments.length, tone: (reviewBlock && reviewBlock.kind !== "no-source") || reviewActions.issueOf(workbenchId) ? "warn" as const : "ok" as const }
+      ? {
+          comments: taskComments.length,
+          tone: (reviewBlock && reviewBlock.kind !== "no-source") || reviewActions.issueOf(workbenchId) ? "warn" as const : "ok" as const,
+          mode: reviewSourceKind === "standalone" ? "local" as const : "cliora" as const,
+        }
       : null,
   );
 
@@ -2571,13 +2583,17 @@
     }
   }
 
-  /** R4 自动/手动读取 commit.template：自动加载不覆盖非空草稿，手动重载会更新草稿并反馈。 */
+  /** R4 自动/手动读取 commit.template：打开仓库时只读探测配置态（不覆盖非空草稿），手动重载会更新草稿并反馈。 */
   async function loadCommitTemplate(repoPath: string, generation: number, explicit: boolean): Promise<void> {
-    if (typeof api.commitTemplate !== "function") return;
+    if (typeof api.commitTemplate !== "function") {
+      commitTemplateConfigured = false;
+      return;
+    }
     const serial = ++commitTemplateSerial;
     try {
       const result = await api.commitTemplate(repoPath, generation, nextId());
       if (serial !== commitTemplateSerial || opened?.summary.path !== repoPath) return;
+      commitTemplateConfigured = Boolean(result.configured);
       commitTemplateWarning = result.warning ?? null;
       if (!result.configured || !result.content) {
         if (explicit) {
@@ -2595,7 +2611,10 @@
       if (serial !== commitTemplateSerial || opened?.summary.path !== repoPath) return;
       const failure = normalizeError(error);
       if (explicit) showError(failure);
-      else if (failure.code !== "remote_unsupported") commitTemplateWarning = failure.message;
+      else {
+        commitTemplateConfigured = false;
+        if (failure.code !== "remote_unsupported") commitTemplateWarning = failure.message;
+      }
     }
   }
 
@@ -3161,6 +3180,7 @@
     commitError = null;
     commitOptions = { ...DEFAULT_COMMIT_OPTIONS };
     commitTemplateWarning = null;
+    commitTemplateConfigured = false;
     recentAuthors = [];
     recentAuthorsSerial += 1;
     activityErrorCount = 0;
@@ -3229,7 +3249,7 @@
     live = `已打开 ${next.summary.name}`;
     void probeMerge();
     void loadSelectedDiff();
-    if (!draft.trim()) void loadCommitTemplate(next.summary.path, next.generation, false);
+    void loadCommitTemplate(next.summary.path, next.generation, false);
     if (!next.snapshot.branch.unborn) void warmRecentAuthors(next.summary.path, next.generation);
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
@@ -6131,6 +6151,7 @@
         reviewSourceMode = "cliora";
         commitOptions = { ...DEFAULT_COMMIT_OPTIONS };
         commitTemplateWarning = null;
+        commitTemplateConfigured = false;
         recentAuthors = [];
         activityLogOpen = false;
         activityErrorCount = 0;
@@ -6275,20 +6296,62 @@
     }
   }
 
-  function systemFileMenu(path: string, deleted: boolean): ContextMenuEntry[] {
-    const revealLabel = navigator.platform?.toLowerCase().includes("mac") ? "在访达中显示" : "在资源管理器中显示";
-    return [{
-      id: "reveal",
-      label: remoteKey && deleted ? "在文件树中显示所在目录" : remoteKey ? "在本机显示临时副本" : revealLabel,
-      icon: "folder-open",
-      run: () => void revealInFolder(path),
-    }, {
-      id: "open",
-      label: remoteKey ? "用本机默认程序打开临时副本" : "用默认程序打开",
-      icon: "file",
-      disabledReason: deleted ? "文件已删除，工作区里没有它" : undefined,
-      run: () => void openWithDefault(path),
-    }, { separator: true }];
+  async function revealRepoRoot(path: string) {
+    try {
+      if (isRemoteRepositoryKey(path)) {
+        if (opened?.summary.path === path) showFiles();
+        return;
+      }
+      await api.revealPath(path, "");
+    } catch (error) {
+      showError(normalizeError(error));
+    }
+  }
+
+  function openWorkspaceToolsMenu(anchor: HTMLElement) {
+    const rect = anchor.getBoundingClientRect();
+    const busy = writeLocked ? switchBlockedReason(commandState) : undefined;
+    const entries = joinMenuGroups(
+      [
+        {
+          id: "tools-local-review",
+          label: "本地审阅工作区改动",
+          icon: "eye",
+          run: () => runCommand("task.localReview"),
+        },
+        {
+          id: "tools-patch",
+          label: "补丁导出与应用…",
+          icon: "file-diff",
+          run: () => runCommand("task.patch"),
+        },
+      ],
+      [
+        {
+          id: "tools-clean",
+          label: "清理未跟踪文件…",
+          icon: "eraser",
+          disabledReason: busy,
+          run: () => runCommand("task.clean"),
+        },
+        {
+          id: "tools-reflog",
+          label: "操作记录…",
+          icon: "history",
+          run: () => runCommand("task.reflog"),
+        },
+      ],
+      [
+        {
+          id: "tools-activity-log",
+          label: "Git 活动日志",
+          icon: "list",
+          checked: activityLogOpen,
+          run: () => runCommand("activityLog.toggle"),
+        },
+      ],
+    );
+    contextMenu = { x: rect.left, y: rect.bottom + 4, entries, label: "更多工作区工具" };
   }
 
   async function ignore(relative: string, local: boolean) {
@@ -6311,31 +6374,44 @@
   function batchContextMenu(point: { x: number; y: number }) {
     const busy = writeLocked ? switchBlockedReason(commandState) : undefined;
     const { stage, unstage, discard, conflicts } = batch;
-    const entries: ContextMenuEntry[] = [{ heading: `已选 ${selectedRows.length} 个文件` }];
-    if (stage.length > 0) entries.push({ id: "stage", label: `暂存 ${stage.length} 个文件`, icon: "plus", shortcut: "空格", disabledReason: busy, run: () => void runBatch("stage", stage) });
-    if (unstage.length > 0) entries.push({ id: "unstage", label: `取消暂存 ${unstage.length} 个文件`, icon: "minus", disabledReason: busy, run: () => void runBatch("unstage", unstage) });
-    if (discard.length > 0) entries.push({ id: "discard", label: `放弃 ${discard.length} 个文件的更改…`, icon: "trash", danger: true, disabledReason: busy, run: () => void recovery?.discard(discard) });
+    const primary: ContextMenuEntry[] = [{ heading: `已选 ${selectedRows.length} 个文件` }];
+    if (stage.length > 0) primary.push({ id: "stage", label: `暂存 ${stage.length} 个文件`, icon: "plus", shortcut: "空格", disabledReason: busy, run: () => void runBatch("stage", stage) });
+    if (unstage.length > 0) primary.push({ id: "unstage", label: `取消暂存 ${unstage.length} 个文件`, icon: "minus", disabledReason: busy, run: () => void runBatch("unstage", unstage) });
     const stashablePaths = [...new Set(selectedRows.filter((item) => !item.unmerged).map((item) => item.path))];
     if (stashablePaths.length > 0) {
-      entries.push({
+      primary.push({
         id: "stash-selected",
-        label: `仅临时保存所选 ${stashablePaths.length} 个文件…`,
+        label: `临时保存所选 ${stashablePaths.length} 个文件…`,
         icon: "archive",
         disabledReason: busy,
         run: () => openStash(stashablePaths),
       });
-      entries.push({
-        id: "export-patch-selected",
-        label: `导出所选 ${stashablePaths.length} 个文件为 .patch…`,
-        icon: "download",
-        disabledReason: busy,
-        run: () => openPatch("export", { kind: "worktree", paths: stashablePaths }),
-      });
     }
-    if (conflicts > 0) entries.push({ heading: `已排除 ${conflicts} 个冲突文件，请到分支合并里处理` });
-    entries.push({ separator: true });
-    entries.push({ id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void copyText(selectedRows.map((item) => item.path).join("\n"), "相对路径") });
-    contextMenu = { x: point.x, y: point.y, entries, label: `${selectedRows.length} 个文件的操作` };
+    if (discard.length > 0) primary.push({ id: "discard", label: `放弃 ${discard.length} 个文件的更改…`, icon: "trash", danger: true, disabledReason: busy, run: () => void recovery?.discard(discard) });
+    if (conflicts > 0) primary.push({ heading: `已排除 ${conflicts} 个冲突文件，请到分支合并里处理` });
+    const secondary: (ContextMenuEntry | null)[] = [
+      copyPathSubmenu({
+        onCopyRelative: () => void copyText(selectedRows.map((item) => item.path).join("\n"), "相对路径"),
+        onCopyAbsolute: () => void copyText(selectedRows.map((item) => absolutePath(item.path)).join("\n"), "完整路径"),
+        onCopyName: () => void copyText(selectedRows.map((item) => item.path.split("/").pop() ?? item.path).join("\n"), "文件名"),
+      }),
+      stashablePaths.length > 0
+        ? {
+            id: "more-submenu",
+            label: "更多",
+            icon: "more",
+            submenu: [
+              {
+                id: "export-patch-selected",
+                label: `导出所选 ${stashablePaths.length} 个文件的补丁…`,
+                icon: "download",
+                run: () => openPatch("export", { kind: "worktree", paths: stashablePaths }),
+              },
+            ],
+          }
+        : null,
+    ];
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, secondary), label: `${selectedRows.length} 个文件的操作` };
   }
 
   function fileContextMenu(row: FileRow, point: { x: number; y: number }) {
@@ -6345,30 +6421,24 @@
     }
     const busy = writeLocked ? switchBlockedReason(commandState) : undefined;
     const deleted = row.side === "unstaged" ? row.unstaged === "deleted" : row.staged === "deleted";
-    const entries: ContextMenuEntry[] = [];
+    const gone = row.unstaged === "deleted" || (row.unstaged === "none" && row.staged === "deleted");
+    const primary: ContextMenuEntry[] = [];
     if (row.unmerged) {
-      entries.push({ id: "resolve", label: "处理冲突…", icon: "merge", run: () => openConflict(row.path) });
+      primary.push({ id: "resolve", label: "处理冲突…", icon: "merge", run: () => openConflict(row.path) });
     } else if (row.side === "unstaged") {
-      entries.push({ id: "stage", label: "暂存", icon: "plus", shortcut: "空格", disabledReason: busy, run: () => void stagePath(row.path) });
+      primary.push({ id: "stage", label: "暂存", icon: "plus", shortcut: "空格", disabledReason: busy, run: () => void stagePath(row.path) });
     } else {
-      entries.push({ id: "unstage", label: "取消暂存", icon: "minus", shortcut: "空格", disabledReason: busy, run: () => void unstagePath(row.path) });
+      primary.push({ id: "unstage", label: "取消暂存", icon: "minus", shortcut: "空格", disabledReason: busy, run: () => void unstagePath(row.path) });
     }
     if (!row.unmerged) {
-      entries.push({
+      primary.push({
         id: "stash-file",
-        label: "仅临时保存所选文件…",
+        label: "临时保存此文件…",
         icon: "archive",
         disabledReason: busy,
         run: () => openStash([row.path]),
       });
-      entries.push({
-        id: "export-patch-file",
-        label: "导出为 .patch 文件…",
-        icon: "download",
-        disabledReason: busy,
-        run: () => openPatch("export", { kind: "worktree", paths: [row.path] }),
-      });
-      entries.push({
+      primary.push({
         id: "discard",
         label: row.untracked ? "删除未跟踪文件…" : "放弃更改…",
         icon: "trash",
@@ -6377,8 +6447,14 @@
         run: () => void recovery?.discard([row.path]),
       });
     }
-    entries.push({ separator: true });
-    entries.push({
+    const inspect: ContextMenuEntry[] = [
+      { id: "history", label: "查看文件历史", icon: "history", run: () => openFileHistory(row.path) },
+    ];
+    if (filesViewEnabled) {
+      inspect.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", disabledReason: gone ? "文件已删除，工作区里没有它" : undefined, run: () => openBlameView(row.path, null, null) });
+      inspect.push({ id: "files", label: "在文件树中显示", icon: "folder", run: () => void revealInFiles(row.path) });
+    }
+    inspect.push({
       id: "full",
       label: diffFullFile ? "只看改动部分" : "查看完整文件",
       icon: "rows",
@@ -6387,47 +6463,51 @@
         setFullFile(!diffFullFile);
       },
     });
-    entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => openFileHistory(row.path) });
-    if (filesViewEnabled) {
-      const gone = row.unstaged === "deleted" || (row.unstaged === "none" && row.staged === "deleted");
-      entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", disabledReason: gone ? "文件已删除，工作区里没有它" : undefined, run: () => openBlameView(row.path, null, null) });
-    }
-    if (filesViewEnabled) {
-      entries.push({
-        id: "files",
-        label: "在文件树中显示",
-        icon: "folder",
-        run: () => void revealInFiles(row.path),
-      });
-    }
-    entries.push({ separator: true });
-    entries.push({
-      id: "external-editor",
-      label: "在外部编辑器中打开",
-      icon: "code",
-      disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
-      run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: row.path }),
-    });
-    entries.push(...systemFileMenu(row.path, deleted));
-    entries.push({ id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void copyText(row.path, "相对路径") });
-    entries.push({ id: "copy-abs", label: "复制完整路径", icon: "copy", run: () => void copyText(absolutePath(row.path), "完整路径") });
-    entries.push({ id: "copy-name", label: "复制文件名", icon: "copy", run: () => void copyText(row.path.split("/").pop() ?? row.path, "文件名") });
-    entries.push({ separator: true });
-    entries.push({
-      id: "ignore-git",
-      label: "加入 .gitignore",
-      icon: "eye",
-      disabledReason: busy,
-      run: () => void ignore(row.path, false),
-    });
-    entries.push({
-      id: "ignore-local",
-      label: "加入 .git/info/exclude",
-      icon: "eye",
-      disabledReason: busy,
-      run: () => void ignore(row.path, true),
-    });
-    contextMenu = { x: point.x, y: point.y, entries, label: `${row.path} 的操作` };
+    const submenus: (ContextMenuEntry | null)[] = [
+      openWithSubmenu({
+        remote: Boolean(remoteKey),
+        deleted,
+        externalEditor: {
+          disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
+          run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: row.path }),
+        },
+        defaultApp: {
+          run: () => void openWithDefault(row.path),
+        },
+        reveal: {
+          run: () => void revealInFolder(row.path),
+        },
+      }),
+      copyPathSubmenu({
+        onCopyRelative: () => void copyText(row.path, "相对路径"),
+        onCopyAbsolute: () => void copyText(absolutePath(row.path), "完整路径"),
+        onCopyName: () => void copyText(row.path.split("/").pop() ?? row.path, "文件名"),
+      }),
+      // 已跟踪文件忽略规则不生效，仅未跟踪文件提供忽略子菜单。
+      row.untracked
+        ? ignoreSubmenu({
+            disabledReason: busy,
+            onIgnoreGitignore: () => void ignore(row.path, false),
+            onIgnoreLocal: () => void ignore(row.path, true),
+          })
+        : null,
+      !row.unmerged
+        ? {
+            id: "more-submenu",
+            label: "更多",
+            icon: "more",
+            submenu: [
+              {
+                id: "export-patch-file",
+                label: "导出补丁文件…",
+                icon: "download",
+                run: () => openPatch("export", { kind: "worktree", paths: [row.path] }),
+              },
+            ],
+          }
+        : null,
+    ];
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, inspect, submenus), label: `${row.path} 的操作` };
   }
 
   /**
@@ -6440,9 +6520,9 @@
     const row = filesByPath.get(path) ?? null;
     const deleted = row ? row.unstaged === "deleted" || (row.unstaged === "none" && row.staged === "deleted") : false;
     const name = path.split("/").pop() ?? path;
-    const entries: ContextMenuEntry[] = [];
+    const viewGroup: ContextMenuEntry[] = [];
     if (row && kind !== "ignored") {
-      entries.push({
+      viewGroup.push({
         id: "changes",
         label: "查看改动",
         icon: "file-diff",
@@ -6453,7 +6533,7 @@
         },
       });
       if (kind === "tracked") {
-        entries.push({
+        viewGroup.push({
           id: "history",
           label: "查看文件历史",
           icon: "history",
@@ -6463,19 +6543,36 @@
           },
         });
       }
-      entries.push({ separator: true });
     }
-    entries.push(...systemFileMenu(path, deleted));
-    entries.push({ id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void copyText(path, "相对路径") });
-    entries.push({ id: "copy-abs", label: "复制完整路径", icon: "copy", run: () => void copyText(absolutePath(path), "完整路径") });
-    entries.push({ id: "copy-name", label: "复制文件名", icon: "copy", run: () => void copyText(name, "文件名") });
-    if (kind === "untracked") {
-      // 与改动列表的右键菜单同一组忽略入口：按这个文件写规则，写入后随状态刷新移到「忽略」。
-      entries.push({ separator: true });
-      entries.push({ id: "ignore-git", label: "加入 .gitignore", icon: "eye", disabledReason: busy, run: () => void ignore(path, false) });
-      entries.push({ id: "ignore-local", label: "加入 .git/info/exclude", icon: "eye", disabledReason: busy, run: () => void ignore(path, true) });
-    }
-    contextMenu = { x: point.x, y: point.y, entries, label: `${path} 的操作` };
+    const submenus: (ContextMenuEntry | null)[] = [
+      openWithSubmenu({
+        remote: Boolean(remoteKey),
+        deleted,
+        externalEditor: {
+          disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
+          run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: path }),
+        },
+        defaultApp: {
+          run: () => void openWithDefault(path),
+        },
+        reveal: {
+          run: () => void revealInFolder(path),
+        },
+      }),
+      copyPathSubmenu({
+        onCopyRelative: () => void copyText(path, "相对路径"),
+        onCopyAbsolute: () => void copyText(absolutePath(path), "完整路径"),
+        onCopyName: () => void copyText(name, "文件名"),
+      }),
+      kind === "untracked"
+        ? ignoreSubmenu({
+            disabledReason: busy,
+            onIgnoreGitignore: () => void ignore(path, false),
+            onIgnoreLocal: () => void ignore(path, true),
+          })
+        : null,
+    ];
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(viewGroup, submenus), label: `${path} 的操作` };
   }
 
   function askRemoveWorktree(repo: RecentRepo, head: RepoHead) {
@@ -6596,7 +6693,7 @@
       },
       {
         id: "reveal",
-        label: isRemoteRepositoryKey(repo.path) ? "在远端文件树中显示" : navigator.platform?.toLowerCase().includes("mac") ? "在访达中显示" : "在资源管理器中显示",
+        label: isRemoteRepositoryKey(repo.path) ? "在远端文件树中显示" : revealInSystemLabel(false),
         icon: "folder",
         run: async () => {
           try {
@@ -7606,6 +7703,8 @@
       : undefined}
     onOpenExternalTerminal={opened ? () => runCommand("external.openTerminal") : undefined}
     externalToolsDisabledReason={externalToolDisabledReason}
+    onRevealRepo={opened ? () => { if (opened) void revealRepoRoot(opened.summary.path); } : undefined}
+    onCopyRepoPath={opened ? () => runCommand("repo.copyPath") : undefined}
   >
     {#snippet context()}
       <!-- 业务项目只在建过项目后出现：没有项目的用户不必看到这个概念，管理入口留在仓库弹层与命令面板里。
@@ -7834,27 +7933,7 @@
           <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
           {#if stash}
-            <button
-              type="button"
-              class="icon-btn sm"
-              data-pane-local-review
-              aria-label="本地审阅工作区改动"
-              title="在独立审阅工作台逐文件检视并批注当前工作区改动"
-              onclick={() => runCommand("task.localReview")}
-            >
-              <Icon name="eye" size={15} />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm"
-              data-pane-patch
-              aria-label="补丁导出与应用"
-              title="导出当前改动为 .patch 或预检后应用本地补丁"
-              onclick={() => runCommand("task.patch")}
-            >
-              <Icon name="file-diff" size={15} />
-            </button>
-            <!-- ADR-4 #7：临时保存只在改动视图的头部出现；其它视图走命令面板「临时保存」。 -->
+            <!-- ADR-4 #7：改动视图左栏顶条仅留高频「临时保存」+「更多工作区工具」菜单，避免重复图标与裸眼图标噪音。 -->
             <button
               type="button"
               class="icon-btn sm"
@@ -7864,6 +7943,17 @@
               onclick={() => runCommand("task.stash")}
             >
               <Icon name="archive" size={15} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-pane-tools
+              aria-label="更多工作区工具"
+              aria-haspopup="menu"
+              title="更多工作区工具：本地审阅、补丁、清理、操作记录与活动日志"
+              onclick={(event) => openWorkspaceToolsMenu(event.currentTarget)}
+            >
+              <Icon name="more" size={15} />
             </button>
           {/if}
         </div>
@@ -8075,9 +8165,11 @@
                   onOptionsChange={(next) => (commitOptions = next)}
                   optionsDisabledReason={commitOptionsDisabledReason}
                   templateWarning={commitTemplateWarning}
-                  onReloadTemplate={() => {
-                    if (opened) void loadCommitTemplate(opened.summary.path, opened.generation, true);
-                  }}
+                  onReloadTemplate={commitTemplateConfigured
+                    ? () => {
+                        if (opened) void loadCommitTemplate(opened.summary.path, opened.generation, true);
+                      }
+                    : undefined}
                   {recentAuthors}
                   onOpenGitConfig={() => openSettings("gitConfig")}
                 >
@@ -8096,24 +8188,31 @@
                         onMerge={() => runCommand("task.merge")}
                       />
                     {/if}
-                    <div class="menu-sep"></div>
-                    <div class="menu-label" role="presentation">分支与同步</div>
-                    {#each overflowCommands as command (command.id)}
-                      {@const blocked = commandAvailable(command, commandState) ? null : commandReason(command, commandState)}
-                      <button
-                        type="button"
-                        class="menu-item"
-                        role="menuitem"
-                        disabled={blocked !== null}
-                        title={blocked ?? command.hint}
-                        aria-describedby={blocked ? `overflow-reason-${command.id}` : undefined}
-                        onclick={() => runCommand(command.id)}
-                      >
-                        <Icon name={OVERFLOW_COMMAND_ICONS[command.id as keyof typeof OVERFLOW_COMMAND_ICONS] ?? "chevron-right"} />
-                        <!-- 禁用原因就地显示，不只放在悬停提示里：键盘与触屏都看不到 title。 -->
-                        <span>{command.title}<small id={blocked ? `overflow-reason-${command.id}` : undefined}>{blocked ?? command.hint}</small></span>
-                      </button>
-                    {/each}
+                    {#if overflowCommands.length > 0}
+                      <div class="menu-sep"></div>
+                      <div class="menu-label" role="presentation">工作区维护</div>
+                      {#each overflowCommands as command (command.id)}
+                        {@const blocked = commandAvailable(command, commandState) ? null : commandReason(command, commandState)}
+                        <button
+                          type="button"
+                          class="menu-item"
+                          role="menuitem"
+                          disabled={blocked !== null}
+                          title={blocked ?? command.hint}
+                          aria-describedby={blocked ? `overflow-reason-${command.id}` : undefined}
+                          onclick={() => {
+                            closeMore();
+                            runCommand(command.id);
+                          }}
+                        >
+                          <Icon name={OVERFLOW_COMMAND_ICONS[command.id as keyof typeof OVERFLOW_COMMAND_ICONS] ?? "chevron-right"} />
+                          <span>{command.title}</span>
+                          {#if blocked}
+                            <span class="sr-only" id={`overflow-reason-${command.id}`}>{blocked}</span>
+                          {/if}
+                        </button>
+                      {/each}
+                    {/if}
                   {/snippet}
                 </CommitDraft>
               </section>
@@ -9150,7 +9249,10 @@
     onClearGit={clearGit}
     repoPath={opened?.summary.path ?? null}
     repoGeneration={opened?.generation ?? null}
-    onRepoGeneration={adoptGeneration}
+    onRepoGeneration={(nextGen) => {
+      adoptGeneration(nextGen);
+      if (opened) void loadCommitTemplate(opened.summary.path, nextGen, false);
+    }}
     {nextId}
     {externalTools}
     onExternalTools={(next) => (externalTools = next)}

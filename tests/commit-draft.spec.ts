@@ -990,11 +990,19 @@ describe("R4 提交选项与写作辅助", () => {
     expect(onOptionsChange).toHaveBeenLastCalledWith(expect.objectContaining({ noVerify: false }));
   });
 
-  it("支持共同作者面板、fixup!/squash! 辅助、模板重载警示以及身份/签名失败时直达 Git 配置", async () => {
+  it("支持共同作者面板、关联修复辅助、三面板严格互斥、主标签去裸参数、未配置模板隐藏重载以及身份/签名失败时直达 Git 配置", async () => {
+    // 未传 onReloadTemplate（未配置 commit.template）时彻底隐藏「载入模板」。
+    renderDraft({ value: "feat: no template" });
+    expect(document.querySelector("[data-reload-template]")).toBeNull();
+    document.body.innerHTML = "";
+
     const onReloadTemplate = vi.fn();
     const onOpenGitConfig = vi.fn();
+    const onOptionsChange = vi.fn();
     const { onInput } = renderDraft({
       value: "feat: demo",
+      options: { ...DEFAULT_COMMIT_OPTIONS },
+      onOptionsChange,
       recentMessages: [{ oid: "1234567890", summary: "fix: auth token", authorName: "Alice", authorEmail: "alice@example.com" }],
       templateWarning: "commit.template 指向的文件不存在，已保留默认空草稿。",
       onReloadTemplate,
@@ -1008,16 +1016,37 @@ describe("R4 提交选项与写作辅助", () => {
     await fireEvent.click(document.querySelector("[data-reload-template]")!);
     expect(onReloadTemplate).toHaveBeenCalledTimes(1);
 
-    // 共同作者子面板支持点击近期作者快捷插入。
+    // 选项、共同作者、关联修复三面板严格互斥，且选项主标签不含裸 CLI flag。
+    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    const optionsPanel = document.querySelector("[data-commit-options-panel]")!;
+    expect(optionsPanel).toBeTruthy();
+    expect(optionsPanel.textContent).not.toMatch(/--signoff|--allow-empty|--no-verify|-S|--no-gpg-sign/);
+
+    // 打开共同作者自动关闭提交选项。
     await fireEvent.click(document.querySelector("[data-coauthor-toggle]")!);
     expect(document.querySelector("[data-coauthor-panel]")).toBeTruthy();
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+    expect(document.querySelector("[data-fixup-panel]")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "Alice" }));
     expect(onInput).toHaveBeenLastCalledWith("feat: demo\n\nCo-authored-by: Alice <alice@example.com>");
 
-    // fixup! / squash! 子面板支持切换前缀类型并写入首行。
+    // 重新打开共同作者后再打开关联修复：共同作者自动关闭；再打开选项：关联修复自动关闭。
+    await fireEvent.click(document.querySelector("[data-coauthor-toggle]")!);
+    expect(document.querySelector("[data-coauthor-panel]")).toBeTruthy();
     await fireEvent.click(document.querySelector("[data-fixup-toggle]")!);
     expect(document.querySelector("[data-fixup-panel]")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: "squash!" }));
+    expect(document.querySelector("[data-coauthor-panel]")).toBeNull();
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+
+    await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
+    expect(document.querySelector("[data-commit-options-panel]")).toBeTruthy();
+    expect(document.querySelector("[data-fixup-panel]")).toBeNull();
+
+    // 关联修复子面板支持切换类型并写入首行。
+    await fireEvent.click(document.querySelector("[data-fixup-toggle]")!);
+    expect(document.querySelector("[data-fixup-panel]")).toBeTruthy();
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "合并修正" }));
     await fireEvent.click(screen.getByRole("button", { name: /fix: auth token/ }));
     expect(onInput).toHaveBeenLastCalledWith("squash! fix: auth token");
 

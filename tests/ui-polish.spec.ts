@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { pickMenuItem, rootMenu } from "./helpers/menu";
 
 const windowMocks = vi.hoisted(() => ({
   isWindowMaximized: vi.fn(async () => false),
@@ -766,16 +767,16 @@ describe("UI/UX 交互与视觉细节", () => {
           return node!;
         });
 
-        // 成功复制此块 Patch → 触发 onNotice 全局 Toast
+        // 成功复制此块 Patch → 触发 onNotice 全局 Toast（DiffView 已将复制变体收进「复制」子菜单）
         await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
-        await fireEvent.click(await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ }));
+        await pickMenuItem(rootMenu(), "复制", /复制此块差异（Patch）/);
         await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）。"));
         expect(writeText).toHaveBeenCalledWith(expect.stringContaining("+const b = 2;"));
 
         // 剪贴板写入失败 → 触发 onFailure 全局错误反馈
         writeText.mockRejectedValueOnce(new Error("denied"));
         await fireEvent.contextMenu(diffLine, { clientX: 60, clientY: 60 });
-        await fireEvent.click(await screen.findByRole("menuitem", { name: /复制当前文件差异/ }));
+        await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
         await waitFor(() =>
           expect(onFailure).toHaveBeenCalledWith(
             expect.objectContaining({ code: "clipboard", message: "无法写入剪贴板，请手动复制当前文件差异。" }),
@@ -798,6 +799,8 @@ describe("UI/UX 交互与视觉细节", () => {
       });
 
       const onTheme = vi.fn();
+      const onRevealRepo = vi.fn();
+      const onCopyRepoPath = vi.fn();
       const { rerender } = render(TitleBar, {
         props: {
           repo: { name: "twiglane", path: "/repo/twiglane" },
@@ -816,8 +819,19 @@ describe("UI/UX 交互与视觉细节", () => {
           onRemote: vi.fn(),
           onTheme,
           onSettings: vi.fn(),
+          onRevealRepo,
+          onCopyRepoPath,
         },
       });
+
+      // 设置按钮提示为简洁的「打开设置」，仓库按钮右键补齐资源管理器与复制路径
+      expect(screen.getByRole("button", { name: "设置" }).getAttribute("title")).toBe("打开设置");
+      await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "在资源管理器中显示" }));
+      expect(onRevealRepo).toHaveBeenCalledTimes(1);
+      await fireEvent.contextMenu(screen.getByRole("button", { name: "当前仓库 twiglane" }), { clientX: 30, clientY: 20 });
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "复制仓库路径" }));
+      expect(onCopyRepoPath).toHaveBeenCalledTimes(1);
 
       // 系统主题按钮使用 monitor 图标（非 eye）
       const themeTrigger = screen.getByRole("button", { name: "主题：跟随系统" });
@@ -1031,20 +1045,66 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(document.querySelector(".sb-health-note")?.textContent).toBe("后台运行正常");
       await fireEvent.keyDown(okBtn, { key: "Escape" });
       expect(document.querySelector(".sb-health-note")).toBeNull();
+
+      // 活动日志按钮默认隐藏，仅在展开中或存在失败计数时浮现；二分排查文案统一中文
+      const onToggleActivityLog = vi.fn();
+      await rerender({
+        hasRepo: true,
+        degraded: false,
+        warning: null,
+        onRefresh,
+        activityLogOpen: false,
+        activityErrorCount: 0,
+        onToggleActivityLog,
+        sidebarHidden: true,
+        bisectState: {
+          active: true,
+          generation: 1,
+          originalRef: "main",
+          currentOid: "abcdef1234567890",
+          currentSummary: "test",
+          badOid: null,
+          goodOids: [],
+          skipOids: [],
+          remainingSteps: 3,
+          remainingCommits: 6,
+          culpritOid: null,
+          culpritSummary: null,
+          statusNote: "",
+        },
+        onOpenBisect: vi.fn(),
+      });
+      expect(document.querySelector("[data-activity-log-toggle]")).toBeNull();
+      expect(document.querySelector("[data-bisect-status]")?.textContent).toContain("二分排查");
+      expect(document.querySelector("[data-bisect-status]")?.textContent).not.toContain("Bisect");
+
+      await rerender({ hasRepo: true, activityLogOpen: false, activityErrorCount: 1, onToggleActivityLog });
+      expect(document.querySelector("[data-activity-log-toggle]")).toBeTruthy();
+      expect(document.querySelector("[data-activity-error-count]")?.textContent?.trim()).toBe("1");
     });
 
-    it("ViewSwitcher 审查警告角标与计数并列且样式层完成窄窗、容器查询、色相与未定义令牌清理", () => {
-      render(ViewSwitcher, {
+    it("ViewSwitcher 审查警告角标与计数并列且区分本地审阅与 Cliora 提示，样式层完成窄窗、容器查询、色相与未定义令牌清理", async () => {
+      const { rerender } = render(ViewSwitcher, {
         props: {
           view: "review",
           changeCount: 3,
-          review: { comments: 4, tone: "warn" },
+          review: { comments: 4, tone: "warn", mode: "cliora" },
           onView: vi.fn(),
         },
       });
       const reviewBtn = document.querySelector<HTMLButtonElement>('[data-view="review"]')!;
       expect(reviewBtn.querySelector(".count")?.textContent).toBe("4");
       expect(reviewBtn.querySelector('.view-review-dot[data-tone="warn"]')).toBeTruthy();
+      expect(reviewBtn.getAttribute("title")).toContain("Cliora 审查工作台");
+
+      await rerender({
+        view: "review",
+        changeCount: 3,
+        review: { comments: 1, tone: "ok", mode: "local" },
+        onView: vi.fn(),
+      });
+      expect(reviewBtn.getAttribute("title")).toContain("本地审阅工作台");
+      expect(reviewBtn.getAttribute("title")).not.toContain("Cliora");
 
       const componentsCss = css("components.css");
       const layoutCss = css("layout.css");

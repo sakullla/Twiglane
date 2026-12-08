@@ -12,6 +12,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 import { resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { fileEditor } from "../src/lib/file-editor.svelte";
@@ -393,7 +394,7 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await fireEvent.click(branchBtn);
     await fireEvent.click(await screen.findByText("feature"));
 
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
     await fireEvent.click(card.querySelector('[data-stash-switch-mode="apply"]') as HTMLInputElement);
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
@@ -635,16 +636,17 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(document.querySelector("[data-bisect-banner]")).toBeNull());
     await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
     expect(document.querySelector("[data-bisect-status]")).toBeNull();
-    // 恢复侧栏后，历史右键快捷改写不再因残留 bisectState 被错误禁用
+    // 恢复侧栏后，历史右键快捷改写不再因残留 bisectState 被错误禁用（HEAD 不重复修改说明，检查非 HEAD 提交的改写历史子菜单）
     await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
-    const firstCommitRow = await waitFor(() => {
-      const row = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] [role="listbox"] [role="option"]');
-      expect(row).toBeTruthy();
-      return row!;
+    const commitRowsAfterReset = await waitFor(() => {
+      const list = document.querySelectorAll<HTMLElement>('.workbench-view[data-active="true"] [role="listbox"] [role="option"]');
+      expect(list.length).toBeGreaterThanOrEqual(2);
+      return list;
     });
-    await fireEvent.contextMenu(firstCommitRow);
-    const rewordItem = await screen.findByRole("menuitem", { name: "修改此提交说明…" });
-    expect((rewordItem as HTMLButtonElement).disabled).toBe(false);
+    await fireEvent.contextMenu(commitRowsAfterReset[1]);
+    const rewriteSub = await openSubmenu(rootMenu(), "改写历史");
+    const rewordItem = within(rewriteSub).getByRole("menuitem", { name: "修改此提交说明…" });
+    expect(rewordItem.getAttribute("aria-disabled")).not.toBe("true");
 
     // 后续再次刷新不再重复调用不支持的 bisectState
     const bisectCallsBefore = mocks.api.bisectState.mock.calls.length;
@@ -758,7 +760,7 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
       return list;
     });
     await fireEvent.contextMenu(commitRows[1]);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "丢弃此提交…" }));
+    await pickMenuItem(rootMenu(), "改写历史", "丢弃此提交…");
     await waitFor(() => expect(document.querySelector('[data-task-modal="quickCommitRewrite"]')).toBeTruthy());
     const rewriteBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>("[data-quick-rewrite-submit]");

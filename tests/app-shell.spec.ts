@@ -646,7 +646,7 @@ const ADDED_COMMAND_TITLES = [
   "本地审阅工作区改动",
   "Git 配置…",
   "外部工具配置…",
-  "二分排查（Bisect）…",
+  "二分排查…",
   "清理未跟踪文件…",
   "撤销上一步操作…",
   "快捷键设置…",
@@ -1334,29 +1334,32 @@ describe("应用外壳", () => {
     expect(stale.getAttribute("title")).toContain("计数不代表最新");
   });
 
-  it("工具条更多菜单的禁用原因就地可见，与命令面板同一判定", async () => {
+  it("工具条更多菜单去除重复同步项、保持单行紧凑，禁用原因通过 title 与 sr-only 与命令面板同源", async () => {
     render(App);
     await openRepo();
     await fireEvent.click(screen.getByRole("button", { name: "更多提交操作" }));
     const menu = await screen.findByRole("menu", { name: "更多提交操作" });
-    const items = within(menu).getAllByRole("menuitem");
-    const disabled = items.filter((item) => item.hasAttribute("disabled"));
-    expect(disabled.length, "夹具里至少有同步类动作不可用").toBeGreaterThan(0);
-    for (const item of disabled) {
-      const reason = item.querySelector("small")?.textContent?.trim() ?? "";
-      expect(reason, item.textContent ?? "").not.toBe("");
-      // 原因既可见又和悬停提示一致；键盘与触屏都不依赖 title。
-      expect(item.getAttribute("title")).toBe(reason);
-      expect(item.getAttribute("aria-describedby")).toBe(item.querySelector("small")?.id);
-    }
+    // 不再重复顶栏同步菜单与范围入口
+    expect(within(menu).queryByRole("menuitem", { name: /获取更新/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /^拉取/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /^推送/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /本次提交范围/ })).toBeNull();
+    expect(menu.textContent).toContain("工作区维护");
 
-    // 与命令面板同一份判定：面板里同一条命令的原因与菜单里的小字相同。
-    const sample = disabled[0];
-    const title = (sample.querySelector("span")?.firstChild?.textContent ?? "").trim();
-    const reason = sample.querySelector("small")?.textContent?.trim();
+    const publish = within(menu).getByRole("menuitem", { name: /^发布分支/ });
+    expect(publish.hasAttribute("disabled")).toBe(true);
+    const descId = publish.getAttribute("aria-describedby")!;
+    expect(descId).toBeTruthy();
+    const reasonEl = document.getElementById(descId)!;
+    expect(reasonEl.classList.contains("sr-only")).toBe(true);
+    const reason = reasonEl.textContent?.trim() ?? "";
+    expect(reason).not.toBe("");
+    expect(publish.getAttribute("title")).toBe(reason);
+
+    // 与命令面板同一份判定：面板里同一条命令的原因与菜单一致。
     await fireEvent.keyDown(menu, { key: "Escape" });
     const palette = await openPalette();
-    const option = within(palette).getByRole("option", { name: new RegExp("^" + title) });
+    const option = within(palette).getByRole("option", { name: /^发布分支/ });
     expect(option.getAttribute("aria-disabled")).toBe("true");
     expect(option.textContent).toContain(reason);
   });
@@ -2598,6 +2601,8 @@ describe("应用外壳", () => {
       expect(node, "设置 modal 要能从标题栏打开").toBeTruthy();
       return node!;
     });
+    // 聚焦单分区模式：从标题栏打开默认在「外观」，点击侧栏「运行环境」切换到诊断分区
+    await fireEvent.click(within(settings).getByRole("button", { name: "运行环境" }));
     const redetect = within(settings).getByRole("button", { name: "重新检测" });
     await fireEvent.click(redetect);
     await waitFor(() => expect(mocks.detectGit).toHaveBeenCalledTimes(1));
@@ -5653,7 +5658,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(diffRow);
-      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,1 +1,2 @@")));
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
       await fireEvent.click(within(openedModal).getByRole("button", { name: "关闭" }));
@@ -5683,8 +5688,9 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
     await fireEvent.click(within(palette).getByRole("option", { name: /分支与标签/ }));
     const branchModal = await screen.findByRole("dialog", { name: "分支与标签" });
     await fireEvent.click(within(branchModal).getByRole("tab", { name: /标签/ }));
-    const compareTagBtn = await within(branchModal).findByRole("button", { name: "与当前分支对比 v1.2.0" });
-    await fireEvent.click(compareTagBtn);
+    const moreTagBtn = await within(branchModal).findByRole("button", { name: "标签 v1.2.0 的更多操作" });
+    await fireEvent.click(moreTagBtn);
+    await pickMenuItem(rootMenu(), /与当前分支对比/);
 
     const compareModal = await screen.findByRole("dialog", { name: "对比分支或标签" });
     await waitFor(() =>
@@ -5752,7 +5758,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(singleRow);
-      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
 
@@ -5770,7 +5776,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(multiDiffRow);
-      await pickMenuItem(rootMenu(), /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
 
       const resolveBtn = await screen.findByRole("button", { name: "解决此文件冲突" });

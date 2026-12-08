@@ -168,13 +168,18 @@ describe("改动分组", () => {
 });
 
 describe("文件右键菜单", () => {
-  it("列出常用操作；放弃更改走影响清单确认，只针对这个文件", async () => {
+  it("按核心操作/阅读追溯/子菜单分层；放弃更改走影响清单确认，只针对这个文件", async () => {
     await openRepo();
     const menu = await rightClick(row("src/App.svelte"));
     const labels = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim());
-    for (const label of ["暂存", "放弃更改…", "查看完整文件", "查看文件历史", "用默认程序打开", "复制相对路径", "复制完整路径", "复制文件名"]) {
+    for (const label of ["暂存", "临时保存此文件…", "放弃更改…", "查看文件历史", "逐行追溯（Blame）", "在文件树中显示", "查看完整文件", "打开方式", "复制", "更多"]) {
       expect(labels.some((text) => text?.startsWith(label)), label).toBe(true);
     }
+    // 导出补丁已收进「更多」子菜单，已跟踪文件不再显示无效忽略入口。
+    expect(within(menu).queryByRole("menuitem", { name: /^忽略/ })).toBeNull();
+    const more = await openSubmenu(menu, "更多");
+    expect(within(more).getByRole("menuitem", { name: "导出补丁文件…" })).toBeTruthy();
+
     await fireEvent.click(within(menu).getByRole("menuitem", { name: /放弃更改/ }));
     await screen.findByRole("dialog", { name: "放弃文件修改" });
     expect(mocks.discardChanges).toHaveBeenLastCalledWith(repoPath, ["src/App.svelte"], false, 4, expect.any(Number));
@@ -182,41 +187,34 @@ describe("文件右键菜单", () => {
     await waitFor(() => expect(mocks.discardChanges).toHaveBeenLastCalledWith(repoPath, ["src/App.svelte"], true, 4, expect.any(Number)));
   });
 
-  it("复制路径、在文件管理器中显示与打开都作用在这一行", async () => {
+  it("复制路径、在文件管理器中显示与打开收进「复制」「打开方式」子菜单并作用在这一行", async () => {
     await openRepo();
-    await fireEvent.click(within(await rightClick(row("src/App.svelte"))).getByRole("menuitem", { name: "复制相对路径" }));
+    await pickMenuItem(await rightClick(row("src/App.svelte")), "复制", "复制相对路径");
     expect(writeText).toHaveBeenLastCalledWith("src/App.svelte");
-    await fireEvent.click(within(await rightClick(row("src/App.svelte"))).getByRole("menuitem", { name: "复制完整路径" }));
+    await pickMenuItem(await rightClick(row("src/App.svelte")), "复制", "复制完整路径");
     expect(writeText).toHaveBeenLastCalledWith("C:/work/demo/src/App.svelte");
-    await fireEvent.click(within(await rightClick(row("src/App.svelte"))).getByRole("menuitem", { name: /资源管理器|访达/ }));
+    await pickMenuItem(await rightClick(row("src/App.svelte")), "复制", "复制文件名");
+    expect(writeText).toHaveBeenLastCalledWith("App.svelte");
+    await pickMenuItem(await rightClick(row("src/App.svelte")), "打开方式", /资源管理器|访达/);
     expect(mocks.revealPath).toHaveBeenCalledWith(repoPath, "src/App.svelte");
-    await fireEvent.click(within(await rightClick(row("src/App.svelte"))).getByRole("menuitem", { name: "用默认程序打开" }));
+    await pickMenuItem(await rightClick(row("src/App.svelte")), "打开方式", "用默认程序打开");
     expect(mocks.openPath).toHaveBeenCalledWith(repoPath, "src/App.svelte");
   });
 
-  it("工作区文件只提供加入 .gitignore 和本地排除，已跟踪文件仍留在改动里", async () => {
+  it("仅未跟踪文件提供「忽略」子菜单，已跟踪文件彻底移除无效忽略入口", async () => {
     await openRepo();
     const untracked = await rightClick(row("notes/todo.log"));
-    const labels = within(untracked).getAllByRole("menuitem").map((item) => item.textContent?.trim());
-    expect(labels).toContain("加入 .gitignore");
-    expect(labels).toContain("加入 .git/info/exclude");
-    expect(labels.some((text) => text?.includes("扩展名") || text?.includes("忽略目录"))).toBe(false);
-    await fireEvent.click(within(untracked).getByRole("menuitem", { name: "加入 .gitignore" }));
+    const ignoreMenu = await openSubmenu(untracked, "忽略");
+    const labels = within(ignoreMenu).getAllByRole("menuitem").map((item) => item.textContent?.trim());
+    expect(labels).toEqual(["加入 .gitignore", "仅本机忽略"]);
+    await fireEvent.click(within(ignoreMenu).getByRole("menuitem", { name: "加入 .gitignore" }));
     await waitFor(() => expect(mocks.ignorePath).toHaveBeenCalledWith(repoPath, "/notes/todo.log", false, 4, expect.any(Number)));
     expect(await screen.findAllByText("已把规则写入 .gitignore。这次修改会出现在改动列表里。")).not.toHaveLength(0);
 
-    mocks.ignorePath.mockResolvedValueOnce({
-      snapshot,
-      note: "已把规则写入本地排除。规则只对未跟踪文件生效，该文件仍留在改动中，索引和文件内容未改。",
-    });
+    // 已跟踪文件不渲染「忽略」子菜单及任何忽略项，避免误导。
     const tracked = await rightClick(row("src/App.svelte"));
-    expect(within(tracked).queryByRole("menuitem", { name: /忽略所有/ })).toBeNull();
-    expect(within(tracked).queryByRole("menuitem", { name: /忽略目录/ })).toBeNull();
-    await fireEvent.click(within(tracked).getByRole("menuitem", { name: "加入 .git/info/exclude" }));
-    await waitFor(() =>
-      expect(mocks.ignorePath).toHaveBeenCalledWith(repoPath, "/src/App.svelte", true, 5, expect.any(Number)),
-    );
-    expect((await screen.findAllByText(/仍留在改动中/)).length).toBeGreaterThan(0);
+    expect(within(tracked).queryByRole("menuitem", { name: /^忽略/ })).toBeNull();
+    expect(within(tracked).queryByRole("menuitem", { name: /gitignore|exclude|本机忽略/ })).toBeNull();
   });
 
   it("冲突文件的菜单给出处理冲突而不是暂存或放弃；分组头不再重复「去处理」，主入口在合并横幅", async () => {
@@ -403,11 +401,11 @@ describe("临时保存清单的右键菜单", () => {
     await openStash();
     const menu = await rightClick(stashFile("App.svelte"));
     const labels = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim());
-    for (const label of ["查看改动", "查看文件历史", "用默认程序打开", "复制相对路径", "复制完整路径", "复制文件名"]) {
+    for (const label of ["查看改动", "查看文件历史", "打开方式", "复制"]) {
       expect(labels, label).toContain(label);
     }
-    expect(labels.some((text) => text?.startsWith("加入"))).toBe(false);
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: "复制相对路径" }));
+    expect(within(menu).queryByRole("menuitem", { name: /^忽略/ })).toBeNull();
+    await pickMenuItem(menu, "复制", "复制相对路径");
     expect(writeText).toHaveBeenLastCalledWith("src/App.svelte");
     // 查看改动：关掉临时保存，回到改动视图并选中这个文件。
     await fireEvent.click(within(await rightClick(stashFile("App.svelte"))).getByRole("menuitem", { name: "查看改动" }));
@@ -415,13 +413,14 @@ describe("临时保存清单的右键菜单", () => {
     await waitFor(() => expect(row("src/App.svelte").getAttribute("aria-selected")).toBe("true"));
   });
 
-  it("未跟踪文件可以直接加入 .gitignore，写入后范围随状态刷新", async () => {
+  it("未跟踪文件通过「忽略」子菜单加入 .gitignore，写入后范围随状态刷新", async () => {
     await openStash();
     await fireEvent.click(screen.getByRole("tab", { name: /未跟踪文件/ }));
     const menu = await rightClick(stashFile("todo.log"));
-    expect(within(menu).getByRole("menuitem", { name: "加入 .git/info/exclude" })).toBeTruthy();
+    const ignoreMenu = await openSubmenu(menu, "忽略");
+    expect(within(ignoreMenu).getByRole("menuitem", { name: "仅本机忽略" })).toBeTruthy();
     const before = mocks.stashState.mock.calls.length;
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: "加入 .gitignore" }));
+    await fireEvent.click(within(ignoreMenu).getByRole("menuitem", { name: "加入 .gitignore" }));
     await waitFor(() => expect(mocks.ignorePath).toHaveBeenCalledWith(repoPath, "/notes/todo.log", false, 4, expect.any(Number)));
     // 状态刷新后临时保存按新 generation 重读范围。
     await waitFor(() => expect(mocks.stashState.mock.calls.length).toBeGreaterThan(before));
@@ -467,11 +466,15 @@ describe("多选文件的右键菜单", () => {
     await waitFor(() => expect(document.querySelectorAll('.file-row[aria-selected="true"]')).toHaveLength(3));
   }
 
-  it("右键已选文件作用于全部选中，冲突文件排除并说明，未选中的文件不动", async () => {
+  it("右键已选文件作用于全部选中，冲突文件排除并说明，未选中的文件不动，复制与导出补丁收进子菜单", async () => {
     await selectThree();
     const menu = await rightClick(row("src/app.css"));
     expect(menu.textContent).toContain("已选 3 个文件");
     expect(menu.textContent).toContain("已排除 1 个冲突文件");
+    const copySub = await openSubmenu(menu, "复制");
+    expect(within(copySub).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
+    const moreSub = await openSubmenu(menu, "更多");
+    expect(within(moreSub).getByRole("menuitem", { name: /导出所选 2 个文件的补丁/ })).toBeTruthy();
     await fireEvent.click(within(menu).getByRole("menuitem", { name: /暂存 2 个文件/ }));
     await waitFor(() => expect(mocks.stageFiles).toHaveBeenCalledTimes(2));
     expect(mocks.stageFiles.mock.calls.map((call) => call[1])).toEqual([["src/App.svelte"], ["src/app.css"]]);

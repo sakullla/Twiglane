@@ -1237,13 +1237,14 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     await fireEvent.click(recentBtn);
     await waitFor(() => expect(activeViewId()).toBe("changes"));
 
-    // 通过改动视图左栏头部按钮发起本地独立审阅
-    const localBtn = await waitFor(() => {
-      const node = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]');
+    // 通过改动视图左栏头部「更多工作区工具」菜单发起本地独立审阅
+    const toolsBtn = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]');
       expect(node).toBeTruthy();
       return node!;
     });
-    await fireEvent.click(localBtn);
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "本地审阅工作区改动" }));
 
     await waitFor(() => expect(activeViewId()).toBe("review"));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
@@ -1280,8 +1281,9 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
 
     // 切到改动视图并发起本地独立审阅
     await switchView("changes");
-    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
-    await fireEvent.click(localBtn);
+    const toolsBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]')!;
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "本地审阅工作区改动" }));
     await waitFor(() => expect(activeViewId()).toBe("review"));
 
     // 此时处于本地独立审阅：完成栏只有本地动作，无 Cliora 返回
@@ -1322,8 +1324,9 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     await fireEvent.click(recentBtn);
     await waitFor(() => expect(activeViewId()).toBe("changes"));
 
-    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
-    await fireEvent.click(localBtn);
+    const toolsBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]')!;
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "本地审阅工作区改动" }));
     await waitFor(() => expect(activeViewId()).toBe("review"));
     await waitFor(() => expect(selectedTaskPath()).toBe("src/a.ts"));
 
@@ -1383,8 +1386,9 @@ describe("本地独立审阅与 Cliora 来源共存隔离（R10）", () => {
     await waitFor(() => expect(activeViewId()).toBe("changes"));
 
     // 在 SSH 远端仓库上发起本地独立工作区审阅
-    const localBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-local-review]')!;
-    await fireEvent.click(localBtn);
+    const toolsBtn = document.querySelector<HTMLButtonElement>('.workbench-view[data-active="true"] [data-pane-tools]')!;
+    await fireEvent.click(toolsBtn);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "本地审阅工作区改动" }));
     await waitFor(() => expect(activeViewId()).toBe("review"));
 
     // 确认此时处于本地独立审阅模式

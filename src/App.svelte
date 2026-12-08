@@ -2356,23 +2356,29 @@
         await probeBisect(repoPath, failure.generation, true);
         return;
       }
-      if (failure.code === "remote_unsupported" && mergeOperation === "bisect") {
-        // 旧版 SSH 远端缺少 bisectState 时仍保留只读识别并提示升级。
-        bisectState = {
-          active: true,
-          generation,
-          originalRef: null,
-          currentOid: opened?.snapshot.branch.headOid ?? null,
-          currentSummary: null,
-          badOid: null,
-          goodOids: [],
-          skipOids: [],
-          remainingSteps: null,
-          remainingCommits: null,
-          culpritOid: null,
-          culpritSummary: null,
-          statusNote: "检测到外部二分排查进行中；当前 SSH 远端组件版本过旧，仅支持只读识别，请升级远端组件。",
-        };
+      if (failure.code === "remote_unsupported") {
+        if (mergeOperation === "bisect") {
+          // 旧版 SSH 远端缺少 bisectState 时仍保留只读识别并提示升级。
+          bisectState = {
+            active: true,
+            generation,
+            originalRef: null,
+            currentOid: opened?.snapshot.branch.headOid ?? null,
+            currentSummary: null,
+            badOid: null,
+            goodOids: [],
+            skipOids: [],
+            remainingSteps: null,
+            remainingCommits: null,
+            culpritOid: null,
+            culpritSummary: null,
+            statusNote: "检测到外部二分排查进行中；当前 SSH 远端组件版本过旧，仅支持只读识别，请升级远端组件。",
+          };
+        } else {
+          bisectState = null;
+          bisectDirtyResetConfirm = false;
+          bisectError = null;
+        }
       }
     }
   }
@@ -7399,12 +7405,22 @@
       media.addEventListener("change", onChange);
       stopMedia = () => media.removeEventListener("change", onChange);
     }
-    // R8：单实例热唤起事件优先注册，确保在 takeCliLaunch 消费冷启动之前就已就位，不遗漏热唤起。
-    const cliListenerReady = listenEvent<CliLaunchRequest>("cli-open-repo", (payload) => {
-      if (!payload || disposed) return;
-      cliEventReceived = true;
-      cliLaunchQueue = cliLaunchQueue.then(() => handleCliLaunch(payload)).catch(showError);
-    }).then((stop) => {
+    const settingsReady = loadSettings();
+    // 让所有 CLI 唤起（含早于 settings 返回的热唤起）都排在 loadSettings() 之后执行，避免覆盖 recent。
+    cliLaunchQueue = settingsReady.then(() => undefined, () => undefined);
+    // R8：单实例热唤起事件优先注册，确保在 takeCliLaunch 消费冷启动之前就已就位，不遗漏热唤起；
+    // 收到事件后同时消费一次 takeCliLaunch 清空后端 PendingCliLaunch 槽位，防止 WebView 重载回放。
+    const cliListenerReady = Promise.resolve(
+      listenEvent<CliLaunchRequest>("cli-open-repo", (payload) => {
+        if (!payload || disposed) return;
+        cliEventReceived = true;
+        if (typeof api.takeCliLaunch === "function") {
+          void Promise.resolve(api.takeCliLaunch()).catch(() => null);
+        }
+        cliLaunchQueue = cliLaunchQueue.then(() => handleCliLaunch(payload)).catch(showError);
+      }),
+    ).then((stop) => {
+      if (typeof stop !== "function") return;
       if (disposed) stop();
       else stopCliOpenRepo = stop;
     });
@@ -7476,8 +7492,8 @@
     const poll = window.setInterval(() => {
       if (shouldPoll(degraded, windowFocused, opened !== null)) void refresh();
     }, FALLBACK_POLL_MS);
-    void Promise.all([loadSettings(), cliListenerReady]).then(async () => {
-      if (!disposed && typeof api.takeCliLaunch === "function") {
+    void Promise.all([settingsReady, cliListenerReady]).then(async () => {
+      if (!disposed && typeof api.takeCliLaunch === "function" && !cliEventReceived) {
         const initialCli = await Promise.resolve(api.takeCliLaunch()).catch(() => null);
         if (!disposed && initialCli && !cliEventReceived) {
           cliLaunchQueue = cliLaunchQueue.then(() => handleCliLaunch(initialCli)).catch(showError);

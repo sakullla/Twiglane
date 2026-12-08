@@ -577,6 +577,83 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(document.querySelector('[data-view-scope="history"][data-active="true"] [data-bisect-banner]')).toBeNull());
   });
 
+  it("R3 旧版 SSH 远端只读识别外部 Bisect 后，外部结束并刷新仓库会自动清除残留横幅并恢复菜单", async () => {
+    mocks.api.mergeSession.mockResolvedValue({
+      generation: 4,
+      operation: "bisect",
+      headOid: C1_OID,
+      source: null,
+      target: null,
+      canContinue: false,
+      canAbort: false,
+      conflicts: [],
+      note: "bisect",
+      snapshot: makeSnapshot([], 4),
+    });
+    mocks.api.bisectState.mockRejectedValue({
+      code: "remote_unsupported",
+      message: "远端组件不支持 bisectState",
+    });
+
+    render(App);
+    await openDemoRepo();
+
+    // 旧版远端：mergeSession 报 bisect 且 bisectState 报 remote_unsupported -> 渲染合成只读横幅
+    const initialBanner = await waitFor(() => {
+      const el = document.querySelector('.workbench-view[data-active="true"] [data-bisect-banner]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(initialBanner.textContent).toContain("只读识别");
+
+    // 侧栏隐藏时 StatusBar 也呈现 Bisect 入口
+    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    await waitFor(() => expect(document.querySelector("[data-bisect-status]")).toBeTruthy());
+
+    // 切到历史视图并模拟外部在远端执行 git bisect reset 后刷新
+    await fireEvent.click(document.querySelector("[data-bisect-status]") as HTMLButtonElement);
+    await waitFor(() =>
+      expect(document.querySelector('[data-view-scope="history"][data-active="true"] .history-detail [data-bisect-banner]')).toBeTruthy(),
+    );
+
+    mocks.api.mergeSession.mockResolvedValue({
+      generation: 5,
+      operation: "none",
+      headOid: C2_OID,
+      source: null,
+      target: null,
+      canContinue: false,
+      canAbort: false,
+      conflicts: [],
+      note: "",
+      snapshot: makeSnapshot([], 5),
+    });
+    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([], 5));
+    await fireEvent.click(document.querySelector('.statusbar button[aria-label="刷新工作区"]') as HTMLButtonElement);
+
+    // 合成的只读 bisectState 被清空：横幅消失、侧栏隐藏后状态栏也不再显示 Bisect 入口
+    await waitFor(() => expect(document.querySelector("[data-bisect-banner]")).toBeNull());
+    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    expect(document.querySelector("[data-bisect-status]")).toBeNull();
+    // 恢复侧栏后，历史右键快捷改写不再因残留 bisectState 被错误禁用
+    await fireEvent.keyDown(window, { key: "b", ctrlKey: true });
+    const firstCommitRow = await waitFor(() => {
+      const row = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] [role="listbox"] [role="option"]');
+      expect(row).toBeTruthy();
+      return row!;
+    });
+    await fireEvent.contextMenu(firstCommitRow);
+    const rewordItem = await screen.findByRole("menuitem", { name: "修改此提交说明…" });
+    expect((rewordItem as HTMLButtonElement).disabled).toBe(false);
+
+    // 后续再次刷新不再重复调用不支持的 bisectState
+    const bisectCallsBefore = mocks.api.bisectState.mock.calls.length;
+    mocks.api.refreshStatus.mockResolvedValue(makeSnapshot([], 6));
+    await fireEvent.click(document.querySelector('.statusbar button[aria-label="刷新工作区"]') as HTMLButtonElement);
+    await waitFor(() => expect(mocks.api.refreshStatus).toHaveBeenCalledTimes(2));
+    expect(mocks.api.bisectState.mock.calls.length).toBe(bisectCallsBefore);
+  });
+
   it("R4 & R5: 命令面板触发 CleanModal、QuickUndoModal，历史右键触发 QuickCommitRewriteModal 并在变基冲突时转入 MergeModal", async () => {
     mocks.api.cleanPreview.mockResolvedValue({
       generation: 4,
@@ -770,9 +847,11 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
     await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
 
-    // 2. 热唤起遇到 error 载荷时仅提示错误，保持当前仓库不变且不调用 createRepository
+    // 2. 热唤起遇到 error 载荷时仅提示错误，同时清空后端 PendingCliLaunch 槽位、保持当前仓库不变且不调用 createRepository
+    const takeCallsBeforeHot = mocks.api.takeCliLaunch.mock.calls.length;
     mocks.emitEvent("cli-open-repo", { kind: "error", message: "仅支持本机文件路径，不支持 SSH 地址。" });
     await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("不支持 SSH 地址"));
+    expect(mocks.api.takeCliLaunch.mock.calls.length).toBe(takeCallsBeforeHot + 1);
     expect(mocks.api.createRepository).not.toHaveBeenCalled();
     expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
 
@@ -817,5 +896,37 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(document.querySelector(".toast")?.textContent).toContain("请先关闭当前对话框"));
     expect(mocks.api.addRepository).not.toHaveBeenCalled();
     expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b");
+  });
+
+  it("R8 极早期 cli-open-repo 热唤起等待 loadSettings 完成后串行执行，并清空后端 PendingCliLaunch 槽位", async () => {
+    let resolveSettings!: (value: unknown) => void;
+    const deferredSettings = new Promise((resolve) => {
+      resolveSettings = resolve;
+    });
+    mocks.api.getSettings.mockReturnValueOnce(deferredSettings);
+    mocks.api.addRepository.mockResolvedValueOnce(makeOpened(REPO_B, []));
+
+    render(App);
+    await waitFor(() => expect(mocks.listeners.get("cli-open-repo")?.length ?? 0).toBeGreaterThan(0));
+
+    // 在 loadSettings() 尚未返回时收到热唤起：立即清空 takeCliLaunch 槽位，但排在 loadSettings 后再打开
+    mocks.emitEvent("cli-open-repo", { kind: "openPath", path: REPO_B });
+    expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(mocks.api.addRepository).not.toHaveBeenCalled();
+
+    // settings 返回后顺序执行热唤起，不再重复触发冷启动 takeCliLaunch
+    resolveSettings({
+      theme: "dark",
+      panelWidths: { sidebar: 256, files: 360 },
+      git: { available: true, path: "/usr/bin/git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+      recent: [{ name: "repo-a", path: REPO_A, openedAtMs: 1 }],
+      externalTools: { editor: null, terminal: null, diffTool: null, mergeTool: null },
+      keybindings: {},
+      settingsWarning: null,
+    });
+    await waitFor(() => expect(mocks.api.addRepository).toHaveBeenCalledWith(REPO_B, expect.any(Number)));
+    await waitFor(() => expect(document.querySelector(".titlebar .repo-switch")?.textContent).toContain("repo-b"));
+    expect(mocks.api.takeCliLaunch).toHaveBeenCalledTimes(1);
   });
 });

@@ -3,6 +3,8 @@ import { createRawSnippet, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { codePrefs, resetCodePrefs, setDiffLayout } from "../src/lib/code-prefs.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
+import { revealInSystemLabel } from "../src/lib/menu-helpers";
+import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 import { nextRelativeTimeChange, relativeTime } from "../src/lib/ui";
 import {
   commitFileLabel,
@@ -407,16 +409,15 @@ describe("历史面板", () => {
     }
   });
 
-  it("提交详情按签名状态显示徽标与说明，旧版远端不返回签名时不显示", async () => {
+  it("提交详情按签名状态显示徽标与说明，未签名与旧版远端不返回签名时完全不渲染签名徽标与多余分隔点", async () => {
     const row = commit(0);
     historyPage.mockResolvedValue({ generation: 3, commits: [row], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
-    const cases = [
+    const signedCases = [
       { status: "valid", label: "签名有效", signer: "signer@example.com", key: "SHA256:abc", note: "签名有效，签名者已受信任。" },
       { status: "invalid", label: "签名无效", signer: null, key: null, note: "签名与提交内容不符：提交可能被篡改。" },
       { status: "unverifiable", label: "签名无法验证", signer: null, key: null, note: "未配置 gpg.ssh.allowedSignersFile。" },
-      { status: "unsigned", label: "未签名", signer: null, key: null, note: "这个提交没有签名。" },
     ] as const;
-    for (const item of cases) {
+    for (const item of signedCases) {
       commitDetail.mockResolvedValue({
         generation: 3,
         commit: row,
@@ -440,9 +441,29 @@ describe("历史面板", () => {
       expect(badge.getAttribute("aria-label")).toBe(`${item.label}：${badge.title}`);
       if (item.signer) expect(badge.title).toContain(`签名者：${item.signer}`);
       if (item.key) expect(badge.title).toContain(`密钥：${item.key}`);
+      expect(document.querySelectorAll(".commit-byline .byline-sep")).toHaveLength(3);
       unmount();
       document.body.innerHTML = "";
     }
+
+    // 未签名（unsigned）：完全不渲染签名徽标与对应分隔点，消除详情头噪音。
+    commitDetail.mockResolvedValue({
+      generation: 3,
+      commit: row,
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: "parent0",
+      files: [],
+      signature: { status: "unsigned", signer: null, key: null, note: "这个提交没有签名。" },
+    });
+    const unsignedView = render(HistoryPanel, panelProps());
+    await waitFor(() => expect(document.querySelector(".commit-head .commit-title")).toBeTruthy());
+    expect(document.querySelector("[data-signature-status]")).toBeNull();
+    expect(document.querySelector(".commit-head")?.textContent).not.toContain("未签名");
+    expect(document.querySelectorAll(".commit-byline .byline-sep")).toHaveLength(2);
+    unsignedView.unmount();
+    document.body.innerHTML = "";
 
     commitDetail.mockResolvedValue({
       generation: 3, commit: row, body: "", root: false, merge: false, selectedParent: "parent0", files: [],
@@ -450,6 +471,7 @@ describe("历史面板", () => {
     const { unmount } = render(HistoryPanel, panelProps());
     await waitFor(() => expect(document.querySelector(".commit-head .commit-title")).toBeTruthy());
     expect(document.querySelector("[data-signature-status]")).toBeNull();
+    expect(document.querySelectorAll(".commit-byline .byline-sep")).toHaveLength(2);
     unmount();
   });
 
@@ -466,7 +488,7 @@ describe("历史面板", () => {
     expect(nextRelativeTimeChange(0, Date.now())).toBe(Infinity);
   });
 
-  it("历史右键撤销只针对 HEAD，先预览再确认且保留改动", async () => {
+  it("历史右键撤销只针对 HEAD（非 HEAD 隐藏），先预览再确认且保留改动", async () => {
     const head = commit(0, { oid: opened.snapshot.branch.headOid! });
     historyPage.mockResolvedValue({ generation: 3, commits: [head, commit(1)], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
     undoCommit.mockResolvedValueOnce({ generation: 3, eligible: true, headOid: head.oid, summary: head.summary, reason: "尚未推送", snapshot: opened.snapshot });
@@ -474,7 +496,7 @@ describe("历史面板", () => {
     const onSnapshot = vi.fn();
     render(HistoryPanel, { ...panelProps(), onSnapshot });
     await fireEvent.contextMenu(await screen.findByRole("option", { name: /commit-1/ }));
-    expect(screen.getByRole("menuitem", { name: "撤销最近提交并保留改动" }).getAttribute("aria-disabled")).toBe("true");
+    expect(screen.queryByRole("menuitem", { name: "撤销最近提交并保留改动" })).toBeNull();
     await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-0/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "撤销最近提交并保留改动" }));
@@ -486,7 +508,7 @@ describe("历史面板", () => {
     expect(onSnapshot).toHaveBeenCalledWith(expect.objectContaining({ generation: 4 }));
   });
 
-  it("历史右键「从这里交互式变基…」交给外壳打开编辑窗口，根提交与合并提交不可用", async () => {
+  it("历史右键「从这里交互式变基…」收在改写历史子菜单交给外壳打开编辑窗口，根提交与合并提交不可用", async () => {
     const head = commit(0, { oid: "abc" });
     const middle = commit(1);
     const root = commit(2, { parents: [] });
@@ -495,16 +517,20 @@ describe("历史面板", () => {
     const onInteractiveRebase = vi.fn();
     render(HistoryPanel, { ...panelProps(), onInteractiveRebase });
     await fireEvent.contextMenu(await screen.findByRole("option", { name: /commit-1/ }));
-    const entry = screen.getByRole("menuitem", { name: "从这里交互式变基…" });
+    const rewrite1 = await openSubmenu(rootMenu(), "改写历史");
+    const entry = within(rewrite1).getByRole("menuitem", { name: "从这里交互式变基…" });
     expect(entry.getAttribute("aria-disabled")).not.toBe("true");
     await fireEvent.click(entry);
     expect(onInteractiveRebase).toHaveBeenCalledWith(expect.objectContaining({ oid: middle.oid }));
 
     await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-2/ }));
-    expect(screen.getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
-    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const rewrite2 = await openSubmenu(rootMenu(), "改写历史");
+    expect(within(rewrite2).getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.keyDown(rewrite2, { key: "Escape" });
+    await fireEvent.keyDown(rootMenu(), { key: "Escape" });
     await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-3/ }));
-    expect(screen.getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
+    const rewrite3 = await openSubmenu(rootMenu(), "改写历史");
+    expect(within(rewrite3).getByRole("menuitem", { name: "从这里交互式变基…" }).getAttribute("aria-disabled")).toBe("true");
     expect(onInteractiveRebase).toHaveBeenCalledTimes(1);
   });
 
@@ -1189,8 +1215,8 @@ describe("历史面板", () => {
         head: "main",
       });
       historyPage.mockClear();
-      // 面板里一键清掉作者、日期与路径；搜索词单独清除。
-      await fireEvent.click(screen.getByRole("button", { name: /清除作者、日期与路径/ }));
+      // 面板里一键清掉全部高级筛选条件；搜索词单独清除。
+      await fireEvent.click(screen.getByRole("button", { name: /清除全部筛选条件/ }));
       await fireEvent.click(screen.getByRole("button", { name: "清除说明或哈希" }));
       await vi.advanceTimersByTimeAsync(0);
       expect(await screen.findByText("当前分支还没有提交。范围是当前分支。")).toBeTruthy();
@@ -1594,29 +1620,22 @@ describe("历史面板", () => {
     render(HistoryPanel, { props: { ...panelProps(), onNotice, onSnapshot } });
     const row = await screen.findByRole("option", { name: /commit-0/ });
     await fireEvent.contextMenu(row);
-    // 禁用项把原因写在条目里，整条 textContent 不再是名称；顺序按 .context-label 读。
-    expect(screen.getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
+    // 非 HEAD 单提交一级精炼为高频核心操作 + 二级子菜单（「撤销最近提交」彻底隐藏，复制变体收进「复制 ▸」）。
+    expect(within(rootMenu()).getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
+      "检出此提交",
       "拣选到当前分支",
       "还原此提交…",
-      "检出此提交",
-      "撤销最近提交并保留改动",
-      "从此提交新建分支",
-      "复制提交哈希",
-      "复制短哈希 + 摘要",
-      "复制提交说明",
-      "复制完整提交说明",
+      "创建",
+      "复制",
     ]);
+    expect(screen.queryByRole("menuitem", { name: "撤销最近提交并保留改动" })).toBeNull();
     // 复制类菜单项：菜单随点击收起，成功要说明复制了什么。
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制提交说明" }));
+    await pickMenuItem(rootMenu(), "复制", "提交说明");
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(first.summary));
     expect(onNotice).toHaveBeenCalledWith("已复制提交说明");
     await fireEvent.contextMenu(row);
-    const disabled = screen.getByRole("menuitem", { name: "撤销最近提交并保留改动" });
-    const reason = disabled.querySelector(".context-copy small");
-    expect(reason?.textContent).toBe("只能撤销当前分支的最近一次提交");
-    expect(disabled.getAttribute("aria-describedby")).toBe(reason?.id);
     await fireEvent.click(screen.getByRole("menuitem", { name: "检出此提交" }));
     expect(await screen.findByText(/游离 HEAD/)).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
@@ -1840,11 +1859,12 @@ describe("历史面板", () => {
     render(HistoryPanel, { props: { ...panelProps(), onFailure, onSnapshot, onFilePath } });
     await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
     const fileRow = document.querySelector<HTMLElement>(".history-files .file-row")!;
+    const revealLabel = revealInSystemLabel(false);
     await fireEvent.contextMenu(fileRow);
     expect(screen.getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
       "查看此文件历史",
       "复制相对路径",
-      "在系统文件管理器中显示",
+      revealLabel,
     ]);
     expect(screen.queryByRole("menuitem", { name: /拣选/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /检出/ })).toBeNull();
@@ -1852,7 +1872,7 @@ describe("历史面板", () => {
     await fireEvent.click(screen.getByRole("menuitem", { name: "查看此文件历史" }));
     expect(onFilePath).toHaveBeenCalledWith("notes.txt");
     await fireEvent.contextMenu(fileRow);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "在系统文件管理器中显示" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: revealLabel }));
     await waitFor(() => expect(revealPath).toHaveBeenCalledWith("/repo", "notes.txt"));
     expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "open_failed" }));
     expect(onSnapshot).not.toHaveBeenCalled();
@@ -2215,11 +2235,17 @@ describe("临时保存", () => {
   it("取消删除不会调用接口，确认后按标识删除", async () => {
     deleteStash.mockResolvedValue({ ...preview, records: [] });
     renderStash();
-    await screen.findByRole("button", { name: "删除" });
-    await fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    const moreBtn = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>("[data-stash-more]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "删除记录…" }));
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(deleteStash).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "删除记录…" }));
     await fireEvent.click(screen.getByRole("button", { name: "删除记录" }));
     expect(deleteStash).toHaveBeenCalledWith("/repo", "cccccccccccccccccccccccccccccccccccccccc", true, 3, 2);
   });
@@ -2237,8 +2263,13 @@ describe("临时保存", () => {
       snapshot: opened.snapshot,
     });
     renderStash();
-    await screen.findByRole("button", { name: "恢复" });
-    await fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    const moreBtn = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>("[data-stash-more]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "恢复并保留记录" }));
     expect(await screen.findByRole("button", { name: "查看冲突 file.txt" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "中止合并" })).toBeNull();
     expect(screen.getByText(/没有可中止的合并/)).toBeTruthy();
@@ -2300,7 +2331,13 @@ describe("临时保存 modal", () => {
     expect(dialog.getAttribute("data-task-modal")).toBe("stash");
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
-    await fireEvent.click(await screen.findByRole("button", { name: "删除" }));
+    const moreBtn = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>("[data-stash-more]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "删除记录…" }));
     const confirm = await screen.findByRole("dialog", { name: /删除临时保存/ });
     expect(confirm).toBeTruthy();
     // 破坏性确认是叠在任务 modal 之上的确认层，不是第二个任务 modal。
@@ -2316,7 +2353,8 @@ describe("临时保存 modal", () => {
     expect(screen.queryByRole("dialog", { name: /删除临时保存/ })).toBeNull();
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
-    await fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    await fireEvent.click(moreBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "删除记录…" }));
     await screen.findByRole("dialog", { name: /删除临时保存/ });
     await fireEvent.click(screen.getByRole("button", { name: "删除记录" }));
     await vi.waitFor(() =>
@@ -3095,13 +3133,22 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     expect(onReadDocument).toHaveBeenCalledWith(mdSides, "new", entry);
   });
 
-  it("引用多时可收起并只留计数，切换提交后仍是收起状态", async () => {
-    const labels = [
+  it("仅 1–3 个引用时不渲染收起引用按钮，>=4 个引用时才提供折叠/展开且跨提交保持用户选择", async () => {
+    // 合并 main + origin/main 后共 4 个引用胶囊：满足 >=4 折叠阈值。
+    const fourRefs = [
       { name: "main", kind: "branch" as const, current: true },
       { name: "origin/main", kind: "remote" as const, current: false },
+      { name: "release", kind: "branch" as const, current: false },
       { name: "v1.0", kind: "tag" as const, current: false },
+      { name: "v1.1", kind: "tag" as const, current: false },
     ];
-    const rows = [commit(0, { labels }), commit(1, { labels })];
+    // 3 个引用胶囊（<=3）：不渲染收起引用按钮，全部直接展示。
+    const threeRefs = [
+      { name: "main", kind: "branch" as const, current: true },
+      { name: "v1.0", kind: "tag" as const, current: false },
+      { name: "v1.1", kind: "tag" as const, current: false },
+    ];
+    const rows = [commit(0, { labels: fourRefs }), commit(1, { labels: fourRefs }), commit(2, { labels: threeRefs })];
     historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: rows });
     commitDetail.mockImplementation(async (_repo: string, oid: string) => ({
       generation: 3, commit: rows.find((row) => row.oid === oid) ?? rows[0], body: "", root: false, merge: false,
@@ -3109,30 +3156,52 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     }));
     commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
     render(HistoryPanel, { props: panelProps() });
-    const toggle = await screen.findByRole("button", { name: "收起提交引用" });
-    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBeGreaterThan(1);
-    await fireEvent.click(toggle);
-    expect(screen.getByRole("button", { name: /展开提交引用/ }).textContent).toContain("引用 2");
+
+    // >=4 个引用默认收起，显示「引用 4」，点击可展开。
+    const expandBtn = await screen.findByRole("button", { name: /展开提交引用/ });
+    expect(expandBtn.textContent).toContain("引用 4");
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
 
-    // 换一个提交：收起状态跟过来，不会突然又把引用铺开。
-    await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
-    await waitFor(() => expect(document.querySelector(".commit-head")).toBeTruthy());
-    expect(screen.getByRole("button", { name: /展开提交引用/ }).textContent).toContain("引用 2");
+    await fireEvent.click(expandBtn);
+    expect(screen.getByRole("button", { name: "收起提交引用" })).toBeTruthy();
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
+
+    await fireEvent.click(screen.getByRole("button", { name: "收起提交引用" }));
+    expect(screen.getByRole("button", { name: /展开提交引用/ }).textContent).toContain("引用 4");
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
+
+    // 换一个同样 >=4 引用的提交：收起状态跟过来，不会突然又把引用铺开。
+    await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-1" })).toBeTruthy());
+    expect(screen.getByRole("button", { name: /展开提交引用/ }).textContent).toContain("引用 4");
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
+
+    // 切到仅 3 个引用的提交：不渲染收起按钮且 3 个引用直接完整展示。
+    await fireEvent.click(screen.getByRole("option", { name: /commit-2/ }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-2" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /提交引用/ })).toBeNull();
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(3);
+
+    // 回到 >=4 引用的提交：仍保持收起状态并可展开。
+    await fireEvent.click(screen.getByRole("option", { name: /commit-0/ }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
     await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
-    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBeGreaterThan(1);
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
   });
 
-  it("收起引用后切到单引用提交，那个引用仍然可见，回到多引用提交仍可再展开", async () => {
+  it("收起引用后切到 1–3 引用提交，引用仍然可见，回到 >=4 引用提交仍可再展开", async () => {
     const many = [
       { name: "main", kind: "branch" as const, current: true },
-      { name: "origin/main", kind: "remote" as const, current: false },
+      { name: "release", kind: "branch" as const, current: false },
       { name: "v1.0", kind: "tag" as const, current: false },
+      { name: "v1.1", kind: "tag" as const, current: false },
     ];
-    // 只有 1 个引用：最常见的就是「当前分支或单个 tag 指向该提交」。
-    const single = [{ name: "v2.0", kind: "tag" as const, current: false }];
-    const rows = [commit(0, { labels: many }), commit(1, { labels: single })];
+    // 仅 2 个引用（<=3）：不渲染收起按钮，全部直接可见。
+    const two = [
+      { name: "v2.0", kind: "tag" as const, current: false },
+      { name: "v2.1", kind: "tag" as const, current: false },
+    ];
+    const rows = [commit(0, { labels: many }), commit(1, { labels: two })];
     historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: rows });
     commitDetail.mockImplementation(async (_repo: string, oid: string) => ({
       generation: 3, commit: rows.find((row) => row.oid === oid) ?? rows[0], body: "", root: false, merge: false,
@@ -3140,24 +3209,25 @@ describe("提交里的文档阅读与引用收起（R5）", () => {
     }));
     commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
     render(HistoryPanel, { props: panelProps() });
-    await fireEvent.click(await screen.findByRole("button", { name: "收起提交引用" }));
+    // 默认 4 个引用收起，先展开再手动收起以记录用户偏好。
+    await fireEvent.click(await screen.findByRole("button", { name: /展开提交引用/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "收起提交引用" }));
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
 
-    // 单引用提交上收起状态不生效：标签照常显示，公开信息不会因为上一条提交的选择而消失。
+    // <=3 引用提交上收起状态不生效：2 个标签照常显示，且不渲染多余开关。
     await fireEvent.click(screen.getByRole("option", { name: /commit-1/ }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-1" })).toBeTruthy());
     const pills = document.querySelectorAll<HTMLElement>(".commit-byline .ref-pill");
-    expect(pills).toHaveLength(1);
+    expect(pills).toHaveLength(2);
     expect(pills[0].textContent).toContain("v2.0");
-    // 单引用没有可收起的内容，因此不渲染开关；也没有「藏起来却点不出来」的状态。
     expect(screen.queryByRole("button", { name: /提交引用/ })).toBeNull();
 
-    // 回到多引用提交：用户之前的收起状态仍在，开关能把引用重新展开。
+    // 回到 >=4 引用提交：用户之前的收起状态仍在，开关能把引用重新展开。
     await fireEvent.click(screen.getByRole("option", { name: /commit-0/ }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
     expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(0);
     await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
-    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBeGreaterThan(1);
+    expect(document.querySelectorAll(".commit-byline .ref-pill").length).toBe(4);
   });
 });
 
@@ -3468,7 +3538,7 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
     // 1. 当前提交详情已加载：直接复用 detail.body，不额外请求 commitDetail。
     const callsBefore = commitDetail.mock.calls.length;
     await fireEvent.contextMenu(screen.getByRole("option", { name: /feat: first summary/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await pickMenuItem(rootMenu(), "复制", "完整提交说明");
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(full0));
     expect(onNotice).toHaveBeenCalledWith("已复制完整提交说明");
     expect(commitDetail.mock.calls.length).toBe(callsBefore);
@@ -3492,7 +3562,7 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
         files: [],
       });
     await fireEvent.contextMenu(screen.getByRole("option", { name: /fix: second summary/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await pickMenuItem(rootMenu(), "复制", "完整提交说明");
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(full1));
     expect(onGeneration).toHaveBeenCalledWith(6);
     expect(onNotice).toHaveBeenCalledWith("已复制完整提交说明");
@@ -3505,7 +3575,7 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
     commitDetail.mockReset();
     commitDetail.mockRejectedValue({ code: "git_failed", message: "读取提交详情失败" });
     await fireEvent.contextMenu(screen.getByRole("option", { name: /feat: first summary/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制完整提交说明" }));
+    await pickMenuItem(rootMenu(), "复制", "完整提交说明");
     await waitFor(() => expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ message: "读取提交详情失败" })));
     expect(writeText).not.toHaveBeenCalled();
   });
@@ -3675,18 +3745,18 @@ describe("历史全部文件：布局持久化、自动换行与统一复制反�
     });
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制此块差异（Patch）" }));
+    await pickMenuItem(rootMenu(), "复制", "复制此块差异（Patch）");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
     expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("+const next = 2;"));
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
     expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("-const prev = 1;\n+const next = 2;"));
 
     // 剪贴板写入失败时上报统一失败回调
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制当前文件差异" }));
+    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
     await waitFor(() =>
       expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
     );
@@ -3717,9 +3787,13 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     render(HistoryPanel, { props: panelProps() });
     await screen.findByRole("option", { name: /commit-0/ });
 
-    // 展开更多筛选。
+    // 展开更多筛选：按基础筛选与代码与拓扑筛选两区排布，按钮不裸露 -S / -G。
     await fireEvent.click(screen.getByRole("button", { name: /更多筛选/ }));
-    const pickaxeInput = screen.getByLabelText(/内容变更|Pickaxe/);
+    expect(document.querySelector('[data-pickaxe-mode="S"]')?.textContent?.trim()).toBe("精确文本");
+    expect(document.querySelector('[data-pickaxe-mode="G"]')?.textContent?.trim()).toBe("正则");
+    expect(document.querySelector('[data-pickaxe-mode="S"]')?.getAttribute("title")).toContain("-S");
+    expect(document.querySelector('[data-pickaxe-mode="G"]')?.getAttribute("title")).toContain("-G");
+    const pickaxeInput = screen.getByLabelText("代码改动检索");
     await fireEvent.input(pickaxeInput, { target: { value: "authToken" } });
     await fireEvent.click(document.querySelector("[data-history-grep-regex]")!);
     await fireEvent.click(document.querySelector("[data-history-case-sensitive]")!);
@@ -3743,6 +3817,14 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
       ),
     );
 
+    // 收起筛选后生效芯片展示中文文案，不再裸露 -S / --first-parent / --no-merges。
+    await fireEvent.click(screen.getByRole("button", { name: /更多筛选/ }));
+    const chipsText = document.querySelector(".history-filter-chips")?.textContent ?? "";
+    expect(chipsText).toContain("代码改动：authToken");
+    expect(chipsText).toContain("仅第一父提交");
+    expect(chipsText).toContain("隐藏合并提交");
+    expect(chipsText).not.toMatch(/-S|--first-parent|--no-merges/);
+
     // 后端返回 invalid_regex 时显示明确的语法错误状态，不伪装成无匹配结果。
     historyPage.mockRejectedValueOnce({ code: "invalid_regex", message: "正则表达式语法无效：[unclosed" });
     await fireEvent.input(screen.getByLabelText("搜索说明或提交哈希"), { target: { value: "[unclosed" } });
@@ -3750,7 +3832,7 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     expect(document.querySelector("[data-history-problem]")?.textContent).toContain("正则表达式语法无效");
   });
 
-  it("多选两个提交可切换为直接对比（A..B）与方向交换，右键菜单触发重置/标签/fixup/导出补丁/对比弹窗回调", async () => {
+  it("多选两个提交可切换为直接对比（A..B）与方向交换，右键菜单分层触发重置/标签/修复提交/导出补丁/对比弹窗回调且导出补丁不误受写锁拦截", async () => {
     const rows = chain(3);
     historyPage.mockResolvedValue({ generation: 3, commits: rows, offset: 0, pageSize: 100, hasMore: false, state: "ok" });
     compareFiles.mockResolvedValue({
@@ -3783,7 +3865,7 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     const onCompareCommits = vi.fn();
     const onOpenLocalReview = vi.fn();
 
-    render(HistoryPanel, {
+    const view = render(HistoryPanel, {
       props: {
         ...panelProps(),
         onResetCommit,
@@ -3798,24 +3880,34 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     const row0 = await screen.findByRole("option", { name: /commit-0/ });
     const row2 = screen.getByRole("option", { name: /commit-2/ });
 
-    // 单提交右键触发新建标签、重置、fixup!、导出补丁。
+    // 单提交右键：一级高频操作 + 创建/改写历史/复制/更多 4 个二级子菜单。
     await fireEvent.contextMenu(row0);
+    expect(within(rootMenu()).getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
+      "检出此提交",
+      "拣选到当前分支",
+      "重置当前分支到此提交…",
+      "还原此提交…",
+      "创建",
+      "改写历史",
+      "复制",
+      "更多",
+    ]);
     await fireEvent.click(screen.getByRole("menuitem", { name: /重置当前分支到此提交/ }));
     expect(onResetCommit).toHaveBeenCalledWith(rows[0]);
 
     await fireEvent.contextMenu(row0);
-    await fireEvent.click(screen.getByRole("menuitem", { name: /在此提交新建标签/ }));
+    await pickMenuItem(rootMenu(), "创建", "在此提交新建标签…");
     expect(onCreateTag).toHaveBeenCalledWith(rows[0]);
 
     await fireEvent.contextMenu(row0);
-    await fireEvent.click(screen.getByRole("menuitem", { name: /创建 fixup! 提交/ }));
+    await pickMenuItem(rootMenu(), "改写历史", "创建修复提交");
     expect(onFixupCommit).toHaveBeenCalledWith(rows[0], "fixup!");
 
     await fireEvent.contextMenu(row0);
-    await fireEvent.click(screen.getByRole("menuitem", { name: /导出为 \.patch/ }));
+    await pickMenuItem(rootMenu(), "更多", "导出补丁文件…");
     expect(onExportPatch).toHaveBeenCalledWith([rows[0].oid]);
 
-    // Ctrl+点击选中两个提交，切到「直接对比 (A..B)」调用 compareFiles(repo, rows[2].oid, rows[0].oid)。
+    // Ctrl+点击选中两个提交，切到「直接对比」调用 compareFiles(repo, rows[2].oid, rows[0].oid)。
     await fireEvent.click(row2, { ctrlKey: true });
     const directBtn = await waitFor(() => {
       const el = document.querySelector<HTMLButtonElement>('[data-compare-two="direct"]');
@@ -3829,10 +3921,20 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     await fireEvent.click(document.querySelector("[data-direct-compare-swap]")!);
     await waitFor(() => expect(compareFiles).toHaveBeenLastCalledWith("/repo", rows[0].oid, rows[2].oid, 3, expect.any(Number)));
 
+    // 多选对比头通过紧凑溢出入口打开独立对比弹窗与审阅工作台。
+    const moreCompareBtn = document.querySelector<HTMLButtonElement>("[data-union-compare-more]")!;
+    expect(moreCompareBtn).toBeTruthy();
+    await fireEvent.click(moreCompareBtn);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "在独立对比弹窗中打开…" }));
+    expect(onCompareCommits).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "commit", oid: rows[0].oid }),
+      expect.objectContaining({ kind: "commit", oid: rows[2].oid }),
+    );
+
     // 双提交右键菜单可打开独立对比弹窗与审阅工作台。
     await fireEvent.contextMenu(row0);
     await fireEvent.click(screen.getByRole("menuitem", { name: /在独立对比弹窗中打开/ }));
-    expect(onCompareCommits).toHaveBeenCalledWith(
+    expect(onCompareCommits).toHaveBeenLastCalledWith(
       expect.objectContaining({ kind: "commit", oid: rows[2].oid }),
       expect.objectContaining({ kind: "commit", oid: rows[0].oid }),
     );
@@ -3843,5 +3945,82 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
       expect.objectContaining({ kind: "commit", oid: rows[2].oid }),
       expect.objectContaining({ kind: "commit", oid: rows[0].oid }),
     );
+
+    // 写入锁（disabled=true）期间，多选「导出补丁文件…」属于只读操作，不被写锁误拦。
+    onExportPatch.mockClear();
+    await view.rerender({
+      ...panelProps(),
+      disabled: true,
+      onResetCommit,
+      onCreateTag,
+      onFixupCommit,
+      onExportPatch,
+      onCompareCommits,
+      onOpenLocalReview,
+    });
+    await fireEvent.contextMenu(row0);
+    const exportItem = screen.getByRole("menuitem", { name: "导出补丁文件…" });
+    expect(exportItem.getAttribute("aria-disabled")).not.toBe("true");
+    await fireEvent.click(exportItem);
+    expect(onExportPatch).toHaveBeenCalledWith([rows[0].oid, rows[2].oid]);
+  });
+
+  it("DiffView 右键菜单按上下文隐藏无效复制项、收拢变体进复制子菜单、修复仅 onLineHistory 时的分隔线并去除 git log -L", async () => {
+    const sampleDiff: DiffResponse = {
+      generation: 3,
+      path: "src/demo.ts",
+      staged: false,
+      binary: false,
+      text: null,
+      summary: "修改",
+      additions: 1,
+      deletions: 1,
+      complete: true,
+      truncated: false,
+      snapshot: "snap",
+      offset: 0,
+      totalLines: 3,
+      hunks: [{ index: 0, header: "@@ -1,1 +1,1 @@", complete: true, stageable: false, startLine: 0, lineCount: 3 }],
+      lines: [
+        { kind: "hunk", text: "@@ -1,1 +1,1 @@", oldNo: null, newNo: null, hunkIndex: 0 },
+        { kind: "del", text: "-const oldValue = 1;", oldNo: 1, newNo: null, hunkIndex: 0 },
+        { kind: "add", text: "+const newValue = 2;", oldNo: null, newNo: 1, hunkIndex: 0 },
+      ],
+    };
+    const onLineHistory = vi.fn();
+    const { container } = render(DiffView, {
+      props: {
+        selection: { path: "src/demo.ts", side: "unstaged" },
+        diff: sampleDiff,
+        error: null,
+        loading: false,
+        disabled: false,
+        readOnly: true,
+        onStageHunk: () => {},
+        onLoadMore: () => {},
+        onLineHistory,
+      },
+    });
+
+    // 1. 代码行且无文字选区：隐藏「复制选中内容」，主项为「复制此行代码」，其余变体收进「复制 ▸」；
+    //    仅传入 onLineHistory 时「查看第 1 行历史」前仍有分隔线且主标签不裸露 git log -L。
+    const addRow = container.querySelector<HTMLElement>(".diff-line.add")!;
+    await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
+    const menu = rootMenu();
+    const labels = within(menu).getAllByRole("menuitem").map((el) => el.querySelector(".context-label")?.textContent);
+    expect(labels).toEqual(["复制此行代码", "复制", "查看第 1 行历史"]);
+    expect(labels).not.toContain("复制选中内容");
+    expect(labels.join(" ")).not.toContain("git log -L");
+    expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(1);
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "查看第 1 行历史" }));
+    expect(onLineHistory).toHaveBeenCalledWith("src/demo.ts", 1, 1, "new");
+
+    // 2. 非代码行（hunk 头）且无文字选区：隐藏「复制选中内容」与「复制此行代码」，主项退为「复制文件路径」。
+    const hunkRow = container.querySelector<HTMLElement>(".diff-line.hunk")!;
+    await fireEvent.contextMenu(hunkRow, { clientX: 60, clientY: 60 });
+    const hunkLabels = within(rootMenu()).getAllByRole("menuitem").map((el) => el.querySelector(".context-label")?.textContent);
+    expect(hunkLabels).toEqual(["复制文件路径", "复制", "查看选中行历史"]);
+    expect(hunkLabels).not.toContain("复制选中内容");
+    expect(hunkLabels).not.toContain("复制此行代码");
   });
 });

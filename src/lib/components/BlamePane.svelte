@@ -480,8 +480,8 @@
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const available = view?.ignoreRevsAvailable ?? false;
     const entries: ContextMenuEntry[] = [
-      { id: "w", label: "忽略空白变化（-w）", checked: options.ignoreWhitespace, run: () => setOption("ignoreWhitespace", !options.ignoreWhitespace) },
-      { id: "m", label: "跟踪移动与复制的行（-M -C）", checked: options.detectMoves, run: () => setOption("detectMoves", !options.detectMoves) },
+      { id: "w", label: "忽略空白变化", checked: options.ignoreWhitespace, run: () => setOption("ignoreWhitespace", !options.ignoreWhitespace) },
+      { id: "m", label: "跟踪移动与复制的行", checked: options.detectMoves, run: () => setOption("detectMoves", !options.detectMoves) },
       {
         id: "revs",
         label: "跳过 .git-blame-ignore-revs 里的提交",
@@ -493,11 +493,11 @@
     menu = { x: Math.max(8, rect.right - 300), y: rect.bottom + 4, entries, label: "逐行追溯选项" };
   }
   /** 按钮上只标出改变了默认结果的选项；跳过忽略清单是仓库声明的约定，默认开启，放在提示里。 */
-  let activeOptions = $derived([options.ignoreWhitespace ? "-w" : "", options.detectMoves ? "-M -C" : ""].filter(Boolean));
+  let activeOptions = $derived([options.ignoreWhitespace ? "忽略空白" : "", options.detectMoves ? "跟踪移动" : ""].filter(Boolean));
   let optionsTitle = $derived(
     [
-      `忽略空白变化：${options.ignoreWhitespace ? "开" : "关"}`,
-      `跟踪移动与复制：${options.detectMoves ? "开" : "关"}`,
+      `忽略空白变化（-w）：${options.ignoreWhitespace ? "开" : "关"}`,
+      `跟踪移动与复制（-M -C）：${options.detectMoves ? "开" : "关"}`,
       view?.ignoreRevsAvailable ? `跳过 .git-blame-ignore-revs：${view.options?.ignoreRevs ? "开" : "关"}` : "仓库没有 .git-blame-ignore-revs",
     ].join("\n"),
   );
@@ -589,7 +589,7 @@
     if (onLineHistory) {
       entries.push({
         id: "line-history",
-        label: span.start === span.end ? `查看第 ${span.start} 行历史（git log -L）` : `查看第 ${span.start}–${span.end} 行历史（git log -L）`,
+        label: span.start === span.end ? `查看第 ${span.start} 行历史` : `查看第 ${span.start}–${span.end} 行历史`,
         icon: "history",
         run: () => onLineHistory?.(level.path, span.start, span.end, level.revision),
       });

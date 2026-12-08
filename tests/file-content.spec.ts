@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1315,9 +1315,9 @@ describe("代码区右键菜单", () => {
     const row = container.querySelector<HTMLElement>('[data-file-line="1"] .code-in')!;
     await fireEvent.contextMenu(row, { clientX: 200, clientY: 100 });
     const menu = await screen.findByRole("menu");
-    const labels = [...menu.querySelectorAll("[role=menuitem]")].map((node) => node.textContent?.trim() ?? "");
-    // 没选中文字时「复制」不可用，并说明原因。
-    expect(menu.querySelector<HTMLElement>("[role=menuitem]")?.getAttribute("aria-disabled")).toBe("true");
+    const labels = [...menu.querySelectorAll("[role=menuitem]")].map((node) => node.querySelector(".context-label")?.textContent?.trim() ?? "");
+    // 没选中文字时直接隐藏「复制」，不再用灰显占位。
+    expect(labels).not.toContain("复制");
     for (const label of ["复制第 1 行", "在文件中查找", "在仓库中搜索", "跳到行…", "逐行追溯（Blame）", "查看文件历史", "查看改动", "从第 1 行开始编辑", "全选"]) {
       expect(labels.some((text) => text.startsWith(label)), label).toBe(true);
     }
@@ -1327,6 +1327,45 @@ describe("代码区右键菜单", () => {
     expect(onSearchRepository).toHaveBeenCalledWith("");
     await codeMenu(container, 1, "查看改动");
     expect(onOpenDiff).toHaveBeenCalledWith("src/App.ts", "unstaged");
+  });
+
+  it("全选后显示复制项；外部编辑器位于 Git 分组之外且行历史不裸露 git log -L", async () => {
+    repositoryFileContent.mockResolvedValue(text());
+    const onLineHistory = vi.fn();
+    const onOpenExternalEditor = vi.fn();
+    const { container } = render(FileContent, {
+      props: props({ onLineHistory, onOpenExternalEditor }) as never,
+    });
+    await waitFor(() => expect(container.querySelector('[data-file-line="2"]')).toBeTruthy());
+
+    // 先 Ctrl+A 进入全选态，右键应出现可用的「复制」。
+    const root = container.querySelector<HTMLElement>(".file-content")!;
+    await fireEvent.keyDown(root, { key: "a", ctrlKey: true });
+    const row = container.querySelector<HTMLElement>('[data-file-line="2"] .code-in')!;
+    await fireEvent.contextMenu(row, { clientX: 200, clientY: 100 });
+    const menu = await screen.findByRole("menu");
+    const items = [...menu.querySelectorAll<HTMLElement>("[role=menuitem]")];
+    const labels = items.map((node) => node.querySelector(".context-label")?.textContent?.trim() ?? "");
+    expect(labels[0]).toBe("复制");
+    expect(items[0].getAttribute("aria-disabled")).not.toBe("true");
+    expect(labels).toContain("查看第 2 行历史");
+    expect(labels.join(" ")).not.toContain("git log -L");
+    expect(labels).toContain("在外部编辑器中打开");
+
+    // 确认「在外部编辑器中打开」不在 Git 分组内，而是与编辑操作同处分隔线之后。
+    const children = [...menu.children];
+    const gitHeadingIdx = children.findIndex((el) => el.classList.contains("menu-label") && el.textContent?.trim() === "Git");
+    const sepAfterGitIdx = children.findIndex((el, idx) => idx > gitHeadingIdx && el.getAttribute("role") === "separator");
+    const extEditorIdx = children.findIndex((el) => el.querySelector(".context-label")?.textContent?.trim() === "在外部编辑器中打开");
+    expect(gitHeadingIdx).toBeGreaterThan(-1);
+    expect(sepAfterGitIdx).toBeGreaterThan(gitHeadingIdx);
+    expect(extEditorIdx).toBeGreaterThan(sepAfterGitIdx);
+
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "在外部编辑器中打开" }));
+    expect(onOpenExternalEditor).toHaveBeenCalledWith("src/App.ts", 2);
+
+    await codeMenu(container, 2, "查看第 2 行历史");
+    expect(onLineHistory).toHaveBeenCalledWith("src/App.ts", 2, 2, null);
   });
 });
 

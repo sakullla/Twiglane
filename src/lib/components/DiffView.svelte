@@ -15,6 +15,7 @@
   import { rememberScroll } from "../checkout-context";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { codeContentSize, codeRuler, rulerPadding, scrollByRows, visibleRange } from "../layout";
+  import { joinMenuGroups } from "../menu-helpers";
   import type { DiffContextSlice, DiffHunk, DiffLineSelection, DiffResponse, FileSelection, PreviewSources } from "../types";
   import { BUSY_REASON, binarySizeText, sizeDelta, splitPath, type FileNavState } from "../ui";
   import { buildDiffDocuments, codeOf, signOf } from "../syntax/diffSyntax";
@@ -1305,7 +1306,7 @@
         id: "line-history",
         label: start === end ? `查看第 ${start} 行历史` : `查看第 ${start}–${end} 行历史`,
         icon: "history",
-        note: "git log -L 选中行演进",
+        note: "查看选中行的演变记录",
         run: () => onLineHistory?.(selection.path, start, end, side),
       });
     }
@@ -1321,7 +1322,7 @@
     if (selection && (onOpenExternalEditor || externalEditorDisabledReason)) {
       tools.push({
         id: "external-editor",
-        label: "在外部编辑器打开",
+        label: "在外部编辑器中打开",
         icon: "code",
         reason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
         run: () => onOpenExternalEditor?.(editLineHint()),
@@ -1569,21 +1570,36 @@
           : undefined;
     const hunkPatchReason = noTextDiffReason ?? (hunkPatch ? undefined : "在某个改动块上右键才能复制此块差异");
     const filePatchReason = noTextDiffReason ?? (filePatch ? undefined : "当前没有可复制的差异");
-    const entries: ContextMenuEntry[] = [
-      {
-        id: "copy-selection",
-        label: "复制选中内容",
-        icon: "copy",
-        disabledReason: textSelection ? undefined : "先在差异里选中文字",
-        run: () => void copy(textSelection, "选中内容"),
-      },
-      {
-        id: "copy-line",
-        label: "复制此行代码",
-        icon: "copy",
-        disabledReason: line && CODE_KINDS.has(line.kind) ? undefined : "这里不是代码行",
-        run: () => line && void copy(codeOf(line), "此行代码"),
-      },
+    const isCodeLine = Boolean(line && CODE_KINDS.has(line.kind));
+    const copyPrimary: ContextMenuEntry = textSelection
+      ? {
+          id: "copy-selection",
+          label: "复制选中内容",
+          icon: "copy",
+          run: () => void copy(textSelection, "选中内容"),
+        }
+      : isCodeLine && line
+        ? {
+            id: "copy-line",
+            label: "复制此行代码",
+            icon: "copy",
+            run: () => void copy(codeOf(line), "此行代码"),
+          }
+        : {
+            id: "copy-path",
+            label: "复制文件路径",
+            icon: "copy",
+            run: () => void copy(selection.path, "文件路径", true),
+          };
+    const copySubmenuEntries: ContextMenuEntry[] = [
+      ...(textSelection && isCodeLine && line
+        ? [{
+            id: "copy-line",
+            label: "复制此行代码",
+            icon: "copy" as const,
+            run: () => void copy(codeOf(line), "此行代码"),
+          } satisfies ContextMenuEntry]
+        : []),
       {
         id: "copy-hunk-patch",
         label: hunkPatch?.partial ? "复制此块已加载差异（Patch）" : "复制此块差异（Patch）",
@@ -1598,16 +1614,33 @@
         disabledReason: filePatchReason,
         run: () => filePatch && void copy(filePatch.text, filePatch.partial ? "当前文件已加载差异" : "当前文件差异"),
       },
-      { id: "copy-path", label: "复制文件路径", icon: "copy", run: () => void copy(selection.path, "文件路径", true) },
+      ...(textSelection || isCodeLine
+        ? [{
+            id: "copy-path",
+            label: "复制文件路径",
+            icon: "copy" as const,
+            run: () => void copy(selection.path, "文件路径", true),
+          } satisfies ContextMenuEntry]
+        : []),
     ];
-    if (onBlame || onFullFile || onFileHistory) entries.push({ separator: true });
+    const copyGroup: ContextMenuEntry[] = [
+      copyPrimary,
+      {
+        id: "copy-more",
+        label: "复制",
+        icon: "copy",
+        submenu: copySubmenuEntries,
+      },
+    ];
+
+    const inspectGroup: ContextMenuEntry[] = [];
     if (onBlame) {
       const target = line && CODE_KINDS.has(line.kind)
         ? line.kind === "del"
           ? (line.oldNo ? { side: "old" as const, no: line.oldNo } : null)
           : (line.newNo ? { side: "new" as const, no: line.newNo } : null)
         : null;
-      entries.push({
+      inspectGroup.push({
         id: "blame",
         label: target ? `逐行追溯（Blame）· 第 ${target.no} 行` : "逐行追溯（Blame）",
         icon: "user",
@@ -1627,11 +1660,11 @@
         pickedNums.length > 0
           ? (picked.every((item) => item.kind === "del") ? "old" : "new")
           : (line?.kind === "del" ? "old" : "new");
-      entries.push({
+      inspectGroup.push({
         id: "line-history",
         label: start && end
-          ? (start === end ? `查看第 ${start} 行历史（git log -L）` : `查看第 ${start}–${end} 行历史（git log -L）`)
-          : "查看选中行历史（git log -L）",
+          ? (start === end ? `查看第 ${start} 行历史` : `查看第 ${start}–${end} 行历史`)
+          : "查看选中行历史",
         icon: "history",
         disabledReason: start && end ? undefined : "请在代码行上右键或先选中行",
         run: () => {
@@ -1640,7 +1673,7 @@
       });
     }
     if (onFullFile) {
-      entries.push(
+      inspectGroup.push(
         {
           id: "full-file",
           label: fullFile ? "只看改动部分" : "查看完整文件",
@@ -1650,8 +1683,10 @@
       );
     }
     if (onFileHistory) {
-      entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(selection.path) });
+      inspectGroup.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(selection.path) });
     }
+
+    const editGroup: ContextMenuEntry[] = [];
     if (!readOnly) {
       const reason = fullFile
         ? "完整文件视图不能按块暂存，先切回「只看改动部分」"
@@ -1662,16 +1697,13 @@
             : disabled
               ? "正在读取或写入，稍后再试"
               : undefined;
-      entries.push(
-        { separator: true },
-        {
-          id: "stage-hunk",
-          label: selection.side === "staged" ? "取消暂存此块" : "暂存此块",
-          icon: selection.side === "staged" ? "minus" : "plus",
-          disabledReason: reason,
-          run: () => hunk && onStageHunk(hunk),
-        },
-      );
+      editGroup.push({
+        id: "stage-hunk",
+        label: selection.side === "staged" ? "取消暂存此块" : "暂存此块",
+        icon: selection.side === "staged" ? "minus" : "plus",
+        disabledReason: reason,
+        run: () => hunk && onStageHunk(hunk),
+      });
       if (selection.side === "unstaged" && onDiscardHunk && !untracked) {
         const discardReason = discardBlocker
           ? discardBlocker
@@ -1682,7 +1714,7 @@
               : disabled
                 ? "正在读取或写入，稍后再试"
                 : undefined;
-        entries.push({
+        editGroup.push({
           id: "discard-hunk",
           label: "放弃此块",
           icon: "trash",
@@ -1699,7 +1731,7 @@
             : picked.length === 0
               ? "先选中要放弃的新增或删除行"
               : undefined;
-        entries.push({
+        editGroup.push({
           id: "discard-lines",
           label: "放弃选中行",
           icon: "trash",
@@ -1709,6 +1741,7 @@
         });
       }
     }
+    const entries = joinMenuGroups(copyGroup, inspectGroup, editGroup);
     menu = { x: point.x, y: point.y, entries, label: "差异操作" };
   }
 

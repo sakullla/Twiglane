@@ -32,6 +32,7 @@
   import type { CommitLineTotals } from "../history";
   import { bucketByDirectory, filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { copyCommitSubmenu, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
   import type {
     BisectState,
     CommitDetail,
@@ -428,7 +429,7 @@
       return "当前存在进行中的操作，请先完成或中止后再开始二分排查";
     }
     if (opened.snapshot.files.some((item) => !item.untracked)) {
-      return "工作区存在未提交改动，请先提交或暂存后再开始二分排查";
+      return "工作区存在未提交改动，请先提交或临时保存后再开始二分排查";
     }
     return undefined;
   }
@@ -532,7 +533,7 @@
       return "非 HEAD 的根提交不能使用快捷修改说明";
     }
     if (opened.snapshot.files.some((item) => !item.untracked)) {
-      return "工作区存在未提交的已跟踪改动，请先提交或暂存";
+      return "工作区存在未提交的已跟踪改动，请先提交或临时保存";
     }
     const graphInfo = quickRewriteGraph;
     if (graphInfo.pushed.has(commit.oid)) {
@@ -562,31 +563,31 @@
     title: string;
   }
 
-  /** R3：计算某条提交在当前 Bisect 会话中应展示的徽标。 */
+  /** R3：计算某条提交在当前二分排查会话中应展示的徽标。 */
   function bisectBadgesFor(oid: string): BisectRowBadge[] {
     if (!bisectState?.active) return [];
     const badges: BisectRowBadge[] = [];
     if (bisectState.culpritOid === oid) {
       badges.push({
         kind: "culprit",
-        label: "首个坏提交",
-        title: "Bisect 已定位此提交为首个引入问题的坏提交",
+        label: "首个问题提交",
+        title: "二分排查已定位此提交为首个引入问题的提交",
       });
     } else if (bisectState.currentOid === oid) {
       badges.push({
         kind: "current",
         label: "当前排查",
-        title: "Bisect 当前检出的待测提交",
+        title: "二分排查当前检出的待测提交",
       });
     }
     if (bisectState.badOid === oid) {
-      badges.push({ kind: "bad", label: "坏", title: "已标记为坏提交（Bad）" });
+      badges.push({ kind: "bad", label: "有问题", title: "已标记为有问题" });
     }
     if (bisectState.goodOids.includes(oid)) {
-      badges.push({ kind: "good", label: "好", title: "已标记为好提交（Good）" });
+      badges.push({ kind: "good", label: "正常", title: "已标记为正常" });
     }
     if (bisectState.skipOids.includes(oid)) {
-      badges.push({ kind: "skip", label: "跳过", title: "已跳过测试（Skip）" });
+      badges.push({ kind: "skip", label: "跳过", title: "已跳过测试" });
     }
     return badges;
   }
@@ -604,214 +605,252 @@
       selectedOids = ids;
     }
     const ordered = orderedSelection(ids);
-    const amendEntry: ContextMenuEntry | null = commit.oid === opened.snapshot.branch.headOid
-      ? {
-          id: "amend",
-          label: "修订最近提交…",
-          icon: "pencil",
-          disabledReason: amendReason(commit),
-          run: () => void recovery.amendLatest(commit.oid),
-        }
-      : null;
     const twoSelected = ordered.length === 2 ? selectedCommits : [];
-    const entries: ContextMenuEntry[] = ordered.length > 1
-      ? [
-          ...(twoSelected.length === 2 && (onCompareCommits || onOpenLocalReview)
-            ? [
-                {
-                  id: "direct-compare",
-                  label: "直接对比这两个提交（A..B）",
+    let entries: ContextMenuEntry[];
+    if (ordered.length > 1) {
+      const compareGroup: ContextMenuEntry[] = twoSelected.length === 2 && (onCompareCommits || onOpenLocalReview)
+        ? [
+            {
+              id: "direct-compare",
+              label: "直接对比这两个提交",
+              icon: "git-compare",
+              run: () => {
+                compareTwoMode = "direct";
+                directCompareSwapped = false;
+              },
+            },
+            ...(onCompareCommits
+              ? [{
+                  id: "open-compare-modal",
+                  label: "在独立对比弹窗中打开…",
                   icon: "git-compare" as const,
                   run: () => {
-                    compareTwoMode = "direct";
-                    directCompareSwapped = false;
+                    const base = twoSelected[1];
+                    const head = twoSelected[0];
+                    onCompareCommits?.(
+                      { kind: "commit", name: `${shortOid(base.oid)} ${base.summary}`.trim(), oid: base.oid },
+                      { kind: "commit", name: `${shortOid(head.oid)} ${head.summary}`.trim(), oid: head.oid },
+                    );
                   },
-                },
-                ...(onCompareCommits
-                  ? [{
-                      id: "open-compare-modal",
-                      label: "在独立对比弹窗中打开…",
-                      icon: "git-compare" as const,
-                      run: () => {
-                        const base = twoSelected[1];
-                        const head = twoSelected[0];
-                        onCompareCommits?.(
-                          { kind: "commit", name: `${shortOid(base.oid)} ${base.summary}`.trim(), oid: base.oid },
-                          { kind: "commit", name: `${shortOid(head.oid)} ${head.summary}`.trim(), oid: head.oid },
-                        );
-                      },
-                    } satisfies ContextMenuEntry]
-                  : []),
-                ...(onOpenLocalReview
-                  ? [{
-                      id: "open-local-review",
-                      label: "在审阅工作台打开此范围…",
-                      icon: "eye" as const,
-                      run: () => {
-                        const base = twoSelected[1];
-                        const head = twoSelected[0];
-                        onOpenLocalReview?.(
-                          { kind: "commit", name: shortOid(base.oid), oid: base.oid },
-                          { kind: "commit", name: shortOid(head.oid), oid: head.oid },
-                        );
-                      },
-                    } satisfies ContextMenuEntry]
-                  : []),
-                { separator: true as const },
-              ]
-            : []),
-          {
-            id: "pick",
-            label: "拣选这些提交",
-            icon: "merge",
-            disabledReason: writeReason(),
-            run: () => void runCherryPick(ordered),
-          },
-          {
-            id: "revert",
-            label: "还原这些提交…",
-            icon: "undo",
-            disabledReason: revertReason(),
-            run: () => void recovery.revertCommits(selectedCommits),
-          },
-          ...(onExportPatch
-            ? [{
-                id: "export-patch",
-                label: "导出为 .patch 补丁…",
-                icon: "download" as const,
-                disabledReason: writeReason(),
-                run: () => onExportPatch?.(ordered),
-              } satisfies ContextMenuEntry]
-            : []),
-          { id: "hash", label: "复制哈希", icon: "copy", run: () => void copyText(ordered.join("\n"), ` ${ordered.length} 个提交哈希`) },
-        ]
-      : [
-          ...(onResetCommit
-            ? [{
-                id: "reset",
-                label: "重置当前分支到此提交…",
-                icon: "undo" as const,
-                disabledReason: resetReason(),
-                run: () => onResetCommit?.(commit),
-              } satisfies ContextMenuEntry]
-            : []),
-          {
-            id: "pick",
-            label: "拣选到当前分支",
-            icon: "merge",
-            disabledReason: writeReason(),
-            run: () => void runCherryPick([commit.oid]),
-          },
-          {
-            id: "revert",
-            label: "还原此提交…",
-            icon: "undo",
-            disabledReason: revertReason(),
-            run: () => void recovery.revertCommits([commit]),
-          },
-          {
-            id: "checkout",
-            label: "检出此提交",
-            icon: "commit",
-            disabledReason: writeReason(),
-            run: () => {
-              checkoutError = null;
-              checkoutTarget = commit;
+                } satisfies ContextMenuEntry]
+              : []),
+            ...(onOpenLocalReview
+              ? [{
+                  id: "open-local-review",
+                  label: "在审阅工作台打开此范围…",
+                  icon: "eye" as const,
+                  run: () => {
+                    const base = twoSelected[1];
+                    const head = twoSelected[0];
+                    onOpenLocalReview?.(
+                      { kind: "commit", name: shortOid(base.oid), oid: base.oid },
+                      { kind: "commit", name: shortOid(head.oid), oid: head.oid },
+                    );
+                  },
+                } satisfies ContextMenuEntry]
+              : []),
+          ]
+        : [];
+      const applyGroup: ContextMenuEntry[] = [
+        {
+          id: "pick",
+          label: "拣选这些提交",
+          icon: "merge",
+          disabledReason: writeReason(),
+          run: () => void runCherryPick(ordered),
+        },
+        {
+          id: "revert",
+          label: "还原这些提交…",
+          icon: "undo",
+          disabledReason: revertReason(),
+          run: () => void recovery.revertCommits(selectedCommits),
+        },
+      ];
+      const exportGroup: ContextMenuEntry[] = [
+        ...(onExportPatch
+          ? [{
+              id: "export-patch",
+              label: "导出补丁文件…",
+              icon: "download" as const,
+              run: () => onExportPatch?.(ordered),
+            } satisfies ContextMenuEntry]
+          : []),
+        { id: "hash", label: "复制哈希", icon: "copy", run: () => void copyText(ordered.join("\n"), ` ${ordered.length} 个提交哈希`) },
+      ];
+      entries = joinMenuGroups(compareGroup, applyGroup, exportGroup);
+    } else {
+      const isHead = commit.oid === opened.snapshot.branch.headOid;
+      const headGroup: ContextMenuEntry[] = isHead
+        ? [
+            {
+              id: "amend",
+              label: "修订最近提交…",
+              icon: "pencil",
+              disabledReason: amendReason(commit),
+              run: () => void recovery.amendLatest(commit.oid),
             },
+            {
+              id: "undo",
+              label: "撤销最近提交并保留改动",
+              icon: "undo",
+              disabledReason: writeReason() ?? (opened.snapshot.branch.detached ? "请先切换到本地分支" : undefined),
+              run: () => void recovery.undoLatest(commit.oid),
+            },
+          ]
+        : [];
+      const coreGroup: ContextMenuEntry[] = [
+        {
+          id: "checkout",
+          label: "检出此提交",
+          icon: "commit",
+          disabledReason: writeReason(),
+          run: () => {
+            checkoutError = null;
+            checkoutTarget = commit;
           },
-          {
-            id: "undo",
-            label: "撤销最近提交并保留改动",
-            icon: "undo",
-            disabledReason: writeReason() ?? (commit.oid !== opened.snapshot.branch.headOid
-              ? "只能撤销当前分支的最近一次提交"
-              : opened.snapshot.branch.detached ? "请先切换到本地分支" : undefined),
-            run: () => void recovery.undoLatest(commit.oid),
-          },
-          ...(amendEntry ? [amendEntry] : []),
+        },
+        {
+          id: "pick",
+          label: "拣选到当前分支",
+          icon: "merge",
+          disabledReason: writeReason(),
+          run: () => void runCherryPick([commit.oid]),
+        },
+        ...(onResetCommit
+          ? [{
+              id: "reset",
+              label: "重置当前分支到此提交…",
+              icon: "undo" as const,
+              disabledReason: resetReason(),
+              run: () => onResetCommit?.(commit),
+            } satisfies ContextMenuEntry]
+          : []),
+        {
+          id: "revert",
+          label: "还原此提交…",
+          icon: "undo",
+          disabledReason: revertReason(),
+          run: () => void recovery.revertCommits([commit]),
+        },
+      ];
+      const createSubmenu: ContextMenuEntry[] = [
+        {
+          id: "branch",
+          label: "从此提交新建分支…",
+          icon: "branch",
+          disabledReason: writeReason(),
+          run: () => (branchFrom = { oid: commit.oid, summary: commit.summary, name: "", checkout: true, busy: false, error: null }),
+        },
+        ...(onCreateTag
+          ? [{
+              id: "create-tag",
+              label: "在此提交新建标签…",
+              icon: "tag" as const,
+              disabledReason: writeReason(),
+              run: () => onCreateTag?.(commit),
+            } satisfies ContextMenuEntry]
+          : []),
+      ];
+      const rewriteSubmenu = joinMenuGroups(
+        [
+          ...(onQuickCommitRewrite && !isHead
+            ? [{
+                id: "quick-reword",
+                label: "修改此提交说明…",
+                icon: "pencil" as const,
+                disabledReason: quickRewriteReason(commit, "reword"),
+                run: () => onQuickCommitRewrite?.(commit, "reword"),
+              } satisfies ContextMenuEntry]
+            : []),
           ...(onQuickCommitRewrite
-            ? [
-                {
-                  id: "quick-reword",
-                  label: "修改此提交说明…",
-                  icon: "pencil" as const,
-                  disabledReason: quickRewriteReason(commit, "reword"),
-                  run: () => onQuickCommitRewrite?.(commit, "reword"),
-                } satisfies ContextMenuEntry,
-                {
-                  id: "quick-drop",
-                  label: "丢弃此提交…",
-                  icon: "trash" as const,
-                  danger: true,
-                  disabledReason: quickRewriteReason(commit, "drop"),
-                  run: () => onQuickCommitRewrite?.(commit, "drop"),
-                } satisfies ContextMenuEntry,
-              ]
+            ? [{
+                id: "quick-drop",
+                label: "丢弃此提交…",
+                icon: "trash" as const,
+                danger: true,
+                disabledReason: quickRewriteReason(commit, "drop"),
+                run: () => onQuickCommitRewrite?.(commit, "drop"),
+              } satisfies ContextMenuEntry]
             : []),
           ...(onInteractiveRebase
             ? [{
                 id: "interactive-rebase",
                 label: "从这里交互式变基…",
-                icon: "list",
+                icon: "list" as const,
                 disabledReason: interactiveRebaseReason(commit),
                 run: () => onInteractiveRebase?.(commit),
               } satisfies ContextMenuEntry]
             : []),
-          ...(onStartBisect
-            ? [{
-                id: "start-bisect",
-                label: "从这里开始二分排查…",
-                icon: "bisect" as const,
-                disabledReason: bisectStartReason(),
-                run: () => onStartBisect?.(commit),
-              } satisfies ContextMenuEntry]
-            : []),
-          {
-            id: "branch",
-            label: "从此提交新建分支",
-            icon: "branch",
-            disabledReason: writeReason(),
-            run: () => (branchFrom = { oid: commit.oid, summary: commit.summary, name: "", checkout: true, busy: false, error: null }),
-          },
-          ...(onCreateTag
-            ? [{
-                id: "create-tag",
-                label: "在此提交新建标签…",
-                icon: "tag" as const,
-                disabledReason: writeReason(),
-                run: () => onCreateTag?.(commit),
-              } satisfies ContextMenuEntry]
-            : []),
-          ...(onFixupCommit
-            ? [
-                {
-                  id: "fixup",
-                  label: "创建 fixup! 提交",
-                  icon: "pencil" as const,
-                  run: () => onFixupCommit?.(commit, "fixup!"),
-                } satisfies ContextMenuEntry,
-                {
-                  id: "squash",
-                  label: "创建 squash! 提交",
-                  icon: "pencil" as const,
-                  run: () => onFixupCommit?.(commit, "squash!"),
-                } satisfies ContextMenuEntry,
-              ]
-            : []),
-          ...(onExportPatch
-            ? [{
-                id: "export-patch",
-                label: "导出为 .patch 补丁…",
-                icon: "download" as const,
-                disabledReason: writeReason(),
-                run: () => onExportPatch?.([commit.oid]),
-              } satisfies ContextMenuEntry]
-            : []),
-          { id: "hash", label: "复制提交哈希", icon: "copy", run: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`) },
-          { id: "short-summary", label: "复制短哈希 + 摘要", icon: "copy", run: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要") },
-          { id: "summary", label: "复制提交说明", icon: "copy", run: () => void copyText(commit.summary, "提交说明") },
-          { id: "full-message", label: "复制完整提交说明", icon: "copy", run: () => void copyFullCommitMessage(commit) },
-        ];
+        ],
+        onFixupCommit
+          ? [
+              {
+                id: "fixup",
+                label: "创建修复提交",
+                icon: "pencil" as const,
+                run: () => onFixupCommit?.(commit, "fixup!"),
+              } satisfies ContextMenuEntry,
+              {
+                id: "squash",
+                label: "创建合并修正提交",
+                icon: "pencil" as const,
+                run: () => onFixupCommit?.(commit, "squash!"),
+              } satisfies ContextMenuEntry,
+            ]
+          : [],
+      );
+      const moreSubmenu: ContextMenuEntry[] = [
+        ...(onStartBisect
+          ? [{
+              id: "start-bisect",
+              label: "从这里开始二分排查…",
+              icon: "bisect" as const,
+              disabledReason: bisectStartReason(),
+              run: () => onStartBisect?.(commit),
+            } satisfies ContextMenuEntry]
+          : []),
+        ...(onExportPatch
+          ? [{
+              id: "export-patch",
+              label: "导出补丁文件…",
+              icon: "download" as const,
+              run: () => onExportPatch?.([commit.oid]),
+            } satisfies ContextMenuEntry]
+          : []),
+      ];
+      const submenuGroup: ContextMenuEntry[] = [
+        {
+          id: "create-submenu",
+          label: "创建",
+          icon: "plus",
+          submenu: createSubmenu,
+        },
+        ...(rewriteSubmenu.length > 0
+          ? [{
+              id: "rewrite-submenu",
+              label: "改写历史",
+              icon: "pencil" as const,
+              submenu: rewriteSubmenu,
+            } satisfies ContextMenuEntry]
+          : []),
+        copyCommitSubmenu({
+          onCopyHash: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`),
+          onCopyShortSummary: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要"),
+          onCopySummary: () => void copyText(commit.summary, "提交说明"),
+          onCopyFullMessage: () => void copyFullCommitMessage(commit),
+        }),
+        ...(moreSubmenu.length > 0
+          ? [{
+              id: "more-submenu",
+              label: "更多",
+              icon: "more" as const,
+              submenu: moreSubmenu,
+            } satisfies ContextMenuEntry]
+          : []),
+      ];
+      entries = joinMenuGroups(headGroup, coreGroup, submenuGroup);
+    }
     menu = { x: point.x, y: point.y, entries, label: ordered.length > 1 ? `已选 ${ordered.length} 个提交的操作` : `提交 ${shortOid(commit.oid)} 的操作` };
   }
 
@@ -821,7 +860,7 @@
     context?: { commit: HistoryCommit; parentOid: string | null; root: boolean } | null,
   ) {
     const relative = file.path;
-    const entries: ContextMenuEntry[] = [];
+    const contextGroup: ContextMenuEntry[] = [];
     if (context) {
       const worktreeFile = opened.snapshot.files.find((item) => item.path === relative);
       const hasConflict = opened.snapshot.files.some((item) => item.unmerged);
@@ -844,7 +883,7 @@
         return undefined;
       };
       if (onRestoreCommitFile) {
-        entries.push(
+        contextGroup.push(
           {
             id: "restore-at",
             label: "恢复此文件到此版本…",
@@ -875,7 +914,7 @@
       }
       if (onCompareCommitWorktree) {
         const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");
-        entries.push({
+        contextGroup.push({
           id: "compare-worktree",
           label: "与当前工作区对比",
           icon: "git-compare",
@@ -885,14 +924,13 @@
           run: () => onCompareCommitWorktree?.({ commit: context.commit, file }),
         });
       }
-      if (entries.length > 0) entries.push({ separator: true });
     }
-    entries.push(
+    const baseGroup: ContextMenuEntry[] = [
       { id: "history", label: "查看此文件历史", icon: "history", run: () => onFilePath(relative) },
       { id: "copy", label: "复制相对路径", icon: "copy", run: () => void copyText(relative, `相对路径 ${relative}`) },
-      { id: "reveal", label: isRemoteRepositoryKey(opened.summary.path) ? "在本机显示临时副本" : "在系统文件管理器中显示", icon: "folder", run: () => void revealFile(relative) },
-    );
-    menu = { x: point.x, y: point.y, entries, label: `文件 ${relative} 的操作` };
+      { id: "reveal", label: revealInSystemLabel(isRemoteRepositoryKey(opened.summary.path)), icon: "folder-open", run: () => void revealFile(relative) },
+    ];
+    menu = { x: point.x, y: point.y, entries: joinMenuGroups(contextGroup, baseGroup), label: `文件 ${relative} 的操作` };
   }
 
   async function revealFile(relative: string) {
@@ -1010,14 +1048,14 @@
       if (activePickaxe) {
         base.push({
           kind: "pickaxe",
-          label: `${pickaxeRegex ? "-G" : "-S"} ${activePickaxe}`,
-          title: `代码改动检索（${pickaxeRegex ? "-G 正则" : "-S 字面"}）：${activePickaxe}`,
+          label: `${pickaxeRegex ? "代码正则" : "代码改动"}：${activePickaxe}`,
+          title: `代码改动检索（${pickaxeRegex ? "正则 · git log -G" : "精确文本 · git log -S"}）：${activePickaxe}`,
         });
       }
-      if (grepRegex) base.push({ kind: "grepRegex", label: "正则说明", title: "提交说明正则表达式匹配" });
+      if (grepRegex) base.push({ kind: "grepRegex", label: "说明正则", title: "提交说明正则表达式匹配" });
       if (caseSensitive) base.push({ kind: "caseSensitive", label: "区分大小写", title: "区分大小写" });
-      if (firstParent) base.push({ kind: "firstParent", label: "--first-parent", title: "仅主线第一父提交（--first-parent）" });
-      if (noMerges) base.push({ kind: "noMerges", label: "--no-merges", title: "隐藏合并提交（--no-merges）" });
+      if (firstParent) base.push({ kind: "firstParent", label: "仅第一父提交", title: "仅沿主线第一父提交追踪（--first-parent）" });
+      if (noMerges) base.push({ kind: "noMerges", label: "隐藏合并提交", title: "隐藏合并提交（--no-merges）" });
     }
     return base;
   });
@@ -2579,7 +2617,7 @@
         ? [
             {
               id: "bisect",
-              label: bisectState?.active ? "查看二分排查进度…" : "开始二分排查（Bisect）…",
+              label: bisectState?.active ? "查看二分排查进度…" : "开始二分排查…",
               icon: "bisect" as const,
               disabledReason: bisectState?.active ? undefined : bisectStartReason(),
               run: () => onStartBisect?.(null),
@@ -2591,6 +2629,41 @@
         : []),
     ];
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: "历史工具" };
+  }
+
+  function openUnionCompareMenu(trigger: HTMLElement) {
+    if (!multiRange?.base) return;
+    const baseOid = multiRange.base;
+    const headOid = multiRange.head;
+    const rect = trigger.getBoundingClientRect();
+    const entries: ContextMenuEntry[] = [
+      ...(onCompareCommits
+        ? [{
+            id: "open-compare-modal",
+            label: "在独立对比弹窗中打开…",
+            icon: "git-compare" as const,
+            run: () =>
+              onCompareCommits?.(
+                { kind: "commit", name: shortOid(baseOid), oid: baseOid },
+                { kind: "commit", name: shortOid(headOid), oid: headOid },
+              ),
+          } satisfies ContextMenuEntry]
+        : []),
+      ...(onOpenLocalReview
+        ? [{
+            id: "open-local-review",
+            label: "在审阅工作台打开此范围…",
+            icon: "eye" as const,
+            run: () =>
+              onOpenLocalReview?.(
+                { kind: "commit", name: shortOid(baseOid), oid: baseOid },
+                { kind: "commit", name: shortOid(headOid), oid: headOid },
+              ),
+          } satisfies ContextMenuEntry]
+        : []),
+    ];
+    if (entries.length === 0) return;
+    menu = { x: rect.left, y: rect.bottom + 4, entries, label: "更多对比操作" };
   }
 
 
@@ -2671,7 +2744,7 @@
               aria-expanded={moreFilters}
               aria-controls="history-more-filters"
               aria-label={advancedCount > 0 ? `更多筛选（已生效 ${advancedCount} 项）` : "更多筛选"}
-              title="按作者、日期或路径筛选"
+              title="按作者、日期、路径或代码改动筛选"
               onclick={() => (moreFilters = !moreFilters)}
             >
               <Icon name="filter" size={15} />
@@ -2705,204 +2778,210 @@
           {#if moreFilters}
           {@const dateError = dateProblem()}
           <div class="history-more-filters" id="history-more-filters">
-            <div class="history-filter-field">
-              <label for="history-author">作者 <span>姓名或邮箱</span></label>
-              <div
-                class="history-author-combobox"
-                onfocusout={(event) => {
-                  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) authorOpen = false;
-                }}
-              >
-                <div class="field sm" class:open={authorListOpen}>
-                  <Icon name="user" size={14} />
-                  <input
-                    id="history-author"
-                    role="combobox"
-                    aria-label="作者"
-                    aria-autocomplete="list"
-                    aria-expanded={authorListOpen}
-                    aria-controls="history-author-suggestions"
-                    aria-activedescendant={authorListOpen ? `history-author-${authorActive}` : undefined}
-                    placeholder="输入姓名或邮箱"
-                    autocomplete="off"
-                    spellcheck="false"
-                    value={author}
-                    onfocus={() => {
-                      authorOpen = true;
-                      authorActive = 0;
-                    }}
-                    onkeydown={onAuthorKey}
-                    oninput={(event) => {
-                      author = event.currentTarget.value;
-                      authorActive = 0;
-                      authorOpen = true;
-                      scheduleText();
-                    }}
-                  />
-                  {#if author}
-                    <button type="button" class="field-clear" aria-label="清除作者" onclick={() => clearFilter("author")}><Icon name="x" size={12} /></button>
-                  {/if}
-                </div>
-                {#if authorListOpen}
-                  <div class="history-author-suggestions" id="history-author-suggestions" role="listbox" aria-label="作者建议">
-                    {#each authorSuggestions as candidate, index (`${candidate.name}\0${candidate.email}`)}
-                      <button
-                        type="button"
-                        id={`history-author-${index}`}
-                        role="option"
-                        aria-selected={index === authorActive}
-                        onmousedown={(event) => event.preventDefault()}
-                        onclick={() => chooseAuthor(candidate)}
-                      >
-                        <span class="avatar" style={`--hue:${hueOf(candidate.name || candidate.email)}`} aria-hidden="true">{initialOf(candidate.name || candidate.email)}</span>
-                        <span class="author-suggestion-text">
-                          <strong>{candidate.name || candidate.email}</strong>
-                          {#if candidate.name && candidate.email}<span>{candidate.email}</span>{/if}
-                        </span>
-                      </button>
-                    {/each}
-                    <p>来自已加载的提交</p>
-                  </div>
-                {/if}
-              </div>
-            </div>
-            <!-- 组级状态覆盖程序化反向区间；两个原生输入也分别关联同一错误。 -->
-            <!-- svelte-ignore a11y_role_supports_aria_props -->
-            <div
-              class="history-date-range"
-              role="group"
-              aria-label="起止日期"
-              aria-invalid={Boolean(dateError)}
-              aria-describedby={dateError ? "history-date-problem" : undefined}
-            >
-              <div class="history-filter-row">
-                <div class="history-date-field">
-                  <label for="history-since-day">开始日期</label>
-                  <div class="history-date-control">
-                    <input
-                      id="history-since-day"
-                      class="input"
-                      type="date"
-                      aria-label="开始日期"
-                      aria-invalid={Boolean(dateError)}
-                      aria-describedby={dateError ? "history-date-problem" : undefined}
-                      max={untilDay || undefined}
-                      value={sinceDay}
-                      oninput={(event) => setDay("since", event.currentTarget.value)}
-                    />
-                    {#if sinceDay}
-                      <button type="button" class="history-date-clear" aria-label="清除开始日期" title="清除开始日期" onclick={() => clearFilter("since")}><Icon name="x" size={12} /></button>
-                    {/if}
-                  </div>
-                </div>
-                <span class="history-date-separator" aria-hidden="true">至</span>
-                <div class="history-date-field">
-                  <label for="history-until-day">结束日期</label>
-                  <div class="history-date-control">
-                    <input
-                      id="history-until-day"
-                      class="input"
-                      type="date"
-                      aria-label="结束日期"
-                      aria-invalid={Boolean(dateError)}
-                      aria-describedby={dateError ? "history-date-problem" : undefined}
-                      min={sinceDay || undefined}
-                      value={untilDay}
-                      oninput={(event) => setDay("until", event.currentTarget.value)}
-                    />
-                    {#if untilDay}
-                      <button type="button" class="history-date-clear" aria-label="清除结束日期" title="清除结束日期" onclick={() => clearFilter("until")}><Icon name="x" size={12} /></button>
-                    {/if}
-                  </div>
-                </div>
-              </div>
-              {#if dateError}
-                <p class="history-date-problem" id="history-date-problem" role="alert"><Icon name="alert-circle" size={13} />{dateError}</p>
-              {/if}
-            </div>
-            <div class="history-filter-field">
-              <label for="history-path">路径 <span>仓库相对路径</span></label>
-              <div class="field sm">
-                <Icon name="folder" size={14} />
-                <input
-                  id="history-path"
-                  aria-label="路径"
-                  placeholder="例如 src/lib"
-                  autocomplete="off"
-                  spellcheck="false"
-                  value={filePath ?? pathFilter}
-                  disabled={Boolean(filePath)}
-                  title={filePath ? "文件历史的路径不能改" : undefined}
-                  onkeydown={(event) => {
-                    if (!filePath && event.key === "Escape" && pathFilter) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      clearFilter("path");
-                    }
-                  }}
-                  oninput={(event) => {
-                    if (filePath) return;
-                    pathFilter = event.currentTarget.value;
-                    scheduleText();
-                  }}
-                />
-                {#if !filePath && pathFilter}
-                  <button type="button" class="field-clear" aria-label="清除路径" onclick={() => clearFilter("path")}><Icon name="x" size={12} /></button>
-                {/if}
-              </div>
-            </div>
-            {#if !filePath}
+            <div class="history-filter-section" role="group" aria-label="基础筛选">
+              <div class="history-filter-section-title">基础筛选</div>
               <div class="history-filter-field">
-                <label for="history-pickaxe">代码改动检索 <span>{pickaxeRegex ? "正则（-G）" : "精确字符串（-S）"}</span></label>
-                <div class="history-pickaxe-row">
-                  <div class="field sm">
-                    <Icon name="search" size={14} />
+                <label for="history-author">作者 <span>姓名或邮箱</span></label>
+                <div
+                  class="history-author-combobox"
+                  onfocusout={(event) => {
+                    if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) authorOpen = false;
+                  }}
+                >
+                  <div class="field sm" class:open={authorListOpen}>
+                    <Icon name="user" size={14} />
                     <input
-                      id="history-pickaxe"
-                      aria-label="代码改动检索（Pickaxe）"
-                      placeholder={pickaxeRegex ? "按正则检索增删代码（-G）" : "按精确文本检索增删代码（-S）"}
+                      id="history-author"
+                      role="combobox"
+                      aria-label="作者"
+                      aria-autocomplete="list"
+                      aria-expanded={authorListOpen}
+                      aria-controls="history-author-suggestions"
+                      aria-activedescendant={authorListOpen ? `history-author-${authorActive}` : undefined}
+                      placeholder="输入姓名或邮箱"
                       autocomplete="off"
                       spellcheck="false"
-                      value={pickaxe}
-                      onkeydown={(event) => {
-                        if (event.key === "Escape" && pickaxe) {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          clearFilter("pickaxe");
-                        }
+                      value={author}
+                      onfocus={() => {
+                        authorOpen = true;
+                        authorActive = 0;
                       }}
+                      onkeydown={onAuthorKey}
                       oninput={(event) => {
-                        pickaxe = event.currentTarget.value;
+                        author = event.currentTarget.value;
+                        authorActive = 0;
+                        authorOpen = true;
                         scheduleText();
                       }}
                     />
-                    {#if pickaxe}
-                      <button type="button" class="field-clear" aria-label="清除代码改动检索" onclick={() => clearFilter("pickaxe")}><Icon name="x" size={12} /></button>
+                    {#if author}
+                      <button type="button" class="field-clear" aria-label="清除作者" onclick={() => clearFilter("author")}><Icon name="x" size={12} /></button>
                     {/if}
                   </div>
-                  <div class="segmented" role="group" aria-label="代码检索模式">
-                    <button type="button" aria-pressed={!pickaxeRegex} data-pickaxe-mode="S" title="精确字符串匹配（git log -S）" onclick={() => (pickaxeRegex = false)}>-S</button>
-                    <button type="button" aria-pressed={pickaxeRegex} data-pickaxe-mode="G" title="正则表达式匹配（git log -G）" onclick={() => (pickaxeRegex = true)}>-G</button>
-                  </div>
+                  {#if authorListOpen}
+                    <div class="history-author-suggestions" id="history-author-suggestions" role="listbox" aria-label="作者建议">
+                      {#each authorSuggestions as candidate, index (`${candidate.name}\0${candidate.email}`)}
+                        <button
+                          type="button"
+                          id={`history-author-${index}`}
+                          role="option"
+                          aria-selected={index === authorActive}
+                          onmousedown={(event) => event.preventDefault()}
+                          onclick={() => chooseAuthor(candidate)}
+                        >
+                          <span class="avatar" style={`--hue:${hueOf(candidate.name || candidate.email)}`} aria-hidden="true">{initialOf(candidate.name || candidate.email)}</span>
+                          <span class="author-suggestion-text">
+                            <strong>{candidate.name || candidate.email}</strong>
+                            {#if candidate.name && candidate.email}<span>{candidate.email}</span>{/if}
+                          </span>
+                        </button>
+                      {/each}
+                      <p>来自已加载的提交</p>
+                    </div>
+                  {/if}
                 </div>
               </div>
-              <div class="history-filter-toggles" role="group" aria-label="匹配与拓扑选项">
-                <label class="history-opt-check" title="按正则表达式匹配提交说明（--extended-regexp）">
-                  <input type="checkbox" data-history-grep-regex bind:checked={grepRegex} />
-                  <span>说明正则</span>
-                </label>
-                <label class="history-opt-check" title="检索提交说明与代码改动时区分大小写">
-                  <input type="checkbox" data-history-case-sensitive bind:checked={caseSensitive} />
-                  <span>区分大小写</span>
-                </label>
-                <label class="history-opt-check" title="仅沿主线第一父提交追踪（--first-parent）">
-                  <input type="checkbox" data-history-first-parent bind:checked={firstParent} />
-                  <span>仅第一父提交</span>
-                </label>
-                <label class="history-opt-check" title="隐藏合并提交（--no-merges）">
-                  <input type="checkbox" data-history-no-merges bind:checked={noMerges} />
-                  <span>隐藏合并提交</span>
-                </label>
+              <!-- 组级状态覆盖程序化反向区间；两个原生输入也分别关联同一错误。 -->
+              <!-- svelte-ignore a11y_role_supports_aria_props -->
+              <div
+                class="history-date-range"
+                role="group"
+                aria-label="起止日期"
+                aria-invalid={Boolean(dateError)}
+                aria-describedby={dateError ? "history-date-problem" : undefined}
+              >
+                <div class="history-filter-row">
+                  <div class="history-date-field">
+                    <label for="history-since-day">开始日期</label>
+                    <div class="history-date-control">
+                      <input
+                        id="history-since-day"
+                        class="input"
+                        type="date"
+                        aria-label="开始日期"
+                        aria-invalid={Boolean(dateError)}
+                        aria-describedby={dateError ? "history-date-problem" : undefined}
+                        max={untilDay || undefined}
+                        value={sinceDay}
+                        oninput={(event) => setDay("since", event.currentTarget.value)}
+                      />
+                      {#if sinceDay}
+                        <button type="button" class="history-date-clear" aria-label="清除开始日期" title="清除开始日期" onclick={() => clearFilter("since")}><Icon name="x" size={12} /></button>
+                      {/if}
+                    </div>
+                  </div>
+                  <span class="history-date-separator" aria-hidden="true">至</span>
+                  <div class="history-date-field">
+                    <label for="history-until-day">结束日期</label>
+                    <div class="history-date-control">
+                      <input
+                        id="history-until-day"
+                        class="input"
+                        type="date"
+                        aria-label="结束日期"
+                        aria-invalid={Boolean(dateError)}
+                        aria-describedby={dateError ? "history-date-problem" : undefined}
+                        min={sinceDay || undefined}
+                        value={untilDay}
+                        oninput={(event) => setDay("until", event.currentTarget.value)}
+                      />
+                      {#if untilDay}
+                        <button type="button" class="history-date-clear" aria-label="清除结束日期" title="清除结束日期" onclick={() => clearFilter("until")}><Icon name="x" size={12} /></button>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+                {#if dateError}
+                  <p class="history-date-problem" id="history-date-problem" role="alert"><Icon name="alert-circle" size={13} />{dateError}</p>
+                {/if}
+              </div>
+              <div class="history-filter-field">
+                <label for="history-path">路径 <span>仓库相对路径</span></label>
+                <div class="field sm">
+                  <Icon name="folder" size={14} />
+                  <input
+                    id="history-path"
+                    aria-label="路径"
+                    placeholder="例如 src/lib"
+                    autocomplete="off"
+                    spellcheck="false"
+                    value={filePath ?? pathFilter}
+                    disabled={Boolean(filePath)}
+                    title={filePath ? "文件历史的路径不能改" : undefined}
+                    onkeydown={(event) => {
+                      if (!filePath && event.key === "Escape" && pathFilter) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        clearFilter("path");
+                      }
+                    }}
+                    oninput={(event) => {
+                      if (filePath) return;
+                      pathFilter = event.currentTarget.value;
+                      scheduleText();
+                    }}
+                  />
+                  {#if !filePath && pathFilter}
+                    <button type="button" class="field-clear" aria-label="清除路径" onclick={() => clearFilter("path")}><Icon name="x" size={12} /></button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+            {#if !filePath}
+              <div class="history-filter-section" role="group" aria-label="代码与拓扑筛选">
+                <div class="history-filter-section-title">代码与拓扑筛选</div>
+                <div class="history-filter-field">
+                  <label for="history-pickaxe">代码改动检索 <span>{pickaxeRegex ? "正则表达式" : "精确文本"}</span></label>
+                  <div class="history-pickaxe-row">
+                    <div class="field sm">
+                      <Icon name="search" size={14} />
+                      <input
+                        id="history-pickaxe"
+                        aria-label="代码改动检索"
+                        placeholder={pickaxeRegex ? "按正则检索增删代码" : "按精确文本检索增删代码"}
+                        autocomplete="off"
+                        spellcheck="false"
+                        value={pickaxe}
+                        onkeydown={(event) => {
+                          if (event.key === "Escape" && pickaxe) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            clearFilter("pickaxe");
+                          }
+                        }}
+                        oninput={(event) => {
+                          pickaxe = event.currentTarget.value;
+                          scheduleText();
+                        }}
+                      />
+                      {#if pickaxe}
+                        <button type="button" class="field-clear" aria-label="清除代码改动检索" onclick={() => clearFilter("pickaxe")}><Icon name="x" size={12} /></button>
+                      {/if}
+                    </div>
+                    <div class="segmented" role="group" aria-label="代码检索模式">
+                      <button type="button" aria-pressed={!pickaxeRegex} data-pickaxe-mode="S" title="精确文本匹配（git log -S）" onclick={() => (pickaxeRegex = false)}>精确文本</button>
+                      <button type="button" aria-pressed={pickaxeRegex} data-pickaxe-mode="G" title="正则表达式匹配（git log -G）" onclick={() => (pickaxeRegex = true)}>正则</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="history-filter-toggles" role="group" aria-label="匹配与拓扑选项">
+                  <label class="history-opt-check" title="按正则表达式匹配提交说明（--extended-regexp）">
+                    <input type="checkbox" data-history-grep-regex bind:checked={grepRegex} />
+                    <span>说明正则</span>
+                  </label>
+                  <label class="history-opt-check" title="检索提交说明与代码改动时区分大小写">
+                    <input type="checkbox" data-history-case-sensitive bind:checked={caseSensitive} />
+                    <span>区分大小写</span>
+                  </label>
+                  <label class="history-opt-check" title="仅沿主线第一父提交追踪（--first-parent）">
+                    <input type="checkbox" data-history-first-parent bind:checked={firstParent} />
+                    <span>仅第一父提交</span>
+                  </label>
+                  <label class="history-opt-check" title="隐藏合并提交（--no-merges）">
+                    <input type="checkbox" data-history-no-merges bind:checked={noMerges} />
+                    <span>隐藏合并提交</span>
+                  </label>
+                </div>
               </div>
             {/if}
             {#if advancedCount > 0}
@@ -2910,10 +2989,10 @@
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm"
-                  title="清除作者、日期、路径与深度筛选"
+                  title="清除作者、日期、路径与代码及拓扑筛选"
                   onclick={clearAdvancedFilters}
                 >
-                  <Icon name="x" size={12} />清除作者、日期与路径
+                  <Icon name="x" size={12} />清除全部筛选条件
                 </button>
               </div>
             {/if}
@@ -3120,7 +3199,7 @@
                         }}
                       >
                         <Icon name="archive" size={11} />
-                        <span>{rowStashes.length > 1 ? `储藏 ×${rowStashes.length}` : "储藏"}</span>
+                        <span>{rowStashes.length > 1 ? `临时保存 ×${rowStashes.length}` : "临时保存"}</span>
                       </button>
                     {/if}
                     <span class="hr-author">{commit.authorName}</span>
@@ -3186,7 +3265,7 @@
         </span>
         <span class="spacer"></span>
         {#if commits.length > 0 && hasNarrowing}
-          <button type="button" class="btn btn-ghost btn-sm" onclick={clearAllFilters} title="清除搜索词与作者、日期、路径，范围回到当前分支">
+          <button type="button" class="btn btn-ghost btn-sm" onclick={clearAllFilters} title="清除全部搜索与筛选条件，范围回到当前分支">
             <Icon name="x" size={12} />清除筛选
           </button>
         {/if}
@@ -3246,40 +3325,24 @@
                   type="button"
                   class="btn btn-ghost btn-sm"
                   data-direct-compare-swap
-                  title="互换基线与目标提交（A..B ↔ B..A）"
+                  title="互换基线与目标提交"
                   onclick={() => (directCompareSwapped = !directCompareSwapped)}
                 >
                   <Icon name="swap" size={13} />互换方向
                 </button>
               {/if}
-              {#if onCompareCommits && multiRange?.base}
+              {#if (onCompareCommits || onOpenLocalReview) && multiRange?.base}
                 <button
                   type="button"
-                  class="btn btn-ghost btn-sm"
-                  onclick={() => {
-                    if (!multiRange?.base) return;
-                    onCompareCommits?.(
-                      { kind: "commit", name: shortOid(multiRange.base), oid: multiRange.base },
-                      { kind: "commit", name: shortOid(multiRange.head), oid: multiRange.head },
-                    );
-                  }}
+                  class="icon-btn sm"
+                  data-union-compare-more
+                  aria-haspopup="menu"
+                  aria-expanded={menu !== null && menu.label === "更多对比操作"}
+                  aria-label="更多对比操作"
+                  title="在独立对比弹窗或审阅工作台打开"
+                  onclick={(event) => openUnionCompareMenu(event.currentTarget)}
                 >
-                  <Icon name="git-compare" size={13} />独立对比
-                </button>
-              {/if}
-              {#if onOpenLocalReview && multiRange?.base}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  onclick={() => {
-                    if (!multiRange?.base) return;
-                    onOpenLocalReview?.(
-                      { kind: "commit", name: shortOid(multiRange.base), oid: multiRange.base },
-                      { kind: "commit", name: shortOid(multiRange.head), oid: multiRange.head },
-                    );
-                  }}
-                >
-                  <Icon name="eye" size={13} />审阅此范围
+                  <Icon name="more" size={14} />
                 </button>
               {/if}
             {/if}
@@ -3481,7 +3544,7 @@
               </span>
               <span class="byline-sep" aria-hidden="true"></span>
               <time class="commit-time" title={formatAuthoredAt(detail.commit.authoredAt)}>{relativeTime(detail.commit.authoredAt, historyNow)}<span class="commit-time-abs"> · {formatAuthoredAt(detail.commit.authoredAt)}</span></time>
-              {#if detail.signature}
+              {#if detail.signature && detail.signature.status !== "unsigned"}
                 {@const signature = detail.signature}
                 {@const signatureText = signatureLabel(signature.status)}
                 {@const signatureTitle = signatureDescription(signature)}
@@ -3492,7 +3555,7 @@
                   title={signatureTitle}
                   aria-label={`${signatureText}：${signatureTitle}`}
                 >
-                  <Icon name={signature.status === "valid" ? "check-circle" : signature.status === "unsigned" ? "info" : "alert-circle"} size={11} />
+                  <Icon name={signature.status === "valid" ? "check-circle" : "alert-circle"} size={11} />
                   <span>{signatureText}</span>
                 </span>
               {/if}
@@ -3518,8 +3581,8 @@
                   {/each}
                 {/if}
               </span>
-              {#if pills.length > 1}
-                <!-- 引用多时才给收起入口：收起后只留计数，窄窗口把这一行让给差异。 -->
+              {#if pills.length > 3}
+                <!-- 引用达到 4 个及以上时提供收起入口：1–3 个常见引用直接完整展示，避免多余按钮噪音。 -->
                 <button
                   type="button"
                   class="refs-toggle"
@@ -3535,8 +3598,8 @@
                   {refsCollapsed ? `引用 ${pills.length}` : "收起引用"}
                 </button>
               {/if}
-              <!-- 单引用提交不受收起状态影响：这里没有展开入口，藏起来就再也点不出来了。 -->
-              {#if !refsCollapsed || pills.length <= 1}
+              <!-- 1–3 个引用始终直接展示，不受收起状态影响，避免缺少展开入口时隐藏关键分支/标签。 -->
+              {#if !refsCollapsed || pills.length <= 3}
                 {#each pills as pill (`${pill.kind}:${pill.name}`)}
                   <span class={`ref-pill ${pill.kind}`} class:current={pill.current} title={pill.label} aria-label={pill.label}>
                     <Icon name={pill.kind === "tag" ? "tag" : pill.kind === "remote" ? "cloud" : "branch"} size={11} />
@@ -4015,6 +4078,23 @@
   }
   .refs-toggle:hover { border-color: var(--control-border-hover); background: var(--hover); color: var(--fg); }
 
+  .history-filter-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+    min-width: 0;
+  }
+  .history-filter-section + .history-filter-section {
+    padding-top: var(--space-8);
+    border-top: 1px solid var(--border);
+  }
+  .history-filter-section-title {
+    color: var(--fg-subtle);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    line-height: 1.2;
+  }
+
   .history-pickaxe-row {
     display: flex;
     align-items: center;
@@ -4042,7 +4122,7 @@
     margin: 0;
   }
 
-  /* R6：历史顶部未提交改动入口行（固定 52px，位于虚拟列表之外，虚线连接下方 HEAD）。 */
+  /* R6：历史顶部未提交改动入口行（固定 52px，位于虚拟列表之外，克制视觉权重不喧宾夺主）。 */
   .history-uncommitted-row {
     display: flex;
     align-items: center;
@@ -4051,9 +4131,9 @@
     height: 52px;
     margin: var(--space-4) var(--space-8) 0;
     padding: 0 var(--space-8);
-    border: 1px dashed var(--accent);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--accent-softer);
+    background: var(--surface-2);
     color: var(--fg);
     text-align: left;
     flex: none;
@@ -4061,7 +4141,8 @@
     transition: var(--transition-colors);
   }
   .history-uncommitted-row:hover {
-    background: var(--accent-soft);
+    border-color: var(--control-border-hover);
+    background: var(--hover);
   }
   .history-uncommitted-row:focus-visible {
     outline: 2px solid var(--focus);

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 import type {
   BisectState,
   CommitDetail,
@@ -417,34 +418,38 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
     });
 
     await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
-    expect(document.querySelector('[data-bisect-badge="bad"]')?.textContent?.trim()).toBe("坏");
+    expect(document.querySelector('[data-bisect-badge="bad"]')?.textContent?.trim()).toBe("有问题");
     expect(document.querySelector('[data-bisect-badge="current"]')?.textContent?.trim()).toBe("当前排查");
-    expect(document.querySelector('[data-bisect-badge="good"]')?.textContent?.trim()).toBe("好");
+    expect(document.querySelector('[data-bisect-badge="good"]')?.textContent?.trim()).toBe("正常");
 
-    // 工具栏更多菜单：快捷撤销 + Bisect + 操作记录。
+    // 工具栏更多菜单：快捷撤销 + 二分排查（无英文 Bisect 混排）+ 操作记录。
     await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
+    expect(screen.getByRole("menuitem", { name: "查看二分排查进度…" })).toBeTruthy();
     await fireEvent.click(screen.getByRole("menuitem", { name: "撤销上一步操作…" }));
     expect(onQuickUndo).toHaveBeenCalledTimes(1);
 
-    // 结束 bisect 后：普通未推送提交支持 Reword / Drop / 开始二分排查；合并提交拦截 Reword / Drop。
+    // 结束 bisect 后：HEAD 消除「修订最近提交」与「修改此提交说明」重叠；非 HEAD 在「改写历史 ▸」支持 Reword / Drop；「更多 ▸」支持开始二分排查；合并提交拦截 Reword / Drop。
     await view.rerender({ bisectState: null });
     const rows = screen.getAllByRole("option");
     await fireEvent.contextMenu(rows[0]);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "修改此提交说明…" }));
-    expect(onQuickCommitRewrite).toHaveBeenCalledWith(c0, "reword");
-
-    await fireEvent.contextMenu(rows[0]);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "丢弃此提交…" }));
+    const headRewrite = await openSubmenu(rootMenu(), "改写历史");
+    expect(within(headRewrite).queryByRole("menuitem", { name: "修改此提交说明…" })).toBeNull();
+    await fireEvent.click(within(headRewrite).getByRole("menuitem", { name: "丢弃此提交…" }));
     expect(onQuickCommitRewrite).toHaveBeenCalledWith(c0, "drop");
 
+    await fireEvent.contextMenu(rows[1]);
+    await pickMenuItem(rootMenu(), "改写历史", "修改此提交说明…");
+    expect(onQuickCommitRewrite).toHaveBeenCalledWith(c1, "reword");
+
     await fireEvent.contextMenu(rows[0]);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "从这里开始二分排查…" }));
+    await pickMenuItem(rootMenu(), "更多", "从这里开始二分排查…");
     expect(onStartBisect).toHaveBeenCalledWith(c0);
 
-    // 合并提交右键：Reword 与 Drop 灰显并说明原因。
+    // 合并提交右键：「改写历史 ▸」中 Reword 与 Drop 灰显并说明原因。
     await fireEvent.contextMenu(rows[2]);
-    const mergeReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
-    const mergeDrop = screen.getByRole("menuitem", { name: /丢弃此提交/ });
+    const mergeRewrite = await openSubmenu(rootMenu(), "改写历史");
+    const mergeReword = within(mergeRewrite).getByRole("menuitem", { name: /修改此提交说明/ });
+    const mergeDrop = within(mergeRewrite).getByRole("menuitem", { name: /丢弃此提交/ });
     expect(mergeReword.getAttribute("aria-disabled")).toBe("true");
     expect(mergeReword.getAttribute("title")).toContain("合并提交");
     expect(mergeDrop.getAttribute("aria-disabled")).toBe("true");
@@ -452,15 +457,16 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
 
   it("R5 quickRewriteReason 精确识别 ahead>0 时的已推送提交、all 范围且 ahead===0 以及其他分支提交", async () => {
     const c0 = makeCommit(0, { labels: [{ name: "main", kind: "branch", current: true }] });
-    const c1 = makeCommit(1, { labels: [{ name: "origin/main", kind: "remote", current: false }] });
-    const c2 = makeCommit(2, { labels: [] });
-    const c3 = makeCommit(3, { parents: [], labels: [] });
+    const c0b = makeCommit(1, { labels: [] });
+    const c1 = makeCommit(2, { labels: [{ name: "origin/main", kind: "remote", current: false }] });
+    const c2 = makeCommit(3, { labels: [] });
+    const c3 = makeCommit(4, { parents: [], labels: [] });
     const otherBranch = makeCommit(9, {
       parents: [c1.oid],
       labels: [{ name: "feature/other", kind: "branch", current: false }],
     });
 
-    // 1. ahead > 0 且 scope === "all"：未推送 HEAD 可改写；已推送 c1/c2 与其他分支 otherBranch 均禁用
+    // 1. ahead > 0 且 scope === "all"：未推送非 HEAD（c0b）可修改说明、HEAD（c0）可丢弃；已推送 c1/c2 与其他分支 otherBranch 均禁用
     mocks.historyPage.mockResolvedValue({
       generation: 5,
       query: "",
@@ -468,7 +474,7 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
       pageSize: 100,
       hasMore: false,
       state: "ok",
-      commits: [c0, otherBranch, c1, c2, c3],
+      commits: [c0, c0b, otherBranch, c1, c2, c3],
       scope: "all",
       branches: ["main", "feature/other"],
       head: "main",
@@ -499,33 +505,44 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
 
     const rows = await waitFor(() => {
       const items = screen.getAllByRole("option");
-      expect(items).toHaveLength(5);
+      expect(items).toHaveLength(6);
       return items;
     });
 
-    // c0（未推送当前分支 HEAD）-> 可用
+    // c0（未推送当前分支 HEAD）-> 改写历史内丢弃可用且不重复展示修改说明
     await fireEvent.contextMenu(rows[0]);
-    expect(screen.getByRole("menuitem", { name: /修改此提交说明/ }).getAttribute("aria-disabled")).not.toBe("true");
+    const headRewrite = await openSubmenu(rootMenu(), "改写历史");
+    expect(within(headRewrite).queryByRole("menuitem", { name: /修改此提交说明/ })).toBeNull();
+    expect(within(headRewrite).getByRole("menuitem", { name: /丢弃此提交/ }).getAttribute("aria-disabled")).not.toBe("true");
+
+    // c0b（未推送当前分支非 HEAD）-> 改写历史内修改说明可用
+    await fireEvent.contextMenu(rows[1]);
+    const unpushedRewrite = await openSubmenu(rootMenu(), "改写历史");
+    expect(within(unpushedRewrite).getByRole("menuitem", { name: /修改此提交说明/ }).getAttribute("aria-disabled")).not.toBe("true");
 
     // otherBranch（其他分支提交）-> 禁用且说明不在当前分支线性历史
-    await fireEvent.contextMenu(rows[1]);
-    const otherReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    await fireEvent.contextMenu(rows[2]);
+    const otherRewrite = await openSubmenu(rootMenu(), "改写历史");
+    const otherReword = within(otherRewrite).getByRole("menuitem", { name: /修改此提交说明/ });
     expect(otherReword.getAttribute("aria-disabled")).toBe("true");
     expect(otherReword.getAttribute("title")).toContain("不在当前分支");
 
     // c1（带有 origin/main 标签）与 c2（origin/main 祖先）-> 禁用且说明已推送
-    await fireEvent.contextMenu(rows[2]);
-    const pushedReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    await fireEvent.contextMenu(rows[3]);
+    const pushedRewrite = await openSubmenu(rootMenu(), "改写历史");
+    const pushedReword = within(pushedRewrite).getByRole("menuitem", { name: /修改此提交说明/ });
     expect(pushedReword.getAttribute("aria-disabled")).toBe("true");
     expect(pushedReword.getAttribute("title")).toContain("已推送至上游");
 
-    await fireEvent.contextMenu(rows[3]);
-    const pushedAncestorDrop = screen.getByRole("menuitem", { name: /丢弃此提交/ });
+    await fireEvent.contextMenu(rows[4]);
+    const pushedAncestorRewrite = await openSubmenu(rootMenu(), "改写历史");
+    const pushedAncestorDrop = within(pushedAncestorRewrite).getByRole("menuitem", { name: /丢弃此提交/ });
     expect(pushedAncestorDrop.getAttribute("aria-disabled")).toBe("true");
     expect(pushedAncestorDrop.getAttribute("title")).toContain("已推送至上游");
 
     // 2. scope === "all" 且 ahead === 0（即使未打上 origin/main 标签）-> 一律禁用
-    const unlabeledCommit = makeCommit(0, { parents: [], labels: [] });
+    const unlabeledHead = makeCommit(0, { labels: [] });
+    const unlabeledCommit = makeCommit(1, { labels: [] });
     mocks.historyPage.mockResolvedValue({
       generation: 6,
       query: "",
@@ -533,7 +550,7 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
       pageSize: 100,
       hasMore: false,
       state: "ok",
-      commits: [unlabeledCommit],
+      commits: [unlabeledHead, unlabeledCommit],
       scope: "all",
       branches: ["main"],
       head: "main",
@@ -550,11 +567,12 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
     });
     const allZeroRows = await waitFor(() => {
       const items = screen.getAllByRole("option");
-      expect(items).toHaveLength(1);
+      expect(items).toHaveLength(2);
       return items;
     });
-    await fireEvent.contextMenu(allZeroRows[0]);
-    const zeroAheadReword = screen.getByRole("menuitem", { name: /修改此提交说明/ });
+    await fireEvent.contextMenu(allZeroRows[1]);
+    const zeroAheadRewrite = await openSubmenu(rootMenu(), "改写历史");
+    const zeroAheadReword = within(zeroAheadRewrite).getByRole("menuitem", { name: /修改此提交说明/ });
     expect(zeroAheadReword.getAttribute("aria-disabled")).toBe("true");
     expect(zeroAheadReword.getAttribute("title")).toContain("未推送");
   });
@@ -696,12 +714,13 @@ describe("R6：未提交改动虚拟行与储藏徽标及 StashModal 定位", ()
     await fireEvent.keyDown(listbox, { key: "a", ctrlKey: true });
     expect(screen.getAllByRole("option", { selected: true })).toHaveLength(2);
 
-    // 储藏徽标出现在 parentOid 对应的提交行上，点击直达 onOpenStash 且不破坏选择。
+    // 临时保存徽标出现在 parentOid 对应的提交行上（统一称「临时保存」），点击直达 onOpenStash 且不破坏选择。
     const stashBadge = await waitFor(() => {
       const node = document.querySelector<HTMLButtonElement>(`[data-stash-badge="${stashOid}"]`);
       expect(node).toBeTruthy();
       return node!;
     });
+    expect(stashBadge.textContent?.trim()).toBe("临时保存");
     await fireEvent.click(stashBadge);
     expect(onOpenStash).toHaveBeenCalledWith(stashOid);
     expect(screen.getAllByRole("option", { selected: true })).toHaveLength(2);

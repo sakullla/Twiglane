@@ -18,6 +18,7 @@
     type DocumentSession,
   } from "../document-session.svelte";
   import { codeContentSize, codeRuler, rulerPadding, visibleRange } from "../layout";
+  import { copyPathSubmenu, joinMenuGroups } from "../menu-helpers";
   import { languageName } from "../syntax/languages";
   import { createHighlight } from "../syntax/highlight.svelte";
   import { effectiveLanguage } from "../syntax/prefs.svelte";
@@ -1074,61 +1075,63 @@
     const lineText = no !== null ? (lines[no - 1 - pageOffset] ?? null) : null;
     const seed = findSeed(selection);
     const short = (text: string) => (text.length > 24 ? `${text.slice(0, 24)}…` : text);
-    const entries: ContextMenuEntry[] = [];
 
-    entries.push({
-      id: "copy",
-      label: "复制",
-      icon: "copy",
-      shortcut: `${MODIFIER_LABEL} C`,
-      disabledReason: allSelected || selection ? undefined : "先选中要复制的文字",
-      run: () => void (allSelected ? copyAll() : writeClipboard(selection, "选中内容")),
-    });
-    if (lineText !== null && no !== null) {
-      entries.push({ id: "copy-line", label: `复制第 ${no} 行`, icon: "copy", run: () => void writeClipboard(lineText, `第 ${no} 行`) });
-      entries.push({ id: "copy-ref", label: "复制引用（路径:行号）", icon: "link", run: () => void writeClipboard(`${target}:${no}`, "引用") });
-    }
-    entries.push({
-      id: "copy-paths",
-      label: "复制路径",
-      icon: "copy",
-      submenu: [
-        { id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => void writeClipboard(target, "相对路径") },
-        ...(toAbsolute ? [{ id: "copy-abs", label: "复制完整路径", icon: "link" as const, run: () => void writeClipboard(toAbsolute!(target), "完整路径") }] : []),
-        { id: "copy-name", label: "复制文件名", icon: "copy", run: () => void writeClipboard(splitPath(target).name, "文件名") },
-      ],
-    });
-
-    entries.push({ separator: true });
-    entries.push({
-      id: "find",
-      label: seed ? `在文件中查找“${short(seed)}”` : "在文件中查找",
-      icon: "search",
-      shortcut: `${MODIFIER_LABEL} F`,
-      run: openSearch,
-    });
-    if (onSearchRepository) {
-      entries.push({
-        id: "search-repo",
-        label: seed ? `在仓库中搜索“${short(seed)}”` : "在仓库中搜索",
-        icon: "search",
-        run: () => onSearchRepository?.(seed ?? ""),
+    const copyGroup: ContextMenuEntry[] = [];
+    if (allSelected || selection) {
+      copyGroup.push({
+        id: "copy",
+        label: "复制",
+        icon: "copy",
+        shortcut: `${MODIFIER_LABEL} C`,
+        run: () => void (allSelected ? copyAll() : writeClipboard(selection, "选中内容")),
       });
     }
-    entries.push({ id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: `${MODIFIER_LABEL} G`, run: () => void openGoto() });
+    if (lineText !== null && no !== null) {
+      copyGroup.push({ id: "copy-line", label: `复制第 ${no} 行`, icon: "copy", run: () => void writeClipboard(lineText, `第 ${no} 行`) });
+      copyGroup.push({ id: "copy-ref", label: "复制引用（路径:行号）", icon: "link", run: () => void writeClipboard(`${target}:${no}`, "引用") });
+    }
+    copyGroup.push(
+      copyPathSubmenu({
+        id: "copy-paths",
+        label: "复制路径",
+        onCopyRelative: () => void writeClipboard(target, "相对路径"),
+        onCopyAbsolute: toAbsolute ? () => void writeClipboard(toAbsolute!(target), "完整路径") : undefined,
+        onCopyName: () => void writeClipboard(splitPath(target).name, "文件名"),
+      }),
+    );
 
-    entries.push({ separator: true });
-    entries.push({ heading: "Git" });
-    entries.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: `${MODIFIER_LABEL === "⌘" ? "⌥" : "Alt"} B`, run: () => toggleBlame(no) });
+    const findGroup: ContextMenuEntry[] = [
+      {
+        id: "find",
+        label: seed ? `在文件中查找“${short(seed)}”` : "在文件中查找",
+        icon: "search",
+        shortcut: `${MODIFIER_LABEL} F`,
+        run: openSearch,
+      },
+      ...(onSearchRepository
+        ? [{
+            id: "search-repo",
+            label: seed ? `在仓库中搜索“${short(seed)}”` : "在仓库中搜索",
+            icon: "search" as const,
+            run: () => onSearchRepository?.(seed ?? ""),
+          } satisfies ContextMenuEntry]
+        : []),
+      { id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: `${MODIFIER_LABEL} G`, run: () => void openGoto() },
+    ];
+
+    const gitGroup: ContextMenuEntry[] = [
+      { heading: "Git" },
+      { id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: `${MODIFIER_LABEL === "⌘" ? "⌥" : "Alt"} B`, run: () => toggleBlame(no) },
+    ];
     if (onLineHistory) {
       const selectedSpan = selectionLines("data-file-line");
       const start = selectedSpan?.start ?? no;
       const end = selectedSpan?.end ?? no;
-      entries.push({
+      gitGroup.push({
         id: "line-history",
         label: start && end
-          ? (start === end ? `查看第 ${start} 行历史（git log -L）` : `查看第 ${start}–${end} 行历史（git log -L）`)
-          : "查看选中行历史（git log -L）",
+          ? (start === end ? `查看第 ${start} 行历史` : `查看第 ${start}–${end} 行历史`)
+          : "查看选中行历史",
         icon: "history",
         disabledReason: start && end ? undefined : "请在代码行上右键或先选中行范围",
         run: () => {
@@ -1136,36 +1139,39 @@
         },
       });
     }
-    if (onFileHistory) entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
+    if (onFileHistory) gitGroup.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
     if (onOpenDiff && primarySide) {
       const side = primarySide;
-      entries.push({ id: "diff", label: side === "unstaged" ? "查看改动" : "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, side) });
+      gitGroup.push({ id: "diff", label: side === "unstaged" ? "查看改动" : "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, side) });
+    }
+
+    const editGroup: ContextMenuEntry[] = [];
+    if (canEdit && !editing) {
+      editGroup.push({ id: "edit", label: no !== null ? `从第 ${no} 行开始编辑` : "编辑这个文件", icon: "pencil", run: () => startEdit(no) });
     }
     if (onOpenExternalEditor || externalEditorDisabledReason) {
-      entries.push({
+      editGroup.push({
         id: "external-editor",
-        label: "在外部编辑器打开",
+        label: "在外部编辑器中打开",
         icon: "code",
         disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
         run: () => onOpenExternalEditor?.(target, no),
       });
     }
-
-    entries.push({ separator: true });
-    if (canEdit && !editing) {
-      entries.push({ id: "edit", label: no !== null ? `从第 ${no} 行开始编辑` : "编辑这个文件", icon: "pencil", run: () => startEdit(no) });
-    }
-    entries.push({ id: "select-all", label: "全选", icon: "select-all", shortcut: `${MODIFIER_LABEL} A`, run: () => contentRoot && selectAllContent(contentRoot) });
-    entries.push({
-      id: "wrap",
-      label: wrap ? "关闭自动换行" : "自动换行",
-      icon: "rows",
-      disabledReason: !canWrap && !wrap ? `超过 ${WRAP_LIMIT} 行时不自动换行` : undefined,
-      run: () => {
-        wrap = !wrap;
+    editGroup.push(
+      { id: "select-all", label: "全选", icon: "select-all", shortcut: `${MODIFIER_LABEL} A`, run: () => contentRoot && selectAllContent(contentRoot) },
+      {
+        id: "wrap",
+        label: wrap ? "关闭自动换行" : "自动换行",
+        icon: "rows",
+        disabledReason: !canWrap && !wrap ? `超过 ${WRAP_LIMIT} 行时不自动换行` : undefined,
+        run: () => {
+          wrap = !wrap;
+        },
       },
-    });
-    return entries;
+    );
+
+    return joinMenuGroups(copyGroup, findGroup, gitGroup, editGroup);
   }
 
   function openCodeMenu(event: MouseEvent): void {
@@ -1221,7 +1227,7 @@
     if (onOpenExternalEditor || externalEditorDisabledReason) {
       entries.push({
         id: "external-editor",
-        label: "在外部编辑器打开",
+        label: "在外部编辑器中打开",
         icon: "code",
         disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
         run: () => onOpenExternalEditor?.(target, readingLine()),

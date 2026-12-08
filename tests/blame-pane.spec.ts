@@ -143,12 +143,30 @@ describe("逐行追溯面板", () => {
     const menu = await screen.findByRole("menu");
     const revs = within(menu).getByRole("menuitemcheckbox", { name: /git-blame-ignore-revs/ });
     expect(revs.getAttribute("aria-disabled")).toBe("true");
-    await fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: /忽略空白/ }));
+    const menuLabels = within(menu).getAllByRole("menuitemcheckbox").map((item) => item.querySelector(".context-label")?.textContent ?? "");
+    expect(menuLabels).toEqual(["忽略空白变化", "跟踪移动与复制的行", "跳过 .git-blame-ignore-revs 里的提交"]);
+    expect(menuLabels.join(" ")).not.toMatch(/-w|-M -C/);
+    await fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "忽略空白变化" }));
     await waitFor(() => expect(blameView).toHaveBeenLastCalledWith("/repo", "src/a.ts", null, 3, expect.any(Number), expect.objectContaining({ ignoreWhitespace: true })));
     expect(JSON.parse(localStorage.getItem("twiglane.blame.options") ?? "{}").ignoreWhitespace).toBe(true);
-    await waitFor(() => expect(screen.getByRole("button", { name: /-w/ })).toBeTruthy());
+    const activeBtn = await screen.findByRole("button", { name: /忽略空白/ });
+    expect(activeBtn.textContent).not.toContain("-w");
+    expect(activeBtn.getAttribute("title")).toContain("-w");
     await fireEvent.keyDown(container.querySelector(".blame-scroll")!, { key: "Escape" });
     expect(p.onClose).toHaveBeenCalled();
+  });
+
+  it("行右键菜单触发查看行历史且主标签不裸露 git log -L", async () => {
+    blameView.mockResolvedValue(view(3, [[1, 3, 0]], [commit(OLD, "Alice", 1)]));
+    const onLineHistory = vi.fn();
+    const { container } = render(BlamePane, { props: props({ onLineHistory }) });
+    await waitFor(() => expect(container.querySelectorAll(".blame-line").length).toBe(3));
+    await fireEvent.contextMenu(container.querySelector('.blame-line[data-line="2"]')!);
+    const menu = await screen.findByRole("menu");
+    const item = within(menu).getByRole("menuitem", { name: "查看第 2 行历史" });
+    expect(item.textContent).not.toContain("git log -L");
+    await fireEvent.click(item);
+    expect(onLineHistory).toHaveBeenCalledWith("src/a.ts", 2, 2, null);
   });
 
   it("读取失败给出原因与重新读取；二进制文件不提供重读", async () => {

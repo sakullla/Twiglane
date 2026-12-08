@@ -234,6 +234,9 @@ pub struct Persisted {
     /// 外部工具配置（仅本地仓库使用）；旧设置文件缺省为空。
     #[serde(default)]
     pub external_tools: crate::model::ExternalToolsConfig,
+    /// 自定义全局快捷键覆盖（命令 ID -> 规范化键位或 `None` 表示清除默认绑定）；旧设置文件缺省为空。
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, Option<String>>,
 }
 
 impl Default for Persisted {
@@ -258,8 +261,60 @@ impl Default for Persisted {
             remote_ssh: RemoteSsh::default(),
             gitlab_instances: Vec::new(),
             external_tools: crate::model::ExternalToolsConfig::default(),
+            keybindings: BTreeMap::new(),
         }
     }
+}
+
+/// 快捷键覆盖映射上限与单条长度上限：防止异常或恶意输入污染 `state.json`。
+pub const MAX_KEYBINDINGS: usize = 256;
+const MAX_KEYBINDING_ID_CHARS: usize = 128;
+const MAX_KEYBINDING_VALUE_CHARS: usize = 64;
+
+/// 校验并规范化自定义全局快捷键覆盖映射。
+pub fn validate_keybindings(
+    raw: BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Option<String>>, AppError> {
+    if raw.len() > MAX_KEYBINDINGS {
+        return Err(AppError::new(
+            "invalid_keybindings",
+            format!("快捷键配置条目超过上限（{MAX_KEYBINDINGS}），未保存。"),
+        ));
+    }
+    let mut normalized = BTreeMap::new();
+    for (id, binding) in raw {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty()
+            || trimmed_id != id
+            || trimmed_id.chars().count() > MAX_KEYBINDING_ID_CHARS
+            || trimmed_id
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(AppError::new(
+                "invalid_keybindings",
+                "快捷键命令标识无效，未保存。",
+            ));
+        }
+        let next_binding = match binding {
+            None => None,
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > MAX_KEYBINDING_VALUE_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(AppError::new(
+                        "invalid_keybindings",
+                        format!("快捷键绑定格式无效（{trimmed_id}），未保存。"),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        normalized.insert(id, next_binding);
+    }
+    Ok(normalized)
 }
 
 /// 自动获取的可选间隔（分钟），0 表示关闭。
@@ -608,6 +663,23 @@ impl AppStore {
         let saved = config.clone();
         self.update(|data| {
             data.external_tools = config;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    pub fn keybindings(&self) -> BTreeMap<String, Option<String>> {
+        self.lock().data.keybindings.clone()
+    }
+
+    pub fn set_keybindings(
+        &self,
+        keybindings: BTreeMap<String, Option<String>>,
+    ) -> Result<BTreeMap<String, Option<String>>, AppError> {
+        let validated = validate_keybindings(keybindings)?;
+        let saved = validated.clone();
+        self.update(|data| {
+            data.keybindings = validated;
             Ok(())
         })?;
         Ok(saved)
@@ -1330,6 +1402,69 @@ mod tests {
         // 关闭总开关也不删除主机记录。
         store.set_remote_ssh_enabled(false).unwrap();
         assert_eq!(store.remote_ssh_targets().len(), 1);
+    }
+
+    #[test]
+    fn keybindings_persist_atomically_and_default_when_missing() {
+        let dir = crate::test_support::TempDir::new("state-keybindings");
+        let store = store_in(dir.path());
+        assert!(store.keybindings().is_empty());
+
+        let mut bindings = BTreeMap::new();
+        bindings.insert("git.pull".to_string(), Some("Mod+Shift+P".to_string()));
+        bindings.insert("view.history".to_string(), None);
+
+        let saved = store.set_keybindings(bindings.clone()).unwrap();
+        assert_eq!(saved, bindings);
+
+        // 重新打开后保留自定义绑定与显式清除项（None -> null）。
+        let reopened = store_in(dir.path());
+        assert_eq!(reopened.keybindings(), bindings);
+        assert!(reopened.settings_warning().is_none());
+
+        // 旧设置文件缺少 keybindings 字段时安全回退为空映射。
+        let legacy_path = dir.path().join("legacy-state.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("keybindings");
+        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let legacy = AppStore::open(legacy_path);
+        assert!(legacy.keybindings().is_empty());
+        assert!(legacy.settings_warning().is_none());
+    }
+
+    #[test]
+    fn keybindings_validation_and_corrupt_file_protection() {
+        let dir = crate::test_support::TempDir::new("state-keybindings-invalid");
+        let store = store_in(dir.path());
+
+        let invalid_cases = vec![
+            BTreeMap::from([("".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([(" bad id".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("bad\nid".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("   ".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("Mod+K\0".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("Mod+\nK".to_string()))]),
+            BTreeMap::from([("a".repeat(MAX_KEYBINDING_ID_CHARS + 1), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("x".repeat(MAX_KEYBINDING_VALUE_CHARS + 1)))]),
+        ];
+        for case in invalid_cases {
+            let err = store.set_keybindings(case).unwrap_err();
+            assert_eq!(err.code, "invalid_keybindings");
+        }
+        assert!(!store.path().exists(), "非法快捷键不得写入磁盘");
+
+        // 损坏的 state.json 回退默认空绑定，且拒绝覆盖原文件。
+        let corrupt_path = dir.path().join("corrupt.json");
+        let corrupt_bytes = b"{not valid json!!!";
+        fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        let corrupt_store = AppStore::open(corrupt_path.clone());
+        assert!(corrupt_store.keybindings().is_empty());
+        assert!(corrupt_store.settings_warning().is_some());
+        let err = corrupt_store
+            .set_keybindings(BTreeMap::from([("git.pull".to_string(), Some("Mod+P".to_string()))]))
+            .unwrap_err();
+        assert_eq!(err.code, "settings_corrupt");
+        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
     }
 
     fn object_keys(value: &Value) -> Vec<String> {

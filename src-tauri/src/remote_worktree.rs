@@ -726,6 +726,34 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "rebase_published" => "这些提交已经推送到远程，需要确认后才能改写，未开始变基。",
         "rebase_editor" => "远端组件无法作为变基编辑器运行，未开始变基。",
         "rebase_failed" => "Git 没有完成变基，当前分支与工作区应保持原样。",
+        // R1–R4 远端对等错误码
+        "invalid_mode" => "操作模式无效，未修改仓库。",
+        "switch_blocked_operation" => "存在进行中的合并、变基、拣选、还原或二分排查，不能暂存并切换分支。",
+        "switch_after_stash_failed" => "已创建储藏，但切换分支失败；刚创建的储藏已保留。",
+        "branch_invalid" => "分支名称无效，未修改仓库。",
+        "branch_missing" => "找不到目标分支，未切换。",
+        "branch_same" => "当前已经位于该分支，未修改仓库。",
+        "branch_upstream_mismatch" => "本地分支上游与所选远程分支不一致，未切换。",
+        "commit_missing" => "找不到目标提交，未修改仓库。",
+        "restore_no_parent" => "首个提交没有父提交，无法恢复到此提交之前。",
+        "restore_conflicted" => "工作区存在未解决的冲突，不能恢复历史文件。",
+        "restore_unsupported_entry" => "仅支持恢复普通文件，不支持子模块、符号链接或目录。",
+        "restore_failed" => "恢复历史文件到工作区失败。",
+        "invalid_revision" => "指定的提交或父提交无效，未修改仓库。",
+        "bisect_invalid_rev" => "请提供有效的好/坏提交标识，未启动二分排查。",
+        "bisect_busy" => "仓库正在进行其他操作，不能启动二分排查。",
+        "bisect_dirty" => "工作区存在未提交改动，二分排查操作被阻止。",
+        "bisect_same_commit" => "好提交与坏提交相同，无法构成有效二分排查范围。",
+        "bisect_invalid_range" => "所选好/坏提交无法构成有效二分排查范围。",
+        "bisect_invalid_verdict" => "无效的二分排查标记，仅支持 good、bad 或 skip。",
+        "bisect_not_active" => "当前没有进行中的二分排查。",
+        "bisect_start_failed" => "启动二分排查失败。",
+        "bisect_mark_failed" => "标记二分排查结果失败。",
+        "bisect_reset_failed" => "结束并重置二分排查失败。",
+        "clean_empty" => "请先选择至少一个待清理的未跟踪条目，未删除任何文件。",
+        "clean_conflicted" => "工作区存在未解决的冲突，不能执行清理。",
+        "clean_nothing" => "所选路径中没有可清理的未跟踪条目，未删除任何文件。",
+        "clean_failed" => "清理未跟踪文件失败。",
         _ => {
             return AppError::new(
                 "ssh_failed",
@@ -2577,6 +2605,11 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "gitConfigList",
     "gitActivityLog",
     "clearGitActivityLog",
+    // 高频体验打磨与核心短板补齐（R2–R4）只读 op
+    "restoreCommitFilePreview",
+    "commitWorktreeFileDiff",
+    "bisectState",
+    "cleanPreview",
 ];
 
 /// 写入 op：每类写入自成一类回执，因此 op 名原样进入 journal，不作为「同类」合并。
@@ -2648,6 +2681,13 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "applyPatch",
     "gitConfigSet",
     "gitConfigUnset",
+    // 高频体验打磨与核心短板补齐（R1–R4）写入 op
+    "branchSwitchWithStash",
+    "restoreCommitFile",
+    "bisectStart",
+    "bisectMark",
+    "bisectReset",
+    "cleanUntracked",
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
@@ -2698,6 +2738,17 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "gitConfigUnset",
     "gitActivityLog",
     "clearGitActivityLog",
+    // 高频体验打磨与核心短板补齐（R1–R4）：旧组件没有也能打开仓库，调用时按 remote_unsupported 提示升级。
+    "branchSwitchWithStash",
+    "restoreCommitFilePreview",
+    "restoreCommitFile",
+    "commitWorktreeFileDiff",
+    "bisectState",
+    "bisectStart",
+    "bisectMark",
+    "bisectReset",
+    "cleanPreview",
+    "cleanUntracked",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -3476,6 +3527,28 @@ fn definitive_error(code: &str) -> bool {
             | "config_secret"
             | "config_no_repository"
             | "config_write_failed"
+            // 高频体验打磨与核心短板补齐（R1–R4）预写拒绝码：均在修改磁盘/引用前整体拦截。
+            | "invalid_mode"
+            | "switch_blocked_operation"
+            | "branch_invalid"
+            | "branch_missing"
+            | "branch_same"
+            | "branch_upstream_mismatch"
+            | "commit_missing"
+            | "restore_no_parent"
+            | "restore_conflicted"
+            | "restore_unsupported_entry"
+            | "invalid_revision"
+            | "bisect_invalid_rev"
+            | "bisect_busy"
+            | "bisect_dirty"
+            | "bisect_same_commit"
+            | "bisect_invalid_range"
+            | "bisect_invalid_verdict"
+            | "bisect_not_active"
+            | "clean_empty"
+            | "clean_conflicted"
+            | "clean_nothing"
     )
 }
 
@@ -3569,6 +3642,10 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "resetBranch" => Some("reset"),
         "applyPatch" => Some("patch"),
         "gitConfigSet" | "gitConfigUnset" => Some("config"),
+        "branchSwitchWithStash" => Some("switchWithStash"),
+        "restoreCommitFile" => Some("restore"),
+        "bisectStart" | "bisectMark" | "bisectReset" => Some("bisect"),
+        "cleanUntracked" => Some("clean"),
         _ => None,
     }
 }
@@ -5517,6 +5594,88 @@ esac
                 check_bridge_features(&session, op, fields).is_ok(),
                 "{op} should pass with {feature}"
             );
+        }
+    }
+
+    #[test]
+    fn git_ux_enhancement_ops_are_optional_with_result_fields_and_definitive_codes() {
+        for op in [
+            "restoreCommitFilePreview",
+            "commitWorktreeFileDiff",
+            "bisectState",
+            "cleanPreview",
+        ] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op} 应为只读桥接");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "{op} 应为可选能力");
+            let degraded = optional_unsupported(
+                op,
+                Err(AppError::new("unsupported_op", "legacy agent")),
+            )
+            .unwrap_err();
+            assert_eq!(degraded.code, "remote_unsupported", "{op}");
+        }
+
+        let expected_fields = [
+            ("branchSwitchWithStash", "switchWithStash"),
+            ("restoreCommitFile", "restore"),
+            ("bisectStart", "bisect"),
+            ("bisectMark", "bisect"),
+            ("bisectReset", "bisect"),
+            ("cleanUntracked", "clean"),
+        ];
+        for (op, field) in expected_fields {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Write)), "{op} 应为写入桥接");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "{op} 应为可选能力");
+            assert_eq!(write_result_field(op), Some(field), "{op} 载荷字段");
+            let degraded = optional_unsupported(
+                op,
+                Err(AppError::new("unsupported_op", "legacy agent")),
+            )
+            .unwrap_err();
+            assert_eq!(degraded.code, "remote_unsupported", "{op}");
+            assert!(definitive_error(&degraded.code));
+        }
+
+        for code in [
+            "invalid_mode",
+            "switch_blocked_operation",
+            "branch_invalid",
+            "branch_missing",
+            "branch_same",
+            "branch_upstream_mismatch",
+            "commit_missing",
+            "restore_no_parent",
+            "restore_conflicted",
+            "restore_unsupported_entry",
+            "invalid_revision",
+            "bisect_invalid_rev",
+            "bisect_busy",
+            "bisect_dirty",
+            "bisect_same_commit",
+            "bisect_invalid_range",
+            "bisect_invalid_verdict",
+            "bisect_not_active",
+            "clean_empty",
+            "clean_conflicted",
+            "clean_nothing",
+        ] {
+            assert!(definitive_error(code), "{code} 应为预写拒绝码");
+        }
+        // 已产生部分副作用或已执行 Git 写入失败的码，不得当作预写拒绝跳过回执核对。
+        for non_definitive in [
+            "switch_after_stash_failed",
+            "restore_failed",
+            "bisect_start_failed",
+            "bisect_mark_failed",
+            "bisect_reset_failed",
+            "clean_failed",
+        ] {
+            assert!(!definitive_error(non_definitive), "{non_definitive} 不应跳过回执核对");
+        }
+
+        // R7 快捷键配置与 R8 本机 CLI 唤起仅限桌面端，绝不进入远端桥接白名单。
+        for local_only in ["setKeybindings", "takeCliLaunch"] {
+            assert!(bridge_kind(local_only).is_err(), "{local_only} 不得进入远端桥接");
         }
     }
 }

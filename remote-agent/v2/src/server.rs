@@ -17,7 +17,9 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::error::{AppError, SyncEffect};
 use crate::events::{self, ChangeFeed};
 use crate::git::activity;
+use crate::git::bisect;
 use crate::git::changes;
+use crate::git::clean;
 use crate::git::command::common_dir_command;
 use crate::git::config;
 use crate::git::document::{self, DocumentSource};
@@ -181,6 +183,13 @@ enum WriteOp {
     ApplyPatch,
     GitConfigSet,
     GitConfigUnset,
+    // 高频体验打磨与核心短板补齐（R1–R4）：可选写入能力，带跨进程写锁与回执。
+    BranchSwitchWithStash,
+    RestoreCommitFile,
+    BisectStart,
+    BisectMark,
+    BisectReset,
+    CleanUntracked,
 }
 
 /// 全部写入操作：`parse` 与 `name` 用同一份清单，避免协议名和执行分支各记一份。
@@ -253,6 +262,12 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::ApplyPatch,
     WriteOp::GitConfigSet,
     WriteOp::GitConfigUnset,
+    WriteOp::BranchSwitchWithStash,
+    WriteOp::RestoreCommitFile,
+    WriteOp::BisectStart,
+    WriteOp::BisectMark,
+    WriteOp::BisectReset,
+    WriteOp::CleanUntracked,
 ];
 
 impl WriteOp {
@@ -349,6 +364,12 @@ impl WriteOp {
             Self::ApplyPatch => "applyPatch",
             Self::GitConfigSet => "gitConfigSet",
             Self::GitConfigUnset => "gitConfigUnset",
+            Self::BranchSwitchWithStash => "branchSwitchWithStash",
+            Self::RestoreCommitFile => "restoreCommitFile",
+            Self::BisectStart => "bisectStart",
+            Self::BisectMark => "bisectMark",
+            Self::BisectReset => "bisectReset",
+            Self::CleanUntracked => "cleanUntracked",
         }
     }
 
@@ -691,6 +712,11 @@ impl Context {
             "gitConfigList" => self.git_config_list(&request.fields, cancel).await,
             "gitActivityLog" => self.git_activity_log(&request.fields),
             "clearGitActivityLog" => self.clear_git_activity_log(&request.fields),
+            // 高频体验打磨与核心短板补齐（R2–R4）只读入口。
+            "restoreCommitFilePreview" => self.restore_commit_file_preview(&request.fields, cancel).await,
+            "commitWorktreeFileDiff" => self.commit_worktree_file_diff(&request.fields, cancel).await,
+            "bisectState" => self.bisect_state(&request.fields, cancel).await,
+            "cleanPreview" => self.clean_preview(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1575,6 +1601,115 @@ impl Context {
         let session = self.session(fields)?;
         activity::clear_git_activity_log(&self.backend, &session.key)?;
         Ok(json!({ "repo": session.key, "cleared": true }))
+    }
+
+    async fn restore_commit_file_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let commit_oid = string_field(fields, "commitOid")?;
+        let parent_oid = optional_text_field(fields, "parentOid")?;
+        let mode = string_field(fields, "mode")?;
+        let relative = string_field(fields, "path")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = history::restore_commit_file_preview(
+            &self.backend,
+            &session.key,
+            &commit_oid,
+            parent_oid.as_deref(),
+            &mode,
+            &relative,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
+    }
+
+    async fn commit_worktree_file_diff(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let commit_oid = string_field(fields, "commitOid")?;
+        let relative = string_field(fields, "path")?;
+        let offset = optional_u64_field(fields, "offset")?.unwrap_or(0) as u32;
+        let limit = optional_u64_field(fields, "limit")?
+            .map(|limit| (limit as u32).clamp(1, MAX_DIFF_LINES))
+            .unwrap_or(DEFAULT_DIFF_LINES);
+        let context = optional_u64_field(fields, "context")?
+            .map(|context| (context as u32).min(MAX_CONTEXT))
+            .unwrap_or(3);
+        let as_text = bool_field(fields, "asText");
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let diff = history::commit_worktree_file_diff(
+            &self.backend,
+            &session.key,
+            &commit_oid,
+            &relative,
+            generation,
+            internal_request_id(),
+            offset,
+            limit,
+            context,
+            as_text,
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({
+            "repo": session.key,
+            "path": relative,
+            "diff": diff,
+            "generation": diff.generation,
+        }))
+    }
+
+    async fn bisect_state(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let state = bisect::bisect_state(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "bisect": state }))
+    }
+
+    async fn clean_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let include_directories = bool_field(fields, "includeDirectories");
+        let include_ignored = bool_field(fields, "includeIgnored");
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = clean::clean_preview(
+            &self.backend,
+            &session.key,
+            include_directories,
+            include_ignored,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
     }
 
     /// 合并预览：只读，供危险操作确认界面显示将要发生的变化。
@@ -3635,6 +3770,98 @@ impl Context {
                 )
                 .await?;
                 Ok(("config".to_string(), to_value(snapshot)?))
+            }
+            WriteOp::BranchSwitchWithStash => {
+                let name = string_field(fields, "name")?;
+                let track_as_name = optional_text_field(fields, "trackAsName")?;
+                let mode = string_field(fields, "mode")?;
+                let include_untracked = bool_field(fields, "includeUntracked");
+                let result = Box::pin(sync::switch_branch_with_stash(
+                    backend,
+                    path,
+                    &name,
+                    track_as_name.as_deref(),
+                    &mode,
+                    include_untracked,
+                    generation,
+                    request_id,
+                ))
+                .await?;
+                Ok(("switchWithStash".to_string(), to_value(result)?))
+            }
+            WriteOp::RestoreCommitFile => {
+                let commit_oid = string_field(fields, "commitOid")?;
+                let parent_oid = optional_text_field(fields, "parentOid")?;
+                let mode = string_field(fields, "mode")?;
+                let relative = string_field(fields, "path")?;
+                let result = history::restore_commit_file(
+                    backend,
+                    path,
+                    &commit_oid,
+                    parent_oid.as_deref(),
+                    &mode,
+                    &relative,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("restore".to_string(), to_value(result)?))
+            }
+            WriteOp::BisectStart => {
+                let bad_rev = string_field(fields, "badRev")?;
+                let good_rev = string_field(fields, "goodRev")?;
+                let result = bisect::bisect_start(
+                    backend,
+                    path,
+                    &bad_rev,
+                    &good_rev,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("bisect".to_string(), to_value(result)?))
+            }
+            WriteOp::BisectMark => {
+                let verdict = string_field(fields, "verdict")?;
+                let oid = optional_text_field(fields, "oid")?;
+                let result = bisect::bisect_mark(
+                    backend,
+                    path,
+                    &verdict,
+                    oid.as_deref(),
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("bisect".to_string(), to_value(result)?))
+            }
+            WriteOp::BisectReset => {
+                let confirm_dirty = bool_field(fields, "confirmDirty");
+                let result = bisect::bisect_reset(
+                    backend,
+                    path,
+                    confirm_dirty,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("bisect".to_string(), to_value(result)?))
+            }
+            WriteOp::CleanUntracked => {
+                let paths = string_list_field(fields, "paths")?;
+                let include_directories = bool_field(fields, "includeDirectories");
+                let include_ignored = bool_field(fields, "includeIgnored");
+                let result = clean::clean_untracked(
+                    backend,
+                    path,
+                    &paths,
+                    include_directories,
+                    include_ignored,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("clean".to_string(), to_value(result)?))
             }
             // 分支计划、删除工作区、远程与本地分支几段共享实现的 future 都很大：单独装箱，
             // 不把它们并进 execute 的状态机（调试构建下会撑爆工作线程的栈）。

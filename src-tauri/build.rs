@@ -282,6 +282,18 @@ fn main() {
             "save_review_markdown",
             "git_activity_log",
             "clear_git_activity_log",
+            "switch_branch_with_stash",
+            "restore_commit_file_preview",
+            "restore_commit_file",
+            "commit_worktree_file_diff",
+            "bisect_state",
+            "bisect_start",
+            "bisect_mark",
+            "bisect_reset",
+            "clean_preview",
+            "clean_untracked",
+            "set_keybindings",
+            "take_cli_launch",
         ])),
     )
     .expect("failed to run tauri-build");

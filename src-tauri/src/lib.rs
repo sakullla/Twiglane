@@ -1,5 +1,6 @@
 mod atomic;
 mod change_request;
+mod cli;
 mod cliora;
 mod cliora_feedback;
 mod error;
@@ -72,9 +73,16 @@ pub fn run() {
     let shutdown = Shutdown::new();
     let shutdown_for_run = shutdown.clone();
     let app = tauri::Builder::default()
-        // single-instance 必须最先注册：第二次启动只负责把链接转给正在跑的实例。
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        // single-instance 必须最先注册：第二次启动负责把窗口置前，并转交深链或本机 CLI 路径。
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             bring_to_front(app);
+            let cwd_path = (!cwd.is_empty()).then(|| std::path::Path::new(&cwd));
+            if let Some(request) = cli::parse_cli_launch(&argv, cwd_path) {
+                if let Some(pending) = app.try_state::<cli::PendingCliLaunch>() {
+                    pending.set(request.clone());
+                }
+                let _ = app.emit("cli-open-repo", &request);
+            }
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
@@ -121,6 +129,14 @@ pub fn run() {
             app.manage(cliora::ReviewSources::default());
             // 外部 Diff/Merge 只读临时文件池：仓库切换或退出时统一清理。
             app.manage(Arc::new(external_tools::ExternalDiffTemps::default()));
+            // R8：冷启动 CLI 路径解析；前端 onMount 调用 take_cli_launch 消费即清空。
+            let pending_cli = cli::PendingCliLaunch::default();
+            let cli_args: Vec<String> = std::env::args().collect();
+            let cli_cwd = std::env::current_dir().ok();
+            if let Some(request) = cli::parse_cli_launch(&cli_args, cli_cwd.as_deref()) {
+                pending_cli.set(request);
+            }
+            app.manage(pending_cli);
             create_main_window(app, theme)?;
             // 启动 20 秒后静默检查一次更新：失败不打断当前版本使用。
             let update_handle = app.handle().clone();
@@ -361,7 +377,19 @@ pub fn run() {
             open_external_tool,
             save_review_markdown,
             git_activity_log,
-            clear_git_activity_log
+            clear_git_activity_log,
+            switch_branch_with_stash,
+            restore_commit_file_preview,
+            restore_commit_file,
+            commit_worktree_file_diff,
+            bisect_state,
+            bisect_start,
+            bisect_mark,
+            bisect_reset,
+            clean_preview,
+            clean_untracked,
+            set_keybindings,
+            take_cli_launch
         ])
         .build(tauri::generate_context!())
         .expect("启动 Twiglane 失败");
@@ -940,9 +968,19 @@ async fn clear_git_executable(state: State<'_, Arc<Backend>>) -> Result<GitInfo,
     ops::clear_git_executable(state.inner()).await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsResponse {
+    #[serde(flatten)]
+    base: ops::AppSettings,
+    keybindings: std::collections::BTreeMap<String, Option<String>>,
+}
+
 #[tauri::command]
-async fn get_settings(state: State<'_, Arc<Backend>>) -> Result<ops::AppSettings, AppError> {
-    ops::get_settings(state.inner()).await
+async fn get_settings(state: State<'_, Arc<Backend>>) -> Result<SettingsResponse, AppError> {
+    let base = ops::get_settings(state.inner()).await?;
+    let keybindings = state.store.keybindings();
+    Ok(SettingsResponse { base, keybindings })
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3954,6 +3992,233 @@ fn clear_git_activity_log(state: State<'_, Arc<Backend>>, path: String) -> Resul
     crate::git::activity::clear_git_activity_log(state.inner(), &path)
 }
 
+/// R1：脏工作区「暂存并切换（Stash & Switch）」（单写锁内暂存、切换与可选带回）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn switch_branch_with_stash(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    name: String,
+    track_as_name: Option<String>,
+    mode: String,
+    include_untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::SwitchWithStashResult, AppError> {
+    crate::git::sync::switch_branch_with_stash(
+        state.inner(),
+        &path,
+        &name,
+        track_as_name.as_deref(),
+        &mode,
+        include_untracked,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R2：历史单文件恢复到工作区的只读预览（不写磁盘与索引）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn restore_commit_file_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    commit_oid: String,
+    parent_oid: Option<String>,
+    mode: String,
+    relative: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::RestoreCommitFilePreview, AppError> {
+    crate::git::history::restore_commit_file_preview(
+        state.inner(),
+        &path,
+        &commit_oid,
+        parent_oid.as_deref(),
+        &mode,
+        &relative,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R2：历史单文件恢复到工作区（仅写工作区，不写索引与 HEAD）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn restore_commit_file(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    commit_oid: String,
+    parent_oid: Option<String>,
+    mode: String,
+    relative: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::RestoreCommitFileResult, AppError> {
+    crate::git::history::restore_commit_file(
+        state.inner(),
+        &path,
+        &commit_oid,
+        parent_oid.as_deref(),
+        &mode,
+        &relative,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R2：只读对比历史提交中的指定文件与当前工作区。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn commit_worktree_file_diff(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    commit_oid: String,
+    relative: String,
+    generation: u64,
+    request_id: u64,
+    offset: Option<u32>,
+    limit: Option<u32>,
+    context: Option<u32>,
+    as_text: Option<bool>,
+) -> Result<DiffResponse, AppError> {
+    crate::git::history::commit_worktree_file_diff(
+        state.inner(),
+        &path,
+        &commit_oid,
+        &relative,
+        generation,
+        request_id,
+        offset.unwrap_or(0),
+        limit.unwrap_or(0),
+        context.unwrap_or(3),
+        as_text.unwrap_or(false),
+    )
+    .await
+}
+
+/// R3：只读读取当前仓库 Git Bisect 状态（自动识别外部终端启动的 bisect）。
+#[tauri::command(rename_all = "camelCase")]
+async fn bisect_state(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::BisectState, AppError> {
+    crate::git::bisect::bisect_state(state.inner(), &path, generation, request_id).await
+}
+
+/// R3：启动可视化 Git Bisect。
+#[tauri::command(rename_all = "camelCase")]
+async fn bisect_start(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    bad_rev: String,
+    good_rev: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::BisectActionResult, AppError> {
+    crate::git::bisect::bisect_start(state.inner(), &path, &bad_rev, &good_rev, generation, request_id)
+        .await
+}
+
+/// R3：标记当前或指定提交为 good / bad / skip。
+#[tauri::command(rename_all = "camelCase")]
+async fn bisect_mark(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    verdict: String,
+    oid: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::BisectActionResult, AppError> {
+    crate::git::bisect::bisect_mark(
+        state.inner(),
+        &path,
+        &verdict,
+        oid.as_deref(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R3：结束并重置当前 Git Bisect 回到原分支/位置。
+#[tauri::command(rename_all = "camelCase")]
+async fn bisect_reset(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    confirm_dirty: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::BisectActionResult, AppError> {
+    crate::git::bisect::bisect_reset(state.inner(), &path, confirm_dirty, generation, request_id).await
+}
+
+/// R4：只读 dry-run 预览待清理的未跟踪文件/目录。
+#[tauri::command(rename_all = "camelCase")]
+async fn clean_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    include_directories: bool,
+    include_ignored: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::CleanPreview, AppError> {
+    crate::git::clean::clean_preview(
+        state.inner(),
+        &path,
+        include_directories,
+        include_ignored,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R4：精确清理已勾选的未跟踪路径（跳过嵌套 Git 仓库，不触碰已跟踪文件）。
+#[tauri::command(rename_all = "camelCase")]
+async fn clean_untracked(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    paths: Vec<String>,
+    include_directories: bool,
+    include_ignored: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::CleanResult, AppError> {
+    crate::git::clean::clean_untracked(
+        state.inner(),
+        &path,
+        &paths,
+        include_directories,
+        include_ignored,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R7：校验并持久化本机自定义全局快捷键映射。
+#[tauri::command(rename_all = "camelCase")]
+fn set_keybindings(
+    state: State<'_, Arc<Backend>>,
+    keybindings: std::collections::BTreeMap<String, Option<String>>,
+) -> Result<std::collections::BTreeMap<String, Option<String>>, AppError> {
+    state.store.set_keybindings(keybindings)
+}
+
+/// R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。
+#[tauri::command(rename_all = "camelCase")]
+fn take_cli_launch(
+    pending: State<'_, cli::PendingCliLaunch>,
+) -> Option<cli::CliLaunchRequest> {
+    pending.take()
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeasureProbe {
@@ -5185,6 +5450,305 @@ two
         let detected = invoke(&window, "detect_external_tools", serde_json::json!({}))
             .expect("detect_external_tools");
         assert!(detected.is_array());
+
+        backend.watches.stop();
+    }
+
+    #[test]
+    fn git_ux_enhancement_ipc_commands_preserve_camel_case_boundary() {
+        let fixture = crate::test_support::git_fixture("git-ux-ipc-contract");
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git(&repo, &["add", "--", "a.txt", ".gitignore"]);
+        git(&repo, &["commit", "-m", "c1"]);
+        let c1 = String::from_utf8(
+            Command::new(crate::test_support::system_git())
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "c2"]);
+        let c2 = String::from_utf8(
+            Command::new(crate::test_support::system_git())
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        fs::write(repo.join("a.txt"), "v3\n").unwrap();
+        git(&repo, &["add", "--", "a.txt"]);
+        git(&repo, &["commit", "-m", "c3"]);
+        let c3 = String::from_utf8(
+            Command::new(crate::test_support::system_git())
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        git(&repo, &["branch", "other", &c1]);
+
+        let backend = Arc::new(fixture.backend());
+        let pending_cli = crate::cli::PendingCliLaunch::default();
+        pending_cli.set(crate::cli::CliLaunchRequest::OpenPath {
+            path: repo_key(&repo),
+        });
+
+        let app = tauri::test::mock_builder()
+            .manage(Arc::clone(&backend))
+            .manage(pending_cli)
+            .invoke_handler(tauri::generate_handler![
+                super::open_repository,
+                super::get_settings,
+                super::set_keybindings,
+                super::take_cli_launch,
+                super::switch_branch_with_stash,
+                super::restore_commit_file_preview,
+                super::restore_commit_file,
+                super::commit_worktree_file_diff,
+                super::bisect_state,
+                super::bisect_start,
+                super::bisect_mark,
+                super::bisect_reset,
+                super::clean_preview,
+                super::clean_untracked
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("mock window");
+
+        // R8: take_cli_launch 消费即清空
+        let first_launch = invoke(&window, "take_cli_launch", serde_json::json!({}))
+            .expect("take_cli_launch first");
+        assert_eq!(first_launch["kind"], "openPath");
+        assert_eq!(first_launch["path"], repo_key(&repo));
+        let second_launch = invoke(&window, "take_cli_launch", serde_json::json!({}))
+            .expect("take_cli_launch second");
+        assert!(second_launch.is_null());
+
+        // R7: get_settings 与 set_keybindings 往返一致
+        let saved_kb = invoke(
+            &window,
+            "set_keybindings",
+            serde_json::json!({
+                "keybindings": {
+                    "git.pull": "Mod+Shift+L",
+                    "view.history": null
+                }
+            }),
+        )
+        .expect("set_keybindings");
+        assert_eq!(saved_kb["git.pull"], "Mod+Shift+L");
+        assert!(saved_kb["view.history"].is_null());
+
+        let settings = invoke(&window, "get_settings", serde_json::json!({}))
+            .expect("get_settings");
+        assert_eq!(settings["keybindings"]["git.pull"], "Mod+Shift+L");
+        assert!(settings["keybindings"]["view.history"].is_null());
+
+        let repo_path = repo_key(&repo);
+        let opened = invoke(
+            &window,
+            "open_repository",
+            serde_json::json!({ "path": repo_path, "requestId": 201 }),
+        )
+        .expect("open_repository");
+        let mut generation = opened["generation"].as_u64().unwrap();
+
+        // R4: clean_preview & clean_untracked
+        fs::write(repo.join("junk.txt"), "junk\n").unwrap();
+        fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+        fs::write(repo.join("debug.log"), "ignored\n").unwrap();
+        let clean_prev = invoke(
+            &window,
+            "clean_preview",
+            serde_json::json!({
+                "path": repo_path,
+                "includeDirectories": false,
+                "includeIgnored": true,
+                "generation": generation,
+                "requestId": 202
+            }),
+        )
+        .expect("clean_preview");
+        assert_eq!(clean_prev["includeIgnored"], true);
+        let entries = clean_prev["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["path"] == "junk.txt" && e["ignored"] == false));
+        assert!(entries.iter().any(|e| e["path"] == "debug.log" && e["ignored"] == true));
+
+        let cleaned = invoke(
+            &window,
+            "clean_untracked",
+            serde_json::json!({
+                "path": repo_path,
+                "paths": ["junk.txt", "debug.log"],
+                "includeDirectories": false,
+                "includeIgnored": true,
+                "generation": generation,
+                "requestId": 203
+            }),
+        )
+        .expect("clean_untracked");
+        generation = cleaned["generation"].as_u64().unwrap();
+        assert!(!repo.join("junk.txt").exists());
+        assert!(!repo.join("debug.log").exists());
+        assert!(repo.join("keep.txt").exists());
+        fs::remove_file(repo.join("keep.txt")).unwrap();
+
+        // R2: commit_worktree_file_diff, restore_commit_file_preview, restore_commit_file
+        let wt_diff = invoke(
+            &window,
+            "commit_worktree_file_diff",
+            serde_json::json!({
+                "path": repo_path,
+                "commitOid": c1,
+                "relative": "a.txt",
+                "generation": generation,
+                "requestId": 204
+            }),
+        )
+        .expect("commit_worktree_file_diff");
+        assert!(wt_diff["lines"].as_array().unwrap().iter().any(|l| l["text"] == "-v1"));
+
+        let rest_prev = invoke(
+            &window,
+            "restore_commit_file_preview",
+            serde_json::json!({
+                "path": repo_path,
+                "commitOid": c2,
+                "parentOid": c1,
+                "mode": "before",
+                "relative": "a.txt",
+                "generation": generation,
+                "requestId": 205
+            }),
+        )
+        .expect("restore_commit_file_preview");
+        assert_eq!(rest_prev["sourceOid"], c1);
+        assert_eq!(rest_prev["action"], "write");
+
+        let restored = invoke(
+            &window,
+            "restore_commit_file",
+            serde_json::json!({
+                "path": repo_path,
+                "commitOid": c2,
+                "parentOid": c1,
+                "mode": "before",
+                "relative": "a.txt",
+                "generation": generation,
+                "requestId": 206
+            }),
+        )
+        .expect("restore_commit_file");
+        generation = restored["generation"].as_u64().unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
+
+        // R1: switch_branch_with_stash (当前 a.txt 已修改为 v1，与 HEAD v3 不同)
+        let switched = invoke(
+            &window,
+            "switch_branch_with_stash",
+            serde_json::json!({
+                "path": repo_path,
+                "name": "other",
+                "trackAsName": null,
+                "mode": "keep",
+                "includeUntracked": false,
+                "generation": generation,
+                "requestId": 207
+            }),
+        )
+        .expect("switch_branch_with_stash");
+        assert_eq!(switched["kept"], true);
+        assert_eq!(switched["applied"], false);
+        assert_eq!(switched["snapshot"]["branch"]["name"], "other");
+        // 切回 main 准备测 R3 bisect
+        git(&repo, &["switch", "main"]);
+        let reopened = invoke(
+            &window,
+            "open_repository",
+            serde_json::json!({ "path": repo_path, "requestId": 208 }),
+        )
+        .expect("reopen");
+        generation = reopened["generation"].as_u64().unwrap();
+
+        // R3: bisect_state / bisect_start / bisect_mark / bisect_reset
+        let inactive = invoke(
+            &window,
+            "bisect_state",
+            serde_json::json!({
+                "path": repo_path,
+                "generation": generation,
+                "requestId": 209
+            }),
+        )
+        .expect("bisect_state inactive");
+        assert_eq!(inactive["active"], false);
+
+        let started = invoke(
+            &window,
+            "bisect_start",
+            serde_json::json!({
+                "path": repo_path,
+                "badRev": c3,
+                "goodRev": c1,
+                "generation": generation,
+                "requestId": 210
+            }),
+        )
+        .expect("bisect_start");
+        generation = started["generation"].as_u64().unwrap();
+        assert_eq!(started["bisectState"]["active"], true);
+
+        let marked = invoke(
+            &window,
+            "bisect_mark",
+            serde_json::json!({
+                "path": repo_path,
+                "verdict": "good",
+                "oid": null,
+                "generation": generation,
+                "requestId": 211
+            }),
+        )
+        .expect("bisect_mark");
+        generation = marked["generation"].as_u64().unwrap();
+        assert_eq!(marked["bisectState"]["culpritOid"], c3);
+
+        let reset = invoke(
+            &window,
+            "bisect_reset",
+            serde_json::json!({
+                "path": repo_path,
+                "confirmDirty": false,
+                "generation": generation,
+                "requestId": 212
+            }),
+        )
+        .expect("bisect_reset");
+        assert_eq!(reset["bisectState"]["active"], false);
+        assert_eq!(reset["snapshot"]["branch"]["name"], "main");
 
         backend.watches.stop();
     }

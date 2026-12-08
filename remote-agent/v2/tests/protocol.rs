@@ -6720,3 +6720,407 @@ fn remote_agent_supports_r5_history_r6_tags_worktree_r7_patch_r8_config_and_r12_
     let log_after = agent.ok("act-log-empty", "gitActivityLog", json!({ "repo": repo }));
     assert!(log_after["entries"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn git_ux_enhancements_r1_to_r4_and_r6_full_remote_parity_with_receipts() {
+    let fixture = Fixture::new("git-ux-r1-r4-r6");
+    fixture.init();
+    fixture.write("a.txt", "v1\n");
+    fixture.write(".gitignore", "*.log\n");
+    fixture.commit_all("c1");
+    let c1 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    fixture.write("a.txt", "v2\n");
+    fixture.write("added.txt", "created in c2\n");
+    fixture.commit_all("c2");
+    let c2 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    fixture.write("a.txt", "v3\n");
+    fixture.commit_all("c3");
+    let c3 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 分支 other 位于 c1，与 main(c3) 上的 a.txt 内容不同，可用于测试 R1 keep 与 apply 冲突。
+    git(&fixture.repo, &fixture.config, &["branch", "other", &c1]);
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+
+    // 验证握手声明全部 R1–R4 新能力。
+    let hello = agent.ok("hello-ux", "hello", json!({ "client": "test" }));
+    let caps: Vec<&str> = hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for cap in [
+        "branchSwitchWithStash",
+        "restoreCommitFilePreview",
+        "restoreCommitFile",
+        "commitWorktreeFileDiff",
+        "bisectState",
+        "bisectStart",
+        "bisectMark",
+        "bisectReset",
+        "cleanPreview",
+        "cleanUntracked",
+    ] {
+        assert!(caps.contains(&cap), "缺少远端能力 {cap}");
+    }
+
+    let _state = open(&mut agent, &repo);
+    let mut token: String;
+
+    // R1: 脏工作区暂存并切换（keep）+ R6: stashState 返回 parentOid
+    fixture.write("a.txt", "dirty-on-main\n");
+    let st = agent.ok("st-r1-1", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let switched_keep = agent.ok(
+        "r1-keep",
+        "branchSwitchWithStash",
+        json!({
+            "repo": repo,
+            "operationId": "op-r1-switch-keep-1",
+            "stateToken": token,
+            "name": "other",
+            "mode": "keep",
+            "includeUntracked": false,
+        }),
+    );
+    assert_eq!(switched_keep["receipt"]["state"], json!("completed"));
+    assert_eq!(switched_keep["switchWithStash"]["kept"], json!(true));
+    assert_eq!(switched_keep["switchWithStash"]["applied"], json!(false));
+    assert_eq!(switched_keep["switchWithStash"]["conflicted"], json!(false));
+    assert_eq!(
+        switched_keep["switchWithStash"]["snapshot"]["branch"]["name"],
+        json!("other")
+    );
+    let stash_oid = switched_keep["switchWithStash"]["stashOid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!stash_oid.is_empty());
+
+    // R6: 验证 stashState 带回首个父提交 parentOid（等于创建储藏时的 main/c3）
+    let stashes = agent.ok("r6-stash-state", "stashState", json!({ "repo": repo }));
+    let records = stashes["stash"]["records"].as_array().unwrap();
+    let rec = records
+        .iter()
+        .find(|r| r["oid"] == json!(stash_oid))
+        .expect("刚创建的储藏应出现在列表");
+    assert_eq!(rec["parentOid"], json!(c3));
+
+    // R1: apply 冲突场景 —— 在 other(v1) 改写 a.txt 为 conflict-other，切到 main(v3) 并 apply 应冲突且保留储藏
+    fixture.write("a.txt", "conflict-other\n");
+    let st = agent.ok("st-r1-2", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let switched_apply = agent.ok(
+        "r1-apply-conflict",
+        "branchSwitchWithStash",
+        json!({
+            "repo": repo,
+            "operationId": "op-r1-switch-apply-1",
+            "stateToken": token,
+            "name": "main",
+            "mode": "apply",
+            "includeUntracked": false,
+        }),
+    );
+    assert_eq!(switched_apply["receipt"]["state"], json!("completed"));
+    assert_eq!(switched_apply["switchWithStash"]["kept"], json!(true));
+    assert_eq!(switched_apply["switchWithStash"]["conflicted"], json!(true));
+    assert!(switched_apply["switchWithStash"]["conflictPaths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == &json!("a.txt")));
+    let apply_stash_oid = switched_apply["switchWithStash"]["stashOid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 冲突时原储藏保留
+    let stashes_after = agent.ok("r1-stash-kept", "stashState", json!({ "repo": repo }));
+    assert!(stashes_after["stash"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["oid"] == json!(apply_stash_oid)));
+
+    // 冲突未解决时再次 switchWithStash 必须被 switch_blocked_operation 拦截并登记 failed 回执
+    token = token_of(&switched_apply);
+    let blocked_code = agent.error_code(
+        "r1-blocked",
+        "branchSwitchWithStash",
+        json!({
+            "repo": repo,
+            "operationId": "op-r1-blocked-1",
+            "stateToken": token,
+            "name": "other",
+            "mode": "keep",
+            "includeUntracked": false,
+        }),
+    );
+    assert_eq!(blocked_code, "switch_blocked_operation");
+    let blocked_receipt = agent.ok(
+        "r1-blocked-rcpt",
+        "receipt",
+        json!({ "repo": repo, "operationId": "op-r1-blocked-1" }),
+    );
+    assert_eq!(blocked_receipt["receipt"]["state"], json!("failed"));
+
+    // 清理冲突恢复干净工作区
+    git(&fixture.repo, &fixture.config, &["reset", "--hard", "HEAD"]);
+    let st = agent.ok("st-r2-0", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+
+    // R2: commitWorktreeFileDiff、restoreCommitFilePreview、restoreCommitFile（含 at/before/delete/首提交拒绝）
+    let wt_diff = agent.ok(
+        "r2-diff",
+        "commitWorktreeFileDiff",
+        json!({ "repo": repo, "commitOid": c1, "path": "a.txt" }),
+    );
+    assert!(wt_diff["diff"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["text"] == json!("-v1")));
+
+    // 首个提交选择 before 应返回 restore_no_parent
+    assert_eq!(
+        agent.error_code(
+            "r2-no-parent",
+            "restoreCommitFilePreview",
+            json!({
+                "repo": repo,
+                "commitOid": c1,
+                "mode": "before",
+                "path": "a.txt",
+            })
+        ),
+        "restore_no_parent"
+    );
+
+    // 恢复 a.txt 到 c1 版本（仅写工作区，不写索引与 HEAD）
+    let rest_prev = agent.ok(
+        "r2-prev-at",
+        "restoreCommitFilePreview",
+        json!({
+            "repo": repo,
+            "commitOid": c1,
+            "mode": "at",
+            "path": "a.txt",
+        }),
+    );
+    assert_eq!(rest_prev["preview"]["action"], json!("write"));
+    let restored = agent.ok(
+        "r2-restore-at",
+        "restoreCommitFile",
+        json!({
+            "repo": repo,
+            "operationId": "op-r2-restore-at-1",
+            "stateToken": token,
+            "commitOid": c1,
+            "mode": "at",
+            "path": "a.txt",
+        }),
+    );
+    assert_eq!(restored["receipt"]["state"], json!("completed"));
+    assert_eq!(restored["restore"]["action"], json!("write"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(),
+        "v1\n"
+    );
+    // 索引保持干净（仅工作区改动）
+    assert!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"])
+        .trim()
+        .is_empty());
+    token = token_of(&restored);
+
+    // 对 c2 新增的 added.txt 执行 mode: "before" -> 删除工作区文件但不写索引
+    let del_prev = agent.ok(
+        "r2-prev-before",
+        "restoreCommitFilePreview",
+        json!({
+            "repo": repo,
+            "commitOid": c2,
+            "parentOid": c1,
+            "mode": "before",
+            "path": "added.txt",
+        }),
+    );
+    assert_eq!(del_prev["preview"]["action"], json!("delete"));
+    let deleted = agent.ok(
+        "r2-restore-before",
+        "restoreCommitFile",
+        json!({
+            "repo": repo,
+            "operationId": "op-r2-restore-before-1",
+            "stateToken": token,
+            "commitOid": c2,
+            "parentOid": c1,
+            "mode": "before",
+            "path": "added.txt",
+        }),
+    );
+    assert_eq!(deleted["receipt"]["state"], json!("completed"));
+    assert_eq!(deleted["restore"]["action"], json!("delete"));
+    assert!(!fixture.repo.join("added.txt").exists());
+    assert!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"])
+        .trim()
+        .is_empty());
+
+    // 还原工作区以便测试 R3
+    git(&fixture.repo, &fixture.config, &["checkout", "--", "a.txt", "added.txt"]);
+
+    // R3: bisectState / bisectStart / bisectMark / bisectReset + 脏工作区拒绝 + 外部终端接管
+    let b_idle = agent.ok("r3-idle", "bisectState", json!({ "repo": repo }));
+    assert_eq!(b_idle["bisect"]["active"], json!(false));
+
+    fixture.write("a.txt", "dirty-before-bisect\n");
+    let st = agent.ok("st-r3-dirty", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    assert_eq!(
+        agent.error_code(
+            "r3-start-dirty",
+            "bisectStart",
+            json!({
+                "repo": repo,
+                "operationId": "op-r3-start-dirty-1",
+                "stateToken": token,
+                "badRev": c3,
+                "goodRev": c1,
+            })
+        ),
+        "bisect_dirty"
+    );
+    git(&fixture.repo, &fixture.config, &["checkout", "--", "a.txt"]);
+    let st = agent.ok("st-r3-clean", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+
+    let b_start = agent.ok(
+        "r3-start",
+        "bisectStart",
+        json!({
+            "repo": repo,
+            "operationId": "op-r3-start-1",
+            "stateToken": token,
+            "badRev": c3,
+            "goodRev": c1,
+        }),
+    );
+    assert_eq!(b_start["receipt"]["state"], json!("completed"));
+    assert_eq!(b_start["bisect"]["bisectState"]["active"], json!(true));
+    assert_eq!(b_start["bisect"]["bisectState"]["currentOid"], json!(c2));
+    token = token_of(&b_start);
+
+    let b_mark = agent.ok(
+        "r3-mark",
+        "bisectMark",
+        json!({
+            "repo": repo,
+            "operationId": "op-r3-mark-1",
+            "stateToken": token,
+            "verdict": "good",
+        }),
+    );
+    assert_eq!(b_mark["receipt"]["state"], json!("completed"));
+    assert_eq!(b_mark["bisect"]["bisectState"]["culpritOid"], json!(c3));
+    token = token_of(&b_mark);
+
+    let b_reset = agent.ok(
+        "r3-reset",
+        "bisectReset",
+        json!({
+            "repo": repo,
+            "operationId": "op-r3-reset-1",
+            "stateToken": token,
+            "confirmDirty": false,
+        }),
+    );
+    assert_eq!(b_reset["receipt"]["state"], json!("completed"));
+    assert_eq!(b_reset["bisect"]["bisectState"]["active"], json!(false));
+    assert_eq!(b_reset["bisect"]["snapshot"]["branch"]["name"], json!("main"));
+
+    // 模拟外部终端启动 bisect -> bisectState 自动接管并能通过 bisectReset 退出
+    git(&fixture.repo, &fixture.config, &["bisect", "start", &c3, &c1]);
+    let ext_state = agent.ok("r3-ext-state", "bisectState", json!({ "repo": repo }));
+    assert_eq!(ext_state["bisect"]["active"], json!(true));
+    assert_eq!(ext_state["bisect"]["badOid"], json!(c3));
+    let st = agent.ok("st-r3-ext", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let ext_reset = agent.ok(
+        "r3-ext-reset",
+        "bisectReset",
+        json!({
+            "repo": repo,
+            "operationId": "op-r3-ext-reset-1",
+            "stateToken": token,
+            "confirmDirty": false,
+        }),
+    );
+    assert_eq!(ext_reset["receipt"]["state"], json!("completed"));
+    assert_eq!(ext_reset["bisect"]["bisectState"]["active"], json!(false));
+
+    // R4: cleanPreview（目录/忽略区分）+ cleanUntracked（精确清理 + 跳过嵌套 Git 仓库）
+    fixture.write("drop.txt", "drop\n");
+    fixture.write("keep.txt", "keep\n");
+    fixture.write("app.log", "ignored\n");
+    std::fs::create_dir_all(fixture.repo.join("scratch")).unwrap();
+    fixture.write("scratch/tmp.txt", "dir-file\n");
+    // 嵌套 Git 仓库：绝不得被清理
+    let nested = fixture.repo.join("nested-sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &fixture.config, &["init", "-b", "main"]);
+    std::fs::write(nested.join("inner.txt"), "safe\n").unwrap();
+
+    let clean_prev = agent.ok(
+        "r4-preview",
+        "cleanPreview",
+        json!({
+            "repo": repo,
+            "includeDirectories": true,
+            "includeIgnored": true,
+        }),
+    );
+    let clean_entries = clean_prev["preview"]["entries"].as_array().unwrap();
+    assert!(clean_entries
+        .iter()
+        .any(|e| e["path"] == json!("drop.txt") && e["ignored"] == json!(false)));
+    assert!(clean_entries
+        .iter()
+        .any(|e| e["path"] == json!("app.log") && e["ignored"] == json!(true)));
+    assert!(clean_entries
+        .iter()
+        .any(|e| e["path"] == json!("scratch") && e["isDir"] == json!(true)));
+    assert!(!clean_entries
+        .iter()
+        .any(|e| e["path"] == json!("nested-sub")));
+
+    let st = agent.ok("st-r4", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
+    let cleaned = agent.ok(
+        "r4-clean",
+        "cleanUntracked",
+        json!({
+            "repo": repo,
+            "operationId": "op-r4-clean-1",
+            "stateToken": token,
+            "paths": ["drop.txt", "app.log", "scratch", "nested-sub"],
+            "includeDirectories": true,
+            "includeIgnored": true,
+        }),
+    );
+    assert_eq!(cleaned["receipt"]["state"], json!("completed"));
+    assert!(!fixture.repo.join("drop.txt").exists());
+    assert!(!fixture.repo.join("app.log").exists());
+    assert!(!fixture.repo.join("scratch").exists());
+    assert!(fixture.repo.join("keep.txt").exists(), "未勾选文件必须保留");
+    assert!(fixture.repo.join("a.txt").exists(), "已跟踪文件必须保留");
+    assert!(nested.join("inner.txt").exists(), "嵌套 Git 仓库必须跳过");
+}

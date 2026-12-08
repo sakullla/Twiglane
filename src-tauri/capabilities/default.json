@@ -248,6 +248,18 @@
     "allow-open-external-tool",
     "allow-save-review-markdown",
     "allow-git-activity-log",
-    "allow-clear-git-activity-log"
+    "allow-clear-git-activity-log",
+    "allow-switch-branch-with-stash",
+    "allow-restore-commit-file-preview",
+    "allow-restore-commit-file",
+    "allow-commit-worktree-file-diff",
+    "allow-bisect-state",
+    "allow-bisect-start",
+    "allow-bisect-mark",
+    "allow-bisect-reset",
+    "allow-clean-preview",
+    "allow-clean-untracked",
+    "allow-set-keybindings",
+    "allow-take-cli-launch"
   ]
 }

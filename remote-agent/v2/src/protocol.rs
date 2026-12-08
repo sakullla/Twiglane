@@ -195,6 +195,17 @@ pub const CAPABILITIES: &[&str] = &[
     "gitConfigUnset",
     "gitActivityLog",
     "clearGitActivityLog",
+    // 高频体验打磨与核心短板补齐（R1–R4，可选能力）
+    "branchSwitchWithStash",
+    "restoreCommitFilePreview",
+    "restoreCommitFile",
+    "commitWorktreeFileDiff",
+    "bisectState",
+    "bisectStart",
+    "bisectMark",
+    "bisectReset",
+    "cleanPreview",
+    "cleanUntracked",
 ];
 
 pub struct Request {

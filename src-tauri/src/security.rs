@@ -275,6 +275,19 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-save-review-markdown",
         "allow-git-activity-log",
         "allow-clear-git-activity-log",
+        // 高频体验打磨与核心短板补齐（R1–R4、R7、R8）：全部结构化命令，无 shell / fs:* / http 权限。
+        "allow-switch-branch-with-stash",
+        "allow-restore-commit-file-preview",
+        "allow-restore-commit-file",
+        "allow-commit-worktree-file-diff",
+        "allow-bisect-state",
+        "allow-bisect-start",
+        "allow-bisect-mark",
+        "allow-bisect-reset",
+        "allow-clean-preview",
+        "allow-clean-untracked",
+        "allow-set-keybindings",
+        "allow-take-cli-launch",
     ];
     assert_eq!(permissions, expected);
     assert!(permissions.iter().all(|permission| {

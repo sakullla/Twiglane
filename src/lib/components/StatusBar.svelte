@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { MODIFIER_LABEL } from "../brand";
+  import { shortOid } from "../history";
+  import { effectiveShortcutTokens } from "../shortcut-bindings.svelte";
+  import type { BisectState } from "../types";
   import Icon from "./Icon.svelte";
   import { mergeNotice } from "./MergeBanner.svelte";
 
@@ -28,6 +30,10 @@
     /** 还原序列停在后续目标时为 false：提示只能中止。 */
     mergeCanContinue?: boolean;
     onOpenMerge?: () => void;
+    /** R3：当前仓库的 Git Bisect 状态；侧栏隐藏且 bisect 活跃时在状态栏接替展示入口。 */
+    bisectState?: BisectState | null;
+    /** R3：点击状态栏 Bisect 入口，展开侧栏或跳转排查控制区。 */
+    onOpenBisect?: () => void;
     /** 发现的新版本号；null 表示没有提示入口。与仓库无关（应用级更新），无仓库时也显示。 */
     updateVersion?: string | null;
     onOpenUpdate?: () => void;
@@ -64,6 +70,8 @@
     mergeOperation = "merge",
     mergeCanContinue = true,
     onOpenMerge,
+    bisectState = null,
+    onOpenBisect,
     updateVersion = null,
     onOpenUpdate,
     terminalOpen = false,
@@ -90,12 +98,16 @@
   let revert = $derived(mergeOperation === "revert");
   let rebase = $derived(mergeOperation === "rebase");
   let cherryPick = $derived(mergeOperation === "cherry-pick");
+  let bisectEntryVisible = $derived(Boolean(hasRepo && sidebarHidden && bisectState?.active && onOpenBisect));
   let notice = $derived(
-    hasRepo && sidebarHidden && onOpenMerge
+    hasRepo && sidebarHidden && onOpenMerge && !bisectEntryVisible && mergeOperation !== "bisect"
       ? mergeNotice(conflictCount, mergeInProgress, mergeOperation, mergeCanContinue)
       : null,
   );
   let sidebarAction = $derived(sidebarHidden ? "显示侧栏" : "隐藏侧栏");
+  let sidebarShortcut = $derived(effectiveShortcutTokens("rail.toggle").join("+"));
+  let terminalShortcut = $derived(effectiveShortcutTokens("terminal.toggle").join("+"));
+  let refreshShortcut = $derived(effectiveShortcutTokens("view.refresh").join("+"));
   let healthTipOpen = $state(false);
   let canRefreshFromHealth = $derived(degraded && hasRepo && Boolean(onRefresh) && !busy && !refreshing);
 
@@ -116,7 +128,7 @@
       class="sb-item"
       aria-label={sidebarAction}
       aria-expanded={!sidebarHidden}
-      title={`${sidebarAction}（${MODIFIER_LABEL}+B）`}
+      title={sidebarShortcut ? `${sidebarAction}（${sidebarShortcut}）` : sidebarAction}
       onclick={onToggleSidebar}
     >
       <Icon name="sidebar" size={12} />
@@ -196,6 +208,26 @@
       <span>新版本 {updateVersion}</span>
     </button>
   {/if}
+  {#if bisectEntryVisible && bisectState}
+    {@const culprit = bisectState.culpritOid ? shortOid(bisectState.culpritOid) : null}
+    {@const current = bisectState.currentOid ? shortOid(bisectState.currentOid) : null}
+    {@const bisectLabel = culprit
+      ? `二分排查已定位：${culprit}`
+      : `二分排查进行中${current ? ` · ${current}` : ""}${bisectState.remainingSteps != null ? `（剩约 ${bisectState.remainingSteps} 步）` : ""}`}
+    <button
+      type="button"
+      class="sb-item sb-merge sb-bisect"
+      data-bisect-status
+      aria-label={bisectLabel}
+      title={culprit
+        ? `已定位首个坏提交 ${culprit}${bisectState.culpritSummary ? `：${bisectState.culpritSummary}` : ""}；点击查看详情或重置`
+        : `${bisectState.statusNote || "二分排查进行中"}；点击打开排查控制面板`}
+      onclick={onOpenBisect}
+    >
+      <Icon name="bisect" size={12} />
+      <span>{culprit ? `Bisect 已定位 ${culprit}` : `Bisect${current ? ` ${current}` : " 进行中"}${bisectState.remainingSteps != null ? ` · ~${bisectState.remainingSteps} 步` : ""}`}</span>
+    </button>
+  {/if}
   {#if notice}
     <button
       type="button"
@@ -233,7 +265,11 @@
       data-terminal-toggle
       aria-label={terminalOpen ? "收起终端" : "展开终端"}
       aria-expanded={terminalOpen}
-      title={hasRepo ? (terminalOpen ? `收起底部终端（${MODIFIER_LABEL}+\`）` : `展开底部终端，在仓库根目录运行命令（${MODIFIER_LABEL}+\`）`) : "先打开一个仓库"}
+      title={hasRepo
+        ? terminalOpen
+          ? `收起底部终端${terminalShortcut ? `（${terminalShortcut}）` : ""}`
+          : `展开底部终端，在仓库根目录运行命令${terminalShortcut ? `（${terminalShortcut}）` : ""}`
+        : "先打开一个仓库"}
       disabled={!hasRepo}
       onclick={onToggleTerminal}
     >
@@ -269,7 +305,11 @@
        它不是实时播报区：监听刷新可能几秒一次，每次都播会淹没真正的结论；进行中状态由按钮的描述可问到。 -->
   {#if hasRepo && onRefresh}
     {@const quietRefresh = refreshing && !busy}
-    {@const refreshReason = busy ? "当前操作完成后才能刷新" : refreshing ? "正在重新读取工作区与当前差异" : "重新读取工作区与当前差异"}
+    {@const refreshReason = busy
+      ? "当前操作完成后才能刷新"
+      : refreshing
+        ? "正在重新读取工作区与当前差异"
+        : `重新读取工作区与当前差异${refreshShortcut ? `（${refreshShortcut}）` : ""}`}
     <button
       type="button"
       class="sb-item sb-refresh"

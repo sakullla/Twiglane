@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { MODIFIER_LABEL } from "../brand";
+  import { effectiveShortcutTokens } from "../shortcut-bindings.svelte";
   import type { WorkspaceView } from "../types";
   import Icon from "./Icon.svelte";
 
@@ -28,10 +28,10 @@
   let { view, changeCount = 0, showFiles = true, review = null, onView }: Props = $props();
 
   const items = [
-    { id: "changes", text: "改动", label: "改动", shortcut: "1", icon: "file-diff" },
-    { id: "history", text: "历史", label: "提交历史", shortcut: "2", icon: "history" },
-    { id: "files", text: "文件", label: "文件", shortcut: "3", icon: "folder-open" },
-    { id: "review", text: "审查", label: "审查", shortcut: "4", icon: "sparkle" },
+    { id: "changes", text: "改动", label: "改动", commandId: "view.changes", icon: "file-diff" },
+    { id: "history", text: "历史", label: "提交历史", commandId: "view.history", icon: "history" },
+    { id: "files", text: "文件", label: "文件", commandId: "view.files", icon: "folder-open" },
+    { id: "review", text: "审查", label: "审查", commandId: "view.review", icon: "sparkle" },
   ] as const;
   let visible = $derived(items.filter((item) => (showFiles || item.id !== "files") && (review !== null || item.id !== "review")));
 </script>
@@ -42,12 +42,14 @@
     {@const reviewItem = item.id === "review"}
     {@const warn = reviewItem && review?.tone === "warn"}
     {@const notes = reviewItem ? [count > 0 ? `${count} 条意见` : null, warn ? "需要处理" : null].filter(Boolean) : []}
+    {@const shortcutTokens = effectiveShortcutTokens(item.commandId)}
+    {@const shortcutText = shortcutTokens.length > 0 ? `（${shortcutTokens.join("+")}）` : ""}
     <button
       type="button"
       data-view={item.id}
       aria-current={view === item.id ? "page" : undefined}
       aria-label={reviewItem ? (notes.length > 0 ? `${item.label}（${notes.join("，")}）` : item.label) : count > 0 ? `${item.label} ${count}` : item.label}
-      title={reviewItem ? `${item.label}（${MODIFIER_LABEL}+${item.shortcut}）：Cliora 审查工作台${warn ? "，来源需要处理" : ""}` : `${item.label}（${MODIFIER_LABEL}+${item.shortcut}）`}
+      title={reviewItem ? `${item.label}${shortcutText}：Cliora 审查工作台${warn ? "，来源需要处理" : ""}` : `${item.label}${shortcutText}`}
       onclick={() => onView(item.id)}
     >
       <Icon name={item.icon} size={13} />

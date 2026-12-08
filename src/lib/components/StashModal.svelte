@@ -19,6 +19,8 @@
     onFileContextMenu?: (path: string, kind: "tracked" | "untracked" | "ignored", point: { x: number; y: number }) => void;
     /** 局部 Stash（R3）：从改动列表选中单个或多个文件打开时限定保存路径范围。 */
     initialPaths?: string[] | null;
+    /** R6：从历史储藏徽标打开时自动展开并滚动定位到该储藏记录预览。 */
+    initialOid?: string | null;
   }
 
   let {
@@ -33,6 +35,7 @@
     onOpenChanges,
     onFileContextMenu,
     initialPaths = null,
+    initialOid = null,
     returnFocus = null,
   }: Props = $props();
 </script>
@@ -57,6 +60,7 @@
     {onOpenChanges}
     {onFileContextMenu}
     {initialPaths}
+    {initialOid}
     embedded
   />
   {#snippet footer()}

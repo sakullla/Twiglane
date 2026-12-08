@@ -1,9 +1,28 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { MODIFIER_LABEL } from "../brand";
+  import { COMMANDS, commandById, type CommandSpec } from "../commands";
   import { BUSY_REASON } from "../ui";
   import { dependencyNote } from "../labels";
   import { api, appVersion, pickFile } from "../api";
   import { isRemoteRepositoryKey } from "../remote-worktree";
+  import {
+    defaultBinding,
+    effectiveBinding,
+    effectiveShortcutTokens,
+    findShortcutConflict,
+    formatShortcutLabel,
+    formatShortcutTokens,
+    getShortcutOverrides,
+    hasAnyCustomBindings,
+    isCustomizedBinding,
+    isImeComposing,
+    keyEventToBinding,
+    loadShortcutOverrides,
+    resetAllShortcutBindings,
+    resetShortcutBinding,
+    setShortcutBinding,
+  } from "../shortcut-bindings.svelte";
   import type {
     DetectedExternalTool,
     ExternalToolEntry,
@@ -14,6 +33,7 @@
     GitConfigSnapshot,
     GitInfo,
     GitLabInstanceEntry,
+    KeybindingOverrides,
     PullIntegration,
     RemoteSshSettings,
     SshProbe,
@@ -72,7 +92,7 @@
      * 打开时定位的分区：Git 不可用的诊断入口指向 "runtime"，更新提示入口指向
      * "update"，其余入口不传（等价于现在的首屏：外观在运行环境之上）。不改任何按钮行为。
      */
-    section?: "appearance" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null;
+    section?: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
     /** 当前活跃仓库键（本地路径或 ssh://...）；未打开仓库时为 null，Git 配置仅读写 --global。 */
@@ -87,6 +107,10 @@
     externalTools?: ExternalToolsConfig | null;
     /** 保存外部工具配置成功后的回调。 */
     onExternalTools?: (config: ExternalToolsConfig) => void;
+    /** R7 保存自定义全局快捷键成功后的回调。 */
+    onKeybindings?: (overrides: KeybindingOverrides) => void;
+    /** 平台修饰键展示标签（默认取当前平台 MODIFIER_LABEL，测试可覆写）。 */
+    modifierLabel?: string;
   }
 
   let {
@@ -120,6 +144,8 @@
     nextId,
     externalTools = null,
     onExternalTools,
+    onKeybindings,
+    modifierLabel = MODIFIER_LABEL,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -148,11 +174,13 @@
   let changeRequestSection = $state<HTMLElement | null>(null);
   let gitConfigSection = $state<HTMLElement | null>(null);
   let externalToolsSection = $state<HTMLElement | null>(null);
+  let shortcutsSection = $state<HTMLElement | null>(null);
 
   /* ---- 分区导航：左侧目录 + 右侧单页滚动；搜索按关键词收窄分区 ---- */
 
   type SectionId =
     | "appearance"
+    | "shortcuts"
     | "repository"
     | "git-config"
     | "external-tools"
@@ -164,6 +192,7 @@
   type SettingsIconName = IconName | "sliders" | "external-link";
   const SECTIONS: { id: SectionId; label: string; icon: SettingsIconName; keywords: string }[] = [
     { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
+    { id: "shortcuts", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
     { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
     { id: "git-config", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase local global" },
     { id: "external-tools", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
@@ -177,7 +206,7 @@
   let search = $state("");
   let scroller = $state<HTMLElement | null>(null);
   function sectionIdOf(entry: typeof section): SectionId {
-    if (entry === "runtime" || entry === "update" || entry === "terminal") return entry;
+    if (entry === "shortcuts" || entry === "runtime" || entry === "update" || entry === "terminal") return entry;
     if (entry === "gitConfig") return "git-config";
     if (entry === "externalTools") return "external-tools";
     return entry === "changeRequest" ? "change-request" : "appearance";
@@ -339,6 +368,7 @@
      这里再补一次滚动，避免那一块在 modal 滚动区之外。 */
   $effect(() => {
     if (
+      section !== "shortcuts" &&
       section !== "runtime" &&
       section !== "update" &&
       section !== "terminal" &&
@@ -349,17 +379,19 @@
       return;
     }
     const target =
-      section === "update"
-        ? updateSection
-        : section === "terminal"
-          ? terminalSection
-          : section === "changeRequest"
-            ? changeRequestSection
-            : section === "gitConfig"
-              ? gitConfigSection
-              : section === "externalTools"
-                ? externalToolsSection
-                : runtimeSection;
+      section === "shortcuts"
+        ? shortcutsSection
+        : section === "update"
+          ? updateSection
+          : section === "terminal"
+            ? terminalSection
+            : section === "changeRequest"
+              ? changeRequestSection
+              : section === "gitConfig"
+                ? gitConfigSection
+                : section === "externalTools"
+                  ? externalToolsSection
+                  : runtimeSection;
     if (!target || typeof target.scrollIntoView !== "function") return;
     target.scrollIntoView({ block: "start" });
   });
@@ -1240,6 +1272,184 @@
     }
   }
 
+  /* ---- 全局快捷键自定义（R7：搜索、按键录制、IME 隔离、冲突替换与本机持久化） ---- */
+
+  let shortcutQuery = $state("");
+  let recordingId = $state<string | null>(null);
+  let recordingError = $state<string | null>(null);
+  let pendingConflict = $state<{ commandId: string; binding: string; conflictId: string } | null>(null);
+  let shortcutsSaving = $state(false);
+  let shortcutsMessage = $state<{ tone: "info" | "error"; text: string } | null>(null);
+  let recorderEl = $state<HTMLButtonElement | null>(null);
+
+  let anyCustomShortcuts = $derived(hasAnyCustomBindings());
+
+  let filteredShortcutGroups = $derived.by(() => {
+    const terms = shortcutQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const order: string[] = [];
+    const grouped = new Map<string, CommandSpec[]>();
+    for (const command of COMMANDS) {
+      if (terms.length > 0) {
+        const currentLabel = formatShortcutLabel(effectiveBinding(command.id), modifierLabel) ?? "";
+        const defLabel = formatShortcutLabel(defaultBinding(command.id), modifierLabel) ?? "";
+        const haystack = [
+          command.group,
+          command.title,
+          command.hint,
+          command.keywords ?? "",
+          command.id,
+          currentLabel,
+          defLabel,
+        ]
+          .join(" ")
+          .toLocaleLowerCase();
+        if (!terms.every((term) => haystack.includes(term))) continue;
+      }
+      if (!grouped.has(command.group)) {
+        order.push(command.group);
+        grouped.set(command.group, []);
+      }
+      grouped.get(command.group)!.push(command);
+    }
+    return order.map((group) => ({ group, items: grouped.get(group) ?? [] }));
+  });
+
+  let filteredShortcutTotal = $derived(
+    filteredShortcutGroups.reduce((sum, entry) => sum + entry.items.length, 0),
+  );
+
+  async function commitShortcutChange(
+    mutate: () => KeybindingOverrides,
+    successText: string,
+  ): Promise<void> {
+    if (shortcutsSaving) return;
+    const previous = getShortcutOverrides();
+    const next = mutate();
+    shortcutsMessage = null;
+    if (typeof api.setKeybindings !== "function") {
+      onKeybindings?.(next);
+      shortcutsMessage = { tone: "info", text: successText };
+      return;
+    }
+    shortcutsSaving = true;
+    try {
+      const persisted = await api.setKeybindings(next);
+      if (persisted && typeof persisted === "object") {
+        loadShortcutOverrides(persisted);
+      }
+      onKeybindings?.(getShortcutOverrides());
+      shortcutsMessage = { tone: "info", text: successText };
+    } catch (error) {
+      loadShortcutOverrides(previous);
+      shortcutsMessage = { tone: "error", text: sshErrorText(error) };
+    } finally {
+      shortcutsSaving = false;
+    }
+  }
+
+  async function startRecording(commandId: string): Promise<void> {
+    if (shortcutsSaving) return;
+    recordingId = commandId;
+    recordingError = null;
+    pendingConflict = null;
+    shortcutsMessage = null;
+    await tick();
+    recorderEl?.focus();
+  }
+
+  function cancelRecording(): void {
+    recordingId = null;
+    recordingError = null;
+    pendingConflict = null;
+  }
+
+  function onRecorderKeydown(event: KeyboardEvent, command: CommandSpec): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (isImeComposing(event)) {
+      recordingError = "输入法组合输入期间无法录制快捷键。";
+      pendingConflict = null;
+      return;
+    }
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key === "Escape") {
+      cancelRecording();
+      return;
+    }
+    const checked = keyEventToBinding(event);
+    if (!checked.ok) {
+      if (checked.code === "modifier_only") {
+        recordingError = null;
+        return;
+      }
+      recordingError = checked.reason;
+      pendingConflict = null;
+      return;
+    }
+    const conflictId = findShortcutConflict(checked.binding, command.id);
+    if (conflictId) {
+      recordingError = null;
+      pendingConflict = { commandId: command.id, binding: checked.binding, conflictId };
+      return;
+    }
+    const label = formatShortcutLabel(checked.binding, modifierLabel) ?? checked.binding;
+    recordingId = null;
+    recordingError = null;
+    pendingConflict = null;
+    void commitShortcutChange(() => {
+      const result = setShortcutBinding(command.id, checked.binding);
+      return result.ok ? result.overrides : getShortcutOverrides();
+    }, `已将「${command.title}」的快捷键设为 ${label}。`);
+  }
+
+  function confirmReplaceConflict(): void {
+    const conflict = pendingConflict;
+    if (!conflict || shortcutsSaving) return;
+    const target = commandById(conflict.commandId);
+    const other = commandById(conflict.conflictId);
+    const label = formatShortcutLabel(conflict.binding, modifierLabel) ?? conflict.binding;
+    recordingId = null;
+    recordingError = null;
+    pendingConflict = null;
+    void commitShortcutChange(() => {
+      const result = setShortcutBinding(conflict.commandId, conflict.binding, { replaceConflict: true });
+      return result.ok ? result.overrides : getShortcutOverrides();
+    }, `已将「${target?.title ?? conflict.commandId}」设为 ${label}，并清除「${other?.title ?? conflict.conflictId}」的原绑定。`);
+  }
+
+  async function retryConflictRecording(): Promise<void> {
+    if (!pendingConflict) return;
+    const commandId = pendingConflict.commandId;
+    pendingConflict = null;
+    recordingError = null;
+    recordingId = commandId;
+    await tick();
+    recorderEl?.focus();
+  }
+
+  function clearCommandShortcut(command: CommandSpec): void {
+    if (shortcutsSaving) return;
+    if (recordingId === command.id) cancelRecording();
+    void commitShortcutChange(() => {
+      const result = setShortcutBinding(command.id, null);
+      return result.ok ? result.overrides : getShortcutOverrides();
+    }, `已清除「${command.title}」的快捷键。`);
+  }
+
+  function resetCommandShortcut(command: CommandSpec): void {
+    if (shortcutsSaving) return;
+    if (recordingId === command.id) cancelRecording();
+    void commitShortcutChange(
+      () => resetShortcutBinding(command.id),
+      `已将「${command.title}」恢复为默认快捷键。`,
+    );
+  }
+
+  function resetAllShortcuts(): void {
+    if (shortcutsSaving) return;
+    cancelRecording();
+    void commitShortcutChange(() => resetAllShortcutBindings(), "已将全部快捷键恢复为出厂默认。");
+  }
+
 </script>
 
 {#snippet sectionHead(id: SectionId, description: string)}
@@ -1298,6 +1508,8 @@
                 <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
               {:else if item.id === "remote" && ssh.enabled}
                 <span class="st-nav-meta" aria-hidden="true">开</span>
+              {:else if item.id === "shortcuts" && anyCustomShortcuts}
+                <span class="st-nav-dot" aria-hidden="true"></span>
               {/if}
             </button>
           {/if}
@@ -1375,6 +1587,251 @@
               </button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section
+        class="settings-section"
+        data-settings-section="shortcuts"
+        hidden={!visibleSections.has("shortcuts")}
+        aria-labelledby="settings-shortcuts-title"
+        tabindex="-1"
+        data-autofocus={section === "shortcuts" ? "" : undefined}
+        bind:this={shortcutsSection}
+      >
+        {@render sectionHead("shortcuts", "自定义全局快捷键，立即生效并保存在本机；焦点在输入框或终端内时不会误触发。")}
+        <div class="settings-group st-shortcuts-group">
+          <div class="st-shortcuts-toolbar">
+            <div class="field sm st-shortcuts-search">
+              <Icon name="search" size={13} />
+              <input
+                type="search"
+                aria-label="搜索快捷键命令"
+                placeholder="搜索命令名称、分组或键位（如 拉取、历史、Alt）"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={shortcutQuery}
+                onkeydown={(event) => {
+                  if (event.key === "Escape" && shortcutQuery) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    shortcutQuery = "";
+                  }
+                }}
+              />
+              {#if shortcutQuery}
+                <button type="button" class="field-clear" aria-label="清除快捷键搜索" onclick={() => (shortcutQuery = "")}>
+                  <Icon name="x" size={12} />
+                </button>
+              {/if}
+            </div>
+            <span class="st-shortcuts-count" aria-live="polite">
+              {shortcutQuery.trim() ? `匹配 ${filteredShortcutTotal} 项` : `共 ${filteredShortcutTotal} 项`}
+            </span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-shortcuts-reset-all
+              disabled={!anyCustomShortcuts || shortcutsSaving}
+              title={shortcutsSaving
+                ? BUSY_REASON
+                : !anyCustomShortcuts
+                  ? "全部快捷键均已是出厂默认"
+                  : "将全部自定义快捷键恢复为出厂默认"}
+              onclick={resetAllShortcuts}
+            >
+              <Icon name="rotate-ccw" size={12} />全部恢复默认
+            </button>
+          </div>
+
+          {#if shortcutsMessage}
+            <div
+              class={`callout ${shortcutsMessage.tone === "error" ? "error" : "info"}`}
+              role={shortcutsMessage.tone === "error" ? "alert" : "status"}
+              data-shortcuts-message
+            >
+              <Icon name={shortcutsMessage.tone === "error" ? "alert-circle" : "check-circle"} size={14} />
+              <span>{shortcutsMessage.text}</span>
+            </div>
+          {/if}
+
+          {#if filteredShortcutGroups.length === 0}
+            <div class="settings-empty" role="status" data-shortcuts-empty>
+              <Icon name="search" size={16} />
+              <span>没有匹配「{shortcutQuery.trim()}」的快捷键命令。</span>
+              <button type="button" class="btn btn-secondary btn-sm" onclick={() => (shortcutQuery = "")}>清空搜索</button>
+            </div>
+          {:else}
+            <div class="st-shortcuts-list" data-shortcuts-list>
+              {#each filteredShortcutGroups as entry (entry.group)}
+                <div class="st-shortcut-group" role="group" aria-label={`快捷键分组：${entry.group}`}>
+                  <h3 class="st-shortcut-group-title">{entry.group}</h3>
+                  <ul class="st-shortcut-items">
+                    {#each entry.items as command (command.id)}
+                      {@const currentBinding = effectiveBinding(command.id)}
+                      {@const currentTokens = effectiveShortcutTokens(command.id, modifierLabel)}
+                      {@const defBinding = defaultBinding(command.id)}
+                      {@const defLabel = formatShortcutLabel(defBinding, modifierLabel)}
+                      {@const customized = isCustomizedBinding(command.id)}
+                      {@const isRecording = recordingId === command.id}
+                      {@const conflictHere = pendingConflict?.commandId === command.id ? pendingConflict : null}
+                      {@const conflictCommand = conflictHere ? commandById(conflictHere.conflictId) : null}
+                      <li
+                        class="st-shortcut-row"
+                        class:recording={isRecording}
+                        class:customized={customized}
+                        data-shortcut-command={command.id}
+                      >
+                        <div class="st-shortcut-row-top">
+                          <div class="st-shortcut-info">
+                            <span class="st-shortcut-title">
+                              {command.title}
+                              {#if customized}
+                                <span class="st-shortcut-custom-tag" data-shortcut-customized>已自定义</span>
+                              {/if}
+                            </span>
+                            <small class="st-shortcut-hint">
+                              {command.hint}
+                              {#if customized}
+                                · 默认：{defLabel ?? "无"}
+                              {/if}
+                            </small>
+                          </div>
+                          <div class="st-shortcut-controls">
+                            {#if isRecording}
+                              <button
+                                type="button"
+                                class="st-shortcut-recorder"
+                                data-shortcut-recorder={command.id}
+                                aria-label={`正在为「${command.title}」录制快捷键，请按下新组合键或按 Esc 取消`}
+                                bind:this={recorderEl}
+                                onkeydown={(event) => onRecorderKeydown(event, command)}
+                              >
+                                <span class="st-shortcut-pulse" aria-hidden="true"></span>
+                                <span>请按下组合键…</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-shortcut-cancel-record
+                                onclick={cancelRecording}
+                              >
+                                取消
+                              </button>
+                            {:else}
+                              <span
+                                class="st-shortcut-keys"
+                                data-shortcut-current={command.id}
+                                aria-label={currentTokens.length > 0 ? `当前快捷键 ${currentTokens.join(" ")}` : "未绑定快捷键"}
+                              >
+                                {#if currentTokens.length > 0}
+                                  {#each currentTokens as token, tokenIndex (`${command.id}:${tokenIndex}`)}
+                                    <kbd>{token}</kbd>
+                                  {/each}
+                                {:else}
+                                  <span class="st-shortcut-unbound">未绑定</span>
+                                {/if}
+                              </span>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-sm"
+                                data-shortcut-record={command.id}
+                                disabled={shortcutsSaving}
+                                title={shortcutsSaving ? BUSY_REASON : `点击后按下新组合键以修改「${command.title}」的快捷键`}
+                                onclick={() => void startRecording(command.id)}
+                              >
+                                录制
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-shortcut-clear={command.id}
+                                disabled={currentBinding === null || shortcutsSaving}
+                                title={shortcutsSaving
+                                  ? BUSY_REASON
+                                  : currentBinding === null
+                                    ? "该命令当前未绑定快捷键"
+                                    : `清除「${command.title}」的快捷键`}
+                                onclick={() => clearCommandShortcut(command)}
+                              >
+                                清除
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                data-shortcut-reset={command.id}
+                                disabled={!customized || shortcutsSaving}
+                                title={shortcutsSaving
+                                  ? BUSY_REASON
+                                  : !customized
+                                    ? "当前已是默认快捷键"
+                                    : `恢复「${command.title}」为默认快捷键（${defLabel ?? "无"}）`}
+                                onclick={() => resetCommandShortcut(command)}
+                              >
+                                恢复默认
+                              </button>
+                            {/if}
+                          </div>
+                        </div>
+                        {#if isRecording && recordingError}
+                          <div class="callout warn st-shortcut-feedback" role="alert" data-shortcut-error>
+                            <Icon name="alert" size={14} />
+                            <span>{recordingError}</span>
+                          </div>
+                        {/if}
+                        {#if conflictHere}
+                          {@const conflictTokens = formatShortcutTokens(conflictHere.binding, modifierLabel)}
+                          <div class="callout warn st-shortcut-conflict" role="alert" data-shortcut-conflict>
+                            <Icon name="alert" size={14} />
+                            <div class="st-shortcut-conflict-body">
+                              <span>
+                                组合键
+                                <span class="st-shortcut-inline-keys">
+                                  {#each conflictTokens as token, i (i)}<kbd>{token}</kbd>{/each}
+                                </span>
+                                已被「<strong>{conflictCommand?.title ?? conflictHere.conflictId}</strong>」占用。替换后将清除对方的快捷键绑定。
+                              </span>
+                              <div class="st-shortcut-conflict-actions">
+                                <button
+                                  type="button"
+                                  class="btn btn-primary btn-sm"
+                                  data-shortcut-conflict-replace
+                                  disabled={shortcutsSaving}
+                                  title={shortcutsSaving ? BUSY_REASON : "使用此快捷键并清除原冲突命令的绑定"}
+                                  onclick={confirmReplaceConflict}
+                                >
+                                  替换原命令快捷键
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary btn-sm"
+                                  data-shortcut-conflict-retry
+                                  onclick={() => void retryConflictRecording()}
+                                >
+                                  重新录制
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-sm"
+                                  data-shortcut-conflict-cancel
+                                  onclick={cancelRecording}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          <p class="settings-note st-shortcuts-footnote">
+            规则：全局快捷键需包含 {modifierLabel} 或 {modifierLabel === "⌘" ? "⌥" : "Alt"} 修饰键，不可绑定单独字符、Esc、Enter、Space 或 Tab；非输入态按 <kbd>?</kbd> 在「快捷键一览」保持默认绑定时生效。
+          </p>
         </div>
       </section>
 
@@ -2518,5 +2975,173 @@
   }
   .st-tool-foot {
     padding: var(--space-8) var(--space-12);
+  }
+  .st-shortcuts-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+    padding: var(--space-12);
+  }
+  .st-shortcuts-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-8);
+  }
+  .st-shortcuts-search {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+  .st-shortcuts-count {
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+  .st-shortcuts-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-12);
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: var(--space-4);
+  }
+  .st-shortcut-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .st-shortcut-group-title {
+    margin: 0;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--fg-muted);
+    padding: var(--space-2) var(--space-4);
+  }
+  .st-shortcut-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .st-shortcut-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    padding: var(--space-8) var(--space-10);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .st-shortcut-row.recording {
+    border-color: var(--accent);
+    background: var(--accent-softer);
+  }
+  .st-shortcut-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-8);
+  }
+  .st-shortcut-info {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+    flex: 1 1 180px;
+  }
+  .st-shortcut-title {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--fg);
+  }
+  .st-shortcut-custom-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 var(--space-6);
+    height: 16px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+  .st-shortcut-hint {
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    overflow-wrap: anywhere;
+  }
+  .st-shortcut-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+    flex: none;
+  }
+  .st-shortcut-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    margin-right: var(--space-4);
+  }
+  .st-shortcut-unbound {
+    font-size: var(--text-xs);
+    color: var(--fg-subtle);
+  }
+  .st-shortcut-recorder {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-6);
+    height: var(--control-height-sm);
+    padding: 0 var(--space-10);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent);
+    background: var(--surface);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+  .st-shortcut-recorder:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+  .st-shortcut-pulse {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .st-shortcut-feedback,
+  .st-shortcut-conflict {
+    margin: 0;
+  }
+  .st-shortcut-conflict-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .st-shortcut-inline-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0 var(--space-2);
+  }
+  .st-shortcut-conflict-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+  }
+  .st-shortcuts-footnote {
+    margin: 0;
+    padding: 0 var(--space-2);
   }
 </style>

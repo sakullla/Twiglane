@@ -31,8 +31,12 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { MODIFIER_LABEL } from "../brand";
   import { paletteHighlightParts, rankPalette } from "../palette-match";
+  import {
+    defaultBinding,
+    effectiveShortcutLabel,
+    isCustomizedBinding,
+  } from "../shortcut-bindings.svelte";
   import Icon from "./Icon.svelte";
 
   /**
@@ -177,6 +181,18 @@
     }
   });
 
+  let paletteShortcut = $derived(effectiveShortcutLabel("palette.open"));
+
+  function displayShortcut(item: PaletteCommand): string | undefined {
+    if (isCustomizedBinding(item.id)) {
+      return effectiveShortcutLabel(item.id);
+    }
+    if (item.shortcut !== undefined && defaultBinding(item.id) !== null) {
+      return effectiveShortcutLabel(item.id);
+    }
+    return item.shortcut;
+  }
+
   function enabled(item: PaletteCommand): boolean {
     return item.enabled !== false;
   }
@@ -317,7 +333,7 @@
               <Icon name="x" size={12} />
             </button>
           {/if}
-          <kbd>{MODIFIER_LABEL} K</kbd>
+          {#if paletteShortcut}<kbd>{paletteShortcut}</kbd>{/if}
         </div>
       </div>
       <div class="modal-body palette-body" id="palette-list" role="listbox" aria-label="命令">
@@ -332,6 +348,7 @@
             <div class="palette-group" role="group" aria-label={group.name}>
               <div class="palette-group-title">{group.name}</div>
               {#each group.items as item (item.id)}
+                {@const shortcutLabel = displayShortcut(item)}
                 <div
                   id={"palette-option-" + positionOf(item)}
                   class="menu-item palette-item"
@@ -362,7 +379,7 @@
                   {/if}
                   <span class="spacer"></span>
                   {#if !enabled(item)}<small class="palette-reason">{item.reason ?? "当前不可用"}</small>{/if}
-                  {#if item.shortcut}<kbd>{item.shortcut}</kbd>{/if}
+                  {#if shortcutLabel}<kbd>{shortcutLabel}</kbd>{/if}
                 </div>
               {/each}
             </div>

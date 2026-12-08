@@ -38,6 +38,8 @@
     onFileContextMenu?: (path: string, kind: "tracked" | "untracked" | "ignored", point: { x: number; y: number }) => void;
     /** R3 局部 Stash：传入时默认限定仅保存这些路径，不自动夹带未选中文件。 */
     initialPaths?: string[] | null;
+    /** R6 历史储藏徽标定位：传入时在列表加载后自动展开并滚动定位到对应储藏记录预览。 */
+    initialOid?: string | null;
   }
 
   let {
@@ -52,6 +54,7 @@
     embedded = false,
     onFileContextMenu,
     initialPaths = null,
+    initialOid = null,
   }: Props = $props();
 
   let includeUntracked = $state(false);
@@ -88,6 +91,8 @@
   let fileDiffError = $state<string | null>(null);
   let detailToken = 0;
   let fileDiffToken = 0;
+  let panelEl = $state<HTMLElement | null>(null);
+  let locatedInitialOid: string | null = null;
 
   let preview = $derived(stash?.preview ?? null);
   let filteredRecords = $derived.by(() => {
@@ -123,7 +128,31 @@
     recordQuery = "";
     branchPrompt = null;
     branched = null;
+    locatedInitialOid = null;
     clearPreview();
+  });
+
+  $effect(() => {
+    const targetOid = initialOid;
+    const records = stash?.records;
+    if (!targetOid) {
+      locatedInitialOid = null;
+      return;
+    }
+    if (!records || records.length === 0 || locatedInitialOid === targetOid) return;
+    const match = records.find((record) => record.oid === targetOid);
+    if (!match) return;
+    locatedInitialOid = targetOid;
+    untrack(() => {
+      if (recordQuery.trim()) recordQuery = "";
+      void (async () => {
+        const detailPromise = loadDetail(match);
+        await tick();
+        const row = panelEl?.querySelector<HTMLElement>(`[data-stash-record="${match.oid}"]`);
+        row?.scrollIntoView?.({ block: "nearest" });
+        await detailPromise;
+      })();
+    });
   });
 
   let seenInitialPathsKey = untrack(() => (initialPaths && initialPaths.length > 0 ? initialPaths.join("\0") : ""));
@@ -620,7 +649,7 @@
   }
 </script>
 
-<section class={embedded ? "" : "span-main"} aria-label="临时保存" data-panel="stash">
+<section class={embedded ? "" : "span-main"} aria-label="临时保存" data-panel="stash" bind:this={panelEl}>
   <div class="panel-scroll stash-body">
     <div class="panel-inner stash-inner">
       <section class="stash-section" aria-labelledby="stash-new-title">
@@ -876,7 +905,7 @@
         <div class="stash-list">
           {#each filteredRecords as record (record.oid)}
             {@const isExpanded = expandedOid === record.oid}
-            <div class="stash-record-wrap" class:expanded={isExpanded}>
+            <div class="stash-record-wrap" class:expanded={isExpanded} data-stash-record={record.oid}>
               <div class="stash-record">
                 <button
                   type="button"
@@ -890,8 +919,8 @@
                   <span class="sr-icon"><Icon name="archive" size={14} /></span>
                   <div class="sr-main">
                     <strong class:untitled={!record.message}>{record.message || "未填写说明"}</strong>
-                    <span class="hint" title={`${record.oid}\n${formatAuthoredAt(record.committedAt)}`}>
-                      <span class="mono">{shortOid(record.oid)}</span> · {relativeTime(record.committedAt)}
+                    <span class="hint" title={`${record.oid}${record.parentOid ? `\n基线提交：${shortOid(record.parentOid)}` : ""}\n${formatAuthoredAt(record.committedAt)}`}>
+                      <span class="mono">{shortOid(record.oid)}</span> · {relativeTime(record.committedAt)}{#if record.parentOid} · 基线 <span class="mono">{shortOid(record.parentOid)}</span>{/if}
                     </span>
                   </div>
                 </button>

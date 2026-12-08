@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, untrack, type Snippet } from "svelte";
   import { LatestReadQueue } from "../latest-read";
-  import { api, type HistoryFilters } from "../api";
+  import * as apiModule from "../api";
+  import type { HistoryFilters } from "../api";
   import { MODIFIER_LABEL } from "../brand";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
@@ -32,6 +33,7 @@
   import { bucketByDirectory, filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import type {
+    BisectState,
     CommitDetail,
     CommitFileChange,
     CommitSignature,
@@ -44,6 +46,8 @@
     BranchRecord,
     OpenedRepository,
     PreviewSources,
+    RestoreCommitFileMode,
+    StashRecord,
     StatusSnapshot,
   } from "../types";
   import { FULL_FILE_CONTEXT, type HunkNavReport } from "../diff";
@@ -135,6 +139,48 @@
     onOpenLocalReview?: (base: CompareRef, head: CompareRef) => void;
     /** R5 在提交差异中查看选中行历史（git log -L）。 */
     onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
+    /** R2 历史单文件恢复到工作区（at = 此版本，before = 此提交之前/父提交）。 */
+    onRestoreCommitFile?: (request: {
+      commit: HistoryCommit;
+      parentOid: string | null;
+      file: CommitFileChange;
+      mode: RestoreCommitFileMode;
+    }) => void;
+    /** R2 历史单文件与当前工作区只读对比。 */
+    onCompareCommitWorktree?: (request: {
+      commit: HistoryCommit;
+      file: CommitFileChange;
+    }) => void;
+    /** R3 可视化 Git Bisect 当前状态（由外壳维护，历史视图据此渲染徽标与菜单门禁）。 */
+    bisectState?: BisectState | null;
+    /** R3 历史视图顶部的 Bisect 进度横幅插槽（可选，由外壳传入）。 */
+    bisectBanner?: Snippet;
+    /** R3 从提交右键或工具栏启动二分排查（右键提交时传入该提交）。 */
+    onStartBisect?: (commit?: HistoryCommit | null) => void;
+    /** R5 历史工具栏「撤销上一步操作…」。 */
+    onQuickUndo?: () => void;
+    /** R5 单提交右键「修改此提交说明…」与「丢弃此提交…」。 */
+    onQuickCommitRewrite?: (commit: HistoryCommit, mode: "reword" | "drop") => void;
+    /** R3/R5 仓库当前进行中的操作类型（如 merge/rebase/cherry-pick/revert/bisect），用于菜单级拦截。 */
+    activeOperation?: string | null;
+    /** R6 点击历史顶部未提交改动虚拟行跳转改动视图。 */
+    onOpenChanges?: () => void;
+    /** R6 点击提交行上的储藏徽标打开储藏弹窗并定位到指定储藏 OID。 */
+    onOpenStash?: (oid: string) => void;
+    /** R6 储藏记录列表（可选由外壳传入；不传时轻量读取 api.stashState，失败静默降级）。 */
+    stashRecords?: StashRecord[] | null;
+  }
+
+  const { api } = apiModule;
+
+  function hasRemoteCap(repo: string, cap: string): boolean {
+    try {
+      return typeof apiModule.remoteHasCapability === "function"
+        ? apiModule.remoteHasCapability(repo, cap)
+        : true;
+    } catch {
+      return true;
+    }
   }
 
   const pageReads = new LatestReadQueue();
@@ -224,6 +270,17 @@
     onCompareCommits,
     onOpenLocalReview,
     onLineHistory,
+    onRestoreCommitFile,
+    onCompareCommitWorktree,
+    bisectState = null,
+    bisectBanner,
+    onStartBisect,
+    onQuickUndo,
+    onQuickCommitRewrite,
+    activeOperation = null,
+    onOpenChanges,
+    onOpenStash,
+    stashRecords,
     paneHead,
     paneResizer,
     branchGroups = true,
@@ -357,6 +414,91 @@
     if (opened.snapshot.branch.detached) return "当前处于游离 HEAD，请先切换到本地分支";
     if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return "空仓库没有可重置的分支";
     return undefined;
+  }
+
+  /** R3：菜单级快速拦截启动二分排查的前置条件。 */
+  function bisectStartReason(): string | undefined {
+    const write = writeReason();
+    if (write) return write;
+    if (!hasRemoteCap(repoPath, "bisectStart")) {
+      return "当前远端组件版本较旧，不支持可视化二分排查，请升级远端组件";
+    }
+    if (bisectState?.active) return "二分排查已在进行中，请先完成或重置当前排查";
+    if (activeOperation && activeOperation !== "none") {
+      return "当前存在进行中的操作，请先完成或中止后再开始二分排查";
+    }
+    if (opened.snapshot.files.some((item) => !item.untracked)) {
+      return "工作区存在未提交改动，请先提交或暂存后再开始二分排查";
+    }
+    return undefined;
+  }
+
+  /** R5：菜单级快速拦截单提交快捷 Reword / Drop。 */
+  function quickRewriteReason(commit: HistoryCommit, mode: "reword" | "drop"): string | undefined {
+    const write = writeReason();
+    if (write) return write;
+    if (bisectState?.active || (activeOperation && activeOperation !== "none")) {
+      return "当前存在进行中的操作，请先完成或中止";
+    }
+    if (opened.snapshot.branch.detached) return "当前处于游离 HEAD，请先切换到本地分支";
+    if (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return "当前分支还没有提交";
+    if (commit.parents.length > 1) return "合并提交不能使用快捷改写，请改用完整交互式变基";
+    if (mode === "drop" && commit.parents.length === 0) return "根提交没有父提交，不能丢弃";
+    if (mode === "reword" && commit.parents.length === 0 && commit.oid !== opened.snapshot.branch.headOid) {
+      return "非 HEAD 的根提交不能使用快捷修改说明";
+    }
+    if (opened.snapshot.files.some((item) => !item.untracked)) {
+      return "工作区存在未提交的已跟踪改动，请先提交或暂存";
+    }
+    if (
+      opened.snapshot.branch.upstream &&
+      opened.snapshot.branch.ahead === 0 &&
+      activeScope === "current"
+    ) {
+      return "该提交已推送至上游，快捷改写仅支持未推送提交（请改用「从这里交互式变基…」）";
+    }
+    const isRootHeadReword =
+      mode === "reword" && commit.parents.length === 0 && commit.oid === opened.snapshot.branch.headOid;
+    const neededCap = isRootHeadReword ? "amendCommit" : "interactiveRebaseStart";
+    if (!hasRemoteCap(repoPath, neededCap)) {
+      return "当前远端组件版本较旧，不支持该操作，请升级远端组件";
+    }
+    return undefined;
+  }
+
+  interface BisectRowBadge {
+    kind: "culprit" | "current" | "bad" | "good" | "skip";
+    label: string;
+    title: string;
+  }
+
+  /** R3：计算某条提交在当前 Bisect 会话中应展示的徽标。 */
+  function bisectBadgesFor(oid: string): BisectRowBadge[] {
+    if (!bisectState?.active) return [];
+    const badges: BisectRowBadge[] = [];
+    if (bisectState.culpritOid === oid) {
+      badges.push({
+        kind: "culprit",
+        label: "首个坏提交",
+        title: "Bisect 已定位此提交为首个引入问题的坏提交",
+      });
+    } else if (bisectState.currentOid === oid) {
+      badges.push({
+        kind: "current",
+        label: "当前排查",
+        title: "Bisect 当前检出的待测提交",
+      });
+    }
+    if (bisectState.badOid === oid) {
+      badges.push({ kind: "bad", label: "坏", title: "已标记为坏提交（Bad）" });
+    }
+    if (bisectState.goodOids.includes(oid)) {
+      badges.push({ kind: "good", label: "好", title: "已标记为好提交（Good）" });
+    }
+    if (bisectState.skipOids.includes(oid)) {
+      badges.push({ kind: "skip", label: "跳过", title: "已跳过测试（Skip）" });
+    }
+    return badges;
   }
 
   function orderedSelection(ids: string[]): string[] {
@@ -497,6 +639,25 @@
             run: () => void recovery.undoLatest(commit.oid),
           },
           ...(amendEntry ? [amendEntry] : []),
+          ...(onQuickCommitRewrite
+            ? [
+                {
+                  id: "quick-reword",
+                  label: "修改此提交说明…",
+                  icon: "pencil" as const,
+                  disabledReason: quickRewriteReason(commit, "reword"),
+                  run: () => onQuickCommitRewrite?.(commit, "reword"),
+                } satisfies ContextMenuEntry,
+                {
+                  id: "quick-drop",
+                  label: "丢弃此提交…",
+                  icon: "trash" as const,
+                  danger: true,
+                  disabledReason: quickRewriteReason(commit, "drop"),
+                  run: () => onQuickCommitRewrite?.(commit, "drop"),
+                } satisfies ContextMenuEntry,
+              ]
+            : []),
           ...(onInteractiveRebase
             ? [{
                 id: "interactive-rebase",
@@ -504,6 +665,15 @@
                 icon: "list",
                 disabledReason: interactiveRebaseReason(commit),
                 run: () => onInteractiveRebase?.(commit),
+              } satisfies ContextMenuEntry]
+            : []),
+          ...(onStartBisect
+            ? [{
+                id: "start-bisect",
+                label: "从这里开始二分排查…",
+                icon: "bisect" as const,
+                disabledReason: bisectStartReason(),
+                run: () => onStartBisect?.(commit),
               } satisfies ContextMenuEntry]
             : []),
           {
@@ -555,12 +725,83 @@
     menu = { x: point.x, y: point.y, entries, label: ordered.length > 1 ? `已选 ${ordered.length} 个提交的操作` : `提交 ${shortOid(commit.oid)} 的操作` };
   }
 
-  function fileMenu(relative: string, point: { x: number; y: number }) {
-    const entries: ContextMenuEntry[] = [
+  function fileMenu(
+    file: CommitFileChange,
+    point: { x: number; y: number },
+    context?: { commit: HistoryCommit; parentOid: string | null; root: boolean } | null,
+  ) {
+    const relative = file.path;
+    const entries: ContextMenuEntry[] = [];
+    if (context) {
+      const worktreeFile = opened.snapshot.files.find((item) => item.path === relative);
+      const hasConflict = opened.snapshot.files.some((item) => item.unmerged);
+      const unsupportedEntry = Boolean(
+        worktreeFile?.submodule ||
+          (commitDiff?.path === relative && commitDiff.submodule) ||
+          file.status === "typeChanged",
+      );
+      const canRestoreCap =
+        hasRemoteCap(repoPath, "restoreCommitFilePreview") && hasRemoteCap(repoPath, "restoreCommitFile");
+      const restoreReason = (mode: RestoreCommitFileMode): string | undefined => {
+        const write = writeReason();
+        if (write) return write;
+        if (!canRestoreCap) return "当前远端组件版本较旧，不支持历史文件恢复，请升级远端组件";
+        if (hasConflict) return "当前存在未解决的冲突，请先解决冲突后再恢复";
+        if (unsupportedEntry) return "暂不支持恢复子模块或非普通文件条目";
+        if (mode === "before" && (context.root || !context.parentOid)) {
+          return "首个提交没有父提交，无法恢复到此提交之前";
+        }
+        return undefined;
+      };
+      if (onRestoreCommitFile) {
+        entries.push(
+          {
+            id: "restore-at",
+            label: "恢复此文件到此版本…",
+            icon: "rotate-ccw",
+            disabledReason: restoreReason("at"),
+            run: () =>
+              onRestoreCommitFile?.({
+                commit: context.commit,
+                parentOid: context.parentOid,
+                file,
+                mode: "at",
+              }),
+          },
+          {
+            id: "restore-before",
+            label: "恢复到此提交之前…",
+            icon: "undo",
+            disabledReason: restoreReason("before"),
+            run: () =>
+              onRestoreCommitFile?.({
+                commit: context.commit,
+                parentOid: context.parentOid,
+                file,
+                mode: "before",
+              }),
+          },
+        );
+      }
+      if (onCompareCommitWorktree) {
+        const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");
+        entries.push({
+          id: "compare-worktree",
+          label: "与当前工作区对比",
+          icon: "git-compare",
+          disabledReason: !canCompareCap
+            ? "当前远端组件版本较旧，不支持与工作区对比，请升级远端组件"
+            : undefined,
+          run: () => onCompareCommitWorktree?.({ commit: context.commit, file }),
+        });
+      }
+      if (entries.length > 0) entries.push({ separator: true });
+    }
+    entries.push(
       { id: "history", label: "查看此文件历史", icon: "history", run: () => onFilePath(relative) },
       { id: "copy", label: "复制相对路径", icon: "copy", run: () => void copyText(relative, `相对路径 ${relative}`) },
       { id: "reveal", label: isRemoteRepositoryKey(opened.summary.path) ? "在本机显示临时副本" : "在系统文件管理器中显示", icon: "folder", run: () => void revealFile(relative) },
-    ];
+    );
     menu = { x: point.x, y: point.y, entries, label: `文件 ${relative} 的操作` };
   }
 
@@ -1125,8 +1366,17 @@
   function onDetailFilesKey(event: KeyboardEvent) {
     if (isContextKey(event) && currentPath) {
       event.preventDefault();
+      const targetFile = filteredFiles.find((item) => item.path === currentPath);
+      if (!targetFile) return;
       const row = fileListEl?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
-      fileMenu(currentPath, row ? pointFor(row) : { x: 160, y: 160 });
+      const context = detail
+        ? {
+            commit: detail.commit,
+            parentOid: parentChoice ?? detail.selectedParent ?? detail.commit.parents[0] ?? null,
+            root: detail.root || detail.commit.parents.length === 0,
+          }
+        : null;
+      fileMenu(targetFile, row ? pointFor(row) : { x: 160, y: 160 }, context);
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -1143,7 +1393,7 @@
     if (isContextKey(event) && unionActive) {
       event.preventDefault();
       const row = unionList?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
-      fileMenu(unionActive.path, row ? pointFor(row) : { x: 160, y: 160 });
+      fileMenu(unionActive, row ? pointFor(row) : { x: 160, y: 160 }, null);
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -2155,12 +2405,100 @@
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: `复制提交 ${short}` };
   }
 
-  /** 历史工具栏的「更多」菜单：低频的仓库级入口（操作记录）。 */
+  /** R6：历史顶部未提交改动入口行与储藏父提交徽标（纯只读增强，完全隔离于 commits[] 索引）。 */
+  let showUncommittedRow = $derived(
+    opened.snapshot.files.length > 0 &&
+      !filePath &&
+      !hasNarrowing &&
+      (activeScope === "current" || activeScope === "all"),
+  );
+  let uncommittedSummary = $derived.by(() => {
+    const files = opened.snapshot.files;
+    let conflicted = 0;
+    let staged = 0;
+    let unstaged = 0;
+    for (const item of files) {
+      if (item.unmerged) {
+        conflicted += 1;
+        continue;
+      }
+      if (item.staged !== "none") staged += 1;
+      if (item.unstaged !== "none" || item.untracked) unstaged += 1;
+    }
+    const parts = [
+      staged > 0 ? `已暂存 ${staged}` : "",
+      unstaged > 0 ? `未暂存 ${unstaged}` : "",
+      conflicted > 0 ? `冲突 ${conflicted}` : "",
+    ].filter(Boolean);
+    return { total: files.length, staged, unstaged, conflicted, text: parts.join(" · ") || `${files.length} 个变更` };
+  });
+
+  let loadedStashes = $state.raw<StashRecord[]>([]);
+  $effect(() => {
+    if (stashRecords !== undefined) return;
+    if (!active || typeof api.stashState !== "function") return;
+    const repo = repoPath;
+    const gen = readGeneration;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await api.stashState(repo, false, gen, nextId());
+        if (cancelled || repoPath !== repo) return;
+        loadedStashes = result && Array.isArray(result.records) ? result.records : [];
+      } catch {
+        // R6：储藏读取失败静默降级，不阻塞历史主列表渲染。
+        if (!cancelled && repoPath === repo) loadedStashes = [];
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  let effectiveStashes = $derived(stashRecords ?? loadedStashes);
+  let stashesByParent = $derived.by(() => {
+    const map = new Map<string, StashRecord[]>();
+    for (const record of effectiveStashes) {
+      if (!record.parentOid) continue;
+      const bucket = map.get(record.parentOid);
+      if (bucket) bucket.push(record);
+      else map.set(record.parentOid, [record]);
+    }
+    return map;
+  });
+
+  let hasToolsMenu = $derived(Boolean(onOpenReflog || onQuickUndo || onStartBisect));
+
+  /** 历史工具栏的「更多」菜单：低频的仓库级入口（快捷撤销、二分排查、操作记录）。 */
   function openToolsMenu(trigger: HTMLElement) {
-    if (!onOpenReflog) return;
+    if (!hasToolsMenu) return;
     const rect = trigger.getBoundingClientRect();
     const entries: ContextMenuEntry[] = [
-      { id: "reflog", label: "操作记录…", icon: "history", run: () => onOpenReflog?.() },
+      ...(onQuickUndo
+        ? [
+            {
+              id: "quick-undo",
+              label: "撤销上一步操作…",
+              icon: "undo" as const,
+              disabledReason: writeReason(),
+              run: () => onQuickUndo?.(),
+            } satisfies ContextMenuEntry,
+          ]
+        : []),
+      ...(onStartBisect
+        ? [
+            {
+              id: "bisect",
+              label: bisectState?.active ? "查看二分排查进度…" : "开始二分排查（Bisect）…",
+              icon: "bisect" as const,
+              disabledReason: bisectState?.active ? undefined : bisectStartReason(),
+              run: () => onStartBisect?.(null),
+            } satisfies ContextMenuEntry,
+          ]
+        : []),
+      ...(onOpenReflog
+        ? [{ id: "reflog", label: "操作记录…", icon: "history" as const, run: () => onOpenReflog?.() } satisfies ContextMenuEntry]
+        : []),
     ];
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: "历史工具" };
   }
@@ -2260,14 +2598,14 @@
             >
               <Icon name="branch" size={15} />
             </button>
-            {#if onOpenReflog}
+            {#if hasToolsMenu}
               <button
                 type="button"
                 class="icon-btn history-tools-menu"
                 aria-haspopup="menu"
                 aria-expanded={menu !== null && menu.label === "历史工具"}
                 aria-label="更多历史工具"
-                title="操作记录等更多工具"
+                title="撤销上一步操作、二分排查与操作记录"
                 onclick={(event) => openToolsMenu(event.currentTarget)}
               >
                 <Icon name="more" size={15} />
@@ -2514,6 +2852,40 @@
       {#if appendError}
         <div class="infobar error" role="alert"><Icon name="alert-circle" size={15} /><span class="infobar-text">{appendError}已显示的提交仍保留。</span></div>
       {/if}
+      {#if showUncommittedRow}
+        <!-- R6：位于虚拟列表容器之外的未提交改动入口行，完全不干扰 commits[] 索引、多选与右键提交操作。 -->
+        <button
+          type="button"
+          class="history-uncommitted-row"
+          data-history-uncommitted
+          aria-label={`当前工作区改动（${uncommittedSummary.total} 个文件，${uncommittedSummary.text}），点击前往改动视图`}
+          title={`当前工作区有 ${uncommittedSummary.total} 个未提交改动文件（${uncommittedSummary.text}），点击跳转到改动视图`}
+          onclick={() => onOpenChanges?.()}
+        >
+          {#if graphOn}
+            <span class="hur-graph" style={`width:${graphWidth}px`} aria-hidden="true">
+              <svg width={graphWidth} height={ROW_HEIGHT} viewBox={`0 0 ${graphWidth} ${ROW_HEIGHT}`} focusable="false">
+                <path
+                  class="hur-graph-line"
+                  d={`M ${laneX(0)} ${ROW_HEIGHT / 2 + 4} L ${laneX(0)} ${ROW_HEIGHT}`}
+                />
+                <circle class="hur-graph-node" cx={laneX(0)} cy={ROW_HEIGHT / 2} r="3.5" />
+              </svg>
+            </span>
+          {/if}
+          <span class="hur-icon" aria-hidden="true"><Icon name="file-diff" size={14} /></span>
+          <span class="hur-main">
+            <span class="hur-line">
+              <span class="hur-title">当前工作区改动</span>
+              <span class="hur-count">{uncommittedSummary.total} 个文件</span>
+            </span>
+            <span class="hur-meta">
+              <span class="truncate">{uncommittedSummary.text}</span>
+              <span class="hur-cta" aria-hidden="true">前往改动 →</span>
+            </span>
+          </span>
+        </button>
+      {/if}
       <div
         class="history-list"
         class:with-graph={graphOn}
@@ -2581,6 +2953,8 @@
               {@const row = graphOn ? graph.rows[range.start + index] : null}
               {@const short = shortOid(commit.oid)}
               {@const hashHit = hashMatchLength(commit.oid, activeQuery, short.length)}
+              {@const bisectBadges = bisectBadgesFor(commit.oid)}
+              {@const rowStashes = stashesByParent.get(commit.oid) ?? []}
               <div
                 id={"history-commit-" + commit.oid}
                 class="history-row"
@@ -2626,6 +3000,39 @@
                       </span>
                     {/each}
                     {#if pills.length > 2}<span class="ref-more" title={pills.slice(2).map((pill) => pill.label).join("\n")}>+{pills.length - 2}</span>{/if}
+                    {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
+                      <span
+                        class={`bisect-badge ${badge.kind}`}
+                        data-bisect-badge={badge.kind}
+                        title={badge.title}
+                      >
+                        {badge.label}
+                      </span>
+                    {/each}
+                    {#if rowStashes.length > 0}
+                      <button
+                        type="button"
+                        class="stash-pill"
+                        data-stash-badge={rowStashes[0].oid}
+                        aria-label={rowStashes.length > 1
+                          ? `打开关联的 ${rowStashes.length} 条临时保存`
+                          : `打开临时保存 ${shortOid(rowStashes[0].oid)}`}
+                        title={`${rowStashes.map((item) => `${shortOid(item.oid)} ${item.message || "未填写说明"}`).join("\n")}\n点击打开临时保存并定位`}
+                        onmousedown={(event) => event.stopPropagation()}
+                        onclick={(event) => {
+                          event.stopPropagation();
+                          onOpenStash?.(rowStashes[0].oid);
+                        }}
+                        onkeydown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.stopPropagation();
+                          }
+                        }}
+                      >
+                        <Icon name="archive" size={11} />
+                        <span>{rowStashes.length > 1 ? `储藏 ×${rowStashes.length}` : "储藏"}</span>
+                      </button>
+                    {/if}
                     <span class="hr-author">{commit.authorName}</span>
                     <span class="hr-dot"></span>
                     <span class="hr-time">{relativeTime(commit.authoredAt, historyNow)}</span>
@@ -2702,6 +3109,7 @@
     </aside>
     {@render paneResizer?.()}
     <div class="history-detail">
+      {@render bisectBanner?.()}
       {#if detailError}
         <div class="infobar error" role="alert">
           <Icon name="alert-circle" size={15} />
@@ -2914,7 +3322,7 @@
                         }}
                         oncontextmenu={(event) => {
                           event.preventDefault();
-                          fileMenu(file.path, { x: event.clientX, y: event.clientY });
+                          fileMenu(file, { x: event.clientX, y: event.clientY }, null);
                         }}
                       >
                         <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
@@ -3266,7 +3674,17 @@
                         onclick={() => chooseFile(file.path)}
                         oncontextmenu={(event) => {
                           event.preventDefault();
-                          fileMenu(file.path, { x: event.clientX, y: event.clientY });
+                          fileMenu(
+                            file,
+                            { x: event.clientX, y: event.clientY },
+                            detail
+                              ? {
+                                  commit: detail.commit,
+                                  parentOid: parentChoice ?? detail.selectedParent ?? detail.commit.parents[0] ?? null,
+                                  root: detail.root || detail.commit.parents.length === 0,
+                                }
+                              : null,
+                          );
                         }}
                       >
                         <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
@@ -3534,8 +3952,165 @@
     margin: 0;
   }
 
+  /* R6：历史顶部未提交改动入口行（固定 52px，位于虚拟列表之外，虚线连接下方 HEAD）。 */
+  .history-uncommitted-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    width: calc(100% - var(--space-16));
+    height: 52px;
+    margin: var(--space-4) var(--space-8) 0;
+    padding: 0 var(--space-8);
+    border: 1px dashed var(--accent);
+    border-radius: var(--radius-sm);
+    background: var(--accent-softer);
+    color: var(--fg);
+    text-align: left;
+    flex: none;
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .history-uncommitted-row:hover {
+    background: var(--accent-soft);
+  }
+  .history-uncommitted-row:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .hur-graph {
+    flex: none;
+    display: block;
+    height: 52px;
+  }
+  .hur-graph > svg {
+    display: block;
+    overflow: visible;
+  }
+  .hur-graph-line {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-dasharray: 2 3;
+    stroke-linecap: round;
+  }
+  .hur-graph-node {
+    fill: var(--surface);
+    stroke: var(--accent);
+    stroke-width: 2;
+  }
+  .hur-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    flex: none;
+  }
+  .hur-main {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .hur-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-6);
+    min-width: 0;
+  }
+  .hur-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hur-count {
+    flex: none;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--accent-text);
+  }
+  .hur-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    min-width: 0;
+  }
+  .hur-cta {
+    flex: none;
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+
+  /* R6：提交行上的储藏节点徽标（克制展示、可点击直达 StashPanel）。 */
+  .stash-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+    height: 17px;
+    padding: 0 var(--space-6);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    line-height: 1;
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .stash-pill:hover {
+    border-color: var(--accent);
+    background: var(--accent-softer);
+    color: var(--accent-text);
+  }
+  .stash-pill:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+
+  /* R3：提交行上的 Bisect 状态徽标。 */
+  .bisect-badge {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    height: 17px;
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-xs);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    line-height: 1;
+  }
+  .bisect-badge.bad,
+  .bisect-badge.culprit {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+  .bisect-badge.good {
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .bisect-badge.skip {
+    background: var(--surface-3);
+    color: var(--fg-muted);
+  }
+  .bisect-badge.current {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+
   /* 左栏收到很窄时先让出拓扑宽度，把横向空间留给提交说明。 */
   @container history-list (max-width: 260px) {
-    .hr-graph, .hr-graph-slot { display: none; }
+    .hr-graph, .hr-graph-slot, .hur-graph { display: none; }
   }
 </style>

@@ -1,6 +1,11 @@
 <script module lang="ts">
   import { MODIFIER_LABEL } from "../brand";
   import { COMMANDS } from "../commands";
+  import {
+    effectiveShortcutLabel,
+    effectiveShortcutTokens,
+    isCustomizedBinding,
+  } from "../shortcut-bindings.svelte";
 
   export interface ShortcutEntry {
     id: string;
@@ -17,35 +22,22 @@
     items: ShortcutEntry[];
   }
 
-  function formatCommandKeys(shortcut: string, modifierLabel: string): string[] {
-    const altLabel = modifierLabel === "⌘" ? "⌥" : "Alt";
-    return shortcut
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((part) => {
-        if (part === "⌘" || part === "Ctrl") return modifierLabel;
-        if (part === "⌥" || part === "Alt") return altLabel;
-        return part;
-      });
-  }
-
   /**
-   * 从命令注册表（COMMANDS）与视图局部声明表同源生成快捷键分组：
-   * - 全局命令直接读取 COMMANDS，避免文档与实际注册表漂移；
+   * 从命令注册表（COMMANDS）与全局快捷键单一事实源同源生成快捷键分组：
+   * - 全局命令直接读取 `effectiveShortcutTokens`，用户自定义修改/清除后实时同步；
    * - 视图/编辑器/弹层内的局部快捷键按平台修饰键自适应展示。
    */
   export function buildShortcutSections(modifierLabel = MODIFIER_LABEL): ShortcutSection[] {
-    const altLabel = modifierLabel === "⌘" ? "⌥" : "Alt";
     const groupOrder: string[] = [];
     const grouped = new Map<string, ShortcutEntry[]>();
 
     for (const command of COMMANDS) {
-      if (!command.shortcut) continue;
+      const keys = effectiveShortcutTokens(command.id, modifierLabel);
+      if (keys.length === 0) continue;
       if (!grouped.has(command.group)) {
         groupOrder.push(command.group);
         grouped.set(command.group, []);
       }
-      const keys = formatCommandKeys(command.shortcut, modifierLabel);
       grouped.get(command.group)!.push({
         id: command.id,
         title: command.title,
@@ -53,7 +45,7 @@
         keyGroups: [keys],
         keywords: command.keywords,
       });
-      if (command.id === "dialog.shortcuts") {
+      if (command.id === "dialog.shortcuts" && !isCustomizedBinding("dialog.shortcuts")) {
         grouped.get(command.group)!.push({
           id: "dialog.shortcuts.question",
           title: "快捷键一览（非输入态）",
@@ -69,6 +61,78 @@
       title: group,
       items: grouped.get(group) ?? [],
     }));
+
+    const findKeys = effectiveShortcutTokens("view.find", modifierLabel);
+    const terminalGroups = [
+      effectiveShortcutTokens("terminal.toggle", modifierLabel),
+      effectiveShortcutTokens("terminal.new", modifierLabel),
+    ].filter((group) => group.length > 0);
+    const reviewToggleKeys = effectiveShortcutTokens("review.toggle", modifierLabel);
+    const reviewPrevKeys = effectiveShortcutTokens("review.prev", modifierLabel);
+    const reviewNextKeys = effectiveShortcutTokens("review.next", modifierLabel);
+    const reviewGroups = [reviewToggleKeys, reviewPrevKeys, reviewNextKeys].filter((group) => group.length > 0);
+    const reviewToggleLabel = effectiveShortcutLabel("review.toggle", modifierLabel);
+    const reviewPrevLabel = effectiveShortcutLabel("review.prev", modifierLabel);
+    const reviewNextLabel = effectiveShortcutLabel("review.next", modifierLabel);
+    const reviewHintParts = [
+      reviewPrevLabel || reviewNextLabel
+        ? `${[reviewPrevLabel, reviewNextLabel].filter(Boolean).join(" / ")} 跳转未看文件`
+        : "",
+      reviewToggleLabel ? `${reviewToggleLabel} 标记已看` : "",
+    ].filter(Boolean);
+
+    const diffItems: ShortcutEntry[] = [
+      {
+        id: "diff.find",
+        title: "差异 / 文件内查找",
+        hint: "在差异代码或只读文件视图内搜索文本并跳转命中",
+        keyGroups: [findKeys.length > 0 ? findKeys : [modifierLabel, "F"]],
+        keywords: "find search 查找",
+      },
+      {
+        id: "diff.pickLine",
+        title: "行号直点选行 / 范围连选",
+        hint: "点击差异行号列自动进入选行模式，按住 Shift 连续勾选",
+        keyGroups: [["⇧", "点击行号"]],
+        keywords: "pick line stage discard 选行 逐行",
+      },
+      {
+        id: "editor.save",
+        title: "保存文件编辑",
+        hint: "在文件视图编辑器中保存当前工作区修改",
+        keyGroups: [[modifierLabel, "S"]],
+        keywords: "save edit 保存 编辑",
+      },
+      ...(terminalGroups.length > 0
+        ? [
+            {
+              id: "terminal.clear",
+              title: "打开 / 收起并聚焦终端",
+              hint: "与命令面板共用同一条终端命令，支持新建标签页",
+              keyGroups: terminalGroups,
+              keywords: "terminal shell 命令行",
+            } satisfies ShortcutEntry,
+          ]
+        : []),
+      {
+        id: "dialog.close",
+        title: "关闭最上层弹层或对话框",
+        hint: "按层级依次关闭菜单、弹层与弹窗并归还焦点",
+        keyGroups: [["Esc"]],
+        keywords: "close cancel escape 取消",
+      },
+      ...(reviewGroups.length > 0
+        ? [
+            {
+              id: "nav.review",
+              title: "审查视图的已看与未审阅导航",
+              hint: `只在审查视图里生效：${reviewHintParts.join("，")}`,
+              keyGroups: reviewGroups,
+              keywords: "review unreviewed 审阅 审查 已看",
+            } satisfies ShortcutEntry,
+          ]
+        : []),
+    ];
 
     sections.push(
       {
@@ -108,50 +172,7 @@
       {
         id: "local:diff",
         title: "差异阅读与编辑",
-        items: [
-          {
-            id: "diff.find",
-            title: "差异 / 文件内查找",
-            hint: "在差异代码或只读文件视图内搜索文本并跳转命中",
-            keyGroups: [[modifierLabel, "F"]],
-            keywords: "find search 查找",
-          },
-          {
-            id: "diff.pickLine",
-            title: "行号直点选行 / 范围连选",
-            hint: "点击差异行号列自动进入选行模式，按住 Shift 连续勾选",
-            keyGroups: [["⇧", "点击行号"]],
-            keywords: "pick line stage discard 选行 逐行",
-          },
-          {
-            id: "editor.save",
-            title: "保存文件编辑",
-            hint: "在文件视图编辑器中保存当前工作区修改",
-            keyGroups: [[modifierLabel, "S"]],
-            keywords: "save edit 保存 编辑",
-          },
-          {
-            id: "terminal.clear",
-            title: "打开 / 收起并聚焦终端",
-            hint: "与命令面板共用同一条终端命令，支持新建标签页",
-            keyGroups: [[modifierLabel, "`"], [modifierLabel, "⇧", "`"]],
-            keywords: "terminal shell 命令行",
-          },
-          {
-            id: "dialog.close",
-            title: "关闭最上层弹层或对话框",
-            hint: "按层级依次关闭菜单、弹层与弹窗并归还焦点",
-            keyGroups: [["Esc"]],
-            keywords: "close cancel escape 取消",
-          },
-          {
-            id: "nav.review",
-            title: "审查视图的已看与未审阅导航",
-            hint: `只在审查视图里生效：${altLabel}+⇧+←/→ 跳转未看文件，${altLabel}+M 标记已看`,
-            keyGroups: [[altLabel, "M"], [altLabel, "⇧", "←/→"]],
-            keywords: "review unreviewed 审阅 审查 已看",
-          },
-        ],
+        items: diffItems,
       },
     );
 
@@ -190,9 +211,16 @@
     onClose: () => void;
     returnFocus?: HTMLElement | null;
     modifierLabel?: string;
+    /** 可选直达「设置 → 快捷键」分区进行自定义。 */
+    onOpenShortcutSettings?: () => void;
   }
 
-  let { onClose, returnFocus = null, modifierLabel = MODIFIER_LABEL }: Props = $props();
+  let {
+    onClose,
+    returnFocus = null,
+    modifierLabel = MODIFIER_LABEL,
+    onOpenShortcutSettings,
+  }: Props = $props();
 
   let query = $state("");
   let sections = $derived(buildShortcutSections(modifierLabel));
@@ -284,6 +312,11 @@
   {#snippet footer()}
     <span class="hint">按 <kbd>Esc</kbd> 关闭并回到原焦点</span>
     <span class="spacer"></span>
+    {#if onOpenShortcutSettings}
+      <button type="button" class="btn btn-ghost" onclick={() => onOpenShortcutSettings?.()}>
+        <Icon name="settings" size={13} />自定义快捷键…
+      </button>
+    {/if}
     <button type="button" class="btn btn-secondary" onclick={onClose}>关闭</button>
   {/snippet}
 </Modal>

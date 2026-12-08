@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick, type Snippet } from "svelte";
-  import { BRAND, MODIFIER_LABEL } from "../brand";
+  import { BRAND } from "../brand";
+  import { effectiveShortcutLabel, isCustomizedBinding } from "../shortcut-bindings.svelte";
   import type { HistoryCommit, RepoSummary, Theme } from "../types";
   import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter } from "../ui";
   import {
@@ -185,8 +186,20 @@
   let currentTheme = $derived(THEMES.find((item) => item.id === theme) ?? THEMES[1]);
   let hasWindowControl = $derived(platform === "windows");
   let branchText = $derived(branch ?? "无分支");
+  let branchShortcut = $derived(effectiveShortcutLabel("branch.switch"));
+  let paletteShortcut = $derived(effectiveShortcutLabel("palette.open"));
+  let helpShortcut = $derived(effectiveShortcutLabel("dialog.shortcuts"));
+  let pullShortcut = $derived(effectiveShortcutLabel("sync.pull"));
+  let pushShortcut = $derived(effectiveShortcutLabel("sync.push"));
+  let paletteHelpSuffix = $derived(
+    helpShortcut
+      ? !isCustomizedBinding("dialog.shortcuts")
+        ? `；按 ${helpShortcut} 或 ? 查看快捷键`
+        : `；按 ${helpShortcut} 查看快捷键`
+      : "",
+  );
   let branchTitle = $derived(
-    `当前分支：${branchText}${detached ? "（游离 HEAD）" : upstreamMissing ? "（未关联上游）" : ""}${branchSyncText ? `\n${branchSyncText}（在分支列表里右键可直接拉取或推送）` : ""}\n点击切换分支（${MODIFIER_LABEL} ⇧ B）`,
+    `当前分支：${branchText}${detached ? "（游离 HEAD）" : upstreamMissing ? "（未关联上游）" : ""}${branchSyncText ? `\n${branchSyncText}（在分支列表里右键可直接拉取或推送）` : ""}\n点击切换分支${branchShortcut ? `（${branchShortcut}）` : ""}`,
   );
   let upstreamRemote = $derived(upstream ? upstream.slice(0, Math.max(0, upstream.indexOf("/"))) || null : null);
   let pushTarget = $derived(upstream ?? (remotes[0] ? `${remotes[0]}（发布）` : null));
@@ -452,12 +465,12 @@
     class="titlebar-palette"
     data-titlebar-control
     aria-label="命令面板"
-    title={`搜索命令、切换仓库或分支（${MODIFIER_LABEL}+K）；按 ${MODIFIER_LABEL}+/ 或 ? 查看快捷键`}
+    title={`搜索命令、切换仓库或分支${paletteShortcut ? `（${paletteShortcut}）` : ""}${paletteHelpSuffix}`}
     onclick={() => onPalette()}
   >
     <Icon name="search" size={13} />
     <span class="titlebar-palette-label">搜索或运行命令</span>
-    <kbd aria-hidden="true">{MODIFIER_LABEL} K</kbd>
+    {#if paletteShortcut}<kbd aria-hidden="true">{paletteShortcut}</kbd>{/if}
   </button>
 
   <span class="titlebar-spacer" data-tauri-drag-region aria-hidden="true"></span>
@@ -511,15 +524,15 @@
               <Icon name="download" />
               <span>获取更新<small>下载远程分支与提交，不改本地文件</small></span>
             </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : `拉取（${MODIFIER_LABEL} ⇧ L）`} disabled={disabled} onclick={() => runSync(onPull)}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : pullShortcut ? `拉取（${pullShortcut}）` : "拉取"} disabled={disabled} onclick={() => runSync(onPull)}>
               <Icon name="arrow-down" />
               <span>拉取{behind > 0 ? ` ${behind} 个提交` : ""}<small>能快进就快进；分叉时再选择合并或变基</small></span>
-              <kbd class="menu-key" aria-hidden="true">{MODIFIER_LABEL} ⇧ L</kbd>
+              {#if pullShortcut}<kbd class="menu-key" aria-hidden="true">{pullShortcut}</kbd>{/if}
             </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : `推送（${MODIFIER_LABEL} ⇧ U）`} disabled={disabled} onclick={() => runSync(onPush)}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : pushShortcut ? `推送（${pushShortcut}）` : "推送"} disabled={disabled} onclick={() => runSync(onPush)}>
               <Icon name="arrow-up" />
               <span>推送{ahead > 0 ? ` ${ahead} 个提交` : ""}<small>{pushTarget ? `到 ${pushTarget}，` : ""}不会强行推送</small></span>
-              <kbd class="menu-key" aria-hidden="true">{MODIFIER_LABEL} ⇧ U</kbd>
+              {#if pushShortcut}<kbd class="menu-key" aria-hidden="true">{pushShortcut}</kbd>{/if}
             </button>
             {#if showPending}
               <button

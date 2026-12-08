@@ -215,7 +215,9 @@ describe("分支弹层的同步徽标与不切换的拉取 / 推送", () => {
     expect(mocks.deleteBranch).not.toHaveBeenCalled();
 
     menu = await menuFor("main");
-    expect(within(menu).getByRole("menuitem", { name: "删除分支…" }).getAttribute("aria-disabled")).toBe("true");
+    expect(within(menu).queryByRole("menuitem", { name: "删除分支…" })).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: "重命名…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制分支名" })).toBeTruthy();
   });
 
   it("远程分支有自己的右键菜单：检出、合并、复制、从远程删除走统一确认", async () => {

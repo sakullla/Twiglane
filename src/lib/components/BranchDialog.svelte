@@ -372,6 +372,8 @@
   $effect(() => {
     if (loaded?.key === opened.summary.path || readBlocked) return;
     confirmDelete = null;
+    worktreeHeads = {};
+    worktreeMeta = {};
     void loadBranches();
   });
 
@@ -462,21 +464,20 @@
     void readWorktreeHeads(result.branches);
   }
 
-  /** 读一次占用分支的目录身份与锁定/可清理元数据；失败时按「未知」处理。 */
+  /** 读一次占用分支的目录身份与锁定/可清理元数据；无分支绑定工作区时仍查工作区总览，避免漏掉游离/失效附属工作区。 */
   async function readWorktreeHeads(list: BranchRecord[]) {
     const paths = [...new Set(list.filter((branch) => branch.worktree && !branch.current).map((branch) => branch.worktree as string))];
+    const anchor = opened.summary.path;
     if (paths.length === 0) {
       worktreeHeads = {};
-      worktreeMeta = {};
-      return;
-    }
-    const anchor = opened.summary.path;
-    try {
-      const heads = isRemoteRepositoryKey(anchor) ? await api.linkedWorktreeHeads(anchor, paths) : await api.repoHeads(paths);
-      if (opened.summary.path !== anchor) return;
-      worktreeHeads = Object.fromEntries(heads.map((head) => [head.path, head]));
-    } catch {
-      worktreeHeads = {};
+    } else {
+      try {
+        const heads = isRemoteRepositoryKey(anchor) ? await api.linkedWorktreeHeads(anchor, paths) : await api.repoHeads(paths);
+        if (opened.summary.path !== anchor) return;
+        worktreeHeads = Object.fromEntries(heads.map((head) => [head.path, head]));
+      } catch {
+        worktreeHeads = {};
+      }
     }
     if (isRemoteRepositoryKey(anchor)) {
       if (typeof api.linkedWorktreeOverview === "function") {
@@ -484,20 +485,24 @@
           const overview = await api.linkedWorktreeOverview(anchor);
           if (opened.summary.path !== anchor) return;
           worktreeMeta = Object.fromEntries(
-            overview.items.map((item) => [parseRemoteRepositoryKey(item.path)?.path ?? item.path, item]),
+            (overview?.items ?? []).map((item) => [parseRemoteRepositoryKey(item.path)?.path ?? item.path, item]),
           );
         } catch {
           // 读取远端工作区总览失败不阻断列表展示
         }
+      } else {
+        worktreeMeta = {};
       }
     } else if (typeof api.worktreeOverview === "function") {
       try {
         const overview = await api.worktreeOverview([anchor, ...paths], nextId());
         if (opened.summary.path !== anchor) return;
-        worktreeMeta = Object.fromEntries(overview.items.map((item) => [item.path, item]));
+        worktreeMeta = Object.fromEntries((overview?.items ?? []).map((item) => [item.path, item]));
       } catch {
         // 读取总览失败不阻断列表展示
       }
+    } else {
+      worktreeMeta = {};
     }
   }
 

@@ -627,7 +627,15 @@ describe("T3 StashPanel 行操作收敛与去裸参数人话改写", () => {
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "恢复并保留记录" }));
     await waitFor(() => expect(api.applyStash).toHaveBeenCalledWith("/repo", STASH_OID, 4, 10));
 
-    // 整行右键打开同一份菜单，支持复制哈希与新建分支。
+    // 整行右键打开同一份菜单，Esc 关闭后把焦点归还到该行切换按钮。
+    const toggleBtn = row.querySelector<HTMLButtonElement>(".stash-record-toggle")!;
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    await fireEvent.contextMenu(row, { clientX: 60, clientY: 80 });
+    menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(toggleBtn));
+
+    // 整行右键支持复制哈希与新建分支。
     await fireEvent.contextMenu(row, { clientX: 60, clientY: 80 });
     menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "复制记录哈希" }));

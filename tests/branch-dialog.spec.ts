@@ -1604,7 +1604,7 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     await waitFor(() => expect(unlockWorktree).toHaveBeenCalledWith(remoteRepo, "/srv/wt/locked", 4, 9));
   });
 
-  it("没有附属工作区时不显示清理失效工作区按钮，存在附属工作区时才显示", async () => {
+  it("没有附属工作区时不显示清理失效工作区按钮，仅存在游离或失效附属工作区记录时仍显示入口", async () => {
     branchState.mockResolvedValue({
       generation: 4,
       branches: [
@@ -1613,9 +1613,98 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
       ],
       snapshot: opened.snapshot,
     });
-    render(BranchDialog, { props: { ...props(), branchGroups: false } });
+    worktreeOverview.mockResolvedValueOnce({
+      items: [
+        {
+          path: "/repo",
+          branch: "main",
+          headOid: "a".repeat(40),
+          detached: false,
+          linked: false,
+          missing: false,
+          locked: false,
+          lockReason: null,
+          prunable: false,
+          prunableReason: null,
+        },
+      ],
+    });
+    const plainView = render(BranchDialog, { props: { ...props(), branchGroups: false } });
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
+    await waitFor(() => expect(worktreeOverview).toHaveBeenCalledWith(["/repo"], 9));
+    expect(repoHeads).not.toHaveBeenCalled();
     expect(document.querySelector("[data-worktree-prune]")).toBeNull();
+    plainView.unmount();
+
+    // 仅存在游离 HEAD / 已失效的附属工作区（未绑定任何本地分支）时，仍通过 worktreeOverview 识别并显示「清理失效工作区…」。
+    worktreeOverview.mockResolvedValueOnce({
+      items: [
+        {
+          path: "/repo",
+          branch: "main",
+          headOid: "a".repeat(40),
+          detached: false,
+          linked: false,
+          missing: false,
+          locked: false,
+          lockReason: null,
+          prunable: false,
+          prunableReason: null,
+        },
+        {
+          path: "/wt/detached-stale",
+          branch: null,
+          headOid: "c".repeat(40),
+          detached: true,
+          linked: true,
+          missing: true,
+          locked: false,
+          lockReason: null,
+          prunable: true,
+          prunableReason: "目录不存在",
+        },
+      ],
+    });
+    worktreePrunePreview.mockResolvedValueOnce({
+      generation: 4,
+      entries: [{ path: "/wt/detached-stale", reason: "gitdir file points to non-existent location" }],
+      note: "可清理 1 条记录",
+    });
+
+    const detachedView = render(BranchDialog, { props: { ...props(), branchGroups: false } });
+    await waitFor(() => expect(document.querySelector("[data-worktree-prune]")).toBeTruthy());
+    await fireEvent.click(document.querySelector("[data-worktree-prune]")!);
+    await waitFor(() => expect(worktreePrunePreview).toHaveBeenCalledWith("/repo", 4, 9));
+    expect(document.querySelector("[data-worktree-prune-dialog]")?.textContent).toContain("/wt/detached-stale");
+    detachedView.unmount();
+
+    // SSH 远端仓库在无分支绑定工作区时，同样调用 linkedWorktreeOverview 识别游离/失效附属工作区。
+    const remoteRepo = remoteRepositoryKey("host-1", "/srv/repo");
+    linkedWorktreeOverview.mockResolvedValueOnce({
+      items: [
+        {
+          path: remoteRepositoryKey("host-1", "/srv/wt/detached-stale"),
+          branch: null,
+          headOid: "c".repeat(40),
+          detached: true,
+          linked: true,
+          missing: true,
+          locked: false,
+          lockReason: null,
+          prunable: true,
+          prunableReason: "目录不存在",
+        },
+      ],
+    });
+    render(BranchDialog, {
+      props: {
+        ...props(),
+        opened: { ...opened, summary: { name: "demo", path: remoteRepo } },
+        branchGroups: false,
+      },
+    });
+    await waitFor(() => expect(linkedWorktreeOverview).toHaveBeenCalledWith(remoteRepo));
+    await waitFor(() => expect(document.querySelector("[data-worktree-prune]")).toBeTruthy());
   });
 
   it("R6 游离提交模式去除主标签 --detach 裸参数，并允许输入任意提交 OID 创建工作区", async () => {

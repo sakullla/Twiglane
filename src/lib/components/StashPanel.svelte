@@ -977,7 +977,10 @@
                 class="stash-record"
                 oncontextmenu={(event) => {
                   event.preventDefault();
-                  openRecordMenu(record, { x: event.clientX, y: event.clientY });
+                  const returnEl =
+                    event.currentTarget.querySelector<HTMLElement>(".stash-record-toggle") ??
+                    event.currentTarget.querySelector<HTMLElement>("[data-stash-more]");
+                  openRecordMenu(record, { x: event.clientX, y: event.clientY }, returnEl);
                 }}
               >
                 <button

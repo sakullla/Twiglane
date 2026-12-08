@@ -99,7 +99,7 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("分支右键菜单", () => {
-  it("给出切换、新建、合并、重命名、复制与删除；当前分支不能删也不能合并到自己", async () => {
+  it("给出切换、新建、合并、重命名、复制与删除；当前分支隐藏自指无意义项，仅保留合法操作", async () => {
     setup();
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
     await fireEvent.contextMenu(rowOf("main"), { clientX: 100, clientY: 100 });
@@ -112,8 +112,12 @@ describe("分支右键菜单", () => {
 
     await fireEvent.contextMenu(rowOf("feature/ui"), { clientX: 100, clientY: 100 });
     menu = screen.getByRole("menu");
-    expect(within(menu).getByRole("menuitem", { name: "删除…" }).getAttribute("aria-disabled")).toBe("true");
-    expect(within(menu).getByRole("menuitem", { name: /合并到当前分支/ }).getAttribute("aria-disabled")).toBe("true");
+    expect(within(menu).queryByRole("menuitem", { name: "切换到此分支" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "删除…" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /合并到当前分支/ })).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: "从此分支新建分支…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "重命名…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制分支名" })).toBeTruthy();
   });
 
   it("「⋯」按钮打开同一份菜单；合并交给外壳并预选来源", async () => {
@@ -155,11 +159,11 @@ describe("分支右键菜单", () => {
     expect(onRebaseBranch).toHaveBeenCalledWith("main");
 
     await fireEvent.contextMenu(rowOf("feature/ui"), { clientX: 80, clientY: 120 });
-    const currentItem = within(screen.getByRole("menu")).getByRole("menuitem", { name: "把当前分支变基到此分支…" });
-    expect(currentItem.getAttribute("aria-disabled")).toBe("true");
-    expect(currentItem.getAttribute("title")).toBe("这就是当前分支");
+    const currentMenu = screen.getByRole("menu");
+    expect(within(currentMenu).queryByRole("menuitem", { name: "把当前分支变基到此分支…" })).toBeNull();
+    expect(within(currentMenu).getByRole("menuitem", { name: "从此分支新建分支…" })).toBeTruthy();
 
-    await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await fireEvent.keyDown(currentMenu, { key: "Escape" });
     await fireEvent.contextMenu(rowOf("shared"), { clientX: 80, clientY: 160 });
     // 变基只改写当前分支：基底在别的工作区里检出并不妨碍，所以照常可用。
     const occupied = within(screen.getByRole("menu")).getByRole("menuitem", { name: "把当前分支变基到此分支…" });

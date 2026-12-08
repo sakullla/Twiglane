@@ -12,8 +12,9 @@ use crate::git::command::{
     commit_detail_command, commit_diff_command, commit_header_command, commit_numstat_command,
     commit_object_command, commit_signature_command, delete_branch_command, detach_at_command,
     diff_tree_command, history_details_command, history_log_command, ignored_files_command,
-    line_history_command, local_branch_names_command, ls_tree_entry_command, ref_labels_command,
-    reset_branch_command, rev_parse_command, show_current_branch_command, stash_apply_command,
+    line_history_command, local_branch_names_command, ls_files_command, ls_tree_entry_command,
+    no_index_files_diff_command, ref_labels_command, reset_branch_command, rev_parse_command,
+    show_current_branch_command, stash_apply_command,
     stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
     status_command, switch_command, task_diff_command, unpushed_tips_command,
     verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
@@ -1093,9 +1094,16 @@ pub async fn commit_worktree_file_diff(
     }
     let commit_exists = commit_entry.is_some();
 
-    let (worktree_exists, worktree_size) = inspect_worktree_diff_side(&root, &requested)?;
+    let worktree = inspect_worktree_diff_side(&root, &requested)?;
 
-    if !commit_exists && !worktree_exists {
+    if !commit_exists && worktree.is_nested_repo {
+        return Err(AppError::new(
+            "diff_failed",
+            "目标为嵌套 Git 仓库目录，不支持与历史提交进行单文件工作区对比。",
+        ));
+    }
+
+    if !commit_exists && !worktree.exists {
         let parsed = parse_diff(&[], false)?;
         let mut response = response_from_diff(
             generation,
@@ -1112,43 +1120,153 @@ pub async fn commit_worktree_file_diff(
         return Ok(response);
     }
 
-    let use_no_index = !commit_exists && worktree_exists;
-    let paths = vec![requested.clone()];
-    let (program, args) = task_diff_command(
-        &git.path,
-        &root,
-        &commit_oid,
-        &paths,
-        use_no_index,
-        context,
-        as_text,
-    );
-    let output_limit = capture_limit(backend);
-    let scheduled = backend
-        .scheduler
-        .execute(crate::git::schedule::GitJob {
-            repo_key: repo_key(&root),
-            kind: JobKind::Read,
-            request_id: internal_request_id(),
-            generation,
-            program,
-            args,
-            stdin: None,
-            truncate_stdout: true,
-            output_limit: Some(output_limit),
-            env: Vec::new(),
+    // 若历史提交存在普通文件、当前工作区也存在普通文件，但索引里未跟踪该路径
+    //（例如后续提交删除了该文件，经工作区恢复或重建为未跟踪文件，或 `git rm --cached`），
+    // `git diff <commit> -- <path>` 会忽略未入索引的工作区文件并误报整文件删除；
+    // 此时改为提取历史 blob 到临时文件并用 `--no-index` 与工作区文件直接对比。
+    let mut use_blob_no_index = false;
+    let mut generation = generation;
+    if commit_exists
+        && worktree.is_regular_file
+        && commit_entry.as_ref().is_some_and(|entry| {
+            entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755")
         })
-        .await
-        .map_err(history_limit)?;
-    if diff_failed(&scheduled.output) {
-        return Err(git_failure(
-            "diff_failed",
-            &scheduled.output,
-            "无法读取历史提交与当前工作区的差异，未修改仓库。",
-        ));
+    {
+        let (ls_out, next_gen) = read_output(
+            backend,
+            &root,
+            generation,
+            internal_request_id(),
+            ls_files_command(&git.path, &root, &requested),
+        )
+        .await?;
+        generation = next_gen;
+        if ls_out.exit_code == 0 && ls_out.stdout.is_empty() {
+            use_blob_no_index = true;
+        }
     }
-    let raw = first_file_diff(&scheduled.output.stdout);
-    let truncated = scheduled.output.stdout_truncated || raw.len() != scheduled.output.stdout.len();
+
+    let output_limit = capture_limit(backend);
+    let (raw_bytes, stdout_truncated, generation) = if use_blob_no_index {
+        let entry = commit_entry.as_ref().expect("commit entry verified above");
+        let (blob_prog, blob_args) = cat_blob_command(&git.path, &root, &entry.oid);
+        let blob_sched = backend
+            .scheduler
+            .execute(crate::git::schedule::GitJob {
+                repo_key: repo_key(&root),
+                kind: JobKind::Read,
+                request_id: internal_request_id(),
+                generation,
+                program: blob_prog,
+                args: blob_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: Some(RESTORE_BLOB_MAX_BYTES),
+                env: Vec::new(),
+            })
+            .await
+            .map_err(history_limit)?;
+        if blob_sched.output.exit_code != 0 {
+            return Err(git_failure(
+                "diff_failed",
+                &blob_sched.output,
+                "无法读取历史提交中的文件内容，未修改仓库。",
+            ));
+        }
+        let mut tmp = tempfile::NamedTempFile::new().map_err(|error| {
+            AppError::new(
+                "diff_failed",
+                format!("无法创建对比临时文件：{error}"),
+            )
+        })?;
+        std::io::Write::write_all(&mut tmp, &blob_sched.output.stdout).map_err(|error| {
+            AppError::new(
+                "diff_failed",
+                format!("无法写入对比临时文件：{error}"),
+            )
+        })?;
+        let worktree_abs = root.join(&requested);
+        let (program, args) = no_index_files_diff_command(
+            &git.path,
+            &root,
+            tmp.path(),
+            &worktree_abs,
+            context,
+            as_text,
+        );
+        let scheduled = backend
+            .scheduler
+            .execute(crate::git::schedule::GitJob {
+                repo_key: repo_key(&root),
+                kind: JobKind::Read,
+                request_id: internal_request_id(),
+                generation: blob_sched.generation,
+                program,
+                args,
+                stdin: None,
+                truncate_stdout: true,
+                output_limit: Some(output_limit),
+                env: Vec::new(),
+            })
+            .await
+            .map_err(history_limit)?;
+        drop(tmp);
+        if diff_failed(&scheduled.output) {
+            return Err(git_failure(
+                "diff_failed",
+                &scheduled.output,
+                "无法读取历史提交与当前工作区的差异，未修改仓库。",
+            ));
+        }
+        let normalized = normalize_no_index_diff_headers(&scheduled.output.stdout, &display);
+        (
+            normalized,
+            scheduled.output.stdout_truncated,
+            scheduled.generation,
+        )
+    } else {
+        let use_no_index = !commit_exists && worktree.exists;
+        let paths = vec![requested.clone()];
+        let (program, args) = task_diff_command(
+            &git.path,
+            &root,
+            &commit_oid,
+            &paths,
+            use_no_index,
+            context,
+            as_text,
+        );
+        let scheduled = backend
+            .scheduler
+            .execute(crate::git::schedule::GitJob {
+                repo_key: repo_key(&root),
+                kind: JobKind::Read,
+                request_id: internal_request_id(),
+                generation,
+                program,
+                args,
+                stdin: None,
+                truncate_stdout: true,
+                output_limit: Some(output_limit),
+                env: Vec::new(),
+            })
+            .await
+            .map_err(history_limit)?;
+        if diff_failed(&scheduled.output) {
+            return Err(git_failure(
+                "diff_failed",
+                &scheduled.output,
+                "无法读取历史提交与当前工作区的差异，未修改仓库。",
+            ));
+        }
+        (
+            scheduled.output.stdout,
+            scheduled.output.stdout_truncated,
+            scheduled.generation,
+        )
+    };
+    let raw = first_file_diff(&raw_bytes);
+    let truncated = stdout_truncated || raw.len() != raw_bytes.len();
     let parsed = if as_text {
         crate::git::patch::parse_diff_as_text(raw, truncated)?
     } else {
@@ -1160,7 +1278,7 @@ pub async fn commit_worktree_file_diff(
                 let (size_out, _) = read_output(
                     backend,
                     &root,
-                    scheduled.generation,
+                    generation,
                     internal_request_id(),
                     cat_file_size_command(&git.path, &root, &entry.oid),
                 )
@@ -1176,12 +1294,12 @@ pub async fn commit_worktree_file_diff(
             }
             None => None,
         };
-        (old_size, worktree_size)
+        (old_size, worktree.size)
     } else {
         (None, None)
     };
     let mut response = response_from_diff(
-        scheduled.generation,
+        generation,
         &display,
         false,
         &parsed,
@@ -1192,9 +1310,9 @@ pub async fn commit_worktree_file_diff(
         limit,
     )?;
     if raw.is_empty() {
-        response.summary = if commit_exists && worktree_exists {
+        response.summary = if commit_exists && worktree.exists {
             "所选历史提交与当前工作区内容一致。".to_string()
-        } else if !commit_exists && worktree_exists {
+        } else if !commit_exists && worktree.exists {
             "所选历史提交中不存在该文件，当前工作区为空文件。".to_string()
         } else {
             "所选历史提交存在该文件，但当前工作区中已不存在。".to_string()
@@ -1207,7 +1325,7 @@ pub async fn commit_worktree_file_diff(
                 revision: commit_oid.clone(),
                 path: display.clone(),
             }),
-            new: worktree_exists.then(|| crate::git::preview::PreviewSource {
+            new: worktree.exists.then(|| crate::git::preview::PreviewSource {
                 revision: "worktree".into(),
                 path: display.clone(),
             }),
@@ -1220,7 +1338,7 @@ pub async fn commit_worktree_file_diff(
                 revision: commit_oid,
                 path: display.clone(),
             }),
-            new: worktree_exists.then(|| crate::git::preview::PreviewSource {
+            new: worktree.exists.then(|| crate::git::preview::PreviewSource {
                 revision: "worktree".into(),
                 path: display,
             }),
@@ -1229,7 +1347,63 @@ pub async fn commit_worktree_file_diff(
     Ok(response)
 }
 
-fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<(bool, Option<u64>), AppError> {
+#[derive(Debug, Clone, Copy, Default)]
+struct WorktreeDiffSide {
+    exists: bool,
+    is_regular_file: bool,
+    is_nested_repo: bool,
+    size: Option<u64>,
+}
+
+fn normalize_no_index_diff_headers(raw: &[u8], display: &str) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len() + display.len() * 4);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let next_nl = raw[offset..].iter().position(|&byte| byte == b'\n');
+        let line_end = match next_nl {
+            Some(rel) => offset + rel + 1,
+            None => raw.len(),
+        };
+        let line = &raw[offset..line_end];
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let has_nl = line.ends_with(b"\n");
+        if trimmed.starts_with(b"@@") {
+            out.extend_from_slice(&raw[offset..]);
+            break;
+        } else if trimmed.starts_with(b"diff --git ") {
+            out.extend_from_slice(format!("diff --git a/{display} b/{display}").as_bytes());
+            if has_nl {
+                out.push(b'\n');
+            }
+        } else if trimmed.starts_with(b"--- ") {
+            out.extend_from_slice(format!("--- a/{display}").as_bytes());
+            if has_nl {
+                out.push(b'\n');
+            }
+        } else if trimmed.starts_with(b"+++ ") {
+            out.extend_from_slice(format!("+++ b/{display}").as_bytes());
+            if has_nl {
+                out.push(b'\n');
+            }
+        } else if trimmed.starts_with(b"Binary files ") && trimmed.ends_with(b" differ") {
+            out.extend_from_slice(
+                format!("Binary files a/{display} and b/{display} differ").as_bytes(),
+            );
+            if has_nl {
+                out.push(b'\n');
+            }
+        } else {
+            out.extend_from_slice(line);
+        }
+        offset = line_end;
+    }
+    out
+}
+
+fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<WorktreeDiffSide, AppError> {
     let mut current = root.to_path_buf();
     let components: Vec<_> = relative.components().collect();
     for component in &components[..components.len().saturating_sub(1)] {
@@ -1242,7 +1416,9 @@ fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<(bool, Opt
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok((false, None)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(WorktreeDiffSide::default());
+            }
             Err(error) => {
                 return Err(AppError::new(
                     "path_unreadable",
@@ -1253,17 +1429,32 @@ fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<(bool, Opt
     }
     let target = root.join(relative);
     match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_file() => Ok((true, Some(meta.len()))),
-        Ok(meta) if meta.file_type().is_symlink() => Ok((true, None)),
+        Ok(meta) if meta.is_file() => Ok(WorktreeDiffSide {
+            exists: true,
+            is_regular_file: true,
+            is_nested_repo: false,
+            size: Some(meta.len()),
+        }),
+        Ok(meta) if meta.file_type().is_symlink() => Ok(WorktreeDiffSide {
+            exists: true,
+            is_regular_file: false,
+            is_nested_repo: false,
+            size: None,
+        }),
         Ok(meta) if meta.is_dir() => {
             if target.join(".git").symlink_metadata().is_ok() {
-                Ok((true, None))
+                Ok(WorktreeDiffSide {
+                    exists: true,
+                    is_regular_file: false,
+                    is_nested_repo: true,
+                    size: None,
+                })
             } else {
-                Ok((false, None))
+                Ok(WorktreeDiffSide::default())
             }
         }
-        Ok(_) => Ok((false, None)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok((false, None)),
+        Ok(_) => Ok(WorktreeDiffSide::default()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(WorktreeDiffSide::default()),
         Err(error) => Err(AppError::new(
             "path_unreadable",
             format!("无法读取工作区文件状态：{error}"),
@@ -8268,5 +8459,106 @@ mod tests {
         assert_eq!(both_missing.deletions, 0);
         assert!(both_missing.lines.is_empty());
         assert!(both_missing.summary.contains("均不存在"));
+
+        // 5. Leading-dash untracked filename works safely with `--` separator in `--no-index`.
+        fs::write(root.join("-dash.txt"), "leading dash\n").unwrap();
+        let dash_diff = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "-dash.txt",
+            opened.generation,
+            6,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dash_diff.additions, 1);
+        assert_eq!(dash_diff.deletions, 0);
+
+        // 6. Nested git repository directory not in commit is cleanly rejected (not misreported as empty file).
+        let nested = root.join("nested-sub");
+        fs::create_dir_all(&nested).unwrap();
+        git_out(&nested, &["init", "-b", "main"]);
+        let nested_err = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "nested-sub",
+            opened.generation,
+            7,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(nested_err.code, "diff_failed");
+
+        // 7. File present in c1, deleted in c2 (so NOT in index/HEAD), then restored to worktree
+        // via R2 worktree-only restore or recreated untracked: must compare real content instead
+        // of falsely reporting deleted file.
+        git_out(&root, &["rm", "-f", "doc.txt"]);
+        git_out(&root, &["commit", "-m", "delete doc.txt"]);
+        let restored = restore_commit_file(
+            &backend,
+            &path,
+            &c1,
+            None,
+            "at",
+            "doc.txt",
+            opened.generation,
+            8,
+        )
+        .await
+        .unwrap();
+        assert!(
+            git_out(&root, &["ls-files", "--", "doc.txt"]).is_empty(),
+            "doc.txt must remain unindexed after worktree-only restore"
+        );
+        let identical_unindexed = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "doc.txt",
+            restored.generation,
+            9,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(identical_unindexed.additions, 0);
+        assert_eq!(identical_unindexed.deletions, 0);
+        assert!(identical_unindexed.lines.is_empty());
+        assert!(identical_unindexed.summary.contains("一致"));
+
+        fs::write(root.join("doc.txt"), "line 1\nline 2 recreated\n").unwrap();
+        let modified_unindexed = commit_worktree_file_diff(
+            &backend,
+            &path,
+            &c1,
+            "doc.txt",
+            restored.generation,
+            10,
+            0,
+            200,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(modified_unindexed.additions, 1);
+        assert_eq!(modified_unindexed.deletions, 1);
+        assert!(modified_unindexed
+            .lines
+            .iter()
+            .any(|l| l.text.contains("line 2 recreated")));
     }
 }

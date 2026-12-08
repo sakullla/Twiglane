@@ -818,6 +818,20 @@ async fn bisect_mark_in_guard(
             c_locale_env(),
         )
         .await?;
+    if marked.exit_code == 2 {
+        let lower = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&marked.stderr),
+            String::from_utf8_lossy(&marked.stdout)
+        )
+        .to_ascii_lowercase();
+        if lower.contains("only 'skip'ped commits left")
+            || lower.contains("only skipped commits left")
+            || lower.contains("cannot bisect more")
+        {
+            return Ok(None);
+        }
+    }
     if marked.exit_code != 0 {
         let lower = format!(
             "{}\n{}",
@@ -1215,5 +1229,51 @@ mod tests {
             .await
             .unwrap();
         assert!(!state.active);
+    }
+
+    #[tokio::test]
+    async fn bisect_mark_handles_exit_code_2_when_only_skipped_commits_remain() {
+        let fixture = git_fixture("bisect-only-skipped");
+        let repo = fixture.repo("repo");
+        // 3 linear commits: c1 (good), c2 (only candidate), c3 (bad).
+        let oids = init_linear_commits(&repo, 3);
+        let backend = fixture.backend();
+        let opened = open_repository(&backend, repo.to_str().unwrap(), 1)
+            .await
+            .unwrap();
+
+        let started = bisect_start(
+            &backend,
+            repo.to_str().unwrap(),
+            &oids[2],
+            &oids[0],
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.bisect_state.current_oid.as_deref(), Some(oids[1].as_str()));
+
+        // Skipping the sole remaining candidate makes Git exit with code 2 and write
+        // `# only skipped commits left to test` to BISECT_LOG. bisect_mark must succeed
+        // and return the refreshed BisectActionResult instead of failing.
+        let skipped = bisect_mark(
+            &backend,
+            repo.to_str().unwrap(),
+            "skip",
+            None,
+            started.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(skipped.bisect_state.active);
+        assert!(skipped.bisect_state.culprit_oid.is_none());
+        assert!(skipped.bisect_state.skip_oids.contains(&oids[1]));
+        assert!(
+            skipped.bisect_state.status_note.contains("跳过"),
+            "expected only-skipped status note, got: {}",
+            skipped.bisect_state.status_note
+        );
     }
 }

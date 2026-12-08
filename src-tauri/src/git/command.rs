@@ -254,6 +254,7 @@ fn diff_command(
         args.push(OsString::from(revision));
     }
     if untracked {
+        args.push(OsString::from("--"));
         args.push(OsString::from(null_device()));
         if let Some(path) = paths.first() {
             args.push(path.as_os_str().to_os_string());
@@ -264,6 +265,35 @@ fn diff_command(
             args.push(path.as_os_str().to_os_string());
         }
     }
+    (git.to_path_buf(), args)
+}
+
+/// R2：无索引两文件对比（`git diff --no-index -- <old_path> <new_path>`），用于历史提交有该文件、
+/// 当前工作区也有该文件但路径未在索引中跟踪的场景（如删除后经工作区恢复或重建未跟踪文件）。
+#[allow(dead_code)]
+pub fn no_index_files_diff_command(
+    git: &Path,
+    root: &Path,
+    old_path: &Path,
+    new_path: &Path,
+    context: u32,
+    as_text: bool,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.push(OsString::from("diff"));
+    if as_text {
+        args.push(OsString::from("--text"));
+    }
+    args.extend([
+        OsString::from("--no-index"),
+        OsString::from("--no-color"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from(format!("--unified={context}")),
+        OsString::from("--"),
+        old_path.as_os_str().to_os_string(),
+        new_path.as_os_str().to_os_string(),
+    ]);
     (git.to_path_buf(), args)
 }
 

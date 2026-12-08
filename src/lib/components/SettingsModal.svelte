@@ -176,7 +176,7 @@
   let externalToolsSection = $state<HTMLElement | null>(null);
   let shortcutsSection = $state<HTMLElement | null>(null);
 
-  /* ---- 分区导航：左侧目录 + 右侧单页滚动；搜索按关键词收窄分区 ---- */
+  /* ---- 分区导航：左侧三组目录 + 聚焦单分区视图；搜索时跨分区聚合展示 ---- */
 
   type SectionId =
     | "appearance"
@@ -189,18 +189,26 @@
     | "remote"
     | "runtime"
     | "update";
+  type NavGroupId = "general" | "repo" | "environment";
   type SettingsIconName = IconName | "sliders" | "external-link";
-  const SECTIONS: { id: SectionId; label: string; icon: SettingsIconName; keywords: string }[] = [
-    { id: "appearance", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
-    { id: "shortcuts", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
-    { id: "repository", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
-    { id: "git-config", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase local global" },
-    { id: "external-tools", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
-    { id: "change-request", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
-    { id: "terminal", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
-    { id: "remote", label: "远程 SSH", icon: "cloud", keywords: "远程 SSH 主机 密钥 密码 ssh-agent 远端组件 连接" },
-    { id: "runtime", label: "运行环境", icon: "code", keywords: "运行环境 Git 版本 检测 路径 WebView2 安装 诊断" },
-    { id: "update", label: "应用更新", icon: "download", keywords: "应用更新 版本 检查更新 下载 安装 update" },
+
+  const NAV_GROUPS: readonly { id: NavGroupId; label: string }[] = [
+    { id: "general", label: "通用" },
+    { id: "repo", label: "仓库与 Git" },
+    { id: "environment", label: "集成与环境" },
+  ];
+
+  const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
+    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
+    { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
+    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
+    { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase local global" },
+    { id: "external-tools", group: "repo", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
+    { id: "change-request", group: "environment", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
+    { id: "terminal", group: "environment", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
+    { id: "remote", group: "environment", label: "远程 SSH", icon: "cloud", keywords: "远程 SSH 主机 密钥 密码 ssh-agent 远端组件 连接" },
+    { id: "runtime", group: "environment", label: "运行环境", icon: "code", keywords: "运行环境 Git 版本 检测 路径 WebView2 安装 诊断" },
+    { id: "update", group: "environment", label: "应用更新", icon: "download", keywords: "应用更新 版本 检查更新 下载 安装 update" },
   ];
 
   let search = $state("");
@@ -212,6 +220,17 @@
     return entry === "changeRequest" ? "change-request" : "appearance";
   }
   let activeSection = $state<SectionId>(untrack(() => sectionIdOf(section)));
+  let lastPropSection = untrack(() => section);
+  $effect(() => {
+    const incoming = section;
+    if (incoming !== lastPropSection) {
+      lastPropSection = incoming;
+      search = "";
+      activeSection = sectionIdOf(incoming);
+    }
+  });
+
+  let isSearching = $derived(search.trim().length > 0);
   let visibleSections = $derived.by(() => {
     const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return new Set(SECTIONS.map((item) => item.id));
@@ -223,50 +242,37 @@
     );
   });
 
+  function isSectionShown(id: SectionId): boolean {
+    return isSearching ? visibleSections.has(id) : activeSection === id;
+  }
+
   function sectionNode(id: SectionId): HTMLElement | null {
     return scroller?.querySelector<HTMLElement>(`[data-settings-section="${id}"]`) ?? null;
   }
 
-  /** 点目录：滚到分区顶部（不用 scrollIntoView，避免整个弹窗跟着滚）。 */
-  /** 点目录后的平滑滚动期间不让滚动监听改写高亮，否则滚到底时会跳到最后一个分区。 */
-  let spyPausedUntil = 0;
-
-  function goTo(id: SectionId) {
+  /** 切换当前聚焦分区；搜索态下同时滚动定位到目标分区。 */
+  async function selectSection(id: SectionId) {
     activeSection = id;
-    spyPausedUntil = Date.now() + 800;
-    const node = sectionNode(id);
-    if (!scroller || !node) return;
-    const top = node.offsetTop - scroller.offsetTop - 12;
-    if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-    else scroller.scrollTop = Math.max(0, top);
+    await tick();
+    if (!scroller) return;
+    if (isSearching) {
+      const node = sectionNode(id);
+      if (!node) return;
+      const top = node.offsetTop - scroller.offsetTop - 12;
+      if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      else scroller.scrollTop = Math.max(0, top);
+      return;
+    }
+    if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
+    else scroller.scrollTop = 0;
   }
 
-  /** 滚动时高亮当前分区：取顶端已经越过视口上沿的最后一个分区。 */
-  function spy() {
-    if (!scroller || Date.now() < spyPausedUntil) return;
-    const limit = scroller.scrollTop + scroller.offsetTop + 48;
-    let current: SectionId | null = null;
-    for (const item of SECTIONS) {
-      if (!visibleSections.has(item.id)) continue;
-      const node = sectionNode(item.id);
-      if (!node) continue;
-      if (node.offsetTop <= limit || current === null) current = item.id;
-    }
-    // 滚到底时最后一个分区可能永远越不过上沿：直接认它。
-    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
-      const last = [...SECTIONS].reverse().find((item) => visibleSections.has(item.id));
-      if (last) current = last.id;
-    }
-    if (current) activeSection = current;
+  function clearSearch() {
+    search = "";
+    if (!scroller) return;
+    if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
+    else scroller.scrollTop = 0;
   }
-
-  $effect(() => {
-    void visibleSections;
-    if (!visibleSections.has(activeSection)) {
-      const first = SECTIONS.find((item) => visibleSections.has(item.id));
-      if (first) activeSection = first.id;
-    }
-  });
 
   /* ---- 合并请求：记住的自建 GitLab 实例 ---- */
 
@@ -868,59 +874,59 @@
   }
 
   const GIT_CONFIG_FIELDS: readonly GitConfigFieldSpec[] = [
-    { key: "user.name", group: "身份", label: "提交作者名", hint: "写入新提交的作者与提交者名称（user.name）", control: "text", placeholder: "例如 Alice" },
-    { key: "user.email", group: "身份", label: "提交邮箱", hint: "写入新提交的联系邮箱（user.email）", control: "text", placeholder: "例如 alice@example.com" },
+    { key: "user.name", group: "身份", label: "提交作者名", hint: "写入新提交的作者与提交者名称", control: "text", placeholder: "例如 Alice" },
+    { key: "user.email", group: "身份", label: "提交邮箱", hint: "写入新提交的联系邮箱", control: "text", placeholder: "例如 alice@example.com" },
     {
       key: "commit.gpgsign",
       group: "提交与签名",
       label: "默认签名提交",
-      hint: "是否在提交时默认启用签名（commit.gpgsign）",
+      hint: "是否在提交时默认启用签名",
       control: "select",
       options: [
         { value: "", label: "未设置" },
-        { value: "true", label: "true（默认签名）" },
-        { value: "false", label: "false（默认不签名）" },
+        { value: "true", label: "开启（默认签名）" },
+        { value: "false", label: "关闭（默认不签名）" },
       ],
     },
     {
       key: "gpg.format",
       group: "提交与签名",
       label: "签名格式",
-      hint: "Git 签名后端格式（gpg.format）",
+      hint: "提交签名使用的密钥格式",
       control: "select",
       options: [
-        { value: "", label: "未设置（默认 openpgp）" },
-        { value: "openpgp", label: "openpgp（GPG）" },
-        { value: "ssh", label: "ssh（SSH 密钥）" },
-        { value: "x509", label: "x509（S/MIME）" },
+        { value: "", label: "未设置（默认 GPG）" },
+        { value: "openpgp", label: "GPG（openpgp）" },
+        { value: "ssh", label: "SSH 密钥（ssh）" },
+        { value: "x509", label: "S/MIME（x509）" },
       ],
     },
-    { key: "user.signingkey", group: "提交与签名", label: "签名密钥", hint: "GPG 密钥指纹或 SSH 公钥路径（user.signingkey）", control: "text", placeholder: "例如 ~/.ssh/id_ed25519.pub 或密钥指纹" },
-    { key: "commit.template", group: "提交与签名", label: "提交说明模板", hint: "提交框为空时自动预填的模板文件路径（commit.template）", control: "path", placeholder: "模板文件路径（≤ 64 KiB）" },
+    { key: "user.signingkey", group: "提交与签名", label: "签名密钥", hint: "GPG 密钥指纹或 SSH 公钥路径", control: "text", placeholder: "例如 ~/.ssh/id_ed25519.pub 或密钥指纹" },
+    { key: "commit.template", group: "提交与签名", label: "提交说明模板", hint: "提交框为空时自动载入的模板文件路径", control: "path", placeholder: "模板文件路径（≤ 64 KiB）" },
     {
       key: "core.autocrlf",
       group: "换行与同步",
       label: "换行符转换",
-      hint: "检出与提交时的 CRLF/LF 转换策略（core.autocrlf）",
+      hint: "检出与提交时的 CRLF/LF 转换策略",
       control: "select",
       options: [
         { value: "", label: "未设置" },
-        { value: "true", label: "true（Windows 推荐）" },
-        { value: "input", label: "input（macOS / Linux 推荐）" },
-        { value: "false", label: "false（保持原样）" },
+        { value: "true", label: "自动转换（Windows 推荐）" },
+        { value: "input", label: "仅提交时转为 LF（macOS / Linux 推荐）" },
+        { value: "false", label: "保持原样（不转换）" },
       ],
     },
     {
       key: "pull.rebase",
       group: "换行与同步",
       label: "拉取整合策略",
-      hint: "执行 git pull 时的默认整合方式（pull.rebase）",
+      hint: "拉取远程更新时的默认整合方式",
       control: "select",
       options: [
         { value: "", label: "未设置" },
-        { value: "false", label: "false（合并 merge）" },
-        { value: "true", label: "true（变基 rebase）" },
-        { value: "merges", label: "merges（保留合并节点变基）" },
+        { value: "false", label: "合并（merge）" },
+        { value: "true", label: "变基（rebase）" },
+        { value: "merges", label: "保留合并节点变基（merges）" },
       ],
     },
   ];
@@ -1047,7 +1053,7 @@
       clearGitConfigDraft(scope, key);
       gitConfigMessage = {
         tone: "info",
-        text: `已保存 ${key}（${scope === "local" ? "当前仓库 --local" : "全局用户 --global"}）。`,
+        text: `已保存 ${key}（${scope === "local" ? "当前仓库" : "全局用户"}）。`,
       };
     } catch (error) {
       // 保存失败保留草稿，就地展示错误原因。
@@ -1100,7 +1106,7 @@
   }[] = [
     { kind: "editor", label: "外部编辑器", hint: "从标题栏、文件树或差异区打开仓库并定位行号", placeholders: ["{repo}", "{file}", "{line}", "{col}"] },
     { kind: "terminal", label: "外部终端", hint: "在本地仓库根目录启动独立本机终端", placeholders: ["{repo}"] },
-    { kind: "diffTool", label: "外部 Diff 工具", hint: "通过受控只读临时文件对比改动前后版本", placeholders: ["{repo}", "{local}", "{remote}", "{base}"] },
+    { kind: "diffTool", label: "外部 Diff 工具", hint: "在外部对比工具中查看改动前后差异", placeholders: ["{repo}", "{local}", "{remote}", "{base}"] },
     { kind: "mergeTool", label: "外部 Merge 工具", hint: "使用外部三方合并工具处理冲突并回写工作区", placeholders: ["{repo}", "{local}", "{remote}", "{base}", "{merged}"] },
   ];
 
@@ -1472,8 +1478,8 @@
   onClose={onClose}
 >
   <div class="st-shell">
-    <nav class="st-nav" aria-label="设置分区">
-      <label class="st-search">
+    <aside class="st-nav">
+      <div class="st-search">
         <Icon name="search" size={13} />
         <input
           type="search"
@@ -1485,46 +1491,72 @@
           onkeydown={(event) => {
             if (event.key === "Escape" && search) {
               event.stopPropagation();
-              search = "";
+              clearSearch();
             }
           }}
         />
-      </label>
-      <div class="st-nav-list">
-        {#each SECTIONS as item (item.id)}
-          {#if visibleSections.has(item.id)}
-            <button
-              type="button"
-              class="st-nav-item"
-              aria-current={activeSection === item.id ? "true" : undefined}
-              data-settings-nav={item.id}
-              onclick={() => goTo(item.id)}
-            >
-              <span class="st-nav-icon"><Icon name={item.icon} size={14} /></span>
-              <span class="st-nav-label">{item.label}</span>
-              {#if item.id === "update" && updateOffer}
-                <span class="st-nav-dot" aria-hidden="true"></span>
-              {:else if item.id === "runtime" && (gitStatus.tone === "danger" || gitStatus.tone === "warn")}
-                <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
-              {:else if item.id === "remote" && ssh.enabled}
-                <span class="st-nav-meta" aria-hidden="true">开</span>
-              {:else if item.id === "shortcuts" && anyCustomShortcuts}
-                <span class="st-nav-dot" aria-hidden="true"></span>
-              {/if}
-            </button>
+        {#if search}
+          <button
+            type="button"
+            class="st-search-clear"
+            aria-label="清空搜索"
+            title="清空搜索"
+            data-settings-search-clear
+            onclick={clearSearch}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        {/if}
+      </div>
+      <nav class="st-nav-list" aria-label="设置分区">
+        {#each NAV_GROUPS as group (group.id)}
+          {@const groupItems = SECTIONS.filter((item) => item.group === group.id && visibleSections.has(item.id))}
+          {#if groupItems.length > 0}
+            <div class="st-nav-group" role="group" aria-label={group.label} data-settings-nav-group={group.id}>
+              <div class="st-nav-group-label" aria-hidden="true">{group.label}</div>
+              {#each groupItems as item (item.id)}
+                <button
+                  type="button"
+                  class="st-nav-item"
+                  aria-current={activeSection === item.id ? "true" : undefined}
+                  data-settings-nav={item.id}
+                  title={item.label}
+                  onclick={() => void selectSection(item.id)}
+                >
+                  <span class="st-nav-icon"><Icon name={item.icon} size={14} /></span>
+                  <span class="st-nav-label">{item.label}</span>
+                  {#if item.id === "update" && updateOffer}
+                    <span class="st-nav-dot" aria-hidden="true"></span>
+                  {:else if item.id === "runtime" && (gitStatus.tone === "danger" || gitStatus.tone === "warn")}
+                    <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
+                  {:else if item.id === "remote" && ssh.enabled}
+                    <span class="st-nav-meta" aria-hidden="true">开</span>
+                  {:else if item.id === "shortcuts" && anyCustomShortcuts}
+                    <span class="st-nav-dot" aria-hidden="true"></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
           {/if}
         {/each}
         {#if visibleSections.size === 0}
           <p class="st-nav-empty">没有匹配「{search.trim()}」的设置</p>
         {/if}
-      </div>
+      </nav>
       <div class="st-nav-foot">
         <span>Twiglane{updateVersionText ? ` ${updateVersionText}` : ""}</span>
       </div>
-    </nav>
+    </aside>
 
-    <div class="st-content" bind:this={scroller} onscroll={spy}>
-      <section class="settings-section" data-settings-section="appearance" hidden={!visibleSections.has("appearance")} aria-labelledby="settings-appearance-title">
+    <div class="st-content" bind:this={scroller}>
+      {#if isSearching && visibleSections.size > 0}
+        <div class="st-search-banner" role="status" data-settings-search-banner>
+          <span>搜索「<strong>{search.trim()}</strong>」· 匹配 {visibleSections.size} 个分区</span>
+          <button type="button" class="btn btn-ghost btn-sm" data-settings-clear onclick={clearSearch}>清空搜索</button>
+        </div>
+      {/if}
+
+      <section class="settings-section" data-settings-section="appearance" hidden={!isSectionShown("appearance")} aria-labelledby="settings-appearance-title">
         {@render sectionHead("appearance", "主题与代码显示。")}
         <div class="settings-group">
           <div class="settings-row">
@@ -1536,7 +1568,7 @@
                   aria-pressed={theme === option.id}
                   title={disabled ? BUSY_REASON : undefined}
                   disabled={disabled}
-                  data-autofocus={index === 0 && !section ? "" : undefined}
+                  data-autofocus={index === 0 && (!section || section === "appearance") ? "" : undefined}
                   onclick={() => onTheme(option.id)}
                 >
                   <Icon name={option.icon} size={13} />{option.label}
@@ -1593,7 +1625,7 @@
       <section
         class="settings-section"
         data-settings-section="shortcuts"
-        hidden={!visibleSections.has("shortcuts")}
+        hidden={!isSectionShown("shortcuts")}
         aria-labelledby="settings-shortcuts-title"
         tabindex="-1"
         data-autofocus={section === "shortcuts" ? "" : undefined}
@@ -1835,7 +1867,7 @@
         </div>
       </section>
 
-      <section class="settings-section" data-settings-section="repository" hidden={!visibleSections.has("repository")} aria-labelledby="settings-repository-title">
+      <section class="settings-section" data-settings-section="repository" hidden={!isSectionShown("repository")} aria-labelledby="settings-repository-title">
         {@render sectionHead("repository", "拉取方式与左栏的显示。")}
         <div class="settings-group">
           <div class="settings-row">
@@ -1891,24 +1923,24 @@
       <section
         class="settings-section"
         data-settings-section="git-config"
-        hidden={!visibleSections.has("git-config")}
+        hidden={!isSectionShown("git-config")}
         aria-labelledby="settings-git-config-title"
         tabindex="-1"
         data-autofocus={section === "gitConfig" ? "" : undefined}
         bind:this={gitConfigSection}
       >
-        {@render sectionHead("git-config", "可视化查看与编辑常用 Git 白名单配置（通过参数数组调用 git config，不触及凭据项）。")}
+        {@render sectionHead("git-config", "查看并管理常用的 Git 身份、签名、模板与同步配置，仅修改这里列出的常用项。")}
         <div class="settings-group" data-git-config-panel>
           <div class="settings-row">
             <span class="settings-label">
               配置作用域
               <small>
                 {#if !gitConfigHasRepo}
-                  未打开仓库，当前仅可管理全局用户（--global）配置
+                  未打开仓库，当前仅可管理全局用户配置
                 {:else if isRemoteRepo}
-                  当前为 SSH 远端仓库：修改将作用于远端仓库（--local）或远端用户（--global）配置
+                  当前为 SSH 远端仓库：修改将作用于远端仓库或远端用户的 Git 配置
                 {:else}
-                  切换查看当前仓库（--local）或全局用户（--global）配置
+                  在当前仓库与全局用户配置之间切换查看和编辑
                 {/if}
               </small>
             </span>
@@ -1919,7 +1951,7 @@
                   data-git-config-scope="local"
                   aria-pressed={gitConfigScope === "local"}
                   disabled={!gitConfigHasRepo || gitConfigBusyKey !== null}
-                  title={!gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : "编辑当前仓库（--local）配置"}
+                  title={!gitConfigHasRepo ? "先打开一个仓库才能编辑当前仓库配置" : "编辑当前仓库配置（--local）"}
                   onclick={() => (gitConfigScope = "local")}
                 >当前仓库</button>
                 <button
@@ -1927,7 +1959,7 @@
                   data-git-config-scope="global"
                   aria-pressed={gitConfigScope === "global"}
                   disabled={gitConfigBusyKey !== null}
-                  title="编辑全局用户（--global）配置"
+                  title="编辑全局用户配置（--global）"
                   onclick={() => (gitConfigScope = "global")}
                 >全局用户</button>
               </div>
@@ -1953,7 +1985,7 @@
         {/if}
 
         {#if !gitConfigSupported}
-          <p class="settings-empty">当前环境不支持可视化管理 Git 配置。</p>
+          <p class="settings-empty">当前环境不支持管理 Git 配置。</p>
         {:else}
           {#each GIT_CONFIG_GROUPS as groupName (groupName)}
             <div class="settings-subhead">
@@ -2059,7 +2091,7 @@
       <section
         class="settings-section"
         data-settings-section="external-tools"
-        hidden={!visibleSections.has("external-tools")}
+        hidden={!isSectionShown("external-tools")}
         aria-labelledby="settings-external-tools-title"
         tabindex="-1"
         data-autofocus={section === "externalTools" ? "" : undefined}
@@ -2069,21 +2101,21 @@
         <div class="settings-group" data-external-tools-panel>
           <div class="settings-row">
             <span class="settings-label">
-              仅支持本地仓库（零 shell 启动）
-              <small>外部工具严格以纯参数数组与白名单占位符启动本机进程，不支持自由 shell 片段；SSH 远端仓库下所有外部工具入口均为禁用态。</small>
+              自动探测本机常用工具
+              <small>仅适用于本地仓库，SSH 远端仓库下相关入口不可用；可直接探测常见编辑器与对比工具，或手动指定程序路径。</small>
             </span>
             <button
               type="button"
               class="btn btn-secondary btn-sm"
               data-external-tools-detect
-              title={typeof api.detectExternalTools !== "function" ? "当前环境不支持探测本机外部工具" : externalDetecting ? "正在探测本机已安装工具" : externalSaving ? BUSY_REASON : "只读探测本机常见已安装外部工具"}
+              title={typeof api.detectExternalTools !== "function" ? "当前环境不支持探测本机外部工具" : externalDetecting ? "正在探测本机已安装工具" : externalSaving ? BUSY_REASON : "自动查找本机已安装的常用外部工具"}
               disabled={externalDetecting || externalSaving || typeof api.detectExternalTools !== "function"}
               onclick={() => void runDetectExternalTools()}
             ><Icon name="search" size={12} />{externalDetecting ? "探测中…" : "自动探测本机工具"}</button>
           </div>
           {#if isRemoteRepo}
             <p class="settings-inline-note error" role="status" data-external-tools-remote-note>
-              <Icon name="alert" size={13} />外部本机工具仅支持本地仓库；当前为 SSH 远端仓库，执行入口已灰显禁用。
+              <Icon name="alert" size={13} />外部本机工具仅支持本地仓库；当前为 SSH 远端仓库，相关入口已禁用。
             </p>
           {/if}
         </div>
@@ -2140,7 +2172,7 @@
                   autocomplete="off"
                   spellcheck="false"
                   aria-label={`${meta.label}可执行文件路径`}
-                  placeholder="可执行文件绝对路径（不支持 .bat/.cmd 脚本包装）"
+                  placeholder="程序完整路径（请直接选择可执行程序，不要选 .bat / .cmd 脚本）"
                   title={externalSaving ? BUSY_REASON : `${meta.label}可执行文件绝对路径`}
                   disabled={externalSaving}
                   value={entry.executable}
@@ -2164,7 +2196,7 @@
 
               <div class="st-tool-args">
                 <label class="st-tool-args-label" for={`ext-tool-args-${meta.kind}`}>
-                  参数数组模板（每行一个独立参数，不经 shell 分词）
+                  启动参数（每行一个参数）
                 </label>
                 <textarea
                   id={`ext-tool-args-${meta.kind}`}
@@ -2173,7 +2205,7 @@
                   spellcheck="false"
                   aria-label={`${meta.label}参数模板`}
                   placeholder={meta.placeholders.join("\n")}
-                  title={externalSaving ? BUSY_REASON : `${meta.label}参数数组模板，每行一个独立参数`}
+                  title={externalSaving ? BUSY_REASON : `${meta.label}启动参数，每行填写一个独立参数`}
                   disabled={externalSaving}
                   value={externalArgsText[meta.kind]}
                   oninput={(event) => updateExternalToolArgs(meta.kind, (event.currentTarget as HTMLTextAreaElement).value)}
@@ -2184,7 +2216,7 @@
                     <button
                       type="button"
                       class="btn btn-ghost btn-sm st-ph-btn"
-                      title={externalSaving ? BUSY_REASON : `追加白名单占位符 ${ph}`}
+                      title={externalSaving ? BUSY_REASON : `插入变量 ${ph}`}
                       disabled={externalSaving}
                       onclick={() => appendPlaceholder(meta.kind, ph)}
                     ><code>{ph}</code></button>
@@ -2217,7 +2249,7 @@
       <section
         class="settings-section"
         data-settings-section="change-request"
-        hidden={!visibleSections.has("change-request")}
+        hidden={!isSectionShown("change-request")}
         aria-labelledby="settings-change-request-title"
         tabindex="-1"
         data-autofocus={section === "changeRequest" ? "" : undefined}
@@ -2370,7 +2402,7 @@
       <section
         class="settings-section"
         data-settings-section="terminal"
-        hidden={!visibleSections.has("terminal")}
+        hidden={!isSectionShown("terminal")}
         aria-labelledby="settings-terminal-title"
         tabindex="-1"
         data-autofocus={section === "terminal" ? "" : undefined}
@@ -2433,7 +2465,7 @@
       <section
         class="settings-section"
         data-settings-section="remote"
-        hidden={!visibleSections.has("remote")}
+        hidden={!isSectionShown("remote")}
         aria-labelledby="settings-remote-title"
       >
         <div class="settings-section-head">
@@ -2628,7 +2660,7 @@
               />
             </div>
             <div class="settings-row">
-              <span class="settings-label">主机<small>Host 别名或地址，由 ssh -G 解析成有效配置</small></span>
+              <span class="settings-label">主机<small>主机地址或 SSH 配置中的别名</small></span>
               <input
                 class="input"
                 aria-label="主机"
@@ -2660,7 +2692,7 @@
             </div>
             <div class="settings-row">
               <span class="settings-label">
-                认证方式<small>密钥与 ssh-agent 不使用 askpass；密码保存在系统钥匙串</small>
+                认证方式<small>推荐密钥或 ssh-agent；密码仅保存在系统钥匙串</small>
               </span>
               <select
                 class="select"
@@ -2696,7 +2728,7 @@
             {#if sshDraft.authMethod === "password"}
               <div class="settings-row">
                 <span class="settings-label">
-                  SSH 密码<small>只写入 twiglane.remote-ssh 钥匙串；设置文件里不保存密码</small>
+                  SSH 密码<small>仅保存在系统钥匙串，不会写入配置文件</small>
                 </span>
                 <input
                   class="input"
@@ -2773,7 +2805,7 @@
       <section
         class="settings-section"
         data-settings-section="runtime"
-        hidden={!visibleSections.has("runtime")}
+        hidden={!isSectionShown("runtime")}
         aria-labelledby="settings-runtime-title"
         tabindex="-1"
         data-autofocus={section === "runtime" ? "" : undefined}
@@ -2820,7 +2852,7 @@
       <section
         class="settings-section"
         data-settings-section="update"
-        hidden={!visibleSections.has("update")}
+        hidden={!isSectionShown("update")}
         aria-labelledby="settings-update-title"
         tabindex="-1"
         data-autofocus={section === "update" ? "" : undefined}
@@ -2902,7 +2934,7 @@
         <div class="settings-empty large">
           <Icon name="search" size={18} />
           <span>没有匹配「{search.trim()}」的设置。试试「主题」「GitLab」「终端」「SSH」。</span>
-          <button type="button" class="btn btn-secondary btn-sm" data-settings-clear onclick={() => (search = "")}>清空搜索</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-settings-clear onclick={clearSearch}>清空搜索</button>
         </div>
       {/if}
     </div>
@@ -2910,12 +2942,78 @@
 </Modal>
 
 <style>
+  .st-nav-list {
+    gap: var(--space-12);
+  }
+  .st-nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .st-nav-group-label {
+    padding: var(--space-2) var(--space-8) var(--space-4);
+    font-size: var(--text-eyebrow);
+    font-weight: var(--weight-semibold);
+    letter-spacing: var(--tracking-eyebrow);
+    color: var(--fg-muted);
+    user-select: none;
+  }
+  .st-search-clear {
+    display: grid;
+    place-items: center;
+    width: var(--control-pill);
+    height: var(--control-pill);
+    border-radius: var(--radius-xs);
+    color: var(--fg-muted);
+    flex: none;
+    transition: var(--transition-colors);
+  }
+  .st-search-clear:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  .st-search-clear:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+  .st-search-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-8);
+    padding: var(--space-8) var(--space-12);
+    border-radius: var(--radius);
+    background: var(--accent-softer);
+    box-shadow: inset 0 0 0 1px var(--accent-soft);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+  }
+  .st-search-banner strong {
+    color: var(--fg);
+    font-weight: var(--weight-semibold);
+  }
   .st-config-head {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--space-8);
     width: 100%;
+  }
+  .st-config-head .settings-label > span {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+  }
+  .st-config-head code {
+    padding: var(--space-2) var(--space-6);
+    border-radius: var(--radius-xs);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-normal);
   }
   .st-config-meta {
     display: flex;
@@ -2974,19 +3072,28 @@
     font-size: var(--text-xs);
   }
   .st-tool-foot {
-    padding: var(--space-8) var(--space-12);
+    padding: var(--space-12) 0;
   }
   .st-shortcuts-group {
     display: flex;
     flex-direction: column;
     gap: var(--space-8);
-    padding: var(--space-12);
+    padding: var(--space-12) var(--space-16);
+  }
+  .st-shortcuts-group > * {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+  .st-shortcuts-group > * + * {
+    box-shadow: none;
   }
   .st-shortcuts-toolbar {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-8);
+    padding-bottom: var(--space-8);
+    box-shadow: inset 0 -1px 0 var(--border);
   }
   .st-shortcuts-search {
     flex: 1 1 200px;
@@ -3001,19 +3108,17 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-12);
-    max-height: 360px;
-    overflow-y: auto;
-    padding-right: var(--space-4);
   }
   .st-shortcut-group {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-6);
   }
   .st-shortcut-group-title {
     margin: 0;
-    font-size: var(--text-xs);
-    font-weight: 600;
+    font-size: var(--text-eyebrow);
+    font-weight: var(--weight-semibold);
+    letter-spacing: var(--tracking-eyebrow);
     color: var(--fg-muted);
     padding: var(--space-2) var(--space-4);
   }
@@ -3023,19 +3128,20 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-6);
   }
   .st-shortcut-row {
     display: flex;
     flex-direction: column;
     gap: var(--space-6);
-    padding: var(--space-8) var(--space-10);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
+    padding: var(--space-8) var(--space-12);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--border);
+    transition: var(--transition-colors);
   }
   .st-shortcut-row.recording {
-    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent), var(--focus-ring);
     background: var(--accent-softer);
   }
   .st-shortcut-row-top {
@@ -3058,19 +3164,19 @@
     flex-wrap: wrap;
     gap: var(--space-6);
     font-size: var(--text-sm);
-    font-weight: 500;
+    font-weight: var(--weight-medium);
     color: var(--fg);
   }
   .st-shortcut-custom-tag {
     display: inline-flex;
     align-items: center;
     padding: 0 var(--space-6);
-    height: 16px;
+    height: var(--control-pill-sm);
     border-radius: var(--radius-pill);
     background: var(--accent-soft);
     color: var(--accent-text);
     font-size: var(--text-xs);
-    font-weight: 500;
+    font-weight: var(--weight-medium);
   }
   .st-shortcut-hint {
     font-size: var(--text-xs);
@@ -3099,13 +3205,13 @@
     align-items: center;
     gap: var(--space-6);
     height: var(--control-height-sm);
-    padding: 0 var(--space-10);
+    padding: 0 var(--space-12);
     border-radius: var(--radius-sm);
     border: 1px solid var(--accent);
     background: var(--surface);
     color: var(--accent-text);
     font-size: var(--text-xs);
-    font-weight: 500;
+    font-weight: var(--weight-medium);
   }
   .st-shortcut-recorder:focus-visible {
     outline: 2px solid var(--focus);
@@ -3142,6 +3248,18 @@
   }
   .st-shortcuts-footnote {
     margin: 0;
-    padding: 0 var(--space-2);
+    padding: var(--space-4) var(--space-2) 0;
+  }
+  @media (max-width: 760px) {
+    .st-nav-list {
+      gap: var(--space-8);
+    }
+    .st-nav-group-label {
+      display: none;
+    }
+    .st-nav-group + .st-nav-group {
+      padding-top: var(--space-8);
+      box-shadow: inset 0 1px 0 var(--border);
+    }
   }
 </style>

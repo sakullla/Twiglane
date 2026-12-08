@@ -54,37 +54,98 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-describe("设置分区目录", () => {
-  it("目录列出全部分区，搜索只留下匹配的分区", async () => {
+describe("设置分区目录与聚焦架构", () => {
+  it("侧栏按 3 个心智分组列出全部 10 个分区，默认仅展示当前聚焦分区", async () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
     expect(within(nav).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
       "外观", "快捷键", "仓库", "Git 配置", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
     ]);
+
+    const groups = [...nav.querySelectorAll<HTMLElement>("[data-settings-nav-group]")].map((group) => ({
+      id: group.dataset.settingsNavGroup,
+      label: group.getAttribute("aria-label"),
+      items: within(group).getAllByRole("button").map((button) => button.textContent?.trim()),
+    }));
+    expect(groups).toEqual([
+      { id: "general", label: "通用", items: ["外观", "快捷键"] },
+      { id: "repo", label: "仓库与 Git", items: ["仓库", "Git 配置", "外部工具"] },
+      { id: "environment", label: "集成与环境", items: ["合并请求", "终端", "远程 SSH", "运行环境", "应用更新"] },
+    ]);
+
+    // 默认聚焦外观分区，其余 9 个分区均 hidden。
+    const allSections = [...document.querySelectorAll<HTMLElement>("[data-settings-section]")];
+    expect(allSections).toHaveLength(10);
+    expect(allSections.filter((node) => !node.hidden).map((node) => node.dataset.settingsSection)).toEqual(["appearance"]);
+
+    // 点击侧栏切换到「仓库」分区，聚焦态随之切换。
+    await fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
+    expect(within(nav).getByRole("button", { name: "仓库" }).getAttribute("aria-current")).toBe("true");
+    expect(allSections.filter((node) => !node.hidden).map((node) => node.dataset.settingsSection)).toEqual(["repository"]);
+  });
+
+  it("搜索可跨分组聚合展示全部命中分区，一键清空回归聚焦单分区态", async () => {
+    show();
+    const nav = await screen.findByRole("navigation", { name: "设置分区" });
+
+    // 搜索 git 跨「仓库与 Git」「集成与环境」聚合命中多个分区。
+    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "git" } });
+    await waitFor(() => expect(document.querySelector('[data-settings-search-banner]')).toBeTruthy());
+    const shownIds = [...document.querySelectorAll<HTMLElement>("[data-settings-section]")]
+      .filter((node) => !node.hidden)
+      .map((node) => node.dataset.settingsSection);
+    expect(shownIds).toEqual(["git-config", "change-request", "runtime"]);
+    expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(true);
+
+    // 窄化搜索 gitlab 仅命中合并请求分区。
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "gitlab" } });
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(1));
     expect(document.querySelector<HTMLElement>('[data-settings-section="change-request"]')!.hidden).toBe(false);
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(true);
+
+    // 点击搜索条一键清空，回归默认聚焦态（仅外观分区可见）。
+    const banner = document.querySelector<HTMLElement>("[data-settings-search-banner]")!;
+    await fireEvent.click(within(banner).getByRole("button", { name: "清空搜索" }));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    expect(document.querySelector("[data-settings-search-banner]")).toBeNull();
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[data-settings-section]")]
+        .filter((node) => !node.hidden)
+        .map((node) => node.dataset.settingsSection),
+    ).toEqual(["appearance"]);
   });
 
-  it("section=changeRequest 时首焦点落在合并请求分区", async () => {
-    show("changeRequest");
-    const section = document.querySelector<HTMLElement>('[data-settings-section="change-request"]')!;
-    await waitFor(() => expect(section.contains(document.activeElement)).toBe(true));
+  it("所有外部 section 深链入参准确落到目标分区、隐藏其余分区并聚焦", async () => {
+    const cases: [string, string][] = [
+      ["appearance", "appearance"],
+      ["shortcuts", "shortcuts"],
+      ["gitConfig", "git-config"],
+      ["externalTools", "external-tools"],
+      ["changeRequest", "change-request"],
+      ["terminal", "terminal"],
+      ["runtime", "runtime"],
+      ["update", "update"],
+    ];
+
+    for (const [propSection, domId] of cases) {
+      show(propSection);
+      const target = document.querySelector<HTMLElement>(`[data-settings-section="${domId}"]`)!;
+      expect(target, `section=${propSection} 应存在`).toBeTruthy();
+      expect(target.hidden, `section=${propSection} 应可见`).toBe(false);
+      const visibleIds = [...document.querySelectorAll<HTMLElement>("[data-settings-section]")]
+        .filter((node) => !node.hidden)
+        .map((node) => node.dataset.settingsSection);
+      expect(visibleIds, `section=${propSection} 应仅展示目标分区`).toEqual([domId]);
+      expect(
+        document.querySelector<HTMLElement>(`[data-settings-nav="${domId}"]`)?.getAttribute("aria-current"),
+        `section=${propSection} 对应导航应激活`,
+      ).toBe("true");
+      await waitFor(() => expect(target.contains(document.activeElement), `section=${propSection} 应聚焦`).toBe(true));
+      cleanup();
+    }
   });
 
-  it("section=gitConfig 与 section=externalTools 时首焦点落在对应分区", async () => {
-    show("gitConfig");
-    const gitSection = document.querySelector<HTMLElement>('[data-settings-section="git-config"]')!;
-    await waitFor(() => expect(gitSection.contains(document.activeElement)).toBe(true));
-    cleanup();
-
-    show("externalTools");
-    const extSection = document.querySelector<HTMLElement>('[data-settings-section="external-tools"]')!;
-    await waitFor(() => expect(extSection.contains(document.activeElement)).toBe(true));
-  });
-
-  it("搜索没有匹配时就地给出清空入口：设置里的搜索框没有清空按钮，不能让人回去逐字删", async () => {
+  it("搜索没有匹配时就地给出清空入口，点击清空或搜索框内清除按钮均可恢复", async () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "不存在的设置" } });
@@ -98,6 +159,33 @@ describe("设置分区目录", () => {
     await fireEvent.click(within(empty).getByRole("button", { name: "清空搜索" }));
     await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
     expect(document.querySelector(".settings-empty.large")).toBeNull();
+
+    // 搜索框内嵌清空按钮同样一键回归聚焦态。
+    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "终端" } });
+    const inlineClear = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>("[data-settings-search-clear]");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(inlineClear);
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
+    expect(document.querySelector<HTMLElement>('[data-settings-section="terminal"]')!.hidden).toBe(true);
+  });
+
+  it("Git 配置与外部工具分区去除工程实现黑话", async () => {
+    show("gitConfig");
+    const gitSection = document.querySelector<HTMLElement>('[data-settings-section="git-config"]')!;
+    expect(gitSection.textContent).not.toContain("通过参数数组调用 git config");
+    expect(gitSection.textContent).not.toContain("--local");
+    expect(gitSection.textContent).not.toContain("--global");
+    cleanup();
+
+    show("externalTools");
+    const extSection = document.querySelector<HTMLElement>('[data-settings-section="external-tools"]')!;
+    expect(extSection.textContent).not.toContain("零 shell 启动");
+    expect(extSection.textContent).not.toContain("不经 shell 分词");
+    expect(extSection.textContent).not.toContain("自由 shell 片段");
   });
 });
 
@@ -117,6 +205,9 @@ describe("同步：后台自动获取", () => {
         onAutoFetch,
       } as never,
     });
+    const nav = await screen.findByRole("navigation", { name: "设置分区" });
+    await fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
+
     const group = await screen.findByRole("group", { name: "后台自动获取" });
     expect(group.closest('[data-settings-section="repository"]')).toBeTruthy();
     const buttons = within(group).getAllByRole("button");
@@ -136,7 +227,7 @@ describe("同步：后台自动获取", () => {
 describe("记住的自建 GitLab 实例", () => {
   it("列出实例，删除时可以选择是否连同令牌删除", async () => {
     mocks.deleteChangeRequestInstance.mockResolvedValue([]);
-    show();
+    show("changeRequest");
     const list = await screen.findByRole("list", { name: "记住的 GitLab 实例" });
     expect(list.textContent).toContain("git.dev.example.com");
     expect(list.textContent).toContain("令牌已保存");
@@ -150,7 +241,7 @@ describe("记住的自建 GitLab 实例", () => {
   it("可以手动添加实例", async () => {
     mocks.changeRequestInstances.mockResolvedValue([]);
     mocks.saveChangeRequestInstance.mockResolvedValue([entry]);
-    show();
+    show("changeRequest");
     await fireEvent.click(await screen.findByRole("button", { name: "添加实例" }));
     await fireEvent.input(screen.getByLabelText(/远程主机名/), { target: { value: "git.dev.example.com" } });
     await fireEvent.input(screen.getByLabelText(/实例地址/), { target: { value: "http://git.dev.example.com" } });

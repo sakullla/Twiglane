@@ -63,16 +63,23 @@ afterEach(() => {
 });
 
 describe("R7：SettingsModal 快捷键分区（搜索、录制、校验、冲突替换与恢复默认）", () => {
-  it("section=shortcuts 直达快捷键分区，支持设置搜索与命令内搜索", async () => {
+  it("section=shortcuts 直达快捷键分区，支持聚焦展示、设置搜索与命令内搜索", async () => {
     renderSettings({ section: "shortcuts" });
     const section = document.querySelector<HTMLElement>('[data-settings-section="shortcuts"]')!;
+    const appearance = document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!;
     expect(section).toBeTruthy();
+    expect(section.hidden).toBe(false);
+    expect(appearance.hidden).toBe(true);
     await waitFor(() => expect(section.contains(document.activeElement)).toBe(true));
 
-    // 设置左侧搜索可精准命中快捷键分区。
-    await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "快捷键" } });
+    // 设置左侧搜索可精准命中快捷键分区；清空搜索后仍回到聚焦的快捷键分区。
+    const settingsSearch = screen.getByLabelText("搜索设置");
+    await fireEvent.input(settingsSearch, { target: { value: "快捷键" } });
     expect(section.hidden).toBe(false);
-    expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(true);
+    expect(appearance.hidden).toBe(true);
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-settings-search-clear]")!);
+    expect(section.hidden).toBe(false);
+    expect(appearance.hidden).toBe(true);
 
     // 快捷键分区内按命令名搜索。
     const cmdSearch = screen.getByLabelText("搜索快捷键命令");

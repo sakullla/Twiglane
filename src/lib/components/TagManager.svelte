@@ -4,8 +4,10 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
+  import { joinMenuGroups } from "../menu-helpers";
   import type { AppFailure, CompareRef, HttpCredential, OpenedRepository, StatusSnapshot, TagRecord, TagState } from "../types";
   import ConfirmDialog from "./ConfirmDialog.svelte";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -72,6 +74,8 @@
   let confirmRemoteDelete = $state<{ tag: TagRecord; remoteName: string; remoteOid: string } | null>(null);
   let alsoDeleteLocalTag = $state(false);
   let copied = $state<string | null>(null);
+  let menu = $state<ContextMenuRequest | null>(null);
+  let menuReturnFocus = $state<HTMLElement | null>(null);
   /** 标签读取的结果：只有真正读完才写入，写锁期间跳过的那次不算；失败不自动重读。 */
   let loaded = $state<{ key: string; ok: boolean } | null>(null);
   /** 多远程列表与用户手动选择的远程名称。 */
@@ -480,16 +484,100 @@
     return undefined;
   }
 
-  async function copyOid(oid: string) {
+  async function copyOid(oid: string, notify = false) {
     try {
       await navigator.clipboard.writeText(oid);
       copied = oid;
+      if (notify) onNotice(`已复制目标哈希 ${shortOid(oid)}`);
       setTimeout(() => {
         if (copied === oid) copied = null;
       }, 1500);
     } catch {
       copied = null;
+      if (notify) onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制目标哈希。" });
     }
+  }
+
+  async function copyTagName(tagName: string) {
+    try {
+      await navigator.clipboard.writeText(tagName);
+      onNotice(`已复制标签名 ${tagName}`);
+    } catch {
+      onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制标签名。" });
+    }
+  }
+
+  /** 标签行菜单：整行右键、菜单键或行尾「⋯」共用这一份。 */
+  function openTagMenu(
+    tag: TagRecord,
+    point: { x: number; y: number },
+    returnFocusEl: HTMLElement | null = null,
+  ) {
+    const status = remoteStatus(tag);
+    const busyReason = blocked ? BUSY_REASON : undefined;
+
+    const inspectGroup: ContextMenuEntry[] = [
+      {
+        id: "view-commit",
+        label: "查看提交",
+        icon: "history",
+        disabledReason: busyReason,
+        run: () => onOpenHistory(tag.targetOid),
+      },
+    ];
+    if (onCompare) {
+      inspectGroup.push({
+        id: "compare",
+        label: "与当前分支对比…",
+        icon: "git-compare",
+        disabledReason: (writing ? BUSY_REASON : undefined) ?? compareReason(tag),
+        run: () => {
+          if (!tag.targetOid) return;
+          onCompare({ kind: "tag", name: tag.name, oid: tag.targetOid });
+        },
+      });
+    }
+
+    const syncGroup: ContextMenuEntry[] = [];
+    if (status.canPush) {
+      syncGroup.push({
+        id: "push",
+        label: `推送到 ${remote}`,
+        icon: "arrow-up",
+        disabledReason: busyReason,
+        run: () => void push(tag),
+      });
+    }
+
+    const copyGroup: ContextMenuEntry[] = [
+      { id: "copy-name", label: "复制标签名", icon: "copy", run: () => void copyTagName(tag.name) },
+      { id: "copy-oid", label: "复制目标哈希", icon: "copy", run: () => void copyOid(tag.targetOid, true) },
+    ];
+
+    const dangerGroup: ContextMenuEntry[] = [
+      {
+        id: "delete-local",
+        label: "删除本地标签…",
+        icon: "trash",
+        danger: true,
+        disabledReason: busyReason,
+        run: () => void askRemove(tag),
+      },
+    ];
+    if (remoteTags?.has(tag.name)) {
+      dangerGroup.push({
+        id: "delete-remote",
+        label: `从远程删除（${remote}）…`,
+        icon: "cloud",
+        danger: true,
+        disabledReason: busyReason,
+        run: () => askRemoveRemote(tag),
+      });
+    }
+
+    const entries = joinMenuGroups(inspectGroup, syncGroup, copyGroup, dangerGroup);
+    menuReturnFocus = returnFocusEl;
+    menu = { x: point.x, y: point.y, entries, label: `标签 ${tag.name} 的操作` };
   }
 </script>
 
@@ -527,10 +615,10 @@
       {/if}
       <input class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
       <label class="switch">
-        <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "调用 git tag -s 创建签名标签"} disabled={blocked} />
-        <span>GPG / SSH 签名标签（-s）</span>
+        <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "使用已配置的 GPG / SSH 密钥对标签签名（对应 git tag -s）"} disabled={blocked} />
+        <span>对标签进行签名</span>
       </label>
-      <p class="hint">{signTag ? "将调用 git tag -s 对标签签名；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
+      <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
       <div class="create-form-actions">
         <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={closeCreate}>取消</button>
         <button type="submit" class="btn btn-primary" title={blocked ? BUSY_REASON : !name.trim() || !target.trim() ? "先填写标签名称和目标提交" : undefined} disabled={blocked || !name.trim() || !target.trim()}><Icon name="plus" size={14} />创建标签</button>
@@ -599,7 +687,22 @@
       {:else}
         {#each visible as tag (tag.name)}
           {@const status = remoteStatus(tag)}
-          <div class="list-row tag-row">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="list-row tag-row"
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-tag-more]");
+              openTagMenu(tag, { x: event.clientX, y: event.clientY }, moreBtn);
+            }}
+            onkeydown={(event) => {
+              if (isContextKey(event)) {
+                event.preventDefault();
+                const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-tag-more]");
+                openTagMenu(tag, pointFor(event.currentTarget), moreBtn);
+              }
+            }}
+          >
             <span class="tag-row-icon"><Icon name="tag" size={15} /></span>
             <div class="lr-main">
               <span class="lr-title"><span title={tag.name}>{tag.name}</span>{#if tag.message}<span class="chip tag">附注</span>{/if}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span></span>
@@ -611,36 +714,24 @@
               {#if tag.message}<span class="lr-desc">{tag.message}</span>{/if}
             </div>
             <span class="lr-actions">
-              {#if onCompare}
-                {@const reason = compareReason(tag)}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  aria-label={`与当前分支对比 ${tag.name}`}
-                  title={writing ? BUSY_REASON : (reason ?? `将当前分支与标签 ${tag.name} 只读对比`)}
-                  disabled={Boolean(reason) || writing}
-                  onclick={() => {
-                    if (!tag.targetOid) return;
-                    onCompare({ kind: "tag", name: tag.name, oid: tag.targetOid });
-                  }}
-                ><Icon name="git-compare" size={12} />与当前分支对比</button>
-              {/if}
-              <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={12} />查看提交</button>
               {#if status.canPush}
                 <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => push(tag)}><Icon name="arrow-up" size={12} />推送</button>
+              {:else}
+                <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={12} />查看提交</button>
               {/if}
-              {#if remoteTags?.has(tag.name)}
-                <button
-                  type="button"
-                  class="btn btn-danger-soft btn-sm"
-                  data-delete-remote-tag={tag.name}
-                  aria-label={`删除远程标签 ${tag.name}`}
-                  title={blocked ? BUSY_REASON : `从远程 ${remote} 删除标签 ${tag.name}（将先确认）`}
-                  disabled={blocked}
-                  onclick={() => askRemoveRemote(tag)}
-                ><Icon name="cloud" size={12} />删远程</button>
-              {/if}
-              <button type="button" class="icon-btn sm danger" aria-label={`删除标签 ${tag.name}`} title="删除本地标签" disabled={blocked} onclick={() => askRemove(tag)}><Icon name="trash" size={13} /></button>
+              <button
+                type="button"
+                class="icon-btn sm"
+                data-tag-more={tag.name}
+                aria-label={`标签 ${tag.name} 的更多操作`}
+                aria-haspopup="menu"
+                title="更多操作：查看提交、对比、复制、删除"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  openTagMenu(tag, { x: rect.right - 220, y: rect.bottom + 4 }, event.currentTarget);
+                }}
+              ><Icon name="more" size={14} /></button>
             </span>
           </div>
         {/each}
@@ -701,6 +792,16 @@
         <span>同时删除本地同名标签 <code>{pending.tag.name}</code><small>不勾选时本地标签不受影响</small></span>
       </label>
     </ConfirmDialog>
+  {/if}
+  {#if menu}
+    <ContextMenu
+      request={menu}
+      returnFocus={menuReturnFocus}
+      onClose={() => {
+        menu = null;
+        menuReturnFocus = null;
+      }}
+    />
   {/if}
   {#if errorText}<div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>{/if}
 </div>

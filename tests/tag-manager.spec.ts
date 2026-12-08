@@ -214,16 +214,30 @@ describe("标签管理", () => {
     });
   });
 
-  it("创建标签、推送并跳转到完整目标 Hash", async () => {
+  it("创建标签、推送并跳转到完整目标 Hash；行尾只保留主动作与「⋯」，支持整行右键菜单", async () => {
     createTag.mockResolvedValue({ generation: 4, tags: [existing, { ...existing, name: "v2.0.0" }], snapshot: { ...opened.snapshot, generation: 4 } });
     pushTag.mockResolvedValue({ generation: 5, tags: [existing], snapshot: { ...opened.snapshot, generation: 5 } });
     const onOpenHistory = vi.fn();
     const props = renderTags(onOpenHistory);
-    await fireEvent.click(await screen.findByRole("button", { name: "推送" }));
+
+    // 未推送标签行尾仅留「推送」+「⋯」两枚按钮。
+    await screen.findByText("v1.0.0");
+    const row = screen.getByText("v1.0.0").closest(".tag-row") as HTMLElement;
+    expect(row.querySelectorAll(".lr-actions button")).toHaveLength(2);
+
+    await fireEvent.click(screen.getByRole("button", { name: "推送" }));
     await vi.waitFor(() => expect(pushTag).toHaveBeenCalledWith("/repo", "origin", "v1.0.0", 3, 7));
-    await fireEvent.click(screen.getByRole("button", { name: "查看提交" }));
+
+    // 通过整行右键菜单可查看提交、复制标签名等全部动作。
+    await fireEvent.contextMenu(row, { clientX: 60, clientY: 60 });
+    const menu = screen.getByRole("menu", { name: "标签 v1.0.0 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "查看提交" }));
     expect(onOpenHistory).toHaveBeenCalledWith("a".repeat(40));
+
     await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+    const signLabel = document.querySelector("[data-tag-sign]")?.closest("label");
+    expect(signLabel?.textContent?.trim()).toBe("对标签进行签名");
+    expect(signLabel?.textContent).not.toContain("-s");
     await fireEvent.input(await screen.findByLabelText("标签名称"), { target: { value: "v2.0.0" } });
     await fireEvent.input(screen.getByLabelText("标签附注"), { target: { value: "second release" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
@@ -305,10 +319,11 @@ describe("标签管理", () => {
   it("删除确认是对话框：列出标签和后果，焦点在取消上；Esc 和取消后回到触发按钮", async () => {
     renderTags();
     await screen.findByText("v1.0.0");
-    const trigger = screen.getByRole("button", { name: "删除标签 v1.0.0" });
+    const trigger = screen.getByRole("button", { name: "标签 v1.0.0 的更多操作" });
     const list = document.querySelector<HTMLElement>(".tag-list")!;
     trigger.focus();
     await fireEvent.click(trigger);
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     const dialog = await screen.findByRole("dialog", { name: "删除本地标签" });
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     expect(within(dialog).getByRole("list", { name: "要删除的标签" }).textContent).toContain("v1.0.0");
@@ -319,6 +334,7 @@ describe("标签管理", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
 
     await fireEvent.click(trigger);
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
@@ -329,9 +345,10 @@ describe("标签管理", () => {
     deleteTag.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
     renderTags();
     await screen.findByText("v1.0.0");
-    const trigger = screen.getByRole("button", { name: "删除标签 v1.0.0" });
+    const trigger = screen.getByRole("button", { name: "标签 v1.0.0 的更多操作" });
     trigger.focus();
     await fireEvent.click(trigger);
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     await fireEvent.click(screen.getByRole("button", { name: /^删除标签$/ }));
     await vi.waitFor(() => expect(deleteTag).toHaveBeenCalled());
@@ -360,10 +377,12 @@ describe("标签管理", () => {
   it("确认后才删除本地标签", async () => {
     deleteTag.mockResolvedValue({ generation: 4, tags: [], snapshot: { ...opened.snapshot, generation: 4 } });
     renderTags();
-    await fireEvent.click(await screen.findByRole("button", { name: "删除标签 v1.0.0" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1.0.0 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(deleteTag).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole("button", { name: "删除标签 v1.0.0" }));
+    await fireEvent.click(screen.getByRole("button", { name: "标签 v1.0.0 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await fireEvent.click(screen.getByRole("button", { name: /^删除标签$/ }));
     await vi.waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v1.0.0", true, 3, 7));
     await vi.waitFor(() => expect(screen.queryByText("v1.0.0")).toBeNull());
@@ -396,14 +415,18 @@ describe("标签管理", () => {
       },
     });
 
-    const compareGood = (await screen.findByRole("button", { name: "与当前分支对比 v1.0.0" })) as HTMLButtonElement;
-    expect(compareGood.disabled).toBe(false);
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1.0.0 的更多操作" }));
+    const compareGood = within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "与当前分支对比…" });
+    expect(compareGood.getAttribute("aria-disabled")).toBeNull();
     await fireEvent.click(compareGood);
     expect(onCompare).toHaveBeenCalledWith({ kind: "tag", name: "v1.0.0", oid: existing.targetOid });
 
-    const compareBroken = screen.getByRole("button", { name: "与当前分支对比 v-broken" }) as HTMLButtonElement;
-    expect(compareBroken.disabled).toBe(true);
-    expect(compareBroken.title).toContain("缺少该标签的目标提交号");
+    await fireEvent.click(screen.getByRole("button", { name: "标签 v-broken 的更多操作" }));
+    const brokenMenu = screen.getByRole("menu", { name: "标签 v-broken 的操作" });
+    const compareBroken = within(brokenMenu).getByRole("menuitem", { name: "与当前分支对比…" });
+    expect(compareBroken.getAttribute("aria-disabled")).toBe("true");
+    expect(compareBroken.getAttribute("title")).toContain("缺少该标签的目标提交号");
+    await fireEvent.keyDown(brokenMenu, { key: "Escape" });
 
     const unbornOpened: OpenedRepository = {
       ...opened,
@@ -420,11 +443,13 @@ describe("标签管理", () => {
       onCompare,
       nextId: () => 7,
     });
-    expect(compareGood.disabled).toBe(true);
-    expect(compareGood.title).toContain("无 HEAD");
+    await fireEvent.click(screen.getByRole("button", { name: "标签 v1.0.0 的更多操作" }));
+    const compareUnborn = within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "与当前分支对比…" });
+    expect(compareUnborn.getAttribute("aria-disabled")).toBe("true");
+    expect(compareUnborn.getAttribute("title")).toContain("无 HEAD");
   });
 
-  it("R6：支持签名标签（-s）、指定初始目标提交、多远程选择、受保护删除远程标签与 HTTP(S) 凭据重试", async () => {
+  it("R6：支持签名标签（去除 -s 裸参数）、指定初始目标提交、多远程选择、受保护删除远程标签与 HTTP(S) 凭据重试", async () => {
     remoteState.mockResolvedValue({
       generation: 3,
       remotes: [
@@ -493,9 +518,13 @@ describe("标签管理", () => {
     });
     await fireEvent.change(remoteSelect, { target: { value: "upstream" } });
 
-    // 删除远程标签需确认，遇到 auth 失败自动触发 onAuthRequired 并携凭据重试；默认不删除本地标签。
-    const delRemoteBtn = await screen.findByRole("button", { name: /删除远程标签 v1\.0\.0/ });
-    await fireEvent.click(delRemoteBtn);
+    // 删除远程标签通过行尾「⋯」菜单触发，遇 auth 失败自动触发 onAuthRequired 并携凭据重试；默认不删除本地标签。
+    const moreBtn = await screen.findByRole("button", { name: "标签 v1.0.0 的更多操作" });
+    await fireEvent.click(moreBtn);
+    const delRemoteItem = await within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).findByRole("menuitem", {
+      name: "从远程删除（upstream）…",
+    });
+    await fireEvent.click(delRemoteItem);
     const dialog = await screen.findByRole("dialog", { name: /删除远程标签/ });
     expect(dialog.textContent).toContain("upstream");
     await fireEvent.click(within(dialog).getByRole("button", { name: /^删除远程标签$/ }));

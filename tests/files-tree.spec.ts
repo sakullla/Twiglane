@@ -831,7 +831,7 @@ describe("目录树默认外观", () => {
     expect(props.onEntryAction).not.toHaveBeenCalled();
   });
 
-  it("在目录树空白处右键：仓库根目录的新建与全文搜索、树级开关和仓库路径", async () => {
+  it("在目录树空白处右键：新建与全文搜索、视图开关与全部折叠收进「显示选项」子菜单，以及仓库路径与系统定位", async () => {
     const onEntryAction = vi.fn();
     const onCopyPath = vi.fn();
     const onReveal = vi.fn();
@@ -848,12 +848,25 @@ describe("目录树默认外观", () => {
     const treeEl = screen.getByRole("tree", { name: "仓库文件" });
     await fireEvent.contextMenu(treeEl, { clientX: 64, clientY: 180 });
     const menu = screen.getByRole("menu", { name: "仓库根目录的操作" });
-    for (const name of ["新建文件…", "新建目录…", "搜索文件内容…", "全部折叠", "重新读取目录", "复制仓库路径"]) {
+    for (const name of ["新建文件…", "新建目录…", "搜索文件内容…", "显示选项", "重新读取目录", "复制仓库路径"]) {
       expect(within(menu).getByRole("menuitem", { name }), name).toBeTruthy();
     }
-    expect(within(menu).getByRole("menuitemcheckbox", { name: "只看有改动的文件" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: /在(资源管理器|访达)中显示/ })).toBeTruthy();
+    // 视图开关与「全部折叠」不再平铺在空白区一级菜单。
+    expect(within(menu).queryByRole("menuitemcheckbox", { name: "只看有改动的文件" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "全部折叠" })).toBeNull();
 
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: "新建文件…" }));
+    // 展开「显示选项」子菜单可操作全部视图开关与「全部折叠」。
+    const displaySub = await openSubmenu(menu, "显示选项");
+    expect(within(displaySub).getByRole("menuitemcheckbox", { name: "只看有改动的文件" })).toBeTruthy();
+    expect(within(displaySub).getByRole("menuitemcheckbox", { name: "显示忽略的文件" })).toBeTruthy();
+    expect(within(displaySub).getByRole("menuitemcheckbox", { name: "名称降序" })).toBeTruthy();
+    expect(within(displaySub).getByRole("menuitem", { name: "全部折叠" })).toBeTruthy();
+    await fireEvent.click(within(displaySub).getByRole("menuitem", { name: "全部折叠" }));
+    expect(props.onCollapseAll).toHaveBeenCalledTimes(1);
+
+    await fireEvent.contextMenu(treeEl, { clientX: 64, clientY: 180 });
+    await fireEvent.click(within(screen.getByRole("menu", { name: "仓库根目录的操作" })).getByRole("menuitem", { name: "新建文件…" }));
     expect(onEntryAction).toHaveBeenCalledWith("createFile", expect.objectContaining({ path: "", kind: "directory" }));
 
     await fireEvent.contextMenu(treeEl, { clientX: 64, clientY: 180 });

@@ -519,7 +519,8 @@ describe("分支管理", () => {
     render(BranchDialog, { props: base });
     await waitFor(() => expect(document.querySelector(".branch-row")).toBeTruthy());
     await fireEvent.click(screen.getByRole("tab", { name: /标签/ }));
-    await fireEvent.click(await screen.findByRole("button", { name: "删除标签 v1" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await fireEvent.click(await screen.findByRole("button", { name: /^删除标签$/ }));
     await tick();
     // 写入在途：确认框锁住（Esc、右上角关闭都不收起），背后的分区和外层对话框也都不能切走或关闭。
@@ -1135,7 +1136,7 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     expect(base().dataset.value).toBe("");
   });
 
-  it("切换器的分支行有右键菜单：新建、合并、变基带上所点分支，当前分支不能再切换", async () => {
+  it("切换器的分支行有右键菜单：与分支管理统一分组，当前分支隐藏自指无意义项", async () => {
     const listed = [record("feature/ui", true), record("main"), record("shared", false, "D:/wt"), record("origin/main", false, null, true)];
     const onMergeBranch = vi.fn();
     const onMergeInto = vi.fn();
@@ -1146,19 +1147,22 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
 
     await fireEvent.contextMenu(main, { clientX: 40, clientY: 60 });
     let menu = screen.getByRole("menu", { name: "main 的操作" });
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual([
       "切换到此分支",
-      "拉取（快进，不切换） 没有上游分支，无法拉取；可以先推送并建立上游",
+      "拉取（快进，不切换）",
       "推送并建立上游",
+      "从此分支新建分支…",
       "合并到当前分支（feature/ui）…",
       "把 feature/ui 合并到此分支…",
       "把当前分支变基到此分支…",
-      "从此分支新建分支…",
-      "复制分支名",
       "重命名…",
+      "复制分支名",
       "删除分支…",
       "在分支管理中打开…",
     ]);
+    expect(within(menu).getByRole("menuitem", { name: "拉取（快进，不切换）" }).getAttribute("title")).toBe(
+      "没有上游分支，无法拉取；可以先推送并建立上游",
+    );
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "从此分支新建分支…" }));
     expect(props.onCreateBranch).toHaveBeenLastCalledWith("main");
 
@@ -1172,15 +1176,20 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "把当前分支变基到此分支…" }));
     expect(onRebaseBranch).toHaveBeenLastCalledWith("main");
 
-    // 当前分支：切换、合并、变基都给出原因；从当前分支新建时不带起点。
+    // 当前分支：彻底隐藏自指无意义项（切换/合并/变基/删除），仅保留同步、新建、重命名、复制与管理。
     await fireEvent.contextMenu(within(popover).getByRole("option", { name: /^feature\/ui/ }), { clientX: 40, clientY: 60 });
     menu = screen.getByRole("menu", { name: "feature/ui 的操作" });
-    const switchItem = within(menu).getByRole("menuitem", { name: "切换到此分支" });
-    expect(switchItem.getAttribute("aria-disabled")).toBe("true");
-    expect(switchItem.getAttribute("title")).toBe("这就是当前分支");
-    for (const name of [/^合并到当前分支/, /合并到此分支/, /变基到此分支/]) {
-      expect(within(menu).getByRole("menuitem", { name }).getAttribute("title")).toBe("这就是当前分支");
+    for (const absent of ["切换到此分支", /^合并到当前分支/, /合并到此分支/, /变基到此分支/, "删除分支…"]) {
+      expect(within(menu).queryByRole("menuitem", { name: absent })).toBeNull();
     }
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "拉取（快进）",
+      "推送并建立上游",
+      "从此分支新建分支…",
+      "重命名…",
+      "复制分支名",
+      "在分支管理中打开…",
+    ]);
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "从此分支新建分支…" }));
     expect(props.onCreateBranch).toHaveBeenLastCalledWith(undefined);
 
@@ -1198,6 +1207,49 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     expect(screen.getByRole("menu")).toBeTruthy();
     expect(switchBranch).not.toHaveBeenCalled();
     expect(props.onClose).not.toHaveBeenCalled();
+  });
+
+  it("分支管理当前分支右键隐藏自指无意义项，非当前分支与切换器保持一致分组顺序", async () => {
+    const listed = [record("feature/ui", true), record("main")];
+    const onMergeBranch = vi.fn();
+    const onMergeInto = vi.fn();
+    const onRebaseBranch = vi.fn();
+    branchState.mockResolvedValue({ generation: 4, branches: listed, snapshot: opened.snapshot, defaultBranch: "main" });
+    render(BranchDialog, {
+      props: {
+        ...propsBase({ onMergeBranch, onMergeInto, onRebaseBranch }),
+        opened: onBranch("feature/ui"),
+        branchGroups: false,
+      },
+    });
+    await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
+
+    const currentRow = screen.getByRole("button", { name: "当前分支 feature/ui" });
+    await fireEvent.contextMenu(currentRow, { clientX: 40, clientY: 60 });
+    let menu = screen.getByRole("menu", { name: "feature/ui 的操作" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "从此分支新建分支…",
+      "重命名…",
+      "复制分支名",
+    ]);
+    for (const absent of ["切换到此分支", /^合并到当前分支/, /合并到此分支/, /变基到此分支/, "删除…"]) {
+      expect(within(menu).queryByRole("menuitem", { name: absent })).toBeNull();
+    }
+    await fireEvent.keyDown(menu, { key: "Escape" });
+
+    const mainRow = screen.getByRole("button", { name: "切换到 main，默认分支" });
+    await fireEvent.contextMenu(mainRow, { clientX: 40, clientY: 60 });
+    menu = screen.getByRole("menu", { name: "main 的操作" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "切换到此分支",
+      "从此分支新建分支…",
+      "合并到当前分支（feature/ui）…",
+      "把 feature/ui 合并到此分支…",
+      "把当前分支变基到此分支…",
+      "重命名…",
+      "复制分支名",
+      "删除…",
+    ]);
   });
 
   it("写入中切换器在顶部说明一次原因，条目置灰并把原因放进提示", async () => {
@@ -1552,7 +1604,21 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     await waitFor(() => expect(unlockWorktree).toHaveBeenCalledWith(remoteRepo, "/srv/wt/locked", 4, 9));
   });
 
-  it("R6 --detach 模式允许输入任意提交 OID 并以 detach 模式创建工作区", async () => {
+  it("没有附属工作区时不显示清理失效工作区按钮，存在附属工作区时才显示", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: null, worktree: "/repo" },
+        { name: "feat/free", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    render(BranchDialog, { props: { ...props(), branchGroups: false } });
+    await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
+    expect(document.querySelector("[data-worktree-prune]")).toBeNull();
+  });
+
+  it("R6 游离提交模式去除主标签 --detach 裸参数，并允许输入任意提交 OID 创建工作区", async () => {
     branchState.mockResolvedValue({
       generation: 4,
       branches: [
@@ -1576,7 +1642,11 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
       const btn = document.querySelector<HTMLButtonElement>('[data-worktree-mode="detach"]');
       expect(btn && !btn.disabled).toBe(true);
     });
-    await fireEvent.click(document.querySelector('[data-worktree-mode="detach"]')!);
+    const detachBtn = document.querySelector<HTMLButtonElement>('[data-worktree-mode="detach"]')!;
+    expect(detachBtn.textContent?.trim()).toBe("游离提交");
+    expect(detachBtn.textContent).not.toContain("--detach");
+    expect(detachBtn.title).toContain("--detach");
+    await fireEvent.click(detachBtn);
 
     // 在「新分支的起点」选择器里输入任意提交 OID，选择自定义项。
     const picker = await screen.findByRole("button", { name: "新分支的起点" });

@@ -8,6 +8,7 @@
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
   import type { IconName } from "../icons";
+  import { joinMenuGroups } from "../menu-helpers";
   import type {
     BranchRecord,
     BranchListing,
@@ -299,7 +300,7 @@
     if (repo.generation > flow.previewGeneration) {
       stashSwitch = {
         ...flow,
-        staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+        staleNotice: "仓库在预览后已发生变化，本次未临时保存或切换。已重新核对受影响改动，请确认后再执行。",
       };
       await loadStashSwitchPreview(flow.includeUntracked, repo.generation);
       return;
@@ -314,7 +315,7 @@
       if (!proceed || !mounted || !stashSwitch || opened.summary.path !== repo.summary.path) return;
     }
     errorText = null;
-    working = "正在暂存改动并切换";
+    working = "正在临时保存改动并切换";
     onBusy("branch");
     try {
       const result = await api.switchBranchWithStash(
@@ -336,7 +337,7 @@
       onStashSwitchResult?.(result);
       if (result.conflicted) {
         const target = result.snapshot.branch.name ?? flow.displayTarget;
-        onNotice(result.note || `已切换到 ${target}，带回改动时发生 ${result.conflictPaths.length} 个冲突，原储藏已保留。`);
+        onNotice(result.note || `已切换到 ${target}，带回改动时发生 ${result.conflictPaths.length} 个冲突，原临时保存记录已保留。`);
         if (mounted) {
           stashSwitch = { ...flow, staleNotice: null, conflictResult: result };
         }
@@ -347,8 +348,8 @@
       onNotice(
         result.note ||
           (result.applied
-            ? `已暂存、切换到 ${target} 并带回改动（原储藏已保留）。`
-            : `已暂存改动并切换到 ${target}（改动留在储藏中）。`),
+            ? `已临时保存、切换到 ${target} 并带回改动（原临时保存记录已保留）。`
+            : `已临时保存改动并切换到 ${target}（改动留在临时保存列表中）。`),
       );
       if (mounted) onClose();
     } catch (error) {
@@ -359,7 +360,7 @@
         if (mounted && stashSwitch) {
           stashSwitch = {
             ...flow,
-            staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+            staleNotice: "仓库在预览后已发生变化，本次未临时保存或切换。已重新核对受影响改动，请确认后再执行。",
           };
           void loadStashSwitchPreview(flow.includeUntracked, failure.generation ?? opened.generation);
         }
@@ -705,24 +706,33 @@
     return undefined;
   }
 
-  /** 分支行的操作菜单：拉取 / 推送不切换分支；重命名与删除就地确认。 */
+  /** 分支行的操作菜单：与分支管理统一分组顺序；当前分支隐藏自指无意义项，拉取/推送不切换分支，重命名就地确认。 */
   function openMenu(branch: BranchRecord, point: { x: number; y: number }) {
     const busy = blockedReason ?? (working ? `${working}…` : undefined) ?? (openingWorktree ? "正在打开工作区" : undefined);
     const current = isCurrent(branch);
-    const currentReason = current ? "这就是当前分支" : undefined;
     const occupied = elsewhere(branch) ?? undefined;
-    const entries: ContextMenuEntry[] = [
-      {
+
+    const navigationGroup: ContextMenuEntry[] = [];
+    if (!current) {
+      navigationGroup.push({
         id: "switch",
         label: branch.remote ? "检出为本地分支并切换" : "切换到此分支",
         icon: "check-circle",
-        disabledReason: currentReason ?? occupied ?? busy,
+        disabledReason: occupied ?? busy,
         run: () => void choose(branch),
-      },
-    ];
-    if (branch.worktree && !current) {
-      entries.push({ id: "open-worktree", label: "打开此工作区", icon: "folder-open", disabledReason: busy, run: () => void openWorktree(branch) });
+      });
+      if (branch.worktree) {
+        navigationGroup.push({
+          id: "open-worktree",
+          label: "打开此工作区",
+          icon: "folder-open",
+          disabledReason: busy,
+          run: () => void openWorktree(branch),
+        });
+      }
     }
+
+    const syncGroup: ContextMenuEntry[] = [];
     if (!branch.remote) {
       const track = tracks.get(branch.name);
       const upstream = track?.upstream ?? branch.upstream;
@@ -730,25 +740,35 @@
       const ahead = track?.ahead ?? 0;
       const noUpstream = upstream ? undefined : "没有上游分支，无法拉取；可以先推送并建立上游";
       const gone = track?.gone ? `上游 ${upstream} 已从远程删除` : undefined;
-      entries.push({ separator: true });
-      entries.push({
-        id: "pull",
-        label: current ? "拉取（快进）" : behind > 0 ? `拉取 ${behind} 个提交（快进，不切换）` : "拉取（快进，不切换）",
-        icon: "download",
-        disabledReason: noUpstream ?? gone ?? (current ? undefined : occupied) ?? busy,
-        run: () => pullBranch(branch),
-      });
-      entries.push({
-        id: "push",
-        label: !upstream || track?.gone ? "推送并建立上游" : ahead > 0 ? `推送 ${ahead} 个提交` : "推送",
-        icon: "upload",
-        disabledReason: busy,
-        run: () => pushLocal(branch),
-      });
+      syncGroup.push(
+        {
+          id: "pull",
+          label: current ? "拉取（快进）" : behind > 0 ? `拉取 ${behind} 个提交（快进，不切换）` : "拉取（快进，不切换）",
+          icon: "download",
+          disabledReason: noUpstream ?? gone ?? (current ? undefined : occupied) ?? busy,
+          run: () => pullBranch(branch),
+        },
+        {
+          id: "push",
+          label: !upstream || track?.gone ? "推送并建立上游" : ahead > 0 ? `推送 ${ahead} 个提交` : "推送",
+          icon: "upload",
+          disabledReason: busy,
+          run: () => pushLocal(branch),
+        },
+      );
     }
-    entries.push({ separator: true });
+
+    const branchGroup: ContextMenuEntry[] = [
+      {
+        id: "create",
+        label: "从此分支新建分支…",
+        icon: "plus",
+        disabledReason: busy,
+        run: () => onCreateBranch(current ? undefined : branch.name),
+      },
+    ];
     if (onCompare && !current) {
-      entries.push({
+      branchGroup.push({
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
@@ -763,69 +783,86 @@
         },
       });
     }
-    if (onMergeBranch) {
-      entries.push({
-        id: "merge",
-        label: `合并到当前分支（${currentName ?? "HEAD"}）…`,
-        icon: "merge",
-        disabledReason: currentReason ?? busy,
-        run: () => onMergeBranch?.(branch.name),
-      });
+
+    const mergeGroup: ContextMenuEntry[] = [];
+    if (!current) {
+      if (onMergeBranch) {
+        mergeGroup.push({
+          id: "merge",
+          label: `合并到当前分支（${currentName ?? "HEAD"}）…`,
+          icon: "merge",
+          disabledReason: busy,
+          run: () => onMergeBranch?.(branch.name),
+        });
+      }
+      if (onMergeInto && !branch.remote && currentName) {
+        mergeGroup.push({
+          id: "merge-into",
+          label: `把 ${currentName} 合并到此分支…`,
+          icon: "merge",
+          disabledReason: occupied ?? busy,
+          run: () => onMergeInto?.(branch.name),
+        });
+      }
+      if (onRebaseBranch && currentName) {
+        mergeGroup.push({
+          id: "rebase",
+          label: "把当前分支变基到此分支…",
+          icon: "branch",
+          disabledReason: occupied ?? busy,
+          run: () => onRebaseBranch?.(branch.name),
+        });
+      }
     }
-    if (onMergeInto && !branch.remote && currentName) {
-      entries.push({
-        id: "merge-into",
-        label: `把 ${currentName} 合并到此分支…`,
-        icon: "merge",
-        disabledReason: currentReason ?? occupied ?? busy,
-        run: () => onMergeInto?.(branch.name),
-      });
-    }
-    if (onRebaseBranch && currentName) {
-      entries.push({
-        id: "rebase",
-        label: "把当前分支变基到此分支…",
-        icon: "branch",
-        disabledReason: currentReason ?? occupied ?? busy,
-        run: () => onRebaseBranch?.(branch.name),
-      });
-    }
-    entries.push({
-      id: "create",
-      label: "从此分支新建分支…",
-      icon: "plus",
-      disabledReason: busy,
-      run: () => onCreateBranch(current ? undefined : branch.name),
-    });
-    entries.push({ separator: true });
-    entries.push({ id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) });
+
+    const editGroup: ContextMenuEntry[] = [];
     if (!branch.remote) {
-      entries.push({
+      editGroup.push({
         id: "rename",
         label: "重命名…",
         icon: "pencil",
         disabledReason: (current ? undefined : occupied) ?? busy,
         run: () => startRename(branch),
       });
-      entries.push({
-        id: "delete",
-        label: "删除分支…",
-        icon: "trash",
-        danger: true,
-        disabledReason: (current ? "不能删除当前分支，请先切换到其他分支" : undefined) ?? occupied ?? busy,
-        run: () => onDeleteBranch?.(branch),
-      });
-    } else {
-      entries.push({
-        id: "delete-remote",
-        label: "从远程删除…",
-        icon: "trash",
-        danger: true,
-        disabledReason: busy,
-        run: () => onDeleteBranch?.(branch),
-      });
     }
-    entries.push({ id: "manage", label: "在分支管理中打开…", icon: "settings", run: () => onCommand("task.branch") });
+    editGroup.push({ id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) });
+
+    const dangerGroup: ContextMenuEntry[] = [];
+    if (!current) {
+      if (!branch.remote) {
+        dangerGroup.push({
+          id: "delete",
+          label: "删除分支…",
+          icon: "trash",
+          danger: true,
+          disabledReason: occupied ?? busy,
+          run: () => onDeleteBranch?.(branch),
+        });
+      } else {
+        dangerGroup.push({
+          id: "delete-remote",
+          label: "从远程删除…",
+          icon: "trash",
+          danger: true,
+          disabledReason: busy,
+          run: () => onDeleteBranch?.(branch),
+        });
+      }
+    }
+
+    const manageGroup: ContextMenuEntry[] = [
+      { id: "manage", label: "在分支管理中打开…", icon: "settings", run: () => onCommand("task.branch") },
+    ];
+
+    const entries = joinMenuGroups(
+      navigationGroup,
+      syncGroup,
+      branchGroup,
+      mergeGroup,
+      editGroup,
+      dangerGroup,
+      manageGroup,
+    );
     menu = { x: point.x, y: point.y, entries, label: `${branch.name} 的操作` };
   }
 
@@ -1044,7 +1081,7 @@
       <div
         class="stash-switch-card"
         role="region"
-        aria-label="暂存改动并切换分支"
+        aria-label="临时保存改动并切换分支"
         data-stash-switch-card
         onmousedown={(event) => event.stopPropagation()}
       >
@@ -1055,7 +1092,7 @@
             <strong>已切换到 <code>{conflict.snapshot.branch.name ?? flow.displayTarget}</code>，带回改动出现冲突</strong>
           </div>
           <p class="stash-switch-desc">
-            原储藏记录 <code>{shortOid(conflict.stashOid)}</code> 已保留，不会丢弃你的改动。
+            原临时保存记录 <code>{shortOid(conflict.stashOid)}</code> 已保留，不会丢弃你的改动。
           </p>
           {#if conflict.conflictPaths.length > 0}
             <ul class="stash-switch-paths" aria-label="带回冲突文件">
@@ -1087,13 +1124,13 @@
         {:else}
           <div class="stash-switch-head">
             <Icon name="archive" size={14} />
-            <strong>暂存改动并切换到 <code>{flow.displayTarget}</code></strong>
+            <strong>临时保存改动并切换到 <code>{flow.displayTarget}</code></strong>
           </div>
           <p class="stash-switch-desc">{flow.reason}</p>
           {#if !canStashSwitch}
             <p class="stash-switch-warn" role="status" data-stash-switch-unsupported>
               <Icon name="alert" size={13} />
-              <span>当前 SSH 远端组件版本过旧，不支持「暂存并切换」，请先升级远端组件。</span>
+              <span>当前 SSH 远端组件版本过旧，不支持「临时保存并切换」，请先升级远端组件。</span>
             </p>
           {/if}
           {#if flow.loadingPreview}
@@ -1124,7 +1161,7 @@
                 data-stash-switch-untracked
                 checked={flow.includeUntracked}
                 disabled={working !== null || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "是否将未跟踪文件一并暂存"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : working ? `${working}…` : "是否将未跟踪文件一并临时保存"}
                 onchange={(event) => toggleStashUntracked(event.currentTarget.checked)}
               />
               <span>
@@ -1133,7 +1170,7 @@
               </span>
             </label>
           {/if}
-          <div class="stash-switch-modes" role="radiogroup" aria-label="暂存并切换方式">
+          <div class="stash-switch-modes" role="radiogroup" aria-label="临时保存并切换方式">
             <label class="stash-switch-mode" class:selected={flow.mode === "keep"}>
               <input
                 type="radio"
@@ -1142,11 +1179,11 @@
                 data-stash-switch-mode="keep"
                 checked={flow.mode === "keep"}
                 disabled={working !== null || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "暂存改动并切换，改动留在储藏中"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : working ? `${working}…` : "临时保存改动并切换，改动留在临时保存列表中"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "keep" }; }}
               />
               <span>
-                <strong>暂存并切换（改动留在储藏中）</strong>
+                <strong>临时保存并切换（改动留在列表中）</strong>
                 <small>切换后工作区干净，可在临时保存中随时取回</small>
               </span>
             </label>
@@ -1158,12 +1195,12 @@
                 data-stash-switch-mode="apply"
                 checked={flow.mode === "apply"}
                 disabled={working !== null || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : working ? `${working}…` : "暂存、切换并尝试将改动带回目标分支"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : working ? `${working}…` : "临时保存、切换并尝试将改动带回目标分支"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "apply" }; }}
               />
               <span>
-                <strong>暂存、切换并尝试带回改动（Apply）</strong>
-                <small>切完后尝试应用储藏；若冲突将保留原储藏并提示解决</small>
+                <strong>临时保存、切换并尝试带回改动</strong>
+                <small>切完后自动恢复改动；若发生冲突将保留原临时保存记录并提示解决</small>
               </span>
             </label>
           </div>
@@ -1180,18 +1217,18 @@
               data-stash-switch-confirm
               disabled={working !== null || blockedReason !== null || flow.loadingPreview || !canStashSwitch || emptyPreview}
               title={!canStashSwitch
-                ? "请先升级 SSH 远端组件以启用暂存并切换"
+                ? "请先升级 SSH 远端组件以启用临时保存并切换"
                 : emptyPreview
                   ? (untrackedCount > 0 && !flow.includeUntracked
-                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再暂存并切换"
-                    : "当前没有可暂存的工作区改动")
-                  : blockedReason ?? (flow.mode === "apply" ? "暂存改动、切换分支并尝试带回改动" : "暂存改动并切换分支")}
+                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再临时保存并切换"
+                    : "当前没有可临时保存的工作区改动")
+                  : blockedReason ?? (flow.mode === "apply" ? "临时保存改动、切换分支并尝试带回改动" : "临时保存改动并切换分支")}
               onclick={() => void confirmStashSwitch()}
             >
               {#if working}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}
-              {flow.mode === "apply" ? "暂存并带回改动" : "暂存并切换"}
+              {flow.mode === "apply" ? "临时保存并带回改动" : "临时保存并切换"}
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" data-stash-switch-cancel disabled={working !== null} title={working ? `${working}…` : "取消暂存并切换"} onclick={cancelStashSwitch}>取消</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-stash-switch-cancel disabled={working !== null} title={working ? `${working}…` : "取消临时保存并切换"} onclick={cancelStashSwitch}>取消</button>
           </div>
         {/if}
       </div>

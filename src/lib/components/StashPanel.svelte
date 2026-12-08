@@ -16,7 +16,8 @@
     type StatusSnapshot,
   } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
-  import { isContextKey } from "./ContextMenu.svelte";
+  import { joinMenuGroups } from "../menu-helpers";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -79,6 +80,8 @@
   let reloadToken = $state(0);
   let confirmRecord = $state<StashRecord | null>(null);
   let recordQuery = $state("");
+  let recordMenu = $state<ContextMenuRequest | null>(null);
+  let recordMenuReturnFocus = $state<HTMLElement | null>(null);
 
   /* 展开预览单个临时保存记录的文件清单与只读差异。 */
   let expandedOid = $state<string | null>(null);
@@ -126,6 +129,8 @@
     if (repo === seenRepo) return;
     seenRepo = repo;
     recordQuery = "";
+    recordMenu = null;
+    recordMenuReturnFocus = null;
     branchPrompt = null;
     branched = null;
     locatedInitialOid = null;
@@ -251,7 +256,7 @@
         ? "重新读取失败：下面仍是上次读到的范围，可能已经过期。"
         : "没有读到可保存的范围：读取失败，重新读取后才会给出结论。"
       : stagedEmptyBlocker
-        ? "暂存区为空，无法使用「仅保存已暂存改动（--staged）」。请先暂存文件或关闭该选项。"
+        ? "暂存区为空，无法使用「仅保存已暂存改动」。请先暂存文件或关闭该选项。"
         : (preview?.summary ?? "正在确认将保存的范围。"),
   );
   /** 保存按钮为什么不可用：读取失败与「没有可保存的改动」是两回事，标题要说清是哪一种。 */
@@ -261,7 +266,7 @@
       : readFailed && !stash
         ? "还没读到可保存的范围，先重新读取"
         : stagedEmptyBlocker
-          ? "暂存区为空，无法执行 --staged"
+          ? "暂存区为空，无法仅保存已暂存改动"
           : !preview?.canSave
             ? "没有可保存的改动"
             : undefined,
@@ -617,6 +622,67 @@
     confirmRecord = record;
   }
 
+  /** 临时保存记录行菜单：整行右键、菜单键或行尾「⋯」共用这一份。 */
+  function openRecordMenu(
+    record: StashRecord,
+    point: { x: number; y: number },
+    returnFocusEl: HTMLElement | null = null,
+  ) {
+    const busyReason = disabled || busy ? BUSY_REASON : undefined;
+    const isExpanded = expandedOid === record.oid;
+    const entries = joinMenuGroups(
+      [
+        {
+          id: "pop",
+          label: "恢复并删除",
+          icon: "undo",
+          disabledReason: busyReason,
+          run: () => pop(record.oid),
+        },
+        {
+          id: "apply",
+          label: "恢复并保留记录",
+          icon: "download",
+          disabledReason: busyReason,
+          run: () => restore(record.oid),
+        },
+        {
+          id: "branch",
+          label: "从此记录新建分支…",
+          icon: "branch",
+          disabledReason: busyReason,
+          run: () => void openBranchPrompt(record),
+        },
+      ],
+      [
+        {
+          id: "preview",
+          label: isExpanded ? "收起内容预览" : "展开内容预览",
+          icon: "eye",
+          run: () => void togglePreview(record),
+        },
+        {
+          id: "copy-oid",
+          label: "复制记录哈希",
+          icon: "copy",
+          run: () => void copyText(record.oid, "临时保存哈希"),
+        },
+      ],
+      [
+        {
+          id: "delete",
+          label: "删除记录…",
+          icon: "trash",
+          danger: true,
+          disabledReason: busyReason,
+          run: () => askDelete(record),
+        },
+      ],
+    );
+    recordMenuReturnFocus = returnFocusEl;
+    recordMenu = { x: point.x, y: point.y, entries, label: `临时保存 ${shortOid(record.oid)} 的操作` };
+  }
+
   function cancelDelete() {
     confirmRecord = null;
   }
@@ -656,45 +722,45 @@
         <div class="stash-section-head">
           <h2 id="stash-new-title">保存当前改动</h2>
           <span class="spacer"></span>
-          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : undefined}>
+          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动」互斥" : undefined}>
             <input
               type="checkbox"
               checked={includeUntracked}
-              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : undefined}
+              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动」互斥" : undefined}
               disabled={busy || disabled || stagedOnly}
               onchange={(event) => setIncludeUntracked((event.currentTarget as HTMLInputElement).checked)}
             />
             包含未跟踪文件
           </label>
         </div>
-        <div class="stash-extra-options" role="group" aria-label="高级暂存选项">
-          <label class="switch" title="仅收起已暂存改动，工作区未暂存改动与未跟踪文件保持不动（与「包含未跟踪文件」「保留暂存区」互斥）">
+        <div class="stash-extra-options" role="group" aria-label="高级临时保存选项">
+          <label class="switch" title="仅收起已暂存改动，工作区未暂存改动与未跟踪文件保持不动（对应 --staged，与「包含未跟踪文件」「保留暂存区」互斥）">
             <input
               type="checkbox"
               data-stash-staged-only
               checked={stagedOnly}
-              title={busy || disabled ? BUSY_REASON : "仅收起已暂存改动，工作区未暂存改动保持不动"}
+              title={busy || disabled ? BUSY_REASON : "仅收起已暂存改动，工作区未暂存改动保持不动（对应 --staged）"}
               disabled={busy || disabled}
               onchange={(event) => setStagedOnly((event.currentTarget as HTMLInputElement).checked)}
             />
-            仅保存已暂存改动（--staged）
+            仅保存已暂存改动
           </label>
-          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : "保存后保留已暂存改动在暂存区，仅收起未暂存改动"}>
+          <label class="switch" title={stagedOnly ? "与「仅保存已暂存改动」互斥" : "保存后保留已暂存改动在暂存区，仅收起未暂存改动（对应 --keep-index）"}>
             <input
               type="checkbox"
               data-stash-keep-index
               checked={keepIndex}
-              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动（--staged）」互斥" : "保存后保留已暂存改动在暂存区"}
+              title={busy || disabled ? BUSY_REASON : stagedOnly ? "与「仅保存已暂存改动」互斥" : "保存后保留已暂存改动在暂存区（对应 --keep-index）"}
               disabled={busy || disabled || stagedOnly}
               onchange={(event) => setKeepIndex((event.currentTarget as HTMLInputElement).checked)}
             />
-            保留已暂存改动在暂存区（--keep-index）
+            保留已暂存改动在暂存区
           </label>
         </div>
         {#if stagedOnly}
-          <p class="hint stash-option-hint" data-stash-mutex-note>已启用 --staged：与「包含未跟踪文件」及「保留暂存区」互斥，仅收起暂存区内的改动。</p>
+          <p class="hint stash-option-hint" data-stash-mutex-note>已启用「仅保存已暂存改动」：与「包含未跟踪文件」及「保留暂存区」互斥，仅收起暂存区内的改动。</p>
         {:else if keepIndex}
-          <p class="hint stash-option-hint" data-stash-mutex-note>已启用 --keep-index：暂存区内的改动将保留在暂存区中，不会随工作区一并清空。</p>
+          <p class="hint stash-option-hint" data-stash-mutex-note>已启用「保留已暂存改动在暂存区」：暂存区内的改动将保留在暂存区中，不会随工作区一并清空。</p>
         {/if}
         {#if selectedPaths.length > 0}
           <div class="stash-selected-scope" data-stash-selected-paths role="status">
@@ -906,14 +972,27 @@
           {#each filteredRecords as record (record.oid)}
             {@const isExpanded = expandedOid === record.oid}
             <div class="stash-record-wrap" class:expanded={isExpanded} data-stash-record={record.oid}>
-              <div class="stash-record">
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="stash-record"
+                oncontextmenu={(event) => {
+                  event.preventDefault();
+                  openRecordMenu(record, { x: event.clientX, y: event.clientY });
+                }}
+              >
                 <button
                   type="button"
                   class="stash-record-toggle"
                   aria-expanded={isExpanded}
                   aria-label={isExpanded ? `收起临时保存 ${shortOid(record.oid)} 预览` : `预览临时保存 ${shortOid(record.oid)} 内容`}
-                  title={isExpanded ? "收起内容预览" : "展开查看变更文件与只读差异"}
+                  title={isExpanded ? "收起内容预览" : "展开查看变更文件与只读差异（右键查看更多操作）"}
                   onclick={() => void togglePreview(record)}
+                  onkeydown={(event) => {
+                    if (isContextKey(event)) {
+                      event.preventDefault();
+                      openRecordMenu(record, pointFor(event.currentTarget), event.currentTarget);
+                    }
+                  }}
                 >
                   <span class="sr-chevron"><Icon name="chevron-right" size={13} class={isExpanded ? "rot90" : ""} /></span>
                   <span class="sr-icon"><Icon name="archive" size={14} /></span>
@@ -924,17 +1003,9 @@
                     </span>
                   </div>
                 </button>
-                <!-- 每条记录的动作都用次级按钮：弹窗里唯一的实心主按钮留给「临时保存」，
-                     列表里逐行重复的高亮按钮会互相抢视线。 -->
+                <!-- 行尾只留最高频直达动作「恢复并删除」与「⋯」更多菜单，其余动作（恢复并保留、新建分支、复制、删除）
+                     统一收进 ContextMenu，右键整行与点「⋯」打开同一份菜单。 -->
                 <div class="stash-record-actions">
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    data-stash-branch={record.oid}
-                    title={disabled || busy ? BUSY_REASON : "从该临时保存的原始基线创建并切换到新分支，同时应用此记录（git stash branch）"}
-                    disabled={disabled || busy}
-                    onclick={() => void openBranchPrompt(record)}
-                  >新建分支…</button>
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm"
@@ -945,18 +1016,17 @@
                   >恢复并删除</button>
                   <button
                     type="button"
-                    class="btn btn-secondary btn-sm"
-                    title={disabled || busy ? BUSY_REASON : "恢复到工作区，原记录仍保留"}
-                    disabled={disabled || busy}
-                    onclick={() => restore(record.oid)}
-                  >恢复</button>
-                  <button
-                    type="button"
-                    class="btn btn-danger-soft btn-sm"
-                    title={disabled || busy ? BUSY_REASON : undefined}
-                    disabled={disabled || busy}
-                    onclick={() => askDelete(record)}
-                  >删除</button>
+                    class="icon-btn sm"
+                    data-stash-more={record.oid}
+                    aria-label={`临时保存 ${shortOid(record.oid)} 的更多操作`}
+                    aria-haspopup="menu"
+                    title="更多操作：恢复并保留、新建分支、预览内容、复制哈希、删除"
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      openRecordMenu(record, { x: rect.right - 220, y: rect.bottom + 4 }, event.currentTarget);
+                    }}
+                  ><Icon name="more" size={14} /></button>
                 </div>
               </div>
               {#if isExpanded}
@@ -1066,7 +1136,7 @@
           />
         </div>
         <p class="hint">
-          应用成功且无冲突时，按 Git 语义移除记录 <code>{shortOid(branchPrompt.record.oid)}</code>；若发生冲突则保留原记录并提示冲突文件。
+          应用成功且无冲突时，将自动移除记录 <code>{shortOid(branchPrompt.record.oid)}</code>；若发生冲突则保留原记录并提示冲突文件。
         </p>
         {#if branchPrompt.error}
           <div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{branchPrompt.error}</span></div>
@@ -1101,6 +1171,16 @@
       confirmIcon="trash"
       onConfirm={confirmDelete}
       onCancel={cancelDelete}
+    />
+  {/if}
+  {#if recordMenu}
+    <ContextMenu
+      request={recordMenu}
+      returnFocus={recordMenuReturnFocus}
+      onClose={() => {
+        recordMenu = null;
+        recordMenuReturnFocus = null;
+      }}
     />
   {/if}
 </section>

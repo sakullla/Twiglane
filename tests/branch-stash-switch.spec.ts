@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   BranchRecord,
@@ -19,6 +19,12 @@ const api = vi.hoisted(() => ({
   trackRemoteAs: vi.fn(),
   stashState: vi.fn(),
   switchBranchWithStash: vi.fn(),
+  applyStash: vi.fn(),
+  popStash: vi.fn(),
+  stashBranch: vi.fn(),
+  deleteStash: vi.fn(),
+  stashDetail: vi.fn(),
+  stashFileDiff: vi.fn(),
 }));
 const remoteHasCapability = vi.hoisted(() => vi.fn((_key: string, _cap: string) => true));
 const pickDirectory = vi.hoisted(() => vi.fn());
@@ -31,6 +37,7 @@ vi.mock("../src/lib/api", () => ({
 
 import BranchDialog from "../src/lib/components/BranchDialog.svelte";
 import BranchSwitcher from "../src/lib/components/BranchSwitcher.svelte";
+import StashPanel from "../src/lib/components/StashPanel.svelte";
 
 const STASH_OID = "9".repeat(40);
 const HEAD_OID = "a".repeat(40);
@@ -83,7 +90,7 @@ function makeStashState(includeUntracked: boolean, generation = 5): StashState {
       willSaveCount: includeUntracked ? 2 : 1,
       willSavePaths: includeUntracked ? ["src/app.ts", "notes.tmp"] : ["src/app.ts"],
       canSave: true,
-      summary: includeUntracked ? "将暂存 2 个文件" : "将暂存 1 个文件",
+      summary: includeUntracked ? "将临时保存 2 个文件" : "将临时保存 1 个文件",
     },
     records: [],
     snapshot: makeOpened().snapshot,
@@ -116,7 +123,7 @@ function makeSwitchResult(extra: Partial<SwitchWithStashResult> = {}): SwitchWit
     kept: true,
     conflicted: false,
     conflictPaths: [],
-    note: "已暂存改动并切换到 feature。",
+    note: "已临时保存改动并切换到 feature。",
     ...extra,
   };
 }
@@ -178,13 +185,17 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     const featureOpt = await screen.findByText("feature");
     await fireEvent.click(featureOpt);
 
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
-    expect(card.textContent).toContain("暂存改动并切换到 feature");
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
+    expect(card.textContent).toContain("临时保存改动并切换到 feature");
+    expect(card.textContent).not.toContain("暂存");
+    expect(card.textContent).not.toContain("储藏");
+    expect(card.textContent).not.toContain("Apply");
     await waitFor(() => expect(api.stashState).toHaveBeenCalledWith("/repo", false, 4, 1));
     expect(card.textContent).toContain("已跟踪 1 个");
     expect(card.textContent).toContain("src/app.ts");
 
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
+    expect(confirmBtn.textContent?.trim()).toBe("临时保存并切换");
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
     await fireEvent.click(confirmBtn);
 
@@ -209,7 +220,7 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
         kept: true,
         conflicted: true,
         conflictPaths: ["src/app.ts"],
-        note: "已切换到 feature，带回改动时产生冲突，原储藏已保留。",
+        note: "已切换到 feature，带回改动时产生冲突，原临时保存记录已保留。",
       }),
     );
 
@@ -235,7 +246,7 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     });
 
     await fireEvent.click(await screen.findByText("feature"));
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
     await waitFor(() => expect(api.stashState).toHaveBeenCalledWith("/repo", true, 4, 1));
 
     const untrackedCheckbox = card.querySelector("[data-stash-switch-untracked]") as HTMLInputElement;
@@ -246,13 +257,15 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     await fireEvent.click(applyRadio);
 
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
+    expect(confirmBtn.textContent?.trim()).toBe("临时保存并带回改动");
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
     await fireEvent.click(confirmBtn);
 
     await waitFor(() =>
       expect(api.switchBranchWithStash).toHaveBeenCalledWith("/repo", "feature", null, "apply", true, 5, 1),
     );
-    expect(card.textContent).toContain("原储藏记录");
+    expect(card.textContent).toContain("原临时保存记录");
+    expect(card.textContent).not.toContain("储藏");
     expect(card.textContent).toContain("9999999");
     expect(card.textContent).toContain("src/app.ts");
     expect(onClose).not.toHaveBeenCalled();
@@ -287,7 +300,7 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     });
 
     await fireEvent.click(await screen.findByText("feature"));
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
 
@@ -300,10 +313,11 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     await fireEvent.click(confirmBtn);
     await waitFor(() => expect(card.querySelector("[data-stash-switch-stale]")).toBeTruthy());
     expect(card.textContent).toContain("仓库在预览后已发生变化");
+    expect(card.textContent).not.toContain("未暂存");
 
     // 点击取消 -> 卡片关闭，不再触发写入
     await fireEvent.click(card.querySelector("[data-stash-switch-cancel]") as HTMLButtonElement);
-    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "临时保存改动并切换分支" })).toBeNull();
     expect(api.switchBranchWithStash).toHaveBeenCalledTimes(1);
   });
 
@@ -329,14 +343,14 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     });
 
     await fireEvent.click(await screen.findByText("feature"));
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
     await waitFor(() => expect(card.querySelector("[data-stash-switch-unsupported]")).toBeTruthy());
     expect(card.textContent).toContain("升级远端组件");
     expect((card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("存在进行中操作（merge/bisect）、未合并冲突或空仓时不进入暂存并切换流；预览无可暂存改动时禁用确认并给出提示", async () => {
-    // 1. 进行中的 merge：即使后端返回 local_changes 也不展开暂存并切换，按普通失败上报
+  it("存在进行中操作（merge/bisect）、未合并冲突或空仓时不进入临时保存并切换流；预览无可保存改动时禁用确认并给出提示", async () => {
+    // 1. 进行中的 merge：即使后端返回 local_changes 也不展开临时保存并切换，按普通失败上报
     api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "合并进行中无法切换", generation: 4 });
     const onFailure = vi.fn();
     const mergeView = render(BranchSwitcher, {
@@ -358,10 +372,10 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     });
     await fireEvent.click(await screen.findByText("feature"));
     await waitFor(() => expect(onFailure).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "临时保存改动并切换分支" })).toBeNull();
     mergeView.unmount();
 
-    // 2. 存在未合并冲突文件：不进入暂存并切换流
+    // 2. 存在未合并冲突文件：不进入临时保存并切换流
     api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "存在未解决冲突", generation: 4 });
     const onFailureConflict = vi.fn();
     const conflictView = render(BranchSwitcher, {
@@ -388,7 +402,7 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
     });
     await fireEvent.click(await screen.findByText("feature"));
     await waitFor(() => expect(onFailureConflict).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "临时保存改动并切换分支" })).toBeNull();
     conflictView.unmount();
 
     // 3. 预览 canSave === false（例如仅有未跟踪文件且未勾选包含未跟踪）-> 确认按钮禁用并写明原因
@@ -406,7 +420,7 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
         willSaveCount: 0,
         willSavePaths: [],
         canSave: false,
-        summary: "没有可暂存的已跟踪改动",
+        summary: "没有可临时保存的已跟踪改动",
       },
     });
     render(BranchSwitcher, {
@@ -427,15 +441,15 @@ describe("R1 BranchSwitcher 脏工作区暂存并切换", () => {
       },
     });
     await fireEvent.click(await screen.findByText("feature"));
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
     await waitFor(() => expect(confirmBtn.getAttribute("title")).toContain("勾选「包含未跟踪文件」"));
     expect(confirmBtn.disabled).toBe(true);
   });
 });
 
-describe("R1 BranchDialog 脏工作区暂存并切换", () => {
-  it("BranchDialog 捕获 local_changes 后就地展开卡片，支持切换未跟踪开关并执行暂存并切换", async () => {
+describe("R1 BranchDialog 脏工作区临时保存并切换", () => {
+  it("BranchDialog 捕获 local_changes 后就地展开卡片，术语全量统一为临时保存并执行切换", async () => {
     api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "存在未提交修改", generation: 4 });
     api.switchBranchWithStash.mockResolvedValueOnce(makeSwitchResult({ mode: "keep", applied: false }));
     const onClose = vi.fn();
@@ -457,7 +471,10 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     const featureRow = await screen.findByText("feature");
     await fireEvent.click(featureRow);
 
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
+    expect(card.textContent).not.toContain("暂存");
+    expect(card.textContent).not.toContain("储藏");
+    expect(card.textContent).not.toContain("Apply");
     await waitFor(() => expect(api.stashState).toHaveBeenCalledWith("/repo", false, 4, 1));
 
     const untrackedToggle = card.querySelector("[data-stash-switch-untracked]") as HTMLInputElement;
@@ -475,7 +492,7 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("BranchDialog 接管 local_changes 与 stale 重新预览时不重复上报 onFailure；有进行中操作时不进入暂存切换流", async () => {
+  it("BranchDialog 接管 local_changes 与 stale 重新预览时不重复上报 onFailure；有进行中操作时不进入临时保存切换流", async () => {
     api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "存在未提交修改", generation: 4 });
     api.switchBranchWithStash.mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化", generation: 7 });
     const onFailure = vi.fn();
@@ -495,8 +512,8 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     });
 
     await fireEvent.click(await screen.findByText("feature"));
-    const card = await screen.findByRole("region", { name: "暂存改动并切换分支" });
-    expect(onFailure, "local_changes 被接管为暂存并切换流，不应触发 onFailure").not.toHaveBeenCalled();
+    const card = await screen.findByRole("region", { name: "临时保存改动并切换分支" });
+    expect(onFailure, "local_changes 被接管为临时保存并切换流，不应触发 onFailure").not.toHaveBeenCalled();
 
     const confirmBtn = card.querySelector("[data-stash-switch-confirm]") as HTMLButtonElement;
     await waitFor(() => expect(confirmBtn.disabled).toBe(false));
@@ -506,7 +523,7 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     expect(onFailure, "stale 被接管为重新预览提示，不应触发 onFailure").not.toHaveBeenCalled();
     view.unmount();
 
-    // 进行中的 bisect：拦截暂存并切换，按普通失败上报
+    // 进行中的 bisect：拦截临时保存并切换，按普通失败上报
     api.switchBranch.mockRejectedValueOnce({ code: "local_changes", message: "bisect 期间不能切换", generation: 4 });
     const onFailureBisect = vi.fn();
     render(BranchDialog, {
@@ -524,6 +541,112 @@ describe("R1 BranchDialog 脏工作区暂存并切换", () => {
     });
     await fireEvent.click(await screen.findByText("feature"));
     await waitFor(() => expect(onFailureBisect).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("region", { name: "暂存改动并切换分支" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "临时保存改动并切换分支" })).toBeNull();
+  });
+});
+
+describe("T3 StashPanel 行操作收敛与去裸参数人话改写", () => {
+  it("去除 --staged/--keep-index 主标签裸参数，行尾收起为「恢复并删除」+「⋯」，并支持整行右键与菜单动作", async () => {
+    const record = {
+      oid: STASH_OID,
+      message: "重构导航栏草稿",
+      committedAt: 1_700_000_000,
+      parentOid: HEAD_OID,
+    };
+    api.stashState.mockResolvedValue({
+      ...makeStashState(false, 4),
+      records: [record],
+    });
+    api.applyStash.mockResolvedValue({
+      generation: 5,
+      oid: STASH_OID,
+      kept: true,
+      conflicted: false,
+      conflictPaths: [],
+      note: "已恢复并保留记录。",
+      snapshot: makeOpened({ generation: 5 }).snapshot,
+    });
+    api.stashBranch.mockResolvedValue({
+      generation: 6,
+      oid: STASH_OID,
+      branch: "feat/from-stash",
+      kept: false,
+      conflicted: false,
+      conflictPaths: [],
+      note: "已创建并切换到分支 feat/from-stash。",
+      snapshot: makeOpened({ generation: 6 }).snapshot,
+    });
+    api.deleteStash.mockResolvedValue({
+      ...makeStashState(false, 7),
+      records: [],
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    render(StashPanel, {
+      props: {
+        opened: makeOpened(),
+        disabled: false,
+        nextId: () => 10,
+        onGeneration: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenChanges: vi.fn(),
+      },
+    });
+
+    await screen.findByText("重构导航栏草稿");
+
+    // 高级选项主标签去除 --staged / --keep-index 裸参数，保留在 tooltip 中。
+    const extraGroup = screen.getByRole("group", { name: "高级临时保存选项" });
+    expect(extraGroup.textContent).toContain("仅保存已暂存改动");
+    expect(extraGroup.textContent).toContain("保留已暂存改动在暂存区");
+    expect(extraGroup.textContent).not.toContain("--staged");
+    expect(extraGroup.textContent).not.toContain("--keep-index");
+
+    // 行尾仅保留高频直达「恢复并删除」与「⋯」更多按钮，不再平铺 4 个按钮。
+    const row = document.querySelector<HTMLElement>(`[data-stash-record="${STASH_OID}"] .stash-record`)!;
+    const actionButtons = [...row.querySelectorAll<HTMLButtonElement>(".stash-record-actions button")];
+    expect(actionButtons).toHaveLength(2);
+    expect(actionButtons[0].textContent?.trim()).toBe("恢复并删除");
+    expect(actionButtons[1].getAttribute("data-stash-more")).toBe(STASH_OID);
+
+    // 点击「⋯」打开统一 ContextMenu，可执行「恢复并保留记录」。
+    await fireEvent.click(actionButtons[1]);
+    let menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.getAttribute("aria-label"))).toEqual([
+      "恢复并删除",
+      "恢复并保留记录",
+      "从此记录新建分支…",
+      "展开内容预览",
+      "复制记录哈希",
+      "删除记录…",
+    ]);
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "恢复并保留记录" }));
+    await waitFor(() => expect(api.applyStash).toHaveBeenCalledWith("/repo", STASH_OID, 4, 10));
+
+    // 整行右键打开同一份菜单，支持复制哈希与新建分支。
+    await fireEvent.contextMenu(row, { clientX: 60, clientY: 80 });
+    menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "复制记录哈希" }));
+    expect(writeText).toHaveBeenCalledWith(STASH_OID);
+
+    await fireEvent.contextMenu(row, { clientX: 60, clientY: 80 });
+    menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "从此记录新建分支…" }));
+    const branchDialog = await screen.findByRole("dialog", { name: "从临时保存新建分支" });
+    await fireEvent.input(within(branchDialog).getByLabelText("新分支名称"), { target: { value: "feat/from-stash" } });
+    await fireEvent.submit(branchDialog.querySelector("form")!);
+    await waitFor(() => expect(api.stashBranch).toHaveBeenCalledWith("/repo", STASH_OID, "feat/from-stash", 4, 10));
+
+    // 通过菜单删除记录仍走二次确认。
+    await fireEvent.contextMenu(row, { clientX: 60, clientY: 80 });
+    menu = screen.getByRole("menu", { name: "临时保存 9999999 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "删除记录…" }));
+    const confirm = await screen.findByRole("dialog", { name: "删除临时保存" });
+    await fireEvent.click(within(confirm).getByRole("button", { name: "删除记录" }));
+    await waitFor(() => expect(api.deleteStash).toHaveBeenCalledWith("/repo", STASH_OID, true, 4, 10));
   });
 });

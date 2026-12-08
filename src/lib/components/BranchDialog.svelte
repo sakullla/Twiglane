@@ -17,6 +17,7 @@
     worktreeFolderName,
   } from "../worktree-path";
   import { bucketBranches, filterBranches, groupIsOpen, isDefaultBranch, mainBranchNames, trackNameFor } from "../branches";
+  import { joinMenuGroups } from "../menu-helpers";
   import { recordRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
   import type {
@@ -327,6 +328,11 @@
   });
   let remoteCount = $derived(branches.reduce((count, branch) => count + Number(branch.remote), 0));
   let localCount = $derived(branches.length - remoteCount);
+  let hasLinkedWorktrees = $derived(
+    branches.some((branch) => Boolean(branch.worktree && !branch.current)) ||
+      Object.values(worktreeMeta).some((item) => item.linked || item.prunable || item.missing) ||
+      Object.values(worktreeHeads).some((head) => head.worktree || head.missing),
+  );
   let listScope = $derived(tab === "remote" ? "remote" : "local");
   let visibleBranches = $derived(
     filterBranches(
@@ -505,7 +511,7 @@
     if (head?.missing || meta?.prunable) {
       return "目录已经不存在，请点击「清理失效工作区」预览并移除记录";
     }
-    if (head && !head.worktree) return "这是主工作区，不能删除；只能删除 git worktree add 建出来的附属工作区";
+    if (head && !head.worktree) return "这是主工作区，不能删除；只能删除附属工作区";
     return undefined;
   }
 
@@ -950,34 +956,27 @@
     return undefined;
   }
 
-  /** 分支行的操作菜单：右键、菜单键或行尾的「⋯」都打开这一份。 */
+  /** 分支行的操作菜单：右键、菜单键或行尾的「⋯」都打开这一份；与分支弹层统一分组，当前分支隐藏自指无意义项。 */
   function branchMenu(branch: BranchRecord, point: { x: number; y: number }) {
     if (elsewhereReason(branch)) {
       worktreeMenu(branch, point);
       return;
     }
     const busy = blocked || openingWorktree ? (blockedReason ?? BUSY_REASON) : undefined;
-    const currentReason = branch.current ? "这就是当前分支" : undefined;
     const elsewhere = elsewhereReason(branch);
-    const entries: ContextMenuEntry[] = [
-      {
+
+    const navigationGroup: ContextMenuEntry[] = [];
+    if (!branch.current) {
+      navigationGroup.push({
         id: "switch",
         label: branch.remote ? "检出为本地分支并切换" : "切换到此分支",
         icon: "check-circle",
-        disabledReason: currentReason ?? elsewhere ?? busy,
+        disabledReason: elsewhere ?? busy,
         run: () => void switchTo(branch.name),
-      },
-    ];
-    if (branch.worktree && !branch.current) {
-      entries.push({
-        id: "open-worktree",
-        label: "打开此工作区",
-        icon: "folder-open",
-        disabledReason: busy,
-        run: () => void openWorktree(branch.worktree ?? ""),
       });
     }
-    entries.push(
+
+    const branchGroup: ContextMenuEntry[] = [
       {
         id: "create",
         label: "从此分支新建分支…",
@@ -985,9 +984,9 @@
         disabledReason: busy,
         run: () => createFrom(branch),
       },
-    );
+    ];
     if (onCompare && !branch.current) {
-      entries.push({
+      branchGroup.push({
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
@@ -1002,36 +1001,41 @@
         },
       });
     }
-    if (onMergeBranch) {
-      entries.push({
-        id: "merge",
-        label: `合并到当前分支（${current.name ?? "HEAD"}）…`,
-        icon: "merge",
-        disabledReason: currentReason ?? busy,
-        run: () => onMergeBranch?.(branch.name),
-      });
+
+    const mergeGroup: ContextMenuEntry[] = [];
+    if (!branch.current) {
+      if (onMergeBranch) {
+        mergeGroup.push({
+          id: "merge",
+          label: `合并到当前分支（${current.name ?? "HEAD"}）…`,
+          icon: "merge",
+          disabledReason: busy,
+          run: () => onMergeBranch?.(branch.name),
+        });
+      }
+      if (onMergeInto && !branch.remote && current.name) {
+        mergeGroup.push({
+          id: "merge-into",
+          label: `把 ${current.name} 合并到此分支…`,
+          icon: "merge",
+          disabledReason: elsewhere ?? busy,
+          run: () => onMergeInto?.(branch.name),
+        });
+      }
+      if (onRebaseBranch && current.name) {
+        mergeGroup.push({
+          id: "rebase",
+          label: "把当前分支变基到此分支…",
+          icon: "branch",
+          disabledReason: elsewhere ?? busy,
+          run: () => onRebaseBranch?.(branch.name),
+        });
+      }
     }
-    if (onMergeInto && !branch.remote && current.name) {
-      entries.push({
-        id: "merge-into",
-        label: `把 ${current.name} 合并到此分支…`,
-        icon: "merge",
-        disabledReason: currentReason ?? elsewhere ?? busy,
-        run: () => onMergeInto?.(branch.name),
-      });
-    }
-    if (onRebaseBranch && current.name) {
-      entries.push({
-        id: "rebase",
-        label: "把当前分支变基到此分支…",
-        icon: "branch",
-        disabledReason: currentReason ?? elsewhere ?? busy,
-        run: () => onRebaseBranch?.(branch.name),
-      });
-    }
-    entries.push({ separator: true });
+
+    const editGroup: ContextMenuEntry[] = [];
     if (branch.remote && canChangeUpstream && !branch.name.endsWith("/HEAD")) {
-      entries.push({
+      editGroup.push({
         id: "set-upstream",
         label: `设为 ${current.name} 的上游`,
         icon: "link",
@@ -1040,18 +1044,29 @@
       });
     }
     if (!branch.remote) {
-      entries.push({ id: "rename", label: "重命名…", icon: "pencil", disabledReason: elsewhere ?? busy, run: () => void askRename(branch) });
+      editGroup.push({
+        id: "rename",
+        label: "重命名…",
+        icon: "pencil",
+        disabledReason: elsewhere ?? busy,
+        run: () => void askRename(branch),
+      });
     }
-    entries.push({ id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) });
-    entries.push({ separator: true });
-    entries.push({
-      id: "delete",
-      label: branch.remote ? "从远程删除…" : "删除…",
-      icon: "trash",
-      danger: true,
-      disabledReason: branch.current ? "不能删除当前分支，先切换到其他分支" : (elsewhere ?? busy),
-      run: () => requestDelete(branch),
-    });
+    editGroup.push({ id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) });
+
+    const dangerGroup: ContextMenuEntry[] = [];
+    if (!branch.current) {
+      dangerGroup.push({
+        id: "delete",
+        label: branch.remote ? "从远程删除…" : "删除…",
+        icon: "trash",
+        danger: true,
+        disabledReason: elsewhere ?? busy,
+        run: () => requestDelete(branch),
+      });
+    }
+
+    const entries = joinMenuGroups(navigationGroup, branchGroup, mergeGroup, editGroup, dangerGroup);
     menu = { x: point.x, y: point.y, entries, label: `${branch.name} 的操作` };
   }
 
@@ -1063,13 +1078,17 @@
   function worktreeMenu(branch: BranchRecord, point: { x: number; y: number }) {
     const busy = blocked || openingWorktree ? (blockedReason ?? BUSY_REASON) : undefined;
     const path = branch.worktree ?? "";
-    const entries: ContextMenuEntry[] = [
+
+    const navigationGroup: ContextMenuEntry[] = [
       { heading: `已在工作区 ${worktreeName(path)} 中检出` },
       { id: "open-worktree", label: "打开此工作区", icon: "folder-open", disabledReason: busy, run: () => void openWorktree(path) },
+    ];
+
+    const branchGroup: ContextMenuEntry[] = [
       { id: "create", label: "从此分支新建分支…", icon: "plus", disabledReason: busy, run: () => createFrom(branch) },
     ];
     if (onCompare && !branch.current) {
-      entries.push({
+      branchGroup.push({
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
@@ -1084,8 +1103,10 @@
         },
       });
     }
+
+    const mergeGroup: ContextMenuEntry[] = [];
     if (onMergeBranch) {
-      entries.push({
+      mergeGroup.push({
         id: "merge",
         label: `合并到当前分支（${current.name ?? "HEAD"}）…`,
         icon: "merge",
@@ -1094,7 +1115,7 @@
       });
     }
     if (onRebaseBranch && current.name) {
-      entries.push({
+      mergeGroup.push({
         id: "rebase",
         label: "把当前分支变基到此分支…",
         icon: "branch",
@@ -1102,16 +1123,18 @@
         run: () => onRebaseBranch?.(branch.name),
       });
     }
+
+    const copyGroup: ContextMenuEntry[] = [
+      { id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) },
+      { id: "copy-worktree", label: "复制工作区路径", icon: "copy", run: () => void copyText(path, "工作区路径") },
+    ];
+
     const head = worktreeHeads[path];
     const meta = worktreeMeta[path];
     const isMissing = Boolean(head?.missing || meta?.prunable);
     const isLinked = head ? head.worktree : true;
     const isLocked = Boolean(meta?.locked);
-    entries.push(
-      { separator: true },
-      { id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) },
-      { id: "copy-worktree", label: "复制工作区路径", icon: "copy", run: () => void copyText(path, "工作区路径") },
-      { separator: true },
+    const worktreeManageGroup: ContextMenuEntry[] = [
       ...(isLinked && !isMissing
         ? [
             isLocked
@@ -1150,7 +1173,9 @@
         disabledReason: worktreeRemoveReason(path) ?? busy,
         run: () => requestDelete(branch),
       },
-    );
+    ];
+
+    const entries = joinMenuGroups(navigationGroup, branchGroup, mergeGroup, copyGroup, worktreeManageGroup);
     menu = { x: point.x, y: point.y, entries, label: `${branch.name} 的操作` };
   }
 
@@ -1512,7 +1537,7 @@
     if (currentRepo.generation > flow.previewGeneration) {
       stashSwitch = {
         ...flow,
-        staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+        staleNotice: "仓库在预览后已发生变化，本次未临时保存或切换。已重新核对受影响改动，请确认后再执行。",
       };
       await loadStashSwitchPreview(flow.includeUntracked, currentRepo.generation);
       return;
@@ -1550,7 +1575,7 @@
         errorText = null;
         stashSwitch = {
           ...flow,
-          staleNotice: "仓库在预览后已发生变化，本次未暂存或切换。已重新核对受影响改动，请确认后再执行。",
+          staleNotice: "仓库在预览后已发生变化，本次未临时保存或切换。已重新核对受影响改动，请确认后再执行。",
         };
         void loadStashSwitchPreview(flow.includeUntracked, lastFailure?.generation ?? opened.generation);
       }
@@ -1565,7 +1590,7 @@
     onStashSwitchResult?.(result);
     const target = result.snapshot.branch.name ?? flow.displayTarget;
     if (result.conflicted) {
-      onNotice(result.note || `已切换到 ${target}，带回改动时发生 ${result.conflictPaths.length} 个冲突，原储藏已保留。`);
+      onNotice(result.note || `已切换到 ${target}，带回改动时发生 ${result.conflictPaths.length} 个冲突，原临时保存记录已保留。`);
       stashSwitch = { ...flow, staleNotice: null, conflictResult: result };
       return;
     }
@@ -1573,8 +1598,8 @@
     onNotice(
       result.note ||
         (result.applied
-          ? `已暂存、切换到 ${target} 并带回改动（原储藏已保留）。`
-          : `已暂存改动并切换到 ${target}（改动留在储藏中）。`),
+          ? `已临时保存、切换到 ${target} 并带回改动（原临时保存记录已保留）。`
+          : `已临时保存改动并切换到 ${target}（改动留在临时保存列表中）。`),
     );
     onClose();
   }
@@ -1946,10 +1971,10 @@
               class="btn btn-ghost btn-sm"
               aria-checked={worktreeMode === "detach"}
               data-worktree-mode="detach"
-              title={blocked ? BUSY_REASON : "以游离 HEAD 检出指定分支或提交 OID（--detach）"}
+              title={blocked ? BUSY_REASON : "以游离状态检出指定分支或提交，不创建新分支（对应 --detach）"}
               disabled={blocked}
               onclick={() => (worktreeMode = "detach")}
-            >游离提交（--detach）</button>
+            >游离提交</button>
           </div>
         {/if}
         <div class="branch-create-options">
@@ -2113,13 +2138,13 @@
         >
           {#if refreshing || (!listReady && !listFailed)}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
         </button>
-        {#if listScope === "local"}
+        {#if listScope === "local" && hasLinkedWorktrees}
           <button
             type="button"
             class="btn btn-ghost btn-sm"
             data-worktree-prune
             disabled={blocked}
-            title={blocked ? BUSY_REASON : "预览并清理失效的工作区记录（git worktree prune）"}
+            title={blocked ? BUSY_REASON : "预览并清理失效的工作区记录（对应 git worktree prune）"}
             onclick={() => void openPruneWorktrees()}
           >
             <Icon name="trash" size={13} />清理失效工作区…
@@ -2356,7 +2381,7 @@
       {@const previewPaths = preview
         ? (flow.includeUntracked ? [...preview.trackedPaths, ...preview.untrackedPaths] : preview.trackedPaths)
         : []}
-      <div class="branch-stash-switch" role="region" aria-label="暂存改动并切换分支" data-stash-switch-card>
+      <div class="branch-stash-switch" role="region" aria-label="临时保存改动并切换分支" data-stash-switch-card>
         {#if flow.conflictResult}
           {@const conflict = flow.conflictResult}
           <div class="branch-stash-head">
@@ -2364,7 +2389,7 @@
             <strong>已切换到 <code>{conflict.snapshot.branch.name ?? flow.displayTarget}</code>，带回改动出现冲突</strong>
           </div>
           <p class="branch-stash-desc">
-            原储藏记录 <code>{shortOid(conflict.stashOid)}</code> 已保留，不会丢弃你的改动。
+            原临时保存记录 <code>{shortOid(conflict.stashOid)}</code> 已保留，不会丢弃你的改动。
           </p>
           {#if conflict.conflictPaths.length > 0}
             <ul class="branch-stash-paths" aria-label="带回冲突文件">
@@ -2396,13 +2421,13 @@
         {:else}
           <div class="branch-stash-head">
             <Icon name="archive" size={15} />
-            <strong>暂存改动并切换到 <code>{flow.displayTarget}</code></strong>
+            <strong>临时保存改动并切换到 <code>{flow.displayTarget}</code></strong>
           </div>
           <p class="branch-stash-desc">{flow.reason}</p>
           {#if !canStashSwitch}
             <div class="callout warn" role="status" data-stash-switch-unsupported>
               <Icon name="alert" size={14} />
-              <span>当前 SSH 远端组件版本过旧，缺少「暂存并切换」能力，请先升级远端组件。</span>
+              <span>当前 SSH 远端组件版本过旧，缺少「临时保存并切换」能力，请先升级远端组件。</span>
             </div>
           {/if}
           {#if flow.loadingPreview}
@@ -2433,7 +2458,7 @@
                 data-stash-switch-untracked
                 checked={flow.includeUntracked}
                 disabled={writing || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : writing ? BUSY_REASON : "是否将未跟踪文件一并暂存"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : writing ? BUSY_REASON : "是否将未跟踪文件一并临时保存"}
                 onchange={(event) => toggleStashUntracked(event.currentTarget.checked)}
               />
               <span>
@@ -2442,7 +2467,7 @@
               </span>
             </label>
           {/if}
-          <div class="branch-stash-modes" role="radiogroup" aria-label="暂存并切换方式">
+          <div class="branch-stash-modes" role="radiogroup" aria-label="临时保存并切换方式">
             <label class="branch-stash-mode" class:selected={flow.mode === "keep"}>
               <input
                 type="radio"
@@ -2451,11 +2476,11 @@
                 data-stash-switch-mode="keep"
                 checked={flow.mode === "keep"}
                 disabled={writing || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : writing ? BUSY_REASON : "暂存改动并切换，改动留在储藏中"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : writing ? BUSY_REASON : "临时保存改动并切换，改动留在临时保存列表中"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "keep" }; }}
               />
               <span>
-                <strong>暂存并切换（改动留在储藏中）</strong>
+                <strong>临时保存并切换（改动留在列表中）</strong>
                 <small>切换后工作区干净，可在临时保存中随时取回</small>
               </span>
             </label>
@@ -2467,12 +2492,12 @@
                 data-stash-switch-mode="apply"
                 checked={flow.mode === "apply"}
                 disabled={writing || !canStashSwitch}
-                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用暂存并切换" : writing ? BUSY_REASON : "暂存、切换并尝试将改动带回目标分支"}
+                title={!canStashSwitch ? "请先升级 SSH 远端组件以启用临时保存并切换" : writing ? BUSY_REASON : "临时保存、切换并尝试将改动带回目标分支"}
                 onchange={() => { if (stashSwitch) stashSwitch = { ...stashSwitch, mode: "apply" }; }}
               />
               <span>
-                <strong>暂存、切换并尝试带回改动（Apply）</strong>
-                <small>切完后尝试应用储藏；若冲突将保留原储藏并提示解决</small>
+                <strong>临时保存、切换并尝试带回改动</strong>
+                <small>切完后自动恢复改动；若发生冲突将保留原临时保存记录并提示解决</small>
               </span>
             </label>
           </div>
@@ -2489,20 +2514,20 @@
               data-stash-switch-confirm
               disabled={blocked || flow.loadingPreview || !canStashSwitch || emptyPreview}
               title={!canStashSwitch
-                ? "请先升级 SSH 远端组件以启用暂存并切换"
+                ? "请先升级 SSH 远端组件以启用临时保存并切换"
                 : emptyPreview
                   ? (untrackedCount > 0 && !flow.includeUntracked
-                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再暂存并切换"
-                    : "当前没有可暂存的工作区改动")
+                    ? "当前仅有未跟踪改动，请勾选「包含未跟踪文件」后再临时保存并切换"
+                    : "当前没有可临时保存的工作区改动")
                   : blocked
                     ? (blockedReason ?? BUSY_REASON)
-                    : (flow.mode === "apply" ? "暂存改动、切换分支并尝试带回改动" : "暂存改动并切换分支")}
+                    : (flow.mode === "apply" ? "临时保存改动、切换分支并尝试带回改动" : "临时保存改动并切换分支")}
               onclick={() => void confirmStashSwitch()}
             >
               {#if writing}<span class="spinner"></span>{:else}<Icon name="archive" size={13} />{/if}
-              {flow.mode === "apply" ? "暂存并带回改动" : "暂存并切换"}
+              {flow.mode === "apply" ? "临时保存并带回改动" : "临时保存并切换"}
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" data-stash-switch-cancel disabled={writing} title={writing ? BUSY_REASON : "取消暂存并切换"} onclick={cancelStashSwitch}>取消</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-stash-switch-cancel disabled={writing} title={writing ? BUSY_REASON : "取消临时保存并切换"} onclick={cancelStashSwitch}>取消</button>
           </div>
         {/if}
       </div>
@@ -2567,7 +2592,7 @@
         alsoDeleteBranch
           ? { tone: "info" as const, text: `随后删除本地分支 ${prompt.branch.name}；它有未合入的提交时，会再次确认是否仍然删除分支。` }
           : { tone: "ok" as const, text: `分支 ${prompt.branch.name} 和已有提交都保留在仓库里，可以随时重新检出。` },
-        { tone: "info" as const, text: "由仓库执行 git worktree remove；锁定的工作区不会被删除。" },
+        { tone: "info" as const, text: "锁定的工作区受保护，不会被删除。" },
       ]}
       confirmLabel={prompt.force ? "强制删除" : alsoDeleteBranch || (alsoDeleteRemote && remoteTwin(prompt.branch)) ? "删除工作区和分支" : "删除工作区"}
       confirmIcon="trash"
@@ -2604,7 +2629,7 @@
       titleId="worktree-prune-title"
       icon="trash"
       size="md"
-      description="预览将被 git worktree prune 移除的失效附属工作区记录，确认后才执行清理。"
+      description="预览将被移除的失效附属工作区记录，确认后才执行清理。"
       locked={writing}
       lockedAction="清理工作区"
       onClose={() => { if (!writing) prunePrompt = null; }}

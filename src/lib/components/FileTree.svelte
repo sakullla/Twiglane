@@ -4,6 +4,7 @@
   import { fileTone } from "../file-kind";
   import { FILTER_EXTRA_LIMIT, FILE_ROW_HEIGHT, rowIndex, type ChangeDecorations, type FileSelectionMode, type FileTreeRow, type NameDirection } from "../files.svelte";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { joinMenuGroups, openWithDefaultLabel, revealInSystemLabel } from "../menu-helpers";
   import { BUSY_REASON } from "../ui";
   import type { FileEntryAction, SubmoduleEntry } from "../types";
   import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleCommitDetail, submoduleMap, submoduleNeedsUpdate } from "../submodule";
@@ -351,11 +352,6 @@
     else onSelect(target);
   }
 
-  /** 系统定位文案按平台切换：与全应用菜单一致（文案是显示，不是动作，仍由 App 执行 reveal）。 */
-  const revealLabel = typeof navigator !== "undefined" && navigator.platform?.toLowerCase().includes("mac")
-    ? "在访达中显示"
-    : "在资源管理器中显示";
-
   /** 全文搜索的快捷键提示：与命令「全仓库搜索」同一组合键。 */
   const contentSearchShortcut = `${MODIFIER_LABEL} ⇧ F`;
 
@@ -422,7 +418,7 @@
     if (remote && (row.expandable || row.deleted)) return [];
     return [{
       id: "reveal",
-      label: remote ? "在本机显示临时副本" : revealLabel,
+      label: revealInSystemLabel(remote, row.deleted),
       icon: "folder-open",
       run: () => onReveal?.(row.path, row.expandable),
     }];
@@ -547,10 +543,8 @@
     }];
   }
 
-  /**
-   * 文件树的显示选项（与右键的是哪一行无关）：筛选框旁的「文件树选项」按钮与空白处右键共用这一份。
-   */
-  function viewOptionEntries(): ContextMenuEntry[] {
+  /** 文件树视图开关条目（只看改动、显示忽略、名称降序）。 */
+  function displayToggleEntries(): ContextMenuEntry[] {
     const items: ContextMenuEntry[] = [];
     if (onChangedOnly) {
       items.push({
@@ -574,35 +568,37 @@
         run: () => onNameDirection?.(nameDirection === "asc" ? "desc" : "asc"),
       });
     }
-    items.push({ separator: true });
-    if (onCollapseAll) {
-      items.push({
+    return items;
+  }
+
+  function collapseEntries(): ContextMenuEntry[] {
+    if (!onCollapseAll) return [];
+    return [
+      {
         id: "collapse",
         label: "全部折叠",
         icon: "chevron-up",
         disabledReason: hasExpanded ? undefined : "没有展开的目录",
         run: () => onCollapseAll?.(),
-      });
-    }
-    items.push({
+      },
+    ];
+  }
+
+  function refreshEntry(): ContextMenuEntry {
+    return {
       id: "refresh",
       label: "重新读取目录",
       icon: "refresh",
       disabledReason: loading ? "正在读取目录" : undefined,
       run: onRefresh,
-    });
-    return items;
+    };
   }
 
-  /** 按组拼接：空组跳过，组与组之间放一条分隔线。 */
-  function groups(...parts: ContextMenuEntry[][]): ContextMenuEntry[] {
-    const entries: ContextMenuEntry[] = [];
-    for (const part of parts) {
-      if (part.length === 0) continue;
-      if (entries.length > 0) entries.push({ separator: true });
-      entries.push(...part);
-    }
-    return entries;
+  /**
+   * 文件树的显示选项（与右键的是哪一行无关）：筛选框旁的「文件树选项」按钮平铺展示这一份。
+   */
+  function viewOptionEntries(): ContextMenuEntry[] {
+    return joinMenuGroups(displayToggleEntries(), [...collapseEntries(), refreshEntry()]);
   }
 
   function batchMenuEntries(): ContextMenuEntry[] {
@@ -620,10 +616,10 @@
       paths.push({ id: "copy-selected-rel", label: "复制相对路径", icon: "copy", run: () => copySelected() });
       paths.push({ id: "copy-selected-abs", label: "复制完整路径", icon: "link", run: () => copySelected(true) });
     }
-    if (onReveal && !remote) paths.push({ id: "reveal-selected", label: revealLabel, icon: "folder-open", run: revealSelected });
+    if (onReveal && !remote) paths.push({ id: "reveal-selected", label: revealInSystemLabel(false), icon: "folder-open", run: revealSelected });
     paths.push(...terminalEntry(selectedRows.map((row) => row.path)));
 
-    return groups(
+    return joinMenuGroups(
       [{ heading: `已选 ${batchRows.length} 项` }, ...actions],
       paths,
       [{ id: "clear-selected", label: "取消多选", icon: "x", shortcut: "Esc", run: onClearSelection }],
@@ -660,14 +656,14 @@
       if (onOpenDefault) {
         head.push({
           id: "open-default",
-          label: remote ? "用本机默认程序打开临时副本" : "用默认程序打开",
+          label: openWithDefaultLabel(remote),
           icon: "file",
           disabledReason: row.deleted ? "文件已删除，工作区里没有它" : undefined,
           run: () => onOpenDefault?.(row.path),
         });
       }
     }
-    return groups(
+    return joinMenuGroups(
       head,
       externalToolEntries(row),
       [...copyPathEntries(row), ...revealEntries(row)],
@@ -747,7 +743,7 @@
     if (onCopyPath && toAbsolute) {
       paths.push({ id: "copy-root-abs", label: "复制仓库路径", icon: "link", run: () => onCopyPath?.(toAbsolute(""), "仓库路径") });
     }
-    if (onReveal && !remote) paths.push({ id: "reveal-root", label: revealLabel, icon: "folder-open", run: () => onReveal?.("", true) });
+    if (onReveal && !remote) paths.push({ id: "reveal-root", label: revealInSystemLabel(false), icon: "folder-open", run: () => onReveal?.("", true) });
     if (onInsertToTerminal) {
       paths.push({ id: "insert-root-terminal", label: "插入仓库路径到终端", icon: "terminal", run: () => onInsertToTerminal?.([""]) });
     }
@@ -771,7 +767,14 @@
         run: () => onOpenExternalTerminal?.(""),
       });
     }
-    return groups(head, viewOptionEntries(), external, paths);
+    const displaySubmenu = joinMenuGroups(displayToggleEntries(), collapseEntries());
+    const treeGroup: ContextMenuEntry[] = [
+      ...(displaySubmenu.length > 0
+        ? [{ id: "display-options", label: "显示选项", icon: "eye" as const, submenu: displaySubmenu }]
+        : []),
+      refreshEntry(),
+    ];
+    return joinMenuGroups(head, treeGroup, external, paths);
   }
 
   /** 筛选框旁的「文件树选项」：只放显示开关、折叠与重新读取。 */

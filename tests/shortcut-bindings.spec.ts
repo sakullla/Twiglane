@@ -3,6 +3,7 @@ import { commandById, paletteItems, type CommandState } from "../src/lib/command
 import { isTextEntry, shortcutCommand } from "../src/lib/shortcuts";
 import {
   DEFAULT_SHORTCUT_BINDINGS,
+  allEffectiveBindings,
   effectiveBinding,
   effectiveShortcutLabel,
   effectiveShortcutTokens,
@@ -259,5 +260,109 @@ describe("shortcut-bindings 单一事实源（R7）", () => {
     // 绑定 Mod+Shift+1 后，真实键盘产生的 Shift+1（key: "!", code: "Digit1"）也能准确命中
     expect(setShortcutBinding("task.quickUndo", "Mod+Shift+1").ok).toBe(true);
     expect(matchShortcutCommand({ key: "!", code: "Digit1", ctrlKey: true, shiftKey: true })).toBe("task.quickUndo");
+  });
+
+  it("录制与派发对 Alt+Shift+<数字/标点> 及 Mod/Alt+Shift+/ 保持完全往返一致", () => {
+    const cases: Array<{
+      commandId: string;
+      event: { key: string; code: string; ctrlKey?: boolean; altKey?: boolean; shiftKey: boolean };
+      expected: string;
+    }> = [
+      {
+        commandId: "task.bisect",
+        event: { key: "!", code: "Digit1", altKey: true, shiftKey: true },
+        expected: "Alt+Shift+1",
+      },
+      {
+        commandId: "task.clean",
+        event: { key: "{", code: "BracketLeft", altKey: true, shiftKey: true },
+        expected: "Alt+Shift+[",
+      },
+      {
+        commandId: "task.quickUndo",
+        event: { key: "?", code: "Slash", ctrlKey: true, shiftKey: true },
+        expected: "Mod+Shift+/",
+      },
+      {
+        commandId: "task.shortcuts",
+        event: { key: "?", code: "Slash", altKey: true, shiftKey: true },
+        expected: "Alt+Shift+/",
+      },
+    ];
+
+    for (const item of cases) {
+      const recorded = keyEventToBinding(item.event);
+      expect(recorded, item.expected).toEqual({ ok: true, binding: item.expected });
+      expect(setShortcutBinding(item.commandId, item.expected).ok, item.expected).toBe(true);
+      expect(matchShortcutCommand(item.event), item.expected).toBe(item.commandId);
+      expect(shortcutCommand(item.event), item.expected).toBe(item.commandId);
+    }
+
+    // 单独按下 ?（无 Mod/Alt）仍被保留拦截；非 Shift 的 Alt+Digit 仍不触发兜底
+    expect(keyEventToBinding({ key: "?", code: "Slash", shiftKey: true })).toMatchObject({
+      ok: false,
+      code: "reserved_help",
+    });
+    expect(matchShortcutCommand({ key: "µ", code: "Digit1", altKey: true })).toBeNull();
+  });
+
+  it("loadShortcutOverrides 迭代收敛任意顺序的冲突链，保证生效映射零重复且保留合法互换与清空重配", () => {
+    const assertUniqueEffective = () => {
+      const bindings = Object.values(allEffectiveBindings());
+      expect(new Set(bindings).size).toBe(bindings.length);
+    };
+
+    // 冲突链正向键序：sync.pull 抢占 palette.open 被拒回退 Mod+Shift+L，task.bisect 随之被拒
+    expect(loadShortcutOverrides({ "sync.pull": "Mod+K", "task.bisect": "Mod+Shift+L" })).toEqual({});
+    expect(effectiveBinding("palette.open")).toBe("Mod+K");
+    expect(effectiveBinding("sync.pull")).toBe("Mod+Shift+L");
+    expect(effectiveBinding("task.bisect")).toBeNull();
+    assertUniqueEffective();
+
+    // 冲突链逆向键序：结果同样无重复
+    expect(loadShortcutOverrides({ "task.bisect": "Mod+Shift+L", "sync.pull": "Mod+K" })).toEqual({});
+    expect(effectiveBinding("palette.open")).toBe("Mod+K");
+    expect(effectiveBinding("sync.pull")).toBe("Mod+Shift+L");
+    expect(effectiveBinding("task.bisect")).toBeNull();
+    assertUniqueEffective();
+
+    // 三级冲突链：sync.pull -> Mod+K, sync.push -> Mod+Shift+L, task.bisect -> Mod+Shift+U
+    expect(
+      loadShortcutOverrides({
+        "task.bisect": "Mod+Shift+U",
+        "sync.push": "Mod+Shift+L",
+        "sync.pull": "Mod+K",
+      }),
+    ).toEqual({});
+    expect(effectiveBinding("sync.pull")).toBe("Mod+Shift+L");
+    expect(effectiveBinding("sync.push")).toBe("Mod+Shift+U");
+    expect(effectiveBinding("task.bisect")).toBeNull();
+    assertUniqueEffective();
+
+    // 合法互换：sync.pull 与 sync.push 互换默认键位应全部保留
+    expect(loadShortcutOverrides({ "sync.pull": "Mod+Shift+U", "sync.push": "Mod+Shift+L" })).toEqual({
+      "sync.pull": "Mod+Shift+U",
+      "sync.push": "Mod+Shift+L",
+    });
+    expect(effectiveBinding("sync.pull")).toBe("Mod+Shift+U");
+    expect(effectiveBinding("sync.push")).toBe("Mod+Shift+L");
+    assertUniqueEffective();
+
+    // 合法清空后连锁重配：palette.open 显式清空为 null，sync.pull 接手 Mod+K，task.bisect 接手 Mod+Shift+L
+    expect(
+      loadShortcutOverrides({
+        "palette.open": null,
+        "sync.pull": "Mod+K",
+        "task.bisect": "Mod+Shift+L",
+      }),
+    ).toEqual({
+      "palette.open": null,
+      "sync.pull": "Mod+K",
+      "task.bisect": "Mod+Shift+L",
+    });
+    expect(effectiveBinding("palette.open")).toBeNull();
+    expect(effectiveBinding("sync.pull")).toBe("Mod+K");
+    expect(effectiveBinding("task.bisect")).toBe("Mod+Shift+L");
+    assertUniqueEffective();
   });
 });

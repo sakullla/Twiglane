@@ -197,7 +197,6 @@ function canonicalizeKeyToken(rawKey: string): string | null {
   if (!rawKey) return null;
   const trimmed = rawKey === " " ? " " : rawKey.trim();
   if (!trimmed) return null;
-  if (trimmed === FACTORY_HELP_KEY) return FACTORY_HELP_KEY;
   if (ALLOWED_PUNCTUATION_KEYS.has(trimmed)) return trimmed;
   const lower = trimmed.toLowerCase();
   if (ALLOWED_NAMED_KEYS[lower]) return ALLOWED_NAMED_KEYS[lower];
@@ -555,13 +554,14 @@ export function loadShortcutOverrides(
   }
   const allowedIds = validIds ?? knownCommandIds;
   const sanitized: KeybindingOverrides = {};
-  const claimed = new Map<string, string>();
+  const clearedIds = new Set<string>();
 
   // 第一轮：先接受合法的显式清除（null）与合法的自定义绑定，忽略未知 ID 与非法绑定串。
-  const pendingAssigns: Array<[string, string]> = [];
+  let pendingAssigns: Array<[string, string]> = [];
   for (const [id, value] of Object.entries(raw)) {
     if (!allowedIds.has(id)) continue;
     if (value === null) {
+      clearedIds.add(id);
       pruneOverride(sanitized, id, null);
       continue;
     }
@@ -571,22 +571,32 @@ export function loadShortcutOverrides(
     pendingAssigns.push([id, checked.binding]);
   }
 
-  // 先登记未被覆盖且未被清除的默认绑定占位，再按序应用自定义绑定，避免脏配置造成一绑定多命令。
-  const overriddenIds = new Set<string>([
-    ...Object.keys(sanitized),
-    ...pendingAssigns.map(([id]) => id),
-  ]);
-  for (const [id, binding] of Object.entries(DEFAULT_SHORTCUT_BINDINGS)) {
-    if (!overriddenIds.has(id)) {
+  // 迭代收敛：若某条自定义绑定因冲突被拒绝，该命令会回退到其默认绑定；
+  // 下一轮重新用所有未清除、未留在 pending 的默认绑定占位，消除任意长度的冲突链，
+  // 保证最终生效映射（默认值 + 自定义覆盖）绝不出现一绑定多命令。
+  while (true) {
+    const claimed = new Map<string, string>();
+    const pendingIds = new Set<string>(pendingAssigns.map(([id]) => id));
+    for (const [id, binding] of Object.entries(DEFAULT_SHORTCUT_BINDINGS)) {
+      if (!clearedIds.has(id) && !pendingIds.has(id)) {
+        claimed.set(binding, id);
+      }
+    }
+    const nextPending: Array<[string, string]> = [];
+    for (const [id, binding] of pendingAssigns) {
+      if (claimed.has(binding) && claimed.get(binding) !== id) {
+        continue;
+      }
       claimed.set(binding, id);
+      nextPending.push([id, binding]);
     }
+    if (nextPending.length === pendingAssigns.length) {
+      break;
+    }
+    pendingAssigns = nextPending;
   }
+
   for (const [id, binding] of pendingAssigns) {
-    if (claimed.has(binding) && claimed.get(binding) !== id) {
-      // 持久化文件存在重复冲突：忽略后者并保留默认或已有占位，不崩溃。
-      continue;
-    }
-    claimed.set(binding, id);
     pruneOverride(sanitized, id, binding);
   }
 
@@ -679,9 +689,10 @@ function candidateBindingsFromEvent(event: KeyLike): string[] {
     pushKey("`");
   }
   pushKey(canonicalizeKeyToken(event.key));
-  // macOS ⌥+字母产生组合字符（如 ⌥M -> µ、⌥B -> ∫）：兜底只认字母物理键 KeyX 与 Backquote。
+  // macOS ⌥+字母产生组合字符（如 ⌥M -> µ、⌥B -> ∫）；Shift 按下时同步放行数字与标点物理键兜底，
+  // 与 keyEventToBinding 保持完全一致（非 Shift 的 Alt 仍只兜底字母与 Backquote）。
   if (alt && !mod) {
-    pushKey(eventCodeFallbackKey(event.code, false));
+    pushKey(eventCodeFallbackKey(event.code, shift));
   } else if (mod && !alt && shift) {
     pushKey(eventCodeFallbackKey(event.code, true));
   }

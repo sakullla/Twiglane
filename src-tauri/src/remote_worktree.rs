@@ -730,6 +730,11 @@ pub(crate) fn remote_error(code: &str) -> AppError {
         "invalid_mode" => "操作模式无效，未修改仓库。",
         "switch_blocked_operation" => "存在进行中的合并、变基、拣选、还原或二分排查，不能暂存并切换分支。",
         "switch_after_stash_failed" => "已创建储藏，但切换分支失败；刚创建的储藏已保留。",
+        "stash_empty" => "工作区没有可暂存的改动，未创建储藏。",
+        "stash_failed" => "创建储藏失败，未修改当前分支。",
+        "stash_lost" => "未能确认储藏记录是否保留，请刷新储藏列表核对。",
+        "branch_exists" => "已有同名本地分支，未创建或切换。",
+        "invalid_branch_name" => "分支名称不符合 Git 规则，未修改仓库。",
         "branch_invalid" => "分支名称无效，未修改仓库。",
         "branch_missing" => "找不到目标分支，未切换。",
         "branch_same" => "当前已经位于该分支，未修改仓库。",
@@ -5676,6 +5681,19 @@ esac
         // R7 快捷键配置与 R8 本机 CLI 唤起仅限桌面端，绝不进入远端桥接白名单。
         for local_only in ["setKeybindings", "takeCliLaunch"] {
             assert!(bridge_kind(local_only).is_err(), "{local_only} 不得进入远端桥接");
+        }
+
+        // 断连回执恢复路径（remote_error）应保留储藏/分支失败语义，不回退到 ssh_failed。
+        for code in [
+            "stash_empty",
+            "stash_failed",
+            "stash_lost",
+            "branch_exists",
+            "invalid_branch_name",
+            "switch_after_stash_failed",
+        ] {
+            let mapped = remote_error(code);
+            assert_eq!(mapped.code, code, "{code} 不应回退到 ssh_failed");
         }
     }
 }

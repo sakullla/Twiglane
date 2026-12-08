@@ -1638,12 +1638,14 @@ impl Context {
         let session = self.repo_session(fields).await?;
         let commit_oid = string_field(fields, "commitOid")?;
         let relative = string_field(fields, "path")?;
-        let offset = optional_u64_field(fields, "offset")?.unwrap_or(0) as u32;
+        let offset = u32::try_from(optional_u64_field(fields, "offset")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "差异偏移超出范围。"))?;
+        // 0 表示不分页（与桌面命令及 stashFileDiff/compareFileDiff 同义）；给了上限就按 diff 的上限收紧。
         let limit = optional_u64_field(fields, "limit")?
-            .map(|limit| (limit as u32).clamp(1, MAX_DIFF_LINES))
-            .unwrap_or(DEFAULT_DIFF_LINES);
+            .map(|limit| limit.min(u64::from(MAX_DIFF_LINES)) as u32)
+            .unwrap_or(0);
         let context = optional_u64_field(fields, "context")?
-            .map(|context| (context as u32).min(MAX_CONTEXT))
+            .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
             .unwrap_or(3);
         let as_text = bool_field(fields, "asText");
         let generation = self.backend.scheduler.current_generation(&session.key);

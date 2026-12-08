@@ -6876,8 +6876,6 @@ fn git_ux_enhancements_r1_to_r4_and_r6_full_remote_parity_with_receipts() {
 
     // 清理冲突恢复干净工作区
     git(&fixture.repo, &fixture.config, &["reset", "--hard", "HEAD"]);
-    let st = agent.ok("st-r2-0", "status", json!({ "repo": repo }));
-    token = st["stateToken"].as_str().unwrap().to_string();
 
     // R2: commitWorktreeFileDiff、restoreCommitFilePreview、restoreCommitFile（含 at/before/delete/首提交拒绝）
     let wt_diff = agent.ok(
@@ -6890,6 +6888,47 @@ fn git_ux_enhancements_r1_to_r4_and_r6_full_remote_parity_with_receipts() {
         .unwrap()
         .iter()
         .any(|l| l["text"] == json!("-v1")));
+
+    // 超过 200 行的差异：省略 limit 与显式 limit: 0 均按不分页（上限 DIFF_VIEW_LINE_LIMIT）完整返回，
+    // 不应被截断到 200 行或夹紧为 1 行；offset 越界返回 invalid_request。
+    let big_body: String = (1..=260).map(|i| format!("line-{i}\n")).collect();
+    fixture.write("a.txt", &big_body);
+    let wt_diff_omitted = agent.ok(
+        "r2-diff-omitted-limit",
+        "commitWorktreeFileDiff",
+        json!({ "repo": repo, "commitOid": c1, "path": "a.txt" }),
+    );
+    let omitted_len = wt_diff_omitted["diff"]["lines"].as_array().unwrap().len();
+    assert!(
+        omitted_len > 250,
+        "省略 limit 应返回完整差异（>250 行），实际 {omitted_len}"
+    );
+    let wt_diff_zero = agent.ok(
+        "r2-diff-zero-limit",
+        "commitWorktreeFileDiff",
+        json!({ "repo": repo, "commitOid": c1, "path": "a.txt", "limit": 0 }),
+    );
+    let zero_len = wt_diff_zero["diff"]["lines"].as_array().unwrap().len();
+    assert_eq!(
+        zero_len, omitted_len,
+        "显式 limit: 0 应与省略 limit 一致，不应被夹紧为 1 行"
+    );
+    assert_eq!(
+        agent.error_code(
+            "r2-diff-offset-overflow",
+            "commitWorktreeFileDiff",
+            json!({
+                "repo": repo,
+                "commitOid": c1,
+                "path": "a.txt",
+                "offset": u64::from(u32::MAX) + 1,
+            })
+        ),
+        "invalid_request"
+    );
+    git(&fixture.repo, &fixture.config, &["checkout", "--", "a.txt"]);
+    let st = agent.ok("st-r2-after-diff", "status", json!({ "repo": repo }));
+    token = st["stateToken"].as_str().unwrap().to_string();
 
     // 首个提交选择 before 应返回 restore_no_parent
     assert_eq!(

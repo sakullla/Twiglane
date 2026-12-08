@@ -116,7 +116,7 @@ pub fn parse_cli_launch(args: &[String], cwd: Option<&Path>) -> Option<CliLaunch
     }
 
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("ssh://") {
+    if lower.starts_with("ssh://") || is_scp_ssh_address(raw) {
         return Some(CliLaunchRequest::Error {
             message: "命令行唤起仅支持本地仓库路径，不支持 SSH 远端地址。".to_string(),
         });
@@ -148,6 +148,24 @@ pub fn parse_cli_launch(args: &[String], cwd: Option<&Path>) -> Option<CliLaunch
     }
 
     Some(CliLaunchRequest::OpenPath { path: resolved })
+}
+
+fn is_scp_ssh_address(raw: &str) -> bool {
+    // 识别 SCP 风格 SSH 远端地址（如 `git@github.com:org/repo.git`、`user@host:/srv/repo`）：
+    // 冒号前必须不含路径分隔符，排除绝对路径及单字符 Windows 盘符（如 `C:\repo`）。
+    let Some((authority, remote_path)) = raw.split_once(':') else {
+        return false;
+    };
+    if remote_path.is_empty() || authority.contains('/') || authority.contains('\\') {
+        return false;
+    }
+    let Some((user, host)) = authority.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !host.is_empty()
+        && !user.chars().any(char::is_whitespace)
+        && !host.chars().any(char::is_whitespace)
 }
 
 fn has_uri_scheme(raw: &str) -> bool {
@@ -315,6 +333,33 @@ mod tests {
 
         let ssh = parse_cli_launch(&argv(&["twiglane", "ssh://user@host/repo"]), Some(cwd));
         assert!(matches!(ssh, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH")));
+
+        let scp_git = parse_cli_launch(
+            &argv(&["twiglane", "git@github.com:org/repo.git"]),
+            Some(cwd),
+        );
+        assert!(
+            matches!(scp_git, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH"))
+        );
+
+        let scp_abs = parse_cli_launch(&argv(&["twiglane", "user@host:/srv/repo"]), Some(cwd));
+        assert!(
+            matches!(scp_abs, Some(CliLaunchRequest::Error { ref message }) if message.contains("SSH"))
+        );
+
+        // 含 `@` 的本地目录路径不得被误判为 SCP SSH 地址。
+        assert_eq!(
+            parse_cli_launch(&argv(&["twiglane", "/srv/@org/repo"]), Some(cwd)),
+            Some(CliLaunchRequest::OpenPath {
+                path: "/srv/@org/repo".to_string()
+            })
+        );
+        assert_eq!(
+            parse_cli_launch(&argv(&["twiglane", "./@scope/pkg"]), Some(cwd)),
+            Some(CliLaunchRequest::OpenPath {
+                path: "/srv/work/@scope/pkg".to_string()
+            })
+        );
 
         let http = parse_cli_launch(&argv(&["twiglane", "https://example.com/repo.git"]), Some(cwd));
         assert!(matches!(http, Some(CliLaunchRequest::Error { .. })));

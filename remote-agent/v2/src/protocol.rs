@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     "setUpstream",
     "associateUpstream",
     "tagRemoteState",
+    "tagRange",
     "branchCreate",
     "branchSwitch",
     "branchRename",

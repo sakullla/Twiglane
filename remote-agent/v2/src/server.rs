@@ -739,6 +739,8 @@ impl Context {
             "branchState" => self.branch_state(&request.fields, cancel).await,
             "branchTracking" => self.branch_tracking(&request.fields, cancel).await,
             "tagRemoteState" => self.tag_remote_state(&request.fields, cancel).await,
+            // 标签视图的区间读取（可选能力）：调用与桌面同一份实现。
+            "tagRange" => self.tag_range(&request.fields, cancel).await,
             "commitBranches" => self.commit_branches(&request.fields, cancel).await,
             "compareFileDiff" => self.compare_file_diff(&request.fields, cancel).await,
             // 文件树、正文与资源、文档来源、搜索与内容版本（T3）。
@@ -1342,6 +1344,37 @@ impl Context {
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "tags": state }))
+    }
+
+    async fn tag_range(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let head_oid = string_field(fields, "headOid")?;
+        // baseOid 可缺省、为 null 或空串：都表示自仓库起点。
+        let base_oid = match field(fields, "baseOid") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.is_empty() => None,
+            Some(_) => Some(string_field(fields, "baseOid")?),
+        };
+        let offset = u32::try_from(optional_u64_field(fields, "offset")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "提交偏移超出范围。"))?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let range = tags::tag_range(
+            &self.backend,
+            &session.key,
+            &head_oid,
+            base_oid.as_deref(),
+            offset,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "tagRange": range }))
     }
 
     async fn remote_state(

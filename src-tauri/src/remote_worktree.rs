@@ -2563,6 +2563,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "branchTracking",
     "tagState",
     "tagRemoteState",
+    "tagRange",
     "remoteState",
     "forcePushPreview",
     "pullConfigHint",
@@ -2754,6 +2755,8 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "bisectReset",
     "cleanPreview",
     "cleanUntracked",
+    // 标签视图的区间读取（可选能力）：旧组件没有时只影响变更区，提示更新远端组件。
+    "tagRange",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -4480,6 +4483,18 @@ input.on("line", line => {
         for code in ["busy_skipped", "remote_exists", "remote_branches_changed"] {
             assert_eq!(remote_error(code).code, code, "{code} 保留原分类");
         }
+    }
+
+    #[test]
+    fn tag_range_is_an_optional_bridge_read() {
+        assert!(matches!(bridge_kind("tagRange"), Ok(BridgeKind::Read)));
+        assert!(BRIDGE_OPTIONAL_OPS.contains(&"tagRange"), "旧组件没有 tagRange 也能打开仓库");
+        let missing = optional_unsupported(
+            "tagRange",
+            Err(AppError::new("unsupported_op", "v2 不支持操作 tagRange。")),
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "remote_unsupported");
     }
 
     #[test]

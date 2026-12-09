@@ -170,6 +170,7 @@ fn main() {
             "delete_remote_branch",
             "tag_state",
             "tag_remote_state",
+            "tag_range",
             "create_tag",
             "delete_tag",
             "push_tag",

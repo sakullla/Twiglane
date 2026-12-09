@@ -1300,9 +1300,33 @@ pub fn push_branch_to_command(
     (git.to_path_buf(), args)
 }
 
+/// 标签列表字段（以 `\u{1f}` 分隔，每条记录以 NUL 结尾，正文可能多行）：
+/// 名称、对象类型、对象、解引用对象、打标签人、打标签时间、创建时间、标题、
+/// 目标提交标题（轻量/附注两种取法）、目标提交作者（两种）、目标提交时间（两种）、签名、正文。
+/// 正文放最后，按字段数切分时即使正文里含分隔符也不会错位。
+pub const TAG_LIST_FIELDS: usize = 15;
+
 pub fn tag_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
-    let format = "%(refname:short)\u{1f}%(objectname)\u{1f}%(*objectname)\u{1f}%(creatordate:unix)\u{1f}%(subject)".to_string();
+    let format = [
+        "%(refname:short)",
+        "%(objecttype)",
+        "%(objectname)",
+        "%(*objectname)",
+        "%(taggername)",
+        "%(taggerdate:unix)",
+        "%(creatordate:unix)",
+        "%(subject)",
+        "%(*subject)",
+        "%(authorname)",
+        "%(*authorname)",
+        "%(committerdate:unix)",
+        "%(*committerdate:unix)",
+        "%(contents:signature)",
+        "%(contents:body)",
+    ]
+    .join("\u{1f}")
+        + "%00";
     args.extend([
         OsString::from("for-each-ref"),
         OsString::from("--sort=-version:refname"),
@@ -1638,6 +1662,23 @@ pub fn history_details_command(
     ]);
     for oid in oids {
         args.push(OsString::from(oid));
+    }
+    args.push(OsString::from("--"));
+    (git.to_path_buf(), args)
+}
+
+/// 区间内的提交数：有起点时 `<base>..<head>`，否则 `<head>` 可达的全部提交（只用于已校验的提交标识）。
+pub fn rev_list_count_command(
+    git: &Path,
+    root: &Path,
+    base: Option<&str>,
+    head: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([OsString::from("rev-list"), OsString::from("--count")]);
+    match base {
+        Some(base) => args.push(OsString::from(format!("{base}..{head}"))),
+        None => args.push(OsString::from(head)),
     }
     args.push(OsString::from("--"));
     (git.to_path_buf(), args)

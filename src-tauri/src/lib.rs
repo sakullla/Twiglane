@@ -277,6 +277,7 @@ pub fn run() {
             delete_remote_branch,
             tag_state,
             tag_remote_state,
+            tag_range,
             create_tag,
             delete_tag,
             push_tag,
@@ -2296,6 +2297,28 @@ async fn tag_state(
     request_id: u64,
 ) -> Result<TagState, AppError> {
     crate::git::tags::tag_state(state.inner(), &path, generation, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_range(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    head_oid: String,
+    base_oid: Option<String>,
+    offset: u32,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::TagRange, AppError> {
+    crate::git::tags::tag_range(
+        state.inner(),
+        &path,
+        &head_oid,
+        base_oid.as_deref(),
+        offset,
+        generation,
+        request_id,
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -4722,6 +4745,7 @@ two
             "delete_branch",
             "delete_remote_branch",
             "tag_state",
+            "tag_range",
             "create_tag",
             "delete_tag",
             "push_tag",

@@ -153,6 +153,7 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-delete-remote-branch",
         "allow-tag-state",
         "allow-tag-remote-state",
+        "allow-tag-range",
         "allow-create-tag",
         "allow-delete-tag",
         "allow-push-tag",

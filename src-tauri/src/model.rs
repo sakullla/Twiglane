@@ -481,8 +481,43 @@ pub struct BranchState {
 pub struct TagRecord {
     pub name: String,
     pub target_oid: String,
+    /// 附注标签的标题行；轻量标签没有自己的说明，为空串。
     pub message: String,
+    /// 附注标签取打标签时间，轻量标签取目标提交时间。
     pub created_at: i64,
+    #[serde(default)]
+    pub annotated: bool,
+    #[serde(default)]
+    pub signed: bool,
+    #[serde(default)]
+    pub tagger: Option<String>,
+    #[serde(default)]
+    pub tagged_at: Option<i64>,
+    /// 附注正文（标题行之后，不含签名），可能多行；轻量标签为空。
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub commit_subject: String,
+    #[serde(default)]
+    pub commit_author: String,
+    #[serde(default)]
+    pub committed_at: i64,
+}
+
+/// 一个标签相对上一个标签（或仓库起点）的提交区间，按页读取。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagRange {
+    pub generation: u64,
+    pub head_oid: String,
+    pub base_oid: Option<String>,
+    pub total: u64,
+    pub offset: u32,
+    pub page_size: u32,
+    pub has_more: bool,
+    pub commits: Vec<HistoryCommit>,
+    /// 当前 HEAD 是否包含该标签；没有 HEAD 或非首页时为 `null`。
+    pub in_current_branch: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -7163,3 +7163,99 @@ fn git_ux_enhancements_r1_to_r4_and_r6_full_remote_parity_with_receipts() {
     assert!(fixture.repo.join("a.txt").exists(), "已跟踪文件必须保留");
     assert!(nested.join("inner.txt").exists(), "嵌套 Git 仓库必须跳过");
 }
+
+#[test]
+fn tag_range_reads_the_commits_between_tags_and_lists_kind_metadata() {
+    let fixture = Fixture::new("tag-range");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("initial");
+    let base = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fixture.repo, &fixture.config, &["tag", "v1"]);
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("second");
+    fixture.write("c.txt", "c\n");
+    fixture.commit_all("third");
+    let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fixture.repo, &fixture.config, &["tag", "-a", "v2", "-m", "Release two", "-m", "notes\nmore"]);
+
+    let mut agent = fixture.agent();
+    let hello = agent.ok("hello", "hello", json!({ "client": "test" }));
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op == "tagRange"));
+    open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let tags = agent.ok("tags-1", "tagState", json!({ "repo": repo }))["tags"]["tags"].clone();
+    let find = |name: &str| {
+        tags.as_array()
+            .unwrap()
+            .iter()
+            .find(|tag| tag["name"] == json!(name))
+            .unwrap()
+            .clone()
+    };
+    let v1 = find("v1");
+    assert_eq!(v1["annotated"], json!(false));
+    assert_eq!(v1["message"], json!(""));
+    assert_eq!(v1["commitSubject"], json!("initial"));
+    let v2 = find("v2");
+    assert_eq!(v2["annotated"], json!(true));
+    assert_eq!(v2["message"], json!("Release two"));
+    assert_eq!(v2["body"], json!("notes\nmore"));
+    assert_eq!(v2["tagger"], json!("Twiglane Test"));
+    assert_eq!(v2["commitSubject"], json!("third"));
+
+    let range = agent.ok(
+        "range-1",
+        "tagRange",
+        json!({ "repo": repo, "headOid": head, "baseOid": base, "offset": 0 }),
+    )["tagRange"]
+        .clone();
+    assert_eq!(range["total"], json!(2));
+    assert_eq!(range["pageSize"], json!(100));
+    assert_eq!(range["hasMore"], json!(false));
+    assert_eq!(range["headOid"], json!(head));
+    assert_eq!(range["baseOid"], json!(base));
+    assert_eq!(range["inCurrentBranch"], json!(true));
+    let summaries: Vec<&str> = range["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(summaries, ["third", "second"]);
+
+    // 第一个标签没有起点：baseOid 为 null 或缺省都从仓库起点算。
+    let rooted = agent.ok(
+        "range-2",
+        "tagRange",
+        json!({ "repo": repo, "headOid": base, "baseOid": null }),
+    )["tagRange"]
+        .clone();
+    assert_eq!(rooted["total"], json!(1));
+    assert_eq!(rooted["baseOid"], json!(null));
+    let rooted = agent.ok("range-3", "tagRange", json!({ "repo": repo, "headOid": head }))["tagRange"]
+        .clone();
+    assert_eq!(rooted["total"], json!(3));
+
+    assert_eq!(
+        agent.error_code("range-4", "tagRange", json!({ "repo": repo, "headOid": "HEAD" })),
+        "invalid_revision"
+    );
+    assert_eq!(
+        agent.error_code(
+            "range-5",
+            "tagRange",
+            json!({ "repo": repo, "headOid": head, "baseOid": "--all" })
+        ),
+        "invalid_revision"
+    );
+    assert_eq!(
+        agent.error_code("range-6", "tagRange", json!({ "repo": repo })),
+        "invalid_request"
+    );
+}

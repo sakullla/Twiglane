@@ -8525,7 +8525,7 @@
               onFailure={handleMutationError}
               onNotice={notice}
               onOpenHistory={openCommitSearch}
-              onCompare={(target) => openCompare(target)}
+              onCompare={(head, base) => openCompare(head, base ?? null)}
               initialTarget={tagCreateTarget?.oid ?? null}
               initialTargetSummary={tagCreateTarget?.summary ?? null}
               onInitialTargetConsumed={() => (tagCreateTarget = null)}

@@ -1,0 +1,59 @@
+[
+  {
+    "size": "1280x840",
+    "file": "tags-view-1280x840.png",
+    "detail": {
+      "width": 919,
+      "height": 774
+    },
+    "body": {
+      "width": 919,
+      "height": 774
+    },
+    "changes": {
+      "top": 291,
+      "height": 467,
+      "bottomGap": 16
+    },
+    "rightGap": 0,
+    "factColumns": 2
+  },
+  {
+    "size": "1920x1080",
+    "file": "tags-view-1920x1080.png",
+    "detail": {
+      "width": 1559,
+      "height": 1014
+    },
+    "body": {
+      "width": 1559,
+      "height": 1014
+    },
+    "changes": {
+      "top": 291,
+      "height": 707,
+      "bottomGap": 16
+    },
+    "rightGap": 0,
+    "factColumns": 2
+  },
+  {
+    "size": "900x700",
+    "file": "tags-view-900x700.png",
+    "detail": {
+      "width": 559,
+      "height": 634
+    },
+    "body": {
+      "width": 559,
+      "height": 634
+    },
+    "changes": {
+      "top": 406,
+      "height": 260,
+      "bottomGap": -32
+    },
+    "rightGap": 0,
+    "factColumns": 1
+  }
+]

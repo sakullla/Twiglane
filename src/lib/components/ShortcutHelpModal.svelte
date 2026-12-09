@@ -174,6 +174,40 @@
         title: "差异阅读与编辑",
         items: diffItems,
       },
+      {
+        id: "local:tags",
+        title: "标签视图",
+        items: [
+          {
+            id: "tags.open",
+            title: "查看标签指向的提交",
+            hint: "焦点在标签列表时，在提交历史中定位选中标签的目标提交",
+            keyGroups: [["Enter"]],
+            keywords: "tag commit history 标签 提交",
+          },
+          {
+            id: "tags.delete",
+            title: "删除本地标签…",
+            hint: "焦点在标签列表时打开删除确认，默认焦点在「取消」",
+            keyGroups: [["Delete"], ["Backspace"]],
+            keywords: "tag delete remove 标签 删除",
+          },
+          {
+            id: "tags.new",
+            title: "新建标签",
+            hint: "在标签视图中打开新建表单（焦点不在输入框时）",
+            keyGroups: [["N"]],
+            keywords: "tag new create 标签 新建",
+          },
+          {
+            id: "tags.search",
+            title: "搜索标签",
+            hint: "在标签视图中聚焦左栏搜索框（焦点不在输入框时）",
+            keyGroups: [["/"]],
+            keywords: "tag search find 标签 搜索",
+          },
+        ],
+      },
     );
 
     return sections;

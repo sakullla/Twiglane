@@ -194,6 +194,18 @@ describe("ShortcutHelpModal 快捷键一览面板", () => {
     expect(filterShortcutSections(winSections, "不存在的关键词xyz")).toHaveLength(0);
   });
 
+  it("包含「标签视图」局部分组：Enter、Delete / Backspace、N、/", () => {
+    const section = buildShortcutSections("⌘").find((item) => item.id === "local:tags");
+    expect(section?.title).toBe("标签视图");
+    expect(section?.items.map((item) => [item.id, item.keyGroups])).toEqual([
+      ["tags.open", [["Enter"]]],
+      ["tags.delete", [["Delete"], ["Backspace"]]],
+      ["tags.new", [["N"]]],
+      ["tags.search", [["/"]]],
+    ]);
+    expect(filterShortcutSections([section!], "标签 删除").flatMap((item) => item.items).map((item) => item.id)).toEqual(["tags.delete"]);
+  });
+
   it("⌘ / 与 Ctrl / 渲染为字面 <kbd>/</kbd> 而非“或”，多组快捷键才显示“或”分隔", () => {
     const winView = render(ShortcutHelpModal, {
       props: { onClose: () => {}, modifierLabel: "Ctrl" },

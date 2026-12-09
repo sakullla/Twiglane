@@ -6,7 +6,7 @@ export type PullIntegration = "merge" | "rebase";
  * 临时保存、合并等低频任务进 modal 槽位。
  * 审查是独立工作台：只在存在审查目标（本地已接受来源或远程审查来源）时出现。
  */
-export type WorkspaceView = "changes" | "files" | "history" | "review";
+export type WorkspaceView = "changes" | "files" | "tags" | "history" | "review";
 /**
  * 命令可用性用的视图：审查工作台里有任务范围时记为 task，
  * 审阅队列、整文件暂存等命令据此作用在任务范围上。
@@ -829,6 +829,8 @@ export interface SettingsDto {
   branchGroups?: boolean;
   /** 左栏是否显示「文件」视图；旧响应缺省时按显示处理。 */
   filesView?: boolean;
+  /** 左栏是否显示「标签」视图；默认关闭，旧响应缺省时按关闭处理。 */
+  tagsView?: boolean;
   /** 「创建 MR / PR」功能开关；旧响应缺省时按关闭处理，默认不展示创建入口。 */
   changeRequestsEnabled?: boolean;
   /** 终端偏好；旧响应缺省时按平台默认与 13 号字处理。 */

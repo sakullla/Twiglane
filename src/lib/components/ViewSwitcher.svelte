@@ -7,7 +7,8 @@
    * 左栏顶部的视图切换：改动、历史、文件与审查。各视图各自挂载左栏，这个组件由它们共用，
    * 所以切换时位置、宽度都不动，看上去始终是同一个侧栏。
    *
-   * 顺序就是数字快捷键的顺序：改动 1、历史 2、文件 3、审查 4，不按实现先后排列。
+   * 顺序：改动 1、历史 2、文件 3、标签 5、审查 4。标签（设置里开启后才出现）紧跟文件（在左栏直接列出全部标签，不必再进弹窗），
+   * 快捷键沿用 5 是为了不改动已有的数字键位。
    * 审查只在存在审查目标（本地已接受来源或远程审查来源）时出现，普通独立仓库不显示。
    */
   interface Props {
@@ -15,6 +16,8 @@
     changeCount?: number;
     /** 设置里关闭文件视图时不显示这一项。 */
     showFiles?: boolean;
+    /** 设置里开启标签视图时才显示这一项；默认关闭。 */
+    showTags?: boolean;
     /** 有审查目标时显示「审查」项；null 表示没有审查目标。 */
     review?: {
       /** 当前来源的意见数：大于 0 时显示徽标。 */
@@ -27,18 +30,19 @@
     onView: (view: WorkspaceView) => void;
   }
 
-  let { view, changeCount = 0, showFiles = true, review = null, onView }: Props = $props();
+  let { view, changeCount = 0, showFiles = true, showTags = false, review = null, onView }: Props = $props();
 
   const items = [
     { id: "changes", text: "改动", label: "改动", commandId: "view.changes", icon: "file-diff" },
     { id: "history", text: "历史", label: "提交历史", commandId: "view.history", icon: "history" },
     { id: "files", text: "文件", label: "文件", commandId: "view.files", icon: "folder-open" },
+    { id: "tags", text: "标签", label: "标签", commandId: "view.tags", icon: "tag" },
     { id: "review", text: "审查", label: "审查", commandId: "view.review", icon: "sparkle" },
   ] as const;
-  let visible = $derived(items.filter((item) => (showFiles || item.id !== "files") && (review !== null || item.id !== "review")));
+  let visible = $derived(items.filter((item) => (showFiles || item.id !== "files") && (showTags || item.id !== "tags") && (review !== null || item.id !== "review")));
 </script>
 
-<nav class="segmented view-switcher" aria-label="视图">
+<nav class="segmented view-switcher" aria-label="视图" data-tags={showTags ? "" : undefined}>
   {#each visible as item (item.id)}
     {@const count = item.id === "changes" ? changeCount : item.id === "review" ? (review?.comments ?? 0) : 0}
     {@const reviewItem = item.id === "review"}

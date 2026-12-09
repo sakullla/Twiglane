@@ -2045,6 +2045,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   setPullIntegration: () => ok(undefined, 0),
   setBranchGroups: () => ok(undefined, 0),
   setFilesView: () => ok(undefined, 0),
+  setTagsView: () => ok(undefined, 0),
   setChangeRequestsEnabled: (enabled: boolean) => {
     changeRequestsEnabled = enabled;
     return ok(undefined, 0);

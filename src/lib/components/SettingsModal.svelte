@@ -77,6 +77,8 @@
     /** 左栏是否显示「文件」视图。 */
     filesView?: boolean;
     onFilesView?: (enabled: boolean) => void;
+    tagsView?: boolean;
+    onTagsView?: (enabled: boolean) => void;
     /** 「创建 MR / PR」功能开关；缺省关闭，与原生默认一致。 */
     changeRequestsEnabled?: boolean;
     onChangeRequests?: (enabled: boolean) => void;
@@ -127,6 +129,8 @@
     onBranchGroups = () => {},
     filesView = true,
     onFilesView = () => {},
+    tagsView = false,
+    onTagsView = () => {},
     changeRequestsEnabled = false,
     onChangeRequests = () => {},
     terminalPrefs = { profile: null, fontSize: TERMINAL_FONT_DEFAULT },
@@ -1900,6 +1904,15 @@
               type="checkbox"
               checked={filesView}
               onchange={(event) => onFilesView((event.currentTarget as HTMLInputElement).checked)}
+            />
+          </label>
+          <label class="settings-row switch">
+            <span class="settings-label">显示标签视图<small>在左栏「文件」右侧增加「标签」，直接列出全部标签</small></span>
+            <input
+              type="checkbox"
+              data-settings-tags-view
+              checked={tagsView}
+              onchange={(event) => onTagsView((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
         </div>

@@ -2846,6 +2846,7 @@ const apiBase = {
   setAutoFetch: (minutes: number) => invoke<void>("set_auto_fetch", { minutes }),
   setBranchGroups: (branchGroups: boolean) => invoke<void>("set_branch_groups", { branchGroups }),
   setFilesView: (filesView: boolean) => invoke<void>("set_files_view", { filesView }),
+  setTagsView: (tagsView: boolean) => invoke<void>("set_tags_view", { tagsView }),
   setChangeRequestsEnabled: (changeRequestsEnabled: boolean) =>
     invoke<void>("set_change_requests_enabled", { changeRequestsEnabled }),
   /**

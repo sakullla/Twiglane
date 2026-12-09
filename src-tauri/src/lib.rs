@@ -319,6 +319,7 @@ pub fn run() {
             set_auto_fetch,
             set_branch_groups,
             set_files_view,
+            set_tags_view,
             set_change_requests_enabled,
             change_request_prepare,
             change_request_create,
@@ -3126,6 +3127,11 @@ fn set_branch_groups(state: State<'_, Arc<Backend>>, branch_groups: bool) -> Res
 #[tauri::command(rename_all = "camelCase")]
 fn set_files_view(state: State<'_, Arc<Backend>>, files_view: bool) -> Result<(), AppError> {
     ops::set_files_view(state.inner(), files_view)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_tags_view(state: State<'_, Arc<Backend>>, tags_view: bool) -> Result<(), AppError> {
+    ops::set_tags_view(state.inner(), tags_view)
 }
 
 #[tauri::command(rename_all = "camelCase")]

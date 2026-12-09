@@ -175,6 +175,7 @@
     "allow-set-auto-fetch",
     "allow-set-branch-groups",
     "allow-set-files-view",
+    "allow-set-tags-view",
     "allow-set-change-requests-enabled",
     "allow-change-request-prepare",
     "allow-change-request-create",

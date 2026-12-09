@@ -238,6 +238,7 @@
   import StatusBar from "./lib/components/StatusBar.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
+  import TagManager from "./lib/components/TagManager.svelte";
   import {
     isRemoteRepositoryKey,
     parseRemoteRepositoryKey,
@@ -287,6 +288,8 @@
   let branchGroups = $state(true);
   /** 设置里的「显示文件视图」：关闭后左栏只有改动与历史，文件视图不挂载。 */
   let filesViewEnabled = $state(true);
+  /** 左栏「标签」视图：默认关闭，设置里开启后才出现。 */
+  let tagsViewEnabled = $state(false);
   /** 设置里的「创建 MR / PR」：默认关闭；关闭时不做平台探测、不读令牌、不展示创建入口。 */
   let changeRequestsEnabled = $state(false);
   let resolvedTheme = $derived(resolveTheme(theme, systemDark));
@@ -594,6 +597,13 @@
   let stashPaths = $state<string[] | null>(null);
   let stashInitialOid = $state<string | null>(null);
   let branchTagTarget = $state<{ oid: string; summary: string } | null>(null);
+  /** 「标签」视图首次进入后才挂载（读取标签和 ls-remote 只在用户真正要看时发生），之后常驻保留搜索与选中。 */
+  let tagsVisited = $state(false);
+  /** 从提交历史「在此提交新建标签…」进入标签视图时预填的目标；表单展开后由 TagManager 清掉。 */
+  let tagCreateTarget = $state<{ oid: string; summary: string } | null>(null);
+  $effect(() => {
+    if (workspaceView === "tags") tagsVisited = true;
+  });
   /** R2：历史单文件与当前工作区只读对比目标，以及恢复历史单文件前的预览确认状态。 */
   let commitWorktreeDiffTarget = $state<{ commitOid: string; commitSummary: string; relativePath: string } | null>(null);
   let restoreFilePrompt = $state<{
@@ -1483,7 +1493,9 @@
       ? changesNav
       : workspaceView === "files"
         ? filesNav
-        : inTask
+        : workspaceView === "tags"
+          ? null
+          : inTask
           ? taskNav
           : historyNav,
   );
@@ -1618,6 +1630,7 @@
     currentFilePath: selected?.path ?? null,
     blame: blameCommandState,
     filesViewEnabled,
+    tagsViewEnabled,
     fileHistory: filesNav?.history
       ? { backReason: filesNav.history.backReason, forwardReason: filesNav.history.forwardReason }
       : null,
@@ -1720,7 +1733,9 @@
           ? document.getElementById("history-search")
           : workspaceView === "files"
             ? document.getElementById("files-search")
-            : opened
+            : workspaceView === "tags"
+              ? document.getElementById("tags-search")
+              : opened
               ? document.getElementById("file-search")
               : document.getElementById("welcome-search") ?? document.querySelector<HTMLElement>(".welcome-actions button");
       focusFindTarget(target, seed);
@@ -1819,6 +1834,9 @@
         return;
       case "view.history":
         showHistory();
+        return;
+      case "view.tags":
+        showTags();
         return;
       case "view.review":
         showReview();
@@ -2554,9 +2572,17 @@
     notice(outcome.result.note || "已更新提交说明，未推送。");
   }
 
-  /** R6 从提交历史右键「在此提交新建标签…」进入分支与标签弹窗的标签页并锁定目标提交。 */
+  /**
+   * R6 从提交历史右键「在此提交新建标签…」：开启标签视图时进入该视图并在右侧展开新建表单；
+   * 未开启时仍进入分支与标签弹窗的标签页。两种入口都锁定目标提交。
+   */
   function openCreateTagFromCommit(commit: HistoryCommit) {
     if (!opened) return;
+    if (tagsViewEnabled) {
+      tagCreateTarget = { oid: commit.oid, summary: commit.summary };
+      showTags();
+      return;
+    }
     branchTagTarget = { oid: commit.oid, summary: commit.summary };
     openTask("branch");
   }
@@ -3081,12 +3107,14 @@
       autoFetchMinutes = AUTO_FETCH_CHOICES.includes(settings.autoFetchMinutes ?? 0) ? (settings.autoFetchMinutes ?? 0) : 0;
       branchGroups = settings.branchGroups !== false;
       filesViewEnabled = settings.filesView !== false;
+      tagsViewEnabled = settings.tagsView === true;
       changeRequestsEnabled = settings.changeRequestsEnabled === true;
       terminalPrefs = {
         profile: settings.terminal?.profile ?? null,
         fontSize: clampFontSize(settings.terminal?.fontSize ?? TERMINAL_FONT_DEFAULT),
       };
       if (!filesViewEnabled && workspaceView === "files") showChanges();
+      if (!tagsViewEnabled && workspaceView === "tags") showChanges();
       widths = {
         sidebar: clampWidth(settings.panelWidths.sidebar),
         files: clampWidth(settings.panelWidths.files),
@@ -3215,6 +3243,7 @@
     stopRefreshIndicator();
     phaseNote = null;
     workspaceView = context?.view ?? "changes";
+    if (workspaceView === "tags" && !tagsViewEnabled) workspaceView = "changes";
     fileQuery = context?.query ?? "";
     historyPath = context?.historyPath ?? null;
     historyQuery = context?.historyQuery ?? "";
@@ -3945,7 +3974,7 @@
       historyPanel ??= import("./lib/components/HistoryPanel.svelte");
       return;
     }
-    if (view === "files" || view === "review") {
+    if (view === "files" || view === "tags" || view === "review") {
       // 文件与审查视图不画改动差异：在途响应作废，回到改动视图时再按当前选择重读。
       diffToken += 1;
       diffLoading = false;
@@ -3961,6 +3990,12 @@
    */
   function showHistory() {
     useView("history");
+  }
+
+  /** 「标签」视图：左栏列出全部标签，替代在弹窗里翻标签列表；设置里未开启时不进入。 */
+  function showTags() {
+    if (!opened || !tagsViewEnabled) return;
+    useView("tags");
   }
 
   /**
@@ -6929,6 +6964,17 @@
     }
   }
 
+  async function changeTagsView(next: boolean) {
+    tagsViewEnabled = next;
+    // 正在看标签时关掉：回到改动视图，不留一个看不见的当前视图。
+    if (!next && workspaceView === "tags") showChanges();
+    try {
+      await api.setTagsView(next);
+    } catch (error) {
+      showError(error);
+    }
+  }
+
   async function changeBranchGroups(next: boolean) {
     branchGroups = next;
     try {
@@ -6985,6 +7031,7 @@
     if (!opened) return document.querySelector<HTMLElement>(".welcome-recent > button");
     if (workspaceView === "history") return view.querySelector<HTMLElement>(".history-list");
     if (workspaceView === "files") return view.querySelector<HTMLElement>('[role="tree"]');
+    if (workspaceView === "tags") return view.querySelector<HTMLElement>('.tag-pane-row[tabindex="0"]');
     return view.querySelector<HTMLElement>('.file-list[role="listbox"]');
   }
 
@@ -7955,7 +8002,7 @@
     <main class="content" data-app-main tabindex="-1">
       {#snippet paneHeadFor(stash: boolean, showBisect = true)}
         <div class="pane-head">
-          <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
+          <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} showTags={tagsViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
           {#if stash}
             <!-- ADR-4 #7：改动视图左栏顶条仅留高频「临时保存」+「更多工作区工具」菜单，避免重复图标与裸眼图标噪音。 -->
@@ -8461,6 +8508,35 @@
               {/await}
             {/if}
           </div>
+          {#if tagsVisited && tagsViewEnabled}
+          <div
+            class="workbench-view"
+            data-view-scope="tags"
+            data-active={workspaceView === "tags"}
+            aria-hidden={workspaceView !== "tags"}
+            inert={workspaceView !== "tags"}
+          >
+            <TagManager
+              layout="pane"
+              {opened}
+              disabled={writeLocked || remoteRepoState?.pending === true || remoteRepoState?.connected === false}
+              backgroundClone={pending === "clone"}
+              onBusy={(name) => (pending = name)}
+              onSnapshot={applySnapshot}
+              onFailure={handleMutationError}
+              onNotice={notice}
+              onOpenHistory={openCommitSearch}
+              onCompare={(target) => openCompare(target)}
+              initialTarget={tagCreateTarget?.oid ?? null}
+              initialTargetSummary={tagCreateTarget?.summary ?? null}
+              onInitialTargetConsumed={() => (tagCreateTarget = null)}
+              onAuthRequired={offerSyncLogin}
+              {nextId}
+              {paneHead}
+              {paneResizer}
+            />
+          </div>
+          {/if}
           {#if hasReviewTarget || workspaceView === "review"}
           <div
             class="workbench-view"
@@ -9269,6 +9345,8 @@
     onPullIntegration={(next) => void changePullIntegration(next)}
     onBranchGroups={(next) => void changeBranchGroups(next)}
     onFilesView={(next) => void changeFilesView(next)}
+    tagsView={tagsViewEnabled}
+    onTagsView={(next) => void changeTagsView(next)}
     onChangeRequests={(next) => void applyChangeRequests(next)}
     {terminalPrefs}
     {terminalProfiles}

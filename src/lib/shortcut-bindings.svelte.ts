@@ -52,6 +52,7 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
   "view.history": "Mod+2",
   "view.files": "Mod+3",
   "view.review": "Mod+4",
+  "view.tags": "Mod+5",
   "file.prev": "Alt+ArrowLeft",
   "file.next": "Alt+ArrowRight",
   "review.prev": "Alt+Shift+ArrowLeft",

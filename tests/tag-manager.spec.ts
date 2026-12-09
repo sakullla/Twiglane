@@ -546,3 +546,117 @@ describe("标签管理", () => {
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("upstream"));
   });
 });
+
+describe("标签视图（pane 布局）", () => {
+  const second = { ...existing, name: "v2.0.0", targetOid: "b".repeat(40), message: "" };
+
+  beforeEach(() => {
+    tagState.mockReset();
+    createTag.mockReset();
+    deleteTag.mockReset();
+    pushTag.mockReset();
+    tagRemoteState.mockReset();
+    tagRemoteState.mockResolvedValue([{ name: "v1.0.0", oid: "a".repeat(40) }]);
+    remoteState.mockReset();
+    remoteState.mockResolvedValue({ remotes: [{ name: "origin" }] });
+    tagState.mockResolvedValue({ generation: 3, tags: [existing, second], snapshot: opened.snapshot });
+  });
+
+  function mountPane(extra: Record<string, unknown> = {}) {
+    const props = {
+      opened,
+      disabled: false,
+      onBusy: vi.fn(),
+      onSnapshot: vi.fn(),
+      onFailure: vi.fn(),
+      onNotice: vi.fn(),
+      onOpenHistory: vi.fn(),
+      nextId: () => 7,
+      layout: "pane" as const,
+      ...extra,
+    };
+    const view = render(TagManager, { props });
+    return { props, view };
+  }
+
+  const detail = () => document.querySelector<HTMLElement>("[data-tag-detail]")!;
+
+  it("左栏列出全部标签，默认选中第一项并在右侧显示详情", async () => {
+    mountPane();
+    const list = await screen.findByRole("listbox", { name: "标签" });
+    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
+    const options = within(list).getAllByRole("option");
+    expect(options.map((option) => option.dataset.tagRow)).toEqual(["v1.0.0", "v2.0.0"]);
+    expect(options[0].getAttribute("aria-selected")).toBe("true");
+    expect(within(detail()).getByRole("heading").textContent).toContain("v1.0.0");
+    expect(detail().textContent).toContain("a".repeat(40));
+    expect(detail().textContent).toContain("release");
+    await vi.waitFor(() => expect(within(detail()).getByText("已推送")).toBeTruthy());
+    expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull();
+    expect(within(detail()).getByRole("button", { name: /从远程删除/ })).toBeTruthy();
+  });
+
+  it("点击或方向键切换选中，详情随之更新；查看提交交给宿主", async () => {
+    const { props } = mountPane();
+    const list = await screen.findByRole("listbox", { name: "标签" });
+    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
+    await fireEvent.click(within(list).getAllByRole("option")[1]);
+    expect(within(detail()).getByRole("heading").textContent).toContain("v2.0.0");
+    await vi.waitFor(() => expect(within(detail()).getByRole("button", { name: /推送到 origin/ })).toBeTruthy());
+
+    await fireEvent.keyDown(within(list).getAllByRole("option")[1], { key: "ArrowUp" });
+    expect(within(detail()).getByRole("heading").textContent).toContain("v1.0.0");
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+
+    await fireEvent.click(within(detail()).getByRole("button", { name: /查看提交/ }));
+    expect(props.onOpenHistory).toHaveBeenCalledWith("a".repeat(40));
+  });
+
+  it("搜索只筛左栏列表", async () => {
+    mountPane();
+    const list = await screen.findByRole("listbox", { name: "标签" });
+    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
+    await fireEvent.input(screen.getByRole("textbox", { name: "搜索标签" }), { target: { value: "v2" } });
+    expect(within(list).getAllByRole("option").map((option) => option.dataset.tagRow)).toEqual(["v2.0.0"]);
+    expect(within(detail()).getByRole("heading").textContent).toContain("v2.0.0");
+  });
+
+  it("新建表单展开在右侧，创建后选中新标签", async () => {
+    const created = { ...existing, name: "v3.0.0", message: "" };
+    createTag.mockResolvedValue({ generation: 4, tags: [existing, second, created], snapshot: { ...opened.snapshot, generation: 4 } });
+    const { props } = mountPane();
+    const list = await screen.findByRole("listbox", { name: "标签" });
+    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
+    await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+    const form = detail().querySelector("[data-tag-create]") as HTMLElement;
+    expect(form).toBeTruthy();
+    await fireEvent.input(within(form).getByLabelText("标签名称"), { target: { value: "v3.0.0" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "创建标签" }));
+    await vi.waitFor(() => expect(createTag).toHaveBeenCalledWith("/repo", "v3.0.0", "HEAD", "", 3, 7));
+    await vi.waitFor(() => expect(within(detail()).getByRole("heading").textContent).toContain("v3.0.0"));
+    expect(detail().querySelector("[data-tag-create]")).toBeNull();
+    expect(props.onNotice).toHaveBeenCalledWith("已创建标签 v3.0.0。");
+  });
+
+  it("从提交预填目标时直接展开表单，并通知宿主已消费请求", async () => {
+    const onInitialTargetConsumed = vi.fn();
+    mountPane({ initialTarget: "c".repeat(40), initialTargetSummary: "fix bug", onInitialTargetConsumed });
+    await vi.waitFor(() => expect(detail().querySelector("[data-tag-target-summary]")?.textContent).toContain("fix bug"));
+    expect(onInitialTargetConsumed).toHaveBeenCalled();
+    expect((screen.getByLabelText("目标提交") as HTMLInputElement).value).toBe("c".repeat(40));
+  });
+
+  it("删除本地标签仍需确认", async () => {
+    deleteTag.mockResolvedValue({ generation: 4, tags: [second], snapshot: { ...opened.snapshot, generation: 4 } });
+    mountPane();
+    const list = await screen.findByRole("listbox", { name: "标签" });
+    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
+    await fireEvent.click(within(detail()).getByRole("button", { name: /删除本地标签/ }));
+    expect(deleteTag).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "删除标签" }));
+    await vi.waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v1.0.0", true, 3, 7));
+    await vi.waitFor(() => expect(within(list).getAllByRole("option").map((option) => option.dataset.tagRow)).toEqual(["v2.0.0"]));
+    expect(within(detail()).getByRole("heading").textContent).toContain("v2.0.0");
+  });
+});

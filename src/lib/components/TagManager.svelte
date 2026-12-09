@@ -1,9 +1,10 @@
 <script lang="ts">
   import { BUSY_REASON } from "../ui";
-  import { tick, untrack } from "svelte";
+  import { tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
+  import { nextIndex } from "../layout";
   import { joinMenuGroups } from "../menu-helpers";
   import type { AppFailure, CompareRef, HttpCredential, OpenedRepository, StatusSnapshot, TagRecord, TagState } from "../types";
   import ConfirmDialog from "./ConfirmDialog.svelte";
@@ -34,6 +35,17 @@
     writing?: boolean;
     /** 写锁来自后台克隆：它不碰当前仓库，读取照常，写入仍被拦住。 */
     backgroundClone?: boolean;
+    /**
+     * dialog：分支与标签弹窗里的单列列表；pane：主窗口「标签」视图，
+     * 左栏列出全部标签、右侧显示选中标签的详情与操作（新建表单也在右侧）。
+     */
+    layout?: "dialog" | "pane";
+    /** pane 布局的左栏头部（视图切换条），与其他视图共用。 */
+    paneHead?: Snippet;
+    /** pane 布局左栏与详情之间的拖动条。 */
+    paneResizer?: Snippet;
+    /** 预填的新建目标已经展开成表单：宿主据此清掉请求，下一次同一提交还能再触发。 */
+    onInitialTargetConsumed?: () => void;
   }
 
   let {
@@ -51,6 +63,10 @@
     nextId,
     writing = $bindable(false),
     backgroundClone = false,
+    layout = "dialog",
+    paneHead,
+    paneResizer,
+    onInitialTargetConsumed,
   }: Props = $props();
 
   let tags = $state<TagRecord[]>([]);
@@ -128,8 +144,33 @@
       target = initialTarget;
       targetSummary = initialTargetSummary;
       void tick().then(() => nameInput?.focus());
+      untrack(() => onInitialTargetConsumed?.());
     }
   });
+
+  /** pane 布局：右侧详情跟随的标签名；不存在（被删、换仓库）时回落到列表第一项。 */
+  let selectedName = $state<string | null>(null);
+  let selectedTag = $derived(tags.find((tag) => tag.name === selectedName) ?? visible[0] ?? null);
+
+  function selectTag(tag: TagRecord) {
+    selectedName = tag.name;
+    if (creating && !writing) void closeCreate(false);
+  }
+
+  /** 左栏标签列表的方向键：只移动选中并把焦点交给那一行，不触发任何写入。 */
+  function moveSelection(event: KeyboardEvent) {
+    const index = selectedTag ? visible.findIndex((tag) => tag.name === selectedTag.name) : -1;
+    const next = nextIndex(index, event.key, visible.length);
+    if (next === null) return;
+    event.preventDefault();
+    const tag = visible[next];
+    selectTag(tag);
+    void tick().then(() => {
+      const row = Array.from(listBox?.querySelectorAll<HTMLElement>("[data-tag-row]") ?? []).find((el) => el.dataset.tagRow === tag.name);
+      row?.focus();
+      row?.scrollIntoView?.({ block: "nearest" });
+    });
+  }
 
   $effect(() => {
     if (loaded?.key === `${opened.summary.path}:${opened.generation}` || readBlocked) return;
@@ -263,6 +304,7 @@
     // 失败时表单和焦点都留着，让用户直接修改后重试。
     if (!result) return;
     apply(result);
+    selectedName = tagName;
     void closeCreate();
     onNotice(`已创建标签 ${tagName}${signed ? "（签名标签）" : annotated ? "（附注标签）" : ""}。`);
   }
@@ -274,13 +316,14 @@
   }
 
   /** 创建或取消后收起并清空；表单节点随之消失，焦点交还给「新建标签」按钮。 */
-  async function closeCreate() {
+  async function closeCreate(refocus = true) {
     creating = false;
     name = "";
     target = "HEAD";
     targetSummary = null;
     message = "";
     signTag = false;
+    if (!refocus) return;
     await tick();
     createToggle?.focus();
   }
@@ -581,88 +624,240 @@
   }
 </script>
 
-<div class="tag-manager">
-  {#if creating}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <form
-      id="tag-create-form"
-      class="tag-create"
-      data-tag-create
-      onsubmit={(event) => {
-        event.preventDefault();
-        void create();
-      }}
+{#snippet createForm()}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <form
+    id="tag-create-form"
+    class="tag-create"
+    data-tag-create
+    onsubmit={(event) => {
+      event.preventDefault();
+      void create();
+    }}
+    onkeydown={(event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!writing) void closeCreate();
+    }}
+  >
+    <div class="tag-create-grid">
+      <div class="form-group">
+        <label class="label" for="tag-name">标签名称</label>
+        <!-- 不随 blocked 禁用：禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
+        <input id="tag-name" class="input" readonly={writing} bind:this={nameInput} bind:value={name} placeholder="例如 v1.0.0" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="form-group">
+        <label class="label" for="tag-target">目标提交</label>
+        <input id="tag-target" class="input code" bind:value={target} placeholder="HEAD 或提交 Hash" title={blocked ? BUSY_REASON : undefined} disabled={blocked} autocomplete="off" spellcheck="false" />
+      </div>
+    </div>
+    {#if targetSummary}
+      <p class="hint" data-tag-target-summary>目标提交摘要：<strong>{targetSummary}</strong>（<code>{shortOid(target)}</code>）</p>
+    {/if}
+    <input class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
+    <label class="switch">
+      <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "使用已配置的 GPG / SSH 密钥对标签签名（对应 git tag -s）"} disabled={blocked} />
+      <span>对标签进行签名</span>
+    </label>
+    <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
+    <div class="create-form-actions">
+      <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={() => closeCreate()}>取消</button>
+      <button type="submit" class="btn btn-primary" title={blocked ? BUSY_REASON : !name.trim() || !target.trim() ? "先填写标签名称和目标提交" : undefined} disabled={blocked || !name.trim() || !target.trim()}><Icon name="plus" size={14} />创建标签</button>
+    </div>
+  </form>
+{/snippet}
+
+{#snippet searchField()}
+  <div class="field">
+    <Icon name="search" size={14} />
+    <input
+      id={layout === "pane" ? "tags-search" : undefined}
+      aria-label="搜索标签"
+      bind:this={searchInput}
+      bind:value={query}
+      placeholder="搜索标签、Hash 或附注"
+      autocomplete="off"
+      spellcheck="false"
       onkeydown={(event) => {
-        if (event.key !== "Escape") return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!writing) void closeCreate();
+        if (event.key === "Escape" && query) {
+          event.preventDefault();
+          event.stopPropagation();
+          query = "";
+        }
       }}
+    />
+    {#if query}
+      <button type="button" class="field-clear" aria-label="清空标签搜索" onclick={() => { query = ""; searchInput?.focus(); }}><Icon name="x" size={12} /></button>
+    {/if}
+  </div>
+  {#if loaded?.ok}<span class="count">{tags.length}</span>{/if}
+{/snippet}
+
+{#snippet remoteSelect()}
+  {#if remoteNames.length > 1}
+    <select
+      class="input tag-remote-select"
+      aria-label="目标远程"
+      data-tag-remote-select
+      value={remote}
+      title={writing ? BUSY_REASON : "选择推送或删除远程标签的目标远程"}
+      disabled={writing}
+      onchange={(event) => (selectedRemote = (event.currentTarget as HTMLSelectElement).value)}
     >
-      <div class="tag-create-grid">
-        <div class="form-group">
-          <label class="label" for="tag-name">标签名称</label>
-          <!-- 不随 blocked 禁用：禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
-          <input id="tag-name" class="input" readonly={writing} bind:this={nameInput} bind:value={name} placeholder="例如 v1.0.0" autocomplete="off" spellcheck="false" />
-        </div>
-        <div class="form-group">
-          <label class="label" for="tag-target">目标提交</label>
-          <input id="tag-target" class="input code" bind:value={target} placeholder="HEAD 或提交 Hash" title={blocked ? BUSY_REASON : undefined} disabled={blocked} autocomplete="off" spellcheck="false" />
+      {#each remoteNames as remoteItem (remoteItem)}
+        <option value={remoteItem}>{remoteItem}</option>
+      {/each}
+    </select>
+  {/if}
+{/snippet}
+
+<div class="tag-manager" data-layout={layout}>
+  {#if layout === "pane"}
+    <section class="tags-view" aria-label="标签">
+      <div class="tags-layout">
+        <aside class="pane tags-pane" aria-label="标签列表">
+          {@render paneHead?.()}
+          <div class="tag-pane-tools">
+            {@render searchField()}
+            <!-- 检查中不禁用：禁用会把焦点弄丢。 -->
+            <button type="button" class="icon-btn sm" aria-label="刷新远程状态" aria-busy={remoteChecking} title={`重新读取 ${remote} 上的标签`} onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}>
+              {#if remoteChecking}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-tag-new
+              aria-label="新建标签"
+              aria-expanded={creating}
+              aria-controls="tag-create-form"
+              title="新建标签"
+              bind:this={createToggle}
+              onclick={openCreate}
+            ><Icon name="plus" size={15} /></button>
+          </div>
+          <!-- svelte-ignore a11y_interactive_supports_focus -->
+          <div class="tag-pane-list" role="listbox" aria-label="标签" tabindex={-1} bind:this={listBox} onkeydown={moveSelection}>
+            {#if !loaded?.ok}
+              <div class="empty compact" data-tag-loading>
+                {#if loaded}
+                  <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
+                  <strong>没有读到标签</strong>
+                  <button type="button" class="btn btn-secondary btn-sm" title={readBlocked ? BUSY_REASON : undefined} disabled={readBlocked} onclick={retryLoad}>重试</button>
+                {:else}
+                  <span class="empty-icon"><span class="spinner"></span></span>
+                  <strong>正在读取标签</strong>
+                {/if}
+              </div>
+            {:else if visible.length === 0}
+              <div class="empty compact"><span class="empty-icon"><Icon name="tag" size={20} /></span><strong>{tags.length === 0 ? "还没有标签" : "没有匹配的标签"}</strong><p>{tags.length === 0 ? "点右上角“+”创建第一个版本标记。" : "试试标签名、目标 Hash 或附注内容。"}</p></div>
+            {:else}
+              {#each visible as tag (tag.name)}
+                {@const status = remoteStatus(tag)}
+                {@const isSelected = !creating && selectedTag?.name === tag.name}
+                <button
+                  type="button"
+                  role="option"
+                  class="tag-pane-row"
+                  data-tag-row={tag.name}
+                  aria-selected={isSelected}
+                  tabindex={selectedTag?.name === tag.name ? 0 : -1}
+                  title={tag.message ? `${tag.name}\n${tag.message}` : tag.name}
+                  onclick={() => selectTag(tag)}
+                  oncontextmenu={(event) => {
+                    event.preventDefault();
+                    selectTag(tag);
+                    openTagMenu(tag, { x: event.clientX, y: event.clientY }, event.currentTarget);
+                  }}
+                  onkeydown={(event) => {
+                    if (!isContextKey(event)) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openTagMenu(tag, pointFor(event.currentTarget), event.currentTarget);
+                  }}
+                >
+                  <span class="tag-row-icon"><Icon name="tag" size={14} /></span>
+                  <span class="tpr-main">
+                    <span class="tpr-name">{tag.name}</span>
+                    <span class="tpr-sub"><code>{shortOid(tag.targetOid)}</code><span>·</span><span>{formatAuthoredAt(tag.createdAt)}</span></span>
+                  </span>
+                  <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </aside>
+        {@render paneResizer?.()}
+        <div class="tag-detail" data-tag-detail>
+          {#if creating}
+            <div class="tag-detail-body">
+              <h2 class="tag-detail-title"><Icon name="plus" size={16} />新建标签</h2>
+              {@render createForm()}
+            </div>
+          {:else if selectedTag}
+            {@const tag = selectedTag}
+            {@const status = remoteStatus(tag)}
+            <div class="tag-detail-body">
+              <h2 class="tag-detail-title">
+                <span class="tag-row-icon"><Icon name="tag" size={18} /></span>
+                <span class="tag-detail-name" title={tag.name}>{tag.name}</span>
+                <span class="chip tag">{tag.message ? "附注标签" : "轻量标签"}</span>
+                <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
+              </h2>
+              <dl class="tag-facts">
+                <dt>目标提交</dt>
+                <dd class="tag-target">
+                  <code title={tag.targetOid}>{tag.targetOid}</code>
+                  <button type="button" aria-label={`复制标签 ${tag.name} 的目标 Hash`} title="复制完整目标 Hash" onclick={() => copyOid(tag.targetOid)}><Icon name={copied === tag.targetOid ? "check" : "copy"} size={11} class={copied === tag.targetOid ? "tag-copied" : ""} /></button>
+                </dd>
+                <dt>时间</dt>
+                <dd>{formatAuthoredAt(tag.createdAt)}</dd>
+                <dt>远程</dt>
+                <dd class="tag-remote-fact">
+                  {#if remoteNames.length > 1}{@render remoteSelect()}{:else}<span>{remote}</span>{/if}
+                  <span class="tag-remote-note">{status.title}</span>
+                </dd>
+                {#if tag.message}
+                  <dt>附注</dt>
+                  <dd class="tag-message">{tag.message}</dd>
+                {/if}
+              </dl>
+              <div class="tag-detail-actions">
+                <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : "在提交历史中定位目标提交"} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={13} />查看提交</button>
+                {#if status.canPush}
+                  <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : `推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={() => push(tag)}><Icon name="arrow-up" size={13} />推送到 {remote}</button>
+                {/if}
+                {#if onCompare}
+                  {@const reason = (writing ? BUSY_REASON : undefined) ?? compareReason(tag)}
+                  <button type="button" class="btn btn-secondary btn-sm" title={reason ?? "与当前分支只读对比"} disabled={reason !== undefined} onclick={() => onCompare({ kind: "tag", name: tag.name, oid: tag.targetOid })}><Icon name="git-compare" size={13} />与当前分支对比</button>
+                {/if}
+                <button type="button" class="btn btn-ghost btn-sm" onclick={() => copyTagName(tag.name)}><Icon name="copy" size={13} />复制标签名</button>
+                <span class="spacer"></span>
+                {#if remoteTags?.has(tag.name)}
+                  <button type="button" class="btn btn-danger-soft btn-sm" title={blocked ? BUSY_REASON : `从 ${remote} 删除这个标签`} disabled={blocked} onclick={() => askRemoveRemote(tag)}><Icon name="cloud" size={13} />从远程删除…</button>
+                {/if}
+                <button type="button" class="btn btn-danger-soft btn-sm" title={blocked ? BUSY_REASON : "删除本地标签"} disabled={blocked} onclick={() => askRemove(tag)}><Icon name="trash" size={13} />删除本地标签…</button>
+              </div>
+            </div>
+          {:else}
+            <div class="empty">
+              <span class="empty-icon"><Icon name="tag" size={22} /></span>
+              <strong>{loaded?.ok ? (tags.length === 0 ? "还没有标签" : "没有匹配的标签") : "正在读取标签"}</strong>
+              {#if loaded?.ok && tags.length === 0}
+                <button type="button" class="btn btn-secondary btn-sm" onclick={openCreate}><Icon name="plus" size={13} />新建标签</button>
+              {/if}
+            </div>
+          {/if}
+          {#if errorText}<div class="callout error tag-detail-error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>{/if}
         </div>
       </div>
-      {#if targetSummary}
-        <p class="hint" data-tag-target-summary>目标提交摘要：<strong>{targetSummary}</strong>（<code>{shortOid(target)}</code>）</p>
-      {/if}
-      <input class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-      <label class="switch">
-        <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "使用已配置的 GPG / SSH 密钥对标签签名（对应 git tag -s）"} disabled={blocked} />
-        <span>对标签进行签名</span>
-      </label>
-      <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
-      <div class="create-form-actions">
-        <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={closeCreate}>取消</button>
-        <button type="submit" class="btn btn-primary" title={blocked ? BUSY_REASON : !name.trim() || !target.trim() ? "先填写标签名称和目标提交" : undefined} disabled={blocked || !name.trim() || !target.trim()}><Icon name="plus" size={14} />创建标签</button>
-      </div>
-    </form>
+    </section>
+  {:else if creating}
+    {@render createForm()}
   {:else}
     <div class="tag-list-tools">
-      <div class="field">
-        <Icon name="search" size={14} />
-        <input
-          aria-label="搜索标签"
-          bind:this={searchInput}
-          bind:value={query}
-          placeholder="搜索标签、Hash 或附注"
-          autocomplete="off"
-          spellcheck="false"
-          onkeydown={(event) => {
-            if (event.key === "Escape" && query) {
-              event.preventDefault();
-              event.stopPropagation();
-              query = "";
-            }
-          }}
-        />
-        {#if query}
-          <button type="button" class="field-clear" aria-label="清空标签搜索" onclick={() => { query = ""; searchInput?.focus(); }}><Icon name="x" size={12} /></button>
-        {/if}
-      </div>
-      {#if loaded?.ok}<span class="count">{tags.length}</span>{/if}
-      {#if remoteNames.length > 1}
-        <select
-          class="input tag-remote-select"
-          aria-label="目标远程"
-          data-tag-remote-select
-          value={remote}
-          title={writing ? BUSY_REASON : "选择推送或删除远程标签的目标远程"}
-          disabled={writing}
-          onchange={(event) => (selectedRemote = (event.currentTarget as HTMLSelectElement).value)}
-        >
-          {#each remoteNames as remoteItem (remoteItem)}
-            <option value={remoteItem}>{remoteItem}</option>
-          {/each}
-        </select>
-      {/if}
+      {@render searchField()}
+      {@render remoteSelect()}
       <!-- 检查中不禁用：禁用会把焦点弄丢，Esc 就到不了 Modal。 -->
       <button type="button" class="icon-btn" aria-label="刷新远程状态" aria-busy={remoteChecking} title={`重新读取 ${remote} 上的标签`} onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}>
         {#if remoteChecking}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
@@ -803,7 +998,7 @@
       }}
     />
   {/if}
-  {#if errorText}<div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>{/if}
+  {#if errorText && layout !== "pane"}<div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>{/if}
 </div>
 
 <style>

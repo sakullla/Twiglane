@@ -108,6 +108,8 @@ pub struct AppSettings {
     pub auto_fetch_minutes: u32,
     pub branch_groups: bool,
     pub files_view: bool,
+    /// 左栏「标签」视图开关；默认关闭。
+    pub tags_view: bool,
     /// 「创建 MR / PR」开关；旧前端缺这个字段时按关闭处理。
     pub change_requests_enabled: bool,
     /// 终端默认类型与字号。
@@ -133,6 +135,7 @@ pub async fn get_settings(backend: &Backend) -> Result<AppSettings, AppError> {
         auto_fetch_minutes: snapshot.auto_fetch_minutes,
         branch_groups: snapshot.branch_groups,
         files_view: snapshot.files_view,
+        tags_view: snapshot.tags_view,
         change_requests_enabled: snapshot.change_requests_enabled,
         terminal: snapshot.terminal,
         external_tools: snapshot.external_tools,
@@ -162,6 +165,10 @@ pub fn set_branch_groups(backend: &Backend, branch_groups: bool) -> Result<(), A
 
 pub fn set_files_view(backend: &Backend, files_view: bool) -> Result<(), AppError> {
     backend.store.set_files_view(files_view)
+}
+
+pub fn set_tags_view(backend: &Backend, tags_view: bool) -> Result<(), AppError> {
+    backend.store.set_tags_view(tags_view)
 }
 
 pub fn set_change_requests_enabled(

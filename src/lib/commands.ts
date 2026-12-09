@@ -101,6 +101,8 @@ export interface CommandState {
   currentFilePath?: string | null;
   /** 设置里是否显示文件视图；缺省为显示。关闭时文件视图的入口都不可用。 */
   filesViewEnabled?: boolean;
+  /** 设置里是否显示标签视图；缺省为关闭。 */
+  tagsViewEnabled?: boolean;
   /**
    * 逐行追溯的目标：null 时给出原因（没有选中文件、远端仓库等）。open 表示面板已经打开，
    * 再执行一次就是关闭。
@@ -137,6 +139,10 @@ const hasRepoReason = () => "先打开一个仓库";
 export const FILES_VIEW_OFF = "文件视图已在设置里关闭";
 const filesAvailable = (state: CommandState) => state.hasRepo && state.filesViewEnabled !== false;
 const filesReason = (state: CommandState) => (state.hasRepo ? FILES_VIEW_OFF : "先打开一个仓库");
+/** 标签视图默认关闭：要有仓库，并且在设置里开启。 */
+export const TAGS_VIEW_OFF = "标签视图未在设置里开启";
+const tagsAvailable = (state: CommandState) => state.hasRepo && state.tagsViewEnabled === true;
+const tagsReason = (state: CommandState) => (state.hasRepo ? TAGS_VIEW_OFF : "先打开一个仓库");
 const idle = (state: CommandState) => !state.writeLocked;
 
 /**
@@ -254,6 +260,15 @@ const VIEW_COMMANDS: CommandSpec[] = [
     hint: "打开审查工作台：逐文件检视改动与批注",
     available: (state) => hasRepo(state) && Boolean(state.reviewWorkbench?.available),
     reason: (state) => (state.hasRepo ? NO_REVIEW_TARGET : "先打开一个仓库"),
+  },
+  {
+    /** 标签：左栏列出全部标签，右侧看详情与操作；切换条上紧跟「文件」，快捷键与面板顺序排第五（Mod+5）。 */
+    id: "view.tags",
+    group: "视图",
+    title: "标签",
+    hint: "在左栏列出全部标签，新建、推送、对比或删除",
+    available: tagsAvailable,
+    reason: tagsReason,
   },
   {
     id: "review.feedback",
@@ -959,6 +974,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "view.changes": "changes status diff 工作区 未提交",
   "view.history": "history log 日志 提交记录",
   "view.files": "files tree explorer 文件树 目录 浏览",
+  "view.tags": "tags tag release version 标签 版本 发布",
   "view.review": "review cliora 审查 任务净差异 工作台",
   "review.feedback": "feedback cliora comments 意见 交接 送回",
   "review.return": "return cliora 返回 回报",

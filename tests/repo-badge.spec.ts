@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   setPullIntegration: vi.fn(),
   setBranchGroups: vi.fn(),
   setFilesView: vi.fn(),
+  setTagsView: vi.fn(),
   setTheme: vi.fn(),
   setPanelWidths: vi.fn(),
   openRepository: vi.fn(),
@@ -441,6 +442,36 @@ describe("外壳接线", () => {
     expect(mocks.setFilesView).toHaveBeenCalledWith(true);
     await waitFor(() => expect(document.querySelector('.view-switcher [data-view="files"]')).toBeTruthy());
     expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_files_view", { filesView })');
+  });
+
+  it("标签视图默认关闭；在设置里开启后「标签」出现在「文件」右侧并写回，关闭后回到改动", async () => {
+    mocks.getSettings.mockResolvedValue({ ...savedSettings });
+    mocks.setTagsView.mockResolvedValue(undefined);
+    render(App);
+    await screen.findByText("kite-api");
+    await fireEvent.click(screen.getByText(webPath));
+    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="changes"]')).toBeTruthy());
+    expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+    const toggle = (await screen.findByRole("checkbox", { name: /显示标签视图/ })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    await fireEvent.click(toggle);
+    expect(mocks.setTagsView).toHaveBeenCalledWith(true);
+    await waitFor(() =>
+      expect([...document.querySelectorAll<HTMLElement>('.workbench-view[data-active="true"] .view-switcher button')].map((item) => item.dataset.view)).toEqual([
+        "changes",
+        "history",
+        "files",
+        "tags",
+      ]),
+    );
+    await fireEvent.click(toggle);
+    expect(mocks.setTagsView).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull());
+    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_tags_view", { tagsView })');
   });
 
   it("旧设置响应没有这两项时仍按合并和开启分组显示", async () => {

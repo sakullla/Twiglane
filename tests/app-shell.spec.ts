@@ -536,6 +536,7 @@ const R11_ACTIONS: { id: string; title: string }[] = [
   { id: "view.changes", title: "改动" },
   { id: "view.history", title: "提交历史" },
   { id: "view.files", title: "文件" },
+  { id: "view.tags", title: "标签" },
   { id: "task.scope", title: "本次提交范围" },
   { id: "stage.all", title: "全部暂存" },
   { id: "unstage.all", title: "全部取消暂存" },
@@ -1411,6 +1412,52 @@ describe("应用外壳", () => {
     expect(labelsOf(activeNav())).toEqual(["改动", "提交历史", "文件"]);
   });
 
+  it("标签视图默认关闭：切换条没有「标签」，⌘5 不切换也不读取标签", async () => {
+    render(App);
+    await openRepo();
+    const current = () =>
+      document.querySelector('.workbench-view[data-active="true"] [aria-current="page"]')?.getAttribute("data-view");
+    expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull();
+    await press("5");
+    await tick();
+    expect(current()).toBe("changes");
+    expect(document.querySelector('.workbench-view[data-view-scope="tags"]')).toBeNull();
+    expect(mocks.tagState).not.toHaveBeenCalled();
+  });
+
+  it("设置里开启后标签紧跟文件：点击后左栏直接列出全部标签，不再需要弹窗；⌘5 同样进入", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, tagsView: true });
+    mocks.tagState.mockResolvedValue({
+      generation: 4,
+      tags: [
+        { name: "v1.0.0", targetOid: "a".repeat(40), message: "release", createdAt: 1_700_000_000 },
+        { name: "v0.9.0", targetOid: "b".repeat(40), message: "", createdAt: 1_690_000_000 },
+      ],
+      snapshot,
+    });
+    mocks.remoteState.mockResolvedValue({ generation: 4, remotes: [], snapshot });
+    render(App);
+    await openRepo();
+    const current = () =>
+      document.querySelector('.workbench-view[data-active="true"] [aria-current="page"]')?.getAttribute("data-view");
+    expect(document.querySelector('.workbench-view[data-view-scope="tags"]'), "未进入前不挂载、不读取标签").toBeNull();
+    expect(mocks.tagState).not.toHaveBeenCalled();
+
+    const nav = document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
+    await fireEvent.click(within(nav).getByRole("button", { name: "标签" }));
+    await waitFor(() => expect(current()).toBe("tags"));
+    const view = document.querySelector<HTMLElement>('.workbench-view[data-view-scope="tags"]')!;
+    const list = within(view).getByRole("listbox", { name: "标签" });
+    await waitFor(() => expect(within(list).getAllByRole("option").map((row) => row.dataset.tagRow)).toEqual(["v1.0.0", "v0.9.0"]));
+    expect(document.querySelector("[data-task-modal]")).toBeNull();
+
+    await press("1");
+    await waitFor(() => expect(current()).toBe("changes"));
+    await press("5");
+    await waitFor(() => expect(current()).toBe("tags"));
+    expect(mocks.tagState).toHaveBeenCalledTimes(1);
+  });
+
   it("三个视图同时保活：⌘3 进入文件视图，隐藏视图 inert，切回改动恢复差异", async () => {
     render(App);
     await openRepo();
@@ -1686,8 +1733,9 @@ describe("应用外壳", () => {
     expect(titles.indexOf("提交历史")).toBe(titles.indexOf("改动") + 1);
     expect(titles.indexOf("文件")).toBe(titles.indexOf("提交历史") + 1);
     expect(titles.indexOf("审查")).toBe(titles.indexOf("文件") + 1);
-    expect(titles.indexOf("送回意见")).toBe(titles.indexOf("审查") + 1);
-    expect(titles.indexOf("返回 Cliora")).toBe(titles.indexOf("审查") + 2);
+    expect(titles.indexOf("标签")).toBe(titles.indexOf("审查") + 1);
+    expect(titles.indexOf("送回意见")).toBe(titles.indexOf("标签") + 1);
+    expect(titles.indexOf("返回 Cliora")).toBe(titles.indexOf("标签") + 2);
     expect(titles.indexOf("上一个文件")).toBe(titles.indexOf("返回 Cliora") + 1);
     expect(titles.indexOf("下一个文件")).toBe(titles.indexOf("返回 Cliora") + 2);
 

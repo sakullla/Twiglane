@@ -84,16 +84,28 @@ describe("视图命令", () => {
     expect(shortcutCommand({ key: "2", ctrlKey: true })).toBe("view.history");
     expect(shortcutCommand({ key: "3", ctrlKey: true })).toBe("view.files");
     expect(shortcutCommand({ key: "3", metaKey: true })).toBe("view.files");
-    // 审查是第四个视图：数字 4 对应审查工作台，5 仍不对应任何视图。
+    // 审查是第四个视图：数字 4 对应审查工作台；5 对应标签视图，6 仍不对应任何视图。
     expect(shortcutCommand({ key: "4", ctrlKey: true })).toBe("view.review");
-    expect(shortcutCommand({ key: "5", ctrlKey: true })).toBeNull();
+    expect(shortcutCommand({ key: "5", ctrlKey: true })).toBe("view.tags");
+    expect(shortcutCommand({ key: "6", ctrlKey: true })).toBeNull();
     // Shift 仍然不参与数字视图切换。
     expect(shortcutCommand({ key: "3", ctrlKey: true, shiftKey: true })).toBeNull();
   });
 
-  it("命令面板里四个视图连续出现，顺序与快捷键 1/2/3/4 一致", () => {
+  it("命令面板里五个视图连续出现，顺序与快捷键 1/2/3/4/5 一致", () => {
     const titles = paletteItems(state()).filter((item) => item.group === "视图").map((item) => item.title);
-    expect(titles.slice(0, 4)).toEqual(["改动", "提交历史", "文件", "审查"]);
+    expect(titles.slice(0, 5)).toEqual(["改动", "提交历史", "文件", "审查", "标签"]);
+  });
+
+  it("标签视图默认关闭，设置里开启且有仓库时才可用", () => {
+    const tags = commandById("view.tags")!;
+    expect(tags.title).toBe("标签");
+    expect(tags.shortcut).toBe(`${MODIFIER_LABEL} 5`);
+    expect(commandAvailable(tags, state())).toBe(false);
+    expect(commandReason(tags, state())).toBe("标签视图未在设置里开启");
+    expect(commandAvailable(tags, state({ tagsViewEnabled: true }))).toBe(true);
+    expect(commandAvailable(tags, state({ hasRepo: false, tagsViewEnabled: true }))).toBe(false);
+    expect(commandReason(tags, state({ hasRepo: false }))).toBe("先打开一个仓库");
   });
 
   it("审查视图与完成动作只在有审查目标时可用，并给出禁用原因", () => {
@@ -213,6 +225,7 @@ describe("文件导航命令", () => {
       "view.history",
       "view.files",
       "view.review",
+      "view.tags",
       "review.feedback",
       "review.return",
       "file.prev",

@@ -207,6 +207,9 @@ pub struct Persisted {
     /// 左栏是否显示「文件」视图；旧设置文件缺省为显示。
     #[serde(default = "default_branch_groups")]
     pub files_view: bool,
+    /// 左栏是否显示「标签」视图；默认关闭，旧设置文件缺字段也是关闭。
+    #[serde(default)]
+    pub tags_view: bool,
     /// 「创建 MR / PR」功能开关；默认关闭，旧设置文件缺字段也是关闭。
     #[serde(default = "default_change_requests")]
     pub change_requests_enabled: bool,
@@ -248,6 +251,7 @@ impl Default for Persisted {
             auto_fetch_minutes: 0,
             branch_groups: true,
             files_view: true,
+            tags_view: false,
             change_requests_enabled: false,
             terminal: TerminalPrefs::default(),
             panel_widths: PanelWidths::default(),
@@ -497,6 +501,13 @@ impl AppStore {
     pub fn set_files_view(&self, files_view: bool) -> Result<(), AppError> {
         self.update(|data| {
             data.files_view = files_view;
+            Ok(())
+        })
+    }
+
+    pub fn set_tags_view(&self, tags_view: bool) -> Result<(), AppError> {
+        self.update(|data| {
+            data.tags_view = tags_view;
             Ok(())
         })
     }
@@ -1021,6 +1032,7 @@ mod tests {
         assert_eq!(snapshot.pull_integration, PullIntegration::Merge);
         assert!(snapshot.branch_groups);
         assert!(snapshot.files_view, "旧设置文件默认显示文件视图");
+        assert!(!snapshot.tags_view, "旧设置文件默认不显示标签视图");
         let original = fs::read(&path).unwrap();
 
         store.set_theme(Theme::Dark).unwrap();
@@ -1033,8 +1045,10 @@ mod tests {
         store.set_pull_integration(PullIntegration::Rebase).unwrap();
         store.set_branch_groups(false).unwrap();
         store.set_files_view(false).unwrap();
+        store.set_tags_view(true).unwrap();
         let again = AppStore::open(path);
         assert!(!again.snapshot().files_view);
+        assert!(again.snapshot().tags_view);
         assert_eq!(again.snapshot().theme, Theme::Dark);
         assert_eq!(again.snapshot().pull_integration, PullIntegration::Rebase);
         assert!(!again.snapshot().branch_groups);

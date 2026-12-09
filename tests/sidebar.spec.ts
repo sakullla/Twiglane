@@ -318,6 +318,17 @@ describe("视图切换", () => {
     expect(onView).toHaveBeenCalledWith("files");
   });
 
+  it("设置里开启标签视图后，「标签」紧跟文件出现（Mod+5）", async () => {
+    const onView = vi.fn();
+    render(ViewSwitcher, { props: { view: "changes", showTags: true, review: { comments: 0, tone: "ok" }, onView } });
+    const nav = screen.getByRole("navigation", { name: "视图" });
+    expect([...nav.querySelectorAll("button")].map((item) => item.dataset.view)).toEqual(["changes", "history", "files", "tags", "review"]);
+    const tags = screen.getByRole("button", { name: "标签" });
+    expect(tags.getAttribute("title")).toContain("+5");
+    await fireEvent.click(tags);
+    expect(onView).toHaveBeenCalledWith("tags");
+  });
+
   it("有审查目标时出现第四项「审查」（Mod+4），历史项不再承载任务入口", async () => {
     const onView = vi.fn();
     const { container } = render(ViewSwitcher, { props: { view: "changes", review: { comments: 2, tone: "ok" }, onView } });

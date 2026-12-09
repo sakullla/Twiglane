@@ -343,6 +343,24 @@
   let current = $derived(opened.snapshot.branch);
   /** 可以作为上游的远程跟踪分支：不含 origin/HEAD 这类符号引用。 */
   let upstreamCandidates = $derived(branches.filter((branch) => branch.remote && !branch.name.endsWith("/HEAD")));
+  /** 从远程跟踪分支推出的远程名（取第一段）；新建上游时据此补全远程前缀。 */
+  let upstreamRemotes = $derived([...new Set(upstreamCandidates.map((branch) => branch.name.split("/")[0]).filter(Boolean))]);
+  /**
+   * 上游选择器里输入远程上还没有的名字时，顶部给出「新建远程分支」：
+   * 输入已带远程前缀（origin/xxx）就照用，否则补上当前上游所在的远程（没有时优先 origin）。
+   */
+  function newUpstreamOption(typed: string): { name: string; text: string; note: string } | null {
+    if (upstreamRemotes.length === 0) return null;
+    const name = typed.replace(/^\/+|\/+$/g, "");
+    if (!name) return null;
+    const prefixed = upstreamRemotes.some((remote) => name.startsWith(`${remote}/`) && name.length > remote.length + 1);
+    const currentRemote = current.upstream?.split("/")[0];
+    const remote = currentRemote && upstreamRemotes.includes(currentRemote)
+      ? currentRemote
+      : upstreamRemotes.includes("origin") ? "origin" : upstreamRemotes[0];
+    const full = prefixed ? name : `${remote}/${name}`;
+    return { name: full, text: `新建远程分支 ${full}`, note: `推送 ${current.name ?? "当前分支"} 到远程并设为上游` };
+  }
   /** 当前分支能不能改上游：游离 HEAD 和还没有提交的分支都不行。 */
   let canChangeUpstream = $derived(Boolean(current.name) && !current.detached && !current.unborn);
   let listReady = $derived(loaded?.key === opened.summary.path && loaded.ok);
@@ -1643,10 +1661,16 @@
     const currentRepo = opened;
     const branchName = currentRepo.snapshot.branch.name;
     if (!upstream || !branchName || upstream === currentRepo.snapshot.branch.upstream) return;
-    const result = await write(() => api.setUpstream(currentRepo.summary.path, upstream, currentRepo.generation, nextId()));
+    // 列表里没有的名字来自「新建远程分支」：推送当前分支创建它，再设为上游。
+    const create = !upstreamCandidates.some((branch) => branch.name === upstream);
+    const result = await write(() =>
+      create
+        ? api.setUpstream(currentRepo.summary.path, upstream, currentRepo.generation, nextId(), true)
+        : api.setUpstream(currentRepo.summary.path, upstream, currentRepo.generation, nextId()),
+    );
     if (!result || opened.summary.path !== currentRepo.summary.path) return;
     applyBranches(result);
-    onNotice(`已把 ${branchName} 的上游改为 ${upstream}。这一步没有推送。`);
+    onNotice(create ? `已新建远程分支 ${upstream}，并设为 ${branchName} 的上游。` : `已把 ${branchName} 的上游改为 ${upstream}。这一步没有推送。`);
   }
 
   async function trackAs(remote: string, local: string) {
@@ -1858,6 +1882,7 @@
           disabledReason={blocked ? (blockedReason ?? BUSY_REASON) : upstreamCandidates.length === 0 && listReady ? "还没有远程分支，可以先获取更新或发布" : "正在读取分支列表"}
           branchGroups={false}
           mainBranches={[...mainNames]}
+          customOption={newUpstreamOption}
           onChange={(name) => void changeUpstream(name)}
         />
       </div>

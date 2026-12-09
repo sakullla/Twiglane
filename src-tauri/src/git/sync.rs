@@ -1220,8 +1220,114 @@ pub async fn set_upstream(
     validate_branch_input(upstream).map_err(|_| {
         AppError::new("upstream_invalid", "上游分支名称无效，上游没有修改。")
     })?;
+    let current = load_branch_state(backend, &root, generation, request_id).await?;
+    set_upstream_locked(backend, &root, upstream, current).await
+}
+
+/// 把当前分支推送为远程上的新分支（名字可以与本地不同，例如 origin/feat/x）并设为上游。
+/// 远程已有这个分支时只改上游配置，不推送。不强推。
+pub async fn create_upstream(
+    backend: &Backend,
+    path: &str,
+    upstream: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<BranchState, AppError> {
+    let root = repo_root(path)?;
+    let key = repo_key(&root);
+    let _guard = backend.actions.enter(action_key("sync", &key))?;
+    validate_branch_input(upstream).map_err(|_| {
+        AppError::new("upstream_invalid", "上游分支名称无效，上游没有修改。")
+    })?;
     let git = require_git(backend).await?;
     let current = load_branch_state(backend, &root, generation, request_id).await?;
+    if current
+        .branches
+        .iter()
+        .any(|item| item.remote && item.name == upstream)
+    {
+        return set_upstream_locked(backend, &root, upstream, current).await;
+    }
+    let branch = &current.snapshot.branch;
+    if branch.unborn {
+        return Err(AppError::new("no_commit", "还没有提交，不能新建远程分支。")
+            .with_generation(current.generation));
+    }
+    if branch.detached {
+        return Err(detached_error().with_generation(current.generation));
+    }
+    let Some(local) = branch.name.clone() else {
+        return Err(detached_error().with_generation(current.generation));
+    };
+    let (pairs, _) = remote_pairs(backend, &root, &git.path, current.generation, internal_request_id()).await?;
+    // 远程名本身可以含斜杠，取最长的匹配前缀。
+    let Some((remote, remote_branch)) = pairs
+        .iter()
+        .filter_map(|pair| {
+            upstream
+                .strip_prefix(pair.name.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| (pair.name.clone(), rest.to_string()))
+        })
+        .max_by_key(|(remote, _)| remote.len())
+    else {
+        return Err(AppError::new(
+            "remote_missing",
+            format!("{upstream} 不在任何已配置的远程下，没有推送，上游没有修改。"),
+        )
+        .with_generation(current.generation));
+    };
+    validate_remote_name(&remote)?;
+    validate_branch_input(&remote_branch).map_err(|_| {
+        AppError::new("upstream_invalid", "远程分支名称无效，没有推送，上游没有修改。")
+    })?;
+    if remote_branch == "HEAD" {
+        return Err(AppError::new("upstream_invalid", "不能把 HEAD 作为远程分支名。没有推送。"));
+    }
+    let (program, args) =
+        crate::git::command::publish_as_command(&git.path, &root, &remote, &local, &remote_branch);
+    reject_force(&args)?;
+    let scheduled = remote_write_repo(
+        backend,
+        &root,
+        current.generation,
+        internal_request_id(),
+        program,
+        args,
+    )
+    .await?;
+    if scheduled.output.exit_code != 0 {
+        return Err(finish_push(
+            "publish_failed",
+            &scheduled,
+            "没有新建远程分支，上游没有修改，也没有强行推送。",
+        ));
+    }
+    backend.remote_checks.note(&key, now_ms());
+    let after = settle_read!(backend, &root, scheduled.generation, |current| {
+        load_branch_state(backend, &root, current, internal_request_id()).await
+    })
+    .map_err(sync_readback)?;
+    if after.snapshot.branch.upstream.as_deref() != Some(upstream) {
+        return Err(AppError::new(
+            "upstream_unconfirmed",
+            format!("已推送到 {upstream}，但上游关联没有被 Git 确认。请刷新后查看。"),
+        )
+        .with_generation(after.generation)
+        .after_sync_effect(SyncEffect::PushRefsUpdated));
+    }
+    Ok(after)
+}
+
+async fn set_upstream_locked(
+    backend: &Backend,
+    root: &Path,
+    upstream: &str,
+    current: BranchState,
+) -> Result<BranchState, AppError> {
+    let root = root.to_path_buf();
+    let git = require_git(backend).await?;
     let branch = &current.snapshot.branch;
     if branch.unborn {
         return Err(AppError::new("no_commit", "还没有提交，不能修改上游。")
@@ -6424,6 +6530,37 @@ mod tests {
             git_text(&work, &["rev-parse", "HEAD"]),
             git_text(&work, &["rev-parse", "topic"])
         );
+    }
+
+    #[tokio::test]
+    async fn create_upstream_pushes_new_remote_branch_and_tracks_it() {
+        let fixture = crate::test_support::git_fixture("upstream-create");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        git(&work, &["fetch", "origin"]);
+        git(&work, &["switch", "-c", "topic"]);
+        let head = git_text(&work, &["rev-parse", "HEAD"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let outside = create_upstream(&backend, &opened.summary.path, "nowhere/x", opened.generation, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(outside.code, "remote_missing");
+        let generation = backend.scheduler.current_generation(&repo_key(&work));
+        let created = create_upstream(&backend, &opened.summary.path, "origin/feat/renamed", generation, 3)
+            .await
+            .unwrap();
+        assert_eq!(created.snapshot.branch.upstream.as_deref(), Some("origin/feat/renamed"));
+        assert_eq!(
+            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "feat/renamed"]).trim(),
+            head.trim()
+        );
+        assert!(!git_text(fixture.path(), &["--git-dir", "origin.git", "branch", "--list"]).contains("topic"));
+        // 远程已有时只改上游配置。
+        let generation = backend.scheduler.current_generation(&repo_key(&work));
+        let back = create_upstream(&backend, &opened.summary.path, "origin/main", generation, 4)
+            .await
+            .unwrap();
+        assert_eq!(back.snapshot.branch.upstream.as_deref(), Some("origin/main"));
     }
 
     #[tokio::test]

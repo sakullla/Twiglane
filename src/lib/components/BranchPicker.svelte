@@ -56,6 +56,11 @@
      * 用于远程上存在、本地还没获取到的分支，例如合并请求的目标分支。
      */
     allowCustom?: boolean;
+    /**
+     * 自定义「按输入新建」的顶部选项：返回 null 表示这次输入不提供。给了它就不再用 allowCustom 的默认文案。
+     * 例如上游选择器里输入名字后，顶部出现「新建远程分支 origin/xxx」。
+     */
+    customOption?: (typed: string) => { name: string; text: string; note: string } | null;
     /** 本地分区的标题；分支名来自别处（例如远程上的目标分支）时换成更准确的说法。 */
     localHeading?: string;
     onChange: (name: string) => void;
@@ -78,6 +83,7 @@
     placeholder = "选择分支",
     size = "lg",
     allowCustom = false,
+    customOption,
     localHeading = "本地分支",
     onChange,
   }: Props = $props();
@@ -148,7 +154,10 @@
   let extraOptions = $derived.by(() => {
     const needle = query.trim().toLowerCase();
     const typed = query.trim();
-    const custom: Option[] = allowCustom && typed && !/\s/.test(typed) && !branches.some((branch) => branch.name === typed)
+    const made = customOption && typed && !/\s/.test(typed) ? customOption(typed) : null;
+    const custom: Option[] = made && !branches.some((branch) => branch.name === made.name)
+      ? [{ name: made.name, text: made.text, icon: "plus", remote: true, current: false, isDefault: false, main: false, merged: false, reason: null, note: made.note }]
+      : !customOption && allowCustom && typed && !/\s/.test(typed) && !branches.some((branch) => branch.name === typed)
       ? [{ name: typed, text: `使用「${typed}」`, icon: "plus", remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: "本地没有这个分支，按输入的名字使用" }]
       : [];
     return [
@@ -316,7 +325,7 @@
     <Popover
       anchor={trigger}
       {label}
-      placeholder={allowCustom ? "搜索或输入分支名" : localOnly ? "搜索本地分支" : "搜索本地或远程分支"}
+      placeholder={allowCustom || customOption ? "搜索或输入分支名" : localOnly ? "搜索本地分支" : "搜索本地或远程分支"}
       searchLabel={`搜索${label}`}
       width={340}
       matchAnchor
@@ -328,7 +337,7 @@
     >
       {#snippet list(listId)}
         {#if visibleOptions.length === 0}
-          <p class="branch-popover-empty">{allowCustom && query.trim() ? "分支名不能包含空格" : "没有匹配的分支"}</p>
+          <p class="branch-popover-empty">{(allowCustom || customOption) && query.trim() ? "分支名不能包含空格" : "没有匹配的分支"}</p>
         {:else}
           <div class="branch-picker-space" role="presentation" style={`height:${tops[view.rows.length]}px`} use:trackList>
             {#each shown as { row, at } (row.key)}

@@ -139,6 +139,43 @@ it("大文件续读释放旧页后继续使用绝对偏移，并可回到开头"
   expect(repositoryFileContent.mock.calls.at(-1)?.[2]).toBe(0);
 });
 
+it("向上滚动到已读开头时自动读取前一页，并保持原来的阅读位置", async () => {
+  repositoryFileContent.mockImplementation(async (_repo: string, _path: string, offset: number, limit?: number) => {
+    const count = Math.min(limit ?? 500, 3000 - offset);
+    return text({
+      offset,
+      lines: Array.from({ length: count }, (_, index) => `row-${offset + index + 1}`),
+      nextOffset: offset + count,
+      hasMore: offset + count < 3000,
+    });
+  });
+  const view = render(FileContent, { props: props({ line: 1201, lineSerial: 1 }) as never });
+  await waitFor(() => expect(screen.getByText("正在显示第 1201 行起的内容")).toBeTruthy());
+  const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
+  scroller.scrollTop = 0;
+  await fireEvent.wheel(scroller, { deltaY: -40 });
+  await waitFor(() => expect(screen.getByText("正在显示第 701 行起的内容")).toBeTruthy());
+  expect(repositoryFileContent.mock.calls.at(-1)?.slice(2, 4)).toEqual([700, 500]);
+  const rowHeight = Number.parseFloat(scroller.querySelector<HTMLElement>("[data-file-line]")!.style.height);
+  await waitFor(() => expect(scroller.scrollTop).toBe(500 * rowHeight));
+});
+
+it("恢复或跳转到超出文件长度的位置时往回读到有内容的一页，不显示空白", async () => {
+  repositoryFileContent.mockImplementation(async (_repo: string, _path: string, offset: number) => {
+    const count = Math.max(0, Math.min(500, 800 - offset));
+    return text({
+      offset,
+      lines: Array.from({ length: count }, (_, index) => `row-${offset + index + 1}`),
+      nextOffset: offset + count,
+      hasMore: offset + count < 800,
+    });
+  });
+  render(FileContent, { props: props({ line: 1516, lineSerial: 1 }) as never });
+  await waitFor(() => expect(screen.getByText("正在显示第 759 行起的内容")).toBeTruthy());
+  expect(repositoryFileContent.mock.calls.map((call) => call[2])).toEqual([0, 1515, 758]);
+  expect(screen.getByText(/第 759–800 行/)).toBeTruthy();
+});
+
 it("没有选中文件时，空态提示跟着左栏走：搜索面板打开时不再让人去点一棵不存在的目录树", async () => {
   repositoryFileContent.mockResolvedValue(text());
   const view = render(FileContent, { props: props({ path: null }) as never });

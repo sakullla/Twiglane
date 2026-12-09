@@ -880,6 +880,26 @@ pub fn publish_command(
     (git.to_path_buf(), args)
 }
 
+/// 把本地分支推送为远程上的（可能不同名的）新分支并建立跟踪：不强推。
+pub fn publish_as_command(
+    git: &Path,
+    root: &Path,
+    remote: &str,
+    branch: &str,
+    remote_branch: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("push"),
+        OsString::from("--porcelain"),
+        OsString::from("--set-upstream"),
+        OsString::from("--"),
+        OsString::from(remote),
+        OsString::from(format!("refs/heads/{branch}:refs/heads/{remote_branch}")),
+    ]);
+    (git.to_path_buf(), args)
+}
+
 #[cfg(feature = "agent")]
 pub(crate) fn push_urls_command(git: &Path, root: &Path, remote: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);

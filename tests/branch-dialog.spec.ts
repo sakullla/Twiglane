@@ -975,6 +975,32 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     expect(props.onSnapshot).toHaveBeenCalledWith(changed);
   });
 
+  it("上游选择器输入远程上没有的名字可以新建远程分支并设为上游", async () => {
+    const listed = [
+      record("feature/ui", true),
+      record("origin/feature/ui", false, null, true),
+      record("origin/develop", false, null, true),
+    ];
+    const { props } = await showDialog(listed, null);
+    const changed = { ...opened.snapshot, branch: { ...opened.snapshot.branch, upstream: "origin/feat/new-one" } };
+    setUpstream.mockResolvedValueOnce({ generation: 5, branches: listed, snapshot: changed });
+    const picker = screen.getByRole("button", { name: "修改上游分支" });
+    await waitFor(() => expect((picker as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(picker);
+    const search = await screen.findByPlaceholderText("搜索或输入分支名");
+    await fireEvent.input(search, { target: { value: "feat/new-one" } });
+    const option = await waitFor(() => {
+      const found = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
+        node.textContent?.includes("新建远程分支 origin/feat/new-one"),
+      );
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    await fireEvent.click(option);
+    await waitFor(() => expect(setUpstream).toHaveBeenCalledWith("/repo", "origin/feat/new-one", props.opened.generation, 9, true));
+    await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已新建远程分支 origin/feat/new-one")));
+  });
+
   it("切换器打开其他工作区；路径不存在或正在写入时不切走", async () => {
     const listed = [record("feature/ui", true), record("shared", false, "D:/wt"), record("origin/shared", false, null, true)];
     const next = { ...opened, summary: { name: "wt", path: "D:/wt" }, generation: 8 };

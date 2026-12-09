@@ -1218,7 +1218,10 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       generation += 1;
       return branchData();
     }, previewParams.get("remote") === "slow" ? 30_000 : 400, "删除远程分支"),
-  setUpstream: (_repo: string, upstream: string) => {
+  setUpstream: (_repo: string, upstream: string, _generation?: number, _requestId?: number, create = false) => {
+    if (create && !branches.some((item) => item.remote && item.name === upstream)) {
+      branches.push({ ...branches.find((item) => !item.remote && item.current)!, name: upstream, remote: true, current: false, upstream: null });
+    }
     if (!branches.some((item) => item.remote && item.name === upstream)) {
       return Promise.reject({ code: "upstream_missing", generation, message: `没有远程分支 ${upstream}。上游没有修改。` });
     }

@@ -2154,9 +2154,12 @@ const apiBase = {
     invoke<StatusSnapshot>("publish_branch", withCredential({ path, remote, generation, requestId }, credential)),
   associateUpstream: (path: string, remote: string, generation: number, requestId: number) =>
     invoke<StatusSnapshot>("associate_upstream", { path, remote, generation, requestId }),
-  /** 把当前分支的上游改成任意远程跟踪分支（可以不同名）。只改配置，不推送。 */
-  setUpstream: (path: string, upstream: string, generation: number, requestId: number) =>
-    invoke<BranchState>("set_upstream", { path, upstream, generation, requestId }),
+  /**
+   * 把当前分支的上游改成任意远程跟踪分支（可以不同名）。只改配置，不推送。
+   * `create` 为 true 且远程还没有这个分支时，先把当前分支推送成它（不强推）再设为上游。
+   */
+  setUpstream: (path: string, upstream: string, generation: number, requestId: number, create = false) =>
+    invoke<BranchState>("set_upstream", create ? { path, upstream, create, generation, requestId } : { path, upstream, generation, requestId }),
   /**
    * 提交并推送：只在 committed 为真时记录提交阶段的结果。推送失败不抹掉已完成的提交，
    * 也不声称推送成功。
@@ -5070,10 +5073,11 @@ const remoteOverrides: Record<string, unknown> = {
     upstream: string,
     generation: number,
     requestId: number,
+    create = false,
   ): Promise<BranchState> {
-    if (!isRemoteRepositoryKey(path)) return apiBase.setUpstream(path, upstream, generation, requestId);
+    if (!isRemoteRepositoryKey(path)) return apiBase.setUpstream(path, upstream, generation, requestId, create);
     const session = remoteBridgeSession(path, generation);
-    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "setUpstream", { upstream }));
+    return remoteBranchStateOf(session, await remoteBridgeWrite(session, generation, "setUpstream", create ? { upstream, create } : { upstream }));
   },
 
   async associateUpstream(path: string, remote: string, generation: number, requestId: number): Promise<StatusSnapshot> {

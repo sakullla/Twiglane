@@ -1624,9 +1624,13 @@ async fn set_upstream(
     state: State<'_, Arc<Backend>>,
     path: String,
     upstream: String,
+    create: Option<bool>,
     generation: u64,
     request_id: u64,
 ) -> Result<BranchState, AppError> {
+    if create == Some(true) {
+        return crate::git::sync::create_upstream(state.inner(), &path, &upstream, generation, request_id).await;
+    }
     crate::git::sync::set_upstream(state.inner(), &path, &upstream, generation, request_id).await
 }
 

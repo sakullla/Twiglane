@@ -6,7 +6,7 @@
   import { fileTone, matchSnippet } from "../file-kind";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { normalizeError } from "../errors";
-  import { appendFileWindow } from "../file-window";
+  import { appendFileWindow, prependFileWindow } from "../file-window";
   import { findSeed, matchIndexFromLine, selectedText, selectionLines } from "../find-seed";
   import { fileEditor, isDirty, type EditContext, type FileEditor } from "../file-editor.svelte";
   import {
@@ -144,6 +144,8 @@
   let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
   /** 距离已读末尾不足这么多行时自动续读：滚动到底之前就把下一页接上。 */
   const PREFETCH_ROWS = 40;
+  /** 向前续读一次取多少行（与后端默认页大小一致）；读到空页时也按它往回退。 */
+  const PAGE_LINES = 500;
   /** 换行模式下不做虚拟化：超过这个行数只提示，不把整份文件排进 DOM。 */
   const WRAP_LIMIT = 2000;
 
@@ -153,6 +155,7 @@
   let hasMore = $state(false);
   let loading = $state(false);
   let loadingMore = $state(false);
+  let loadingPrevious = $state(false);
   let error = $state<string | null>(null);
   let wrap = $state(false);
   let view = $state<"source" | "image">("source");
@@ -492,6 +495,12 @@
         void read(target, 0, false, page.generation);
         return;
       }
+      // 从中途偏移读到空页：文件已比请求的位置短（例如恢复的阅读位置超出新版本）。
+      // 往回退着重读，直到落在有内容的一页，而不是显示一片空白。
+      if (!append && offset > 0 && page.kind === "text" && page.lines.length === 0) {
+        const back = Math.max(PAGE_LINES, Math.trunc(offset / 2));
+        return await read(target, Math.max(0, offset - back), false, page.generation, attempt);
+      }
       content = page;
       if (page.kind === "text") {
         const window = appendFileWindow(append ? lines : [], page.lines);
@@ -529,6 +538,7 @@
       if (token === serial) {
         loading = false;
         loadingMore = false;
+        loadingPrevious = false;
       }
     }
   }
@@ -772,14 +782,86 @@
     await read(path, pageOffset + lines.length, true, generation);
   }
 
-  /** 滚到接近已读末尾时自动续读下一页；续读失败仍留着底部按钮可以手动重试。 */
+  /**
+   * 向前续读：当前窗口不是从第一行开始时，把前一页接到前面，并把滚动位置顺移同样的高度，
+   * 视线停在原来那一行上。窗口超限时从尾部释放，之后向下滚仍会续读回来。
+   */
+  async function loadPrevious(node: HTMLElement | null = null): Promise<void> {
+    if (!path || pageOffset <= 0 || loading || loadingMore || loadingPrevious || error) return;
+    const target = path;
+    const repoPath = opened.summary.path;
+    const version = content?.version ?? null;
+    const end = pageOffset;
+    const start = Math.max(0, end - PAGE_LINES);
+    const generationAtStart = generation;
+    const token = ++serial;
+    loadingPrevious = true;
+    try {
+      const page = await api.repositoryFileContent(repoPath, target, start, end - start, generationAtStart, nextId());
+      if (token !== serial || path !== target || opened.summary.path !== repoPath || pageOffset !== end) return;
+      if (page.generation > generationAtStart) onGeneration(page.generation);
+      // 文件已变化：不能把新版本的行拼到旧正文前面，从头重读。
+      if (page.kind !== "text" || (version && page.version && version !== page.version)) {
+        void read(target, 0, false, page.generation);
+        return;
+      }
+      // 行数对不上说明这一页不可信：保留现有正文，不拼接。
+      if (page.lines.length !== end - start) return;
+      const wrapHeight = node?.scrollHeight ?? 0;
+      const window = prependFileWindow(page.lines, lines);
+      lines = window.lines;
+      pageOffset = start;
+      if (window.dropped > 0) hasMore = true;
+      if (wrap && node) {
+        await tick();
+        node.scrollTop += node.scrollHeight - wrapHeight;
+      } else {
+        scrollTop += page.lines.length * rowHeight;
+        await tick();
+        if (scroller) scroller.scrollTop = scrollTop;
+      }
+    } catch {
+      // 向前续读失败不撤正文；继续向上滚或「回到开头」会再试。
+    } finally {
+      if (token === serial) loadingPrevious = false;
+    }
+  }
+
+  /** 滚到接近已读末尾时自动续读下一页，接近已读开头时自动续读前一页。 */
   function onCodeScroll(event: Event): void {
     const target = event.currentTarget as HTMLElement;
     scrollTop = target.scrollTop;
     queueSaveSourcePosition();
-    if (!hasMore || loading || loadingMore || error || viewport <= 0) return;
-    if (scrollTop + viewport >= (lines.length - PREFETCH_ROWS) * rowHeight) void loadMore();
+    autoPage(target);
   }
+
+  function autoPage(node: HTMLElement): void {
+    if (loading || loadingMore || loadingPrevious || error) return;
+    const height = node.clientHeight || viewport;
+    if (height <= 0) return;
+    const margin = PREFETCH_ROWS * rowHeight;
+    const total = wrap ? node.scrollHeight : lines.length * rowHeight;
+    if (hasMore && node.scrollTop + height >= total - margin) void loadMore();
+    else if (pageOffset > 0 && node.scrollTop <= margin) void loadPrevious(node);
+  }
+
+  /** 已经顶到头/底时滚轮不再产生 scroll 事件：按滚轮方向直接续读。 */
+  function onCodeWheel(event: WheelEvent): void {
+    const node = event.currentTarget as HTMLElement;
+    if (loading || loadingMore || loadingPrevious || error) return;
+    if (event.deltaY < 0 && pageOffset > 0 && node.scrollTop <= PREFETCH_ROWS * rowHeight) void loadPrevious(node);
+    else if (event.deltaY > 0 && hasMore && node.scrollTop + node.clientHeight >= (wrap ? node.scrollHeight : lines.length * rowHeight) - PREFETCH_ROWS * rowHeight) void loadMore();
+  }
+
+  /* 已读内容不足一屏时没有滚动可言：直接把后面的页接上，不用手动点「继续读取」。 */
+  $effect(() => {
+    const more = hasMore;
+    const count = lines.length;
+    const height = viewport;
+    const busy = loading || loadingMore || loadingPrevious;
+    if (!more || busy || error || wrap || height <= 0 || count === 0) return;
+    if (count * rowHeight < height) untrack(() => void loadMore());
+  });
 
   /** 跳到指定行：目标不在已加载页时按偏移重新读取，而不是只滚动 DOM。 */
   async function jumpTo(line: number): Promise<void> {
@@ -1733,11 +1815,12 @@
         <div class="file-note" role="status">
           <Icon name="info" size={13} />
           <span>正在显示第 {pageOffset + 1} 行起的内容</span>
+          <span class="file-note-hint">{loadingPrevious ? "正在读取前面的内容…" : "向上滚动自动读取前面的内容"}</span>
           <button type="button" class="link-btn" onclick={() => void read(path, 0, false, generation)}>回到开头</button>
         </div>
       {/if}
       {#if wrap}
-        <div class="file-code-wrap" class:select-all={allSelected} oncontextmenu={openCodeMenu} onkeydown={codeMenuKey} role="textbox" aria-readonly="true" aria-multiline="true" aria-label={`${parts.name} 内容`} tabindex="0">
+        <div class="file-code-wrap" class:select-all={allSelected} onscroll={(event) => autoPage(event.currentTarget as HTMLElement)} onwheel={onCodeWheel} oncontextmenu={openCodeMenu} onkeydown={codeMenuKey} role="textbox" aria-readonly="true" aria-multiline="true" aria-label={`${parts.name} 内容`} tabindex="0">
           {#each lines as line, index (index)}
             {@const no = pageOffset + index + 1}
             <div class="file-wrap-line" class:hit={hitLine === no} data-file-line={no}>
@@ -1759,6 +1842,7 @@
           tabindex="0"
           bind:this={scroller}
           onscroll={onCodeScroll}
+          onwheel={onCodeWheel}
           bind:clientHeight={viewport}
         >
           <div class="virtual-space" style={`height:${lines.length * rowHeight}px`}>

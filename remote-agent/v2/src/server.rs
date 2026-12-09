@@ -3184,8 +3184,12 @@ impl Context {
             }
             WriteOp::SetUpstream => {
                 let upstream = string_field(fields, "upstream")?;
-                let state =
-                    sync::set_upstream(backend, path, &upstream, generation, request_id).await?;
+                let create = bool_field(fields, "create");
+                let state = if create {
+                    sync::create_upstream(backend, path, &upstream, generation, request_id).await?
+                } else {
+                    sync::set_upstream(backend, path, &upstream, generation, request_id).await?
+                };
                 Ok(("branches".to_string(), to_value(state)?))
             }
             WriteOp::AssociateUpstream => {

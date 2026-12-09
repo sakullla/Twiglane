@@ -8490,7 +8490,6 @@
                   onQuickUndo={() => runCommand("task.quickUndo")}
                   onQuickCommitRewrite={openQuickCommitRewrite}
                   activeOperation={mergeOperation}
-                  onOpenChanges={showChanges}
                   onOpenStash={(oid) => openStash(null, oid)}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}

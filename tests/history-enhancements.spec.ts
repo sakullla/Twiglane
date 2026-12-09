@@ -623,11 +623,10 @@ describe("R3 & R5：历史 Bisect 徽标与启动入口、快捷 Reword/Drop 与
   });
 });
 
-describe("R6：未提交改动虚拟行与储藏徽标及 StashModal 定位", () => {
-  it("有未提交改动时在虚拟列表外渲染入口行，不干扰 commits 索引与多选；筛选时隐藏", async () => {
+describe("R6：储藏徽标及 StashModal 定位", () => {
+  it("有未提交改动时历史顶部不渲染入口行，储藏徽标不干扰 commits 索引与多选", async () => {
     const c0 = makeCommit(0);
     const c1 = makeCommit(1);
-    const onOpenChanges = vi.fn();
     const onOpenStash = vi.fn();
     const stashOid = `${"b".repeat(36)}0001`;
 
@@ -691,25 +690,15 @@ describe("R6：未提交改动虚拟行与储藏徽标及 StashModal 定位", ()
         onFailure: vi.fn(),
         onFilePath: vi.fn(),
         onClearFile: vi.fn(),
-        onOpenChanges,
         onOpenStash,
       },
     });
 
     await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(2));
-    // 未提交改动入口行位于 listbox 之外，不占 commits option 计数。
-    const uncommittedRow = document.querySelector<HTMLButtonElement>("[data-history-uncommitted]")!;
-    expect(uncommittedRow).toBeTruthy();
-    expect(uncommittedRow.textContent).toContain("当前工作区改动");
-    expect(uncommittedRow.textContent).toContain("2 个文件");
-    expect(uncommittedRow.textContent).toContain("已暂存 1");
-    expect(uncommittedRow.textContent).toContain("未暂存 1");
-    expect(uncommittedRow.closest('[role="listbox"]')).toBeNull();
+    // 历史列表顶部不再插入「当前工作区改动」入口行。
+    expect(document.querySelector("[data-history-uncommitted]")).toBeNull();
 
-    await fireEvent.click(uncommittedRow);
-    expect(onOpenChanges).toHaveBeenCalledTimes(1);
-
-    // Ctrl+A 只多选 2 条真实提交，不受虚拟行影响。
+    // Ctrl+A 只多选 2 条真实提交。
     const listbox = screen.getByRole("listbox", { name: "提交历史" });
     await fireEvent.keyDown(listbox, { key: "a", ctrlKey: true });
     expect(screen.getAllByRole("option", { selected: true })).toHaveLength(2);
@@ -724,12 +713,6 @@ describe("R6：未提交改动虚拟行与储藏徽标及 StashModal 定位", ()
     await fireEvent.click(stashBadge);
     expect(onOpenStash).toHaveBeenCalledWith(stashOid);
     expect(screen.getAllByRole("option", { selected: true })).toHaveLength(2);
-
-    // 输入筛选词后虚拟未提交改动行自动隐藏。
-    const searchInput = screen.getByLabelText("搜索说明或提交哈希");
-    await fireEvent.input(searchInput, { target: { value: "commit-1" } });
-    await fireEvent.keyDown(searchInput, { key: "Enter" });
-    await waitFor(() => expect(document.querySelector("[data-history-uncommitted]")).toBeNull());
   });
 
   it("StashModal 传入 initialOid 时自动展开并滚动定位到目标储藏预览", async () => {

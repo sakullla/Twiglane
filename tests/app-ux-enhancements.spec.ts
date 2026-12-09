@@ -794,16 +794,11 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
     await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeTruthy());
   });
 
-  it("R6: 历史顶部未提交改动虚拟行点击切回改动视图，储藏徽标直达 StashModal(initialOid)", async () => {
+  it("R6: 历史顶部不再有未提交改动入口行，储藏徽标直达 StashModal(initialOid)", async () => {
     render(App);
     await openDemoRepo();
 
     await fireEvent.click(screen.getAllByRole("button", { name: /历史/ })[0]);
-    const uncommittedRow = await waitFor(() => {
-      const el = document.querySelector<HTMLButtonElement>("[data-history-uncommitted]");
-      expect(el).toBeTruthy();
-      return el!;
-    });
 
     // 先点储藏徽标打开 StashModal 并定位到对应储藏
     const stashBadge = await waitFor(() => {
@@ -817,10 +812,8 @@ describe("T6 外壳端到端总集成回归（R1–R9）", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     await waitFor(() => expect(document.querySelector('[data-task-modal="stash"]')).toBeNull());
-
-    // 点击未提交改动虚拟行直接跳转改动视图
-    await fireEvent.click(uncommittedRow);
-    await waitFor(() => expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy());
+    // 有未提交改动也不在历史列表顶部插入入口行。
+    expect(document.querySelector("[data-history-uncommitted]")).toBeNull();
   });
 
   it("R7 & R9: 启动加载持久化自定义快捷键、全局 IME 组字隔离、task.shortcuts 直达设置分区，且无 R9 排除项入口", async () => {

@@ -164,8 +164,6 @@
     onQuickCommitRewrite?: (commit: HistoryCommit, mode: "reword" | "drop") => void;
     /** R3/R5 仓库当前进行中的操作类型（如 merge/rebase/cherry-pick/revert/bisect），用于菜单级拦截。 */
     activeOperation?: string | null;
-    /** R6 点击历史顶部未提交改动虚拟行跳转改动视图。 */
-    onOpenChanges?: () => void;
     /** R6 点击提交行上的储藏徽标打开储藏弹窗并定位到指定储藏 OID。 */
     onOpenStash?: (oid: string) => void;
     /** R6 储藏记录列表（可选由外壳传入；不传时轻量读取 api.stashState，失败静默降级）。 */
@@ -279,7 +277,6 @@
     onQuickUndo,
     onQuickCommitRewrite,
     activeOperation = null,
-    onOpenChanges,
     onOpenStash,
     stashRecords,
     paneHead,
@@ -2533,34 +2530,7 @@
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: `复制提交 ${short}` };
   }
 
-  /** R6：历史顶部未提交改动入口行与储藏父提交徽标（纯只读增强，完全隔离于 commits[] 索引）。 */
-  let showUncommittedRow = $derived(
-    opened.snapshot.files.length > 0 &&
-      !filePath &&
-      !hasNarrowing &&
-      (activeScope === "current" || activeScope === "all"),
-  );
-  let uncommittedSummary = $derived.by(() => {
-    const files = opened.snapshot.files;
-    let conflicted = 0;
-    let staged = 0;
-    let unstaged = 0;
-    for (const item of files) {
-      if (item.unmerged) {
-        conflicted += 1;
-        continue;
-      }
-      if (item.staged !== "none") staged += 1;
-      if (item.unstaged !== "none" || item.untracked) unstaged += 1;
-    }
-    const parts = [
-      staged > 0 ? `已暂存 ${staged}` : "",
-      unstaged > 0 ? `未暂存 ${unstaged}` : "",
-      conflicted > 0 ? `冲突 ${conflicted}` : "",
-    ].filter(Boolean);
-    return { total: files.length, staged, unstaged, conflicted, text: parts.join(" · ") || `${files.length} 个变更` };
-  });
-
+  /** R6：储藏父提交徽标（纯只读增强，完全隔离于 commits[] 索引）。 */
   let loadedStashes = $state.raw<StashRecord[]>([]);
   $effect(() => {
     if (stashRecords !== undefined) return;
@@ -3020,40 +2990,6 @@
       {/if}
       {#if appendError}
         <div class="infobar error" role="alert"><Icon name="alert-circle" size={15} /><span class="infobar-text">{appendError}已显示的提交仍保留。</span></div>
-      {/if}
-      {#if showUncommittedRow}
-        <!-- R6：位于虚拟列表容器之外的未提交改动入口行，完全不干扰 commits[] 索引、多选与右键提交操作。 -->
-        <button
-          type="button"
-          class="history-uncommitted-row"
-          data-history-uncommitted
-          aria-label={`当前工作区改动（${uncommittedSummary.total} 个文件，${uncommittedSummary.text}），点击前往改动视图`}
-          title={`当前工作区有 ${uncommittedSummary.total} 个未提交改动文件（${uncommittedSummary.text}），点击跳转到改动视图`}
-          onclick={() => onOpenChanges?.()}
-        >
-          {#if graphOn}
-            <span class="hur-graph" style={`width:${graphWidth}px`} aria-hidden="true">
-              <svg width={graphWidth} height={ROW_HEIGHT} viewBox={`0 0 ${graphWidth} ${ROW_HEIGHT}`} focusable="false">
-                <path
-                  class="hur-graph-line"
-                  d={`M ${laneX(0)} ${ROW_HEIGHT / 2 + 4} L ${laneX(0)} ${ROW_HEIGHT}`}
-                />
-                <circle class="hur-graph-node" cx={laneX(0)} cy={ROW_HEIGHT / 2} r="3.5" />
-              </svg>
-            </span>
-          {/if}
-          <span class="hur-icon" aria-hidden="true"><Icon name="file-diff" size={14} /></span>
-          <span class="hur-main">
-            <span class="hur-line">
-              <span class="hur-title">当前工作区改动</span>
-              <span class="hur-count">{uncommittedSummary.total} 个文件</span>
-            </span>
-            <span class="hur-meta">
-              <span class="truncate">{uncommittedSummary.text}</span>
-              <span class="hur-cta" aria-hidden="true">前往改动 →</span>
-            </span>
-          </span>
-        </button>
       {/if}
       <div
         class="history-list"
@@ -4128,107 +4064,6 @@
     margin: 0;
   }
 
-  /* R6：历史顶部未提交改动入口行（固定 52px，位于虚拟列表之外，克制视觉权重不喧宾夺主）。 */
-  .history-uncommitted-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-8);
-    width: calc(100% - var(--space-16));
-    height: 52px;
-    margin: var(--space-4) var(--space-8) 0;
-    padding: 0 var(--space-8);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--fg);
-    text-align: left;
-    flex: none;
-    cursor: pointer;
-    transition: var(--transition-colors);
-  }
-  .history-uncommitted-row:hover {
-    border-color: var(--control-border-hover);
-    background: var(--hover);
-  }
-  .history-uncommitted-row:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -2px;
-  }
-  .hur-graph {
-    flex: none;
-    display: block;
-    height: 52px;
-  }
-  .hur-graph > svg {
-    display: block;
-    overflow: visible;
-  }
-  .hur-graph-line {
-    fill: none;
-    stroke: var(--accent);
-    stroke-width: 2;
-    stroke-dasharray: 2 3;
-    stroke-linecap: round;
-  }
-  .hur-graph-node {
-    fill: var(--surface);
-    stroke: var(--accent);
-    stroke-width: 2;
-  }
-  .hur-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    height: 24px;
-    border-radius: var(--radius-pill);
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    flex: none;
-  }
-  .hur-main {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .hur-line {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-6);
-    min-width: 0;
-  }
-  .hur-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--fg);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .hur-count {
-    flex: none;
-    font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--accent-text);
-  }
-  .hur-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-6);
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
-    min-width: 0;
-  }
-  .hur-cta {
-    flex: none;
-    color: var(--accent-text);
-    font-weight: 500;
-  }
-
   /* R6：提交行上的储藏节点徽标（克制展示、可点击直达 StashPanel）。 */
   .stash-pill {
     display: inline-flex;
@@ -4288,6 +4123,6 @@
 
   /* 左栏收到很窄时先让出拓扑宽度，把横向空间留给提交说明。 */
   @container history-list (max-width: 260px) {
-    .hr-graph, .hr-graph-slot, .hur-graph { display: none; }
+    .hr-graph, .hr-graph-slot { display: none; }
   }
 </style>

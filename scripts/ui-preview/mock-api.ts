@@ -439,8 +439,9 @@ let mockTags: TagRecord[] = [
     ].join("\n"),
     tagger: "周子墓",
   }),
-  mockTag("v0.2.0", 9, { message: "0.2.0 正式版", body: "现代化工作区正式发布。\n感谢所有参与测试的同学。", signed: true }),
+  // 与 git -version:refname（未配置 versionsort.suffix）一致：v0.2.0-rc.1 排在 v0.2.0 前面。
   mockTag("v0.2.0-rc.1", 12, { message: "现代化工作区候选版本" }),
+  mockTag("v0.2.0", 9, { message: "0.2.0 正式版", body: "现代化工作区正式发布。\n感谢所有参与测试的同学。", signed: true }),
   mockTag("v0.1.5", 15, null),
   mockTag("v0.1.4", 18, { message: "0.1.4 维护版" }),
   mockTag("v0.1.3", 22, { message: "0.1.3 维护版", body: "只包含缺陷修复。" }),
@@ -448,6 +449,9 @@ let mockTags: TagRecord[] = [
   mockTag("v0.1.1", 30, { message: "0.1.1 维护版", tagger: "周子墓" }),
   mockTag("v0.1.0", 35, { message: "首个公开测试版本", body: "第一次对外发布。" }),
 ];
+
+// 初始顺序与新建/删除后的排序规则保持一致，避免预览中「上一个标签」随操作变化。
+sortMockTags();
 
 // 历史里的标签标记与标签样例一致。
 for (const tag of mockTags) {

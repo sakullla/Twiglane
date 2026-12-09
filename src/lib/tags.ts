@@ -17,7 +17,9 @@ export interface TagFilterCounts {
 }
 
 /**
- * 新建标签名称校验：镜像 src-tauri/src/git/tags.rs 的 validate_tag_name，并检查本地重名。
+ * 新建标签名称校验：镜像 src-tauri/src/git/tags.rs 的 validate_tag_name，
+ * 补上 git check-ref-format refs/tags/<name> 的分段规则（/ 开头结尾、//、分段以 . 开头或以 .lock 结尾），
+ * 并检查本地重名。
  * 通过时返回 null，否则返回给用户看的中文原因。
  */
 export function validateTagName(name: string, existingNames: Iterable<string> = []): string | null {
@@ -31,6 +33,12 @@ export function validateTagName(name: string, existingNames: Iterable<string> = 
   if (name.includes("@{")) return "标签名称不能包含 @{。";
   if (name.endsWith(".lock")) return "标签名称不能以 .lock 结尾。";
   if (name.endsWith(".")) return "标签名称不能以 . 结尾。";
+  if (name.startsWith("/") || name.endsWith("/")) return "标签名称不能以 / 开头或结尾。";
+  if (name.includes("//")) return "标签名称不能包含连续的 //。";
+  for (const segment of name.split("/")) {
+    if (segment.startsWith(".")) return "标签名称中以 / 分隔的每一段都不能以 . 开头。";
+    if (segment.endsWith(".lock")) return "标签名称中以 / 分隔的每一段都不能以 .lock 结尾。";
+  }
   for (const existing of existingNames) {
     if (existing === name) return `已有名为 ${name} 的标签。`;
   }

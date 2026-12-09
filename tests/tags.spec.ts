@@ -47,6 +47,27 @@ describe("validateTagName", () => {
     expect(message).toContain(reason);
   });
 
+  it.each([
+    [".hidden", "以 . 开头"],
+    ["a/.b", "以 . 开头"],
+    ["a/./b", "以 . 开头"],
+    ["a//b", "//"],
+    ["/a", "/ 开头或结尾"],
+    ["release/", "/ 开头或结尾"],
+    ["/", "/ 开头或结尾"],
+    ["a.lock/b", ".lock"],
+  ])("check-ref-format 分段规则：%s 被拒绝", (name, reason) => {
+    const message = validateTagName(name);
+    expect(message).not.toBeNull();
+    expect(message).toContain(reason);
+  });
+
+  it("分段规则边界：分段内的点与 lock 片段允许", () => {
+    expect(validateTagName("a/b.c")).toBeNull();
+    expect(validateTagName("a/lock.b/c")).toBeNull();
+    expect(validateTagName("a.lockx/b")).toBeNull();
+  });
+
   it("边界：单个 @、中间的点与 lock 前缀都允许", () => {
     expect(validateTagName("@")).toBeNull();
     expect(validateTagName("v1.2")).toBeNull();

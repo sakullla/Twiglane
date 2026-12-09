@@ -141,6 +141,7 @@ import type {
   StashState,
   StatusSnapshot,
   StoredReviewProgress,
+  TagRange,
   TagState,
   TaskReview,
   TaskReviewToken,
@@ -310,7 +311,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "refresh_status", "remote_state", "remove_remote_preview", "repo_heads",
   "repository_content_search", "repository_directory", "repository_document",
   "repository_edit_snapshot", "repository_file_content", "repository_path_search",
-  "stash_detail", "stash_file_diff", "stash_state", "tag_remote_state", "tag_state",
+  "stash_detail", "stash_file_diff", "stash_state", "tag_range", "tag_remote_state", "tag_state",
   "task_review", "task_review_token", "worktree_branch_plan", "worktree_overview",
   "cancel_remote", "cancel_reads", "cancel_document_resources",
   "reset_preview", "commit_template", "line_history", "resolve_revision",
@@ -2484,6 +2485,15 @@ const apiBase = {
     invoke<TagState>("tag_state", { path, generation, requestId }),
   /** 只读查询远程标签：不校验也不推进 generation，过期响应由调用方丢弃。 */
   tagRemoteState: (path: string, remote: string) => invoke<RemoteTag[]>("tag_remote_state", { path, remote }),
+  /** 标签区间：baseOid..headOid 的提交分页；baseOid 为 null 时自仓库起点。 */
+  tagRange: (
+    path: string,
+    headOid: string,
+    baseOid: string | null,
+    offset: number,
+    generation: number,
+    requestId: number,
+  ) => invoke<TagRange>("tag_range", { path, headOid, baseOid, offset, generation, requestId }),
   createTag: (
     path: string,
     name: string,
@@ -4702,6 +4712,21 @@ const remoteOverrides: Record<string, unknown> = {
     }
     const result = await remoteBridgeRead(session, "tagRemoteState", { remote });
     return bridgeField<RemoteTag[]>(result, "tagRemoteState");
+  },
+
+  /** 标签区间（可选能力）：旧组件没有时后端翻成 remote_unsupported，提示更新远端组件。 */
+  async tagRange(
+    path: string,
+    headOid: string,
+    baseOid: string | null,
+    offset: number,
+    generation: number,
+    requestId: number,
+  ): Promise<TagRange> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.tagRange(path, headOid, baseOid, offset, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "tagRange", { headOid, baseOid, offset });
+    return { ...bridgeField<TagRange>(result, "tagRange"), generation: session.generation };
   },
 
   async remoteState(path: string, generation: number, requestId: number): Promise<RemoteState> {

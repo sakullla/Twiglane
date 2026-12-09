@@ -173,6 +173,7 @@ export const REMOTE_READ_OPS = [
   "branchTracking",
   "tagState",
   "tagRemoteState",
+  "tagRange",
   "remoteState",
   "forcePushPreview",
   "pullConfigHint",

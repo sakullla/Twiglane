@@ -1,0 +1,152 @@
+// @vitest-environment node
+import { describe, expect, it } from "vitest";
+
+import {
+  filterCounts,
+  matchesTagFilter,
+  previousTag,
+  suggestNextVersion,
+  tagKind,
+  tagRemoteState,
+  validateTagName,
+} from "../src/lib/tags";
+
+const tag = (name: string, targetOid = "a".repeat(40)) => ({ name, targetOid });
+
+describe("validateTagName", () => {
+  it("合法名称返回 null", () => {
+    expect(validateTagName("v1.2.3")).toBeNull();
+    expect(validateTagName("release/2026-12")).toBeNull();
+    expect(validateTagName("标签-一", ["v1.0.0"])).toBeNull();
+  });
+
+  it("空名称提示输入", () => {
+    expect(validateTagName("")).toBe("请输入标签名称。");
+  });
+
+  it.each([
+    ["-v1", "-"],
+    ["v 1", "空白"],
+    ["v\t1", "空白"],
+    ["v\u0001", "控制字符"],
+    ["v\u007f", "控制字符"],
+    ["v~1", "~"],
+    ["v^1", "^"],
+    ["v:1", ":"],
+    ["v?1", "?"],
+    ["v*1", "*"],
+    ["v[1", "["],
+    ["v\\1", "\\"],
+    ["v1..2", ".."],
+    ["v@{1", "@{"],
+    ["v1.", "以 . 结尾"],
+    ["v1.lock", ".lock"],
+  ])("镜像后端规则：%s 被拒绝", (name, reason) => {
+    const message = validateTagName(name);
+    expect(message).not.toBeNull();
+    expect(message).toContain(reason);
+  });
+
+  it("边界：单个 @、中间的点与 lock 前缀都允许", () => {
+    expect(validateTagName("@")).toBeNull();
+    expect(validateTagName("v1.2")).toBeNull();
+    expect(validateTagName("lock.v1")).toBeNull();
+  });
+
+  it("与已有标签重名时拒绝，大小写不同不算重名", () => {
+    expect(validateTagName("v1.0.0", ["v0.9.0", "v1.0.0"])).toBe("已有名为 v1.0.0 的标签。");
+    expect(validateTagName("V1.0.0", ["v1.0.0"])).toBeNull();
+    expect(validateTagName("v1.0.0", new Set(["v1.0.0"]))).not.toBeNull();
+  });
+});
+
+describe("suggestNextVersion", () => {
+  it("取版本最高者末位加 1，保留 v 前缀", () => {
+    expect(suggestNextVersion([tag("v1.2.3"), tag("v1.10.0"), tag("v1.9.9")])).toBe("v1.10.1");
+  });
+
+  it("按数值而非字典序比较，列表顺序不影响结果", () => {
+    expect(suggestNextVersion([tag("v0.9.0"), tag("v0.10.0")])).toBe("v0.10.1");
+    expect(suggestNextVersion([tag("2.0.0"), tag("v10.0.0")])).toBe("v10.0.1");
+  });
+
+  it("无前缀版本号保持无前缀", () => {
+    expect(suggestNextVersion([tag("1.2.9")])).toBe("1.2.10");
+  });
+
+  it("忽略预发布、四段和其它命名", () => {
+    expect(suggestNextVersion([tag("v2.0.0-rc.1"), tag("v1.0.0"), tag("release"), tag("v3.0.0.1")])).toBe("v1.0.1");
+  });
+
+  it("超大数字不丢精度", () => {
+    expect(suggestNextVersion([tag("v1.0.9007199254740993")])).toBe("v1.0.9007199254740994");
+  });
+
+  it("没有可识别的版本号或空列表时返回 null", () => {
+    expect(suggestNextVersion([])).toBeNull();
+    expect(suggestNextVersion([tag("release"), tag("v1.2"), tag("V1.2.3")])).toBeNull();
+  });
+
+  it("版本相同时取列表靠前的前缀", () => {
+    expect(suggestNextVersion([tag("1.0.0"), tag("v1.0.0")])).toBe("1.0.1");
+  });
+});
+
+describe("previousTag", () => {
+  const list = [tag("v3"), tag("v2"), tag("v1")];
+
+  it("返回列表中的下一项", () => {
+    expect(previousTag(list, "v3")?.name).toBe("v2");
+    expect(previousTag(list, "v2")?.name).toBe("v1");
+  });
+
+  it("最后一项、找不到或空列表时返回 null", () => {
+    expect(previousTag(list, "v1")).toBeNull();
+    expect(previousTag(list, "missing")).toBeNull();
+    expect(previousTag([], "v1")).toBeNull();
+  });
+});
+
+describe("tagKind", () => {
+  it("按 annotated 字段判定，缺失时为 unknown", () => {
+    expect(tagKind({ annotated: true })).toBe("annotated");
+    expect(tagKind({ annotated: false })).toBe("lightweight");
+    expect(tagKind({})).toBe("unknown");
+    expect(tagKind({ annotated: undefined })).toBe("unknown");
+  });
+});
+
+describe("远程状态与筛选计数", () => {
+  const local = "a".repeat(40);
+  const other = "b".repeat(40);
+  const tags = [tag("pushed", local), tag("unpushed", local), tag("diverged", local), tag("unpushed-2", local)];
+  const remote = new Map([["pushed", local], ["diverged", other], ["remote-only", other]]);
+
+  it("tagRemoteState 区分已推送、未推送、远程不同与未知", () => {
+    expect(tagRemoteState(tags[0], remote)).toBe("pushed");
+    expect(tagRemoteState(tags[1], remote)).toBe("unpushed");
+    expect(tagRemoteState(tags[2], remote)).toBe("diverged");
+    expect(tagRemoteState(tags[0], null)).toBe("unknown");
+  });
+
+  it("filterCounts 统计三个筛选，只在远程的标签不计入", () => {
+    expect(filterCounts(tags, remote)).toEqual({ all: 4, unpushed: 2, diverged: 1 });
+  });
+
+  it("远程状态未知时后两项为 null", () => {
+    expect(filterCounts(tags, null)).toEqual({ all: 4, unpushed: null, diverged: null });
+  });
+
+  it("空列表和远程为空时计数为 0", () => {
+    expect(filterCounts([], new Map())).toEqual({ all: 0, unpushed: 0, diverged: 0 });
+    expect(filterCounts(tags, new Map())).toEqual({ all: 4, unpushed: 4, diverged: 0 });
+  });
+
+  it("matchesTagFilter：全部总是命中，未知时其它筛选都不命中", () => {
+    expect(matchesTagFilter(tags[0], "all", null)).toBe(true);
+    expect(matchesTagFilter(tags[1], "unpushed", null)).toBe(false);
+    expect(matchesTagFilter(tags[1], "unpushed", remote)).toBe(true);
+    expect(matchesTagFilter(tags[2], "diverged", remote)).toBe(true);
+    expect(matchesTagFilter(tags[0], "diverged", remote)).toBe(false);
+  });
+});

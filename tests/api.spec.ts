@@ -8,9 +8,14 @@ const invoke = vi.hoisted(() =>
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
+  // 远端打开带进度通道；这里只需要一个可构造的占位。
+  Channel: class {
+    constructor(public onmessage?: unknown) {}
+  },
 }));
 
 import { api } from "../src/lib/api";
+import { remoteRepositoryKey } from "../src/lib/remote-worktree";
 import { beginClioraReview, clioraReview, resetClioraReview, selectClioraSource } from "../src/lib/cliora-review.svelte";
 
 describe("Tauri 命令参数", () => {
@@ -287,6 +292,63 @@ describe("Tauri 命令参数", () => {
       generation: 8,
       requestId: 72,
     });
+  });
+
+  it("标签区间本机走 IPC，参数名为 camelCase，无 base 时传 null", async () => {
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    await api.tagRange("/repo", head, base, 100, 8, 31);
+    expect(invoke).toHaveBeenLastCalledWith("tag_range", {
+      path: "/repo", headOid: head, baseOid: base, offset: 100, generation: 8, requestId: 31,
+    });
+    await api.tagRange("/repo", head, null, 0, 8, 32);
+    expect(invoke).toHaveBeenLastCalledWith("tag_range", {
+      path: "/repo", headOid: head, baseOid: null, offset: 0, generation: 8, requestId: 32,
+    });
+  });
+
+  it("标签区间在远端仓库键上走 bridge op tagRange，不回落本机命令", async () => {
+    const target = {
+      targetId: "host-a", targetRevision: "a".repeat(64), name: "构建主机 A", host: "build-alias",
+      effectiveHost: "builder-a.example", user: "dev", port: 22, authMethod: "key", defaultPath: "/srv/repo",
+    };
+    const key = remoteRepositoryKey(target.targetId, "/srv/repo");
+    const head = "c".repeat(40);
+    const base = "d".repeat(40);
+    const range = {
+      generation: 99, headOid: head, baseOid: base, total: 1, offset: 0, pageSize: 100, hasMore: false,
+      commits: [{ oid: head, parents: [base], summary: "发布", authorName: "dev", authorEmail: "dev@example.com", authoredAt: 1, labels: [] }],
+      inCurrentBranch: true,
+    };
+    const calls: Array<Record<string, unknown>> = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      switch (command) {
+        case "remote_worktree_targets":
+          return [target];
+        case "remote_worktree_open":
+          return {
+            kind: "open", sessionId: "session-a", hostName: target.name, pendingWrite: null,
+            snapshot: { repo: "repo-a", root: "/srv/repo", host: "build-a", head: head, branch: "main", generation: "g1", files: [] },
+          };
+        case "remote_worktree_call":
+          calls.push(args?.request as Record<string, unknown>);
+          return { repo: "repo-a", tagRange: range };
+        default:
+          return null;
+      }
+    });
+    try {
+      const repository = await api.openRepository(key, 1);
+      const result = await api.tagRange(key, head, base, 0, repository.generation, 2);
+      expect(result).toMatchObject({ generation: repository.generation, headOid: head, baseOid: base, total: 1, inCurrentBranch: true });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ sessionId: "session-a", op: "tagRange", fields: { headOid: head, baseOid: base, offset: 0 } });
+      expect(invoke.mock.calls.some(([command]) => command === "tag_range")).toBe(false);
+    } finally {
+      await api.closeRepository().catch(() => undefined);
+      invoke.mockReset();
+      invoke.mockImplementation(async () => ({ ok: true }));
+    }
   });
 
   it("远程标签查询不带 generation：它不受本地状态校验", async () => {

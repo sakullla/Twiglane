@@ -19,6 +19,7 @@ import type {
   RestoreCommitFileMode,
   StatusSnapshot,
   SwitchWithStashMode,
+  TagRecord,
   TerminalSnapshot,
   Theme,
 } from "../../src/lib/types";
@@ -83,6 +84,8 @@ let theme: Theme = (localStorage.getItem("preview-theme") as Theme) || "dark";
 // 「创建 MR / PR」默认关闭；?changeRequests=on 用来预览启用后的设置状态。
 // 这里只保存 mock 内存值，不代表原生持久化。
 let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
+// 左栏标签视图默认关闭；?tagsView=on（或带 ?tags= / ?tagRange= 场景）时开启，设置里切换后保留在 mock 内存。
+let tagsView = previewParams.get("tagsView") === "on" || previewParams.has("tags") || previewParams.has("tagRange");
 /**
  * 创建流程的预览场景：?changeRequests=on 打开开关后，再用 ?changeRequest= 选一种结果。
  * ready（默认）直接进表单，choice 先选远程，token 显示未配置令牌，
@@ -355,9 +358,7 @@ const commits: HistoryCommit[] = Array.from({ length: 60 }, (_, i) => ({
   labels:
     i === 0
       ? [{ name: "feature/modern-ui", kind: "branch", current: true }, { name: "origin/feature/modern-ui", kind: "remote", current: false }]
-      : i === 3
-        ? [{ name: "v0.1.0", kind: "tag", current: false }]
-        : [],
+      : [],
 }));
 
 const brief = (commit: HistoryCommit) => ({ oid: commit.oid, summary: commit.summary, authorName: commit.authorName, authoredAt: commit.authoredAt });
@@ -384,11 +385,79 @@ const mockReflog = [
   summary: commits[entry.at].summary,
 }));
 
-let mockTags = [
-  { name: "v0.1.0", targetOid: commits[3].oid, message: "首个公开测试版本", createdAt: commits[3].authoredAt },
-  { name: "v0.2.0-rc.1", targetOid: commits[1].oid, message: "现代化工作区候选版本", createdAt: commits[1].authoredAt },
-  { name: "v0.3.0-dev", targetOid: commits[0].oid, message: "", createdAt: commits[0].authoredAt },
+/**
+ * 标签样例：按版本从新到旧排列（与后端 -version:refname 一致），覆盖轻量、附注（含多行、超过 6 行的正文）与签名三种。
+ * 轻量标签的 message 为空、createdAt 为提交时间；附注标签的 createdAt 为打标签时间。
+ * 最后一个（v0.1.0）没有上一个标签，区间从仓库起点算起。
+ */
+function mockTag(
+  name: string,
+  at: number,
+  annotation: { message: string; body?: string; signed?: boolean; tagger?: string; delay?: number } | null,
+): TagRecord {
+  const commit = commits[at];
+  const committedAt = commit.authoredAt;
+  const taggedAt = annotation ? committedAt + (annotation.delay ?? 1800) : null;
+  return {
+    name,
+    targetOid: commit.oid,
+    message: annotation?.message ?? "",
+    createdAt: taggedAt ?? committedAt,
+    annotated: annotation !== null,
+    signed: annotation?.signed ?? false,
+    tagger: annotation ? (annotation.tagger ?? "林一帆") : null,
+    taggedAt,
+    body: annotation?.body ?? "",
+    commitSubject: commit.summary,
+    commitAuthor: commit.authorName,
+    committedAt,
+  };
+}
+
+let mockTags: TagRecord[] = [
+  mockTag("v0.3.0-dev", 0, null),
+  mockTag("v0.3.0-alpha.1", 1, { message: "0.3 预览：标签视图", body: "仅供内部试用。", delay: 600 }),
+  mockTag("v0.2.3", 2, {
+    message: "0.2.3 修复版",
+    body: "修复：\n- 合并后状态未刷新\n- 长路径截断位置错误",
+    signed: true,
+  }),
+  mockTag("v0.2.2", 5, null),
+  mockTag("v0.2.1", 7, {
+    message: "0.2.1 稳定版",
+    body: [
+      "新增：",
+      "- 分支搜索与远程分支删除确认",
+      "- 长差异虚拟滚动",
+      "- 提交区草稿自动保存",
+      "",
+      "修复：",
+      "- 深色模式下的对比度问题",
+      "- 窗口缩放后布局错位",
+      "",
+      "已知问题：大仓库首次打开较慢。",
+    ].join("\n"),
+    tagger: "周子墓",
+  }),
+  mockTag("v0.2.0", 9, { message: "0.2.0 正式版", body: "现代化工作区正式发布。\n感谢所有参与测试的同学。", signed: true }),
+  mockTag("v0.2.0-rc.1", 12, { message: "现代化工作区候选版本" }),
+  mockTag("v0.1.5", 15, null),
+  mockTag("v0.1.4", 18, { message: "0.1.4 维护版" }),
+  mockTag("v0.1.3", 22, { message: "0.1.3 维护版", body: "只包含缺陷修复。" }),
+  mockTag("v0.1.2", 26, null),
+  mockTag("v0.1.1", 30, { message: "0.1.1 维护版", tagger: "周子墓" }),
+  mockTag("v0.1.0", 35, { message: "首个公开测试版本", body: "第一次对外发布。" }),
 ];
+
+// 历史里的标签标记与标签样例一致。
+for (const tag of mockTags) {
+  commits.find((commit) => commit.oid === tag.targetOid)?.labels.push({ name: tag.name, kind: "tag", current: false });
+}
+
+/** 标签列表的顺序：版本从新到旧（数字段按数值比较），接近后端的 -version:refname。 */
+function sortMockTags(): void {
+  mockTags.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+}
 
 const branches: BranchRecord[] = [
   { name: "feature/modern-ui", remote: false, current: true, upstream: "origin/feature/modern-ui", worktree: null },
@@ -458,10 +527,15 @@ function slowRemote<T>(finish: () => T, ms: number, label: string): Promise<T> {
 }
 
 // 默认覆盖已推送、未推送、远程不同三种状态；?tags=offline 模拟读不到远程。
-const remoteTagOids = new Map([
-  ["v0.1.0", commits[3].oid],
-  ["v0.2.0-rc.1", commits[0].oid],
-]);
+// 未推送：v0.3.0-dev、v0.3.0-alpha.1、v0.2.3；远程不同：v0.2.2、v0.2.0-rc.1；其余已推送。
+const remoteTagOids = new Map(
+  mockTags
+    .filter((tag) => !["v0.3.0-dev", "v0.3.0-alpha.1", "v0.2.3"].includes(tag.name))
+    .map((tag): [string, string] => [
+      tag.name,
+      tag.name === "v0.2.0-rc.1" ? commits[0].oid : tag.name === "v0.2.2" ? commits[4].oid : tag.targetOid,
+    ]),
+);
 
 function branchData() {
   return { generation, branches: branches.map((item) => ({ ...item })), snapshot: snapshot(), defaultBranch: "main", mergeBases: ["main", "origin/main"] };
@@ -855,6 +929,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       externalTools: structuredClone(mockExternalTools),
       keybindings: { ...mockKeybindings },
       changeRequestsEnabled,
+      tagsView,
     }),
   addRepository: () => ok(opened(recent[0].path)),
   createRepository: (path: string) => ok(opened(path)),
@@ -1244,9 +1319,26 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   tagState: () => ok({ generation, tags: mockTags.map((item) => ({ ...item })), snapshot: snapshot() }),
   createTag: (_repo: string, name: string, target: string, message: string) => {
     const targetOid = target === "HEAD" ? commits[0].oid : (commits.find((item) => item.oid.startsWith(target))?.oid ?? commits[0].oid);
+    const commit = commits.find((item) => item.oid === targetOid) ?? commits[0];
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const [subject, ...rest] = message.split("\n");
+    const annotated = message.trim() !== "";
     mockTags = mockTags.filter((item) => item.name !== name);
-    mockTags.push({ name, targetOid, message, createdAt: Math.floor(Date.now() / 1000) });
-    mockTags.sort((a, b) => a.name.localeCompare(b.name));
+    mockTags.push({
+      name,
+      targetOid,
+      message: annotated ? subject : "",
+      createdAt: annotated ? nowSeconds : commit.authoredAt,
+      annotated,
+      signed: false,
+      tagger: annotated ? "林一帆" : null,
+      taggedAt: annotated ? nowSeconds : null,
+      body: annotated ? rest.join("\n").trim() : "",
+      commitSubject: commit.summary,
+      commitAuthor: commit.authorName,
+      committedAt: commit.authoredAt,
+    });
+    sortMockTags();
     generation += 1;
     return ok({ generation, tags: mockTags.map((item) => ({ ...item })), snapshot: snapshot() });
   },
@@ -1258,6 +1350,38 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   tagRemoteState: () => {
     if (previewParams.get("tags") === "offline") return Promise.reject({ code: "tag_remote_failed", message: "无法读取远程标签。 fatal: unable to access remote" });
     return ok([...remoteTagOids].map(([name, oid]) => ({ name, oid })));
+  },
+  /**
+   * 标签区间：mock 的提交是一条线性主线，head 到 base（不含）之间就是区间；没有 base 时到仓库起点。
+   * ?tagRange=unsupported 模拟旧远端组件，?tagRange=error 模拟读取失败，?tagRange=hang 一直加载。
+   */
+  tagRange: (_repo: string, headOid: string, baseOid: string | null, offset: number) => {
+    const mode = previewParams.get("tagRange");
+    if (mode === "unsupported") {
+      return Promise.reject({ code: "remote_unsupported", generation, message: "当前远端组件不支持读取标签区间，请更新远端组件。" });
+    }
+    if (mode === "error") {
+      return Promise.reject({ code: "git_failed", generation, message: "读取标签区间失败。 fatal: bad object" });
+    }
+    if (mode === "hang") return new Promise(() => {});
+    const headIndex = commits.findIndex((item) => item.oid === headOid);
+    const baseIndex = baseOid ? commits.findIndex((item) => item.oid === baseOid) : commits.length;
+    if (headIndex < 0 || baseIndex < 0) {
+      return Promise.reject({ code: "invalid_revision", generation, message: "找不到这个提交。" });
+    }
+    const range = baseIndex > headIndex ? commits.slice(headIndex, baseIndex) : [];
+    const pageSize = 100;
+    return ok({
+      generation,
+      headOid,
+      baseOid,
+      total: range.length,
+      offset,
+      pageSize,
+      hasMore: offset + pageSize < range.length,
+      commits: range.slice(offset, offset + pageSize),
+      inCurrentBranch: offset === 0 ? true : null,
+    }, 220);
   },
   pushTag: (_repo: string, _remote: string, name: string) => {
     const tag = mockTags.find((item) => item.name === name);
@@ -2045,7 +2169,10 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   setPullIntegration: () => ok(undefined, 0),
   setBranchGroups: () => ok(undefined, 0),
   setFilesView: () => ok(undefined, 0),
-  setTagsView: () => ok(undefined, 0),
+  setTagsView: (enabled: boolean) => {
+    tagsView = enabled;
+    return ok(undefined, 0);
+  },
   setChangeRequestsEnabled: (enabled: boolean) => {
     changeRequestsEnabled = enabled;
     return ok(undefined, 0);

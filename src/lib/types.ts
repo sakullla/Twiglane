@@ -1020,8 +1020,43 @@ export interface BranchState {
 export interface TagRecord {
   name: string;
   targetOid: string;
+  /** 附注标签的标题行；轻量标签为空串（旧后端可能借用提交标题）。 */
   message: string;
+  /** 附注标签为打标签时间，轻量标签为提交时间（秒）。 */
   createdAt: number;
+  /** 以下字段由新后端提供；旧后端或旧远端组件缺失时界面按「类型未知」降级。 */
+  /** true 为附注标签，false 为轻量标签。 */
+  annotated?: boolean;
+  /** 附注标签是否带签名。 */
+  signed?: boolean;
+  /** 打标签人；轻量标签为 null。 */
+  tagger?: string | null;
+  /** 打标签时间（秒）；轻量标签为 null。 */
+  taggedAt?: number | null;
+  /** 附注正文（不含标题行），可能多行；没有时为空串。 */
+  body?: string;
+  /** 目标提交的标题。 */
+  commitSubject?: string;
+  /** 目标提交的作者。 */
+  commitAuthor?: string;
+  /** 目标提交的提交时间（秒）。 */
+  committedAt?: number;
+}
+
+/** 标签区间：base（上一个标签）到 head（本标签）之间的提交；base 为 null 表示自仓库起点。 */
+export interface TagRange {
+  generation: number;
+  headOid: string;
+  baseOid: string | null;
+  /** 区间内提交总数。 */
+  total: number;
+  offset: number;
+  pageSize: number;
+  hasMore: boolean;
+  /** 当前页提交，新的在前。 */
+  commits: HistoryCommit[];
+  /** 当前分支是否包含本标签；无 HEAD 或非首页时为 null。 */
+  inCurrentBranch: boolean | null;
 }
 
 /** 远程上的标签；oid 已解引用，可直接与 TagRecord.targetOid 比较。 */

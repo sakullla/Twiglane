@@ -17,7 +17,9 @@
     },
     "rightGap": 0,
     "contentBottomGap": 16,
-    "factColumns": 2
+    "factColumns": 2,
+    "rangeTitle": "自 v0.1.5 以来 · 6 个提交",
+    "rangeStats": "5 个文件 +65 −55"
   },
   {
     "size": "1920x1080",
@@ -37,7 +39,9 @@
     },
     "rightGap": 0,
     "contentBottomGap": 16,
-    "factColumns": 2
+    "factColumns": 2,
+    "rangeTitle": "自 v0.1.5 以来 · 6 个提交",
+    "rangeStats": "5 个文件 +65 −55"
   },
   {
     "size": "900x700",
@@ -57,6 +61,8 @@
     },
     "rightGap": 0,
     "contentBottomGap": -32,
-    "factColumns": 1
+    "factColumns": 1,
+    "rangeTitle": "自 v0.1.5 以来 · 6 个提交",
+    "rangeStats": "5 个文件 +65 −55"
   }
 ]

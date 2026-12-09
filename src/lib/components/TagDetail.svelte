@@ -96,9 +96,6 @@
   let filesPending = $state<string | null>(null);
   let filesToken = 0;
 
-  /** 用户点过「统计文件改动」后，标题行的文件统计不必等切到「文件」页签就读取（之后切换标签也保持）。 */
-  let statsRequested = $state(false);
-
   let noteExpanded = $state(false);
   let compareMenu = $state<ContextMenuRequest | null>(null);
   let compareReturn = $state<HTMLElement | null>(null);
@@ -145,7 +142,8 @@
 
   $effect(() => {
     const key = rangeKey;
-    if ((tab !== "files" && !statsRequested) || readBlocked || !headOid) return;
+    // 选中标签即读取区间文件统计（标题行汇总 + 「文件」页签共用），不等用户操作。
+    if (readBlocked || !headOid) return;
     untrack(() => {
       if (files?.key === key || filesPending === key || filesError?.key === key) return;
       void loadFiles(key);
@@ -363,12 +361,17 @@
             <span class="tag-fact-muted">{currentFiles.list.length} 个文件</span>
             {#if fileTotals}<LineCounts stat={{ additions: fileTotals.additions, deletions: fileTotals.deletions }} />{/if}
             {#if fileTotals?.skipped || (!fileTotals && currentFiles.list.length)}<span class="tag-fact-muted" title="二进制或缺少行数统计的文件不计入增删行合计">{`（${fileTotals?.skipped ?? currentFiles.list.length} 个未计行数）`}</span>{/if}
-          {:else if filesPending === rangeKey}
-            <span class="tag-fact-muted">正在统计文件…</span>
           {:else if filesFailure}
-            <span class="tag-fact-muted">文件统计失败</span>
-          {:else if !readBlocked}
-            <button type="button" class="btn btn-ghost btn-sm" data-tag-load-stats title="读取该区间改动的文件数和增删行数" onclick={() => (statsRequested = true)}>统计文件改动</button>
+            {#if filesFailure.code === "remote_unsupported"}
+              <span class="tag-fact-muted" data-tag-stats-state="unsupported" title={failureText(filesFailure)}>文件统计不可用（远端组件不支持）</span>
+            {:else}
+              <span class="tag-fact-muted" data-tag-stats-state="error" title={filesFailure.message}>文件统计失败</span>
+              <button type="button" class="btn btn-ghost btn-sm" data-tag-stats-retry title={readBlocked ? BUSY_REASON : "重新读取文件统计"} disabled={readBlocked} onclick={retryFiles}>重试</button>
+            {/if}
+          {:else if readBlocked}
+            <span class="tag-fact-muted" data-tag-stats-state="blocked">文件统计暂不可读</span>
+          {:else}
+            <span class="tag-fact-muted" data-tag-stats-state="loading">正在统计文件…</span>
           {/if}
         </span>
       {/if}

@@ -162,6 +162,10 @@ const mocks = vi.hoisted(() => ({
   completeMerge: vi.fn(),
   switchBranch: vi.fn(),
   tagState: vi.fn(),
+  tagRemoteState: vi.fn(),
+  tagRange: vi.fn(),
+  pushTag: vi.fn(),
+  resolveRevision: vi.fn(),
   stashState: vi.fn(),
   measureProbe: vi.fn(),
   measureSample: vi.fn(),
@@ -907,6 +911,13 @@ beforeEach(() => {
     note: "当前没有进行中的合并。",
     snapshot,
   });
+  // 标签视图的远程核对、区间与推送：默认不可达/空，用例按需覆盖（clearAllMocks 不会复位实现）。
+  mocks.tagRemoteState.mockReset().mockRejectedValue({ code: "git_failed", message: "remote unavailable" });
+  mocks.tagRange.mockReset().mockImplementation(async (_path: string, headOid: string, baseOid: string | null, offset: number, generation: number) => ({
+    generation, headOid, baseOid, total: 0, offset, pageSize: 100, hasMore: false, commits: [], inCurrentBranch: null,
+  }));
+  mocks.pushTag.mockReset().mockRejectedValue({ code: "git_failed", message: "not configured" });
+  mocks.resolveRevision.mockReset().mockRejectedValue({ code: "not_found", message: "not found" });
   mocks.saveDraft.mockResolvedValue(undefined);
   mocks.setTheme.mockResolvedValue(undefined);
   mocks.terminalProfiles.mockResolvedValue([]);
@@ -1456,6 +1467,52 @@ describe("应用外壳", () => {
     await press("5");
     await waitFor(() => expect(current()).toBe("tags"));
     expect(mocks.tagState).toHaveBeenCalledTimes(1);
+  });
+
+  it("标签视图批量推送遇到认证时弹出 App 的登录窗，关闭登录窗会经 offerSyncLogin 回调标签视图汇报未推送部分", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, tagsView: true });
+    mocks.tagState.mockResolvedValue({
+      generation: 4,
+      tags: [
+        { name: "v1.0.0", targetOid: "a".repeat(40), message: "release", createdAt: 1_700_000_000, annotated: true },
+        { name: "v0.9.0", targetOid: "b".repeat(40), message: "", createdAt: 1_690_000_000, annotated: false },
+      ],
+      snapshot,
+    });
+    mocks.remoteState.mockResolvedValue({
+      generation: 4,
+      remotes: [{ name: "origin", fetchUrl: "https://git.example/demo.git", pushUrl: null }],
+      snapshot,
+    });
+    mocks.tagRemoteState.mockResolvedValue([]);
+    mocks.compareFiles.mockResolvedValue({ generation: 4, base: null, head: "a".repeat(40), files: [] });
+    mocks.pushTag.mockRejectedValue({ code: "auth", message: "需要登录", authTarget: { scheme: "https", host: "git.example" } });
+    render(App);
+    await openRepo();
+    await press("5");
+    const view = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('.workbench-view[data-view-scope="tags"]');
+      if (!found) throw new Error("标签视图未挂载");
+      return found;
+    });
+    const unpushed = () => view.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!;
+    await waitFor(() => expect(unpushed()?.disabled).toBe(false));
+    await fireEvent.click(unpushed());
+    await fireEvent.click(await within(view).findByRole("button", { name: "推送全部 2 个未推送标签" }));
+    await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "推送 2 个标签" }));
+
+    const login = await screen.findByRole("dialog", { name: "登录 git.example" });
+    expect(mocks.pushTag).toHaveBeenCalledTimes(1);
+    expect(view.querySelector("[data-tag-batch-report]")).toBeNull();
+    const remoteChecks = mocks.tagRemoteState.mock.calls.length;
+    await fireEvent.click(within(login).getByRole("button", { name: "取消" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登录 git.example" })).toBeNull());
+    await waitFor(() => expect(view.querySelector("[data-tag-batch-report]")?.textContent).toContain("未推送 2 个（v1.0.0、v0.9.0）"));
+    expect(view.textContent).not.toContain("登录后将继续推送");
+    expect(mocks.pushTag).toHaveBeenCalledTimes(1);
+    // 取消后刷新远程状态。
+    await waitFor(() => expect(mocks.tagRemoteState.mock.calls.length).toBeGreaterThan(remoteChecks));
   });
 
   it("三个视图同时保活：⌘3 进入文件视图，隐藏视图 inert，切回改动恢复差异", async () => {

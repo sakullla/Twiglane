@@ -93,6 +93,8 @@ const MEASURE = `(() => {
     rightGap: Math.round(d.right - b.right),
     contentBottomGap: Math.round(d.bottom - contentBottom),
     factColumns: facts ? getComputedStyle(facts).gridTemplateColumns.split(' ').length : null,
+    rangeTitle: detail.querySelector('[data-tag-range-title]')?.textContent.replace(/\\s+/g, ' ').trim() ?? null,
+    rangeStats: detail.querySelector('[data-tag-range-stats]')?.textContent.replace(/\\s+/g, ' ').trim() ?? null,
   };
 })()`;
 
@@ -132,7 +134,11 @@ async function main() {
       // 选一个有上一个标签、区间内有多条提交的附注标签（v0.2.0）。
       await evaluate(cdp, sessionId, `(() => { const rows = [...document.querySelectorAll('[data-tag-row]')]; const row = rows.find((r) => r.dataset.tagRow === 'v0.2.0') ?? rows.find((r) => r.dataset.tagKind === 'annotated') ?? rows[0]; row.click(); return true; })()`);
       if (before) await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-detail] .tag-detail-body'))", "详情区");
-      else await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-range-title]')?.textContent.includes('个提交'))", "变更区");
+      else {
+        await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-range-title]')?.textContent.includes('个提交'))", "变更区");
+        // 文件统计在选中标签时自动读取，标题行应直接显示「N 个文件 +x −y」。
+        await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-range-stats]')?.textContent.includes('个文件'))", "文件统计");
+      }
       await evaluate(cdp, sessionId, "document.activeElement?.blur(), true");
       await pause(400);
       const metrics = await evaluate(cdp, sessionId, MEASURE);

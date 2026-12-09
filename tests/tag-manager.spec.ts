@@ -885,7 +885,7 @@ describe("标签视图（pane 布局）", () => {
   });
 
   describe("R4 变更区", () => {
-    it("显示自上一个标签以来的提交，点击提交交给历史；文件页签切换时才读取", async () => {
+    it("显示自上一个标签以来的提交，点击提交交给历史；文件页签复用已读取的文件统计", async () => {
       tagRange.mockResolvedValue(rangeOf("b".repeat(40), "a".repeat(40), [commit("b".repeat(40), "feat: second"), commit("9".repeat(40), "fix: bug")]));
       const { props } = mountPane();
       await listReady();
@@ -895,14 +895,14 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(within(detail()).getByRole("button", { name: /fix: bug/ }));
       expect(props.onOpenHistory).toHaveBeenCalledWith("9".repeat(40));
 
-      expect(compareFiles).not.toHaveBeenCalled();
       await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
       await vi.waitFor(() => expect(within(detail()).getByText("main.ts")).toBeTruthy());
       expect(compareFiles).toHaveBeenCalledWith("/repo", "a".repeat(40), "b".repeat(40), 3, 7);
+      expect(compareFiles).toHaveBeenCalledTimes(1);
       expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("1");
     });
 
-    it("标题行汇总区间的文件数和增删行数：未统计时给入口，统计后显示，不必切到文件页签", async () => {
+    it("选中标签后标题行直接显示文件数和增删行合计，不必点击或切到文件页签", async () => {
       compareFiles.mockResolvedValue({
         generation: 3,
         base: "a".repeat(40),
@@ -915,21 +915,48 @@ describe("标签视图（pane 布局）", () => {
       });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交"));
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      expect(compareFiles).not.toHaveBeenCalled();
-      await fireEvent.click(within(stats()).getByRole("button", { name: "统计文件改动" }));
       await vi.waitFor(() => expect(stats().textContent).toContain("3 个文件"));
       expect(stats().textContent).toContain("+6");
       expect(stats().textContent).toContain("−3");
       expect(stats().textContent).toContain("1 个未计行数");
+      expect(within(stats()).queryByRole("button")).toBeNull();
       expect(compareFiles).toHaveBeenCalledTimes(1);
+      expect(compareFiles).toHaveBeenCalledWith("/repo", "a".repeat(40), "b".repeat(40), 3, 7);
       expect(within(detail()).getByRole("tab", { name: /提交/ }).getAttribute("aria-selected")).toBe("true");
 
       // 切到文件页签复用同一次读取。
       await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
       expect(within(detail()).getByText("main.ts")).toBeTruthy();
       expect(compareFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it("文件统计读取中显示占位；失败时只在标题行提示并可重试，提交列表不受影响", async () => {
+      let rejectFirst: (reason: unknown) => void = () => {};
+      compareFiles.mockImplementationOnce(() => new Promise((_resolve, reject) => (rejectFirst = reject)));
+      mountPane();
+      await listReady();
+      const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
+      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="loading"]')?.textContent).toContain("正在统计文件"));
+
+      rejectFirst({ code: "git_failed", message: "fatal: diff failed" });
+      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="error"]')?.textContent).toContain("文件统计失败"));
+      expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交");
+      expect(detail().querySelector("[data-tag-range-error]")).toBeNull();
+
+      await fireEvent.click(within(stats()).getByRole("button", { name: "重试" }));
+      await vi.waitFor(() => expect(stats().textContent).toContain("1 个文件"));
+      expect(compareFiles).toHaveBeenCalledTimes(2);
+    });
+
+    it("远端组件不支持文件统计时标题行说明不可用，不给重试", async () => {
+      compareFiles.mockRejectedValue({ code: "remote_unsupported", message: "unsupported" });
+      mountPane();
+      await listReady();
+      const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
+      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="unsupported"]')?.textContent).toContain("远端组件不支持"));
+      expect(within(stats()).queryByRole("button")).toBeNull();
+      expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交");
     });
 
     it("第一个标签自仓库起点，「打开完整对比」不可用", async () => {
@@ -1086,6 +1113,40 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(rowOf("v2.0.0"));
       expect(within(detail()).queryByText("B 的提交")).toBeNull();
       expect(detail().querySelector("[data-tag-range-loading]")).toBeTruthy();
+    });
+
+    it("快速切换 A→B 时 A 的文件统计迟到被丢弃，不覆盖 B 的统计", async () => {
+      let lateA: (value: unknown) => void = () => {};
+      compareFiles.mockImplementation((_path: string, _base: string | null, head: string) => {
+        if (head === "b".repeat(40)) return new Promise((resolve) => (lateA = resolve));
+        return Promise.resolve({ generation: 3, base: null, head, files: [{ path: "b-only.ts", originalPath: null, status: "added", additions: 7, deletions: 0 }] });
+      });
+      mountPane();
+      await listReady();
+      const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
+      await vi.waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
+      expect(stats().querySelector('[data-tag-stats-state="loading"]')).toBeTruthy();
+
+      await fireEvent.click(rowOf("v1.0.0"));
+      await vi.waitFor(() => expect(stats().textContent).toContain("1 个文件"));
+      expect(stats().textContent).toContain("+7");
+      lateA({
+        generation: 3,
+        base: "a".repeat(40),
+        head: "b".repeat(40),
+        files: [
+          { path: "a1.ts", originalPath: null, status: "added", additions: 50, deletions: 0 },
+          { path: "a2.ts", originalPath: null, status: "added", additions: 50, deletions: 0 },
+        ],
+      });
+      await tick();
+      await tick();
+      expect(stats().textContent).toContain("1 个文件");
+      expect(stats().textContent).toContain("+7");
+      expect(stats().textContent).not.toContain("2 个文件");
+      await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
+      expect(within(detail()).getByText("b-only.ts")).toBeTruthy();
+      expect(within(detail()).queryByText("a1.ts")).toBeNull();
     });
 
     it("generation 变化后重读期间不能「加载更多」，追加页不会替换首页", async () => {

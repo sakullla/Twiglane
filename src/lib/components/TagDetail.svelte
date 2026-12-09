@@ -2,7 +2,7 @@
   import { untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
-  import { commitFileLabel, commitLineStat, formatAuthoredAt, shortOid } from "../history";
+  import { commitFileLabel, commitLineStat, commitLineTotals, formatAuthoredAt, shortOid } from "../history";
   import { tagKind } from "../tags";
   import type { AppFailure, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
@@ -96,6 +96,9 @@
   let filesPending = $state<string | null>(null);
   let filesToken = 0;
 
+  /** 用户点过「统计文件改动」后，标题行的文件统计不必等切到「文件」页签就读取（之后切换标签也保持）。 */
+  let statsRequested = $state(false);
+
   let noteExpanded = $state(false);
   let compareMenu = $state<ContextMenuRequest | null>(null);
   let compareReturn = $state<HTMLElement | null>(null);
@@ -109,6 +112,10 @@
   let currentFiles = $derived(files && files.identity === identity ? files : null);
   let rangeFailure = $derived(rangeError?.key === rangeKey ? rangeError.failure : null);
   let filesFailure = $derived(filesError?.key === rangeKey ? filesError.failure : null);
+  /** 区间文件统计：文件数与增删行合计（二进制或缺统计的文件不计入行数）。 */
+  let fileTotals = $derived(currentFiles ? commitLineTotals(currentFiles.list) : null);
+  /** 数据正在按新 generation 重读（或尚未与当前 key 对齐）时，不允许追加分页。 */
+  let rangeStale = $derived(!currentRange || currentRange.key !== rangeKey || rangePending !== null);
 
   // 切换标签（端点变化）时立即清空旧数据；只有 generation 变化时保留旧数据并重读。
   $effect(() => {
@@ -138,7 +145,7 @@
 
   $effect(() => {
     const key = rangeKey;
-    if (tab !== "files" || readBlocked || !headOid) return;
+    if ((tab !== "files" && !statsRequested) || readBlocked || !headOid) return;
     untrack(() => {
       if (files?.key === key || filesPending === key || filesError?.key === key) return;
       void loadFiles(key);
@@ -156,7 +163,9 @@
     try {
       const page = await api.tagRange(path, head, base, offset, opened.generation, nextId());
       if (token !== rangeToken || key !== rangeKey) return;
-      if (offset === 0 || !range || range.key !== key) {
+      // 追加页必须接在同一 key 的首页之后；否则丢弃，不把它当首页替换进去。
+      if (offset > 0 && (!range || range.key !== key || range.commits.length !== offset)) return;
+      if (offset === 0) {
         range = {
           key,
           identity: id,
@@ -165,7 +174,7 @@
           hasMore: page.hasMore,
           inCurrentBranch: page.inCurrentBranch,
         };
-      } else {
+      } else if (range) {
         range = { ...range, total: page.total, commits: [...range.commits, ...page.commits], hasMore: page.hasMore };
       }
       rangeError = null;
@@ -211,7 +220,7 @@
   }
 
   function loadMore() {
-    if (!currentRange?.hasMore || loadingMore || readBlocked) return;
+    if (!currentRange?.hasMore || loadingMore || readBlocked || rangeStale) return;
     void loadRange(rangeKey, currentRange.commits.length);
   }
 
@@ -348,6 +357,21 @@
       <h3 class="tag-section-title" data-tag-range-title>
         {previous ? `自 ${previous.name} 以来` : "自仓库起点"}{#if currentRange}<span class="tag-fact-muted">{` · ${currentRange.total} 个提交`}</span>{/if}
       </h3>
+      {#if headOid}
+        <span class="tag-range-stats" data-tag-range-stats>
+          {#if currentFiles}
+            <span class="tag-fact-muted">{currentFiles.list.length} 个文件</span>
+            {#if fileTotals}<LineCounts stat={{ additions: fileTotals.additions, deletions: fileTotals.deletions }} />{/if}
+            {#if fileTotals?.skipped || (!fileTotals && currentFiles.list.length)}<span class="tag-fact-muted" title="二进制或缺少行数统计的文件不计入增删行合计">{`（${fileTotals?.skipped ?? currentFiles.list.length} 个未计行数）`}</span>{/if}
+          {:else if filesPending === rangeKey}
+            <span class="tag-fact-muted">正在统计文件…</span>
+          {:else if filesFailure}
+            <span class="tag-fact-muted">文件统计失败</span>
+          {:else if !readBlocked}
+            <button type="button" class="btn btn-ghost btn-sm" data-tag-load-stats title="读取该区间改动的文件数和增删行数" onclick={() => (statsRequested = true)}>统计文件改动</button>
+          {/if}
+        </span>
+      {/if}
       {#if previous}<span class="tag-fact-muted tag-range-basis" title="按版本排序取相邻的更低版本">上一个标签：{previous.name}</span>{/if}
       <span class="spacer"></span>
       {#if onCompare}
@@ -398,7 +422,7 @@
             {@render failureBlock(rangeFailure, retryRange)}
           {:else if currentRange.hasMore}
             <div class="tag-load-more">
-              <button type="button" class="btn btn-secondary btn-sm" aria-busy={loadingMore} title={readBlocked ? BUSY_REASON : undefined} disabled={readBlocked} onclick={loadMore}>
+              <button type="button" class="btn btn-secondary btn-sm" aria-busy={loadingMore} title={readBlocked ? BUSY_REASON : rangeStale ? "正在刷新区间，稍后再加载" : undefined} disabled={readBlocked || rangeStale} onclick={loadMore}>
                 {#if loadingMore}<span class="spinner"></span>{/if}加载更多（已显示 {currentRange.commits.length} / {currentRange.total}）
               </button>
             </div>

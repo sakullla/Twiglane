@@ -32,6 +32,8 @@
       failure: AppFailure,
       action: string,
       retry: (credential: HttpCredential) => Promise<AppFailure | null>,
+      /** 用户关闭登录窗、放弃重试时调用。 */
+      onCancel?: () => void,
     ) => boolean;
     nextId: () => number;
     /** 写入在途：宿主据此不切分区、不关闭，结果未定时界面不能看起来已经放弃。 */
@@ -139,7 +141,8 @@
   /** 批量推送：确认框、进度与结束汇报。 */
   let confirmBatch = $state<TagRecord[] | null>(null);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
-  let batchReport = $state<{ ok: number; failed: { name: string; reason: string }[] } | null>(null);
+  /** skipped：因用户取消登录而没有处理的标签。 */
+  let batchReport = $state<{ ok: number; failed: { name: string; reason: string }[]; skipped: string[] } | null>(null);
   /** 相对时间的参考时刻：按最近一次文字变化定时刷新。 */
   let now = $state(Date.now());
   let nameTouched = false;
@@ -585,7 +588,12 @@
         if (failure.code === "auth" && failure.authTarget) {
           // 带凭据仍被拒：交回登录框，用户改对后从同一个标签继续。
           if (credential !== null) throw failure;
-          const offered = onAuthRequired?.(failure, `推送 ${pending.length} 个标签`, (login) => retryPushQueue(path, targetRemote, pending, outcome, login));
+          const offered = onAuthRequired?.(
+            failure,
+            `推送 ${pending.length} 个标签`,
+            (login) => retryPushQueue(path, targetRemote, pending, outcome, login),
+            () => cancelPushQueue(path, targetRemote, pending, outcome),
+          );
           if (offered) {
             errorText = `推送标签到 ${targetRemote} 需要登录远程，登录后将继续推送剩余 ${pending.length} 个标签。`;
             return true;
@@ -626,10 +634,29 @@
     return null;
   }
 
-  function finishBatch(targetRemote: string, outcome: { ok: number; failed: { name: string; reason: string }[] }) {
-    batchReport = { ok: outcome.ok, failed: [...outcome.failed] };
+  /** 认证暂停后用户取消登录：剩余标签不再推送，汇报已完成的部分并刷新远程状态。 */
+  function cancelPushQueue(
+    path: string,
+    targetRemote: string,
+    pending: TagRecord[],
+    outcome: { ok: number; failed: { name: string; reason: string }[] },
+  ) {
+    if (opened.summary.path !== path) return;
+    errorText = null;
+    batchProgress = null;
+    finishBatch(targetRemote, outcome, pending.map((tag) => tag.name));
+  }
+
+  function finishBatch(
+    targetRemote: string,
+    outcome: { ok: number; failed: { name: string; reason: string }[] },
+    skipped: string[] = [],
+  ) {
+    batchReport = { ok: outcome.ok, failed: [...outcome.failed], skipped };
     onNotice(
-      outcome.failed.length === 0
+      skipped.length > 0
+        ? `已取消登录，批量推送停止：成功 ${outcome.ok}，失败 ${outcome.failed.length}，未推送 ${skipped.length}。`
+        : outcome.failed.length === 0
         ? `已推送 ${outcome.ok} 个标签到 ${targetRemote}，没有强制覆盖。`
         : `批量推送结束：成功 ${outcome.ok}，失败 ${outcome.failed.length}。`,
     );
@@ -650,9 +677,9 @@
     if (menu || confirmTag || confirmRemoteDelete || confirmBatch) return;
     const onRow = event.target instanceof HTMLElement && event.target.closest("[data-tag-row]") !== null;
     if (event.key === "/") {
+      // 新建表单打开时只聚焦搜索，保留表单和已填写的内容。
       event.preventDefault();
-      if (creating && !writing) void closeCreate(false);
-      void tick().then(() => searchInput?.focus());
+      searchInput?.focus();
       return;
     }
     if (event.key === "n" && !event.shiftKey) {
@@ -1122,9 +1149,9 @@
             </div>
           {/if}
           {#if batchReport && !batchProgress}
-            <div class={`callout ${batchReport.failed.length ? "warn" : "ok"} tag-batch-report`} role="status" data-tag-batch-report>
+            <div class={`callout ${batchReport.failed.length || batchReport.skipped.length ? "warn" : "ok"} tag-batch-report`} role="status" data-tag-batch-report>
               <span>
-                成功 {batchReport.ok}，失败 {batchReport.failed.length}{#if batchReport.failed.length}（{batchReport.failed.map((item) => `${item.name}：${item.reason}`).join("；")}）{/if}
+                成功 {batchReport.ok}，失败 {batchReport.failed.length}{#if batchReport.failed.length}（{batchReport.failed.map((item) => `${item.name}：${item.reason}`).join("；")}）{/if}{#if batchReport.skipped.length}；已取消登录，未推送 {batchReport.skipped.length} 个（{batchReport.skipped.join("、")}）{/if}
               </span>
               <button type="button" class="icon-btn sm" aria-label="关闭推送结果" onclick={() => (batchReport = null)}><Icon name="x" size={12} /></button>
             </div>

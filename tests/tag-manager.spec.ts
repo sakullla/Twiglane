@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { tick } from "svelte";
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -727,6 +729,14 @@ describe("标签视图（pane 布局）", () => {
       expect(time.getAttribute("title")).toBeTruthy();
     });
 
+    it("已推送的弱标记不用警示色，用很弱的成功色", () => {
+      const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const rule = css.match(/\.tag-pane-row \.tag-row-icon\.pushed\s*\{([^}]*)\}/)?.[1] ?? "";
+      expect(rule).toBeTruthy();
+      expect(rule).not.toMatch(/warning/);
+      expect(rule).toMatch(/--success|--fg-subtle|--fg-muted/);
+    });
+
     it("检查远程中不显示任何 chip", async () => {
       tagRemoteState.mockReturnValue(new Promise(() => {}));
       mountPane();
@@ -841,6 +851,37 @@ describe("标签视图（pane 布局）", () => {
       ]);
       expect(props.onNotice).toHaveBeenCalledWith("已推送 2 个标签到 origin，没有强制覆盖。");
     });
+
+    it("认证暂停后取消登录：汇报已完成与未推送的部分并刷新远程状态", async () => {
+      let cancel: (() => void) | undefined;
+      const onAuthRequired = vi.fn((_failure: AppFailure, _action: string, _retry: unknown, onCancel?: () => void) => {
+        cancel = onCancel;
+        return true;
+      });
+      pushTag
+        .mockResolvedValueOnce({ generation: 4, tags: [unpushedA, unpushedB, diverged, lightweightTag], snapshot: { ...opened.snapshot, generation: 4 } })
+        .mockRejectedValueOnce({ code: "auth", message: "需要认证", authTarget: { scheme: "https", host: "example.com" } });
+      const { props } = mountPane({ onAuthRequired });
+      await listReady(4);
+      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await fireEvent.click(filterButton("unpushed"));
+      await fireEvent.click(screen.getByRole("button", { name: "推送全部 2 个未推送标签" }));
+      await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "推送 2 个标签" }));
+      await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("登录后将继续推送剩余 1 个标签"));
+      expect(document.querySelector("[data-tag-batch-report]")).toBeNull();
+      expect(cancel).toBeTypeOf("function");
+
+      cancel!();
+      await tick();
+      const report = document.querySelector("[data-tag-batch-report]")?.textContent ?? "";
+      expect(report).toContain("成功 1，失败 0");
+      expect(report).toContain("未推送 1 个（v4.0.0）");
+      expect(document.body.textContent).not.toContain("登录后将继续推送");
+      expect(props.onNotice).toHaveBeenCalledWith("已取消登录，批量推送停止：成功 1，失败 0，未推送 1。");
+      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
+      expect(pushTag).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe("R4 变更区", () => {
@@ -859,6 +900,36 @@ describe("标签视图（pane 布局）", () => {
       await vi.waitFor(() => expect(within(detail()).getByText("main.ts")).toBeTruthy());
       expect(compareFiles).toHaveBeenCalledWith("/repo", "a".repeat(40), "b".repeat(40), 3, 7);
       expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("1");
+    });
+
+    it("标题行汇总区间的文件数和增删行数：未统计时给入口，统计后显示，不必切到文件页签", async () => {
+      compareFiles.mockResolvedValue({
+        generation: 3,
+        base: "a".repeat(40),
+        head: "b".repeat(40),
+        files: [
+          { path: "src/main.ts", originalPath: null, status: "modified", additions: 4, deletions: 1 },
+          { path: "src/util.ts", originalPath: null, status: "added", additions: 2, deletions: 2 },
+          { path: "logo.png", originalPath: null, status: "modified", binary: true },
+        ],
+      });
+      mountPane();
+      await listReady();
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交"));
+      const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
+      expect(compareFiles).not.toHaveBeenCalled();
+      await fireEvent.click(within(stats()).getByRole("button", { name: "统计文件改动" }));
+      await vi.waitFor(() => expect(stats().textContent).toContain("3 个文件"));
+      expect(stats().textContent).toContain("+6");
+      expect(stats().textContent).toContain("−3");
+      expect(stats().textContent).toContain("1 个未计行数");
+      expect(compareFiles).toHaveBeenCalledTimes(1);
+      expect(within(detail()).getByRole("tab", { name: /提交/ }).getAttribute("aria-selected")).toBe("true");
+
+      // 切到文件页签复用同一次读取。
+      await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
+      expect(within(detail()).getByText("main.ts")).toBeTruthy();
+      expect(compareFiles).toHaveBeenCalledTimes(1);
     });
 
     it("第一个标签自仓库起点，「打开完整对比」不可用", async () => {
@@ -925,6 +996,25 @@ describe("标签视图（pane 布局）", () => {
       rowOf("v2.0.0").focus();
       await fireEvent.keyDown(rowOf("v2.0.0"), { key: "n" });
       await vi.waitFor(() => expect(detail().querySelector("[data-tag-create]")).toBeTruthy());
+    });
+
+    it("新建表单打开时按 / 只聚焦搜索，表单和已填内容保留", async () => {
+      mountPane();
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      const input = screen.getByLabelText("标签名称") as HTMLInputElement;
+      await fireEvent.input(input, { target: { value: "v9.9.9" } });
+      const clear = screen.getByRole("button", { name: "清空标签名称" });
+      clear.focus();
+      await fireEvent.keyDown(clear, { key: "/" });
+      await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索标签" })));
+      expect(detail().querySelector("[data-tag-create]")).toBeTruthy();
+      expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v9.9.9");
+
+      rowOf("v2.0.0").focus();
+      await fireEvent.keyDown(rowOf("v2.0.0"), { key: "/" });
+      expect(detail().querySelector("[data-tag-create]")).toBeTruthy();
+      expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v9.9.9");
     });
 
     it("焦点在输入框里或 IME 组字时都不触发", async () => {
@@ -996,6 +1086,44 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(rowOf("v2.0.0"));
       expect(within(detail()).queryByText("B 的提交")).toBeNull();
       expect(detail().querySelector("[data-tag-range-loading]")).toBeTruthy();
+    });
+
+    it("generation 变化后重读期间不能「加载更多」，追加页不会替换首页", async () => {
+      const head = "b".repeat(40);
+      const base = "a".repeat(40);
+      const first = [commit("1".repeat(40), "c1"), commit("2".repeat(40), "c2")];
+      const second = [commit("3".repeat(40), "c3"), commit("4".repeat(40), "c4")];
+      let resolveReload: (value: unknown) => void = () => {};
+      tagRange.mockImplementation((_path: string, h: string, b: string | null, offset: number, generation: number) => {
+        if (h !== head) return Promise.resolve(rangeOf(h, b));
+        if (generation === 3) return Promise.resolve(rangeOf(h, b, first, { total: 4, hasMore: true }));
+        if (offset === 0) return new Promise((resolve) => (resolveReload = resolve));
+        return Promise.resolve(rangeOf(h, b, second, { generation, offset, total: 4, hasMore: false }));
+      });
+      const { view } = mountPane();
+      await listReady();
+      const loadMore = () => within(detail()).getByRole("button", { name: /加载更多/ }) as HTMLButtonElement;
+      await vi.waitFor(() => expect(loadMore().textContent).toContain("已显示 2 / 4"));
+
+      await view.rerender({ opened: { ...opened, generation: 4 } });
+      await vi.waitFor(() => expect(tagRange.mock.calls.some((call) => call[4] === 4 && call[3] === 0)).toBe(true));
+      // 旧数据仍显示，但正在按新 generation 重读：加载更多被禁用，点击也不发请求。
+      expect(loadMore().disabled).toBe(true);
+      await fireEvent.click(loadMore());
+      expect(tagRange.mock.calls.some((call) => call[3] === 2)).toBe(false);
+
+      resolveReload(rangeOf(head, base, first, { generation: 4, total: 4, hasMore: true }));
+      await vi.waitFor(() => expect(loadMore().disabled).toBe(false));
+      await fireEvent.click(loadMore());
+      await vi.waitFor(() => expect(within(detail()).getByText("c4")).toBeTruthy());
+      expect(tagRange).toHaveBeenLastCalledWith("/repo", head, base, 2, 4, 7);
+      const rows = within(within(detail()).getByRole("list", { name: "区间内的提交" })).getAllByRole("listitem");
+      expect(rows.map((row) => row.textContent)).toEqual([
+        expect.stringContaining("c1"),
+        expect.stringContaining("c2"),
+        expect.stringContaining("c3"),
+        expect.stringContaining("c4"),
+      ]);
     });
 
     it("远端组件不支持时只降级变更区", async () => {

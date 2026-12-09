@@ -1,0 +1,50 @@
+[
+  {
+    "size": "1280x840",
+    "file": "tags-view-before-1280x840.png",
+    "detail": {
+      "width": 919,
+      "height": 774
+    },
+    "body": {
+      "width": 760,
+      "height": 250
+    },
+    "changes": null,
+    "rightGap": 159,
+    "contentBottomGap": 548,
+    "factColumns": null
+  },
+  {
+    "size": "1920x1080",
+    "file": "tags-view-before-1920x1080.png",
+    "detail": {
+      "width": 1559,
+      "height": 1014
+    },
+    "body": {
+      "width": 760,
+      "height": 250
+    },
+    "changes": null,
+    "rightGap": 799,
+    "contentBottomGap": 788,
+    "factColumns": null
+  },
+  {
+    "size": "900x700",
+    "file": "tags-view-before-900x700.png",
+    "detail": {
+      "width": 559,
+      "height": 634
+    },
+    "body": {
+      "width": 559,
+      "height": 282
+    },
+    "changes": null,
+    "rightGap": 0,
+    "contentBottomGap": 376,
+    "factColumns": null
+  }
+]

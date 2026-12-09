@@ -1,6 +1,9 @@
 // 标签视图截图：用 Chrome DevTools Protocol 打开 mock 预览（npm run preview:ui），
 // 进入「标签」视图后按 1280×840、1920×1080、900×700 三种尺寸截图，并量出详情区的空白比例。
 // 用法：先 `npm run preview:ui`，再 `node docs/verification/tags-view-ux/capture.mjs [--base http://127.0.0.1:1430]`
+// 改版前对照：在 base 版本的预览上加 `--before`，文件名前缀变为 tags-view-before，指标写入 metrics-before.json，
+// 不等待改版后才有的变更区，缺失的块在指标里记为 null。
+// --out <目录> 指定输出目录（在临时 worktree 里跑本脚本时指回主工作区的证据目录）。
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,7 +11,10 @@ import path from "node:path";
 
 const args = process.argv.slice(2);
 const base = args.includes("--base") ? args[args.indexOf("--base") + 1] : "http://127.0.0.1:1430";
-const outDir = path.dirname(new URL(import.meta.url).pathname);
+const before = args.includes("--before");
+const outDir = args.includes("--out") ? path.resolve(args[args.indexOf("--out") + 1]) : path.dirname(new URL(import.meta.url).pathname);
+const prefix = before ? "tags-view-before" : "tags-view";
+const metricsFile = before ? "metrics-before.json" : "metrics.json";
 const chromePath = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const port = 9333;
 
@@ -75,14 +81,18 @@ const MEASURE = `(() => {
   const changes = detail.querySelector('[data-tag-changes]');
   const d = detail.getBoundingClientRect();
   const b = body.getBoundingClientRect();
-  const c = changes.getBoundingClientRect();
+  const c = changes?.getBoundingClientRect();
   const facts = detail.querySelector('.tag-facts-grid');
+  // 详情正文最后一个子块的底边：衡量正文下方的空白。
+  const last = [...body.children].filter((el) => el.getBoundingClientRect().height > 0).pop();
+  const contentBottom = last ? last.getBoundingClientRect().bottom : b.top;
   return {
     detail: { width: Math.round(d.width), height: Math.round(d.height) },
     body: { width: Math.round(b.width), height: Math.round(b.height) },
-    changes: { top: Math.round(c.top - d.top), height: Math.round(c.height), bottomGap: Math.round(d.bottom - c.bottom) },
+    changes: c ? { top: Math.round(c.top - d.top), height: Math.round(c.height), bottomGap: Math.round(d.bottom - c.bottom) } : null,
     rightGap: Math.round(d.right - b.right),
-    factColumns: getComputedStyle(facts).gridTemplateColumns.split(' ').length,
+    contentBottomGap: Math.round(d.bottom - contentBottom),
+    factColumns: facts ? getComputedStyle(facts).gridTemplateColumns.split(' ').length : null,
   };
 })()`;
 
@@ -121,17 +131,18 @@ async function main() {
       await waitFor(cdp, sessionId, "document.querySelectorAll('[data-tag-row]').length > 5", "标签列表");
       // 选一个有上一个标签、区间内有多条提交的附注标签（v0.2.0）。
       await evaluate(cdp, sessionId, `(() => { const rows = [...document.querySelectorAll('[data-tag-row]')]; const row = rows.find((r) => r.dataset.tagRow === 'v0.2.0') ?? rows.find((r) => r.dataset.tagKind === 'annotated') ?? rows[0]; row.click(); return true; })()`);
-      await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-range-title]')?.textContent.includes('个提交'))", "变更区");
+      if (before) await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-detail] .tag-detail-body'))", "详情区");
+      else await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-tag-range-title]')?.textContent.includes('个提交'))", "变更区");
       await evaluate(cdp, sessionId, "document.activeElement?.blur(), true");
       await pause(400);
       const metrics = await evaluate(cdp, sessionId, MEASURE);
       const image = await cdp.send("Page.captureScreenshot", { format: "png" }, sessionId);
-      const file = `tags-view-${size.name}.png`;
+      const file = `${prefix}-${size.name}.png`;
       fs.writeFileSync(path.join(outDir, file), Buffer.from(image.data, "base64"));
       report.push({ size: size.name, file, ...metrics });
       await cdp.send("Target.closeTarget", { targetId });
     }
-    fs.writeFileSync(path.join(outDir, "metrics.json"), `${JSON.stringify(report, null, 2)}\n`);
+    fs.writeFileSync(path.join(outDir, metricsFile), `${JSON.stringify(report, null, 2)}\n`);
     console.log(JSON.stringify(report, null, 2));
     cdp.socket.close();
   } finally {

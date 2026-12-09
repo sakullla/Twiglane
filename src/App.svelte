@@ -4879,9 +4879,11 @@
     rejections: number;
     submitting: boolean;
     retry: SyncLoginRetry;
+    /** 用户关闭登录窗、放弃重试时通知发起方（例如批量推送据此汇报已完成的部分）。 */
+    onCancel?: () => void;
   } | null>(null);
 
-  function offerSyncLogin(failure: AppFailure, action: string, retry: SyncLoginRetry): boolean {
+  function offerSyncLogin(failure: AppFailure, action: string, retry: SyncLoginRetry, onCancel?: () => void): boolean {
     const target = failure.authTarget;
     if (failure.code !== "auth" || !target || syncLogin) return false;
     syncLogin = {
@@ -4891,6 +4893,7 @@
       rejections: 0,
       submitting: false,
       retry,
+      onCancel,
     };
     live = `${action}需要登录 ${target.host}`;
     return true;
@@ -9703,7 +9706,10 @@
     submitting={syncLogin.submitting}
     onSubmit={(credential) => void submitSyncLogin(credential)}
     onClose={() => {
-      if (!syncLogin?.submitting) syncLogin = null;
+      if (!syncLogin || syncLogin.submitting) return;
+      const cancelled = syncLogin.onCancel;
+      syncLogin = null;
+      cancelled?.();
     }}
   />
 {/if}

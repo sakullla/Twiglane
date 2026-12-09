@@ -1760,7 +1760,8 @@ label.list-row .checkbox { margin-top: 2px; }
 /* 键盘焦点用内描边，与选中态（底色 + 竖条）分开，两者可以同时出现。 */
 .tag-pane-row:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
 .tag-pane-row .tag-row-icon { color: var(--fg-subtle); }
-.tag-pane-row .tag-row-icon.pushed { color: var(--warning-text); }
+/* 已推送只给很弱的成功色弱标记；未推送、远程不同等异常由 chip 突出。 */
+.tag-pane-row .tag-row-icon.pushed { color: var(--success); opacity: 0.55; }
 .tag-pane-row .tpr-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .tag-pane-row .tpr-line { display: flex; align-items: baseline; gap: var(--space-8); min-width: 0; }
 .tag-pane-row .tpr-name { flex: 1; min-width: 0; font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1798,6 +1799,7 @@ label.list-row .checkbox { margin-top: 2px; }
 .tag-changes { flex: 1 1 auto; min-height: 260px; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
 .tag-changes-head { display: flex; align-items: center; gap: var(--space-8); min-height: 40px; padding: var(--space-4) var(--space-6) var(--space-4) var(--space-12); flex: none; }
 .tag-changes-head .spacer { flex: 1; }
+.tag-range-stats { display: inline-flex; align-items: center; gap: var(--space-6); font-size: var(--text-xs); white-space: nowrap; }
 .tag-range-basis { font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tag-changes-tabs { padding-top: 0; }
 .merge-review-tabs.tag-changes-tabs button { flex: none; height: 34px; padding: 0 var(--space-12); }

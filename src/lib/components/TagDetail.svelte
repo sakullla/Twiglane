@@ -80,18 +80,21 @@
   let kind = $derived(tagKind(tag));
   let headOid = $derived(tag.targetOid);
   let baseOid = $derived(previous?.targetOid ?? null);
-  /** 同一仓库、同一对端点；generation 变化时沿用旧数据，后台重读。 */
+  /** 同一仓库、同一对端点。两个提交之间的提交与文件差异不会变，工作区变化（generation）不重读。 */
   let identity = $derived(`${opened.summary.path}\u0000${headOid}\u0000${baseOid ?? ""}`);
-  let rangeKey = $derived(`${opened.summary.path}\u0000${opened.generation}\u0000${headOid}\u0000${baseOid ?? ""}`);
+  /** 区间首页顺带「当前分支是否包含」，只随仓库 HEAD 变化；HEAD 变化时沿用旧数据，后台重读。 */
+  let rangeKey = $derived(`${identity}\u0000${opened.snapshot.branch.headOid ?? ""}`);
+  let filesKey = $derived(identity);
 
   let tab = $state<"commits" | "files">("commits");
-  let range = $state<RangeData | null>(null);
+  /** 整体替换的只读数据：不做深层代理，长区间与大量文件时省内存。 */
+  let range = $state.raw<RangeData | null>(null);
   let rangeError = $state<{ key: string; failure: AppFailure } | null>(null);
   let rangePending = $state<string | null>(null);
   let loadingMore = $state(false);
   let rangeToken = 0;
 
-  let files = $state<{ key: string; identity: string; list: CommitFileChange[] } | null>(null);
+  let files = $state.raw<{ key: string; identity: string; list: CommitFileChange[] } | null>(null);
   let filesError = $state<{ key: string; failure: AppFailure } | null>(null);
   let filesPending = $state<string | null>(null);
   let filesToken = 0;
@@ -108,13 +111,13 @@
   let currentRange = $derived(range && range.identity === identity ? range : null);
   let currentFiles = $derived(files && files.identity === identity ? files : null);
   let rangeFailure = $derived(rangeError?.key === rangeKey ? rangeError.failure : null);
-  let filesFailure = $derived(filesError?.key === rangeKey ? filesError.failure : null);
+  let filesFailure = $derived(filesError?.key === filesKey ? filesError.failure : null);
   /** 区间文件统计：文件数与增删行合计（二进制或缺统计的文件不计入行数）。 */
   let fileTotals = $derived(currentFiles ? commitLineTotals(currentFiles.list) : null);
-  /** 数据正在按新 generation 重读（或尚未与当前 key 对齐）时，不允许追加分页。 */
+  /** 数据正在按新 HEAD 重读（或尚未与当前 key 对齐）时，不允许追加分页。 */
   let rangeStale = $derived(!currentRange || currentRange.key !== rangeKey || rangePending !== null);
 
-  // 切换标签（端点变化）时立即清空旧数据；只有 generation 变化时保留旧数据并重读。
+  // 切换标签（端点变化）时立即清空旧数据；只有 HEAD 变化时保留旧区间并重读。
   $effect(() => {
     void identity;
     untrack(() => {
@@ -141,7 +144,7 @@
   });
 
   $effect(() => {
-    const key = rangeKey;
+    const key = filesKey;
     // 选中标签即读取区间文件统计（标题行汇总 + 「文件」页签共用），不等用户操作。
     if (readBlocked || !headOid) return;
     untrack(() => {
@@ -196,11 +199,11 @@
     filesPending = key;
     try {
       const result = await api.compareFiles(path, base, head, opened.generation, nextId());
-      if (token !== filesToken || key !== rangeKey) return;
+      if (token !== filesToken || key !== filesKey) return;
       files = { key, identity: id, list: result.files };
       filesError = null;
     } catch (error) {
-      if (token !== filesToken || key !== rangeKey) return;
+      if (token !== filesToken || key !== filesKey) return;
       filesError = { key, failure: normalizeError(error) };
     } finally {
       if (token === filesToken) filesPending = null;
@@ -214,7 +217,7 @@
 
   function retryFiles() {
     filesError = null;
-    if (!readBlocked && headOid) void loadFiles(rangeKey);
+    if (!readBlocked && headOid) void loadFiles(filesKey);
   }
 
   function loadMore() {

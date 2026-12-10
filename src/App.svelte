@@ -8520,6 +8520,7 @@
           >
             <TagManager
               layout="pane"
+              active={workspaceView === "tags"}
               {opened}
               disabled={writeLocked || remoteRepoState?.pending === true || remoteRepoState?.connected === false}
               backgroundClone={pending === "clone"}

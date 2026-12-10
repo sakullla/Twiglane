@@ -51,6 +51,11 @@
     paneResizer?: Snippet;
     /** 预填的新建目标已经展开成表单：宿主据此清掉请求，下一次同一提交还能再触发。 */
     onInitialTargetConsumed?: () => void;
+    /**
+     * 视图是否正在显示。pane 布局切走后仍保活：隐藏期间不随仓库变化重读标签、远程与区间，
+     * 也不跑相对时间定时器；重新显示时按当前仓库补读一次。
+     */
+    active?: boolean;
   }
 
   let {
@@ -72,9 +77,11 @@
     paneHead,
     paneResizer,
     onInitialTargetConsumed,
+    active = true,
   }: Props = $props();
 
-  let tags = $state<TagRecord[]>([]);
+  /** 整体替换、从不就地修改：不做深层代理，标签多时省下每条记录的响应式开销。 */
+  let tags = $state.raw<TagRecord[]>([]);
   /** 新建表单按需展开，展开时替换搜索和列表。 */
   let creating = $state(untrack(() => Boolean(initialTarget)));
   let nameInput = $state<HTMLInputElement | null>(null);
@@ -91,8 +98,8 @@
   let signTag = $state(false);
   let localBusy = $state(false);
   let errorText = $state<string | null>(null);
-  let confirmTag = $state<TagRecord | null>(null);
-  let confirmRemoteDelete = $state<{ tag: TagRecord; remoteName: string; remoteOid: string } | null>(null);
+  let confirmTag = $state.raw<TagRecord | null>(null);
+  let confirmRemoteDelete = $state.raw<{ tag: TagRecord; remoteName: string; remoteOid: string } | null>(null);
   let alsoDeleteLocalTag = $state(false);
   let copied = $state<string | null>(null);
   let menu = $state<ContextMenuRequest | null>(null);
@@ -103,7 +110,9 @@
   let remoteNames = $state<string[]>([]);
   let selectedRemote = $state<string | null>(null);
   /** 远程上的标签（名称到解引用后的 oid）；null 表示还不知道或读不到。 */
-  let remoteTags = $state<Map<string, string> | null>(null);
+  let remoteTags = $state.raw<Map<string, string> | null>(null);
+  /** 已经开始读取远程标签的仓库与远程；隐藏期间换了仓库或远程，重新显示时再读。 */
+  let remoteFor: string | null = null;
   let remoteChecking = $state(false);
   let remoteError = $state<string | null>(null);
   let remoteToken = 0;
@@ -122,24 +131,31 @@
   let filterDisabledReason = $derived(
     counts.unpushed !== null ? undefined : remoteChecking ? `正在读取 ${remote} 上的标签，读完后才能按远程状态筛选` : `远程状态未知，无法按远程状态筛选：${remoteError ?? `无法确认 ${remote} 上的标签`}`,
   );
-  let visible = $derived(
-    tags.filter((tag) => {
-      if (!matchesTagFilter(tag, activeFilter, remoteTags)) return false;
-      const needle = query.trim().toLowerCase();
-      return (
-        !needle ||
-        tag.name.toLowerCase().includes(needle) ||
-        tag.targetOid.toLowerCase().startsWith(needle) ||
-        tag.message.toLowerCase().includes(needle) ||
-        (tag.commitSubject ?? "").toLowerCase().includes(needle)
-      );
-    }),
+  /** 搜索用的小写字段：只在标签列表变化时算一次，输入搜索词时不再逐条转小写。 */
+  let searchIndex = $derived(
+    tags.map((tag) => ({
+      oid: tag.targetOid.toLowerCase(),
+      text: `${tag.name}\u0000${tag.message}\u0000${tag.commitSubject ?? ""}`.toLowerCase(),
+    })),
   );
+  let needle = $derived(query.trim().toLowerCase());
+  let visible = $derived.by(() => {
+    if (!needle && activeFilter === "all") return tags;
+    const index = searchIndex;
+    return tags.filter((tag, position) => {
+      if (!matchesTagFilter(tag, activeFilter, remoteTags)) return false;
+      if (!needle) return true;
+      const entry = index[position];
+      return entry.oid.startsWith(needle) || entry.text.includes(needle);
+    });
+  });
+  /** 名称到列表位置：选中项、上一个标签与重名校验都按名查，不再每次线性扫描。 */
+  let tagPositions = $derived(new Map(tags.map((tag, position) => [tag.name, position])));
   let unpushedTags = $derived(remoteTags ? tags.filter((tag) => tagRemoteState(tag, remoteTags) === "unpushed") : []);
   /** 读取标签失败的原因，显示在左栏。 */
   let loadFailure = $state<string | null>(null);
   /** 批量推送：确认框、进度与结束汇报。 */
-  let confirmBatch = $state<TagRecord[] | null>(null);
+  let confirmBatch = $state.raw<TagRecord[] | null>(null);
   let batchProgress = $state<{ done: number; total: number } | null>(null);
   /** skipped：因用户取消登录而没有处理的标签。 */
   let batchReport = $state<{ ok: number; failed: { name: string; reason: string }[]; skipped: string[] } | null>(null);
@@ -148,7 +164,7 @@
   let nameTouched = false;
   let targetPreview = $state<{ tone: "loading" | "ok" | "error"; text: string; title?: string } | null>(null);
   let nameError = $derived(
-    layout === "pane" && name !== "" ? validateTagName(name, tags.map((tag) => tag.name)) : null,
+    layout === "pane" && name !== "" ? validateTagName(name, tagPositions.has(name) ? [name] : []) : null,
   );
   let headMissing = $derived(
     layout === "pane" && target.trim().toUpperCase() === "HEAD" && (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid),
@@ -171,6 +187,8 @@
       remoteNames = [];
       return;
     }
+    // 隐藏时不随每次仓库变化重读远程列表，重新显示时补读。
+    if (!active) return;
     let alive = true;
     void Promise.resolve(api.remoteState(repo, opened.generation, nextId()))
       .then((state) => {
@@ -198,8 +216,14 @@
 
   /** pane 布局：右侧详情跟随的标签名；不存在（被删、换仓库）时回落到列表第一项。 */
   let selectedName = $state<string | null>(null);
-  let selectedTag = $derived(tags.find((tag) => tag.name === selectedName) ?? visible[0] ?? null);
-  let selectedPrevious = $derived(selectedTag ? previousTag(tags, selectedTag.name) : null);
+  let selectedTag = $derived.by(() => {
+    const position = selectedName === null ? undefined : tagPositions.get(selectedName);
+    return (position === undefined ? null : tags[position]) ?? visible[0] ?? null;
+  });
+  let selectedPrevious = $derived.by(() => {
+    const position = selectedTag ? tagPositions.get(selectedTag.name) : undefined;
+    return position === undefined ? null : (tags[position + 1] ?? null);
+  });
 
   function tagTime(tag: TagRecord): number {
     return tag.taggedAt ?? tag.createdAt;
@@ -207,7 +231,7 @@
 
   // 列表行的相对时间：到下一次文字变化时刷新一次，不做固定间隔轮询。
   $effect(() => {
-    if (layout !== "pane") return;
+    if (layout !== "pane" || !active) return;
     const shownAt = now;
     let next = Infinity;
     for (const tag of tags) next = Math.min(next, nextRelativeTimeChange(tagTime(tag), shownAt));
@@ -295,22 +319,32 @@
     });
   }
 
+  // 重新显示时相对时间先对齐当前时刻，隐藏期间没有定时刷新。
   $effect(() => {
-    if (loaded?.key === `${opened.summary.path}:${opened.generation}` || readBlocked) return;
+    if (active) untrack(() => (now = Date.now()));
+  });
+
+  $effect(() => {
+    if (!active || loaded?.key === `${opened.summary.path}:${opened.generation}` || readBlocked) return;
     void loadTags();
   });
 
   // ls-remote 走网络，只跟仓库和远程走：打开时一次、推送后一次、手动刷新，不随 generation 重跑。
+  // 隐藏期间换了仓库或远程不读，重新显示时再读。
   $effect(() => {
-    void remoteKey;
+    const key = remoteKey;
+    if (!active) return;
     untrack(() => {
+      if (remoteFor === key) return;
+      remoteFor = key;
       remoteTags = null;
       remoteError = null;
       void loadRemoteTags();
     });
-    return () => {
-      remoteToken += 1;
-    };
+  });
+
+  $effect(() => () => {
+    remoteToken += 1;
   });
 
   async function loadRemoteTags() {
@@ -319,17 +353,24 @@
     remoteChecking = true;
     try {
       const listed = await api.tagRemoteState(opened.summary.path, remote);
-      if (token !== remoteToken || key !== remoteKey) return;
+      if (token !== remoteToken || key !== remoteKey) {
+        // 结果还没回来就换了仓库或远程（例如隐藏期间）：下次显示时重读，不卡在“检查中”。
+        if (token === remoteToken) remoteFor = null;
+        return;
+      }
       remoteTags = new Map(listed.map((tag) => [tag.name, tag.oid]));
       remoteError = null;
       remoteChecking = false;
     } catch (error) {
-      if (token !== remoteToken || key !== remoteKey) return;
+      if (token !== remoteToken || key !== remoteKey) {
+        if (token === remoteToken) remoteFor = null;
+        return;
+      }
       const failure = normalizeError(error);
       if (failure.code === "duplicate") {
         // 在途的那次可能早于刚完成的推送，或已被切换分区丢弃：不算失败，保持检查中。
         setTimeout(() => {
-          if (token === remoteToken) void loadRemoteTags();
+          if (token === remoteToken && key === remoteKey) void loadRemoteTags();
         }, REMOTE_BUSY_RETRY_MS);
         return;
       }
@@ -392,6 +433,15 @@
     onSnapshot(result.snapshot);
   }
 
+  /**
+   * 只读刷新：同一 generation 的快照宿主已有（或正由它自己的刷新读取），不再交回去，
+   * 免得宿主替换仓库状态并重读当前差异。更新的快照照常交回。
+   */
+  function applyRead(result: TagState) {
+    tags = result.tags;
+    if (result.snapshot.generation > opened.generation) onSnapshot(result.snapshot);
+  }
+
   async function loadTags() {
     const path = opened.summary.path;
     const key = `${path}:${opened.generation}`;
@@ -407,7 +457,7 @@
         throw error;
       }
     }, true);
-    if (result && opened.summary.path === path) apply(result);
+    if (result && opened.summary.path === path) applyRead(result);
   }
 
   async function create() {
@@ -1248,7 +1298,7 @@
               status={remoteStatus(tag)}
               {blocked}
               {writing}
-              {readBlocked}
+              readBlocked={readBlocked || !active}
               compareReason={compareReason(tag)}
               {copied}
               {nextId}

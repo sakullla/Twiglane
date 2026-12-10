@@ -1149,7 +1149,56 @@ describe("标签视图（pane 布局）", () => {
       expect(within(detail()).queryByText("a1.ts")).toBeNull();
     });
 
-    it("generation 变化后重读期间不能「加载更多」，追加页不会替换首页", async () => {
+    it("隐藏时不随仓库变化重读标签、远程与区间，重新显示时补读一次", async () => {
+      remoteState.mockResolvedValue({ generation: 3, remotes: [{ name: "origin", fetchUrl: "", pushUrl: null }], snapshot: opened.snapshot });
+      const { view } = mountPane();
+      await listReady();
+      await vi.waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
+      const counts = () => [tagState, tagRemoteState, remoteState, tagRange, compareFiles].map((mock) => mock.mock.calls.length);
+      const before = counts();
+
+      await view.rerender({ active: false });
+      for (const generation of [4, 5]) {
+        const moved = { ...opened.snapshot, generation, branch: { ...opened.snapshot.branch, headOid: String(generation).repeat(40) } };
+        await view.rerender({ opened: { ...opened, generation, snapshot: moved } });
+      }
+      await view.rerender({ opened: { ...opened, summary: { name: "other", path: "/other" }, generation: 6 } });
+      await tick();
+      await tick();
+      expect(counts(), "隐藏期间不发任何读取").toEqual(before);
+
+      await view.rerender({ active: true });
+      await vi.waitFor(() => expect(tagState.mock.lastCall?.slice(0, 2)).toEqual(["/other", 6]));
+      await vi.waitFor(() => expect(tagRemoteState.mock.lastCall).toEqual(["/other", "origin"]));
+      expect(tagState.mock.calls.length).toBe(before[0] + 1);
+      expect(tagRemoteState.mock.calls.length).toBe(before[1] + 1);
+    });
+
+    it("只读刷新拿到同一 generation 的快照时不交回宿主", async () => {
+      const { props, view } = mountPane();
+      await listReady();
+      expect(props.onSnapshot).not.toHaveBeenCalled();
+      const newer = { ...opened.snapshot, generation: 5 };
+      tagState.mockResolvedValue({ generation: 5, tags: [annotatedTag, lightweightTag], snapshot: newer });
+      await view.rerender({ opened: { ...opened, generation: 4, snapshot: { ...opened.snapshot, generation: 4 } } });
+      await vi.waitFor(() => expect(props.onSnapshot).toHaveBeenCalledWith(newer));
+    });
+
+    it("只有工作区变化（generation）时不重读区间与文件统计", async () => {
+      const { view } = mountPane();
+      await listReady();
+      await vi.waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
+      for (const generation of [4, 5, 6]) {
+        await view.rerender({ opened: { ...opened, generation, snapshot: { ...opened.snapshot, generation } } });
+        await vi.waitFor(() => expect(tagState.mock.lastCall?.[1]).toBe(generation));
+      }
+      await tick();
+      expect(tagRange).toHaveBeenCalledTimes(1);
+      expect(compareFiles).toHaveBeenCalledTimes(1);
+    });
+
+    it("HEAD 变化后重读期间不能「加载更多」，追加页不会替换首页", async () => {
       const head = "b".repeat(40);
       const base = "a".repeat(40);
       const first = [commit("1".repeat(40), "c1"), commit("2".repeat(40), "c2")];
@@ -1166,9 +1215,10 @@ describe("标签视图（pane 布局）", () => {
       const loadMore = () => within(detail()).getByRole("button", { name: /加载更多/ }) as HTMLButtonElement;
       await vi.waitFor(() => expect(loadMore().textContent).toContain("已显示 2 / 4"));
 
-      await view.rerender({ opened: { ...opened, generation: 4 } });
+      const moved = { ...opened.snapshot, generation: 4, branch: { ...opened.snapshot.branch, headOid: "c".repeat(40) } };
+      await view.rerender({ opened: { ...opened, generation: 4, snapshot: moved } });
       await vi.waitFor(() => expect(tagRange.mock.calls.some((call) => call[4] === 4 && call[3] === 0)).toBe(true));
-      // 旧数据仍显示，但正在按新 generation 重读：加载更多被禁用，点击也不发请求。
+      // 旧数据仍显示，但正在按新 HEAD 重读：加载更多被禁用，点击也不发请求。
       expect(loadMore().disabled).toBe(true);
       await fireEvent.click(loadMore());
       expect(tagRange.mock.calls.some((call) => call[3] === 2)).toBe(false);

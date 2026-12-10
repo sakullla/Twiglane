@@ -8,8 +8,8 @@ use crate::git::changes::is_signing_failure;
 use crate::git::command::{
     ancestor_command, check_tag_command, create_tag_command_with_sign, delete_remote_tag_command,
     delete_tag_command, history_log_command, ls_remote_tags_command, push_tag_command,
-    rev_list_count_command, rev_parse_command, status_command, tag_list_command, HistoryLog,
-    HISTORY_PAGE_SIZE, TAG_LIST_FIELDS,
+    rev_list_count_command, rev_parse_command, status_command, tag_list_command,
+    verify_ref_command, HistoryLog, HISTORY_PAGE_SIZE, TAG_LIST_FIELDS,
 };
 use crate::git::history::{parse_history_records, validate_oid};
 use crate::git::credential::{sync_auth_env, HttpCredential};
@@ -118,9 +118,10 @@ pub async fn create_tag_with_options(
     if checked.output.exit_code != 0 {
         return Err(AppError::new("tag_invalid", "标签名称无效，未创建标签。").with_generation(checked.generation));
     }
-    let current = load_tags(backend, &root, checked.generation, internal_request_id()).await?;
-    if current.tags.iter().any(|tag| tag.name == name) {
-        return Err(AppError::new("tag_duplicate", "已有同名标签，未再创建。").with_generation(current.generation));
+    let (exists, current_generation) =
+        tag_exists(backend, &root, name, checked.generation, internal_request_id()).await?;
+    if exists {
+        return Err(AppError::new("tag_duplicate", "已有同名标签，未再创建。").with_generation(current_generation));
     }
     let revision = format!("{target}^{{commit}}");
     let (program, args) = rev_parse_command(&git.path, &root, &revision);
@@ -131,7 +132,7 @@ pub async fn create_tag_with_options(
         internal_request_id(),
         program,
         args,
-        Some(current.generation),
+        Some(current_generation),
     )
     .await?;
     if verified.output.exit_code != 0 {
@@ -169,9 +170,9 @@ pub async fn delete_tag(
     let _guard = backend.actions.enter(action_key("tag", &repo_key(&root)))?;
     validate_tag_name(name)?;
     let git = require_git(backend).await?;
-    let current = load_tags(backend, &root, generation, request_id).await?;
-    if !current.tags.iter().any(|tag| tag.name == name) {
-        return Err(AppError::new("tag_missing", "这个标签已不存在，没有重复删除。").with_generation(current.generation));
+    let (exists, current_generation) = tag_exists(backend, &root, name, generation, request_id).await?;
+    if !exists {
+        return Err(AppError::new("tag_missing", "这个标签已不存在，没有重复删除。").with_generation(current_generation));
     }
     let (program, args) = delete_tag_command(&git.path, &root, name);
     let scheduled = run_git(
@@ -181,7 +182,7 @@ pub async fn delete_tag(
         internal_request_id(),
         program,
         args,
-        Some(current.generation),
+        Some(current_generation),
     )
     .await?;
     if scheduled.output.exit_code != 0 {
@@ -218,16 +219,16 @@ pub async fn push_tag_with_credential(
     validate_tag_name(name)?;
     validate_remote(remote)?;
     let git = require_git(backend).await?;
-    let current = load_tags(backend, &root, generation, request_id).await?;
-    if !current.tags.iter().any(|tag| tag.name == name) {
-        return Err(AppError::new("tag_missing", "这个标签已不存在，没有推送。").with_generation(current.generation));
+    let (exists, current_generation) = tag_exists(backend, &root, name, generation, request_id).await?;
+    if !exists {
+        return Err(AppError::new("tag_missing", "这个标签已不存在，没有推送。").with_generation(current_generation));
     }
     let (program, args) = push_tag_command(&git.path, &root, remote, name);
     let result = async {
         let scheduled = remote_write_repo_env(
             backend,
             &root,
-            current.generation,
+            current_generation,
             internal_request_id(),
             program,
             args,
@@ -300,12 +301,12 @@ pub async fn delete_remote_tag(
         }
         let mut next_generation = scheduled.generation;
         if delete_local {
-            let local_state = settle_read!(backend, &root, next_generation, |current| {
-                load_tags(backend, &root, current, internal_request_id()).await
+            let (exists, checked_generation) = settle_read!(backend, &root, next_generation, |current| {
+                tag_exists(backend, &root, name, current, internal_request_id()).await
             })
             .map_err(sync_readback)?;
-            next_generation = local_state.generation;
-            if local_state.tags.iter().any(|tag| tag.name == name) {
+            next_generation = checked_generation;
+            if exists {
                 let (del_program, del_args) = delete_tag_command(&git.path, &root, name);
                 let deleted = run_git(
                     backend,
@@ -340,6 +341,26 @@ pub async fn delete_remote_tag(
     }
     .await;
     settle_credential(backend, &root, credential, result).await
+}
+
+/// 只确认本地是否有这个标签：`show-ref --verify refs/tags/<name>`，不读整份列表与工作区状态。
+/// 按完整引用名判断，同名分支存在时也不会因 `refname:short` 变成 `tags/<name>` 而误判。
+async fn tag_exists(
+    backend: &Backend,
+    root: &Path,
+    name: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<(bool, u64), AppError> {
+    let git = require_git(backend).await?;
+    let reference = format!("refs/tags/{name}");
+    let (program, args) = verify_ref_command(&git.path, root, &reference);
+    let checked = run_git(backend, &repo_key(root), JobKind::Read, request_id, program, args, Some(generation)).await?;
+    match checked.output.exit_code {
+        0 => Ok((true, checked.generation)),
+        1 => Ok((false, checked.generation)),
+        _ => Err(tag_failure("tag_read_failed", &checked.output, checked.generation, "无法读取标签。")),
+    }
 }
 
 async fn load_tags(
@@ -377,14 +398,20 @@ async fn load_tags(
 /// 解析 `tag_list_command` 的输出：每条记录以 NUL 结尾（for-each-ref 还会在其后补一个换行）。
 fn parse_tags(bytes: &[u8]) -> Result<Vec<TagRecord>, AppError> {
     let text = String::from_utf8_lossy(bytes);
-    let mut tags = Vec::new();
+    let mut tags = Vec::with_capacity(bytes.iter().filter(|byte| **byte == 0).count());
     for record in text.split('\0') {
         let record = record.trim_start_matches(['\n', '\r']);
         if record.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = record.splitn(TAG_LIST_FIELDS, '\u{1f}').collect();
-        if fields.len() != TAG_LIST_FIELDS {
+        // 固定长度的字段槽：每条记录不再单独分配一个 Vec。
+        let mut fields = [""; TAG_LIST_FIELDS];
+        let mut count = 0;
+        for (slot, field) in fields.iter_mut().zip(record.splitn(TAG_LIST_FIELDS, '\u{1f}')) {
+            *slot = field;
+            count += 1;
+        }
+        if count != TAG_LIST_FIELDS {
             return Err(AppError::new("tag_parse", "无法解析标签列表，未修改仓库。"));
         }
         let annotated = fields[1] == "tag";
@@ -991,6 +1018,25 @@ mod tests {
             .await
             .unwrap();
         assert!(deleted.tags.is_empty());
+
+        // 同名分支存在时 refname:short 会变成 tags/<name>；存在性按完整引用名判断，重名与删除都不误判。
+        git(&repo, &["branch", "shared"]);
+        let shared = create_tag(&backend, &repo.to_string_lossy(), "shared", "HEAD", "", deleted.generation, 16)
+            .await
+            .unwrap();
+        let duplicate = create_tag(&backend, &repo.to_string_lossy(), "shared", "HEAD", "", shared.generation, 17)
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code, "tag_duplicate");
+        let missing = delete_tag(&backend, &repo.to_string_lossy(), "absent", true, shared.generation, 18)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "tag_missing");
+        let deleted = delete_tag(&backend, &repo.to_string_lossy(), "shared", true, shared.generation, 19)
+            .await
+            .unwrap();
+        assert!(deleted.tags.is_empty());
+        git(&repo, &["show-ref", "--verify", "refs/heads/shared"]);
         assert!(tag_state(&backend, &repo.to_string_lossy(), deleted.generation, 6)
             .await
             .unwrap()

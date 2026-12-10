@@ -1302,7 +1302,7 @@ pub fn push_branch_to_command(
 
 /// 标签列表字段（以 `\u{1f}` 分隔，每条记录以 NUL 结尾，正文可能多行）：
 /// 名称、对象类型、对象、解引用对象、打标签人、打标签时间、创建时间、标题、
-/// 目标提交标题（轻量/附注两种取法）、目标提交作者（两种）、目标提交时间（两种）、签名、正文。
+/// 目标提交标题（轻量/附注两种取法）、目标提交作者（两种）、目标提交时间（两种）、是否签名（有签名为 `1`）、正文。
 /// 正文放最后，按字段数切分时即使正文里含分隔符也不会错位。
 pub const TAG_LIST_FIELDS: usize = 15;
 
@@ -1322,7 +1322,8 @@ pub fn tag_list_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
         "%(*authorname)",
         "%(committerdate:unix)",
         "%(*committerdate:unix)",
-        "%(contents:signature)",
+        // 只需要知道有没有签名：输出标记而不是整段签名块，长列表不必搬运数百字节的 PGP/SSH 签名。
+        "%(if)%(contents:signature)%(then)1%(end)",
         "%(contents:body)",
     ]
     .join("\u{1f}")

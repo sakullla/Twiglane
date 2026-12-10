@@ -5,7 +5,8 @@
 //!
 //! 全部只读、限量、绝不自动 fetch：单项失败只把该项标为未知，其他项照常返回。
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -273,15 +274,48 @@ pub fn parse_worktree_list(text: &str) -> Vec<WorktreeEntry> {
     entries
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canonical) = dunce::canonicalize(current) {
+            let mut resolved = canonical;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                cursor = current.parent();
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 /// 用于去重与归属比对的路径身份：Windows 上大小写与分隔符都不参与判定。
 fn path_key(path: &Path) -> String {
     #[cfg(windows)]
     {
-        path.to_string_lossy().replace('\\', "/").to_lowercase()
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        repo_key(path)
+        let key = repo_key(path);
+        if key.len() > 1 {
+            key.trim_end_matches('/').to_string()
+        } else {
+            key
+        }
     }
 }
 
@@ -361,13 +395,29 @@ async fn worktree_overview_with(
     let git = require_git(backend).await?;
     let now = crate::state::now_ms();
     let mut items: Vec<WorktreeItem> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_index: HashMap<String, usize> = HashMap::new();
+    // 目录缺失的最近项若排在主仓库前面，先记为待确认占位；后续主仓库权威枚举命中同一路径时覆盖为真实 linked/main_path/locked/prunable。
+    let mut provisional_missing: HashSet<String> = HashSet::new();
     let mut recent_keys: HashSet<String> = HashSet::new();
     let mut status_budget = max_status;
     let mut list_budget = max_enumerate;
     // 同一主仓库（common dir）只枚举一次：最近列表里主仓库与它的附属工作区常常同时在场，
     // 各起一次 `git worktree list` 只是把同一份结果重复 spawn。
     let mut listed = HashSet::new();
+
+    let push_if_absent = |items: &mut Vec<WorktreeItem>,
+                          seen_index: &mut HashMap<String, usize>,
+                          key: String,
+                          item: WorktreeItem|
+     -> bool {
+        if let Entry::Vacant(slot) = seen_index.entry(key) {
+            slot.insert(items.len());
+            items.push(item);
+            true
+        } else {
+            false
+        }
+    };
 
     for raw in paths.iter().take(MAX_HEADS) {
         let raw = raw.trim();
@@ -386,26 +436,27 @@ async fn worktree_overview_with(
                 item.missing = true;
                 item.status = "missing".to_string();
                 item.note = "路径无效，无法读取这个工作区。".to_string();
-                if seen.insert(path_key(Path::new(raw))) {
-                    items.push(item);
-                }
+                push_if_absent(&mut items, &mut seen_index, path_key(Path::new(raw)), item);
                 continue;
             }
         };
         let root = match canonical_existing(&input) {
             Ok(root) => root,
             Err(error) => {
+                let best = canonicalize_best_effort(&input);
+                let key = path_key(&best);
+                recent_keys.insert(key.clone());
                 let mut item = blank_item(raw.to_string(), None);
                 item.missing = true;
                 item.status = "missing".to_string();
                 item.note = note_from(&error);
-                if seen.insert(path_key(Path::new(raw))) {
-                    items.push(item);
+                if push_if_absent(&mut items, &mut seen_index, key.clone(), item) {
+                    provisional_missing.insert(key);
                 }
                 continue;
             }
         };
-        if seen.contains(&path_key(&root)) {
+        if seen_index.contains_key(&path_key(&root)) {
             continue;
         }
         let Some(git_dir) = resolve_git_dir(&root) else {
@@ -413,9 +464,7 @@ async fn worktree_overview_with(
             item.missing = true;
             item.status = "missing".to_string();
             item.note = "目录已存在，但不再是 Git 仓库。".to_string();
-            if seen.insert(path_key(&root)) {
-                items.push(item);
-            }
+            push_if_absent(&mut items, &mut seen_index, path_key(&root), item);
             continue;
         };
         let main = linked_main(&root, &git_dir).unwrap_or_else(|| root.clone());
@@ -428,9 +477,7 @@ async fn worktree_overview_with(
         if list_budget == 0 {
             let mut item = blank_item(repo_key(&root), Some(main_path.clone()));
             item.note = format!("本次最多枚举 {max_enumerate} 个主仓库的工作区，这一项没有读取。");
-            if seen.insert(path_key(&root)) {
-                items.push(item);
-            }
+            push_if_absent(&mut items, &mut seen_index, path_key(&root), item);
             continue;
         }
         list_budget -= 1;
@@ -456,26 +503,20 @@ async fn worktree_overview_with(
                 } else {
                     redact_error_text(String::from_utf8_lossy(&scheduled.output.stderr).trim())
                 };
-                if seen.insert(path_key(&root)) {
-                    items.push(item);
-                }
+                push_if_absent(&mut items, &mut seen_index, path_key(&root), item);
                 continue;
             }
             Err(error) => {
                 let mut item = blank_item(repo_key(&root), Some(main_path.clone()));
                 item.note = note_from(&error);
-                if seen.insert(path_key(&root)) {
-                    items.push(item);
-                }
+                push_if_absent(&mut items, &mut seen_index, path_key(&root), item);
                 continue;
             }
         };
         if entries.is_empty() {
             let mut item = blank_item(repo_key(&root), Some(main_path.clone()));
             item.note = "Git 没有列出这个仓库的工作区。".to_string();
-            if seen.insert(path_key(&root)) {
-                items.push(item);
-            }
+            push_if_absent(&mut items, &mut seen_index, path_key(&root), item);
             continue;
         }
         listed.insert(main_key.clone());
@@ -486,12 +527,19 @@ async fn worktree_overview_with(
             } else {
                 root.join(entry.path)
             };
-            let canonical = dunce::canonicalize(&path).unwrap_or(path);
+            let canonical = canonicalize_best_effort(&path);
             let key = path_key(&canonical);
             let linked = main_key != key;
-            if !seen.insert(key) {
-                continue;
-            }
+            let replace_at = match seen_index.get(&key).copied() {
+                Some(index) => {
+                    if provisional_missing.remove(&key) {
+                        Some(index)
+                    } else {
+                        continue;
+                    }
+                }
+                None => None,
+            };
             let mut item = blank_item(repo_key(&canonical), Some(main_path.clone()));
             item.linked = linked;
             item.locked = entry.locked;
@@ -505,24 +553,26 @@ async fn worktree_overview_with(
             if entry.bare {
                 item.status = "unknown".to_string();
                 item.note = "裸仓库没有工作区，读不到未提交状态。".to_string();
-                items.push(item);
-                continue;
-            }
-            if entry.prunable || !canonical.is_dir() {
+            } else if entry.prunable || !canonical.is_dir() {
                 item.missing = true;
                 item.status = "missing".to_string();
-                item.note = "目录已不存在（Git 把这个工作区标记为可清理）。".to_string();
-                items.push(item);
-                continue;
-            }
-            if status_budget == 0 {
+                item.note = if entry.locked {
+                    "目录已不存在，且该工作区已锁定（git worktree lock），清理与删除都会被拒绝。".to_string()
+                } else {
+                    "目录已不存在（Git 把这个工作区标记为可清理）。".to_string()
+                };
+            } else if status_budget == 0 {
                 item.note = format!("本次最多读取 {max_status} 个工作区的状态，这一项没有读取。");
-                items.push(item);
-                continue;
+            } else {
+                status_budget -= 1;
+                item.status = "pending".to_string();
             }
-            status_budget -= 1;
-            item.status = "pending".to_string();
-            items.push(item);
+            if let Some(index) = replace_at {
+                items[index] = item;
+            } else {
+                seen_index.insert(key, items.len());
+                items.push(item);
+            }
         }
     }
 
@@ -539,7 +589,10 @@ async fn worktree_overview_with(
     }
 
     for item in &mut items {
-        if recent_keys.contains(&path_key(Path::new(&item.path))) {
+        let item_path = Path::new(&item.path);
+        if recent_keys.contains(&path_key(item_path))
+            || recent_keys.contains(&path_key(&canonicalize_best_effort(item_path)))
+        {
             item.recent = true;
         }
     }
@@ -1050,5 +1103,77 @@ mod overview_tests {
         assert_eq!(blocked.status, "unknown");
         assert_eq!(blocked.checked_at_ms, None);
         assert!(blocked.note.contains("最多枚举 1 个"), "{}", blocked.note);
+    }
+
+    /// 缺失附属 worktree 在最近列表中排在主仓库前面时，仍应合并主仓库权威枚举的 linked/main_path/locked/prunable。
+    #[tokio::test]
+    async fn preserves_authoritative_missing_worktree_metadata_when_listed_before_main() {
+        let fixture = crate::test_support::git_fixture("overview-missing-before-main");
+        let backend = fixture.backend();
+        let main = base_repo(&fixture);
+        let missing_wt = fixture.path().join("wt-missing");
+        let locked_missing_wt = fixture.path().join("wt-locked-missing");
+        git(&main, &["worktree", "add", "-b", "feat-missing", repo_key(&missing_wt).as_str()]);
+        git(&main, &["worktree", "add", "-b", "feat-locked", repo_key(&locked_missing_wt).as_str()]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "removable disk",
+                repo_key(&locked_missing_wt).as_str(),
+            ],
+        );
+
+        let missing_key = repo_key(&canonical_existing(&missing_wt).unwrap());
+        let locked_key = repo_key(&canonical_existing(&locked_missing_wt).unwrap());
+        let main_key = repo_key(&canonical_existing(&main).unwrap());
+
+        fs::remove_dir_all(&missing_wt).unwrap();
+        fs::remove_dir_all(&locked_missing_wt).unwrap();
+
+        // 刻意把缺失的附属 worktree 放在主仓库前面，模拟用户刚删目录后 recent 顶部仍是该工作区。
+        let overview = worktree_overview(
+            &backend,
+            &[missing_key.clone(), locked_key.clone(), main_key.clone()],
+            10,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(overview.items.len(), 3, "{:?}", overview.items);
+
+        let missing_item = item_at(&overview, &missing_wt);
+        assert!(missing_item.missing);
+        assert_eq!(missing_item.status, "missing");
+        assert!(missing_item.linked);
+        assert!(missing_item.recent);
+        assert!(missing_item.prunable);
+        assert!(!missing_item.locked);
+        assert_eq!(missing_item.branch.as_deref(), Some("feat-missing"));
+        assert_eq!(
+            missing_item
+                .main_path
+                .as_deref()
+                .map(|path| path_key(Path::new(path))),
+            Some(path_key(&canonical_existing(&main).unwrap()))
+        );
+
+        let locked_item = item_at(&overview, &locked_missing_wt);
+        assert!(locked_item.missing);
+        assert_eq!(locked_item.status, "missing");
+        assert!(locked_item.linked);
+        assert!(locked_item.recent);
+        assert!(locked_item.locked);
+        assert_eq!(locked_item.lock_reason.as_deref(), Some("removable disk"));
+        assert_eq!(locked_item.branch.as_deref(), Some("feat-locked"));
+        assert_eq!(
+            locked_item
+                .main_path
+                .as_deref()
+                .map(|path| path_key(Path::new(path))),
+            Some(path_key(&canonical_existing(&main).unwrap()))
+        );
     }
 }

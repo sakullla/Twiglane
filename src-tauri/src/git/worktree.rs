@@ -70,7 +70,7 @@ pub async fn remove_worktree_with_main(
                 std::fs::symlink_metadata(&input),
                 Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound
             ) {
-                remove_missing_worktree(backend, &input, path, force, request_id, main_path).await
+                remove_missing_worktree(backend, &input, path, request_id, main_path).await
             } else {
                 Err(error)
             }
@@ -133,7 +133,6 @@ async fn remove_missing_worktree(
     backend: &Backend,
     input: &Path,
     raw_path: &str,
-    force: bool,
     request_id: u64,
     main_path: Option<&str>,
 ) -> Result<Vec<RecentRepo>, AppError> {
@@ -199,9 +198,22 @@ async fn remove_missing_worktree(
                 "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
             ));
         }
+        // 写锁内复核目录仍缺失：若在拿锁前目录重新出现，绝不走空工作区路径，也不带 --force。
+        if !matches!(
+            std::fs::symlink_metadata(&matched.path),
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound
+        ) || !matches!(
+            std::fs::symlink_metadata(input),
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Err(AppError::new(
+                "worktree_exists",
+                "目标工作区目录现已存在，请刷新列表后按常规工作区重新确认删除。",
+            ));
+        }
         let removed = run_spec(
             &mut guard,
-            worktree_remove_command(&git.path, &main, None, &matched.path, force),
+            worktree_remove_command(&git.path, &main, None, &matched.path, false),
             true,
             false,
         )
@@ -1180,5 +1192,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(main_err.code, "not_worktree");
         assert!(main.join("a.txt").exists());
+
+        // If the directory reappeared on disk before acquiring the write lock,
+        // remove_missing_worktree refuses with worktree_exists without touching files.
+        let existing_wt = fixture.path().join("wt-still-exists");
+        git(&main, &["worktree", "add", "-b", "feat-exists", repo_key(&existing_wt).as_str()]);
+        fs::write(existing_wt.join("dirty.txt"), "keep\n").unwrap();
+        let existing_key = repo_key(&canonical_existing(&existing_wt).unwrap());
+        let exists_err = remove_missing_worktree(
+            &backend,
+            Path::new(&existing_key),
+            &existing_key,
+            5,
+            Some(&main_key),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(exists_err.code, "worktree_exists");
+        assert!(existing_wt.join("dirty.txt").exists());
     }
 }

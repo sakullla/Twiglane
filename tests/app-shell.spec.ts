@@ -113,6 +113,7 @@ const mocks = vi.hoisted(() => ({
   forgetRecent: vi.fn(),
   repoHeads: vi.fn(),
   worktreeOverview: vi.fn(),
+  linkedWorktreeOverview: vi.fn(),
   removeWorktree: vi.fn(),
   worktreeBranchPlan: vi.fn(),
   removeWorktreeWithBranches: vi.fn(),
@@ -952,6 +953,7 @@ beforeEach(() => {
   });
   // 总览默认没有额外项：用例按需覆盖，没配 heads 的行仍显示「状态未知」。
   mocks.worktreeOverview.mockResolvedValue({ items: [], checkedAtMs: 1_700_000_000_000 });
+  mocks.linkedWorktreeOverview.mockResolvedValue({ items: [], checkedAtMs: 1_700_000_000_000 });
   mocks.measureProbe.mockResolvedValue({ enabled: false, elapsedMs: 0, script: null });
   mocks.mergePreview.mockImplementation(async (_path: string, source: string, target: string | null) => ({
     generation: 5,
@@ -3619,6 +3621,182 @@ describe("应用外壳", () => {
       await fireEvent.click(within(confirm).getByRole("button", { name: "删除空工作区" }));
       await waitFor(() => expect(confirm.textContent).toContain("该工作区已被锁定"));
       expect(screen.queryByRole("dialog", { name: "强制删除工作区" })).toBeNull();
+    });
+
+    it("R7：同 SSH 主机双仓隔离——打开 A 仓时拒绝清理/删除 B 仓的空 worktree，打开同一仓时允许清理并持久化移除远端最近记录", async () => {
+      const repoA = "ssh://host-a/srv/repo-a";
+      const repoAWt = "ssh://host-a/srv/repo-a-wt";
+      const repoB = "ssh://host-a/srv/repo-b";
+      const repoBWt = "ssh://host-a/srv/repo-b-wt";
+      const remoteWtItem = (overrides: Record<string, unknown> & { path: string; mainPath: string }) => ({
+        branch: null,
+        detached: null,
+        missing: false,
+        linked: false,
+        locked: false,
+        recent: false,
+        dirty: null,
+        changed: null,
+        staged: null,
+        unstaged: null,
+        untracked: null,
+        conflicted: null,
+        upstream: null,
+        ahead: null,
+        behind: null,
+        liveRemoteChecked: false,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+        status: "ready",
+        note: "",
+        checkedAtMs: 1_700_000_000_000,
+        ...overrides,
+      });
+
+      mocks.remoteTargets.mockResolvedValue([
+        {
+          targetId: "host-a",
+          targetRevision: "a".repeat(64),
+          name: "构建主机 A",
+          host: "builder-a.example",
+          user: "dev",
+          port: 22,
+          authMethod: "key",
+          defaultPath: "/srv/repo-b",
+        },
+      ]);
+      useRecent([
+        { name: "repo-b", path: repoB, openedAtMs: 3, host: "构建主机 A", remotePath: "/srv/repo-b" } as never,
+        { name: "repo-a", path: repoA, openedAtMs: 2, host: "构建主机 A", remotePath: "/srv/repo-a" } as never,
+        { name: "repo-a-wt", path: repoAWt, openedAtMs: 1, host: "构建主机 A", remotePath: "/srv/repo-a-wt" } as never,
+      ]);
+
+      const openedB = {
+        summary: { name: "repo-b", path: repoB, host: "构建主机 A", remotePath: "/srv/repo-b" },
+        generation: 5,
+        snapshot: { ...snapshot, generation: 5 },
+        draft: "",
+        watchDegraded: false,
+      };
+      const openedA = {
+        summary: { name: "repo-a", path: repoA, host: "构建主机 A", remotePath: "/srv/repo-a" },
+        generation: 9,
+        snapshot: { ...snapshot, generation: 9 },
+        draft: "",
+        watchDegraded: false,
+      };
+
+      mocks.openRemoteRepository.mockResolvedValueOnce({
+        kind: "opened",
+        repository: openedB,
+        key: repoB,
+        host: "构建主机 A",
+        path: "/srv/repo-b",
+        pending: null,
+        reviewId: null,
+      });
+      mocks.openRepository.mockResolvedValueOnce(openedA);
+      mocks.remoteRepositoryState.mockImplementation((key: string) => ({
+        key,
+        host: "构建主机 A",
+        path: key === repoA ? "/srv/repo-a" : "/srv/repo-b",
+        pending: false,
+        reviewId: null,
+        connected: true,
+      }));
+      mocks.linkedWorktreeOverview.mockImplementation(async (anchor: string) => {
+        if (anchor === repoB) {
+          return {
+            checkedAtMs: 1_700_000_000_000,
+            items: [
+              remoteWtItem({ path: repoB, mainPath: repoB, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+              remoteWtItem({ path: repoBWt, mainPath: repoB, branch: "feat/b-gone", linked: true, missing: true, recent: false, status: "missing", checkedAtMs: null }),
+            ],
+          };
+        }
+        return {
+          checkedAtMs: 1_700_000_001_000,
+          items: [
+            remoteWtItem({ path: repoA, mainPath: repoA, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+            remoteWtItem({ path: repoAWt, mainPath: repoA, branch: "feat/a-gone", linked: true, missing: true, recent: true, status: "missing", checkedAtMs: null }),
+          ],
+        };
+      });
+
+      render(App);
+      // 先打开同主机 B 仓并读取一次切换器总览，使 B 仓及其缺失 worktree 落入切换器缓存。
+      await fireEvent.click(await screen.findByRole("button", { name: /打开远端仓库/ }));
+      const openDialog = await screen.findByRole("dialog", { name: "打开远端仓库" });
+      await within(openDialog).findByRole("option", { name: /构建主机 A/ });
+      await fireEvent.click(within(openDialog).getByRole("button", { name: "打开仓库" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: /^当前仓库 repo-b/ })).toBeTruthy());
+
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-b/ }));
+      await screen.findByRole("button", { name: "删除空工作区 repo-b-wt" });
+
+      // 切换到同主机的 A 仓。
+      const optionA = document.querySelector<HTMLElement>(`[data-worktree-path="${repoA}"]`)!;
+      await fireEvent.click(optionA);
+      await waitFor(() => expect(screen.getByRole("button", { name: /^当前仓库 repo-a/ })).toBeTruthy());
+
+      // 当前打开 A 仓时，尝试单独删除同主机 B 仓的空 worktree：必须拒绝，绝不对 A 仓调 worktreePrunePreview。
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      await screen.findByRole("button", { name: "删除空工作区 repo-a-wt" });
+      await fireEvent.click(await screen.findByRole("button", { name: "删除空工作区 repo-b-wt" }));
+      const refusedSingle = await screen.findByRole("dialog", { name: "删除空工作区" });
+      expect(refusedSingle.textContent).toContain("请先打开这台 SSH 主机上的同一仓库");
+      expect(within(refusedSingle).getByRole("button", { name: "删除空工作区" }).hasAttribute("disabled")).toBe(true);
+      expect(mocks.worktreePrunePreview).not.toHaveBeenCalled();
+      expect(mocks.worktreePrune).not.toHaveBeenCalled();
+      await fireEvent.click(within(refusedSingle).getByRole("button", { name: "取消" }));
+
+      // 当前打开 A 仓时，尝试点击同主机 B 仓分组头的批量清理：同样拒绝，绝不对 A 仓发起预览或清理。
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      const pruneB = await waitFor(() => {
+        const found = document.querySelector<HTMLButtonElement>(`[data-group-prune="${repoB}"]`);
+        if (!found) throw new Error("B group prune button not rendered");
+        return found;
+      });
+      await fireEvent.click(pruneB);
+      const refusedBatch = await screen.findByRole("dialog", { name: "清理失效工作区" });
+      expect(refusedBatch.textContent).toContain("请先打开这台 SSH 主机上的同一仓库");
+      expect(mocks.worktreePrunePreview).not.toHaveBeenCalled();
+      expect(mocks.worktreePrune).not.toHaveBeenCalled();
+      await fireEvent.click(within(refusedBatch).getByRole("button", { name: "取消" }));
+
+      // 对当前已打开的 A 仓分组头执行清理：正常预览、执行清理，并 best-effort 调 api.forgetRecent 清理远端持久化最近记录。
+      mocks.worktreePrunePreview.mockResolvedValueOnce({
+        generation: 9,
+        entries: [{ path: "/srv/repo-a-wt", reason: "gitdir file points to non-existent location" }],
+        note: "发现 1 条失效工作区记录。",
+      });
+      mocks.worktreePrune.mockResolvedValueOnce({
+        generation: 10,
+        pruned: [{ path: "/srv/repo-a-wt", reason: "gitdir file points to non-existent location" }],
+        note: "已清理 1 条失效工作区记录。",
+      });
+      mocks.forgetRecent.mockResolvedValueOnce([
+        { name: "repo-b", path: repoB, openedAtMs: 3, host: "构建主机 A", remotePath: "/srv/repo-b" },
+        { name: "repo-a", path: repoA, openedAtMs: 2, host: "构建主机 A", remotePath: "/srv/repo-a" },
+      ]);
+
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      const pruneA = await waitFor(() => {
+        const found = document.querySelector<HTMLButtonElement>(`[data-group-prune="${repoA}"]`);
+        if (!found) throw new Error("A group prune button not rendered");
+        return found;
+      });
+      await fireEvent.click(pruneA);
+      const pruneDialog = await screen.findByRole("dialog", { name: "清理失效工作区" });
+      await waitFor(() => expect(within(pruneDialog).getByRole("button", { name: "清理 1 条失效记录" }).hasAttribute("disabled")).toBe(false));
+      expect(mocks.worktreePrunePreview).toHaveBeenCalledWith(repoA, 9, expect.any(Number));
+
+      const linkedCallsBefore = mocks.linkedWorktreeOverview.mock.calls.length;
+      await fireEvent.click(within(pruneDialog).getByRole("button", { name: "清理 1 条失效记录" }));
+      expect(mocks.worktreePrune).toHaveBeenCalledWith(repoA, 9, expect.any(Number));
+      await waitFor(() => expect(mocks.forgetRecent).toHaveBeenCalledWith(repoAWt));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "清理失效工作区" })).toBeNull());
+      await waitFor(() => expect(mocks.linkedWorktreeOverview.mock.calls.length).toBeGreaterThan(linkedCallsBefore));
     });
   });
 

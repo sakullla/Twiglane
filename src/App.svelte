@@ -231,7 +231,11 @@
   import { checkoutKey, projectLocationRepo, projectMemberForCheckout, projectRepos, withoutProjectLocation, type Projects, type WorkspaceCheckout, type WorkspacePreview, type WorkspaceRepository } from "./lib/workspaces";
   import { CheckoutContexts } from "./lib/checkout-context";
   import { baseName, normalizeRepoPath } from "./lib/recent";
-  import RepoSwitcher, { evictWorktreeCache, refreshWorktreeOverviewCache } from "./lib/components/RepoSwitcher.svelte";
+  import RepoSwitcher, {
+    evictWorktreeCache,
+    isSameOpenedRemoteRepo,
+    refreshWorktreeOverviewCache,
+  } from "./lib/components/RepoSwitcher.svelte";
   import ScopeModal from "./lib/components/ScopeModal.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import StashModal from "./lib/components/StashModal.svelte";
@@ -6682,7 +6686,7 @@
     if (isRemoteRepositoryKey(mainPath)) {
       const current = opened;
       const anchor = current?.summary.path;
-      if (!current || !anchor || parseRemoteRepositoryKey(anchor)?.hostId !== parseRemoteRepositoryKey(mainPath)?.hostId) {
+      if (!current || !anchor || !isSameOpenedRemoteRepo(anchor, mainPath, mainPath)) {
         worktreePrune = {
           mainPath,
           repoName,
@@ -6714,6 +6718,13 @@
   async function confirmPruneWorktrees() {
     const current = worktreePrune;
     if (!current || current.busy || current.loading || !current.preview || current.preview.entries.length === 0) return;
+    if (
+      isRemoteRepositoryKey(current.mainPath)
+      && (!opened || normalizeRepoPath(opened.summary.path) !== normalizeRepoPath(current.mainPath))
+    ) {
+      worktreePrune = { ...current, busy: false, error: "当前打开的远端仓库已切换，请重新预览后再清理。" };
+      return;
+    }
     worktreePrune = { ...current, busy: true, error: null };
     try {
       const result = await api.worktreePrune(current.mainPath, current.preview.generation, nextId());
@@ -6727,16 +6738,30 @@
           : entry.path,
       );
       const prunedKeys = new Set(prunedPaths.map((path) => normalizeRepoPath(path)));
-      const staleRecents = recent.filter((item) => prunedKeys.has(normalizeRepoPath(item.path))).map((item) => item.path);
+      const staleRecents = recent
+        .filter((item) =>
+          prunedKeys.has(normalizeRepoPath(item.path))
+          && (!opened || normalizeRepoPath(item.path) !== normalizeRepoPath(opened.summary.path)),
+        )
+        .map((item) => item.path);
       for (const path of staleRecents) {
-        if (!isRemoteRepositoryKey(path)) {
+        if (isRemoteRepositoryKey(path)) {
+          try {
+            const updated = await api.forgetRecent(path);
+            if (Array.isArray(updated)) {
+              recent = updated;
+            } else {
+              recent = recent.filter((item) => item.path !== path);
+            }
+          } catch {
+            recent = recent.filter((item) => item.path !== path);
+          }
+        } else {
           try {
             replaceLocalRecents(await api.forgetRecent(path));
           } catch {
             // ignore best-effort recent cleanup
           }
-        } else {
-          recent = recent.filter((item) => item.path !== path);
         }
       }
       worktreePrune = null;
@@ -6772,7 +6797,15 @@
     }
     const current = opened;
     const anchor = current?.summary.path;
-    if (!current || !anchor || parseRemoteRepositoryKey(anchor)?.hostId !== target.hostId) {
+    const sameHost = Boolean(current && anchor && parseRemoteRepositoryKey(anchor)?.hostId === target.hostId);
+    const sameRepo = Boolean(
+      current && anchor && (
+        head.missing || head.mainPath
+          ? isSameOpenedRemoteRepo(anchor, repo.path, head.mainPath)
+          : sameHost
+      ),
+    );
+    if (!current || !anchor || !sameRepo) {
       worktreeRemoval = {
         repo,
         head,
@@ -6786,7 +6819,7 @@
       return;
     }
     if (head.missing) {
-      askPruneWorktrees(anchor, head.mainPath ? baseName(head.mainPath) : repo.name);
+      askPruneWorktrees(head.mainPath ?? anchor, head.mainPath ? baseName(head.mainPath) : repo.name);
       return;
     }
     worktreeRemoval = { repo, head, force: false, busy: false, error: null, plan: null, dropBranch: false, dropRemote: false };

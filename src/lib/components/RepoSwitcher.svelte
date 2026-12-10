@@ -1,7 +1,7 @@
 <script module lang="ts">
   import { api } from "../api";
   import { authoritativeMains, normalizeRepoPath } from "../recent";
-  import { isRemoteRepositoryKey } from "../remote-worktree";
+  import { isRemoteRepositoryKey, parseRemoteRepositoryKey } from "../remote-worktree";
   import type { RepoHead, WorktreeItem, WorktreeOverview } from "../types";
 
   // A close/reopen may overlap the same disk read, including when switching projects.
@@ -90,6 +90,31 @@
     // 未确认的缓存项留在原处，但只算过期结果。
     for (const key of confirmedItems) if (!answered.has(key)) confirmedItems.delete(key);
     for (const key of answered) confirmedItems.add(key);
+  }
+
+  /**
+   * 核对远端目标工作区（或其主仓库）是否与当前已打开的远端仓库 anchor 属于同一仓库：
+   * 不允许仅凭 hostId 放行，避免同 SSH 主机下把 B 仓的清理/删除误作用到已打开的 A 仓。
+   */
+  export function isSameOpenedRemoteRepo(
+    anchor: string,
+    targetPath: string,
+    targetMainPath?: string | null,
+  ): boolean {
+    const anchorRemote = parseRemoteRepositoryKey(anchor);
+    const targetRemote = parseRemoteRepositoryKey(targetPath);
+    if (!anchorRemote || !targetRemote || anchorRemote.hostId !== targetRemote.hostId) {
+      return false;
+    }
+    const anchorKey = normalizeRepoPath(anchor);
+    const targetKey = normalizeRepoPath(targetPath);
+    if (targetKey === anchorKey) return true;
+    const anchorItem = knownItems.get(anchorKey);
+    const anchorMainKey = anchorItem?.mainPath ? normalizeRepoPath(anchorItem.mainPath) : anchorKey;
+    const resolvedTargetMain = targetMainPath ?? knownItems.get(targetKey)?.mainPath ?? null;
+    if (!resolvedTargetMain) return false;
+    const targetMainKey = normalizeRepoPath(resolvedTargetMain);
+    return targetMainKey === anchorKey || (anchorItem?.mainPath != null && targetMainKey === anchorMainKey);
   }
 
   /** 删除或清理 worktree 后立刻逐出缓存条目，避免重开切换器时闪现旧记录。 */

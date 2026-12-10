@@ -598,6 +598,12 @@
     return head.branch || head.detached || head.missing || head.worktree ? head : null;
   }
 
+  /** 仅在锁定工作区时追加第 4 参 `true`，未锁定行保持 3 参契约。 */
+  function openRowContextMenu(row: WorktreeRow, point: { x: number; y: number }) {
+    if (row.locked) onContextMenu(asRepo(row), point, contextHead(row), true);
+    else onContextMenu(asRepo(row), point, contextHead(row));
+  }
+
   /** 行上的完整状态句：给读屏和提示用，视觉上只留紧凑徽标。 */
   function statusSentence(row: WorktreeRow): string {
     const parts: string[] = [];
@@ -645,7 +651,7 @@
   }}
   onItemContextMenu={(index, point) => {
     const row = selectable[index];
-    if (row) onContextMenu(asRepo(row), point, contextHead(row), row.locked);
+    if (row) openRowContextMenu(row, point);
   }}
   {onClose}
 >
@@ -752,7 +758,7 @@
                   oncontextmenu={(event) => {
                     event.preventDefault();
                     setActive(viewIndex);
-                    onContextMenu(asRepo(view), { x: event.clientX, y: event.clientY }, contextHead(view), view.locked);
+                    openRowContextMenu(view, { x: event.clientX, y: event.clientY });
                   }}
                   onkeydown={() => {}}
                 >

@@ -816,6 +816,9 @@ describe("UI/UX 交互与视觉细节", () => {
           onFetch: vi.fn(),
           onPull: vi.fn(),
           onPush: vi.fn(),
+          onLoadPending: vi.fn(),
+          forcePushAvailable: true,
+          onForcePush: vi.fn(),
           onRemote: vi.fn(),
           onTheme,
           onSettings: vi.fn(),
@@ -856,24 +859,25 @@ describe("UI/UX 交互与视觉细节", () => {
       const branchBtn = screen.getByRole("button", { name: /当前分支 main/ });
       expect(branchBtn.getAttribute("title")).toContain(`${MODIFIER_LABEL} ⇧ B`);
 
-      // 同步菜单透出拉取/推送快捷键并支持 Home/End/Tab/Esc 键盘闭环
-      const syncTrigger = screen.getByRole("button", { name: /同步/ });
+      // 平铺拉取/推送按钮透出快捷键，更多同步菜单支持 Home/End/Tab/Esc 键盘闭环
+      expect(screen.getByRole("button", { name: /^拉取/ }).getAttribute("title")).toContain(`${MODIFIER_LABEL} ⇧ L`);
+      expect(screen.getByRole("button", { name: /^推送/ }).getAttribute("title")).toContain(`${MODIFIER_LABEL} ⇧ U`);
+      const syncTrigger = screen.getByRole("button", { name: /^更多同步/ });
       syncTrigger.focus();
       await fireEvent.keyDown(syncTrigger, { key: "ArrowDown" });
-      await waitFor(() => expect(screen.getByRole("menu", { name: "同步" })).toBeTruthy());
+      await waitFor(() => expect(screen.getByRole("menu", { name: "更多同步" })).toBeTruthy());
       const syncItems = [...document.querySelectorAll<HTMLButtonElement>(".sync-menu .menu-item")];
+      expect(syncItems.length).toBeGreaterThanOrEqual(2);
       expect(document.activeElement).toBe(syncItems[0]);
-      expect(document.querySelector(".sync-menu")?.textContent).toContain(`${MODIFIER_LABEL} ⇧ L`);
-      expect(document.querySelector(".sync-menu")?.textContent).toContain(`${MODIFIER_LABEL} ⇧ U`);
 
       await fireEvent.keyDown(syncItems[0], { key: "End" });
       expect(document.activeElement).toBe(syncItems[syncItems.length - 1]);
       await fireEvent.keyDown(syncItems[syncItems.length - 1], { key: "Home" });
       expect(document.activeElement).toBe(syncItems[0]);
 
-      // Tab 收起同步菜单
+      // Tab 收起更多同步菜单
       await fireEvent.keyDown(syncItems[0], { key: "Tab" });
-      await waitFor(() => expect(screen.queryByRole("menu", { name: "同步" })).toBeNull());
+      await waitFor(() => expect(screen.queryByRole("menu", { name: "更多同步" })).toBeNull());
 
       // 主题菜单支持 ArrowUp 打开末项与 Esc 归还焦点
       themeTrigger.focus();
@@ -1137,8 +1141,10 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(declarations(reviewCss, ".review-source-badge")).toContain("--repo-badge-fg-sat");
       expect(declarations(reviewCss, '.view-review-dot[data-tone="warn"]')).toMatch(/position:\s*static/);
 
-      // 窄窗规则：Welcome 4 入口 2x2、TitleBar 同步文案折叠、ViewSwitcher 最小命中区、FileList 分组头省略、CommitDraft 范围截断
+      // 窄窗规则：Welcome 4 入口 2x2、TitleBar 同步文案折叠与窄窗紧凑内边距、ViewSwitcher 最小命中区、FileList 分组头省略、CommitDraft 范围截断
+      expect(layoutCss).toMatch(/@media \(max-width:\s*960px\)[\s\S]*\.sync-btn\s*\{[^}]*padding:\s*0 var\(--space-4\)/);
       expect(layoutCss).toMatch(/@media \(max-width:\s*960px\)[\s\S]*\.welcome-actions\.has-remote-action\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+      expect(layoutCss).toMatch(/@media \(max-width:\s*1120px\)[\s\S]*\.sync-btn-label\s*\{\s*display:\s*none;/);
       expect(layoutCss).toMatch(/@media \(max-width:\s*1120px\)[\s\S]*\.sync-pill-label\s*\{\s*display:\s*none;/);
       expect(componentsCss).toMatch(/@container pane-head \(max-width:\s*200px\)[\s\S]*min-width:\s*28px/);
       expect(componentsCss).toContain(".file-group-toggle > span:not(.count)");

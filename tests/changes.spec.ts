@@ -402,8 +402,8 @@ describe("主工作台", () => {
     for (const row of document.querySelectorAll<HTMLElement>("[data-diff-row]")) {
       expect(row.style.height).toBe(`${ROW_HEIGHT}px`);
     }
-    // 标题栏常驻 6 个控件（仓库/分支/命令面板/同步/主题/设置；品牌只是标识，刷新、发布分支等已离开标题栏）。
-    expect(document.querySelectorAll("[data-titlebar-control]")).toHaveLength(6);
+    // 标题栏常驻 9 个控件（仓库/分支/命令面板/获取/拉取/推送/更多同步/主题/设置；品牌只是标识，刷新、发布分支等已离开标题栏）。
+    expect(document.querySelectorAll("[data-titlebar-control]")).toHaveLength(9);
   });
 
   it("提交区无多行说明，撤销提交与放弃修改只在溢出菜单里", async () => {
@@ -499,8 +499,7 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
 
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     expect(mocks.fetchRemote).toHaveBeenCalledTimes(1);
 
     await press("k");
@@ -2282,10 +2281,10 @@ describe("多选文件（R19）", () => {
     await probe();
     await waitFor(() => expect(screen.queryByRole("menu", { name: "更多提交操作" })).toBeNull());
 
-    await fireEvent.click(document.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-label^="同步"], .titlebar .menu-anchor button')!);
-    await waitFor(() => expect(screen.getByRole("menu", { name: "同步" })).toBeTruthy());
+    await fireEvent.click(document.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-label^="更多同步"], .titlebar .menu-anchor button')!);
+    await waitFor(() => expect(screen.getByRole("menu", { name: "更多同步" })).toBeTruthy());
     await probe();
-    await waitFor(() => expect(screen.queryByRole("menu", { name: "同步" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("menu", { name: "更多同步" })).toBeNull());
 
     await fireEvent.click(screen.getByRole("button", { name: /放弃 2 个文件的更改/ }));
     const dialog = await screen.findByRole("dialog", { name: "放弃文件修改" });

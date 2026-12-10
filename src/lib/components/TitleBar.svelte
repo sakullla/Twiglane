@@ -24,10 +24,10 @@
   /**
    * 自绘标题栏：整条为窗口拖拽区（`data-tauri-drag-region` 只落在非交互容器上），
    * 交互控件带 `data-titlebar-control`，因此不会被拖拽命中。
-   * 布局：仓库/分支｜命令搜索｜同步｜主题｜设置。品牌只是标识，不可点击（命令面板的入口
+   * 布局：仓库/分支｜命令搜索｜同步（获取/拉取/推送 + 更多同步）｜主题｜设置。品牌只是标识，不可点击（命令面板的入口
    * 是搜索框与 ⌘K，不再在品牌上重复）。没有打开仓库时分支和同步都没有意义，不显示，
    * 只留品牌标识、打开仓库、命令搜索、主题和设置。
-   * 刷新、发布分支、只关联上游都不在这里，远程管理收在同步菜单底部。
+   * 刷新、发布分支、只关联上游都不在这里，远程管理与低频同步操作收在「更多同步」菜单里。
    * 仓库与分支弹层由外壳挂载，这里只把触发按钮交出去，并显示展开状态。
    */
   interface Props {
@@ -240,6 +240,24 @@
       : ahead > 0 || behind > 0
         ? `领先 ${ahead}，落后 ${behind}${remoteNote}`
         : `${detached ? "游离 HEAD" : upstreamMissing ? "未关联上游" : "与上游一致"}${remoteNote}`,
+  );
+  let hasExtraRemotes = $derived(remotes.length > 1 && Boolean(branch) && otherRemotes.length > 0);
+  let hasForcePush = $derived(Boolean(forcePushAvailable && onForcePush));
+  let hasCancelSync = $derived(Boolean(remoteBusy && onCancelSync));
+  let fetchTitle = $derived(
+    disabled
+      ? `${BUSY_REASON}${autoFetchHint ? `\n${autoFetchHint}` : ""}`
+      : `获取更新：下载远程分支与提交，不改本地文件\n${remoteHint}${autoFetchHint ? `\n${autoFetchHint}` : ""}`,
+  );
+  let pullTitle = $derived(
+    disabled
+      ? BUSY_REASON
+      : `拉取${behind > 0 ? ` ${behind} 个提交` : ""}${pullShortcut ? `（${pullShortcut}）` : ""}\n能快进就快进；分叉时再选择合并或变基\n${remoteHint}`,
+  );
+  let pushTitle = $derived(
+    disabled
+      ? BUSY_REASON
+      : `推送${ahead > 0 ? ` ${ahead} 个提交` : ""}${pushTarget ? `到 ${pushTarget}` : ""}${pushShortcut ? `（${pushShortcut}）` : ""}\n不会强行推送\n${remoteHint}`,
   );
 
   $effect(() => {
@@ -503,165 +521,229 @@
 
   <div class="titlebar-group titlebar-actions" data-tauri-drag-region>
     {#if repo}
-      <div class="menu-anchor" bind:this={syncAnchor}>
+      <div class="sync-group" role="group" aria-label="同步">
         <button
           type="button"
-          class="branch-pill sync-pill"
+          class="branch-pill sync-btn"
+          class:busy={pending === "fetch"}
           data-titlebar-control
-          class:busy={pending !== null}
-            aria-label={`同步 ${syncSummary}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
-          aria-haspopup="menu"
-          aria-expanded={syncMenu}
-          title={`同步状态：${syncSummary}\n${remoteHint}${autoFetchHint ? `\n${autoFetchHint}` : ""}\n获取、拉取与推送都在这里`}
-          bind:this={syncTrigger}
-          onclick={() => toggleMenu("sync")}
-          onkeydown={(event) => onTriggerKey(event, "sync")}
+          data-sync-action="fetch"
+          {disabled}
+          aria-label={`获取更新${pending === "fetch" ? "（进行中）" : ""}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
+          title={fetchTitle}
+          onclick={() => {
+            openMenu = null;
+            onFetch();
+          }}
         >
-          <Icon name="cloud" size={15} />
-          <span class="truncate sync-pill-label">同步</span>
-          <!-- 方向由箭头 + 计数一起表达（R3）：只看数字时分不清是待推送还是待拉取。 -->
-          {#if ahead > 0}
-            <span class="count" data-sync-count="push" title={`待推送 ${ahead} 个提交`} aria-hidden="true">
-              <Icon name="arrow-up" size={11} />{ahead}
-            </span>
+          {#if pending === "fetch"}
+            <span class="spinner" aria-hidden="true"></span>
+          {:else}
+            <Icon name="download" size={14} />
           {/if}
+          <span class="sync-btn-label">获取</span>
+          {#if autoFetchFailure}
+            <!-- 复用「过期」标记的警示样式：文字说明，不只靠颜色。 -->
+            <span class="sync-remote stale" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true">获取失败</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="branch-pill sync-btn"
+          class:busy={pending === "pull"}
+          data-titlebar-control
+          data-sync-action="pull"
+          {disabled}
+          aria-label={`拉取${behind > 0 ? ` ${behind} 个提交` : ""}${pending === "pull" ? "（进行中）" : ""}`}
+          title={pullTitle}
+          onclick={() => {
+            openMenu = null;
+            onPull();
+          }}
+        >
+          {#if pending === "pull"}
+            <span class="spinner" aria-hidden="true"></span>
+          {:else}
+            <Icon name="arrow-down" size={14} />
+          {/if}
+          <span class="sync-btn-label">拉取</span>
           {#if behind > 0}
             <span class="count subtle-count" data-sync-count="pull" title={`待拉取 ${behind} 个提交`} aria-hidden="true">
               <Icon name="arrow-down" size={11} />{behind}
             </span>
           {/if}
-          <!-- 未核对/过期是文字标记，不靠颜色或数字差表达。 -->
-          {#if remoteState !== "live"}
-            <span class="sync-remote" class:stale={remoteState === "stale"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true">
-              {remoteState === "stale" ? "过期" : "未核"}
+        </button>
+
+        <button
+          type="button"
+          class="branch-pill sync-btn"
+          class:busy={pending === "push"}
+          data-titlebar-control
+          data-sync-action="push"
+          {disabled}
+          aria-label={`推送${ahead > 0 ? ` ${ahead} 个提交` : ""}${pending === "push" ? "（进行中）" : ""}`}
+          title={pushTitle}
+          onclick={() => {
+            openMenu = null;
+            onPush();
+          }}
+        >
+          {#if pending === "push"}
+            <span class="spinner" aria-hidden="true"></span>
+          {:else}
+            <Icon name="arrow-up" size={14} />
+          {/if}
+          <span class="sync-btn-label">推送</span>
+          {#if ahead > 0}
+            <span class="count" data-sync-count="push" title={`待推送 ${ahead} 个提交`} aria-hidden="true">
+              <Icon name="arrow-up" size={11} />{ahead}
             </span>
           {/if}
-          {#if autoFetchFailure}
-            <!-- 复用「过期」标记的警示样式：文字说明，不只靠颜色。 -->
-            <span class="sync-remote stale" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true">获取失败</span>
-          {/if}
-          {#if pending !== null}<span class="spinner"></span>{/if}
-          <Icon name="chevron-down" size={13} />
         </button>
-        {#if syncMenu}
-          <div class="menu sync-menu" role="menu" aria-label="同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>
-            <!-- ADR-4 #5：切换/查看分支只走标题栏分支按钮（带同步小点），同步菜单不再重复给分支入口。 -->
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => runSync(onFetch)}>
-              <Icon name="download" />
-              <span>获取更新<small>下载远程分支与提交，不改本地文件</small></span>
-            </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : pullShortcut ? `拉取（${pullShortcut}）` : "拉取"} disabled={disabled} onclick={() => runSync(onPull)}>
-              <Icon name="arrow-down" />
-              <span>拉取{behind > 0 ? ` ${behind} 个提交` : ""}<small>能快进就快进；分叉时再选择合并或变基</small></span>
-              {#if pullShortcut}<kbd class="menu-key" aria-hidden="true">{pullShortcut}</kbd>{/if}
-            </button>
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : pushShortcut ? `推送（${pushShortcut}）` : "推送"} disabled={disabled} onclick={() => runSync(onPush)}>
-              <Icon name="arrow-up" />
-              <span>推送{ahead > 0 ? ` ${ahead} 个提交` : ""}<small>{pushTarget ? `到 ${pushTarget}，` : ""}不会强行推送</small></span>
-              {#if pushShortcut}<kbd class="menu-key" aria-hidden="true">{pushShortcut}</kbd>{/if}
-            </button>
-            {#if showPending}
-              <button
-                type="button"
-                class="menu-item"
-                role="menuitem"
-                aria-expanded={pendingOpen}
-                aria-controls="sync-pending-list"
-                data-sync-pending-toggle
-                onclick={togglePending}
-              >
-                <Icon name="list" />
-                <span>{pendingToggle}<small>短 Hash、摘要与作者；点一行到提交历史定位</small></span>
-                <Icon name={pendingOpen ? "chevron-up" : "chevron-down"} size={13} />
-              </button>
-              {#if pendingOpen}
-                <div class="sync-pending" id="sync-pending-list" role="group" aria-label={pendingHeading} data-sync-pending>
-                  <div class="sync-pending-head">
-                    <strong>{pendingHeading}</strong>
-                    {#if remoteState !== "live"}<span class="sync-pending-note" data-sync-pending-local>基于本地记录</span>{/if}
-                  </div>
-                  {#if !pendingCommits || pendingCommits.loading}
-                    <span class="sync-pending-note" role="status"><span class="spinner"></span> 正在读取…</span>
-                  {:else if pendingCommits.error}
-                    <span class="sync-pending-note" role="alert">{pendingCommits.error}</span>
-                  {:else if pendingCommits.commits.length === 0}
-                    <span class="sync-pending-note">没有待推送的提交。</span>
-                  {:else}
-                    <div class="sync-pending-list">
-                      {#each pendingCommits.commits as commit (commit.oid)}
-                        <button
-                          type="button"
-                          class="menu-item"
-                          role="menuitem"
-                          title={`${commit.oid}\n${commit.summary}\n${commit.authorName}\n点击在提交历史中定位`}
-                          data-pending-commit={commit.oid}
-                          onclick={() => runSync(() => onRevealCommit?.(commit.oid))}
-                        >
-                          <code class="fp-oid">{shortOid(commit.oid)}</code>
-                          <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
-                          <span class="fp-meta">{commit.authorName}</span>
-                        </button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
+
+        <div class="menu-anchor" bind:this={syncAnchor}>
+          <button
+            type="button"
+            class="branch-pill sync-pill sync-more-btn"
+            data-titlebar-control
+            data-sync-action="more"
+            class:busy={remoteBusy && pending === null}
+            aria-label={`更多同步 ${syncSummary}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
+            aria-haspopup="menu"
+            aria-expanded={syncMenu}
+            title={`更多同步操作\n同步状态：${syncSummary}\n${remoteHint}${autoFetchHint ? `\n${autoFetchHint}` : ""}`}
+            bind:this={syncTrigger}
+            onclick={() => toggleMenu("sync")}
+            onkeydown={(event) => onTriggerKey(event, "sync")}
+          >
+            <span class="truncate sync-pill-label">更多</span>
+            <!-- 未核对/过期是文字标记，不靠颜色或数字差表达。 -->
+            {#if remoteState !== "live"}
+              <span class="sync-remote" class:stale={remoteState === "stale"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true">
+                {remoteState === "stale" ? "过期" : "未核"}
+              </span>
             {/if}
-            {#if forcePushAvailable && onForcePush}
-              <button
-                type="button"
-                class="menu-item danger"
-                role="menuitem"
-                title={disabled ? BUSY_REASON : "先预览将覆盖的远程提交，确认后才执行；远程已有新提交时不会覆盖"}
-                disabled={disabled}
-                onclick={() => runSync(onForcePush)}
-              >
-                <Icon name="alert" />
-                <span>强制推送（安全）…<small>先预览，确认后才执行；远程有新提交时不覆盖</small></span>
-              </button>
-            {/if}
-            {#if remotes.length > 1 && branch && otherRemotes.length > 0}
+            {#if remoteBusy && pending === null}<span class="spinner" aria-hidden="true"></span>{/if}
+            <Icon name="chevron-down" size={13} />
+          </button>
+          {#if syncMenu}
+            <div class="menu sync-menu" role="menu" aria-label="更多同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>
+              <div class="sync-menu-status" data-sync-menu-status>
+                <strong>{syncSummary}</strong>
+                <span>{remoteHint}</span>
+                {#if autoFetchHint}<span class="sync-menu-warn">{autoFetchHint}</span>{/if}
+              </div>
               <div class="menu-sep" role="separator"></div>
-              <div class="menu-label" aria-hidden="true">推送到其他远程</div>
-              {#each otherRemotes as remote (remote)}
+              {#if showPending}
                 <button
                   type="button"
                   class="menu-item"
                   role="menuitem"
-                  title={disabled ? BUSY_REASON : `把 ${branch} 推送到 ${remote}/${branch}，不改变上游`}
-                  disabled={disabled}
-                  onclick={() => runSync(() => onPushTo?.(remote))}
+                  aria-expanded={pendingOpen}
+                  aria-controls="sync-pending-list"
+                  data-sync-pending-toggle
+                  onclick={togglePending}
                 >
-                  <Icon name="cloud" />
-                  <span>推送到 {remote}<small>{remote}/{branch}，上游保持不变</small></span>
+                  <Icon name="list" />
+                  <span>{pendingToggle}<small>短 Hash、摘要与作者；点一行到提交历史定位</small></span>
+                  <Icon name={pendingOpen ? "chevron-up" : "chevron-down"} size={13} />
                 </button>
-              {/each}
-              <button
-                type="button"
-                class="menu-item"
-                role="menuitem"
-                title={disabled ? BUSY_REASON : `依次推送到 ${remotes.join("、")}`}
-                disabled={disabled}
-                onclick={() => runSync(() => onPushAll?.())}
-              >
-                <Icon name="layers" />
-                <span>推送到全部 {remotes.length} 个远程<small>{remotes.join("、")}；任一失败即停下</small></span>
+                {#if pendingOpen}
+                  <div class="sync-pending" id="sync-pending-list" role="group" aria-label={pendingHeading} data-sync-pending>
+                    <div class="sync-pending-head">
+                      <strong>{pendingHeading}</strong>
+                      {#if remoteState !== "live"}<span class="sync-pending-note" data-sync-pending-local>基于本地记录</span>{/if}
+                    </div>
+                    {#if !pendingCommits || pendingCommits.loading}
+                      <span class="sync-pending-note" role="status"><span class="spinner"></span> 正在读取…</span>
+                    {:else if pendingCommits.error}
+                      <span class="sync-pending-note" role="alert">{pendingCommits.error}</span>
+                    {:else if pendingCommits.commits.length === 0}
+                      <span class="sync-pending-note">没有待推送的提交。</span>
+                    {:else}
+                      <div class="sync-pending-list">
+                        {#each pendingCommits.commits as commit (commit.oid)}
+                          <button
+                            type="button"
+                            class="menu-item"
+                            role="menuitem"
+                            title={`${commit.oid}\n${commit.summary}\n${commit.authorName}\n点击在提交历史中定位`}
+                            data-pending-commit={commit.oid}
+                            onclick={() => runSync(() => onRevealCommit?.(commit.oid))}
+                          >
+                            <code class="fp-oid">{shortOid(commit.oid)}</code>
+                            <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
+                            <span class="fp-meta">{commit.authorName}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              {/if}
+              {#if hasForcePush && onForcePush}
+                <button
+                  type="button"
+                  class="menu-item danger"
+                  role="menuitem"
+                  title={disabled ? BUSY_REASON : "先预览将覆盖的远程提交，确认后才执行；远程已有新提交时不会覆盖"}
+                  disabled={disabled}
+                  onclick={() => runSync(onForcePush)}
+                >
+                  <Icon name="alert" />
+                  <span>强制推送（安全）…<small>先预览，确认后才执行；远程有新提交时不覆盖</small></span>
+                </button>
+              {/if}
+              {#if hasExtraRemotes}
+                {#if showPending || hasForcePush}
+                  <div class="menu-sep" role="separator"></div>
+                {/if}
+                <div class="menu-label" aria-hidden="true">推送到其他远程</div>
+                {#each otherRemotes as remote (remote)}
+                  <button
+                    type="button"
+                    class="menu-item"
+                    role="menuitem"
+                    title={disabled ? BUSY_REASON : `把 ${branch} 推送到 ${remote}/${branch}，不改变上游`}
+                    disabled={disabled}
+                    onclick={() => runSync(() => onPushTo?.(remote))}
+                  >
+                    <Icon name="cloud" />
+                    <span>推送到 {remote}<small>{remote}/{branch}，上游保持不变</small></span>
+                  </button>
+                {/each}
+                <button
+                  type="button"
+                  class="menu-item"
+                  role="menuitem"
+                  title={disabled ? BUSY_REASON : `依次推送到 ${remotes.join("、")}`}
+                  disabled={disabled}
+                  onclick={() => runSync(() => onPushAll?.())}
+                >
+                  <Icon name="layers" />
+                  <span>推送到全部 {remotes.length} 个远程<small>{remotes.join("、")}；任一失败即停下</small></span>
+                </button>
+              {/if}
+              {#if hasCancelSync && onCancelSync}
+                {#if showPending || hasForcePush || hasExtraRemotes}
+                  <div class="menu-sep" role="separator"></div>
+                {/if}
+                <button type="button" class="menu-item danger" role="menuitem" disabled={cancelling} title={cancelling ? "已请求取消，正在等待 Git 退出" : undefined} onclick={() => runSync(onCancelSync)}>
+                  <Icon name="x" />
+                  <span>{cancelling ? "正在取消…" : "取消正在进行的同步"}<small>网络或凭据卡住时停下；远程可能已收到部分请求</small></span>
+                </button>
+              {/if}
+              {#if showPending || hasForcePush || hasExtraRemotes || hasCancelSync}
+                <div class="menu-sep" role="separator"></div>
+              {/if}
+              <button type="button" class="menu-item" role="menuitem" onclick={() => runSync(onRemote)}>
+                <Icon name="globe" />
+                <span>远程<small>查看与修改远程地址</small></span>
               </button>
-            {/if}
-            {#if remoteBusy && onCancelSync}
-              <div class="menu-sep" role="separator"></div>
-              <button type="button" class="menu-item danger" role="menuitem" disabled={cancelling} title={cancelling ? "已请求取消，正在等待 Git 退出" : undefined} onclick={() => runSync(onCancelSync)}>
-                <Icon name="x" />
-                <span>{cancelling ? "正在取消…" : "取消正在进行的同步"}<small>网络或凭据卡住时停下；远程可能已收到部分请求</small></span>
-              </button>
-            {/if}
-            <div class="menu-sep" role="separator"></div>
-            <button type="button" class="menu-item" role="menuitem" onclick={() => runSync(onRemote)}>
-              <Icon name="globe" />
-              <span>远程<small>查看与修改远程地址</small></span>
-            </button>
-          </div>
-        {/if}
+            </div>
+          {/if}
+        </div>
       </div>
     {/if}
 

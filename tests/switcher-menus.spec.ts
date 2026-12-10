@@ -164,11 +164,11 @@ describe("标题栏分支汇总提醒", () => {
     const pill = screen.getByRole("button", { name: /^当前分支 main/ });
     expect(pill.getAttribute("aria-label")).toContain("3 个分支需要拉取 · 1 个分支需要推送");
     expect(pill.querySelector("[data-branch-sync-dot]")).toBeTruthy();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    const menu = screen.getByRole("menu", { name: "同步" });
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    const menu = screen.getByRole("menu", { name: "更多同步" });
     expect(within(menu).queryByRole("menuitem", { name: /分支需要/ })).toBeNull();
     expect(menu.querySelector("[data-sync-branches]")).toBeNull();
-    expect(within(menu).getByRole("menuitem", { name: /获取更新/ })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: /^远程/ })).toBeTruthy();
     await fireEvent.click(pill);
     expect(onBranch).toHaveBeenCalledWith(pill);
   });

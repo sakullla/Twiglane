@@ -175,8 +175,7 @@ const target = { scheme: "https" as const, host: "git.example.com" };
 const authFailure = { code: "auth", message: "认证失败。", generation: 4, authTarget: target };
 
 async function startPush() {
-  await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-  await fireEvent.click(await screen.findByRole("menuitem", { name: /^推送/ }));
+  await fireEvent.click(screen.getByRole("button", { name: /^推送/ }));
 }
 
 function loginDialog(): HTMLElement {
@@ -277,15 +276,13 @@ describe("同步时就地登录", () => {
       .mockRejectedValueOnce({ code: "network", message: "远程不可达。" });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     await waitFor(() => loginDialog());
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     await waitFor(() => expect(document.querySelector("[data-sync-auth]")).toBeNull());
     expect(mocks.fetchRemote).toHaveBeenCalledTimes(1);
 
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     await waitFor(() => loginDialog());
     await fillLogin("alice", "tok");
     await fireEvent.click(submitButton());
@@ -316,8 +313,7 @@ describe("同步时就地登录", () => {
       .mockRejectedValueOnce({ code: "remote_unsupported", message: "当前远端组件不支持在同步时登录，没有执行。请更新远端组件后重试。" });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     await waitFor(() => loginDialog());
     await fillLogin("alice", "tok");
     await fireEvent.click(submitButton());
@@ -344,7 +340,7 @@ describe("同步时就地登录", () => {
       .mockResolvedValueOnce({ ...snapshot, generation: 8 });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: /推送到全部 2 个远程/ }));
     await waitFor(() => loginDialog());
     expect(loginDialog().textContent).toContain("git.example.com");

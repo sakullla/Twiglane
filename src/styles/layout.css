@@ -19,8 +19,8 @@
 .infobar .infobar-text p { color: var(--fg-muted); margin-top: 2px; }
 
 /* ---------- 自绘标题栏（40px，整条是窗口拖拽区） ---------- */
-/* 常驻交互项恰好 6 个（品牌、仓库、分支、同步组、主题、设置），全部由组件带
-   data-titlebar-control；标题栏自身与两段非交互容器才是 data-tauri-drag-region。
+/* 常驻交互项由组件带 data-titlebar-control（已开仓含仓库/分支/命令搜索/获取/拉取/推送/更多同步/主题/设置，
+   未开仓含仓库/命令搜索/主题/设置）；标题栏自身与两段非交互容器才是 data-tauri-drag-region。
    自绘窗口按钮属于窗口装饰，单独成组放在右侧。
    仓库与分支排成一条面包屑：仓库 / 分支，中间一条斜线，读起来就是「我在哪」。 */
 .titlebar { display: flex; align-items: center; gap: var(--space-6); height: var(--titlebar-height); padding: 0 var(--space-8); flex: none; position: relative; z-index: var(--z-titlebar); background: var(--surface-2); box-shadow: inset 0 -1px 0 var(--border); user-select: none; -webkit-user-select: none; }
@@ -74,20 +74,32 @@
 /* 上游未关联只在分支上给状态提示，不加常驻按钮（R2） */
 .branch-sync-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--info-text); box-shadow: 0 0 0 2px var(--surface); }
 .branch-hint { display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); font-weight: var(--weight-medium); flex: none; }
-/* 同步组：一处承载获取/拉取/推送，领先与落后用两种强度计数区分 */
-.sync-pill { max-width: 260px; padding-left: var(--space-8); }
+/* 同步组：默认平铺获取/拉取/推送与「更多同步」扩展菜单，领先与落后用两种强度计数区分 */
+.sync-group { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; min-width: 0; }
+.sync-btn { max-width: 168px; padding: 0 var(--space-8); gap: var(--space-4); flex: none; white-space: nowrap; }
+.sync-btn > .icon:first-child, .sync-btn > .icon:last-child { color: var(--fg-muted); }
+.sync-btn[data-sync-action="push"] > .icon:first-child { color: var(--accent-text); }
+.sync-btn:hover:not(:disabled) > .icon { color: var(--fg); }
+.sync-btn[data-sync-action="push"]:hover:not(:disabled) > .icon:first-child { color: var(--accent-text); }
+.sync-btn-label { flex: 0 1 auto; }
+.sync-pill { max-width: 220px; padding-left: var(--space-8); }
+.sync-more-btn { padding: 0 var(--space-6); gap: var(--space-4); flex: none; }
+.sync-more-btn > .icon:last-child { color: var(--fg-subtle); }
 .sync-pill-label { flex: 0 1 auto; }
 /* 计数里带方向箭头：只看数字时分不清待推送还是待拉取（R3）。箭头与数字同排，
    高度仍是上下文提示那一档（--control-pill-sm），不额外抬高标题栏控件。 */
-.sync-pill .count { display: inline-flex; align-items: center; gap: 2px; height: var(--control-pill-sm); min-width: var(--control-pill-sm); padding: 0 5px; background: var(--accent-soft); color: var(--accent-text); }
-.sync-pill .count .icon { width: 11px; height: 11px; }
-.sync-pill .subtle-count { background: var(--surface-3); color: var(--fg-muted); }
+.sync-group .count, .sync-pill .count { display: inline-flex; align-items: center; gap: 2px; height: var(--control-pill-sm); min-width: var(--control-pill-sm); padding: 0 5px; background: var(--accent-soft); color: var(--accent-text); }
+.sync-group .count .icon, .sync-pill .count .icon { width: 11px; height: 11px; }
+.sync-group .subtle-count, .sync-pill .subtle-count { background: var(--surface-3); color: var(--fg-muted); }
 /* 未核/过期标记与「未关联上游」同属标题栏的上下文提示：同一份高度、圆角与字号，
    只有语义色不同；文字本身就把状态说清楚，不靠颜色单独表达（R1、R3）。 */
-.sync-pill .sync-remote { display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); flex: none; }
-.sync-pill .sync-remote.stale { background: var(--warning-soft); color: var(--warning-text); }
-.sync-pill.busy { color: var(--accent-text); }
-.sync-pill .spinner { width: 11px; height: 11px; border-width: 1.5px; }
+.sync-group .sync-remote, .sync-pill .sync-remote { display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); flex: none; }
+.sync-group .sync-remote.stale, .sync-pill .sync-remote.stale { background: var(--warning-soft); color: var(--warning-text); }
+.sync-btn.busy, .sync-pill.busy { color: var(--accent-text); }
+.sync-group .spinner, .sync-pill .spinner { width: 11px; height: 11px; border-width: 1.5px; }
+.sync-menu-status { display: flex; flex-direction: column; gap: 2px; padding: var(--space-6) 10px; color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--leading-normal); }
+.sync-menu-status strong { color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.sync-menu-warn { color: var(--warning-text); }
 
 .progress-line { position: absolute; top: var(--titlebar-height); left: 0; right: 0; z-index: var(--z-progress); height: 2px; overflow: hidden; background: var(--accent-softer); }
 .progress-line::after { content: ""; position: absolute; inset: 0; width: 35%; background: var(--accent); animation: slide var(--duration-loop) var(--ease) infinite; border-radius: var(--radius-hair); }
@@ -292,13 +304,22 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .project-chip .select-menu-trigger { max-width: 136px; }
   .repo-switch { max-width: 168px; flex: 0 1 auto; }
   .branch-pill { max-width: 180px; flex: 0 1 auto; }
-  .sync-pill { max-width: 220px; }
+  .sync-group { gap: 2px; }
+  .sync-btn { padding: 0 var(--space-6); }
+  .sync-btn-label { display: none; }
+  .sync-pill { max-width: 160px; }
   .sync-pill-label { display: none; }
   .titlebar-spacer { min-width: var(--space-4); }
   .titlebar-palette { flex: none; padding: 0 var(--space-8); }
   .titlebar-palette-label { display: none; }
 }
 @media (max-width: 960px) {
+  .titlebar { gap: var(--space-4); padding: 0 var(--space-6); }
+  .project-chip .select-menu-trigger { max-width: 108px; }
+  .repo-switch { max-width: 132px; }
+  .branch-pill { max-width: 136px; padding: 0 var(--space-6); }
+  .sync-btn { padding: 0 var(--space-4); gap: 2px; }
+  .sync-more-btn { padding: 0 var(--space-4); }
   /* 窄窗口 4 入口切换为 2×2 网格，3 入口仍保持三列：每列放得下图标与两行文案。改成行式卡片只收高度，
      不再堆成整宽横条把最近仓库挤到折叠线附近。 */
   .welcome-actions.has-remote-action { grid-template-columns: repeat(2, minmax(0, 1fr)); }

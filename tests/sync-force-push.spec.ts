@@ -231,12 +231,12 @@ describe("同步菜单：待推送提交与安全强推", () => {
     const onRevealCommit = vi.fn();
     const props = titleProps({ ahead: 2, remoteState: "live", onLoadPending, onRevealCommit, pendingCommits: null });
     const view = render(TitleBar, { props: props as never });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     const toggle = screen.getByRole("menuitem", { name: /查看 2 个待推送提交/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     await fireEvent.click(toggle);
     expect(onLoadPending).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("menu", { name: "同步" }), "展开不关闭菜单").toBeTruthy();
+    expect(screen.getByRole("menu", { name: "更多同步" }), "展开不关闭菜单").toBeTruthy();
     await view.rerender({
       ...props,
       pendingCommits: { commits: [commit(1, "第一条"), commit(2, "第二条")], truncated: false, loading: false, error: null },
@@ -249,7 +249,7 @@ describe("同步菜单：待推送提交与安全强推", () => {
     expect(rows[0].textContent).toContain("Ada");
     await fireEvent.click(rows[1]);
     expect(onRevealCommit).toHaveBeenCalledWith("2".repeat(40));
-    expect(screen.queryByRole("menu", { name: "同步" }), "定位后收起菜单").toBeNull();
+    expect(screen.queryByRole("menu", { name: "更多同步" }), "定位后收起菜单").toBeNull();
   });
 
   it("没有上游时写「将发布 N 个提交」，远程未核对时注明基于本地记录", async () => {
@@ -261,7 +261,7 @@ describe("同步菜单：待推送提交与安全强推", () => {
         pendingCommits: { commits: [commit(3, "新分支的提交")], truncated: false, loading: false, error: null },
       }) as never,
     });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /查看将发布的提交/ }));
     const list = screen.getByRole("group", { name: "将发布 1 个提交" });
     expect(list.querySelector("[data-sync-pending-local]")?.textContent).toBe("基于本地记录");
@@ -270,13 +270,13 @@ describe("同步菜单：待推送提交与安全强推", () => {
   it("与上游一致时不显示待推送；强推入口只在外壳给出时出现并回调", async () => {
     const onForcePush = vi.fn();
     const view = render(TitleBar, { props: titleProps({ ahead: 0, onLoadPending: vi.fn(), onForcePush }) as never });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     expect(screen.queryByRole("menuitem", { name: /待推送/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /强制推送/ })).toBeNull();
     view.unmount();
 
     render(TitleBar, { props: titleProps({ ahead: 1, behind: 1, forcePushAvailable: true, onForcePush }) as never });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /强制推送（安全）/ }));
     expect(onForcePush).toHaveBeenCalledTimes(1);
   });

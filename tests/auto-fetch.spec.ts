@@ -215,16 +215,20 @@ describe("同步按钮上的自动获取失败标记", () => {
 
   it("失败时标记并在提示里说明原因；没有失败时不显示", () => {
     renderBar({ autoFetchFailure: { code: "auth", message: "远程需要登录。", at: Date.now() } });
-    const button = screen.getByRole("button", { name: /^同步/ });
-    const mark = button.querySelector("[data-auto-fetch-failed]");
+    const fetchButton = screen.getByRole("button", { name: /^获取更新/ });
+    const moreButton = screen.getByRole("button", { name: /^更多同步/ });
+    const mark = fetchButton.querySelector("[data-auto-fetch-failed]");
     expect(mark?.getAttribute("data-auto-fetch-failed")).toBe("auth");
-    expect(button.getAttribute("title")).toContain("自动获取失败");
-    expect(button.getAttribute("title")).toContain("远程需要登录。");
-    expect(button.getAttribute("aria-label")).toContain("远程需要登录。");
+    expect(fetchButton.getAttribute("title")).toContain("自动获取失败");
+    expect(fetchButton.getAttribute("title")).toContain("远程需要登录。");
+    expect(fetchButton.getAttribute("aria-label")).toContain("远程需要登录。");
+    expect(moreButton.getAttribute("aria-label")).toContain("远程需要登录。");
+    expect(moreButton.getAttribute("title")).toContain("自动获取失败");
     cleanup();
     renderBar();
     expect(document.querySelector("[data-auto-fetch-failed]")).toBeNull();
-    expect(screen.getByRole("button", { name: /^同步/ }).getAttribute("title")).not.toContain("自动获取失败");
+    expect(screen.getByRole("button", { name: /^获取更新/ }).getAttribute("title")).not.toContain("自动获取失败");
+    expect(screen.getByRole("button", { name: /^更多同步/ }).getAttribute("title")).not.toContain("自动获取失败");
   });
 });
 

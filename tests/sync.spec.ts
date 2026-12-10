@@ -231,8 +231,7 @@ describe("重新验证与同步的原地反馈", () => {
     await openRepo();
     const before = diffRows();
 
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     // 远程网络单独说，不混成本地写入或笼统加载。
     await waitFor(() => expect(document.querySelector(".statusbar .sb-busy .sb-text")?.textContent).toBe("正在检查远程"));
     expect(diffRows(), "同步期间旧差异仍然可读").toBe(before);

@@ -139,6 +139,8 @@ const mocks = vi.hoisted(() => ({
   abortMerge: vi.fn(),
   saveDraft: vi.fn(),
   setTheme: vi.fn(),
+  setTagSort: vi.fn(),
+  setHistoryMenuMode: vi.fn(),
   setPanelWidths: vi.fn(),
   cancelReads: vi.fn(),
   historyPage: vi.fn(),
@@ -920,6 +922,8 @@ beforeEach(() => {
   mocks.resolveRevision.mockReset().mockRejectedValue({ code: "not_found", message: "not found" });
   mocks.saveDraft.mockResolvedValue(undefined);
   mocks.setTheme.mockResolvedValue(undefined);
+  mocks.setTagSort.mockReset().mockResolvedValue(undefined);
+  mocks.setHistoryMenuMode.mockReset().mockResolvedValue(undefined);
   mocks.terminalProfiles.mockResolvedValue([]);
   mocks.setPanelWidths.mockImplementation(async (widths: unknown) => widths);
   mocks.cancelReads.mockResolvedValue(undefined);
@@ -1324,8 +1328,8 @@ describe("应用外壳", () => {
     expect(unchecked.querySelector('[data-sync-remote="off"]')?.textContent?.trim()).toBe("未核");
     expect(unchecked.getAttribute("aria-label")).toContain("未核对远程");
     expect(unchecked.getAttribute("title")).toContain("远程状态：未核对");
-    // 计数仍在（ahead=1），但按钮与提示都写明它只是记录的对比，不是刚验证过的远程状态。
-    expect(unchecked.querySelector('[data-sync-count="push"]')?.textContent?.trim()).toBe("1");
+    // 计数仍在（ahead=1），展示在平铺推送按钮上，且更多同步按钮与提示都写明它只是记录的对比。
+    expect(document.querySelector('[data-sync-action="push"] [data-sync-count="push"]')?.textContent?.trim()).toBe("1");
     cleanup();
 
     mocks.openRepository.mockResolvedValueOnce({
@@ -1884,8 +1888,7 @@ describe("应用外壳", () => {
     useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     await waitFor(() => expect(mocks.pullFastForward).toHaveBeenCalledTimes(1));
     const before = mocks.openRepository.mock.calls.length;
     await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
@@ -2099,8 +2102,7 @@ describe("应用外壳", () => {
     let finish!: (value: StatusSnapshot) => void;
     mocks.fetchRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     await fireEvent.keyDown(worktree, { key: "Escape" });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
     await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
     const busy = await screen.findByRole("dialog", { name: "切换仓库" });
     const blocked = within(busy).getByRole("button", { name: "打开本地仓库" }) as HTMLButtonElement;
@@ -2192,8 +2194,7 @@ describe("应用外壳", () => {
     mocks.fetchRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
 
     // 写入中分支按钮仍可打开：弹层顶部说明一次原因，条目置灰并在提示里带上原因，而不是一个灰按钮。
     await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
@@ -2324,12 +2325,12 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    const sync = screen.getByRole("button", { name: /^同步/ });
+    const fetchBtn = screen.getByRole("button", { name: /^获取更新/ });
+    const moreSync = screen.getByRole("button", { name: /^更多同步/ });
     const startFetch = async () => {
       hold();
-      await fireEvent.click(sync);
-      await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
-      await waitFor(() => expect(sync.classList.contains("busy")).toBe(true));
+      await fireEvent.click(fetchBtn);
+      await waitFor(() => expect(fetchBtn.classList.contains("busy")).toBe(true));
     };
 
     await startFetch();
@@ -2351,9 +2352,9 @@ describe("应用外壳", () => {
     await waitFor(() => expect(document.querySelector("[data-task-modal]")).toBeNull());
 
     await startFetch();
-    // 打开同步菜单时（尚未锁定）会读一次远程列表，用来提供「推送到其他远程」；锁定之后不再读。
+    // 锁定期间打开更多同步菜单不会发远程列表读取。
     mocks.remoteState.mockClear();
-    await fireEvent.click(sync);
+    await fireEvent.click(moreSync);
     await fireEvent.click(screen.getByRole("menuitem", { name: /^远程/ }));
     const remote = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-task-modal="remote"]');
@@ -2368,10 +2369,10 @@ describe("应用外壳", () => {
     expect(mocks.remoteState).toHaveBeenCalledTimes(1);
     expect(remote.querySelector("[data-remote-loading]")).toBeNull();
 
-    // 关闭后焦点回到同步按钮；再打开时重新读取。
+    // 关闭后焦点回到更多同步按钮；再打开时重新读取。
     await fireEvent.click(remote.querySelector<HTMLElement>("[aria-label='关闭对话框']")!);
-    await waitFor(() => expect(document.activeElement, "Modal 关闭后焦点落在触发按钮").toBe(sync));
-    await fireEvent.click(sync);
+    await waitFor(() => expect(document.activeElement, "Modal 关闭后焦点落在触发按钮").toBe(moreSync));
+    await fireEvent.click(moreSync);
     await fireEvent.click(screen.getByRole("menuitem", { name: /^远程/ }));
     await waitFor(() => expect(mocks.remoteState).toHaveBeenCalledTimes(2));
   });
@@ -2385,7 +2386,7 @@ describe("应用外壳", () => {
     mocks.pushToRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: /^推送到 mirror/ }));
     await waitFor(() => expect(mocks.pushToRemote).toHaveBeenCalledWith(repoPath, "mirror", 4, expect.any(Number)));
     expect(screen.getByText("正在推送到 mirror")).toBeTruthy();
@@ -2463,7 +2464,7 @@ describe("应用外壳", () => {
     await viaPopover("合并到当前分支", "merge");
     await viaPopover("管理分支与标签", "branch", () => expect(createForm(), "管理入口的意图不残留").toBeNull());
 
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /^远程/ }));
     await waitFor(() => expect(document.querySelector('[data-task-modal="remote"]')).toBeTruthy());
     await closeModal();
@@ -3811,8 +3812,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const radio = await within(dialog).findByRole("radio", { name: /变基/ });
     expect(radio.getAttribute("aria-checked")).toBe("true");
@@ -3843,17 +3843,16 @@ describe("应用外壳", () => {
       await waitFor(() =>
         expect(mocks.fetchRemote).toHaveBeenCalledWith(repoPath, expect.any(Number), expect.any(Number), null, { background: true }),
       );
-      const sync = screen.getByRole("button", { name: /^同步/ });
-      await waitFor(() => expect(sync.querySelector("[data-auto-fetch-failed]")).toBeTruthy());
-      expect(sync.getAttribute("title")).toContain("远程需要登录。");
+      const fetchBtn = screen.getByRole("button", { name: /^获取更新/ });
+      await waitFor(() => expect(fetchBtn.querySelector("[data-auto-fetch-failed]")).toBeTruthy());
+      expect(fetchBtn.getAttribute("title")).toContain("远程需要登录。");
       expect(screen.queryByRole("dialog", { name: "登录 git.example" }), "后台获取永不弹登录").toBeNull();
       expect(screen.queryByRole("alert"), "不弹通知").toBeNull();
 
       // 手动获取成功：标记清除。
       mocks.fetchRemote.mockResolvedValueOnce(snapshot);
-      await fireEvent.click(sync);
-      await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
-      await waitFor(() => expect(sync.querySelector("[data-auto-fetch-failed]")).toBeNull());
+      await fireEvent.click(fetchBtn);
+      await waitFor(() => expect(fetchBtn.querySelector("[data-auto-fetch-failed]")).toBeNull());
     } finally {
       clock.mockRestore();
       focused.mockRestore();
@@ -3886,8 +3885,7 @@ describe("应用外壳", () => {
     mocks.startMerge.mockResolvedValue({ ...mergeSessionWith("none"), rebased: true, snapshot });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const incomingSide = await within(dialog).findByRole("group", { name: "将带入的上游提交" });
     await waitFor(() => expect(incomingSide.textContent).toContain("上游的提交"));
@@ -3930,10 +3928,10 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
 
-    // 没有被拒、也没有分叉：同步菜单不提供强推。
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    // 没有被拒、也没有分叉：更多同步菜单不提供强推。
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     expect(screen.queryByRole("menuitem", { name: /强制推送/ })).toBeNull();
-    await fireEvent.click(screen.getByRole("menuitem", { name: /^推送/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^推送/ }));
     const alert = await screen.findByRole("alert");
     const offer = within(alert).getByRole("button", { name: "强制推送（安全）…" });
     expect(mocks.forcePushPreview).not.toHaveBeenCalled();
@@ -3967,8 +3965,8 @@ describe("应用外壳", () => {
     mocks.forcePushWithLease.mockRejectedValue({ code: "lease_rejected", message: "远程已有新提交，未覆盖。", generation: 4 });
     render(App);
     await openRepo();
-    // 分叉时同步菜单直接给出入口（仍需预览与确认）。
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    // 分叉时更多同步菜单直接给出入口（仍需预览与确认）。
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /强制推送（安全）/ }));
     const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
     const confirm = await within(dialog).findByRole("button", { name: "确认强制推送" });
@@ -3991,7 +3989,7 @@ describe("应用外壳", () => {
     }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "查看 1 个待推送提交 短 Hash、摘要与作者；点一行到提交历史定位" }));
     const list = await screen.findByRole("group", { name: "待推送 1 个提交" });
     expect(mocks.historyPage).toHaveBeenCalledWith(repoPath, "", 0, 4, expect.any(Number), { scope: "unpushed" });
@@ -4017,8 +4015,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const merge = await within(dialog).findByRole("radio", { name: /创建合并提交/ });
     expect(merge.getAttribute("aria-checked")).toBe("true");
@@ -4034,8 +4031,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("没有上游");
     expect(screen.queryByRole("dialog", { name: "合并分支" })).toBeNull();
@@ -4056,8 +4052,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: /拉取/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
     const detachedAlert = await screen.findByRole("alert");
     expect(detachedAlert.textContent).toContain("游离");
     expect(screen.queryByRole("dialog", { name: "合并分支" })).toBeNull();
@@ -6029,5 +6024,156 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
     } finally {
       globalThis.localStorage?.removeItem("twiglane.terminal.height");
     }
+  });
+});
+
+describe("R3/R4/R5 端到端集成回归", () => {
+  it("R3：未开仓不渲染同步组；开仓后平铺获取/拉取/推送直达动作并展示计数", async () => {
+    const syncSnapshot = { ...snapshot, branch: { ...branch, ahead: 2, behind: 1 } };
+    mocks.openRepository.mockResolvedValueOnce({
+      summary: { name: "demo", path: repoPath },
+      generation: 4,
+      snapshot: syncSnapshot,
+      draft: "",
+      watchDegraded: false,
+    });
+    mocks.fetchRemote.mockReset().mockResolvedValue(syncSnapshot);
+    mocks.pullFastForward.mockReset().mockResolvedValue(syncSnapshot);
+    mocks.pushBranch.mockReset().mockResolvedValue(syncSnapshot);
+    render(App);
+    await waitFor(() => expect(document.querySelector(".welcome-recent button")).toBeTruthy());
+    expect(document.querySelector(".sync-group")).toBeNull();
+
+    await openRepo();
+    const group = screen.getByRole("group", { name: "同步" });
+    expect(group.querySelector('[data-sync-action="pull"] [data-sync-count="pull"]')?.textContent?.trim()).toBe("1");
+    expect(group.querySelector('[data-sync-action="push"] [data-sync-count="push"]')?.textContent?.trim()).toBe("2");
+
+    await fireEvent.click(within(group).getByRole("button", { name: /^获取更新/ }));
+    await waitFor(() => expect(mocks.fetchRemote).toHaveBeenCalledTimes(1));
+
+    const pullBtn = within(group).getByRole("button", { name: /^拉取/ }) as HTMLButtonElement;
+    await waitFor(() => expect(pullBtn.disabled).toBe(false));
+    await fireEvent.click(pullBtn);
+    await waitFor(() => expect(mocks.pullFastForward).toHaveBeenCalledTimes(1));
+
+    const pushBtn = within(group).getByRole("button", { name: /^推送/ }) as HTMLButtonElement;
+    await waitFor(() => expect(pushBtn.disabled).toBe(false));
+    await fireEvent.click(pushBtn);
+    await waitFor(() => expect(mocks.pushBranch).toHaveBeenCalledTimes(1));
+  });
+
+  it("R4：tagSort 默认按时间倒序、标签视图与标签弹窗共享持久化，写盘失败自动回滚", async () => {
+    const tags = [
+      {
+        name: "v2.1.0",
+        targetOid: "2".repeat(40),
+        annotated: true,
+        message: "older release",
+        commitSubject: "older release",
+        tagger: "Ada",
+        taggedAt: 1_700_000_100,
+        createdAt: 1_700_000_100,
+        committedAt: 1_700_000_100,
+      },
+      {
+        name: "v1.2.0",
+        targetOid: "1".repeat(40),
+        annotated: true,
+        message: "newer release",
+        commitSubject: "newer release",
+        tagger: "Ada",
+        taggedAt: 1_700_000_900,
+        createdAt: 1_700_000_900,
+        committedAt: 1_700_000_900,
+      },
+    ];
+    mocks.getSettings.mockResolvedValue({ ...appSettings, tagsView: true, tagSort: "time" });
+    mocks.tagState.mockResolvedValue({ generation: 4, tags, snapshot });
+    mocks.branchState.mockResolvedValue(branchFixture());
+    mocks.setTagSort.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "无法保存标签排序。" });
+
+    render(App);
+    await openRepo();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('.view-switcher [data-view="tags"]')!);
+    const pane = () => document.querySelector<HTMLElement>('.workbench-view[data-view-scope="tags"]')!;
+    const paneTagNames = () => [...pane().querySelectorAll<HTMLElement>("[data-tag-row]")].map((node) => node.dataset.tagRow);
+    await waitFor(() => expect(paneTagNames()).toEqual(["v1.2.0", "v2.1.0"]));
+
+    // 切为按版本号倒序：持久化调用并立即重排
+    const paneSort = within(pane()).getByRole("group", { name: "标签排序方式" });
+    await fireEvent.click(within(paneSort).getByRole("button", { name: "按版本号" }));
+    await waitFor(() => expect(mocks.setTagSort).toHaveBeenCalledWith("version"));
+    await waitFor(() => expect(paneTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+
+    // 打开分支与标签弹窗的标签页：共享同一偏好（按版本号倒序）
+    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    const popover = await screen.findByRole("dialog", { name: "切换分支" });
+    await fireEvent.click(within(popover).getByRole("button", { name: "管理分支与标签" }));
+    const dialog = await screen.findByRole("dialog", { name: "分支与标签" });
+    await fireEvent.click(within(dialog).getByRole("tab", { name: /标签/ }));
+    const dialogTagNames = () => [...dialog.querySelectorAll<HTMLElement>("[data-tag-more]")].map((node) => node.dataset.tagMore);
+    await waitFor(() => expect(dialogTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+
+    // 写盘失败时回滚到旧排序（version）并提示错误
+    const dialogSort = within(dialog).getByRole("group", { name: "标签排序方式" });
+    await fireEvent.click(within(dialogSort).getByRole("button", { name: "按时间" }));
+    await waitFor(() => expect(mocks.setTagSort).toHaveBeenLastCalledWith("time"));
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存标签排序"));
+    await waitFor(() => expect(dialogTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
+    expect(within(dialogSort).getByRole("button", { name: "按版本号" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("R5：historyMenuMode 默认折叠并提升创建项，设置切为平铺后历史右键立即展开且写盘失败回滚", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, historyMenuMode: "nested" });
+    mocks.setHistoryMenuMode.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "无法保存菜单模式。" });
+
+    render(App);
+    await openRepo();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('.view-switcher [data-view="history"]')!);
+    const historyRow = await waitFor(() => {
+      const rows = document.querySelectorAll<HTMLElement>('.workbench-view[data-view-scope="history"] .history-row');
+      expect(rows.length).toBeGreaterThan(1);
+      return rows[1];
+    });
+
+    // 默认折叠模式：创建项直达一级，复制/改写历史/更多保持子菜单
+    await fireEvent.contextMenu(historyRow, { clientX: 60, clientY: 60 });
+    let menu = rootMenu();
+    expect(within(menu).getByRole("menuitem", { name: "从此提交新建分支…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "在此提交新建标签…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制" }).getAttribute("aria-haspopup")).toBe("menu");
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
+
+    // 在设置里切为平铺模式
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+    const modeGroup = await within(settingsDialog).findByRole("group", { name: "历史右键菜单模式" });
+    await fireEvent.click(within(modeGroup).getByRole("button", { name: "平铺" }));
+    await waitFor(() => expect(mocks.setHistoryMenuMode).toHaveBeenCalledWith("flat"));
+    expect(within(modeGroup).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(settingsDialog.querySelector<HTMLElement>('[aria-label="关闭对话框"]')!);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+
+    // 回到历史右键：全部一级平铺展开、无子菜单，复制项带「复制…」前缀
+    await fireEvent.contextMenu(historyRow, { clientX: 60, clientY: 60 });
+    menu = rootMenu();
+    expect(within(menu).getByRole("menuitem", { name: "从此提交新建分支…" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制提交哈希" })).toBeTruthy();
+    expect(menu.querySelector('[aria-haspopup="menu"]')).toBeNull();
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
+
+    // 写盘失败时回滚为「平铺」并报错
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const reopened = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(reopened.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+    const reopenedGroup = await within(reopened).findByRole("group", { name: "历史右键菜单模式" });
+    await fireEvent.click(within(reopenedGroup).getByRole("button", { name: "折叠" }));
+    await waitFor(() => expect(mocks.setHistoryMenuMode).toHaveBeenLastCalledWith("nested"));
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存菜单模式"));
+    expect(within(reopenedGroup).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
   });
 });

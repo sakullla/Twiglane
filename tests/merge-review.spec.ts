@@ -692,20 +692,21 @@ describe("多远程", () => {
 
   it("同步菜单列出上游以外的远程，可单独推送或推送到全部", async () => {
     const props = renderBar();
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    expect(screen.getByRole("button", { name: /^推送/ }).getAttribute("title")).toContain("到 origin/main");
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     expect(props.onSyncOpen).toHaveBeenCalled();
-    expect(screen.getByRole("menuitem", { name: /^推送.*到 origin\/main/ })).toBeTruthy();
     expect(screen.queryByRole("menuitem", { name: /^推送到 origin/ })).toBeNull();
     await fireEvent.click(screen.getByRole("menuitem", { name: /^推送到 upstream/ }));
     expect(props.onPushTo).toHaveBeenCalledWith("upstream");
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /推送到全部 3 个远程/ }));
     expect(props.onPushAll).toHaveBeenCalledTimes(1);
   });
 
   it("远程操作进行中：其他项不可用，取消项可用", async () => {
     const props = renderBar({ disabled: true, remoteBusy: true, pending: "push" });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    expect((screen.getByRole("button", { name: /^推送/ }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     expect((screen.getByRole("menuitem", { name: /^推送到 upstream/ }) as HTMLButtonElement).disabled).toBe(true);
     const cancel = screen.getByRole("menuitem", { name: /取消正在进行的同步/ }) as HTMLButtonElement;
     expect(cancel.disabled).toBe(false);

@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   setBranchGroups: vi.fn(),
   setFilesView: vi.fn(),
   setTagsView: vi.fn(),
+  setTagSort: vi.fn(),
+  setHistoryMenuMode: vi.fn(),
   setTheme: vi.fn(),
   setPanelWidths: vi.fn(),
   openRepository: vi.fn(),
@@ -490,6 +492,33 @@ describe("外壳接线", () => {
     const pull = await screen.findByRole("group", { name: "分叉时的拉取" });
     await waitFor(() => expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true"));
     expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);
+    const historyMenu = screen.getByRole("group", { name: "历史右键菜单模式" });
+    expect(within(historyMenu).getByRole("button", { name: "折叠" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("历史右键菜单模式：切换写回后端，写盘失败时回滚并提示错误", async () => {
+    mocks.getSettings.mockResolvedValue({ ...savedSettings, historyMenuMode: "nested" });
+    mocks.setHistoryMenuMode.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "io", message: "磁盘只读，设置未保存。" });
+    render(App);
+    await waitFor(() => expect(mocks.getSettings).toHaveBeenCalled());
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
+    const group = await screen.findByRole("group", { name: "历史右键菜单模式" });
+    const nestedBtn = within(group).getByRole("button", { name: "折叠" });
+    const flatBtn = within(group).getByRole("button", { name: "平铺" });
+    expect(nestedBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await fireEvent.click(flatBtn);
+    expect(mocks.setHistoryMenuMode).toHaveBeenCalledWith("flat");
+    await waitFor(() => expect(flatBtn.getAttribute("aria-pressed")).toBe("true"));
+
+    await fireEvent.click(nestedBtn);
+    expect(mocks.setHistoryMenuMode).toHaveBeenLastCalledWith("nested");
+    await waitFor(() => expect(flatBtn.getAttribute("aria-pressed")).toBe("true"));
+    expect(nestedBtn.getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("磁盘只读"));
+    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_history_menu_mode", { historyMenuMode })');
   });
 });
 

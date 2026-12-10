@@ -132,7 +132,9 @@
     RemoteProjectHost,
     StatusSnapshot,
     HistoryCommit,
+    HistoryMenuMode,
     PullIntegration,
+    TagSortOrder,
     RepositoryEditSnapshot,
     TaskFileChange,
     TaskModal,
@@ -290,6 +292,10 @@
   let filesViewEnabled = $state(true);
   /** 左栏「标签」视图：默认关闭，设置里开启后才出现。 */
   let tagsViewEnabled = $state(false);
+  /** 标签视图与标签弹窗共享的排序偏好：默认按时间倒序。 */
+  let tagSort = $state<TagSortOrder>("time");
+  /** 提交历史单提交右键菜单模式：默认折叠二级子菜单，可切换为全展开平铺。 */
+  let historyMenuMode = $state<HistoryMenuMode>("nested");
   /** 设置里的「创建 MR / PR」：默认关闭；关闭时不做平台探测、不读令牌、不展示创建入口。 */
   let changeRequestsEnabled = $state(false);
   let resolvedTheme = $derived(resolveTheme(theme, systemDark));
@@ -3108,6 +3114,8 @@
       branchGroups = settings.branchGroups !== false;
       filesViewEnabled = settings.filesView !== false;
       tagsViewEnabled = settings.tagsView === true;
+      tagSort = settings.tagSort === "version" ? "version" : "time";
+      historyMenuMode = settings.historyMenuMode === "flat" ? "flat" : "nested";
       changeRequestsEnabled = settings.changeRequestsEnabled === true;
       terminalPrefs = {
         profile: settings.terminal?.profile ?? null,
@@ -6978,6 +6986,32 @@
     }
   }
 
+  let tagSortSerial = 0;
+  async function changeTagSort(next: TagSortOrder) {
+    const previous = tagSort;
+    const serial = ++tagSortSerial;
+    tagSort = next;
+    try {
+      await api.setTagSort(next);
+    } catch (error) {
+      if (serial === tagSortSerial) tagSort = previous;
+      showError(error);
+    }
+  }
+
+  let historyMenuModeSerial = 0;
+  async function changeHistoryMenuMode(next: HistoryMenuMode) {
+    const previous = historyMenuMode;
+    const serial = ++historyMenuModeSerial;
+    historyMenuMode = next;
+    try {
+      await api.setHistoryMenuMode(next);
+    } catch (error) {
+      if (serial === historyMenuModeSerial) historyMenuMode = previous;
+      showError(error);
+    }
+  }
+
   async function changeBranchGroups(next: boolean) {
     branchGroups = next;
     try {
@@ -8504,6 +8538,7 @@
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
                   {branchGroups}
+                  menuMode={historyMenuMode}
                   paneHead={historyPaneHead}
                   {paneResizer}
                 />
@@ -8534,6 +8569,8 @@
               initialTargetSummary={tagCreateTarget?.summary ?? null}
               onInitialTargetConsumed={() => (tagCreateTarget = null)}
               onAuthRequired={offerSyncLogin}
+              sortOrder={tagSort}
+              onSortOrder={(next) => void changeTagSort(next)}
               {nextId}
               {paneHead}
               {paneResizer}
@@ -9329,6 +9366,8 @@
     onStashSwitchResult={handleStashSwitchResult}
     onOpenMerge={() => openTask("merge")}
     onAuthRequired={offerSyncLogin}
+    sortOrder={tagSort}
+    onSortOrder={(next) => void changeTagSort(next)}
   />
 {:else if taskModal === "settings"}
   <SettingsModal
@@ -9350,6 +9389,8 @@
     onFilesView={(next) => void changeFilesView(next)}
     tagsView={tagsViewEnabled}
     onTagsView={(next) => void changeTagsView(next)}
+    {historyMenuMode}
+    onHistoryMenuMode={(next) => void changeHistoryMenuMode(next)}
     onChangeRequests={(next) => void applyChangeRequests(next)}
     {terminalPrefs}
     {terminalProfiles}

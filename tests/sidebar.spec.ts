@@ -465,23 +465,26 @@ describe("自绘标题栏", () => {
     expect(skip).not.toHaveBeenCalled();
   });
 
-  it("常驻交互项恰好 6 个（仓库/分支｜命令搜索｜同步｜主题｜设置），且不含刷新、发布分支、只关联上游、远程管理", async () => {
+  it("常驻交互项恰好 9 个（仓库/分支｜命令搜索｜获取/拉取/推送/更多同步｜主题｜设置），且不含刷新、发布分支、只关联上游、远程管理", async () => {
     const onPalette = vi.fn();
     const { container } = render(TitleBar, { props: titleProps({ onPalette }) as never });
     const controls = [...container.querySelectorAll("[data-titlebar-control]")];
-    expect(controls).toHaveLength(6);
-    // 下拉未打开时，标题栏里的应用可交互元素也只有这 6 个（同步的三个动作收在组内菜单）；
+    expect(controls).toHaveLength(9);
+    // 下拉未打开时，标题栏里的应用可交互元素也只有这 9 个（获取/拉取/推送平铺，扩展项收在更多同步菜单）；
     // 自绘窗口按钮属于窗口装饰，不算应用交互项。
     const appButtons = [...container.querySelectorAll("button")].filter(
       (item) => item.closest(".titlebar-window-controls") === null,
     );
-    expect(appButtons).toHaveLength(6);
+    expect(appButtons).toHaveLength(9);
     const text = controls.map((item) => `${item.getAttribute("aria-label")} ${item.textContent}`).join(" ");
     expect(text).not.toContain("品牌");
     expect(text).toContain("当前仓库");
     expect(text).toContain("当前分支");
     expect(text).toContain("命令面板");
-    expect(text).toContain("同步");
+    expect(text).toContain("获取");
+    expect(text).toContain("拉取");
+    expect(text).toContain("推送");
+    expect(text).toContain("更多同步");
     expect(text).toContain("主题");
     expect(text).toContain("设置");
     expect(text).not.toContain("刷新");
@@ -509,31 +512,42 @@ describe("自绘标题栏", () => {
     expect(onPalette).toHaveBeenCalledTimes(1);
   });
 
-  it("同步组一处提供获取、拉取、推送，并把动作回写给调用方", async () => {
+  it("同步组直接平铺获取、拉取、推送按钮，点击直达回调且更多同步菜单不再重复列举三项", async () => {
     const onFetch = vi.fn();
     const onPull = vi.fn();
     const onPush = vi.fn();
     render(TitleBar, { props: titleProps({ ahead: 2, behind: 1, onFetch, onPull, onPush }) as never });
-    const sync = screen.getByRole("button", { name: "同步 领先 2，落后 1，未核对远程" });
-    await fireEvent.click(sync);
-    expect(screen.getAllByRole("menuitem")).toHaveLength(4);
-    expect(screen.getByRole("menuitem", { name: /获取更新/ })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: /拉取 1 个提交/ }).textContent).toContain("分叉");
-    expect(screen.getByRole("menuitem", { name: /推送 2 个提交/ })).toBeTruthy();
-    await fireEvent.click(screen.getByRole("menuitem", { name: /获取更新/ }));
-    expect(onFetch).toHaveBeenCalled();
-    expect(onPull).not.toHaveBeenCalled();
+    const group = screen.getByRole("group", { name: "同步" });
+    const fetchBtn = within(group).getByRole("button", { name: /^获取更新/ });
+    const pullBtn = within(group).getByRole("button", { name: /^拉取 1 个提交/ });
+    const pushBtn = within(group).getByRole("button", { name: /^推送 2 个提交/ });
+    expect(pullBtn.getAttribute("title")).toContain("分叉");
+    await fireEvent.click(fetchBtn);
+    await fireEvent.click(pullBtn);
+    await fireEvent.click(pushBtn);
+    expect(onFetch).toHaveBeenCalledTimes(1);
+    expect(onPull).toHaveBeenCalledTimes(1);
+    expect(onPush).toHaveBeenCalledTimes(1);
+
+    const more = screen.getByRole("button", { name: "更多同步 领先 2，落后 1，未核对远程" });
+    await fireEvent.click(more);
+    const menu = screen.getByRole("menu", { name: "更多同步" });
+    expect(within(menu).queryByRole("menuitem", { name: /获取更新/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /^拉取/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /^推送 \d/ })).toBeNull();
+    expect(menu.querySelector("[data-sync-menu-status]")?.textContent).toContain("领先 2，落后 1");
+    expect(within(menu).getByRole("menuitem", { name: /^远程/ })).toBeTruthy();
   });
 
-  it("折叠状态下用箭头区分待推送与待拉取，未核对/过期的远程状态直接写在按钮里", () => {
+  it("平铺按钮用箭头计数区分待推送与待拉取，未核对/过期的远程状态挂在更多同步按钮里", () => {
     const pending = render(TitleBar, { props: titleProps({ ahead: 2, behind: 1 }) as never });
-    const push = pending.container.querySelector('[data-sync-count="push"]');
-    const pull = pending.container.querySelector('[data-sync-count="pull"]');
+    const push = pending.container.querySelector('[data-sync-action="push"] [data-sync-count="push"]');
+    const pull = pending.container.querySelector('[data-sync-action="pull"] [data-sync-count="pull"]');
     expect(push?.textContent?.trim(), "待推送带向上箭头").toBe("2");
     expect(push?.querySelector(".icon"), "方向是图标，不只是两个数字").toBeTruthy();
     expect(pull?.textContent?.trim()).toBe("1");
     expect(pull?.querySelector(".icon")).toBeTruthy();
-    expect(pending.container.querySelector('[data-sync-remote="off"]')?.textContent?.trim()).toBe("未核");
+    expect(pending.container.querySelector('[data-sync-action="more"] [data-sync-remote="off"]')?.textContent?.trim()).toBe("未核");
     pending.unmount();
 
     const stale = render(TitleBar, {
@@ -542,7 +556,7 @@ describe("自绘标题栏", () => {
     const marker = stale.container.querySelector('[data-sync-remote="stale"]');
     expect(marker?.textContent?.trim()).toBe("过期");
     expect(marker?.getAttribute("title"), "过期要说清上次检查时间").toContain("上次检查");
-    const button = screen.getByRole("button", { name: /^同步/ });
+    const button = screen.getByRole("button", { name: /^更多同步/ });
     expect(button.getAttribute("aria-label")).toContain("远程状态已过期");
     expect(button.getAttribute("title")).toContain("计数不代表最新");
     stale.unmount();
@@ -551,33 +565,53 @@ describe("自绘标题栏", () => {
       props: titleProps({ ahead: 0, behind: 0, remoteState: "live", remoteCheckedAtMs: Date.UTC(2026, 10, 8, 1, 2) }) as never,
     });
     expect(live.container.querySelector("[data-sync-remote]"), "刚核对过就不再挂「未核/过期」").toBeNull();
-    expect(screen.getByRole("button", { name: /^同步/ }).getAttribute("aria-label")).toContain("已于");
+    expect(screen.getByRole("button", { name: /^更多同步/ }).getAttribute("aria-label")).toContain("已于");
     live.unmount();
   });
 
-  it("同步菜单底部进入远程；写入中菜单仍能打开，同步动作禁用而远程可用", async () => {
+  it("同步菜单底部进入远程；写入中平铺动作与扩展写入禁用而远程可用", async () => {
     const onRemote = vi.fn();
-    render(TitleBar, { props: titleProps({ onRemote, disabled: true }) as never });
-    await fireEvent.click(screen.getByRole("button", { name: /^同步/ }));
+    render(TitleBar, {
+      props: titleProps({
+        onRemote,
+        disabled: true,
+        forcePushAvailable: true,
+        onForcePush: vi.fn(),
+        remotes: ["origin", "mirror"],
+        upstream: "origin/main",
+      }) as never,
+    });
+    expect((screen.getByRole("button", { name: /^获取更新/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /^拉取/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /^推送/ }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
     const items = screen.getAllByRole("menuitem") as HTMLButtonElement[];
     expect(items.at(-1)?.textContent, "远程在菜单最底部").toContain("远程");
     expect(items.map((item) => item.disabled)).toEqual([true, true, true, false]);
     await fireEvent.click(items.at(-1)!);
     expect(onRemote).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("menu")).toBeNull();
-    expect(document.activeElement, "菜单卸载前先把焦点还给触发按钮").toBe(screen.getByRole("button", { name: /^同步/ }));
+    expect(document.activeElement, "菜单卸载前先把焦点还给触发按钮").toBe(screen.getByRole("button", { name: /^更多同步/ }));
   });
 
-  it("同步菜单全程可用键盘：方向键打开并移动，Esc 关闭并把焦点还给触发按钮", async () => {
-    render(TitleBar, { props: titleProps() as never });
-    const sync = screen.getByRole("button", { name: /^同步/ });
+  it("更多同步菜单全程可用键盘：方向键打开并移动，Esc 关闭并把焦点还给触发按钮", async () => {
+    render(TitleBar, {
+      props: titleProps({
+        ahead: 1,
+        onLoadPending: vi.fn(),
+        forcePushAvailable: true,
+        onForcePush: vi.fn(),
+      }) as never,
+    });
+    const sync = screen.getByRole("button", { name: /^更多同步/ });
     sync.focus();
     await fireEvent.keyDown(sync, { key: "ArrowDown" });
     const items = screen.getAllByRole("menuitem");
+    expect(items).toHaveLength(3);
     await waitFor(() => expect(document.activeElement).toBe(items[0]));
     await fireEvent.keyDown(items[0], { key: "ArrowUp" });
-    expect(document.activeElement, "向上循环到底部的远程").toBe(items[3]);
-    await fireEvent.keyDown(items[3], { key: "ArrowDown" });
+    expect(document.activeElement, "向上循环到底部的远程").toBe(items[2]);
+    await fireEvent.keyDown(items[2], { key: "ArrowDown" });
     expect(document.activeElement).toBe(items[0]);
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
@@ -620,7 +654,7 @@ describe("自绘标题栏", () => {
 
   it("分支提示区分未关联上游和游离 HEAD，并维持标题栏控件数量", async () => {
     const { container, rerender } = render(TitleBar, { props: titleProps({ upstreamMissing: true }) as never });
-    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(6);
+    expect(container.querySelectorAll("[data-titlebar-control]")).toHaveLength(9);
     expect(container.querySelector(".branch-hint")?.textContent).toBe("未关联上游");
     expect(container.textContent).not.toContain("发布分支");
 
@@ -642,7 +676,7 @@ describe("自绘标题栏", () => {
 
   it("Windows 自绘窗口按钮不占用常驻控制项，macOS 不留自绘按钮", () => {
     const windows = render(TitleBar, { props: titleProps({ platform: "windows" }) as never });
-    expect(windows.container.querySelectorAll("[data-titlebar-control]")).toHaveLength(6);
+    expect(windows.container.querySelectorAll("[data-titlebar-control]")).toHaveLength(9);
     expect(screen.getByRole("button", { name: "最小化窗口" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "关闭窗口" }).hasAttribute("data-titlebar-control")).toBe(false);
     windows.unmount();
@@ -1374,7 +1408,12 @@ describe("外壳样式契约", () => {
           ".titlebar-win-btn",
           ".titlebar-settings",
           ".branch-hint",
+          ".sync-group",
+          ".sync-btn",
+          ".sync-btn-label",
           ".sync-pill",
+          ".sync-more-btn",
+          ".sync-menu-status",
           ".subtle-count",
           ".pane",
           ".changes",
@@ -1492,8 +1531,10 @@ describe("外壳样式契约", () => {
     const iconBtn = layoutCss.match(/\.titlebar \.icon-btn\s*\{([^}]*)\}/)?.[1] ?? "";
     expect(iconBtn, "主题与设置两个图标按钮同高").toMatch(/height:\s*var\(--titlebar-control\)/);
     expect(iconBtn, "标题栏图标按钮不再写死高度").not.toMatch(/height:\s*\d+px/);
-    // 同步与设置只追加不涉及高度的声明（.sync-pill 宽度/内边距、.titlebar-settings 颜色）。
+    // 同步与设置只追加不涉及高度的声明（.sync-btn/.sync-pill/.sync-more-btn 宽度/内边距、.titlebar-settings 颜色）。
+    expect(ruleBody(layoutCss, ".sync-btn"), "平铺同步按钮不另写高度").not.toMatch(/height:/);
     expect(ruleBody(layoutCss, ".sync-pill"), "同步项不另写高度").not.toMatch(/height:/);
+    expect(ruleBody(layoutCss, ".sync-more-btn"), "更多同步按钮不另写高度").not.toMatch(/height:/);
     expect(ruleBody(layoutCss, ".titlebar-settings"), "设置项不另写高度").not.toMatch(/height:/);
   });
 

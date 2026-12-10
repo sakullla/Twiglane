@@ -221,7 +221,7 @@ describe("R7：全导航与帮助组件动态读取同一份生效快捷键", ()
     expect(pushOption.querySelector("kbd")).toBeNull();
     cleanup();
 
-    // 3. TitleBar：分支按钮、命令面板触发按钮、同步菜单拉取/推送全部动态读取。
+    // 3. TitleBar：分支按钮、命令面板触发按钮、平铺拉取/推送按钮全部动态读取。
     render(TitleBar, {
       props: {
         repo: { name: "demo", path: "/repo" },
@@ -243,11 +243,10 @@ describe("R7：全导航与帮助组件动态读取同一份生效快捷键", ()
     const paletteBtn = screen.getByRole("button", { name: "命令面板" });
     expect(paletteBtn.querySelector("kbd")?.textContent?.trim()).toBe(effectiveShortcutLabel("palette.open"));
     expect(paletteBtn.getAttribute("title")).not.toContain("或 ?");
-    await fireEvent.click(screen.getByRole("button", { name: /同步/ }));
-    const pullMenu = screen.getByRole("menuitem", { name: /拉取/ });
-    expect(pullMenu.querySelector("kbd")?.textContent?.trim()).toBe(effectiveShortcutLabel("sync.pull"));
-    const pushMenu = screen.getByRole("menuitem", { name: /推送/ });
-    expect(pushMenu.querySelector("kbd")).toBeNull();
+    const pullBtn = screen.getByRole("button", { name: /^拉取/ });
+    expect(pullBtn.getAttribute("title")).toContain(effectiveShortcutLabel("sync.pull")!);
+    const pushBtn = screen.getByRole("button", { name: /^推送/ });
+    expect(pushBtn.getAttribute("title")).not.toContain("⇧ U");
     cleanup();
 
     // 4. ViewSwitcher：视图切换提示同步显示自定义键位。

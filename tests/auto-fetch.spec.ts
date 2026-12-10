@@ -288,6 +288,32 @@ describe("远程窗口：重命名、推送地址、删除与获取全部", () =
 
   afterEach(() => cleanup());
 
+  it("更多操作菜单挂在弹窗滚动容器之外，单条远程时不被高度裁切且 Esc 只关菜单", async () => {
+    const props = show();
+    const more = await screen.findByRole("button", { name: "origin 的更多操作" });
+    await fireEvent.click(more);
+    const menu = screen.getByRole("menu", { name: "origin 的更多操作" });
+    expect(menu.closest(".list-box"), "菜单不得落在 overflow:auto 的列表容器内").toBeNull();
+    expect(menu.closest(".modal-card"), "菜单不得落在 overflow:hidden 的弹窗卡片内").toBeNull();
+    expect(menu.classList.contains("context-menu")).toBe(true);
+    expect(within(menu).getByRole("menuitem", { name: "重命名" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "设置推送地址" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "删除…" })).toBeTruthy();
+
+    await fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "origin 的更多操作" })).toBeNull();
+    expect(props.onClose, "按 Esc 先关菜单，不误关远程弹窗").not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(more);
+
+    // 指针再次点击同一个触发按钮收起菜单，而不是关了又立刻重开。
+    await fireEvent.click(more);
+    expect(screen.getByRole("menu", { name: "origin 的更多操作" })).toBeTruthy();
+    await fireEvent.pointerDown(more);
+    await fireEvent.mouseDown(more);
+    await fireEvent.click(more);
+    expect(screen.queryByRole("menu", { name: "origin 的更多操作" })).toBeNull();
+  });
+
   it("重命名：行内编辑后调用 renameRemote，列表与同步菜单远程名随之更新", async () => {
     mocks.renameRemote.mockResolvedValue(remoteList([{ ...origin, name: "upstream" }]));
     const props = show();

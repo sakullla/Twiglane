@@ -4,6 +4,7 @@
   import { normalizeError } from "../errors";
   import type { AppFailure, HttpCredential, OpenedRepository, RemoteInfo, StatusSnapshot } from "../types";
   import BranchDialog from "./BranchDialog.svelte";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import HttpAuthForm from "./HttpAuthForm.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -316,8 +317,10 @@
 
   /* ---- 远程管理（R6）：每行「⋯」菜单里的重命名、推送地址与删除 ---- */
 
-  /** 展开「⋯」菜单的远程。 */
-  let rowMenu = $state<string | null>(null);
+  /** 展开「⋯」菜单的远程；通过 Modal 外层的固定定位 ContextMenu 渲染，避免被 .list-box / .modal-card 的滚动容器裁切。 */
+  let rowMenu = $state<{ remote: string; request: ContextMenuRequest; returnFocus: HTMLElement | null } | null>(null);
+  /** 指针按下已展开的同一「⋯」按钮时记录远程名，避免 capture 阶段关闭后紧接着的 click 再次打开。 */
+  let dismissingRowMenu: string | null = null;
   /** 行内重命名。 */
   let renaming = $state<{ from: string; value: string } | null>(null);
   /** 行内编辑推送地址。 */
@@ -341,8 +344,64 @@
     onSnapshot(result.snapshot);
   }
 
-  function toggleRowMenu(name: string) {
-    rowMenu = rowMenu === name ? null : name;
+  function remoteMenuEntries(remote: RemoteInfo): ContextMenuEntry[] {
+    const busyReason = blocked ? BUSY_REASON : undefined;
+    return [
+      {
+        id: "rename",
+        label: "重命名",
+        icon: "pencil",
+        title: "以它为上游的分支随之更新",
+        disabledReason: busyReason,
+        run: () => startRename(remote),
+      },
+      {
+        id: "push-url",
+        label: remote.pushUrl ? "修改或清除推送地址" : "设置推送地址",
+        icon: "upload",
+        title: "推送使用与获取不同的地址",
+        disabledReason: busyReason,
+        run: () => startPushUrl(remote),
+      },
+      { separator: true },
+      {
+        id: "remove",
+        label: "删除…",
+        icon: "trash",
+        title: "先列出将失去上游的分支再确认",
+        danger: true,
+        disabledReason: busyReason,
+        run: () => void startRemove(remote),
+      },
+    ];
+  }
+
+  function openRowMenu(remote: RemoteInfo, point: { x: number; y: number }, returnFocus: HTMLElement | null) {
+    rowMenu = {
+      remote: remote.name,
+      returnFocus,
+      request: {
+        x: point.x,
+        y: point.y,
+        entries: remoteMenuEntries(remote),
+        label: `${remote.name} 的更多操作`,
+      },
+    };
+  }
+
+  function toggleRowMenu(remote: RemoteInfo, anchor: HTMLElement) {
+    if (dismissingRowMenu === remote.name) {
+      dismissingRowMenu = null;
+      rowMenu = null;
+      return;
+    }
+    dismissingRowMenu = null;
+    if (rowMenu?.remote === remote.name) {
+      rowMenu = null;
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    openRowMenu(remote, { x: rect.right - 220, y: rect.bottom + 6 }, anchor);
   }
 
   function startRename(remote: RemoteInfo) {
@@ -573,7 +632,23 @@
         {@const upstreamRemote = opened?.snapshot.branch.upstream?.split("/")[0] ?? null}
         {@const branchName = opened?.snapshot.branch.detached ? null : (opened?.snapshot.branch.name ?? null)}
         {#each remotes as remote (remote.name)}
-          <div class="list-row remote-row" class:editing={remote.name === remoteName.trim()}>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="list-row remote-row"
+            class:editing={remote.name === remoteName.trim()}
+            oncontextmenu={(event) => {
+              if (blocked) return;
+              event.preventDefault();
+              const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-remote-more]");
+              openRowMenu(remote, { x: event.clientX, y: event.clientY }, moreBtn);
+            }}
+            onkeydown={(event) => {
+              if (blocked || !isContextKey(event)) return;
+              event.preventDefault();
+              const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-remote-more]");
+              openRowMenu(remote, pointFor(event.currentTarget), moreBtn);
+            }}
+          >
             <Icon name="cloud" />
             <div class="lr-main">
               <span class="lr-title">
@@ -671,42 +746,22 @@
             <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : `修改 ${remote.name} 的地址`} disabled={blocked} onclick={() => editRemote(remote)}>
               <Icon name="pencil" size={13} />修改
             </button>
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                aria-label={`${remote.name} 的更多操作`}
-                aria-haspopup="menu"
-                aria-expanded={rowMenu === remote.name}
-                data-remote-more={remote.name}
-                title={blocked ? BUSY_REASON : "重命名、推送地址、删除"}
-                disabled={blocked}
-                onclick={() => toggleRowMenu(remote.name)}
-              >
-                <Icon name="more" size={14} />
-              </button>
-              {#if rowMenu === remote.name}
-                <div class="menu" role="menu" aria-label={`${remote.name} 的更多操作`} tabindex="-1" data-remote-menu
-                  onkeydown={(event) => {
-                    if (event.key === "Escape") {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      rowMenu = null;
-                    }
-                  }}
-                >
-                  <button type="button" class="menu-item" role="menuitem" data-remote-action="rename" onclick={() => startRename(remote)}>
-                    <Icon name="pencil" /><span>重命名<small>以它为上游的分支随之更新</small></span>
-                  </button>
-                  <button type="button" class="menu-item" role="menuitem" data-remote-action="push-url" onclick={() => startPushUrl(remote)}>
-                    <Icon name="upload" /><span>{remote.pushUrl ? "修改或清除推送地址" : "设置推送地址"}<small>推送使用与获取不同的地址</small></span>
-                  </button>
-                  <button type="button" class="menu-item danger" role="menuitem" data-remote-action="remove" onclick={() => void startRemove(remote)}>
-                    <Icon name="trash" /><span>删除…<small>先列出将失去上游的分支再确认</small></span>
-                  </button>
-                </div>
-              {/if}
-            </div>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              aria-label={`${remote.name} 的更多操作`}
+              aria-haspopup="menu"
+              aria-expanded={rowMenu?.remote === remote.name}
+              data-remote-more={remote.name}
+              title={blocked ? BUSY_REASON : "重命名、推送地址、删除"}
+              disabled={blocked}
+              onpointerdown={() => {
+                dismissingRowMenu = rowMenu?.remote === remote.name ? remote.name : null;
+              }}
+              onclick={(event) => toggleRowMenu(remote, event.currentTarget)}
+            >
+              <Icon name="more" size={14} />
+            </button>
           </div>
         {/each}
       {/if}
@@ -740,6 +795,13 @@
       </button>
     {/snippet}
   </Modal>
+  {#if rowMenu}
+    <ContextMenu
+      request={rowMenu.request}
+      returnFocus={rowMenu.returnFocus}
+      onClose={() => (rowMenu = null)}
+    />
+  {/if}
 {:else if mode === "branch" && opened}
   <BranchDialog {opened} {disabled} {branchGroups} {onClose} {onBusy} {onSnapshot} {onFailure} {onNotice} {onOpenHistory} onOpened={onOpenWorktree} beforeOpen={beforeOpenWorktree} {nextId} {onAuthRequired} />
 {/if}

@@ -9,6 +9,8 @@
     shortcut?: string;
     /** 不可用时的原因：作为条目提示显示，条目本身不可点。 */
     disabledReason?: string;
+    /** 可用时的补充悬停提示（不撑高紧凑单行菜单）。 */
+    title?: string;
     danger?: boolean;
     /** 开关类条目：给出时按 menuitemcheckbox 渲染，右侧显示勾选状态。 */
     checked?: boolean;
@@ -465,7 +467,7 @@
           aria-describedby={entry.disabledReason ? `context-reason-${depth}-${reasonOwner(level.entries, index)}` : undefined}
           aria-label={entry.label}
           aria-keyshortcuts={entry.shortcut ? shortcutKeys(entry.shortcut) : undefined}
-          title={entry.disabledReason ?? undefined}
+          title={entry.disabledReason ?? entry.title ?? undefined}
           onmousemove={() => hover(depth, index, entry)}
           onclick={() => run(depth, index)}
         >

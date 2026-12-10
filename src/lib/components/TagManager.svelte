@@ -1,14 +1,14 @@
 <script lang="ts">
   import { BUSY_REASON, nextRelativeTimeChange, relativeTime } from "../ui";
   import { isImeComposing } from "../shortcut-bindings.svelte";
-  import { filterCounts, matchesTagFilter, previousTag, suggestNextVersion, tagKind, tagRemoteState, validateTagName, type TagFilter } from "../tags";
+  import { filterCounts, matchesTagFilter, previousTag, sortTags, suggestNextVersion, tagKind, tagRemoteState, tagTimestamp, validateTagName, type TagFilter } from "../tags";
   import { tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
   import { nextIndex } from "../layout";
   import { joinMenuGroups } from "../menu-helpers";
-  import type { AppFailure, CompareRef, HttpCredential, OpenedRepository, StatusSnapshot, TagRecord, TagState } from "../types";
+  import type { AppFailure, CompareRef, HttpCredential, OpenedRepository, StatusSnapshot, TagRecord, TagSortOrder, TagState } from "../types";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -56,6 +56,10 @@
      * 也不跑相对时间定时器；重新显示时按当前仓库补读一次。
      */
     active?: boolean;
+    /** 标签列表排序方式；缺省按时间倒序。与宿主持久化设置同步。 */
+    sortOrder?: TagSortOrder;
+    /** 切换排序方式回调；传入时交由宿主持久化并回传 sortOrder，未传时组件内部切换。 */
+    onSortOrder?: (order: TagSortOrder) => void;
   }
 
   let {
@@ -78,10 +82,23 @@
     paneResizer,
     onInitialTargetConsumed,
     active = true,
+    sortOrder,
+    onSortOrder,
   }: Props = $props();
 
-  /** 整体替换、从不就地修改：不做深层代理，标签多时省下每条记录的响应式开销。 */
-  let tags = $state.raw<TagRecord[]>([]);
+  const SORT_OPTIONS: { id: TagSortOrder; label: string; title: string }[] = [
+    { id: "time", label: "按时间", title: "按时间倒序排列（最新创建的标签在前）" },
+    { id: "version", label: "按版本号", title: "按版本号倒序排列（高版本在前）" },
+  ];
+
+  /** 整体替换、从不就地修改：保留接口返回的原始顺序（Git --sort=-version:refname），展示顺序由 sortTags 派生。 */
+  let rawTags = $state.raw<TagRecord[]>([]);
+  let localSortOrder = $state<TagSortOrder>(untrack(() => sortOrder ?? "time"));
+  $effect(() => {
+    if (sortOrder !== undefined) localSortOrder = sortOrder;
+  });
+  let activeSortOrder = $derived<TagSortOrder>(onSortOrder ? (sortOrder ?? localSortOrder) : localSortOrder);
+  let tags = $derived(sortTags(rawTags, activeSortOrder));
   /** 新建表单按需展开，展开时替换搜索和列表。 */
   let creating = $state(untrack(() => Boolean(initialTarget)));
   let nameInput = $state<HTMLInputElement | null>(null);
@@ -225,16 +242,43 @@
     return position === undefined ? null : (tags[position + 1] ?? null);
   });
 
-  function tagTime(tag: TagRecord): number {
-    return tag.taggedAt ?? tag.createdAt;
+  function setSortOrder(next: TagSortOrder) {
+    if (next === activeSortOrder) return;
+    // 切换排序时保持当前正在查看的可见标签选中，避免重排后突然跳到新的首项。
+    if (layout === "pane" && selectedName === null && selectedTag && visible.some((item) => item.name === selectedTag.name)) {
+      selectedName = selectedTag.name;
+    }
+    if (onSortOrder) {
+      if (sortOrder === undefined) localSortOrder = next;
+      onSortOrder(next);
+    } else {
+      localSortOrder = next;
+    }
   }
+
+  // 排序切换后若当前已选标签仍在可见列表内，滚动使其保持可见位置。
+  let lastSortOrder = untrack(() => activeSortOrder);
+  $effect(() => {
+    const currentOrder = activeSortOrder;
+    if (currentOrder === lastSortOrder) return;
+    lastSortOrder = currentOrder;
+    if (layout !== "pane" || !active) return;
+    const keepName = untrack(() => selectedTag?.name ?? null);
+    if (!keepName) return;
+    void tick().then(() => {
+      const row = Array.from(listBox?.querySelectorAll<HTMLElement>("[data-tag-row]") ?? []).find(
+        (el) => el.dataset.tagRow === keepName,
+      );
+      row?.scrollIntoView?.({ block: "nearest" });
+    });
+  });
 
   // 列表行的相对时间：到下一次文字变化时刷新一次，不做固定间隔轮询。
   $effect(() => {
     if (layout !== "pane" || !active) return;
     const shownAt = now;
     let next = Infinity;
-    for (const tag of tags) next = Math.min(next, nextRelativeTimeChange(tagTime(tag), shownAt));
+    for (const tag of tags) next = Math.min(next, nextRelativeTimeChange(tagTimestamp(tag), shownAt));
     if (!Number.isFinite(next)) return;
     const timer = setTimeout(() => (now = Date.now()), Math.max(1000, next - shownAt));
     return () => clearTimeout(timer);
@@ -243,13 +287,13 @@
   // 新建表单：名称为空时预填下一个版本号（标签读完后也补一次），用户动过就不再改。
   $effect(() => {
     if (layout !== "pane" || !creating || !loaded?.ok) return;
-    void tags;
+    void rawTags;
     untrack(() => prefillName());
   });
 
   function prefillName() {
     if (layout !== "pane" || nameTouched || name !== "") return;
-    const suggestion = suggestNextVersion(tags);
+    const suggestion = suggestNextVersion(rawTags);
     if (!suggestion) return;
     name = suggestion;
     void tick().then(() => {
@@ -429,7 +473,7 @@
   }
 
   function apply(result: TagState) {
-    tags = result.tags;
+    rawTags = result.tags;
     onSnapshot(result.snapshot);
   }
 
@@ -438,7 +482,7 @@
    * 免得宿主替换仓库状态并重读当前差异。更新的快照照常交回。
    */
   function applyRead(result: TagState) {
-    tags = result.tags;
+    rawTags = result.tags;
     if (result.snapshot.generation > opened.generation) onSnapshot(result.snapshot);
   }
 
@@ -1122,6 +1166,20 @@
   {#if loaded?.ok}<span class="count">{tags.length}</span>{/if}
 {/snippet}
 
+{#snippet sortToggle()}
+  <div class="segmented tag-sort-toggle" role="group" aria-label="标签排序方式">
+    {#each SORT_OPTIONS as option (option.id)}
+      <button
+        type="button"
+        data-tag-sort={option.id}
+        aria-pressed={activeSortOrder === option.id}
+        title={option.title}
+        onclick={() => setSortOrder(option.id)}
+      >{option.label}</button>
+    {/each}
+  </div>
+{/snippet}
+
 {#snippet remoteSelect()}
   {#if remoteNames.length > 1}
     <select
@@ -1189,6 +1247,10 @@
               {/each}
             </div>
           </div>
+          <div class="tag-pane-sort">
+            <span class="tag-sort-label">排序</span>
+            {@render sortToggle()}
+          </div>
           {#if batchProgress}
             <div class="tag-batch" data-tag-batch-progress role="status">
               <span class="spinner"></span><span>正在推送标签 {batchProgress.done} / {batchProgress.total}</span>
@@ -1238,7 +1300,7 @@
                 {@const remoteState = tagRemoteState(tag, remoteTags)}
                 {@const kind = tagKind(tag)}
                 {@const isSelected = !creating && selectedTag?.name === tag.name}
-                {@const time = tagTime(tag)}
+                {@const time = tagTimestamp(tag)}
                 {@const subline = kind === "annotated" ? tag.message : tag.commitSubject || (kind === "unknown" ? tag.message : "")}
                 <button
                   type="button"
@@ -1294,6 +1356,7 @@
               {opened}
               {tag}
               previous={selectedPrevious}
+              sortOrder={activeSortOrder}
               {remote}
               status={remoteStatus(tag)}
               {blocked}
@@ -1333,6 +1396,7 @@
   {:else}
     <div class="tag-list-tools">
       {@render searchField()}
+      {@render sortToggle()}
       {@render remoteSelect()}
       <!-- 检查中不禁用：禁用会把焦点弄丢，Esc 就到不了 Modal。 -->
       <button type="button" class="icon-btn" aria-label="刷新远程状态" aria-busy={remoteChecking} title={`重新读取 ${remote} 上的标签`} onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}>
@@ -1358,6 +1422,7 @@
       {:else}
         {#each visible as tag (tag.name)}
           {@const status = remoteStatus(tag)}
+          {@const time = tagTimestamp(tag)}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="list-row tag-row"
@@ -1380,7 +1445,7 @@
               <span class="lr-sub tag-target">
                 <code>{shortOid(tag.targetOid)}</code>
                 <button type="button" aria-label={`复制标签 ${tag.name} 的目标 Hash`} title="复制完整目标 Hash" onclick={() => copyOid(tag.targetOid)}><Icon name={copied === tag.targetOid ? "check" : "copy"} size={11} class={copied === tag.targetOid ? "tag-copied" : ""} /></button>
-                <span>·</span><span title={formatAuthoredAt(tag.createdAt)}>{formatAuthoredAt(tag.createdAt)}</span>
+                <span>·</span><span title={formatAuthoredAt(time)}>{formatAuthoredAt(time)}</span>
               </span>
               {#if tag.message}<span class="lr-desc">{tag.message}</span>{/if}
             </div>

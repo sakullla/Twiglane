@@ -20,6 +20,7 @@ vi.mock("../src/lib/api", () => ({
   api: { tagState, tagRemoteState, createTag, deleteTag, deleteRemoteTag, pushTag, remoteState, tagRange, compareFiles, resolveRevision },
 }));
 
+import { formatAuthoredAt } from "../src/lib/history";
 import TagManager from "../src/lib/components/TagManager.svelte";
 
 const opened: OpenedRepository = {
@@ -549,6 +550,96 @@ describe("标签管理", () => {
     );
     expect(deleteTag).not.toHaveBeenCalled();
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("upstream"));
+  });
+
+  describe("R4 排序切换与时间显示（dialog 布局）", () => {
+    const T = 1_700_000_000;
+    const olderHigh = {
+      name: "2.1.0",
+      targetOid: "b".repeat(40),
+      message: "backend release",
+      createdAt: T + 100,
+      annotated: false,
+      taggedAt: null,
+    };
+    const newerLow = {
+      name: "1.2.0",
+      targetOid: "a".repeat(40),
+      message: "frontend release",
+      createdAt: T + 50,
+      annotated: true,
+      taggedAt: T + 500,
+    };
+    const zeroTime = {
+      name: "0.9.0",
+      targetOid: "c".repeat(40),
+      message: "legacy",
+      createdAt: 0,
+      annotated: false,
+      taggedAt: null,
+    };
+
+    const rowNames = () =>
+      Array.from(document.querySelectorAll<HTMLElement>(".tag-row .lr-title > span:first-child")).map(
+        (el) => el.textContent?.trim(),
+      );
+
+    it("默认按时间倒序（优先 taggedAt、0 时间置后），行时间使用 tagTimestamp，并支持切换版本号倒序", async () => {
+      tagState.mockResolvedValue({
+        generation: 3,
+        tags: [olderHigh, newerLow, zeroTime],
+        snapshot: opened.snapshot,
+      });
+      renderTags();
+      await vi.waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]));
+
+      const timeBtn = document.querySelector<HTMLButtonElement>('[data-tag-sort="time"]')!;
+      const versionBtn = document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!;
+      expect(timeBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(versionBtn.getAttribute("aria-pressed")).toBe("false");
+
+      // Dialog 行时间统一取 tagTimestamp（优先 taggedAt 而非 createdAt）
+      const newerRow = screen.getByText("1.2.0").closest(".tag-row")!;
+      expect(newerRow.textContent).toContain(formatAuthoredAt(T + 500));
+      expect(newerRow.textContent).not.toContain(formatAuthoredAt(T + 50));
+
+      await fireEvent.click(versionBtn);
+      expect(rowNames()).toEqual(["2.1.0", "1.2.0", "0.9.0"]);
+      expect(versionBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(timeBtn.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("受控 sortOrder / onSortOrder 支持与外部状态同步", async () => {
+      tagState.mockResolvedValue({
+        generation: 3,
+        tags: [olderHigh, newerLow],
+        snapshot: opened.snapshot,
+      });
+      const onSortOrder = vi.fn();
+      const baseProps = {
+        opened,
+        disabled: false,
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenHistory: vi.fn(),
+        nextId: () => 7,
+        sortOrder: "time" as const,
+        onSortOrder,
+      };
+      const view = render(TagManager, { props: baseProps });
+      await vi.waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0"]));
+
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!);
+      expect(onSortOrder).toHaveBeenCalledWith("version");
+      // 受控模式以父级 sortOrder 为准
+      expect(rowNames()).toEqual(["1.2.0", "2.1.0"]);
+
+      await view.rerender({ ...baseProps, sortOrder: "version" as const });
+      expect(rowNames()).toEqual(["2.1.0", "1.2.0"]);
+      expect(document.querySelector('[data-tag-sort="version"]')?.getAttribute("aria-pressed")).toBe("true");
+    });
   });
 });
 
@@ -1339,6 +1430,149 @@ describe("标签视图（pane 布局）", () => {
       expect(onInitialTargetConsumed).toHaveBeenCalled();
       expect((screen.getByLabelText("目标提交") as HTMLInputElement).value).toBe("c".repeat(40));
       await vi.waitFor(() => expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v2.0.1"));
+    });
+
+    it("R1：.tag-detail-title 默认 flex: none，仅在 .tag-detail-head 内横向伸缩，新建标签页标题不撑高空白", async () => {
+      const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      const baseRule = css.match(/(?:^|\n)\.tag-detail-title\s*\{([^}]*)\}/)?.[1] ?? "";
+      const headRule = css.match(/\.tag-detail-head\s*>\s*\.tag-detail-title\s*\{([^}]*)\}/)?.[1] ?? "";
+      expect(baseRule).toMatch(/flex:\s*none\b/);
+      expect(baseRule).not.toMatch(/flex:\s*1\b/);
+      expect(headRule).toMatch(/flex:\s*1\s+1\s+260px\b/);
+
+      mountPane();
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      const createWrap = detail().querySelector<HTMLElement>(".tag-detail-body.tag-detail-create")!;
+      expect(createWrap).toBeTruthy();
+      expect(createWrap.querySelector(".tag-detail-head")).toBeNull();
+      const title = createWrap.querySelector<HTMLElement>(":scope > .tag-detail-title")!;
+      expect(title.textContent).toContain("新建标签");
+      expect(title.nextElementSibling?.matches("[data-tag-create]")).toBe(true);
+    });
+  });
+
+  describe("R4 排序切换与上一标签联动（pane 布局）", () => {
+    // 后端 -version:refname 顺序为 [2.1.0, 1.2.0, 0.9.0]，但 1.2.0 创建时间更晚、0.9.0 时间缺失为 0
+    const tag21 = {
+      ...annotatedTag,
+      name: "2.1.0",
+      targetOid: "2".repeat(40),
+      createdAt: T + 100,
+      taggedAt: T + 100,
+      message: "backend 2.1",
+    };
+    const tag12 = {
+      ...annotatedTag,
+      name: "1.2.0",
+      targetOid: "1".repeat(40),
+      createdAt: T + 50,
+      taggedAt: T + 500,
+      message: "frontend 1.2",
+    };
+    const tag09 = {
+      ...lightweightTag,
+      name: "0.9.0",
+      targetOid: "9".repeat(40),
+      createdAt: 0,
+      taggedAt: null,
+      committedAt: 0,
+    };
+
+    beforeEach(() => {
+      tagState.mockResolvedValue({ generation: 3, tags: [tag21, tag12, tag09], snapshot: opened.snapshot });
+      tagRemoteState.mockResolvedValue([{ name: "2.1.0", oid: "2".repeat(40) }]);
+    });
+
+    const optionNames = () =>
+      within(screen.getByRole("listbox", { name: "标签" }))
+        .getAllByRole("option")
+        .map((option) => option.dataset.tagRow);
+
+    it("默认按时间倒序，切换排序保持已选标签并联动详情变更区、提示文案与右键上一标签对比", async () => {
+      const onCompare = vi.fn();
+      mountPane({ onCompare });
+      await listReady(3);
+
+      // 默认时间倒序：1.2.0 在最前，2.1.0 次之，0.9.0（时间戳 0）置后
+      expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
+      expect(document.querySelector('[data-tag-sort="time"]')?.getAttribute("aria-pressed")).toBe("true");
+      expect(heading().textContent).toContain("1.2.0");
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.0 以来"));
+      expect(detail().querySelector(".tag-range-basis")?.getAttribute("title")).toContain("按时间倒序");
+      expect(tagRange).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "2".repeat(40), 0, 3, 7);
+
+      // 右键 1.2.0：上一标签为 2.1.0
+      await fireEvent.contextMenu(rowOf("1.2.0"), { clientX: 20, clientY: 20 });
+      const timeMenu = screen.getByRole("menu", { name: "标签 1.2.0 的操作" });
+      expect(within(timeMenu).getByRole("menuitem", { name: "与上一个标签 2.1.0 对比…" })).toBeTruthy();
+      await fireEvent.keyDown(timeMenu, { key: "Escape" });
+
+      // 切换为按版本号倒序：顺序变为 [2.1.0, 1.2.0, 0.9.0]，1.2.0 保持选中并滚入可视区
+      const scrollSpy = vi.fn();
+      rowOf("1.2.0").scrollIntoView = scrollSpy;
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!);
+      expect(optionNames()).toEqual(["2.1.0", "1.2.0", "0.9.0"]);
+      expect(rowOf("1.2.0").getAttribute("aria-selected")).toBe("true");
+      expect(heading().textContent).toContain("1.2.0");
+      await vi.waitFor(() => expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" }));
+
+      // 详情区「自上一标签的变更」与提示文案同步切换为 0.9.0（版本号排序下紧邻下一项）
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 0.9.0 以来"));
+      expect(detail().querySelector(".tag-range-basis")?.getAttribute("title")).toContain("按版本号倒序");
+      expect(tagRange).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "9".repeat(40), 0, 3, 7);
+
+      // 右键 1.2.0：上一标签同步更新为 0.9.0，点击触发 0.9.0..1.2.0 对比
+      await fireEvent.contextMenu(rowOf("1.2.0"), { clientX: 20, clientY: 20 });
+      const versionMenu = screen.getByRole("menu", { name: "标签 1.2.0 的操作" });
+      await fireEvent.click(within(versionMenu).getByRole("menuitem", { name: "与上一个标签 0.9.0 对比…" }));
+      expect(onCompare).toHaveBeenCalledWith(
+        { kind: "tag", name: "1.2.0", oid: "1".repeat(40) },
+        { kind: "tag", name: "0.9.0", oid: "9".repeat(40) },
+      );
+
+      // 选中最后一项 0.9.0：打开完整对比禁用且提示随当前排序动态变化
+      await fireEvent.click(rowOf("0.9.0"));
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自仓库起点"));
+      const fullCompareBtn = within(detail()).getByRole("button", { name: /打开完整对比/ }) as HTMLButtonElement;
+      expect(fullCompareBtn.disabled).toBe(true);
+      expect(fullCompareBtn.title).toContain("按版本号排序");
+
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="time"]')!);
+      expect(fullCompareBtn.title).toContain("按时间排序");
+    });
+
+    it("搜索与远程状态筛选在当前排序基础上执行，且新建标签版本号建议仍取最高语义版本", async () => {
+      mountPane();
+      await listReady(3);
+      await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!.disabled).toBe(false));
+
+      // 未推送包含 1.2.0 与 0.9.0：时间倒序下 1.2.0 在前
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!);
+      expect(optionNames()).toEqual(["1.2.0", "0.9.0"]);
+
+      // 清除筛选后点击新建标签：即使 1.2.0 排在第一，仍建议 2.1.1（最高版本号递增）
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-filter="all"]')!);
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      const nameInput = screen.getByLabelText("标签名称") as HTMLInputElement;
+      await vi.waitFor(() => expect(nameInput.value).toBe("2.1.1"));
+    });
+
+    it("受控 sortOrder / onSortOrder 与外部持久化回滚保持一致", async () => {
+      const onSortOrder = vi.fn();
+      const { view } = mountPane({ sortOrder: "time", onSortOrder });
+      await listReady(3);
+      expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
+
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!);
+      expect(onSortOrder).toHaveBeenCalledWith("version");
+
+      await view.rerender({ sortOrder: "version" });
+      expect(optionNames()).toEqual(["2.1.0", "1.2.0", "0.9.0"]);
+
+      // 模拟写盘失败后父级回滚 sortOrder
+      await view.rerender({ sortOrder: "time" });
+      expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
     });
   });
 });

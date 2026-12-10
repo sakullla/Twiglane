@@ -1,4 +1,4 @@
-import type { TagRecord } from "./types";
+import type { TagRecord, TagSortOrder } from "./types";
 
 /** 标签类型：字段缺失（旧后端、旧远端组件）时为 unknown，不冒充附注标签。 */
 export type TagKind = "annotated" | "lightweight" | "unknown";
@@ -72,7 +72,39 @@ function compareParts(a: readonly bigint[], b: readonly bigint[]): number {
 }
 
 /**
- * 上一个标签：列表按版本从新到旧排列（-version:refname），取当前标签的下一项。
+ * 标签用于排序与展示的有效时间戳（秒）：优先打标签时间 taggedAt，缺失时回落 createdAt。
+ * 缺失、非有限数或非正数统一归为 0。
+ */
+export function tagTimestamp(tag: Pick<TagRecord, "createdAt" | "taggedAt">): number {
+  const raw = tag.taggedAt ?? tag.createdAt;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/**
+ * 按指定方式稳定排序标签列表（默认按时间倒序）：
+ * - `version`：保持输入顺序（后端 `-version:refname` 版本降序），不修改原数组；
+ * - `time`：有效时间戳（> 0）排在前并按时间降序，缺失或 0 时间戳置后，同时间按原下标保序（版本倒序兜底）。
+ */
+export function sortTags<T extends Pick<TagRecord, "createdAt" | "taggedAt">>(
+  tags: readonly T[],
+  order: TagSortOrder = "time",
+): T[] {
+  if (order === "version") return [...tags];
+  return tags
+    .map((tag, index) => ({ tag, index, time: tagTimestamp(tag) }))
+    .sort((a, b) => {
+      if (a.time !== b.time) {
+        if (a.time === 0) return 1;
+        if (b.time === 0) return -1;
+        return b.time - a.time;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.tag);
+}
+
+/**
+ * 上一个标签：在当前排序下的标签列表中取当前标签紧邻的下一项。
  * 当前标签是最后一项或不在列表中时返回 null（变更区显示「自仓库起点」）。
  */
 export function previousTag<T extends Pick<TagRecord, "name">>(tags: readonly T[], name: string): T | null {

@@ -1788,4 +1788,38 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
       ),
     );
   });
+
+  it("R4 标签分页透传 sortOrder 与 onSortOrder，支持与标签视图共享排序偏好", async () => {
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [{ name: "feature/ui", remote: false, current: true, upstream: null, worktree: null }],
+      snapshot: opened.snapshot,
+    });
+    tagState.mockResolvedValue({
+      generation: 4,
+      tags: [
+        { name: "2.1.0", targetOid: "2".repeat(40), message: "old high", createdAt: 1_700_000_100, annotated: false, taggedAt: null },
+        { name: "1.2.0", targetOid: "1".repeat(40), message: "new low", createdAt: 1_700_000_050, annotated: true, taggedAt: 1_700_000_500 },
+      ],
+      snapshot: opened.snapshot,
+    });
+    const onSortOrder = vi.fn();
+    const base = { ...props(), sortOrder: "time" as const, onSortOrder };
+    const { rerender } = render(BranchDialog, { props: base });
+
+    await fireEvent.click(screen.getByRole("tab", { name: /标签/ }));
+    const rowNames = () =>
+      Array.from(document.querySelectorAll<HTMLElement>(".tag-row .lr-title > span:first-child")).map(
+        (el) => el.textContent?.trim(),
+      );
+    await waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0"]));
+    expect(document.querySelector('[data-tag-sort="time"]')?.getAttribute("aria-pressed")).toBe("true");
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!);
+    expect(onSortOrder).toHaveBeenCalledWith("version");
+
+    await rerender({ ...base, sortOrder: "version" as const });
+    await waitFor(() => expect(rowNames()).toEqual(["2.1.0", "1.2.0"]));
+    expect(document.querySelector('[data-tag-sort="version"]')?.getAttribute("aria-pressed")).toBe("true");
+  });
 });

@@ -5,9 +5,11 @@ import {
   filterCounts,
   matchesTagFilter,
   previousTag,
+  sortTags,
   suggestNextVersion,
   tagKind,
   tagRemoteState,
+  tagTimestamp,
   validateTagName,
 } from "../src/lib/tags";
 
@@ -125,6 +127,73 @@ describe("previousTag", () => {
     expect(previousTag(list, "v1")).toBeNull();
     expect(previousTag(list, "missing")).toBeNull();
     expect(previousTag([], "v1")).toBeNull();
+  });
+});
+
+describe("tagTimestamp 与 sortTags", () => {
+  const timed = (name: string, createdAt: number, taggedAt?: number | null) => ({
+    name,
+    targetOid: "a".repeat(40),
+    createdAt,
+    taggedAt,
+  });
+
+  it("tagTimestamp 优先取 taggedAt，缺失回落 createdAt，无效或非正数归 0", () => {
+    expect(tagTimestamp(timed("a", 100, 200))).toBe(200);
+    expect(tagTimestamp(timed("b", 100, null))).toBe(100);
+    expect(tagTimestamp(timed("c", 100, undefined))).toBe(100);
+    expect(tagTimestamp(timed("d", 100, 0))).toBe(0);
+    expect(tagTimestamp(timed("e", 0, null))).toBe(0);
+    expect(tagTimestamp(timed("f", -50, null))).toBe(0);
+    expect(tagTimestamp(timed("g", Number.NaN, null))).toBe(0);
+    expect(tagTimestamp(timed("h", Number.POSITIVE_INFINITY, null))).toBe(0);
+  });
+
+  it("默认按时间倒序排列，优先 taggedAt，使多版本段最新标签排在最前", () => {
+    // 模拟后端 -version:refname 返回：2.1.0 在前，但 1.2.0 晚创建；1.1.0 为附注标签且 taggedAt 最新
+    const input = [
+      timed("2.1.0", 1_700_000_100, null),
+      timed("1.2.0", 1_700_000_200, null),
+      timed("1.1.0", 1_700_000_050, 1_700_000_300),
+    ];
+    expect(sortTags(input).map((item) => item.name)).toEqual(["1.1.0", "1.2.0", "2.1.0"]);
+    expect(sortTags(input, "time").map((item) => item.name)).toEqual(["1.1.0", "1.2.0", "2.1.0"]);
+    // 不修改入参数组
+    expect(input.map((item) => item.name)).toEqual(["2.1.0", "1.2.0", "1.1.0"]);
+  });
+
+  it("缺失或 0 时间戳稳定置后，同时间按输入顺序（版本倒序）兜底", () => {
+    const input = [
+      timed("v3.0.0", 0, null),
+      timed("v2.1.0", 1_700_000_100, null),
+      timed("v2.0.0", 1_700_000_100, null),
+      timed("v1.5.0", 0, 0),
+      timed("v1.2.0", 1_700_000_200, null),
+      timed("v1.0.0", Number.NaN, null),
+    ];
+    expect(sortTags(input, "time").map((item) => item.name)).toEqual([
+      "v1.2.0",
+      "v2.1.0",
+      "v2.0.0",
+      "v3.0.0",
+      "v1.5.0",
+      "v1.0.0",
+    ]);
+  });
+
+  it("version 模式保持输入顺序（-version:refname）且返回新数组", () => {
+    const input = [timed("2.1.0", 1_700_000_100), timed("1.2.0", 1_700_000_200)];
+    const sorted = sortTags(input, "version");
+    expect(sorted).not.toBe(input);
+    expect(sorted.map((item) => item.name)).toEqual(["2.1.0", "1.2.0"]);
+  });
+
+  it("suggestNextVersion 不受时间倒序排序影响，始终取最高语义版本号递增", () => {
+    const input = [timed("2.1.0", 1_700_000_100), timed("1.2.0", 1_700_000_200)];
+    const byTime = sortTags(input, "time");
+    expect(byTime[0].name).toBe("1.2.0");
+    expect(suggestNextVersion(byTime)).toBe("2.1.1");
+    expect(suggestNextVersion(input)).toBe("2.1.1");
   });
 });
 

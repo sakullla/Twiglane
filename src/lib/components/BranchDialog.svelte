@@ -33,6 +33,7 @@
     StatusSnapshot,
     SwitchWithStashMode,
     SwitchWithStashResult,
+    TagSortOrder,
     WorktreeCreateMode,
     WorktreeItem,
     WorktreePrunePreview,
@@ -79,6 +80,10 @@
     backgroundClone?: boolean;
     /** 设置里的分支分组。缺省开启，与持久化缺省一致。 */
     branchGroups?: boolean;
+    /** 标签列表排序方式；缺省按时间倒序，透传给标签分页并与标签视图共享。 */
+    sortOrder?: TagSortOrder;
+    /** 切换标签列表排序方式；透传给标签分页以持久化保存。 */
+    onSortOrder?: (order: TagSortOrder) => void;
     /** 写入或读取进行中时，打开其他工作区被拒绝的原因。 */
     blockedReason?: string | null;
     /** 仓库当前进行中的操作（none / merge / rebase / cherry-pick / revert / bisect 等）。 */
@@ -142,6 +147,8 @@
     initialTagTarget = null,
     backgroundClone = false,
     branchGroups = true,
+    sortOrder,
+    onSortOrder,
     blockedReason = null,
     operation = null,
     onOpened,
@@ -1933,6 +1940,8 @@
           onOpenHistory?.(query);
         }}
         {onCompare}
+        {sortOrder}
+        {onSortOrder}
         {nextId}
       />
     {:else if creating}

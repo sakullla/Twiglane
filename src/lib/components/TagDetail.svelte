@@ -4,7 +4,7 @@
   import { normalizeError } from "../errors";
   import { commitFileLabel, commitLineStat, commitLineTotals, formatAuthoredAt, shortOid } from "../history";
   import { tagKind } from "../tags";
-  import type { AppFailure, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord } from "../types";
+  import type { AppFailure, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord, TagSortOrder } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -22,8 +22,10 @@
   interface Props {
     opened: OpenedRepository;
     tag: TagRecord;
-    /** 版本更低的相邻标签；null 表示这是第一个标签，变更区自仓库起点。 */
+    /** 当前排序下紧邻的上一标签；null 表示没有上一标签，变更区自仓库起点。 */
     previous: TagRecord | null;
+    /** 当前标签列表排序方式，用于动态说明「上一个标签」的选取依据。 */
+    sortOrder?: TagSortOrder;
     remote: string;
     status: TagStatusView;
     blocked: boolean;
@@ -49,6 +51,7 @@
     opened,
     tag,
     previous,
+    sortOrder = "time",
     remote,
     status,
     blocked,
@@ -239,6 +242,13 @@
     onCompare(tagRef(tag), tagRef(previous));
   }
 
+  let previousBasisHint = $derived(
+    sortOrder === "version" ? "按版本号倒序取相邻的更低版本" : "按时间倒序取相邻的更早标签",
+  );
+  let noPreviousReason = $derived(
+    sortOrder === "version" ? "按版本号排序已是最后一个标签，没有上一个标签" : "按时间排序已是最后一个标签，没有上一个标签",
+  );
+
   function openCompareMenu(anchor: HTMLElement) {
     if (!onCompare) return;
     const busy = writing ? BUSY_REASON : undefined;
@@ -254,7 +264,7 @@
         id: "compare-previous",
         label: previous ? `与上一个标签 ${previous.name} 对比` : "与上一个标签对比",
         icon: "tag",
-        disabledReason: busy ?? (previous ? undefined : "这是第一个标签，没有上一个标签"),
+        disabledReason: busy ?? (previous ? undefined : noPreviousReason),
         run: () => openFullCompare(),
       },
     ];
@@ -378,13 +388,13 @@
           {/if}
         </span>
       {/if}
-      {#if previous}<span class="tag-fact-muted tag-range-basis" title="按版本排序取相邻的更低版本">上一个标签：{previous.name}</span>{/if}
+      {#if previous}<span class="tag-fact-muted tag-range-basis" title={previousBasisHint}>上一个标签：{previous.name}</span>{/if}
       <span class="spacer"></span>
       {#if onCompare}
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          title={writing ? BUSY_REASON : previous ? `在对比窗口里查看 ${previous.name}..${tag.name}` : "这是第一个标签，没有上一个标签可对比"}
+          title={writing ? BUSY_REASON : previous ? `在对比窗口里查看 ${previous.name}..${tag.name}` : `${noPreviousReason}可对比`}
           disabled={writing || !previous}
           onclick={openFullCompare}
         ><Icon name="git-compare" size={13} />打开完整对比</button>

@@ -3939,3 +3939,285 @@ describe("吸顶块头：长块的块头滚出视口后仍可操作", () => {
     expect(scroller.scrollTop).toBe(0);
   });
 });
+
+describe("改动列表复选框直连暂存与顶部三态全选（R2）", () => {
+  it("首行聚焦时单击行左侧复选框直连单文件暂存与取消暂存，不误入多选；失败时不伪造勾选态", async () => {
+    const initialFiles: FileChange[] = [
+      change("src/a.ts", "none", "modified"),
+      change("src/b.ts", "none", "modified"),
+      change("src/c.ts", "none", "modified"),
+    ];
+    let currentFiles = initialFiles.map((item) => ({ ...item }));
+    let gen = 10;
+    const makeSnap = () => ({ generation: gen, branch, files: currentFiles.map((item) => ({ ...item })) });
+
+    mocks.openRepository.mockResolvedValueOnce({
+      summary: { name: "demo", path: repoPath },
+      generation: gen,
+      snapshot: makeSnap(),
+      draft: "",
+      watchDegraded: false,
+    });
+    mocks.stageFiles.mockImplementation(async (_repo: string, paths: string[]) => {
+      gen += 1;
+      currentFiles = currentFiles.map((item) =>
+        paths.includes(item.path) ? { ...item, staged: "modified", unstaged: "none", untracked: false } : item,
+      );
+      return makeSnap();
+    });
+    mocks.unstageFiles.mockImplementation(async (_repo: string, paths: string[]) => {
+      gen += 1;
+      currentFiles = currentFiles.map((item) =>
+        paths.includes(item.path) ? { ...item, staged: "none", unstaged: "modified" } : item,
+      );
+      return makeSnap();
+    });
+
+    renderApp();
+    await openRepo();
+
+    // 默认焦点在首行 src/a.ts，顶部全选框处于未勾态
+    expect(document.querySelector('.file-row[aria-selected="true"]')?.getAttribute("aria-label")).toBe("src/a.ts");
+    const stageAll = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
+    expect(stageAll().getAttribute("aria-checked")).toBe("false");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 0/3");
+
+    // 单击首行左侧复选框：仅暂存 src/a.ts，不进入多选，提交区待提交计数更新为 1
+    const firstCheck = screen.getByRole("checkbox", { name: "暂存 src/a.ts" });
+    expect(firstCheck.getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(firstCheck);
+
+    await waitFor(() => expect(mocks.stageFiles).toHaveBeenCalledWith(repoPath, ["src/a.ts"], 10, expect.any(Number)));
+    expect(document.querySelector(".multi-stack")).toBeNull();
+    expect(document.querySelector(".file-batch-bar")).toBeNull();
+
+    const stagedCheck = await screen.findByRole("checkbox", { name: "取消暂存 src/a.ts" });
+    expect(stagedCheck.getAttribute("aria-checked")).toBe("true");
+    expect(stagedCheck.classList.contains("checked")).toBe(true);
+    expect(document.querySelector(".composer")?.textContent).toContain("1 个已暂存文件");
+    expect(stageAll().getAttribute("aria-checked")).toBe("mixed");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 1/3");
+
+    // 再次单击该已暂存行复选框：取消暂存 src/a.ts，顶部恢复未勾态
+    await fireEvent.click(stagedCheck);
+    await waitFor(() => expect(mocks.unstageFiles).toHaveBeenCalledWith(repoPath, ["src/a.ts"], 11, expect.any(Number)));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "暂存 src/a.ts" }).getAttribute("aria-checked")).toBe("false"));
+    expect(stageAll().getAttribute("aria-checked")).toBe("false");
+
+    // 暂存失败时不伪造勾选态，保持最新快照真实状态
+    mocks.stageFiles.mockRejectedValueOnce({ code: "stale_state", message: "快照已过期" });
+    await fireEvent.click(screen.getByRole("checkbox", { name: "暂存 src/b.ts" }));
+    await waitFor(() => expect(mocks.stageFiles).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("checkbox", { name: "暂存 src/b.ts" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("checkbox", { name: "取消暂存 src/b.ts" })).toBeNull();
+  });
+
+  it("顶部三态全选复选框覆盖空工作区、未勾/半选/全勾、部分暂存与无 onStageAll 回退", async () => {
+    const onStage = vi.fn();
+    const onUnstage = vi.fn();
+    const onStageAll = vi.fn();
+    const onUnstageAll = vi.fn();
+    const baseProps = (files: FileChange[], extra: Record<string, unknown> = {}) => ({
+      files,
+      selected: null as FileSelection | null,
+      query: "",
+      disabled: false,
+      onQuery: () => {},
+      onSelect: () => {},
+      onStage,
+      onUnstage,
+      onStageAll,
+      onUnstageAll,
+      ...extra,
+    });
+
+    // 空工作区隐藏顶部全选条
+    const view = render(FileList, { props: baseProps([]) });
+    expect(document.querySelector("[data-stage-bar]")).toBeNull();
+
+    // 全部未暂存（即使不传 onMultiSelect，行复选框依然常显渲染）
+    const allUnstaged = [
+      change("a.ts", "none", "modified"),
+      change("b.ts", "none", "modified"),
+      change("c.ts", "none", "none", { untracked: true }),
+    ];
+    await view.rerender(baseProps(allUnstaged));
+    expect(document.querySelectorAll(".file-row .file-check")).toHaveLength(3);
+    const stageAllBtn = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
+    expect(stageAllBtn().title).toContain("3 个未暂存文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenLastCalledWith(["a.ts", "b.ts", "c.ts"]);
+
+    // 部分文件已暂存 -> 半选态，单击暂存剩余未暂存文件
+    await view.rerender(baseProps([
+      change("a.ts", "modified", "none"),
+      change("b.ts", "none", "modified"),
+      change("c.ts", "none", "modified"),
+    ]));
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
+    expect(stageAllBtn().querySelector(".file-check")?.classList.contains("indeterminate")).toBe(true);
+    expect(stageAllBtn().title).toContain("2 个未暂存文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenLastCalledWith(["b.ts", "c.ts"]);
+
+    // 单文件部分块暂存（同时在未暂存与已暂存分区）-> 半选态，保留双分区显示，单击暂存剩余改动
+    await view.rerender(baseProps([
+      change("partial.ts", "modified", "modified"),
+    ]));
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 0/1（1 部分）");
+    expect(screen.getByRole("checkbox", { name: "暂存 partial.ts" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("checkbox", { name: "取消暂存 partial.ts" }).getAttribute("aria-checked")).toBe("true");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenLastCalledWith(["partial.ts"]);
+
+    // 全部已暂存 -> 全勾态，单击执行全部取消暂存
+    await view.rerender(baseProps([
+      change("a.ts", "modified", "none"),
+      change("b.ts", "added", "none"),
+    ]));
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("true");
+    expect(stageAllBtn().title).toContain("2 个已暂存文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onUnstageAll).toHaveBeenLastCalledWith(["a.ts", "b.ts"]);
+
+    // 未传 onStageAll / onUnstageAll 时回退逐条调用 onStage / onUnstage
+    onStage.mockClear();
+    onUnstage.mockClear();
+    await view.rerender(baseProps([change("x.ts", "none", "modified"), change("y.ts", "none", "modified")], {
+      onStageAll: undefined,
+      onUnstageAll: undefined,
+    }));
+    await fireEvent.click(stageAllBtn());
+    expect(onStage.mock.calls.map((c) => c[0])).toEqual(["x.ts", "y.ts"]);
+
+    await view.rerender(baseProps([change("x.ts", "modified", "none")], {
+      onStageAll: undefined,
+      onUnstageAll: undefined,
+    }));
+    await fireEvent.click(stageAllBtn());
+    expect(onUnstage).toHaveBeenCalledWith("x.ts");
+  });
+
+  it("冲突行与写锁忙态复选框禁用并说明原因；顶部全选跳过冲突且在目录分组模式下行为一致", async () => {
+    const onStage = vi.fn();
+    const onUnstage = vi.fn();
+    const onStageAll = vi.fn();
+    const onUnstageAll = vi.fn();
+    const mixedFiles = [
+      change("src/conflict.ts", "unmerged", "unmerged", { unmerged: true }),
+      change("src/a.ts", "none", "modified"),
+      change("docs/b.md", "modified", "none"),
+    ];
+    const props = (files: FileChange[], disabled = false) => ({
+      files,
+      selected: null as FileSelection | null,
+      query: "",
+      disabled,
+      onQuery: () => {},
+      onSelect: () => {},
+      onStage,
+      onUnstage,
+      onStageAll,
+      onUnstageAll,
+    });
+
+    const view = render(FileList, { props: props(mixedFiles) });
+    const conflictCheck = screen.getByRole("checkbox", { name: "暂存 src/conflict.ts（存在未解决冲突）" }) as HTMLButtonElement;
+    expect(conflictCheck.disabled).toBe(true);
+    expect(conflictCheck.getAttribute("aria-checked")).toBe("false");
+    expect(conflictCheck.title).toContain("冲突");
+    await fireEvent.click(conflictCheck);
+    expect(onStage).not.toHaveBeenCalled();
+
+    // 顶部全选仅操作非冲突文件并在提示里说明跳过冲突
+    const stageAllBtn = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
+    expect(stageAllBtn().title).toContain("1 个未暂存文件");
+    expect(stageAllBtn().title).toContain("跳过 1 个冲突文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenCalledWith(["src/a.ts"]);
+
+    // 切换到目录分组模式，行复选框与顶部全选一致工作
+    await fireEvent.click(screen.getByRole("button", { name: "目录" }));
+    await fireEvent.click(screen.getByRole("checkbox", { name: "暂存 src/a.ts" }));
+    expect(onStage).toHaveBeenCalledWith("src/a.ts");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "取消暂存 docs/b.md" }));
+    expect(onUnstage).toHaveBeenCalledWith("docs/b.md");
+
+    // 写锁忙态：全部复选框禁用并提示 BUSY_REASON
+    onStage.mockClear();
+    onStageAll.mockClear();
+    await view.rerender(props(mixedFiles, true));
+    expect(stageAllBtn().disabled).toBe(true);
+    expect(stageAllBtn().title).toContain("正在读取或写入");
+    const busyRowCheck = screen.getByRole("checkbox", { name: "暂存 src/a.ts" }) as HTMLButtonElement;
+    expect(busyRowCheck.disabled).toBe(true);
+    expect(busyRowCheck.title).toContain("正在读取或写入");
+    await fireEvent.click(stageAllBtn());
+    await fireEvent.click(busyRowCheck);
+    expect(onStageAll).not.toHaveBeenCalled();
+    expect(onStage).not.toHaveBeenCalled();
+
+    // 全为冲突文件时顶部全选框禁用并写明原因
+    await view.rerender(props([change("src/conflict.ts", "unmerged", "unmerged", { unmerged: true })], false));
+    expect(stageAllBtn().disabled).toBe(true);
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
+    expect(stageAllBtn().title).toContain("冲突");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("仅含 1 个冲突");
+  });
+
+  it("搜索或状态筛选激活时，顶部全选仅作用于当前可见非冲突文件并标明操作数", async () => {
+    const onStageAll = vi.fn();
+    const onUnstageAll = vi.fn();
+    const files = [
+      change("src/a.ts", "none", "modified"),
+      change("src/b.ts", "modified", "none"),
+      change("docs/readme.md", "none", "modified"),
+      change("src/new.ts", "none", "none", { untracked: true }),
+    ];
+    const props = (query = "") => ({
+      files,
+      selected: null as FileSelection | null,
+      query,
+      disabled: false,
+      onQuery: () => {},
+      onSelect: () => {},
+      onStage: vi.fn(),
+      onUnstage: vi.fn(),
+      onStageAll,
+      onUnstageAll,
+    });
+
+    const view = render(FileList, { props: props("src/") });
+    const stageAllBtn = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
+    expect(stageAllBtn().textContent).toContain("筛选内全选");
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
+    expect(stageAllBtn().title).toContain("当前筛选可见的 2 个未暂存文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenLastCalledWith(["src/a.ts", "src/new.ts"]);
+
+    // 叠加状态筛选「新增与未跟踪」：仅命中 src/new.ts（未勾态，操作数 1）
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "新增与未跟踪" }));
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
+    expect(stageAllBtn().title).toContain("当前筛选可见的 1 个未暂存文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).toHaveBeenLastCalledWith(["src/new.ts"]);
+
+    // 状态筛选命中仅已暂存文件：全勾态，点击仅取消暂存可见文件
+    await view.rerender(props("src/b.ts"));
+    await fireEvent.click(screen.getByRole("button", { name: "清除状态筛选" }));
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("true");
+    expect(stageAllBtn().title).toContain("当前筛选可见的 1 个文件");
+    await fireEvent.click(stageAllBtn());
+    expect(onUnstageAll).toHaveBeenLastCalledWith(["src/b.ts"]);
+
+    // 筛选无匹配：顶部全选框禁用并提示原因
+    await view.rerender(props("not-exists-xyz"));
+    expect(stageAllBtn().disabled).toBe(true);
+    expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
+    expect(stageAllBtn().title).toContain("当前筛选没有可暂存的文件");
+  });
+});

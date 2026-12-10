@@ -686,6 +686,75 @@ describe("R3 Stash 进阶能力与文件列表批量入口", () => {
     expect(onBatchStash).toHaveBeenCalledWith(["src/a.ts", "src/b.ts"]);
     expect(onBatchExportPatch).toHaveBeenCalledWith(["src/a.ts", "src/b.ts"]);
   });
+
+  it("FileList 多选态下单击行左侧复选框直连单文件暂存/取消暂存，不干扰多选与批量操作条", async () => {
+    const files: FileChange[] = [
+      makeFileChange({ path: "src/a.ts", unstaged: "modified" }),
+      makeFileChange({ path: "src/b.ts", unstaged: "modified" }),
+      makeFileChange({ path: "src/c.ts", staged: "modified" }),
+    ];
+    const onMultiSelect = vi.fn();
+    const onBatch = vi.fn();
+    const onBatchStage = vi.fn();
+    const onBatchUnstage = vi.fn();
+    const onStage = vi.fn();
+    const onUnstage = vi.fn();
+    const onClearMultiSelect = vi.fn();
+
+    render(FileList, {
+      props: {
+        files,
+        selected: { path: "src/a.ts", side: "unstaged" },
+        selectedSet: [
+          { path: "src/a.ts", side: "unstaged" },
+          { path: "src/b.ts", side: "unstaged" },
+          { path: "src/c.ts", side: "staged" },
+        ],
+        query: "",
+        disabled: false,
+        onQuery: vi.fn(),
+        onSelect: vi.fn(),
+        onMultiSelect,
+        onBatch,
+        onStage,
+        onUnstage,
+        onStageAll: vi.fn(),
+        onUnstageAll: vi.fn(),
+        onResolve: vi.fn(),
+        onBatchStage,
+        onBatchUnstage,
+        onBatchDiscard: vi.fn(),
+        onBatchCopyPaths: vi.fn(),
+        onClearMultiSelect,
+      },
+    });
+
+    // 批量操作条存在；点击已选中的未暂存行复选框只触发单文件 onStage，不走 onBatch/onBatchStage/onMultiSelect
+    expect(screen.getByRole("region", { name: "多选批量操作" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("checkbox", { name: "暂存 src/a.ts" }));
+    expect(onStage).toHaveBeenCalledTimes(1);
+    expect(onStage).toHaveBeenCalledWith("src/a.ts");
+    expect(onBatch).not.toHaveBeenCalled();
+    expect(onBatchStage).not.toHaveBeenCalled();
+    expect(onMultiSelect).not.toHaveBeenCalled();
+
+    // 点击已选中的已暂存行复选框只触发单文件 onUnstage，同样不干扰多选
+    await fireEvent.click(screen.getByRole("checkbox", { name: "取消暂存 src/c.ts" }));
+    expect(onUnstage).toHaveBeenCalledTimes(1);
+    expect(onUnstage).toHaveBeenCalledWith("src/c.ts");
+    expect(onBatch).not.toHaveBeenCalled();
+    expect(onBatchUnstage).not.toHaveBeenCalled();
+    expect(onMultiSelect).not.toHaveBeenCalled();
+
+    // 修饰键多选（Ctrl+点击、Shift+点击、Ctrl+A）与 Esc 退出多选继续正常工作
+    const list = screen.getByRole("listbox", { name: "改动文件" });
+    await fireEvent.click(screen.getByRole("option", { name: "src/b.ts" }), { ctrlKey: true });
+    expect(onMultiSelect).toHaveBeenCalledTimes(1);
+    await fireEvent.keyDown(list, { key: "a", ctrlKey: true });
+    expect(onMultiSelect).toHaveBeenCalledTimes(2);
+    await fireEvent.keyDown(list, { key: "Escape" });
+    expect(onClearMultiSelect).toHaveBeenCalledTimes(1);
+  });
 });
 
 /* ========================================================================= */

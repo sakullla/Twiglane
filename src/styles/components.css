@@ -2698,11 +2698,13 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .file-selection-bar .link-btn { flex: none; }
 .file-selection-bar .btn { height: 22px; padding: 0 var(--space-6); font-size: var(--text-xs); }
 .file-selection-bar .icon-btn { width: 20px; height: 20px; }
-.tree-select, .file-check { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; padding: 0; border: 1px solid var(--control-border); border-radius: var(--radius-xs); background: var(--surface); color: transparent; opacity: 0; transition: opacity var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
-.tree-select:hover, .file-check:hover { border-color: var(--accent); }
-.tree-select.checked, .file-check.checked { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); opacity: 1; }
-.file-tree:hover .tree-select, .file-tree:focus-within .tree-select, .file-tree-row.selected .tree-select,
-.file-list:hover .file-check, .file-list:focus-within .file-check, .file-row[aria-selected="true"] .file-check { opacity: 1; }
+.tree-select, .file-check { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; padding: 0; border: 1px solid var(--control-border); border-radius: var(--radius-xs); background: var(--surface); color: transparent; transition: opacity var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease); }
+.tree-select { opacity: 0; }
+.file-check { opacity: 1; cursor: pointer; }
+.tree-select:hover, .file-check:hover:not(:disabled) { border-color: var(--accent); }
+.tree-select.checked, .file-check.checked, .file-check.indeterminate { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); opacity: 1; }
+.file-check:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+.file-tree:hover .tree-select, .file-tree:focus-within .tree-select, .file-tree-row.selected .tree-select { opacity: 1; }
 .tree-select:focus-visible, .file-check:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; opacity: 1; }
 .file-tree { flex: 1; min-height: 0; overflow: auto; position: relative; outline: none; padding-bottom: var(--space-8); container-type: inline-size; container-name: file-tree; }
 .file-tree:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

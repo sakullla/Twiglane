@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { MODIFIER_LABEL } from "../brand";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { matchParts } from "../history";
   import { bucketByDirectory, filterRows, groupFiles } from "../labels";
@@ -337,6 +336,129 @@
   );
   let visible = $derived(items.slice(range.start, range.end));
   let total = $derived(groups.conflicted.length + groups.unstaged.length + groups.staged.length);
+
+  let stageScope = $derived.by(() => {
+    const unstagedSource = filtering ? unstagedShown : groups.unstaged;
+    const stagedSource = filtering ? stagedShown : groups.staged;
+    const conflictedSource = filtering ? conflictedShown : groups.conflicted;
+
+    const unstagedPaths: string[] = [];
+    const unstagedSet = new Set<string>();
+    for (const row of unstagedSource) {
+      if (row.unmerged || unstagedSet.has(row.path)) continue;
+      unstagedSet.add(row.path);
+      unstagedPaths.push(row.path);
+    }
+
+    const stagedPaths: string[] = [];
+    const stagedSet = new Set<string>();
+    for (const row of stagedSource) {
+      if (row.unmerged || stagedSet.has(row.path)) continue;
+      stagedSet.add(row.path);
+      stagedPaths.push(row.path);
+    }
+
+    const allPaths = new Set<string>([...unstagedSet, ...stagedSet]);
+    let fullyStagedCount = 0;
+    let partialCount = 0;
+    for (const path of stagedSet) {
+      if (unstagedSet.has(path)) partialCount += 1;
+      else fullyStagedCount += 1;
+    }
+
+    const scopeTotal = allPaths.size;
+    const conflictedCount = conflictedSource.length;
+
+    let state: "unchecked" | "indeterminate" | "checked";
+    if (scopeTotal === 0 || stagedPaths.length === 0) {
+      state = "unchecked";
+    } else if (unstagedPaths.length === 0 && stagedPaths.length > 0) {
+      state = "checked";
+    } else {
+      state = "indeterminate";
+    }
+
+    return {
+      unstagedPaths,
+      stagedPaths,
+      scopeTotal,
+      fullyStagedCount,
+      partialCount,
+      conflictedCount,
+      state,
+    };
+  });
+
+  let stageAllAriaChecked = $derived<"true" | "false" | "mixed">(
+    stageScope.state === "checked" ? "true" : stageScope.state === "indeterminate" ? "mixed" : "false",
+  );
+
+  let stageAllLabel = $derived.by(() => {
+    if (stageScope.scopeTotal === 0) {
+      return stageScope.conflictedCount > 0 ? "全选暂存（仅有冲突文件，不可暂存）" : "筛选内全选（无可暂存文件）";
+    }
+    if (stageScope.state === "checked") {
+      return filtering
+        ? `取消暂存当前筛选的 ${stageScope.stagedPaths.length} 个文件`
+        : `取消暂存全部 ${stageScope.stagedPaths.length} 个文件`;
+    }
+    return filtering
+      ? `暂存当前筛选的 ${stageScope.unstagedPaths.length} 个文件`
+      : `暂存全部 ${stageScope.unstagedPaths.length} 个文件`;
+  });
+
+  let stageAllTitle = $derived.by(() => {
+    if (disabled) return BUSY_REASON;
+    if (stageScope.scopeTotal === 0) {
+      return stageScope.conflictedCount > 0
+        ? "当前仅有冲突文件，请先处理冲突后再暂存"
+        : "当前筛选没有可暂存的文件";
+    }
+    const skipNote = stageScope.conflictedCount > 0 ? `（跳过 ${stageScope.conflictedCount} 个冲突文件）` : "";
+    if (stageScope.state === "checked") {
+      const action = filtering
+        ? `取消暂存当前筛选可见的 ${stageScope.stagedPaths.length} 个文件`
+        : `取消暂存全部 ${stageScope.stagedPaths.length} 个已暂存文件`;
+      return `${action}${skipNote}`;
+    }
+    const action = filtering
+      ? `暂存当前筛选可见的 ${stageScope.unstagedPaths.length} 个未暂存文件`
+      : `暂存全部 ${stageScope.unstagedPaths.length} 个未暂存文件`;
+    return `${action}${skipNote}`;
+  });
+
+  let stageBarSummary = $derived.by(() => {
+    if (stageScope.scopeTotal === 0) {
+      return stageScope.conflictedCount > 0 ? `仅含 ${stageScope.conflictedCount} 个冲突` : "0/0";
+    }
+    const base = `已暂存 ${stageScope.fullyStagedCount}/${stageScope.scopeTotal}`;
+    return stageScope.partialCount > 0 ? `${base}（${stageScope.partialCount} 部分）` : base;
+  });
+
+  let stageSummaryTitle = $derived.by(() => {
+    if (stageScope.scopeTotal === 0) {
+      return stageScope.conflictedCount > 0
+        ? `当前${filtering ? "筛选" : "工作区"}仅有 ${stageScope.conflictedCount} 个冲突文件，冲突文件不参与暂存`
+        : "当前筛选没有可暂存的文件";
+    }
+    const parts = [`${filtering ? "当前筛选" : "全部"}非冲突文件 ${stageScope.scopeTotal} 个，已完全暂存 ${stageScope.fullyStagedCount} 个`];
+    if (stageScope.partialCount > 0) parts.push(`部分暂存 ${stageScope.partialCount} 个`);
+    if (stageScope.conflictedCount > 0) parts.push(`另有 ${stageScope.conflictedCount} 个冲突文件不参与全选`);
+    return parts.join("；");
+  });
+
+  function toggleStageAll() {
+    if (disabled || stageScope.scopeTotal === 0) return;
+    if (stageScope.state === "checked") {
+      if (stageScope.stagedPaths.length === 0) return;
+      if (onUnstageAll) onUnstageAll(stageScope.stagedPaths);
+      else for (const path of stageScope.stagedPaths) onUnstage(path);
+      return;
+    }
+    if (stageScope.unstagedPaths.length === 0) return;
+    if (onStageAll) onStageAll(stageScope.unstagedPaths);
+    else for (const path of stageScope.unstagedPaths) onStage(path);
+  }
 
   let multi = $derived(selectedSet.length > 1);
   let allGroupRows = $derived([...groups.conflicted, ...groups.unstaged, ...groups.staged]);
@@ -705,6 +827,37 @@
     {/each}
   </div>
 {/if}
+{#if total > 0}
+  <div class="file-stage-bar" data-stage-bar>
+    <button
+      type="button"
+      role="checkbox"
+      class="file-stage-toggle"
+      data-stage-all
+      aria-checked={stageAllAriaChecked}
+      aria-label={stageAllLabel}
+      disabled={disabled || stageScope.scopeTotal === 0}
+      title={stageAllTitle}
+      onclick={toggleStageAll}
+    >
+      <span
+        class="file-check"
+        class:checked={stageScope.state === "checked"}
+        class:indeterminate={stageScope.state === "indeterminate"}
+        aria-hidden="true"
+      >
+        {#if stageScope.state === "checked"}
+          <Icon name="check" size={11} />
+        {:else if stageScope.state === "indeterminate"}
+          <Icon name="minus" size={11} />
+        {/if}
+      </span>
+      <span class="file-stage-label">{filtering ? "筛选内全选" : "全选暂存"}</span>
+    </button>
+    <span class="spacer"></span>
+    <span class="file-stage-summary" title={stageSummaryTitle}>{stageBarSummary}</span>
+  </div>
+{/if}
 {#if multi}
   <div class="file-batch-bar" role="region" aria-label="多选批量操作">
     <div class="file-batch-summary">
@@ -974,22 +1127,39 @@
               }
             }}
           >
-            {#if onMultiSelect}
-              <button
-                type="button"
-                class="file-check"
-                class:checked={multi && isSelected(row)}
-                aria-label={multi && isSelected(row) ? `取消选择 ${row.path}` : `选择 ${row.path}`}
-                aria-pressed={multi && isSelected(row)}
-                tabindex="-1"
-                title={`选择文件；也可按住 ${MODIFIER_LABEL} 或 Shift 点击行`}
-                onclick={(event) => {
-                  event.stopPropagation();
-                  toggleRow(row);
-                  list?.focus({ preventScroll: true });
-                }}
-              ><Icon name="check" size={11} /></button>
-            {/if}
+            <button
+              type="button"
+              role="checkbox"
+              class="file-check"
+              class:checked={!row.unmerged && row.side === "staged"}
+              disabled={disabled || row.unmerged}
+              aria-checked={!row.unmerged && row.side === "staged"}
+              aria-label={row.unmerged
+                ? `暂存 ${row.path}（存在未解决冲突）`
+                : row.side === "staged"
+                  ? `取消暂存 ${row.path}`
+                  : `暂存 ${row.path}`}
+              tabindex="-1"
+              title={disabled
+                ? BUSY_REASON
+                : row.unmerged
+                  ? "存在未解决冲突，请先处理冲突"
+                  : row.side === "staged"
+                    ? "取消暂存此文件"
+                    : "暂存此文件"}
+              onclick={(event) => {
+                event.stopPropagation();
+                if (disabled || row.unmerged) return;
+                if (row.side === "staged") onUnstage(row.path);
+                else onStage(row.path);
+                list?.focus({ preventScroll: true });
+              }}
+              ondblclick={(event) => event.stopPropagation()}
+            >
+              {#if !row.unmerged && row.side === "staged"}
+                <Icon name="check" size={11} />
+              {/if}
+            </button>
             <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
             <span class="file-name">
               <span class="fn">{#if query.trim()}{#each matchParts(parts.name, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{:else}{parts.name}{/if}</span>
@@ -1129,6 +1299,70 @@
     height: var(--control-height-xs);
     padding: 0 var(--space-6);
     font-size: var(--text-xs);
+  }
+
+  .file-stage-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-4) var(--space-12) var(--space-4) var(--space-16);
+    border-bottom: 1px solid var(--border);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    flex: none;
+  }
+
+  .file-stage-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-8);
+    min-width: 0;
+    padding: var(--space-2) var(--space-4);
+    margin-left: calc(var(--space-4) * -1);
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+
+  .file-stage-toggle:hover:not(:disabled) {
+    background: var(--hover);
+  }
+
+  .file-stage-toggle:hover:not(:disabled) .file-check:not(.checked, .indeterminate) {
+    border-color: var(--accent);
+  }
+
+  .file-stage-toggle:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+
+  .file-stage-toggle:disabled {
+    color: var(--fg-subtle);
+    cursor: not-allowed;
+  }
+
+  .file-stage-toggle:disabled .file-check {
+    opacity: var(--opacity-disabled);
+    cursor: not-allowed;
+  }
+
+  .file-stage-label {
+    white-space: nowrap;
+  }
+
+  .file-stage-summary {
+    color: var(--fg-subtle);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .file-batch-bar {

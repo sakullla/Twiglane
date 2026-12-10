@@ -1460,6 +1460,10 @@ describe("外壳样式契约", () => {
     expect(ruleBody(layoutCss, ".titlebar-window-controls")).toMatch(/height:\s*40px/);
     expect(ruleBody(layoutCss, ".titlebar-win-btn")).toMatch(/width:\s*46px/);
     expect(ruleBody(layoutCss, ".titlebar-win-btn")).toMatch(/height:\s*40px/);
+    // 窄窗等后续规则不得在同权重 `.titlebar` 上覆写 padding，否则会冲掉 macOS 78px 安全区与 Windows 右边缘负外边距对齐。
+    const afterMacos = layoutCss.slice(layoutCss.indexOf(".titlebar-macos"));
+    const laterTitlebar = ruleBodies(afterMacos, ".titlebar").join("\n");
+    expect(laterTitlebar, "后续 .titlebar 规则不得覆写 padding").not.toMatch(/\bpadding(?:-(?:left|right|inline(?:-start|-end)?))?\s*:/);
   });
 
   it("改动和历史的左栏同读 --files，隐藏时收起轨道，且不卸载内容", () => {

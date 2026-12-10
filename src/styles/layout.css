@@ -314,7 +314,8 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .titlebar-palette-label { display: none; }
 }
 @media (max-width: 960px) {
-  .titlebar { gap: var(--space-4); padding: 0 var(--space-6); }
+  /* 窄窗只收控件间距，不覆写 .titlebar 水平内边距，保留 macOS 78px 交通灯安全区与 Windows 窗口按钮负外边距对齐。 */
+  .titlebar { gap: var(--space-4); }
   .project-chip .select-menu-trigger { max-width: 108px; }
   .repo-switch { max-width: 132px; }
   .branch-pill { max-width: 136px; padding: 0 var(--space-6); }

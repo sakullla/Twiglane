@@ -1,7 +1,8 @@
 <script module lang="ts">
   import { api } from "../api";
+  import { authoritativeMains, normalizeRepoPath } from "../recent";
   import { isRemoteRepositoryKey } from "../remote-worktree";
-  import type { RepoHead, WorktreeItem } from "../types";
+  import type { RepoHead, WorktreeItem, WorktreeOverview } from "../types";
 
   // A close/reopen may overlap the same disk read, including when switching projects.
   // Drop completed requests so the next open observes new local Git state.
@@ -59,19 +60,81 @@
    * 说明这次刷新没有确认到它，只能当过期结果显示，不能继续冒充当前状态。
    */
   const confirmedItems = new Set<string>();
+  const overviewListeners = new Set<() => void>();
+
+  function notifyOverviewChange() {
+    for (const listener of overviewListeners) listener();
+  }
+
+  function applyOverviewItems(
+    paths: readonly string[],
+    local: WorktreeOverview,
+    remote: WorktreeOverview | null,
+  ) {
+    const items = [...(local.items ?? []), ...(remote?.items ?? [])];
+    const answered = new Set(items.map((item) => normalizeRepoPath(item.path)));
+    // 本次没有结果的最近项不再沿用旧状态；枚举出来的工作区（不在请求里）保留自己的结果。
+    for (const path of paths) {
+      const key = normalizeRepoPath(path);
+      if (!answered.has(key)) knownItems.delete(key);
+    }
+    // 权威枚举过的主仓库以这次结果为准：缓存里已经不在枚举中的附属工作区就是被删掉的，
+    // 不能继续显示旧分支/旧 dirty/旧时间，更不能还能打开或删除。
+    const authoritative = authoritativeMains(items);
+    for (const [key, cached] of knownItems) {
+      if (answered.has(key)) continue;
+      const main = cached.mainPath ? normalizeRepoPath(cached.mainPath) : null;
+      if (main !== null && authoritative.has(main)) knownItems.delete(key);
+    }
+    for (const item of items) knownItems.set(normalizeRepoPath(item.path), item);
+    // 未确认的缓存项留在原处，但只算过期结果。
+    for (const key of confirmedItems) if (!answered.has(key)) confirmedItems.delete(key);
+    for (const key of answered) confirmedItems.add(key);
+  }
+
+  /** 删除或清理 worktree 后立刻逐出缓存条目，避免重开切换器时闪现旧记录。 */
+  export function evictWorktreeCache(paths: readonly string[]) {
+    let changed = false;
+    for (const path of paths) {
+      const key = normalizeRepoPath(path);
+      if (knownHeads.delete(key)) changed = true;
+      if (knownItems.delete(key)) changed = true;
+      if (confirmedItems.delete(key)) changed = true;
+    }
+    if (changed) notifyOverviewChange();
+  }
+
+  /** 删除或清理 worktree 后立即在后台刷新工作区总览缓存。 */
+  export async function refreshWorktreeOverviewCache(
+    paths: readonly string[],
+    remoteAnchor: string | null = null,
+  ): Promise<void> {
+    const batch = paths.slice(0, PATH_BATCH);
+    if (batch.length === 0 && !remoteAnchor) return;
+    try {
+      const [local, remote] = await Promise.all([
+        requestOverview(batch),
+        remoteAnchor ? api.linkedWorktreeOverview(remoteAnchor) : null,
+      ]);
+      applyOverviewItems(batch, local, remote);
+      trimWarmCache(knownItems);
+      for (const key of confirmedItems) if (!knownItems.has(key)) confirmedItems.delete(key);
+      notifyOverviewChange();
+    } catch {
+      // 刷新失败不打断已完成的删除反馈；下次打开切换器时会再次读取。
+    }
+  }
 </script>
 
 <script lang="ts">
   import { onDestroy, onMount, untrack, type Snippet } from "svelte";
   import {
     WORKTREE_FILTERS,
-    authoritativeMains,
     baseName,
     buildWorktreeGroups,
     filterWorktreeGroups,
     flattenWorktreeGroups,
     headOfRow,
-    normalizeRepoPath,
     pathDivergence,
     pruneWorktreeItems,
     remoteText,
@@ -118,7 +181,9 @@
     onCopyPath: (path: string) => void;
     /** 删除附属工作区（确认后执行）；只对已识别为 worktree 的行出现。 */
     onRemoveWorktree: (repo: RecentRepo, head: RepoHead) => void;
-    onContextMenu: (repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null) => void;
+    /** 清理主仓库中所有目录已不存在的失效工作区记录（预览后确认执行）。 */
+    onPruneWorktrees?: (mainPath: string, repoName: string) => void;
+    onContextMenu: (repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null, locked?: boolean) => void;
     onCommand: (id: string) => void;
     onClose: (refocus?: boolean) => void;
   }
@@ -137,6 +202,7 @@
     forgetLabel = "从列表移除",
     onCopyPath,
     onRemoveWorktree,
+    onPruneWorktrees,
     onContextMenu,
     onCommand,
     onClose,
@@ -238,6 +304,18 @@
     void itemsVersion;
     return buildWorktreeGroups(repos, knownHeads, visibleItems, currentPath, {}, confirmedItems);
   });
+  let groupPrunableCount = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const group of groups) {
+      if (!group.mainPath) continue;
+      let count = 0;
+      for (const row of group.rows) {
+        if (row.linked && row.missing && !row.locked) count += 1;
+      }
+      if (count > 0) counts.set(group.key, count);
+    }
+    return counts;
+  });
   let filtered = $derived(filterWorktreeGroups(groups, searchTerm, filter));
   let flat = $derived(flattenWorktreeGroups(filtered));
   let itemPositions = $derived.by(() => {
@@ -269,7 +347,16 @@
 
   onMount(() => {
     pruneCache();
-    if (repos.length === 0) return;
+    const syncCache = () => {
+      headsVersion += 1;
+      itemsVersion += 1;
+    };
+    overviewListeners.add(syncCache);
+    if (repos.length === 0) {
+      return () => {
+        overviewListeners.delete(syncCache);
+      };
+    }
     const snapshot = repos;
     headsLoading = true;
     let alive = true;
@@ -309,6 +396,7 @@
     return () => {
       alive = false;
       overviewRetry = null;
+      overviewListeners.delete(syncCache);
       stop();
       trimWarmCache(knownHeads);
       trimWarmCache(knownItems);
@@ -340,25 +428,7 @@
       if (!overviews || !alive() || (anchor && currentPath !== anchor)) return;
       const [local, remote] = overviews;
       remoteOverview = anchor && remote ? { anchor, paths: new Set(remote.items.map((item) => item.path)) } : null;
-      const items = [...(local.items ?? []), ...(remote?.items ?? [])];
-      const answered = new Set(items.map((item) => normalizeRepoPath(item.path)));
-      // 本次没有结果的最近项不再沿用旧状态；枚举出来的工作区（不在请求里）保留自己的结果。
-      for (const path of paths) {
-        const key = normalizeRepoPath(path);
-        if (!answered.has(key)) knownItems.delete(key);
-      }
-      // 权威枚举过的主仓库以这次结果为准：缓存里已经不在枚举中的附属工作区就是被删掉的，
-      // 不能继续显示旧分支/旧 dirty/旧时间，更不能还能打开或删除。
-      const authoritative = authoritativeMains(items);
-      for (const [key, cached] of knownItems) {
-        if (answered.has(key)) continue;
-        const main = cached.mainPath ? normalizeRepoPath(cached.mainPath) : null;
-        if (main !== null && authoritative.has(main)) knownItems.delete(key);
-      }
-      for (const item of items) knownItems.set(normalizeRepoPath(item.path), item);
-      // 未确认的缓存项留在原处，但只算过期结果。
-      for (const key of confirmedItems) if (!answered.has(key)) confirmedItems.delete(key);
-      for (const key of answered) confirmedItems.add(key);
+      applyOverviewItems(paths, local, remote);
       itemsVersion += 1;
       pruneCache();
       statusCheckedAt = Math.max(local.checkedAtMs ?? 0, remote?.checkedAtMs ?? 0) || Date.now();
@@ -550,7 +620,7 @@
   }}
   onItemContextMenu={(index, point) => {
     const row = selectable[index];
-    if (row) onContextMenu(asRepo(row), point, contextHead(row));
+    if (row) onContextMenu(asRepo(row), point, contextHead(row), row.locked);
   }}
   {onClose}
 >
@@ -608,11 +678,25 @@
         }}>
           {#each rendered as { row, index } (row.key)}
             {#if row.kind === "group"}
+              {@const missingCount = groupPrunableCount.get(row.group.key) ?? 0}
               <div class="switcher-row rs-group" class:leading={index === 0} role="presentation" data-group-row={row.group.key} data-repo-row={index} style={"top:" + offsets[index] + "px"} title={row.group.mainPath ?? "归属未知"}>
                 <Icon name="layers" size={12} />
                 <span class="rs-group-name">{row.group.name}</span>
                 <span class="rs-group-count">{row.group.rows.length} 个工作区</span>
                 <span class="rs-group-line" aria-hidden="true"></span>
+                {#if onPruneWorktrees && row.group.mainPath && missingCount > 0}
+                  <button
+                    type="button"
+                    class="rs-group-prune"
+                    tabindex="-1"
+                    data-group-prune={row.group.mainPath}
+                    title={"预览并清理 " + row.group.name + " 中 " + missingCount + " 个目录已不存在的失效工作区记录（分支和提交保留）"}
+                    onmousedown={(event) => event.stopPropagation()}
+                    onclick={() => onPruneWorktrees(row.group.mainPath!, row.group.name)}
+                  >
+                    清理 {missingCount} 个失效
+                  </button>
+                {/if}
                 <span class="sr-only">{row.group.mainPath ?? "归属未知"}</span>
               </div>
             {:else}
@@ -643,7 +727,7 @@
                   oncontextmenu={(event) => {
                     event.preventDefault();
                     setActive(viewIndex);
-                    onContextMenu(asRepo(view), { x: event.clientX, y: event.clientY }, contextHead(view));
+                    onContextMenu(asRepo(view), { x: event.clientX, y: event.clientY }, contextHead(view), view.locked);
                   }}
                   onkeydown={() => {}}
                 >
@@ -698,14 +782,20 @@
                   <button type="button" class="icon-btn sm" tabindex="-1" aria-label={"复制 " + view.name + " 的完整路径"} title="复制完整路径" onclick={() => onCopyPath(view.path)}>
                     <Icon name="copy" size={13} />
                   </button>
-                  {#if view.linked && !view.missing}
+                  {#if view.linked}
                     <button
                       type="button"
                       class="icon-btn sm danger"
                       tabindex="-1"
-                      aria-label={"删除工作区 " + view.name}
-                      title={view.current ? "当前打开的工作区不能删除，先切到其他仓库" : "删除这个 worktree（分支和提交保留）"}
-                      disabled={view.current}
+                      aria-label={(view.missing ? "删除空工作区 " : "删除工作区 ") + view.name}
+                      title={view.current
+                        ? "当前打开的工作区不能删除，先切到其他仓库"
+                        : view.locked
+                          ? "该工作区已锁定（git worktree lock），请先解锁后再删除"
+                          : view.missing
+                            ? "删除这个空工作区的 Git 管理记录（分支和提交保留）"
+                            : "删除这个 worktree（分支和提交保留）"}
+                      disabled={view.current || view.locked}
                       onclick={() => onRemoveWorktree(asRepo(view), headOfRow(view))}
                     >
                       <Icon name="trash" size={13} />
@@ -747,6 +837,8 @@
   .rs-group-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-weight: var(--weight-semibold); letter-spacing: 0.01em; }
   .rs-group-count { flex: none; padding: 0 6px; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-subtle); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
   .rs-group-line { flex: 1 1 auto; min-width: 12px; height: 1px; background: var(--border); }
+  .rs-group-prune { flex: none; height: 18px; padding: 0 7px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; cursor: pointer; white-space: nowrap; }
+  .rs-group-prune:hover { border-color: var(--danger); color: var(--danger-text); background: var(--danger-soft); }
   .rs-row { height: 52px; }
   :global(.popover) .rs-row .rs-option { position: relative; display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 10px; border-radius: var(--radius); }
   :global(.popover) .rs-row.nested .rs-option { padding-left: 24px; }

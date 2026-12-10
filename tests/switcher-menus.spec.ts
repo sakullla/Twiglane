@@ -3,10 +3,16 @@ import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const commitBranches = vi.hoisted(() => vi.fn());
-vi.mock("../src/lib/api", () => ({ api: { commitBranches } }));
+const { commitBranches, repoHeads, worktreeOverview, linkedWorktreeOverview } = vi.hoisted(() => ({
+  commitBranches: vi.fn(),
+  repoHeads: vi.fn(),
+  worktreeOverview: vi.fn(),
+  linkedWorktreeOverview: vi.fn(),
+}));
+vi.mock("../src/lib/api", () => ({ api: { commitBranches, repoHeads, worktreeOverview, linkedWorktreeOverview } }));
 
 import CommitBranches from "../src/lib/components/CommitBranches.svelte";
+import RepoSwitcher, { evictWorktreeCache } from "../src/lib/components/RepoSwitcher.svelte";
 import SelectMenu from "../src/lib/components/SelectMenu.svelte";
 import TitleBar from "../src/lib/components/TitleBar.svelte";
 
@@ -202,5 +208,109 @@ describe("提交所在分支：长分支名不重叠", () => {
     expect(chip).toContain("min-width: 0");
     expect(chip).toContain("overflow: hidden");
     expect(css).toMatch(/\.commit-branches-list \{[^}]*flex-wrap: wrap/);
+  });
+});
+
+describe("仓库切换器：目录不存在的空 worktree 删除与分组清理", () => {
+  function wtItem(overrides: Record<string, unknown> & { path: string }) {
+    return {
+      mainPath: "/work/app",
+      branch: null,
+      detached: null,
+      missing: false,
+      linked: false,
+      locked: false,
+      recent: false,
+      dirty: null,
+      changed: null,
+      staged: null,
+      unstaged: null,
+      untracked: null,
+      conflicted: null,
+      upstream: null,
+      ahead: null,
+      behind: null,
+      liveRemoteChecked: false,
+      remoteCheckedAtMs: null,
+      remoteCheckStale: false,
+      status: "ready",
+      note: "",
+      checkedAtMs: 1_700_000_000_000,
+      ...overrides,
+    };
+  }
+
+  it("目录不存在的附属 worktree 开放行内删除、锁定项禁用，分组头仅统计未锁定失效项并支持批量清理与即时逐出缓存", async () => {
+    const main = "/work/app";
+    const goneOne = "/work/wt-gone-1";
+    const goneTwo = "/work/wt-gone-2";
+    const goneLocked = "/work/wt-gone-locked";
+    repoHeads.mockResolvedValue([]);
+    worktreeOverview.mockResolvedValue({
+      checkedAtMs: 1_700_000_000_000,
+      items: [
+        wtItem({ path: main, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+        wtItem({ path: goneOne, branch: "feat/one", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+        wtItem({ path: goneTwo, branch: "feat/two", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+        wtItem({ path: goneLocked, branch: "feat/locked", linked: true, missing: true, locked: true, status: "missing", checkedAtMs: null }),
+      ],
+    });
+    const anchor = document.createElement("button");
+    document.body.append(anchor);
+    const onRemoveWorktree = vi.fn();
+    const onPruneWorktrees = vi.fn();
+    const onContextMenu = vi.fn();
+
+    render(RepoSwitcher, {
+      props: {
+        anchor,
+        repos: [{ name: "app", path: main, openedAtMs: 1 }],
+        currentPath: "/work/other",
+        blockedReason: null,
+        actionReason: null,
+        onSelect: vi.fn(),
+        onForget: vi.fn(),
+        onCopyPath: vi.fn(),
+        onRemoveWorktree,
+        onPruneWorktrees,
+        onContextMenu,
+        onCommand: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+
+    const removeOne = await screen.findByRole("button", { name: "删除空工作区 wt-gone-1" });
+    expect(removeOne.hasAttribute("disabled")).toBe(false);
+    await fireEvent.click(removeOne);
+    expect(onRemoveWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "wt-gone-1", path: goneOne }),
+      expect.objectContaining({ path: goneOne, missing: true, worktree: true, mainPath: main }),
+    );
+
+    // 已锁定的空工作区行内删除按钮禁用并写明原因，右键菜单同步透传 locked=true。
+    const removeLocked = screen.getByRole("button", { name: "删除空工作区 wt-gone-locked" });
+    expect(removeLocked.hasAttribute("disabled")).toBe(true);
+    expect(removeLocked.getAttribute("title")).toContain("已锁定");
+    const lockedOption = document.querySelector<HTMLElement>(`[data-worktree-path="${goneLocked}"]`)!;
+    await fireEvent.contextMenu(lockedOption, { clientX: 20, clientY: 20 });
+    expect(onContextMenu).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: goneLocked }),
+      { x: 20, y: 20 },
+      expect.objectContaining({ path: goneLocked, missing: true, worktree: true, mainPath: main }),
+      true,
+    );
+
+    // 分组头清理按钮只统计 2 个未锁定失效 worktree（不包含锁定项）。
+    const pruneBtn = screen.getByRole("button", { name: "清理 2 个失效" });
+    await fireEvent.click(pruneBtn);
+    expect(onPruneWorktrees).toHaveBeenCalledWith(main, "app");
+
+    // 删除后立即逐出缓存：对应条目立刻消失，分组计数同步更新。
+    evictWorktreeCache([goneOne]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "删除空工作区 wt-gone-1" })).toBeNull());
+    expect(screen.getByRole("button", { name: "清理 1 个失效" })).toBeTruthy();
+
+    // 清理测试缓存，避免影响其他用例。
+    evictWorktreeCache([main, goneTwo, goneLocked]);
   });
 });

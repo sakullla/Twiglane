@@ -7,6 +7,7 @@
 //!   由界面再确认一次才带 `--force`；锁定的工作区（`git worktree lock`）始终拒绝；
 //! - 成功后把它移出最近列表，分支本身和提交都保留。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -30,24 +31,195 @@ use crate::model::{
 };
 use crate::redact::redact_error_text;
 
+/// 兼容 4 参调用方（如 `remote-agent/v2`）；委托给 [`remove_worktree_with_main`]。
+#[allow(dead_code)]
 pub async fn remove_worktree(
     backend: &Backend,
     path: &str,
     force: bool,
     request_id: u64,
 ) -> Result<Vec<RecentRepo>, AppError> {
+    remove_worktree_with_main(backend, path, force, request_id, None).await
+}
+
+/// 删除附属工作区；当目标目录已不存在时，借助 `main_path`（或最近列表兜底）定位主仓库，
+/// 在主仓库写锁内通过 `git worktree list --porcelain` 精确核实后仅移除该单条失效记录。
+pub async fn remove_worktree_with_main(
+    backend: &Backend,
+    path: &str,
+    force: bool,
+    request_id: u64,
+    main_path: Option<&str>,
+) -> Result<Vec<RecentRepo>, AppError> {
     let input = validate_input_path(path)?;
-    let root = canonical_existing(&input)?;
-    let main = resolve_git_dir(&root)
-        .and_then(|git_dir| linked_main(&root, &git_dir))
-        .ok_or_else(|| {
-            AppError::new(
+    match canonical_existing(&input) {
+        Ok(root) => {
+            let main = resolve_git_dir(&root)
+                .and_then(|git_dir| linked_main(&root, &git_dir))
+                .ok_or_else(|| {
+                    AppError::new(
+                        "not_worktree",
+                        "这个目录不是附属工作区（git worktree），未删除任何文件。",
+                    )
+                })?;
+            remove_linked_worktree(backend, &main, None, &root, force, request_id).await?;
+            forget_recent(backend, path)
+        }
+        Err(error) => {
+            if matches!(
+                std::fs::symlink_metadata(&input),
+                Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound
+            ) {
+                remove_missing_worktree(backend, &input, path, force, request_id, main_path).await
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn find_main_for_missing_worktree(
+    backend: &Backend,
+    git_path: &Path,
+    target_key: &str,
+    main_path: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    if let Some(provided) = main_path.map(str::trim).filter(|value| !value.is_empty()) {
+        let (_, main) = repo_anchor(provided)?;
+        return Ok(main);
+    }
+    let recents = backend.store.snapshot().recent;
+    let mut seen = HashSet::new();
+    for repo in recents {
+        let Ok((_, candidate_main)) = repo_anchor(&repo.path) else {
+            continue;
+        };
+        let norm = normalize_worktree_key(&candidate_main);
+        if !seen.insert(norm) {
+            continue;
+        }
+        let (program, args) = worktree_list_command(git_path, &candidate_main);
+        let Ok(listed) = run_git(
+            backend,
+            &repo_key(&candidate_main),
+            JobKind::Read,
+            internal_request_id(),
+            program,
+            args,
+            None,
+        )
+        .await
+        else {
+            continue;
+        };
+        if listed.output.exit_code != 0 {
+            continue;
+        }
+        let entries = parse_worktree_list(&String::from_utf8_lossy(&listed.output.stdout));
+        if entries
+            .iter()
+            .any(|entry| normalize_worktree_key(&entry.path) == target_key)
+        {
+            return Ok(candidate_main);
+        }
+    }
+    Err(AppError::new(
+        "not_worktree",
+        "找不到注册该工作区的主仓库，未删除任何文件。",
+    ))
+}
+
+async fn remove_missing_worktree(
+    backend: &Backend,
+    input: &Path,
+    raw_path: &str,
+    force: bool,
+    request_id: u64,
+    main_path: Option<&str>,
+) -> Result<Vec<RecentRepo>, AppError> {
+    let target_key = normalize_worktree_key(input);
+    let git = require_git(backend).await?;
+    let main = find_main_for_missing_worktree(backend, &git.path, &target_key, main_path).await?;
+    let main_repo_key = repo_key(&main);
+    let main_norm = normalize_worktree_key(&main);
+    let _gate = backend
+        .actions
+        .enter(action_key("worktree", &main_repo_key))?;
+    let mut guard = match write_lock(
+        backend,
+        &main,
+        backend.scheduler.current_generation(&main_repo_key),
+        request_id,
+    )
+    .await
+    {
+        Err(error) if error.code == "stale" => {
+            let next = error
+                .generation
+                .unwrap_or_else(|| backend.scheduler.current_generation(&main_repo_key));
+            write_lock(backend, &main, next, request_id).await?
+        }
+        other => other?,
+    };
+    let outcome = async {
+        let listed = run_spec(
+            &mut guard,
+            worktree_list_command(&git.path, &main),
+            false,
+            false,
+        )
+        .await?;
+        if listed.exit_code != 0 {
+            return Err(git_failure(
+                "worktree_remove_failed",
+                &listed,
+                "无法读取工作区列表，未执行删除。",
+            ));
+        }
+        let entries = parse_worktree_list(&String::from_utf8_lossy(&listed.stdout));
+        let Some((index, matched)) = entries
+            .into_iter()
+            .enumerate()
+            .find(|(_, entry)| normalize_worktree_key(&entry.path) == target_key)
+        else {
+            return Err(AppError::new(
+                "not_worktree",
+                "该路径未在主仓库的工作区列表中注册，未删除任何文件。",
+            ));
+        };
+        if index == 0 || normalize_worktree_key(&matched.path) == main_norm || matched.bare {
+            return Err(AppError::new(
                 "not_worktree",
                 "这个目录不是附属工作区（git worktree），未删除任何文件。",
-            )
-        })?;
-    remove_linked_worktree(backend, &main, None, &root, force, request_id).await?;
-    forget_recent(backend, path)
+            ));
+        }
+        if matched.locked {
+            return Err(AppError::new(
+                "worktree_locked",
+                "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
+            ));
+        }
+        let removed = run_spec(
+            &mut guard,
+            worktree_remove_command(&git.path, &main, None, &matched.path, force),
+            true,
+            false,
+        )
+        .await?;
+        if removed.exit_code != 0 {
+            return Err(classify_worktree_remove_error(&removed.stderr));
+        }
+        Ok(matched.path)
+    }
+    .await;
+    let _generation = guard.finish();
+    let matched_path = outcome?;
+    let mut recent = forget_recent(backend, raw_path)?;
+    let matched_key = repo_key(&matched_path);
+    if matched_key != raw_path {
+        recent = backend.store.forget_recent(&matched_key)?;
+    }
+    Ok(recent)
 }
 
 /// 删除工作区时可以顺手处理的分支：工作区检出的本地分支，以及它的同名远程分支。
@@ -195,6 +367,40 @@ pub async fn remove_worktree_with_branches(
     Ok(outcome)
 }
 
+fn classify_worktree_remove_error(stderr: &[u8]) -> AppError {
+    let detail = redact_error_text(String::from_utf8_lossy(stderr).trim());
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("cannot remove a locked working tree") {
+        AppError::new(
+            "worktree_locked",
+            "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
+        )
+    } else if lower.contains("contains modified or untracked files") {
+        AppError::new(
+            "worktree_dirty",
+            "该工作区有未提交的改动或未跟踪文件，未删除。",
+        )
+    } else {
+        let validation_failed = lower.contains("validation failed, cannot remove working tree")
+            || lower.contains("is not a working tree")
+            || lower.contains("is a main working tree");
+        if validation_failed {
+            AppError::new(
+                "worktree_remove_failed",
+                format!("Git 拒绝删除工作区。{detail}"),
+            )
+        } else {
+            // Git may have removed files or the worktree registration before
+            // returning a filesystem error. Keep the operation queryable.
+            AppError::new(
+                "worktree_remove_failed",
+                format!("无法确认 Git 是否已删除该工作区。{detail}"),
+            )
+            .after_unconfirmed_write()
+        }
+    }
+}
+
 /// Callers that already verified membership bind Git to the verified common
 /// directory. Looking up the target's owning repository again could choose a
 /// different repository if the target path was replaced.
@@ -219,31 +425,7 @@ pub(crate) async fn remove_linked_worktree(
     )
     .await?;
     if scheduled.output.exit_code != 0 {
-        let detail = redact_error_text(String::from_utf8_lossy(&scheduled.output.stderr).trim());
-        let lower = detail.to_ascii_lowercase();
-        return Err(if lower.contains("cannot remove a locked working tree") {
-            AppError::new(
-                "worktree_locked",
-                "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
-            )
-        } else if lower.contains("contains modified or untracked files") {
-            AppError::new(
-                "worktree_dirty",
-                "该工作区有未提交的改动或未跟踪文件，未删除。",
-            )
-        } else {
-            let validation_failed = lower.contains("validation failed, cannot remove working tree")
-                || lower.contains("is not a working tree")
-                || lower.contains("is a main working tree");
-            if validation_failed {
-                AppError::new("worktree_remove_failed", format!("Git 拒绝删除工作区。{detail}"))
-            } else {
-                // Git may have removed files or the worktree registration before
-                // returning a filesystem error. Keep the operation queryable.
-                AppError::new("worktree_remove_failed", format!("无法确认 Git 是否已删除该工作区。{detail}"))
-                    .after_unconfirmed_write()
-            }
-        });
+        return Err(classify_worktree_remove_error(&scheduled.output.stderr));
     }
     Ok(())
 }
@@ -263,15 +445,49 @@ fn repo_anchor(path: &str) -> Result<(PathBuf, PathBuf), AppError> {
     Ok((root, main))
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canonical) = dunce::canonicalize(current) {
+            let mut resolved = canonical;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                cursor = current.parent();
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
 fn normalize_worktree_key(path: &Path) -> String {
-    let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = canonicalize_best_effort(path);
     #[cfg(windows)]
     {
-        canonical.to_string_lossy().replace('\\', "/").to_lowercase()
+        canonical
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        repo_key(&canonical)
+        let key = repo_key(&canonical);
+        if key.len() > 1 {
+            key.trim_end_matches('/').to_string()
+        } else {
+            key
+        }
     }
 }
 
@@ -877,5 +1093,92 @@ mod tests {
             .await
             .unwrap();
         assert!(after.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn removes_missing_linked_worktree_with_main_path_and_keeps_siblings_and_branch() {
+        let fixture = crate::test_support::git_fixture("wt-remove-missing-single");
+        let backend = fixture.backend();
+        let main = fixture.repo("main");
+        git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("a.txt"), "a\n").unwrap();
+        git(&main, &["add", "--", "a.txt"]);
+        git(&main, &["commit", "-m", "base"]);
+
+        let missing_one = fixture.path().join("wt-missing-one");
+        let missing_two = fixture.path().join("wt-missing-two");
+        git(&main, &["worktree", "add", "-b", "feat-one", repo_key(&missing_one).as_str()]);
+        git(&main, &["worktree", "add", "-b", "feat-two", repo_key(&missing_two).as_str()]);
+        let one_key = repo_key(&canonical_existing(&missing_one).unwrap());
+        let two_key = repo_key(&canonical_existing(&missing_two).unwrap());
+        let main_key = repo_key(&canonical_existing(&main).unwrap());
+
+        backend.store.touch_recent("wt-missing-one".into(), one_key.clone()).unwrap();
+        backend.store.touch_recent("main".into(), main_key.clone()).unwrap();
+
+        // Manually remove both worktree directories from disk.
+        fs::remove_dir_all(&missing_one).unwrap();
+        fs::remove_dir_all(&missing_two).unwrap();
+
+        // Removing missing_one with explicit main_path only removes missing_one, leaving missing_two and branch intact.
+        let left = remove_worktree_with_main(&backend, &one_key, false, 1, Some(&main_key))
+            .await
+            .unwrap();
+        assert!(left.iter().all(|repo| repo.path != one_key));
+        assert!(left.iter().any(|repo| repo.path == main_key));
+        let listed = git(&main, &["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("wt-missing-one"));
+        assert!(listed.contains("wt-missing-two"));
+        assert_eq!(git(&main, &["branch", "--list", "feat-one"]), "feat-one");
+
+        // Fallback without main_path locates main from recent_repos and removes missing_two.
+        let left_two = remove_worktree(&backend, &two_key, false, 2).await.unwrap();
+        assert!(left_two.iter().any(|repo| repo.path == main_key));
+        let listed_after = git(&main, &["worktree", "list", "--porcelain"]);
+        assert!(!listed_after.contains("wt-missing-two"));
+        assert_eq!(git(&main, &["branch", "--list", "feat-two"]), "feat-two");
+    }
+
+    #[tokio::test]
+    async fn refuses_missing_worktree_when_unregistered_or_locked() {
+        let fixture = crate::test_support::git_fixture("wt-remove-missing-refused");
+        let backend = fixture.backend();
+        let main = fixture.repo("main");
+        git(&main, &["init", "-b", "main"]);
+        fs::write(main.join("a.txt"), "a\n").unwrap();
+        git(&main, &["add", "--", "a.txt"]);
+        git(&main, &["commit", "-m", "base"]);
+
+        let locked_wt = fixture.path().join("wt-locked-gone");
+        git(&main, &["worktree", "add", "-b", "feat-locked", repo_key(&locked_wt).as_str()]);
+        let locked_key = repo_key(&canonical_existing(&locked_wt).unwrap());
+        let main_key = repo_key(&canonical_existing(&main).unwrap());
+        git(&main, &["worktree", "lock", &locked_key]);
+        fs::remove_dir_all(&locked_wt).unwrap();
+
+        // Locked missing worktree is refused even with force = true.
+        let locked_err = remove_worktree_with_main(&backend, &locked_key, true, 1, Some(&main_key))
+            .await
+            .unwrap_err();
+        assert_eq!(locked_err.code, "worktree_locked");
+        assert!(git(&main, &["worktree", "list", "--porcelain"]).contains("wt-locked-gone"));
+
+        // Unregistered missing path is refused.
+        let ghost = repo_key(&fixture.path().join("never-registered"));
+        let ghost_err = remove_worktree_with_main(&backend, &ghost, false, 2, Some(&main_key))
+            .await
+            .unwrap_err();
+        assert_eq!(ghost_err.code, "not_worktree");
+
+        // Unregistered missing path without main_path is also refused.
+        let no_main_err = remove_worktree(&backend, &ghost, false, 3).await.unwrap_err();
+        assert_eq!(no_main_err.code, "not_worktree");
+
+        // Main worktree itself is always refused even when passed as main_path.
+        let main_err = remove_worktree_with_main(&backend, &main_key, true, 4, Some(&main_key))
+            .await
+            .unwrap_err();
+        assert_eq!(main_err.code, "not_worktree");
+        assert!(main.join("a.txt").exists());
     }
 }

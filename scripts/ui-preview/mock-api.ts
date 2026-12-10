@@ -1081,7 +1081,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     );
     return ok({ items, checkedAtMs: Date.now() }, 80);
   },
-  removeWorktree: (path: string) => {
+  removeWorktree: (path: string, _force?: boolean, _requestId?: number, _mainPath?: string | null) => {
     for (const branch of branches) if (branch.worktree === path) branch.worktree = null;
     recent = recent.filter((item) => item.path !== path);
     generation += 1;

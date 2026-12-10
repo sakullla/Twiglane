@@ -126,6 +126,7 @@
     PreviewSources,
     RecentRepo,
     WorktreeBranchPlan,
+    WorktreePrunePreview,
     WorktreeRemoval,
     RepoChanged,
     RepoHead,
@@ -229,7 +230,8 @@
   import { projectInitial } from "./lib/workspaces";
   import { checkoutKey, projectLocationRepo, projectMemberForCheckout, projectRepos, withoutProjectLocation, type Projects, type WorkspaceCheckout, type WorkspacePreview, type WorkspaceRepository } from "./lib/workspaces";
   import { CheckoutContexts } from "./lib/checkout-context";
-  import RepoSwitcher from "./lib/components/RepoSwitcher.svelte";
+  import { baseName, normalizeRepoPath } from "./lib/recent";
+  import RepoSwitcher, { evictWorktreeCache, refreshWorktreeOverviewCache } from "./lib/components/RepoSwitcher.svelte";
   import ScopeModal from "./lib/components/ScopeModal.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import StashModal from "./lib/components/StashModal.svelte";
@@ -953,6 +955,15 @@
     dropBranch?: boolean; dropRemote?: boolean;
   } | null>(null);
   let worktreeRemovalRequest = 0;
+  let worktreePrune = $state<{
+    mainPath: string;
+    repoName: string;
+    loading: boolean;
+    busy: boolean;
+    preview: WorktreePrunePreview | null;
+    error: string | null;
+  } | null>(null);
+  let worktreePruneRequest = 0;
   let recovery = $state<{ discard: (paths?: string[]) => Promise<void>; amendLatest: (expectedHead?: string) => Promise<void> } | null>(null);
   /**
    * 差异是否展开为完整文件（记在本机）：开启时按整份文件加上下文读取，暂存代码块暂不可用。
@@ -6646,12 +6657,107 @@
     contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(viewGroup, submenus), label: `${path} 的操作` };
   }
 
+  function refreshSwitcherOverview() {
+    const paths = switcherRepos.map((item) => item.path);
+    const remoteAnchor = opened && isRemoteRepositoryKey(opened.summary.path) ? opened.summary.path : null;
+    void refreshWorktreeOverviewCache(paths, remoteAnchor);
+  }
+
+  async function loadPrunePreview(targetPath: string, initialGeneration: number): Promise<WorktreePrunePreview> {
+    try {
+      return await api.worktreePrunePreview(targetPath, initialGeneration, nextId());
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code === "stale" && typeof failure.generation === "number") {
+        return await api.worktreePrunePreview(targetPath, failure.generation, nextId());
+      }
+      throw error;
+    }
+  }
+
+  function askPruneWorktrees(mainPath: string, repoName: string) {
+    closeSwitcher();
+    let targetPath = mainPath;
+    let initialGeneration = 0;
+    if (isRemoteRepositoryKey(mainPath)) {
+      const current = opened;
+      const anchor = current?.summary.path;
+      if (!current || !anchor || parseRemoteRepositoryKey(anchor)?.hostId !== parseRemoteRepositoryKey(mainPath)?.hostId) {
+        worktreePrune = {
+          mainPath,
+          repoName,
+          loading: false,
+          busy: false,
+          preview: null,
+          error: "请先打开这台 SSH 主机上的同一仓库后再清理失效工作区。",
+        };
+        return;
+      }
+      targetPath = anchor;
+      initialGeneration = current.generation;
+    } else if (opened && normalizeRepoPath(opened.summary.path) === normalizeRepoPath(mainPath)) {
+      initialGeneration = opened.generation;
+    }
+    const request = ++worktreePruneRequest;
+    worktreePrune = { mainPath: targetPath, repoName, loading: true, busy: false, preview: null, error: null };
+    void loadPrunePreview(targetPath, initialGeneration).then((preview) => {
+      if (request === worktreePruneRequest && worktreePrune?.mainPath === targetPath) {
+        worktreePrune = { ...worktreePrune, loading: false, preview, error: null };
+      }
+    }).catch((error) => {
+      if (request === worktreePruneRequest && worktreePrune?.mainPath === targetPath) {
+        worktreePrune = { ...worktreePrune, loading: false, preview: null, error: normalizeError(error).message };
+      }
+    });
+  }
+
+  async function confirmPruneWorktrees() {
+    const current = worktreePrune;
+    if (!current || current.busy || current.loading || !current.preview || current.preview.entries.length === 0) return;
+    worktreePrune = { ...current, busy: true, error: null };
+    try {
+      const result = await api.worktreePrune(current.mainPath, current.preview.generation, nextId());
+      if (opened && normalizeRepoPath(opened.summary.path) === normalizeRepoPath(current.mainPath)) {
+        adoptGeneration(result.generation);
+      }
+      const remoteAnchor = parseRemoteRepositoryKey(current.mainPath);
+      const prunedPaths = result.pruned.map((entry) =>
+        remoteAnchor && !isRemoteRepositoryKey(entry.path)
+          ? remoteRepositoryKey(remoteAnchor.hostId, entry.path)
+          : entry.path,
+      );
+      const prunedKeys = new Set(prunedPaths.map((path) => normalizeRepoPath(path)));
+      const staleRecents = recent.filter((item) => prunedKeys.has(normalizeRepoPath(item.path))).map((item) => item.path);
+      for (const path of staleRecents) {
+        if (!isRemoteRepositoryKey(path)) {
+          try {
+            replaceLocalRecents(await api.forgetRecent(path));
+          } catch {
+            // ignore best-effort recent cleanup
+          }
+        } else {
+          recent = recent.filter((item) => item.path !== path);
+        }
+      }
+      worktreePrune = null;
+      evictWorktreeCache(prunedPaths);
+      refreshSwitcherOverview();
+      notice(result.note || `已清理 ${result.pruned.length} 条失效工作区记录，分支和提交保留在主仓库。`);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (worktreePrune?.mainPath !== current.mainPath) return;
+      worktreePrune = { ...current, busy: false, error: failure.message };
+    }
+  }
+
   function askRemoveWorktree(repo: RecentRepo, head: RepoHead) {
     if (repo.path === opened?.summary.path) return;
     closeSwitcher();
-    worktreeRemoval = { repo, head, force: false, busy: false, error: null, plan: null, dropBranch: false, dropRemote: false };
     const target = parseRemoteRepositoryKey(repo.path);
     if (!target) {
+      worktreeRemoval = { repo, head, force: false, busy: false, error: null, plan: null, dropBranch: false, dropRemote: false };
+      // 目录已不存在的空 worktree 不再请求分支预览，只清理 Git 管理记录。
+      if (head.missing) return;
       // 分支预览只是附加选项：读不到时仍可以只删工作区。
       const request = ++worktreeRemovalRequest;
       void Promise.resolve()
@@ -6667,9 +6773,23 @@
     const current = opened;
     const anchor = current?.summary.path;
     if (!current || !anchor || parseRemoteRepositoryKey(anchor)?.hostId !== target.hostId) {
-      worktreeRemoval = { ...worktreeRemoval, error: "请先打开这台 SSH 主机上的同一仓库。" };
+      worktreeRemoval = {
+        repo,
+        head,
+        force: false,
+        busy: false,
+        error: "请先打开这台 SSH 主机上的同一仓库。",
+        plan: null,
+        dropBranch: false,
+        dropRemote: false,
+      };
       return;
     }
+    if (head.missing) {
+      askPruneWorktrees(anchor, head.mainPath ? baseName(head.mainPath) : repo.name);
+      return;
+    }
+    worktreeRemoval = { repo, head, force: false, busy: false, error: null, plan: null, dropBranch: false, dropRemote: false };
     const request = ++worktreeRemovalRequest;
     worktreeRemoval = { ...worktreeRemoval, anchor, checking: true };
     void api.previewLinkedWorktreeRemoval(anchor, target.path, current.generation).then((preview) => {
@@ -6704,6 +6824,8 @@
         applySnapshot(outcome.snapshot);
         recent = recent.filter((repo) => repo.path !== pending.repo.path);
         worktreeRemoval = null;
+        evictWorktreeCache([pending.repo.path]);
+        refreshSwitcherOverview();
         notice(...worktreeRemovalNotice(pending.repo.name, outcome.removal, dropBranch, dropRemote));
         return;
       } else if (pending.preview && pending.anchor && opened) {
@@ -6713,14 +6835,26 @@
         const outcome = await api.removeWorktreeWithBranches(pending.repo.path, pending.force, dropBranch, dropRemote, nextId());
         replaceLocalRecents(outcome.recent);
         worktreeRemoval = null;
+        evictWorktreeCache([pending.repo.path]);
+        refreshSwitcherOverview();
         notice(...worktreeRemovalNotice(pending.repo.name, outcome, dropBranch, dropRemote));
         return;
       } else {
-        replaceLocalRecents(await api.removeWorktree(pending.repo.path, pending.force, nextId()));
+        replaceLocalRecents(
+          pending.head.mainPath
+            ? await api.removeWorktree(pending.repo.path, pending.force, nextId(), pending.head.mainPath)
+            : await api.removeWorktree(pending.repo.path, pending.force, nextId()),
+        );
       }
       worktreeRemoval = null;
+      evictWorktreeCache([pending.repo.path]);
+      refreshSwitcherOverview();
       const branch = pending.preview ? pending.preview.branch : pending.head.branch;
-      notice(`已删除工作区 ${pending.repo.name}，分支${branch ? ` ${branch} ` : ""}和提交都保留在主仓库。`);
+      notice(
+        pending.head.missing
+          ? `已清理空工作区 ${pending.repo.name} 的 Git 管理记录，分支${branch ? ` ${branch} ` : ""}和提交都保留在主仓库。`
+          : `已删除工作区 ${pending.repo.name}，分支${branch ? ` ${branch} ` : ""}和提交都保留在主仓库。`,
+      );
     } catch (error) {
       const failure = normalizeError(error);
       if (worktreeRemoval?.repo.path !== pending.repo.path) return;
@@ -6749,7 +6883,7 @@
     return problems.length > 0 ? [`${head}${problems.join(" ")}`, "warn"] : [head];
   }
 
-  function repoContextMenu(repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null = null, probe = false) {
+  function repoContextMenu(repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null = null, probe = false, locked = false) {
     const current = repo.path === opened?.summary.path;
     const entries: ContextMenuEntry[] = [
       {
@@ -6800,13 +6934,17 @@
       entries.push({ separator: true });
       entries.push({ id: "forget", label: inProject ? "从项目移除" : "从最近列表移除", icon: "x", danger: true, run: () => void forget(repo.path) });
     }
-    if (head?.worktree && !head.missing) {
+    if (head?.worktree) {
       entries.push({
         id: "remove-worktree",
-        label: "删除工作区…",
+        label: head.missing ? "删除空工作区…" : "删除工作区…",
         icon: "trash",
         danger: true,
-        disabledReason: current ? "当前打开的工作区不能删除，先切到其他仓库" : undefined,
+        disabledReason: current
+          ? "当前打开的工作区不能删除，先切到其他仓库"
+          : locked
+            ? "该工作区已锁定（git worktree lock），请先解锁后再删除"
+            : undefined,
         run: () => askRemoveWorktree(repo, head),
       });
     } else if (probe && !head && !isRemoteRepositoryKey(repo.path)) {
@@ -7910,7 +8048,8 @@
       forgetLabel={selectedProject ? "从项目移除" : "从列表移除"}
       onCopyPath={copyPath}
       onRemoveWorktree={askRemoveWorktree}
-      onContextMenu={(repo, point, head) => repoContextMenu(repo, point, head, true)}
+      onPruneWorktrees={askPruneWorktrees}
+      onContextMenu={(repo, point, head, locked) => repoContextMenu(repo, point, head, true, locked)}
       onCommand={runFromSwitcher}
       onClose={closeSwitcher}
     />
@@ -9155,22 +9294,27 @@
 {#if worktreeRemoval}
   {@const removal = worktreeRemoval}
   <ConfirmDialog
-    title={removal.force ? "强制删除工作区" : "删除工作区"}
+    title={removal.head.missing ? "删除空工作区" : removal.force ? "强制删除工作区" : "删除工作区"}
     titleId="worktree-remove-title"
-    message={removal.force
-      ? "这个工作区里有未提交的改动或未跟踪文件。强制删除会把它们一起删掉。"
-      : "删除这个 worktree 的目录，并从最近列表移除？"}
+    message={removal.head.missing
+      ? "该工作区目录已不存在，仅从主仓库清理这条 Git worktree 管理记录并移出最近列表？"
+      : removal.force
+        ? "这个工作区里有未提交的改动或未跟踪文件。强制删除会把它们一起删掉。"
+        : "删除这个 worktree 的目录，并从最近列表移除？"}
     targets={[{
       icon: "folder",
       name: removal.repo.name,
       detail: removal.preview?.target ?? removal.repo.remotePath ?? displayPath(removal.repo.path),
       tag: removal.preview
         ? removal.preview.branch ?? (removal.preview.head ? shortOid(removal.preview.head) : undefined)
-        : removal.head.branch ?? removal.head.detached ?? undefined,
+        : removal.head.branch ?? removal.head.detached ?? (removal.head.missing ? "目录不存在" : undefined),
       tagTone: "info",
     }]}
-    targetsLabel="要删除的工作区"
+    targetsLabel={removal.head.missing ? "要清理的空工作区" : "要删除的工作区"}
     notes={[
+      ...(removal.head.missing
+        ? [{ tone: "info" as const, text: "目录在磁盘上已不存在，此操作仅清理这条工作区的 Git 管理记录，不会删除磁盘文件。" }]
+        : []),
       ...(removal.force ? [{ tone: "warn" as const, text: "未提交的改动和未跟踪文件会被永久删除，本应用不能恢复。" }] : []),
       ...(removal.dropRemote && removal.plan?.remoteBranch
         ? [{ tone: "warn" as const, text: `远程分支 ${removal.plan.remoteBranch} 会从远程移除，其他协作者也将看不到它。` }]
@@ -9180,11 +9324,13 @@
         : { tone: "ok" as const, text: "本地分支和已有提交都保留在主仓库里，可以随时重新检出。" },
       ...(removal.head.mainPath ? [{ tone: "info" as const, text: `由主仓库执行 git worktree remove：${displayPath(removal.head.mainPath)}` }] : []),
     ]}
-    confirmLabel={removal.force
-      ? "强制删除"
-      : (removal.dropBranch && removal.plan?.branch) || (removal.dropRemote && removal.plan?.remoteBranch)
-        ? "删除工作区和分支"
-        : "删除工作区"}
+    confirmLabel={removal.head.missing
+      ? "删除空工作区"
+      : removal.force
+        ? "强制删除"
+        : (removal.dropBranch && removal.plan?.branch) || (removal.dropRemote && removal.plan?.remoteBranch)
+          ? "删除工作区和分支"
+          : "删除工作区"}
     confirmIcon="trash"
     busy={removal.busy}
     error={removal.error}
@@ -9220,6 +9366,49 @@
       {/if}
     {/if}
   </ConfirmDialog>
+{/if}
+
+{#if worktreePrune}
+  {@const prune = worktreePrune}
+  <ConfirmDialog
+    title="清理失效工作区"
+    titleId="worktree-prune-title"
+    tone="warning"
+    message={prune.loading
+      ? `正在检查 ${prune.repoName} 中目录已不存在的失效工作区记录…`
+      : prune.preview
+        ? prune.preview.entries.length > 0
+          ? `在 ${prune.repoName} 中发现 ${prune.preview.entries.length} 条目录已不存在的失效工作区记录，确认后将清理这些 Git 管理记录。`
+          : `${prune.repoName} 中没有需要清理的失效工作区记录。`
+        : `无法预览 ${prune.repoName} 的失效工作区记录。`}
+    targets={(prune.preview?.entries ?? []).map((entry) => ({
+      icon: "folder",
+      name: baseName(entry.path),
+      detail: displayPath(entry.path),
+      tag: "目录不存在",
+      tagTone: "info",
+    }))}
+    targetsLabel="将清理的失效工作区"
+    notes={[
+      { tone: "info", text: "此操作仅清理目录已不存在的 Git worktree 管理记录，不会删除磁盘上的已有文件。" },
+      { tone: "ok", text: "本地分支和已有提交都保留在主仓库里，已锁定的工作区不会被清理。" },
+      { tone: "info", text: `主仓库：${displayPath(prune.mainPath)}` },
+    ]}
+    confirmLabel={prune.preview && prune.preview.entries.length > 0 ? `清理 ${prune.preview.entries.length} 条失效记录` : "清理失效记录"}
+    confirmIcon="trash"
+    busy={prune.busy}
+    error={prune.error}
+    confirmBlocked={prune.loading
+      ? "正在预览可清理的失效工作区记录。"
+      : !prune.preview
+        ? "预览未完成，无法执行清理。"
+        : prune.preview.entries.length === 0
+          ? "没有需要清理的失效工作区记录。"
+          : null}
+    impact="worktree-prune"
+    onConfirm={() => void confirmPruneWorktrees()}
+    onCancel={() => (worktreePrune = null)}
+  />
 {/if}
 
 {#if opened}

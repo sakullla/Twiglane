@@ -1575,8 +1575,16 @@ async fn remove_worktree(
     path: String,
     force: bool,
     request_id: u64,
+    main_path: Option<String>,
 ) -> Result<Vec<RecentRepo>, AppError> {
-    crate::git::worktree::remove_worktree(state.inner(), &path, force, request_id).await
+    crate::git::worktree::remove_worktree_with_main(
+        state.inner(),
+        &path,
+        force,
+        request_id,
+        main_path.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]

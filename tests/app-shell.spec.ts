@@ -116,6 +116,8 @@ const mocks = vi.hoisted(() => ({
   removeWorktree: vi.fn(),
   worktreeBranchPlan: vi.fn(),
   removeWorktreeWithBranches: vi.fn(),
+  worktreePrunePreview: vi.fn(),
+  worktreePrune: vi.fn(),
   refreshStatus: vi.fn(),
   submoduleList: vi.fn(),
   loadDiff: vi.fn(),
@@ -3333,11 +3335,11 @@ describe("应用外壳", () => {
       await fireEvent.click(screen.getByRole("button", { name: "删除工作区 app-feature" }));
       const confirm = await screen.findByRole("dialog", { name: "删除工作区" });
       await fireEvent.click(within(confirm).getByRole("button", { name: "删除工作区" }));
-      expect(mocks.removeWorktree).toHaveBeenLastCalledWith(linked, false, expect.any(Number));
+      expect(mocks.removeWorktree).toHaveBeenLastCalledWith(linked, false, expect.any(Number), "/work/app");
       const forced = await screen.findByRole("dialog", { name: "强制删除工作区" });
       mocks.removeWorktree.mockResolvedValueOnce([{ name: "demo", path: repoPath, openedAtMs: 2 }]);
       await fireEvent.click(within(forced).getByRole("button", { name: "强制删除" }));
-      expect(mocks.removeWorktree).toHaveBeenLastCalledWith(linked, true, expect.any(Number));
+      expect(mocks.removeWorktree).toHaveBeenLastCalledWith(linked, true, expect.any(Number), "/work/app");
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "强制删除工作区" })).toBeNull());
       expect(document.body.textContent).toContain("已删除工作区 app-feature");
     });
@@ -3386,6 +3388,237 @@ describe("应用外壳", () => {
       const remove = await screen.findByRole("button", { name: "删除工作区 demo" });
       expect(remove.hasAttribute("disabled")).toBe(true);
       expect(screen.queryByRole("button", { name: "删除工作区 app-feature" })).toBeNull();
+    });
+
+    it("R7：可单独删除目录不存在的空 worktree（右键与行内按钮），不请求分支预览并在删除后立即刷新总览", async () => {
+      const main = "/work/app";
+      const goneOne = "/work/app-gone-1";
+      const goneTwo = "/work/app-gone-2";
+      const wtItem = (overrides: Record<string, unknown> & { path: string }) => ({
+        mainPath: main,
+        branch: null,
+        detached: null,
+        missing: false,
+        linked: false,
+        locked: false,
+        recent: false,
+        dirty: null,
+        changed: null,
+        staged: null,
+        unstaged: null,
+        untracked: null,
+        conflicted: null,
+        upstream: null,
+        ahead: null,
+        behind: null,
+        liveRemoteChecked: false,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+        status: "ready",
+        note: "",
+        checkedAtMs: 1_700_000_000_000,
+        ...overrides,
+      });
+
+      useRecent([
+        { name: "demo", path: repoPath, openedAtMs: 3 },
+        { name: "app", path: main, openedAtMs: 2 },
+      ]);
+      mocks.repoHeads.mockResolvedValue([]);
+      mocks.worktreeOverview.mockResolvedValueOnce({
+        checkedAtMs: 1_700_000_000_000,
+        items: [
+          wtItem({ path: main, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+          wtItem({ path: goneOne, branch: "feat/gone-1", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+          wtItem({ path: goneTwo, branch: "feat/gone-2", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+        ],
+      });
+      mocks.worktreeOverview.mockResolvedValue({
+        checkedAtMs: 1_700_000_001_000,
+        items: [
+          wtItem({ path: main, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+          wtItem({ path: goneTwo, branch: "feat/gone-2", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+        ],
+      });
+
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      const rowEl = await waitFor(() => {
+        const found = document.querySelector<HTMLElement>(`[data-worktree-path="${goneOne}"]`);
+        if (!found) throw new Error("missing worktree row not rendered");
+        return found;
+      });
+      // 行内按钮与右键菜单均提供「删除空工作区」入口。
+      expect(screen.getByRole("button", { name: "删除空工作区 app-gone-1" })).toBeTruthy();
+      await fireEvent.contextMenu(rowEl, { clientX: 24, clientY: 24 });
+      const menu = await screen.findByRole("menu", { name: "app-gone-1 的操作" });
+      await fireEvent.click(within(menu).getByRole("menuitem", { name: "删除空工作区…" }));
+
+      const confirm = await screen.findByRole("dialog", { name: "删除空工作区" });
+      expect(confirm.textContent).toContain("目录已不存在");
+      expect(confirm.textContent).toContain("仅清理这条工作区的 Git 管理记录");
+      expect(confirm.textContent).toContain("本地分支和已有提交都保留在主仓库里");
+      expect(mocks.worktreeBranchPlan).not.toHaveBeenCalled();
+
+      mocks.removeWorktree.mockResolvedValueOnce([
+        { name: "demo", path: repoPath, openedAtMs: 3 },
+        { name: "app", path: main, openedAtMs: 2 },
+      ]);
+      const callsBefore = mocks.worktreeOverview.mock.calls.length;
+      await fireEvent.click(within(confirm).getByRole("button", { name: "删除空工作区" }));
+      expect(mocks.removeWorktree).toHaveBeenLastCalledWith(goneOne, false, expect.any(Number), main);
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除空工作区" })).toBeNull());
+      await waitFor(() => expect(mocks.worktreeOverview.mock.calls.length).toBeGreaterThan(callsBefore));
+      expect(document.body.textContent).toContain("已清理空工作区 app-gone-1 的 Git 管理记录");
+
+      // 重新打开切换器时已删除的空 worktree 已立即消失，同组其他空 worktree 仍在。
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await waitFor(() => expect(document.querySelector(`[data-worktree-path="${goneTwo}"]`)).toBeTruthy());
+      expect(document.querySelector(`[data-worktree-path="${goneOne}"]`)).toBeNull();
+    });
+
+    it("R7：分组头批量清理失效 worktree 支持非当前仓 stale 自动重试预览，锁定空 worktree 拒绝删除", async () => {
+      const main = "/work/app-batch";
+      const goneOne = "/work/app-batch-gone-1";
+      const goneTwo = "/work/app-batch-gone-2";
+      const goneLocked = "/work/app-batch-locked";
+      const wtItem = (overrides: Record<string, unknown> & { path: string }) => ({
+        mainPath: main,
+        branch: null,
+        detached: null,
+        missing: false,
+        linked: false,
+        locked: false,
+        recent: false,
+        dirty: null,
+        changed: null,
+        staged: null,
+        unstaged: null,
+        untracked: null,
+        conflicted: null,
+        upstream: null,
+        ahead: null,
+        behind: null,
+        liveRemoteChecked: false,
+        remoteCheckedAtMs: null,
+        remoteCheckStale: false,
+        status: "ready",
+        note: "",
+        checkedAtMs: 1_700_000_000_000,
+        ...overrides,
+      });
+
+      useRecent([
+        { name: "demo", path: repoPath, openedAtMs: 3 },
+        { name: "app-batch", path: main, openedAtMs: 2 },
+      ]);
+      mocks.repoHeads.mockResolvedValue([]);
+      mocks.worktreeOverview.mockResolvedValueOnce({
+        checkedAtMs: 1_700_000_000_000,
+        items: [
+          wtItem({ path: main, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+          wtItem({ path: goneOne, branch: "feat/one", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+          wtItem({ path: goneTwo, branch: "feat/two", linked: true, missing: true, status: "missing", checkedAtMs: null }),
+          wtItem({ path: goneLocked, branch: "feat/locked", linked: true, missing: true, locked: true, status: "missing", checkedAtMs: null }),
+        ],
+      });
+      mocks.worktreeOverview.mockResolvedValue({
+        checkedAtMs: 1_700_000_002_000,
+        items: [
+          wtItem({ path: main, branch: "main", linked: false, recent: true, dirty: false, changed: 0 }),
+          wtItem({ path: goneLocked, branch: "feat/locked", linked: true, missing: true, locked: true, status: "missing", checkedAtMs: null }),
+        ],
+      });
+
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      const pruneButton = await screen.findByRole("button", { name: "清理 2 个失效" });
+
+      // 锁定的空 worktree 行内按钮与右键菜单都禁用。
+      const lockedBtn = screen.getByRole("button", { name: "删除空工作区 app-batch-locked" });
+      expect(lockedBtn.hasAttribute("disabled")).toBe(true);
+      const lockedRow = document.querySelector<HTMLElement>(`[data-worktree-path="${goneLocked}"]`)!;
+      await fireEvent.contextMenu(lockedRow, { clientX: 30, clientY: 30 });
+      const lockedMenu = await screen.findByRole("menu", { name: "app-batch-locked 的操作" });
+      const lockedMenuItem = within(lockedMenu).getByRole("menuitem", { name: "删除空工作区…" });
+      expect(lockedMenuItem.getAttribute("aria-disabled")).toBe("true");
+      await fireEvent.click(lockedMenuItem);
+      expect(screen.queryByRole("dialog", { name: "删除空工作区" })).toBeNull();
+
+      // 非当前打开仓库遇 stale 自动按回传 generation 重试预览。
+      mocks.worktreePrunePreview
+        .mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化", generation: 7 })
+        .mockResolvedValueOnce({
+          generation: 7,
+          entries: [
+            { path: goneOne, reason: "gitdir file points to non-existent location" },
+            { path: goneTwo, reason: "gitdir file points to non-existent location" },
+          ],
+          note: "发现 2 条失效工作区记录。",
+        });
+      mocks.worktreePrune.mockResolvedValueOnce({
+        generation: 8,
+        pruned: [
+          { path: goneOne, reason: "gitdir file points to non-existent location" },
+          { path: goneTwo, reason: "gitdir file points to non-existent location" },
+        ],
+        note: "已清理 2 条失效工作区记录。",
+      });
+
+      await fireEvent.click(pruneButton);
+      const dialog = await screen.findByRole("dialog", { name: "清理失效工作区" });
+      await waitFor(() => expect(within(dialog).getByRole("button", { name: "清理 2 条失效记录" }).hasAttribute("disabled")).toBe(false));
+      expect(mocks.worktreePrunePreview).toHaveBeenNthCalledWith(1, main, 0, expect.any(Number));
+      expect(mocks.worktreePrunePreview).toHaveBeenNthCalledWith(2, main, 7, expect.any(Number));
+      expect(dialog.textContent).toContain("app-batch-gone-1");
+      expect(dialog.textContent).toContain("app-batch-gone-2");
+
+      const overviewBefore = mocks.worktreeOverview.mock.calls.length;
+      await fireEvent.click(within(dialog).getByRole("button", { name: "清理 2 条失效记录" }));
+      expect(mocks.worktreePrune).toHaveBeenLastCalledWith(main, 7, expect.any(Number));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "清理失效工作区" })).toBeNull());
+      await waitFor(() => expect(mocks.worktreeOverview.mock.calls.length).toBeGreaterThan(overviewBefore));
+      expect(document.body.textContent).toContain("已清理 2 条失效工作区记录");
+    });
+
+    it("R7：后端返回 worktree_locked 时停留在确认窗展示错误而不升级强删", async () => {
+      const main = "/work/app-lock-err";
+      const gone = "/work/app-lock-err-wt";
+      useRecent([
+        { name: "demo", path: repoPath, openedAtMs: 3 },
+        { name: "app-lock-err", path: main, openedAtMs: 2 },
+      ]);
+      mocks.repoHeads.mockResolvedValue([]);
+      mocks.worktreeOverview.mockResolvedValue({
+        checkedAtMs: 1_700_000_000_000,
+        items: [
+          {
+            path: main, mainPath: main, branch: "main", detached: null, missing: false, linked: false, locked: false, recent: true,
+            dirty: false, changed: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0, upstream: null, ahead: 0, behind: 0,
+            liveRemoteChecked: false, remoteCheckedAtMs: null, remoteCheckStale: false, status: "ready", note: "", checkedAtMs: 1_700_000_000_000,
+          },
+          {
+            path: gone, mainPath: main, branch: "feat/locked-race", detached: null, missing: true, linked: true, locked: false, recent: false,
+            dirty: null, changed: null, staged: null, unstaged: null, untracked: null, conflicted: null, upstream: null, ahead: null, behind: null,
+            liveRemoteChecked: false, remoteCheckedAtMs: null, remoteCheckStale: false, status: "missing", note: "", checkedAtMs: null,
+          },
+        ],
+      });
+
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(await screen.findByRole("button", { name: "删除空工作区 app-lock-err-wt" }));
+      const confirm = await screen.findByRole("dialog", { name: "删除空工作区" });
+      mocks.removeWorktree.mockRejectedValueOnce({
+        code: "worktree_locked",
+        message: "该工作区已被锁定（git worktree lock），未删除。请先解锁该工作区后再试。",
+      });
+      await fireEvent.click(within(confirm).getByRole("button", { name: "删除空工作区" }));
+      await waitFor(() => expect(confirm.textContent).toContain("该工作区已被锁定"));
+      expect(screen.queryByRole("dialog", { name: "强制删除工作区" })).toBeNull();
     });
   });
 

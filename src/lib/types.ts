@@ -1,6 +1,10 @@
 export type Theme = "light" | "dark" | "system";
 /** 分叉拉取预选的方式。旧设置没有这项时按合并。 */
 export type PullIntegration = "merge" | "rebase";
+/** 标签列表排序方式。旧设置没有这项时按时间倒序。 */
+export type TagSortOrder = "time" | "version";
+/** 提交历史单提交右键菜单模式。旧设置没有这项时按折叠处理。 */
+export type HistoryMenuMode = "nested" | "flat";
 /**
  * 主视图四个：改动、历史、文件与审查。四者同时保活，切换不重挂组件；
  * 临时保存、合并等低频任务进 modal 槽位。
@@ -831,6 +835,10 @@ export interface SettingsDto {
   filesView?: boolean;
   /** 左栏是否显示「标签」视图；默认关闭，旧响应缺省时按关闭处理。 */
   tagsView?: boolean;
+  /** 标签列表排序方式；默认按时间倒序，旧响应缺省时按 time 处理。 */
+  tagSort?: TagSortOrder;
+  /** 提交历史单提交右键菜单模式；默认折叠，旧响应缺省时按 nested 处理。 */
+  historyMenuMode?: HistoryMenuMode;
   /** 「创建 MR / PR」功能开关；旧响应缺省时按关闭处理，默认不展示创建入口。 */
   changeRequestsEnabled?: boolean;
   /** 终端偏好；旧响应缺省时按平台默认与 13 号字处理。 */

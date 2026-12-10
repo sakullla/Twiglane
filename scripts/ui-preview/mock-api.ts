@@ -13,6 +13,7 @@ import type {
   GitActivityEntry,
   GitConfigEntry,
   HistoryCommit,
+  HistoryMenuMode,
   KeybindingOverrides,
   OpenedRepository,
   PreviewSources,
@@ -20,6 +21,7 @@ import type {
   StatusSnapshot,
   SwitchWithStashMode,
   TagRecord,
+  TagSortOrder,
   TerminalSnapshot,
   Theme,
 } from "../../src/lib/types";
@@ -86,6 +88,8 @@ let theme: Theme = (localStorage.getItem("preview-theme") as Theme) || "dark";
 let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
 // 左栏标签视图默认关闭；?tagsView=on（或带 ?tags= / ?tagRange= 场景）时开启，设置里切换后保留在 mock 内存。
 let tagsView = previewParams.get("tagsView") === "on" || previewParams.has("tags") || previewParams.has("tagRange");
+let tagSort: TagSortOrder = previewParams.get("tagSort") === "version" ? "version" : "time";
+let historyMenuMode: HistoryMenuMode = previewParams.get("historyMenuMode") === "flat" ? "flat" : "nested";
 /**
  * 创建流程的预览场景：?changeRequests=on 打开开关后，再用 ?changeRequest= 选一种结果。
  * ready（默认）直接进表单，choice 先选远程，token 显示未配置令牌，
@@ -934,6 +938,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       keybindings: { ...mockKeybindings },
       changeRequestsEnabled,
       tagsView,
+      tagSort,
+      historyMenuMode,
     }),
   addRepository: () => ok(opened(recent[0].path)),
   createRepository: (path: string) => ok(opened(path)),
@@ -2175,6 +2181,14 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   setFilesView: () => ok(undefined, 0),
   setTagsView: (enabled: boolean) => {
     tagsView = enabled;
+    return ok(undefined, 0);
+  },
+  setTagSort: (order: TagSortOrder) => {
+    tagSort = order;
+    return ok(undefined, 0);
+  },
+  setHistoryMenuMode: (mode: HistoryMenuMode) => {
+    historyMenuMode = mode;
     return ok(undefined, 0);
   },
   setChangeRequestsEnabled: (enabled: boolean) => {

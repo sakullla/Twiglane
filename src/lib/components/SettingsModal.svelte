@@ -33,6 +33,7 @@
     GitConfigSnapshot,
     GitInfo,
     GitLabInstanceEntry,
+    HistoryMenuMode,
     KeybindingOverrides,
     PullIntegration,
     RemoteSshSettings,
@@ -79,6 +80,9 @@
     onFilesView?: (enabled: boolean) => void;
     tagsView?: boolean;
     onTagsView?: (enabled: boolean) => void;
+    /** 提交历史单提交右键菜单模式；缺省折叠，与原生默认一致。 */
+    historyMenuMode?: HistoryMenuMode;
+    onHistoryMenuMode?: (mode: HistoryMenuMode) => void;
     /** 「创建 MR / PR」功能开关；缺省关闭，与原生默认一致。 */
     changeRequestsEnabled?: boolean;
     onChangeRequests?: (enabled: boolean) => void;
@@ -131,6 +135,8 @@
     onFilesView = () => {},
     tagsView = false,
     onTagsView = () => {},
+    historyMenuMode = "nested",
+    onHistoryMenuMode = () => {},
     changeRequestsEnabled = false,
     onChangeRequests = () => {},
     terminalPrefs = { profile: null, fontSize: TERMINAL_FONT_DEFAULT },
@@ -160,6 +166,10 @@
   const PULLS: { id: PullIntegration; label: string }[] = [
     { id: "merge", label: "合并" },
     { id: "rebase", label: "变基" },
+  ];
+  const HISTORY_MENU_MODES: { id: HistoryMenuMode; label: string }[] = [
+    { id: "nested", label: "折叠" },
+    { id: "flat", label: "平铺" },
   ];
 
   /** 自动获取的几档间隔：与后端 AUTO_FETCH_MINUTES 一致。 */
@@ -205,7 +215,7 @@
   const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
     { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
     { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
-    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 左栏 pull rebase 同步 自动获取 后台 fetch" },
+    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat" },
     { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase local global" },
     { id: "external-tools", group: "repo", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
     { id: "change-request", group: "environment", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
@@ -1915,6 +1925,21 @@
               onchange={(event) => onTagsView((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
+          <div class="settings-row">
+            <span class="settings-label">历史右键菜单模式<small>提交历史单条提交的右键菜单采用折叠子菜单，还是按功能区平铺展开</small></span>
+            <div class="segmented" role="group" aria-label="历史右键菜单模式">
+              {#each HISTORY_MENU_MODES as option (option.id)}
+                <button
+                  type="button"
+                  aria-pressed={historyMenuMode === option.id}
+                  data-history-menu-mode={option.id}
+                  onclick={() => onHistoryMenuMode(option.id)}
+                >
+                  {option.label}
+                </button>
+              {/each}
+            </div>
+          </div>
         </div>
 
         <div class="settings-subhead">

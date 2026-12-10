@@ -26,7 +26,7 @@ use crate::model::{
 };
 use crate::redact::redact_error_text;
 use crate::shutdown::Shutdown;
-use crate::state::{AppStore, PullIntegration, TerminalPrefs};
+use crate::state::{AppStore, HistoryMenuMode, PullIntegration, TagSortOrder, TerminalPrefs};
 use crate::watch::WatchHub;
 
 pub struct Backend {
@@ -110,6 +110,10 @@ pub struct AppSettings {
     pub files_view: bool,
     /// 左栏「标签」视图开关；默认关闭。
     pub tags_view: bool,
+    /// 标签列表排序方式；默认按时间倒序。
+    pub tag_sort: TagSortOrder,
+    /// 提交历史单提交右键菜单模式；默认折叠。
+    pub history_menu_mode: HistoryMenuMode,
     /// 「创建 MR / PR」开关；旧前端缺这个字段时按关闭处理。
     pub change_requests_enabled: bool,
     /// 终端默认类型与字号。
@@ -136,6 +140,8 @@ pub async fn get_settings(backend: &Backend) -> Result<AppSettings, AppError> {
         branch_groups: snapshot.branch_groups,
         files_view: snapshot.files_view,
         tags_view: snapshot.tags_view,
+        tag_sort: snapshot.tag_sort,
+        history_menu_mode: snapshot.history_menu_mode,
         change_requests_enabled: snapshot.change_requests_enabled,
         terminal: snapshot.terminal,
         external_tools: snapshot.external_tools,
@@ -169,6 +175,17 @@ pub fn set_files_view(backend: &Backend, files_view: bool) -> Result<(), AppErro
 
 pub fn set_tags_view(backend: &Backend, tags_view: bool) -> Result<(), AppError> {
     backend.store.set_tags_view(tags_view)
+}
+
+pub fn set_tag_sort(backend: &Backend, tag_sort: TagSortOrder) -> Result<(), AppError> {
+    backend.store.set_tag_sort(tag_sort)
+}
+
+pub fn set_history_menu_mode(
+    backend: &Backend,
+    history_menu_mode: HistoryMenuMode,
+) -> Result<(), AppError> {
+    backend.store.set_history_menu_mode(history_menu_mode)
 }
 
 pub fn set_change_requests_enabled(

@@ -177,6 +177,8 @@
     "allow-set-branch-groups",
     "allow-set-files-view",
     "allow-set-tags-view",
+    "allow-set-tag-sort",
+    "allow-set-history-menu-mode",
     "allow-set-change-requests-enabled",
     "allow-change-request-prepare",
     "allow-change-request-create",

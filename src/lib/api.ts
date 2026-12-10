@@ -151,6 +151,8 @@ import type {
   TerminalSnapshot,
   Theme,
   PullIntegration,
+  TagSortOrder,
+  HistoryMenuMode,
   RemoteRemovePreview,
   UndoResult,
   ReflogList,
@@ -2857,6 +2859,9 @@ const apiBase = {
   setBranchGroups: (branchGroups: boolean) => invoke<void>("set_branch_groups", { branchGroups }),
   setFilesView: (filesView: boolean) => invoke<void>("set_files_view", { filesView }),
   setTagsView: (tagsView: boolean) => invoke<void>("set_tags_view", { tagsView }),
+  setTagSort: (tagSort: TagSortOrder) => invoke<void>("set_tag_sort", { tagSort }),
+  setHistoryMenuMode: (historyMenuMode: HistoryMenuMode) =>
+    invoke<void>("set_history_menu_mode", { historyMenuMode }),
   setChangeRequestsEnabled: (changeRequestsEnabled: boolean) =>
     invoke<void>("set_change_requests_enabled", { changeRequestsEnabled }),
   /**

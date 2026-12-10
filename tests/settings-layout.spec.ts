@@ -227,6 +227,49 @@ describe("同步：后台自动获取", () => {
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "自动获取" } });
     await waitFor(() => expect(document.querySelector<HTMLElement>('[data-settings-section="repository"]')!.hidden).toBe(false));
   });
+
+  it("仓库分区提供历史右键菜单模式（折叠 / 平铺），默认折叠、写锁期间可切换并支持关键词搜索", async () => {
+    const onHistoryMenuMode = vi.fn();
+    const view = render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: true,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+        onHistoryMenuMode,
+      } as never,
+    });
+    const nav = await screen.findByRole("navigation", { name: "设置分区" });
+    await fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
+
+    const group = await screen.findByRole("group", { name: "历史右键菜单模式" });
+    expect(group.closest('[data-settings-section="repository"]')).toBeTruthy();
+    const buttons = within(group).getAllByRole("button");
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual(["折叠", "平铺"]);
+    expect(buttons.map((button) => button.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+
+    // 不是 Git 写入：写锁期间也可以改。
+    await fireEvent.click(within(group).getByRole("button", { name: "平铺" }));
+    expect(onHistoryMenuMode).toHaveBeenCalledWith("flat");
+
+    await view.rerender({ historyMenuMode: "flat" } as never);
+    expect(within(group).getByRole("button", { name: "折叠" }).getAttribute("aria-pressed")).toBe("false");
+    expect(within(group).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
+
+    await fireEvent.click(within(group).getByRole("button", { name: "折叠" }));
+    expect(onHistoryMenuMode).toHaveBeenCalledWith("nested");
+
+    for (const term of ["右键菜单", "平铺", "折叠"]) {
+      await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: term } });
+      await waitFor(() =>
+        expect(document.querySelector<HTMLElement>('[data-settings-section="repository"]')!.hidden).toBe(false),
+      );
+    }
+  });
 });
 
 describe("记住的自建 GitLab 实例", () => {

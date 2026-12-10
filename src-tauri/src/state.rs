@@ -25,6 +25,24 @@ pub enum PullIntegration {
     Rebase,
 }
 
+/// 标签列表的排序方式。旧设置文件没有这一项时按时间倒序。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TagSortOrder {
+    #[default]
+    Time,
+    Version,
+}
+
+/// 提交历史单提交右键菜单模式。旧设置文件没有这一项时按折叠子菜单处理。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryMenuMode {
+    #[default]
+    Nested,
+    Flat,
+}
+
 fn default_branch_groups() -> bool {
     true
 }
@@ -210,6 +228,12 @@ pub struct Persisted {
     /// 左栏是否显示「标签」视图；默认关闭，旧设置文件缺字段也是关闭。
     #[serde(default)]
     pub tags_view: bool,
+    /// 标签列表排序方式；默认按时间倒序，旧设置文件缺字段也按时间倒序。
+    #[serde(default)]
+    pub tag_sort: TagSortOrder,
+    /// 提交历史单提交右键菜单模式；默认折叠，旧设置文件缺字段也按折叠处理。
+    #[serde(default)]
+    pub history_menu_mode: HistoryMenuMode,
     /// 「创建 MR / PR」功能开关；默认关闭，旧设置文件缺字段也是关闭。
     #[serde(default = "default_change_requests")]
     pub change_requests_enabled: bool,
@@ -252,6 +276,8 @@ impl Default for Persisted {
             branch_groups: true,
             files_view: true,
             tags_view: false,
+            tag_sort: TagSortOrder::Time,
+            history_menu_mode: HistoryMenuMode::Nested,
             change_requests_enabled: false,
             terminal: TerminalPrefs::default(),
             panel_widths: PanelWidths::default(),
@@ -508,6 +534,20 @@ impl AppStore {
     pub fn set_tags_view(&self, tags_view: bool) -> Result<(), AppError> {
         self.update(|data| {
             data.tags_view = tags_view;
+            Ok(())
+        })
+    }
+
+    pub fn set_tag_sort(&self, tag_sort: TagSortOrder) -> Result<(), AppError> {
+        self.update(|data| {
+            data.tag_sort = tag_sort;
+            Ok(())
+        })
+    }
+
+    pub fn set_history_menu_mode(&self, history_menu_mode: HistoryMenuMode) -> Result<(), AppError> {
+        self.update(|data| {
+            data.history_menu_mode = history_menu_mode;
             Ok(())
         })
     }
@@ -1479,6 +1519,89 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "settings_corrupt");
         assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+    }
+
+    #[test]
+    fn tag_sort_and_history_menu_mode_default_and_persist_with_legacy_compat() {
+        let dir = crate::test_support::TempDir::new("state-tag-sort-history-menu");
+        let path = dir.path().join("state.json");
+
+        // 新安装默认值：tagSort = time，historyMenuMode = nested。
+        let fresh = AppStore::open(path.clone());
+        assert_eq!(Persisted::default().tag_sort, TagSortOrder::Time);
+        assert_eq!(Persisted::default().history_menu_mode, HistoryMenuMode::Nested);
+        assert_eq!(fresh.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(fresh.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+        assert!(fresh.settings_warning().is_none());
+
+        // v1 旧文件缺字段时自动回退默认值且不报错。
+        fs::write(
+            &path,
+            r#"{"version":1,"theme":"light","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
+        )
+        .unwrap();
+        let legacy_v1 = AppStore::open(path.clone());
+        assert!(legacy_v1.settings_warning().is_none());
+        assert_eq!(legacy_v1.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(legacy_v1.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+
+        // v2 旧文件缺字段时同样安全回退默认值。
+        let mut v2 = serde_json::to_value(Persisted::default()).unwrap();
+        v2.as_object_mut().unwrap().remove("tagSort");
+        v2.as_object_mut().unwrap().remove("historyMenuMode");
+        fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
+        let legacy_v2 = AppStore::open(path.clone());
+        assert!(legacy_v2.settings_warning().is_none());
+        assert_eq!(legacy_v2.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(legacy_v2.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+
+        // 写入新值后落盘字段名与枚举值准确，重开后保留，且不影响其他设置。
+        legacy_v2.set_branch_groups(false).unwrap();
+        legacy_v2.set_tag_sort(TagSortOrder::Version).unwrap();
+        legacy_v2.set_history_menu_mode(HistoryMenuMode::Flat).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tagSort"], "version");
+        assert_eq!(saved["historyMenuMode"], "flat");
+
+        let reopened = AppStore::open(path.clone());
+        assert_eq!(reopened.snapshot().tag_sort, TagSortOrder::Version);
+        assert_eq!(reopened.snapshot().history_menu_mode, HistoryMenuMode::Flat);
+        assert!(!reopened.snapshot().branch_groups);
+
+        // 切回默认值后磁盘同样显式记录。
+        reopened.set_tag_sort(TagSortOrder::Time).unwrap();
+        reopened.set_history_menu_mode(HistoryMenuMode::Nested).unwrap();
+        let reverted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reverted["tagSort"], "time");
+        assert_eq!(reverted["historyMenuMode"], "nested");
+        let again = AppStore::open(path);
+        assert_eq!(again.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(again.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+        assert!(!again.snapshot().branch_groups);
+    }
+
+    #[test]
+    fn tag_sort_and_history_menu_mode_reject_writes_on_corrupt_state() {
+        let dir = crate::test_support::TempDir::new("state-tag-sort-history-menu-corrupt");
+        let path = dir.path().join("state.json");
+        let corrupt_bytes = b"{corrupt";
+        fs::write(&path, corrupt_bytes).unwrap();
+        let store = AppStore::open(path.clone());
+        assert!(store.settings_warning().is_some());
+        assert_eq!(
+            store.set_tag_sort(TagSortOrder::Version).unwrap_err().code,
+            "settings_corrupt"
+        );
+        assert_eq!(
+            store
+                .set_history_menu_mode(HistoryMenuMode::Flat)
+                .unwrap_err()
+                .code,
+            "settings_corrupt"
+        );
+        assert_eq!(store.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(store.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+        assert_eq!(fs::read(&path).unwrap(), corrupt_bytes);
     }
 
     fn object_keys(value: &Value) -> Vec<String> {

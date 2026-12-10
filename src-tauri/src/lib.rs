@@ -60,7 +60,7 @@ use crate::model::{
     UndoResult,
 };
 use crate::shutdown::Shutdown;
-use crate::state::{AppStore, PullIntegration, TerminalPrefs};
+use crate::state::{AppStore, HistoryMenuMode, PullIntegration, TagSortOrder, TerminalPrefs};
 use crate::terminal::{
     TerminalActivity, TerminalCloseRequested, TerminalManager, TerminalProfile, TerminalSnapshot,
 };
@@ -321,6 +321,8 @@ pub fn run() {
             set_branch_groups,
             set_files_view,
             set_tags_view,
+            set_tag_sort,
+            set_history_menu_mode,
             set_change_requests_enabled,
             change_request_prepare,
             change_request_create,
@@ -3155,6 +3157,19 @@ fn set_files_view(state: State<'_, Arc<Backend>>, files_view: bool) -> Result<()
 #[tauri::command(rename_all = "camelCase")]
 fn set_tags_view(state: State<'_, Arc<Backend>>, tags_view: bool) -> Result<(), AppError> {
     ops::set_tags_view(state.inner(), tags_view)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_tag_sort(state: State<'_, Arc<Backend>>, tag_sort: TagSortOrder) -> Result<(), AppError> {
+    ops::set_tag_sort(state.inner(), tag_sort)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_history_menu_mode(
+    state: State<'_, Arc<Backend>>,
+    history_menu_mode: HistoryMenuMode,
+) -> Result<(), AppError> {
+    ops::set_history_menu_mode(state.inner(), history_menu_mode)
 }
 
 #[tauri::command(rename_all = "camelCase")]

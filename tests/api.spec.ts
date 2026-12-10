@@ -1389,4 +1389,21 @@ describe("核心 Git 短板补齐与体验增强（R1–R12）本地 IPC 参数�
     await expect(api.takeCliLaunch()).resolves.toEqual({ kind: "openPath", path: "/srv/demo" });
     expect(invoke).toHaveBeenLastCalledWith("take_cli_launch", undefined);
   });
+
+  it("应用级设置 setTagSort 与 setHistoryMenuMode 按 camelCase 传参", async () => {
+    await api.setTagSort("version");
+    expect(invoke).toHaveBeenLastCalledWith("set_tag_sort", { tagSort: "version" });
+    await api.setTagSort("time");
+    expect(invoke).toHaveBeenLastCalledWith("set_tag_sort", { tagSort: "time" });
+
+    await api.setHistoryMenuMode("flat");
+    expect(invoke).toHaveBeenLastCalledWith("set_history_menu_mode", { historyMenuMode: "flat" });
+    await api.setHistoryMenuMode("nested");
+    expect(invoke).toHaveBeenLastCalledWith("set_history_menu_mode", { historyMenuMode: "nested" });
+
+    for (const call of invoke.mock.calls) {
+      expect(call[1]).not.toHaveProperty("tag_sort");
+      expect(call[1]).not.toHaveProperty("history_menu_mode");
+    }
+  });
 });

@@ -194,6 +194,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-set-branch-groups",
         "allow-set-files-view",
         "allow-set-tags-view",
+        "allow-set-tag-sort",
+        "allow-set-history-menu-mode",
         "allow-set-change-requests-enabled",
         // change-request 平台命令只接受仓库路径与用户输入；令牌不进普通设置，
         // 没有 shell、文件系统或任意 HTTP 权限。

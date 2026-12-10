@@ -32,7 +32,7 @@
   import type { CommitLineTotals } from "../history";
   import { bucketByDirectory, filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
-  import { copyCommitSubmenu, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
+  import { copyCommitFlatItems, copyCommitSubmenu, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
   import type {
     BisectState,
     CommitDetail,
@@ -44,6 +44,7 @@
     DiffResponse,
     FileSelection,
     HistoryCommit,
+    HistoryMenuMode,
     BranchRecord,
     OpenedRepository,
     PreviewSources,
@@ -80,6 +81,8 @@
   interface Props {
     /** 设置里的分支分组：范围下拉框按第一个 / 收成 <optgroup>，关闭时平铺。缺省开启。 */
     branchGroups?: boolean;
+    /** 提交历史单提交右键菜单模式：nested（默认折叠子菜单）或 flat（按功能区平铺展开）。 */
+    menuMode?: HistoryMenuMode;
     opened: OpenedRepository;
     active?: boolean;
     filePath: string | null;
@@ -282,6 +285,7 @@
     paneHead,
     paneResizer,
     branchGroups = true,
+    menuMode = "nested",
     fullFile = false,
     onFullFile,
     onReadDocument,
@@ -731,7 +735,7 @@
           run: () => void recovery.revertCommits([commit]),
         },
       ];
-      const createSubmenu: ContextMenuEntry[] = [
+      const createGroup: ContextMenuEntry[] = [
         {
           id: "branch",
           label: "从此提交新建分支…",
@@ -749,55 +753,61 @@
             } satisfies ContextMenuEntry]
           : []),
       ];
-      const rewriteSubmenu = joinMenuGroups(
-        [
-          ...(onQuickCommitRewrite && !isHead
-            ? [{
-                id: "quick-reword",
-                label: "修改此提交说明…",
-                icon: "pencil" as const,
-                disabledReason: quickRewriteReason(commit, "reword"),
-                run: () => onQuickCommitRewrite?.(commit, "reword"),
-              } satisfies ContextMenuEntry]
-            : []),
-          ...(onQuickCommitRewrite
-            ? [{
-                id: "quick-drop",
-                label: "丢弃此提交…",
-                icon: "trash" as const,
-                danger: true,
-                disabledReason: quickRewriteReason(commit, "drop"),
-                run: () => onQuickCommitRewrite?.(commit, "drop"),
-              } satisfies ContextMenuEntry]
-            : []),
-          ...(onInteractiveRebase
-            ? [{
-                id: "interactive-rebase",
-                label: "从这里交互式变基…",
-                icon: "list" as const,
-                disabledReason: interactiveRebaseReason(commit),
-                run: () => onInteractiveRebase?.(commit),
-              } satisfies ContextMenuEntry]
-            : []),
-        ],
-        onFixupCommit
-          ? [
-              {
-                id: "fixup",
-                label: "创建修复提交",
-                icon: "pencil" as const,
-                run: () => onFixupCommit?.(commit, "fixup!"),
-              } satisfies ContextMenuEntry,
-              {
-                id: "squash",
-                label: "创建合并修正提交",
-                icon: "pencil" as const,
-                run: () => onFixupCommit?.(commit, "squash!"),
-              } satisfies ContextMenuEntry,
-            ]
-          : [],
-      );
-      const moreSubmenu: ContextMenuEntry[] = [
+      const rewritePrimary: ContextMenuEntry[] = [
+        ...(onQuickCommitRewrite && !isHead
+          ? [{
+              id: "quick-reword",
+              label: "修改此提交说明…",
+              icon: "pencil" as const,
+              disabledReason: quickRewriteReason(commit, "reword"),
+              run: () => onQuickCommitRewrite?.(commit, "reword"),
+            } satisfies ContextMenuEntry]
+          : []),
+        ...(onQuickCommitRewrite
+          ? [{
+              id: "quick-drop",
+              label: "丢弃此提交…",
+              icon: "trash" as const,
+              danger: true,
+              disabledReason: quickRewriteReason(commit, "drop"),
+              run: () => onQuickCommitRewrite?.(commit, "drop"),
+            } satisfies ContextMenuEntry]
+          : []),
+        ...(onInteractiveRebase
+          ? [{
+              id: "interactive-rebase",
+              label: "从这里交互式变基…",
+              icon: "list" as const,
+              disabledReason: interactiveRebaseReason(commit),
+              run: () => onInteractiveRebase?.(commit),
+            } satisfies ContextMenuEntry]
+          : []),
+      ];
+      const rewriteFixup: ContextMenuEntry[] = onFixupCommit
+        ? [
+            {
+              id: "fixup",
+              label: "创建修复提交",
+              icon: "pencil" as const,
+              run: () => onFixupCommit?.(commit, "fixup!"),
+            } satisfies ContextMenuEntry,
+            {
+              id: "squash",
+              label: "创建合并修正提交",
+              icon: "pencil" as const,
+              run: () => onFixupCommit?.(commit, "squash!"),
+            } satisfies ContextMenuEntry,
+          ]
+        : [];
+      const rewriteSubmenu = joinMenuGroups(rewritePrimary, rewriteFixup);
+      const rewriteFlatGroup: ContextMenuEntry[] = [...rewritePrimary, ...rewriteFixup];
+      const copyOptions = {
+        onCopyHash: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`),
+        onCopyShortSummary: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要"),
+        onCopySummary: () => void copyText(commit.summary, "提交说明"),
+        onCopyFullMessage: () => void copyFullCommitMessage(commit),
+      };
+      const moreItems: ContextMenuEntry[] = [
         ...(onStartBisect
           ? [{
               id: "start-bisect",
@@ -816,37 +826,37 @@
             } satisfies ContextMenuEntry]
           : []),
       ];
-      const submenuGroup: ContextMenuEntry[] = [
-        {
-          id: "create-submenu",
-          label: "创建",
-          icon: "plus",
-          submenu: createSubmenu,
-        },
-        ...(rewriteSubmenu.length > 0
-          ? [{
-              id: "rewrite-submenu",
-              label: "改写历史",
-              icon: "pencil" as const,
-              submenu: rewriteSubmenu,
-            } satisfies ContextMenuEntry]
-          : []),
-        copyCommitSubmenu({
-          onCopyHash: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`),
-          onCopyShortSummary: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要"),
-          onCopySummary: () => void copyText(commit.summary, "提交说明"),
-          onCopyFullMessage: () => void copyFullCommitMessage(commit),
-        }),
-        ...(moreSubmenu.length > 0
-          ? [{
-              id: "more-submenu",
-              label: "更多",
-              icon: "more" as const,
-              submenu: moreSubmenu,
-            } satisfies ContextMenuEntry]
-          : []),
-      ];
-      entries = joinMenuGroups(headGroup, coreGroup, submenuGroup);
+      if (menuMode === "flat") {
+        entries = joinMenuGroups(
+          headGroup,
+          coreGroup,
+          createGroup,
+          rewriteFlatGroup,
+          copyCommitFlatItems(copyOptions),
+          moreItems,
+        );
+      } else {
+        const submenuGroup: ContextMenuEntry[] = [
+          ...(rewriteSubmenu.length > 0
+            ? [{
+                id: "rewrite-submenu",
+                label: "改写历史",
+                icon: "pencil" as const,
+                submenu: rewriteSubmenu,
+              } satisfies ContextMenuEntry]
+            : []),
+          copyCommitSubmenu(copyOptions),
+          ...(moreItems.length > 0
+            ? [{
+                id: "more-submenu",
+                label: "更多",
+                icon: "more" as const,
+                submenu: moreItems,
+              } satisfies ContextMenuEntry]
+            : []),
+        ];
+        entries = joinMenuGroups(headGroup, coreGroup, createGroup, submenuGroup);
+      }
     }
     menu = { x: point.x, y: point.y, entries, label: ordered.length > 1 ? `已选 ${ordered.length} 个提交的操作` : `提交 ${shortOid(commit.oid)} 的操作` };
   }

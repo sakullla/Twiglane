@@ -232,3 +232,32 @@ export function copyCommitSubmenu(options: CopyCommitSubmenuOptions): ContextMen
     submenu,
   };
 }
+
+/** 构造提交历史平铺模式专用的一级复制条目（每项均带「复制…」前缀，避免平铺后语义含糊）。 */
+export function copyCommitFlatItems(options: CopyCommitSubmenuOptions): ContextMenuEntry[] {
+  const items: ContextMenuEntry[] = [];
+  if (options.onCopyHash) {
+    items.push({ id: "hash", label: "复制提交哈希", icon: "copy", run: options.onCopyHash });
+  }
+  if (options.onCopyShortSummary) {
+    items.push({
+      id: "short-summary",
+      label: "复制短哈希与摘要",
+      icon: "copy",
+      run: options.onCopyShortSummary,
+    });
+  }
+  if (options.onCopySummary) {
+    items.push({ id: "summary", label: "复制提交说明", icon: "copy", run: options.onCopySummary });
+  }
+  if (options.onCopyFullMessage) {
+    items.push({
+      id: "full-message",
+      label: "复制完整提交说明",
+      icon: "copy",
+      run: options.onCopyFullMessage,
+    });
+  }
+  if (options.extra?.length) items.push(...options.extra);
+  return items;
+}

@@ -178,12 +178,16 @@
     return panels[depth]?.querySelector<HTMLElement>(`[data-entry="${index}"]`) ?? null;
   }
 
-  function focusIndex(depth: number, index: number) {
+  function focusIndex(depth: number, index: number, scroll = input === "keyboard") {
     const level = levels[depth];
     if (!level || closed) return;
     level.active = index;
     void tick().then(() => {
-      if (!closed) itemElement(depth, index)?.focus({ preventScroll: true });
+      if (closed) return;
+      const item = itemElement(depth, index);
+      if (!item) return;
+      item.focus({ preventScroll: true });
+      if (scroll) item.scrollIntoView?.({ block: "nearest" });
     });
   }
 

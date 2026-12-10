@@ -1623,14 +1623,16 @@ describe("历史面板", () => {
     render(HistoryPanel, { props: { ...panelProps(), onNotice, onSnapshot } });
     const row = await screen.findByRole("option", { name: /commit-0/ });
     await fireEvent.contextMenu(row);
-    // 非 HEAD 单提交一级精炼为高频核心操作 + 二级子菜单（「撤销最近提交」彻底隐藏，复制变体收进「复制 ▸」）。
+    // 非 HEAD 单提交默认折叠模式：高频核心操作｜创建（一级独立分组）｜其余二级子菜单（「撤销最近提交」隐藏，复制收进「复制 ▸」）。
     expect(within(rootMenu()).getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
       "检出此提交",
       "拣选到当前分支",
       "还原此提交…",
-      "创建",
+      "从此提交新建分支…",
       "复制",
     ]);
+    expect(within(rootMenu()).queryByRole("menuitem", { name: "创建" })).toBeNull();
+    expect(rootMenu().querySelectorAll('[role="separator"]')).toHaveLength(2);
     expect(screen.queryByRole("menuitem", { name: "撤销最近提交并保留改动" })).toBeNull();
     // 复制类菜单项：菜单随点击收起，成功要说明复制了什么。
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -3883,23 +3885,25 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     const row0 = await screen.findByRole("option", { name: /commit-0/ });
     const row2 = screen.getByRole("option", { name: /commit-2/ });
 
-    // 单提交右键：一级高频操作 + 创建/改写历史/复制/更多 4 个二级子菜单。
+    // 单提交右键默认折叠模式：核心操作｜创建（一级直达）｜改写历史/复制/更多 3 个二级子菜单。
     await fireEvent.contextMenu(row0);
     expect(within(rootMenu()).getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
       "检出此提交",
       "拣选到当前分支",
       "重置当前分支到此提交…",
       "还原此提交…",
-      "创建",
+      "从此提交新建分支…",
+      "在此提交新建标签…",
       "改写历史",
       "复制",
       "更多",
     ]);
+    expect(within(rootMenu()).queryByRole("menuitem", { name: "创建" })).toBeNull();
     await fireEvent.click(screen.getByRole("menuitem", { name: /重置当前分支到此提交/ }));
     expect(onResetCommit).toHaveBeenCalledWith(rows[0]);
 
     await fireEvent.contextMenu(row0);
-    await pickMenuItem(rootMenu(), "创建", "在此提交新建标签…");
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "在此提交新建标签…" }));
     expect(onCreateTag).toHaveBeenCalledWith(rows[0]);
 
     await fireEvent.contextMenu(row0);
@@ -4025,5 +4029,196 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     expect(hunkLabels).toEqual(["复制文件路径", "复制", "查看选中行历史"]);
     expect(hunkLabels).not.toContain("复制选中内容");
     expect(hunkLabels).not.toContain("复制此行代码");
+  });
+
+  it("R5 单提交右键默认折叠模式提升「创建」至一级独立分组，平铺模式按功能区分隔线全展开且跳过空分组", async () => {
+    /** 将菜单 DOM 按分隔线拆成二维标签数组，同时校验无首尾或连续分隔线。 */
+    function menuGroups(menu: HTMLElement): string[][] {
+      const children = [...menu.children] as HTMLElement[];
+      expect(children.length).toBeGreaterThan(0);
+      expect(children[0].getAttribute("role")).not.toBe("separator");
+      expect(children[children.length - 1].getAttribute("role")).not.toBe("separator");
+      const groups: string[][] = [[]];
+      for (const child of children) {
+        if (child.getAttribute("role") === "separator") {
+          expect(groups[groups.length - 1].length, "不允许连续分隔线").toBeGreaterThan(0);
+          groups.push([]);
+        } else if (child.getAttribute("role") === "menuitem") {
+          groups[groups.length - 1].push(child.querySelector(".context-label")?.textContent ?? "");
+        }
+      }
+      return groups;
+    }
+
+    const rootCommit = commit(2, { parents: [], summary: "root-summary" });
+    const prev = commit(1, { parents: [rootCommit.oid], summary: "prev-summary" });
+    const head = commit(0, { oid: opened.snapshot.branch.headOid!, parents: [prev.oid], summary: "head-summary" });
+    historyPage.mockResolvedValue({
+      generation: 3,
+      commits: [head, prev, rootCommit],
+      hasMore: false,
+      offset: 0,
+      pageSize: 100,
+      state: "ok",
+      scope: "current",
+      branches: ["main"],
+      head: "main",
+    });
+    commitDetail.mockImplementation(async (_repo: string, oid: string) => ({
+      generation: 3,
+      commit: oid === head.oid ? head : prev,
+      body: oid === head.oid ? "head-summary\n\nhead body" : "prev-summary\n\nprev body",
+      root: false,
+      merge: false,
+      selectedParent: prev.oid,
+      files: [],
+    }));
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    const onNotice = vi.fn();
+    const onResetCommit = vi.fn();
+    const onCreateTag = vi.fn();
+    const onQuickCommitRewrite = vi.fn();
+    const onInteractiveRebase = vi.fn();
+    const onFixupCommit = vi.fn();
+    const onStartBisect = vi.fn();
+    const onExportPatch = vi.fn();
+
+    const fullCallbacks = {
+      onNotice,
+      onResetCommit,
+      onCreateTag,
+      onQuickCommitRewrite,
+      onInteractiveRebase,
+      onFixupCommit,
+      onStartBisect,
+      onExportPatch,
+    };
+
+    const view = render(HistoryPanel, {
+      props: {
+        ...panelProps(),
+        ...fullCallbacks,
+      },
+    });
+
+    const headRow = await screen.findByRole("option", { name: /head-summary/ });
+    const prevRow = screen.getByRole("option", { name: /prev-summary/ });
+    const rootRow = screen.getByRole("option", { name: /root-summary/ });
+
+    // 1. 默认折叠模式（nested）：HEAD 提交按 头部｜核心｜创建｜子菜单 分组；创建直接一级可点击。
+    await fireEvent.contextMenu(headRow);
+    const nestedHeadMenu = rootMenu();
+    expect(menuGroups(nestedHeadMenu)).toEqual([
+      ["修订最近提交…", "撤销最近提交并保留改动"],
+      ["检出此提交", "拣选到当前分支", "重置当前分支到此提交…", "还原此提交…"],
+      ["从此提交新建分支…", "在此提交新建标签…"],
+      ["改写历史", "复制", "更多"],
+    ]);
+    expect(within(nestedHeadMenu).getByRole("menuitem", { name: "从此提交新建分支…" }).getAttribute("aria-haspopup")).toBeNull();
+    expect(within(nestedHeadMenu).getByRole("menuitem", { name: "在此提交新建标签…" }).getAttribute("aria-haspopup")).toBeNull();
+    expect(within(nestedHeadMenu).getByRole("menuitem", { name: "改写历史" }).getAttribute("aria-haspopup")).toBe("menu");
+    expect(within(nestedHeadMenu).getByRole("menuitem", { name: "复制" }).getAttribute("aria-haspopup")).toBe("menu");
+    expect(within(nestedHeadMenu).getByRole("menuitem", { name: "更多" }).getAttribute("aria-haspopup")).toBe("menu");
+    await fireEvent.click(within(nestedHeadMenu).getByRole("menuitem", { name: "从此提交新建分支…" }));
+    expect(await screen.findByRole("dialog", { name: "从此提交新建分支" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    // 2. 平铺模式（flat）HEAD 提交：无二级子菜单，6 个功能区以分隔线完整一级展开。
+    await view.rerender({
+      ...panelProps(),
+      ...fullCallbacks,
+      menuMode: "flat",
+    });
+    await fireEvent.contextMenu(headRow);
+    const flatHeadMenu = rootMenu();
+    expect(flatHeadMenu.querySelector('[aria-haspopup="menu"]')).toBeNull();
+    expect(menuGroups(flatHeadMenu)).toEqual([
+      ["修订最近提交…", "撤销最近提交并保留改动"],
+      ["检出此提交", "拣选到当前分支", "重置当前分支到此提交…", "还原此提交…"],
+      ["从此提交新建分支…", "在此提交新建标签…"],
+      ["丢弃此提交…", "从这里交互式变基…", "创建修复提交", "创建合并修正提交"],
+      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+      ["从这里开始二分排查…", "导出补丁文件…"],
+    ]);
+    expect(within(flatHeadMenu).getByRole("menuitem", { name: "丢弃此提交…" }).classList.contains("danger")).toBe(true);
+    await fireEvent.click(within(flatHeadMenu).getByRole("menuitem", { name: "复制提交哈希" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(head.oid));
+    expect(onNotice).toHaveBeenLastCalledWith(`已复制提交哈希 ${shortOid(head.oid)}`);
+
+    await fireEvent.contextMenu(headRow);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "复制短哈希与摘要" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(`${shortOid(head.oid)} ${head.summary}`));
+
+    await fireEvent.contextMenu(headRow);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "复制提交说明" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(head.summary));
+
+    await fireEvent.contextMenu(headRow);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "复制完整提交说明" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("head-summary\n\nhead body"));
+
+    // 3. 平铺模式非 HEAD 提交：跳过空头部组、展示「修改此提交说明…」并保持点击回调与禁用原因一致。
+    await fireEvent.contextMenu(prevRow);
+    const flatPrevMenu = rootMenu();
+    expect(menuGroups(flatPrevMenu)).toEqual([
+      ["检出此提交", "拣选到当前分支", "重置当前分支到此提交…", "还原此提交…"],
+      ["从此提交新建分支…", "在此提交新建标签…"],
+      ["修改此提交说明…", "丢弃此提交…", "从这里交互式变基…", "创建修复提交", "创建合并修正提交"],
+      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+      ["从这里开始二分排查…", "导出补丁文件…"],
+    ]);
+    await fireEvent.click(within(flatPrevMenu).getByRole("menuitem", { name: "修改此提交说明…" }));
+    expect(onQuickCommitRewrite).toHaveBeenCalledWith(prev, "reword");
+
+    await fireEvent.contextMenu(prevRow);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "从这里开始二分排查…" }));
+    expect(onStartBisect).toHaveBeenCalledWith(prev);
+
+    await fireEvent.contextMenu(prevRow);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "导出补丁文件…" }));
+    expect(onExportPatch).toHaveBeenCalledWith([prev.oid]);
+
+    // 根提交在平铺模式下禁用原因与折叠模式一致（不可交互式变基、不可丢弃）。
+    await fireEvent.contextMenu(rootRow);
+    const flatRootMenu = rootMenu();
+    const rebaseItem = within(flatRootMenu).getByRole("menuitem", { name: "从这里交互式变基…" });
+    expect(rebaseItem.getAttribute("aria-disabled")).toBe("true");
+    expect(rebaseItem.title).toContain("根提交");
+    const dropItem = within(flatRootMenu).getByRole("menuitem", { name: "丢弃此提交…" });
+    expect(dropItem.getAttribute("aria-disabled")).toBe("true");
+    expect(dropItem.title).toContain("根提交");
+    await fireEvent.keyDown(flatRootMenu, { key: "Escape" });
+
+    // 4. 平铺模式下若改写历史与更多回调均未提供，空分组自动跳过且无冗余分隔线。
+    await view.rerender({
+      ...panelProps(),
+      menuMode: "flat",
+      onResetCommit: undefined,
+      onCreateTag: undefined,
+      onQuickCommitRewrite: undefined,
+      onInteractiveRebase: undefined,
+      onFixupCommit: undefined,
+      onStartBisect: undefined,
+      onExportPatch: undefined,
+    });
+    await fireEvent.contextMenu(prevRow);
+    expect(menuGroups(rootMenu())).toEqual([
+      ["检出此提交", "拣选到当前分支", "还原此提交…"],
+      ["从此提交新建分支…"],
+      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+    ]);
+    await fireEvent.keyDown(rootMenu(), { key: "Escape" });
+
+    // 5. 多提交选中菜单在平铺模式下保持既有结构不变。
+    await fireEvent.click(headRow);
+    await fireEvent.click(prevRow, { ctrlKey: true });
+    await fireEvent.contextMenu(prevRow);
+    expect(menuGroups(rootMenu())).toEqual([
+      ["拣选这些提交", "还原这些提交…"],
+      ["复制哈希"],
+    ]);
   });
 });

@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/sve
 import { describe, expect, it, vi } from "vitest";
 import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "../src/lib/components/ContextMenu.svelte";
 import {
+  copyCommitFlatItems,
   copyCommitSubmenu,
   copyPathSubmenu,
   ignoreSubmenu,
@@ -410,6 +411,27 @@ describe("共享菜单工厂 menu-helpers", () => {
       "提交说明",
       "完整提交说明",
     ]);
+
+    const flatCopy = copyCommitFlatItems({
+      onCopyHash: () => spy("flat-hash"),
+      onCopyShortSummary: () => spy("flat-short"),
+      onCopySummary: () => spy("flat-summary"),
+      onCopyFullMessage: () => spy("flat-full"),
+    });
+    expect(flatCopy.map((entry) => ("id" in entry ? entry.label : null))).toEqual([
+      "复制提交哈希",
+      "复制短哈希与摘要",
+      "复制提交说明",
+      "复制完整提交说明",
+    ]);
+    for (const entry of flatCopy) {
+      if ("id" in entry) entry.run?.();
+    }
+    expect(spy).toHaveBeenCalledWith("flat-hash");
+    expect(spy).toHaveBeenCalledWith("flat-short");
+    expect(spy).toHaveBeenCalledWith("flat-summary");
+    expect(spy).toHaveBeenCalledWith("flat-full");
+    expect(copyCommitFlatItems({})).toEqual([]);
   });
 
   it("joinMenuGroups 自动跳过空分组并避免首尾或重复分隔线", () => {

@@ -1003,4 +1003,69 @@ describe("右键菜单的条目排版与输入方式", () => {
     expect(menu.dataset.input).toBe("keyboard");
     await waitFor(() => expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "撤销" })));
   });
+
+  it("长菜单键盘导航调用 scrollIntoView({ block: 'nearest' }) 到达首尾条目，指针悬停不触发滚动跳转，Esc 归还焦点", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "唤起长菜单";
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const scrollSpy = vi.fn();
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+
+    const longEntries = Array.from({ length: 16 }, (_, index) => ({
+      id: `item-${index}`,
+      label: `操作 ${index + 1}`,
+      run: vi.fn(),
+    }));
+
+    try {
+      await fireEvent.keyDown(document.body, { key: "F10", shiftKey: true });
+      const onClose = vi.fn();
+      render(ContextMenu, {
+        props: {
+          request: { x: 20, y: 20, label: "平铺长菜单", entries: longEntries },
+          onClose,
+          returnFocus: trigger,
+        },
+      });
+      const menu = await screen.findByRole("menu", { name: "平铺长菜单" });
+      const items = within(menu).getAllByRole("menuitem");
+
+      await waitFor(() => expect(document.activeElement).toBe(items[0]));
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+      scrollSpy.mockClear();
+
+      await fireEvent.keyDown(menu, { key: "End" });
+      await waitFor(() => expect(document.activeElement).toBe(items[15]));
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+      scrollSpy.mockClear();
+
+      await fireEvent.keyDown(menu, { key: "Home" });
+      await waitFor(() => expect(document.activeElement).toBe(items[0]));
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+      scrollSpy.mockClear();
+
+      await fireEvent.keyDown(menu, { key: "ArrowDown" });
+      await waitFor(() => expect(document.activeElement).toBe(items[1]));
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+      scrollSpy.mockClear();
+
+      // 指针悬停不主动调用 scrollIntoView，避免悬停时列表在光标下跳动。
+      await fireEvent.mouseMove(items[2]);
+      await waitFor(() => expect(document.activeElement).toBe(items[2]));
+      expect(scrollSpy).not.toHaveBeenCalled();
+
+      await fireEvent.keyDown(menu, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScroll;
+      trigger.remove();
+    }
+  });
 });

@@ -796,6 +796,7 @@ describe("标签视图（pane 布局）", () => {
       expect(detail().querySelector("[data-tag-note]")).toBeNull();
       expect(detail().querySelector("[data-tag-commit-subject]")?.textContent).toBe("chore: init");
       expect(detail().textContent).toContain("提交");
+      expect(detail().textContent).not.toContain("轻量标签没有打标签人");
     });
 
     it("旧后端缺字段时显示「类型未知」，不冒充附注标签", async () => {
@@ -982,7 +983,7 @@ describe("标签视图（pane 布局）", () => {
       await listReady();
       await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.0.0 以来 · 2 个提交"));
       expect(tagRange).toHaveBeenCalledWith("/repo", "b".repeat(40), "a".repeat(40), 0, 3, 7);
-      expect(detail().querySelector("[data-tag-in-branch]")?.textContent).toContain("是");
+      expect(detail().querySelector("[data-tag-in-branch]")?.textContent).toContain("已包含");
       await fireEvent.click(within(detail()).getByRole("button", { name: /fix: bug/ }));
       expect(props.onOpenHistory).toHaveBeenCalledWith("9".repeat(40));
 
@@ -1430,6 +1431,36 @@ describe("标签视图（pane 布局）", () => {
       expect(onInitialTargetConsumed).toHaveBeenCalled();
       expect((screen.getByLabelText("目标提交") as HTMLInputElement).value).toBe("c".repeat(40));
       await vi.waitFor(() => expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v2.0.1"));
+    });
+
+    it("未推送标签将「推送」提升为主操作，已推送时「查看提交」回落为次级按钮", async () => {
+      mountPane();
+      await listReady();
+      const pushBtn = await vi.waitFor(() => within(detail()).getByRole("button", { name: /推送到 origin/ }));
+      expect(pushBtn.classList.contains("btn-primary")).toBe(true);
+      expect(within(detail()).getByRole("button", { name: /查看提交/ }).classList.contains("btn-secondary")).toBe(true);
+
+      await fireEvent.click(rowOf("v1.0.0"));
+      await vi.waitFor(() => expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull());
+      expect(within(detail()).getByRole("button", { name: /查看提交/ }).classList.contains("btn-secondary")).toBe(true);
+    });
+
+    it("新建表单提供补丁/次版本/主版本快捷候选芯片，一键切换目标版本号", async () => {
+      mountPane();
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      const nameInput = screen.getByLabelText("标签名称") as HTMLInputElement;
+      await vi.waitFor(() => expect(nameInput.value).toBe("v2.0.1"));
+      const minorPick = detail().querySelector<HTMLButtonElement>('[data-version-pick="minor"]')!;
+      const majorPick = detail().querySelector<HTMLButtonElement>('[data-version-pick="major"]')!;
+      expect(minorPick.textContent).toContain("v2.1.0");
+      expect(majorPick.textContent).toContain("v3.0.0");
+      await fireEvent.click(minorPick);
+      expect(nameInput.value).toBe("v2.1.0");
+      expect(minorPick.getAttribute("aria-pressed")).toBe("true");
+      await fireEvent.click(majorPick);
+      expect(nameInput.value).toBe("v3.0.0");
+      expect(majorPick.getAttribute("aria-pressed")).toBe("true");
     });
 
     it("R1：.tag-detail-title 默认 flex: none，仅在 .tag-detail-head 内横向伸缩，新建标签页标题不撑高空白", async () => {

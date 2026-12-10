@@ -47,11 +47,18 @@ export function validateTagName(name: string, existingNames: Iterable<string> = 
 
 const VERSION_PATTERN = /^(v?)(\d+)\.(\d+)\.(\d+)$/;
 
+export interface VersionSuggestion {
+  kind: "patch" | "minor" | "major";
+  label: string;
+  version: string;
+}
+
 /**
- * 下一个版本号建议：在形如 v?X.Y.Z 的标签里取版本最高者，末位加 1，保留 v 前缀。
- * 版本相同时取列表中靠前的一个；没有可识别的版本号时返回 null。
+ * 下一个版本号候选：在形如 v?X.Y.Z 的标签里取版本最高者，
+ * 依次给出补丁（Patch）、次版本（Minor）、主版本（Major）三个候选，保留 v 前缀。
+ * 没有可识别的版本号时返回空数组。
  */
-export function suggestNextVersion(tags: readonly Pick<TagRecord, "name">[]): string | null {
+export function suggestNextVersions(tags: readonly Pick<TagRecord, "name">[]): VersionSuggestion[] {
   let best: { prefix: string; parts: [bigint, bigint, bigint] } | null = null;
   for (const tag of tags) {
     const match = VERSION_PATTERN.exec(tag.name);
@@ -59,9 +66,22 @@ export function suggestNextVersion(tags: readonly Pick<TagRecord, "name">[]): st
     const parts: [bigint, bigint, bigint] = [BigInt(match[2]), BigInt(match[3]), BigInt(match[4])];
     if (!best || compareParts(parts, best.parts) > 0) best = { prefix: match[1], parts };
   }
-  if (!best) return null;
+  if (!best) return [];
   const [major, minor, patch] = best.parts;
-  return `${best.prefix}${major}.${minor}.${patch + 1n}`;
+  const { prefix } = best;
+  return [
+    { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}` },
+    { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0` },
+    { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0.0` },
+  ];
+}
+
+/**
+ * 下一个版本号建议：在形如 v?X.Y.Z 的标签里取版本最高者，末位加 1，保留 v 前缀。
+ * 版本相同时取列表中靠前的一个；没有可识别的版本号时返回 null。
+ */
+export function suggestNextVersion(tags: readonly Pick<TagRecord, "name">[]): string | null {
+  return suggestNextVersions(tags)[0]?.version ?? null;
 }
 
 function compareParts(a: readonly bigint[], b: readonly bigint[]): number {

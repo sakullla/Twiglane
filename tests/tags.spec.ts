@@ -7,6 +7,7 @@ import {
   previousTag,
   sortTags,
   suggestNextVersion,
+  suggestNextVersions,
   tagKind,
   tagRemoteState,
   tagTimestamp,
@@ -194,6 +195,11 @@ describe("tagTimestamp 与 sortTags", () => {
     expect(byTime[0].name).toBe("1.2.0");
     expect(suggestNextVersion(byTime)).toBe("2.1.1");
     expect(suggestNextVersion(input)).toBe("2.1.1");
+    expect(suggestNextVersions(byTime)).toEqual([
+      { kind: "patch", label: "补丁", version: "2.1.1" },
+      { kind: "minor", label: "次版本", version: "2.2.0" },
+      { kind: "major", label: "主版本", version: "3.0.0" },
+    ]);
   });
 });
 

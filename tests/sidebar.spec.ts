@@ -565,8 +565,19 @@ describe("自绘标题栏", () => {
       props: titleProps({ ahead: 0, behind: 0, remoteState: "live", remoteCheckedAtMs: Date.UTC(2026, 10, 8, 1, 2) }) as never,
     });
     expect(live.container.querySelector("[data-sync-remote]"), "刚核对过就不再挂「未核/过期」").toBeNull();
-    expect(screen.getByRole("button", { name: /^更多同步/ }).getAttribute("aria-label")).toContain("已于");
+    const liveMore = screen.getByRole("button", { name: /^更多同步/ });
+    expect(liveMore.getAttribute("aria-label")).toContain("已于");
+    expect(liveMore.textContent?.trim(), "正常态扩展触发器只留紧凑下拉箭头，不占冗余文字宽度").toBe("");
+    expect(live.container.querySelector('[data-sync-action="push"]')?.classList.contains("has-pending")).toBe(false);
+    expect(live.container.querySelector('[data-sync-action="pull"]')?.classList.contains("has-pending")).toBe(false);
     live.unmount();
+
+    const activePending = render(TitleBar, { props: titleProps({ ahead: 3, behind: 2, remoteState: "live" }) as never });
+    expect(activePending.container.querySelector('[data-sync-action="push"]')?.classList.contains("has-pending")).toBe(true);
+    expect(activePending.container.querySelector('[data-sync-action="pull"]')?.classList.contains("has-pending")).toBe(true);
+    expect(activePending.container.querySelector(".titlebar-sep")).toBeTruthy();
+    expect(activePending.container.querySelector(".titlebar-utilities")).toBeTruthy();
+    activePending.unmount();
   });
 
   it("同步菜单底部进入远程；写入中平铺动作与扩展写入禁用而远程可用", async () => {

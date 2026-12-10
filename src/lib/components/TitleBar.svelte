@@ -526,6 +526,7 @@
           type="button"
           class="branch-pill sync-btn"
           class:busy={pending === "fetch"}
+          class:has-warning={Boolean(autoFetchFailure)}
           data-titlebar-control
           data-sync-action="fetch"
           {disabled}
@@ -552,6 +553,7 @@
           type="button"
           class="branch-pill sync-btn"
           class:busy={pending === "pull"}
+          class:has-pending={behind > 0}
           data-titlebar-control
           data-sync-action="pull"
           {disabled}
@@ -579,6 +581,7 @@
           type="button"
           class="branch-pill sync-btn"
           class:busy={pending === "push"}
+          class:has-pending={ahead > 0}
           data-titlebar-control
           data-sync-action="push"
           {disabled}
@@ -602,10 +605,11 @@
           {/if}
         </button>
 
-        <div class="menu-anchor" bind:this={syncAnchor}>
+        <div class="menu-anchor sync-more-anchor" bind:this={syncAnchor}>
           <button
             type="button"
             class="branch-pill sync-pill sync-more-btn"
+            class:has-state={remoteState !== "live"}
             data-titlebar-control
             data-sync-action="more"
             class:busy={remoteBusy && pending === null}
@@ -617,15 +621,14 @@
             onclick={() => toggleMenu("sync")}
             onkeydown={(event) => onTriggerKey(event, "sync")}
           >
-            <span class="truncate sync-pill-label">更多</span>
-            <!-- 未核对/过期是文字标记，不靠颜色或数字差表达。 -->
+            <!-- 未核对/过期是文字标记，不靠颜色或数字差表达；正常态只留精巧下拉箭头，避免冗余「更多」占宽。 -->
             {#if remoteState !== "live"}
               <span class="sync-remote" class:stale={remoteState === "stale"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true">
                 {remoteState === "stale" ? "过期" : "未核"}
               </span>
             {/if}
             {#if remoteBusy && pending === null}<span class="spinner" aria-hidden="true"></span>{/if}
-            <Icon name="chevron-down" size={13} />
+            <Icon name="chevron-down" size={13} class="sync-more-caret" />
           </button>
           {#if syncMenu}
             <div class="menu sync-menu" role="menu" aria-label="更多同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>
@@ -745,54 +748,58 @@
           {/if}
         </div>
       </div>
+      <span class="titlebar-sep" aria-hidden="true"></span>
     {/if}
 
-    <div class="menu-anchor" bind:this={themeAnchor}>
+    <div class="titlebar-utilities">
+      <div class="menu-anchor" bind:this={themeAnchor}>
+        <button
+          type="button"
+          class="icon-btn titlebar-utility-btn"
+          data-titlebar-control
+          aria-label={`主题：${currentTheme.label}`}
+          aria-haspopup="menu"
+          aria-expanded={themeMenu}
+          title={`主题：${currentTheme.label}`}
+          bind:this={themeTrigger}
+          onclick={() => toggleMenu("theme")}
+          onkeydown={(event) => onTriggerKey(event, "theme")}
+        >
+          <Icon name={currentTheme.icon} size={15} />
+        </button>
+        {#if themeMenu}
+          <div class="menu" role="menu" aria-label="主题" tabindex="-1" onkeydown={(event) => onMenuKey(event, "theme")}>
+            {#each THEMES as item (item.id)}
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitemradio"
+                aria-checked={theme === item.id}
+                onclick={() => chooseTheme(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span>{item.label}</span>
+                {#if theme === item.id}<Icon name="check" size={14} />{/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn titlebar-utility-btn titlebar-settings"
         data-titlebar-control
-        aria-label={`主题：${currentTheme.label}`}
-        aria-haspopup="menu"
-        aria-expanded={themeMenu}
-        title={`主题：${currentTheme.label}`}
-        bind:this={themeTrigger}
-        onclick={() => toggleMenu("theme")}
-        onkeydown={(event) => onTriggerKey(event, "theme")}
+        aria-label="设置"
+        title="打开设置"
+        onclick={onSettings}
       >
-        <Icon name={currentTheme.icon} size={16} />
+        <Icon name="settings" size={15} />
       </button>
-      {#if themeMenu}
-        <div class="menu" role="menu" aria-label="主题" tabindex="-1" onkeydown={(event) => onMenuKey(event, "theme")}>
-          {#each THEMES as item (item.id)}
-            <button
-              type="button"
-              class="menu-item"
-              role="menuitemradio"
-              aria-checked={theme === item.id}
-              onclick={() => chooseTheme(item.id)}
-            >
-              <Icon name={item.icon} />
-              <span>{item.label}</span>
-              {#if theme === item.id}<Icon name="check" size={14} />{/if}
-            </button>
-          {/each}
-        </div>
-      {/if}
     </div>
 
-    <button
-      type="button"
-      class="icon-btn titlebar-settings"
-      data-titlebar-control
-      aria-label="设置"
-      title="打开设置"
-      onclick={onSettings}
-    >
-      <Icon name="settings" size={16} />
-    </button>
-
     {#if hasWindowControl}
+      <span class="titlebar-sep titlebar-win-sep" aria-hidden="true"></span>
       <div class="titlebar-window-controls" role="group" aria-label="窗口">
         <button type="button" class="titlebar-win-btn" aria-label="最小化窗口" title="最小化" onclick={() => void minimizeWindow()}>
           <Icon name="minus" size={14} />

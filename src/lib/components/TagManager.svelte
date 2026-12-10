@@ -1,7 +1,7 @@
 <script lang="ts">
   import { BUSY_REASON, nextRelativeTimeChange, relativeTime } from "../ui";
   import { isImeComposing } from "../shortcut-bindings.svelte";
-  import { filterCounts, matchesTagFilter, previousTag, sortTags, suggestNextVersion, tagKind, tagRemoteState, tagTimestamp, validateTagName, type TagFilter } from "../tags";
+  import { filterCounts, matchesTagFilter, previousTag, sortTags, suggestNextVersion, suggestNextVersions, tagKind, tagRemoteState, tagTimestamp, validateTagName, type TagFilter } from "../tags";
   import { tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
@@ -86,13 +86,14 @@
     onSortOrder,
   }: Props = $props();
 
-  const SORT_OPTIONS: { id: TagSortOrder; label: string; title: string }[] = [
-    { id: "time", label: "按时间", title: "按时间倒序排列（最新创建的标签在前）" },
-    { id: "version", label: "按版本号", title: "按版本号倒序排列（高版本在前）" },
+  const SORT_OPTIONS: { id: TagSortOrder; label: string; shortLabel: string; title: string }[] = [
+    { id: "time", label: "按时间", shortLabel: "时间", title: "按时间倒序排列（最新创建的标签在前）" },
+    { id: "version", label: "按版本号", shortLabel: "版本", title: "按版本号倒序排列（高版本在前）" },
   ];
 
   /** 整体替换、从不就地修改：保留接口返回的原始顺序（Git --sort=-version:refname），展示顺序由 sortTags 派生。 */
   let rawTags = $state.raw<TagRecord[]>([]);
+  let versionSuggestions = $derived(suggestNextVersions(rawTags));
   let localSortOrder = $state<TagSortOrder>(untrack(() => sortOrder ?? "time"));
   $effect(() => {
     if (sortOrder !== undefined) localSortOrder = sortOrder;
@@ -1085,7 +1086,7 @@
           <div class="tag-name-field">
             <input
               id="tag-name"
-              class="input"
+              class="input code"
               readonly={writing}
               bind:this={nameInput}
               bind:value={name}
@@ -1100,9 +1101,32 @@
               <button type="button" class="field-clear" aria-label="清空标签名称" title="清空标签名称" onclick={() => { name = ""; nameTouched = true; nameInput?.focus(); }}><Icon name="x" size={12} /></button>
             {/if}
           </div>
-          {#if nameError}<p class="hint tag-name-error" id="tag-name-error" data-tag-name-error>{nameError}</p>{/if}
+          {#if nameError}
+            <p class="hint tag-name-error" id="tag-name-error" data-tag-name-error>{nameError}</p>
+          {:else if versionSuggestions.length > 0}
+            <div class="tag-version-picks" role="group" aria-label="推荐版本号">
+              {#each versionSuggestions as item (item.kind)}
+                <button
+                  type="button"
+                  class="tag-version-chip"
+                  data-version-pick={item.kind}
+                  aria-pressed={name.trim() === item.version}
+                  title={writing ? BUSY_REASON : `填入${item.label}版本 ${item.version}`}
+                  disabled={writing}
+                  onclick={() => {
+                    name = item.version;
+                    nameTouched = true;
+                    nameInput?.focus();
+                  }}
+                >
+                  <span class="tvc-label">{item.label}</span>
+                  <code>{item.version}</code>
+                </button>
+              {/each}
+            </div>
+          {/if}
         {:else}
-          <input id="tag-name" class="input" readonly={writing} bind:this={nameInput} bind:value={name} placeholder="例如 v1.0.0" autocomplete="off" spellcheck="false" />
+          <input id="tag-name" class="input code" readonly={writing} bind:this={nameInput} bind:value={name} placeholder="例如 v1.0.0" autocomplete="off" spellcheck="false" />
         {/if}
       </div>
       <div class="form-group">
@@ -1123,16 +1147,40 @@
       </div>
     </div>
     {#if targetSummary}
-      <p class="hint" data-tag-target-summary>目标提交摘要：<strong>{targetSummary}</strong>（<code>{shortOid(target)}</code>）</p>
+      <div class="tag-target-card ok" data-tag-target-summary><Icon name="commit" size={13} /><span class="ttc-text"><strong>{targetSummary}</strong></span><code>{shortOid(target)}</code></div>
     {:else if targetPreview}
-      <p class={`hint tag-target-preview ${targetPreview.tone}`} data-tag-target-preview={targetPreview.tone} title={targetPreview.title}>{targetPreview.text}</p>
+      <div class={`tag-target-card tag-target-preview ${targetPreview.tone}`} title={targetPreview.title}>
+        {#if targetPreview.tone === "loading"}<span class="spinner"></span>{:else if targetPreview.tone === "error"}<Icon name="alert-circle" size={13} />{:else}<Icon name="commit" size={13} />{/if}
+        <span class="ttc-text" data-tag-target-preview={targetPreview.tone}>{targetPreview.text}</span>
+      </div>
     {/if}
-    <input class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-    <label class="switch">
-      <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "使用已配置的 GPG / SSH 密钥对标签签名（对应 git tag -s）"} disabled={blocked} />
-      <span>对标签进行签名</span>
-    </label>
-    <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "标记当前提交，或输入另一个提交 Hash。"}</p>
+    <div class="form-group">
+      <label class="label" for="tag-message">
+        标签附注
+        <span class="label-optional">{signTag ? "签名时留空默认使用标签名" : "可选 · 填写后创建附注标签"}</span>
+      </label>
+      {#if layout === "pane"}
+        <textarea
+          id="tag-message"
+          class="input tag-message-input"
+          aria-label="标签附注"
+          rows={3}
+          bind:value={message}
+          placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "写下本次版本的核心改动或发布说明（留空则创建轻量标签）"}
+          title={blocked ? BUSY_REASON : undefined}
+          disabled={blocked}
+        ></textarea>
+      {:else}
+        <input id="tag-message" class="input" aria-label="标签附注" bind:value={message} placeholder={signTag ? "签名标签附注（留空默认使用标签名）" : "可选附注；填写后创建附注标签"} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
+      {/if}
+    </div>
+    <div class="tag-sign-card">
+      <label class="switch">
+        <input type="checkbox" data-tag-sign bind:checked={signTag} title={blocked ? BUSY_REASON : "使用已配置的 GPG / SSH 密钥对标签签名"} disabled={blocked} />
+        <span>对标签进行签名</span>
+      </label>
+      <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "使用已配置的 GPG 或 SSH 密钥签署此版本。"}</p>
+    </div>
     <div class="create-form-actions">
       <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={() => closeCreate()}>取消</button>
       <button type="submit" class="btn btn-primary" title={createDisabledReason} disabled={createDisabledReason !== undefined}><Icon name="plus" size={14} />创建标签</button>
@@ -1140,7 +1188,7 @@
   </form>
 {/snippet}
 
-{#snippet searchField()}
+{#snippet searchField(showCount = true)}
   <div class="field">
     <Icon name="search" size={14} />
     <input
@@ -1163,19 +1211,20 @@
       <button type="button" class="field-clear" aria-label="清空标签搜索" onclick={() => { query = ""; searchInput?.focus(); }}><Icon name="x" size={12} /></button>
     {/if}
   </div>
-  {#if loaded?.ok}<span class="count">{tags.length}</span>{/if}
+  {#if showCount && loaded?.ok}<span class="count">{tags.length}</span>{/if}
 {/snippet}
 
-{#snippet sortToggle()}
-  <div class="segmented tag-sort-toggle" role="group" aria-label="标签排序方式">
+{#snippet sortToggle(compact = false)}
+  <div class="segmented tag-sort-toggle" class:compact role="group" aria-label="标签排序方式">
     {#each SORT_OPTIONS as option (option.id)}
       <button
         type="button"
         data-tag-sort={option.id}
+        aria-label={option.label}
         aria-pressed={activeSortOrder === option.id}
         title={option.title}
         onclick={() => setSortOrder(option.id)}
-      >{option.label}</button>
+      >{compact ? option.shortLabel : option.label}</button>
     {/each}
   </div>
 {/snippet}
@@ -1206,11 +1255,11 @@
         <aside class="pane tags-pane" aria-label="标签列表">
           {@render paneHead?.()}
           <div class="tag-pane-tools">
-            {@render searchField()}
+            {@render searchField(false)}
             <!-- 检查中不禁用：禁用会把焦点弄丢。 -->
             <button
               type="button"
-              class="icon-btn sm"
+              class="icon-btn sm tag-refresh-btn"
               class:tag-remote-warn={Boolean(remoteError) && !remoteChecking}
               data-tag-remote-refresh
               aria-label="刷新远程状态"
@@ -1222,7 +1271,8 @@
             </button>
             <button
               type="button"
-              class="icon-btn sm"
+              class="tag-new-btn"
+              class:active={creating}
               data-tag-new
               aria-label="新建标签"
               aria-expanded={creating}
@@ -1230,34 +1280,37 @@
               title="新建标签（N）"
               bind:this={createToggle}
               onclick={openCreate}
-            ><Icon name="plus" size={15} /></button>
+            ><Icon name="plus" size={14} /></button>
           </div>
-          <div class="tag-pane-filters">
-            <div class="segmented" role="group" aria-label="按远程状态筛选">
+          <div class="tag-pane-bar">
+            <div class="tag-filter-tabs" role="group" aria-label="按远程状态筛选">
               {#each [{ id: "all", label: "全部", count: counts.all }, { id: "unpushed", label: "未推送", count: counts.unpushed }, { id: "diverged", label: "远程不同", count: counts.diverged }] as item (item.id)}
                 {@const off = item.id !== "all" && filterDisabledReason !== undefined}
+                {@const hasAlert = item.id !== "all" && item.count !== null && item.count > 0}
                 <button
                   type="button"
+                  class="tag-filter-pill"
+                  class:has-alert={hasAlert}
                   data-tag-filter={item.id}
                   aria-pressed={activeFilter === item.id}
                   disabled={off}
                   title={off ? filterDisabledReason : undefined}
                   onclick={() => (filter = item.id as TagFilter)}
-                >{item.label}{#if item.count !== null}<span class="count">{item.count}</span>{/if}</button>
+                >{item.label}{#if item.count !== null}<span class="tfp-num">{item.count}</span>{/if}</button>
               {/each}
             </div>
-          </div>
-          <div class="tag-pane-sort">
-            <span class="tag-sort-label">排序</span>
-            {@render sortToggle()}
+            {@render sortToggle(true)}
           </div>
           {#if batchProgress}
             <div class="tag-batch" data-tag-batch-progress role="status">
               <span class="spinner"></span><span>正在推送标签 {batchProgress.done} / {batchProgress.total}</span>
             </div>
-          {:else if activeFilter === "unpushed" && unpushedTags.length > 0}
+          {:else if activeFilter !== "diverged" && unpushedTags.length > 0}
             <div class="tag-batch">
-              <button type="button" class="btn btn-secondary btn-sm" data-tag-push-all title={blocked ? BUSY_REASON : `逐个推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={askPushAll}><Icon name="arrow-up" size={13} />推送全部 {unpushedTags.length} 个未推送标签</button>
+              <button type="button" class="tag-batch-btn" data-tag-push-all title={blocked ? BUSY_REASON : `逐个推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={askPushAll}>
+                <Icon name="arrow-up" size={13} />
+                <span>推送全部 {unpushedTags.length} 个未推送标签</span>
+              </button>
             </div>
           {/if}
           {#if batchReport && !batchProgress}
@@ -1324,20 +1377,20 @@
                     openTagMenu(tag, pointFor(event.currentTarget), event.currentTarget);
                   }}
                 >
-                  <span class="tag-row-icon" class:pushed={remoteState === "pushed"} title={remoteState === "pushed" ? status.title : undefined}><Icon name="tag" size={14} /></span>
+                  <span class="tag-row-icon" class:pushed={remoteState === "pushed"} title={remoteState === "pushed" ? status.title : undefined}><Icon name="tag" size={13} /></span>
                   <span class="tpr-main">
                     <span class="tpr-line">
                       <span class="tpr-name">{tag.name}</span>
+                      {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
+                        <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
+                      {/if}
                       <span class="tpr-time" title={formatAuthoredAt(time)}>{relativeTime(time, now)}</span>
                     </span>
                     <span class="tpr-sub">
                       <code>{shortOid(tag.targetOid)}</code>
-                      {#if subline}<span>·</span><span class="tpr-subject" class:commit={kind === "lightweight"}>{kind === "lightweight" ? `提交：${subline}` : subline}</span>{/if}
+                      {#if subline}<span class="tpr-subject" class:commit={kind === "lightweight"}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{subline}</span>{/if}
                     </span>
                   </span>
-                  {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
-                    <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
-                  {/if}
                 </button>
               {/each}
             {/if}
@@ -1347,7 +1400,11 @@
         <div class="tag-detail" data-tag-detail>
           {#if creating}
             <div class="tag-detail-body tag-detail-create">
-              <h2 class="tag-detail-title"><Icon name="plus" size={16} />新建标签</h2>
+              <h2 class="tag-detail-title">
+                <span class="tag-create-badge"><Icon name="tag" size={15} /></span>
+                <span>新建标签</span>
+                <span class="tag-create-hint">为提交打上版本标记 · 按 Esc 取消</span>
+              </h2>
               {@render createForm()}
             </div>
           {:else if selectedTag}

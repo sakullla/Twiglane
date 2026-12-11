@@ -1,7 +1,22 @@
 <script lang="ts">
   import { BUSY_REASON, nextRelativeTimeChange, relativeTime } from "../ui";
   import { isImeComposing } from "../shortcut-bindings.svelte";
-  import { filterCounts, matchesTagFilter, previousTag, sortTags, suggestNextVersion, suggestNextVersions, tagKind, tagRemoteState, tagTimestamp, validateTagName, type TagFilter } from "../tags";
+  import {
+    filterCounts,
+    matchesTagFilter,
+    parseTagIdentity,
+    previousTag,
+    sortTags,
+    suggestNextVersion,
+    suggestNextVersions,
+    tagKind,
+    tagRemoteState,
+    tagRowSummary,
+    tagSeriesList,
+    tagTimestamp,
+    validateTagName,
+    type TagFilter,
+  } from "../tags";
   import { tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
@@ -93,7 +108,6 @@
 
   /** 整体替换、从不就地修改：保留接口返回的原始顺序（Git --sort=-version:refname），展示顺序由 sortTags 派生。 */
   let rawTags = $state.raw<TagRecord[]>([]);
-  let versionSuggestions = $derived(suggestNextVersions(rawTags));
   let localSortOrder = $state<TagSortOrder>(untrack(() => sortOrder ?? "time"));
   $effect(() => {
     if (sortOrder !== undefined) localSortOrder = sortOrder;
@@ -144,7 +158,17 @@
   let remoteKey = $derived(`${opened.summary.path}\u0000${remote}`);
   /** pane 布局左栏的状态筛选；远程状态未知时只能看全部。 */
   let filter = $state<TagFilter>("all");
-  let counts = $derived(filterCounts(tags, remoteTags));
+  /** 多系列（命名空间）筛选；null 表示全部系列，仅在识别出 ≥2 个系列时在左栏展示。 */
+  let selectedSeries = $state<string | null>(null);
+  let seriesList = $derived(tagSeriesList(tags));
+  let hasMultiSeries = $derived(layout === "pane" && seriesList.length > 1);
+  let activeSeries = $derived<string | null>(
+    hasMultiSeries && selectedSeries !== null && seriesList.some((item) => item.id === selectedSeries) ? selectedSeries : null,
+  );
+  let seriesScopedTags = $derived(
+    activeSeries === null ? tags : tags.filter((tag) => parseTagIdentity(tag.name).series === activeSeries),
+  );
+  let counts = $derived(filterCounts(seriesScopedTags, remoteTags));
   let activeFilter = $derived<TagFilter>(layout === "pane" && counts.unpushed !== null ? filter : "all");
   let filterDisabledReason = $derived(
     counts.unpushed !== null ? undefined : remoteChecking ? `正在读取 ${remote} 上的标签，读完后才能按远程状态筛选` : `远程状态未知，无法按远程状态筛选：${remoteError ?? `无法确认 ${remote} 上的标签`}`,
@@ -158,15 +182,17 @@
   );
   let needle = $derived(query.trim().toLowerCase());
   let visible = $derived.by(() => {
-    if (!needle && activeFilter === "all") return tags;
+    if (!needle && activeFilter === "all" && activeSeries === null) return tags;
     const index = searchIndex;
     return tags.filter((tag, position) => {
+      if (activeSeries !== null && parseTagIdentity(tag.name).series !== activeSeries) return false;
       if (!matchesTagFilter(tag, activeFilter, remoteTags)) return false;
       if (!needle) return true;
       const entry = index[position];
       return entry.oid.startsWith(needle) || entry.text.includes(needle);
     });
   });
+  let headOid = $derived(opened.snapshot.branch.headOid ?? null);
   /** 名称到列表位置：选中项、上一个标签与重名校验都按名查，不再每次线性扫描。 */
   let tagPositions = $derived(new Map(tags.map((tag, position) => [tag.name, position])));
   let unpushedTags = $derived(remoteTags ? tags.filter((tag) => tagRemoteState(tag, remoteTags) === "unpushed") : []);
@@ -238,10 +264,11 @@
     const position = selectedName === null ? undefined : tagPositions.get(selectedName);
     return (position === undefined ? null : tags[position]) ?? visible[0] ?? null;
   });
-  let selectedPrevious = $derived.by(() => {
-    const position = selectedTag ? tagPositions.get(selectedTag.name) : undefined;
-    return position === undefined ? null : (tags[position + 1] ?? null);
-  });
+  let selectedPrevious = $derived.by(() => (selectedTag ? previousTag(tags, selectedTag.name) : null));
+  let createSeries = $derived<string | null>(
+    activeSeries !== null ? activeSeries : hasMultiSeries && selectedTag ? parseTagIdentity(selectedTag.name).series : null,
+  );
+  let versionSuggestions = $derived(suggestNextVersions(rawTags, { series: createSeries }));
 
   function setSortOrder(next: TagSortOrder) {
     if (next === activeSortOrder) return;
@@ -294,7 +321,7 @@
 
   function prefillName() {
     if (layout !== "pane" || nameTouched || name !== "") return;
-    const suggestion = suggestNextVersion(rawTags);
+    const suggestion = versionSuggestions[0]?.version ?? suggestNextVersion(rawTags);
     if (!suggestion) return;
     name = suggestion;
     void tick().then(() => {
@@ -798,6 +825,7 @@
   function clearFilters() {
     query = "";
     filter = "all";
+    selectedSeries = null;
     searchInput?.focus();
   }
 
@@ -970,6 +998,15 @@
       onNotice(`已复制标签名 ${tagName}`);
     } catch {
       onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制标签名。" });
+    }
+  }
+
+  async function copyChangelog(markdown: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      onNotice(`已复制 ${label} 的 Markdown 变更日志`);
+    } catch {
+      onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制变更日志。" });
     }
   }
 
@@ -1301,6 +1338,30 @@
             </div>
             {@render sortToggle(true)}
           </div>
+          {#if hasMultiSeries}
+            <div class="tag-series-bar" role="group" aria-label="按系列筛选" data-tag-series-bar>
+              <button
+                type="button"
+                class="tag-series-chip"
+                data-tag-series="all"
+                aria-pressed={activeSeries === null}
+                onclick={() => (selectedSeries = null)}
+              >全部系列</button>
+              {#each seriesList as seriesItem (seriesItem.id)}
+                <button
+                  type="button"
+                  class="tag-series-chip"
+                  data-tag-series={seriesItem.id || "__root__"}
+                  aria-pressed={activeSeries === seriesItem.id}
+                  title={seriesItem.id ? `仅看 ${seriesItem.id} 系列标签` : "仅看无前缀主版本标签"}
+                  onclick={() => (selectedSeries = seriesItem.id)}
+                >
+                  <span class="tsc-name">{seriesItem.label}</span>
+                  <span class="tsc-num">{seriesItem.count}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
           {#if batchProgress}
             <div class="tag-batch" data-tag-batch-progress role="status">
               <span class="spinner"></span><span>正在推送标签 {batchProgress.done} / {batchProgress.total}</span>
@@ -1352,18 +1413,21 @@
                 {@const status = remoteStatus(tag)}
                 {@const remoteState = tagRemoteState(tag, remoteTags)}
                 {@const kind = tagKind(tag)}
+                {@const identity = parseTagIdentity(tag.name)}
                 {@const isSelected = !creating && selectedTag?.name === tag.name}
+                {@const isHead = Boolean(headOid && tag.targetOid === headOid)}
                 {@const time = tagTimestamp(tag)}
-                {@const subline = kind === "annotated" ? tag.message : tag.commitSubject || (kind === "unknown" ? tag.message : "")}
+                {@const summary = tagRowSummary(tag)}
                 <button
                   type="button"
                   role="option"
                   class="tag-pane-row"
                   data-tag-row={tag.name}
                   data-tag-kind={kind}
+                  data-tag-series-value={identity.series}
                   aria-selected={isSelected}
                   tabindex={selectedTag?.name === tag.name ? 0 : -1}
-                  title={subline ? `${tag.name}\n${subline}` : tag.name}
+                  title={summary.text ? `${tag.name}\n${summary.text}` : tag.name}
                   onclick={() => selectTag(tag)}
                   oncontextmenu={(event) => {
                     event.preventDefault();
@@ -1380,7 +1444,11 @@
                   <span class="tag-row-icon" class:pushed={remoteState === "pushed"} title={remoteState === "pushed" ? status.title : undefined}><Icon name="tag" size={13} /></span>
                   <span class="tpr-main">
                     <span class="tpr-line">
-                      <span class="tpr-name">{tag.name}</span>
+                      <span class="tpr-name">
+                        {#if identity.series && activeSeries === null}<span class="tpr-series">{identity.series}{identity.separator}</span>{/if}{identity.series && activeSeries === null ? identity.shortName : tag.name}
+                      </span>
+                      {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 指向此标签">HEAD</span>{/if}
+                      {#if identity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布：${identity.prerelease}`}>预发布</span>{/if}
                       {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
                         <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
                       {/if}
@@ -1388,7 +1456,7 @@
                     </span>
                     <span class="tpr-sub">
                       <code>{shortOid(tag.targetOid)}</code>
-                      {#if subline}<span class="tpr-subject" class:commit={kind === "lightweight"}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{subline}</span>{/if}
+                      {#if summary.text}<span class="tpr-subject" class:commit={summary.isCommit}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{summary.text}</span>{/if}
                     </span>
                   </span>
                 </button>
@@ -1413,6 +1481,7 @@
               {opened}
               {tag}
               previous={selectedPrevious}
+              allTags={tags}
               sortOrder={activeSortOrder}
               {remote}
               status={remoteStatus(tag)}
@@ -1428,6 +1497,7 @@
               onPush={() => void push(tag)}
               onCopyName={() => void copyTagName(tag.name)}
               onCopyOid={() => void copyOid(tag.targetOid)}
+              onCopyChangelog={(markdown, label) => void copyChangelog(markdown, label)}
               onMore={(anchor) => {
                 const rect = anchor.getBoundingClientRect();
                 openTagMenu(tag, { x: rect.right - 220, y: rect.bottom + 4 }, anchor);

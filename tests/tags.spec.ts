@@ -3,13 +3,20 @@ import { describe, expect, it } from "vitest";
 
 import {
   filterCounts,
+  formatChangelogMarkdown,
+  groupCommitsByType,
+  isMergeCommitSummary,
+  isRedundantTagNote,
   matchesTagFilter,
+  parseTagIdentity,
   previousTag,
   sortTags,
   suggestNextVersion,
   suggestNextVersions,
   tagKind,
   tagRemoteState,
+  tagRowSummary,
+  tagSeriesList,
   tagTimestamp,
   validateTagName,
 } from "../src/lib/tags";
@@ -244,5 +251,107 @@ describe("远程状态与筛选计数", () => {
     expect(matchesTagFilter(tags[1], "unpushed", remote)).toBe(true);
     expect(matchesTagFilter(tags[2], "diverged", remote)).toBe(true);
     expect(matchesTagFilter(tags[0], "diverged", remote)).toBe(false);
+  });
+});
+
+describe("多系列与非三段版本识别（parseTagIdentity / previousTag / suggestNextVersions）", () => {
+  it("识别路径、@ 包、连字符前缀，以及两段/四段/CalVer/单段递增与预发布", () => {
+    expect(parseTagIdentity("plugin-sdk/v0.12.0")).toMatchObject({
+      series: "plugin-sdk",
+      separator: "/",
+      shortName: "v0.12.0",
+      scheme: "semver3",
+      prerelease: null,
+    });
+    expect(parseTagIdentity("@scope/pkg@1.2.3")).toMatchObject({
+      series: "@scope/pkg",
+      separator: "@",
+      shortName: "1.2.3",
+      scheme: "semver3",
+    });
+    expect(parseTagIdentity("frontend-v2.1")).toMatchObject({
+      series: "frontend",
+      separator: "-",
+      shortName: "v2.1",
+      scheme: "version2",
+    });
+    expect(parseTagIdentity("v1.5.0-rc.1")).toMatchObject({
+      series: "",
+      shortName: "v1.5.0-rc.1",
+      scheme: "semver3",
+      prerelease: "rc.1",
+    });
+    expect(parseTagIdentity("2026-12-10")).toMatchObject({
+      series: "",
+      scheme: "calver",
+      dateSeparator: "-",
+      prerelease: null,
+    });
+    expect(parseTagIdentity("v1.2.3.4")).toMatchObject({
+      series: "",
+      scheme: "version4",
+    });
+    expect(parseTagIdentity("build-108")).toMatchObject({
+      series: "build",
+      separator: "-",
+      shortName: "108",
+      scheme: "counter",
+    });
+  });
+
+  it("previousTag 同系列匹配：v1.5.0 跳过 plugin-sdk/* 精准对齐 v1.4.1，正式版跳过同系列预发布", () => {
+    const monorepo = [
+      tag("v1.5.0"),
+      tag("v1.5.0-rc.2"),
+      tag("plugin-sdk/v0.12.0"),
+      tag("plugin-sdk/v0.11.0"),
+      tag("v1.4.1"),
+    ];
+    expect(previousTag(monorepo, "v1.5.0")?.name).toBe("v1.4.1");
+    expect(previousTag(monorepo, "v1.5.0-rc.2")?.name).toBe("v1.4.1");
+    expect(previousTag(monorepo, "plugin-sdk/v0.12.0")?.name).toBe("plugin-sdk/v0.11.0");
+    expect(previousTag(monorepo, "plugin-sdk/v0.11.0")).toBeNull();
+    expect(tagSeriesList(monorepo)).toEqual([
+      { id: "", label: "主版本", count: 3 },
+      { id: "plugin-sdk", label: "plugin-sdk", count: 2 },
+    ]);
+  });
+
+  it("suggestNextVersions 支持两段、四段、CalVer、单段构建号与指定多前缀系列", () => {
+    expect(suggestNextVersions([tag("v1.5"), tag("v1.4")]).map((i) => i.version)).toEqual(["v1.6", "v2.0"]);
+    expect(suggestNextVersions([tag("v1.2.3.4")]).map((i) => i.version)).toEqual(["v1.2.3.5", "v1.2.4.0", "v1.3.0.0"]);
+    expect(suggestNextVersions([tag("build-108"), tag("build-107")]).map((i) => i.version)).toEqual(["build-109"]);
+    const fixedDate = new Date(2026, 11, 11);
+    expect(suggestNextVersions([tag("2026-12-09")], { now: fixedDate })[0]?.version).toBe("2026-12-11");
+    expect(suggestNextVersions([tag("2026-12-11")], { now: fixedDate })[0]?.version).toBe("2026-12-11-1");
+    expect(
+      suggestNextVersions([tag("v1.5.0"), tag("plugin-sdk/v0.12.0")], { series: "plugin-sdk" }).map((i) => i.version),
+    ).toEqual(["plugin-sdk/v0.12.1", "plugin-sdk/v0.13.0", "plugin-sdk/v1.0.0"]);
+  });
+
+  it("识别重复附注、合并提交与 Conventional Commits 分组及 Markdown 生成", () => {
+    expect(isRedundantTagNote({ name: "v1.5.0", message: "v1.5.0", body: "" })).toBe(true);
+    expect(isRedundantTagNote({ name: "v1.5.1", message: "release v1.5.1", body: "" })).toBe(true);
+    expect(isRedundantTagNote({ name: "plugin-sdk/v0.12.0", message: "plugin-sdk v0.12.0", body: "" })).toBe(true);
+    expect(isRedundantTagNote({ name: "v1.5.0", message: "重大架构升级", body: "" })).toBe(false);
+    expect(
+      tagRowSummary({ name: "v1.5.0", annotated: true, message: "v1.5.0", commitSubject: "docs: add release notes" }),
+    ).toEqual({ text: "docs: add release notes", isCommit: true });
+
+    expect(isMergeCommitSummary("Merge pull request #233 from sakullla/develop")).toBe(true);
+    expect(isMergeCommitSummary("feat(ui): add base picker")).toBe(false);
+
+    const commits = [
+      { oid: "1".repeat(40), shortOid: "1111111", summary: "feat!: drop legacy api", authorName: "a", authorEmail: "a@test.local", authoredAt: 1, parents: [], labels: [] },
+      { oid: "2".repeat(40), shortOid: "2222222", summary: "feat(tags): support series", authorName: "a", authorEmail: "a@test.local", authoredAt: 1, parents: [], labels: [] },
+      { oid: "3".repeat(40), shortOid: "3333333", summary: "fix(panel): fence mutations", authorName: "a", authorEmail: "a@test.local", authoredAt: 1, parents: [], labels: [] },
+      { oid: "4".repeat(40), shortOid: "4444444", summary: "docs: update readme", authorName: "a", authorEmail: "a@test.local", authoredAt: 1, parents: [], labels: [] },
+    ];
+    const groups = groupCommitsByType(commits);
+    expect(groups.map((g) => g.id)).toEqual(["breaking", "feat", "fix", "docs"]);
+    const md = formatChangelogMarkdown(commits, "v1.5.0", true);
+    expect(md).toContain("## v1.5.0");
+    expect(md).toContain("### 新功能 (1)");
+    expect(md).toContain("fix(panel): fence mutations");
   });
 });

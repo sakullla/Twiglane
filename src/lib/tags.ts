@@ -1,4 +1,4 @@
-import type { TagRecord, TagSortOrder } from "./types";
+import type { HistoryCommit, TagRecord, TagSortOrder } from "./types";
 
 /** 标签类型：字段缺失（旧后端、旧远端组件）时为 unknown，不冒充附注标签。 */
 export type TagKind = "annotated" | "lightweight" | "unknown";
@@ -14,6 +14,48 @@ export interface TagFilterCounts {
   /** 远程状态未知时为 null（界面禁用该筛选并说明原因）。 */
   unpushed: number | null;
   diverged: number | null;
+}
+
+/** 标签识别出的版本规划形态（覆盖三段 SemVer、两段、四段、CalVer 日期型、递增构建号与非版本命名）。 */
+export type TagVersionScheme = "semver3" | "version2" | "version4" | "calver" | "counter" | "other";
+
+export interface TagIdentity {
+  name: string;
+  /** 所属系列/命名空间（如 "plugin-sdk"、"@scope/pkg"、"frontend"）；无前缀根系列为 ""。 */
+  series: string;
+  /** 系列与版本号之间的分隔符。 */
+  separator: "/" | "@" | "-" | "";
+  /** 去掉系列前缀后的短名（如 "v0.12.0"、"1.2"、"2026-12-10"）。 */
+  shortName: string;
+  scheme: TagVersionScheme;
+  /** 版本前的字母前缀（如 "v"、"V"、"r" 或 ""）。 */
+  versionPrefix: string;
+  /** 数字版本段（BigInt 数组，避免超大构建号丢精度）。 */
+  numbers: bigint[];
+  /** 预发布标记（如 "rc.1"、"beta.2"）；正式版为 null。 */
+  prerelease: string | null;
+  /** CalVer 日期分隔符。 */
+  dateSeparator?: "-" | "." | "";
+}
+
+export interface TagSeriesSummary {
+  /** 系列 ID；根系列为 ""。 */
+  id: string;
+  /** 展示名；根系列显示为 "主版本"（或无前缀系列名）。 */
+  label: string;
+  count: number;
+}
+
+export interface VersionSuggestion {
+  kind: "patch" | "minor" | "major" | "revision" | "date" | "next";
+  label: string;
+  version: string;
+}
+
+export interface CommitTypeGroup {
+  id: "breaking" | "feat" | "fix" | "perf" | "docs" | "chore" | "other";
+  label: string;
+  commits: HistoryCommit[];
 }
 
 /**
@@ -45,50 +87,292 @@ export function validateTagName(name: string, existingNames: Iterable<string> = 
   return null;
 }
 
-const VERSION_PATTERN = /^(v?)(\d+)\.(\d+)\.(\d+)$/;
+const CALVER_DELIMITED = /^([vV]?)(19\d{2}|20\d{2})([.-])(0[1-9]|1[0-2])\3(0[1-9]|[12]\d|3[01])(?:[.-](\d+))?$/;
+const CALVER_COMPACT = /^([vV]?)(19\d{2}|20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:\.(\d+))?$/;
+const VER4_PATTERN = /^([vVrR]?)(\d+)\.(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const VER3_PATTERN = /^([vVrR]?)(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const VER2_PATTERN = /^([vVrR]?)(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const COUNTER_PATTERN = /^([vVrR]?)(\d+)(?:-([0-9A-Za-z.-]+))?$/;
+const VERSION_LIKE_HEAD = /^[vVrR]?\d+(?:[._]\d+)*$/;
+const HYPHEN_PREFIX_PATTERN = /^([A-Za-z][A-Za-z0-9._-]*?)-((?:[vVrR]?\d+(?:[.-]\d+)*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+const AT_PREFIX_PATTERN = /^(.+)@([vVrR]?\d.*)$/;
 
-export interface VersionSuggestion {
-  kind: "patch" | "minor" | "major";
-  label: string;
-  version: string;
+function splitSeries(name: string): { series: string; separator: "/" | "@" | "-" | ""; shortName: string } {
+  // 1. Changesets / npm 包风格：@scope/pkg@1.2.0 或 web@2.1.0（需先于 '/' 判断，避免 @scope/pkg@1.2.0 误按 '/' 切开）
+  const atMatch = AT_PREFIX_PATTERN.exec(name);
+  if (atMatch) {
+    return { series: atMatch[1], separator: "@", shortName: atMatch[2] };
+  }
+  // 2. 路径命名空间风格：plugin-sdk/v0.12.0、apps/web/2026-12-10、release/1.2
+  const slash = name.lastIndexOf("/");
+  if (slash > 0 && slash < name.length - 1) {
+    return { series: name.slice(0, slash), separator: "/", shortName: name.slice(slash + 1) };
+  }
+  // 3. 连字符前缀风格：frontend-v1.2.0、build-108、release-2026-12-10（排除 v1.5.0-rc.1 等版本号本身带连字符的情况）
+  const hyphenMatch = HYPHEN_PREFIX_PATTERN.exec(name);
+  if (hyphenMatch && !VERSION_LIKE_HEAD.test(hyphenMatch[1])) {
+    return { series: hyphenMatch[1], separator: "-", shortName: hyphenMatch[2] };
+  }
+  return { series: "", separator: "", shortName: name };
+}
+
+function parseShortVersion(shortName: string): Pick<TagIdentity, "scheme" | "versionPrefix" | "numbers" | "prerelease" | "dateSeparator"> {
+  const calDelim = CALVER_DELIMITED.exec(shortName);
+  if (calDelim) {
+    const numbers = [BigInt(calDelim[2]), BigInt(calDelim[4]), BigInt(calDelim[5])];
+    if (calDelim[6] !== undefined) numbers.push(BigInt(calDelim[6]));
+    return {
+      scheme: "calver",
+      versionPrefix: calDelim[1],
+      numbers,
+      prerelease: null,
+      dateSeparator: calDelim[3] as "-" | ".",
+    };
+  }
+  const calCompact = CALVER_COMPACT.exec(shortName);
+  if (calCompact) {
+    const numbers = [BigInt(calCompact[2]), BigInt(calCompact[3]), BigInt(calCompact[4])];
+    if (calCompact[5] !== undefined) numbers.push(BigInt(calCompact[5]));
+    return {
+      scheme: "calver",
+      versionPrefix: calCompact[1],
+      numbers,
+      prerelease: null,
+      dateSeparator: "",
+    };
+  }
+  const v4 = VER4_PATTERN.exec(shortName);
+  if (v4) {
+    return {
+      scheme: "version4",
+      versionPrefix: v4[1],
+      numbers: [BigInt(v4[2]), BigInt(v4[3]), BigInt(v4[4]), BigInt(v4[5])],
+      prerelease: v4[6] ?? null,
+    };
+  }
+  const v3 = VER3_PATTERN.exec(shortName);
+  if (v3) {
+    return {
+      scheme: "semver3",
+      versionPrefix: v3[1],
+      numbers: [BigInt(v3[2]), BigInt(v3[3]), BigInt(v3[4])],
+      prerelease: v3[5] ?? null,
+    };
+  }
+  const v2 = VER2_PATTERN.exec(shortName);
+  if (v2) {
+    return {
+      scheme: "version2",
+      versionPrefix: v2[1],
+      numbers: [BigInt(v2[2]), BigInt(v2[3])],
+      prerelease: v2[4] ?? null,
+    };
+  }
+  const counter = COUNTER_PATTERN.exec(shortName);
+  if (counter) {
+    return {
+      scheme: "counter",
+      versionPrefix: counter[1],
+      numbers: [BigInt(counter[2])],
+      prerelease: counter[3] ?? null,
+    };
+  }
+  return {
+    scheme: "other",
+    versionPrefix: "",
+    numbers: [],
+    prerelease: null,
+  };
 }
 
 /**
- * 下一个版本号候选：在形如 v?X.Y.Z 的标签里取版本最高者，
- * 依次给出补丁（Patch）、次版本（Minor）、主版本（Major）三个候选，保留 v 前缀。
- * 没有可识别的版本号时返回空数组。
+ * 解析标签的命名空间（系列）与版本规划形态：
+ * 同时支持三段 SemVer、两段/四段版本、CalVer 日期型、单段递增号，以及 Monorepo 前缀（`/`、`@`、`-`）。
  */
-export function suggestNextVersions(tags: readonly Pick<TagRecord, "name">[]): VersionSuggestion[] {
+export function parseTagIdentity(name: string): TagIdentity {
+  const { series, separator, shortName } = splitSeries(name);
+  const version = parseShortVersion(shortName);
+  return {
+    name,
+    series,
+    separator,
+    shortName,
+    ...version,
+  };
+}
+
+/**
+ * 统计仓库标签中的不同系列（命名空间）。
+ * 当仓库同时存在多个独立版本线（如 `v1.5.0` 与 `plugin-sdk/v0.12.0`）时，用于在界面上提供系列筛选。
+ */
+export function tagSeriesList(tags: readonly Pick<TagRecord, "name">[]): TagSeriesSummary[] {
+  const map = new Map<string, number>();
+  for (const tag of tags) {
+    const { series } = parseTagIdentity(tag.name);
+    map.set(series, (map.get(series) ?? 0) + 1);
+  }
+  const result: TagSeriesSummary[] = [];
+  for (const [id, count] of map) {
+    result.push({ id, label: id === "" ? "主版本" : id, count });
+  }
+  // 根系列优先排在最前，其余按数量降序、名称升序
+  result.sort((a, b) => {
+    if (a.id === "" && b.id !== "") return -1;
+    if (b.id === "" && a.id !== "") return 1;
+    return b.count - a.count || a.label.localeCompare(b.label);
+  });
+  return result;
+}
+
+const STRICT_SEMVER3_PATTERN = /^(v?)(\d+)\.(\d+)\.(\d+)$/;
+
+function formatPrefix(identity: Pick<TagIdentity, "series" | "separator" | "versionPrefix">): string {
+  return `${identity.series}${identity.separator}${identity.versionPrefix}`;
+}
+
+function compareParts(a: readonly bigint[], b: readonly bigint[]): number {
+  const length = Math.max(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    const left = a[index] ?? 0n;
+    const right = b[index] ?? 0n;
+    if (left !== right) return left > right ? 1 : -1;
+  }
+  return 0;
+}
+
+function suggestForCalver(best: TagIdentity, existingNames: Set<string>, now: Date): VersionSuggestion[] {
+  const sep = best.dateSeparator ?? "-";
+  const year = String(now.getFullYear());
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  const prefix = formatPrefix(best);
+  const todayBase = `${prefix}${year}${sep}${month}${sep}${day}`;
+  const suggestions: VersionSuggestion[] = [];
+  if (!existingNames.has(todayBase)) {
+    suggestions.push({ kind: "date", label: "今日日期", version: todayBase });
+  } else {
+    const revSep = sep === "" ? "." : sep;
+    let seq = 1;
+    while (existingNames.has(`${todayBase}${revSep}${seq}`)) seq += 1;
+    suggestions.push({ kind: "date", label: "今日修订", version: `${todayBase}${revSep}${seq}` });
+  }
+  if (best.numbers.length >= 4) {
+    const [y, m, d, rev] = best.numbers;
+    const revSep = sep === "" ? "." : sep;
+    const nextRev = `${prefix}${y}${sep}${String(m).padStart(2, "0")}${sep}${String(d).padStart(2, "0")}${revSep}${rev + 1n}`;
+    if (nextRev !== suggestions[0]?.version && !existingNames.has(nextRev)) {
+      suggestions.push({ kind: "revision", label: "递增修订", version: nextRev });
+    }
+  }
+  return suggestions;
+}
+
+/**
+ * 下一个版本号候选：智能适配当前系列的实际版本规划，不局限于三段 SemVer：
+ * - 三段 SemVer（`v1.5.0`、`plugin-sdk/v0.12.0`、`pkg@1.0.0`）：提供补丁 / 次版本 / 主版本；
+ * - 两段版本（`v1.5`、`release/2.1`）：提供次版本 / 主版本；
+ * - 四段版本（`v1.2.3.4`）：提供修订 / 补丁 / 次版本；
+ * - 日期 CalVer（`2026-12-10`、`2026.12.10`、`20261210`）：提供今日日期或今日修订；
+ * - 单段递增号（`v5`、`r42`、`build-108`）：提供下一递增号。
+ * 若传入 `series`，只基于该系列内的标签计算建议并保留其系列前缀与分隔符。
+ */
+export function suggestNextVersions(
+  tags: readonly Pick<TagRecord, "name">[],
+  options: { series?: string | null; now?: Date } = {},
+): VersionSuggestion[] {
+  const { series = null, now = new Date() } = options;
+  const scoped = series === null ? tags : tags.filter((tag) => parseTagIdentity(tag.name).series === series);
+  const existingNames = new Set(tags.map((tag) => tag.name));
+
+  // 当未指定系列且仓库存在多个系列时，优先采用根系列（无前缀）；根系列为空则回退全量
+  const identities = scoped.map((tag) => parseTagIdentity(tag.name));
+  const pool =
+    series === null && identities.some((item) => item.series === "")
+      ? identities.filter((item) => item.series === "")
+      : identities;
+
+  // 统计稳定版（非预发布）各形态，优先采用主流版本规划（三段 SemVer 优先于其他杂项，除非该系列本身以其他形态为主）
+  const stable = pool.filter((item) => item.scheme !== "other" && item.prerelease === null);
+  if (stable.length === 0) return [];
+
+  const counts = new Map<TagVersionScheme, number>();
+  for (const item of stable) counts.set(item.scheme, (counts.get(item.scheme) ?? 0) + 1);
+  // 形态优先级：数量最多优先；数量相同时 semver3 > calver > version2 > version4 > counter
+  const priority: Record<TagVersionScheme, number> = {
+    semver3: 5,
+    calver: 4,
+    version2: 3,
+    version4: 2,
+    counter: 1,
+    other: 0,
+  };
+  let targetScheme: TagVersionScheme = "semver3";
+  let bestScore = -1;
+  for (const [scheme, count] of counts) {
+    const score = count * 10 + priority[scheme];
+    if (score > bestScore) {
+      bestScore = score;
+      targetScheme = scheme;
+    }
+  }
+
+  let best: TagIdentity | null = null;
+  for (const item of stable) {
+    if (item.scheme !== targetScheme) continue;
+    if (!best || compareParts(item.numbers, best.numbers) > 0) best = item;
+  }
+  if (!best) return [];
+
+  const prefix = formatPrefix(best);
+  if (targetScheme === "semver3") {
+    const [major, minor, patch] = best.numbers;
+    return [
+      { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}` },
+      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0` },
+      { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0.0` },
+    ];
+  }
+  if (targetScheme === "version2") {
+    const [major, minor] = best.numbers;
+    return [
+      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}` },
+      { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0` },
+    ];
+  }
+  if (targetScheme === "version4") {
+    const [major, minor, patch, rev] = best.numbers;
+    return [
+      { kind: "revision", label: "修订", version: `${prefix}${major}.${minor}.${patch}.${rev + 1n}` },
+      { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}.0` },
+      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0.0` },
+    ];
+  }
+  if (targetScheme === "calver") {
+    return suggestForCalver(best, existingNames, now);
+  }
+  if (targetScheme === "counter") {
+    const [num] = best.numbers;
+    return [{ kind: "next", label: "下一版本", version: `${prefix}${num + 1n}` }];
+  }
+  return [];
+}
+
+/**
+ * 下一个版本号建议：
+ * 优先在形如 `v?X.Y.Z` 的标准三段标签里取版本最高者末位加 1（保持对既有调用方与语义的稳定兼容）；
+ * 当仓库采用多前缀系列或非三段版本规划（两段、四段、CalVer、递增号）时，可配合 `suggestNextVersions` 给出对应建议。
+ */
+export function suggestNextVersion(tags: readonly Pick<TagRecord, "name">[]): string | null {
   let best: { prefix: string; parts: [bigint, bigint, bigint] } | null = null;
   for (const tag of tags) {
-    const match = VERSION_PATTERN.exec(tag.name);
+    const match = STRICT_SEMVER3_PATTERN.exec(tag.name);
     if (!match) continue;
     const parts: [bigint, bigint, bigint] = [BigInt(match[2]), BigInt(match[3]), BigInt(match[4])];
     if (!best || compareParts(parts, best.parts) > 0) best = { prefix: match[1], parts };
   }
-  if (!best) return [];
+  if (!best) return null;
   const [major, minor, patch] = best.parts;
-  const { prefix } = best;
-  return [
-    { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}` },
-    { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0` },
-    { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0.0` },
-  ];
-}
-
-/**
- * 下一个版本号建议：在形如 v?X.Y.Z 的标签里取版本最高者，末位加 1，保留 v 前缀。
- * 版本相同时取列表中靠前的一个；没有可识别的版本号时返回 null。
- */
-export function suggestNextVersion(tags: readonly Pick<TagRecord, "name">[]): string | null {
-  return suggestNextVersions(tags)[0]?.version ?? null;
-}
-
-function compareParts(a: readonly bigint[], b: readonly bigint[]): number {
-  for (let index = 0; index < a.length; index += 1) {
-    if (a[index] !== b[index]) return a[index] > b[index] ? 1 : -1;
-  }
-  return 0;
+  return `${best.prefix}${major}.${minor}.${patch + 1n}`;
 }
 
 /**
@@ -124,13 +408,27 @@ export function sortTags<T extends Pick<TagRecord, "createdAt" | "taggedAt">>(
 }
 
 /**
- * 上一个标签：在当前排序下的标签列表中取当前标签紧邻的下一项。
- * 当前标签是最后一项或不在列表中时返回 null（变更区显示「自仓库起点」）。
+ * 上一个标签（同系列感知）：
+ * - 在当前排序下的标签列表中，优先在**同一命名空间/系列**中寻找紧邻的上一标签，避免 Monorepo 中
+ *   `v1.5.0` 误与子包 `plugin-sdk/v0.12.0` 对比；
+ * - 若当前标签是正式版（非预发布），在同系列中优先对齐上一个正式版（跳过同系列更早的 `-rc`/`-beta` 预发布）；
+ *   若后面没有正式版，再回退到同系列紧邻的标签；
+ * - 当前标签是该系列中最早的标签或不在列表中时返回 null（变更区显示「自仓库起点」）。
  */
 export function previousTag<T extends Pick<TagRecord, "name">>(tags: readonly T[], name: string): T | null {
   const index = tags.findIndex((tag) => tag.name === name);
   if (index < 0) return null;
-  return tags[index + 1] ?? null;
+  const current = parseTagIdentity(name);
+  let fallbackSameSeries: T | null = null;
+  for (let i = index + 1; i < tags.length; i += 1) {
+    const candidate = tags[i];
+    const parsed = parseTagIdentity(candidate.name);
+    if (parsed.series !== current.series) continue;
+    if (!fallbackSameSeries) fallbackSameSeries = candidate;
+    if (current.prerelease === null && parsed.prerelease !== null) continue;
+    return candidate;
+  }
+  return fallbackSameSeries;
 }
 
 /** 标签类型：只认后端给出的 annotated 字段，缺失时为 unknown。 */
@@ -138,6 +436,47 @@ export function tagKind(tag: Pick<TagRecord, "annotated">): TagKind {
   if (tag.annotated === true) return "annotated";
   if (tag.annotated === false) return "lightweight";
   return "unknown";
+}
+
+/**
+ * 判断附注内容是否仅为标签名的无信息量重复（例如 `git tag -a v1.5.0 -m "v1.5.0"`、
+ * `"release v1.5.1"` 或 `"plugin-sdk v0.12.0"`），用于在列表与详情里避免噪音重复。
+ */
+export function isRedundantTagNote(tag: Pick<TagRecord, "name" | "message" | "body">): boolean {
+  const body = (tag.body ?? "").trim();
+  if (body.length > 0) return false;
+  const msg = tag.message.trim();
+  if (!msg) return true;
+  const normalizedMsg = msg.toLowerCase().replace(/^[:：\s]+|[:：\s]+$/g, "");
+  const normalizedName = tag.name.toLowerCase();
+  if (normalizedMsg === normalizedName) return true;
+  const parsed = parseTagIdentity(tag.name);
+  const shortLower = parsed.shortName.toLowerCase();
+  if (normalizedMsg === shortLower) return true;
+  if (parsed.series && normalizedMsg === `${parsed.series.toLowerCase()} ${shortLower}`) return true;
+  if (normalizedMsg === `release ${normalizedName}` || normalizedMsg === `release ${shortLower}`) return true;
+  if (normalizedMsg === `tag ${normalizedName}` || normalizedMsg === `version ${normalizedName}`) return true;
+  return false;
+}
+
+/** 标签在列表中展示的有效副标题：附注有实质内容时展示附注，否则优先展示提交标题。 */
+export function tagRowSummary(tag: Pick<TagRecord, "name" | "annotated" | "message" | "body" | "commitSubject">): {
+  text: string;
+  isCommit: boolean;
+} {
+  const kind = tagKind(tag);
+  if (kind === "annotated") {
+    if (!isRedundantTagNote(tag)) return { text: tag.message.trim(), isCommit: false };
+    if (tag.commitSubject) return { text: tag.commitSubject, isCommit: true };
+    return { text: tag.message.trim(), isCommit: false };
+  }
+  if (kind === "lightweight") {
+    return { text: tag.commitSubject || "", isCommit: true };
+  }
+  if (tag.commitSubject && isRedundantTagNote(tag)) {
+    return { text: tag.commitSubject, isCommit: true };
+  }
+  return { text: tag.message.trim() || tag.commitSubject || "", isCommit: !tag.message.trim() && Boolean(tag.commitSubject) };
 }
 
 /** 标签相对远程的状态；remoteTags 为 null 表示远程状态未知。 */
@@ -175,4 +514,83 @@ export function filterCounts(
     else if (state === "diverged") diverged += 1;
   }
   return { all: tags.length, unpushed, diverged };
+}
+
+const MERGE_COMMIT_PATTERN = /^Merge (?:pull request|branch|remote-tracking branch|tag)\b/i;
+const CONVENTIONAL_PATTERN = /^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/;
+
+/** 判断是否为常见自动合并提交（如 Merge pull request / Merge branch）。 */
+export function isMergeCommitSummary(summary: string): boolean {
+  return MERGE_COMMIT_PATTERN.test(summary.trim());
+}
+
+/** 将提交列表按 Conventional Commits 类型分组，方便发布审阅与生成变更日志。 */
+export function groupCommitsByType(commits: readonly HistoryCommit[]): CommitTypeGroup[] {
+  const buckets: Record<CommitTypeGroup["id"], HistoryCommit[]> = {
+    breaking: [],
+    feat: [],
+    fix: [],
+    perf: [],
+    docs: [],
+    chore: [],
+    other: [],
+  };
+  for (const commit of commits) {
+    const match = CONVENTIONAL_PATTERN.exec(commit.summary.trim());
+    if (!match) {
+      buckets.other.push(commit);
+      continue;
+    }
+    const type = match[1].toLowerCase();
+    const breaking = Boolean(match[3]);
+    if (breaking) {
+      buckets.breaking.push(commit);
+    } else if (type === "feat") {
+      buckets.feat.push(commit);
+    } else if (type === "fix" || type === "revert") {
+      buckets.fix.push(commit);
+    } else if (type === "perf" || type === "refactor") {
+      buckets.perf.push(commit);
+    } else if (type === "docs") {
+      buckets.docs.push(commit);
+    } else if (type === "chore" || type === "build" || type === "ci" || type === "test" || type === "style") {
+      buckets.chore.push(commit);
+    } else {
+      buckets.other.push(commit);
+    }
+  }
+  const meta: { id: CommitTypeGroup["id"]; label: string }[] = [
+    { id: "breaking", label: "破坏性变更" },
+    { id: "feat", label: "新功能" },
+    { id: "fix", label: "问题修复" },
+    { id: "perf", label: "性能与重构" },
+    { id: "docs", label: "文档" },
+    { id: "chore", label: "工程与维护" },
+    { id: "other", label: "其他提交" },
+  ];
+  return meta.filter((item) => buckets[item.id].length > 0).map((item) => ({ ...item, commits: buckets[item.id] }));
+}
+
+/** 生成简洁的 Markdown 变更日志，便于直接粘贴为 Release Notes。 */
+export function formatChangelogMarkdown(
+  commits: readonly HistoryCommit[],
+  title: string,
+  grouped = true,
+): string {
+  const lines: string[] = [`## ${title}`, ""];
+  if (grouped) {
+    for (const group of groupCommitsByType(commits)) {
+      lines.push(`### ${group.label} (${group.commits.length})`);
+      for (const commit of group.commits) {
+        lines.push(`- ${commit.summary} (\`${commit.oid.slice(0, 7)}\`)`);
+      }
+      lines.push("");
+    }
+  } else {
+    for (const commit of commits) {
+      lines.push(`- ${commit.summary} (\`${commit.oid.slice(0, 7)}\`)`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trimEnd();
 }

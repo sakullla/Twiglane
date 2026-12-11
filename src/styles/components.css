@@ -1790,6 +1790,21 @@ label.list-row .checkbox { margin-top: 2px; }
 .tag-filter-pill.has-alert .tfp-num { padding: 0 4px; border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); }
 .tag-filter-pill[data-tag-filter="diverged"].has-alert .tfp-num { background: var(--danger-soft); color: var(--danger-text); }
 
+/* 多系列（Monorepo 命名空间）轻量筛选条：仅在存在 ≥2 个系列时出现 */
+.tag-series-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); padding: 0 var(--space-8) var(--space-8); flex: none; }
+.tag-series-chip { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-height-xs); max-width: 100%; padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: var(--transition-colors); }
+.tag-series-chip:hover { background: var(--hover); color: var(--fg); }
+.tag-series-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.tag-series-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tag-series-chip .tsc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-series-chip .tsc-num { flex: none; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--fg-subtle); }
+.tag-series-chip[aria-pressed="true"] .tsc-num { color: var(--accent-text); }
+
+.tag-head-badge, .tag-pre-badge { display: inline-flex; align-items: center; flex: none; height: var(--control-pill-sm); padding: 0 5px; border-radius: var(--radius-pill); font-family: var(--font); font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: normal; white-space: nowrap; }
+.tag-head-badge { background: var(--accent-soft); color: var(--accent-text); font-family: var(--mono); }
+.tag-pre-badge { background: var(--warning-soft); color: var(--warning-text); }
+.tag-pane-row .tpr-series { color: var(--fg-subtle); font-weight: var(--weight-normal); }
+
 .tag-remote-warn { color: var(--warning-text); }
 .tag-batch { display: flex; align-items: center; gap: var(--space-6); padding: 0 var(--space-8) var(--space-8); font-size: var(--text-xs); color: var(--fg-muted); flex: none; }
 .tag-batch-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); flex: 1; min-width: 0; height: var(--control-height-sm); padding: 0 10px; border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: var(--transition-colors); }
@@ -1862,9 +1877,43 @@ label.list-row .checkbox { margin-top: 2px; }
 .tag-note { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-6); padding: var(--space-8) var(--space-12); border-radius: var(--radius-sm); background: var(--surface); border-left: 3px solid var(--accent); min-width: 0; }
 .tag-message { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); font-size: var(--text-sm); line-height: var(--leading-relaxed); }
 
-/* 变更区：紧凑一体化顶栏 + 清晰列表 */
+/* 变更区：紧凑一体化顶栏 + 基准切换器 + 类型分组提交列表 */
 .tag-section-title { margin: 0; display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--fg); }
-.tag-range-basis { display: inline-flex; align-items: center; padding: 1px var(--space-6); border-radius: var(--radius-xs); background: var(--surface-3); color: var(--fg); font-family: var(--mono); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.tag-range-basis { display: inline-flex; align-items: center; gap: 3px; padding: 1px var(--space-6); border-radius: var(--radius-xs); background: var(--surface-3); color: var(--fg); font-family: var(--mono); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.tag-range-basis.interactive { height: var(--control-height-xs); padding: 0 var(--space-6); border: 1px solid var(--control-border); border-radius: var(--radius-sm); background: var(--surface); cursor: pointer; transition: var(--transition-colors); }
+.tag-range-basis.interactive:hover { border-color: var(--control-border-hover); color: var(--accent-text); }
+.tag-range-basis.interactive.custom { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+.tag-range-basis.interactive:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tag-base-reset { height: var(--control-height-xs); padding: 0 var(--space-6); border-radius: var(--radius-sm); background: transparent; color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: var(--transition-colors); }
+.tag-base-reset:hover { background: var(--accent-soft); }
+.tag-base-reset:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tag-base-list { display: flex; flex-direction: column; gap: var(--space-2); }
+.tag-base-group-title { padding: var(--space-6) var(--space-8) var(--space-2); font-size: var(--text-xs); font-weight: var(--weight-semibold); color: var(--fg-subtle); }
+.tag-base-option { display: flex; align-items: center; gap: var(--space-8); width: 100%; padding: var(--space-6) var(--space-8); border-radius: var(--radius-sm); text-align: left; }
+.tag-base-option > .icon { flex: none; color: var(--fg-subtle); }
+.tag-base-option .tbo-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tag-base-option strong { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-base-option small { font-size: var(--text-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-commits-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); padding: var(--space-6) var(--space-12) var(--space-4); border-bottom: 1px solid var(--border); background: var(--surface); }
+.tag-commits-toolbar .spacer { flex: 1; }
+.tag-commits-view { display: inline-flex; align-items: center; gap: var(--space-2); }
+.tag-sub-chip { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-height-xs); padding: 0 var(--space-8); border-radius: var(--radius-sm); background: transparent; color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); cursor: pointer; transition: var(--transition-colors); }
+.tag-sub-chip:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.tag-sub-chip[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.tag-sub-chip:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
+.tag-sub-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.tag-sub-chip .tag-copied { color: var(--success-text); }
+.tag-commit-groups { display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-8) var(--space-6); }
+.tag-commit-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.tag-commit-group .tag-commit-list { padding: 0; }
+.tcg-head { display: flex; align-items: center; gap: var(--space-6); padding: 0 var(--space-8); }
+.tcg-badge { display: inline-flex; align-items: center; height: var(--control-pill); padding: 0 var(--space-8); border-radius: var(--radius-pill); font-size: var(--text-xs); font-weight: var(--weight-semibold); background: var(--surface-3); color: var(--fg-muted); }
+.tcg-badge.breaking { background: var(--danger-soft); color: var(--danger-text); }
+.tcg-badge.feat { background: var(--accent-soft); color: var(--accent-text); }
+.tcg-badge.fix { background: var(--success-soft); color: var(--success-text); }
+.tcg-badge.perf { background: var(--info-soft); color: var(--info-text); }
+.tcg-badge.docs { background: var(--purple-soft); color: var(--purple); }
+.tcg-count { font-family: var(--mono); font-size: var(--text-xs); color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
 .tag-changes { flex: 1 1 auto; min-height: 260px; display: flex; flex-direction: column; border-radius: var(--radius-lg); background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); overflow: hidden; }
 .tag-changes-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-8) var(--space-12); min-height: 44px; padding: var(--space-6) var(--space-12); background: var(--surface-2); border-bottom: 1px solid var(--border); flex: none; }
 .tag-changes-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6) var(--space-12); min-width: 0; }

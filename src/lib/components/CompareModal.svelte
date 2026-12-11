@@ -3,6 +3,7 @@
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { commitFileLabel, shortOid } from "../history";
+  import { parseTagIdentity, tagRowSummary } from "../tags";
   import type { IconName } from "../icons";
   import { LatestReadQueue } from "../latest-read";
   import type {
@@ -214,6 +215,7 @@
     }
     for (const tag of tags) {
       const oid = tag.targetOid || null;
+      const summary = tagRowSummary(tag);
       items.push({
         key: `tag:${tag.name}`,
         kind: "tag",
@@ -221,7 +223,7 @@
         oid,
         current: false,
         disabledReason: oid ? null : MISSING_OID_REASON,
-        detail: tag.message || undefined,
+        detail: summary.text || undefined,
       });
     }
     return items;
@@ -371,7 +373,20 @@
     };
     pushGroup("local", "本地分支", local);
     pushGroup("remote", "远程分支", remote);
-    pushGroup("tags", "标签", tagList);
+    const counterpart = openPicker === "base" ? headRef : openPicker === "head" ? baseRef : null;
+    if (counterpart?.kind === "tag" && tagList.length > 1) {
+      const targetSeries = parseTagIdentity(counterpart.name).series;
+      const sameSeries = tagList.filter((item) => parseTagIdentity(item.name).series === targetSeries);
+      const otherSeries = tagList.filter((item) => parseTagIdentity(item.name).series !== targetSeries);
+      if (sameSeries.length > 0 && otherSeries.length > 0) {
+        pushGroup("tags-same", targetSeries ? `同系列标签（${targetSeries}）` : "同系列标签", sameSeries);
+        pushGroup("tags-other", "其他系列标签", otherSeries);
+      } else {
+        pushGroup("tags", "标签", tagList);
+      }
+    } else {
+      pushGroup("tags", "标签", tagList);
+    }
     return { groups, flat };
   });
 

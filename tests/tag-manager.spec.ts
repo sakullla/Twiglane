@@ -1605,5 +1605,83 @@ describe("标签视图（pane 布局）", () => {
       await view.rerender({ sortOrder: "time" });
       expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
     });
+
+    it("Monorepo 多系列：同系列匹配上一标签、屏蔽重复附注、支持系列筛选、基准切换与提交按类型分组", async () => {
+      const v150 = {
+        ...annotatedTag,
+        name: "v1.5.0",
+        targetOid: "5".repeat(40),
+        message: "v1.5.0",
+        commitSubject: "docs: add v1.5.0 release notes versus v1.4.1",
+        createdAt: T + 300,
+        taggedAt: T + 300,
+      };
+      const sdk012 = {
+        ...annotatedTag,
+        name: "plugin-sdk/v0.12.0",
+        targetOid: "6".repeat(40),
+        message: "plugin-sdk v0.12.0",
+        commitSubject: "feat(sdk): expose hooks",
+        createdAt: T + 200,
+        taggedAt: T + 200,
+      };
+      const v141 = {
+        ...annotatedTag,
+        name: "v1.4.1",
+        targetOid: "4".repeat(40),
+        message: "Release 1.4.1 with stability fixes",
+        commitSubject: "fix: minor patch",
+        createdAt: T + 100,
+        taggedAt: T + 100,
+      };
+      tagState.mockResolvedValue({ generation: 3, tags: [v150, sdk012, v141], snapshot: opened.snapshot });
+      tagRemoteState.mockResolvedValue([
+        { name: "v1.5.0", oid: "5".repeat(40) },
+        { name: "plugin-sdk/v0.12.0", oid: "6".repeat(40) },
+        { name: "v1.4.1", oid: "4".repeat(40) },
+      ]);
+      tagRange.mockImplementation(async (_repo, headOid, baseOid) =>
+        rangeOf(headOid, baseOid, [
+          commit("5".repeat(40), "feat(ui): new tag view"),
+          commit("8".repeat(40), "Merge pull request #233 from sakullla/develop"),
+          commit("7".repeat(40), "fix(panel): fix crash"),
+        ]),
+      );
+
+      mountPane();
+      await listReady(3);
+
+      // 1. v1.5.0 自动跳过 plugin-sdk/v0.12.0，精准与同系列 v1.4.1 对比
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
+      expect(tagRange).toHaveBeenCalledWith("/repo", "5".repeat(40), "4".repeat(40), 0, 3, 7);
+
+      // 2. 重复附注 v1.5.0 不占右栏附注块，左栏回落展示提交标题
+      expect(detail().querySelector("[data-tag-note]")).toBeNull();
+      expect(rowOf("v1.5.0").textContent).toContain("docs: add v1.5.0 release notes versus v1.4.1");
+
+      // 3. 左栏自动出现系列筛选条，可只看 plugin-sdk
+      expect(document.querySelector("[data-tag-series-bar]")).toBeTruthy();
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-series="plugin-sdk"]')!);
+      expect(optionNames()).toEqual(["plugin-sdk/v0.12.0"]);
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-series="all"]')!);
+      await fireEvent.click(rowOf("v1.5.0"));
+
+      // 4. 变更区支持按类型分组与隐藏合并提交
+      await fireEvent.click(detail().querySelector<HTMLButtonElement>('[data-commit-view="grouped"]')!);
+      expect(detail().querySelector('[data-commit-group="feat"]')).toBeTruthy();
+      expect(detail().querySelector('[data-commit-group="fix"]')).toBeTruthy();
+      await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-hide-merges]")!);
+      expect(detail().textContent).not.toContain("Merge pull request #233");
+
+      // 5. 就地切换对比基准到 plugin-sdk/v0.12.0 并可一键恢复默认
+      await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-base-picker]")!);
+      const baseList = screen.getByRole("listbox", { name: "可选对比基准" });
+      await fireEvent.click(within(baseList).getByRole("option", { name: /plugin-sdk\/v0\.12\.0/ }));
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 plugin-sdk/v0.12.0 以来"));
+      expect(tagRange).toHaveBeenLastCalledWith("/repo", "5".repeat(40), "6".repeat(40), 0, 3, 7);
+
+      await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-base-reset]")!);
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
+    });
   });
 });

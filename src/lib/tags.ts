@@ -21,11 +21,13 @@ export type TagVersionScheme = "semver3" | "version2" | "version4" | "calver" | 
 
 export interface TagIdentity {
   name: string;
-  /** 所属系列/命名空间（如 "plugin-sdk"、"@scope/pkg"、"frontend"）；无前缀根系列为 ""。 */
+  /** 所属系列/命名空间（如 "plugin-sdk"、"@scope/pkg"、"frontend" 或后缀变体 "his"）；无系列根版本为 ""。 */
   series: string;
+  /** 系列出现的位置：前缀（pkg/v1.0.0、pkg@1.0.0、pkg-1.0.0）、后缀（2.1.71-his）或无。 */
+  seriesPosition: "prefix" | "suffix" | "none";
   /** 系列与版本号之间的分隔符。 */
   separator: "/" | "@" | "-" | "";
-  /** 去掉系列前缀后的短名（如 "v0.12.0"、"1.2"、"2026-12-10"）。 */
+  /** 去掉系列前缀或后缀后的短名（如 "v0.12.0"、"2.1.71"、"2026-12-10"）。 */
   shortName: string;
   scheme: TagVersionScheme;
   /** 版本前的字母前缀（如 "v"、"V"、"r" 或 ""）。 */
@@ -96,24 +98,54 @@ const COUNTER_PATTERN = /^([vVrR]?)(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const VERSION_LIKE_HEAD = /^[vVrR]?\d+(?:[._]\d+)*$/;
 const HYPHEN_PREFIX_PATTERN = /^([A-Za-z][A-Za-z0-9._-]*?)-((?:[vVrR]?\d+(?:[.-]\d+)*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
 const AT_PREFIX_PATTERN = /^(.+)@([vVrR]?\d.*)$/;
+/** 常见 SemVer 预发布后缀（如 rc.1、beta.2、alpha、canary.1、snapshot、纯数字 0/1 等）。 */
+const PRERELEASE_SUFFIX_PATTERN =
+  /^(?:(?:alpha|beta|rc|pre|preview|dev|next|canary|nightly|snapshot|insiders?|exp(?:erimental)?|stage|staging|test|draft|wip)(?:[._-]?\d[\w.-]*|[._-][0-9A-Za-z.-]+)?|\d+(?:\.[0-9A-Za-z.-]+)?)$/i;
+/** 排除 git describe 风格的短提交哈希后缀（如 -g1a2b3c4）。 */
+const GIT_DESCRIBE_HASH_PATTERN = /^g[0-9a-f]{7,}$/i;
+/** 后缀型产品/渠道系列（如 2.1.71-his、2.0.82-hiselectron、1.1.19-hisapp、1.0.0-linux-arm64）。 */
+const SUFFIX_SERIES_PATTERN = /^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*$/;
+const SUFFIX_FLAVOR_WITH_PRE_PATTERN = /^([A-Za-z][A-Za-z0-9_]*)[.-]([0-9A-Za-z.-]+)$/;
 
-function splitSeries(name: string): { series: string; separator: "/" | "@" | "-" | ""; shortName: string } {
+function splitSuffixSeries(rawSuffix: string): { series: string; prerelease: string | null } | null {
+  if (PRERELEASE_SUFFIX_PATTERN.test(rawSuffix) || GIT_DESCRIBE_HASH_PATTERN.test(rawSuffix)) {
+    return null;
+  }
+  const combined = SUFFIX_FLAVOR_WITH_PRE_PATTERN.exec(rawSuffix);
+  if (combined) {
+    const [, flavor, rest] = combined;
+    if (!PRERELEASE_SUFFIX_PATTERN.test(flavor) && !GIT_DESCRIBE_HASH_PATTERN.test(flavor) && PRERELEASE_SUFFIX_PATTERN.test(rest)) {
+      return { series: flavor, prerelease: rest };
+    }
+  }
+  if (SUFFIX_SERIES_PATTERN.test(rawSuffix)) {
+    return { series: rawSuffix, prerelease: null };
+  }
+  return null;
+}
+
+function splitSeries(name: string): {
+  series: string;
+  seriesPosition: "prefix" | "none";
+  separator: "/" | "@" | "-" | "";
+  shortName: string;
+} {
   // 1. Changesets / npm 包风格：@scope/pkg@1.2.0 或 web@2.1.0（需先于 '/' 判断，避免 @scope/pkg@1.2.0 误按 '/' 切开）
   const atMatch = AT_PREFIX_PATTERN.exec(name);
   if (atMatch) {
-    return { series: atMatch[1], separator: "@", shortName: atMatch[2] };
+    return { series: atMatch[1], seriesPosition: "prefix", separator: "@", shortName: atMatch[2] };
   }
   // 2. 路径命名空间风格：plugin-sdk/v0.12.0、apps/web/2026-12-10、release/1.2
   const slash = name.lastIndexOf("/");
   if (slash > 0 && slash < name.length - 1) {
-    return { series: name.slice(0, slash), separator: "/", shortName: name.slice(slash + 1) };
+    return { series: name.slice(0, slash), seriesPosition: "prefix", separator: "/", shortName: name.slice(slash + 1) };
   }
   // 3. 连字符前缀风格：frontend-v1.2.0、build-108、release-2026-12-10（排除 v1.5.0-rc.1 等版本号本身带连字符的情况）
   const hyphenMatch = HYPHEN_PREFIX_PATTERN.exec(name);
   if (hyphenMatch && !VERSION_LIKE_HEAD.test(hyphenMatch[1])) {
-    return { series: hyphenMatch[1], separator: "-", shortName: hyphenMatch[2] };
+    return { series: hyphenMatch[1], seriesPosition: "prefix", separator: "-", shortName: hyphenMatch[2] };
   }
-  return { series: "", separator: "", shortName: name };
+  return { series: "", seriesPosition: "none", separator: "", shortName: name };
 }
 
 function parseShortVersion(shortName: string): Pick<TagIdentity, "scheme" | "versionPrefix" | "numbers" | "prerelease" | "dateSeparator"> {
@@ -187,14 +219,32 @@ function parseShortVersion(shortName: string): Pick<TagIdentity, "scheme" | "ver
 
 /**
  * 解析标签的命名空间（系列）与版本规划形态：
- * 同时支持三段 SemVer、两段/四段版本、CalVer 日期型、单段递增号，以及 Monorepo 前缀（`/`、`@`、`-`）。
+ * 同时支持三段 SemVer、两段/四段版本、CalVer 日期型、单段递增号，
+ * 以及前缀系列（`/`、`@`、`-`）和后缀变体系列（如 `2.1.71-his`、`2.0.82-hiselectron`、`1.1.19-hisapp`）。
+ * 只有常见预发布标识（`rc`/`beta`/`alpha`/`canary`/`next`/`dev`/`preview`/`snapshot` 等）才标记为预发布。
  */
 export function parseTagIdentity(name: string): TagIdentity {
-  const { series, separator, shortName } = splitSeries(name);
+  const { series, seriesPosition, separator, shortName } = splitSeries(name);
   const version = parseShortVersion(shortName);
+  if (seriesPosition === "none" && version.scheme !== "other" && version.prerelease !== null) {
+    const suffixSeries = splitSuffixSeries(version.prerelease);
+    if (suffixSeries) {
+      const stripped = shortName.slice(0, shortName.length - version.prerelease.length - 1);
+      return {
+        name,
+        series: suffixSeries.series,
+        seriesPosition: "suffix",
+        separator: "-",
+        shortName: suffixSeries.prerelease ? `${stripped}-${suffixSeries.prerelease}` : stripped,
+        ...version,
+        prerelease: suffixSeries.prerelease,
+      };
+    }
+  }
   return {
     name,
     series,
+    seriesPosition,
     separator,
     shortName,
     ...version,
@@ -226,8 +276,14 @@ export function tagSeriesList(tags: readonly Pick<TagRecord, "name">[]): TagSeri
 
 const STRICT_SEMVER3_PATTERN = /^(v?)(\d+)\.(\d+)\.(\d+)$/;
 
-function formatPrefix(identity: Pick<TagIdentity, "series" | "separator" | "versionPrefix">): string {
-  return `${identity.series}${identity.separator}${identity.versionPrefix}`;
+function formatVersion(
+  identity: Pick<TagIdentity, "series" | "seriesPosition" | "separator" | "versionPrefix">,
+  core: string,
+): string {
+  if (identity.series && identity.seriesPosition === "suffix") {
+    return `${identity.versionPrefix}${core}${identity.separator}${identity.series}`;
+  }
+  return `${identity.series}${identity.separator}${identity.versionPrefix}${core}`;
 }
 
 function compareParts(a: readonly bigint[], b: readonly bigint[]): number {
@@ -245,21 +301,21 @@ function suggestForCalver(best: TagIdentity, existingNames: Set<string>, now: Da
   const year = String(now.getFullYear());
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const day = String(now.getDate()).padStart(2, "0");
-  const prefix = formatPrefix(best);
-  const todayBase = `${prefix}${year}${sep}${month}${sep}${day}`;
+  const todayCore = `${year}${sep}${month}${sep}${day}`;
+  const todayBase = formatVersion(best, todayCore);
   const suggestions: VersionSuggestion[] = [];
   if (!existingNames.has(todayBase)) {
     suggestions.push({ kind: "date", label: "今日日期", version: todayBase });
   } else {
     const revSep = sep === "" ? "." : sep;
     let seq = 1;
-    while (existingNames.has(`${todayBase}${revSep}${seq}`)) seq += 1;
-    suggestions.push({ kind: "date", label: "今日修订", version: `${todayBase}${revSep}${seq}` });
+    while (existingNames.has(formatVersion(best, `${todayCore}${revSep}${seq}`))) seq += 1;
+    suggestions.push({ kind: "date", label: "今日修订", version: formatVersion(best, `${todayCore}${revSep}${seq}`) });
   }
   if (best.numbers.length >= 4) {
     const [y, m, d, rev] = best.numbers;
     const revSep = sep === "" ? "." : sep;
-    const nextRev = `${prefix}${y}${sep}${String(m).padStart(2, "0")}${sep}${String(d).padStart(2, "0")}${revSep}${rev + 1n}`;
+    const nextRev = formatVersion(best, `${y}${sep}${String(m).padStart(2, "0")}${sep}${String(d).padStart(2, "0")}${revSep}${rev + 1n}`);
     if (nextRev !== suggestions[0]?.version && !existingNames.has(nextRev)) {
       suggestions.push({ kind: "revision", label: "递增修订", version: nextRev });
     }
@@ -323,28 +379,27 @@ export function suggestNextVersions(
   }
   if (!best) return [];
 
-  const prefix = formatPrefix(best);
   if (targetScheme === "semver3") {
     const [major, minor, patch] = best.numbers;
     return [
-      { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}` },
-      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0` },
-      { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0.0` },
+      { kind: "patch", label: "补丁", version: formatVersion(best, `${major}.${minor}.${patch + 1n}`) },
+      { kind: "minor", label: "次版本", version: formatVersion(best, `${major}.${minor + 1n}.0`) },
+      { kind: "major", label: "主版本", version: formatVersion(best, `${major + 1n}.0.0`) },
     ];
   }
   if (targetScheme === "version2") {
     const [major, minor] = best.numbers;
     return [
-      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}` },
-      { kind: "major", label: "主版本", version: `${prefix}${major + 1n}.0` },
+      { kind: "minor", label: "次版本", version: formatVersion(best, `${major}.${minor + 1n}`) },
+      { kind: "major", label: "主版本", version: formatVersion(best, `${major + 1n}.0`) },
     ];
   }
   if (targetScheme === "version4") {
     const [major, minor, patch, rev] = best.numbers;
     return [
-      { kind: "revision", label: "修订", version: `${prefix}${major}.${minor}.${patch}.${rev + 1n}` },
-      { kind: "patch", label: "补丁", version: `${prefix}${major}.${minor}.${patch + 1n}.0` },
-      { kind: "minor", label: "次版本", version: `${prefix}${major}.${minor + 1n}.0.0` },
+      { kind: "revision", label: "修订", version: formatVersion(best, `${major}.${minor}.${patch}.${rev + 1n}`) },
+      { kind: "patch", label: "补丁", version: formatVersion(best, `${major}.${minor}.${patch + 1n}.0`) },
+      { kind: "minor", label: "次版本", version: formatVersion(best, `${major}.${minor + 1n}.0.0`) },
     ];
   }
   if (targetScheme === "calver") {
@@ -352,7 +407,7 @@ export function suggestNextVersions(
   }
   if (targetScheme === "counter") {
     const [num] = best.numbers;
-    return [{ kind: "next", label: "下一版本", version: `${prefix}${num + 1n}` }];
+    return [{ kind: "next", label: "下一版本", version: formatVersion(best, `${num + 1n}`) }];
   }
   return [];
 }

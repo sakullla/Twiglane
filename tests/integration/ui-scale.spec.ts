@@ -238,8 +238,10 @@ describe("大仓库的有界读取和渲染", () => {
       await waitFor(() => expect(api.repositoryFileContent).toHaveBeenCalledTimes(1));
       await tick();
       expect(container.querySelectorAll("[data-file-line]").length).toBeLessThan(120);
-      const more = await screen.findByRole("button", { name: /继续读取后续内容/ });
-      await fireEvent.click(more);
+      expect(screen.queryByRole("button", { name: /继续读取后续内容/ })).toBeNull();
+      const scroller = container.querySelector<HTMLElement>(".file-code")!;
+      scroller.scrollTop = 1_000_000;
+      await fireEvent.wheel(scroller, { deltaY: 40 });
       await waitFor(() => expect(api.repositoryFileContent).toHaveBeenLastCalledWith(opened.summary.path, "src/gen/long.ts", 1000, undefined, opened.generation, 1));
     } finally {
       height.mockRestore();

@@ -170,7 +170,7 @@
   let submoduleByPath = $derived(submoduleMap(submodules));
 
   /** 缩进宽度：与 components.css 的缩进引导线周期一致。 */
-  const INDENT = 14;
+  const INDENT = 12;
 
   let scrollTop = $state(0);
   let viewport = $state(0);
@@ -1059,6 +1059,7 @@
         {@const isFile = !row.expandable && !row.segment && row.kind === "file"}
         <div
           class="file-tree-row"
+          class:dir={row.expandable || row.segment}
           class:segment={row.segment}
           class:ignored={row.ignored}
           class:deleted={row.deleted}
@@ -1111,7 +1112,7 @@
               <Icon name="chevron-right" size={12} />
             </button>
           {:else}
-            <span class="tree-chevron" aria-hidden="true"></span>
+            <span class="tree-chevron leaf" aria-hidden="true"></span>
           {/if}
           <span class={`tree-icon ${isFile ? `ft-${fileTone(row.path)}` : row.expandable || row.segment ? "ft-dir" : "ft-plain"}`}>
             <Icon name={rowIcon(row)} size={14} />

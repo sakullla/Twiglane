@@ -143,7 +143,7 @@
   /** 与 components.css 的 --code-row-height 同步：虚拟窗口按它算，行号与代码同高。 */
   let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
   /** 距离已读末尾不足这么多行时自动续读：滚动到底之前就把下一页接上。 */
-  const PREFETCH_ROWS = 40;
+  const PREFETCH_ROWS = 60;
   /** 向前续读一次取多少行（与后端默认页大小一致）；读到空页时也按它往回退。 */
   const PAGE_LINES = 500;
   /** 换行模式下不做虚拟化：超过这个行数只提示，不把整份文件排进 DOM。 */
@@ -160,6 +160,8 @@
   let wrap = $state(false);
   let view = $state<"source" | "image">("source");
   let hitLine = $state<number | null>(null);
+  let activeLine = $state<number | null>(null);
+  let headWidth = $state(0);
   /**
    * ⌘/Ctrl A 只选这个文件的正文。代码区是虚拟滚动的，屏幕外的行不在 DOM 里，浏览器原生全选
    * 只会选中可见的几十行（并且会连同整个窗口一起选中）；这里改成「整份已读内容」的选中态，
@@ -254,22 +256,25 @@
   );
   let crumbPicker = $state<{ anchor: HTMLElement; directory: string; current: string } | null>(null);
   /**
-   * 深层目录（Java 包路径常有十几层）全部挤在一行时每段只剩一两个字母，哪段都读不出。
-   * 超过 4 段时只留第一段与最后两段，中间收成「…」，点它展开全部；换文件后重新收起。
+   * 深层目录（Java 包路径常有十几层）按头部实际可用宽度自适应折叠：
+   * 宽窗格尽量展示更多层级，中等窗格保留首段与末两段，窄窗格只留首段与直接父目录，
+   * 避免出现「serv… / i…」这种无意义的单字截断；点「…」可展开全部，换文件后重新收起。
    */
-  const CRUMB_KEEP_TAIL = 2;
+  let crumbKeepTail = $derived(headWidth >= 960 ? 4 : headWidth > 0 && headWidth < 720 ? 1 : 2);
   let crumbsExpanded = $state(false);
-  let crumbsFolded = $derived(!crumbsExpanded && crumbs.length > CRUMB_KEEP_TAIL + 2);
+  let crumbsFolded = $derived(!crumbsExpanded && crumbs.length > crumbKeepTail + 2);
   let shownCrumbs = $derived(
     crumbsFolded
       ? [
           { ...crumbs[0], fold: false },
           { name: "…", path: "\0fold", parent: "", fold: true },
-          ...crumbs.slice(-CRUMB_KEEP_TAIL).map((crumb) => ({ ...crumb, fold: false })),
+          ...crumbs.slice(-crumbKeepTail).map((crumb) => ({ ...crumb, fold: false })),
         ]
       : crumbs.map((crumb) => ({ ...crumb, fold: false })),
   );
-  let foldedPath = $derived(crumbsFolded ? crumbs.slice(1, -CRUMB_KEEP_TAIL).map((crumb) => crumb.name).join("/") : "");
+  let foldedPath = $derived(crumbsFolded ? crumbs.slice(1, -crumbKeepTail).map((crumb) => crumb.name).join("/") : "");
+  let maxLineNumber = $derived(pageOffset + lines.length);
+  let wideGutter = $derived(maxLineNumber >= 10_000);
   $effect(() => {
     void path;
     untrack(() => {
@@ -459,6 +464,7 @@
     hasMore = false;
     error = null;
     hitLine = null;
+    activeLine = null;
     searchResult = null;
     searchError = null;
     searchQuery = "";
@@ -467,6 +473,19 @@
     view = "source";
     scrollTop = 0;
     if (scroller) scroller.scrollTop = 0;
+  }
+
+  function toggleLineMark(no: number): void {
+    activeLine = activeLine === no ? null : no;
+    if (!searchOpen) hitLine = null;
+  }
+
+  function onCodePointerDown(event: PointerEvent): void {
+    if (allSelected) allSelected = false;
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(".ln")) return;
+    if (!searchOpen && hitLine !== null) hitLine = null;
   }
 
   let serial = 0;
@@ -1381,7 +1400,7 @@
   }}
 >
   {#if path && parts}
-    <header class="diff-toolbar file-head">
+    <header class="diff-toolbar file-head" bind:clientWidth={headWidth}>
       {#if nav}<FileNav {nav} steps={false} />{/if}
       <div class="file-title" title={path}>
         <span class="breadcrumb">
@@ -1569,6 +1588,7 @@
           ><Icon name="file-diff" size={13} /><span>查看改动</span></button>
         {/if}
         {#if isMarkdown && !showImage && !editing && documentMode === "preview" && headingCount > 0}
+          <span class="file-actions-sep" aria-hidden="true"></span>
           <button
             type="button"
             class="icon-btn sm"
@@ -1579,6 +1599,7 @@
           ><Icon name="list" size={14} /></button>
         {/if}
         {#if content?.kind === "text" && !showImage && !editing}
+          <span class="file-actions-sep" aria-hidden="true"></span>
           <button
             type="button"
             class="icon-btn sm"
@@ -1813,18 +1834,19 @@
       {/if}
       {#if pageOffset > 0}
         <div class="file-note" role="status">
-          <Icon name="info" size={13} />
+          {#if loadingPrevious}<span class="spinner muted" aria-hidden="true"></span>{:else}<Icon name="info" size={13} />{/if}
           <span>正在显示第 {pageOffset + 1} 行起的内容</span>
-          <span class="file-note-hint">{loadingPrevious ? "正在读取前面的内容…" : "向上滚动自动读取前面的内容"}</span>
           <button type="button" class="link-btn" onclick={() => void read(path, 0, false, generation)}>回到开头</button>
         </div>
       {/if}
       {#if wrap}
-        <div class="file-code-wrap" class:select-all={allSelected} onscroll={(event) => autoPage(event.currentTarget as HTMLElement)} onwheel={onCodeWheel} oncontextmenu={openCodeMenu} onkeydown={codeMenuKey} role="textbox" aria-readonly="true" aria-multiline="true" aria-label={`${parts.name} 内容`} tabindex="0">
+        <div class="file-code-wrap" class:wide-gutter={wideGutter} class:select-all={allSelected} onpointerdown={onCodePointerDown} onscroll={(event) => autoPage(event.currentTarget as HTMLElement)} onwheel={onCodeWheel} oncontextmenu={openCodeMenu} onkeydown={codeMenuKey} role="textbox" aria-readonly="true" aria-multiline="true" aria-label={`${parts.name} 内容`} tabindex="0">
           {#each lines as line, index (index)}
             {@const no = pageOffset + index + 1}
-            <div class="file-wrap-line" class:hit={hitLine === no} data-file-line={no}>
-              <span class="ln" aria-hidden="true">{no}</span>
+            <div class="file-wrap-line" class:hit={hitLine === no} class:active={activeLine === no} data-file-line={no}>
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <span class="ln" aria-hidden="true" title="点击高亮此行" onclick={() => toggleLineMark(no)}>{no}</span>
               <span class="code">{#each segmentsAt(index) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span>
             </div>
           {/each}
@@ -1832,7 +1854,9 @@
       {:else}
         <div
           class="diff-scroll file-code"
+          class:wide-gutter={wideGutter}
           class:select-all={allSelected}
+          onpointerdown={onCodePointerDown}
           oncontextmenu={openCodeMenu}
           onkeydown={codeMenuKey}
           role="textbox"
@@ -1854,23 +1878,18 @@
                 <div
                   class="diff-line file-line"
                   class:hit={hitLine === no}
+                  class:active={activeLine === no}
                   data-file-line={no}
                   style={`top:${absolute * rowHeight}px;height:${rowHeight}px`}
                 >
-                  <span class="ln" aria-hidden="true">{no}</span>
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <span class="ln" aria-hidden="true" title="点击高亮此行" onclick={() => toggleLineMark(no)}>{no}</span>
                   <span class="code"><span class="code-in" data-len={line.length || 1}>{#each segmentsAt(absolute) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span></span>
                 </div>
               {/each}
             </div>
           </div>
-        </div>
-      {/if}
-      {#if hasMore}
-        <div class="file-more">
-          {#if loadingMore}<span class="spinner" aria-hidden="true"></span>{/if}
-          <button type="button" class="link-btn" title={loadingMore ? "正在读取下一页" : "继续读取后面的内容"} disabled={loadingMore} onclick={() => void loadMore()}>
-            {loadingMore ? "正在读取…" : `继续读取后续内容（已显示 ${lines.length} 行）`}
-          </button>
         </div>
       {/if}
     {:else}
@@ -1908,13 +1927,21 @@
           {/if}
         </span>
         {#if content.kind === "text"}
-          <span class="file-status-item">
-            {#if pageOffset > 0 || hasMore}
-              第 {pageOffset + 1}–{pageOffset + lines.length} 行{hasMore ? " · 还有更多" : ""}
+          <button
+            type="button"
+            class="file-status-item file-status-btn"
+            title={`跳到行（${MODIFIER_LABEL} G）`}
+            onclick={() => void openGoto()}
+          >
+            {#if loadingMore}<span class="spinner muted" aria-hidden="true"></span>{/if}
+            {#if activeLine !== null}
+              第 {activeLine} 行 · {pageOffset > 0 ? `第 ${pageOffset + 1}–${pageOffset + lines.length}` : lines.length} 行
+            {:else if pageOffset > 0}
+              第 {pageOffset + 1}–{pageOffset + lines.length} 行
             {:else}
               {lines.length} 行
             {/if}
-          </span>
+          </button>
         {/if}
         <span class="spacer"></span>
         {#if content.kind === "text"}

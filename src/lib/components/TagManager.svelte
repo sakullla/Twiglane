@@ -829,14 +829,14 @@
     searchInput?.focus();
   }
 
-  function askRemoveRemote(tag: TagRecord) {
+  function askRemoveRemote(tag: TagRecord, deleteLocal = false) {
     const remoteOid = remoteTags?.get(tag.name);
     if (!remoteOid || blocked) return;
     promptOrigin = {
       focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
       scrollTop: listBox?.scrollTop ?? 0,
     };
-    alsoDeleteLocalTag = false;
+    alsoDeleteLocalTag = deleteLocal;
     confirmRemoteDelete = { tag, remoteName: remote, remoteOid };
   }
 
@@ -1082,14 +1082,24 @@
       },
     ];
     if (remoteTags?.has(tag.name)) {
-      dangerGroup.push({
-        id: "delete-remote",
-        label: `从远程删除（${remote}）…`,
-        icon: "cloud",
-        danger: true,
-        disabledReason: busyReason,
-        run: () => askRemoveRemote(tag),
-      });
+      dangerGroup.push(
+        {
+          id: "delete-remote",
+          label: `从远程删除（${remote}）…`,
+          icon: "cloud",
+          danger: true,
+          disabledReason: busyReason,
+          run: () => askRemoveRemote(tag, false),
+        },
+        {
+          id: "delete-local-and-remote",
+          label: `删除本地和远程（${remote}）…`,
+          icon: "trash",
+          danger: true,
+          disabledReason: busyReason,
+          run: () => askRemoveRemote(tag, true),
+        },
+      );
     }
 
     const entries = joinMenuGroups(inspectGroup, syncGroup, copyGroup, dangerGroup);
@@ -1345,6 +1355,7 @@
                 class="tag-series-chip"
                 data-tag-series="all"
                 aria-pressed={activeSeries === null}
+                title="按标签命名自动分组：支持前缀（如 pkg/v1.0.0、pkg@1.0.0、pkg-1.0.0）与后缀变体（如 1.0.0-his）"
                 onclick={() => (selectedSeries = null)}
               >全部系列</button>
               {#each seriesList as seriesItem (seriesItem.id)}
@@ -1353,7 +1364,7 @@
                   class="tag-series-chip"
                   data-tag-series={seriesItem.id || "__root__"}
                   aria-pressed={activeSeries === seriesItem.id}
-                  title={seriesItem.id ? `仅看 ${seriesItem.id} 系列标签` : "仅看无前缀主版本标签"}
+                  title={seriesItem.id ? `仅看 ${seriesItem.id} 系列标签（自动识别前缀或后缀系列）` : "仅看无系列前缀/后缀的主版本标签"}
                   onclick={() => (selectedSeries = seriesItem.id)}
                 >
                   <span class="tsc-name">{seriesItem.label}</span>
@@ -1445,7 +1456,7 @@
                   <span class="tpr-main">
                     <span class="tpr-line">
                       <span class="tpr-name">
-                        {#if identity.series && activeSeries === null}<span class="tpr-series">{identity.series}{identity.separator}</span>{/if}{identity.series && activeSeries === null ? identity.shortName : tag.name}
+                        {#if identity.series && activeSeries === null && identity.seriesPosition === "prefix"}<span class="tpr-series">{identity.series}{identity.separator}</span>{identity.shortName}{:else if identity.series && activeSeries === null && identity.seriesPosition === "suffix" && identity.prerelease === null}{identity.shortName}<span class="tpr-series">{identity.separator}{identity.series}</span>{:else}{tag.name}{/if}
                       </span>
                       {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 指向此标签">HEAD</span>{/if}
                       {#if identity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布：${identity.prerelease}`}>预发布</span>{/if}
@@ -1626,9 +1637,11 @@
   {#if confirmRemoteDelete}
     {@const pending = confirmRemoteDelete}
     <ConfirmDialog
-      title="删除远程标签"
+      title={alsoDeleteLocalTag ? "删除本地和远程标签" : "删除远程标签"}
       titleId="tag-delete-remote-title"
-      message={`从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}？`}
+      message={alsoDeleteLocalTag
+        ? `从本地和远程 ${pending.remoteName} 删除标签 ${pending.tag.name}？`
+        : `从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}？`}
       targets={[
         {
           icon: "cloud",
@@ -1641,7 +1654,7 @@
         { tone: "warn", text: `将从远程 ${pending.remoteName} 移除标签 ${pending.tag.name}，其他协作者也将不再看到该远程标签。` },
         { tone: "info", text: alsoDeleteLocalTag ? "已勾选同时删除本地同名标签。" : "默认仅删除远程标签，保留本地同名标签。" },
       ]}
-      confirmLabel={alsoDeleteLocalTag ? "删除远程与本地标签" : "删除远程标签"}
+      confirmLabel={alsoDeleteLocalTag ? "删除本地和远程标签" : "删除远程标签"}
       confirmIcon="trash"
       busy={writing}
       confirmBlocked={blocked && !writing ? BUSY_REASON : null}

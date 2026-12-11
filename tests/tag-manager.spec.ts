@@ -1683,5 +1683,68 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-base-reset]")!);
       await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
     });
+
+    it("菜单提供「删除本地和远程」一键入口，且后缀变体标签按系列分组且不标预发布", async () => {
+      const his71 = {
+        ...annotatedTag,
+        name: "2.1.71-his",
+        targetOid: "a".repeat(40),
+        message: "2.1.71-his",
+        commitSubject: "feat: his 71",
+        createdAt: 1_700_005_000,
+        taggedAt: 1_700_005_000,
+      };
+      const electron82 = {
+        ...annotatedTag,
+        name: "2.0.82-hiselectron",
+        targetOid: "b".repeat(40),
+        message: "2.0.82-hiselectron",
+        commitSubject: "feat: electron 82",
+        createdAt: 1_700_004_000,
+        taggedAt: 1_700_004_000,
+      };
+      const his70 = {
+        ...annotatedTag,
+        name: "2.1.70-his",
+        targetOid: "c".repeat(40),
+        message: "2.1.70-his",
+        commitSubject: "feat: his 70",
+        createdAt: 1_700_003_000,
+        taggedAt: 1_700_003_000,
+      };
+      tagState.mockResolvedValue({ generation: 3, tags: [his71, electron82, his70], snapshot: opened.snapshot });
+      tagRemoteState.mockResolvedValue([
+        { name: "2.1.71-his", oid: "a".repeat(40) },
+        { name: "2.0.82-hiselectron", oid: "b".repeat(40) },
+        { name: "2.1.70-his", oid: "c".repeat(40) },
+      ]);
+      deleteRemoteTag.mockResolvedValue({
+        generation: 4,
+        tags: [electron82, his70],
+        snapshot: { ...opened.snapshot, generation: 4 },
+      });
+
+      mountPane();
+      await listReady(3);
+
+      // 后缀变体自动归入独立系列且不误标「预发布」，文本顺序保持 2.1.71-his
+      expect(document.querySelector('[data-tag-series="his"]')).toBeTruthy();
+      expect(document.querySelector('[data-tag-series="hiselectron"]')).toBeTruthy();
+      expect(rowOf("2.1.71-his").querySelector("[data-tag-prerelease]")).toBeNull();
+      expect(rowOf("2.1.71-his").querySelector(".tpr-name")?.textContent?.trim()).toBe("2.1.71-his");
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.70-his 以来"));
+
+      // 右键菜单直接提供「删除本地和远程（origin）…」并默认勾选同时删除本地
+      await fireEvent.contextMenu(rowOf("2.1.71-his"));
+      const menu = screen.getByRole("menu", { name: "标签 2.1.71-his 的操作" });
+      await fireEvent.click(within(menu).getByRole("menuitem", { name: "删除本地和远程（origin）…" }));
+      const dialog = await screen.findByRole("dialog", { name: "删除本地和远程标签" });
+      const checkbox = dialog.querySelector<HTMLInputElement>("[data-delete-remote-tag-local]")!;
+      expect(checkbox.checked).toBe(true);
+      await fireEvent.click(within(dialog).getByRole("button", { name: "删除本地和远程标签" }));
+      await vi.waitFor(() =>
+        expect(deleteRemoteTag).toHaveBeenCalledWith("/repo", "origin", "2.1.71-his", true, true, 3, 7),
+      );
+    });
   });
 });

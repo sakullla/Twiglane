@@ -24,6 +24,7 @@ pub trait WebOpener: Send + Sync {
     fn open(&self, url: &str) -> Result<(), AppError>;
 }
 
+#[cfg(test)]
 pub(crate) fn fallback_page(
     provider: Provider,
     repo_web: &str,
@@ -31,6 +32,18 @@ pub(crate) fn fallback_page(
     target: &str,
     title: &str,
     body: &str,
+) -> Result<FallbackPage, AppError> {
+    fallback_page_with_project(provider, repo_web, source, target, title, body, None)
+}
+
+pub(crate) fn fallback_page_with_project(
+    provider: Provider,
+    repo_web: &str,
+    source: &str,
+    target: &str,
+    title: &str,
+    body: &str,
+    gitlab_project_id: Option<u64>,
 ) -> Result<FallbackPage, AppError> {
     let base = repo_web.trim_end_matches('/');
     if !base.starts_with("http://") && !base.starts_with("https://") {
@@ -49,10 +62,13 @@ pub(crate) fn fallback_page(
             encode_component(title),
             encode_component(body)
         ),
-        Provider::GitLab => format!(
-            "{base}/-/merge_requests/new?merge_request%5Bsource_branch%5D={encoded_source}&merge_request%5Btarget_branch%5D={encoded_target}&merge_request%5Btitle%5D={}&merge_request%5Bdescription%5D={}",
-            encode_component(title),
-            encode_component(body)
+        Provider::GitLab => gitlab_new_mr_url(
+            base,
+            &encoded_source,
+            &encoded_target,
+            gitlab_project_id,
+            (!title.is_empty()).then_some(title),
+            (!body.is_empty()).then_some(body),
         ),
     };
     if page.len() <= MAX_URL_BYTES {
@@ -61,7 +77,7 @@ pub(crate) fn fallback_page(
             prefilled: true,
         });
     }
-    // 超长时先去掉标题与描述，保留分支和新建表单参数。
+    // 超长时先去掉标题与描述，保留分支、项目 ID 与新建表单参数。
     let shortened = match provider {
         Provider::GitHub => format!(
             "{base}/compare/{encoded_target}...{encoded_source}?quick_pull=1"
@@ -69,8 +85,13 @@ pub(crate) fn fallback_page(
         Provider::Gitea => {
             format!("{base}/compare/{encoded_target}...{encoded_source}?expand=1")
         }
-        Provider::GitLab => format!(
-            "{base}/-/merge_requests/new?merge_request%5Bsource_branch%5D={encoded_source}&merge_request%5Btarget_branch%5D={encoded_target}"
+        Provider::GitLab => gitlab_new_mr_url(
+            base,
+            &encoded_source,
+            &encoded_target,
+            gitlab_project_id,
+            None,
+            None,
         ),
     };
     if !shortened.is_empty() && shortened.len() <= MAX_URL_BYTES {
@@ -80,6 +101,33 @@ pub(crate) fn fallback_page(
         });
     }
     Err(fallback_url_error())
+}
+
+fn gitlab_new_mr_url(
+    base: &str,
+    encoded_source: &str,
+    encoded_target: &str,
+    project_id: Option<u64>,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    let mut url = match project_id {
+        Some(id) => format!(
+            "{base}/-/merge_requests/new?merge_request%5Bsource_project_id%5D={id}&merge_request%5Bsource_branch%5D={encoded_source}&merge_request%5Btarget_project_id%5D={id}&merge_request%5Btarget_branch%5D={encoded_target}"
+        ),
+        None => format!(
+            "{base}/-/merge_requests/new?merge_request%5Bsource_branch%5D={encoded_source}&merge_request%5Btarget_branch%5D={encoded_target}"
+        ),
+    };
+    if let Some(title) = title {
+        url.push_str("&merge_request%5Btitle%5D=");
+        url.push_str(&encode_component(title));
+    }
+    if let Some(body) = body {
+        url.push_str("&merge_request%5Bdescription%5D=");
+        url.push_str(&encode_component(body));
+    }
+    url
 }
 
 fn fallback_url_error() -> AppError {

@@ -126,12 +126,16 @@ it("大文件续读释放旧页后继续使用绝对偏移，并可回到开头"
     nextOffset: offset + 500,
     hasMore: true,
   }));
-  render(FileContent, { props: props() });
+  const view = render(FileContent, { props: props() });
   await screen.findByText("row-1");
+  expect(screen.queryByRole("button", { name: /继续读取后续内容/ })).toBeNull();
+  expect(view.container.querySelector(".file-status")?.textContent).not.toContain("还有更多");
+  const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
   for (let page = 1; page <= 21; page += 1) {
-    await fireEvent.click(screen.getByTitle("继续读取后面的内容"));
+    scroller.scrollTop = 1_000_000;
+    await fireEvent.wheel(scroller, { deltaY: 40 });
     await waitFor(() => expect(repositoryFileContent.mock.calls.at(-1)?.[2]).toBe(page * 500));
-    await waitFor(() => expect(screen.getByTitle("继续读取后面的内容").hasAttribute("disabled")).toBe(false));
+    await waitFor(() => expect(view.container.querySelector(".file-status .spinner")).toBeNull());
   }
   expect(screen.getByText("正在显示第 1001 行起的内容")).toBeTruthy();
   await fireEvent.click(screen.getByRole("button", { name: "回到开头" }));
@@ -248,16 +252,38 @@ describe("代码页", () => {
     selectAll.mockRestore();
   });
 
-  it("续读从上次结束处继续，并在读完后收起入口", async () => {
+  it("续读在滚动到底部时自动从上次结束处继续，不渲染冗余提示条", async () => {
     repositoryFileContent.mockResolvedValueOnce(text({ hasMore: true, nextOffset: 3 }));
     const view = render(FileContent, { props: props() as never });
-    const more = await screen.findByRole("button", { name: /继续读取后续内容/ });
+    await screen.findByText("const value = 1;");
+    expect(screen.queryByRole("button", { name: /继续读取后续内容/ })).toBeNull();
+    expect(view.container.querySelector(".file-status")?.textContent).not.toContain("还有更多");
     repositoryFileContent.mockResolvedValueOnce(text({ offset: 3, lines: ["line-4", "line-5"], nextOffset: 5, hasMore: false }));
-    await fireEvent.click(more);
+    const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
+    scroller.scrollTop = 1000;
+    await fireEvent.wheel(scroller, { deltaY: 40 });
     await waitFor(() => expect(repositoryFileContent).toHaveBeenLastCalledWith(repoPath, "src/App.ts", 3, undefined, 4, 1));
     await waitFor(() => expect(screen.getByText("line-5")).toBeTruthy());
     expect(screen.queryByRole("button", { name: /继续读取后续内容/ })).toBeNull();
     await view.rerender(props() as never);
+  });
+
+  it("点击行号高亮当前行，点击状态栏行数可打开跳行输入", async () => {
+    repositoryFileContent.mockResolvedValueOnce(text());
+    const { container } = render(FileContent, { props: props() as never });
+    const row2 = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>('[data-file-line="2"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const ln2 = row2.querySelector<HTMLElement>(".ln")!;
+    await fireEvent.click(ln2);
+    expect(row2.classList.contains("active")).toBe(true);
+    expect(container.querySelector(".file-status")?.textContent).toContain("第 2 行 · 3 行");
+    await fireEvent.click(ln2);
+    expect(row2.classList.contains("active")).toBe(false);
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(".file-status-btn")!);
+    expect(await screen.findByLabelText("跳到行号")).toBeTruthy();
   });
 
   it("跳行按偏移重新读取，目标不在已加载页时不只滚动 DOM", async () => {
@@ -488,11 +514,12 @@ describe("真实状态与读取边界", () => {
   it("无关文件的代次变化保留已加载分页、DOM 与阅读位置", async () => {
     repositoryFileContent.mockResolvedValueOnce(text({ hasMore: true }));
     const view = render(FileContent, { props: props({ contentVersion: "unchanged" }) as never });
-    const more = await screen.findByRole("button", { name: /继续读取后续内容/ });
+    await screen.findByText("const value = 1;");
     repositoryFileContent.mockResolvedValueOnce(text({ offset: 3, lines: ["last loaded line"], nextOffset: 4 }));
-    await fireEvent.click(more);
-    await screen.findByText("last loaded line");
     const scroller = view.container.querySelector<HTMLElement>(".file-code")!;
+    scroller.scrollTop = 1000;
+    await fireEvent.wheel(scroller, { deltaY: 40 });
+    await screen.findByText("last loaded line");
     const row = view.container.querySelector('[data-file-line="1"]');
     scroller.scrollTop = 40;
     await fireEvent.scroll(scroller);
@@ -521,11 +548,13 @@ describe("真实状态与读取边界", () => {
 
   it("续读遇到文件已变时重新读取，不把两份版本拼在一起", async () => {
     repositoryFileContent.mockResolvedValueOnce(text({ version: "old", hasMore: true }));
-    render(FileContent, { props: props({ contentVersion: "old" }) as never });
-    const more = await screen.findByRole("button", { name: /继续读取后续内容/ });
+    const view = render(FileContent, { props: props({ contentVersion: "old" }) as never });
+    await screen.findByText("const value = 1;");
     repositoryFileContent.mockResolvedValueOnce(text({ version: "new", offset: 3, lines: ["new tail"] }));
     repositoryFileContent.mockResolvedValueOnce(text({ version: "new", lines: ["new complete page"] }));
-    await fireEvent.click(more);
+    const scroller = view.container.querySelector<HTMLElement>(".file-code")!;
+    scroller.scrollTop = 1000;
+    await fireEvent.wheel(scroller, { deltaY: 40 });
     await screen.findByText("new complete page");
     expect(screen.queryByText("const value = 1;")).toBeNull();
     expect(screen.queryByText("new tail")).toBeNull();

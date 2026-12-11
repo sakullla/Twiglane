@@ -354,4 +354,66 @@ describe("多系列与非三段版本识别（parseTagIdentity / previousTag / s
     expect(md).toContain("### 新功能 (1)");
     expect(md).toContain("fix(panel): fence mutations");
   });
+
+  it("识别后缀变体系列（如 2.1.71-his、2.0.82-hiselectron、1.1.19-hisapp），不误判为预发布", () => {
+    expect(parseTagIdentity("2.1.71-his")).toMatchObject({
+      series: "his",
+      seriesPosition: "suffix",
+      separator: "-",
+      shortName: "2.1.71",
+      scheme: "semver3",
+      prerelease: null,
+    });
+    expect(parseTagIdentity("2.0.82-hiselectron")).toMatchObject({
+      series: "hiselectron",
+      seriesPosition: "suffix",
+      separator: "-",
+      shortName: "2.0.82",
+      prerelease: null,
+    });
+    expect(parseTagIdentity("1.1.19-hisapp")).toMatchObject({
+      series: "hisapp",
+      seriesPosition: "suffix",
+      separator: "-",
+      shortName: "1.1.19",
+      prerelease: null,
+    });
+    expect(parseTagIdentity("2.1.71-his-rc.1")).toMatchObject({
+      series: "his",
+      seriesPosition: "suffix",
+      separator: "-",
+      prerelease: "rc.1",
+    });
+    // 真正的 SemVer 预发布与 git describe 哈希仍归属主版本
+    expect(parseTagIdentity("v1.5.0-beta.2")).toMatchObject({ series: "", seriesPosition: "none", prerelease: "beta.2" });
+    expect(parseTagIdentity("v1.5.0-g1a2b3c4")).toMatchObject({ series: "", seriesPosition: "none", prerelease: "g1a2b3c4" });
+
+    const mixed = [
+      tag("2.1.71-his"),
+      tag("2.0.82-hiselectron"),
+      tag("1.1.19-hisapp"),
+      tag("2.1.70-his"),
+      tag("2.0.81-hiselectron"),
+      tag("2.1.59"),
+    ];
+    expect(tagSeriesList(mixed)).toEqual([
+      { id: "", label: "主版本", count: 1 },
+      { id: "his", label: "his", count: 2 },
+      { id: "hiselectron", label: "hiselectron", count: 2 },
+      { id: "hisapp", label: "hisapp", count: 1 },
+    ]);
+    expect(previousTag(mixed, "2.1.71-his")?.name).toBe("2.1.70-his");
+    expect(previousTag(mixed, "2.0.82-hiselectron")?.name).toBe("2.0.81-hiselectron");
+    expect(previousTag(mixed, "1.1.19-hisapp")).toBeNull();
+    expect(suggestNextVersions(mixed, { series: "his" }).map((i) => i.version)).toEqual([
+      "2.1.72-his",
+      "2.2.0-his",
+      "3.0.0-his",
+    ]);
+    expect(suggestNextVersions(mixed, { series: "hiselectron" }).map((i) => i.version)).toEqual([
+      "2.0.83-hiselectron",
+      "2.1.0-hiselectron",
+      "3.0.0-hiselectron",
+    ]);
+  });
 });

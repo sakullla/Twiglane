@@ -9,7 +9,7 @@ use super::super::remote::{
     host_is_loopback, parse_remote_location, public_instance, resolve_repository, same_origin,
     Repository,
 };
-use super::super::web::{fallback_page, WebOpener};
+use super::super::web::{fallback_page, fallback_page_with_project, WebOpener};
 use super::super::{complete_fallback, ensure_secure_channel, FallbackPending};
 use super::http_with;
 
@@ -147,18 +147,38 @@ fn fallback_urls_encode_components_and_degrade_when_too_long() {
     );
     assert!(gitlab.prefilled);
 
-    // GitLab 超长时去掉标题与描述，只保留两个分支参数。
+    // GitLab 携带项目 ID 时锁定同仓 source_project_id 与 target_project_id，避免 Fork 仓库默认指向上游。
+    let gitlab_fork = fallback_page_with_project(
+        Provider::GitLab,
+        "https://gitlab.example/frontend/etoe/etoe-h5",
+        "develop",
+        "master",
+        "",
+        "",
+        Some(42),
+    )
+    .unwrap();
+    assert_eq!(
+        gitlab_fork.url,
+        "https://gitlab.example/frontend/etoe/etoe-h5/-/merge_requests/new?merge_request%5Bsource_project_id%5D=42&merge_request%5Bsource_branch%5D=develop&merge_request%5Btarget_project_id%5D=42&merge_request%5Btarget_branch%5D=master"
+    );
+    assert!(gitlab_fork.prefilled);
+
+    // GitLab 超长时去掉标题与描述，保留项目 ID 与两个分支参数。
     let long_body = "描".repeat(4000);
-    let gitlab_long = fallback_page(
+    let gitlab_long = fallback_page_with_project(
         Provider::GitLab,
         "https://gitlab.example/acme/app",
         "feature",
         "main",
         "t",
         &long_body,
+        Some(99),
     )
     .unwrap();
-    assert!(gitlab_long.url.ends_with("merge_request%5Bsource_branch%5D=feature&merge_request%5Btarget_branch%5D=main"));
+    assert!(gitlab_long.url.ends_with(
+        "merge_request%5Bsource_project_id%5D=99&merge_request%5Bsource_branch%5D=feature&merge_request%5Btarget_project_id%5D=99&merge_request%5Btarget_branch%5D=main"
+    ));
     assert!(!gitlab_long.prefilled);
 
     // 超长时先省略标题与描述，保留新建表单参数。

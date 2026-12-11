@@ -422,6 +422,7 @@ pub(crate) async fn create_for(
         &target,
         &title,
         &input.body,
+        meta.project_id,
     )
     .await?;
     match page {
@@ -436,13 +437,14 @@ pub(crate) async fn create_for(
             web_prefilled: false,
         })),
         CreateAttempt::Unsupported => {
-            let page = web::fallback_page(
+            let page = web::fallback_page_with_project(
                 repo.provider,
                 &meta.web_url,
                 &source,
                 &target,
                 &title,
                 &input.body,
+                meta.project_id,
             )?;
             Ok(CreateDecision::Fallback(FallbackPending {
                 url: page.url,
@@ -520,6 +522,8 @@ pub(crate) async fn draft_for(
 // ---------------------------------------------------------------- web
 
 /// 不使用令牌，直接在浏览器打开预填好的新建页面，由用户在网页里确认并提交。
+/// 若是 GitLab 实例，会尽力读取当前项目 ID（优先用已保存令牌，否则尝试无认证元数据）
+/// 以锁定同仓目标，防止 Fork 仓库默认指向上游父仓库。
 pub async fn open_web(
     backend: &Backend,
     input: CreateInput,
@@ -530,15 +534,17 @@ pub async fn open_web(
 ) -> Result<ChangeRequestOutcome, AppError> {
     ops::require_change_requests(backend)?;
     let http = Http::default_app()?;
+    let store = KeyringStore::new();
     let git = LocalReader { backend, path: &input.path, generation, request_id };
-    let pending = web_for(&git, &input, &http, expected).await?;
+    let pending = web_for_with_store(&git, &input, &http, Some(&store), expected).await?;
     complete_fallback(opener, pending)
 }
 
-pub(crate) async fn web_for(
+pub(crate) async fn web_for_with_store(
     git: &impl RepositoryReader,
     input: &CreateInput,
     http: &Http,
+    store: Option<&dyn CredentialStore>,
     expected: Option<&ExpectedSource>,
 ) -> Result<FallbackPending, AppError> {
     let title = input.title.trim().to_string();
@@ -567,7 +573,25 @@ pub(crate) async fn web_for(
     if let Some(expected) = expected {
         expected.check(&repo, Some(&source))?;
     }
-    let page = web::fallback_page(repo.provider, &repo.web_url(), &source, &target, &title, &input.body)?;
+    let gitlab_project_id = if repo.provider == provider::Provider::GitLab {
+        let token = if ensure_secure_channel(&repo).is_ok() {
+            store.and_then(|s| s.load(&repo.token_key()).ok().flatten())
+        } else {
+            None
+        };
+        provider::resolve_gitlab_project_id(http, &repo, token.as_deref()).await
+    } else {
+        None
+    };
+    let page = web::fallback_page_with_project(
+        repo.provider,
+        &repo.web_url(),
+        &source,
+        &target,
+        &title,
+        &input.body,
+        gitlab_project_id,
+    )?;
     Ok(FallbackPending {
         url: page.url,
         web_prefilled: page.prefilled,

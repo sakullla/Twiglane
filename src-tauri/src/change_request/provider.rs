@@ -85,14 +85,27 @@ impl Provider {
         }
     }
 
-    fn create_body(self, source: &str, target: &str, title: &str, body: &str) -> Value {
+    fn create_body(
+        self,
+        source: &str,
+        target: &str,
+        title: &str,
+        body: &str,
+        target_project_id: Option<u64>,
+    ) -> Value {
         match self {
-            Provider::GitLab => json!({
-                "source_branch": source,
-                "target_branch": target,
-                "title": title,
-                "description": body,
-            }),
+            Provider::GitLab => {
+                let mut payload = json!({
+                    "source_branch": source,
+                    "target_branch": target,
+                    "title": title,
+                    "description": body,
+                });
+                if let Some(project_id) = target_project_id {
+                    payload["target_project_id"] = json!(project_id);
+                }
+                payload
+            }
             _ => json!({
                 "head": source,
                 "base": target,
@@ -108,9 +121,17 @@ impl Provider {
             _ => "html_url",
         };
         let web_url = json.get(web_key)?.as_str()?.to_string();
+        let project_id = match self {
+            Provider::GitLab => json.get("id").and_then(Value::as_u64),
+            _ => None,
+        };
         // 平台默认分支不作为创建参数：目标分支是用户确认的字段，这里只需要
-        // 可核验的仓库网页地址来做同源校验和网页回退。
-        Some(RepositoryMeta { web_url })
+        // 可核验的仓库网页地址（以及 GitLab 项目 ID，用于锁定当前项目作为目标）
+        // 来做同源校验、同仓创建与网页回退。
+        Some(RepositoryMeta {
+            web_url,
+            project_id,
+        })
     }
 
     fn parse_created(self, json: &Value) -> Option<String> {
@@ -124,6 +145,7 @@ impl Provider {
 
 pub(crate) struct RepositoryMeta {
     pub web_url: String,
+    pub project_id: Option<u64>,
 }
 
 pub(crate) enum CreateAttempt {
@@ -184,8 +206,15 @@ async fn fetch_repository_meta_inner(
     }
     if repo.gitlab_instance.is_some() {
         let expected = repo.web_url();
-        let matches = Url::parse(&meta.web_url).ok().zip(Url::parse(&expected).ok())
-            .is_some_and(|(actual, expected)| actual.path().trim_end_matches('/') == expected.path());
+        let matches = Url::parse(&meta.web_url)
+            .ok()
+            .zip(Url::parse(&expected).ok())
+            .is_some_and(|(actual, expected)| {
+                actual
+                    .path()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(expected.path())
+            });
         if !matches {
             return Err(AppError::new(
                 "change_request_gitlab_project",
@@ -197,6 +226,54 @@ async fn fetch_repository_meta_inner(
     Ok(meta)
 }
 
+/// 网页打开前尽力解析 GitLab 项目数字 ID，用于在 Fork 仓库下锁定同仓目标
+/// (`merge_request[source_project_id]` / `merge_request[target_project_id]`)，
+/// 避免 GitLab 默认把目标仓库指向上游父仓库。失败或超时时静默返回 None，不阻断打开网页。
+pub(crate) async fn resolve_gitlab_project_id(
+    http: &Http,
+    repo: &Repository,
+    token: Option<&str>,
+) -> Option<u64> {
+    if repo.provider != Provider::GitLab {
+        return None;
+    }
+    let url = repo.provider.repo_meta_url(repo);
+    let headers = match token {
+        Some(value) => auth_headers(Provider::GitLab, value).ok()?,
+        None => Vec::new(),
+    };
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        http.send("GET", &url, headers, None),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if reply.status != 200 {
+        return None;
+    }
+    let json = reply.json()?;
+    let meta = Provider::GitLab.parse_repo_meta(&json)?;
+    if !same_origin(&meta.web_url, &repo.web_base) {
+        return None;
+    }
+    let expected = repo.web_url();
+    let matches = Url::parse(&meta.web_url)
+        .ok()
+        .zip(Url::parse(&expected).ok())
+        .is_some_and(|(actual, expected)| {
+            actual
+                .path()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(expected.path())
+        });
+    if !matches {
+        return None;
+    }
+    meta.project_id
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create(
     http: &Http,
     repo: &Repository,
@@ -205,8 +282,9 @@ pub(crate) async fn create(
     target: &str,
     title: &str,
     body: &str,
+    target_project_id: Option<u64>,
 ) -> Result<CreateAttempt, AppError> {
-    create_inner(http, repo, token, source, target, title, body)
+    create_inner(http, repo, token, source, target, title, body, target_project_id)
         .await
         .map_err(|error| scrub(error, token))
 }
@@ -220,9 +298,12 @@ async fn create_inner(
     target: &str,
     title: &str,
     body: &str,
+    target_project_id: Option<u64>,
 ) -> Result<CreateAttempt, AppError> {
     let url = repo.provider.collection_url(repo);
-    let payload = repo.provider.create_body(source, target, title, body);
+    let payload = repo
+        .provider
+        .create_body(source, target, title, body, target_project_id);
     let headers = auth_headers(repo.provider, token)?;
     // 探测要复用同一份认证头，但 POST 只发一次：这里克隆，不重发创建请求。
     let reply = http

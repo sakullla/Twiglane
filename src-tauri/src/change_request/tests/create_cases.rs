@@ -871,3 +871,89 @@ async fn draft_lists_commits_between_remote_tracking_refs() {
     // 选项样式的分支名直接拒绝，不进入 git 参数。
     assert!(super::super::draft(&backend, &path, "origin", "-x", "main", 0, 3).await.is_err());
 }
+
+#[tokio::test]
+async fn gitlab_api_and_web_lock_current_project_id_for_forked_repos() {
+    const TOKEN: &str = "glpat-fork-lock-1234567890";
+    let (listener, base) = bind_server();
+    let fixture = crate::test_support::git_fixture("cr-gitlab-fork-lock");
+    let backend = fixture.backend();
+    enable(&backend);
+    let dir = seed_repo(
+        &fixture,
+        RepoOptions {
+            branch: "develop",
+            remotes: vec![("origin", format!("{base}/frontend/etoe/etoe-h5.git"))],
+            tracked: true,
+            upstream: Some("origin/develop"),
+        },
+    );
+    let path = repo_key(&dir);
+    let http = http_with(512 * 1024, 5000);
+    let store = FakeStore::default();
+    store
+        .save(&format!("gitlab|{base}/api/v4"), TOKEN)
+        .unwrap();
+
+    let web_url = format!("{base}/frontend/etoe/etoe-h5");
+    let mr_url = format!("{web_url}/-/merge_requests/18");
+    let project_json = serde_json::json!({
+        "id": 7788,
+        "web_url": web_url,
+        "forked_from_project": { "id": 1001, "path_with_namespace": "frontend/e6yun-mobile/e6yun-app-manager" }
+    })
+    .to_string();
+
+    let mut replies = Vec::new();
+    // 1. API create: discovery + GET project meta + POST merge_requests
+    replies.extend(gitlab_discovery());
+    replies.push(reply(200, &project_json));
+    replies.push(reply(201, &serde_json::json!({ "web_url": mr_url }).to_string()));
+    // 2. open_web: discovery + GET project meta (using saved token)
+    replies.extend(gitlab_discovery());
+    replies.push(reply(200, &project_json));
+    let server = serve_on(listener, replies);
+
+    let input = CreateInput {
+        path: path.clone(),
+        remote: Some("origin".into()),
+        target_branch: "master".into(),
+        title: "Merge develop".into(),
+        body: String::new(),
+    };
+    let outcome = created(create_with(&backend, input, 0, 1, &http, &store, None).await.unwrap());
+    assert_eq!(outcome.url, mr_url);
+
+    let git_reader = super::super::LocalReader {
+        backend: &backend,
+        path: &path,
+        generation: 0,
+        request_id: 2,
+    };
+    let web_input = CreateInput {
+        path: path.clone(),
+        remote: Some("origin".into()),
+        target_branch: "master".into(),
+        title: String::new(),
+        body: String::new(),
+    };
+    let pending = super::super::web_for_with_store(&git_reader, &web_input, &http, Some(&store), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.url,
+        format!(
+            "{web_url}/-/merge_requests/new?merge_request%5Bsource_project_id%5D=7788&merge_request%5Bsource_branch%5D=develop&merge_request%5Btarget_project_id%5D=7788&merge_request%5Btarget_branch%5D=master"
+        )
+    );
+
+    let (requests, extra) = server.join().unwrap();
+    assert_eq!(extra, 0);
+    let post = requests
+        .iter()
+        .find(|req| req.method == "POST")
+        .expect("expected POST merge_requests");
+    assert_eq!(post.json()["target_project_id"], 7788);
+    assert_eq!(post.json()["source_branch"], "develop");
+    assert_eq!(post.json()["target_branch"], "master");
+}

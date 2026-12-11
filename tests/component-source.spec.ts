@@ -85,4 +85,10 @@ describe("文件头部布局约束", () => {
     expect(css).toMatch(/\.crumb-btn \{[^}]*margin: 0 -3px;/);
     expect(css).toContain(".crumb-name.crumb-btn { max-width: calc(100% + 6px); }");
   });
+
+  it("差异工具条层级高于改动概览条与吸顶块，展开弹层时提升至菜单层不被滚动区遮挡", () => {
+    expect(css).toMatch(/\.diff-toolbar \{[^}]*position:\s*relative;[^}]*z-index:\s*var\(--z-resizer\);/);
+    expect(css).not.toMatch(/\.diff-toolbar\.scrolled \{[^}]*z-index:\s*var\(--z-sticky\)/);
+    expect(css).toMatch(/\.diff-toolbar:has\(\.popover,\s*\.menu,\s*\.file-nav-recent\) \{[^}]*z-index:\s*var\(--z-menu\);/);
+  });
 });

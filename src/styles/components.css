@@ -742,8 +742,9 @@
 .file-nav-pos { min-width: 3ch; font-size: var(--text-xs); color: var(--fg-subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* 窄时路径放不下，省略号不能吃掉文件名：目录交给提示，只留文件名。 */
 @container diff (max-width: 640px) { .file-nav-pos, .diff-path .dir { display: none; } }
-.diff-toolbar { display: flex; align-items: center; gap: var(--space-8); min-height: 44px; padding: 0 var(--space-8) 0 var(--space-12); border-bottom: 1px solid var(--border); flex: none; min-width: 0; background: var(--surface); transition: box-shadow var(--duration-fast) var(--ease); }
-.diff-toolbar.scrolled { position: relative; z-index: var(--z-sticky); box-shadow: var(--shadow-sticky); }
+.diff-toolbar { position: relative; z-index: var(--z-resizer); display: flex; align-items: center; gap: var(--space-8); min-height: 44px; padding: 0 var(--space-8) 0 var(--space-12); border-bottom: 1px solid var(--border); flex: none; min-width: 0; background: var(--surface); transition: box-shadow var(--duration-fast) var(--ease); }
+.diff-toolbar.scrolled { box-shadow: var(--shadow-sticky); }
+.diff-toolbar:has(.popover, .menu, .file-nav-recent) { z-index: var(--z-menu); }
 /* 工具条分段（T3）：段内间距 = 工具条间距，段间多一条 1px 装饰竖线加一档内边距。
    这样「文件位置/身份 | 它能做什么 | 怎么显示」在视觉上成组，和从左到右的操作顺序一致；
    竖线只是分区，不承担控件边界，所以走 --border 而不是 --control-border。 */
@@ -2842,27 +2843,29 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .file-tree:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .file-tree-row {
   --tree-guide: color-mix(in srgb, var(--fg-subtle) 18%, transparent);
-  position: absolute; left: var(--space-6); right: var(--space-6);
-  display: flex; align-items: center; gap: var(--space-6);
+  position: absolute; left: var(--space-4); right: var(--space-4);
+  display: flex; align-items: center; gap: var(--space-4);
   padding: 0 var(--space-6) 0 var(--space-4);
   border-radius: var(--radius-sm);
   font-size: var(--text-sm); color: var(--fg);
   cursor: default; user-select: none; -webkit-user-select: none;
   transition: background var(--duration-fast) var(--ease);
 }
-.file-tree:hover .file-tree-row { --tree-guide: color-mix(in srgb, var(--fg-subtle) 36%, transparent); }
+.file-tree:hover .file-tree-row { --tree-guide: color-mix(in srgb, var(--fg-subtle) 34%, transparent); }
 .file-tree-row:hover { background: var(--hover); }
 .file-tree-row.selected { background: var(--accent-softer); }
 .file-tree-row.selected:hover, .file-tree-row.active { background: var(--accent-soft); }
-.file-tree-row.active .tree-name { font-weight: var(--weight-medium); }
-.file-tree-row.active::before { content: ""; position: absolute; left: -1px; top: 6px; bottom: 6px; width: 2.5px; border-radius: var(--radius-hair); background: var(--accent); }
+.file-tree-row.active .tree-name { font-weight: var(--weight-semibold); color: var(--fg); }
+.file-tree-row.active::before { content: ""; position: absolute; left: 0; top: 5px; bottom: 5px; width: 2.5px; border-radius: var(--radius-pill); background: var(--accent); }
 .file-tree:focus-visible .file-tree-row.active { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.file-tree-row.dir .tree-name { color: color-mix(in srgb, var(--fg) 88%, var(--fg-muted)); }
 .file-tree-row.segment { color: var(--fg-muted); }
 .file-tree-row.ignored .tree-name { color: var(--fg-subtle); }
 .file-tree-row.deleted .tree-name { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 55%, transparent); }
 /* 缩进引导线：每级一条细竖线，对准上一级展开箭头的中心；悬停树时稍微加深。 */
-.tree-indent { flex: none; align-self: stretch; margin-right: calc(var(--space-6) * -1); background-image: repeating-linear-gradient(to right, transparent 0 7.5px, var(--tree-guide) 7.5px 8.5px, transparent 8.5px 14px); }
-.tree-chevron { flex: none; width: 16px; height: 16px; display: grid; place-items: center; border-radius: var(--radius-xs); color: var(--fg-subtle); }
+.tree-indent { flex: none; align-self: stretch; margin-right: calc(var(--space-4) * -1); background-image: repeating-linear-gradient(to right, transparent 0 5.5px, var(--tree-guide) 5.5px 6.5px, transparent 6.5px 12px); }
+.tree-chevron { flex: none; width: 15px; height: 16px; display: grid; place-items: center; border-radius: var(--radius-xs); color: var(--fg-subtle); }
+.tree-chevron.leaf { width: 10px; pointer-events: none; }
 .tree-chevron > .icon { transition: transform var(--duration-fast) var(--ease); }
 .tree-chevron.open > .icon { transform: rotate(90deg); }
 .tree-chevron:hover { background: var(--surface-3); color: var(--fg); }
@@ -2932,7 +2935,8 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .file-head .file-nav + .file-title { padding-left: var(--space-8); border-left: 1px solid var(--border); }
 .file-title .st { width: 16px; height: 16px; font-size: var(--text-micro); }
 .breadcrumb { display: flex; align-items: center; gap: 3px; min-width: 0; overflow: hidden; color: var(--fg-subtle); font-size: var(--text-sm); }
-.crumb { flex: 0 1 auto; max-width: 140px; min-width: 2ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb { flex: 0 1 auto; max-width: 168px; min-width: 3.5ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb-fold { flex: none; min-width: auto; }
 .crumb-btn { padding: 1px 3px; margin: 0 -3px; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; cursor: pointer; }
 .crumb-btn:hover, .crumb-btn[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
 .crumb-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -2946,8 +2950,11 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .crumb-name.crumb-btn { max-width: calc(100% + 6px); }
 .crumb-name { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-size: var(--text-base); font-weight: var(--weight-semibold); }
 .file-actions { display: flex; align-items: center; gap: var(--space-2); flex: none; }
-.file-actions .file-diff-btn { margin-right: var(--space-4); color: var(--accent-text); }
-.file-actions .segmented { margin-right: var(--space-6); }
+.file-actions-sep { width: 1px; height: 14px; margin: 0 var(--space-4); background: var(--border); flex: none; }
+.file-actions .file-diff-btn { margin-right: var(--space-2); color: var(--accent-text); }
+.file-actions .file-blame-toggle[aria-pressed="true"],
+.file-actions .icon-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.file-actions .segmented { margin-right: var(--space-4); }
 .file-actions .segmented button { height: 22px; padding: 0 var(--space-8); font-size: var(--text-xs); }
 @container file-head (max-width: 560px) {
   .crumb { display: none; }
@@ -2974,33 +2981,42 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .hit-line { flex: none; width: 44px; text-align: right; color: var(--fg-subtle); font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .hit-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; font-family: var(--mono); }
 .hit-text mark, .search-name mark, .search-dir mark { background: color-mix(in srgb, var(--warning) 28%, transparent); color: var(--fg); border-radius: var(--radius-hair); padding: 0 1px; }
-/* 代码区：行号与代码同底，命中行用左侧色条 + 浅底，悬停整行轻微提亮方便对行。 */
-.file-code { background: var(--surface); padding-block: 6px; }
-.file-code .code-ruler { --code-chrome: 64px; }
-.file-line { grid-template-columns: 56px minmax(0, 1fr); font-size: var(--code-font-size); line-height: var(--code-row-height); }
-.file-line .ln { height: var(--code-row-height); background: transparent; padding-right: var(--space-8); color: var(--fg-subtle); font-size: var(--code-gutter-font-size); }
-.file-line .code { padding-left: var(--space-12); }
+/* 代码区：行号列带细分隔线并支持点击高亮，命中行用左侧色条 + 浅底，悬停整行轻微提亮方便对行。 */
+.file-code { --file-gutter-w: 56px; background: var(--surface); padding-block: 6px; }
+.file-code.wide-gutter { --file-gutter-w: 68px; }
+.file-code .code-ruler { --code-chrome: calc(var(--file-gutter-w) + 20px); }
+.file-line { grid-template-columns: var(--file-gutter-w) minmax(0, 1fr); font-size: var(--code-font-size); line-height: var(--code-row-height); }
+.file-line .ln { height: var(--code-row-height); background: color-mix(in srgb, var(--surface-2) 45%, transparent); border-right: 1px solid color-mix(in srgb, var(--border) 75%, transparent); padding-right: 10px; color: var(--fg-subtle); font-size: var(--code-gutter-font-size); cursor: pointer; transition: color var(--duration-fast) var(--ease); }
+.file-line .ln:hover { color: var(--fg); }
+.file-line .code { padding: 0 var(--space-16) 0 var(--space-12); }
 .file-line:hover { background: color-mix(in srgb, var(--hover) 60%, transparent); }
 .file-line:hover .ln { color: var(--fg-muted); }
+.file-line.active, .file-wrap-line.active { background: color-mix(in srgb, var(--accent-soft) 55%, transparent); box-shadow: inset 2px 0 var(--accent); }
+.file-line.active .ln, .file-wrap-line.active .ln { color: var(--accent-text); font-weight: var(--weight-medium); }
 .file-line.hit, .file-wrap-line.hit { background: var(--warning-soft); box-shadow: inset 2px 0 var(--warning); }
-.file-line.hit .ln, .file-wrap-line.hit .ln { color: var(--warning-text); }
-.file-code-wrap { flex: 1; min-height: 0; overflow: auto; padding: 6px 0 var(--space-12); font-family: var(--mono); font-size: var(--code-font-size); line-height: var(--code-row-height); tab-size: 4; outline: none; }
+.file-line.hit .ln, .file-wrap-line.hit .ln { color: var(--warning-text); font-weight: var(--weight-medium); }
+.file-code-wrap { --file-gutter-w: 56px; flex: 1; min-height: 0; overflow: auto; padding: 6px 0 var(--space-12); font-family: var(--mono); font-size: var(--code-font-size); line-height: var(--code-row-height); tab-size: 4; outline: none; }
+.file-code-wrap.wide-gutter { --file-gutter-w: 68px; }
 .file-code-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.file-wrap-line { display: flex; gap: var(--space-12); padding-right: var(--space-12); white-space: pre-wrap; overflow-wrap: anywhere; }
-.file-wrap-line .ln { flex: none; width: 56px; padding-right: var(--space-8); text-align: right; color: var(--fg-subtle); font-size: var(--code-gutter-font-size); user-select: none; }
+.file-wrap-line { display: flex; gap: var(--space-12); padding-right: var(--space-16); white-space: pre-wrap; overflow-wrap: anywhere; }
+.file-wrap-line:hover { background: color-mix(in srgb, var(--hover) 60%, transparent); }
+.file-wrap-line .ln { flex: none; width: var(--file-gutter-w); padding-right: 10px; border-right: 1px solid color-mix(in srgb, var(--border) 75%, transparent); background: color-mix(in srgb, var(--surface-2) 45%, transparent); text-align: right; color: var(--fg-subtle); font-size: var(--code-gutter-font-size); user-select: none; cursor: pointer; }
+.file-wrap-line .ln:hover { color: var(--fg); }
 .file-wrap-line .code { min-width: 0; }
-.file-note { display: flex; align-items: center; gap: var(--space-6); flex: none; margin: 0; padding: 6px var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); }
+.file-note { display: flex; align-items: center; gap: var(--space-6); flex: none; margin: 0; padding: 5px var(--space-12); border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); }
 .file-note.danger { color: var(--danger-text); }
 /* 失败原因与它的恢复入口同一行：原因可换行，按钮不被挤走。 */
 .file-note.danger > span { min-width: 0; }
-.file-more { display: flex; align-items: center; justify-content: center; gap: var(--space-8); flex: none; padding: 6px var(--space-12); border-top: 1px solid var(--border); font-size: var(--text-xs); color: var(--fg-muted); }
 .file-skeleton { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: var(--space-12) var(--space-12) 0 0; overflow: hidden; }
 .file-skeleton .sk-line { display: flex; align-items: center; gap: var(--space-12); height: 8px; }
 .file-skeleton .sk-ln { width: 22px; margin-left: 26px; flex: none; opacity: 0.6; }
-/* 底部状态条：Git 状态、行数在左，语言、大小与只读标记在右。 */
+/* 底部状态条：Git 状态、行数在左，语言、大小在右。 */
 .file-status { display: flex; align-items: center; gap: var(--space-12); flex: none; height: 28px; padding: 0 var(--space-8) 0 var(--space-12); border-top: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-xs); min-width: 0; overflow: hidden; }
 .file-status-item { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .file-status-item.changed { color: var(--fg); }
+.file-status-btn { height: 20px; padding: 0 var(--space-6); margin: 0 calc(var(--space-6) * -1); border-radius: var(--radius-xs); color: inherit; cursor: pointer; transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
+.file-status-btn:hover { background: var(--hover); color: var(--fg); }
+.file-status-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
 .file-status .lang-chip { height: 22px; }
 /* Markdown 排版预览的来源/路径：与阅读器的 .doc-source/.doc-path 同一标识，放在已有状态条里不另占一行。 */
 .file-status .doc-source { height: 18px; font-size: var(--text-xs); }

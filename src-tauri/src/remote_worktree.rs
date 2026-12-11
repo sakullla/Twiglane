@@ -3154,7 +3154,8 @@ pub async fn remote_change_request<R: Runtime>(
                 title,
                 body,
             };
-            let pending = change_request::web_for(&git, &input, &http, Some(&expected)).await?;
+            let store = change_request::KeyringStore::new();
+            let pending = change_request::web_for_with_store(&git, &input, &http, Some(&store), Some(&expected)).await?;
             Ok(json!(change_request::complete_fallback(&crate::OpenerHandle(app), pending)?))
         }
         ChangeRequestAction::Create { remote, expected, target_branch, title, body } => {

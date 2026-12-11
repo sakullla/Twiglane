@@ -539,7 +539,7 @@ describe("自绘标题栏", () => {
     expect(within(menu).getByRole("menuitem", { name: /^远程/ })).toBeTruthy();
   });
 
-  it("平铺按钮用箭头计数区分待推送与待拉取，未核对/过期的远程状态挂在更多同步按钮里", () => {
+  it("纯图标同步按钮用单箭头计数区分待推送与待拉取，未核对/过期的远程状态以角标点与无障碍提示呈现", () => {
     const pending = render(TitleBar, { props: titleProps({ ahead: 2, behind: 1 }) as never });
     const push = pending.container.querySelector('[data-sync-action="push"] [data-sync-count="push"]');
     const pull = pending.container.querySelector('[data-sync-action="pull"] [data-sync-count="pull"]');
@@ -547,14 +547,19 @@ describe("自绘标题栏", () => {
     expect(push?.querySelector(".icon"), "方向是图标，不只是两个数字").toBeTruthy();
     expect(pull?.textContent?.trim()).toBe("1");
     expect(pull?.querySelector(".icon")).toBeTruthy();
-    expect(pending.container.querySelector('[data-sync-action="more"] [data-sync-remote="off"]')?.textContent?.trim()).toBe("未核");
+    expect(pending.container.querySelector('[data-sync-action="fetch"]')?.textContent?.trim(), "纯图标获取按钮不渲染常驻文字").toBe("");
+    const offMarker = pending.container.querySelector('[data-sync-action="more"] [data-sync-remote="off"]');
+    expect(offMarker, "未核对远程在更多同步按钮上显示角标点").toBeTruthy();
+    expect(offMarker?.textContent?.trim(), "顶栏不再渲染生硬的「未核」文字").toBe("");
+    expect(offMarker?.getAttribute("title")).toContain("未核对");
     pending.unmount();
 
     const stale = render(TitleBar, {
       props: titleProps({ ahead: 2, behind: 1, remoteState: "stale", remoteCheckedAtMs: Date.UTC(2026, 10, 8, 1, 2) }) as never,
     });
     const marker = stale.container.querySelector('[data-sync-remote="stale"]');
-    expect(marker?.textContent?.trim()).toBe("过期");
+    expect(marker, "过期态显示警告角标点").toBeTruthy();
+    expect(marker?.textContent?.trim(), "顶栏不再渲染「过期」文字").toBe("");
     expect(marker?.getAttribute("title"), "过期要说清上次检查时间").toContain("上次检查");
     const button = screen.getByRole("button", { name: /^更多同步/ });
     expect(button.getAttribute("aria-label")).toContain("远程状态已过期");
@@ -564,10 +569,12 @@ describe("自绘标题栏", () => {
     const live = render(TitleBar, {
       props: titleProps({ ahead: 0, behind: 0, remoteState: "live", remoteCheckedAtMs: Date.UTC(2026, 10, 8, 1, 2) }) as never,
     });
-    expect(live.container.querySelector("[data-sync-remote]"), "刚核对过就不再挂「未核/过期」").toBeNull();
+    expect(live.container.querySelector("[data-sync-remote]"), "刚核对过就不再挂远程状态点").toBeNull();
     const liveMore = screen.getByRole("button", { name: /^更多同步/ });
     expect(liveMore.getAttribute("aria-label")).toContain("已于");
     expect(liveMore.textContent?.trim(), "正常态扩展触发器只留紧凑下拉箭头，不占冗余文字宽度").toBe("");
+    expect(live.container.querySelector('[data-sync-action="push"]')?.textContent?.trim(), "无待推送时保持纯图标").toBe("");
+    expect(live.container.querySelector('[data-sync-action="pull"]')?.textContent?.trim(), "无待拉取时保持纯图标").toBe("");
     expect(live.container.querySelector('[data-sync-action="push"]')?.classList.contains("has-pending")).toBe(false);
     expect(live.container.querySelector('[data-sync-action="pull"]')?.classList.contains("has-pending")).toBe(false);
     live.unmount();

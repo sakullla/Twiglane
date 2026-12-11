@@ -540,12 +540,10 @@
           {#if pending === "fetch"}
             <span class="spinner" aria-hidden="true"></span>
           {:else}
-            <Icon name="download" size={14} />
+            <Icon name="cloud-download" size={15} />
           {/if}
-          <span class="sync-btn-label">获取</span>
           {#if autoFetchFailure}
-            <!-- 复用「过期」标记的警示样式：文字说明，不只靠颜色。 -->
-            <span class="sync-remote stale" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true">获取失败</span>
+            <span class="sync-dot warn" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true"></span>
           {/if}
         </button>
 
@@ -566,14 +564,12 @@
         >
           {#if pending === "pull"}
             <span class="spinner" aria-hidden="true"></span>
-          {:else}
-            <Icon name="arrow-down" size={14} />
-          {/if}
-          <span class="sync-btn-label">拉取</span>
-          {#if behind > 0}
+          {:else if behind > 0}
             <span class="count subtle-count" data-sync-count="pull" title={`待拉取 ${behind} 个提交`} aria-hidden="true">
-              <Icon name="arrow-down" size={11} />{behind}
+              <Icon name="arrow-down" size={13} />{behind}
             </span>
+          {:else}
+            <Icon name="arrow-down" size={15} />
           {/if}
         </button>
 
@@ -594,14 +590,12 @@
         >
           {#if pending === "push"}
             <span class="spinner" aria-hidden="true"></span>
-          {:else}
-            <Icon name="arrow-up" size={14} />
-          {/if}
-          <span class="sync-btn-label">推送</span>
-          {#if ahead > 0}
+          {:else if ahead > 0}
             <span class="count" data-sync-count="push" title={`待推送 ${ahead} 个提交`} aria-hidden="true">
-              <Icon name="arrow-up" size={11} />{ahead}
+              <Icon name="arrow-up" size={13} />{ahead}
             </span>
+          {:else}
+            <Icon name="arrow-up" size={15} />
           {/if}
         </button>
 
@@ -609,7 +603,6 @@
           <button
             type="button"
             class="branch-pill sync-pill sync-more-btn"
-            class:has-state={remoteState !== "live"}
             data-titlebar-control
             data-sync-action="more"
             class:busy={remoteBusy && pending === null}
@@ -621,14 +614,14 @@
             onclick={() => toggleMenu("sync")}
             onkeydown={(event) => onTriggerKey(event, "sync")}
           >
-            <!-- 未核对/过期是文字标记，不靠颜色或数字差表达；正常态只留精巧下拉箭头，避免冗余「更多」占宽。 -->
-            {#if remoteState !== "live"}
-              <span class="sync-remote" class:stale={remoteState === "stale"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true">
-                {remoteState === "stale" ? "过期" : "未核"}
-              </span>
+            {#if remoteBusy && pending === null}
+              <span class="spinner" aria-hidden="true"></span>
+            {:else}
+              <Icon name="chevron-down" size={13} class="sync-more-caret" />
             {/if}
-            {#if remoteBusy && pending === null}<span class="spinner" aria-hidden="true"></span>{/if}
-            <Icon name="chevron-down" size={13} class="sync-more-caret" />
+            {#if remoteState !== "live"}
+              <span class="sync-dot" class:stale={remoteState === "stale"} class:off={remoteState === "off"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true"></span>
+            {/if}
           </button>
           {#if syncMenu}
             <div class="menu sync-menu" role="menu" aria-label="更多同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>

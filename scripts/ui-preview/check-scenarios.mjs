@@ -1356,7 +1356,7 @@ const SCENARIOS = [
     ready:
       "(() => { if (!window.__syncOpened) { const recent = document.querySelector('.welcome-recent button'); if (recent) { window.__syncOpened = true; recent.click(); return false; } return false; } return Boolean(document.querySelector('.sync-pill')); })()",
     check:
-      "(() => { const marker = document.querySelector('.sync-pill [data-sync-remote]'); const label = document.querySelector('.sync-pill')?.getAttribute('aria-label') || ''; return Boolean(marker) && marker.getAttribute('data-sync-remote') === 'off' && (marker.textContent || '').includes('未核') && label.includes('未核对远程'); })()",
+      "(() => { const marker = document.querySelector('.sync-pill [data-sync-remote]'); const label = document.querySelector('.sync-pill')?.getAttribute('aria-label') || ''; return Boolean(marker) && marker.getAttribute('data-sync-remote') === 'off' && (marker.getAttribute('title') || '').includes('未核对') && label.includes('未核对远程'); })()",
     detail: "document.querySelector('.sync-pill')?.getAttribute('title') || ''",
   },
   {
@@ -1365,7 +1365,7 @@ const SCENARIOS = [
     ready:
       "(() => { if (!window.__staleOpened) { const recent = document.querySelector('.welcome-recent button'); if (recent) { window.__staleOpened = true; recent.click(); return false; } return false; } return Boolean(document.querySelector('.sync-pill')); })()",
     check:
-      "(() => { const marker = document.querySelector('.sync-pill [data-sync-remote]'); const label = document.querySelector('.sync-pill')?.getAttribute('aria-label') || ''; return Boolean(marker) && marker.getAttribute('data-sync-remote') === 'stale' && (marker.textContent || '').includes('过期') && label.includes('远程状态已过期'); })()",
+      "(() => { const marker = document.querySelector('.sync-pill [data-sync-remote]'); const label = document.querySelector('.sync-pill')?.getAttribute('aria-label') || ''; return Boolean(marker) && marker.getAttribute('data-sync-remote') === 'stale' && (marker.getAttribute('title') || '').includes('已过期') && label.includes('远程状态已过期'); })()",
     detail: "document.querySelector('.sync-pill')?.getAttribute('aria-label') || ''",
   },
   {

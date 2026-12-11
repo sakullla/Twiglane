@@ -1329,7 +1329,9 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     const unchecked = document.querySelector<HTMLElement>(".sync-pill")!;
-    expect(unchecked.querySelector('[data-sync-remote="off"]')?.textContent?.trim()).toBe("未核");
+    const uncheckedMarker = unchecked.querySelector<HTMLElement>('[data-sync-remote="off"]');
+    expect(uncheckedMarker).toBeTruthy();
+    expect(uncheckedMarker?.getAttribute("title")).toContain("远程状态：未核对");
     expect(unchecked.getAttribute("aria-label")).toContain("未核对远程");
     expect(unchecked.getAttribute("title")).toContain("远程状态：未核对");
     // 计数仍在（ahead=1），展示在平铺推送按钮上，且更多同步按钮与提示都写明它只是记录的对比。
@@ -1349,7 +1351,9 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     const stale = document.querySelector<HTMLElement>(".sync-pill")!;
-    expect(stale.querySelector('[data-sync-remote="stale"]')?.textContent?.trim()).toBe("过期");
+    const staleMarker = stale.querySelector<HTMLElement>('[data-sync-remote="stale"]');
+    expect(staleMarker).toBeTruthy();
+    expect(staleMarker?.getAttribute("title")).toContain("远程状态：已过期");
     expect(stale.getAttribute("aria-label")).toContain("远程状态已过期");
     expect(stale.getAttribute("title")).toContain("计数不代表最新");
   });

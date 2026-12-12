@@ -22,35 +22,52 @@ macro_rules! settle_read {
     }};
 }
 
+/// 契约层占位：新命令已登记、领域实现尚未接入时统一返回的错误。
+///
+/// 领域任务填充实现后删除对应调用；界面按 `not_implemented` 显示「尚未支持」，不当成 Git 失败。
+pub(crate) fn not_implemented(feature: &str) -> crate::error::AppError {
+    crate::error::AppError::new(
+        "not_implemented",
+        format!("{feature}尚未实现，没有执行。"),
+    )
+}
+
 pub mod activity;
 pub mod advice;
 pub mod bisect;
 pub mod blame;
 pub mod changes;
+pub mod changelog;
 pub mod clean;
 pub mod command;
 pub mod config;
 pub mod credential;
 pub(crate) mod diff_cache;
+pub mod discard_backup;
 pub mod document;
 pub mod files;
 pub mod gate;
 pub mod heads;
 pub mod history;
+pub mod identity_profile;
+pub mod ignore_rules;
 pub mod locate;
 pub mod ops;
 pub mod parse;
 pub mod patch;
 pub mod preview;
 pub(crate) mod project_paths;
+pub mod range_files;
 pub mod rebase_editor;
 pub mod reflog;
 pub mod resolve;
 pub mod runner;
 pub mod schedule;
 pub mod sizes;
+pub mod stream;
 pub mod submodule;
 pub mod sync;
+pub mod tag_ops;
 pub mod tags;
 pub mod task;
 pub(crate) mod text_cursor;

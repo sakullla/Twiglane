@@ -424,6 +424,7 @@ fn parse_tags(bytes: &[u8]) -> Result<Vec<TagRecord>, AppError> {
         tags.push(TagRecord {
             name: fields[0].to_string(),
             target_oid: if fields[3].is_empty() { fields[2].to_string() } else { fields[3].to_string() },
+            object_oid: fields[2].to_string(),
             message: if annotated { fields[7].to_string() } else { String::new() },
             created_at: time(fields[6]).unwrap_or(0),
             annotated,
@@ -559,7 +560,8 @@ fn range_failure(output: &crate::git::runner::ProcessOutput, generation: u64) ->
 /// 给出解引用后的提交。本地 `targetOid` 同样是解引用后的值，所以以 `^{}` 行为准。
 fn parse_remote_tags(bytes: &[u8]) -> Vec<RemoteTag> {
     let text = String::from_utf8_lossy(bytes);
-    let mut tags: BTreeMap<String, String> = BTreeMap::new();
+    // 名称 → (解引用后的提交, 引用本身的对象)。
+    let mut tags: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for line in text.lines() {
         let Some((oid, reference)) = line.split_once('\t') else {
             continue;
@@ -569,13 +571,16 @@ fn parse_remote_tags(bytes: &[u8]) -> Vec<RemoteTag> {
         };
         let oid = oid.trim().to_ascii_lowercase();
         if let Some(peeled) = name.strip_suffix("^{}") {
-            tags.insert(peeled.to_string(), oid);
+            tags.entry(peeled.to_string()).or_default().0 = Some(oid);
         } else {
-            tags.entry(name.to_string()).or_insert(oid);
+            tags.entry(name.to_string()).or_default().1 = Some(oid);
         }
     }
     tags.into_iter()
-        .map(|(name, oid)| RemoteTag { name, oid })
+        .filter_map(|(name, (peeled, object))| {
+            let oid = peeled.or_else(|| object.clone())?;
+            Some(RemoteTag { name, oid, object_oid: object })
+        })
         .collect()
 }
 
@@ -871,6 +876,9 @@ mod tests {
             .map(|tag| (tag.name.as_str(), tag.oid.as_str()))
             .collect();
         assert_eq!(pairs, vec![("v1.0.0", "1111"), ("v2.0.0", "aaaa")]);
+        // 引用本身的值（附注标签为标签对象）作为强制推送的 lease 期望值。
+        let objects: Vec<Option<&str>> = tags.iter().map(|tag| tag.object_oid.as_deref()).collect();
+        assert_eq!(objects, vec![Some("1111"), Some("2222")]);
         assert!(parse_remote_tags(b"").is_empty());
     }
 

@@ -91,6 +91,18 @@ pub async fn git_config_list(
     }
 }
 
+/// R8：只读「全部配置」视图（`config --list --show-scope --show-origin --null`），逐项脱敏。
+/// `path` 为空时只读本机配置（不含仓库 local）。契约层占位，领域实现见 T4。
+pub async fn git_config_list_all(
+    backend: &Backend,
+    path: Option<&str>,
+    generation: Option<u64>,
+    request_id: u64,
+) -> Result<crate::model::GitConfigListAll, AppError> {
+    let _ = (backend, path, generation, request_id);
+    Err(crate::git::not_implemented("读取全部 Git 配置"))
+}
+
 /// 写入白名单 Git 配置项（参数数组调用 `git config`）。无仓库时禁止写入 `--local`。
 #[allow(dead_code)]
 pub async fn git_config_set(
@@ -657,6 +669,9 @@ pub(crate) fn parse_scoped_config_entries(
                     global_value: None,
                     effective_value: None,
                     source: GitConfigSource::Unset,
+                    system_value: None,
+                    origins: Default::default(),
+                    spec: None,
                 },
             )
         })

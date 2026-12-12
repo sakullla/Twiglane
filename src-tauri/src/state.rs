@@ -264,6 +264,13 @@ pub struct Persisted {
     /// 自定义全局快捷键覆盖（命令 ID -> 规范化键位或 `None` 表示清除默认绑定）；旧设置文件缺省为空。
     #[serde(default)]
     pub keybindings: BTreeMap<String, Option<String>>,
+    /// R9：应用内身份档案（不含私钥内容）；旧设置文件缺省为空。
+    #[serde(default)]
+    pub identity_profiles: Vec<crate::model::IdentityProfile>,
+    /// R9：已选择「不再提示应用身份」的仓库键（上限 `MAX_IDENTITY_PROMPT_DISMISSED`，最近的在后）；
+    /// 旧设置文件缺省为空。
+    #[serde(default)]
+    pub identity_prompt_dismissed: Vec<String>,
 }
 
 impl Default for Persisted {
@@ -292,9 +299,14 @@ impl Default for Persisted {
             gitlab_instances: Vec::new(),
             external_tools: crate::model::ExternalToolsConfig::default(),
             keybindings: BTreeMap::new(),
+            identity_profiles: Vec::new(),
+            identity_prompt_dismissed: Vec::new(),
         }
     }
 }
+
+/// R9：「不再提示」仓库列表上限：超过时丢弃最早的记录（LRU）。
+pub const MAX_IDENTITY_PROMPT_DISMISSED: usize = 500;
 
 /// 快捷键覆盖映射上限与单条长度上限：防止异常或恶意输入污染 `state.json`。
 pub const MAX_KEYBINDINGS: usize = 256;
@@ -714,6 +726,42 @@ impl AppStore {
         let saved = config.clone();
         self.update(|data| {
             data.external_tools = config;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    /// R9：身份档案与「不再提示」仓库列表。
+    pub fn identity_profiles(&self) -> crate::model::IdentityProfilesState {
+        let data = &self.lock().data;
+        crate::model::IdentityProfilesState {
+            profiles: data.identity_profiles.clone(),
+            prompt_dismissed: data.identity_prompt_dismissed.clone(),
+        }
+    }
+
+    /// R9：保存身份档案（调用方已校验）。「不再提示」列表去重后只保留最近的
+    /// `MAX_IDENTITY_PROMPT_DISMISSED` 条。
+    pub fn set_identity_profiles(
+        &self,
+        state: crate::model::IdentityProfilesState,
+    ) -> Result<crate::model::IdentityProfilesState, AppError> {
+        let mut dismissed: Vec<String> = Vec::with_capacity(state.prompt_dismissed.len());
+        for key in state.prompt_dismissed {
+            dismissed.retain(|existing| existing != &key);
+            dismissed.push(key);
+        }
+        if dismissed.len() > MAX_IDENTITY_PROMPT_DISMISSED {
+            dismissed.drain(..dismissed.len() - MAX_IDENTITY_PROMPT_DISMISSED);
+        }
+        let saved = crate::model::IdentityProfilesState {
+            profiles: state.profiles,
+            prompt_dismissed: dismissed,
+        };
+        let stored = saved.clone();
+        self.update(|data| {
+            data.identity_profiles = stored.profiles;
+            data.identity_prompt_dismissed = stored.prompt_dismissed;
             Ok(())
         })?;
         Ok(saved)
@@ -1484,6 +1532,77 @@ mod tests {
         let legacy = AppStore::open(legacy_path);
         assert!(legacy.keybindings().is_empty());
         assert!(legacy.settings_warning().is_none());
+    }
+
+    #[test]
+    fn identity_profiles_persist_and_old_state_without_fields_loads() {
+        let dir = crate::test_support::TempDir::new("state-identity-profiles");
+        let store = store_in(dir.path());
+        assert_eq!(store.identity_profiles(), crate::model::IdentityProfilesState::default());
+
+        let profile = crate::model::IdentityProfile {
+            id: "work".into(),
+            label: "工作".into(),
+            user_name: "Dev".into(),
+            user_email: "dev@example.com".into(),
+            signing_format: Some("ssh".into()),
+            signing_key: Some("~/.ssh/id_ed25519.pub".into()),
+            sign_commits: Some(true),
+            rules: vec![crate::model::IdentityRule {
+                kind: crate::model::IdentityRuleKind::RemoteHost,
+                pattern: "git.example.com".into(),
+            }],
+        };
+        let mut dismissed: Vec<String> = (0..MAX_IDENTITY_PROMPT_DISMISSED + 3)
+            .map(|index| format!("/repo/{index}"))
+            .collect();
+        // 重复的键只保留最近一次。
+        dismissed.push("/repo/5".into());
+        let saved = store
+            .set_identity_profiles(crate::model::IdentityProfilesState {
+                profiles: vec![profile.clone()],
+                prompt_dismissed: dismissed,
+            })
+            .unwrap();
+        assert_eq!(saved.prompt_dismissed.len(), MAX_IDENTITY_PROMPT_DISMISSED);
+        assert_eq!(saved.prompt_dismissed.last().map(String::as_str), Some("/repo/5"));
+        assert!(!saved.prompt_dismissed.contains(&"/repo/0".to_string()), "最早的记录被淘汰");
+
+        let reopened = store_in(dir.path());
+        assert_eq!(reopened.identity_profiles(), saved);
+        assert_eq!(reopened.identity_profiles().profiles, vec![profile]);
+
+        // 旧设置文件缺少两个字段时按空加载，不报设置损坏，也不升版本。
+        let legacy_path = dir.path().join("legacy-identity.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        let object = raw.as_object_mut().unwrap();
+        object.remove("identityProfiles");
+        object.remove("identityPromptDismissed");
+        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let legacy = AppStore::open(legacy_path);
+        assert_eq!(legacy.identity_profiles(), crate::model::IdentityProfilesState::default());
+        assert!(legacy.settings_warning().is_none());
+    }
+
+    #[test]
+    fn external_tools_new_fields_default_when_old_state_has_only_slots() {
+        let dir = crate::test_support::TempDir::new("state-external-tools-legacy");
+        let store = store_in(dir.path());
+        // 先落一次盘，得到一份当前格式的设置文件，再删成旧格式。
+        store.set_keybindings(BTreeMap::new()).unwrap();
+        let legacy_path = dir.path().join("legacy-tools.json");
+        let mut raw: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        raw["externalTools"] = serde_json::json!({
+            "editor": {"presetId": "vscode", "executable": "/usr/bin/code", "args": ["{repo}"]},
+        });
+        fs::write(&legacy_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let legacy = AppStore::open(legacy_path);
+        assert!(legacy.settings_warning().is_none());
+        let tools = legacy.snapshot().external_tools;
+        assert_eq!(tools.editor.executable, "/usr/bin/code");
+        assert!(tools.tools.is_empty());
+        assert_eq!(tools.defaults, crate::model::ExternalToolDefaults::default());
+        assert!(tools.repo_defaults.is_empty());
     }
 
     #[test]

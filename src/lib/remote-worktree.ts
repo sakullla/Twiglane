@@ -224,6 +224,13 @@ export const REMOTE_READ_OPS = [
   "commitWorktreeFileDiff",
   "bisectState",
   "cleanPreview",
+  "tagVerify",
+  "changelogChunk",
+  "compareFilesPage",
+  "gitConfigListAll",
+  "ignoreFileRead",
+  "ignoredTrackedFiles",
+  "discardBackupsList",
 ] as const;
 
 export const REMOTE_WRITE_OPS = [
@@ -299,6 +306,12 @@ export const REMOTE_WRITE_OPS = [
   "bisectMark",
   "bisectReset",
   "cleanUntracked",
+  "tagMove",
+  "tagPushForce",
+  "tagFetch",
+  "ignoreFileWrite",
+  "untrackPaths",
+  "discardBackupRestore",
 ] as const;
 
 /** 远端 agent v2 握手 `features` 中的细粒度特性标识。 */
@@ -311,6 +324,7 @@ export const REMOTE_AGENT_FEATURES = [
   "tagSignAuth",
   "worktreeModes",
   "activityLog",
+  "discardBackup",
 ] as const;
 
 export type RemoteAgentFeature = (typeof REMOTE_AGENT_FEATURES)[number];

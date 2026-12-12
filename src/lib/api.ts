@@ -180,6 +180,25 @@ import type {
   CleanResult,
   KeybindingOverrides,
   CliLaunchRequest,
+  ChangelogExportResult,
+  ChangelogOptions,
+  ChangelogProgress,
+  ChangelogTarget,
+  CompareFilesPage,
+  DiscardBackupList,
+  DiscardRestoreResult,
+  GitConfigListAll,
+  IdentityApplyFailure,
+  IdentityApplyResult,
+  IdentityProfile,
+  IdentityProfilesState,
+  IgnoreFileContent,
+  IgnoreFileKind,
+  IgnoreFileWriteResult,
+  IgnoredTrackedFiles,
+  TagFetchResult,
+  TagVerifyReport,
+  UntrackResult,
 } from "./types";
 
 /** 获取选项：background 为后台自动获取（不带凭据、不弹登录、同步在途时跳过）。 */
@@ -320,6 +339,9 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "worktree_prune_preview", "export_patch", "apply_patch_preview",
   "git_config_list", "git_activity_log", "clear_git_activity_log",
   "restore_commit_file_preview", "commit_worktree_file_diff", "bisect_state", "clean_preview",
+  // 标签、配置、忽略规则与放弃备份补强的只读命令；变更日志导出只写应用外的目标文件，不改仓库。
+  "tag_verify", "tag_changelog_export", "compare_files_page", "git_config_list_all",
+  "ignore_file_read", "ignored_tracked_files", "discard_backups_list",
 ]);
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
@@ -331,6 +353,8 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
   "stash_branch", "apply_patch", "worktree_prune",
   "switch_branch_with_stash", "restore_commit_file",
   "bisect_start", "bisect_mark", "bisect_reset", "clean_untracked",
+  // 强制推送标签以 lease 把关远程，恢复放弃备份以内容哈希把关：都按调用时的代次执行，不换代次。
+  "tag_push_force", "discard_backup_restore",
 ]);
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
 const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
@@ -344,6 +368,7 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   "resetBranch", "stashBranch", "deleteRemoteTag", "worktreePrune", "applyPatch",
   "branchSwitchWithStash", "restoreCommitFile",
   "bisectStart", "bisectMark", "bisectReset", "cleanUntracked",
+  "tagPushForce", "discardBackupRestore",
 ]);
 
 /** agent 的 change 事件最多列出这么多条路径：列满时清单可能被截断，不能据此归属获取。 */
@@ -1488,6 +1513,12 @@ const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
   bisectMark: "标记二分排查结果",
   bisectReset: "结束并重置二分排查",
   cleanUntracked: "清理未跟踪文件",
+  tagMove: "移动标签",
+  tagPushForce: "强制推送标签",
+  tagFetch: "拉取远程标签",
+  ignoreFileWrite: "保存忽略规则",
+  untrackPaths: "取消跟踪文件",
+  discardBackupRestore: "恢复放弃的改动",
 };
 
 function reconnectWriteOutcome(
@@ -3365,6 +3396,172 @@ const apiBase = {
       paths,
       includeDirectories,
       includeIgnored,
+      generation,
+      requestId,
+    }),
+  /** R2：移动 / 重打标签；expectedOid 为 TagRecord.objectOid，外部已改动时返回 tag_changed。 */
+  tagMove: (
+    path: string,
+    name: string,
+    expectedOid: string,
+    target: string,
+    message: string | null,
+    sign: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<TagState>("tag_move", {
+      path,
+      name,
+      expectedOid,
+      target,
+      ...(message ? { message } : {}),
+      ...(sign ? { sign } : {}),
+      generation,
+      requestId,
+    }),
+  /** R2：以 lease 保护强制推送标签；expectedRemoteOid 取 RemoteTag.objectOid，null 表示要求远程不存在。 */
+  tagPushForce: (
+    path: string,
+    remote: string,
+    name: string,
+    expectedRemoteOid: string | null,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ) =>
+    invoke<TagState>("tag_push_force", withCredential(
+      { path, remote, name, expectedRemoteOid, generation, requestId },
+      credential,
+    )),
+  /** R3：从远程拉取标签；names 为 null 表示全部。不覆盖本地同名不同指向的标签。 */
+  tagFetch: (
+    path: string,
+    remote: string,
+    names: string[] | null,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ) =>
+    invoke<TagFetchResult>("tag_fetch", withCredential(
+      { path, remote, ...(names ? { names } : {}), generation, requestId },
+      credential,
+    )),
+  /** R5：验证标签签名（只读）。 */
+  tagVerify: (path: string, names: string[], generation: number, requestId: number) =>
+    invoke<TagVerifyReport>("tag_verify", { path, names, generation, requestId }),
+  /**
+   * R6：导出完整变更日志，进度经 onProgress 回报，可用 cancelJob(jobId) 取消。
+   * remoteSessionId 只由远端分派传入：桌面端循环拉取 agent 的 changelogChunk 并在本机写出。
+   */
+  tagChangelogExport: async (
+    path: string,
+    base: string | null,
+    head: string,
+    options: ChangelogOptions,
+    target: ChangelogTarget,
+    jobId: string,
+    onProgress: (progress: ChangelogProgress) => void,
+    generation: number,
+    requestId: number,
+    remoteSessionId?: string,
+  ) => {
+    const { Channel } = await import("@tauri-apps/api/core");
+    const channel = new Channel<ChangelogProgress>(onProgress);
+    return invoke<ChangelogExportResult>("tag_changelog_export", {
+      path,
+      base,
+      head,
+      options,
+      target,
+      jobId,
+      onProgress: channel,
+      generation,
+      requestId,
+      ...(remoteSessionId ? { remoteSessionId } : {}),
+    });
+  },
+  /** R6：取消在途的长任务（变更日志导出、区间文件分页）；任务已结束时返回 false。 */
+  cancelJob: (jobId: string) => invoke<boolean>("cancel_job", { jobId }),
+  /** R6/R7：区间文件列表分页（统计只覆盖当前页）。 */
+  compareFilesPage: (
+    path: string,
+    base: string | null,
+    head: string,
+    offset: number,
+    limit: number | null,
+    jobId: string | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<CompareFilesPage>("compare_files_page", {
+      path,
+      base,
+      head,
+      offset,
+      ...(limit != null ? { limit } : {}),
+      ...(jobId ? { jobId } : {}),
+      generation,
+      requestId,
+    }),
+  /** R8：只读、脱敏的全部 Git 配置视图。 */
+  gitConfigListAll: (path: string | null, generation: number | null, requestId: number) =>
+    invoke<GitConfigListAll>("git_config_list_all", {
+      ...(path ? { path } : {}),
+      ...(generation != null ? { generation } : {}),
+      requestId,
+    }),
+  /** R9：读取应用内身份档案。 */
+  identityProfilesGet: () => invoke<IdentityProfilesState>("identity_profiles_get"),
+  /** R9：校验并保存身份档案与「不再提示」仓库列表。 */
+  identityProfilesSet: (config: IdentityProfilesState) =>
+    invoke<IdentityProfilesState>("identity_profiles_set", { config }),
+  /** R9：把身份档案写入当前仓库的 local 配置（部分失败时报告已写项与失败项）。 */
+  identityProfileApply: (path: string, profileId: string, generation: number, requestId: number) =>
+    invoke<IdentityApplyResult>("identity_profile_apply", { path, profileId, generation, requestId }),
+  /** R10：读取 .gitignore 或 .git/info/exclude。 */
+  ignoreFileRead: (path: string, kind: IgnoreFileKind, generation: number, requestId: number) =>
+    invoke<IgnoreFileContent>("ignore_file_read", { path, kind, generation, requestId }),
+  /** R10：保存忽略规则；expectedHash 与当前内容不一致时返回 file_changed。 */
+  ignoreFileWrite: (
+    path: string,
+    kind: IgnoreFileKind,
+    content: string,
+    expectedHash: string | null,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<IgnoreFileWriteResult>("ignore_file_write", {
+      path,
+      kind,
+      content,
+      expectedHash,
+      generation,
+      requestId,
+    }),
+  /** R10：列出被忽略规则命中但仍被跟踪的文件。 */
+  ignoredTrackedFiles: (path: string, generation: number, requestId: number) =>
+    invoke<IgnoredTrackedFiles>("ignored_tracked_files", { path, generation, requestId }),
+  /** R10：取消跟踪所选路径（git rm --cached，不删除工作区文件）。 */
+  untrackPaths: (path: string, paths: string[], generation: number, requestId: number) =>
+    invoke<UntrackResult>("untrack_paths", { path, paths, generation, requestId }),
+  /** R17：列出最近的放弃备份。 */
+  discardBackupsList: (path: string, generation: number, requestId: number) =>
+    invoke<DiscardBackupList>("discard_backups_list", { path, generation, requestId }),
+  /** R17：从放弃备份恢复；paths 为 null 表示全部，overwrite 为已确认覆盖的冲突路径。 */
+  discardBackupRestore: (
+    path: string,
+    id: string,
+    paths: string[] | null,
+    overwrite: string[],
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<DiscardRestoreResult>("discard_backup_restore", {
+      path,
+      id,
+      ...(paths ? { paths } : {}),
+      ...(overwrite.length > 0 ? { overwrite } : {}),
       generation,
       requestId,
     }),
@@ -6075,7 +6272,264 @@ const remoteOverrides: Record<string, unknown> = {
       includeIgnored,
     });
   },
+
+  /* ---------------------------------------------------------------- *
+   * 标签、配置、忽略规则与放弃备份补强（可选能力）：旧组件没有时后端翻成
+   * remote_unsupported（提示更新远端组件），绝不回退本机 Git。
+   * ---------------------------------------------------------------- */
+
+  async tagMove(
+    path: string,
+    name: string,
+    expectedOid: string,
+    target: string,
+    message: string | null,
+    sign: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<TagState> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.tagMove(path, name, expectedOid, target, message, sign, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const fields: BridgePayload = { name, expectedOid, target };
+    if (message) fields.message = message;
+    if (sign) fields.sign = true;
+    const snapshot = await remoteBridgeWrite(session, generation, "tagMove", fields);
+    return await remoteTagStateOf(session, snapshot);
+  },
+
+  async tagPushForce(
+    path: string,
+    remote: string,
+    name: string,
+    expectedRemoteOid: string | null,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ): Promise<TagState> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.tagPushForce(path, remote, name, expectedRemoteOid, generation, requestId, credential);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const { snapshot, credentialNote } = await remoteSyncWrite(
+      session,
+      generation,
+      "tagPushForce",
+      withCredential({ remote, name, expectedRemoteOid }, credential),
+    );
+    const state = await remoteTagStateOf(session, snapshot);
+    return { ...state, snapshot: withCredentialNote(state.snapshot, credentialNote) };
+  },
+
+  async tagFetch(
+    path: string,
+    remote: string,
+    names: string[] | null,
+    generation: number,
+    requestId: number,
+    credential: HttpCredential | null = null,
+  ): Promise<TagFetchResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.tagFetch(path, remote, names, generation, requestId, credential);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeWriteResult(
+      session,
+      generation,
+      "tagFetch",
+      withCredential({ remote, ...(names ? { names } : {}) }, credential),
+    );
+    const value = bridgeField<TagFetchResult>(result, "tagFetch");
+    const note = (result as { credentialNote?: unknown }).credentialNote;
+    const snapshot = withCredentialNote(
+      remoteStatus(result.snapshot, session.generation),
+      typeof note === "string" && note ? note : undefined,
+    );
+    return {
+      ...value,
+      generation: session.generation,
+      state: { ...value.state, generation: session.generation, snapshot },
+    };
+  },
+
+  async tagVerify(path: string, names: string[], generation: number, requestId: number): Promise<TagVerifyReport> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.tagVerify(path, names, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "tagVerify", { names });
+    return { ...bridgeField<TagVerifyReport>(result, "tagVerify"), generation: session.generation };
+  },
+
+  /** 远端仓库：由桌面端按会话循环拉取 agent 的 changelogChunk 并在本机写出目标文件或正文。 */
+  async tagChangelogExport(
+    path: string,
+    base: string | null,
+    head: string,
+    options: ChangelogOptions,
+    target: ChangelogTarget,
+    jobId: string,
+    onProgress: (progress: ChangelogProgress) => void,
+    generation: number,
+    requestId: number,
+  ): Promise<ChangelogExportResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.tagChangelogExport(path, base, head, options, target, jobId, onProgress, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    return apiBase.tagChangelogExport(
+      path, base, head, options, target, jobId, onProgress, session.generation, requestId, session.sessionId,
+    );
+  },
+
+  async compareFilesPage(
+    path: string,
+    base: string | null,
+    head: string,
+    offset: number,
+    limit: number | null,
+    jobId: string | null,
+    generation: number,
+    requestId: number,
+  ): Promise<CompareFilesPage> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.compareFilesPage(path, base, head, offset, limit, jobId, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    // 分页读取可按 readId（即 requestId）取消，与文件读取同一条取消通道。
+    const result = await remoteBridgeRead(
+      session,
+      "compareFilesPage",
+      { base, head, offset, ...(limit != null ? { limit } : {}) },
+      requestId,
+    );
+    return { ...bridgeField<CompareFilesPage>(result, "compareFilesPage"), generation: session.generation };
+  },
+
+  async gitConfigListAll(path: string | null, generation: number | null, requestId: number): Promise<GitConfigListAll> {
+    if (!path || !isRemoteRepositoryKey(path)) return apiBase.gitConfigListAll(path, generation, requestId);
+    const session = generation != null ? remoteBridgeSession(path, generation) : remoteSession(path);
+    if (session.disconnected) {
+      throw remoteError("remote_disconnected", "远端连接已断开，这次 Git 配置读取没有发送。");
+    }
+    const result = await remoteBridgeRead(session, "gitConfigListAll");
+    return { ...bridgeField<GitConfigListAll>(result, "configAll"), generation: session.generation };
+  },
+
+  /**
+   * 远端仓库没有专门的 op：按档案逐项调用 agent 现有的 gitConfigSet（local 作用域）。
+   * 与本机一致，某一项失败不回滚已写项，结果里分别列出已写与失败。
+   */
+  async identityProfileApply(
+    path: string,
+    profileId: string,
+    generation: number,
+    requestId: number,
+  ): Promise<IdentityApplyResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.identityProfileApply(path, profileId, generation, requestId);
+    remoteBridgeSession(path, generation);
+    const { profiles } = await apiBase.identityProfilesGet();
+    const profile = profiles.find((item) => item.id === profileId);
+    if (!profile) throw remoteError("identity_profile_missing", "找不到这个身份档案，可能已被删除。", generation);
+    const setConfig = remoteOverrides.gitConfigSet as typeof apiBase.gitConfigSet;
+    const written: string[] = [];
+    const failed: IdentityApplyFailure[] = [];
+    let config: GitConfigSnapshot | null = null;
+    let current = generation;
+    for (const [key, value] of identityConfigEntries(profile)) {
+      try {
+        config = await setConfig(path, "local", key, value, current, requestId);
+        current = config.generation ?? remoteSession(path).generation;
+        written.push(key);
+      } catch (error) {
+        const failure = normalizeError(error);
+        failed.push({ key, code: failure.code, message: failure.message });
+        // 继续尝试其余项：结果待确认或连接断开时它们在发送前就会以同一原因失败，不会写入。
+        current = remoteSession(path).generation;
+      }
+    }
+    if (!config) {
+      config = await (remoteOverrides.gitConfigList as typeof apiBase.gitConfigList)(path, null, requestId);
+    }
+    return { generation: remoteSession(path).generation, profileId, written, failed, config };
+  },
+
+  async ignoreFileRead(path: string, kind: IgnoreFileKind, generation: number, requestId: number): Promise<IgnoreFileContent> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.ignoreFileRead(path, kind, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "ignoreFileRead", { kind });
+    return { ...bridgeField<IgnoreFileContent>(result, "ignoreFile"), generation: session.generation };
+  },
+
+  async ignoreFileWrite(
+    path: string,
+    kind: IgnoreFileKind,
+    content: string,
+    expectedHash: string | null,
+    generation: number,
+    requestId: number,
+  ): Promise<IgnoreFileWriteResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.ignoreFileWrite(path, kind, content, expectedHash, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const value = await remoteGitResult<IgnoreFileWriteResult>(session, generation, "ignoreFileWrite", "ignoreFile", {
+      kind,
+      content,
+      expectedHash,
+    });
+    return { ...value, file: { ...value.file, generation: value.generation } };
+  },
+
+  async ignoredTrackedFiles(path: string, generation: number, requestId: number): Promise<IgnoredTrackedFiles> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.ignoredTrackedFiles(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "ignoredTrackedFiles");
+    return { ...bridgeField<IgnoredTrackedFiles>(result, "ignoredTracked"), generation: session.generation };
+  },
+
+  async untrackPaths(path: string, paths: string[], generation: number, requestId: number): Promise<UntrackResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.untrackPaths(path, paths, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "untrackPaths", "untrack", { paths });
+  },
+
+  async discardBackupsList(path: string, generation: number, requestId: number): Promise<DiscardBackupList> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.discardBackupsList(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "discardBackupsList");
+    return { ...bridgeField<DiscardBackupList>(result, "discardBackups"), generation: session.generation };
+  },
+
+  async discardBackupRestore(
+    path: string,
+    id: string,
+    paths: string[] | null,
+    overwrite: string[],
+    generation: number,
+    requestId: number,
+  ): Promise<DiscardRestoreResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.discardBackupRestore(path, id, paths, overwrite, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "discardBackupRestore", "discardRestore", {
+      id,
+      ...(paths ? { paths } : {}),
+      ...(overwrite.length > 0 ? { overwrite } : {}),
+    });
+  },
 };
+
+/** R9：身份档案要写入的 local 配置项（按写入顺序）；空值不写。 */
+function identityConfigEntries(profile: IdentityProfile): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  if (profile.userName.trim()) entries.push(["user.name", profile.userName.trim()]);
+  if (profile.userEmail.trim()) entries.push(["user.email", profile.userEmail.trim()]);
+  if (profile.signingFormat) entries.push(["gpg.format", profile.signingFormat]);
+  if (profile.signingKey) entries.push(["user.signingkey", profile.signingKey]);
+  if (profile.signCommits != null) entries.push(["commit.gpgsign", profile.signCommits ? "true" : "false"]);
+  return entries;
+}
 
 /**
  * 同一个 api 对象：未覆盖的方法遇到远端仓库键时明确失败，

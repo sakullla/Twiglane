@@ -379,6 +379,23 @@ pub fn run() {
             detect_external_tools,
             set_external_tools,
             open_external_tool,
+            tag_move,
+            tag_push_force,
+            tag_fetch,
+            tag_verify,
+            tag_changelog_export,
+            cancel_job,
+            compare_files_page,
+            git_config_list_all,
+            identity_profiles_get,
+            identity_profiles_set,
+            identity_profile_apply,
+            ignore_file_read,
+            ignore_file_write,
+            ignored_tracked_files,
+            untrack_paths,
+            discard_backups_list,
+            discard_backup_restore,
             save_review_markdown,
             git_activity_log,
             clear_git_activity_log,
@@ -4004,6 +4021,350 @@ async fn open_external_tool(
     external_tools::open_external_tool(state.inner(), temps.inner(), request).await
 }
 
+/* ------------------------------------------------------------------ *
+ * 标签、配置、外部工具补强与 UI/UX 打磨：新增 IPC 命令（契约层）
+ *
+ * 领域实现在 git/tag_ops.rs、git/changelog.rs、git/range_files.rs、git/stream.rs、
+ * git/config.rs、git/identity_profile.rs、git/ignore_rules.rs、git/discard_backup.rs 中填充。
+ * ------------------------------------------------------------------ */
+
+/// R2：移动 / 重打标签（写锁内比对标签对象 oid，不一致返回 `tag_changed`）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_move(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    name: String,
+    expected_oid: String,
+    target: String,
+    message: Option<String>,
+    sign: Option<bool>,
+    generation: u64,
+    request_id: u64,
+) -> Result<TagState, AppError> {
+    crate::git::tag_ops::tag_move(
+        state.inner(),
+        &path,
+        &name,
+        &expected_oid,
+        &target,
+        message.as_deref(),
+        sign.unwrap_or(false),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R2：以 `--force-with-lease` 强制推送标签（支持 HTTP(S) 一次性凭据）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_push_force(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    remote: String,
+    name: String,
+    expected_remote_oid: Option<String>,
+    generation: u64,
+    request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
+) -> Result<TagState, AppError> {
+    crate::git::tag_ops::tag_push_force(
+        state.inner(),
+        &path,
+        &remote,
+        &name,
+        expected_remote_oid.as_deref(),
+        generation,
+        request_id,
+        credential.as_ref(),
+    )
+    .await
+}
+
+/// R3：从远程拉取标签（`names` 缺省为全部），不覆盖本地同名不同指向的标签。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_fetch(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    remote: String,
+    names: Option<Vec<String>>,
+    generation: u64,
+    request_id: u64,
+    credential: Option<crate::git::credential::HttpCredential>,
+) -> Result<crate::model::TagFetchResult, AppError> {
+    crate::git::tag_ops::tag_fetch(
+        state.inner(),
+        &path,
+        &remote,
+        names.as_deref(),
+        generation,
+        request_id,
+        credential.as_ref(),
+    )
+    .await
+}
+
+/// R5：验证标签签名（只读）。
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_verify(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    names: Vec<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::TagVerifyReport, AppError> {
+    crate::git::tag_ops::tag_verify(state.inner(), &path, &names, generation, request_id).await
+}
+
+/// R6：导出完整变更日志，进度经 `onProgress` 通道回报，可用 `cancel_job(jobId)` 取消。
+///
+/// 远端仓库由前端带上 `remoteSessionId`：桌面端循环拉取 agent 的 `changelogChunk` 并在本机写出。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn tag_changelog_export(
+    state: State<'_, Arc<Backend>>,
+    remote: State<'_, Arc<remote_worktree::RemoteWorktrees>>,
+    path: String,
+    base: Option<String>,
+    head: String,
+    options: crate::model::ChangelogOptions,
+    target: crate::model::ChangelogTarget,
+    job_id: String,
+    on_progress: tauri::ipc::Channel<crate::model::ChangelogProgress>,
+    generation: u64,
+    request_id: u64,
+    remote_session_id: Option<String>,
+) -> Result<crate::model::ChangelogExportResult, AppError> {
+    let progress: crate::git::changelog::ProgressSink = Arc::new(move |value| {
+        let _ = on_progress.send(value);
+    });
+    match remote_session_id {
+        Some(session_id) => {
+            let source = remote_worktree::changelog_source(remote.inner(), &session_id)?;
+            crate::git::changelog::export_from_chunks(
+                &source,
+                base.as_deref(),
+                &head,
+                &options,
+                &target,
+                &job_id,
+                progress,
+            )
+            .await
+        }
+        None => {
+            crate::git::changelog::tag_changelog_export(
+                state.inner(),
+                &path,
+                base.as_deref(),
+                &head,
+                &options,
+                &target,
+                &job_id,
+                progress,
+                generation,
+                request_id,
+            )
+            .await
+        }
+    }
+}
+
+/// R6：取消一个在途的长任务（变更日志导出、区间文件分页）。
+#[tauri::command(rename_all = "camelCase")]
+fn cancel_job(job_id: String) -> Result<bool, AppError> {
+    crate::git::stream::cancel_job(&job_id)
+}
+
+/// R6/R7：区间文件列表分页（统计只覆盖当前页）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn compare_files_page(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    base: Option<String>,
+    head: String,
+    offset: u32,
+    limit: Option<u32>,
+    job_id: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::CompareFilesPage, AppError> {
+    let limit = limit
+        .unwrap_or(crate::git::range_files::DEFAULT_PAGE_LIMIT)
+        .clamp(1, crate::git::range_files::MAX_PAGE_LIMIT);
+    crate::git::range_files::compare_files_page(
+        state.inner(),
+        &path,
+        base.as_deref(),
+        &head,
+        offset,
+        limit,
+        job_id.as_deref(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R8：只读、脱敏的全部 Git 配置视图。
+#[tauri::command(rename_all = "camelCase")]
+async fn git_config_list_all(
+    state: State<'_, Arc<Backend>>,
+    path: Option<String>,
+    generation: Option<u64>,
+    request_id: u64,
+) -> Result<crate::model::GitConfigListAll, AppError> {
+    crate::git::config::git_config_list_all(state.inner(), path.as_deref(), generation, request_id)
+        .await
+}
+
+/// R9：读取应用内身份档案与「不再提示」仓库列表。
+#[tauri::command(rename_all = "camelCase")]
+fn identity_profiles_get(
+    state: State<'_, Arc<Backend>>,
+) -> Result<crate::model::IdentityProfilesState, AppError> {
+    Ok(state.store.identity_profiles())
+}
+
+/// R9：校验并保存身份档案（不得含私钥内容）。
+#[tauri::command(rename_all = "camelCase")]
+fn identity_profiles_set(
+    state: State<'_, Arc<Backend>>,
+    config: crate::model::IdentityProfilesState,
+) -> Result<crate::model::IdentityProfilesState, AppError> {
+    let validated = crate::git::identity_profile::validate_identity_profiles(config)?;
+    state.store.set_identity_profiles(validated)
+}
+
+/// R9：把身份档案写入本地仓库的 local 配置（远端仓库由前端逐项调用 gitConfigSet）。
+#[tauri::command(rename_all = "camelCase")]
+async fn identity_profile_apply(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    profile_id: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::IdentityApplyResult, AppError> {
+    let profile = state
+        .store
+        .identity_profiles()
+        .profiles
+        .into_iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or_else(|| {
+            AppError::new("identity_profile_missing", "找不到这个身份档案，可能已被删除。")
+        })?;
+    crate::git::identity_profile::identity_profile_apply(
+        state.inner(),
+        &path,
+        &profile,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R10：读取 `.gitignore` 或 `.git/info/exclude`（内容 + 哈希）。
+#[tauri::command(rename_all = "camelCase")]
+async fn ignore_file_read(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    kind: crate::model::IgnoreFileKind,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::IgnoreFileContent, AppError> {
+    crate::git::ignore_rules::ignore_file_read(state.inner(), &path, kind, generation, request_id)
+        .await
+}
+
+/// R10：保存忽略规则（内容哈希不一致返回 `file_changed`）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn ignore_file_write(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    kind: crate::model::IgnoreFileKind,
+    content: String,
+    expected_hash: Option<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::IgnoreFileWriteResult, AppError> {
+    crate::git::ignore_rules::ignore_file_write(
+        state.inner(),
+        &path,
+        kind,
+        &content,
+        expected_hash.as_deref(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R10：列出被忽略规则命中但仍被跟踪的文件。
+#[tauri::command(rename_all = "camelCase")]
+async fn ignored_tracked_files(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::IgnoredTrackedFiles, AppError> {
+    crate::git::ignore_rules::ignored_tracked_files(state.inner(), &path, generation, request_id)
+        .await
+}
+
+/// R10：取消跟踪所选路径（`git rm --cached`，不删除工作区文件）。
+#[tauri::command(rename_all = "camelCase")]
+async fn untrack_paths(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    paths: Vec<String>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::UntrackResult, AppError> {
+    crate::git::ignore_rules::untrack_paths(state.inner(), &path, &paths, generation, request_id)
+        .await
+}
+
+/// R17：列出最近的放弃备份。
+#[tauri::command(rename_all = "camelCase")]
+async fn discard_backups_list(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::DiscardBackupList, AppError> {
+    crate::git::discard_backup::discard_backups_list(state.inner(), &path, generation, request_id)
+        .await
+}
+
+/// R17：从放弃备份恢复（冲突项只有在 `overwrite` 中确认后才覆盖）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn discard_backup_restore(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    id: String,
+    paths: Option<Vec<String>>,
+    overwrite: Option<Vec<String>>,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::DiscardRestoreResult, AppError> {
+    crate::git::discard_backup::discard_backup_restore(
+        state.inner(),
+        &path,
+        &id,
+        paths.as_deref(),
+        overwrite.as_deref().unwrap_or_default(),
+        generation,
+        request_id,
+    )
+    .await
+}
+
 /// R11：受控原子写出本地审阅 Markdown 文件（上限 4 MiB，不开启 `fs:*`）。
 #[tauri::command(rename_all = "camelCase")]
 async fn save_review_markdown(
@@ -4799,6 +5160,20 @@ two
             "interactive_rebase_plan",
             "interactive_rebase_start",
             "discard_changes",
+            "tag_move",
+            "tag_push_force",
+            "tag_fetch",
+            "tag_verify",
+            "tag_changelog_export",
+            "compare_files_page",
+            "git_config_list_all",
+            "identity_profile_apply",
+            "ignore_file_read",
+            "ignore_file_write",
+            "ignored_tracked_files",
+            "untrack_paths",
+            "discard_backups_list",
+            "discard_backup_restore",
         ] {
             let payload = payload_after(command);
             assert!(payload.contains("requestId"), "{command}: {payload}");

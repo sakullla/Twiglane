@@ -481,6 +481,10 @@ pub struct BranchState {
 pub struct TagRecord {
     pub name: String,
     pub target_oid: String,
+    /// 标签引用本身指向的对象：附注标签是标签对象 oid，轻量标签与 `target_oid` 相同。
+    /// 移动 / 重打标签以它作为期望值（`tag_move` 的 `expectedOid`）；旧后端缺省为空串。
+    #[serde(default)]
+    pub object_oid: String,
     /// 附注标签的标题行；轻量标签没有自己的说明，为空串。
     pub message: String,
     /// 附注标签取打标签时间，轻量标签取目标提交时间。
@@ -526,6 +530,10 @@ pub struct RemoteTag {
     pub name: String,
     /// 附注标签是解引用后的提交，可直接与 `TagRecord::target_oid` 比较。
     pub oid: String,
+    /// 远程引用 `refs/tags/<name>` 本身的值（附注标签为标签对象 oid）：强制推送的 lease 期望值。
+    /// 旧后端 / 旧远端组件缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1227,6 +1235,12 @@ pub struct DiscardResult {
     pub files: Vec<DiscardFilePlan>,
     pub boundary: String,
     pub snapshot: StatusSnapshot,
+    /// R17：本次放弃写入的备份清单 ID（`discard_backup_restore` 的 `id`）；预览或未备份时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_id: Option<String>,
+    /// R17：超出单次备份上限、不会备份的路径（预览时即列出，供确认弹窗事先提示）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -1668,6 +1682,60 @@ pub struct GitConfigEntry {
     pub global_value: Option<String>,
     pub effective_value: Option<String>,
     pub source: GitConfigSource,
+    /// R8：system 作用域的值；旧后端 / 旧远端组件缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_value: Option<String>,
+    /// R8：各作用域值所在的配置文件（`--show-origin`）；旧后端缺省。
+    #[serde(default, skip_serializing_if = "GitConfigOrigins::is_empty")]
+    pub origins: GitConfigOrigins,
+    /// R8：该键的元数据（分组、取值类型、可选值）；旧后端缺省，前端按文本处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<GitConfigKeySpec>,
+}
+
+/// R8：配置值来源文件（`--show-origin` 的 `file:<path>`，去掉前缀）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GitConfigOrigins {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+
+impl GitConfigOrigins {
+    pub fn is_empty(&self) -> bool {
+        self.local.is_none() && self.global.is_none() && self.system.is_none()
+    }
+}
+
+/// R8：白名单配置键的取值类型。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GitConfigValueKind {
+    Bool,
+    Enum,
+    Text,
+    Path,
+    Email,
+}
+
+/// R8：白名单配置键的元数据（`config.rs` 的 `CONFIG_KEYS` 表导出给界面）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfigKeySpec {
+    pub key: String,
+    /// 分组标识：`identity`、`commit`、`signing`、`sync`、`merge`、`core` 等。
+    pub group: String,
+    pub kind: GitConfigValueKind,
+    /// `Enum` 的可选值；其他类型为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
 
 /// R8：Git 配置白名单快照。无仓库时 `has_repo = false` 且 `generation = None`。
@@ -2024,9 +2092,10 @@ pub struct SaveReviewMarkdownResult {
 
 /// R9：外部工具类别（仅本地仓库）。
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ExternalToolKind {
+    #[default]
     Editor,
     Terminal,
     DiffTool,
@@ -2051,11 +2120,53 @@ pub struct ExternalToolEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExternalToolsConfig {
+    /// 旧单槽位（只读兼容输入）：`tools` 为空且旧槽位有值时，加载时迁移为 `tools + defaults`，
+    /// 下一次保存写新结构、旧槽位写空。
     pub editor: ExternalToolEntry,
     pub terminal: ExternalToolEntry,
     pub diff_tool: ExternalToolEntry,
     pub merge_tool: ExternalToolEntry,
+    /// R11：已配置的多个工具（同一类别可有多个）。
+    pub tools: Vec<ConfiguredExternalTool>,
+    /// R11：各类别的全局默认工具（工具 `id`）。
+    pub defaults: ExternalToolDefaults,
+    /// R11：仓库默认（仓库键 → 各类别默认工具 `id`），优先于全局默认。
+    pub repo_defaults: std::collections::BTreeMap<String, ExternalToolDefaults>,
 }
+
+/// R11：一个已配置的外部工具。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfiguredExternalTool {
+    /// 稳定标识（前端生成，保存时校验为短 token）。
+    pub id: String,
+    pub kind: ExternalToolKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    /// 显示名（如「IntelliJ IDEA 2026.3」）。
+    pub name: String,
+    pub executable: String,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// R11：各类别的默认工具 `id`；缺省表示未指定。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_tool: Option<String>,
+}
+
 
 /// R9：只读探测到的已安装本机外部工具。
 #[allow(dead_code)]
@@ -2067,6 +2178,15 @@ pub struct DetectedExternalTool {
     pub name: String,
     pub executable: String,
     pub default_args: Vec<String>,
+    /// R12：产品版本（JetBrains 读 `product-info.json` 的 `version`）；未知时缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// R12：构建号（`buildNumber`），同产品多版本按它降序。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_number: Option<String>,
+    /// R12：同产品多版本中的推荐默认项。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
 }
 
 /// R9：启动本地外部工具的结构化请求。
@@ -2076,6 +2196,9 @@ pub struct DetectedExternalTool {
 pub struct ExternalToolLaunchRequest {
     pub kind: ExternalToolKind,
     pub repo_path: String,
+    /// R11：指定工具；缺省 → 仓库默认 → 全局默认。
+    #[serde(default)]
+    pub tool_id: Option<String>,
     #[serde(default)]
     pub relative_path: Option<String>,
     #[serde(default)]
@@ -2230,5 +2353,437 @@ pub struct CleanResult {
     pub generation: u64,
     pub removed_paths: Vec<String>,
     pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
+/* ------------------------------------------------------------------ *
+ * 标签、配置、外部工具补强与 UI/UX 打磨：契约类型（T1）
+ *
+ * 领域实现分别在 git/tag_ops.rs、git/changelog.rs、git/range_files.rs、git/stream.rs、
+ * git/config.rs、git/identity_profile.rs、git/ignore_rules.rs、git/discard_backup.rs 与
+ * external_tools.rs 中填充；这里只定义跨 IPC / 远端协议的形状。
+ * ------------------------------------------------------------------ */
+
+/// R5：标签签名验证状态。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TagVerifyStatus {
+    Valid,
+    Invalid,
+    Unverifiable,
+    /// 轻量标签或未签名的附注标签。
+    Unsigned,
+}
+
+/// R5：单个标签的签名验证结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagVerifyResult {
+    pub name: String,
+    /// 标签对象 oid（结果按 `(name, tagOid)` 缓存）。
+    pub tag_oid: String,
+    pub status: TagVerifyStatus,
+    /// `unverifiable` / `invalid` 的原因代码：`missing_key`、`no_allowed_signers`、`tool_missing`、
+    /// `expired_key`、`revoked_key`、`bad_signature` 等。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 签名者（GnuPG uid 或 SSH principal）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    /// 签名密钥标识（GnuPG key id 或 SSH 指纹）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// `gpg`、`ssh` 或 `x509`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// 面向用户的说明（已脱敏）。
+    pub note: String,
+}
+
+/// R5：`tag_verify` 的批量结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagVerifyReport {
+    pub generation: u64,
+    pub results: Vec<TagVerifyResult>,
+}
+
+/// R3：`tag_fetch` 中没有拉取的单个标签及原因。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFetchIssue {
+    pub name: String,
+    /// `conflict`（本地同名不同指向，未覆盖）、`missing`（远程不存在）或 `failed`。
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_oid: Option<String>,
+    pub message: String,
+}
+
+/// R3：拉取远程标签的结果。`names` 为空表示拉取全部。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFetchResult {
+    pub generation: u64,
+    pub remote: String,
+    pub all: bool,
+    pub fetched: Vec<String>,
+    pub issues: Vec<TagFetchIssue>,
+    /// 拉取后的标签状态；一次性凭据的保存说明在 `state.snapshot.credentialNote`。
+    pub state: TagState,
+}
+
+/// R6：变更日志分组方式。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangelogGrouping {
+    /// 按时间序（新的在前）。
+    #[default]
+    Time,
+    /// 按 Conventional Commits 类型分组。
+    Conventional,
+}
+
+/// R6：变更日志输出格式。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangelogFormat {
+    #[default]
+    Markdown,
+    Text,
+}
+
+/// R6：变更日志生成选项。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChangelogOptions {
+    pub grouping: ChangelogGrouping,
+    pub include_merges: bool,
+    pub format: ChangelogFormat,
+}
+
+/// R6：变更日志写到哪里。文件路径必须为绝对路径且父目录存在（后端校验）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ChangelogTarget {
+    File { path: String },
+    Clipboard,
+}
+
+/// R6：变更日志生成阶段。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangelogPhase {
+    /// 正在统计提交数（`total` 尚未知）。
+    Counting,
+    /// 逐条写出中。
+    Writing,
+    /// 拼接分组 / 落盘。
+    Finishing,
+    Done,
+}
+
+/// R6：经 Channel 回报的变更日志进度（每 1000 条或 200 ms 一次）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogProgress {
+    pub job_id: String,
+    pub phase: ChangelogPhase,
+    pub done: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// R6：变更日志导出结果。剪贴板目标在 `content` 带回正文。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogExportResult {
+    pub job_id: String,
+    pub base_oid: Option<String>,
+    pub head_oid: String,
+    pub total: u64,
+    pub written: u64,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// R6：变更日志中的一条提交元数据（远端分块传输用）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogCommit {
+    pub oid: String,
+    pub author: String,
+    /// 作者时间（ISO 8601，`%aI`）。
+    pub date: String,
+    pub subject: String,
+}
+
+/// R6：远端 `changelogChunk` 的一块（≤ 2000 条）。`cursor` 为已发提交数（`--skip`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogChunk {
+    pub base_oid: Option<String>,
+    pub head_oid: String,
+    pub total: u64,
+    pub cursor: u64,
+    pub commits: Vec<ChangelogCommit>,
+    /// 下一块的游标；已到末尾时为 `None`。
+    pub next_cursor: Option<u64>,
+}
+
+/// R6/R7：区间文件列表的一页。统计（行数、二进制大小）只覆盖当前页。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareFilesPage {
+    pub generation: u64,
+    pub base: Option<String>,
+    pub head: String,
+    pub files: Vec<CommitFileChange>,
+    pub total: u64,
+    pub offset: u32,
+    pub has_more: bool,
+    /// 统计范围：当前固定为 `page`。
+    pub stats_scope: String,
+    /// 是否做了重命名探测；超大区间自动降级为 `false` 并在界面注明。
+    pub rename_detection: bool,
+}
+
+/// R8：全部配置视图中的一项（只读、已脱敏）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfigListEntry {
+    pub key: String,
+    /// 已脱敏的值：敏感键整体替换为 `••••`，其余经 URL userinfo / token 脱敏。
+    pub value: String,
+    /// `system`、`global`、`local`、`worktree` 或 `command`。
+    pub scope: String,
+    /// 来源（`--show-origin`，如配置文件路径），可能为空。
+    pub origin: String,
+    pub redacted: bool,
+    /// 是否在白名单内、可在上方编辑。
+    pub editable: bool,
+}
+
+/// R8：`git_config_list_all` 的只读全量视图。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConfigListAll {
+    pub has_repo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub entries: Vec<GitConfigListEntry>,
+}
+
+/// R9：身份档案匹配规则类型。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum IdentityRuleKind {
+    /// 远程 URL 的主机名命中。
+    RemoteHost,
+    /// 仓库路径前缀命中。
+    PathPrefix,
+}
+
+/// R9：身份档案匹配规则。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityRule {
+    pub kind: IdentityRuleKind,
+    pub pattern: String,
+}
+
+/// R9：应用内身份档案（持久化于 `state.json`，不含私钥内容）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdentityProfile {
+    pub id: String,
+    pub label: String,
+    pub user_name: String,
+    pub user_email: String,
+    /// `gpg.format`：`openpgp`、`ssh` 或 `x509`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_format: Option<String>,
+    /// `user.signingkey`：密钥 ID 或公钥路径（不是私钥内容）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
+    /// `commit.gpgsign`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_commits: Option<bool>,
+    pub rules: Vec<IdentityRule>,
+}
+
+/// R9：身份档案与「不再提示」的仓库列表。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdentityProfilesState {
+    pub profiles: Vec<IdentityProfile>,
+    /// 已选择「不再提示」的仓库键（上限 500，最近的在后）。
+    pub prompt_dismissed: Vec<String>,
+}
+
+/// R9：应用身份档案时写入失败的一项。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityApplyFailure {
+    pub key: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// R9：`identity_profile_apply` 的结果：已写入项与失败项分别报告，不回滚已写项。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityApplyResult {
+    pub generation: u64,
+    pub profile_id: String,
+    pub written: Vec<String>,
+    pub failed: Vec<IdentityApplyFailure>,
+    pub config: GitConfigSnapshot,
+}
+
+/// R10：可编辑的忽略规则文件。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum IgnoreFileKind {
+    /// 仓库根的 `.gitignore`。
+    Gitignore,
+    /// `.git/info/exclude`。
+    Exclude,
+}
+
+/// R10：忽略规则文件内容与内容哈希（保存时作为 `expectedHash`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoreFileContent {
+    pub generation: u64,
+    pub kind: IgnoreFileKind,
+    /// 显示用路径（相对仓库根，如 `.gitignore`、`.git/info/exclude`）。
+    pub path: String,
+    pub exists: bool,
+    pub content: String,
+    /// 内容哈希（SHA-256 十六进制）；文件不存在时为空串。
+    pub hash: String,
+}
+
+/// R10：保存忽略规则后的结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoreFileWriteResult {
+    pub generation: u64,
+    pub file: IgnoreFileContent,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R10：已被忽略规则命中、但仍被跟踪的文件（最多 5000 条 + 总数）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredTrackedFiles {
+    pub generation: u64,
+    pub paths: Vec<String>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
+/// R10：取消跟踪（`git rm --cached`）结果。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UntrackResult {
+    pub generation: u64,
+    pub untracked: Vec<String>,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R17：放弃备份中的单个文件。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardBackupFile {
+    pub path: String,
+    pub untracked: bool,
+    /// 是否备份了工作区内容。
+    pub has_worktree: bool,
+    /// 是否备份了索引条目。
+    pub has_index: bool,
+    pub size: u64,
+}
+
+/// R17：一次放弃写入的备份清单。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardBackup {
+    pub id: String,
+    /// 创建时间（Unix 秒）。
+    pub created_at: i64,
+    /// 过期时间（Unix 秒，创建后 7 天）。
+    pub expires_at: i64,
+    pub files: Vec<DiscardBackupFile>,
+    /// 超出单次上限未备份的路径。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+}
+
+/// R17：`discard_backups_list` 结果（新的在前）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardBackupList {
+    pub generation: u64,
+    pub backups: Vec<DiscardBackup>,
+}
+
+/// R17：恢复时当前内容与「放弃后预期内容」不一致的文件。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardRestoreConflict {
+    pub path: String,
+    /// `modified`（放弃后又被修改）、`exists`（未跟踪文件路径已被占用）等。
+    pub reason: String,
+}
+
+/// R17：`discard_backup_restore` 结果。冲突项未覆盖，需在 `overwrite` 中显式确认后重试。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardRestoreResult {
+    pub generation: u64,
+    pub id: String,
+    pub restored: Vec<String>,
+    pub conflicts: Vec<DiscardRestoreConflict>,
+    pub skipped: Vec<String>,
     pub snapshot: StatusSnapshot,
 }

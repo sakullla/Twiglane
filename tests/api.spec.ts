@@ -1407,3 +1407,175 @@ describe("核心 Git 短板补齐与体验增强（R1–R12）本地 IPC 参数�
     }
   });
 });
+
+describe("标签、配置、外部工具补强与放弃备份：IPC 契约", () => {
+  beforeEach(() => {
+    invoke.mockClear();
+  });
+
+  it("本地标签新命令按 camelCase 传参，可选字段只在使用时出现", async () => {
+    const cred = { username: "u", password: "p", remember: false };
+    await api.tagMove("/repo", "v1.0", "a".repeat(40), "HEAD~1", null, false, 5, 1);
+    expect(invoke).toHaveBeenLastCalledWith("tag_move", {
+      path: "/repo", name: "v1.0", expectedOid: "a".repeat(40), target: "HEAD~1", generation: 5, requestId: 1,
+    });
+    await api.tagMove("/repo", "v1.0", "a".repeat(40), "HEAD", "重打", true, 5, 2);
+    expect(invoke).toHaveBeenLastCalledWith("tag_move", {
+      path: "/repo", name: "v1.0", expectedOid: "a".repeat(40), target: "HEAD", message: "重打", sign: true, generation: 5, requestId: 2,
+    });
+    await api.tagPushForce("/repo", "origin", "v1.0", "b".repeat(40), 5, 3, cred);
+    expect(invoke).toHaveBeenLastCalledWith("tag_push_force", {
+      path: "/repo", remote: "origin", name: "v1.0", expectedRemoteOid: "b".repeat(40), generation: 5, requestId: 3, credential: cred,
+    });
+    // 远程没有该标签：lease 期望值为空（要求远程不存在），不带凭据时不出现 credential。
+    await api.tagPushForce("/repo", "origin", "v1.0", null, 5, 4);
+    expect(invoke).toHaveBeenLastCalledWith("tag_push_force", {
+      path: "/repo", remote: "origin", name: "v1.0", expectedRemoteOid: null, generation: 5, requestId: 4,
+    });
+    await api.tagFetch("/repo", "origin", ["v1.0", "v2.0"], 5, 5);
+    expect(invoke).toHaveBeenLastCalledWith("tag_fetch", {
+      path: "/repo", remote: "origin", names: ["v1.0", "v2.0"], generation: 5, requestId: 5,
+    });
+    await api.tagFetch("/repo", "origin", null, 5, 6, cred);
+    expect(invoke).toHaveBeenLastCalledWith("tag_fetch", {
+      path: "/repo", remote: "origin", generation: 5, requestId: 6, credential: cred,
+    });
+    await api.tagVerify("/repo", ["v1.0"], 5, 7);
+    expect(invoke).toHaveBeenLastCalledWith("tag_verify", { path: "/repo", names: ["v1.0"], generation: 5, requestId: 7 });
+  });
+
+  it("变更日志导出经 Channel 回报进度，区间文件按页读取，长任务按 jobId 取消", async () => {
+    const progress = vi.fn();
+    await api.tagChangelogExport(
+      "/repo", "c".repeat(40), "d".repeat(40),
+      { grouping: "conventional", includeMerges: false, format: "markdown" },
+      { kind: "file", path: "/tmp/CHANGELOG.md" }, "job-1", progress, 5, 8,
+    );
+    const [command, args] = invoke.mock.lastCall as [string, Record<string, unknown>];
+    expect(command).toBe("tag_changelog_export");
+    expect(args).toMatchObject({
+      path: "/repo", base: "c".repeat(40), head: "d".repeat(40),
+      options: { grouping: "conventional", includeMerges: false, format: "markdown" },
+      target: { kind: "file", path: "/tmp/CHANGELOG.md" }, jobId: "job-1", generation: 5, requestId: 8,
+    });
+    expect(args).not.toHaveProperty("remoteSessionId");
+    expect((args.onProgress as { onmessage?: unknown }).onmessage).toBe(progress);
+
+    await api.cancelJob("job-1");
+    expect(invoke).toHaveBeenLastCalledWith("cancel_job", { jobId: "job-1" });
+
+    await api.compareFilesPage("/repo", null, "d".repeat(40), 2000, null, null, 5, 9);
+    expect(invoke).toHaveBeenLastCalledWith("compare_files_page", {
+      path: "/repo", base: null, head: "d".repeat(40), offset: 2000, generation: 5, requestId: 9,
+    });
+    await api.compareFilesPage("/repo", "c".repeat(40), "d".repeat(40), 0, 500, "job-2", 5, 10);
+    expect(invoke).toHaveBeenLastCalledWith("compare_files_page", {
+      path: "/repo", base: "c".repeat(40), head: "d".repeat(40), offset: 0, limit: 500, jobId: "job-2", generation: 5, requestId: 10,
+    });
+  });
+
+  it("配置全量视图、身份档案、忽略规则与放弃备份按 camelCase 传参", async () => {
+    await api.gitConfigListAll(null, null, 11);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_list_all", { requestId: 11 });
+    await api.gitConfigListAll("/repo", 5, 12);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_list_all", { path: "/repo", generation: 5, requestId: 12 });
+
+    await api.identityProfilesGet();
+    expect(invoke).toHaveBeenLastCalledWith("identity_profiles_get", undefined);
+    const config = {
+      profiles: [{ id: "work", label: "工作", userName: "Dev", userEmail: "dev@example.com", rules: [{ kind: "remoteHost" as const, pattern: "git.example.com" }] }],
+      promptDismissed: ["/repo/a"],
+    };
+    await api.identityProfilesSet(config);
+    expect(invoke).toHaveBeenLastCalledWith("identity_profiles_set", { config });
+    await api.identityProfileApply("/repo", "work", 5, 13);
+    expect(invoke).toHaveBeenLastCalledWith("identity_profile_apply", { path: "/repo", profileId: "work", generation: 5, requestId: 13 });
+
+    await api.ignoreFileRead("/repo", "exclude", 5, 14);
+    expect(invoke).toHaveBeenLastCalledWith("ignore_file_read", { path: "/repo", kind: "exclude", generation: 5, requestId: 14 });
+    await api.ignoreFileWrite("/repo", "gitignore", "dist/\n", "f".repeat(64), 5, 15);
+    expect(invoke).toHaveBeenLastCalledWith("ignore_file_write", {
+      path: "/repo", kind: "gitignore", content: "dist/\n", expectedHash: "f".repeat(64), generation: 5, requestId: 15,
+    });
+    await api.ignoredTrackedFiles("/repo", 5, 16);
+    expect(invoke).toHaveBeenLastCalledWith("ignored_tracked_files", { path: "/repo", generation: 5, requestId: 16 });
+    await api.untrackPaths("/repo", ["dist/a.js"], 5, 17);
+    expect(invoke).toHaveBeenLastCalledWith("untrack_paths", { path: "/repo", paths: ["dist/a.js"], generation: 5, requestId: 17 });
+
+    await api.discardBackupsList("/repo", 5, 18);
+    expect(invoke).toHaveBeenLastCalledWith("discard_backups_list", { path: "/repo", generation: 5, requestId: 18 });
+    await api.discardBackupRestore("/repo", "1700000000-1", null, [], 5, 19);
+    expect(invoke).toHaveBeenLastCalledWith("discard_backup_restore", { path: "/repo", id: "1700000000-1", generation: 5, requestId: 19 });
+    await api.discardBackupRestore("/repo", "1700000000-1", ["a.txt"], ["a.txt"], 5, 20);
+    expect(invoke).toHaveBeenLastCalledWith("discard_backup_restore", {
+      path: "/repo", id: "1700000000-1", paths: ["a.txt"], overwrite: ["a.txt"], generation: 5, requestId: 20,
+    });
+
+    await api.openExternalTool({ kind: "editor", repoPath: "/repo", toolId: "idea-2026" });
+    expect(invoke).toHaveBeenLastCalledWith("open_external_tool", { request: { kind: "editor", repoPath: "/repo", toolId: "idea-2026" } });
+
+    for (const call of invoke.mock.calls) {
+      expect(call[1] ?? {}).not.toHaveProperty("request_id");
+    }
+  });
+
+  it("远端仓库键走 bridge op，可选能力缺失时如实返回 remote_unsupported，不回落本机命令", async () => {
+    const target = {
+      targetId: "host-a", targetRevision: "a".repeat(64), name: "构建主机 A", host: "build-alias",
+      effectiveHost: "builder-a.example", user: "dev", port: 22, authMethod: "key", defaultPath: "/srv/repo",
+    };
+    const key = remoteRepositoryKey(target.targetId, "/srv/repo");
+    const head = "c".repeat(40);
+    const snapshot = { repo: "repo-a", root: "/srv/repo", host: "build-a", head, branch: "main", generation: "g1", files: [] };
+    const calls: Array<Record<string, unknown>> = [];
+    const responses: unknown[] = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      switch (command) {
+        case "remote_worktree_targets":
+          return [target];
+        case "remote_worktree_open":
+          return { kind: "open", sessionId: "session-a", hostName: target.name, pendingWrite: null, snapshot };
+        case "remote_worktree_call": {
+          calls.push(args?.request as Record<string, unknown>);
+          const next = responses.shift();
+          if (next instanceof Error || (next && typeof next === "object" && "code" in next)) throw next;
+          return next;
+        }
+        default:
+          return null;
+      }
+    });
+    try {
+      const repository = await api.openRepository(key, 1);
+      const report = { generation: 99, results: [{ name: "v1", tagOid: "e".repeat(40), status: "valid", note: "签名有效。" }] };
+      responses.push({ repo: "repo-a", tagVerify: report });
+      const verified = await api.tagVerify(key, ["v1"], repository.generation, 2);
+      expect(verified).toMatchObject({ generation: repository.generation, results: report.results });
+      expect(calls.at(-1)).toMatchObject({ sessionId: "session-a", op: "tagVerify", fields: { names: ["v1"] } });
+
+      const page = { generation: 99, base: null, head, files: [], total: 0, offset: 0, hasMore: false, statsScope: "page", renameDetection: true };
+      responses.push({ repo: "repo-a", compareFilesPage: page });
+      const listed = await api.compareFilesPage(key, null, head, 0, 100, null, repository.generation, 3);
+      expect(listed).toMatchObject({ generation: repository.generation, total: 0, statsScope: "page" });
+      expect(calls.at(-1)).toMatchObject({ op: "compareFilesPage", fields: { base: null, head, offset: 0, limit: 100 }, readId: 3 });
+
+      responses.push({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+      await expect(api.ignoreFileRead(key, "gitignore", repository.generation, 4)).rejects.toMatchObject({ code: "remote_unsupported" });
+      expect(calls.at(-1)).toMatchObject({ op: "ignoreFileRead", fields: { kind: "gitignore" } });
+
+      // 变更日志导出：桌面端按会话循环拉取 changelogChunk，前端只多带 remoteSessionId。
+      const progress = vi.fn();
+      await api.tagChangelogExport(key, null, head, { grouping: "time", includeMerges: true, format: "text" }, { kind: "clipboard" }, "job-r", progress, repository.generation, 5);
+      const exportCall = invoke.mock.calls.find(([command]) => command === "tag_changelog_export");
+      expect(exportCall?.[1]).toMatchObject({ path: key, head, jobId: "job-r", remoteSessionId: "session-a", target: { kind: "clipboard" } });
+
+      for (const local of ["tag_verify", "compare_files_page", "ignore_file_read"]) {
+        expect(invoke.mock.calls.some(([command]) => command === local)).toBe(false);
+      }
+    } finally {
+      await api.closeRepository().catch(() => undefined);
+      invoke.mockReset();
+      invoke.mockImplementation(async () => ({ ok: true }));
+    }
+  });
+});

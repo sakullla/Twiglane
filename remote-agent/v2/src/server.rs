@@ -18,30 +18,35 @@ use crate::error::{AppError, SyncEffect};
 use crate::events::{self, ChangeFeed};
 use crate::git::activity;
 use crate::git::bisect;
+use crate::git::changelog;
 use crate::git::changes;
 use crate::git::clean;
 use crate::git::command::common_dir_command;
 use crate::git::config;
+use crate::git::discard_backup;
 use crate::git::document::{self, DocumentSource};
 use crate::git::files::{self, DeleteMode, RepositoryCreateEntryKind};
 use crate::git::gate::RepoWriteLock;
 use crate::git::heads;
 use crate::git::history::{self, HistoryOptions, HistoryRequest};
+use crate::git::ignore_rules;
 use crate::git::ops::{self, Backend, RepoState};
 use crate::git::patch as patch_ops;
+use crate::git::range_files;
 use crate::git::rebase_editor;
 use crate::git::reflog;
 use crate::git::resolve;
 use crate::git::runner::RealRunner;
 use crate::git::schedule::{internal_request_id, JobKind};
 use crate::git::sync;
+use crate::git::tag_ops;
 use crate::git::tags;
 use crate::git::task;
 use crate::git::worktree as worktree_ops;
 use crate::identity::{git_path, worktree_changed, WorktreeIdentity};
 use crate::model::{
-    CommitOptions, DiffLineSelection, GitConfigScope, PatchApplyMode, PatchExportSource,
-    RepositorySearchScope, ResetMode, StashOptions, TaskReview, WorktreeCreateMode,
+    CommitOptions, DiffLineSelection, GitConfigScope, IgnoreFileKind, PatchApplyMode,
+    PatchExportSource, RepositorySearchScope, ResetMode, StashOptions, TaskReview, WorktreeCreateMode,
 };
 use crate::protocol::{self, Request, CAPABILITIES, MAX_IN_FLIGHT, MAX_REQUEST_BYTES, PROTOCOL};
 use crate::pty::{self, FrameEvents};
@@ -190,6 +195,13 @@ enum WriteOp {
     BisectMark,
     BisectReset,
     CleanUntracked,
+    // 标签、忽略规则与放弃备份补强（R2、R3、R10、R17）：可选写入能力，带跨进程写锁与回执。
+    TagMove,
+    TagPushForce,
+    TagFetch,
+    IgnoreFileWrite,
+    UntrackPaths,
+    DiscardBackupRestore,
 }
 
 /// 全部写入操作：`parse` 与 `name` 用同一份清单，避免协议名和执行分支各记一份。
@@ -268,6 +280,12 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::BisectMark,
     WriteOp::BisectReset,
     WriteOp::CleanUntracked,
+    WriteOp::TagMove,
+    WriteOp::TagPushForce,
+    WriteOp::TagFetch,
+    WriteOp::IgnoreFileWrite,
+    WriteOp::UntrackPaths,
+    WriteOp::DiscardBackupRestore,
 ];
 
 impl WriteOp {
@@ -289,6 +307,9 @@ impl WriteOp {
                 | Self::DeleteRemoteBranch
                 | Self::TagPush
                 | Self::DeleteRemoteTag
+                // 标签强推与拉取访问远程：取消要能停掉这条远程命令。
+                | Self::TagPushForce
+                | Self::TagFetch
                 // 顺手删除远程分支会 push --delete：取消要能停掉这条远程命令。
                 | Self::WorktreeRemoveWithBranches
         )
@@ -370,6 +391,12 @@ impl WriteOp {
             Self::BisectMark => "bisectMark",
             Self::BisectReset => "bisectReset",
             Self::CleanUntracked => "cleanUntracked",
+            Self::TagMove => "tagMove",
+            Self::TagPushForce => "tagPushForce",
+            Self::TagFetch => "tagFetch",
+            Self::IgnoreFileWrite => "ignoreFileWrite",
+            Self::UntrackPaths => "untrackPaths",
+            Self::DiscardBackupRestore => "discardBackupRestore",
         }
     }
 
@@ -612,7 +639,8 @@ impl Context {
             let id = request.id.clone();
             let limit = file_response_limit(&request);
             let result = if matches!(request.op.as_str(), "listDirectory" | "directory" | "fileContent" | "filePreview" | "fileCopy" | "projectCandidates"
-                | "document" | "documentResource" | "documentRemoteImage" | "pathSearch" | "contentSearch" | "editSnapshot" | "history" | "lineHistory")
+                | "document" | "documentResource" | "documentRemoteImage" | "pathSearch" | "contentSearch" | "editSnapshot" | "history" | "lineHistory"
+                | "changelogChunk" | "compareFilesPage")
             {
                 tokio::select! {
                     biased;
@@ -717,6 +745,14 @@ impl Context {
             "commitWorktreeFileDiff" => self.commit_worktree_file_diff(&request.fields, cancel).await,
             "bisectState" => self.bisect_state(&request.fields, cancel).await,
             "cleanPreview" => self.clean_preview(&request.fields, cancel).await,
+            // 标签、配置、忽略规则与放弃备份补强只读入口（可选能力）。
+            "tagVerify" => self.tag_verify(&request.fields, cancel).await,
+            "changelogChunk" => self.changelog_chunk(&request.fields, cancel).await,
+            "compareFilesPage" => self.compare_files_page(&request.fields, cancel).await,
+            "gitConfigListAll" => self.git_config_list_all(&request.fields, cancel).await,
+            "ignoreFileRead" => self.ignore_file_read(&request.fields, cancel).await,
+            "ignoredTrackedFiles" => self.ignored_tracked_files(&request.fields, cancel).await,
+            "discardBackupsList" => self.discard_backups_list(&request.fields, cancel).await,
             op @ ("changeRequestGitState" | "changeRequestRemotes" | "changeRequestTracking") => {
                 self.change_request_facts(op, &request.fields, cancel).await
             }
@@ -1722,6 +1758,174 @@ impl Context {
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "bisect": state }))
+    }
+
+    /// 标签签名验证（只读）。
+    async fn tag_verify(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let names = string_list_field(fields, "names")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let report = tag_ops::tag_verify(
+            &self.backend,
+            &session.key,
+            &names,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "tagVerify": report }))
+    }
+
+    /// 变更日志的一块提交元数据（≤ 2000 条），桌面端循环拉取并在本机写出。
+    async fn changelog_chunk(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let base = optional_text_field(fields, "base")?.filter(|base| !base.is_empty());
+        let head = string_field(fields, "head")?;
+        let cursor = optional_u64_field(fields, "cursor")?.unwrap_or(0);
+        let limit = optional_u64_field(fields, "limit")?
+            .map(|limit| limit.min(u64::from(changelog::CHUNK_LIMIT)) as u32)
+            .unwrap_or(changelog::CHUNK_LIMIT);
+        let include_merges = bool_field(fields, "includeMerges");
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let chunk = changelog::changelog_chunk(
+            &self.backend,
+            &session.key,
+            base.as_deref(),
+            &head,
+            cursor,
+            limit,
+            include_merges,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "changelogChunk": chunk }))
+    }
+
+    /// 区间文件列表的一页（统计只覆盖当前页）。
+    async fn compare_files_page(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let base = optional_text_field(fields, "base")?.filter(|base| !base.is_empty());
+        let head = string_field(fields, "head")?;
+        let offset = u32::try_from(optional_u64_field(fields, "offset")?.unwrap_or(0))
+            .map_err(|_| AppError::new("invalid_request", "分页偏移超出范围。"))?;
+        let limit = optional_u64_field(fields, "limit")?
+            .map(|limit| limit.clamp(1, u64::from(range_files::MAX_PAGE_LIMIT)) as u32)
+            .unwrap_or(range_files::DEFAULT_PAGE_LIMIT);
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let page = range_files::compare_files_page(
+            &self.backend,
+            &session.key,
+            base.as_deref(),
+            &head,
+            offset,
+            limit,
+            None,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "compareFilesPage": page }))
+    }
+
+    /// 只读、脱敏的全部 Git 配置。
+    async fn git_config_list_all(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let all = config::git_config_list_all(
+            &self.backend,
+            Some(&session.key),
+            Some(generation),
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "configAll": all }))
+    }
+
+    /// 读取 `.gitignore` 或 `.git/info/exclude`（内容 + 哈希）。
+    async fn ignore_file_read(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let kind: IgnoreFileKind = deserialize_field(fields, "kind")?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let file = ignore_rules::ignore_file_read(
+            &self.backend,
+            &session.key,
+            kind,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "ignoreFile": file }))
+    }
+
+    /// 被忽略规则命中但仍被跟踪的文件。
+    async fn ignored_tracked_files(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let listed = ignore_rules::ignored_tracked_files(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "ignoredTracked": listed }))
+    }
+
+    /// 最近的放弃备份。
+    async fn discard_backups_list(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let list = discard_backup::discard_backups_list(
+            &self.backend,
+            &session.key,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "discardBackups": list }))
     }
 
     async fn clean_preview(
@@ -3902,6 +4106,105 @@ impl Context {
                 .await?;
                 Ok(("clean".to_string(), to_value(result)?))
             }
+            WriteOp::TagMove => {
+                let name = string_field(fields, "name")?;
+                let expected_oid = string_field(fields, "expectedOid")?;
+                let target = string_field(fields, "target")?;
+                let message = optional_text_field(fields, "message")?;
+                let sign = bool_field(fields, "sign");
+                let state = tag_ops::tag_move(
+                    backend,
+                    path,
+                    &name,
+                    &expected_oid,
+                    &target,
+                    message.as_deref(),
+                    sign,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("tags".to_string(), to_value(state)?))
+            }
+            WriteOp::TagPushForce => {
+                let remote = string_field(fields, "remote")?;
+                let name = string_field(fields, "name")?;
+                let expected = optional_text_field(fields, "expectedRemoteOid")?.filter(|oid| !oid.is_empty());
+                let state = tag_ops::tag_push_force(
+                    backend,
+                    path,
+                    &remote,
+                    &name,
+                    expected.as_deref(),
+                    generation,
+                    request_id,
+                    credential_field(fields)?.as_ref(),
+                )
+                .await?;
+                Ok(("tags".to_string(), to_value(state)?))
+            }
+            WriteOp::TagFetch => {
+                let remote = string_field(fields, "remote")?;
+                let names = match field(fields, "names") {
+                    Some(_) => Some(string_list_field(fields, "names")?),
+                    None => None,
+                };
+                let result = tag_ops::tag_fetch(
+                    backend,
+                    path,
+                    &remote,
+                    names.as_deref(),
+                    generation,
+                    request_id,
+                    credential_field(fields)?.as_ref(),
+                )
+                .await?;
+                Ok(("tagFetch".to_string(), to_value(result)?))
+            }
+            WriteOp::IgnoreFileWrite => {
+                let kind: IgnoreFileKind = deserialize_field(fields, "kind")?;
+                let content = raw_text_field(fields, "content")?;
+                let expected_hash = optional_text_field(fields, "expectedHash")?;
+                let result = ignore_rules::ignore_file_write(
+                    backend,
+                    path,
+                    kind,
+                    &content,
+                    expected_hash.as_deref(),
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("ignoreFile".to_string(), to_value(result)?))
+            }
+            WriteOp::UntrackPaths => {
+                let paths = string_list_field(fields, "paths")?;
+                let result =
+                    ignore_rules::untrack_paths(backend, path, &paths, generation, request_id).await?;
+                Ok(("untrack".to_string(), to_value(result)?))
+            }
+            WriteOp::DiscardBackupRestore => {
+                let id = string_field(fields, "id")?;
+                let paths = match field(fields, "paths") {
+                    Some(_) => Some(string_list_field(fields, "paths")?),
+                    None => None,
+                };
+                let overwrite = match field(fields, "overwrite") {
+                    Some(_) => string_list_field(fields, "overwrite")?,
+                    None => Vec::new(),
+                };
+                let result = discard_backup::discard_backup_restore(
+                    backend,
+                    path,
+                    &id,
+                    paths.as_deref(),
+                    &overwrite,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("discardRestore".to_string(), to_value(result)?))
+            }
             // 分支计划、删除工作区、远程与本地分支几段共享实现的 future 都很大：单独装箱，
             // 不把它们并进 execute 的状态机（调试构建下会撑爆工作线程的栈）。
             WriteOp::WorktreeRemoveWithBranches => Box::pin(self.remove_worktree_with_branches(fields, session)).await,
@@ -4514,6 +4817,8 @@ fn optional_lines(
 /// - `tagSignAuth`：`tagCreate` 支持 `sign`，`tagPush` 支持一次性 `credential`。
 /// - `worktreeModes`：`worktreeCreate` 支持 `existing-branch` / `detach` 模式。
 /// - `activityLog`：支持每仓脱敏内存态 Git 活动日志读取与清空。
+/// - `discardBackup`：`discard` / `discardHunks` / `discardLines` 写入前备份被放弃的内容，
+///   可经 `discardBackupsList` / `discardBackupRestore` 恢复。
 pub const AGENT_FEATURES: &[&str] = &[
     "syncCredential",
     "mergeSquash",
@@ -4523,6 +4828,7 @@ pub const AGENT_FEATURES: &[&str] = &[
     "tagSignAuth",
     "worktreeModes",
     "activityLog",
+    "discardBackup",
 ];
 
 /// 同步类写入的一次性 HTTP(S) 凭据字段。只在这一次 Git 进程的环境变量里使用，

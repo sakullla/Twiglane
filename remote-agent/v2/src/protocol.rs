@@ -207,6 +207,20 @@ pub const CAPABILITIES: &[&str] = &[
     "bisectReset",
     "cleanPreview",
     "cleanUntracked",
+    // 标签、配置、忽略规则与放弃备份补强（R2–R6、R8、R10、R17，可选能力）
+    "tagMove",
+    "tagPushForce",
+    "tagFetch",
+    "tagVerify",
+    "changelogChunk",
+    "compareFilesPage",
+    "gitConfigListAll",
+    "ignoreFileRead",
+    "ignoreFileWrite",
+    "ignoredTrackedFiles",
+    "untrackPaths",
+    "discardBackupsList",
+    "discardBackupRestore",
 ];
 
 pub struct Request {

@@ -2616,6 +2616,14 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "commitWorktreeFileDiff",
     "bisectState",
     "cleanPreview",
+    // 标签、配置、忽略规则与放弃备份补强（可选能力）只读 op
+    "tagVerify",
+    "changelogChunk",
+    "compareFilesPage",
+    "gitConfigListAll",
+    "ignoreFileRead",
+    "ignoredTrackedFiles",
+    "discardBackupsList",
 ];
 
 /// 写入 op：每类写入自成一类回执，因此 op 名原样进入 journal，不作为「同类」合并。
@@ -2694,6 +2702,13 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "bisectMark",
     "bisectReset",
     "cleanUntracked",
+    // 标签、配置、忽略规则与放弃备份补强（可选能力）写入 op
+    "tagMove",
+    "tagPushForce",
+    "tagFetch",
+    "ignoreFileWrite",
+    "untrackPaths",
+    "discardBackupRestore",
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
@@ -2757,6 +2772,20 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "cleanUntracked",
     // 标签视图的区间读取（可选能力）：旧组件没有时只影响变更区，提示更新远端组件。
     "tagRange",
+    // 标签、配置、忽略规则与放弃备份补强：旧组件没有也能打开仓库，调用时按 remote_unsupported 提示升级。
+    "tagMove",
+    "tagPushForce",
+    "tagFetch",
+    "tagVerify",
+    "changelogChunk",
+    "compareFilesPage",
+    "gitConfigListAll",
+    "ignoreFileRead",
+    "ignoreFileWrite",
+    "ignoredTrackedFiles",
+    "untrackPaths",
+    "discardBackupsList",
+    "discardBackupRestore",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -2770,10 +2799,53 @@ fn optional_unsupported(op: &str, response: Result<Value>) -> Result<Value> {
     }
 }
 
+/// R6：桌面端为远端仓库导出完整变更日志时的分块来源：逐块调用 agent 的只读 `changelogChunk`，
+/// 由 `git::changelog::export_from_chunks` 在本机流式写出。旧组件没有这项能力时按
+/// `remote_unsupported` 提示升级。
+pub(crate) struct RemoteChangelogSource {
+    session: Arc<Session>,
+}
+
+/// 按会话取分块来源；审查会话同样核对绑定，与桥接调用一致。
+pub(crate) fn changelog_source(state: &RemoteWorktrees, session_id: &str) -> Result<RemoteChangelogSource> {
+    let session = state.session(session_id)?;
+    if let Some(id) = &session.review_id {
+        state.reviews.lock().unwrap().check_bound(id, session_id, &session)?;
+    }
+    Ok(RemoteChangelogSource { session })
+}
+
+impl crate::git::changelog::ChunkSource for RemoteChangelogSource {
+    fn fetch<'a>(
+        &'a self,
+        base: Option<&'a str>,
+        head: &'a str,
+        cursor: u64,
+        limit: u32,
+        include_merges: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::model::ChangelogChunk>> + Send + 'a>> {
+        Box::pin(async move {
+            let fields = json!({
+                "repo": self.session.repo,
+                "base": base,
+                "head": head,
+                "cursor": cursor,
+                "limit": limit,
+                "includeMerges": include_merges,
+            });
+            let result = optional_unsupported("changelogChunk", self.session.agent.rpc("changelogChunk", fields).await)?;
+            serde_json::from_value(result["changelogChunk"].clone())
+                .map_err(|_| AppError::new("remote_protocol", "远端返回的变更日志分块格式无效。"))
+        })
+    }
+}
+
 const FILE_READ_OPS: &[&str] = &[
     "directory", "fileContent", "filePreview", "document", "documentResource",
     "documentRemoteImage", "pathSearch", "contentSearch", "editSnapshot", "projectCandidates",
     "history", "lineHistory",
+    // 超大区间的分块 / 分页读取：可按 readId 取消。
+    "changelogChunk", "compareFilesPage",
 ];
 const TERMINAL_OPS: &[&str] = &[
     "terminalProfiles", "terminalList", "terminalCreate", "terminalAttach",
@@ -3636,7 +3708,11 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "commit" => Some("commit"),
         "mergeStart" | "mergeComplete" | "mergeAbort" | "resolveConflict" => Some("merge"),
         "stashSave" | "stashApply" | "stashPop" | "stashDelete" | "stashBranch" => Some("stash"),
-        "tagCreate" | "tagDelete" | "tagPush" | "deleteRemoteTag" => Some("tags"),
+        "tagCreate" | "tagDelete" | "tagPush" | "deleteRemoteTag" | "tagMove" | "tagPushForce" => Some("tags"),
+        "tagFetch" => Some("tagFetch"),
+        "ignoreFileWrite" => Some("ignoreFile"),
+        "untrackPaths" => Some("untrack"),
+        "discardBackupRestore" => Some("discardRestore"),
         "worktreeCreate" => Some("worktree"),
         "worktreeRemoveWithBranches" => Some("removal"),
         "worktreePrune" => Some("prune"),
@@ -3735,7 +3811,7 @@ async fn finish_write(
                         ("associateUpstream", Some("fetched")) => ("fetched", "已获取远程引用，上游关联尚未确认。"),
                         ("pull", Some("fetched")) => ("fetched", "已获取远程引用，拉取未全部完成。"),
                         ("resumePush", Some("pushed")) => ("pushed", "原提交已推送，上游跟踪尚未确认。"),
-                        ("push" | "publishBranch" | "pushToRemote" | "forcePushWithLease" | "branchPublish" | "deleteRemoteBranch" | "tagPush" | "deleteRemoteTag", Some("refs_pushed")) =>
+                        ("push" | "publishBranch" | "pushToRemote" | "forcePushWithLease" | "branchPublish" | "deleteRemoteBranch" | "tagPush" | "deleteRemoteTag" | "tagPushForce", Some("refs_pushed")) =>
                             ("refs_pushed", "部分远程引用已更新。"),
                         _ => return Ok(pending_unknown(pending)),
                     };
@@ -4484,6 +4560,34 @@ input.on("line", line => {
         for code in ["busy_skipped", "remote_exists", "remote_branches_changed"] {
             assert_eq!(remote_error(code).code, code, "{code} 保留原分类");
         }
+    }
+
+    #[test]
+    fn tag_config_ignore_and_backup_ops_are_optional_bridge_capabilities() {
+        for op in [
+            "tagVerify", "changelogChunk", "compareFilesPage", "gitConfigListAll",
+            "ignoreFileRead", "ignoredTrackedFiles", "discardBackupsList",
+        ] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op}");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+        }
+        for op in ["tagMove", "tagPushForce", "tagFetch", "ignoreFileWrite", "untrackPaths", "discardBackupRestore"] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Write)), "{op}");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "旧组件没有 {op} 也能打开仓库");
+            let missing = optional_unsupported(op, Err(AppError::new("unsupported_op", "x"))).unwrap_err();
+            assert_eq!(missing.code, "remote_unsupported", "{op}");
+            assert!(definitive_error(&missing.code), "旧组件拒绝时这次写入一定没有生效");
+        }
+        // 超大区间的分块 / 分页读取可按 readId 取消。
+        assert!(FILE_READ_OPS.contains(&"changelogChunk"));
+        assert!(FILE_READ_OPS.contains(&"compareFilesPage"));
+        // 写入结果字段：标签写入带回标签状态，其余带回各自的结果 DTO。
+        assert_eq!(write_result_field("tagMove"), Some("tags"));
+        assert_eq!(write_result_field("tagPushForce"), Some("tags"));
+        assert_eq!(write_result_field("tagFetch"), Some("tagFetch"));
+        assert_eq!(write_result_field("ignoreFileWrite"), Some("ignoreFile"));
+        assert_eq!(write_result_field("untrackPaths"), Some("untrack"));
+        assert_eq!(write_result_field("discardBackupRestore"), Some("discardRestore"));
     }
 
     #[test]

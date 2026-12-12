@@ -1028,6 +1028,8 @@ export interface BranchState {
 export interface TagRecord {
   name: string;
   targetOid: string;
+  /** 标签引用本身指向的对象：附注标签为标签对象 oid，轻量标签同 targetOid。移动标签时作为 expectedOid；旧后端缺省。 */
+  objectOid?: string;
   /** 附注标签的标题行；轻量标签为空串（旧后端可能借用提交标题）。 */
   message: string;
   /** 附注标签为打标签时间，轻量标签为提交时间（秒）。 */
@@ -1071,6 +1073,8 @@ export interface TagRange {
 export interface RemoteTag {
   name: string;
   oid: string;
+  /** 远程引用本身的值（附注标签为标签对象 oid）：强制推送的 lease 期望值；旧后端 / 旧远端组件缺省。 */
+  objectOid?: string | null;
 }
 
 export interface TagState {
@@ -1731,6 +1735,10 @@ export interface DiscardResult {
   files: DiscardFilePlan[];
   boundary: string;
   snapshot: StatusSnapshot;
+  /** R17：本次放弃写入的备份清单 ID；预览、未备份或旧后端时缺省。 */
+  backupId?: string | null;
+  /** R17：超出单次备份上限、不会备份的路径（预览时即列出）。 */
+  backupSkipped?: string[];
 }
 
 /** 逐行追溯里的一个提交；未提交的行归到 uncommitted 的虚拟提交上。 */
@@ -1846,6 +1854,32 @@ export interface GitConfigEntry {
   globalValue: string | null;
   effectiveValue: string | null;
   source: GitConfigSource;
+  /** R8：system 作用域的值；旧后端 / 旧远端组件缺省。 */
+  systemValue?: string | null;
+  /** R8：各作用域值所在的配置文件（`--show-origin`）；旧后端缺省。 */
+  origins?: GitConfigOrigins;
+  /** R8：键元数据（分组、取值类型、可选值）；旧后端缺省时按文本处理。 */
+  spec?: GitConfigKeySpec | null;
+}
+
+/** R8：配置值来源文件。 */
+export interface GitConfigOrigins {
+  local?: string | null;
+  global?: string | null;
+  system?: string | null;
+}
+
+/** R8：白名单配置键的取值类型。 */
+export type GitConfigValueKind = "bool" | "enum" | "text" | "path" | "email";
+
+/** R8：白名单配置键的元数据。 */
+export interface GitConfigKeySpec {
+  key: string;
+  /** 分组标识：identity、commit、signing、sync、merge、core 等。 */
+  group: string;
+  kind: GitConfigValueKind;
+  /** enum 的可选值。 */
+  options?: string[];
 }
 
 /** R8：Git 配置白名单快照。无仓库时 hasRepo 为 false 且 generation 为 null/缺省。 */
@@ -2073,10 +2107,36 @@ export interface ExternalToolEntry {
 
 /** R9：持久化于 `state.json` 的外部工具配置集合。 */
 export interface ExternalToolsConfig {
+  /** 旧单槽位（只读兼容输入）：`tools` 为空且旧槽位有值时由后端迁移为 tools + defaults。 */
   editor: ExternalToolEntry;
   terminal: ExternalToolEntry;
   diffTool: ExternalToolEntry;
   mergeTool: ExternalToolEntry;
+  /** R11：已配置的多个工具；旧响应缺省。 */
+  tools?: ConfiguredExternalTool[];
+  /** R11：各类别的全局默认工具 id。 */
+  defaults?: ExternalToolDefaults;
+  /** R11：仓库键 → 各类别默认工具 id，优先于全局默认。 */
+  repoDefaults?: Record<string, ExternalToolDefaults>;
+}
+
+/** R11：一个已配置的外部工具。 */
+export interface ConfiguredExternalTool {
+  id: string;
+  kind: ExternalToolKind;
+  presetId?: string | null;
+  name: string;
+  executable: string;
+  args: string[];
+  version?: string | null;
+}
+
+/** R11：各类别的默认工具 id；缺省表示未指定。 */
+export interface ExternalToolDefaults {
+  editor?: string | null;
+  terminal?: string | null;
+  diffTool?: string | null;
+  mergeTool?: string | null;
 }
 
 /** R9：只读探测到的已安装本机外部工具。 */
@@ -2086,12 +2146,20 @@ export interface DetectedExternalTool {
   name: string;
   executable: string;
   defaultArgs: string[];
+  /** R12：产品版本（JetBrains 读 product-info.json）；未知时缺省。 */
+  version?: string | null;
+  /** R12：构建号，同产品多版本按它降序。 */
+  buildNumber?: string | null;
+  /** R12：同产品多版本中的推荐默认项。 */
+  recommended?: boolean;
 }
 
 /** R9：启动本地外部工具的结构化请求。 */
 export interface ExternalToolLaunchRequest {
   kind: ExternalToolKind;
   repoPath: string;
+  /** R11：指定工具；缺省 → 仓库默认 → 全局默认。 */
+  toolId?: string | null;
   relativePath?: string | null;
   originalPath?: string | null;
   line?: number | null;
@@ -2225,3 +2293,234 @@ export type KeybindingOverrides = Record<string, string | null>;
 export type CliLaunchRequest =
   | { kind: "openPath"; path: string }
   | { kind: "error"; message: string };
+
+/* ------------------------------------------------------------------ *
+ * 标签、配置、外部工具补强与 UI/UX 打磨：契约类型（与 src-tauri/src/model.rs 同形）
+ * ------------------------------------------------------------------ */
+
+/** R5：标签签名验证状态。 */
+export type TagVerifyStatus = "valid" | "invalid" | "unverifiable" | "unsigned";
+
+/** R5：单个标签的签名验证结果；按 (name, tagOid) 缓存。 */
+export interface TagVerifyResult {
+  name: string;
+  tagOid: string;
+  status: TagVerifyStatus;
+  /** missing_key、no_allowed_signers、tool_missing、expired_key、revoked_key、bad_signature 等。 */
+  reason?: string | null;
+  signer?: string | null;
+  key?: string | null;
+  /** gpg、ssh 或 x509。 */
+  format?: string | null;
+  note: string;
+}
+
+export interface TagVerifyReport {
+  generation: number;
+  results: TagVerifyResult[];
+}
+
+/** R3：拉取远程标签时没有拉取的一项。 */
+export interface TagFetchIssue {
+  name: string;
+  /** conflict（本地同名不同指向，未覆盖）、missing（远程不存在）或 failed。 */
+  reason: string;
+  localOid?: string | null;
+  remoteOid?: string | null;
+  message: string;
+}
+
+/** R3：拉取远程标签结果；凭据保存说明在 state.snapshot.credentialNote。 */
+export interface TagFetchResult {
+  generation: number;
+  remote: string;
+  all: boolean;
+  fetched: string[];
+  issues: TagFetchIssue[];
+  state: TagState;
+}
+
+/** R6：变更日志分组方式。 */
+export type ChangelogGrouping = "time" | "conventional";
+/** R6：变更日志输出格式。 */
+export type ChangelogFormat = "markdown" | "text";
+
+export interface ChangelogOptions {
+  grouping: ChangelogGrouping;
+  includeMerges: boolean;
+  format: ChangelogFormat;
+}
+
+/** R6：变更日志写到哪里；文件路径须为绝对路径（来自保存对话框）。 */
+export type ChangelogTarget = { kind: "file"; path: string } | { kind: "clipboard" };
+
+export type ChangelogPhase = "counting" | "writing" | "finishing" | "done";
+
+/** R6：经 Channel 回报的进度。total 在统计完成前缺省。 */
+export interface ChangelogProgress {
+  jobId: string;
+  phase: ChangelogPhase;
+  done: number;
+  total?: number | null;
+}
+
+export interface ChangelogExportResult {
+  jobId: string;
+  baseOid: string | null;
+  headOid: string;
+  total: number;
+  written: number;
+  bytes: number;
+  path?: string | null;
+  /** 剪贴板目标的正文。 */
+  content?: string | null;
+}
+
+/** R6/R7：区间文件列表的一页；统计只覆盖当前页。 */
+export interface CompareFilesPage {
+  generation: number;
+  base: string | null;
+  head: string;
+  files: CommitFileChange[];
+  total: number;
+  offset: number;
+  hasMore: boolean;
+  /** 统计范围，当前固定为 "page"。 */
+  statsScope: string;
+  /** 是否做了重命名探测；超大区间自动降级为 false。 */
+  renameDetection: boolean;
+}
+
+/** R8：全部配置视图中的一项（只读、已脱敏）。 */
+export interface GitConfigListEntry {
+  key: string;
+  value: string;
+  /** system、global、local、worktree 或 command。 */
+  scope: string;
+  origin: string;
+  redacted: boolean;
+  /** 是否在白名单内、可在上方编辑。 */
+  editable: boolean;
+}
+
+export interface GitConfigListAll {
+  hasRepo: boolean;
+  generation?: number | null;
+  entries: GitConfigListEntry[];
+}
+
+/** R9：身份档案匹配规则。 */
+export type IdentityRuleKind = "remoteHost" | "pathPrefix";
+
+export interface IdentityRule {
+  kind: IdentityRuleKind;
+  pattern: string;
+}
+
+/** R9：应用内身份档案（不含私钥内容）。 */
+export interface IdentityProfile {
+  id: string;
+  label: string;
+  userName: string;
+  userEmail: string;
+  /** gpg.format：openpgp、ssh 或 x509。 */
+  signingFormat?: string | null;
+  /** user.signingkey：密钥 ID 或公钥路径。 */
+  signingKey?: string | null;
+  /** commit.gpgsign。 */
+  signCommits?: boolean | null;
+  rules: IdentityRule[];
+}
+
+export interface IdentityProfilesState {
+  profiles: IdentityProfile[];
+  /** 已选择「不再提示」的仓库键（上限 500）。 */
+  promptDismissed: string[];
+}
+
+export interface IdentityApplyFailure {
+  key: string;
+  code: string;
+  message: string;
+}
+
+/** R9：应用身份档案结果：已写入项与失败项分别报告，不回滚已写项。 */
+export interface IdentityApplyResult {
+  generation: number;
+  profileId: string;
+  written: string[];
+  failed: IdentityApplyFailure[];
+  config: GitConfigSnapshot;
+}
+
+/** R10：可编辑的忽略规则文件。 */
+export type IgnoreFileKind = "gitignore" | "exclude";
+
+export interface IgnoreFileContent {
+  generation: number;
+  kind: IgnoreFileKind;
+  path: string;
+  exists: boolean;
+  content: string;
+  /** 内容 SHA-256；文件不存在时为空串。保存时作为 expectedHash。 */
+  hash: string;
+}
+
+export interface IgnoreFileWriteResult {
+  generation: number;
+  file: IgnoreFileContent;
+  snapshot: StatusSnapshot;
+}
+
+export interface IgnoredTrackedFiles {
+  generation: number;
+  paths: string[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface UntrackResult {
+  generation: number;
+  untracked: string[];
+  snapshot: StatusSnapshot;
+}
+
+/** R17：放弃备份中的单个文件。 */
+export interface DiscardBackupFile {
+  path: string;
+  untracked: boolean;
+  hasWorktree: boolean;
+  hasIndex: boolean;
+  size: number;
+}
+
+/** R17：一次放弃写入的备份清单。 */
+export interface DiscardBackup {
+  id: string;
+  /** Unix 秒。 */
+  createdAt: number;
+  expiresAt: number;
+  files: DiscardBackupFile[];
+  skipped?: string[];
+}
+
+export interface DiscardBackupList {
+  generation: number;
+  backups: DiscardBackup[];
+}
+
+export interface DiscardRestoreConflict {
+  path: string;
+  /** modified、exists 等。 */
+  reason: string;
+}
+
+/** R17：恢复结果；冲突项未覆盖，需在 overwrite 中显式确认后重试。 */
+export interface DiscardRestoreResult {
+  generation: number;
+  id: string;
+  restored: string[];
+  conflicts: DiscardRestoreConflict[];
+  skipped: string[];
+  snapshot: StatusSnapshot;
+}

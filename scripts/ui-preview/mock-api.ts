@@ -3,6 +3,12 @@ import type { Projects, WorkspacePreview, WorkspaceManifest, WorkspaceCandidate 
 // 仅用于浏览器里预览界面（npm run preview:ui）。不会进入 Tauri 构建，也不代表真实 Git 行为。
 import type {
   BisectState,
+  ChangelogOptions,
+  ChangelogProgress,
+  ChangelogTarget,
+  DiscardBackup,
+  IdentityProfilesState,
+  IgnoreFileKind,
   BisectVerdict,
   BranchRecord,
   CliLaunchRequest,
@@ -691,6 +697,45 @@ let mockExternalTools: ExternalToolsConfig = {
   mergeTool: { presetId: null, executable: "", args: [] },
 };
 
+/** 预览用身份档案与「不再提示」列表：只改写 mock 内存。 */
+let mockIdentities: IdentityProfilesState = {
+  profiles: [
+    {
+      id: "work",
+      label: "工作",
+      userName: "林知远",
+      userEmail: "dev@twiglane.local",
+      signingFormat: "ssh",
+      signingKey: "~/.ssh/id_ed25519.pub",
+      signCommits: true,
+      rules: [{ kind: "remoteHost", pattern: "git.twiglane.local" }],
+    },
+  ],
+  promptDismissed: [],
+};
+
+/** 预览用忽略规则文件：?ignore=conflict 让保存一律返回 file_changed。 */
+const mockIgnoreFiles: Record<IgnoreFileKind, string> = {
+  gitignore: "node_modules/\ndist/\n*.log\n",
+  exclude: "# 仅本机生效的忽略规则\n",
+};
+
+/** 预览用的放弃备份：只在内存里，恢复不改动 mock 文件列表以外的状态。 */
+let mockDiscardBackups: DiscardBackup[] = [
+  {
+    id: `${now - 600}-1`,
+    createdAt: now - 600,
+    expiresAt: now - 600 + 7 * 24 * 3600,
+    files: [{ path: "src/lib/stale-helper.ts", untracked: false, hasWorktree: true, hasIndex: false, size: 1824 }],
+  },
+];
+
+function mockHash(text: string): string {
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1) hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  return hash.toString(16).padStart(8, "0").repeat(8);
+}
+
 let mockGitConfig: GitConfigEntry[] = [
   { key: "user.name", localValue: null, globalValue: "林知远", effectiveValue: "林知远", source: "global" },
   { key: "user.email", localValue: "dev@twiglane.local", globalValue: "dev@example.com", effectiveValue: "dev@twiglane.local", source: "local" },
@@ -1359,7 +1404,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   },
   tagRemoteState: () => {
     if (previewParams.get("tags") === "offline") return Promise.reject({ code: "tag_remote_failed", message: "无法读取远程标签。 fatal: unable to access remote" });
-    return ok([...remoteTagOids].map(([name, oid]) => ({ name, oid })));
+    return ok([...remoteTagOids].map(([name, oid]) => ({ name, oid, objectOid: oid })));
   },
   /**
    * 标签区间：mock 的提交是一条线性主线，head 到 base（不含）之间就是区间；没有 base 时到仓库起点。
@@ -2837,6 +2882,142 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       note: `已永久删除 ${paths.length} 个未跟踪条目。`,
       snapshot: snapshot(),
     }, 160);
+  },
+  tagMove: (_repo: string, name: string, _expectedOid: string, target: string, message: string | null) => {
+    const commit = commits.find((item) => item.oid === target || item.oid.startsWith(target)) ?? commits[0];
+    mockTags = mockTags.map((tag) => tag.name === name
+      ? { ...tag, targetOid: commit.oid, objectOid: commit.oid, message: message ?? tag.message, commitSubject: commit.summary }
+      : tag);
+    generation += 1;
+    return ok({ generation, tags: mockTags.map((tag) => ({ ...tag })), snapshot: snapshot() }, 180);
+  },
+  tagPushForce: (_repo: string, _remote: string, name: string) => {
+    const local = mockTags.find((tag) => tag.name === name);
+    if (local) remoteTagOids.set(name, local.targetOid);
+    generation += 1;
+    return ok({ generation, tags: mockTags.map((tag) => ({ ...tag })), snapshot: snapshot() }, 320);
+  },
+  tagFetch: (_repo: string, remote: string, names: string[] | null) => {
+    const wanted = names ?? [...remoteTagOids.keys()];
+    const issues = wanted
+      .filter((name) => {
+        const local = mockTags.find((tag) => tag.name === name);
+        return local && local.targetOid !== remoteTagOids.get(name);
+      })
+      .map((name) => ({ name, reason: "conflict", localOid: mockTags.find((tag) => tag.name === name)?.targetOid ?? null, remoteOid: remoteTagOids.get(name) ?? null, message: "本地已有同名标签且指向不同提交，未覆盖。" }));
+    const fetched = wanted.filter((name) => remoteTagOids.has(name) && !issues.some((issue) => issue.name === name));
+    generation += 1;
+    return ok({
+      generation,
+      remote,
+      all: names === null,
+      fetched,
+      issues,
+      state: { generation, tags: mockTags.map((tag) => ({ ...tag })), snapshot: snapshot() },
+    }, 300);
+  },
+  tagVerify: (_repo: string, names: string[]) =>
+    ok({
+      generation,
+      results: names.map((name) => {
+        const tag = mockTags.find((item) => item.name === name);
+        const signed = Boolean(tag?.signed);
+        return {
+          name,
+          tagOid: tag?.objectOid ?? tag?.targetOid ?? "",
+          status: signed ? "valid" : "unsigned",
+          signer: signed ? "林知远 <dev@twiglane.local>" : null,
+          format: signed ? "ssh" : null,
+          note: signed ? "签名有效。" : "该标签没有签名。",
+        };
+      }),
+    }, 220),
+  tagChangelogExport: async (
+    _repo: string,
+    base: string | null,
+    head: string,
+    _options: ChangelogOptions,
+    target: ChangelogTarget,
+    jobId: string,
+    onProgress: (progress: ChangelogProgress) => void,
+  ) => {
+    const total = commits.length;
+    onProgress({ jobId, phase: "counting", done: 0 });
+    await wait(120);
+    onProgress({ jobId, phase: "writing", done: Math.floor(total / 2), total });
+    await wait(120);
+    onProgress({ jobId, phase: "done", done: total, total });
+    const content = commits.map((commit) => `- ${commit.summary} (${commit.oid.slice(0, 7)})`).join("\n") + "\n";
+    return {
+      jobId,
+      baseOid: base,
+      headOid: head,
+      total,
+      written: total,
+      bytes: new TextEncoder().encode(content).length,
+      ...(target.kind === "file" ? { path: target.path } : { content }),
+    };
+  },
+  cancelJob: () => ok(false, 20),
+  compareFilesPage: (_repo: string, base: string | null, head: string, offset: number, limit: number | null) => {
+    const all = commits.flatMap((commit, index) => [{ path: `src/module-${index}/index.ts`, originalPath: null, status: "M", additions: 3, deletions: 1 }]);
+    const size = limit ?? 2000;
+    const files = all.slice(offset, offset + size);
+    return ok({ generation, base, head, files, total: all.length, offset, hasMore: offset + files.length < all.length, statsScope: "page", renameDetection: true }, 120);
+  },
+  gitConfigListAll: (path: string | null) =>
+    ok({
+      hasRepo: Boolean(path),
+      generation: path ? generation : null,
+      entries: [
+        ...mockGitConfig.filter((entry) => entry.globalValue != null).map((entry) => ({ key: entry.key, value: entry.globalValue!, scope: "global", origin: "file:~/.gitconfig", redacted: false, editable: true })),
+        { key: "credential.helper", value: "••••", scope: "global", origin: "file:~/.gitconfig", redacted: true, editable: false },
+        ...(path ? mockGitConfig.filter((entry) => entry.localValue != null).map((entry) => ({ key: entry.key, value: entry.localValue!, scope: "local", origin: "file:.git/config", redacted: false, editable: true })) : []),
+      ],
+    }, 100),
+  identityProfilesGet: () => ok(structuredClone(mockIdentities), 40),
+  identityProfilesSet: (config: IdentityProfilesState) => {
+    mockIdentities = structuredClone(config);
+    return ok(structuredClone(mockIdentities), 60);
+  },
+  identityProfileApply: (path: string, profileId: string) => {
+    const profile = mockIdentities.profiles.find((item) => item.id === profileId);
+    if (!profile) return Promise.reject({ code: "identity_profile_missing", message: "找不到这个身份档案，可能已被删除。" });
+    const written = ["user.name", "user.email"];
+    mockGitConfig = mockGitConfig.map((entry) => {
+      const value = entry.key === "user.name" ? profile.userName : entry.key === "user.email" ? profile.userEmail : null;
+      return value == null ? entry : { ...entry, localValue: value, effectiveValue: value, source: "local" };
+    });
+    generation += 1;
+    return ok({ generation, profileId, written, failed: [], config: { hasRepo: Boolean(path), generation, entries: structuredClone(mockGitConfig) } }, 140);
+  },
+  ignoreFileRead: (_repo: string, kind: IgnoreFileKind) =>
+    ok({ generation, kind, path: kind === "gitignore" ? ".gitignore" : ".git/info/exclude", exists: true, content: mockIgnoreFiles[kind], hash: mockHash(mockIgnoreFiles[kind]) }, 60),
+  ignoreFileWrite: (_repo: string, kind: IgnoreFileKind, content: string, expectedHash: string | null) => {
+    if (previewParams.get("ignore") === "conflict" || (expectedHash && expectedHash !== mockHash(mockIgnoreFiles[kind]))) {
+      return Promise.reject({ code: "file_changed", generation, message: "忽略规则文件在编辑期间已被修改，未保存。请重新加载后再试。" });
+    }
+    mockIgnoreFiles[kind] = content;
+    generation += 1;
+    return ok({
+      generation,
+      file: { generation, kind, path: kind === "gitignore" ? ".gitignore" : ".git/info/exclude", exists: true, content, hash: mockHash(content) },
+      snapshot: snapshot(),
+    }, 120);
+  },
+  ignoredTrackedFiles: () => ok({ generation, paths: ["dist/bundle.js"], total: 1, truncated: false }, 80),
+  untrackPaths: (_repo: string, paths: string[]) => {
+    generation += 1;
+    return ok({ generation, untracked: [...paths], snapshot: snapshot() }, 120);
+  },
+  discardBackupsList: () => ok({ generation, backups: structuredClone(mockDiscardBackups) }, 60),
+  discardBackupRestore: (_repo: string, id: string, paths: string[] | null) => {
+    const backup = mockDiscardBackups.find((item) => item.id === id);
+    if (!backup) return Promise.reject({ code: "discard_backup_missing", generation, message: "这份备份已过期或不存在。" });
+    const restored = paths ?? backup.files.map((item) => item.path);
+    for (const path of restored) markEntryChanges(path);
+    generation += 1;
+    return ok({ generation, id, restored, conflicts: [], skipped: [], snapshot: snapshot() }, 160);
   },
   setKeybindings: (keybindings: KeybindingOverrides) => {
     mockKeybindings = { ...keybindings };

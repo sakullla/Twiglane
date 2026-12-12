@@ -21,8 +21,8 @@ use crate::git::ops::{
 };
 use crate::git::schedule::{internal_request_id, JobKind};
 use crate::model::{
-    DetectedExternalTool, ExternalToolEntry, ExternalToolKind, ExternalToolLaunchRequest,
-    ExternalToolLaunchResult, ExternalToolsConfig,
+    ConfiguredExternalTool, DetectedExternalTool, ExternalToolDefaults, ExternalToolEntry,
+    ExternalToolKind, ExternalToolLaunchRequest, ExternalToolLaunchResult, ExternalToolsConfig,
 };
 use crate::redact::redact_error_text;
 
@@ -34,6 +34,9 @@ const MAX_ARGS: usize = 64;
 const MAX_ARG_LEN: usize = 4096;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_PRESET_ID_LEN: usize = 64;
+const MAX_TOOL_NAME_LEN: usize = 128;
+const MAX_CONFIGURED_TOOLS: usize = 64;
+const MAX_REPO_DEFAULTS: usize = 500;
 const MAX_TEMP_DIRS: usize = 32;
 
 /// 托管一次外部 Diff / Merge 创建的只读临时目录。
@@ -178,6 +181,9 @@ pub fn detect_external_tools() -> Vec<DetectedExternalTool> {
                 name: spec.name.to_string(),
                 executable: executable.display().to_string(),
                 default_args: spec.default_args.iter().map(|s| (*s).to_string()).collect(),
+                version: None,
+                build_number: None,
+                recommended: false,
             });
         }
     }
@@ -747,11 +753,90 @@ fn platform_probe_specs() -> Vec<ToolProbeSpec> {
 pub fn validate_external_tools_config(
     config: ExternalToolsConfig,
 ) -> Result<ExternalToolsConfig, AppError> {
+    if config.tools.len() > MAX_CONFIGURED_TOOLS || config.repo_defaults.len() > MAX_REPO_DEFAULTS {
+        return Err(invalid_config());
+    }
+    let mut tools = Vec::with_capacity(config.tools.len());
+    let mut ids = HashSet::new();
+    for tool in config.tools {
+        let tool = validate_configured_tool(tool)?;
+        if !ids.insert(tool.id.clone()) {
+            return Err(invalid_config());
+        }
+        tools.push(tool);
+    }
+    let known = |id: &Option<String>| id.as_ref().is_none_or(|id| ids.contains(id));
+    let check_defaults = |defaults: &ExternalToolDefaults| {
+        if [&defaults.editor, &defaults.terminal, &defaults.diff_tool, &defaults.merge_tool]
+            .into_iter()
+            .all(known)
+        {
+            Ok(())
+        } else {
+            Err(invalid_config())
+        }
+    };
+    check_defaults(&config.defaults)?;
+    for (repo, defaults) in &config.repo_defaults {
+        if repo.is_empty() || repo.len() > MAX_PATH_LEN || repo.chars().any(char::is_control) {
+            return Err(invalid_config());
+        }
+        check_defaults(defaults)?;
+    }
     Ok(ExternalToolsConfig {
         editor: validate_tool_entry(config.editor)?,
         terminal: validate_tool_entry(config.terminal)?,
         diff_tool: validate_tool_entry(config.diff_tool)?,
         merge_tool: validate_tool_entry(config.merge_tool)?,
+        tools,
+        defaults: config.defaults,
+        repo_defaults: config.repo_defaults,
+    })
+}
+
+fn invalid_config() -> AppError {
+    AppError::new("external_tool_invalid_config", "外部工具配置无效，未保存。")
+}
+
+/// R11：多工具列表中的一项。可执行文件、参数与预设标识沿用单槽位的同一套校验。
+fn validate_configured_tool(tool: ConfiguredExternalTool) -> Result<ConfiguredExternalTool, AppError> {
+    let id = tool.id.trim().to_string();
+    if id.is_empty()
+        || id.len() > MAX_PRESET_ID_LEN
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(invalid_config());
+    }
+    let name = tool.name.trim().to_string();
+    if name.len() > MAX_TOOL_NAME_LEN || name.chars().any(char::is_control) {
+        return Err(invalid_config());
+    }
+    let version = tool.version.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    if version
+        .as_ref()
+        .is_some_and(|value| value.len() > MAX_PRESET_ID_LEN || value.chars().any(char::is_control))
+    {
+        return Err(invalid_config());
+    }
+    let entry = validate_tool_entry(ExternalToolEntry {
+        preset_id: tool.preset_id,
+        executable: tool.executable,
+        args: tool.args,
+    })?;
+    if entry.executable.is_empty() {
+        return Err(AppError::new(
+            "external_tool_invalid_executable",
+            "外部工具可执行文件不能为空，未保存。",
+        ));
+    }
+    Ok(ConfiguredExternalTool {
+        id,
+        kind: tool.kind,
+        preset_id: entry.preset_id,
+        name,
+        executable: entry.executable,
+        args: entry.args,
+        version,
     })
 }
 
@@ -1516,6 +1601,7 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
             ExternalToolLaunchRequest {
                 kind: ExternalToolKind::Editor,
                 repo_path: "ssh://host/repo".into(),
+                tool_id: None,
                 relative_path: None,
                 original_path: None,
                 line: None,
@@ -1535,6 +1621,7 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
             ExternalToolLaunchRequest {
                 kind: ExternalToolKind::Editor,
                 repo_path: repo_str.clone(),
+                tool_id: None,
                 relative_path: Some("../escape.txt".into()),
                 original_path: None,
                 line: None,
@@ -1555,6 +1642,7 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
             ExternalToolLaunchRequest {
                 kind: ExternalToolKind::Editor,
                 repo_path: repo_str.clone(),
+                tool_id: None,
                 relative_path: Some(file_name.into()),
                 original_path: None,
                 line: Some(12),
@@ -1586,6 +1674,7 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
             ExternalToolLaunchRequest {
                 kind: ExternalToolKind::DiffTool,
                 repo_path: repo_str,
+                tool_id: None,
                 relative_path: Some(file_name.into()),
                 original_path: None,
                 line: None,

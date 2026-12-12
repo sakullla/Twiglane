@@ -532,6 +532,8 @@ pub async fn discard_changes(
             files: plan,
             boundary: discard_boundary(),
             snapshot,
+            backup_id: None,
+            backup_skipped: Vec::new(),
         });
     }
     ensure_no_index_lock(&root)?;
@@ -555,6 +557,8 @@ pub async fn discard_changes(
         files,
         boundary: discard_boundary(),
         snapshot,
+        backup_id: None,
+        backup_skipped: Vec::new(),
     })
 }
 

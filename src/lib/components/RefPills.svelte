@@ -23,7 +23,7 @@
   /**
    * 提交引用胶囊（R19）：前 lead 个完整显示（首个不被挤成「fe…」，过长时中间省略），
    * 其余折叠为「+N」按钮，点击 / 回车展开为菜单列出全部（键盘可达）。
-   * 标签胶囊可交互：点击打开 tagMenu 给出的标签操作（检出、基于标签新建分支等）。
+   * 标签胶囊可交互：点击或右键打开 tagMenu 给出的标签操作（检出、基于标签新建分支等）。
    * 根元素 display: contents，不改变宿主行内布局。
    */
   interface Props {
@@ -50,10 +50,10 @@
     return { x: rect.left, y: rect.bottom + 4 };
   }
 
-  function openTag(pill: RefPill, anchor: HTMLElement) {
+  function openTag(pill: RefPill, anchor: HTMLElement, point = anchorPoint(anchor)) {
     if (!tagMenu) return;
     returnFocus = anchor;
-    menu = { ...anchorPoint(anchor), entries: tagMenu(pill), label: `标签 ${pill.name} 的操作` };
+    menu = { ...point, entries: tagMenu(pill), label: `标签 ${pill.name} 的操作` };
   }
 
   async function copyName(text: string) {
@@ -95,6 +95,12 @@
         onclick={(event) => {
           event.stopPropagation();
           openTag(pill, event.currentTarget);
+        }}
+        oncontextmenu={(event) => {
+          // 右键标签胶囊打开标签操作，不冒泡成整行的提交菜单。
+          event.preventDefault();
+          event.stopPropagation();
+          openTag(pill, event.currentTarget, { x: event.clientX, y: event.clientY });
         }}
         onkeydown={(event) => event.stopPropagation()}
       >

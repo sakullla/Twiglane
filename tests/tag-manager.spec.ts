@@ -1918,6 +1918,46 @@ describe("标签补强（R1–R7）", () => {
       expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 3，失败 0");
     });
 
+    it("结果列表单项重试遇到认证：登录后的重试同样占写锁，写锁被占时不执行", async () => {
+      tagRemoteState.mockResolvedValue([{ name: "v3.0.0", oid: "c".repeat(40) }]);
+      deleteRemoteTag
+        .mockRejectedValueOnce({ code: "git_failed", message: "远程拒绝" })
+        .mockRejectedValueOnce({ code: "auth", message: "需要登录", authTarget: { scheme: "https", host: "example.com" } })
+        .mockResolvedValueOnce(stateOf([v3, v2, v1], 5));
+      let login: ((credential: HttpCredential) => Promise<AppFailure | null>) | null = null;
+      const onAuthRequired = vi.fn((_failure: AppFailure, _action: string, next: (credential: HttpCredential) => Promise<AppFailure | null>) => {
+        login = next;
+        return true;
+      });
+      const { props, view } = mountPane({ onAuthRequired });
+      await listReady();
+      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
+      await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteRemote"]')!);
+      await fireEvent.click(within(await screen.findByRole("dialog", { name: "批量删除远程标签" })).getByRole("button", { name: "删除远程标签（1 个）" }));
+      const failed = await vi.waitFor(() => {
+        const element = document.querySelector<HTMLElement>('[data-tag-batch-result="v3.0.0"]');
+        expect(element?.getAttribute("data-status")).toBe("failed");
+        return element!;
+      });
+      await fireEvent.click(within(failed).getByRole("button", { name: "重试 v3.0.0" }));
+      await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+      expect(deleteRemoteTag).toHaveBeenCalledTimes(2);
+
+      const credential = { username: "u", password: "p", remember: false };
+      await view.rerender({ ...props, disabled: true });
+      expect(await login!(credential)).toMatchObject({ code: "busy" });
+      expect(deleteRemoteTag, "写锁被占时不执行").toHaveBeenCalledTimes(2);
+
+      await view.rerender({ ...props, disabled: false });
+      props.onBusy.mockClear();
+      expect(await login!(credential)).toBeNull();
+      expect(deleteRemoteTag).toHaveBeenCalledTimes(3);
+      expect(props.onBusy).toHaveBeenCalledWith("tag");
+      expect(props.onBusy).toHaveBeenLastCalledWith(null);
+      await vi.waitFor(() => expect(document.querySelector('[data-tag-batch-result="v3.0.0"]')?.getAttribute("data-status")).toBe("ok"));
+    });
+
     it("批量执行中可取消：当前这一项完成后停止，剩余标记为已取消", async () => {
       let finish: (value: unknown) => void = () => {};
       deleteTag.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
@@ -2052,12 +2092,66 @@ describe("标签补强（R1–R7）", () => {
       mountPane();
       await listReady();
       await fireEvent.contextMenu(rowOf("v2.0.0"), { clientX: 10, clientY: 10 });
-      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动 / 重打标签…" }));
-      const dialog = await screen.findByRole("dialog", { name: "编辑标签附注" });
+      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
+      const dialog = await screen.findByRole("dialog", { name: "移动标签" });
+      // 「移动到其它提交」从空目标开始，填写前不能确认。
+      expect((within(dialog).getByLabelText("新目标") as HTMLInputElement).value).toBe("");
+      expect(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")?.disabled).toBe(true);
       await fireEvent.input(within(dialog).getByLabelText("新目标"), { target: { value: "c".repeat(40) } });
       await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")!);
       await vi.waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("已被修改"));
       expect(tagPushForce).not.toHaveBeenCalled();
+    });
+
+    it("多远程：移动确认逐个列出其它远程上同名标签的状态，强制推送只针对所选远程", async () => {
+      remoteState.mockResolvedValue({ remotes: [{ name: "origin" }, { name: "upstream" }, { name: "mirror" }, { name: "backup" }] });
+      let upstreamCalls = 0;
+      tagRemoteState.mockImplementation(async (_path: string, remoteName: string) => {
+        if (remoteName === "origin") return [{ name: "v2.0.0", oid: "b".repeat(40), objectOid: "b".repeat(40) }];
+        if (remoteName === "upstream") {
+          upstreamCalls += 1;
+          // 同一仓库同时只有一个 ls-remote：撞上在途的读取时稍后再问。
+          if (upstreamCalls === 1) throw { code: "duplicate", message: "正在读取" };
+          return [{ name: "v2.0.0", oid: "d".repeat(40) }];
+        }
+        if (remoteName === "mirror") return [{ name: "v1.0.0", oid: "a".repeat(40) }];
+        throw { code: "tag_remote_failed", message: "无法连接" };
+      });
+      mountPane();
+      await listReady();
+      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await fireEvent.contextMenu(rowOf("v2.0.0"), { clientX: 10, clientY: 10 });
+      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
+      const dialog = await screen.findByRole("dialog", { name: "移动标签" });
+      expect(dialog.querySelector("[data-tag-move-remote]")?.textContent).toContain("origin 上的同名标签指向原目标");
+      const item = (name: string) => dialog.querySelector<HTMLElement>(`[data-tag-move-remote-item="${name}"]`)!;
+      expect(Array.from(dialog.querySelectorAll<HTMLElement>("[data-tag-move-remote-item]")).map((el) => el.dataset.tagMoveRemoteItem)).toEqual(["upstream", "mirror", "backup"]);
+      await vi.waitFor(() => expect(item("backup").dataset.state).toBe("unknown"), { timeout: 4000 });
+      await vi.waitFor(() => expect(item("backup").textContent).toContain("无法读取 backup 上的标签：无法连接"), { timeout: 4000 });
+      expect(item("upstream").dataset.state).toBe("different");
+      expect(item("upstream").textContent).toContain("指向不同");
+      expect(item("mirror").dataset.state).toBe("absent");
+      expect(item("mirror").textContent).toContain("未推送");
+      expect(upstreamCalls).toBe(2);
+      expect(dialog.querySelector("[data-tag-move-others-note]")?.textContent).toContain("强制推送只针对 origin；upstream 上的同名标签不会改变");
+      expect(dialog.querySelector("[data-tag-move-force]")?.parentElement?.textContent).toContain("强制推送到 origin");
+    });
+
+    it("附注标签单独提供「编辑附注…」：目标预设为原目标", async () => {
+      const annotated = { ...v2, annotated: true, objectOid: "6".repeat(40), message: "release 2" };
+      tagState.mockResolvedValue(stateOf([v3, annotated, v1]));
+      tagMove.mockResolvedValue(stateOf([v3, { ...annotated, message: "release 2.0" }, v1], 4));
+      mountPane();
+      await listReady();
+      await fireEvent.contextMenu(rowOf("v2.0.0"), { clientX: 10, clientY: 10 });
+      const menu = screen.getByRole("menu");
+      expect(within(menu).getByRole("menuitem", { name: "移动到其它提交…" })).toBeTruthy();
+      await fireEvent.click(within(menu).getByRole("menuitem", { name: "编辑附注…" }));
+      const dialog = await screen.findByRole("dialog", { name: "编辑标签附注" });
+      expect((within(dialog).getByLabelText("新目标") as HTMLInputElement).value).toBe("b".repeat(40));
+      await fireEvent.input(within(dialog).getByLabelText(/标签附注/), { target: { value: "release 2.0" } });
+      await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")!);
+      await vi.waitFor(() => expect(tagMove).toHaveBeenCalledWith("/repo", "v2.0.0", "6".repeat(40), "b".repeat(40), "release 2.0", false, 3, 7));
     });
 
     it("远程不同的标签可强制推送：先确认，lease 为远程当前值", async () => {
@@ -2112,12 +2206,32 @@ describe("标签补强（R1–R7）", () => {
       expect(createBranchFrom).not.toHaveBeenCalled();
     });
 
+    it("检出确认改为交给宿主新建分支后，后续弹窗关闭时焦点回到各自的触发处，不复用旧起点", async () => {
+      const onCreateBranchFrom = vi.fn();
+      mountPane({ onCreateBranchFrom });
+      await listReady();
+      await fireEvent.click(within(detail()).getByRole("button", { name: /检出 \/ 新建/ }));
+      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "检出此标签…" }));
+      const checkout = await screen.findByRole("dialog", { name: "检出标签" });
+      await fireEvent.click(within(checkout).getByRole("button", { name: "改为新建分支…" }));
+      expect(onCreateBranchFrom).toHaveBeenCalledWith({ oid: "c".repeat(40), label: "标签 v3.0.0", tag: "v3.0.0", worktree: false });
+
+      const row = rowOf("v1.0.0");
+      row.focus();
+      await fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
+      const move = await screen.findByRole("dialog", { name: "移动标签" });
+      await fireEvent.click(within(move).getByRole("button", { name: "取消" }));
+      await vi.waitFor(() => expect(screen.queryByRole("dialog", { name: "移动标签" })).toBeNull());
+      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+    });
+
     it("dialog 布局的行菜单同样提供检出与新建（能力一致）", async () => {
       mountDialog();
       await listReady();
       await fireEvent.click(screen.getByRole("button", { name: "标签 v2.0.0 的更多操作" }));
       const labels = within(screen.getByRole("menu")).getAllByRole("menuitem").map((item) => item.textContent?.trim());
-      expect(labels).toEqual(expect.arrayContaining(["检出此标签…", "基于此标签新建分支…", "移动 / 重打标签…"]));
+      expect(labels).toEqual(expect.arrayContaining(["检出此标签…", "基于此标签新建分支…", "移动到其它提交…", "添加附注 / 签名…"]));
     });
   });
 
@@ -2163,6 +2277,44 @@ describe("标签补强（R1–R7）", () => {
       await listReady();
       await vi.waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("无法验证"));
       expect(detail().querySelector<HTMLElement>("[data-tag-signed]")?.title).toContain("没有签名者的公钥");
+      // 原因以可见文字显示，不只在 title 里。
+      const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
+      expect(line.dataset.tagVerifyDetail).toBe("warn");
+      expect(line.querySelector("[data-tag-verify-reason]")?.textContent).toBe("本机没有签名者的公钥，无法验证");
+      expect(line.querySelector("[data-tag-verify-env]")).toBeNull();
+    });
+
+    it("有效时详情里可见地列出签名者；列表行的签名状态对读屏也给出完整说明", async () => {
+      apiMock.tagVerify = vi.fn().mockResolvedValue({
+        generation: 3,
+        results: [{ name: "v3.0.0", tagOid: "7".repeat(40), status: "valid", signer: "Alice <alice@example.com>", note: "" }],
+      });
+      tagState.mockResolvedValue(stateOf([signed, v2, v1]));
+      mountPane();
+      await listReady();
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("ok"));
+      const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
+      expect(line.textContent).toContain("签名有效");
+      expect(line.querySelector("[data-tag-verify-signer]")?.textContent).toBe("签名者：Alice <alice@example.com>");
+      expect(rowOf("v3.0.0").querySelector("[data-tag-sign-chip] .sr-only")?.textContent).toContain("Alice <alice@example.com>");
+    });
+
+    it("SSH 远端仓库：结果注明按远端主机的密钥环境验证，原因里的「本机」改为远端主机", async () => {
+      apiMock.tagVerify = vi.fn().mockResolvedValue({
+        generation: 3,
+        results: [{ name: "v3.0.0", tagOid: "7".repeat(40), status: "unverifiable", reason: "missing_key", note: "" }],
+      });
+      tagState.mockResolvedValue(stateOf([signed, v2, v1]));
+      const remoteOpened = { ...opened, summary: { name: "demo", path: "ssh://host-1/srv/repo" } };
+      const { props } = mountPane({ opened: remoteOpened });
+      await listReady();
+      await vi.waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("warn"));
+      const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
+      expect(line.querySelector("[data-tag-verify-reason]")?.textContent).toBe("远端主机没有签名者的公钥，无法验证");
+      expect(line.querySelector("[data-tag-verify-env]")?.textContent).toContain("按远端主机上的 gpg / ssh-keygen 与密钥环境验证");
+      // 手动重新验证的通知同样注明。
+      await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-verify-button]")!);
+      await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("远端主机")));
     });
   });
 
@@ -2235,6 +2387,33 @@ describe("标签补强（R1–R7）", () => {
         { kind: "clipboard" },
       ]);
       expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("300 个提交"));
+      delete apiMock.tagChangelogExport;
+    });
+
+    it("区间已全部加载时「复制日志」同样用后端正文，与导出文件的标题与区间说明一致；旧远端不支持时就地生成", async () => {
+      const commits = Array.from({ length: 2 }, (_, index) => ({ oid: `${index + 1}`.repeat(40), parents: [], summary: `c${index}`, authorName: "Bob", authorEmail: "b@x", authoredAt: T, labels: [] }));
+      tagRange.mockResolvedValue({ generation: 3, headOid: "c".repeat(40), baseOid: "b".repeat(40), total: 2, offset: 0, pageSize: 100, hasMore: false, commits, inCurrentBranch: true });
+      const tagChangelogExport = vi.fn().mockResolvedValue({ jobId: "j", baseOid: "b".repeat(40), headOid: "c".repeat(40), total: 2, written: 2, bytes: 100, content: "## v3.0.0\n\n> 区间：v2.0.0..v3.0.0" });
+      apiMock.tagChangelogExport = tagChangelogExport;
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      mountPane();
+      await listReady();
+      const copy = await vi.waitFor(() => {
+        const button = detail().querySelector<HTMLButtonElement>("[data-copy-changelog]");
+        expect(button).toBeTruthy();
+        return button!;
+      });
+      await fireEvent.click(copy);
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("## v3.0.0\n\n> 区间：v2.0.0..v3.0.0"));
+      expect(tagChangelogExport.mock.calls[0][4]).toEqual({ kind: "clipboard" });
+
+      tagChangelogExport.mockRejectedValueOnce({ code: "remote_unsupported", message: "旧组件" });
+      writeText.mockClear();
+      await vi.waitFor(() => expect(copy.textContent).toContain("复制日志"), { timeout: 3000 });
+      await fireEvent.click(copy);
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(writeText.mock.calls[0][0]).toContain("- c0");
       delete apiMock.tagChangelogExport;
     });
 

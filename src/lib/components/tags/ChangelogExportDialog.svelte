@@ -18,19 +18,21 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api } from "../../api";
   import { normalizeError } from "../../errors";
   import { shortOid } from "../../history";
   import { changelogClipboardBlockedReason, changelogFileName, CHANGELOG_CLIPBOARD_MAX_COMMITS } from "../../tags";
-  import type { ChangelogFormat, ChangelogGrouping, ChangelogProgress } from "../../types";
+  import type { ChangelogFormat, ChangelogGrouping } from "../../types";
   import { tooltip } from "../../actions/tooltip";
   import Icon from "../Icon.svelte";
   import Modal from "../Modal.svelte";
+  import { changelogJobs, startChangelogJob } from "./changelog-jobs.svelte";
 
   /**
    * R6 完整变更日志导出：先显示规模（区间提交总数），后台生成时显示进度并可取消，
    * 默认保存为文件；超过剪贴板上限时「复制」不可用并说明改为保存文件。
    * 端点以 oid 传给后端，生成期间仓库变化不影响结果。
+   * 生成在后台任务里进行（changelog-jobs）：生成期间可以关闭对话框继续操作界面，
+   * 进度与取消入口留在标签视图的任务条里。
    */
   interface Props {
     path: string;
@@ -72,83 +74,84 @@
   let grouping = $state<ChangelogGrouping>(untrack(() => initialGrouping));
   let includeMerges = $state(untrack(() => initialIncludeMerges));
   let format = $state<ChangelogFormat>("markdown");
-  let running = $state<{ jobId: string; target: "file" | "clipboard"; done: number; total: number | null; phase: ChangelogProgress["phase"] } | null>(null);
-  let cancelling = $state(false);
-  let outcome = $state<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
+  /** 本对话框发起的任务；任务本身在 changelogJobs 里，关闭对话框不会中断它。 */
+  let jobId = $state<string | null>(null);
+  let localOutcome = $state<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
   let picking = $state(false);
 
-  let knownTotal = $derived(running?.total ?? total);
+  let job = $derived(changelogJobs.get(jobId));
+  let running = $derived(job && job.outcome === null ? job : null);
+  let cancelling = $derived(running?.cancelling ?? false);
+  let outcome = $derived(localOutcome ?? job?.outcome ?? null);
+  let knownTotal = $derived(job?.total ?? total);
   let clipboardBlocked = $derived(changelogClipboardBlockedReason(knownTotal));
   let percent = $derived(running && running.total ? Math.min(100, Math.round((running.done / Math.max(1, running.total)) * 100)) : null);
   let busy = $derived(running !== null || picking);
 
-  function progress(jobId: string) {
-    return (event: ChangelogProgress) => {
-      if (!running || running.jobId !== jobId || event.jobId !== jobId) return;
-      running = { ...running, done: event.done, total: event.total ?? running.total, phase: event.phase };
-    };
+  /** 关闭对话框：生成中的任务转到后台（任务条继续显示进度），已结束的任务在这里看过了就不再保留。 */
+  function close() {
+    if (picking) return;
+    if (jobId) {
+      if (running) {
+        changelogJobs.attach(jobId, false);
+        onNotice?.(`变更日志在后台继续生成，可在标签视图的任务条查看进度或取消。`);
+      } else {
+        changelogJobs.dismiss(jobId);
+      }
+    }
+    onClose();
   }
+
+  // 对话框被外部卸载（例如切换标签）时同样转到后台。
+  $effect(() => () => {
+    const id = untrack(() => jobId);
+    if (!id) return;
+    const current = changelogJobs.get(id);
+    if (current && current.outcome === null) changelogJobs.attach(id, false);
+    else if (current) changelogJobs.dismiss(id);
+  });
 
   async function exportTo(target: "file" | "clipboard") {
     if (busy) return;
     if (target === "clipboard" && clipboardBlocked) return;
-    outcome = null;
+    if (jobId) changelogJobs.dismiss(jobId);
+    jobId = null;
+    localOutcome = null;
     let filePath: string | null = null;
     if (target === "file") {
       picking = true;
       try {
         filePath = await pickPath(changelogFileName(tagName, format), format);
       } catch (error) {
-        outcome = { tone: "error", text: `没有打开保存对话框：${normalizeError(error).message}` };
+        localOutcome = { tone: "error", text: `没有打开保存对话框：${normalizeError(error).message}` };
         return;
       } finally {
         picking = false;
       }
       if (!filePath) return;
     }
-    const jobId = changelogJobId();
-    running = { jobId, target, done: 0, total, phase: "counting" };
-    cancelling = false;
-    try {
-      const result = await api.tagChangelogExport(
-        path,
-        baseOid,
-        headOid,
-        { grouping, includeMerges, format },
-        target === "file" && filePath ? { kind: "file", path: filePath } : { kind: "clipboard" },
-        jobId,
-        progress(jobId),
-        generation,
-        nextId(),
-      );
-      if (target === "clipboard") {
-        await writeClipboard(result.content ?? "");
-        outcome = { tone: "ok", text: `已复制 ${result.written} 个提交的变更日志。` };
-        onNotice?.(`已复制 ${tagName} 的完整变更日志（${result.written} 个提交）`);
-      } else {
-        outcome = { tone: "ok", text: `已保存 ${result.written} 个提交到 ${result.path ?? filePath}` };
-        onNotice?.(`已导出 ${tagName} 的变更日志：${result.path ?? filePath}`);
-      }
-    } catch (error) {
-      const failure = normalizeError(error);
-      if (failure.code === "cancelled") outcome = { tone: "warn", text: "已取消导出，没有留下不完整的文件。" };
-      else if (failure.code === "clipboard_too_large") outcome = { tone: "warn", text: "内容超过剪贴板上限，请改为保存为文件。" };
-      else if (failure.code === "remote_unsupported") outcome = { tone: "error", text: "当前远端组件不支持导出变更日志，请升级远端组件。" };
-      else outcome = { tone: "error", text: failure.message };
-    } finally {
-      running = null;
-      cancelling = false;
-    }
+    const id = changelogJobId();
+    jobId = id;
+    await startChangelogJob({
+      jobId: id,
+      path,
+      generation,
+      requestId: nextId(),
+      tagName,
+      baseOid,
+      headOid,
+      total,
+      options: { grouping, includeMerges, format },
+      target,
+      filePath,
+      writeClipboard,
+      onNotice,
+    });
   }
 
-  async function cancel() {
+  function cancel() {
     if (!running || cancelling) return;
-    cancelling = true;
-    try {
-      await api.cancelJob(running.jobId);
-    } catch {
-      // 任务可能刚好结束：结果由导出调用自己落定。
-    }
+    void changelogJobs.cancel(running.jobId);
   }
 </script>
 
@@ -158,11 +161,9 @@
   icon="download"
   size="md"
   description={`${baseName ? `${baseName}..` : "自仓库起点到 "}${tagName}`}
-  locked={busy}
-  lockedAction="导出"
-  onClose={() => {
-    if (!busy) onClose();
-  }}
+  locked={picking}
+  lockedAction="选择保存位置"
+  onClose={close}
 >
   <div class="changelog-export" data-changelog-export>
     <p class="changelog-scale" data-changelog-scale>
@@ -217,8 +218,9 @@
       <button type="button" class="btn btn-secondary" data-changelog-cancel aria-busy={cancelling ? "true" : undefined} disabled={cancelling} title={cancelling ? "正在取消…" : "停止生成，不留下不完整的文件"} onclick={cancel}>
         {cancelling ? "正在取消…" : "取消导出"}
       </button>
+      <button type="button" class="btn btn-ghost" data-changelog-background title="关闭对话框，生成在后台继续；进度与取消在标签视图的任务条里" onclick={close}>在后台继续</button>
     {:else}
-      <button type="button" class="btn btn-secondary" disabled={picking} title={picking ? "正在选择保存位置" : undefined} onclick={onClose}>关闭</button>
+      <button type="button" class="btn btn-secondary" disabled={picking} title={picking ? "正在选择保存位置" : undefined} onclick={close}>关闭</button>
     {/if}
     <span class="spacer"></span>
     <button

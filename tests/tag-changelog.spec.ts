@@ -10,6 +10,8 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import ChangelogExportDialog from "../src/lib/components/tags/ChangelogExportDialog.svelte";
+import ChangelogJobsStrip from "../src/lib/components/tags/ChangelogJobsStrip.svelte";
+import { changelogJobs } from "../src/lib/components/tags/changelog-jobs.svelte";
 
 const HEAD = "b".repeat(40);
 const BASE = "a".repeat(40);
@@ -30,8 +32,8 @@ function mount(extra: Record<string, unknown> = {}) {
     writeClipboard: vi.fn(async () => {}),
     ...extra,
   };
-  render(ChangelogExportDialog, { props });
-  return props;
+  const view = render(ChangelogExportDialog, { props });
+  return Object.assign(props, { unmount: () => view.unmount() });
 }
 
 const dialog = () => screen.getByRole("dialog", { name: "导出变更日志" });
@@ -41,6 +43,62 @@ describe("变更日志导出（R6）", () => {
     tagChangelogExport.mockReset();
     cancelJob.mockReset();
     cancelJob.mockResolvedValue(true);
+    changelogJobs.reset();
+  });
+
+  it("生成期间对话框不锁定：可「在后台继续」，进度与取消移到非模态任务条，结束后任务条显示结果", async () => {
+    let report: ((progress: ChangelogProgress) => void) | null = null;
+    let finish: (value: unknown) => void = () => {};
+    tagChangelogExport.mockImplementation((...args: unknown[]) => {
+      report = args[6] as (progress: ChangelogProgress) => void;
+      return new Promise((resolve) => (finish = resolve));
+    });
+    render(ChangelogJobsStrip, { props: { path: "/repo" } });
+    const props = mount();
+    await fireEvent.click(within(dialog()).getByRole("button", { name: /保存为文件/ }));
+    await vi.waitFor(() => expect(tagChangelogExport).toHaveBeenCalledTimes(1));
+    const jobId = tagChangelogExport.mock.calls[0][5] as string;
+    // 对话框里已有进度时，任务条不重复显示。
+    expect(document.querySelector("[data-changelog-jobs]")).toBeNull();
+
+    await fireEvent.click(within(dialog()).getByRole("button", { name: "在后台继续" }));
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("后台继续生成"));
+    // 宿主收到 onClose 后卸载对话框；导出任务不随之中断。
+    props.unmount();
+    const strip = await vi.waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-changelog-job="${jobId}"]`);
+      expect(element).toBeTruthy();
+      return element!;
+    });
+    expect(strip.dataset.state).toBe("running");
+
+    report!({ jobId, phase: "writing", done: 30, total: 120 });
+    await vi.waitFor(() => expect(strip.textContent).toContain("30 / 120"));
+    await fireEvent.click(within(strip).getByRole("button", { name: "取消导出" }));
+    expect(cancelJob).toHaveBeenCalledWith(jobId);
+    await vi.waitFor(() => expect(within(strip).getByRole("button", { name: "正在取消…" })).toBeTruthy());
+
+    finish({ jobId, baseOid: BASE, headOid: HEAD, total: 120, written: 120, bytes: 4000, path: "C:/out/CHANGELOG-v2.0.0.md" });
+    await vi.waitFor(() => expect(document.querySelector(`[data-changelog-job="${jobId}"]`)?.getAttribute("data-state")).toBe("ok"));
+    expect(document.querySelector(`[data-changelog-job="${jobId}"]`)?.textContent).toContain("已保存 120 个提交");
+    expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已导出 v2.0.0 的变更日志"));
+    await fireEvent.click(screen.getByRole("button", { name: "关闭 v2.0.0 变更日志导出结果" }));
+    expect(document.querySelector("[data-changelog-jobs]")).toBeNull();
+  });
+
+  it("生成期间按 Esc 关闭对话框同样转到后台，其它仓库的任务不显示", async () => {
+    tagChangelogExport.mockImplementation(() => new Promise(() => {}));
+    render(ChangelogJobsStrip, { props: { path: "/other" } });
+    const props = mount();
+    await fireEvent.click(within(dialog()).getByRole("button", { name: /保存为文件/ }));
+    await vi.waitFor(() => expect(tagChangelogExport).toHaveBeenCalledTimes(1));
+    await fireEvent.keyDown(dialog(), { key: "Escape" });
+    await vi.waitFor(() => expect(props.onClose).toHaveBeenCalledTimes(1));
+    props.unmount();
+    expect(changelogJobs.list).toHaveLength(1);
+    expect(changelogJobs.list[0].attached).toBe(false);
+    expect(document.querySelector("[data-changelog-jobs]")).toBeNull();
   });
 
   it("先显示规模，保存为文件时以端点 oid 导出并回报进度", async () => {

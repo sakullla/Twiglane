@@ -301,12 +301,19 @@
   }
 
   /**
-   * 复制日志：区间已全部加载时就地生成；还有未加载的提交时交给后端生成完整日志（不再静默截断），
+   * 复制日志：与「导出…」同一份后端生成的正文（标题、区间说明一致），还有未加载的提交时也不截断；
    * 超过剪贴板上限时按钮不可用并提示改为导出文件。
+   * 旧后端 / 旧远端组件没有导出接口且区间已全部加载时，改为就地生成。
    */
   async function handleCopyChangelog() {
     if (!visibleCommits.length || copyBlockedReason || fullCopy) return;
-    if (currentRange?.hasMore) {
+    const complete = !currentRange?.hasMore;
+    let local = typeof api.tagChangelogExport !== "function";
+    if (local && !complete) {
+      onNotice?.("当前版本不能生成完整变更日志，请先加载全部提交。");
+      return;
+    }
+    if (!local) {
       const jobId = changelogJobId();
       fullCopy = { jobId };
       try {
@@ -322,19 +329,25 @@
           nextId(),
         );
         await navigator.clipboard.writeText(result.content ?? "");
-        onNotice?.(`已复制 ${tag.name} 的完整变更日志（${result.written} 个提交）`);
+        onNotice?.(`已复制 ${tag.name} 的${complete ? "" : "完整"}变更日志（${result.written} 个提交）`);
       } catch (error) {
         const failure = normalizeError(error);
-        onNotice?.(
-          failure.code === "clipboard_too_large"
-            ? "变更日志超过剪贴板上限，请用「导出…」保存为文件。"
-            : `没有复制变更日志：${failure.message}`,
-        );
-        return;
+        if (failure.code === "remote_unsupported" && complete) {
+          // 旧远端组件：区间已全部加载，就地生成。
+          local = true;
+        } else {
+          onNotice?.(
+            failure.code === "clipboard_too_large"
+              ? "变更日志超过剪贴板上限，请用「导出…」保存为文件。"
+              : `没有复制变更日志：${failure.message}`,
+          );
+          return;
+        }
       } finally {
         fullCopy = null;
       }
-    } else {
+    }
+    if (local) {
       const title = effectiveBase ? `${tag.name}（自 ${effectiveBase.name} 以来）` : `${tag.name}（自仓库起点）`;
       const markdown = formatChangelogMarkdown(visibleCommits, title, commitView === "grouped");
       if (onCopyChangelog) {
@@ -660,7 +673,7 @@
           class="btn btn-ghost btn-sm"
           data-tag-verify-button
           aria-busy={verifying ? "true" : undefined}
-          title={verifying ? "正在验证签名" : verification?.verified ? `${verification.title}。点击重新验证` : "用本机 gpg / ssh-keygen 验证标签签名"}
+          title={verifying ? "正在验证签名" : verification?.verified ? `${verification.title}。点击重新验证` : verification?.environment ? `验证标签签名（${verification.environment}）` : "用本机 gpg / ssh-keygen 验证标签签名"}
           disabled={verifying}
           onclick={onVerify}
         >{#if verifying}<span class="spinner"></span>{:else}<Icon name="check-circle" size={13} />{/if}验证签名</button>
@@ -741,6 +754,21 @@
         </span>
       {/if}
     </div>
+
+    <!-- R5 签名验证结果以可见文字给出：状态、签名者、原因；远端仓库注明按远端主机的密钥环境验证。 -->
+    {#if verification && (verification.verified || verifying)}
+      <p class={`tag-verify-detail ${verification.verified ? verification.tone : ""}`} data-tag-verify-detail={verification.verified ? verification.tone : "verifying"} role="status">
+        {#if verifying && !verification.verified}
+          <span class="spinner" aria-hidden="true"></span><span>正在验证签名…</span>
+        {:else}
+          <Icon name={verification.tone === "ok" ? "check-circle" : "alert-circle"} size={13} />
+          <strong>{verification.label}</strong>
+          {#if verification.signer}<span data-tag-verify-signer>签名者：{verification.signer}</span>{/if}
+          {#if verification.reason}<span data-tag-verify-reason>{verification.reason}</span>{/if}
+        {/if}
+        {#if verification.environment}<span class="tag-fact-muted" data-tag-verify-env>{verification.environment}</span>{/if}
+      </p>
+    {/if}
 
     {#if hasMeaningfulNote}
       <div class="tag-note" aria-label="附注">
@@ -1081,5 +1109,27 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-8);
+  }
+  .tag-verify-detail {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4) var(--space-8);
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--fg-muted);
+  }
+  .tag-verify-detail strong {
+    color: var(--fg);
+  }
+  .tag-verify-detail.ok > :global(.icon) {
+    color: var(--success-text);
+  }
+  .tag-verify-detail.danger > :global(.icon),
+  .tag-verify-detail.danger strong {
+    color: var(--danger-text);
+  }
+  .tag-verify-detail.warn > :global(.icon) {
+    color: var(--warning-text);
   }
 </style>

@@ -4294,6 +4294,25 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已检出标签 v1.0")));
   });
 
+  it("右键标签胶囊打开标签操作（不冒泡成提交菜单）；行菜单（键盘可达）也列出提交上的标签子菜单", async () => {
+    const onCreateBranchFrom = vi.fn();
+    setup({ onCreateBranchFrom });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
+    await fireEvent.contextMenu(document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.0"]')!, { clientX: 20, clientY: 20 });
+    let menu = screen.getByRole("menu", { name: "标签 v1.0 的操作" });
+    expect(within(menu).getByRole("menuitem", { name: "检出此标签…" })).toBeTruthy();
+    expect(screen.queryByRole("menu", { name: /提交 .* 的操作/ })).toBeNull();
+    await fireEvent.keyDown(menu, { key: "Escape" });
+
+    const option = await screen.findByRole("option", { name: /commit-0/ });
+    await fireEvent.contextMenu(option);
+    menu = screen.getByRole("menu", { name: /提交 .* 的操作/ });
+    const tagItems = within(menu).getAllByRole("menuitem").filter((item) => item.textContent?.trim().startsWith("标签 "));
+    expect(tagItems.map((item) => item.textContent?.trim())).toEqual(["标签 v1.0", "标签 v1.1"]);
+    expect(tagItems[0].getAttribute("aria-haspopup")).toBe("menu");
+  });
+
   it("没有外壳接管时，基于标签新建分支用面板内表单，起点显示标签名并以提交 oid 创建", async () => {
     createBranchFrom.mockResolvedValue({ generation: 4, branches: [], snapshot: { ...opened.snapshot, generation: 4 } });
     const { row } = setup();

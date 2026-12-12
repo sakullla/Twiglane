@@ -75,7 +75,7 @@
     startBaseLabel?: string;
     /** 和 startCreating 一起给出的新分支名称（例如从分支搜索无结果直接新建时带入）。 */
     startName?: string;
-    /** 和 startCreating 一起给出：表单打开时就选中「放到新工作区」（「新建工作区」入口）。远端仓库忽略。 */
+    /** 和 startCreating 一起给出：表单打开时就选中「放到新工作区」（「新建工作区」入口）。 */
     startInWorktree?: boolean;
     /** 打开后直接对这个分支弹出删除确认（分支弹层右键「删除」）；列表读完才执行，只执行一次。 */
     startDelete?: { name: string; remote: boolean } | null;
@@ -933,7 +933,8 @@
     creating = true;
     createBase = base;
     createBaseExtra = base && baseLabel ? { value: base, label: baseLabel } : null;
-    if (inWorktree && !remoteRepo) {
+    // SSH 远端仓库同样支持新建工作区（位置填远端主机上的路径）：「新建工作区」入口不能退化成只建分支。
+    if (inWorktree) {
       createInWorktree = true;
       worktreeMode = "new-branch";
     }

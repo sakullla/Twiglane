@@ -843,11 +843,16 @@
             } satisfies ContextMenuEntry]
           : []),
       ];
+      // R1 提交上的标签：行菜单（含菜单键 / Shift+F10）也能到达与标签胶囊相同的操作。
+      const tagGroup: ContextMenuEntry[] = commit.labels
+        .filter((label) => label.kind === "tag")
+        .map((label) => ({ id: `tag-menu:${label.name}`, label: `标签 ${label.name}`, icon: "tag" as const, submenu: tagPillMenu(commit, label.name) }));
       if (menuMode === "flat") {
         entries = joinMenuGroups(
           headGroup,
           coreGroup,
           createGroup,
+          tagGroup,
           rewriteFlatGroup,
           copyCommitFlatItems(copyOptions),
           moreItems,
@@ -872,7 +877,7 @@
               } satisfies ContextMenuEntry]
             : []),
         ];
-        entries = joinMenuGroups(headGroup, coreGroup, createGroup, submenuGroup);
+        entries = joinMenuGroups(headGroup, coreGroup, createGroup, tagGroup, submenuGroup);
       }
     }
     menu = { x: point.x, y: point.y, entries, label: ordered.length > 1 ? `已选 ${ordered.length} 个提交的操作` : `提交 ${shortOid(commit.oid)} 的操作` };

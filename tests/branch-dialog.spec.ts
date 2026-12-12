@@ -1882,6 +1882,18 @@ describe("R1 基于标签新建分支 / 工作区", () => {
     expect(document.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
   });
 
+  it("SSH 远端仓库的「基于此标签新建工作区」同样打开放到新工作区的表单，不退化成只建分支", async () => {
+    const remoteRepo = remoteRepositoryKey("host-1", "/srv/repo");
+    render(BranchDialog, { props: { ...props(), opened: { ...opened, summary: { name: "demo", path: remoteRepo } } } });
+    await waitFor(() => expect(document.querySelector(".branch-row")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("tab", { name: /标签/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1.2.0 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.2.0 的操作" })).getByRole("menuitem", { name: "基于此标签新建工作区…" }));
+    await waitFor(() => expect(document.querySelector("[data-worktree-dir]")).toBeTruthy());
+    expect(document.querySelector<HTMLInputElement>("[data-worktree-dir] input")?.placeholder).toContain("远端主机");
+    expect(document.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
+  });
+
   it("外壳传入 startBase + startBaseLabel 时，起点直接显示标签名", async () => {
     render(BranchDialog, { props: { ...props(), startCreating: true, startBase: "c".repeat(40), startBaseLabel: "标签 v1.2.0" } });
     await waitFor(() => expect(document.querySelector("[data-branch-create]")).toBeTruthy());

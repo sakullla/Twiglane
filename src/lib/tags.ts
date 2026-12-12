@@ -701,7 +701,16 @@ export interface TagVerifyView {
   title: string;
   /** 已完成验证（不是「已签名、未验证」的中性状态）。 */
   verified: boolean;
+  /** 签名者（有效时）；没有时为 null。 */
+  signer?: string | null;
+  /** 无效 / 无法验证的原因说明；有效或未验证时为 null。 */
+  reason?: string | null;
+  /** 验证环境说明：远端仓库注明按远端主机的密钥环境验证；本机仓库为 null。 */
+  environment?: string | null;
 }
+
+/** 远端（SSH）仓库的签名验证在远端主机上执行：用的是远端主机的 gpg / ssh-keygen 与密钥。 */
+export const TAG_VERIFY_REMOTE_NOTE = "远端仓库：按远端主机上的 gpg / ssh-keygen 与密钥环境验证";
 
 const VERIFY_REASONS: Readonly<Record<string, string>> = Object.freeze({
   missing_key: "本机没有签名者的公钥，无法验证",
@@ -714,9 +723,10 @@ const VERIFY_REASONS: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /** 验证失败 / 无法验证的原因说明；未知原因原样返回（或用 note）。 */
-export function tagVerifyReasonText(reason: string | null | undefined, note?: string | null): string {
-  if (reason && VERIFY_REASONS[reason]) return VERIFY_REASONS[reason];
-  return note?.trim() || reason || "原因未知";
+export function tagVerifyReasonText(reason: string | null | undefined, note?: string | null, remote = false): string {
+  const text = reason && VERIFY_REASONS[reason] ? VERIFY_REASONS[reason] : note?.trim() || reason || "原因未知";
+  // 远端仓库在远端主机上验证：说明里的「本机」指远端主机。
+  return remote ? text.replace(/本机/g, "远端主机") : text;
 }
 
 /**
@@ -726,21 +736,30 @@ export function tagVerifyReasonText(reason: string | null | undefined, note?: st
 export function tagVerifyView(
   result: Pick<TagVerifyResult, "status" | "reason" | "signer" | "note"> | null | undefined,
   signed: boolean | undefined,
+  options: { remote?: boolean } = {},
 ): TagVerifyView | null {
+  const remote = options.remote === true;
+  const environment = remote ? TAG_VERIFY_REMOTE_NOTE : null;
+  /** 远端仓库的结论都附上验证环境，避免把远端主机的密钥状态当成本机的。 */
+  const withEnvironment = (text: string) => (environment ? `${text}（${environment}）` : text);
   if (!result) {
-    return signed ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证；点「验证签名」检查签名是否有效", verified: false } : null;
+    return signed
+      ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证；点「验证签名」检查签名是否有效", verified: false, signer: null, reason: null, environment }
+      : null;
   }
   if (result.status === "valid") {
-    const signer = result.signer?.trim();
-    return { label: "签名有效", tone: "ok", title: signer ? `签名有效 · 签名者：${signer}` : "签名有效", verified: true };
+    const signer = result.signer?.trim() || null;
+    return { label: "签名有效", tone: "ok", title: withEnvironment(signer ? `签名有效 · 签名者：${signer}` : "签名有效"), verified: true, signer, reason: null, environment };
   }
   if (result.status === "invalid") {
-    return { label: "签名无效", tone: "danger", title: `签名无效：${tagVerifyReasonText(result.reason ?? "bad_signature", result.note)}`, verified: true };
+    const reason = tagVerifyReasonText(result.reason ?? "bad_signature", result.note, remote);
+    return { label: "签名无效", tone: "danger", title: withEnvironment(`签名无效：${reason}`), verified: true, signer: result.signer?.trim() || null, reason, environment };
   }
   if (result.status === "unverifiable") {
-    return { label: "无法验证", tone: "warn", title: `无法验证签名：${tagVerifyReasonText(result.reason, result.note)}`, verified: true };
+    const reason = tagVerifyReasonText(result.reason, result.note, remote);
+    return { label: "无法验证", tone: "warn", title: withEnvironment(`无法验证签名：${reason}`), verified: true, signer: result.signer?.trim() || null, reason, environment };
   }
-  return signed ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证", verified: false } : null;
+  return signed ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证", verified: false, signer: null, reason: null, environment } : null;
 }
 
 /** 签名验证结果的缓存键：同名标签被移动后（标签对象变化）结果失效。 */

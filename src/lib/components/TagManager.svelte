@@ -58,6 +58,7 @@
   import { formatAuthoredAt, shortOid } from "../history";
   import { nextIndex } from "../layout";
   import { joinMenuGroups } from "../menu-helpers";
+  import { isRemoteRepositoryKey } from "../remote-worktree";
   import { tooltip } from "../actions/tooltip";
   import type {
     AppFailure,
@@ -77,7 +78,8 @@
   import TagDetail from "./TagDetail.svelte";
   import VirtualList from "./VirtualList.svelte";
   import TagBatchResults from "./tags/TagBatchResults.svelte";
-  import TagMoveDialog, { type TagMoveRequest } from "./tags/TagMoveDialog.svelte";
+  import TagMoveDialog, { type TagMoveRemoteState, type TagMoveRequest } from "./tags/TagMoveDialog.svelte";
+  import ChangelogJobsStrip from "./tags/ChangelogJobsStrip.svelte";
 
   interface Props {
     opened: OpenedRepository;
@@ -233,8 +235,12 @@
   let remoteToken = 0;
   /** 同一仓库同时只有一个 ls-remote。前一次还在途时过一会儿再问，它最多跑 20 秒。 */
   const REMOTE_BUSY_RETRY_MS = 800;
+  /** 移动确认读取其它远程时等待在途 ls-remote 的最多次数（约 30 秒，单次 ls-remote 最多 20 秒）。 */
+  const MOVE_REMOTE_BUSY_ATTEMPTS = 38;
 
   let blocked = $derived(disabled || localBusy);
+  /** SSH 远端仓库：签名在远端主机上验证，结果要注明。 */
+  let remoteRepo = $derived(isRemoteRepositoryKey(opened.summary.path));
   let readBlocked = $derived(localBusy || (disabled && !backgroundClone));
   let defaultRemote = $derived(opened.snapshot.branch.upstream?.split("/")[0] || remoteNames[0] || "origin");
   let remote = $derived(selectedRemote && remoteNames.includes(selectedRemote) ? selectedRemote : defaultRemote);
@@ -324,8 +330,11 @@
   let checkoutPrompt = $state<{ tag: TagRecord; error: string | null } | null>(null);
   /** R1 基于标签新建分支（宿主未接管时的简易表单）。 */
   let branchPrompt = $state<{ tag: TagRecord; name: string; checkout: boolean; error: string | null } | null>(null);
-  /** R2 移动 / 重打标签。 */
+  /** R2 移动 / 重打标签。target 为空串时等用户填写新目标（移到其它提交）。 */
   let movePrompt = $state<{ tag: TagRecord; target: string; summary: string | null; error: string | null } | null>(null);
+  /** R2 移动确认里其它远程上同名标签的状态（多远程时逐个读取）。 */
+  let moveRemotes = $state.raw<TagMoveRemoteState[]>([]);
+  let moveRemoteToken = 0;
   /** R2 远程不同的标签：确认后以 lease 保护强制推送。 */
   let forcePrompt = $state<{ tag: TagRecord; remoteOid: string; error: string | null } | null>(null);
   /** 创建遇到同名标签（后端 tag_duplicate）时记下名称，提供移动入口。 */
@@ -433,7 +442,7 @@
   }
 
   function verificationOf(tag: TagRecord) {
-    return tagVerifyView(verifyCache.get(tagVerifyKey(tag)), tag.signed);
+    return tagVerifyView(verifyCache.get(tagVerifyKey(tag)), tag.signed, { remote: remoteRepo });
   }
 
   function setSortOrder(next: TagSortOrder) {
@@ -1018,7 +1027,7 @@
         if (current()) storeVerification(report.results);
         return names.map((tagName) => {
           const result = report.results.find((item) => item.name === tagName);
-          const view = tagVerifyView(result, true);
+          const view = tagVerifyView(result, true, { remote: remoteRepo });
           return { name: tagName, ok: result?.status === "valid", reason: view?.title ?? "没有返回验证结果" };
         });
       }
@@ -1218,7 +1227,21 @@
     };
     if (outcome.kind === "auth") {
       const offered = onAuthRequired?.(outcome.failure, `${TAG_BATCH_LABELS[report.action].verb} ${tagName}`, async (login) => {
-        const again = await runner.run(login);
+        if (opened.summary.path !== report.path) {
+          retryingName = null;
+          return null;
+        }
+        // 登录后重试同样要拿写锁：其它写入在途时不动，留在登录窗里说明。
+        if (blocked) return { code: "busy", message: BUSY_REASON };
+        lockBatch(report.action);
+        let again: TagBatchOutcome;
+        try {
+          again = await runner.run(login);
+        } catch (error) {
+          return normalizeError(error);
+        } finally {
+          unlockBatch(report.action);
+        }
         if (again.kind === "auth") return again.failure;
         update(runner.results[0]);
         retryingName = null;
@@ -1290,7 +1313,7 @@
       if (opened.summary.path !== path) return;
       storeVerification(report.results);
       if (!quiet) {
-        const view = tagVerifyView(report.results.find((item) => item.name === tag.name), true);
+        const view = tagVerifyView(report.results.find((item) => item.name === tag.name), true, { remote: remoteRepo });
         if (view) onNotice(`标签 ${tag.name}：${view.title}`);
       }
     } catch (error) {
@@ -1349,10 +1372,12 @@
   }
 
   /** 检出确认里的「改为新建分支」：换成基于标签新建分支。 */
-  function checkoutAsBranch() {
+  async function checkoutAsBranch() {
     const pending = checkoutPrompt;
     if (!pending) return;
     checkoutPrompt = null;
+    // 交给宿主或被拦下时不会再开本组件的弹窗：先还回焦点与滚动，不留下旧的起点给后续弹窗复用。
+    if (onCreateBranchFrom || blocked) await restoreOrigin();
     createBranchFromTag(pending.tag, false);
   }
 
@@ -1363,6 +1388,7 @@
       return;
     }
     if (worktree) return;
+    // 从检出确认转来时沿用它记下的起点（触发检出的那一处）。
     if (!promptOrigin) rememberOrigin();
     branchPrompt = { tag, name: "", checkout: true, error: null };
   }
@@ -1398,15 +1424,52 @@
    * R2 移动 / 重打标签与强制推送
    * ---------------------------------------------------------------- */
 
+  /**
+   * 打开移动确认。moveTarget：undefined 为原目标（编辑附注 / 重打），空串为等用户填写（移到其它提交）。
+   * 多远程时顺带读取其它远程上同名标签的指向。
+   */
   function openMove(tag: TagRecord, moveTarget?: string, summary?: string | null) {
     if (blocked) return;
-    if (!promptOrigin) rememberOrigin();
-    movePrompt = { tag, target: moveTarget || tag.targetOid, summary: summary ?? null, error: null };
+    rememberOrigin();
+    movePrompt = { tag, target: moveTarget ?? tag.targetOid, summary: summary ?? null, error: null };
+    void loadMoveRemotes(tag.name);
   }
 
   async function closeMove() {
     movePrompt = null;
+    moveRemoteToken += 1;
+    moveRemotes = [];
     await restoreOrigin();
+  }
+
+  /** 同一仓库同时只有一个 ls-remote：逐个读取其它远程，撞上在途的读取时稍后再问。 */
+  async function loadMoveRemotes(tagName: string) {
+    const token = ++moveRemoteToken;
+    const path = opened.summary.path;
+    const others = remoteNames.filter((remoteName) => remoteName !== remote);
+    moveRemotes = others.map((remoteName) => ({ name: remoteName, oid: undefined, note: `正在读取 ${remoteName} 上的标签`, loading: true }));
+    const alive = () => token === moveRemoteToken && opened.summary.path === path;
+    for (const remoteName of others) {
+      let next: TagMoveRemoteState;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const listed = await api.tagRemoteState(path, remoteName);
+          next = { name: remoteName, oid: listed.find((item) => item.name === tagName)?.oid ?? null };
+          break;
+        } catch (error) {
+          const failure = normalizeError(error);
+          if (failure.code === "duplicate" && attempt < MOVE_REMOTE_BUSY_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, REMOTE_BUSY_RETRY_MS));
+            if (!alive()) return;
+            continue;
+          }
+          next = { name: remoteName, oid: undefined, note: `无法读取 ${remoteName} 上的标签：${failure.message}` };
+          break;
+        }
+      }
+      if (!alive()) return;
+      moveRemotes = moveRemotes.map((item) => (item.name === remoteName ? next : item));
+    }
   }
 
   /** 远程上这个标签引用本身的值：lease 的期望值；远程没有时为 null。 */
@@ -1843,7 +1906,14 @@
     const editGroup: ContextMenuEntry[] = [
       {
         id: "move",
-        label: "移动 / 重打标签…",
+        label: "移动到其它提交…",
+        icon: "arrow-right",
+        disabledReason: busyReason,
+        run: () => openMove(tag, ""),
+      },
+      {
+        id: "edit-note",
+        label: tagKind(tag) === "annotated" ? "编辑附注…" : "添加附注 / 签名…",
         icon: "pencil",
         disabledReason: busyReason,
         run: () => openMove(tag),
@@ -2234,7 +2304,7 @@
 {#snippet signChip(tag: TagRecord)}
   {@const view = verificationOf(tag)}
   {#if view}
-    <span class={`chip ${view.tone === "neutral" ? "" : view.tone}`} data-tag-sign-chip={view.verified ? view.tone : "unverified"} title={view.title}>{view.label}</span>
+    <span class={`chip ${view.tone === "neutral" ? "" : view.tone}`} data-tag-sign-chip={view.verified ? view.tone : "unverified"} title={view.title}>{view.label}{#if view.verified && view.title !== view.label}<span class="sr-only">：{view.title}</span>{/if}</span>
   {/if}
 {/snippet}
 
@@ -2522,6 +2592,8 @@
             </div>
           {/if}
           {#if errorText}<div class="callout error tag-detail-error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>{/if}
+          <!-- R6 后台变更日志导出：导出对话框关掉后进度与取消留在这里，不随切换标签或新建表单消失。 -->
+          <ChangelogJobsStrip path={opened.summary.path} />
         </div>
       </div>
     </section>
@@ -2814,6 +2886,7 @@
       {remote}
       remoteOid={remoteTags ? (remoteTags.get(pendingMove.tag.name) ?? null) : undefined}
       remoteNote={remoteChecking ? `正在读取 ${remote} 上的标签` : remoteError ? `无法读取 ${remote} 上的标签：${remoteError}` : null}
+      otherRemotes={moveRemotes}
       initialTarget={pendingMove.target}
       initialSummary={pendingMove.summary}
       busy={writing}

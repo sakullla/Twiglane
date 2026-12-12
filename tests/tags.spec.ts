@@ -475,6 +475,17 @@ describe("R5 签名验证显示", () => {
     expect(tagVerifyView({ status: "unverifiable", reason: "weird", note: "自定义说明" }, true)?.title).toContain("自定义说明");
   });
 
+  it("结果带出签名者与原因字段；远端仓库注明按远端主机的密钥环境验证", () => {
+    expect(tagVerifyView({ status: "valid", signer: " Alice ", reason: null, note: "" }, true)).toMatchObject({ signer: "Alice", reason: null, environment: null });
+    const local = tagVerifyView({ status: "unverifiable", reason: "missing_key", note: "" }, true);
+    expect(local?.reason).toBe("本机没有签名者的公钥，无法验证");
+    const remote = tagVerifyView({ status: "unverifiable", reason: "missing_key", note: "" }, true, { remote: true });
+    expect(remote?.reason).toBe("远端主机没有签名者的公钥，无法验证");
+    expect(remote?.environment).toContain("远端主机");
+    expect(remote?.title).toContain("按远端主机上的 gpg / ssh-keygen 与密钥环境验证");
+    expect(tagVerifyView({ status: "valid", signer: "Bob", reason: null, note: "" }, true, { remote: true })?.title).toContain("远端主机");
+  });
+
   it("缓存键随标签对象变化（移动后结果失效）", () => {
     expect(tagVerifyKey({ name: "v1", targetOid: "a", objectOid: "t1" })).not.toBe(tagVerifyKey({ name: "v1", targetOid: "a", objectOid: "t2" }));
     expect(tagVerifyKey({ name: "v1", targetOid: "a" })).toBe("v1\u0000a");

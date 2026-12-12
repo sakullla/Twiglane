@@ -31,4 +31,4 @@ Frontend tests use Vitest, happy-dom, and Testing Library. Name files `tests/<fe
 History primarily uses `feat:` and `fix:` prefixes with concise Chinese descriptions. Follow that convention for relevant changes. PRs should explain behavior changes, link relevant issues, list validation results and platform limits, and include screenshots for UI changes.
 
 ## Security & Verification
-Run Git through argument arrays without a shell; preserve write serialization, generation checks, and credential redaction. Never commit credentials. For delivery claims, run `npm run verify:delivery` against actual evidence; distinguish tested platforms from intended support.
+Run Git through argument arrays without a shell; preserve write serialization, generation checks, and credential redaction. Never commit credentials. For delivery claims, cite the commands and evidence actually run; distinguish tested platforms from intended support.

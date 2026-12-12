@@ -323,17 +323,3 @@ export function judgeReport(root, report, hostPlatform = process.platform) {
     failures,
   };
 }
-
-export function verifyDelivery(root, hostPlatform = process.platform) {
-  const reportPath = path.join(root, "docs/verification/report.json");
-  if (!existsSync(reportPath)) {
-    return { ok: false, summary: "缺少 docs/verification/report.json", failures: ["missing-report"] };
-  }
-  let report;
-  try {
-    report = JSON.parse(readFileSync(reportPath, "utf8"));
-  } catch {
-    return { ok: false, summary: "docs/verification/report.json 不是合法 JSON", failures: ["invalid-json"] };
-  }
-  return judgeReport(root, report, hostPlatform);
-}

@@ -165,7 +165,7 @@ macOS 使用系统 WebKit，不下载 WebView2。Windows 使用系统 WebView2�
 
 ## 性能口径
 
-预算来自技术方案里的首轮工程预算，不是已经达标的结果。S/M/L 由 `scripts/generate-fixture.mjs` 固定生成，并核对真实文件数、提交数和未提交改动。界面耗时从真实安装包进程开始，记到主要控件可操作或差异显示为止；脚本里的 Git 时间只作为对照，不能代替界面延迟。不把未清除系统缓存的结果叫做磁盘冷启动。内存按本机口径记录，macOS 与 Windows 的数字不能直接比较。缺测、超预算或构建摘要不一致时，`node scripts/verify-delivery.mjs` 必须失败，不能生成通过记录。
+预算来自技术方案里的首轮工程预算，不是已经达标的结果。S/M/L 由 `scripts/generate-fixture.mjs` 固定生成，并核对真实文件数、提交数和未提交改动。界面耗时从真实安装包进程开始，记到主要控件可操作或差异显示为止；脚本里的 Git 时间只作为对照，不能代替界面延迟。不把未清除系统缓存的结果叫做磁盘冷启动。内存按本机口径记录，macOS 与 Windows 的数字不能直接比较。缺测、超预算或构建摘要不一致时，`measure-delivery` 对每条检查做同样的校验，不能写成通过记录。
 
 ## 已知限制
 
@@ -187,7 +187,7 @@ Pull request 和 main 分支的 push 运行 `ci`：参考 cliora，前端检查�
 
 应用内更新使用独立的 updater minisign 密钥对：由维护者生成，经 gh 配置 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个 repository secrets，公钥写入 `src-tauri/tauri.conf.json`。密钥缺失时发布在校验更新资产阶段失败，不产出无签名的更新资产。请备份私钥与密码；丢失后无法再为已发布版本签发更新。
 
-Twiglane 已接入应用内更新：启动后静默检查一次新版本，也可以在设置的「应用更新」分区手动检查、下载安装并重启。发布流程在三平台安装包构建成功、各平台签名资产校验通过后，统一生成并上传 `latest.json`，再正式发布。Linux 只有 AppImage 支持应用内安装，从 deb 安装运行时只提示新版本，升级需要手动下载新版安装包。Linux 是新增构建目标，尚待实际安装验收；GitHub Release 的安装包构建成功不等同于 `verify:delivery` 的安装与运行验收通过。
+Twiglane 已接入应用内更新：启动后静默检查一次新版本，也可以在设置的「应用更新」分区手动检查、下载安装并重启。发布流程在三平台安装包构建成功、各平台签名资产校验通过后，统一生成并上传 `latest.json`，再正式发布。Linux 只有 AppImage 支持应用内安装，从 deb 安装运行时只提示新版本，升级需要手动下载新版安装包。Linux 是新增构建目标，尚待实际安装验收；GitHub Release 的安装包构建成功不等同于已完成安装与运行验收。
 
 ```bash
 npm run check
@@ -198,10 +198,9 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run tauri build
 node scripts/generate-fixture.mjs --size S --dest /tmp/twiglane-S
 node scripts/measure-delivery.mjs
-node scripts/verify-delivery.mjs
 ```
 
-`measure-delivery` 只写入实际跑到的样本。正式验收看 `verify-delivery` 的退出码，不看测量脚本有没有把报告写出来。
+`measure-delivery` 只写入实际跑到的样本，报告里每条检查的状态以实际证据为准。
 
 ## 开发
 

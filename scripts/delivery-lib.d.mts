@@ -14,4 +14,3 @@ export function judgeReport(
   },
   hostPlatform?: string,
 ): { ok: boolean; summary: string; failures: string[] };
-export function verifyDelivery(root: string, hostPlatform?: string): { ok: boolean; summary: string; failures: string[] };

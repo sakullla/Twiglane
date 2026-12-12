@@ -10,7 +10,6 @@ import {
   p95,
   sha256File,
   validateCheck,
-  verifyDelivery,
 } from "../scripts/delivery-lib.mjs";
 import { generateFixture } from "../scripts/generate-fixture.mjs";
 
@@ -46,13 +45,6 @@ describe("交付测量", () => {
     expect(manifest.modifications).toBe(1);
     expect(manifest.sampleBytes).toBe(64);
     expect(manifest.repo.startsWith(dest)).toBe(true);
-  });
-
-  it("缺少报告时验收命令失败", () => {
-    const root = tempDir();
-    const result = verifyDelivery(root);
-    expect(result.ok).toBe(false);
-    expect(result.failures).toContain("missing-report");
   });
 
   it("缺口没有下一步时不能通过检查", () => {

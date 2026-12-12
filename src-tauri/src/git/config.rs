@@ -20,7 +20,7 @@ use crate::model::{
     GitConfigOrigins, GitConfigScope, GitConfigSnapshot, GitConfigSource, GitConfigValueKind,
     IdentityApplyFailure,
 };
-use crate::redact::{contains_secret, redact, redact_error_text};
+use crate::redact::{contains_secret, redact, redact_config_text, redact_error_text};
 
 /// 白名单配置键的取值类型（后端校验用；导出给界面时折叠为 `GitConfigValueKind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +137,8 @@ pub const CONFIG_KEYS: &[ConfigKeySpec] = &[
     ConfigKeySpec::new("tag.gpgSign", "signing", ConfigKind::Bool),
     ConfigKeySpec::new("gpg.program", "signing", ConfigKind::Text).no_empty(),
     ConfigKeySpec::new("gpg.ssh.allowedSignersFile", "signing", ConfigKind::Path),
-    ConfigKeySpec::new("init.defaultBranch", "core", ConfigKind::Text),
+    // 空值会让 `git init` 报 invalid branch name，拒绝显式空值。
+    ConfigKeySpec::new("init.defaultBranch", "core", ConfigKind::Text).no_empty(),
     ConfigKeySpec::new("core.editor", "core", ConfigKind::Text),
     ConfigKeySpec::new("core.hooksPath", "core", ConfigKind::Path),
 ];
@@ -314,8 +315,9 @@ fn looks_absolute(value: &str) -> bool {
 }
 
 fn home_dir() -> Option<PathBuf> {
+    // Git for Windows 展开 `~` 时优先使用 HOME（MSYS/Cygwin 常自定义），其次才是 USERPROFILE。
     let candidates: &[&str] = if cfg!(windows) {
-        &["USERPROFILE", "HOME"]
+        &["HOME", "USERPROFILE"]
     } else {
         &["HOME"]
     };
@@ -1225,15 +1227,18 @@ pub(crate) fn parse_config_list_all(bytes: &[u8]) -> Vec<GitConfigListEntry> {
         .filter(|(scope, _, key, _)| scope != "command" && !key.is_empty())
         .map(|(scope, origin, key, value)| {
             let editable = config_key_spec(&key).is_some();
-            let (value, redacted) = if is_sensitive_config_key(&key) {
+            let (value, value_redacted) = if is_sensitive_config_key(&key) {
                 (REDACTED_CONFIG_VALUE.to_string(), true)
             } else {
-                let cleaned = redact(&value);
+                let cleaned = redact_config_text(&value);
                 let changed = cleaned != value;
                 (cleaned, changed)
             };
+            // 键名子段（如 `url.https://<token>@host/.insteadof`）同样可能携带凭据。
+            let cleaned_key = redact_config_text(&key);
+            let redacted = value_redacted || cleaned_key != key;
             GitConfigListEntry {
-                key: redact(&key),
+                key: cleaned_key,
                 value,
                 scope,
                 origin: redact(&origin_path(&origin)),
@@ -1686,11 +1691,11 @@ mod tests {
                 "{bad}"
             );
         }
-        // 显式空值：大多数键允许；gpg.format / gpg.program 空值会让 Git 解析失败，拒绝
+        // 显式空值：大多数键允许；gpg.format / gpg.program / init.defaultBranch 空值会让 Git 失败，拒绝
         for key in ["user.email", "user.signingkey", "commit.template", "commit.gpgsign", "pull.rebase", "core.editor"] {
             assert_eq!(validate_typed_value(spec(key), "").unwrap(), "", "{key}");
         }
-        for key in ["gpg.format", "gpg.program"] {
+        for key in ["gpg.format", "gpg.program", "init.defaultBranch"] {
             assert_eq!(
                 validate_typed_value(spec(key), "").unwrap_err().code,
                 "config_value_invalid",
@@ -1805,6 +1810,9 @@ global\0file:/home/a/.gitconfig\0custom.mysecretvalue\nhidden\0\
 global\0file:/home/a/.gitconfig\0azure.pat\nhidden\0\
 global\0file:/home/a/.gitconfig\0smtp.password\nhidden\0\
 local\0file:.git/config\0remote.origin.url\nhttps://ada:ghp_abcdefghijklmnopqrstuvwxyz1234@github.com/a/b.git\0\
+local\0file:.git/config\0remote.mirror.url\nhttps://0123456789abcdef0123456789abcdef01234567@github.com/a/b.git\0\
+local\0file:.git/config\0remote.ssh.url\nssh://git@github.com/a/b.git\0\
+global\0file:/home/a/.gitconfig\0url.https://0123456789abcdef0123456789abcdef01234567@host/.insteadof\nhttps://host/\0\
 local\0file:.git/config\0user.email\nada@example.com\0\
 local\0file:.git/config\0core.editor\ncode --wait\0\
 command\0command line:\0core.quotepath\nfalse\0";
@@ -1831,6 +1839,18 @@ command\0command line:\0core.quotepath\nfalse\0";
         assert!(url.redacted);
         assert!(!url.value.contains("ghp_"), "{}", url.value);
         assert!(url.value.contains("github.com/a/b.git"));
+        // 仅用户名位置的裸 token（40-hex 经典 PAT、Azure PAT 等）同样遮蔽
+        let mirror = find("remote.mirror.url");
+        assert!(mirror.redacted);
+        assert_eq!(mirror.value, "https://[redacted]@github.com/a/b.git");
+        let ssh = find("remote.ssh.url");
+        assert!(!ssh.redacted);
+        assert_eq!(ssh.value, "ssh://git@github.com/a/b.git");
+        // 键名子段中的 token 也被遮蔽
+        assert!(!entries.iter().any(|entry| entry.key.contains("0123456789abcdef")));
+        let insteadof = find("url.https://[redacted]@host/.insteadof");
+        assert!(insteadof.redacted);
+        assert_eq!(insteadof.value, "https://host/");
         let email = find("user.email");
         assert_eq!(email.value, "ada@example.com");
         assert!(!email.redacted);

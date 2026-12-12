@@ -7,6 +7,11 @@ use crate::error::AppError;
 static URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/\s:@]+):([^/\s@]+)@").expect("url regex")
 });
+/// http(s) URL 中任意 userinfo（含仅用户名位置的裸 token，如 `https://<token>@host`）。
+/// 仅用于配置全量查看等需要更严格遮蔽的场景；普通 `ssh://git@` 不受影响。
+static HTTP_URL_ANY_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(https?)://[^/\s@]+@").expect("http userinfo regex")
+});
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}").expect("bearer regex"));
 /// 一次性认证头 `Authorization: Basic <base64>`（同步就地登录、克隆登录）。
@@ -51,6 +56,15 @@ pub fn redact(input: &str) -> String {
     text = GH_PAT.replace_all(&text, "[redacted-token]").into_owned();
     text = GL_PAT.replace_all(&text, "[redacted-token]").into_owned();
     ASSIGNMENT.replace_all(&text, "$1$2[redacted]").into_owned()
+}
+
+/// 配置值 / 键名脱敏：在通用管道之外，遮蔽 http(s) URL 中任何 userinfo，
+/// 覆盖 `https://<token>@host` 这类仅用户名位置携带凭据的写法（R8 / ADR-C2）。
+pub fn redact_config_text(input: &str) -> String {
+    let text = redact(input);
+    HTTP_URL_ANY_USERINFO
+        .replace_all(&text, "$1://[redacted]@")
+        .into_owned()
 }
 
 /// 活动日志与诊断文本统一脱敏入口。
@@ -147,6 +161,25 @@ mod tests {
         assert!(!cleaned.contains("BEGIN OPENSSH"));
         assert!(cleaned.contains("https://[redacted]@github.com/acme/app"));
         assert!(cleaned.contains("[redacted-private-key]"));
+    }
+
+    #[test]
+    fn config_text_masks_any_http_userinfo() {
+        let bare = "https://0123456789abcdef0123456789abcdef01234567@github.com/a/b.git";
+        assert_eq!(redact_config_text(bare), "https://[redacted]@github.com/a/b.git");
+        let key = "url.https://0123456789abcdef0123456789abcdef01234567@host/.insteadof";
+        let cleaned = redact_config_text(key);
+        assert!(!cleaned.contains("0123456789abcdef"), "{cleaned}");
+        assert_eq!(cleaned, "url.https://[redacted]@host/.insteadof");
+        assert_eq!(
+            redact_config_text("HTTP://user:pw@example.com/x"),
+            "HTTP://[redacted]@example.com/x"
+        );
+        // 普通 SSH 用户名不属于 http(s) userinfo，保持原样
+        assert_eq!(redact_config_text("ssh://git@github.com/a/b.git"), "ssh://git@github.com/a/b.git");
+        assert_eq!(redact_config_text("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        assert_eq!(redact_config_text("https://github.com/a/b.git"), "https://github.com/a/b.git");
+        assert_eq!(redact_config_text("ada@example.com"), "ada@example.com");
     }
 
     #[test]

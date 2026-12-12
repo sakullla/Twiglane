@@ -9,20 +9,24 @@
 //!    否则返回 `clipboard_too_large`。
 //!
 //! 远端仓库：agent 提供只读 `changelogChunk`（每块 ≤ `CHUNK_LIMIT` 条元数据），桌面端经
-//! [`ChunkSource`] 循环拉取并在本机流式写出（[`export_from_chunks`]）。
+//! [`ChunkSource`] 循环拉取并在本机流式写出（[`export_from_chunks`]）。agent 首块把区间 oid
+//! 序列流式读入进程内受限的 [`ChunkSpool`]，后续块按游标从 spool 取 oid、只为本块取元数据，
+//! 每块成本与游标位置无关；spool 缺失或超限时回退到 `rev-list --count` + `log --skip`。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::atomic::StreamingAtomicFile;
 use crate::error::AppError;
 use crate::git::ops::{git_failure, repo_key, require_git, run_git, validate_input_path, Backend};
-use crate::git::schedule::{internal_request_id, JobKind};
+use crate::git::schedule::{internal_request_id, GitJob, JobKind, LongReadGuard};
 use crate::git::stream::{
     read_prefix, repo_root, resolve_commit, run_git_streaming, validate_revision, JobHandle,
     ProgressThrottle, StreamOptions,
@@ -624,10 +628,394 @@ fn clip_chars(value: &str) -> String {
     }
 }
 
+// ----- 远端分块：受限的区间 oid spool -----
+
+/// spool 的上限：条目数、oid 总字节、空闲时效与最长存活时间。
+#[derive(Debug, Clone, Copy)]
+struct SpoolLimits {
+    max_entries: usize,
+    max_bytes: usize,
+    idle: Duration,
+    max_age: Duration,
+}
+
+/// 默认上限：最多 8 个区间、合计 64 MiB 二进制 oid（SHA-1 约 335 万个提交），
+/// 空闲 5 分钟或存活 30 分钟即清理。
+const SPOOL_LIMITS: SpoolLimits = SpoolLimits {
+    max_entries: 8,
+    max_bytes: 64 * 1024 * 1024,
+    idle: Duration::from_secs(5 * 60),
+    max_age: Duration::from_secs(30 * 60),
+};
+
+/// 元数据输出的截断上限：略高于每块字节预算；超过即截断，只取完整的记录。
+const CHUNK_OUTPUT_LIMIT: usize = CHUNK_MAX_BYTES + 512 * 1024;
+
+/// spool 键：仓库根 + 固定后的端点 oid + 是否含合并提交。
+/// 端点是 oid 时区间内的提交序列不会变，命中即有效。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SpoolKey {
+    root: PathBuf,
+    base: Option<String>,
+    head: String,
+    include_merges: bool,
+}
+
+/// 一个区间的 oid 序列（二进制、定宽，按 `rev-list` 顺序）。读取时只克隆 `Arc`，不在锁内做事。
+#[derive(Clone)]
+struct SpoolView {
+    oids: Arc<Vec<u8>>,
+    width: usize,
+}
+
+impl SpoolView {
+    fn total(&self) -> u64 {
+        (self.oids.len() / self.width) as u64
+    }
+
+    fn bytes(&self) -> usize {
+        self.oids.len()
+    }
+
+    fn oid(&self, index: u64) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let start = index as usize * self.width;
+        let mut text = String::with_capacity(self.width * 2);
+        for byte in &self.oids[start..start + self.width] {
+            text.push(HEX[usize::from(byte >> 4)] as char);
+            text.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        text
+    }
+}
+
+struct SpoolEntry {
+    view: SpoolView,
+    created: Instant,
+    used: Instant,
+}
+
+/// 进程内的区间 oid spool（只在内存里，进程退出不留残留）。
+///
+/// 数量、字节与时效均有上限：最后一块发出即删除；空闲或存活超时、被更新的区间挤出时释放；
+/// 中途失败或取消的构建不会存入。构建在长读通道内完成，不占写锁。
+struct ChunkSpool {
+    limits: SpoolLimits,
+    entries: Mutex<HashMap<SpoolKey, SpoolEntry>>,
+    /// 完整列出区间（`rev-list`）的次数。
+    listed: std::sync::atomic::AtomicU64,
+    /// 命中 spool 的块数。
+    hits: std::sync::atomic::AtomicU64,
+    /// 回退到 `log --skip` 的块数。
+    skipped: std::sync::atomic::AtomicU64,
+}
+
+impl ChunkSpool {
+    fn new(limits: SpoolLimits) -> Self {
+        Self {
+            limits,
+            entries: Mutex::new(HashMap::new()),
+            listed: Default::default(),
+            hits: Default::default(),
+            skipped: Default::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SpoolKey, SpoolEntry>> {
+        self.entries.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn sweep(&self, entries: &mut HashMap<SpoolKey, SpoolEntry>, now: Instant) {
+        let limits = self.limits;
+        entries.retain(|_, entry| {
+            now.duration_since(entry.used) < limits.idle && now.duration_since(entry.created) < limits.max_age
+        });
+    }
+
+    fn get(&self, key: &SpoolKey) -> Option<SpoolView> {
+        let now = Instant::now();
+        let mut entries = self.lock();
+        self.sweep(&mut entries, now);
+        let entry = entries.get_mut(key)?;
+        entry.used = now;
+        Some(entry.view.clone())
+    }
+
+    /// 存入一个区间：先清过期，再按最久未用挤出，直到数量与字节都在上限内；单个区间超过字节上限时不存。
+    fn insert(&self, key: SpoolKey, view: SpoolView) {
+        if self.limits.max_entries == 0 || view.bytes() > self.limits.max_bytes {
+            return;
+        }
+        let now = Instant::now();
+        let mut entries = self.lock();
+        entries.remove(&key);
+        self.sweep(&mut entries, now);
+        loop {
+            let bytes: usize = entries.values().map(|entry| entry.view.bytes()).sum();
+            if entries.len() < self.limits.max_entries && bytes + view.bytes() <= self.limits.max_bytes {
+                break;
+            }
+            let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+        entries.insert(key, SpoolEntry { view, created: now, used: now });
+    }
+
+    fn remove(&self, key: &SpoolKey) {
+        self.lock().remove(key);
+    }
+
+    fn count(counter: &std::sync::atomic::AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn chunk_spool() -> &'static ChunkSpool {
+    static SPOOL: OnceLock<ChunkSpool> = OnceLock::new();
+    SPOOL.get_or_init(|| ChunkSpool::new(SPOOL_LIMITS))
+}
+
+/// 完整的十六进制 oid（SHA-1 / SHA-256）才可能直接命中 spool，其余输入一律先 `rev-parse`。
+fn full_oid(value: &str) -> Option<String> {
+    let value = value.trim();
+    ((value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+fn push_hex_oid(buffer: &mut Vec<u8>, hex: &[u8], width: usize) -> bool {
+    if hex.len() != width * 2 {
+        return false;
+    }
+    let digit = |byte: u8| (byte as char).to_digit(16).map(|value| value as u8);
+    for [high, low] in hex.as_chunks::<2>().0 {
+        let (Some(high), Some(low)) = (digit(*high), digit(*low)) else {
+            return false;
+        };
+        buffer.push((high << 4) | low);
+    }
+    true
+}
+
+/// 区间列出的结果：oid 序列（可存入 spool），或超过字节上限时只有总数。
+enum Listed {
+    Spooled(SpoolView),
+    Counted(u64),
+}
+
+/// 流式 `rev-list` 列出区间：一次遍历同时得到总数（替代 `rev-list --count`）与 spool 内容。
+#[allow(clippy::too_many_arguments)]
+async fn list_range(
+    backend: &Backend,
+    lane: &LongReadGuard<'_>,
+    job: &JobHandle,
+    root: &Path,
+    git: &Path,
+    key: &SpoolKey,
+    max_bytes: usize,
+) -> Result<Listed, AppError> {
+    let width = key.head.len() / 2;
+    let mut args = read_prefix(root);
+    args.push(OsString::from("rev-list"));
+    if !key.include_merges {
+        args.push(OsString::from("--no-merges"));
+    }
+    args.push(range_arg(key.base.as_deref(), &key.head));
+    let mut oids = Some(Vec::new());
+    let mut total = 0_u64;
+    let output = run_git_streaming(
+        backend,
+        lane,
+        job,
+        root,
+        git,
+        args,
+        &StreamOptions::delimited(b'\n'),
+        |record| {
+            let line = record.trim_ascii();
+            if line.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            total += 1;
+            let keep = match oids.as_mut() {
+                Some(buffer) => buffer.len() + width <= max_bytes && push_hex_oid(buffer, line, width),
+                None => true,
+            };
+            if !keep {
+                // 超过字节上限（或输出异常）：放弃 spool，只继续计数。
+                oids = None;
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
+    if !output.succeeded() {
+        return Err(git_failure(
+            "history_failed",
+            &crate::git::runner::ProcessOutput {
+                exit_code: output.exit_code,
+                stdout: Vec::new(),
+                stderr: output.stderr,
+                stdout_truncated: false,
+            },
+            "无法统计区间内的提交数，未修改仓库。",
+        ));
+    }
+    Ok(match oids {
+        Some(oids) => Listed::Spooled(SpoolView {
+            oids: Arc::new(oids),
+            width,
+        }),
+        None => Listed::Counted(total),
+    })
+}
+
+/// 把一条提交放进块里并计入字节预算；返回 true 表示预算已满、这一块到此为止。
+fn push_chunk_commit(commits: &mut Vec<ChangelogCommit>, budget: &mut usize, mut commit: ChangelogCommit) -> bool {
+    commit.author = clip_chars(&commit.author);
+    commit.subject = clip_chars(&commit.subject);
+    *budget += commit.oid.len() + commit.author.len() + commit.date.len() + commit.subject.len() + 64;
+    commits.push(commit);
+    *budget >= CHUNK_MAX_BYTES
+}
+
+/// 只为本块取元数据：`log --no-walk=unsorted --stdin` 按 spool 顺序逐个输出游标之后的这些提交，
+/// 成本只与块大小有关。返回 None 表示这一块要回退（输出与 spool 不一致、首条记录超过截断上限、
+/// Git 读取失败），由调用方改走 `log --skip`。
+async fn spooled_commits(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    view: &SpoolView,
+    cursor: u64,
+    limit: u32,
+) -> Result<Option<Vec<ChangelogCommit>>, AppError> {
+    let end = cursor.saturating_add(u64::from(limit)).min(view.total());
+    let expected: Vec<String> = (cursor..end).map(|index| view.oid(index)).collect();
+    let mut stdin = Vec::with_capacity(expected.len() * (view.width * 2 + 1));
+    for oid in &expected {
+        stdin.extend_from_slice(oid.as_bytes());
+        stdin.push(b'\n');
+    }
+    let mut args = log_args(root, true);
+    args.extend([OsString::from("--no-walk=unsorted"), OsString::from("--stdin")]);
+    let key = repo_key(root);
+    let mut attempt = 0;
+    let output = loop {
+        let result = backend
+            .scheduler
+            .execute(GitJob {
+                repo_key: key.clone(),
+                kind: JobKind::Read,
+                request_id: internal_request_id(),
+                generation: backend.scheduler.current_generation(&key),
+                program: git.to_path_buf(),
+                args: args.clone(),
+                stdin: Some(stdin.clone()),
+                truncate_stdout: true,
+                output_limit: Some(CHUNK_OUTPUT_LIMIT),
+                env: Vec::new(),
+            })
+            .await;
+        match result {
+            Ok(output) => break output.output,
+            // 只读命令：仓库刚好被写入时按新代次重试。
+            Err(error) if error.code == "stale" && attempt < 2 => attempt += 1,
+            Err(error) if error.code == "cancelled" => return Err(error),
+            Err(_) => return Ok(None),
+        }
+    };
+    if !output.stdout_truncated && output.exit_code != 0 {
+        return Ok(None);
+    }
+    let mut records: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0x1e).collect();
+    if output.stdout_truncated {
+        // 截断点之后的记录不完整。
+        records.pop();
+    }
+    let mut commits = Vec::with_capacity(expected.len());
+    let mut budget = 0_usize;
+    let mut full = false;
+    for record in records {
+        let Some(commit) = parse_log_record(record) else {
+            continue;
+        };
+        if expected.get(commits.len()) != Some(&commit.oid) {
+            return Ok(None);
+        }
+        if push_chunk_commit(&mut commits, &mut budget, commit) {
+            full = true;
+            break;
+        }
+    }
+    let complete = full || output.stdout_truncated || commits.len() == expected.len();
+    Ok((!commits.is_empty() && complete).then_some(commits))
+}
+
+/// 回退：`log --skip=<cursor>` 从区间开头走到游标（成本随游标增长，只在 spool 不可用时使用）。
+#[allow(clippy::too_many_arguments)]
+async fn skipped_commits(
+    backend: &Backend,
+    lane: &LongReadGuard<'_>,
+    job: &JobHandle,
+    root: &Path,
+    git: &Path,
+    key: &SpoolKey,
+    cursor: u64,
+    limit: u32,
+) -> Result<Vec<ChangelogCommit>, AppError> {
+    let mut args = log_args(root, key.include_merges);
+    args.push(OsString::from(format!("--skip={cursor}")));
+    args.push(OsString::from(format!("--max-count={limit}")));
+    args.push(range_arg(key.base.as_deref(), &key.head));
+    let mut commits = Vec::new();
+    let mut budget = 0_usize;
+    let output = run_git_streaming(
+        backend,
+        lane,
+        job,
+        root,
+        git,
+        args,
+        &StreamOptions::delimited(0x1e),
+        |record| {
+            let Some(commit) = parse_log_record(record) else {
+                return ControlFlow::Continue(());
+            };
+            if push_chunk_commit(&mut commits, &mut budget, commit) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await?;
+    if !output.succeeded() {
+        return Err(git_failure(
+            "history_failed",
+            &crate::git::runner::ProcessOutput {
+                exit_code: output.exit_code,
+                stdout: Vec::new(),
+                stderr: output.stderr,
+                stdout_truncated: false,
+            },
+            "无法读取区间内的提交，未修改仓库。",
+        ));
+    }
+    Ok(commits)
+}
+
 /// 远端 agent 的只读入口：从 `cursor`（已发提交数）开始的一块提交元数据。
 ///
-/// 每块最多 `limit`（≤ `CHUNK_LIMIT`）条、约 `CHUNK_MAX_BYTES` 字节；端点每块都重新固定为 oid，
-/// 桌面端从第二块起直接传 oid，保证分块之间连续。
+/// 每块最多 `limit`（≤ `CHUNK_LIMIT`）条、约 `CHUNK_MAX_BYTES` 字节。端点先固定为 oid；首块（或
+/// spool 缺失时）流式 `rev-list` 一次得到总数并存入 spool，之后的块按游标从 spool 取 oid、只为本块
+/// 取元数据，桌面端从第二块起直接传 oid，命中时连 `rev-parse` 也省掉。spool 超过上限时回退到
+/// `log --skip`，协议字段与语义不变。
 #[allow(dead_code)] // 只由远端 agent 调用。
 #[allow(clippy::too_many_arguments)]
 pub async fn changelog_chunk(
@@ -642,76 +1030,113 @@ pub async fn changelog_chunk(
     request_id: u64,
 ) -> Result<ChangelogChunk, AppError> {
     let _ = generation;
+    changelog_chunk_in(
+        chunk_spool(),
+        backend,
+        path,
+        base,
+        head,
+        cursor,
+        limit,
+        include_merges,
+        request_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn changelog_chunk_in(
+    spool: &ChunkSpool,
+    backend: &Backend,
+    path: &str,
+    base: Option<&str>,
+    head: &str,
+    cursor: u64,
+    limit: u32,
+    include_merges: bool,
+    request_id: u64,
+) -> Result<ChangelogChunk, AppError> {
     let root = repo_root(path)?;
     let limit = limit.clamp(1, CHUNK_LIMIT);
+    let base = base.map(str::trim).filter(|value| !value.is_empty());
     let git = require_git(backend).await?;
     let job = JobHandle::anonymous();
     let lane = backend.scheduler.long_read(request_id, job.token()).await?;
-    let head_oid = resolve_commit(backend, &root, &git.path, head).await?;
-    let base_oid = match base.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(base) => Some(resolve_commit(backend, &root, &git.path, base).await?),
-        None => None,
+    // 第二块起桌面端传的就是 oid：命中 spool 时不再 rev-parse 端点。
+    let pinned = full_oid(head).and_then(|head| {
+        let base = match base {
+            Some(base) => Some(full_oid(base)?),
+            None => None,
+        };
+        Some(SpoolKey {
+            root: root.clone(),
+            base,
+            head,
+            include_merges,
+        })
+    });
+    let hit = pinned.and_then(|key| spool.get(&key).map(|view| (key, view)));
+    let (key, view) = match hit {
+        Some((key, view)) => (key, Some(view)),
+        None => {
+            let head = resolve_commit(backend, &root, &git.path, head).await?;
+            let base = match base {
+                Some(base) => Some(resolve_commit(backend, &root, &git.path, base).await?),
+                None => None,
+            };
+            let key = SpoolKey {
+                root: root.clone(),
+                base,
+                head,
+                include_merges,
+            };
+            let view = spool.get(&key);
+            (key, view)
+        }
     };
-    let total = count_commits(
-        backend,
-        &root,
-        &git.path,
-        base_oid.as_deref(),
-        &head_oid,
-        include_merges,
-    )
-    .await?;
+    let (total, view) = match view {
+        Some(view) => {
+            ChunkSpool::count(&spool.hits);
+            (view.total(), Some(view))
+        }
+        None => {
+            ChunkSpool::count(&spool.listed);
+            match list_range(backend, &lane, &job, &root, &git.path, &key, spool.limits.max_bytes).await? {
+                Listed::Spooled(view) => {
+                    spool.insert(key.clone(), view.clone());
+                    (view.total(), Some(view))
+                }
+                Listed::Counted(total) => (total, None),
+            }
+        }
+    };
     let mut commits = Vec::new();
     if cursor < total {
-        let mut args = log_args(&root, include_merges);
-        args.push(OsString::from(format!("--skip={cursor}")));
-        args.push(OsString::from(format!("--max-count={limit}")));
-        args.push(range_arg(base_oid.as_deref(), &head_oid));
-        let mut budget = 0_usize;
-        let output = run_git_streaming(
-            backend,
-            &lane,
-            &job,
-            &root,
-            &git.path,
-            args,
-            &StreamOptions::delimited(0x1e),
-            |record| {
-                let Some(mut commit) = parse_log_record(record) else {
-                    return ControlFlow::Continue(());
-                };
-                commit.author = clip_chars(&commit.author);
-                commit.subject = clip_chars(&commit.subject);
-                budget += commit.oid.len() + commit.author.len() + commit.date.len() + commit.subject.len() + 64;
-                commits.push(commit);
-                if budget >= CHUNK_MAX_BYTES {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            },
-        )
-        .await?;
-        if !output.succeeded() {
-            return Err(git_failure(
-                "history_failed",
-                &crate::git::runner::ProcessOutput {
-                    exit_code: output.exit_code,
-                    stdout: Vec::new(),
-                    stderr: output.stderr,
-                    stdout_truncated: false,
-                },
-                "无法读取区间内的提交，未修改仓库。",
-            ));
-        }
+        let spooled = match &view {
+            Some(view) => spooled_commits(backend, &root, &git.path, view, cursor, limit).await?,
+            None => None,
+        };
+        commits = match spooled {
+            Some(commits) => commits,
+            None => {
+                ChunkSpool::count(&spool.skipped);
+                skipped_commits(backend, &lane, &job, &root, &git.path, &key, cursor, limit).await?
+            }
+        };
     }
+    drop(lane);
     let next = cursor + commits.len() as u64;
+    let next_cursor = (!commits.is_empty() && next < total).then_some(next);
+    if next_cursor.is_none() {
+        // 最后一块已发出：立即释放这个区间。
+        spool.remove(&key);
+    }
     Ok(ChangelogChunk {
-        base_oid,
-        head_oid,
+        base_oid: key.base,
+        head_oid: key.head,
         total,
         cursor,
-        next_cursor: (!commits.is_empty() && next < total).then_some(next),
+        next_cursor,
         commits,
     })
 }
@@ -1275,6 +1700,213 @@ mod tests {
         assert_eq!(error.code, "remote_protocol");
         assert!(!broken_file.exists());
         assert!(temp_leftovers(out.path()).is_empty());
+    }
+
+    fn spool_view(oids: &[&str]) -> SpoolView {
+        let width = oids.first().map_or(20, |oid| oid.len() / 2);
+        let mut bytes = Vec::new();
+        for oid in oids {
+            assert!(push_hex_oid(&mut bytes, oid.as_bytes(), width));
+        }
+        SpoolView { oids: Arc::new(bytes), width }
+    }
+
+    fn spool_key(name: &str) -> SpoolKey {
+        SpoolKey {
+            root: PathBuf::from(name),
+            base: None,
+            head: "a".repeat(40),
+            include_merges: false,
+        }
+    }
+
+    fn spool_counts(spool: &ChunkSpool) -> (u64, u64, u64) {
+        let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+        (load(&spool.listed), load(&spool.hits), load(&spool.skipped))
+    }
+
+    #[test]
+    fn spool_is_bounded_by_entries_bytes_and_age() {
+        let oid = "0123456789abcdef0123456789ABCDEF01234567";
+        let view = spool_view(&[oid, &"f".repeat(40)]);
+        assert_eq!((view.total(), view.bytes()), (2, 40));
+        assert_eq!(view.oid(0), oid.to_ascii_lowercase());
+        assert_eq!(view.oid(1), "f".repeat(40));
+        let sha256 = spool_view(&[&"ab".repeat(32)]);
+        assert_eq!((sha256.width, sha256.oid(0)), (32, "ab".repeat(32)));
+        assert!(!push_hex_oid(&mut Vec::new(), b"xyz", 20));
+        assert!(!push_hex_oid(&mut Vec::new(), "g".repeat(40).as_bytes(), 20));
+        assert_eq!(full_oid(&format!(" {} ", "A".repeat(40))), Some("a".repeat(40)));
+        assert_eq!(full_oid("v1"), None);
+        assert_eq!(full_oid(&"a".repeat(41)), None);
+
+        // 数量上限：挤出最久未用的区间。
+        let spool = ChunkSpool::new(SpoolLimits { max_entries: 2, ..SPOOL_LIMITS });
+        spool.insert(spool_key("a"), view.clone());
+        std::thread::sleep(Duration::from_millis(5));
+        spool.insert(spool_key("b"), view.clone());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(spool.get(&spool_key("a")).is_some());
+        spool.insert(spool_key("c"), view.clone());
+        assert!(spool.get(&spool_key("b")).is_none());
+        assert!(spool.get(&spool_key("a")).is_some() && spool.get(&spool_key("c")).is_some());
+        spool.remove(&spool_key("a"));
+        assert!(spool.get(&spool_key("a")).is_none());
+
+        // 字节上限：合计超过就挤出，单个超过就不存。
+        let spool = ChunkSpool::new(SpoolLimits { max_bytes: 100, ..SPOOL_LIMITS });
+        spool.insert(spool_key("a"), view.clone());
+        spool.insert(spool_key("b"), view.clone());
+        spool.insert(spool_key("c"), view.clone());
+        assert!(spool.get(&spool_key("a")).is_none());
+        assert_eq!(spool.lock().values().map(|entry| entry.view.bytes()).sum::<usize>(), 80);
+        spool.insert(spool_key("big"), spool_view(&[oid; 6]));
+        assert!(spool.get(&spool_key("big")).is_none());
+
+        // 时效：空闲或存活超时即清理。
+        for limits in [
+            SpoolLimits { idle: Duration::from_millis(20), ..SPOOL_LIMITS },
+            SpoolLimits { max_age: Duration::from_millis(20), ..SPOOL_LIMITS },
+        ] {
+            let spool = ChunkSpool::new(limits);
+            spool.insert(spool_key("a"), view.clone());
+            assert!(spool.get(&spool_key("a")).is_some());
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(spool.get(&spool_key("a")).is_none());
+            assert!(spool.lock().is_empty());
+        }
+    }
+
+    /// 用指定 spool 逐块拉完一个区间，核对游标连续，返回全部提交。
+    async fn pull_all(
+        spool: &ChunkSpool,
+        backend: &Backend,
+        path: &str,
+        base: Option<&str>,
+        head: &str,
+        limit: u32,
+        include_merges: bool,
+    ) -> (u64, Vec<ChangelogCommit>) {
+        let mut first = changelog_chunk_in(spool, backend, path, base, head, 0, limit, include_merges, internal_request_id())
+            .await
+            .unwrap();
+        let (base_oid, head_oid, total) = (first.base_oid.clone(), first.head_oid.clone(), first.total);
+        let mut commits = std::mem::take(&mut first.commits);
+        let mut next = first.next_cursor;
+        while let Some(cursor) = next {
+            assert_eq!(cursor, commits.len() as u64);
+            let chunk = changelog_chunk_in(
+                spool,
+                backend,
+                path,
+                base_oid.as_deref(),
+                &head_oid,
+                cursor,
+                limit,
+                include_merges,
+                internal_request_id(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((chunk.cursor, chunk.total), (cursor, total));
+            assert_eq!((&chunk.base_oid, &chunk.head_oid), (&base_oid, &head_oid));
+            assert!(!chunk.commits.is_empty());
+            commits.extend(chunk.commits);
+            next = chunk.next_cursor;
+        }
+        assert_eq!(commits.len() as u64, total);
+        (total, commits)
+    }
+
+    #[tokio::test]
+    async fn chunk_spool_hits_falls_back_and_cleans_up() {
+        let fixture = crate::test_support::git_fixture("changelog-spool");
+        let repo = small_repo(&fixture);
+        let backend = fixture.backend();
+        let path = repo.to_string_lossy().into_owned();
+        let root = repo_root(&path).unwrap();
+        let head_oid = git(&repo, &["rev-parse", "v2"]);
+        let base_oid = git(&repo, &["rev-parse", "v1"]);
+        let expected = |merges: bool| -> Vec<String> {
+            let mut args = vec!["rev-list"];
+            if !merges {
+                args.push("--no-merges");
+            }
+            args.push("v1..v2");
+            git(&repo, &args).lines().map(str::to_string).collect()
+        };
+        let oids = |commits: &[ChangelogCommit]| commits.iter().map(|commit| commit.oid.clone()).collect::<Vec<_>>();
+
+        // 参照：禁用 spool（字节上限 0）时每块都回退到 `log --skip`。
+        let disabled = ChunkSpool::new(SpoolLimits { max_bytes: 0, ..SPOOL_LIMITS });
+        let (total, reference) = pull_all(&disabled, &backend, &path, Some("v1"), "v2", 3, true).await;
+        assert_eq!(total, 7);
+        assert_eq!(oids(&reference), expected(true));
+        assert_eq!(spool_counts(&disabled), (3, 0, 3));
+        assert!(disabled.lock().is_empty());
+
+        // 命中：首块列出一次，之后的块都从 spool 取；最后一块发出后立即清理。
+        let spool = ChunkSpool::new(SPOOL_LIMITS);
+        let first = changelog_chunk_in(&spool, &backend, &path, Some("v1"), "v2", 0, 3, true, internal_request_id())
+            .await
+            .unwrap();
+        assert_eq!((first.total, first.next_cursor), (7, Some(3)));
+        assert_eq!(spool_counts(&spool), (1, 0, 0));
+        let key = SpoolKey {
+            root: root.clone(),
+            base: Some(base_oid.clone()),
+            head: head_oid.clone(),
+            include_merges: true,
+        };
+        assert_eq!(spool.get(&key).unwrap().total(), 7);
+        let upper = head_oid.to_ascii_uppercase();
+        let second = changelog_chunk_in(&spool, &backend, &path, Some(&base_oid), &upper, 3, 3, true, internal_request_id())
+            .await
+            .unwrap();
+        assert_eq!(second.head_oid, head_oid);
+        assert_eq!(spool_counts(&spool), (1, 1, 0));
+        let past = changelog_chunk_in(&spool, &backend, &path, Some(&base_oid), &head_oid, 99, 3, true, internal_request_id())
+            .await
+            .unwrap();
+        assert!(past.commits.is_empty() && past.next_cursor.is_none() && past.total == 7);
+        assert!(spool.lock().is_empty(), "最后一块之后释放");
+        let (_, hit) = pull_all(&spool, &backend, &path, Some("v1"), "v2", 3, true).await;
+        assert_eq!(hit, reference);
+        assert_eq!(spool_counts(&spool), (2, 4, 0));
+        assert!(spool.lock().is_empty());
+
+        // 不含合并提交是另一个键；元数据与 `log --skip` 的结果完全一致。
+        let (_, no_merges) = pull_all(&spool, &backend, &path, Some("v1"), "v2", 2, false).await;
+        let (_, no_merges_reference) = pull_all(&disabled, &backend, &path, Some("v1"), "v2", 2, false).await;
+        assert_eq!(oids(&no_merges), expected(false));
+        assert_eq!(no_merges, no_merges_reference);
+
+        // 失效：过期后中途的块重新列出，结果不变。
+        let expired = ChunkSpool::new(SpoolLimits { idle: Duration::ZERO, ..SPOOL_LIMITS });
+        let (_, relisted) = pull_all(&expired, &backend, &path, Some("v1"), "v2", 3, true).await;
+        assert_eq!(relisted, reference);
+        assert_eq!(spool_counts(&expired), (3, 0, 0));
+        assert!(expired.lock().is_empty());
+
+        // spool 内容失效（提交不存在）：这一块回退到 `log --skip`，结果仍正确。
+        let stale = ChunkSpool::new(SPOOL_LIMITS);
+        let mut broken: Vec<String> = expected(true);
+        broken[3] = "0".repeat(40);
+        let broken: Vec<&str> = broken.iter().map(String::as_str).collect();
+        stale.insert(key.clone(), spool_view(&broken));
+        let chunk = changelog_chunk_in(&stale, &backend, &path, Some(&base_oid), &head_oid, 3, 3, true, internal_request_id())
+            .await
+            .unwrap();
+        assert_eq!(chunk.commits, reference[3..6]);
+        assert_eq!(chunk.next_cursor, Some(6));
+        assert_eq!(spool_counts(&stale), (0, 1, 1));
+
+        // 错误端点不进 spool。
+        let error = changelog_chunk_in(&spool, &backend, &path, None, &"e".repeat(40), 0, 3, true, internal_request_id())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "commit_missing");
+        assert!(spool.lock().is_empty());
     }
 
     fn fixture_script() -> PathBuf {

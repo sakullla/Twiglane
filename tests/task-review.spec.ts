@@ -190,7 +190,7 @@ describe("任务审阅组件", () => {
   it("目录和差异之间的分隔条可以拖动或用方向键调整，宽度记在本机", async () => {
     globalThis.localStorage?.removeItem("twiglane.taskFilesWidth");
     render(TaskReview, { props: reviewProps() });
-    const handle = await screen.findByRole("slider", { name: "调整任务文件栏宽度" });
+    const handle = await screen.findByRole("separator", { name: "调整任务文件栏宽度" });
     const split = () => document.querySelector<HTMLElement>(".task-split")!;
     expect(split().style.getPropertyValue("--task-files")).toBe("300px");
     await fireEvent.keyDown(handle, { key: "ArrowRight" });

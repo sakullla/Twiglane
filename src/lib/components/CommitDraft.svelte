@@ -136,9 +136,12 @@
 
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
-  import { MODIFIER_LABEL } from "../brand";
+  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
   import { BUSY_REASON, hasCommitSummary, summaryLength } from "../ui";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
   import Icon from "./Icon.svelte";
+  import Kbd from "./Kbd.svelte";
   import { openModalCount } from "./Modal.svelte";
 
   /**
@@ -269,6 +272,18 @@
   let historyLoading = $state(false);
   let historyError = $state<string | null>(null);
   let loadedRecent = $state<RecentCommitMessage[] | null>(null);
+  /** 提示里的快捷键读命令当前生效的绑定（随用户改绑更新），不手拼修饰键文案（R18）。 */
+  function withKeys(text: string, command: string): string {
+    const label = effectiveShortcutLabel(command);
+    return label ? `${text}（${label}）` : text;
+  }
+
+  /** 本次签名策略：与其他下拉统一用 SelectMenu（R20），不再用原生 select。 */
+  const GPG_SIGN_OPTIONS: SelectMenuOption[] = [
+    { value: "default", label: "跟随仓库默认", detail: "按 commit.gpgsign 配置" },
+    { value: "sign", label: "本次强制签名", detail: "-S" },
+    { value: "no-sign", label: "本次不签名", detail: "--no-gpg-sign" },
+  ];
   let pendingRecent = $state<{ summary: string; text: string } | null>(null);
   let historyRequestSeq = 0;
   let recentSource = $derived((loadedRecent ?? recentMessages ?? []).slice(0, 10));
@@ -482,10 +497,7 @@
   async function focusHistoryPopover() {
     await tick();
     if (!historyOpen) return;
-    if (pendingRecent) {
-      historyPopover?.querySelector<HTMLButtonElement>(".composer-history-confirm-actions button")?.focus({ preventScroll: true });
-      return;
-    }
+    if (pendingRecent) return;
     const items = historyItems();
     if (items.length > 0) items[0].focus({ preventScroll: true });
     else historyPopover?.focus({ preventScroll: true });
@@ -917,32 +929,7 @@
                 <Icon name="x" size={12} />
               </button>
             </div>
-            {#if pendingRecent}
-              <div class="composer-history-confirm" role="alertdialog" aria-label="确认填入提交说明">
-                <p class="composer-history-confirm-title">当前已有提交说明草稿，请选择填入方式：</p>
-                <p class="composer-history-confirm-preview">{pendingRecent.summary}</p>
-                <div class="composer-history-confirm-actions">
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm"
-                    onclick={() => confirmRecent("replace")}
-                  >替换当前草稿</button>
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    onclick={() => confirmRecent("append")}
-                  >追加到末尾</button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    onclick={() => {
-                      pendingRecent = null;
-                      void focusHistoryPopover();
-                    }}
-                  >取消</button>
-                </div>
-              </div>
-            {:else if historyLoading}
+            {#if historyLoading}
               <p class="composer-history-empty" role="status">
                 <span class="spinner" aria-hidden="true"></span>
                 <span>正在读取最近提交…</span>
@@ -972,6 +959,27 @@
               </div>
             {/if}
           </div>
+        {/if}
+        {#if pendingRecent}
+          <ConfirmDialog
+            title="替换当前提交说明草稿？"
+            titleId="composer-history-confirm-title"
+            icon="alert"
+            tone="warning"
+            message="当前已有提交说明草稿，请选择填入方式："
+            confirmLabel="替换当前草稿"
+            secondaryLabel="追加到末尾"
+            focus="cancel"
+            impact="composer-history-confirm"
+            onConfirm={() => confirmRecent("replace")}
+            onSecondary={() => confirmRecent("append")}
+            onCancel={() => {
+              pendingRecent = null;
+              void focusHistoryPopover();
+            }}
+          >
+            <p class="composer-history-confirm-preview">{pendingRecent.summary}</p>
+          </ConfirmDialog>
         {/if}
       </div>
     {/if}
@@ -1250,21 +1258,19 @@
           />
           <span>跳过提交钩子</span>
         </label>
-        <label class="composer-opt-select">
-          <span>签名策略</span>
-          <select
-            aria-label="本次签名策略"
-            data-commit-opt-gpg
+        <div class="composer-opt-select" data-commit-opt-gpg>
+          <span aria-hidden="true">签名策略</span>
+          <SelectMenu
+            label="本次签名策略"
             value={activeOptions.gpgSign}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "选择本次提交的签名策略（默认 / -S / --no-gpg-sign）"}
+            options={GPG_SIGN_OPTIONS}
+            width={220}
+            title="选择本次提交的签名策略（默认 / -S / --no-gpg-sign）"
             disabled={disabled || Boolean(optionsDisabledReason)}
-            onchange={(event) => updateOptions({ gpgSign: (event.currentTarget as HTMLSelectElement).value as CommitGpgSign })}
-          >
-            <option value="default">跟随仓库默认</option>
-            <option value="sign">本次强制签名</option>
-            <option value="no-sign">本次不签名</option>
-          </select>
-        </label>
+            disabledReason={disabled ? BUSY_REASON : optionsDisabledReason ?? undefined}
+            onChange={(next) => updateOptions({ gpgSign: next as CommitGpgSign })}
+          />
+        </div>
       </div>
     </div>
   {/if}
@@ -1376,13 +1382,13 @@
       type="button"
       class="btn btn-primary composer-commit"
       aria-label="提交到本地"
-      title={blocker || `提交到本地分支 ${branch}，不会推送（${MODIFIER_LABEL}+Enter）`}
+      title={blocker || withKeys(`提交到本地分支 ${branch}，不会推送`, "commit.local")}
       disabled={!ready}
       onclick={onCommit}
     >
       {#if busy === "commit"}<span class="spinner"></span>{:else}<Icon name="check" size={15} />{/if}
       <span class="composer-commit-label">{busy === "commit" ? "正在提交…" : "提交到本地"}</span>
-      <kbd aria-hidden="true">{MODIFIER_LABEL} ↵</kbd>
+      <Kbd command="commit.local" />
     </button>
     <button
       type="button"
@@ -1531,35 +1537,18 @@
     color: var(--danger-text);
   }
 
-  .composer-history-confirm {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-8);
-    padding: var(--space-6);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-  }
-
-  .composer-history-confirm-title {
-    margin: 0;
-    font-size: var(--text-xs);
-    color: var(--fg-muted);
-  }
-
   .composer-history-confirm-preview {
     margin: 0;
+    padding: var(--space-8) var(--space-12);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-family: var(--mono);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
     color: var(--fg);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .composer-history-confirm-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-6);
   }
 
   .composer-prefix-row {
@@ -1694,15 +1683,13 @@
     color: var(--fg-muted);
   }
 
-  .composer-opt-select select {
+  .composer-opt-select :global(.select-menu) {
     flex: 1 1 auto;
     min-width: 0;
+  }
+
+  .composer-opt-select :global(.select-menu.is-field .select-menu-trigger) {
     height: var(--control-height-xs);
-    padding: 0 var(--space-6);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-xs);
-    background: var(--surface);
-    color: var(--fg);
     font-size: var(--text-xs);
   }
 

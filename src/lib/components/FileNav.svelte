@@ -1,8 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { MODIFIER_LABEL } from "../brand";
   import type { FileNavState } from "../ui";
+  import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
+  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
 
   /**
    * 文件切换条：上一个/下一个文件沿用列表顺序与统一命令状态；
@@ -14,9 +15,15 @@
   let { nav, steps = true }: { nav: FileNavState; steps?: boolean } = $props();
   let prev = $state<HTMLButtonElement | null>(null);
   let next = $state<HTMLButtonElement | null>(null);
-  let recentOpen = $state(false);
+  /** 提示里的快捷键读命令当前生效的绑定（随用户改绑更新），不再手拼修饰键文案（R18）。 */
+  function withKeys(text: string, command: string): string {
+    const label = effectiveShortcutLabel(command);
+    return label ? `${text}（${label}）` : text;
+  }
+  let recentMenu = $state<ContextMenuRequest | null>(null);
   let recentButton = $state<HTMLButtonElement | null>(null);
-  const alt = MODIFIER_LABEL === "⌘" ? "⌥" : "Alt";
+  /** 菜单在按钮上按下时已被「点外面」收起：随后这次 click 不应再把它打开。 */
+  let closedAt = -Infinity;
 
   /** 走到头时按钮随即禁用，焦点会掉到 body；交给另一个按钮，键盘用户还能接着往回走。 */
   async function run(go: () => void, self: HTMLButtonElement | null, other: HTMLButtonElement | null) {
@@ -25,38 +32,40 @@
     if (self?.disabled && !other?.disabled) other?.focus({ preventScroll: true });
   }
 
-  function openRecent(): void {
-    recentOpen = true;
+  /**
+   * 最近打开改用共享的 ContextMenu（R20）：方向键 / Home / End 移动、回车打开、Esc 或点外面收起，
+   * 关闭后焦点回到「最近打开」按钮；不再自建 role=menu。
+   */
+  function recentEntries(): ContextMenuEntry[] {
+    const history = nav.history;
+    if (!history) return [];
+    const visits = [...history.recent].reverse().slice(0, 12);
+    const entries: ContextMenuEntry[] =
+      visits.length === 0
+        ? [{ heading: "本次会话还没有打开过文件。" }]
+        : visits.map((visit, index) => ({
+            id: `recent-${index}`,
+            label: visit.line ? `${visit.path} · 第 ${visit.line} 行` : visit.path,
+            icon: "file" as const,
+            title: visit.line ? `${visit.path}:${visit.line}` : visit.path,
+            run: () => nav.history?.onOpen(visit.path, visit.line),
+          }));
+    return [...entries, { separator: true }, { id: "close", label: "收起", icon: "x", run: () => {} }];
   }
 
-  function closeRecent(refocus = false): void {
-    recentOpen = false;
-    if (refocus) recentButton?.focus({ preventScroll: true });
+  function toggleRecent(): void {
+    if (recentMenu) {
+      recentMenu = null;
+      return;
+    }
+    if (performance.now() - closedAt < 250) return;
+    const rect = recentButton?.getBoundingClientRect();
+    recentMenu = { x: rect?.left ?? 0, y: (rect?.bottom ?? 0) + 4, entries: recentEntries(), label: "最近打开的文件" };
   }
 
-  $effect(() => {
-    if (!recentOpen) return;
-    const outside = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (target && !recentButton?.parentElement?.contains(target)) closeRecent(false);
-    };
-    const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeRecent(true);
-    };
-    window.addEventListener("mousedown", outside, true);
-    window.addEventListener("keydown", key, true);
-    return () => {
-      window.removeEventListener("mousedown", outside, true);
-      window.removeEventListener("keydown", key, true);
-    };
-  });
-
-  function pick(path: string, line: number | null): void {
-    closeRecent(true);
-    nav.history?.onOpen(path, line);
+  function closeRecent(): void {
+    recentMenu = null;
+    closedAt = performance.now();
   }
 </script>
 
@@ -66,7 +75,7 @@
       type="button"
       class="icon-btn sm"
       aria-label="后退"
-      title={nav.history.backReason ?? `回到上一个打开的文件（${MODIFIER_LABEL} ⇧ ←）`}
+      title={nav.history.backReason ?? withKeys("回到上一个打开的文件", "file.back")}
       disabled={nav.history.backReason !== null}
       onclick={nav.history.onBack}
     >
@@ -76,7 +85,7 @@
       type="button"
       class="icon-btn sm"
       aria-label="前进"
-      title={nav.history.forwardReason ?? `回到下一个打开的文件（${MODIFIER_LABEL} ⇧ →）`}
+      title={nav.history.forwardReason ?? withKeys("回到下一个打开的文件", "file.forward")}
       disabled={nav.history.forwardReason !== null}
       onclick={nav.history.onForward}
     >
@@ -87,35 +96,15 @@
       class="icon-btn sm"
       aria-label="最近打开"
       aria-haspopup="menu"
-      aria-expanded={recentOpen}
+      aria-expanded={recentMenu !== null}
       title="最近打开的文件"
       bind:this={recentButton}
-      onclick={() => (recentOpen ? closeRecent(true) : openRecent())}
+      onclick={toggleRecent}
     >
       <Icon name="history" size={15} />
     </button>
-    {#if recentOpen}
-      <div class="file-nav-recent" role="menu" aria-label="最近打开的文件">
-        {#if nav.history.recent.length === 0}
-          <p class="file-nav-empty">本次会话还没有打开过文件。</p>
-        {:else}
-          {#each [...nav.history.recent].reverse().slice(0, 12) as visit (visit.path + visit.line)}
-            <button
-              type="button"
-              class="menu-item"
-              role="menuitem"
-              title={visit.line ? `${visit.path}:${visit.line}` : visit.path}
-              onclick={() => pick(visit.path, visit.line)}
-            >
-              <Icon name="file" size={13} />
-              <span>{visit.path}{#if visit.line}<small>第 {visit.line} 行</small>{/if}</span>
-            </button>
-          {/each}
-        {/if}
-        <button type="button" class="menu-item" role="menuitem" onclick={() => closeRecent(true)}>
-          <Icon name="x" size={13} /><span>收起</span>
-        </button>
-      </div>
+    {#if recentMenu}
+      <ContextMenu request={recentMenu} returnFocus={recentButton} onClose={closeRecent} />
     {/if}
   {/if}
   {#if steps}
@@ -123,7 +112,7 @@
     type="button"
     class="icon-btn sm"
     aria-label="上一个文件"
-    title={nav.prevReason ?? `上一个文件（${alt} ←）`}
+    title={nav.prevReason ?? withKeys("上一个文件", "file.prev")}
     disabled={nav.prevReason !== null}
     bind:this={prev}
     onclick={() => run(nav.onPrev, prev, next)}
@@ -134,7 +123,7 @@
     type="button"
     class="icon-btn sm"
     aria-label="下一个文件"
-    title={nav.nextReason ?? `下一个文件（${alt} →）`}
+    title={nav.nextReason ?? withKeys("下一个文件", "file.next")}
     disabled={nav.nextReason !== null}
     bind:this={next}
     onclick={() => run(nav.onNext, next, prev)}

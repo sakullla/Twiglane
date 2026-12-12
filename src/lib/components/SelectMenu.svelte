@@ -189,6 +189,8 @@
     bind:this={button}
     onclick={() => (open ? hide() : show())}
     onkeydown={(event) => {
+      // 带修饰键的方向键留给宿主（例如交互式变基行内的 Alt+↑/↓ 移动），不在这里展开下拉。
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
       if (!open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
         show();

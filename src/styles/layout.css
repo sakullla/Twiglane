@@ -10,13 +10,13 @@
 .shell { display: flex; flex-direction: column; height: 100%; min-width: 720px; position: relative; background: var(--surface-2); }
 /* 顶栏高度是垂直布局的单一事实源：标题栏自身与进度条都从这里取。 */
 .shell, .titlebar { --titlebar-height: 40px; }
-.infobar { display: flex; align-items: center; gap: var(--space-8); min-height: 34px; padding: var(--space-6) var(--space-16); font-size: var(--text-sm); line-height: var(--leading-normal); border-bottom: 1px solid var(--border); flex: none; }
+.infobar { display: flex; align-items: center; gap: var(--space-8); min-height: var(--control-h-34); padding: var(--space-6) var(--space-16); font-size: var(--text-sm); line-height: var(--leading-normal); border-bottom: 1px solid var(--border); flex: none; }
 .infobar > .icon { flex: none; }
 .infobar.info { background: var(--info-soft); color: var(--info-text); }
 .infobar.warn { background: var(--warning-soft); color: var(--warning-text); }
 .infobar.error { background: var(--danger-soft); color: var(--danger-text); }
 .infobar .infobar-text { flex: 1; min-width: 0; }
-.infobar .infobar-text p { color: var(--fg-muted); margin-top: 2px; }
+.infobar .infobar-text p { color: var(--fg-muted); margin-top: var(--space-2); }
 
 /* ---------- 自绘标题栏（40px，整条是窗口拖拽区） ---------- */
 /* 常驻交互项由组件带 data-titlebar-control（已开仓含仓库/分支/命令搜索/获取/拉取/推送/更多同步/主题/设置，
@@ -32,7 +32,7 @@
    按下时命中带拖拽属性的容器本身，品牌位仍可拖动窗口。 */
 .titlebar-brand { display: grid; place-items: center; width: var(--titlebar-control); height: var(--titlebar-control); flex: none; }
 .titlebar-brand .brand { flex: none; gap: 0; pointer-events: none; }
-.titlebar-brand .brand-logo { width: 22px; height: 22px; border-radius: var(--radius-sm); }
+.titlebar-brand .brand-logo { width: var(--control-h-22); height: var(--control-h-22); border-radius: var(--radius-sm); }
 .titlebar-brand .brand-text { display: none; }
 /* 标题栏里的仓库只写名字，完整路径在悬停提示与仓库弹层里；面包屑保持一行。 */
 .repo-switch { display: flex; align-items: center; gap: var(--space-8); min-width: 0; max-width: 280px; height: var(--titlebar-control); padding: 0 var(--space-6) 0 var(--space-4); border-radius: var(--radius-sm); text-align: left; transition: background var(--duration-fast) var(--ease); }
@@ -44,7 +44,7 @@
 .repo-switch-text span { font-size: var(--text-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 205px; }
 .repo-switch-text span bdi { unicode-bidi: isolate; }
 .titlebar .repo-switch-text span { display: none; }
-.titlebar .repo-badge { width: 22px; height: 22px; border-radius: var(--radius-sm); font-size: var(--text-xs); }
+.titlebar .repo-badge { width: var(--control-h-22); height: var(--control-h-22); border-radius: var(--radius-sm); font-size: var(--text-xs); }
 .titlebar .repo-switch + .branch-pill { margin-left: var(--space-12); }
 .titlebar .repo-switch + .branch-pill::before { content: "/"; position: absolute; left: calc(var(--space-12) * -1 + 1px); color: var(--border-strong); font-size: var(--text-md); font-weight: var(--weight-normal); pointer-events: none; }
 .branch-pill { position: relative; display: inline-flex; align-items: center; gap: var(--space-6); height: var(--titlebar-control); max-width: 260px; padding: 0 var(--space-8); border-radius: var(--radius); border: 1px solid transparent; background: var(--surface-3); color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); min-width: 0; transition: var(--transition-interactive); }
@@ -57,7 +57,7 @@
 .titlebar-palette:hover { border-color: var(--control-border-hover); color: var(--fg); box-shadow: var(--shadow-sm); }
 .titlebar-palette > .icon { flex: none; color: var(--fg-subtle); }
 .titlebar-palette-label { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.titlebar-palette kbd { flex: none; padding: 2px 6px; border-radius: var(--radius-pill); font-size: var(--text-micro); background: var(--surface-2); border-color: var(--border); }
+.titlebar-palette kbd { flex: none; padding: var(--space-2) var(--space-6); border-radius: var(--radius-pill); font-size: var(--text-micro); background: var(--surface-2); border-color: var(--border); }
 .titlebar .icon-btn { width: var(--titlebar-control); height: var(--titlebar-control); border-radius: var(--radius); }
 /* 标题栏里的焦点环收在控件内：40px 条高上外扩 2px 会盖住相邻控件与分隔线。 */
 .titlebar [data-titlebar-control]:focus-visible { outline-offset: -2px; }
@@ -117,8 +117,8 @@
 .sync-dot.stale::after { content: ""; position: absolute; inset: 1.5px; border-radius: 50%; background: var(--surface-2); }
 .sync-dot.warn { background: var(--warning); box-shadow: 0 0 0 1.5px var(--surface-2); }
 .sync-btn.busy, .sync-pill.busy { background: var(--accent-softer); color: var(--accent-text); }
-.sync-group .spinner, .sync-pill .spinner { width: 12px; height: 12px; border-width: 1.5px; }
-.sync-menu-status { display: flex; flex-direction: column; gap: 3px; padding: var(--space-8) 10px; color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--leading-normal); }
+.sync-group .spinner, .sync-pill .spinner { width: var(--icon-12); height: var(--icon-12); border-width: 1.5px; }
+.sync-menu-status { display: flex; flex-direction: column; gap: 3px; padding: var(--space-8) var(--space-10); color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--leading-normal); }
 .sync-menu-status strong { color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
 .sync-menu-warn { color: var(--warning-text); }
 
@@ -139,13 +139,13 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .view-loading { flex: 1; display: grid; place-items: center; color: var(--accent-text); }
 
 /* ---------- 仓库条目：标题栏、仓库弹层、起始页共用 ---------- */
-.repo-badge { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--radius); font-size: var(--text-sm); font-weight: var(--weight-semibold); flex: none; color: hsl(var(--hue, 238) var(--repo-badge-fg-sat) var(--repo-badge-fg-light)); background: hsl(var(--hue, 238) var(--repo-badge-bg-sat) var(--repo-badge-bg-light)); box-shadow: inset 0 0 0 1px hsl(var(--hue, 238) var(--repo-badge-ring-sat) var(--repo-badge-ring-light) / var(--repo-badge-ring-alpha)); }
+.repo-badge { display: grid; place-items: center; width: var(--control-h-30); height: var(--control-h-30); border-radius: var(--radius); font-size: var(--text-sm); font-weight: var(--weight-semibold); flex: none; color: hsl(var(--hue, 238) var(--repo-badge-fg-sat) var(--repo-badge-fg-light)); background: hsl(var(--hue, 238) var(--repo-badge-bg-sat) var(--repo-badge-bg-light)); box-shadow: inset 0 0 0 1px hsl(var(--hue, 238) var(--repo-badge-ring-sat) var(--repo-badge-ring-light) / var(--repo-badge-ring-alpha)); }
 .repo-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
 .repo-name { font-size: var(--text-sm); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .repo-path { font-size: var(--text-xs); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .repo-path bdi { direction: ltr; unicode-bidi: isolate; }
-.brand { display: flex; gap: 10px; align-items: center; min-width: 0; flex: 1; }
-.brand-logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: var(--radius); background: transparent; flex: none; }
+.brand { display: flex; gap: var(--space-10); align-items: center; min-width: 0; flex: 1; }
+.brand-logo { display: grid; place-items: center; width: var(--control-h-34); height: var(--control-h-34); border-radius: var(--radius); background: transparent; flex: none; }
 .brand-logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .brand-text { display: flex; flex-direction: column; line-height: var(--leading-tight); min-width: 0; }
 .brand-text strong { font-size: var(--text-md); font-weight: var(--weight-bold); letter-spacing: -0.025em; }
@@ -163,13 +163,13 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .workspace[data-sidebar="hidden"] .changes > .pane, .workspace[data-sidebar="hidden"] .history-layout > .pane, .workspace[data-sidebar="hidden"] .tags-layout > .pane,
 .workspace[data-sidebar="hidden"] .changes > .resizer, .workspace[data-sidebar="hidden"] .history-layout > .resizer, .workspace[data-sidebar="hidden"] .tags-layout > .resizer { visibility: hidden; }
 /* 合并提示：左栏顶部一枚圆角提示条，与左栏同宽、不顶满边，点击进入合并。 */
-.merge-banner { display: flex; align-items: center; gap: var(--space-8); width: calc(100% - var(--space-16)); min-height: 32px; margin: 0 var(--space-8) var(--space-8); padding: 0 var(--space-8) 0 var(--space-12); flex: none; border-radius: var(--radius); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-sm); font-weight: var(--weight-medium); text-align: left; transition: background var(--duration-fast) var(--ease); }
+.merge-banner { display: flex; align-items: center; gap: var(--space-8); width: calc(100% - var(--space-16)); min-height: var(--control-h-32); margin: 0 var(--space-8) var(--space-8); padding: 0 var(--space-8) 0 var(--space-12); flex: none; border-radius: var(--radius); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-sm); font-weight: var(--weight-medium); text-align: left; transition: background var(--duration-fast) var(--ease); }
 .merge-banner:hover { background: color-mix(in srgb, var(--warning) 20%, transparent); }
 .merge-banner .truncate { flex: 1; min-width: 0; }
 .merge-banner > .icon { flex: none; }
 .merge-banner-row { display: flex; align-items: stretch; gap: var(--space-4); margin: 0 var(--space-8) var(--space-8); flex: none; min-width: 0; }
 .merge-banner-row .merge-banner { flex: 1; width: auto; min-width: 0; margin: 0; }
-.merge-banner-abort { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; min-height: 32px; padding: 0 var(--space-8); border-radius: var(--radius); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-sm); font-weight: var(--weight-medium); transition: background var(--duration-fast) var(--ease); }
+.merge-banner-abort { display: inline-flex; align-items: center; gap: var(--space-4); flex: none; min-height: var(--control-h-32); padding: 0 var(--space-8); border-radius: var(--radius); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-sm); font-weight: var(--weight-medium); transition: background var(--duration-fast) var(--ease); }
 .merge-banner-abort:hover:not(:disabled) { background: color-mix(in srgb, var(--warning) 20%, transparent); }
 .merge-banner-abort:disabled { cursor: not-allowed; opacity: var(--opacity-disabled); }
 
@@ -206,7 +206,7 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .action-card:disabled > .icon, .action-card.primary:disabled > .icon { background: var(--surface-3); }
 /* 最近仓库是一整块卡片：标题与搜索在卡片头部，列表贴着卡片内边距排列。 */
 .welcome-section { display: flex; flex-direction: column; min-width: 0; border-radius: var(--radius-xl); background: var(--surface); box-shadow: 0 0 0 1px var(--border), var(--shadow-md); overflow: hidden; }
-.welcome-section-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--space-6) var(--space-12); min-height: 44px; padding: var(--space-6) var(--space-8) var(--space-6) var(--space-16); border-bottom: 1px solid var(--border); }
+.welcome-section-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--space-6) var(--space-12); min-height: var(--control-h-44); padding: var(--space-6) var(--space-8) var(--space-6) var(--space-16); border-bottom: 1px solid var(--border); }
 .welcome-search { flex: 1 1 180px; min-width: 140px; max-width: 280px; margin-left: auto; }
 .welcome-search input { font-size: var(--text-sm); }
 .welcome-section-head h2 { color: var(--fg); font-size: var(--text-section-title); font-weight: var(--weight-semibold); }
@@ -219,7 +219,7 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .welcome-recent button::after { content: "→"; position: absolute; right: var(--space-12); top: 50%; transform: translate(-4px, -50%); color: var(--accent-text); opacity: 0; transition: opacity var(--duration-fast) var(--ease), transform var(--duration-fast) var(--ease); }
 .welcome-recent button:hover:not(:disabled)::after, .welcome-recent button:focus-visible:not(:disabled)::after { opacity: 1; transform: translate(0, -50%); }
 .welcome-recent button:focus-visible { outline-offset: -2px; }
-.welcome-recent .repo-badge { width: 34px; height: 34px; border-radius: var(--radius-lg); box-shadow: none; font-size: var(--text-base); }
+.welcome-recent .repo-badge { width: var(--control-h-34); height: var(--control-h-34); border-radius: var(--radius-lg); box-shadow: none; font-size: var(--text-base); }
 .welcome-recent .repo-text { flex: 1; }
 /* 上次打开时间：行尾弱化读数，等宽数字；悬停箭头落在按钮右侧预留的内边距里，两者不重叠。 */
 .welcome-recent .repo-when { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -243,7 +243,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .welcome-inner { gap: var(--space-16); }
   .welcome-brand .brand { flex-direction: row; gap: var(--space-12); }
   .welcome-brand .brand-text { align-items: flex-start; }
-  .welcome-brand .brand-logo { width: 40px; height: 40px; border-radius: var(--radius-lg); }
+  .welcome-brand .brand-logo { width: var(--control-h-40); height: var(--control-h-40); border-radius: var(--radius-lg); }
   .welcome-brand .brand-text strong { font-size: var(--text-xl); }
   .welcome-brand .brand-text span { margin-top: var(--space-2); }
   .action-card { flex-direction: row; align-items: center; padding: var(--space-12); }
@@ -258,7 +258,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 @media (max-height: 660px) {
   .welcome { padding-block: var(--space-8); }
   .welcome-inner { gap: var(--space-12); }
-  .welcome-brand .brand-logo { width: 34px; height: 34px; border-radius: var(--radius); }
+  .welcome-brand .brand-logo { width: var(--control-h-34); height: var(--control-h-34); border-radius: var(--radius); }
   .welcome-brand .brand-text strong { font-size: var(--text-md); }
   .welcome-brand .brand-text span { margin-top: var(--space-2); }
   /* 要盖过下面 @media (max-width: 960px) 里同一套行式卡片的 padding，命中区不变，只收内边距。 */
@@ -266,10 +266,10 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .welcome .action-card > .icon { padding: var(--space-6); }
   .welcome-section { margin-top: 0; }
   .welcome-section-head { min-height: 24px; }
-  .welcome-projects-btn { height: 22px; padding-inline: var(--space-6); }
+  .welcome-projects-btn { height: var(--control-h-22); padding-inline: var(--space-6); }
   .welcome-recent { padding: var(--space-4); }
   .welcome-recent button { padding-block: var(--space-4); }
-  .welcome-recent .repo-badge { width: 30px; height: 30px; border-radius: var(--radius); }
+  .welcome-recent .repo-badge { width: var(--control-h-30); height: var(--control-h-30); border-radius: var(--radius); }
   /* 搜索时结果行数会变，占位高度按这一档的紧凑行高重算，而不是清零，避免搜索框上下跳。 */
   .welcome-recent.searchable { min-height: 218px; }
 }
@@ -340,7 +340,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .project-chip .select-menu-trigger { max-width: 108px; }
   .repo-switch { max-width: 132px; }
   .branch-pill { max-width: 136px; padding: 0 var(--space-6); }
-  .sync-btn { padding: 0 var(--space-4); gap: 2px; }
+  .sync-btn { padding: 0 var(--space-4); gap: var(--space-2); }
   .sync-more-btn { padding: 0 var(--space-4); }
   /* 窄窗口 4 入口切换为 2×2 网格，3 入口仍保持三列：每列放得下图标与两行文案。改成行式卡片只收高度，
      不再堆成整宽横条把最近仓库挤到折叠线附近。 */
@@ -361,7 +361,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 .workbench-views { flex: 1; min-height: 0; display: flex; position: relative; }
 .workbench-view { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 /* 视图切换只淡入不位移；重新变为 active 时动画才重放，减少动效下由 base.css 取消。 */
-.workbench-view[data-active="true"] { animation: fade var(--duration-fast) var(--ease-out); }
+.workbench-view[data-active="true"] { animation: fade var(--duration-fast) var(--ease); }
 .workbench-view[data-active="false"] { position: absolute; inset: 0; visibility: hidden; pointer-events: none; }
 
 /* ==========================================================================
@@ -372,14 +372,14 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
    3) 窄窗口里再收一档次要标签，当前路径与写入动作保持原位。
    ========================================================================== */
 .diff-toolbar { flex-wrap: wrap; row-gap: var(--space-4); }
-.diff.dense .diff-toolbar { flex-wrap: wrap; row-gap: 2px; padding-block: 4px; }
+.diff.dense .diff-toolbar { flex-wrap: wrap; row-gap: var(--space-2); padding-block: var(--space-4); }
 /* 上下文段吃掉剩余宽度；基础宽度设 0，长路径只在本段内省略，不会把整条工具条撑出面板。 */
 .diff-toolbar-group.context { flex: 1 1 0; }
 .diff-toolbar-group.context > .diff-file { min-width: 0; }
 
 .diff-overflow { position: relative; flex: none; }
 
-.diff-tool-option { display: flex; align-items: center; gap: var(--space-8); width: 100%; min-height: 32px; padding: var(--space-4) var(--space-8); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-sm); text-align: left; }
+.diff-tool-option { display: flex; align-items: center; gap: var(--space-8); width: 100%; min-height: var(--control-h-32); padding: var(--space-4) var(--space-8); border-radius: var(--radius-sm); color: var(--fg); font-size: var(--text-sm); text-align: left; }
 .diff-tool-option > .icon { flex: none; color: var(--fg-subtle); }
 .diff-tool-option:hover, .diff-tool-option.active { background: var(--hover); }
 .diff-tool-option[aria-disabled="true"] { color: var(--fg-subtle); cursor: not-allowed; }

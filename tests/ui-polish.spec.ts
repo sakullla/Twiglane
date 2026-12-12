@@ -1122,7 +1122,8 @@ describe("UI/UX 交互与视觉细节", () => {
 
       // 未定义令牌清理
       expect(componentsCss).not.toContain("--scrollbar-gutter");
-      expect(componentsCss).not.toContain("--space-10");
+      // --space-10 已在 tokens.css 补齐为正式刻度（R20 令牌收敛），引用它不再是未定义令牌。
+      expect(css("tokens.css")).toMatch(/--space-10:\s*10px;/);
       expect(componentsCss).not.toContain("--text-2xs");
 
       // Toast 避让终端与三条 @container 修复

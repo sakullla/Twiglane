@@ -71,7 +71,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  height: 34px;
+  height: var(--control-h-34);
   padding: 0 var(--space-6) 0 var(--space-4);
   flex: none;
   background: var(--surface-2);
@@ -122,7 +122,7 @@
 .terminal-tab-input {
   width: 120px;
   min-width: 0;
-  height: 20px;
+  height: var(--control-h-20);
   padding: 0 var(--space-4);
   font: inherit;
   color: var(--fg);
@@ -152,8 +152,8 @@
 .terminal-tab-close {
   display: inline-grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: var(--control-h-18);
+  height: var(--control-h-18);
   flex: none;
   padding: 0;
   border: 0;
@@ -316,7 +316,7 @@
   gap: var(--space-4);
   padding: var(--space-4) var(--space-4) var(--space-4) var(--space-8);
   background: var(--surface-glass);
-  backdrop-filter: blur(14px) saturate(1.25);
+  backdrop-filter: var(--blur-glass);
   color: var(--fg-subtle);
   border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
@@ -327,7 +327,7 @@
 .terminal-find:focus-within { border-color: var(--accent); box-shadow: var(--shadow-md), var(--focus-ring); }
 .terminal-find-input {
   width: 200px;
-  height: 24px;
+  height: var(--control-h-24);
   padding: 0 var(--space-4);
   font: inherit;
   font-size: var(--text-sm);
@@ -345,7 +345,7 @@
   display: grid;
   place-items: center;
   min-width: 22px;
-  height: 22px;
+  height: var(--control-h-22);
   padding: 0 3px;
   border-radius: var(--radius-sm);
   color: var(--fg-subtle);
@@ -357,7 +357,7 @@
 .terminal-find-option:hover { background: var(--hover); color: var(--fg); }
 .terminal-find-option[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
 .terminal-find-option:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
-.terminal-find-sep { width: 1px; height: 16px; margin: 0 2px; background: var(--border); }
+.terminal-find-sep { width: 1px; height: var(--control-h-16); margin: 0 var(--space-2); background: var(--border); }
 
 @media (max-height: 640px) {
   .terminal-panel { height: 180px; min-height: 120px; }
@@ -370,7 +370,7 @@
 .sb-terminal[aria-expanded="true"] { color: var(--accent-text); }
 .sb-count {
   min-width: 16px;
-  height: 16px;
+  height: var(--control-h-16);
   padding: 0 var(--space-4);
   border-radius: var(--radius);
   display: inline-grid;
@@ -382,7 +382,7 @@
 }
 
 /* ---------------------------------------------------------------- 设置分区 */
-.settings-terminal-select { width: 220px; height: 28px; font-size: var(--text-sm); }
+.settings-terminal-select { width: 220px; height: var(--control-h-28); font-size: var(--text-sm); }
 .settings-terminal-path {
   display: block;
   margin-top: var(--space-2);

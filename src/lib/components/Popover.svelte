@@ -345,7 +345,7 @@
         bind:value={query}
       />
       {#if query}
-        <button type="button" class="field-clear" tabindex="-1" aria-label="清空搜索" onclick={() => (query = "")}>
+        <button type="button" class="field-clear" tabindex="-1" aria-label="清除搜索" onclick={() => (query = "")}>
           <Icon name="x" size={12} />
         </button>
       {/if}

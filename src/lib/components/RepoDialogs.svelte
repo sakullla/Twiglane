@@ -4,6 +4,7 @@
   import { normalizeError } from "../errors";
   import type { AppFailure, HttpCredential, OpenedRepository, RemoteInfo, StatusSnapshot } from "../types";
   import BranchDialog from "./BranchDialog.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import HttpAuthForm from "./HttpAuthForm.svelte";
   import Icon from "./Icon.svelte";
@@ -474,13 +475,22 @@
     removing = { name: remote.name, branches: preview.branches, generation: preview.generation, error: null };
   }
 
+  /** 删除远程的写入进行中：确认框锁住取消，按钮转圈。 */
+  let removeBusy = $state(false);
+
   async function confirmRemove() {
     const current = opened;
     const pending = removing;
-    if (!current || !pending || pending.branches === null) return;
-    const result = await runRemoteWrite(() =>
-      api.removeRemote(current.summary.path, pending.name, pending.branches ?? [], current.generation, nextId()),
-    );
+    if (!current || !pending || pending.branches === null || removeBusy) return;
+    removeBusy = true;
+    let result: Awaited<ReturnType<typeof api.removeRemote>> | null | undefined;
+    try {
+      result = await runRemoteWrite(() =>
+        api.removeRemote(current.summary.path, pending.name, pending.branches ?? [], current.generation, nextId()),
+      );
+    } finally {
+      removeBusy = false;
+    }
     if (!result) return;
     removing = null;
     if (remoteName.trim() === pending.name) remoteName = "";
@@ -710,28 +720,35 @@
                 </span>
               {/if}
               {#if removing?.name === remote.name}
-                <div class="callout warn" role="alertdialog" aria-label={`删除远程 ${remote.name}`} data-remote-remove-confirm>
-                  <Icon name="alert" size={15} />
-                  <div class="callout-body">
-                    {#if removing.branches === null}
-                      <span><span class="spinner"></span> 正在核对以 {remote.name} 为上游的分支…</span>
+                {@const pending = removing!}
+                <ConfirmDialog
+                  title={`删除远程 ${remote.name}`}
+                  titleId="remote-remove-confirm-title"
+                  icon="trash"
+                  tone="danger"
+                  message={`删除远程 ${remote.name} 会同时删除它的远程跟踪分支（${remote.name}/…），远程服务器上的内容不受影响。`}
+                  confirmLabel="删除远程"
+                  confirmBlocked={pending.branches === null ? "正在核对以它为上游的分支" : blocked && !removeBusy ? BUSY_REASON : null}
+                  busy={removeBusy}
+                  error={pending.error}
+                  confirmAttrs={{ "data-remote-remove-confirm-button": "" }}
+                  cancelAttrs={{ "data-remote-remove-cancel": "" }}
+                  onConfirm={() => void confirmRemove()}
+                  onCancel={() => (removing = null)}
+                >
+                  <div class="remote-remove-confirm" data-remote-remove-confirm>
+                    {#if pending.branches === null}
+                      <p class="confirm-message"><span class="spinner"></span> 正在核对以 {remote.name} 为上游的分支…</p>
+                    {:else if pending.branches.length > 0}
+                      <small>以下本地分支将失去上游：</small>
+                      <ul class="remote-remove-branches" data-remote-remove-branches>
+                        {#each pending.branches as branch (branch)}<li class="mono">{branch}</li>{/each}
+                      </ul>
                     {:else}
-                      <span>删除远程 {remote.name} 会同时删除它的远程跟踪分支（{remote.name}/…），远程服务器上的内容不受影响。</span>
-                      {#if removing.branches.length > 0}
-                        <small>以下本地分支将失去上游：</small>
-                        <ul class="remote-remove-branches" data-remote-remove-branches>
-                          {#each removing.branches as branch (branch)}<li class="mono">{branch}</li>{/each}
-                        </ul>
-                      {:else}
-                        <small>没有本地分支以它为上游。</small>
-                      {/if}
-                      <span class="row">
-                        <button type="button" class="btn btn-danger btn-sm" data-remote-remove-confirm-button title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => void confirmRemove()}>删除远程</button>
-                        <button type="button" class="btn btn-secondary btn-sm" data-remote-remove-cancel onclick={() => (removing = null)}>取消</button>
-                      </span>
+                      <small>没有本地分支以它为上游。</small>
                     {/if}
                   </div>
-                </div>
+                </ConfirmDialog>
               {/if}
             </div>
             {#if onPushTo && branchName && remotes.length > 1 && remote.name !== upstreamRemote}

@@ -1831,7 +1831,7 @@ describe("历史面板", () => {
     });
     historyPage.mockResolvedValue({ generation: 3, commits: [commit(0)], offset: 0, pageSize: 100, hasMore: false, state: "ok" });
     render(HistoryPanel, { props: panelProps() });
-    const handle = await screen.findByRole("slider", { name: "调整变更文件栏宽度" });
+    const handle = await screen.findByRole("separator", { name: "调整变更文件栏宽度" });
     const split = () => document.querySelector<HTMLElement>(".commit-split")!;
     expect(split().style.getPropertyValue("--commit-files")).toBe("248px");
     await fireEvent.keyDown(handle, { key: "ArrowRight" });

@@ -947,7 +947,7 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
     const workspace = document.querySelector<HTMLElement>(".workspace")!;
-    const slider = screen.getByRole("slider", { name: "调整侧栏宽度" });
+    const slider = screen.getByRole("separator", { name: "调整侧栏宽度" });
     expect(slider.getAttribute("aria-valuenow")).toBe("340");
 
     await fireEvent.pointerDown(slider, { clientX: 340, pointerId: 1 });
@@ -971,7 +971,7 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
     const workspace = document.querySelector<HTMLElement>(".workspace")!;
-    const slider = screen.getByRole("slider", { name: "调整侧栏宽度" });
+    const slider = screen.getByRole("separator", { name: "调整侧栏宽度" });
 
     await fireEvent.keyDown(slider, { key: "ArrowRight" });
     await fireEvent.pointerDown(slider, { clientX: 340, pointerId: 1 });
@@ -989,7 +989,7 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
     const workspace = document.querySelector<HTMLElement>(".workspace")!;
-    const slider = screen.getByRole("slider", { name: "调整侧栏宽度" });
+    const slider = screen.getByRole("separator", { name: "调整侧栏宽度" });
     await fireEvent.pointerDown(slider, { clientX: 340, pointerId: 1 });
     await fireEvent.pointerMove(slider, { clientX: 300, pointerId: 1 });
     expect(workspace.style.getPropertyValue("--files")).toBe("300px");

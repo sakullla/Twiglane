@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { MODIFIER_LABEL } from "../brand";
+  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
   import { codePrefs, codeRowHeight, toggleEditorWrap } from "../code-prefs.svelte";
   import {
     encodingLabel,
@@ -92,6 +93,8 @@
 
   /* 查找 / 替换 / 跳行：只作用于这份草稿。 */
   const IS_MAC = MODIFIER_LABEL === "⌘";
+  /** 编辑器局部固定键的展示文案：按平台格式化，不手拼修饰键（R18）。 */
+  const keys = (binding: string) => formatShortcutLabel(binding) ?? binding;
   let findOpen = $state(false);
   let replaceOpen = $state(false);
   let findQuery = $state("");
@@ -562,19 +565,19 @@
     const noSelection = selected ? undefined : "没有选中的文本";
     const busy = readOnly ? "正在保存或读取，暂时不能修改" : undefined;
     const entries: ContextMenuEntry[] = [
-      { id: "undo", label: "撤销", icon: "undo", shortcut: `${MODIFIER_LABEL} Z`, disabledReason: busy, run: () => exec("undo") },
-      { id: "redo", label: "重做", icon: "redo", shortcut: MODIFIER_LABEL === "⌘" ? "⌘ ⇧ Z" : "Ctrl Y", disabledReason: busy, run: () => exec("redo") },
+      { id: "undo", label: "撤销", icon: "undo", shortcut: keys("Mod+Z"), disabledReason: busy, run: () => exec("undo") },
+      { id: "redo", label: "重做", icon: "redo", shortcut: keys(IS_MAC ? "Mod+Shift+Z" : "Mod+Y"), disabledReason: busy, run: () => exec("redo") },
       { separator: true },
-      { id: "cut", label: "剪切", icon: "scissors", shortcut: `${MODIFIER_LABEL} X`, disabledReason: busy ?? noSelection, run: () => exec("cut") },
-      { id: "copy", label: "复制", icon: "copy", shortcut: `${MODIFIER_LABEL} C`, disabledReason: noSelection, run: () => exec("copy") },
-      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: `${MODIFIER_LABEL} V`, disabledReason: busy, run: () => void pasteText() },
+      { id: "cut", label: "剪切", icon: "scissors", shortcut: keys("Mod+X"), disabledReason: busy ?? noSelection, run: () => exec("cut") },
+      { id: "copy", label: "复制", icon: "copy", shortcut: keys("Mod+C"), disabledReason: noSelection, run: () => exec("copy") },
+      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: keys("Mod+V"), disabledReason: busy, run: () => void pasteText() },
       { separator: true },
-      { id: "select-all", label: "全选", icon: "select-all", shortcut: `${MODIFIER_LABEL} A`, run: () => { textarea?.focus({ preventScroll: true }); textarea?.select(); syncCaret(); } },
+      { id: "select-all", label: "全选", icon: "select-all", shortcut: keys("Mod+A"), run: () => { textarea?.focus({ preventScroll: true }); textarea?.select(); syncCaret(); } },
     ];
     entries.push({ separator: true });
-    entries.push({ id: "find", label: "查找", icon: "search", shortcut: `${MODIFIER_LABEL} F`, run: () => void openFind(false) });
-    entries.push({ id: "replace", label: "替换", icon: "replace", shortcut: IS_MAC ? "⌘ ⌥ F" : "Ctrl H", disabledReason: busy, run: () => void openFind(true) });
-    entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: `${MODIFIER_LABEL} G`, run: () => void openGoto() });
+    entries.push({ id: "find", label: "查找", icon: "search", shortcut: keys("Mod+F"), run: () => void openFind(false) });
+    entries.push({ id: "replace", label: "替换", icon: "replace", shortcut: keys(IS_MAC ? "Mod+Alt+F" : "Mod+H"), disabledReason: busy, run: () => void openFind(true) });
+    entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: keys("Mod+G"), run: () => void openGoto() });
     const prefix = commentPrefix(language);
     if (prefix) {
       entries.push({ separator: true });
@@ -582,7 +585,7 @@
         id: "comment",
         label: "切换行注释",
         icon: "code",
-        shortcut: `${MODIFIER_LABEL} /`,
+        shortcut: keys("Mod+/"),
         disabledReason: busy,
         run: () => {
           const node = textarea;
@@ -701,7 +704,7 @@
         data-edit-save
         aria-label="保存修改到工作区"
         aria-keyshortcuts={MODIFIER_LABEL === "⌘" ? "Meta+S" : "Control+S"}
-        title={blocker ?? `只写入这个工作区文件，不暂存、不提交（${MODIFIER_LABEL} S）`}
+        title={blocker ?? `只写入这个工作区文件，不暂存、不提交（${keys("Mod+S")}）`}
         disabled={blocker !== null}
         onclick={save}
       >
@@ -741,7 +744,7 @@
           class="icon-btn sm"
           aria-label={replaceOpen ? "收起替换" : "展开替换"}
           aria-expanded={replaceOpen}
-          title={replaceOpen ? "收起替换" : `展开替换（${IS_MAC ? "⌘ ⌥ F" : "Ctrl H"}）`}
+          title={replaceOpen ? "收起替换" : `展开替换（${keys(IS_MAC ? "Mod+Alt+F" : "Mod+H")}）`}
           onclick={() => (replaceOpen = !replaceOpen)}
         ><Icon name={replaceOpen ? "chevron-down" : "chevron-right"} size={14} /></button>
         <div class="text-editor-find-rows">
@@ -801,7 +804,7 @@
                 />
               </div>
               <button type="button" class="btn btn-secondary btn-sm" title={replaceBlocked() ?? "替换当前这一处（Enter）"} disabled={replaceBlocked() !== null} onclick={replaceOne}>替换</button>
-              <button type="button" class="btn btn-secondary btn-sm" title={replaceBlocked() ?? `全部替换，可一次撤销（${MODIFIER_LABEL} Enter）`} disabled={replaceBlocked() !== null} onclick={replaceAll}>全部替换</button>
+              <button type="button" class="btn btn-secondary btn-sm" title={replaceBlocked() ?? `全部替换，可一次撤销（${keys("Mod+Enter")}）`} disabled={replaceBlocked() !== null} onclick={replaceAll}>全部替换</button>
             </div>
           {/if}
         </div>

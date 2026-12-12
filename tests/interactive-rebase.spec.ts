@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { pickMenu } from "./select-menu-helpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InteractiveRebasePlan, InteractiveRebaseResult, OpenedRepository } from "../src/lib/types";
 
@@ -181,12 +182,12 @@ describe("交互式变基窗口", () => {
     // c3 上移两次到最前并改说明；c2 丢弃；c4 压缩到 c1。
     await fireEvent.click(screen.getByRole("button", { name: "上移 3333333" }));
     await fireEvent.click(screen.getByRole("button", { name: "上移 3333333" }));
-    await fireEvent.change(screen.getByRole("combobox", { name: "3333333 的动作" }), { target: { value: "reword" } });
+    await pickMenu("3333333 的动作", "reword");
     const reword = screen.getByRole("textbox", { name: "3333333 的说明" }) as HTMLTextAreaElement;
     expect(reword.value).toBe("c3");
     await fireEvent.input(reword, { target: { value: "c3 renamed" } });
-    await fireEvent.change(screen.getByRole("combobox", { name: "2222222 的动作" }), { target: { value: "drop" } });
-    await fireEvent.change(screen.getByRole("combobox", { name: "4444444 的动作" }), { target: { value: "squash" } });
+    await pickMenu("2222222 的动作", "drop");
+    await pickMenu("4444444 的动作", "squash");
     const squash = screen.getByRole("textbox", { name: "1111111 的说明" }) as HTMLTextAreaElement;
     expect(squash.value).toBe("c1\n\nc4\n\nbody four");
     await fireEvent.input(squash, { target: { value: "c1 and c4" } });
@@ -229,7 +230,7 @@ describe("交互式变基窗口", () => {
     const p = props();
     render(InteractiveRebaseModal, p);
     await screen.findByText(/之后需要用安全强推/);
-    await fireEvent.change(screen.getByRole("combobox", { name: "2222222 的动作" }), { target: { value: "drop" } });
+    await pickMenu("2222222 的动作", "drop");
     await fireEvent.click(screen.getByRole("button", { name: "开始变基…" }));
     expect(interactiveRebaseStart).not.toHaveBeenCalled();
     const alert = screen.getByRole("alert");
@@ -264,20 +265,24 @@ describe("交互式变基窗口", () => {
     const p = props();
     render(InteractiveRebaseModal, p);
     await screen.findByRole("list", { name: "变基步骤" });
-    await fireEvent.change(screen.getByRole("combobox", { name: "1111111 的动作" }), { target: { value: "drop" } });
+    await pickMenu("1111111 的动作", "drop");
     await fireEvent.click(screen.getByRole("button", { name: "开始变基" }));
     await waitFor(() => expect(interactiveRebasePlan).toHaveBeenCalledTimes(2));
     expect(p.onDone).not.toHaveBeenCalled();
     expect(p.onGeneration).toHaveBeenCalledWith(7);
     expect(await screen.findByText(/没有改写提交/)).toBeTruthy();
-    expect((screen.getByRole("combobox", { name: "1111111 的动作" }) as HTMLSelectElement).value).toBe("pick");
+    expect(screen.getByRole("button", { name: "1111111 的动作" }).dataset.value).toBe("pick");
   });
 
   it("行内快捷键：P/R/S/F/D 改动作，Alt+↑/↓ 移动一步且焦点留在同一行；说明输入框里不拦截", async () => {
     interactiveRebasePlan.mockResolvedValueOnce(plan());
     render(InteractiveRebaseModal, props());
     const list = await screen.findByRole("list", { name: "变基步骤" });
-    const action = (short: string) => screen.getByRole("combobox", { name: `${short} 的动作` }) as HTMLSelectElement;
+    // 动作下拉是 SelectMenu：触发按钮的 data-value 是当前动作。
+    const action = (short: string) => {
+      const trigger = screen.getByRole("button", { name: `${short} 的动作` });
+      return Object.assign(trigger, { get value() { return trigger.dataset.value; } });
+    };
 
     await fireEvent.keyDown(action("2222222"), { key: "d" });
     expect(action("2222222").value).toBe("drop");

@@ -66,6 +66,12 @@
     onAbort?: () => void;
     /** 已请求取消、正在等待操作停下。 */
     aborting?: boolean;
+    /** 测试与自动化钩子：原样写到确认 / 取消按钮上的 data-* 属性（例如 { "data-remote-remove-confirm-button": "" }）。 */
+    confirmAttrs?: Record<`data-${string}`, string>;
+    cancelAttrs?: Record<`data-${string}`, string>;
+    /** 第二种确认方式（例如「追加」与「替换」二选一）：显示在取消与主确认之间，同样受 busy / confirmBlocked 约束。 */
+    secondaryLabel?: string;
+    onSecondary?: () => void;
     children?: Snippet;
   }
 
@@ -92,6 +98,10 @@
     onCancel,
     onAbort,
     aborting = false,
+    confirmAttrs = {},
+    cancelAttrs = {},
+    secondaryLabel,
+    onSecondary,
     children,
   }: Props = $props();
 
@@ -140,6 +150,11 @@
   function confirm() {
     if (busy || confirmBlocked) return;
     onConfirm();
+  }
+
+  function confirmSecondary() {
+    if (busy || confirmBlocked) return;
+    onSecondary?.();
   }
 </script>
 
@@ -196,15 +211,26 @@
       class="btn btn-secondary"
       title={busy ? (abortable ? (aborting ? "正在停止" : "停止这次操作") : "写入完成后才能取消") : undefined}
       disabled={busy && (!abortable || aborting)}
+      {...cancelAttrs}
       bind:this={cancelButton}
       onclick={dismiss}
     >{#if aborting}<span class="spinner"></span>正在取消{:else}{cancelLabel}{/if}</button>
+    {#if secondaryLabel && onSecondary}
+      <button
+        type="button"
+        class="btn btn-secondary"
+        title={busy ? BUSY_REASON : (confirmBlocked ?? undefined)}
+        disabled={busy || Boolean(confirmBlocked)}
+        onclick={confirmSecondary}
+      >{secondaryLabel}</button>
+    {/if}
     <button
       type="button"
       class={`btn ${tone === "danger" ? "btn-danger" : "btn-primary"}`}
       title={busy ? BUSY_REASON : (confirmBlocked ?? undefined)}
       disabled={busy || Boolean(confirmBlocked)}
       aria-busy={busy}
+      {...confirmAttrs}
       bind:this={confirmButton}
       onclick={confirm}
     >

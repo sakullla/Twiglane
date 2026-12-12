@@ -606,7 +606,7 @@ describe("阅读位置与响应式重排（R3）", () => {
     await fireEvent.click(screen.getByRole("button", { name: "关闭意见列表" }));
     expect(document.querySelector(".review-body")?.getAttribute("data-drawer")).toBeNull();
     expect(document.querySelector(".review-workbench .multi-stack")).toBe(stack);
-    await fireEvent.keyDown(screen.getByRole("slider", { name: "调整任务文件栏宽度" }), { key: "ArrowRight" });
+    await fireEvent.keyDown(screen.getByRole("separator", { name: "调整任务文件栏宽度" }), { key: "ArrowRight" });
     expect(queueSelected()).toBe("src/b.ts");
     expect(document.querySelector(".review-workbench .multi-stack")).toBe(stack);
     globalThis.localStorage?.removeItem("twiglane.taskFilesWidth");
@@ -1028,7 +1028,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       },
     });
 
-    const clearBtn = screen.getByRole("button", { name: "清空搜索" });
+    const clearBtn = screen.getByRole("button", { name: "清除搜索" });
     await fireEvent.click(clearBtn);
     expect(onQuery).toHaveBeenCalledWith("");
 

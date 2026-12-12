@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { MODIFIER_LABEL } from "../../brand";
+  import { formatShortcutLabel } from "../../shortcut-bindings.svelte";
+  import Kbd from "../Kbd.svelte";
   import { anchorLabel, commentBodyBytes, MAX_BODY_BYTES, type ReviewCommentAnchor } from "../../review-comments.svelte";
   import Icon from "../Icon.svelte";
 
@@ -50,7 +51,8 @@
   let over = $derived(bytes > MAX_BODY_BYTES);
   let showBytes = $derived(bytes > MAX_BODY_BYTES * 0.75);
   let empty = $derived(body.trim() === "");
-  let saveKey = MODIFIER_LABEL === "⌘" ? "⌘Enter" : "Ctrl+Enter";
+  /** 组件局部固定键：按平台格式化（⌘ ↵ / Ctrl ↵），可见提示用 Kbd 渲染。 */
+  const saveKey = formatShortcutLabel("Mod+Enter") ?? "";
   let name = $derived(
     formLabel ?? (mode === "edit" ? "编辑这条意见" : anchor.range ? "给这一块添加意见" : "给这一行添加意见"),
   );
@@ -157,6 +159,6 @@
       title={empty ? "先写一句要怎么改" : `${mode === "edit" ? "保存修改" : "加到这批意见"}（${saveKey}）`}
     >{mode === "edit" ? "保存意见" : "添加意见"}</button>
     <button type="button" class="btn btn-ghost btn-sm" onclick={requestCancel}>取消</button>
-    <span class="inline-comment-hint">{saveKey} 保存 · Esc 取消 · 只存在本窗口，不会自动发送</span>
+    <span class="inline-comment-hint"><Kbd keys="Mod+Enter" /> 保存 · <Kbd keys="Esc" /> 取消 · 只存在本窗口，不会自动发送</span>
   </div>
 </form>

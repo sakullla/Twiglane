@@ -8,7 +8,7 @@
  * - 有选中文字 → 应用自己的 复制 菜单；
  * - 其它地方 → 只阻止原生菜单。
  */
-import { MODIFIER_LABEL } from "./brand";
+import { formatShortcutLabel } from "./shortcut-bindings.svelte";
 import type { ContextMenuEntry } from "./components/ContextMenu.svelte";
 
 export type EditableElement = HTMLInputElement | HTMLTextAreaElement | HTMLElement;
@@ -87,16 +87,16 @@ export function editableEntries(element: EditableElement, actions: EditActions, 
   const locked = readOnly(element) ? "这里不能修改" : undefined;
   const hidden = secret ? "密码不能复制" : undefined;
   return [
-    { id: "cut", label: "剪切", icon: "scissors", shortcut: `${MODIFIER_LABEL} X`, disabledReason: locked ?? hidden ?? noSelection, run: actions.cut },
-    { id: "copy", label: "复制", icon: "copy", shortcut: `${MODIFIER_LABEL} C`, disabledReason: hidden ?? noSelection, run: actions.copy },
-    { id: "paste", label: "粘贴", icon: "clipboard", shortcut: `${MODIFIER_LABEL} V`, disabledReason: locked, run: actions.paste },
+    { id: "cut", label: "剪切", icon: "scissors", shortcut: formatShortcutLabel("Mod+X"), disabledReason: locked ?? hidden ?? noSelection, run: actions.cut },
+    { id: "copy", label: "复制", icon: "copy", shortcut: formatShortcutLabel("Mod+C"), disabledReason: hidden ?? noSelection, run: actions.copy },
+    { id: "paste", label: "粘贴", icon: "clipboard", shortcut: formatShortcutLabel("Mod+V"), disabledReason: locked, run: actions.paste },
     { separator: true },
-    { id: "select-all", label: "全选", icon: "select-all", shortcut: `${MODIFIER_LABEL} A`, run: actions.selectAll },
+    { id: "select-all", label: "全选", icon: "select-all", shortcut: formatShortcutLabel("Mod+A"), run: actions.selectAll },
   ];
 }
 
 export function selectionEntries(copy: () => void): ContextMenuEntry[] {
-  return [{ id: "copy", label: "复制", icon: "copy", shortcut: `${MODIFIER_LABEL} C`, run: copy }];
+  return [{ id: "copy", label: "复制", icon: "copy", shortcut: formatShortcutLabel("Mod+C"), run: copy }];
 }
 
 /** 打开菜单时记下控件选区：点菜单项会挪走焦点，执行前要把选区还回去。 */

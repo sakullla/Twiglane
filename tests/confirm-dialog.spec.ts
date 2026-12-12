@@ -112,6 +112,25 @@ describe("确认框", () => {
     expect(rows().length).toBeLessThan(60);
     expect(rows().some((row) => row.textContent?.includes("module-0/"))).toBe(false);
   });
+
+  it("第二种确认方式排在取消与主确认之间，写入在途时同样不可用", async () => {
+    const onSecondary = vi.fn();
+    const onConfirm = vi.fn();
+    const { rerender } = render(ConfirmDialog, { props: base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm }) });
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>(".modal-foot button")].map((button) => button.textContent?.trim());
+    expect(buttons).toEqual(["取消", "追加", "替换"]);
+    await fireEvent.click(screen.getByRole("button", { name: "追加" }));
+    expect(onSecondary).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+    await rerender(base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm, busy: true }));
+    expect((screen.getByRole("button", { name: "追加" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("确认与取消按钮可带调用方的 data-* 钩子", () => {
+    render(ConfirmDialog, { props: base({ confirmAttrs: { "data-x-confirm": "" }, cancelAttrs: { "data-x-cancel": "" } }) });
+    expect(document.querySelector("[data-x-confirm]")?.textContent).toContain("删除分支");
+    expect(document.querySelector("[data-x-cancel]")?.textContent?.trim()).toBe("取消");
+  });
 });
 
 describe("恢复动作的写入边界", () => {

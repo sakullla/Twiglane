@@ -48,7 +48,7 @@ kbd {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
   line-height: 1;
-  padding: 3px 6px;
+  padding: 3px var(--space-6);
   border-radius: var(--radius-xs);
   border: 1px solid var(--border);
   background: var(--surface-3);

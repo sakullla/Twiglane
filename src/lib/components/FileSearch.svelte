@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { MODIFIER_LABEL } from "../brand";
+  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
   import { fileTone, highlightParts, matchSnippet } from "../file-kind";
   import {
     SEARCH_ROW_HEIGHT,
@@ -197,7 +197,7 @@
         data-search-scope="path"
         aria-pressed={mode === "path"}
         aria-label="按路径打开"
-        title={`按仓库相对路径查找文件（${MODIFIER_LABEL} P）；只查路径，不读取文件内容`}
+        title={`按仓库相对路径查找文件${effectiveShortcutLabel("files.quickOpen") ? `（${effectiveShortcutLabel("files.quickOpen")}）` : ""}；只查路径，不读取文件内容`}
         onclick={() => onMode("path")}
       ><Icon name="file" size={13} /><span>文件名</span></button>
       <button

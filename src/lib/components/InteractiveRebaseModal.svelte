@@ -108,7 +108,10 @@
   import type { InteractiveRebaseResult, OpenedRepository } from "../types";
   import { BUSY_REASON } from "../ui";
   import Icon from "./Icon.svelte";
+  import Kbd from "./Kbd.svelte";
   import Modal from "./Modal.svelte";
+  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
 
   /**
    * 交互式变基：从所选提交起（含该提交）到当前 HEAD，按应用顺序逐行编辑动作、调整顺序、改说明，
@@ -157,6 +160,13 @@
   const ACTION_KEY_HINT: Record<RebaseAction, string> = { pick: "P", reword: "R", squash: "S", fixup: "F", drop: "D" };
   /** 下拉里的短标签（完整含义在选项的 title 与快捷键说明里），保证窄列里不被截断。 */
   const ACTION_SHORT: Record<RebaseAction, string> = { pick: "保留", reword: "改说明", squash: "压缩到上一个", fixup: "并入上一个", drop: "丢弃" };
+  /** 动作下拉统一用 SelectMenu（R20）：名称 + 完整说明，右侧标出行内快捷键字母。 */
+  const ACTION_OPTIONS: SelectMenuOption[] = (Object.keys(ACTION_LABELS) as RebaseAction[]).map((action) => ({
+    value: action,
+    label: ACTION_SHORT[action],
+    detail: ACTION_LABELS[action],
+    tag: ACTION_KEY_HINT[action],
+  }));
 
   const WORKING_REASON = "变基进行中，结束后才能修改";
   let seenGeneration = 0;
@@ -231,8 +241,10 @@
     if (!oid) return;
     await tick();
     const row = rowsEl?.querySelector<HTMLElement>(`[data-irb-oid="${oid}"]`);
-    const preferred = row?.querySelector<HTMLElement>(`[data-irb-part="${part}"]`);
-    const target = preferred && !(preferred as HTMLButtonElement).disabled ? preferred : row?.querySelector<HTMLElement>('[data-irb-part="action"]');
+    // 动作下拉是 SelectMenu：焦点落在它的触发按钮上。
+    const actionTrigger = row?.querySelector<HTMLElement>(".irb-action .select-menu-trigger");
+    const preferred = part === "action" ? actionTrigger : row?.querySelector<HTMLElement>(`[data-irb-part="${part}"]`);
+    const target = preferred && !(preferred as HTMLButtonElement).disabled ? preferred : actionTrigger;
     target?.focus();
     row?.scrollIntoView({ block: "nearest" });
   }
@@ -346,7 +358,7 @@
         <div class="irb-col-head">
           <span>应用顺序：最早在上，最新在下</span>
           <span class="irb-keys" aria-hidden="true">
-            <kbd>P</kbd>保留 <kbd>R</kbd>改说明 <kbd>S</kbd>压缩 <kbd>F</kbd>并入（丢弃说明） <kbd>D</kbd>丢弃 · <kbd>Alt</kbd>+<kbd>↑↓</kbd>移动
+            <kbd>P</kbd>保留 <kbd>R</kbd>改说明 <kbd>S</kbd>压缩 <kbd>F</kbd>并入（丢弃说明） <kbd>D</kbd>丢弃 · <Kbd keys="Alt+ArrowUp" /> <Kbd keys="Alt+ArrowDown" />移动
           </span>
         </div>
         <ol class="irb-rows" aria-label="变基步骤" bind:this={rowsEl}>
@@ -384,19 +396,17 @@
               <div class="irb-line">
                 <span class="irb-grip" aria-hidden="true" title="拖动调整顺序">⋮⋮</span>
                 <span class="irb-step" aria-hidden="true">{index + 1}</span>
-                <select
-                  class="select irb-action"
-                  aria-label={`${shortOid(row.oid)} 的动作`}
-                  data-irb-part="action"
+                <SelectMenu
+                  class="irb-action"
+                  label={`${shortOid(row.oid)} 的动作`}
                   value={row.action}
-                  title={working ? WORKING_REASON : "这一步的动作（快捷键 P/R/S/F/D）"}
+                  options={ACTION_OPTIONS}
+                  width={260}
+                  title="这一步的动作（快捷键 P/R/S/F/D）"
                   disabled={working}
-                  onchange={(event) => setAction(index, event.currentTarget.value as RebaseAction)}
-                >
-                  {#each Object.entries(ACTION_LABELS) as [value, label] (value)}
-                    <option {value} title={label}>{ACTION_SHORT[value as RebaseAction]} · {ACTION_KEY_HINT[value as RebaseAction]}</option>
-                  {/each}
-                </select>
+                  disabledReason={WORKING_REASON}
+                  onChange={(next) => setAction(index, next as RebaseAction)}
+                />
                 <code class="fp-oid">{shortOid(row.oid)}</code>
                 <span class="fp-summary truncate" title={row.commit.message}>{row.commit.summary || "（无说明）"}</span>
                 <span class="fp-meta">{row.commit.authorName}</span>
@@ -406,7 +416,7 @@
                     class="icon-btn"
                     data-irb-part="up"
                     aria-label={`上移 ${shortOid(row.oid)}`}
-                    title={working ? WORKING_REASON : index === 0 ? "已经是第一步" : "上移一步（更早应用，Alt+↑）"}
+                    title={working ? WORKING_REASON : index === 0 ? "已经是第一步" : `上移一步（更早应用，${formatShortcutLabel("Alt+ArrowUp")}）`}
                     disabled={working || index === 0}
                     onclick={() => void moveAndKeepFocus(index, index - 1, "up")}
                   ><Icon name="arrow-up" size={14} /></button>
@@ -415,7 +425,7 @@
                     class="icon-btn"
                     data-irb-part="down"
                     aria-label={`下移 ${shortOid(row.oid)}`}
-                    title={working ? WORKING_REASON : index === rows.length - 1 ? "已经是最后一步" : "下移一步（更晚应用，Alt+↓）"}
+                    title={working ? WORKING_REASON : index === rows.length - 1 ? "已经是最后一步" : `下移一步（更晚应用，${formatShortcutLabel("Alt+ArrowDown")}）`}
                     disabled={working || index === rows.length - 1}
                     onclick={() => void moveAndKeepFocus(index, index + 1, "down")}
                   ><Icon name="arrow-down" size={14} /></button>

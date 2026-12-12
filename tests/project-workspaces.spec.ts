@@ -350,7 +350,7 @@ describe("项目管理生命周期、筛选、打开与深链预览一次性消�
     const search = screen.getByRole("textbox", { name: "搜索项目仓库" }) as HTMLInputElement;
     await fireEvent.input(search, { target: { value: "platform gamma" } });
     expect([...document.querySelectorAll(".project-member strong")].map((el) => el.textContent)).toEqual(["gamma-fav"]);
-    await fireEvent.click(screen.getByRole("button", { name: "清空搜索" }));
+    await fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
     expect(search.value).toBe("");
     expect(document.querySelectorAll(".project-member")).toHaveLength(3);
 

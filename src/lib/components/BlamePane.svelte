@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
-  import { ALT_LABEL } from "../brand";
+  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
   import { codePrefs, codeRowHeight } from "../code-prefs.svelte";
   import {
     blameAuthors,
@@ -29,6 +29,7 @@
   import type { BlameCommit, BlameOptions, BlameView, DiffLine, DiffResponse } from "../types";
   import { splitPath } from "../ui";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
+  import EmptyState from "./EmptyState.svelte";
   import Icon from "./Icon.svelte";
 
   /**
@@ -693,8 +694,8 @@
       {/if}
     {/if}
     <div class="blame-head-actions">
-      <button type="button" class="icon-btn sm" aria-label="上一段提交" title={`上一段提交（[ 或 ${ALT_LABEL} ↑）`} disabled={!canPrev} onclick={() => stepGroup(-1)}><Icon name="chevron-up" size={14} /></button>
-      <button type="button" class="icon-btn sm" aria-label="下一段提交" title={`下一段提交（] 或 ${ALT_LABEL} ↓）`} disabled={!canNext} onclick={() => stepGroup(1)}><Icon name="chevron-down" size={14} /></button>
+      <button type="button" class="icon-btn sm" aria-label="上一段提交" title={`上一段提交（[ 或 ${formatShortcutLabel("Alt+ArrowUp")}）`} disabled={!canPrev} onclick={() => stepGroup(-1)}><Icon name="chevron-up" size={14} /></button>
+      <button type="button" class="icon-btn sm" aria-label="下一段提交" title={`下一段提交（] 或 ${formatShortcutLabel("Alt+ArrowDown")}）`} disabled={!canNext} onclick={() => stepGroup(1)}><Icon name="chevron-down" size={14} /></button>
       <button type="button" class="btn btn-ghost btn-sm blame-options" class:on={activeOptions.length > 0} aria-haspopup="menu" title={optionsTitle} onclick={openOptions}>
         <Icon name="settings" size={13} /><span>{activeOptions.length > 0 ? activeOptions.join(" · ") : "选项"}</span>
       </button>
@@ -706,10 +707,7 @@
 
   <div class="blame-body" aria-busy={loading ? "true" : undefined}>
     {#if failure}
-      <div class="empty" role="alert">
-        <span class="empty-icon err"><Icon name="alert-circle" size={22} /></span>
-        <strong>{errorTitle(failure.code)}</strong>
-        <p>{failure.message}</p>
+      <EmptyState kind="error" title={errorTitle(failure.code)} description={failure.message}>
         <div class="blame-empty-actions">
           {#if stack.length > 1}
             <button type="button" class="btn btn-secondary btn-sm" onclick={() => backTo(stack.length - 2)}><Icon name="arrow-left" size={13} />退回上一层</button>
@@ -721,7 +719,7 @@
             <button type="button" class="btn btn-ghost btn-sm" onclick={() => onClose?.()}>关闭</button>
           {/if}
         </div>
-      </div>
+      </EmptyState>
     {:else if !view}
       <div class="blame-skeleton" role="status" aria-label="正在逐行追溯">
         {#each Array.from({ length: 16 }) as _, index (index)}
@@ -731,11 +729,7 @@
         {/each}
       </div>
     {:else if total === 0}
-      <div class="empty" role="status">
-        <span class="empty-icon"><Icon name="file" size={22} /></span>
-        <strong>空文件</strong>
-        <p>这个版本里文件没有内容，没有可以追溯的行。</p>
-      </div>
+      <EmptyState icon="file" title="空文件" description="这个版本里文件没有内容，没有可以追溯的行。" />
     {:else}
       {#if loading}<div class="blame-progress" role="status" aria-label="正在重新追溯"></div>{/if}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -748,7 +742,7 @@
         tabindex="0"
         role="region"
         aria-label={`${level.path} 的代码与归属，方向键逐行，Enter 查看提交`}
-        style={`--gutter:${GUTTER}px;--info:${INFO_WIDTH}px;--row:${rowHeight}px`}
+        style={`--gutter:${GUTTER}px;--blame-info-width:${INFO_WIDTH}px;--row:${rowHeight}px`}
       >
         <div class="blame-canvas" style={`height:${total * rowHeight}px;--code-w:${widest + 6}ch`}>
           <div class="blame-gutter">

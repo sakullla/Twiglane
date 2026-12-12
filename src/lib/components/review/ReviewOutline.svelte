@@ -1,9 +1,11 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { ALT_LABEL } from "../../brand";
+  import { effectiveShortcutLabel } from "../../shortcut-bindings.svelte";
   import { scrollIndexIntoView, visibleRange } from "../../layout";
   import type { FileRow } from "../../types";
   import { rowMark, splitPath } from "../../ui";
+  import EmptyState from "../EmptyState.svelte";
+  import { TERMS } from "../../glossary";
   import Icon from "../Icon.svelte";
   import LineCounts from "../LineCounts.svelte";
 
@@ -57,6 +59,11 @@
     onContextMenu,
   }: Props = $props();
 
+  /** 「标记已看」命令当前生效的快捷键（随用户改绑更新）；未绑定时只提示空格。 */
+  let toggleKeys = $derived.by(() => {
+    const label = effectiveShortcutLabel("review.toggle");
+    return label ? ` / ${label}` : "";
+  });
   const listId = `review-outline-${Math.random().toString(36).slice(2, 9)}`;
   /** 固定行高（28px 行 + 2px 间隔）：大任务（上万文件）只挂载视口附近的行。 */
   const ROW_HEIGHT = 30;
@@ -173,7 +180,7 @@
         <button
           type="button"
           class="field-clear"
-          aria-label="清空搜索"
+          aria-label="清除搜索"
           onclick={() => {
             onQuery("");
             document.getElementById("task-file-search")?.focus();
@@ -198,13 +205,13 @@
     onkeydown={onKey}
   >
     {#if rows.length === 0}
-      <div class="empty review-outline-empty" role="status">
-        <span class="empty-icon"><Icon name="search" size={20} /></span>
-        <strong>{query.trim() ? `没有匹配“${query.trim()}”的${itemLabel}` : `没有${itemLabel}`}</strong>
-        {#if query.trim() && total > 0}
-          <button type="button" class="btn btn-ghost btn-sm" onclick={() => onQuery("")}>清除搜索</button>
-        {/if}
-      </div>
+      <EmptyState
+        class="review-outline-empty"
+        compact
+        icon="search"
+        title={query.trim() ? `没有匹配“${query.trim()}”的${itemLabel}` : `没有${itemLabel}`}
+        action={query.trim() && total > 0 ? { label: TERMS.clearSearch, run: () => onQuery("") } : null}
+      />
     {:else}
       <div class="review-outline-space" style={`height:${rows.length * ROW_HEIGHT}px`}>
       {#each visible as row, offset (row.path)}
@@ -245,7 +252,7 @@
               checked={seen}
               disabled={viewBusy === row.path}
               aria-label={`已看 ${row.path}`}
-              title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看（空格 / ${ALT_LABEL}+M）` : `标记已看：确认当前快照后折叠并跳到下一个未看文件（空格 / ${ALT_LABEL}+M）`}
+              title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看（空格${toggleKeys}）` : `标记已看：确认当前快照后折叠并跳到下一个未看文件（空格${toggleKeys}）`}
               onclick={(event) => event.stopPropagation()}
               onchange={(event) => {
                 // 勾选状态以审阅记录为准：确认失败时不能停在「已勾」。

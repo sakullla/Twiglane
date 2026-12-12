@@ -1130,7 +1130,7 @@
                 onkeydown={(e) => escapeClears(e, () => (query = ""), query.length > 0)}
               />
               {#if query}
-                <button type="button" class="field-clear" aria-label="清空搜索" onclick={() => (query = "")}><Icon name="x" size={12} /></button>
+                <button type="button" class="field-clear" aria-label="清除搜索" onclick={() => (query = "")}><Icon name="x" size={12} /></button>
               {/if}
             </div>
             {#if current.manifest.repositories.length > 0 && (favoriteCount > 0 || brokenCount > 0)}
@@ -1271,7 +1271,7 @@
   .pmx-project-text { display: grid; flex: 1; min-width: 0; }
   .pmx-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); font-size: var(--text-sm); }
   .pmx-project-meta { color: var(--fg-subtle); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pmx-scope { flex: none; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: var(--text-micro); font-weight: var(--weight-semibold); }
+  .pmx-scope { flex: none; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
   .pmx-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
   .pmx-dot.danger { background: var(--danger); }
   .pmx-side-empty { margin: 12px; color: var(--fg-subtle); font-size: var(--text-sm); text-align: center; }

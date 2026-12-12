@@ -2,6 +2,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { findGlossaryViolations, stripSourceComments } from "../src/lib/glossary";
 
 const root = path.resolve(__dirname, "..");
 const componentsDir = path.join(root, "src/lib/components");
@@ -90,5 +91,153 @@ describe("文件头部布局约束", () => {
     expect(css).toMatch(/\.diff-toolbar \{[^}]*position:\s*relative;[^}]*z-index:\s*var\(--z-resizer\);/);
     expect(css).not.toMatch(/\.diff-toolbar\.scrolled \{[^}]*z-index:\s*var\(--z-sticky\)/);
     expect(css).toMatch(/\.diff-toolbar:has\(\.popover,\s*\.menu,\s*\.file-nav-recent\) \{[^}]*z-index:\s*var\(--z-menu\);/);
+  });
+});
+
+/* ==========================================================================
+   R18 / R20 一致性门禁（T12）
+   --------------------------------------------------------------------------
+   下面三张「只减不增」基线表登记的是**其他任务负责的文件**里尚未清理的存量：
+   各任务修改自己的文件时应顺手清零，并把对应行从表里删掉（计数只许下降，
+   降到 0 后测试会提示删除该行）。不在表里的文件一律按 0 处理——新文件、
+   T12 负责的文件以及无人认领的组件不得出现这些写法。
+   ========================================================================== */
+
+/** 硬编码快捷键文案：直接把 MODIFIER_LABEL / ALT_LABEL 拼进提示（应改用 Kbd 或 shortcut-bindings 的格式化函数）。 */
+const MODIFIER_CONCAT_BASELINE: Record<string, number> = {
+  // T10（外部工具前端 / 冲突与合并紧凑改造）负责清零
+  "ConflictResolver.svelte": 6,
+  "DiffView.svelte": 1,
+  "FileContent.svelte": 11,
+  "FileTree.svelte": 1,
+  "MergePanel.svelte": 2,
+  // T8（标签前端 / 历史）负责清零
+  "HistoryPanel.svelte": 1,
+};
+
+/** 术语变体（见 src/lib/glossary.ts）。 */
+const GLOSSARY_BASELINE: Record<string, number> = {
+  // T8（标签前端）负责清零
+  "BranchDialog.svelte": 1,
+  "TagDetail.svelte": 5,
+  "TagManager.svelte": 5,
+  // T10（外部工具前端）负责清零
+  "FileTree.svelte": 1,
+  // T11（暂存队列 / 改动列表）负责清零
+  "FileList.svelte": 1,
+  // T13（应用集成）负责清零；Welcome 的「清空搜索」由 T13 的 tests/sidebar.spec.ts 断言按钮名，随该测试一并改
+  "SettingsModal.svelte": 5,
+  "TitleBar.svelte": 1,
+  "Welcome.svelte": 1,
+};
+
+/** aria-disabled 控件缺少可被读到的不可用原因（title / use:tooltip / aria-describedby）。 */
+const ARIA_DISABLED_REASON_BASELINE: Record<string, number> = {};
+
+/** 全部源码（组件、App 与 src/lib 下的 .ts），去掉注释与 import 语句后检查。 */
+const allSources = [
+  ...readdirSync(path.join(root, "src"), { recursive: true, encoding: "utf8" })
+    .filter((name) => /\.(svelte|ts)$/.test(name) && !name.endsWith(".d.ts"))
+    .map((name) => path.join(root, "src", name)),
+].map((file) => ({ name: path.basename(file), rel: path.relative(root, file).split(path.sep).join("/"), text: readFileSync(file, "utf8").replace(/\r\n/g, "\n") }));
+
+function codeOf(text: string): string {
+  return stripSourceComments(text).replace(/^\s*import\b[^;]*;/gm, "");
+}
+
+function overBaseline(counts: Map<string, number>, baseline: Record<string, number>): string[] {
+  const problems: string[] = [];
+  for (const [file, count] of counts) {
+    const allowed = baseline[path.basename(file)] ?? 0;
+    if (count > allowed) problems.push(`${file}: ${count}（基线 ${allowed}）`);
+  }
+  for (const [name, allowed] of Object.entries(baseline)) {
+    const actual = [...counts].filter(([file]) => path.basename(file) === name).reduce((sum, [, count]) => sum + count, 0);
+    if (allowed > 0 && actual === 0) problems.push(`${name} 已清零：请把它从基线表删掉`);
+  }
+  return problems;
+}
+
+describe("R18 / R20 一致性门禁", () => {
+  it("快捷键提示不手拼 MODIFIER_LABEL / ALT_LABEL：可见提示用 Kbd，提示文字用 effectiveShortcutLabel / formatShortcutLabel", () => {
+    const pattern = /\$\{\s*(?:MODIFIER_LABEL|ALT_LABEL)\s*\}|\{\s*(?:MODIFIER_LABEL|ALT_LABEL)\s*\}|(?:MODIFIER_LABEL|ALT_LABEL)\s*\+(?!=)|\+\s*(?:MODIFIER_LABEL|ALT_LABEL)\b/g;
+    const counts = new Map<string, number>();
+    for (const { rel, text } of allSources) {
+      // brand.ts 定义它们，shortcut-bindings 负责格式化，Kbd 用它作默认平台：这三处是唯一的合法使用者。
+      if (/src\/lib\/(brand\.ts|shortcut-bindings\.svelte\.ts|components\/Kbd\.svelte)$/.test(rel)) continue;
+      const found = [...codeOf(text).matchAll(pattern)].length;
+      if (found > 0) counts.set(rel, found);
+    }
+    expect(overBaseline(counts, MODIFIER_CONCAT_BASELINE)).toEqual([]);
+  });
+
+  it("T12 范围内已改用统一写法的组件不再出现手写修饰键提示", () => {
+    for (const name of ["CommitDraft.svelte", "FileNav.svelte", "FileSearch.svelte", "Welcome.svelte", "MultiFileDiff.svelte", "BlamePane.svelte", "RepositoryTextEditor.svelte", "InteractiveRebaseModal.svelte", "TerminalPanel.svelte"]) {
+      const text = codeOf(readFileSync(path.join(componentsDir, name), "utf8"));
+      expect(text, name).not.toMatch(/\$\{\s*(?:MODIFIER_LABEL|ALT_LABEL|MOD)\s*\}/);
+      expect(text, name).not.toMatch(/[（(](?:Ctrl|Alt|⌘|⌥)[+ ][^）)]*[）)]/);
+    }
+    expect(codeOf(readFileSync(path.join(root, "src/lib/app-context-menu.ts"), "utf8"))).not.toMatch(/MODIFIER_LABEL/);
+  });
+
+  it("aria-disabled 控件必须附带可读到的不可用原因（title、use:tooltip 或 aria-describedby）", () => {
+    const counts = new Map<string, number>();
+    for (const { name, text } of sources) {
+      let missing = 0;
+      for (const match of text.matchAll(/<([a-zA-Z][\w.:-]*)\b/g)) {
+        const tag = text.slice(match.index, tagEnd(text, match.index) + 1);
+        if (!/(?<![-\w])aria-disabled=/.test(tag)) continue;
+        if (/(?<![-\w])title=|use:tooltip|aria-describedby=/.test(tag)) continue;
+        missing += 1;
+      }
+      if (missing > 0) counts.set(name, missing);
+    }
+    expect(overBaseline(counts, ARIA_DISABLED_REASON_BASELINE)).toEqual([]);
+  });
+
+  it("用户可见文案按术语表统一（命令面板搜索别名 commands.ts 与术语表自身除外）", () => {
+    const counts = new Map<string, number>();
+    for (const { rel, text } of allSources) {
+      if (/src\/lib\/(glossary|commands)\.ts$/.test(rel)) continue;
+      const found = findGlossaryViolations(stripSourceComments(text)).length;
+      if (found > 0) counts.set(rel, found);
+    }
+    expect(overBaseline(counts, GLOSSARY_BASELINE)).toEqual([]);
+  });
+
+  it("Svelte 离场 / 位移过渡在减少动效下关闭：过渡参数必须经 motionDuration 或 prefersReducedMotion", () => {
+    const offenders: string[] = [];
+    for (const { name, text } of sources) {
+      for (const match of text.matchAll(/\s(?:transition|in|out|animate):[\w.]+(?:\|[\w|]+)?(=\{\{[\s\S]*?\}\})?/g)) {
+        if (!/motionDuration\(|prefersReducedMotion/.test(match[1] ?? "")) offenders.push(`${name}: ${match[0].trim().slice(0, 60)}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("破坏性确认统一走 ConfirmDialog：T12 范围内不再有行内 alertdialog，最近打开不再自建 role=menu", () => {
+    for (const name of ["RepoDialogs.svelte", "CommitDraft.svelte"]) {
+      expect(readFileSync(path.join(componentsDir, name), "utf8"), name).not.toMatch(/role="alertdialog"/);
+      expect(readFileSync(path.join(componentsDir, name), "utf8"), name).toMatch(/<ConfirmDialog\b/);
+    }
+    const fileNav = readFileSync(path.join(componentsDir, "FileNav.svelte"), "utf8");
+    expect(fileNav).not.toMatch(/role="menu"/);
+    expect(fileNav).toMatch(/<ContextMenu\b/);
+  });
+
+  it("T12 范围内的下拉不用原生 select，改用 SelectMenu", () => {
+    for (const name of ["CommitDraft.svelte", "InteractiveRebaseModal.svelte"]) {
+      const text = readFileSync(path.join(componentsDir, name), "utf8");
+      expect(text, name).not.toMatch(/<select\b/);
+      expect(text, name).toMatch(/<SelectMenu\b/);
+    }
+  });
+
+  it("窗格分隔条是可聚焦的 separator；BlamePane 不再借 --info 颜色令牌传宽度", () => {
+    const resizer = readFileSync(path.join(componentsDir, "PaneResizer.svelte"), "utf8");
+    expect(resizer).toMatch(/role="separator"/);
+    expect(resizer).toMatch(/tabindex="0"/);
+    expect(resizer).toMatch(/aria-orientation="vertical"/);
+    expect(readFileSync(path.join(componentsDir, "BlamePane.svelte"), "utf8")).not.toMatch(/--info:/);
   });
 });

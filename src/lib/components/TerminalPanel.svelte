@@ -1,6 +1,7 @@
 <script module lang="ts">
   /* 旧入口的名字：外壳与测试仍从这里取事件名与判定函数，实现统一在 ../terminal.ts。 */
   import * as terminalModel from "../terminal";
+  import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
   export const TERMINAL_OUTPUT_EVENT = terminalModel.TERMINAL_OUTPUT_EVENT;
   export const TERMINAL_EXIT_EVENT = terminalModel.TERMINAL_EXIT_EVENT;
   export const TERMINAL_CLOSE_REQUESTED_EVENT = terminalModel.TERMINAL_CLOSE_REQUESTED_EVENT;
@@ -24,6 +25,10 @@
 
   const IS_MAC_PANEL = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform ?? "");
   const MOD = IS_MAC_PANEL ? "⌘" : "Ctrl";
+  /** 终端局部固定键的展示文案：按面板平台格式化，不手拼修饰键（R18）。 */
+  function keys(binding: string): string {
+    return formatShortcutLabel(binding, MOD) ?? binding;
+  }
 </script>
 
 <script lang="ts">
@@ -529,21 +534,21 @@
         id: "copy",
         label: "复制",
         icon: "copy",
-        shortcut: IS_MAC_PANEL ? "⌘ C" : "Ctrl ⇧ C",
+        shortcut: keys(IS_MAC_PANEL ? "Mod+C" : "Mod+Shift+C"),
         disabledReason: paneApi?.hasSelection() ? undefined : "没有选中的文本",
         run: () => void paneApi?.copy(),
       },
-      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: `${MOD} V`, run: () => void paneApi?.paste() },
+      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: keys("Mod+V"), run: () => void paneApi?.paste() },
       { id: "select-all", label: "全选", icon: "select-all", run: () => paneApi?.selectAll() },
       { separator: true },
-      { id: "find", label: "查找…", icon: "search", shortcut: `${MOD} F`, run: () => void openFind() },
+      { id: "find", label: "查找…", icon: "search", shortcut: keys("Mod+F"), run: () => void openFind() },
       { id: "clear", label: "清屏", icon: "trash", run: () => paneApi?.clear() },
       { separator: true },
       {
         id: "split",
         label: "拆分终端",
         icon: "split",
-        shortcut: `${MOD} ⇧ 5`,
+        shortcut: keys("Mod+Shift+5"),
         disabledReason: splitReason || undefined,
         run: () => void create(info?.profile || null, true),
       },
@@ -551,7 +556,7 @@
         id: "new",
         label: "新建终端",
         icon: "plus",
-        shortcut: `${MOD} ⇧ \``,
+        shortcut: effectiveShortcutLabel("terminal.new", MOD),
         disabledReason: limitReason || undefined,
         run: () => void create(null, false),
       },
@@ -652,7 +657,7 @@
         id: "split",
         label: "拆分当前终端",
         icon: "split",
-        shortcut: `${MOD} ⇧ 5`,
+        shortcut: keys("Mod+Shift+5"),
         disabledReason: count === 0 ? "还没有终端" : splitReason || undefined,
         run: () => void create(layout.focused ? infos[layout.focused]?.profile || null : null, true),
       },
@@ -1007,7 +1012,7 @@
         class="icon-btn sm"
         data-terminal-new
         aria-label="新建终端"
-        title={limitReason || `新建终端（${MOD}+Shift+\`）`}
+        title={limitReason || (effectiveShortcutLabel("terminal.new", MOD) ? `新建终端（${effectiveShortcutLabel("terminal.new", MOD)}）` : "新建终端")}
         disabled={atLimit || creating || isBooting}
         onclick={() => void create(null, false)}
       >
@@ -1032,7 +1037,7 @@
       class="icon-btn sm"
       data-terminal-split
       aria-label="拆分终端"
-      title={count === 0 ? "还没有终端" : splitReason || `拆分终端（${MOD}+Shift+5）`}
+      title={count === 0 ? "还没有终端" : splitReason || `拆分终端（${keys("Mod+Shift+5")}）`}
       disabled={count === 0 || Boolean(splitReason) || creating}
       onclick={() => void create(layout.focused ? infos[layout.focused]?.profile || null : null, true)}
     >
@@ -1130,9 +1135,9 @@
           data-terminal-find-count
         >{findSummary}</span>
         <span class="terminal-find-options" role="group" aria-label="查找选项">
-          <button type="button" class="terminal-find-option" aria-pressed={findOptions.caseSensitive} aria-label="区分大小写" title="区分大小写（Alt+C）" onclick={() => toggleFindOption("caseSensitive")}>Aa</button>
-          <button type="button" class="terminal-find-option" aria-pressed={findOptions.wholeWord} aria-label="全词匹配" title="全词匹配（Alt+W）" onclick={() => toggleFindOption("wholeWord")}><span class="word">ab</span></button>
-          <button type="button" class="terminal-find-option" aria-pressed={findOptions.regex} aria-label="正则表达式" title="正则表达式（Alt+R）" onclick={() => toggleFindOption("regex")}>.*</button>
+          <button type="button" class="terminal-find-option" aria-pressed={findOptions.caseSensitive} aria-label="区分大小写" title={`区分大小写（${keys("Alt+C")}）`} onclick={() => toggleFindOption("caseSensitive")}>Aa</button>
+          <button type="button" class="terminal-find-option" aria-pressed={findOptions.wholeWord} aria-label="全词匹配" title={`全词匹配（${keys("Alt+W")}）`} onclick={() => toggleFindOption("wholeWord")}><span class="word">ab</span></button>
+          <button type="button" class="terminal-find-option" aria-pressed={findOptions.regex} aria-label="正则表达式" title={`正则表达式（${keys("Alt+R")}）`} onclick={() => toggleFindOption("regex")}>.*</button>
         </span>
         <span class="terminal-find-sep" aria-hidden="true"></span>
         <button type="button" class="icon-btn sm" aria-label="上一个匹配" title="上一个（Shift+Enter）" disabled={!findQuery || Boolean(findProblem)} onclick={() => runFind("prev")}>

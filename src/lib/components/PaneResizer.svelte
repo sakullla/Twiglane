@@ -73,7 +73,7 @@
   }
 
   function key(event: KeyboardEvent) {
-    const next = nudgeWidth(value, event.key);
+    const next = event.key === "Home" ? MIN_PANEL_WIDTH : event.key === "End" ? MAX_PANEL_WIDTH : nudgeWidth(value, event.key);
     if (next === null) return;
     event.preventDefault();
     if (fit(next) === value) return;
@@ -82,9 +82,12 @@
   }
 </script>
 
+<!-- 窗格分隔条按 ARIA 可聚焦 separator 语义：纵向分隔左右两栏，valuenow 为左栏宽度，方向键 / Home / End 调整。
+     可聚焦的 separator 在 ARIA 中是交互控件（window splitter 模式），Svelte 的静态检查按非交互角色判定，这里显式豁免。 -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
   class="resizer"
-  role="slider"
+  role="separator"
   tabindex="0"
   aria-orientation="vertical"
   aria-label={label}

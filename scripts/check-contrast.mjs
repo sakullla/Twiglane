@@ -193,12 +193,12 @@ const UI_PAIRS = [
 ];
 
 /**
- * 柔和控件边界：现代界面依靠表面明度阶梯、微阴影与柔和描边区分输入和次级控件，
- * 不再要求 --control-border 对所有表面强拉 ≥ 3:1 重灰线框（但不允许退化为与表面同色，
- * 且悬停态边界必须比静止态对所在表面更明显）。
+ * 控件边界（R20）：输入框、次级按钮与可点击的 bordered 行只靠 --control-border 这条 1px 线
+ * 与所在表面区分，按 WCAG 1.4.11 非文本对比度对四级表面都要求 ≥ 3:1；
+ * 悬停态边界必须比静止态对所在表面更明显。
  */
-const SOFT_BORDER_SURFACES = ["surface", "surface-2"];
-const MIN_SOFT_BORDER = 1.12;
+const SOFT_BORDER_SURFACES = ["bg", "surface", "surface-2", "surface-3"];
+const MIN_SOFT_BORDER = 3.0;
 
 /** 半透明底实际落在的表面：画布、面板、侧栏与合并侧栏这一档。 */
 const TRANSLUCENT_BASES = ["bg", "surface", "surface-2"];

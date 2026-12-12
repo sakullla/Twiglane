@@ -603,17 +603,17 @@ describe("提交区", () => {
     expect(onInput).toHaveBeenLastCalledWith("feat: 支持分组折叠\n\n保留真实计数与快捷操作");
     expect(screen.queryByRole("dialog", { name: "最近提交说明" })).toBeNull();
 
-    // 已有非空不同草稿：弹出确认，取消零修改，支持替换或追加
+    // 已有非空不同草稿：弹出统一的确认对话框（ConfirmDialog），取消零修改，支持替换或追加
     await rerender({ value: "已有草稿", paths: ["a.ts", "b.ts"], onLoadRecentMessages });
     onInput.mockClear();
     await fireEvent.click(historyBtn);
     await fireEvent.click(await screen.findByRole("button", { name: /fix: 修复筛选状态/ }));
     expect(onInput, "非空草稿不直接覆盖").not.toHaveBeenCalled();
-    expect(screen.getByRole("alertdialog", { name: "确认填入提交说明" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "替换当前提交说明草稿？" })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(onInput).not.toHaveBeenCalled();
-    expect(screen.queryByRole("alertdialog", { name: "确认填入提交说明" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "替换当前提交说明草稿？" })).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: /fix: 修复筛选状态/ }));
     await fireEvent.click(screen.getByRole("button", { name: "追加到末尾" }));
@@ -663,11 +663,11 @@ describe("提交区", () => {
     expect(document.activeElement).toBe(reopenedItems[0]);
     await fireEvent.keyDown(reopenedItems[0], { key: "Enter" });
     await tick();
-    expect(screen.getByRole("alertdialog", { name: "确认填入提交说明" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "替换当前提交说明草稿？" })).toBeTruthy();
 
     await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     await tick();
-    expect(screen.queryByRole("alertdialog", { name: "确认填入提交说明" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "替换当前提交说明草稿？" })).toBeNull();
     expect(screen.getByRole("dialog", { name: "最近提交说明" })).toBeTruthy();
 
     await fireEvent.keyDown(document.activeElement!, { key: "Escape" });

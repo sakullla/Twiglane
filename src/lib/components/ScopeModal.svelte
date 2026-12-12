@@ -70,7 +70,7 @@
           }}
         />
         {#if query}
-          <button type="button" class="field-clear" aria-label="清空筛选" onclick={() => { query = ""; void tick().then(() => searchInput?.focus()); }}>
+          <button type="button" class="field-clear" aria-label="清除筛选" onclick={() => { query = ""; void tick().then(() => searchInput?.focus()); }}>
             <Icon name="x" size={12} />
           </button>
         {/if}

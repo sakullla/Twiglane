@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
-  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
+  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { normalizeError } from "../errors";
   import { reuseDiffContent } from "../diff";
@@ -121,6 +121,18 @@
   }
 
   /** 同时在途的差异读取数：选 100 个文件也不会一次把读取通道占满。 */
+  /** 提示里的快捷键读命令当前生效的绑定（随用户改绑更新），不手拼修饰键文案（R18）。 */
+  function withKeys(text: string, command: string): string {
+    const label = effectiveShortcutLabel(command);
+    return label ? `${text}（${label}）` : text;
+  }
+
+  /** 「标记已看」命令当前生效的快捷键；未绑定时只提示 V。 */
+  let toggleKeys = $derived.by(() => {
+    const label = effectiveShortcutLabel("review.toggle");
+    return label ? ` 或 ${label}` : "";
+  });
+
   const MAX_CONCURRENT = 3;
   /** 视口上下各多留两屏左右，减少连续滚动时块卸载重建带来的闪字。 */
   const OVERSCAN = 1200;
@@ -905,10 +917,10 @@
     <div class="diff-toolbar-group">
       {#if onHunkNav}
         <div class="file-nav" role="group" aria-label="跨文件切换改动">
-          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? `上一处改动（${ALT_LABEL} ↑）`} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
+          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? withKeys("上一处改动", "diff.hunk.prev")} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
             <Icon name="chevron-up" size={15} />
           </button>
-          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? `下一处改动，跨文件连续往下（${ALT_LABEL} ↓）`} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
+          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? withKeys("下一处改动，跨文件连续往下", "diff.hunk.next")} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
             <Icon name="chevron-down" size={15} />
           </button>
         </div>
@@ -941,7 +953,7 @@
         <Icon name="wrap-text" size={14} />
       </button>
       {#if findable}
-        <button type="button" class="icon-btn sm diff-find-btn" aria-label="在差异中查找" aria-pressed={findOpen} title={`在当前文件的差异里查找（${MODIFIER_LABEL} F）`} onclick={() => (findOpen ? closeFind() : openFind())}>
+        <button type="button" class="icon-btn sm diff-find-btn" aria-label="在差异中查找" aria-pressed={findOpen} title={withKeys("在当前文件的差异里查找", "view.find")} onclick={() => (findOpen ? closeFind() : openFind())}>
           <Icon name="search" size={14} />
         </button>
       {/if}
@@ -1072,7 +1084,7 @@
             ><Icon name="more" size={14} /></button>
             {#if onToggleViewed}
               {@const seen = viewed?.has(row.path) ?? false}
-              <label class="viewed-check" class:on={seen} class:busy={viewBusy === row.path} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看：这个文件重新展开（V 或 ${ALT_LABEL}+M）` : `标记已看：确认当前快照后折叠，跳到下一个未看文件（V 或 ${ALT_LABEL}+M）`}>
+              <label class="viewed-check" class:on={seen} class:busy={viewBusy === row.path} title={viewBusy === row.path ? "正在确认整份文件快照……" : seen ? `取消已看：这个文件重新展开（V${toggleKeys}）` : `标记已看：确认当前快照后折叠，跳到下一个未看文件（V${toggleKeys}）`}>
                 <input
                   type="checkbox"
                   checked={seen}

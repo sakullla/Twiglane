@@ -823,7 +823,7 @@
                         }}
                       />
                       {#if fileQuery}
-                        <button type="button" class="field-clear" aria-label="清空筛选" onclick={() => (fileQuery = "")}><Icon name="x" size={12} /></button>
+                        <button type="button" class="field-clear" aria-label="清除筛选" onclick={() => (fileQuery = "")}><Icon name="x" size={12} /></button>
                       {/if}
                     </div>
                   {/if}
@@ -965,7 +965,7 @@
         {:else if stash && filteredRecords.length === 0}
           <div class="stash-records-empty-filter" role="status">
             <span>没有匹配「{recordQuery.trim()}」的临时保存记录。</span>
-            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (recordQuery = "")}>清空筛选</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (recordQuery = "")}>清除筛选</button>
           </div>
         {/if}
         <div class="stash-list">

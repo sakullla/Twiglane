@@ -28,15 +28,26 @@
    ========================================================================== */
 
 :root {
-  /* 间距刻度（4px 基准，例外为 2/6 的发丝间距） */
+  /* 间距刻度（4px 基准，例外为 2/6/10 的发丝与紧凑间距）。
+     样式层的 gap / padding / margin 取值落在刻度上时一律引用这里；刻度外的字面值
+     由 tests/tokens.spec.ts 的尺寸字面值棘轮限量，只许减少、不许新增。 */
   --space-2: 2px;
   --space-4: 4px;
   --space-6: 6px;
   --space-8: 8px;
+  --space-10: 10px;
   --space-12: 12px;
   --space-16: 16px;
+  --space-20: 20px;
   --space-24: 24px;
   --space-32: 32px;
+
+  /* 图标尺寸四档：行内小图标 12、常规 14、工具按钮 16、空状态与强调 20。
+     样式层里方形图标盒（宽高相同）的尺寸引用这里，不再散写像素。 */
+  --icon-12: 12px;
+  --icon-14: 14px;
+  --icon-16: 16px;
+  --icon-20: 20px;
 
   /* 字阶与字重、行高 */
   /* 字阶 11/12/13/14/16/20，另有两档特例：
@@ -77,8 +88,8 @@
   --duration-spin: 0.7s;
   --duration-loop: 1.1s;
   --duration-shimmer: 1.4s;
+  /* 唯一缓动曲线：原 --ease-out 与它取值相同，已合并，不再另起同值别名。 */
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   /* 微交互统一过渡与轻按反馈：所有按钮、表单、标签页与卡片共用同一套节奏。 */
   --transition-colors: background-color var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
   --transition-interactive: background-color var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease), box-shadow var(--duration-fast) var(--ease), transform var(--duration-fast) var(--ease);
@@ -93,12 +104,30 @@
   --titlebar-control: 30px;
   --statusbar-height: 26px;
   --statusbar-hit: 24px;
+  /* 控件高度刻度（--control-h-N 即 N 像素）：徽标 / 小 pill / 行内按钮 / 表单控件的
+     高度都从这一组取值，样式层 height / min-height 不再散写像素；下方语义令牌与同值刻度保持一致。 */
+  --control-h-16: 16px;
+  --control-h-18: 18px;
+  --control-h-20: 20px;
+  --control-h-22: 22px;
+  --control-h-24: 24px;
+  --control-h-26: 26px;
+  --control-h-28: 28px;
+  --control-h-30: 30px;
+  --control-h-32: 32px;
+  --control-h-34: 34px;
+  --control-h-36: 36px;
+  --control-h-40: 40px;
+  --control-h-44: 44px;
   /* 常规表单/按钮/弹窗度量：按钮、输入框与下拉同高，弹窗头/体/脚共享内边距基线。 */
   --control-height: 32px;
   --control-height-sm: 26px;
   --control-height-xs: 22px;
   --menu-item-height: 30px;
   --modal-pad: 18px;
+  /* 全屏背板（弹窗、命令面板、全屏工作台）的统一模糊；浮层菜单与通知用 --blur-glass。 */
+  --backdrop-blur: blur(8px) saturate(1.2);
+  --blur-glass: blur(18px) saturate(1.35);
 
   /* 同类控件高度的单一事实源（R1 控件语言收敛）。
      分段按钮与小 pill 原先在各视图各写各的像素值（分段默认 24px、视图切换 26px；
@@ -155,12 +184,16 @@
   --active: rgba(20, 22, 36, 0.08);
   --border: #e6e7ec;
   --border-strong: #d5d7de;
-  /* 柔和控件边界：取代突兀灰框，配合表面明度差与微阴影勾勒输入与次级按钮。 */
-  --control-border: #d5d7df;
-  --control-border-hover: #b3b6c3;
+  /* 控件边界（R20）：输入框、次级按钮与可点击 bordered 行只靠这条 1px 线与所在表面区分，
+     对 --bg / --surface / --surface-2 / --surface-3 都 ≥ 3:1（WCAG 1.4.11），悬停再加深一级。 */
+  --control-border: #828592;
+  --control-border-hover: #6b6e7b;
   --fg: #15161c;
-  --fg-muted: #484b58;
-  --fg-subtle: #555866;
+  /* 文字层级：--fg（≈17:1）> --fg-dimmed（≈11:1，按 0.75 淡化标定）> --fg-muted（≈7.7:1）
+     > --fg-subtle（≈5.6:1，对最深的 --surface-3 仍 ≥ 4.5:1）。相邻两级拉开约 2:1 的落差，
+     让说明、元信息与占位文字在浅色主题下能分出层次。 */
+  --fg-muted: #4f525f;
+  --fg-subtle: #61646f;
   /* 弱化正文：已完成/已标记等非活动行的主文字（如冲突侧栏的已标记文件）。 */
   --fg-dimmed: #383a45;
   --accent: #4a51d6;
@@ -290,9 +323,9 @@
   --active: rgba(232, 234, 248, 0.1);
   --border: #23252d;
   --border-strong: #32343f;
-  /* 柔和控件边界：与深色表面自然融合，悬停时微亮响应。 */
-  --control-border: #2d2f39;
-  --control-border-hover: #454856;
+  /* 控件边界：对四级深色表面都 ≥ 3:1，悬停再提亮一级。 */
+  --control-border: #6a6d7b;
+  --control-border-hover: #8a8e9d;
   --fg: #ededf0;
   --fg-muted: #a6aab7;
   --fg-subtle: #9498a7;

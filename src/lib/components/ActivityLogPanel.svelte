@@ -486,7 +486,7 @@
               filter = "all";
               keyword = "";
             }}
-          >重置筛选</button>
+          >清除筛选</button>
         {/if}
       </div>
     {:else}

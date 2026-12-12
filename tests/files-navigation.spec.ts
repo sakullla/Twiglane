@@ -323,7 +323,7 @@ describe("改动与文件的双向导航", () => {
     await fireEvent.click(recentButton);
     const menu = await screen.findByRole("menu", { name: "最近打开的文件" });
     const items = within(menu).getAllByRole("menuitem");
-    expect(items.map((item) => item.textContent)).toEqual([expect.stringContaining("b.ts"), expect.stringContaining("a.ts"), "收起"]);
+    expect(items.map((item) => item.textContent?.trim())).toEqual([expect.stringContaining("b.ts"), expect.stringContaining("a.ts"), "收起"]);
 
     await fireEvent.click(items[1]);
     await waitFor(() => expect(screen.queryByRole("menu", { name: "最近打开的文件" })).toBeNull());

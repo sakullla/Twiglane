@@ -1843,6 +1843,82 @@ describe("应用外壳", () => {
     expect(within(reopened).getByRole("option", { name: /提交并推送/ }).getAttribute("aria-disabled")).toBe("false");
   });
 
+  it("R16：在历史视图经命令面板提交并推送、推送失败时仍有一条可见通知，回到改动后只留提交区一处", async () => {
+    mocks.commitAndPush.mockResolvedValueOnce({
+      committed: true,
+      pushed: false,
+      retryPush: true,
+      pushUnconfirmed: false,
+      oid: "abcdef1234567",
+      branch: "main",
+      summary: "已提交 abcdef1",
+      pushError: "fatal: unable to access 'https://example.com/demo.git/': Could not resolve host",
+      generation: 5,
+      snapshot: { ...snapshot, generation: 5, files: [] },
+    });
+    render(App);
+    await openRepo();
+    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
+      target: { value: "从历史视图提交并推送" },
+    });
+    const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
+    await fireEvent.click(within(nav()).getByRole("button", { name: "提交历史" }));
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(true));
+
+    const palette = await openPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /提交并推送/ }));
+    await waitFor(() => expect(mocks.commitAndPush).toHaveBeenCalledTimes(1));
+
+    // 提交区是 inert 的：失败改由一条常驻错误通知说明，主文是可读说明，原始输出在详情里。
+    const toast = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>(".toast.error");
+      expect(node, "非改动视图里推送失败必须可见").toBeTruthy();
+      return node!;
+    });
+    const text = toast.querySelector(".toast-message")?.textContent ?? "";
+    expect(text).toContain("推送失败");
+    expect(text).toContain("本地提交 abcdef1 已完成");
+    expect(text).not.toContain("Could not resolve host");
+    expect(toast.querySelector(".toast-detail")?.textContent).toContain("Could not resolve host");
+    expect(document.querySelectorAll(".toast.error"), "只有一条").toHaveLength(1);
+
+    // 回到改动：通知收起，失败只留在提交区的推送行（带重试）。
+    await fireEvent.click(within(toast).getByRole("button", { name: "回到改动" }));
+    await waitFor(() => expect(document.querySelector('.workbench-view[data-view-scope="changes"]')?.hasAttribute("inert")).toBe(false));
+    await waitFor(() => expect(document.querySelector(".toast.error")).toBeNull());
+    expect(document.querySelector("[data-push-error]")?.textContent).toContain("Could not resolve host");
+    expect(screen.getByRole("button", { name: "重试推送" })).toBeTruthy();
+  });
+
+  it("R16：批量暂存的撤销不动原先已部分暂存的文件，只取消这次才暂存的文件", async () => {
+    const allStaged: StatusSnapshot = {
+      ...snapshot,
+      generation: 5,
+      files: changes.map((file) => ({ ...file, staged: file.staged === "none" ? "modified" : file.staged, unstaged: "none", untracked: false })),
+    };
+    mocks.stageFiles.mockResolvedValue(allStaged);
+    mocks.unstageFiles.mockResolvedValue({ ...snapshot, generation: 6 });
+    render(App);
+    await openRepo();
+    const palette = await openPalette();
+    await fireEvent.click(within(palette).getByRole("option", { name: /^全部暂存/ }));
+    await waitFor(() => expect(mocks.stageFiles).toHaveBeenCalled());
+    const staged = mocks.stageFiles.mock.calls.flatMap((call) => call[1] as string[]);
+    expect(staged).toContain("src/app.css");
+
+    const toast = await waitFor(() => {
+      const node = [...document.querySelectorAll<HTMLElement>(".toast")].find((item) => item.textContent?.includes("已暂存"));
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    expect(toast.querySelector(".toast-message")?.textContent).toContain("1 个原先已有部分暂存");
+    await fireEvent.click(within(toast).getByRole("button", { name: "撤销" }));
+    await waitFor(() => expect(mocks.unstageFiles).toHaveBeenCalled());
+    const unstaged = mocks.unstageFiles.mock.calls.flatMap((call) => call[1] as string[]);
+    expect(unstaged, "部分暂存的文件保留原有暂存").not.toContain("src/app.css");
+    expect(new Set(unstaged)).toEqual(new Set(staged.filter((path) => path !== "src/app.css")));
+  });
+
   it("主题三态：跟随系统解析成 light/dark 而不是 system，并随系统设置变化", async () => {
     const system = stubSystemDark(false);
     render(App);

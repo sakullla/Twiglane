@@ -4335,7 +4335,65 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
     await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
     await fireEvent.click(screen.getByRole("menuitem", { name: "用外部对比工具查看" }));
-    expect(onOpenExternalDiff).toHaveBeenCalledWith({ path: "notes.txt", oldPath: null, oldRev: row.parents[0], newRev: row.oid });
+    expect(onOpenExternalDiff).toHaveBeenCalledWith({ path: "notes.txt", oldPath: null, oldRev: row.parents[0], newRev: row.oid, toolId: null });
+  });
+
+  describe("R11：历史详情外部对比入口与其他入口一致（工具名、用…对比、未配置置灰）", () => {
+    const empty = () => ({ presetId: null, executable: "", args: [] });
+    const configWith = (tools: Array<{ id: string; name: string; executable: string }>) => ({
+      editor: empty(),
+      terminal: empty(),
+      diffTool: empty(),
+      mergeTool: empty(),
+      tools: tools.map((tool) => ({ ...tool, kind: "diffTool" as const, presetId: null, args: [] })),
+      defaults: tools.length > 0 ? { diffTool: tools[0].id } : {},
+      repoDefaults: {},
+    });
+
+    it("主项显示默认工具名，「用…对比」子菜单透传 toolId", async () => {
+      const onOpenExternalDiff = vi.fn();
+      const { row } = setup({
+        onOpenExternalDiff,
+        externalTools: {
+          repoKey: "/repo",
+          config: configWith([
+            { id: "bc", name: "Beyond Compare", executable: "C:/BCompare.exe" },
+            { id: "meld", name: "Meld", executable: "C:/Meld.exe" },
+          ]),
+        },
+      });
+      await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
+      await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
+      await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "用 Beyond Compare 对比" }));
+      expect(onOpenExternalDiff).toHaveBeenLastCalledWith({
+        path: "notes.txt",
+        oldPath: null,
+        oldRev: row.parents[0],
+        newRev: row.oid,
+        toolId: null,
+      });
+
+      await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
+      await pickMenuItem(rootMenu(), "用…对比", "Meld");
+      expect(onOpenExternalDiff).toHaveBeenLastCalledWith(
+        expect.objectContaining({ path: "notes.txt", oldRev: row.parents[0], newRev: row.oid, toolId: "meld" }),
+      );
+    });
+
+    it("未配置对比工具时入口置灰并说明原因，可直达外部工具设置", async () => {
+      const onOpenExternalDiff = vi.fn();
+      const onOpenSettings = vi.fn();
+      setup({ onOpenExternalDiff, externalTools: { repoKey: "/repo", config: configWith([]), onOpenSettings } });
+      await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
+      await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
+      const item = within(rootMenu()).getByRole("menuitem", { name: /外部对比工具/ });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      expect(rootMenu().textContent).toContain("未配置");
+      await fireEvent.click(item);
+      expect(onOpenExternalDiff).not.toHaveBeenCalled();
+      await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "外部工具设置…" }));
+      expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("新增文件只有一侧时外部对比不可用并说明原因", async () => {

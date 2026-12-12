@@ -379,6 +379,10 @@ describe("逐处处理冲突", () => {
     const button = document.querySelector<HTMLButtonElement>("[data-external-merge-tool]")!;
     // 仓库默认优先于全局默认。
     expect(button.textContent).toContain("用 IntelliJ IDEA 合并");
+    // 窄窗口只留图标（.cr-ext-label 隐藏）：可访问名称与完整文案一致，悬停提示仍带工具名。
+    expect(button.getAttribute("aria-label")).toBe("用 IntelliJ IDEA 合并");
+    expect(button.querySelector(".cr-ext-label")?.textContent).toBe("用 IntelliJ IDEA 合并");
+    expect(button.title).toContain("IntelliJ IDEA");
     await fireEvent.click(button);
     expect(onOpenExternalMerge).toHaveBeenLastCalledWith(null);
     await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
@@ -392,6 +396,7 @@ describe("逐处处理冲突", () => {
     const greyed = document.querySelector<HTMLButtonElement>("[data-external-merge-tool]")!;
     expect(greyed.disabled).toBe(true);
     expect(greyed.title).toBe("未配置外部合并工具");
+    expect(greyed.getAttribute("aria-label")).toBe("外部 Merge 工具");
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tool-settings]")!);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });

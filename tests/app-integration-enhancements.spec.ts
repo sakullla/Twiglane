@@ -58,6 +58,7 @@ vi.mock("../src/lib/api", () => ({
 import App from "../src/App.svelte";
 import FileTree from "../src/lib/components/FileTree.svelte";
 import TitleBar from "../src/lib/components/TitleBar.svelte";
+import { pickMenuItem, rootMenu } from "./helpers/menu";
 
 const LOCAL_REPO = "C:/work/demo";
 const REMOTE_REPO = "ssh://prod-host/srv/app";
@@ -1139,6 +1140,68 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
         repoPath: LOCAL_REPO,
         relativePath: null,
       }),
+    );
+  });
+
+  it("R11/R14：历史详情文件行的外部对比显示工具名，「用…对比」选中的工具与两个版本一并交给 openExternalTool", async () => {
+    const readSettings = mocks.api.getSettings as unknown as () => Promise<{ externalTools: { tools: unknown[] } & Record<string, unknown> } & Record<string, unknown>>;
+    const settings = await readSettings();
+    mocks.api.getSettings.mockResolvedValue({
+      ...settings,
+      externalTools: {
+        ...settings.externalTools,
+        tools: [
+          ...settings.externalTools.tools,
+          { id: "meld", kind: "diffTool", name: "Meld", executable: "C:/Tools/Meld.exe", args: ["{old}", "{new}"] },
+        ],
+      },
+    });
+    mocks.api.getSettings.mockClear();
+    const historyCommit = { oid: HEAD_OID, parents: [PARENT_OID], summary: "最新提交", authorName: "Ada", authorEmail: "ada@example.com", authoredAt: 1_700_000_000, labels: [] };
+    mocks.api.commitDetail.mockResolvedValue({
+      generation: 4,
+      commit: historyCommit,
+      body: "",
+      root: false,
+      merge: false,
+      selectedParent: PARENT_OID,
+      files: [{ path: "src/app.ts", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    });
+    mocks.api.commitFileDiff.mockResolvedValue(makeDiff("src/app.ts"));
+
+    await openLocalRepo();
+    const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
+    await fireEvent.click(within(nav()).getByRole("button", { name: "提交历史" }));
+    const row = await waitFor(
+      () => {
+        const node = document.querySelector<HTMLElement>(".history-files .file-row");
+        expect(node).toBeTruthy();
+        return node!;
+      },
+      { timeout: 5000 },
+    );
+
+    // 未选具体工具时不带 toolId：后端按「仓库默认 → 全局默认」解析。
+    mocks.api.openExternalTool.mockClear();
+    await fireEvent.contextMenu(row, { clientX: 30, clientY: 30 });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "用 Beyond Compare 对比" }));
+    await waitFor(() =>
+      expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith({
+        kind: "diffTool",
+        repoPath: LOCAL_REPO,
+        relativePath: "src/app.ts",
+        originalPath: null,
+        oldRev: PARENT_OID,
+        newRev: HEAD_OID,
+      }),
+    );
+
+    await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!, { clientX: 30, clientY: 30 });
+    await pickMenuItem(rootMenu(), "用…对比", "Meld");
+    await waitFor(() =>
+      expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith(
+        expect.objectContaining({ kind: "diffTool", relativePath: "src/app.ts", oldRev: PARENT_OID, newRev: HEAD_OID, toolId: "meld" }),
+      ),
     );
   });
 });

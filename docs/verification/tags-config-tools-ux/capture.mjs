@@ -1,7 +1,9 @@
 // T13 集成截图：用 Chrome DevTools Protocol 打开 mock 预览（npm run preview:ui），
 // 按 1280×840 与 900×600、深浅两种主题截取标签视图、矮窗口历史、通知队列与身份提示、设置分区（Git 配置 / 身份档案 / 外部工具）、
 // 标题栏「打开方式」多工具菜单与「最近放弃」，并记录页面级横向溢出与关键元素的量测。
-// 用法：先 `npm run preview:ui`，再 `node docs/verification/tags-config-tools-ux/capture.mjs [--base http://127.0.0.1:1430] [--out <目录>]`
+// 以及 Git 配置「全部配置」只读视图、合并弹窗（配置区矮窗口折叠与冲突处理）。
+// 用法：先 `npm run preview:ui`，再 `node docs/verification/tags-config-tools-ux/capture.mjs [--base http://127.0.0.1:1430] [--out <目录>] [--only a,b]`
+// --only 只重拍指定场景，metrics.json 中其余场景的记录保留。
 // 只证明浏览器 + mock 数据下的外观与可达性，不代表真实 Git、桌面 WebView 或平台行为。
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -12,6 +14,7 @@ import { fileURLToPath } from "node:url";
 const args = process.argv.slice(2);
 const base = args.includes("--base") ? args[args.indexOf("--base") + 1] : "http://127.0.0.1:1430";
 const outDir = args.includes("--out") ? path.resolve(args[args.indexOf("--out") + 1]) : path.dirname(fileURLToPath(import.meta.url));
+const only = args.includes("--only") ? new Set(args[args.indexOf("--only") + 1].split(",")) : null;
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -186,6 +189,96 @@ const SCENARIOS = [
     },
   },
   {
+    name: "settings-git-config-all",
+    url: "/",
+    async run(page) {
+      await openRepo(page);
+      await openPaletteCommand(page, "Git 配置…");
+      await page.until("Boolean(document.querySelector('[data-settings-section=\"git-config\"]:not([hidden]) [data-git-config-view=\"all\"]'))", "全部配置页签");
+      await page.click('[data-settings-section="git-config"] [data-git-config-view="all"]');
+      // R8：只读列出全部键值，凭据类值脱敏为 ••••。
+      await page.until("Boolean(document.querySelector('[data-git-config-all] [data-git-config-all-key=\"credential.helper\"]'))", "全部配置列表");
+      return page.evaluate(`(() => {
+        const rows = [...document.querySelectorAll('[data-git-config-all-key]')];
+        const redacted = rows.filter((row) => row.hasAttribute('data-redacted'));
+        return {
+          allRows: rows.length,
+          redactedKeys: redacted.map((row) => row.dataset.gitConfigAllKey),
+          redactedShowsMask: redacted.every((row) => row.textContent.includes('••••')),
+          editableInputs: document.querySelectorAll('[data-git-config-all] input:not([aria-label="筛选全部配置"]), [data-git-config-all] textarea').length,
+        };
+      })()`);
+    },
+  },
+  {
+    name: "merge-setup",
+    url: "/",
+    async run(page) {
+      await openRepo(page);
+      await openPaletteCommand(page, "分支合并");
+      await page.until("Boolean(document.querySelector('[role=dialog] #merge-setup-host'))", "合并弹窗");
+      // 等入场动画结束、预检完成：底栏主操作出现在视口内。
+      await page.until(`(() => { const b = [...document.querySelectorAll('[role=dialog] button')].find((n) => n.textContent.includes('开始合并')); if (!b) return false; const r = b.getBoundingClientRect(); return r.height > 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth; })()`, "合并主操作可见");
+      await pause(400);
+      // R19：高度 ≤720px 时配置区折叠为摘要条（隐藏 ms-top），其余尺寸照常展开。
+      return page.evaluate(`(() => {
+        const dialog = document.querySelector('[role=dialog]');
+        const host = dialog.querySelector('#merge-setup-host');
+        const top = host.querySelector('.ms-top');
+        const rect = dialog.getBoundingClientRect();
+        const inView = (node) => { if (!node) return false; const r = node.getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth; };
+        const byText = (text) => [...dialog.querySelectorAll('button')].find((b) => b.textContent.includes(text));
+        return {
+          viewportHeight: window.innerHeight,
+          setupSummary: Boolean(dialog.querySelector('[data-merge-setup-summary]')),
+          setupCollapsed: host.hasAttribute('data-setup-collapsed'),
+          setupTopVisible: Boolean(top) && top.getBoundingClientRect().height > 0,
+          dialogFits: rect.top >= 0 && rect.bottom <= window.innerHeight + 1,
+          startMergeVisible: inView(byText('开始合并')),
+          // 折叠时「修改配置」可见可点，展开时配置区本身可见。
+          setupReachable: host.hasAttribute('data-setup-collapsed') ? inView(byText('修改配置')) : inView(top),
+        };
+      })()`);
+    },
+  },
+  {
+    name: "merge-conflict",
+    url: "/?merge=conflict&tools=multi",
+    async run(page) {
+      await openRepo(page);
+      await openPaletteCommand(page, "分支合并");
+      await page.until("Boolean(document.querySelector('[role=dialog] [aria-label=\"冲突文件列表\"]'))", "冲突处理");
+      await pause(600);
+      return page.evaluate(`(() => {
+        const dialog = document.querySelector('[role=dialog]');
+        const rect = dialog.getBoundingClientRect();
+        const sidebar = dialog.querySelector('[aria-label="冲突文件列表"]');
+        const buttons = [...dialog.querySelectorAll('button')].filter((b) => {
+          const r = b.getBoundingClientRect();
+          return r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight;
+        });
+        // 工具条与底栏里被裁到可见范围外的控件（页面级横向溢出为 0 并不代表内部没有裁切）。
+        const clipped = (selector) => {
+          const bar = dialog.querySelector(selector);
+          if (!bar) return null;
+          const box = bar.getBoundingClientRect();
+          return [...bar.querySelectorAll('button, label, input')]
+            .filter((node) => node.getBoundingClientRect().width > 0)
+            .filter((node) => { const r = node.getBoundingClientRect(); return r.right > Math.min(box.right, rect.right) + 1 || r.left < box.left - 1; })
+            .map((node) => (node.getAttribute('aria-label') || node.textContent || node.className || '').replace(/\\s+/g, ' ').trim());
+        };
+        return {
+          viewportHeight: window.innerHeight,
+          dialogFits: rect.top >= 0 && rect.bottom <= window.innerHeight + 1,
+          toolbarClipped: clipped('.cr-toolbar'),
+          footClipped: clipped('.cr-foot') ?? clipped('.mp-foot'),
+          conflictFiles: sidebar ? sidebar.querySelectorAll('button, [role=option], li').length : 0,
+          visibleButtonLabels: buttons.map((b) => (b.getAttribute('aria-label') || b.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).slice(0, 24),
+        };
+      })()`);
+    },
+  },
+  {
     name: "settings-identity",
     url: "/",
     async run(page) {
@@ -257,6 +350,7 @@ async function main() {
     for (const theme of THEMES) {
       for (const size of SIZES) {
         for (const scenario of SCENARIOS) {
+          if (only && !only.has(scenario.name)) continue;
           const file = `${scenario.name}-${theme}-${size.name}.png`;
           const { browserContextId } = await cdp.send("Target.createBrowserContext");
           const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", browserContextId });
@@ -283,7 +377,18 @@ async function main() {
         }
       }
     }
-    fs.writeFileSync(path.join(outDir, "metrics.json"), `${JSON.stringify(report, null, 2)}\n`);
+    let merged = report;
+    const metricsPath = path.join(outDir, "metrics.json");
+    if (only && fs.existsSync(metricsPath)) {
+      const previous = JSON.parse(fs.readFileSync(metricsPath, "utf8"));
+      const order = SCENARIOS.map((scenario) => scenario.name);
+      merged = [...previous.filter((entry) => !only.has(entry.scenario)), ...report].sort(
+        (a, b) => THEMES.indexOf(a.theme) - THEMES.indexOf(b.theme)
+          || SIZES.findIndex((s) => s.name === a.size) - SIZES.findIndex((s) => s.name === b.size)
+          || order.indexOf(a.scenario) - order.indexOf(b.scenario),
+      );
+    }
+    fs.writeFileSync(metricsPath, `${JSON.stringify(merged, null, 2)}\n`);
     console.log(JSON.stringify(report.map(({ scenario, theme, size, ok, horizontalOverflow, error }) => ({ scenario, theme, size, ok, horizontalOverflow, error })), null, 1));
     cdp.socket.close();
   } finally {

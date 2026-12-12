@@ -32,7 +32,8 @@
   import type { CommitLineTotals } from "../history";
   import { bucketByDirectory, filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
-  import { copyCommitFlatItems, copyCommitSubmenu, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
+  import { copyCommitFlatItems, copyCommitSubmenu, externalToolMenuEntries, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
+  import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext } from "../external-tools";
   import type {
     BisectState,
     CommitDetail,
@@ -144,9 +145,17 @@
     onCreateBranchFrom?: (request: { oid: string; label: string; tag: string; worktree: boolean }) => void;
     /**
      * R14 历史详情文件行「用外部对比工具查看」：oldRev 为父提交，newRev 为本提交（都是完整 oid）。
-     * 由外壳转给外部对比工具；不传时不显示入口。
+     * 由外壳转给外部对比工具；不传时不显示入口。toolId 为 null 时按「仓库默认 → 全局默认」解析。
      */
-    onOpenExternalDiff?: (request: { path: string; oldPath: string | null; oldRev: string; newRev: string }) => void;
+    onOpenExternalDiff?: (request: {
+      path: string;
+      oldPath: string | null;
+      oldRev: string;
+      newRev: string;
+      toolId?: string | null;
+    }) => void;
+    /** R11 外部工具上下文：菜单显示工具名与「用…对比」子菜单，未配置时置灰并可直达设置。 */
+    externalTools?: ExternalToolContext | null;
     /** R4 提交右键「创建 fixup! / squash! 提交」：填入提交草稿首行并切回改动视图。 */
     onFixupCommit?: (commit: HistoryCommit, kind: "fixup!" | "squash!") => void;
     /** R7 提交右键「导出为 .patch 补丁…」。 */
@@ -284,6 +293,7 @@
     onRevealTag,
     onCreateBranchFrom,
     onOpenExternalDiff,
+    externalTools = null,
     onFixupCommit,
     onExportPatch,
     onCompareCommits,
@@ -943,22 +953,31 @@
       }
       if (onOpenExternalDiff) {
         const remoteRepo = isRemoteRepositoryKey(opened.summary.path);
-        contextGroup.push({
-          id: "external-diff",
-          label: "用外部对比工具查看",
-          icon: "git-compare",
-          disabledReason: remoteRepo
-            ? "SSH 远端仓库无法启动本机外部工具"
-            : context.root || !context.parentOid
-              ? "首个提交没有父提交，没有可对比的旧版本"
-              : file.status === "added" || file.status === "deleted"
-                ? "新增或删除的文件只有一侧，没有可对比的另一版本"
-                : undefined,
-          run: () => {
-            if (!context.parentOid) return;
-            onOpenExternalDiff?.({ path: relative, oldPath: file.originalPath ?? null, oldRev: context.parentOid, newRev: context.commit.oid });
-          },
-        });
+        contextGroup.push(
+          ...externalToolMenuEntries(externalTools, {
+            kind: "diffTool",
+            id: "external-diff",
+            icon: "git-compare",
+            fallbackLabel: "用外部对比工具查看",
+            disabledReason: remoteRepo
+              ? EXTERNAL_TOOL_REMOTE_REASON
+              : context.root || !context.parentOid
+                ? "首个提交没有父提交，没有可对比的旧版本"
+                : file.status === "added" || file.status === "deleted"
+                  ? "新增或删除的文件只有一侧，没有可对比的另一版本"
+                  : null,
+            run: (toolId) => {
+              if (!context.parentOid) return;
+              onOpenExternalDiff?.({
+                path: relative,
+                oldPath: file.originalPath ?? null,
+                oldRev: context.parentOid,
+                newRev: context.commit.oid,
+                toolId,
+              });
+            },
+          }),
+        );
       }
       if (onCompareCommitWorktree) {
         const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");

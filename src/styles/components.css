@@ -2670,6 +2670,9 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 @media (max-width: 1100px) {
   .mp-body { grid-template-columns: 210px minmax(0, 1fr); }
   .cr-next, .cr-foot:has(.cr-nav) .cr-foot-note { display: none; }
+  /* 外部合并按钮带工具名（「用 KDiff3 合并」）较长：窄窗只留图标，名称在 aria-label 与悬停提示里，
+     否则工具条末尾的「快捷键」「更多冲突操作」会被挤出可见区（900×600 截图核对）。 */
+  .cr-ext-label { display: none; }
   /* 这一段都是不收缩的按钮，限宽只会让它们压到后面的说明框：改由说明框和原因文字让位。 */
   .mp-foot-file:has(.cr-nav) { max-width: none; }
   /* 窄栏一行放不下全部图例：「两侧相同」没有底色，先收掉它，避免表头多占一行。 */

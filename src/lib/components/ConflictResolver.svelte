@@ -1078,11 +1078,12 @@
         type="button"
         class="btn btn-ghost btn-sm"
         data-external-merge-tool
+        aria-label={externalMergeLabel}
         disabled={disabled || Boolean(externalMergeReason)}
         title={disabled ? BUSY_REASON : (externalMergeReason ?? (mergeTool ? `在 ${toolLabelWithVersion(mergeTool)} 中解决此冲突文件` : "在外部 Merge 工具中解决此冲突文件"))}
         onclick={() => onOpenExternalMerge?.(null)}
       >
-        <Icon name="external-link" size={13} /><span>{externalMergeLabel}</span>
+        <Icon name="external-link" size={13} /><span class="cr-ext-label">{externalMergeLabel}</span>
       </button>
       {#if showMergeSettings}
         <button

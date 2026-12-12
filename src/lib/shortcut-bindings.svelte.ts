@@ -87,6 +87,18 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
   "external.openEditor": "Mod+Shift+E",
 });
 
+/**
+ * 升级后才加入的出厂默认键：老用户可能早已把同一键位绑给了别的命令（升级前它没被占用，属于合法绑定）。
+ * 加载时与已保存的用户绑定冲突则由用户绑定胜出，这条新默认键让位（记为显式清除，设置页可见并可恢复默认）。
+ */
+export const LATE_DEFAULT_COMMAND_IDS: ReadonlySet<string> = new Set([
+  "sync.fetch",
+  "task.stash",
+  "stage.all",
+  "branch.create",
+  "external.openEditor",
+]);
+
 const MODIFIER_ONLY_KEYS = new Set([
   "control",
   "ctrl",
@@ -584,11 +596,13 @@ export function loadShortcutOverrides(
   // 迭代收敛：若某条自定义绑定因冲突被拒绝，该命令会回退到其默认绑定；
   // 下一轮重新用所有未清除、未留在 pending 的默认绑定占位，消除任意长度的冲突链，
   // 保证最终生效映射（默认值 + 自定义覆盖）绝不出现一绑定多命令。
+  // 升级后新增的默认键不参与预占：与它冲突的用户绑定照常保留，新默认键在收敛后让位。
+  let claimed = new Map<string, string>();
   while (true) {
-    const claimed = new Map<string, string>();
+    claimed = new Map<string, string>();
     const pendingIds = new Set<string>(pendingAssigns.map(([id]) => id));
     for (const [id, binding] of Object.entries(DEFAULT_SHORTCUT_BINDINGS)) {
-      if (!clearedIds.has(id) && !pendingIds.has(id)) {
+      if (!clearedIds.has(id) && !pendingIds.has(id) && !LATE_DEFAULT_COMMAND_IDS.has(id)) {
         claimed.set(binding, id);
       }
     }
@@ -608,6 +622,19 @@ export function loadShortcutOverrides(
 
   for (const [id, binding] of pendingAssigns) {
     pruneOverride(sanitized, id, binding);
+  }
+
+  const finalPendingIds = new Set<string>(pendingAssigns.map(([id]) => id));
+  for (const id of LATE_DEFAULT_COMMAND_IDS) {
+    if (clearedIds.has(id) || finalPendingIds.has(id)) continue;
+    const fallback = DEFAULT_SHORTCUT_BINDINGS[id];
+    if (!fallback) continue;
+    const owner = claimed.get(fallback);
+    if (owner !== undefined && owner !== id) {
+      pruneOverride(sanitized, id, null);
+    } else {
+      claimed.set(fallback, id);
+    }
   }
 
   overridesState = sanitized;

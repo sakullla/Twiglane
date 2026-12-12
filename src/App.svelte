@@ -1933,6 +1933,30 @@
     if (opened) void refreshActivityErrorCount(opened.summary.path);
   }
 
+  /**
+   * 推送失败平时只在提交区的推送行说明（R16 只展示一处）。但提交区在改动视图里，
+   * 从历史、文件、标签或审查视图经命令面板触发「提交并推送」时它是 inert 的：这时改由一条常驻通知说明，
+   * 原始输出收进详情，并提供回到改动视图的入口；回到改动视图或失败消失后通知收起，仍只有一处。
+   */
+  const PUSH_FAILURE_TOAST_KEY = "push-failure";
+  function surfacePushFailureOffChanges(message: string, detail: string | null) {
+    if (workspaceView === "changes") return;
+    toasts.dismissKey(PUSH_FAILURE_TOAST_KEY);
+    toasts.push({
+      tone: "error",
+      message,
+      detail,
+      dedupeKey: PUSH_FAILURE_TOAST_KEY,
+      actions: [{ label: "回到改动", primary: true, run: () => runCommand("view.changes") }],
+    });
+  }
+
+  $effect(() => {
+    if (workspaceView === "changes" || !visiblePushFailure) {
+      untrack(() => toasts.dismissKey(PUSH_FAILURE_TOAST_KEY));
+    }
+  });
+
   /** 审查链接失败：路径类错误先说原因与恢复动作，原始诊断收进详情；其他错误走通用提示。 */
   function showClioraLinkError(error: unknown) {
     const failure = normalizeError(error);
@@ -2032,16 +2056,25 @@
     ];
   }
 
-  function showStageUndo(repo: string, paths: string[]) {
+  /**
+   * before 是入队前的文件快照：原先已经有暂存内容（部分暂存）的文件不进入撤销范围——
+   * 整文件取消暂存会把它们原来逐块暂存的选择一并丢掉，撤销就不再是「回到操作前」。
+   */
+  function showStageUndo(repo: string, paths: string[], before: readonly FileChange[]) {
     if (paths.length < 2) return;
+    const prior = new Map(before.map((file) => [file.path, file.staged]));
+    const kept = paths.filter((path) => (prior.get(path) ?? "none") !== "none");
+    const undoPaths = paths.filter((path) => !kept.includes(path));
     if (stageUndo) toasts.dismiss(stageUndo.id);
     const id = toasts.push({
       tone: "success",
-      message: `已暂存 ${paths.length} 个文件`,
+      message: kept.length > 0
+        ? `已暂存 ${paths.length} 个文件。其中 ${kept.length} 个原先已有部分暂存，${undoPaths.length > 0 ? "撤销时保持原样" : "无法撤销到操作前的暂存状态"}`
+        : `已暂存 ${paths.length} 个文件`,
       dedupeKey: "stage-undo",
-      actions: stageUndoActions(repo, paths),
+      actions: undoPaths.length > 0 ? stageUndoActions(repo, undoPaths) : [],
     });
-    stageUndo = { id, repo, paths };
+    stageUndo = undoPaths.length > 0 ? { id, repo, paths: undoPaths } : null;
   }
 
   $effect(() => {
@@ -5043,10 +5076,11 @@
     const current = opened;
     if (!current || paths.length === 0) return;
     if (!stageAccepting()) return;
+    const before = opened?.snapshot.files ?? current.snapshot.files;
     const result = await stageQueue.stage(paths);
     if (result.ok && result.snapshot && opened?.summary.path === current.summary.path) {
       live = paths.length === 1 ? `已暂存 ${paths[0]}` : `已暂存 ${paths.length} 个文件`;
-      showStageUndo(current.summary.path, result.paths);
+      showStageUndo(current.summary.path, result.paths, before);
     }
   }
 
@@ -5131,7 +5165,7 @@
         banner = summary;
       } else {
         banner = null;
-        if (kind === "stage" && done > 1) showStageUndo(current.summary.path, [...paths]);
+        if (kind === "stage" && done > 1) showStageUndo(current.summary.path, [...paths], current.snapshot.files);
       }
       live = summary;
     } finally {
@@ -5451,19 +5485,25 @@
         banner = null;
         live = result.summary;
       } else {
+        const pushNext = result.pushUnconfirmed
+          ? `${commitLabel} ${shortOid(result.oid)} 已完成。推送结果待确认，请重连核对。`
+          : result.retryPush
+            ? `${commitLabel} ${shortOid(result.oid)} 已完成，重试只推送，不会再次提交。`
+            : `${commitLabel} ${shortOid(result.oid)} 已完成。`;
         pushFailure = describeFailure(
           { code: "push_failed", message: result.pushError ?? "推送没有完成。" },
           "推送",
-          result.pushUnconfirmed
-            ? `${commitLabel} ${shortOid(result.oid)} 已完成。推送结果待确认，请重连核对。`
-            : result.retryPush
-              ? `${commitLabel} ${shortOid(result.oid)} 已完成，重试只推送，不会再次提交。`
-              : `${commitLabel} ${shortOid(result.oid)} 已完成。`,
+          pushNext,
         );
         // 推送失败只在提交区的推送行里说明一次（带「重试推送」与展开全文），不再同时弹一条通知。
+        // 提交区不可见（从历史、文件等视图经命令面板触发）时改由一条通知说明，回到改动视图后收起。
         phaseNote = null;
         banner = null;
         live = pushFailure;
+        surfacePushFailureOffChanges(
+          describeFailure({ code: "push_failed", message: "推送没有完成。" }, "推送", pushNext),
+          result.pushError ?? null,
+        );
         void refreshActivityErrorCount(current.summary.path);
       }
       void probeMerge();
@@ -5520,14 +5560,17 @@
           remotePushFailure = { head: current.snapshot.branch.headOid, branch: current.snapshot.branch.name };
         }
         phaseNote = null;
-        pushFailure = handleMutationError(
-          error,
-          "推送",
-          normalizeError(error).code === "write_pending"
-            ? "请重连核对当前推送回执。"
-            : `${remote ? "远端提交" : "本地提交"}已保留；可以继续重试推送，不会再次提交。`,
-          { quiet: true },
-        ).message;
+        const retryNext = normalizeError(error).code === "write_pending"
+          ? "请重连核对当前推送回执。"
+          : `${remote ? "远端提交" : "本地提交"}已保留；可以继续重试推送，不会再次提交。`;
+        pushFailure = handleMutationError(error, "推送", retryNext, { quiet: true }).message;
+        if (workspaceView !== "changes") {
+          const split = splitFailureDetail(normalizeError(error));
+          surfacePushFailureOffChanges(
+            describeFailure({ ...normalizeError(error), message: split.message }, "推送", retryNext),
+            split.detail,
+          );
+        }
       }
     } finally {
       pending = null;
@@ -9332,7 +9375,9 @@
                       originalPath: request.oldPath,
                       oldRev: request.oldRev,
                       newRev: request.newRev,
+                      toolId: request.toolId ?? null,
                     })}
+                  externalTools={externalToolContext}
                   onFixupCommit={(commit, kind) => {
                     showChanges();
                     onDraftInput(applyFixupPrefix(draft, kind, commit.summary));

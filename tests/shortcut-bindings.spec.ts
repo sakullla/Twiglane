@@ -392,4 +392,64 @@ describe("默认快捷键补齐（T13 / R18）", () => {
     // 不占用 Mod+Shift+A：列表里的 Ctrl/⌘+A 全选不区分 Shift。
     expect(Object.values(DEFAULT_SHORTCUT_BINDINGS)).not.toContain("Mod+Shift+A");
   });
+
+  it("升级前已保存的用户绑定与新增默认键冲突时用户绑定胜出，新默认键让位为已清除", () => {
+    const assertUniqueEffective = () => {
+      const bindings = Object.values(allEffectiveBindings());
+      expect(new Set(bindings).size).toBe(bindings.length);
+    };
+
+    // 老用户把 view.refresh 设成了升级前空闲的 Alt+F
+    expect(loadShortcutOverrides({ "view.refresh": "Alt+F" })).toEqual({
+      "view.refresh": "Alt+F",
+      "sync.fetch": null,
+    });
+    expect(effectiveBinding("view.refresh")).toBe("Alt+F");
+    expect(effectiveBinding("sync.fetch")).toBeNull();
+    expect(matchShortcutCommand({ key: "f", code: "KeyF", altKey: true })).toBe("view.refresh");
+    assertUniqueEffective();
+
+    // 默认无快捷键的命令占用新默认键（含 Mod+Shift+E）同样保留，多条同时让位
+    expect(
+      loadShortcutOverrides({
+        "task.bisect": "Alt+S",
+        "view.refresh": "Alt+N",
+        "rail.toggle": "Mod+Shift+E",
+        "palette.open": "Alt+A",
+      }),
+    ).toEqual({
+      "task.bisect": "Alt+S",
+      "view.refresh": "Alt+N",
+      "rail.toggle": "Mod+Shift+E",
+      "palette.open": "Alt+A",
+      "task.stash": null,
+      "branch.create": null,
+      "external.openEditor": null,
+      "stage.all": null,
+    });
+    expect(effectiveBinding("task.bisect")).toBe("Alt+S");
+    expect(effectiveBinding("external.openEditor")).toBeNull();
+    expect(effectiveBinding("sync.fetch")).toBe("Alt+F");
+    assertUniqueEffective();
+
+    // 用户自定义了新默认命令本身，或显式清除了它，都按用户设置；没有冲突时新默认键照常生效
+    expect(loadShortcutOverrides({ "sync.fetch": "Mod+Shift+G", "view.refresh": "Alt+F" })).toEqual({
+      "sync.fetch": "Mod+Shift+G",
+      "view.refresh": "Alt+F",
+    });
+    expect(loadShortcutOverrides({ "stage.all": null })).toEqual({ "stage.all": null });
+    expect(loadShortcutOverrides({ "view.refresh": "Mod+Shift+G" })).toEqual({ "view.refresh": "Mod+Shift+G" });
+    expect(effectiveBinding("sync.fetch")).toBe("Alt+F");
+
+    // 用户绑定本身因与原有默认键冲突被丢弃时，新默认键不受影响
+    expect(loadShortcutOverrides({ "view.refresh": "Mod+K" })).toEqual({});
+    expect(effectiveBinding("palette.open")).toBe("Mod+K");
+    assertUniqueEffective();
+
+    // 让位后可在设置中恢复默认：恢复时清除占用者，回到出厂键位
+    loadShortcutOverrides({ "view.refresh": "Alt+F" });
+    expect(resetShortcutBinding("sync.fetch")).toEqual({ "view.refresh": null });
+    expect(effectiveBinding("sync.fetch")).toBe("Alt+F");
+    assertUniqueEffective();
+  });
 });

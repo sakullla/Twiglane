@@ -1,0 +1,402 @@
+[
+  {
+    "scenario": "tags-view",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "tags-view-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tagRows": 13
+  },
+  {
+    "scenario": "history-short-window",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "history-short-window-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "viewportHeight": 840,
+    "commitHeadHeight": 130,
+    "historyRows": 28
+  },
+  {
+    "scenario": "toast-queue-identity",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "toast-queue-identity-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 2,
+    "toastTexts": [
+      "本仓库还没有设置提交邮箱，要应用身份「工作」吗？",
+      "已暂存 8 个文件"
+    ]
+  },
+  {
+    "scenario": "settings-git-config",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "settings-git-config-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "groups": 6,
+    "keys": 20
+  },
+  {
+    "scenario": "settings-identity",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "settings-identity-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "text": "身份档案\n\n保存常用的提交身份，按远程主机或路径匹配仓库；打开仓库时只提示，不会自动写入。\n\n工作\n林知远 <dev@twiglane.local>· 签名格式"
+  },
+  {
+    "scenario": "settings-external-tools",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "settings-external-tools-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tools": 5
+  },
+  {
+    "scenario": "open-with-menu",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "open-with-menu-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "items": [
+      "提交身份：林知远 <dev@twiglane.local> · 本仓库",
+      "在 Cursor 中打开仓库",
+      "用…打开",
+      "在 Windows Terminal 中打开仓库",
+      "用…打开终端",
+      "设为本仓库默认",
+      "在资源管理器中显示",
+      "忽略规则…",
+      "最近放弃…",
+      "复制仓库路径",
+      "VS Code 1.107",
+      "Cursor（默认）",
+      "外部工具设置…"
+    ]
+  },
+  {
+    "scenario": "discard-backups",
+    "theme": "dark",
+    "size": "1280x840",
+    "file": "discard-backups-dark-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "dialog": "最近放弃"
+  },
+  {
+    "scenario": "tags-view",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "tags-view-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tagRows": 11
+  },
+  {
+    "scenario": "history-short-window",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "history-short-window-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "viewportHeight": 600,
+    "commitHeadHeight": 71,
+    "historyRows": 23
+  },
+  {
+    "scenario": "toast-queue-identity",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "toast-queue-identity-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 2,
+    "toastTexts": [
+      "本仓库还没有设置提交邮箱，要应用身份「工作」吗？",
+      "已暂存 8 个文件"
+    ]
+  },
+  {
+    "scenario": "settings-git-config",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "settings-git-config-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "groups": 6,
+    "keys": 20
+  },
+  {
+    "scenario": "settings-identity",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "settings-identity-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "text": "身份档案\n\n保存常用的提交身份，按远程主机或路径匹配仓库；打开仓库时只提示，不会自动写入。\n\n工作\n林知远 <dev@twiglane.local>· 签名格式"
+  },
+  {
+    "scenario": "settings-external-tools",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "settings-external-tools-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tools": 5
+  },
+  {
+    "scenario": "open-with-menu",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "open-with-menu-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "items": [
+      "提交身份：林知远 <dev@twiglane.local> · 本仓库",
+      "在 Cursor 中打开仓库",
+      "用…打开",
+      "在 Windows Terminal 中打开仓库",
+      "用…打开终端",
+      "设为本仓库默认",
+      "在资源管理器中显示",
+      "忽略规则…",
+      "最近放弃…",
+      "复制仓库路径",
+      "VS Code 1.107",
+      "Cursor（默认）",
+      "外部工具设置…"
+    ]
+  },
+  {
+    "scenario": "discard-backups",
+    "theme": "dark",
+    "size": "900x600",
+    "file": "discard-backups-dark-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "dialog": "最近放弃"
+  },
+  {
+    "scenario": "tags-view",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "tags-view-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tagRows": 13
+  },
+  {
+    "scenario": "history-short-window",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "history-short-window-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "viewportHeight": 840,
+    "commitHeadHeight": 130,
+    "historyRows": 28
+  },
+  {
+    "scenario": "toast-queue-identity",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "toast-queue-identity-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 2,
+    "toastTexts": [
+      "本仓库还没有设置提交邮箱，要应用身份「工作」吗？",
+      "已暂存 8 个文件"
+    ]
+  },
+  {
+    "scenario": "settings-git-config",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "settings-git-config-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "groups": 6,
+    "keys": 20
+  },
+  {
+    "scenario": "settings-identity",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "settings-identity-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "text": "身份档案\n\n保存常用的提交身份，按远程主机或路径匹配仓库；打开仓库时只提示，不会自动写入。\n\n工作\n林知远 <dev@twiglane.local>· 签名格式"
+  },
+  {
+    "scenario": "settings-external-tools",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "settings-external-tools-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tools": 5
+  },
+  {
+    "scenario": "open-with-menu",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "open-with-menu-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "items": [
+      "提交身份：林知远 <dev@twiglane.local> · 本仓库",
+      "在 Cursor 中打开仓库",
+      "用…打开",
+      "在 Windows Terminal 中打开仓库",
+      "用…打开终端",
+      "设为本仓库默认",
+      "在资源管理器中显示",
+      "忽略规则…",
+      "最近放弃…",
+      "复制仓库路径",
+      "VS Code 1.107",
+      "Cursor（默认）",
+      "外部工具设置…"
+    ]
+  },
+  {
+    "scenario": "discard-backups",
+    "theme": "light",
+    "size": "1280x840",
+    "file": "discard-backups-light-1280x840.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "dialog": "最近放弃"
+  },
+  {
+    "scenario": "tags-view",
+    "theme": "light",
+    "size": "900x600",
+    "file": "tags-view-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tagRows": 11
+  },
+  {
+    "scenario": "history-short-window",
+    "theme": "light",
+    "size": "900x600",
+    "file": "history-short-window-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "viewportHeight": 600,
+    "commitHeadHeight": 71,
+    "historyRows": 23
+  },
+  {
+    "scenario": "toast-queue-identity",
+    "theme": "light",
+    "size": "900x600",
+    "file": "toast-queue-identity-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 2,
+    "toastTexts": [
+      "本仓库还没有设置提交邮箱，要应用身份「工作」吗？",
+      "已暂存 8 个文件"
+    ]
+  },
+  {
+    "scenario": "settings-git-config",
+    "theme": "light",
+    "size": "900x600",
+    "file": "settings-git-config-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "groups": 6,
+    "keys": 20
+  },
+  {
+    "scenario": "settings-identity",
+    "theme": "light",
+    "size": "900x600",
+    "file": "settings-identity-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "text": "身份档案\n\n保存常用的提交身份，按远程主机或路径匹配仓库；打开仓库时只提示，不会自动写入。\n\n工作\n林知远 <dev@twiglane.local>· 签名格式"
+  },
+  {
+    "scenario": "settings-external-tools",
+    "theme": "light",
+    "size": "900x600",
+    "file": "settings-external-tools-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "tools": 5
+  },
+  {
+    "scenario": "open-with-menu",
+    "theme": "light",
+    "size": "900x600",
+    "file": "open-with-menu-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "items": [
+      "提交身份：林知远 <dev@twiglane.local> · 本仓库",
+      "在 Cursor 中打开仓库",
+      "用…打开",
+      "在 Windows Terminal 中打开仓库",
+      "用…打开终端",
+      "设为本仓库默认",
+      "在资源管理器中显示",
+      "忽略规则…",
+      "最近放弃…",
+      "复制仓库路径",
+      "VS Code 1.107",
+      "Cursor（默认）",
+      "外部工具设置…"
+    ]
+  },
+  {
+    "scenario": "discard-backups",
+    "theme": "light",
+    "size": "900x600",
+    "file": "discard-backups-light-900x600.png",
+    "ok": true,
+    "horizontalOverflow": 0,
+    "toasts": 0,
+    "dialog": "最近放弃"
+  }
+]

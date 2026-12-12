@@ -239,6 +239,7 @@
 
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import Kbd from "./Kbd.svelte";
   import Modal from "./Modal.svelte";
 
   interface Props {
@@ -326,12 +327,11 @@
                     <span class="shortcut-title">{item.title}</span>
                     <span class="shortcut-hint">{item.hint}</span>
                   </div>
-                  <span class="shortcut-keys" aria-label={`快捷键 ${item.keyGroups.map((group) => group.join(" ")).join(" 或 ")}`}>
+                  <!-- 键帽统一用 Kbd（R18）：视觉逐键显示，读屏读到完整按键名；多组之间读「或」。 -->
+                  <span class="shortcut-keys">
                     {#each item.keyGroups as group, groupIndex (`${item.id}:g${groupIndex}`)}
-                      {#if groupIndex > 0}<span class="shortcut-or" aria-hidden="true">或</span>{/if}
-                      {#each group as key, keyIndex (`${item.id}:g${groupIndex}:k${keyIndex}`)}
-                        <kbd>{key}</kbd>
-                      {/each}
+                      {#if groupIndex > 0}<span class="shortcut-or">或</span>{/if}
+                      <Kbd keys={group} {modifierLabel} />
                     {/each}
                   </span>
                 </li>
@@ -344,7 +344,7 @@
   </div>
 
   {#snippet footer()}
-    <span class="hint">按 <kbd>Esc</kbd> 关闭并回到原焦点</span>
+    <span class="hint">按 <Kbd keys="Esc" /> 关闭并回到原焦点</span>
     <span class="spacer"></span>
     {#if onOpenShortcutSettings}
       <button type="button" class="btn btn-ghost" onclick={() => onOpenShortcutSettings?.()}>

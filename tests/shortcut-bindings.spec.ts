@@ -366,3 +366,30 @@ describe("shortcut-bindings 单一事实源（R7）", () => {
     assertUniqueEffective();
   });
 });
+
+describe("默认快捷键补齐（T13 / R18）", () => {
+  afterEach(() => {
+    resetAllShortcutBindings();
+  });
+
+  it("新增的高频动作默认键位都对应已注册命令，与全部出厂键位无冲突，并按平台格式化标签", () => {
+    const added: Record<string, string> = {
+      "sync.fetch": "Alt+F",
+      "task.stash": "Alt+S",
+      "stage.all": "Alt+A",
+      "branch.create": "Alt+N",
+      "external.openEditor": "Mod+Shift+E",
+    };
+    const normalizedDefaults = Object.values(DEFAULT_SHORTCUT_BINDINGS).map((binding) => normalizeShortcutBinding(binding));
+    expect(new Set(normalizedDefaults).size, "出厂键位两两不同").toBe(normalizedDefaults.length);
+    for (const [id, binding] of Object.entries(added)) {
+      expect(commandById(id), id).toBeTruthy();
+      expect(DEFAULT_SHORTCUT_BINDINGS[id], id).toBe(binding);
+      expect(validateShortcutBinding(binding).ok, id).toBe(true);
+      expect(findShortcutConflict(binding, id), id).toBeNull();
+      expect(effectiveShortcutLabel(id), id).toBe(formatShortcutLabel(binding));
+    }
+    // 不占用 Mod+Shift+A：列表里的 Ctrl/⌘+A 全选不区分 Shift。
+    expect(Object.values(DEFAULT_SHORTCUT_BINDINGS)).not.toContain("Mod+Shift+A");
+  });
+});

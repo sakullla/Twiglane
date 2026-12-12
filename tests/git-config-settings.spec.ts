@@ -141,8 +141,8 @@ describe("GitConfigSettings 统一保存、撤销与空值", () => {
     await pickMenu("拉取整合策略（pull.rebase）", "merges");
     await fireEvent.click(row("user.signingkey").querySelector<HTMLButtonElement>("[data-git-config-unset]")!);
     expect(row("user.signingkey").querySelector('[data-git-config-pending="unset"]')).toBeTruthy();
-    await fireEvent.click(row("init.defaultBranch").querySelector<HTMLButtonElement>("[data-git-config-empty]")!);
-    expect(row("init.defaultBranch").querySelector('[data-git-config-pending="empty"]')).toBeTruthy();
+    await fireEvent.click(row("push.followTags").querySelector<HTMLButtonElement>("[data-git-config-empty]")!);
+    expect(row("push.followTags").querySelector('[data-git-config-pending="empty"]')).toBeTruthy();
     await fireEvent.input(input("core.editor"), { target: { value: "code --wait" } });
 
     expect(document.querySelector("[data-git-config-savebar]")?.textContent).toContain("5 项修改未保存");
@@ -159,7 +159,7 @@ describe("GitConfigSettings 统一保存、撤销与空值", () => {
     expect(api.gitConfigSet.mock.calls.map((call) => call.slice(0, 4))).toEqual([
       [REPO, "local", "user.name", "Ada Repo"],
       [REPO, "local", "pull.rebase", "merges"],
-      [REPO, "local", "init.defaultBranch", ""],
+      [REPO, "local", "push.followTags", ""],
     ]);
     // 按配置表顺序逐项写入，generation 随每次写入推进
     expect(api.gitConfigSet.mock.calls.map((call) => call[4])).toEqual([5, 7, 8]);
@@ -174,6 +174,8 @@ describe("GitConfigSettings 统一保存、撤销与空值", () => {
     const empty = row("gpg.format").querySelector<HTMLButtonElement>("[data-git-config-empty]")!;
     expect(empty.disabled).toBe(true);
     expect(empty.title).toContain("不能设为空值");
+    // 与后端 CONFIG_KEYS 一致：init.defaultBranch 不允许空值，前端就地拦下而不是等后端拒绝。
+    expect(row("init.defaultBranch").querySelector<HTMLButtonElement>("[data-git-config-empty]")!.disabled).toBe(true);
     await fireEvent.input(input("user.email"), { target: { value: "x@repo.example" } });
     expect(document.querySelector("[data-git-config-savebar]")).toBeTruthy();
     await fireEvent.input(input("user.email"), { target: { value: "ada@repo.example" } });

@@ -99,6 +99,21 @@
     /** 仓库右键补齐：在系统文件管理器/远端文件树中显示、复制仓库路径。 */
     onRevealRepo?: () => void;
     onCopyRepoPath?: () => void;
+    /**
+     * 仓库菜单里的外部工具入口（R11/R14）：外壳按 menu-helpers 生成带工具名的主项、「用…打开」子菜单、
+     * 「设为本仓库默认」与「外部工具设置…」。给出时取代 onOpenExternalEditor / onOpenExternalTerminal 的通用两项。
+     */
+    externalToolEntries?: ContextMenuEntry[] | null;
+    /** 当前生效的提交身份（`名字 <邮箱> · 来源`）；读不到时不显示。 */
+    identityLabel?: string | null;
+    /** 打开「设置 → 身份档案」。 */
+    onIdentity?: () => void;
+    /** 「忽略规则…」入口与不可用原因（远端组件过旧）。 */
+    onIgnoreRules?: () => void;
+    ignoreRulesDisabledReason?: string | null;
+    /** 「最近放弃…」入口与不可用原因。 */
+    onDiscardBackups?: () => void;
+    discardBackupsDisabledReason?: string | null;
   }
 
   let {
@@ -146,6 +161,13 @@
     externalToolsDisabledReason = null,
     onRevealRepo,
     onCopyRepoPath,
+    externalToolEntries = null,
+    identityLabel = null,
+    onIdentity,
+    onIgnoreRules,
+    ignoreRulesDisabledReason = null,
+    onDiscardBackups,
+    discardBackupsDisabledReason = null,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -382,8 +404,21 @@
   function repoExternalEntries(): ContextMenuEntry[] {
     if (!repo) return [];
     const remote = Boolean(repo.host || repo.remotePath);
+    const identityGroup: ContextMenuEntry[] = [];
+    if (identityLabel || onIdentity) {
+      identityGroup.push({
+        id: "repo-identity",
+        label: identityLabel ? `提交身份：${identityLabel}` : "提交身份…",
+        icon: "user",
+        title: "当前仓库生效的 user.name / user.email 与来源；点击管理身份档案",
+        run: () => onIdentity?.(),
+      });
+    }
     const openGroup: ContextMenuEntry[] = [];
-    if (onOpenExternalEditor) {
+    if (externalToolEntries) {
+      openGroup.push(...externalToolEntries);
+    }
+    if (!externalToolEntries && onOpenExternalEditor) {
       openGroup.push({
         id: "external-editor",
         label: "在外部编辑器中打开",
@@ -392,7 +427,7 @@
         run: () => onOpenExternalEditor?.(),
       });
     }
-    if (onOpenExternalTerminal) {
+    if (!externalToolEntries && onOpenExternalTerminal) {
       openGroup.push({
         id: "external-terminal",
         label: "在外部终端中打开",
@@ -411,6 +446,25 @@
         run: () => onRevealRepo?.(),
       });
     }
+    const repoGroup: ContextMenuEntry[] = [];
+    if (onIgnoreRules) {
+      repoGroup.push({
+        id: "ignore-rules",
+        label: "忽略规则…",
+        icon: "eye",
+        disabledReason: ignoreRulesDisabledReason ?? undefined,
+        run: () => onIgnoreRules?.(),
+      });
+    }
+    if (onDiscardBackups) {
+      repoGroup.push({
+        id: "discard-backups",
+        label: "最近放弃…",
+        icon: "rotate-ccw",
+        disabledReason: discardBackupsDisabledReason ?? undefined,
+        run: () => onDiscardBackups?.(),
+      });
+    }
     const copyGroup: ContextMenuEntry[] = [];
     if (onCopyRepoPath) {
       copyGroup.push({
@@ -420,7 +474,7 @@
         run: () => onCopyRepoPath?.(),
       });
     }
-    return joinMenuGroups(openGroup, copyGroup);
+    return joinMenuGroups(identityGroup, openGroup, repoGroup, copyGroup);
   }
 
   function openRepoContextMenu(point: { x: number; y: number }) {

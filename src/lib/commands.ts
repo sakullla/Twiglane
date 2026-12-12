@@ -101,8 +101,18 @@ export interface CommandState {
   currentFilePath?: string | null;
   /** 设置里是否显示文件视图；缺省为显示。关闭时文件视图的入口都不可用。 */
   filesViewEnabled?: boolean;
-  /** 设置里是否显示标签视图；缺省为关闭。 */
+  /** 设置里是否显示标签视图；缺省为显示（新用户默认开启，已有的显式设置由外壳传入）。 */
   tagsViewEnabled?: boolean;
+  /**
+   * 外部工具入口不可用的原因（未配置对应类别等）；远端仓库仍由 isRemoteRepo 判定。
+   * 缺省视为可用（配置尚未读到时不猜测）。
+   */
+  externalEditorReason?: string | null;
+  externalTerminalReason?: string | null;
+  /** 忽略规则编辑不可用的原因（远端组件版本过旧）。 */
+  ignoreRulesReason?: string | null;
+  /** 最近放弃不可用的原因（远端组件版本过旧）。 */
+  discardBackupsReason?: string | null;
   /**
    * 逐行追溯的目标：null 时给出原因（没有选中文件、远端仓库等）。open 表示面板已经打开，
    * 再执行一次就是关闭。
@@ -139,9 +149,9 @@ const hasRepoReason = () => "先打开一个仓库";
 export const FILES_VIEW_OFF = "文件视图已在设置里关闭";
 const filesAvailable = (state: CommandState) => state.hasRepo && state.filesViewEnabled !== false;
 const filesReason = (state: CommandState) => (state.hasRepo ? FILES_VIEW_OFF : "先打开一个仓库");
-/** 标签视图默认关闭：要有仓库，并且在设置里开启。 */
-export const TAGS_VIEW_OFF = "标签视图未在设置里开启";
-const tagsAvailable = (state: CommandState) => state.hasRepo && state.tagsViewEnabled === true;
+/** 标签视图默认开启：要有仓库，并且没有在设置里关闭。 */
+export const TAGS_VIEW_OFF = "标签视图已在设置里关闭";
+const tagsAvailable = (state: CommandState) => state.hasRepo && state.tagsViewEnabled !== false;
 const tagsReason = (state: CommandState) => (state.hasRepo ? TAGS_VIEW_OFF : "先打开一个仓库");
 const idle = (state: CommandState) => !state.writeLocked;
 
@@ -184,6 +194,14 @@ const commitReason = (state: CommandState) => {
 const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库，SSH 远端仓库不可用";
 const localToolAvailable = (state: CommandState) => hasRepo(state) && !state.isRemoteRepo;
 const localToolReason = (state: CommandState) => (!state.hasRepo ? "先打开一个仓库" : EXTERNAL_TOOL_REMOTE_REASON);
+/** 外部工具命令：本地仓库且已配置对应类别；未配置时说明去「外部工具设置」。 */
+function externalToolCommand(field: "externalEditorReason" | "externalTerminalReason") {
+  return {
+    available: (state: CommandState) => localToolAvailable(state) && !state[field],
+    reason: (state: CommandState) =>
+      localToolAvailable(state) && state[field] ? `${state[field]}，可在「设置 → 外部工具」配置` : localToolReason(state),
+  };
+}
 
 const NO_FILE_REASON = "先选择一个文件";
 /** 审查工作台只在有审查目标时存在。 */
@@ -672,6 +690,29 @@ const TASK_COMMANDS: CommandSpec[] = [
     available: () => true,
   },
   {
+    id: "task.identity",
+    group: "任务",
+    title: "身份档案…",
+    hint: "管理常用的提交身份，并应用到当前仓库",
+    available: () => true,
+  },
+  {
+    id: "task.ignoreRules",
+    group: "任务",
+    title: "忽略规则…",
+    hint: "编辑 .gitignore 与 info/exclude，插入常用模板",
+    available: (state) => hasRepo(state) && !state.ignoreRulesReason,
+    reason: (state) => (!state.hasRepo ? "先打开一个仓库" : (state.ignoreRulesReason ?? "当前不可用")),
+  },
+  {
+    id: "task.discardBackups",
+    group: "任务",
+    title: "最近放弃…",
+    hint: "查看最近放弃的改动并按文件恢复",
+    available: (state) => hasRepo(state) && !state.discardBackupsReason,
+    reason: (state) => (!state.hasRepo ? "先打开一个仓库" : (state.discardBackupsReason ?? "当前不可用")),
+  },
+  {
     id: "task.externalTools",
     group: "任务",
     title: "外部工具配置…",
@@ -765,16 +806,14 @@ const REPO_COMMANDS: CommandSpec[] = [
     group: "仓库",
     title: "在外部编辑器中打开",
     hint: "使用已配置的本机编辑器打开当前仓库或选中文件（仅限本地仓库）",
-    available: localToolAvailable,
-    reason: localToolReason,
+    ...externalToolCommand("externalEditorReason"),
   },
   {
     id: "external.openTerminal",
     group: "仓库",
     title: "在外部终端中打开",
     hint: "使用已配置的本机外部终端在当前仓库根目录打开（仅限本地仓库）",
-    available: localToolAvailable,
-    reason: localToolReason,
+    ...externalToolCommand("externalTerminalReason"),
   },
 ];
 
@@ -1022,6 +1061,9 @@ const PALETTE_ALIASES: Record<string, string> = {
   "task.localReview": "review local worktree 审阅 本地审阅 批注 检视",
   "task.gitConfig": "git config user email gpg signing template 配置 作者 签名 模板",
   "task.externalTools": "external tools editor diff merge terminal 外部工具 编辑器 对比工具",
+  "task.identity": "identity profile user email author 身份 作者 邮箱 工作 个人",
+  "task.ignoreRules": "gitignore ignore exclude 忽略 模板 取消跟踪",
+  "task.discardBackups": "discard restore backup undo 放弃 恢复 备份 找回 误删",
   "task.bisect": "bisect 二分 排查 定位 回归 提交",
   "task.clean": "clean untracked ignored 清理 删除 未跟踪 忽略 文件",
   "task.quickUndo": "undo reflog restore 撤销 回退 上一步 操作记录 恢复",
@@ -1078,6 +1120,8 @@ export function paletteItems(state: CommandState): PaletteItem[] {
 
 /** 改动视图的溢出菜单：工作区维护类低频动作集中在这里，移除与主界面/顶栏重复的同步与范围项。 */
 export const OVERFLOW_COMMAND_IDS = [
+  "task.discardBackups",
+  "task.ignoreRules",
   "task.clean",
   "task.publish",
   "dialog.dependencies",
@@ -1085,6 +1129,8 @@ export const OVERFLOW_COMMAND_IDS = [
 
 /** 溢出菜单里每条动作的图标：菜单项要一眼看出是什么，不再统一用箭头。 */
 export const OVERFLOW_COMMAND_ICONS: Record<(typeof OVERFLOW_COMMAND_IDS)[number], IconName> = {
+  "task.discardBackups": "rotate-ccw",
+  "task.ignoreRules": "eye",
   "task.clean": "eraser",
   "task.publish": "upload",
   "dialog.dependencies": "package",

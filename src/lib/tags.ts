@@ -722,9 +722,16 @@ const VERIFY_REASONS: Readonly<Record<string, string>> = Object.freeze({
   remote_unsupported: "当前远端组件不支持验证签名，请升级远端组件",
 });
 
+/**
+ * SSH 签名的 bad_signature 覆盖面更宽：ssh-keygen 在内容被改动、密钥不匹配、密钥已吊销（gpg.ssh.revocationFile）
+ * 或 allowed signers 限制了签名命名空间时都只报「Could not verify signature」，不能一律说成篡改。
+ */
+const SSH_BAD_SIGNATURE = "SSH 签名验证未通过：可能是内容被改动、密钥不匹配、密钥已被吊销，或该密钥不允许用于 Git 签名";
+
 /** 验证失败 / 无法验证的原因说明；未知原因原样返回（或用 note）。 */
-export function tagVerifyReasonText(reason: string | null | undefined, note?: string | null, remote = false): string {
-  const text = reason && VERIFY_REASONS[reason] ? VERIFY_REASONS[reason] : note?.trim() || reason || "原因未知";
+export function tagVerifyReasonText(reason: string | null | undefined, note?: string | null, remote = false, format?: string | null): string {
+  const known = reason === "bad_signature" && format === "ssh" ? SSH_BAD_SIGNATURE : reason ? VERIFY_REASONS[reason] : undefined;
+  const text = known ?? (note?.trim() || reason || "原因未知");
   // 远端仓库在远端主机上验证：说明里的「本机」指远端主机。
   return remote ? text.replace(/本机/g, "远端主机") : text;
 }
@@ -734,7 +741,7 @@ export function tagVerifyReasonText(reason: string | null | undefined, note?: st
  * 验证后显示有效 / 无效 / 无法验证及原因与签名者。没有签名且没有验证结果时返回 null。
  */
 export function tagVerifyView(
-  result: Pick<TagVerifyResult, "status" | "reason" | "signer" | "note"> | null | undefined,
+  result: Pick<TagVerifyResult, "status" | "reason" | "signer" | "note"> & Partial<Pick<TagVerifyResult, "format">> | null | undefined,
   signed: boolean | undefined,
   options: { remote?: boolean } = {},
 ): TagVerifyView | null {
@@ -752,7 +759,7 @@ export function tagVerifyView(
     return { label: "签名有效", tone: "ok", title: withEnvironment(signer ? `签名有效 · 签名者：${signer}` : "签名有效"), verified: true, signer, reason: null, environment };
   }
   if (result.status === "invalid") {
-    const reason = tagVerifyReasonText(result.reason ?? "bad_signature", result.note, remote);
+    const reason = tagVerifyReasonText(result.reason ?? "bad_signature", result.note, remote, result.format);
     return { label: "签名无效", tone: "danger", title: withEnvironment(`签名无效：${reason}`), verified: true, signer: result.signer?.trim() || null, reason, environment };
   }
   if (result.status === "unverifiable") {

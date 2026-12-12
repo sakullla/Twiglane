@@ -225,7 +225,7 @@ pub struct Persisted {
     /// 左栏是否显示「文件」视图；旧设置文件缺省为显示。
     #[serde(default = "default_branch_groups")]
     pub files_view: bool,
-    /// 左栏是否显示「标签」视图；默认关闭，旧设置文件缺字段也是关闭。
+    /// 左栏是否显示「标签」视图；新用户默认开启，旧设置文件缺字段仍按关闭处理（不改变老用户的布局）。
     #[serde(default)]
     pub tags_view: bool,
     /// 标签列表排序方式；默认按时间倒序，旧设置文件缺字段也按时间倒序。
@@ -282,7 +282,9 @@ impl Default for Persisted {
             auto_fetch_minutes: 0,
             branch_groups: true,
             files_view: true,
-            tags_view: false,
+            // 新用户（还没有设置文件）默认显示标签视图；旧设置文件缺字段时由 serde(default) 取 false，
+            // 已有的显式设置原样保留。
+            tags_view: true,
             tag_sort: TagSortOrder::Time,
             history_menu_mode: HistoryMenuMode::Nested,
             change_requests_enabled: false,
@@ -1097,6 +1099,30 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn tags_view_defaults_on_for_new_users_and_keeps_old_and_explicit_settings() {
+        // 新用户：没有设置文件时按默认值开启标签视图。
+        let dir = crate::test_support::TempDir::new("state-tags-default");
+        let fresh = AppStore::open(dir.path().join("state.json"));
+        assert!(fresh.snapshot().tags_view, "新用户默认显示标签视图");
+
+        // 旧 state.json 缺 tagsView 字段：正常加载、不报损坏，仍按关闭处理。
+        let old_path = dir.path().join("old-state.json");
+        fs::write(
+            &old_path,
+            r#"{"version":2,"theme":"dark","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
+        )
+        .unwrap();
+        let old = AppStore::open(old_path.clone());
+        assert!(old.settings_warning().is_none(), "缺字段的旧文件不应被视为损坏");
+        assert!(!old.snapshot().tags_view, "旧设置文件缺字段时不显示标签视图");
+
+        // 显式关闭后重新打开仍为关闭。
+        fresh.set_tags_view(false).unwrap();
+        let reopened = AppStore::open(dir.path().join("state.json"));
+        assert!(!reopened.snapshot().tags_view, "显式关闭的设置保持不变");
     }
 
     #[test]

@@ -733,15 +733,16 @@ describe("主工作台", () => {
     await waitFor(() => {
       expect(mocks.commitChanges).toHaveBeenCalledTimes(2);
       expect(mocks.commitChanges).toHaveBeenLastCalledWith(repoPath, "重做工作台外壳，补一句", 4, expect.any(Number));
-      expect(document.querySelector(".toast.ok .toast-text")?.textContent).toBe("已提交 abcdef1");
+      expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("已提交 abcdef1");
       expect(textarea().value).toBe("");
       expect(document.querySelectorAll(".file-list .file-row")).toHaveLength(0);
       expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
     });
     expect(document.querySelector("[data-commit-error]")).toBeNull();
     // 成功要看得见：提交区已经清空，通知条报出这次提交，而不是只有「领先」数字悄悄加一。
-    expect(document.querySelector(".toast.ok .toast-text")?.textContent).toBe("已提交 abcdef1");
-    expect(document.querySelector(".toast.error"), "成功时不留着上一次的失败通知").toBeNull();
+    expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("已提交 abcdef1");
+    // 通知离场带过渡（R16），等它从 DOM 移除。
+    await waitFor(() => expect(document.querySelector(".toast.error"), "成功时不留着上一次的失败通知").toBeNull());
   });
 
   it("历史与改动来回切换后各自滚动与选中保留，浏览历史不写入", async () => {

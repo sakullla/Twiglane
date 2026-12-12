@@ -92,8 +92,8 @@ let theme: Theme = (localStorage.getItem("preview-theme") as Theme) || "dark";
 // 「创建 MR / PR」默认关闭；?changeRequests=on 用来预览启用后的设置状态。
 // 这里只保存 mock 内存值，不代表原生持久化。
 let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
-// 左栏标签视图默认关闭；?tagsView=on（或带 ?tags= / ?tagRange= 场景）时开启，设置里切换后保留在 mock 内存。
-let tagsView = previewParams.get("tagsView") === "on" || previewParams.has("tags") || previewParams.has("tagRange");
+// 左栏标签视图与真实后端一致默认开启（R7）；?tagsView=off 预览设置里显式关闭后的状态，设置里切换后保留在 mock 内存。
+let tagsView = previewParams.get("tagsView") !== "off";
 let tagSort: TagSortOrder = previewParams.get("tagSort") === "version" ? "version" : "time";
 let historyMenuMode: HistoryMenuMode = previewParams.get("historyMenuMode") === "flat" ? "flat" : "nested";
 /**
@@ -746,6 +746,38 @@ let mockGitConfig: GitConfigEntry[] = [
   { key: "core.autocrlf", localValue: null, globalValue: "input", effectiveValue: "input", source: "global" },
   { key: "pull.rebase", localValue: null, globalValue: "false", effectiveValue: "false", source: "global" },
 ];
+
+/**
+ * T13 集成预览场景（只改 mock 内存，默认数据不变）：
+ * ?tools=multi 配置多个外部工具（两个编辑器、终端、对比与合并工具），用来看「在 … 中打开」主项、「用…打开」子菜单与「设为本仓库默认」；
+ * ?identity=prompt 让当前仓库没有本地提交邮箱、远程主机命中身份档案规则，打开仓库时出现非阻塞的「应用身份」提示。
+ */
+if (previewParams.get("tools") === "multi") {
+  mockExternalTools = {
+    editor: { presetId: null, executable: "", args: [] },
+    terminal: { presetId: null, executable: "", args: [] },
+    diffTool: { presetId: null, executable: "", args: [] },
+    mergeTool: { presetId: null, executable: "", args: [] },
+    tools: [
+      { id: "vscode", kind: "editor", presetId: "vscode", name: "VS Code", executable: "C:/Program Files/Microsoft VS Code/Code.exe", args: ["{repo}", "--goto", "{file}:{line}:{col}"], version: "1.107" },
+      { id: "cursor", kind: "editor", presetId: "cursor", name: "Cursor", executable: "C:/Users/dev/AppData/Local/Programs/cursor/Cursor.exe", args: ["{repo}", "--goto", "{file}:{line}:{col}"], version: null },
+      { id: "wt", kind: "terminal", presetId: "windows-terminal", name: "Windows Terminal", executable: "C:/Windows/System32/wt.exe", args: ["-d", "{dir}"], version: null },
+      { id: "bc", kind: "diffTool", presetId: "beyond-compare", name: "Beyond Compare", executable: "C:/Program Files/Beyond Compare 5/BCompare.exe", args: ["{local}", "{remote}"], version: "5.0" },
+      { id: "kdiff3", kind: "mergeTool", presetId: "kdiff3", name: "KDiff3", executable: "C:/Program Files/KDiff3/kdiff3.exe", args: ["{base}", "{local}", "{remote}", "-o", "{merged}"], version: null },
+    ],
+    defaults: { editor: "vscode", terminal: "wt", diffTool: "bc", mergeTool: "kdiff3" },
+    repoDefaults: { "C:/Users/dev/project/twiglane": { editor: "cursor" } },
+  };
+}
+if (previewParams.get("identity") === "prompt") {
+  mockGitConfig = mockGitConfig.map((entry) =>
+    entry.key === "user.email" ? { ...entry, localValue: null, effectiveValue: entry.globalValue, source: entry.globalValue != null ? "global" : "unset" } : entry,
+  );
+  mockIdentities = {
+    ...mockIdentities,
+    profiles: mockIdentities.profiles.map((profile) => ({ ...profile, rules: [...profile.rules, { kind: "remoteHost", pattern: "github.com" }] })),
+  };
+}
 
 let mockActivityLog: GitActivityEntry[] = [
   {

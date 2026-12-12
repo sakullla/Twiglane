@@ -1,5 +1,6 @@
 <script lang="ts">
   import { setContext } from "svelte";
+  import type { ExternalToolContext } from "../external-tools";
   import type { OpenedRepository, StatusSnapshot } from "../types";
   import MergePanel from "./MergePanel.svelte";
   import { MERGE_NOTICE_CONTEXT } from "./MergeReview.svelte";
@@ -35,8 +36,10 @@
     /** 压缩合并（Squash）完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
     onSquashDone?: (summary: string | null) => void;
     /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口。 */
-    onOpenExternalMerge?: (path: string) => void | Promise<void> | Promise<boolean>;
+    onOpenExternalMerge?: (path: string, toolId?: string | null) => void | Promise<void> | Promise<boolean>;
     externalMergeDisabledReason?: string | null;
+    /** 外部工具上下文：冲突工具条据此显示工具名、「用…合并」子菜单与未配置原因。 */
+    externalTools?: ExternalToolContext | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
   }
@@ -65,6 +68,7 @@
     onSquashDone,
     onOpenExternalMerge,
     externalMergeDisabledReason = null,
+    externalTools = null,
     returnFocus = null,
   }: Props = $props();
 
@@ -106,11 +110,11 @@
     externalMergeReloadFocus = null;
   }
 
-  function handleOpenExternalMerge(path: string) {
+  function handleOpenExternalMerge(path: string, toolId: string | null = null) {
     if (!onOpenExternalMerge) return;
     const token = ++externalMergeToken;
     pendingExternalMerge = { token, repo: opened.summary.path, path, generation: opened.generation };
-    const outcome = onOpenExternalMerge(path);
+    const outcome = onOpenExternalMerge(path, toolId);
     if (outcome && typeof (outcome as Promise<unknown>).then === "function") {
       void (outcome as Promise<unknown>).then(
         (ok) => {
@@ -185,6 +189,7 @@
       {branchGroups}
       {onSquashDone}
       onOpenExternalMerge={onOpenExternalMerge ? handleOpenExternalMerge : undefined}
+      {externalTools}
       {externalMergeDisabledReason}
       onOperation={(operation, unresolved) => {
         sessionOperation = operation;

@@ -469,6 +469,12 @@ describe("R5 签名验证显示", () => {
       verified: true,
     });
     expect(tagVerifyView({ status: "invalid", reason: "bad_signature", note: "" }, true)?.title).toContain("可能已被篡改");
+    // SSH：吊销与命名空间限制也报 bad_signature，文案不能只说篡改。
+    const ssh = tagVerifyView({ status: "invalid", reason: "bad_signature", note: "", format: "ssh" }, true);
+    expect(ssh?.label).toBe("签名无效");
+    expect(ssh?.reason).toContain("吊销");
+    expect(ssh?.reason).toContain("不允许用于 Git 签名");
+    expect(ssh?.reason).not.toContain("可能已被篡改");
     expect(tagVerifyView({ status: "unverifiable", reason: "missing_key", note: "" }, true)).toMatchObject({ label: "无法验证", tone: "warn" });
     expect(tagVerifyView({ status: "unverifiable", reason: "no_allowed_signers", note: "" }, true)?.title).toContain("gpg.ssh.allowedSignersFile");
     expect(tagVerifyView({ status: "unverifiable", reason: "tool_missing", note: "" }, true)?.title).toContain("gpg 或 ssh-keygen");

@@ -146,7 +146,20 @@ function resetMocks() {
     panelWidths: { sidebar: 256, files: 360 },
     git,
     recent: [{ name: "demo", path: LOCAL_REPO, openedAtMs: 1 }],
-    externalTools: { editor: null, terminal: null, diffTool: null, mergeTool: null },
+    // R11：各类别都配置了一个工具（未配置的类别入口会置灰并说明「未配置…」）。
+    externalTools: {
+      editor: null,
+      terminal: null,
+      diffTool: null,
+      mergeTool: null,
+      tools: [
+        { id: "vscode", kind: "editor", name: "VS Code", executable: "C:/Tools/Code.exe", args: ["{path}"] },
+        { id: "wt", kind: "terminal", name: "Windows Terminal", executable: "C:/Tools/wt.exe", args: ["-d", "{dir}"] },
+        { id: "bc", kind: "diffTool", name: "Beyond Compare", executable: "C:/Tools/BCompare.exe", args: ["{old}", "{new}"] },
+        { id: "kdiff3", kind: "mergeTool", name: "KDiff3", executable: "C:/Tools/kdiff3.exe", args: ["{base}", "{local}", "{remote}", "-o", "{merged}"] },
+      ],
+      defaults: { editor: "vscode", terminal: "wt", diffTool: "bc", mergeTool: "kdiff3" },
+    },
     settingsWarning: null,
   });
   mocks.api.detectGit.mockResolvedValue(git);
@@ -273,6 +286,15 @@ afterEach(() => {
   document.documentElement.removeAttribute("data-activity-log-open");
   document.documentElement.style.removeProperty("--terminal-toast-offset");
 });
+
+/** 通知队列里「外部工具设置…」动作按钮（R16：toast 动作按标签查找）。 */
+function externalToolsToastAction(): HTMLButtonElement | null {
+  return (
+    [...document.querySelectorAll<HTMLButtonElement>(".toasts .toast-actions button")].find((button) =>
+      button.textContent?.includes("外部工具设置"),
+    ) ?? null
+  );
+}
 
 describe("T7 外壳总集成：R1–R12 核心链路", () => {
   it("R1：通过命令面板 task.reset 打开 ResetModal，预检并执行混合重置后刷新快照", async () => {
@@ -590,7 +612,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     // 3. App 内真实 TitleBar 右键菜单：本地仓库可直接调用外部编辑器
     const appRepoSwitch = document.querySelector<HTMLButtonElement>(".titlebar .repo-switch")!;
     await fireEvent.contextMenu(appRepoSwitch, { clientX: 30, clientY: 20 });
-    const appEditorMenu = await screen.findByRole("menuitem", { name: /在外部编辑器中打开/ });
+    const appEditorMenu = await screen.findByRole("menuitem", { name: /在 VS Code 中打开/ });
     expect(appEditorMenu.getAttribute("aria-disabled")).not.toBe("true");
     await fireEvent.click(appEditorMenu);
     await waitFor(() =>
@@ -1006,7 +1028,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       return btn!;
     });
     await fireEvent.click(externalMergeBtn);
-    await waitFor(() => expect(document.querySelector(".toasts [data-toast-external-tools]")).toBeTruthy());
+    await waitFor(() => expect(externalToolsToastAction()).toBeTruthy());
 
     // 用户改用应用内编辑修改了结果文本
     const editorBefore = await waitFor(() => {
@@ -1044,7 +1066,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await fireEvent.click(within(palette).getByRole("option", { name: /在外部编辑器中打开/ }));
 
     const settingsBtn = await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>(".toasts [data-toast-external-tools]");
+      const btn = externalToolsToastAction();
       expect(btn).toBeTruthy();
       return btn!;
     });
@@ -1053,7 +1075,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await fireEvent.click(settingsBtn);
     const settingsDialog = await screen.findByRole("dialog", { name: /设置/ });
     expect(settingsDialog.querySelector('[data-settings-section="external-tools"]')).toBeTruthy();
-    expect(document.querySelector(".toasts [data-toast-external-tools]")).toBeNull();
+    await waitFor(() => expect(externalToolsToastAction()).toBeNull());
   });
 
   it("R4（Finding #4）：打开仓库后直接点击「+ 共同作者」即可看到近期提交作者候选并一键插入", async () => {
@@ -1098,7 +1120,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     // 1. 标题栏仓库右键「在外部编辑器中打开」始终打开仓库根目录（relativePath: null）
     const appRepoSwitch = document.querySelector<HTMLButtonElement>(".titlebar .repo-switch")!;
     await fireEvent.contextMenu(appRepoSwitch, { clientX: 30, clientY: 20 });
-    await fireEvent.click(await screen.findByRole("menuitem", { name: /在外部编辑器中打开/ }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /在 VS Code 中打开/ }));
     await waitFor(() =>
       expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith({
         kind: "editor",

@@ -97,12 +97,13 @@ describe("视图命令", () => {
     expect(titles.slice(0, 5)).toEqual(["改动", "提交历史", "文件", "审查", "标签"]);
   });
 
-  it("标签视图默认关闭，设置里开启且有仓库时才可用", () => {
+  it("标签视图默认开启（R7），设置里显式关闭后说明原因，有仓库时才可用", () => {
     const tags = commandById("view.tags")!;
     expect(tags.title).toBe("标签");
     expect(tags.shortcut).toBe(`${MODIFIER_LABEL} 5`);
-    expect(commandAvailable(tags, state())).toBe(false);
-    expect(commandReason(tags, state())).toBe("标签视图未在设置里开启");
+    expect(commandAvailable(tags, state())).toBe(true);
+    expect(commandAvailable(tags, state({ tagsViewEnabled: false }))).toBe(false);
+    expect(commandReason(tags, state({ tagsViewEnabled: false }))).toBe("标签视图已在设置里关闭");
     expect(commandAvailable(tags, state({ tagsViewEnabled: true }))).toBe(true);
     expect(commandAvailable(tags, state({ hasRepo: false, tagsViewEnabled: true }))).toBe(false);
     expect(commandReason(tags, state({ hasRepo: false }))).toBe("先打开一个仓库");
@@ -486,7 +487,9 @@ describe("文件导航命令", () => {
   it("注册 R3/R4/R5/R7 新任务命令（二分排查、清理未跟踪、撤销上一步、快捷键设置）并同步自定义快捷键", () => {
     try {
       // 溢出菜单精简为工作区维护项（移除与顶栏/主界面重复的同步与提交范围项）
-      expect(OVERFLOW_COMMAND_IDS).toEqual(["task.clean", "task.publish", "dialog.dependencies"]);
+      expect(OVERFLOW_COMMAND_IDS).toEqual(["task.discardBackups", "task.ignoreRules", "task.clean", "task.publish", "dialog.dependencies"]);
+      expect(OVERFLOW_COMMAND_ICONS["task.discardBackups"]).toBe("rotate-ccw");
+      expect(OVERFLOW_COMMAND_ICONS["task.ignoreRules"]).toBe("eye");
       expect(OVERFLOW_COMMAND_ICONS["task.clean"]).toBe("eraser");
       expect(commandById("task.bisect")!.title).toBe("二分排查…");
 

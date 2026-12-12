@@ -89,7 +89,7 @@
       ],
       allowEmpty: true,
     },
-    { key: "init.defaultBranch", group: "core", label: "新仓库默认分支", hint: "git init 创建的初始分支名", kind: "text", placeholder: "例如 main", allowEmpty: true },
+    { key: "init.defaultBranch", group: "core", label: "新仓库默认分支", hint: "git init 创建的初始分支名", kind: "text", placeholder: "例如 main", allowEmpty: false },
     {
       key: "core.autocrlf",
       group: "core",

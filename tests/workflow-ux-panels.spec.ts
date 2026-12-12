@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../src/lib/api", () => ({
   api: mocks.api,
+  remoteHasCapability: () => true,
   appVersion: () => Promise.resolve("0.3.70"),
   pickFile: mocks.pickFile,
   saveMarkdownFile: mocks.saveMarkdownFile,
@@ -171,8 +172,30 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+/** Git 配置行（GitConfigSettings 渲染）。 */
+function configRow(key: string): HTMLElement {
+  const found = document.querySelector<HTMLElement>(`[data-git-config-key="${key}"]`);
+  if (!found) throw new Error(`没有配置行 ${key}`);
+  return found;
+}
+
+function configInput(key: string): HTMLInputElement {
+  return document.getElementById(`git-config-${key}`) as HTMLInputElement;
+}
+
+const SETTINGS_BASE_PROPS = {
+  theme: "dark" as const,
+  git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+  disabled: false,
+  onClose: vi.fn(),
+  onTheme: vi.fn(),
+  onRedetect: vi.fn(),
+  onChooseGit: vi.fn(),
+  onClearGit: vi.fn(),
+};
+
 describe("R8 SettingsModal Git 配置可视化管理", () => {
-  it("展示白名单键的生效来源（本地覆盖 / 继承全局 / 未设置），支持保存修改与清除本地覆盖", async () => {
+  it("有仓库时默认编辑当前仓库作用域：显示值来源，经设置页保存写入 --local 并回报 generation，清除本地值后回退继承全局", async () => {
     const onRepoGeneration = vi.fn();
     mocks.api.gitConfigSet.mockResolvedValue(
       makeConfigSnapshot({
@@ -188,57 +211,51 @@ describe("R8 SettingsModal Git 配置可视化管理", () => {
       makeConfigSnapshot({
         generation: 7,
         entries: makeConfigSnapshot().entries.map((entry) =>
-          entry.key === "user.email"
-            ? { ...entry, localValue: null, effectiveValue: "alice@global.dev", source: "global" }
-            : entry,
+          entry.key === "user.name"
+            ? { ...entry, localValue: "Alice Repo", effectiveValue: "Alice Repo", source: "local" }
+            : entry.key === "user.email"
+              ? { ...entry, localValue: null, effectiveValue: "alice@global.dev", source: "global" }
+              : entry,
         ),
       }),
     );
 
     render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-        disabled: false,
-        section: "gitConfig",
-        repoPath: REPO_A,
-        repoGeneration: 5,
-        onRepoGeneration,
-        onClose: vi.fn(),
-        onTheme: vi.fn(),
-        onRedetect: vi.fn(),
-        onChooseGit: vi.fn(),
-        onClearGit: vi.fn(),
-      },
+      props: { ...SETTINGS_BASE_PROPS, section: "gitConfig", repoPath: REPO_A, repoGeneration: 5, onRepoGeneration },
     });
 
     await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalledWith(REPO_A, 5, expect.any(Number)));
+    await waitFor(() => expect(document.querySelector('[data-git-config-key="user.email"]')).toBeTruthy());
+    // 有 repoPath：当前仓库作用域可用且默认选中。
+    const localBtn = document.querySelector<HTMLButtonElement>('[data-git-config-scope="local"]')!;
+    expect(localBtn.disabled).toBe(false);
+    expect(localBtn.getAttribute("aria-pressed")).toBe("true");
 
-    const emailRow = document.querySelector<HTMLElement>('[data-git-config-key="user.email"]')!;
-    expect(within(emailRow).getByText("本地覆盖")).toBeTruthy();
-    expect(emailRow.textContent).toContain("alice@repo.dev");
-    expect(emailRow.textContent).toContain("alice@global.dev");
+    expect(configRow("user.email").querySelector("[data-git-config-source]")?.textContent).toBe("此值来自：本仓库");
+    expect(configRow("user.email").textContent).toContain("alice@repo.dev");
+    expect(configRow("user.email").textContent).toContain("alice@global.dev");
+    expect(configRow("user.name").querySelector("[data-git-config-source]")?.textContent).toBe("此值来自：全局");
 
-    const nameRow = document.querySelector<HTMLElement>('[data-git-config-key="user.name"]')!;
-    expect(within(nameRow).getByText("继承全局")).toBeTruthy();
+    // 在当前仓库覆写 user.name：草稿在设置页导航上标出未保存，保存全部修改后写入 --local。
+    await fireEvent.input(configInput("user.name"), { target: { value: "Alice Repo" } });
+    await waitFor(() => expect(document.querySelector("[data-settings-nav-dirty]"), "设置页导航标出未保存修改").toBeTruthy());
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-git-config-save-all]")!);
+    await waitFor(() => expect(mocks.api.gitConfigSet).toHaveBeenCalledTimes(1));
+    expect(mocks.api.gitConfigSet.mock.calls[0].slice(0, 5)).toEqual([REPO_A, "local", "user.name", "Alice Repo", 5]);
+    await waitFor(() => expect(onRepoGeneration).toHaveBeenCalledWith(6));
+    await waitFor(() => expect(configRow("user.name").querySelector("[data-git-config-source]")?.textContent).toBe("此值来自：本仓库"));
+    await waitFor(() => expect(document.querySelector("[data-settings-nav-dirty]")).toBeNull());
 
-    // 在当前仓库覆写 user.name 并保存。
-    await fireEvent.input(within(nameRow).getByRole("textbox"), { target: { value: "Alice Repo" } });
-    await fireEvent.click(within(nameRow).getByRole("button", { name: "保存" }));
-
-    await waitFor(() =>
-      expect(mocks.api.gitConfigSet).toHaveBeenCalledWith(REPO_A, "local", "user.name", "Alice Repo", 5, expect.any(Number)),
-    );
-    expect(onRepoGeneration).toHaveBeenCalledWith(6);
-    expect(within(nameRow).getByText("本地覆盖")).toBeTruthy();
-
-    // 清除 user.email 的本地覆盖，即时恢复继承全局。
-    await fireEvent.click(within(emailRow).getByRole("button", { name: "清除本地覆盖" }));
+    // 清除 user.email 的本地值（--unset），保存后回退继承全局。
+    await fireEvent.click(configRow("user.email").querySelector<HTMLButtonElement>("[data-git-config-unset]")!);
+    expect(configRow("user.email").querySelector('[data-git-config-pending="unset"]')).toBeTruthy();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-git-config-save-all]")!);
     await waitFor(() =>
       expect(mocks.api.gitConfigUnset).toHaveBeenCalledWith(REPO_A, "local", "user.email", 6, expect.any(Number)),
     );
-    expect(within(emailRow).getByText("继承全局")).toBeTruthy();
-    expect(emailRow.textContent).toContain("alice@global.dev");
+    await waitFor(() => expect(onRepoGeneration).toHaveBeenCalledWith(7));
+    await waitFor(() => expect(configRow("user.email").querySelector("[data-git-config-source]")?.textContent).toBe("此值来自：全局"));
+    expect(configRow("user.email").textContent).toContain("alice@global.dev");
   });
 
   it("未打开仓库时禁用 --local 作用域并仅读写 --global；保存失败保留用户输入并就地提示", async () => {
@@ -256,43 +273,35 @@ describe("R8 SettingsModal Git 配置可视化管理", () => {
     );
     mocks.api.gitConfigSet.mockRejectedValue({ code: "config_write_failed", message: "配置文件只读，无法写入。" });
 
-    render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-        disabled: false,
-        section: "gitConfig",
-        repoPath: null,
-        onClose: vi.fn(),
-        onTheme: vi.fn(),
-        onRedetect: vi.fn(),
-        onChooseGit: vi.fn(),
-        onClearGit: vi.fn(),
-      },
-    });
+    render(SettingsModal, { props: { ...SETTINGS_BASE_PROPS, section: "gitConfig", repoPath: null } });
 
-    await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalledWith(null, null, expect.any(Number)));
+    await waitFor(() => expect(document.querySelector('[data-git-config-key="user.name"]')).toBeTruthy());
     const localBtn = document.querySelector<HTMLButtonElement>('[data-git-config-scope="local"]')!;
     const globalBtn = document.querySelector<HTMLButtonElement>('[data-git-config-scope="global"]')!;
     expect(localBtn.disabled).toBe(true);
+    expect(localBtn.title).toContain("先打开一个仓库");
     expect(globalBtn.getAttribute("aria-pressed")).toBe("true");
 
-    const nameRow = document.querySelector<HTMLElement>('[data-git-config-key="user.name"]')!;
-    const input = within(nameRow).getByRole("textbox") as HTMLInputElement;
+    const input = configInput("user.name");
     await fireEvent.input(input, { target: { value: "Bob Global" } });
-    await fireEvent.click(within(nameRow).getByRole("button", { name: "保存" }));
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-git-config-save-all]")!);
 
+    await waitFor(() => expect(mocks.api.gitConfigSet).toHaveBeenCalledTimes(1));
+    expect(mocks.api.gitConfigSet.mock.calls[0].slice(0, 4)).toEqual([null, "global", "user.name", "Bob Global"]);
     const alert = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-git-config-message="error"]');
-      expect(node?.textContent).toContain("配置文件只读");
+      expect(node?.textContent).toContain("1 项未保存");
       return node!;
     });
     expect(alert.getAttribute("role")).toBe("alert");
-    // 失败时用户输入保留。
-    expect(input.value).toBe("Bob Global");
+    expect(configRow("user.name").querySelector("[data-git-config-error]")?.textContent).toContain("配置文件只读");
+    // 失败时用户输入保留，仍是未保存修改。
+    expect(configInput("user.name").value).toBe("Bob Global");
+    expect(configRow("user.name").querySelector("[data-git-config-dirty]")).toBeTruthy();
   });
 
-  it("Git 配置下拉框遇到已存的非预设合法值（如 pull.rebase=interactive）时保留当前值选项而不显示空白", async () => {
+  it("SSH 远端仓库读写远端作用域且不提供本机路径选择；下拉遇到非预设合法值（pull.rebase=interactive）时保留当前值", async () => {
     mocks.api.gitConfigList.mockResolvedValue(
       makeConfigSnapshot({
         entries: makeConfigSnapshot().entries.map((entry) =>
@@ -303,33 +312,25 @@ describe("R8 SettingsModal Git 配置可视化管理", () => {
       }),
     );
     render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-        disabled: false,
-        section: "gitConfig",
-        repoPath: REPO_A,
-        repoGeneration: 5,
-        onClose: vi.fn(),
-        onTheme: vi.fn(),
-        onRedetect: vi.fn(),
-        onChooseGit: vi.fn(),
-        onClearGit: vi.fn(),
-      },
+      props: { ...SETTINGS_BASE_PROPS, section: "gitConfig", repoPath: REMOTE_REPO, repoGeneration: 5 },
     });
-    const row = await waitFor(() => {
-      const node = document.querySelector<HTMLElement>('[data-git-config-key="pull.rebase"]');
-      expect(node).toBeTruthy();
-      return node!;
-    });
-    const select = within(row).getByRole("combobox") as HTMLSelectElement;
-    await waitFor(() => expect(select.value).toBe("interactive"));
-    expect([...select.options].some((opt) => opt.value === "interactive")).toBe(true);
+    await waitFor(() => expect(mocks.api.gitConfigList).toHaveBeenCalledWith(REMOTE_REPO, 5, expect.any(Number)));
+    const row = await waitFor(() => configRow("pull.rebase"));
+
+    // 远端仓库：仍可编辑仓库作用域，但说明修改作用于远端；本机文件选择器不出现。
+    expect(document.querySelector('[data-git-config-scope="local"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector("[data-git-config-panel]")?.textContent).toContain("当前为 SSH 远端仓库");
+    expect(within(configRow("commit.template")).queryByRole("button", { name: "选择文件" })).toBeNull();
+
+    // 非预设值保留为当前选项，而不是显示空白。
+    const trigger = within(row).getByRole("button", { name: "拉取整合策略（pull.rebase）" });
+    await waitFor(() => expect(trigger.dataset.value).toBe("interactive"));
+    expect(trigger.textContent).toContain("interactive");
   });
 });
 
 describe("R9 SettingsModal 外部工具配置", () => {
-  it("支持自动探测、一键应用预设、插入占位符并保存纯参数数组配置，SSH 远端展示仅本地限制提示", async () => {
+  it("本地仓库：自动探测并一键加入预设、手动选择可执行文件并插入占位符，经设置页保存为纯参数数组并回报外壳", async () => {
     const detected: DetectedExternalTool[] = [
       {
         kind: "editor",
@@ -345,28 +346,15 @@ describe("R9 SettingsModal 外部工具配置", () => {
     const onExternalTools = vi.fn();
 
     render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
-        disabled: false,
-        section: "externalTools",
-        repoPath: REMOTE_REPO,
-        onExternalTools,
-        onClose: vi.fn(),
-        onTheme: vi.fn(),
-        onRedetect: vi.fn(),
-        onChooseGit: vi.fn(),
-        onClearGit: vi.fn(),
-      },
+      props: { ...SETTINGS_BASE_PROPS, section: "externalTools", repoPath: REPO_A, onExternalTools },
     });
 
-    // SSH 远端显示仅限本地提示。
-    expect(document.querySelector('[data-external-tools-remote-note]')?.textContent).toContain("仅支持本地仓库");
+    // 本地仓库不显示「仅支持本地仓库」的降级提示。
+    expect(document.querySelector("[data-external-tools-remote-note]")).toBeNull();
 
-    // 触发自动探测并应用探测到的编辑器预设。
+    // 自动探测并一键加入探测到的编辑器预设。
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tools-detect]")!);
     await waitFor(() => expect(mocks.api.detectExternalTools).toHaveBeenCalledTimes(1));
-
     const presetBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>('[data-apply-detected="editor:vscode"]');
       expect(btn).toBeTruthy();
@@ -374,27 +362,61 @@ describe("R9 SettingsModal 外部工具配置", () => {
     });
     await fireEvent.click(presetBtn);
 
-    // 手动选择外部 Diff 工具可执行文件并点击占位符芯片。
+    // 手动添加外部对比工具：选择可执行文件并点击占位符芯片。
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-external-tool-add="diffTool"]')!);
     const diffCard = document.querySelector<HTMLElement>('[data-external-tool-kind="diffTool"]')!;
     await fireEvent.click(within(diffCard).getByRole("button", { name: "选择…" }));
     await waitFor(() => expect(mocks.pickFile).toHaveBeenCalled());
+    await waitFor(() =>
+      expect((within(diffCard).getByRole("textbox", { name: "外部对比工具可执行文件路径" }) as HTMLInputElement).value).toBe(
+        "C:/Tools/WinMergeU.exe",
+      ),
+    );
     await fireEvent.click(within(diffCard).getByRole("button", { name: "{local}" }));
     await fireEvent.click(within(diffCard).getByRole("button", { name: "{remote}" }));
+    await waitFor(() => expect(document.querySelector("[data-settings-nav-dirty]"), "设置页导航标出未保存修改").toBeTruthy());
 
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tools-save]")!);
     await waitFor(() => expect(mocks.api.setExternalTools).toHaveBeenCalledTimes(1));
     const savedPayload = mocks.api.setExternalTools.mock.calls[0][0] as ExternalToolsConfig;
-    expect(savedPayload.editor).toEqual({
+    const editor = savedPayload.tools?.find((tool) => tool.kind === "editor");
+    expect(editor).toMatchObject({
       presetId: "vscode",
       executable: "C:/Programs/Code.exe",
       args: ["{repo}", "--goto", "{file}:{line}:{col}"],
     });
-    expect(savedPayload.diffTool).toEqual({
-      presetId: null,
-      executable: "C:/Tools/WinMergeU.exe",
-      args: ["{local}", "{remote}"],
+    const diff = savedPayload.tools?.find((tool) => tool.kind === "diffTool");
+    expect(diff).toMatchObject({ executable: "C:/Tools/WinMergeU.exe", args: ["{local}", "{remote}"] });
+    expect(savedPayload.defaults).toMatchObject({ editor: editor!.id, diffTool: diff!.id });
+    // 保存结果经 SettingsModal 回报外壳，未保存标记随之清除。
+    await waitFor(() => expect(onExternalTools).toHaveBeenCalledWith(expect.objectContaining({ tools: savedPayload.tools })));
+    await waitFor(() => expect(document.querySelector("[data-settings-nav-dirty]")).toBeNull());
+  });
+
+  it("SSH 远端仓库与未打开仓库：远端显示仅本地可用的降级提示，配置仍可编辑并保存（作用于本机全局配置）", async () => {
+    mocks.api.setExternalTools.mockImplementation(async (cfg: ExternalToolsConfig) => cfg);
+    const onExternalTools = vi.fn();
+    const remote = render(SettingsModal, {
+      props: { ...SETTINGS_BASE_PROPS, section: "externalTools", repoPath: REMOTE_REPO, onExternalTools },
     });
-    expect(onExternalTools).toHaveBeenCalledWith(savedPayload);
+    expect(document.querySelector("[data-external-tools-remote-note]")?.textContent).toContain("仅支持本地仓库");
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-external-tool-add="terminal"]')!);
+    const terminalCard = document.querySelector<HTMLElement>('[data-external-tool-kind="terminal"]')!;
+    await fireEvent.input(within(terminalCard).getByRole("textbox", { name: "外部终端可执行文件路径" }), {
+      target: { value: "C:/Tools/wt.exe" },
+    });
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tools-save]")!);
+    await waitFor(() => expect(mocks.api.setExternalTools).toHaveBeenCalledTimes(1));
+    const payload = mocks.api.setExternalTools.mock.calls[0][0] as ExternalToolsConfig;
+    expect(payload.tools?.find((tool) => tool.kind === "terminal")?.executable).toBe("C:/Tools/wt.exe");
+    await waitFor(() => expect(onExternalTools).toHaveBeenCalledTimes(1));
+    remote.unmount();
+
+    // 未打开仓库：没有远端降级提示。
+    render(SettingsModal, { props: { ...SETTINGS_BASE_PROPS, section: "externalTools", repoPath: null } });
+    expect(document.querySelector('[data-external-tool-kind="editor"]')).toBeTruthy();
+    expect(document.querySelector("[data-external-tools-remote-note]")).toBeNull();
   });
 });
 

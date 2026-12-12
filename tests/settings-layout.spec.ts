@@ -55,11 +55,11 @@ afterEach(() => {
 });
 
 describe("设置分区目录与聚焦架构", () => {
-  it("侧栏按 3 个心智分组列出全部 10 个分区，默认仅展示当前聚焦分区", async () => {
+  it("侧栏按 3 个心智分组列出全部 11 个分区，默认仅展示当前聚焦分区", async () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
     expect(within(nav).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
-      "外观", "快捷键", "仓库", "Git 配置", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
+      "外观", "快捷键", "仓库", "Git 配置", "身份档案", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
     ]);
 
     const groups = [...nav.querySelectorAll<HTMLElement>("[data-settings-nav-group]")].map((group) => ({
@@ -69,13 +69,13 @@ describe("设置分区目录与聚焦架构", () => {
     }));
     expect(groups).toEqual([
       { id: "general", label: "通用", items: ["外观", "快捷键"] },
-      { id: "repo", label: "仓库与 Git", items: ["仓库", "Git 配置", "外部工具"] },
+      { id: "repo", label: "仓库与 Git", items: ["仓库", "Git 配置", "身份档案", "外部工具"] },
       { id: "environment", label: "集成与环境", items: ["合并请求", "终端", "远程 SSH", "运行环境", "应用更新"] },
     ]);
 
-    // 默认聚焦外观分区，其余 9 个分区均 hidden。
+    // 默认聚焦外观分区，其余 10 个分区均 hidden。
     const allSections = [...document.querySelectorAll<HTMLElement>("[data-settings-section]")];
-    expect(allSections).toHaveLength(10);
+    expect(allSections).toHaveLength(11);
     expect(allSections.filter((node) => !node.hidden).map((node) => node.dataset.settingsSection)).toEqual(["appearance"]);
 
     // 点击侧栏切换到「仓库」分区，聚焦态随之切换。
@@ -107,7 +107,7 @@ describe("设置分区目录与聚焦架构", () => {
     const searchInput = screen.getByLabelText("搜索设置");
     const banner = document.querySelector<HTMLElement>("[data-settings-search-banner]")!;
     await fireEvent.click(within(banner).getByRole("button", { name: "清空搜索" }));
-    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(11));
     expect(document.querySelector("[data-settings-search-banner]")).toBeNull();
     expect(document.activeElement).toBe(searchInput);
     expect(
@@ -160,7 +160,7 @@ describe("设置分区目录与聚焦架构", () => {
 
     const searchInput = screen.getByLabelText("搜索设置");
     await fireEvent.click(within(empty).getByRole("button", { name: "清空搜索" }));
-    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(11));
     expect(document.querySelector(".settings-empty.large")).toBeNull();
     expect(document.activeElement).toBe(searchInput);
 
@@ -172,7 +172,7 @@ describe("设置分区目录与聚焦架构", () => {
       return btn!;
     });
     await fireEvent.click(inlineClear);
-    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(10));
+    await waitFor(() => expect(within(nav).getAllByRole("button")).toHaveLength(11));
     expect(document.activeElement).toBe(searchInput);
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
     expect(document.querySelector<HTMLElement>('[data-settings-section="terminal"]')!.hidden).toBe(true);

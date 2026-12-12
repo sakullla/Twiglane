@@ -609,6 +609,9 @@ const ADDED_COMMAND_IDS = [
   "task.patch",
   "task.localReview",
   "task.gitConfig",
+  "task.identity",
+  "task.ignoreRules",
+  "task.discardBackups",
   "task.externalTools",
   "task.bisect",
   "task.clean",
@@ -655,6 +658,9 @@ const ADDED_COMMAND_TITLES = [
   "补丁导出与应用…",
   "本地审阅工作区改动",
   "Git 配置…",
+  "身份档案…",
+  "忽略规则…",
+  "最近放弃…",
   "外部工具配置…",
   "二分排查…",
   "清理未跟踪文件…",
@@ -1393,7 +1399,8 @@ describe("应用外壳", () => {
     await openRepo();
     const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
     await fireEvent.click(within(nav()).getByRole("button", { name: "提交历史" }));
-    const search = await screen.findByLabelText("搜索说明或提交哈希");
+    // 历史面板是懒加载模块：整文件并发运行、机器较忙时首次加载可能超过 findBy 默认的 1 秒。
+    const search = await screen.findByLabelText("搜索说明或提交哈希", undefined, { timeout: 5000 });
     await fireEvent.input(search, { target: { value: "abc" } });
     await waitFor(() => expect(mocks.historyPage.mock.calls.some((call) => call[1] === "abc")).toBe(true));
 
@@ -1937,7 +1944,7 @@ describe("应用外壳", () => {
     // 入口三：拖入目录没有可以置灰的条目，所以必须给出同一个原因，而不是什么都不发生。
     await dragEvent("drop", ["C:/another"]);
     expect(mocks.addRepository, "差异续读时拖入目录也不能切换").not.toHaveBeenCalled();
-    await waitFor(() => expect(document.querySelector(".toast.ok .toast-text")?.textContent).toBe("正在读取，稍后再试"));
+    await waitFor(() => expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("正在读取，稍后再试"));
 
     // 入口一：命令面板就地禁用并说明「正在读取」，点了也不会偷偷发请求。
     let palette = await openPalette();
@@ -2168,7 +2175,7 @@ describe("应用外壳", () => {
     expect(mocks.switchBranch).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "当前分支 develop" })).toBe(trigger);
     expect(document.activeElement).toBe(trigger);
-    await waitFor(() => expect(document.querySelector(".toast.ok .toast-text")?.textContent).toBe("已切换到 develop"));
+    await waitFor(() => expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("已切换到 develop"));
   });
 
   it("分支弹层：切换失败时弹层内显示原因，分支和文件列表都不变，重试能成功", async () => {
@@ -2399,7 +2406,7 @@ describe("应用外壳", () => {
     await waitFor(() => expect(mocks.pushToRemote).toHaveBeenCalledWith(repoPath, "mirror", 4, expect.any(Number)));
     expect(screen.getByText("正在推送到 mirror")).toBeTruthy();
     finish(snapshot);
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe("已推送到 mirror，没有强行推送，上游保持不变。"));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe("已推送到 mirror，没有强行推送，上游保持不变。"));
   });
 
   it("焦点不在任何控件上时，方向键直接进入当前视图的主列表；文本框与弹层不受影响", async () => {
@@ -2479,7 +2486,7 @@ describe("应用外壳", () => {
 
     // 命令面板的「新建分支」与「切换分支」：和标题栏入口落到同一处。
     let branchPalette = await openPalette();
-    await fireEvent.click(within(branchPalette).getByRole("option", { name: "新建分支" }));
+    await fireEvent.click(within(branchPalette).getByRole("option", { name: /^新建分支/ }));
     await waitFor(() => expect(document.querySelector('[data-task-modal="branch"]')).toBeTruthy());
     expect(createForm(), "面板里的新建分支同样直接展开表单").toBeTruthy();
     await closeModal();
@@ -4154,11 +4161,11 @@ describe("应用外壳", () => {
     const palette = await openPalette();
     await fireEvent.click(within(palette).getByRole("option", { name: /^添加仓库/ }));
     await waitFor(() => expect(mocks.addRepository).toHaveBeenCalledWith("C:/plain-folder", expect.any(Number)));
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe(message));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe(message));
 
     await dragEvent("drop", ["C:/plain-folder"]);
     await waitFor(() => expect(mocks.addRepository).toHaveBeenCalledTimes(2));
-    expect(document.querySelector(".toast-text")?.textContent, "两个入口给出同一原因").toBe(message);
+    expect(document.querySelector(".toast-message")?.textContent, "两个入口给出同一原因").toBe(message);
     expect(mocks.createRepository).not.toHaveBeenCalled();
     expect(document.querySelector(".welcome"), "仍在起始页，没有被打开成仓库").toBeTruthy();
     expect(screen.getByRole("button", { name: /新建仓库/ }), "下一步入口就在起始页").toBeTruthy();
@@ -4174,7 +4181,7 @@ describe("应用外壳", () => {
     const palette = await openPalette();
     await fireEvent.click(within(palette).getByRole("option", { name: /^添加仓库/ }));
     await waitFor(() => expect(mocks.addRepository).toHaveBeenCalledWith("C:/missing", expect.any(Number)));
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe(message));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe(message));
     expect(mocks.createRepository, "只检查身份，不会为无效路径初始化仓库").not.toHaveBeenCalled();
     expect(document.querySelector(".welcome")).toBeTruthy();
   });
@@ -5569,7 +5576,7 @@ describe("文件操作接线（T3）", () => {
     // 新代次落到外壳，文件树按新代次重读，新目标被选中。
     await waitFor(() => expect(mocks.repositoryDirectory).toHaveBeenLastCalledWith(repoPath, "", false, 5, expect.any(Number)));
     await waitFor(() => expect(row(tree, "notes.md").getAttribute("aria-selected")).toBe("true"));
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe("新建文件完成：notes.md"));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe("新建文件完成：notes.md"));
     // 表单已收起。
     expect(document.querySelector("[data-entry-form]")).toBeNull();
   });
@@ -5670,7 +5677,7 @@ describe("文件操作接线（T3）", () => {
     // 根目录下的目标删掉后选择退回仓库根，不继续指向已经不存在的路径。
     await waitFor(() => expect(row(tree, "src").getAttribute("aria-selected")).toBe("false"));
     expect(document.querySelector('.file-tree-row[aria-selected="true"]')).toBeNull();
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe("已移到系统回收站：README.md"));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe("已移到系统回收站：README.md"));
   });
 
   it("删除确认里取消勾选回收站后，同一个删除命令带上永久标记", async () => {
@@ -5694,7 +5701,7 @@ describe("文件操作接线（T3）", () => {
     // 单选也走同一个删除命令：落点由显式的 permanent=true 决定，不另开一个后端入口。
     await waitFor(() => expect(mocks.repositoryDeleteEntries).toHaveBeenCalledWith(repoPath, ["README.md"], true, 4, expect.any(Number)));
     expect(mocks.repositoryDeleteEntry).not.toHaveBeenCalled();
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe("已永久删除：README.md"));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe("已永久删除：README.md"));
   });
 
   it("多选删除一次提交整批路径，不让每个文件各抢一次写锁", async () => {
@@ -5716,7 +5723,7 @@ describe("文件操作接线（T3）", () => {
     await waitFor(() => expect(mocks.repositoryDeleteEntries).toHaveBeenCalledTimes(1));
     expect(mocks.repositoryDeleteEntries).toHaveBeenCalledWith(repoPath, expect.arrayContaining(["README.md", "src"]), false, 4, expect.any(Number));
     expect(mocks.repositoryDeleteEntry).not.toHaveBeenCalled();
-    await waitFor(() => expect(document.querySelector(".toast-text")?.textContent).toBe("已移到系统回收站 2 项"));
+    await waitFor(() => expect(document.querySelector(".toast-message")?.textContent).toBe("已移到系统回收站 2 项"));
   });
 
   it("成功后的旧代次快照迟到时不把文件树退回上一次的状态", async () => {

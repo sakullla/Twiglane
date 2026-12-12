@@ -229,7 +229,9 @@ describe("主机增删改与密码", () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
     await openSettings();
     await fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
-    await fireEvent.change(screen.getByLabelText("认证方式"), { target: { value: "password" } });
+    // 「认证方式」已改用 SelectMenu（原生 select 统一改 SelectMenu）：展开后点选「密码」。
+    await fireEvent.click(screen.getByRole("button", { name: "认证方式" }));
+    await fireEvent.click(await screen.findByRole("option", { name: "密码" }));
     await fireEvent.input(screen.getByLabelText("SSH 密码"), { target: { value: "hunter2" } });
     await fireEvent.click(screen.getByRole("button", { name: "保存密码" }));
 

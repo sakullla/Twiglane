@@ -76,6 +76,15 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
   "dialog.shortcuts": "Mod+/",
   "terminal.toggle": "Mod+`",
   "terminal.new": "Mod+Shift+`",
+  /*
+   * R18 补齐的高频动作：Alt+字母沿用 Alt+B / Alt+M 的先例（按物理键位匹配，macOS ⌥ 组合字符不影响）；
+   * 不用 Mod+Shift+A：文件树、历史与标签列表的 Ctrl/⌘+A 全选不区分 Shift，会与「全部暂存」同时触发。
+   */
+  "sync.fetch": "Alt+F",
+  "task.stash": "Alt+S",
+  "stage.all": "Alt+A",
+  "branch.create": "Alt+N",
+  "external.openEditor": "Mod+Shift+E",
 });
 
 const MODIFIER_ONLY_KEYS = new Set([

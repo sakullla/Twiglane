@@ -31,5 +31,7 @@ export default defineConfig({
     maxWorkers: 4,
     environment: "happy-dom",
     include: ["tests/*.spec.ts"],
+    // happy-dom 取消动画时未把 finished 标记为已处理（见文件头注释）。
+    setupFiles: ["tests/setup/happy-dom-animation.ts"],
   },
 });

@@ -761,8 +761,8 @@ describe("cliora v2 审查链接", () => {
       if (!found) throw new Error("没有错误提示");
       return found;
     });
-    const text = toast.querySelector(".toast-text")!;
-    const main = [...text.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent).join("");
+    // R16 通知队列把主文案放在 .toast-message，原始诊断只在 details.toast-detail 里。
+    const main = toast.querySelector(".toast-message")?.textContent ?? "";
     expect(main).toContain("找不到或无法读取");
     expect(main).toContain("回到 Cliora 原会话");
     expect(main).not.toContain("os error");

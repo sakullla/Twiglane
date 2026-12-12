@@ -3589,7 +3589,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
     let (impact, recovery) = if file.untracked {
         (
             "这是未跟踪文件。确认后会删除该文件。".to_string(),
-            "删除后不能通过 Git 恢复；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
+            "删除后不能通过 Git 恢复；放弃前会先备份，可在「最近放弃」中恢复（保留 7 天，最多保留最近 50 次）。".to_string(),
         )
     } else if let Some(original) = &original_path {
         (
@@ -3597,7 +3597,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
                 "这是重命名：{original} → {}。确认后原路径和新路径都会回到当前提交。",
                 file.path
             ),
-            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
+            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，可在「最近放弃」中恢复（保留 7 天，最多保留最近 50 次）。".to_string(),
         )
     } else {
         let staged = file.staged != ChangeKind::None;
@@ -3610,7 +3610,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
         };
         (
             impact.to_string(),
-            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
+            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，可在「最近放弃」中恢复（保留 7 天，最多保留最近 50 次）。".to_string(),
         )
     };
     DiscardFilePlan {

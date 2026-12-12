@@ -96,8 +96,12 @@
     CliLaunchRequest,
     CommitFileChange,
     CommitOptions,
+    ExternalToolKind,
     ExternalToolLaunchRequest,
     ExternalToolsConfig,
+    IdentityApplyResult,
+    IdentityProfile,
+    IdentityProfilesState,
     PatchExportSource,
     ResetResult,
     RestoreCommitFileMode,
@@ -176,11 +180,26 @@
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./lib/components/ContextMenu.svelte";
   import {
     copyPathSubmenu,
+    externalToolMenuGroup,
     ignoreSubmenu,
     joinMenuGroups,
     openWithSubmenu,
+    repoDefaultSubmenu,
     revealInSystemLabel,
   } from "./lib/menu-helpers";
+  import {
+    externalToolLabel,
+    unconfiguredReason,
+    withRepoDefault,
+    type ExternalToolContext,
+    type ExternalToolRequest,
+  } from "./lib/external-tools";
+  import Toasts from "./lib/components/Toasts.svelte";
+  import { toasts, type ToastAction, type ToastTone } from "./lib/toasts.svelte";
+  import { StageQueue } from "./lib/stage-queue.svelte";
+  import { effectiveIdentity, matchProfile, dismissIdentityPrompt } from "./lib/identity";
+  import DiscardBackups from "./lib/components/DiscardBackups.svelte";
+  import IgnoreRulesDialog, { ignoreRulesUnavailableReason } from "./lib/components/IgnoreRulesDialog.svelte";
   import Modal, { openModalCount } from "./lib/components/Modal.svelte";
   import CommitDraft, {
     applyFixupPrefix,
@@ -246,7 +265,8 @@
   import StatusBar from "./lib/components/StatusBar.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
-  import TagManager from "./lib/components/TagManager.svelte";
+  import TagManager, { type TagBranchRequest } from "./lib/components/TagManager.svelte";
+  import { changelogJobs, runningChangelogJobs } from "./lib/components/tags/changelog-jobs.svelte";
   import {
     isRemoteRepositoryKey,
     parseRemoteRepositoryKey,
@@ -296,7 +316,7 @@
   let branchGroups = $state(true);
   /** 设置里的「显示文件视图」：关闭后左栏只有改动与历史，文件视图不挂载。 */
   let filesViewEnabled = $state(true);
-  /** 左栏「标签」视图：默认关闭，设置里开启后才出现。 */
+  /** 左栏「标签」视图：新用户默认开启（由后端设置默认值决定），已有的显式设置保持；读到设置前不显示。 */
   let tagsViewEnabled = $state(false);
   /** 标签视图与标签弹窗共享的排序偏好：默认按时间倒序。 */
   let tagSort = $state<TagSortOrder>("time");
@@ -590,7 +610,7 @@
   let sidebarHidden = $state(false);
   let paneWidth = $derived(fitPaneWidth(widths.files, windowWidth));
   /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools、快捷键置为 shortcuts。 */
-  let settingsSection = $state<"appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null>(null);
+  let settingsSection = $state<"appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null>(null);
   /** R9 持久化的本机外部工具配置（仅本地仓库可用）。 */
   let externalTools = $state<ExternalToolsConfig | null>(null);
   const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库";
@@ -903,7 +923,12 @@
    * Ctrl+Enter 真的提交、Alt+箭头改掉底下的差异选择）。
    */
   function hasRemoteCapability(key: string, cap: string): boolean {
-    return typeof remoteHasCapability === "function" ? remoteHasCapability(key, cap) : true;
+    // 能力查询是纯查表；测试替身可能没有导出这一项，读取时抛错按「未声明限制」处理。
+    try {
+      return typeof remoteHasCapability === "function" ? remoteHasCapability(key, cap) : true;
+    } catch {
+      return true;
+    }
   }
   let canWriteBisect = $derived(
     !remoteKey || (hasRemoteCapability(remoteKey, "bisectMark") && hasRemoteCapability(remoteKey, "bisectReset")),
@@ -919,12 +944,12 @@
   let branchCreateIntent = $state(false);
   /** 从分支弹层右键「从此分支新建」带来的起点；空串表示当前分支。 */
   let branchCreateBase = $state("");
+  /** 起点不是分支名（标签的目标提交）时的显示名，例如「标签 v1.2.0」。 */
+  let branchCreateBaseLabel = $state("");
   /** 从分支搜索无结果直接新建带来的预设名称。 */
   let branchCreateName = $state("");
   /** 「新建工作区」入口：新建表单直接打开「放到新工作区」。 */
   let branchCreateWorktree = $state(false);
-  /** 指针悬停或焦点停在成功通知条上时暂停自动收起，读到一半不会突然消失。 */
-  let toastPaused = $state(false);
   /** 分支弹层右键「删除」：打开分支管理并直接弹出统一的删除确认。 */
   let branchDeleteIntent = $state<{ name: string; remote: boolean } | null>(null);
   let paletteOpen = $state(false);
@@ -968,7 +993,11 @@
     error: string | null;
   } | null>(null);
   let worktreePruneRequest = 0;
-  let recovery = $state<{ discard: (paths?: string[]) => Promise<void>; amendLatest: (expectedHead?: string) => Promise<void> } | null>(null);
+  let recovery = $state<{
+    discard: (paths?: string[]) => Promise<void>;
+    amendLatest: (expectedHead?: string) => Promise<void>;
+    undoLatest: (expectedHead?: string) => Promise<void>;
+  } | null>(null);
   /**
    * 差异是否展开为完整文件（记在本机）：开启时按整份文件加上下文读取，暂存代码块暂不可用。
    * 改动与历史提交共用这一个偏好。
@@ -1602,6 +1631,13 @@
     return { open: false, reason: "在差异里右键一行，或从差异的「更多」菜单打开" };
   });
 
+  /** 「最近放弃」与「忽略规则」入口的不可用原因：远端组件缺少对应能力时提示升级。 */
+  let discardBackupsUnavailable = $derived(
+    remoteKey && !hasRemoteCapability(remoteKey, "discardBackupsList") ? "远端组件版本过旧，升级远端组件后才能恢复放弃的改动" : null,
+  );
+  let ignoreRulesReason = $derived(
+    opened ? ignoreRulesUnavailableReason(opened.summary.path, remoteKey ? hasRemoteCapability : undefined) : "先打开一个仓库",
+  );
   let commandState = $derived<CommandState>({
     hasRepo: opened !== null,
     workspaceView: inTask ? "task" : workspaceView,
@@ -1652,6 +1688,10 @@
     blame: blameCommandState,
     filesViewEnabled,
     tagsViewEnabled,
+    externalEditorReason: unconfiguredReason(externalTools, "editor"),
+    externalTerminalReason: unconfiguredReason(externalTools, "terminal"),
+    ignoreRulesReason: opened ? ignoreRulesReason : null,
+    discardBackupsReason: discardBackupsUnavailable,
     fileHistory: filesNav?.history
       ? { backReason: filesNav.history.backReason, forwardReason: filesNav.history.forwardReason }
       : null,
@@ -1710,14 +1750,113 @@
       .filter((command): command is NonNullable<typeof command> => Boolean(command)),
   );
 
+  /* ---- 通知队列（R16）：外壳的三条旧提示通道统一交给 toast 队列渲染 ----
+   *
+   * banner（失败 / 部分完成）、phaseNote（成功）与 warning（设置读取告警）仍是外壳里的状态变量，
+   * 各写入点的语义不变；这里把每条通道映射成队列里的一条通知：内容变了就换一条（重新计时），
+   * 只是动作可用性变了就原地更新；用户关闭或到时收起时把对应状态清空。
+   * 队列本身负责最多 3 条、悬停 / 聚焦暂停、error 常驻、离场动效与减少动效。
+   */
+  type ShellChannel = "banner" | "phase" | "warning";
+  interface ShellToast {
+    key: string;
+    tone: ToastTone;
+    message: string;
+    detail?: string | null;
+    actions?: ToastAction[];
+    timeout?: number | null;
+  }
+  const channelToasts: Record<ShellChannel, { id: number; key: string } | null> = { banner: null, phase: null, warning: null };
+
+  function syncChannel(channel: ShellChannel, next: ShellToast | null) {
+    const current = channelToasts[channel];
+    if (!next) {
+      channelToasts[channel] = null;
+      if (current) toasts.dismiss(current.id);
+      return;
+    }
+    if (current && current.key === next.key && toasts.has(current.id)) {
+      toasts.update(current.id, { actions: next.actions ?? [] });
+      return;
+    }
+    if (current) toasts.dismiss(current.id);
+    const id = toasts.push({
+      tone: next.tone,
+      message: next.message,
+      detail: next.detail ?? null,
+      actions: next.actions ?? [],
+      ...(next.timeout !== undefined ? { timeout: next.timeout } : {}),
+    });
+    channelToasts[channel] = { id, key: next.key };
+  }
+
   $effect(() => {
-    const note = phaseNote;
-    if (!note || (remoteKey ? visiblePushFailure && remoteRepoState?.pushContinuation : pushRetry) || toastPaused) return;
-    const timer = setTimeout(() => {
-      if (phaseNote === note) phaseNote = null;
-    }, 6000);
-    return () => clearTimeout(timer);
+    const message = banner;
+    if (!message) {
+      untrack(() => syncChannel("banner", null));
+      return;
+    }
+    const tone: ToastTone = bannerTone === "error" ? "error" : "warn";
+    const detail = bannerDetail && bannerDetail.banner === message ? bannerDetail.text : null;
+    const actions: ToastAction[] = [];
+    if (forceBanner === message && forcePushAvailable) {
+      actions.push({
+        label: "强制推送（安全）…",
+        primary: true,
+        disabledReason: writeLocked ? "正在执行其他操作" : null,
+        run: openForcePush,
+      });
+    }
+    if (externalToolBanner === message) {
+      actions.push({
+        label: "外部工具设置…",
+        run: () => {
+          banner = null;
+          externalToolBanner = null;
+          openSettings("externalTools");
+        },
+      });
+    }
+    const key = `${tone}\u0000${message}\u0000${detail ?? ""}`;
+    untrack(() => syncChannel("banner", { key, tone, message, detail, actions }));
   });
+
+  $effect(() => {
+    const message = phaseNote;
+    // 推送还有待续的步骤（重试推送）时，成功提示不自动收起：它说明了为什么还要再点一次。
+    const sticky = Boolean(remoteKey ? visiblePushFailure && remoteRepoState?.pushContinuation : pushRetry);
+    untrack(() =>
+      syncChannel("phase", message ? { key: `${sticky}\u0000${message}`, tone: "success", message, timeout: sticky ? null : undefined } : null),
+    );
+  });
+
+  $effect(() => {
+    const message = warning;
+    untrack(() => syncChannel("warning", message ? { key: message, tone: "warn", message } : null));
+  });
+
+  /** 通道对应的通知被关闭或到时收起：清掉外壳里的状态，下一次同样的提示仍能再出现。 */
+  $effect(() => {
+    const items = toasts.items;
+    untrack(() => {
+      for (const channel of ["banner", "phase", "warning"] as const) {
+        const current = channelToasts[channel];
+        if (!current || items.some((item) => item.id === current.id)) continue;
+        channelToasts[channel] = null;
+        if (channel === "banner") {
+          banner = null;
+          externalToolBanner = null;
+        } else if (channel === "phase") {
+          phaseNote = null;
+        } else {
+          warning = null;
+        }
+      }
+    });
+  });
+  // 新外壳建立时（测试、热更新）先清空队列：上一个外壳留下的常驻错误通知不能带过来。
+  // 放在初始化阶段而不是卸载时：卸载时清空会触发离场动画，动画随即被销毁取消。
+  toasts.clear();
 
   /** Git 恢复可用后重新武装诊断入口：下次缺失时它还要再出现一次。 */
   $effect(() => {
@@ -1807,6 +1946,402 @@
     bannerTone = "error";
     bannerDetail = friendly.detail ? { banner: friendly.message, text: friendly.detail } : null;
     live = friendly.message;
+  }
+
+  /* ---- 可操作的成功通知（R16）：撤销提交、撤销批量暂存、恢复放弃 ---- */
+
+  /** 最近一次本地提交的撤销通知：条件不再满足时按钮失效并说明原因，而不是悄悄消失。 */
+  let commitUndo = $state<{ id: number; repo: string; oid: string } | null>(null);
+
+  function commitUndoReason(repo: string, oid: string): string | null {
+    const current = opened;
+    if (!current || current.summary.path !== repo) return "已切换仓库，不能撤销这次提交";
+    const branch = current.snapshot.branch;
+    if (branch.headOid !== oid) return "当前分支已不在这次提交上，不能撤销";
+    if (branch.upstream && branch.ahead === 0) return "这次提交已推送，不能撤销";
+    if (writeLocked) return BUSY_REASON;
+    return null;
+  }
+
+  function commitUndoActions(repo: string, oid: string): ToastAction[] {
+    return [
+      {
+        label: "撤销提交",
+        primary: true,
+        disabledReason: commitUndoReason(repo, oid),
+        // 走「撤销最近提交」的既有预览与确认：只撤销这一次提交（expectedHead），改动回到暂存区。
+        run: () => recovery?.undoLatest(oid),
+      },
+    ];
+  }
+
+  function showCommitUndo(repo: string, oid: string, summary: string) {
+    // 与 notice() 一致：成功结论出现时收起上一次的失败通知，二者不能同时挂着。
+    phaseNote = null;
+    banner = null;
+    externalToolBanner = null;
+    if (commitUndo) toasts.dismiss(commitUndo.id);
+    const id = toasts.push({ tone: "success", message: summary, dedupeKey: "commit-undo", actions: commitUndoActions(repo, oid) });
+    commitUndo = { id, repo, oid };
+  }
+
+  $effect(() => {
+    const entry = commitUndo;
+    if (!entry) return;
+    // 跟踪 HEAD、领先数、仓库与写锁：任一变化都重新计算按钮是否可用。
+    void opened?.snapshot.branch.headOid;
+    void opened?.snapshot.branch.ahead;
+    void writeLocked;
+    untrack(() => {
+      if (!toasts.has(entry.id)) {
+        commitUndo = null;
+        return;
+      }
+      toasts.update(entry.id, { actions: commitUndoActions(entry.repo, entry.oid) });
+    });
+  });
+
+  /**
+   * 批量暂存（多选或「全部暂存」）成功后的撤销：只在这批文件仍然全部处于已暂存时可用。
+   * 不按 generation 判定——git add 写索引后监视器会推高 generation，那样撤销几乎总是立刻失效；
+   * 这里看的是这批路径在最新快照里的真实暂存状态，任何一个被改动过就不再整批撤销。
+   */
+  let stageUndo = $state<{ id: number; repo: string; paths: string[] } | null>(null);
+
+  function stageUndoReason(repo: string, paths: readonly string[]): string | null {
+    if (opened?.summary.path !== repo) return "已切换仓库，不能撤销这次暂存";
+    const files = new Map(opened.snapshot.files.map((file) => [file.path, file]));
+    if (paths.some((path) => (files.get(path)?.staged ?? "none") === "none")) {
+      return "部分文件的暂存状态已经变化，不能再整批撤销";
+    }
+    if (writeLocked && !stageQueue.busy) return BUSY_REASON;
+    return null;
+  }
+
+  function stageUndoActions(repo: string, paths: string[]): ToastAction[] {
+    return [
+      {
+        label: "撤销",
+        primary: true,
+        disabledReason: stageUndoReason(repo, paths),
+        run: () => {
+          if (stageUndoReason(repo, paths)) return;
+          void unstagePaths(paths);
+        },
+      },
+    ];
+  }
+
+  function showStageUndo(repo: string, paths: string[]) {
+    if (paths.length < 2) return;
+    if (stageUndo) toasts.dismiss(stageUndo.id);
+    const id = toasts.push({
+      tone: "success",
+      message: `已暂存 ${paths.length} 个文件`,
+      dedupeKey: "stage-undo",
+      actions: stageUndoActions(repo, paths),
+    });
+    stageUndo = { id, repo, paths };
+  }
+
+  $effect(() => {
+    const entry = stageUndo;
+    if (!entry) return;
+    void opened?.snapshot.files;
+    void opened?.summary.path;
+    void writeLocked;
+    untrack(() => {
+      if (!toasts.has(entry.id)) {
+        stageUndo = null;
+        return;
+      }
+      toasts.update(entry.id, { actions: stageUndoActions(entry.repo, entry.paths) });
+    });
+  });
+
+  /** 「最近放弃」窗口：focusId 定位到某次放弃，autoRestore 打开后直接恢复它。 */
+  let discardBackupsRequest = $state<{ focusId: string | null; autoRestore: boolean } | null>(null);
+
+  function openDiscardBackups(focusId: string | null = null, autoRestore = false) {
+    if (!opened) return;
+    if (discardBackupsUnavailable) {
+      notice(discardBackupsUnavailable, "warn");
+      return;
+    }
+    discardBackupsRequest = { focusId, autoRestore };
+  }
+
+  /** 整文件放弃完成：同一条通知说明结果并给出「恢复」，不再另弹一条成功提示。 */
+  function onDiscarded(result: { files: unknown[]; backupId?: string | null }, repo: string) {
+    if (!result.backupId || opened?.summary.path !== repo) return;
+    const message = phaseNote ?? `已放弃 ${result.files.length} 个文件的修改。`;
+    phaseNote = null;
+    const backupId = result.backupId;
+    toasts.push({
+      tone: "success",
+      message,
+      dedupeKey: "discard-restore",
+      timeout: 10000,
+      actions: [
+        { label: "恢复", primary: true, run: () => openDiscardBackups(backupId, true) },
+        { label: "最近放弃…", run: () => openDiscardBackups(backupId, false) },
+      ],
+    });
+  }
+
+  /** 按块 / 按行放弃没有返回备份 ID：通知里给出「最近放弃…」，最新的一条就是这次。 */
+  function noticeDiscardPatch(message: string) {
+    phaseNote = null;
+    live = message;
+    toasts.push({
+      tone: "success",
+      message,
+      dedupeKey: "discard-restore",
+      timeout: 10000,
+      actions: discardBackupsUnavailable ? [] : [{ label: "最近放弃…", primary: true, run: () => openDiscardBackups() }],
+    });
+  }
+
+  /** 换仓库时收起只属于原仓库的通知：撤销提交 / 暂存、身份提示。 */
+  function dismissRepoToasts() {
+    if (commitUndo) toasts.dismiss(commitUndo.id);
+    if (stageUndo) toasts.dismiss(stageUndo.id);
+    commitUndo = null;
+    stageUndo = null;
+    toasts.dismissKey("identity-prompt");
+    identityPrompt = null;
+  }
+
+  /* ---- 身份档案（R9）：标题栏显示当前身份；打开仓库时按规则非阻塞地提示应用，不自动写入 ---- */
+
+  let repoIdentity = $state<{ repo: string; label: string } | null>(null);
+  let identityState = $state<IdentityProfilesState | null>(null);
+  let identityPrompt = $state<{ repo: string; profileId: string } | null>(null);
+  let identitySerial = 0;
+  const identitySupported = () => typeof api.identityProfilesGet === "function" && typeof api.gitConfigList === "function";
+
+  /**
+   * 读当前仓库生效的提交身份； prompt 为真时再按档案规则判断要不要提示。
+   * 读取失败不影响打开仓库，也不弹错误。
+   */
+  async function loadRepoIdentity(repo: string, generation: number, prompt: boolean) {
+    if (!identitySupported()) return;
+    const serial = ++identitySerial;
+    try {
+      const config = await api.gitConfigList(repo, generation, nextId());
+      if (serial !== identitySerial || opened?.summary.path !== repo || !config) return;
+      if (typeof config.generation === "number") adoptGeneration(config.generation);
+      repoIdentity = { repo, label: effectiveIdentity(config).label };
+      if (!prompt) return;
+      const localEmail = config.entries.find((entry) => entry.key.toLowerCase() === "user.email")?.localValue ?? null;
+      if (localEmail && localEmail.trim()) return;
+      const state = identityState ?? (await api.identityProfilesGet());
+      if (serial !== identitySerial || opened?.summary.path !== repo || !state) return;
+      identityState = state;
+      if (state.profiles.length === 0) return;
+      const remotes = await api
+        .remoteState(repo, opened.generation, nextId())
+        .then((result) => result.remotes.flatMap((remote) => [remote.fetchUrl, remote.pushUrl ?? ""]).filter(Boolean))
+        .catch(() => [] as string[]);
+      if (serial !== identitySerial || opened?.summary.path !== repo) return;
+      const hit = matchProfile(repo, remotes, localEmail, state.promptDismissed, state.profiles);
+      if (hit) showIdentityPrompt(repo, hit.profile, `${hit.rule.kind === "remoteHost" ? "远程主机" : "仓库路径"}命中规则 ${hit.rule.pattern}`);
+    } catch {
+      // 身份只是辅助信息：读不到时标题栏不显示，也不提示。
+    }
+  }
+
+  function showIdentityPrompt(repo: string, profile: IdentityProfile, reason: string) {
+    identityPrompt = { repo, profileId: profile.id };
+    toasts.push({
+      tone: "info",
+      message: `本仓库还没有设置提交邮箱，要应用身份「${profile.label}」吗？`,
+      detail: `${profile.userName} <${profile.userEmail}> · ${reason}。只写入本仓库配置，不改全局。`,
+      dedupeKey: "identity-prompt",
+      timeout: null,
+      actions: [
+        { label: "应用", primary: true, run: () => applyIdentity(repo, profile) },
+        { label: "忽略", run: () => (identityPrompt = null) },
+        { label: "不再提示此仓库", run: () => dismissIdentity(repo) },
+      ],
+    });
+  }
+
+  async function applyIdentity(repo: string, profile: IdentityProfile) {
+    identityPrompt = null;
+    const current = opened;
+    if (!current || current.summary.path !== repo) return;
+    if (writeLocked) {
+      notice("正在执行其他操作，身份没有应用。可稍后在「设置 → 身份档案」里应用。", "warn");
+      return;
+    }
+    try {
+      const result = await api.identityProfileApply(repo, profile.id, current.generation, nextId());
+      if (opened?.summary.path !== repo) return;
+      identityApplied(result);
+    } catch (error) {
+      if (opened?.summary.path === repo) handleMutationError(error, "应用身份");
+    }
+  }
+
+  /** 身份应用结果：已写与失败项分别说明，并刷新标题栏里的当前身份。 */
+  function identityApplied(result: IdentityApplyResult, announce = true) {
+    if (!opened) return;
+    adoptGeneration(result.generation);
+    repoIdentity = { repo: opened.summary.path, label: effectiveIdentity(result.config).label };
+    // 设置页里应用时那里已就地列出已写与失败项，这里只刷新标题栏。
+    if (!announce) return;
+    const name = identityState?.profiles.find((profile) => profile.id === result.profileId)?.label ?? result.profileId;
+    if (result.failed.length === 0) {
+      notice(`已应用身份「${name}」：写入 ${result.written.join("、")}。`);
+    } else {
+      bannerTone = "warn";
+      banner = `身份「${name}」只应用了一部分：${result.written.length > 0 ? `已写入 ${result.written.join("、")}；` : ""}${result.failed.map((item) => item.key).join("、")} 没有写入。`;
+      bannerDetail = { banner, text: result.failed.map((item) => `${item.key}：${item.message}`).join("\n") };
+      live = banner;
+    }
+  }
+
+  async function dismissIdentity(repo: string) {
+    identityPrompt = null;
+    const state = identityState;
+    if (!state || typeof api.identityProfilesSet !== "function") return;
+    try {
+      const next = dismissIdentityPrompt(state, repo);
+      const saved = await api.identityProfilesSet(next);
+      identityState = saved ?? next;
+      notice("本仓库不再提示应用身份，可在「设置 → 身份档案」里恢复。");
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  /* ---- 变更日志后台导出（R6）：离开标签视图后，进度与「取消」改由一条常驻通知承载 ---- */
+  let changelogToast: { id: number; jobId: string } | null = null;
+  /** 用户手动关掉过进度通知的任务：不再重新弹出（结束时的结果仍由任务自己通知）。 */
+  const changelogToastDismissed = new Set<string>();
+  $effect(() => {
+    const repo = opened?.summary.path ?? null;
+    const job = repo && workspaceView !== "tags" ? (runningChangelogJobs(repo).find((item) => !item.attached) ?? null) : null;
+    const message = job
+      ? `正在导出「${job.tagName}」的变更日志：${job.total !== null ? `${job.done} / ${job.total}` : `${job.done}`} 个提交${job.cancelling ? "（正在取消）" : ""}`
+      : null;
+    untrack(() => {
+      const current = changelogToast;
+      if (current && !toasts.has(current.id)) {
+        changelogToastDismissed.add(current.jobId);
+        changelogToast = null;
+      }
+      if (!job || !message || changelogToastDismissed.has(job.jobId)) {
+        if (changelogToast) toasts.dismiss(changelogToast.id);
+        changelogToast = null;
+        return;
+      }
+      const actions: ToastAction[] = [
+        {
+          label: "取消导出",
+          keepOpen: true,
+          disabledReason: job.cancelling ? "正在取消" : null,
+          run: () => changelogJobs.cancel(job.jobId),
+        },
+        { label: "查看标签", run: () => runCommand("view.tags") },
+      ];
+      if (changelogToast?.jobId === job.jobId) {
+        toasts.update(changelogToast.id, { message, actions });
+        return;
+      }
+      if (changelogToast) toasts.dismiss(changelogToast.id);
+      changelogToast = { id: toasts.push({ tone: "info", message, timeout: null, actions }), jobId: job.jobId };
+    });
+  });
+
+  /* ---- 忽略规则（R10） ---- */
+  let ignoreRulesRequest = $state<{ returnFocus: HTMLElement | null } | null>(null);
+  function openIgnoreRules() {
+    if (!opened) return;
+    if (ignoreRulesReason) {
+      notice(ignoreRulesReason, "warn");
+      return;
+    }
+    ignoreRulesRequest = { returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null };
+  }
+
+  /* ---- 外部工具（R11/R14）：各入口共用同一份配置、仓库键与设置入口 ---- */
+  let externalToolContext = $derived<ExternalToolContext>({
+    config: externalTools,
+    repoKey: opened?.summary.path ?? null,
+    onOpenSettings: () => openSettings("externalTools"),
+  });
+
+  /** 组件上报的启动请求不带仓库路径：外壳补上当前仓库后统一启动。 */
+  function launchExternalTool(request: ExternalToolRequest): Promise<boolean> {
+    if (!opened) return Promise.resolve(false);
+    return openExternalTool({ ...request, repoPath: opened.summary.path });
+  }
+
+  /** 文件行菜单里的外部编辑器入口：带工具名的主项、「用…打开」子菜单，未配置时置灰并给出设置入口。 */
+  function externalEditorEntries(path: string, deleted: boolean): ContextMenuEntry[] {
+    return externalToolMenuGroup(externalToolContext, [
+      {
+        kind: "editor",
+        id: "external-editor",
+        disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : null),
+        run: (toolId) => void launchExternalTool({ kind: "editor", relativePath: path, toolId }),
+      },
+    ]);
+  }
+
+  /** 「打开方式 ▸」：外部编辑器入口排在最前，其后是默认程序与系统文件管理器。 */
+  function fileOpenWithSubmenu(path: string, deleted: boolean): ContextMenuEntry | null {
+    const item = openWithSubmenu({
+      remote: Boolean(remoteKey),
+      deleted,
+      defaultApp: { run: () => void openWithDefault(path) },
+      reveal: { run: () => void revealInFolder(path) },
+    });
+    if (!item || !("submenu" in item) || !item.submenu) return item;
+    return { ...item, submenu: [...externalEditorEntries(path, deleted), { separator: true }, ...item.submenu] };
+  }
+
+  /** 仓库级外部工具入口（标题栏仓库菜单）：编辑器、终端与「设为本仓库默认」。 */
+  let repoExternalToolEntries = $derived.by<ContextMenuEntry[]>(() => {
+    if (!opened) return [];
+    const entries = externalToolMenuGroup(externalToolContext, [
+      {
+        kind: "editor",
+        id: "external-editor",
+        target: "repo",
+        disabledReason: externalToolDisabledReason,
+        run: (toolId) => void launchExternalTool({ kind: "editor", relativePath: null, toolId }),
+      },
+      {
+        kind: "terminal",
+        id: "external-terminal",
+        target: "repo",
+        disabledReason: externalToolDisabledReason,
+        run: (toolId) => void launchExternalTool({ kind: "terminal", relativePath: null, toolId }),
+      },
+    ]);
+    const defaults = externalToolDisabledReason
+      ? null
+      : repoDefaultSubmenu({
+          context: externalToolContext,
+          repoKey: opened.summary.path,
+          onSetRepoDefault: (kind, toolId) => void setRepoDefaultTool(kind, toolId),
+        });
+    return defaults ? [...entries, defaults] : entries;
+  });
+
+  async function setRepoDefaultTool(kind: ExternalToolKind, toolId: string | null) {
+    const repo = opened?.summary.path;
+    if (!repo || typeof api.setExternalTools !== "function") return;
+    try {
+      const saved = await api.setExternalTools(withRepoDefault(externalTools, repo, kind, toolId));
+      externalTools = saved;
+      notice(toolId ? `已设为本仓库默认：${externalToolLabel(kind, saved, repo, "repo")}` : "本仓库改为跟随全局默认工具。");
+    } catch (error) {
+      showError(error);
+    }
   }
 
   /**
@@ -1965,6 +2500,15 @@
         return;
       case "task.externalTools":
         openSettings("externalTools");
+        return;
+      case "task.identity":
+        openSettings("identity");
+        return;
+      case "task.ignoreRules":
+        openIgnoreRules();
+        return;
+      case "task.discardBackups":
+        openDiscardBackups();
         return;
       case "task.bisect":
         openBisect();
@@ -2167,6 +2711,31 @@
       branchCreateName = name ?? "";
       branchCreateWorktree = inWorktree;
     }
+  }
+
+  /**
+   * 标签视图、历史标签胶囊的「基于标签新建分支 / 新建工作区」（R1）：起点是标签解引用后的提交 oid，
+   * 分支弹窗里显示为「标签 vX」。
+   */
+  function createBranchFromTag(request: TagBranchRequest) {
+    openTask("branch");
+    if (taskModal !== "branch") return;
+    branchCreateIntent = true;
+    branchCreateBase = request.oid;
+    branchCreateBaseLabel = request.label;
+    branchCreateName = "";
+    branchCreateWorktree = request.worktree;
+  }
+
+  /** 历史里的标签胶囊「在标签视图中查看」：打开标签视图并选中、滚动到该标签。 */
+  let revealTagName = $state<string | null>(null);
+  function revealTagInView(name: string) {
+    if (!tagsViewEnabled) {
+      notice("标签视图已在设置里关闭，可在「设置 → 仓库」中开启。", "warn");
+      return;
+    }
+    revealTagName = name;
+    runCommand("view.tags");
   }
 
   function runBranchDelete(branch: { name: string; remote: boolean }) {
@@ -2636,8 +3205,11 @@
       notice("当前环境不支持启动本机外部工具。", "warn");
       return false;
     }
+    // 未指定工具时不带 toolId：后端按「仓库默认 → 全局默认 → 唯一工具」解析。
+    const { toolId, ...rest } = request;
+    const payload: ExternalToolLaunchRequest = toolId ? { ...rest, toolId } : rest;
     try {
-      const result = await api.openExternalTool(request);
+      const result = await api.openExternalTool(payload);
       if (result?.note) notice(result.note);
       return true;
     } catch (error) {
@@ -2825,6 +3397,7 @@
     paletteOpen = false;
     branchCreateIntent = false;
     branchCreateBase = "";
+    branchCreateBaseLabel = "";
     branchCreateName = "";
     branchCreateWorktree = false;
     branchDeleteIntent = null;
@@ -2965,7 +3538,7 @@
   }
 
   /** 设置 modal：默认落在外观首屏，Git 诊断/更新/Git 配置/外部工具/快捷键入口另行指定分区。 */
-  function openSettings(section: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "externalTools" | null = null) {
+  function openSettings(section: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null = null) {
     settingsSection = section;
     openTask("settings");
   }
@@ -3221,6 +3794,11 @@
     if (opened?.summary.path !== next.summary.path) {
       editOrigin = null;
       editRequest = null;
+      // 暂存队列与乐观勾选只属于原仓库；只与原仓库有关的撤销 / 身份提示一并收起。
+      stageQueue.reset();
+      dismissRepoToasts();
+      ignoreRulesRequest = null;
+      discardBackupsRequest = null;
     }
     repositoryEpoch += 1;
     if (draftTimer) clearTimeout(draftTimer);
@@ -3325,6 +3903,7 @@
     void loadSelectedDiff();
     void loadCommitTemplate(next.summary.path, next.generation, false);
     void refreshActivityErrorCount(next.summary.path);
+    void loadRepoIdentity(next.summary.path, next.generation, true);
     if (!next.snapshot.branch.unborn) void warmRecentAuthors(next.summary.path, next.generation);
     if (closingClone) closeRepoDialogs();
     if (lostSelection) notice(`上次选中的 ${lostSelection} 已不在当前改动列表中，已保留仓库入口和提交草稿。`);
@@ -4194,15 +4773,52 @@
   }
 
   /** 写操作的失败出口：通知条统一在这里落，调用方还能拿到归一化后的失败去就地说明。 */
-  function handleMutationError(error: unknown, stage?: string, next?: string): AppFailure {
+  function handleMutationError(error: unknown, stage?: string, next?: string, options: { quiet?: boolean } = {}): AppFailure {
     const failure = normalizeError(error);
     if (failure.generation !== undefined && opened && failure.generation > opened.generation) {
       opened = { ...opened, generation: failure.generation };
     }
     if ((failure.code === "stale" || failure.code === "stale_patch") && opened) void refresh();
     const described: AppFailure = { ...failure, message: describeFailure(failure, stage, next) };
-    showError(described);
+    if (options.quiet) {
+      // 失败已在就地位置（例如提交区的推送失败行）完整说明：只交给读屏器，不再弹一条通知。
+      live = described.message;
+      if (opened) void refreshActivityErrorCount(opened.summary.path);
+      return described;
+    }
+    // 通知里的主文只留分类后的可读说明与下一步，Git 的原始输出收进「详情」。
+    const split = splitFailureDetail(failure);
+    if (split.detail) {
+      const message = describeFailure({ ...failure, message: split.message }, stage, next);
+      showError({ ...described, message });
+      bannerDetail = { banner: message, text: split.detail };
+    } else {
+      showError(described);
+    }
     return described;
+  }
+
+  /**
+   * 后端对认证、网络、推送被拒等分类失败的消息形如「分类说明。 原始输出」（git/advice.rs problem_error）：
+   * 分类说明由若干中文句子紧排而成，句号后的第一个空格就是它与原始输出的分界。其他失败原样保留。
+   */
+  const CLASSIFIED_FAILURE_CODES = new Set([
+    "auth",
+    "permission",
+    "remote_missing",
+    "network",
+    "diverged",
+    "push_rejected",
+    "lease_rejected",
+    "local_changes",
+    "branch_unmerged",
+  ]);
+  function splitFailureDetail(failure: AppFailure): { message: string; detail: string | null } {
+    if (!CLASSIFIED_FAILURE_CODES.has(failure.code)) return { message: failure.message, detail: null };
+    const at = failure.message.indexOf("。 ");
+    if (at < 0) return { message: failure.message, detail: null };
+    const detail = failure.message.slice(at + 2).trim();
+    return detail ? { message: failure.message.slice(0, at + 1), detail } : { message: failure.message, detail: null };
   }
 
   /* 当前仓库里存在未保存草稿的路径：表单提前提示，删除确认据此禁用。 */
@@ -4379,21 +4995,58 @@
     await stagePaths([relative]);
   }
 
-  async function stagePaths(paths: string[]) {
-    const current = opened;
-    if (!current || pending || reading || paths.length === 0) return;
-    pending = "stage";
-    live = "正在暂存文件";
-    try {
-      const snapshot = await api.stageFiles(current.summary.path, paths, current.generation, nextId());
-      if (opened?.summary.path !== current.summary.path) return;
+  /**
+   * 暂存队列（R15）：勾选、取消勾选与「全部暂存 / 取消暂存」按点击顺序入队串行执行，
+   * 执行中再点的文件不会被丢弃；队列忙时写锁标为 stage，其他写操作仍被挡在后面。
+   * 乐观勾选由 FileList 读队列显示，失败项回滚并以通知提供「重试」。
+   */
+  const stageQueue = new StageQueue({
+    run: (kind, paths, generation) => {
+      const repo = opened?.summary.path;
+      if (!repo) return Promise.reject({ code: "no_repository", message: "没有打开的仓库。" });
+      live = kind === "stage" ? "正在暂存文件" : "正在取消暂存";
+      return kind === "stage"
+        ? api.stageFiles(repo, paths, generation, nextId())
+        : api.unstageFiles(repo, paths, generation, nextId());
+    },
+    generation: () => opened?.generation ?? 0,
+    onSnapshot: (snapshot) => {
       banner = null;
       applySnapshot(snapshot);
+    },
+    onGeneration: adoptGeneration,
+    scope: () => opened?.summary.path ?? null,
+    onBusyChange: (busy) => {
+      if (busy) {
+        if (pending === null) pending = "stage";
+      } else if (pending === "stage") {
+        pending = null;
+      }
+    },
+    onSettled: (round) => {
+      if (round.failed.length > 0) {
+        live = `${round.failed.length} 个文件没有写入，已恢复原来的勾选状态`;
+        if (opened) void refreshActivityErrorCount(opened.summary.path);
+      } else if (round.done.length > 0) {
+        live = round.done.length === 1 ? `已更新 ${round.done[0]} 的暂存状态` : `已更新 ${round.done.length} 个文件的暂存状态`;
+      }
+    },
+  });
+
+  /** 暂存类写入能否入队：队列自己在忙时可以继续排，其他写操作或读取进行中时不接。 */
+  function stageAccepting(): boolean {
+    if (pending === null && !reading) return true;
+    return pending === "stage" && stageQueue.busy;
+  }
+
+  async function stagePaths(paths: string[]) {
+    const current = opened;
+    if (!current || paths.length === 0) return;
+    if (!stageAccepting()) return;
+    const result = await stageQueue.stage(paths);
+    if (result.ok && result.snapshot && opened?.summary.path === current.summary.path) {
       live = paths.length === 1 ? `已暂存 ${paths[0]}` : `已暂存 ${paths.length} 个文件`;
-    } catch (error) {
-      if (opened?.summary.path === current.summary.path) handleMutationError(error);
-    } finally {
-      pending = null;
+      showStageUndo(current.summary.path, result.paths);
     }
   }
 
@@ -4403,19 +5056,11 @@
 
   async function unstagePaths(paths: string[]) {
     const current = opened;
-    if (!current || pending || reading || paths.length === 0) return;
-    pending = "unstage";
-    live = "正在取消暂存";
-    try {
-      const snapshot = await api.unstageFiles(current.summary.path, paths, current.generation, nextId());
-      if (opened?.summary.path !== current.summary.path) return;
-      banner = null;
-      applySnapshot(snapshot);
+    if (!current || paths.length === 0) return;
+    if (!stageAccepting()) return;
+    const result = await stageQueue.unstage(paths);
+    if (result.ok && opened?.summary.path === current.summary.path) {
       live = paths.length === 1 ? `已取消暂存 ${paths[0]}` : `已取消暂存 ${paths.length} 个文件`;
-    } catch (error) {
-      if (opened?.summary.path === current.summary.path) handleMutationError(error);
-    } finally {
-      pending = null;
     }
   }
 
@@ -4426,6 +5071,8 @@
    * 与后端 settle_read 同样最多 6 次；还不行才说明仓库在持续变化，停下来，其余算未处理。
    */
   async function runBatch(kind: "stage" | "unstage", paths: string[]) {
+    // 排在暂存队列之后：队列里还有未完成的勾选时先等它清空，再按原来的逐文件串行执行。
+    if (stageQueue.busy) await stageQueue.whenIdle();
     const current = opened;
     if (!current || pending || reading || paths.length === 0) return;
     if (isRemoteRepositoryKey(current.summary.path)) {
@@ -4484,6 +5131,7 @@
         banner = summary;
       } else {
         banner = null;
+        if (kind === "stage" && done > 1) showStageUndo(current.summary.path, [...paths]);
       }
       live = summary;
     } finally {
@@ -4581,7 +5229,7 @@
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
       applySnapshot(snapshot);
-      notice("已放弃所选代码块的未暂存修改");
+      noticeDiscardPatch("已放弃所选代码块的未暂存修改");
     } catch (error) {
       if (opened?.summary.path === current.summary.path) handleMutationError(error);
       throw error;
@@ -4611,7 +5259,7 @@
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
       applySnapshot(snapshot);
-      notice(`已放弃选中的 ${lines.length} 行未暂存修改`);
+      noticeDiscardPatch(`已放弃选中的 ${lines.length} 行未暂存修改`);
     } catch (error) {
       if (opened?.summary.path === current.summary.path) handleMutationError(error);
       throw error;
@@ -4736,8 +5384,8 @@
       selectedSet = [];
       banner = result.pushed ? banner : null;
       // 成功要看得见：提交后暂存区清空、说明框收起，界面上只剩「领先」数字悄悄加一。
-      // 与「提交并推送」一样用通知条报出提交了什么，几秒后自动收起。
-      if (!result.pushed) phaseNote = result.summary;
+      // 用通知报出提交了什么，并给出「撤销提交」（R16）；几秒后自动收起。
+      if (!result.pushed) showCommitUndo(current.summary.path, result.oid, result.summary);
       live = result.summary;
       void probeMerge();
       void warmRecentAuthors(current.summary.path, result.generation);
@@ -4812,8 +5460,9 @@
               ? `${commitLabel} ${shortOid(result.oid)} 已完成，重试只推送，不会再次提交。`
               : `${commitLabel} ${shortOid(result.oid)} 已完成。`,
         );
+        // 推送失败只在提交区的推送行里说明一次（带「重试推送」与展开全文），不再同时弹一条通知。
         phaseNote = null;
-        banner = pushFailure;
+        banner = null;
         live = pushFailure;
         void refreshActivityErrorCount(current.summary.path);
       }
@@ -4870,14 +5519,15 @@
         if (remote) {
           remotePushFailure = { head: current.snapshot.branch.headOid, branch: current.snapshot.branch.name };
         }
+        phaseNote = null;
         pushFailure = handleMutationError(
           error,
           "推送",
           normalizeError(error).code === "write_pending"
             ? "请重连核对当前推送回执。"
             : `${remote ? "远端提交" : "本地提交"}已保留；可以继续重试推送，不会再次提交。`,
+          { quiet: true },
         ).message;
-        banner = pushFailure;
       }
     } finally {
       pending = null;
@@ -6550,20 +7200,7 @@
       },
     });
     const submenus: (ContextMenuEntry | null)[] = [
-      openWithSubmenu({
-        remote: Boolean(remoteKey),
-        deleted,
-        externalEditor: {
-          disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
-          run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: row.path }),
-        },
-        defaultApp: {
-          run: () => void openWithDefault(row.path),
-        },
-        reveal: {
-          run: () => void revealInFolder(row.path),
-        },
-      }),
+      fileOpenWithSubmenu(row.path, deleted),
       copyPathSubmenu({
         onCopyRelative: () => void copyText(row.path, "相对路径"),
         onCopyAbsolute: () => void copyText(absolutePath(row.path), "完整路径"),
@@ -6631,20 +7268,7 @@
       }
     }
     const submenus: (ContextMenuEntry | null)[] = [
-      openWithSubmenu({
-        remote: Boolean(remoteKey),
-        deleted,
-        externalEditor: {
-          disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : undefined),
-          run: () => opened && void openExternalTool({ kind: "editor", repoPath: opened.summary.path, relativePath: path }),
-        },
-        defaultApp: {
-          run: () => void openWithDefault(path),
-        },
-        reveal: {
-          run: () => void revealInFolder(path),
-        },
-      }),
+      fileOpenWithSubmenu(path, deleted),
       copyPathSubmenu({
         onCopyRelative: () => void copyText(path, "相对路径"),
         onCopyAbsolute: () => void copyText(absolutePath(path), "完整路径"),
@@ -7335,6 +7959,8 @@
     // 任务级 modal 层占着单槽（任务弹窗或只读阅读窗口）时按键全部让位：
     // 阅读窗口同样由 Modal 占层并让背景 inert，外壳键盘不能落到 inert 底下（R3/R6）。
     if (taskLayerOpen || cloneOpen || dependencyOpen || confirmPath !== null) return;
+    // 「最近放弃」与「忽略规则」同样由 Modal 占层：外壳快捷键不落到它们底下。
+    if (discardBackupsRequest !== null || ignoreRulesRequest !== null) return;
     if (enterPrimaryList(event)) return;
     if (event.key === "Escape") {
       // 上面还有弹层时 Esc 只关那一层；输入框里的 Esc 归输入框。
@@ -7983,6 +8609,13 @@
       : undefined}
     onOpenExternalTerminal={opened ? () => runCommand("external.openTerminal") : undefined}
     externalToolsDisabledReason={externalToolDisabledReason}
+    externalToolEntries={opened ? repoExternalToolEntries : null}
+    identityLabel={opened && repoIdentity?.repo === opened.summary.path ? repoIdentity.label : null}
+    onIdentity={opened ? () => runCommand("task.identity") : undefined}
+    onIgnoreRules={opened ? openIgnoreRules : undefined}
+    ignoreRulesDisabledReason={ignoreRulesReason}
+    onDiscardBackups={opened ? () => openDiscardBackups() : undefined}
+    discardBackupsDisabledReason={discardBackupsUnavailable}
     onRevealRepo={opened ? () => { if (opened) void revealRepoRoot(opened.summary.path); } : undefined}
     onCopyRepoPath={opened ? () => runCommand("repo.copyPath") : undefined}
   >
@@ -8402,6 +9035,7 @@
                   {selectedSet}
                   query={fileQuery}
                   disabled={writeLocked}
+                  {stageQueue}
                   onQuery={(value) => (fileQuery = value)}
                   onSelect={selectFile}
                   onMultiSelect={selectMany}
@@ -8467,6 +9101,7 @@
                         onFailure={handleMutationError}
                         onNotice={notice}
                         onMerge={() => runCommand("task.merge")}
+                        {onDiscarded}
                       />
                     {/if}
                     {#if overflowCommands.length > 0}
@@ -8566,7 +9201,7 @@
                   onLineHistory={(path, startLine, endLine, side) =>
                     openLineHistory(path, startLine, endLine, side === "old" ? (opened?.snapshot.branch.headOid ?? null) : null)}
                   onOpenExternalDiff={selected
-                    ? () => {
+                    ? (toolId) => {
                         if (!opened || !selected) return;
                         void openExternalTool({
                           kind: "diffTool",
@@ -8574,22 +9209,25 @@
                           relativePath: selected.path,
                           originalPath: filesByPath.get(selected.path)?.originalPath ?? null,
                           staged: selected.side === "staged",
+                          toolId: toolId ?? null,
                         });
                       }
                     : undefined}
                   externalDiffDisabledReason={externalToolDisabledReason}
                   onOpenExternalEditor={selected
-                    ? (line) => {
+                    ? (line, toolId) => {
                         if (!opened || !selected) return;
                         void openExternalTool({
                           kind: "editor",
                           repoPath: opened.summary.path,
                           relativePath: selected.path,
                           line,
+                          toolId: toolId ?? null,
                         });
                       }
                     : undefined}
                   externalEditorDisabledReason={externalToolDisabledReason}
+                  externalTools={externalToolContext}
                   onEdit={changesEditPath
                     ? (line) => {
                         if (changesEditPath) void editInFiles(changesEditPath, line, "changes", "unstaged");
@@ -8647,6 +9285,8 @@
                 opened && void openExternalTool({ kind: "terminal", repoPath: opened.summary.path, relativePath: path || null })}
               externalEditorDisabledReason={externalToolDisabledReason}
               externalTerminalDisabledReason={externalToolDisabledReason}
+              onExternalTool={(request) => void launchExternalTool(request)}
+              externalTools={externalToolContext}
             />
           </div>
           {/if}
@@ -8683,6 +9323,16 @@
                   onInteractiveRebase={openInteractiveRebase}
                   onResetCommit={(commit) => openReset(commit.oid)}
                   onCreateTag={openCreateTagFromCommit}
+                  onRevealTag={revealTagInView}
+                  onCreateBranchFrom={createBranchFromTag}
+                  onOpenExternalDiff={(request) =>
+                    void launchExternalTool({
+                      kind: "diffTool",
+                      relativePath: request.path,
+                      originalPath: request.oldPath,
+                      oldRev: request.oldRev,
+                      newRev: request.newRev,
+                    })}
                   onFixupCommit={(commit, kind) => {
                     showChanges();
                     onDraftInput(applyFixupPrefix(draft, kind, commit.summary));
@@ -8743,6 +9393,9 @@
               onAuthRequired={offerSyncLogin}
               sortOrder={tagSort}
               onSortOrder={(next) => void changeTagSort(next)}
+              onCreateBranchFrom={createBranchFromTag}
+              revealTag={revealTagName}
+              onRevealTagConsumed={() => (revealTagName = null)}
               {nextId}
               {paneHead}
               {paneResizer}
@@ -9456,7 +10109,33 @@
     onFailure={handleMutationError}
     onNotice={notice}
     onMerge={() => runCommand("task.merge")}
+    {onDiscarded}
   />
+  {#if discardBackupsRequest}
+    <DiscardBackups
+      {opened}
+      disabled={writeLocked}
+      {nextId}
+      focusId={discardBackupsRequest.focusId}
+      autoRestore={discardBackupsRequest.autoRestore}
+      onClose={() => (discardBackupsRequest = null)}
+      onSnapshot={applySnapshot}
+      onNotice={notice}
+      onGeneration={adoptGeneration}
+    />
+  {/if}
+  {#if ignoreRulesRequest}
+    <IgnoreRulesDialog
+      path={opened.summary.path}
+      generation={opened.generation}
+      disabled={writeLocked}
+      {nextId}
+      returnFocus={ignoreRulesRequest.returnFocus}
+      onClose={() => (ignoreRulesRequest = null)}
+      onGeneration={adoptGeneration}
+      onSnapshot={applySnapshot}
+    />
+  {/if}
 {/if}
 
 {#if shortcutsOpen}
@@ -9498,6 +10177,9 @@
     onFileContextMenu={stashFileMenu}
     initialPaths={stashPaths}
     initialOid={stashInitialOid}
+    onOpenExternalDiff={(request) => void launchExternalTool(request)}
+    externalTools={externalToolContext}
+    externalDiffDisabledReason={externalToolDisabledReason}
   />
 {:else if opened && taskModal === "merge"}
   <MergeModal
@@ -9529,8 +10211,9 @@
     }}
     onPush={() => void runSync("push", (path, generation, credential) => api.pushBranch(path, generation, nextId(), ...credentialArgs(credential)))}
     onSquashDone={handleSquashDone}
-    onOpenExternalMerge={(path) =>
-      opened ? openExternalTool({ kind: "mergeTool", repoPath: opened.summary.path, relativePath: path }) : Promise.resolve(false)}
+    onOpenExternalMerge={(path, toolId) =>
+      opened ? openExternalTool({ kind: "mergeTool", repoPath: opened.summary.path, relativePath: path, toolId: toolId ?? null }) : Promise.resolve(false)}
+    externalTools={externalToolContext}
     externalMergeDisabledReason={externalToolDisabledReason}
   />
 {:else if opened && taskModal === "compare"}
@@ -9545,6 +10228,9 @@
     onCopyText={(text, what) => void copyText(text, what)}
     onOpenReview={startLocalCompare}
     onLineHistory={(path, startLine, endLine, rev) => openLineHistory(path, startLine, endLine, rev)}
+    onExternalTool={(request) => void launchExternalTool(request)}
+    externalTools={externalToolContext}
+    externalDiffDisabledReason={externalToolDisabledReason}
     closeLabel={taskReturn === "branch" ? "返回分支与标签" : undefined}
     returnFocus={taskReturnFocus}
     onClose={() => closeTask(true)}
@@ -9571,6 +10257,7 @@
     onCompare={(target) => mergeFromBranches(() => openCompare(target))}
     startCreating={branchCreateIntent}
     startBase={branchCreateBase}
+    startBaseLabel={branchCreateBaseLabel}
     startName={branchCreateName}
     startInWorktree={branchCreateWorktree}
     startDelete={branchDeleteIntent}
@@ -9598,7 +10285,11 @@
     returnFocus={taskReturnFocus}
     disabled={writeLocked}
     section={settingsSection}
-    onClose={closeTask}
+    onClose={() => {
+      closeTask();
+      // 设置里可能改了 user.name / user.email：关闭后重读标题栏显示的当前身份（不再弹提示）。
+      if (opened) void loadRepoIdentity(opened.summary.path, opened.generation, false);
+    }}
     onTheme={(next) => runCommand(`theme.${next}`)}
     {pullIntegration}
     {autoFetchMinutes}
@@ -9630,6 +10321,8 @@
     {nextId}
     {externalTools}
     onExternalTools={(next) => (externalTools = next)}
+    onIdentityApplied={(result) => identityApplied(result, false)}
+    onIdentityProfiles={(next) => (identityState = next)}
     onKeybindings={(overrides) => loadShortcutOverrides(overrides)}
   />
 {:else if opened && taskModal === "scope"}
@@ -10003,49 +10696,4 @@
   />
 {/if}
 
-<div class="toasts">
-  {#if banner}
-    <div class="toast {bannerTone}" role={bannerTone === "error" ? "alert" : "status"}>
-      <span class="toast-icon"><Icon name={bannerTone === "error" ? "alert-circle" : "alert"} size={16} /></span>
-      <span class="toast-text">{banner}{#if bannerDetail && bannerDetail.banner === banner}<details class="toast-detail"><summary>详情</summary><span class="toast-detail-text">{bannerDetail.text}</span></details>{/if}</span>
-      {#if forceBanner === banner && forcePushAvailable}
-        <button type="button" class="btn btn-secondary btn-sm" title={writeLocked ? "正在执行其他操作" : "先预览将覆盖的远程提交，确认后才执行"} disabled={writeLocked} onclick={openForcePush}>强制推送（安全）…</button>
-      {/if}
-      {#if externalToolBanner === banner}
-        <button
-          type="button"
-          class="btn btn-secondary btn-sm"
-          data-toast-external-tools
-          title="前往「设置 → 外部工具」探测或检查可执行文件与参数模板"
-          onclick={() => {
-            banner = null;
-            externalToolBanner = null;
-            openSettings("externalTools");
-          }}
-        >外部工具设置…</button>
-      {/if}
-      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => { banner = null; externalToolBanner = null; }}><Icon name="x" size={14} /></button>
-    </div>
-  {/if}
-  {#if phaseNote}
-    <div
-      class="toast ok"
-      role="status"
-      onmouseenter={() => (toastPaused = true)}
-      onmouseleave={() => (toastPaused = false)}
-      onfocusin={() => (toastPaused = true)}
-      onfocusout={() => (toastPaused = false)}
-    >
-      <span class="toast-icon"><Icon name="check-circle" size={16} /></span>
-      <span class="toast-text">{phaseNote}</span>
-      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => { toastPaused = false; phaseNote = null; }}><Icon name="x" size={14} /></button>
-    </div>
-  {/if}
-  {#if warning}
-    <div class="toast warn" role="status">
-      <span class="toast-icon"><Icon name="alert" size={16} /></span>
-      <span class="toast-text">{warning}</span>
-      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => (warning = null)}><Icon name="x" size={14} /></button>
-    </div>
-  {/if}
-</div>
+<Toasts />

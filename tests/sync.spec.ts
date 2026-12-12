@@ -299,9 +299,8 @@ describe("重新验证与同步的原地反馈", () => {
     expect(row.textContent).toContain("推送失败");
     expect(row.textContent).toContain("本地提交 abcdef1 已完成");
     expect(row.textContent).toContain("不会再次提交");
-    const toast = document.querySelector(".toast.error .toast-text")?.textContent ?? "";
-    expect(toast).toContain("推送失败");
-    expect(toast).toContain("不会再次提交");
+    // R16：推送失败只在提交区就地说明一处，不再额外弹出重复的错误通知。
+    expect(document.querySelector(".toast.error"), "推送失败不重复弹出错误通知").toBeNull();
     expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
     expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")?.value, "本地提交成功后草稿清空").toBe("");
 

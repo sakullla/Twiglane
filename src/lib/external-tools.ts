@@ -120,7 +120,8 @@ const PRESET_ARGS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   zed: SIMPLE_EDITOR_ARGS,
   sublime: SIMPLE_EDITOR_ARGS,
   "visual-studio": ["/Edit", "{file}"],
-  notepadpp: ["-n{line}", "-c{col}", "{file}"],
+  // 与后端 presets.rs 一致：无文件打开仓库时以文件夹工作区打开，而不是一次打开目录下全部文件。
+  notepadpp: ["-openFoldersAsWorkspace", "-n{line}", "-c{col}", "{file}"],
   xcode: ["--line", "{line}", "{file}"],
   emacsclient: ["-n", "+{line}:{col}", "{file}"],
   emacs: ["+{line}:{col}", "{file}"],

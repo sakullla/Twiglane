@@ -602,7 +602,14 @@
     settleLeave(true);
   }
 
+  const LEAVE_SAVE_BLOCKED = "正在读取或写入，暂时不能保存。可以放弃这些修改，或留下继续编辑。";
+
   async function saveAndLeave(): Promise<void> {
+    if (disabled) {
+      leaveError = LEAVE_SAVE_BLOCKED;
+      return;
+    }
+    if (saving) return;
     const ok = await saveAll();
     if (ok) settleLeave(true);
     else leaveError = "部分修改没有保存，原因见对应配置项。可以放弃这些修改，或留下继续编辑。";
@@ -940,12 +947,16 @@
     tone="warning"
     size="sm"
     message={`${dirtyCount} 项修改尚未保存，离开后这些修改会丢失。`}
-    notes={leaveError ? [{ tone: "warn", text: leaveError }] : []}
+    notes={leaveError
+      ? [{ tone: "warn", text: leaveError }]
+      : disabled
+        ? [{ tone: "warn", text: LEAVE_SAVE_BLOCKED }]
+        : []}
     confirmLabel="放弃修改"
     cancelLabel="继续编辑"
-    secondaryLabel="保存全部修改"
+    secondaryLabel={disabled ? undefined : "保存全部修改"}
     busy={saving}
-    onSecondary={() => void saveAndLeave()}
+    onSecondary={disabled ? undefined : () => void saveAndLeave()}
     onConfirm={discardAndLeave}
     onCancel={() => settleLeave(false)}
     confirmAttrs={{ "data-git-config-leave-discard": "" }}

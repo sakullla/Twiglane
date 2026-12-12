@@ -54,6 +54,17 @@ describe("gitignore 模板", () => {
     expect(GITIGNORE_TEMPLATES.map((template) => template.id)).toEqual(["node", "rust", "python", "java", "go", "dotnet", "cpp", "macos", "windows", "linux", "jetbrains", "vscode"]);
   });
 
+  it("不收录常被有意提交的条目，可能被提交的输出目录在说明里点明", () => {
+    expect(gitignoreTemplate("go")!.lines).not.toContain("vendor/");
+    expect(gitignoreTemplate("windows")!.lines).not.toContain("*.lnk");
+    for (const id of ["node", "python"]) {
+      const template = gitignoreTemplate(id)!;
+      expect(template.lines).toContain("dist/");
+      expect(template.detail).toContain("dist/");
+      expect(template.detail).toContain("build/");
+    }
+  });
+
   it("插入为带注释头的块，跳过已有规则；全部已存在时不改动", () => {
     const node = gitignoreTemplate("node")!;
     const first = insertTemplate("node_modules/\n.env\n", node);

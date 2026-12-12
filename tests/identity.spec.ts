@@ -7,7 +7,9 @@ import {
   hostMatches,
   identityConfigEntries,
   isBasicEmail,
+  leftoverLocalSigning,
   matchProfile,
+  signingKeyFailureWarning,
   pathPrefixMatches,
   remoteUrlHost,
   validateIdentityDraft,
@@ -18,6 +20,8 @@ const api = vi.hoisted(() => ({
   identityProfilesGet: vi.fn(),
   identityProfilesSet: vi.fn(),
   identityProfileApply: vi.fn(),
+  gitConfigList: vi.fn(),
+  gitConfigUnset: vi.fn(),
 }));
 
 vi.mock("../src/lib/api", () => ({ api, remoteHasCapability: () => true }));
@@ -36,6 +40,17 @@ function profile(extra: Partial<IdentityProfile> = {}): IdentityProfile {
     signCommits: null,
     rules: [{ kind: "remoteHost", pattern: "*.corp.example" }],
     ...extra,
+  };
+}
+
+function configEntry(key: string, localValue: string | null, globalValue: string | null = null) {
+  const effectiveValue = localValue ?? globalValue;
+  return {
+    key,
+    localValue,
+    globalValue,
+    effectiveValue,
+    source: localValue != null ? ("local" as const) : globalValue != null ? ("global" as const) : ("unset" as const),
   };
 }
 
@@ -94,6 +109,38 @@ describe("identity 纯函数", () => {
     expect(next.at(-1)).toBe("/new");
   });
 
+  it("Windows 路径不再提示去重时大小写不敏感，与匹配一致", () => {
+    const state: IdentityProfilesState = { profiles: [], promptDismissed: ["C:/Repos/App", "/srv/A"] };
+    expect(dismissIdentityPrompt(state, "c:\\repos\\app\\").promptDismissed).toEqual(["/srv/A", "c:/repos/app"]);
+    // POSIX 路径大小写敏感，/srv/a 与 /srv/A 是两个仓库。
+    expect(dismissIdentityPrompt(state, "/srv/a").promptDismissed).toEqual(["C:/Repos/App", "/srv/A", "/srv/a"]);
+  });
+
+  it("应用后列出档案未覆盖、仍留在 local 配置里的签名设置", () => {
+    const entry = (key: string, localValue: string | null) => ({ key, localValue, globalValue: null, effectiveValue: localValue, source: localValue == null ? ("unset" as const) : ("local" as const) });
+    const snapshot: GitConfigSnapshot = {
+      hasRepo: true,
+      entries: [entry("user.email", "ada@corp.example"), entry("gpg.format", "ssh"), entry("user.signingkey", "~/.ssh/old.pub"), entry("commit.gpgsign", null)],
+    };
+    expect(leftoverLocalSigning(profile(), snapshot)).toEqual([["gpg.format", "ssh"], ["user.signingkey", "~/.ssh/old.pub"]]);
+    expect(leftoverLocalSigning(profile({ signingFormat: "ssh", signingKey: "~/.ssh/new.pub" }), snapshot)).toEqual([]);
+    expect(leftoverLocalSigning(profile(), null)).toEqual([]);
+  });
+
+  it("签名密钥写入失败时提醒可能沿用旧密钥", () => {
+    const signer = profile({ signingKey: "NEWKEY", signCommits: true });
+    const snapshot: GitConfigSnapshot = { hasRepo: true, entries: [configEntry("user.signingkey", "OLDKEY"), configEntry("commit.gpgsign", "true")] };
+    const warning = signingKeyFailureWarning(signer, ["user.signingkey"], snapshot)!;
+    expect(warning).toContain("仍会默认签名");
+    expect(warning).toContain("旧密钥 OLDKEY");
+    expect(warning).toContain("本仓库");
+    const globalOnly: GitConfigSnapshot = { hasRepo: true, entries: [configEntry("user.signingkey", null, "GLOBALKEY")] };
+    expect(signingKeyFailureWarning(signer, ["user.signingkey"], globalOnly)).toContain("GLOBALKEY（来自全局配置）");
+    expect(signingKeyFailureWarning(signer, ["user.signingkey"], { hasRepo: true, entries: [] })).toContain("没有可用的签名密钥");
+    expect(signingKeyFailureWarning(signer, ["gpg.format"], snapshot)).toBeNull();
+    expect(signingKeyFailureWarning(profile(), ["user.signingkey"], snapshot)).toBeNull();
+  });
+
   it("应用项顺序与后端一致，可选签名字段只在有值时写入", () => {
     expect(identityConfigEntries(profile())).toEqual([["user.name", "Ada Work"], ["user.email", "ada@corp.example"]]);
     expect(identityConfigEntries(profile({ signingFormat: "ssh", signingKey: "~/.ssh/id.pub", signCommits: false }))).toEqual([
@@ -136,6 +183,7 @@ describe("IdentityProfiles 档案管理", () => {
       saved = next;
       return next;
     });
+    api.gitConfigList.mockResolvedValue({ hasRepo: true, generation: 3, entries: [] });
   });
 
   afterEach(() => cleanup());
@@ -204,6 +252,140 @@ describe("IdentityProfiles 档案管理", () => {
     expect(box.querySelector('[data-identity-failed="gpg.format"]')?.textContent).toContain("配置文件只读");
     expect(onApplied).toHaveBeenCalledWith(result);
     expect(onRepoGeneration).toHaveBeenCalledWith(5);
+  });
+
+  it("SSH 远端仓库：按钮、提示与结果注明写入远端仓库的 local 配置，并提醒残留签名设置", async () => {
+    const remoteRepo = "ssh://host-1/srv/app";
+    const result: IdentityApplyResult = {
+      generation: 4,
+      profileId: "work",
+      written: ["user.name", "user.email"],
+      failed: [],
+      config: {
+        hasRepo: true,
+        generation: 4,
+        entries: [{ key: "commit.gpgsign", localValue: "true", globalValue: null, effectiveValue: "true", source: "local" }],
+      },
+    };
+    api.identityProfileApply.mockResolvedValue(result);
+    render(IdentityProfiles, { props: { repoPath: remoteRepo, repoGeneration: 3, nextId: () => 8 } });
+    await screen.findByText("工作");
+    expect(document.querySelector("[data-identity-remote-note]")?.textContent).toContain("远端主机");
+    const apply = document.querySelector<HTMLButtonElement>('[data-identity-apply="work"]')!;
+    expect(apply.textContent).toContain("应用到远端仓库");
+    expect(apply.title).toContain("SSH 远端仓库的 local 配置");
+    await fireEvent.click(apply);
+    await waitFor(() => expect(api.identityProfileApply).toHaveBeenCalledWith(remoteRepo, "work", 3, 8));
+    const box = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('[data-identity-apply-result="ok"]');
+      if (!found) throw new Error("结果尚未显示");
+      return found;
+    });
+    expect(box.textContent).toContain("写入SSH 远端仓库");
+    expect(box.querySelector("[data-identity-result-remote]")).toBeTruthy();
+    expect(box.querySelector("[data-identity-leftover-signing]")?.textContent).toContain("commit.gpgsign");
+    expect(toasts.items.at(-1)?.message ?? "").toContain("SSH 远端仓库");
+  });
+
+  it("应用前发现档案未声明的 local 签名设置：默认保留并明确提示", async () => {
+    api.gitConfigList.mockResolvedValue({ hasRepo: true, generation: 3, entries: [configEntry("gpg.format", "ssh"), configEntry("commit.gpgsign", "true")] });
+    api.identityProfileApply.mockResolvedValue({
+      generation: 5,
+      profileId: "work",
+      written: ["user.name", "user.email"],
+      failed: [],
+      config: { hasRepo: true, generation: 5, entries: [configEntry("gpg.format", "ssh"), configEntry("commit.gpgsign", "true")] },
+    } satisfies IdentityApplyResult);
+    render(IdentityProfiles, { props: { repoPath: "/repo", repoGeneration: 3, nextId: () => 6 } });
+    await screen.findByText("工作");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-identity-apply="work"]')!);
+    const confirm = await waitFor(() => {
+      const found = document.querySelector<HTMLButtonElement>("[data-identity-apply-confirm]");
+      if (!found) throw new Error("没有应用预览");
+      return found;
+    });
+    expect(api.identityProfileApply).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("将保留现有签名设置：gpg.format=ssh、commit.gpgsign=true");
+    expect(confirm.textContent).toContain("保留签名设置");
+    await fireEvent.click(confirm);
+    await waitFor(() => expect(api.identityProfileApply).toHaveBeenCalledWith("/repo", "work", 3, 6));
+    const box = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-identity-apply-result]");
+      if (!found) throw new Error("结果尚未显示");
+      return found;
+    });
+    expect(api.gitConfigUnset).not.toHaveBeenCalled();
+    expect(box.querySelector("[data-identity-leftover-signing]")?.textContent).toContain("已保留现有签名设置");
+  });
+
+  it("勾选同时清除：应用后逐项 unset 残留签名设置并沿用最新 generation", async () => {
+    api.gitConfigList.mockResolvedValue({ hasRepo: true, generation: 3, entries: [configEntry("gpg.format", "ssh"), configEntry("user.signingkey", "OLD")] });
+    api.identityProfileApply.mockResolvedValue({
+      generation: 5,
+      profileId: "work",
+      written: ["user.name", "user.email"],
+      failed: [],
+      config: { hasRepo: true, generation: 5, entries: [configEntry("gpg.format", "ssh"), configEntry("user.signingkey", "OLD")] },
+    } satisfies IdentityApplyResult);
+    api.gitConfigUnset
+      .mockResolvedValueOnce({ hasRepo: true, generation: 6, entries: [configEntry("gpg.format", null), configEntry("user.signingkey", "OLD")] })
+      .mockRejectedValueOnce({ code: "config_write_failed", message: "配置文件被锁定", generation: 6 });
+    const onApplied = vi.fn();
+    const onRepoGeneration = vi.fn();
+    render(IdentityProfiles, { props: { repoPath: "/repo", repoGeneration: 3, nextId: () => 6, onApplied, onRepoGeneration } });
+    await screen.findByText("工作");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-identity-apply="work"]')!);
+    const checkbox = await waitFor(() => {
+      const found = document.querySelector<HTMLInputElement>("[data-identity-clear-signing]");
+      if (!found) throw new Error("没有清除选项");
+      return found;
+    });
+    await fireEvent.click(checkbox);
+    expect(document.body.textContent).toContain("将清除现有签名设置");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-identity-apply-confirm]")!);
+    await waitFor(() => expect(api.gitConfigUnset).toHaveBeenCalledTimes(2));
+    expect(api.gitConfigUnset).toHaveBeenNthCalledWith(1, "/repo", "local", "gpg.format", 5, 6);
+    expect(api.gitConfigUnset).toHaveBeenNthCalledWith(2, "/repo", "local", "user.signingkey", 6, 6);
+    const box = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>('[data-identity-apply-result="partial"]');
+      if (!found) throw new Error("结果尚未显示");
+      return found;
+    });
+    expect(box.querySelector("[data-identity-cleared]")?.textContent).toContain("gpg.format");
+    expect(box.querySelector('[data-identity-clear-failed="user.signingkey"]')?.textContent).toContain("配置文件被锁定");
+    expect(box.querySelector("[data-identity-leftover-signing]")?.textContent).toContain("user.signingkey");
+    expect(onRepoGeneration).toHaveBeenLastCalledWith(6);
+    expect(onApplied.mock.calls[0][0]).toMatchObject({ generation: 6 });
+  });
+
+  it("签名密钥写入失败时结果明确提示可能使用旧密钥", async () => {
+    saved = { profiles: [profile({ signingFormat: "openpgp", signingKey: "NEWKEY", signCommits: true })], promptDismissed: [] };
+    api.gitConfigList.mockResolvedValue({ hasRepo: true, generation: 3, entries: [configEntry("user.signingkey", "OLDKEY")] });
+    api.identityProfileApply.mockResolvedValue({
+      generation: 5,
+      profileId: "work",
+      written: ["user.name", "user.email", "gpg.format", "commit.gpgsign"],
+      failed: [{ key: "user.signingkey", code: "config_path_missing", message: "路径不存在" }],
+      config: { hasRepo: true, generation: 5, entries: [configEntry("user.signingkey", "OLDKEY"), configEntry("commit.gpgsign", "true")] },
+    } satisfies IdentityApplyResult);
+    render(IdentityProfiles, { props: { repoPath: "/repo", repoGeneration: 3 } });
+    await screen.findByText("工作");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-identity-apply="work"]')!);
+    const warning = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>("[data-identity-signing-warning]");
+      if (!found) throw new Error("没有签名提醒");
+      return found;
+    });
+    expect(document.querySelector("[data-identity-apply-confirm]")).toBeNull();
+    expect(warning.textContent).toContain("签名可能使用旧密钥 OLDKEY");
+    expect(document.querySelector('[data-identity-apply-result="partial"]')).toBeTruthy();
+  });
+
+  it("本机仓库不显示远端说明", async () => {
+    render(IdentityProfiles, { props: { repoPath: "/repo", repoGeneration: 3 } });
+    await screen.findByText("工作");
+    expect(document.querySelector("[data-identity-remote-note]")).toBeNull();
+    expect(document.querySelector<HTMLButtonElement>('[data-identity-apply="work"]')!.title).toContain("写入当前仓库的 local 配置");
   });
 
   it("未打开仓库时应用按钮禁用并说明原因；删除经确认对话框", async () => {

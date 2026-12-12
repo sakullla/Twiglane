@@ -2,7 +2,8 @@
  * 常见语言、工具与系统的忽略规则模板（R10）。
  *
  * 插入时以带注释头的块追加到末尾，并跳过当前内容里已有的规则行，重复插入不会让文件越来越长。
- * 模板只收录通用、无争议的条目；项目特有规则由用户自行补充。
+ * 模板只收录通用条目；可能被部分项目提交的目录（如 dist/、build/ 这类常见输出目录）会在模板说明里点明，
+ * 常被有意提交的内容（Go 的 vendor/、Windows 快捷方式 *.lnk）不收录。项目特有规则由用户自行补充。
  */
 export interface GitignoreTemplate {
   id: string;
@@ -16,7 +17,7 @@ export const GITIGNORE_TEMPLATES: readonly GitignoreTemplate[] = Object.freeze([
   {
     id: "node",
     label: "Node",
-    detail: "node_modules、构建产物与包管理器日志",
+    detail: "node_modules、包管理器日志与 dist/、build/ 输出目录（若项目提交这两个目录请删去）",
     lines: ["node_modules/", "dist/", "build/", "coverage/", ".npm/", "npm-debug.log*", "yarn-debug.log*", "yarn-error.log*", "pnpm-debug.log*", ".env.local", ".env.*.local"],
   },
   {
@@ -28,7 +29,7 @@ export const GITIGNORE_TEMPLATES: readonly GitignoreTemplate[] = Object.freeze([
   {
     id: "python",
     label: "Python",
-    detail: "字节码缓存、虚拟环境与测试缓存",
+    detail: "字节码缓存、虚拟环境、测试缓存与 dist/、build/ 打包目录（若项目提交这两个目录请删去）",
     lines: ["__pycache__/", "*.py[cod]", "*.egg-info/", ".venv/", "venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", "dist/", "build/"],
   },
   {
@@ -41,7 +42,7 @@ export const GITIGNORE_TEMPLATES: readonly GitignoreTemplate[] = Object.freeze([
     id: "go",
     label: "Go",
     detail: "编译产物、测试二进制与覆盖率",
-    lines: ["*.exe", "*.exe~", "*.dll", "*.so", "*.dylib", "*.test", "*.out", "go.work.sum", "vendor/"],
+    lines: ["*.exe", "*.exe~", "*.dll", "*.so", "*.dylib", "*.test", "*.out", "go.work.sum"],
   },
   {
     id: "dotnet",
@@ -65,7 +66,7 @@ export const GITIGNORE_TEMPLATES: readonly GitignoreTemplate[] = Object.freeze([
     id: "windows",
     label: "Windows",
     detail: "缩略图缓存与桌面配置文件",
-    lines: ["Thumbs.db", "Thumbs.db:encryptable", "ehthumbs.db", "Desktop.ini", "$RECYCLE.BIN/", "*.lnk"],
+    lines: ["Thumbs.db", "Thumbs.db:encryptable", "ehthumbs.db", "Desktop.ini", "$RECYCLE.BIN/"],
   },
   {
     id: "linux",

@@ -6,12 +6,15 @@
     identityConfigEntries,
     identityDisplay,
     identityRuleLabel,
+    leftoverLocalSigning,
     newIdentityProfileId,
+    signingKeyFailureWarning,
     validateIdentityDraft,
     type IdentityDraftErrors,
   } from "../../identity";
+  import { isRemoteRepositoryKey } from "../../remote-worktree";
   import { toasts } from "../../toasts.svelte";
-  import type { IdentityApplyResult, IdentityProfile, IdentityProfilesState, IdentityRuleKind } from "../../types";
+  import type { IdentityApplyFailure, IdentityApplyResult, IdentityProfile, IdentityProfilesState, IdentityRuleKind } from "../../types";
   import { BUSY_REASON } from "../../ui";
   import ConfirmDialog from "../ConfirmDialog.svelte";
   import EmptyState from "../EmptyState.svelte";
@@ -24,6 +27,7 @@
    * 身份档案（R9）：在应用内保存多套提交身份（名字、邮箱与可选的签名设置）及匹配规则，
    * 可一键写入当前仓库的 local 配置。只保存密钥 ID 或公钥路径，不保存私钥内容（后端再校验一次）。
    * 应用时逐项写入，部分失败不回滚，结果里分别列出已写入与失败项。
+   * SSH 远端仓库写入的是远端主机上该仓库的 local 配置，按钮、提示与结果都会注明。
    */
   interface Props {
     repoPath?: string | null;
@@ -79,7 +83,27 @@
   let deleteTarget = $state<IdentityProfile | null>(null);
   let deleteError = $state<string | null>(null);
   let applyingId = $state<string | null>(null);
-  let applyOutcome = $state<{ label: string; result: IdentityApplyResult } | null>(null);
+  let applyOutcome = $state<{
+    label: string;
+    remote: boolean;
+    /** 应用（及可选清除）后仍留在 local 配置里、档案没声明的签名项。 */
+    leftovers: [string, string][];
+    /** 按用户选择已清除的签名项。 */
+    cleared: string[];
+    clearFailed: IdentityApplyFailure[];
+    /** user.signingkey 写入失败时的提醒。 */
+    signingWarning: string | null;
+    result: IdentityApplyResult;
+  } | null>(null);
+  /** 应用前确认：仓库已有档案未声明的 local 签名设置。 */
+  let applyConfirm = $state<{ profile: IdentityProfile; path: string; leftovers: [string, string][]; clear: boolean } | null>(null);
+
+  let isRemote = $derived(isRemoteRepositoryKey(repoPath));
+  /** 应用目标的称呼：本机仓库为「当前仓库」，SSH 远端仓库注明写在远端。 */
+  function targetLabel(remote: boolean): string {
+    return remote ? "SSH 远端仓库" : "当前仓库";
+  }
+  const REMOTE_APPLY_NOTE = "当前为 SSH 远端仓库：身份会写入远端主机上这个仓库的 local 配置（远端 .git/config），不写入本机。";
   let applyError = $state<string | null>(null);
 
   let profiles = $derived(profilesState?.profiles ?? []);
@@ -222,18 +246,86 @@
     return null;
   }
 
-  async function apply(profile: IdentityProfile): Promise<void> {
+  /**
+   * 应用前预览：读取当前仓库配置，档案没声明、但仓库 local 配置里已有签名项（gpg.format、user.signingkey、
+   * commit.gpgsign）时先确认——默认保留，可选「同时清除」（应用后逐项 unset local 值）。没有残留时直接应用。
+   * 读取失败不阻塞应用：结果里仍会按写入后的配置提示残留项。
+   */
+  async function requestApply(profile: IdentityProfile): Promise<void> {
     if (applyBlockedReason() || !repoPath || repoGeneration == null) return;
+    const path = repoPath;
     applyingId = profile.id;
     applyError = null;
     applyOutcome = null;
+    let leftovers: [string, string][] = [];
     try {
-      const result = await api.identityProfileApply(repoPath, profile.id, repoGeneration, allocRequestId());
-      applyOutcome = { label: profile.label, result };
-      if (typeof result.generation === "number") onRepoGeneration?.(result.generation);
-      onApplied?.(result);
-      if (result.failed.length === 0) {
-        toasts.push({ tone: "success", message: `已把身份「${profile.label}」写入当前仓库。`, dedupeKey: "identity-profile-applied" });
+      const snapshot = await api.gitConfigList(path, repoGeneration, allocRequestId());
+      leftovers = leftoverLocalSigning(profile, snapshot);
+    } catch {
+      leftovers = [];
+    } finally {
+      applyingId = null;
+    }
+    if (repoPath !== path) return;
+    if (leftovers.length > 0) {
+      applyConfirm = { profile, path, leftovers, clear: false };
+      return;
+    }
+    await apply(profile, []);
+  }
+
+  async function confirmApply(): Promise<void> {
+    const pending = applyConfirm;
+    if (!pending) return;
+    applyConfirm = null;
+    if (repoPath !== pending.path) return;
+    await apply(pending.profile, pending.clear ? pending.leftovers.map(([key]) => key) : []);
+  }
+
+  async function apply(profile: IdentityProfile, clearKeys: readonly string[]): Promise<void> {
+    if (applyBlockedReason() || !repoPath || repoGeneration == null) return;
+    const path = repoPath;
+    applyingId = profile.id;
+    applyError = null;
+    applyOutcome = null;
+    const remote = isRemoteRepositoryKey(path);
+    try {
+      const result = await api.identityProfileApply(path, profile.id, repoGeneration, allocRequestId());
+      let generation = result.generation;
+      let config = result.config;
+      const cleared: string[] = [];
+      const clearFailed: IdentityApplyFailure[] = [];
+      for (const key of clearKeys) {
+        try {
+          const snapshot = await api.gitConfigUnset(path, "local", key, generation, allocRequestId());
+          config = snapshot;
+          if (typeof snapshot.generation === "number") generation = snapshot.generation;
+          cleared.push(key);
+        } catch (error) {
+          const failure = normalizeError(error);
+          if (typeof failure.generation === "number") generation = failure.generation;
+          clearFailed.push({ key, code: failure.code, message: failure.message });
+        }
+      }
+      const finalResult: IdentityApplyResult = { ...result, generation, config };
+      const signingWarning = signingKeyFailureWarning(profile, result.failed.map((failure) => failure.key), config);
+      applyOutcome = {
+        label: profile.label,
+        remote,
+        leftovers: leftoverLocalSigning(profile, config),
+        cleared,
+        clearFailed,
+        signingWarning,
+        result: finalResult,
+      };
+      if (typeof generation === "number") onRepoGeneration?.(generation);
+      onApplied?.(finalResult);
+      if (result.failed.length === 0 && clearFailed.length === 0 && !signingWarning) {
+        toasts.push({
+          tone: "success",
+          message: remote ? `已把身份「${profile.label}」写入 SSH 远端仓库的 local 配置。` : `已把身份「${profile.label}」写入当前仓库。`,
+          dedupeKey: "identity-profile-applied",
+        });
       }
     } catch (error) {
       const failure = normalizeError(error);
@@ -242,6 +334,10 @@
     } finally {
       applyingId = null;
     }
+  }
+
+  function formatConfigPairs(pairs: readonly [string, string][]): string {
+    return pairs.map(([key, value]) => `${key}=${value === "" ? "（空值）" : value}`).join("、");
   }
 
   function signingSummary(profile: IdentityProfile): string | null {
@@ -271,6 +367,10 @@
       <p class="settings-inline-note error" role="alert"><Icon name="alert-circle" size={14} />{loadError}</p>
     {/if}
 
+    {#if isRemote}
+      <p class="settings-inline-note" data-identity-remote-note><Icon name="info" size={14} />{REMOTE_APPLY_NOTE}</p>
+    {/if}
+
     {#if applyError}
       <p class="settings-inline-note error" role="alert" data-identity-apply-error>
         <Icon name="alert-circle" size={14} />应用身份失败：{applyError}
@@ -278,25 +378,47 @@
     {/if}
     {#if applyOutcome}
       {@const outcome = applyOutcome}
+      {@const partial = outcome.result.failed.length > 0 || outcome.clearFailed.length > 0 || Boolean(outcome.signingWarning)}
       <div
         class="id-result"
-        class:partial={outcome.result.failed.length > 0}
-        role={outcome.result.failed.length > 0 ? "alert" : "status"}
-        data-identity-apply-result={outcome.result.failed.length > 0 ? "partial" : "ok"}
+        class:partial
+        role={partial ? "alert" : "status"}
+        data-identity-apply-result={partial ? "partial" : "ok"}
       >
         <strong>
-          {outcome.result.failed.length > 0 ? `身份「${outcome.label}」只写入了一部分` : `已把身份「${outcome.label}」写入当前仓库`}
+          {outcome.result.failed.length > 0
+            ? `身份「${outcome.label}」只写入了一部分`
+            : `已把身份「${outcome.label}」写入${targetLabel(outcome.remote)}`}
         </strong>
+        {#if outcome.remote}
+          <span class="id-result-note" data-identity-result-remote>写入的是远端主机上这个仓库的 local 配置，本机配置未改动。</span>
+        {/if}
         {#if outcome.result.written.length > 0}
           <span data-identity-written>已写入：{outcome.result.written.join("、")}</span>
         {/if}
-        {#if outcome.result.failed.length > 0}
-          <ul class="id-failed" aria-label="写入失败的配置项">
+        {#if outcome.cleared.length > 0}
+          <span data-identity-cleared>已清除：{outcome.cleared.join("、")}</span>
+        {/if}
+        {#if outcome.signingWarning}
+          <span class="id-signing-warning" data-identity-signing-warning><Icon name="alert" size={14} />{outcome.signingWarning}</span>
+        {/if}
+        {#if outcome.result.failed.length > 0 || outcome.clearFailed.length > 0}
+          <ul class="id-failed" aria-label="写入或清除失败的配置项">
             {#each outcome.result.failed as failure (failure.key)}
               <li data-identity-failed={failure.key}><code>{failure.key}</code>：{failure.message}</li>
             {/each}
+            {#each outcome.clearFailed as failure (failure.key)}
+              <li data-identity-clear-failed={failure.key}>清除 <code>{failure.key}</code> 失败：{failure.message}</li>
+            {/each}
           </ul>
-          <span class="id-result-note">已写入的项不会回滚，当前仓库配置以上面为准。</span>
+          <span class="id-result-note">已写入的项不会回滚，{targetLabel(outcome.remote)}配置以上面为准。</span>
+        {/if}
+        {#if outcome.leftovers.length > 0}
+          <span class="id-result-note id-leftover" data-identity-leftover-signing>
+            已保留现有签名设置：档案没有声明，{targetLabel(outcome.remote)}的 local 配置仍有
+            {#each outcome.leftovers as [key, value], index (key)}{index > 0 ? "、" : ""}<code>{key}</code>={value === "" ? "（空值）" : value}{/each}，
+            提交时会与新身份一起生效；如不需要，可在 Git 配置中清除。
+          </span>
         {/if}
       </div>
     {/if}
@@ -331,9 +453,11 @@
               class="btn btn-secondary btn-sm"
               data-identity-apply={profile.id}
               disabled={Boolean(blocked)}
-              title={blocked ?? `写入当前仓库的 local 配置：${applyPreview(profile)}`}
-              onclick={() => void apply(profile)}
-            >{applyingId === profile.id ? "应用中…" : "应用到当前仓库"}</button>
+              title={blocked ?? (isRemote
+                ? `写入 SSH 远端仓库的 local 配置（远端主机上）：${applyPreview(profile)}`
+                : `写入当前仓库的 local 配置：${applyPreview(profile)}`)}
+              onclick={() => void requestApply(profile)}
+            >{applyingId === profile.id ? "应用中…" : isRemote ? "应用到远端仓库" : "应用到当前仓库"}</button>
             <button
               type="button"
               class="btn btn-ghost btn-sm"
@@ -474,6 +598,40 @@
   {/if}
 </div>
 
+{#if applyConfirm}
+  {@const pending = applyConfirm}
+  <ConfirmDialog
+    title="应用身份档案"
+    titleId="identity-apply-title"
+    icon="alert"
+    tone="warning"
+    size="sm"
+    message={`把「${pending.profile.label}」写入${targetLabel(isRemoteRepositoryKey(pending.path))}的 local 配置：${applyPreview(pending.profile)}。`}
+    notes={[
+      pending.clear
+        ? { tone: "warn", text: `将清除现有签名设置：${formatConfigPairs(pending.leftovers)}（从 local 配置中移除）。` }
+        : { tone: "warn", text: `将保留现有签名设置：${formatConfigPairs(pending.leftovers)}。档案没有声明这些项，提交时会与新身份一起生效。` },
+    ]}
+    confirmLabel={pending.clear ? "应用并清除签名设置" : "应用（保留签名设置）"}
+    busy={applyingId !== null}
+    onConfirm={() => void confirmApply()}
+    onCancel={() => (applyConfirm = null)}
+    confirmAttrs={{ "data-identity-apply-confirm": "" }}
+  >
+    <label class="id-clear-option">
+      <input
+        type="checkbox"
+        data-identity-clear-signing
+        checked={pending.clear}
+        onchange={(event) => {
+          if (applyConfirm) applyConfirm = { ...applyConfirm, clear: event.currentTarget.checked };
+        }}
+      />
+      同时清除这些签名设置
+    </label>
+  </ConfirmDialog>
+{/if}
+
 {#if deleteTarget}
   <ConfirmDialog
     title="删除身份档案"
@@ -526,6 +684,20 @@
   }
   .id-result-note {
     font-size: var(--text-xs);
+  }
+  .id-leftover code {
+    font-family: var(--mono);
+  }
+  .id-signing-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-4);
+  }
+  .id-clear-option {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    font-size: var(--text-sm);
   }
   .id-error {
     margin: 0;

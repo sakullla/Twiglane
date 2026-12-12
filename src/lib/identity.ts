@@ -96,9 +96,21 @@ export function pathPrefixMatches(prefix: string, repoPath: string, options: Ide
   return target.startsWith(withSlash);
 }
 
+const SOURCE_LABEL = { local: "本仓库", global: "全局", system: "系统" } as const;
+
 /** 「不再提示」列表使用的仓库键：分隔符统一为 `/`、去掉末尾斜杠。 */
 export function identityRepoKey(repoPath: string): string {
   return normalizePath(repoPath);
+}
+
+/** 与给定仓库是否同一个键：Windows 路径大小写不敏感（与路径前缀规则一致）。 */
+function sameRepoKey(repoPath: string): (other: string) => boolean {
+  const key = identityRepoKey(repoPath);
+  const caseless = isWindowsPath(key);
+  return (other: string) => {
+    const normalized = identityRepoKey(other);
+    return caseless ? normalized.toLowerCase() === key.toLowerCase() : normalized === key;
+  };
 }
 
 /** 档案的第一条命中规则；都不命中时返回 null。 */
@@ -134,12 +146,7 @@ export function matchProfile(
 ): IdentityProfileMatch | null {
   if (!repoPath.trim()) return null;
   if (localEmail != null && localEmail.trim() !== "") return null;
-  const key = identityRepoKey(repoPath);
-  const caseless = isWindowsPath(key);
-  const same = (other: string) => {
-    const normalized = identityRepoKey(other);
-    return caseless ? normalized.toLowerCase() === key.toLowerCase() : normalized === key;
-  };
+  const same = sameRepoKey(repoPath);
   if (dismissed.some(same)) return null;
   for (const profile of profiles) {
     const hit = profileRuleMatch(profile, repoPath, remoteUrls, options);
@@ -151,7 +158,8 @@ export function matchProfile(
 /** 把仓库加入「不再提示」：已存在则移到末尾（最近），超过上限淘汰最早的。 */
 export function dismissIdentityPrompt(state: IdentityProfilesState, repoPath: string): IdentityProfilesState {
   const key = identityRepoKey(repoPath);
-  const rest = state.promptDismissed.filter((entry) => identityRepoKey(entry) !== key);
+  const same = sameRepoKey(repoPath);
+  const rest = state.promptDismissed.filter((entry) => !same(entry));
   const promptDismissed = [...rest, key].slice(-IDENTITY_DISMISSED_LIMIT);
   return { ...state, promptDismissed };
 }
@@ -168,6 +176,47 @@ export function identityConfigEntries(profile: IdentityProfile): [string, string
   return entries;
 }
 
+/** 档案可能写入的签名相关键。 */
+export const IDENTITY_SIGNING_KEYS = ["gpg.format", "user.signingkey", "commit.gpgsign"] as const;
+
+/**
+ * 应用档案后仍留在本仓库 local 配置里的签名设置：档案没有设置这些键（不会写入也不会清除），
+ * 但仓库里已有 local 值（例如来自之前应用的另一个档案），提交时会与新身份混用。
+ * 返回 `[键, local 值]`，顺序同 IDENTITY_SIGNING_KEYS。
+ */
+export function leftoverLocalSigning(profile: IdentityProfile, snapshot: GitConfigSnapshot | null | undefined): [string, string][] {
+  if (!snapshot) return [];
+  const written = new Set(identityConfigEntries(profile).map(([key]) => key));
+  const leftovers: [string, string][] = [];
+  for (const key of IDENTITY_SIGNING_KEYS) {
+    if (written.has(key)) continue;
+    const entry = snapshot.entries.find((item) => item.key.toLowerCase() === key);
+    if (entry?.localValue != null) leftovers.push([key, entry.localValue]);
+  }
+  return leftovers;
+}
+
+/**
+ * 签名密钥写入失败时的提醒：档案声明了 user.signingkey 却没写进去，提交签名会沿用仓库里原有的密钥（local 旧值或全局 / 系统值）。
+ * 如果 commit.gpgsign=true 仍写入或已生效，会用旧密钥签名；没有任何密钥时签名会失败。未失败时返回 null。
+ */
+export function signingKeyFailureWarning(
+  profile: IdentityProfile,
+  failedKeys: readonly string[],
+  snapshot: GitConfigSnapshot | null | undefined,
+): string | null {
+  if (!profile.signingKey || !failedKeys.includes("user.signingkey")) return null;
+  const entry = (key: string) => snapshot?.entries.find((item) => item.key.toLowerCase() === key);
+  const key = entry("user.signingkey");
+  const signing = entry("commit.gpgsign")?.effectiveValue?.trim().toLowerCase();
+  const signs = signing === "true" || signing === "yes" || signing === "on" || signing === "1";
+  const current = key?.effectiveValue;
+  const source = key && key.source !== "unset" ? SOURCE_LABEL[key.source] : null;
+  const lead = signs ? "签名密钥没有写入，但提交仍会默认签名" : "签名密钥没有写入";
+  if (current) return `${lead}：签名可能使用旧密钥 ${current}${source ? `（来自${source}配置）` : ""}，而不是档案里的密钥。`;
+  return `${lead}：当前没有可用的签名密钥，签名可能改用 Git 的默认密钥或直接失败。`;
+}
+
 export function identityRuleLabel(rule: IdentityRule): string {
   return rule.kind === "remoteHost" ? `远程主机 ${rule.pattern}` : `路径前缀 ${rule.pattern}`;
 }
@@ -179,7 +228,6 @@ export function identityDisplay(name: string | null | undefined, email: string |
   return mail ? `${who} <${mail}>` : who;
 }
 
-const SOURCE_LABEL = { local: "本仓库", global: "全局", system: "系统" } as const;
 
 export interface EffectiveIdentity {
   name: string | null;

@@ -283,6 +283,26 @@ describe("GitConfigSettings 离开提示", () => {
     await expect(leave).resolves.toBe(true);
     expect(api.gitConfigSet).toHaveBeenCalledWith(REPO, "local", "user.name", "Ada Repo", 5, 9, false);
   });
+
+  it("写入被占用时离开提示不提供保存，只说明原因并允许放弃或留下", async () => {
+    const { component, rerender } = await renderLoaded();
+    const settings = component as unknown as { confirmLeave: () => Promise<boolean> };
+    await fireEvent.input(input("user.name"), { target: { value: "Ada Repo" } });
+    await rerender({ disabled: true });
+    const leave = settings.confirmLeave();
+    const stay = await waitFor(() => {
+      const found = document.querySelector<HTMLButtonElement>("[data-git-config-leave-stay]");
+      if (!found) throw new Error("没有离开提示");
+      return found;
+    });
+    const dialog = stay.closest<HTMLElement>("[role=dialog], [role=alertdialog]") ?? document.body;
+    expect([...dialog.querySelectorAll("button")].some((button) => button.textContent?.trim() === "保存全部修改")).toBe(false);
+    expect(dialog.textContent).toContain("暂时不能保存");
+    expect(dialog.textContent).not.toContain("原因见对应配置项");
+    await fireEvent.click(stay);
+    await expect(leave).resolves.toBe(false);
+    expect(api.gitConfigSet).not.toHaveBeenCalled();
+  });
 });
 
 describe("GitConfigSettings 全部配置视图", () => {

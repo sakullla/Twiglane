@@ -1,4 +1,22 @@
 import type { ContextMenuEntry, ContextMenuItem } from "./components/ContextMenu.svelte";
+import {
+  EXTERNAL_TOOL_KINDS,
+  EXTERNAL_TOOL_KIND_LABELS,
+  EXTERNAL_TOOL_SETTINGS_LABEL,
+  externalToolLabel,
+  labelForTool,
+  openWithToolLabel,
+  repoDefaultId,
+  resolveTool,
+  toolDisplayName,
+  toolLabelWithVersion,
+  toolsOfKind,
+  unconfiguredReason,
+  type ExternalToolContext,
+  type ExternalToolTarget,
+} from "./external-tools";
+import type { IconName } from "./icons";
+import type { ExternalToolKind } from "./types";
 
 /** 检测当前平台是否为 macOS / Apple 平台；支持传入 platform 便于跨平台单测。 */
 export function isMacPlatform(platform?: string): boolean {
@@ -151,6 +169,135 @@ export function openWithSubmenu(options: OpenWithSubmenuOptions): ContextMenuIte
     icon: "folder-open",
     submenu,
   };
+}
+
+/* ---- 外部工具入口（R11 / R14）：带工具名的主项、「用…打开」子菜单与「外部工具设置…」 ---- */
+
+export interface ExternalToolMenuOptions {
+  kind: ExternalToolKind;
+  /** 菜单项 id；子菜单为 `<id>-with`，其中每个工具为 `<id>-tool-<工具 id>`。 */
+  id: string;
+  icon?: IconName;
+  /** 作用对象：repo 时文案为「在 <工具名> 中打开仓库」。 */
+  target?: ExternalToolTarget;
+  /** 外部不可用原因（远端仓库、文件已删除、写锁）：优先于「未配置」，有值时不展开子菜单。 */
+  disabledReason?: string | null;
+  /** 未解析到工具（配置未知）时的文案；缺省按类别给出通用文案。 */
+  fallbackLabel?: string;
+  /** toolId 为 null 表示按「仓库默认 → 全局默认」解析。 */
+  run: (toolId: string | null) => void;
+}
+
+function toolIcon(kind: ExternalToolKind): IconName {
+  if (kind === "terminal") return "terminal";
+  if (kind === "diffTool") return "file-diff";
+  if (kind === "mergeTool") return "merge";
+  return "code";
+}
+
+function settingsEntry(context: ExternalToolContext | null | undefined, id = "external-tool-settings"): ContextMenuItem | null {
+  const open = context?.onOpenSettings;
+  return open ? { id, label: EXTERNAL_TOOL_SETTINGS_LABEL, icon: "settings", run: open } : null;
+}
+
+function externalToolItems(context: ExternalToolContext | null | undefined, options: ExternalToolMenuOptions): ContextMenuEntry[] {
+  const config = context?.config ?? null;
+  const repoKey = context?.repoKey ?? null;
+  const icon = options.icon ?? toolIcon(options.kind);
+  const target = options.target ?? "file";
+  const resolved = resolveTool(config, options.kind, repoKey);
+  const label = resolved
+    ? labelForTool(options.kind, toolDisplayName(resolved), target)
+    : (options.fallbackLabel ?? externalToolLabel(options.kind, null, null, target));
+  const blocked = options.disabledReason || null;
+  const reason = blocked ?? unconfiguredReason(config, options.kind);
+  const items: ContextMenuEntry[] = [
+    { id: options.id, label, icon, disabledReason: reason ?? undefined, run: () => options.run(null) },
+  ];
+  const tools = toolsOfKind(config, options.kind);
+  if (!blocked && tools.length > 0) {
+    const submenu: ContextMenuEntry[] = tools.map((tool) => ({
+      id: `${options.id}-tool-${tool.id}`,
+      label: `${toolLabelWithVersion(tool)}${tool.id === resolved?.id ? "（默认）" : ""}`,
+      icon,
+      title: tool.executable,
+      run: () => options.run(tool.id),
+    }));
+    const settings = settingsEntry(context, `${options.id}-settings`);
+    if (settings) submenu.push({ separator: true }, settings);
+    items.push({ id: `${options.id}-with`, label: openWithToolLabel(options.kind), icon, submenu });
+  }
+  return items;
+}
+
+/**
+ * 一组外部工具入口（如文件行的「编辑器 + 终端」）：每个类别给出主项与「用…打开」子菜单；
+ * 只要有一个类别因未配置而置灰，就在组末追加一个「外部工具设置…」（远端等外部原因不追加）。
+ */
+export function externalToolMenuGroup(
+  context: ExternalToolContext | null | undefined,
+  items: readonly ExternalToolMenuOptions[],
+): ContextMenuEntry[] {
+  const entries = items.flatMap((item) => externalToolItems(context, item));
+  const needsSettings = items.some((item) => !item.disabledReason && unconfiguredReason(context?.config ?? null, item.kind));
+  const settings = needsSettings ? settingsEntry(context) : null;
+  if (settings) entries.push(settings);
+  return entries;
+}
+
+/** 单个类别的外部工具入口。 */
+export function externalToolMenuEntries(
+  context: ExternalToolContext | null | undefined,
+  options: ExternalToolMenuOptions,
+): ContextMenuEntry[] {
+  return externalToolMenuGroup(context, [options]);
+}
+
+export interface RepoDefaultSubmenuOptions {
+  context: ExternalToolContext | null | undefined;
+  repoKey: string;
+  kinds?: readonly ExternalToolKind[];
+  /** toolId 为 null 表示清除仓库默认（跟随全局默认）。 */
+  onSetRepoDefault: (kind: ExternalToolKind, toolId: string | null) => void;
+  id?: string;
+  label?: string;
+  disabledReason?: string | null;
+}
+
+/**
+ * 仓库菜单「打开方式 → 设为本仓库默认」：按类别列出已配置工具，勾选项为本仓库默认；
+ * 「跟随全局默认」清除本仓库设置。没有任何已配置工具时返回 null。
+ */
+export function repoDefaultSubmenu(options: RepoDefaultSubmenuOptions): ContextMenuItem | null {
+  const config = options.context?.config ?? null;
+  const submenu: ContextMenuEntry[] = [];
+  for (const kind of options.kinds ?? EXTERNAL_TOOL_KINDS) {
+    const tools = toolsOfKind(config, kind);
+    if (tools.length === 0) continue;
+    const current = repoDefaultId(config, kind, options.repoKey);
+    if (submenu.length > 0) submenu.push({ separator: true });
+    submenu.push({ heading: EXTERNAL_TOOL_KIND_LABELS[kind] });
+    submenu.push({
+      id: `repo-default-${kind}-global`,
+      label: "跟随全局默认",
+      checked: !current,
+      disabledReason: options.disabledReason ?? undefined,
+      run: () => options.onSetRepoDefault(kind, null),
+    });
+    for (const tool of tools) {
+      submenu.push({
+        id: `repo-default-${kind}-${tool.id}`,
+        label: toolLabelWithVersion(tool),
+        checked: current === tool.id,
+        disabledReason: options.disabledReason ?? undefined,
+        run: () => options.onSetRepoDefault(kind, tool.id),
+      });
+    }
+  }
+  if (submenu.length === 0) return null;
+  const settings = settingsEntry(options.context);
+  if (settings) submenu.push({ separator: true }, settings);
+  return { id: options.id ?? "repo-default-tools", label: options.label ?? "设为本仓库默认", icon: "star", submenu };
 }
 
 export interface IgnoreSubmenuOptions {

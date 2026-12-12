@@ -4,6 +4,7 @@
   import { changeDecorations, createFilesStore, isDeletedChange, isDirectoryKind, type FileSelectionMode, type FileTreeRow } from "../files.svelte";
   import type { DiffSide, FileEntryAction, FileEntryRequest, FileEntryResult, OpenedRepository, RepositoryEditSnapshot, RepositoryEntryKind, SubmoduleEntry } from "../types";
   import { fileNavState, type FileNavState } from "../ui";
+  import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import FileContent from "./FileContent.svelte";
   import FileOperationDialog, { type EntryTarget } from "./FileOperationDialog.svelte";
   import FileSearch from "./FileSearch.svelte";
@@ -69,6 +70,10 @@
     onOpenExternalTerminal?: (path: string) => void;
     externalEditorDisabledReason?: string | null;
     externalTerminalDisabledReason?: string | null;
+    /** R11 / R14 外部工具统一入口（带行列号、目录与所选工具）；提供时优先于旧回调。 */
+    onExternalTool?: (request: ExternalToolRequest) => void;
+    /** R11 外部工具配置上下文（工具名、「用…打开」、未配置时的设置入口）。 */
+    externalTools?: ExternalToolContext | null;
   }
 
   let {
@@ -108,7 +113,22 @@
     onOpenExternalTerminal,
     externalEditorDisabledReason = null,
     externalTerminalDisabledReason = null,
+    onExternalTool,
+    externalTools = null,
   }: Props = $props();
+
+  let fileContent = $state<{ externalCursor?: () => { line: number | null; col: number | null } } | null>(null);
+
+  /**
+   * 文件树里对「正在阅读的文件」打开外部编辑器时带上内容区的光标行列；
+   * 其他文件只有定位请求里的行号（例如搜索命中），都没有时不带。
+   */
+  function externalCursor(path: string): { line: number | null; col: number | null } | null {
+    if (path !== openPath) return null;
+    const cursor = fileContent?.externalCursor?.() ?? null;
+    if (cursor && cursor.line !== null) return cursor;
+    return line !== null ? { line, col: null } : cursor;
+  }
 
   const store = createFilesStore({
     repo: () => opened.summary.path,
@@ -407,10 +427,13 @@
         {submodules}
         {onSubmoduleUpdate}
         {onOpenSubmodule}
-        onOpenExternalEditor={onOpenExternalEditor ? (path) => onOpenExternalEditor(path, null) : undefined}
+        onOpenExternalEditor={onOpenExternalEditor ? (path) => onOpenExternalEditor(path, externalCursor(path)?.line ?? null) : undefined}
         {onOpenExternalTerminal}
         {externalEditorDisabledReason}
         {externalTerminalDisabledReason}
+        {onExternalTool}
+        {externalTools}
+        {externalCursor}
       />
     {:else}
       <FileSearch
@@ -433,6 +456,7 @@
     reset={360}
   />
   <FileContent
+    bind:this={fileContent}
     {active}
     {opened}
     {disabled}
@@ -463,6 +487,8 @@
     {onLineHistory}
     onOpenExternalEditor={onOpenExternalEditor ? (path, line) => onOpenExternalEditor(path, line) : undefined}
     {externalEditorDisabledReason}
+    {onExternalTool}
+    {externalTools}
   />
   {#if entryRequest && onEntry}
     {#key entryRequest.serial}

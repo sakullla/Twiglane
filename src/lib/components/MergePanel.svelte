@@ -48,7 +48,8 @@
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { untrack } from "svelte";
   import { api } from "../api";
-  import { ALT_LABEL } from "../brand";
+  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import type { ExternalToolContext } from "../external-tools";
   import { mainBranchNames } from "../branches";
   import { normalizeError } from "../errors";
   import { portal } from "../portal";
@@ -110,9 +111,11 @@
     onOperation?: (operation: string, unresolved: number) => void;
     /** 压缩合并（Squash）干净完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
     onSquashDone?: (summary: string | null) => void;
-    /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口。 */
-    onOpenExternalMerge?: (path: string) => void;
+    /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口；toolId 为所选工具，缺省按默认解析。 */
+    onOpenExternalMerge?: (path: string, toolId?: string | null) => void;
     externalMergeDisabledReason?: string | null;
+    /** R11 外部工具配置上下文（工具名、其余工具、未配置时的设置入口）。 */
+    externalTools?: ExternalToolContext | null;
   }
 
   let {
@@ -141,7 +144,42 @@
     onSquashDone,
     onOpenExternalMerge,
     externalMergeDisabledReason = null,
+    externalTools = null,
   }: Props = $props();
+
+  /* R19 矮窗口（高 ≤ 720px）：合并配置区折叠为一行摘要条，把高度让给提交 / 文件明细；可展开修改。 */
+  const SHORT_WINDOW_QUERY = "(max-height: 720px)";
+  let shortWindow = $state(false);
+  let setupExpanded = $state(false);
+  $effect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia(SHORT_WINDOW_QUERY);
+    const sync = () => (shortWindow = query.matches);
+    sync();
+    query.addEventListener?.("change", sync);
+    return () => query.removeEventListener?.("change", sync);
+  });
+  let setupCollapsed = $derived(shortWindow && !setupExpanded);
+
+  const MODE_SUMMARY: Record<MergeMode, string> = {
+    merge: "创建合并提交",
+    "ff-only": "仅快进",
+    rebase: "变基",
+    squash: "压缩合并",
+  };
+
+  /** 摘要条上的检查结论：与配置区里的结论同源，只取一句。 */
+  function setupVerdict(): { tone: "ok" | "warn" | "info"; text: string } {
+    if (!source || !target) return { tone: "info", text: "选择两个分支" };
+    if (previewError) return { tone: "warn", text: previewError };
+    if (!readyPreview) return { tone: "info", text: previewing ? "正在检查…" : "等待检查" };
+    if (!readyPreview.canStart) return { tone: "warn", text: readyPreview.note };
+    if (readyPreview.conflictCheck === "conflicts") return { tone: "warn", text: `预计有冲突 · 带入 ${readyPreview.incoming} 个提交` };
+    return { tone: "ok", text: `可以开始 · 带入 ${readyPreview.incoming} 个提交` };
+  }
+
+  const navPrevHint = `上一个未处理文件（${formatShortcutLabel("Alt+ArrowUp")} / Shift+F7）`;
+  const navNextHint = `下一个未处理文件（${formatShortcutLabel("Alt+ArrowDown")} / F7）`;
 
   interface Finished {
     source: string;
@@ -1207,8 +1245,9 @@
                 fileTotal={conflictTotal}
                 {pendingElsewhere}
                 onExhausted={leaveFile}
-                onOpenExternalMerge={onOpenExternalMerge && view ? () => view && onOpenExternalMerge(view.path) : undefined}
+                onOpenExternalMerge={onOpenExternalMerge && view ? (toolId) => view && onOpenExternalMerge(view.path, toolId ?? null) : undefined}
                 {externalMergeDisabledReason}
+                {externalTools}
               >
                 {#snippet lead()}
                   {#if view}
@@ -1382,6 +1421,25 @@
             <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={switchBack}>切回 {switchedFrom}</button>
           </div>
         {/if}
+        {#if shortWindow}
+          {@const verdict = setupVerdict()}
+          <div class="mp-setup-summary" data-merge-setup-summary>
+            <span class="mp-setup-route truncate" title={`${source || "未选择"} → ${target || "未选择"}`}>
+              <Icon name="merge" size={13} /><strong>{source || "未选择"}</strong><span aria-hidden="true">→</span><strong>{target || "未选择"}</strong>
+            </span>
+            <span class="chip">{MODE_SUMMARY[mode]}</span>
+            <span class={`mp-setup-verdict truncate ${verdict.tone}`} title={verdict.text}>{verdict.text}</span>
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              aria-expanded={setupExpanded}
+              aria-controls="merge-setup-host"
+              onclick={() => (setupExpanded = !setupExpanded)}
+            ><Icon name={setupExpanded ? "chevron-up" : "chevron-down"} size={13} />{setupExpanded ? "收起配置" : "修改配置"}</button>
+          </div>
+        {/if}
+        <div class="mp-setup-host" id="merge-setup-host" class:collapsed={setupCollapsed} data-setup-collapsed={setupCollapsed ? "" : undefined}>
         <MergeSetup
           {opened}
           {nextId}
@@ -1415,6 +1473,7 @@
           {onOpenChanges}
           {branchGroups}
         />
+        </div>
       {:else}
         <div class="empty" role="status"><span class="empty-icon"><span class="spinner"></span></span><strong>正在读取合并状态</strong></div>
       {/if}
@@ -1432,11 +1491,11 @@
     {#if session && active && view && !view.editable && conflictTotal > 1}
       <!-- 二进制这类文件按文件停留：没有 ConflictResolver，导航在这里提供，语义相同。 -->
       <div class="cr-nav" role="group" aria-label="冲突导航">
-        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={`上一个未处理文件（${ALT_LABEL}+↑ / Shift+F7）`} disabled={blocked} onclick={() => leaveFile(-1)}>
+        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={navPrevHint} disabled={blocked} onclick={() => leaveFile(-1)}>
           <Icon name="arrow-up" size={14} />
         </button>
         <span class="cr-nav-label" aria-live="polite">文件 <strong>{fileIndex}</strong> / {conflictTotal}</span>
-        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={`下一个未处理文件（${ALT_LABEL}+↓ / F7）`} disabled={blocked} onclick={() => leaveFile(1)}>
+        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={navNextHint} disabled={blocked} onclick={() => leaveFile(1)}>
           <Icon name="arrow-down" size={14} />
         </button>
       </div>
@@ -1615,6 +1674,18 @@
 </section>
 
 <style>
+  /* R19 矮窗口：配置区折叠为摘要条，只隐藏方向 / 检查 / 方式三块，提交与文件明细继续占满剩余高度。 */
+  .mp-scroll:has(> .mp-setup-host) { display: flex; flex-direction: column; }
+  .mp-setup-host { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .mp-setup-host > :global(.merge-setup) { flex: 1; height: auto; min-height: 0; }
+  .mp-setup-host.collapsed :global(.ms-top) { display: none; }
+  .mp-setup-summary { display: flex; align-items: center; gap: var(--space-8); min-width: 0; margin: var(--space-8) var(--space-16) 0; padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); font-size: var(--text-sm); flex: none; }
+  .mp-setup-route { display: inline-flex; align-items: center; gap: var(--space-4); min-width: 0; color: var(--fg); }
+  .mp-setup-route :global(.icon) { color: var(--fg-muted); flex: none; }
+  .mp-setup-verdict { min-width: 0; color: var(--fg-muted); }
+  .mp-setup-verdict.ok { color: var(--success-text); }
+  .mp-setup-verdict.warn { color: var(--warning-text); }
+
   /* 标题行：步骤条在标题之后，中止靠右，弱化成幽灵按钮（中止有确认，不需要抢眼）。 */
   .mp-head { gap: var(--space-16); }
   .mp-abort { color: var(--danger-text); }

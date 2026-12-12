@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pickMenuItem, rootMenu } from "./helpers/menu";
 import type { BranchRecord, CommitFileChange, DiffResponse, OpenedRepository, TagRecord } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => ({
@@ -640,5 +641,95 @@ describe("分支弹层与分支管理页的「与当前分支对比」入口", (
       expect.objectContaining({ oid: OID_MAIN }),
       expect.objectContaining({ kind: "commit", oid: OID_COMMIT }),
     );
+  });
+});
+
+describe("R14 CompareModal 文件行用外部对比工具查看两个版本", () => {
+  const empty = () => ({ presetId: null, executable: "", args: [] });
+  const externalTools = {
+    repoKey: "/repo",
+    config: {
+      editor: empty(),
+      terminal: empty(),
+      diffTool: empty(),
+      mergeTool: empty(),
+      tools: [
+        { id: "bc", kind: "diffTool" as const, presetId: "bcompare", name: "Beyond Compare", executable: "C:/BCompare.exe", args: [] },
+        { id: "meld", kind: "diffTool" as const, presetId: "meld", name: "Meld", executable: "C:/Meld.exe", args: [] },
+      ],
+      defaults: { diffTool: "bc" },
+      repoDefaults: {},
+    },
+  };
+
+  it("右键 / 菜单键给出带工具名的外部对比，请求带 oldRev=基线提交、newRev=目标提交与原路径", async () => {
+    mocks.compareFiles.mockResolvedValue({
+      generation: 4,
+      base: OID_MAIN,
+      head: OID_FEAT,
+      files: [{ path: "src/new.ts", originalPath: "src/old.ts", status: "renamed", additions: 1, deletions: 0 }, ...sampleFiles],
+    });
+    const onExternalTool = vi.fn();
+    render(CompareModal, {
+      props: {
+        opened: makeOpened(),
+        initialBase: { kind: "local", name: "main", oid: OID_MAIN },
+        initialHead: { kind: "local", name: "feat/compare", oid: OID_FEAT },
+        nextId: () => 11,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+        onExternalTool,
+        externalTools,
+      },
+    });
+    const listbox = await screen.findByRole("listbox", { name: "差异文件列表" });
+    const row = await waitFor(() => {
+      const node = listbox.querySelector<HTMLElement>('[data-compare-file="src/new.ts"]');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.contextMenu(row, { clientX: 30, clientY: 30 });
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "用 Beyond Compare 对比" }));
+    expect(onExternalTool).toHaveBeenLastCalledWith({
+      kind: "diffTool",
+      relativePath: "src/new.ts",
+      originalPath: "src/old.ts",
+      oldRev: OID_MAIN,
+      newRev: OID_FEAT,
+      toolId: null,
+    });
+
+    await waitFor(() => expect(listbox.querySelector('[aria-selected="true"]')?.getAttribute("data-compare-file")).toBe("src/new.ts"));
+    await fireEvent.keyDown(listbox, { key: "ContextMenu" });
+    await pickMenuItem(rootMenu(), "用…对比", "Meld");
+    expect(onExternalTool).toHaveBeenLastCalledWith(expect.objectContaining({ relativePath: "src/new.ts", oldRev: OID_MAIN, newRev: OID_FEAT, toolId: "meld" }));
+  });
+
+  it("远端仓库：外部对比置灰并说明仅支持本地仓库", async () => {
+    const onExternalTool = vi.fn();
+    render(CompareModal, {
+      props: {
+        opened: makeOpened({ summary: { name: "remote", path: "ssh://host/srv/repo" } }),
+        initialBase: { kind: "local", name: "main", oid: OID_MAIN },
+        initialHead: { kind: "local", name: "feat/compare", oid: OID_FEAT },
+        nextId: () => 11,
+        onGeneration: vi.fn(),
+        onClose: vi.fn(),
+        onExternalTool,
+        externalTools,
+      },
+    });
+    const listbox = await screen.findByRole("listbox", { name: "差异文件列表" });
+    const row = await waitFor(() => {
+      const node = listbox.querySelector<HTMLElement>('[data-compare-file="src/app.ts"]');
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.contextMenu(row, { clientX: 30, clientY: 30 });
+    const item = within(rootMenu()).getByRole("menuitem", { name: /用 Beyond Compare 对比/ });
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(rootMenu().textContent).toContain("外部本机工具仅支持本地仓库");
+    await fireEvent.click(item);
+    expect(onExternalTool).not.toHaveBeenCalled();
   });
 });

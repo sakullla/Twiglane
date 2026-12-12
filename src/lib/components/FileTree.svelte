@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { MODIFIER_LABEL } from "../brand";
   import { rememberScroll } from "../checkout-context";
   import { fileTone } from "../file-kind";
   import { FILTER_EXTRA_LIMIT, FILE_ROW_HEIGHT, rowIndex, type ChangeDecorations, type FileSelectionMode, type FileTreeRow, type NameDirection } from "../files.svelte";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
-  import { joinMenuGroups, openWithDefaultLabel, revealInSystemLabel } from "../menu-helpers";
+  import { externalToolMenuGroup, joinMenuGroups, openWithDefaultLabel, revealInSystemLabel, type ExternalToolMenuOptions } from "../menu-helpers";
+  import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest, type ExternalToolTarget } from "../external-tools";
+  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { TERMS } from "../glossary";
   import { BUSY_REASON } from "../ui";
   import type { FileEntryAction, SubmoduleEntry } from "../types";
   import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleCommitDetail, submoduleMap, submoduleNeedsUpdate } from "../submodule";
@@ -113,6 +115,15 @@
     onOpenExternalTerminal?: (path: string) => void;
     externalEditorDisabledReason?: string | null;
     externalTerminalDisabledReason?: string | null;
+    /**
+     * R11 / R14 外部工具统一入口：终端传所选文件或目录（后端据此展开 {dir}），编辑器在已知光标时带行列号；
+     * 提供时优先于旧的 onOpenExternalEditor / onOpenExternalTerminal。
+     */
+    onExternalTool?: (request: ExternalToolRequest) => void;
+    /** R11 外部工具配置上下文：菜单显示工具名、「用…打开」子菜单与未配置时的设置入口。 */
+    externalTools?: ExternalToolContext | null;
+    /** R14 该文件正在内容区打开时的光标行列（外部编辑器定位）；未知时返回 null。 */
+    externalCursor?: (path: string) => { line: number | null; col: number | null } | null;
   }
 
   let {
@@ -166,7 +177,62 @@
     onOpenExternalTerminal,
     externalEditorDisabledReason = null,
     externalTerminalDisabledReason = null,
+    onExternalTool,
+    externalTools = null,
+    externalCursor,
   }: Props = $props();
+  let hasExternalEditor = $derived(Boolean(onExternalTool || onOpenExternalEditor));
+  let hasExternalTerminal = $derived(Boolean(onExternalTool || onOpenExternalTerminal));
+
+  /** 上报一次外部工具启动：有统一入口时带完整请求，否则回落到旧回调（只传路径）。 */
+  function launchExternal(kind: "editor" | "terminal", path: string, toolId: string | null): void {
+    if (onExternalTool) {
+      const cursor = kind === "editor" && path ? (externalCursor?.(path) ?? null) : null;
+      onExternalTool({
+        kind,
+        relativePath: path || null,
+        line: cursor?.line ?? null,
+        col: cursor?.col ?? null,
+        toolId,
+      });
+      return;
+    }
+    if (kind === "editor") onOpenExternalEditor?.(path);
+    else onOpenExternalTerminal?.(path);
+  }
+
+  /** 一行（或仓库根）的外部编辑器 / 终端入口：主项带工具名，另有「用…打开」子菜单。 */
+  function externalGroup(
+    path: string,
+    target: ExternalToolTarget,
+    reasons: { editor?: string; terminal?: string },
+    ids: { editor: string; terminal: string },
+  ): ContextMenuEntry[] {
+    const items: ExternalToolMenuOptions[] = [];
+    if (hasExternalEditor) {
+      items.push({
+        kind: "editor",
+        id: ids.editor,
+        icon: "code",
+        target,
+        fallbackLabel: target === "repo" ? "在外部编辑器中打开仓库" : "在外部编辑器中打开",
+        disabledReason: reasons.editor,
+        run: (toolId) => launchExternal("editor", path, toolId),
+      });
+    }
+    if (hasExternalTerminal) {
+      items.push({
+        kind: "terminal",
+        id: ids.terminal,
+        icon: "terminal",
+        target,
+        fallbackLabel: target === "repo" ? "在外部终端中打开仓库" : "在外部终端中打开",
+        disabledReason: reasons.terminal,
+        run: (toolId) => launchExternal("terminal", path, toolId),
+      });
+    }
+    return externalToolMenuGroup(externalTools, items);
+  }
   let submoduleByPath = $derived(submoduleMap(submodules));
 
   /** 缩进宽度：与 components.css 的缩进引导线周期一致。 */
@@ -353,7 +419,7 @@
   }
 
   /** 全文搜索的快捷键提示：与命令「全仓库搜索」同一组合键。 */
-  const contentSearchShortcut = `${MODIFIER_LABEL} ⇧ F`;
+  let contentSearchShortcut = $derived(effectiveShortcutLabel("files.search"));
 
   /**
    * 右键菜单的设计（单项）：
@@ -382,35 +448,16 @@
    * 目录本身就在这棵树里，「定位」没有意义，只给文件留「在本机显示临时副本」。
    */
   function externalToolEntries(row: FileTreeRow): ContextMenuEntry[] {
-    const entries: ContextMenuEntry[] = [];
-    const remoteReason = remote ? "外部本机工具仅支持本地仓库" : undefined;
-    if (onOpenExternalEditor) {
-      const blocked =
-        externalEditorDisabledReason ??
-        remoteReason ??
-        (row.deleted ? "文件已删除，工作区里没有它" : undefined);
-      entries.push({
-        id: "open-external-editor",
-        label: "在外部编辑器中打开",
-        icon: "code",
-        disabledReason: blocked,
-        run: () => onOpenExternalEditor?.(row.path),
-      });
-    }
-    if (onOpenExternalTerminal) {
-      const blocked =
-        externalTerminalDisabledReason ??
-        remoteReason ??
-        (row.deleted ? "目标已从工作区删除" : undefined);
-      entries.push({
-        id: "open-external-terminal",
-        label: "在外部终端中打开",
-        icon: "terminal",
-        disabledReason: blocked,
-        run: () => onOpenExternalTerminal?.(row.path),
-      });
-    }
-    return entries;
+    const remoteReason = remote ? EXTERNAL_TOOL_REMOTE_REASON : undefined;
+    return externalGroup(
+      row.path,
+      row.expandable ? "dir" : "file",
+      {
+        editor: externalEditorDisabledReason ?? remoteReason ?? (row.deleted ? "文件已删除，工作区里没有它" : undefined),
+        terminal: externalTerminalDisabledReason ?? remoteReason ?? (row.deleted ? "目标已从工作区删除" : undefined),
+      },
+      { editor: "open-external-editor", terminal: "open-external-terminal" },
+    );
   }
 
   function revealEntries(row: FileTreeRow): ContextMenuEntry[] {
@@ -747,26 +794,16 @@
     if (onInsertToTerminal) {
       paths.push({ id: "insert-root-terminal", label: "插入仓库路径到终端", icon: "terminal", run: () => onInsertToTerminal?.([""]) });
     }
-    const external: ContextMenuEntry[] = [];
-    const remoteReason = remote ? "外部本机工具仅支持本地仓库" : undefined;
-    if (onOpenExternalEditor) {
-      external.push({
-        id: "open-root-external-editor",
-        label: "在外部编辑器中打开仓库",
-        icon: "code",
-        disabledReason: externalEditorDisabledReason ?? remoteReason,
-        run: () => onOpenExternalEditor?.(""),
-      });
-    }
-    if (onOpenExternalTerminal) {
-      external.push({
-        id: "open-root-external-terminal",
-        label: "在外部终端中打开仓库",
-        icon: "terminal",
-        disabledReason: externalTerminalDisabledReason ?? remoteReason,
-        run: () => onOpenExternalTerminal?.(""),
-      });
-    }
+    const remoteReason = remote ? EXTERNAL_TOOL_REMOTE_REASON : undefined;
+    const external = externalGroup(
+      "",
+      "repo",
+      {
+        editor: externalEditorDisabledReason ?? remoteReason,
+        terminal: externalTerminalDisabledReason ?? remoteReason,
+      },
+      { editor: "open-root-external-editor", terminal: "open-root-external-terminal" },
+    );
     const displaySubmenu = joinMenuGroups(displayToggleEntries(), collapseEntries());
     const treeGroup: ContextMenuEntry[] = [
       ...(displaySubmenu.length > 0
@@ -885,7 +922,7 @@
       type="button"
       class="icon-btn sm"
       aria-label="搜索文件内容"
-      title={`搜索文件内容（${contentSearchShortcut}）`}
+      title={contentSearchShortcut ? `搜索文件内容（${contentSearchShortcut}）` : "搜索文件内容"}
       onclick={searchContent}
     ><Icon name="search" size={14} /></button>
   {/if}
@@ -1019,7 +1056,7 @@
           <span class="empty-icon"><Icon name="filter" size={22} /></span>
           <strong>没有匹配的路径</strong>
           <p>已展开的目录与全仓库补齐都没有找到匹配。</p>
-          <button type="button" class="btn btn-secondary btn-sm" onclick={() => onQuery("")}>清空筛选</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => onQuery("")}>{TERMS.clearFilter}</button>
         </div>
       {/if}
     {:else if changedOnly}

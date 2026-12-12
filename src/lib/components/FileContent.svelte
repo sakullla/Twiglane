@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { api } from "../api";
-  import { MODIFIER_LABEL } from "../brand";
   import { codePrefs, codeRowHeight } from "../code-prefs.svelte";
   import { fileTone, matchSnippet } from "../file-kind";
   import { trackCodeScroll } from "../codeScroll.svelte";
@@ -18,7 +17,10 @@
     type DocumentSession,
   } from "../document-session.svelte";
   import { codeContentSize, codeRuler, rulerPadding, visibleRange } from "../layout";
-  import { copyPathSubmenu, joinMenuGroups } from "../menu-helpers";
+  import { copyPathSubmenu, externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
+  import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
+  import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import Kbd from "./Kbd.svelte";
   import { languageName } from "../syntax/languages";
   import { createHighlight } from "../syntax/highlight.svelte";
   import { effectiveLanguage } from "../syntax/prefs.svelte";
@@ -101,9 +103,13 @@
     toAbsolute?: (relative: string) => string;
     /** R5 查看选中行历史（git log -L）。 */
     onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
-    /** R9 在外部编辑器打开（仅本地仓库）。 */
+    /** R9 在外部编辑器打开（仅本地仓库）。旧入口；提供 onExternalTool 时以它为准。 */
     onOpenExternalEditor?: (path: string, line: number | null) => void;
     externalEditorDisabledReason?: string | null;
+    /** R11 / R14 外部工具统一入口：带行列号与所选工具，外壳补上 repoPath 后启动。 */
+    onExternalTool?: (request: ExternalToolRequest) => void;
+    /** R11 外部工具配置上下文：菜单显示工具名、「用…打开」子菜单与未配置时的设置入口。 */
+    externalTools?: ExternalToolContext | null;
   }
 
   let {
@@ -138,7 +144,65 @@
     onLineHistory,
     onOpenExternalEditor,
     externalEditorDisabledReason = null,
+    onExternalTool,
+    externalTools = null,
   }: Props = $props();
+
+  let canOpenExternalEditor = $derived(Boolean(onExternalTool || onOpenExternalEditor));
+
+  /**
+   * 光标（选区起点）在代码区里的行列：列号按该行代码文本中的字符偏移 + 1。
+   * 选区不在本文件的代码行上时返回 null。
+   */
+  function caretPosition(): { line: number; col: number } | null {
+    const selection = typeof window === "undefined" ? null : window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    const node = range.startContainer;
+    const element = node instanceof Element ? node : node.parentElement;
+    const row = element?.closest<HTMLElement>("[data-file-line]");
+    const code = row?.querySelector<HTMLElement>(".code");
+    if (!row || !code || !code.contains(node) || (contentRoot && !contentRoot.contains(row))) return null;
+    const no = Number(row.dataset.fileLine);
+    if (!Number.isFinite(no) || no < 1) return null;
+    const before = document.createRange();
+    before.selectNodeContents(code);
+    before.setEnd(range.startContainer, range.startOffset);
+    return { line: no, col: before.toString().length + 1 };
+  }
+
+  /** 外部编辑器的定位：光标在目标行（或未指定行）时带列号，否则只带行号（右键行 → 高亮行 → 阅读行）。 */
+  function externalPosition(at: number | null): { line: number | null; col: number | null } {
+    const caret = caretPosition();
+    if (caret && (at === null || caret.line === at)) return caret;
+    return { line: at ?? activeLine ?? readingLine(), col: null };
+  }
+
+  /** 外壳打开外部工具时读取当前文件的光标行列（文件树、命令面板入口共用）。 */
+  export function externalCursor(): { line: number | null; col: number | null } {
+    return externalPosition(null);
+  }
+
+  function openInExternalEditor(target: string, at: number | null, toolId: string | null): void {
+    const position = externalPosition(at);
+    if (onExternalTool) {
+      onExternalTool({ kind: "editor", relativePath: target, line: position.line, col: position.col, toolId });
+      return;
+    }
+    onOpenExternalEditor?.(target, position.line);
+  }
+
+  function externalEditorEntries(target: string, at: number | null): ContextMenuEntry[] {
+    if (!canOpenExternalEditor && !externalEditorDisabledReason) return [];
+    return externalToolMenuEntries(externalTools, {
+      kind: "editor",
+      id: "external-editor",
+      icon: "code",
+      fallbackLabel: "在外部编辑器中打开",
+      disabledReason: externalEditorDisabledReason ?? (!canOpenExternalEditor ? "未配置外部编辑器" : null),
+      run: (toolId) => openInExternalEditor(target, at, toolId),
+    });
+  }
 
   /** 与 components.css 的 --code-row-height 同步：虚拟窗口按它算，行号与代码同高。 */
   let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
@@ -1183,7 +1247,7 @@
         id: "copy",
         label: "复制",
         icon: "copy",
-        shortcut: `${MODIFIER_LABEL} C`,
+        shortcut: formatShortcutLabel("Mod+C"),
         run: () => void (allSelected ? copyAll() : writeClipboard(selection, "选中内容")),
       });
     }
@@ -1206,7 +1270,7 @@
         id: "find",
         label: seed ? `在文件中查找“${short(seed)}”` : "在文件中查找",
         icon: "search",
-        shortcut: `${MODIFIER_LABEL} F`,
+        shortcut: formatShortcutLabel("Mod+F"),
         run: openSearch,
       },
       ...(onSearchRepository
@@ -1217,12 +1281,12 @@
             run: () => onSearchRepository?.(seed ?? ""),
           } satisfies ContextMenuEntry]
         : []),
-      { id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: `${MODIFIER_LABEL} G`, run: () => void openGoto() },
+      { id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: formatShortcutLabel("Mod+G"), run: () => void openGoto() },
     ];
 
     const gitGroup: ContextMenuEntry[] = [
       { heading: "Git" },
-      { id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: `${MODIFIER_LABEL === "⌘" ? "⌥" : "Alt"} B`, run: () => toggleBlame(no) },
+      { id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: effectiveShortcutLabel("file.blame"), run: () => toggleBlame(no) },
     ];
     if (onLineHistory) {
       const selectedSpan = selectionLines("data-file-line");
@@ -1250,17 +1314,9 @@
     if (canEdit && !editing) {
       editGroup.push({ id: "edit", label: no !== null ? `从第 ${no} 行开始编辑` : "编辑这个文件", icon: "pencil", run: () => startEdit(no) });
     }
-    if (onOpenExternalEditor || externalEditorDisabledReason) {
-      editGroup.push({
-        id: "external-editor",
-        label: "在外部编辑器中打开",
-        icon: "code",
-        disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
-        run: () => onOpenExternalEditor?.(target, no),
-      });
-    }
+    editGroup.push(...externalEditorEntries(target, no));
     editGroup.push(
-      { id: "select-all", label: "全选", icon: "select-all", shortcut: `${MODIFIER_LABEL} A`, run: () => contentRoot && selectAllContent(contentRoot) },
+      { id: "select-all", label: "全选", icon: "select-all", shortcut: formatShortcutLabel("Mod+A"), run: () => contentRoot && selectAllContent(contentRoot) },
       {
         id: "wrap",
         label: wrap ? "关闭自动换行" : "自动换行",
@@ -1301,7 +1357,7 @@
     const target = path;
     const entries: ContextMenuEntry[] = [];
     if (content?.kind === "text") {
-      entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: `${MODIFIER_LABEL} G`, run: () => void openGoto() });
+      entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: formatShortcutLabel("Mod+G"), run: () => void openGoto() });
     }
     if (onOpenDiff && hasUnstaged && hasStaged) {
       entries.push({ id: "staged", label: "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, "staged") });
@@ -1325,15 +1381,7 @@
     if (content?.kind === "text" && !editing) {
       entries.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", run: () => toggleBlame() });
     }
-    if (onOpenExternalEditor || externalEditorDisabledReason) {
-      entries.push({
-        id: "external-editor",
-        label: "在外部编辑器中打开",
-        icon: "code",
-        disabledReason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
-        run: () => onOpenExternalEditor?.(target, readingLine()),
-      });
-    }
+    entries.push(...externalEditorEntries(target, null));
     if (entries.length > 0) entries.push({ separator: true });
     entries.push({ id: "copy", label: "复制路径", icon: "copy", run: () => void copyPath() });
     return entries;
@@ -1605,7 +1653,7 @@
             class="icon-btn sm"
             aria-pressed={searchOpen}
             aria-label="在文件内搜索"
-            title={`在文件内搜索（${MODIFIER_LABEL} F）；只查当前文件，不是全仓库搜索`}
+            title={`在文件内搜索（${formatShortcutLabel("Mod+F")}）；只查当前文件，不是全仓库搜索`}
             onclick={() => (searchOpen ? closeSearch() : openSearch())}
           ><Icon name="search" size={14} /></button>
           {#if !(isMarkdown && documentMode === "preview")}
@@ -1930,7 +1978,7 @@
           <button
             type="button"
             class="file-status-item file-status-btn"
-            title={`跳到行（${MODIFIER_LABEL} G）`}
+            title={`跳到行（${formatShortcutLabel("Mod+G")}）`}
             onclick={() => void openGoto()}
           >
             {#if loadingMore}<span class="spinner muted" aria-hidden="true"></span>{/if}
@@ -1981,10 +2029,10 @@
       <strong>选择一个文件开始浏览</strong>
       <p>{searchPanelOpen ? "在左侧搜索结果里选一条，或直接按路径打开；关闭搜索（Esc）回到目录树。" : "在左侧目录树中点选文件，或直接按路径打开。"}</p>
       <ul class="file-welcome-keys">
-        <li><span>按路径打开</span><kbd>{MODIFIER_LABEL} P</kbd></li>
-        <li><span>筛选文件树</span><kbd>{MODIFIER_LABEL} F</kbd></li>
-        <li><span>搜索文件内容</span><kbd>{MODIFIER_LABEL} ⇧ F</kbd></li>
-        <li><span>后退 / 前进</span><kbd>{MODIFIER_LABEL} ⇧ ← →</kbd></li>
+        <li data-welcome-key="files.quickOpen"><span>按路径打开</span><Kbd command="files.quickOpen" /></li>
+        <li data-welcome-key="view.find"><span>筛选文件树</span><Kbd command="view.find" /></li>
+        <li data-welcome-key="files.search"><span>搜索文件内容</span><Kbd command="files.search" /></li>
+        <li data-welcome-key="file.back"><span>后退 / 前进</span><span class="file-welcome-pair"><Kbd command="file.back" /><Kbd command="file.forward" /></span></li>
       </ul>
       {#if recentFiles.length > 0 && nav?.history}
         <section class="file-recent" aria-label="最近打开">
@@ -2010,3 +2058,7 @@
 {#if codeMenu}
   <ContextMenu request={codeMenu} onClose={() => (codeMenu = null)} />
 {/if}
+
+<style>
+  .file-welcome-pair { display: inline-flex; align-items: center; gap: var(--space-4); }
+</style>

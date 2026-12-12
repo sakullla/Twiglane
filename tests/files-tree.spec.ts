@@ -1484,3 +1484,94 @@ describe("名称排序", () => {
     expect(onRefreshRepo).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("R11 / R14 文件树外部工具入口", () => {
+  const empty = () => ({ presetId: null, executable: "", args: [] });
+  const externalConfig = () => ({
+    editor: empty(),
+    terminal: empty(),
+    diffTool: empty(),
+    mergeTool: empty(),
+    tools: [
+      { id: "vscode", kind: "editor" as const, presetId: "vscode", name: "Visual Studio Code", executable: "C:/Code.exe", args: [] },
+      { id: "idea", kind: "editor" as const, presetId: "jetbrains-idea", name: "IntelliJ IDEA", executable: "C:/idea64.exe", args: [], version: "2026.3" },
+      { id: "wt", kind: "terminal" as const, presetId: "windows-terminal", name: "Windows Terminal", executable: "C:/wt.exe", args: ["-d", "{dir}"] },
+    ],
+    defaults: { editor: "vscode", terminal: "wt" },
+    repoDefaults: { [repoPath]: { editor: "idea" } },
+  });
+  const props = (extra: Record<string, unknown> = {}) => ({
+    rows: flattenTree(tree()),
+    selectedPath: "src/lib/components/Button.svelte",
+    selectedPaths: new Set<string>(),
+    loading: false,
+    failure: null,
+    query: "",
+    includeIgnored: false,
+    disabled: false,
+    onQuery: vi.fn(),
+    onIncludeIgnored: vi.fn(),
+    onToggle: vi.fn(),
+    onSelect: vi.fn(),
+    onSelectAll: vi.fn(),
+    onClearSelection: vi.fn(),
+    onSplit: vi.fn(),
+    onHistory: vi.fn(),
+    onRefresh: vi.fn(),
+    hasChange: vi.fn(() => false),
+    ...extra,
+  });
+
+  it("目录的外部终端传目录本身（{dir}），菜单显示仓库默认工具名；文件带光标行列，「用…打开」传所选工具", async () => {
+    const onExternalTool = vi.fn();
+    const externalCursor = vi.fn((path: string) => (path === "src/lib/components/Button.svelte" ? { line: 12, col: 5 } : null));
+    render(FileTree, {
+      props: props({ onExternalTool, externalCursor, externalTools: { config: externalConfig(), repoKey: repoPath, onOpenSettings: vi.fn() } }) as never,
+    });
+    const treeEl = screen.getByRole("tree", { name: "仓库文件" });
+    await fireEvent.contextMenu(within(treeEl).getByRole("treeitem", { name: "src/lib/components" }), { clientX: 40, clientY: 40 });
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "在 Windows Terminal 中打开" }));
+    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "terminal", relativePath: "src/lib/components", line: null, col: null, toolId: null });
+
+    await fireEvent.contextMenu(within(treeEl).getByText("Button.svelte").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 60 });
+    const menu = rootMenu();
+    // 主项用仓库默认（IntelliJ IDEA），优先于全局默认（VS Code）。
+    expect(within(menu).getByRole("menuitem", { name: "在 IntelliJ IDEA 中打开" })).toBeTruthy();
+    await pickMenuItem(menu, "用…打开", "Visual Studio Code");
+    expect(onExternalTool).toHaveBeenLastCalledWith({
+      kind: "editor",
+      relativePath: "src/lib/components/Button.svelte",
+      line: 12,
+      col: 5,
+      toolId: "vscode",
+    });
+
+    // 空白区域：仓库根打开终端不带路径，{dir} 由后端取仓库根。
+    await fireEvent.contextMenu(treeEl, { clientX: 10, clientY: 400 });
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "在 Windows Terminal 中打开仓库" }));
+    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "terminal", relativePath: null, line: null, col: null, toolId: null });
+  });
+
+  it("未配置时入口置灰并说明原因，另给「外部工具设置…」；远端仓库只置灰不给设置", async () => {
+    const onOpenSettings = vi.fn();
+    const config = { ...externalConfig(), tools: [], defaults: {}, repoDefaults: {} };
+    const view = render(FileTree, {
+      props: props({ onExternalTool: vi.fn(), externalTools: { config, repoKey: repoPath, onOpenSettings } }) as never,
+    });
+    const treeEl = screen.getByRole("tree", { name: "仓库文件" });
+    await fireEvent.contextMenu(within(treeEl).getByText("README.md").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 40 });
+    let menu = rootMenu();
+    const editor = within(menu).getByRole("menuitem", { name: /在外部编辑器中打开/ });
+    expect(editor.getAttribute("aria-disabled")).toBe("true");
+    expect(menu.textContent).toContain("未配置外部编辑器");
+    expect(within(menu).queryByRole("menuitem", { name: "用…打开" })).toBeNull();
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "外部工具设置…" }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    await view.rerender(props({ remote: true, onExternalTool: vi.fn(), externalTools: { config, repoKey: repoPath, onOpenSettings } }) as never);
+    await fireEvent.contextMenu(within(screen.getByRole("tree", { name: "仓库文件" })).getByText("README.md").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 40 });
+    menu = rootMenu();
+    expect(menu.textContent).toContain("外部本机工具仅支持本地仓库");
+    expect(within(menu).queryByRole("menuitem", { name: "外部工具设置…" })).toBeNull();
+  });
+});

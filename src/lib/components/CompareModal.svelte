@@ -19,6 +19,10 @@
     TagState,
   } from "../types";
   import { splitPath, statusMark, type FileNavState } from "../ui";
+  import { isRemoteRepositoryKey } from "../remote-worktree";
+  import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest } from "../external-tools";
+  import { externalToolMenuEntries } from "../menu-helpers";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -52,6 +56,13 @@
     /** 关闭后焦点去处（命令面板或上层入口打开时传入）。 */
     returnFocus?: HTMLElement | null;
     onClose: () => void;
+    /**
+     * R14 用外部对比工具查看两个版本：请求带 oldRev=基线提交、newRev=目标提交与所选工具，
+     * 外壳补上 repoPath 后调用 api.openExternalTool（仅本地仓库）。
+     */
+    onExternalTool?: (request: ExternalToolRequest) => void;
+    externalTools?: ExternalToolContext | null;
+    externalDiffDisabledReason?: string | null;
   }
 
   let {
@@ -68,7 +79,42 @@
     closeLabel,
     returnFocus = null,
     onClose,
+    onExternalTool,
+    externalTools = null,
+    externalDiffDisabledReason = null,
   }: Props = $props();
+
+  /* ---- R14 外部对比：文件行右键（或菜单键 / Shift+F10）与差异区「更多」共用同一组入口 ---- */
+  let fileMenu = $state<ContextMenuRequest | null>(null);
+  let externalDiffReason = $derived(
+    externalDiffDisabledReason ?? (isRemoteRepositoryKey(opened.summary.path) ? EXTERNAL_TOOL_REMOTE_REASON : null),
+  );
+
+  function openExternalDiff(file: CommitFileChange, toolId: string | null): void {
+    const oldRev = baseRef?.oid ?? null;
+    const newRev = headRef?.oid ?? null;
+    if (!onExternalTool || !oldRev || !newRev) return;
+    onExternalTool({
+      kind: "diffTool",
+      relativePath: file.path,
+      originalPath: file.originalPath ?? null,
+      oldRev,
+      newRev,
+      toolId,
+    });
+  }
+
+  function openFileMenu(file: CommitFileChange, point: { x: number; y: number }): void {
+    if (!onExternalTool) return;
+    const entries = externalToolMenuEntries(externalTools, {
+      kind: "diffTool",
+      id: "compare-external-diff",
+      fallbackLabel: "用外部对比工具查看",
+      disabledReason: externalDiffReason ?? (!baseRef?.oid || !headRef?.oid ? MISSING_OID_REASON : null),
+      run: (toolId) => openExternalDiff(file, toolId),
+    });
+    fileMenu = { x: point.x, y: point.y, entries, label: `${splitPath(file.path).name} 的操作` };
+  }
 
   interface CompareCandidate {
     key: string;
@@ -619,6 +665,12 @@
 
   function onFileListKey(event: KeyboardEvent) {
     if (filteredFiles.length === 0) return;
+    if (isContextKey(event) && selectedFile && onExternalTool) {
+      event.preventDefault();
+      const row = listEl?.querySelector<HTMLElement>(`[data-compare-file="${CSS.escape(selectedFile.path)}"]`);
+      openFileMenu(selectedFile, row ? pointFor(row) : pointFor(event.currentTarget as Element));
+      return;
+    }
     const at = Math.max(0, selectedIndex);
     let next: number | null = null;
     if (event.key === "ArrowDown" || event.key === "j") next = Math.min(filteredFiles.length - 1, at + 1);
@@ -1037,6 +1089,12 @@
                   tabindex="-1"
                   title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
                   onclick={() => selectFile(index, true)}
+                  oncontextmenu={(event) => {
+                    if (!onExternalTool) return;
+                    event.preventDefault();
+                    selectFile(index, true);
+                    openFileMenu(file, { x: event.clientX, y: event.clientY });
+                  }}
                   onkeydown={() => {}}
                 >
                   <span class={`st ${mark.tone}`} title={commitFileLabel(file.status)}>{mark.letter}</span>
@@ -1116,6 +1174,9 @@
                   onLoadMore={() => void loadMoreDiff()}
                   onRetry={() => (diffRetryNonce += 1)}
                   {onCopyText}
+                  onOpenExternalDiff={onExternalTool ? (toolId) => selectedFile && openExternalDiff(selectedFile, toolId ?? null) : undefined}
+                  externalDiffDisabledReason={onExternalTool ? externalDiffReason : null}
+                  {externalTools}
                 />
               </div>
             {/if}
@@ -1209,6 +1270,10 @@
       </Popover>
     {/if}
   </div>
+
+  {#if fileMenu}
+    <ContextMenu request={fileMenu} onClose={() => (fileMenu = null)} />
+  {/if}
 
   {#snippet footer()}
     <span class="hint">

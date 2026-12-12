@@ -3,7 +3,19 @@
 </script>
 
 <script lang="ts">
-  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
+  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import {
+    EXTERNAL_TOOL_SETTINGS_LABEL,
+    labelForTool,
+    resolveTool,
+    toolDisplayName,
+    toolLabelWithVersion,
+    toolsOfKind,
+    unconfiguredReason,
+    type ExternalToolContext,
+  } from "../external-tools";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import Kbd from "./Kbd.svelte";
   import { BUSY_REASON } from "../ui";
   import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import {
@@ -80,9 +92,11 @@
      * 返回 true 表示宿主已接管（切到别的文件）；false 表示没有别的文件可去。
      */
     onExhausted?: (direction: 1 | -1, stay: boolean) => boolean;
-    /** R9 外部 Merge 工具（仅本地仓库）。 */
-    onOpenExternalMerge?: () => void;
+    /** R9 外部 Merge 工具（仅本地仓库）。toolId 为「更多」菜单里所选工具，缺省按仓库默认 → 全局默认。 */
+    onOpenExternalMerge?: (toolId?: string | null) => void;
     externalMergeDisabledReason?: string | null;
+    /** R11 外部工具配置上下文：按钮显示工具名，其余工具与设置入口收在「更多」菜单。 */
+    externalTools?: ExternalToolContext | null;
   }
 
   let {
@@ -103,7 +117,25 @@
     onExhausted,
     onOpenExternalMerge,
     externalMergeDisabledReason = null,
+    externalTools = null,
   }: Props = $props();
+
+  /* 外部合并工具：主按钮用解析到的工具（仓库默认 → 全局默认），其余工具在「更多」菜单里。 */
+  let mergeTool = $derived(resolveTool(externalTools?.config ?? null, "mergeTool", externalTools?.repoKey ?? null));
+  let otherMergeTools = $derived(
+    toolsOfKind(externalTools?.config ?? null, "mergeTool").filter((tool) => tool.id !== mergeTool?.id),
+  );
+  let mergeUnconfigured = $derived(unconfiguredReason(externalTools?.config ?? null, "mergeTool"));
+  let externalMergeReason = $derived(
+    externalMergeDisabledReason ?? (!onOpenExternalMerge ? "未配置外部合并工具" : mergeUnconfigured),
+  );
+  let externalMergeLabel = $derived(mergeTool ? labelForTool("mergeTool", toolDisplayName(mergeTool)) : "外部 Merge 工具");
+  let showMergeSettings = $derived(
+    Boolean(externalTools?.onOpenSettings) && !externalMergeDisabledReason && Boolean(mergeUnconfigured),
+  );
+  let showOtherMergeTools = $derived(Boolean(onOpenExternalMerge) && !externalMergeDisabledReason && otherMergeTools.length > 0);
+  const navPrevHint = `上一处未处理，可跨文件（${formatShortcutLabel("Alt+ArrowUp")} / Shift+F7）`;
+  const navNextHint = `下一处未处理，可跨文件（${formatShortcutLabel("Alt+ArrowDown")} / F7）`;
 
   const ROW = 20;
   const HEAD = 36;
@@ -139,7 +171,8 @@
   let editText = $state("");
   let showBase = $state(false);
   let compareResolved = $state<Record<number, boolean>>({});
-  let armed = $state(false);
+  /** 整文件结果仍含冲突标记时的二次确认（ConfirmDialog）。 */
+  let confirmMarkers = $state(false);
   let reveal = $state<Record<number, { head: number; tail: number }>>({});
   let moreOpen = $state(false);
   let moreAnchor = $state<HTMLDivElement | null>(null);
@@ -604,7 +637,6 @@
     if (choice === "base" && !hunk.base) return;
     const next = { ...resolutions, [index]: { choice } };
     resolutions = next;
-    armed = false;
     if (editing === index) editing = null;
     advanceFrom(index, next);
   }
@@ -670,7 +702,6 @@
     const next: ConflictResolutions = { ...resolutions, [index]: { choice: "custom", lines } };
     resolutions = next;
     editing = null;
-    armed = false;
     advanceFrom(index, next);
     void tick().then(() => scroller?.focus());
   }
@@ -710,7 +741,6 @@
     compareResolved = {};
     whole = null;
     editing = null;
-    armed = false;
     reveal = {};
     current = 0;
     if (mode === "whole") mode = "hunks";
@@ -775,7 +805,6 @@
   function setMode(next: ResolverMode) {
     if (next === effectiveMode) return;
     moreOpen = false;
-    armed = false;
     editing = null;
     if (next === "whole" && whole === null) whole = composeConflictText(parsed, resolutions);
     if (effectiveMode === "whole" && next !== "whole" && whole !== null) {
@@ -793,18 +822,16 @@
     if (choice === "ours") whole = ours;
     else if (choice === "theirs") whole = theirs;
     else whole = keepBothSides(ours, theirs, detectEol(original, ours, theirs));
-    armed = false;
   }
 
   function markResolved() {
     if (disabled) return;
     if (effectiveMode === "whole" || !hunkMode) {
       const text = wholeText;
-      if (hasConflictMarkers(text) && !armed) {
-        armed = true;
+      if (hasConflictMarkers(text)) {
+        confirmMarkers = true;
         return;
       }
-      armed = false;
       onResolve("text", text);
       return;
     }
@@ -979,9 +1006,7 @@
 
   let markLabel = $derived(
     effectiveMode === "whole" || !hunkMode
-      ? armed
-        ? "确认：仍然标记为已解决"
-        : "标记为已解决"
+      ? "标记为已解决"
       : remaining > 0
         ? `还有 ${remaining} 处未处理`
         : editing !== null
@@ -1053,12 +1078,22 @@
         type="button"
         class="btn btn-ghost btn-sm"
         data-external-merge-tool
-        disabled={disabled || Boolean(externalMergeDisabledReason) || !onOpenExternalMerge}
-        title={disabled ? BUSY_REASON : (externalMergeDisabledReason ?? "在外部 Merge 工具中解决此冲突文件")}
-        onclick={() => onOpenExternalMerge?.()}
+        disabled={disabled || Boolean(externalMergeReason)}
+        title={disabled ? BUSY_REASON : (externalMergeReason ?? (mergeTool ? `在 ${toolLabelWithVersion(mergeTool)} 中解决此冲突文件` : "在外部 Merge 工具中解决此冲突文件"))}
+        onclick={() => onOpenExternalMerge?.(null)}
       >
-        <Icon name="external-link" size={13} /><span>外部 Merge 工具</span>
+        <Icon name="external-link" size={13} /><span>{externalMergeLabel}</span>
       </button>
+      {#if showMergeSettings}
+        <button
+          type="button"
+          class="icon-btn sm"
+          data-external-tool-settings
+          aria-label={EXTERNAL_TOOL_SETTINGS_LABEL}
+          title={`${mergeUnconfigured}，打开外部工具设置`}
+          onclick={() => externalTools?.onOpenSettings?.()}
+        ><Icon name="settings" size={14} /></button>
+      {/if}
     {/if}
     {#if hunkMode && effectiveMode === "hunks" && simple.length > 0}
       <button
@@ -1098,17 +1133,17 @@
         {#if keysOpen}
           <div class="menu cr-help" role="dialog" aria-label="冲突处理快捷键">
             <dl class="cr-keys">
-              <div><dt><kbd>{ALT_LABEL}</kbd><kbd>↑</kbd><i>或</i><kbd>Shift</kbd><kbd>F7</kbd></dt><dd>上一处未处理</dd></div>
-              <div><dt><kbd>{ALT_LABEL}</kbd><kbd>↓</kbd><i>或</i><kbd>F7</kbd></dt><dd>下一处未处理</dd></div>
-              <div><dt><kbd>1</kbd></dt><dd>采用当前</dd></div>
-              <div><dt><kbd>2</kbd></dt><dd>采用来源</dd></div>
-              <div><dt><kbd>3</kbd></dt><dd>当前 + 来源</dd></div>
-              <div><dt><kbd>4</kbd></dt><dd>来源 + 当前</dd></div>
-              <div><dt><kbd>5</kbd></dt><dd>采用共同祖先</dd></div>
-              <div><dt><kbd>E</kbd></dt><dd>手动编辑</dd></div>
-              <div><dt><kbd>U</kbd></dt><dd>撤销这一处</dd></div>
-              <div><dt><kbd>{MODIFIER_LABEL}</kbd><kbd>Enter</kbd></dt><dd>完成编辑</dd></div>
-              <div><dt><kbd>Esc</kbd></dt><dd>取消编辑</dd></div>
+              <div><dt><Kbd keys="Alt+ArrowUp" /><i>或</i><Kbd keys={["Shift", "F7"]} /></dt><dd>上一处未处理</dd></div>
+              <div><dt><Kbd keys="Alt+ArrowDown" /><i>或</i><Kbd keys="F7" /></dt><dd>下一处未处理</dd></div>
+              <div><dt><Kbd keys="1" /></dt><dd>采用当前</dd></div>
+              <div><dt><Kbd keys="2" /></dt><dd>采用来源</dd></div>
+              <div><dt><Kbd keys="3" /></dt><dd>当前 + 来源</dd></div>
+              <div><dt><Kbd keys="4" /></dt><dd>来源 + 当前</dd></div>
+              <div><dt><Kbd keys="5" /></dt><dd>采用共同祖先</dd></div>
+              <div><dt><Kbd keys="E" /></dt><dd>手动编辑</dd></div>
+              <div><dt><Kbd keys="U" /></dt><dd>撤销这一处</dd></div>
+              <div><dt><Kbd keys="Mod+Enter" /></dt><dd>完成编辑</dd></div>
+              <div><dt><Kbd keys="Esc" /></dt><dd>取消编辑</dd></div>
             </dl>
             <p class="hint">焦点在冲突代码区时生效。文件处理完后跨到下一个未处理文件。</p>
           </div>
@@ -1174,6 +1209,23 @@
               <Icon name="file" />
               <span>整个文件使用来源版本<small>立即写入并标记；当前分支对此文件的改动全部不保留</small></span>
             </button>
+          {/if}
+          {#if showOtherMergeTools}
+            <div class="menu-sep"></div>
+            {#each otherMergeTools as tool (tool.id)}
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                data-external-merge-tool-id={tool.id}
+                title={disabled ? BUSY_REASON : tool.executable}
+                disabled={disabled}
+                onclick={() => { moreOpen = false; onOpenExternalMerge?.(tool.id); }}
+              >
+                <Icon name="merge" />
+                <span>{labelForTool("mergeTool", toolLabelWithVersion(tool))}<small>用其他外部合并工具解决此文件</small></span>
+              </button>
+            {/each}
           {/if}
           <div class="menu-sep"></div>
           <button type="button" class="menu-item" role="menuitem" onclick={resetAll}>
@@ -1261,7 +1313,7 @@
                 {#if hint && !state}<span class="chip">{hintLabel(hint)}</span>{/if}
                 <span class="spacer"></span>
                 {#if editing === row.hunk}
-                  <span class="hint">{MODIFIER_LABEL}+Enter 完成 · Esc 取消</span>
+                  <span class="hint"><Kbd keys="Mod+Enter" /> 完成 · <Kbd keys="Esc" /> 取消</span>
                 {:else if state}
                   <button
                     type="button"
@@ -1382,13 +1434,11 @@
         hideResolve
         onResult={(value) => {
           whole = value;
-          armed = false;
         }}
         onChoice={onWholeChoice}
         onResolve={(choice) => (choice === "text" ? markResolved() : onResolve(choice))}
         onReset={() => {
           whole = hunkMode ? composeConflictText(parsed, resolutions) : original;
-          armed = false;
         }}
       />
     </div>
@@ -1421,17 +1471,17 @@
         <span style={`width:${total > 0 ? (done / total) * 100 : 0}%`}></span>
       </div>
     {/if}
-    <span class="cr-foot-note truncate" class:warn={wholeMarkers || armed || navNote !== null} title={navNote ?? footNote}>{navNote ?? footText ?? footNote}</span>
+    <span class="cr-foot-note truncate" class:warn={wholeMarkers || navNote !== null} title={navNote ?? footNote}>{navNote ?? footText ?? footNote}</span>
     {#if showNav}
       <div class="cr-nav" role="group" aria-label="冲突导航">
-        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={`上一处未处理，可跨文件（${ALT_LABEL}+↑ / Shift+F7）`} onclick={() => go(-1)}>
+        <button type="button" class="icon-btn sm" aria-label="上一处冲突" title={navPrevHint} onclick={() => go(-1)}>
           <Icon name="arrow-up" size={14} />
         </button>
         <span class="cr-nav-label" aria-live="polite">
           {#if fileTotal > 1}文件 <strong>{fileIndex}</strong> / {fileTotal}{#if showHunkNav}<i>·</i>{/if}{/if}
           {#if showHunkNav}第 <strong>{Math.min(current + 1, total)}</strong> / {total} 处{/if}
         </span>
-        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={`下一处未处理，可跨文件（${ALT_LABEL}+↓ / F7）`} onclick={() => go(1)}>
+        <button type="button" class="icon-btn sm" aria-label="下一处冲突" title={navNextHint} onclick={() => go(1)}>
           <Icon name="arrow-down" size={14} />
         </button>
       </div>
@@ -1443,7 +1493,7 @@
     {/if}
     <button
       type="button"
-      class={`btn btn-sm ${armed ? "btn-danger" : "btn-primary"}`}
+      class="btn btn-sm btn-primary"
       aria-label="标记编辑结果"
       title={markBlocked ? markLabel : "把结果写回工作区并标记这个文件为已解决"}
       disabled={markBlocked}
@@ -1453,3 +1503,28 @@
     </button>
   </div>
 </div>
+
+{#if confirmMarkers}
+  <ConfirmDialog
+    title="结果里仍有冲突标记"
+    titleId="conflict-markers-confirm-title"
+    icon="alert"
+    tone="warning"
+    size="sm"
+    message={`仍要把 ${view.path} 的当前结果写回工作区并标记为已解决吗？`}
+    notes={[
+      { tone: "warn", text: "结果里还有 <<<<<<< / ======= / >>>>>>> 冲突标记，标记后它们会原样进入文件。" },
+      { tone: "info", text: "取消则留在整文件编辑，可以继续修改结果。" },
+    ]}
+    confirmLabel="仍然标记为已解决"
+    confirmIcon="check"
+    confirmBlocked={disabled ? BUSY_REASON : null}
+    confirmAttrs={{ "data-conflict-markers-confirm": "" }}
+    onConfirm={() => {
+      confirmMarkers = false;
+      if (disabled) return;
+      onResolve("text", wholeText);
+    }}
+    onCancel={() => (confirmMarkers = false)}
+  />
+{/if}

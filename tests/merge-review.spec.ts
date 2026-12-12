@@ -20,6 +20,7 @@ import { trackNameFor } from "../src/lib/branches";
 import CommitBranches from "../src/lib/components/CommitBranches.svelte";
 import { tick } from "svelte";
 import MergeModal from "../src/lib/components/MergeModal.svelte";
+import MergePanel from "../src/lib/components/MergePanel.svelte";
 import MergeReview from "../src/lib/components/MergeReview.svelte";
 import MergeSetup from "../src/lib/components/MergeSetup.svelte";
 import TitleBar from "../src/lib/components/TitleBar.svelte";
@@ -712,5 +713,94 @@ describe("多远程", () => {
     expect(cancel.disabled).toBe(false);
     await fireEvent.click(cancel);
     expect(props.onCancelSync).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("R19 矮窗口合并配置区折叠为摘要条", () => {
+  const originalMatchMedia = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  let short = true;
+  const listeners = new Set<() => void>();
+
+  beforeEach(() => {
+    short = true;
+    listeners.clear();
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (query: string) => ({
+        get matches() {
+          return query === "(max-height: 720px)" ? short : false;
+        },
+        media: query,
+        addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+        removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+      }),
+    });
+    for (const mock of [commitDetail, commitFileDiff, compareFileDiff, mergeSession, branchState, mergePreview]) mock.mockReset();
+    compareFileDiff.mockImplementation(async (_repo: string, _base: string, _head: string, path: string) => diffOf(path));
+    mergeSession.mockResolvedValue({
+      generation: 4, operation: "none", canContinue: false, canAbort: false, source: null, target: "main",
+      headOid: "a".repeat(40), unresolved: 0, note: "", conflicts: [], snapshot: opened.snapshot,
+    });
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+        { name: "feature", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    mergePreview.mockResolvedValue(preview({ conflictCheck: "clean", conflictPaths: [] }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    if (originalMatchMedia) Object.defineProperty(window, "matchMedia", originalMatchMedia);
+    else Reflect.deleteProperty(window, "matchMedia");
+    document.body.innerHTML = "";
+  });
+
+  function renderPanel() {
+    return render(MergePanel, {
+      props: {
+        opened,
+        initialSource: "feature",
+        initialTarget: "main",
+        disabled: false,
+        nextId: () => 1,
+        onSnapshot: vi.fn(),
+        onGeneration: vi.fn(),
+        onFailure: vi.fn(),
+        onNotice: vi.fn(),
+        onOpenStash: vi.fn(),
+      },
+    });
+  }
+
+  it("高度 ≤ 720px 时只显示一行摘要（方向、方式、结论），展开后恢复完整配置；窗口变高后摘要条消失", async () => {
+    const { container } = renderPanel();
+    const summary = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>("[data-merge-setup-summary]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await waitFor(() => expect(summary.textContent).toContain("可以开始 · 带入 120 个提交"));
+    expect(summary.textContent).toContain("feature");
+    expect(summary.textContent).toContain("main");
+    expect(summary.textContent).toContain("创建合并提交");
+    const host = container.querySelector<HTMLElement>(".mp-setup-host")!;
+    expect(host.hasAttribute("data-setup-collapsed")).toBe(true);
+    // 明细区（提交与文件）不随配置折叠，仍在页面上。
+    expect(host.querySelector(".ms-review")).toBeTruthy();
+
+    const toggle = within(summary).getByRole("button", { name: /修改配置/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await fireEvent.click(toggle);
+    expect(host.hasAttribute("data-setup-collapsed")).toBe(false);
+    expect(within(summary).getByRole("button", { name: /收起配置/ }).getAttribute("aria-expanded")).toBe("true");
+
+    short = false;
+    for (const listener of listeners) listener();
+    await waitFor(() => expect(container.querySelector("[data-merge-setup-summary]")).toBeNull());
+    expect(host.hasAttribute("data-setup-collapsed")).toBe(false);
   });
 });

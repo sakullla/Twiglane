@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { pickMenuItem, rootMenu } from "./helpers/menu";
 
 const repositoryFileContent = vi.hoisted(() => vi.fn());
 const repositoryContentSearch = vi.hoisted(() => vi.fn());
@@ -1455,5 +1456,62 @@ describe("代码字号与动态行高联动", () => {
     await waitFor(() => expect(row2().style.height).toBe(`${codeRowHeight(18)}px`));
     expect(row2().style.top).toBe(`${codeRowHeight(18)}px`);
     expect(space().style.height).toBe(`${3 * codeRowHeight(18)}px`);
+  });
+});
+
+describe("R11 / R14 外部编辑器：工具名、行列号与「用…打开」", () => {
+  const empty = () => ({ presetId: null, executable: "", args: [] });
+  const externalTools = {
+    repoKey: repoPath,
+    config: {
+      editor: empty(),
+      terminal: empty(),
+      diffTool: empty(),
+      mergeTool: empty(),
+      tools: [
+        { id: "vscode", kind: "editor" as const, presetId: "vscode", name: "Visual Studio Code", executable: "C:/Code.exe", args: [] },
+        { id: "idea", kind: "editor" as const, presetId: "jetbrains-idea", name: "IntelliJ IDEA", executable: "C:/idea64.exe", args: [] },
+      ],
+      defaults: { editor: "vscode" },
+      repoDefaults: { [repoPath]: { editor: "idea" } },
+    },
+  };
+
+  it("光标所在行右键打开外部编辑器时带行列号，子菜单可换工具", async () => {
+    repositoryFileContent.mockResolvedValue(text());
+    const onExternalTool = vi.fn();
+    const { container } = render(FileContent, { props: props({ onExternalTool, externalTools }) as never });
+    const code = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>('[data-file-line="3"] .code-in');
+      expect(node?.textContent).toBe("const value = 1;");
+      return node!;
+    });
+    const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    const textNode = walker.nextNode()!;
+    const range = document.createRange();
+    range.setStart(textNode, 6);
+    range.collapse(true);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    await fireEvent.contextMenu(code, { clientX: 200, clientY: 100 });
+    const menu = await screen.findByRole("menu");
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "在 IntelliJ IDEA 中打开" }));
+    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "editor", relativePath: "src/App.ts", line: 3, col: 7, toolId: null });
+
+    // 右键别的行：光标不在这一行，只带右键行号。
+    selection.removeAllRanges();
+    const other = container.querySelector<HTMLElement>('[data-file-line="1"] .code-in')!;
+    await fireEvent.contextMenu(other, { clientX: 200, clientY: 60 });
+    await pickMenuItem(rootMenu(), "用…打开", "Visual Studio Code");
+    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "editor", relativePath: "src/App.ts", line: 1, col: null, toolId: "vscode" });
+  });
+
+  it("欢迎页的按键提示随快捷键改绑更新（Kbd 渲染命令当前绑定）", async () => {
+    render(FileContent, { props: props({ path: null }) as never });
+    const quick = document.querySelector<HTMLElement>('[data-welcome-key="files.quickOpen"] [data-kbd-command="files.quickOpen"]');
+    expect(quick?.textContent).toContain("P");
+    expect(document.querySelector('[data-welcome-key="file.back"] [data-kbd-command="file.forward"]')).toBeTruthy();
   });
 });

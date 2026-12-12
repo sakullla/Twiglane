@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { OpenedRepository, StatusSnapshot } from "../types";
+  import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import Modal from "./Modal.svelte";
   import StashPanel from "./StashPanel.svelte";
 
@@ -21,6 +22,10 @@
     initialPaths?: string[] | null;
     /** R6：从历史储藏徽标打开时自动展开并滚动定位到该储藏记录预览。 */
     initialOid?: string | null;
+    /** R14 临时保存文件行「用外部对比工具查看」：请求已带两个版本（stash 提交的父提交与自身），外壳补上 repoPath。 */
+    onOpenExternalDiff?: (request: ExternalToolRequest) => void;
+    externalTools?: ExternalToolContext | null;
+    externalDiffDisabledReason?: string | null;
   }
 
   let {
@@ -37,6 +42,9 @@
     initialPaths = null,
     initialOid = null,
     returnFocus = null,
+    onOpenExternalDiff,
+    externalTools = null,
+    externalDiffDisabledReason = null,
   }: Props = $props();
 </script>
 
@@ -61,6 +69,9 @@
     {onFileContextMenu}
     {initialPaths}
     {initialOid}
+    {onOpenExternalDiff}
+    {externalTools}
+    {externalDiffDisabledReason}
     embedded
   />
   {#snippet footer()}

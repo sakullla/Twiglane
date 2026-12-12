@@ -6,7 +6,17 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { createQuietActivity } from "../quiet-activity";
-  import { ALT_LABEL, MODIFIER_LABEL } from "../brand";
+  import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import {
+    EXTERNAL_TOOL_SETTINGS_LABEL,
+    labelForTool,
+    resolveTool,
+    toolDisplayName,
+    toolLabelWithVersion,
+    toolsOfKind,
+    unconfiguredReason,
+    type ExternalToolContext,
+  } from "../external-tools";
   import { codePrefs, diffRowHeight, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { CONTEXT_EXPAND_STEP, HUNK_FIRST, HUNK_LAST, HUNK_NONE, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
   import { clearDiffFilterRules, DEFAULT_WHITESPACE_MODE, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
@@ -185,12 +195,14 @@
     onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
     /** R5 选中行历史（git log -L）：在右键菜单与选行工具条提供入口。 */
     onLineHistory?: (path: string, startLine: number, endLine: number, side: "old" | "new") => void;
-    /** R9 外部 Diff 工具（仅本地仓库）。 */
-    onOpenExternalDiff?: () => void;
+    /** R9 外部 Diff 工具（仅本地仓库）。toolId 为「用…对比」所选工具，缺省按仓库默认 → 全局默认。 */
+    onOpenExternalDiff?: (toolId?: string | null) => void;
     externalDiffDisabledReason?: string | null;
     /** R9 外部编辑器（仅本地仓库）。 */
-    onOpenExternalEditor?: (line: number | null) => void;
+    onOpenExternalEditor?: (line: number | null, toolId?: string | null) => void;
     externalEditorDisabledReason?: string | null;
+    /** R11 外部工具配置上下文：条目显示工具名，多工具时列出其余工具，未配置时给出设置入口。 */
+    externalTools?: ExternalToolContext | null;
     /**
      * 复制文字（文件路径、代码行、Patch 等）：传入时走外壳统一剪贴板与 toast 反馈；
      * 不传时组件内安全降级并就地反馈结果与错误。
@@ -270,6 +282,7 @@
     externalDiffDisabledReason = null,
     onOpenExternalEditor,
     externalEditorDisabledReason = null,
+    externalTools = null,
     onCopyText,
     onHunkOffsets,
     onOpenSubmodule,
@@ -650,7 +663,8 @@
   let pendingNext = $state(false);
   let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(pendingTimer));
-  const altLabel = ALT_LABEL;
+  let hunkPrevShortcut = $derived(effectiveShortcutLabel("diff.hunk.prev"));
+  let hunkNextShortcut = $derived(effectiveShortcutLabel("diff.hunk.next"));
   let hunkPrev = $state<HTMLButtonElement | null>(null);
   let hunkNext = $state<HTMLButtonElement | null>(null);
   let documents = $derived(buildDiffDocuments(lines));
@@ -1215,6 +1229,41 @@
       : []),
   ]);
 
+  /**
+   * 外部工具条目（溢出菜单是平铺列表，没有二级菜单）：主项显示解析到的工具名，
+   * 同类别还有其他工具时逐个列出「用 <工具名> 对比 / 在 <工具名> 中打开」。
+   */
+  function externalToolItems(
+    kind: "diffTool" | "editor",
+    id: string,
+    icon: IconName,
+    fallback: string,
+    blocked: string | null,
+    run: (toolId: string | null) => void,
+  ): DiffTool[] {
+    const config = externalTools?.config ?? null;
+    const resolved = resolveTool(config, kind, externalTools?.repoKey ?? null);
+    const reason = blocked ?? unconfiguredReason(config, kind) ?? undefined;
+    const items: DiffTool[] = [
+      { id, label: resolved ? labelForTool(kind, toolDisplayName(resolved)) : fallback, icon, reason, run: () => run(null) },
+    ];
+    if (blocked) return items;
+    for (const tool of toolsOfKind(config, kind)) {
+      if (tool.id === resolved?.id) continue;
+      items.push({ id: `${id}-tool-${tool.id}`, label: labelForTool(kind, toolLabelWithVersion(tool)), icon, note: tool.executable, run: () => run(tool.id) });
+    }
+    return items;
+  }
+
+  /** 可用的外部工具入口里有未配置的类别时，给一个「外部工具设置…」。 */
+  function externalSettingsNeeded(): boolean {
+    if (!externalTools?.onOpenSettings) return false;
+    const config = externalTools.config;
+    const diffOpen = Boolean(onOpenExternalDiff) && !externalDiffDisabledReason && unconfiguredReason(config, "diffTool");
+    const editorOpen = Boolean(onOpenExternalEditor) && !externalEditorDisabledReason && unconfiguredReason(config, "editor");
+    return Boolean(diffOpen || editorOpen);
+  }
+
   let overflowTools = $derived.by<DiffTool[]>(() => {
     const tools: DiffTool[] = [];
     if (tier === "narrow") {
@@ -1311,22 +1360,21 @@
       });
     }
     if (selection && (onOpenExternalDiff || externalDiffDisabledReason)) {
-      tools.push({
-        id: "external-diff",
-        label: "在外部 Diff 工具查看",
-        icon: "file-diff",
-        reason: externalDiffDisabledReason ?? (!onOpenExternalDiff ? "未配置外部 Diff 工具" : undefined),
-        run: () => onOpenExternalDiff?.(),
-      });
+      tools.push(
+        ...externalToolItems("diffTool", "external-diff", "file-diff", "在外部 Diff 工具查看",
+          externalDiffDisabledReason ?? (!onOpenExternalDiff ? "未配置外部 Diff 工具" : null),
+          (toolId) => onOpenExternalDiff?.(toolId)),
+      );
     }
     if (selection && (onOpenExternalEditor || externalEditorDisabledReason)) {
-      tools.push({
-        id: "external-editor",
-        label: "在外部编辑器中打开",
-        icon: "code",
-        reason: externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : undefined),
-        run: () => onOpenExternalEditor?.(editLineHint()),
-      });
+      tools.push(
+        ...externalToolItems("editor", "external-editor", "code", "在外部编辑器中打开",
+          externalEditorDisabledReason ?? (!onOpenExternalEditor ? "未配置外部编辑器" : null),
+          (toolId) => onOpenExternalEditor?.(editLineHint(), toolId)),
+      );
+    }
+    if (selection && externalSettingsNeeded()) {
+      tools.push({ id: "external-tool-settings", label: EXTERNAL_TOOL_SETTINGS_LABEL, icon: "settings", run: () => externalTools?.onOpenSettings?.() });
     }
     if (selection) {
       tools.push({
@@ -2621,7 +2669,7 @@
             type="button"
             class="icon-btn sm"
             aria-label="上一处改动"
-            title={hunkState.prevReason ?? `上一处改动（${altLabel} ↑）`}
+            title={hunkState.prevReason ?? (hunkPrevShortcut ? `上一处改动（${hunkPrevShortcut}）` : "上一处改动")}
             disabled={hunkState.prevReason !== null}
             bind:this={hunkPrev}
             onclick={() => runHunk(-1, hunkPrev, hunkNext)}
@@ -2632,7 +2680,7 @@
             type="button"
             class="icon-btn sm"
             aria-label="下一处改动"
-            title={hunkState.nextReason ?? `下一处改动（${altLabel} ↓）`}
+            title={hunkState.nextReason ?? (hunkNextShortcut ? `下一处改动（${hunkNextShortcut}）` : "下一处改动")}
             disabled={hunkState.nextReason !== null}
             bind:this={hunkNext}
             onclick={() => runHunk(1, hunkNext, hunkPrev)}
@@ -2872,7 +2920,7 @@
             class="icon-btn sm diff-find-btn"
             aria-pressed={findOpen}
             aria-label="在差异中查找"
-            title={`在差异中查找（${MODIFIER_LABEL} F）`}
+            title={`在差异中查找（${formatShortcutLabel("Mod+F")}）`}
             onclick={() => (findOpen ? closeFind() : openFind())}
           >
             <Icon name="search" size={14} />

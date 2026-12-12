@@ -335,17 +335,73 @@ describe("逐处处理冲突", () => {
     expect(document.querySelector(".cr-draft-note")).toBeTruthy();
   });
 
-  it("整文件编辑里仍有冲突标记时，需要再确认一次才写入", async () => {
+  it("整文件编辑里仍有冲突标记时，经确认对话框（ConfirmDialog）再确认才写入", async () => {
     const { onResolve } = renderResolver();
     await fireEvent.click(screen.getByRole("button", { name: /整文件编辑/ }));
     const area = screen.getByRole("textbox", { name: "合并结果" }) as HTMLTextAreaElement;
     expect(area.value).toBe(TWO);
     expect(screen.getByText(/结果里仍有冲突标记/)).toBeTruthy();
+    // 第一次点击不写入，也不再把按钮原地变成「确认」（二次点击模式已迁移到确认对话框）。
     await fireEvent.click(screen.getByRole("button", { name: "标记编辑结果" }));
     expect(onResolve).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "标记编辑结果" }).textContent).toContain("确认");
+    const dialog = await screen.findByRole("dialog", { name: "结果里仍有冲突标记" });
+    expect(dialog.textContent).toContain("仍然标记为已解决");
+    // 取消：留在整文件编辑，不写入。
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(document.querySelector("[data-conflict-markers-confirm]")).toBeNull());
+    expect(onResolve).not.toHaveBeenCalled();
+    // 再次标记并确认才写入。
     await fireEvent.click(screen.getByRole("button", { name: "标记编辑结果" }));
+    const confirm = await waitFor(() => {
+      const node = document.querySelector<HTMLButtonElement>("[data-conflict-markers-confirm]");
+      expect(node).toBeTruthy();
+      return node!;
+    });
+    await fireEvent.click(confirm);
     expect(onResolve).toHaveBeenCalledWith("text", TWO);
+    await waitFor(() => expect(document.querySelector("[data-conflict-markers-confirm]")).toBeNull());
+  });
+
+  it("外部合并工具按钮显示默认工具名，其余工具在「更多」菜单里，未配置时给设置入口", async () => {
+    const empty = () => ({ presetId: null, executable: "", args: [] });
+    const config = {
+      editor: empty(), terminal: empty(), diffTool: empty(), mergeTool: empty(),
+      tools: [
+        { id: "kdiff3", kind: "mergeTool" as const, presetId: "kdiff3-merge", name: "KDiff3", executable: "C:/kdiff3.exe", args: [] },
+        { id: "idea-merge", kind: "mergeTool" as const, presetId: "jetbrains-idea-merge", name: "IntelliJ IDEA", executable: "C:/idea64.exe", args: [], version: "2026.3" },
+      ],
+      defaults: { mergeTool: "kdiff3" },
+      repoDefaults: { "C:/work/demo": { mergeTool: "idea-merge" } },
+    };
+    const onOpenExternalMerge = vi.fn();
+    const onOpenSettings = vi.fn();
+    const utils = renderResolver(TWO, { onOpenExternalMerge, externalTools: { config, repoKey: "C:/work/demo", onOpenSettings } });
+    const button = document.querySelector<HTMLButtonElement>("[data-external-merge-tool]")!;
+    // 仓库默认优先于全局默认。
+    expect(button.textContent).toContain("用 IntelliJ IDEA 合并");
+    await fireEvent.click(button);
+    expect(onOpenExternalMerge).toHaveBeenLastCalledWith(null);
+    await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
+    const menu = await screen.findByRole("menu", { name: "更多冲突操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /用 KDiff3 合并/ }));
+    expect(onOpenExternalMerge).toHaveBeenLastCalledWith("kdiff3");
+    expect(document.querySelector("[data-external-tool-settings]")).toBeNull();
+
+    utils.unmount();
+    renderResolver(TWO, { onOpenExternalMerge, externalTools: { config: { ...config, tools: [], defaults: {}, repoDefaults: {} }, repoKey: "C:/work/demo", onOpenSettings } });
+    const greyed = document.querySelector<HTMLButtonElement>("[data-external-merge-tool]")!;
+    expect(greyed.disabled).toBe(true);
+    expect(greyed.title).toBe("未配置外部合并工具");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tool-settings]")!);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("单处编辑与快捷键帮助用 Kbd 渲染按键，不手写修饰键", async () => {
+    renderResolver();
+    await fireEvent.click(screen.getByRole("button", { name: "快捷键" }));
+    const help = screen.getByRole("dialog", { name: "冲突处理快捷键" });
+    expect(help.querySelectorAll(".kbd-combo").length).toBeGreaterThanOrEqual(11);
+    expect(help.textContent).toContain("F7");
   });
 
   it("整文件编辑后回到逐处处理，以编辑后的文本为新起点", async () => {
@@ -905,9 +961,8 @@ describe("整文件编辑的行尾", () => {
   const whole = () => fireEvent.click(screen.getByRole("button", { name: /整文件编辑/ }));
   const mark = async () => {
     await fireEvent.click(screen.getByRole("button", { name: "标记编辑结果" }));
-    if (screen.getByRole("button", { name: "标记编辑结果" }).textContent?.includes("确认")) {
-      await fireEvent.click(screen.getByRole("button", { name: "标记编辑结果" }));
-    }
+    const confirm = document.querySelector<HTMLButtonElement>("[data-conflict-markers-confirm]");
+    if (confirm) await fireEvent.click(confirm);
   };
   const FIXED = "one\ntwo\nthree\n";
 

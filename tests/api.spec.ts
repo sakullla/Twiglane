@@ -1667,4 +1667,43 @@ describe("标签、配置、外部工具补强与放弃备份：IPC 契约", () 
       invoke.mockImplementation(async () => ({ ok: true }));
     }
   });
+
+  it("远端恢复放弃备份以 backupId 发送清单 ID，不占用协议帧保留字段 id", async () => {
+    const target = {
+      targetId: "host-discard", targetRevision: "c".repeat(64), name: "构建主机 D", host: "discard-alias",
+      effectiveHost: "builder-d.example", user: "dev", port: 22, authMethod: "key", defaultPath: "/srv/discard",
+    };
+    const key = remoteRepositoryKey(target.targetId, "/srv/discard");
+    const snapshot = { repo: "repo-d", root: "/srv/discard", host: "build-d", head: "d".repeat(40), branch: "main", generation: "g1", files: [] };
+    const calls: Array<Record<string, unknown>> = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      switch (command) {
+        case "remote_worktree_targets":
+          return [target];
+        case "remote_worktree_open":
+          return { kind: "open", sessionId: "session-d", hostName: target.name, pendingWrite: null, snapshot };
+        case "remote_worktree_call":
+          calls.push(args?.request as Record<string, unknown>);
+          throw { code: "invalid_request", message: "缺少字段 backupId。" };
+        default:
+          return null;
+      }
+    });
+    try {
+      const repository = await api.openRepository(key, 1);
+      await expect(api.discardBackupRestore(key, "1700000000-1", ["a.txt"], ["a.txt"], repository.generation, 2))
+        .rejects.toMatchObject({ code: "invalid_request" });
+      const request = calls.at(-1) as { op: string; fields: Record<string, unknown> };
+      expect(request).toMatchObject({
+        op: "discardBackupRestore",
+        fields: { backupId: "1700000000-1", paths: ["a.txt"], overwrite: ["a.txt"] },
+      });
+      expect(request.fields).not.toHaveProperty("id");
+      expect(invoke.mock.calls.some(([command]) => command === "discard_backup_restore")).toBe(false);
+    } finally {
+      await api.closeRepository().catch(() => undefined);
+      invoke.mockReset();
+      invoke.mockImplementation(async () => ({ ok: true }));
+    }
+  });
 });

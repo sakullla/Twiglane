@@ -6540,8 +6540,9 @@ const remoteOverrides: Record<string, unknown> = {
       return apiBase.discardBackupRestore(path, id, paths, overwrite, generation, requestId);
     }
     const session = remoteBridgeSession(path, generation);
+    // `id` 是远端协议帧的保留字段，备份清单 ID 以 backupId 发送。
     return remoteGitResult(session, generation, "discardBackupRestore", "discardRestore", {
-      id,
+      backupId: id,
       ...(paths ? { paths } : {}),
       ...(overwrite.length > 0 ? { overwrite } : {}),
     });

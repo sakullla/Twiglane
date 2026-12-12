@@ -4186,7 +4186,8 @@ impl Context {
                 Ok(("untrack".to_string(), to_value(result)?))
             }
             WriteOp::DiscardBackupRestore => {
-                let id = string_field(fields, "id")?;
+                // `id` 是协议帧标识（解析时已移出字段），备份清单 ID 用 `backupId` 传。
+                let id = string_field(fields, "backupId")?;
                 let paths = match field(fields, "paths") {
                     Some(_) => Some(string_list_field(fields, "paths")?),
                     None => None,

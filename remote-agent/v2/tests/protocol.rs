@@ -7259,3 +7259,848 @@ fn tag_range_reads_the_commits_between_tags_and_lists_kind_metadata() {
         "invalid_request"
     );
 }
+
+/* ------------------------------------------------------------------ *
+ * 标签、区间、配置、忽略规则与放弃备份补强（R2、R3、R5、R6、R8、R10、R17）：远端齐平黑盒验证
+ * ------------------------------------------------------------------ */
+
+/// 带标准输入的 git：fast-import 等需要把数据流写进去。
+fn git_stdin(dir: &Path, config: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_AUTHOR_NAME", "Twiglane Test")
+        .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+        .env("GIT_COMMITTER_NAME", "Twiglane Test")
+        .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git 应能运行");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+/// 用 fast-import 在 `main` 上快速追加 `count` 个线性提交（每个提交改同一个文件），并检出结果。
+fn fast_import_commits(fixture: &Fixture, count: usize) {
+    let mut stream = Vec::with_capacity(count * 160);
+    for index in 0..count {
+        let message = format!("feat: change {index}\n");
+        let content = format!("line {index}\n");
+        stream.extend_from_slice(b"commit refs/heads/main\n");
+        stream.extend_from_slice(
+            format!("committer Twiglane Test <twiglane-test@example.com> {} +0000\n", 1_700_000_000 + index).as_bytes(),
+        );
+        stream.extend_from_slice(format!("data {}\n{message}", message.len()).as_bytes());
+        stream.extend_from_slice(format!("M 644 inline counter.txt\ndata {}\n{content}\n", content.len()).as_bytes());
+    }
+    git_stdin(&fixture.repo, &fixture.config, &["fast-import", "--quiet"], &stream);
+    git(&fixture.repo, &fixture.config, &["reset", "--hard", "-q", "main"]);
+}
+
+/// 写入前重新取一次令牌：测试里用 git 命令行直接改仓库后，旧令牌按设计会被拒绝。
+fn fresh_token(agent: &mut Agent, repo: &str) -> Value {
+    agent.ok("fresh-status", "status", json!({ "repo": repo }))["stateToken"].clone()
+}
+
+fn rev(fixture: &Fixture, revision: &str) -> String {
+    git(&fixture.repo, &fixture.config, &["rev-parse", revision]).trim().to_string()
+}
+
+fn tag_entry(tags: &Value, name: &str) -> Value {
+    tags["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tag| tag["name"] == json!(name))
+        .unwrap_or_else(|| panic!("标签列表应包含 {name}：{tags}"))
+        .clone()
+}
+
+#[test]
+fn hello_declares_the_tag_config_ignore_and_discard_backup_capabilities() {
+    let fixture = Fixture::new("t14-hello");
+    let mut agent = fixture.agent();
+    let hello = agent.ok("hello", "hello", json!({ "client": "test" }));
+    let caps: Vec<&str> = hello["capabilities"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    for expected in [
+        "tagMove",
+        "tagPushForce",
+        "tagFetch",
+        "tagVerify",
+        "changelogChunk",
+        "compareFilesPage",
+        "gitConfigListAll",
+        "ignoreFileRead",
+        "ignoreFileWrite",
+        "ignoredTrackedFiles",
+        "untrackPaths",
+        "discardBackupsList",
+        "discardBackupRestore",
+    ] {
+        assert!(caps.contains(&expected), "missing capability {expected}");
+    }
+    let features: Vec<&str> = hello["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(features.contains(&"discardBackup"), "missing feature discardBackup：{features:?}");
+}
+
+#[test]
+fn tag_move_keeps_the_kind_checks_the_expected_object_and_leaves_a_receipt() {
+    let fixture = Fixture::new("t14-tag-move");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("first");
+    let first = rev(&fixture, "HEAD");
+    git(&fixture.repo, &fixture.config, &["tag", "light"]);
+    git(&fixture.repo, &fixture.config, &["tag", "-a", "notes", "-m", "Release notes", "-m", "kept body"]);
+    fixture.write("a.txt", "b\n");
+    fixture.commit_all("second");
+    let second = rev(&fixture, "HEAD");
+    let notes_object = rev(&fixture, "refs/tags/notes");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    // 轻量标签移动后仍是轻量标签。
+    let moved = agent.ok("tag-move-light", "tagMove", json!({
+        "repo": repo, "operationId": "op-tag-move-light", "stateToken": opened["stateToken"],
+        "name": "light", "expectedOid": first, "target": second,
+    }));
+    assert_eq!(moved["receipt"]["state"], "completed");
+    assert_eq!(moved["receipt"]["op"], "tagMove");
+    let light = tag_entry(&moved["tags"], "light");
+    assert_eq!(light["targetOid"], json!(second));
+    assert_eq!(light["annotated"], json!(false));
+    assert_eq!(git(&fixture.repo, &fixture.config, &["cat-file", "-t", "refs/tags/light"]).trim(), "commit");
+
+    // 同一 operationId 重放完成结果，不再移动第二次。
+    let replay = agent.ok("tag-move-replay", "tagMove", json!({
+        "repo": repo, "operationId": "op-tag-move-light", "stateToken": opened["stateToken"],
+        "name": "light", "expectedOid": first, "target": second,
+    }));
+    assert_eq!(replay["replayed"], json!(true));
+
+    // 附注标签不给新说明：重打为附注并沿用原说明。
+    let annotated = agent.ok("tag-move-notes", "tagMove", json!({
+        "repo": repo, "operationId": "op-tag-move-notes", "stateToken": token_of(&moved),
+        "name": "notes", "expectedOid": notes_object, "target": second,
+    }));
+    let notes = tag_entry(&annotated["tags"], "notes");
+    assert_eq!(notes["annotated"], json!(true));
+    assert_eq!(notes["targetOid"], json!(second));
+    assert_eq!(notes["message"], json!("Release notes"));
+    assert_eq!(notes["body"], json!("kept body"));
+    assert_ne!(notes["objectOid"], json!(notes_object), "重打后标签对象是新的");
+
+    // 别处已改动标签：以界面看到的旧值作为期望时拒绝，标签保持别处的新指向。
+    git(&fixture.repo, &fixture.config, &["tag", "-f", "light", &first]);
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("tag-move-stale", "tagMove", json!({
+        "repo": repo, "operationId": "op-tag-move-stale", "stateToken": token,
+        "name": "light", "expectedOid": second, "target": second,
+    }));
+    assert_eq!(code, "tag_changed");
+    assert_eq!(rev(&fixture, "refs/tags/light"), first);
+    let failed = agent.ok("tag-move-receipt", "receipt", json!({ "repo": repo, "operationId": "op-tag-move-stale" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+
+    // 目标不是有效提交：不移动。
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("tag-move-target", "tagMove", json!({
+        "repo": repo, "operationId": "op-tag-move-target", "stateToken": token,
+        "name": "light", "expectedOid": first, "target": "no-such-revision",
+    }));
+    assert_eq!(code, "tag_target");
+    assert_eq!(rev(&fixture, "refs/tags/light"), first);
+}
+
+/// 本地 main 已推到 `origin.git`；返回裸仓库路径。
+fn tag_origin(fixture: &Fixture) -> PathBuf {
+    let base = base_of(fixture);
+    git(&base, &fixture.config, &["init", "--bare", "origin.git"]);
+    let origin = base.join("origin.git");
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["push", "-q", "origin", "main"]);
+    origin
+}
+
+fn origin_ref(fixture: &Fixture, origin: &Path, reference: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(origin)
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &fixture.config)
+        .output()
+        .unwrap();
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[test]
+fn tag_push_force_overwrites_only_under_a_matching_lease() {
+    let fixture = Fixture::new("t14-tag-push-force");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("first");
+    let first = rev(&fixture, "HEAD");
+    fixture.write("a.txt", "b\n");
+    fixture.commit_all("second");
+    let second = rev(&fixture, "HEAD");
+    let origin = tag_origin(&fixture);
+    git(&fixture.repo, &fixture.config, &["tag", "v1", &first]);
+    git(&fixture.repo, &fixture.config, &["push", "-q", "origin", "refs/tags/v1"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let moved = agent.ok("push-force-move", "tagMove", json!({
+        "repo": repo, "operationId": "op-push-force-move", "stateToken": opened["stateToken"],
+        "name": "v1", "expectedOid": first, "target": second,
+    }));
+    // 期望值与远程一致：覆盖远程标签。
+    let pushed = agent.ok("push-force-ok", "tagPushForce", json!({
+        "repo": repo, "operationId": "op-push-force-ok", "stateToken": token_of(&moved),
+        "remote": "origin", "name": "v1", "expectedRemoteOid": first,
+    }));
+    assert_eq!(pushed["receipt"]["state"], "completed");
+    assert_eq!(pushed["receipt"]["op"], "tagPushForce");
+    assert_eq!(origin_ref(&fixture, &origin, "refs/tags/v1").as_deref(), Some(second.as_str()));
+
+    // 别人把远程标签改回去了：界面仍以看到的 second 为期望值，lease 拒绝，远程保持别人的值。
+    git(&base_of(&fixture), &fixture.config, &["--git-dir", origin.to_str().unwrap(), "update-ref", "refs/tags/v1", &first]);
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("push-force-stale", "tagPushForce", json!({
+        "repo": repo, "operationId": "op-push-force-stale", "stateToken": token,
+        "remote": "origin", "name": "v1", "expectedRemoteOid": second,
+    }));
+    assert_eq!(code, "lease_rejected");
+    assert_eq!(origin_ref(&fixture, &origin, "refs/tags/v1").as_deref(), Some(first.as_str()));
+    let failed = agent.ok("push-force-receipt", "receipt", json!({ "repo": repo, "operationId": "op-push-force-stale" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+
+    // 没有期望值表示「远程不应有此标签」：远程不存在时创建，已存在时拒绝。
+    git(&fixture.repo, &fixture.config, &["tag", "v2", &second]);
+    let token = fresh_token(&mut agent, &repo);
+    let created = agent.ok("push-force-new", "tagPushForce", json!({
+        "repo": repo, "operationId": "op-push-force-new", "stateToken": token,
+        "remote": "origin", "name": "v2",
+    }));
+    assert_eq!(created["receipt"]["state"], "completed");
+    assert_eq!(origin_ref(&fixture, &origin, "refs/tags/v2").as_deref(), Some(second.as_str()));
+    git(&fixture.repo, &fixture.config, &["tag", "-f", "v2", &first]);
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("push-force-exists", "tagPushForce", json!({
+        "repo": repo, "operationId": "op-push-force-exists", "stateToken": token,
+        "remote": "origin", "name": "v2",
+    }));
+    assert_eq!(code, "lease_rejected");
+    assert_eq!(origin_ref(&fixture, &origin, "refs/tags/v2").as_deref(), Some(second.as_str()));
+
+    // 本地没有的标签不推送。
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("push-force-missing", "tagPushForce", json!({
+        "repo": repo, "operationId": "op-push-force-missing", "stateToken": token,
+        "remote": "origin", "name": "ghost", "expectedRemoteOid": first,
+    }));
+    assert_eq!(code, "tag_missing");
+}
+
+#[test]
+fn tag_fetch_pulls_single_and_all_tags_without_clobbering_local_ones() {
+    let fixture = Fixture::new("t14-tag-fetch");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("first");
+    let first = rev(&fixture, "HEAD");
+    fixture.write("a.txt", "b\n");
+    fixture.commit_all("second");
+    let second = rev(&fixture, "HEAD");
+    let origin = tag_origin(&fixture);
+    let origin_dir = origin.to_str().unwrap().to_string();
+    let base = base_of(&fixture);
+    for (name, oid) in [("r1", &first), ("r2", &second), ("same", &first), ("clash", &second)] {
+        git(&base, &fixture.config, &["--git-dir", &origin_dir, "update-ref", &format!("refs/tags/{name}"), oid]);
+    }
+    git(&fixture.repo, &fixture.config, &["tag", "same", &first]);
+    git(&fixture.repo, &fixture.config, &["tag", "clash", &first]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    // 单个 / 批量：远程没有的名称报告 missing，其余拉取。
+    let single = agent.ok("tag-fetch-single", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-single", "stateToken": opened["stateToken"],
+        "remote": "origin", "names": ["r1", "nope"],
+    }));
+    assert_eq!(single["receipt"]["state"], "completed");
+    let result = &single["tagFetch"];
+    assert_eq!(result["all"], json!(false));
+    assert_eq!(result["fetched"], json!(["r1"]));
+    let issues = result["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{result}");
+    assert_eq!(issues[0]["name"], "nope");
+    assert_eq!(issues[0]["reason"], "missing");
+    assert_eq!(rev(&fixture, "refs/tags/r1"), first);
+    assert!(Command::new("git").current_dir(&fixture.repo).args(["rev-parse", "--verify", "--quiet", "refs/tags/r2"])
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", &fixture.config)
+        .status().map(|status| !status.success()).unwrap(), "单个拉取不应带上其他标签");
+
+    // 全部：只报告变化；本地同名不同指向的标签报告冲突且不覆盖。
+    let all = agent.ok("tag-fetch-all", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-all", "stateToken": token_of(&single),
+        "remote": "origin",
+    }));
+    let result = &all["tagFetch"];
+    assert_eq!(result["all"], json!(true));
+    assert_eq!(result["fetched"], json!(["r2"]));
+    let issues = result["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{result}");
+    assert_eq!(issues[0]["name"], "clash");
+    assert_eq!(issues[0]["reason"], "conflict");
+    assert_eq!(issues[0]["localOid"], json!(first));
+    assert_eq!(issues[0]["remoteOid"], json!(second));
+    assert_eq!(rev(&fixture, "refs/tags/clash"), first, "冲突标签保持本地指向");
+    assert_eq!(rev(&fixture, "refs/tags/r2"), second);
+    assert!(tag_entry(&result["state"], "r2")["targetOid"] == json!(second));
+
+    // 无效名称在执行前拒绝。
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("tag-fetch-invalid", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-invalid", "stateToken": token,
+        "remote": "origin", "names": ["bad..name"],
+    }));
+    assert_eq!(code, "tag_invalid");
+}
+
+#[test]
+fn tag_verify_classifies_unsigned_missing_and_ssh_signed_tags() {
+    let fixture = Fixture::new("t14-tag-verify");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("first");
+    let base = base_of(&fixture);
+    let keys = base.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let key = keys.join("signer");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "signer@example.com", "-f"])
+        .arg(&key)
+        .status()
+        .expect("需要 ssh-keygen 生成测试签名密钥");
+    assert!(keygen.success());
+    let public = keys.join("signer.pub");
+    let allowed = keys.join("allowed_signers");
+    std::fs::write(&allowed, format!("signer@example.com {}", std::fs::read_to_string(&public).unwrap())).unwrap();
+    git(&fixture.repo, &fixture.config, &["config", "gpg.format", "ssh"]);
+    git(&fixture.repo, &fixture.config, &["config", "user.signingkey", public.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["tag", "light"]);
+    git(&fixture.repo, &fixture.config, &["tag", "-a", "plain", "-m", "plain"]);
+    git(&fixture.repo, &fixture.config, &["tag", "-s", "signed", "-m", "signed release"]);
+    let signed_object = rev(&fixture, "refs/tags/signed");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let verify = |agent: &mut Agent, id: &str| {
+        let report = agent.ok(id, "tagVerify", json!({ "repo": repo, "names": ["light", "plain", "signed", "ghost", "light"] }));
+        report["tagVerify"]["results"].as_array().unwrap().clone()
+    };
+    let results = verify(&mut agent, "verify-1");
+    assert_eq!(results.len(), 4, "重复名称只验证一次：{results:?}");
+    let by_name = |results: &[Value], name: &str| results.iter().find(|item| item["name"] == json!(name)).unwrap().clone();
+    assert_eq!(by_name(&results, "light")["status"], "unsigned");
+    assert_eq!(by_name(&results, "plain")["status"], "unsigned");
+    let ghost = by_name(&results, "ghost");
+    assert_eq!(ghost["status"], "unverifiable");
+    assert_eq!(ghost["reason"], "tag_missing");
+    let signed = by_name(&results, "signed");
+    assert_eq!(signed["status"], "unverifiable", "{signed}");
+    assert_eq!(signed["reason"], "no_allowed_signers");
+    assert_eq!(signed["format"], "ssh");
+    assert_eq!(signed["tagOid"], json!(signed_object));
+
+    // 配置 allowedSignersFile 后签名有效，带签名者。
+    git(&fixture.repo, &fixture.config, &["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()]);
+    let results = verify(&mut agent, "verify-2");
+    let signed = by_name(&results, "signed");
+    assert_eq!(signed["status"], "valid", "{signed}");
+    assert_eq!(signed["signer"], "signer@example.com");
+    assert_eq!(signed["format"], "ssh");
+
+    // 名称无效在执行前拒绝；只读请求不改变仓库状态。
+    assert_eq!(agent.error_code("verify-bad", "tagVerify", json!({ "repo": repo, "names": ["-x"] })), "tag_invalid");
+}
+
+/// 一次分块拉取的测量：游标、耗时与本块里 agent 启动的 git 子命令。
+struct ChunkProbe {
+    cursor: u64,
+    commits: usize,
+    elapsed: Duration,
+    git_calls: Vec<String>,
+}
+
+/// 新追加的 GIT_TRACE 行里 `trace: built-in: git ...` 的子命令（去掉前缀）。
+fn traced_git_calls(trace: &Path, seen: &mut usize) -> Vec<String> {
+    let text = std::fs::read_to_string(trace).unwrap_or_default();
+    let fresh = text.get(*seen..).unwrap_or_default().to_string();
+    *seen = text.len();
+    fresh
+        .lines()
+        .filter_map(|line| line.split_once("trace: built-in: git ").map(|(_, rest)| rest.to_string()))
+        .collect()
+}
+
+/// 按桌面端的方式循环拉取变更日志分块（首块用引用名，之后用首块固定下来的 oid），逐块记录测量值。
+fn pull_changelog_chunks(agent: &mut Agent, repo: &str, head: &str, trace: &Path) -> (Vec<Value>, Vec<ChunkProbe>, Value) {
+    let mut seen = std::fs::read_to_string(trace).map(|text| text.len()).unwrap_or(0);
+    let mut commits = Vec::new();
+    let mut probes = Vec::new();
+    let mut cursor = 0u64;
+    let mut head_ref = head.to_string();
+    let mut first: Option<Value> = None;
+    for index in 0.. {
+        assert!(index < 10_000, "分块不应无限循环");
+        let started = Instant::now();
+        let chunk = agent.ok(&format!("chunk-{index}"), "changelogChunk", json!({
+            "repo": repo, "head": head_ref, "cursor": cursor,
+        }))["changelogChunk"]
+            .clone();
+        let elapsed = started.elapsed();
+        assert_eq!(chunk["cursor"], json!(cursor), "块的游标必须等于请求的游标");
+        let items = chunk["commits"].as_array().unwrap().clone();
+        assert!(items.len() <= 2000, "每块不超过 2000 条");
+        if let Some(first) = &first {
+            assert_eq!(chunk["headOid"], first["headOid"], "分块之间端点固定");
+            assert_eq!(chunk["total"], first["total"], "分块之间总数一致");
+        } else {
+            head_ref = chunk["headOid"].as_str().unwrap().to_string();
+            first = Some(chunk.clone());
+        }
+        probes.push(ChunkProbe { cursor, commits: items.len(), elapsed, git_calls: traced_git_calls(trace, &mut seen) });
+        commits.extend(items);
+        match chunk["nextCursor"].as_u64() {
+            Some(next) => {
+                assert_eq!(next, cursor + probes.last().unwrap().commits as u64, "nextCursor 紧接本块");
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    (commits, probes, first.unwrap())
+}
+
+fn report_chunk_probes(label: &str, total: u64, probes: &[ChunkProbe]) {
+    eprintln!("[{label}] changelogChunk total={total} chunks={}", probes.len());
+    for (index, probe) in probes.iter().enumerate() {
+        let counts = probe.git_calls.iter().filter(|call| call.starts_with("rev-list") && call.contains("--count")).count();
+        let logs: Vec<&str> = probe
+            .git_calls
+            .iter()
+            .filter(|call| call.starts_with("log"))
+            .filter_map(|call| call.split_whitespace().find(|arg| arg.starts_with("--skip=")))
+            .collect();
+        eprintln!(
+            "[{label}] chunk#{index} cursor={} commits={} elapsed_ms={:.1} git_calls={} rev_list_count={} log_skip={:?}",
+            probe.cursor,
+            probe.commits,
+            probe.elapsed.as_secs_f64() * 1000.0,
+            probe.git_calls.len(),
+            counts,
+            logs,
+        );
+    }
+}
+
+#[test]
+fn changelog_chunks_are_contiguous_across_three_chunks_and_report_their_cost() {
+    let fixture = Fixture::new("t14-changelog");
+    fixture.init();
+    fast_import_commits(&fixture, 4_500);
+    let trace = base_of(&fixture).join("git-trace.log");
+    let trace_text = trace.to_str().unwrap().to_string();
+    let mut agent = Agent::start_with(
+        &fixture.state,
+        &fixture.config,
+        &[("TWIGLANE_AGENT_DISABLE_WATCH", "1"), ("GIT_TRACE", trace_text.as_str())],
+    );
+    let repo = fixture.repo_str();
+    open(&mut agent, &repo);
+
+    let (commits, probes, first) = pull_changelog_chunks(&mut agent, &repo, "main", &trace);
+    report_chunk_probes("4500", 4_500, &probes);
+    assert_eq!(first["total"], json!(4_500));
+    assert_eq!(first["headOid"], json!(rev(&fixture, "main")));
+    assert_eq!(first["baseOid"], json!(null));
+    assert_eq!(probes.iter().map(|probe| probe.commits).collect::<Vec<_>>(), [2_000, 2_000, 500]);
+    // 连续性：拼接后的 oid 序列与 git 自己列出的区间完全一致，无重复无遗漏。
+    let expected: Vec<String> = git(&fixture.repo, &fixture.config, &["rev-list", "--no-merges", "main"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let actual: Vec<String> = commits.iter().map(|commit| commit["oid"].as_str().unwrap().to_string()).collect();
+    assert_eq!(actual, expected);
+    assert_eq!(commits[0]["subject"], "feat: change 4499");
+    assert_eq!(commits[0]["author"], "Twiglane Test");
+    assert!(commits[0]["date"].as_str().unwrap().starts_with("20"));
+
+    // 指定起点与较小的 limit：只取区间内的提交，limit 生效。
+    let base = rev(&fixture, "main~10");
+    let chunk = agent.ok("chunk-base", "changelogChunk", json!({
+        "repo": repo, "base": base, "head": "main", "cursor": 0, "limit": 4,
+    }))["changelogChunk"]
+        .clone();
+    assert_eq!(chunk["total"], json!(10));
+    assert_eq!(chunk["baseOid"], json!(base));
+    assert_eq!(chunk["commits"].as_array().unwrap().len(), 4);
+    assert_eq!(chunk["nextCursor"], json!(4));
+    let tail = agent.ok("chunk-base-tail", "changelogChunk", json!({
+        "repo": repo, "base": base, "head": chunk["headOid"], "cursor": 8, "limit": 4,
+    }))["changelogChunk"]
+        .clone();
+    assert_eq!(tail["commits"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["nextCursor"], json!(null));
+    assert_eq!(tail["commits"][1]["oid"], json!(rev(&fixture, "main~9")));
+
+    // 游标越过末尾：空块、没有下一块。
+    let past = agent.ok("chunk-past", "changelogChunk", json!({
+        "repo": repo, "head": first["headOid"], "cursor": 9_999,
+    }))["changelogChunk"]
+        .clone();
+    assert!(past["commits"].as_array().unwrap().is_empty());
+    assert_eq!(past["nextCursor"], json!(null));
+
+    assert_eq!(
+        agent.error_code("chunk-bad", "changelogChunk", json!({ "repo": repo, "head": "--all" })),
+        "invalid_revision"
+    );
+}
+
+/// 规模测量（不进常规测试）：`cargo test --manifest-path remote-agent/v2/Cargo.toml --release
+/// changelog_chunk_cost_grows -- --ignored --nocapture`。逐块输出耗时与 git 调用，用来判断总耗时
+/// 是否随提交数近似平方增长（每块都重新 `rev-list --count` 全区间并 `--skip` 到游标）。
+#[test]
+#[ignore]
+fn changelog_chunk_cost_grows_with_the_cursor_at_scale() {
+    for count in [20_000usize, 100_000] {
+        let fixture = Fixture::new("t14-changelog-scale");
+        fixture.init();
+        fast_import_commits(&fixture, count);
+        let trace = base_of(&fixture).join("git-trace.log");
+        let trace_text = trace.to_str().unwrap().to_string();
+        let mut agent = Agent::start_with(
+            &fixture.state,
+            &fixture.config,
+            &[("TWIGLANE_AGENT_DISABLE_WATCH", "1"), ("GIT_TRACE", trace_text.as_str())],
+        );
+        let repo = fixture.repo_str();
+        open(&mut agent, &repo);
+        let started = Instant::now();
+        let (commits, probes, _) = pull_changelog_chunks(&mut agent, &repo, "main", &trace);
+        let total = started.elapsed();
+        assert_eq!(commits.len(), count);
+        report_chunk_probes(&count.to_string(), count as u64, &probes);
+        eprintln!("[{count}] all chunks elapsed_ms={:.1}", total.as_secs_f64() * 1000.0);
+    }
+}
+
+#[test]
+fn compare_files_page_pages_the_range_with_page_scoped_stats() {
+    let fixture = Fixture::new("t14-compare-page");
+    fixture.init();
+    let moved_body: String = (0..20).map(|line| format!("stable line {line}\n")).collect();
+    fixture.write("old.txt", &moved_body);
+    fixture.commit_all("base");
+    let base = rev(&fixture, "HEAD");
+    git(&fixture.repo, &fixture.config, &["mv", "old.txt", "renamed.txt"]);
+    for index in 0..250 {
+        fixture.write(&format!("files/f{index:03}.txt"), &format!("one\ntwo {index}\n"));
+    }
+    fixture.commit_all("many files");
+    let head = rev(&fixture, "HEAD");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let mut paths: Vec<String> = Vec::new();
+    let mut offset = 0u64;
+    let mut pages = 0;
+    loop {
+        let page = agent.ok(&format!("page-{pages}"), "compareFilesPage", json!({
+            "repo": repo, "base": base, "head": head, "offset": offset, "limit": 100,
+        }))["compareFilesPage"]
+            .clone();
+        pages += 1;
+        assert_eq!(page["total"], json!(251));
+        assert_eq!(page["offset"], json!(offset));
+        assert_eq!(page["statsScope"], "page");
+        assert_eq!(page["renameDetection"], json!(true));
+        let files = page["files"].as_array().unwrap();
+        assert!(files.len() <= 100);
+        for file in files {
+            if file["path"] == "renamed.txt" {
+                assert_eq!(file["status"], "renamed", "{file}");
+                assert_eq!(file["originalPath"], "old.txt");
+            } else {
+                assert_eq!(file["additions"], json!(2), "当前页带行数统计：{file}");
+            }
+            paths.push(file["path"].as_str().unwrap().to_string());
+        }
+        offset += files.len() as u64;
+        if page["hasMore"] != json!(true) {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    let unique: std::collections::BTreeSet<&String> = paths.iter().collect();
+    assert_eq!(unique.len(), 251, "分页之间无重复无遗漏");
+    assert!(paths.contains(&"renamed.txt".to_string()));
+    assert!(!paths.contains(&"old.txt".to_string()));
+
+    // 没有起点：与空树比较，列出 head 的全部文件。
+    let rooted = agent.ok("page-root", "compareFilesPage", json!({ "repo": repo, "head": head, "limit": 10 }))["compareFilesPage"].clone();
+    assert_eq!(rooted["total"], json!(251));
+    assert_eq!(rooted["files"].as_array().unwrap().len(), 10);
+    assert_eq!(rooted["hasMore"], json!(true));
+
+    assert_eq!(
+        agent.error_code("page-bad", "compareFilesPage", json!({ "repo": repo, "head": "--all" })),
+        "invalid_revision"
+    );
+}
+
+#[test]
+fn git_config_list_all_redacts_secrets_and_reports_scope_and_origin() {
+    let fixture = Fixture::new("t14-config-all");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let local = |args: &[&str]| {
+        git(&fixture.repo, &fixture.config, &[&["config", "--local"], args].concat());
+    };
+    local(&["user.name", "Visible Name"]);
+    local(&["credential.helper", "store-helper-marker"]);
+    local(&["http.extraHeader", "AUTHORIZATION: basic c2VjcmV0aGVhZGVy"]);
+    local(&["remote.origin.url", "https://alice:ghp_supersecretvalue@example.com/x.git"]);
+    local(&["custom.apiToken", "tok-abc123"]);
+    local(&["custom.password", "hunter2pass"]);
+    local(&["app.clientSecret", "s3cr3tvalue"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let response = agent.ok("config-all", "gitConfigListAll", json!({ "repo": repo }));
+    let all = &response["configAll"];
+    assert_eq!(all["hasRepo"], json!(true));
+    let wire = response.to_string();
+    for secret in ["store-helper-marker", "c2VjcmV0aGVhZGVy", "ghp_supersecretvalue", "tok-abc123", "hunter2pass", "s3cr3tvalue"] {
+        assert!(!wire.contains(secret), "{secret} 不应出现在应答中：{wire}");
+    }
+    let entries = all["entries"].as_array().unwrap();
+    let entry = |key: &str| {
+        entries
+            .iter()
+            .find(|item| item["key"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(key)))
+            .unwrap_or_else(|| panic!("全部配置应包含 {key}：{entries:?}"))
+            .clone()
+    };
+    for key in ["credential.helper", "http.extraheader", "custom.apitoken", "custom.password", "app.clientsecret"] {
+        let item = entry(key);
+        assert_eq!(item["value"], "••••", "{key}");
+        assert_eq!(item["redacted"], json!(true), "{key}");
+        assert_eq!(item["scope"], "local", "{key}");
+    }
+    let url = entry("remote.origin.url");
+    assert_eq!(url["redacted"], json!(true));
+    assert!(url["value"].as_str().unwrap().contains("example.com"), "{url}");
+    let name = entry("user.name");
+    assert_eq!(name["value"], "Visible Name");
+    assert_eq!(name["redacted"], json!(false));
+    assert_eq!(name["editable"], json!(true));
+    assert_eq!(name["scope"], "local");
+    assert!(name["origin"].as_str().unwrap().contains("config"), "{name}");
+    let global = entry("init.defaultbranch");
+    assert_eq!(global["scope"], "global");
+    assert_eq!(global["value"], "main");
+}
+
+#[test]
+fn ignore_files_detect_conflicts_and_ignored_tracked_files_can_be_untracked() {
+    let fixture = Fixture::new("t14-ignore-files");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.write("logs/app.log", "tracked log\n");
+    fixture.commit_all("init");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let read = agent.ok("ignore-read", "ignoreFileRead", json!({ "repo": repo, "kind": "gitignore" }))["ignoreFile"].clone();
+    assert_eq!(read["exists"], json!(false));
+    assert_eq!(read["hash"], "");
+    assert_eq!(read["path"], ".gitignore");
+
+    let written = agent.ok("ignore-write", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-ignore-write-1", "stateToken": opened["stateToken"],
+        "kind": "gitignore", "content": "*.log\n", "expectedHash": read["hash"],
+    }));
+    assert_eq!(written["receipt"]["state"], "completed");
+    assert_eq!(written["receipt"]["op"], "ignoreFileWrite");
+    let file = &written["ignoreFile"]["file"];
+    assert_eq!(file["exists"], json!(true));
+    assert_eq!(file["content"], "*.log\n");
+    let saved_hash = file["hash"].as_str().unwrap().to_string();
+    assert_eq!(saved_hash.len(), 64);
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(), "*.log\n");
+
+    // 读取后文件被别处修改：带旧哈希保存被拒绝，别处的内容保留。
+    std::fs::write(fixture.repo.join(".gitignore"), "*.log\n# edited elsewhere\n").unwrap();
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("ignore-write-stale", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-ignore-write-2", "stateToken": token,
+        "kind": "gitignore", "content": "*.tmp\n", "expectedHash": saved_hash,
+    }));
+    assert_eq!(code, "file_changed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(), "*.log\n# edited elsewhere\n");
+    let reread = agent.ok("ignore-reread", "ignoreFileRead", json!({ "repo": repo, "kind": "gitignore" }))["ignoreFile"].clone();
+    assert_ne!(reread["hash"], json!(saved_hash));
+    assert_eq!(reread["content"], "*.log\n# edited elsewhere\n");
+
+    // .git/info/exclude 同样带哈希保存。
+    let exclude = agent.ok("exclude-read", "ignoreFileRead", json!({ "repo": repo, "kind": "exclude" }))["ignoreFile"].clone();
+    assert_eq!(exclude["path"], ".git/info/exclude");
+    let new_exclude = format!("{}/local-only/\n", exclude["content"].as_str().unwrap());
+    let token = fresh_token(&mut agent, &repo);
+    let saved = agent.ok("exclude-write", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-exclude-write", "stateToken": token,
+        "kind": "exclude", "content": new_exclude, "expectedHash": exclude["hash"],
+    }));
+    assert_eq!(saved["ignoreFile"]["file"]["kind"], "exclude");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".git/info/exclude")).unwrap(), new_exclude);
+
+    // 被忽略规则命中但仍被跟踪的文件，可取消跟踪而保留工作区文件。
+    let listed = agent.ok("ignored-tracked", "ignoredTrackedFiles", json!({ "repo": repo }))["ignoredTracked"].clone();
+    assert_eq!(listed["paths"], json!(["logs/app.log"]));
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(listed["truncated"], json!(false));
+    let token = fresh_token(&mut agent, &repo);
+    let untracked = agent.ok("untrack", "untrackPaths", json!({
+        "repo": repo, "operationId": "op-untrack-1", "stateToken": token, "paths": ["logs/app.log"],
+    }));
+    assert_eq!(untracked["receipt"]["state"], "completed");
+    assert_eq!(untracked["receipt"]["op"], "untrackPaths");
+    assert_eq!(untracked["untrack"]["untracked"], json!(["logs/app.log"]));
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("logs/app.log")).unwrap(), "tracked log\n");
+    assert!(git(&fixture.repo, &fixture.config, &["ls-files", "--", "logs"]).trim().is_empty());
+    assert_eq!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-status"]).trim(), "D\tlogs/app.log");
+    let listed = agent.ok("ignored-tracked-2", "ignoredTrackedFiles", json!({ "repo": repo }))["ignoredTracked"].clone();
+    assert_eq!(listed["total"], json!(0));
+
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("untrack-outside", "untrackPaths", json!({
+        "repo": repo, "operationId": "op-untrack-outside", "stateToken": token, "paths": ["../outside.txt"],
+    }));
+    assert_eq!(code, "invalid_path");
+}
+
+#[test]
+fn discard_backups_are_listed_and_restored_with_conflict_confirmation() {
+    let fixture = Fixture::new("t14-discard-backup");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("init");
+    fixture.write("a.txt", "changed\n");
+    fixture.write("new.txt", "untracked\n");
+    fixture.write("b.txt", "staged\n");
+    git(&fixture.repo, &fixture.config, &["add", "b.txt"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let discarded = agent.ok("discard-1", "discard", json!({
+        "repo": repo, "operationId": "op-discard-1", "stateToken": opened["stateToken"],
+        "paths": ["a.txt", "new.txt", "b.txt"], "confirm": true,
+    }));
+    let backup_id = discarded["discard"]["backupId"].as_str().expect("放弃后应留下备份 ID").to_string();
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "a\n");
+    assert!(!fixture.repo.join("new.txt").exists());
+    assert!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"]).trim().is_empty());
+
+    let list = agent.ok("backups-1", "discardBackupsList", json!({ "repo": repo }))["discardBackups"].clone();
+    let backups = list["backups"].as_array().unwrap();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0]["id"], json!(backup_id));
+    let files = backups[0]["files"].as_array().unwrap();
+    let file = |path: &str| files.iter().find(|item| item["path"] == json!(path)).unwrap_or_else(|| panic!("{path} 应在备份中：{files:?}")).clone();
+    assert_eq!(file("new.txt")["untracked"], json!(true));
+    assert_eq!(file("a.txt")["hasWorktree"], json!(true));
+    assert_eq!(file("b.txt")["hasIndex"], json!(true));
+    assert!(backups[0]["expiresAt"].as_i64().unwrap() > backups[0]["createdAt"].as_i64().unwrap());
+
+    // 旧载荷把备份 ID 放在 `id`：那是帧标识，agent 按缺少 backupId 拒绝，不写入。
+    let response = agent.call("restore-legacy", "discardBackupRestore", json!({
+        "repo": repo, "operationId": "op-restore-legacy", "stateToken": token_of(&discarded),
+    }));
+    assert_eq!(response["ok"], json!(false), "{response}");
+    assert_eq!(response["error"]["code"], "invalid_request");
+    assert!(response["error"]["message"].as_str().unwrap().contains("backupId"), "{response}");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "a\n");
+
+    // 整条恢复：工作区、未跟踪文件与索引都回到放弃前。
+    let restored = agent.ok("restore-1", "discardBackupRestore", json!({
+        "repo": repo, "operationId": "op-restore-1", "stateToken": token_of(&discarded), "backupId": backup_id,
+    }));
+    assert_eq!(restored["receipt"]["state"], "completed");
+    assert_eq!(restored["receipt"]["op"], "discardBackupRestore");
+    let result = &restored["discardRestore"];
+    assert!(result["conflicts"].as_array().unwrap().is_empty(), "{result}");
+    let mut names: Vec<&str> = result["restored"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["a.txt", "b.txt", "new.txt"]);
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "changed\n");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("new.txt")).unwrap(), "untracked\n");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"]).trim(), "b.txt");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["show", ":b.txt"]), "staged\n");
+
+    // 放弃后文件又被改动：恢复报告冲突、整批不写；确认覆盖后才写入。
+    let token = fresh_token(&mut agent, &repo);
+    let second = agent.ok("discard-2", "discard", json!({
+        "repo": repo, "operationId": "op-discard-2", "stateToken": token, "paths": ["a.txt"], "confirm": true,
+    }));
+    let second_id = second["discard"]["backupId"].as_str().unwrap().to_string();
+    std::fs::write(fixture.repo.join("a.txt"), "edited after discard\n").unwrap();
+    let token = fresh_token(&mut agent, &repo);
+    let blocked = agent.ok("restore-conflict", "discardBackupRestore", json!({
+        "repo": repo, "operationId": "op-restore-conflict", "stateToken": token, "backupId": second_id,
+    }));
+    let result = &blocked["discardRestore"];
+    assert!(result["restored"].as_array().unwrap().is_empty(), "{result}");
+    assert_eq!(result["conflicts"], json!([{ "path": "a.txt", "reason": "modified" }]));
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "edited after discard\n");
+    let token = fresh_token(&mut agent, &repo);
+    let overwritten = agent.ok("restore-overwrite", "discardBackupRestore", json!({
+        "repo": repo, "operationId": "op-restore-overwrite", "stateToken": token, "backupId": second_id,
+        "paths": ["a.txt"], "overwrite": ["a.txt"],
+    }));
+    assert_eq!(overwritten["discardRestore"]["restored"], json!(["a.txt"]));
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "changed\n");
+
+    // 列表新的在前；不存在的备份不写入。
+    let list = agent.ok("backups-2", "discardBackupsList", json!({ "repo": repo }))["discardBackups"].clone();
+    let ids: Vec<&str> = list["backups"].as_array().unwrap().iter().map(|item| item["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [second_id.as_str(), backup_id.as_str()]);
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("restore-missing", "discardBackupRestore", json!({
+        "repo": repo, "operationId": "op-restore-missing", "stateToken": token, "backupId": "no-such-backup",
+    }));
+    assert_eq!(code, "discard_backup_missing");
+}

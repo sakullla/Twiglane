@@ -295,7 +295,9 @@
       let config = result.config;
       const cleared: string[] = [];
       const clearFailed: IdentityApplyFailure[] = [];
-      for (const key of clearKeys) {
+      // 档案有无效项时后端整体不写入：这时也不清除签名设置，仓库保持原样。
+      const rejected = result.written.length === 0 && result.failed.length > 0;
+      for (const key of rejected ? [] : clearKeys) {
         try {
           const snapshot = await api.gitConfigUnset(path, "local", key, generation, allocRequestId());
           config = snapshot;
@@ -386,9 +388,11 @@
         data-identity-apply-result={partial ? "partial" : "ok"}
       >
         <strong>
-          {outcome.result.failed.length > 0
-            ? `身份「${outcome.label}」只写入了一部分`
-            : `已把身份「${outcome.label}」写入${targetLabel(outcome.remote)}`}
+          {outcome.result.failed.length > 0 && outcome.result.written.length === 0
+            ? `身份「${outcome.label}」没有写入：有配置项未通过校验`
+            : outcome.result.failed.length > 0
+              ? `身份「${outcome.label}」只写入了一部分`
+              : `已把身份「${outcome.label}」写入${targetLabel(outcome.remote)}`}
         </strong>
         {#if outcome.remote}
           <span class="id-result-note" data-identity-result-remote>写入的是远端主机上这个仓库的 local 配置，本机配置未改动。</span>
@@ -411,11 +415,15 @@
               <li data-identity-clear-failed={failure.key}>清除 <code>{failure.key}</code> 失败：{failure.message}</li>
             {/each}
           </ul>
-          <span class="id-result-note">已写入的项不会回滚，{targetLabel(outcome.remote)}配置以上面为准。</span>
+          <span class="id-result-note">
+            {outcome.result.written.length === 0 && outcome.result.failed.length > 0
+              ? `档案有无效项时整体不写入，${targetLabel(outcome.remote)}配置保持原样；修正档案后再应用。`
+              : `已写入的项不会回滚，${targetLabel(outcome.remote)}配置以上面为准。`}
+          </span>
         {/if}
         {#if outcome.leftovers.length > 0}
           <span class="id-result-note id-leftover" data-identity-leftover-signing>
-            已保留现有签名设置：档案没有声明，{targetLabel(outcome.remote)}的 local 配置仍有
+            {outcome.clearFailed.length > 0 ? "部分签名设置没能清除" : "已保留现有签名设置"}：档案没有声明，{targetLabel(outcome.remote)}的 local 配置仍有
             {#each outcome.leftovers as [key, value], index (key)}{index > 0 ? "、" : ""}<code>{key}</code>={value === "" ? "（空值）" : value}{/each}，
             提交时会与新身份一起生效；如不需要，可在 Git 配置中清除。
           </span>
@@ -614,6 +622,7 @@
     ]}
     confirmLabel={pending.clear ? "应用并清除签名设置" : "应用（保留签名设置）"}
     busy={applyingId !== null}
+    confirmBlocked={applyBlockedReason()}
     onConfirm={() => void confirmApply()}
     onCancel={() => (applyConfirm = null)}
     confirmAttrs={{ "data-identity-apply-confirm": "" }}

@@ -25,6 +25,11 @@ export interface ChangelogJob {
   outcome: { tone: ChangelogJobOutcomeTone; text: string } | null;
   /** 导出对话框正在显示这个任务（任务条不重复显示）。 */
   attached: boolean;
+  /**
+   * 剪贴板目标在后台完成：不自动写剪贴板（避免覆盖用户期间复制的内容，窗口失焦时也可能被拒），
+   * 内容先保留，由任务条上的「复制」按钮写入。
+   */
+  copyPending: boolean;
 }
 
 export interface ChangelogJobRequest {
@@ -44,6 +49,8 @@ export interface ChangelogJobRequest {
 }
 
 let jobs = $state<ChangelogJob[]>([]);
+/** 后台完成、等待用户点「复制」的剪贴板内容（不放进响应式状态）。 */
+const pendingCopies = new Map<string, { content: string; written: number; writeClipboard: (text: string) => Promise<void> }>();
 
 function update(jobId: string, patch: Partial<ChangelogJob>) {
   const index = jobs.findIndex((job) => job.jobId === jobId);
@@ -64,7 +71,21 @@ export const changelogJobs = {
   },
   /** 关掉已结束的任务（生成中的任务不移除，只能取消）。 */
   dismiss(jobId: string) {
+    const job = jobs.find((item) => item.jobId === jobId);
+    if (job && job.outcome !== null) pendingCopies.delete(jobId);
     jobs = jobs.filter((job) => job.jobId !== jobId || job.outcome === null);
+  },
+  /** 把后台完成的剪贴板内容写入剪贴板（由用户在任务条上触发）。 */
+  async copy(jobId: string) {
+    const pending = pendingCopies.get(jobId);
+    if (!pending) return;
+    try {
+      await pending.writeClipboard(pending.content);
+      pendingCopies.delete(jobId);
+      update(jobId, { copyPending: false, outcome: { tone: "ok", text: `已复制 ${pending.written} 个提交的变更日志。` } });
+    } catch (error) {
+      update(jobId, { outcome: { tone: "error", text: `没能写入剪贴板：${normalizeError(error).message}` } });
+    }
   },
   /** 请求取消：后端在下一个检查点停止并删除临时文件，结果由导出调用自己落定。 */
   async cancel(jobId: string) {
@@ -80,6 +101,7 @@ export const changelogJobs = {
   /** 测试用：清空任务。 */
   reset() {
     jobs = [];
+    pendingCopies.clear();
   },
 };
 
@@ -105,6 +127,7 @@ export async function startChangelogJob(request: ChangelogJobRequest): Promise<C
       cancelling: false,
       outcome: null,
       attached: true,
+      copyPending: false,
     },
   ];
   let outcome: NonNullable<ChangelogJob["outcome"]>;
@@ -125,9 +148,17 @@ export async function startChangelogJob(request: ChangelogJobRequest): Promise<C
       request.requestId,
     );
     if (request.target === "clipboard") {
-      await request.writeClipboard(result.content ?? "");
-      outcome = { tone: "ok", text: `已复制 ${result.written} 个提交的变更日志。` };
-      request.onNotice?.(`已复制 ${request.tagName} 的完整变更日志（${result.written} 个提交）`);
+      const attached = jobs.find((item) => item.jobId === jobId)?.attached ?? false;
+      if (attached) {
+        await request.writeClipboard(result.content ?? "");
+        outcome = { tone: "ok", text: `已复制 ${result.written} 个提交的变更日志。` };
+        request.onNotice?.(`已复制 ${request.tagName} 的完整变更日志（${result.written} 个提交）`);
+      } else {
+        pendingCopies.set(jobId, { content: result.content ?? "", written: result.written, writeClipboard: request.writeClipboard });
+        update(jobId, { copyPending: true });
+        outcome = { tone: "ok", text: `已生成 ${result.written} 个提交的变更日志，点「复制」写入剪贴板。` };
+        request.onNotice?.(`${request.tagName} 的变更日志已生成，可在标签视图的任务条上复制`);
+      }
     } else {
       const saved = result.path ?? request.filePath;
       outcome = { tone: "ok", text: `已保存 ${result.written} 个提交到 ${saved}` };

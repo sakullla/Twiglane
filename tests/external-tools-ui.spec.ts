@@ -50,6 +50,15 @@ import ExternalToolsSettings from "../src/lib/components/settings/ExternalToolsS
 import StashModal from "../src/lib/components/StashModal.svelte";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 
+/** 提示浮层（use:tooltip）经 aria-describedby 关联的说明文字。 */
+function tipText(element: Element): string {
+  return (element.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ")
+    .trim();
+}
+
 const REPO = "C:/work/demo";
 const empty = () => ({ presetId: null, executable: "", args: [] });
 
@@ -145,7 +154,7 @@ describe("external-tools：多工具模型", () => {
       { kind: "terminal", presetId: "windows-terminal", name: "Windows Terminal", executable: "C:/wt.exe", defaultArgs: ["-d", "{dir}"] },
     ];
     expect(presetDefaultArgs("windows-terminal", detected)).toEqual(["-d", "{dir}"]);
-    expect(presetDefaultArgs("jetbrains-goland")).toEqual(["{repo}", "--line", "{line}", "--column", "{col}", "{file}"]);
+    expect(presetDefaultArgs("jetbrains-goland")).toEqual(["{repo}", "--line", "{line}", "--column", "{col0}", "{file}"]);
     expect(presetDefaultArgs("windows-terminal")).toBeNull();
   });
 });
@@ -334,8 +343,8 @@ describe("StashModal：临时保存文件行用外部对比查看两个版本", 
 
 describe("ExternalToolsSettings：多工具设置页", () => {
   const detected: DetectedExternalTool[] = [
-    { kind: "editor", presetId: "jetbrains-idea", name: "IntelliJ IDEA 2026.3", executable: "C:/JB/IDEA-2026.3/bin/idea64.exe", defaultArgs: ["{repo}", "--line", "{line}", "--column", "{col}", "{file}"], version: "2026.3", buildNumber: "263.1", recommended: true },
-    { kind: "editor", presetId: "jetbrains-idea", name: "IntelliJ IDEA 2025.2", executable: "C:/JB/IDEA-2025.2/bin/idea64.exe", defaultArgs: ["{repo}", "--line", "{line}", "--column", "{col}", "{file}"], version: "2025.2", buildNumber: "252.9", recommended: false },
+    { kind: "editor", presetId: "jetbrains-idea", name: "IntelliJ IDEA 2026.3", executable: "C:/JB/IDEA-2026.3/bin/idea64.exe", defaultArgs: ["{repo}", "--line", "{line}", "--column", "{col0}", "{file}"], version: "2026.3", buildNumber: "263.1", recommended: true },
+    { kind: "editor", presetId: "jetbrains-idea", name: "IntelliJ IDEA 2025.2", executable: "C:/JB/IDEA-2025.2/bin/idea64.exe", defaultArgs: ["{repo}", "--line", "{line}", "--column", "{col0}", "{file}"], version: "2025.2", buildNumber: "252.9", recommended: false },
     { kind: "terminal", presetId: "windows-terminal", name: "Windows Terminal", executable: "C:/wt.exe", defaultArgs: ["-d", "{dir}"] },
   ];
 
@@ -370,7 +379,8 @@ describe("ExternalToolsSettings：多工具设置页", () => {
     expect(rows[1].querySelector("[data-detected-recommended]")).toBeNull();
     // 终端已在列表里：探测结果显示为已加入。
     const termDetected = document.querySelector<HTMLButtonElement>('[data-apply-detected="terminal:windows-terminal"]')!;
-    expect(termDetected.disabled).toBe(true);
+    expect(termDetected.getAttribute("aria-disabled")).toBe("true");
+    expect(tipText(termDetected)).toBe("已在列表中");
 
     await fireEvent.click(within(rows[0]).getByRole("button", { name: "加入" }));
     const idea = await waitFor(() => {
@@ -407,11 +417,14 @@ describe("ExternalToolsSettings：多工具设置页", () => {
 
     await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-external-tool-add="mergeTool"]')!);
     const save = screen.getByRole("button", { name: "保存外部工具配置" }) as HTMLButtonElement;
-    expect(save.disabled).toBe(true);
-    expect(save.title).toBe("有工具还没有填写可执行文件");
+    expect(save.getAttribute("aria-disabled")).toBe("true");
+    expect(tipText(save)).toBe("有工具还没有填写可执行文件");
+    // aria-disabled 只是不可用的样式：点击不应保存。
+    await fireEvent.click(save);
+    expect(mocks.setExternalTools).not.toHaveBeenCalled();
     const merge = document.querySelector<HTMLElement>('[data-external-tool-kind="mergeTool"] [data-external-tool-id]')!;
     await fireEvent.input(within(merge).getByRole("textbox", { name: "外部合并工具可执行文件路径" }), { target: { value: "C:/Tools/kdiff3.exe" } });
-    expect(save.disabled).toBe(false);
+    expect(save.getAttribute("aria-disabled")).toBeNull();
 
     await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-external-tool-remove="jetbrains-idea"]')!);
     expect(document.querySelector(`[data-repo-default="${REPO}"]`)).toBeNull();

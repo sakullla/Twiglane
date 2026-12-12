@@ -37,6 +37,15 @@ import ConflictResolver from "../src/lib/components/ConflictResolver.svelte";
 import MergePanel from "../src/lib/components/MergePanel.svelte";
 import ThreeWayMerge from "../src/lib/components/ThreeWayMerge.svelte";
 
+/** 提示浮层（use:tooltip）经 aria-describedby 关联的说明文字。 */
+function tipText(element: Element): string {
+  return (element.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ")
+    .trim();
+}
+
 const TWO = [
   "head",
   "<<<<<<< HEAD",
@@ -382,7 +391,7 @@ describe("逐处处理冲突", () => {
     // 窄窗口只留图标（.cr-ext-label 隐藏）：可访问名称与完整文案一致，悬停提示仍带工具名。
     expect(button.getAttribute("aria-label")).toBe("用 IntelliJ IDEA 合并");
     expect(button.querySelector(".cr-ext-label")?.textContent).toBe("用 IntelliJ IDEA 合并");
-    expect(button.title).toContain("IntelliJ IDEA");
+    expect(tipText(button)).toContain("IntelliJ IDEA");
     await fireEvent.click(button);
     expect(onOpenExternalMerge).toHaveBeenLastCalledWith(null);
     await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
@@ -394,8 +403,11 @@ describe("逐处处理冲突", () => {
     utils.unmount();
     renderResolver(TWO, { onOpenExternalMerge, externalTools: { config: { ...config, tools: [], defaults: {}, repoDefaults: {} }, repoKey: "C:/work/demo", onOpenSettings } });
     const greyed = document.querySelector<HTMLButtonElement>("[data-external-merge-tool]")!;
-    expect(greyed.disabled).toBe(true);
-    expect(greyed.title).toBe("未配置外部合并工具");
+    expect(greyed.getAttribute("aria-disabled")).toBe("true");
+    expect(tipText(greyed)).toBe("未配置外部合并工具");
+    // aria-disabled 仍可聚焦，但点击不应启动。
+    await fireEvent.click(greyed);
+    expect(onOpenExternalMerge).toHaveBeenCalledTimes(2);
     expect(greyed.getAttribute("aria-label")).toBe("外部 Merge 工具");
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-external-tool-settings]")!);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);

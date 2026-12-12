@@ -673,6 +673,11 @@
   let remotePushFailure = $state<{ branch: string | null; head: string | null } | null>(null);
   /** 本地提交成功后推送失败的原因：提交区把两个阶段分开显示，并提供只重试推送的入口。 */
   let pushFailure = $state<string | null>(null);
+  /** pushFailure 对应的 Git 原始输出，只在提交区的「原始输出」详情里展示；主文不再拼接原始输出。 */
+  let pushFailureDetail = $state<string | null>(null);
+  $effect(() => {
+    if (pushFailure === null) pushFailureDetail = null;
+  });
   let phaseNote = $state<string | null>(null);
   let degraded = $state(false);
   let windowFocused = $state(true);
@@ -5490,6 +5495,7 @@
           : result.retryPush
             ? `${commitLabel} ${shortOid(result.oid)} 已完成，重试只推送，不会再次提交。`
             : `${commitLabel} ${shortOid(result.oid)} 已完成。`;
+        pushFailureDetail = null;
         pushFailure = describeFailure(
           { code: "push_failed", message: result.pushError ?? "推送没有完成。" },
           "推送",
@@ -5563,9 +5569,12 @@
         const retryNext = normalizeError(error).code === "write_pending"
           ? "请重连核对当前推送回执。"
           : `${remote ? "远端提交" : "本地提交"}已保留；可以继续重试推送，不会再次提交。`;
-        pushFailure = handleMutationError(error, "推送", retryNext, { quiet: true }).message;
+        handleMutationError(error, "推送", retryNext, { quiet: true });
+        const split = splitFailureDetail(normalizeError(error));
+        pushFailure = describeFailure({ ...normalizeError(error), message: split.message }, "推送", retryNext);
+        pushFailureDetail = split.detail;
+        live = pushFailure;
         if (workspaceView !== "changes") {
-          const split = splitFailureDetail(normalizeError(error));
           surfacePushFailureOffChanges(
             describeFailure({ ...normalizeError(error), message: split.message }, "推送", retryNext),
             split.detail,
@@ -9110,6 +9119,7 @@
                   busy={pending}
                   error={commitError}
                   pushError={visiblePushFailure ?? (remoteRepoState?.pushContinuation ? "提交已完成，可以继续推送。" : null)}
+                  pushErrorDetail={visiblePushFailure ? pushFailureDetail : null}
                   onRetryPush={!remoteKey || remoteRepoState?.pushContinuation ? retryPush : undefined}
                   onInput={onDraftInput}
                   onBlur={() => void flushDraft(drafts.path)}

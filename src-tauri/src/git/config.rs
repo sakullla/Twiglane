@@ -441,10 +441,13 @@ pub async fn git_config_list_all(
                     "无法读取本机的全部 Git 配置。",
                 ));
             }
+            // 无仓库时用一个不存在的 --git-dir 读取；若该路径被他人预先放了 Git 目录，其中的
+            // local / worktree 条目不应混进「本机配置」视图。
+            let entries = without_repository_scopes(parse_config_list_all(&output.stdout));
             Ok(GitConfigListAll {
                 has_repo: false,
                 generation: None,
-                entries: parse_config_list_all(&output.stdout),
+                entries,
             })
         }
     }
@@ -601,7 +604,9 @@ pub(crate) async fn set_local_config_values(
         .scheduler
         .lock_write(&repo, request_id, generation)
         .await?;
-    let mut written = Vec::new();
+    // 先校验全部值（白名单、类型、路径），任何一项不通过就整体不写，避免只写入一部分后
+    // 出现「新身份 + 旧签名密钥 + gpgsign=true」这类混合状态；只有 git 写入本身失败才允许部分成功。
+    let mut prepared_values = Vec::with_capacity(values.len());
     let mut failed = Vec::new();
     for (key, value) in values {
         let prepared = config_key_spec(key)
@@ -616,17 +621,20 @@ pub(crate) async fn set_local_config_values(
                 check_config_path(spec, &normalized, Some(&root))?;
                 Ok((spec.key, normalized))
             });
-        let (allowed_key, normalized) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                failed.push(IdentityApplyFailure {
-                    key: key.to_string(),
-                    code: error.code,
-                    message: error.message,
-                });
-                continue;
-            }
-        };
+        match prepared {
+            Ok(prepared) => prepared_values.push(prepared),
+            Err(error) => failed.push(IdentityApplyFailure {
+                key: key.to_string(),
+                code: error.code,
+                message: error.message,
+            }),
+        }
+    }
+    let mut written = Vec::new();
+    if !failed.is_empty() {
+        prepared_values.clear();
+    }
+    for (allowed_key, normalized) in prepared_values {
         let (program, args) =
             git_config_set_command(&git.path, Some(&root), false, allowed_key, &normalized);
         let result = lock
@@ -1221,6 +1229,14 @@ pub(crate) fn is_sensitive_config_key(key: &str) -> bool {
 
 /// 解析全量读取（`git config --list --show-scope --show-origin --null`）并逐项脱敏。
 /// 应用自身注入的 `command` 作用域（如 `-c core.quotePath=false`）不是用户配置，不列出。
+/// 无仓库读取时只保留 system / global 等本机作用域，丢弃 local / worktree。
+fn without_repository_scopes(entries: Vec<GitConfigListEntry>) -> Vec<GitConfigListEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.scope != "local" && entry.scope != "worktree")
+        .collect()
+}
+
 pub(crate) fn parse_config_list_all(bytes: &[u8]) -> Vec<GitConfigListEntry> {
     split_config_records(bytes)
         .into_iter()
@@ -1818,6 +1834,10 @@ local\0file:.git/config\0core.editor\ncode --wait\0\
 command\0command line:\0core.quotepath\nfalse\0";
         let entries = parse_config_list_all(raw.as_bytes());
         assert!(!entries.iter().any(|entry| entry.scope == "command"));
+        // 无仓库读取时丢弃 local / worktree 条目，只留本机作用域。
+        let machine = without_repository_scopes(entries.clone());
+        assert!(machine.iter().all(|entry| entry.scope != "local" && entry.scope != "worktree"));
+        assert!(machine.iter().any(|entry| entry.scope == "global"));
         let find = |key: &str| entries.iter().find(|entry| entry.key == key).unwrap();
         for key in [
             "credential.helper",

@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn applies_profile_to_local_config_and_reports_partial_failures() {
+    async fn applies_profile_to_local_config_and_rejects_invalid_profiles_whole() {
         let fixture = crate::test_support::git_fixture("identity-apply");
         let repo = fixture.repo("app");
         let status = std::process::Command::new(crate::test_support::system_git())
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(find("gpg.format").local_value.as_deref(), Some("ssh"));
         assert_eq!(find("commit.gpgsign").local_value.as_deref(), Some("true"));
 
-        // 签名密钥指向不存在的公钥路径：其余项照常写入，失败项单独报告，不回滚
+        // 签名密钥指向不存在的公钥路径：校验阶段整体拒绝，不写任何项，失败项单独报告
         let mut personal = profile("personal");
         personal.user_email = "me@home.example".into();
         personal.signing_key = Some(
@@ -428,14 +428,15 @@ mod tests {
         assert_eq!(partial.failed.len(), 1);
         assert_eq!(partial.failed[0].key, "user.signingkey");
         assert_eq!(partial.failed[0].code, "config_path_missing");
-        assert!(partial.written.contains(&"user.email".to_string()));
+        assert!(partial.written.is_empty());
+        assert_eq!(partial.generation, applied.generation);
         let email = partial
             .config
             .entries
             .iter()
             .find(|entry| entry.key == "user.email")
             .unwrap();
-        assert_eq!(email.local_value.as_deref(), Some("me@home.example"));
+        assert_eq!(email.local_value.as_deref(), Some("ada@corp.example"));
         let signing = partial
             .config
             .entries

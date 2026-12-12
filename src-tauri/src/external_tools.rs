@@ -35,8 +35,15 @@ mod presets;
 use presets::{platform_probe_specs, ToolProbeSpec};
 
 pub const ALLOWED_PLACEHOLDERS: &[&str] = &[
-    "{repo}", "{dir}", "{file}", "{line}", "{col}", "{local}", "{remote}", "{base}", "{merged}",
+    "{repo}", "{dir}", "{file}", "{line}", "{col}", "{col0}", "{local}", "{remote}", "{base}", "{merged}",
 ];
+
+/// 携带文件定位信息的参数（仅打开仓库时连同前置开关一起裁掉）。
+fn is_file_locator_arg(arg: &str) -> bool {
+    ["{file}", "{line}", "{col}", "{col0}"]
+        .iter()
+        .any(|token| arg.contains(token))
+}
 
 const MAX_ARGS: usize = 64;
 const MAX_ARG_LEN: usize = 4096;
@@ -318,6 +325,7 @@ pub fn migrate_legacy_config(mut config: ExternalToolsConfig) -> ExternalToolsCo
         (ExternalToolKind::MergeTool, std::mem::take(&mut config.merge_tool)),
     ];
     if !config.tools.is_empty() {
+        upgrade_jetbrains_column_args(&mut config);
         return config;
     }
     for (kind, entry) in legacy {
@@ -341,7 +349,25 @@ pub fn migrate_legacy_config(mut config: ExternalToolsConfig) -> ExternalToolsCo
         });
         *default_slot_mut(&mut config.defaults, kind) = Some(id);
     }
+    upgrade_jetbrains_column_args(&mut config);
     config
+}
+
+/// JetBrains `--column` 从 0 起算：仍是旧默认参数（`--column {col}`）的 JetBrains 编辑器升级为
+/// `--column {col0}`；用户改过的参数保持原样。
+fn upgrade_jetbrains_column_args(config: &mut ExternalToolsConfig) {
+    for tool in &mut config.tools {
+        let is_jetbrains = tool
+            .preset_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("jetbrains-"));
+        if tool.kind == ExternalToolKind::Editor
+            && is_jetbrains
+            && tool.args.iter().map(String::as_str).eq(jetbrains::LEGACY_EDITOR_ARGS.iter().copied())
+        {
+            tool.args = jetbrains::EDITOR_ARGS.iter().map(|arg| (*arg).to_string()).collect();
+        }
+    }
 }
 
 /// R11：解析本次启动使用的工具：`toolId` → 仓库默认 → 全局默认 → 该类别首个工具。
@@ -702,15 +728,13 @@ fn expand_args(
     // 编辑器在仅打开仓库（无 file）且模板携带 {file} 占位符时，优雅裁剪文件参数保留仓库参数。
     let effective_template: Vec<String> = if kind == ExternalToolKind::Editor
         && values.file.is_none()
-        && default_template.iter().any(|arg| {
-            arg.contains("{file}") || arg.contains("{line}") || arg.contains("{col}")
-        })
+        && default_template.iter().any(|arg| is_file_locator_arg(arg))
     {
         let mut filtered = Vec::new();
         let mut idx = 0;
         while idx < default_template.len() {
             let arg = &default_template[idx];
-            if arg.contains("{file}") || arg.contains("{line}") || arg.contains("{col}") {
+            if is_file_locator_arg(arg) {
                 // 若前一项是专门配合文件定位的开关（如 --goto / -g / --line / --column / /Edit），一并移除。
                 if filtered.last().is_some_and(|prev: &String| {
                     matches!(
@@ -744,6 +768,13 @@ fn expand_args(
 }
 
 fn expand_single_arg(template: &str, values: &PlaceholderValues) -> Result<String, AppError> {
+    // `{col0}`：从 0 起算的列号（JetBrains `--column`），由 1 起算的 `{col}` 换算。
+    let col0 = values
+        .col
+        .as_deref()
+        .and_then(|col| col.parse::<u32>().ok())
+        .map_or(0, |col| col.saturating_sub(1))
+        .to_string();
     let mut result = String::with_capacity(template.len());
     let mut cursor = 0;
     while let Some(rel_start) = template[cursor..].find('{') {
@@ -766,6 +797,7 @@ fn expand_single_arg(template: &str, values: &PlaceholderValues) -> Result<Strin
             })?,
             "{line}" => values.line.as_deref().unwrap_or("1"),
             "{col}" => values.col.as_deref().unwrap_or("1"),
+            "{col0}" => col0.as_str(),
             "{local}" => values.local.as_deref().ok_or_else(|| {
                 AppError::new(
                     "external_tool_missing_context",
@@ -1493,6 +1525,45 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
     }
 
     #[test]
+    fn jetbrains_editor_column_args_upgrade_only_when_untouched() {
+        let jb = |id: &str, kind: ExternalToolKind, args: &[&str]| ConfiguredExternalTool {
+            id: id.into(),
+            kind,
+            preset_id: Some(if kind == ExternalToolKind::DiffTool { "jetbrains-idea-diff" } else { "jetbrains-idea" }.into()),
+            name: "IntelliJ IDEA".into(),
+            executable: "/opt/idea/bin/idea".into(),
+            args: strings(args),
+            version: None,
+        };
+        let custom = ["{repo}", "--line", "{line}", "--column", "{col}", "{file}", "--wait"];
+        let config = ExternalToolsConfig {
+            tools: vec![
+                jb("old", ExternalToolKind::Editor, jetbrains::LEGACY_EDITOR_ARGS),
+                jb("custom", ExternalToolKind::Editor, &custom),
+                jb("diff", ExternalToolKind::DiffTool, jetbrains::DIFF_ARGS),
+            ],
+            ..Default::default()
+        };
+        let migrated = migrate_legacy_config(config);
+        assert_eq!(migrated.tools[0].args, strings(jetbrains::EDITOR_ARGS));
+        assert_eq!(migrated.tools[1].args, strings(&custom));
+        assert_eq!(migrated.tools[2].args, strings(jetbrains::DIFF_ARGS));
+        // 幂等
+        assert_eq!(migrate_legacy_config(migrated.clone()).tools, migrated.tools);
+        // `{col0}` 由 1 起算的列号换算，缺省为 0；仅打开仓库时与 `--column` 一起裁掉。
+        let args = strings(&["--column", "{col0}", "x{col0}"]);
+        let mut first = values(Some("/repo/a.rs"));
+        first.col = Some("1".into());
+        assert_eq!(expand_args(ExternalToolKind::Editor, &args, &first).unwrap(), strings(&["--column", "0", "x0"]));
+        first.col = None;
+        assert_eq!(expand_args(ExternalToolKind::Editor, &args, &first).unwrap(), strings(&["--column", "0", "x0"]));
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &strings(&["{repo}", "--column", "{col0}"]), &values(None)).unwrap(),
+            strings(&["/repo"])
+        );
+    }
+
+    #[test]
     fn legacy_slots_migrate_to_tools_and_defaults() {
         let legacy = ExternalToolsConfig {
             editor: ExternalToolEntry {
@@ -1713,7 +1784,7 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
         let jb = strings(jetbrains::EDITOR_ARGS);
         assert_eq!(
             expand_args(ExternalToolKind::Editor, &jb, &values(Some("/repo/a.rs"))).unwrap(),
-            strings(&["/repo", "--line", "7", "--column", "3", "/repo/a.rs"])
+            strings(&["/repo", "--line", "7", "--column", "2", "/repo/a.rs"])
         );
         assert_eq!(
             expand_args(ExternalToolKind::Editor, &jb, &values(None)).unwrap(),
@@ -1999,5 +2070,120 @@ fs.writeFileSync(process.argv[2], JSON.stringify({ cwd: process.cwd(), args: pro
         symlink(&outside, root.join("dangling.txt")).unwrap();
         let err = resolve_inside(&root, "dangling.txt").unwrap_err();
         assert_eq!(err.code, "invalid_path");
+    }
+    /// 真机验证（手动运行）：只读探测本机外部工具并打印结果；设置 `TWIGLANE_REAL_LAUNCH=1` 时，
+    /// 再用探测到的推荐 JetBrains IDE 经正式启动路径打开一个演示仓库与文件的指定行列、对比两个版本。
+    /// `cargo test --lib real_host_jetbrains -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "真机验证：依赖本机安装的 JetBrains IDE，会打开 IDE 窗口"]
+    async fn real_host_jetbrains_detect_and_launch() {
+        let detected = detect_external_tools();
+        for tool in &detected {
+            println!(
+                "[detect] {:?} preset={} name={} version={:?} build={:?} recommended={} exe={} args={:?}",
+                tool.kind,
+                tool.preset_id,
+                tool.name,
+                tool.version,
+                tool.build_number,
+                tool.recommended,
+                tool.executable,
+                tool.default_args
+            );
+        }
+        if env::var_os("TWIGLANE_REAL_LAUNCH").is_none() {
+            return;
+        }
+        let pick = |kind: ExternalToolKind| {
+            detected
+                .iter()
+                .filter(|tool| tool.kind == kind && tool.build_number.is_some())
+                .max_by_key(|tool| (tool.preset_id.starts_with("jetbrains-idea"), tool.recommended))
+                .cloned()
+        };
+        let editor = pick(ExternalToolKind::Editor).expect("没有探测到 JetBrains 编辑器");
+        let diff = pick(ExternalToolKind::DiffTool).expect("没有探测到 JetBrains 对比工具");
+        println!("[launch] editor={} diff={}", editor.executable, diff.executable);
+
+        // IDE 会在打开后继续使用项目目录：放在固定的临时目录里，测试结束不删除。
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // `TWIGLANE_REAL_REPO` 可复用已信任过的演示目录，避免 IDE 再次弹出「信任项目」。
+        let repo = env::var_os("TWIGLANE_REAL_REPO").map(PathBuf::from).unwrap_or_else(|| {
+            env::temp_dir().join("twiglane-jetbrains-real").join(format!("demo-{stamp}"))
+        });
+        let reuse = repo.join(".git").exists();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let body: String = (1..=30).map(|n| format!("// line {n}\n")).collect();
+        if !reuse {
+            run_git_ok(&repo, &["init", "-b", "main"]);
+            fs::write(repo.join("src").join("Main.java"), &body).unwrap();
+            run_git_ok(&repo, &["add", "--", "src/Main.java"]);
+            run_git_ok(&repo, &["commit", "-m", "init"]);
+        }
+        fs::write(repo.join("src").join("Main.java"), body.replace("// line 12", "// line 12 changed")).unwrap();
+
+        let fixture = crate::test_support::git_fixture("external-tools-real");
+        let backend = fixture.backend();
+        let configured = |kind: ExternalToolKind, id: &str, found: &DetectedExternalTool| ConfiguredExternalTool {
+            id: id.into(),
+            kind,
+            preset_id: Some(found.preset_id.clone()),
+            name: found.name.clone(),
+            executable: found.executable.clone(),
+            args: found.default_args.clone(),
+            version: found.version.clone(),
+        };
+        let config = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![
+                configured(ExternalToolKind::Editor, "jb-editor", &editor),
+                configured(ExternalToolKind::DiffTool, "jb-diff", &diff),
+            ],
+            defaults: ExternalToolDefaults {
+                editor: Some("jb-editor".into()),
+                diff_tool: Some("jb-diff".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        backend.store.set_external_tools(config).unwrap();
+        let temps = ExternalDiffTemps::default();
+        let request = |kind: ExternalToolKind, rel: Option<&str>, line: Option<u32>, col: Option<u32>| ExternalToolLaunchRequest {
+            kind,
+            repo_path: repo_key(&repo),
+            tool_id: None,
+            relative_path: rel.map(str::to_string),
+            original_path: None,
+            line,
+            col,
+            staged: None,
+            old_rev: None,
+            new_rev: None,
+        };
+
+        let project = open_external_tool(&backend, &temps, request(ExternalToolKind::Editor, None, None, None))
+            .await
+            .unwrap();
+        println!("[launch] 打开项目：{} {:?}", project.executable, project.launched_args);
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let file = open_external_tool(
+            &backend,
+            &temps,
+            request(ExternalToolKind::Editor, Some("src/Main.java"), Some(12), Some(5)),
+        )
+        .await
+        .unwrap();
+        println!("[launch] 打开文件到第 12 行第 5 列：{} {:?}", file.executable, file.launched_args);
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        let compared = open_external_tool(&backend, &temps, request(ExternalToolKind::DiffTool, Some("src/Main.java"), None, None))
+            .await
+            .unwrap();
+        println!("[launch] 对比（暂存区 ↔ 工作区）：{} {:?}", compared.executable, compared.launched_args);
+        // 对比用的只读临时文件要在 IDE 读到之后才可清理。
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        std::mem::forget(temps);
     }
 }

@@ -30,6 +30,11 @@
           <span class="cj-text" role={job.outcome.tone === "error" ? "alert" : "status"}>
             <strong>{job.tagName} 变更日志</strong>：{job.outcome.text}
           </span>
+          {#if job.copyPending}
+            <button type="button" class="btn btn-secondary btn-sm" data-changelog-job-copy onclick={() => void changelogJobs.copy(job.jobId)}>
+              <Icon name="copy" size={12} />复制
+            </button>
+          {/if}
           <button type="button" class="btn btn-ghost btn-sm" data-changelog-job-dismiss aria-label={`关闭 ${job.tagName} 变更日志导出结果`} onclick={() => changelogJobs.dismiss(job.jobId)}>
             <Icon name="x" size={12} />
           </button>

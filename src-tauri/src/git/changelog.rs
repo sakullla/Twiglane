@@ -639,12 +639,13 @@ struct SpoolLimits {
     max_age: Duration,
 }
 
-/// 默认上限：最多 8 个区间、合计 64 MiB 二进制 oid（SHA-1 约 335 万个提交），
-/// 空闲 5 分钟或存活 30 分钟即清理。
+/// 默认上限：最多 8 个区间、合计 64 MiB 二进制 oid（SHA-1 约 335 万个提交，含构建中的那一份），
+/// 空闲 2 分钟或存活 30 分钟即清理。桌面端连续拉块，块间隔远小于空闲时效；
+/// 中途取消时 agent 不会收到通知，残留的 spool 最迟在空闲时效后释放。
 const SPOOL_LIMITS: SpoolLimits = SpoolLimits {
     max_entries: 8,
     max_bytes: 64 * 1024 * 1024,
-    idle: Duration::from_secs(5 * 60),
+    idle: Duration::from_secs(2 * 60),
     max_age: Duration::from_secs(30 * 60),
 };
 
@@ -769,6 +770,20 @@ impl ChunkSpool {
 
     fn remove(&self, key: &SpoolKey) {
         self.lock().remove(key);
+    }
+
+    /// 构建新区间时可用的字节预算：总上限减去其他区间已占用的字节（先清过期），
+    /// 让「已存 + 构建中」的峰值也不超过总上限；预算不足时该区间只计数、走 `--skip` 回退。
+    fn build_budget(&self, key: &SpoolKey) -> usize {
+        let now = Instant::now();
+        let mut entries = self.lock();
+        self.sweep(&mut entries, now);
+        let used: usize = entries
+            .iter()
+            .filter(|(other, _)| *other != key)
+            .map(|(_, entry)| entry.view.bytes())
+            .sum();
+        self.limits.max_bytes.saturating_sub(used)
     }
 
     fn count(counter: &std::sync::atomic::AtomicU64) {
@@ -1101,7 +1116,8 @@ async fn changelog_chunk_in(
         }
         None => {
             ChunkSpool::count(&spool.listed);
-            match list_range(backend, &lane, &job, &root, &git.path, &key, spool.limits.max_bytes).await? {
+            let budget = spool.build_budget(&key);
+            match list_range(backend, &lane, &job, &root, &git.path, &key, budget).await? {
                 Listed::Spooled(view) => {
                     spool.insert(key.clone(), view.clone());
                     (view.total(), Some(view))
@@ -1762,6 +1778,9 @@ mod tests {
         assert_eq!(spool.lock().values().map(|entry| entry.view.bytes()).sum::<usize>(), 80);
         spool.insert(spool_key("big"), spool_view(&[oid; 6]));
         assert!(spool.get(&spool_key("big")).is_none());
+        // 构建预算扣除其他区间已占用的字节（同键的旧值不计），峰值不超过总上限。
+        assert_eq!(spool.build_budget(&spool_key("d")), 20);
+        assert_eq!(spool.build_budget(&spool_key("b")), 60);
 
         // 时效：空闲或存活超时即清理。
         for limits in [

@@ -65,3 +65,20 @@ node docs/verification/tags-config-tools-ux/capture.mjs [--base http://127.0.0.1
 - 移动
 - 仅远程
 - 变更日志进度
+
+## 真机：JetBrains（Windows 11，2026-12-13）
+
+用被忽略的测试 `external_tools::tests::real_host_jetbrains_detect_and_launch` 走正式探测与启动路径：
+
+```
+cd src-tauri
+cargo test --lib real_host_jetbrains -- --ignored --nocapture            # 只探测
+TWIGLANE_REAL_LAUNCH=1 cargo test --lib real_host_jetbrains -- --ignored --nocapture
+```
+
+- 探测：IntelliJ IDEA 2026.3 RC（263.7307.112）、DataGrip 2026.3 RC、Android Studio 2026.2.2，均来自 `%LOCALAPPDATA%\Programs`；Android Studio 的版本取 `dataDirectoryName`（其 `version` 字段是内部构建号）。
+- 打开项目、打开文件到第 12 行第 5 列：`real-idea-open-file-line12-col5.png`，状态栏为 `12:5`。实测 JetBrains 的 `--column` 从 0 起算（`--column 0` 落在第 1 列），预设因此改用 `{col0}`；仍是旧默认参数的已保存配置在加载时自动升级。
+- 外部对比（暂存区 ↔ 工作区）：`real-idea-diff-index-worktree.png`。
+- 首次打开新目录时 IDE 会先弹「信任并打开项目」，确认后才处理排队的打开文件与对比请求。
+- IDE 仍在启动时再次调用启动器，IDE 自身可能报 `DirectoryLock$CannotActivateException`（Android Studio 上见到过）；等 IDE 启动完成再操作即可。
+- 未实测：macOS、Linux、Toolbox 新布局与 Gateway。

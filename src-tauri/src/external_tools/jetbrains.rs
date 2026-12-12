@@ -20,7 +20,10 @@ mod registry;
 
 /// 编辑器：目录按项目打开、文件归入已打开项目（`CommandLineProcessor` 多路径语义）。
 /// 无文件时由启动展开逻辑裁掉 `--line/--column` 与文件参数。
-pub(super) const EDITOR_ARGS: &[&str] = &["{repo}", "--line", "{line}", "--column", "{col}", "{file}"];
+/// `--column` 从 0 起算（真机：`--column 0` 落在第 1 列），因此用 `{col0}`。
+pub(super) const EDITOR_ARGS: &[&str] = &["{repo}", "--line", "{line}", "--column", "{col0}", "{file}"];
+/// 修正前保存的编辑器参数（`--column {col}` 会右偏一列），加载时升级为 [`EDITOR_ARGS`]。
+pub(super) const LEGACY_EDITOR_ARGS: &[&str] = &["{repo}", "--line", "{line}", "--column", "{col}", "{file}"];
 pub(super) const DIFF_ARGS: &[&str] = &["diff", "{local}", "{remote}"];
 pub(super) const MERGE_ARGS: &[&str] = &["merge", "{local}", "{remote}", "{base}", "{merged}"];
 
@@ -162,6 +165,24 @@ pub const PRODUCTS: &[JbProduct] = &[
         base: "rubymine",
         mac_app_prefixes: &["RubyMine"],
         snap_names: &["rubymine"],
+        community: false,
+    },
+    JbProduct {
+        id: "datagrip",
+        name: "DataGrip",
+        codes: &["DB"],
+        base: "datagrip",
+        mac_app_prefixes: &["DataGrip"],
+        snap_names: &["datagrip"],
+        community: false,
+    },
+    JbProduct {
+        id: "dataspell",
+        name: "DataSpell",
+        codes: &["DS"],
+        base: "dataspell",
+        mac_app_prefixes: &["DataSpell"],
+        snap_names: &["dataspell"],
         community: false,
     },
     JbProduct {
@@ -768,9 +789,20 @@ fn read_product_info(path: &Path) -> ProductInfo {
             })
             .map(str::to_string)
     };
+    // Android Studio 的 `version` 是内部构建号（`AI-262.10968…`），面向用户的版本在
+    // `dataDirectoryName`（`AndroidStudio2026.2.2`）末尾；`version` 不以数字开头时改用后者。
+    let data_dir_version = field("dataDirectoryName").and_then(|dir| {
+        let at = dir.find(|c: char| c.is_ascii_digit())?;
+        let tail = &dir[at..];
+        tail.chars().all(|c| c.is_ascii_digit() || c == '.').then(|| tail.to_string())
+    });
+    let version = match field("version") {
+        Some(version) if version.starts_with(|c: char| c.is_ascii_digit()) => Some(version),
+        other => data_dir_version.or(other),
+    };
     ProductInfo {
         name: field("name"),
-        version: field("version"),
+        version,
         build_number: field("buildNumber"),
         product_code: field("productCode"),
     }
@@ -924,6 +956,40 @@ mod tests {
     }
 
     #[test]
+    fn android_studio_version_comes_from_data_directory_name() {
+        let tmp = TempDir::new("jb-ai-version");
+        fs::write(
+            tmp.path().join("product-info.json"),
+            serde_json::json!({
+                "name": "Android Studio",
+                "version": "AI-262.10968.63.2622.16730706",
+                "buildNumber": "262.10968.63.2622.16730706",
+                "productCode": "AI",
+                "dataDirectoryName": "AndroidStudio2026.2.2",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let info = read_product_info(&tmp.path().join("product-info.json"));
+        assert_eq!(info.version.as_deref(), Some("2026.2.2"));
+        assert_eq!(info.build_number.as_deref(), Some("262.10968.63.2622.16730706"));
+
+        // 正常的版本号保持不变；dataDirectoryName 不可用时保留原值。
+        fs::write(
+            tmp.path().join("product-info.json"),
+            serde_json::json!({ "name": "DataGrip", "version": "2026.3", "dataDirectoryName": "DataGrip2026.3" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_product_info(&tmp.path().join("product-info.json")).version.as_deref(), Some("2026.3"));
+        fs::write(
+            tmp.path().join("product-info.json"),
+            serde_json::json!({ "name": "Android Studio", "version": "AI-1.2" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_product_info(&tmp.path().join("product-info.json")).version.as_deref(), Some("AI-1.2"));
+    }
+
+    #[test]
     fn windows_tree_detects_products_versions_and_both_exe_names() {
         let tmp = TempDir::new("jb-win");
         let local = tmp.path().join("Local");
@@ -948,6 +1014,10 @@ mod tests {
         product_info(&rr, "RustRover", "2026.1", "261.9.9", "RR");
         // Android Studio：无 product-info 时用产品表名
         make_exe(&pf.join("Android").join("Android Studio").join("bin").join("studio64.exe"));
+        // DataGrip：version 正常；Android Studio（Programs 下）的 version 是内部构建号，改取 dataDirectoryName
+        let dg = local.join("Programs").join("DataGrip");
+        make_exe(&dg.join("bin").join("datagrip64.exe"));
+        product_info(&dg, "DataGrip", "2026.3", "263.7307.115", "DB");
         // 社区版 IDEA，按 productCode 区分
         let ce = local.join("Programs").join("IntelliJ IDEA Community Edition");
         make_exe(&ce.join("bin").join("idea64.exe"));
@@ -973,6 +1043,7 @@ mod tests {
                 ("jetbrains-idea", "IntelliJ IDEA 2025.2", false),
                 ("jetbrains-idea-ce", "IntelliJ IDEA Community Edition 2026.3", true),
                 ("jetbrains-rustrover", "RustRover 2026.1", true),
+                ("jetbrains-datagrip", "DataGrip 2026.3", true),
                 ("jetbrains-android-studio", "Android Studio", true),
             ]
         );

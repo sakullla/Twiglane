@@ -17,6 +17,7 @@
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import Kbd from "./Kbd.svelte";
   import { BUSY_REASON } from "../ui";
+  import { tooltip } from "../actions/tooltip";
   import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import {
     alignHunk,
@@ -1079,9 +1080,11 @@
         class="btn btn-ghost btn-sm"
         data-external-merge-tool
         aria-label={externalMergeLabel}
-        disabled={disabled || Boolean(externalMergeReason)}
-        title={disabled ? BUSY_REASON : (externalMergeReason ?? (mergeTool ? `在 ${toolLabelWithVersion(mergeTool)} 中解决此冲突文件` : "在外部 Merge 工具中解决此冲突文件"))}
-        onclick={() => onOpenExternalMerge?.(null)}
+        aria-disabled={disabled || externalMergeReason ? "true" : undefined}
+        use:tooltip={disabled ? BUSY_REASON : (externalMergeReason ?? (mergeTool ? `在 ${toolLabelWithVersion(mergeTool)} 中解决此冲突文件` : "在外部 Merge 工具中解决此冲突文件"))}
+        onclick={() => {
+          if (!disabled && !externalMergeReason) onOpenExternalMerge?.(null);
+        }}
       >
         <Icon name="external-link" size={13} /><span class="cr-ext-label">{externalMergeLabel}</span>
       </button>

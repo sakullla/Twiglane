@@ -59,6 +59,8 @@ const JETBRAINS_PRODUCTS: Readonly<Record<string, string>> = Object.freeze({
   rustrover: "RustRover",
   phpstorm: "PhpStorm",
   rubymine: "RubyMine",
+  datagrip: "DataGrip",
+  dataspell: "DataSpell",
   "android-studio": "Android Studio",
 });
 
@@ -100,7 +102,8 @@ const VSCODE_EDITOR_ARGS = ["{repo}", "--goto", "{file}:{line}:{col}"];
 const VSCODE_DIFF_ARGS = ["--diff", "{local}", "{remote}"];
 const VSCODE_MERGE_ARGS = ["--merge", "{remote}", "{local}", "{base}", "{merged}"];
 const SIMPLE_EDITOR_ARGS = ["{repo}", "{file}:{line}:{col}"];
-const JETBRAINS_EDITOR_ARGS = ["{repo}", "--line", "{line}", "--column", "{col}", "{file}"];
+// JetBrains `--column` 从 0 起算，用 `{col0}`（与后端 jetbrains.rs 一致）。
+const JETBRAINS_EDITOR_ARGS = ["{repo}", "--line", "{line}", "--column", "{col0}", "{file}"];
 const JETBRAINS_DIFF_ARGS = ["diff", "{local}", "{remote}"];
 const JETBRAINS_MERGE_ARGS = ["merge", "{local}", "{remote}", "{base}", "{merged}"];
 
@@ -366,6 +369,32 @@ export function withRepoDefault(
   if (EXTERNAL_TOOL_KINDS.some((item) => slot(current, item))) repoDefaults[repoKey] = current;
   else delete repoDefaults[repoKey];
   return { ...next, repoDefaults };
+}
+
+/**
+ * 保存草稿时合并仓库默认：草稿相对 base（打开草稿时的已保存配置）改过的项以草稿为准，
+ * 没改的项跟随 latest（例如期间在仓库菜单「设为本仓库默认」写入的新值），避免整体写回旧值覆盖它。
+ * 指向已不存在工具的项一律丢弃。
+ */
+export function mergeRepoDefaults(
+  base: ExternalToolsConfig["repoDefaults"],
+  mine: ExternalToolsConfig["repoDefaults"],
+  latest: ExternalToolsConfig["repoDefaults"],
+  toolIds: ReadonlySet<string>,
+): NonNullable<ExternalToolsConfig["repoDefaults"]> {
+  const keys = new Set([...Object.keys(base ?? {}), ...Object.keys(mine ?? {}), ...Object.keys(latest ?? {})]);
+  const out: NonNullable<ExternalToolsConfig["repoDefaults"]> = {};
+  for (const key of keys) {
+    const merged: ExternalToolDefaults = {};
+    for (const kind of EXTERNAL_TOOL_KINDS) {
+      const before = base?.[key]?.[kind] ?? null;
+      const edited = mine?.[key]?.[kind] ?? null;
+      const value = edited !== before ? edited : (latest?.[key]?.[kind] ?? null);
+      if (value && toolIds.has(value)) merged[kind] = value;
+    }
+    if (EXTERNAL_TOOL_KINDS.some((kind) => merged[kind])) out[key] = merged;
+  }
+  return out;
 }
 
 /** 设置某类别的全局默认工具（返回新配置）。 */

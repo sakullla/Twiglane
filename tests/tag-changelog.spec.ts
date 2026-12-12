@@ -151,6 +151,31 @@ describe("变更日志导出（R6）", () => {
     expect(tagChangelogExport).not.toHaveBeenCalled();
   });
 
+  it("剪贴板目标转入后台后完成：不自动写剪贴板，由任务条上的「复制」写入", async () => {
+    let finish: (value: unknown) => void = () => {};
+    tagChangelogExport.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    render(ChangelogJobsStrip, { props: { path: "/repo" } });
+    const props = mount();
+    await fireEvent.click(within(dialog()).getByRole("button", { name: /复制到剪贴板/ }));
+    await vi.waitFor(() => expect(tagChangelogExport).toHaveBeenCalledTimes(1));
+    const jobId = tagChangelogExport.mock.calls[0][5] as string;
+    await fireEvent.click(within(dialog()).getByRole("button", { name: "在后台继续" }));
+    props.unmount();
+
+    finish({ jobId, baseOid: BASE, headOid: HEAD, total: 120, written: 120, bytes: 900, content: "## v2.0.0" });
+    const strip = await vi.waitFor(() => {
+      const element = document.querySelector<HTMLElement>(`[data-changelog-job="${jobId}"]`);
+      expect(element?.dataset.state).toBe("ok");
+      return element!;
+    });
+    expect(props.writeClipboard).not.toHaveBeenCalled();
+    expect(strip.textContent).toContain("点「复制」写入剪贴板");
+    await fireEvent.click(within(strip).getByRole("button", { name: /复制/ }));
+    await vi.waitFor(() => expect(props.writeClipboard).toHaveBeenCalledWith("## v2.0.0"));
+    await vi.waitFor(() => expect(strip.textContent).toContain("已复制 120 个提交"));
+    expect(strip.querySelector("[data-changelog-job-copy]")).toBeNull();
+  });
+
   it("上限内复制：后端在内存生成正文后写入剪贴板；选项随分组与合并开关传入", async () => {
     tagChangelogExport.mockResolvedValue({ jobId: "x", baseOid: BASE, headOid: HEAD, total: 120, written: 118, bytes: 900, content: "## v2.0.0" });
     const props = mount();

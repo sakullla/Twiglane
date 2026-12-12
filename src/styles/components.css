@@ -1111,6 +1111,9 @@
 .toast.warn { box-shadow: inset 3px 0 0 var(--warning), var(--shadow-lg); }
 .toast.warn .toast-icon { color: var(--warning); }
 .toast-text { flex: 1; min-width: 0; word-break: break-word; white-space: pre-line; padding-top: 1px; }
+.composer-push-detail { margin: 0 0 var(--space-4) var(--space-16); color: var(--fg-muted); font-size: var(--text-xs); }
+.composer-push-detail summary { cursor: pointer; width: fit-content; }
+.composer-push-detail-text { display: block; margin-top: var(--space-2); max-height: 8lh; overflow: auto; font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .toast-detail { margin-top: var(--space-4); color: var(--fg-muted); font-size: var(--text-xs); white-space: normal; }
 .toast-detail summary { cursor: pointer; width: fit-content; }
 .toast-detail-text { display: block; margin-top: var(--space-2); font-family: var(--mono); overflow-wrap: anywhere; }
@@ -2496,9 +2499,14 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .cr-toolbar .segmented button { height: var(--control-h-26); font-size: var(--text-sm); gap: var(--space-6); }
 .cr-toolbar .spacer { min-width: 0; }
 /* 工具条只有文件名收缩，其余控件 flex:none 保持单行，放不下时由下面的断点收文字。 */
-.cr-file { display: flex; align-items: center; gap: var(--space-6); flex: 0 1 auto; min-width: 64px; }
+.cr-file { display: flex; align-items: center; gap: var(--space-6); flex: 0 1 auto; min-width: 96px; }
 .cr-toolbar > :not(.cr-file, .spacer) { flex: none; }
-.cr-file h2 { min-width: 0; font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+/* 文件名至少留几个字符并以省略号收尾；类型徽标先让位，避免文件名被压成单个字符。 */
+.cr-file h2 { min-width: 6ch; font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.cr-file .chip { flex: 0 4 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 外部合并按钮带工具名，空间不够时先截断工具名（完整名称在 aria-label 与提示里），不挤占文件名。 */
+.cr-toolbar > .btn[data-external-merge-tool] { flex: 0 2 auto; min-width: var(--control-h-26); overflow: hidden; }
+.cr-ext-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cr-simple-narrow { display: none; }
 .cr-nav { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; }
 .cr-nav-label { text-align: center; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }

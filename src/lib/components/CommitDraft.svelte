@@ -173,6 +173,8 @@
      * 并提供一个只重试推送的入口；重试不会再次创建本地提交。
      */
     pushError?: string | null;
+    /** 推送失败时 Git 的原始输出：主文只留可读说明，原始输出收进可展开的详情（R16）。 */
+    pushErrorDetail?: string | null;
     /** 只重试推送；由外壳复用同一条推送路径，不重跑本地提交。 */
     onRetryPush?: () => void;
     onInput: (value: string) => void;
@@ -217,6 +219,7 @@
     busy = null,
     error = null,
     pushError = null,
+    pushErrorDetail = null,
     onRetryPush,
     onInput,
     onBlur,
@@ -1381,6 +1384,12 @@
         </button>
       {/if}
     </div>
+    {#if pushErrorDetail}
+      <details class="composer-push-detail" data-push-error-detail>
+        <summary>原始输出</summary>
+        <span class="composer-push-detail-text">{pushErrorDetail}</span>
+      </details>
+    {/if}
   {/if}
 
   {#if detached}

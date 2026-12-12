@@ -10,11 +10,17 @@
 
   /** 四个类别的说明与可插入占位符（与后端占位符白名单一致）。 */
   export const EXTERNAL_TOOL_KIND_META: readonly ExternalToolKindMeta[] = Object.freeze([
-    { kind: "editor", label: "外部编辑器", hint: "从文件树、文件内容或差异区打开文件并定位行列", placeholders: ["{repo}", "{file}", "{line}", "{col}", "{dir}"] },
+    { kind: "editor", label: "外部编辑器", hint: "从文件树、文件内容或差异区打开文件并定位行列", placeholders: ["{repo}", "{file}", "{line}", "{col}", "{col0}", "{dir}"] },
     { kind: "terminal", label: "外部终端", hint: "在所选目录（文件取所在目录，缺省为仓库根）启动本机终端", placeholders: ["{dir}", "{repo}"] },
     { kind: "diffTool", label: "外部对比工具", hint: "在外部对比工具中查看改动前后或两个版本的差异", placeholders: ["{local}", "{remote}", "{repo}"] },
     { kind: "mergeTool", label: "外部合并工具", hint: "使用外部三方合并工具处理冲突并回写工作区", placeholders: ["{local}", "{remote}", "{base}", "{merged}", "{repo}"] },
   ]);
+
+  /** 需要额外说明的占位符（插入按钮的提示）。 */
+  export const PLACEHOLDER_NOTES: Readonly<Record<string, string>> = Object.freeze({
+    "{col}": "列号，从 1 起算",
+    "{col0}": "列号，从 0 起算，用于 JetBrains --column",
+  });
 
   /** 每行一个参数：去掉首尾空白，丢弃空行。 */
   export function parseArgsLines(text: string): string[] {
@@ -38,6 +44,7 @@
   import { normalizeError } from "../../errors";
   import {
     globalDefaultId,
+    mergeRepoDefaults,
     newToolId,
     normalizeExternalTools,
     presetDefaultArgs,
@@ -55,6 +62,7 @@
   import type { ConfiguredExternalTool, DetectedExternalTool, ExternalToolsConfig } from "../../types";
   import { BUSY_REASON } from "../../ui";
   import Icon from "../Icon.svelte";
+  import { tooltip } from "../../actions/tooltip";
 
   /**
    * 外部工具分区（R11–R13）：按类别列出已配置的多个工具（名称、版本、路径、参数），
@@ -238,8 +246,10 @@
     if (saving || !supported || !dirty || emptyExecutables.length > 0) return;
     saving = true;
     message = null;
+    const ids = new Set(tools.map((tool) => tool.id));
     const payload: ExternalToolsConfig = {
       ...draft,
+      repoDefaults: mergeRepoDefaults(saved.repoDefaults, draft.repoDefaults, normalizeExternalTools(config).repoDefaults, ids),
       tools: tools.map((tool) => ({
         ...tool,
         name: tool.name.trim() || toolDisplayName({ ...tool, name: "" }),
@@ -372,9 +382,11 @@
               type="button"
               class="btn btn-ghost btn-sm"
               data-external-tool-restore={tool.id}
-              title={busyReason ?? (!tool.presetId ? "手动添加的工具没有预设参数" : !presetArgs ? "先自动探测本机工具，以取得该预设在本平台的参数" : "把启动参数恢复为预设值")}
-              disabled={busy || !presetArgs}
-              onclick={() => restorePresetArgs(tool)}
+              aria-disabled={busy || !presetArgs ? "true" : undefined}
+              use:tooltip={busyReason ?? (!tool.presetId ? "手动添加的工具没有预设参数" : !presetArgs ? "先自动探测本机工具，以取得该预设在本平台的参数" : "把启动参数恢复为预设值")}
+              onclick={() => {
+                if (!busy && presetArgs) restorePresetArgs(tool);
+              }}
             >恢复预设参数</button>
             <button
               type="button"
@@ -436,7 +448,7 @@
                 <button
                   type="button"
                   class="btn btn-ghost btn-sm ext-ph-btn"
-                  title={busyReason ?? `插入变量 ${ph}`}
+                  title={busyReason ?? (PLACEHOLDER_NOTES[ph] ? `插入变量 ${ph}（${PLACEHOLDER_NOTES[ph]}）` : `插入变量 ${ph}`)}
                   disabled={busy}
                   onclick={() => appendPlaceholder(tool.id, ph)}
                 ><code>{ph}</code></button>
@@ -463,9 +475,11 @@
                   type="button"
                   class="btn btn-secondary btn-sm"
                   data-apply-detected={`${item.kind}:${item.presetId}`}
-                  title={added ? "已在列表中" : busyReason ?? `加入 ${item.name}（${item.executable}）`}
-                  disabled={busy || added}
-                  onclick={() => addDetected(item)}
+                  aria-disabled={busy || added ? "true" : undefined}
+                  use:tooltip={added ? "已在列表中" : busyReason ?? `加入 ${item.name}（${item.executable}）`}
+                  onclick={() => {
+                    if (!busy && !added) addDetected(item);
+                  }}
                 >{added ? "已加入" : "加入"}</button>
               </li>
             {/each}
@@ -515,7 +529,8 @@
       type="button"
       class="btn btn-primary btn-sm"
       data-external-tools-save
-      title={!supported
+      aria-disabled={saving || !dirty || !supported || emptyExecutables.length > 0 ? "true" : undefined}
+      use:tooltip={!supported
         ? "当前环境不支持保存外部工具配置"
         : saving
           ? BUSY_REASON
@@ -524,7 +539,6 @@
             : emptyExecutables.length > 0
               ? "有工具还没有填写可执行文件"
               : "保存外部工具配置"}
-      disabled={saving || !dirty || !supported || emptyExecutables.length > 0}
       onclick={() => void save()}
     >{saving ? "保存中…" : "保存外部工具配置"}</button>
   </div>

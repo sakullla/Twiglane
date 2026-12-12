@@ -999,7 +999,9 @@ struct SettingsResponse {
 
 #[tauri::command]
 async fn get_settings(state: State<'_, Arc<Backend>>) -> Result<SettingsResponse, AppError> {
-    let base = ops::get_settings(state.inner()).await?;
+    let mut base = ops::get_settings(state.inner()).await?;
+    // R11：旧单槽位外部工具配置在读取视图层迁移为 tools + defaults（ops.rs 与远端 agent 共用，不在那里引用桌面模块）。
+    base.external_tools = external_tools::migrate_legacy_config(base.external_tools);
     let keybindings = state.store.keybindings();
     Ok(SettingsResponse { base, keybindings })
 }
@@ -5630,6 +5632,42 @@ two
         .expect_err("prepare on non-repository");
         assert!(error.contains("不是 Git 仓库"), "{error}");
         backend.watches.stop();
+    }
+
+    /// R11：旧单槽位外部工具配置经 get_settings 返回时已迁移为 tools + defaults。
+    #[test]
+    fn get_settings_returns_migrated_external_tools() {
+        let fixture = crate::test_support::git_fixture("ipc-external-tools-migrate");
+        let backend = Arc::new(fixture.backend());
+        backend
+            .store
+            .set_external_tools(crate::model::ExternalToolsConfig {
+                editor: crate::model::ExternalToolEntry {
+                    preset_id: Some("vscode".into()),
+                    executable: "/opt/code/code".into(),
+                    args: vec!["{repo}".into()],
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(Arc::clone(&backend))
+            .invoke_handler(tauri::generate_handler![super::get_settings])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let settings = invoke(&window, "get_settings", serde_json::json!({})).expect("settings");
+        let tools = &settings["externalTools"];
+        assert_eq!(tools["editor"]["executable"], "");
+        assert_eq!(tools["tools"][0]["id"], "legacy-editor");
+        assert_eq!(tools["tools"][0]["kind"], "editor");
+        assert_eq!(tools["tools"][0]["executable"], "/opt/code/code");
+        assert_eq!(tools["tools"][0]["name"], "Visual Studio Code");
+        assert_eq!(tools["defaults"]["editor"], "legacy-editor");
+        // 磁盘上的原始设置不被读取改写，下一次保存才写入新结构。
+        assert_eq!(backend.store.snapshot().external_tools.editor.executable, "/opt/code/code");
     }
 
     #[test]

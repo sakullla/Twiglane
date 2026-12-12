@@ -3,7 +3,10 @@
 //! 安全边界：
 //! - 严格限定本地仓库（`validate_input_path` + `repo_root` + `resolve_inside`），绝不接受 `ssh://` 或越界相对路径；
 //! - 严禁通过任何 shell 包装执行，Windows 下拒绝 `.bat`/`.cmd` 等脚本扩展名避免 `cmd.exe` 隐式展开；
-//! - 参数模板只允许 8 个白名单占位符（`{repo}`, `{file}`, `{line}`, `{col}`, `{local}`, `{remote}`, `{base}`, `{merged}`）逐元素展开；
+//! - 参数模板只允许 9 个白名单占位符（`{repo}`, `{dir}`, `{file}`, `{line}`, `{col}`, `{local}`, `{remote}`, `{base}`, `{merged}`）逐元素展开；
+//! - R11 多工具：`tools + defaults + repoDefaults`，旧单槽位配置经 [`migrate_legacy_config`] 迁移；
+//! - R12 JetBrains 全家桶由 `jetbrains` 子模块只读探测（Toolbox 脚本只解析文本、从不执行）；
+//! - 启动后在后台线程 `wait()` 回收子进程，避免 Unix 僵尸进程；
 //! - 外部 Diff/Merge 所需的历史/索引只读临时文件统一由 `ExternalDiffTemps`（Unix `0o700` 目录 + 只读文件）托管并在切换/退出时清理。
 
 use std::collections::HashSet;
@@ -26,8 +29,13 @@ use crate::model::{
 };
 use crate::redact::redact_error_text;
 
+mod jetbrains;
+mod presets;
+
+use presets::{platform_probe_specs, ToolProbeSpec};
+
 pub const ALLOWED_PLACEHOLDERS: &[&str] = &[
-    "{repo}", "{file}", "{line}", "{col}", "{local}", "{remote}", "{base}", "{merged}",
+    "{repo}", "{dir}", "{file}", "{line}", "{col}", "{local}", "{remote}", "{base}", "{merged}",
 ];
 
 const MAX_ARGS: usize = 64;
@@ -151,30 +159,35 @@ impl ExternalDiffTemps {
     }
 }
 
-struct ToolProbeSpec {
-    kind: ExternalToolKind,
-    preset_id: &'static str,
-    name: &'static str,
-    path_names: &'static [&'static str],
-    known_paths: Vec<PathBuf>,
-    default_args: &'static [&'static str],
-}
-
-/// 只读探测本机常见外部工具（编辑器、终端、Diff、Merge），不触发网络或 shell。
+/// 只读探测本机常见外部工具（编辑器、终端、Diff、Merge）与 JetBrains 全家桶，不触发网络、shell 或任何程序。
 pub fn detect_external_tools() -> Vec<DetectedExternalTool> {
     let path_dirs: Vec<PathBuf> = env::var_os("PATH")
         .map(|value| env::split_paths(&value).collect())
         .unwrap_or_default();
-    let specs = platform_probe_specs();
+    let mut found = detect_from_specs(platform_probe_specs(), &path_dirs);
+    found.extend(jetbrains::detect_jetbrains_tools());
+    found
+}
+
+fn detect_from_specs(specs: Vec<ToolProbeSpec>, path_dirs: &[PathBuf]) -> Vec<DetectedExternalTool> {
     let mut found = Vec::new();
-    let mut seen = HashSet::new();
+    // ExternalToolKind 未实现 Hash，以类别序号作键。
+    let mut seen: HashSet<(u8, &'static str)> = HashSet::new();
     for spec in specs {
-        let key = (format!("{:?}", spec.kind), spec.preset_id);
-        if seen.contains(&key) {
+        if seen.contains(&(spec.kind as u8, spec.preset_id)) {
             continue;
         }
-        if let Some(executable) = probe_spec(&spec, &path_dirs) {
-            seen.insert(key);
+        if spec
+            .unless_preset
+            .is_some_and(|other| seen.contains(&(spec.kind as u8, other)))
+        {
+            continue;
+        }
+        if !spec.requires_any.is_empty() && !spec.requires_any.iter().any(|path| path.exists()) {
+            continue;
+        }
+        if let Some(executable) = probe_spec(&spec, path_dirs) {
+            seen.insert((spec.kind as u8, spec.preset_id));
             found.push(DetectedExternalTool {
                 kind: spec.kind,
                 preset_id: spec.preset_id.to_string(),
@@ -190,21 +203,34 @@ pub fn detect_external_tools() -> Vec<DetectedExternalTool> {
     found
 }
 
+/// 依次尝试已知路径 → PATH 下的可执行名 → PATH 下脚本垫片推导出的真实可执行；
+/// 任一候选 canonicalize 失败时继续尝试后续候选。
 fn probe_spec(spec: &ToolProbeSpec, path_dirs: &[PathBuf]) -> Option<PathBuf> {
-    for candidate in &spec.known_paths {
+    let accept = |candidate: &Path| {
         if is_safe_tool_executable(candidate) {
-            return dunce::canonicalize(candidate).ok();
+            dunce::canonicalize(candidate)
+                .ok()
+                .filter(|canonical| is_safe_tool_executable(canonical))
+        } else {
+            None
         }
+    };
+    if let Some(found) = spec.known_paths.iter().find_map(|path| accept(path)) {
+        return Some(found);
     }
     for dir in path_dirs {
-        for name in spec.path_names {
-            let candidate = dir.join(name);
-            if is_safe_tool_executable(&candidate) {
-                return dunce::canonicalize(&candidate).ok();
-            }
+        if let Some(found) = spec.path_names.iter().find_map(|name| accept(&dir.join(name))) {
+            return Some(found);
         }
     }
-    None
+    if spec.script_shims.is_empty() {
+        return None;
+    }
+    path_dirs.iter().find_map(|dir| {
+        presets::shim_candidates(dir, spec.script_shims)
+            .iter()
+            .find_map(|candidate| accept(candidate))
+    })
 }
 
 fn is_windows_script(path: &Path) -> bool {
@@ -221,538 +247,156 @@ fn is_safe_tool_executable(path: &Path) -> bool {
     !is_windows_script(path) && is_executable(path)
 }
 
-fn platform_probe_specs() -> Vec<ToolProbeSpec> {
-    let mut specs = Vec::new();
+const LEGACY_TOOL_IDS: [(ExternalToolKind, &str); 4] = [
+    (ExternalToolKind::Editor, "legacy-editor"),
+    (ExternalToolKind::Terminal, "legacy-terminal"),
+    (ExternalToolKind::DiffTool, "legacy-diff-tool"),
+    (ExternalToolKind::MergeTool, "legacy-merge-tool"),
+];
 
-    #[cfg(target_os = "windows")]
-    {
-        let local_app = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        let program_files = env::var_os("ProgramFiles").map(PathBuf::from);
-        let program_files_x86 = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+fn kind_label(kind: ExternalToolKind) -> &'static str {
+    match kind {
+        ExternalToolKind::Editor => "外部编辑器",
+        ExternalToolKind::Terminal => "外部终端",
+        ExternalToolKind::DiffTool => "外部对比工具",
+        ExternalToolKind::MergeTool => "外部合并工具",
+    }
+}
 
-        let mut vscode_paths = Vec::new();
-        let mut cursor_paths = Vec::new();
-        let mut windsurf_paths = Vec::new();
-        let mut sublime_paths = Vec::new();
-        let mut winmerge_paths = Vec::new();
-        let mut bcompare_paths = Vec::new();
-        let mut kdiff3_paths = Vec::new();
-        let mut meld_paths = Vec::new();
-        let mut p4merge_paths = Vec::new();
-        let mut wt_paths = Vec::new();
-        let mut git_bash_paths = Vec::new();
+fn default_slot(defaults: &ExternalToolDefaults, kind: ExternalToolKind) -> Option<&str> {
+    match kind {
+        ExternalToolKind::Editor => defaults.editor.as_deref(),
+        ExternalToolKind::Terminal => defaults.terminal.as_deref(),
+        ExternalToolKind::DiffTool => defaults.diff_tool.as_deref(),
+        ExternalToolKind::MergeTool => defaults.merge_tool.as_deref(),
+    }
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+}
 
-        if let Some(local) = &local_app {
-            vscode_paths.push(local.join("Programs").join("Microsoft VS Code").join("Code.exe"));
-            cursor_paths.push(local.join("Programs").join("cursor").join("Cursor.exe"));
-            windsurf_paths.push(local.join("Programs").join("Windsurf").join("Windsurf.exe"));
-            winmerge_paths.push(local.join("Programs").join("WinMerge").join("WinMergeU.exe"));
-            wt_paths.push(local.join("Microsoft").join("WindowsApps").join("wt.exe"));
+fn default_slot_mut(defaults: &mut ExternalToolDefaults, kind: ExternalToolKind) -> &mut Option<String> {
+    match kind {
+        ExternalToolKind::Editor => &mut defaults.editor,
+        ExternalToolKind::Terminal => &mut defaults.terminal,
+        ExternalToolKind::DiffTool => &mut defaults.diff_tool,
+        ExternalToolKind::MergeTool => &mut defaults.merge_tool,
+    }
+}
+
+fn legacy_tool_name(entry: &ExternalToolEntry, kind: ExternalToolKind) -> String {
+    let from_preset = entry
+        .preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(presets::preset_display_name);
+    let from_exe = || {
+        Path::new(entry.executable.trim())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string)
+            .filter(|stem| !stem.is_empty())
+    };
+    from_preset
+        .or_else(from_exe)
+        .unwrap_or_else(|| kind_label(kind).to_string())
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TOOL_NAME_LEN / 4)
+        .collect()
+}
+
+/// R11：旧单槽位配置迁移为 `tools + defaults`（加载、保存与启动时调用，幂等）。
+///
+/// - `tools` 为空且旧槽位有可执行文件时，每个槽位迁移为一个工具（`legacy-<类别>`）并设为该类别全局默认；
+/// - 返回值的旧槽位一律清空，保存时即写入新结构。
+pub fn migrate_legacy_config(mut config: ExternalToolsConfig) -> ExternalToolsConfig {
+    let legacy = [
+        (ExternalToolKind::Editor, std::mem::take(&mut config.editor)),
+        (ExternalToolKind::Terminal, std::mem::take(&mut config.terminal)),
+        (ExternalToolKind::DiffTool, std::mem::take(&mut config.diff_tool)),
+        (ExternalToolKind::MergeTool, std::mem::take(&mut config.merge_tool)),
+    ];
+    if !config.tools.is_empty() {
+        return config;
+    }
+    for (kind, entry) in legacy {
+        if entry.executable.trim().is_empty() {
+            continue;
         }
-        if let Some(pf) = &program_files {
-            vscode_paths.push(pf.join("Microsoft VS Code").join("Code.exe"));
-            sublime_paths.push(pf.join("Sublime Text").join("sublime_text.exe"));
-            winmerge_paths.push(pf.join("WinMerge").join("WinMergeU.exe"));
-            bcompare_paths.push(pf.join("Beyond Compare 5").join("BCompare.exe"));
-            bcompare_paths.push(pf.join("Beyond Compare 4").join("BCompare.exe"));
-            kdiff3_paths.push(pf.join("KDiff3").join("bin").join("kdiff3.exe"));
-            kdiff3_paths.push(pf.join("KDiff3").join("kdiff3.exe"));
-            meld_paths.push(pf.join("Meld").join("Meld.exe"));
-            p4merge_paths.push(pf.join("Perforce").join("p4merge.exe"));
-            git_bash_paths.push(pf.join("Git").join("git-bash.exe"));
-        }
-        if let Some(pf86) = &program_files_x86 {
-            winmerge_paths.push(pf86.join("WinMerge").join("WinMergeU.exe"));
-            meld_paths.push(pf86.join("Meld").join("Meld.exe"));
-        }
+        let id = LEGACY_TOOL_IDS
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .map(|(_, id)| (*id).to_string())
+            .unwrap_or_default();
+        let name = legacy_tool_name(&entry, kind);
+        config.tools.push(ConfiguredExternalTool {
+            id: id.clone(),
+            kind,
+            preset_id: entry.preset_id,
+            name,
+            executable: entry.executable,
+            args: entry.args,
+            version: None,
+        });
+        *default_slot_mut(&mut config.defaults, kind) = Some(id);
+    }
+    config
+}
 
-        // Editors
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "vscode",
-            name: "Visual Studio Code",
-            path_names: &["Code.exe"],
-            known_paths: vscode_paths.clone(),
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "cursor",
-            name: "Cursor",
-            path_names: &["Cursor.exe"],
-            known_paths: cursor_paths,
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "windsurf",
-            name: "Windsurf",
-            path_names: &["Windsurf.exe"],
-            known_paths: windsurf_paths,
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "zed",
-            name: "Zed",
-            path_names: &["zed.exe"],
-            known_paths: Vec::new(),
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "sublime",
-            name: "Sublime Text",
-            path_names: &["sublime_text.exe", "subl.exe"],
-            known_paths: sublime_paths,
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "idea",
-            name: "IntelliJ IDEA",
-            path_names: &["idea64.exe"],
-            known_paths: Vec::new(),
-            default_args: &["{repo}", "--line", "{line}", "{file}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "nvim",
-            name: "Neovim",
-            path_names: &["nvim.exe"],
-            known_paths: Vec::new(),
-            default_args: &["+{line}", "{file}"],
-        });
-
-        // Terminals
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "windows-terminal",
-            name: "Windows Terminal",
-            path_names: &["wt.exe"],
-            known_paths: wt_paths,
-            default_args: &["-d", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "pwsh",
-            name: "PowerShell 7",
-            path_names: &["pwsh.exe"],
-            known_paths: Vec::new(),
-            default_args: &["-NoExit", "-WorkingDirectory", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "git-bash",
-            name: "Git Bash",
-            path_names: &["git-bash.exe"],
-            known_paths: git_bash_paths,
-            default_args: &["--cd={repo}"],
-        });
-
-        // Diff tools
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "vscode-diff",
-            name: "Visual Studio Code",
-            path_names: &["Code.exe"],
-            known_paths: vscode_paths.clone(),
-            default_args: &["--diff", "{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "bcompare",
-            name: "Beyond Compare",
-            path_names: &["BCompare.exe"],
-            known_paths: bcompare_paths.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "winmerge",
-            name: "WinMerge",
-            path_names: &["WinMergeU.exe"],
-            known_paths: winmerge_paths.clone(),
-            default_args: &["/u", "{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "meld",
-            name: "Meld",
-            path_names: &["Meld.exe"],
-            known_paths: meld_paths.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "kdiff3",
-            name: "KDiff3",
-            path_names: &["kdiff3.exe"],
-            known_paths: kdiff3_paths.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "p4merge",
-            name: "P4Merge",
-            path_names: &["p4merge.exe"],
-            known_paths: p4merge_paths.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-
-        // Merge tools
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "vscode-merge",
-            name: "Visual Studio Code",
-            path_names: &["Code.exe"],
-            known_paths: vscode_paths,
-            default_args: &["--merge", "{remote}", "{local}", "{base}", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "bcompare-merge",
-            name: "Beyond Compare",
-            path_names: &["BCompare.exe"],
-            known_paths: bcompare_paths,
-            default_args: &["{local}", "{remote}", "{base}", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "winmerge-merge",
-            name: "WinMerge",
-            path_names: &["WinMergeU.exe"],
-            known_paths: winmerge_paths,
-            default_args: &["/u", "{local}", "{base}", "{remote}", "/o", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "meld-merge",
-            name: "Meld",
-            path_names: &["Meld.exe"],
-            known_paths: meld_paths,
-            default_args: &["{local}", "{base}", "{remote}", "--output", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "kdiff3-merge",
-            name: "KDiff3",
-            path_names: &["kdiff3.exe"],
-            known_paths: kdiff3_paths,
-            default_args: &["{base}", "{local}", "{remote}", "-o", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "p4merge-merge",
-            name: "P4Merge",
-            path_names: &["p4merge.exe"],
-            known_paths: p4merge_paths,
-            default_args: &["{base}", "{local}", "{remote}", "{merged}"],
+/// R11：解析本次启动使用的工具：`toolId` → 仓库默认 → 全局默认 → 该类别首个工具。
+///
+/// 显式 `toolId` 不存在或类别不符时直接报错（不静默换用其他工具）；
+/// 默认项悬空或类别不符时回落到下一级。
+fn resolve_launch_tool<'a>(
+    config: &'a ExternalToolsConfig,
+    kind: ExternalToolKind,
+    tool_id: Option<&str>,
+    repo_keys: &[String],
+) -> Result<&'a ConfiguredExternalTool, AppError> {
+    let find = |id: &str| {
+        config
+            .tools
+            .iter()
+            .find(|tool| tool.id == id && tool.kind == kind)
+    };
+    if let Some(id) = tool_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return find(id).ok_or_else(|| {
+            AppError::new(
+                "external_tool_unconfigured",
+                format!(
+                    "所选{}已不存在，请在「设置 → 外部工具」中重新选择。",
+                    kind_label(kind)
+                ),
+            )
         });
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        let vscode = vec![
-            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
-            PathBuf::from("/usr/local/bin/code"),
-        ];
-        let cursor = vec![
-            PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
-            PathBuf::from("/usr/local/bin/cursor"),
-        ];
-        let zed = vec![
-            PathBuf::from("/Applications/Zed.app/Contents/MacOS/cli"),
-            PathBuf::from("/usr/local/bin/zed"),
-        ];
-        let sublime = vec![
-            PathBuf::from("/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl"),
-            PathBuf::from("/usr/local/bin/subl"),
-        ];
-        let bcompare = vec![
-            PathBuf::from("/Applications/Beyond Compare.app/Contents/MacOS/bcomp"),
-            PathBuf::from("/usr/local/bin/bcomp"),
-        ];
-        let ksdiff = vec![PathBuf::from("/usr/local/bin/ksdiff")];
-        let p4merge = vec![PathBuf::from("/Applications/p4merge.app/Contents/MacOS/p4merge")];
-
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "vscode",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vscode.clone(),
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "cursor",
-            name: "Cursor",
-            path_names: &["cursor"],
-            known_paths: cursor,
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "zed",
-            name: "Zed",
-            path_names: &["zed"],
-            known_paths: zed,
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "sublime",
-            name: "Sublime Text",
-            path_names: &["subl"],
-            known_paths: sublime,
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "iterm2",
-            name: "iTerm2",
-            path_names: &[],
-            known_paths: vec![PathBuf::from("/Applications/iTerm.app/Contents/MacOS/iTerm2")],
-            default_args: &["{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "ghostty",
-            name: "Ghostty",
-            path_names: &["ghostty"],
-            known_paths: vec![PathBuf::from("/Applications/Ghostty.app/Contents/MacOS/ghostty")],
-            default_args: &["--working-directory={repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "wezterm",
-            name: "WezTerm",
-            path_names: &["wezterm"],
-            known_paths: vec![PathBuf::from("/Applications/WezTerm.app/Contents/MacOS/wezterm")],
-            default_args: &["start", "--cwd", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "macos-terminal",
-            name: "Terminal",
-            path_names: &["open"],
-            known_paths: vec![PathBuf::from("/usr/bin/open")],
-            default_args: &["-a", "Terminal", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "vscode-diff",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vscode.clone(),
-            default_args: &["--diff", "{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "bcompare",
-            name: "Beyond Compare",
-            path_names: &["bcomp"],
-            known_paths: bcompare.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "kaleidoscope",
-            name: "Kaleidoscope",
-            path_names: &["ksdiff"],
-            known_paths: ksdiff,
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "p4merge",
-            name: "P4Merge",
-            path_names: &["p4merge"],
-            known_paths: p4merge.clone(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "vscode-merge",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vscode,
-            default_args: &["--merge", "{remote}", "{local}", "{base}", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "bcompare-merge",
-            name: "Beyond Compare",
-            path_names: &["bcomp"],
-            known_paths: bcompare,
-            default_args: &["{local}", "{remote}", "{base}", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "p4merge-merge",
-            name: "P4Merge",
-            path_names: &["p4merge"],
-            known_paths: p4merge,
-            default_args: &["{base}", "{local}", "{remote}", "{merged}"],
-        });
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "vscode",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vec![PathBuf::from("/usr/bin/code")],
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "cursor",
-            name: "Cursor",
-            path_names: &["cursor"],
-            known_paths: Vec::new(),
-            default_args: &["{repo}", "--goto", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "zed",
-            name: "Zed",
-            path_names: &["zed", "zeditor"],
-            known_paths: Vec::new(),
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "sublime",
-            name: "Sublime Text",
-            path_names: &["subl"],
-            known_paths: Vec::new(),
-            default_args: &["{repo}", "{file}:{line}:{col}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Editor,
-            preset_id: "nvim",
-            name: "Neovim",
-            path_names: &["nvim"],
-            known_paths: Vec::new(),
-            default_args: &["+{line}", "{file}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "kitty",
-            name: "Kitty",
-            path_names: &["kitty"],
-            known_paths: Vec::new(),
-            default_args: &["--directory", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "alacritty",
-            name: "Alacritty",
-            path_names: &["alacritty"],
-            known_paths: Vec::new(),
-            default_args: &["--working-directory", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "wezterm",
-            name: "WezTerm",
-            path_names: &["wezterm"],
-            known_paths: Vec::new(),
-            default_args: &["start", "--cwd", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "gnome-terminal",
-            name: "GNOME Terminal",
-            path_names: &["gnome-terminal"],
-            known_paths: Vec::new(),
-            default_args: &["--working-directory={repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::Terminal,
-            preset_id: "konsole",
-            name: "Konsole",
-            path_names: &["konsole"],
-            known_paths: Vec::new(),
-            default_args: &["--workdir", "{repo}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "vscode-diff",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vec![PathBuf::from("/usr/bin/code")],
-            default_args: &["--diff", "{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "meld",
-            name: "Meld",
-            path_names: &["meld"],
-            known_paths: Vec::new(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "kdiff3",
-            name: "KDiff3",
-            path_names: &["kdiff3"],
-            known_paths: Vec::new(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::DiffTool,
-            preset_id: "bcompare",
-            name: "Beyond Compare",
-            path_names: &["bcompare"],
-            known_paths: Vec::new(),
-            default_args: &["{local}", "{remote}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "vscode-merge",
-            name: "Visual Studio Code",
-            path_names: &["code"],
-            known_paths: vec![PathBuf::from("/usr/bin/code")],
-            default_args: &["--merge", "{remote}", "{local}", "{base}", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "meld-merge",
-            name: "Meld",
-            path_names: &["meld"],
-            known_paths: Vec::new(),
-            default_args: &["{local}", "{base}", "{remote}", "--output", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "kdiff3-merge",
-            name: "KDiff3",
-            path_names: &["kdiff3"],
-            known_paths: Vec::new(),
-            default_args: &["{base}", "{local}", "{remote}", "-o", "{merged}"],
-        });
-        specs.push(ToolProbeSpec {
-            kind: ExternalToolKind::MergeTool,
-            preset_id: "bcompare-merge",
-            name: "Beyond Compare",
-            path_names: &["bcompare"],
-            known_paths: Vec::new(),
-            default_args: &["{local}", "{remote}", "{base}", "{merged}"],
-        });
-    }
-
-    specs
+    let repo_default = repo_keys
+        .iter()
+        .filter_map(|key| config.repo_defaults.get(key))
+        .filter_map(|defaults| default_slot(defaults, kind))
+        .find_map(find);
+    let chosen = repo_default
+        .or_else(|| default_slot(&config.defaults, kind).and_then(find))
+        .or_else(|| config.tools.iter().find(|tool| tool.kind == kind));
+    chosen.ok_or_else(|| {
+        AppError::new(
+            "external_tool_unconfigured",
+            format!(
+                "尚未配置{}，请在「设置 → 外部工具」中添加。",
+                kind_label(kind)
+            ),
+        )
+    })
 }
 
 /// 校验并规范化外部工具配置（保存至 `state.json` 前调用）。
+///
+/// 旧单槽位输入先迁移为 `tools + defaults`，返回值的旧槽位为空（写入新结构）。
 pub fn validate_external_tools_config(
     config: ExternalToolsConfig,
 ) -> Result<ExternalToolsConfig, AppError> {
+    let config = migrate_legacy_config(config);
     if config.tools.len() > MAX_CONFIGURED_TOOLS || config.repo_defaults.len() > MAX_REPO_DEFAULTS {
         return Err(invalid_config());
     }
@@ -765,33 +409,57 @@ pub fn validate_external_tools_config(
         }
         tools.push(tool);
     }
-    let known = |id: &Option<String>| id.as_ref().is_none_or(|id| ids.contains(id));
-    let check_defaults = |defaults: &ExternalToolDefaults| {
-        if [&defaults.editor, &defaults.terminal, &defaults.diff_tool, &defaults.merge_tool]
-            .into_iter()
-            .all(known)
-        {
-            Ok(())
+    // 默认项必须指向已配置且类别一致的工具；空字符串视为未指定。
+    let check_defaults = |defaults: ExternalToolDefaults| -> Result<ExternalToolDefaults, AppError> {
+        let defaults = normalize_defaults(defaults);
+        let ok = [
+            (ExternalToolKind::Editor, &defaults.editor),
+            (ExternalToolKind::Terminal, &defaults.terminal),
+            (ExternalToolKind::DiffTool, &defaults.diff_tool),
+            (ExternalToolKind::MergeTool, &defaults.merge_tool),
+        ]
+        .into_iter()
+        .all(|(kind, id)| {
+            id.as_ref()
+                .is_none_or(|id| tools.iter().any(|tool| &tool.id == id && tool.kind == kind))
+        });
+        if ok {
+            Ok(defaults)
         } else {
             Err(invalid_config())
         }
     };
-    check_defaults(&config.defaults)?;
-    for (repo, defaults) in &config.repo_defaults {
+    let defaults = check_defaults(config.defaults)?;
+    let mut repo_defaults = std::collections::BTreeMap::new();
+    for (repo, entry) in config.repo_defaults {
         if repo.is_empty() || repo.len() > MAX_PATH_LEN || repo.chars().any(char::is_control) {
             return Err(invalid_config());
         }
-        check_defaults(defaults)?;
+        let entry = check_defaults(entry)?;
+        if entry != ExternalToolDefaults::default() {
+            repo_defaults.insert(repo, entry);
+        }
     }
     Ok(ExternalToolsConfig {
-        editor: validate_tool_entry(config.editor)?,
-        terminal: validate_tool_entry(config.terminal)?,
-        diff_tool: validate_tool_entry(config.diff_tool)?,
-        merge_tool: validate_tool_entry(config.merge_tool)?,
         tools,
-        defaults: config.defaults,
-        repo_defaults: config.repo_defaults,
+        defaults,
+        repo_defaults,
+        ..ExternalToolsConfig::default()
     })
+}
+
+fn normalize_defaults(defaults: ExternalToolDefaults) -> ExternalToolDefaults {
+    let clean = |value: Option<String>| {
+        value
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    };
+    ExternalToolDefaults {
+        editor: clean(defaults.editor),
+        terminal: clean(defaults.terminal),
+        diff_tool: clean(defaults.diff_tool),
+        merge_tool: clean(defaults.merge_tool),
+    }
 }
 
 fn invalid_config() -> AppError {
@@ -951,7 +619,7 @@ fn validate_placeholders_in_arg(arg: &str) -> Result<(), AppError> {
                 return Err(AppError::new(
                     "external_tool_invalid_placeholder",
                     format!(
-                        "不允许的参数占位符 {token}；仅支持 {{repo}}、{{file}}、{{line}}、{{col}}、{{local}}、{{remote}}、{{base}}、{{merged}}。"
+                        "不允许的参数占位符 {token}；仅支持 {{repo}}、{{dir}}、{{file}}、{{line}}、{{col}}、{{local}}、{{remote}}、{{base}}、{{merged}}。"
                     ),
                 ));
             }
@@ -970,6 +638,8 @@ fn validate_placeholders_in_arg(arg: &str) -> Result<(), AppError> {
 
 struct PlaceholderValues {
     repo: String,
+    /// 启动目录：文件 → 所在目录，目录 → 自身，缺省 → 仓库根。
+    dir: String,
     file: Option<String>,
     line: Option<String>,
     col: Option<String>,
@@ -993,7 +663,7 @@ fn expand_args(
                     vec!["{repo}".to_string()]
                 }
             }
-            ExternalToolKind::Terminal => vec!["{repo}".to_string()],
+            ExternalToolKind::Terminal => vec!["{dir}".to_string()],
             ExternalToolKind::DiffTool => vec!["{local}".to_string(), "{remote}".to_string()],
             ExternalToolKind::MergeTool => vec![
                 "{local}".to_string(),
@@ -1018,9 +688,12 @@ fn expand_args(
         while idx < default_template.len() {
             let arg = &default_template[idx];
             if arg.contains("{file}") || arg.contains("{line}") || arg.contains("{col}") {
-                // 若前一项是专门配合文件定位的开关（如 --goto / -g / --line），一并移除。
+                // 若前一项是专门配合文件定位的开关（如 --goto / -g / --line / --column / /Edit），一并移除。
                 if filtered.last().is_some_and(|prev: &String| {
-                    matches!(prev.as_str(), "--goto" | "-g" | "--line")
+                    matches!(
+                        prev.as_str(),
+                        "--goto" | "-g" | "--line" | "--column" | "/Edit"
+                    )
                 }) {
                     filtered.pop();
                 }
@@ -1030,11 +703,11 @@ fn expand_args(
             filtered.push(arg.clone());
             idx += 1;
         }
-        if filtered.is_empty() {
-            vec!["{repo}".to_string()]
-        } else {
-            filtered
+        // 裁剪后不再携带任何占位符（如 `emacsclient -n`）时补上仓库路径，保证仍能打开仓库。
+        if !filtered.iter().any(|arg| arg.contains('{')) {
+            filtered.push("{repo}".to_string());
         }
+        filtered
     } else {
         default_template
     };
@@ -1061,6 +734,7 @@ fn expand_single_arg(template: &str, values: &PlaceholderValues) -> Result<Strin
         let token = &template[start..=end];
         let replacement = match token {
             "{repo}" => values.repo.as_str(),
+            "{dir}" => values.dir.as_str(),
             "{file}" => values.file.as_deref().ok_or_else(|| {
                 AppError::new(
                     "external_tool_missing_context",
@@ -1125,6 +799,32 @@ fn local_repo_root(path: &str) -> Result<PathBuf, AppError> {
 }
 
 fn resolve_inside(root: &Path, relative: &str) -> Result<(PathBuf, bool), AppError> {
+    let (existing, exact) = resolve_existing_inside(root, relative)?;
+    if exact {
+        Ok((existing, true))
+    } else {
+        Ok((root.join(safe_relative(relative)?), false))
+    }
+}
+
+/// R14：`{dir}` 启动目录。文件 → 所在目录，目录 → 自身，路径已不存在 → 最近的已存在上级，
+/// 缺省 → 仓库根；结果始终位于仓库内部。
+fn launch_dir(root: &Path, relative: Option<&str>) -> Result<PathBuf, AppError> {
+    let Some(relative) = relative else {
+        return Ok(root.to_path_buf());
+    };
+    let (existing, _) = resolve_existing_inside(root, relative)?;
+    if existing.is_dir() {
+        return Ok(existing);
+    }
+    match existing.parent() {
+        Some(parent) if parent.starts_with(root) => Ok(parent.to_path_buf()),
+        _ => Ok(root.to_path_buf()),
+    }
+}
+
+/// 返回仓库内最近的已存在路径（规范化）与是否精确命中；拒绝悬空符号链接与越界路径。
+fn resolve_existing_inside(root: &Path, relative: &str) -> Result<(PathBuf, bool), AppError> {
     let rel = safe_relative(relative)?;
     let mut candidate = root.join(&rel);
     let mut exact = true;
@@ -1150,11 +850,7 @@ fn resolve_inside(root: &Path, relative: &str) -> Result<(PathBuf, bool), AppErr
             "外部工具只能访问仓库内部路径，已拒绝越界路径。",
         ));
     }
-    if exact {
-        Ok((resolved, true))
-    } else {
-        Ok((root.join(rel), false))
-    }
+    Ok((resolved, exact))
 }
 
 fn validate_revision_token(rev: &str) -> Result<&str, AppError> {
@@ -1227,6 +923,15 @@ async fn read_git_blob_optional(
     }
 }
 
+/// 在后台线程等待子进程退出并回收，避免 Unix 僵尸进程；不影响工具本身的生命周期。
+fn reap_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("twiglane-ext-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 /// 在本地仓库以纯参数数组安全启动外部工具。
 pub async fn open_external_tool(
     backend: &Backend,
@@ -1234,20 +939,17 @@ pub async fn open_external_tool(
     request: ExternalToolLaunchRequest,
 ) -> Result<ExternalToolLaunchResult, AppError> {
     let root = local_repo_root(&request.repo_path)?;
-    let config = backend.store.snapshot().external_tools;
-    let entry = match request.kind {
-        ExternalToolKind::Editor => config.editor,
-        ExternalToolKind::Terminal => config.terminal,
-        ExternalToolKind::DiffTool => config.diff_tool,
-        ExternalToolKind::MergeTool => config.merge_tool,
-    };
-    if entry.executable.trim().is_empty() {
+    let config = migrate_legacy_config(backend.store.snapshot().external_tools);
+    let repo_keys = [repo_key(&root), request.repo_path.trim().to_string()];
+    let tool = resolve_launch_tool(&config, request.kind, request.tool_id.as_deref(), &repo_keys)?;
+    if tool.executable.trim().is_empty() {
         return Err(AppError::new(
             "external_tool_unconfigured",
             "尚未配置该外部工具，请在「设置 → 外部工具」中选择可执行文件。",
         ));
     }
-    let executable = validate_executable_path(&entry.executable)?;
+    let executable = validate_executable_path(&tool.executable)?;
+    let template = tool.args.clone();
 
     let relative = request
         .relative_path
@@ -1257,6 +959,7 @@ pub async fn open_external_tool(
 
     let mut values = PlaceholderValues {
         repo: root.display().to_string(),
+        dir: launch_dir(&root, relative)?.display().to_string(),
         file: None,
         line: request.line.map(|n| n.max(1).to_string()),
         col: request.col.map(|n| n.max(1).to_string()),
@@ -1383,10 +1086,16 @@ pub async fn open_external_tool(
         }
     }
 
-    let expanded_args = expand_args(request.kind, &entry.args, &values)?;
-    Command::new(&executable)
+    let expanded_args = expand_args(request.kind, &template, &values)?;
+    // 终端在所选目录启动；其余工具仍以仓库根为工作目录。
+    let working_dir = if request.kind == ExternalToolKind::Terminal {
+        PathBuf::from(&values.dir)
+    } else {
+        root.clone()
+    };
+    let child = Command::new(&executable)
         .args(&expanded_args)
-        .current_dir(&root)
+        .current_dir(&working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1400,6 +1109,7 @@ pub async fn open_external_tool(
                 ),
             )
         })?;
+    reap_in_background(child);
 
     Ok(ExternalToolLaunchResult {
         kind: request.kind,
@@ -1480,7 +1190,11 @@ mod tests {
             ..Default::default()
         })
         .expect("valid config");
-        assert_eq!(valid.editor.preset_id.as_deref(), Some("custom"));
+        // 旧单槽位输入保存为新结构
+        assert_eq!(valid.editor, ExternalToolEntry::default());
+        assert_eq!(valid.tools.len(), 1);
+        assert_eq!(valid.tools[0].preset_id.as_deref(), Some("custom"));
+        assert_eq!(valid.defaults.editor.as_deref(), Some("legacy-editor"));
 
         let bad_placeholder = validate_external_tools_config(ExternalToolsConfig {
             editor: ExternalToolEntry {
@@ -1705,6 +1419,530 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
         temps.clear();
         assert!(!local_temp.exists());
         assert!(!remote_temp.exists());
+    }
+
+    fn tool(id: &str, kind: ExternalToolKind, executable: &str, args: &[&str]) -> ConfiguredExternalTool {
+        ConfiguredExternalTool {
+            id: id.into(),
+            kind,
+            preset_id: None,
+            name: id.into(),
+            executable: executable.into(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            version: None,
+        }
+    }
+
+    fn values(file: Option<&str>) -> PlaceholderValues {
+        PlaceholderValues {
+            repo: "/repo".into(),
+            dir: "/repo/sub".into(),
+            file: file.map(str::to_string),
+            line: Some("7".into()),
+            col: Some("3".into()),
+            local: None,
+            remote: None,
+            base: None,
+            merged: None,
+        }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn legacy_slots_migrate_to_tools_and_defaults() {
+        let legacy = ExternalToolsConfig {
+            editor: ExternalToolEntry {
+                preset_id: Some("vscode".into()),
+                executable: "/opt/code/code".into(),
+                args: strings(&["{repo}"]),
+            },
+            terminal: ExternalToolEntry {
+                preset_id: Some("nvim".into()),
+                executable: "/usr/bin/nvim".into(),
+                args: Vec::new(),
+            },
+            diff_tool: ExternalToolEntry {
+                preset_id: None,
+                executable: "/usr/local/bin/my-diff".into(),
+                args: strings(&["{local}", "{remote}"]),
+            },
+            // 只有参数、没有可执行文件的槽位视为未配置
+            merge_tool: ExternalToolEntry {
+                preset_id: None,
+                executable: "  ".into(),
+                args: strings(&["{merged}"]),
+            },
+            ..Default::default()
+        };
+        let migrated = migrate_legacy_config(legacy);
+        assert_eq!(migrated.editor, ExternalToolEntry::default());
+        assert_eq!(migrated.terminal, ExternalToolEntry::default());
+        assert_eq!(migrated.diff_tool, ExternalToolEntry::default());
+        assert_eq!(migrated.merge_tool, ExternalToolEntry::default());
+        let summary: Vec<(&str, ExternalToolKind, &str, Option<&str>)> = migrated
+            .tools
+            .iter()
+            .map(|tool| (tool.id.as_str(), tool.kind, tool.name.as_str(), tool.preset_id.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("legacy-editor", ExternalToolKind::Editor, "Visual Studio Code", Some("vscode")),
+                ("legacy-terminal", ExternalToolKind::Terminal, "Neovim", Some("nvim")),
+                ("legacy-diff-tool", ExternalToolKind::DiffTool, "my-diff", None),
+            ]
+        );
+        assert_eq!(migrated.tools[0].args, strings(&["{repo}"]));
+        assert_eq!(migrated.defaults.editor.as_deref(), Some("legacy-editor"));
+        assert_eq!(migrated.defaults.terminal.as_deref(), Some("legacy-terminal"));
+        assert_eq!(migrated.defaults.diff_tool.as_deref(), Some("legacy-diff-tool"));
+        assert_eq!(migrated.defaults.merge_tool, None);
+        // 幂等
+        assert_eq!(migrate_legacy_config(migrated.clone()), migrated);
+
+        // 已有新结构时旧槽位只被清空，不再迁移
+        let mixed = migrate_legacy_config(ExternalToolsConfig {
+            editor: ExternalToolEntry {
+                preset_id: None,
+                executable: "/old/editor".into(),
+                args: Vec::new(),
+            },
+            tools: vec![tool("zed", ExternalToolKind::Editor, "/usr/bin/zed", &[])],
+            ..Default::default()
+        });
+        assert_eq!(mixed.tools.len(), 1);
+        assert_eq!(mixed.tools[0].id, "zed");
+        assert_eq!(mixed.editor, ExternalToolEntry::default());
+        assert_eq!(mixed.defaults, ExternalToolDefaults::default());
+    }
+
+    #[test]
+    fn validation_saves_new_structure_and_checks_default_kinds() {
+        let node = find_node_executable().display().to_string();
+        let saved = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![
+                tool("ed", ExternalToolKind::Editor, &node, &["{file}"]),
+                tool("term", ExternalToolKind::Terminal, &node, &["{dir}"]),
+            ],
+            defaults: ExternalToolDefaults {
+                editor: Some(" ed ".into()),
+                terminal: Some(String::new()),
+                ..Default::default()
+            },
+            repo_defaults: [
+                (
+                    "/repo/a".to_string(),
+                    ExternalToolDefaults {
+                        terminal: Some("term".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "/repo/empty".to_string(),
+                    ExternalToolDefaults {
+                        editor: Some("  ".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .expect("valid multi-tool config");
+        assert_eq!(saved.defaults.editor.as_deref(), Some("ed"));
+        assert_eq!(saved.defaults.terminal, None);
+        assert_eq!(saved.repo_defaults.len(), 1);
+        assert_eq!(saved.repo_defaults["/repo/a"].terminal.as_deref(), Some("term"));
+
+        // 默认项类别不符 / 悬空 / 重复 id 均拒绝
+        let wrong_kind = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![tool("ed", ExternalToolKind::Editor, &node, &[])],
+            defaults: ExternalToolDefaults {
+                terminal: Some("ed".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(wrong_kind.code, "external_tool_invalid_config");
+        let dangling = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![tool("ed", ExternalToolKind::Editor, &node, &[])],
+            repo_defaults: [(
+                "/repo".to_string(),
+                ExternalToolDefaults {
+                    editor: Some("gone".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(dangling.code, "external_tool_invalid_config");
+        let duplicate = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![
+                tool("ed", ExternalToolKind::Editor, &node, &[]),
+                tool("ed", ExternalToolKind::Terminal, &node, &[]),
+            ],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(duplicate.code, "external_tool_invalid_config");
+        // 新结构同样拒绝脚本 / 非法占位符
+        let bad = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![tool("ed", ExternalToolKind::Editor, &node, &["{cwd}"])],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(bad.code, "external_tool_invalid_placeholder");
+    }
+
+    #[test]
+    fn launch_tool_resolution_prefers_tool_id_then_repo_then_global() {
+        let config = ExternalToolsConfig {
+            tools: vec![
+                tool("first", ExternalToolKind::Editor, "/a", &[]),
+                tool("global", ExternalToolKind::Editor, "/b", &[]),
+                tool("repo", ExternalToolKind::Editor, "/c", &[]),
+                tool("picked", ExternalToolKind::Editor, "/d", &[]),
+                tool("term", ExternalToolKind::Terminal, "/e", &[]),
+            ],
+            defaults: ExternalToolDefaults {
+                editor: Some("global".into()),
+                ..Default::default()
+            },
+            repo_defaults: [
+                (
+                    "/repo/x".to_string(),
+                    ExternalToolDefaults {
+                        editor: Some("repo".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "/repo/dangling".to_string(),
+                    ExternalToolDefaults {
+                        editor: Some("term".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let keys = |key: &str| vec![key.to_string()];
+        let pick = |tool_id: Option<&str>, repo: &str| {
+            resolve_launch_tool(&config, ExternalToolKind::Editor, tool_id, &keys(repo))
+                .map(|tool| tool.id.clone())
+        };
+        assert_eq!(pick(Some("picked"), "/repo/x").unwrap(), "picked");
+        assert_eq!(pick(None, "/repo/x").unwrap(), "repo");
+        assert_eq!(pick(Some("  "), "/repo/x").unwrap(), "repo");
+        assert_eq!(pick(None, "/repo/other").unwrap(), "global");
+        // 仓库默认指向其他类别的工具时回落到全局默认
+        assert_eq!(pick(None, "/repo/dangling").unwrap(), "global");
+        // 显式指定不存在或类别不符的工具时报错，不静默换用
+        assert_eq!(pick(Some("missing"), "/repo/x").unwrap_err().code, "external_tool_unconfigured");
+        assert_eq!(pick(Some("term"), "/repo/x").unwrap_err().code, "external_tool_unconfigured");
+        // 无默认时取该类别首个工具；类别无工具时未配置
+        let no_defaults = ExternalToolsConfig {
+            tools: config.tools.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_launch_tool(&no_defaults, ExternalToolKind::Editor, None, &[]).unwrap().id,
+            "first"
+        );
+        assert_eq!(
+            resolve_launch_tool(&no_defaults, ExternalToolKind::DiffTool, None, &[])
+                .unwrap_err()
+                .code,
+            "external_tool_unconfigured"
+        );
+    }
+
+    #[test]
+    fn expands_dir_and_trims_file_arguments_for_new_presets() {
+        let jb = strings(jetbrains::EDITOR_ARGS);
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &jb, &values(Some("/repo/a.rs"))).unwrap(),
+            strings(&["/repo", "--line", "7", "--column", "3", "/repo/a.rs"])
+        );
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &jb, &values(None)).unwrap(),
+            strings(&["/repo"])
+        );
+        let emacs = strings(&["-n", "+{line}:{col}", "{file}"]);
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &emacs, &values(None)).unwrap(),
+            strings(&["-n", "/repo"])
+        );
+        let vs = strings(&["/Edit", "{file}"]);
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &vs, &values(None)).unwrap(),
+            strings(&["/repo"])
+        );
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &vs, &values(Some("/repo/a.cs"))).unwrap(),
+            strings(&["/Edit", "/repo/a.cs"])
+        );
+        let npp = strings(&["-n{line}", "-c{col}", "{file}"]);
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &npp, &values(Some("/repo/a.txt"))).unwrap(),
+            strings(&["-n7", "-c3", "/repo/a.txt"])
+        );
+        assert_eq!(
+            expand_args(ExternalToolKind::Editor, &npp, &values(None)).unwrap(),
+            strings(&["/repo"])
+        );
+        // {dir}：终端预设与缺省模板
+        assert_eq!(
+            expand_args(ExternalToolKind::Terminal, &strings(&["--cd={dir}"]), &values(None)).unwrap(),
+            strings(&["--cd=/repo/sub"])
+        );
+        assert_eq!(
+            expand_args(ExternalToolKind::Terminal, &[], &values(None)).unwrap(),
+            strings(&["/repo/sub"])
+        );
+        // 旧自定义参数中的 {repo} 语义不变
+        assert_eq!(
+            expand_args(ExternalToolKind::Terminal, &strings(&["-d", "{repo}"]), &values(None)).unwrap(),
+            strings(&["-d", "/repo"])
+        );
+        validate_placeholders_in_arg("--working-directory={dir}").unwrap();
+        // JetBrains diff / merge 子命令
+        let mut diff_values = values(None);
+        diff_values.local = Some("/t/l".into());
+        diff_values.remote = Some("/t/r".into());
+        diff_values.base = Some("/t/b".into());
+        diff_values.merged = Some("/repo/m".into());
+        assert_eq!(
+            expand_args(ExternalToolKind::DiffTool, &strings(jetbrains::DIFF_ARGS), &diff_values).unwrap(),
+            strings(&["diff", "/t/l", "/t/r"])
+        );
+        assert_eq!(
+            expand_args(ExternalToolKind::MergeTool, &strings(jetbrains::MERGE_ARGS), &diff_values).unwrap(),
+            strings(&["merge", "/t/l", "/t/r", "/t/b", "/repo/m"])
+        );
+    }
+
+    #[test]
+    fn launch_dir_resolves_file_parent_directory_and_missing_paths() {
+        let fixture = crate::test_support::git_fixture("external-tools-dir");
+        let repo = fixture.repo("repo");
+        fs::create_dir_all(repo.join("src").join("deep")).unwrap();
+        fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        let root = canonical_existing(&repo).unwrap();
+        assert_eq!(launch_dir(&root, None).unwrap(), root);
+        assert_eq!(launch_dir(&root, Some("src/main.rs")).unwrap(), root.join("src"));
+        assert_eq!(launch_dir(&root, Some("src/deep")).unwrap(), root.join("src").join("deep"));
+        assert_eq!(launch_dir(&root, Some("src/gone/file.txt")).unwrap(), root.join("src"));
+        assert_eq!(launch_dir(&root, Some("top.txt")).unwrap(), root);
+        assert_eq!(launch_dir(&root, Some("../escape")).unwrap_err().code, "invalid_path");
+    }
+
+    #[test]
+    fn detection_skips_fallback_presets_and_requires_markers() {
+        let tmp = crate::test_support::TempDir::new("ext-detect-specs");
+        let node = find_node_executable();
+        let missing = tmp.path().join("missing-app");
+        let specs = vec![
+            presets::ToolProbeSpec {
+                kind: ExternalToolKind::Editor,
+                preset_id: "emacsclient",
+                name: "Emacs (emacsclient)",
+                path_names: &[],
+                // canonicalize / 可执行检查失败的候选被跳过，继续尝试后续候选
+                known_paths: vec![tmp.path().join("nope.exe"), node.clone()],
+                default_args: &["{file}"],
+                script_shims: &[],
+                requires_any: Vec::new(),
+                unless_preset: None,
+            },
+            presets::ToolProbeSpec {
+                kind: ExternalToolKind::Editor,
+                preset_id: "emacs",
+                name: "Emacs",
+                path_names: &[],
+                known_paths: vec![node.clone()],
+                default_args: &["{file}"],
+                script_shims: &[],
+                requires_any: Vec::new(),
+                unless_preset: Some("emacsclient"),
+            },
+            presets::ToolProbeSpec {
+                kind: ExternalToolKind::Terminal,
+                preset_id: "iterm2",
+                name: "iTerm2",
+                path_names: &[],
+                known_paths: vec![node.clone()],
+                default_args: &["{dir}"],
+                script_shims: &[],
+                requires_any: vec![missing],
+                unless_preset: None,
+            },
+        ];
+        let found = detect_from_specs(specs, &[]);
+        let ids: Vec<&str> = found.iter().map(|tool| tool.preset_id.as_str()).collect();
+        assert_eq!(ids, vec!["emacsclient"]);
+        assert_eq!(found[0].executable, node.display().to_string());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_cmd_shim_resolves_real_executable_without_running_it() {
+        let tmp = crate::test_support::TempDir::new("ext-shim-probe");
+        let install = tmp.path().join("Microsoft VS Code");
+        let bin = install.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let marker = tmp.path().join("ran.txt");
+        fs::write(
+            bin.join("code.cmd"),
+            format!("@echo off\r\necho ran > \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        fs::copy(find_node_executable(), install.join("Code.exe")).unwrap();
+        let spec = presets::ToolProbeSpec {
+            kind: ExternalToolKind::Editor,
+            preset_id: "vscode",
+            name: "Visual Studio Code",
+            path_names: &["Code.exe"],
+            known_paths: Vec::new(),
+            default_args: &["{repo}"],
+            script_shims: &[("code.cmd", "Code.exe")],
+            requires_any: Vec::new(),
+            unless_preset: None,
+        };
+        let found = probe_spec(&spec, std::slice::from_ref(&bin)).expect("shim resolved");
+        assert_eq!(found, dunce::canonicalize(install.join("Code.exe")).unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn launches_selected_tool_and_terminal_in_dir() {
+        let fixture = crate::test_support::git_fixture("external-tools-multi");
+        let repo = fixture.repo("multi repo");
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        fs::create_dir_all(repo.join("pkg").join("inner")).unwrap();
+        fs::write(repo.join("pkg").join("inner").join("lib.txt"), "x\n").unwrap();
+
+        let node = find_node_executable().display().to_string();
+        let script = fixture.path().join("double.js");
+        fs::write(
+            &script,
+            r#"
+const fs = require("node:fs");
+fs.writeFileSync(process.argv[2], JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(3) }));
+"#,
+        )
+        .unwrap();
+        let report = |name: &str| fixture.path().join(name);
+        let script_s = script.display().to_string();
+        let backend = fixture.backend();
+        let root = canonical_existing(&repo).unwrap();
+        let config = validate_external_tools_config(ExternalToolsConfig {
+            tools: vec![
+                tool(
+                    "ed-global",
+                    ExternalToolKind::Editor,
+                    &node,
+                    &[&script_s, &report("global.json").display().to_string(), "{repo}"],
+                ),
+                tool(
+                    "ed-repo",
+                    ExternalToolKind::Editor,
+                    &node,
+                    &[&script_s, &report("repo.json").display().to_string(), "{repo}"],
+                ),
+                tool(
+                    "ed-picked",
+                    ExternalToolKind::Editor,
+                    &node,
+                    &[&script_s, &report("picked.json").display().to_string(), "{repo}"],
+                ),
+                tool(
+                    "term",
+                    ExternalToolKind::Terminal,
+                    &node,
+                    &[&script_s, &report("term.json").display().to_string(), "{dir}"],
+                ),
+            ],
+            defaults: ExternalToolDefaults {
+                editor: Some("ed-global".into()),
+                ..Default::default()
+            },
+            repo_defaults: [(
+                repo_key(&root),
+                ExternalToolDefaults {
+                    editor: Some("ed-repo".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        backend.store.set_external_tools(config).unwrap();
+        let temps = ExternalDiffTemps::default();
+        let request = |kind: ExternalToolKind, tool_id: Option<&str>, rel: Option<&str>| ExternalToolLaunchRequest {
+            kind,
+            repo_path: repo_key(&root),
+            tool_id: tool_id.map(str::to_string),
+            relative_path: rel.map(str::to_string),
+            original_path: None,
+            line: None,
+            col: None,
+            staged: None,
+            old_rev: None,
+            new_rev: None,
+        };
+
+        // 仓库默认优先于全局默认
+        let launched = open_external_tool(&backend, &temps, request(ExternalToolKind::Editor, None, None))
+            .await
+            .unwrap();
+        assert_eq!(launched.launched_args.last().unwrap(), &root.display().to_string());
+        wait_for_file(&report("repo.json"));
+        assert!(!report("global.json").exists());
+
+        // 显式 toolId 优先
+        open_external_tool(&backend, &temps, request(ExternalToolKind::Editor, Some("ed-picked"), None))
+            .await
+            .unwrap();
+        wait_for_file(&report("picked.json"));
+
+        // 终端：{dir} 为文件所在目录，工作目录同为该目录
+        let pkg_inner = root.join("pkg").join("inner");
+        let term = open_external_tool(
+            &backend,
+            &temps,
+            request(ExternalToolKind::Terminal, None, Some("pkg/inner/lib.txt")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(term.launched_args.last().unwrap(), &pkg_inner.display().to_string());
+        let term_json: serde_json::Value = serde_json::from_str(&wait_for_file(&report("term.json"))).unwrap();
+        assert_eq!(
+            dunce::canonicalize(term_json["cwd"].as_str().unwrap()).unwrap(),
+            pkg_inner
+        );
+        assert_eq!(
+            term_json["args"].as_array().unwrap().last().unwrap().as_str().unwrap(),
+            pkg_inner.display().to_string()
+        );
+
+        // 未配置类别
+        let err = open_external_tool(&backend, &temps, request(ExternalToolKind::MergeTool, None, Some("x")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "external_tool_unconfigured");
     }
 
     #[cfg(unix)]

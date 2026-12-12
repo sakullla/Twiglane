@@ -887,8 +887,18 @@ where
             ),
         ));
     }
+    // R17：同一写锁内、反向应用之前备份该文件；备份失败则不放弃。
+    let targets = [crate::git::discard_backup::BackupTarget::new(relative, false)];
+    let pending = match crate::git::discard_backup::begin_in_guard(
+        &mut guard, &git.path, &root, &targets,
+    )
+    .await
+    {
+        Ok(pending) => pending,
+        Err(error) => return Err(finish_error(guard, error)),
+    };
     let (apply_program, apply_args) = apply_worktree_command(&git.path, &root, true, false);
-    let applied = match guard
+    let applied = guard
         .run(CommandSpec {
             program: apply_program,
             args: apply_args,
@@ -897,8 +907,10 @@ where
             output_limit: None,
             writes: true,
         })
-        .await
-    {
+        .await;
+    // 无论成功与否都记下放弃后的状态；未改动时清单会被删除。
+    let _ = crate::git::discard_backup::finish_in_guard(&mut guard, &git.path, &root, pending).await;
+    let applied = match applied {
         Ok(applied) => applied,
         Err(error) => return Err(finish_error(guard, error)),
     };

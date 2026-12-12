@@ -523,9 +523,12 @@ pub async fn discard_changes(
     let root = repo_root(path)?;
     let git = require_git(backend).await?;
     let snapshot = read_status(backend, &root, generation, request_id).await?;
-    let plan = discard_plan(&snapshot, paths)
+    let mut plan = discard_plan(&snapshot, paths)
         .map_err(|error| attach_generation(error, snapshot.generation))?;
     if !confirm {
+        let backup_skipped =
+            crate::git::discard_backup::preview_skipped(&root, &backup_targets(&plan));
+        mark_unbacked(&mut plan, &backup_skipped);
         return Ok(DiscardResult {
             generation: snapshot.generation,
             wrote: false,
@@ -533,7 +536,7 @@ pub async fn discard_changes(
             boundary: discard_boundary(),
             snapshot,
             backup_id: None,
-            backup_skipped: Vec::new(),
+            backup_skipped,
         });
     }
     ensure_no_index_lock(&root)?;
@@ -543,7 +546,9 @@ pub async fn discard_changes(
     let mut guard = write_lock(backend, &root, snapshot.generation, internal_request_id()).await?;
     let outcome = discard_in_guard(&mut guard, backend, &git.path, &root, paths).await;
     let generation = guard.finish();
-    let files = outcome.map_err(|error| attach_generation(error, generation))?;
+    let (mut files, backup_id, backup_skipped) =
+        outcome.map_err(|error| attach_generation(error, generation))?;
+    mark_unbacked(&mut files, &backup_skipped);
     let snapshot = settle_read!(backend, &root, generation, |current| read_status(
         backend,
         &root,
@@ -557,9 +562,39 @@ pub async fn discard_changes(
         files,
         boundary: discard_boundary(),
         snapshot,
-        backup_id: None,
-        backup_skipped: Vec::new(),
+        backup_id,
+        backup_skipped,
     })
+}
+
+/// 放弃计划涉及的全部路径（重命名含原路径），用于 R17 备份。
+fn backup_targets(plan: &[DiscardFilePlan]) -> Vec<crate::git::discard_backup::BackupTarget> {
+    use crate::git::discard_backup::BackupTarget;
+    let mut targets = Vec::new();
+    for item in plan {
+        targets.push(BackupTarget::new(&item.path, item.untracked));
+        if let Some(original) = &item.original_path {
+            targets.push(BackupTarget::new(original, false));
+        }
+    }
+    targets
+}
+
+/// 不会备份的文件改写恢复说明，确认弹窗里不承诺能找回。
+fn mark_unbacked(plan: &mut [DiscardFilePlan], skipped: &[String]) {
+    for item in plan {
+        let unbacked = skipped.iter().any(|path| {
+            path == &item.path || item.original_path.as_deref() == Some(path.as_str())
+        });
+        if unbacked {
+            item.recovery = if item.untracked {
+                "文件过大或不是普通文件，不会备份。删除后不能通过 Git 或本应用恢复。"
+            } else {
+                "文件过大或不是普通文件，不会备份。放弃后 Git 不保留这份未提交内容，本应用也不能恢复。"
+            }
+            .to_string();
+        }
+    }
 }
 
 fn preview_from(
@@ -3554,7 +3589,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
     let (impact, recovery) = if file.untracked {
         (
             "这是未跟踪文件。确认后会删除该文件。".to_string(),
-            "删除后不能通过 Git 恢复，本应用也不能撤销这次放弃。".to_string(),
+            "删除后不能通过 Git 恢复；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
         )
     } else if let Some(original) = &original_path {
         (
@@ -3562,7 +3597,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
                 "这是重命名：{original} → {}。确认后原路径和新路径都会回到当前提交。",
                 file.path
             ),
-            "放弃后 Git 不保留这份未提交内容，本应用不能撤销这次放弃。".to_string(),
+            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
         )
     } else {
         let staged = file.staged != ChangeKind::None;
@@ -3575,7 +3610,7 @@ fn discard_file(file: &FileChange) -> DiscardFilePlan {
         };
         (
             impact.to_string(),
-            "放弃后 Git 不保留这份未提交内容，本应用不能撤销这次放弃。".to_string(),
+            "放弃后 Git 不保留这份未提交内容；放弃前会先备份，7 天内可在「最近放弃」中恢复。".to_string(),
         )
     };
     DiscardFilePlan {
@@ -3608,7 +3643,7 @@ async fn discard_in_guard(
     git: &Path,
     root: &Path,
     paths: &[String],
-) -> Result<Vec<DiscardFilePlan>, AppError> {
+) -> Result<(Vec<DiscardFilePlan>, Option<String>, Vec<String>), AppError> {
     let snapshot = status_in_guard(guard, backend, git, root).await?;
     let operation = operation_in_guard(guard, git, root, &snapshot).await?;
     if operation == "merge"
@@ -3625,10 +3660,28 @@ async fn discard_in_guard(
     }
     let plan = discard_plan(&snapshot, paths)?;
     let (tracked, untracked) = restore_targets(&snapshot, &plan)?;
+    // R17：同一写锁内、任何改写之前备份；备份失败则不放弃。
+    let pending =
+        crate::git::discard_backup::begin_in_guard(guard, git, root, &backup_targets(&plan)).await?;
+    let skipped = pending.skipped().to_vec();
+    let outcome = discard_writes_in_guard(guard, git, root, &tracked, &untracked).await;
+    // 无论成功与否都记下放弃后的状态：中途失败时已改写的路径仍可恢复。
+    let backup_id = crate::git::discard_backup::finish_in_guard(guard, git, root, pending).await;
+    outcome?;
+    Ok((plan, backup_id, skipped))
+}
+
+async fn discard_writes_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    git: &Path,
+    root: &Path,
+    tracked: &[PathBuf],
+    untracked: &[PathBuf],
+) -> Result<(), AppError> {
     if !tracked.is_empty() {
         let output = run_spec(
             guard,
-            restore_worktree_command(git, root, &tracked),
+            restore_worktree_command(git, root, tracked),
             true,
             false,
         )
@@ -3640,7 +3693,7 @@ async fn discard_in_guard(
     if !untracked.is_empty() {
         let output = run_spec(
             guard,
-            clean_files_command(git, root, &untracked),
+            clean_files_command(git, root, untracked),
             true,
             false,
         )
@@ -3654,9 +3707,9 @@ async fn discard_in_guard(
         }
     }
     if !tracked.is_empty() {
-        ensure_matches_head(guard, git, root, &tracked).await?;
+        ensure_matches_head(guard, git, root, tracked).await?;
     }
-    Ok(plan)
+    Ok(())
 }
 
 fn restore_targets(
@@ -8012,7 +8065,7 @@ mod tests {
             .unwrap();
         assert!(staged.impact.contains("暂存区"));
         assert!(staged.impact.contains("未暂存"));
-        assert!(staged.recovery.contains("不能撤销"));
+        assert!(staged.recovery.contains("最近放弃"));
         let extra = preview
             .files
             .iter()

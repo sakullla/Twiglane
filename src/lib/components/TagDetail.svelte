@@ -4,19 +4,25 @@
   import { normalizeError } from "../errors";
   import { commitFileLabel, commitLineStat, commitLineTotals, formatAuthoredAt, shortOid } from "../history";
   import {
+    changelogClipboardBlockedReason,
     formatChangelogMarkdown,
     groupCommitsByType,
     isMergeCommitSummary,
     isRedundantTagNote,
     parseTagIdentity,
     tagKind,
+    type CommitTypeGroup,
+    type TagVerifyView,
   } from "../tags";
   import type { AppFailure, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord, TagSortOrder } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
+  import { tooltip } from "../actions/tooltip";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
   import Popover from "./Popover.svelte";
+  import VirtualList from "./VirtualList.svelte";
+  import ChangelogExportDialog, { changelogJobId } from "./tags/ChangelogExportDialog.svelte";
 
   /** 标签相对远程的显示状态，由 TagManager 算好传入。 */
   export interface TagStatusView {
@@ -56,6 +62,13 @@
     onCopyChangelog?: (markdown: string, label: string) => void;
     /** 「⋯」：与右键菜单同一份条目（含危险操作）。 */
     onMore: (anchor: HTMLElement) => void;
+    /** R1「检出 / 新建…」：检出标签、基于标签新建分支或工作区的菜单。 */
+    onRefMenu?: (anchor: HTMLElement) => void;
+    /** R5 签名显示：未验证前为中性「已签名」，验证后为有效 / 无效 / 无法验证。 */
+    verification?: TagVerifyView | null;
+    verifying?: boolean;
+    onVerify?: () => void;
+    onNotice?: (message: string) => void;
   }
 
   let {
@@ -80,9 +93,16 @@
     onCopyOid,
     onCopyChangelog,
     onMore,
+    onRefMenu,
+    verification = null,
+    verifying = false,
+    onVerify,
+    onNotice,
   }: Props = $props();
 
   const NOTE_FOLD_LINES = 6;
+  /** 区间文件每页条数（后端单页上限 2000）。 */
+  const FILE_PAGE_SIZE = 1000;
 
   interface RangeData {
     key: string;
@@ -139,7 +159,25 @@
   let loadingMore = $state(false);
   let rangeToken = 0;
 
-  let files = $state.raw<{ key: string; identity: string; list: CommitFileChange[] } | null>(null);
+  /**
+   * 区间文件：分页读取（compareFilesPage），total 为全部文件数，统计只覆盖已加载页（partial）。
+   * 旧后端 / 旧远端组件没有分页接口时回落 compareFiles 一次读完。
+   */
+  let files = $state.raw<{
+    key: string;
+    identity: string;
+    list: CommitFileChange[];
+    total: number;
+    hasMore: boolean;
+    paged: boolean;
+    renameDetection: boolean;
+  } | null>(null);
+  let filesLoadingMore = $state(false);
+  /** 用户滚动过列表之后才按「接近底部」自动加载下一页；初次显示不连环翻页。 */
+  let commitsAutoLoad = $state(false);
+  let filesAutoLoad = $state(false);
+  let exportOpen = $state(false);
+  let fullCopy = $state<{ jobId: string } | null>(null);
   let filesError = $state<{ key: string; failure: AppFailure } | null>(null);
   let filesPending = $state<string | null>(null);
   let filesToken = 0;
@@ -262,14 +300,48 @@
     }, 1500);
   }
 
-  function handleCopyChangelog() {
-    if (!visibleCommits.length) return;
-    const title = effectiveBase ? `${tag.name}（自 ${effectiveBase.name} 以来）` : `${tag.name}（自仓库起点）`;
-    const markdown = formatChangelogMarkdown(visibleCommits, title, commitView === "grouped");
-    if (onCopyChangelog) {
-      onCopyChangelog(markdown, tag.name);
+  /**
+   * 复制日志：区间已全部加载时就地生成；还有未加载的提交时交给后端生成完整日志（不再静默截断），
+   * 超过剪贴板上限时按钮不可用并提示改为导出文件。
+   */
+  async function handleCopyChangelog() {
+    if (!visibleCommits.length || copyBlockedReason || fullCopy) return;
+    if (currentRange?.hasMore) {
+      const jobId = changelogJobId();
+      fullCopy = { jobId };
+      try {
+        const result = await api.tagChangelogExport(
+          opened.summary.path,
+          baseOid,
+          headOid,
+          { grouping: commitView === "grouped" ? "conventional" : "time", includeMerges: !hideMerges, format: "markdown" },
+          { kind: "clipboard" },
+          jobId,
+          () => {},
+          opened.generation,
+          nextId(),
+        );
+        await navigator.clipboard.writeText(result.content ?? "");
+        onNotice?.(`已复制 ${tag.name} 的完整变更日志（${result.written} 个提交）`);
+      } catch (error) {
+        const failure = normalizeError(error);
+        onNotice?.(
+          failure.code === "clipboard_too_large"
+            ? "变更日志超过剪贴板上限，请用「导出…」保存为文件。"
+            : `没有复制变更日志：${failure.message}`,
+        );
+        return;
+      } finally {
+        fullCopy = null;
+      }
     } else {
-      void navigator.clipboard?.writeText(markdown);
+      const title = effectiveBase ? `${tag.name}（自 ${effectiveBase.name} 以来）` : `${tag.name}（自仓库起点）`;
+      const markdown = formatChangelogMarkdown(visibleCommits, title, commitView === "grouped");
+      if (onCopyChangelog) {
+        onCopyChangelog(markdown, tag.name);
+      } else {
+        void navigator.clipboard?.writeText(markdown);
+      }
     }
     changelogCopied = true;
     if (changelogCopyTimer) clearTimeout(changelogCopyTimer);
@@ -308,6 +380,24 @@
     return currentRange.commits.filter((commit) => !isMergeCommitSummary(commit.summary));
   });
   let groupedCommits = $derived(commitView === "grouped" ? groupCommitsByType(visibleCommits) : []);
+  /** 虚拟列表的行：分组视图把组头与提交摊平成一列。 */
+  type CommitItem = { kind: "head"; group: CommitTypeGroup } | { kind: "commit"; commit: HistoryCommit };
+  let commitItems = $derived.by<CommitItem[]>(() => {
+    if (commitView !== "grouped") return visibleCommits.map((commit) => ({ kind: "commit", commit }));
+    const items: CommitItem[] = [];
+    for (const group of groupedCommits) {
+      items.push({ kind: "head", group });
+      for (const commit of group.commits) items.push({ kind: "commit", commit });
+    }
+    return items;
+  });
+  /** 已加载的提交不足区间总数时，就地复制会截断：改由后端生成完整日志，超过剪贴板上限则不可用。 */
+  let copyBlockedReason = $derived.by(() => {
+    if (!currentRange || visibleCommits.length === 0) return "没有可复制的提交";
+    if (!currentRange.hasMore) return null;
+    const blocked = changelogClipboardBlockedReason(currentRange.total);
+    return blocked ? `${blocked}（用「导出…」）` : null;
+  });
 
   // 切换标签（端点变化）时立即清空旧数据；只有 HEAD 变化时保留旧区间并重读。
   $effect(() => {
@@ -322,6 +412,9 @@
       rangePending = null;
       filesPending = null;
       loadingMore = false;
+      filesLoadingMore = false;
+      commitsAutoLoad = false;
+      filesAutoLoad = false;
       noteExpanded = false;
     });
   });
@@ -358,6 +451,9 @@
       if (token !== rangeToken || key !== rangeKey) return;
       // 追加页必须接在同一 key 的首页之后；否则丢弃，不把它当首页替换进去。
       if (offset > 0 && (!range || range.key !== key || range.commits.length !== offset)) return;
+      // 同一提交不重复追加（分页边界重叠时按 oid 去重）。
+      const seen = offset > 0 && range ? new Set(range.commits.map((commit) => commit.oid)) : null;
+      const fresh = seen ? page.commits.filter((commit) => !seen.has(commit.oid)) : page.commits;
       if (offset === 0) {
         range = {
           key,
@@ -368,7 +464,7 @@
           inCurrentBranch: page.inCurrentBranch,
         };
       } else if (range) {
-        range = { ...range, total: page.total, commits: [...range.commits, ...page.commits], hasMore: page.hasMore };
+        range = { ...range, total: page.total, commits: [...range.commits, ...fresh], hasMore: page.hasMore && fresh.length > 0 };
       }
       rangeError = null;
     } catch (error) {
@@ -382,24 +478,62 @@
     }
   }
 
-  async function loadFiles(key: string) {
+  async function loadFiles(key: string, offset = 0) {
     const token = ++filesToken;
     const path = opened.summary.path;
     const head = headOid;
     const base = baseOid;
     const id = identity;
-    filesPending = key;
+    if (offset === 0) filesPending = key;
+    else filesLoadingMore = true;
     try {
-      const result = await api.compareFiles(path, base, head, opened.generation, nextId());
+      let next: NonNullable<typeof files>;
+      const pageable = typeof api.compareFilesPage === "function";
+      let page: Awaited<ReturnType<typeof api.compareFilesPage>> | null = null;
+      if (pageable) {
+        try {
+          page = await api.compareFilesPage(path, base, head, offset, FILE_PAGE_SIZE, null, opened.generation, nextId());
+        } catch (error) {
+          // 旧远端组件没有分页接口：首页回落到一次读完的 compareFiles。
+          if (offset > 0 || normalizeError(error).code !== "remote_unsupported") throw error;
+        }
+      }
       if (token !== filesToken || key !== filesKey) return;
-      files = { key, identity: id, list: result.files };
+      if (page) {
+        if (offset > 0 && (!files || files.key !== key || files.list.length !== offset)) return;
+        const seen = offset > 0 && files ? new Set(files.list.map((file) => file.path)) : null;
+        const fresh = seen ? page.files.filter((file) => !seen.has(file.path)) : page.files;
+        const list = offset > 0 && files ? [...files.list, ...fresh] : page.files;
+        next = {
+          key,
+          identity: id,
+          list,
+          total: Math.max(page.total, list.length),
+          hasMore: page.hasMore && fresh.length > 0,
+          paged: true,
+          renameDetection: page.renameDetection !== false,
+        };
+      } else {
+        const result = await api.compareFiles(path, base, head, opened.generation, nextId());
+        if (token !== filesToken || key !== filesKey) return;
+        next = { key, identity: id, list: result.files, total: result.files.length, hasMore: false, paged: false, renameDetection: true };
+      }
+      files = next;
       filesError = null;
     } catch (error) {
       if (token !== filesToken || key !== filesKey) return;
       filesError = { key, failure: normalizeError(error) };
     } finally {
-      if (token === filesToken) filesPending = null;
+      if (token === filesToken) {
+        filesPending = null;
+        filesLoadingMore = false;
+      }
     }
+  }
+
+  function loadMoreFiles() {
+    if (!currentFiles?.hasMore || filesLoadingMore || readBlocked || filesPending !== null) return;
+    void loadFiles(filesKey, currentFiles.list.length);
   }
 
   function retryRange() {
@@ -495,7 +629,11 @@
         {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 正指向此标签">HEAD</span>{/if}
         {#if tagIdentity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布版本：${tagIdentity.prerelease}`}>预发布</span>{/if}
         <span class="tag-kind-badge" data-tag-kind={kind}>{kind === "annotated" ? "附注标签" : kind === "lightweight" ? "轻量标签" : "类型未知"}</span>
-        {#if tag.signed}<span class="chip ok" data-tag-signed><Icon name="check" size={11} />已签名</span>{/if}
+        {#if verification}
+          <span class={`chip ${verification.tone === "neutral" ? "" : verification.tone}`} data-tag-signed data-tag-verify={verification.verified ? verification.tone : "unverified"} title={verification.title}>
+            {#if verification.tone === "ok"}<Icon name="check" size={11} />{:else if verification.tone !== "neutral"}<Icon name="alert-circle" size={11} />{/if}{verification.label}
+          </span>
+        {/if}
         <span class={`chip ${status.tone}`} data-remote-status title={status.title}>
           {status.label}{#if status.tone === "ok" && !remoteSelect}<span class="tag-remote-pill-name">· {remote}</span>{/if}
         </span>
@@ -506,6 +644,27 @@
         <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={onPush}><Icon name="arrow-up" size={13} />推送到 {remote}</button>
       {/if}
       <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : "在提交历史中定位目标提交（Enter）"} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={13} />查看提交</button>
+      {#if onRefMenu}
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          data-tag-ref-actions
+          aria-haspopup="menu"
+          title="检出此标签，或以它为起点新建分支 / 工作区"
+          onclick={(event) => onRefMenu?.(event.currentTarget)}
+        ><Icon name="branch" size={13} />检出 / 新建…<Icon name="chevron-down" size={12} /></button>
+      {/if}
+      {#if tag.signed && onVerify}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-tag-verify-button
+          aria-busy={verifying ? "true" : undefined}
+          title={verifying ? "正在验证签名" : verification?.verified ? `${verification.title}。点击重新验证` : "用本机 gpg / ssh-keygen 验证标签签名"}
+          disabled={verifying}
+          onclick={onVerify}
+        >{#if verifying}<span class="spinner"></span>{:else}<Icon name="check-circle" size={13} />{/if}验证签名</button>
+      {/if}
       {#if onCompare}
         <button type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" title="与当前分支或上一个标签只读对比" onclick={(event) => openCompareMenu(event.currentTarget)}><Icon name="git-compare" size={13} />对比…<Icon name="chevron-down" size={12} /></button>
       {/if}
@@ -535,13 +694,13 @@
         </div>
       </div>
       {#if tag.targetOid}
-        <div class="tag-target tag-oid-pill" title={`目标提交完整 Hash：${tag.targetOid}`}>
+        <div class="tag-target tag-oid-pill" title={`目标提交完整哈希：${tag.targetOid}`}>
           <code>{shortOid(tag.targetOid)}</code>
           <span class="sr-only">{tag.targetOid}</span>
           <button
             type="button"
-            aria-label={`复制标签 ${tag.name} 的目标 Hash`}
-            title={copied === tag.targetOid ? "已复制完整 Hash" : "复制完整目标 Hash"}
+            aria-label={`复制标签 ${tag.name} 的目标哈希`}
+            title={copied === tag.targetOid ? "已复制完整哈希" : "复制完整目标哈希"}
             onclick={onCopyOid}
           >
             <Icon name={copied === tag.targetOid ? "check" : "copy"} size={12} class={copied === tag.targetOid ? "tag-copied" : ""} />
@@ -605,7 +764,11 @@
         {#if headOid}
           <span class="tag-range-stats" data-tag-range-stats>
             {#if currentFiles}
-              <span class="tag-fact-muted">{currentFiles.list.length} 个文件</span>
+              {#if currentFiles.hasMore}
+                <span class="tag-fact-muted" data-tag-files-partial title="文件很多，按页加载；增删行合计只统计已加载的部分">已加载 {currentFiles.list.length} / 共 {currentFiles.total} 个文件 · 部分统计</span>
+              {:else}
+                <span class="tag-fact-muted">{currentFiles.total} 个文件</span>
+              {/if}
               {#if fileTotals}<LineCounts stat={{ additions: fileTotals.additions, deletions: fileTotals.deletions }} />{/if}
               {#if fileTotals?.skipped || (!fileTotals && currentFiles.list.length)}<span class="tag-fact-muted" title="二进制或缺少行数统计的文件不计入增删行合计">{`（${fileTotals?.skipped ?? currentFiles.list.length} 个未计行数）`}</span>{/if}
             {:else if filesFailure}
@@ -630,7 +793,7 @@
             提交{#if currentRange}<span class="count">{currentRange.total}</span>{/if}
           </button>
           <button type="button" role="tab" id="tag-tab-files" aria-controls="tag-tabpanel" aria-selected={tab === "files"} onclick={() => (tab = "files")}>
-            文件{#if currentFiles}<span class="count">{currentFiles.list.length}</span>{/if}
+            文件{#if currentFiles}<span class="count">{currentFiles.total}</span>{/if}
           </button>
         </div>
         {#if onCompare}
@@ -679,12 +842,24 @@
               type="button"
               class="tag-sub-chip"
               data-copy-changelog
-              title={visibleCommits.length === 0 ? "没有可复制的提交" : "复制当前区间的 Markdown 变更日志"}
-              disabled={visibleCommits.length === 0}
-              onclick={handleCopyChangelog}
+              aria-disabled={copyBlockedReason || fullCopy ? "true" : undefined}
+              aria-busy={fullCopy ? "true" : undefined}
+              use:tooltip={copyBlockedReason ?? (fullCopy ? "正在生成完整变更日志" : currentRange.hasMore ? `生成全部 ${currentRange.total} 个提交的 Markdown 变更日志并复制` : "复制当前区间的 Markdown 变更日志")}
+              onclick={() => void handleCopyChangelog()}
             >
-              <Icon name={changelogCopied ? "check" : "copy"} size={11} class={changelogCopied ? "tag-copied" : ""} />
+              {#if fullCopy}<span class="spinner"></span>{:else}<Icon name={changelogCopied ? "check" : "copy"} size={11} class={changelogCopied ? "tag-copied" : ""} />{/if}
               <span>{changelogCopied ? "已复制日志" : "复制日志"}</span>
+            </button>
+            <button
+              type="button"
+              class="tag-sub-chip"
+              data-export-changelog
+              aria-haspopup="dialog"
+              title={`导出完整变更日志（共 ${currentRange.total} 个提交），可保存为文件`}
+              onclick={() => (exportOpen = true)}
+            >
+              <Icon name="download" size={11} />
+              <span>导出…</span>
             </button>
           </div>
           {#if visibleCommits.length === 0}
@@ -692,37 +867,43 @@
               <strong>合并提交已隐藏</strong>
               <button type="button" class="btn btn-secondary btn-sm" onclick={() => (hideMerges = false)}>显示合并提交</button>
             </div>
-          {:else if commitView === "grouped"}
-            <div class="tag-commit-groups" data-tag-commit-groups>
-              {#each groupedCommits as group (group.id)}
-                <div class="tag-commit-group" data-commit-group={group.id}>
-                  <div class="tcg-head">
-                    <span class={`tcg-badge ${group.id}`}>{group.label}</span>
-                    <span class="tcg-count">{group.commits.length}</span>
-                  </div>
-                  <ul class="tag-commit-list" aria-label={group.label}>
-                    {#each group.commits as commit (commit.oid)}
-                      {@render commitRow(commit)}
-                    {/each}
-                  </ul>
-                </div>
-              {/each}
-            </div>
           {:else}
-            <ul class="tag-commit-list" aria-label="区间内的提交">
-              {#each visibleCommits as commit (commit.oid)}
-                {@render commitRow(commit)}
-              {/each}
-            </ul>
-          {/if}
-          {#if rangeFailure}
-            {@render failureBlock(rangeFailure, retryRange)}
-          {:else if currentRange.hasMore}
-            <div class="tag-load-more">
-              <button type="button" class="btn btn-secondary btn-sm" aria-busy={loadingMore} title={readBlocked ? BUSY_REASON : rangeStale ? "正在刷新区间，稍后再加载" : undefined} disabled={readBlocked || rangeStale} onclick={loadMore}>
-                {#if loadingMore}<span class="spinner"></span>{/if}加载更多（已显示 {currentRange.commits.length} / {currentRange.total}）
-              </button>
-            </div>
+            {@const rangeView = currentRange}
+            <VirtualList
+              items={commitItems}
+              key={(item) => (item.kind === "head" ? `group:${item.group.id}` : item.commit.oid)}
+              estimateHeight={(item) => (item.kind === "head" ? 30 : 36)}
+              class={`tag-commit-list tag-vlist${commitView === "grouped" ? " grouped" : ""}`}
+              role="list"
+              aria-label={commitView === "grouped" ? "按类型分组的提交" : "区间内的提交"}
+              data-tag-commit-groups={commitView === "grouped" ? "" : undefined}
+              hasMore={commitsAutoLoad && rangeView.hasMore && !rangeFailure && !rangeStale && !readBlocked}
+              loading={loadingMore}
+              loadMore={loadMore}
+              onscroll={() => (commitsAutoLoad = true)}
+            >
+              {#snippet row(item)}
+                {#if item.kind === "head"}
+                  <div class="tcg-head" role="presentation" data-commit-group={item.group.id}>
+                    <span class={`tcg-badge ${item.group.id}`}>{item.group.label}</span>
+                    <span class="tcg-count">{item.group.commits.length}</span>
+                  </div>
+                {:else}
+                  {@render commitRow(item.commit)}
+                {/if}
+              {/snippet}
+              {#snippet footer()}
+                {#if rangeFailure}
+                  {@render failureBlock(rangeFailure, retryRange)}
+                {:else if rangeView.hasMore}
+                  <div class="tag-load-more" data-tag-range-progress>
+                    <button type="button" class="btn btn-secondary btn-sm" aria-busy={loadingMore} title={readBlocked ? BUSY_REASON : rangeStale ? "正在刷新区间，稍后再加载" : "滚动到底部也会自动加载"} disabled={readBlocked || rangeStale} onclick={loadMore}>
+                      {#if loadingMore}<span class="spinner"></span>{/if}加载更多（已显示 {rangeView.commits.length} / {rangeView.total}）
+                    </button>
+                  </div>
+                {/if}
+              {/snippet}
+            </VirtualList>
           {/if}
         {/if}
       {:else if filesFailure && !currentFiles}
@@ -732,25 +913,52 @@
       {:else if currentFiles.list.length === 0}
         <div class="empty compact"><strong>没有文件改动</strong></div>
       {:else}
-        <ul class="tag-file-list" aria-label="区间内改动的文件">
-          {#each currentFiles.list as file (file.path)}
+        {@const fileSet = currentFiles}
+        <VirtualList
+          items={fileSet.list}
+          key={(file) => file.path}
+          estimateHeight={34}
+          class="tag-file-list tag-vlist"
+          role="list"
+          aria-label="区间内改动的文件"
+          hasMore={filesAutoLoad && fileSet.hasMore && !readBlocked && filesPending === null}
+          loading={filesLoadingMore}
+          loadMore={loadMoreFiles}
+          onscroll={() => (filesAutoLoad = true)}
+        >
+          {#snippet row(file)}
             {@const label = commitFileLabel(file.status)}
             {@const mark = statusMark(label)}
             {@const parts = splitPath(file.path)}
-            <li class="tag-file-row" title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}>
+            <div class="tag-file-row" role="listitem" title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}>
               <span class={`st ${mark.tone}`} title={label}>{mark.letter}</span>
               <span class="tfr-path"><span class="tfr-name">{parts.name}</span>{#if parts.dir}<span class="tfr-dir">{parts.dir}</span>{/if}</span>
               <LineCounts stat={commitLineStat(file)} />
-            </li>
-          {/each}
-        </ul>
+            </div>
+          {/snippet}
+          {#snippet footer()}
+            {#if fileSet.hasMore || !fileSet.renameDetection}
+              <div class="tag-load-more tag-files-footer" data-tag-files-footer>
+                {#if fileSet.hasMore}
+                  <span class="tag-fact-muted">已加载 {fileSet.list.length} / 共 {fileSet.total} 个文件，增删行为部分统计</span>
+                  <button type="button" class="btn btn-secondary btn-sm" aria-busy={filesLoadingMore} title={readBlocked ? BUSY_REASON : "滚动到底部也会自动加载"} disabled={readBlocked || filesLoadingMore} onclick={loadMoreFiles}>
+                    {#if filesLoadingMore}<span class="spinner"></span>{/if}加载更多文件
+                  </button>
+                {/if}
+                {#if !fileSet.renameDetection}
+                  <span class="tag-fact-muted" data-tag-files-no-renames>区间过大，未做重命名探测：改名显示为删除 + 新增</span>
+                {/if}
+              </div>
+            {/if}
+          {/snippet}
+        </VirtualList>
       {/if}
     </div>
   </section>
 </div>
 
 {#snippet commitRow(commit: HistoryCommit)}
-  <li>
+  <div role="listitem" class="tag-commit-item">
     <button type="button" class="tag-commit-row" title={`在提交历史中查看 ${shortOid(commit.oid)}`} onclick={() => onOpenHistory(commit.oid)}>
       <code>{shortOid(commit.oid)}</code>
       <span class="tcr-summary">{commit.summary}</span>
@@ -758,7 +966,7 @@
       <span class="tcr-time" title={formatAuthoredAt(commit.authoredAt)}>{relativeTime(commit.authoredAt)}</span>
       <span class="tcr-arrow" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
     </button>
-  </li>
+  </div>
 {/snippet}
 
 {#snippet failureBlock(failure: AppFailure, retry: () => void)}
@@ -778,7 +986,7 @@
     width={300}
     maxHeight={380}
     label="选择对比基准标签"
-    placeholder="搜索基准标签或 Hash"
+    placeholder="搜索基准标签或哈希"
     searchLabel="搜索对比基准标签"
     bind:query={basePickerQuery}
     bind:active={basePickerActive}
@@ -822,6 +1030,23 @@
   </Popover>
 {/if}
 
+{#if exportOpen && currentRange}
+  <ChangelogExportDialog
+    path={opened.summary.path}
+    generation={opened.generation}
+    {nextId}
+    tagName={tag.name}
+    baseName={effectiveBase?.name ?? null}
+    {headOid}
+    {baseOid}
+    total={currentRange.total}
+    initialGrouping={commitView === "grouped" ? "conventional" : "time"}
+    initialIncludeMerges={!hideMerges}
+    {onNotice}
+    onClose={() => (exportOpen = false)}
+  />
+{/if}
+
 {#if compareMenu}
   <ContextMenu
     request={compareMenu}
@@ -832,3 +1057,29 @@
     }}
   />
 {/if}
+
+<style>
+  /* 虚拟列表就是滚动容器：外层页签面板不再滚动，列表占满剩余高度。 */
+  .tag-changes-body:has(> :global(.tag-vlist)) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tag-changes-body :global(.tag-vlist) {
+    flex: 1;
+    min-height: 0;
+    display: block;
+  }
+  .tag-changes-body :global(.tag-vlist .virtual-list-row) {
+    padding-bottom: var(--space-2);
+  }
+  .tag-changes-body :global(.tag-vlist .tcg-head) {
+    min-height: var(--control-h-28, 28px);
+    padding-top: var(--space-6);
+  }
+  .tag-files-footer {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-8);
+  }
+</style>

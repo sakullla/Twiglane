@@ -2,6 +2,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  changelogClipboardBlockedReason,
+  changelogFileName,
+  CHANGELOG_CLIPBOARD_MAX_COMMITS,
+  compareTagNamesDesc,
+  localOnlyTags,
+  remoteOnlyTags,
+  tagVerifyKey,
+  tagVerifyView,
   filterCounts,
   formatChangelogMarkdown,
   groupCommitsByType,
@@ -415,5 +423,73 @@ describe("多系列与非三段版本识别（parseTagIdentity / previousTag / s
       "2.1.0-hiselectron",
       "3.0.0-hiselectron",
     ]);
+  });
+});
+
+describe("R3 仅远程 / 本地多余标签", () => {
+  const local = [tag("v1.0.0"), tag("v2.0.0", "b".repeat(40)), tag("v3.0.0", "c".repeat(40))];
+  const remote = [
+    { name: "v1.0.0", oid: "a".repeat(40) },
+    { name: "v9.0.0", oid: "9".repeat(40), objectOid: "8".repeat(40) },
+    { name: "v10.0.0", oid: "1".repeat(40) },
+    { name: "v2.0.0", oid: "f".repeat(40) },
+  ];
+
+  it("仅远程存在的标签按版本号倒序，带上远程引用值；远程未知时为空", () => {
+    expect(remoteOnlyTags(local, remote)).toEqual([
+      { name: "v10.0.0", oid: "1".repeat(40), objectOid: null },
+      { name: "v9.0.0", oid: "9".repeat(40), objectOid: "8".repeat(40) },
+    ]);
+    expect(remoteOnlyTags(local, null)).toEqual([]);
+    expect(["v2", "v10", "v9"].sort(compareTagNamesDesc)).toEqual(["v10", "v9", "v2"]);
+  });
+
+  it("本地多余：远程没有的本地标签（远程不同的不算）；远程未知时为空", () => {
+    const remoteMap = new Map(remote.map((item) => [item.name, item.oid]));
+    expect(localOnlyTags(local, remoteMap).map((item) => item.name)).toEqual(["v3.0.0"]);
+    expect(localOnlyTags(local, null)).toEqual([]);
+  });
+
+  it("仅远程筛选不命中本地标签", () => {
+    expect(matchesTagFilter(local[2], "remoteOnly", new Map())).toBe(false);
+  });
+});
+
+describe("R5 签名验证显示", () => {
+  it("未验证的签名标签为中性「已签名」，未签名且无结果时不显示", () => {
+    expect(tagVerifyView(null, true)).toMatchObject({ label: "已签名", tone: "neutral", verified: false });
+    expect(tagVerifyView(undefined, false)).toBeNull();
+  });
+
+  it("验证后显示有效（含签名者）/ 无效 / 无法验证及原因", () => {
+    expect(tagVerifyView({ status: "valid", signer: "Alice <a@example.com>", reason: null, note: "" }, true)).toMatchObject({
+      label: "签名有效",
+      tone: "ok",
+      title: "签名有效 · 签名者：Alice <a@example.com>",
+      verified: true,
+    });
+    expect(tagVerifyView({ status: "invalid", reason: "bad_signature", note: "" }, true)?.title).toContain("可能已被篡改");
+    expect(tagVerifyView({ status: "unverifiable", reason: "missing_key", note: "" }, true)).toMatchObject({ label: "无法验证", tone: "warn" });
+    expect(tagVerifyView({ status: "unverifiable", reason: "no_allowed_signers", note: "" }, true)?.title).toContain("gpg.ssh.allowedSignersFile");
+    expect(tagVerifyView({ status: "unverifiable", reason: "tool_missing", note: "" }, true)?.title).toContain("gpg 或 ssh-keygen");
+    expect(tagVerifyView({ status: "unverifiable", reason: "weird", note: "自定义说明" }, true)?.title).toContain("自定义说明");
+  });
+
+  it("缓存键随标签对象变化（移动后结果失效）", () => {
+    expect(tagVerifyKey({ name: "v1", targetOid: "a", objectOid: "t1" })).not.toBe(tagVerifyKey({ name: "v1", targetOid: "a", objectOid: "t2" }));
+    expect(tagVerifyKey({ name: "v1", targetOid: "a" })).toBe("v1\u0000a");
+  });
+});
+
+describe("R6 变更日志导出辅助", () => {
+  it("超过剪贴板上限时给出改为保存文件的原因", () => {
+    expect(changelogClipboardBlockedReason(CHANGELOG_CLIPBOARD_MAX_COMMITS)).toBeNull();
+    expect(changelogClipboardBlockedReason(null)).toBeNull();
+    expect(changelogClipboardBlockedReason(CHANGELOG_CLIPBOARD_MAX_COMMITS + 1)).toContain("请保存为文件");
+  });
+
+  it("默认文件名去掉路径分隔符", () => {
+    expect(changelogFileName("plugin-sdk/v0.12.0")).toBe("CHANGELOG-plugin-sdk-v0.12.0.md");
+    expect(changelogFileName("v1.0.0", "text")).toBe("CHANGELOG-v1.0.0.txt");
   });
 });

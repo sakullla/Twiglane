@@ -68,6 +68,11 @@
     startCreating?: boolean;
     /** 和 startCreating 一起给出的起点（例如分支弹层里右键「从此分支新建」）；空串表示当前分支。 */
     startBase?: string;
+    /**
+     * 和 startBase 一起给出：起点不是分支名（例如标签的目标提交 oid）时的显示名，
+     * 起点选择器显示「标签 v1.2.0」而不是一串哈希。
+     */
+    startBaseLabel?: string;
     /** 和 startCreating 一起给出的新分支名称（例如从分支搜索无结果直接新建时带入）。 */
     startName?: string;
     /** 和 startCreating 一起给出：表单打开时就选中「放到新工作区」（「新建工作区」入口）。远端仓库忽略。 */
@@ -141,6 +146,7 @@
     onCompare,
     startCreating = false,
     startBase = "",
+    startBaseLabel = "",
     startName = "",
     startInWorktree = false,
     startDelete = null,
@@ -196,6 +202,10 @@
   let branchName = $state(untrack(() => (startCreating ? startName : "")));
   /** 新分支的起点：空串表示当前分支（或游离 HEAD 的当前提交）。 */
   let createBase = $state(untrack(() => (startCreating ? startBase : "")));
+  /** 起点是标签等非分支引用时的显示项（值为目标提交 oid）；换了起点即不再显示。 */
+  let createBaseExtra = $state<{ value: string; label: string } | null>(
+    untrack(() => (startCreating && startBase && startBaseLabel ? { value: startBase, label: startBaseLabel } : null)),
+  );
   let createCheckout = $state(true);
   /**
    * 新分支放进新的附属工作区（git worktree）：当前工作区不切换、不动未提交改动。
@@ -780,13 +790,20 @@
     return createBase || current.name || current.headOid || "HEAD";
   }
 
+  /** 提示里的起点名：标签等非分支起点显示「标签 vX」而不是哈希。 */
+  function startLabel(start: string): string {
+    return createBaseExtra && createBaseExtra.value === start ? createBaseExtra.label : start;
+  }
+
   /** 没手改过位置时：父目录 + <仓库名>-<分支或起点名>，随输入和所选父目录实时更新。 */
   let worktreeFolderSeed = $derived(
     worktreeMode === "new-branch"
       ? branchName
       : worktreeMode === "existing-branch"
         ? createBase
-        : (createBase || "detached"),
+        : createBaseExtra && createBaseExtra.value === createBase
+          ? createBaseExtra.label.replace(/^标签\s*/, "")
+          : (createBase || "detached"),
   );
   $effect(() => {
     const next = joinPath(worktreeParent, worktreeFolderName(repoLocation, worktreeFolderSeed));
@@ -857,6 +874,7 @@
       return;
     }
     const start = mode === "existing-branch" ? createBase : startPoint();
+    const shown = startLabel(start);
     nameInput?.focus();
     const created = await write(() =>
       mode === "new-branch"
@@ -869,10 +887,10 @@
     resetCreate();
     onNotice(
       mode === "new-branch"
-        ? `已从 ${start} 创建分支 ${name}，并放进新工作区 ${created.path}。当前工作区没有切换。`
+        ? `已从 ${shown} 创建分支 ${name}，并放进新工作区 ${created.path}。当前工作区没有切换。`
         : mode === "existing-branch"
           ? `已将已有分支 ${start} 检出到新工作区 ${created.path}。当前工作区没有切换。`
-          : `已以游离 HEAD（${start}）创建新工作区 ${created.path}。当前工作区没有切换。`,
+          : `已以游离 HEAD（${shown}）创建新工作区 ${created.path}。当前工作区没有切换。`,
     );
     // 原仓库多了一个工作区/分支：先重读列表（打开新工作区失败时对话框仍显示最新状态），再打开新工作区。
     await loadBranches();
@@ -889,6 +907,7 @@
     const name = branchName.trim();
     if (!name) return;
     const start = startPoint();
+    const shown = startLabel(start);
     const checkout = createCheckout;
     // 提交按钮在途时会被禁用，先把焦点放回一直可用的名称框。
     nameInput?.focus();
@@ -901,18 +920,23 @@
     applyBranches(result);
     void closeCreate();
     if (checkout) {
-      onNotice(`已从 ${start} 创建并切换到 ${name}。`);
+      onNotice(`已从 ${shown} 创建并切换到 ${name}。`);
       onClose();
     } else {
-      onNotice(`已从 ${start} 创建分支 ${name}，当前分支没有切换。`);
+      onNotice(`已从 ${shown} 创建分支 ${name}，当前分支没有切换。`);
     }
   }
 
   /** 新分支总是本地分支：在远程分区点新建也落到本地分区，高亮和内容一致。 */
-  async function openCreate(base = "") {
+  async function openCreate(base = "", baseLabel = "", inWorktree = false) {
     tab = "local";
     creating = true;
     createBase = base;
+    createBaseExtra = base && baseLabel ? { value: base, label: baseLabel } : null;
+    if (inWorktree && !remoteRepo) {
+      createInWorktree = true;
+      worktreeMode = "new-branch";
+    }
     await tick();
     nameInput?.focus();
   }
@@ -921,6 +945,7 @@
     creating = false;
     branchName = "";
     createBase = "";
+    createBaseExtra = null;
     createInWorktree = false;
     worktreeMode = "new-branch";
     worktreeDirTouched = false;
@@ -1935,6 +1960,10 @@
         initialTarget={initialTagTarget?.oid ?? null}
         initialTargetSummary={initialTagTarget?.summary ?? null}
         {onAuthRequired}
+        onCreateBranchFrom={(request) => {
+          if (tagWriting) return;
+          void openCreate(request.oid, request.label, request.worktree);
+        }}
         onOpenHistory={(query) => {
           onClose();
           onOpenHistory?.(query);
@@ -2033,7 +2062,10 @@
               mainBranches={[...mainNames]}
               extras={createInWorktree && worktreeMode === "existing-branch"
                 ? []
-                : [{ value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" }]}
+                : [
+                    { value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" },
+                    ...(createBaseExtra ? [{ value: createBaseExtra.value, label: createBaseExtra.label, icon: "tag" as const }] : []),
+                  ]}
               disabled={blocked}
               allowCustom={createInWorktree && worktreeMode === "detach"}
               {branchGroups}
@@ -2222,7 +2254,7 @@
           <div class="empty compact branch-empty">
             <span class="empty-icon"><Icon name="search" size={20} /></span>
             <strong>没有匹配的分支</strong>
-            <p>换一个关键词，或清空搜索后再试。</p>
+            <p>换一个关键词，或清除搜索后再试。</p>
           </div>
         {:else}
           {#snippet branchRow(branch: BranchRecord)}

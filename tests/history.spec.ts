@@ -2412,15 +2412,15 @@ describe("提交详情的上一个、下一个文件（R20）", () => {
     const next = (await screen.findByRole("button", { name: "下一个文件" })) as HTMLButtonElement;
     const prev = screen.getByRole("button", { name: "上一个文件" }) as HTMLButtonElement;
     await waitFor(() => expect(selectedFile()).toBe("a.ts"));
-    expect(prev.disabled).toBe(true);
-    expect(prev.title).toBe("已经是第一个文件");
+    expect(prev.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(prev.getAttribute("aria-describedby") ?? "")?.textContent).toBe("已经是第一个文件");
 
     await fireEvent.click(next);
     await waitFor(() => expect(selectedFile()).toBe("b.ts"));
     await waitFor(() => expect(commitFileDiff.mock.calls.at(-1)?.[3]).toBe("b.ts"));
     await fireEvent.click(next);
-    await waitFor(() => expect(next.disabled).toBe(true));
-    expect(next.title).toBe("已经是最后一个文件");
+    await waitFor(() => expect(next.getAttribute("aria-disabled")).toBe("true"));
+    expect(document.getElementById(next.getAttribute("aria-describedby") ?? "")?.textContent).toBe("已经是最后一个文件");
     await fireEvent.click(prev);
     await waitFor(() => expect(selectedFile()).toBe("b.ts"));
   });
@@ -2546,7 +2546,7 @@ describe("提交详情的上一个、下一个文件（R20）", () => {
     expect(selectedFile()).toBe("b.ts");
     onFileNav.mock.calls.at(-1)?.[0].onNext();
     await waitFor(() => expect(document.querySelector(".multi-file.focused")?.getAttribute("data-path")).toBe("c.ts"));
-    expect(nav.getByRole("button", { name: "下一个文件" })).toHaveProperty("disabled", true);
+    expect(nav.getByRole("button", { name: "下一个文件" }).getAttribute("aria-disabled")).toBe("true");
   });
 });
 
@@ -4220,5 +4220,123 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
       ["拣选这些提交", "还原这些提交…"],
       ["复制哈希"],
     ]);
+  });
+});
+
+describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头部", () => {
+  const labels = [
+    { name: "feature/very-long-branch-name-for-login-flow-v2", kind: "branch" as const, current: true },
+    { name: "release", kind: "branch" as const, current: false },
+    { name: "v1.0", kind: "tag" as const, current: false },
+    { name: "v1.1", kind: "tag" as const, current: false },
+  ];
+
+  function setup(extra: Record<string, unknown> = {}, files = [{ path: "notes.txt", originalPath: null, status: "modified", additions: 1, deletions: 0 }]) {
+    const row = commit(0, { labels });
+    historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [row] });
+    commitDetail.mockResolvedValue({ generation: 3, commit: row, body: "", root: false, merge: false, selectedParent: row.parents[0], files });
+    commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
+    const props = { ...panelProps(), onNotice: vi.fn(), onSnapshot: vi.fn(), ...extra };
+    render(HistoryPanel, { props });
+    return { row, props };
+  }
+
+  it("列表行首个引用完整显示（过长时中间省略），其余折叠为 +N，可用菜单展开全部", async () => {
+    setup();
+    const option = await screen.findByRole("option", { name: /commit-0/ });
+    const pills = option.querySelectorAll<HTMLElement>(".ref-pill");
+    expect(pills).toHaveLength(1);
+    expect(pills[0].classList.contains("lead")).toBe(true);
+    expect(pills[0].textContent).toContain("…");
+    expect(pills[0].getAttribute("title")).toContain("feature/very-long-branch-name-for-login-flow-v2");
+    const more = option.querySelector<HTMLButtonElement>("[data-ref-more]")!;
+    expect(more.textContent).toBe("+3");
+    expect(more.getAttribute("aria-label")).toContain("release、v1.0、v1.1");
+    await fireEvent.click(more);
+    const menu = screen.getByRole("menu", { name: "提交的全部引用" });
+    const items = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim());
+    expect(items).toEqual(expect.arrayContaining([expect.stringContaining("release"), expect.stringContaining("v1.0"), expect.stringContaining("v1.1")]));
+  });
+
+  it("标签胶囊可交互：检出标签（说明游离 HEAD）、基于标签新建分支（起点显示标签名）、新建工作区与在标签视图中查看交给外壳", async () => {
+    const onRevealTag = vi.fn();
+    const onCreateBranchFrom = vi.fn();
+    checkoutCommit.mockResolvedValue({ ...opened.snapshot, generation: 4 });
+    const { row, props } = setup({ onRevealTag, onCreateBranchFrom });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
+    // 4 个引用默认收起，展开后标签胶囊是可聚焦的按钮。
+    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
+    const tagPill = document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.0"]')!;
+    expect(tagPill.tagName).toBe("BUTTON");
+    await fireEvent.click(tagPill);
+    let menu = screen.getByRole("menu", { name: "标签 v1.0 的操作" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
+      "在标签视图中查看",
+      "检出此标签…",
+      "基于此标签新建分支…",
+      "基于此标签新建工作区…",
+      "复制标签名",
+    ]);
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "基于此标签新建工作区…" }));
+    expect(onCreateBranchFrom).toHaveBeenCalledWith({ oid: row.oid, label: "标签 v1.0", tag: "v1.0", worktree: true });
+
+    await fireEvent.click(tagPill);
+    menu = screen.getByRole("menu", { name: "标签 v1.0 的操作" });
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "在标签视图中查看" }));
+    expect(onRevealTag).toHaveBeenCalledWith("v1.0");
+
+    await fireEvent.click(tagPill);
+    await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "检出此标签…" }));
+    const dialog = await screen.findByRole("dialog", { name: "检出标签" });
+    expect(dialog.textContent).toContain("游离 HEAD");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "检出" }));
+    await waitFor(() => expect(checkoutCommit).toHaveBeenCalledWith("/repo", row.oid, 3, 1));
+    await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已检出标签 v1.0")));
+  });
+
+  it("没有外壳接管时，基于标签新建分支用面板内表单，起点显示标签名并以提交 oid 创建", async () => {
+    createBranchFrom.mockResolvedValue({ generation: 4, branches: [], snapshot: { ...opened.snapshot, generation: 4 } });
+    const { row } = setup();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: /展开提交引用/ }));
+    await fireEvent.click(document.querySelector<HTMLButtonElement>('.commit-byline [data-ref-pill="v1.1"]')!);
+    const menu = screen.getByRole("menu", { name: "标签 v1.1 的操作" });
+    expect(within(menu).queryByRole("menuitem", { name: /新建工作区/ })).toBeNull();
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: "基于此标签新建分支…" }));
+    const dialog = await screen.findByRole("dialog", { name: /基于标签 v1.1新建分支/ });
+    expect(dialog.textContent).toContain("起点：标签 v1.1");
+    await fireEvent.input(within(dialog).getByLabelText("分支名称"), { target: { value: "hotfix" } });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "创建并切换" }));
+    await waitFor(() => expect(createBranchFrom).toHaveBeenCalledWith("/repo", "hotfix", row.oid, true, 3, 1));
+  });
+
+  it("提交详情文件行可用外部对比工具查看：发出 oldRev=父提交、newRev=本提交", async () => {
+    const onOpenExternalDiff = vi.fn();
+    const { row } = setup({ onOpenExternalDiff });
+    await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
+    await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "用外部对比工具查看" }));
+    expect(onOpenExternalDiff).toHaveBeenCalledWith({ path: "notes.txt", oldPath: null, oldRev: row.parents[0], newRev: row.oid });
+  });
+
+  it("新增文件只有一侧时外部对比不可用并说明原因", async () => {
+    setup({ onOpenExternalDiff: vi.fn() }, [{ path: "new.txt", originalPath: null, status: "added", additions: 1, deletions: 0 }]);
+    await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
+    await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
+    const item = screen.getByRole("menuitem", { name: /用外部对比工具查看/ });
+    expect(item.getAttribute("aria-disabled") === "true" || item.hasAttribute("disabled")).toBe(true);
+  });
+
+  it("历史详情头部可收起为单行标题，引用与作者行随之隐藏，再展开恢复", async () => {
+    setup();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "commit-0" })).toBeTruthy());
+    const fold = screen.getByRole("button", { name: "收起提交信息" });
+    expect(fold.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector(".commit-byline")).toBeTruthy();
+    await fireEvent.click(fold);
+    expect(document.querySelector(".commit-byline")).toBeNull();
+    expect(screen.getByRole("heading", { name: "commit-0" }).classList.contains("folded")).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: "展开提交信息" }));
+    expect(document.querySelector(".commit-byline")).toBeTruthy();
   });
 });

@@ -1,11 +1,28 @@
+<script lang="ts" module>
+  /** 每个实例的列表 ID：分支弹窗与标签视图可能同时存在，不能共用一个 id。 */
+  let listSequence = 0;
+
+  /** R1 以标签目标提交为起点新建分支 / 工作区的请求：交给宿主的分支创建流程（起点显示为 label）。 */
+  export interface TagBranchRequest {
+    oid: string;
+    /** 起点的显示名，例如「标签 v1.2.0」。 */
+    label: string;
+    tag: string;
+    /** true：放到新工作区；false：只新建分支。 */
+    worktree: boolean;
+  }
+</script>
+
 <script lang="ts">
   import { BUSY_REASON, nextRelativeTimeChange, relativeTime } from "../ui";
   import { isImeComposing } from "../shortcut-bindings.svelte";
   import {
     filterCounts,
+    localOnlyTags,
     matchesTagFilter,
     parseTagIdentity,
     previousTag,
+    remoteOnlyTags,
     sortTags,
     suggestNextVersion,
     suggestNextVersions,
@@ -14,20 +31,53 @@
     tagRowSummary,
     tagSeriesList,
     tagTimestamp,
+    tagVerifyKey,
+    tagVerifyView,
     validateTagName,
     type TagFilter,
   } from "../tags";
+  import {
+    EMPTY_SELECTION,
+    orderedSelection,
+    pruneSelection,
+    replaceBatchResult,
+    selectAllTags,
+    selectTag as pickTag,
+    summarizeBatch,
+    TAG_BATCH_LABELS,
+    TagBatchRunner,
+    type TagBatchAction,
+    type TagBatchOutcome,
+    type TagBatchResult,
+    type TagBatchStep,
+    type TagSelection,
+  } from "../tag-batch";
   import { tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
   import { nextIndex } from "../layout";
   import { joinMenuGroups } from "../menu-helpers";
-  import type { AppFailure, CompareRef, HttpCredential, OpenedRepository, StatusSnapshot, TagRecord, TagSortOrder, TagState } from "../types";
+  import { tooltip } from "../actions/tooltip";
+  import type {
+    AppFailure,
+    CompareRef,
+    HttpCredential,
+    OpenedRepository,
+    StatusSnapshot,
+    TagRecord,
+    TagSortOrder,
+    TagState,
+    TagVerifyResult,
+  } from "../types";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
+  import Modal from "./Modal.svelte";
   import TagDetail from "./TagDetail.svelte";
+  import VirtualList from "./VirtualList.svelte";
+  import TagBatchResults from "./tags/TagBatchResults.svelte";
+  import TagMoveDialog, { type TagMoveRequest } from "./tags/TagMoveDialog.svelte";
 
   interface Props {
     opened: OpenedRepository;
@@ -75,6 +125,14 @@
     sortOrder?: TagSortOrder;
     /** 切换排序方式回调；传入时交由宿主持久化并回传 sortOrder，未传时组件内部切换。 */
     onSortOrder?: (order: TagSortOrder) => void;
+    /**
+     * R1 基于标签新建分支 / 工作区：交给宿主的分支创建流程（BranchDialog 起点预填「标签 vX」）。
+     * 不传时新建分支用组件内的简易表单，新建工作区入口不显示。
+     */
+    onCreateBranchFrom?: (request: TagBranchRequest) => void;
+    /** 选中并滚动到这个标签（例如从历史标签胶囊「在标签视图中查看」）；处理后调用 onRevealTagConsumed。 */
+    revealTag?: string | null;
+    onRevealTagConsumed?: () => void;
   }
 
   let {
@@ -99,12 +157,32 @@
     active = true,
     sortOrder,
     onSortOrder,
+    onCreateBranchFrom,
+    revealTag = null,
+    onRevealTagConsumed,
   }: Props = $props();
 
   const SORT_OPTIONS: { id: TagSortOrder; label: string; shortLabel: string; title: string }[] = [
     { id: "time", label: "按时间", shortLabel: "时间", title: "按时间倒序排列（最新创建的标签在前）" },
     { id: "version", label: "按版本号", shortLabel: "版本", title: "按版本号倒序排列（高版本在前）" },
   ];
+  const BATCH_BUTTONS: readonly { action: TagBatchAction; label: string; icon: "arrow-up" | "download" | "check-circle" | "trash" | "cloud" }[] = [
+    { action: "push", label: "推送", icon: "arrow-up" },
+    { action: "fetch", label: "拉取", icon: "download" },
+    { action: "verify", label: "验证", icon: "check-circle" },
+    { action: "deleteLocal", label: "删本地", icon: "trash" },
+    { action: "deleteRemote", label: "删远程", icon: "cloud" },
+  ];
+  const FILTERS: { id: TagFilter; label: string; title: string }[] = [
+    { id: "all", label: "全部", title: "全部本地标签" },
+    { id: "unpushed", label: "未推送", title: "本地有、远程没有的标签" },
+    { id: "diverged", label: "远程不同", title: "远程同名标签指向不同提交" },
+    { id: "remoteOnly", label: "仅远程", title: "只在远程存在、本地没有的标签：可拉取、复制或删除远程" },
+  ];
+  /** 列表行高估算（实测后以实测为准）。 */
+  const PANE_ROW_ESTIMATE = 52;
+  const DIALOG_ROW_ESTIMATE = 62;
+  const listId = `tag-list-${++listSequence}`;
 
   /** 整体替换、从不就地修改：保留接口返回的原始顺序（Git --sort=-version:refname），展示顺序由 sortTags 派生。 */
   let rawTags = $state.raw<TagRecord[]>([]);
@@ -119,7 +197,10 @@
   let nameInput = $state<HTMLInputElement | null>(null);
   let searchInput = $state<HTMLInputElement | null>(null);
   let createToggle = $state<HTMLButtonElement | null>(null);
-  let listBox = $state<HTMLDivElement | null>(null);
+  /** 列表滚动容器（虚拟列表根元素）。 */
+  function listBox(): HTMLElement | null {
+    return typeof document === "undefined" ? null : document.getElementById(listId);
+  }
   /** 确认区打开前的焦点和列表滚动位置，收起时原样还回去。 */
   let promptOrigin: { focus: HTMLElement | null; scrollTop: number } | null = null;
   let query = $state("");
@@ -131,7 +212,7 @@
   let localBusy = $state(false);
   let errorText = $state<string | null>(null);
   let confirmTag = $state.raw<TagRecord | null>(null);
-  let confirmRemoteDelete = $state.raw<{ tag: TagRecord; remoteName: string; remoteOid: string } | null>(null);
+  let confirmRemoteDelete = $state.raw<{ tag: TagRecord; remoteName: string; remoteOid: string; localExists: boolean } | null>(null);
   let alsoDeleteLocalTag = $state(false);
   let copied = $state<string | null>(null);
   let menu = $state<ContextMenuRequest | null>(null);
@@ -143,6 +224,8 @@
   let selectedRemote = $state<string | null>(null);
   /** 远程上的标签（名称到解引用后的 oid）；null 表示还不知道或读不到。 */
   let remoteTags = $state.raw<Map<string, string> | null>(null);
+  /** 远程引用本身的值（附注标签为标签对象 oid）：强制推送的 lease 期望值；旧后端为 null。 */
+  let remoteObjects = $state.raw<Map<string, string | null>>(new Map());
   /** 已经开始读取远程标签的仓库与远程；隐藏期间换了仓库或远程，重新显示时再读。 */
   let remoteFor: string | null = null;
   let remoteChecking = $state(false);
@@ -156,7 +239,7 @@
   let defaultRemote = $derived(opened.snapshot.branch.upstream?.split("/")[0] || remoteNames[0] || "origin");
   let remote = $derived(selectedRemote && remoteNames.includes(selectedRemote) ? selectedRemote : defaultRemote);
   let remoteKey = $derived(`${opened.summary.path}\u0000${remote}`);
-  /** pane 布局左栏的状态筛选；远程状态未知时只能看全部。 */
+  /** 左栏的状态筛选；远程状态未知时只能看全部。 */
   let filter = $state<TagFilter>("all");
   /** 多系列（命名空间）筛选；null 表示全部系列，仅在识别出 ≥2 个系列时在左栏展示。 */
   let selectedSeries = $state<string | null>(null);
@@ -168,8 +251,21 @@
   let seriesScopedTags = $derived(
     activeSeries === null ? tags : tags.filter((tag) => parseTagIdentity(tag.name).series === activeSeries),
   );
-  let counts = $derived(filterCounts(seriesScopedTags, remoteTags));
-  let activeFilter = $derived<TagFilter>(layout === "pane" && counts.unpushed !== null ? filter : "all");
+  /** R3 仅远程存在的标签，以伪 TagRecord 形式进入列表（只有名称与目标）。 */
+  let remoteOnly = $derived(
+    remoteOnlyTags(
+      rawTags,
+      remoteTags ? [...remoteTags].map(([tagName, oid]) => ({ name: tagName, oid, objectOid: remoteObjects.get(tagName) ?? null })) : null,
+    ),
+  );
+  let remoteOnlyRecords = $derived<TagRecord[]>(
+    remoteOnly
+      .filter((item) => activeSeries === null || parseTagIdentity(item.name).series === activeSeries)
+      .map((item) => ({ name: item.name, targetOid: item.oid, objectOid: item.objectOid ?? undefined, message: "", createdAt: 0 })),
+  );
+  let remoteOnlyNames = $derived(new Set(remoteOnly.map((item) => item.name)));
+  let counts = $derived({ ...filterCounts(seriesScopedTags, remoteTags), remoteOnly: remoteTags ? remoteOnlyRecords.length : null });
+  let activeFilter = $derived<TagFilter>(counts.unpushed !== null ? filter : "all");
   let filterDisabledReason = $derived(
     counts.unpushed !== null ? undefined : remoteChecking ? `正在读取 ${remote} 上的标签，读完后才能按远程状态筛选` : `远程状态未知，无法按远程状态筛选：${remoteError ?? `无法确认 ${remote} 上的标签`}`,
   );
@@ -182,6 +278,10 @@
   );
   let needle = $derived(query.trim().toLowerCase());
   let visible = $derived.by(() => {
+    if (activeFilter === "remoteOnly") {
+      if (!needle) return remoteOnlyRecords;
+      return remoteOnlyRecords.filter((tag) => tag.name.toLowerCase().includes(needle) || tag.targetOid.startsWith(needle));
+    }
     if (!needle && activeFilter === "all" && activeSeries === null) return tags;
     const index = searchIndex;
     return tags.filter((tag, position) => {
@@ -192,26 +292,59 @@
       return entry.oid.startsWith(needle) || entry.text.includes(needle);
     });
   });
+  let visibleNames = $derived(visible.map((tag) => tag.name));
   let headOid = $derived(opened.snapshot.branch.headOid ?? null);
   /** 名称到列表位置：选中项、上一个标签与重名校验都按名查，不再每次线性扫描。 */
   let tagPositions = $derived(new Map(tags.map((tag, position) => [tag.name, position])));
   let unpushedTags = $derived(remoteTags ? tags.filter((tag) => tagRemoteState(tag, remoteTags) === "unpushed") : []);
-  /** 读取标签失败的原因，显示在左栏。 */
+  /** 本地多余（远程没有）的标签：清理预览的候选。 */
+  let extraLocalTags = $derived(localOnlyTags(tags, remoteTags));
+  /** 读取标签失败的原因。 */
   let loadFailure = $state<string | null>(null);
-  /** 批量推送：确认框、进度与结束汇报。 */
+  /** 批量推送未推送标签的确认框。 */
   let confirmBatch = $state.raw<TagRecord[] | null>(null);
-  let batchProgress = $state<{ done: number; total: number } | null>(null);
-  /** skipped：因用户取消登录而没有处理的标签。 */
-  let batchReport = $state<{ ok: number; failed: { name: string; reason: string }[]; skipped: string[] } | null>(null);
+  /** R4 多选批量操作的确认框。 */
+  let batchPrompt = $state<{ action: TagBatchAction; names: string[]; deleteLocal: boolean } | null>(null);
+  /** R3 清理本地多余标签：预览勾选。 */
+  let cleanupPrompt = $state<{ candidates: TagRecord[]; checked: string[] } | null>(null);
+  /** 批量执行中：进度、是否在等登录。 */
+  let batch = $state<{ action: TagBatchAction; done: number; total: number; remote: string; paused: boolean; cancelling: boolean } | null>(null);
+  let batchRunner: TagBatchRunner | null = null;
+  /** 批量结束后的逐条结果，失败项可单独重试。 */
+  let batchReport = $state.raw<{ action: TagBatchAction; results: TagBatchResult[]; remote: string; path: string; deleteLocal: boolean } | null>(null);
+  let retryingName = $state<string | null>(null);
+  /** R4 多选：已选标签与 Shift 锚点。 */
+  let selection = $state.raw<TagSelection>(EMPTY_SELECTION);
+  /** dialog 布局的键盘当前行（pane 布局跟随详情选中项）。 */
+  let focusName = $state<string | null>(null);
+  /** R5 签名验证结果缓存（按名称 + 标签对象）。 */
+  let verifyCache = $state.raw<Map<string, TagVerifyResult>>(new Map());
+  let verifying = $state.raw<Set<string>>(new Set());
+  /** R1 检出标签确认。 */
+  let checkoutPrompt = $state<{ tag: TagRecord; error: string | null } | null>(null);
+  /** R1 基于标签新建分支（宿主未接管时的简易表单）。 */
+  let branchPrompt = $state<{ tag: TagRecord; name: string; checkout: boolean; error: string | null } | null>(null);
+  /** R2 移动 / 重打标签。 */
+  let movePrompt = $state<{ tag: TagRecord; target: string; summary: string | null; error: string | null } | null>(null);
+  /** R2 远程不同的标签：确认后以 lease 保护强制推送。 */
+  let forcePrompt = $state<{ tag: TagRecord; remoteOid: string; error: string | null } | null>(null);
+  /** 创建遇到同名标签（后端 tag_duplicate）时记下名称，提供移动入口。 */
+  let createDuplicate = $state<string | null>(null);
   /** 相对时间的参考时刻：按最近一次文字变化定时刷新。 */
   let now = $state(Date.now());
   let nameTouched = false;
   let targetPreview = $state<{ tone: "loading" | "ok" | "error"; text: string; title?: string } | null>(null);
-  let nameError = $derived(
-    layout === "pane" && name !== "" ? validateTagName(name, tagPositions.has(name) ? [name] : []) : null,
-  );
+  let nameError = $derived(name !== "" ? validateTagName(name, tagPositions.has(name) ? [name] : []) : null);
+  /** 名称与已有标签重名：在提示旁给出「移动现有标签」。 */
+  let duplicateTag = $derived.by(() => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    const position = tagPositions.get(trimmed);
+    if (position !== undefined && (nameError !== null || createDuplicate === trimmed)) return tags[position];
+    return null;
+  });
   let headMissing = $derived(
-    layout === "pane" && target.trim().toUpperCase() === "HEAD" && (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid),
+    target.trim().toUpperCase() === "HEAD" && (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid),
   );
   let createDisabledReason = $derived(
     blocked
@@ -261,6 +394,9 @@
   /** pane 布局：右侧详情跟随的标签名；不存在（被删、换仓库）时回落到列表第一项。 */
   let selectedName = $state<string | null>(null);
   let selectedTag = $derived.by(() => {
+    if (activeFilter === "remoteOnly") {
+      return visible.find((tag) => tag.name === selectedName) ?? visible[0] ?? null;
+    }
     const position = selectedName === null ? undefined : tagPositions.get(selectedName);
     return (position === undefined ? null : tags[position]) ?? visible[0] ?? null;
   });
@@ -269,6 +405,36 @@
     activeSeries !== null ? activeSeries : hasMultiSeries && selectedTag ? parseTagIdentity(selectedTag.name).series : null,
   );
   let versionSuggestions = $derived(suggestNextVersions(rawTags, { series: createSeries }));
+  /** 键盘当前行（roving tabindex）：pane 跟随详情选中项，dialog 跟随方向键。 */
+  let currentName = $derived.by(() => {
+    if (layout === "pane") return selectedTag?.name ?? null;
+    return focusName !== null && visibleNames.includes(focusName) ? focusName : (visibleNames[0] ?? null);
+  });
+  let currentIndex = $derived(currentName === null ? null : visibleNames.indexOf(currentName));
+  let multi = $derived(selection.selected.size > 1);
+  let selectedNames = $derived(multi ? orderedSelection(selection, visibleNames) : []);
+
+  // 筛选、搜索或刷新后只保留仍可见的已选项。
+  $effect(() => {
+    const names = visibleNames;
+    untrack(() => {
+      const next = pruneSelection(selection, names);
+      if (next !== selection) selection = next;
+    });
+  });
+
+  function isRemoteOnly(tag: Pick<TagRecord, "name">): boolean {
+    return remoteOnlyNames.has(tag.name) && !tagPositions.has(tag.name);
+  }
+
+  function rowSelected(tag: TagRecord): boolean {
+    if (selection.selected.size > 0) return selection.selected.has(tag.name);
+    return layout === "pane" && !creating && selectedTag?.name === tag.name;
+  }
+
+  function verificationOf(tag: TagRecord) {
+    return tagVerifyView(verifyCache.get(tagVerifyKey(tag)), tag.signed);
+  }
 
   function setSortOrder(next: TagSortOrder) {
     if (next === activeSortOrder) return;
@@ -284,7 +450,11 @@
     }
   }
 
-  // 排序切换后若当前已选标签仍在可见列表内，滚动使其保持可见位置。
+  function rowElement(tagName: string): HTMLElement | null {
+    return Array.from(listBox()?.querySelectorAll<HTMLElement>("[data-tag-row]") ?? []).find((el) => el.dataset.tagRow === tagName) ?? null;
+  }
+
+  // 排序切换后若当前已选标签仍在可见列表内，滚动使其保持可见位置（虚拟列表跟随 activeIndex）。
   let lastSortOrder = untrack(() => activeSortOrder);
   $effect(() => {
     const currentOrder = activeSortOrder;
@@ -293,12 +463,7 @@
     if (layout !== "pane" || !active) return;
     const keepName = untrack(() => selectedTag?.name ?? null);
     if (!keepName) return;
-    void tick().then(() => {
-      const row = Array.from(listBox?.querySelectorAll<HTMLElement>("[data-tag-row]") ?? []).find(
-        (el) => el.dataset.tagRow === keepName,
-      );
-      row?.scrollIntoView?.({ block: "nearest" });
-    });
+    void tick().then(() => rowElement(keepName)?.scrollIntoView?.({ block: "nearest" }));
   });
 
   // 列表行的相对时间：到下一次文字变化时刷新一次，不做固定间隔轮询。
@@ -314,13 +479,13 @@
 
   // 新建表单：名称为空时预填下一个版本号（标签读完后也补一次），用户动过就不再改。
   $effect(() => {
-    if (layout !== "pane" || !creating || !loaded?.ok) return;
+    if (!creating || !loaded?.ok) return;
     void rawTags;
     untrack(() => prefillName());
   });
 
   function prefillName() {
-    if (layout !== "pane" || nameTouched || name !== "") return;
+    if (nameTouched || name !== "") return;
     const suggestion = versionSuggestions[0]?.version ?? suggestNextVersion(rawTags);
     if (!suggestion) return;
     name = suggestion;
@@ -331,7 +496,7 @@
 
   // 新建表单的目标摘要：HEAD 立即解析，其它输入防抖 300ms 后用 resolveRevision 显示提交标题。
   $effect(() => {
-    if (layout !== "pane" || !creating) {
+    if (!creating) {
       targetPreview = null;
       return;
     }
@@ -347,6 +512,7 @@
       targetPreview = { tone: "error", text: "仓库还没有提交" };
       return;
     }
+    if (typeof api.resolveRevision !== "function") return;
     let alive = true;
     targetPreview = { tone: "loading", text: "正在查找提交…" };
     const timer = setTimeout(
@@ -371,24 +537,98 @@
     };
   });
 
-  function selectTag(tag: TagRecord) {
+  /** 详情跟随这个标签；新建表单收起（写入在途时保留）。 */
+  function showTag(tag: TagRecord) {
     selectedName = tag.name;
+    focusName = tag.name;
     if (creating && !writing) void closeCreate(false);
   }
 
-  /** 左栏标签列表的方向键：只移动选中并把焦点交给那一行，不触发任何写入。 */
-  function moveSelection(event: KeyboardEvent) {
-    const index = selectedTag ? visible.findIndex((tag) => tag.name === selectedTag.name) : -1;
+  /** 点击行：普通点击单选，Ctrl/Cmd 切换，Shift 区间。 */
+  function clickRow(event: MouseEvent, tag: TagRecord) {
+    const toggle = event.ctrlKey || event.metaKey;
+    const range = event.shiftKey;
+    const base = selection.selected.size === 0 && currentName ? { selected: new Set([currentName]), anchor: currentName } : selection;
+    selection = pickTag(base, visibleNames, tag.name, { toggle, range });
+    showTag(tag);
+  }
+
+  async function focusRow(tagName: string) {
+    await tick();
+    const row = rowElement(tagName);
+    row?.focus();
+    row?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function moveTo(tag: TagRecord, extend: boolean) {
+    if (extend) {
+      const base = selection.selected.size === 0 && currentName ? { selected: new Set([currentName]), anchor: currentName } : selection;
+      selection = pickTag(base, visibleNames, tag.name, { range: true });
+    } else {
+      selection = pickTag(EMPTY_SELECTION, visibleNames, tag.name);
+    }
+    showTag(tag);
+    void focusRow(tag.name);
+  }
+
+  /**
+   * 列表键盘：上下键 / Home / End 移动（Shift 扩展区间），Space 切换选择，Ctrl/Cmd+A 全选，
+   * Esc 收回多选，Enter 查看提交（仅远程标签打开菜单），Delete 删除（多选时批量），菜单键 / Shift+F10 打开菜单。
+   */
+  function onListKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event)) return;
+    const rowEl = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-tag-row]") : null;
+    if (!rowEl || rowEl !== event.target) return;
+    const tagName = rowEl.dataset.tagRow ?? "";
+    const index = visibleNames.indexOf(tagName);
+    const tag = visible[index];
+    if (!tag) return;
+    if (isContextKey(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      openMenuFor(tag, pointFor(rowEl), rowEl);
+      return;
+    }
+    const command = event.ctrlKey || event.metaKey;
+    if (command && !event.altKey && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      selection = selectAllTags(visibleNames, tagName);
+      return;
+    }
+    if (event.key === " " && !command && !event.altKey) {
+      event.preventDefault();
+      const base = selection.selected.size === 0 && currentName ? { selected: new Set([currentName]), anchor: currentName } : selection;
+      selection = pickTag(base, visibleNames, tagName, { toggle: true });
+      return;
+    }
+    if (event.key === "Escape" && multi) {
+      event.preventDefault();
+      event.stopPropagation();
+      selection = pickTag(EMPTY_SELECTION, visibleNames, tagName);
+      return;
+    }
+    if (command || event.altKey) return;
     const next = nextIndex(index, event.key, visible.length);
-    if (next === null) return;
-    event.preventDefault();
-    const tag = visible[next];
-    selectTag(tag);
-    void tick().then(() => {
-      const row = Array.from(listBox?.querySelectorAll<HTMLElement>("[data-tag-row]") ?? []).find((el) => el.dataset.tagRow === tag.name);
-      row?.focus();
-      row?.scrollIntoView?.({ block: "nearest" });
-    });
+    if (next !== null && (event.key !== "j" && event.key !== "k" ? true : !event.shiftKey)) {
+      event.preventDefault();
+      moveTo(visible[next], event.shiftKey);
+      return;
+    }
+    if (event.shiftKey) return;
+    if (layout === "pane" && creating) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (isRemoteOnly(tag)) openMenuFor(tag, pointFor(rowEl), rowEl);
+      else if (!blocked) onOpenHistory(tag.targetOid);
+      return;
+    }
+    if (event.key === "Delete" || event.key === "Backspace") {
+      event.preventDefault();
+      if (blocked) return;
+      if (multi) askBatch("deleteLocal");
+      else if (isRemoteOnly(tag)) askRemoveRemote(tag, false);
+      else void askRemove(tag);
+    }
   }
 
   // 重新显示时相对时间先对齐当前时刻，隐藏期间没有定时刷新。
@@ -410,6 +650,7 @@
       if (remoteFor === key) return;
       remoteFor = key;
       remoteTags = null;
+      remoteObjects = new Map();
       remoteError = null;
       void loadRemoteTags();
     });
@@ -417,6 +658,26 @@
 
   $effect(() => () => {
     remoteToken += 1;
+  });
+
+  // 外部请求定位某个标签（例如历史标签胶囊「在标签视图中查看」）。
+  $effect(() => {
+    const wanted = revealTag;
+    if (!wanted || !loaded?.ok || !active) return;
+    untrack(() => {
+      const position = tagPositions.get(wanted);
+      onRevealTagConsumed?.();
+      if (position === undefined) {
+        onNotice(`没有找到标签 ${wanted}，可能已被删除。`);
+        return;
+      }
+      query = "";
+      filter = "all";
+      selectedSeries = null;
+      selection = pickTag(EMPTY_SELECTION, [wanted], wanted);
+      showTag(tags[position]);
+      void focusRow(wanted);
+    });
   });
 
   async function loadRemoteTags() {
@@ -431,6 +692,7 @@
         return;
       }
       remoteTags = new Map(listed.map((tag) => [tag.name, tag.oid]));
+      remoteObjects = new Map(listed.map((tag) => [tag.name, tag.objectOid ?? null]));
       remoteError = null;
       remoteChecking = false;
     } catch (error) {
@@ -447,12 +709,16 @@
         return;
       }
       remoteTags = null;
+      remoteObjects = new Map();
       remoteError = failure.message;
       remoteChecking = false;
     }
   }
 
   function remoteStatus(tag: TagRecord): { label: string; tone: string; title: string; canPush: boolean } {
+    if (isRemoteOnly(tag)) {
+      return { label: "仅远程", tone: "info", title: `只在 ${remote} 上存在，本地没有这个标签`, canPush: false };
+    }
     if (!remoteTags) {
       return remoteChecking
         ? { label: "正在检查远程", tone: "skip", title: `正在读取 ${remote} 上的标签`, canPush: true }
@@ -464,7 +730,7 @@
     return {
       label: "远程不同",
       tone: "danger",
-      title: `${remote} 上的同名标签指向 ${shortOid(oid)}，本地指向 ${shortOid(tag.targetOid)}。这里不提供覆盖，请先核对。`,
+      title: `${remote} 上的同名标签指向 ${shortOid(oid)}，本地指向 ${shortOid(tag.targetOid)}。普通推送不会覆盖，可在菜单中移动标签或强制推送。`,
       canPush: false,
     };
   }
@@ -517,9 +783,11 @@
   async function loadTags() {
     const path = opened.summary.path;
     const key = `${path}:${opened.generation}`;
-    const result = await run(async () => {
+    await run(async () => {
       try {
         const state = await api.tagState(path, opened.generation, nextId());
+        // 先换上列表再标记读完：依赖「已读完」的逻辑（定位标签等）看到的就是这份列表。
+        if (opened.summary.path === path) applyRead(state);
         loaded = { key, ok: true };
         loadFailure = null;
         return state;
@@ -529,7 +797,6 @@
         throw error;
       }
     }, true);
-    if (result && opened.summary.path === path) applyRead(result);
   }
 
   async function create() {
@@ -540,17 +807,26 @@
     const signed = signTag;
     const annotated = trimmedMessage.length > 0 || signed;
     if (!tagName || !target.trim()) return;
-    if (layout === "pane" && (nameError || headMissing)) return;
+    if (nameError || headMissing) return;
+    createDuplicate = null;
     // 提交按钮在途时会被禁用，先把焦点放回一直可用的名称框。
     nameInput?.focus();
-    const result = await write(() =>
-      signed
-        ? api.createTag(current.summary.path, tagName, tagTarget, trimmedMessage || tagName, current.generation, nextId(), true)
-        : api.createTag(current.summary.path, tagName, tagTarget, trimmedMessage, current.generation, nextId()),
-    );
+    const result = await write(async () => {
+      try {
+        return signed
+          ? await api.createTag(current.summary.path, tagName, tagTarget, trimmedMessage || tagName, current.generation, nextId(), true)
+          : await api.createTag(current.summary.path, tagName, tagTarget, trimmedMessage, current.generation, nextId());
+      } catch (error) {
+        if (normalizeError(error).code === "tag_duplicate") createDuplicate = tagName;
+        throw error;
+      }
+    });
     if (opened.summary.path !== current.summary.path) return;
-    // 失败时表单和焦点都留着，让用户直接修改后重试。
-    if (!result) return;
+    // 失败时表单和焦点都留着，让用户直接修改后重试；同名时刷新列表以便提供「移动」入口。
+    if (!result) {
+      if (createDuplicate === tagName && !tagPositions.has(tagName)) void loadTags();
+      return;
+    }
     apply(result);
     selectedName = tagName;
     void closeCreate();
@@ -562,7 +838,7 @@
     prefillName();
     await tick();
     nameInput?.focus();
-    if (layout === "pane" && name && !nameTouched) nameInput?.select();
+    if (name && !nameTouched) nameInput?.select();
   }
 
   /** 创建或取消后收起并清空；表单节点随之消失，焦点交还给「新建标签」按钮。 */
@@ -574,6 +850,7 @@
     targetSummary = null;
     message = "";
     signTag = false;
+    createDuplicate = null;
     if (!refocus) return;
     await tick();
     createToggle?.focus();
@@ -585,6 +862,30 @@
     loaded = null;
   }
 
+  function rememberOrigin() {
+    promptOrigin = {
+      focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      scrollTop: listBox()?.scrollTop ?? 0,
+    };
+  }
+
+  /** 确认框收起后还原列表滚动，焦点回到触发处；它已不存在时落在搜索框。 */
+  async function restoreOrigin() {
+    const origin = promptOrigin;
+    promptOrigin = null;
+    await tick();
+    const box = listBox();
+    if (box && origin) box.scrollTop = origin.scrollTop;
+    const focusTarget = origin?.focus;
+    if (focusTarget?.isConnected && !focusTarget.matches(":disabled")) focusTarget.focus({ preventScroll: true });
+    else searchInput?.focus();
+  }
+
+  /** 推送失败且是认证问题时交给就地登录；返回 true 表示已接手。 */
+  function offerLogin(failure: AppFailure, action: string, retry: (credential: HttpCredential) => Promise<AppFailure | null>): boolean {
+    return failure.code === "auth" && Boolean(failure.authTarget) && Boolean(onAuthRequired?.(failure, action, retry));
+  }
+
   async function push(tag: TagRecord) {
     const current = opened;
     const targetRemote = remote;
@@ -593,11 +894,7 @@
         return await api.pushTag(current.summary.path, targetRemote, tag.name, current.generation, nextId());
       } catch (error) {
         const failure = normalizeError(error);
-        if (
-          failure.code === "auth" &&
-          failure.authTarget &&
-          onAuthRequired?.(failure, `推送标签 ${tag.name}`, (credential) => retryPushTag(current.summary.path, targetRemote, tag, credential))
-        ) {
+        if (offerLogin(failure, `推送标签 ${tag.name}`, (credential) => retryPushTag(current.summary.path, targetRemote, tag, credential))) {
           throw { ...failure, message: `推送标签 ${tag.name} 到 ${targetRemote} 需要登录远程，登录后将自动重试。` };
         }
         throw error;
@@ -629,175 +926,594 @@
     }
   }
 
+  /* ---------------------------------------------------------------- *
+   * R4 批量执行：串行、可取消、认证失败暂停续跑，结束后逐条结果与单项重试
+   * ---------------------------------------------------------------- */
+
   /** 批量推送未推送的标签：先确认；远程不同的标签不在范围内。 */
   function askPushAll() {
     if (blocked || !remoteTags || unpushedTags.length === 0) return;
-    promptOrigin = {
-      focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-      scrollTop: listBox?.scrollTop ?? 0,
-    };
+    rememberOrigin();
     confirmBatch = [...unpushedTags];
   }
 
   async function closeBatchConfirm() {
-    const origin = promptOrigin;
-    promptOrigin = null;
     confirmBatch = null;
-    await tick();
-    if (listBox && origin) listBox.scrollTop = origin.scrollTop;
-    const focusTarget = origin?.focus;
-    if (focusTarget?.isConnected && !focusTarget.matches(":disabled")) focusTarget.focus({ preventScroll: true });
-    else searchInput?.focus();
+    await restoreOrigin();
   }
 
-  /**
-   * 串行推送，全程持有一次写锁。遇到认证失败时停下交给外壳就地登录，登录后从当前标签继续；
-   * 其它失败记下原因后继续下一个。
-   */
   async function pushAll() {
     const queue = confirmBatch;
     if (!queue || blocked) return;
-    const current = opened;
-    const targetRemote = remote;
     await closeBatchConfirm();
-    batchReport = null;
-    const outcome = { ok: 0, failed: [] as { name: string; reason: string }[] };
-    if (blocked) return;
-    writing = true;
+    await startBatch("push", queue.map((tag) => tag.name), false);
+  }
+
+  /** 每个动作对哪些已选标签生效（按可见顺序）。 */
+  function batchTargets(action: TagBatchAction, names: readonly string[]): string[] {
+    return names.filter((tagName) => {
+      const remoteOnlyTag = isRemoteOnly({ name: tagName });
+      if (action === "fetch") return remoteOnlyTag;
+      if (remoteOnlyTag) return action === "deleteRemote";
+      const position = tagPositions.get(tagName);
+      const tag = position === undefined ? null : tags[position];
+      if (!tag) return false;
+      if (action === "push") return !remoteTags || tagRemoteState(tag, remoteTags) === "unpushed";
+      if (action === "deleteRemote") return Boolean(remoteTags?.has(tagName));
+      if (action === "verify") return tag.signed === true;
+      return true;
+    });
+  }
+
+  function batchUnavailable(action: TagBatchAction, names: readonly string[]): string | null {
+    if (blocked || batch) return BUSY_REASON;
+    if (action === "verify" && typeof api.tagVerify !== "function") return "当前版本不支持验证签名";
+    if ((action === "deleteRemote" || action === "fetch") && !remoteTags) {
+      return remoteChecking ? `正在读取 ${remote} 上的标签` : `远程状态未知：${remoteError ?? `无法确认 ${remote} 上的标签`}`;
+    }
+    if (batchTargets(action, names).length > 0) return null;
+    return {
+      push: "所选标签都已推送或与远程不同",
+      deleteLocal: "所选都是仅远程标签，本地没有可删除的",
+      deleteRemote: `所选标签在 ${remote} 上都不存在`,
+      fetch: "所选标签本地都已存在，没有仅远程的标签",
+      verify: "所选标签都没有签名",
+    }[action];
+  }
+
+  /** 破坏性批量操作先确认；拉取与验证直接执行。 */
+  function askBatch(action: TagBatchAction, names: readonly string[] = selectedNames) {
+    const targets = batchTargets(action, names);
+    if (targets.length === 0 || batchUnavailable(action, names)) return;
+    if (action === "fetch" || action === "verify") {
+      void startBatch(action, targets, false);
+      return;
+    }
+    rememberOrigin();
+    batchPrompt = { action, names: targets, deleteLocal: false };
+  }
+
+  async function closeBatchPrompt() {
+    batchPrompt = null;
+    await restoreOrigin();
+  }
+
+  async function confirmBatchPrompt() {
+    const pending = batchPrompt;
+    if (!pending || blocked) return;
+    await closeBatchPrompt();
+    await startBatch(pending.action, pending.names, pending.deleteLocal);
+  }
+
+  /** 一个动作的单块执行函数：generation 随每次写入前进，结果写回列表与远程状态。 */
+  function batchStep(action: TagBatchAction, path: string, targetRemote: string, deleteLocal: boolean): TagBatchStep {
+    let generation = opened.generation;
+    const gen = () => Math.max(generation, opened.generation);
+    const current = () => opened.summary.path === path;
+    /** 「同时删除本地」只对开始时本地存在的标签生效。 */
+    const localAtStart = new Set(rawTags.map((tag) => tag.name));
+    return async (names, credential) => {
+      if (action === "verify") {
+        const report = await api.tagVerify(path, names, opened.generation, nextId());
+        if (current()) storeVerification(report.results);
+        return names.map((tagName) => {
+          const result = report.results.find((item) => item.name === tagName);
+          const view = tagVerifyView(result, true);
+          return { name: tagName, ok: result?.status === "valid", reason: view?.title ?? "没有返回验证结果" };
+        });
+      }
+      if (action === "fetch") {
+        const result = await api.tagFetch(path, targetRemote, names, gen(), nextId(), credential);
+        generation = result.state.generation;
+        if (current()) apply(result.state);
+        const issues = new Map(result.issues.map((issue) => [issue.name, issue]));
+        return names.map((tagName) => {
+          const issue = issues.get(tagName);
+          return issue ? { name: tagName, ok: false, reason: issue.message } : { name: tagName, ok: true };
+        });
+      }
+      const [tagName] = names;
+      let state: TagState;
+      if (action === "push") {
+        state = await api.pushTag(path, targetRemote, tagName, gen(), nextId(), credential);
+      } else if (action === "deleteLocal") {
+        state = await api.deleteTag(path, tagName, true, gen(), nextId());
+      } else {
+        const alsoLocal = deleteLocal && localAtStart.has(tagName);
+        state = await api.deleteRemoteTag(path, targetRemote, tagName, alsoLocal, true, gen(), nextId(), credential);
+      }
+      generation = state.generation;
+      if (!current()) return;
+      const local = rawTags.find((tag) => tag.name === tagName);
+      apply(state);
+      if (remoteTags && action === "push" && local) remoteTags = new Map(remoteTags).set(tagName, local.targetOid);
+      if (remoteTags && action === "deleteRemote") {
+        const nextMap = new Map(remoteTags);
+        nextMap.delete(tagName);
+        remoteTags = nextMap;
+      }
+    };
+  }
+
+  function lockBatch(action: TagBatchAction) {
+    const reading = action === "verify";
+    if (!reading) writing = true;
     localBusy = true;
     errorText = null;
-    onBusy("tag");
-    let paused = false;
-    try {
-      paused = await pushQueue(current.summary.path, targetRemote, [...queue], outcome, null);
-    } finally {
+    if (!reading) onBusy("tag");
+  }
+
+  function unlockBatch(action: TagBatchAction) {
+    if (action !== "verify") {
       writing = false;
-      localBusy = false;
       onBusy(null);
-      batchProgress = null;
     }
-    if (opened.summary.path !== current.summary.path) return;
-    if (!paused) finishBatch(targetRemote, outcome);
+    localBusy = false;
   }
 
-  /**
-   * 逐个推送并从 pending 前端移出已处理的标签；返回 true 表示已为认证暂停，
-   * 剩余标签（pending 本身）交给登录后的重试，从同一个标签继续。
-   */
-  async function pushQueue(
-    path: string,
-    targetRemote: string,
-    pending: TagRecord[],
-    outcome: { ok: number; failed: { name: string; reason: string }[] },
-    credential: HttpCredential | null,
-  ): Promise<boolean> {
-    const total = outcome.ok + outcome.failed.length + pending.length;
-    let generation = opened.generation;
-    while (pending.length > 0) {
-      if (opened.summary.path !== path) return false;
-      const tag = pending[0];
-      batchProgress = { done: total - pending.length, total };
-      try {
-        const state = await api.pushTag(path, targetRemote, tag.name, Math.max(generation, opened.generation), nextId(), credential);
-        generation = state.generation;
-        pending.shift();
-        outcome.ok += 1;
-        if (opened.summary.path !== path) return false;
-        apply(state);
-        if (remoteTags) remoteTags = new Map(remoteTags).set(tag.name, tag.targetOid);
-      } catch (error) {
-        const failure = normalizeError(error);
-        if (failure.code === "auth" && failure.authTarget) {
-          // 带凭据仍被拒：交回登录框，用户改对后从同一个标签继续。
-          if (credential !== null) throw failure;
-          const offered = onAuthRequired?.(
-            failure,
-            `推送 ${pending.length} 个标签`,
-            (login) => retryPushQueue(path, targetRemote, pending, outcome, login),
-            () => cancelPushQueue(path, targetRemote, pending, outcome),
-          );
-          if (offered) {
-            errorText = `推送标签到 ${targetRemote} 需要登录远程，登录后将继续推送剩余 ${pending.length} 个标签。`;
-            return true;
-          }
-        }
-        pending.shift();
-        outcome.failed.push({ name: tag.name, reason: failure.message });
+  async function startBatch(action: TagBatchAction, names: string[], deleteLocal: boolean) {
+    if (blocked || names.length === 0) return;
+    const path = opened.summary.path;
+    const targetRemote = remote;
+    batchReport = null;
+    const runner = new TagBatchRunner(action, names, batchStep(action, path, targetRemote, deleteLocal));
+    batchRunner = runner;
+    batch = { action, done: 0, total: runner.total, remote: targetRemote, paused: false, cancelling: false };
+    lockBatch(action);
+    let outcome: TagBatchOutcome;
+    try {
+      outcome = await runner.run(null, (done, total) => {
+        if (batch && batchRunner === runner) batch = { ...batch, done, total };
+      });
+    } finally {
+      unlockBatch(action);
+    }
+    if (opened.summary.path !== path) {
+      batch = null;
+      batchRunner = null;
+      return;
+    }
+    handleOutcome(runner, outcome, path, targetRemote, deleteLocal);
+  }
+
+  function pausedMessage(action: TagBatchAction, targetRemote: string, left: number): string {
+    if (action === "push") return `推送标签到 ${targetRemote} 需要登录远程，登录后将继续推送剩余 ${left} 个标签。`;
+    const verb = TAG_BATCH_LABELS[action].verb;
+    return `${verb}（${targetRemote}）需要登录远程，登录后将继续处理剩余 ${left} 个标签。`;
+  }
+
+  function handleOutcome(runner: TagBatchRunner, outcome: TagBatchOutcome, path: string, targetRemote: string, deleteLocal: boolean) {
+    if (outcome.kind === "auth") {
+      const left = runner.pending.length;
+      const offered = onAuthRequired?.(
+        outcome.failure,
+        `${TAG_BATCH_LABELS[runner.action].verb} ${left} 个标签`,
+        (login) => resumeBatch(runner, path, targetRemote, deleteLocal, login),
+        () => cancelBatchLogin(runner, path, targetRemote, deleteLocal),
+      );
+      if (offered) {
+        errorText = pausedMessage(runner.action, targetRemote, left);
+        if (batch) batch = { ...batch, paused: true };
+        return;
       }
+      runner.skipRemaining(outcome.failure.message);
     }
-    batchProgress = { done: total, total };
-    return false;
+    finishBatch(runner, targetRemote, path, deleteLocal);
   }
 
-  async function retryPushQueue(
+  async function resumeBatch(
+    runner: TagBatchRunner,
     path: string,
     targetRemote: string,
-    pending: TagRecord[],
-    outcome: { ok: number; failed: { name: string; reason: string }[] },
+    deleteLocal: boolean,
     credential: HttpCredential,
   ): Promise<AppFailure | null> {
     if (opened.summary.path !== path) return null;
     if (blocked) return { code: "busy", message: BUSY_REASON };
     errorText = null;
-    writing = true;
-    localBusy = true;
-    onBusy("tag");
+    if (batch) batch = { ...batch, paused: false };
+    lockBatch(runner.action);
+    let outcome: TagBatchOutcome;
     try {
-      await pushQueue(path, targetRemote, pending, outcome, credential);
+      outcome = await runner.run(credential, (done, total) => {
+        if (batch && batchRunner === runner) batch = { ...batch, done, total };
+      });
     } catch (error) {
       return normalizeError(error);
     } finally {
-      writing = false;
-      localBusy = false;
-      onBusy(null);
+      unlockBatch(runner.action);
     }
-    batchProgress = null;
-    if (opened.summary.path === path) finishBatch(targetRemote, outcome);
+    if (outcome.kind === "auth") {
+      if (batch) batch = { ...batch, paused: true };
+      errorText = pausedMessage(runner.action, targetRemote, runner.pending.length);
+      return outcome.failure;
+    }
+    if (opened.summary.path === path) finishBatch(runner, targetRemote, path, deleteLocal);
     return null;
   }
 
-  /** 认证暂停后用户取消登录：剩余标签不再推送，汇报已完成的部分并刷新远程状态。 */
-  function cancelPushQueue(
-    path: string,
-    targetRemote: string,
-    pending: TagRecord[],
-    outcome: { ok: number; failed: { name: string; reason: string }[] },
-  ) {
+  /** 认证暂停后用户取消登录：剩余标签不再处理，汇报已完成的部分并刷新远程状态。 */
+  function cancelBatchLogin(runner: TagBatchRunner, path: string, targetRemote: string, deleteLocal: boolean) {
     if (opened.summary.path !== path) return;
     errorText = null;
-    batchProgress = null;
-    finishBatch(targetRemote, outcome, pending.map((tag) => tag.name));
+    runner.skipRemaining("已取消登录");
+    finishBatch(runner, targetRemote, path, deleteLocal);
   }
 
-  function finishBatch(
-    targetRemote: string,
-    outcome: { ok: number; failed: { name: string; reason: string }[] },
-    skipped: string[] = [],
-  ) {
-    batchReport = { ok: outcome.ok, failed: [...outcome.failed], skipped };
-    onNotice(
-      skipped.length > 0
-        ? `已取消登录，批量推送停止：成功 ${outcome.ok}，失败 ${outcome.failed.length}，未推送 ${skipped.length}。`
-        : outcome.failed.length === 0
-        ? `已推送 ${outcome.ok} 个标签到 ${targetRemote}，没有强制覆盖。`
-        : `批量推送结束：成功 ${outcome.ok}，失败 ${outcome.failed.length}。`,
+  /** 取消在途批量：当前这一项完成后停止。 */
+  function cancelBatch() {
+    if (!batch || !batchRunner || batch.cancelling) return;
+    batchRunner.cancel();
+    batch = { ...batch, cancelling: true };
+  }
+
+  function finishBatch(runner: TagBatchRunner, targetRemote: string, path: string, deleteLocal: boolean) {
+    const results = [...runner.results];
+    const summary = summarizeBatch(results);
+    batch = null;
+    batchRunner = null;
+    batchReport = { action: runner.action, results, remote: targetRemote, path, deleteLocal };
+    const verb = TAG_BATCH_LABELS[runner.action].verb;
+    if (runner.action === "push") {
+      onNotice(
+        summary.skipped > 0
+          ? `已取消登录，批量推送停止：成功 ${summary.ok}，失败 ${summary.failed}，未推送 ${summary.skipped}。`
+          : summary.cancelled > 0
+            ? `已取消批量推送：成功 ${summary.ok}，失败 ${summary.failed}，未推送 ${summary.cancelled}。`
+            : summary.failed === 0
+              ? `已推送 ${summary.ok} 个标签到 ${targetRemote}，没有强制覆盖。`
+              : `批量推送结束：成功 ${summary.ok}，失败 ${summary.failed}。`,
+      );
+    } else {
+      const left = summary.skipped + summary.cancelled;
+      onNotice(
+        left > 0
+          ? `批量${verb}停止：成功 ${summary.ok}，失败 ${summary.failed}，未处理 ${left}。`
+          : summary.failed === 0
+            ? `批量${verb}完成：${summary.ok} 个标签。`
+            : `批量${verb}结束：成功 ${summary.ok}，失败 ${summary.failed}。`,
+      );
+    }
+    if (runner.action !== "deleteLocal" && runner.action !== "verify") void loadRemoteTags();
+    selection = EMPTY_SELECTION;
+  }
+
+  /** 结果列表里的单项重试：同一动作、同一远程，只处理这一个标签。 */
+  async function retryBatchItem(tagName: string) {
+    const report = batchReport;
+    if (!report || blocked || retryingName || opened.summary.path !== report.path) return;
+    retryingName = tagName;
+    const runner = new TagBatchRunner(report.action, [tagName], batchStep(report.action, report.path, report.remote, report.deleteLocal), 1);
+    lockBatch(report.action);
+    let outcome: TagBatchOutcome;
+    try {
+      outcome = await runner.run(null);
+    } finally {
+      unlockBatch(report.action);
+    }
+    const update = (item: TagBatchResult | undefined) => {
+      if (!item || batchReport !== report) return;
+      const shown = item.status === "ok" && !item.reason ? { ...item, reason: "重试成功" } : item;
+      batchReport = { ...report, results: replaceBatchResult(report.results, shown) };
+    };
+    if (outcome.kind === "auth") {
+      const offered = onAuthRequired?.(outcome.failure, `${TAG_BATCH_LABELS[report.action].verb} ${tagName}`, async (login) => {
+        const again = await runner.run(login);
+        if (again.kind === "auth") return again.failure;
+        update(runner.results[0]);
+        retryingName = null;
+        if (report.action !== "deleteLocal" && report.action !== "verify") void loadRemoteTags();
+        return null;
+      }, () => {
+        retryingName = null;
+      });
+      if (!offered) {
+        update({ name: tagName, status: "failed", reason: outcome.failure.message });
+        retryingName = null;
+      }
+      return;
+    }
+    update(runner.results[0]);
+    retryingName = null;
+    if (report.action !== "deleteLocal" && report.action !== "verify") void loadRemoteTags();
+  }
+
+  /* ---------------------------------------------------------------- *
+   * R3 清理本地多余标签（预览勾选后批量删除本地）与拉取仅远程标签
+   * ---------------------------------------------------------------- */
+
+  function askCleanup() {
+    if (blocked || extraLocalTags.length === 0) return;
+    rememberOrigin();
+    cleanupPrompt = { candidates: [...extraLocalTags], checked: [] };
+  }
+
+  async function closeCleanup() {
+    cleanupPrompt = null;
+    await restoreOrigin();
+  }
+
+  async function confirmCleanup() {
+    const pending = cleanupPrompt;
+    if (!pending || pending.checked.length === 0 || blocked) return;
+    const names = pending.candidates.map((tag) => tag.name).filter((tagName) => pending.checked.includes(tagName));
+    await closeCleanup();
+    await startBatch("deleteLocal", names, false);
+  }
+
+  function fetchAllRemoteOnly() {
+    if (blocked || remoteOnly.length === 0) return;
+    void startBatch("fetch", remoteOnly.map((item) => item.name), false);
+  }
+
+  /* ---------------------------------------------------------------- *
+   * R5 签名验证（只读）：详情打开或用户点「验证」时执行，结果按 (名称, 标签对象) 缓存
+   * ---------------------------------------------------------------- */
+
+  function storeVerification(results: readonly TagVerifyResult[]) {
+    if (results.length === 0) return;
+    const next = new Map(verifyCache);
+    for (const result of results) {
+      const tag = rawTags.find((item) => item.name === result.name);
+      next.set(tag ? tagVerifyKey(tag) : `${result.name}\u0000${result.tagOid}`, result);
+    }
+    verifyCache = next;
+  }
+
+  async function verifyTag(tag: TagRecord, quiet = false) {
+    const key = tagVerifyKey(tag);
+    if (verifying.has(key) || typeof api.tagVerify !== "function") return;
+    const path = opened.summary.path;
+    verifying = new Set(verifying).add(key);
+    try {
+      const report = await api.tagVerify(path, [tag.name], opened.generation, nextId());
+      if (opened.summary.path !== path) return;
+      storeVerification(report.results);
+      if (!quiet) {
+        const view = tagVerifyView(report.results.find((item) => item.name === tag.name), true);
+        if (view) onNotice(`标签 ${tag.name}：${view.title}`);
+      }
+    } catch (error) {
+      if (opened.summary.path !== path) return;
+      const failure = normalizeError(error);
+      const reason = failure.code === "remote_unsupported" ? "remote_unsupported" : null;
+      storeVerification([{ name: tag.name, tagOid: tag.objectOid ?? tag.targetOid, status: "unverifiable", reason, note: failure.message }]);
+      if (!quiet) onFailure(failure);
+    } finally {
+      const next = new Set(verifying);
+      next.delete(key);
+      verifying = next;
+    }
+  }
+
+  // pane 详情打开带签名的标签时自动验证一次（只读，不在列表加载时批量验证）。
+  $effect(() => {
+    if (layout !== "pane" || !active || creating || readBlocked) return;
+    const tag = selectedTag;
+    if (!tag?.signed || isRemoteOnly(tag) || typeof api.tagVerify !== "function") return;
+    const key = tagVerifyKey(tag);
+    untrack(() => {
+      if (verifyCache.has(key) || verifying.has(key)) return;
+      void verifyTag(tag, true);
+    });
+  });
+
+  /* ---------------------------------------------------------------- *
+   * R1 检出 / 基于标签新建分支或工作区（以目标提交 oid 调用现有接口）
+   * ---------------------------------------------------------------- */
+
+  function askCheckout(tag: TagRecord) {
+    if (blocked) return;
+    rememberOrigin();
+    checkoutPrompt = { tag, error: null };
+  }
+
+  async function closeCheckout() {
+    checkoutPrompt = null;
+    await restoreOrigin();
+  }
+
+  async function confirmCheckout() {
+    const pending = checkoutPrompt;
+    if (!pending || blocked) return;
+    const current = opened;
+    const snapshot = await write(() => api.checkoutCommit(current.summary.path, pending.tag.targetOid, current.generation, nextId()));
+    if (opened.summary.path !== current.summary.path) return;
+    if (!snapshot) {
+      if (checkoutPrompt) checkoutPrompt = { ...checkoutPrompt, error: errorText };
+      return;
+    }
+    onSnapshot(snapshot);
+    await closeCheckout();
+    onNotice(`已检出标签 ${pending.tag.name}（${shortOid(pending.tag.targetOid)}），当前处于游离 HEAD。`);
+  }
+
+  /** 检出确认里的「改为新建分支」：换成基于标签新建分支。 */
+  function checkoutAsBranch() {
+    const pending = checkoutPrompt;
+    if (!pending) return;
+    checkoutPrompt = null;
+    createBranchFromTag(pending.tag, false);
+  }
+
+  function createBranchFromTag(tag: TagRecord, worktree: boolean) {
+    if (blocked) return;
+    if (onCreateBranchFrom) {
+      onCreateBranchFrom({ oid: tag.targetOid, label: `标签 ${tag.name}`, tag: tag.name, worktree });
+      return;
+    }
+    if (worktree) return;
+    if (!promptOrigin) rememberOrigin();
+    branchPrompt = { tag, name: "", checkout: true, error: null };
+  }
+
+  async function closeBranchPrompt() {
+    branchPrompt = null;
+    await restoreOrigin();
+  }
+
+  async function confirmBranchPrompt() {
+    const pending = branchPrompt;
+    const branchName = pending?.name.trim();
+    if (!pending || !branchName || blocked) return;
+    const current = opened;
+    const result = await write(() =>
+      api.createBranchFrom(current.summary.path, branchName, pending.tag.targetOid, pending.checkout, current.generation, nextId()),
     );
+    if (opened.summary.path !== current.summary.path) return;
+    if (!result) {
+      if (branchPrompt) branchPrompt = { ...branchPrompt, error: errorText };
+      return;
+    }
+    onSnapshot(result.snapshot);
+    await closeBranchPrompt();
+    onNotice(
+      pending.checkout
+        ? `已从标签 ${pending.tag.name} 创建并切换到 ${branchName}。`
+        : `已从标签 ${pending.tag.name} 创建分支 ${branchName}，当前分支没有切换。`,
+    );
+  }
+
+  /* ---------------------------------------------------------------- *
+   * R2 移动 / 重打标签与强制推送
+   * ---------------------------------------------------------------- */
+
+  function openMove(tag: TagRecord, moveTarget?: string, summary?: string | null) {
+    if (blocked) return;
+    if (!promptOrigin) rememberOrigin();
+    movePrompt = { tag, target: moveTarget || tag.targetOid, summary: summary ?? null, error: null };
+  }
+
+  async function closeMove() {
+    movePrompt = null;
+    await restoreOrigin();
+  }
+
+  /** 远程上这个标签引用本身的值：lease 的期望值；远程没有时为 null。 */
+  function remoteLease(tagName: string): string | null {
+    const object = remoteObjects.get(tagName);
+    return object ?? remoteTags?.get(tagName) ?? null;
+  }
+
+  async function confirmMove(request: TagMoveRequest) {
+    const pending = movePrompt;
+    if (!pending || blocked) return;
+    const current = opened;
+    const tag = pending.tag;
+    const targetRemote = remote;
+    const lease = remoteLease(tag.name);
+    const moved = await write(() =>
+      api.tagMove(
+        current.summary.path,
+        tag.name,
+        tag.objectOid ?? tag.targetOid,
+        request.target,
+        request.message,
+        request.sign,
+        current.generation,
+        nextId(),
+      ),
+    );
+    if (opened.summary.path !== current.summary.path) return;
+    if (!moved) {
+      if (movePrompt) movePrompt = { ...movePrompt, error: errorText };
+      return;
+    }
+    apply(moved);
+    selectedName = tag.name;
+    const wasCreating = creating && name.trim() === tag.name;
+    await closeMove();
+    if (wasCreating) void closeCreate(false);
+    const after = moved.tags.find((item) => item.name === tag.name);
+    onNotice(`已将标签 ${tag.name} 移到 ${shortOid(after?.targetOid ?? request.target)}。`);
+    if (request.forcePush) await forcePush(tag.name, targetRemote, lease);
+  }
+
+  function askForcePush(tag: TagRecord) {
+    const remoteOid = remoteTags?.get(tag.name);
+    if (!remoteOid || blocked) return;
+    rememberOrigin();
+    forcePrompt = { tag, remoteOid, error: null };
+  }
+
+  async function closeForcePrompt() {
+    forcePrompt = null;
+    await restoreOrigin();
+  }
+
+  async function confirmForcePush() {
+    const pending = forcePrompt;
+    if (!pending || blocked) return;
+    const ok = await forcePush(pending.tag.name, remote, remoteLease(pending.tag.name));
+    if (ok) await closeForcePrompt();
+    else if (forcePrompt) forcePrompt = { ...forcePrompt, error: errorText };
+  }
+
+  /** 以 lease 保护强制推送；认证失败交给就地登录。返回是否成功。 */
+  async function forcePush(tagName: string, targetRemote: string, lease: string | null): Promise<boolean> {
+    const current = opened;
+    const result = await write(async () => {
+      try {
+        return await api.tagPushForce(current.summary.path, targetRemote, tagName, lease, opened.generation, nextId());
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (
+          offerLogin(failure, `强制推送标签 ${tagName}`, async (credential) => {
+            try {
+              const state = await api.tagPushForce(current.summary.path, targetRemote, tagName, lease, opened.generation, nextId(), credential);
+              if (opened.summary.path !== current.summary.path) return null;
+              errorText = null;
+              apply(state);
+              forcePrompt = null;
+              onNotice(`已强制推送标签 ${tagName} 到 ${targetRemote}。`);
+              void loadRemoteTags();
+              return null;
+            } catch (retryError) {
+              const retryFailure = normalizeError(retryError);
+              if (retryFailure.code === "auth") return retryFailure;
+              onFailure(retryFailure);
+              return null;
+            }
+          })
+        ) {
+          throw { ...failure, message: `强制推送标签 ${tagName} 到 ${targetRemote} 需要登录远程，登录后将自动重试。` };
+        }
+        throw error;
+      }
+    });
+    if (!result || opened.summary.path !== current.summary.path) return false;
+    apply(result);
+    onNotice(`已强制推送标签 ${tagName} 到 ${targetRemote}（lease 保护，远程未被他人改动）。`);
     void loadRemoteTags();
+    return true;
   }
 
-  function isEditableTarget(target: EventTarget | null): boolean {
-    if (!(target instanceof HTMLElement)) return false;
-    if (target.isContentEditable) return true;
-    return Boolean(target.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']"));
-  }
-
-  /** 标签视图局部快捷键；输入控件内或 IME 组字时都不处理。 */
+  /** 标签视图局部快捷键；输入控件内或 IME 组字时都不处理。行上的键由 onListKeydown 处理。 */
   function onPaneKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || isImeComposing(event)) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (isEditableTarget(event.target)) return;
-    if (menu || confirmTag || confirmRemoteDelete || confirmBatch) return;
-    const onRow = event.target instanceof HTMLElement && event.target.closest("[data-tag-row]") !== null;
+    if (menu || confirmTag || confirmRemoteDelete || confirmBatch || batchPrompt || cleanupPrompt || checkoutPrompt || branchPrompt || movePrompt || forcePrompt) return;
     if (event.key === "/") {
       // 新建表单打开时只聚焦搜索，保留表单和已填写的内容。
       event.preventDefault();
@@ -808,18 +1524,13 @@
       if (creating) return;
       event.preventDefault();
       void openCreate();
-      return;
     }
-    if (!onRow || !selectedTag || creating) return;
-    if (event.key === "Enter") {
-      event.preventDefault();
-      if (!blocked) onOpenHistory(selectedTag.targetOid);
-      return;
-    }
-    if (event.key === "Delete" || event.key === "Backspace") {
-      event.preventDefault();
-      if (!blocked) void askRemove(selectedTag);
-    }
+  }
+
+  function isEditableTarget(eventTarget: EventTarget | null): boolean {
+    if (!(eventTarget instanceof HTMLElement)) return false;
+    if (eventTarget.isContentEditable) return true;
+    return Boolean(eventTarget.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']"));
   }
 
   function clearFilters() {
@@ -832,31 +1543,23 @@
   function askRemoveRemote(tag: TagRecord, deleteLocal = false) {
     const remoteOid = remoteTags?.get(tag.name);
     if (!remoteOid || blocked) return;
-    promptOrigin = {
-      focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-      scrollTop: listBox?.scrollTop ?? 0,
-    };
-    alsoDeleteLocalTag = deleteLocal;
-    confirmRemoteDelete = { tag, remoteName: remote, remoteOid };
+    rememberOrigin();
+    const localExists = tagPositions.has(tag.name);
+    alsoDeleteLocalTag = deleteLocal && localExists;
+    confirmRemoteDelete = { tag, remoteName: remote, remoteOid, localExists };
   }
 
   async function closeRemoteConfirm() {
-    const origin = promptOrigin;
-    promptOrigin = null;
     confirmRemoteDelete = null;
     alsoDeleteLocalTag = false;
-    await tick();
-    if (listBox && origin) listBox.scrollTop = origin.scrollTop;
-    const focusTarget = origin?.focus;
-    if (focusTarget?.isConnected && !focusTarget.matches(":disabled")) focusTarget.focus({ preventScroll: true });
-    else searchInput?.focus();
+    await restoreOrigin();
   }
 
   async function removeRemote() {
     const pending = confirmRemoteDelete;
     if (!pending || blocked) return;
     const current = opened;
-    const deleteLocal = alsoDeleteLocalTag;
+    const deleteLocal = alsoDeleteLocalTag && pending.localExists;
     const result = await write(async () => {
       try {
         return await api.deleteRemoteTag(
@@ -871,9 +1574,7 @@
       } catch (error) {
         const failure = normalizeError(error);
         if (
-          failure.code === "auth" &&
-          failure.authTarget &&
-          onAuthRequired?.(failure, `删除远程标签 ${pending.tag.name}`, (credential) =>
+          offerLogin(failure, `删除远程标签 ${pending.tag.name}`, (credential) =>
             retryDeleteRemoteTag(current.summary.path, pending.remoteName, pending.tag.name, deleteLocal, credential),
           )
         ) {
@@ -897,7 +1598,9 @@
       onNotice(
         deleteLocal
           ? `已从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}，并同步删除了本地同名标签。`
-          : `已从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}，本地同名标签已保留。`,
+          : pending.localExists
+            ? `已从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}，本地同名标签已保留。`
+            : `已从远程 ${pending.remoteName} 删除标签 ${pending.tag.name}。`,
       );
     }
   }
@@ -937,24 +1640,15 @@
 
   /** 删除确认用对话框：列表留在原处，关闭后焦点回到触发按钮。 */
   async function askRemove(tag: TagRecord) {
-    promptOrigin = {
-      focus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-      scrollTop: listBox?.scrollTop ?? 0,
-    };
+    rememberOrigin();
     // 确认框默认把焦点放在安全的「取消」上，破坏性操作必须多走一步。
     confirmTag = tag;
   }
 
   /** 列表显示回来后还原滚动，焦点回到触发按钮；它已不存在时落在搜索框。 */
   async function closeConfirm() {
-    const origin = promptOrigin;
-    promptOrigin = null;
     confirmTag = null;
-    await tick();
-    if (listBox && origin) listBox.scrollTop = origin.scrollTop;
-    const target = origin?.focus;
-    if (target?.isConnected && !target.matches(":disabled")) target.focus({ preventScroll: true });
-    else searchInput?.focus();
+    await restoreOrigin();
   }
 
   async function remove() {
@@ -1008,6 +1702,76 @@
     } catch {
       onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制变更日志。" });
     }
+  }
+
+  /** R1 检出 / 新建分支 / 新建工作区：菜单、详情工具栏与历史胶囊共用这一组条目。 */
+  function refEntries(tag: TagRecord): ContextMenuEntry[] {
+    const busyReason = blocked ? BUSY_REASON : undefined;
+    const noTarget = tag.targetOid ? undefined : "缺少该标签的目标提交号";
+    const entries: ContextMenuEntry[] = [
+      { id: "checkout", label: "检出此标签…", icon: "commit", disabledReason: busyReason ?? noTarget, run: () => askCheckout(tag) },
+      { id: "branch-from", label: "基于此标签新建分支…", icon: "branch", disabledReason: busyReason ?? noTarget, run: () => createBranchFromTag(tag, false) },
+    ];
+    if (onCreateBranchFrom) {
+      entries.push({ id: "worktree-from", label: "基于此标签新建工作区…", icon: "folder-plus", disabledReason: busyReason ?? noTarget, run: () => createBranchFromTag(tag, true) });
+    }
+    return entries;
+  }
+
+  function openRefMenu(tag: TagRecord, anchor: HTMLElement) {
+    const rect = anchor.getBoundingClientRect();
+    menuReturnFocus = anchor;
+    menu = { x: rect.left, y: rect.bottom + 4, entries: refEntries(tag), label: `基于标签 ${tag.name}` };
+  }
+
+  /** 行菜单入口：多选且右键已选行时给批量菜单，仅远程标签给精简菜单。 */
+  function openMenuFor(tag: TagRecord, point: { x: number; y: number }, returnFocusEl: HTMLElement | null = null) {
+    if (multi && selection.selected.has(tag.name)) {
+      openBatchMenu(point, returnFocusEl);
+      return;
+    }
+    if (isRemoteOnly(tag)) {
+      openRemoteOnlyMenu(tag, point, returnFocusEl);
+      return;
+    }
+    openTagMenu(tag, point, returnFocusEl);
+  }
+
+  function batchEntries(names: readonly string[]): ContextMenuEntry[] {
+    const entry = (action: TagBatchAction, label: string, icon: "arrow-up" | "trash" | "cloud" | "download" | "check-circle", danger = false): ContextMenuEntry => {
+      const count = batchTargets(action, names).length;
+      return {
+        id: `batch-${action}`,
+        label: `${label}${count ? `（${count}）` : ""}${action === "fetch" || action === "verify" ? "" : "…"}`,
+        icon,
+        danger,
+        disabledReason: batchUnavailable(action, names) ?? undefined,
+        run: () => askBatch(action, names),
+      };
+    };
+    return joinMenuGroups(
+      [entry("push", `推送到 ${remote}`, "arrow-up"), entry("fetch", "从远程拉取", "download"), entry("verify", "验证签名", "check-circle")],
+      [entry("deleteLocal", "删除本地标签", "trash", true), entry("deleteRemote", `从远程删除（${remote}）`, "cloud", true)],
+    );
+  }
+
+  function openBatchMenu(point: { x: number; y: number }, returnFocusEl: HTMLElement | null) {
+    menuReturnFocus = returnFocusEl;
+    menu = { x: point.x, y: point.y, entries: batchEntries(selectedNames), label: `已选 ${selectedNames.length} 个标签的操作` };
+  }
+
+  function openRemoteOnlyMenu(tag: TagRecord, point: { x: number; y: number }, returnFocusEl: HTMLElement | null) {
+    const busyReason = blocked ? BUSY_REASON : undefined;
+    const entries = joinMenuGroups(
+      [{ id: "fetch", label: `从 ${remote} 拉取到本地`, icon: "download", disabledReason: busyReason, run: () => void startBatch("fetch", [tag.name], false) }],
+      [
+        { id: "copy-name", label: "复制标签名", icon: "copy", run: () => void copyTagName(tag.name) },
+        { id: "copy-oid", label: "复制目标哈希", icon: "copy", run: () => void copyOid(tag.targetOid, true) },
+      ],
+      [{ id: "delete-remote", label: `从远程删除（${remote}）…`, icon: "cloud", danger: true, disabledReason: busyReason, run: () => askRemoveRemote(tag, false) }],
+    );
+    menuReturnFocus = returnFocusEl;
+    menu = { x: point.x, y: point.y, entries, label: `标签 ${tag.name} 的操作` };
   }
 
   /** 标签行菜单：整行右键、菜单键或行尾「⋯」共用这一份。 */
@@ -1065,6 +1829,36 @@
         run: () => void push(tag),
       });
     }
+    if (status.tone === "danger") {
+      syncGroup.push({
+        id: "force-push",
+        label: `强制推送到 ${remote}（覆盖远程）…`,
+        icon: "arrow-up",
+        danger: true,
+        disabledReason: busyReason,
+        run: () => askForcePush(tag),
+      });
+    }
+
+    const editGroup: ContextMenuEntry[] = [
+      {
+        id: "move",
+        label: "移动 / 重打标签…",
+        icon: "pencil",
+        disabledReason: busyReason,
+        run: () => openMove(tag),
+      },
+    ];
+    if (tag.signed) {
+      const key = tagVerifyKey(tag);
+      editGroup.push({
+        id: "verify",
+        label: "验证签名",
+        icon: "check-circle",
+        disabledReason: verifying.has(key) ? "正在验证签名" : typeof api.tagVerify !== "function" ? "当前版本不支持验证签名" : undefined,
+        run: () => void verifyTag(tag),
+      });
+    }
 
     const copyGroup: ContextMenuEntry[] = [
       { id: "copy-name", label: "复制标签名", icon: "copy", run: () => void copyTagName(tag.name) },
@@ -1102,7 +1896,7 @@
       );
     }
 
-    const entries = joinMenuGroups(inspectGroup, syncGroup, copyGroup, dangerGroup);
+    const entries = joinMenuGroups(inspectGroup, refEntries(tag), syncGroup, editGroup, copyGroup, dangerGroup);
     menuReturnFocus = returnFocusEl;
     menu = { x: point.x, y: point.y, entries, label: `标签 ${tag.name} 的操作` };
   }
@@ -1129,51 +1923,63 @@
       <div class="form-group">
         <label class="label" for="tag-name">标签名称</label>
         <!-- 不随 blocked 禁用：禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
-        {#if layout === "pane"}
-          <div class="tag-name-field">
-            <input
-              id="tag-name"
-              class="input code"
-              readonly={writing}
-              bind:this={nameInput}
-              bind:value={name}
-              oninput={() => (nameTouched = true)}
-              placeholder="例如 v1.0.0"
-              autocomplete="off"
-              spellcheck="false"
-              aria-invalid={nameError ? "true" : undefined}
-              aria-describedby={nameError ? "tag-name-error" : undefined}
-            />
-            {#if name && !writing}
-              <button type="button" class="field-clear" aria-label="清空标签名称" title="清空标签名称" onclick={() => { name = ""; nameTouched = true; nameInput?.focus(); }}><Icon name="x" size={12} /></button>
-            {/if}
-          </div>
-          {#if nameError}
-            <p class="hint tag-name-error" id="tag-name-error" data-tag-name-error>{nameError}</p>
-          {:else if versionSuggestions.length > 0}
-            <div class="tag-version-picks" role="group" aria-label="推荐版本号">
-              {#each versionSuggestions as item (item.kind)}
-                <button
-                  type="button"
-                  class="tag-version-chip"
-                  data-version-pick={item.kind}
-                  aria-pressed={name.trim() === item.version}
-                  title={writing ? BUSY_REASON : `填入${item.label}版本 ${item.version}`}
-                  disabled={writing}
-                  onclick={() => {
-                    name = item.version;
-                    nameTouched = true;
-                    nameInput?.focus();
-                  }}
-                >
-                  <span class="tvc-label">{item.label}</span>
-                  <code>{item.version}</code>
-                </button>
-              {/each}
-            </div>
+        <div class="tag-name-field">
+          <input
+            id="tag-name"
+            class="input code"
+            readonly={writing}
+            bind:this={nameInput}
+            bind:value={name}
+            oninput={() => {
+              nameTouched = true;
+              createDuplicate = null;
+            }}
+            placeholder="例如 v1.0.0"
+            autocomplete="off"
+            spellcheck="false"
+            aria-invalid={nameError ? "true" : undefined}
+            aria-describedby={nameError ? "tag-name-error" : undefined}
+          />
+          {#if name && !writing}
+            <button type="button" class="field-clear" aria-label="清空标签名称" title="清空标签名称" onclick={() => { name = ""; nameTouched = true; nameInput?.focus(); }}><Icon name="x" size={12} /></button>
           {/if}
-        {:else}
-          <input id="tag-name" class="input code" readonly={writing} bind:this={nameInput} bind:value={name} placeholder="例如 v1.0.0" autocomplete="off" spellcheck="false" />
+        </div>
+        {#if nameError || duplicateTag}
+          <p class="hint tag-name-error" id="tag-name-error" data-tag-name-error>
+            {nameError ?? `已有名为 ${duplicateTag?.name} 的标签。`}
+            {#if duplicateTag}
+              {@const existing = duplicateTag}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-tag-move-existing
+                title={blocked ? BUSY_REASON : `把现有标签 ${existing.name} 从 ${shortOid(existing.targetOid)} 移到这里填写的目标`}
+                disabled={blocked}
+                onclick={() => openMove(existing, target.trim() || "HEAD", targetSummary ?? (targetPreview?.tone === "ok" ? targetPreview.text : null))}
+              ><Icon name="pencil" size={12} />移动现有标签到此提交…</button>
+            {/if}
+          </p>
+        {:else if versionSuggestions.length > 0}
+          <div class="tag-version-picks" role="group" aria-label="推荐版本号">
+            {#each versionSuggestions as item (item.kind)}
+              <button
+                type="button"
+                class="tag-version-chip"
+                data-version-pick={item.kind}
+                aria-pressed={name.trim() === item.version}
+                title={writing ? BUSY_REASON : `填入${item.label}版本 ${item.version}`}
+                disabled={writing}
+                onclick={() => {
+                  name = item.version;
+                  nameTouched = true;
+                  nameInput?.focus();
+                }}
+              >
+                <span class="tvc-label">{item.label}</span>
+                <code>{item.version}</code>
+              </button>
+            {/each}
+          </div>
         {/if}
       </div>
       <div class="form-group">
@@ -1182,10 +1988,8 @@
           id="tag-target"
           class="input code"
           bind:value={target}
-          oninput={() => {
-            if (layout === "pane") targetSummary = null;
-          }}
-          placeholder="HEAD 或提交 Hash"
+          oninput={() => (targetSummary = null)}
+          placeholder="HEAD 或提交哈希"
           title={blocked ? BUSY_REASON : undefined}
           disabled={blocked}
           autocomplete="off"
@@ -1243,7 +2047,7 @@
       aria-label="搜索标签"
       bind:this={searchInput}
       bind:value={query}
-      placeholder="搜索标签、Hash 或附注"
+      placeholder="搜索标签、哈希或附注"
       autocomplete="off"
       spellcheck="false"
       onkeydown={(event) => {
@@ -1294,6 +2098,316 @@
   {/if}
 {/snippet}
 
+{#snippet remoteRefresh(compact = false)}
+  <!-- 检查中不禁用：禁用会把焦点弄丢，Esc 就到不了 Modal。 -->
+  <button
+    type="button"
+    class={compact ? "icon-btn sm tag-refresh-btn" : "icon-btn"}
+    class:tag-remote-warn={Boolean(remoteError) && !remoteChecking}
+    data-tag-remote-refresh
+    aria-label="刷新远程状态"
+    aria-busy={remoteChecking}
+    title={remoteError && !remoteChecking ? `无法读取 ${remote} 上的标签：${remoteError}。点击重试` : `重新读取 ${remote} 上的标签`}
+    onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}
+  >
+    {#if remoteChecking}<span class="spinner"></span>{:else if remoteError}<Icon name="alert" size={14} />{:else}<Icon name="refresh" size={14} />{/if}
+  </button>
+{/snippet}
+
+{#snippet filterBar()}
+  <div class="tag-filter-tabs" role="group" aria-label="按远程状态筛选">
+    {#each FILTERS as item (item.id)}
+      {@const count = counts[item.id as keyof typeof counts]}
+      {@const off = item.id !== "all" && filterDisabledReason !== undefined}
+      {@const hasAlert = item.id !== "all" && item.id !== "remoteOnly" && count !== null && count > 0}
+      <button
+        type="button"
+        class="tag-filter-pill"
+        class:has-alert={hasAlert}
+        data-tag-filter={item.id}
+        aria-pressed={activeFilter === item.id}
+        disabled={off}
+        title={off ? filterDisabledReason : item.title}
+        onclick={() => (filter = item.id)}
+      >{item.label}{#if count !== null}<span class="tfp-num">{count}</span>{/if}</button>
+    {/each}
+  </div>
+{/snippet}
+
+{#snippet batchArea()}
+  {#if batch}
+    <div class="tag-batch" data-tag-batch-progress role="status">
+      <span class="spinner"></span>
+      <span class="tag-batch-text">
+        {batch.paused ? "等待登录：" : batch.cancelling ? "正在停止：" : ""}正在{TAG_BATCH_LABELS[batch.action].verb === "推送" ? "推送标签" : TAG_BATCH_LABELS[batch.action].verb} {batch.done} / {batch.total}
+      </span>
+      <progress class="tag-batch-meter" max={batch.total} value={batch.done} aria-label="批量进度"></progress>
+      <button type="button" class="btn btn-ghost btn-sm" data-tag-batch-cancel disabled={batch.cancelling || batch.paused} title={batch.paused ? "在登录框中取消即可停止" : batch.cancelling ? "当前这一项完成后停止" : "停止后续标签，已完成的保留"} onclick={cancelBatch}>取消</button>
+    </div>
+  {:else if multi}
+    <div class="tag-batch tag-multi-bar" role="toolbar" aria-label="已选标签的批量操作" data-tag-multi-bar>
+      <span class="tag-multi-count" data-tag-selected-count>已选 {selectedNames.length} 个</span>
+      {#each BATCH_BUTTONS as item (item.action)}
+        {@const reason = batchUnavailable(item.action, selectedNames)}
+        {@const count = batchTargets(item.action, selectedNames).length}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-tag-batch={item.action}
+          aria-disabled={reason ? "true" : undefined}
+          use:tooltip={reason ?? `${TAG_BATCH_LABELS[item.action].verb}所选的 ${count} 个标签`}
+          onclick={() => { if (!reason) askBatch(item.action); }}
+        ><Icon name={item.icon} size={12} />{item.label}{#if count}<span class="tfp-num">{count}</span>{/if}</button>
+      {/each}
+      <button type="button" class="icon-btn sm" aria-label="清除选择" title="清除选择（Esc）" onclick={() => (selection = EMPTY_SELECTION)}><Icon name="x" size={12} /></button>
+    </div>
+  {:else if activeFilter === "remoteOnly" && remoteOnly.length > 0}
+    <div class="tag-batch">
+      <button type="button" class="tag-batch-btn" data-tag-fetch-all title={blocked ? BUSY_REASON : `从 ${remote} 拉取这些标签，不覆盖本地同名标签`} disabled={blocked} onclick={fetchAllRemoteOnly}>
+        <Icon name="download" size={13} />
+        <span>拉取全部 {remoteOnly.length} 个仅远程标签</span>
+      </button>
+    </div>
+  {:else if activeFilter !== "diverged" && (unpushedTags.length > 0 || extraLocalTags.length > 0)}
+    <div class="tag-batch">
+      {#if unpushedTags.length > 0}
+        <button type="button" class="tag-batch-btn" data-tag-push-all title={blocked ? BUSY_REASON : `逐个推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={askPushAll}>
+          <Icon name="arrow-up" size={13} />
+          <span>推送全部 {unpushedTags.length} 个未推送标签</span>
+        </button>
+      {/if}
+      {#if activeFilter === "unpushed" && extraLocalTags.length > 0}
+        <button type="button" class="btn btn-ghost btn-sm" data-tag-cleanup title={blocked ? BUSY_REASON : `预览 ${remote} 上没有的本地标签，勾选后删除本地`} disabled={blocked} onclick={askCleanup}>
+          <Icon name="trash" size={12} />清理本地多余…
+        </button>
+      {/if}
+    </div>
+  {/if}
+  {#if batchReport && !batch}
+    <TagBatchResults
+      action={batchReport.action}
+      results={batchReport.results}
+      remote={batchReport.remote}
+      retrying={retryingName}
+      retryBlocked={blocked && !retryingName ? BUSY_REASON : null}
+      onRetry={(tagName) => void retryBatchItem(tagName)}
+      onClose={() => (batchReport = null)}
+    />
+  {/if}
+{/snippet}
+
+{#snippet listStates()}
+  {#if !loaded?.ok}
+    <div class="empty compact" data-tag-loading>
+      {#if loaded}
+        <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
+        <strong>没有读到标签</strong>
+        {#if loadFailure}<p data-tag-load-failure>{loadFailure}</p>{/if}
+        <button type="button" class="btn btn-secondary btn-sm" title={readBlocked ? BUSY_REASON : undefined} disabled={readBlocked} onclick={retryLoad}>重试</button>
+      {:else}
+        <span class="empty-icon"><span class="spinner"></span></span>
+        <strong>正在读取标签</strong>
+      {/if}
+    </div>
+  {:else if activeFilter === "remoteOnly"}
+    <div class="empty compact" data-tag-remote-only-empty>
+      <span class="empty-icon"><Icon name="cloud" size={20} /></span>
+      <strong>{remoteOnly.length === 0 ? `${remote} 上没有本地缺少的标签` : "没有匹配的标签"}</strong>
+      <button type="button" class="btn btn-secondary btn-sm" onclick={clearFilters}>清除搜索 / 筛选</button>
+    </div>
+  {:else if tags.length === 0}
+    <div class="empty compact" data-tag-empty>
+      <span class="empty-icon"><Icon name="tag" size={20} /></span>
+      <strong>还没有标签</strong>
+      <p>{layout === "pane" ? "点右上角“+”或按 N 创建第一个版本标记。" : "点“新建标签”创建第一个版本标记。"}</p>
+    </div>
+  {:else}
+    <div class="empty compact" data-tag-no-match>
+      <span class="empty-icon"><Icon name="search" size={20} /></span>
+      <strong>没有匹配的标签</strong>
+      {#if layout !== "pane"}<p>试试标签名、目标哈希或附注内容。</p>{/if}
+      <button type="button" class="btn btn-secondary btn-sm" onclick={clearFilters}>清除搜索 / 筛选</button>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet signChip(tag: TagRecord)}
+  {@const view = verificationOf(tag)}
+  {#if view}
+    <span class={`chip ${view.tone === "neutral" ? "" : view.tone}`} data-tag-sign-chip={view.verified ? view.tone : "unverified"} title={view.title}>{view.label}</span>
+  {/if}
+{/snippet}
+
+{#snippet paneRow(tag: TagRecord)}
+  {@const remoteOnlyRow = isRemoteOnly(tag)}
+  {@const status = remoteStatus(tag)}
+  {@const remoteState = remoteOnlyRow ? "remote" : tagRemoteState(tag, remoteTags)}
+  {@const kind = tagKind(tag)}
+  {@const identity = parseTagIdentity(tag.name)}
+  {@const isHead = Boolean(headOid && tag.targetOid === headOid)}
+  {@const time = tagTimestamp(tag)}
+  {@const summary = tagRowSummary(tag)}
+  <button
+    type="button"
+    role="option"
+    class="tag-pane-row"
+    class:remote-only={remoteOnlyRow}
+    data-tag-row={tag.name}
+    data-tag-kind={remoteOnlyRow ? "remote" : kind}
+    data-tag-series-value={identity.series}
+    aria-selected={rowSelected(tag)}
+    tabindex={currentName === tag.name ? 0 : -1}
+    title={summary.text ? `${tag.name}\n${summary.text}` : tag.name}
+    onclick={(event) => clickRow(event, tag)}
+    oncontextmenu={(event) => {
+      event.preventDefault();
+      if (!selection.selected.has(tag.name)) {
+        selection = pickTag(EMPTY_SELECTION, visibleNames, tag.name);
+        showTag(tag);
+      }
+      openMenuFor(tag, { x: event.clientX, y: event.clientY }, event.currentTarget);
+    }}
+  >
+    <span class="tag-row-icon" class:pushed={remoteState === "pushed"} title={remoteState === "pushed" ? status.title : undefined}><Icon name={remoteOnlyRow ? "cloud" : "tag"} size={13} /></span>
+    <span class="tpr-main">
+      <span class="tpr-line">
+        <span class="tpr-name">
+          {#if identity.series && activeSeries === null && identity.seriesPosition === "prefix"}<span class="tpr-series">{identity.series}{identity.separator}</span>{identity.shortName}{:else if identity.series && activeSeries === null && identity.seriesPosition === "suffix" && identity.prerelease === null}{identity.shortName}<span class="tpr-series">{identity.separator}{identity.series}</span>{:else}{tag.name}{/if}
+        </span>
+        {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 指向此标签">HEAD</span>{/if}
+        {#if identity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布：${identity.prerelease}`}>预发布</span>{/if}
+        {#if !remoteOnlyRow}{@render signChip(tag)}{/if}
+        {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
+          <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
+        {/if}
+        {#if !remoteOnlyRow}<span class="tpr-time" title={formatAuthoredAt(time)}>{relativeTime(time, now)}</span>{/if}
+      </span>
+      <span class="tpr-sub">
+        <code>{shortOid(tag.targetOid)}</code>
+        {#if summary.text}<span class="tpr-subject" class:commit={summary.isCommit}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{summary.text}</span>{/if}
+      </span>
+    </span>
+  </button>
+{/snippet}
+
+{#snippet dialogRow(tag: TagRecord)}
+  {@const remoteOnlyRow = isRemoteOnly(tag)}
+  {@const status = remoteStatus(tag)}
+  {@const time = tagTimestamp(tag)}
+  <!-- 行上的键盘（方向键、Space、Enter、菜单键）由列表 onListKeydown 统一处理。 -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="list-row tag-row"
+    class:remote-only={remoteOnlyRow}
+    role="option"
+    data-tag-row={tag.name}
+    aria-selected={rowSelected(tag)}
+    tabindex={currentName === tag.name ? 0 : -1}
+    onclick={(event) => {
+      if (event.target instanceof HTMLElement && event.target.closest("button")) return;
+      clickRow(event, tag);
+    }}
+    oncontextmenu={(event) => {
+      event.preventDefault();
+      const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-tag-more]");
+      openMenuFor(tag, { x: event.clientX, y: event.clientY }, moreBtn);
+    }}
+  >
+    <span class="tag-row-icon"><Icon name={remoteOnlyRow ? "cloud" : "tag"} size={15} /></span>
+    <div class="lr-main">
+      <span class="lr-title"><span title={tag.name}>{tag.name}</span>{#if tagKind(tag) === "annotated"}<span class="chip tag">附注</span>{/if}{#if !remoteOnlyRow}{@render signChip(tag)}{/if}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span></span>
+      <span class="lr-sub tag-target">
+        <code>{shortOid(tag.targetOid)}</code>
+        <button type="button" tabindex={-1} aria-label={`复制标签 ${tag.name} 的目标哈希`} title="复制完整目标哈希" onclick={() => copyOid(tag.targetOid)}><Icon name={copied === tag.targetOid ? "check" : "copy"} size={11} class={copied === tag.targetOid ? "tag-copied" : ""} /></button>
+        {#if !remoteOnlyRow}<span>·</span><span title={formatAuthoredAt(time)}>{formatAuthoredAt(time)}</span>{/if}
+      </span>
+      {#if tag.message}<span class="lr-desc">{tag.message}</span>{/if}
+    </div>
+    <span class="lr-actions">
+      {#if remoteOnlyRow}
+        <button type="button" class="btn btn-secondary btn-sm" tabindex={-1} title={blocked ? BUSY_REASON : `从 ${remote} 拉取到本地`} disabled={blocked} onclick={() => void startBatch("fetch", [tag.name], false)}><Icon name="download" size={12} />拉取</button>
+      {:else if status.canPush}
+        <button type="button" class="btn btn-secondary btn-sm" tabindex={-1} title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => push(tag)}><Icon name="arrow-up" size={12} />推送</button>
+      {:else}
+        <button type="button" class="btn btn-ghost btn-sm" tabindex={-1} title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={12} />查看提交</button>
+      {/if}
+      <button
+        type="button"
+        class="icon-btn sm"
+        tabindex={-1}
+        data-tag-more={tag.name}
+        aria-label={`标签 ${tag.name} 的更多操作`}
+        aria-haspopup="menu"
+        title="更多操作：检出、新建分支、移动、对比、复制、删除"
+        onclick={(event) => {
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          openMenuFor(tag, { x: rect.right - 220, y: rect.bottom + 4 }, event.currentTarget);
+        }}
+      ><Icon name="more" size={14} /></button>
+    </span>
+  </div>
+{/snippet}
+
+{#snippet tagList(className: string)}
+  <VirtualList
+    id={listId}
+    items={loaded?.ok ? visible : []}
+    key={(tag) => tag.name}
+    estimateHeight={layout === "pane" ? PANE_ROW_ESTIMATE : DIALOG_ROW_ESTIMATE}
+    activeIndex={currentIndex !== null && currentIndex >= 0 ? currentIndex : null}
+    class={className}
+    role="listbox"
+    aria-label="标签"
+    aria-multiselectable="true"
+    tabindex={-1}
+    onkeydown={onListKeydown}
+  >
+    {#snippet row(tag)}
+      {#if layout === "pane"}{@render paneRow(tag)}{:else}{@render dialogRow(tag)}{/if}
+    {/snippet}
+    {#snippet empty()}
+      {@render listStates()}
+    {/snippet}
+  </VirtualList>
+{/snippet}
+
+{#snippet remoteOnlyDetail(tag: TagRecord)}
+  <div class="tag-detail-body" data-tag-remote-only-detail>
+    <header class="tag-detail-head">
+      <h2 class="tag-detail-title">
+        <span class="tag-hero-icon" aria-hidden="true"><Icon name="cloud" size={16} /></span>
+        <span class="tag-detail-name" title={tag.name}>{tag.name}</span>
+        <span class="tag-hero-badges"><span class="chip info">仅在 {remote}</span></span>
+      </h2>
+      <div class="tag-detail-actions" role="toolbar" aria-label={`标签 ${tag.name} 的主要操作`}>
+        <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `从 ${remote} 拉取到本地，不覆盖本地同名标签`} disabled={blocked} onclick={() => void startBatch("fetch", [tag.name], false)}><Icon name="download" size={13} />拉取到本地</button>
+        <button type="button" class="icon-btn sm" aria-label="复制标签名" title="复制标签名" onclick={() => void copyTagName(tag.name)}><Icon name="copy" size={14} /></button>
+        <button
+          type="button"
+          class="icon-btn sm"
+          aria-label={`标签 ${tag.name} 的更多操作`}
+          aria-haspopup="menu"
+          title="更多操作：复制、删除远程标签"
+          onclick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            openRemoteOnlyMenu(tag, { x: rect.right - 220, y: rect.bottom + 4 }, event.currentTarget);
+          }}
+        ><Icon name="more" size={15} /></button>
+      </div>
+    </header>
+    <section class="tag-spotlight" aria-label="远程标签信息">
+      <div class="tag-spotlight-main">
+        <div class="tag-spotlight-commit">
+          <span class="tag-spotlight-icon" aria-hidden="true"><Icon name="commit" size={15} /></span>
+          <div class="tag-spotlight-copy"><span class="tag-commit-subject">本地没有这个标签，拉取后才能查看提交与变更。</span></div>
+        </div>
+        <div class="tag-target tag-oid-pill" title={`目标提交完整哈希：${tag.targetOid}`}><code>{shortOid(tag.targetOid)}</code><span class="sr-only">{tag.targetOid}</span></div>
+      </div>
+    </section>
+  </div>
+{/snippet}
+
 <div class="tag-manager" data-layout={layout}>
   {#if layout === "pane"}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1303,19 +2417,7 @@
           {@render paneHead?.()}
           <div class="tag-pane-tools">
             {@render searchField(false)}
-            <!-- 检查中不禁用：禁用会把焦点弄丢。 -->
-            <button
-              type="button"
-              class="icon-btn sm tag-refresh-btn"
-              class:tag-remote-warn={Boolean(remoteError) && !remoteChecking}
-              data-tag-remote-refresh
-              aria-label="刷新远程状态"
-              aria-busy={remoteChecking}
-              title={remoteError && !remoteChecking ? `无法读取 ${remote} 上的标签：${remoteError}。点击重试` : `重新读取 ${remote} 上的标签`}
-              onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}
-            >
-              {#if remoteChecking}<span class="spinner"></span>{:else if remoteError}<Icon name="alert" size={14} />{:else}<Icon name="refresh" size={14} />{/if}
-            </button>
+            {@render remoteRefresh(true)}
             <button
               type="button"
               class="tag-new-btn"
@@ -1330,22 +2432,7 @@
             ><Icon name="plus" size={14} /></button>
           </div>
           <div class="tag-pane-bar">
-            <div class="tag-filter-tabs" role="group" aria-label="按远程状态筛选">
-              {#each [{ id: "all", label: "全部", count: counts.all }, { id: "unpushed", label: "未推送", count: counts.unpushed }, { id: "diverged", label: "远程不同", count: counts.diverged }] as item (item.id)}
-                {@const off = item.id !== "all" && filterDisabledReason !== undefined}
-                {@const hasAlert = item.id !== "all" && item.count !== null && item.count > 0}
-                <button
-                  type="button"
-                  class="tag-filter-pill"
-                  class:has-alert={hasAlert}
-                  data-tag-filter={item.id}
-                  aria-pressed={activeFilter === item.id}
-                  disabled={off}
-                  title={off ? filterDisabledReason : undefined}
-                  onclick={() => (filter = item.id as TagFilter)}
-                >{item.label}{#if item.count !== null}<span class="tfp-num">{item.count}</span>{/if}</button>
-              {/each}
-            </div>
+            {@render filterBar()}
             {@render sortToggle(true)}
           </div>
           {#if hasMultiSeries}
@@ -1373,107 +2460,8 @@
               {/each}
             </div>
           {/if}
-          {#if batchProgress}
-            <div class="tag-batch" data-tag-batch-progress role="status">
-              <span class="spinner"></span><span>正在推送标签 {batchProgress.done} / {batchProgress.total}</span>
-            </div>
-          {:else if activeFilter !== "diverged" && unpushedTags.length > 0}
-            <div class="tag-batch">
-              <button type="button" class="tag-batch-btn" data-tag-push-all title={blocked ? BUSY_REASON : `逐个推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={askPushAll}>
-                <Icon name="arrow-up" size={13} />
-                <span>推送全部 {unpushedTags.length} 个未推送标签</span>
-              </button>
-            </div>
-          {/if}
-          {#if batchReport && !batchProgress}
-            <div class={`callout ${batchReport.failed.length || batchReport.skipped.length ? "warn" : "ok"} tag-batch-report`} role="status" data-tag-batch-report>
-              <span>
-                成功 {batchReport.ok}，失败 {batchReport.failed.length}{#if batchReport.failed.length}（{batchReport.failed.map((item) => `${item.name}：${item.reason}`).join("；")}）{/if}{#if batchReport.skipped.length}；已取消登录，未推送 {batchReport.skipped.length} 个（{batchReport.skipped.join("、")}）{/if}
-              </span>
-              <button type="button" class="icon-btn sm" aria-label="关闭推送结果" onclick={() => (batchReport = null)}><Icon name="x" size={12} /></button>
-            </div>
-          {/if}
-          <!-- svelte-ignore a11y_interactive_supports_focus -->
-          <div class="tag-pane-list" role="listbox" aria-label="标签" tabindex={-1} bind:this={listBox} onkeydown={moveSelection}>
-            {#if !loaded?.ok}
-              <div class="empty compact" data-tag-loading>
-                {#if loaded}
-                  <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
-                  <strong>没有读到标签</strong>
-                  {#if loadFailure}<p>{loadFailure}</p>{/if}
-                  <button type="button" class="btn btn-secondary btn-sm" title={readBlocked ? BUSY_REASON : undefined} disabled={readBlocked} onclick={retryLoad}>重试</button>
-                {:else}
-                  <span class="empty-icon"><span class="spinner"></span></span>
-                  <strong>正在读取标签</strong>
-                {/if}
-              </div>
-            {:else if tags.length === 0}
-              <div class="empty compact" data-tag-empty>
-                <span class="empty-icon"><Icon name="tag" size={20} /></span>
-                <strong>还没有标签</strong>
-                <p>点右上角“+”或按 N 创建第一个版本标记。</p>
-              </div>
-            {:else if visible.length === 0}
-              <div class="empty compact" data-tag-no-match>
-                <span class="empty-icon"><Icon name="search" size={20} /></span>
-                <strong>没有匹配的标签</strong>
-                <button type="button" class="btn btn-secondary btn-sm" onclick={clearFilters}>清除搜索 / 筛选</button>
-              </div>
-            {:else}
-              {#each visible as tag (tag.name)}
-                {@const status = remoteStatus(tag)}
-                {@const remoteState = tagRemoteState(tag, remoteTags)}
-                {@const kind = tagKind(tag)}
-                {@const identity = parseTagIdentity(tag.name)}
-                {@const isSelected = !creating && selectedTag?.name === tag.name}
-                {@const isHead = Boolean(headOid && tag.targetOid === headOid)}
-                {@const time = tagTimestamp(tag)}
-                {@const summary = tagRowSummary(tag)}
-                <button
-                  type="button"
-                  role="option"
-                  class="tag-pane-row"
-                  data-tag-row={tag.name}
-                  data-tag-kind={kind}
-                  data-tag-series-value={identity.series}
-                  aria-selected={isSelected}
-                  tabindex={selectedTag?.name === tag.name ? 0 : -1}
-                  title={summary.text ? `${tag.name}\n${summary.text}` : tag.name}
-                  onclick={() => selectTag(tag)}
-                  oncontextmenu={(event) => {
-                    event.preventDefault();
-                    selectTag(tag);
-                    openTagMenu(tag, { x: event.clientX, y: event.clientY }, event.currentTarget);
-                  }}
-                  onkeydown={(event) => {
-                    if (!isContextKey(event)) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    openTagMenu(tag, pointFor(event.currentTarget), event.currentTarget);
-                  }}
-                >
-                  <span class="tag-row-icon" class:pushed={remoteState === "pushed"} title={remoteState === "pushed" ? status.title : undefined}><Icon name="tag" size={13} /></span>
-                  <span class="tpr-main">
-                    <span class="tpr-line">
-                      <span class="tpr-name">
-                        {#if identity.series && activeSeries === null && identity.seriesPosition === "prefix"}<span class="tpr-series">{identity.series}{identity.separator}</span>{identity.shortName}{:else if identity.series && activeSeries === null && identity.seriesPosition === "suffix" && identity.prerelease === null}{identity.shortName}<span class="tpr-series">{identity.separator}{identity.series}</span>{:else}{tag.name}{/if}
-                      </span>
-                      {#if isHead}<span class="tag-head-badge" data-tag-head title="当前工作区 HEAD 指向此标签">HEAD</span>{/if}
-                      {#if identity.prerelease}<span class="tag-pre-badge" data-tag-prerelease title={`预发布：${identity.prerelease}`}>预发布</span>{/if}
-                      {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
-                        <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
-                      {/if}
-                      <span class="tpr-time" title={formatAuthoredAt(time)}>{relativeTime(time, now)}</span>
-                    </span>
-                    <span class="tpr-sub">
-                      <code>{shortOid(tag.targetOid)}</code>
-                      {#if summary.text}<span class="tpr-subject" class:commit={summary.isCommit}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{summary.text}</span>{/if}
-                    </span>
-                  </span>
-                </button>
-              {/each}
-            {/if}
-          </div>
+          {@render batchArea()}
+          {@render tagList("tag-pane-list")}
         </aside>
         {@render paneResizer?.()}
         <div class="tag-detail" data-tag-detail>
@@ -1486,8 +2474,11 @@
               </h2>
               {@render createForm()}
             </div>
+          {:else if selectedTag && isRemoteOnly(selectedTag)}
+            {@render remoteOnlyDetail(selectedTag)}
           {:else if selectedTag}
             {@const tag = selectedTag}
+            {@const verifyKey = tagVerifyKey(tag)}
             <TagDetail
               {opened}
               {tag}
@@ -1505,6 +2496,11 @@
               remoteSelect={remoteNames.length > 1 ? remoteSelect : undefined}
               {onOpenHistory}
               {onCompare}
+              {onNotice}
+              verification={verificationOf(tag)}
+              verifying={verifying.has(verifyKey)}
+              onVerify={typeof api.tagVerify === "function" ? () => void verifyTag(tag) : undefined}
+              onRefMenu={(anchor) => openRefMenu(tag, anchor)}
               onPush={() => void push(tag)}
               onCopyName={() => void copyTagName(tag.name)}
               onCopyOid={() => void copyOid(tag.targetOid)}
@@ -1536,81 +2532,12 @@
       {@render searchField()}
       {@render sortToggle()}
       {@render remoteSelect()}
-      <!-- 检查中不禁用：禁用会把焦点弄丢，Esc 就到不了 Modal。 -->
-      <button type="button" class="icon-btn" aria-label="刷新远程状态" aria-busy={remoteChecking} title={`重新读取 ${remote} 上的标签`} onclick={() => { if (!remoteChecking) void loadRemoteTags(); }}>
-        {#if remoteChecking}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if}
-      </button>
+      {@render remoteRefresh()}
       <button type="button" class="btn btn-secondary" aria-expanded="false" aria-controls="tag-create-form" bind:this={createToggle} onclick={openCreate}><Icon name="plus" size={14} />新建标签</button>
     </div>
-
-    <div class="list-box tag-list" bind:this={listBox}>
-      {#if !loaded?.ok}
-        <div class="empty compact" data-tag-loading>
-          {#if loaded}
-            <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
-            <strong>没有读到标签</strong>
-            <button type="button" class="btn btn-secondary btn-sm" title={readBlocked ? BUSY_REASON : undefined} disabled={readBlocked} onclick={retryLoad}>重试</button>
-          {:else}
-            <span class="empty-icon"><span class="spinner"></span></span>
-            <strong>正在读取标签</strong>
-          {/if}
-        </div>
-      {:else if visible.length === 0}
-        <div class="empty compact"><span class="empty-icon"><Icon name="tag" size={20} /></span><strong>{tags.length === 0 ? "还没有标签" : "没有匹配的标签"}</strong><p>{tags.length === 0 ? "点“新建标签”创建第一个版本标记。" : "试试标签名、目标 Hash 或附注内容。"}</p></div>
-      {:else}
-        {#each visible as tag (tag.name)}
-          {@const status = remoteStatus(tag)}
-          {@const time = tagTimestamp(tag)}
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div
-            class="list-row tag-row"
-            oncontextmenu={(event) => {
-              event.preventDefault();
-              const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-tag-more]");
-              openTagMenu(tag, { x: event.clientX, y: event.clientY }, moreBtn);
-            }}
-            onkeydown={(event) => {
-              if (isContextKey(event)) {
-                event.preventDefault();
-                const moreBtn = event.currentTarget.querySelector<HTMLElement>("[data-tag-more]");
-                openTagMenu(tag, pointFor(event.currentTarget), moreBtn);
-              }
-            }}
-          >
-            <span class="tag-row-icon"><Icon name="tag" size={15} /></span>
-            <div class="lr-main">
-              <span class="lr-title"><span title={tag.name}>{tag.name}</span>{#if tagKind(tag) === "annotated"}<span class="chip tag">附注</span>{/if}<span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span></span>
-              <span class="lr-sub tag-target">
-                <code>{shortOid(tag.targetOid)}</code>
-                <button type="button" aria-label={`复制标签 ${tag.name} 的目标 Hash`} title="复制完整目标 Hash" onclick={() => copyOid(tag.targetOid)}><Icon name={copied === tag.targetOid ? "check" : "copy"} size={11} class={copied === tag.targetOid ? "tag-copied" : ""} /></button>
-                <span>·</span><span title={formatAuthoredAt(time)}>{formatAuthoredAt(time)}</span>
-              </span>
-              {#if tag.message}<span class="lr-desc">{tag.message}</span>{/if}
-            </div>
-            <span class="lr-actions">
-              {#if status.canPush}
-                <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => push(tag)}><Icon name="arrow-up" size={12} />推送</button>
-              {:else}
-                <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={12} />查看提交</button>
-              {/if}
-              <button
-                type="button"
-                class="icon-btn sm"
-                data-tag-more={tag.name}
-                aria-label={`标签 ${tag.name} 的更多操作`}
-                aria-haspopup="menu"
-                title="更多操作：查看提交、对比、复制、删除"
-                onclick={(event) => {
-                  event.stopPropagation();
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  openTagMenu(tag, { x: rect.right - 220, y: rect.bottom + 4 }, event.currentTarget);
-                }}
-              ><Icon name="more" size={14} /></button>
-            </span>
-          </div>
-        {/each}
-      {/if}
-    </div>
+    <div class="tag-dialog-bar">{@render filterBar()}</div>
+    {@render batchArea()}
+    {@render tagList("list-box tag-list")}
   {/if}
 
   {#if confirmTag}
@@ -1652,7 +2579,7 @@
       targetsLabel="要删除的远程标签"
       notes={[
         { tone: "warn", text: `将从远程 ${pending.remoteName} 移除标签 ${pending.tag.name}，其他协作者也将不再看到该远程标签。` },
-        { tone: "info", text: alsoDeleteLocalTag ? "已勾选同时删除本地同名标签。" : "默认仅删除远程标签，保留本地同名标签。" },
+        { tone: "info", text: !pending.localExists ? "本地没有同名标签。" : alsoDeleteLocalTag ? "已勾选同时删除本地同名标签。" : "默认仅删除远程标签，保留本地同名标签。" },
       ]}
       confirmLabel={alsoDeleteLocalTag ? "删除本地和远程标签" : "删除远程标签"}
       confirmIcon="trash"
@@ -1663,33 +2590,270 @@
         if (!writing) void closeRemoteConfirm();
       }}
     >
-      <label class="confirm-option">
-        <input type="checkbox" class="checkbox" data-delete-remote-tag-local bind:checked={alsoDeleteLocalTag} title={writing ? BUSY_REASON : "勾选后同时删除本地同名标签"} disabled={writing} />
-        <span>同时删除本地同名标签 <code>{pending.tag.name}</code><small>不勾选时本地标签不受影响</small></span>
-      </label>
+      {#if pending.localExists}
+        <label class="confirm-option">
+          <input type="checkbox" class="checkbox" data-delete-remote-tag-local bind:checked={alsoDeleteLocalTag} title={writing ? BUSY_REASON : "勾选后同时删除本地同名标签"} disabled={writing} />
+          <span>同时删除本地同名标签 <code>{pending.tag.name}</code><small>不勾选时本地标签不受影响</small></span>
+        </label>
+      {/if}
     </ConfirmDialog>
   {/if}
   {#if confirmBatch}
-    {@const batch = confirmBatch}
+    {@const pendingBatch = confirmBatch}
     <ConfirmDialog
       title="推送未推送的标签"
       titleId="tag-push-all-title"
       icon="arrow-up"
       tone="default"
-      message={`把 ${batch.length} 个未推送的标签逐个推送到 ${remote}？`}
-      targets={batch.map((item) => ({ icon: "tag" as const, name: item.name, detail: `指向 ${shortOid(item.targetOid)}${item.message ? ` · ${item.message}` : ""}` }))}
+      message={`把 ${pendingBatch.length} 个未推送的标签逐个推送到 ${remote}？`}
+      targets={pendingBatch.map((item) => ({ icon: "tag" as const, name: item.name, detail: `指向 ${shortOid(item.targetOid)}${item.message ? ` · ${item.message}` : ""}` }))}
       targetsLabel="要推送的标签"
       notes={[
         { tone: "ok", text: "不强制覆盖；远程不同的标签不在其中。" },
-        { tone: "info", text: "一个失败不影响其它标签，结束后汇报成功与失败。" },
+        { tone: "info", text: "逐个执行，可随时取消；结束后逐条列出结果，失败的可单独重试。" },
       ]}
-      confirmLabel={`推送 ${batch.length} 个标签`}
+      confirmLabel={`推送 ${pendingBatch.length} 个标签`}
       confirmIcon="arrow-up"
       busy={writing}
       confirmBlocked={blocked && !writing ? BUSY_REASON : null}
       onConfirm={() => void pushAll()}
       onCancel={() => {
         if (!writing) void closeBatchConfirm();
+      }}
+    />
+  {/if}
+  {#if batchPrompt}
+    {@const pendingAction = batchPrompt}
+    {@const verb = TAG_BATCH_LABELS[pendingAction.action].verb}
+    <ConfirmDialog
+      title={`批量${verb}`}
+      titleId="tag-batch-title"
+      icon={pendingAction.action === "push" ? "arrow-up" : pendingAction.action === "deleteRemote" ? "cloud" : "trash"}
+      tone={pendingAction.action === "push" ? "default" : "danger"}
+      message={pendingAction.action === "push"
+        ? `把 ${pendingAction.names.length} 个标签逐个推送到 ${remote}？`
+        : pendingAction.action === "deleteRemote"
+          ? `从远程 ${remote} 删除 ${pendingAction.names.length} 个标签？`
+          : `删除 ${pendingAction.names.length} 个本地标签？`}
+      targets={pendingAction.names.map((tagName) => ({ icon: pendingAction.action === "deleteRemote" ? ("cloud" as const) : ("tag" as const), name: pendingAction.action === "deleteRemote" ? `${remote} / ${tagName}` : tagName }))}
+      targetsLabel="要处理的标签"
+      notes={pendingAction.action === "push"
+        ? [{ tone: "ok", text: "不强制覆盖；逐个执行，可随时取消。" }]
+        : pendingAction.action === "deleteRemote"
+          ? [
+              { tone: "warn", text: `这些标签会从 ${remote} 移除，其他协作者也将看不到。` },
+              { tone: "info", text: pendingAction.deleteLocal ? "已勾选同时删除本地同名标签。" : "默认保留本地同名标签。" },
+            ]
+          : [
+              { tone: "ok", text: "目标提交不会删除；远程上的同名标签不受影响。" },
+              { tone: "info", text: "逐个执行，可随时取消；结束后逐条列出结果。" },
+            ]}
+      confirmLabel={`${verb}（${pendingAction.names.length} 个）`}
+      confirmIcon={pendingAction.action === "push" ? "arrow-up" : "trash"}
+      busy={writing}
+      confirmBlocked={blocked && !writing ? BUSY_REASON : null}
+      onConfirm={() => void confirmBatchPrompt()}
+      onCancel={() => {
+        if (!writing) void closeBatchPrompt();
+      }}
+    >
+      {#if pendingAction.action === "deleteRemote"}
+        <label class="confirm-option">
+          <input type="checkbox" class="checkbox" data-batch-delete-local bind:checked={batchPrompt.deleteLocal} title="勾选后同时删除本地同名标签" />
+          <span>同时删除本地同名标签<small>不勾选时本地标签不受影响</small></span>
+        </label>
+      {/if}
+    </ConfirmDialog>
+  {/if}
+  {#if cleanupPrompt}
+    {@const cleanup = cleanupPrompt}
+    <ConfirmDialog
+      title="清理本地多余标签"
+      titleId="tag-cleanup-title"
+      icon="trash"
+      tone="danger"
+      size="md"
+      message={`${remote} 上没有以下 ${cleanup.candidates.length} 个本地标签。勾选要删除的本地标签：`}
+      notes={[
+        { tone: "info", text: "只删除勾选的本地标签，不碰远程，也不使用 --prune-tags。" },
+        { tone: "ok", text: "目标提交不会删除，之后可以重新打同名标签。" },
+      ]}
+      confirmLabel={`删除 ${cleanup.checked.length} 个本地标签`}
+      confirmIcon="trash"
+      busy={writing}
+      confirmBlocked={cleanup.checked.length === 0 ? "先勾选要删除的标签" : blocked && !writing ? BUSY_REASON : null}
+      focus="body"
+      onConfirm={() => void confirmCleanup()}
+      onCancel={() => {
+        if (!writing) void closeCleanup();
+      }}
+    >
+      <div class="tag-cleanup" data-tag-cleanup-list>
+        <label class="confirm-option tag-cleanup-all">
+          <input
+            type="checkbox"
+            class="checkbox"
+            data-autofocus
+            data-tag-cleanup-all
+            checked={cleanup.checked.length === cleanup.candidates.length}
+            onchange={(event) => {
+              const all = (event.currentTarget as HTMLInputElement).checked;
+              cleanupPrompt = { ...cleanup, checked: all ? cleanup.candidates.map((tag) => tag.name) : [] };
+            }}
+          />
+          <span>全选（{cleanup.candidates.length}）</span>
+        </label>
+        <ul class="tag-cleanup-items" aria-label="本地多余的标签">
+          {#each cleanup.candidates as candidate (candidate.name)}
+            <li>
+              <label class="confirm-option">
+                <input
+                  type="checkbox"
+                  class="checkbox"
+                  data-tag-cleanup-item={candidate.name}
+                  checked={cleanup.checked.includes(candidate.name)}
+                  onchange={(event) => {
+                    const on = (event.currentTarget as HTMLInputElement).checked;
+                    const checked = on ? [...cleanup.checked, candidate.name] : cleanup.checked.filter((item) => item !== candidate.name);
+                    cleanupPrompt = { ...cleanup, checked };
+                  }}
+                />
+                <span><code>{candidate.name}</code><small>{shortOid(candidate.targetOid)}{candidate.message ? ` · ${candidate.message}` : ""}</small></span>
+              </label>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    </ConfirmDialog>
+  {/if}
+  {#if checkoutPrompt}
+    {@const pendingCheckout = checkoutPrompt}
+    <ConfirmDialog
+      title="检出标签"
+      titleId="tag-checkout-title"
+      icon="commit"
+      tone="default"
+      message={`检出标签 ${pendingCheckout.tag.name} 指向的提交，进入游离 HEAD？`}
+      targets={[{ icon: "tag", name: pendingCheckout.tag.name, detail: `${shortOid(pendingCheckout.tag.targetOid)}${pendingCheckout.tag.commitSubject ? ` · ${pendingCheckout.tag.commitSubject}` : ""}` }]}
+      targetsLabel="要检出的标签"
+      notes={[
+        { tone: "info", text: "游离 HEAD：当前分支不会移动，之后的提交不属于任何分支，切走后需要记下哈希才能找回。" },
+        { tone: "ok", text: "如果未提交的修改会被覆盖，则不会切换，仓库保持原样。" },
+        { tone: "info", text: "想在这个版本上继续开发，改为新建分支更稳妥。" },
+      ]}
+      confirmLabel="检出"
+      confirmIcon="commit"
+      secondaryLabel="改为新建分支…"
+      onSecondary={checkoutAsBranch}
+      busy={writing}
+      error={pendingCheckout.error}
+      confirmBlocked={blocked && !writing ? BUSY_REASON : null}
+      onConfirm={() => void confirmCheckout()}
+      onCancel={() => {
+        if (!writing) void closeCheckout();
+      }}
+    />
+  {/if}
+  {#if branchPrompt}
+    {@const pendingBranch = branchPrompt}
+    <Modal
+      title="基于标签新建分支"
+      titleId="tag-branch-title"
+      icon="branch"
+      size="sm"
+      description={`起点：标签 ${pendingBranch.tag.name}（${shortOid(pendingBranch.tag.targetOid)}）`}
+      locked={writing}
+      onClose={() => {
+        if (!writing) void closeBranchPrompt();
+      }}
+    >
+      <p class="hint" data-tag-branch-start><Icon name="tag" size={12} /> 起点：标签 <code>{pendingBranch.tag.name}</code></p>
+      <label class="label" for="tag-branch-name">分支名称</label>
+      <input
+        id="tag-branch-name"
+        class="input"
+        data-autofocus
+        placeholder="例如 hotfix/v1.2"
+        autocomplete="off"
+        spellcheck="false"
+        bind:value={branchPrompt.name}
+        readonly={writing}
+        onkeydown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            void confirmBranchPrompt();
+          }
+        }}
+      />
+      <label class="switch">
+        <input type="checkbox" bind:checked={branchPrompt.checkout} title={writing ? BUSY_REASON : undefined} disabled={writing} />
+        <span>创建后切换过去</span>
+      </label>
+      {#if pendingBranch.error}<div class="callout error" role="alert"><Icon name="alert-circle" size={15} /><span>{pendingBranch.error}</span></div>{/if}
+      {#snippet footer()}
+        <button type="button" class="btn btn-secondary" title={writing ? "写入完成后才能取消" : undefined} disabled={writing} onclick={() => void closeBranchPrompt()}>取消</button>
+        <span class="spacer"></span>
+        <button
+          type="button"
+          class="btn btn-primary"
+          data-tag-branch-confirm
+          title={writing ? BUSY_REASON : !pendingBranch.name.trim() ? "先填写分支名称" : undefined}
+          disabled={writing || !pendingBranch.name.trim()}
+          onclick={() => void confirmBranchPrompt()}
+        >
+          {#if writing}<span class="spinner"></span>{:else}<Icon name="plus" size={14} />{/if}
+          {pendingBranch.checkout ? "创建并切换" : "创建分支"}
+        </button>
+      {/snippet}
+    </Modal>
+  {/if}
+  {#if movePrompt}
+    {@const pendingMove = movePrompt}
+    <TagMoveDialog
+      tag={pendingMove.tag}
+      {remote}
+      remoteOid={remoteTags ? (remoteTags.get(pendingMove.tag.name) ?? null) : undefined}
+      remoteNote={remoteChecking ? `正在读取 ${remote} 上的标签` : remoteError ? `无法读取 ${remote} 上的标签：${remoteError}` : null}
+      initialTarget={pendingMove.target}
+      initialSummary={pendingMove.summary}
+      busy={writing}
+      blockedReason={blocked && !writing ? BUSY_REASON : null}
+      error={pendingMove.error}
+      resolve={typeof api.resolveRevision === "function"
+        ? async (rev) => {
+            const resolved = await api.resolveRevision(opened.summary.path, rev, opened.generation, nextId());
+            return { oid: resolved.oid, summary: resolved.summary };
+          }
+        : undefined}
+      onConfirm={(request) => void confirmMove(request)}
+      onCancel={() => void closeMove()}
+    />
+  {/if}
+  {#if forcePrompt}
+    {@const pendingForce = forcePrompt}
+    <ConfirmDialog
+      title="强制推送标签"
+      titleId="tag-force-title"
+      icon="arrow-up"
+      tone="danger"
+      message={`用本地的 ${pendingForce.tag.name} 覆盖 ${remote} 上的同名标签？`}
+      targets={[
+        { icon: "tag", name: `本地 ${pendingForce.tag.name}`, detail: `指向 ${shortOid(pendingForce.tag.targetOid)}${pendingForce.tag.commitSubject ? ` · ${pendingForce.tag.commitSubject}` : ""}` },
+        { icon: "cloud", name: `${remote} / ${pendingForce.tag.name}`, detail: `现指向 ${shortOid(pendingForce.remoteOid)}，将被覆盖` },
+      ]}
+      targetsLabel="本地与远程"
+      notes={[
+        { tone: "warn", text: "其他协作者已拉取的旧标签不会自动更新，可能造成版本混淆。" },
+        { tone: "ok", text: "以 lease 保护：远程在此期间被别人改过时拒绝覆盖，什么也不会改。" },
+      ]}
+      confirmLabel="强制推送"
+      confirmIcon="arrow-up"
+      busy={writing}
+      error={pendingForce.error}
+      confirmBlocked={blocked && !writing ? BUSY_REASON : null}
+      onConfirm={() => void confirmForcePush()}
+      onCancel={() => {
+        if (!writing) void closeForcePrompt();
       }}
     />
   {/if}
@@ -1713,5 +2877,72 @@
     max-width: 160px;
     height: var(--control-height);
     font-size: var(--text-sm);
+  }
+  /* 虚拟列表：行绝对定位，行距放在行包装里。 */
+  .tag-manager :global(.tag-pane-list .virtual-list-row) {
+    padding-bottom: var(--space-2);
+  }
+  .tag-manager :global(.tag-list.virtual-list) {
+    overflow: auto;
+  }
+  .tag-dialog-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-8);
+  }
+  .tag-batch-text {
+    flex: 1;
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .tag-batch-meter {
+    width: 72px;
+    flex: none;
+  }
+  .tag-multi-bar {
+    flex-wrap: wrap;
+  }
+  .tag-multi-count {
+    flex: 1;
+    min-width: 0;
+    font-weight: var(--weight-medium);
+    color: var(--fg);
+  }
+  .tag-multi-bar [aria-disabled="true"] {
+    cursor: not-allowed;
+    opacity: var(--opacity-disabled);
+  }
+  .tag-manager :global(.tag-row[aria-selected="true"]) {
+    background: var(--accent-soft);
+  }
+  .tag-manager :global(.tag-row:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .tag-manager :global(.remote-only .tpr-name),
+  .tag-manager :global(.tag-row.remote-only .lr-title) {
+    color: var(--fg-muted);
+  }
+  .tag-cleanup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+  }
+  .tag-cleanup-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 240px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .tag-name-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-6);
   }
 </style>

@@ -1,4 +1,4 @@
-import type { HistoryCommit, TagRecord, TagSortOrder } from "./types";
+import type { HistoryCommit, TagRecord, TagSortOrder, TagVerifyResult } from "./types";
 
 /** 标签类型：字段缺失（旧后端、旧远端组件）时为 unknown，不冒充附注标签。 */
 export type TagKind = "annotated" | "lightweight" | "unknown";
@@ -6,8 +6,8 @@ export type TagKind = "annotated" | "lightweight" | "unknown";
 /** 单个标签相对远程的状态；unknown 表示还没读到或读不到远程标签。 */
 export type TagRemoteState = "pushed" | "unpushed" | "diverged" | "unknown";
 
-/** 标签视图左栏的状态筛选。 */
-export type TagFilter = "all" | "unpushed" | "diverged";
+/** 标签视图左栏的状态筛选；remoteOnly 列出只在远程存在的标签（不是本地标签）。 */
+export type TagFilter = "all" | "unpushed" | "diverged" | "remoteOnly";
 
 export interface TagFilterCounts {
   all: number;
@@ -552,6 +552,7 @@ export function matchesTagFilter(
   remoteTags: ReadonlyMap<string, string> | null,
 ): boolean {
   if (filter === "all") return true;
+  if (filter === "remoteOnly") return false;
   return tagRemoteState(tag, remoteTags) === filter;
 }
 
@@ -648,4 +649,116 @@ export function formatChangelogMarkdown(
     lines.push("");
   }
   return lines.join("\n").trimEnd();
+}
+
+/* ------------------------------------------------------------------ *
+ * R3 远程标签同步、R5 签名验证、R6 变更日志导出（纯函数，供 TagManager / TagDetail 使用）
+ * ------------------------------------------------------------------ */
+
+/** 只在远程存在、本地没有同名的标签。 */
+export interface RemoteOnlyTag {
+  name: string;
+  /** 解引用后的提交 oid。 */
+  oid: string;
+  /** 远程引用本身的值（附注标签为标签对象）；旧后端缺省为 null。 */
+  objectOid: string | null;
+}
+
+/** 标签名的版本感知倒序（v10 在 v9 之前），用于没有时间信息的仅远程标签。 */
+export function compareTagNamesDesc(left: string, right: string): number {
+  return right.localeCompare(left, undefined, { numeric: true, sensitivity: "base" });
+}
+
+/**
+ * 仅远程存在的标签：远程列表中本地没有同名的项，按版本号倒序。
+ * remote 为 null（远程状态未知）时返回空数组。
+ */
+export function remoteOnlyTags(
+  local: readonly Pick<TagRecord, "name">[],
+  remote: readonly { name: string; oid: string; objectOid?: string | null }[] | null,
+): RemoteOnlyTag[] {
+  if (!remote) return [];
+  const names = new Set(local.map((tag) => tag.name));
+  return remote
+    .filter((tag) => !names.has(tag.name))
+    .map((tag) => ({ name: tag.name, oid: tag.oid, objectOid: tag.objectOid ?? null }))
+    .sort((left, right) => compareTagNamesDesc(left.name, right.name));
+}
+
+/** 本地多余的标签：远程状态已知时，本地有而远程没有的标签（即未推送）。 */
+export function localOnlyTags<T extends Pick<TagRecord, "name" | "targetOid">>(
+  local: readonly T[],
+  remoteTags: ReadonlyMap<string, string> | null,
+): T[] {
+  if (!remoteTags) return [];
+  return local.filter((tag) => !remoteTags.has(tag.name));
+}
+
+/** 签名验证在列表 / 详情中的显示。tone 与 .chip 的语气类名一致。 */
+export interface TagVerifyView {
+  label: string;
+  tone: "neutral" | "ok" | "danger" | "warn";
+  title: string;
+  /** 已完成验证（不是「已签名、未验证」的中性状态）。 */
+  verified: boolean;
+}
+
+const VERIFY_REASONS: Readonly<Record<string, string>> = Object.freeze({
+  missing_key: "本机没有签名者的公钥，无法验证",
+  no_allowed_signers: "没有配置 gpg.ssh.allowedSignersFile，无法验证 SSH 签名",
+  tool_missing: "本机找不到 gpg 或 ssh-keygen，无法验证",
+  expired_key: "签名密钥已过期",
+  revoked_key: "签名密钥已被吊销",
+  bad_signature: "签名与标签内容不符，可能已被篡改",
+  remote_unsupported: "当前远端组件不支持验证签名，请升级远端组件",
+});
+
+/** 验证失败 / 无法验证的原因说明；未知原因原样返回（或用 note）。 */
+export function tagVerifyReasonText(reason: string | null | undefined, note?: string | null): string {
+  if (reason && VERIFY_REASONS[reason]) return VERIFY_REASONS[reason];
+  return note?.trim() || reason || "原因未知";
+}
+
+/**
+ * 标签签名的显示：未验证前带签名的标签只显示中性的「已签名」，
+ * 验证后显示有效 / 无效 / 无法验证及原因与签名者。没有签名且没有验证结果时返回 null。
+ */
+export function tagVerifyView(
+  result: Pick<TagVerifyResult, "status" | "reason" | "signer" | "note"> | null | undefined,
+  signed: boolean | undefined,
+): TagVerifyView | null {
+  if (!result) {
+    return signed ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证；点「验证签名」检查签名是否有效", verified: false } : null;
+  }
+  if (result.status === "valid") {
+    const signer = result.signer?.trim();
+    return { label: "签名有效", tone: "ok", title: signer ? `签名有效 · 签名者：${signer}` : "签名有效", verified: true };
+  }
+  if (result.status === "invalid") {
+    return { label: "签名无效", tone: "danger", title: `签名无效：${tagVerifyReasonText(result.reason ?? "bad_signature", result.note)}`, verified: true };
+  }
+  if (result.status === "unverifiable") {
+    return { label: "无法验证", tone: "warn", title: `无法验证签名：${tagVerifyReasonText(result.reason, result.note)}`, verified: true };
+  }
+  return signed ? { label: "已签名", tone: "neutral", title: "带有签名，尚未验证", verified: false } : null;
+}
+
+/** 签名验证结果的缓存键：同名标签被移动后（标签对象变化）结果失效。 */
+export function tagVerifyKey(tag: Pick<TagRecord, "name" | "targetOid" | "objectOid">): string {
+  return `${tag.name}\u0000${tag.objectOid ?? tag.targetOid}`;
+}
+
+/** 剪贴板目标的提交数上限（与后端 changelog::CLIPBOARD_MAX_COMMITS 一致）。 */
+export const CHANGELOG_CLIPBOARD_MAX_COMMITS = 5000;
+
+/** 复制到剪贴板不可用的原因；规模未知或在上限内时返回 null。 */
+export function changelogClipboardBlockedReason(total: number | null | undefined): string | null {
+  if (total == null || total <= CHANGELOG_CLIPBOARD_MAX_COMMITS) return null;
+  return `区间共 ${total} 个提交，超过剪贴板上限 ${CHANGELOG_CLIPBOARD_MAX_COMMITS} 个，请保存为文件`;
+}
+
+/** 导出文件的默认文件名：CHANGELOG-<标签>.md（标签名里的 / 等换成 -）。 */
+export function changelogFileName(tagName: string, format: "markdown" | "text" = "markdown"): string {
+  const safe = tagName.replace(/[\\/:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "") || "tag";
+  return `CHANGELOG-${safe}.${format === "markdown" ? "md" : "txt"}`;
 }

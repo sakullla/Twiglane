@@ -1823,3 +1823,68 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     expect(document.querySelector('[data-tag-sort="version"]')?.getAttribute("aria-pressed")).toBe("true");
   });
 });
+
+describe("R1 基于标签新建分支 / 工作区", () => {
+  beforeEach(() => {
+    branchState.mockReset();
+    tagState.mockReset();
+    remoteState.mockReset();
+    createBranchFrom.mockReset();
+    branchState.mockResolvedValue({
+      generation: 4,
+      branches: [
+        { name: "feature/ui", remote: false, current: true, upstream: null, worktree: null },
+        { name: "main", remote: false, current: false, upstream: null, worktree: null },
+      ],
+      snapshot: opened.snapshot,
+    });
+    remoteState.mockResolvedValue({ generation: 4, remotes: [], snapshot: opened.snapshot });
+    tagState.mockResolvedValue({
+      generation: 4,
+      tags: [{ name: "v1.2.0", targetOid: "c".repeat(40), message: "", createdAt: 1, annotated: false }],
+      snapshot: opened.snapshot,
+    });
+    createBranchFrom.mockResolvedValue({
+      generation: 5,
+      branches: [{ name: "feature/ui", remote: false, current: true, upstream: null, worktree: null }],
+      snapshot: { ...opened.snapshot, generation: 5 },
+    });
+  });
+
+  it("标签分页「基于此标签新建分支」切到本地分区，起点显示「标签 v1.2.0」并以目标提交 oid 创建", async () => {
+    const base = props();
+    render(BranchDialog, { props: base });
+    await waitFor(() => expect(document.querySelector(".branch-row")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("tab", { name: /标签/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1.2.0 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.2.0 的操作" })).getByRole("menuitem", { name: "基于此标签新建分支…" }));
+
+    const form = await waitFor(() => {
+      const element = document.querySelector<HTMLFormElement>("[data-branch-create]");
+      expect(element).toBeTruthy();
+      return element!;
+    });
+    expect(screen.getByRole("tab", { name: /本地分支/ }).getAttribute("aria-selected")).toBe("true");
+    expect(form.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
+    await fireEvent.input(screen.getByLabelText("新建分支"), { target: { value: "hotfix/1.2" } });
+    await fireEvent.submit(form);
+    await waitFor(() => expect(createBranchFrom).toHaveBeenCalledWith("/repo", "hotfix/1.2", "c".repeat(40), true, 4, 9));
+    await waitFor(() => expect(base.onNotice).toHaveBeenCalledWith("已从 标签 v1.2.0 创建并切换到 hotfix/1.2。"));
+  });
+
+  it("「基于此标签新建工作区」直接打开放到新工作区的表单", async () => {
+    render(BranchDialog, { props: props() });
+    await waitFor(() => expect(document.querySelector(".branch-row")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("tab", { name: /标签/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "标签 v1.2.0 的更多操作" }));
+    await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.2.0 的操作" })).getByRole("menuitem", { name: "基于此标签新建工作区…" }));
+    await waitFor(() => expect(document.querySelector("[data-worktree-dir]")).toBeTruthy());
+    expect(document.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
+  });
+
+  it("外壳传入 startBase + startBaseLabel 时，起点直接显示标签名", async () => {
+    render(BranchDialog, { props: { ...props(), startCreating: true, startBase: "c".repeat(40), startBaseLabel: "标签 v1.2.0" } });
+    await waitFor(() => expect(document.querySelector("[data-branch-create]")).toBeTruthy());
+    expect(document.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
+  });
+});

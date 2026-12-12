@@ -3,7 +3,7 @@
   import { LatestReadQueue } from "../latest-read";
   import * as apiModule from "../api";
   import type { HistoryFilters } from "../api";
-  import { MODIFIER_LABEL } from "../brand";
+  import { formatShortcutTokens } from "../shortcut-bindings.svelte";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import {
@@ -74,8 +74,10 @@
   import DiffView from "./DiffView.svelte";
   import FileNav from "./FileNav.svelte";
   import Icon from "./Icon.svelte";
+  import Kbd from "./Kbd.svelte";
   import Modal from "./Modal.svelte";
   import PaneResizer from "./PaneResizer.svelte";
+  import RefPills from "./RefPills.svelte";
   import RecoveryActions from "./RecoveryActions.svelte";
 
   interface Props {
@@ -133,6 +135,18 @@
     onResetCommit?: (commit: HistoryCommit) => void;
     /** R6 提交右键「在此提交新建标签…」：打开 TagManager 新建表单并锁定该提交。 */
     onCreateTag?: (commit: HistoryCommit) => void;
+    /** R1 标签胶囊「在标签视图中查看」：由外壳切到标签视图并选中该标签；不传时不显示入口。 */
+    onRevealTag?: (name: string) => void;
+    /**
+     * R1 标签胶囊「基于此标签新建工作区…」：交给外壳的分支创建流程（起点显示「标签 vX」）。
+     * 不传时不显示新建工作区入口；新建分支用面板内的表单。
+     */
+    onCreateBranchFrom?: (request: { oid: string; label: string; tag: string; worktree: boolean }) => void;
+    /**
+     * R14 历史详情文件行「用外部对比工具查看」：oldRev 为父提交，newRev 为本提交（都是完整 oid）。
+     * 由外壳转给外部对比工具；不传时不显示入口。
+     */
+    onOpenExternalDiff?: (request: { path: string; oldPath: string | null; oldRev: string; newRev: string }) => void;
     /** R4 提交右键「创建 fixup! / squash! 提交」：填入提交草稿首行并切回改动视图。 */
     onFixupCommit?: (commit: HistoryCommit, kind: "fixup!" | "squash!") => void;
     /** R7 提交右键「导出为 .patch 补丁…」。 */
@@ -267,6 +281,9 @@
     onInteractiveRebase,
     onResetCommit,
     onCreateTag,
+    onRevealTag,
+    onCreateBranchFrom,
+    onOpenExternalDiff,
     onFixupCommit,
     onExportPatch,
     onCompareCommits,
@@ -333,7 +350,7 @@
   let menu = $state<ContextMenuRequest | null>(null);
   let recovery: RecoveryActions;
   /** 「从此提交新建分支」的输入层。 */
-  let branchFrom = $state<{ oid: string; summary: string; name: string; checkout: boolean; busy: boolean; error: string | null } | null>(null);
+  let branchFrom = $state<{ oid: string; summary: string; name: string; checkout: boolean; busy: boolean; error: string | null; label?: string } | null>(null);
 
   /** 右键菜单里的复制：菜单随点击收起，界面上没有别的变化，所以成功也要说一声复制了什么。 */
   async function copyText(text: string, what: string) {
@@ -919,6 +936,25 @@
           },
         );
       }
+      if (onOpenExternalDiff) {
+        const remoteRepo = isRemoteRepositoryKey(opened.summary.path);
+        contextGroup.push({
+          id: "external-diff",
+          label: "用外部对比工具查看",
+          icon: "git-compare",
+          disabledReason: remoteRepo
+            ? "SSH 远端仓库无法启动本机外部工具"
+            : context.root || !context.parentOid
+              ? "首个提交没有父提交，没有可对比的旧版本"
+              : file.status === "added" || file.status === "deleted"
+                ? "新增或删除的文件只有一侧，没有可对比的另一版本"
+                : undefined,
+          run: () => {
+            if (!context.parentOid) return;
+            onOpenExternalDiff?.({ path: relative, oldPath: file.originalPath ?? null, oldRev: context.parentOid, newRev: context.commit.oid });
+          },
+        });
+      }
       if (onCompareCommitWorktree) {
         const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");
         contextGroup.push({
@@ -967,14 +1003,16 @@
   async function confirmCheckout() {
     const target = checkoutTarget;
     if (!target || checkoutBusy) return;
+    const tagName = checkoutTag;
     checkoutBusy = true;
     checkoutError = null;
     try {
       const snapshot = await api.checkoutCommit(opened.summary.path, target.oid, opened.generation, nextId());
       onGeneration(snapshot.generation);
       onSnapshot?.(snapshot);
-      onNotice?.(`已检出 ${shortOid(target.oid)}，当前处于游离 HEAD。`);
+      onNotice?.(tagName ? `已检出标签 ${tagName}（${shortOid(target.oid)}），当前处于游离 HEAD。` : `已检出 ${shortOid(target.oid)}，当前处于游离 HEAD。`);
       checkoutTarget = null;
+      checkoutTag = null;
     } catch (error) {
       const failure = normalizeError(error);
       checkoutError = failure.message;
@@ -994,10 +1032,11 @@
       const result = await api.createBranchFrom(opened.summary.path, name, target.oid, target.checkout, opened.generation, nextId());
       onGeneration(result.generation);
       onSnapshot?.(result.snapshot);
+      const from = target.label ?? shortOid(target.oid);
       onNotice?.(
         target.checkout
-          ? `已从 ${shortOid(target.oid)} 创建并切换到 ${name}。`
-          : `已从 ${shortOid(target.oid)} 创建分支 ${name}，当前分支没有切换。`,
+          ? `已从 ${from} 创建并切换到 ${name}。`
+          : `已从 ${from} 创建分支 ${name}，当前分支没有切换。`,
       );
       branchFrom = null;
     } catch (error) {
@@ -1096,6 +1135,57 @@
   let selectedOids = $state.raw<string[]>([]);
   let anchorOid = $state<string | null>(null);
   let checkoutTarget = $state<HistoryCommit | null>(null);
+  /** 从标签胶囊检出时记下标签名：确认框与提示按「检出标签」说明。 */
+  let checkoutTag = $state<string | null>(null);
+  /** 多选提示里的修饰键（Ctrl / ⌘），由快捷键格式化给出，不手拼。 */
+  const multiSelectKey = formatShortcutTokens("Mod+A").slice(0, 1);
+  /**
+   * 矮窗口（高 ≤ 720px）下历史详情头部默认收起为单行标题，把高度让给变更文件与差异；
+   * 用户手动展开 / 收起后跟随用户选择。
+   */
+  let headFolded = $state(
+    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-height: 720px)").matches : false,
+  );
+
+  /** R1 标签胶囊菜单：检出、基于标签新建分支 / 工作区、在标签视图中查看、复制名称。 */
+  function tagPillMenu(commit: HistoryCommit, tagName: string): ContextMenuEntry[] {
+    const reason = writeReason();
+    const entries: ContextMenuEntry[] = [];
+    if (onRevealTag) entries.push({ id: "reveal-tag", label: "在标签视图中查看", icon: "tag", run: () => onRevealTag?.(tagName) });
+    entries.push(
+      {
+        id: "checkout-tag",
+        label: "检出此标签…",
+        icon: "commit",
+        disabledReason: reason,
+        run: () => {
+          checkoutError = null;
+          checkoutTag = tagName;
+          checkoutTarget = commit;
+        },
+      },
+      {
+        id: "branch-from-tag",
+        label: "基于此标签新建分支…",
+        icon: "branch",
+        disabledReason: reason,
+        run: () => {
+          if (onCreateBranchFrom) onCreateBranchFrom({ oid: commit.oid, label: `标签 ${tagName}`, tag: tagName, worktree: false });
+          else branchFrom = { oid: commit.oid, summary: commit.summary, name: "", checkout: true, busy: false, error: null, label: `标签 ${tagName}` };
+        },
+      },
+    );
+    if (onCreateBranchFrom) {
+      entries.push({
+        id: "worktree-from-tag",
+        label: "基于此标签新建工作区…",
+        icon: "folder-plus",
+        disabledReason: reason,
+        run: () => onCreateBranchFrom?.({ oid: commit.oid, label: `标签 ${tagName}`, tag: tagName, worktree: true }),
+      });
+    }
+    return joinMenuGroups(entries, [{ id: "copy-tag", label: "复制标签名", icon: "copy", run: () => void copyText(tagName, `标签名 ${tagName}`) }]);
+  }
   let checkoutBusy = $state(false);
   let checkoutError = $state<string | null>(null);
   /**
@@ -3107,14 +3197,8 @@
                     <code class="hr-hash">{#if hashHit > 0}<mark>{short.slice(0, hashHit)}</mark>{short.slice(hashHit)}{:else}{short}{/if}</code>
                   </span>
                   <span class="hr-meta">
-                    {#each pills.slice(0, 2) as pill (`${pill.kind}:${pill.name}`)}
-                      <span class={`ref-pill ${pill.kind}`} class:current={pill.current} title={pill.label} aria-label={pill.label}>
-                        <Icon name={pill.kind === "tag" ? "tag" : pill.kind === "remote" ? "cloud" : "branch"} size={11} />
-                        <span>{pill.name}</span>
-                        {#if pill.remote}<Icon name="cloud" size={10} />{/if}
-                      </span>
-                    {/each}
-                    {#if pills.length > 2}<span class="ref-more" title={pills.slice(2).map((pill) => pill.label).join("\n")}>+{pills.length - 2}</span>{/if}
+                    <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；标签胶囊可点开标签操作。 -->
+                    <RefPills {pills} lead={1} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                     {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                       <span
                         class={`bisect-badge ${badge.kind}`}
@@ -3479,7 +3563,19 @@
         {@const pills = detailPills}
         <header class="commit-head detail-head">
           <div class="commit-head-main">
-            <h2 class="commit-title">{detail.commit.summary}</h2>
+            <div class="commit-title-row">
+              <h2 class="commit-title" class:folded={headFolded} title={headFolded ? detail.commit.summary : undefined}>{detail.commit.summary}</h2>
+              <button
+                type="button"
+                class="icon-btn sm commit-head-fold"
+                data-commit-head-fold
+                aria-expanded={!headFolded}
+                aria-label={headFolded ? "展开提交信息" : "收起提交信息"}
+                title={headFolded ? "展开作者、时间、引用与完整说明" : "收起为单行标题，给差异腾出空间"}
+                onclick={() => (headFolded = !headFolded)}
+              ><Icon name="chevron-down" size={12} class={headFolded ? "" : "flip"} /></button>
+            </div>
+            {#if !headFolded}
             <!-- 一行说清「谁、何时、从哪来、在哪」：邮箱与精确时间收进悬停提示，
                  所在分支并入同一行并去掉与引用重复的分支，头部只占两行，把高度让给差异。 -->
             <div class="commit-byline">
@@ -3548,13 +3644,8 @@
               {/if}
               <!-- 1–3 个引用始终直接展示，不受收起状态影响，避免缺少展开入口时隐藏关键分支/标签。 -->
               {#if !refsCollapsed || pills.length <= 3}
-                {#each pills as pill (`${pill.kind}:${pill.name}`)}
-                  <span class={`ref-pill ${pill.kind}`} class:current={pill.current} title={pill.label} aria-label={pill.label}>
-                    <Icon name={pill.kind === "tag" ? "tag" : pill.kind === "remote" ? "cloud" : "branch"} size={11} />
-                    <span>{pill.name}</span>
-                    {#if pill.remote}<Icon name="cloud" size={10} />{/if}
-                  </span>
-                {/each}
+                {@const detailCommit = detail.commit}
+                <RefPills {pills} lead={Infinity} tagMenu={(pill) => tagPillMenu(detailCommit, pill.name)} />
               {/if}
               <CommitBranches
                 {active}
@@ -3576,6 +3667,7 @@
                   </button>
                 {/if}
               </div>
+            {/if}
             {/if}
             {#if parentJumpNotice}
               <div class="commit-parent-notice" role="status" data-parent-jump-notice>
@@ -3872,7 +3964,7 @@
         <div class="empty" role="status">
           <span class="empty-icon"><Icon name="commit" size={24} /></span>
           <strong>未选择提交</strong>
-          <p>选择左侧一条记录查看文件和差异；按住 {MODIFIER_LABEL} 或 Shift 多选，可看几个提交合起来的最终结果。</p>
+          <p>选择左侧一条记录查看文件和差异；按住 <Kbd keys={multiSelectKey} /> 或 <Kbd keys="Shift" /> 多选，可看几个提交合起来的最终结果。</p>
         </div>
       {:else if !loading && !refreshing && !detailError}
         <!-- 列表是空的（没有匹配、读取失败或分支还没有提交）：原因与恢复入口已经在左侧，
@@ -3891,13 +3983,26 @@
 
   {#if checkoutTarget}
     <ConfirmDialog
-      title="检出此提交"
+      title={checkoutTag ? "检出标签" : "检出此提交"}
       titleId="checkout-commit-title"
       icon="commit"
       tone="default"
-      message="检出这个提交，进入游离 HEAD？"
-      targets={[{ icon: "commit", name: shortOid(checkoutTarget.oid), detail: commits.find((item) => item.oid === checkoutTarget?.oid)?.summary }]}
+      message={checkoutTag ? `检出标签 ${checkoutTag} 指向的提交，进入游离 HEAD？` : "检出这个提交，进入游离 HEAD？"}
+      targets={[{ icon: checkoutTag ? "tag" : "commit", name: checkoutTag ?? shortOid(checkoutTarget.oid), detail: `${checkoutTag ? `${shortOid(checkoutTarget.oid)} · ` : ""}${commits.find((item) => item.oid === checkoutTarget?.oid)?.summary ?? checkoutTarget.summary}` }]}
       targetsLabel="要检出的提交"
+      secondaryLabel={checkoutTag ? "改为新建分支…" : undefined}
+      onSecondary={checkoutTag
+        ? () => {
+            const target = checkoutTarget;
+            const tagName = checkoutTag;
+            checkoutTarget = null;
+            checkoutTag = null;
+            if (target && tagName) {
+              if (onCreateBranchFrom) onCreateBranchFrom({ oid: target.oid, label: `标签 ${tagName}`, tag: tagName, worktree: false });
+              else branchFrom = { oid: target.oid, summary: target.summary, name: "", checkout: true, busy: false, error: null, label: `标签 ${tagName}` };
+            }
+          }
+        : undefined}
       notes={[
         { tone: "info", text: "当前分支不会移动；之后的提交不会带动任何分支。" },
         { tone: "ok", text: "如果未提交的修改会被覆盖，则不会切换，仓库保持原样。" },
@@ -3908,18 +4013,21 @@
       error={checkoutError}
       onConfirm={() => void confirmCheckout()}
       onCancel={() => {
-        if (!checkoutBusy) checkoutTarget = null;
+        if (!checkoutBusy) {
+          checkoutTarget = null;
+          checkoutTag = null;
+        }
       }}
     />
   {/if}
 
   {#if branchFrom}
     <Modal
-      title="从此提交新建分支"
+      title={branchFrom.label ? `基于${branchFrom.label}新建分支` : "从此提交新建分支"}
       titleId="branch-from-commit-title"
       icon="branch"
       size="sm"
-      description={`起点：${shortOid(branchFrom.oid)} ${branchFrom.summary}`}
+      description={branchFrom.label ? `起点：${branchFrom.label}（${shortOid(branchFrom.oid)}）` : `起点：${shortOid(branchFrom.oid)} ${branchFrom.summary}`}
       locked={branchFrom.busy}
       onClose={() => (branchFrom = null)}
     >
@@ -3978,6 +4086,25 @@
   onMerge={() => onMerge?.()}
 />
 <style>
+  /* R19 历史详情头部可收起：矮窗口默认收成单行标题。 */
+  .commit-title-row {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+  .commit-title-row .commit-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .commit-title.folded {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .commit-head-fold {
+    flex: none;
+  }
   /* 拓扑只是一条紧凑的竖条：每行只画自己的竖线、节点和行内斜线，没有全尺寸历史 SVG。
      绘图段不放在行里：行有圆角与溢出裁切（不同 WebView 对 overflow-x: clip 的支持也不一致），
      线画在行里会在行与行之间断开。绘图层与行同处虚拟空间，每段占满 ROW_HEIGHT 的行槽，

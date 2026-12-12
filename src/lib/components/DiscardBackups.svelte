@@ -14,6 +14,15 @@
     return RESTORE_CONFLICT_REASON[conflict.reason] ?? RESTORE_CONFLICT_REASON.unknown;
   }
 
+  /** 备份容量与时限，与后端 `discard_backup.rs` 的 MAX_BACKUPS / BACKUP_TTL_SECS / MAX_BACKUP_BYTES 一致。 */
+  export const DISCARD_BACKUP_TTL_DAYS = 7;
+  export const DISCARD_BACKUP_MAX_COUNT = 50;
+  export const DISCARD_BACKUP_MAX_MIB = 200;
+
+  /** 可恢复的时间与容量边界：超过条数上限时更早的备份会在 7 天前被清理。 */
+  export const DISCARD_BACKUP_RETENTION = `备份最多保留 ${DISCARD_BACKUP_TTL_DAYS} 天，且只保留最近 ${DISCARD_BACKUP_MAX_COUNT} 次放弃，更早的会提前清理`;
+  export const DISCARD_BACKUP_SIZE_LIMIT = `单次放弃最多备份 ${DISCARD_BACKUP_MAX_MIB} MiB，超出的文件和不是普通文件的不会备份`;
+
   export type ConflictDecision = "overwrite" | "skip";
 
   /**
@@ -102,7 +111,7 @@
   let decisions = $state<Map<string, ConflictDecision>>(new Map());
   let restoreError = $state<string | null>(null);
   let notice = $state<string | null>(null);
-  let listEl = $state<HTMLUListElement | null>(null);
+  let conflictsEl = $state<HTMLElement | null>(null);
 
   let blocked = $derived(disabled || working || loading);
   let blockedReason = $derived(disabled ? BUSY_REASON : working ? "正在恢复，完成后再试" : loading ? "正在读取最近放弃" : null);
@@ -183,8 +192,12 @@
       if (result.conflicts.length > 0) {
         pending = { id, paths, overwrite, conflicts: result.conflicts, skipped: skippedBefore };
         decisions = new Map();
+        // 先解除忙碌态，冲突区的按钮才可聚焦。
+        working = false;
+        workingKey = null;
         await tick();
-        listEl?.closest(".modal-card")?.querySelector<HTMLElement>("[data-restore-conflicts] button")?.focus();
+        // 点击的恢复按钮已随列表一起卸下：把焦点交给冲突区的第一个操作，避免落到 body。
+        conflictsEl?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
         return;
       }
       pending = null;
@@ -294,14 +307,14 @@
   icon="undo"
   size="lg"
   task="discard-backups"
-  description="放弃文件修改前留下的备份，保留 7 天。可以整次恢复，也可以只恢复其中的文件；恢复不会推送。"
+  description={`放弃文件修改前留下的备份。${DISCARD_BACKUP_RETENTION}；${DISCARD_BACKUP_SIZE_LIMIT}。可以整次恢复，也可以只恢复其中的文件；恢复不会推送。`}
   locked={working}
   lockedAction="恢复"
   {returnFocus}
   {onClose}
 >
   {#if pending}
-    <section class="restore-conflicts" aria-labelledby="restore-conflicts-title" data-restore-conflicts>
+    <section class="restore-conflicts" aria-labelledby="restore-conflicts-title" data-restore-conflicts bind:this={conflictsEl}>
       <div class="callout warn" role="alert">
         <Icon name="alert" size={15} />
         <span id="restore-conflicts-title">
@@ -356,12 +369,12 @@
   {:else if backups && backups.length === 0}
     <EmptyState
       title="最近没有放弃的改动"
-      description="放弃文件修改前会自动备份，保留 7 天；过期或被清理的备份不再列出。"
+      description={`放弃文件修改前会自动备份。${DISCARD_BACKUP_RETENTION}；过期或被清理的备份不再列出。`}
       icon="check-circle"
       compact
     />
   {:else if backups}
-    <ul class="discard-backups" aria-label="最近放弃的改动" bind:this={listEl}>
+    <ul class="discard-backups" aria-label="最近放弃的改动">
       {#each backups as backup (backup.id)}
         {@const open = expanded.has(backup.id)}
         <li class="discard-backup" class:focus={backup.id === focusId} data-backup-id={backup.id}>
@@ -377,7 +390,7 @@
               <span class="discard-backup-when" title={when(backup.createdAt)}>{relativeTime(backup.createdAt)}放弃</span>
               <span class="discard-backup-count">{backup.files.length} 个文件</span>
               {#if (backup.skipped?.length ?? 0) > 0}
-                <span class="discard-backup-skipped" title="这些文件当时过大或不是普通文件，没有备份">{backup.skipped?.length} 个未备份</span>
+                <span class="discard-backup-skipped" title={`这些文件当时超出单次 ${DISCARD_BACKUP_MAX_MIB} MiB 上限或不是普通文件，没有备份`}>{backup.skipped?.length} 个未备份</span>
               {/if}
               <span class="discard-backup-expiry">{expiresText(backup.expiresAt)}</span>
             </button>

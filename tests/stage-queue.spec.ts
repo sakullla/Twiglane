@@ -267,6 +267,66 @@ describe("暂存队列：串行、合并与乐观状态（R15）", () => {
     expect(queue.busy).toBe(false);
   });
 
+  it("失败的重试绑定原仓库：切换仓库后 reset 收起失败通知，已持有的重试不会写入新仓库", async () => {
+    let scope = "/repo-a";
+    const run = vi.fn(async (_kind: StageKind, paths: string[]) => {
+      throw { code: "git_failed", message: `${paths[0]} 无法暂存：index.lock 被占用` };
+    });
+    const { queue, toasts } = queueWith({ run, scope: () => scope });
+    await queue.stage(["src/a.ts"]);
+    await settle();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(toasts.items).toHaveLength(1);
+    const failure = toasts.items[0];
+    const retry = failure.actions[0].run;
+
+    scope = "/repo-b";
+    queue.reset();
+    // 切换仓库时收起旧仓库的失败通知
+    expect(toasts.items.find((item) => item.id === failure.id)).toBeUndefined();
+
+    // 即使拿到了旧的重试（例如通知在收起前被点击），也不会在 repo-b 入队
+    retry();
+    await settle();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(queue.busy).toBe(false);
+    expect(queue.optimistic.size).toBe(0);
+    const notice = toasts.items.at(-1)!;
+    expect(notice.tone).toBe("warn");
+    expect(notice.message).toContain("已切换仓库，没有重试暂存：src/a.ts");
+    expect(notice.detail).toContain("/repo-a");
+  });
+
+  it("自定义 onFailure 收到的 retry 同样绑定原仓库：同一仓库内重新入队，切换后返回 false", async () => {
+    let scope = "/repo-a";
+    let fail = true;
+    const run = vi.fn(async (kind: StageKind, paths: string[]) => {
+      if (fail) throw { code: "git_failed", message: "失败" };
+      return { generation: 2, branch, files: [] } as StatusSnapshot;
+    });
+    const retries: (() => boolean)[] = [];
+    const onFailure = vi.fn((_failure, _kind, _paths, retry: () => boolean) => retries.push(retry));
+    const { queue, toasts, onSnapshot } = queueWith({ run, scope: () => scope, onFailure });
+    await queue.stage(["a.ts"]);
+    await queue.stage(["b.ts"]);
+    await settle();
+    expect(retries).toHaveLength(2);
+    expect(toasts.items).toHaveLength(0);
+
+    fail = false;
+    expect(retries[0]()).toBe(true);
+    await settle();
+    expect(run).toHaveBeenLastCalledWith("stage", ["a.ts"], expect.any(Number));
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+
+    scope = "/repo-b";
+    queue.reset();
+    expect(retries[1]()).toBe(false);
+    await settle();
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(toasts.items.at(-1)?.message).toContain("已切换仓库");
+  });
+
   it("whenIdle 让其他写操作排在队列之后", async () => {
     const { run, calls } = controlledRun();
     const { queue } = queueWith({ run });

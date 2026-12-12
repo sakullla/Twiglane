@@ -167,6 +167,27 @@ describe("最近放弃：列表与恢复（R17）", () => {
     expect(screen.queryByRole("list", { name: "恢复冲突" })).toBeNull();
   });
 
+  it("出现冲突时焦点移到冲突区的第一个操作，不落到 body", async () => {
+    discardBackupRestore.mockResolvedValueOnce(restoreResult({ conflicts: [{ path: "notes.txt", reason: "modified" }] }));
+    renderBackups();
+    const button = await screen.findByRole("button", { name: "恢复 notes.txt" });
+    button.focus();
+    await fireEvent.click(button);
+    await screen.findByRole("list", { name: "恢复冲突" });
+    await waitFor(() => expect(document.activeElement?.textContent).toContain("全部跳过"));
+    expect(document.activeElement?.closest("[data-restore-conflicts]")).toBeTruthy();
+  });
+
+  it("说明备份的时间与容量上限（7 天、最近 50 次、单次 200 MiB）", async () => {
+    discardBackupsList.mockResolvedValueOnce({ generation: 5, backups: [] });
+    renderBackups();
+    expect(await screen.findByText("最近没有放弃的改动")).toBeTruthy();
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("最多保留 7 天");
+    expect(dialog.textContent).toContain("只保留最近 50 次放弃，更早的会提前清理");
+    expect(dialog.textContent).toContain("单次放弃最多备份 200 MiB");
+  });
+
   it("冲突全部跳过时不再写入；取消恢复回到列表", async () => {
     discardBackupRestore.mockResolvedValue(restoreResult({ conflicts: [{ path: "notes.txt", reason: "deleted" }] }));
     renderBackups();
@@ -287,7 +308,8 @@ describe("放弃确认：列出不备份的大文件（R17）", () => {
     await fireEvent.click(screen.getByRole("button", { name: "全选" }));
     const unbacked = screen.getByRole("list", { name: "不会备份的文件" });
     expect(within(unbacked).getByText("assets/huge.bin")).toBeTruthy();
-    expect(screen.getByText("以下 1 个文件过大或不是普通文件，不会备份，放弃后无法恢复。")).toBeTruthy();
+    expect(screen.getByText("以下 1 个文件超出单次 200 MiB 的备份上限或不是普通文件，不会备份，放弃后无法恢复。")).toBeTruthy();
+    expect(screen.getByText(/备份最多保留 7 天，且只保留最近 50 次放弃，更早的会提前清理/)).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "全不选" }));
     expect(screen.queryByRole("list", { name: "不会备份的文件" })).toBeNull();
@@ -303,7 +325,7 @@ describe("放弃确认：列出不备份的大文件（R17）", () => {
     await fireEvent.click(screen.getByRole("button", { name: /个文件的修改$/ }));
     await waitFor(() => expect(onDiscarded).toHaveBeenCalledWith(written, "/repo"));
     expect(onSnapshot).toHaveBeenCalledWith(written.snapshot);
-    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("7 天内可在「最近放弃」中恢复"));
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining("可在「最近放弃」中恢复（最多保留 7 天、最近 50 次放弃）"));
   });
 
   it("后端没有留下备份（旧远端组件）时不承诺可恢复", async () => {

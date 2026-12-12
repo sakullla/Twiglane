@@ -19,6 +19,7 @@
   } from "../types";
   import Icon from "./Icon.svelte";
   import ConfirmDialog, { type ConfirmNote } from "./ConfirmDialog.svelte";
+  import { DISCARD_BACKUP_MAX_COUNT, DISCARD_BACKUP_MAX_MIB, DISCARD_BACKUP_RETENTION, DISCARD_BACKUP_TTL_DAYS } from "./DiscardBackups.svelte";
 
   interface Props {
     opened: OpenedRepository;
@@ -311,7 +312,7 @@
       onSnapshot(result.snapshot);
       onNotice(
         result.backupId
-          ? `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。7 天内可在「最近放弃」中恢复。`
+          ? `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。可在「最近放弃」中恢复（最多保留 ${DISCARD_BACKUP_TTL_DAYS} 天、最近 ${DISCARD_BACKUP_MAX_COUNT} 次放弃）。`
           : `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。`,
       );
       resetDiscard();
@@ -698,17 +699,20 @@
   }
 
   /**
-   * 放弃确认的说明（R17）：放弃前会备份，7 天内可从「最近放弃」恢复；
+   * 放弃确认的说明（R17）：放弃前会备份，可从「最近放弃」恢复，并说明时限与容量上限；
    * 过大或非普通文件不会备份，在确认前就逐一列出。
    */
   let discardNotes = $derived.by((): ConfirmNote[] => {
     const notes: ConfirmNote[] = [
-      { tone: "info", text: "放弃前会先备份所选文件的当前内容，7 天内可在「最近放弃」中恢复；备份失败时不会放弃任何改动。" },
+      {
+        tone: "info",
+        text: `放弃前会先备份所选文件的当前内容，可在「最近放弃」中恢复；${DISCARD_BACKUP_RETENTION}。备份失败时不会放弃任何改动。`,
+      },
     ];
     if (checkedUnbacked.length > 0) {
       notes.push({
         tone: "warn",
-        text: `以下 ${checkedUnbacked.length} 个文件过大或不是普通文件，不会备份，放弃后无法恢复。`,
+        text: `以下 ${checkedUnbacked.length} 个文件超出单次 ${DISCARD_BACKUP_MAX_MIB} MiB 的备份上限或不是普通文件，不会备份，放弃后无法恢复。`,
       });
     }
     notes.push({ tone: "info", text: "不确定时，可以先去「临时保存」把改动存起来。" });

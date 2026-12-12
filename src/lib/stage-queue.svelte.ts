@@ -13,6 +13,8 @@ import type { AppFailure, StatusSnapshot } from "./types";
  * - stale 表示这次什么都没写：收下新 generation 重试同一项，最多 {@link STAGE_STALE_RETRIES} 次。
  * - scope（通常是仓库路径）在入队时记下：执行前与写入返回后都核对，仓库已切换的请求直接作废，
  *   结果不会落到新仓库上；切换仓库时调用 {@link StageQueue.reset} 清空队列与乐观状态。
+ * - 失败的「重试」绑定失败请求的 scope：仓库已切换时拒绝重试并说明原因，不会把相同的相对路径写到别的仓库；
+ *   reset 同时收起本队列推送的失败通知。
  *
  * 队列只负责暂存类写入的先后；其他写操作仍受外壳的写锁约束，需要排在队列之后时用 {@link StageQueue.whenIdle}。
  */
@@ -59,8 +61,11 @@ export interface StageQueueOptions {
   onBusyChange?: (busy: boolean) => void;
   /** 队列清空时汇总本轮结果（作废的请求不计入）。 */
   onSettled?: (summary: StageQueueSettled) => void;
-  /** 失败通知；不传时推送带「重试」的错误 toast。 */
-  onFailure?: (failure: AppFailure, kind: StageKind, paths: string[], retry: () => void) => void;
+  /**
+   * 失败通知；不传时推送带「重试」的错误 toast。retry 绑定失败请求所属的仓库：
+   * 仓库已切换时不再入队，返回 false（并推送一条说明）。
+   */
+  onFailure?: (failure: AppFailure, kind: StageKind, paths: string[], retry: () => boolean) => void;
   toasts?: ToastStore;
   staleRetries?: number;
   /** 出队时合并相邻同类请求（默认开启）。 */
@@ -112,6 +117,8 @@ export class StageQueue {
   #epoch = 0;
   #round: StageQueueSettled = { done: [], failed: [], latest: null };
   #idleWaiters: (() => void)[] = [];
+  /** 本队列推送、可能仍在显示的失败通知 dedupeKey；reset 时收起。 */
+  #failureKeys = new Set<string>();
 
   constructor(options: StageQueueOptions) {
     this.#options = options;
@@ -174,7 +181,20 @@ export class StageQueue {
     this.#round = { done: [], failed: [], latest: null };
     this.optimistic = new Map();
     this.current = null;
+    this.#dismissFailures();
     this.#sync();
+  }
+
+  #store(): ToastStore {
+    return this.#options.toasts ?? defaultToasts;
+  }
+
+  /** 收起本队列推送的失败通知（其中的「重试」属于旧仓库）。 */
+  #dismissFailures(): void {
+    if (this.#failureKeys.size === 0) return;
+    const store = this.#store();
+    for (const key of this.#failureKeys) store.dismissKey(key);
+    this.#failureKeys.clear();
   }
 
   #scope(): string | null {
@@ -297,7 +317,7 @@ export class StageQueue {
     } else if (!outcome.dropped && outcome.error) {
       this.#rollback(batch);
       for (const path of outcome.paths) this.#round.failed.push({ path, message: outcome.error.message });
-      this.#notifyFailure(outcome.kind, outcome.paths, outcome.error);
+      this.#notifyFailure(outcome.kind, outcome.paths, outcome.error, batch[0].scope);
     } else {
       this.#rollback(batch);
     }
@@ -322,19 +342,34 @@ export class StageQueue {
     if (changed) this.optimistic = next;
   }
 
-  #notifyFailure(kind: StageKind, paths: string[], failure: AppFailure): void {
-    const retry = () => void this.enqueue(kind, paths);
+  #notifyFailure(kind: StageKind, paths: string[], failure: AppFailure, scope: string | null): void {
+    const key = `stage-queue:${scope ?? ""}:${kind}:${paths.join("\u0000")}`;
+    // 重试绑定失败请求所在的仓库：切换后不再入队，避免把同样的相对路径写进另一个仓库。
+    const retry = (): boolean => {
+      this.#failureKeys.delete(key);
+      if (scope !== this.#scope()) {
+        this.#store().push({
+          tone: "warn",
+          message: `已切换仓库，没有重试${verbOf(kind)}：${describePaths(paths)}`,
+          detail: scope ? `这次失败发生在 ${scope}，请回到该仓库后重新操作。` : null,
+          dedupeKey: `stage-queue-retry-dropped:${key}`,
+        });
+        return false;
+      }
+      void this.enqueue(kind, paths);
+      return true;
+    };
     if (this.#options.onFailure) {
       this.#options.onFailure(failure, kind, paths, retry);
       return;
     }
-    const store = this.#options.toasts ?? defaultToasts;
-    store.push({
+    this.#failureKeys.add(key);
+    this.#store().push({
       tone: "error",
       message: `${verbOf(kind)}失败：${describePaths(paths)}，已恢复原来的勾选状态`,
       detail: failure.message,
-      dedupeKey: `stage-queue:${kind}:${paths.join("\u0000")}`,
-      actions: [{ label: "重试", primary: true, run: retry }],
+      dedupeKey: key,
+      actions: [{ label: "重试", primary: true, run: () => void retry() }],
     });
   }
 

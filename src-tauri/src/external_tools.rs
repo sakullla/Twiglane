@@ -599,7 +599,30 @@ fn validate_executable_path(raw: &str) -> Result<PathBuf, AppError> {
             "所选路径不是可执行文件，请重新选择。",
         ));
     }
+    if cfg!(target_os = "linux") {
+        return Ok(preserve_snap_current(&path, canonical));
+    }
     Ok(canonical)
+}
+
+/// snap 启动器保留 `/snap/<name>/current/...`：规范化后的路径含 revision，
+/// snap 刷新、旧 revision 被清理后会失效。仅在规范化结果仍位于同一 snap 下、
+/// 且原路径不含 `..` 时保留原路径，其余情况返回规范化路径。
+fn preserve_snap_current(path: &Path, canonical: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let components: Vec<Component> = path.components().collect();
+    match components.as_slice() {
+        [Component::RootDir, Component::Normal(snap), Component::Normal(name), Component::Normal(current), rest @ ..]
+            if *snap == "snap"
+                && *current == "current"
+                && !rest.is_empty()
+                && rest.iter().all(|part| matches!(part, Component::Normal(_)))
+                && canonical.starts_with(Path::new("/snap").join(name)) =>
+        {
+            path.to_path_buf()
+        }
+        _ => canonical,
+    }
 }
 
 fn validate_placeholders_in_arg(arg: &str) -> Result<(), AppError> {
@@ -1179,6 +1202,24 @@ mod tests {
     }
 
     #[test]
+    fn snap_current_paths_survive_revision_refresh() {
+        let raw = Path::new("/snap/phpstorm/current/bin/phpstorm.sh");
+        let resolved = PathBuf::from("/snap/phpstorm/412/bin/phpstorm.sh");
+        assert_eq!(preserve_snap_current(raw, resolved.clone()), raw.to_path_buf());
+        // 规范化结果离开同一 snap、带 `..`、或非 current 路径时一律用规范化路径
+        let escaped = PathBuf::from("/usr/bin/evil");
+        assert_eq!(preserve_snap_current(raw, escaped.clone()), escaped);
+        let dotted = Path::new("/snap/phpstorm/current/../412/bin/phpstorm.sh");
+        assert_eq!(preserve_snap_current(dotted, resolved.clone()), resolved);
+        let pinned = Path::new("/snap/phpstorm/412/bin/phpstorm.sh");
+        assert_eq!(preserve_snap_current(pinned, resolved.clone()), resolved);
+        let other = Path::new("/opt/phpstorm/current/bin/phpstorm.sh");
+        assert_eq!(preserve_snap_current(other, resolved.clone()), resolved);
+        let prefix = Path::new("/snap/php/current/bin/phpstorm.sh");
+        assert_eq!(preserve_snap_current(prefix, resolved.clone()), resolved);
+    }
+
+    #[test]
     fn validates_placeholders_and_rejects_unsafe_config() {
         let node = find_node_executable().display().to_string();
         let valid = validate_external_tools_config(ExternalToolsConfig {
@@ -1692,14 +1733,15 @@ fs.writeFileSync(out, JSON.stringify({ cwd: process.cwd(), args, files }));
             expand_args(ExternalToolKind::Editor, &vs, &values(Some("/repo/a.cs"))).unwrap(),
             strings(&["/Edit", "/repo/a.cs"])
         );
-        let npp = strings(&["-n{line}", "-c{col}", "{file}"]);
+        let npp = strings(&["-openFoldersAsWorkspace", "-n{line}", "-c{col}", "{file}"]);
         assert_eq!(
             expand_args(ExternalToolKind::Editor, &npp, &values(Some("/repo/a.txt"))).unwrap(),
-            strings(&["-n7", "-c3", "/repo/a.txt"])
+            strings(&["-openFoldersAsWorkspace", "-n7", "-c3", "/repo/a.txt"])
         );
+        // 打开仓库：以文件夹工作区打开，而不是逐个打开目录下全部文件
         assert_eq!(
             expand_args(ExternalToolKind::Editor, &npp, &values(None)).unwrap(),
-            strings(&["/repo"])
+            strings(&["-openFoldersAsWorkspace", "/repo"])
         );
         // {dir}：终端预设与缺省模板
         assert_eq!(

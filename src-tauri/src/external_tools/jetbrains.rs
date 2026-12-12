@@ -2,7 +2,9 @@
 //!
 //! - 探测根目录全部可注入（[`JbRoots`]），便于以假目录树覆盖 Windows / macOS / Linux；
 //! - 从不执行任何程序或脚本：Toolbox 生成的 `.cmd` / shell 启动脚本只读取文本，
-//!   提取引号内的绝对路径，且要求目标存在、可执行、文件名为已知启动器并位于 JetBrains 目录之下；
+//!   提取引号内的绝对路径，且要求目标存在、可执行、文件名为已知启动器、位于 `bin` 目录，
+//!   并且位于 JetBrains 目录之下或安装根目录的 `product-info.json` 与启动器产品一致；
+//! - Windows 额外只读查询注册表（[`registry`]）中的安装目录，覆盖自定义目录且未加入 PATH 的安装；
 //! - 版本读取安装目录 `product-info.json`（macOS 为 `Contents/Resources/product-info.json`），
 //!   同产品多版本按 `buildNumber` 降序，首个标为推荐。
 
@@ -13,6 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::model::{DetectedExternalTool, ExternalToolKind};
+
+mod registry;
 
 /// 编辑器：目录按项目打开、文件归入已打开项目（`CommandLineProcessor` 多路径语义）。
 /// 无文件时由启动展开逻辑裁掉 `--line/--column` 与文件参数。
@@ -187,6 +191,8 @@ pub struct JbRoots {
     /// Linux snap 根（`/snap`）。
     pub snap_dir: Option<PathBuf>,
     pub path_dirs: Vec<PathBuf>,
+    /// Windows 注册表中读出的安装目录或启动器路径（见 [`registry`]），测试直接注入。
+    pub registry_paths: Vec<PathBuf>,
 }
 
 impl JbRoots {
@@ -204,6 +210,7 @@ impl JbRoots {
                     .collect(),
                 home,
                 path_dirs,
+                registry_paths: registry::system_registry_paths(),
                 ..Self::default()
             },
             JbOs::MacOs => Self {
@@ -231,6 +238,8 @@ struct JbInstall {
     display_name: String,
     version: Option<String>,
     build_number: Option<String>,
+    /// 安装根目录读到了有效的 product-info.json。
+    has_product_info: bool,
 }
 
 #[derive(Debug, Default)]
@@ -303,9 +312,10 @@ fn collect_installs(os: JbOs, roots: &JbRoots) -> Vec<JbInstall> {
                 }
                 bin_dirs.push(pf.join("Android").join("Android Studio").join("bin"));
             }
+            bin_dirs.extend(registry::registry_bin_dirs(&roots.registry_paths));
             bin_dirs.extend(roots.path_dirs.iter().cloned());
             for dir in bin_dirs {
-                installs.extend(inspect_launcher_dir(os, &dir));
+                installs.extend(inspect_launcher_dir(os, &dir, false));
             }
             for launcher in toolbox_script_targets(os, roots) {
                 installs.extend(inspect_launcher(os, &launcher));
@@ -336,9 +346,21 @@ fn collect_installs(os: JbOs, roots: &JbRoots) -> Vec<JbInstall> {
             if let Some(opt) = &roots.opt_dir {
                 bin_dirs.extend(find_named_dirs(opt, "bin", 3));
             }
-            bin_dirs.extend(roots.path_dirs.iter().cloned());
             for dir in bin_dirs {
-                installs.extend(inspect_launcher_dir(os, &dir));
+                installs.extend(inspect_launcher_dir(os, &dir, false));
+            }
+            // PATH 中常见 Toolbox scripts 目录与 /usr/local/bin 下同名的命令行启动脚本：
+            // Toolbox scripts 只经文本解析使用；其余 PATH 命中须能在安装根目录读到
+            // product-info.json（符号链接会先解析到真实安装目录），否则丢弃，避免无版本的重复条目。
+            let toolbox_scripts = toolbox_root(os, roots)
+                .map(|root| root.join("scripts"))
+                .and_then(|dir| dunce::canonicalize(dir).ok());
+            for dir in &roots.path_dirs {
+                let canonical = dunce::canonicalize(dir).ok();
+                if canonical.is_some() && canonical == toolbox_scripts {
+                    continue;
+                }
+                installs.extend(inspect_launcher_dir(os, dir, true));
             }
             if let Some(snap) = &roots.snap_dir {
                 installs.extend(inspect_snaps(snap));
@@ -470,6 +492,9 @@ pub(super) fn parse_script_paths(os: JbOs, text: &str) -> Vec<PathBuf> {
     out
 }
 
+/// 接受条件：已知启动器、可执行、位于 `bin` 目录；并且位于 JetBrains 目录之下，
+/// 或（Toolbox 安装位置被改到其他目录时）安装根目录的 product-info.json 可解析且
+/// productCode 对应的产品与启动器一致。
 fn accept_script_target(os: JbOs, candidate: &Path, allowed: &[PathBuf]) -> Option<PathBuf> {
     if !is_known_launcher(os, candidate) || !launcher_ok(os, candidate) {
         return None;
@@ -479,10 +504,35 @@ fn accept_script_target(os: JbOs, candidate: &Path, allowed: &[PathBuf]) -> Opti
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name == "bin");
-    if !in_bin || !allowed.iter().any(|dir| canonical.starts_with(dir)) {
+    if !in_bin {
         return None;
     }
-    Some(canonical)
+    if allowed.iter().any(|dir| canonical.starts_with(dir)) || product_info_matches_launcher(os, &canonical) {
+        return Some(canonical);
+    }
+    None
+}
+
+/// `<install>/bin/<launcher>` 的 `<install>/product-info.json` 存在且 productCode 与启动器产品一致。
+fn product_info_matches_launcher(os: JbOs, launcher: &Path) -> bool {
+    let Some(name) = launcher.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(root) = launcher.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let info = read_product_info(&root.join("product-info.json"));
+    info.product_code
+        .as_deref()
+        .and_then(product_by_code)
+        .is_some_and(|product| launcher_matches(os, product.base, name))
+}
+
+fn launcher_matches(os: JbOs, base: &str, file_name: &str) -> bool {
+    launcher_names(os, base).iter().any(|candidate| match os {
+        JbOs::Windows => candidate.eq_ignore_ascii_case(file_name),
+        _ => candidate == file_name,
+    })
 }
 
 fn has_extension(path: &Path, ext: &str) -> bool {
@@ -503,14 +553,9 @@ fn is_known_launcher(os: JbOs, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    PRODUCTS.iter().any(|product| {
-        launcher_names(os, product.base)
-            .iter()
-            .any(|candidate| match os {
-                JbOs::Windows => candidate.eq_ignore_ascii_case(name),
-                _ => candidate == name,
-            })
-    })
+    PRODUCTS
+        .iter()
+        .any(|product| launcher_matches(os, product.base, name))
 }
 
 /// 启动器文件检查：必须为普通文件；Windows 布局必须是 `.exe`；Unix 主机上要求可执行位。
@@ -534,22 +579,33 @@ fn launcher_ok(os: JbOs, path: &Path) -> bool {
     true
 }
 
-/// 在目录中查找已知启动器（Windows：`<base>64.exe` 优先于 `<base>.exe`）。
-fn inspect_launcher_dir(os: JbOs, dir: &Path) -> Option<JbInstall> {
+/// 在目录中查找全部已知启动器：每个启动器基名取首个命中
+/// （Windows：`<base>64.exe` 优先于 `<base>.exe`；Linux：`<base>.sh` 优先于 `<base>`）。
+/// `require_info` 为真时（PATH 命中）只接受安装根目录带 product-info.json 的启动器。
+fn inspect_launcher_dir(os: JbOs, dir: &Path, require_info: bool) -> Vec<JbInstall> {
+    let mut out = Vec::new();
     if !dir.is_dir() {
-        return None;
+        return out;
     }
+    let mut seen_bases = HashSet::new();
     for product in PRODUCTS {
+        if !seen_bases.insert(product.base) {
+            continue;
+        }
         for name in launcher_names(os, product.base) {
             let candidate = dir.join(&name);
-            if launcher_ok(os, &candidate) {
-                if let Some(install) = inspect_launcher(os, &candidate) {
-                    return Some(install);
+            if !launcher_ok(os, &candidate) {
+                continue;
+            }
+            if let Some(install) = inspect_launcher(os, &candidate) {
+                if !require_info || install.has_product_info {
+                    out.push(install);
                 }
+                break;
             }
         }
     }
-    None
+    out
 }
 
 /// 由启动器路径识别产品与版本：`<install>/bin/<launcher>` + `<install>/product-info.json`。
@@ -587,6 +643,8 @@ fn inspect_app_bundle(bundle: &Path) -> Option<JbInstall> {
     Some(make_install(product, canonical, info))
 }
 
+/// snap 启动器保留 `/snap/<name>/current/...` 形式；规范化后的 `/snap/<name>/<revision>/...`
+/// 会在 snap 刷新、旧 revision 被清理后失效。只用 canonicalize 确认目标存在。
 fn inspect_snaps(snap_root: &Path) -> Vec<JbInstall> {
     let mut out = Vec::new();
     for product in PRODUCTS {
@@ -600,9 +658,9 @@ fn inspect_snaps(snap_root: &Path) -> Vec<JbInstall> {
                 if !launcher_ok(JbOs::Linux, &launcher) {
                     continue;
                 }
-                if let Ok(canonical) = dunce::canonicalize(&launcher) {
+                if dunce::canonicalize(&launcher).is_ok() {
                     let info = read_product_info(&current.join("product-info.json"));
-                    out.push(make_install(product, canonical, info));
+                    out.push(make_install(product, launcher, info));
                     break;
                 }
             }
@@ -626,10 +684,7 @@ fn identify(
     let owners: Vec<&'static JbProduct> = PRODUCTS
         .iter()
         .filter(|product| {
-            launcher_names(os, product.base).iter().any(|name| match os {
-                JbOs::Windows => name.eq_ignore_ascii_case(launcher_name),
-                _ => name == launcher_name,
-            })
+            launcher_matches(os, product.base, launcher_name)
         })
         .collect();
     if owners.is_empty() {
@@ -674,12 +729,14 @@ fn make_install(product: &'static JbProduct, executable: PathBuf, info: ProductI
         Some(version) if !base_name.ends_with(version.as_str()) => format!("{base_name} {version}"),
         _ => base_name,
     };
+    let has_product_info = info.product_code.is_some() || info.build_number.is_some();
     JbInstall {
         product,
         executable,
         display_name,
         version: info.version,
         build_number: info.build_number,
+        has_product_info,
     }
 }
 
@@ -959,6 +1016,9 @@ mod tests {
         assert_eq!(eds[0].name, "WebStorm");
     }
 
+    /// Windows 布局的脚本路径须带盘符或 UNC；非 Windows 宿主的临时目录不满足，
+    /// 同等断言见 Linux 语义的 `toolbox_shell_script_is_parsed_as_text_and_untrusted_targets_are_rejected`。
+    #[cfg(windows)]
     #[test]
     fn toolbox_cmd_is_parsed_as_text_and_untrusted_targets_are_rejected() {
         let tmp = TempDir::new("jb-toolbox-cmd");
@@ -1147,6 +1207,197 @@ mod tests {
                 ("jetbrains-phpstorm".to_string(), "PhpStorm 2026.2".to_string(), true),
             ]
         );
+        // snap 保留不含 revision 的 current 路径
+        let php_tool = editors(&tools)
+            .into_iter()
+            .find(|tool| tool.preset_id == "jetbrains-phpstorm")
+            .unwrap();
+        assert_eq!(php_tool.executable, php.join("bin").join("phpstorm.sh").display().to_string());
+    }
+
+    #[test]
+    fn toolbox_shell_script_is_parsed_as_text_and_untrusted_targets_are_rejected() {
+        let tmp = TempDir::new("jb-toolbox-sh");
+        let home = tmp.path().join("home");
+        let toolbox = home.join(".local").join("share").join("JetBrains").join("Toolbox");
+        let scripts = toolbox.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        // 合法：Toolbox 目录内、超出 apps 扫描深度的 GoLand
+        let goland = toolbox.join("apps").join("a").join("b").join("c").join("d").join("goland");
+        make_exe(&goland.join("bin").join("goland.sh"));
+        product_info(&goland, "GoLand", "2026.2", "262.5.5", "GO");
+        // 非法：JetBrains 目录之外、无 product-info 的同名启动器
+        let outside = tmp.path().join("Elsewhere").join("bin").join("clion.sh");
+        make_exe(&outside);
+        // 非法：不存在的目标
+        let missing = toolbox.join("apps").join("missing").join("bin").join("pycharm.sh");
+        // 非法：位于 JetBrains 目录但不是已知启动器
+        let evil = toolbox.join("apps").join("evil").join("bin").join("evil.sh");
+        make_exe(&evil);
+        // 非法：已知启动器但不在 bin 目录
+        let not_bin = toolbox.join("apps").join("nb").join("tools").join("rider.sh");
+        make_exe(&not_bin);
+        let marker = tmp.path().join("executed.txt");
+        let script = format!(
+            "#!/bin/sh\necho executed > \"{}\"\nexec \"{}\" \"$@\"\nexec \"{}\"\nexec \"{}\"\nexec \"{}\"\nexec \"{}\"\n",
+            marker.display(),
+            goland.join("bin").join("goland.sh").display(),
+            outside.display(),
+            missing.display(),
+            evil.display(),
+            not_bin.display(),
+        );
+        fs::write(scripts.join("goland"), &script).unwrap();
+
+        let roots = JbRoots {
+            home: Some(home),
+            ..JbRoots::default()
+        };
+        let targets = toolbox_script_targets(JbOs::Linux, &roots);
+        assert_eq!(targets, vec![dunce::canonicalize(goland.join("bin").join("goland.sh")).unwrap()]);
+        let tools = detect_jetbrains(JbOs::Linux, &roots);
+        let eds = editors(&tools);
+        assert_eq!(eds.len(), 1);
+        assert_eq!(eds[0].name, "GoLand 2026.2");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn toolbox_script_targets_outside_jetbrains_dirs_need_matching_product_info() {
+        let tmp = TempDir::new("jb-toolbox-custom");
+        let home = tmp.path().join("home");
+        let toolbox = home.join(".local").join("share").join("JetBrains").join("Toolbox");
+        let scripts = toolbox.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        // Toolbox 安装位置被改到自定义目录：product-info 与启动器一致 → 接受
+        let custom = tmp.path().join("D").join("JetBrains").join("idea");
+        make_exe(&custom.join("bin").join("idea.sh"));
+        product_info(&custom, "IntelliJ IDEA", "2026.3", "263.1.1", "IU");
+        // productCode 与启动器不一致 → 拒绝
+        let mismatch = tmp.path().join("D").join("other").join("webstorm");
+        make_exe(&mismatch.join("bin").join("webstorm.sh"));
+        product_info(&mismatch, "PyCharm", "2026.1", "261.1.1", "PY");
+        // 未知 productCode → 拒绝
+        let unknown = tmp.path().join("D").join("unknown").join("clion");
+        make_exe(&unknown.join("bin").join("clion.sh"));
+        product_info(&unknown, "Foo", "1", "1.1", "ZZ");
+        fs::write(
+            scripts.join("idea"),
+            format!(
+                "#!/bin/sh\nexec \"{}\" \"$@\"\nexec \"{}\"\nexec \"{}\"\n",
+                custom.join("bin").join("idea.sh").display(),
+                mismatch.join("bin").join("webstorm.sh").display(),
+                unknown.join("bin").join("clion.sh").display(),
+            ),
+        )
+        .unwrap();
+        let roots = JbRoots {
+            home: Some(home),
+            ..JbRoots::default()
+        };
+        let targets = toolbox_script_targets(JbOs::Linux, &roots);
+        assert_eq!(targets, vec![dunce::canonicalize(custom.join("bin").join("idea.sh")).unwrap()]);
+        let eds: Vec<String> = editors(&detect_jetbrains(JbOs::Linux, &roots))
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        assert_eq!(eds, vec!["IntelliJ IDEA 2026.3".to_string()]);
+    }
+
+    #[test]
+    fn windows_registry_paths_find_custom_install_dirs() {
+        let tmp = TempDir::new("jb-win-reg");
+        // 独立安装器装到自定义目录、未加入 PATH：只能经注册表命中
+        let idea = tmp.path().join("Tools").join("IDEA 2026.3");
+        make_exe(&idea.join("bin").join("idea64.exe"));
+        product_info(&idea, "IntelliJ IDEA", "2026.3", "263.100.5", "IU");
+        // Uninstall DisplayIcon 给出的启动器路径
+        let rr = tmp.path().join("rr");
+        make_exe(&rr.join("bin").join("rustrover64.exe"));
+        product_info(&rr, "RustRover", "2026.1", "261.9.9", "RR");
+        // 不存在的注册表目录被忽略
+        let gone = tmp.path().join("Gone");
+
+        let without = detect_jetbrains(JbOs::Windows, &JbRoots::default());
+        assert!(without.is_empty());
+        let roots = JbRoots {
+            registry_paths: vec![idea.clone(), rr.join("bin").join("rustrover64.exe"), gone],
+            ..JbRoots::default()
+        };
+        let tools = detect_jetbrains(JbOs::Windows, &roots);
+        let summary: Vec<(String, String)> = editors(&tools)
+            .iter()
+            .map(|tool| (tool.preset_id.clone(), tool.executable.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("jetbrains-idea".to_string(), canon(&idea.join("bin").join("idea64.exe"))),
+                ("jetbrains-rustrover".to_string(), canon(&rr.join("bin").join("rustrover64.exe"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn launcher_dir_reports_every_product_it_contains() {
+        let tmp = TempDir::new("jb-multi");
+        let shared = tmp.path().join("shims").join("bin");
+        make_exe(&shared.join("webstorm64.exe"));
+        make_exe(&shared.join("goland64.exe"));
+        make_exe(&shared.join("goland.exe"));
+        let roots = JbRoots {
+            path_dirs: vec![shared],
+            ..JbRoots::default()
+        };
+        let names: Vec<String> = editors(&detect_jetbrains(JbOs::Windows, &roots))
+            .iter()
+            .map(|tool| tool.executable.clone())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].ends_with("webstorm64.exe"));
+        assert!(names[1].ends_with("goland64.exe"));
+    }
+
+    #[test]
+    fn linux_path_skips_toolbox_scripts_and_launchers_without_product_info() {
+        let tmp = TempDir::new("jb-linux-path");
+        let home = tmp.path().join("home");
+        let toolbox = home.join(".local").join("share").join("JetBrains").join("Toolbox");
+        let scripts = toolbox.join("scripts");
+        let idea = toolbox.join("apps").join("intellij-idea");
+        make_exe(&idea.join("bin").join("idea.sh"));
+        product_info(&idea, "IntelliJ IDEA", "2026.3", "263.1.1", "IU");
+        // Toolbox scripts 目录中的 `idea` 是 shell 脚本（只经文本解析）
+        make_exe(&scripts.join("idea"));
+        fs::write(
+            scripts.join("idea"),
+            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", idea.join("bin").join("idea.sh").display()),
+        )
+        .unwrap();
+        // /usr/local/bin 下的命令行启动脚本：安装根目录没有 product-info
+        let usr_bin = tmp.path().join("usr").join("local").join("bin");
+        make_exe(&usr_bin.join("pycharm"));
+        // PATH 中真实安装的 bin 目录（带 product-info）仍被识别
+        let ws = tmp.path().join("ws");
+        make_exe(&ws.join("bin").join("webstorm.sh"));
+        product_info(&ws, "WebStorm", "2026.1", "261.1.1", "WS");
+        let roots = JbRoots {
+            home: Some(home),
+            path_dirs: vec![scripts.clone(), usr_bin, ws.join("bin")],
+            ..JbRoots::default()
+        };
+        let tools = detect_jetbrains(JbOs::Linux, &roots);
+        let summary: Vec<(String, String)> = editors(&tools)
+            .iter()
+            .map(|tool| (tool.preset_id.clone(), tool.executable.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("jetbrains-idea".to_string(), canon(&idea.join("bin").join("idea.sh"))),
+                ("jetbrains-webstorm".to_string(), canon(&ws.join("bin").join("webstorm.sh"))),
+            ]
+        );
     }
 
     #[test]
@@ -1158,6 +1409,7 @@ mod tests {
             display_name: String::new(),
             version: None,
             build_number: build.map(str::to_string),
+            has_product_info: false,
         };
         let sorted = sort_and_dedupe(vec![
             mk(Some("243.9.1"), "a"),

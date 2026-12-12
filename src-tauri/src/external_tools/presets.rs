@@ -252,7 +252,9 @@ pub(super) fn platform_probe_specs() -> Vec<ToolProbeSpec> {
             "Notepad++",
             &["notepad++.exe"],
             notepadpp_paths,
-            &["-n{line}", "-c{col}", "{file}"],
+            // 无文件打开仓库时裁剪为 `-openFoldersAsWorkspace {repo}`：以「文件夹工作区」打开，
+            // 而非一次打开目录下全部文件；该开关对文件参数无影响。
+            &["-openFoldersAsWorkspace", "-n{line}", "-c{col}", "{file}"],
         ));
         specs.push(ToolProbeSpec::new(
             Editor,

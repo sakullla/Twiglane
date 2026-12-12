@@ -1602,4 +1602,69 @@ describe("标签、配置、外部工具补强与放弃备份：IPC 契约", () 
       invoke.mockImplementation(async () => ({ ok: true }));
     }
   });
+
+  it("远端标签写入的预写拒绝码确定未生效：清掉待确认，后续写入不被挡住；拉取部分失败仍待核对", async () => {
+    const target = {
+      targetId: "host-tag", targetRevision: "b".repeat(64), name: "构建主机 T", host: "tag-alias",
+      effectiveHost: "builder-t.example", user: "dev", port: 22, authMethod: "key", defaultPath: "/srv/tags",
+    };
+    const key = remoteRepositoryKey(target.targetId, "/srv/tags");
+    const head = "d".repeat(40);
+    const snapshot = { repo: "repo-t", root: "/srv/tags", host: "build-t", head, branch: "main", generation: "g1", files: [] };
+    const calls: Array<Record<string, unknown>> = [];
+    const responses: unknown[] = [];
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      switch (command) {
+        case "remote_worktree_targets":
+          return [target];
+        case "remote_worktree_open":
+          return { kind: "open", sessionId: "session-t", hostName: target.name, pendingWrite: null, snapshot };
+        case "remote_worktree_call": {
+          calls.push(args?.request as Record<string, unknown>);
+          const next = responses.shift();
+          if (next instanceof Error || (next && typeof next === "object" && "code" in next)) throw next;
+          return next;
+        }
+        default:
+          return null;
+      }
+    });
+    try {
+      const repository = await api.openRepository(key, 1);
+      const generation = repository.generation;
+      responses.push({ code: "tag_changed", message: "这个标签在别处已被修改，未移动。" });
+      await expect(api.tagMove(key, "v1", "e".repeat(40), head, null, false, generation, 2))
+        .rejects.toMatchObject({ code: "tag_changed" });
+      expect(calls.at(-1)).toMatchObject({ op: "tagMove", fields: { name: "v1", expectedOid: "e".repeat(40), target: head } });
+
+      for (const code of ["tag_message_required", "tag_move_failed"]) {
+        responses.push({ code, message: "未移动标签。" });
+        await expect(api.tagMove(key, "v1", "e".repeat(40), head, null, true, generation, 3))
+          .rejects.toMatchObject({ code });
+      }
+
+      for (const code of ["lease_rejected", "force_rejected"]) {
+        responses.push({ code, message: "没有覆盖远程标签。" });
+        await expect(api.tagPushForce(key, "origin", "v1", "f".repeat(40), generation, 4))
+          .rejects.toMatchObject({ code });
+        expect(calls.at(-1)).toMatchObject({ op: "tagPushForce", fields: { remote: "origin", name: "v1", expectedRemoteOid: "f".repeat(40) } });
+      }
+
+      responses.push({ code: "tag_remote_failed", message: "无法读取远程标签，没有拉取。" });
+      await expect(api.tagFetch(key, "origin", ["v1"], generation, 5)).rejects.toMatchObject({ code: "tag_remote_failed" });
+      expect(calls.at(-1)).toMatchObject({ op: "tagFetch", fields: { remote: "origin", names: ["v1"] } });
+
+      // 拉取可能已写入部分批次：不是确定未生效，转为待核对，后续写入被挡住。
+      responses.push({ code: "tag_fetch_failed", message: "没有拉取远程标签。" });
+      await expect(api.tagFetch(key, "origin", null, generation, 6)).rejects.toMatchObject({ code: "write_pending" });
+      const sent = calls.length;
+      await expect(api.tagMove(key, "v1", "e".repeat(40), head, null, false, generation, 7))
+        .rejects.toMatchObject({ code: "write_pending" });
+      expect(calls.length).toBe(sent);
+    } finally {
+      await api.closeRepository().catch(() => undefined);
+      invoke.mockReset();
+      invoke.mockImplementation(async () => ({ ok: true }));
+    }
+  });
 });

@@ -3640,6 +3640,14 @@ fn definitive_error(code: &str) -> bool {
             | "clean_empty"
             | "clean_conflicted"
             | "clean_nothing"
+            // R2/R3 标签预写拒绝码：写锁内比对拒绝、git tag -f 失败（引用未改）、lease 拒绝（远程未覆盖）、
+            // 强推自检拒绝（命令未发出）、拉取前读取远程标签失败（尚未拉取）。拉取冲突在结果里逐条报告。
+            | "tag_changed"
+            | "tag_message_required"
+            | "tag_move_failed"
+            | "lease_rejected"
+            | "force_rejected"
+            | "tag_remote_failed"
     )
 }
 
@@ -4051,6 +4059,23 @@ async fn legacy_receipt(base: &Path, session: &Session, file: &PendingFile) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_pre_write_rejections_are_definitive() {
+        // R2/R3：移动标签写锁内比对拒绝、lease 拒绝、强推自检拒绝、拉取前读远程失败都确定没写入。
+        for code in [
+            "tag_changed",
+            "tag_message_required",
+            "tag_move_failed",
+            "lease_rejected",
+            "force_rejected",
+            "tag_remote_failed",
+        ] {
+            assert!(definitive_error(code), "{code}");
+        }
+        // 拉取可能已写入部分批次：不算确定未生效。
+        assert!(!definitive_error("tag_fetch_failed"));
+    }
 
     #[test]
     fn provision_intent_survives_restart_until_its_verified_result_is_settled() {

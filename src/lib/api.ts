@@ -743,6 +743,15 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "untrack_empty",
   "untrack_too_many",
   "identity_profile_invalid",
+  // R2/R3 标签预写拒绝码：tag_changed / tag_message_required 在写锁内比对后整体拒绝；tag_move_failed 为
+  // git tag -f 失败（引用未改）；lease_rejected / force_rejected 表示远程标签未被覆盖或强推命令未发出；
+  // tag_remote_failed 为拉取前读取远程标签失败（尚未拉取）。拉取冲突逐条在结果里报告，不是错误码。
+  "tag_changed",
+  "tag_message_required",
+  "tag_move_failed",
+  "lease_rejected",
+  "force_rejected",
+  "tag_remote_failed",
 ]);
 
 /**

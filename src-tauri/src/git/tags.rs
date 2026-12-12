@@ -97,7 +97,7 @@ pub async fn create_tag(
 }
 
 /// R6：支持轻量、附注（`-a`）与签名（`-s`）标签创建，含签名错误分类。
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_tag_with_options(
     backend: &Backend,
     path: &str,
@@ -203,7 +203,7 @@ pub async fn push_tag(
 }
 
 /// R6：推送标签，复用 `sync.rs` 的可取消远端调度与 HTTP(S) 凭据登录重试收尾。
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub async fn push_tag_with_credential(
     backend: &Backend,
     path: &str,
@@ -256,7 +256,7 @@ pub async fn push_tag_with_credential(
 }
 
 /// R6：受保护删除远程标签，可选同步删除本地同名标签；复用可取消远端调度与 HTTP(S) 登录收尾。
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_remote_tag(
     backend: &Backend,
     path: &str,
@@ -345,7 +345,7 @@ pub async fn delete_remote_tag(
 
 /// 只确认本地是否有这个标签：`show-ref --verify refs/tags/<name>`，不读整份列表与工作区状态。
 /// 按完整引用名判断，同名分支存在时也不会因 `refname:short` 变成 `tags/<name>` 而误判。
-async fn tag_exists(
+pub(super) async fn tag_exists(
     backend: &Backend,
     root: &Path,
     name: &str,
@@ -363,7 +363,7 @@ async fn tag_exists(
     }
 }
 
-async fn load_tags(
+pub(super) async fn load_tags(
     backend: &Backend,
     root: &Path,
     generation: u64,
@@ -558,7 +558,7 @@ fn range_failure(output: &crate::git::runner::ProcessOutput, generation: u64) ->
 
 /// `ls-remote --tags` 的输出：`<oid>\trefs/tags/<name>`，附注标签紧跟一行 `<name>^{}`
 /// 给出解引用后的提交。本地 `targetOid` 同样是解引用后的值，所以以 `^{}` 行为准。
-fn parse_remote_tags(bytes: &[u8]) -> Vec<RemoteTag> {
+pub(super) fn parse_remote_tags(bytes: &[u8]) -> Vec<RemoteTag> {
     let text = String::from_utf8_lossy(bytes);
     // 名称 → (解引用后的提交, 引用本身的对象)。
     let mut tags: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
@@ -601,7 +601,7 @@ fn remote_read_error(error: RunnerError) -> AppError {
     }
 }
 
-fn repo_root(path: &str) -> Result<PathBuf, AppError> {
+pub(super) fn repo_root(path: &str) -> Result<PathBuf, AppError> {
     let root = canonical_existing(&validate_input_path(path)?)?;
     if !root.join(".git").exists() {
         return Err(AppError::new("not_repository", "该目录不是 Git 仓库，未执行标签操作。"));
@@ -609,7 +609,7 @@ fn repo_root(path: &str) -> Result<PathBuf, AppError> {
     Ok(root)
 }
 
-fn validate_tag_name(name: &str) -> Result<(), AppError> {
+pub(super) fn validate_tag_name(name: &str) -> Result<(), AppError> {
     if name.is_empty()
         || name.starts_with('-')
         || name.chars().any(|character| character.is_whitespace() || character.is_control())
@@ -624,14 +624,14 @@ fn validate_tag_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_target(target: &str) -> Result<(), AppError> {
+pub(super) fn validate_target(target: &str) -> Result<(), AppError> {
     if target.trim().is_empty() || target.starts_with('-') || target.chars().any(|character| character.is_control()) {
         return Err(AppError::new("tag_target", "目标提交无效，未创建标签。"));
     }
     Ok(())
 }
 
-fn validate_remote(remote: &str) -> Result<(), AppError> {
+pub(super) fn validate_remote(remote: &str) -> Result<(), AppError> {
     if remote.is_empty()
         || remote.starts_with('-')
         || remote.chars().any(|character| character.is_whitespace() || character.is_control())
@@ -642,7 +642,7 @@ fn validate_remote(remote: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn tag_failure(code: &str, output: &crate::git::runner::ProcessOutput, generation: u64, fallback: &str) -> AppError {
+pub(super) fn tag_failure(code: &str, output: &crate::git::runner::ProcessOutput, generation: u64, fallback: &str) -> AppError {
     let text = format!("{}\n{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
     if is_signing_failure(&text) {
         let detail = redact_error_text(text.trim());

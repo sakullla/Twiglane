@@ -3642,6 +3642,8 @@ fn definitive_error(code: &str) -> bool {
             | "clean_nothing"
             // R2/R3 标签预写拒绝码：写锁内比对拒绝、git tag -f 失败（引用未改）、lease 拒绝（远程未覆盖）、
             // 强推自检拒绝（命令未发出）、拉取前读取远程标签失败（尚未拉取）。拉取冲突在结果里逐条报告。
+            // 已有同步副作用的同名码（例如关联上游在 fetch 之后的 force_rejected）不会走到这里：
+            // 远端 agent 把带 sync_effect 的错误登记为 partial 回执并以成功响应返回（effectError），不是拒绝。
             | "tag_changed"
             | "tag_message_required"
             | "tag_move_failed"

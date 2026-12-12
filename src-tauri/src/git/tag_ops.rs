@@ -164,8 +164,8 @@ async fn move_in_guard(
         if resolved.exit_code != 0 || commit.is_empty() {
             return Err(AppError::new("tag_target", "目标提交不存在或不是有效提交，未移动标签。"));
         }
-        // 4. 重打：轻量保持轻量；说明经标准输入传入，`#` 开头的行不会被当成注释删除。
-        let (args, stdin) = move_tag_args(root, name, &commit, text.as_deref(), sign);
+        // 4. 重打：轻量保持轻量，附注（含说明为空的附注）保持附注；说明经标准输入传入，`#` 开头的行不会被当成注释删除。
+        let (args, stdin) = move_tag_args(root, name, &commit, text.as_deref(), annotated, sign);
         let moved = run(args, stdin, true).await?;
         if moved.exit_code != 0 {
             return Err(tag_failure("tag_move_failed", &moved, 0, "没有移动标签。"));
@@ -174,21 +174,24 @@ async fn move_in_guard(
     }
 }
 
-/// `git tag -f [--cleanup=whitespace (-a|-s) -F -] -- <name> <commit>`；无说明且不签名时为轻量标签。
+/// `git tag -f [--cleanup=whitespace (-a|-s) -F -] -- <name> <commit>`。
+///
+/// 原为附注、要求签名或给了非空说明时重打为附注 / 签名标签（说明可为空）；否则为轻量标签。
 fn move_tag_args(
     root: &Path,
     name: &str,
     commit: &str,
     message: Option<&str>,
+    annotated: bool,
     sign: bool,
 ) -> (Vec<OsString>, Option<Vec<u8>>) {
     let mut args = git_args(root, false, ["tag", "-f"]);
-    let stdin = match message {
-        Some(text) if sign || !text.trim().is_empty() => {
-            args.extend(["--cleanup=whitespace", if sign { "-s" } else { "-a" }, "-F", "-"].map(OsString::from));
-            Some(text.as_bytes().to_vec())
-        }
-        _ => None,
+    let has_text = message.is_some_and(|text| !text.trim().is_empty());
+    let stdin = if sign || annotated || has_text {
+        args.extend(["--cleanup=whitespace", if sign { "-s" } else { "-a" }, "-F", "-"].map(OsString::from));
+        Some(message.unwrap_or_default().as_bytes().to_vec())
+    } else {
+        None
     };
     args.extend(["--", name, commit].map(OsString::from));
     (args, stdin)
@@ -337,11 +340,11 @@ fn require_tag_lease_only(args: &[OsString], name: &str, expected: Option<&str>)
  * 拉取远程标签
  * ------------------------------------------------------------------ */
 
-/// 从远程拉取标签：`names` 为 `None` 表示全部（`fetch --tags --no-prune`）。不覆盖本地同名不同指向的标签。
+/// 从远程拉取标签：`names` 为 `None` 表示全部（`refs/tags/*:refs/tags/*`，不更新远程跟踪分支）。不覆盖本地同名不同指向的标签。
 ///
 /// 先读本地与远程（`ls-remote --tags`）两侧引用：远程没有的名称报告 `missing`，本地已有且指向不同的
 /// 报告 `conflict` 并且不拉取；其余按批（≤ 200 refspec，不带 `+`）拉取。全部模式没有冲突时直接
-/// `fetch --tags --no-prune`，有冲突时同样改用无冲突名称的显式 refspec。拉取后重新读取本地引用确认
+/// `fetch --no-tags -- <remote> refs/tags/*:refs/tags/*`，有冲突时同样改用无冲突名称的显式 refspec。拉取后重新读取本地引用确认
 /// 结果：`fetched` 为现在与远程一致的名称（单个 / 批量时包含原本就一致的，全部时只含新拉取或更新的）。
 #[allow(clippy::too_many_arguments)]
 pub async fn tag_fetch(
@@ -383,14 +386,24 @@ pub async fn tag_fetch(
         let mut current = remote_generation;
         let mut wrote = false;
         let mut failure: Option<ScheduledOutput> = None;
-        // 全部且没有冲突时一次 `fetch --tags`；有冲突时 Git 会因「would clobber existing tag」整体失败
+        // 全部且没有冲突时一次显式 `refs/tags/*:refs/tags/*`（不带 `+`、`--no-tags`），只写标签，
+        // 不像 `--tags` 那样顺带更新远程跟踪分支；有冲突时 Git 会因「would clobber existing tag」整体失败
         // （新版本连同其他新标签一起不写入），所以改为只拉取无冲突名称的显式 refspec。
         let batches: Vec<Vec<OsString>> = match &requested {
             _ if plan.to_fetch.is_empty() => Vec::new(),
             None if plan.issues.is_empty() => vec![git_args(
                 &root,
                 false,
-                ["fetch", "--tags", "--no-prune", "--no-prune-tags", "--recurse-submodules=no", "--", remote],
+                [
+                    "fetch",
+                    "--no-tags",
+                    "--no-prune",
+                    "--no-prune-tags",
+                    "--recurse-submodules=no",
+                    "--",
+                    remote,
+                    "refs/tags/*:refs/tags/*",
+                ],
             )],
             _ => fetch_batches(&plan.to_fetch)
                 .into_iter()
@@ -982,6 +995,19 @@ fn classify_ssh(text: &str, lower: &str, success: bool) -> VerifyOutcome {
         );
     }
     let key = ssh_key(text);
+    let good = lower.contains("good \"git\" signature");
+    if !good
+        && (lower.contains("signature verification failed") || lower.contains("could not verify signature"))
+    {
+        // 密码学校验已失败（篡改或密钥不匹配）：即使签名者也不在 allowedSignersFile 中，仍是无效而不是无法确认。
+        return VerifyOutcome::new(
+            TagVerifyStatus::Invalid,
+            Some("bad_signature"),
+            format,
+            failure_note("SSH 签名无效（内容被改动或密钥不匹配）。", text),
+        )
+        .signed_by(None, key);
+    }
     if lower.contains("no principal matched") {
         return VerifyOutcome::new(
             TagVerifyStatus::Unverifiable,
@@ -1181,6 +1207,7 @@ mod tests {
         let (first, second) = init_repo(&repo);
         git(&repo, &["tag", "light", &first]);
         git(&repo, &["tag", "-a", "annotated", "-m", "Release title\n\nbody line", &first]);
+        git(&repo, &["tag", "-a", "empty", "-m", "", &first]);
         let backend = std::sync::Arc::new(fixture.backend());
         let path = repo.to_string_lossy().to_string();
         let opened = open_repository(&backend, &path, 1).await.unwrap();
@@ -1226,6 +1253,17 @@ mod tests {
         assert_eq!(edited_tag.message, "New title");
         assert_eq!(edited_tag.body, "#7 body");
         assert_eq!(edited_tag.target_oid, second);
+
+        // 说明为空的附注标签：移动后仍是附注，不降级为轻量。
+        let empty = find(&edited, "empty");
+        assert!(empty.annotated);
+        let edited = tag_move(&backend, &path, "empty", &empty.object_oid, &second, None, false, edited.generation, 13)
+            .await
+            .unwrap();
+        let moved_empty = find(&edited, "empty");
+        assert!(moved_empty.annotated, "{moved_empty:?}");
+        assert_eq!(moved_empty.target_oid, second);
+        assert_eq!(git_out(&repo, &["cat-file", "-t", "refs/tags/empty"], None), "tag");
 
         // 外部修改：期望值已过时，拒绝且不改动。
         git(&repo, &["tag", "-f", "light", &first]);
@@ -1446,13 +1484,16 @@ mod tests {
         assert!(noop.fetched.is_empty());
         assert_eq!(noop.generation, again.generation);
 
-        // 没有冲突时走 `fetch --tags`：删掉本地 c 后全部拉取拿回远程的 c。
+        // 没有冲突时走 `refs/tags/*:refs/tags/*`：删掉本地 c 后全部拉取拿回远程的 c。
         git(&repo, &["tag", "-d", "c"]);
         let current = open_repository(&backend, &path, 20).await.unwrap().generation;
         let clean = tag_fetch(&backend, &path, "origin", None, current, 21, None).await.unwrap();
         assert_eq!(clean.fetched, vec!["c".to_string()]);
         assert!(clean.issues.is_empty());
         assert_eq!(git_out(&repo, &["rev-parse", "refs/tags/c"], None), second);
+        // 只写标签：两条路径都不会更新远程跟踪分支。
+        let tracking = git_out(&repo, &["for-each-ref", "refs/remotes"], None);
+        assert!(tracking.is_empty(), "{tracking}");
 
         let invalid = tag_fetch(&backend, &path, "-x", None, noop.generation, 6, None).await.unwrap_err();
         assert_eq!(invalid.code, "remote_invalid");
@@ -1598,6 +1639,15 @@ mod tests {
         let outcome = classify_verify_output(bad, false, Some("ssh"));
         assert_eq!(outcome.status, TagVerifyStatus::Invalid);
         assert_eq!(outcome.reason, Some("bad_signature"));
+        // git 2.52 实测：篡改后的标签、签名密钥不在 allowedSignersFile 中。密码学校验已失败，必须是无效。
+        let tampered = "Could not verify signature.\nNo principal matched.\nSignature verification failed: incorrect signature\n";
+        let outcome = classify_verify_output(tampered, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("bad_signature"));
+        assert_eq!(classify_verify_output(tampered, false, None).status, TagVerifyStatus::Invalid);
+        // 同一篡改标签、签名者在 allowedSignersFile 中。
+        let tampered_known = "Could not verify signature.\nSignature verification failed: incorrect signature\n";
+        assert_eq!(classify_verify_output(tampered_known, false, Some("ssh")).reason, Some("bad_signature"));
 
         // 签名有效但退出码非 0（例如过期密钥）：不算有效。
         let outcome = classify_verify_output(good, false, Some("ssh"));

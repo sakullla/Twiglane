@@ -362,6 +362,11 @@ describe("远程窗口：重命名、推送地址、删除与获取全部", () =
       return node!;
     });
     expect([...confirm.querySelectorAll("li")].map((item) => item.textContent)).toEqual(["main", "side"]);
+    // 确认框不嵌在远程行里：在对话框内右键 / Shift+F10 不会冒泡打开行菜单。
+    expect(confirm.closest(".remote-row")).toBeNull();
+    await fireEvent.contextMenu(confirm);
+    await fireEvent.keyDown(confirm, { key: "F10", shiftKey: true });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-remote-remove-cancel]")!);
     expect(document.querySelector("[data-remote-remove-confirm]")).toBeNull();
     expect(mocks.removeRemote).not.toHaveBeenCalled();

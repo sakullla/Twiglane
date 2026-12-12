@@ -1174,8 +1174,9 @@ describe("放弃与撤销", () => {
       onMerge: () => {},
     });
     await fireEvent.click(screen.getByRole("button", { name: undoActionLabel() }));
-    expect(await screen.findByText(/未改写共享历史/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "确认撤销提交" }).hasAttribute("disabled")).toBe(true);
+    const undoDialog = await screen.findByRole("dialog");
+    expect(await within(undoDialog).findByText(/未改写共享历史/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "确认撤销提交" }).getAttribute("aria-disabled")).toBe("true");
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(undoCommit).toHaveBeenCalledTimes(1);
     expect(undoCommit).toHaveBeenCalledWith("/repo", "a".repeat(40), false, 4, 3);
@@ -1301,7 +1302,7 @@ describe("修订最近提交", () => {
     expect(within(staged).getByText("docs/note.md")).toBeTruthy();
     expect((within(dialog).getByLabelText("纳入当前暂存改动") as HTMLInputElement).checked).toBe(false);
     // 原说明和勾选都没变：确认禁用并就地说明。
-    expect(within(dialog).getByRole("button", { name: "确认修订提交" }).hasAttribute("disabled")).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "确认修订提交" }).getAttribute("aria-disabled")).toBe("true");
     expect(within(dialog).getByText(/说明没有变化/)).toBeTruthy();
     await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(amendCommit).toHaveBeenCalledTimes(1);
@@ -1402,8 +1403,8 @@ describe("修订最近提交", () => {
     const dialog = await screen.findByRole("dialog", { name: "修订最近提交" });
     expect(within(dialog).getByText("这是合并提交，不能用这个入口修订。仓库没有改动。")).toBeTruthy();
     const confirm = within(dialog).getByRole("button", { name: "确认修订提交" });
-    expect(confirm.hasAttribute("disabled")).toBe(true);
-    expect(confirm.getAttribute("title")).toContain("合并提交");
+    expect(confirm.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(confirm.getAttribute("aria-describedby") ?? "")?.textContent).toContain("合并提交");
     await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(amendCommit).toHaveBeenCalledTimes(1);
   });

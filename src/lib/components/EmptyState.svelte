@@ -34,6 +34,8 @@
     secondaryAction?: EmptyStateAction | null;
     /** 嵌在面板 / 列表里时用紧凑留白。 */
     compact?: boolean;
+    /** 空状态由用户操作引起（搜索无结果、切到空文件）时以 role=status 礼貌播报；错误与加载本就播报。 */
+    announce?: boolean;
     class?: string;
     /** 说明之后、操作之前的附加内容。 */
     children?: Snippet;
@@ -47,6 +49,7 @@
     action = null,
     secondaryAction = null,
     compact = false,
+    announce = false,
     class: extra = "",
     children,
   }: Props = $props();
@@ -63,7 +66,7 @@
   class="empty empty-state {extra}"
   class:compact
   data-empty-kind={kind}
-  role={kind === "error" ? "alert" : kind === "loading" ? "status" : undefined}
+  role={kind === "error" ? "alert" : kind === "loading" || announce ? "status" : undefined}
   aria-busy={kind === "loading" ? "true" : undefined}
 >
   {#if kind === "loading"}

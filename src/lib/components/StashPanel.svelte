@@ -16,7 +16,8 @@
     type StatusSnapshot,
   } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
-  import { joinMenuGroups } from "../menu-helpers";
+  import { externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
+  import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
@@ -41,6 +42,13 @@
     initialPaths?: string[] | null;
     /** R6 历史储藏徽标定位：传入时在列表加载后自动展开并滚动定位到对应储藏记录预览。 */
     initialOid?: string | null;
+    /**
+     * R14 用外部对比工具查看临时保存里一个文件的两个版本（仅本地仓库）：
+     * 已跟踪文件 oldRev=<oid>^1、newRev=<oid>；未跟踪文件 oldRev=null、newRev=<oid>^3。
+     */
+    onOpenExternalDiff?: (request: ExternalToolRequest) => void;
+    externalTools?: ExternalToolContext | null;
+    externalDiffDisabledReason?: string | null;
   }
 
   let {
@@ -56,7 +64,31 @@
     onFileContextMenu,
     initialPaths = null,
     initialOid = null,
+    onOpenExternalDiff,
+    externalTools = null,
+    externalDiffDisabledReason = null,
   }: Props = $props();
+
+  /** 临时保存预览文件行的外部对比入口：右键、菜单键或 Shift+F10。 */
+  function openPreviewFileMenu(oid: string, file: StashFileChange, point: { x: number; y: number }, returnFocusEl: HTMLElement | null) {
+    if (!onOpenExternalDiff) return;
+    const request: ExternalToolRequest = file.untracked
+      ? { kind: "diffTool", relativePath: file.path, oldRev: null, newRev: `${oid}^3` }
+      : { kind: "diffTool", relativePath: file.path, originalPath: file.originalPath ?? null, oldRev: `${oid}^1`, newRev: oid };
+    recordMenuReturnFocus = returnFocusEl;
+    recordMenu = {
+      x: point.x,
+      y: point.y,
+      entries: externalToolMenuEntries(externalTools, {
+        kind: "diffTool",
+        id: "stash-external-diff",
+        fallbackLabel: "用外部对比工具查看",
+        disabledReason: externalDiffDisabledReason,
+        run: (toolId) => onOpenExternalDiff?.({ ...request, toolId }),
+      }),
+      label: `${splitPath(file.path).name} 的操作`,
+    };
+  }
 
   let includeUntracked = $state(false);
   let stagedOnly = $state(false);
@@ -1062,6 +1094,17 @@
                               aria-current={isSelected ? "true" : undefined}
                               title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
                               onclick={() => selectPreviewFile(file)}
+                              oncontextmenu={(event) => {
+                                if (!onOpenExternalDiff) return;
+                                event.preventDefault();
+                                openPreviewFileMenu(record.oid, file, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
+                              }}
+                              onkeydown={(event) => {
+                                if (!onOpenExternalDiff || !isContextKey(event)) return;
+                                event.preventDefault();
+                                const button = event.currentTarget as HTMLElement;
+                                openPreviewFileMenu(record.oid, file, pointFor(button), button);
+                              }}
                             >
                               <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
                               <span class="stash-preview-file-name">{parts.name}</span>

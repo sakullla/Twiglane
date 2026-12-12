@@ -24,6 +24,7 @@
   import { BUSY_REASON } from "../ui";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
+  import { tooltip } from "../actions/tooltip";
 
   /**
    * 删除、中止、放弃这类需要确认的操作共用的对话框，版式固定：
@@ -106,6 +107,11 @@
   }: Props = $props();
 
   let abortable = $derived(busy && Boolean(onAbort));
+  /**
+   * 确认被挡住的原因（R18）：主确认与第二种确认保持可聚焦并 aria-disabled，原因由提示浮层在悬停与聚焦时说明；
+   * 写入在途时仍是原生 disabled（转圈、对话框锁定，焦点不会停在它上面）。
+   */
+  let blockedReason = $derived(busy ? null : (confirmBlocked || null));
 
   function dismiss() {
     if (busy) {
@@ -133,7 +139,7 @@
 
   function placeFocus() {
     if (initialFocus === "cancel") cancelButton?.focus();
-    else if (initialFocus === "confirm" && confirmButton && !confirmButton.disabled) confirmButton.focus();
+    else if (initialFocus === "confirm" && confirmButton && !confirmButton.disabled && !blockedReason) confirmButton.focus();
   }
 
   // Modal 先把焦点放到正文第一个可聚焦元素；这里在它之后按约定改到取消或确认上。
@@ -219,16 +225,20 @@
       <button
         type="button"
         class="btn btn-secondary"
-        title={busy ? BUSY_REASON : (confirmBlocked ?? undefined)}
-        disabled={busy || Boolean(confirmBlocked)}
+        title={busy ? BUSY_REASON : undefined}
+        disabled={busy}
+        aria-disabled={blockedReason ? "true" : undefined}
+        use:tooltip={blockedReason}
         onclick={confirmSecondary}
       >{secondaryLabel}</button>
     {/if}
     <button
       type="button"
       class={`btn ${tone === "danger" ? "btn-danger" : "btn-primary"}`}
-      title={busy ? BUSY_REASON : (confirmBlocked ?? undefined)}
-      disabled={busy || Boolean(confirmBlocked)}
+      title={busy ? BUSY_REASON : undefined}
+      disabled={busy}
+      aria-disabled={blockedReason ? "true" : undefined}
+      use:tooltip={blockedReason}
       aria-busy={busy}
       {...confirmAttrs}
       bind:this={confirmButton}

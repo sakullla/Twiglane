@@ -310,15 +310,15 @@ describe("改动与文件的双向导航", () => {
 
     // 这三个按钮由 FileNav 自己渲染：不是只把状态交给 onNav。
     const back = screen.getByRole("button", { name: "后退" }) as HTMLButtonElement;
-    expect(back.disabled).toBe(true);
+    expect(back.getAttribute("aria-disabled")).toBe("true");
     const recentButton = screen.getByRole("button", { name: "最近打开" });
     expect(recentButton.tagName).toBe("BUTTON");
 
     await fireEvent.click(within(treeEl).getByRole("treeitem", { name: /b\.ts/ }));
     await waitFor(() => expect(repositoryFileContent).toHaveBeenLastCalledWith(repoPath, "b.ts", 0, undefined, 4, expect.any(Number)));
     // 有了第二个文件，后退才真的可点；前进在历史末尾是禁用的。
-    expect((screen.getByRole("button", { name: "后退" }) as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByRole("button", { name: "前进" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "后退" }).hasAttribute("aria-disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "前进" }).getAttribute("aria-disabled")).toBe("true");
 
     await fireEvent.click(recentButton);
     const menu = await screen.findByRole("menu", { name: "最近打开的文件" });

@@ -136,8 +136,9 @@
 
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
-  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { effectiveBinding, keyEventToBinding } from "../shortcut-bindings.svelte";
   import { BUSY_REASON, hasCommitSummary, summaryLength } from "../ui";
+  import { tooltip } from "../actions/tooltip";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -273,9 +274,15 @@
   let historyError = $state<string | null>(null);
   let loadedRecent = $state<RecentCommitMessage[] | null>(null);
   /** 提示里的快捷键读命令当前生效的绑定（随用户改绑更新），不手拼修饰键文案（R18）。 */
-  function withKeys(text: string, command: string): string {
-    const label = effectiveShortcutLabel(command);
-    return label ? `${text}（${label}）` : text;
+  /**
+   * 说明框里的「提交到本地」按命令当前生效的绑定匹配（与按钮上的 Kbd 一致）：
+   * 改绑后新键生效、旧键不再提交；清除绑定后说明框里也不再用键提交。
+   */
+  function isCommitKey(event: KeyboardEvent): boolean {
+    const binding = effectiveBinding("commit.local");
+    if (!binding) return false;
+    const pressed = keyEventToBinding(event);
+    return pressed.ok && pressed.binding === binding;
   }
 
   /** 本次签名策略：与其他下拉统一用 SelectMenu（R20），不再用原生 select。 */
@@ -306,6 +313,12 @@
   let blocker = $derived(
     paths.length === 0 && !allowEmpty ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
   );
+  /**
+   * 提交按钮不可用的原因（R18）：按钮保持可聚焦并 aria-disabled，原因由提示浮层在悬停与聚焦时说明，
+   * 点击不生效。写入在途时焦点也留在按钮上，不会掉到 body。
+   */
+  let commitReason = $derived(disabled ? BUSY_REASON : blocker);
+  let pushReason = $derived(commitReason || (onCommitPush ? "" : "这里只能提交到本地"));
   let counterTone = $derived(summaryChars > SUMMARY_HARD ? "over" : summaryChars > SUMMARY_SOFT ? "near" : "");
   /** 合并近期作者候选：优先外部传入的 recentAuthors，其次从 recentSource 提取。 */
   let authorCandidates = $derived.by<CommitAuthorSuggestion[]>(() => {
@@ -1045,7 +1058,7 @@
       onblur={onBlur}
       onkeydown={(event) => {
         if (event.isComposing) return;
-        if (ready && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
+        if (ready && isCommitKey(event)) {
           event.preventDefault();
           event.stopPropagation();
           onCommit();
@@ -1382,9 +1395,13 @@
       type="button"
       class="btn btn-primary composer-commit"
       aria-label="提交到本地"
-      title={blocker || withKeys(`提交到本地分支 ${branch}，不会推送`, "commit.local")}
-      disabled={!ready}
-      onclick={onCommit}
+      aria-disabled={commitReason ? "true" : undefined}
+      use:tooltip={commitReason
+        ? commitReason
+        : { text: `提交到本地分支 ${branch}，不会推送`, shortcut: "commit.local" }}
+      onclick={() => {
+        if (ready) onCommit();
+      }}
     >
       {#if busy === "commit"}<span class="spinner"></span>{:else}<Icon name="check" size={15} />{/if}
       <span class="composer-commit-label">{busy === "commit" ? "正在提交…" : "提交到本地"}</span>
@@ -1394,9 +1411,11 @@
       type="button"
       class="btn btn-secondary composer-push"
       aria-label="提交并推送"
-      title={blocker || "先创建本地提交，再单独推送；推送失败不会重复提交"}
-      disabled={!ready || !onCommitPush}
-      onclick={() => onCommitPush?.()}
+      aria-disabled={pushReason ? "true" : undefined}
+      use:tooltip={pushReason || "先创建本地提交，再单独推送；推送失败不会重复提交"}
+      onclick={() => {
+        if (ready && !pushReason) onCommitPush?.();
+      }}
     >
       {#if busy === "commit-push"}<span class="spinner"></span>{:else}<Icon name="upload" size={15} />{/if}
       <span class="composer-push-label">提交并推送</span>

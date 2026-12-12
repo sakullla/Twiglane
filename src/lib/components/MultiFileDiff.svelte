@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { api } from "../api";
-  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { effectiveBinding, effectiveShortcutLabel, keyEventToBinding } from "../shortcut-bindings.svelte";
+  import { tooltip } from "../actions/tooltip";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { normalizeError } from "../errors";
   import { reuseDiffContent } from "../diff";
@@ -865,11 +866,24 @@
     });
   });
 
+  /**
+   * 差异内查找按「查找」命令当前生效的绑定匹配（与按钮提示一致）：改绑后新键生效、旧键不再拦截；
+   * 清除绑定后这里也不再用键打开。非拉丁布局下按物理字母键兜底。
+   */
+  function isFindKey(event: KeyboardEvent): boolean {
+    const binding = effectiveBinding("view.find");
+    if (!binding) return false;
+    const pressed = keyEventToBinding(event);
+    if (pressed.ok && pressed.binding === binding) return true;
+    const letter = /^Key([A-Z])$/.exec(event.code ?? "")?.[1];
+    if (!letter || /^[a-z]$/i.test(event.key)) return false;
+    const fallback = keyEventToBinding({ key: letter.toLowerCase(), code: event.code, metaKey: event.metaKey, ctrlKey: event.ctrlKey, altKey: event.altKey, shiftKey: event.shiftKey });
+    return fallback.ok && fallback.binding === binding;
+  }
+
   function onFindKey(event: KeyboardEvent) {
     if (!findable) return;
-    const mod = event.metaKey || event.ctrlKey;
-    if (!mod || event.altKey || event.shiftKey) return;
-    if (event.key.toLowerCase() !== "f" && event.code !== "KeyF") return;
+    if (!isFindKey(event)) return;
     const target = event.target as HTMLElement | null;
     // 意见编辑器等文本控件里不拦：那里的 ⌘F 属于控件本身。
     if (target && target !== findInput && target.closest("textarea, [contenteditable='true']")) return;
@@ -917,10 +931,29 @@
     <div class="diff-toolbar-group">
       {#if onHunkNav}
         <div class="file-nav" role="group" aria-label="跨文件切换改动">
-          <button type="button" class="icon-btn sm" aria-label="上一处改动" title={hunkReport?.prevReason ?? withKeys("上一处改动", "diff.hunk.prev")} disabled={Boolean(hunkReport?.prevReason)} onclick={() => jumpHunk(-1)}>
+          <!-- 走到头时保持可聚焦并 aria-disabled：原因在悬停与键盘聚焦时由提示浮层说明（R18）。 -->
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="上一处改动"
+            aria-disabled={hunkReport?.prevReason ? "true" : undefined}
+            use:tooltip={hunkReport?.prevReason || { text: "上一处改动", shortcut: "diff.hunk.prev" }}
+            onclick={() => {
+              if (!hunkReport?.prevReason) jumpHunk(-1);
+            }}
+          >
             <Icon name="chevron-up" size={15} />
           </button>
-          <button type="button" class="icon-btn sm" aria-label="下一处改动" title={hunkReport?.nextReason ?? withKeys("下一处改动，跨文件连续往下", "diff.hunk.next")} disabled={Boolean(hunkReport?.nextReason)} onclick={() => jumpHunk(1)}>
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="下一处改动"
+            aria-disabled={hunkReport?.nextReason ? "true" : undefined}
+            use:tooltip={hunkReport?.nextReason || { text: "下一处改动，跨文件连续往下", shortcut: "diff.hunk.next" }}
+            onclick={() => {
+              if (!hunkReport?.nextReason) jumpHunk(1);
+            }}
+          >
             <Icon name="chevron-down" size={15} />
           </button>
         </div>

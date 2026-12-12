@@ -30,6 +30,7 @@
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import Popover from "./Popover.svelte";
+  import { tooltip } from "../actions/tooltip";
 
   /**
    * 项目与来源用的下拉框：替代原生 select。原生菜单在 macOS 上是系统蓝条、不能放说明与动作，
@@ -124,6 +125,11 @@
   let button = $state<HTMLButtonElement | null>(null);
 
   let selected = $derived(options.find((option) => option.value === value) ?? null);
+  /**
+   * 带原因的不可用（R18）：触发按钮保持可聚焦并 aria-disabled，原因由提示浮层在悬停与聚焦时说明，
+   * 点击与方向键都不展开；没有原因时仍是原生 disabled。
+   */
+  let reasoned = $derived(disabled && Boolean(disabledReason));
   let searchable = $derived(options.length >= SEARCH_FROM);
   let shown = $derived.by(() => {
     const needle = query.trim().toLocaleLowerCase();
@@ -184,8 +190,10 @@
     aria-haspopup="listbox"
     aria-expanded={open}
     data-value={value}
-    title={disabled ? disabledReason : (title ?? (selected ? [selected.label, selected.detail].filter(Boolean).join(" · ") : undefined))}
-    {disabled}
+    title={disabled ? undefined : (title ?? (selected ? [selected.label, selected.detail].filter(Boolean).join(" · ") : undefined))}
+    disabled={disabled && !reasoned}
+    aria-disabled={reasoned ? "true" : undefined}
+    use:tooltip={reasoned ? disabledReason : null}
     bind:this={button}
     onclick={() => (open ? hide() : show())}
     onkeydown={(event) => {

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRawSnippet } from "svelte";
+import { createRawSnippet, tick } from "svelte";
 import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
@@ -12,6 +12,7 @@ import { codePrefs, diffRowHeight, resetCodePrefs, setCodeFontSize, setDiffLayou
 import DiffView from "../src/lib/components/DiffView.svelte";
 import FileSearch from "../src/lib/components/FileSearch.svelte";
 import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
+import { resetAllShortcutBindings, setShortcutBinding } from "../src/lib/shortcut-bindings.svelte";
 import type { FilesStore } from "../src/lib/files.svelte";
 import type { DiffLine, DiffResponse, FileRow, OpenedRepository } from "../src/lib/types";
 
@@ -568,7 +569,8 @@ describe("MultiFileDiff 键盘可达、大小写查找、冲突展示、布局�
     // 3. 查找条支持 Aa 区分大小写与清除按钮，且平台键帽走统一常量。
     const findBtn = screen.getByRole("button", { name: "在差异中查找" });
     expect(findBtn.getAttribute("title")).toContain(MODIFIER_LABEL);
-    expect(screen.getByRole("button", { name: "下一处改动" }).getAttribute("title")).toContain(ALT_LABEL);
+    const nextHunk = screen.getByRole("button", { name: "下一处改动" });
+    expect(document.getElementById(nextHunk.getAttribute("aria-describedby") ?? "")?.textContent).toContain(ALT_LABEL);
 
     await fireEvent.click(findBtn);
     const input = screen.getByRole("textbox", { name: "差异内查找关键词" }) as HTMLInputElement;
@@ -588,6 +590,65 @@ describe("MultiFileDiff 键盘可达、大小写查找、冲突展示、布局�
     expect(codePrefs.diffLayout).toBe("split");
     await fireEvent.click(container.querySelector<HTMLButtonElement>("[data-diff-wrap]")!);
     expect(codePrefs.diffWrap).toBe(true);
+  });
+
+  it("差异内查找按 view.find 当前绑定打开：改绑后旧键不再拦截，清除后不再用键打开", async () => {
+    try {
+      const { container } = render(MultiFileDiff, {
+        props: {
+          opened: makeOpened(),
+          rows: [makeRow("src/app.ts")],
+          focus: { path: "src/app.ts", side: "unstaged" },
+          nav: { index: 0, total: 1, prevReason: "首项", nextReason: "末项", onPrev: vi.fn(), onNext: vi.fn() },
+          disabled: false,
+          fullFile: false,
+          fullContext: 100000,
+          stageCount: 1,
+          unstageCount: 0,
+          discardCount: 1,
+          conflictCount: 0,
+          nextId: () => 1,
+          onFocus: vi.fn(),
+          onStale: vi.fn(),
+          onStageHunk: vi.fn(),
+          onFullFile: vi.fn(),
+          onFileHistory: vi.fn(),
+          onStage: vi.fn(),
+          onUnstage: vi.fn(),
+          onDiscard: vi.fn(),
+          loadDiff: vi.fn(async (row: FileRow) => makeDiff({ path: row.path })),
+          findable: true,
+        },
+      });
+      const section = container.querySelector<HTMLElement>(".multi-stack")!;
+      const findBar = () => container.querySelector(".diff-findbar");
+      const findBtn = screen.getByRole("button", { name: "在差异中查找" });
+
+      await fireEvent.keyDown(section, { key: "f", code: "KeyF", ctrlKey: true });
+      expect(findBar(), "默认绑定 Mod+F 打开查找条").toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "关闭差异内查找" }));
+      expect(findBar()).toBeNull();
+
+      expect(setShortcutBinding("view.find", "Mod+Shift+F", { replaceConflict: true }).ok).toBe(true);
+      await tick();
+      const plain = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+      section.dispatchEvent(plain);
+      await tick();
+      expect(findBar(), "改绑后旧键不再打开").toBeNull();
+      expect(plain.defaultPrevented, "旧键不再被拦下").toBe(false);
+      expect(findBtn.getAttribute("title")).toContain("⇧");
+      await fireEvent.keyDown(section, { key: "F", code: "KeyF", ctrlKey: true, shiftKey: true });
+      expect(findBar(), "新键打开查找条").toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "关闭差异内查找" }));
+
+      setShortcutBinding("view.find", null);
+      await tick();
+      await fireEvent.keyDown(section, { key: "f", code: "KeyF", ctrlKey: true });
+      await fireEvent.keyDown(section, { key: "F", code: "KeyF", ctrlKey: true, shiftKey: true });
+      expect(findBar(), "清除绑定后只能点按钮打开").toBeNull();
+    } finally {
+      resetAllShortcutBindings();
+    }
   });
 });
 

@@ -384,8 +384,8 @@ describe("删除确认", () => {
     });
     render(FileOperationDialog, { props: p as never });
     const confirm = screen.getByRole("button", { name: "移到回收站" }) as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-    expect(confirm.getAttribute("title")).toContain("src/lib/a.ts");
+    expect(confirm.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(confirm.getAttribute("aria-describedby") ?? "")?.textContent).toContain("src/lib/a.ts");
     const dialog = screen.getByRole("dialog", { name: "删除" });
     expect(dialog.textContent).toContain("src/lib/a.ts");
     expect(dialog.textContent).toContain("src/lib/deep/b.ts");

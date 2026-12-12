@@ -3,7 +3,7 @@
   import type { FileNavState } from "../ui";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
-  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { tooltip, type TooltipParam } from "../actions/tooltip";
 
   /**
    * 文件切换条：上一个/下一个文件沿用列表顺序与统一命令状态；
@@ -15,21 +15,24 @@
   let { nav, steps = true }: { nav: FileNavState; steps?: boolean } = $props();
   let prev = $state<HTMLButtonElement | null>(null);
   let next = $state<HTMLButtonElement | null>(null);
-  /** 提示里的快捷键读命令当前生效的绑定（随用户改绑更新），不再手拼修饰键文案（R18）。 */
-  function withKeys(text: string, command: string): string {
-    const label = effectiveShortcutLabel(command);
-    return label ? `${text}（${label}）` : text;
+  /**
+   * 提示浮层：可用时是说明 + 命令当前生效的快捷键（随用户改绑更新，R18）；
+   * 走到头时按钮保持可聚焦并 aria-disabled，浮层改为不可用原因，悬停与键盘聚焦都读得到。
+   */
+  function hint(reason: string | null, text: string, command: string): TooltipParam {
+    return reason ?? { text, shortcut: command };
   }
+  const isOff = (button: HTMLButtonElement | null) => button?.getAttribute("aria-disabled") === "true";
   let recentMenu = $state<ContextMenuRequest | null>(null);
   let recentButton = $state<HTMLButtonElement | null>(null);
   /** 菜单在按钮上按下时已被「点外面」收起：随后这次 click 不应再把它打开。 */
   let closedAt = -Infinity;
 
-  /** 走到头时按钮随即禁用，焦点会掉到 body；交给另一个按钮，键盘用户还能接着往回走。 */
+  /** 走到头时按钮随即不可用：焦点交给另一个按钮，键盘用户按回车还能接着往回走。 */
   async function run(go: () => void, self: HTMLButtonElement | null, other: HTMLButtonElement | null) {
     go();
     await tick();
-    if (self?.disabled && !other?.disabled) other?.focus({ preventScroll: true });
+    if (self && document.activeElement === self && isOff(self) && other && !isOff(other)) other.focus({ preventScroll: true });
   }
 
   /**
@@ -75,9 +78,11 @@
       type="button"
       class="icon-btn sm"
       aria-label="后退"
-      title={nav.history.backReason ?? withKeys("回到上一个打开的文件", "file.back")}
-      disabled={nav.history.backReason !== null}
-      onclick={nav.history.onBack}
+      aria-disabled={nav.history.backReason !== null ? "true" : undefined}
+      use:tooltip={hint(nav.history.backReason, "回到上一个打开的文件", "file.back")}
+      onclick={() => {
+        if (nav.history && nav.history.backReason === null) nav.history.onBack();
+      }}
     >
       <Icon name="arrow-left" size={15} />
     </button>
@@ -85,9 +90,11 @@
       type="button"
       class="icon-btn sm"
       aria-label="前进"
-      title={nav.history.forwardReason ?? withKeys("回到下一个打开的文件", "file.forward")}
-      disabled={nav.history.forwardReason !== null}
-      onclick={nav.history.onForward}
+      aria-disabled={nav.history.forwardReason !== null ? "true" : undefined}
+      use:tooltip={hint(nav.history.forwardReason, "回到下一个打开的文件", "file.forward")}
+      onclick={() => {
+        if (nav.history && nav.history.forwardReason === null) nav.history.onForward();
+      }}
     >
       <Icon name="arrow-right" size={15} />
     </button>
@@ -112,10 +119,12 @@
     type="button"
     class="icon-btn sm"
     aria-label="上一个文件"
-    title={nav.prevReason ?? withKeys("上一个文件", "file.prev")}
-    disabled={nav.prevReason !== null}
+    aria-disabled={nav.prevReason !== null ? "true" : undefined}
+    use:tooltip={hint(nav.prevReason, "上一个文件", "file.prev")}
     bind:this={prev}
-    onclick={() => run(nav.onPrev, prev, next)}
+    onclick={() => {
+      if (nav.prevReason === null) void run(nav.onPrev, prev, next);
+    }}
   >
     <Icon name="chevron-left" size={15} />
   </button>
@@ -123,10 +132,12 @@
     type="button"
     class="icon-btn sm"
     aria-label="下一个文件"
-    title={nav.nextReason ?? withKeys("下一个文件", "file.next")}
-    disabled={nav.nextReason !== null}
+    aria-disabled={nav.nextReason !== null ? "true" : undefined}
+    use:tooltip={hint(nav.nextReason, "下一个文件", "file.next")}
     bind:this={next}
-    onclick={() => run(nav.onNext, next, prev)}
+    onclick={() => {
+      if (nav.nextReason === null) void run(nav.onNext, next, prev);
+    }}
   >
     <Icon name="chevron-right" size={15} />
   </button>

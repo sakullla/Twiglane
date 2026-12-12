@@ -106,25 +106,11 @@ describe("文件头部布局约束", () => {
 /** 硬编码快捷键文案：直接把 MODIFIER_LABEL / ALT_LABEL 拼进提示（应改用 Kbd 或 shortcut-bindings 的格式化函数）。 */
 const MODIFIER_CONCAT_BASELINE: Record<string, number> = {
   // T10（外部工具前端 / 冲突与合并紧凑改造）负责清零
-  "ConflictResolver.svelte": 6,
-  "DiffView.svelte": 1,
-  "FileContent.svelte": 11,
-  "FileTree.svelte": 1,
-  "MergePanel.svelte": 2,
-  // T8（标签前端 / 历史）负责清零
-  "HistoryPanel.svelte": 1,
 };
 
 /** 术语变体（见 src/lib/glossary.ts）。 */
 const GLOSSARY_BASELINE: Record<string, number> = {
-  // T8（标签前端）负责清零
-  "BranchDialog.svelte": 1,
-  "TagDetail.svelte": 5,
-  "TagManager.svelte": 5,
   // T10（外部工具前端）负责清零
-  "FileTree.svelte": 1,
-  // T11（暂存队列 / 改动列表）负责清零
-  "FileList.svelte": 1,
   // T13（应用集成）负责清零；Welcome 的「清空搜索」由 T13 的 tests/sidebar.spec.ts 断言按钮名，随该测试一并改
   "SettingsModal.svelte": 5,
   "TitleBar.svelte": 1,
@@ -193,6 +179,27 @@ describe("R18 / R20 一致性门禁", () => {
       if (missing > 0) counts.set(name, missing);
     }
     expect(overBaseline(counts, ARIA_DISABLED_REASON_BASELINE)).toEqual([]);
+  });
+
+  it("高频区域的不可用按钮不用原生 disabled：保持可聚焦、aria-disabled + 提示浮层说明原因（ADR-U4）", () => {
+    /** 文件 → 用来定位按钮标签的片段（class 或 aria-label）；null 表示整个文件的 <button> 都适用。 */
+    const targets: Array<[string, RegExp | null]> = [
+      ["CommitDraft.svelte", /composer-commit"|composer-push"/],
+      ["FileNav.svelte", null],
+      ["MultiFileDiff.svelte", /aria-label="(?:上一处改动|下一处改动)"/],
+    ];
+    for (const [file, marker] of targets) {
+      const text = stripSourceComments(readFileSync(path.join(componentsDir, file), "utf8"));
+      let checked = 0;
+      for (const match of text.matchAll(/<button\b/g)) {
+        const tag = text.slice(match.index, tagEnd(text, match.index) + 1);
+        if (marker && !marker.test(tag)) continue;
+        checked += 1;
+        expect(tag, `${file}: ${tag.slice(0, 80)}`).not.toMatch(/(?<![-\w])disabled[=}\s]/);
+        if (/aria-disabled=/.test(tag)) expect(tag, file).toMatch(/use:tooltip/);
+      }
+      expect(checked, file).toBeGreaterThan(0);
+    }
   });
 
   it("用户可见文案按术语表统一（命令面板搜索别名 commands.ts 与术语表自身除外）", () => {

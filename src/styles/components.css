@@ -41,7 +41,7 @@
   transition: var(--transition-interactive);
   user-select: none;
 }
-.btn:active:not(:disabled) { transform: translateY(var(--press-offset)); }
+.btn:active:not(:disabled):not([aria-disabled="true"]) { transform: translateY(var(--press-offset)); }
 .btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .btn-sm { height: var(--control-height-sm); padding: 0 var(--space-8); font-size: var(--text-sm); gap: 5px; border-radius: var(--radius-sm); }
 .btn-lg { height: var(--control-h-40); padding: 0 18px; font-size: var(--text-md); }
@@ -52,7 +52,7 @@
   color: var(--accent-fg);
   box-shadow: var(--shadow-sm), inset 0 1px 0 var(--on-accent-line);
 }
-.btn-primary:hover:not(:disabled) {
+.btn-primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-hover);
   box-shadow: var(--shadow-sm), inset 0 1px 0 var(--on-accent-line);
 }
@@ -60,41 +60,41 @@
 .btn-primary .kbd-keys kbd { margin-left: 0; }
 /* 次级按钮：柔和控件边界 + 抬起表面 + 微阴影。 */
 .btn-secondary { background: var(--surface); border-color: var(--control-border); box-shadow: var(--shadow-sm); color: var(--fg); }
-.btn-secondary:hover:not(:disabled) { background-color: var(--surface-3); background-image: none; border-color: var(--control-border-hover); }
+.btn-secondary:hover:not(:disabled):not([aria-disabled="true"]) { background-color: var(--surface-3); background-image: none; border-color: var(--control-border-hover); }
 .btn-ghost { color: var(--fg-muted); border-radius: var(--radius-sm); }
-.btn-ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.btn-ghost:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--hover); color: var(--fg); }
 .btn-danger { background: var(--danger); color: var(--on-danger); box-shadow: var(--shadow-sm); }
-.btn-danger:hover:not(:disabled) { background: var(--danger-hover); box-shadow: var(--shadow-sm); }
+.btn-danger:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--danger-hover); box-shadow: var(--shadow-sm); }
 .btn-danger-soft { color: var(--danger-text); }
-.btn-danger-soft:hover:not(:disabled) { background: var(--danger-soft); }
+.btn-danger-soft:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--danger-soft); }
 .btn-warning-soft { background: var(--warning-soft); color: var(--warning-text); }
-.btn-warning-soft:hover:not(:disabled) { background: color-mix(in srgb, var(--warning) 17%, transparent); }
+.btn-warning-soft:hover:not(:disabled):not([aria-disabled="true"]) { background: color-mix(in srgb, var(--warning) 17%, transparent); }
 .btn-accent-soft { background: var(--accent-soft); color: var(--accent-text); }
-.btn-accent-soft:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 17%, transparent); }
+.btn-accent-soft:hover:not(:disabled):not([aria-disabled="true"]) { background: color-mix(in srgb, var(--accent) 17%, transparent); }
 /* 开启/按下态（aria-pressed）：与列表选中、分段选中共用同一套强调色语言——浅底 +
    强调文字 + 强调边界。 */
-.btn-ghost[aria-pressed="true"]:not(:disabled),
-.btn-secondary[aria-pressed="true"]:not(:disabled),
-.diff-toolbar .diff-ws-btn[aria-pressed="true"]:not(:disabled) {
+.btn-ghost[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]),
+.btn-secondary[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]),
+.diff-toolbar .diff-ws-btn[aria-pressed="true"]:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-soft);
   background-image: none;
   border-color: var(--accent);
   color: var(--accent-text);
 }
-.btn-ghost[aria-pressed="true"]:hover:not(:disabled),
-.btn-secondary[aria-pressed="true"]:hover:not(:disabled),
-.diff-toolbar .diff-ws-btn[aria-pressed="true"]:hover:not(:disabled) {
+.btn-ghost[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]),
+.btn-secondary[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]),
+.diff-toolbar .diff-ws-btn[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-soft);
   background-image: none;
   border-color: var(--accent-hover);
   color: var(--accent-text);
 }
 /* 不可用态采用柔和无框中性槽位，不再绘制抢眼硬线框，视觉安静退后但保持可读。 */
-.btn:disabled { cursor: not-allowed; box-shadow: none; transform: none; background: var(--surface-3); background-image: none; border-color: transparent; color: var(--fg-subtle); }
-.btn-secondary:disabled { background: var(--surface-3); border-color: transparent; }
-.btn-danger-soft:disabled { background: var(--surface-3); border-color: transparent; }
-.btn-ghost:disabled { background: transparent; border-color: transparent; opacity: var(--opacity-disabled); }
-.btn-primary:disabled kbd { background: var(--surface-2); border-color: transparent; color: var(--fg-subtle); }
+.btn[aria-disabled="true"], .btn:disabled { cursor: not-allowed; box-shadow: none; transform: none; background: var(--surface-3); background-image: none; border-color: transparent; color: var(--fg-subtle); }
+.btn-secondary[aria-disabled="true"], .btn-secondary:disabled { background: var(--surface-3); border-color: transparent; }
+.btn-danger-soft[aria-disabled="true"], .btn-danger-soft:disabled { background: var(--surface-3); border-color: transparent; }
+.btn-ghost[aria-disabled="true"], .btn-ghost:disabled { background: transparent; border-color: transparent; opacity: var(--opacity-disabled); }
+.btn-primary[aria-disabled="true"] kbd, .btn-primary:disabled kbd { background: var(--surface-2); border-color: transparent; color: var(--fg-subtle); }
 .icon-btn {
   display: inline-grid;
   place-items: center;
@@ -109,17 +109,17 @@
 /* 图标按钮多在工具条和标题栏的紧边距里，焦点环画在自身范围内，不被容器裁掉。
    按钮、图标按钮、分段与输入共用同一条 2px --focus 焦点环，只是偏移随所在空间调整。 */
 .icon-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
-.icon-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
-.icon-btn.danger:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger-text); }
+.icon-btn:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--hover); color: var(--fg); }
+.icon-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(var(--press-scale)); }
+.icon-btn.danger:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--danger-soft); color: var(--danger-text); }
 /* 展开/按下态统一用强调色浅底 + 强调文字：与 hover（中性灰）区分得开，不靠细微明度差。 */
 .icon-btn[aria-expanded="true"], .icon-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
 /* 图标按钮本身是无边框的幽灵按钮：禁用时只把图标淡下去，不额外加描边或底色。
    给禁用态加框会让它比可用的按钮更像按钮（工具条里「走到头」的上一个/上一处尤其明显），
    可用性反而读反了。淡化走共享的 --opacity-disabled；禁用控件不在 WCAG 对比度要求之内，
    原因仍由 title / aria 描述给出。尺寸不变，状态切换不会推动相邻控件。 */
-.icon-btn:disabled { cursor: not-allowed; background: transparent; color: var(--fg-subtle); box-shadow: none; transform: none; opacity: var(--opacity-disabled); }
-.icon-btn[aria-expanded="true"]:disabled, .icon-btn[aria-pressed="true"]:disabled { background: var(--surface-3); color: var(--fg-subtle); }
+.icon-btn[aria-disabled="true"], .icon-btn:disabled { cursor: not-allowed; background: transparent; color: var(--fg-subtle); box-shadow: none; transform: none; opacity: var(--opacity-disabled); }
+.icon-btn[aria-expanded="true"][aria-disabled="true"], .icon-btn[aria-pressed="true"][aria-disabled="true"], .icon-btn[aria-expanded="true"]:disabled, .icon-btn[aria-pressed="true"]:disabled { background: var(--surface-3); color: var(--fg-subtle); }
 
 /* ---------- 计数、分段控件 ---------- */
 .count {
@@ -3292,11 +3292,11 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .select-menu.is-field { width: 100%; }
 .select-menu-trigger { display: flex; align-items: center; gap: var(--space-6); width: 100%; min-width: 0; text-align: left; color: var(--fg); transition: border-color var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease), box-shadow var(--duration-fast) var(--ease); }
 .select-menu.is-field .select-menu-trigger { height: var(--control-h-34); padding: 0 var(--space-10) 0 var(--space-8); border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm); }
-.select-menu.is-field .select-menu-trigger:hover:not(:disabled) { border-color: var(--control-border-hover); }
+.select-menu.is-field .select-menu-trigger:hover:not(:disabled):not([aria-disabled="true"]) { border-color: var(--control-border-hover); }
 .select-menu.is-field .select-menu-trigger[aria-expanded="true"] { border-color: var(--accent); box-shadow: var(--focus-ring); }
 .select-menu.is-chip .select-menu-trigger { height: var(--control-h-28); max-width: 280px; padding: 0 var(--space-8); border-radius: var(--radius); background: transparent; color: var(--fg-muted); font-weight: var(--weight-medium); }
-.select-menu.is-chip .select-menu-trigger:hover:not(:disabled), .select-menu.is-chip .select-menu-trigger[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
-.select-menu-trigger:disabled { cursor: not-allowed; opacity: var(--opacity-disabled); }
+.select-menu.is-chip .select-menu-trigger:hover:not(:disabled):not([aria-disabled="true"]), .select-menu.is-chip .select-menu-trigger[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
+.select-menu-trigger[aria-disabled="true"], .select-menu-trigger:disabled { cursor: not-allowed; opacity: var(--opacity-disabled); }
 .select-menu-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .select-menu-trigger > .icon:first-child { flex: none; color: var(--accent-text); }
 .select-menu-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

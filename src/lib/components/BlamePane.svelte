@@ -729,7 +729,7 @@
         {/each}
       </div>
     {:else if total === 0}
-      <EmptyState icon="file" title="空文件" description="这个版本里文件没有内容，没有可以追溯的行。" />
+      <EmptyState announce icon="file" title="空文件" description="这个版本里文件没有内容，没有可以追溯的行。" />
     {:else}
       {#if loading}<div class="blame-progress" role="status" aria-label="正在重新追溯"></div>{/if}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

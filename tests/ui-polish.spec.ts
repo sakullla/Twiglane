@@ -28,6 +28,9 @@ import TitleBar from "../src/lib/components/TitleBar.svelte";
 import ViewSwitcher from "../src/lib/components/ViewSwitcher.svelte";
 import Welcome from "../src/lib/components/Welcome.svelte";
 import { MODIFIER_LABEL } from "../src/lib/brand";
+import EmptyState from "../src/lib/components/EmptyState.svelte";
+import FileNav from "../src/lib/components/FileNav.svelte";
+import SelectMenu from "../src/lib/components/SelectMenu.svelte";
 import { ICONS } from "../src/lib/icons";
 import InlineCommentEditor from "../src/lib/components/review/InlineCommentEditor.svelte";
 import ReviewCommentsDrawer from "../src/lib/components/review/ReviewCommentsDrawer.svelte";
@@ -1152,5 +1155,88 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(declarations(componentsCss, ".composer-scope")).toMatch(/flex:\s*0 1 auto/);
       expect(declarations(componentsCss, ".composer-scope")).toMatch(/min-width:\s*0/);
     });
+  });
+});
+
+/** 提示浮层（use:tooltip）经 aria-describedby 关联的文字。 */
+function describedText(element: Element): string {
+  return (element.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ")
+    .trim();
+}
+
+describe("R18 不可用原因可达：保持可聚焦、aria-disabled、提示浮层说明原因", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("SelectMenu 带原因不可用时触发按钮可聚焦、点击与方向键都不展开；没有原因时仍是原生 disabled", async () => {
+    const onChange = vi.fn();
+    const options = [
+      { value: "a", label: "甲" },
+      { value: "b", label: "乙" },
+    ];
+    const view = render(SelectMenu, { props: { label: "签名策略", value: "a", options, onChange, disabled: true, disabledReason: "正在读取或写入，稍后再试" } });
+    const trigger = screen.getByRole("button", { name: "签名策略" }) as HTMLButtonElement;
+    expect(trigger.disabled).toBe(false);
+    expect(trigger.getAttribute("aria-disabled")).toBe("true");
+    expect(trigger.hasAttribute("title")).toBe(false);
+    expect(describedText(trigger)).toBe("正在读取或写入，稍后再试");
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+    await fireEvent.click(trigger);
+    await fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    await view.rerender({ label: "签名策略", value: "a", options, onChange, disabled: true, disabledReason: undefined });
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.hasAttribute("aria-disabled")).toBe(false);
+  });
+
+  it("FileNav 走到头的按钮保持可聚焦，原因可读到，点击不触发", async () => {
+    const onPrev = vi.fn();
+    const onNext = vi.fn();
+    const onBack = vi.fn();
+    render(FileNav, {
+      props: {
+        nav: {
+          index: 0,
+          total: 3,
+          prevReason: "已经是第一个文件",
+          nextReason: null,
+          onPrev,
+          onNext,
+          history: { backReason: "没有更早打开的文件", forwardReason: null, recent: [], onBack, onForward: vi.fn(), onOpen: vi.fn() },
+        } as never,
+      },
+    });
+    const prev = screen.getByRole("button", { name: "上一个文件" }) as HTMLButtonElement;
+    const back = screen.getByRole("button", { name: "后退" }) as HTMLButtonElement;
+    for (const [button, reason] of [[prev, "已经是第一个文件"], [back, "没有更早打开的文件"]] as const) {
+      expect(button.disabled).toBe(false);
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      expect(describedText(button)).toBe(reason);
+      await fireEvent.click(button);
+    }
+    expect(onPrev).not.toHaveBeenCalled();
+    expect(onBack).not.toHaveBeenCalled();
+    const next = screen.getByRole("button", { name: "下一个文件" });
+    expect(next.hasAttribute("aria-disabled")).toBe(false);
+    expect(describedText(next)).toContain("下一个文件");
+    await fireEvent.click(next);
+    expect(onNext).toHaveBeenCalledTimes(1);
+  });
+
+  it("EmptyState 由用户操作引起的空状态可选择以 role=status 播报，默认不打断朗读", () => {
+    const { container, unmount } = render(EmptyState, { props: { title: "没有匹配的文件" } });
+    expect(container.querySelector(".empty-state")?.getAttribute("role")).toBeNull();
+    unmount();
+    const announced = render(EmptyState, { props: { title: "没有匹配的文件", announce: true } });
+    expect(announced.container.querySelector(".empty-state")?.getAttribute("role")).toBe("status");
   });
 });

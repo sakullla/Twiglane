@@ -18,6 +18,16 @@ import CommitDraft, {
   isIdentityOrSigningError,
 } from "../src/lib/components/CommitDraft.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
+import { resetAllShortcutBindings, setShortcutBinding } from "../src/lib/shortcut-bindings.svelte";
+
+/** 提示浮层（use:tooltip）经 aria-describedby 关联的说明文字：不可用原因与可用时的说明都在这里。 */
+function tipText(element: Element): string {
+  return (element.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent ?? "")
+    .join(" ")
+    .trim();
+}
 
 /** 提交区除说明框外的高度和面板高度：上限 = 面板 − 其余部分 − 文件列表保留的 300。 */
 const LAYOUT_CHROME = 118;
@@ -88,8 +98,8 @@ describe("提交区", () => {
     expect(hasCommitSummary("\n\n只有正文")).toBe(false);
     document.body.innerHTML = "";
     renderDraft({ value: "\n\n只有正文" });
-    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("title")).toBe("填写提交说明后即可提交");
+    expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("aria-disabled")).toBe("true");
+    expect(tipText(screen.getByRole("button", { name: "提交到本地" }))).toBe("填写提交说明后即可提交");
     expect(document.querySelector("[data-commit-blocker]")).toBeNull();
   });
 
@@ -420,7 +430,7 @@ describe("提交区", () => {
     // 分支胶囊已移除：顶栏常驻当前分支，提交按钮的说明里同样点名目标分支。
     expect(document.querySelector(".composer-branch")).toBeNull();
     const commit = screen.getByRole("button", { name: "提交到本地" });
-    expect(commit.getAttribute("title")).toContain("feature/ui");
+    expect(tipText(commit)).toContain("feature/ui");
     expect(screen.getByRole("button", { name: "本次提交范围：2 个已暂存文件" }).textContent).toContain("2 个文件");
     await fireEvent.click(commit);
     expect(onCommit).toHaveBeenCalledTimes(1);
@@ -548,6 +558,55 @@ describe("提交区", () => {
     expect(onCommit).toHaveBeenCalledTimes(1);
     await fireEvent.keyDown(box, { key: "Enter", metaKey: true });
     expect(onCommit).toHaveBeenCalledTimes(2);
+  });
+
+  it("说明框里的提交键跟随 commit.local 当前绑定：改绑后新键提交、旧键不再提交，清除后不再用键提交", async () => {
+    try {
+      const { onCommit } = renderDraft({ value: "feat: 跟随改绑" });
+      const box = message();
+      expect(setShortcutBinding("commit.local", "Mod+Shift+Enter", { replaceConflict: true }).ok).toBe(true);
+      await tick();
+      await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+      expect(onCommit).not.toHaveBeenCalled();
+      await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, shiftKey: true });
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      // 按钮上的键帽随绑定更新
+      expect(screen.getByRole("button", { name: "提交到本地" }).textContent).toContain("⇧");
+
+      setShortcutBinding("commit.local", null);
+      await tick();
+      await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+      await fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, shiftKey: true });
+      expect(onCommit).toHaveBeenCalledTimes(1);
+    } finally {
+      resetAllShortcutBindings();
+    }
+  });
+
+  it("提交与提交并推送不可用时仍可聚焦：aria-disabled、原因可在聚焦时读到，点击不生效（R18）", async () => {
+    const onCommitPush = vi.fn();
+    const { onCommit } = renderDraft({ value: "", onCommitPush });
+    const commit = screen.getByRole("button", { name: "提交到本地" }) as HTMLButtonElement;
+    const push = screen.getByRole("button", { name: "提交并推送" }) as HTMLButtonElement;
+    for (const button of [commit, push]) {
+      expect(button.disabled).toBe(false);
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      expect(tipText(button)).toBe("填写提交说明后即可提交");
+      await fireEvent.click(button);
+    }
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onCommitPush).not.toHaveBeenCalled();
+
+    document.body.innerHTML = "";
+    renderDraft({ value: "feat: 忙碌中", disabled: true, onCommitPush });
+    const busyCommit = screen.getByRole("button", { name: "提交到本地" });
+    expect(busyCommit.getAttribute("aria-disabled")).toBe("true");
+    expect(tipText(busyCommit)).toContain("正在读取或写入");
+    await fireEvent.click(busyCommit);
+    await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
+    expect(onCommitPush).not.toHaveBeenCalled();
   });
 
   it("更多提交操作菜单支持方向键、Home/End 跳过禁用项并在 Esc 后把焦点还给触发按钮", async () => {
@@ -914,7 +973,7 @@ describe("R4 提交选项与写作辅助", () => {
 
     // 默认折叠：不增加输入控件，暂存区为空时提交按钮禁用。
     expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
-    expect((screen.getByRole("button", { name: "提交到本地" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("aria-disabled")).toBe("true");
 
     // 展开选项栏，勾选 --allow-empty 与 --no-verify，调整签名策略。
     await fireEvent.click(document.querySelector("[data-commit-options-toggle]")!);
@@ -935,7 +994,7 @@ describe("R4 提交选项与写作辅助", () => {
       onScope: () => {},
       onOptionsChange,
     });
-    expect((screen.getByRole("button", { name: "提交到本地" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("aria-disabled")).toBe(false);
     expect(document.querySelector("[data-commit-allow-empty-note]")).toBeTruthy();
 
     await fireEvent.click(document.querySelector("[data-commit-opt-noverify]")!);

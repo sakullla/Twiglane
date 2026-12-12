@@ -180,7 +180,7 @@
         <button
           type="button"
           class="field-clear"
-          aria-label="清除搜索"
+          aria-label="清除搜索关键词"
           onclick={() => {
             onQuery("");
             document.getElementById("task-file-search")?.focus();
@@ -208,6 +208,7 @@
       <EmptyState
         class="review-outline-empty"
         compact
+        announce
         icon="search"
         title={query.trim() ? `没有匹配“${query.trim()}”的${itemLabel}` : `没有${itemLabel}`}
         action={query.trim() && total > 0 ? { label: TERMS.clearSearch, run: () => onQuery("") } : null}

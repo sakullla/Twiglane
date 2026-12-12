@@ -88,9 +88,15 @@ describe("确认框", () => {
     expect(props.onCancel).not.toHaveBeenCalled();
 
     await view.rerender({ ...props, busy: false, confirmBlocked: "至少选择一个文件" } as never);
+    // 有原因的不可用：保持可聚焦并 aria-disabled，原因由提示浮层说明，点击不生效（R18）。
     const blocked = screen.getByRole("button", { name: "删除分支" }) as HTMLButtonElement;
-    expect(blocked.disabled).toBe(true);
-    expect(blocked.title).toBe("至少选择一个文件");
+    expect(blocked.disabled).toBe(false);
+    expect(blocked.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(blocked.getAttribute("aria-describedby") ?? "")?.textContent).toBe("至少选择一个文件");
+    blocked.focus();
+    expect(document.activeElement).toBe(blocked);
+    await fireEvent.click(blocked);
+    expect(props.onConfirm).not.toHaveBeenCalled();
   });
 
   it("几千个受影响对象只渲染视口附近的行，滚动后换窗口，总数仍然说得清", async () => {
@@ -116,18 +122,26 @@ describe("确认框", () => {
   it("第二种确认方式排在取消与主确认之间，写入在途时同样不可用", async () => {
     const onSecondary = vi.fn();
     const onConfirm = vi.fn();
-    const { rerender } = render(ConfirmDialog, { props: base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm }) });
+    const { rerender } = render(ConfirmDialog, { props: base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm }) as never });
     const buttons = [...document.querySelectorAll<HTMLButtonElement>(".modal-foot button")].map((button) => button.textContent?.trim());
     expect(buttons).toEqual(["取消", "追加", "替换"]);
     await fireEvent.click(screen.getByRole("button", { name: "追加" }));
     expect(onSecondary).toHaveBeenCalledTimes(1);
     expect(onConfirm).not.toHaveBeenCalled();
-    await rerender(base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm, busy: true }));
+    await rerender(base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm, busy: true }) as never);
     expect((screen.getByRole("button", { name: "追加" }) as HTMLButtonElement).disabled).toBe(true);
+    // 被挡住时与主确认一样可聚焦、带原因，点击不生效。
+    await rerender(base({ tone: "warning", confirmLabel: "替换", secondaryLabel: "追加", onSecondary, onConfirm, busy: false, confirmBlocked: "先选择文件" }) as never);
+    const secondary = screen.getByRole("button", { name: "追加" }) as HTMLButtonElement;
+    expect(secondary.disabled).toBe(false);
+    expect(secondary.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(secondary.getAttribute("aria-describedby") ?? "")?.textContent).toBe("先选择文件");
+    await fireEvent.click(secondary);
+    expect(onSecondary).toHaveBeenCalledTimes(1);
   });
 
   it("确认与取消按钮可带调用方的 data-* 钩子", () => {
-    render(ConfirmDialog, { props: base({ confirmAttrs: { "data-x-confirm": "" }, cancelAttrs: { "data-x-cancel": "" } }) });
+    render(ConfirmDialog, { props: base({ confirmAttrs: { "data-x-confirm": "" }, cancelAttrs: { "data-x-cancel": "" } }) as never });
     expect(document.querySelector("[data-x-confirm]")?.textContent).toContain("删除分支");
     expect(document.querySelector("[data-x-cancel]")?.textContent?.trim()).toBe("取消");
   });

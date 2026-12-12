@@ -3749,7 +3749,7 @@ describe("应用外壳", () => {
       await fireEvent.click(await screen.findByRole("button", { name: "删除空工作区 repo-b-wt" }));
       const refusedSingle = await screen.findByRole("dialog", { name: "删除空工作区" });
       expect(refusedSingle.textContent).toContain("请先打开这台 SSH 主机上的同一仓库");
-      expect(within(refusedSingle).getByRole("button", { name: "删除空工作区" }).hasAttribute("disabled")).toBe(true);
+      expect(within(refusedSingle).getByRole("button", { name: "删除空工作区" }).getAttribute("aria-disabled")).toBe("true");
       expect(mocks.worktreePrunePreview).not.toHaveBeenCalled();
       expect(mocks.worktreePrune).not.toHaveBeenCalled();
       await fireEvent.click(within(refusedSingle).getByRole("button", { name: "取消" }));
@@ -5638,8 +5638,8 @@ describe("文件操作接线（T3）", () => {
     // 删除：确认按钮不可用，并说明涉及的草稿路径。
     await menuAction(tree, "README.md", "删除…");
     const confirm = (await screen.findByRole("button", { name: "移到回收站" })) as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-    expect(confirm.getAttribute("title")).toContain("README.md");
+    expect(confirm.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(confirm.getAttribute("aria-describedby") ?? "")?.textContent).toContain("README.md");
     expect(screen.getByRole("dialog", { name: "删除" }).textContent).toContain("README.md");
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(mocks.repositoryDeleteEntry).not.toHaveBeenCalled();

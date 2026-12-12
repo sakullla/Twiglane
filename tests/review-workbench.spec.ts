@@ -1028,7 +1028,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
       },
     });
 
-    const clearBtn = screen.getByRole("button", { name: "清除搜索" });
+    const clearBtn = screen.getByRole("button", { name: "清除搜索关键词" });
     await fireEvent.click(clearBtn);
     expect(onQuery).toHaveBeenCalledWith("");
 

@@ -9,6 +9,7 @@
   import type {
     AmendOutcome,
     DiscardFilePlan,
+    DiscardResult,
     HistoryCommit,
     MergeSession,
     OpenedRepository,
@@ -34,13 +35,23 @@
     variant?: "toolbar" | "menu" | "headless";
     /** 确认层收起（确认或取消）后调用：菜单入口据此一起收起，不留在原地。 */
     onSettled?: () => void;
+    /**
+     * 放弃写入完成（R17）：result.backupId 有值时可从「最近放弃」恢复，外壳据此给出带「恢复」的提示。
+     * 只在结果仍属于当前仓库时调用。
+     */
+    onDiscarded?: (result: DiscardResult, repository: string) => void;
   }
 
-  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", onSettled }: Props = $props();
+  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", onSettled, onDiscarded }: Props = $props();
 
   let mode = $state<"discard" | "undo" | "revert" | "amend" | null>(null);
   let plans = $state<DiscardFilePlan[]>([]);
   let checked = $state<string[]>([]);
+  /** 预览列出的不会备份的路径（超出单次备份上限、符号链接或非普通文件）。 */
+  let backupSkipped = $state<string[]>([]);
+  let backupSkippedSet = $derived(new Set(backupSkipped));
+  /** 当前勾选里不会备份的文件：只提示真正要放弃的那些。 */
+  let checkedUnbacked = $derived(checked.filter((path) => backupSkippedSet.has(path)));
   let boundary = $state(discardBoundary());
   let undo = $state<UndoResult | null>(null);
   /** 撤销预览所属仓库：确认写入前必须与当前仓库一致。 */
@@ -120,6 +131,8 @@
     return notes;
   });
   const AMEND_FILE_LIMIT = 200;
+  /** 「不会备份」清单最多直接列出的条数。 */
+  const UNBACKED_LIMIT = 20;
 
   let confirming = false;
   $effect(() => {
@@ -135,6 +148,7 @@
     mode = null;
     plans = [];
     checked = [];
+    backupSkipped = [];
     discardRepository = "";
     discardGeneration = 0;
     errorText = null;
@@ -242,6 +256,7 @@
       discardRepository = repository;
       discardGeneration = preview.generation;
       plans = preview.files;
+      backupSkipped = preview.backupSkipped ?? [];
       boundary = preview.boundary;
       checked = only ? [...paths] : paths.slice(0, 1);
       mode = "discard";
@@ -294,8 +309,13 @@
         return;
       }
       onSnapshot(result.snapshot);
-      onNotice(`已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。`);
+      onNotice(
+        result.backupId
+          ? `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。7 天内可在「最近放弃」中恢复。`
+          : `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。`,
+      );
       resetDiscard();
+      onDiscarded?.(result, repository);
     } catch (error) {
       if (opened.summary.path !== repository) {
         resetDiscard();
@@ -677,6 +697,24 @@
     return `已暂存 ${staged ?? "无"} · 未暂存 ${unstaged ?? "无"}`;
   }
 
+  /**
+   * 放弃确认的说明（R17）：放弃前会备份，7 天内可从「最近放弃」恢复；
+   * 过大或非普通文件不会备份，在确认前就逐一列出。
+   */
+  let discardNotes = $derived.by((): ConfirmNote[] => {
+    const notes: ConfirmNote[] = [
+      { tone: "info", text: "放弃前会先备份所选文件的当前内容，7 天内可在「最近放弃」中恢复；备份失败时不会放弃任何改动。" },
+    ];
+    if (checkedUnbacked.length > 0) {
+      notes.push({
+        tone: "warn",
+        text: `以下 ${checkedUnbacked.length} 个文件过大或不是普通文件，不会备份，放弃后无法恢复。`,
+      });
+    }
+    notes.push({ tone: "info", text: "不确定时，可以先去「临时保存」把改动存起来。" });
+    return notes;
+  });
+
   function planTitle(plan: DiscardFilePlan): string {
     return plan.originalPath ? `${plan.originalPath} → ${plan.path}` : plan.path;
   }
@@ -757,10 +795,7 @@
     titleId="discard-title"
     size="lg"
     message={`选择要放弃修改的文件。这不是撤销提交。${boundary}`}
-    notes={[
-      { tone: "warn", text: "放弃后 Git 不会保留这些未提交内容，这里也不能找回。" },
-      { tone: "info", text: "不确定时，可以先去「临时保存」把改动存起来。" },
-    ]}
+    notes={discardNotes}
     confirmLabel={checked.length > 0 ? `放弃 ${checked.length} 个文件的修改` : "放弃所选"}
     confirmIcon="trash"
     busy={busy}
@@ -770,6 +805,16 @@
     onConfirm={() => void confirmDiscard()}
     onCancel={cancelDiscard}
   >
+    {#if checkedUnbacked.length > 0}
+      <ul class="list-box discard-unbacked" aria-label="不会备份的文件" data-discard-unbacked>
+        {#each checkedUnbacked.slice(0, UNBACKED_LIMIT) as path (path)}
+          <li class="list-row"><span class="lr-title mono" title={path}>{path}</span></li>
+        {/each}
+        {#if checkedUnbacked.length > UNBACKED_LIMIT}
+          <li class="list-row hint">还有 {checkedUnbacked.length - UNBACKED_LIMIT} 个文件不会备份。</li>
+        {/if}
+      </ul>
+    {/if}
     <div class="list-box confirm-list" role="group" aria-label="要放弃的文件">
       <div class="list-section">
         <span>{checked.length} / {plans.length} 个文件已选择</span>
@@ -794,7 +839,10 @@
             />
             <span class="lr-main">
               <span class="lr-title mono"><span title={planTitle(plan)}>{planTitle(plan)}</span></span>
-              <span class="lr-sub">{sideText(plan)}</span>
+              <span class="lr-sub">
+                {sideText(plan)}
+                {#if backupSkippedSet.has(plan.path)}<span class="discard-no-backup" data-no-backup>不备份</span>{/if}
+              </span>
               <span class="lr-desc" title={`${plan.impact} ${plan.recovery}`}>{plan.impact} {plan.recovery}</span>
             </span>
           </label>
@@ -989,4 +1037,14 @@
   }
   .amend-actions { display: flex; align-items: center; gap: var(--space-8); }
   .amend-hint { color: var(--fg-subtle); font-size: var(--text-xs); }
+  .discard-unbacked { max-height: 120px; margin-bottom: var(--space-8); overflow: auto; }
+  .discard-unbacked .list-row { min-height: 28px; padding-block: var(--space-4); }
+  .discard-no-backup {
+    margin-left: var(--space-6);
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-xs);
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    font-size: var(--text-xs);
+  }
 </style>

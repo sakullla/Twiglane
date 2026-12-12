@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { matchParts } from "../history";
   import { bucketByDirectory, filterRows, groupFiles } from "../labels";
@@ -21,8 +21,15 @@
     splitPath,
     toggleSelection,
   } from "../ui";
+  import { TERMS } from "../glossary";
+  import { DelayedFlag, optimisticChecked, type StageQueue } from "../stage-queue.svelte";
+  import { toasts } from "../toasts.svelte";
   import Icon from "./Icon.svelte";
+  import Kbd from "./Kbd.svelte";
   import LineCounts from "./LineCounts.svelte";
+
+  /** 列表只读队列的忙碌与乐观状态，入队仍走 onStage / onUnstage 等回调。 */
+  type StageQueueView = Pick<StageQueue, "busy" | "sideOf">;
 
   type StatusFilter = "all" | "modified" | "added" | "deleted" | "renamed";
 
@@ -82,6 +89,18 @@
     onSubmoduleUpdate?: (paths: string[]) => void;
     /** 把子模块作为独立仓库打开。 */
     onOpenSubmodule?: (path: string) => void;
+    /**
+     * 暂存队列（R15）：非空时冻结分组成员与顺序，复选框按乐观状态显示；
+     * 清空后一次性应用最新快照并带位移过渡。
+     */
+    stageQueue?: StageQueueView | null;
+    /**
+     * 暂存类控件（复选框、行内 +/-、全部暂存、批量暂存）是否不可用。
+     * 缺省：写锁中且队列空闲时不可用；队列执行中继续接受点击（入队）。
+     */
+    stageDisabled?: boolean;
+    /** 写锁尚未呈现为禁用时（延迟窗口内）点击被忽略：说明原因。缺省推送一条提示。 */
+    onBlocked?: () => void;
   }
 
   type SectionSide = DiffSide | "conflicted";
@@ -134,11 +153,93 @@
     submodules = [],
     onSubmoduleUpdate,
     onOpenSubmodule,
+    stageQueue = null,
+    stageDisabled,
+    onBlocked,
   }: Props = $props();
   let submoduleByPath = $derived(submoduleMap(submodules));
   /** 需要初始化或更新的子模块：它们可能不在改动列表里（未初始化的子模块没有状态行）。 */
   let pendingSubmodules = $derived(submodules.filter(submoduleNeedsUpdate));
-  let groups = $derived(fileGroups ?? groupFiles(files));
+  /**
+   * 暂存队列非空时冻结分组成员与顺序：沿用入队前的分组，连续勾选时行不会从指针下跳走。
+   * 队列清空后一次性切回最新快照（冻结期间到达的快照只暂不呈现）。
+   */
+  let frozen = $derived(stageQueue?.busy ?? false);
+  let frozenGroups: ReturnType<typeof groupFiles> | null = null;
+  let groups = $derived.by(() => {
+    const live = fileGroups ?? groupFiles(files);
+    if (!frozen) {
+      frozenGroups = null;
+      return live;
+    }
+    frozenGroups ??= live;
+    return frozenGroups;
+  });
+
+  /** 队列覆盖的乐观侧；没有在途请求时为 undefined。 */
+  function optimisticSide(path: string) {
+    return stageQueue?.sideOf(path);
+  }
+
+  /** 复选框是否显示为已暂存：乐观值优先，其次是行所在分组。 */
+  function rowChecked(row: FileRow): boolean {
+    return !row.unmerged && optimisticChecked(row.side, optimisticSide(row.path));
+  }
+
+  /**
+   * 写锁禁用态延迟呈现（ADR-U1）：短于 300ms 的忙碌不把控件画成禁用，避免连续操作时闪烁。
+   * 延迟窗口内的点击仍按真实写锁拦下，并说明原因。
+   */
+  let stageBlocked = $derived(stageDisabled ?? (disabled && !frozen));
+  const lockView = new DelayedFlag(untrack(() => disabled));
+  const stageLockView = new DelayedFlag(untrack(() => stageBlocked));
+  $effect(() => lockView.set(disabled));
+  $effect(() => stageLockView.set(stageBlocked));
+  $effect(() => () => {
+    lockView.dispose();
+    stageLockView.dispose();
+  });
+  let shownDisabled = $derived(lockView.value);
+  let shownStageDisabled = $derived(stageLockView.value);
+
+  function notifyBlocked() {
+    if (onBlocked) onBlocked();
+    else toasts.info(BUSY_REASON, { dedupeKey: "file-list-busy" });
+  }
+
+  /** 写入类操作的入口守卫：写锁中拦下并说明（已呈现为禁用时控件本身点不到）。 */
+  function canWrite(): boolean {
+    if (!disabled) return true;
+    notifyBlocked();
+    return false;
+  }
+
+  function canStage(): boolean {
+    if (!stageBlocked) return true;
+    notifyBlocked();
+    return false;
+  }
+
+  /**
+   * 队列清空、列表解冻的一小段时间内给行的位置变化加位移过渡；平时不加，
+   * 搜索、折叠等切换不会拖出动画。减少动效时由样式关闭。
+   */
+  const SETTLE_MS = 320;
+  let settling = $state(false);
+  let wasFrozen = false;
+  $effect(() => {
+    const now = frozen;
+    if (wasFrozen && !now) {
+      settling = true;
+      const timer = setTimeout(() => (settling = false), SETTLE_MS);
+      wasFrozen = now;
+      return () => {
+        clearTimeout(timer);
+        settling = false;
+      };
+    }
+    wasFrozen = now;
+  });
   let conflictedRows = $derived(filterRows(groups.conflicted, query));
   let unstagedRows = $derived(filterRows(groups.unstaged, query));
   let stagedRows = $derived(filterRows(groups.staged, query));
@@ -342,20 +443,24 @@
     const stagedSource = filtering ? stagedShown : groups.staged;
     const conflictedSource = filtering ? conflictedShown : groups.conflicted;
 
+    // 乐观值参与统计：连续勾选时顶部三态与「已暂存 x/y」跟着点击走，而不是等写入完成。
     const unstagedPaths: string[] = [];
     const unstagedSet = new Set<string>();
-    for (const row of unstagedSource) {
-      if (row.unmerged || unstagedSet.has(row.path)) continue;
-      unstagedSet.add(row.path);
-      unstagedPaths.push(row.path);
-    }
-
     const stagedPaths: string[] = [];
     const stagedSet = new Set<string>();
+    const place = (path: string, staged: boolean) => {
+      const set = staged ? stagedSet : unstagedSet;
+      if (set.has(path)) return;
+      set.add(path);
+      (staged ? stagedPaths : unstagedPaths).push(path);
+    };
+    for (const row of unstagedSource) {
+      if (row.unmerged) continue;
+      place(row.path, optimisticSide(row.path) === "staged");
+    }
     for (const row of stagedSource) {
-      if (row.unmerged || stagedSet.has(row.path)) continue;
-      stagedSet.add(row.path);
-      stagedPaths.push(row.path);
+      if (row.unmerged) continue;
+      place(row.path, optimisticSide(row.path) !== "unstaged");
     }
 
     const allPaths = new Set<string>([...unstagedSet, ...stagedSet]);
@@ -408,7 +513,7 @@
   });
 
   let stageAllTitle = $derived.by(() => {
-    if (disabled) return BUSY_REASON;
+    if (shownStageDisabled) return BUSY_REASON;
     if (stageScope.scopeTotal === 0) {
       return stageScope.conflictedCount > 0
         ? "当前仅有冲突文件，请先处理冲突后再暂存"
@@ -448,7 +553,7 @@
   });
 
   function toggleStageAll() {
-    if (disabled || stageScope.scopeTotal === 0) return;
+    if (stageScope.scopeTotal === 0 || !canStage()) return;
     if (stageScope.state === "checked") {
       if (stageScope.stagedPaths.length === 0) return;
       if (onUnstageAll) onUnstageAll(stageScope.stagedPaths);
@@ -477,14 +582,14 @@
   }
 
   function runBatchStage() {
-    if (disabled || multiTargets.stage.length === 0) return;
+    if (multiTargets.stage.length === 0 || !canStage()) return;
     if (onBatchStage) onBatchStage(multiTargets.stage);
     else if (onStageAll) onStageAll(multiTargets.stage);
     else onBatch?.("unstaged");
   }
 
   function runBatchUnstage() {
-    if (disabled || multiTargets.unstage.length === 0) return;
+    if (multiTargets.unstage.length === 0 || !canStage()) return;
     if (onBatchUnstage) onBatchUnstage(multiTargets.unstage);
     else if (onUnstageAll) onUnstageAll(multiTargets.unstage);
     else onBatch?.("staged");
@@ -505,8 +610,23 @@
     return { path: row.path, side: row.side };
   }
 
+  /**
+   * 焦点行：精确匹配选中的路径与侧；列表冻结期间外壳可能已把选中项挪到另一侧，
+   * 此时按路径对应到冻结的那一行，键盘连续暂存时上下键不会跳回列表顶部。
+   */
+  let focusRow = $derived.by(() => {
+    if (!selected) return null;
+    const exact = allGroupRows.find((row) => sameSelection(selected, row));
+    if (exact || !frozen) return exact ?? null;
+    return allGroupRows.find((row) => row.path === selected?.path) ?? null;
+  });
+
   function isFocus(row: FileRow): boolean {
-    return sameSelection(selected, row);
+    return focusRow !== null && focusRow.path === row.path && focusRow.side === row.side;
+  }
+
+  function focusIndex(): number {
+    return rows.findIndex((row) => isFocus(row));
   }
 
   function isSelected(row: FileRow): boolean {
@@ -565,6 +685,26 @@
     list?.focus({ preventScroll: true });
   }
 
+  /**
+   * 虚拟行的键：路径只出现一次时按路径记，文件从「未暂存」移到「已暂存」仍是同一个元素，
+   * 解冻时能沿位置做位移过渡；同一路径在两个分组都有（部分暂存）时再带上侧别区分。
+   */
+  let duplicatePaths = $derived.by(() => {
+    const seen = new Set<string>();
+    const twice = new Set<string>();
+    for (const row of allGroupRows) {
+      if (seen.has(row.path)) twice.add(row.path);
+      else seen.add(row.path);
+    }
+    return twice;
+  });
+
+  function itemKey(item: Item): string {
+    if (item.kind === "header") return `h:${item.side}`;
+    if (item.kind === "dir") return `d:${item.side}:${item.directory}`;
+    return duplicatePaths.has(item.row.path) ? `p:${item.row.side}:${item.row.path}` : `f:${item.row.path}`;
+  }
+
   /** 从外部切换文件时让列表跟上（上一个/下一个、多选堆叠的滚动定位）。 */
   export function revealRow(row: FileSelection) {
     const index = itemIndexOf(row);
@@ -610,14 +750,19 @@
   });
 
   function toggle(row: FileRow) {
-    if (disabled) return;
     if (row.unmerged) {
-      onResolve?.(row.path);
+      if (canWrite()) onResolve?.(row.path);
       return;
     }
+    if (!canStage()) return;
     if (multi && onBatch && isSelected(row)) onBatch(row.side);
-    else if (row.side === "unstaged") onStage(row.path);
-    else onUnstage(row.path);
+    else toggleRowStage(row);
+  }
+
+  /** 单行暂存开关：按复选框当前显示（含乐观值）取反，连续点两次就是暂存再取消。 */
+  function toggleRowStage(row: FileRow) {
+    if (rowChecked(row)) onUnstage(row.path);
+    else onStage(row.path);
   }
 
   /** 搜索框和列表是同一套选择：回车确认当前或第一条，向下把焦点交进列表。 */
@@ -632,7 +777,7 @@
     if (event.key !== "ArrowDown" && event.key !== "Enter") return;
     if (rows.length === 0) return;
     event.preventDefault();
-    const current = rows.findIndex((row) => sameSelection(selected, row));
+    const current = focusIndex();
     const next = event.key === "Enter" || current < 0
       ? rows[current >= 0 ? current : 0]
       : current < rows.length - 1
@@ -647,7 +792,7 @@
 
   function onKey(event: KeyboardEvent) {
     if (event.target instanceof Element && event.target.closest("button")) return;
-    const current = rows.findIndex((row) => row.path === selected?.path && row.side === selected.side);
+    const current = focusIndex();
     if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) && current >= 0 && onContextMenu) {
       event.preventDefault();
       const element = list?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
@@ -683,9 +828,9 @@
       return;
     }
     // 冲突行回车直接打开这个文件的冲突处理（分组头「去处理」已删，逐文件入口保留在行内）。
-    if (event.key === "Enter" && !event.shiftKey && current >= 0 && rows[current].unmerged && onResolve && !disabled) {
+    if (event.key === "Enter" && !event.shiftKey && current >= 0 && rows[current].unmerged && onResolve) {
       event.preventDefault();
-      onResolve(rows[current].path);
+      if (canWrite()) onResolve(rows[current].path);
       return;
     }
     const move = nextIndex(current, event.key, rows.length);
@@ -717,7 +862,7 @@
       {#if total > 0}
         <span class="field-count" title={`当前匹配 ${matchedRows.length} 条，共 ${total} 条`}>{matchedRows.length}/{total}</span>
       {/if}
-      <button type="button" class="field-clear" aria-label="清空筛选" onclick={() => onQuery("")}>
+      <button type="button" class="field-clear" aria-label={TERMS.clearSearch} onclick={() => onQuery("")}>
         <Icon name="x" size={12} />
       </button>
     {/if}
@@ -804,10 +949,12 @@
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          disabled={disabled}
-          title={disabled ? BUSY_REASON : "初始化并更新全部所列子模块"}
+          disabled={shownDisabled}
+          title={shownDisabled ? BUSY_REASON : "初始化并更新全部所列子模块"}
           data-submodule-update-all
-          onclick={() => onSubmoduleUpdate?.(pendingSubmodules.map((entry) => entry.path))}
+          onclick={() => {
+            if (canWrite()) onSubmoduleUpdate?.(pendingSubmodules.map((entry) => entry.path));
+          }}
         ><Icon name="download" size={12} />全部更新</button>
       {/if}
     </div>
@@ -819,16 +966,18 @@
         <button
           type="button"
           class="tree-submodule-action"
-          disabled={disabled}
-          title={disabled ? BUSY_REASON : `${submoduleActionLabel(entry)}子模块 ${entry.path}`}
-          onclick={() => onSubmoduleUpdate?.([entry.path])}
+          disabled={shownDisabled}
+          title={shownDisabled ? BUSY_REASON : `${submoduleActionLabel(entry)}子模块 ${entry.path}`}
+          onclick={() => {
+            if (canWrite()) onSubmoduleUpdate?.([entry.path]);
+          }}
         >{submoduleActionLabel(entry)}</button>
       </div>
     {/each}
   </div>
 {/if}
 {#if total > 0}
-  <div class="file-stage-bar" data-stage-bar>
+  <div class="file-stage-bar" data-stage-bar data-stage-queue={frozen ? "busy" : undefined}>
     <button
       type="button"
       role="checkbox"
@@ -836,7 +985,7 @@
       data-stage-all
       aria-checked={stageAllAriaChecked}
       aria-label={stageAllLabel}
-      disabled={disabled || stageScope.scopeTotal === 0}
+      disabled={shownStageDisabled || stageScope.scopeTotal === 0}
       title={stageAllTitle}
       onclick={toggleStageAll}
     >
@@ -855,6 +1004,7 @@
       <span class="file-stage-label">{filtering ? "筛选内全选" : "全选暂存"}</span>
     </button>
     <span class="spacer"></span>
+    <span class="file-stage-keys" data-stage-keys title="焦点在改动列表时，按空格暂存或取消暂存当前文件"><Kbd keys="Space" /><span>暂存 / 取消</span></span>
     <span class="file-stage-summary" title={stageSummaryTitle}>{stageBarSummary}</span>
   </div>
 {/if}
@@ -866,11 +1016,12 @@
         <span class="file-batch-note" title="冲突文件不参与批量暂存或放弃">含 {multiTargets.conflicts} 个冲突</span>
       {/if}
       <span class="spacer"></span>
+      <span class="file-batch-keys" data-batch-keys><Kbd keys="Esc" /><span>退出</span></span>
       <button
         type="button"
         class="icon-btn sm file-batch-exit"
         aria-label="退出多选"
-        title="退出多选（Esc）"
+        title="退出多选"
         onclick={exitMultiSelect}
       >
         <Icon name="x" size={13} />
@@ -881,9 +1032,9 @@
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          disabled={disabled}
+          disabled={shownStageDisabled}
           aria-label="批量暂存"
-          title={disabled
+          title={shownStageDisabled
             ? BUSY_REASON
             : multiTargets.conflicts > 0
               ? `暂存 ${multiTargets.stage.length} 个未暂存文件（已自动排除 ${multiTargets.conflicts} 个冲突文件）`
@@ -897,9 +1048,9 @@
         <button
           type="button"
           class="btn btn-ghost btn-sm"
-          disabled={disabled}
+          disabled={shownStageDisabled}
           aria-label="批量取消暂存"
-          title={disabled ? BUSY_REASON : `取消暂存选中的 ${multiTargets.unstage.length} 个已暂存文件`}
+          title={shownStageDisabled ? BUSY_REASON : `取消暂存选中的 ${multiTargets.unstage.length} 个已暂存文件`}
           onclick={runBatchUnstage}
         >
           <Icon name="minus" size={12} /><span>取消暂存</span>
@@ -909,14 +1060,16 @@
         <button
           type="button"
           class="btn btn-ghost btn-sm file-batch-danger"
-          disabled={disabled}
+          disabled={shownDisabled}
           aria-label="批量放弃修改"
-          title={disabled
+          title={shownDisabled
             ? BUSY_REASON
             : multiTargets.conflicts > 0
               ? `放弃 ${multiTargets.discard.length} 个文件的修改（已自动排除 ${multiTargets.conflicts} 个冲突文件）`
               : `放弃选中的 ${multiTargets.discard.length} 个文件的修改`}
-          onclick={() => onBatchDiscard?.(multiTargets.discard)}
+          onclick={() => {
+            if (canWrite()) onBatchDiscard?.(multiTargets.discard);
+          }}
         >
           <Icon name="undo" size={12} /><span>放弃</span>
         </button>
@@ -926,14 +1079,16 @@
           type="button"
           class="btn btn-ghost btn-sm"
           data-batch-stash
-          disabled={disabled || multiTargets.conflicts > 0}
+          disabled={shownDisabled || multiTargets.conflicts > 0}
           aria-label="仅临时保存所选文件"
-          title={disabled
+          title={shownDisabled
             ? BUSY_REASON
             : multiTargets.conflicts > 0
               ? "所选文件包含冲突，无法局部临时保存"
               : `仅临时保存选中的 ${multiPaths.length} 个文件`}
-          onclick={() => onBatchStash?.(multiPaths)}
+          onclick={() => {
+            if (multiTargets.conflicts === 0 && canWrite()) onBatchStash?.(multiPaths);
+          }}
         >
           <Icon name="archive" size={12} /><span>临时保存所选</span>
         </button>
@@ -943,10 +1098,12 @@
           type="button"
           class="btn btn-ghost btn-sm"
           data-batch-export-patch
-          disabled={disabled}
+          disabled={shownDisabled}
           aria-label="导出所选文件为补丁"
-          title={disabled ? BUSY_REASON : `将选中的 ${multiPaths.length} 个文件导出为 .patch 补丁`}
-          onclick={() => onBatchExportPatch?.(multiPaths)}
+          title={shownDisabled ? BUSY_REASON : `将选中的 ${multiPaths.length} 个文件导出为 .patch 补丁`}
+          onclick={() => {
+            if (canWrite()) onBatchExportPatch?.(multiPaths);
+          }}
         >
           <Icon name="download" size={12} /><span>导出补丁</span>
         </button>
@@ -1007,8 +1164,13 @@
       <strong>没有可显示的文件</strong>
     </div>
   {:else}
-    <div class="virtual-space" style={`height:${items.length * ROW_HEIGHT}px`}>
-      {#each visible as item, index (item.kind === "header" ? `h:${item.side}` : item.kind === "dir" ? `d:${item.side}:${item.directory}` : `${item.row.side}:${item.row.path}`)}
+    <div
+      class="virtual-space"
+      class:settling
+      data-frozen={frozen ? "" : undefined}
+      style={`height:${items.length * ROW_HEIGHT}px`}
+    >
+      {#each visible as item, index (itemKey(item))}
         {@const top = (range.start + index) * ROW_HEIGHT}
         {#if item.kind === "header"}
           <!-- 分区之间一条细线：冲突/未暂存/已暂存三段在同一个列表里滚动，靠线而不是靠更多留白分区。
@@ -1037,10 +1199,12 @@
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
-                disabled={disabled}
+                disabled={shownStageDisabled}
                 aria-label="全部暂存"
-                title="暂存列表中所有未暂存文件（冲突文件除外）"
-                onclick={() => onStageAll?.(item.paths)}
+                title={shownStageDisabled ? BUSY_REASON : "暂存列表中所有未暂存文件（冲突文件除外）"}
+                onclick={() => {
+                  if (canStage()) onStageAll?.(item.paths);
+                }}
               >
                 <Icon name="plus" size={13} /><span class="file-group-action">全部暂存</span>
               </button>
@@ -1048,10 +1212,12 @@
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
-                disabled={disabled}
+                disabled={shownStageDisabled}
                 aria-label="全部取消暂存"
-                title="把列表中所有已暂存文件移回未暂存"
-                onclick={() => onUnstageAll?.(item.paths)}
+                title={shownStageDisabled ? BUSY_REASON : "把列表中所有已暂存文件移回未暂存"}
+                onclick={() => {
+                  if (canStage()) onUnstageAll?.(item.paths);
+                }}
               >
                 <Icon name="minus" size={13} /><span class="file-group-action">全部取消暂存</span>
               </button>
@@ -1074,24 +1240,24 @@
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
-                disabled={disabled}
-                title={disabled ? BUSY_REASON : undefined}
+                disabled={shownStageDisabled}
+                title={shownStageDisabled ? BUSY_REASON : undefined}
                 aria-label={`暂存 ${item.label}`}
                 onclick={(event) => {
                   event.stopPropagation();
-                  onStageAll(item.paths);
+                  if (canStage()) onStageAll(item.paths);
                 }}
               >暂存</button>
             {:else if item.side === "staged" && onUnstageAll && item.paths.length > 0}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
-                disabled={disabled}
-                title={disabled ? BUSY_REASON : undefined}
+                disabled={shownStageDisabled}
+                title={shownStageDisabled ? BUSY_REASON : undefined}
                 aria-label={`取消暂存 ${item.label}`}
                 onclick={(event) => {
                   event.stopPropagation();
-                  onUnstageAll(item.paths);
+                  if (canStage()) onUnstageAll(item.paths);
                 }}
               >取消暂存</button>
             {/if}
@@ -1100,9 +1266,12 @@
           {@const row = item.row}
           {@const mark = rowMark(row)}
           {@const parts = splitPath(row.path)}
+          {@const checked = rowChecked(row)}
+          {@const queued = optimisticSide(row.path) !== undefined}
           <div
             class="file-row"
             role="option"
+            data-stage-pending={queued ? "" : undefined}
             aria-label={row.path}
             style={`top:${top + ROW_GAP / 2}px;height:${ROW_HEIGHT - ROW_GAP}px`}
             aria-selected={isSelected(row)}
@@ -1131,32 +1300,37 @@
               type="button"
               role="checkbox"
               class="file-check"
-              class:checked={!row.unmerged && row.side === "staged"}
-              disabled={disabled || row.unmerged}
-              aria-checked={!row.unmerged && row.side === "staged"}
+              class:checked
+              class:pending={queued}
+              disabled={shownStageDisabled || row.unmerged}
+              aria-checked={checked}
+              aria-busy={queued ? "true" : undefined}
               aria-label={row.unmerged
                 ? `暂存 ${row.path}（存在未解决冲突）`
-                : row.side === "staged"
+                : checked
                   ? `取消暂存 ${row.path}`
                   : `暂存 ${row.path}`}
               tabindex="-1"
-              title={disabled
+              title={shownStageDisabled
                 ? BUSY_REASON
                 : row.unmerged
                   ? "存在未解决冲突，请先处理冲突"
-                  : row.side === "staged"
-                    ? "取消暂存此文件"
-                    : "暂存此文件"}
+                  : queued
+                    ? checked
+                      ? "已排队暂存，再点一次取消"
+                      : "已排队取消暂存，再点一次恢复暂存"
+                    : checked
+                      ? "取消暂存此文件"
+                      : "暂存此文件"}
               onclick={(event) => {
                 event.stopPropagation();
-                if (disabled || row.unmerged) return;
-                if (row.side === "staged") onUnstage(row.path);
-                else onStage(row.path);
+                if (row.unmerged) return;
+                if (canStage()) toggleRowStage(row);
                 list?.focus({ preventScroll: true });
               }}
               ondblclick={(event) => event.stopPropagation()}
             >
-              {#if !row.unmerged && row.side === "staged"}
+              {#if checked}
                 <Icon name="check" size={11} />
               {/if}
             </button>
@@ -1197,23 +1371,23 @@
               <button
                 type="button"
                 class="row-action"
-                disabled={disabled || !onResolve}
+                disabled={shownDisabled || !onResolve}
                 aria-label="处理"
-                title="在分支合并里逐处处理这个文件（空格）"
+                title={shownDisabled ? BUSY_REASON : "在分支合并里逐处处理这个文件"}
                 onclick={(event) => {
                   event.stopPropagation();
-                  onResolve?.(row.path);
+                  if (canWrite()) onResolve?.(row.path);
                 }}
               >
                 <Icon name="merge" size={14} />
               </button>
-            {:else if row.side === "unstaged"}
+            {:else if !checked}
               <button
                 type="button"
                 class="row-action"
-                disabled={disabled}
+                disabled={shownStageDisabled}
                 aria-label="暂存"
-                title="暂存（空格）"
+                title={shownStageDisabled ? BUSY_REASON : "暂存"}
                 onclick={(event) => {
                   event.stopPropagation();
                   toggle(row);
@@ -1225,9 +1399,9 @@
               <button
                 type="button"
                 class="row-action"
-                disabled={disabled}
+                disabled={shownStageDisabled}
                 aria-label="取消暂存"
-                title="取消暂存（空格）"
+                title={shownStageDisabled ? BUSY_REASON : "取消暂存"}
                 onclick={(event) => {
                   event.stopPropagation();
                   toggle(row);
@@ -1363,6 +1537,39 @@
     overflow: hidden;
     text-overflow: ellipsis;
     min-width: 0;
+  }
+
+  /* 按键提示按需让位：窄栏里先收起它，而不是挤压暂存统计。 */
+  .file-stage-keys,
+  .file-batch-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+    overflow: hidden;
+    color: var(--fg-subtle);
+    white-space: nowrap;
+  }
+
+  .file-stage-keys {
+    flex: 0 1 auto;
+    margin-right: var(--space-8);
+  }
+
+  /* 已入队、尚未写入的勾选：稍淡一些，表明结果还在路上。 */
+  .file-check.pending {
+    opacity: 0.7;
+  }
+
+  /* 队列清空、列表解冻时行沿位置滑到新分组（仅此时，滚动与筛选不带动画）。 */
+  .virtual-space.settling .file-row {
+    transition: top var(--duration-base) var(--ease), background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .virtual-space.settling .file-row {
+      transition: none;
+    }
   }
 
   .file-batch-bar {

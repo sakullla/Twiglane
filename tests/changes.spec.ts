@@ -8,6 +8,7 @@ import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
 import { shortcutCommand, isTextEntry } from "../src/lib/shortcuts";
 import { resetCodePrefs } from "../src/lib/code-prefs.svelte";
 import { reuseDiffContent } from "../src/lib/diff";
+import { toasts } from "../src/lib/toasts.svelte";
 import {
   batchSummary,
   batchTargets,
@@ -592,8 +593,8 @@ describe("主工作台", () => {
 
     // 暂存区非空、草稿为空：提交区按钮是灰的，原因同时出现在可见文本与 title 上
     const localButton = screen.getByRole("button", { name: "提交到本地" });
-    expect(localButton.hasAttribute("disabled")).toBe(true);
-    expect(localButton.getAttribute("title")).toContain("填写提交说明后即可提交");
+    expect(localButton.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(localButton.getAttribute("aria-describedby") ?? "")?.textContent).toContain("填写提交说明后即可提交");
     // 说明框空着本身一眼可见：不再在提交区下面多写一行原因，原因留在按钮提示与命令面板里。
     expect(document.querySelector("[data-commit-blocker]")).toBeNull();
 
@@ -613,7 +614,7 @@ describe("主工作台", () => {
     await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
       target: { value: "重做工作台外壳" },
     });
-    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("aria-disabled")).toBe(false);
     expect(document.querySelector("[data-commit-blocker]"), "可提交后原因消失").toBeNull();
     await press("k");
     await screen.findByRole("dialog", { name: "命令面板" });
@@ -1373,8 +1374,8 @@ describe("差异与提交", () => {
       },
     });
     expect(screen.getByText("提交到 main（尚无提交） · 暂存区是空的")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "提交并推送" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "提交到本地" }).getAttribute("aria-disabled")).toBe("true");
+    expect(screen.getByRole("button", { name: "提交并推送" }).getAttribute("aria-disabled")).toBe("true");
     // 暂存区为空的原因在可见文本里，且两种空态给的是不同的话
     expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
     // 提交区不再有说明性段落，只剩一行以内的元信息
@@ -1988,19 +1989,20 @@ describe("上一个、下一个文件（R20）", () => {
     const prev = screen.getByRole("button", { name: "上一个文件" }) as HTMLButtonElement;
     const next = screen.getByRole("button", { name: "下一个文件" }) as HTMLButtonElement;
     expect(selectedNames()).toEqual(["App.svelte"]);
-    expect(prev.disabled).toBe(true);
-    expect(prev.title).toBe("已经是第一个文件");
+    // 走到头时保持可聚焦并 aria-disabled，原因由提示浮层说明（R18）。
+    expect(prev.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(prev.getAttribute("aria-describedby") ?? "")?.textContent).toBe("已经是第一个文件");
 
     await fireEvent.click(next);
     await waitFor(() => expect(selectedNames()).toEqual(["app.css"]));
     await waitFor(() => expect(document.querySelector(".diff-path")?.textContent).toContain("app.css"));
-    expect(prev.disabled).toBe(false);
+    expect(prev.hasAttribute("aria-disabled")).toBe(false);
 
     // 跨过未暂存分组走进已暂存：最后一行是 README.md。
     const rows = fileRows();
     await fireEvent.click(rows[rows.length - 1]);
-    await waitFor(() => expect(next.disabled).toBe(true));
-    expect(next.title).toBe("已经是最后一个文件");
+    await waitFor(() => expect(next.getAttribute("aria-disabled")).toBe("true"));
+    expect(document.getElementById(next.getAttribute("aria-describedby") ?? "")?.textContent).toBe("已经是最后一个文件");
     await fireEvent.click(prev);
     await waitFor(() => expect(selectedNames()).toEqual(["app.css"]));
     await waitFor(() => expect(mocks.loadDiff).toHaveBeenLastCalledWith(repoPath, "src/app.css", true, 4, expect.any(Number), null, 0, 0, undefined));
@@ -2012,10 +2014,10 @@ describe("上一个、下一个文件（R20）", () => {
     const rows = fileRows();
     await fireEvent.click(rows[rows.length - 2]);
     const next = screen.getByRole("button", { name: "下一个文件" }) as HTMLButtonElement;
-    await waitFor(() => expect(next.disabled).toBe(false));
+    await waitFor(() => expect(next.hasAttribute("aria-disabled")).toBe(false));
     next.focus();
     await fireEvent.click(next);
-    await waitFor(() => expect(next.disabled).toBe(true));
+    await waitFor(() => expect(next.getAttribute("aria-disabled")).toBe("true"));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "上一个文件" })));
   });
 
@@ -2342,8 +2344,8 @@ describe("多选文件（R19）", () => {
     await waitFor(() => expect(document.querySelector(".multi-file.focused")?.getAttribute("data-path")).toBe("docs/start.md"));
     expect(selectedNames()).toHaveLength(3);
     await fireEvent.click(next);
-    await waitFor(() => expect(next.disabled).toBe(true));
-    expect(next.title).toBe("已经是最后一个选中文件");
+    await waitFor(() => expect(next.getAttribute("aria-disabled")).toBe("true"));
+    expect(document.getElementById(next.getAttribute("aria-describedby") ?? "")?.textContent).toBe("已经是最后一个选中文件");
   });
 
   it("刷新后按 path+side 收敛，提交后清理，只剩一个时回到单选", async () => {
@@ -4145,11 +4147,18 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     await fireEvent.click(screen.getByRole("checkbox", { name: "取消暂存 docs/b.md" }));
     expect(onUnstage).toHaveBeenCalledWith("docs/b.md");
 
-    // 写锁忙态：全部复选框禁用并提示 BUSY_REASON
+    // 写锁忙态：禁用态延迟 300ms 呈现（ADR-U1），短暂忙碌不闪；期间的点击被拦下并说明原因
     onStage.mockClear();
     onStageAll.mockClear();
+    toasts.clear();
     await view.rerender(props(mixedFiles, true));
-    expect(stageAllBtn().disabled).toBe(true);
+    expect(stageAllBtn().disabled).toBe(false);
+    await fireEvent.click(stageAllBtn());
+    expect(onStageAll).not.toHaveBeenCalled();
+    expect(toasts.items.map((item) => item.message)).toContain("正在读取或写入，稍后再试");
+    toasts.clear();
+    // 超过 300ms 后全部复选框禁用并提示 BUSY_REASON
+    await waitFor(() => expect(stageAllBtn().disabled).toBe(true), { timeout: 1000 });
     expect(stageAllBtn().title).toContain("正在读取或写入");
     const busyRowCheck = screen.getByRole("checkbox", { name: "暂存 src/a.ts" }) as HTMLButtonElement;
     expect(busyRowCheck.disabled).toBe(true);

@@ -1,8 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { describe, expect, it, vi } from "vitest";
 import FileList from "../src/lib/components/FileList.svelte";
-import type { FileChange, FileSelection } from "../src/lib/types";
+import { StageQueue, type StageKind } from "../src/lib/stage-queue.svelte";
+import { ToastStore } from "../src/lib/toasts.svelte";
+import type { FileChange, FileSelection, StatusSnapshot } from "../src/lib/types";
 
 function makeFile(overrides: Partial<FileChange> & { path: string }): FileChange {
   return {
@@ -307,5 +309,168 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
     }
+  });
+});
+
+describe("FileList 暂存队列：乐观勾选、行位置稳定与按键提示（R15 / R18）", () => {
+  function files(stagedPaths: readonly string[], all: readonly string[]): FileChange[] {
+    return all.map((path) =>
+      stagedPaths.includes(path) ? makeFile({ path, staged: "modified" }) : makeFile({ path, unstaged: "modified" }),
+    );
+  }
+
+  /** 真实队列 + 可控 run：写入完成前列表应保持冻结并显示乐观勾选。 */
+  function setup(paths: string[]) {
+    const staged = new Set<string>();
+    let generation = 1;
+    const calls: { kind: StageKind; paths: string[]; resolve: () => void }[] = [];
+    const queue = new StageQueue({
+      generation: () => generation,
+      onSnapshot: () => {},
+      run: (kind, list) =>
+        new Promise<StatusSnapshot>((resolve) => {
+          calls.push({
+            kind,
+            paths: list,
+            resolve: () => {
+              for (const path of list) {
+                if (kind === "stage") staged.add(path);
+                else staged.delete(path);
+              }
+              generation += 1;
+              resolve({ generation, branch: {} as StatusSnapshot["branch"], files: [] });
+            },
+          });
+        }),
+      toasts: new ToastStore(),
+    });
+    const onStage = vi.fn((path: string) => void queue.stage([path]));
+    const onUnstage = vi.fn((path: string) => void queue.unstage([path]));
+    const view = render(FileList, {
+      props: {
+        files: files([], paths),
+        selected: null,
+        query: "",
+        // 队列执行期间外壳把写锁标为 stage：暂存类控件仍可点（入队），其他写操作被锁
+        disabled: false,
+        onQuery: vi.fn(),
+        onSelect: vi.fn(),
+        onStage,
+        onUnstage,
+        stageQueue: queue,
+      },
+    });
+    return { queue, staged, calls, onStage, onUnstage, view, current: () => [...staged] };
+  }
+
+  const order = () => [...document.querySelectorAll<HTMLElement>(".file-row")].map((row) => row.getAttribute("aria-label"));
+
+  it("快速连续勾选 10 个文件：写锁中仍可勾选，复选框立即显示已暂存，最终全部暂存", async () => {
+    const paths = Array.from({ length: 10 }, (_, index) => `src/f-${index}.ts`);
+    const { queue, staged, calls, view } = setup(paths);
+    for (const path of paths) {
+      await fireEvent.click(screen.getByRole("checkbox", { name: `暂存 ${path}` }));
+      // 第一次点击后外壳进入写锁（pending = stage），后续点击仍进入队列
+      await view.rerender({ disabled: true });
+    }
+    expect(queue.size).toBe(10);
+    for (const path of paths) {
+      const check = screen.getByRole("checkbox", { name: `取消暂存 ${path}` });
+      expect(check.getAttribute("aria-checked")).toBe("true");
+      expect(check.getAttribute("aria-busy")).toBe("true");
+      expect((check as HTMLButtonElement).disabled).toBe(false);
+    }
+    // 冻结：仍在「未暂存的改动」分组、顺序不变
+    expect(screen.getByRole("button", { name: "未暂存的改动（10）" })).toBeTruthy();
+    expect(document.querySelector("[data-stage-bar]")?.getAttribute("data-stage-queue")).toBe("busy");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 10/10");
+
+    while (queue.busy) {
+      await Promise.resolve();
+      const next = calls.find((call) => !call.paths.every((path) => staged.has(path)));
+      next?.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(staged.size).toBe(10);
+    expect(calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it("队列非空时冻结分组成员与顺序，清空后一次性应用最终快照并带位移过渡", async () => {
+    const paths = ["a.ts", "b.ts", "c.ts"];
+    const { queue, calls, view } = setup(paths);
+    expect(order()).toEqual(paths);
+
+    await fireEvent.click(screen.getByRole("checkbox", { name: "暂存 b.ts" }));
+    // 快照到达（b.ts 已暂存），但队列还没清空：列表不重排
+    await view.rerender({ files: files(["b.ts"], paths) });
+    await fireEvent.click(screen.getByRole("checkbox", { name: "暂存 a.ts" }));
+    expect(order()).toEqual(paths);
+    expect(screen.getByRole("button", { name: "未暂存的改动（3）" })).toBeTruthy();
+    expect(document.querySelector(".virtual-space")?.hasAttribute("data-frozen")).toBe(true);
+
+    const bRow = screen.getByRole("option", { name: "b.ts" });
+    calls[0].resolve();
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    calls[1].resolve();
+    await view.rerender({ files: files(["a.ts", "b.ts"], paths) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await tick();
+    expect(queue.busy).toBe(false);
+    expect(document.querySelector(".virtual-space")?.hasAttribute("data-frozen")).toBe(false);
+    expect(document.querySelector(".virtual-space")?.classList.contains("settling")).toBe(true);
+    expect(order()).toEqual(["c.ts", "a.ts", "b.ts"]);
+    expect(screen.getByRole("button", { name: "已暂存（2）" })).toBeTruthy();
+    // 同一路径的行沿用同一元素，位置变化才能有位移过渡
+    expect(screen.getByRole("option", { name: "b.ts" })).toBe(bRow);
+    await waitFor(() => expect(document.querySelector(".virtual-space")?.classList.contains("settling")).toBe(false));
+  });
+
+  it("写锁由其他写操作持有时，暂存点击被拦下并说明原因；队列忙碌时不拦", async () => {
+    const onStage = vi.fn();
+    const onBlocked = vi.fn();
+    const view = render(FileList, {
+      props: {
+        files: files([], ["a.ts"]),
+        selected: null,
+        query: "",
+        disabled: false,
+        onQuery: vi.fn(),
+        onSelect: vi.fn(),
+        onStage,
+        onUnstage: vi.fn(),
+        onBlocked,
+      },
+    });
+    await view.rerender({ disabled: true });
+    const check = screen.getByRole("checkbox", { name: "暂存 a.ts" }) as HTMLButtonElement;
+    expect(check.disabled).toBe(false);
+    await fireEvent.click(check);
+    expect(onStage).not.toHaveBeenCalled();
+    expect(onBlocked).toHaveBeenCalledTimes(1);
+    // 外壳显式放行暂存（例如写锁只来自后台读取）
+    await view.rerender({ stageDisabled: false });
+    await fireEvent.click(check);
+    expect(onStage).toHaveBeenCalledWith("a.ts");
+  });
+
+  it("按键提示用 Kbd 渲染：改动列表的空格暂存、多选条的 Esc 退出", async () => {
+    renderList({
+      query: "a",
+      selected: { path: "src/app.ts", side: "unstaged" } as FileSelection,
+      selectedSet: [
+        { path: "src/app.ts", side: "unstaged" },
+        { path: "docs/added.md", side: "staged" },
+      ],
+    });
+    const stageKeys = document.querySelector("[data-stage-keys]");
+    expect(stageKeys?.querySelector(".kbd-combo kbd")?.textContent).toBe("Space");
+    const batchKeys = document.querySelector("[data-batch-keys]");
+    expect(batchKeys?.querySelector(".kbd-combo kbd")?.textContent).toBe("Esc");
+    // 行内按钮与退出按钮的提示文字不再手写按键
+    for (const button of document.querySelectorAll<HTMLButtonElement>(".row-action, .file-batch-exit")) {
+      expect(button.title).not.toMatch(/（(空格|Esc)）/);
+    }
+    expect(screen.getByRole("button", { name: "清除搜索" }).tagName).toBe("BUTTON");
   });
 });

@@ -7708,16 +7708,63 @@ fn report_chunk_probes(label: &str, total: u64, probes: &[ChunkProbe]) {
             .filter(|call| call.starts_with("log"))
             .filter_map(|call| call.split_whitespace().find(|arg| arg.starts_with("--skip=")))
             .collect();
+        let commands: Vec<&str> =
+            probe.git_calls.iter().filter_map(|call| call.split_whitespace().next()).collect();
         eprintln!(
-            "[{label}] chunk#{index} cursor={} commits={} elapsed_ms={:.1} git_calls={} rev_list_count={} log_skip={:?}",
+            "[{label}] chunk#{index} cursor={} commits={} elapsed_ms={:.1} git_calls={} rev_list_count={} log_skip={:?} commands={:?}",
             probe.cursor,
             probe.commits,
             probe.elapsed.as_secs_f64() * 1000.0,
             probe.git_calls.len(),
             counts,
             logs,
+            commands,
         );
     }
+}
+
+/// 本块里完整列出区间的 `rev-list`（不含 `--count`）次数。
+fn range_listings(probe: &ChunkProbe) -> usize {
+    probe.git_calls.iter().filter(|call| call.starts_with("rev-list") && !call.contains("--count")).count()
+}
+
+/// 分块线性化的结构断言：任何一块都不再 `rev-list --count` 全区间、不再 `log --skip` 定位；
+/// 区间只在 `listed_at` 列出的那些块里完整列出一次，其余块命中 agent 的 spool、只为本块取元数据。
+fn assert_chunks_are_linear(label: &str, probes: &[ChunkProbe], listed_at: &[usize]) {
+    for (index, probe) in probes.iter().enumerate() {
+        let calls = &probe.git_calls;
+        assert!(
+            !calls.iter().any(|call| call.starts_with("rev-list") && call.contains("--count")),
+            "[{label}] chunk#{index} 不应再对全区间 rev-list --count：{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains("--skip=")),
+            "[{label}] chunk#{index} 不应再用 log --skip 定位游标：{calls:?}"
+        );
+        let expected = usize::from(listed_at.contains(&index));
+        assert_eq!(range_listings(probe), expected, "[{label}] chunk#{index} 列出区间的次数：{calls:?}");
+        if probe.commits > 0 {
+            assert!(
+                calls.iter().any(|call| call.starts_with("log") && call.contains("--stdin")),
+                "[{label}] chunk#{index} 应只为本块的 oid 取元数据：{calls:?}"
+            );
+        }
+    }
+}
+
+fn changelog_trace_agent(fixture: &Fixture) -> (Agent, PathBuf) {
+    let trace = base_of(fixture).join("git-trace.log");
+    let trace_text = trace.to_str().unwrap().to_string();
+    let agent = Agent::start_with(
+        &fixture.state,
+        &fixture.config,
+        &[("TWIGLANE_AGENT_DISABLE_WATCH", "1"), ("GIT_TRACE", trace_text.as_str())],
+    );
+    (agent, trace)
+}
+
+fn chunk_oids(commits: &[Value]) -> Vec<String> {
+    commits.iter().map(|commit| commit["oid"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
@@ -7725,18 +7772,14 @@ fn changelog_chunks_are_contiguous_across_three_chunks_and_report_their_cost() {
     let fixture = Fixture::new("t14-changelog");
     fixture.init();
     fast_import_commits(&fixture, 4_500);
-    let trace = base_of(&fixture).join("git-trace.log");
-    let trace_text = trace.to_str().unwrap().to_string();
-    let mut agent = Agent::start_with(
-        &fixture.state,
-        &fixture.config,
-        &[("TWIGLANE_AGENT_DISABLE_WATCH", "1"), ("GIT_TRACE", trace_text.as_str())],
-    );
+    let (mut agent, trace) = changelog_trace_agent(&fixture);
     let repo = fixture.repo_str();
     open(&mut agent, &repo);
 
     let (commits, probes, first) = pull_changelog_chunks(&mut agent, &repo, "main", &trace);
     report_chunk_probes("4500", 4_500, &probes);
+    // 线性化：只有首块列出区间，之后每块的成本与游标位置无关。
+    assert_chunks_are_linear("4500", &probes, &[0]);
     assert_eq!(first["total"], json!(4_500));
     assert_eq!(first["headOid"], json!(rev(&fixture, "main")));
     assert_eq!(first["baseOid"], json!(null));
@@ -7785,8 +7828,10 @@ fn changelog_chunks_are_contiguous_across_three_chunks_and_report_their_cost() {
 }
 
 /// 规模测量（不进常规测试）：`cargo test --manifest-path remote-agent/v2/Cargo.toml --release
-/// changelog_chunk_cost_grows -- --ignored --nocapture`。逐块输出耗时与 git 调用，用来判断总耗时
-/// 是否随提交数近似平方增长（每块都重新 `rev-list --count` 全区间并 `--skip` 到游标）。
+/// changelog_chunk_cost_grows -- --ignored --nocapture`。逐块输出耗时与 git 调用。改用 spool 之前每块都
+/// 重新 `rev-list --count` 全区间并 `--skip` 到游标，总耗时近似随提交数平方增长（10 万提交约 46.9 s）；
+/// 现在断言只有首块列出区间，并打印首块之后前、后各五块的平均耗时，用来确认各块耗时基本持平。
+/// 耗时只打印不断言，避免机器负载造成误报。
 #[test]
 #[ignore]
 fn changelog_chunk_cost_grows_with_the_cursor_at_scale() {
@@ -7794,13 +7839,7 @@ fn changelog_chunk_cost_grows_with_the_cursor_at_scale() {
         let fixture = Fixture::new("t14-changelog-scale");
         fixture.init();
         fast_import_commits(&fixture, count);
-        let trace = base_of(&fixture).join("git-trace.log");
-        let trace_text = trace.to_str().unwrap().to_string();
-        let mut agent = Agent::start_with(
-            &fixture.state,
-            &fixture.config,
-            &[("TWIGLANE_AGENT_DISABLE_WATCH", "1"), ("GIT_TRACE", trace_text.as_str())],
-        );
+        let (mut agent, trace) = changelog_trace_agent(&fixture);
         let repo = fixture.repo_str();
         open(&mut agent, &repo);
         let started = Instant::now();
@@ -7808,8 +7847,191 @@ fn changelog_chunk_cost_grows_with_the_cursor_at_scale() {
         let total = started.elapsed();
         assert_eq!(commits.len(), count);
         report_chunk_probes(&count.to_string(), count as u64, &probes);
-        eprintln!("[{count}] all chunks elapsed_ms={:.1}", total.as_secs_f64() * 1000.0);
+        assert_chunks_are_linear(&count.to_string(), &probes, &[0]);
+        let mean_ms = |probes: &[ChunkProbe]| {
+            probes.iter().map(|probe| probe.elapsed.as_secs_f64() * 1000.0).sum::<f64>() / probes.len().max(1) as f64
+        };
+        let rest = &probes[1..];
+        let window = rest.len().min(5);
+        eprintln!(
+            "[{count}] all chunks elapsed_ms={:.1} first_ms={:.1} early_mean_ms={:.1} late_mean_ms={:.1}",
+            total.as_secs_f64() * 1000.0,
+            probes[0].elapsed.as_secs_f64() * 1000.0,
+            mean_ms(&rest[..window]),
+            mean_ms(&rest[rest.len() - window..]),
+        );
     }
+}
+
+/// 按指定方式拉取一次完整导出：`pin_oid` 为真时与新桌面端一样从第二块起传首块固定的 oid，
+/// 为假时模拟只会反复传引用名的旧桌面端。从 `start` 游标开始，最多拉 `max_chunks` 块。
+#[allow(clippy::too_many_arguments)]
+fn pull_chunks_as(
+    agent: &mut Agent,
+    repo: &str,
+    head: &str,
+    pin_oid: bool,
+    include_merges: bool,
+    limit: u64,
+    start: u64,
+    max_chunks: usize,
+    trace: &Path,
+    tag: &str,
+) -> (Vec<Value>, Vec<ChunkProbe>, Value) {
+    let mut seen = std::fs::read_to_string(trace).map(|text| text.len()).unwrap_or(0);
+    let mut commits = Vec::new();
+    let mut probes = Vec::new();
+    let mut cursor = start;
+    let mut head_ref = head.to_string();
+    let mut first: Option<Value> = None;
+    for index in 0..max_chunks {
+        let started = Instant::now();
+        let chunk = agent.ok(&format!("{tag}-{index}"), "changelogChunk", json!({
+            "repo": repo, "head": head_ref, "cursor": cursor, "limit": limit, "includeMerges": include_merges,
+        }))["changelogChunk"]
+            .clone();
+        let elapsed = started.elapsed();
+        assert_eq!(chunk["cursor"], json!(cursor), "[{tag}] 块的游标必须等于请求的游标");
+        let items = chunk["commits"].as_array().unwrap().clone();
+        assert!(items.len() as u64 <= limit, "[{tag}] limit 生效");
+        match &first {
+            Some(first) => {
+                assert_eq!(chunk["headOid"], first["headOid"], "[{tag}] 分块之间端点固定");
+                assert_eq!(chunk["total"], first["total"], "[{tag}] 分块之间总数一致");
+            }
+            None => {
+                if pin_oid {
+                    head_ref = chunk["headOid"].as_str().unwrap().to_string();
+                }
+                first = Some(chunk.clone());
+            }
+        }
+        probes.push(ChunkProbe { cursor, commits: items.len(), elapsed, git_calls: traced_git_calls(trace, &mut seen) });
+        commits.extend(items);
+        match chunk["nextCursor"].as_u64() {
+            Some(next) => {
+                assert_eq!(next, cursor + probes.last().unwrap().commits as u64, "[{tag}] nextCursor 紧接本块");
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    (commits, probes, first.unwrap())
+}
+
+/// 分块线性化之后的协议齐平：新旧桌面端的拉取方式、中途放弃再重来、同一游标重试、
+/// spool 缺失（导出已结束或 agent 重启）、含与不含合并提交交替进行、导出中途分支前移，
+/// 结果都与 `git rev-list` 逐条一致，且任何一块都不再 `rev-list --count` / `log --skip`。
+#[test]
+fn changelog_chunks_stay_exact_when_the_agent_spool_is_reused_rebuilt_or_keyed_apart() {
+    let fixture = Fixture::new("t14-changelog-spool");
+    fixture.init();
+    fast_import_commits(&fixture, 30);
+    // 一个合并提交：含与不含合并提交是两个不同的区间。
+    git(&fixture.repo, &fixture.config, &["checkout", "-q", "-b", "side", "main~3"]);
+    fixture.write("side.txt", "side\n");
+    fixture.commit_all("feat: side work");
+    git(&fixture.repo, &fixture.config, &["checkout", "-q", "main"]);
+    git(&fixture.repo, &fixture.config, &["merge", "--no-ff", "-q", "-m", "merge side", "side"]);
+    let list = |args: &[&str]| -> Vec<String> {
+        git(&fixture.repo, &fixture.config, args).lines().map(str::to_string).collect()
+    };
+    let no_merges = list(&["rev-list", "--no-merges", "main"]);
+    let with_merges = list(&["rev-list", "main"]);
+    assert_eq!(no_merges.len(), 31);
+    assert_eq!(with_merges.len(), 32);
+    let head_oid = rev(&fixture, "main");
+
+    let (mut agent, trace) = changelog_trace_agent(&fixture);
+    let repo = fixture.repo_str();
+    open(&mut agent, &repo);
+
+    // 新桌面端：第二块起传 oid。只有首块列出区间，结果与本地顺序一致。
+    let (commits, probes, first) = pull_chunks_as(&mut agent, &repo, "main", true, false, 7, 0, 100, &trace, "new");
+    report_chunk_probes("spool-new", 31, &probes);
+    assert_eq!(first["total"], json!(31));
+    assert_eq!(first["headOid"], json!(head_oid));
+    assert_eq!(probes.len(), 5);
+    assert_eq!(chunk_oids(&commits), no_merges);
+    assert_chunks_are_linear("spool-new", &probes, &[0]);
+
+    // 旧桌面端：每块都传引用名。上一轮最后一块已释放 spool，所以首块重新列出一次，
+    // 之后每块先 rev-parse 引用名再命中同一个 spool。
+    let (commits, probes, _) = pull_chunks_as(&mut agent, &repo, "main", false, false, 7, 0, 100, &trace, "old");
+    report_chunk_probes("spool-old", 31, &probes);
+    assert_eq!(chunk_oids(&commits), no_merges);
+    assert_chunks_are_linear("spool-old", &probes, &[0]);
+
+    // 含合并提交与不含合并提交交替推进：各自只在自己的首块列出一次，互不串用。
+    let mut seen = std::fs::read_to_string(&trace).unwrap().len();
+    let mut cursors = [Some(0u64), Some(0u64)];
+    let mut merged: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
+    let mut listings = [Vec::new(), Vec::new()];
+    let mut step = 0;
+    while cursors.iter().any(Option::is_some) {
+        for (slot, include_merges) in [(0usize, true), (1usize, false)] {
+            let Some(cursor) = cursors[slot] else { continue };
+            let head = if cursor == 0 { json!("main") } else { json!(head_oid) };
+            let chunk = agent.ok(&format!("mix-{step}"), "changelogChunk", json!({
+                "repo": repo, "head": head, "cursor": cursor, "limit": 6, "includeMerges": include_merges,
+            }))["changelogChunk"]
+                .clone();
+            step += 1;
+            let calls = traced_git_calls(&trace, &mut seen);
+            let probe = ChunkProbe { cursor, commits: 0, elapsed: Duration::ZERO, git_calls: calls };
+            assert!(!probe.git_calls.iter().any(|call| call.contains("--skip=") || call.contains("--count")), "{:?}", probe.git_calls);
+            listings[slot].push(range_listings(&probe));
+            merged[slot].extend(chunk["commits"].as_array().unwrap().iter().cloned());
+            cursors[slot] = chunk["nextCursor"].as_u64();
+            assert_eq!(chunk["total"], json!(if include_merges { 32 } else { 31 }));
+        }
+    }
+    assert_eq!(chunk_oids(&merged[0]), with_merges, "含合并提交的导出");
+    assert_eq!(chunk_oids(&merged[1]), no_merges, "不含合并提交的导出");
+    assert!(merged[0].iter().any(|commit| commit["subject"] == "merge side"));
+    for (slot, counts) in listings.iter().enumerate() {
+        assert_eq!(counts[0], 1, "slot {slot} 首块列出区间：{counts:?}");
+        assert!(counts[1..].iter().all(|count| *count == 0), "slot {slot} 之后都命中 spool：{counts:?}");
+    }
+
+    // 中途放弃（桌面端取消不通知 agent）再重新导出：留下的 spool 被直接复用，结果不变。
+    let (partial, probes, _) = pull_chunks_as(&mut agent, &repo, "main", true, false, 7, 0, 2, &trace, "abandon");
+    assert_eq!(chunk_oids(&partial), no_merges[..14]);
+    assert_chunks_are_linear("spool-abandon", &probes, &[0]);
+    // 同一游标重试两次：内容完全一致。
+    let (retry_a, _, _) = pull_chunks_as(&mut agent, &repo, &head_oid, true, false, 7, 7, 1, &trace, "retry-a");
+    let (retry_b, probes, _) = pull_chunks_as(&mut agent, &repo, &head_oid, true, false, 7, 7, 1, &trace, "retry-b");
+    assert_eq!(retry_a, retry_b);
+    assert_eq!(chunk_oids(&retry_b), no_merges[7..14]);
+    assert_chunks_are_linear("spool-retry", &probes, &[]);
+    let (commits, probes, _) = pull_chunks_as(&mut agent, &repo, "main", true, false, 7, 0, 100, &trace, "restart");
+    assert_eq!(chunk_oids(&commits), no_merges);
+    assert_chunks_are_linear("spool-restart", &probes, &[]);
+
+    // spool 已释放（上一轮发出了最后一块）时从中间游标续拉：重新列出一次，内容与总数不变。
+    let (tail, probes, middle) = pull_chunks_as(&mut agent, &repo, &head_oid, true, false, 7, 14, 1, &trace, "rebuild");
+    assert_eq!(middle["total"], json!(31));
+    assert_eq!(middle["nextCursor"], json!(21));
+    assert_eq!(chunk_oids(&tail), no_merges[14..21]);
+    assert_chunks_are_linear("spool-rebuild", &probes, &[0]);
+
+    // agent 重启（新进程没有任何 spool）后接着拉，同时分支已前移：端点是 oid，区间不变。
+    drop(agent);
+    fixture.write("later.txt", "later\n");
+    fixture.commit_all("feat: after the export started");
+    let (mut agent, trace) = changelog_trace_agent(&fixture);
+    open(&mut agent, &repo);
+    let (rest, probes, resumed) = pull_chunks_as(&mut agent, &repo, &head_oid, true, false, 7, 21, 100, &trace, "resume");
+    assert_eq!(resumed["total"], json!(31));
+    assert_eq!(resumed["headOid"], json!(head_oid));
+    assert_eq!(chunk_oids(&rest), no_merges[21..]);
+    assert_chunks_are_linear("spool-resume", &probes, &[0]);
+    // 按引用名重新开始的导出看到前移后的分支：另一个区间、另一个 spool。
+    let (fresh, probes, fresh_first) = pull_chunks_as(&mut agent, &repo, "main", true, false, 7, 0, 100, &trace, "moved");
+    assert_eq!(fresh_first["total"], json!(32));
+    assert_eq!(fresh_first["headOid"], json!(rev(&fixture, "main")));
+    assert_eq!(chunk_oids(&fresh), list(&["rev-list", "--no-merges", "main"]));
+    assert_chunks_are_linear("spool-moved", &probes, &[0]);
 }
 
 #[test]

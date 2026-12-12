@@ -198,7 +198,7 @@ impl ProcessRunner for RealRunner {
 
 pub const SSH_BATCH_COMMAND: &str = "ssh -o BatchMode=yes";
 
-fn apply_noninteractive(
+pub(crate) fn apply_noninteractive(
     command: &mut Command,
     extra_env: &[(std::ffi::OsString, std::ffi::OsString)],
 ) {

@@ -13,6 +13,9 @@ use crate::model::GitActivityKind;
 use crate::shutdown::Shutdown;
 
 pub const MAX_CONCURRENT_READS: usize = 2;
+/// 超大区间的流式长读（变更日志导出、区间文件分页）单独排队：一次只跑一个，
+/// 既不占普通读槽，也不持写锁，长时间运行时界面上的普通读取照常进行。
+pub const MAX_CONCURRENT_LONG_READS: usize = 1;
 
 const INTERNAL_REQUEST_BIT: u64 = 1 << 63;
 static INTERNAL_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -75,6 +78,7 @@ pub struct GitScheduler<R> {
     read_limit: Arc<Semaphore>,
     lanes: StdMutex<HashMap<String, Arc<RepoLane>>>,
     inflight: StdMutex<HashSet<u64>>,
+    long_read_limit: Arc<Semaphore>,
     shutdown: Arc<Shutdown>,
     timeout: Duration,
     output_limit: usize,
@@ -96,6 +100,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
             read_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
             lanes: StdMutex::new(HashMap::new()),
             inflight: StdMutex::new(HashSet::new()),
+            long_read_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_LONG_READS)),
             shutdown,
             timeout,
             output_limit,
@@ -107,6 +112,46 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     pub fn activity(&self) -> &ActivityLogStore {
         &self.activity
+    }
+
+    /// 应用关闭令牌：流式长读在关闭时同样终止子进程。
+    pub fn shutdown_token(&self) -> Arc<Shutdown> {
+        self.shutdown.clone()
+    }
+
+    /// 每个 Git 进程都带的环境变量（测试隔离配置、非交互设置等）。
+    pub fn extra_env(&self) -> &[(std::ffi::OsString, std::ffi::OsString)] {
+        &self.extra_env
+    }
+
+    /// 进入独立的长读通道（并发 1）。
+    ///
+    /// 不占 `MAX_CONCURRENT_READS` 的普通读槽、不持写锁，也不受 `cancel_reads` 影响；
+    /// 排队和运行期间可由任务自己的取消令牌（`cancel_job`）或应用关闭中止。
+    /// 返回的守卫在整个长任务期间持有：流式读取函数要求出示它，避免嵌套再次排队造成死锁。
+    pub async fn long_read(
+        &self,
+        request_id: u64,
+        cancel: &Shutdown,
+    ) -> Result<LongReadGuard<'_>, AppError> {
+        if self.shutdown.is_cancelled() {
+            return Err(AppError::new("cancelled", "读取调度已关闭。"));
+        }
+        if cancel.is_cancelled() {
+            return Err(AppError::new("cancelled", "任务已取消。"));
+        }
+        let request = RequestGuard::enter(&self.inflight, request_id)?;
+        let permit = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return Err(AppError::new("cancelled", "读取调度已关闭。")),
+            _ = cancel.cancelled() => return Err(AppError::new("cancelled", "任务已取消。")),
+            permit = self.long_read_limit.clone().acquire_owned() => permit
+                .map_err(|_| AppError::new("cancelled", "读取调度已关闭。"))?,
+        };
+        Ok(LongReadGuard {
+            _permit: permit,
+            _request: request,
+        })
     }
 
     pub fn cancel_reads(&self) {
@@ -427,6 +472,12 @@ impl<R: ProcessRunner> GitScheduler<R> {
     }
 }
 
+/// 长读通道的占用凭证：持有期间同一进程内的其他长读排队等待。
+pub struct LongReadGuard<'a> {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _request: RequestGuard<'a>,
+}
+
 pub struct WriteGuard<'a, R: ProcessRunner> {
     scheduler: &'a GitScheduler<R>,
     lane: Arc<RepoLane>,
@@ -574,6 +625,14 @@ impl Drop for RequestGuard<'_> {
         if let Ok(mut guard) = self.inflight.lock() {
             guard.remove(&self.id);
         }
+    }
+}
+
+/// 把运行器错误翻译为界面可读的错误（流式读取与缓冲读取共用同一套文案）。
+pub(crate) fn runner_error(error: RunnerError) -> AppError {
+    match map_runner(Err(error)) {
+        Err(error) => error,
+        Ok(_) => unreachable!("runner errors never map to output"),
     }
 }
 

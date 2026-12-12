@@ -1241,6 +1241,15 @@ describe("核心 Git 短板补齐与体验增强（R1–R12）本地 IPC 参数�
     expect(invoke).toHaveBeenLastCalledWith("git_config_set", {
       path: "/repo", scope: "local", key: "user.email", value: "dev@example.com", generation: 5, requestId: 27,
     });
+    // 路径不存在时用户确认「仍然保存」：只在显式要求时才带 allowMissingPath
+    await api.gitConfigSet("/repo", "local", "core.hooksPath", "missing-hooks", 5, 27, true);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_set", {
+      path: "/repo", scope: "local", key: "core.hooksPath", value: "missing-hooks", allowMissingPath: true, generation: 5, requestId: 27,
+    });
+    await api.gitConfigSet(null, "global", "core.hooksPath", "~/hooks", null, 27, false);
+    expect(invoke).toHaveBeenLastCalledWith("git_config_set", {
+      scope: "global", key: "core.hooksPath", value: "~/hooks", requestId: 27,
+    });
     await api.gitConfigUnset("/repo", "local", "user.email", 5, 28);
     expect(invoke).toHaveBeenLastCalledWith("git_config_unset", {
       path: "/repo", scope: "local", key: "user.email", generation: 5, requestId: 28,
@@ -1569,7 +1578,22 @@ describe("标签、配置、外部工具补强与放弃备份：IPC 契约", () 
       const exportCall = invoke.mock.calls.find(([command]) => command === "tag_changelog_export");
       expect(exportCall?.[1]).toMatchObject({ path: key, head, jobId: "job-r", remoteSessionId: "session-a", target: { kind: "clipboard" } });
 
-      for (const local of ["tag_verify", "compare_files_page", "ignore_file_read"]) {
+      // 远端 gitConfigSet 预写拒绝 config_path_missing：确定失败、如实透出，不归为 write_pending，后续写入不被挡住
+      responses.push({ code: "config_path_missing", message: "core.hooksPath 指向的路径不存在：missing-hooks。可以确认后仍然保存。" });
+      await expect(api.gitConfigSet(key, "local", "core.hooksPath", "missing-hooks", repository.generation, 6))
+        .rejects.toMatchObject({ code: "config_path_missing" });
+      expect(calls.at(-1)).toMatchObject({ op: "gitConfigSet", fields: { scope: "local", key: "core.hooksPath", value: "missing-hooks" } });
+      expect((calls.at(-1)?.fields as Record<string, unknown>)).not.toHaveProperty("allowMissingPath");
+
+      // 远端「仍然保存」：allowMissingPath 透传给 agent 的 gitConfigSet
+      responses.push({ code: "remote_unsupported", message: "当前远端组件不支持这项操作，没有执行。请更新远端组件后重试。" });
+      await expect(api.gitConfigSet(key, "local", "core.hooksPath", "missing-hooks", repository.generation, 6, true))
+        .rejects.toMatchObject({ code: "remote_unsupported" });
+      expect(calls.at(-1)).toMatchObject({
+        op: "gitConfigSet", fields: { scope: "local", key: "core.hooksPath", value: "missing-hooks", allowMissingPath: true },
+      });
+
+      for (const local of ["tag_verify", "compare_files_page", "ignore_file_read", "git_config_set"]) {
         expect(invoke.mock.calls.some(([command]) => command === local)).toBe(false);
       }
     } finally {

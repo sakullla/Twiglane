@@ -3988,12 +3988,14 @@ impl Context {
                 let scope: GitConfigScope = deserialize_field(fields, "scope")?;
                 let key = string_field(fields, "key")?;
                 let value = optional_text_field(fields, "value")?.unwrap_or_default();
-                let snapshot = config::git_config_set(
+                let allow_missing_path = bool_field(fields, "allowMissingPath");
+                let snapshot = config::git_config_set_with_options(
                     backend,
                     Some(path),
                     scope,
                     &key,
                     &value,
+                    allow_missing_path,
                     Some(generation),
                     request_id,
                 )

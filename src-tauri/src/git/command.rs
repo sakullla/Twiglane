@@ -768,27 +768,54 @@ pub fn pull_rebase_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsSt
     (git.to_path_buf(), args)
 }
 
-/// 严格匹配 R8 白名单 8 个配置项的正则表达式：从源头避免 `git config` 输出 `credential.*` 或含凭据的远程 URL。
-#[allow(dead_code)]
-pub const GIT_CONFIG_WHITELIST_REGEX: &str =
-    r"^(user\.(name|email|signingkey)|commit\.(gpgsign|template)|gpg\.format|core\.autocrlf|pull\.rebase)$";
+/// 无仓库读取配置时使用的 `--git-dir`：指向不存在的目录，Git 会按「不在仓库中」处理，
+/// 只读 system 与 global（并照常遵守 `GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL`），
+/// 不受进程当前目录是否位于某个仓库影响。
+fn no_repository_git_dir() -> OsString {
+    let mut arg = OsString::from("--git-dir=");
+    arg.push(
+        std::env::temp_dir()
+            .join("twiglane-no-repository.nonexistent")
+            .as_os_str(),
+    );
+    arg
+}
 
-/// 读取白名单 Git 配置项及作用域来源。无仓库时显式限定 `--global`，不依赖进程当前目录。
-#[allow(dead_code)]
-pub fn git_config_list_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec<OsString>) {
-    let mut args = match root {
+fn config_read_prefix(root: Option<&Path>) -> Vec<OsString> {
+    match root {
         Some(root) => repo_prefix(root, true),
-        None => Vec::new(),
-    };
-    args.push(OsString::from("config"));
-    if root.is_none() {
-        args.push(OsString::from("--global"));
+        None => vec![no_repository_git_dir()],
     }
+}
+
+/// 读取白名单 Git 配置项及作用域、来源文件。调用方传入严格锚定的白名单正则（`config::config_whitelist_regex`），
+/// 从源头避免输出 `credential.*` 或含凭据的远程 URL。无仓库时只读 system 与 global。
+pub fn git_config_list_command(
+    git: &Path,
+    root: Option<&Path>,
+    whitelist_regex: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = config_read_prefix(root);
     args.extend([
+        OsString::from("config"),
         OsString::from("--show-scope"),
+        OsString::from("--show-origin"),
         OsString::from("--null"),
         OsString::from("--get-regexp"),
-        OsString::from(GIT_CONFIG_WHITELIST_REGEX),
+        OsString::from(whitelist_regex),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R8：只读全量配置（所有作用域、来源）；结果由调用方逐项脱敏后才返回界面。
+pub fn git_config_list_all_command(git: &Path, root: Option<&Path>) -> (PathBuf, Vec<OsString>) {
+    let mut args = config_read_prefix(root);
+    args.extend([
+        OsString::from("config"),
+        OsString::from("--list"),
+        OsString::from("--show-scope"),
+        OsString::from("--show-origin"),
+        OsString::from("--null"),
     ]);
     (git.to_path_buf(), args)
 }
@@ -835,6 +862,34 @@ pub fn git_config_unset_command(
         OsString::from("--unset-all"),
         OsString::from("--"),
         OsString::from(key),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R10：列出被忽略规则命中、但仍被跟踪的文件（NUL 分隔，调用方流式读取）。
+pub fn ignored_tracked_files_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("ls-files"),
+        OsString::from("-z"),
+        OsString::from("--cached"),
+        OsString::from("--ignored"),
+        OsString::from("--exclude-standard"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+/// R10：取消跟踪（只从索引移除，保留工作区文件）。路径经 stdin 以 NUL 分隔传入，避免参数过长；
+/// 全局 `--literal-pathspecs` 让路径按字面匹配。不加 `-q`：Git 逐条输出 `rm '<path>'` 供核对。
+pub fn untrack_paths_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("rm"),
+        OsString::from("--cached"),
+        OsString::from("-r"),
+        OsString::from("--ignore-unmatch"),
+        OsString::from("--pathspec-from-file=-"),
+        OsString::from("--pathspec-file-nul"),
     ]);
     (git.to_path_buf(), args)
 }
@@ -3515,16 +3570,30 @@ mod tests {
     fn git_config_and_commit_template_commands_use_parameter_arrays() {
         let git = Path::new("git");
         let root = Path::new("/repo");
-        let global_only = git_config_list_command(git, None).1;
-        assert_eq!(global_only[0], "config");
-        assert_eq!(global_only[1], "--global");
+        let global_only = git_config_list_command(git, None, "^(user\\.name)$").1;
+        assert!(global_only[0].to_string_lossy().starts_with("--git-dir="));
+        assert_eq!(global_only[1], "config");
+        assert!(!global_only.iter().any(|arg| arg == "--global" || arg == "-C"));
         assert!(global_only.iter().any(|arg| arg == "--show-scope"));
+        assert!(global_only.iter().any(|arg| arg == "--show-origin"));
         assert!(global_only.iter().any(|arg| arg == "--null"));
-        assert!(global_only.iter().any(|arg| arg == "--get-regexp"));
+        assert!(global_only
+            .windows(2)
+            .any(|w| w[0] == "--get-regexp" && w[1] == "^(user\\.name)$"));
 
-        let repo_list = git_config_list_command(git, Some(root)).1;
+        let repo_list = git_config_list_command(git, Some(root), "^(user\\.name)$").1;
         assert!(repo_list.windows(2).any(|w| w[0] == "-C" && w[1] == "/repo"));
         assert!(!repo_list.iter().any(|arg| arg == "--global"));
+        assert!(!repo_list.iter().any(|arg| arg.to_string_lossy().starts_with("--git-dir")));
+
+        let all = git_config_list_all_command(git, Some(root)).1;
+        assert!(all.windows(5).any(|w| w[0] == "config"
+            && w[1] == "--list"
+            && w[2] == "--show-scope"
+            && w[3] == "--show-origin"
+            && w[4] == "--null"));
+        let all_global = git_config_list_all_command(git, None).1;
+        assert!(all_global[0].to_string_lossy().starts_with("--git-dir="));
 
         let set_local = git_config_set_command(git, Some(root), false, "user.name", "Ada").1;
         assert!(set_local.windows(6).any(|w| {
@@ -3541,6 +3610,22 @@ mod tests {
             unset_global,
             ["config", "--global", "--unset-all", "--", "user.email"]
         );
+
+        let ignored = ignored_tracked_files_command(git, root).1;
+        assert!(ignored.windows(5).any(|w| w[0] == "ls-files"
+            && w[1] == "-z"
+            && w[2] == "--cached"
+            && w[3] == "--ignored"
+            && w[4] == "--exclude-standard"));
+        let untrack = untrack_paths_command(git, root).1;
+        assert!(untrack.iter().any(|arg| arg == "--literal-pathspecs"));
+        assert!(untrack.windows(6).any(|w| w[0] == "rm"
+            && w[1] == "--cached"
+            && w[2] == "-r"
+            && w[3] == "--ignore-unmatch"
+            && w[4] == "--pathspec-from-file=-"
+            && w[5] == "--pathspec-file-nul"));
+        assert!(!untrack.iter().any(|arg| arg == "--" || arg == "-f" || arg == "--force"));
 
         let tpl = commit_template_command(git, root).1;
         assert!(tpl

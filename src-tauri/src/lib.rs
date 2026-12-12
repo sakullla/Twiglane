@@ -3948,7 +3948,7 @@ async fn git_config_list(
         .await
 }
 
-/// R8：写入严格白名单内的 Git 配置项。
+/// R8：写入严格白名单内的 Git 配置项。`allowMissingPath` 为 true 时跳过路径存在性检查（「仍然保存」）。
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
 async fn git_config_set(
@@ -3957,15 +3957,17 @@ async fn git_config_set(
     scope: crate::model::GitConfigScope,
     key: String,
     value: String,
+    allow_missing_path: Option<bool>,
     generation: Option<u64>,
     request_id: u64,
 ) -> Result<crate::model::GitConfigSnapshot, AppError> {
-    crate::git::config::git_config_set(
+    crate::git::config::git_config_set_with_options(
         state.inner(),
         path.as_deref(),
         scope,
         &key,
         &value,
+        allow_missing_path.unwrap_or(false),
         generation,
         request_id,
     )

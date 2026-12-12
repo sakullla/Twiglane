@@ -732,6 +732,17 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "clean_empty",
   "clean_conflicted",
   "clean_nothing",
+  // R8–R10 预写拒绝码（配置校验、忽略规则哈希冲突、取消跟踪参数）：均在写入前整体拒绝，确定未生效。
+  "config_path_missing",
+  "config_value_invalid",
+  "config_secret",
+  "file_changed",
+  "ignore_file_invalid",
+  "ignore_file_too_large",
+  "ignore_file_unsupported",
+  "untrack_empty",
+  "untrack_too_many",
+  "identity_profile_invalid",
 ]);
 
 /**
@@ -3205,7 +3216,10 @@ const apiBase = {
       ...(generation != null ? { generation } : {}),
       requestId,
     }),
-  /** R8：写入严格白名单内的 Git 配置项。 */
+  /**
+   * R8：写入严格白名单内的 Git 配置项。Path 类值指向不存在的路径时后端返回 `config_path_missing`；
+   * 用户确认「仍然保存」后以 `allowMissingPath = true` 重试。
+   */
   gitConfigSet: (
     path: string | null,
     scope: GitConfigScope,
@@ -3213,12 +3227,14 @@ const apiBase = {
     value: string,
     generation: number | null,
     requestId: number,
+    allowMissingPath = false,
   ) =>
     invoke<GitConfigSnapshot>("git_config_set", {
       ...(path ? { path } : {}),
       scope,
       key,
       value,
+      ...(allowMissingPath ? { allowMissingPath: true } : {}),
       ...(generation != null ? { generation } : {}),
       requestId,
     }),
@@ -6045,13 +6061,16 @@ const remoteOverrides: Record<string, unknown> = {
     value: string,
     generation: number | null,
     requestId: number,
+    allowMissingPath = false,
   ): Promise<GitConfigSnapshot> {
     if (!path || !isRemoteRepositoryKey(path)) {
-      return apiBase.gitConfigSet(path, scope, key, value, generation, requestId);
+      return apiBase.gitConfigSet(path, scope, key, value, generation, requestId, allowMissingPath);
     }
     const activeGen = generation ?? remoteSession(path).generation;
     const session = remoteBridgeSession(path, activeGen);
-    const result = await remoteBridgeWriteResult(session, activeGen, "gitConfigSet", { scope, key, value });
+    const result = await remoteBridgeWriteResult(session, activeGen, "gitConfigSet", {
+      scope, key, value, ...(allowMissingPath ? { allowMissingPath: true } : {}),
+    });
     return { ...bridgeField<GitConfigSnapshot>(result, "config"), generation: session.generation };
   },
 

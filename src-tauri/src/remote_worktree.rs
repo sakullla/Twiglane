@@ -3569,6 +3569,16 @@ fn definitive_error(code: &str) -> bool {
             | "unsupported_entry"
             | "invalid_request"
             | "file_path"
+            // R8–R10 预写拒绝码：配置校验、忽略规则哈希冲突、取消跟踪参数，均在写入前整体拒绝。
+            // config_value_invalid / config_secret 已在下方 R8 配置码中。
+            | "config_path_missing"
+            | "file_changed"
+            | "ignore_file_invalid"
+            | "ignore_file_too_large"
+            | "ignore_file_unsupported"
+            | "untrack_empty"
+            | "untrack_too_many"
+            | "identity_profile_invalid"
             // R1–R8 新增写入的明确前置校验与拒绝码：表示没有写入或已由 Git 原样中止。
             | "reset_detached"
             | "reset_unborn"
@@ -4249,6 +4259,21 @@ printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
         assert!(!journal.exists());
         assert!(definitive_error("remote_busy"));
         assert!(!definitive_error("remote_disconnected"));
+        // R8–R10 预写拒绝码（如远端 gitConfigSet 的 config_path_missing）：确定没写入，不能归为结果未知。
+        for code in [
+            "config_path_missing",
+            "config_value_invalid",
+            "config_secret",
+            "file_changed",
+            "ignore_file_invalid",
+            "ignore_file_too_large",
+            "ignore_file_unsupported",
+            "untrack_empty",
+            "untrack_too_many",
+            "identity_profile_invalid",
+        ] {
+            assert!(definitive_error(code), "{code}");
+        }
         // 钩子拒绝与签名失败：两种钩子码（v1 hook_failed、本机/v2 hook_rejected）与签名失败都算没写进去。
         for code in ["hook_rejected", "hook_failed", "signing_failed"] {
             assert!(definitive_error(code), "{code}");

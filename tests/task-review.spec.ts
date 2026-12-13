@@ -367,7 +367,8 @@ describe("任务审阅组件", () => {
     // 菜单键走同一条路径。
     await fireEvent.keyDown(list, { key: "ContextMenu" });
     const again = await screen.findByRole("menu", { name: /的操作$/ });
-    await fireEvent.click(within(again).getByRole("menuitem", { name: "复制相对路径" }));
+    await fireEvent.click(within(again).getByRole("menuitem", { name: "复制" }));
+    await fireEvent.click(within(await screen.findByRole("menu", { name: "复制" })).getByRole("menuitem", { name: "相对路径" }));
     expect(onCopyPaths).toHaveBeenCalledWith([target]);
   });
 
@@ -491,7 +492,8 @@ describe("任务审阅组件", () => {
     await fireEvent.click(screen.getByRole("menuitem", { name: "逐行追溯（Blame）" }));
     expect(onBlameFile).toHaveBeenCalledWith("src/app.ts");
     await fireEvent.contextMenu(row);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制相对路径" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制" }));
+    await fireEvent.click(within(await screen.findByRole("menu", { name: "复制" })).getByRole("menuitem", { name: "相对路径" }));
     expect(onCopyPaths).toHaveBeenCalledWith(["src/app.ts"]);
     await fireEvent.contextMenu(row);
     await fireEvent.click(screen.getByRole("menuitem", { name: "在访达中显示" }));

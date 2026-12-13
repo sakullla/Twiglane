@@ -1114,7 +1114,7 @@
     if (!branch.current) {
       dangerGroup.push({
         id: "delete",
-        label: branch.remote ? "从远程删除…" : "删除…",
+        label: branch.remote ? "从远程删除…" : "删除分支…",
         icon: "trash",
         danger: true,
         disabledReason: elsewhere ?? busy,
@@ -1215,12 +1215,14 @@
             {
               id: "prune-worktree",
               label: "清理失效工作区记录…",
-              icon: "trash" as const,
+              icon: "eraser" as const,
               disabledReason: busy,
               run: () => void openPruneWorktrees(),
             },
           ]
         : []),
+    ];
+    const worktreeDangerGroup: ContextMenuEntry[] = [
       {
         id: "remove-worktree",
         label: "删除工作区…",
@@ -1231,7 +1233,7 @@
       },
     ];
 
-    const entries = joinMenuGroups(navigationGroup, branchGroup, mergeGroup, copyGroup, worktreeManageGroup);
+    const entries = joinMenuGroups(navigationGroup, branchGroup, mergeGroup, copyGroup, worktreeManageGroup, worktreeDangerGroup);
     menu = { x: point.x, y: point.y, entries, label: `${branch.name} 的操作` };
   }
 

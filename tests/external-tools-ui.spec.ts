@@ -42,7 +42,7 @@ import {
   EXTERNAL_TOOL_REMOTE_REASON,
   type ExternalToolContext,
 } from "../src/lib/external-tools";
-import { externalToolMenuEntries, externalToolMenuGroup, repoDefaultSubmenu } from "../src/lib/menu-helpers";
+import { externalToolMenuEntries, externalToolMenuGroup, openTargetsMenuEntries, repoDefaultSubmenu } from "../src/lib/menu-helpers";
 import type { ContextMenuItem } from "../src/lib/components/ContextMenu.svelte";
 import ContextMenu from "../src/lib/components/ContextMenu.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
@@ -159,29 +159,49 @@ describe("external-tools：多工具模型", () => {
   });
 });
 
-describe("menu-helpers：带工具名的入口与「用…打开」子菜单", () => {
-  it("多工具：主项用仓库默认工具名，子菜单列出全部工具并标出默认，选择传 toolId", () => {
+describe("menu-helpers：带工具名的精简入口与统一「打开方式 ▸」", () => {
+  it("2 个工具直接平铺，≥3 个工具才收进「用其他编辑器打开」子菜单，1 个工具绝不生成子菜单", () => {
     const run = vi.fn();
     const onOpenSettings = vi.fn();
     const context: ExternalToolContext = { config: config(), repoKey: REPO, onOpenSettings };
-    const entries = externalToolMenuEntries(context, { kind: "editor", id: "ed", run });
-    expect(labels(entries)).toEqual(["在 IntelliJ IDEA 中打开", "用…打开"]);
-    const submenu = (entries[1] as ContextMenuItem).submenu!;
-    expect(labels(submenu)).toEqual(["Visual Studio Code", "IntelliJ IDEA 2026.3（默认）", "外部工具设置…"]);
-    (submenu[0] as ContextMenuItem).run!();
-    expect(run).toHaveBeenLastCalledWith("vscode");
-    (entries[0] as ContextMenuItem).run!();
+    const two = externalToolMenuEntries(context, { kind: "editor", id: "ed", run });
+    expect(labels(two)).toEqual(["在 IntelliJ IDEA 中打开", "在 Visual Studio Code 中打开"]);
+    (two[0] as ContextMenuItem).run!();
     expect(run).toHaveBeenLastCalledWith(null);
+    (two[1] as ContextMenuItem).run!();
+    expect(run).toHaveBeenLastCalledWith("vscode");
+
+    const one = externalToolMenuEntries({ config: config({ tools: [tool("vscode", "editor", "Visual Studio Code")], defaults: { editor: "vscode" }, repoDefaults: {} }), repoKey: REPO, onOpenSettings }, { kind: "editor", id: "ed", run });
+    expect(labels(one)).toEqual(["在 Visual Studio Code 中打开"]);
+
+    const threeConfig = config({
+      tools: [
+        ...config().tools!,
+        tool("cursor", "editor", "Cursor", { presetId: "cursor" }),
+      ],
+    });
+    const three = externalToolMenuEntries({ config: threeConfig, repoKey: REPO, onOpenSettings }, { kind: "editor", id: "ed", run });
+    expect(labels(three)).toEqual(["在 IntelliJ IDEA 中打开", "用其他编辑器打开"]);
+    const submenu = (three[1] as ContextMenuItem).submenu!;
+    expect(labels(submenu)).toEqual(["Visual Studio Code", "Cursor", "外部工具设置…"]);
+    (submenu[1] as ContextMenuItem).run!();
+    expect(run).toHaveBeenLastCalledWith("cursor");
   });
 
-  it("未配置：主项置灰并说明原因，组末给一个「外部工具设置…」；远端只置灰不给子菜单与设置", () => {
+  it("未配置默认不占顶层；显式 showWhenUnconfigured 才置灰并追加设置；openTargetsMenuEntries 严格单层且不重复设置", () => {
     const onOpenSettings = vi.fn();
-    const context: ExternalToolContext = { config: config({ tools: [], defaults: {}, repoDefaults: {} }), repoKey: REPO, onOpenSettings };
-    const group = externalToolMenuGroup(context, [
+    const emptyCtx: ExternalToolContext = { config: config({ tools: [], defaults: {}, repoDefaults: {} }), repoKey: REPO, onOpenSettings };
+    const silent = externalToolMenuGroup(emptyCtx, [
       { kind: "editor", id: "ed", run: vi.fn() },
       { kind: "terminal", id: "term", run: vi.fn() },
     ]);
-    const items = group.filter((entry): entry is ContextMenuItem => "id" in entry);
+    expect(silent).toEqual([]);
+
+    const explicit = externalToolMenuGroup(emptyCtx, [
+      { kind: "editor", id: "ed", showWhenUnconfigured: true, run: vi.fn() },
+      { kind: "terminal", id: "term", showWhenUnconfigured: true, run: vi.fn() },
+    ]);
+    const items = explicit.filter((entry): entry is ContextMenuItem => "id" in entry);
     expect(items.map((item) => [item.label, item.disabledReason ?? null])).toEqual([
       ["在外部编辑器中打开", "未配置外部编辑器"],
       ["在外部终端中打开", "未配置外部终端"],
@@ -190,27 +210,50 @@ describe("menu-helpers：带工具名的入口与「用…打开」子菜单", (
     items[2].run!();
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
 
-    const remote = externalToolMenuEntries({ config: config(), repoKey: REPO, onOpenSettings }, {
-      kind: "editor",
-      id: "ed",
-      disabledReason: EXTERNAL_TOOL_REMOTE_REASON,
-      run: vi.fn(),
+    // 单工具目录场景（截图场景）：顶层只留 1 条直达 + 1 层「打开方式 ▸」，绝无重复工具与重复「外部工具设置…」。
+    const singleEditorCtx: ExternalToolContext = {
+      config: config({ tools: [tool("jetbrains-idea", "editor", "IntelliJ IDEA 2026.2.3")], defaults: { editor: "jetbrains-idea" }, repoDefaults: {} }),
+      repoKey: REPO,
+      onOpenSettings,
+    };
+    const dirEntries = openTargetsMenuEntries({
+      context: singleEditorCtx,
+      target: "dir",
+      platform: "MacIntel",
+      onOpenEditor: vi.fn(),
+      onOpenTerminal: vi.fn(),
+      onReveal: vi.fn(),
     });
-    expect(remote).toHaveLength(1);
-    expect((remote[0] as ContextMenuItem).disabledReason).toBe(EXTERNAL_TOOL_REMOTE_REASON);
+    expect(labels(dirEntries)).toEqual(["在 IntelliJ IDEA 2026.2.3 中打开", "打开方式"]);
+    const openSub = (dirEntries[1] as ContextMenuItem).submenu!;
+    expect(labels(openSub)).toEqual(["在访达中显示", "外部工具设置…"]);
+    // 严格单层：子菜单内不存在二级 submenu。
+    expect(openSub.some((entry) => "submenu" in entry && entry.submenu)).toBe(false);
+
+    // 远端场景：不输出本地外部工具与设置，单条显示项自动拍平（不出单项子菜单）。
+    const remoteEntries = openTargetsMenuEntries({
+      context: singleEditorCtx,
+      target: "repo",
+      remote: true,
+      onOpenEditor: vi.fn(),
+      onOpenTerminal: vi.fn(),
+      onReveal: vi.fn(),
+      revealLabel: "在远端文件树中显示",
+    });
+    expect(labels(remoteEntries)).toEqual(["在远端文件树中显示"]);
   });
 
-  it("仓库菜单「设为本仓库默认」按类别勾选当前仓库默认", async () => {
+  it("仓库菜单「设为本仓库默认」只列出有 ≥2 个工具的类别，单工具类别不出现", async () => {
     const onSetRepoDefault = vi.fn();
     const item = repoDefaultSubmenu({ context: { config: config(), repoKey: REPO }, repoKey: REPO, onSetRepoDefault })!;
     render(ContextMenu, { props: { request: { x: 10, y: 10, label: "仓库", entries: [item] }, onClose: vi.fn() } });
     const submenu = await openSubmenu(rootMenu(), "设为本仓库默认");
     const idea = within(submenu).getAllByRole("menuitemcheckbox", { name: /IntelliJ IDEA/ })[0];
     expect(idea.getAttribute("aria-checked")).toBe("true");
-    const terminalFollow = within(submenu).getAllByRole("menuitemcheckbox", { name: "跟随全局默认" })[1];
-    expect(terminalFollow.getAttribute("aria-checked")).toBe("true");
-    await fireEvent.click(within(submenu).getByRole("menuitemcheckbox", { name: "Windows Terminal" }));
-    expect(onSetRepoDefault).toHaveBeenCalledWith("terminal", "wt");
+    // terminal 只有 1 个工具（wt），不出现在「设为本仓库默认」里；diffTool 有 2 个工具，可选。
+    expect(within(submenu).queryByRole("menuitemcheckbox", { name: "Windows Terminal" })).toBeNull();
+    await fireEvent.click(within(submenu).getByRole("menuitemcheckbox", { name: "Beyond Compare" }));
+    expect(onSetRepoDefault).toHaveBeenCalledWith("diffTool", "bc");
   });
 });
 
@@ -330,7 +373,7 @@ describe("StashModal：临时保存文件行用外部对比查看两个版本", 
     const untracked = within(files).getByText("notes.txt").closest("button")!;
     untracked.focus();
     await fireEvent.keyDown(untracked, { key: "F10", shiftKey: true });
-    await pickMenuItem(rootMenu(), "用…对比", /Visual Studio Code/);
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: /用 Visual Studio Code 对比/ }));
     expect(onOpenExternalDiff).toHaveBeenLastCalledWith({
       kind: "diffTool",
       relativePath: "notes.txt",

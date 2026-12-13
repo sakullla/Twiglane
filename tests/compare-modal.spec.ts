@@ -701,7 +701,7 @@ describe("R14 CompareModal 文件行用外部对比工具查看两个版本", ()
 
     await waitFor(() => expect(listbox.querySelector('[aria-selected="true"]')?.getAttribute("data-compare-file")).toBe("src/new.ts"));
     await fireEvent.keyDown(listbox, { key: "ContextMenu" });
-    await pickMenuItem(rootMenu(), "用…对比", "Meld");
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "用 Meld 对比" }));
     expect(onExternalTool).toHaveBeenLastCalledWith(expect.objectContaining({ relativePath: "src/new.ts", oldRev: OID_MAIN, newRev: OID_FEAT, toolId: "meld" }));
   });
 

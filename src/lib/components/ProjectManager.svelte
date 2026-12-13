@@ -28,6 +28,7 @@
     type WorkspacePreview,
     type WorkspaceRepository,
   } from "../workspaces";
+  import { joinMenuGroups } from "../menu-helpers";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -694,7 +695,7 @@
     view(target.manifest.workspaceId);
     const id = target.manifest.workspaceId;
     const editBlocked = busyReason ?? (target.error ? "请先刷新或重新预览清单，确认来源后再修改名单。" : undefined);
-    const entries: ContextMenuEntry[] = [
+    const primaryGroup: ContextMenuEntry[] = [
       {
         id: "scope",
         label: id === selectedId ? "已是当前范围" : "设为当前范围",
@@ -702,15 +703,17 @@
         disabledReason: id === selectedId ? "标题栏已经按这个项目筛选仓库" : busyReason,
         run: () => onSelect(id),
       },
-      { separator: true },
+      { id: "refresh", label: "刷新清单", icon: "refresh", disabledReason: busyReason, run: () => refreshProject(target) },
+    ];
+    const editGroup: ContextMenuEntry[] = [
       { id: "rename", label: "重命名…", icon: "pencil", disabledReason: editBlocked, run: () => startRename() },
       { id: "members", label: "编辑成员…", icon: "folder-plus", disabledReason: editBlocked, run: () => void tick().then(() => memberSearch?.focus()) },
-      { id: "refresh", label: "刷新清单", icon: "refresh", disabledReason: busyReason, run: () => refreshProject(target) },
       // 来源仓库直达只挂在具体成员行：项目本身不冒充某一个仓库。
       ...(target.sourcePath
-        ? []
-        : [{ id: "publish", label: "发布共享清单…", icon: "upload", disabledReason: busyReason, run: () => publish(target) } as ContextMenuEntry]),
-      { separator: true },
+        ? [{ id: "copy-source", label: "复制清单路径", icon: "copy" as const, run: () => void copyText(target.sourcePath!, "清单路径") }]
+        : [{ id: "publish", label: "发布共享清单…", icon: "upload" as const, disabledReason: busyReason, run: () => publish(target) }]),
+    ];
+    const dangerGroup: ContextMenuEntry[] = [
       {
         id: "delete",
         label: target.sourcePath ? "取消关联清单…" : "删除项目…",
@@ -723,16 +726,17 @@
         },
       },
     ];
-    if (target.sourcePath) entries.splice(entries.length - 2, 0, { id: "copy-source", label: "复制清单路径", icon: "copy", run: () => void copyText(target.sourcePath!, "清单路径") });
-    menu = { x: event.clientX, y: event.clientY, entries, label: `${target.manifest.name} 的操作` };
+    menu = { x: event.clientX, y: event.clientY, entries: joinMenuGroups(primaryGroup, editGroup, dangerGroup), label: `${target.manifest.name} 的操作` };
   }
 
-  /** 成员行右键：打开、收藏、复制路径、重新关联、移除。 */
+  /** 成员行右键：打开、收藏、复制路径、重新关联、移除（危险项独立沉底）。 */
   function memberMenu(event: MouseEvent, repo: WorkspaceRepository) {
     event.preventDefault();
     const openable = preferredLocation(repo);
     const favorite = favoriteSet.has(repo.id);
-    const entries: ContextMenuEntry[] = [
+    const remote = remoteLocationsOf(repo);
+    const first = localLocationsOf(repo)[0]?.path ?? remote[0]?.remotePath;
+    const primaryGroup: ContextMenuEntry[] = [
       {
         id: "open",
         label: isRepoCurrent(repo) ? "当前仓库" : "打开仓库",
@@ -740,30 +744,61 @@
         disabledReason: isRepoCurrent(repo) ? "已经是当前仓库" : !openable ? "没有可用的仓库位置" : !onOpenRepo ? "这里不能打开仓库" : busyReason,
         run: () => openable && onOpenRepo?.(openable.path, openable.projectHostId),
       },
-      { id: "favorite", label: favorite ? "取消收藏" : "收藏（排在切换列表前面）", icon: "star", disabledReason: busyReason, run: () => toggleFavorite(repo) },
+      {
+        id: "favorite",
+        label: favorite ? "取消收藏" : "收藏",
+        title: favorite ? undefined : "收藏后排在切换列表前面",
+        icon: "star",
+        disabledReason: busyReason,
+        run: () => toggleFavorite(repo),
+      },
     ];
-    const remote = remoteLocationsOf(repo);
-    if (remote.length > 0 && onOpenRepo) {
-      entries.push({ id: "open-ssh", label: "打开 SSH 位置", icon: "globe", submenu: remote.map((location) => ({
-        id: location.path, label: `${location.host} · ${location.remotePath}`,
+    if (remote.length === 1 && onOpenRepo) {
+      const location = remote[0];
+      primaryGroup.push({
+        id: "open-ssh",
+        label: `打开 SSH（${location.host}）`,
+        icon: "globe",
+        title: `${location.host} · ${location.remotePath}`,
         disabledReason: location.path === currentCheckout?.key ? "已经是当前仓库" : busyReason,
         run: () => onOpenRepo(location.path, location.projectHostId),
-      })) });
+      });
+    } else if (remote.length >= 2 && onOpenRepo) {
+      primaryGroup.push({
+        id: "open-ssh",
+        label: "打开 SSH 位置",
+        icon: "globe",
+        submenu: remote.map((location) => ({
+          id: location.path,
+          label: `${location.host} · ${location.remotePath}`,
+          disabledReason: location.path === currentCheckout?.key ? "已经是当前仓库" : busyReason,
+          run: () => onOpenRepo(location.path, location.projectHostId),
+        })),
+      });
     }
-    const first = localLocationsOf(repo)[0]?.path ?? remote[0]?.remotePath;
-    if (first) entries.push({ id: "copy", label: "复制完整路径", icon: "copy", run: () => void copyText(first, "完整路径") });
+    const copyAndLinkGroup: ContextMenuEntry[] = [];
+    if (first) copyAndLinkGroup.push({ id: "copy", label: "复制完整路径", icon: "copy", run: () => void copyText(first, "完整路径") });
     if (project?.sourcePath) {
-      entries.push({ id: "cliora", label: "在 Cliora 中定位这个仓库", icon: "link", disabledReason: editReason, run: () => openInCliora(project!, repo.id) });
+      copyAndLinkGroup.push({ id: "cliora", label: "在 Cliora 中定位这个仓库", icon: "link", disabledReason: editReason, run: () => openInCliora(project!, repo.id) });
     }
-    entries.push({ separator: true });
-    entries.push({ id: "relink", label: "重新关联目录…", icon: "folder", disabledReason: editReason, run: () => void choosePaths(false, repo.id) });
-    if (currentRemote) entries.push({
-      id: "attach-ssh", label: "关联当前 SSH 仓库", icon: "link", disabledReason: editReason, run: () => addRemote(repo.id),
-    }, {
-      id: "relink-ssh", label: "重新关联 SSH 位置…", icon: "globe", disabledReason: editReason, run: () => chooseRemotePaths(repo.id),
-    });
-    entries.push({ id: "remove", label: "从项目移除", icon: "x", danger: true, disabledReason: editReason, run: () => removeMember(repo) });
-    menu = { x: event.clientX, y: event.clientY, entries, label: `${repo.name} 的操作` };
+    const relinkGroup: ContextMenuEntry[] = [
+      { id: "relink", label: "重新关联目录…", icon: "folder", disabledReason: editReason, run: () => void choosePaths(false, repo.id) },
+      ...(currentRemote
+        ? [
+            { id: "attach-ssh", label: "关联当前 SSH 仓库", icon: "link" as const, disabledReason: editReason, run: () => addRemote(repo.id) },
+            { id: "relink-ssh", label: "重新关联 SSH 位置…", icon: "globe" as const, disabledReason: editReason, run: () => chooseRemotePaths(repo.id) },
+          ]
+        : []),
+    ];
+    const dangerGroup: ContextMenuEntry[] = [
+      { id: "remove", label: "从项目移除", icon: "x", danger: true, disabledReason: editReason, run: () => removeMember(repo) },
+    ];
+    menu = {
+      x: event.clientX,
+      y: event.clientY,
+      entries: joinMenuGroups(primaryGroup, copyAndLinkGroup, relinkGroup, dangerGroup),
+      label: `${repo.name} 的操作`,
+    };
   }
 
   function quietMenu(event: MouseEvent) {

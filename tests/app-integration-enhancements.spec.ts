@@ -718,10 +718,10 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       return node!;
     });
     await fireEvent.contextMenu(treeRow, { clientX: 40, clientY: 40 });
-    const treeTerminalMenu = await screen.findByRole("menuitem", { name: /在外部终端中打开/ });
-    expect(treeTerminalMenu.getAttribute("aria-disabled")).toBe("true");
-    expect(treeTerminalMenu.textContent).toContain("外部本机工具仅支持本地仓库");
-    await fireEvent.click(treeTerminalMenu);
+    const remoteMenu = await screen.findByRole("menu");
+    // 远端仓库目录行不展示本地外部工具入口与设置项，保持菜单干净。
+    expect(within(remoteMenu).queryByRole("menuitem", { name: /在外部终端中打开/ })).toBeNull();
+    expect(within(remoteMenu).queryByRole("menuitem", { name: /外部工具设置/ })).toBeNull();
     expect(onTerminal).not.toHaveBeenCalled();
     ftRemote.unmount();
   });
@@ -1197,7 +1197,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     );
 
     await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!, { clientX: 30, clientY: 30 });
-    await pickMenuItem(rootMenu(), "用…对比", "Meld");
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "用 Meld 对比" }));
     await waitFor(() =>
       expect(mocks.api.openExternalTool).toHaveBeenLastCalledWith(
         expect.objectContaining({ kind: "diffTool", relativePath: "src/app.ts", oldRev: PARENT_OID, newRev: HEAD_OID, toolId: "meld" }),

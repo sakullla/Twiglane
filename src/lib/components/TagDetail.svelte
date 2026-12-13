@@ -595,15 +595,15 @@
     const entries: ContextMenuEntry[] = [
       {
         id: "compare-current",
-        label: "与当前分支对比",
-        icon: "branch",
+        label: "与当前分支对比…",
+        icon: "git-compare",
         disabledReason: busy ?? compareReason,
         run: () => onCompare(tagRef(tag)),
       },
       {
         id: "compare-previous",
-        label: effectiveBase ? `与上一个标签 ${effectiveBase.name} 对比` : "与上一个标签对比",
-        icon: "tag",
+        label: effectiveBase ? `与上一个标签 ${effectiveBase.name} 对比…` : "与上一个标签对比…",
+        icon: "git-compare",
         disabledReason: busy ?? (effectiveBase ? undefined : noPreviousReason),
         run: () => openFullCompare(),
       },

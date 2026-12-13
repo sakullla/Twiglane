@@ -6256,7 +6256,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(diffRow);
-      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining("@@ -1,1 +1,2 @@")));
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
       await fireEvent.click(within(openedModal).getByRole("button", { name: "关闭" }));
@@ -6356,7 +6356,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(singleRow);
-      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已复制"));
 
@@ -6374,7 +6374,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
         return found;
       });
       await fireEvent.contextMenu(multiDiffRow);
-      await pickMenuItem(rootMenu(), "复制", /复制当前文件差异/);
+      await pickMenuItem(rootMenu(), "复制", /当前文件差异/);
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
 
       const resolveBtn = await screen.findByRole("button", { name: "解决此文件冲突" });

@@ -293,7 +293,7 @@ describe("代码页", () => {
     await waitFor(() => expect(container.querySelector('[data-file-line="1"]')).toBeTruthy());
     repositoryFileContent.mockResolvedValueOnce(text({ offset: 119, lines: ["const target = 1;"], nextOffset: 120 }));
     await fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
-    await fireEvent.click(await screen.findByRole("menuitem", { name: "跳到行" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "跳到行…" }));
     const input = await screen.findByLabelText("跳到行号");
     await fireEvent.input(input, { target: { value: "120" } });
     await fireEvent.keyDown(input, { key: "Enter" });
@@ -1374,18 +1374,21 @@ describe("代码区右键菜单", () => {
     });
     await waitFor(() => expect(container.querySelector('[data-file-line="3"]')).toBeTruthy());
 
-    await codeMenu(container, 3, "复制第 3 行");
+    const row3 = container.querySelector<HTMLElement>('[data-file-line="3"] .code-in')!;
+    await fireEvent.contextMenu(row3, { clientX: 200, clientY: 100 });
+    await pickMenuItem(rootMenu(), "复制", "第 3 行");
     expect(onCopyText).toHaveBeenLastCalledWith("const value = 1;", "第 3 行");
-    await codeMenu(container, 3, "复制引用");
+    await fireEvent.contextMenu(row3, { clientX: 200, clientY: 100 });
+    await pickMenuItem(rootMenu(), "复制", /引用/);
     expect(onCopyText).toHaveBeenLastCalledWith("src/App.ts:3", "引用");
 
     const row = container.querySelector<HTMLElement>('[data-file-line="1"] .code-in')!;
     await fireEvent.contextMenu(row, { clientX: 200, clientY: 100 });
     const menu = await screen.findByRole("menu");
     const labels = [...menu.querySelectorAll("[role=menuitem]")].map((node) => node.querySelector(".context-label")?.textContent?.trim() ?? "");
-    // 没选中文字时直接隐藏「复制」，不再用灰显占位。
-    expect(labels).not.toContain("复制");
-    for (const label of ["复制第 1 行", "在文件中查找", "在仓库中搜索", "跳到行…", "逐行追溯（Blame）", "查看文件历史", "查看改动", "从第 1 行开始编辑", "全选"]) {
+    // 没选中文字时只有「复制 ▸」子菜单，不再平铺一堆复制行/引用项撑长顶层菜单。
+    expect(labels[0]).toBe("复制");
+    for (const label of ["在文件中查找", "在仓库中搜索", "跳到行…", "逐行追溯（Blame）", "查看文件历史", "查看改动", "从第 1 行开始编辑", "全选"]) {
       expect(labels.some((text) => text.startsWith(label)), label).toBe(true);
     }
     await fireEvent.keyDown(menu, { key: "Escape" });
@@ -1421,11 +1424,11 @@ describe("代码区右键菜单", () => {
 
     // 确认「在外部编辑器中打开」不在 Git 分组内，而是与编辑操作同处分隔线之后。
     const children = [...menu.children];
-    const gitHeadingIdx = children.findIndex((el) => el.classList.contains("menu-label") && el.textContent?.trim() === "Git");
-    const sepAfterGitIdx = children.findIndex((el, idx) => idx > gitHeadingIdx && el.getAttribute("role") === "separator");
+    const historyIdx = children.findIndex((el) => el.querySelector(".context-label")?.textContent?.trim() === "查看文件历史");
+    const sepAfterGitIdx = children.findIndex((el, idx) => idx > historyIdx && el.getAttribute("role") === "separator");
     const extEditorIdx = children.findIndex((el) => el.querySelector(".context-label")?.textContent?.trim() === "在外部编辑器中打开");
-    expect(gitHeadingIdx).toBeGreaterThan(-1);
-    expect(sepAfterGitIdx).toBeGreaterThan(gitHeadingIdx);
+    expect(historyIdx).toBeGreaterThan(-1);
+    expect(sepAfterGitIdx).toBeGreaterThan(historyIdx);
     expect(extEditorIdx).toBeGreaterThan(sepAfterGitIdx);
 
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "在外部编辑器中打开" }));
@@ -1500,11 +1503,11 @@ describe("R11 / R14 外部编辑器：工具名、行列号与「用…打开」
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "在 IntelliJ IDEA 中打开" }));
     expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "editor", relativePath: "src/App.ts", line: 3, col: 7, toolId: null });
 
-    // 右键别的行：光标不在这一行，只带右键行号。
+    // 右键别的行：光标不在这一行，只带右键行号；2 个编辑器直接平铺第 2 个，不套单项子菜单。
     selection.removeAllRanges();
     const other = container.querySelector<HTMLElement>('[data-file-line="1"] .code-in')!;
     await fireEvent.contextMenu(other, { clientX: 200, clientY: 60 });
-    await pickMenuItem(rootMenu(), "用…打开", "Visual Studio Code");
+    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "在 Visual Studio Code 中打开" }));
     expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "editor", relativePath: "src/App.ts", line: 1, col: null, toolId: "vscode" });
   });
 

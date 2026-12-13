@@ -577,7 +577,7 @@
     entries.push({ separator: true });
     entries.push({ id: "find", label: "查找", icon: "search", shortcut: keys("Mod+F"), run: () => void openFind(false) });
     entries.push({ id: "replace", label: "替换", icon: "replace", shortcut: keys(IS_MAC ? "Mod+Alt+F" : "Mod+H"), disabledReason: busy, run: () => void openFind(true) });
-    entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: keys("Mod+G"), run: () => void openGoto() });
+    entries.push({ id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: keys("Mod+G"), run: () => void openGoto() });
     const prefix = commentPrefix(language);
     if (prefix) {
       entries.push({ separator: true });

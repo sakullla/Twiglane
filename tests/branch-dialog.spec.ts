@@ -1183,8 +1183,8 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
       "把当前分支变基到此分支…",
       "重命名…",
       "复制分支名",
-      "删除分支…",
       "在分支管理中打开…",
+      "删除分支…",
     ]);
     expect(within(menu).getByRole("menuitem", { name: "拉取（快进，不切换）" }).getAttribute("title")).toBe(
       "没有上游分支，无法拉取；可以先推送并建立上游",
@@ -1219,10 +1219,10 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "从此分支新建分支…" }));
     expect(props.onCreateBranch).toHaveBeenLastCalledWith(undefined);
 
-    // 其他工作区占用的分支：可以打开那个工作区，不能在这里切换。
+    // 其他工作区占用的分支：切到精简的工作区菜单，只列出可执行动作（打开工作区/新建/合并/变基/复制/管理），不堆 5 条重复灰显项。
     await fireEvent.contextMenu(within(popover).getByRole("option", { name: /^shared/ }), { clientX: 40, clientY: 60 });
     menu = screen.getByRole("menu", { name: "shared 的操作" });
-    expect(within(menu).getByRole("menuitem", { name: "切换到此分支" }).getAttribute("title")).toBe("正被其他工作区使用：D:/wt");
+    expect(within(menu).queryByRole("menuitem", { name: "切换到此分支" })).toBeNull();
     expect(within(menu).getByRole("menuitem", { name: "打开此工作区" }).getAttribute("aria-disabled")).toBeNull();
 
     // Esc 只关菜单，弹层还在；菜单键在键盘当前项上打开同一份菜单。
@@ -1258,7 +1258,7 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
       "重命名…",
       "复制分支名",
     ]);
-    for (const absent of ["切换到此分支", /^合并到当前分支/, /合并到此分支/, /变基到此分支/, "删除…"]) {
+    for (const absent of ["切换到此分支", /^合并到当前分支/, /合并到此分支/, /变基到此分支/, "删除分支…"]) {
       expect(within(menu).queryByRole("menuitem", { name: absent })).toBeNull();
     }
     await fireEvent.keyDown(menu, { key: "Escape" });
@@ -1274,7 +1274,7 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
       "把当前分支变基到此分支…",
       "重命名…",
       "复制分支名",
-      "删除…",
+      "删除分支…",
     ]);
   });
 

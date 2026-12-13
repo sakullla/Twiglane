@@ -346,7 +346,7 @@ describe("目录树右键菜单", () => {
     return names;
   }
 
-  it("目录菜单分组：复制路径与系统定位在顶层、复制目录名在「更多」；展开/折叠交给单击，右键目录不改变展开态", async () => {
+  it("目录菜单分组：打开与复制统一分层；展开/折叠交给单击，右键目录不改变展开态", async () => {
     const props = baseProps();
     render(FileTree, { props: props as never });
     const menu = await openMenu("src/lib/components");
@@ -355,29 +355,27 @@ describe("目录树右键菜单", () => {
     expect(top.some((text) => text === "折叠" || text === "展开")).toBe(false);
     expect(top.some((text) => /资源管理器|访达/.test(text))).toBe(true);
     const names = await deepLabels(menu);
-    for (const label of ["复制相对路径", "复制完整路径", "复制目录名"]) {
-      expect(names.some((text) => text.startsWith(label)), label).toBe(true);
+    for (const label of ["相对路径", "完整路径", "目录名"]) {
+      expect(names.some((text) => text === label), label).toBe(true);
     }
     // 目录没有「用默认程序打开」「查看改动」「查看文件历史」。
     expect(names.some((text) => text.startsWith("用默认程序打开"))).toBe(false);
     expect(names.some((text) => text.startsWith("查看改动"))).toBe(false);
-    // 复制路径一层直达，不再套「路径」子菜单；分组之间有分隔线。
-    expect(top).toEqual(expect.arrayContaining(["复制相对路径", "复制完整路径"]));
-    expect(top.includes("路径")).toBe(false);
+    expect(top).toEqual(expect.arrayContaining(["复制"]));
     expect(menu.querySelectorAll('[role="separator"]').length).toBeGreaterThanOrEqual(1);
     // 右键只选中目标，不切换展开。
     expect(props.onSelect).toHaveBeenCalledWith(expect.objectContaining({ path: "src/lib/components" }));
     expect(props.onToggle).not.toHaveBeenCalled();
   });
 
-  it("插入路径到终端：文件与目录都有入口，传仓库相对路径；没有终端回调时不显示", async () => {
+  it("插入路径到终端：文件与目录都收进「打开方式 ▸」，传仓库相对路径；没有终端回调时不显示", async () => {
     const onInsertToTerminal = vi.fn();
     const view = render(FileTree, { props: { ...baseProps(), onInsertToTerminal } as never });
     let menu = await openMenu("src/lib/components/Button.svelte");
-    await pickMenuItem(menu, "更多", /插入路径到终端/);
+    await pickMenuItem(menu, "打开方式", /插入路径到终端/);
     expect(onInsertToTerminal).toHaveBeenCalledWith(["src/lib/components/Button.svelte"]);
     menu = await openMenu("src/lib/components");
-    await pickMenuItem(menu, "更多", /插入路径到终端/);
+    await pickMenuItem(menu, "打开方式", /插入路径到终端/);
     expect(onInsertToTerminal).toHaveBeenLastCalledWith(["src/lib/components"]);
     view.unmount();
     render(FileTree, { props: baseProps() as never });
@@ -385,14 +383,14 @@ describe("目录树右键菜单", () => {
     expect((await deepLabels(menu)).some((text) => text.includes("终端"))).toBe(false);
   });
 
-  it("文件菜单分组：文件历史、用默认程序打开、复制路径、系统定位，复制文件名在「更多」", async () => {
+  it("文件菜单分组：查看历史、打开方式（默认程序与系统定位）、复制（相对/完整/文件名）", async () => {
     render(FileTree, { props: baseProps() as never });
     const menu = await openMenu("src/lib/components/Button.svelte");
     // 单击即打开文件，菜单不再重复「打开」。
     expect(labels(menu).includes("打开")).toBe(false);
     const names = await deepLabels(menu);
-    for (const label of ["查看文件历史", "用默认程序打开", "复制相对路径", "复制完整路径", "复制文件名"]) {
-      expect(names.some((text) => text.startsWith(label)), label).toBe(true);
+    for (const label of ["查看文件历史", "用默认程序打开", "相对路径", "完整路径", "文件名"]) {
+      expect(names.some((text) => text === label), label).toBe(true);
     }
     // 系统定位按平台切换文案（测试环境非 mac，故为资源管理器）。
     expect(names.some((text) => /资源管理器|访达/.test(text))).toBe(true);
@@ -413,21 +411,21 @@ describe("目录树右键菜单", () => {
     expect(labels(second).some((text) => text.startsWith("查看改动"))).toBe(false);
   });
 
-  it("忽略入口：文件与目录都按右键目标上报 .gitignore 与本地排除；没有回调时不显示", async () => {
+  it("忽略入口：文件与目录都通过统一「忽略 ▸」子菜单上报 .gitignore 与仅本机忽略；没有回调时不显示", async () => {
     const onIgnore = vi.fn();
     const view = render(FileTree, { props: { ...baseProps(), onIgnore } as never });
 
     let menu = await openMenu("src/lib/components/Button.svelte");
-    await pickMenuItem(menu, "更多", "加入 .gitignore");
+    await pickMenuItem(menu, "忽略", "加入 .gitignore");
     expect(onIgnore).toHaveBeenLastCalledWith("src/lib/components/Button.svelte", false);
 
     menu = await openMenu("src/lib/components/Button.svelte");
-    await pickMenuItem(menu, "更多", "仅本地忽略（.git/info/exclude）");
+    await pickMenuItem(menu, "忽略", "仅本机忽略");
     expect(onIgnore).toHaveBeenLastCalledWith("src/lib/components/Button.svelte", true);
 
     // 目录同样可忽略：规则按目录路径写入，写入后整棵子树都不再列出。
     menu = await openMenu("src/lib/components");
-    await pickMenuItem(menu, "更多", "加入 .gitignore");
+    await pickMenuItem(menu, "忽略", "加入 .gitignore");
     expect(onIgnore).toHaveBeenLastCalledWith("src/lib/components", false);
 
     view.unmount();
@@ -437,55 +435,47 @@ describe("目录树右键菜单", () => {
     expect((await deepLabels(menu)).some((text) => text.startsWith("加入"))).toBe(false);
   });
 
-  it("已忽略的条目与忙碌时忽略入口灰显，菜单内说明原因", async () => {
+  it("已忽略条目省略忽略入口，忙碌时「忽略」置灰并说明原因", async () => {
     const rows = flattenTree(tree());
     const readme = rows.find((row) => row.path === "README.md")!;
     rows[rows.indexOf(readme)] = { ...readme, ignored: true };
     const onIgnore = vi.fn();
     const view = render(FileTree, { props: { ...baseProps(), rows, onIgnore } as never });
 
-    // 「更多」里的两项忽略入口灰显并说明原因，点了也不写规则。
-    let more = await openSubmenu(await openMenu("README.md"), "更多");
-    const git = within(more).getByRole("menuitem", { name: "加入 .gitignore" });
-    expect(git.getAttribute("aria-disabled")).toBe("true");
-    expect(within(more).getByRole("menuitem", { name: "仅本地忽略（.git/info/exclude）" }).getAttribute("aria-disabled")).toBe("true");
-    expect(within(more).getByText("已经处于忽略状态，不会重复写入规则")).toBeTruthy();
-    await fireEvent.click(git);
+    const ignoredMenu = await openMenu("README.md");
+    expect(within(ignoredMenu).queryByRole("menuitem", { name: "忽略" })).toBeNull();
     expect(onIgnore).not.toHaveBeenCalled();
 
     view.unmount();
     render(FileTree, { props: { ...baseProps(), disabled: true, onIgnore } as never });
-    more = await openSubmenu(await openMenu("README.md"), "更多");
-    const local = within(more).getByRole("menuitem", { name: "仅本地忽略（.git/info/exclude）" });
-    expect(local.getAttribute("aria-disabled")).toBe("true");
-    expect(within(more).getAllByText(BUSY_REASON).length).toBeGreaterThan(0);
-    await fireEvent.click(local);
+    const busyMenu = await openMenu("README.md");
+    const ignoreItem = within(busyMenu).getByRole("menuitem", { name: "忽略" });
+    expect(ignoreItem.getAttribute("aria-disabled")).toBe("true");
+    expect(ignoreItem.title).toContain(BUSY_REASON);
+    await fireEvent.click(ignoreItem);
     expect(onIgnore).not.toHaveBeenCalled();
   });
 
-  it("已删除文件的「用默认程序打开」灰显，菜单内可读原因，历史与复制仍在", async () => {
+  it("已删除文件不再显示无效的「用默认程序打开」，历史与复制仍在", async () => {
     const rows = flattenTree(tree());
     const target = rows.find((row) => row.path === "src/lib/components/Button.svelte")!;
     rows[rows.indexOf(target)] = { ...target, deleted: true };
     render(FileTree, { props: { ...baseProps(), rows } as never });
     const menu = await openMenu("src/lib/components/Button.svelte");
-    const open = within(menu).getByRole("menuitem", { name: "用默认程序打开" });
-    expect(open.getAttribute("aria-disabled")).toBe("true");
-    const reason = within(menu).getByText("文件已删除，工作区里没有它");
-    expect(open.getAttribute("aria-describedby")).toBe(reason.id);
+    expect((await deepLabels(menu)).includes("用默认程序打开")).toBe(false);
     // 历史与路径复制不受影响。
     expect(within(menu).getByRole("menuitem", { name: "查看文件历史" })).toBeTruthy();
-    expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制" })).toBeTruthy();
   });
 
   it("复制相对/完整/文件名分别得到对应文本，不再静默吞错", async () => {
     const props = baseProps();
     render(FileTree, { props: props as never });
-    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制相对路径");
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制", "相对路径");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("src/lib/components/Button.svelte", "相对路径");
-    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制完整路径");
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制", "完整路径");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("C:/work/demo/src\\lib\\components\\Button.svelte", "完整路径");
-    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "更多", "复制文件名");
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制", "文件名");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("Button.svelte", "文件名");
   });
 
@@ -495,16 +485,16 @@ describe("目录树右键菜单", () => {
     const menu = await openMenu("src/lib/components");
     await fireEvent.click(within(menu).getByRole("menuitem", { name: /资源管理器|访达/ }));
     expect(props.onReveal).toHaveBeenCalledWith("src/lib/components", true);
-    await pickMenuItem(await openMenu("src/lib/components"), "更多", "复制目录名");
+    await pickMenuItem(await openMenu("src/lib/components"), "复制", "目录名");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("components", "目录名");
   });
 
   it("系统定位与用默认程序打开作用在右键目标，经既有后端回调", async () => {
     const props = baseProps();
     render(FileTree, { props: props as never });
-    await fireEvent.click(within(await openMenu("src/lib/components/Button.svelte")).getByRole("menuitem", { name: /资源管理器|访达/ }));
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "打开方式", /资源管理器|访达/);
     expect(props.onReveal).toHaveBeenCalledWith("src/lib/components/Button.svelte", false);
-    await fireEvent.click(within(await openMenu("src/lib/components/Button.svelte")).getByRole("menuitem", { name: "用默认程序打开" }));
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "打开方式", "用默认程序打开");
     expect(props.onOpenDefault).toHaveBeenCalledWith("src/lib/components/Button.svelte");
   });
 
@@ -512,7 +502,7 @@ describe("目录树右键菜单", () => {
     const props = { ...baseProps(), selectedPath: "src/lib/components/Icon.svelte" };
     render(FileTree, { props: props as never });
     // 右键 Button（A 是 Icon）：先把选中切到 Button，再对 Button 执行。
-    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制相对路径");
+    await pickMenuItem(await openMenu("src/lib/components/Button.svelte"), "复制", "相对路径");
     expect(props.onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ path: "src/lib/components/Button.svelte" }));
     expect(props.onCopyPath).toHaveBeenLastCalledWith("src/lib/components/Button.svelte", "相对路径");
   });
@@ -533,7 +523,7 @@ describe("目录树右键菜单", () => {
     menu = screen.getByRole("menu");
     expect(labels(menu)).toEqual(keyboardLabels);
     // 动作走同一回调。
-    await pickMenuItem(menu, "复制相对路径");
+    await pickMenuItem(menu, "复制", "相对路径");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("src/lib/components/Button.svelte", "相对路径");
   });
 
@@ -543,10 +533,10 @@ describe("目录树右键菜单", () => {
     const menu = await openMenu("src/lib/components/Button.svelte");
     // .context-menu 固定定位并带 max-height + overflow，超长菜单在自身滚动而不是撑爆视口。
     expect(menu.classList.contains("context-menu")).toBe(true);
-    // 末尾分组的条目（「更多」子菜单）仍然渲染、可被键盘与指针到达。
-    const last = within(menu).getByRole("menuitem", { name: "更多" });
+    // 末尾分组的条目（「复制」子菜单）仍然渲染、可被键盘与指针到达。
+    const last = within(menu).getByRole("menuitem", { name: "复制" });
     expect(last).toBeTruthy();
-    await pickMenuItem(menu, "更多", "复制文件名");
+    await pickMenuItem(menu, "复制", "文件名");
     expect(props.onCopyPath).toHaveBeenLastCalledWith("Button.svelte", "文件名");
   });
 
@@ -586,8 +576,8 @@ describe("目录树右键菜单", () => {
     const menu = await openMenu("b.ts");
     const names = labels(menu);
     expect(screen.getByText("已选 2 项", { selector: ".menu-label" })).toBeTruthy();
-    expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
-    for (const label of ["复制 2 项到…", "移动 2 项到…", "删除 2 项…"]) {
+    expect(within(menu).getByRole("menuitem", { name: "复制" })).toBeTruthy();
+    for (const label of ["移动 2 项到…", "复制 2 项到…", "删除 2 项…"]) {
       expect(names.some((text) => text.startsWith(label)), label).toBe(true);
     }
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "移动 2 项到…" }));
@@ -730,21 +720,23 @@ describe("目录树默认外观", () => {
     expectNoTreeChrome();
   });
 
-  it("行右键菜单只有和这一行有关的动作，常用项一层直达，低频项收进唯一的「更多」", async () => {
+  it("行右键菜单只有和这一行有关的动作，按核心/打开与复制/结构/危险区清晰分层", async () => {
     const props = baseProps();
     const view = render(FileTree, { props: props as never });
     const menu = await openMenu("src/lib/components");
-    for (const name of ["新建文件…", "新建目录…", "在此目录中搜索…", "复制相对路径", "复制完整路径", "重命名或移动…", "复制到…", "删除…", "更多"]) {
+    for (const name of ["新建文件…", "新建目录…", "在此目录中搜索…", "复制", "重命名或移动…", "复制到…", "删除…"]) {
       expect(within(menu).getByRole("menuitem", { name }), name).toBeTruthy();
     }
     expect(within(menu).getByRole("menuitem", { name: /资源管理器|访达/ })).toBeTruthy();
-    // 与行无关的树级开关不在行菜单里，也没有「新建」「路径」「忽略」「文件树」这些子菜单。
-    for (const name of ["新建", "路径", "忽略", "文件树", "全仓库搜索"]) {
+    // 与行无关的树级开关不在行菜单里，也没有多余的「更多」垃圾袋子菜单。
+    for (const name of ["新建", "路径", "忽略", "文件树", "全仓库搜索", "更多"]) {
       expect(within(menu).queryByRole("menuitem", { name }), name).toBeNull();
     }
     expect(within(menu).queryAllByRole("menuitemcheckbox")).toHaveLength(0);
-    expect(within(menu).getAllByRole("menuitem").filter((item) => item.getAttribute("aria-haspopup") === "menu")).toHaveLength(1);
     expect(within(menu).getByRole("menuitem", { name: "重命名或移动…" }).getAttribute("aria-keyshortcuts")).toBe("F2");
+    // 删除独立沉底。
+    const topLabels = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim() ?? "");
+    expect(topLabels[topLabels.length - 1]).toContain("删除…");
 
     // 「在此目录中搜索」：右键已选中这个目录，全文搜索按「当前目录」范围打开。
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "在此目录中搜索…" }));
@@ -768,7 +760,7 @@ describe("目录树默认外观", () => {
     });
     const batch = await openMenu("b.ts");
     expect(within(batch).getByRole("menuitem", { name: "复制 2 项到…" })).toBeTruthy();
-    expect(within(batch).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
+    expect(within(batch).getByRole("menuitem", { name: "复制" })).toBeTruthy();
     expect(within(batch).queryByRole("menuitem", { name: "文件树" })).toBeNull();
     expectNoTreeChrome();
   });
@@ -1003,15 +995,15 @@ describe("文件与目录操作入口", () => {
     const symlinkMenu = await openMenu("link.ts");
     const create = within(symlinkMenu).getByRole("menuitem", { name: "重命名或移动…" });
     expect(create.getAttribute("aria-disabled")).toBe("true");
-    expect(within(symlinkMenu).getByText("符号链接不参与文件操作")).toBeTruthy();
+    expect(within(symlinkMenu).getAllByText("符号链接不参与文件操作").length).toBeGreaterThan(0);
     await fireEvent.click(create);
     expect(onEntryAction).not.toHaveBeenCalled();
 
     const specialMenu = await openMenu("pipe.fifo");
-    expect(within(specialMenu).getByText("特殊文件不参与文件操作")).toBeTruthy();
+    expect(within(specialMenu).getAllByText("特殊文件不参与文件操作").length).toBeGreaterThan(0);
 
     const nestedMenu = await openMenu("vendor");
-    expect(within(nestedMenu).getByText("嵌套仓库不参与文件操作")).toBeTruthy();
+    expect(within(nestedMenu).getAllByText("嵌套仓库不参与文件操作").length).toBeGreaterThan(0);
     expect(onEntryAction).not.toHaveBeenCalled();
 
     // 写入或读取在途：所有结构操作一起灰显，并给出同一条忙碌原因。
@@ -1031,7 +1023,7 @@ describe("文件与目录操作入口", () => {
     const menu = await openMenu("src/lib/components/Button.svelte");
     const remove = within(menu).getByRole("menuitem", { name: "删除…" });
     expect(remove.getAttribute("aria-disabled")).toBe("true");
-    expect(within(menu).getByText("文件已从工作区删除，不能在这里操作")).toBeTruthy();
+    expect(within(menu).getAllByText("文件已从工作区删除，不能在这里操作").length).toBeGreaterThan(0);
     expect(onEntryAction).not.toHaveBeenCalled();
   });
 });
@@ -1101,7 +1093,7 @@ describe("文件视图容器", () => {
 
     await fireEvent.contextMenu(b);
     expect(screen.getByText("已选 3 项", { selector: ".menu-label" })).toBeTruthy();
-    await pickMenuItem(rootMenu(), "复制完整路径");
+    await pickMenuItem(rootMenu(), "复制", "完整路径");
     expect(onCopyPath).toHaveBeenLastCalledWith("a.ts\nb.ts\nc.ts", "3 个完整路径");
 
     await fireEvent.keyDown(tree, { key: "Escape" });
@@ -1522,7 +1514,7 @@ describe("R11 / R14 文件树外部工具入口", () => {
     ...extra,
   });
 
-  it("目录的外部终端传目录本身（{dir}），菜单显示仓库默认工具名；文件带光标行列，「用…打开」传所选工具", async () => {
+  it("目录与文件的外部工具：顶层仅保留默认编辑器直达，其他编辑器与外部终端收进单层「打开方式 ▸」", async () => {
     const onExternalTool = vi.fn();
     const externalCursor = vi.fn((path: string) => (path === "src/lib/components/Button.svelte" ? { line: 12, col: 5 } : null));
     render(FileTree, {
@@ -1530,14 +1522,15 @@ describe("R11 / R14 文件树外部工具入口", () => {
     });
     const treeEl = screen.getByRole("tree", { name: "仓库文件" });
     await fireEvent.contextMenu(within(treeEl).getByRole("treeitem", { name: "src/lib/components" }), { clientX: 40, clientY: 40 });
-    await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "在 Windows Terminal 中打开" }));
-    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "terminal", relativePath: "src/lib/components", line: null, col: null, toolId: null });
+    await pickMenuItem(rootMenu(), "打开方式", "Windows Terminal");
+    expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "terminal", relativePath: "src/lib/components", line: null, col: null, toolId: "wt" });
 
     await fireEvent.contextMenu(within(treeEl).getByText("Button.svelte").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 60 });
     const menu = rootMenu();
-    // 主项用仓库默认（IntelliJ IDEA），优先于全局默认（VS Code）。
+    // 主项用仓库默认（IntelliJ IDEA），优先于全局默认（VS Code）；不重复出现「用…打开」子菜单。
     expect(within(menu).getByRole("menuitem", { name: "在 IntelliJ IDEA 中打开" })).toBeTruthy();
-    await pickMenuItem(menu, "用…打开", "Visual Studio Code");
+    expect(within(menu).queryByRole("menuitem", { name: /用…打开/ })).toBeNull();
+    await pickMenuItem(menu, "打开方式", "Visual Studio Code");
     expect(onExternalTool).toHaveBeenLastCalledWith({
       kind: "editor",
       relativePath: "src/lib/components/Button.svelte",
@@ -1552,7 +1545,7 @@ describe("R11 / R14 文件树外部工具入口", () => {
     expect(onExternalTool).toHaveBeenLastCalledWith({ kind: "terminal", relativePath: null, line: null, col: null, toolId: null });
   });
 
-  it("未配置时入口置灰并说明原因，另给「外部工具设置…」；远端仓库只置灰不给设置", async () => {
+  it("未配置时不占顶层灰显，设置入口收进「打开方式 ▸」或自动拍平；远端仓库彻底不显示本地外部工具与设置", async () => {
     const onOpenSettings = vi.fn();
     const config = { ...externalConfig(), tools: [], defaults: {}, repoDefaults: {} };
     const view = render(FileTree, {
@@ -1561,17 +1554,14 @@ describe("R11 / R14 文件树外部工具入口", () => {
     const treeEl = screen.getByRole("tree", { name: "仓库文件" });
     await fireEvent.contextMenu(within(treeEl).getByText("README.md").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 40 });
     let menu = rootMenu();
-    const editor = within(menu).getByRole("menuitem", { name: /在外部编辑器中打开/ });
-    expect(editor.getAttribute("aria-disabled")).toBe("true");
-    expect(menu.textContent).toContain("未配置外部编辑器");
-    expect(within(menu).queryByRole("menuitem", { name: "用…打开" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /在外部编辑器中打开/ })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /用…打开/ })).toBeNull();
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "外部工具设置…" }));
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
 
     await view.rerender(props({ remote: true, onExternalTool: vi.fn(), externalTools: { config, repoKey: repoPath, onOpenSettings } }) as never);
     await fireEvent.contextMenu(within(screen.getByRole("tree", { name: "仓库文件" })).getByText("README.md").closest<HTMLElement>("[role=treeitem]")!, { clientX: 40, clientY: 40 });
     menu = rootMenu();
-    expect(menu.textContent).toContain("外部本机工具仅支持本地仓库");
-    expect(within(menu).queryByRole("menuitem", { name: "外部工具设置…" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /外部编辑器|外部终端|外部工具设置/ })).toBeNull();
   });
 });

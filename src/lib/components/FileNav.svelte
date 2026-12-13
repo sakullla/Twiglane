@@ -43,17 +43,15 @@
     const history = nav.history;
     if (!history) return [];
     const visits = [...history.recent].reverse().slice(0, 12);
-    const entries: ContextMenuEntry[] =
-      visits.length === 0
-        ? [{ heading: "本次会话还没有打开过文件。" }]
-        : visits.map((visit, index) => ({
-            id: `recent-${index}`,
-            label: visit.line ? `${visit.path} · 第 ${visit.line} 行` : visit.path,
-            icon: "file" as const,
-            title: visit.line ? `${visit.path}:${visit.line}` : visit.path,
-            run: () => nav.history?.onOpen(visit.path, visit.line),
-          }));
-    return [...entries, { separator: true }, { id: "close", label: "收起", icon: "x", run: () => {} }];
+    return visits.length === 0
+      ? [{ heading: "本次会话还没有打开过文件。" }]
+      : visits.map((visit, index) => ({
+          id: `recent-${index}`,
+          label: visit.line ? `${visit.path} · 第 ${visit.line} 行` : visit.path,
+          icon: "file" as const,
+          title: visit.line ? `${visit.path}:${visit.line}` : visit.path,
+          run: () => nav.history?.onOpen(visit.path, visit.line),
+        }));
   }
 
   function toggleRecent(): void {

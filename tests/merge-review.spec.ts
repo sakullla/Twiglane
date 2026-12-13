@@ -213,12 +213,12 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制此块差异（Patch）");
+    await pickMenuItem(rootMenu(), "复制", "此块差异（Patch）");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
 
     // 剪贴板失败 → onFailure
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() =>
       expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
     );
@@ -231,7 +231,7 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(commitAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
   });
 
@@ -245,7 +245,7 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() => expect(container.querySelector("[data-merge-copy-notice]")?.textContent).toContain("已复制当前文件差异"));
   });
 
@@ -305,13 +305,13 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制此块差异（Patch）");
+    await pickMenuItem(rootMenu(), "复制", "此块差异（Patch）");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
     expect(container.querySelector("[data-merge-copy-notice]")).toBeNull();
 
     // 剪贴板写入失败 → 上报宿主 onFailure
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() =>
       expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
     );
@@ -324,7 +324,7 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(commitAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
   });
 
@@ -372,7 +372,7 @@ describe("合并审阅", () => {
       return el!;
     });
     await fireEvent.contextMenu(fileAddRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
   });
 });

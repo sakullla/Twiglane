@@ -105,7 +105,7 @@ describe("分支右键菜单", () => {
     await fireEvent.contextMenu(rowOf("main"), { clientX: 100, clientY: 100 });
     let menu = screen.getByRole("menu");
     const labels = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim() ?? "");
-    for (const label of ["切换到此分支", "从此分支新建分支…", "合并到当前分支", "重命名…", "复制分支名", "删除…"]) {
+    for (const label of ["切换到此分支", "从此分支新建分支…", "合并到当前分支", "重命名…", "复制分支名", "删除分支…"]) {
       expect(labels.some((text) => text.startsWith(label)), label).toBe(true);
     }
     await fireEvent.keyDown(menu, { key: "Escape" });
@@ -113,7 +113,7 @@ describe("分支右键菜单", () => {
     await fireEvent.contextMenu(rowOf("feature/ui"), { clientX: 100, clientY: 100 });
     menu = screen.getByRole("menu");
     expect(within(menu).queryByRole("menuitem", { name: "切换到此分支" })).toBeNull();
-    expect(within(menu).queryByRole("menuitem", { name: "删除…" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "删除分支…" })).toBeNull();
     expect(within(menu).queryByRole("menuitem", { name: /合并到当前分支/ })).toBeNull();
     expect(within(menu).getByRole("menuitem", { name: "从此分支新建分支…" })).toBeTruthy();
     expect(within(menu).getByRole("menuitem", { name: "重命名…" })).toBeTruthy();
@@ -393,7 +393,7 @@ describe("分支右键菜单", () => {
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
     if (entry === "menu") {
       await fireEvent.contextMenu(rowOf("main"), { clientX: 40, clientY: 40 });
-      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "删除…" }));
+      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "删除分支…" }));
     } else {
       await fireEvent.click(screen.getByRole("button", { name: "删除 main" }));
     }

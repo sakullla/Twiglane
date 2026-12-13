@@ -542,7 +542,7 @@
       { id: "select-all", label: "全选", icon: "select-all", run: () => paneApi?.selectAll() },
       { separator: true },
       { id: "find", label: "查找…", icon: "search", shortcut: keys("Mod+F"), run: () => void openFind() },
-      { id: "clear", label: "清屏", icon: "trash", run: () => paneApi?.clear() },
+      { id: "clear", label: "清屏", icon: "eraser", run: () => paneApi?.clear() },
       { separator: true },
       {
         id: "split",
@@ -609,6 +609,7 @@
         {
           id: "close-others",
           label: "关闭其他标签页",
+          icon: "x",
           disabledReason: layout.groups.length < 2 ? "没有其他标签页" : undefined,
           danger: true,
           run: () => void closeOtherGroups(groupId),

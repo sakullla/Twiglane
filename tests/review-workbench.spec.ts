@@ -1218,7 +1218,7 @@ describe("审查抽屉/浮层 Esc 分层与目录精修（T2）", () => {
     await fireEvent.contextMenu(diffLine, { clientX: 80, clientY: 60 });
     const copySubmenuTrigger = await screen.findByRole("menuitem", { name: "复制" });
     await fireEvent.click(copySubmenuTrigger);
-    const copyPatchBtn = await screen.findByRole("menuitem", { name: /复制此块差异（Patch）/ });
+    const copyPatchBtn = await screen.findByRole("menuitem", { name: /此块差异（Patch）/ });
     await fireEvent.click(copyPatchBtn);
 
     expect(onCopyText).toHaveBeenCalledTimes(1);

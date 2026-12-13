@@ -179,12 +179,10 @@
   import ConfirmDialog from "./lib/components/ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./lib/components/ContextMenu.svelte";
   import {
-    copyPathSubmenu,
-    externalToolMenuGroup,
+    copyPathEntries,
     ignoreSubmenu,
     joinMenuGroups,
-    openWithSubmenu,
-    repoDefaultSubmenu,
+    openTargetsMenuEntries,
     revealInSystemLabel,
   } from "./lib/menu-helpers";
   import {
@@ -2317,57 +2315,39 @@
     return openExternalTool({ ...request, repoPath: opened.summary.path });
   }
 
-  /** 文件行菜单里的外部编辑器入口：带工具名的主项、「用…打开」子菜单，未配置时置灰并给出设置入口。 */
-  function externalEditorEntries(path: string, deleted: boolean): ContextMenuEntry[] {
-    return externalToolMenuGroup(externalToolContext, [
-      {
-        kind: "editor",
-        id: "external-editor",
-        disabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : null),
-        run: (toolId) => void launchExternalTool({ kind: "editor", relativePath: path, toolId }),
-      },
-    ]);
-  }
-
-  /** 「打开方式 ▸」：外部编辑器入口排在最前，其后是默认程序与系统文件管理器。 */
-  function fileOpenWithSubmenu(path: string, deleted: boolean): ContextMenuEntry | null {
-    const item = openWithSubmenu({
+  /** 文件行菜单里的打开入口：默认编辑器高频直达 + 严格单层「打开方式 ▸」（绝不嵌套 3 层）。 */
+  function fileOpenEntries(path: string, deleted: boolean): ContextMenuEntry[] {
+    return openTargetsMenuEntries({
+      context: externalToolContext,
+      target: "file",
       remote: Boolean(remoteKey),
       deleted,
-      defaultApp: { run: () => void openWithDefault(path) },
-      reveal: { run: () => void revealInFolder(path) },
+      externalEditorDisabledReason: externalToolDisabledReason ?? (deleted ? "文件已删除，工作区里没有它" : null),
+      promoteDefaultEditor: true,
+      onOpenEditor: (toolId) => void launchExternalTool({ kind: "editor", relativePath: path, toolId }),
+      onOpenDefault: () => void openWithDefault(path),
+      onReveal: () => void revealInFolder(path),
     });
-    if (!item || !("submenu" in item) || !item.submenu) return item;
-    return { ...item, submenu: [...externalEditorEntries(path, deleted), { separator: true }, ...item.submenu] };
   }
 
-  /** 仓库级外部工具入口（标题栏仓库菜单）：编辑器、终端与「设为本仓库默认」。 */
+  /** 仓库级打开入口（标题栏仓库菜单）：默认编辑器/终端直达 + 单层「打开方式 ▸」+ 多工具时才出的「设为本仓库默认 ▸」。 */
   let repoExternalToolEntries = $derived.by<ContextMenuEntry[]>(() => {
     if (!opened) return [];
-    const entries = externalToolMenuGroup(externalToolContext, [
-      {
-        kind: "editor",
-        id: "external-editor",
-        target: "repo",
-        disabledReason: externalToolDisabledReason,
-        run: (toolId) => void launchExternalTool({ kind: "editor", relativePath: null, toolId }),
-      },
-      {
-        kind: "terminal",
-        id: "external-terminal",
-        target: "repo",
-        disabledReason: externalToolDisabledReason,
-        run: (toolId) => void launchExternalTool({ kind: "terminal", relativePath: null, toolId }),
-      },
-    ]);
-    const defaults = externalToolDisabledReason
-      ? null
-      : repoDefaultSubmenu({
-          context: externalToolContext,
-          repoKey: opened.summary.path,
-          onSetRepoDefault: (kind, toolId) => void setRepoDefaultTool(kind, toolId),
-        });
-    return defaults ? [...entries, defaults] : entries;
+    const repoPath = opened.summary.path;
+    return openTargetsMenuEntries({
+      context: externalToolContext,
+      target: "repo",
+      remote: Boolean(remoteKey),
+      externalEditorDisabledReason: externalToolDisabledReason,
+      externalTerminalDisabledReason: externalToolDisabledReason,
+      promoteDefaultEditor: true,
+      promoteDefaultTerminal: true,
+      onOpenEditor: (toolId) => void launchExternalTool({ kind: "editor", relativePath: null, toolId }),
+      onOpenTerminal: (toolId) => void launchExternalTool({ kind: "terminal", relativePath: null, toolId }),
+      onReveal: () => void revealRepoRoot(repoPath),
+      revealLabel: remoteKey ? "在远端文件树中显示" : undefined,
+      onSetRepoDefault: (kind, toolId) => void setRepoDefaultTool(kind, toolId),
+    });
   });
 
   async function setRepoDefaultTool(kind: ExternalToolKind, toolId: string | null) {
@@ -7158,7 +7138,7 @@
     }
   }
 
-  /** 右键已选文件：动作作用于全部选中，冲突文件排除并说明，放弃仍先列出全部影响（R19）。 */
+  /** 右键已选文件：动作作用于全部选中，冲突文件排除并说明，危险操作独立沉底（R19）。 */
   function batchContextMenu(point: { x: number; y: number }) {
     const busy = writeLocked ? switchBlockedReason(commandState) : undefined;
     const { stage, unstage, discard, conflicts } = batch;
@@ -7167,39 +7147,33 @@
     if (unstage.length > 0) primary.push({ id: "unstage", label: `取消暂存 ${unstage.length} 个文件`, icon: "minus", disabledReason: busy, run: () => void runBatch("unstage", unstage) });
     const stashablePaths = [...new Set(selectedRows.filter((item) => !item.unmerged).map((item) => item.path))];
     if (stashablePaths.length > 0) {
-      primary.push({
-        id: "stash-selected",
-        label: `临时保存所选 ${stashablePaths.length} 个文件…`,
-        icon: "archive",
-        disabledReason: busy,
-        run: () => openStash(stashablePaths),
-      });
+      primary.push(
+        {
+          id: "stash-selected",
+          label: `临时保存所选 ${stashablePaths.length} 个文件…`,
+          icon: "archive",
+          disabledReason: busy,
+          run: () => openStash(stashablePaths),
+        },
+        {
+          id: "export-patch-selected",
+          label: `导出所选 ${stashablePaths.length} 个文件的补丁…`,
+          icon: "download",
+          run: () => openPatch("export", { kind: "worktree", paths: stashablePaths }),
+        },
+      );
     }
-    if (discard.length > 0) primary.push({ id: "discard", label: `放弃 ${discard.length} 个文件的更改…`, icon: "trash", danger: true, disabledReason: busy, run: () => void recovery?.discard(discard) });
     if (conflicts > 0) primary.push({ heading: `已排除 ${conflicts} 个冲突文件，请到分支合并里处理` });
-    const secondary: (ContextMenuEntry | null)[] = [
-      copyPathSubmenu({
-        onCopyRelative: () => void copyText(selectedRows.map((item) => item.path).join("\n"), "相对路径"),
-        onCopyAbsolute: () => void copyText(selectedRows.map((item) => absolutePath(item.path)).join("\n"), "完整路径"),
-        onCopyName: () => void copyText(selectedRows.map((item) => item.path.split("/").pop() ?? item.path).join("\n"), "文件名"),
-      }),
-      stashablePaths.length > 0
-        ? {
-            id: "more-submenu",
-            label: "更多",
-            icon: "more",
-            submenu: [
-              {
-                id: "export-patch-selected",
-                label: `导出所选 ${stashablePaths.length} 个文件的补丁…`,
-                icon: "download",
-                run: () => openPatch("export", { kind: "worktree", paths: stashablePaths }),
-              },
-            ],
-          }
-        : null,
-    ];
-    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, secondary), label: `${selectedRows.length} 个文件的操作` };
+    const secondary = copyPathEntries({
+      onCopyRelative: () => void copyText(selectedRows.map((item) => item.path).join("\n"), "相对路径"),
+      onCopyAbsolute: () => void copyText(selectedRows.map((item) => absolutePath(item.path)).join("\n"), "完整路径"),
+      onCopyName: () => void copyText(selectedRows.map((item) => item.path.split("/").pop() ?? item.path).join("\n"), "文件名"),
+    });
+    const danger: ContextMenuEntry[] =
+      discard.length > 0
+        ? [{ id: "discard", label: `放弃 ${discard.length} 个文件的更改…`, icon: "trash", danger: true, disabledReason: busy, run: () => void recovery?.discard(discard) }]
+        : [];
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, secondary, danger), label: `${selectedRows.length} 个文件的操作` };
   }
 
   function fileContextMenu(row: FileRow, point: { x: number; y: number }) {
@@ -7219,21 +7193,21 @@
       primary.push({ id: "unstage", label: "取消暂存", icon: "minus", shortcut: "空格", disabledReason: busy, run: () => void unstagePath(row.path) });
     }
     if (!row.unmerged) {
-      primary.push({
-        id: "stash-file",
-        label: "临时保存此文件…",
-        icon: "archive",
-        disabledReason: busy,
-        run: () => openStash([row.path]),
-      });
-      primary.push({
-        id: "discard",
-        label: row.untracked ? "删除未跟踪文件…" : "放弃更改…",
-        icon: "trash",
-        danger: true,
-        disabledReason: busy,
-        run: () => void recovery?.discard([row.path]),
-      });
+      primary.push(
+        {
+          id: "stash-file",
+          label: "临时保存此文件…",
+          icon: "archive",
+          disabledReason: busy,
+          run: () => openStash([row.path]),
+        },
+        {
+          id: "export-patch-file",
+          label: "导出补丁文件…",
+          icon: "download",
+          run: () => openPatch("export", { kind: "worktree", paths: [row.path] }),
+        },
+      );
     }
     const inspect: ContextMenuEntry[] = [
       { id: "history", label: "查看文件历史", icon: "history", run: () => openFileHistory(row.path) },
@@ -7251,9 +7225,9 @@
         setFullFile(!diffFullFile);
       },
     });
-    const submenus: (ContextMenuEntry | null)[] = [
-      fileOpenWithSubmenu(row.path, deleted),
-      copyPathSubmenu({
+    const openAndCopy: (ContextMenuEntry | null)[] = [
+      ...fileOpenEntries(row.path, deleted),
+      ...copyPathEntries({
         onCopyRelative: () => void copyText(row.path, "相对路径"),
         onCopyAbsolute: () => void copyText(absolutePath(row.path), "完整路径"),
         onCopyName: () => void copyText(row.path.split("/").pop() ?? row.path, "文件名"),
@@ -7266,23 +7240,20 @@
             onIgnoreLocal: () => void ignore(row.path, true),
           })
         : null,
-      !row.unmerged
-        ? {
-            id: "more-submenu",
-            label: "更多",
-            icon: "more",
-            submenu: [
-              {
-                id: "export-patch-file",
-                label: "导出补丁文件…",
-                icon: "download",
-                run: () => openPatch("export", { kind: "worktree", paths: [row.path] }),
-              },
-            ],
-          }
-        : null,
     ];
-    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, inspect, submenus), label: `${row.path} 的操作` };
+    const danger: ContextMenuEntry[] = !row.unmerged
+      ? [
+          {
+            id: "discard",
+            label: row.untracked ? "删除未跟踪文件…" : "放弃更改…",
+            icon: "trash",
+            danger: true,
+            disabledReason: busy,
+            run: () => void recovery?.discard([row.path]),
+          },
+        ]
+      : [];
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(primary, inspect, openAndCopy, danger), label: `${row.path} 的操作` };
   }
 
   /**
@@ -7319,9 +7290,9 @@
         });
       }
     }
-    const submenus: (ContextMenuEntry | null)[] = [
-      fileOpenWithSubmenu(path, deleted),
-      copyPathSubmenu({
+    const openAndCopy: (ContextMenuEntry | null)[] = [
+      ...fileOpenEntries(path, deleted),
+      ...copyPathEntries({
         onCopyRelative: () => void copyText(path, "相对路径"),
         onCopyAbsolute: () => void copyText(absolutePath(path), "完整路径"),
         onCopyName: () => void copyText(name, "文件名"),
@@ -7334,7 +7305,7 @@
           })
         : null,
     ];
-    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(viewGroup, submenus), label: `${path} 的操作` };
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(viewGroup, openAndCopy), label: `${path} 的操作` };
   }
 
   function refreshSwitcherOverview() {
@@ -7594,7 +7565,7 @@
 
   function repoContextMenu(repo: RecentRepo, point: { x: number; y: number }, head: RepoHead | null = null, probe = false, locked = false) {
     const current = repo.path === opened?.summary.path;
-    const entries: ContextMenuEntry[] = [
+    const openGroup: ContextMenuEntry[] = [
       {
         id: "open",
         label: current ? "当前仓库" : "打开",
@@ -7608,7 +7579,7 @@
       {
         id: "reveal",
         label: isRemoteRepositoryKey(repo.path) ? "在远端文件树中显示" : revealInSystemLabel(false),
-        icon: "folder",
+        icon: "folder-open",
         run: async () => {
           try {
             if (isRemoteRepositoryKey(repo.path)) {
@@ -7632,19 +7603,20 @@
       if (!current) await openRecent(repo.path);
       if (opened?.summary.path === repo.path) show();
     };
-    entries.push({ separator: true });
-    entries.push({ id: "git-changes", label: "查看改动", icon: "file-diff", disabledReason: blocked, run: openThen(() => { closeTask(); showChanges(); }) });
-    entries.push({ id: "git-history", label: "查看提交历史", icon: "history", disabledReason: blocked, run: openThen(() => { closeTask(); showHistory(); }) });
+    const inspectGroup: ContextMenuEntry[] = [
+      { id: "git-changes", label: "查看改动", icon: "file-diff", disabledReason: blocked, run: openThen(() => { closeTask(); showChanges(); }) },
+      { id: "git-history", label: "查看提交历史", icon: "history", disabledReason: blocked, run: openThen(() => { closeTask(); showHistory(); }) },
+    ];
     // 「从列表移除」只对最近列表里的仓库有意义：总览也会列出枚举出来的附属工作区。
     const inProject = selectedProject
       ? withoutProjectLocation(selectedProject.manifest, repo.path, projects.hostId, remoteProjectHosts, projectCheckout) !== null
       : false;
+    const dangerGroup: ContextMenuEntry[] = [];
     if (inProject || recent.some((item) => item.path === repo.path)) {
-      entries.push({ separator: true });
-      entries.push({ id: "forget", label: inProject ? "从项目移除" : "从最近列表移除", icon: "x", danger: true, run: () => void forget(repo.path) });
+      dangerGroup.push({ id: "forget", label: inProject ? "从项目移除" : "从最近列表移除", icon: "x", danger: true, run: () => void forget(repo.path) });
     }
     if (head?.worktree) {
-      entries.push({
+      dangerGroup.push({
         id: "remove-worktree",
         label: head.missing ? "删除空工作区…" : "删除工作区…",
         icon: "trash",
@@ -7658,7 +7630,7 @@
       });
     } else if (probe && !head && !isRemoteRepositoryKey(repo.path)) {
       // 状态还没读到（行上显示「?」）：先把入口给出来，点击时再确认它是不是附属工作区。
-      entries.push({
+      dangerGroup.push({
         id: "remove-worktree",
         label: "删除工作区…",
         icon: "trash",
@@ -7682,7 +7654,7 @@
         },
       });
     }
-    contextMenu = { x: point.x, y: point.y, entries, label: `${repo.name} 的操作` };
+    contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(openGroup, inspectGroup, dangerGroup), label: `${repo.name} 的操作` };
   }
 
   function scheduleDraftSave() {

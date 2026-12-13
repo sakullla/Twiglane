@@ -351,7 +351,7 @@ describe("单一阅读模式与被删入口（R3、R4）", () => {
     await fireEvent.contextMenu(outlineRow("src/b.ts"));
     const menu = await screen.findByRole("menu");
     expect(within(menu).getByRole("menuitem", { name: "查看文件历史" })).toBeTruthy();
-    expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制" })).toBeTruthy();
     expect(within(menu).getByRole("menuitem", { name: revealInSystemLabel(false) })).toBeTruthy();
     expect(within(menu).queryByRole("menuitem", { name: "在文件管理器中显示" })).toBeNull();
     expect(within(menu).queryByRole("menuitem", { name: /暂存|已审阅|编辑/ })).toBeNull();

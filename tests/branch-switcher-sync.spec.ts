@@ -188,12 +188,12 @@ describe("分支弹层的同步徽标与不切换的拉取 / 推送", () => {
     await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith("已发布 solo 并建立上游。"));
   });
 
-  it("其他工作区检出的分支不能在这里拉取；忙碌时推送给出原因", async () => {
+  it("其他工作区检出的分支切到精简工作区菜单，不再列出拉取/切换，忙碌时打开工作区给出原因", async () => {
     mocks.branchList.mockResolvedValue({ generation: 4, branches: [local("main"), local("dev", "origin/dev", { worktree: "/wt" })] });
     show({ blockedReason: "正在写入，稍后再试" });
     const menu = await menuFor("dev");
-    expect(within(menu).getByRole("menuitem", { name: /^拉取/ }).getAttribute("title")).toBe("正被其他工作区使用：/wt");
-    expect(within(menu).getByRole("menuitem", { name: /^推送/ }).getAttribute("title")).toBe("正在写入，稍后再试");
+    expect(within(menu).queryByRole("menuitem", { name: /^拉取/ })).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: "打开此工作区" }).getAttribute("title")).toBe("正在写入，稍后再试");
   });
 
   it("重命名就地展开表单；删除交给分支管理里统一的删除确认", async () => {

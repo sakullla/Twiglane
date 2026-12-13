@@ -2637,7 +2637,9 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
     const head = document.querySelector<HTMLElement>('.multi-file[data-path="gen/file-1.ts"] .multi-file-head')!;
     await fireEvent.contextMenu(head, { clientX: 20, clientY: 20 });
     const second = await screen.findByRole("menu", { name: "gen/file-1.ts 的操作" });
-    await fireEvent.click(within(second).getByRole("menuitem", { name: /复制文件路径/ }));
+    await fireEvent.click(within(second).getByRole("menuitem", { name: "复制" }));
+    const copySub = await screen.findByRole("menu", { name: "复制" });
+    await fireEvent.click(within(copySub).getByRole("menuitem", { name: "相对路径" }));
     expect(onCopyPath).toHaveBeenCalledWith("gen/file-1.ts");
     await fireEvent.contextMenu(head, { clientX: 20, clientY: 20 });
     await fireEvent.click(within(await screen.findByRole("menu", { name: "gen/file-1.ts 的操作" })).getByRole("menuitem", { name: /查看文件历史/ }));

@@ -22,6 +22,7 @@
   } from "../blame";
   import { normalizeError } from "../errors";
   import { selectionLines } from "../find-seed";
+  import { joinMenuGroups } from "../menu-helpers";
   import { portal } from "../portal";
   import { createHighlight } from "../syntax/highlight.svelte";
   import { effectiveLanguage } from "../syntax/prefs.svelte";
@@ -580,15 +581,29 @@
   }
 
   function openLineContextMenu(event: MouseEvent, no: number) {
-    if (!onLineHistory && !onOpenCommit && !onCopy) return;
+    const selectedText = typeof window !== "undefined" ? (window.getSelection()?.toString() ?? "") : "";
+    if (!selectedText && !onLineHistory && !onOpenCommit && !onCopy) return;
     event.preventDefault();
     const domSpan = selectionLines("data-line");
     const span = domSpan ?? (selectedRange && no >= selectedRange.start && no <= selectedRange.end ? selectedRange : { start: no, end: no });
     const at = owner[no] ?? -1;
     const commit = at >= 0 ? commits[groups[at].commit] : null;
-    const entries: ContextMenuEntry[] = [];
+    const copyGroup: ContextMenuEntry[] = [];
+    if (selectedText) {
+      copyGroup.push({
+        id: "copy-selection",
+        label: "复制选中内容",
+        icon: "copy",
+        shortcut: formatShortcutLabel("Mod+C"),
+        run: () => {
+          if (onCopy) onCopy(selectedText, "选中内容");
+          else void navigator.clipboard?.writeText(selectedText).catch(() => {});
+        },
+      });
+    }
+    const gitGroup: ContextMenuEntry[] = [];
     if (onLineHistory) {
-      entries.push({
+      gitGroup.push({
         id: "line-history",
         label: span.start === span.end ? `查看第 ${span.start} 行历史` : `查看第 ${span.start}–${span.end} 行历史`,
         icon: "history",
@@ -596,11 +611,13 @@
       });
     }
     if (commit && !commit.uncommitted && onOpenCommit) {
-      entries.push({ id: "open-commit", label: `在历史中查看 ${commit.oid.slice(0, 7)}`, icon: "commit", run: () => onOpenCommit?.(commit.oid) });
+      gitGroup.push({ id: "open-commit", label: `在历史中查看 ${commit.oid.slice(0, 7)}`, icon: "commit", run: () => onOpenCommit?.(commit.oid) });
     }
+    const commitCopyGroup: ContextMenuEntry[] = [];
     if (commit && !commit.uncommitted && onCopy) {
-      entries.push({ id: "copy-oid", label: "复制提交号", icon: "copy", run: () => onCopy?.(commit.oid, "提交号") });
+      commitCopyGroup.push({ id: "copy-oid", label: "复制提交哈希", icon: "copy", run: () => onCopy?.(commit.oid, "提交哈希") });
     }
+    const entries = joinMenuGroups(copyGroup, gitGroup, commitCopyGroup);
     if (entries.length > 0) {
       menu = { x: event.clientX, y: event.clientY, entries, label: `第 ${no} 行的追溯操作` };
     }

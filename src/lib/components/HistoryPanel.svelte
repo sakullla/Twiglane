@@ -32,7 +32,15 @@
   import type { CommitLineTotals } from "../history";
   import { bucketByDirectory, filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
-  import { copyCommitFlatItems, copyCommitSubmenu, externalToolMenuEntries, joinMenuGroups, revealInSystemLabel } from "../menu-helpers";
+  import {
+    copyCommitFlatItems,
+    copyCommitSubmenu,
+    copyPathEntries,
+    externalToolMenuEntries,
+    joinMenuGroups,
+    openTargetsMenuEntries,
+    repoAbsolutePath,
+  } from "../menu-helpers";
   import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext } from "../external-tools";
   import type {
     BisectState,
@@ -704,9 +712,12 @@
               run: () => onExportPatch?.(ordered),
             } satisfies ContextMenuEntry]
           : []),
-        { id: "hash", label: "复制哈希", icon: "copy", run: () => void copyText(ordered.join("\n"), ` ${ordered.length} 个提交哈希`) },
+        { id: "hash", label: "复制提交哈希", icon: "copy", run: () => void copyText(ordered.join("\n"), `${ordered.length} 个提交哈希`) },
       ];
-      entries = joinMenuGroups(compareGroup, applyGroup, exportGroup);
+      const multiHeading: ContextMenuEntry = { heading: `已选 ${ordered.length} 个提交` };
+      entries = compareGroup.length > 0
+        ? joinMenuGroups([multiHeading, ...compareGroup], applyGroup, exportGroup)
+        : joinMenuGroups([multiHeading, ...applyGroup], exportGroup);
     } else {
       const isHead = commit.oid === opened.snapshot.branch.headOid;
       const headGroup: ContextMenuEntry[] = isHead
@@ -827,9 +838,9 @@
           ]
         : [];
       const rewriteSubmenu = joinMenuGroups(rewritePrimary, rewriteFixup);
-      const rewriteFlatGroup: ContextMenuEntry[] = [...rewritePrimary, ...rewriteFixup];
       const copyOptions = {
         onCopyHash: () => void copyText(commit.oid, `提交哈希 ${shortOid(commit.oid)}`),
+        onCopyShortHash: () => void copyText(shortOid(commit.oid), `短哈希 ${shortOid(commit.oid)}`),
         onCopyShortSummary: () => void copyText(`${shortOid(commit.oid)} ${commit.summary}`, "短哈希与摘要"),
         onCopySummary: () => void copyText(commit.summary, "提交说明"),
         onCopyFullMessage: () => void copyFullCommitMessage(commit),
@@ -863,7 +874,8 @@
           coreGroup,
           createGroup,
           tagGroup,
-          rewriteFlatGroup,
+          rewritePrimary,
+          rewriteFixup,
           copyCommitFlatItems(copyOptions),
           moreItems,
         );
@@ -899,7 +911,10 @@
     context?: { commit: HistoryCommit; parentOid: string | null; root: boolean } | null,
   ) {
     const relative = file.path;
-    const contextGroup: ContextMenuEntry[] = [];
+    const remoteRepo = isRemoteRepositoryKey(opened.summary.path);
+    const rootPath = opened.summary.remotePath ?? opened.summary.path;
+    const restoreGroup: ContextMenuEntry[] = [];
+    const inspectGroup: ContextMenuEntry[] = [];
     if (context) {
       const worktreeFile = opened.snapshot.files.find((item) => item.path === relative);
       const hasConflict = opened.snapshot.files.some((item) => item.unmerged);
@@ -922,7 +937,7 @@
         return undefined;
       };
       if (onRestoreCommitFile) {
-        contextGroup.push(
+        restoreGroup.push(
           {
             id: "restore-at",
             label: "恢复此文件到此版本…",
@@ -951,9 +966,20 @@
           },
         );
       }
+      if (onCompareCommitWorktree) {
+        const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");
+        inspectGroup.push({
+          id: "compare-worktree",
+          label: "与当前工作区对比",
+          icon: "git-compare",
+          disabledReason: !canCompareCap
+            ? "当前远端组件版本较旧，不支持与工作区对比，请升级远端组件"
+            : undefined,
+          run: () => onCompareCommitWorktree?.({ commit: context.commit, file }),
+        });
+      }
       if (onOpenExternalDiff) {
-        const remoteRepo = isRemoteRepositoryKey(opened.summary.path);
-        contextGroup.push(
+        inspectGroup.push(
           ...externalToolMenuEntries(externalTools, {
             kind: "diffTool",
             id: "external-diff",
@@ -979,25 +1005,27 @@
           }),
         );
       }
-      if (onCompareCommitWorktree) {
-        const canCompareCap = hasRemoteCap(repoPath, "commitWorktreeFileDiff");
-        contextGroup.push({
-          id: "compare-worktree",
-          label: "与当前工作区对比",
-          icon: "git-compare",
-          disabledReason: !canCompareCap
-            ? "当前远端组件版本较旧，不支持与工作区对比，请升级远端组件"
-            : undefined,
-          run: () => onCompareCommitWorktree?.({ commit: context.commit, file }),
-        });
-      }
     }
-    const baseGroup: ContextMenuEntry[] = [
-      { id: "history", label: "查看此文件历史", icon: "history", run: () => onFilePath(relative) },
-      { id: "copy", label: "复制相对路径", icon: "copy", run: () => void copyText(relative, `相对路径 ${relative}`) },
-      { id: "reveal", label: revealInSystemLabel(isRemoteRepositoryKey(opened.summary.path)), icon: "folder-open", run: () => void revealFile(relative) },
+    inspectGroup.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFilePath(relative) });
+    const openAndCopyGroup: ContextMenuEntry[] = [
+      ...openTargetsMenuEntries({
+        context: externalTools,
+        target: "file",
+        remote: remoteRepo,
+        onReveal: () => void revealFile(relative),
+      }),
+      ...copyPathEntries({
+        onCopyRelative: () => void copyText(relative, `相对路径 ${relative}`),
+        onCopyAbsolute: () => void copyText(repoAbsolutePath(rootPath, relative), "完整路径"),
+        onCopyName: () => void copyText(relative.split("/").pop() ?? relative, "文件名"),
+      }),
     ];
-    menu = { x: point.x, y: point.y, entries: joinMenuGroups(contextGroup, baseGroup), label: `文件 ${relative} 的操作` };
+    menu = {
+      x: point.x,
+      y: point.y,
+      entries: joinMenuGroups(restoreGroup, inspectGroup, openAndCopyGroup),
+      label: `文件 ${relative} 的操作`,
+    };
   }
 
   async function revealFile(relative: string) {
@@ -2641,14 +2669,14 @@
     const rect = anchor.getBoundingClientRect();
     const short = shortOid(oid);
     const entries: ContextMenuEntry[] = [
-      { id: "copy-hash", label: "复制完整哈希", icon: "copy", run: () => void copyText(oid, `提交哈希 ${short}`) },
+      { id: "copy-hash", label: "复制提交哈希", icon: "copy", run: () => void copyText(oid, `提交哈希 ${short}`) },
       { id: "copy-short", label: `复制短哈希（${short}）`, icon: "copy", run: () => void copyText(short, `短哈希 ${short}`) },
-      { id: "copy-short-summary", label: "复制短哈希 + 摘要", icon: "copy", run: () => void copyText(`${short} ${summary}`.trim(), "短哈希与摘要") },
+      { id: "copy-short-summary", label: "复制短哈希与摘要", icon: "copy", run: () => void copyText(`${short} ${summary}`.trim(), "短哈希与摘要") },
       {
         id: "copy-message",
-        label: body ? "复制完整提交说明" : "复制提交摘要",
+        label: body ? "复制完整提交说明" : "复制提交说明",
         icon: "copy",
-        run: () => void copyText([summary, body].filter(Boolean).join("\n\n"), body ? "提交说明" : "提交摘要"),
+        run: () => void copyText([summary, body].filter(Boolean).join("\n\n"), body ? "完整提交说明" : "提交说明"),
       },
     ];
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: `复制提交 ${short}` };

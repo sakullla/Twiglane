@@ -16,9 +16,9 @@
     type StatusSnapshot,
   } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
-  import { externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
+  import { copyPathEntries, externalToolMenuEntries, joinMenuGroups, openTargetsMenuEntries, repoAbsolutePath } from "../menu-helpers";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
-  import ContextMenu, { isContextKey, pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -69,23 +69,53 @@
     externalDiffDisabledReason = null,
   }: Props = $props();
 
-  /** 临时保存预览文件行的外部对比入口：右键、菜单键或 Shift+F10。 */
+  async function copyFileText(text: string, what: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotice(`已复制${what}`);
+    } catch {
+      onFailure({ code: "clipboard", message: `无法写入剪贴板，请手动复制${what}。` });
+    }
+  }
+
+  /** 临时保存预览文件行的右键菜单：外部对比（若已配置）+ 定位与路径复制。 */
   function openPreviewFileMenu(oid: string, file: StashFileChange, point: { x: number; y: number }, returnFocusEl: HTMLElement | null) {
-    if (!onOpenExternalDiff) return;
+    const remoteRepo = Boolean(opened.summary.host || opened.summary.remotePath);
+    const rootPath = opened.summary.remotePath ?? opened.summary.path;
     const request: ExternalToolRequest = file.untracked
       ? { kind: "diffTool", relativePath: file.path, oldRev: null, newRev: `${oid}^3` }
       : { kind: "diffTool", relativePath: file.path, originalPath: file.originalPath ?? null, oldRev: `${oid}^1`, newRev: oid };
+    const diffGroup: ContextMenuEntry[] = onOpenExternalDiff
+      ? externalToolMenuEntries(externalTools, {
+          kind: "diffTool",
+          id: "stash-external-diff",
+          fallbackLabel: "用外部对比工具查看",
+          disabledReason: externalDiffDisabledReason,
+          run: (toolId) => onOpenExternalDiff?.({ ...request, toolId }),
+        })
+      : [];
+    const openAndCopyGroup: ContextMenuEntry[] = [
+      ...openTargetsMenuEntries({
+        context: externalTools,
+        target: "file",
+        remote: remoteRepo,
+        onReveal: !remoteRepo && typeof api.revealPath === "function"
+          ? () => void api.revealPath(opened.summary.path, file.path).catch((error) => onFailure(normalizeError(error)))
+          : null,
+      }),
+      ...copyPathEntries({
+        onCopyRelative: () => void copyFileText(file.path, "相对路径"),
+        onCopyAbsolute: () => void copyFileText(repoAbsolutePath(rootPath, file.path), "完整路径"),
+        onCopyName: () => void copyFileText(splitPath(file.path).name, "文件名"),
+      }),
+    ];
+    const entries = joinMenuGroups(diffGroup, openAndCopyGroup);
+    if (entries.length === 0) return;
     recordMenuReturnFocus = returnFocusEl;
     recordMenu = {
       x: point.x,
       y: point.y,
-      entries: externalToolMenuEntries(externalTools, {
-        kind: "diffTool",
-        id: "stash-external-diff",
-        fallbackLabel: "用外部对比工具查看",
-        disabledReason: externalDiffDisabledReason,
-        run: (toolId) => onOpenExternalDiff?.({ ...request, toolId }),
-      }),
+      entries,
       label: `${splitPath(file.path).name} 的操作`,
     };
   }

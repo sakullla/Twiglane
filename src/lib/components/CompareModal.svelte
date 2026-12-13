@@ -21,8 +21,8 @@
   import { splitPath, statusMark, type FileNavState } from "../ui";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest } from "../external-tools";
-  import { externalToolMenuEntries } from "../menu-helpers";
-  import ContextMenu, { isContextKey, pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
+  import { copyPathEntries, externalToolMenuEntries, joinMenuGroups, openTargetsMenuEntries, repoAbsolutePath } from "../menu-helpers";
+  import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -104,15 +104,43 @@
     });
   }
 
+  async function copyFileText(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // 剪贴板不可用时静默忽略。
+    }
+  }
+
   function openFileMenu(file: CommitFileChange, point: { x: number; y: number }): void {
-    if (!onExternalTool) return;
-    const entries = externalToolMenuEntries(externalTools, {
-      kind: "diffTool",
-      id: "compare-external-diff",
-      fallbackLabel: "用外部对比工具查看",
-      disabledReason: externalDiffReason ?? (!baseRef?.oid || !headRef?.oid ? MISSING_OID_REASON : null),
-      run: (toolId) => openExternalDiff(file, toolId),
-    });
+    const remoteRepo = isRemoteRepositoryKey(opened.summary.path);
+    const rootPath = opened.summary.remotePath ?? opened.summary.path;
+    const diffGroup: ContextMenuEntry[] = onExternalTool
+      ? externalToolMenuEntries(externalTools, {
+          kind: "diffTool",
+          id: "compare-external-diff",
+          fallbackLabel: "用外部对比工具查看",
+          disabledReason: externalDiffReason ?? (!baseRef?.oid || !headRef?.oid ? MISSING_OID_REASON : null),
+          run: (toolId) => openExternalDiff(file, toolId),
+        })
+      : [];
+    const openAndCopyGroup: ContextMenuEntry[] = [
+      ...openTargetsMenuEntries({
+        context: externalTools,
+        target: "file",
+        remote: remoteRepo,
+        onReveal: !remoteRepo && typeof api.revealPath === "function"
+          ? () => void api.revealPath(opened.summary.path, file.path).catch(() => {})
+          : null,
+      }),
+      ...copyPathEntries({
+        onCopyRelative: () => void copyFileText(file.path),
+        onCopyAbsolute: () => void copyFileText(repoAbsolutePath(rootPath, file.path)),
+        onCopyName: () => void copyFileText(splitPath(file.path).name),
+      }),
+    ];
+    const entries = joinMenuGroups(diffGroup, openAndCopyGroup);
+    if (entries.length === 0) return;
     fileMenu = { x: point.x, y: point.y, entries, label: `${splitPath(file.path).name} 的操作` };
   }
 

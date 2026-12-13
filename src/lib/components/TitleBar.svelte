@@ -417,34 +417,35 @@
     const openGroup: ContextMenuEntry[] = [];
     if (externalToolEntries) {
       openGroup.push(...externalToolEntries);
-    }
-    if (!externalToolEntries && onOpenExternalEditor) {
-      openGroup.push({
-        id: "external-editor",
-        label: "在外部编辑器中打开",
-        icon: "code",
-        disabledReason: externalToolsDisabledReason ?? undefined,
-        run: () => onOpenExternalEditor?.(),
-      });
-    }
-    if (!externalToolEntries && onOpenExternalTerminal) {
-      openGroup.push({
-        id: "external-terminal",
-        label: "在外部终端中打开",
-        icon: "terminal",
-        disabledReason: externalToolsDisabledReason ?? undefined,
-        run: () => onOpenExternalTerminal?.(),
-      });
-    }
-    if (onRevealRepo) {
-      openGroup.push({
-        id: "reveal-repo",
-        label: remote
-          ? "在远端文件树中显示"
-          : revealInSystemLabel(false, false, platform === "macos" ? "MacIntel" : ""),
-        icon: "folder-open",
-        run: () => onRevealRepo?.(),
-      });
+    } else {
+      if (onOpenExternalEditor) {
+        openGroup.push({
+          id: "external-editor",
+          label: "在外部编辑器中打开",
+          icon: "code",
+          disabledReason: externalToolsDisabledReason ?? undefined,
+          run: () => onOpenExternalEditor?.(),
+        });
+      }
+      if (onOpenExternalTerminal) {
+        openGroup.push({
+          id: "external-terminal",
+          label: "在外部终端中打开",
+          icon: "terminal",
+          disabledReason: externalToolsDisabledReason ?? undefined,
+          run: () => onOpenExternalTerminal?.(),
+        });
+      }
+      if (onRevealRepo) {
+        openGroup.push({
+          id: "reveal-repo",
+          label: remote
+            ? "在远端文件树中显示"
+            : revealInSystemLabel(false, false, platform === "macos" ? "MacIntel" : ""),
+          icon: "folder-open",
+          run: () => onRevealRepo?.(),
+        });
+      }
     }
     const repoGroup: ContextMenuEntry[] = [];
     if (onIgnoreRules) {

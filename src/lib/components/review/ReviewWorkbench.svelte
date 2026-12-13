@@ -8,7 +8,7 @@
   import { shortOid } from "../../history";
   import { branchLabel, filterRows, groupFiles, parentDirectory } from "../../labels";
   import { LatestReadQueue } from "../../latest-read";
-  import { revealInSystemLabel } from "../../menu-helpers";
+  import { copyPathEntries, joinMenuGroups, repoAbsolutePath, revealInSystemLabel } from "../../menu-helpers";
   import {
     anchorKey,
     anchorLabel,
@@ -1003,16 +1003,23 @@
     onBlameFile(path, null, target?.no ?? null, null);
   }
 
-  /** 目录行的右键菜单：只有阅读类动作（历史、追溯、复制路径、在文件管理器中显示）。 */
+  /** 目录行的右键菜单：阅读类动作（历史、追溯、定位、统一路径复制）。 */
   function openFileMenu(row: FileRow, point: { x: number; y: number }): void {
-    const entries: ContextMenuEntry[] = [];
-    if (onFileHistory) entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(row.path) });
-    if (onBlameFile && row.unstaged !== "deleted") entries.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", run: () => onBlameFile?.(row.path) });
-    if (onCopyPaths || onReveal) {
-      if (entries.length > 0) entries.push({ separator: true });
-      if (onCopyPaths) entries.push({ id: "copy", label: "复制相对路径", icon: "copy", run: () => onCopyPaths?.([row.path]) });
-      if (onReveal) entries.push({ id: "reveal", label: revealLabel, icon: "folder", run: () => onReveal?.(row.path) });
-    }
+    const inspectGroup: ContextMenuEntry[] = [];
+    if (onFileHistory) inspectGroup.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(row.path) });
+    if (onBlameFile && row.unstaged !== "deleted") inspectGroup.push({ id: "blame", label: "逐行追溯（Blame）", icon: "user", run: () => onBlameFile?.(row.path) });
+    const rootPath = opened.summary.remotePath ?? opened.summary.path;
+    const locateGroup: ContextMenuEntry[] = [
+      ...(onReveal ? [{ id: "reveal", label: revealLabel, icon: "folder-open" as const, run: () => onReveal?.(row.path) }] : []),
+      ...(onCopyPaths
+        ? copyPathEntries({
+            onCopyRelative: () => onCopyPaths?.([row.path]),
+            onCopyAbsolute: () => onCopyPaths?.([repoAbsolutePath(rootPath, row.path)]),
+            onCopyName: () => onCopyPaths?.([row.path.split("/").pop() ?? row.path]),
+          })
+        : []),
+    ];
+    const entries = joinMenuGroups(inspectGroup, locateGroup);
     if (entries.length === 0) return;
     fileMenu = { ...point, entries, label: `${row.path} 的操作` };
   }

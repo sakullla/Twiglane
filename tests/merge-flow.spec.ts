@@ -191,7 +191,7 @@ describe("合并面板：冲突文件右键与完成页", () => {
     expect(event.defaultPrevented).toBe(true);
     const menu = await screen.findByRole("menu", { name: "b.md 的操作" });
     expect(within(menu).getByRole("menuitem", { name: "整个文件采用当前（main）" })).toBeTruthy();
-    expect(within(menu).getByRole("menuitem", { name: "复制路径" })).toBeTruthy();
+    expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
     await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledWith("/repo", "docs/b.md", "theirs", null, 4, 9));
     await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith("docs/b.md 已标记为已解决。"));

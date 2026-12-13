@@ -307,12 +307,12 @@ export function externalToolLabel(
   return tool ? labelForTool(kind, toolDisplayName(tool), target) : genericLabel(kind, target);
 }
 
-/** 「用…打开」子菜单标题（按类别区分，同一菜单里编辑器与终端的子菜单不重名）。 */
+/** 「用其他…打开」子菜单标题（仅在同类别配置了 3 个及以上工具时用于收起其余工具）。 */
 export function openWithToolLabel(kind: ExternalToolKind): string {
-  if (kind === "diffTool") return "用…对比";
-  if (kind === "mergeTool") return "用…合并";
-  if (kind === "terminal") return "用…打开终端";
-  return "用…打开";
+  if (kind === "diffTool") return "用其他工具对比";
+  if (kind === "mergeTool") return "用其他工具合并";
+  if (kind === "terminal") return "用其他终端打开";
+  return "用其他编辑器打开";
 }
 
 /** 未配置该类别工具的原因；配置未知（null）时返回 null。 */

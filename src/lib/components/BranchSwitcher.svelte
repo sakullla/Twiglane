@@ -712,27 +712,54 @@
     const current = isCurrent(branch);
     const occupied = elsewhere(branch) ?? undefined;
 
-    const navigationGroup: ContextMenuEntry[] = [];
+    // 被其他工作区占用的分支：只列出能做的操作（打开工作区、新建分支、对比、合并、变基、复制），
+    // 不再用 5 条重复灰显项把菜单拉长（与分支管理弹窗的 worktreeMenu 保持一致）。
+    if (occupied && !current) {
+      const worktreeHead: ContextMenuEntry[] = [
+        { heading: "已在其他工作区中检出" },
+        ...(branch.worktree
+          ? [{ id: "open-worktree", label: "打开此工作区", icon: "folder-open" as const, disabledReason: busy, run: () => void openWorktree(branch) }]
+          : []),
+      ];
+      const worktreeBranch: ContextMenuEntry[] = [
+        { id: "create", label: "从此分支新建分支…", icon: "plus", disabledReason: busy, run: () => onCreateBranch(branch.name) },
+        ...(onCompare
+          ? [{
+              id: "compare",
+              label: "与当前分支对比…",
+              icon: "git-compare" as const,
+              disabledReason: (working ? `${working}…` : openingWorktree ? "正在打开工作区" : undefined) ?? compareReason(branch),
+              run: () => {
+                if (working || openingWorktree || !branch.targetOid) return;
+                onCompare({ kind: branch.remote ? "remote" : "local", name: branch.name, oid: branch.targetOid });
+              },
+            }]
+          : []),
+        ...(onMergeBranch
+          ? [{ id: "merge", label: `合并到当前分支（${currentName ?? "HEAD"}）…`, icon: "merge" as const, disabledReason: busy, run: () => onMergeBranch?.(branch.name) }]
+          : []),
+        ...(onRebaseBranch && currentName
+          ? [{ id: "rebase", label: "把当前分支变基到此分支…", icon: "branch" as const, disabledReason: busy, run: () => onRebaseBranch?.(branch.name) }]
+          : []),
+      ];
+      const worktreeOther: ContextMenuEntry[] = [
+        { id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) },
+        { id: "manage", label: "在分支管理中打开…", icon: "settings", run: () => onCommand("task.branch") },
+      ];
+      menu = { x: point.x, y: point.y, entries: joinMenuGroups(worktreeHead, worktreeBranch, worktreeOther), label: `${branch.name} 的操作` };
+      return;
+    }
+
+    const primaryGroup: ContextMenuEntry[] = [];
     if (!current) {
-      navigationGroup.push({
+      primaryGroup.push({
         id: "switch",
         label: branch.remote ? "检出为本地分支并切换" : "切换到此分支",
         icon: "check-circle",
-        disabledReason: occupied ?? busy,
+        disabledReason: busy,
         run: () => void choose(branch),
       });
-      if (branch.worktree) {
-        navigationGroup.push({
-          id: "open-worktree",
-          label: "打开此工作区",
-          icon: "folder-open",
-          disabledReason: busy,
-          run: () => void openWorktree(branch),
-        });
-      }
     }
-
-    const syncGroup: ContextMenuEntry[] = [];
     if (!branch.remote) {
       const track = tracks.get(branch.name);
       const upstream = track?.upstream ?? branch.upstream;
@@ -740,12 +767,12 @@
       const ahead = track?.ahead ?? 0;
       const noUpstream = upstream ? undefined : "没有上游分支，无法拉取；可以先推送并建立上游";
       const gone = track?.gone ? `上游 ${upstream} 已从远程删除` : undefined;
-      syncGroup.push(
+      primaryGroup.push(
         {
           id: "pull",
           label: current ? "拉取（快进）" : behind > 0 ? `拉取 ${behind} 个提交（快进，不切换）` : "拉取（快进，不切换）",
           icon: "download",
-          disabledReason: noUpstream ?? gone ?? (current ? undefined : occupied) ?? busy,
+          disabledReason: noUpstream ?? gone ?? busy,
           run: () => pullBranch(branch),
         },
         {
@@ -758,7 +785,7 @@
       );
     }
 
-    const branchGroup: ContextMenuEntry[] = [
+    const branchAndMergeGroup: ContextMenuEntry[] = [
       {
         id: "create",
         label: "从此分支新建分支…",
@@ -768,7 +795,7 @@
       },
     ];
     if (onCompare && !current) {
-      branchGroup.push({
+      branchAndMergeGroup.push({
         id: "compare",
         label: "与当前分支对比…",
         icon: "git-compare",
@@ -783,11 +810,9 @@
         },
       });
     }
-
-    const mergeGroup: ContextMenuEntry[] = [];
     if (!current) {
       if (onMergeBranch) {
-        mergeGroup.push({
+        branchAndMergeGroup.push({
           id: "merge",
           label: `合并到当前分支（${currentName ?? "HEAD"}）…`,
           icon: "merge",
@@ -796,36 +821,39 @@
         });
       }
       if (onMergeInto && !branch.remote && currentName) {
-        mergeGroup.push({
+        branchAndMergeGroup.push({
           id: "merge-into",
           label: `把 ${currentName} 合并到此分支…`,
           icon: "merge",
-          disabledReason: occupied ?? busy,
+          disabledReason: busy,
           run: () => onMergeInto?.(branch.name),
         });
       }
       if (onRebaseBranch && currentName) {
-        mergeGroup.push({
+        branchAndMergeGroup.push({
           id: "rebase",
           label: "把当前分支变基到此分支…",
           icon: "branch",
-          disabledReason: occupied ?? busy,
+          disabledReason: busy,
           run: () => onRebaseBranch?.(branch.name),
         });
       }
     }
 
-    const editGroup: ContextMenuEntry[] = [];
+    const editAndManageGroup: ContextMenuEntry[] = [];
     if (!branch.remote) {
-      editGroup.push({
+      editAndManageGroup.push({
         id: "rename",
         label: "重命名…",
         icon: "pencil",
-        disabledReason: (current ? undefined : occupied) ?? busy,
+        disabledReason: busy,
         run: () => startRename(branch),
       });
     }
-    editGroup.push({ id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) });
+    editAndManageGroup.push(
+      { id: "copy", label: "复制分支名", icon: "copy", run: () => void copyName(branch.name) },
+      { id: "manage", label: "在分支管理中打开…", icon: "settings", run: () => onCommand("task.branch") },
+    );
 
     const dangerGroup: ContextMenuEntry[] = [];
     if (!current) {
@@ -835,7 +863,7 @@
           label: "删除分支…",
           icon: "trash",
           danger: true,
-          disabledReason: occupied ?? busy,
+          disabledReason: busy,
           run: () => onDeleteBranch?.(branch),
         });
       } else {
@@ -850,19 +878,7 @@
       }
     }
 
-    const manageGroup: ContextMenuEntry[] = [
-      { id: "manage", label: "在分支管理中打开…", icon: "settings", run: () => onCommand("task.branch") },
-    ];
-
-    const entries = joinMenuGroups(
-      navigationGroup,
-      syncGroup,
-      branchGroup,
-      mergeGroup,
-      editGroup,
-      dangerGroup,
-      manageGroup,
-    );
+    const entries = joinMenuGroups(primaryGroup, branchAndMergeGroup, editAndManageGroup, dangerGroup);
     menu = { x: point.x, y: point.y, entries, label: `${branch.name} 的操作` };
   }
 

@@ -1801,7 +1801,7 @@
   }
 
   function batchEntries(names: readonly string[]): ContextMenuEntry[] {
-    const entry = (action: TagBatchAction, label: string, icon: "arrow-up" | "trash" | "cloud" | "download" | "check-circle", danger = false): ContextMenuEntry => {
+    const entry = (action: TagBatchAction, label: string, icon: "arrow-up" | "upload" | "trash" | "cloud" | "download" | "check-circle", danger = false): ContextMenuEntry => {
       const count = batchTargets(action, names).length;
       return {
         id: `batch-${action}`,
@@ -1813,8 +1813,13 @@
       };
     };
     return joinMenuGroups(
-      [entry("push", `推送到 ${remote}`, "arrow-up"), entry("fetch", "从远程拉取", "download"), entry("verify", "验证签名", "check-circle")],
-      [entry("deleteLocal", "删除本地标签", "trash", true), entry("deleteRemote", `从远程删除（${remote}）`, "cloud", true)],
+      [
+        { heading: `已选 ${names.length} 个标签` },
+        entry("push", `推送到 ${remote}`, "upload"),
+        entry("fetch", "从远程拉取", "download"),
+        entry("verify", "验证签名", "check-circle"),
+      ],
+      [entry("deleteLocal", "删除本地标签", "trash", true), entry("deleteRemote", `从 ${remote} 删除`, "cloud", true)],
     );
   }
 
@@ -1882,28 +1887,39 @@
       }
     }
 
-    const syncGroup: ContextMenuEntry[] = [];
+    if (tag.signed) {
+      const key = tagVerifyKey(tag);
+      inspectGroup.push({
+        id: "verify",
+        label: "验证签名",
+        icon: "check-circle",
+        disabledReason: verifying.has(key) ? "正在验证签名" : typeof api.tagVerify !== "function" ? "当前版本不支持验证签名" : undefined,
+        run: () => void verifyTag(tag),
+      });
+    }
+
+    const actionGroup: ContextMenuEntry[] = [...refEntries(tag)];
     if (status.canPush) {
-      syncGroup.push({
+      actionGroup.push({
         id: "push",
         label: `推送到 ${remote}`,
-        icon: "arrow-up",
+        icon: "upload",
         disabledReason: busyReason,
         run: () => void push(tag),
       });
     }
     if (status.tone === "danger") {
-      syncGroup.push({
+      actionGroup.push({
         id: "force-push",
         label: `强制推送到 ${remote}（覆盖远程）…`,
-        icon: "arrow-up",
+        icon: "upload",
         danger: true,
         disabledReason: busyReason,
         run: () => askForcePush(tag),
       });
     }
 
-    const editGroup: ContextMenuEntry[] = [
+    const editAndCopyGroup: ContextMenuEntry[] = [
       {
         id: "move",
         label: "移动到其它提交…",
@@ -1918,19 +1934,6 @@
         disabledReason: busyReason,
         run: () => openMove(tag),
       },
-    ];
-    if (tag.signed) {
-      const key = tagVerifyKey(tag);
-      editGroup.push({
-        id: "verify",
-        label: "验证签名",
-        icon: "check-circle",
-        disabledReason: verifying.has(key) ? "正在验证签名" : typeof api.tagVerify !== "function" ? "当前版本不支持验证签名" : undefined,
-        run: () => void verifyTag(tag),
-      });
-    }
-
-    const copyGroup: ContextMenuEntry[] = [
       { id: "copy-name", label: "复制标签名", icon: "copy", run: () => void copyTagName(tag.name) },
       { id: "copy-oid", label: "复制目标哈希", icon: "copy", run: () => void copyOid(tag.targetOid, true) },
     ];
@@ -1966,7 +1969,7 @@
       );
     }
 
-    const entries = joinMenuGroups(inspectGroup, refEntries(tag), syncGroup, editGroup, copyGroup, dangerGroup);
+    const entries = joinMenuGroups(inspectGroup, actionGroup, editAndCopyGroup, dangerGroup);
     menuReturnFocus = returnFocusEl;
     menu = { x: point.x, y: point.y, entries, label: `标签 ${tag.name} 的操作` };
   }

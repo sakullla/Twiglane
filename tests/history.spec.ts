@@ -1663,7 +1663,7 @@ describe("历史面板", () => {
     expect(within(union).queryByText("b.txt")).toBeNull();
     expect(commitDetail).not.toHaveBeenCalledWith("/repo", second.oid, null, 3, 1);
     await fireEvent.contextMenu(screen.getByRole("option", { name: /commit-1/ }));
-    expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual(["拣选这些提交", "还原这些提交…", "复制哈希"]);
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual(["拣选这些提交", "还原这些提交…", "复制提交哈希"]);
     await fireEvent.click(screen.getByRole("menuitem", { name: "拣选这些提交" }));
     await waitFor(() => expect(cherryPickCommits).toHaveBeenCalledWith("/repo", [first.oid, second.oid], 3, 1));
     expect(onNotice).toHaveBeenCalledWith("已按从旧到新拣选到当前分支。没有推送。");
@@ -1867,14 +1867,14 @@ describe("历史面板", () => {
     const revealLabel = revealInSystemLabel(false);
     await fireEvent.contextMenu(fileRow);
     expect(screen.getAllByRole("menuitem").map((item) => item.querySelector(".context-label")?.textContent)).toEqual([
-      "查看此文件历史",
-      "复制相对路径",
+      "查看文件历史",
       revealLabel,
+      "复制",
     ]);
     expect(screen.queryByRole("menuitem", { name: /拣选/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /检出/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /哈希/ })).toBeNull();
-    await fireEvent.click(screen.getByRole("menuitem", { name: "查看此文件历史" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "查看文件历史" }));
     expect(onFilePath).toHaveBeenCalledWith("notes.txt");
     await fireEvent.contextMenu(fileRow);
     await fireEvent.click(screen.getByRole("menuitem", { name: revealLabel }));
@@ -3469,8 +3469,8 @@ describe("历史多提交目录分组、高亮筛选、父提交跳转与短 Has
     await fireEvent.click(more);
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const formats = screen.getAllByRole("menuitem").map((item) => item.textContent?.trim());
-    expect(formats).toEqual(["复制完整哈希", `复制短哈希（${childCommit.oid.slice(0, 7)}）`, "复制短哈希 + 摘要", "复制提交摘要"]);
-    await fireEvent.click(screen.getByRole("menuitem", { name: "复制短哈希 + 摘要" }));
+    expect(formats).toEqual(["复制提交哈希", `复制短哈希（${childCommit.oid.slice(0, 7)}）`, "复制短哈希与摘要", "复制提交说明"]);
+    await fireEvent.click(screen.getByRole("menuitem", { name: "复制短哈希与摘要" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${childCommit.oid.slice(0, 7)} feature work`));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     // 详情头只剩一处「复制完整提交标识」直达按钮，不再并排多枚长得一样的复制按钮
@@ -3750,18 +3750,18 @@ describe("历史全部文件：布局持久化、自动换行与统一复制反�
     });
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制此块差异（Patch）");
+    await pickMenuItem(rootMenu(), "复制", "此块差异（Patch）");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制此块差异（Patch）"));
     expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("+const next = 2;"));
 
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("已复制当前文件差异"));
     expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("-const prev = 1;\n+const next = 2;"));
 
     // 剪贴板写入失败时上报统一失败回调
     await fireEvent.contextMenu(addRow, { clientX: 60, clientY: 60 });
-    await pickMenuItem(rootMenu(), "复制", "复制当前文件差异");
+    await pickMenuItem(rootMenu(), "复制", "当前文件差异");
     await waitFor(() =>
       expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard", message: expect.stringContaining("剪贴板") })),
     );
@@ -4022,11 +4022,11 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "查看第 1 行历史" }));
     expect(onLineHistory).toHaveBeenCalledWith("src/demo.ts", 1, 1, "new");
 
-    // 2. 非代码行（hunk 头）且无文字选区：隐藏「复制选中内容」与「复制此行代码」，主项退为「复制文件路径」。
+    // 2. 非代码行（hunk 头）且无文字选区：隐藏「复制选中内容」与「复制此行代码」，主项退为「复制相对路径」。
     const hunkRow = container.querySelector<HTMLElement>(".diff-line.hunk")!;
     await fireEvent.contextMenu(hunkRow, { clientX: 60, clientY: 60 });
     const hunkLabels = within(rootMenu()).getAllByRole("menuitem").map((el) => el.querySelector(".context-label")?.textContent);
-    expect(hunkLabels).toEqual(["复制文件路径", "复制", "查看选中行历史"]);
+    expect(hunkLabels).toEqual(["复制相对路径", "复制", "查看选中行历史"]);
     expect(hunkLabels).not.toContain("复制选中内容");
     expect(hunkLabels).not.toContain("复制此行代码");
   });
@@ -4139,8 +4139,9 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
       ["修订最近提交…", "撤销最近提交并保留改动"],
       ["检出此提交", "拣选到当前分支", "重置当前分支到此提交…", "还原此提交…"],
       ["从此提交新建分支…", "在此提交新建标签…"],
-      ["丢弃此提交…", "从这里交互式变基…", "创建修复提交", "创建合并修正提交"],
-      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+      ["丢弃此提交…", "从这里交互式变基…"],
+      ["创建修复提交", "创建合并修正提交"],
+      ["复制提交哈希", "复制短哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
       ["从这里开始二分排查…", "导出补丁文件…"],
     ]);
     expect(within(flatHeadMenu).getByRole("menuitem", { name: "丢弃此提交…" }).classList.contains("danger")).toBe(true);
@@ -4166,8 +4167,9 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     expect(menuGroups(flatPrevMenu)).toEqual([
       ["检出此提交", "拣选到当前分支", "重置当前分支到此提交…", "还原此提交…"],
       ["从此提交新建分支…", "在此提交新建标签…"],
-      ["修改此提交说明…", "丢弃此提交…", "从这里交互式变基…", "创建修复提交", "创建合并修正提交"],
-      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+      ["修改此提交说明…", "丢弃此提交…", "从这里交互式变基…"],
+      ["创建修复提交", "创建合并修正提交"],
+      ["复制提交哈希", "复制短哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
       ["从这里开始二分排查…", "导出补丁文件…"],
     ]);
     await fireEvent.click(within(flatPrevMenu).getByRole("menuitem", { name: "修改此提交说明…" }));
@@ -4208,7 +4210,7 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     expect(menuGroups(rootMenu())).toEqual([
       ["检出此提交", "拣选到当前分支", "还原此提交…"],
       ["从此提交新建分支…"],
-      ["复制提交哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
+      ["复制提交哈希", "复制短哈希", "复制短哈希与摘要", "复制提交说明", "复制完整提交说明"],
     ]);
     await fireEvent.keyDown(rootMenu(), { key: "Escape" });
 
@@ -4218,7 +4220,7 @@ describe("R5 历史深度检索、双提交直接对比与提交扩展入口", (
     await fireEvent.contextMenu(prevRow);
     expect(menuGroups(rootMenu())).toEqual([
       ["拣选这些提交", "还原这些提交…"],
-      ["复制哈希"],
+      ["复制提交哈希"],
     ]);
   });
 });
@@ -4374,25 +4376,20 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
       });
 
       await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
-      await pickMenuItem(rootMenu(), "用…对比", "Meld");
+      await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "用 Meld 对比" }));
       expect(onOpenExternalDiff).toHaveBeenLastCalledWith(
         expect.objectContaining({ path: "notes.txt", oldRev: row.parents[0], newRev: row.oid, toolId: "meld" }),
       );
     });
 
-    it("未配置对比工具时入口置灰并说明原因，可直达外部工具设置", async () => {
+    it("未配置对比工具时不在顶层灰显占位，避免撑长菜单", async () => {
       const onOpenExternalDiff = vi.fn();
       const onOpenSettings = vi.fn();
       setup({ onOpenExternalDiff, externalTools: { repoKey: "/repo", config: configWith([]), onOpenSettings } });
       await waitFor(() => expect(document.querySelector(".history-files .file-row")).toBeTruthy());
       await fireEvent.contextMenu(document.querySelector<HTMLElement>(".history-files .file-row")!);
-      const item = within(rootMenu()).getByRole("menuitem", { name: /外部对比工具/ });
-      expect(item.getAttribute("aria-disabled")).toBe("true");
-      expect(rootMenu().textContent).toContain("未配置");
-      await fireEvent.click(item);
+      expect(within(rootMenu()).queryByRole("menuitem", { name: /外部对比工具/ })).toBeNull();
       expect(onOpenExternalDiff).not.toHaveBeenCalled();
-      await fireEvent.click(within(rootMenu()).getByRole("menuitem", { name: "外部工具设置…" }));
-      expect(onOpenSettings).toHaveBeenCalledTimes(1);
     });
   });
 

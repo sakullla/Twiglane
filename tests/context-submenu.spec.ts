@@ -366,9 +366,9 @@ describe("共享菜单工厂 menu-helpers", () => {
     });
     expect(copyMenu.label).toBe("复制");
     expect(copyMenu.submenu?.map((entry) => ("id" in entry ? entry.label : null))).toEqual([
-      "复制相对路径",
-      "复制完整路径",
-      "复制文件名",
+      "相对路径",
+      "完整路径",
+      "文件名",
     ]);
 
     const openMenu = openWithSubmenu({

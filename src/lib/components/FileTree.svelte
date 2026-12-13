@@ -3,7 +3,7 @@
   import { fileTone } from "../file-kind";
   import { FILTER_EXTRA_LIMIT, FILE_ROW_HEIGHT, rowIndex, type ChangeDecorations, type FileSelectionMode, type FileTreeRow, type NameDirection } from "../files.svelte";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
-  import { externalToolMenuGroup, joinMenuGroups, openWithDefaultLabel, revealInSystemLabel, type ExternalToolMenuOptions } from "../menu-helpers";
+  import { copyPathEntries, ignoreSubmenu, joinMenuGroups, openTargetsMenuEntries, revealInSystemLabel } from "../menu-helpers";
   import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest, type ExternalToolTarget } from "../external-tools";
   import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
   import { TERMS } from "../glossary";
@@ -201,37 +201,36 @@
     else onOpenExternalTerminal?.(path);
   }
 
-  /** 一行（或仓库根）的外部编辑器 / 终端入口：主项带工具名，另有「用…打开」子菜单。 */
-  function externalGroup(
-    path: string,
-    target: ExternalToolTarget,
-    reasons: { editor?: string; terminal?: string },
-    ids: { editor: string; terminal: string },
-  ): ContextMenuEntry[] {
-    const items: ExternalToolMenuOptions[] = [];
-    if (hasExternalEditor) {
-      items.push({
-        kind: "editor",
-        id: ids.editor,
-        icon: "code",
-        target,
-        fallbackLabel: target === "repo" ? "在外部编辑器中打开仓库" : "在外部编辑器中打开",
-        disabledReason: reasons.editor,
-        run: (toolId) => launchExternal("editor", path, toolId),
-      });
-    }
-    if (hasExternalTerminal) {
-      items.push({
-        kind: "terminal",
-        id: ids.terminal,
-        icon: "terminal",
-        target,
-        fallbackLabel: target === "repo" ? "在外部终端中打开仓库" : "在外部终端中打开",
-        disabledReason: reasons.terminal,
-        run: (toolId) => launchExternal("terminal", path, toolId),
-      });
-    }
-    return externalToolMenuGroup(externalTools, items);
+  /** 一行（或仓库根）的打开入口：默认编辑器高频直达 + 统一单层「打开方式 ▸」。 */
+  function openGroup(options: {
+    path: string;
+    target: ExternalToolTarget;
+    deleted?: boolean;
+    editorReason?: string;
+    terminalReason?: string;
+    onOpenDefault?: (() => void) | null;
+    onReveal?: (() => void) | null;
+    extraInSubmenu?: readonly ContextMenuEntry[];
+    promoteDefaultTerminal?: boolean;
+    idPrefix?: string;
+  }): ContextMenuEntry[] {
+    const remoteReason = remote ? EXTERNAL_TOOL_REMOTE_REASON : undefined;
+    return openTargetsMenuEntries({
+      context: externalTools,
+      target: options.target,
+      remote,
+      deleted: options.deleted,
+      externalEditorDisabledReason: options.editorReason ?? remoteReason,
+      externalTerminalDisabledReason: options.terminalReason ?? remoteReason,
+      promoteDefaultEditor: true,
+      promoteDefaultTerminal: options.promoteDefaultTerminal,
+      onOpenEditor: hasExternalEditor ? (toolId) => launchExternal("editor", options.path, toolId) : null,
+      onOpenTerminal: hasExternalTerminal ? (toolId) => launchExternal("terminal", options.path, toolId) : null,
+      onOpenDefault: options.onOpenDefault ?? null,
+      onReveal: options.onReveal ?? null,
+      extraInSubmenu: options.extraInSubmenu,
+      idPrefix: options.idPrefix,
+    });
   }
   let submoduleByPath = $derived(submoduleMap(submodules));
 
@@ -422,53 +421,35 @@
   let contentSearchShortcut = $derived(effectiveShortcutLabel("files.search"));
 
   /**
-   * 右键菜单的设计（单项）：
-   *   打开/查看（文件）或 新建与目录内搜索（目录）
-   *   ─ 复制相对路径 / 复制完整路径 / 系统定位
-   *   ─ 重命名或移动 / 复制到 / 删除
-   *   ─ 更多 ▸（复制名称、插入终端、拆成逐级目录、忽略规则）
-   * 常用动作一层直达，只留一个「更多」子菜单；与哪一行无关的树级开关不再塞进行菜单，
-   * 改由筛选框旁的「文件树选项」按钮和空白处右键提供。
+   * 右键菜单的设计（单项，全应用统一 5 段式）：
+   *   核心动作（文件：查看改动/历史/Blame；目录：新建与目录内搜索）
+   *   ─ 打开与复制（默认编辑器高频直达、单层「打开方式 ▸」、统一「复制 ▸」）
+   *   ─ 结构编辑与次级操作（重命名或移动、复制到、拆成逐级目录、忽略 ▸）
+   *   ─ 危险操作（删除…，独立沉底）
    */
-  function copyPathEntries(row: FileTreeRow): ContextMenuEntry[] {
+  function copyPathMenu(row: FileTreeRow): ContextMenuEntry[] {
     if (!onCopyPath) return [];
-    return [
-      { id: "copy-rel", label: "复制相对路径", icon: "copy", run: () => onCopyPath?.(row.path, "相对路径") },
-      {
-        id: "copy-abs",
-        label: "复制完整路径",
-        icon: "link",
-        run: () => onCopyPath?.(toAbsolute ? toAbsolute(row.path) : row.path, "完整路径"),
-      },
-    ];
+    const name = row.path.split("/").pop() ?? row.path;
+    const what = row.expandable ? "目录名" : "文件名";
+    return copyPathEntries({
+      nameLabel: what,
+      onCopyRelative: () => onCopyPath?.(row.path, "相对路径"),
+      onCopyAbsolute: () => onCopyPath?.(toAbsolute ? toAbsolute(row.path) : row.path, "完整路径"),
+      onCopyName: () => onCopyPath?.(name, what),
+    });
   }
 
-  /**
-   * 系统定位：本机仓库在资源管理器/访达里显示；远端仓库没有本机目录，
-   * 目录本身就在这棵树里，「定位」没有意义，只给文件留「在本机显示临时副本」。
-   */
-  function externalToolEntries(row: FileTreeRow): ContextMenuEntry[] {
-    const remoteReason = remote ? EXTERNAL_TOOL_REMOTE_REASON : undefined;
-    return externalGroup(
-      row.path,
-      row.expandable ? "dir" : "file",
-      {
-        editor: externalEditorDisabledReason ?? remoteReason ?? (row.deleted ? "文件已删除，工作区里没有它" : undefined),
-        terminal: externalTerminalDisabledReason ?? remoteReason ?? (row.deleted ? "目标已从工作区删除" : undefined),
-      },
-      { editor: "open-external-editor", terminal: "open-external-terminal" },
-    );
-  }
-
-  function revealEntries(row: FileTreeRow): ContextMenuEntry[] {
-    if (!onReveal) return [];
-    if (remote && (row.expandable || row.deleted)) return [];
-    return [{
-      id: "reveal",
-      label: revealInSystemLabel(remote, row.deleted),
-      icon: "folder-open",
-      run: () => onReveal?.(row.path, row.expandable),
-    }];
+  function openAndLocateEntries(row: FileTreeRow): ContextMenuEntry[] {
+    return openGroup({
+      path: row.path,
+      target: row.expandable ? "dir" : "file",
+      deleted: row.deleted,
+      editorReason: externalEditorDisabledReason ?? (row.deleted ? "文件已删除，工作区里没有它" : undefined),
+      terminalReason: externalTerminalDisabledReason ?? (row.deleted ? "目标已从工作区删除" : undefined),
+      onOpenDefault: !row.expandable && onOpenDefault ? () => onOpenDefault?.(row.path) : null,
+      onReveal: onReveal && !(remote && (row.expandable || row.deleted)) ? () => onReveal?.(row.path, row.expandable) : null,
+      extraInSubmenu: terminalEntry([row.path], row.deleted),
+    });
   }
 
   function terminalEntry(paths: string[], deleted = false): ContextMenuEntry[] {
@@ -517,55 +498,36 @@
     ];
   }
 
-  /** 结构操作：重命名最常用放第一，删除放最后并标红。 */
-  function entryActionEntries(row: FileTreeRow): ContextMenuEntry[] {
+  /** 结构编辑（重命名、复制），删除独立放在底部危险区。 */
+  function entryEditEntries(row: FileTreeRow): ContextMenuEntry[] {
     if (!onEntryAction) return [];
     const blocked = (disabled ? BUSY_REASON : entryBlockedReason(row)) ?? undefined;
     const run = (action: FileEntryAction) => () => onEntryAction?.(action, row);
     return [
       { id: "move-entry", label: "重命名或移动…", icon: "pencil", shortcut: "F2", disabledReason: blocked, run: run("move") },
       { id: "copy-entry", label: "复制到…", icon: "copy", disabledReason: blocked, run: run("copy") },
-      { id: "delete-entry", label: "删除…", icon: "trash", danger: true, shortcut: "Delete", disabledReason: blocked, run: run("delete") },
     ];
   }
 
-  /**
-   * 忽略规则：与改动列表同一组两项，按右键目标的路径写规则（目录写入后整棵子树都不再列出）。
-   * 已在忽略范围内的条目不重复写规则，删除墓碑也不需要，两项灰显并说明原因。
-   */
-  function ignoreEntries(row: FileTreeRow): ContextMenuEntry[] {
-    if (!onIgnore) return [];
-    const blocked = disabled
-      ? BUSY_REASON
-      : row.segment
-        ? "这一行只表示目录层级，不是可操作的项目"
-        : row.deleted
-          ? "文件已从工作区删除，不需要再写忽略规则"
-          : row.ignored
-            ? "已经处于忽略状态，不会重复写入规则"
-            : undefined;
+  /** 危险操作：删除独立沉底并标红。 */
+  function entryDangerEntries(row: FileTreeRow): ContextMenuEntry[] {
+    if (!onEntryAction) return [];
+    const blocked = (disabled ? BUSY_REASON : entryBlockedReason(row)) ?? undefined;
     return [
-      { id: "ignore-git", label: "加入 .gitignore", icon: "eye", disabledReason: blocked, run: () => onIgnore?.(row.path, false) },
-      { id: "ignore-local", label: "仅本地忽略（.git/info/exclude）", icon: "eye", disabledReason: blocked, run: () => onIgnore?.(row.path, true) },
+      { id: "delete-entry", label: "删除…", icon: "trash", danger: true, shortcut: "Delete", disabledReason: blocked, run: () => onEntryAction?.("delete", row) },
     ];
   }
 
-  /** 低频动作收进唯一的「更多」子菜单：复制名称、插入终端、拆成逐级目录与忽略规则。 */
-  function moreEntries(row: FileTreeRow): ContextMenuEntry[] {
-    const items: ContextMenuEntry[] = [];
-    if (onCopyPath) {
-      const name = row.path.split("/").pop() ?? row.path;
-      const what = row.expandable ? "目录名" : "文件名";
-      items.push({ id: "copy-name", label: `复制${what}`, icon: "copy", run: () => onCopyPath?.(name, what) });
-    }
-    items.push(...terminalEntry([row.path], row.deleted));
-    if (row.splittable) items.push({ id: "split", label: "拆成逐级目录", icon: "list", run: () => onSplit(row) });
-    const ignore = ignoreEntries(row);
-    if (ignore.length > 0) {
-      if (items.length > 0) items.push({ separator: true });
-      items.push(...ignore);
-    }
-    return items.length > 0 ? [{ id: "more", label: "更多", icon: "more", submenu: items }] : [];
+  /** 忽略规则：与改动列表共用统一「忽略 ▸」子菜单；已忽略、已删除或目录层级段直接省略，不占行。 */
+  function ignoreMenuEntries(row: FileTreeRow): ContextMenuEntry[] {
+    if (!onIgnore || row.segment || row.deleted || row.ignored) return [];
+    return [
+      ignoreSubmenu({
+        disabledReason: disabled ? BUSY_REASON : undefined,
+        onIgnoreGitignore: () => onIgnore?.(row.path, false),
+        onIgnoreLocal: () => onIgnore?.(row.path, true),
+      }),
+    ];
   }
 
   /** 菜单标题与复制/移动/删除的数量用收敛后的目标，不按未收敛的选中行数。 */
@@ -650,18 +612,25 @@
 
   function batchMenuEntries(): ContextMenuEntry[] {
     const actions: ContextMenuEntry[] = [];
+    const danger: ContextMenuEntry[] = [];
     if (onBatchEntry) {
       const run = (action: "copy" | "move" | "delete") => () => onBatchEntry?.(action, batchRows);
-      actions.push({ id: "copy-selected", label: `复制 ${batchRows.length} 项到…`, icon: "copy", disabledReason: batchReason, run: run("copy") });
       actions.push({ id: "move-selected", label: `移动 ${batchRows.length} 项到…`, icon: "pencil", disabledReason: batchReason, run: run("move") });
-      actions.push({ id: "delete-selected", label: `删除 ${batchRows.length} 项…`, icon: "trash", danger: true, shortcut: "Delete", disabledReason: batchReason, run: run("delete") });
+      actions.push({ id: "copy-selected", label: `复制 ${batchRows.length} 项到…`, icon: "copy", disabledReason: batchReason, run: run("copy") });
+      danger.push({ id: "delete-selected", label: `删除 ${batchRows.length} 项…`, icon: "trash", danger: true, shortcut: "Delete", disabledReason: batchReason, run: run("delete") });
     }
     actions.push(...blockedNotes());
 
     const paths: ContextMenuEntry[] = [];
     if (onCopyPath) {
-      paths.push({ id: "copy-selected-rel", label: "复制相对路径", icon: "copy", run: () => copySelected() });
-      paths.push({ id: "copy-selected-abs", label: "复制完整路径", icon: "link", run: () => copySelected(true) });
+      paths.push(
+        ...copyPathEntries({
+          nameLabel: "名称",
+          onCopyRelative: () => copySelected(false),
+          onCopyAbsolute: () => copySelected(true),
+          onCopyName: () => onCopyPath?.(selectedRows.map((row) => row.path.split("/").pop() ?? row.path).join("\n"), `${selectedRows.length} 个名称`),
+        }),
+      );
     }
     if (onReveal && !remote) paths.push({ id: "reveal-selected", label: revealInSystemLabel(false), icon: "folder-open", run: revealSelected });
     paths.push(...terminalEntry(selectedRows.map((row) => row.path)));
@@ -670,6 +639,7 @@
       [{ heading: `已选 ${batchRows.length} 项` }, ...actions],
       paths,
       [{ id: "clear-selected", label: "取消多选", icon: "x", shortcut: "Esc", run: onClearSelection }],
+      danger,
     );
   }
 
@@ -700,23 +670,14 @@
           run: () => onBlame?.(row.path),
         });
       }
-      if (onOpenDefault) {
-        head.push({
-          id: "open-default",
-          label: openWithDefaultLabel(remote),
-          icon: "file",
-          disabledReason: row.deleted ? "文件已删除，工作区里没有它" : undefined,
-          run: () => onOpenDefault?.(row.path),
-        });
-      }
     }
-    return joinMenuGroups(
-      head,
-      externalToolEntries(row),
-      [...copyPathEntries(row), ...revealEntries(row)],
-      entryActionEntries(row),
-      moreEntries(row),
-    );
+    const openAndCopy = [...openAndLocateEntries(row), ...copyPathMenu(row)];
+    const structure: ContextMenuEntry[] = [
+      ...entryEditEntries(row),
+      ...(row.splittable ? [{ id: "split", label: "拆成逐级目录", icon: "list" as const, run: () => onSplit(row) }] : []),
+      ...ignoreMenuEntries(row),
+    ];
+    return joinMenuGroups(head, openAndCopy, structure, entryDangerEntries(row));
   }
 
   /** 子模块行：初始化/更新与「作为仓库打开」放在菜单最前面。 */
@@ -786,24 +747,23 @@
     if (onSearch) {
       head.push({ id: "content-search", label: "搜索文件内容…", icon: "search", shortcut: contentSearchShortcut, run: () => onSearch?.("content") });
     }
-    const paths: ContextMenuEntry[] = [];
-    if (onCopyPath && toAbsolute) {
-      paths.push({ id: "copy-root-abs", label: "复制仓库路径", icon: "link", run: () => onCopyPath?.(toAbsolute(""), "仓库路径") });
-    }
-    if (onReveal && !remote) paths.push({ id: "reveal-root", label: revealInSystemLabel(false), icon: "folder-open", run: () => onReveal?.("", true) });
-    if (onInsertToTerminal) {
-      paths.push({ id: "insert-root-terminal", label: "插入仓库路径到终端", icon: "terminal", run: () => onInsertToTerminal?.([""]) });
-    }
-    const remoteReason = remote ? EXTERNAL_TOOL_REMOTE_REASON : undefined;
-    const external = externalGroup(
-      "",
-      "repo",
-      {
-        editor: externalEditorDisabledReason ?? remoteReason,
-        terminal: externalTerminalDisabledReason ?? remoteReason,
-      },
-      { editor: "open-root-external-editor", terminal: "open-root-external-terminal" },
-    );
+    const openAndCopy: ContextMenuEntry[] = [
+      ...openGroup({
+        path: "",
+        target: "repo",
+        editorReason: externalEditorDisabledReason ?? undefined,
+        terminalReason: externalTerminalDisabledReason ?? undefined,
+        promoteDefaultTerminal: true,
+        onReveal: onReveal && !remote ? () => onReveal?.("", true) : null,
+        extraInSubmenu: onInsertToTerminal
+          ? [{ id: "insert-root-terminal", label: "插入仓库路径到终端", icon: "terminal", run: () => onInsertToTerminal?.([""]) }]
+          : [],
+        idPrefix: "root",
+      }),
+      ...(onCopyPath && toAbsolute
+        ? [{ id: "copy-root-abs", label: "复制仓库路径", icon: "copy" as const, run: () => onCopyPath?.(toAbsolute(""), "仓库路径") }]
+        : []),
+    ];
     const displaySubmenu = joinMenuGroups(displayToggleEntries(), collapseEntries());
     const treeGroup: ContextMenuEntry[] = [
       ...(displaySubmenu.length > 0
@@ -811,7 +771,7 @@
         : []),
       refreshEntry(),
     ];
-    return joinMenuGroups(head, treeGroup, external, paths);
+    return joinMenuGroups(head, openAndCopy, treeGroup);
   }
 
   /** 筛选框旁的「文件树选项」：只放显示开关、折叠与重新读取。 */

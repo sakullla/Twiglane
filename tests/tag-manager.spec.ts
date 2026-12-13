@@ -1105,13 +1105,13 @@ describe("标签视图（pane 布局）", () => {
       await listReady();
       await fireEvent.click(within(detail()).getByRole("button", { name: /对比…/ }));
       const menu = screen.getByRole("menu", { name: "对比标签 v2.0.0" });
-      await fireEvent.click(within(menu).getByRole("menuitem", { name: "与上一个标签 v1.0.0 对比" }));
+      await fireEvent.click(within(menu).getByRole("menuitem", { name: "与上一个标签 v1.0.0 对比…" }));
       expect(onCompare).toHaveBeenCalledWith(
         { kind: "tag", name: "v2.0.0", oid: "b".repeat(40) },
         { kind: "tag", name: "v1.0.0", oid: "a".repeat(40) },
       );
       await fireEvent.click(within(detail()).getByRole("button", { name: /对比…/ }));
-      await fireEvent.click(within(screen.getByRole("menu", { name: "对比标签 v2.0.0" })).getByRole("menuitem", { name: "与当前分支对比" }));
+      await fireEvent.click(within(screen.getByRole("menu", { name: "对比标签 v2.0.0" })).getByRole("menuitem", { name: "与当前分支对比…" }));
       expect(onCompare).toHaveBeenLastCalledWith({ kind: "tag", name: "v2.0.0", oid: "b".repeat(40) });
     });
 

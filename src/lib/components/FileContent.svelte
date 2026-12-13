@@ -17,7 +17,7 @@
     type DocumentSession,
   } from "../document-session.svelte";
   import { codeContentSize, codeRuler, rulerPadding, visibleRange } from "../layout";
-  import { copyPathSubmenu, externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
+  import { copyPathEntries, copyPathSubmenu, externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
   import Kbd from "./Kbd.svelte";
@@ -1251,14 +1251,19 @@
         run: () => void (allSelected ? copyAll() : writeClipboard(selection, "选中内容")),
       });
     }
-    if (lineText !== null && no !== null) {
-      copyGroup.push({ id: "copy-line", label: `复制第 ${no} 行`, icon: "copy", run: () => void writeClipboard(lineText, `第 ${no} 行`) });
-      copyGroup.push({ id: "copy-ref", label: "复制引用（路径:行号）", icon: "link", run: () => void writeClipboard(`${target}:${no}`, "引用") });
-    }
+    const lineCopyEntries: ContextMenuEntry[] =
+      lineText !== null && no !== null
+        ? [
+            { id: "copy-line", label: `第 ${no} 行`, icon: "copy", run: () => void writeClipboard(lineText, `第 ${no} 行`) },
+            { id: "copy-ref", label: "引用（路径:行号）", icon: "link", run: () => void writeClipboard(`${target}:${no}`, "引用") },
+            { separator: true },
+          ]
+        : [];
     copyGroup.push(
       copyPathSubmenu({
         id: "copy-paths",
-        label: "复制路径",
+        label: allSelected || selection ? "复制其他" : "复制",
+        leading: lineCopyEntries,
         onCopyRelative: () => void writeClipboard(target, "相对路径"),
         onCopyAbsolute: toAbsolute ? () => void writeClipboard(toAbsolute!(target), "完整路径") : undefined,
         onCopyName: () => void writeClipboard(splitPath(target).name, "文件名"),
@@ -1285,7 +1290,6 @@
     ];
 
     const gitGroup: ContextMenuEntry[] = [
-      { heading: "Git" },
       { id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: effectiveShortcutLabel("file.blame"), run: () => toggleBlame(no) },
     ];
     if (onLineHistory) {
@@ -1315,20 +1319,22 @@
       editGroup.push({ id: "edit", label: no !== null ? `从第 ${no} 行开始编辑` : "编辑这个文件", icon: "pencil", run: () => startEdit(no) });
     }
     editGroup.push(...externalEditorEntries(target, no));
-    editGroup.push(
+
+    const viewGroup: ContextMenuEntry[] = [
       { id: "select-all", label: "全选", icon: "select-all", shortcut: formatShortcutLabel("Mod+A"), run: () => contentRoot && selectAllContent(contentRoot) },
       {
         id: "wrap",
-        label: wrap ? "关闭自动换行" : "自动换行",
+        label: "自动换行",
         icon: "rows",
+        checked: wrap,
         disabledReason: !canWrap && !wrap ? `超过 ${WRAP_LIMIT} 行时不自动换行` : undefined,
         run: () => {
           wrap = !wrap;
         },
       },
-    );
+    ];
 
-    return joinMenuGroups(copyGroup, findGroup, gitGroup, editGroup);
+    return joinMenuGroups(copyGroup, findGroup, gitGroup, editGroup, viewGroup);
   }
 
   function openCodeMenu(event: MouseEvent): void {
@@ -1355,15 +1361,16 @@
   function moreEntries(): ContextMenuEntry[] {
     if (!path) return [];
     const target = path;
-    const entries: ContextMenuEntry[] = [];
+    const navGroup: ContextMenuEntry[] = [];
     if (content?.kind === "text") {
-      entries.push({ id: "goto", label: "跳到行", icon: "arrow-right", shortcut: formatShortcutLabel("Mod+G"), run: () => void openGoto() });
+      navGroup.push({ id: "goto", label: "跳到行…", icon: "arrow-right", shortcut: formatShortcutLabel("Mod+G"), run: () => void openGoto() });
     }
+    const gitGroup: ContextMenuEntry[] = [];
     if (onOpenDiff && hasUnstaged && hasStaged) {
-      entries.push({ id: "staged", label: "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, "staged") });
+      gitGroup.push({ id: "staged", label: "查看已暂存的改动", icon: "file-diff", run: () => onOpenDiff?.(target, "staged") });
     }
     if (onFileHistory) {
-      entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
+      gitGroup.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory?.(target) });
     }
     if (onLineHistory && content?.kind === "text" && !editing) {
       const selectedSpan = selectionLines("data-file-line");
@@ -1371,7 +1378,7 @@
         const lineNo = hitLine ?? readingLine() ?? 1;
         return { start: lineNo, end: lineNo };
       })();
-      entries.push({
+      gitGroup.push({
         id: "line-history",
         label: at.start === at.end ? `查看第 ${at.start} 行历史` : `查看第 ${at.start}–${at.end} 行历史`,
         icon: "history",
@@ -1379,12 +1386,15 @@
       });
     }
     if (content?.kind === "text" && !editing) {
-      entries.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", run: () => toggleBlame() });
+      gitGroup.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", run: () => toggleBlame() });
     }
-    entries.push(...externalEditorEntries(target, null));
-    if (entries.length > 0) entries.push({ separator: true });
-    entries.push({ id: "copy", label: "复制路径", icon: "copy", run: () => void copyPath() });
-    return entries;
+    const openGroup = externalEditorEntries(target, null);
+    const copyGroup = copyPathEntries({
+      onCopyRelative: () => void copyPath(),
+      onCopyAbsolute: toAbsolute ? () => void writeClipboard(toAbsolute!(target), "完整路径") : undefined,
+      onCopyName: () => void writeClipboard(splitPath(target).name, "文件名"),
+    });
+    return joinMenuGroups(navGroup, gitGroup, openGroup, copyGroup);
   }
 
   function toggleMore(): void {

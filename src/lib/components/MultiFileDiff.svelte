@@ -10,6 +10,7 @@
   import { appendDiffPage, BUSY_REASON, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
   import type { HunkNavReport } from "../diff";
   import { isTextEntry } from "../shortcuts";
+  import { copyPathEntries, joinMenuGroups, repoAbsolutePath } from "../menu-helpers";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import FileNav from "./FileNav.svelte";
@@ -749,12 +750,19 @@
 
   /* ---------- 块标题菜单（文件历史、逐行追溯、复制路径、阅读文档） ---------- */
   let fileMenu = $state<ContextMenuRequest | null>(null);
+  function copyFileString(value: string, what: string, isRelative = false): void {
+    if (isRelative && onCopyPath) onCopyPath(value);
+    else if (onCopyText) onCopyText(value, what);
+    else void navigator.clipboard?.writeText(value).catch(() => {});
+  }
+
   function openFileMenu(row: FileRow, loaded: DiffResponse | null, point: { x: number; y: number }, trigger: HTMLElement | null) {
-    const entries: ContextMenuEntry[] = [];
-    entries.push({ id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory(row.path) });
+    const inspectGroup: ContextMenuEntry[] = [
+      { id: "history", label: "查看文件历史", icon: "history", run: () => onFileHistory(row.path) },
+    ];
     if (onBlame) {
       const gone = row.side === "staged" ? row.staged === "deleted" : row.unstaged === "deleted";
-      entries.push({
+      inspectGroup.push({
         id: "blame",
         label: "逐行追溯（Blame）",
         icon: "user",
@@ -762,26 +770,24 @@
         run: () => onBlame?.(row.path, null),
       });
     }
-    if (onReadDocument && loaded?.document) entries.push({ id: "read", label: "阅读文档", icon: "eye", run: () => readDocument(loaded, trigger) });
-    entries.push({ separator: true });
-    entries.push({
-      id: "copy",
-      label: "复制文件路径",
-      icon: "copy",
-      run: () => {
-        if (onCopyPath) onCopyPath(row.path);
-        else if (onCopyText) onCopyText(row.path, "文件路径");
-        else void navigator.clipboard?.writeText(row.path).catch(() => {});
-      },
-    });
+    if (onReadDocument && loaded?.document) inspectGroup.push({ id: "read", label: "阅读文档", icon: "eye", run: () => readDocument(loaded, trigger) });
+    const rootPath = opened.summary.remotePath ?? opened.summary.path;
     const key = selectionKey(row);
-    entries.push({
-      id: "fold",
-      label: collapsed.has(key) ? "展开这个文件" : "收起这个文件",
-      icon: "chevron-down",
-      run: () => toggle(key),
-    });
-    fileMenu = { ...point, entries, label: `${row.path} 的操作` };
+    const isCollapsed = collapsed.has(key);
+    const secondaryGroup: ContextMenuEntry[] = [
+      ...copyPathEntries({
+        onCopyRelative: () => copyFileString(row.path, "相对路径", true),
+        onCopyAbsolute: () => copyFileString(repoAbsolutePath(rootPath, row.path), "完整路径"),
+        onCopyName: () => copyFileString(splitPath(row.path).name, "文件名"),
+      }),
+      {
+        id: "fold",
+        label: isCollapsed ? "展开这个文件" : "收起这个文件",
+        icon: isCollapsed ? "chevron-down" : "chevron-up",
+        run: () => toggle(key),
+      },
+    ];
+    fileMenu = { ...point, entries: joinMenuGroups(inspectGroup, secondaryGroup), label: `${row.path} 的操作` };
   }
 
   /* ---------- 连续阅读里的单键操作：J/K 换文件，V 标记已看 ---------- */

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync } from "svelte";
 import {
   DelayedFlag,
+  MAX_STAGE_BATCH,
   StageQueue,
   optimisticChecked,
   WRITE_LOCK_DISPLAY_DELAY,
@@ -350,6 +351,78 @@ describe("暂存队列：串行、合并与乐观状态（R15）", () => {
     void queue.stage(["a.ts", "a.ts", ""]);
     await settle();
     expect(calls[0].paths).toEqual(["a.ts"]);
+  });
+
+  it("超过单批上限的大批量全选自动分片提交，且相邻请求合并不会越过上限", async () => {
+    expect(MAX_STAGE_BATCH).toBe(200);
+    const files = Array.from({ length: 584 }, (_, index) => `docs/file-${index}.png`);
+    const repo = fakeRepo(files);
+    const run = vi.fn(async (kind: StageKind, paths: string[], _generation: number) => repo.apply(kind, paths));
+    const { queue, onSnapshot, onSettled, toasts } = queueWith({ run, generation: () => repo.generation });
+
+    const outcome = await queue.stage(files);
+    await settle();
+    expect(outcome.ok).toBe(true);
+    expect(outcome.paths).toHaveLength(584);
+    expect(run.mock.calls.map((call) => call[1].length)).toEqual([200, 200, 184]);
+    expect(run.mock.calls.map((call) => call[2])).toEqual([1, 2, 3]);
+    expect(onSnapshot).toHaveBeenCalledTimes(3);
+    expect(onSettled.mock.calls[0][0].done).toHaveLength(584);
+    expect(onSettled.mock.calls[0][0].failed).toEqual([]);
+    expect(toasts.items).toHaveLength(0);
+    expect([...repo.staged.values()].every(Boolean)).toBe(true);
+
+    // 合并相邻同类请求时也不超过 maxBatchSize。
+    const small = Array.from({ length: 5 }, (_, index) => `src/f-${index}.ts`);
+    const smallRepo = fakeRepo(small);
+    const { run: cRun, calls } = controlledRun();
+    const { queue: capped } = queueWith({ run: cRun, generation: () => smallRepo.generation, maxBatchSize: 2 });
+    void capped.stage([small[0]]);
+    void capped.stage([small[1]]);
+    void capped.stage([small[2]]);
+    void capped.stage([small[3]]);
+    await settle();
+    expect(calls[0].paths).toEqual([small[0]]);
+    calls[0].resolve(smallRepo.apply("stage", calls[0].paths));
+    await settle();
+    expect(calls[1].paths).toEqual([small[1], small[2]]);
+    calls[1].resolve(smallRepo.apply("stage", calls[1].paths));
+    await settle();
+    expect(calls[2].paths).toEqual([small[3]]);
+    calls[2].resolve(smallRepo.apply("stage", calls[2].paths));
+    await capped.whenIdle();
+  });
+
+  it("大批量分片中途失败：保留已成功分片，只回滚并重试剩余分片", async () => {
+    const files = ["a.png", "b.png", "c.png", "d.png", "e.png"];
+    const repo = fakeRepo(files);
+    let failSecond = true;
+    const run = vi.fn(async (kind: StageKind, paths: string[]) => {
+      if (failSecond && paths.includes("c.png")) {
+        throw { code: "git_failed", message: "索引写入失败" };
+      }
+      return repo.apply(kind, paths);
+    });
+    const { queue, toasts, onSettled } = queueWith({ run, generation: () => repo.generation, maxBatchSize: 2 });
+
+    const outcome = await queue.stage(files);
+    await settle();
+    expect(outcome.ok).toBe(false);
+    expect(repo.staged.get("a.png")).toBe(true);
+    expect(repo.staged.get("b.png")).toBe(true);
+    expect(repo.staged.get("c.png")).toBe(false);
+    expect(onSettled.mock.calls[0][0].done).toEqual(["a.png", "b.png"]);
+    expect(onSettled.mock.calls[0][0].failed.map((item: { path: string }) => item.path)).toEqual(["c.png", "d.png", "e.png"]);
+    expect(toasts.items).toHaveLength(1);
+    expect(toasts.items[0].message).toContain("c.png 等 3 个文件");
+
+    // 点击重试只重新提交剩余 3 个文件，不再重跑前 2 个。
+    failSecond = false;
+    run.mockClear();
+    expect(toasts.runAction(toasts.items[0].id, 0)).toBe(true);
+    await queue.whenIdle();
+    expect(run.mock.calls.map((call) => call[1])).toEqual([["c.png", "d.png"], ["e.png"]]);
+    expect([...repo.staged.values()].every(Boolean)).toBe(true);
   });
 
   it("optimisticChecked：乐观值优先，其次按行所在分组", () => {

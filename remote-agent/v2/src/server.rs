@@ -59,7 +59,7 @@ use crate::terminal::{TerminalManager, TerminalProfile, TerminalSnapshot};
 const AGENT_NAME: &str = "twiglane-agent/2";
 const MAX_FIELD: usize = 4096;
 const MAX_DIFF_CURSOR_BYTES: usize = 256;
-const MAX_PATHS: usize = 500;
+const MAX_PATHS: usize = 20_000;
 const DEFAULT_DIFF_LINES: u32 = 200;
 const MAX_DIFF_LINES: u32 = 2000;
 const MAX_CONTEXT: u32 = 1_000_000;

@@ -297,6 +297,7 @@ pub fn no_index_files_diff_command(
     (git.to_path_buf(), args)
 }
 
+#[allow(dead_code)]
 pub fn add_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.push(OsString::from("add"));
@@ -307,6 +308,18 @@ pub fn add_command(git: &Path, root: &Path, paths: &[PathBuf]) -> (PathBuf, Vec<
     (git.to_path_buf(), args)
 }
 
+/// 通过 stdin（NUL 分隔）传入路径的 `git add`，彻底避开 Windows 32KB 命令行长度上限。
+pub fn add_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("add"),
+        OsString::from("--pathspec-from-file=-"),
+        OsString::from("--pathspec-file-nul"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+#[allow(dead_code)]
 pub fn restore_staged_command(
     git: &Path,
     root: &Path,
@@ -325,6 +338,20 @@ pub fn restore_staged_command(
     (git.to_path_buf(), args)
 }
 
+/// 通过 stdin（NUL 分隔）传入路径的 `git restore --staged --source=HEAD`。
+pub fn restore_staged_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("restore"),
+        OsString::from("--staged"),
+        OsString::from("--source=HEAD"),
+        OsString::from("--pathspec-from-file=-"),
+        OsString::from("--pathspec-file-nul"),
+    ]);
+    (git.to_path_buf(), args)
+}
+
+#[allow(dead_code)]
 pub fn unstage_unborn_command(
     git: &Path,
     root: &Path,
@@ -340,6 +367,19 @@ pub fn unstage_unborn_command(
     for path in paths {
         args.push(path.as_os_str().to_os_string());
     }
+    (git.to_path_buf(), args)
+}
+
+/// 通过 stdin（NUL 分隔）传入路径的 unborn 分支取消暂存 `git rm --cached`。
+pub fn unstage_unborn_stdin_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        OsString::from("rm"),
+        OsString::from("--cached"),
+        OsString::from("--ignore-unmatch"),
+        OsString::from("--pathspec-from-file=-"),
+        OsString::from("--pathspec-file-nul"),
+    ]);
     (git.to_path_buf(), args)
 }
 

@@ -317,6 +317,7 @@ pub(crate) async fn create_repository_in(
         program,
         args,
         None,
+        None,
         false,
         directory,
         Vec::new(),
@@ -1038,7 +1039,21 @@ pub(crate) async fn run_git(
     args: Vec<std::ffi::OsString>,
     generation: Option<u64>,
 ) -> Result<ScheduledOutput, AppError> {
-    run_git_job(backend, repo_key, kind, request_id, program, args, generation, false, None, Vec::new()).await
+    run_git_job(backend, repo_key, kind, request_id, program, args, None, generation, false, None, Vec::new()).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_git_with_stdin(
+    backend: &Backend,
+    repo_key: &str,
+    kind: JobKind,
+    request_id: u64,
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    stdin: Vec<u8>,
+    generation: Option<u64>,
+) -> Result<ScheduledOutput, AppError> {
+    run_git_job(backend, repo_key, kind, request_id, program, args, Some(stdin), generation, false, None, Vec::new()).await
 }
 
 /// 访问远程的命令：用户可以通过 cancel_remote 中途取消。
@@ -1054,7 +1069,7 @@ pub(crate) async fn run_remote_git(
     generation: Option<u64>,
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<ScheduledOutput, AppError> {
-    run_git_job(backend, repo_key, kind, request_id, program, args, generation, true, None, env).await
+    run_git_job(backend, repo_key, kind, request_id, program, args, None, generation, true, None, env).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1065,6 +1080,7 @@ async fn run_git_job(
     request_id: u64,
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
+    stdin: Option<Vec<u8>>,
     generation: Option<u64>,
     remote: bool,
     directory: Option<Arc<PinnedDirectory>>,
@@ -1080,7 +1096,7 @@ async fn run_git_job(
             generation: current,
             program: program.clone(),
             args: args.clone(),
-            stdin: None,
+            stdin: stdin.clone(),
             truncate_stdout: false,
             output_limit: None,
             env: env.clone(),

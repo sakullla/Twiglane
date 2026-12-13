@@ -1,15 +1,16 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 use crate::git::command::{
-    add_command, apply_cached_command, apply_worktree_command, cat_blob_command,
+    add_stdin_command, apply_cached_command, apply_worktree_command, cat_blob_command,
     commit_command_with_options, file_diff_command, head_command, identity_command,
-    ls_files_command, restore_staged_command, status_command, unstage_unborn_command,
+    ls_files_command, restore_staged_stdin_command, status_command, unstage_unborn_stdin_command,
 };
 use crate::git::ops::{
-    canonical_existing, git_failure, repo_key, require_git, run_git, safe_relative,
-    status_from_output, validate_input_path,
+    canonical_existing, git_failure, repo_key, require_git, run_git, run_git_with_stdin,
+    safe_relative, status_from_output, validate_input_path,
 };
 use crate::git::patch::{
     build_line_patch, build_patch, first_file_diff, parse_diff, parse_numstat, snapshot_token,
@@ -23,7 +24,7 @@ use crate::model::{
 };
 use crate::redact::{redact_error_text, reject_secret_draft};
 
-const MAX_PATHS: usize = 500;
+const MAX_PATHS: usize = 20_000;
 
 /// 默认 3 行上下文的差异（既有测试的入口；命令层统一走 `load_diff_with_context`）。
 #[cfg(test)]
@@ -205,15 +206,21 @@ pub async fn stage_files(
     let git = require_git(backend).await?;
     let status = read_status(backend, &root, generation, request_id).await?;
     reject_unmerged(&status, &requested)?;
-    let targets = expand_paths(&status, &requested);
-    let (program, args) = add_command(&git.path, &root, &targets);
-    let scheduled = run_git(
+    let targets = expand_stage_targets(&status, &requested);
+    if targets.is_empty() {
+        // 所选文件在当前快照里都已处于已暂存且无工作区改动（例如已暂存的删除文件被重复点击），
+        // 幂等返回最新快照，避免 git add 对已删除且已暂存路径报 pathspec did not match。
+        return Ok(status);
+    }
+    let (program, args) = add_stdin_command(&git.path, &root);
+    let scheduled = run_git_with_stdin(
         backend,
         &repo_key(&root),
         JobKind::Write,
         internal_request_id(),
         program,
         args,
+        nul_pathspecs(&targets),
         Some(status.generation),
     )
     .await?;
@@ -248,14 +255,18 @@ pub async fn unstage_files(
     let status = read_status(backend, &root, generation, request_id).await?;
     reject_unmerged(&status, &requested)?;
     let targets = expand_paths(&status, &requested);
-    if !targets.iter().any(|target| {
-        let text = target.to_string_lossy();
-        status.files.iter().any(|file| {
-            file.staged != crate::model::ChangeKind::None
-                && (file.path == text.as_ref()
-                    || file.original_path.as_deref() == Some(text.as_ref()))
+    let staged_set: HashSet<&str> = status
+        .files
+        .iter()
+        .filter(|file| file.staged != crate::model::ChangeKind::None)
+        .flat_map(|file| {
+            std::iter::once(file.path.as_str()).chain(file.original_path.as_deref())
         })
-    }) {
+        .collect();
+    if !targets
+        .iter()
+        .any(|target| staged_set.contains(target.to_string_lossy().as_ref()))
+    {
         return Err(AppError::new(
             "nothing_staged",
             "这些文件没有已暂存的变化，未改动暂存区。",
@@ -263,17 +274,18 @@ pub async fn unstage_files(
     }
     ensure_no_index_lock(&root)?;
     let (program, args) = if status.branch.unborn {
-        unstage_unborn_command(&git.path, &root, &targets)
+        unstage_unborn_stdin_command(&git.path, &root)
     } else {
-        restore_staged_command(&git.path, &root, &targets)
+        restore_staged_stdin_command(&git.path, &root)
     };
-    let scheduled = run_git(
+    let scheduled = run_git_with_stdin(
         backend,
         &repo_key(&root),
         JobKind::Write,
         internal_request_id(),
         program,
         args,
+        nul_pathspecs(&targets),
         Some(status.generation),
     )
     .await?;
@@ -1345,28 +1357,74 @@ fn diff_paths(relative: &Path, original: Option<&PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
-fn expand_paths(status: &StatusSnapshot, requested: &[String]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for path in requested {
-        let mut matched = false;
-        for file in &status.files {
-            if file.path == *path || file.original_path.as_deref() == Some(path.as_str()) {
-                push_unique(&mut paths, PathBuf::from(&file.path));
-                if let Some(original) = &file.original_path {
-                    push_unique(&mut paths, PathBuf::from(original));
-                }
-                matched = true;
-            }
+fn nul_pathspecs(paths: &[PathBuf]) -> Vec<u8> {
+    let mut stdin = Vec::new();
+    for path in paths {
+        let text = path.to_string_lossy();
+        let normalized = text.replace('\\', "/");
+        stdin.extend_from_slice(normalized.as_bytes());
+        stdin.push(0);
+    }
+    stdin
+}
+
+fn status_index(status: &StatusSnapshot) -> HashMap<&str, Vec<&FileChange>> {
+    let mut by_path: HashMap<&str, Vec<&FileChange>> = HashMap::with_capacity(status.files.len() * 2);
+    for file in &status.files {
+        by_path.entry(file.path.as_str()).or_default().push(file);
+        if let Some(original) = file.original_path.as_deref() {
+            by_path.entry(original).or_default().push(file);
         }
-        if !matched {
-            push_unique(&mut paths, PathBuf::from(path));
+    }
+    by_path
+}
+
+fn expand_paths(status: &StatusSnapshot, requested: &[String]) -> Vec<PathBuf> {
+    let by_path = status_index(status);
+    let mut seen = HashSet::with_capacity(requested.len());
+    let mut paths = Vec::with_capacity(requested.len());
+    for path in requested {
+        if let Some(files) = by_path.get(path.as_str()) {
+            for file in files {
+                push_unique(&mut seen, &mut paths, PathBuf::from(&file.path));
+                if let Some(original) = &file.original_path {
+                    push_unique(&mut seen, &mut paths, PathBuf::from(original));
+                }
+            }
+        } else {
+            push_unique(&mut seen, &mut paths, PathBuf::from(path));
         }
     }
     paths
 }
 
-fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| existing == &path) {
+/// 暂存专用目标展开：已在暂存区且无工作区未暂存/未跟踪改动的条目（例如已暂存的删除文件）跳过，
+/// 其余（有工作区改动、未跟踪、或不在状态列表中的路径）原样展开交给 `git add`。
+fn expand_stage_targets(status: &StatusSnapshot, requested: &[String]) -> Vec<PathBuf> {
+    let by_path = status_index(status);
+    let mut seen = HashSet::with_capacity(requested.len());
+    let mut paths = Vec::with_capacity(requested.len());
+    for path in requested {
+        if let Some(files) = by_path.get(path.as_str()) {
+            for file in files {
+                let needs_stage = file.untracked || file.unstaged != crate::model::ChangeKind::None;
+                if !needs_stage && file.staged != crate::model::ChangeKind::None {
+                    continue;
+                }
+                push_unique(&mut seen, &mut paths, PathBuf::from(&file.path));
+                if let Some(original) = &file.original_path {
+                    push_unique(&mut seen, &mut paths, PathBuf::from(original));
+                }
+            }
+        } else {
+            push_unique(&mut seen, &mut paths, PathBuf::from(path));
+        }
+    }
+    paths
+}
+
+fn push_unique(seen: &mut HashSet<PathBuf>, paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if seen.insert(path.clone()) {
         paths.push(path);
     }
 }
@@ -3520,5 +3578,69 @@ mod tests {
         .unwrap_err();
         assert_eq!(sign_err.code, "signing_failed");
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "signed-attempt\n");
+    }
+
+    #[tokio::test]
+    async fn stage_and_unstage_over_500_deleted_files_via_stdin_and_idempotent_restage() {
+        let fixture = crate::test_support::git_fixture("stage-many-deleted");
+        let backend = fixture.backend();
+        let repo = fixture.repo("many-deleted");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "tester@example.com"]);
+        let nested = repo.join("docs/verification/2026-11-08-desktop-ux-rework/native");
+        fs::create_dir_all(&nested).unwrap();
+
+        let count = 560usize;
+        let mut paths = Vec::with_capacity(count);
+        for index in 0..count {
+            let rel = format!(
+                "docs/verification/2026-11-08-desktop-ux-rework/native/R{index:04}-long-screenshot-verification-asset.png"
+            );
+            fs::write(repo.join(&rel), format!("img-{index}\n")).unwrap();
+            paths.push(rel);
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add 560 assets"]);
+
+        for rel in &paths {
+            fs::remove_file(repo.join(rel)).unwrap();
+        }
+
+        let (repo_path, generation) = open_repo(&backend, &repo).await;
+
+        // 一次暂存全部 560 个已删除文件：经 stdin NUL pathspec 传入，不触发 too_many_paths 与命令行超长。
+        let staged = stage_files(&backend, &repo_path, &paths, generation, 2)
+            .await
+            .unwrap();
+        assert_eq!(staged.files.len(), count);
+        assert!(staged
+            .files
+            .iter()
+            .all(|file| file.staged == crate::model::ChangeKind::Deleted
+                && file.unstaged == crate::model::ChangeKind::None));
+
+        // 对已暂存的删除文件再次调用 stage_files：幂等返回最新快照，不再报 pathspec did not match。
+        let restaged = stage_files(
+            &backend,
+            &repo_path,
+            &[paths[0].clone()],
+            staged.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restaged.files.len(), count);
+
+        // 一次取消暂存全部 560 个文件同样走 stdin pathspec。
+        let unstaged = unstage_files(&backend, &repo_path, &paths, restaged.generation, 4)
+            .await
+            .unwrap();
+        assert_eq!(unstaged.files.len(), count);
+        assert!(unstaged
+            .files
+            .iter()
+            .all(|file| file.staged == crate::model::ChangeKind::None
+                && file.unstaged == crate::model::ChangeKind::Deleted));
     }
 }

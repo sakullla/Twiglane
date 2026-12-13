@@ -24,6 +24,9 @@ export type OptimisticSide = "staged" | "unstaged";
 /** 与后端 settle_read 相同的 stale 重试上限。 */
 export const STAGE_STALE_RETRIES = 6;
 
+/** 单次 IPC / 远端请求的路径上限：大批量全选自动分批，同时兼容既有远端组件的单次限额。 */
+export const MAX_STAGE_BATCH = 200;
+
 /** 写锁禁用态的呈现延迟：短于它的忙碌不把控件画成禁用，避免连续操作时闪烁（ADR-U1）。 */
 export const WRITE_LOCK_DISPLAY_DELAY = 300;
 
@@ -70,6 +73,8 @@ export interface StageQueueOptions {
   staleRetries?: number;
   /** 出队时合并相邻同类请求（默认开启）。 */
   merge?: boolean;
+  /** 单次调用最多发送的路径数（默认 {@link MAX_STAGE_BATCH}）；超限时自动分片串行提交。 */
+  maxBatchSize?: number;
 }
 
 interface Job {
@@ -223,13 +228,31 @@ export class StageQueue {
     this.#options.onGeneration?.(generation);
   }
 
-  /** 出队：取队首，并按需合并紧随其后、同类且同归属的请求。 */
+  #maxBatchSize(): number {
+    const raw = this.#options.maxBatchSize;
+    return raw !== undefined && raw >= 1 ? Math.floor(raw) : MAX_STAGE_BATCH;
+  }
+
+  /** 出队：取队首，并按需合并紧随其后、同类且同归属、合并后不超过单批上限的请求。 */
   #take(): Job[] {
     const first = this.#jobs.shift();
     if (!first) return [];
     const batch = [first];
-    while (this.#options.merge !== false && this.#jobs.length > 0 && this.#jobs[0].kind === first.kind && this.#jobs[0].scope === first.scope) {
-      batch.push(this.#jobs.shift()!);
+    const cap = this.#maxBatchSize();
+    const merged = new Set(first.paths);
+    while (
+      this.#options.merge !== false &&
+      this.#jobs.length > 0 &&
+      this.#jobs[0].kind === first.kind &&
+      this.#jobs[0].scope === first.scope
+    ) {
+      const next = this.#jobs[0];
+      let projected = merged.size;
+      for (const path of next.paths) if (!merged.has(path)) projected += 1;
+      if (projected > cap) break;
+      this.#jobs.shift();
+      batch.push(next);
+      for (const path of next.paths) merged.add(path);
     }
     this.#inflight += batch.length;
     return batch;
@@ -244,6 +267,11 @@ export class StageQueue {
         if (batch.length === 0) break;
         const kind = batch[0].kind;
         const paths = unique(batch.flatMap((job) => job.paths));
+        const cap = this.#maxBatchSize();
+        if (paths.length > cap) {
+          await this.#executeChunked(batch, kind, paths, cap, epoch);
+          continue;
+        }
         const outcome = await this.#execute(kind, paths, batch[0].scope, epoch);
         if (!outcome.ok && !outcome.dropped && batch.length > 1 && epoch === this.#epoch) {
           // 合并调用失败：拆回原请求逐个执行，只有真正失败的那几项回滚。
@@ -269,6 +297,49 @@ export class StageQueue {
         this.#sync();
       }
     }
+  }
+
+  /**
+   * 超过单批上限的大批量请求（例如「全选暂存」500+ 文件）：按 cap 分片串行执行，
+   * 每片成功后立即推进 generation 与快照；若中途失败，已成功的前置分片保持落盘，
+   * 只回滚并重试尚未完成的分片。
+   */
+  async #executeChunked(batch: Job[], kind: StageKind, paths: string[], cap: number, epoch: number): Promise<void> {
+    const scope = batch[0].scope;
+    let latest: StatusSnapshot | null = null;
+    for (let offset = 0; offset < paths.length; offset += cap) {
+      const chunk = paths.slice(offset, offset + cap);
+      const part = epoch === this.#epoch
+        ? await this.#execute(kind, chunk, scope, epoch)
+        : { kind, paths: chunk, ok: false, dropped: true, snapshot: null, error: null };
+      if (epoch !== this.#epoch || part.dropped) {
+        this.#inflight = Math.max(0, this.#inflight - batch.length);
+        if (epoch === this.#epoch) this.#rollbackPaths(batch, paths.slice(offset));
+        for (const job of batch) job.resolve({ kind, paths: job.paths, ok: false, dropped: true, snapshot: latest, error: null });
+        if (this.#jobs.length + this.#inflight > 0 || epoch !== this.#epoch) this.#sync();
+        return;
+      }
+      if (part.ok && part.snapshot) {
+        latest = part.snapshot;
+        this.#round.latest = part.snapshot;
+        for (const path of part.paths) if (!this.#round.done.includes(path)) this.#round.done.push(path);
+        this.#options.onSnapshot(part.snapshot);
+        continue;
+      }
+      const remaining = paths.slice(offset);
+      this.#inflight = Math.max(0, this.#inflight - batch.length);
+      this.#rollbackPaths(batch, remaining);
+      if (part.error) {
+        for (const path of remaining) this.#round.failed.push({ path, message: part.error.message });
+        this.#notifyFailure(kind, remaining, part.error, scope);
+      }
+      for (const job of batch) job.resolve({ kind, paths: job.paths, ok: false, dropped: false, snapshot: latest, error: part.error });
+      if (this.#jobs.length + this.#inflight > 0) this.#sync();
+      return;
+    }
+    this.#inflight = Math.max(0, this.#inflight - batch.length);
+    for (const job of batch) job.resolve({ kind, paths: job.paths, ok: true, dropped: false, snapshot: latest, error: null });
+    if (this.#jobs.length + this.#inflight > 0) this.#sync();
   }
 
   async #execute(kind: StageKind, paths: string[], scope: string | null, epoch: number): Promise<StageJobResult> {
@@ -328,16 +399,19 @@ export class StageQueue {
 
   /** 撤下仍属于这些请求（之后没有再次点击）的乐观值。 */
   #rollback(batch: Job[]): void {
+    this.#rollbackPaths(batch, batch.flatMap((job) => job.paths));
+  }
+
+  /** 只撤下指定路径中仍属于这批请求的乐观值（分片中途失败时保留已成功前置分片）。 */
+  #rollbackPaths(batch: Job[], paths: readonly string[]): void {
     const ids = new Set(batch.map((job) => job.id));
     const next = new Map(this.optimistic);
     let changed = false;
-    for (const job of batch) {
-      for (const path of job.paths) {
-        const latest = this.#latest.get(path);
-        if (latest === undefined || !ids.has(latest)) continue;
-        this.#latest.delete(path);
-        changed = next.delete(path) || changed;
-      }
+    for (const path of paths) {
+      const latest = this.#latest.get(path);
+      if (latest === undefined || !ids.has(latest)) continue;
+      this.#latest.delete(path);
+      changed = next.delete(path) || changed;
     }
     if (changed) this.optimistic = next;
   }

@@ -23,6 +23,7 @@
   /**
    * 提交引用胶囊（R19）：前 lead 个完整显示（首个不被挤成「fe…」，过长时中间省略），
    * 其余折叠为「+N」按钮，点击 / 回车展开为菜单列出全部（键盘可达）。
+   * keepTags 时标签不折叠：排在 lead 之后的标签也直接显示（最多 tagLead 个），方便在列表里一眼看出提交对应的版本。
    * 标签胶囊可交互：点击或右键打开 tagMenu 给出的标签操作（检出、基于标签新建分支等）。
    * 根元素 display: contents，不改变宿主行内布局。
    */
@@ -30,6 +31,10 @@
     pills: readonly RefPill[];
     /** 直接显示几个；其余折叠为 +N。Infinity 表示全部显示。 */
     lead?: number;
+    /** 标签不折叠进 +N：lead 之后的标签也直接显示。缺省关闭，只用于列表行。 */
+    keepTags?: boolean;
+    /** keepTags 时最多直接显示几个标签（含排在 lead 内的），其余仍进 +N，避免一行被标签占满。 */
+    tagLead?: number;
     /** 标签胶囊的操作菜单；不传时标签胶囊不可点。 */
     tagMenu?: (pill: RefPill) => ContextMenuEntry[];
     /** 列表行里（行本身管键盘）时胶囊按钮不进 Tab 序列。 */
@@ -38,10 +43,27 @@
     leadMax?: number;
   }
 
-  let { pills, lead = 1, tagMenu, tabbable = true, leadMax = 32 }: Props = $props();
+  let { pills, lead = 1, keepTags = false, tagLead = 2, tagMenu, tabbable = true, leadMax = 32 }: Props = $props();
 
-  let shown = $derived(Number.isFinite(lead) ? pills.slice(0, Math.max(0, lead)) : pills);
-  let folded = $derived(Number.isFinite(lead) ? pills.slice(Math.max(0, lead)) : []);
+  /** 保持 pills 的原有顺序：前 lead 个照常显示，keepTags 时再带上还没显示的标签，直到标签数达到 tagLead。 */
+  let shown = $derived.by(() => {
+    if (!Number.isFinite(lead)) return pills;
+    const limit = Math.max(0, lead);
+    let tags = 0;
+    return pills.filter((pill, index) => {
+      if (pill.kind !== "tag") return index < limit;
+      if (index < limit || (keepTags && tags < tagLead)) {
+        tags += 1;
+        return true;
+      }
+      return false;
+    });
+  });
+  let folded = $derived.by(() => {
+    if (!Number.isFinite(lead)) return [];
+    const visible = new Set(shown);
+    return pills.filter((pill) => !visible.has(pill));
+  });
   let menu = $state<ContextMenuRequest | null>(null);
   let returnFocus = $state<HTMLElement | null>(null);
 

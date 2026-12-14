@@ -111,6 +111,20 @@
   let remotesFailed = $derived(loaded?.key === opened?.summary.path && loaded?.ok === false);
   let remotesReady = $derived(loaded?.key === opened?.summary.path && loaded?.ok === true);
 
+  /**
+   * 名称与地址只在「远程」窗口里才有意义：每次打开、或开着窗口换了项目，都回到初始状态。
+   * 上一个项目（或上一次）留下的地址不能带过来，否则保存时会写进当前项目。
+   * 只看窗口和项目，不读 busy 状态：读取或保存在途时不清掉用户正在填的内容。
+   */
+  let formKey: string | null = null;
+  $effect(() => {
+    const key = mode === "remote" && opened ? opened.summary.path : null;
+    if (key === formKey) return;
+    formKey = key;
+    remoteName = "origin";
+    remoteUrl = "";
+  });
+
   $effect(() => {
     // 这个组件常驻挂载：每次打开都要重新读。
     if (mode !== "remote" || !opened) {

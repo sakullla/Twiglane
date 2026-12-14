@@ -3249,8 +3249,8 @@
                     <code class="hr-hash">{#if hashHit > 0}<mark>{short.slice(0, hashHit)}</mark>{short.slice(hashHit)}{:else}{short}{/if}</code>
                   </span>
                   <span class="hr-meta">
-                    <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；标签胶囊可点开标签操作。 -->
-                    <RefPills {pills} lead={1} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                    <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；标签不折叠（一眼看出对应版本），标签胶囊可点开标签操作。 -->
+                    <RefPills {pills} lead={1} keepTags tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                     {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                       <span
                         class={`bisect-badge ${badge.kind}`}

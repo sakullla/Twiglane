@@ -4233,8 +4233,12 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     { name: "v1.1", kind: "tag" as const, current: false },
   ];
 
-  function setup(extra: Record<string, unknown> = {}, files = [{ path: "notes.txt", originalPath: null, status: "modified", additions: 1, deletions: 0 }]) {
-    const row = commit(0, { labels });
+  function setup(
+    extra: Record<string, unknown> = {},
+    files = [{ path: "notes.txt", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    rowLabels = labels,
+  ) {
+    const row = commit(0, { labels: rowLabels });
     historyPage.mockResolvedValue({ generation: 3, query: "", offset: 0, pageSize: 100, hasMore: false, state: "ok", commits: [row] });
     commitDetail.mockResolvedValue({ generation: 3, commit: row, body: "", root: false, merge: false, selectedParent: row.parents[0], files });
     commitFileDiff.mockResolvedValue({ ...diff, path: "notes.txt" });
@@ -4243,21 +4247,78 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     return { row, props };
   }
 
-  it("列表行首个引用完整显示（过长时中间省略），其余折叠为 +N，可用菜单展开全部", async () => {
+  it("列表行首个引用完整显示（过长时中间省略），标签直接显示，其余折叠为 +N，可用菜单展开全部", async () => {
     setup();
     const option = await screen.findByRole("option", { name: /commit-0/ });
     const pills = option.querySelectorAll<HTMLElement>(".ref-pill");
-    expect(pills).toHaveLength(1);
+    expect([...pills].map((pill) => pill.getAttribute("data-ref-pill"))).toEqual([
+      "feature/very-long-branch-name-for-login-flow-v2",
+      "v1.0",
+      "v1.1",
+    ]);
     expect(pills[0].classList.contains("lead")).toBe(true);
     expect(pills[0].textContent).toContain("…");
     expect(pills[0].getAttribute("title")).toContain("feature/very-long-branch-name-for-login-flow-v2");
     const more = option.querySelector<HTMLButtonElement>("[data-ref-more]")!;
-    expect(more.textContent).toBe("+3");
-    expect(more.getAttribute("aria-label")).toContain("release、v1.0、v1.1");
+    expect(more.textContent).toBe("+1");
+    expect(more.getAttribute("aria-label")).toContain("release");
     await fireEvent.click(more);
     const menu = screen.getByRole("menu", { name: "提交的全部引用" });
     const items = within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim());
-    expect(items).toEqual(expect.arrayContaining([expect.stringContaining("release"), expect.stringContaining("v1.0"), expect.stringContaining("v1.1")]));
+    expect(items).toEqual([expect.stringContaining("release")]);
+  });
+
+  it("列表行标签不折叠：标签胶囊直接可点开标签操作且不选中该行，多出的标签与其余引用仍进 +N", async () => {
+    const onRevealTag = vi.fn();
+    const rowLabels = [
+      { name: "master", kind: "branch" as const, current: true },
+      { name: "release", kind: "branch" as const, current: false },
+      { name: "v2.0", kind: "tag" as const, current: false },
+      { name: "v2.0.1", kind: "tag" as const, current: false },
+      { name: "v2.0.2", kind: "tag" as const, current: false },
+    ];
+    setup({ onRevealTag }, undefined, rowLabels);
+    const option = await screen.findByRole("option", { name: /commit-0/ });
+    expect([...option.querySelectorAll<HTMLElement>(".ref-pill")].map((pill) => pill.getAttribute("data-ref-pill"))).toEqual([
+      "master",
+      "v2.0",
+      "v2.0.1",
+    ]);
+    const more = option.querySelector<HTMLButtonElement>("[data-ref-more]")!;
+    expect(more.textContent).toBe("+2");
+    expect(more.getAttribute("aria-label")).toContain("release、v2.0.2");
+
+    const tagPill = option.querySelector<HTMLButtonElement>('[data-ref-pill="v2.0"]')!;
+    expect(tagPill.tagName).toBe("BUTTON");
+    // 按住 Ctrl 点击只打开标签操作，不冒泡成整行的选中（否则该行会被摘出选中）。
+    await fireEvent.click(tagPill, { ctrlKey: true });
+    expect(option.getAttribute("aria-selected"), "点标签胶囊不冒泡成整行的选中").toBe("true");
+    const tagMenu = screen.getByRole("menu", { name: "标签 v2.0 的操作" });
+    await fireEvent.click(within(tagMenu).getByRole("menuitem", { name: "在标签视图中查看" }));
+    expect(onRevealTag).toHaveBeenCalledWith("v2.0");
+
+    // 折叠的标签仍在 +N 菜单里，带标签操作子菜单。
+    await fireEvent.click(more);
+    const menu = screen.getByRole("menu", { name: "提交的全部引用" });
+    const items = within(menu).getAllByRole("menuitem");
+    expect(items.map((item) => item.textContent?.trim())).toEqual([expect.stringContaining("release"), expect.stringContaining("v2.0.2")]);
+    expect(items[1].getAttribute("aria-haspopup")).toBe("menu");
+  });
+
+  it("列表行首个引用本身是标签时计入直接显示的标签数，多出的标签折叠", async () => {
+    const rowLabels = [
+      { name: "v3.0", kind: "tag" as const, current: false },
+      { name: "v3.0.1", kind: "tag" as const, current: false },
+      { name: "v3.0.2", kind: "tag" as const, current: false },
+    ];
+    setup({}, undefined, rowLabels);
+    const option = await screen.findByRole("option", { name: /commit-0/ });
+    const pills = option.querySelectorAll<HTMLElement>(".ref-pill");
+    expect([...pills].map((pill) => pill.getAttribute("data-ref-pill"))).toEqual(["v3.0", "v3.0.1"]);
+    expect(pills[0].classList.contains("lead")).toBe(true);
+    const more = option.querySelector<HTMLButtonElement>("[data-ref-more]")!;
+    expect(more.textContent).toBe("+1");
+    expect(more.getAttribute("aria-label")).toContain("v3.0.2");
   });
 
   it("标签胶囊可交互：检出标签（说明游离 HEAD）、基于标签新建分支（起点显示标签名）、新建工作区与在标签视图中查看交给外壳", async () => {

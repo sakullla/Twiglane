@@ -700,6 +700,54 @@ describe("远程管理 modal", () => {
     };
   }
 
+  it("切换项目后打开远程：表单不带上一个项目的名称和地址，同一项目重新打开也回到初始状态", async () => {
+    remoteState.mockReset();
+    addRemote.mockReset();
+    remoteState.mockResolvedValue({
+      generation: 4,
+      remotes: [{ name: "server1", fetchUrl: "https://one.example.com/a.git", pushUrl: null }],
+      snapshot: opened.snapshot,
+    });
+    const base = repoProps("remote");
+    const view = render(RepoDialogs, { props: base });
+    await screen.findByText("https://one.example.com/a.git");
+
+    // 第一个项目：点「修改」把远程回填到表单。
+    await fireEvent.click(screen.getByTitle("修改 server1 的地址"));
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("server1");
+    expect((screen.getByLabelText("地址") as HTMLInputElement).value).toBe("https://one.example.com/a.git");
+
+    // 切到第二个项目：列表换成它自己的远程，表单不能还留着第一个项目的地址。
+    remoteState.mockResolvedValue({
+      generation: 4,
+      remotes: [{ name: "origin", fetchUrl: "https://two.example.com/b.git", pushUrl: null }],
+      snapshot: opened.snapshot,
+    });
+    await view.rerender({ ...base, opened: { ...opened, summary: { name: "second", path: "/second" } } });
+    await screen.findByText("https://two.example.com/b.git");
+    expect(remoteState).toHaveBeenLastCalledWith("/second", 4, 5);
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("origin");
+    expect((screen.getByLabelText("地址") as HTMLInputElement).value).toBe("");
+
+    // 空地址不会被保存进当前项目。
+    await fireEvent.click(screen.getByRole("button", { name: /保存远程/ }));
+    expect(base.onNotice).toHaveBeenCalledWith("请填写远程名称和地址。不要把令牌写进地址。");
+    expect(addRemote).not.toHaveBeenCalled();
+
+    // 同一个项目收起再打开：表单同样回到初始状态，不留着上一次没保存的内容。
+    remoteState.mockResolvedValue({
+      generation: 4,
+      remotes: [{ name: "server1", fetchUrl: "https://one.example.com/a.git", pushUrl: null }],
+      snapshot: opened.snapshot,
+    });
+    await fireEvent.click(screen.getByTitle("修改 origin 的地址"));
+    await view.rerender({ ...base, mode: null });
+    await view.rerender({ ...base });
+    await screen.findByText("https://one.example.com/a.git");
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("origin");
+    expect((screen.getByLabelText("地址") as HTMLInputElement).value).toBe("");
+  });
+
   it("保存远程在途时不能关闭，读取时仍可关闭", async () => {
     remoteState.mockReset();
     addRemote.mockReset();

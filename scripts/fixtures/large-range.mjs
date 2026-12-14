@@ -60,7 +60,10 @@ export function parseArgs(argv) {
 
 function run(cwd, args, input) {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    // 没有输入的命令（init、rev-parse）不接 stdin 管道：它们不读 stdin，进程先退出时
+    // 再向已关闭的管道写空输入会抛未捕获的 EPIPE，把真正的结果盖掉。
+    const piped = input !== undefined && input !== null;
+    const child = spawn("git", args, { cwd, stdio: [piped ? "pipe" : "ignore", "pipe", "pipe"], windowsHide: true });
     const out = [];
     const err = [];
     child.stdout.on("data", (chunk) => out.push(chunk));
@@ -70,7 +73,11 @@ function run(cwd, args, input) {
       if (code !== 0) reject(new Error(Buffer.concat(err).toString() || `git ${args.join(" ")} 失败`));
       else resolve(Buffer.concat(out).toString().trim());
     });
-    child.stdin.end(input ?? "");
+    if (piped) {
+      // 命令提前退出时写 stdin 会报 EPIPE：失败原因在它的 stderr 里，由 close 统一报出。
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
   });
 }
 

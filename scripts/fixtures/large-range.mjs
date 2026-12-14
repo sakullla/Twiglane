@@ -88,16 +88,32 @@ async function streamImport(repo, { commits, files }) {
   child.stderr.on("data", (chunk) => {
     stderr += chunk.toString();
   });
-  const finished = new Promise((resolve, reject) => {
-    child.on("error", reject);
-    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(stderr || "fast-import 失败"))));
+  // 只记录退出结果，不在这里 reject：写入侧先失败时，要等 fast-import 退出后把它自己的
+  // stderr、退出码和信号一起报出来，否则只剩一条与原因无关的 EPIPE。
+  let exit = null;
+  const finished = new Promise((resolve) => {
+    child.on("error", (error) => {
+      exit = { spawnError: error };
+      resolve();
+    });
+    child.on("close", (code, signal) => {
+      exit = { code, signal };
+      resolve();
+    });
+  });
+  // fast-import 提前退出后 stdin 会报 EPIPE：接住它，不让 Node 直接抛未捕获异常。
+  let stdinError = null;
+  child.stdin.on("error", (error) => {
+    stdinError = error;
   });
   let pending = "";
   const flush = async (force) => {
     if (!force && pending.length < 1 << 20) return;
     const chunk = pending;
     pending = "";
-    if (!child.stdin.write(chunk)) await new Promise((resolve) => child.stdin.once("drain", resolve));
+    if (exit || stdinError) return;
+    // 背压时等 drain；进程已退出就等它的 close，避免永远挂住。
+    if (!child.stdin.write(chunk)) await Promise.race([new Promise((resolve) => child.stdin.once("drain", resolve)), finished]);
   };
   for (let blob = 1; blob <= BLOBS; blob += 1) {
     pending += `blob\nmark :${blob}\n${data(`range fixture blob ${blob}\n`.repeat(blob))}`;
@@ -128,6 +144,13 @@ async function streamImport(repo, { commits, files }) {
   await flush(true);
   child.stdin.end();
   await finished;
+  if (exit?.spawnError) throw exit.spawnError;
+  if (stdinError || exit?.code !== 0) {
+    const detail = stderr.trim() || "（fast-import 没有输出 stderr）";
+    throw new Error(
+      `fast-import 失败（退出码 ${exit?.code ?? "未知"}，信号 ${exit?.signal ?? "无"}，stdin ${stdinError?.code ?? "正常"}）：${detail}`,
+    );
+  }
 }
 
 export async function createLargeRange(options) {

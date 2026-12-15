@@ -251,6 +251,12 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
   return payload;
 }
 
+function forwardLocal<A extends unknown[], R>(fn: (...args: A) => R, ...args: unknown[]): R {
+  let end = args.length;
+  while (end > 0 && args[end - 1] === undefined) end -= 1;
+  return fn(...(args.slice(0, end) as A));
+}
+
 /** 仅在非默认算法（myers）时序列化 diffAlgorithm，避免向旧版远端组件发送冗余字段。 */
 function diffAlgorithmField(diffAlgorithm?: DiffAlgorithm): { diffAlgorithm?: DiffAlgorithm } {
   return diffAlgorithm && diffAlgorithm !== "myers" ? { diffAlgorithm } : {};
@@ -4705,7 +4711,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.loadTaskDiff(path, baseline, head, relative, generation, requestId, original ?? null, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.loadTaskDiff, path, baseline, head, relative, generation, requestId, original ?? null, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     if (baseline !== session.baseline) throw remoteError("invalid_baseline", "这次审查的任务起点已变化。");
@@ -4740,7 +4746,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.loadDiff(path, relative, staged, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.loadDiff, path, relative, staged, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteSession(path);
     if (session.disconnected) {
@@ -4956,7 +4962,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.commitFileDiff(path, oid, parent, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.commitFileDiff, path, oid, parent, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(session, "commitDiff", {
@@ -4999,7 +5005,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.compareFileDiff(path, base, head, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.compareFileDiff, path, base, head, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(session, "compareFileDiff", {
@@ -5585,7 +5591,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stashFileDiff(path, oid, relative, untracked, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.stashFileDiff, path, oid, relative, untracked, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const fields: BridgePayload = { oid, path: relative, untracked };
@@ -5939,7 +5945,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stageHunks(path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
+      return forwardLocal(apiBase.stageHunks, path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "patch", {
@@ -5962,7 +5968,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stageLines(path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
+      return forwardLocal(apiBase.stageLines, path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "patch", {
@@ -6003,7 +6009,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.discardHunks(path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
+      return forwardLocal(apiBase.discardHunks, path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     // 与 patch 同一份快照令牌：差异读取后文件又变了，远端整体拒绝，不放弃任何内容。
     const session = remoteBridgeSession(path, generation);
@@ -6027,7 +6033,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.discardLines(path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
+      return forwardLocal(apiBase.discardLines, path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "discardLines", {
@@ -6395,7 +6401,7 @@ const remoteOverrides: Record<string, unknown> = {
     diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.commitWorktreeFileDiff(path, commitOid, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
+      return forwardLocal(apiBase.commitWorktreeFileDiff, path, commitOid, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(

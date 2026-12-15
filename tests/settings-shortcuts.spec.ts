@@ -188,7 +188,7 @@ describe("R7：全导航与帮助组件动态读取同一份生效快捷键", ()
     setShortcutBinding("sync.push", null);
     setShortcutBinding("rail.toggle", "Alt+S");
     setShortcutBinding("terminal.toggle", "Alt+T");
-    setShortcutBinding("dialog.shortcuts", "Alt+H");
+    setShortcutBinding("dialog.shortcuts", "Alt+H", { replaceConflict: true });
 
     // 1. ShortcutHelpModal：显示自定义键帽、隐藏已清除项，且修改 dialog.shortcuts 后不再列出 ? 特例。
     render(ShortcutHelpModal, { props: { onClose: vi.fn(), modifierLabel: "Ctrl" } });

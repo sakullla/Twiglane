@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, pickPatchFile, savePatchFile } from "../api";
+  import * as apiModule from "../api";
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
   import type {
@@ -16,16 +16,29 @@
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
 
+  const { api, pickPatchFile, savePatchFile } = apiModule;
+  const REMOTE_UPGRADE_HINT = "远端组件版本过旧，请升级后使用";
+
+  function supportsStashExportPatch(path: string): boolean {
+    const check = (apiModule as { remoteHasFeature?: (key: string, feature: string) => boolean }).remoteHasFeature;
+    return typeof check === "function" ? check(path, "stash_export_patch") : true;
+  }
+
+  /** 弹窗导出入口来源：兼容 PatchExportSource，并在储藏来源上允许附带可选展示说明。 */
+  type PatchModalExportSource =
+    | PatchExportSource
+    | { kind: "stash"; oid: string; message?: string };
+
   /**
-   * 补丁（Patch）导出与应用弹窗（R7）：
-   * - 导出：支持工作区全部改动/已选路径/仅已暂存改动，以及单提交或连续提交导出为 .patch 文件；
+   * 补丁（Patch）导出与应用弹窗（R7 / R4）：
+   * - 导出：支持工作区全部改动/已选路径/仅已暂存改动、单提交/连续提交、以及储藏记录导出为 .patch 文件；
    * - 应用：支持选择本机 .patch/.diff 文件或直接粘贴补丁文本；应用前必须先经只读预检，
-   *   支持仅应用工作区、更新暂存区（--index）或允许三方合并回退（--3way），冲突时引导进入冲突解决。
+   *   支持仅应用工作区、更新暂存区或允许三方合并回退，冲突时引导进入冲突解决。
    */
   interface Props {
     opened: OpenedRepository;
     initialTab?: "export" | "apply";
-    initialExportSource?: PatchExportSource | null;
+    initialExportSource?: PatchModalExportSource | null;
     disabled: boolean;
     nextId: () => number;
     onClose: () => void;
@@ -59,8 +72,14 @@
   let seenGeneration = 0;
 
   /* ---------- 导出状态 ---------- */
-  let exportKind = $state<"worktree" | "commits">(
-    untrack(() => (initialExportSource?.kind === "commits" ? "commits" : "worktree")),
+  let exportKind = $state<"worktree" | "commits" | "stash">(
+    untrack(() =>
+      initialExportSource?.kind === "commits"
+        ? "commits"
+        : initialExportSource?.kind === "stash"
+          ? "stash"
+          : "worktree",
+    ),
   );
   let exportPaths = $state<string[]>(
     untrack(() => (initialExportSource?.kind === "worktree" && initialExportSource.paths ? [...initialExportSource.paths] : [])),
@@ -70,6 +89,16 @@
   );
   let exportCommitOids = $state<string[]>(
     untrack(() => (initialExportSource?.kind === "commits" ? [...initialExportSource.oids] : [])),
+  );
+  let exportStashOid = $state<string>(
+    untrack(() => (initialExportSource?.kind === "stash" ? initialExportSource.oid : "")),
+  );
+  let exportStashMessage = $state<string>(
+    untrack(() =>
+      initialExportSource?.kind === "stash" && "message" in initialExportSource && initialExportSource.message
+        ? initialExportSource.message
+        : "",
+    ),
   );
   let exported = $state<PatchExportResult | null>(null);
   let exportError = $state<string | null>(null);
@@ -87,6 +116,11 @@
   let applyNotice = $state<string | null>(null);
 
   let blocked = $derived(disabled || working || previewing);
+  let canExportStash = $derived(supportsStashExportPatch(opened.summary.path));
+  let stashExportUnsupported = $derived(exportKind === "stash" && !canExportStash);
+  let exportBlockedReason = $derived(
+    stashExportUnsupported ? REMOTE_UPGRADE_HINT : blocked ? BUSY_REASON : undefined,
+  );
 
   function noteGeneration(generation: number | undefined) {
     if (generation === undefined || generation <= seenGeneration) return;
@@ -99,6 +133,9 @@
   }
 
   function buildExportSource(): PatchExportSource {
+    if (exportKind === "stash" && exportStashOid) {
+      return { kind: "stash", oid: exportStashOid };
+    }
     if (exportKind === "commits" && exportCommitOids.length > 0) {
       return { kind: "commits", oids: exportCommitOids };
     }
@@ -110,6 +147,9 @@
   }
 
   function defaultExportFileName(): string {
+    if (exportKind === "stash" && exportStashOid) {
+      return `stash-${shortOid(exportStashOid)}.patch`;
+    }
     if (exportKind === "commits" && exportCommitOids.length === 1) {
       return `${shortOid(exportCommitOids[0])}.patch`;
     }
@@ -120,6 +160,7 @@
   }
 
   async function runExport(destPath: string | null, retried = false) {
+    if (stashExportUnsupported) return;
     const repo = opened.summary.path;
     working = true;
     exportError = null;
@@ -149,7 +190,7 @@
   }
 
   async function saveExportToFile() {
-    if (blocked) return;
+    if (blocked || stashExportUnsupported) return;
     try {
       const dest = await savePatchFile(defaultExportFileName());
       if (!dest) return;
@@ -316,7 +357,36 @@
       <div class="patch-pane" role="tabpanel" aria-label="导出补丁" data-patch-panel="export">
         <div class="modal-section-card patch-export-card">
           <div class="patch-source-bar">
-            {#if exportCommitOids.length > 0}
+            {#if exportStashOid}
+              <div class="segmented" role="group" aria-label="导出范围">
+                <button
+                  type="button"
+                  aria-pressed={exportKind === "stash"}
+                  title={blocked ? BUSY_REASON : "导出所选临时保存记录的补丁"}
+                  disabled={blocked}
+                  onclick={() => {
+                    exportKind = "stash";
+                    exported = null;
+                    exportError = null;
+                  }}
+                >
+                  临时保存（{shortOid(exportStashOid)}）
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={exportKind === "worktree"}
+                  title={blocked ? BUSY_REASON : "导出当前工作区未提交改动"}
+                  disabled={blocked}
+                  onclick={() => {
+                    exportKind = "worktree";
+                    exported = null;
+                    exportError = null;
+                  }}
+                >
+                  工作区改动
+                </button>
+              </div>
+            {:else if exportCommitOids.length > 0}
               <div class="segmented" role="group" aria-label="导出范围">
                 <button
                   type="button"
@@ -374,6 +444,11 @@
                 />
                 <span>仅导出已暂存改动</span>
               </label>
+            {:else if exportKind === "stash"}
+              <span class="hint" data-patch-export-stash title={exportStashOid}>
+                将导出临时保存补丁：
+                <code>{shortOid(exportStashOid)}</code>{#if exportStashMessage} · {exportStashMessage}{/if}
+              </span>
             {:else}
               <span class="hint" title="使用标准补丁格式（git format-patch）导出所选提交">
                 将导出以下提交的补丁：
@@ -382,12 +457,19 @@
             {/if}
           </div>
 
+          {#if stashExportUnsupported}
+            <div class="callout warn" role="status" data-patch-stash-unsupported>
+              <Icon name="alert" size={15} />
+              <span>{REMOTE_UPGRADE_HINT}（缺少储藏导出补丁能力）。</span>
+            </div>
+          {/if}
+
           <div class="patch-export-actions">
             <button
               type="button"
               class="btn btn-secondary"
-              title={blocked ? BUSY_REASON : "生成只读补丁文本预览"}
-              disabled={blocked}
+              title={exportBlockedReason ?? "生成只读补丁文本预览"}
+              disabled={blocked || stashExportUnsupported}
               onclick={() => void runExport(null)}
             >
               {#if working}<span class="spinner"></span>{:else}<Icon name="eye" size={14} />{/if}
@@ -396,8 +478,8 @@
             <button
               type="button"
               class="btn btn-primary"
-              title={blocked ? BUSY_REASON : "选择保存路径并导出为 .patch 文件"}
-              disabled={blocked}
+              title={exportBlockedReason ?? "选择保存路径并导出为 .patch 文件"}
+              disabled={blocked || stashExportUnsupported}
               onclick={() => void saveExportToFile()}
             >
               <Icon name="download" size={14} />导出为 .patch 文件…
@@ -414,6 +496,12 @@
           <div class="callout ok" role="status">
             <Icon name="check-circle" size={15} />
             <span>{exportNotice}</span>
+          </div>
+        {/if}
+        {#if exported?.untrackedCount && exported.untrackedCount > 0}
+          <div class="callout info" role="status" data-patch-untracked-note>
+            <Icon name="info" size={15} />
+            <span>已包含 {exported.untrackedCount} 个储藏中的未跟踪文件</span>
           </div>
         {/if}
         {#if exportError}

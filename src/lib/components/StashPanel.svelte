@@ -1,9 +1,11 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { api } from "../api";
+  import * as apiModule from "../api";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid, stashPathBadge } from "../history";
   import {
+    type DiffAlgorithm,
     type DiffResponse,
     type OpenedRepository,
     type StashApplyResult,
@@ -12,6 +14,7 @@
     type StashFileChange,
     type StashOptions,
     type StashRecord,
+    type StashRestoreFilePreview,
     type StashState,
     type StatusSnapshot,
   } from "../types";
@@ -22,8 +25,21 @@
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
-  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import ConfirmDialog, { type ConfirmNote } from "./ConfirmDialog.svelte";
   import Modal from "./Modal.svelte";
+
+  const { api } = apiModule;
+  const REMOTE_UPGRADE_HINT = "远端组件版本过旧，请升级后使用";
+
+  function hasRemoteCapability(path: string, capability: string): boolean {
+    const check = (apiModule as { remoteHasCapability?: (key: string, cap: string) => boolean }).remoteHasCapability;
+    return typeof check === "function" ? check(path, capability) : true;
+  }
+
+  function hasRemoteFeature(path: string, feature: string): boolean {
+    const check = (apiModule as { remoteHasFeature?: (key: string, feat: string) => boolean }).remoteHasFeature;
+    return typeof check === "function" ? check(path, feature) : true;
+  }
 
   interface Props {
     opened: OpenedRepository;
@@ -49,6 +65,12 @@
     onOpenExternalDiff?: (request: ExternalToolRequest) => void;
     externalTools?: ExternalToolContext | null;
     externalDiffDisabledReason?: string | null;
+    /** R2：当前仓库/全局设置的 Diff 算法；缺省按 myers。 */
+    diffAlgorithm?: DiffAlgorithm;
+    /** R4：导出单条储藏记录为 .patch 补丁（交给外壳打开 PatchModal）。 */
+    onExportStashPatch?: (record: StashRecord) => void;
+    /** R4：保存 / 恢复并删除 / 删除储藏记录后通知外壳即时刷新储藏计数角标。 */
+    onStashChanged?: () => void;
   }
 
   let {
@@ -67,6 +89,9 @@
     onOpenExternalDiff,
     externalTools = null,
     externalDiffDisabledReason = null,
+    diffAlgorithm = "myers",
+    onExportStashPatch,
+    onStashChanged,
   }: Props = $props();
 
   async function copyFileText(text: string, what: string): Promise<void> {
@@ -78,10 +103,19 @@
     }
   }
 
-  /** 临时保存预览文件行的右键菜单：外部对比（若已配置）+ 定位与路径复制。 */
+  /** 临时保存预览文件行的右键菜单：单文件恢复 + 外部对比（若已配置）+ 定位与路径复制。 */
   function openPreviewFileMenu(oid: string, file: StashFileChange, point: { x: number; y: number }, returnFocusEl: HTMLElement | null) {
     const remoteRepo = Boolean(opened.summary.host || opened.summary.remotePath);
     const rootPath = opened.summary.remotePath ?? opened.summary.path;
+    const restoreGroup: ContextMenuEntry[] = [
+      {
+        id: "stash-restore-file",
+        label: "恢复此文件到工作区…",
+        icon: "rotate-ccw",
+        disabledReason: restoreStashFileDisabledReason,
+        run: () => void requestRestoreFile(oid, file),
+      },
+    ];
     const request: ExternalToolRequest = file.untracked
       ? { kind: "diffTool", relativePath: file.path, oldRev: null, newRev: `${oid}^3` }
       : { kind: "diffTool", relativePath: file.path, originalPath: file.originalPath ?? null, oldRev: `${oid}^1`, newRev: oid };
@@ -109,7 +143,7 @@
         onCopyName: () => void copyFileText(splitPath(file.path).name, "文件名"),
       }),
     ];
-    const entries = joinMenuGroups(diffGroup, openAndCopyGroup);
+    const entries = joinMenuGroups(restoreGroup, diffGroup, openAndCopyGroup);
     if (entries.length === 0) return;
     recordMenuReturnFocus = returnFocusEl;
     recordMenu = {
@@ -159,6 +193,46 @@
   let panelEl = $state<HTMLElement | null>(null);
   let locatedInitialOid: string | null = null;
 
+  /* R4 / R2 / R7：单文件恢复确认、储藏导出补丁与 Diff 选项能力门禁。 */
+  interface RestoreFilePrompt {
+    oid: string;
+    file: StashFileChange;
+    preview: (StashRestoreFilePreview & { willOverwrite?: boolean; blockedReason?: string | null }) | null;
+    blockedReason: string | null;
+    error: string | null;
+  }
+  let restorePrompt = $state<RestoreFilePrompt | null>(null);
+  let restoreLoading = $state(false);
+  let restoreRequestToken = 0;
+
+  let supportsDiffOptions = $derived(hasRemoteFeature(opened.summary.path, "diff_options"));
+  let requestedContext = $derived(diffPrefs.contextLines);
+  let requestedAlgorithm = $derived<DiffAlgorithm>(diffAlgorithm ?? "myers");
+  let wantsCustomDiffOptions = $derived(
+    requestedContext !== DEFAULT_CONTEXT_LINES || requestedAlgorithm !== "myers",
+  );
+  let diffOptionsDegraded = $derived(wantsCustomDiffOptions && !supportsDiffOptions);
+
+  let canRestoreStashFile = $derived(
+    hasRemoteCapability(opened.summary.path, "stashRestoreFilePreview") &&
+      hasRemoteCapability(opened.summary.path, "stashRestoreFile"),
+  );
+  let restoreStashFileDisabledReason = $derived(
+    !canRestoreStashFile
+      ? REMOTE_UPGRADE_HINT
+      : disabled || busy
+        ? BUSY_REASON
+        : undefined,
+  );
+  let canExportStashPatch = $derived(hasRemoteFeature(opened.summary.path, "stash_export_patch"));
+  let exportStashPatchDisabledReason = $derived(
+    !canExportStashPatch
+      ? REMOTE_UPGRADE_HINT
+      : disabled || busy
+        ? BUSY_REASON
+        : undefined,
+  );
+
   let preview = $derived(stash?.preview ?? null);
   let filteredRecords = $derived.by(() => {
     const records = stash?.records ?? [];
@@ -196,7 +270,22 @@
     branchPrompt = null;
     branched = null;
     locatedInitialOid = null;
+    restoreRequestToken += 1;
+    restoreLoading = false;
+    restorePrompt = null;
     clearPreview();
+  });
+
+  let lastDiffOptionKey = untrack(() => `${diffPrefs.contextLines}:${diffAlgorithm ?? "myers"}`);
+  $effect(() => {
+    const nextKey = `${requestedContext}:${requestedAlgorithm}`;
+    if (nextKey === lastDiffOptionKey) return;
+    lastDiffOptionKey = nextKey;
+    untrack(() => {
+      if (expandedOid && selectedFile && supportsDiffOptions) {
+        void loadFileDiff(expandedOid, selectedFile, detail?.generation ?? opened.generation, 0);
+      }
+    });
   });
 
   $effect(() => {
@@ -469,6 +558,7 @@
         errorText = null;
         onSnapshot(result.state.snapshot);
         onNotice(result.note);
+        onStashChanged?.();
       } catch (error) {
         const failure = normalizeError(error);
         errorText = failure.message;
@@ -507,6 +597,7 @@
         errorText = null;
         onSnapshot(result.snapshot);
         onNotice(result.note);
+        onStashChanged?.();
         if (!result.kept && expandedOid === prompt.record.oid) clearPreview();
         const options = currentStashOptions();
         stash = options
@@ -557,6 +648,7 @@
         errorText = null;
         onSnapshot(result.snapshot);
         onNotice(result.note);
+        onStashChanged?.();
         if (!result.kept && expandedOid === oid) clearPreview();
         stash = await api.stashState(repo, includeUntracked, result.generation, nextId());
       } catch (error) {
@@ -586,12 +678,31 @@
   async function loadFileDiff(oid: string, file: StashFileChange, generation: number, offset = 0) {
     const repo = opened.summary.path;
     const token = ++fileDiffToken;
+    const useCustomOptions = wantsCustomDiffOptions && supportsDiffOptions;
+    const contextArg = requestedContext;
+    const algorithmArg = requestedAlgorithm;
     fileDiffLoading = true;
     fileDiffError = null;
     if (offset === 0) fileDiff = null;
     try {
       const result = await callWithStale(
-        (gen) => api.stashFileDiff(repo, oid, file.path, file.untracked, gen, nextId(), file.originalPath, offset, 0),
+        (gen) =>
+          useCustomOptions
+            ? api.stashFileDiff(
+                repo,
+                oid,
+                file.path,
+                file.untracked,
+                gen,
+                nextId(),
+                file.originalPath,
+                offset,
+                0,
+                contextArg,
+                undefined,
+                algorithmArg,
+              )
+            : api.stashFileDiff(repo, oid, file.path, file.untracked, gen, nextId(), file.originalPath, offset, 0),
         generation,
       );
       if (token !== fileDiffToken || opened.summary.path !== repo || expandedOid !== oid) return;
@@ -610,6 +721,89 @@
     } finally {
       if (token === fileDiffToken) fileDiffLoading = false;
     }
+  }
+
+  /** R4：预览单文件恢复影响并打开确认弹窗；存在进行中操作或冲突时阻止确认。 */
+  async function requestRestoreFile(oid: string, file: StashFileChange) {
+    if (restoreStashFileDisabledReason || restoreLoading) return;
+    const repo = opened.summary.path;
+    const token = ++restoreRequestToken;
+    restoreLoading = true;
+    try {
+      const result = await callWithStale(
+        (gen) => api.stashRestoreFilePreview(repo, oid, file.path, file.untracked, gen, nextId()),
+        detail?.generation ?? opened.generation,
+      );
+      if (token !== restoreRequestToken || opened.summary.path !== repo) return;
+      if (result.generation > opened.generation) onGeneration(result.generation);
+      const extended = result as StashRestoreFilePreview & { willOverwrite?: boolean; blockedReason?: string | null };
+      restorePrompt = {
+        oid,
+        file,
+        preview: extended,
+        blockedReason: extended.blockedReason ?? null,
+        error: null,
+      };
+    } catch (error) {
+      if (token !== restoreRequestToken || opened.summary.path !== repo) return;
+      const failure = normalizeError(error);
+      if (
+        failure.code === "git_operation_active" ||
+        failure.code === "restore_conflicted" ||
+        failure.code === "unmerged" ||
+        failure.code === "restore_unsupported_entry"
+      ) {
+        restorePrompt = {
+          oid,
+          file,
+          preview: null,
+          blockedReason: failure.message,
+          error: null,
+        };
+      } else {
+        errorText = failure.message;
+        onFailure(failure);
+      }
+    } finally {
+      if (token === restoreRequestToken) restoreLoading = false;
+    }
+  }
+
+  function cancelRestoreFile() {
+    if (busy) return;
+    restorePrompt = null;
+  }
+
+  function confirmRestoreFile() {
+    const prompt = restorePrompt;
+    if (!prompt || prompt.blockedReason || !prompt.preview || busy || disabled) return;
+    const repo = opened.summary.path;
+    const startGen = prompt.preview.generation;
+    void withBusy(async () => {
+      try {
+        const result = await callWithStale(
+          (gen) => api.stashRestoreFile(repo, prompt.oid, prompt.file.path, prompt.file.untracked, gen, nextId()),
+          startGen,
+        );
+        if (opened.summary.path !== repo) return;
+        restorePrompt = null;
+        errorText = null;
+        if (result.generation > opened.generation) onGeneration(result.generation);
+        onSnapshot(result.snapshot);
+        onNotice(
+          result.note ||
+            `已从临时保存 ${shortOid(prompt.oid)} 恢复 ${prompt.file.path} 到工作区（原临时保存记录已保留）。`,
+        );
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (restorePrompt && restorePrompt.oid === prompt.oid && restorePrompt.file.path === prompt.file.path) {
+          restorePrompt = { ...restorePrompt, error: failure.message };
+        } else {
+          errorText = failure.message;
+        }
+        onFailure(failure);
+      }
+    });
   }
 
   function selectPreviewFile(file: StashFileChange) {
@@ -715,6 +909,17 @@
           disabledReason: busyReason,
           run: () => void openBranchPrompt(record),
         },
+        ...(onExportStashPatch
+          ? [
+              {
+                id: "export-patch",
+                label: "导出为 .patch 补丁…",
+                icon: "file-diff" as const,
+                disabledReason: exportStashPatchDisabledReason,
+                run: () => onExportStashPatch?.(record),
+              },
+            ]
+          : []),
       ],
       [
         {
@@ -767,6 +972,7 @@
         errorText = null;
         onSnapshot(result.snapshot);
         onNotice(`已删除临时保存 ${shortOid(record.oid)}。`);
+        onStashChanged?.();
       } catch (error) {
         const failure = normalizeError(error);
         errorText = failure.message;
@@ -1071,6 +1277,19 @@
                 <!-- 行尾只留最高频直达动作「恢复并删除」与「⋯」更多菜单，其余动作（恢复并保留、新建分支、复制、删除）
                      统一收进 ContextMenu，右键整行与点「⋯」打开同一份菜单。 -->
                 <div class="stash-record-actions">
+                  {#if onExportStashPatch}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      data-stash-export-patch={record.oid}
+                      aria-label="导出为 .patch 补丁…"
+                      title={exportStashPatchDisabledReason ?? "将这条临时保存导出为 .patch 补丁文件"}
+                      disabled={Boolean(exportStashPatchDisabledReason)}
+                      onclick={() => onExportStashPatch?.(record)}
+                    >
+                      <Icon name="file-diff" size={13} />导出 .patch…
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-secondary btn-sm"
@@ -1125,12 +1344,11 @@
                               title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
                               onclick={() => selectPreviewFile(file)}
                               oncontextmenu={(event) => {
-                                if (!onOpenExternalDiff) return;
                                 event.preventDefault();
                                 openPreviewFileMenu(record.oid, file, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
                               }}
                               onkeydown={(event) => {
-                                if (!onOpenExternalDiff || !isContextKey(event)) return;
+                                if (!isContextKey(event)) return;
                                 event.preventDefault();
                                 const button = event.currentTarget as HTMLElement;
                                 openPreviewFileMenu(record.oid, file, pointFor(button), button);
@@ -1150,6 +1368,31 @@
                         {/each}
                       </ul>
                       <div class="stash-preview-diff">
+                        {#if selectedFile}
+                          <div class="stash-preview-diff-bar" data-stash-preview-toolbar>
+                            <span class="mono truncate stash-preview-diff-path" title={selectedFile.path}>{selectedFile.path}</span>
+                            {#if selectedFile.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}
+                            <span class="spacer"></span>
+                            <button
+                              type="button"
+                              class="btn btn-secondary btn-sm"
+                              data-stash-restore-file
+                              disabled={Boolean(restoreStashFileDisabledReason) || restoreLoading}
+                              title={restoreStashFileDisabledReason ?? "仅将此文件从临时保存恢复到工作区，保留原临时保存记录"}
+                              onclick={() => {
+                                if (expandedOid && selectedFile) void requestRestoreFile(expandedOid, selectedFile);
+                              }}
+                            >
+                              {#if restoreLoading}<span class="spinner"></span>{:else}<Icon name="rotate-ccw" size={13} />{/if}
+                              恢复此文件到工作区…
+                            </button>
+                          </div>
+                        {/if}
+                        {#if diffOptionsDegraded}
+                          <p class="hint stash-diff-options-hint" role="status" data-stash-diff-options-hint>
+                            <Icon name="info" size={12} />远端组件版本过旧，当前差异已回退为默认算法与 3 行上下文，请升级后使用。
+                          </p>
+                        {/if}
                         <DiffView
                           selection={selectedFile ? { path: selectedFile.path, side: "unstaged" } : null}
                           diff={fileDiff}
@@ -1232,6 +1475,66 @@
       </form>
     </Modal>
   {/if}
+  {#if restorePrompt}
+    {@const prompt = restorePrompt}
+    {@const willOverwrite = Boolean(prompt.preview?.willOverwriteWorktree || prompt.preview?.willOverwrite)}
+    {@const worktreeDirty = Boolean(prompt.preview?.worktreeDirty)}
+    {@const stagedDirty = Boolean(prompt.preview?.stagedDirty)}
+    {@const isDelete = prompt.preview?.action === "delete"}
+    {@const actionLabel = isDelete ? "删除工作区文件" : "写回工作区"}
+    {@const restoreNotes = [
+      ...(prompt.blockedReason ? [{ tone: "warn", text: prompt.blockedReason } satisfies ConfirmNote] : []),
+      ...(willOverwrite || worktreeDirty
+        ? [
+            {
+              tone: "warn",
+              text: worktreeDirty
+                ? "当前工作区该文件存在未提交改动，确认后将被覆盖且无法自动撤销。"
+                : "当前工作区已存在同名文件，确认后将被覆盖。",
+            } satisfies ConfirmNote,
+          ]
+        : []),
+      ...(stagedDirty
+        ? [
+            {
+              tone: "info",
+              text: "暂存区包含该文件的已暂存改动，本次恢复仅写入工作区，不会修改暂存区。",
+            } satisfies ConfirmNote,
+          ]
+        : []),
+      ...(prompt.preview?.note ? [{ tone: "info", text: prompt.preview.note } satisfies ConfirmNote] : []),
+      { tone: "ok", text: "原临时保存记录会保持完整，不会被删除；不会修改暂存区或 HEAD。" } satisfies ConfirmNote,
+    ]}
+    <ConfirmDialog
+      title="恢复文件到工作区"
+      titleId="stash-restore-file-title"
+      icon="rotate-ccw"
+      tone={willOverwrite || worktreeDirty || isDelete ? "danger" : "default"}
+      message={prompt.blockedReason
+        ? "当前无法将此文件恢复到工作区："
+        : isDelete
+          ? `从临时保存 ${shortOid(prompt.oid)} 恢复此文件将删除工作区中的目标文件？`
+          : `将临时保存 ${shortOid(prompt.oid)} 中的此文件写回工作区？`}
+      targets={[
+        {
+          icon: "file",
+          name: prompt.file.path,
+          detail: `${prompt.file.untracked ? "储藏中的未跟踪文件" : "储藏中的已跟踪文件"} · ${actionLabel}`,
+          tag: actionLabel,
+          tagTone: "info",
+        },
+      ]}
+      targetsLabel="受影响的工作区文件"
+      notes={restoreNotes}
+      confirmLabel={isDelete ? "删除工作区文件" : "恢复到工作区"}
+      confirmIcon="rotate-ccw"
+      busy={busy}
+      error={prompt.error}
+      confirmBlocked={prompt.blockedReason ?? (disabled && !busy ? BUSY_REASON : null)}
+      onConfirm={confirmRestoreFile}
+      onCancel={cancelRestoreFile}
+    />
+  {/if}
   {#if confirmRecord}
     <ConfirmDialog
       title="删除临时保存"
@@ -1292,5 +1595,29 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--space-8);
+  }
+  .stash-preview-diff-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    padding: var(--space-6) var(--space-8);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    min-width: 0;
+  }
+  .stash-preview-diff-path {
+    font-size: var(--text-xs);
+    color: var(--fg);
+    min-width: 0;
+  }
+  .stash-diff-options-hint {
+    margin: 0;
+    padding: var(--space-4) var(--space-8);
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: var(--text-xs);
   }
 </style>

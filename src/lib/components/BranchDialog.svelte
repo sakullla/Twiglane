@@ -16,7 +16,28 @@
     worktreeDirIssue,
     worktreeFolderName,
   } from "../worktree-path";
-  import { bucketBranches, filterBranches, groupIsOpen, isDefaultBranch, mainBranchNames, trackNameFor } from "../branches";
+  import {
+    bucketBranches,
+    classifyBranchCleanupCandidates,
+    filterBranches,
+    filterLocalBranchesByStatus,
+    groupIsOpen,
+    isDefaultBranch,
+    mainBranchNames,
+    selectGoneCleanupNames,
+    selectMergedCleanupNames,
+    trackingMap,
+    trackNameFor,
+    type BranchCleanupCandidate,
+    type LocalBranchStatusFilter,
+  } from "../branches";
+  import {
+    BranchCleanupRunner,
+    replaceBranchCleanupResult,
+    retryBranchCleanupItem,
+    summarizeBranchCleanup,
+    type BranchCleanupResult,
+  } from "../branch-cleanup";
   import { joinMenuGroups } from "../menu-helpers";
   import { recordRecentBranch } from "../recent-branches";
   import { normalizeError } from "../errors";
@@ -24,6 +45,7 @@
     AppFailure,
     BranchRecord,
     BranchState,
+    BranchTrack,
     CompareRef,
     HttpCredential,
     OpenedRepository,
@@ -288,6 +310,36 @@
   let mergeBases = $state<string[]>([]);
   /** 主干分支：本地默认分支及其远程对应分支，列表里用星标。 */
   let mainNames = $derived(mainBranchNames({ defaultBranch, mergeBases }));
+  /** R3：本地分支相对上游的跟踪状态（ahead/behind/gone）；读取失败时降级为空且不阻塞列表。 */
+  let tracking = $state.raw<Map<string, BranchTrack>>(new Map());
+  let trackingFailed = $state(false);
+  let trackingToken = 0;
+  /** R3：本地分支页状态筛选。 */
+  let statusFilter = $state<LocalBranchStatusFilter>("all");
+  const LOCAL_STATUS_FILTERS: readonly { id: LocalBranchStatusFilter; label: string; title: string }[] = [
+    { id: "all", label: "全部", title: "全部本地分支" },
+    { id: "merged", label: "已合并", title: "已完整合入默认主干的本地分支" },
+    { id: "gone", label: "上游已删除", title: "配置的上游远程分支已被删除的本地分支" },
+    { id: "sync", label: "有待同步", title: "领先或落后于上游的本地分支" },
+  ];
+  /** R3：本地分支安全批量清理弹窗状态。 */
+  interface BranchCleanupModalState {
+    phase: "preview" | "running" | "report";
+    candidates: BranchCleanupCandidate[];
+    excluded: {
+      current: BranchRecord[];
+      main: BranchRecord[];
+      worktree: BranchRecord[];
+    };
+    selected: string[];
+    progress: { done: number; total: number; currentName: string | null };
+    cancelling: boolean;
+    results: BranchCleanupResult[];
+    retryingName: string | null;
+  }
+  let cleanupModal = $state<BranchCleanupModalState | null>(null);
+  let cleanupRunner: BranchCleanupRunner | null = null;
+  let cleanupGeneration = 0;
 
   const TABS: { id: BranchTab; label: string; icon: "branch" | "cloud" | "tag" }[] = [
     { id: "local", label: "本地分支", icon: "branch" },
@@ -297,7 +349,11 @@
 
   let blocked = $derived(disabled || localBusy);
   let readBlocked = $derived(localBusy || (disabled && !backgroundClone));
-  let writeInFlight = $derived(writing || tagWriting);
+  let operationActive = $derived(Boolean(operation && operation !== "none"));
+  let cleanupBusy = $derived(
+    cleanupModal !== null && (cleanupModal.phase === "running" || cleanupModal.retryingName !== null),
+  );
+  let writeInFlight = $derived(writing || tagWriting || cleanupBusy);
   /** 确认区和重命名区替换搜索与列表，不用算高度，也不必滚动就能看全说明和按钮。 */
   let prompting = $derived(renaming !== null);
   /** 删除确认框的内容：一句话、受影响的分支、后果和按钮文字都按这次要删的东西生成。 */
@@ -351,12 +407,20 @@
       Object.values(worktreeHeads).some((head) => head.worktree || head.missing),
   );
   let listScope = $derived(tab === "remote" ? "remote" : "local");
-  let visibleBranches = $derived(
-    filterBranches(
-      branches.filter((branch) => (listScope === "local" ? !branch.remote : branch.remote)),
-      branchQuery,
-    ),
-  );
+  let localBranches = $derived(branches.filter((branch) => !branch.remote));
+  let localFilterCounts = $derived({
+    all: localBranches.length,
+    merged: filterLocalBranchesByStatus(localBranches, tracking, "merged").length,
+    gone: filterLocalBranchesByStatus(localBranches, tracking, "gone").length,
+    sync: filterLocalBranchesByStatus(localBranches, tracking, "sync").length,
+  });
+  let visibleBranches = $derived.by(() => {
+    const scoped =
+      listScope === "local"
+        ? filterLocalBranchesByStatus(branches, tracking, statusFilter)
+        : branches.filter((branch) => branch.remote);
+    return filterBranches(scoped, branchQuery);
+  });
   let current = $derived(opened.snapshot.branch);
   /** 可以作为上游的远程跟踪分支：不含 origin/HEAD 这类符号引用。 */
   let upstreamCandidates = $derived(branches.filter((branch) => branch.remote && !branch.name.endsWith("/HEAD")));
@@ -382,7 +446,16 @@
   let canChangeUpstream = $derived(Boolean(current.name) && !current.detached && !current.unborn);
   let listReady = $derived(loaded?.key === opened.summary.path && loaded.ok);
   let listFailed = $derived(loaded?.key === opened.summary.path && !loaded.ok);
-  let grouping = $derived(branchGroups !== false && branchQuery.trim() === "");
+  let cleanupDisabledReason = $derived(
+    operationActive
+      ? `当前仓库存在进行中的操作（${operation}），完成后才能清理分支`
+      : blocked || writeInFlight
+        ? (blockedReason ?? BUSY_REASON)
+        : !listReady
+          ? "正在读取分支列表"
+          : undefined,
+  );
+  let grouping = $derived(branchGroups !== false && branchQuery.trim() === "" && (listScope !== "local" || statusFilter === "all"));
   let buckets = $derived(grouping ? bucketBranches(visibleBranches) : { top: visibleBranches, groups: [] });
   /** 换仓库或重新打开分组时回到「当前分支所在组展开」。 */
   let layoutKey = untrack(() => (initialView ? `${opened.summary.path}\0${branchGroups !== false}` : ""));
@@ -409,6 +482,11 @@
     confirmDelete = null;
     worktreeHeads = {};
     worktreeMeta = {};
+    tracking = new Map();
+    trackingFailed = false;
+    statusFilter = "all";
+    cleanupRunner = null;
+    cleanupModal = null;
     void loadBranches();
   });
 
@@ -491,12 +569,217 @@
     cancelPrompt();
   }
 
-  function applyBranches(result: BranchState) {
+  function applyBranches(result: BranchState, refreshTracking = true) {
     branches = result.branches;
     defaultBranch = result.defaultBranch ?? null;
     mergeBases = result.mergeBases ?? [];
     onSnapshot(result.snapshot);
     void readWorktreeHeads(result.branches);
+    if (refreshTracking) void loadTracking(opened.summary.path, result.generation);
+  }
+
+  /** R3：读取各本地分支的上下游领先/落后与 gone 状态；stale 时按后端最新代次重试 1 次，失败不阻塞列表。 */
+  async function readTracking(path: string, initialGeneration: number): Promise<BranchTrack[]> {
+    try {
+      const result = await api.branchTracking(path, initialGeneration, nextId());
+      return result.branches;
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code !== "stale" || failure.generation === undefined) throw failure;
+      if (opened.summary.path !== path) throw failure;
+      const result = await api.branchTracking(path, failure.generation, nextId());
+      return result.branches;
+    }
+  }
+
+  async function loadTracking(path: string, initialGeneration?: number) {
+    if (typeof api.branchTracking !== "function") {
+      tracking = new Map();
+      trackingFailed = false;
+      return;
+    }
+    const token = ++trackingToken;
+    const gen = initialGeneration ?? opened.generation;
+    try {
+      const tracks = await readTracking(path, gen);
+      if (token !== trackingToken || opened.summary.path !== path) return;
+      tracking = trackingMap(tracks);
+      trackingFailed = false;
+    } catch {
+      if (token !== trackingToken || opened.summary.path !== path) return;
+      tracking = new Map();
+      trackingFailed = true;
+    }
+  }
+
+  function openCleanup() {
+    if (cleanupDisabledReason) return;
+    menu = null;
+    const classified = classifyBranchCleanupCandidates(localBranches, tracking, mainNames);
+    cleanupRunner = null;
+    cleanupGeneration = opened.generation;
+    cleanupModal = {
+      phase: "preview",
+      candidates: classified.candidates,
+      excluded: classified.excluded,
+      selected: [],
+      progress: { done: 0, total: 0, currentName: null },
+      cancelling: false,
+      results: [],
+      retryingName: null,
+    };
+  }
+
+  function closeCleanupModal() {
+    if (cleanupBusy) return;
+    cleanupRunner = null;
+    cleanupModal = null;
+  }
+
+  function toggleCleanupCandidate(name: string, checked: boolean) {
+    if (!cleanupModal || cleanupModal.phase !== "preview") return;
+    const next = checked
+      ? cleanupModal.selected.includes(name)
+        ? cleanupModal.selected
+        : [...cleanupModal.selected, name]
+      : cleanupModal.selected.filter((item) => item !== name);
+    cleanupModal = { ...cleanupModal, selected: next };
+  }
+
+  function applyCleanupPreset(kind: "merged" | "gone" | "clear") {
+    if (!cleanupModal || cleanupModal.phase !== "preview") return;
+    const selected =
+      kind === "merged"
+        ? selectMergedCleanupNames(cleanupModal.candidates)
+        : kind === "gone"
+          ? selectGoneCleanupNames(cleanupModal.candidates)
+          : [];
+    cleanupModal = { ...cleanupModal, selected };
+  }
+
+  async function startBranchCleanup() {
+    const modal = cleanupModal;
+    if (!modal || modal.phase !== "preview" || modal.selected.length === 0 || blocked || operationActive) return;
+    const anchor = opened.summary.path;
+    const names = [...modal.selected];
+    let latestState: BranchState | null = null;
+    cleanupGeneration = Math.max(opened.generation, cleanupGeneration);
+    const runner = new BranchCleanupRunner({
+      repoPath: anchor,
+      names,
+      generation: cleanupGeneration,
+      nextRequestId: nextId,
+      onState: (state) => {
+        latestState = state;
+        cleanupGeneration = Math.max(cleanupGeneration, state.generation);
+        if (opened.summary.path === anchor) {
+          onGeneration?.(state.generation);
+          applyBranches(state, false);
+        }
+      },
+    });
+    cleanupRunner = runner;
+    cleanupModal = {
+      ...modal,
+      phase: "running",
+      cancelling: false,
+      progress: { done: 0, total: runner.total, currentName: names[0] ?? null },
+      results: [],
+    };
+    writing = true;
+    localBusy = true;
+    onBusy("branch");
+    try {
+      const outcome = await runner.run((done, total, currentName) => {
+        if (opened.summary.path !== anchor || !cleanupModal) return;
+        cleanupModal = {
+          ...cleanupModal,
+          progress: { done, total, currentName },
+          results: [...runner.results],
+        };
+      });
+      if (opened.summary.path !== anchor) return;
+      cleanupGeneration = Math.max(cleanupGeneration, outcome.generation);
+      onGeneration?.(cleanupGeneration);
+      const finalState = outcome.lastState ?? latestState;
+      if (finalState) {
+        applyBranches(finalState, true);
+      } else {
+        void loadTracking(anchor, cleanupGeneration);
+      }
+      if (cleanupModal) {
+        cleanupModal = {
+          ...cleanupModal,
+          phase: "report",
+          cancelling: false,
+          results: outcome.results,
+          progress: { done: outcome.results.length, total: runner.total, currentName: null },
+        };
+      }
+      const summary = summarizeBranchCleanup(outcome.results);
+      if (summary.ok > 0 && summary.failed === 0 && summary.cancelled === 0) {
+        onNotice(`已清理 ${summary.ok} 个本地分支。远程分支不受影响。`);
+      } else if (summary.ok > 0) {
+        onNotice(
+          `已清理 ${summary.ok} 个本地分支，${summary.failed} 个失败${summary.cancelled > 0 ? `，${summary.cancelled} 个已取消` : ""}。`,
+        );
+      }
+    } finally {
+      writing = false;
+      localBusy = false;
+      onBusy(null);
+    }
+  }
+
+  function cancelRunningCleanup() {
+    if (!cleanupRunner || !cleanupModal || cleanupModal.phase !== "running") return;
+    cleanupRunner.cancel();
+    cleanupModal = { ...cleanupModal, cancelling: true };
+  }
+
+  async function retryCleanupItem(name: string) {
+    const modal = cleanupModal;
+    if (!modal || modal.phase !== "report" || modal.retryingName !== null || blocked || operationActive) return;
+    const anchor = opened.summary.path;
+    cleanupModal = { ...modal, retryingName: name };
+    writing = true;
+    localBusy = true;
+    onBusy("branch");
+    try {
+      const outcome = await retryBranchCleanupItem({
+        repoPath: anchor,
+        name,
+        generation: Math.max(opened.generation, cleanupGeneration),
+        nextRequestId: nextId,
+        onState: (state) => {
+          cleanupGeneration = Math.max(cleanupGeneration, state.generation);
+          if (opened.summary.path === anchor) {
+            onGeneration?.(state.generation);
+            applyBranches(state, true);
+          }
+        },
+      });
+      if (opened.summary.path !== anchor) return;
+      cleanupGeneration = Math.max(cleanupGeneration, outcome.generation);
+      if (outcome.generation > opened.generation) onGeneration?.(outcome.generation);
+      if (cleanupModal) {
+        cleanupModal = {
+          ...cleanupModal,
+          retryingName: null,
+          results: replaceBranchCleanupResult(cleanupModal.results, outcome.result),
+        };
+      }
+      if (outcome.result.status === "ok") {
+        onNotice(`已重试并删除本地分支 ${name}。`);
+      }
+    } finally {
+      if (cleanupModal && cleanupModal.retryingName === name) {
+        cleanupModal = { ...cleanupModal, retryingName: null };
+      }
+      writing = false;
+      localBusy = false;
+      onBusy(null);
+    }
   }
 
   /** 读一次占用分支的目录身份与锁定/可清理元数据；无分支绑定工作区时仍查工作区总览，避免漏掉游离/失效附属工作区。 */
@@ -736,6 +1019,7 @@
 
   async function loadBranches() {
     const path = opened.summary.path;
+    void loadTracking(path, opened.generation);
     const result = await run(async () => {
       try {
         const state = await readBranches(path);
@@ -747,7 +1031,7 @@
       }
     }, true);
     if (!result || opened.summary.path !== path) return;
-    applyBranches(result);
+    applyBranches(result, false);
   }
 
   /**
@@ -2224,6 +2508,18 @@
             <Icon name="trash" size={13} />清理失效工作区…
           </button>
         {/if}
+        {#if listScope === "local"}
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-branch-cleanup-open
+            disabled={Boolean(cleanupDisabledReason)}
+            title={cleanupDisabledReason ?? "预览并批量清理已合并或上游已删除的本地分支"}
+            onclick={() => openCleanup()}
+          >
+            <Icon name="eraser" size={13} />清理分支…
+          </button>
+        {/if}
         <button
           type="button"
           class="btn btn-secondary"
@@ -2235,6 +2531,32 @@
           <Icon name="plus" size={14} />新建分支
         </button>
       </div>
+
+      {#if listScope === "local"}
+        <div class="branch-status-filters" hidden={prompting}>
+          <div class="segmented" role="group" aria-label="本地分支状态筛选" data-branch-status-filters>
+            {#each LOCAL_STATUS_FILTERS as option (option.id)}
+              <button
+                type="button"
+                aria-pressed={statusFilter === option.id}
+                data-branch-filter={option.id}
+                title={option.title}
+                onclick={() => (statusFilter = option.id)}
+              >
+                {option.label}
+                {#if listReady && option.id !== "all" && localFilterCounts[option.id] > 0}
+                  <span class="count">{localFilterCounts[option.id]}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+          {#if listReady && trackingFailed}
+            <span class="hint branch-tracking-note" role="status" data-branch-tracking-unavailable>
+              <Icon name="info" size={12} />上游同步状态暂不可用
+            </span>
+          {/if}
+        </div>
+      {/if}
 
       <div class="list-box branch-list" aria-label={listScope === "local" ? "本地分支" : "远程分支"} bind:this={listBox} hidden={prompting}>
         <div class="list-section">
@@ -2257,11 +2579,17 @@
           <div class="empty compact branch-empty">
             <span class="empty-icon"><Icon name="search" size={20} /></span>
             <strong>没有匹配的分支</strong>
-            <p>换一个关键词，或清除搜索后再试。</p>
+            {#if listScope === "local" && statusFilter !== "all"}
+              <p>当前状态筛选下没有符合条件的本地分支。</p>
+              <button type="button" class="btn btn-secondary btn-sm" onclick={() => { statusFilter = "all"; branchQuery = ""; }}>查看全部分支</button>
+            {:else}
+              <p>换一个关键词，或清除搜索后再试。</p>
+            {/if}
           </div>
         {:else}
           {#snippet branchRow(branch: BranchRecord)}
             {@const occupied = elsewhereReason(branch)}
+            {@const track = !branch.remote ? tracking.get(branch.name) : undefined}
             <div
               class="list-row branch-row"
               class:current={branch.current}
@@ -2311,6 +2639,17 @@
                   {#if branch.merged}<span class="merged-badge" data-merged-branch role="img" aria-label="已合入主干" title={`已合入主干：${mergedNote(branch.remote)}`}><Icon name="check" size={10} /></span>{/if}
                   {#if isDefault(branch)}<span class="chip default-branch" data-default-branch>默认</span>{/if}
                   {#if branch.current}<span class="chip current">当前</span>{/if}
+                  {#if track?.gone}<span class="chip warn" data-branch-gone title="配置的上游远程分支已删除">上游已删除</span>{/if}
+                  {#if track && (track.ahead > 0 || track.behind > 0)}
+                    <span
+                      class="branch-row-sync"
+                      data-branch-sync
+                      title={`${track.ahead > 0 ? `领先上游 ${track.ahead} 个提交` : ""}${track.ahead > 0 && track.behind > 0 ? "，" : ""}${track.behind > 0 ? `落后上游 ${track.behind} 个提交` : ""}`}
+                    >
+                      {#if track.ahead > 0}<span class="branch-sync-ahead">↑{track.ahead}</span>{/if}
+                      {#if track.behind > 0}<span class="branch-sync-behind">↓{track.behind}</span>{/if}
+                    </span>
+                  {/if}
                   {#if branch.worktree && !branch.current}
                     {@const wtMeta = worktreeMeta[branch.worktree]}
                     <span class="chip">其他工作区</span>
@@ -2797,6 +3136,237 @@
       </form>
     </Modal>
   {/if}
+  {#if cleanupModal}
+    {@const cleanup = cleanupModal}
+    {@const mergedCandidateCount = selectMergedCleanupNames(cleanup.candidates).length}
+    {@const goneCandidateCount = selectGoneCleanupNames(cleanup.candidates).length}
+    {@const cleanupSummary = summarizeBranchCleanup(cleanup.results)}
+    <Modal
+      title="清理本地分支"
+      titleId="branch-cleanup-title"
+      icon="eraser"
+      size="md"
+      description="仅以安全方式删除所选本地分支（不强制删除，也不会删除远程分支）。"
+      locked={cleanupBusy}
+      lockedAction="清理本地分支"
+      onClose={closeCleanupModal}
+    >
+      <div class="branch-cleanup-body" data-branch-cleanup-dialog>
+        {#if cleanup.phase === "preview"}
+          {#if cleanup.excluded.current.length > 0 || cleanup.excluded.main.length > 0 || cleanup.excluded.worktree.length > 0}
+            <div class="callout info branch-cleanup-protected" data-branch-cleanup-excluded>
+              <Icon name="info" size={15} />
+              <div class="callout-body">
+                <strong>以下受保护分支已自动排除，不可在批量清理中删除：</strong>
+                <ul class="branch-cleanup-excluded-list">
+                  {#if cleanup.excluded.current.length > 0}
+                    <li>当前检出分支：{cleanup.excluded.current.map((b) => b.name).join("、")}</li>
+                  {/if}
+                  {#if cleanup.excluded.main.length > 0}
+                    <li>默认/主干分支：{cleanup.excluded.main.map((b) => b.name).join("、")}</li>
+                  {/if}
+                  {#if cleanup.excluded.worktree.length > 0}
+                    <li>工作区占用分支：{cleanup.excluded.worktree.map((b) => b.name).join("、")}</li>
+                  {/if}
+                </ul>
+              </div>
+            </div>
+          {/if}
+
+          {#if cleanup.candidates.length === 0}
+            <div class="callout ok" role="status" data-branch-cleanup-empty>
+              <Icon name="check-circle" size={15} />
+              <span>当前没有可清理的其他本地分支。</span>
+            </div>
+          {:else}
+            <div class="branch-cleanup-presets" role="group" aria-label="快捷勾选预设">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-cleanup-preset="merged"
+                disabled={mergedCandidateCount === 0}
+                title={mergedCandidateCount === 0 ? "没有已合入主干的候选分支" : `勾选全部 ${mergedCandidateCount} 个已合并分支`}
+                onclick={() => applyCleanupPreset("merged")}
+              >
+                勾选全部已合并{#if mergedCandidateCount > 0}（{mergedCandidateCount}）{/if}
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                data-cleanup-preset="gone"
+                disabled={goneCandidateCount === 0}
+                title={goneCandidateCount === 0 ? "没有上游已删除的候选分支" : `勾选全部 ${goneCandidateCount} 个上游已删除分支`}
+                onclick={() => applyCleanupPreset("gone")}
+              >
+                勾选全部上游已删除{#if goneCandidateCount > 0}（{goneCandidateCount}）{/if}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-cleanup-preset="clear"
+                disabled={cleanup.selected.length === 0}
+                onclick={() => applyCleanupPreset("clear")}
+              >
+                清空选择
+              </button>
+              <span class="spacer"></span>
+              <span class="hint">已选 {cleanup.selected.length} / {cleanup.candidates.length}</span>
+            </div>
+
+            <ul class="branch-cleanup-list" aria-label="可清理的本地分支" data-branch-cleanup-candidates>
+              {#each cleanup.candidates as candidate (candidate.name)}
+                <li>
+                  <label class="branch-cleanup-row" data-branch-cleanup-row={candidate.name}>
+                    <input
+                      type="checkbox"
+                      class="checkbox"
+                      data-branch-cleanup-item={candidate.name}
+                      checked={cleanup.selected.includes(candidate.name)}
+                      onchange={(event) => toggleCleanupCandidate(candidate.name, (event.currentTarget as HTMLInputElement).checked)}
+                    />
+                    <span class="branch-cleanup-info">
+                      <span class="branch-cleanup-head">
+                        <code class="branch-cleanup-name">{candidate.name}</code>
+                        {#if candidate.targetOid}
+                          <span class="mono branch-cleanup-oid" title={candidate.targetOid}>{shortOid(candidate.targetOid)}</span>
+                        {/if}
+                        {#if candidate.merged}
+                          <span class="chip ok">已合入主干</span>
+                        {/if}
+                        {#if candidate.gone}
+                          <span class="chip warn">上游已删除</span>
+                        {/if}
+                        {#if candidate.ahead > 0 || candidate.behind > 0}
+                          <span class="branch-row-sync">
+                            {#if candidate.ahead > 0}<span class="branch-sync-ahead">↑{candidate.ahead}</span>{/if}
+                            {#if candidate.behind > 0}<span class="branch-sync-behind">↓{candidate.behind}</span>{/if}
+                          </span>
+                        {/if}
+                      </span>
+                      {#if candidate.upstream && !candidate.gone}
+                        <small class="hint">上游 {candidate.upstream}</small>
+                      {/if}
+                      {#if candidate.unmergedGoneWarning}
+                        <small class="branch-cleanup-warn" data-branch-cleanup-unmerged-warning={candidate.name}>
+                          含未合入提交，默认安全删除将拦截
+                        </small>
+                      {/if}
+                    </span>
+                  </label>
+                </li>
+              {/each}
+            </ul>
+
+            <p class="hint branch-cleanup-foot-note">
+              将按顺序执行本地安全删除（不会强制删除未合入分支，也不会删除任何远程分支）。
+            </p>
+          {/if}
+        {:else if cleanup.phase === "running"}
+          <div class="callout info" role="status" data-branch-cleanup-progress>
+            <span class="spinner"></span>
+            <div class="callout-body">
+              <strong>
+                正在清理本地分支（{cleanup.progress.done} / {cleanup.progress.total}）
+              </strong>
+              {#if cleanup.progress.currentName}
+                <p class="hint">当前正在处理：<code>{cleanup.progress.currentName}</code></p>
+              {/if}
+              {#if cleanup.cancelling}
+                <p class="hint">正在等待当前分支完成并停止剩余任务…</p>
+              {/if}
+            </div>
+          </div>
+          {#if cleanup.results.length > 0}
+            <ul class="branch-cleanup-results" aria-label="已完成结果">
+              {#each cleanup.results as item (item.name)}
+                <li class="branch-cleanup-result" data-branch-cleanup-result={item.name} data-status={item.status}>
+                  <Icon name={item.status === "ok" ? "check" : item.status === "failed" ? "alert-circle" : "minus"} size={12} />
+                  <span class="branch-cleanup-result-text">
+                    <code>{item.name}</code>
+                    <span class="hint">：{item.status === "ok" ? "已删除" : (item.reason ?? "失败")}</span>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {:else}
+          <div
+            class={`callout ${cleanupSummary.failed > 0 || cleanupSummary.cancelled > 0 ? "warn" : "ok"}`}
+            role="status"
+            data-branch-cleanup-summary
+          >
+            <Icon name={cleanupSummary.failed > 0 || cleanupSummary.cancelled > 0 ? "alert" : "check-circle"} size={15} />
+            <span>
+              清理完成：成功 {cleanupSummary.ok}，失败 {cleanupSummary.failed}{#if cleanupSummary.cancelled > 0}，已取消 {cleanupSummary.cancelled}{/if}。远程分支不受影响。
+            </span>
+          </div>
+          <ul class="branch-cleanup-results" aria-label="分支清理结果" data-branch-cleanup-results>
+            {#each cleanup.results as item (item.name)}
+              <li class="branch-cleanup-result" data-branch-cleanup-result={item.name} data-status={item.status}>
+                <Icon name={item.status === "ok" ? "check" : item.status === "failed" ? "alert-circle" : "minus"} size={13} />
+                <span class="branch-cleanup-result-text">
+                  <code>{item.name}</code>
+                  <span class="branch-cleanup-result-reason">：{item.status === "ok" ? "已删除" : (item.reason ?? "删除失败")}</span>
+                </span>
+                {#if item.status === "failed"}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    data-branch-cleanup-retry={item.name}
+                    aria-label={`重试删除 ${item.name}`}
+                    disabled={cleanup.retryingName !== null || blocked || operationActive}
+                    title={operationActive ? `进行中的操作（${operation}）完成后才能重试` : blocked ? BUSY_REASON : `重新安全删除 ${item.name}`}
+                    onclick={() => void retryCleanupItem(item.name)}
+                  >
+                    {#if cleanup.retryingName === item.name}<span class="spinner"></span>{:else}<Icon name="refresh" size={12} />{/if}
+                    重试
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+      {#snippet footer()}
+        <span class="spacer"></span>
+        {#if cleanup.phase === "preview"}
+          <button type="button" class="btn btn-secondary" data-branch-cleanup-cancel onclick={closeCleanupModal}>取消</button>
+          {#if cleanup.candidates.length > 0}
+            <button
+              type="button"
+              class="btn btn-danger"
+              data-branch-cleanup-confirm
+              disabled={cleanup.selected.length === 0 || blocked || operationActive}
+              title={cleanup.selected.length === 0 ? "请先勾选要清理的本地分支" : operationActive ? `存在进行中的操作（${operation}）` : blocked ? BUSY_REASON : `安全删除所选 ${cleanup.selected.length} 个本地分支`}
+              onclick={() => void startBranchCleanup()}
+            >
+              <Icon name="trash" size={14} />清理所选分支（{cleanup.selected.length}）
+            </button>
+          {/if}
+        {:else if cleanup.phase === "running"}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-branch-cleanup-abort
+            disabled={cleanup.cancelling}
+            onclick={cancelRunningCleanup}
+          >
+            {cleanup.cancelling ? "正在取消…" : "取消剩余"}
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-branch-cleanup-done
+            disabled={cleanup.retryingName !== null}
+            onclick={closeCleanupModal}
+          >
+            完成
+          </button>
+        {/if}
+      {/snippet}
+    </Modal>
+  {/if}
   {#snippet footer()}
     <span class="spacer"></span>
     <button type="button" class="btn btn-secondary" disabled={writeInFlight} title={writeInFlight ? "写入完成后才能关闭" : undefined} onclick={onClose}>关闭</button>
@@ -2942,5 +3512,130 @@
     align-items: center;
     gap: var(--space-8);
     flex-wrap: wrap;
+  }
+  .branch-status-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-8);
+  }
+  .branch-tracking-note {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    font-size: var(--text-xs);
+  }
+  .branch-row-sync {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-muted);
+  }
+  .branch-sync-ahead {
+    color: var(--accent-text);
+  }
+  .branch-sync-behind {
+    color: var(--warning-text);
+  }
+  .branch-cleanup-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-12);
+  }
+  .branch-cleanup-protected strong {
+    display: block;
+    margin-bottom: var(--space-4);
+    font-size: var(--text-xs);
+  }
+  .branch-cleanup-excluded-list {
+    margin: 0;
+    padding-left: var(--space-16);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+  }
+  .branch-cleanup-presets {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+  }
+  .branch-cleanup-list,
+  .branch-cleanup-results {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    max-height: 260px;
+    overflow: auto;
+  }
+  .branch-cleanup-row {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-8);
+    padding: var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+    cursor: pointer;
+  }
+  .branch-cleanup-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .branch-cleanup-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+  }
+  .branch-cleanup-name {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--fg);
+  }
+  .branch-cleanup-oid {
+    font-size: var(--text-xs);
+    color: var(--fg-subtle);
+  }
+  .branch-cleanup-warn {
+    color: var(--warning-text);
+    font-size: var(--text-xs);
+  }
+  .branch-cleanup-foot-note {
+    margin: 0;
+  }
+  .branch-cleanup-result {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    padding: var(--space-6) var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-size: var(--text-xs);
+  }
+  .branch-cleanup-result[data-status="ok"] {
+    color: var(--fg-muted);
+  }
+  .branch-cleanup-result[data-status="failed"] {
+    color: var(--danger-text);
+  }
+  .branch-cleanup-result-text {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .branch-cleanup-result-reason {
+    color: var(--fg-muted);
   }
 </style>

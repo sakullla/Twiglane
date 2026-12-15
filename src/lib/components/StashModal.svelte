@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { OpenedRepository, StatusSnapshot } from "../types";
+  import type { DiffAlgorithm, OpenedRepository, StashRecord, StatusSnapshot } from "../types";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import Modal from "./Modal.svelte";
   import StashPanel from "./StashPanel.svelte";
@@ -26,6 +26,12 @@
     onOpenExternalDiff?: (request: ExternalToolRequest) => void;
     externalTools?: ExternalToolContext | null;
     externalDiffDisabledReason?: string | null;
+    /** R2：当前设置的 Diff 算法（缺省 myers），透传给储藏文件差异预览。 */
+    diffAlgorithm?: DiffAlgorithm;
+    /** R4：导出单条储藏记录为 .patch 补丁（交由外壳打开 PatchModal）。 */
+    onExportStashPatch?: (record: StashRecord) => void;
+    /** R4：储藏记录增删后通知外壳即时刷新工作台储藏计数。 */
+    onStashChanged?: () => void;
   }
 
   let {
@@ -45,6 +51,9 @@
     onOpenExternalDiff,
     externalTools = null,
     externalDiffDisabledReason = null,
+    diffAlgorithm = "myers",
+    onExportStashPatch,
+    onStashChanged,
   }: Props = $props();
 </script>
 
@@ -72,6 +81,9 @@
     {onOpenExternalDiff}
     {externalTools}
     {externalDiffDisabledReason}
+    {diffAlgorithm}
+    {onExportStashPatch}
+    {onStashChanged}
     embedded
   />
   {#snippet footer()}

@@ -308,6 +308,12 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-clean-preview",
         "allow-clean-untracked",
         "allow-set-keybindings",
+        // 单仓库高频体验增强（R2、R4、R5）：Diff 算法、按仓库自动链接与储藏轻量计数/单文件恢复，无 shell / fs:* / http 权限。
+        "allow-set-diff-algorithm",
+        "allow-set-repo-autolinks",
+        "allow-stash-count",
+        "allow-stash-restore-file-preview",
+        "allow-stash-restore-file",
         "allow-take-cli-launch",
     ];
     assert_eq!(permissions, expected);

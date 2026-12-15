@@ -49,7 +49,7 @@ pub async fn load_diff(
 /// 「查看完整文件」用到的最大上下文行数：足够覆盖整份文件，又不会让 Git 拿到离谱的数值。
 pub const FULL_FILE_CONTEXT: u32 = 1_000_000;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn load_diff_with_context(
     backend: &crate::git::ops::Backend,
     path: &str,
@@ -62,6 +62,38 @@ pub async fn load_diff_with_context(
     limit: u32,
     context: u32,
     as_text: bool,
+) -> Result<DiffResponse, AppError> {
+    load_diff_with_options(
+        backend,
+        path,
+        relative,
+        original,
+        staged,
+        generation,
+        request_id,
+        offset,
+        limit,
+        context,
+        as_text,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn load_diff_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    relative: &str,
+    original: Option<&str>,
+    staged: bool,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> Result<DiffResponse, AppError> {
     let context = context.clamp(0, FULL_FILE_CONTEXT);
     let root = canonical_existing(&validate_input_path(path)?)?;
@@ -87,7 +119,7 @@ pub async fn load_diff_with_context(
     };
     let paths = diff_paths(&relative_path, original_path.as_ref());
     let (program, args) = crate::git::command::file_diff_command_with_context(
-        &git.path, &root, &paths, staged, false, untracked, context, as_text,
+        &git.path, &root, &paths, staged, false, untracked, context, as_text, algorithm,
     );
     let scheduled = backend
         .scheduler
@@ -165,6 +197,11 @@ pub async fn load_diff_with_context(
         offset,
         limit,
     )?;
+    if context >= FULL_FILE_CONTEXT {
+        for hunk in &mut response.hunks {
+            hunk.stageable = false;
+        }
+    }
     if !as_text && crate::git::preview::wants_preview(relative, raw) {
         response.preview = Some(crate::git::preview::PreviewSources {
             repository: root.to_string_lossy().into_owned(),
@@ -308,7 +345,7 @@ pub async fn unstage_files(
 
 /// 逐行暂存与取消暂存。行身份来自前端读取的 canonical diff，后端只把它当作定位信息：
 /// 写锁内重新读取未过滤差异、校验 snapshot 与行身份，再构造逐行补丁。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn stage_lines(
     backend: &crate::git::ops::Backend,
     path: &str,
@@ -319,6 +356,36 @@ pub async fn stage_lines(
     snapshot: &str,
     generation: u64,
     request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    stage_lines_with_options(
+        backend,
+        path,
+        relative,
+        original,
+        staged,
+        lines,
+        snapshot,
+        generation,
+        request_id,
+        3,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_lines_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    relative: &str,
+    original: Option<&str>,
+    staged: bool,
+    lines: &[DiffLineSelection],
+    snapshot: &str,
+    generation: u64,
+    request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> Result<StatusSnapshot, AppError> {
     if lines.is_empty() {
         return Err(AppError::new(
@@ -335,12 +402,14 @@ pub async fn stage_lines(
         snapshot,
         generation,
         request_id,
+        context,
+        algorithm,
         |parsed| build_line_patch(parsed, lines, staged),
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn stage_hunks(
     backend: &crate::git::ops::Backend,
     path: &str,
@@ -352,6 +421,36 @@ pub async fn stage_hunks(
     generation: u64,
     request_id: u64,
 ) -> Result<StatusSnapshot, AppError> {
+    stage_hunks_with_options(
+        backend,
+        path,
+        relative,
+        original,
+        staged,
+        hunks,
+        snapshot,
+        generation,
+        request_id,
+        3,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_hunks_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    relative: &str,
+    original: Option<&str>,
+    staged: bool,
+    hunks: &[u32],
+    snapshot: &str,
+    generation: u64,
+    request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
+) -> Result<StatusSnapshot, AppError> {
     stage_patch(
         backend,
         path,
@@ -361,6 +460,8 @@ pub async fn stage_hunks(
         snapshot,
         generation,
         request_id,
+        context,
+        algorithm,
         |parsed| {
             if parsed.binary || parsed.undecodable {
                 return Err(AppError::new(
@@ -387,11 +488,20 @@ async fn stage_patch<F>(
     snapshot: &str,
     generation: u64,
     request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
     build: F,
 ) -> Result<StatusSnapshot, AppError>
 where
     F: FnOnce(&crate::git::patch::ParsedDiff) -> Result<Vec<u8>, AppError>,
 {
+    let context = context.clamp(0, FULL_FILE_CONTEXT);
+    if context >= FULL_FILE_CONTEXT {
+        return Err(AppError::new(
+            "full_file_patch_unsupported",
+            "完整文件模式下不支持按块或按行暂存。请退出完整文件模式后重试。",
+        ));
+    }
     if snapshot.is_empty() {
         return Err(AppError::new(
             "invalid_snapshot",
@@ -421,7 +531,9 @@ where
         }
     };
     let paths = diff_paths(&relative_path, original_path.as_ref());
-    let (program, args) = file_diff_command(&git.path, &root, &paths, staged, false, untracked);
+    let (program, args) = crate::git::command::file_diff_command_with_context(
+        &git.path, &root, &paths, staged, false, untracked, context, false, algorithm,
+    );
     let diff = match guard
         .run(CommandSpec {
             program,
@@ -691,7 +803,7 @@ async fn read_blob_bounded(
 
 /// 按块放弃未暂存的已跟踪文本改动（直接逆向应用补丁到工作区）。
 /// 拒绝 staged、untracked、binary、truncated 或过期的 snapshot。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn discard_hunks(
     backend: &crate::git::ops::Backend,
     path: &str,
@@ -702,6 +814,36 @@ pub async fn discard_hunks(
     snapshot: &str,
     generation: u64,
     request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    discard_hunks_with_options(
+        backend,
+        path,
+        relative,
+        original,
+        staged,
+        hunks,
+        snapshot,
+        generation,
+        request_id,
+        3,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn discard_hunks_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    relative: &str,
+    original: Option<&str>,
+    staged: bool,
+    hunks: &[u32],
+    snapshot: &str,
+    generation: u64,
+    request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> Result<StatusSnapshot, AppError> {
     if hunks.is_empty() {
         return Err(AppError::new(
@@ -718,6 +860,8 @@ pub async fn discard_hunks(
         snapshot,
         generation,
         request_id,
+        context,
+        algorithm,
         |parsed| build_patch(parsed, hunks),
     )
     .await
@@ -725,7 +869,7 @@ pub async fn discard_hunks(
 
 /// 按行放弃未暂存的已跟踪文本改动（直接逆向应用逐行补丁到工作区）。
 /// 拒绝 staged、untracked、binary、truncated 或过期的 snapshot。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn discard_lines(
     backend: &crate::git::ops::Backend,
     path: &str,
@@ -736,6 +880,36 @@ pub async fn discard_lines(
     snapshot: &str,
     generation: u64,
     request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    discard_lines_with_options(
+        backend,
+        path,
+        relative,
+        original,
+        staged,
+        lines,
+        snapshot,
+        generation,
+        request_id,
+        3,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn discard_lines_with_options(
+    backend: &crate::git::ops::Backend,
+    path: &str,
+    relative: &str,
+    original: Option<&str>,
+    staged: bool,
+    lines: &[DiffLineSelection],
+    snapshot: &str,
+    generation: u64,
+    request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> Result<StatusSnapshot, AppError> {
     if lines.is_empty() {
         return Err(AppError::new(
@@ -752,6 +926,8 @@ pub async fn discard_lines(
         snapshot,
         generation,
         request_id,
+        context,
+        algorithm,
         |parsed| build_line_patch(parsed, lines, true),
     )
     .await
@@ -770,11 +946,20 @@ async fn discard_patch<F>(
     snapshot: &str,
     generation: u64,
     request_id: u64,
+    context: u32,
+    algorithm: crate::model::DiffAlgorithm,
     build: F,
 ) -> Result<StatusSnapshot, AppError>
 where
     F: FnOnce(&crate::git::patch::ParsedDiff) -> Result<Vec<u8>, AppError>,
 {
+    let context = context.clamp(0, FULL_FILE_CONTEXT);
+    if context >= FULL_FILE_CONTEXT {
+        return Err(AppError::new(
+            "full_file_patch_unsupported",
+            "完整文件模式下不支持按块或按行放弃。请退出完整文件模式后重试。",
+        ));
+    }
     if staged {
         return Err(AppError::new(
             "discard_staged_unsupported",
@@ -815,7 +1000,9 @@ where
         ));
     }
     let paths = diff_paths(&relative_path, original_path.as_ref());
-    let (program, args) = file_diff_command(&git.path, &root, &paths, false, false, false);
+    let (program, args) = crate::git::command::file_diff_command_with_context(
+        &git.path, &root, &paths, false, false, false, context, false, algorithm,
+    );
     let diff = match guard
         .run(CommandSpec {
             program,
@@ -3642,5 +3829,239 @@ mod tests {
             .iter()
             .all(|file| file.staged == crate::model::ChangeKind::None
                 && file.unstaged == crate::model::ChangeKind::Deleted));
+    }
+
+    #[tokio::test]
+    async fn custom_algorithm_and_context_stage_unstage_discard_and_reject_stale_or_full_file() {
+        let fixture = crate::test_support::git_fixture("changes-custom-diff-options");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+
+        // 构造超过 30 行且两处改动相距较远的文件，便于验证 6 行上下文独立分块
+        let mut base_lines: Vec<String> = (1..=35).map(|i| format!("line-{i:02}")).collect();
+        let base_content = format!("{}\n", base_lines.join("\n"));
+        fs::write(repo.join("app.txt"), &base_content).unwrap();
+        git(&repo, &["add", "app.txt"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        base_lines[3] = "line-04-edited".to_string();
+        base_lines[28] = "line-29-edited".to_string();
+        let edited_content = format!("{}\n", base_lines.join("\n"));
+        fs::write(repo.join("app.txt"), &edited_content).unwrap();
+
+        let (repo_path, generation) = open_repo(&backend, &repo).await;
+        let diff = load_diff_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            generation,
+            2,
+            0,
+            0,
+            6,
+            false,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(diff.hunks.iter().all(|h| h.stageable));
+        // 6 行上下文下首块包含前 3 行（第 1..=3 行）和后 6 行（第 5..=10 行）
+        let first_hunk_ctx = diff
+            .lines
+            .iter()
+            .filter(|l| l.hunk_index == Some(0) && l.kind == "context")
+            .count();
+        assert_eq!(first_hunk_ctx, 9);
+
+        // 在 histogram + context=6 下按块暂存第 0 块
+        let staged = stage_hunks_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            &[0],
+            &diff.snapshot,
+            diff.generation,
+            3,
+            6,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        let staged_diff = load_diff_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            true,
+            staged.generation,
+            4,
+            0,
+            0,
+            6,
+            false,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_diff.hunks.len(), 1);
+        assert!(staged_diff.lines.iter().any(|l| l.text.contains("line-04-edited")));
+
+        // 按行取消暂存已暂存的新增行
+        let added_line = staged_diff
+            .lines
+            .iter()
+            .find(|l| l.kind == "add")
+            .cloned()
+            .unwrap();
+        let del_line = staged_diff
+            .lines
+            .iter()
+            .find(|l| l.kind == "del")
+            .cloned()
+            .unwrap();
+        let unstaged = stage_lines_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            true,
+            &[
+                DiffLineSelection {
+                    hunk_index: del_line.hunk_index.unwrap(),
+                    kind: del_line.kind,
+                    old_no: del_line.old_no,
+                    new_no: del_line.new_no,
+                },
+                DiffLineSelection {
+                    hunk_index: added_line.hunk_index.unwrap(),
+                    kind: added_line.kind,
+                    old_no: added_line.old_no,
+                    new_no: added_line.new_no,
+                },
+            ],
+            &staged_diff.snapshot,
+            staged_diff.generation,
+            5,
+            6,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        let file_entry = unstaged.files.iter().find(|f| f.path == "app.txt").unwrap();
+        assert_eq!(file_entry.staged, crate::model::ChangeKind::None);
+
+        // 外部修改文件后，用旧 snapshot 在 histogram + context=6 下暂存必须被 stale_patch 拒绝
+        let stale_diff = load_diff_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            unstaged.generation,
+            6,
+            0,
+            0,
+            6,
+            false,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        base_lines[3] = "line-04-external".to_string();
+        fs::write(repo.join("app.txt"), format!("{}\n", base_lines.join("\n"))).unwrap();
+        let stale_err = stage_hunks_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            &[0],
+            &stale_diff.snapshot,
+            stale_diff.generation,
+            7,
+            6,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale_err.code, "stale_patch");
+
+        // 在 patience + context=6 下按块放弃第 1 块
+        let fresh = load_diff_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            stale_diff.generation,
+            8,
+            0,
+            0,
+            6,
+            false,
+            crate::model::DiffAlgorithm::Patience,
+        )
+        .await
+        .unwrap();
+        let discarded = discard_hunks_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            &[1],
+            &fresh.snapshot,
+            fresh.generation,
+            9,
+            6,
+            crate::model::DiffAlgorithm::Patience,
+        )
+        .await
+        .unwrap();
+        let after_text = fs::read_to_string(repo.join("app.txt")).unwrap();
+        assert!(after_text.contains("line-04-external"));
+        assert!(after_text.contains("line-29\n"));
+        assert!(!after_text.contains("line-29-edited"));
+
+        // 完整文件模式下 hunk.stageable == false 且写入被拒绝
+        let full = load_diff_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            discarded.generation,
+            10,
+            0,
+            0,
+            FULL_FILE_CONTEXT,
+            false,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        assert!(full.hunks.iter().all(|h| !h.stageable));
+        let full_err = stage_hunks_with_options(
+            &backend,
+            &repo_path,
+            "app.txt",
+            None,
+            false,
+            &[0],
+            &full.snapshot,
+            full.generation,
+            11,
+            FULL_FILE_CONTEXT,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(full_err.code, "full_file_patch_unsupported");
     }
 }

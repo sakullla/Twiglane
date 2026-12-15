@@ -271,6 +271,12 @@ pub struct Persisted {
     /// 旧设置文件缺省为空。
     #[serde(default)]
     pub identity_prompt_dismissed: Vec<String>,
+    /// R2：全局 Diff 算法偏好；旧设置文件缺字段时回落为 myers。
+    #[serde(default)]
+    pub diff_algorithm: crate::model::DiffAlgorithm,
+    /// R5：按仓库键保存的提交说明自动链接规则；旧设置文件缺省为空。
+    #[serde(default)]
+    pub autolinks: BTreeMap<String, Vec<crate::model::AutolinkRule>>,
 }
 
 impl Default for Persisted {
@@ -303,8 +309,122 @@ impl Default for Persisted {
             keybindings: BTreeMap::new(),
             identity_profiles: Vec::new(),
             identity_prompt_dismissed: Vec::new(),
+            diff_algorithm: crate::model::DiffAlgorithm::default(),
+            autolinks: BTreeMap::new(),
         }
     }
+}
+
+/// R5：每仓自动链接规则上限与字段安全边界，避免异常输入污染 `state.json`。
+pub const MAX_AUTOLINK_RULES_PER_REPO: usize = 50;
+pub const MAX_AUTOLINK_REPOS: usize = 256;
+const MAX_AUTOLINK_ID_CHARS: usize = 64;
+const MAX_AUTOLINK_PATTERN_CHARS: usize = 200;
+const MAX_AUTOLINK_TEMPLATE_BYTES: usize = 4096;
+const MAX_AUTOLINK_REPO_KEY_BYTES: usize = 4096;
+
+fn substitute_autolink_placeholders(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let token = &after_open[..close];
+            if !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                out.push_str("123");
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// R5：校验并规范化单仓自动链接规则（仅存 `state.json`，绝不触碰 `.git/config`）。
+pub fn validate_autolink_rules(
+    repo_key: &str,
+    rules: Vec<crate::model::AutolinkRule>,
+) -> Result<(String, Vec<crate::model::AutolinkRule>), AppError> {
+    let key = repo_key.trim();
+    if key.is_empty()
+        || key.len() > MAX_AUTOLINK_REPO_KEY_BYTES
+        || key.chars().any(char::is_control)
+    {
+        return Err(AppError::new(
+            "invalid_autolinks",
+            "仓库标识无效，未保存自动链接规则。",
+        ));
+    }
+    if rules.len() > MAX_AUTOLINK_RULES_PER_REPO {
+        return Err(AppError::new(
+            "invalid_autolinks",
+            format!("单个仓库最多配置 {MAX_AUTOLINK_RULES_PER_REPO} 条自动链接规则，未保存。"),
+        ));
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(rules.len());
+    let mut normalized = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let id = rule.id.trim();
+        if id.is_empty()
+            || id.chars().count() > MAX_AUTOLINK_ID_CHARS
+            || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(AppError::new(
+                "invalid_autolinks",
+                "自动链接规则标识无效，未保存。",
+            ));
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(AppError::new(
+                "invalid_autolinks",
+                format!("自动链接规则标识重复（{id}），未保存。"),
+            ));
+        }
+        let pattern = rule.pattern.trim();
+        if pattern.is_empty()
+            || pattern.chars().count() > MAX_AUTOLINK_PATTERN_CHARS
+            || pattern.chars().any(char::is_control)
+        {
+            return Err(AppError::new(
+                "invalid_autolinks",
+                format!("自动链接匹配模式无效（上限 {MAX_AUTOLINK_PATTERN_CHARS} 字符且不能包含控制字符），未保存。"),
+            ));
+        }
+        let url_template = rule.url_template.trim();
+        if url_template.is_empty()
+            || url_template.len() > MAX_AUTOLINK_TEMPLATE_BYTES
+            || url_template
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(AppError::new(
+                "invalid_autolinks",
+                "自动链接目标 URL 模板无效，未保存。",
+            ));
+        }
+        let probe_url = substitute_autolink_placeholders(url_template);
+        crate::git::document::validate_web_url(&probe_url).map_err(|_| {
+            AppError::new(
+                "invalid_autolinks",
+                "自动链接目标 URL 模板仅允许不含凭据的 http:// 或 https:// 地址，未保存。",
+            )
+        })?;
+        normalized.push(crate::model::AutolinkRule {
+            id: id.to_string(),
+            pattern: pattern.to_string(),
+            url_template: url_template.to_string(),
+            enabled: rule.enabled,
+        });
+    }
+    Ok((key.to_string(), normalized))
 }
 
 /// R9：「不再提示」仓库列表上限：超过时丢弃最早的记录（LRU）。
@@ -781,6 +901,49 @@ impl AppStore {
         let saved = validated.clone();
         self.update(|data| {
             data.keybindings = validated;
+            Ok(())
+        })?;
+        Ok(saved)
+    }
+
+    pub fn diff_algorithm(&self) -> crate::model::DiffAlgorithm {
+        self.lock().data.diff_algorithm
+    }
+
+    pub fn set_diff_algorithm(
+        &self,
+        algorithm: crate::model::DiffAlgorithm,
+    ) -> Result<(), AppError> {
+        self.update(|data| {
+            data.diff_algorithm = algorithm;
+            Ok(())
+        })
+    }
+
+    pub fn autolinks(&self) -> BTreeMap<String, Vec<crate::model::AutolinkRule>> {
+        self.lock().data.autolinks.clone()
+    }
+
+    pub fn set_repo_autolinks(
+        &self,
+        repo_key: String,
+        rules: Vec<crate::model::AutolinkRule>,
+    ) -> Result<Vec<crate::model::AutolinkRule>, AppError> {
+        let (key, validated) = validate_autolink_rules(&repo_key, rules)?;
+        let saved = validated.clone();
+        self.update(|data| {
+            if validated.is_empty() {
+                data.autolinks.remove(&key);
+            } else {
+                if !data.autolinks.contains_key(&key) && data.autolinks.len() >= MAX_AUTOLINK_REPOS
+                {
+                    return Err(AppError::new(
+                        "invalid_autolinks",
+                        format!("自动链接仓库配置已达上限（{MAX_AUTOLINK_REPOS}），未保存。"),
+                    ));
+                }
+                data.autolinks.insert(key, validated);
+            }
             Ok(())
         })?;
         Ok(saved)
@@ -1747,6 +1910,157 @@ mod tests {
         assert_eq!(store.snapshot().tag_sort, TagSortOrder::Time);
         assert_eq!(store.snapshot().history_menu_mode, HistoryMenuMode::Nested);
         assert_eq!(fs::read(&path).unwrap(), corrupt_bytes);
+    }
+
+    #[test]
+    fn diff_algorithm_defaults_to_myers_and_persists_across_reopen() {
+        let dir = crate::test_support::TempDir::new("state-diff-algorithm");
+        let path = dir.path().join("state.json");
+        let store = AppStore::open(path.clone());
+        assert_eq!(store.diff_algorithm(), crate::model::DiffAlgorithm::Myers);
+
+        store
+            .set_diff_algorithm(crate::model::DiffAlgorithm::Histogram)
+            .unwrap();
+        assert_eq!(
+            store.diff_algorithm(),
+            crate::model::DiffAlgorithm::Histogram
+        );
+
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["diffAlgorithm"], "histogram");
+
+        let reopened = AppStore::open(path.clone());
+        assert_eq!(
+            reopened.diff_algorithm(),
+            crate::model::DiffAlgorithm::Histogram
+        );
+
+        reopened
+            .set_diff_algorithm(crate::model::DiffAlgorithm::Patience)
+            .unwrap();
+        assert_eq!(
+            AppStore::open(path).diff_algorithm(),
+            crate::model::DiffAlgorithm::Patience
+        );
+    }
+
+    #[test]
+    fn autolinks_persist_per_repo_and_reject_unsafe_rules() {
+        let dir = crate::test_support::TempDir::new("state-autolinks");
+        let path = dir.path().join("state.json");
+        let store = AppStore::open(path.clone());
+        assert!(store.autolinks().is_empty());
+
+        let rules = vec![
+            crate::model::AutolinkRule {
+                id: "jira".to_string(),
+                pattern: "PROJ-(\\d+)".to_string(),
+                url_template: "https://tracker.example.com/browse/PROJ-{1}".to_string(),
+                enabled: true,
+            },
+            crate::model::AutolinkRule {
+                id: "gh".to_string(),
+                pattern: "#".to_string(),
+                url_template: "https://github.com/org/repo/issues/{num}".to_string(),
+                enabled: false,
+            },
+        ];
+        let saved = store
+            .set_repo_autolinks("C:/repo/demo".to_string(), rules.clone())
+            .unwrap();
+        assert_eq!(saved, rules);
+
+        let reopened = AppStore::open(path.clone());
+        assert_eq!(reopened.autolinks().get("C:/repo/demo"), Some(&rules));
+
+        // 危险协议、内嵌凭据、控制字符、空模式、超长模式、重复 ID 与超数量上限全部拒绝
+        let bad_cases = vec![
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "#".into(),
+                url_template: "javascript:alert({num})".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "#".into(),
+                url_template: "file:///etc/passwd/{num}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "#".into(),
+                url_template: "data:text/html,{1}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "#".into(),
+                url_template: "https://user:secret@example.com/{1}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "#".into(),
+                url_template: "{scheme}://example.com/{1}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "   ".into(),
+                url_template: "https://example.com/{1}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "a".repeat(201),
+                url_template: "https://example.com/{1}".into(),
+                enabled: true,
+            }],
+            vec![crate::model::AutolinkRule {
+                id: "r1".into(),
+                pattern: "bad\nline".into(),
+                url_template: "https://example.com/{1}".into(),
+                enabled: true,
+            }],
+            vec![
+                crate::model::AutolinkRule {
+                    id: "dup".into(),
+                    pattern: "#".into(),
+                    url_template: "https://example.com/a/{1}".into(),
+                    enabled: true,
+                },
+                crate::model::AutolinkRule {
+                    id: "dup".into(),
+                    pattern: "BUG-".into(),
+                    url_template: "https://example.com/b/{1}".into(),
+                    enabled: true,
+                },
+            ],
+            (0..=MAX_AUTOLINK_RULES_PER_REPO)
+                .map(|i| crate::model::AutolinkRule {
+                    id: format!("r{i}"),
+                    pattern: format!("T{i}-"),
+                    url_template: "https://example.com/{num}".into(),
+                    enabled: true,
+                })
+                .collect(),
+        ];
+        for bad in bad_cases {
+            let err = reopened
+                .set_repo_autolinks("C:/repo/demo".to_string(), bad)
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_autolinks");
+        }
+        // 非法写入后原规则保持不变
+        assert_eq!(reopened.autolinks().get("C:/repo/demo"), Some(&rules));
+
+        // 清空规则会移除该仓库键
+        reopened
+            .set_repo_autolinks("C:/repo/demo".to_string(), Vec::new())
+            .unwrap();
+        assert!(!AppStore::open(path).autolinks().contains_key("C:/repo/demo"));
     }
 
     fn object_keys(value: &Value) -> Vec<String> {

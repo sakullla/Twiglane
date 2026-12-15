@@ -410,6 +410,11 @@ pub fn run() {
             clean_preview,
             clean_untracked,
             set_keybindings,
+            set_diff_algorithm,
+            set_repo_autolinks,
+            stash_count,
+            stash_restore_file_preview,
+            stash_restore_file,
             take_cli_launch
         ])
         .build(tauri::generate_context!())
@@ -995,6 +1000,8 @@ struct SettingsResponse {
     #[serde(flatten)]
     base: ops::AppSettings,
     keybindings: std::collections::BTreeMap<String, Option<String>>,
+    diff_algorithm: crate::model::DiffAlgorithm,
+    autolinks: std::collections::BTreeMap<String, Vec<crate::model::AutolinkRule>>,
 }
 
 #[tauri::command]
@@ -1003,7 +1010,14 @@ async fn get_settings(state: State<'_, Arc<Backend>>) -> Result<SettingsResponse
     // R11：旧单槽位外部工具配置在读取视图层迁移为 tools + defaults（ops.rs 与远端 agent 共用，不在那里引用桌面模块）。
     base.external_tools = external_tools::migrate_legacy_config(base.external_tools);
     let keybindings = state.store.keybindings();
-    Ok(SettingsResponse { base, keybindings })
+    let diff_algorithm = state.store.diff_algorithm();
+    let autolinks = state.store.autolinks();
+    Ok(SettingsResponse {
+        base,
+        keybindings,
+        diff_algorithm,
+        autolinks,
+    })
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -1094,8 +1108,9 @@ async fn load_diff(
     limit: Option<u32>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::changes::load_diff_with_context(
+    crate::git::changes::load_diff_with_options(
         state.inner(),
         &path,
         &relative,
@@ -1107,6 +1122,7 @@ async fn load_diff(
         limit.unwrap_or(0),
         context.unwrap_or(3),
         as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -1172,8 +1188,10 @@ async fn stage_hunks(
     snapshot: String,
     generation: u64,
     request_id: u64,
+    context: Option<u32>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::changes::stage_hunks(
+    crate::git::changes::stage_hunks_with_options(
         state.inner(),
         &path,
         &relative,
@@ -1183,6 +1201,8 @@ async fn stage_hunks(
         &snapshot,
         generation,
         request_id,
+        context.unwrap_or(3),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -1199,8 +1219,10 @@ async fn stage_lines(
     snapshot: String,
     generation: u64,
     request_id: u64,
+    context: Option<u32>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::changes::stage_lines(
+    crate::git::changes::stage_lines_with_options(
         state.inner(),
         &path,
         &relative,
@@ -1210,6 +1232,8 @@ async fn stage_lines(
         &snapshot,
         generation,
         request_id,
+        context.unwrap_or(3),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -1226,8 +1250,10 @@ async fn discard_hunks(
     snapshot: String,
     generation: u64,
     request_id: u64,
+    context: Option<u32>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::changes::discard_hunks(
+    crate::git::changes::discard_hunks_with_options(
         state.inner(),
         &path,
         &relative,
@@ -1237,6 +1263,8 @@ async fn discard_hunks(
         &snapshot,
         generation,
         request_id,
+        context.unwrap_or(3),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -1253,8 +1281,10 @@ async fn discard_lines(
     snapshot: String,
     generation: u64,
     request_id: u64,
+    context: Option<u32>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<StatusSnapshot, AppError> {
-    crate::git::changes::discard_lines(
+    crate::git::changes::discard_lines_with_options(
         state.inner(),
         &path,
         &relative,
@@ -1264,6 +1294,8 @@ async fn discard_lines(
         &snapshot,
         generation,
         request_id,
+        context.unwrap_or(3),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -2039,8 +2071,9 @@ async fn load_task_diff(
     limit: Option<u32>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::task::load_task_diff(
+    crate::git::task::load_task_diff_with_options(
         state.inner(),
         &path,
         &baseline,
@@ -2053,6 +2086,7 @@ async fn load_task_diff(
         limit.unwrap_or(0),
         context.unwrap_or(3),
         as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -2457,6 +2491,7 @@ async fn history_page(
     case_sensitive: Option<bool>,
     first_parent: Option<bool>,
     no_merges: Option<bool>,
+    branches: Option<Vec<String>>,
 ) -> Result<HistoryPage, AppError> {
     let request = crate::git::history::HistoryRequest {
         query,
@@ -2474,6 +2509,7 @@ async fn history_page(
         case_sensitive: case_sensitive.unwrap_or(false),
         first_parent: first_parent.unwrap_or(false),
         no_merges: no_merges.unwrap_or(false),
+        branches: branches.unwrap_or_default(),
     };
     if options == crate::git::history::HistoryOptions::default() {
         crate::git::history::history_page(state.inner(), &path, &request, generation, request_id)
@@ -2525,8 +2561,9 @@ async fn commit_file_diff(
     limit: Option<u32>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::history::commit_file_diff(
+    crate::git::history::commit_file_diff_with_options(
         state.inner(),
         &path,
         &oid,
@@ -2538,6 +2575,7 @@ async fn commit_file_diff(
         limit.unwrap_or(0),
         context.unwrap_or(3),
         as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -2556,37 +2594,23 @@ async fn compare_file_diff(
     limit: Option<u32>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    if as_text == Some(true) {
-        crate::git::history::compare_file_diff_with_text(
-            state.inner(),
-            &path,
-            &base,
-            &head,
-            &relative,
-            generation,
-            request_id,
-            offset.unwrap_or(0),
-            limit.unwrap_or(0),
-            context.unwrap_or(3),
-            true,
-        )
-        .await
-    } else {
-        crate::git::history::compare_file_diff(
-            state.inner(),
-            &path,
-            &base,
-            &head,
-            &relative,
-            generation,
-            request_id,
-            offset.unwrap_or(0),
-            limit.unwrap_or(0),
-            context.unwrap_or(3),
-        )
-        .await
-    }
+    crate::git::history::compare_file_diff_with_options(
+        state.inner(),
+        &path,
+        &base,
+        &head,
+        &relative,
+        generation,
+        request_id,
+        offset.unwrap_or(0),
+        limit.unwrap_or(0),
+        context.unwrap_or(3),
+        as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -2857,8 +2881,11 @@ async fn stash_file_diff(
     request_id: u64,
     offset: Option<u32>,
     limit: Option<u32>,
+    context: Option<u32>,
+    as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::history::stash_file_diff(
+    crate::git::history::stash_file_diff_with_options(
         state.inner(),
         &path,
         &oid,
@@ -2869,6 +2896,68 @@ async fn stash_file_diff(
         request_id,
         offset.unwrap_or(0),
         limit.unwrap_or(0),
+        context.unwrap_or(3),
+        as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
+    )
+    .await
+}
+
+/// R4：工作台轻量储藏计数（只执行 `git stash list`，不扫描工作区）。
+#[tauri::command(rename_all = "camelCase")]
+async fn stash_count(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::StashCountResult, AppError> {
+    crate::git::history::stash_count(state.inner(), &path, generation, request_id).await
+}
+
+/// R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删除原储藏）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn stash_restore_file_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    oid: String,
+    relative: String,
+    untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::StashRestoreFilePreview, AppError> {
+    crate::git::history::stash_restore_file_preview(
+        state.inner(),
+        &path,
+        &oid,
+        &relative,
+        untracked,
+        generation,
+        request_id,
+    )
+    .await
+}
+
+/// R4：储藏单文件恢复到工作区（写锁内核验进行中操作与冲突，保留原储藏，不修改索引与 HEAD）。
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(rename_all = "camelCase")]
+async fn stash_restore_file(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    oid: String,
+    relative: String,
+    untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<crate::model::StashRestoreFileResult, AppError> {
+    crate::git::history::stash_restore_file(
+        state.inner(),
+        &path,
+        &oid,
+        &relative,
+        untracked,
+        generation,
+        request_id,
     )
     .await
 }
@@ -4505,8 +4594,9 @@ async fn commit_worktree_file_diff(
     limit: Option<u32>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 ) -> Result<DiffResponse, AppError> {
-    crate::git::history::commit_worktree_file_diff(
+    crate::git::history::commit_worktree_file_diff_with_options(
         state.inner(),
         &path,
         &commit_oid,
@@ -4517,6 +4607,7 @@ async fn commit_worktree_file_diff(
         limit.unwrap_or(0),
         context.unwrap_or(3),
         as_text.unwrap_or(false),
+        diff_algorithm.unwrap_or_default(),
     )
     .await
 }
@@ -4630,6 +4721,25 @@ fn set_keybindings(
     keybindings: std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, AppError> {
     state.store.set_keybindings(keybindings)
+}
+
+/// R2：持久化全局 Diff 算法偏好到 `state.json`。
+#[tauri::command(rename_all = "camelCase")]
+fn set_diff_algorithm(
+    state: State<'_, Arc<Backend>>,
+    diff_algorithm: crate::model::DiffAlgorithm,
+) -> Result<(), AppError> {
+    state.store.set_diff_algorithm(diff_algorithm)
+}
+
+/// R5：按仓库键保存提交说明自动链接规则到 `state.json`（不触碰 `.git/config`）。
+#[tauri::command(rename_all = "camelCase")]
+fn set_repo_autolinks(
+    state: State<'_, Arc<Backend>>,
+    repo_key: String,
+    rules: Vec<crate::model::AutolinkRule>,
+) -> Result<Vec<crate::model::AutolinkRule>, AppError> {
+    state.store.set_repo_autolinks(repo_key, rules)
 }
 
 /// R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。
@@ -5992,6 +6102,8 @@ two
                 super::open_repository,
                 super::get_settings,
                 super::set_keybindings,
+                super::set_diff_algorithm,
+                super::set_repo_autolinks,
                 super::take_cli_launch,
                 super::switch_branch_with_stash,
                 super::restore_commit_file_preview,
@@ -6038,6 +6150,37 @@ two
             .expect("get_settings");
         assert_eq!(settings["keybindings"]["git.pull"], "Mod+Shift+L");
         assert!(settings["keybindings"]["view.history"].is_null());
+        assert_eq!(settings["diffAlgorithm"], "myers");
+
+        // R2 & R5: set_diff_algorithm 与 set_repo_autolinks 往返一致
+        invoke(
+            &window,
+            "set_diff_algorithm",
+            serde_json::json!({ "diffAlgorithm": "histogram" }),
+        )
+        .expect("set_diff_algorithm");
+        let saved_links = invoke(
+            &window,
+            "set_repo_autolinks",
+            serde_json::json!({
+                "repoKey": repo_key(&repo),
+                "rules": [{
+                    "id": "jira",
+                    "pattern": "PROJ-(\\d+)",
+                    "urlTemplate": "https://tracker.example.com/browse/PROJ-{1}",
+                    "enabled": true
+                }]
+            }),
+        )
+        .expect("set_repo_autolinks");
+        assert_eq!(saved_links[0]["id"], "jira");
+        let settings2 = invoke(&window, "get_settings", serde_json::json!({}))
+            .expect("get_settings after update");
+        assert_eq!(settings2["diffAlgorithm"], "histogram");
+        assert_eq!(
+            settings2["autolinks"][repo_key(&repo)][0]["urlTemplate"],
+            "https://tracker.example.com/browse/PROJ-{1}"
+        );
 
         let repo_path = repo_key(&repo);
         let opened = invoke(

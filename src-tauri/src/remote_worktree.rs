@@ -2417,6 +2417,7 @@ pub struct DiffRequest {
     head: Option<String>,
     context: Option<u32>,
     as_text: Option<bool>,
+    diff_algorithm: Option<crate::model::DiffAlgorithm>,
 }
 
 /// 差异载荷里的块级可暂存标记：只由远端声明的能力和视图决定，界面不自行推断。
@@ -2501,6 +2502,21 @@ async fn diff_v2(session: &Session, request: &DiffRequest) -> Result<Value> {
     if let Some(as_text) = request.as_text {
         fields["asText"] = json!(as_text);
     }
+    let uses_diff_options = request
+        .diff_algorithm
+        .is_some_and(|alg| !alg.is_default())
+        || request
+            .context
+            .is_some_and(|ctx| ctx != 3 && ctx < crate::git::changes::FULL_FILE_CONTEXT);
+    if uses_diff_options && !session.has_feature("diff_options") {
+        return Err(AppError::new(
+            "remote_unsupported",
+            "当前远端组件不支持自定义 Diff 算法或上下文行数，没有执行。请更新远端组件后重试。",
+        ));
+    }
+    if let Some(alg) = request.diff_algorithm.filter(|alg| !alg.is_default()) {
+        fields["diffAlgorithm"] = json!(alg);
+    }
     // 对端游标绑定了仓库状态令牌与选择：原样回传让它重新校验，状态已变就明确报错，
     // 而不是拿一个偏移静默读出另一段内容。本地偏移游标没有可校验的令牌，只发偏移。
     if let Some(cursor) = cursor.filter(|cursor| !cursor.starts_with(V2_CURSOR_PREFIX)) {
@@ -2523,9 +2539,18 @@ async fn diff_v2(session: &Session, request: &DiffRequest) -> Result<Value> {
             .filter_map(|hunk| hunk["index"].as_u64()).collect::<Vec<_>>(),
     });
     let mut page = annotate_diff(session, &request.view, page);
-    if request.view != "task" && (request.context.is_some_and(|context| context != 3) || request.as_text == Some(true)) {
+    let full_file = request
+        .context
+        .is_some_and(|context| context >= crate::git::changes::FULL_FILE_CONTEXT);
+    let legacy_custom_context =
+        !session.has_feature("diff_options") && request.context.is_some_and(|context| context != 3);
+    if request.view != "task" && (full_file || legacy_custom_context || request.as_text == Some(true)) {
         page["hunksStageable"] = json!(false);
-        page["hunksStageableReason"] = json!("切换到默认上下文和原始差异后可以按块或按行暂存。");
+        page["hunksStageableReason"] = json!(if full_file || request.as_text == Some(true) {
+            "完整文件或按文本查看模式下不能按块或按行暂存。"
+        } else {
+            "切换到默认上下文和原始差异后可以按块或按行暂存。"
+        });
     }
     Ok(page)
 }
@@ -2624,6 +2649,9 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "ignoreFileRead",
     "ignoredTrackedFiles",
     "discardBackupsList",
+    // 单仓库高频体验增强（R4）：储藏轻量计数与单文件恢复预览
+    "stashCount",
+    "stashRestoreFilePreview",
 ];
 
 /// 写入 op：每类写入自成一类回执，因此 op 名原样进入 journal，不作为「同类」合并。
@@ -2709,6 +2737,8 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "ignoreFileWrite",
     "untrackPaths",
     "discardBackupRestore",
+    // 单仓库高频体验增强（R4）：储藏单文件恢复
+    "stashRestoreFile",
 ];
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
@@ -2786,6 +2816,10 @@ const BRIDGE_OPTIONAL_OPS: &[&str] = &[
     "untrackPaths",
     "discardBackupsList",
     "discardBackupRestore",
+    // 单仓库高频体验增强（R4）：旧组件没有也能打开仓库，调用时按 remote_unsupported 提示升级。
+    "stashCount",
+    "stashRestoreFilePreview",
+    "stashRestoreFile",
 ];
 
 /// 可选能力在旧组件上调用时，agent 回 `unsupported_op`：翻成「请更新远端组件」，并明确这次没有执行。
@@ -3446,12 +3480,63 @@ fn check_bridge_features(session: &Session, op: &str, fields: &Value) -> Result<
             if uses_advanced && !session.has_feature("historyAdvanced") {
                 return unsupported("历史高级检索与拓扑筛选");
             }
+            let uses_multi_branches = fields
+                .get("branches")
+                .and_then(Value::as_array)
+                .is_some_and(|branches| !branches.is_empty());
+            if uses_multi_branches && !session.has_feature("history_multi_branches") {
+                return unsupported("历史多分支叠加筛选");
+            }
         }
-        "compareFileDiff"
+        "compareFileDiff" => {
             if fields.get("asText").and_then(Value::as_bool) == Some(true)
-                && !session.has_feature("historyAdvanced") =>
+                && !session.has_feature("historyAdvanced")
+            {
+                return unsupported("按文本查看对比差异");
+            }
+            let uses_diff_options = has_non_default_diff_algorithm(fields)
+                || has_custom_non_full_context(fields);
+            if uses_diff_options && !session.has_feature("diff_options") {
+                return unsupported("自定义 Diff 算法或上下文行数");
+            }
+        }
+        "commitDiff" | "commitWorktreeFileDiff" => {
+            let uses_diff_options = has_non_default_diff_algorithm(fields)
+                || has_custom_non_full_context(fields);
+            if uses_diff_options && !session.has_feature("diff_options") {
+                return unsupported("自定义 Diff 算法或上下文行数");
+            }
+        }
+        "stashFileDiff" => {
+            let uses_diff_options = has_non_default_diff_algorithm(fields)
+                || fields
+                    .get("context")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|ctx| ctx != 3)
+                || fields.get("asText").and_then(Value::as_bool) == Some(true);
+            if uses_diff_options && !session.has_feature("diff_options") {
+                return unsupported("临时保存差异的自定义算法、上下文或按文本查看");
+            }
+        }
+        "patch" | "discardHunks" | "discardLines" => {
+            let uses_diff_options = has_non_default_diff_algorithm(fields)
+                || fields
+                    .get("context")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|ctx| ctx != 3);
+            if uses_diff_options && !session.has_feature("diff_options") {
+                return unsupported("在自定义 Diff 算法或上下文下按块/按行操作");
+            }
+        }
+        "exportPatch"
+            if fields
+                .get("source")
+                .and_then(|source| source.get("kind"))
+                .and_then(Value::as_str)
+                == Some("stash")
+                && !session.has_feature("stash_export_patch") =>
         {
-            return unsupported("按文本查看对比差异");
+            return unsupported("从临时保存导出补丁");
         }
         "tagCreate"
             if fields.get("sign").and_then(Value::as_bool) == Some(true)
@@ -3477,6 +3562,21 @@ fn check_bridge_features(session: &Session, op: &str, fields: &Value) -> Result<
         _ => {}
     }
     Ok(())
+}
+
+fn has_non_default_diff_algorithm(fields: &Value) -> bool {
+    match fields.get("diffAlgorithm") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(alg)) => alg != "myers",
+        Some(_) => true,
+    }
+}
+
+fn has_custom_non_full_context(fields: &Value) -> bool {
+    fields
+        .get("context")
+        .and_then(Value::as_u64)
+        .is_some_and(|ctx| ctx != 3 && ctx < u64::from(crate::git::changes::FULL_FILE_CONTEXT))
 }
 
 /// 明确失败的写入结果。HTTP(S) 认证失败附带 `authTarget`（协议 + 主机），界面据此就地登录；
@@ -3650,6 +3750,16 @@ fn definitive_error(code: &str) -> bool {
             | "lease_rejected"
             | "force_rejected"
             | "tag_remote_failed"
+            // 单仓库高频体验增强（R2/R4）预写拒绝码：均在修改磁盘/索引前整体拦截。
+            | "full_file_patch_unsupported"
+            | "file_missing"
+            | "invalid_oid"
+            | "not_text"
+            | "truncated_diff"
+            | "empty_lines"
+            | "empty_hunks"
+            | "discard_staged_unsupported"
+            | "discard_untracked_unsupported"
     )
 }
 
@@ -3748,7 +3858,7 @@ fn write_result_field(op: &str) -> Option<&'static str> {
         "applyPatch" => Some("patch"),
         "gitConfigSet" | "gitConfigUnset" => Some("config"),
         "branchSwitchWithStash" => Some("switchWithStash"),
-        "restoreCommitFile" => Some("restore"),
+        "restoreCommitFile" | "stashRestoreFile" => Some("restore"),
         "bisectStart" | "bisectMark" | "bisectReset" => Some("bisect"),
         "cleanUntracked" => Some("clean"),
         _ => None,
@@ -5015,7 +5125,7 @@ input.on("line", line => {
     const take = Math.max(0, Math.min(limit, total - offset));
     const lines = [];
     for (let at = 0; at < take; at += 1) lines.push({text: "line " + (offset + at), eol: "lf"});
-    fs.appendFileSync(log, JSON.stringify({offset: offset, cursor: req.cursor || null}) + "\n");
+    fs.appendFileSync(log, JSON.stringify({offset: offset, cursor: req.cursor || null, context: req.context ?? null, diffAlgorithm: req.diffAlgorithm ?? null}) + "\n");
     const consumed = offset + take;
     const next = consumed < total
         ? (fixed || Buffer.from(JSON.stringify({offset: consumed})).toString("base64url"))
@@ -5050,6 +5160,7 @@ input.on("line", line => {
             head: None,
             context: None,
             as_text: None,
+            diff_algorithm: None,
         }
     }
 
@@ -5867,5 +5978,189 @@ esac
             let mapped = remote_error(code);
             assert_eq!(mapped.code, code, "{code} 不应回退到 ssh_failed");
         }
+    }
+
+    #[tokio::test]
+    async fn single_repo_ux_ops_and_feature_gates_degrade_cleanly_for_legacy_agents() {
+        for op in ["stashCount", "stashRestoreFilePreview"] {
+            assert!(matches!(bridge_kind(op), Ok(BridgeKind::Read)), "{op}");
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op), "{op}");
+            let degraded = optional_unsupported(
+                op,
+                Err(AppError::new("unsupported_op", "legacy agent")),
+            )
+            .unwrap_err();
+            assert_eq!(degraded.code, "remote_unsupported", "{op}");
+        }
+        assert!(matches!(bridge_kind("stashRestoreFile"), Ok(BridgeKind::Write)));
+        assert!(BRIDGE_OPTIONAL_OPS.contains(&"stashRestoreFile"));
+        assert_eq!(write_result_field("stashRestoreFile"), Some("restore"));
+        assert!(definitive_error("full_file_patch_unsupported"));
+        assert!(definitive_error("file_missing"));
+        assert!(definitive_error("invalid_oid"));
+        assert!(definitive_error("stash_missing"));
+        assert!(definitive_error("git_operation_active"));
+        assert!(!definitive_error("restore_failed"));
+
+        // 桌面本地设置命令不得进入远端桥接
+        for local_only in ["setDiffAlgorithm", "setRepoAutolinks"] {
+            assert!(bridge_kind(local_only).is_err(), "{local_only}");
+        }
+
+        // 缺少新特性标记时，默认参数放行，非默认参数被 remote_unsupported 拦截
+        let dir = tempfile::tempdir().unwrap();
+        let mut legacy = test_session(fake_agent(dir.path(), "complete"));
+        legacy.features = vec!["historyAdvanced".into()];
+        assert!(check_bridge_features(&legacy, "commitDiff", &json!({ "context": 3 })).is_ok());
+        assert!(check_bridge_features(
+            &legacy,
+            "commitDiff",
+            &json!({ "context": crate::git::changes::FULL_FILE_CONTEXT })
+        )
+        .is_ok());
+        assert!(check_bridge_features(&legacy, "commitDiff", &json!({ "diffAlgorithm": "myers" })).is_ok());
+        assert_eq!(
+            check_bridge_features(&legacy, "commitDiff", &json!({ "diffAlgorithm": "histogram" }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(&legacy, "commitDiff", &json!({ "context": 6 }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(&legacy, "stashFileDiff", &json!({ "context": 6 }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(&legacy, "stashFileDiff", &json!({ "asText": true }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(&legacy, "patch", &json!({ "context": 6 }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(
+                &legacy,
+                "discardHunks",
+                &json!({ "diffAlgorithm": "patience" })
+            )
+            .unwrap_err()
+            .code,
+            "remote_unsupported"
+        );
+        assert_eq!(
+            check_bridge_features(
+                &legacy,
+                "exportPatch",
+                &json!({ "source": { "kind": "stash", "oid": "1111111111111111111111111111111111111111" } })
+            )
+            .unwrap_err()
+            .code,
+            "remote_unsupported"
+        );
+        assert!(check_bridge_features(
+            &legacy,
+            "exportPatch",
+            &json!({ "source": { "kind": "worktree" } })
+        )
+        .is_ok());
+        assert_eq!(
+            check_bridge_features(&legacy, "history", &json!({ "branches": ["main", "feat"] }))
+                .unwrap_err()
+                .code,
+            "remote_unsupported"
+        );
+        assert!(check_bridge_features(&legacy, "history", &json!({ "branches": [] })).is_ok());
+
+        // 声明新特性后全部放行
+        legacy.features.extend([
+            "diff_options".into(),
+            "stash_export_patch".into(),
+            "history_multi_branches".into(),
+        ]);
+        assert!(check_bridge_features(
+            &legacy,
+            "commitDiff",
+            &json!({ "diffAlgorithm": "histogram", "context": 6 })
+        )
+        .is_ok());
+        assert!(check_bridge_features(
+            &legacy,
+            "stashFileDiff",
+            &json!({ "diffAlgorithm": "minimal", "context": 15, "asText": true })
+        )
+        .is_ok());
+        assert!(check_bridge_features(
+            &legacy,
+            "patch",
+            &json!({ "diffAlgorithm": "histogram", "context": 6 })
+        )
+        .is_ok());
+        assert!(check_bridge_features(
+            &legacy,
+            "exportPatch",
+            &json!({ "source": { "kind": "stash", "oid": "1111111111111111111111111111111111111111" } })
+        )
+        .is_ok());
+        assert!(check_bridge_features(
+            &legacy,
+            "history",
+            &json!({ "branches": ["main", "feat"] })
+        )
+        .is_ok());
+
+        // diff_v2：仅在完整文件或 as_text 时禁用 hunksStageable，旧版无 diff_options 拦截非默认参数
+        let diff_dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(fake_v2_diff_agent(diff_dir.path(), 5, "", false));
+        session.hunk_stageable = true;
+
+        // 旧版（无 diff_options）：自定义 context=6 或非默认算法被 remote_unsupported 拒绝，但完整文件仍放行且禁用 hunksStageable
+        let mut req_custom = diff_request(None);
+        req_custom.context = Some(6);
+        assert_eq!(
+            diff_v2(&session, &req_custom).await.unwrap_err().code,
+            "remote_unsupported"
+        );
+        let mut req_alg = diff_request(None);
+        req_alg.diff_algorithm = Some(crate::model::DiffAlgorithm::Histogram);
+        assert_eq!(
+            diff_v2(&session, &req_alg).await.unwrap_err().code,
+            "remote_unsupported"
+        );
+        let mut req_full = diff_request(None);
+        req_full.context = Some(crate::git::changes::FULL_FILE_CONTEXT);
+        let legacy_full = diff_v2(&session, &req_full).await.unwrap();
+        assert_eq!(legacy_full["hunksStageable"], json!(false));
+
+        // 新版（含 diff_options）：context=6 + histogram 放行且保持 hunksStageable=true；完整文件与 as_text 仍禁用 hunksStageable
+        session.features.push("diff_options".into());
+        let mut req_modern = diff_request(None);
+        req_modern.context = Some(6);
+        req_modern.diff_algorithm = Some(crate::model::DiffAlgorithm::Histogram);
+        let modern_page = diff_v2(&session, &req_modern).await.unwrap();
+        assert_eq!(modern_page["hunksStageable"], json!(true));
+        let sent = diff_requests(diff_dir.path());
+        let last_req = sent.last().unwrap();
+        assert_eq!(last_req["context"], json!(6));
+        assert_eq!(last_req["diffAlgorithm"], json!("histogram"));
+
+        let modern_full = diff_v2(&session, &req_full).await.unwrap();
+        assert_eq!(modern_full["hunksStageable"], json!(false));
+        let mut req_text = diff_request(None);
+        req_text.as_text = Some(true);
+        let modern_text = diff_v2(&session, &req_text).await.unwrap();
+        assert_eq!(modern_text["hunksStageable"], json!(false));
+        session.agent.close().await;
     }
 }

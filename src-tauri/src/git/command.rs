@@ -164,11 +164,20 @@ pub fn file_diff_command(
     numstat: bool,
     untracked: bool,
 ) -> (PathBuf, Vec<OsString>) {
-    file_diff_command_with_context(git, root, paths, staged, numstat, untracked, 3, false)
+    file_diff_command_with_context(
+        git,
+        root,
+        paths,
+        staged,
+        numstat,
+        untracked,
+        3,
+        false,
+        crate::model::DiffAlgorithm::Myers,
+    )
 }
 
-/// 与 `file_diff_command` 相同，但上下文行数可调：「查看完整文件」用一个很大的值让 Git 输出整份文件。
-/// 暂存代码块始终走 3 行上下文的版本，补丁格式不受影响。
+/// 与 `file_diff_command` 相同，但上下文行数与 Diff 算法可调：「查看完整文件」用一个很大的值让 Git 输出整份文件。
 #[allow(clippy::too_many_arguments)]
 pub fn file_diff_command_with_context(
     git: &Path,
@@ -179,8 +188,11 @@ pub fn file_diff_command_with_context(
     untracked: bool,
     context: u32,
     as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> (PathBuf, Vec<OsString>) {
-    diff_command(git, root, None, paths, staged, numstat, untracked, context, as_text)
+    diff_command(
+        git, root, None, paths, staged, numstat, untracked, context, as_text, algorithm,
+    )
 }
 
 /// 任务净差异：起点提交直接对工作区，因此同时含后续提交、暂存与未暂存改动的结果。
@@ -194,11 +206,12 @@ pub fn task_diff_command(
     untracked: bool,
     context: u32,
     as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> (PathBuf, Vec<OsString>) {
     if untracked {
         // 未跟踪文件在起点里根本没有版本：只能和空文件比，不带起点提交。
         return file_diff_command_with_context(
-            git, root, paths, false, false, true, context, as_text,
+            git, root, paths, false, false, true, context, as_text, algorithm,
         );
     }
     diff_command(
@@ -211,6 +224,7 @@ pub fn task_diff_command(
         false,
         context,
         as_text,
+        algorithm,
     )
 }
 
@@ -225,6 +239,7 @@ fn diff_command(
     untracked: bool,
     context: u32,
     as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("diff"));
@@ -247,6 +262,9 @@ fn diff_command(
         args.push(OsString::from("--numstat"));
         args.push(OsString::from("-z"));
     } else {
+        if let Some(flag) = algorithm.as_git_arg() {
+            args.push(OsString::from(flag));
+        }
         args.push(OsString::from(format!("--unified={context}")));
     }
     // 起点提交必须放在 pathspec 之前：diff <commit> -- <path> 才是「起点对工作区」。
@@ -271,6 +289,7 @@ fn diff_command(
 /// R2：无索引两文件对比（`git diff --no-index -- <old_path> <new_path>`），用于历史提交有该文件、
 /// 当前工作区也有该文件但路径未在索引中跟踪的场景（如删除后经工作区恢复或重建未跟踪文件）。
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn no_index_files_diff_command(
     git: &Path,
     root: &Path,
@@ -278,6 +297,7 @@ pub fn no_index_files_diff_command(
     new_path: &Path,
     context: u32,
     as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("diff"));
@@ -289,6 +309,11 @@ pub fn no_index_files_diff_command(
         OsString::from("--no-color"),
         OsString::from("--no-ext-diff"),
         OsString::from("--no-textconv"),
+    ]);
+    if let Some(flag) = algorithm.as_git_arg() {
+        args.push(OsString::from(flag));
+    }
+    args.extend([
         OsString::from(format!("--unified={context}")),
         OsString::from("--"),
         old_path.as_os_str().to_os_string(),
@@ -1567,6 +1592,8 @@ fn history_format() -> OsString {
 pub struct HistoryLog {
     pub scope_all: bool,
     pub revision: Option<String>,
+    /// R6：多分支叠加查询的已校验完整引用列表（在 `--` 之前展开为独立参数）。
+    pub revisions: Vec<String>,
     pub author: Option<String>,
     pub grep: Option<String>,
     /// R5 Pickaxe 代码改动检索模式（配合 `pickaxe_regex` 选择 `-S` 或 `-G`）。
@@ -1644,6 +1671,10 @@ pub fn history_log_command(git: &Path, root: &Path, log: &HistoryLog) -> (PathBu
     }
     if log.scope_all {
         args.push(OsString::from("--all"));
+    } else if !log.revisions.is_empty() {
+        for rev in &log.revisions {
+            args.push(OsString::from(rev));
+        }
     } else if let Some(revision) = &log.revision {
         args.push(OsString::from(revision));
     }
@@ -1720,12 +1751,21 @@ pub fn verify_local_branch_command(
     root: &Path,
     name: &str,
 ) -> (PathBuf, Vec<OsString>) {
+    verify_branch_ref_command(git, root, &format!("refs/heads/{name}"))
+}
+
+/// R6：校验完整分支引用（调用方保证以 `refs/heads/` 或 `refs/remotes/` 开头，绝不以 `-` 开头）。
+pub fn verify_branch_ref_command(
+    git: &Path,
+    root: &Path,
+    full_ref: &str,
+) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend([
         OsString::from("rev-parse"),
         OsString::from("--verify"),
         OsString::from("--quiet"),
-        OsString::from(format!("refs/heads/{name}")),
+        OsString::from(full_ref),
     ]);
     (git.to_path_buf(), args)
 }
@@ -1938,6 +1978,7 @@ pub fn diff_tree_command(
     (git.to_path_buf(), args)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn commit_diff_command(
     git: &Path,
     root: &Path,
@@ -1946,6 +1987,7 @@ pub fn commit_diff_command(
     paths: &[PathBuf],
     context: u32,
     as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
 ) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.push(OsString::from("diff"));
@@ -1957,6 +1999,11 @@ pub fn commit_diff_command(
         OsString::from("--no-ext-diff"),
         OsString::from("--no-textconv"),
         OsString::from("--find-renames"),
+    ]);
+    if let Some(flag) = algorithm.as_git_arg() {
+        args.push(OsString::from(flag));
+    }
+    args.extend([
         OsString::from(format!("--unified={context}")),
         OsString::from(parent),
         OsString::from(commit),
@@ -2849,6 +2896,28 @@ pub fn export_worktree_patch_command(
             args.push(path.as_os_str().to_os_string());
         }
     }
+    (git.to_path_buf(), args)
+}
+
+/// R4：导出任意两个树/提交之间的完整二进制补丁（供储藏 `parent1..oid` 与 `EMPTY_TREE_OID..parent3` 拼接）。
+#[allow(dead_code)]
+pub fn export_tree_diff_patch_command(
+    git: &Path,
+    root: &Path,
+    base: &str,
+    head: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        OsString::from("diff"),
+        OsString::from("--binary"),
+        OsString::from("--no-color"),
+        OsString::from("--no-ext-diff"),
+        OsString::from("--no-textconv"),
+        OsString::from("--find-renames"),
+        OsString::from(base),
+        OsString::from(head),
+    ]);
     (git.to_path_buf(), args)
 }
 
@@ -3793,5 +3862,106 @@ mod tests {
         let apply_3w = apply_patch_command(git, root, crate::model::PatchApplyMode::ThreeWay, false).1;
         assert!(apply_3w.iter().any(|a| a == "--3way"));
         assert!(!apply_3w.iter().any(|a| a == "--check"));
+    }
+
+    #[test]
+    fn diff_algorithm_and_multi_branch_history_commands_are_well_formed() {
+        let git = Path::new("/usr/bin/git");
+        let root = Path::new("/repo");
+        let paths = [PathBuf::from("a.rs")];
+
+        let default_diff = file_diff_command_with_context(
+            git,
+            root,
+            &paths,
+            false,
+            false,
+            false,
+            3,
+            false,
+            crate::model::DiffAlgorithm::Myers,
+        )
+        .1;
+        assert!(!default_diff
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("--diff-algorithm=")));
+
+        let hist_diff = file_diff_command_with_context(
+            git,
+            root,
+            &paths,
+            false,
+            false,
+            false,
+            6,
+            false,
+            crate::model::DiffAlgorithm::Histogram,
+        )
+        .1;
+        assert!(hist_diff.iter().any(|arg| arg == "--diff-algorithm=histogram"));
+        assert!(hist_diff.iter().any(|arg| arg == "--unified=6"));
+
+        let commit_diff = commit_diff_command(
+            git,
+            root,
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+            &paths,
+            15,
+            false,
+            crate::model::DiffAlgorithm::Patience,
+        )
+        .1;
+        assert!(commit_diff.iter().any(|arg| arg == "--diff-algorithm=patience"));
+        assert!(commit_diff.iter().any(|arg| arg == "--unified=15"));
+
+        let no_index = no_index_files_diff_command(
+            git,
+            root,
+            Path::new("/tmp/a"),
+            Path::new("/tmp/b"),
+            1,
+            false,
+            crate::model::DiffAlgorithm::Minimal,
+        )
+        .1;
+        assert!(no_index.iter().any(|arg| arg == "--diff-algorithm=minimal"));
+        assert!(no_index.iter().any(|arg| arg == "--unified=1"));
+
+        let multi = HistoryLog {
+            revisions: vec![
+                "refs/heads/main".to_string(),
+                "refs/remotes/origin/feat".to_string(),
+            ],
+            ..HistoryLog::default()
+        };
+        let log_args = history_log_command(git, root, &multi).1;
+        let sep = log_args.iter().position(|arg| arg == "--").unwrap();
+        let main_pos = log_args
+            .iter()
+            .position(|arg| arg == "refs/heads/main")
+            .unwrap();
+        let feat_pos = log_args
+            .iter()
+            .position(|arg| arg == "refs/remotes/origin/feat")
+            .unwrap();
+        assert!(main_pos < sep && feat_pos < sep);
+        assert!(!log_args.iter().any(|arg| arg == "--all"));
+
+        let verify = verify_branch_ref_command(git, root, "refs/remotes/origin/main").1;
+        assert!(verify
+            .windows(4)
+            .any(|w| w[0] == "rev-parse" && w[1] == "--verify" && w[2] == "--quiet" && w[3] == "refs/remotes/origin/main"));
+
+        let stash_patch = export_tree_diff_patch_command(
+            git,
+            root,
+            EMPTY_TREE_OID,
+            "3333333333333333333333333333333333333333",
+        )
+        .1;
+        assert!(stash_patch.iter().any(|a| a == "--binary"));
+        assert!(stash_patch.iter().any(|a| a == "--find-renames"));
+        assert_eq!(stash_patch[stash_patch.len() - 2], EMPTY_TREE_OID);
     }
 }

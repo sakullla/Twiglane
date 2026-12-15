@@ -647,7 +647,7 @@ async fn read_task_review(
 }
 
 /// 单条路径的净差异读取：起点对工作区，保留分页、预览、二进制、截断与代次保护。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn load_task_diff(
     backend: &Backend,
     path: &str,
@@ -662,6 +662,41 @@ pub async fn load_task_diff(
     context: u32,
     as_text: bool,
 ) -> Result<DiffResponse, AppError> {
+    load_task_diff_with_options(
+        backend,
+        path,
+        baseline,
+        head,
+        relative,
+        original,
+        generation,
+        request_id,
+        offset,
+        limit,
+        context,
+        as_text,
+        crate::model::DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn load_task_diff_with_options(
+    backend: &Backend,
+    path: &str,
+    baseline: &str,
+    head: &str,
+    relative: &str,
+    original: Option<&str>,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: crate::model::DiffAlgorithm,
+) -> Result<DiffResponse, AppError> {
+    let context = context.clamp(0, crate::git::changes::FULL_FILE_CONTEXT);
     let root = task_root(path)?;
     let git = require_git(backend).await?.path;
     let mut reads = TaskReads::new(backend, &root, generation);
@@ -682,6 +717,7 @@ pub async fn load_task_diff(
         untracked,
         context,
         as_text,
+        algorithm,
     );
     let output_limit = reads.capture_limit();
     let output = reads
@@ -905,6 +941,7 @@ pub async fn task_review_token(
         untracked,
         3,
         false,
+        crate::model::DiffAlgorithm::Myers,
     );
     let output_limit = reads.capture_limit();
     let patch_output = reads

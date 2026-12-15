@@ -8326,3 +8326,386 @@ fn discard_backups_are_listed_and_restored_with_conflict_confirmation() {
     }));
     assert_eq!(code, "discard_backup_missing");
 }
+
+#[test]
+fn single_repo_ux_capabilities_and_diff_options_patch_sync() {
+    let fixture = Fixture::new("single-repo-ux-diff-options");
+    fixture.init();
+    let mut base_lines: Vec<String> = (1..=35).map(|i| format!("line-{i:02}")).collect();
+    fixture.write("app.txt", &format!("{}\n", base_lines.join("\n")));
+    fixture.commit_all("init");
+    let c1 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+
+    base_lines[3] = "line-04-v2".to_string();
+    fixture.write("app.txt", &format!("{}\n", base_lines.join("\n")));
+    fixture.commit_all("v2");
+    let c2 = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // 在工作区同时改动两处远距离行
+    base_lines[3] = "line-04-wip".to_string();
+    base_lines[28] = "line-29-wip".to_string();
+    fixture.write("app.txt", &format!("{}\n", base_lines.join("\n")));
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let hello = agent.ok("ux-hello", "hello", json!({}));
+    let caps = hello["capabilities"].as_array().unwrap();
+    for cap in ["stashCount", "stashRestoreFilePreview", "stashRestoreFile"] {
+        assert!(caps.iter().any(|c| c == cap), "hello 缺少能力 {cap}: {hello}");
+    }
+    let features = hello["features"].as_array().unwrap();
+    for feat in ["diff_options", "stash_export_patch", "history_multi_branches"] {
+        assert!(features.iter().any(|f| f == feat), "hello 缺少特性 {feat}: {hello}");
+    }
+
+    let opened = open(&mut agent, &repo);
+    // 1) diff 支持 diffAlgorithm + context=6 且块仍可暂存
+    let diff = agent.ok("ux-diff-hist", "diff", json!({
+        "repo": repo,
+        "path": "app.txt",
+        "view": "unstaged",
+        "context": 6,
+        "diffAlgorithm": "histogram",
+    }));
+    let hunks = diff["diff"]["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 2);
+    assert!(hunks.iter().all(|h| h["stageable"] == json!(true)));
+    let snapshot = diff["diff"]["snapshot"].as_str().unwrap().to_string();
+
+    // 非法 diffAlgorithm 被拒绝
+    let bad_alg = agent.error_code("ux-diff-bad-alg", "diff", json!({
+        "repo": repo,
+        "path": "app.txt",
+        "view": "unstaged",
+        "diffAlgorithm": "--evil",
+    }));
+    assert_eq!(bad_alg, "invalid_request");
+
+    // 2) patch 在 histogram + context=6 下按块暂存第 0 块成功
+    let staged = agent.ok("ux-patch-stage", "patch", json!({
+        "repo": repo,
+        "operationId": "op-ux-patch-stage",
+        "stateToken": opened["stateToken"],
+        "path": "app.txt",
+        "staged": false,
+        "hunks": [0],
+        "snapshot": snapshot,
+        "context": 6,
+        "diffAlgorithm": "histogram",
+    }));
+    assert_eq!(staged["receipt"]["state"], "completed");
+    let cached = git(&fixture.repo, &fixture.config, &["diff", "--cached", "--", "app.txt"]);
+    assert!(cached.contains("line-04-wip"));
+    assert!(!cached.contains("line-29-wip"));
+
+    // 3) 外部变动后旧 snapshot 被 stale_patch 拒绝
+    let diff2 = agent.ok("ux-diff-2", "diff", json!({
+        "repo": repo,
+        "path": "app.txt",
+        "view": "unstaged",
+        "context": 6,
+        "diffAlgorithm": "patience",
+    }));
+    let stale_snap = diff2["diff"]["snapshot"].as_str().unwrap().to_string();
+    base_lines[28] = "line-29-external".to_string();
+    fixture.write("app.txt", &format!("{}\n", base_lines.join("\n")));
+    let token = fresh_token(&mut agent, &repo);
+    let stale_code = agent.error_code("ux-discard-stale", "discardHunks", json!({
+        "repo": repo,
+        "operationId": "op-ux-discard-stale",
+        "stateToken": token,
+        "path": "app.txt",
+        "staged": false,
+        "hunks": [0],
+        "snapshot": stale_snap,
+        "context": 6,
+        "diffAlgorithm": "patience",
+    }));
+    assert_eq!(stale_code, "stale_patch");
+
+    // 4) 新快照下在 patience + context=6 按块放弃成功
+    let fresh = agent.ok("ux-diff-fresh", "diff", json!({
+        "repo": repo,
+        "path": "app.txt",
+        "view": "unstaged",
+        "context": 6,
+        "diffAlgorithm": "patience",
+    }));
+    let fresh_snap = fresh["diff"]["snapshot"].as_str().unwrap().to_string();
+    let token = fresh_token(&mut agent, &repo);
+    let discarded = agent.ok("ux-discard-ok", "discardHunks", json!({
+        "repo": repo,
+        "operationId": "op-ux-discard-ok",
+        "stateToken": token,
+        "path": "app.txt",
+        "staged": false,
+        "hunks": [0],
+        "snapshot": fresh_snap,
+        "context": 6,
+        "diffAlgorithm": "patience",
+    }));
+    assert_eq!(discarded["receipt"]["state"], "completed");
+    let wt_after = std::fs::read_to_string(fixture.repo.join("app.txt")).unwrap();
+    assert!(wt_after.contains("line-29\n"));
+    assert!(!wt_after.contains("line-29-external"));
+
+    // 5) 完整文件模式下 patch 被 full_file_patch_unsupported 拒绝
+    let full = agent.ok("ux-diff-full", "diff", json!({
+        "repo": repo,
+        "path": "app.txt",
+        "view": "staged",
+        "context": 1_000_000,
+        "diffAlgorithm": "histogram",
+    }));
+    assert!(full["diff"]["hunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["stageable"] == json!(false)));
+    let token = fresh_token(&mut agent, &repo);
+    let full_err = agent.error_code("ux-patch-full", "patch", json!({
+        "repo": repo,
+        "operationId": "op-ux-patch-full",
+        "stateToken": token,
+        "path": "app.txt",
+        "staged": true,
+        "hunks": [0],
+        "snapshot": full["diff"]["snapshot"],
+        "context": 1_000_000,
+        "diffAlgorithm": "histogram",
+    }));
+    assert_eq!(full_err, "full_file_patch_unsupported");
+
+    // 6) commitDiff / compareFileDiff / commitWorktreeFileDiff 均支持 diffAlgorithm + context
+    let cdiff = agent.ok("ux-commit-diff", "commitDiff", json!({
+        "repo": repo,
+        "oid": c2,
+        "path": "app.txt",
+        "context": 6,
+        "diffAlgorithm": "minimal",
+    }));
+    assert!(cdiff["diff"]["lines"].as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("line-04-v2")));
+
+    let cmp = agent.ok("ux-compare-diff", "compareFileDiff", json!({
+        "repo": repo,
+        "base": c1,
+        "head": c2,
+        "path": "app.txt",
+        "context": 6,
+        "diffAlgorithm": "histogram",
+    }));
+    assert!(cmp["compareFileDiff"]["lines"].as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("line-04-v2")));
+
+    let cwt = agent.ok("ux-cwt-diff", "commitWorktreeFileDiff", json!({
+        "repo": repo,
+        "commitOid": c1,
+        "path": "app.txt",
+        "context": 6,
+        "diffAlgorithm": "patience",
+    }));
+    assert!(cwt["diff"]["lines"].as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("line-04-wip")));
+}
+
+#[test]
+fn stash_count_single_file_restore_and_export_patch_protocol() {
+    let fixture = Fixture::new("single-repo-ux-stash");
+    fixture.init();
+    fixture.write("a.txt", "base-a\n");
+    fixture.write("b.txt", "base-b\n");
+    fixture.commit_all("init");
+    let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    // 初始计数 0
+    let c0 = agent.ok("st-count-0", "stashCount", json!({ "repo": repo }));
+    assert_eq!(c0["stashCount"]["count"], json!(0));
+
+    // 保存含已跟踪与未跟踪文件的储藏
+    fixture.write("a.txt", "stashed-a\n");
+    fixture.write("b.txt", "stashed-b\n");
+    fixture.write("extra.txt", "untracked-note\n");
+    let token = fresh_token(&mut agent, &repo);
+    let saved = agent.ok("st-save", "stashSave", json!({
+        "repo": repo,
+        "operationId": "op-st-save",
+        "stateToken": token,
+        "includeUntracked": true,
+        "message": "wip stash",
+    }));
+    let stash_oid = saved["stash"]["oid"].as_str().unwrap().to_string();
+
+    // 计数为 1
+    let c1 = agent.ok("st-count-1", "stashCount", json!({ "repo": repo }));
+    assert_eq!(c1["stashCount"]["count"], json!(1));
+    assert_eq!(c1["stashCount"]["records"][0]["oid"], json!(stash_oid));
+
+    // stashFileDiff 支持 context / asText / diffAlgorithm
+    let sdiff = agent.ok("st-fdiff", "stashFileDiff", json!({
+        "repo": repo,
+        "oid": stash_oid,
+        "path": "a.txt",
+        "untracked": false,
+        "context": 6,
+        "asText": false,
+        "diffAlgorithm": "histogram",
+    }));
+    assert!(sdiff["diff"]["lines"].as_array().unwrap().iter().any(|l| l["text"].as_str().unwrap_or("").contains("stashed-a")));
+
+    // 导出储藏补丁：含已跟踪 + 未跟踪，返回 untrackedCount=1 且可干净预检应用
+    let exported = agent.ok("st-export", "exportPatch", json!({
+        "repo": repo,
+        "source": { "kind": "stash", "oid": stash_oid },
+    }));
+    assert_eq!(exported["patch"]["fileCount"], json!(3));
+    assert_eq!(exported["patch"]["untrackedCount"], json!(1));
+    let patch_text = exported["patch"]["patchText"].as_str().unwrap().to_string();
+    assert!(patch_text.contains("stashed-a"));
+    assert!(patch_text.contains("untracked-note"));
+    let apply_prev = agent.ok("st-apply-prev", "applyPatchPreview", json!({
+        "repo": repo,
+        "patchText": patch_text,
+    }));
+    assert_eq!(apply_prev["preview"]["canApplyClean"], json!(true));
+
+    // 单文件恢复预览 & 执行（仅恢复 a.txt，保留 b.txt、原储藏、索引与 HEAD）
+    fixture.write("a.txt", "local-dirty\n");
+    let prev = agent.ok("st-restore-prev", "stashRestoreFilePreview", json!({
+        "repo": repo,
+        "oid": stash_oid,
+        "path": "a.txt",
+        "untracked": false,
+    }));
+    assert_eq!(prev["preview"]["action"], json!("write"));
+    assert_eq!(prev["preview"]["worktreeDirty"], json!(true));
+    assert_eq!(prev["preview"]["willOverwriteWorktree"], json!(true));
+
+    let token = fresh_token(&mut agent, &repo);
+    let restored = agent.ok("st-restore-a", "stashRestoreFile", json!({
+        "repo": repo,
+        "operationId": "op-st-restore-a",
+        "stateToken": token,
+        "oid": stash_oid,
+        "path": "a.txt",
+        "untracked": false,
+    }));
+    assert_eq!(restored["receipt"]["state"], "completed");
+    assert_eq!(restored["receipt"]["op"], "stashRestoreFile");
+    assert_eq!(restored["restore"]["action"], json!("write"));
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(), "stashed-a\n");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("b.txt")).unwrap(), "base-b\n");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim(), head);
+    assert!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"]).trim().is_empty());
+
+    // 恢复储藏中的未跟踪文件 extra.txt
+    let token = fresh_token(&mut agent, &repo);
+    let restored_u = agent.ok("st-restore-u", "stashRestoreFile", json!({
+        "repo": repo,
+        "operationId": "op-st-restore-u",
+        "stateToken": token,
+        "oid": stash_oid,
+        "path": "extra.txt",
+        "untracked": true,
+    }));
+    assert_eq!(restored_u["receipt"]["state"], "completed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("extra.txt")).unwrap(), "untracked-note\n");
+
+    // 原储藏仍然保留
+    let c_still = agent.ok("st-count-still", "stashCount", json!({ "repo": repo }));
+    assert_eq!(c_still["stashCount"]["count"], json!(1));
+
+    // 进行中操作期间拒绝恢复
+    std::fs::write(fixture.repo.join(".git/MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let token = fresh_token(&mut agent, &repo);
+    let blocked = agent.error_code("st-restore-blocked", "stashRestoreFile", json!({
+        "repo": repo,
+        "operationId": "op-st-restore-blocked",
+        "stateToken": token,
+        "oid": stash_oid,
+        "path": "b.txt",
+        "untracked": false,
+    }));
+    assert_eq!(blocked, "git_operation_active");
+    std::fs::remove_file(fixture.repo.join(".git/MERGE_HEAD")).unwrap();
+
+    // 删除储藏后计数归 0
+    let _ = opened;
+    let token = fresh_token(&mut agent, &repo);
+    agent.ok("st-del", "stashDelete", json!({
+        "repo": repo,
+        "operationId": "op-st-del",
+        "stateToken": token,
+        "oid": stash_oid,
+        "confirm": true,
+    }));
+    let c_end = agent.ok("st-count-end", "stashCount", json!({ "repo": repo }));
+    assert_eq!(c_end["stashCount"]["count"], json!(0));
+}
+
+#[test]
+fn history_multi_branch_union_and_injection_guards_protocol() {
+    let fixture = Fixture::new("single-repo-ux-multi-branch");
+    fixture.init();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_all("base commit");
+    let main_branch = git(&fixture.repo, &fixture.config, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string();
+
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-a"]);
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("commit-a");
+
+    git(&fixture.repo, &fixture.config, &["checkout", &main_branch]);
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-b"]);
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("commit-b");
+    let feat_b_oid = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fixture.repo, &fixture.config, &["update-ref", "refs/remotes/origin/feat-b", &feat_b_oid]);
+
+    git(&fixture.repo, &fixture.config, &["checkout", &main_branch]);
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-c"]);
+    fixture.write("c.txt", "c\n");
+    fixture.commit_all("commit-c");
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let page = agent.ok("mb-union", "history", json!({
+        "repo": repo,
+        "branches": ["feat-a", "origin/feat-b"],
+    }));
+    let summaries: Vec<&str> = page["page"]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["summary"].as_str().unwrap())
+        .collect();
+    assert!(summaries.contains(&"base commit"));
+    assert!(summaries.contains(&"commit-a"));
+    assert!(summaries.contains(&"commit-b"));
+    assert!(!summaries.contains(&"commit-c"));
+
+    // 选项注入、超上限与不存在分支全部返回 invalid_branch_scope
+    let inj = agent.error_code("mb-inj", "history", json!({
+        "repo": repo,
+        "branches": ["--all"],
+    }));
+    assert_eq!(inj, "invalid_branch_scope");
+
+    let too_many: Vec<String> = (0..33).map(|i| format!("br-{i}")).collect();
+    let overflow = agent.error_code("mb-overflow", "history", json!({
+        "repo": repo,
+        "branches": too_many,
+    }));
+    assert_eq!(overflow, "invalid_branch_scope");
+
+    let missing = agent.error_code("mb-missing", "history", json!({
+        "repo": repo,
+        "branches": ["feat-a", "ghost-branch"],
+    }));
+    assert_eq!(missing, "invalid_branch_scope");
+}

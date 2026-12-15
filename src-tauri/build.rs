@@ -314,6 +314,11 @@ fn main() {
             "clean_preview",
             "clean_untracked",
             "set_keybindings",
+            "set_diff_algorithm",
+            "set_repo_autolinks",
+            "stash_count",
+            "stash_restore_file_preview",
+            "stash_restore_file",
             "take_cli_launch",
         ])),
     )

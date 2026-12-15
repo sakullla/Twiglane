@@ -221,6 +221,10 @@ pub const CAPABILITIES: &[&str] = &[
     "untrackPaths",
     "discardBackupsList",
     "discardBackupRestore",
+    // 单仓库高频体验增强（R4）：储藏轻量计数与单文件恢复预览/执行（可选能力）
+    "stashCount",
+    "stashRestoreFilePreview",
+    "stashRestoreFile",
 ];
 
 pub struct Request {

@@ -202,6 +202,8 @@ enum WriteOp {
     IgnoreFileWrite,
     UntrackPaths,
     DiscardBackupRestore,
+    // 单仓库高频体验增强（R4）：储藏单文件恢复（可选写入能力，带写锁与回执）
+    StashRestoreFile,
 }
 
 /// 全部写入操作：`parse` 与 `name` 用同一份清单，避免协议名和执行分支各记一份。
@@ -286,6 +288,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::IgnoreFileWrite,
     WriteOp::UntrackPaths,
     WriteOp::DiscardBackupRestore,
+    WriteOp::StashRestoreFile,
 ];
 
 impl WriteOp {
@@ -397,6 +400,7 @@ impl WriteOp {
             Self::IgnoreFileWrite => "ignoreFileWrite",
             Self::UntrackPaths => "untrackPaths",
             Self::DiscardBackupRestore => "discardBackupRestore",
+            Self::StashRestoreFile => "stashRestoreFile",
         }
     }
 
@@ -727,6 +731,11 @@ impl Context {
             "diffContextLines" => self.diff_context_lines(&request.fields, cancel).await,
             "stashDetail" => self.stash_detail(&request.fields, cancel).await,
             "stashFileDiff" => self.stash_file_diff(&request.fields, cancel).await,
+            "stashCount" => self.stash_count(&request.fields, cancel).await,
+            "stashRestoreFilePreview" => {
+                self.stash_restore_file_preview(&request.fields, cancel)
+                    .await
+            }
             "worktreeBranchPlan" => self.worktree_branch_plan(&request.fields, cancel).await,
             "remoteRemovePreview" => self.remote_remove_preview(&request.fields, cancel).await,
             // 核心 Git 短板补齐与体验增强（R1–R8、R12）只读入口。
@@ -1063,6 +1072,7 @@ impl Context {
             .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
             .unwrap_or(3);
         let as_text = bool_field(fields, "asText");
+        let diff_algorithm = optional_diff_algorithm(fields)?;
         let selection = Selection {
             path: path.clone(),
             original: original.clone(),
@@ -1109,6 +1119,7 @@ impl Context {
             offset,
             context,
             as_text,
+            diff_algorithm,
         };
         if let Some(cursor) = cursor {
             Cursor::decode(&cursor)?.check(&query)?;
@@ -1116,7 +1127,7 @@ impl Context {
         let staged = view == DiffView::Staged;
         let diff = if let Some((baseline, state)) = task_range {
             let head = state.head.as_deref().ok_or_else(invalid_baseline)?;
-            let mut diff = task::load_task_diff(
+            let mut diff = task::load_task_diff_with_options(
                 &self.backend,
                 &session.key,
                 baseline,
@@ -1129,6 +1140,7 @@ impl Context {
                 limit,
                 context,
                 as_text,
+                diff_algorithm,
             )
             .await?;
             let after =
@@ -1143,7 +1155,7 @@ impl Context {
             // newer token obtained by a concurrent status or write.
             diff
         } else {
-            changes::load_diff_with_context(
+            changes::load_diff_with_options(
                 &self.backend,
                 &session.key,
                 &path,
@@ -1155,6 +1167,7 @@ impl Context {
                 limit,
                 context,
                 as_text,
+                diff_algorithm,
             )
             .await?
         };
@@ -1290,9 +1303,10 @@ impl Context {
             .map(|context| (context as u32).min(MAX_CONTEXT))
             .unwrap_or(3);
         let as_text = bool_field(fields, "asText");
+        let diff_algorithm = optional_diff_algorithm(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let diff = history::commit_file_diff(
+        let diff = history::commit_file_diff_with_options(
             &self.backend,
             &session.key,
             &oid,
@@ -1304,6 +1318,7 @@ impl Context {
             limit,
             context,
             as_text,
+            diff_algorithm,
         )
         .await?;
         check_cancel(cancel)?;
@@ -1717,9 +1732,10 @@ impl Context {
             .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
             .unwrap_or(3);
         let as_text = bool_field(fields, "asText");
+        let diff_algorithm = optional_diff_algorithm(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let diff = history::commit_worktree_file_diff(
+        let diff = history::commit_worktree_file_diff_with_options(
             &self.backend,
             &session.key,
             &commit_oid,
@@ -1730,6 +1746,7 @@ impl Context {
             limit,
             context,
             as_text,
+            diff_algorithm,
         )
         .await?;
         check_cancel(cancel)?;
@@ -2088,9 +2105,14 @@ impl Context {
         let limit = optional_u64_field(fields, "limit")?
             .map(|limit| limit.min(u64::from(MAX_DIFF_LINES)) as u32)
             .unwrap_or(0);
+        let context = optional_u64_field(fields, "context")?
+            .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
+            .unwrap_or(3);
+        let as_text = bool_field(fields, "asText");
+        let diff_algorithm = optional_diff_algorithm(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let diff = history::stash_file_diff(
+        let diff = history::stash_file_diff_with_options(
             &self.backend,
             &session.key,
             &oid,
@@ -2101,10 +2123,55 @@ impl Context {
             internal_request_id(),
             offset,
             limit,
+            context,
+            as_text,
+            diff_algorithm,
         )
         .await?;
         check_cancel(cancel)?;
         Ok(json!({ "repo": session.key, "diff": diff }))
+    }
+
+    /// R4：工作台轻量储藏计数（只读 `git stash list`，不扫描工作区）。
+    async fn stash_count(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let count =
+            history::stash_count(&self.backend, &session.key, generation, internal_request_id())
+                .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "stashCount": count }))
+    }
+
+    /// R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删原储藏）。
+    async fn stash_restore_file_preview(
+        &self,
+        fields: &Map<String, Value>,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AppError> {
+        let session = self.repo_session(fields).await?;
+        let oid = string_field(fields, "oid")?;
+        let relative = string_field(fields, "path")?;
+        let untracked = bool_field(fields, "untracked");
+        let generation = self.backend.scheduler.current_generation(&session.key);
+        check_cancel(cancel)?;
+        let preview = history::stash_restore_file_preview(
+            &self.backend,
+            &session.key,
+            &oid,
+            &relative,
+            untracked,
+            generation,
+            internal_request_id(),
+        )
+        .await?;
+        check_cancel(cancel)?;
+        Ok(json!({ "repo": session.key, "preview": preview }))
     }
 
     /// 删除附属工作区前的分支预览：同一仓库的另一棵工作区检出的分支与同名远程分支。
@@ -2422,9 +2489,10 @@ impl Context {
             .map(|context| (context as u32).min(MAX_CONTEXT))
             .unwrap_or(3);
         let as_text = bool_field(fields, "asText");
+        let diff_algorithm = optional_diff_algorithm(fields)?;
         let generation = self.backend.scheduler.current_generation(&session.key);
         check_cancel(cancel)?;
-        let diff = history::compare_file_diff_with_text(
+        let diff = history::compare_file_diff_with_options(
             &self.backend,
             &session.key,
             &base,
@@ -2436,6 +2504,7 @@ impl Context {
             limit,
             context,
             as_text,
+            diff_algorithm,
         )
         .await?;
         check_cancel(cancel)?;
@@ -3280,9 +3349,13 @@ impl Context {
                 let snapshot_token = string_field(fields, "snapshot")?;
                 let hunks = optional_u32_list(fields, "hunks")?;
                 let lines = optional_lines(fields)?;
+                let context = optional_u64_field(fields, "context")?
+                    .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
+                    .unwrap_or(3);
+                let diff_algorithm = optional_diff_algorithm(fields)?;
                 let snapshot = match (hunks, lines) {
                     (Some(hunks), None) if !hunks.is_empty() => {
-                        changes::stage_hunks(
+                        changes::stage_hunks_with_options(
                             backend,
                             path,
                             &path_relative,
@@ -3292,11 +3365,13 @@ impl Context {
                             &snapshot_token,
                             generation,
                             request_id,
+                            context,
+                            diff_algorithm,
                         )
                         .await?
                     }
                     (None, Some(lines)) if !lines.is_empty() => {
-                        changes::stage_lines(
+                        changes::stage_lines_with_options(
                             backend,
                             path,
                             &path_relative,
@@ -3306,6 +3381,8 @@ impl Context {
                             &snapshot_token,
                             generation,
                             request_id,
+                            context,
+                            diff_algorithm,
                         )
                         .await?
                     }
@@ -3879,16 +3956,40 @@ impl Context {
                 let original = optional_text_field(fields, "original")?.filter(|value| !value.is_empty());
                 let staged = bool_field(fields, "staged");
                 let snapshot_token = string_field(fields, "snapshot")?;
+                let context = optional_u64_field(fields, "context")?
+                    .map(|context| context.min(u64::from(MAX_CONTEXT)) as u32)
+                    .unwrap_or(3);
+                let diff_algorithm = optional_diff_algorithm(fields)?;
                 let snapshot = if op == WriteOp::DiscardHunks {
                     let hunks = optional_u32_list(fields, "hunks")?.unwrap_or_default();
-                    changes::discard_hunks(
-                        backend, path, &relative, original.as_deref(), staged, &hunks, &snapshot_token, generation, request_id,
+                    changes::discard_hunks_with_options(
+                        backend,
+                        path,
+                        &relative,
+                        original.as_deref(),
+                        staged,
+                        &hunks,
+                        &snapshot_token,
+                        generation,
+                        request_id,
+                        context,
+                        diff_algorithm,
                     )
                     .await?
                 } else {
                     let lines = optional_lines(fields)?.unwrap_or_default();
-                    changes::discard_lines(
-                        backend, path, &relative, original.as_deref(), staged, &lines, &snapshot_token, generation, request_id,
+                    changes::discard_lines_with_options(
+                        backend,
+                        path,
+                        &relative,
+                        original.as_deref(),
+                        staged,
+                        &lines,
+                        &snapshot_token,
+                        generation,
+                        request_id,
+                        context,
+                        diff_algorithm,
                     )
                     .await?
                 };
@@ -4046,6 +4147,22 @@ impl Context {
                     parent_oid.as_deref(),
                     &mode,
                     &relative,
+                    generation,
+                    request_id,
+                )
+                .await?;
+                Ok(("restore".to_string(), to_value(result)?))
+            }
+            WriteOp::StashRestoreFile => {
+                let oid = string_field(fields, "oid")?;
+                let relative = string_field(fields, "path")?;
+                let untracked = bool_field(fields, "untracked");
+                let result = history::stash_restore_file(
+                    backend,
+                    path,
+                    &oid,
+                    &relative,
+                    untracked,
                     generation,
                     request_id,
                 )
@@ -4534,6 +4651,7 @@ struct DiffQuery {
     offset: u32,
     context: u32,
     as_text: bool,
+    diff_algorithm: crate::model::DiffAlgorithm,
 }
 
 fn file_response_limit(request: &Request) -> usize {
@@ -4832,7 +4950,24 @@ pub const AGENT_FEATURES: &[&str] = &[
     "worktreeModes",
     "activityLog",
     "discardBackup",
+    "diff_options",
+    "stash_export_patch",
+    "history_multi_branches",
 ];
+
+fn optional_diff_algorithm(
+    fields: &Map<String, Value>,
+) -> Result<crate::model::DiffAlgorithm, AppError> {
+    match field(fields, "diffAlgorithm") {
+        None => Ok(crate::model::DiffAlgorithm::Myers),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+            AppError::new(
+                "invalid_request",
+                "字段 diffAlgorithm 只能是 myers、histogram、patience 或 minimal。",
+            )
+        }),
+    }
+}
 
 /// 同步类写入的一次性 HTTP(S) 凭据字段。只在这一次 Git 进程的环境变量里使用，
 /// 不进回执、请求摘要或日志。
@@ -4888,6 +5023,10 @@ fn history_request(fields: &Map<String, Value>) -> Result<HistoryRequest, AppErr
 }
 
 fn history_options(fields: &Map<String, Value>) -> Result<HistoryOptions, AppError> {
+    let branches = match field(fields, "branches") {
+        None => Vec::new(),
+        Some(_) => string_list_field(fields, "branches")?,
+    };
     Ok(HistoryOptions {
         pickaxe: optional_text_field(fields, "pickaxe")?.filter(|value| !value.is_empty()),
         pickaxe_regex: bool_field(fields, "pickaxeRegex"),
@@ -4895,6 +5034,7 @@ fn history_options(fields: &Map<String, Value>) -> Result<HistoryOptions, AppErr
         case_sensitive: bool_field(fields, "caseSensitive"),
         first_parent: bool_field(fields, "firstParent"),
         no_merges: bool_field(fields, "noMerges"),
+        branches,
     })
 }
 

@@ -281,6 +281,11 @@
     "allow-clean-preview",
     "allow-clean-untracked",
     "allow-set-keybindings",
+    "allow-set-diff-algorithm",
+    "allow-set-repo-autolinks",
+    "allow-stash-count",
+    "allow-stash-restore-file-preview",
+    "allow-stash-restore-file",
     "allow-take-cli-launch"
   ]
 }

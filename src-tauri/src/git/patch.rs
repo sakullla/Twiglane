@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use crate::error::AppError;
 use crate::git::command::{
     ancestor_command, apply_patch_command, apply_patch_numstat_command,
-    export_worktree_patch_command, format_patch_single_command, rev_parse_command,
+    export_tree_diff_patch_command, export_worktree_patch_command, format_patch_single_command,
+    rev_parse_command, EMPTY_TREE_OID,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -1318,6 +1319,7 @@ pub async fn export_patch(
                 patch_text,
                 byte_len,
                 file_count,
+                untracked_count: None,
                 note,
             })
         }
@@ -1473,6 +1475,141 @@ pub async fn export_patch(
                 patch_text: combined,
                 byte_len,
                 file_count,
+                untracked_count: None,
+                note,
+            })
+        }
+        PatchExportSource::Stash { oid } => {
+            let (resolved_oid, parent1, parent3, next_gen) =
+                crate::git::history::resolve_stash_parents(
+                    backend,
+                    &root,
+                    &git.path,
+                    oid,
+                    current_gen,
+                )
+                .await?;
+            current_gen = next_gen;
+
+            let (program, args) =
+                export_tree_diff_patch_command(&git.path, &root, &parent1, &resolved_oid);
+            let tracked = backend
+                .scheduler
+                .execute(GitJob {
+                    repo_key: key.clone(),
+                    kind: JobKind::Read,
+                    request_id: internal_request_id(),
+                    generation: current_gen,
+                    program,
+                    args,
+                    stdin: None,
+                    truncate_stdout: true,
+                    output_limit: Some(MAX_PATCH_BYTES + 1),
+                    env: Vec::new(),
+                })
+                .await?;
+            current_gen = tracked.generation;
+            if tracked.output.stdout_truncated || tracked.output.stdout.len() > MAX_PATCH_BYTES {
+                return Err(AppError::new(
+                    "patch_too_large",
+                    "导出的储藏补丁体积超过 4 MiB 上限，无法导出。",
+                )
+                .with_generation(current_gen));
+            }
+            if tracked.output.exit_code != 0 {
+                return Err(git_failure(
+                    "patch_export_failed",
+                    &tracked.output,
+                    "无法导出临时保存补丁。",
+                )
+                .with_generation(current_gen));
+            }
+            let mut combined = String::from_utf8(tracked.output.stdout).map_err(|_| {
+                AppError::new(
+                    "patch_encoding",
+                    "临时保存补丁包含无法以 UTF-8 表示的内容，导出已停止。",
+                )
+                .with_generation(current_gen)
+            })?;
+
+            let mut untracked_count: u32 = 0;
+            if let Some(untracked_oid) = parent3 {
+                let (u_prog, u_args) =
+                    export_tree_diff_patch_command(&git.path, &root, EMPTY_TREE_OID, &untracked_oid);
+                let untracked = backend
+                    .scheduler
+                    .execute(GitJob {
+                        repo_key: key,
+                        kind: JobKind::Read,
+                        request_id: internal_request_id(),
+                        generation: current_gen,
+                        program: u_prog,
+                        args: u_args,
+                        stdin: None,
+                        truncate_stdout: true,
+                        output_limit: Some(MAX_PATCH_BYTES + 1),
+                        env: Vec::new(),
+                    })
+                    .await?;
+                current_gen = untracked.generation;
+                if untracked.output.stdout_truncated
+                    || combined
+                        .len()
+                        .saturating_add(untracked.output.stdout.len())
+                        > MAX_PATCH_BYTES
+                {
+                    return Err(AppError::new(
+                        "patch_too_large",
+                        "导出的储藏补丁（含未跟踪文件）体积超过 4 MiB 上限，无法导出。",
+                    )
+                    .with_generation(current_gen));
+                }
+                if untracked.output.exit_code != 0 {
+                    return Err(git_failure(
+                        "patch_export_failed",
+                        &untracked.output,
+                        "无法导出临时保存中的未跟踪文件补丁。",
+                    )
+                    .with_generation(current_gen));
+                }
+                let chunk = String::from_utf8(untracked.output.stdout).map_err(|_| {
+                    AppError::new(
+                        "patch_encoding",
+                        "临时保存未跟踪文件补丁包含无法以 UTF-8 表示的内容，导出已停止。",
+                    )
+                    .with_generation(current_gen)
+                })?;
+                untracked_count = count_patch_files(&chunk);
+                if !chunk.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&chunk);
+                }
+            }
+
+            if combined.trim().is_empty() {
+                return Err(AppError::new(
+                    "patch_empty",
+                    "所选临时保存没有可导出的补丁内容。",
+                )
+                .with_generation(current_gen));
+            }
+            let file_count = count_patch_files(&combined);
+            let byte_len = combined.len() as u64;
+            let note = if untracked_count > 0 {
+                format!(
+                    "已生成临时保存补丁（共 {file_count} 个文件，含 {untracked_count} 个未跟踪新文件，{byte_len} 字节）。"
+                )
+            } else {
+                format!("已生成临时保存补丁（{file_count} 个文件，{byte_len} 字节）。")
+            };
+            Ok(PatchExportResult {
+                generation: current_gen,
+                patch_text: combined,
+                byte_len,
+                file_count,
+                untracked_count: Some(untracked_count),
                 note,
             })
         }
@@ -2571,5 +2708,92 @@ index 1111111..2222222 100644
         .unwrap();
         assert!(three_way.has_conflicts);
         assert_eq!(three_way.conflict_paths, vec!["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn export_patch_from_stash_includes_tracked_and_untracked_and_applies_cleanly() {
+        use std::fs;
+        use std::path::Path;
+        use std::process::Command;
+        use crate::git::history::save_stash;
+
+        fn git(dir: &Path, args: &[&str]) {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+                .env("GIT_AUTHOR_NAME", "Twiglane Test")
+                .env("GIT_AUTHOR_EMAIL", "twiglane-test@example.com")
+                .env("GIT_COMMITTER_NAME", "Twiglane Test")
+                .env("GIT_COMMITTER_EMAIL", "twiglane-test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let fixture = crate::test_support::git_fixture("patch-export-stash");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("tracked.txt"), "one\ntwo\n").unwrap();
+        git(&repo, &["add", "tracked.txt"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let path = repo_key(&repo);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+
+        fs::write(repo.join("tracked.txt"), "one\ntwo-stashed\n").unwrap();
+        fs::write(repo.join("new_untracked.txt"), "hello untracked\n").unwrap();
+        let saved = save_stash(&backend, &path, true, "stash with untracked", opened.generation, 2)
+            .await
+            .unwrap();
+
+        let exported = export_patch(
+            &backend,
+            &path,
+            &PatchExportSource::Stash {
+                oid: saved.oid.clone(),
+            },
+            saved.state.generation,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported.file_count, 2);
+        assert_eq!(exported.untracked_count, Some(1));
+        assert!(exported.patch_text.contains("two-stashed"));
+        assert!(exported.patch_text.contains("hello untracked"));
+
+        let preview = apply_patch_preview(
+            &backend,
+            &path,
+            &exported.patch_text,
+            exported.generation,
+            4,
+        )
+        .await
+        .unwrap();
+        assert!(preview.can_apply_clean);
+        assert_eq!(preview.files.len(), 2);
+
+        // 不存在的储藏 OID 返回 stash_missing
+        let err = export_patch(
+            &backend,
+            &path,
+            &PatchExportSource::Stash {
+                oid: "1111111111111111111111111111111111111111".to_string(),
+            },
+            preview.generation,
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "stash_missing");
     }
 }

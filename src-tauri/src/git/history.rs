@@ -17,8 +17,8 @@ use crate::git::command::{
     show_current_branch_command, stash_apply_command,
     stash_branch_command, stash_drop_command, stash_list_command, stash_push_options_command,
     status_command, switch_command, task_diff_command, unpushed_tips_command,
-    verify_local_branch_command, HistoryLog, EMPTY_TREE_OID, HISTORY_PAGE_SIZE,
-    LINE_HISTORY_MARKER,
+    verify_branch_ref_command, verify_local_branch_command, HistoryLog, EMPTY_TREE_OID,
+    HISTORY_PAGE_SIZE, LINE_HISTORY_MARKER,
 };
 use crate::git::gate::action_key;
 use crate::git::ops::{
@@ -33,10 +33,11 @@ use crate::git::patch::{
 use crate::git::runner::{ProcessOutput, RealRunner};
 use crate::git::schedule::{internal_request_id, CommandSpec, JobKind, WriteGuard};
 use crate::model::{
-    ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffLine, FileHistoryPage,
-    HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry, ResetMode,
-    ResolvedRevision, RestoreCommitFilePreview, RestoreCommitFileResult, StashApplyResult,
-    StashBranchResult, StashDetail, StashFileChange, StashOptions, StashPreview, StashRecord,
+    ChangeKind, CommitDetail, CommitFileChange, CommitSignature, DiffAlgorithm, DiffLine,
+    FileHistoryPage, HistoryCommit, HistoryLabel, HistoryPage, LineHistory, LineHistoryEntry,
+    ResetMode, ResolvedRevision, RestoreCommitFilePreview, RestoreCommitFileResult,
+    StashApplyResult, StashBranchResult, StashCountResult, StashDetail, StashFileChange,
+    StashOptions, StashPreview, StashRecord, StashRestoreFilePreview, StashRestoreFileResult,
     StashSaveResult, StashState, StatusSnapshot,
 };
 use crate::redact::contains_secret;
@@ -92,7 +93,10 @@ impl Default for HistoryRequest {
     }
 }
 
-/// R5 历史深度检索与拓扑筛选扩展参数（保持既有 `HistoryRequest` 构造兼容，T3 统一接入 IPC 与远端协议）。
+/// R6：历史多分支叠加筛选的单次分支上限，避免命令行参数过长。
+pub const MAX_HISTORY_SCOPE_BRANCHES: usize = 32;
+
+/// R5 / R6 历史深度检索、拓扑筛选与多分支叠加扩展参数。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryOptions {
@@ -102,6 +106,8 @@ pub struct HistoryOptions {
     pub case_sensitive: bool,
     pub first_parent: bool,
     pub no_merges: bool,
+    /// R6：多分支叠加范围（本地或远程分支名 / 完整 `refs/heads/*` 或 `refs/remotes/*`，上限 32）。
+    pub branches: Vec<String>,
 }
 
 pub async fn history_page(
@@ -359,7 +365,7 @@ fn signature_result(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn commit_file_diff(
     backend: &Backend,
     path: &str,
@@ -372,6 +378,38 @@ pub async fn commit_file_diff(
     limit: u32,
     context: u32,
     as_text: bool,
+) -> Result<crate::model::DiffResponse, AppError> {
+    commit_file_diff_with_options(
+        backend,
+        path,
+        oid,
+        parent,
+        relative,
+        generation,
+        request_id,
+        offset,
+        limit,
+        context,
+        as_text,
+        DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_file_diff_with_options(
+    backend: &Backend,
+    path: &str,
+    oid: &str,
+    parent: Option<&str>,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: DiffAlgorithm,
 ) -> Result<crate::model::DiffResponse, AppError> {
     let root = repo_root(path)?;
     let oid = validate_oid(oid)?;
@@ -395,8 +433,8 @@ pub async fn commit_file_diff(
     };
     let selected = choose_parent(&commit, parent)?;
     diff_file_between(
-        backend, &root, &git.path, oid, selected, relative, &requested, generation, offset, limit, context,
-        as_text,
+        backend, &root, &git.path, oid, selected, relative, &requested, generation, offset, limit,
+        context, as_text, algorithm,
     )
     .await
 }
@@ -1058,6 +1096,37 @@ pub async fn commit_worktree_file_diff(
     context: u32,
     as_text: bool,
 ) -> Result<crate::model::DiffResponse, AppError> {
+    commit_worktree_file_diff_with_options(
+        backend,
+        path,
+        commit_oid,
+        relative,
+        generation,
+        request_id,
+        offset,
+        limit,
+        context,
+        as_text,
+        DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_worktree_file_diff_with_options(
+    backend: &Backend,
+    path: &str,
+    commit_oid: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: DiffAlgorithm,
+) -> Result<crate::model::DiffResponse, AppError> {
     let root = repo_root(path)?;
     let commit_oid = validate_oid(commit_oid)?;
     let (requested, display) = validate_restore_relative(relative)?;
@@ -1194,6 +1263,7 @@ pub async fn commit_worktree_file_diff(
             &worktree_abs,
             context,
             as_text,
+            algorithm,
         );
         let scheduled = backend
             .scheduler
@@ -1236,6 +1306,7 @@ pub async fn commit_worktree_file_diff(
             use_no_index,
             context,
             as_text,
+            algorithm,
         );
         let scheduled = backend
             .scheduler
@@ -1464,7 +1535,7 @@ fn inspect_worktree_diff_side(root: &Path, relative: &Path) -> Result<WorktreeDi
 }
 
 /// 任意两个提交之间某个文件的差异（默认 `as_text = false`，供既有调用方保持签名兼容）。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn compare_file_diff(
     backend: &Backend,
     path: &str,
@@ -1494,7 +1565,7 @@ pub async fn compare_file_diff(
 }
 
 /// R5：任意两个提交之间某个文件的差异，同时校验 `base` 与 `head` 并透传 `as_text`。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn compare_file_diff_with_text(
     backend: &Backend,
     path: &str,
@@ -1507,6 +1578,38 @@ pub async fn compare_file_diff_with_text(
     limit: u32,
     context: u32,
     as_text: bool,
+) -> Result<crate::model::DiffResponse, AppError> {
+    compare_file_diff_with_options(
+        backend,
+        path,
+        base,
+        head,
+        relative,
+        generation,
+        request_id,
+        offset,
+        limit,
+        context,
+        as_text,
+        DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn compare_file_diff_with_options(
+    backend: &Backend,
+    path: &str,
+    base: &str,
+    head: &str,
+    relative: &str,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: DiffAlgorithm,
 ) -> Result<crate::model::DiffResponse, AppError> {
     let root = repo_root(path)?;
     // 空起点按空树比较：历史多选的最早一个是首个提交时没有父提交。
@@ -1547,6 +1650,7 @@ pub async fn compare_file_diff_with_text(
         limit,
         context,
         as_text,
+        algorithm,
     )
     .await
 }
@@ -1906,6 +2010,7 @@ async fn diff_file_between(
     limit: u32,
     context: u32,
     as_text: bool,
+    algorithm: DiffAlgorithm,
 ) -> Result<crate::model::DiffResponse, AppError> {
     let context = context.min(crate::git::changes::FULL_FILE_CONTEXT);
     let (files, generation) = load_commit_files(
@@ -1926,7 +2031,7 @@ async fn diff_file_between(
     let parent_oid = selected.as_deref().unwrap_or(EMPTY_TREE_OID);
     let paths = diff_paths(file, requested)?;
     let (program, args) =
-        commit_diff_command(git, root, parent_oid, &oid, &paths, context, as_text);
+        commit_diff_command(git, root, parent_oid, &oid, &paths, context, as_text, algorithm);
     let key = super::diff_cache::DiffCacheKey {
         root: root.to_path_buf(),
         program: program.clone(),
@@ -2481,9 +2586,563 @@ pub async fn stash_detail(
     })
 }
 
+/// R4：工作台轻量储藏计数（只执行 `git stash list`，不扫描工作区）。
+#[allow(dead_code)]
+pub async fn stash_count(
+    backend: &Backend,
+    path: &str,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashCountResult, AppError> {
+    let root = repo_root(path)?;
+    let git = require_git(backend).await?;
+    let (bytes, generation) = read_log(
+        backend,
+        &root,
+        &git.path,
+        generation,
+        request_id,
+        stash_list_command(&git.path, &root),
+    )
+    .await?;
+    let records = parse_stash_list(&bytes)?;
+    let count = u32::try_from(records.len()).unwrap_or(u32::MAX);
+    Ok(StashCountResult {
+        generation,
+        count,
+        records,
+    })
+}
+
+/// R4：验证指定 OID 属于当前仓库 `refs/stash` 并解析其基线父提交（`parent1`）与可选未跟踪父提交（`parent3`）。
+pub(crate) async fn resolve_stash_parents(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    oid: &str,
+    generation: u64,
+) -> Result<(String, String, Option<String>, u64), AppError> {
+    let oid = validate_oid(oid)?;
+    let records = list_stashes(backend, root, git, generation, internal_request_id()).await?;
+    if !records.iter().any(|entry| entry.oid == oid) {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存，未修改仓库。",
+        ));
+    }
+    let (header, generation) = read_log(
+        backend,
+        root,
+        git,
+        generation,
+        internal_request_id(),
+        commit_header_command(git, root, &oid),
+    )
+    .await?;
+    let mut commits = parse_history_records(&header)?;
+    let Some(commit) = commits.pop() else {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存，未修改仓库。",
+        ));
+    };
+    let parent1 = commit
+        .parents
+        .first()
+        .cloned()
+        .unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+    let parent3 = commit.parents.get(2).cloned();
+    Ok((oid, parent1, parent3, generation))
+}
+
+#[derive(Debug, Clone)]
+struct StashRestorePlan {
+    stash_oid: String,
+    display_path: String,
+    untracked: bool,
+    action: String,
+    blob_oid: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    executable: bool,
+    worktree_exists: bool,
+    worktree_dirty: bool,
+    staged_dirty: bool,
+    will_overwrite_worktree: bool,
+    note: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stash_restore_plan(
+    root: &Path,
+    stash_oid: &str,
+    untracked: bool,
+    requested: &Path,
+    display: &str,
+    snapshot: &StatusSnapshot,
+    source_entry: Option<TreeEntryInfo>,
+    parent_entry: Option<TreeEntryInfo>,
+) -> Result<StashRestorePlan, AppError> {
+    if snapshot.files.iter().any(|file| file.unmerged) {
+        return Err(AppError::new(
+            "restore_conflicted",
+            "工作区存在未解决的冲突，不能从临时保存恢复文件。请先解决冲突。",
+        ));
+    }
+    let status_file = snapshot.files.iter().find(|file| file.path == display);
+    if status_file.is_some_and(|file| file.submodule.is_some()) {
+        return Err(AppError::new(
+            "restore_unsupported_entry",
+            "不支持恢复子模块（gitlink）条目。",
+        ));
+    }
+    let (action, blob_oid, executable) = if untracked {
+        let Some(entry) = source_entry else {
+            return Err(AppError::new(
+                "file_missing",
+                "这条临时保存中没有找到该未跟踪文件，未修改仓库。",
+            ));
+        };
+        let executable = validate_tree_entry_kind(&entry)?;
+        ("write".to_string(), Some(entry.oid), executable)
+    } else {
+        match source_entry {
+            Some(entry) => {
+                let executable = validate_tree_entry_kind(&entry)?;
+                ("write".to_string(), Some(entry.oid), executable)
+            }
+            None => {
+                let Some(entry) = parent_entry else {
+                    return Err(AppError::new(
+                        "file_missing",
+                        "这条临时保存中没有该文件的改动，未修改仓库。",
+                    ));
+                };
+                validate_tree_entry_kind(&entry)?;
+                ("delete".to_string(), None, false)
+            }
+        }
+    };
+    let worktree_exists = inspect_worktree_target(root, requested)?;
+    let worktree_dirty = status_file
+        .is_some_and(|file| file.unstaged != ChangeKind::None || file.untracked);
+    let staged_dirty = status_file.is_some_and(|file| file.staged != ChangeKind::None);
+    let will_overwrite_worktree = worktree_exists;
+    let short_oid = &stash_oid[..stash_oid.len().min(7)];
+    let note = if action == "write" {
+        let mut text = format!(
+            "将从临时保存 {short_oid} 仅把 {display} 恢复到工作区（保留原临时保存记录，不修改暂存区与 HEAD）。"
+        );
+        if worktree_dirty {
+            text.push_str("注意：当前工作区对该文件有未提交修改或同名未跟踪文件，确认后将被覆盖。");
+        } else if worktree_exists {
+            text.push_str("当前工作区已存在该文件，确认后将被临时保存中的内容覆盖。");
+        }
+        if staged_dirty {
+            text.push_str("暂存区中的已有改动不会被覆盖或清空。");
+        }
+        text
+    } else if worktree_exists {
+        let mut text = format!(
+            "临时保存 {short_oid} 中移除了 {display}，确认后将从工作区删除该文件（保留原临时保存记录，不修改暂存区与 HEAD）。"
+        );
+        if worktree_dirty {
+            text.push_str("注意：当前工作区对该文件有未提交修改，删除后无法从 Git 历史恢复未提交内容。");
+        }
+        text
+    } else {
+        format!(
+            "临时保存 {short_oid} 与当前工作区中均不存在 {display}；确认后工作区、暂存区、HEAD 与原临时保存记录均保持不变。"
+        )
+    };
+    Ok(StashRestorePlan {
+        stash_oid: stash_oid.to_string(),
+        display_path: display.to_string(),
+        untracked,
+        action,
+        blob_oid,
+        executable,
+        worktree_exists,
+        worktree_dirty,
+        staged_dirty,
+        will_overwrite_worktree,
+        note,
+    })
+}
+
+/// R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删除原储藏）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn stash_restore_file_preview(
+    backend: &Backend,
+    path: &str,
+    oid: &str,
+    relative: &str,
+    untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashRestoreFilePreview, AppError> {
+    let root = repo_root(path)?;
+    let oid = validate_oid(oid)?;
+    let (requested, display) = validate_restore_relative(relative)?;
+    let git = require_git(backend).await?;
+
+    let snapshot = read_status(backend, &root, generation, request_id).await?;
+    let generation = snapshot.generation;
+    let operation = crate::git::resolve::operation_from_snapshot(
+        backend,
+        &root,
+        &git.path,
+        &snapshot,
+        internal_request_id(),
+    )
+    .await?;
+    if operation != "none" {
+        return Err(AppError::new(
+            "git_operation_active",
+            "仓库存在进行中的合并、变基、拣选、还原或未解决冲突，无法从临时保存恢复文件。",
+        ));
+    }
+    let (oid, parent1, parent3, generation) =
+        resolve_stash_parents(backend, &root, &git.path, &oid, generation).await?;
+    let (source_entry, parent_entry, generation) = if untracked {
+        let Some(untracked_oid) = parent3 else {
+            return Err(AppError::new(
+                "file_missing",
+                "这条临时保存没有包含未跟踪文件，未修改仓库。",
+            ));
+        };
+        let (tree_out, generation) = read_output(
+            backend,
+            &root,
+            generation,
+            internal_request_id(),
+            ls_tree_entry_command(&git.path, &root, &untracked_oid, &requested),
+        )
+        .await?;
+        if tree_out.exit_code != 0 {
+            return Err(git_failure(
+                "stash_failed",
+                &tree_out,
+                "无法读取临时保存中的未跟踪文件条目。",
+            ));
+        }
+        (parse_ls_tree_entry(&tree_out.stdout, &display)?, None, generation)
+    } else {
+        let (tree_out, generation) = read_output(
+            backend,
+            &root,
+            generation,
+            internal_request_id(),
+            ls_tree_entry_command(&git.path, &root, &oid, &requested),
+        )
+        .await?;
+        if tree_out.exit_code != 0 {
+            return Err(git_failure(
+                "stash_failed",
+                &tree_out,
+                "无法读取临时保存中的文件条目。",
+            ));
+        }
+        let source_entry = parse_ls_tree_entry(&tree_out.stdout, &display)?;
+        let (parent_entry, generation) = if source_entry.is_none() {
+            let (parent_out, generation) = read_output(
+                backend,
+                &root,
+                generation,
+                internal_request_id(),
+                ls_tree_entry_command(&git.path, &root, &parent1, &requested),
+            )
+            .await?;
+            if parent_out.exit_code != 0 {
+                return Err(git_failure(
+                    "stash_failed",
+                    &parent_out,
+                    "无法读取临时保存基线中的文件条目。",
+                ));
+            }
+            (parse_ls_tree_entry(&parent_out.stdout, &display)?, generation)
+        } else {
+            (None, generation)
+        };
+        (source_entry, parent_entry, generation)
+    };
+    let plan = build_stash_restore_plan(
+        &root,
+        &oid,
+        untracked,
+        &requested,
+        &display,
+        &snapshot,
+        source_entry,
+        parent_entry,
+    )?;
+    Ok(StashRestoreFilePreview {
+        generation,
+        stash_oid: plan.stash_oid,
+        path: plan.display_path,
+        untracked: plan.untracked,
+        action: plan.action,
+        worktree_exists: plan.worktree_exists,
+        worktree_dirty: plan.worktree_dirty,
+        staged_dirty: plan.staged_dirty,
+        will_overwrite_worktree: plan.will_overwrite_worktree,
+        note: plan.note,
+    })
+}
+
+/// R4：从临时保存中恢复单个文件到工作区（写锁内校验进行中操作与冲突，绝不删除原储藏，不修改索引与 HEAD）。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub async fn stash_restore_file(
+    backend: &Backend,
+    path: &str,
+    oid: &str,
+    relative: &str,
+    untracked: bool,
+    generation: u64,
+    request_id: u64,
+) -> Result<StashRestoreFileResult, AppError> {
+    let root = repo_root(path)?;
+    let oid = validate_oid(oid)?;
+    let (requested, display) = validate_restore_relative(relative)?;
+    ensure_no_index_lock(&root)?;
+    let git = require_git(backend).await?;
+    let _gate = backend
+        .actions
+        .enter(action_key("files", &repo_key(&root)))?;
+    let mut guard = backend
+        .scheduler
+        .lock_write(&repo_key(&root), request_id, generation)
+        .await?;
+    let outcome = stash_restore_file_in_guard(
+        &mut guard,
+        backend,
+        &git.path,
+        &root,
+        &oid,
+        untracked,
+        &requested,
+        &display,
+    )
+    .await;
+    let generation = guard.finish();
+    let plan = outcome.map_err(|error| attach_generation(error, generation))?;
+    let snapshot = settle_read!(backend, &root, generation, |current| {
+        read_status(backend, &root, current, internal_request_id()).await
+    })?;
+    let short_oid = &plan.stash_oid[..plan.stash_oid.len().min(7)];
+    let note = if plan.action == "write" {
+        format!(
+            "已从临时保存 {short_oid} 将 {} 恢复到工作区（原临时保存记录已保留，暂存区与 HEAD 未变）。",
+            plan.display_path
+        )
+    } else {
+        format!(
+            "已按临时保存 {short_oid} 状态从工作区移除 {}（原临时保存记录已保留，暂存区与 HEAD 未变）。",
+            plan.display_path
+        )
+    };
+    Ok(StashRestoreFileResult {
+        generation: snapshot.generation,
+        stash_oid: plan.stash_oid,
+        path: plan.display_path,
+        untracked: plan.untracked,
+        action: plan.action,
+        note,
+        snapshot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stash_restore_file_in_guard(
+    guard: &mut WriteGuard<'_, RealRunner>,
+    backend: &Backend,
+    git: &Path,
+    root: &Path,
+    oid: &str,
+    untracked: bool,
+    requested: &Path,
+    display: &str,
+) -> Result<StashRestorePlan, AppError> {
+    ensure_no_index_lock(root)?;
+    let snapshot = status_in_guard(guard, backend, git, root).await?;
+    let operation = crate::git::resolve::operation_in_guard(guard, git, root, &snapshot).await?;
+    if operation != "none" {
+        return Err(AppError::new(
+            "git_operation_active",
+            "仓库存在进行中的合并、变基、拣选、还原或未解决冲突，无法从临时保存恢复文件。工作区与原储藏记录保持不变。",
+        ));
+    }
+    let records = stash_records_in_guard(guard, git, root).await?;
+    if !records.iter().any(|entry| entry.oid == oid) {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存，未修改工作区。",
+        ));
+    }
+    let (header_prog, header_args) = commit_header_command(git, root, oid);
+    let header_out = guard
+        .run(CommandSpec {
+            program: header_prog,
+            args: header_args,
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: false,
+        })
+        .await?;
+    if header_out.exit_code != 0 {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存，未修改工作区。",
+        ));
+    }
+    let mut commits = parse_history_records(&header_out.stdout)?;
+    let Some(commit) = commits.pop() else {
+        return Err(AppError::new(
+            "stash_missing",
+            "没有找到这条临时保存，未修改工作区。",
+        ));
+    };
+    let parent1 = commit
+        .parents
+        .first()
+        .cloned()
+        .unwrap_or_else(|| EMPTY_TREE_OID.to_string());
+    let parent3 = commit.parents.get(2).cloned();
+    let (source_entry, parent_entry) = if untracked {
+        let Some(untracked_oid) = parent3 else {
+            return Err(AppError::new(
+                "file_missing",
+                "这条临时保存没有包含未跟踪文件，未修改工作区。",
+            ));
+        };
+        let (tree_prog, tree_args) = ls_tree_entry_command(git, root, &untracked_oid, requested);
+        let tree_out = guard
+            .run(CommandSpec {
+                program: tree_prog,
+                args: tree_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: false,
+            })
+            .await?;
+        if tree_out.exit_code != 0 {
+            return Err(git_failure(
+                "stash_failed",
+                &tree_out,
+                "无法读取临时保存中的未跟踪文件条目，未修改工作区。",
+            ));
+        }
+        (parse_ls_tree_entry(&tree_out.stdout, display)?, None)
+    } else {
+        let (tree_prog, tree_args) = ls_tree_entry_command(git, root, oid, requested);
+        let tree_out = guard
+            .run(CommandSpec {
+                program: tree_prog,
+                args: tree_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: false,
+            })
+            .await?;
+        if tree_out.exit_code != 0 {
+            return Err(git_failure(
+                "stash_failed",
+                &tree_out,
+                "无法读取临时保存中的文件条目，未修改工作区。",
+            ));
+        }
+        let source_entry = parse_ls_tree_entry(&tree_out.stdout, display)?;
+        let parent_entry = if source_entry.is_none() {
+            let (p_prog, p_args) = ls_tree_entry_command(git, root, &parent1, requested);
+            let p_out = guard
+                .run(CommandSpec {
+                    program: p_prog,
+                    args: p_args,
+                    stdin: None,
+                    truncate_stdout: false,
+                    output_limit: None,
+                    writes: false,
+                })
+                .await?;
+            if p_out.exit_code != 0 {
+                return Err(git_failure(
+                    "stash_failed",
+                    &p_out,
+                    "无法读取临时保存基线中的文件条目，未修改工作区。",
+                ));
+            }
+            parse_ls_tree_entry(&p_out.stdout, display)?
+        } else {
+            None
+        };
+        (source_entry, parent_entry)
+    };
+
+    let plan = build_stash_restore_plan(
+        root,
+        oid,
+        untracked,
+        requested,
+        display,
+        &snapshot,
+        source_entry,
+        parent_entry,
+    )?;
+
+    let target = root.join(requested);
+    if plan.action == "write" {
+        let Some(blob_oid) = plan.blob_oid.as_deref() else {
+            return Err(AppError::new(
+                "stash_failed",
+                "缺少临时保存文件内容标识，未写入工作区。",
+            ));
+        };
+        let (blob_prog, blob_args) = cat_blob_command(git, root, blob_oid);
+        let blob_out = guard
+            .run(CommandSpec {
+                program: blob_prog,
+                args: blob_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: Some(RESTORE_BLOB_MAX_BYTES),
+                writes: false,
+            })
+            .await?;
+        if blob_out.exit_code != 0 {
+            return Err(git_failure(
+                "restore_failed",
+                &blob_out,
+                "读取临时保存文件内容失败，未修改工作区。",
+            ));
+        }
+        inspect_worktree_target(root, requested)?;
+        crate::atomic::atomic_write(&target, &blob_out.stdout).map_err(|error| {
+            AppError::new("restore_failed", format!("写入工作区文件失败：{error}"))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = fs::Permissions::from_mode(if plan.executable { 0o755 } else { 0o644 });
+            let _ = fs::set_permissions(&target, perm);
+        }
+        guard.mark_written();
+    } else if plan.worktree_exists {
+        inspect_worktree_target(root, requested)?;
+        fs::remove_file(&target).map_err(|error| {
+            AppError::new("restore_failed", format!("从工作区删除文件失败：{error}"))
+        })?;
+        guard.mark_written();
+    }
+    Ok(plan)
+}
+
 /// 读取临时保存中单个文件的只读差异（已跟踪看 `<oid>^1..<oid>`，未跟踪看空树到 `<oid>^3`）。
 /// 沿用二进制与截断预览预算，不修改工作区或暂存区。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn stash_file_diff(
     backend: &Backend,
     path: &str,
@@ -2495,6 +3154,40 @@ pub async fn stash_file_diff(
     request_id: u64,
     offset: u32,
     limit: u32,
+) -> Result<crate::model::DiffResponse, AppError> {
+    stash_file_diff_with_options(
+        backend,
+        path,
+        oid,
+        relative,
+        original,
+        untracked,
+        generation,
+        request_id,
+        offset,
+        limit,
+        3,
+        false,
+        DiffAlgorithm::Myers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stash_file_diff_with_options(
+    backend: &Backend,
+    path: &str,
+    oid: &str,
+    relative: &str,
+    original: Option<&str>,
+    untracked: bool,
+    generation: u64,
+    request_id: u64,
+    offset: u32,
+    limit: u32,
+    context: u32,
+    as_text: bool,
+    algorithm: DiffAlgorithm,
 ) -> Result<crate::model::DiffResponse, AppError> {
     let root = repo_root(path)?;
     let oid = validate_oid(oid)?;
@@ -2544,8 +3237,9 @@ pub async fn stash_file_diff(
             generation,
             offset,
             limit,
-            3,
-            false,
+            context,
+            as_text,
+            algorithm,
         )
         .await
     } else {
@@ -2565,8 +3259,9 @@ pub async fn stash_file_diff(
             generation,
             offset,
             limit,
-            3,
-            false,
+            context,
+            as_text,
+            algorithm,
         )
         .await
     }
@@ -2669,6 +3364,10 @@ fn stash_file_from_commit(file: &CommitFileChange, untracked: bool) -> StashFile
 struct ResolvedHistory {
     scope_all: bool,
     revision: Option<String>,
+    /// R6：多选分支原始清单（在 `ensure_scope` 中逐项通过 `rev-parse --verify` 解析为完整引用）。
+    branches: Vec<String>,
+    /// R6：已校验的完整 `refs/heads/*` 或 `refs/remotes/*` 参数列表。
+    revisions: Vec<String>,
     scope_label: String,
     head_scope: bool,
     /// 「未推送」：当前分支上还没到远程的提交。有上游时是 `@{upstream}..HEAD`，
@@ -2712,25 +3411,61 @@ fn resolve_history(
         None => None,
     };
     let raw = request.scope.trim();
-    let unpushed = raw == "unpushed";
-    let incoming = raw == "incoming";
-    let range_base = raw.strip_prefix("range:");
-    let (scope_all, revision, scope_label, head_scope) = if raw.is_empty() || raw == "current" {
-        (false, None, "current".to_string(), true)
-    } else if let Some(base) = range_base {
-        let base = validate_oid(base)?;
-        (false, Some(format!("{base}..HEAD")), format!("range:{base}"), false)
-    } else if unpushed {
-        (false, None, "unpushed".to_string(), false)
-    } else if incoming {
-        (false, None, "incoming".to_string(), false)
-    } else if raw == "all" {
-        (true, None, "all".to_string(), false)
-    } else {
-        let name = raw.strip_prefix("branch:").unwrap_or(raw);
-        validate_scope_branch(name)?;
-        (false, Some(name.to_string()), name.to_string(), false)
-    };
+    let mut multi_branches = Vec::new();
+    if !options.branches.is_empty() {
+        if options.branches.len() > MAX_HISTORY_SCOPE_BRANCHES {
+            return Err(AppError::new(
+                "invalid_branch_scope",
+                format!("多选分支最多支持 {MAX_HISTORY_SCOPE_BRANCHES} 个，未读取历史。"),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(options.branches.len());
+        for raw_branch in &options.branches {
+            let valid = validate_multi_branch_ref(raw_branch)?;
+            if seen.insert(valid.clone()) {
+                multi_branches.push(valid);
+            }
+        }
+    }
+    let (scope_all, revision, scope_label, head_scope, unpushed, incoming) =
+        if !multi_branches.is_empty() {
+            let label = format!("branches:{}", multi_branches.join(","));
+            (false, None, label, false, false, false)
+        } else {
+            let unpushed = raw == "unpushed";
+            let incoming = raw == "incoming";
+            let range_base = raw.strip_prefix("range:");
+            let (scope_all, revision, scope_label, head_scope) =
+                if raw.is_empty() || raw == "current" {
+                    (false, None, "current".to_string(), true)
+                } else if let Some(base) = range_base {
+                    let base = validate_oid(base)?;
+                    (
+                        false,
+                        Some(format!("{base}..HEAD")),
+                        format!("range:{base}"),
+                        false,
+                    )
+                } else if unpushed {
+                    (false, None, "unpushed".to_string(), false)
+                } else if incoming {
+                    (false, None, "incoming".to_string(), false)
+                } else if raw == "all" {
+                    (true, None, "all".to_string(), false)
+                } else {
+                    let name = raw.strip_prefix("branch:").unwrap_or(raw);
+                    validate_scope_branch(name)?;
+                    (false, Some(name.to_string()), name.to_string(), false)
+                };
+            (
+                scope_all,
+                revision,
+                scope_label,
+                head_scope,
+                unpushed,
+                incoming,
+            )
+        };
     let path = if let Some(path) = file_path {
         Some(path)
     } else if request.path.trim().is_empty() {
@@ -2741,6 +3476,8 @@ fn resolve_history(
     Ok(ResolvedHistory {
         scope_all,
         revision,
+        branches: multi_branches,
+        revisions: Vec::new(),
         scope_label,
         head_scope,
         unpushed,
@@ -2760,6 +3497,43 @@ fn resolve_history(
         first_parent: options.first_parent,
         no_merges: options.no_merges,
     })
+}
+
+fn validate_multi_branch_ref(raw: &str) -> Result<String, AppError> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('-')
+        || raw.starts_with('/')
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.ends_with('/')
+        || raw.ends_with(".lock")
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || raw.contains(['~', '^', ':', '?', '*', '[', '\\', '\0'])
+        || raw.contains("..")
+        || raw.contains("@{")
+        || raw.contains("//")
+        || raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+    {
+        return Err(AppError::new(
+            "invalid_branch_scope",
+            format!("无效的分支筛选范围：{raw}，未读取历史。"),
+        ));
+    }
+    if raw.starts_with("refs/") {
+        let allowed = raw
+            .strip_prefix("refs/heads/")
+            .or_else(|| raw.strip_prefix("refs/remotes/"));
+        if allowed.is_none_or(str::is_empty) {
+            return Err(AppError::new(
+                "invalid_branch_scope",
+                format!("仅允许本地或远程分支引用：{raw}，未读取历史。"),
+            ));
+        }
+    }
+    Ok(raw.to_string())
 }
 
 fn validate_scope_branch(name: &str) -> Result<(), AppError> {
@@ -2786,6 +3560,7 @@ fn history_log(resolved: &ResolvedHistory, follow: bool, skip: Option<u32>, max_
     HistoryLog {
         scope_all: resolved.scope_all,
         revision: resolved.revision.clone(),
+        revisions: resolved.revisions.clone(),
         author: resolved.author.clone(),
         grep,
         pickaxe: resolved.pickaxe.clone(),
@@ -2837,6 +3612,50 @@ async fn ensure_scope(
     generation: u64,
     request_id: u64,
 ) -> Result<u64, AppError> {
+    if !resolved.branches.is_empty() {
+        let mut generation = generation;
+        let mut verified = Vec::with_capacity(resolved.branches.len());
+        let mut seen = HashSet::with_capacity(resolved.branches.len());
+        for branch in &resolved.branches {
+            let candidates: Vec<String> =
+                if branch.starts_with("refs/heads/") || branch.starts_with("refs/remotes/") {
+                    vec![branch.clone()]
+                } else {
+                    vec![
+                        format!("refs/heads/{branch}"),
+                        format!("refs/remotes/{branch}"),
+                    ]
+                };
+            let mut matched = None;
+            for candidate in candidates {
+                let (output, next_gen) = read_output(
+                    backend,
+                    root,
+                    generation,
+                    request_id,
+                    verify_branch_ref_command(git, root, &candidate),
+                )
+                .await?;
+                generation = next_gen;
+                if output.exit_code == 0 {
+                    matched = Some(candidate);
+                    break;
+                }
+            }
+            let Some(full_ref) = matched else {
+                return Err(AppError::new(
+                    "invalid_branch_scope",
+                    format!("找不到分支引用：{branch}，未读取历史，仓库没有改动。"),
+                )
+                .with_generation(generation));
+            };
+            if seen.insert(full_ref.clone()) {
+                verified.push(full_ref);
+            }
+        }
+        resolved.revisions = verified;
+        return Ok(generation);
+    }
     if resolved.unpushed || resolved.incoming {
         let (output, generation) = read_output(
             backend,
@@ -8561,5 +9380,295 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.text.contains("line 2 recreated")));
+    }
+
+    #[tokio::test]
+    async fn stash_count_single_file_restore_and_guards_work_end_to_end() {
+        let fixture = crate::test_support::git_fixture("history-stash-count-restore");
+        let backend = fixture.backend();
+        let root = fixture.repo("demo");
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("a.txt"), "base-a\n").unwrap();
+        fs::write(root.join("b.txt"), "base-b\n").unwrap();
+        fs::write(root.join("removed.txt"), "gone-soon\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "initial"]);
+
+        let opened = crate::git::ops::open_repository(&backend, root.to_str().unwrap(), 1)
+            .await
+            .unwrap();
+        let path = opened.summary.path.clone();
+
+        // 空储藏时计数为 0
+        let empty = stash_count(&backend, &path, opened.generation, 2)
+            .await
+            .unwrap();
+        assert_eq!(empty.count, 0);
+        assert!(empty.records.is_empty());
+
+        // 构造含已修改、已删除与未跟踪文件的储藏
+        fs::write(root.join("a.txt"), "stashed-a\n").unwrap();
+        fs::write(root.join("b.txt"), "stashed-b\n").unwrap();
+        fs::remove_file(root.join("removed.txt")).unwrap();
+        fs::write(root.join("extra.txt"), "untracked-body\n").unwrap();
+
+        let saved = save_stash(&backend, &path, true, "wip 3 files", empty.generation, 3)
+            .await
+            .unwrap();
+        let stash_oid = saved.oid.clone();
+        let counted = stash_count(&backend, &path, saved.state.generation, 4)
+            .await
+            .unwrap();
+        assert_eq!(counted.count, 1);
+        assert_eq!(counted.records[0].oid, stash_oid);
+
+        // 在工作区改写 a.txt 制造覆盖风险，预览必须标记 will_overwrite_worktree & worktree_dirty
+        fs::write(root.join("a.txt"), "dirty-local-a\n").unwrap();
+        let preview = stash_restore_file_preview(
+            &backend,
+            &path,
+            &stash_oid,
+            "a.txt",
+            false,
+            counted.generation,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.action, "write");
+        assert!(preview.worktree_exists);
+        assert!(preview.worktree_dirty);
+        assert!(preview.will_overwrite_worktree);
+
+        // 仅恢复 a.txt：b.txt 保持基线内容，原储藏仍在，索引与 HEAD 未变
+        let head_before = git_out(&root, &["rev-parse", "HEAD"]);
+        let restored_a = stash_restore_file(
+            &backend,
+            &path,
+            &stash_oid,
+            "a.txt",
+            false,
+            preview.generation,
+            6,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored_a.action, "write");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "stashed-a\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "base-b\n");
+        assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), head_before);
+        assert!(git_out(&root, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_eq!(
+            stash_count(&backend, &path, restored_a.generation, 7)
+                .await
+                .unwrap()
+                .count,
+            1
+        );
+
+        // 恢复储藏中的未跟踪文件 extra.txt（来自 ^3）
+        let restored_extra = stash_restore_file(
+            &backend,
+            &path,
+            &stash_oid,
+            "extra.txt",
+            true,
+            restored_a.generation,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored_extra.action, "write");
+        assert!(restored_extra.untracked);
+        assert_eq!(
+            fs::read_to_string(root.join("extra.txt")).unwrap(),
+            "untracked-body\n"
+        );
+
+        // 恢复储藏中删除的文件 removed.txt（action == delete）
+        let del_preview = stash_restore_file_preview(
+            &backend,
+            &path,
+            &stash_oid,
+            "removed.txt",
+            false,
+            restored_extra.generation,
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_preview.action, "delete");
+        assert!(del_preview.worktree_exists);
+        let restored_del = stash_restore_file(
+            &backend,
+            &path,
+            &stash_oid,
+            "removed.txt",
+            false,
+            del_preview.generation,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored_del.action, "delete");
+        assert!(!root.join("removed.txt").exists());
+
+        // stash_file_diff_with_options 支持自定义 context 与 DiffAlgorithm
+        let sdiff = stash_file_diff_with_options(
+            &backend,
+            &path,
+            &stash_oid,
+            "a.txt",
+            None,
+            false,
+            restored_del.generation,
+            11,
+            0,
+            0,
+            6,
+            false,
+            DiffAlgorithm::Histogram,
+        )
+        .await
+        .unwrap();
+        assert!(sdiff.lines.iter().any(|l| l.text.contains("stashed-a")));
+
+        // 存在进行中的合并操作时拒绝恢复（保留工作区与储藏）
+        fs::write(root.join(".git/MERGE_HEAD"), format!("{head_before}\n")).unwrap();
+        let blocked = stash_restore_file(
+            &backend,
+            &path,
+            &stash_oid,
+            "b.txt",
+            false,
+            sdiff.generation,
+            12,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.code, "git_operation_active");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "base-b\n");
+        fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+
+        // 删除储藏后计数归零
+        let after_del = delete_stash(&backend, &path, &stash_oid, true, sdiff.generation, 13)
+            .await
+            .unwrap();
+        let after_count = stash_count(&backend, &path, after_del.generation, 14)
+            .await
+            .unwrap();
+        assert_eq!(after_count.count, 0);
+    }
+
+    #[tokio::test]
+    async fn multi_branch_history_filters_exact_union_and_rejects_injection_or_overflow() {
+        let fixture = crate::test_support::git_fixture("history-multi-branch");
+        let backend = fixture.backend();
+        let root = fixture.repo("demo");
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&root, &["add", "base.txt"]);
+        git(&root, &["commit", "-m", "base commit"]);
+        let default_branch = git_out(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        git(&root, &["checkout", "-b", "feat-a"]);
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-m", "commit on feat-a"]);
+
+        git(&root, &["checkout", &default_branch]);
+        git(&root, &["checkout", "-b", "feat-b"]);
+        fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(&root, &["add", "b.txt"]);
+        git(&root, &["commit", "-m", "commit on feat-b"]);
+
+        git(&root, &["checkout", &default_branch]);
+        git(&root, &["checkout", "-b", "feat-c"]);
+        fs::write(root.join("c.txt"), "c\n").unwrap();
+        git(&root, &["add", "c.txt"]);
+        git(&root, &["commit", "-m", "commit on feat-c"]);
+
+        // 同时建立一个远程追踪引用，验证远程引用可参与叠加查询
+        let feat_b_oid = git_out(&root, &["rev-parse", "refs/heads/feat-b"]);
+        git(
+            &root,
+            &["update-ref", "refs/remotes/origin/feat-b-remote", &feat_b_oid],
+        );
+
+        let opened = crate::git::ops::open_repository(&backend, root.to_str().unwrap(), 1)
+            .await
+            .unwrap();
+        let path = opened.summary.path.clone();
+
+        let page = history_page_with_options(
+            &backend,
+            &path,
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                branches: vec!["feat-a".to_string(), "origin/feat-b-remote".to_string()],
+                ..HistoryOptions::default()
+            },
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        let summaries: Vec<&str> = page.commits.iter().map(|c| c.summary.as_str()).collect();
+        assert!(summaries.contains(&"base commit"));
+        assert!(summaries.contains(&"commit on feat-a"));
+        assert!(summaries.contains(&"commit on feat-b"));
+        assert!(!summaries.contains(&"commit on feat-c"));
+
+        // 选项注入（- 开头）被明确拦截
+        let inj = history_page_with_options(
+            &backend,
+            &path,
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                branches: vec!["--all".to_string()],
+                ..HistoryOptions::default()
+            },
+            page.generation,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(inj.code, "invalid_branch_scope");
+
+        // 超过 32 个分支被拦截
+        let too_many: Vec<String> = (0..=MAX_HISTORY_SCOPE_BRANCHES)
+            .map(|i| format!("b-{i}"))
+            .collect();
+        let overflow = history_page_with_options(
+            &backend,
+            &path,
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                branches: too_many,
+                ..HistoryOptions::default()
+            },
+            page.generation,
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overflow.code, "invalid_branch_scope");
+
+        // 不存在的分支报错且说明具体无效分支名
+        let missing = history_page_with_options(
+            &backend,
+            &path,
+            &HistoryRequest::default(),
+            &HistoryOptions {
+                branches: vec!["feat-a".to_string(), "no-such-branch".to_string()],
+                ..HistoryOptions::default()
+            },
+            page.generation,
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, "invalid_branch_scope");
+        assert!(missing.message.contains("no-such-branch"));
     }
 }

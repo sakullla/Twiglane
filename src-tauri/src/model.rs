@@ -228,6 +228,33 @@ pub enum DiffLineEnding {
     Cr,
 }
 
+/// R2：受控 Diff 算法枚举（绝不把任意原始字符串传给 Git）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffAlgorithm {
+    #[default]
+    Myers,
+    Histogram,
+    Patience,
+    Minimal,
+}
+
+impl DiffAlgorithm {
+    /// 仅在非默认算法时返回 `--diff-algorithm=<alg>`，保持默认行为与历史版本一致。
+    pub fn as_git_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Myers => None,
+            Self::Histogram => Some("--diff-algorithm=histogram"),
+            Self::Patience => Some("--diff-algorithm=patience"),
+            Self::Minimal => Some("--diff-algorithm=minimal"),
+        }
+    }
+
+    pub fn is_default(self) -> bool {
+        matches!(self, Self::Myers)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffLine {
@@ -863,6 +890,49 @@ pub struct StashApplyResult {
     pub conflict_paths: Vec<String>,
     /// Stash apply never creates a merge that can be aborted.
     pub can_abort_merge: bool,
+    pub note: String,
+    pub snapshot: StatusSnapshot,
+}
+
+/// R4：工作台轻量储藏计数（仅执行 `git stash list`，不扫描工作区）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashCountResult {
+    pub generation: u64,
+    pub count: u32,
+    pub records: Vec<StashRecord>,
+}
+
+/// R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删除原储藏）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashRestoreFilePreview {
+    pub generation: u64,
+    pub stash_oid: String,
+    pub path: String,
+    pub untracked: bool,
+    /// `write`（写入储藏中的文件内容）或 `delete`（储藏相对基线删除了该文件，从工作区移除）。
+    pub action: String,
+    pub worktree_exists: bool,
+    pub worktree_dirty: bool,
+    pub staged_dirty: bool,
+    pub will_overwrite_worktree: bool,
+    pub note: String,
+}
+
+/// R4：储藏单文件恢复到工作区的执行结果（仅写工作区，不删除原储藏，不修改索引与 HEAD）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashRestoreFileResult {
+    pub generation: u64,
+    pub stash_oid: String,
+    pub path: String,
+    pub untracked: bool,
+    /// `write` 或 `delete`。
+    pub action: String,
     pub note: String,
     pub snapshot: StatusSnapshot,
 }
@@ -1988,7 +2058,7 @@ pub struct WorktreeLockResult {
     pub note: String,
 }
 
-/// R7：导出补丁的来源（工作区未提交改动或提交列表）。
+/// R7 / R4：导出补丁的来源（工作区未提交改动、提交列表或储藏记录）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
@@ -2002,9 +2072,12 @@ pub enum PatchExportSource {
     Commits {
         oids: Vec<String>,
     },
+    Stash {
+        oid: String,
+    },
 }
 
-/// R7：导出补丁结果。
+/// R7 / R4：导出补丁结果。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -2013,7 +2086,24 @@ pub struct PatchExportResult {
     pub patch_text: String,
     pub byte_len: u64,
     pub file_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untracked_count: Option<u32>,
     pub note: String,
+}
+
+fn default_autolink_enabled() -> bool {
+    true
+}
+
+/// R5：按仓库配置的提交说明 Issue / Ticket 自动链接规则（仅存于应用 `state.json`，不修改 `.git/config`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutolinkRule {
+    pub id: String,
+    pub pattern: String,
+    pub url_template: String,
+    #[serde(default = "default_autolink_enabled")]
+    pub enabled: bool,
 }
 
 /// R7：应用补丁模式。

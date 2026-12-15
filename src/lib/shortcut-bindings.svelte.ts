@@ -85,6 +85,7 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
   "stage.all": "Alt+A",
   "branch.create": "Alt+N",
   "external.openEditor": "Mod+Shift+E",
+  "history.jumpHead": "Alt+H",
 });
 
 /**
@@ -97,6 +98,7 @@ export const LATE_DEFAULT_COMMAND_IDS: ReadonlySet<string> = new Set([
   "stage.all",
   "branch.create",
   "external.openEditor",
+  "history.jumpHead",
 ]);
 
 const MODIFIER_ONLY_KEYS = new Set([

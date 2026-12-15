@@ -20,6 +20,7 @@ import {
   type RemoteDiffView,
   type RemoteOpenRequest,
   type RemoteOpenResult,
+  type RemoteAgentFeature,
   type RemoteProvision,
   type RemoteCallOp,
   type RemotePatch,
@@ -38,6 +39,7 @@ import { submoduleDiffFromPatch } from "./submodule";
 import { TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT } from "./terminal";
 import { REMOTE_HUNKS_UNSTAGEABLE_REASON } from "./types";
 import type {
+  AutolinkRule,
   BatchDeleteResult,
   BranchState,
   ChangeRequestDraft,
@@ -69,6 +71,7 @@ import type {
   CommitResult,
   CommitTemplateResult,
   DetectedExternalTool,
+  DiffAlgorithm,
   DiffResponse,
   ExternalToolLaunchRequest,
   ExternalToolLaunchResult,
@@ -137,6 +140,9 @@ import type {
   MergePreview,
   MergeSession,
   StashApplyResult,
+  StashCountResult,
+  StashRestoreFilePreview,
+  StashRestoreFileResult,
   StashSaveResult,
   StashState,
   StatusSnapshot,
@@ -220,6 +226,8 @@ export interface HistoryFilters {
   caseSensitive?: boolean;
   firstParent?: boolean;
   noMerges?: boolean;
+  /** R6：多分支叠加范围（本地/远程分支名或完整 ref，上限 32）。 */
+  branches?: string[];
 }
 
 function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: boolean): Record<string, unknown> {
@@ -238,8 +246,14 @@ function historyFilterPayload(filters: HistoryFilters | undefined, fileHistory: 
     if (filters.caseSensitive) payload.caseSensitive = true;
     if (filters.firstParent) payload.firstParent = true;
     if (filters.noMerges) payload.noMerges = true;
+    if (filters.branches && filters.branches.length > 0) payload.branches = filters.branches;
   }
   return payload;
+}
+
+/** 仅在非默认算法（myers）时序列化 diffAlgorithm，避免向旧版远端组件发送冗余字段。 */
+function diffAlgorithmField(diffAlgorithm?: DiffAlgorithm): { diffAlgorithm?: DiffAlgorithm } {
+  return diffAlgorithm && diffAlgorithm !== "myers" ? { diffAlgorithm } : {};
 }
 
 function isDefaultCommitOptions(options?: CommitOptions | null): boolean {
@@ -342,6 +356,8 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   // 标签、配置、忽略规则与放弃备份补强的只读命令；变更日志导出只写应用外的目标文件，不改仓库。
   "tag_verify", "tag_changelog_export", "compare_files_page", "git_config_list_all",
   "ignore_file_read", "ignored_tracked_files", "discard_backups_list",
+  // R4：储藏轻量计数与单文件恢复只读预览。
+  "stash_count", "stash_restore_file_preview",
 ]);
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
@@ -351,7 +367,7 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
   "checkout_commit", "undo_commit", "abort_merge", "reflog_restore", "interactive_rebase_start",
   "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
   "stash_branch", "apply_patch", "worktree_prune",
-  "switch_branch_with_stash", "restore_commit_file",
+  "switch_branch_with_stash", "restore_commit_file", "stash_restore_file",
   "bisect_start", "bisect_mark", "bisect_reset", "clean_untracked",
   // 强制推送标签以 lease 把关远程，恢复放弃备份以内容哈希把关：都按调用时的代次执行，不换代次。
   "tag_push_force", "discard_backup_restore",
@@ -366,7 +382,7 @@ const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
   // SSH 远端补齐的写入：放弃按块/行、恢复并删除、删工作区（带分支）不换代次；新建工作区的起点同 branchCreate 带 start。
   "discardHunks", "discardLines", "stashPop", "worktreeCreate", "worktreeRemoveWithBranches",
   "resetBranch", "stashBranch", "deleteRemoteTag", "worktreePrune", "applyPatch",
-  "branchSwitchWithStash", "restoreCommitFile",
+  "branchSwitchWithStash", "restoreCommitFile", "stashRestoreFile",
   "bisectStart", "bisectMark", "bisectReset", "cleanUntracked",
   "tagPushForce", "discardBackupRestore",
 ]);
@@ -752,6 +768,18 @@ const DEFINITIVE_WRITE_CODES = new Set([
   "lease_rejected",
   "force_rejected",
   "tag_remote_failed",
+  // 单仓库高频体验增强（R2/R4）预写拒绝码：均在修改磁盘/索引前整体拦截，确定未生效。
+  "stash_missing",
+  "stale_patch",
+  "full_file_patch_unsupported",
+  "file_missing",
+  "invalid_oid",
+  "not_text",
+  "truncated_diff",
+  "empty_lines",
+  "empty_hunks",
+  "discard_staged_unsupported",
+  "discard_untracked_unsupported",
 ]);
 
 /**
@@ -773,7 +801,7 @@ function newRemoteDiffCache() {
   };
 }
 
-type RemoteDiffOptions = Pick<RemoteDiffRequest, "head" | "original" | "originalKnown" | "context" | "asText">;
+type RemoteDiffOptions = Pick<RemoteDiffRequest, "head" | "original" | "originalKnown" | "context" | "asText" | "diffAlgorithm">;
 
 interface RemoteRepositorySession {
   key: string;
@@ -1076,7 +1104,16 @@ async function loadRemoteDiffPage(
   // 每次会话或代次变化都会换缓存。行窗口只影响本地切页，不参与协议请求。
   const cache = session.diffs;
   const generation = session.generation;
-  const key = JSON.stringify([view, path, options.head, options.original, options.originalKnown, options.context, options.asText]);
+  const key = JSON.stringify([
+    view,
+    path,
+    options.head,
+    options.original,
+    options.originalKnown,
+    options.context,
+    options.asText,
+    options.diffAlgorithm ?? "myers",
+  ]);
   let entry = cache.entries.get(key);
   if (!entry) {
     let pending = cache.pending.get(key);
@@ -1529,6 +1566,7 @@ const REMOTE_WRITE_OP_LABELS: Partial<Record<string, string>> = {
   gitConfigUnset: "清除 Git 配置",
   branchSwitchWithStash: "临时保存并切换分支",
   restoreCommitFile: "恢复历史文件到工作区",
+  stashRestoreFile: "恢复临时保存中的文件到工作区",
   bisectStart: "开始二分排查",
   bisectMark: "标记二分排查结果",
   bisectReset: "结束并重置二分排查",
@@ -1770,7 +1808,7 @@ export function remoteHasCapability(key: string, capability: string): boolean {
 }
 
 /** 远端仓库是否声明了某项细粒度 feature（非远端仓库恒为 true）。 */
-export function remoteHasFeature(key: string, feature: string): boolean {
+export function remoteHasFeature(key: string, feature: RemoteAgentFeature | (string & {})): boolean {
   if (!isRemoteRepositoryKey(key)) return true;
   const session = remoteSessions.get(key);
   return session ? session.features.includes(feature) : false;
@@ -1967,6 +2005,8 @@ const apiBase = {
     context?: number,
     /** 「按文本查看」：Git 判成二进制的文件也按文本读出，只读、不能按块暂存。 */
     asText?: boolean,
+    /** R2：受控 Diff 算法（缺省或 myers 使用 Git 默认算法）。 */
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("load_diff", {
       path,
@@ -1979,6 +2019,7 @@ const apiBase = {
       limit,
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   diffContextLines: (
     path: string,
@@ -2013,6 +2054,8 @@ const apiBase = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<StatusSnapshot>("stage_hunks", {
       path,
@@ -2023,6 +2066,8 @@ const apiBase = {
       snapshot,
       generation,
       requestId,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /** 逐行暂存 / 取消暂存：参数保持 camelCase，与 Rust 侧 stage_lines 一致。 */
   stageLines: (
@@ -2034,6 +2079,8 @@ const apiBase = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<StatusSnapshot>("stage_lines", {
       path,
@@ -2044,6 +2091,8 @@ const apiBase = {
       snapshot,
       generation,
       requestId,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   discardHunks: (
     path: string,
@@ -2054,6 +2103,8 @@ const apiBase = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<StatusSnapshot>("discard_hunks", {
       path,
@@ -2064,6 +2115,8 @@ const apiBase = {
       snapshot,
       generation,
       requestId,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   discardLines: (
     path: string,
@@ -2074,6 +2127,8 @@ const apiBase = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<StatusSnapshot>("discard_lines", {
       path,
@@ -2084,6 +2139,8 @@ const apiBase = {
       snapshot,
       generation,
       requestId,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /**
    * 提交成功后记录 cliora 审查结果：只有当前来源就是这条路径的工作树时才记录，
@@ -2389,6 +2446,7 @@ const apiBase = {
     /** 上下文行数；不传时后端用 3 行。 */
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("load_task_diff", {
       path,
@@ -2402,6 +2460,7 @@ const apiBase = {
       limit,
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /**
    * 单条任务路径的整文件快照确认：token 绑定 worktree、起点与这条路径的最终净内容。
@@ -2613,6 +2672,7 @@ const apiBase = {
     /** 上下文行数；不传时后端用 3 行。「查看完整文件」传 FULL_FILE_CONTEXT。 */
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("commit_file_diff", {
       path,
@@ -2625,6 +2685,7 @@ const apiBase = {
       limit,
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /**
    * 任意两个提交之间某个文件的差异（合并预览：共同祖先 → 来源顶端；历史多选：最早所选之前 → 最新所选）。
@@ -2641,6 +2702,7 @@ const apiBase = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("compare_file_diff", {
       path,
@@ -2653,6 +2715,7 @@ const apiBase = {
       limit,
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /**
    * 两点之间的净文件清单：历史多选时只看这批提交合起来的最终结果。
@@ -2800,6 +2863,9 @@ const apiBase = {
     original: string | null = null,
     offset = 0,
     limit = 0,
+    context?: number,
+    asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("stash_file_diff", {
       path,
@@ -2811,6 +2877,46 @@ const apiBase = {
       requestId,
       offset,
       limit,
+      ...(context === undefined ? {} : { context }),
+      ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
+    }),
+  /** R4：工作台轻量储藏计数（只执行 `git stash list`，不扫描工作区）。 */
+  stashCount: (path: string, generation: number, requestId: number) =>
+    invoke<StashCountResult>("stash_count", { path, generation, requestId }),
+  /** R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删除原储藏）。 */
+  stashRestoreFilePreview: (
+    path: string,
+    oid: string,
+    relative: string,
+    untracked: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<StashRestoreFilePreview>("stash_restore_file_preview", {
+      path,
+      oid,
+      relative,
+      untracked,
+      generation,
+      requestId,
+    }),
+  /** R4：储藏单文件恢复到工作区（写锁内核验进行中操作与冲突，保留原储藏，不修改索引与 HEAD）。 */
+  stashRestoreFile: (
+    path: string,
+    oid: string,
+    relative: string,
+    untracked: boolean,
+    generation: number,
+    requestId: number,
+  ) =>
+    invoke<StashRestoreFileResult>("stash_restore_file", {
+      path,
+      oid,
+      relative,
+      untracked,
+      generation,
+      requestId,
     }),
   deleteStash: (path: string, oid: string, confirm: boolean, generation: number, requestId: number) =>
     invoke<StashState>("delete_stash", { path, oid, confirm, generation, requestId }),
@@ -3351,6 +3457,7 @@ const apiBase = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ) =>
     invoke<DiffResponse>("commit_worktree_file_diff", {
       path,
@@ -3362,6 +3469,7 @@ const apiBase = {
       limit,
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     }),
   /** R3：只读读取当前仓库 Git Bisect 状态（自动接管外部终端启动的 bisect）。 */
   bisectState: (path: string, generation: number, requestId: number) =>
@@ -3593,6 +3701,12 @@ const apiBase = {
   /** R7：校验并持久化本机自定义全局快捷键映射。 */
   setKeybindings: (keybindings: KeybindingOverrides) =>
     invoke<KeybindingOverrides>("set_keybindings", { keybindings }),
+  /** R2：持久化全局 Diff 算法偏好到 `state.json`。 */
+  setDiffAlgorithm: (diffAlgorithm: DiffAlgorithm) =>
+    invoke<void>("set_diff_algorithm", { diffAlgorithm }),
+  /** R5：按仓库键保存提交说明自动链接规则到 `state.json`（不触碰 `.git/config`）。 */
+  setRepoAutolinks: (repoKey: string, rules: AutolinkRule[]) =>
+    invoke<AutolinkRule[]>("set_repo_autolinks", { repoKey, rules }),
   /** R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。 */
   takeCliLaunch: () => invoke<CliLaunchRequest | null>("take_cli_launch"),
 };
@@ -4276,6 +4390,10 @@ const remoteOverrides: Record<string, unknown> = {
     const settings = await apiBase.getSettings();
     return { ...settings, recent: recentWithRemote(settings.recent, settings.remoteRecent) };
   },
+  /** R5：自动链接规则仅存本机 `state.json`（按仓库键分区，含 `ssh://` 远端键），绝不走远端 Git。 */
+  setRepoAutolinks(repoKey: string, rules: AutolinkRule[]): Promise<AutolinkRule[]> {
+    return apiBase.setRepoAutolinks(repoKey, rules);
+  },
   async ignorePath(path: string, pattern: string, local: boolean, generation: number, requestId: number): Promise<IgnoreOutcome> {
     if (!isRemoteRepositoryKey(path)) return apiBase.ignorePath(path, pattern, local, generation, requestId);
     const session = remoteBridgeSession(path, generation);
@@ -4584,15 +4702,16 @@ const remoteOverrides: Record<string, unknown> = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.loadTaskDiff(path, baseline, head, relative, generation, requestId, original ?? null, offset, limit, context, asText);
+      return apiBase.loadTaskDiff(path, baseline, head, relative, generation, requestId, original ?? null, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     if (baseline !== session.baseline) throw remoteError("invalid_baseline", "这次审查的任务起点已变化。");
     return loadRemoteDiffPage(session, relative, "task", {
       head, original: original || undefined, originalKnown: original === undefined || original === "" ? undefined : true,
-      context, asText,
+      context, asText, ...diffAlgorithmField(diffAlgorithm),
     }, offset, limit);
   },
 
@@ -4618,9 +4737,10 @@ const remoteOverrides: Record<string, unknown> = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.loadDiff(path, relative, staged, generation, requestId, original, offset, limit, context, asText);
+      return apiBase.loadDiff(path, relative, staged, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteSession(path);
     if (session.disconnected) {
@@ -4630,7 +4750,7 @@ const remoteOverrides: Record<string, unknown> = {
       throw remoteError("stale", "远端仓库已有变化，请刷新后重试。", session.generation);
     }
     return loadRemoteDiffPage(session, relative, staged ? "staged" : "unstaged", {
-      original: original || undefined, context, asText,
+      original: original || undefined, context, asText, ...diffAlgorithmField(diffAlgorithm),
     }, offset, limit);
   },
 
@@ -4833,9 +4953,10 @@ const remoteOverrides: Record<string, unknown> = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.commitFileDiff(path, oid, parent, relative, generation, requestId, offset, limit, context, asText);
+      return apiBase.commitFileDiff(path, oid, parent, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(session, "commitDiff", {
@@ -4846,6 +4967,7 @@ const remoteOverrides: Record<string, unknown> = {
       ...(limit > 0 ? { limit } : {}),
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     });
     return { ...bridgeField<DiffResponse>(result, "diff"), generation: session.generation };
   },
@@ -4874,9 +4996,10 @@ const remoteOverrides: Record<string, unknown> = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.compareFileDiff(path, base, head, relative, generation, requestId, offset, limit, context, asText);
+      return apiBase.compareFileDiff(path, base, head, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(session, "compareFileDiff", {
@@ -4887,6 +5010,7 @@ const remoteOverrides: Record<string, unknown> = {
       ...(limit > 0 ? { limit } : {}),
       ...(context === undefined ? {} : { context }),
       ...(asText ? { asText } : {}),
+      ...diffAlgorithmField(diffAlgorithm),
     });
     return { ...bridgeField<DiffResponse>(result, "compareFileDiff"), generation: session.generation };
   },
@@ -5456,17 +5580,70 @@ const remoteOverrides: Record<string, unknown> = {
     original: string | null = null,
     offset = 0,
     limit = 0,
+    context?: number,
+    asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stashFileDiff(path, oid, relative, untracked, generation, requestId, original, offset, limit);
+      return apiBase.stashFileDiff(path, oid, relative, untracked, generation, requestId, original, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const fields: BridgePayload = { oid, path: relative, untracked };
     if (original) fields.original = original;
     if (offset) fields.offset = offset;
     if (limit) fields.limit = limit;
+    if (context !== undefined) fields.context = context;
+    if (asText) fields.asText = true;
+    Object.assign(fields, diffAlgorithmField(diffAlgorithm));
     const result = await remoteBridgeRead(session, "stashFileDiff", fields);
     return { ...bridgeField<DiffResponse>(result, "diff"), generation: session.generation };
+  },
+
+  async stashCount(path: string, generation: number, requestId: number): Promise<StashCountResult> {
+    if (!isRemoteRepositoryKey(path)) return apiBase.stashCount(path, generation, requestId);
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(session, "stashCount", {}, requestId);
+    return { ...bridgeField<StashCountResult>(result, "stashCount"), generation: session.generation };
+  },
+
+  async stashRestoreFilePreview(
+    path: string,
+    oid: string,
+    relative: string,
+    untracked: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<StashRestoreFilePreview> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.stashRestoreFilePreview(path, oid, relative, untracked, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    const result = await remoteBridgeRead(
+      session,
+      "stashRestoreFilePreview",
+      { oid, path: relative, untracked },
+      requestId,
+    );
+    return { ...bridgeField<StashRestoreFilePreview>(result, "preview"), generation: session.generation };
+  },
+
+  async stashRestoreFile(
+    path: string,
+    oid: string,
+    relative: string,
+    untracked: boolean,
+    generation: number,
+    requestId: number,
+  ): Promise<StashRestoreFileResult> {
+    if (!isRemoteRepositoryKey(path)) {
+      return apiBase.stashRestoreFile(path, oid, relative, untracked, generation, requestId);
+    }
+    const session = remoteBridgeSession(path, generation);
+    return remoteGitResult(session, generation, "stashRestoreFile", "restore", {
+      oid,
+      path: relative,
+      untracked,
+    });
   },
 
   async deleteStash(
@@ -5758,13 +5935,17 @@ const remoteOverrides: Record<string, unknown> = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stageHunks(path, relative, staged, hunks, snapshot, generation, requestId, original);
+      return apiBase.stageHunks(path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "patch", {
       path: relative, original, staged, snapshot, hunks,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }), session.generation);
   },
 
@@ -5777,13 +5958,17 @@ const remoteOverrides: Record<string, unknown> = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.stageLines(path, relative, staged, lines, snapshot, generation, requestId, original);
+      return apiBase.stageLines(path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "patch", {
       path: relative, original, staged, snapshot, lines,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }), session.generation);
   },
 
@@ -5814,14 +5999,18 @@ const remoteOverrides: Record<string, unknown> = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.discardHunks(path, relative, staged, hunks, snapshot, generation, requestId, original);
+      return apiBase.discardHunks(path, relative, staged, hunks, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     // 与 patch 同一份快照令牌：差异读取后文件又变了，远端整体拒绝，不放弃任何内容。
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "discardHunks", {
       path: relative, original, staged, snapshot, hunks,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }), session.generation);
   },
 
@@ -5834,13 +6023,17 @@ const remoteOverrides: Record<string, unknown> = {
     generation: number,
     requestId: number,
     original: string | null = null,
+    context?: number,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<StatusSnapshot> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.discardLines(path, relative, staged, lines, snapshot, generation, requestId, original);
+      return apiBase.discardLines(path, relative, staged, lines, snapshot, generation, requestId, original, context, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     return remoteStatus(await remoteBridgeWrite(session, generation, "discardLines", {
       path: relative, original, staged, snapshot, lines,
+      ...(context === undefined ? {} : { context }),
+      ...diffAlgorithmField(diffAlgorithm),
     }), session.generation);
   },
 
@@ -6199,9 +6392,10 @@ const remoteOverrides: Record<string, unknown> = {
     limit = 0,
     context?: number,
     asText?: boolean,
+    diffAlgorithm?: DiffAlgorithm,
   ): Promise<DiffResponse> {
     if (!isRemoteRepositoryKey(path)) {
-      return apiBase.commitWorktreeFileDiff(path, commitOid, relative, generation, requestId, offset, limit, context, asText);
+      return apiBase.commitWorktreeFileDiff(path, commitOid, relative, generation, requestId, offset, limit, context, asText, diffAlgorithm);
     }
     const session = remoteBridgeSession(path, generation);
     const result = await remoteBridgeRead(
@@ -6214,6 +6408,7 @@ const remoteOverrides: Record<string, unknown> = {
         ...(limit > 0 ? { limit } : {}),
         ...(context === undefined ? {} : { context }),
         ...(asText ? { asText } : {}),
+        ...diffAlgorithmField(diffAlgorithm),
       },
       requestId,
     );

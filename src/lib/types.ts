@@ -233,6 +233,12 @@ export interface StatusSnapshot {
   credentialNote?: string | null;
 }
 
+/** R2：受控 Diff 算法枚举（绝不把任意原始字符串传给 Git）。 */
+export type DiffAlgorithm = "myers" | "histogram" | "patience" | "minimal";
+
+/** R2：差异上下文行数可选档位（默认 3）。 */
+export type DiffContextLines = 1 | 3 | 6 | 15;
+
 export interface DiffLine {
   kind: "add" | "del" | "context" | "hunk" | "meta" | "nonewline" | string;
   text: string;
@@ -847,6 +853,10 @@ export interface SettingsDto {
   externalTools?: ExternalToolsConfig;
   /** R7：持久化于 `state.json` 的自定义快捷键覆盖表；旧响应缺省时按全默认处理。 */
   keybindings?: KeybindingOverrides;
+  /** R2：持久化于 `state.json` 的全局 Diff 算法偏好；旧响应缺省时按 myers 处理。 */
+  diffAlgorithm?: DiffAlgorithm;
+  /** R5：按仓库键存储于 `state.json` 的提交说明自动链接规则表；旧响应缺省时按空对象处理。 */
+  autolinks?: Record<string, AutolinkRule[]>;
 }
 
 /** 多远程时的候选：用户显式选择前不会向任何实例发起平台请求。 */
@@ -1178,6 +1188,9 @@ export interface HistoryPage {
   head: string | null;
 }
 
+/** R6：历史多分支叠加筛选的分支数量上限（与后端 `MAX_HISTORY_SCOPE_BRANCHES` 一致）。 */
+export const MAX_HISTORY_SCOPE_BRANCHES = 32;
+
 /** 两点之间的净文件清单：base 为 null 表示与空树比较。 */
 export interface CompareFiles {
   generation: number;
@@ -1384,6 +1397,41 @@ export interface StashApplyResult {
   conflicted: boolean;
   conflictPaths: string[];
   canAbortMerge: boolean;
+  note: string;
+  snapshot: StatusSnapshot;
+}
+
+/** R4：工作台轻量储藏计数（仅执行 `git stash list`，不扫描工作区）。 */
+export interface StashCountResult {
+  generation: number;
+  count: number;
+  records: StashRecord[];
+}
+
+/** R4：储藏单文件恢复到工作区的实际动作：`write`（写入文件内容）或 `delete`（移除工作区文件）。 */
+export type StashRestoreFileAction = "write" | "delete";
+
+/** R4：储藏单文件恢复到工作区的只读预览（不写磁盘、索引或 HEAD，不删除原储藏）。 */
+export interface StashRestoreFilePreview {
+  generation: number;
+  stashOid: string;
+  path: string;
+  untracked: boolean;
+  action: StashRestoreFileAction;
+  worktreeExists: boolean;
+  worktreeDirty: boolean;
+  stagedDirty: boolean;
+  willOverwriteWorktree: boolean;
+  note: string;
+}
+
+/** R4：储藏单文件恢复到工作区的执行结果（仅写工作区，不删除原储藏，不修改索引与 HEAD）。 */
+export interface StashRestoreFileResult {
+  generation: number;
+  stashOid: string;
+  path: string;
+  untracked: boolean;
+  action: StashRestoreFileAction;
   note: string;
   snapshot: StatusSnapshot;
 }
@@ -2033,18 +2081,29 @@ export interface WorktreeLockResult {
   note: string;
 }
 
-/** R7：导出补丁的来源（工作区未提交改动或提交列表）。 */
+/** R7 / R4：导出补丁的来源（工作区未提交改动、提交列表或储藏记录）。 */
 export type PatchExportSource =
   | { kind: "worktree"; paths?: string[]; stagedOnly?: boolean }
-  | { kind: "commits"; oids: string[] };
+  | { kind: "commits"; oids: string[] }
+  | { kind: "stash"; oid: string };
 
-/** R7：导出补丁结果。 */
+/** R7 / R4：导出补丁结果。 */
 export interface PatchExportResult {
   generation: number;
   patchText: string;
   byteLen: number;
   fileCount: number;
+  /** R4：储藏来源导出时包含的未跟踪新文件数量；非储藏来源或旧后端缺省。 */
+  untrackedCount?: number;
   note: string;
+}
+
+/** R5：按仓库配置的提交说明 Issue / Ticket 自动链接规则（仅存于应用 `state.json`，不修改 `.git/config`）。 */
+export interface AutolinkRule {
+  id: string;
+  pattern: string;
+  urlTemplate: string;
+  enabled: boolean;
 }
 
 /** R7：应用补丁模式。 */

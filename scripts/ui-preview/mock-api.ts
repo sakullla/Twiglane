@@ -2,10 +2,12 @@ import { captureClioraReview, recordClioraCommit, type ClioraReviewSource, type 
 import type { Projects, WorkspacePreview, WorkspaceManifest, WorkspaceCandidate } from "../../src/lib/workspaces";
 // 仅用于浏览器里预览界面（npm run preview:ui）。不会进入 Tauri 构建，也不代表真实 Git 行为。
 import type {
+  AutolinkRule,
   BisectState,
   ChangelogOptions,
   ChangelogProgress,
   ChangelogTarget,
+  DiffAlgorithm,
   DiscardBackup,
   IdentityProfilesState,
   IgnoreFileKind,
@@ -22,6 +24,7 @@ import type {
   HistoryMenuMode,
   KeybindingOverrides,
   OpenedRepository,
+  PatchExportSource,
   PreviewSources,
   RestoreCommitFileMode,
   StatusSnapshot,
@@ -561,6 +564,14 @@ let stashRecords: Array<{ oid: string; message: string; committedAt: number; par
 ];
 
 let mockKeybindings: KeybindingOverrides = {};
+let mockDiffAlgorithm: DiffAlgorithm = "myers";
+let mockAutolinks: Record<string, AutolinkRule[]> = previewParams.get("autolinks") === "1"
+  ? {
+      "C:/Users/dev/project/twiglane": [
+        { id: "gh-issue", pattern: "#", urlTemplate: "https://github.com/sakullla/twiglane/issues/{num}", enabled: true },
+      ],
+    }
+  : {};
 let mockCliLaunch: CliLaunchRequest | null = previewParams.get("cli")
   ? { kind: "openPath", path: previewParams.get("cli")! }
   : null;
@@ -1013,6 +1024,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       terminal: { profile: null, fontSize: 13 },
       externalTools: structuredClone(mockExternalTools),
       keybindings: { ...mockKeybindings },
+      diffAlgorithm: mockDiffAlgorithm,
+      autolinks: structuredClone(mockAutolinks),
       changeRequestsEnabled,
       tagsView,
       tagSort,
@@ -1169,7 +1182,19 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     return ok(undefined, 0);
   },
   refreshStatus: () => ok(snapshot()),
-  loadDiff: (_repo: string, path: string, staged: boolean, _generation: number, _request: number, _original: string | null, offset = 0) => {
+  loadDiff: (
+    _repo: string,
+    path: string,
+    staged: boolean,
+    _generation: number,
+    _request: number,
+    _original: string | null,
+    offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => {
     const result = withHeaders(diffFor(path, staged));
     // Markdown 差异带上前后版本来源，界面才有「阅读文档」入口；重命名用旧路径读改动前。
     const document = markdownSides(_repo, path, _original || path, staged);
@@ -1476,7 +1501,14 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     generation += 1;
     return ok({ generation, tags: mockTags.map((item) => ({ ...item })), snapshot: snapshot() });
   },
-  historyPage: (_repo: string, query: string, offset: number, _generation?: number, _requestId?: number, filters?: { scope?: string; author?: string; path?: string }) => {
+  historyPage: (
+    _repo: string,
+    query: string,
+    offset: number,
+    _generation?: number,
+    _requestId?: number,
+    filters?: { scope?: string; author?: string; path?: string; branches?: string[] },
+  ) => {
     const needle = query.trim().toLowerCase();
     const author = filters?.author?.trim().toLowerCase() ?? "";
     // 任务范围 range:<起点>：只列起点之后到 HEAD 的提交（mock 里是线性的前几条）。
@@ -1488,6 +1520,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       const who = !author || item.authorName.toLowerCase().includes(author);
       return text && who;
     });
+    const activeBranches = filters?.branches && filters.branches.length > 0 ? [...filters.branches] : ["main"];
     return ok({
       generation,
       query,
@@ -1496,8 +1529,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       hasMore: false,
       state: matched.length ? "ok" : "no_match",
       commits: matched,
-      scope: filters?.scope ?? "current",
-      branches: ["main"],
+      scope: filters?.branches && filters.branches.length > 0 ? "branches" : (filters?.scope ?? "current"),
+      branches: activeBranches,
       head: "main",
     });
   },
@@ -1552,7 +1585,19 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     ];
     return ok({ generation, oid, branches: list, total: list.length, current: branch.name }, 350);
   },
-  compareFileDiff: (_repo: string, _base: string, _head: string, path: string) => ok(withHeaders(diffFor(path, false)), 200),
+  compareFileDiff: (
+    _repo: string,
+    _base: string,
+    _head: string,
+    path: string,
+    _generation?: number,
+    _requestId?: number,
+    _offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => ok(withHeaders(diffFor(path, false)), 200),
   /** 多选提交的最终结果：两点之间的净文件清单（mock 固定一份，含改名与删除）。 */
   compareFiles: (_repo: string, base: string | null, head: string) => previewParams.get("history") === "compare-error"
     ? Promise.reject({ code: "history_failed", message: "无法读取提交中的文件： git 命令返回非零状态。" })
@@ -1791,7 +1836,20 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       message: empty ? "起点之后没有任何提交，也没有净改动。" : "任务范围包含 4 个提交，工作区还有未提交改动；任务范围与本次提交范围是两件事。",
     }, 260);
   },
-  loadTaskDiff: (_repo: string, _baseline: string, _head: string, path: string, _generation: number, _request: number, _original: string | null, offset = 0) => {
+  loadTaskDiff: (
+    _repo: string,
+    _baseline: string,
+    _head: string,
+    path: string,
+    _generation: number,
+    _request: number,
+    _original: string | null,
+    offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => {
     const diff = withHeaders(path.startsWith("docs/flow/") ? addedDiff(path) : diffFor(path, false));
     // ?task=long 模拟远端读取的慢响应：块先以读取占位出现，再撑开到真实高度。
     return ok(offset > 0 ? { ...diff, offset, lines: [], hunks: [] } : diff, previewParams.get("task") === "long" ? 900 : 120);
@@ -1810,7 +1868,19 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     truncated: false,
     message: "",
   }, 60),
-  commitFileDiff: (_repo: string, _oid: string, _parent: string, path: string) => {
+  commitFileDiff: (
+    _repo: string,
+    _oid: string,
+    _parent: string,
+    path: string,
+    _generation?: number,
+    _requestId?: number,
+    _offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => {
     const base = withHeaders(diffFor(path, false));
     // 提交差异同样给出两个固定提交的来源：改动前是父提交，改动后是这次提交。
     const document = markdownSides(_repo, path, path, false, _parent);
@@ -2069,7 +2139,20 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       ],
     });
   },
-  stashFileDiff: (_repo: string, _oid: string, path: string, untracked: boolean) => {
+  stashFileDiff: (
+    _repo: string,
+    _oid: string,
+    path: string,
+    untracked: boolean,
+    _generation?: number,
+    _requestId?: number,
+    _original: string | null = null,
+    _offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => {
     if (untracked) {
       const content = ["<script lang=\"ts\">", "  export let title = \"草稿\";", "</script>", "<p>{title}</p>"];
       const diffLines: DiffLine[] = [
@@ -2095,6 +2178,47 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       });
     }
     return ok(withHeaders(diffFor(path, false)));
+  },
+  stashCount: () =>
+    ok({
+      generation,
+      count: stashRecords.length,
+      records: stashRecords.map((item) => ({ ...item })),
+    }, 30),
+  stashRestoreFilePreview: (_repo: string, oid: string, relative: string, untracked: boolean) => {
+    const existing = files.find((item) => item.path === relative);
+    const worktreeDirty = Boolean(existing && (existing.unstaged !== "none" || existing.untracked));
+    const stagedDirty = Boolean(existing && existing.staged !== "none");
+    const worktreeExists = Boolean(existing) || !relative.includes("deleted");
+    return ok({
+      generation,
+      stashOid: oid,
+      path: relative,
+      untracked,
+      action: "write" as const,
+      worktreeExists,
+      worktreeDirty,
+      stagedDirty,
+      willOverwriteWorktree: worktreeExists,
+      note: worktreeExists
+        ? `将从临时保存恢复 ${relative} 并覆盖工作区当前内容（保留原临时保存，不修改暂存区与 HEAD）。`
+        : `将从临时保存写出 ${relative} 到工作区（保留原临时保存，不修改暂存区与 HEAD）。`,
+    }, 60);
+  },
+  stashRestoreFile: (_repo: string, oid: string, relative: string, untracked: boolean) => {
+    generation += 1;
+    if (!files.some((item) => item.path === relative)) {
+      files = [...files, file(relative, "none", untracked ? "none" : "modified", { untracked })];
+    }
+    return ok({
+      generation,
+      stashOid: oid,
+      path: relative,
+      untracked,
+      action: "write" as const,
+      note: `已将 ${relative} 从临时保存恢复到工作区，原临时保存记录保留。`,
+      snapshot: snapshot(),
+    }, 120);
   },
   deleteStash: (_repo: string, oid: string) => {
     stashRecords = stashRecords.filter((item) => item.oid !== oid);
@@ -2627,14 +2751,29 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     generation += 1;
     return ok({ generation, path: targetPath, locked: false, reason: null, note: "已解锁工作区。" }, 120);
   },
-  exportPatch: () =>
-    ok({
+  exportPatch: (_path?: string, source?: PatchExportSource) => {
+    if (source?.kind === "stash") {
+      const patchText =
+        "diff --git a/src/App.svelte b/src/App.svelte\n--- a/src/App.svelte\n+++ b/src/App.svelte\n@@ -1 +1 @@\n-old\n+new\n"
+        + "diff --git a/src/lib/components/ScratchNote.svelte b/src/lib/components/ScratchNote.svelte\nnew file mode 100644\n--- /dev/null\n+++ b/src/lib/components/ScratchNote.svelte\n@@ -0,0 +1 @@\n+<p>草稿</p>\n";
+      const byteLen = new TextEncoder().encode(patchText).length;
+      return ok({
+        generation,
+        patchText,
+        byteLen,
+        fileCount: 2,
+        untrackedCount: 1,
+        note: `已生成临时保存补丁（共 2 个文件，含 1 个未跟踪新文件，${byteLen} 字节）。`,
+      }, 140);
+    }
+    return ok({
       generation,
       patchText: "diff --git a/src/App.svelte b/src/App.svelte\n--- a/src/App.svelte\n+++ b/src/App.svelte\n@@ -1 +1 @@\n-old\n+new\n",
       byteLen: 112,
       fileCount: 1,
       note: "已导出 1 个文件的补丁。",
-    }, 140),
+    }, 140);
+  },
   readPatchFile: (filePath: string) =>
     ok({
       path: filePath,
@@ -2807,7 +2946,18 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       snapshot: snapshot(),
     }, 140);
   },
-  commitWorktreeFileDiff: (repo: string, commitOid: string, relative: string) => {
+  commitWorktreeFileDiff: (
+    repo: string,
+    commitOid: string,
+    relative: string,
+    _generation?: number,
+    _requestId?: number,
+    _offset = 0,
+    _limit = 0,
+    _context?: number,
+    _asText?: boolean,
+    _diffAlgorithm?: DiffAlgorithm,
+  ) => {
     const base = withHeaders(diffFor(relative, false));
     base.preview = {
       repository: repo,
@@ -3054,6 +3204,19 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   setKeybindings: (keybindings: KeybindingOverrides) => {
     mockKeybindings = { ...keybindings };
     return ok({ ...mockKeybindings }, 40);
+  },
+  setDiffAlgorithm: (diffAlgorithm: DiffAlgorithm) => {
+    mockDiffAlgorithm = diffAlgorithm;
+    return ok(undefined, 20);
+  },
+  setRepoAutolinks: (repoKey: string, rules: AutolinkRule[]) => {
+    const next = rules.map((rule) => ({ ...rule }));
+    if (next.length === 0) {
+      delete mockAutolinks[repoKey];
+    } else {
+      mockAutolinks[repoKey] = next;
+    }
+    return ok(next, 30);
   },
   takeCliLaunch: () => {
     const current = mockCliLaunch;

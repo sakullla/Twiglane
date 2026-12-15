@@ -9,13 +9,22 @@
  * 这些偏好只决定「怎么显示与过滤」。
  */
 
+import type { DiffContextLines } from "./types";
+
+export type { DiffContextLines };
+
 const STORAGE_KEY = "twiglane.diffPrefs";
 /** 存储格式版本：2 起默认忽略换行符差异。旧版本里的 "none" 只是当时的默认值，读取时迁到新默认。 */
 const STORAGE_VERSION = 2;
 
 export type WhitespaceIgnoreMode = "none" | "eol" | "trailing" | "change" | "all";
 
+/** 差异上下文行数可选档位（默认 3）。 */
+export const DIFF_CONTEXT_CHOICES: readonly DiffContextLines[] = [1, 3, 6, 15] as const;
+export const DEFAULT_CONTEXT_LINES: DiffContextLines = 3;
+
 const VALID_MODES = new Set<WhitespaceIgnoreMode>(["none", "eol", "trailing", "change", "all"]);
+const VALID_CONTEXT_LINES = new Set<number>(DIFF_CONTEXT_CHOICES);
 
 interface Stored {
   /** 把空格、制表符、换行符与不可见字符画成可见标记。 */
@@ -28,6 +37,8 @@ interface Stored {
   ignoreBlankLines: boolean;
   /** 忽略仅大小写变化的改动块。 */
   ignoreCase: boolean;
+  /** 差异上下文行数（1 / 3 / 6 / 15，默认 3）。 */
+  contextLines: DiffContextLines;
 }
 
 /**
@@ -40,6 +51,7 @@ const DEFAULTS: Stored = {
   whitespaceMode: "eol",
   ignoreBlankLines: false,
   ignoreCase: false,
+  contextLines: DEFAULT_CONTEXT_LINES,
 };
 
 /** 解析本机存下的值：缺字段、类型不对或整段坏掉都退回默认，不让一条脏数据卡住差异视图。 */
@@ -56,12 +68,17 @@ export function parseStoredDiffPrefs(raw: string | null | undefined): Stored {
           ? "all"
           : DEFAULTS.whitespaceMode;
     if (!current && mode === "none") mode = DEFAULTS.whitespaceMode;
+    const contextLines: DiffContextLines =
+      typeof parsed.contextLines === "number" && VALID_CONTEXT_LINES.has(parsed.contextLines)
+        ? (parsed.contextLines as DiffContextLines)
+        : DEFAULTS.contextLines;
     return {
       showWhitespace: parsed.showWhitespace === true,
       hideWhitespaceOnly: mode === "all",
       whitespaceMode: mode,
       ignoreBlankLines: parsed.ignoreBlankLines === true,
       ignoreCase: parsed.ignoreCase === true,
+      contextLines,
     };
   } catch {
     return { ...DEFAULTS };
@@ -92,6 +109,7 @@ function save() {
         whitespaceMode: diffPrefs.whitespaceMode,
         ignoreBlankLines: diffPrefs.ignoreBlankLines,
         ignoreCase: diffPrefs.ignoreCase,
+        contextLines: diffPrefs.contextLines,
       }),
     );
   } catch {
@@ -126,6 +144,12 @@ export function setIgnoreCase(next: boolean): void {
   save();
 }
 
+export function setContextLines(next: DiffContextLines): void {
+  if (!VALID_CONTEXT_LINES.has(next)) return;
+  diffPrefs.contextLines = next;
+  save();
+}
+
 export function toggleShowWhitespace(): void {
   setShowWhitespace(!diffPrefs.showWhitespace);
 }
@@ -146,12 +170,13 @@ export function toggleIgnoreCase(): void {
   setIgnoreCase(!diffPrefs.ignoreCase);
 }
 
-/** 比对规则恢复默认（保留显示空白字符偏好）。 */
+/** 比对规则与上下文行数恢复默认（保留显示空白字符偏好）。 */
 export function clearDiffFilterRules(): void {
   diffPrefs.whitespaceMode = DEFAULTS.whitespaceMode;
   diffPrefs.hideWhitespaceOnly = DEFAULTS.whitespaceMode === "all";
   diffPrefs.ignoreBlankLines = DEFAULTS.ignoreBlankLines;
   diffPrefs.ignoreCase = DEFAULTS.ignoreCase;
+  diffPrefs.contextLines = DEFAULTS.contextLines;
   save();
 }
 
@@ -169,11 +194,14 @@ export function hasActiveDiffFilters(prefs: Pick<Stored, "whitespaceMode" | "ign
   return prefs.whitespaceMode !== "none" || prefs.ignoreBlankLines || prefs.ignoreCase;
 }
 
-/** 比对规则是否偏离默认：只有偏离时才在工具条上提示，默认状态不打扰。 */
-export function hasCustomDiffFilters(prefs: Pick<Stored, "whitespaceMode" | "ignoreBlankLines" | "ignoreCase"> = diffPrefs): boolean {
+/** 比对规则或上下文行数是否偏离默认：只有偏离时才在工具条上提示，默认状态不打扰。 */
+export function hasCustomDiffFilters(
+  prefs: Pick<Stored, "whitespaceMode" | "ignoreBlankLines" | "ignoreCase"> & { contextLines?: DiffContextLines } = diffPrefs,
+): boolean {
   return prefs.whitespaceMode !== DEFAULTS.whitespaceMode
     || prefs.ignoreBlankLines !== DEFAULTS.ignoreBlankLines
-    || prefs.ignoreCase !== DEFAULTS.ignoreCase;
+    || prefs.ignoreCase !== DEFAULTS.ignoreCase
+    || (prefs.contextLines !== undefined && prefs.contextLines !== DEFAULTS.contextLines);
 }
 
 /** 测试用：恢复默认偏好。 */
@@ -183,5 +211,6 @@ export function resetDiffPrefs(): void {
   diffPrefs.whitespaceMode = DEFAULTS.whitespaceMode;
   diffPrefs.ignoreBlankLines = DEFAULTS.ignoreBlankLines;
   diffPrefs.ignoreCase = DEFAULTS.ignoreCase;
+  diffPrefs.contextLines = DEFAULTS.contextLines;
   save();
 }

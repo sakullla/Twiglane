@@ -120,6 +120,8 @@ export interface CommandState {
   blame?: { open: boolean; reason: string | null } | null;
   /** 文件视图的本次会话返回/前进：其它视图为 null。 */
   fileHistory?: { backReason: string | null; forwardReason: string | null } | null;
+  /** R6：当前仓库是否尚无任何提交（空仓库 / unborn HEAD）；缺省按已有提交处理。 */
+  unbornHead?: boolean;
 }
 
 export interface CommandSpec {
@@ -429,6 +431,14 @@ const VIEW_COMMANDS: CommandSpec[] = [
     hint: "回到本次会话下一个打开的文件",
     available: (state) => Boolean(state.fileHistory) && !state.fileHistory?.forwardReason,
     reason: (state) => state.fileHistory?.forwardReason ?? "文件视图里才有打开历史",
+  },
+  {
+    id: "history.jumpHead",
+    group: "视图",
+    title: "定位到 HEAD",
+    hint: "在提交历史中定位并选中当前 HEAD 提交",
+    available: (state) => hasRepo(state) && state.unbornHead !== true,
+    reason: (state) => (!state.hasRepo ? "先打开一个仓库" : "当前仓库还没有提交"),
   },
 ];
 
@@ -1031,6 +1041,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "file.blame": "blame annotate 追溯 作者 谁改的",
   "file.back": "back",
   "file.forward": "forward",
+  "history.jumpHead": "head jump locate history current commit 定位 当前提交 历史 跳转",
   "task.scope": "scope staged 暂存范围",
   "stage.all": "stage add 全部添加",
   "unstage.all": "unstage reset 撤出暂存",

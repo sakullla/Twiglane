@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DIFF_CONTEXT_CHOICES,
   clearDiffFilterRules,
   diffPrefs,
+  hasCustomDiffFilters,
   parseStoredDiffPrefs,
   resetDiffPrefs,
+  setContextLines,
   setHideWhitespaceOnly,
   setIgnoreBlankLines,
   setIgnoreCase,
@@ -27,6 +30,7 @@ const DEFAULT_PREFS = {
   whitespaceMode: "eol",
   ignoreBlankLines: false,
   ignoreCase: false,
+  contextLines: 3,
 };
 /** 落盘格式带版本号：2 起默认忽略换行符差异。 */
 const STORED_DEFAULT = { version: 2, ...DEFAULT_PREFS };
@@ -43,6 +47,7 @@ describe("差异显示偏好（本机）", () => {
     expect(diffPrefs.whitespaceMode).toBe("eol");
     expect(diffPrefs.ignoreBlankLines).toBe(false);
     expect(diffPrefs.ignoreCase).toBe(false);
+    expect(diffPrefs.contextLines).toBe(3);
   });
 
   it("改一个开关立刻写进本机存储，另一项不变", () => {
@@ -81,6 +86,7 @@ describe("差异显示偏好（本机）", () => {
       whitespaceMode: "trailing",
       ignoreBlankLines: true,
       ignoreCase: true,
+      contextLines: 3,
     });
     clearDiffFilterRules();
     expect(diffPrefs).toMatchObject(DEFAULT_PREFS);
@@ -90,6 +96,7 @@ describe("差异显示偏好（本机）", () => {
     setShowWhitespace(true);
     setHideWhitespaceOnly(true);
     expect(Object.keys(stored() as Record<string, unknown>).sort()).toEqual([
+      "contextLines",
       "hideWhitespaceOnly",
       "ignoreBlankLines",
       "ignoreCase",
@@ -149,6 +156,28 @@ describe("差异显示偏好（本机）", () => {
       hideWhitespaceOnly: true,
       whitespaceMode: "all",
     });
+    expect(parseStoredDiffPrefs('{"version":2,"contextLines":99}')).toEqual(DEFAULT_PREFS);
+    expect(parseStoredDiffPrefs('{"version":2,"contextLines":"6"}')).toEqual(DEFAULT_PREFS);
+  });
+
+  it("支持差异上下文行数（1/3/6/15）持久化、非法值拦截与恢复默认", () => {
+    expect(DIFF_CONTEXT_CHOICES).toEqual([1, 3, 6, 15]);
+    expect(hasCustomDiffFilters(diffPrefs)).toBe(false);
+
+    setContextLines(6);
+    expect(diffPrefs.contextLines).toBe(6);
+    expect(hasCustomDiffFilters(diffPrefs)).toBe(true);
+    expect(stored()).toEqual({ ...STORED_DEFAULT, contextLines: 6 });
+    expect(parseStoredDiffPrefs(localStorage.getItem(KEY))).toEqual({ ...DEFAULT_PREFS, contextLines: 6 });
+
+    setContextLines(15);
+    expect(diffPrefs.contextLines).toBe(15);
+    expect(parseStoredDiffPrefs(localStorage.getItem(KEY)).contextLines).toBe(15);
+
+    clearDiffFilterRules();
+    expect(diffPrefs.contextLines).toBe(3);
+    expect(hasCustomDiffFilters(diffPrefs)).toBe(false);
+    expect(stored()).toEqual(STORED_DEFAULT);
   });
 
   it("getItem 抛错时模块级偏好仍可用", async () => {

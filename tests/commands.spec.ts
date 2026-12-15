@@ -243,12 +243,25 @@ describe("文件导航命令", () => {
       "file.blame",
       "file.back",
       "file.forward",
+      "history.jumpHead",
     ]);
     expect(commandById("files.quickOpen")!.shortcut).toBe(`${MODIFIER_LABEL} P`);
     expect(shortcutCommand({ key: "b", code: "KeyB", altKey: true })).toBe("file.blame");
     expect(shortcutCommand({ key: "∫", code: "KeyB", altKey: true }), "macOS ⌥B 产生组合字符时按物理键识别").toBe("file.blame");
     expect(commandById("file.back")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ ←`);
     expect(commandById("file.forward")!.shortcut).toBe(`${MODIFIER_LABEL} ⇧ →`);
+    expect(shortcutCommand({ key: "h", code: "KeyH", altKey: true })).toBe("history.jumpHead");
+  });
+
+  it("history.jumpHead 在有提交时可用，无仓库与空仓库（unborn HEAD）置灰并说明原因", () => {
+    const jumpHead = commandById("history.jumpHead")!;
+    expect(jumpHead.title).toBe("定位到 HEAD");
+    expect(commandAvailable(jumpHead, state())).toBe(true);
+    expect(commandAvailable(jumpHead, state({ unbornHead: false }))).toBe(true);
+    expect(commandAvailable(jumpHead, state({ unbornHead: true }))).toBe(false);
+    expect(commandReason(jumpHead, state({ unbornHead: true }))).toBe("当前仓库还没有提交");
+    expect(commandAvailable(jumpHead, state({ hasRepo: false }))).toBe(false);
+    expect(commandReason(jumpHead, state({ hasRepo: false }))).toBe("先打开一个仓库");
   });
 
   it("没有选中文件时「在文件树中显示」给出原因，有选中时可执行", () => {

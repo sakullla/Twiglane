@@ -3,6 +3,7 @@ import type {
   BatchDeleteResult,
   ChangeKind,
   CommitOptions,
+  DiffAlgorithm,
   DiffHunk,
   DiffLine,
   DiffResponse,
@@ -114,6 +115,7 @@ export interface RemoteDiffRequest {
   head?: string;
   context?: number;
   asText?: boolean;
+  diffAlgorithm?: DiffAlgorithm;
 }
 
 export interface RemoteDiffPage {
@@ -231,6 +233,8 @@ export const REMOTE_READ_OPS = [
   "ignoreFileRead",
   "ignoredTrackedFiles",
   "discardBackupsList",
+  "stashCount",
+  "stashRestoreFilePreview",
 ] as const;
 
 export const REMOTE_WRITE_OPS = [
@@ -312,6 +316,7 @@ export const REMOTE_WRITE_OPS = [
   "ignoreFileWrite",
   "untrackPaths",
   "discardBackupRestore",
+  "stashRestoreFile",
 ] as const;
 
 /** 远端 agent v2 握手 `features` 中的细粒度特性标识。 */
@@ -325,6 +330,9 @@ export const REMOTE_AGENT_FEATURES = [
   "worktreeModes",
   "activityLog",
   "discardBackup",
+  "diff_options",
+  "stash_export_patch",
+  "history_multi_branches",
 ] as const;
 
 export type RemoteAgentFeature = (typeof REMOTE_AGENT_FEATURES)[number];

@@ -27,8 +27,9 @@
   import { createHighlight } from "../syntax/highlight.svelte";
   import { effectiveLanguage } from "../syntax/prefs.svelte";
   import { lineSegments } from "../syntax/segments";
-  import type { BlameCommit, BlameOptions, BlameView, DiffLine, DiffResponse } from "../types";
+  import type { AutolinkRule, BlameCommit, BlameOptions, BlameView, DiffLine, DiffResponse } from "../types";
   import { splitPath } from "../ui";
+  import AutolinkText from "./AutolinkText.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Icon from "./Icon.svelte";
@@ -62,6 +63,8 @@
     onLineHistory?: (path: string, startLine: number, endLine: number, rev: string | null) => void;
     /** 嵌在文件视图里：外层已经有文件标题，这里不再重复路径。 */
     embedded?: boolean;
+    /** R5：提交说明自动链接规则（按仓库配置，只读外链渲染）。 */
+    autolinkRules?: readonly AutolinkRule[];
   }
 
   let {
@@ -79,6 +82,7 @@
     onFileHistory,
     onLineHistory,
     embedded = false,
+    autolinkRules = [],
   }: Props = $props();
 
   let rowHeight = $derived(codeRowHeight(codePrefs.fontSize));
@@ -852,7 +856,7 @@
             onclick={(event) => cursorCommit !== null && cursor !== null && openCard(cursorCommit, cursor, event.currentTarget as HTMLElement, true)}
           >
             <span class="blame-avatar" style={`--hue:${nameHue((current.authorMail || current.author).toLowerCase())}`}>{initialOf(current.author)}</span>
-            <strong>{current.summary || "（没有提交说明）"}</strong>
+            <strong>{#if current.summary}<AutolinkText text={current.summary} rules={autolinkRules} />{:else}（没有提交说明）{/if}</strong>
             <span class="meta">{current.author} · {relativeTime(current.authorTime)} · <code>{current.oid.slice(0, 7)}</code></span>
           </button>
           <span class="blame-foot-actions">
@@ -929,9 +933,9 @@
         </div>
         <code class="blame-card-oid" title={cardCommit.oid}>{cardCommit.oid.slice(0, 7)}</code>
       </div>
-      <p class="blame-card-summary">{cardCommit.summary || "（没有提交说明）"}</p>
+      <p class="blame-card-summary">{#if cardCommit.summary}<AutolinkText text={cardCommit.summary} rules={autolinkRules} />{:else}（没有提交说明）{/if}</p>
       {#if cardBody}
-        <pre class="blame-card-body">{cardBody}</pre>
+        <pre class="blame-card-body"><AutolinkText text={cardBody} rules={autolinkRules} /></pre>
       {:else if cardDetail && "error" in cardDetail}
         <p class="blame-card-note">提交说明正文没有读到：{cardDetail.error}</p>
       {/if}

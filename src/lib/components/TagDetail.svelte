@@ -14,9 +14,10 @@
     type CommitTypeGroup,
     type TagVerifyView,
   } from "../tags";
-  import type { AppFailure, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord, TagSortOrder } from "../types";
+  import type { AppFailure, AutolinkRule, CommitFileChange, CompareRef, HistoryCommit, OpenedRepository, TagRecord, TagSortOrder } from "../types";
   import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
   import { tooltip } from "../actions/tooltip";
+  import AutolinkText from "./AutolinkText.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -69,6 +70,8 @@
     verifying?: boolean;
     onVerify?: () => void;
     onNotice?: (message: string) => void;
+    /** R5：提交说明自动链接规则（按仓库配置，只读外链渲染）。 */
+    autolinkRules?: readonly AutolinkRule[];
   }
 
   let {
@@ -98,6 +101,7 @@
     verifying = false,
     onVerify,
     onNotice,
+    autolinkRules = [],
   }: Props = $props();
 
   const NOTE_FOLD_LINES = 6;
@@ -703,7 +707,7 @@
         <span class="tag-spotlight-icon" aria-hidden="true"><Icon name="commit" size={15} /></span>
         <div class="tag-spotlight-copy">
           {#if kind === "lightweight"}<span class="tag-commit-prefix">提交</span>{/if}
-          <span class="tag-commit-subject" data-tag-commit-subject>{tag.commitSubject || (kind === "unknown" ? "—（旧版本数据，缺少提交摘要）" : "—")}</span>
+          <span class="tag-commit-subject" data-tag-commit-subject>{#if tag.commitSubject}<AutolinkText text={tag.commitSubject} rules={autolinkRules} />{:else}{kind === "unknown" ? "—（旧版本数据，缺少提交摘要）" : "—"}{/if}</span>
         </div>
       </div>
       {#if tag.targetOid}
@@ -772,7 +776,7 @@
 
     {#if hasMeaningfulNote}
       <div class="tag-note" aria-label="附注">
-        <p class="tag-message" data-tag-note>{shownNote}</p>
+        <p class="tag-message" data-tag-note><AutolinkText text={shownNote} rules={autolinkRules} /></p>
         {#if noteFoldable}
           <button type="button" class="btn btn-ghost btn-sm" aria-expanded={noteExpanded} onclick={() => (noteExpanded = !noteExpanded)}>{noteExpanded ? "收起" : `展开（共 ${noteLines} 行）`}</button>
         {/if}
@@ -989,7 +993,7 @@
   <div role="listitem" class="tag-commit-item">
     <button type="button" class="tag-commit-row" title={`在提交历史中查看 ${shortOid(commit.oid)}`} onclick={() => onOpenHistory(commit.oid)}>
       <code>{shortOid(commit.oid)}</code>
-      <span class="tcr-summary">{commit.summary}</span>
+      <span class="tcr-summary"><AutolinkText text={commit.summary} rules={autolinkRules} /></span>
       <span class="tcr-author">{commit.authorName}</span>
       <span class="tcr-time" title={formatAuthoredAt(commit.authoredAt)}>{relativeTime(commit.authoredAt)}</span>
       <span class="tcr-arrow" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>

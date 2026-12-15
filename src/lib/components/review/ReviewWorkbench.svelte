@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
-  import { api } from "../../api";
+  import * as apiModule from "../../api";
   import { isRemoteRepositoryKey } from "../../remote-worktree";
   import { codePrefs, setDiffLayout } from "../../code-prefs.svelte";
   import { FULL_FILE_CONTEXT, type HunkNavReport } from "../../diff";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../../diff-prefs.svelte";
   import { normalizeError } from "../../errors";
   import { shortOid } from "../../history";
   import { branchLabel, filterRows, groupFiles, parentDirectory } from "../../labels";
@@ -30,6 +31,7 @@
     AppFailure,
     ChangeKind,
     CompareFiles,
+    DiffAlgorithm,
     DiffResponse,
     FileChange,
     FileRow,
@@ -208,6 +210,8 @@
     onExportMarkdown?: () => void;
     exportBusy?: boolean;
     onCloseLocal?: () => void;
+    /** R2：受控 Diff 算法（来自设置 → 仓库，默认 myers）。 */
+    diffAlgorithm?: DiffAlgorithm;
   }
 
   let {
@@ -264,7 +268,35 @@
     onExportMarkdown,
     exportBusy = false,
     onCloseLocal,
+    diffAlgorithm = "myers",
   }: Props = $props();
+
+  const { api } = apiModule;
+
+  function hasRemoteFeature(repo: string, feature: string): boolean {
+    try {
+      return typeof apiModule.remoteHasFeature === "function"
+        ? apiModule.remoteHasFeature(repo, feature)
+        : true;
+    } catch {
+      return true;
+    }
+  }
+
+  let diffOptionsSupported = $derived(hasRemoteFeature(opened.summary.path, "diff_options"));
+  let diffContextDisabledReason = $derived(
+    isRemoteRepositoryKey(opened.summary.path) && !diffOptionsSupported ? "远端组件版本过旧，请升级后使用" : null,
+  );
+  let effectiveContext = $derived<number | undefined>(
+    fullFile
+      ? FULL_FILE_CONTEXT
+      : diffOptionsSupported && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES
+        ? diffPrefs.contextLines
+        : undefined,
+  );
+  let effectiveAlgorithm = $derived<DiffAlgorithm | undefined>(
+    diffOptionsSupported && diffAlgorithm !== "myers" ? diffAlgorithm : undefined,
+  );
 
   /** 这些错误说明「任务范围不再成立」，要撤下结果而不是把它当成一次普通读取失败。 */
   const RANGE_INVALID = new Set([
@@ -521,7 +553,9 @@
     if (id && stale.length > 0) untrack(() => clearRevocations(id, stale));
   });
   let scopeKey = $derived(
-    task ? `${task.worktree}|${task.baselineOid}|${task.headOid}|${task.rangeVersion}` : "",
+    task
+      ? `${task.worktree}|${task.baselineOid}|${task.headOid}|${task.rangeVersion}|ctx:${effectiveContext ?? DEFAULT_CONTEXT_LINES}|alg:${effectiveAlgorithm ?? "myers"}`
+      : "",
   );
 
   /** 任务范围的进度：文件数来自任务本身，搜索不改变它。 */
@@ -1383,55 +1417,106 @@
     });
   });
 
-  /** MultiFileDiff 的读取入口：根据审阅来源路由至 compareFileDiff / loadDiff / loadTaskDiff。 */
+  /** MultiFileDiff 的读取入口：根据审阅来源路由至 compareFileDiff / loadDiff / loadTaskDiff，并透传 Diff 算法与上下文。 */
   function taskLoader(
     row: FileRow,
-    page: { generation: number; requestId: number; offset: number; limit: number; context?: number },
+    page: { generation: number; requestId: number; offset: number; limit: number; context?: number; diffAlgorithm?: DiffAlgorithm },
   ): Promise<DiffResponse> {
     const current = task;
     if (!current) return Promise.reject(new Error("审阅范围已经失效，请重新读取。"));
+    const resolvedContext = fullFile
+      ? FULL_FILE_CONTEXT
+      : diffOptionsSupported
+        ? (page.context ?? (diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES ? diffPrefs.contextLines : undefined))
+        : undefined;
+    const resolvedAlg = diffOptionsSupported
+      ? (page.diffAlgorithm && page.diffAlgorithm !== "myers" ? page.diffAlgorithm : effectiveAlgorithm)
+      : undefined;
     if (localSession?.kind === "compare") {
-      return api.compareFileDiff(
-        current.worktree,
-        current.baselineOid,
-        current.headOid,
-        row.path,
-        page.generation,
-        page.requestId,
-        page.offset,
-        page.limit,
-        page.context,
-        false,
-      );
+      return resolvedAlg !== undefined
+        ? api.compareFileDiff(
+            current.worktree,
+            current.baselineOid,
+            current.headOid,
+            row.path,
+            page.generation,
+            page.requestId,
+            page.offset,
+            page.limit,
+            resolvedContext,
+            false,
+            resolvedAlg,
+          )
+        : api.compareFileDiff(
+            current.worktree,
+            current.baselineOid,
+            current.headOid,
+            row.path,
+            page.generation,
+            page.requestId,
+            page.offset,
+            page.limit,
+            resolvedContext,
+            false,
+          );
     }
     if (localSession?.kind === "worktree" && current.rangeVersion.startsWith("worktree:")) {
       const file = opened.snapshot.files.find((entry) => entry.path === row.path);
       const stagedOnly = file ? file.staged !== "none" && file.unstaged === "none" : false;
-      return api.loadDiff(
-        current.worktree,
-        row.path,
-        stagedOnly,
-        page.generation,
-        page.requestId,
-        row.originalPath ?? null,
-        page.offset,
-        page.limit,
-        page.context,
-      );
+      return resolvedAlg !== undefined
+        ? api.loadDiff(
+            current.worktree,
+            row.path,
+            stagedOnly,
+            page.generation,
+            page.requestId,
+            row.originalPath ?? null,
+            page.offset,
+            page.limit,
+            resolvedContext,
+            undefined,
+            resolvedAlg,
+          )
+        : api.loadDiff(
+            current.worktree,
+            row.path,
+            stagedOnly,
+            page.generation,
+            page.requestId,
+            row.originalPath ?? null,
+            page.offset,
+            page.limit,
+            resolvedContext,
+          );
     }
-    return api.loadTaskDiff(
-      current.worktree,
-      current.baselineOid,
-      current.headOid,
-      row.path,
-      page.generation,
-      page.requestId,
-      row.originalPath ?? null,
-      page.offset,
-      page.limit,
-      page.context,
-      false,
-    );
+    return resolvedAlg !== undefined
+      ? api.loadTaskDiff(
+          current.worktree,
+          current.baselineOid,
+          current.headOid,
+          row.path,
+          page.generation,
+          page.requestId,
+          row.originalPath ?? null,
+          page.offset,
+          page.limit,
+          resolvedContext,
+          false,
+          resolvedAlg,
+        )
+      : api.loadTaskDiff(
+          current.worktree,
+          current.baselineOid,
+          current.headOid,
+          row.path,
+          page.generation,
+          page.requestId,
+          row.originalPath ?? null,
+          page.offset,
+          page.limit,
+          resolvedContext,
+          false,
+        );
   }
 
   function reload(): void {
@@ -1797,6 +1882,8 @@
                 {scopeKey}
                 {fullFile}
                 fullContext={FULL_FILE_CONTEXT}
+                {diffAlgorithm}
+                contextDisabledReason={diffContextDisabledReason}
                 stageCount={0}
                 unstageCount={0}
                 discardCount={0}

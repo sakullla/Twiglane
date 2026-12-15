@@ -1,6 +1,7 @@
 <script lang="ts">
   import { shortOid } from "../history";
-  import type { CommitBrief } from "../types";
+  import type { AutolinkRule, CommitBrief } from "../types";
+  import AutolinkText from "./AutolinkText.svelte";
   import Icon from "./Icon.svelte";
 
   /**
@@ -15,9 +16,11 @@
     /** 清单为空时的说明。 */
     empty?: string;
     showDate?: boolean;
+    /** R5：提交说明自动链接规则（按仓库配置，只读外链渲染）。 */
+    autolinkRules?: readonly AutolinkRule[];
   }
 
-  let { label, commits, truncated, tone = "default", empty = "没有。", showDate = false }: Props = $props();
+  let { label, commits, truncated, tone = "default", empty = "没有。", showDate = false, autolinkRules = [] }: Props = $props();
 
   const marker = $derived(tone === "danger" ? "minus" : tone === "success" ? "plus" : null);
 
@@ -42,7 +45,7 @@
       {#each commits as commit (commit.oid)}
         <li class="fp-row" title={`${commit.oid}\n${commit.summary}`}>
           <code class="fp-oid">{shortOid(commit.oid)}</code>
-          <span class="fp-summary truncate">{commit.summary || "（无说明）"}</span>
+          <span class="fp-summary truncate">{#if commit.summary}<AutolinkText text={commit.summary} rules={autolinkRules} />{:else}（无说明）{/if}</span>
           <span class="fp-meta">{commit.authorName}</span>
           {#if showDate && commit.authoredAt}<time class="fp-date">{day(commit.authoredAt)}</time>{/if}
         </li>

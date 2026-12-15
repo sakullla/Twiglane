@@ -1,17 +1,20 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { api } from "../api";
+  import * as apiModule from "../api";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import { commitFileLabel, shortOid } from "../history";
   import { parseTagIdentity, tagRowSummary } from "../tags";
   import type { IconName } from "../icons";
   import { LatestReadQueue } from "../latest-read";
   import type {
+    AutolinkRule,
     BranchListing,
     BranchRecord,
     CommitFileChange,
     CompareRef,
     CompareRefKind,
+    DiffAlgorithm,
     DiffHunk,
     DiffResponse,
     OpenedRepository,
@@ -22,6 +25,7 @@
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest } from "../external-tools";
   import { copyPathEntries, externalToolMenuEntries, joinMenuGroups, openTargetsMenuEntries, repoAbsolutePath } from "../menu-helpers";
+  import AutolinkText from "./AutolinkText.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
@@ -63,6 +67,10 @@
     onExternalTool?: (request: ExternalToolRequest) => void;
     externalTools?: ExternalToolContext | null;
     externalDiffDisabledReason?: string | null;
+    /** R5：提交说明自动链接规则（按仓库配置，只读外链渲染）。 */
+    autolinkRules?: readonly AutolinkRule[];
+    /** R2：受控 Diff 算法（来自设置 → 仓库，默认 myers）。 */
+    diffAlgorithm?: DiffAlgorithm;
   }
 
   let {
@@ -82,7 +90,58 @@
     onExternalTool,
     externalTools = null,
     externalDiffDisabledReason = null,
+    autolinkRules = [],
+    diffAlgorithm = "myers",
   }: Props = $props();
+
+  const { api } = apiModule;
+  const REMOTE_DIFF_UPGRADE_HINT = "远端组件版本过旧，请升级后使用";
+
+  function hasRemoteFeature(repo: string, feature: string): boolean {
+    try {
+      return typeof apiModule.remoteHasFeature === "function"
+        ? apiModule.remoteHasFeature(repo, feature)
+        : true;
+    } catch {
+      return true;
+    }
+  }
+
+  let diffOptionsSupported = $derived(hasRemoteFeature(opened.summary.path, "diff_options"));
+  let diffContextDisabledReason = $derived(
+    isRemoteRepositoryKey(opened.summary.path) && !diffOptionsSupported ? REMOTE_DIFF_UPGRADE_HINT : null,
+  );
+  let effectiveContext = $derived<number | undefined>(
+    diffOptionsSupported && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES ? diffPrefs.contextLines : undefined,
+  );
+  let effectiveAlgorithm = $derived<DiffAlgorithm | undefined>(
+    diffOptionsSupported && diffAlgorithm !== "myers" ? diffAlgorithm : undefined,
+  );
+
+  function callCompareFileDiff(
+    repo: string,
+    baseOid: string,
+    headOid: string,
+    relative: string,
+    generation: number,
+    offset: number,
+    limit: number,
+    context: number | undefined,
+    asText: boolean,
+    algorithm: DiffAlgorithm | undefined,
+  ): Promise<DiffResponse> {
+    const requestId = nextId();
+    if (algorithm !== undefined) {
+      return api.compareFileDiff(repo, baseOid, headOid, relative, generation, requestId, offset, limit, context, asText ? true : undefined, algorithm);
+    }
+    if (asText) {
+      return api.compareFileDiff(repo, baseOid, headOid, relative, generation, requestId, offset, limit, context, true);
+    }
+    if (context !== undefined) {
+      return api.compareFileDiff(repo, baseOid, headOid, relative, generation, requestId, offset, limit, context);
+    }
+    return api.compareFileDiff(repo, baseOid, headOid, relative, generation, requestId, offset, limit);
+  }
 
   /* ---- R14 外部对比：文件行右键（或菜单键 / Shift+F10）与差异区「更多」共用同一组入口 ---- */
   let fileMenu = $state<ContextMenuRequest | null>(null);
@@ -748,15 +807,22 @@
 
   let diffKey = $derived(
     canRunCompare && filesLoaded && selectedFile && baseRef?.oid && headRef?.oid
-      ? `${opened.summary.path}\0${baseRef.oid}\0${headRef.oid}\0${selectedFile.path}\0${compareAsText === selectedFile.path ? "1" : "0"}\0${diffRetryNonce}`
+      ? `${opened.summary.path}\0${baseRef.oid}\0${headRef.oid}\0${selectedFile.path}\0${compareAsText === selectedFile.path ? "1" : "0"}\0${effectiveContext ?? ""}\0${effectiveAlgorithm ?? ""}\0${diffRetryNonce}`
       : null,
   );
 
-  async function runFileDiff(repo: string, baseOid: string, headOid: string, relative: string, mine: number, asText = false) {
+  async function runFileDiff(
+    repo: string,
+    baseOid: string,
+    headOid: string,
+    relative: string,
+    mine: number,
+    asText = false,
+    context?: number,
+    algorithm?: DiffAlgorithm,
+  ) {
     const ask = (generation: number) =>
-      asText
-        ? api.compareFileDiff(repo, baseOid, headOid, relative, generation, nextId(), 0, 0, undefined, true)
-        : api.compareFileDiff(repo, baseOid, headOid, relative, generation, nextId(), 0, 0);
+      callCompareFileDiff(repo, baseOid, headOid, relative, generation, 0, 0, context, asText, algorithm);
     try {
       const result = await diffReads.run(() => ask(currentGeneration));
       if (!mounted || mine !== diffToken || opened.summary.path !== repo) return;
@@ -804,7 +870,16 @@
         return;
       }
       diffLoading = true;
-      void runFileDiff(opened.summary.path, baseRef.oid, headRef.oid, selectedFile.path, mine, compareAsText === selectedFile.path);
+      void runFileDiff(
+        opened.summary.path,
+        baseRef.oid,
+        headRef.oid,
+        selectedFile.path,
+        mine,
+        compareAsText === selectedFile.path,
+        effectiveContext,
+        effectiveAlgorithm,
+      );
     });
   });
 
@@ -815,9 +890,12 @@
     if (!current || !baseOid || !headOid || loadingMore || current.offset + current.lines.length >= current.totalLines) return;
     const mine = diffToken;
     const repo = opened.summary.path;
+    const ctx = effectiveContext;
+    const alg = effectiveAlgorithm;
+    const asText = Boolean(selectedFile && compareAsText === selectedFile.path);
     loadingMore = true;
     const ask = (generation: number) =>
-      api.compareFileDiff(repo, baseOid, headOid, current.path, generation, nextId(), current.offset + current.lines.length, 400);
+      callCompareFileDiff(repo, baseOid, headOid, current.path, generation, current.offset + current.lines.length, 400, ctx, asText, alg);
     try {
       let result: DiffResponse;
       try {
@@ -906,7 +984,11 @@
         >
           <Icon name={baseRef ? iconForKind(baseRef.kind) : "branch"} size={14} />
           <span class="compare-picker-name truncate" class:placeholder={!baseRef}>
-            {baseRef ? baseRef.name : "选择基线引用"}
+            {#if baseRef}
+              {#if baseRef.kind === "commit"}<AutolinkText text={baseRef.name} rules={autolinkRules} />{:else}{baseRef.name}{/if}
+            {:else}
+              选择基线引用
+            {/if}
           </span>
           {#if baseRef?.oid}
             <code class="compare-picker-oid">{shortOid(baseRef.oid)}</code>
@@ -944,7 +1026,11 @@
         >
           <Icon name={headRef ? iconForKind(headRef.kind) : "git-compare"} size={14} />
           <span class="compare-picker-name truncate" class:placeholder={!headRef}>
-            {headRef ? headRef.name : "选择目标引用"}
+            {#if headRef}
+              {#if headRef.kind === "commit"}<AutolinkText text={headRef.name} rules={autolinkRules} />{:else}{headRef.name}{/if}
+            {:else}
+              选择目标引用
+            {/if}
           </span>
           {#if headRef?.oid}
             <code class="compare-picker-oid">{shortOid(headRef.oid)}</code>
@@ -1169,7 +1255,7 @@
                   <span class="spacer"></span>
                   {#if baseRef && headRef}
                     <span class="merge-detail-scope" title={`${baseRef.name}..${headRef.name}`}>
-                      <code>{baseRef.name}</code> → <strong>{headRef.name}</strong>
+                      <code><AutolinkText text={baseRef.name} rules={autolinkRules} /></code> → <strong><AutolinkText text={headRef.name} rules={autolinkRules} /></strong>
                     </span>
                   {/if}
                   <span class="merge-detail-step">{selectedIndex + 1} / {filteredFiles.length}</span>
@@ -1201,6 +1287,7 @@
                   onStageHunk={() => {}}
                   onLoadMore={() => void loadMoreDiff()}
                   onRetry={() => (diffRetryNonce += 1)}
+                  contextDisabledReason={diffContextDisabledReason}
                   {onCopyText}
                   onOpenExternalDiff={onExternalTool ? (toolId) => selectedFile && openExternalDiff(selectedFile, toolId ?? null) : undefined}
                   externalDiffDisabledReason={onExternalTool ? externalDiffReason : null}
@@ -1267,7 +1354,7 @@
                     {#if candidate.disabledReason}
                       <span class="compare-picker-opt-reason truncate">{candidate.disabledReason}</span>
                     {:else if candidate.detail}
-                      <span class="compare-picker-opt-detail truncate">{candidate.detail}</span>
+                      <span class="compare-picker-opt-detail truncate"><AutolinkText text={candidate.detail} rules={autolinkRules} /></span>
                     {/if}
                   </span>
                   {#if candidate.current}<span class="chip current">当前</span>{/if}

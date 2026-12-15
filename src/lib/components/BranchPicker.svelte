@@ -6,6 +6,8 @@
     value: string;
     label: string;
     icon: IconName;
+    reason?: string | null;
+    note?: string | null;
   }
 </script>
 
@@ -164,7 +166,18 @@
       ...custom,
       ...extras
         .filter((extra) => !needle || extra.label.toLowerCase().includes(needle))
-        .map((extra): Option => ({ name: extra.value, text: extra.label, icon: extra.icon, remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: null })),
+        .map((extra): Option => ({
+          name: extra.value,
+          text: extra.label,
+          icon: extra.icon,
+          remote: false,
+          current: false,
+          isDefault: false,
+          main: false,
+          merged: false,
+          reason: extra.reason ?? null,
+          note: extra.note ?? null,
+        })),
     ];
   });
 
@@ -284,8 +297,8 @@
 
   function choose(option: Option | undefined) {
     if (!option || option.reason) return;
-    onChange(option.name);
     hide();
+    onChange(option.name);
   }
 </script>
 

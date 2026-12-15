@@ -34,7 +34,7 @@
     toggleCommitSelection,
   } from "../history";
   import type { CommitLineTotals } from "../history";
-  import { bucketByDirectory, filterRows } from "../labels";
+  import { filterRows } from "../labels";
   import { clampWidth, MIN_PANEL_WIDTH, nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import {
     copyCommitFlatItems,
@@ -82,7 +82,7 @@
   } from "../history-graph";
   import { BUSY_REASON, fileNavState, hueOf, initialOf, nextRelativeTimeChange, relativeTime, splitPath, statusMark, type FileNavState } from "../ui";
   import AutolinkText from "./AutolinkText.svelte";
-  import BranchPicker from "./BranchPicker.svelte";
+  import BranchPicker, { type BranchPickerExtra } from "./BranchPicker.svelte";
   import CommitDiffList from "./CommitDiffList.svelte";
   import CommitBranches from "./CommitBranches.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
@@ -1201,7 +1201,10 @@
   let multiBranchOpen = $state(false);
   let multiBranchQuery = $state("");
   let multiBranchActive = $state(0);
-  let multiBranchTrigger = $state<HTMLButtonElement | null>(null);
+  let scopeRowEl = $state<HTMLDivElement | null>(null);
+  let multiBranchAnchor = $derived<HTMLElement | null>(
+    scopeRowEl?.querySelector<HTMLElement>(".branch-picker-trigger") ?? scopeRowEl,
+  );
   let multiBranchLoading = $state(false);
   let multiBranchError = $state<string | null>(null);
   let multiBranchLimitNotice = $state<string | null>(null);
@@ -1447,9 +1450,8 @@
   /** 「回到最新」只在离开顶部后出现；在最新时没有可做的事，不摆一个灰按钮占位。底栏高度固定，按钮出现不推动列表。 */
   let activeFile = $derived(detail ? preferredCommitFile(detail.files, manualPath ?? filePath) : null);
   let fileFilter = $state("");
-  /** R1：提交历史文件清单三态视图（平铺 / 按目录平铺 / 嵌套目录树），本机持久化，默认平铺。 */
+  /** R1：提交历史文件清单二态视图（平铺 / 目录树），本机持久化，默认平铺。 */
   let fileViewMode = $derived<FileListViewMode>(listViewPrefs.historyMode);
-  let collapsedDirs = $state<Set<string>>(new Set());
   let collapsedTreeDirs = $state<Set<string>>(new Set());
   let focusedFileDirKey = $state<string | null>(null);
   let bodyOpen = $state(false);
@@ -1480,7 +1482,6 @@
   /** 「全部文件」模式下从左侧点选的文件：右侧滚动到它。 */
   let multiFocus = $state<string | null>(null);
   let filteredFiles = $derived(filterRows(detail?.files ?? [], fileFilter));
-  let fileBuckets = $derived(fileViewMode === "dir" ? bucketByDirectory(filteredFiles) : []);
   let fileTree = $derived(
     fileViewMode === "tree"
       ? buildNestedPathTree(detail?.files ?? [], {
@@ -1577,35 +1578,6 @@
             },
       );
     }
-    if (fileViewMode === "dir") {
-      const needle = fileFilter.trim();
-      const items: FileItem[] = [];
-      for (const bucket of fileBuckets) {
-        const collapsed = collapsedDirs.has(bucket.directory) && needle === "";
-        items.push({
-          kind: "dir",
-          key: bucket.directory,
-          directory: bucket.directory,
-          label: bucket.directory || "仓库根目录",
-          depth: 0,
-          count: bucket.rows.length,
-          collapsed,
-          parentKey: null,
-        });
-        if (!collapsed) {
-          for (const file of bucket.rows) {
-            items.push({
-              kind: "file",
-              file,
-              name: splitPath(file.path).name,
-              depth: 0,
-              parentKey: bucket.directory,
-            });
-          }
-        }
-      }
-      return items;
-    }
     return filteredFiles.map((file) => ({
       kind: "file" as const,
       file,
@@ -1631,11 +1603,9 @@
   let fileIndex = $derived(fileNavList.findIndex((file) => file.path === currentPath));
   let fileNav = $derived(detail ? fileNavState(fileNavList, fileIndex, (file) => goToFile(file.path)) : null);
   let unionFilter = $state("");
-  let unionCollapsedDirs = $state<Set<string>>(new Set());
   let unionCollapsedTreeDirs = $state<Set<string>>(new Set());
   let focusedUnionDirKey = $state<string | null>(null);
   let unionFiles = $derived(filterRows(multiFiles, unionFilter));
-  let unionBuckets = $derived(fileViewMode === "dir" ? bucketByDirectory(unionFiles) : []);
   let unionTree = $derived(
     fileViewMode === "tree"
       ? buildNestedPathTree(multiFiles, {
@@ -1671,38 +1641,6 @@
         };
       });
     }
-    if (fileViewMode === "dir") {
-      const needle = unionFilter.trim();
-      const items: FileItem[] = [];
-      let pos = 0;
-      for (const bucket of unionBuckets) {
-        const collapsed = unionCollapsedDirs.has(bucket.directory) && needle === "";
-        items.push({
-          kind: "dir",
-          key: bucket.directory,
-          directory: bucket.directory,
-          label: bucket.directory || "仓库根目录",
-          depth: 0,
-          count: bucket.rows.length,
-          collapsed,
-          parentKey: null,
-        });
-        if (!collapsed) {
-          for (const file of bucket.rows) {
-            pos += 1;
-            items.push({
-              kind: "file",
-              file,
-              name: splitPath(file.path).name,
-              depth: 0,
-              parentKey: bucket.directory,
-              pos,
-            });
-          }
-        }
-      }
-      return items;
-    }
     return unionFiles.map((file, idx) => ({
       kind: "file" as const,
       file,
@@ -1729,17 +1667,10 @@
   );
 
   function toggleFileDir(key: string) {
-    if (fileViewMode === "tree") {
-      const next = new Set(collapsedTreeDirs);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      collapsedTreeDirs = next;
-    } else {
-      const next = new Set(collapsedDirs);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      collapsedDirs = next;
-    }
+    const next = new Set(collapsedTreeDirs);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    collapsedTreeDirs = next;
   }
 
   function expandAllFiles() {
@@ -1754,17 +1685,10 @@
   }
 
   function toggleUnionDir(key: string) {
-    if (fileViewMode === "tree") {
-      const next = new Set(unionCollapsedTreeDirs);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      unionCollapsedTreeDirs = next;
-    } else {
-      const next = new Set(unionCollapsedDirs);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      unionCollapsedDirs = next;
-    }
+    const next = new Set(unionCollapsedTreeDirs);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    unionCollapsedTreeDirs = next;
   }
 
   function expandAllUnionFiles() {
@@ -1849,14 +1773,18 @@
     return names;
   });
   let scopeExtras = $derived.by(() => {
-    const extras: { value: string; label: string; icon: "branch" | "upload" | "layers" }[] = [
+    const extras: BranchPickerExtra[] = [
       { value: "current", label: `当前分支${page?.head ? `（${page.head}）` : ""}`, icon: "branch" },
       { value: "unpushed", label: "未推送的提交", icon: "upload" },
       { value: "all", label: "全部分支", icon: "layers" },
+      {
+        value: MULTI_SCOPE,
+        label: selectedBranches.length > 0 ? `${selectedBranches.length} 个分支` : "多选分支…",
+        icon: "layers",
+        reason: multiBranchDisabledReason,
+        note: multiBranchDisabledReason ? null : selectedBranches.length > 0 ? "调整多选" : null,
+      },
     ];
-    if (selectedBranches.length > 0) {
-      extras.push({ value: MULTI_SCOPE, label: `${selectedBranches.length} 个分支`, icon: "layers" });
-    }
     return extras;
   });
 
@@ -3058,18 +2986,8 @@
     viewMode = next;
   }
 
-  function directoryOf(path: string): string {
-    return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  }
-
   function openDirectory(path: string) {
-    if (fileViewMode === "dir") {
-      const directory = directoryOf(path);
-      if (!collapsedDirs.has(directory)) return;
-      const next = new Set(collapsedDirs);
-      next.delete(directory);
-      collapsedDirs = next;
-    } else if (fileViewMode === "tree" && collapsedTreeDirs.size > 0) {
+    if (fileViewMode === "tree" && collapsedTreeDirs.size > 0) {
       let changed = false;
       const next = new Set(collapsedTreeDirs);
       for (const dirKey of collapsedTreeDirs) {
@@ -3422,13 +3340,20 @@
     return map;
   });
 
-  let hasToolsMenu = $derived(Boolean(onOpenReflog || onQuickUndo || onStartBisect));
-
-  /** 历史工具栏的「更多」菜单：低频的仓库级入口（快捷撤销、二分排查、操作记录）。 */
+  /** 历史工具栏的「更多」菜单：定位到 HEAD 及低频的仓库级入口（快捷撤销、二分排查、操作记录）。 */
   function openToolsMenu(trigger: HTMLElement) {
-    if (!hasToolsMenu) return;
     const rect = trigger.getBoundingClientRect();
-    const entries: ContextMenuEntry[] = [
+    const headEntries: ContextMenuEntry[] = [
+      {
+        id: "jump-head",
+        label: "定位到 HEAD",
+        icon: "bisect" as const,
+        shortcut: jumpHeadShortcut || undefined,
+        disabledReason: jumpHeadDisabledReason ?? undefined,
+        run: () => jumpToHead(),
+      },
+    ];
+    const repoEntries: ContextMenuEntry[] = [
       ...(onQuickUndo
         ? [
             {
@@ -3455,6 +3380,7 @@
         ? [{ id: "reflog", label: "操作记录…", icon: "history" as const, run: () => onOpenReflog?.() } satisfies ContextMenuEntry]
         : []),
     ];
+    const entries: ContextMenuEntry[] = repoEntries.length > 0 ? [...headEntries, { separator: true }, ...repoEntries] : headEntries;
     menu = { x: rect.left, y: rect.bottom + 4, entries, label: "历史工具" };
   }
 
@@ -3531,7 +3457,7 @@
           <span class="history-file-scope" title={filePath}><Icon name="file" size={13} /><span class="truncate">{filePath}</span></span>
         {/if}
         <div class="history-filters">
-          <div class="history-scope-row">
+          <div class="history-scope-row" bind:this={scopeRowEl}>
             <BranchPicker
               label="历史范围"
               size="md"
@@ -3543,22 +3469,6 @@
               {branchGroups}
               onChange={setScope}
             />
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm history-multi-branch-trigger"
-              class:active={selectedBranches.length > 0}
-              data-history-multi-branches
-              aria-haspopup="dialog"
-              aria-expanded={multiBranchOpen}
-              aria-label={selectedBranches.length > 0 ? `多选分支（已选 ${selectedBranches.length} 个）` : "多选分支…"}
-              title={multiBranchDisabledReason ?? (selectedBranches.length > 0 ? `已叠加 ${selectedBranches.length} 个分支：${selectedBranches.join("、")}` : "多选多个本地或远程分支叠加查看历史")}
-              disabled={Boolean(multiBranchDisabledReason)}
-              bind:this={multiBranchTrigger}
-              onclick={toggleMultiBranchPopover}
-            >
-              <Icon name="layers" size={13} />
-              <span>{selectedBranches.length > 0 ? `${selectedBranches.length} 个分支` : "多选分支…"}</span>
-            </button>
           </div>
           <div class="history-search-row">
             <div class="field sm history-search">
@@ -3584,17 +3494,6 @@
             </div>
             <button
               type="button"
-              class="icon-btn history-jump-head"
-              data-history-jump-head
-              aria-label="定位到 HEAD"
-              title={jumpHeadDisabledReason ?? (jumpHeadShortcut ? `定位到 HEAD（${jumpHeadShortcut}）` : "定位到 HEAD")}
-              disabled={Boolean(jumpHeadDisabledReason)}
-              onclick={jumpToHead}
-            >
-              <Icon name="bisect" size={15} />
-            </button>
-            <button
-              type="button"
               class="icon-btn history-filter-toggle"
               class:active={advancedCount > 0}
               aria-expanded={moreFilters}
@@ -3617,19 +3516,17 @@
             >
               <Icon name="branch" size={15} />
             </button>
-            {#if hasToolsMenu}
-              <button
-                type="button"
-                class="icon-btn history-tools-menu"
-                aria-haspopup="menu"
-                aria-expanded={menu !== null && menu.label === "历史工具"}
-                aria-label="更多历史工具"
-                title="撤销上一步操作、二分排查与操作记录"
-                onclick={(event) => openToolsMenu(event.currentTarget)}
-              >
-                <Icon name="more" size={15} />
-              </button>
-            {/if}
+            <button
+              type="button"
+              class="icon-btn history-tools-menu"
+              aria-haspopup="menu"
+              aria-expanded={menu !== null && menu.label === "历史工具"}
+              aria-label="更多历史工具"
+              title="定位到 HEAD、撤销上一步操作、二分排查与操作记录"
+              onclick={(event) => openToolsMenu(event.currentTarget)}
+            >
+              <Icon name="more" size={15} />
+            </button>
           </div>
           {#if moreFilters}
           {@const dateError = dateProblem()}
@@ -4222,8 +4119,7 @@
               {/if}
               <div class="segmented icon-segmented" role="group" aria-label="最终变更文件排列">
                 <button type="button" aria-pressed={fileViewMode === "flat"} aria-label="列表" title="平铺列表" data-file-view-mode="flat" onclick={() => setHistoryListMode("flat")}><Icon name="list" size={14} /></button>
-                <button type="button" aria-pressed={fileViewMode === "dir"} aria-label="目录" title="按目录平铺" data-file-view-mode="dir" onclick={() => setHistoryListMode("dir")}><Icon name="folder" size={14} /></button>
-                <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录树" title="嵌套目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder-open" size={14} /></button>
+                <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录" title="目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder" size={14} /></button>
               </div>
             </div>
             {#if fileViewMode === "tree" && unionTree && unionTree.allDirKeys.length > 0 && !unionFilter.trim()}
@@ -4603,8 +4499,7 @@
               {/if}
               <div class="segmented icon-segmented" role="group" aria-label="文件排列">
                 <button type="button" aria-pressed={fileViewMode === "flat"} aria-label="列表" title="平铺列表" data-file-view-mode="flat" onclick={() => setHistoryListMode("flat")}><Icon name="list" size={14} /></button>
-                <button type="button" aria-pressed={fileViewMode === "dir"} aria-label="目录" title="按目录平铺" data-file-view-mode="dir" onclick={() => setHistoryListMode("dir")}><Icon name="folder" size={14} /></button>
-                <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录树" title="嵌套目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder-open" size={14} /></button>
+                <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录" title="目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder" size={14} /></button>
               </div>
               <button
                 type="button"
@@ -4825,9 +4720,9 @@
       {/if}
     </div>
   </div>
-  {#if multiBranchOpen && multiBranchTrigger}
+  {#if multiBranchOpen && multiBranchAnchor}
     <Popover
-      anchor={multiBranchTrigger}
+      anchor={multiBranchAnchor}
       label="多选历史分支"
       placeholder="搜索本地或远程分支"
       searchLabel="搜索多选分支"
@@ -4842,7 +4737,7 @@
       }}
       onClose={(refocus) => {
         multiBranchOpen = false;
-        if (refocus) void tick().then(() => multiBranchTrigger?.focus({ preventScroll: true }));
+        if (refocus) void tick().then(() => multiBranchAnchor?.focus({ preventScroll: true }));
       }}
     >
       {#snippet notice()}
@@ -4925,7 +4820,7 @@
             data-multi-branch-done
             onclick={() => {
               multiBranchOpen = false;
-              void tick().then(() => multiBranchTrigger?.focus({ preventScroll: true }));
+              void tick().then(() => multiBranchAnchor?.focus({ preventScroll: true }));
             }}
           >完成</button>
         </div>
@@ -5214,24 +5109,15 @@
     color: var(--warning-text);
   }
 
-  /* R1/R6：历史多分支范围、HEAD 定位与嵌套目录树样式。 */
+  /* R1/R6：历史范围、HEAD 定位与嵌套目录树样式。 */
   .history-scope-row {
     display: flex;
     align-items: center;
-    gap: var(--space-4);
     min-width: 0;
   }
   .history-scope-row > :global(.branch-picker) {
     flex: 1 1 auto;
     min-width: 0;
-  }
-  .history-multi-branch-trigger {
-    flex: none;
-    white-space: nowrap;
-  }
-  .history-multi-branch-trigger.active {
-    color: var(--accent-text);
-    background: var(--accent-soft);
   }
   .history-head-notice {
     flex-wrap: wrap;

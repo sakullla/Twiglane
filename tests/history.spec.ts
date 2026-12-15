@@ -1103,16 +1103,16 @@ describe("历史面板", () => {
     const groups = () => [...document.querySelectorAll<HTMLElement>("[data-branch-group]")].map((node) => node.dataset.branchGroup);
     await waitFor(() => expect(trigger().textContent).toContain("当前分支（main）"));
     await fireEvent.click(trigger());
-    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "main"]);
+    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "多选分支…", "main"]);
     expect(groups()).toEqual(["feature", "fix"]);
     await fireEvent.click(screen.getByRole("button", { name: "展开分组 feature" }));
-    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "main", "feature/a", "feature/b"]);
+    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "多选分支…", "main", "feature/a", "feature/b"]);
     await fireEvent.keyDown(screen.getByLabelText("搜索历史范围"), { key: "Escape" });
 
     await view.rerender({ ...panelProps(), branchGroups: false });
     await fireEvent.click(trigger());
     expect(groups()).toEqual([]);
-    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "main", "feature/a", "feature/b", "fix/x"]);
+    expect(names()).toEqual(["当前分支（main）", "未推送的提交", "全部分支", "多选分支…", "main", "feature/a", "feature/b", "fix/x"]);
     historyPage.mockClear();
     await fireEvent.click(screen.getByRole("option", { name: "fix/x" }));
     expect(trigger().dataset.value).toBe("fix/x");

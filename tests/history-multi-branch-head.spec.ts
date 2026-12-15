@@ -221,8 +221,10 @@ describe("R1：HistoryPanel 嵌套目录树视图（单提交与多提交）", (
     expect(listViewPrefs.historyMode).toBe("flat");
     expect(container.querySelectorAll("[data-tree-dir]").length).toBe(0);
 
-    // 切换到嵌套目录树
-    const treeBtn = within(screen.getByRole("group", { name: "文件排列" })).getByRole("button", { name: "目录树" });
+    // 切换到目录树（平铺 / 目录二合一）
+    const viewGroup = screen.getByRole("group", { name: "文件排列" });
+    expect(within(viewGroup).getAllByRole("button")).toHaveLength(2);
+    const treeBtn = within(viewGroup).getByRole("button", { name: "目录" });
     await fireEvent.click(treeBtn);
     expect(listViewPrefs.historyMode).toBe("tree");
 
@@ -300,7 +302,9 @@ describe("R1：HistoryPanel 嵌套目录树视图（单提交与多提交）", (
     await fireEvent.click(secondRow, { shiftKey: true });
     await waitFor(() => expect(mocks.compareFiles).toHaveBeenCalled());
 
-    const unionTreeBtn = within(screen.getByRole("group", { name: "最终变更文件排列" })).getByRole("button", { name: "目录树" });
+    const unionViewGroup = screen.getByRole("group", { name: "最终变更文件排列" });
+    expect(within(unionViewGroup).getAllByRole("button")).toHaveLength(2);
+    const unionTreeBtn = within(unionViewGroup).getByRole("button", { name: "目录" });
     await fireEvent.click(unionTreeBtn);
 
     expect(container.querySelector('.history-union-files [data-tree-dir="src/lib"]')).toBeTruthy();
@@ -348,8 +352,10 @@ describe("R6/R7：多分支叠加筛选（斜杠分组、上限 32、切仓重�
     const { rerender } = render(HistoryPanel, { props: historyProps() });
     await screen.findByText("multi branch commit");
 
-    const trigger = screen.getByRole("button", { name: "多选分支…" });
-    await fireEvent.click(trigger);
+    // 多选分支收进历史范围下拉中，不再占据独立顶栏按钮
+    expect(document.querySelector("[data-history-multi-branches]")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /多选分支…/ }));
     await waitFor(() => expect(mocks.branchList).toHaveBeenCalled());
 
     // 应忽略 origin/HEAD，并展示分组 feature 与远程分组 origin
@@ -374,8 +380,8 @@ describe("R6/R7：多分支叠加筛选（斜杠分组、上限 32、切仓重�
       ),
     );
 
-    // 触发按钮显示已选数量，筛选 chip 出现并可一键清除
-    expect(document.querySelector("[data-history-multi-branches]")?.textContent).toContain("2 个分支");
+    // 历史范围触发按钮显示已选数量，筛选 chip 出现并可一键清除
+    expect(screen.getByRole("button", { name: "历史范围" }).textContent).toContain("2 个分支");
     const chip = document.querySelector<HTMLElement>('[data-history-chip="branches"]');
     expect(chip?.textContent).toContain("main + origin/dev");
 
@@ -389,7 +395,8 @@ describe("R6/R7：多分支叠加筛选（斜杠分组、上限 32、切仓重�
     expect(document.querySelector('[data-history-chip="branches"]')).toBeNull();
 
     // 重新勾选后再测试切换仓库自动重置多选分支
-    await fireEvent.click(screen.getByRole("button", { name: "多选分支…" }));
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /多选分支…/ }));
     await waitFor(() => expect(document.querySelector('[data-multi-branch-option="main"]')).toBeTruthy());
     await fireEvent.click(document.querySelector<HTMLElement>('[data-multi-branch-option="main"]')!);
     expect(document.querySelector('[data-history-chip="branches"]')).toBeTruthy();
@@ -443,7 +450,8 @@ describe("R6/R7：多分支叠加筛选（斜杠分组、上限 32、切仓重�
     render(HistoryPanel, { props: historyProps({ branchGroups: false }) });
     await screen.findByText("limit test");
 
-    await fireEvent.click(screen.getByRole("button", { name: "多选分支…" }));
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /多选分支…/ }));
     await waitFor(() => expect(document.querySelector('[data-multi-branch-option="b-00"]')).toBeTruthy());
 
     for (let i = 0; i < 32; i += 1) {
@@ -492,9 +500,10 @@ describe("R6/R7：多分支叠加筛选（斜杠分组、上限 32、切仓重�
     });
     await screen.findByText("remote commit");
 
-    const trigger = document.querySelector<HTMLButtonElement>("[data-history-multi-branches]")!;
-    expect(trigger.disabled).toBe(true);
-    expect(trigger.title).toContain("远端组件版本过旧，请升级后使用");
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    const multiOption = await screen.findByRole("option", { name: /多选分支…/ });
+    expect(multiOption.getAttribute("aria-disabled")).toBe("true");
+    expect(multiOption.getAttribute("title")).toContain("远端组件版本过旧，请升级后使用");
   });
 });
 
@@ -531,8 +540,10 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
     await fireEvent.click(screen.getByRole("option", { name: /older commit/ }));
     await screen.findByRole("heading", { name: "older commit" });
 
-    // 点击工具栏「定位到 HEAD」回到 HEAD
-    await fireEvent.click(screen.getByRole("button", { name: "定位到 HEAD" }));
+    // 定位到 HEAD 收进「更多历史工具」菜单，不再占据搜索栏独立按钮
+    expect(document.querySelector("[data-history-jump-head]")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /定位到 HEAD/ }));
     await screen.findByRole("heading", { name: "head commit" });
 
     // 再次选旧提交，通过 jumpHeadRequest prop 触发定位
@@ -577,7 +588,8 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
     render(HistoryPanel, { props: historyProps({ searchQuery: "needle" }) });
     await screen.findByRole("heading", { name: "needle match" });
 
-    await fireEvent.click(screen.getByRole("button", { name: "定位到 HEAD" }));
+    await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /定位到 HEAD/ }));
     const banner = await screen.findByText("当前 HEAD 被筛选条件隐藏");
     expect(banner).toBeTruthy();
 
@@ -619,9 +631,10 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
     });
 
     render(HistoryPanel, { props: historyProps({ opened: emptyOpened }) });
-    const btn = screen.getByRole("button", { name: "定位到 HEAD" }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(true);
-    expect(btn.title).toContain("当前仓库还没有提交");
+    await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
+    const item = await screen.findByRole("menuitem", { name: /定位到 HEAD/ });
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(item.textContent).toContain("当前仓库还没有提交");
   });
 });
 

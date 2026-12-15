@@ -66,6 +66,8 @@
   let cloneName = $state("");
   /** 克隆时同时初始化并检出子模块（`--recurse-submodules`）。缺省不勾选，与普通 `git clone` 一致。 */
   let cloneSubmodules = $state(false);
+  /** 克隆窗口里的「更多选项」默认折叠，保持主表单简洁。 */
+  let cloneMoreOpen = $state(false);
   /**
    * HTTP(S) 克隆被要求登录：就地展开用户名和密码（或访问令牌），用这组凭据重试。
    * 只对出错时的那个地址生效；改了地址就回到普通克隆。密码只留在内存里，关窗或成功后清掉。
@@ -83,6 +85,7 @@
     if (mode !== "clone") {
       authPassword = "";
       cloneError = null;
+      cloneMoreOpen = false;
     }
   });
 
@@ -581,10 +584,21 @@
         <label class="label" for="clone-name">目录名</label>
         <input id="clone-name" class="input" bind:value={cloneName} oninput={() => (cloneError = null)} placeholder="可留空，从地址推断" autocomplete="off" spellcheck="false" />
       </div>
-      <label class="confirm-option" data-clone-submodules>
-        <input type="checkbox" class="checkbox" bind:checked={cloneSubmodules} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-        <span>同时初始化子模块<small>克隆后立即检出仓库记录的子模块（含嵌套子模块）；不勾选时可稍后在改动或文件列表里初始化。</small></span>
-      </label>
+      <details class="clone-more" data-clone-more bind:open={cloneMoreOpen}>
+        <summary class="clone-more-summary">
+          <Icon name={cloneMoreOpen ? "chevron-down" : "chevron-right"} size={13} />
+          <span>更多选项</span>
+          {#if cloneSubmodules && !cloneMoreOpen}
+            <span class="clone-more-badge">初始化子模块</span>
+          {/if}
+        </summary>
+        <div class="clone-more-body">
+          <label class="confirm-option" data-clone-submodules>
+            <input type="checkbox" class="checkbox" bind:checked={cloneSubmodules} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
+            <span>同时初始化子模块<small>克隆后立即检出仓库记录的子模块（含嵌套子模块）；不勾选时可稍后在改动或文件列表里初始化。</small></span>
+          </label>
+        </div>
+      </details>
       {#if authActive && authPrompt}
         <div class="clone-auth" data-clone-auth>
           <HttpAuthForm

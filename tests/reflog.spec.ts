@@ -272,7 +272,7 @@ describe("历史工具栏入口", () => {
     expect(onOpenReflog).toHaveBeenCalledTimes(1);
   });
 
-  it("外壳不提供入口时不显示更多菜单", async () => {
+  it("外壳不提供扩展入口时更多菜单只保留定位到 HEAD，不显示操作记录等入口", async () => {
     historyPage.mockResolvedValue({ generation: 4, commits: [], hasMore: false, offset: 0, pageSize: 100, state: "ok" });
     render(HistoryPanel, {
       opened,
@@ -285,6 +285,10 @@ describe("历史工具栏入口", () => {
       onClearFile: () => {},
     });
     await waitFor(() => expect(historyPage).toHaveBeenCalled());
-    expect(screen.queryByRole("button", { name: "更多历史工具" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
+    expect(await screen.findByRole("menuitem", { name: /定位到 HEAD/ })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /操作记录/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /撤销上一步操作/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /二分排查/ })).toBeNull();
   });
 });

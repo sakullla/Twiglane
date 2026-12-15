@@ -88,26 +88,19 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
-  it("默认保持平铺列表，三态（列表 / 目录 / 嵌套树）切换写入本机偏好并在重载后保留", async () => {
+describe("FileList 二态排列持久化与嵌套目录树（R1）", () => {
+  it("默认保持平铺列表，二态（列表 / 目录）切换写入本机偏好并在重载后保留", async () => {
     renderTreeList();
     const flatBtn = screen.getByRole("button", { name: "列表" });
-    const dirBtn = screen.getByRole("button", { name: "目录" });
-    const treeBtn = screen.getByRole("button", { name: "嵌套树" });
+    const treeBtn = screen.getByRole("button", { name: "目录" });
+    expect(within(screen.getByRole("group", { name: "文件排列" })).getAllByRole("button")).toHaveLength(2);
 
     expect(listViewPrefs.changesMode).toBe("flat");
     expect(flatBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(dirBtn.getAttribute("aria-pressed")).toBe("false");
     expect(treeBtn.getAttribute("aria-pressed")).toBe("false");
     expect(document.querySelector("[data-tree-controls]")).toBeNull();
 
-    // 切到目录模式
-    await fireEvent.click(dirBtn);
-    expect(listViewPrefs.changesMode).toBe("dir");
-    expect(dirBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(JSON.parse(localStorage.getItem("twiglane.listViewPrefs") ?? "{}").changesMode).toBe("dir");
-
-    // 切到嵌套树模式
+    // 切到目录树模式
     await fireEvent.click(treeBtn);
     expect(listViewPrefs.changesMode).toBe("tree");
     expect(treeBtn.getAttribute("aria-pressed")).toBe("true");
@@ -117,12 +110,12 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
     cleanup();
     reloadListViewPrefs();
     renderTreeList();
-    expect(screen.getByRole("button", { name: "嵌套树" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "目录" }).getAttribute("aria-pressed")).toBe("true");
   });
 
   it("嵌套目录树支持单链目录压缩、缩进层级、目录优先自然排序与全部展开/折叠", async () => {
     renderTreeList();
-    await fireEvent.click(screen.getByRole("button", { name: "嵌套树" }));
+    await fireEvent.click(screen.getByRole("button", { name: "目录" }));
 
     // 未暂存分组下 src/lib 单链压缩，components 和 utils 缩进在 depth=1；已暂存下 docs/guides 单链压缩
     const dirs = [...document.querySelectorAll<HTMLElement>(".file-dir")];
@@ -173,7 +166,7 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
 
   it("搜索或状态筛选自动展开命中祖先目录且不改写用户原折叠集合", async () => {
     const view = renderTreeList();
-    await fireEvent.click(screen.getByRole("button", { name: "嵌套树" }));
+    await fireEvent.click(screen.getByRole("button", { name: "目录" }));
 
     // 手动折叠 unstaged:src/lib
     const srcLibToggle = within(
@@ -243,7 +236,7 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
         });
       },
     });
-    await fireEvent.click(screen.getByRole("button", { name: "嵌套树" }));
+    await fireEvent.click(screen.getByRole("button", { name: "目录" }));
 
     const list = document.querySelector<HTMLElement>(".file-list")!;
     list.focus();
@@ -275,7 +268,7 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
 
   it("目录级暂存、取消暂存与右键放弃自动排除冲突文件并提示说明", async () => {
     const { onStageAll, onUnstageAll, onDiscardDir } = renderTreeList();
-    await fireEvent.click(screen.getByRole("button", { name: "嵌套树" }));
+    await fireEvent.click(screen.getByRole("button", { name: "目录" }));
 
     // 未暂存分组下 src/lib 同时包含冲突文件 src/lib/conflict.ts（位于冲突分组）：
     // 点击行尾「暂存」只传递非冲突文件，并弹出排除提示。

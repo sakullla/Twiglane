@@ -227,20 +227,24 @@ describe("克隆窗口：同时初始化子模块", () => {
     await tick();
   }
 
-  it("缺省不勾选：请求与普通克隆一致", async () => {
+  it("缺省折叠在更多选项里且不勾选：请求与普通克隆一致", async () => {
     cloneRepository.mockResolvedValue({ path: "/parent/r", opened: {} });
     render(RepoDialogs, { props: repoProps() });
-    const box = screen.getByRole("checkbox", { name: /同时初始化子模块/ }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
+    const more = document.querySelector<HTMLDetailsElement>("[data-clone-more]")!;
+    expect(more).toBeTruthy();
+    expect(more.open).toBe(false);
     await fillAndStart();
     await waitFor(() => expect(cloneRepository).toHaveBeenCalledTimes(1));
     expect(cloneRepository.mock.calls[0]).toEqual(["https://e.com/r.git", "/parent", "", 5, null]);
   });
 
-  it("勾选后克隆带上 recurseSubmodules", async () => {
+  it("展开更多选项并勾选后克隆带上 recurseSubmodules", async () => {
     cloneRepository.mockResolvedValue({ path: "/parent/r", opened: {} });
     render(RepoDialogs, { props: repoProps() });
-    await fireEvent.click(screen.getByRole("checkbox", { name: /同时初始化子模块/ }));
+    await fireEvent.click(screen.getByText("更多选项"));
+    const box = screen.getByRole("checkbox", { name: /同时初始化子模块/ }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    await fireEvent.click(box);
     await fillAndStart();
     await waitFor(() => expect(cloneRepository).toHaveBeenCalledTimes(1));
     expect(cloneRepository.mock.calls[0]).toEqual(["https://e.com/r.git", "/parent", "", 5, null, true]);

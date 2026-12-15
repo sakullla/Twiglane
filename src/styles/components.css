@@ -459,7 +459,7 @@
 .pane-head > .icon-btn { flex: none; }
 /* R4：改动视图左栏顶条的轻量储藏计数徽标，仅在 count > 0 时出现，窄栏下仍完整保留。 */
 .pane-head > .pane-stash-btn { position: relative; }
-.pane-head > .pane-stash-btn.has-stash { width: auto; min-width: var(--control-h-24); padding: 0 var(--space-6); gap: var(--space-4); }
+.pane-head > .pane-stash-btn.has-stash { display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: var(--control-h-24); padding: 0 var(--space-6); gap: var(--space-4); }
 .stash-count-badge { display: inline-flex; align-items: center; justify-content: center; min-width: var(--control-h-16); height: var(--control-h-16); padding: 0 var(--space-4); border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-family: var(--mono); font-size: var(--text-xs); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; line-height: 1; }
 /* 视图切换是紧凑分段：与普通分段同高（--control-segmented），按内容取宽、不铺满左栏，
    把左栏头部的视觉重量还给内容；窄左栏时先收计数、再收文字（见下方容器查询）。 */
@@ -478,10 +478,10 @@
   .view-switcher button { min-width: 28px; padding: 0 var(--space-4); }
 }
 /* 设置里开启标签视图后多一个按钮：更早收起计数与文字。 */
-@container pane-head (max-width: 320px) {
+@container pane-head (max-width: 340px) {
   .view-switcher[data-tags] .count { display: none; }
 }
-@container pane-head (max-width: 280px) {
+@container pane-head (max-width: 300px) {
   .view-switcher[data-tags] button > span:not([class]) { display: none; }
   .view-switcher[data-tags] button { min-width: 28px; padding: 0 var(--space-4); }
 }
@@ -1279,8 +1279,16 @@ textarea.full-value.editable:focus { border-color: var(--accent); box-shadow: va
 .callout.warn { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning-text); }
 .callout.error { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger-text); }
 .clone-auth { display: grid; gap: var(--space-12); }
-/* 「记住凭据」不是危险选项：勾选时用强调色，不用确认框里的危险红。 */
-.clone-auth .confirm-option:has(input:checked) { background: var(--accent-softer); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
+/* 「记住凭据」与「初始化子模块」都不是危险选项：勾选时用强调色，不用确认框里的危险红。 */
+.clone-auth .confirm-option:has(input:checked),
+.clone-more .confirm-option:has(input:checked) { background: var(--accent-softer); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
+.clone-more { display: flex; flex-direction: column; }
+.clone-more-summary { display: inline-flex; align-items: center; gap: var(--space-4); align-self: flex-start; list-style: none; cursor: pointer; padding: var(--space-2) var(--space-4); margin-left: calc(var(--space-4) * -1); border-radius: var(--radius-sm); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); user-select: none; transition: var(--transition-colors); }
+.clone-more-summary::-webkit-details-marker { display: none; }
+.clone-more-summary:hover { color: var(--fg); background: var(--hover); }
+.clone-more-summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.clone-more-badge { display: inline-flex; align-items: center; height: var(--control-h-18); margin-left: var(--space-4); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.clone-more-body { padding-top: var(--space-8); }
 .callout .callout-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 
 /* ---------- 列表 ---------- */

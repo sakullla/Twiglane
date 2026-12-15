@@ -4,7 +4,7 @@
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { listViewPrefs, setChangesListMode, type FileListViewMode } from "../list-view-prefs.svelte";
   import { matchParts } from "../history";
-  import { bucketByDirectory, filterRows, groupFiles } from "../labels";
+  import { filterRows, groupFiles } from "../labels";
   import { joinMenuGroups } from "../menu-helpers";
   import type { DiffSide, FileChange, FileRow, FileSelection, SubmoduleEntry } from "../types";
   import {
@@ -139,7 +139,7 @@
     | DirItem
     | RowItem;
 
-  // 排列模式按本机偏好持久化（R1：平铺 / 按目录平铺 / 嵌套目录树）；折叠状态与状态筛选仅作用于当前会话。
+  // 排列模式按本机偏好持久化（R1：平铺 / 目录树）；折叠状态与状态筛选仅作用于当前会话。
   let viewMode = $derived<FileListViewMode>(listViewPrefs.changesMode);
   let collapsedDirs = $state<Set<string>>(new Set());
   let collapsedSections = $state<Set<SectionSide>>(new Set());
@@ -401,7 +401,6 @@
     side: SectionSide,
     rawPaths: readonly string[],
     dirPath: string,
-    mode: "dir" | "tree",
   ): { paths: string[]; excludedConflicted: number } {
     if (side === "conflicted") {
       return { paths: [], excludedConflicted: rawPaths.length };
@@ -413,9 +412,7 @@
       else safe.push(p);
     }
     for (const row of groups.conflicted) {
-      const underDir = mode === "tree"
-        ? (dirPath ? row.path.startsWith(`${dirPath}/`) : !row.path.includes("/"))
-        : splitPath(row.path).dir === dirPath;
+      const underDir = dirPath ? row.path.startsWith(`${dirPath}/`) : !row.path.includes("/");
       if (underDir) excluded.add(row.path);
     }
     return { paths: safe, excludedConflicted: excluded.size };
@@ -442,68 +439,38 @@
         allDirKeys: [],
       };
     }
-    if (viewMode === "tree") {
-      const tree = buildNestedPathTree(shown, {
-        collapsed: collapsedDirs,
-        forceExpanded: filtering,
-        prefix: side,
-      });
-      const built: Item[] = [header];
-      for (const node of tree.items) {
-        if (node.kind === "dir") {
-          const { paths: safePaths, excludedConflicted } = excludeConflictedPaths(side, node.paths, node.dirPath, "tree");
-          built.push({
-            kind: "dir",
-            side,
-            key: node.key,
-            directory: node.dirPath,
-            label: node.label,
-            depth: node.depth,
-            count: node.count,
-            paths: safePaths,
-            excludedConflicted,
-            collapsed: node.collapsed,
-            parentKey: node.parentKey,
-          });
-        } else {
-          built.push({
-            kind: "row",
-            row: node.row,
-            depth: node.depth,
-            parentKey: node.parentKey,
-          });
-        }
-      }
-      return { items: built, allDirKeys: tree.allDirKeys };
-    }
-    const items: Item[] = [header];
-    const allDirKeys: string[] = [];
-    for (const bucket of bucketByDirectory(shown)) {
-      const key = `${side}:${bucket.directory}`;
-      allDirKeys.push(key);
-      const dirCollapsed = !filtering && collapsedDirs.has(key);
-      const rawPaths = bucket.rows.map((row) => row.path);
-      const { paths: safePaths, excludedConflicted } = excludeConflictedPaths(side, rawPaths, bucket.directory, "dir");
-      items.push({
-        kind: "dir",
-        side,
-        key,
-        directory: bucket.directory,
-        label: bucket.directory || "仓库根目录",
-        depth: 0,
-        count: bucket.rows.length,
-        paths: safePaths,
-        excludedConflicted,
-        collapsed: dirCollapsed,
-        parentKey: null,
-      });
-      if (!dirCollapsed) {
-        for (const row of bucket.rows) {
-          items.push({ kind: "row", row, depth: 0, parentKey: key });
-        }
+    const tree = buildNestedPathTree(shown, {
+      collapsed: collapsedDirs,
+      forceExpanded: filtering,
+      prefix: side,
+    });
+    const built: Item[] = [header];
+    for (const node of tree.items) {
+      if (node.kind === "dir") {
+        const { paths: safePaths, excludedConflicted } = excludeConflictedPaths(side, node.paths, node.dirPath);
+        built.push({
+          kind: "dir",
+          side,
+          key: node.key,
+          directory: node.dirPath,
+          label: node.label,
+          depth: node.depth,
+          count: node.count,
+          paths: safePaths,
+          excludedConflicted,
+          collapsed: node.collapsed,
+          parentKey: node.parentKey,
+        });
+      } else {
+        built.push({
+          kind: "row",
+          row: node.row,
+          depth: node.depth,
+          parentKey: node.parentKey,
+        });
       }
     }
-    return { items, allDirKeys };
+    return { items: built, allDirKeys: tree.allDirKeys };
   }
 
   function shownRows(list: FileRow[]): FileRow[] {
@@ -1296,20 +1263,12 @@
     ><Icon name="list" size={14} /></button>
     <button
       type="button"
-      aria-pressed={viewMode === "dir"}
-      aria-label="目录"
-      data-file-view-mode="dir"
-      title="按目录分组"
-      onclick={() => setChangesListMode("dir")}
-    ><Icon name="folder" size={14} /></button>
-    <button
-      type="button"
       aria-pressed={viewMode === "tree"}
-      aria-label="嵌套树"
+      aria-label="目录"
       data-file-view-mode="tree"
-      title="嵌套目录树"
+      title="目录树"
       onclick={() => setChangesListMode("tree")}
-    ><Icon name="folder-open" size={14} /></button>
+    ><Icon name="folder" size={14} /></button>
   </div>
 </div>
 {#if hasAnyDirs}

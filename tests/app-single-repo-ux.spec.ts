@@ -617,7 +617,7 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     await openInitialRepo();
 
     // 切换到嵌套目录树模式
-    const treeBtn = screen.getByRole("button", { name: "嵌套树" });
+    const treeBtn = screen.getByRole("button", { name: "目录" });
     await fireEvent.click(treeBtn);
 
     const dirRow = await waitFor(() => {

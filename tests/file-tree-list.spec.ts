@@ -235,28 +235,31 @@ describe("listViewPrefs：文件清单模式持久化偏好", () => {
     expect(listViewPrefs.historyMode).toBe("flat");
 
     setChangesListMode("tree");
-    setHistoryListMode("dir");
+    setHistoryListMode("tree");
     expect(listViewPrefs.changesMode).toBe("tree");
-    expect(listViewPrefs.historyMode).toBe("dir");
+    expect(listViewPrefs.historyMode).toBe("tree");
 
     // 模拟内存复位后重新从 localStorage 加载。
     listViewPrefs.changesMode = "flat";
     listViewPrefs.historyMode = "flat";
     reloadListViewPrefs();
     expect(listViewPrefs.changesMode).toBe("tree");
-    expect(listViewPrefs.historyMode).toBe("dir");
+    expect(listViewPrefs.historyMode).toBe("tree");
   });
 
-  it("损坏或非法存储值安全退回默认值，支持三态循环切换", () => {
+  it("损坏或非法存储值安全退回默认值，历史遗留 dir 自动迁移为 tree，支持二态循环切换", () => {
     expect(parseStoredListViewPrefs(null)).toEqual({ changesMode: "flat", historyMode: "flat" });
     expect(parseStoredListViewPrefs("{broken json")).toEqual({ changesMode: "flat", historyMode: "flat" });
     expect(parseStoredListViewPrefs(JSON.stringify({ changesMode: "bogus", historyMode: "tree" }))).toEqual({
       changesMode: "flat",
       historyMode: "tree",
     });
+    expect(parseStoredListViewPrefs(JSON.stringify({ changesMode: "dir", historyMode: "dir" }))).toEqual({
+      changesMode: "tree",
+      historyMode: "tree",
+    });
 
-    expect(cycleFileListViewMode("flat")).toBe("dir");
-    expect(cycleFileListViewMode("dir")).toBe("tree");
+    expect(cycleFileListViewMode("flat")).toBe("tree");
     expect(cycleFileListViewMode("tree")).toBe("flat");
   });
 });

@@ -1,17 +1,17 @@
 /**
  * 文件清单展示模式偏好（本机，R1）：
- * - `changesMode`：改动视图文件列表（平铺 / 按目录平铺 / 嵌套目录树），默认 `"flat"`
- * - `historyMode`：提交历史文件清单（平铺 / 按目录平铺 / 嵌套目录树），默认 `"flat"`
+ * - `changesMode`：改动视图文件列表（平铺 / 目录树），默认 `"flat"`
+ * - `historyMode`：提交历史文件清单（平铺 / 目录树），默认 `"flat"`
  *
  * 与 diff-prefs.svelte.ts 一致只做容错读写：localStorage 不可用或内容损坏时退回默认值，
- * 之后的修改仍然在当前会话里生效。
+ * 历史遗留的 `"dir"` 值自动兼容映射到 `"tree"`。
  */
 
 const STORAGE_KEY = "twiglane.listViewPrefs";
 
-export type FileListViewMode = "flat" | "dir" | "tree";
+export type FileListViewMode = "flat" | "tree";
 
-export const FILE_LIST_VIEW_MODES: readonly FileListViewMode[] = Object.freeze(["flat", "dir", "tree"]);
+export const FILE_LIST_VIEW_MODES: readonly FileListViewMode[] = Object.freeze(["flat", "tree"]);
 
 const VALID_MODES = new Set<FileListViewMode>(FILE_LIST_VIEW_MODES);
 
@@ -26,6 +26,7 @@ const DEFAULTS: ListViewPrefs = {
 };
 
 function parseMode(value: unknown, fallback: FileListViewMode): FileListViewMode {
+  if (value === "dir") return "tree";
   return typeof value === "string" && VALID_MODES.has(value as FileListViewMode)
     ? (value as FileListViewMode)
     : fallback;

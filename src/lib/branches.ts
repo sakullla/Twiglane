@@ -134,3 +134,124 @@ export function trackingSummaryText(summary: TrackingSummary): string | null {
 export function trackingMap(tracks: readonly BranchTrack[] | null | undefined): Map<string, BranchTrack> {
   return new Map((tracks ?? []).map((track) => [track.name, track]));
 }
+
+export type LocalBranchStatusFilter = "all" | "merged" | "gone" | "sync";
+
+function toTrackingMap(
+  tracking: ReadonlyMap<string, BranchTrack> | readonly BranchTrack[] | null | undefined,
+): ReadonlyMap<string, BranchTrack> {
+  if (!tracking) return new Map();
+  return tracking instanceof Map ? tracking : trackingMap(tracking as readonly BranchTrack[]);
+}
+
+/**
+ * 按状态筛选本地分支（R3）：
+ * - `all`：全部本地分支；
+ * - `merged`：已完整合入默认主干；
+ * - `gone`：配置了上游但上游远程分支已删除；
+ * - `sync`：相对上游有领先或落后（ahead > 0 || behind > 0）。
+ * 始终自动过滤掉远程分支并保持原顺序。
+ */
+export function filterLocalBranchesByStatus(
+  branches: readonly BranchRecord[],
+  tracking: ReadonlyMap<string, BranchTrack> | readonly BranchTrack[] | null | undefined,
+  statusFilter: LocalBranchStatusFilter,
+): BranchRecord[] {
+  const local = branches.filter((branch) => !branch.remote);
+  if (statusFilter === "all") return local;
+  if (statusFilter === "merged") return local.filter((branch) => branch.merged === true);
+  const byName = toTrackingMap(tracking);
+  if (statusFilter === "gone") return local.filter((branch) => byName.get(branch.name)?.gone === true);
+  return local.filter((branch) => {
+    const track = byName.get(branch.name);
+    return track !== undefined && (track.ahead > 0 || track.behind > 0);
+  });
+}
+
+export interface BranchCleanupCandidate {
+  branch: BranchRecord;
+  name: string;
+  targetOid: string | null;
+  upstream: string | null;
+  merged: boolean;
+  gone: boolean;
+  ahead: number;
+  behind: number;
+  /** 上游已删除但尚未合入主干：默认安全删除 (-d) 会被 Git 拦截，清理确认页须明确警示。 */
+  unmergedGoneWarning: boolean;
+}
+
+export interface ExcludedCleanupBranches {
+  current: BranchRecord[];
+  main: BranchRecord[];
+  worktree: BranchRecord[];
+}
+
+export interface BranchCleanupClassification {
+  candidates: BranchCleanupCandidate[];
+  excluded: ExcludedCleanupBranches;
+}
+
+/**
+ * 分类批量清理候选本地分支（R3）：
+ * 强制保护并排除当前检出分支、主干分支（mainNames）以及被附属 worktree 占用的分支，
+ * 远程分支绝不进入清理候选。
+ */
+export function classifyBranchCleanupCandidates(
+  branches: readonly BranchRecord[],
+  tracking: ReadonlyMap<string, BranchTrack> | readonly BranchTrack[] | null | undefined,
+  mainNames: ReadonlySet<string> | readonly string[] | null | undefined,
+): BranchCleanupClassification {
+  const byName = toTrackingMap(tracking);
+  const protectedMain: ReadonlySet<string> =
+    mainNames instanceof Set ? mainNames : new Set(mainNames ?? []);
+
+  const candidates: BranchCleanupCandidate[] = [];
+  const excluded: ExcludedCleanupBranches = {
+    current: [],
+    main: [],
+    worktree: [],
+  };
+
+  for (const branch of branches) {
+    if (branch.remote) continue;
+    const isCurrent = branch.current === true;
+    const isMain = protectedMain.has(branch.name);
+    const hasWorktree = Boolean(branch.worktree);
+
+    if (isCurrent) excluded.current.push(branch);
+    if (isMain) excluded.main.push(branch);
+    if (hasWorktree) excluded.worktree.push(branch);
+    if (isCurrent || isMain || hasWorktree) continue;
+
+    const track = byName.get(branch.name);
+    const merged = branch.merged === true;
+    const gone = track?.gone === true;
+    const ahead = track?.ahead ?? 0;
+    const behind = track?.behind ?? 0;
+
+    candidates.push({
+      branch,
+      name: branch.name,
+      targetOid: branch.targetOid ?? null,
+      upstream: branch.upstream ?? track?.upstream ?? null,
+      merged,
+      gone,
+      ahead,
+      behind,
+      unmergedGoneWarning: gone && !merged,
+    });
+  }
+
+  return { candidates, excluded };
+}
+
+/** 快捷预设：全部已合并候选分支名。 */
+export function selectMergedCleanupNames(candidates: readonly BranchCleanupCandidate[]): string[] {
+  return candidates.filter((item) => item.merged).map((item) => item.name);
+}
+
+/** 快捷预设：全部上游已删除候选分支名。 */
+export function selectGoneCleanupNames(candidates: readonly BranchCleanupCandidate[]): string[] {
+  return candidates.filter((item) => item.gone).map((item) => item.name);
+}

@@ -27,10 +27,12 @@
       /** 区分本地独立审阅与 Cliora 审查提示。 */
       mode?: "local" | "cliora";
     } | null;
+    /** 所在顶栏右侧是否还有动作按钮（如改动视图的储藏与更多按钮），用于决定窄栏收起文字的阈值。 */
+    hasActions?: boolean;
     onView: (view: WorkspaceView) => void;
   }
 
-  let { view, changeCount = 0, showFiles = true, showTags = false, review = null, onView }: Props = $props();
+  let { view, changeCount = 0, showFiles = true, showTags = false, review = null, hasActions = false, onView }: Props = $props();
 
   const items = [
     { id: "changes", text: "改动", label: "改动", commandId: "view.changes", icon: "file-diff" },
@@ -42,7 +44,13 @@
   let visible = $derived(items.filter((item) => (showFiles || item.id !== "files") && (showTags || item.id !== "tags") && (review !== null || item.id !== "review")));
 </script>
 
-<nav class="segmented view-switcher" aria-label="视图" data-tags={showTags ? "" : undefined}>
+<nav
+  class="segmented view-switcher"
+  aria-label="视图"
+  data-tags={showTags ? "" : undefined}
+  data-count={visible.length}
+  data-has-actions={hasActions ? "" : undefined}
+>
   {#each visible as item (item.id)}
     {@const count = item.id === "changes" ? changeCount : item.id === "review" ? (review?.comments ?? 0) : 0}
     {@const reviewItem = item.id === "review"}

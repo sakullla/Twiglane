@@ -1828,19 +1828,42 @@
   }
 
   .status-filter-menu {
+    width: max-content;
     min-width: 148px;
     padding: var(--space-4);
     z-index: var(--z-menu);
   }
 
-  .status-check {
+  .status-filter-menu .menu-item {
+    align-items: center;
+    gap: var(--space-8);
+    min-height: var(--menu-item-height);
+    padding: var(--space-4) var(--space-8);
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
+  }
+
+  .status-filter-menu .menu-item > .status-check {
     display: inline-flex;
+    flex-direction: row;
     align-items: center;
     justify-content: center;
-    width: 14px;
-    height: 14px;
+    width: var(--icon-14);
+    height: var(--icon-14);
     flex: none;
     color: var(--accent-text);
+  }
+
+  .status-filter-menu .menu-item > span:not(.status-check) {
+    display: block;
+    flex: 1 0 auto;
+    white-space: nowrap;
+    font-weight: var(--weight-normal);
+  }
+
+  .status-filter-menu .menu-item[aria-checked="true"] > span:not(.status-check) {
+    font-weight: var(--weight-medium);
+    color: var(--fg);
   }
 
   .status-filter-bar {

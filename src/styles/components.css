@@ -467,8 +467,8 @@
 .view-switcher button { position: relative; flex: 0 1 auto; gap: var(--space-4); height: var(--control-segmented); padding: 0 var(--space-8); white-space: nowrap; min-width: 0; }
 .pane-head > .spacer { flex: 1; min-width: 0; }
 .view-switcher .count { height: var(--control-h-16); min-width: 16px; padding: 0 var(--space-4); font-size: var(--text-xs); }
-/* 左栏变窄时先收起计数，再窄就只留图标（名称与快捷键在 aria-label 和悬停提示里），
-   三个视图按钮的文字不会互相压叠，临时保存按钮也不被裁掉。 */
+/* 左栏变窄时先收起计数，再收紧内边距，最后才只留图标（名称与快捷键在 aria-label 和悬停提示里），
+   区分是否带右侧动作按钮（仅改动视图有储藏/更多）与按钮总数，避免审查等无右侧按钮的 300px 左栏过早藏字。 */
 @container pane-head (max-width: 250px) {
   .view-switcher .count { display: none; }
   .view-switcher button { padding: 0 var(--space-8); }
@@ -477,13 +477,38 @@
   .view-switcher button > span:not([class]) { display: none; }
   .view-switcher button { min-width: 28px; padding: 0 var(--space-4); }
 }
-/* 设置里开启标签视图后多一个按钮：更早收起计数与文字。 */
-@container pane-head (max-width: 340px) {
+@container pane-head (max-width: 240px) {
   .view-switcher[data-tags] .count { display: none; }
+  .view-switcher[data-tags] button { padding: 0 var(--space-6); gap: var(--space-2); }
+}
+@container pane-head (max-width: 220px) {
+  .view-switcher[data-tags] button > span:not([class]) { display: none; }
+  .view-switcher[data-tags] button { min-width: var(--control-h-28); padding: 0 var(--space-4); }
+}
+@container pane-head (max-width: 320px) {
+  .view-switcher[data-count="5"] .count { display: none; }
+  .view-switcher[data-count="5"] button { padding: 0 var(--space-6); gap: var(--space-2); }
+}
+@container pane-head (max-width: 270px) {
+  .view-switcher[data-count="5"] button > span:not([class]) { display: none; }
+  .view-switcher[data-count="5"] button { min-width: var(--control-h-28); padding: 0 var(--space-4); }
+}
+/* 带右侧动作按钮（改动视图的储藏与更多菜单）时按额外占位提前收紧。 */
+@container pane-head (max-width: 340px) {
+  .view-switcher[data-has-actions][data-tags] .count { display: none; }
+  .view-switcher[data-has-actions][data-tags] button { padding: 0 var(--space-6); gap: var(--space-2); }
 }
 @container pane-head (max-width: 300px) {
-  .view-switcher[data-tags] button > span:not([class]) { display: none; }
-  .view-switcher[data-tags] button { min-width: 28px; padding: 0 var(--space-4); }
+  .view-switcher[data-has-actions][data-tags] button > span:not([class]) { display: none; }
+  .view-switcher[data-has-actions][data-tags] button { min-width: var(--control-h-28); padding: 0 var(--space-4); }
+}
+@container pane-head (max-width: 380px) {
+  .view-switcher[data-has-actions][data-count="5"] .count { display: none; }
+  .view-switcher[data-has-actions][data-count="5"] button { padding: 0 var(--space-6); gap: var(--space-2); }
+}
+@container pane-head (max-width: 330px) {
+  .view-switcher[data-has-actions][data-count="5"] button > span:not([class]) { display: none; }
+  .view-switcher[data-has-actions][data-count="5"] button { min-width: var(--control-h-28); padding: 0 var(--space-4); }
 }
 .inline-error { margin: var(--space-8) var(--space-8) 0; padding: var(--space-8) var(--space-12); border-radius: var(--radius); background: var(--danger-soft); color: var(--danger-text); font-size: var(--text-sm); line-height: var(--leading-normal); }
 .file-tools { display: flex; align-items: center; gap: var(--space-6); padding: 0 var(--space-8) var(--space-8); flex: none; container-type: inline-size; container-name: file-tools; }

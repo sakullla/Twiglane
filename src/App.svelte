@@ -9082,7 +9082,7 @@
     <main class="content" data-app-main tabindex="-1">
       {#snippet paneHeadFor(stash: boolean, showBisect = true)}
         <div class="pane-head">
-          <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} showTags={tagsViewEnabled} review={reviewSwitch} onView={(view) => runCommand(`view.${view}`)} />
+          <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} showTags={tagsViewEnabled} review={reviewSwitch} hasActions={stash} onView={(view) => runCommand(`view.${view}`)} />
           <span class="spacer"></span>
           {#if stash}
             <!-- ADR-4 #7：改动视图左栏顶条仅留高频「临时保存」+「更多工作区工具」菜单，避免重复图标与裸眼图标噪音。 -->

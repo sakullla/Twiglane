@@ -4,9 +4,10 @@
   import { effectiveBinding, effectiveShortcutLabel, keyEventToBinding } from "../shortcut-bindings.svelte";
   import { tooltip } from "../actions/tooltip";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import { reuseDiffContent } from "../diff";
-  import type { DiffHunk, DiffResponse, FileRow, FileSelection, LineStat, OpenedRepository, PreviewSources } from "../types";
+  import type { DiffAlgorithm, DiffContextLines, DiffHunk, DiffResponse, FileRow, FileSelection, LineStat, OpenedRepository, PreviewSources } from "../types";
   import { appendDiffPage, BUSY_REASON, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
   import type { HunkNavReport } from "../diff";
   import { isTextEntry } from "../shortcuts";
@@ -54,8 +55,14 @@
      */
     loadDiff?: (
       row: FileRow,
-      page: { generation: number; requestId: number; offset: number; limit: number; context?: number },
+      page: { generation: number; requestId: number; offset: number; limit: number; context?: number; diffAlgorithm?: DiffAlgorithm },
     ) => Promise<DiffResponse>;
+    /** R2：设置内配置的 Diff 算法（默认 myers）。 */
+    diffAlgorithm?: DiffAlgorithm;
+    /** R2：可选上下文行数覆盖；不传时跟随 diffPrefs.contextLines。 */
+    contextLines?: DiffContextLines;
+    /** R2/R7：旧版 SSH 远端缺少 `diff_options` 特性时的降级原因；有值时回退默认 3 行与 myers。 */
+    contextDisabledReason?: string | null;
     /** 读取范围的身份（任务起点、HEAD、范围版本）：变化时旧响应整轮作废。 */
     scopeKey?: string;
     /** 只读范围（审查的任务净差异）：不能暂存、没有批量写入，工具条只保留阅读相关入口。 */
@@ -168,6 +175,9 @@
     onDiscard,
     onClear,
     loadDiff,
+    diffAlgorithm = "myers",
+    contextLines,
+    contextDisabledReason = null,
     scopeKey = "",
     readOnly = false,
     countLabel,
@@ -319,17 +329,34 @@
     });
   });
 
+  let effectiveContextLines = $derived<number>(
+    fullFile
+      ? fullContext
+      : contextDisabledReason
+        ? DEFAULT_CONTEXT_LINES
+        : (contextLines ?? diffPrefs.contextLines),
+  );
+  let effectiveAlgorithm = $derived<DiffAlgorithm>(
+    contextDisabledReason ? "myers" : diffAlgorithm,
+  );
+
   /**
-   * 仓库、状态快照、generation 或读取范围任何一个变了都算新的一轮：这个对象每轮都是新的，
-   * 响应回来时和它比身份，旧轮次的结果直接丢弃。已显示的差异留到新结果到达，不闪空白。
+   * 仓库、状态快照、generation、读取范围、Diff 算法或上下文行数任何一个变了都算新的一轮：
+   * 这个对象每轮都是新的，响应回来时和它比身份，旧轮次的结果直接丢弃。已显示的差异留到新结果到达，不闪空白。
    */
   let round = $derived.by(() => {
     // 追踪快照身份即可，完成记录和在途请求不应持有整份历史文件列表。
     void opened.snapshot;
+    const context = fullFile
+      ? fullContext
+      : effectiveContextLines !== DEFAULT_CONTEXT_LINES
+        ? effectiveContextLines
+        : undefined;
     return {
       repo: opened.summary.path,
       generation: opened.generation,
-      context: fullFile ? fullContext : undefined,
+      context,
+      algorithm: effectiveAlgorithm,
       // 任务范围身份：起点、HEAD 或范围版本一变，这一轮的差异与失败都不再属于当前结果。
       scope: readOnly ? scopeKey : "",
     };
@@ -370,8 +397,17 @@
     reading.set(key, at);
     try {
       const result = loadDiff
-        ? await loadDiff(row, { generation: at.generation, requestId: nextId(), offset: 0, limit: 0, context: at.context })
-        : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, 0, 0, at.context);
+        ? await loadDiff(row, {
+            generation: at.generation,
+            requestId: nextId(),
+            offset: 0,
+            limit: 0,
+            context: at.context,
+            ...(at.algorithm !== "myers" ? { diffAlgorithm: at.algorithm } : {}),
+          })
+        : at.algorithm !== "myers"
+          ? await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, 0, 0, at.context, undefined, at.algorithm)
+          : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, 0, 0, at.context);
       if (!current(key, at)) return;
       settled.set(key, at);
       diffs = { ...diffs, [key]: reuseDiffContent(diffs[key], result) };
@@ -405,8 +441,17 @@
     try {
       const offset = loaded.offset + loaded.lines.length;
       const page = loadDiff
-        ? await loadDiff(row, { generation: at.generation, requestId: nextId(), offset, limit: 400, context: at.context })
-        : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, offset, 400, at.context);
+        ? await loadDiff(row, {
+            generation: at.generation,
+            requestId: nextId(),
+            offset,
+            limit: 400,
+            context: at.context,
+            ...(at.algorithm !== "myers" ? { diffAlgorithm: at.algorithm } : {}),
+          })
+        : at.algorithm !== "myers"
+          ? await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, offset, 400, at.context, undefined, at.algorithm)
+          : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, offset, 400, at.context);
       if (current(key, at)) diffs = { ...diffs, [key]: appendDiffPage(loaded, page) };
     } catch (error) {
       if (current(key, at)) errors = { ...errors, [key]: normalizeError(error).message };

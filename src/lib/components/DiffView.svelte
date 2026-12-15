@@ -19,14 +19,14 @@
   } from "../external-tools";
   import { codePrefs, diffRowHeight, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { CONTEXT_EXPAND_STEP, HUNK_FIRST, HUNK_LAST, HUNK_NONE, analyzeDiffSpecials, buildExpandedDiffLines, changeRunIndexes, filterDiffHunks, formatFilePatch, formatHunkPatch, hunkCaption, hunkJump, hunkRowIndexes, lineSelectionScope, splitColumnsFit, toSideRows, visibleDiffLines, type ContextExpandSpec, type DisplayDiffLine, type HunkNavReport, type ViewLine, type WhitespaceFilter } from "../diff";
-  import { clearDiffFilterRules, DEFAULT_WHITESPACE_MODE, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
+  import { clearDiffFilterRules, DEFAULT_CONTEXT_LINES, DEFAULT_WHITESPACE_MODE, DIFF_CONTEXT_CHOICES, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, setContextLines, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
   import { rememberScroll } from "../checkout-context";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { codeContentSize, codeRuler, rulerPadding, scrollByRows, visibleRange } from "../layout";
   import { joinMenuGroups } from "../menu-helpers";
-  import type { DiffContextSlice, DiffHunk, DiffLineSelection, DiffResponse, FileSelection, PreviewSources } from "../types";
+  import type { DiffContextLines, DiffContextSlice, DiffHunk, DiffLineSelection, DiffResponse, FileSelection, PreviewSources } from "../types";
   import { BUSY_REASON, binarySizeText, sizeDelta, splitPath, type FileNavState } from "../ui";
   import { buildDiffDocuments, codeOf, signOf } from "../syntax/diffSyntax";
   import { createHighlight } from "../syntax/highlight.svelte";
@@ -215,6 +215,10 @@
     onHunkOffsets?: (offsets: number[]) => void;
     /** 子模块（gitlink）差异的「打开子模块」：把子模块作为独立仓库打开；不传时不显示入口。 */
     onOpenSubmodule?: (path: string) => void;
+    /** R2/R7：旧版 SSH 远端组件缺少 `diff_options` 特性时，禁用非默认上下文行数档位并展示升级提示。 */
+    contextDisabledReason?: string | null;
+    /** R2：用户在「更多差异工具」中切换上下文行数档位时的可选通知回调。 */
+    onContextLines?: (lines: DiffContextLines) => void;
   }
 
   /**
@@ -286,6 +290,8 @@
     onCopyText,
     onHunkOffsets,
     onOpenSubmodule,
+    contextDisabledReason = null,
+    onContextLines,
   }: Props = $props();
   const highlightOwner = Symbol("diff-find");
   let menu = $state<ContextMenuRequest | null>(null);
@@ -340,8 +346,18 @@
     ),
   );
   let activeFilterRules = $derived(hasActiveDiffFilters(diffPrefs));
-  /** 偏离默认的比对规则：只有这时才在工具条上常驻提示。 */
-  let customFilterRules = $derived(hasCustomDiffFilters(diffPrefs));
+  /** 仅比对规则（空白/空行/大小写）是否偏离默认。 */
+  let customCompareRules = $derived(
+    hasCustomDiffFilters({
+      whitespaceMode: diffPrefs.whitespaceMode,
+      ignoreBlankLines: diffPrefs.ignoreBlankLines,
+      ignoreCase: diffPrefs.ignoreCase,
+    }),
+  );
+  /** 上下文行数是否偏离默认 3 行（完整文件模式下不计为当前生效的自定义上下文）。 */
+  let customContextLines = $derived(!fullFile && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES);
+  /** 偏离默认的比对规则或上下文行数：只有这时才在工具条上提示，恢复默认会一并复位。 */
+  let customFilterRules = $derived(customCompareRules || customContextLines);
   let whitespaceFilter = $derived<WhitespaceFilter>(
     activeFilterRules && canFilterWhitespace
       ? filterDiffHunks(shown.lines, {
@@ -364,6 +380,17 @@
     if (diffPrefs.ignoreCase) parts.push("忽略大小写");
     return parts.join("、") || "精确比对";
   });
+  let activeRulePillText = $derived.by(() => {
+    if (!customContextLines) return activeFilterSummary;
+    const ctxText = `上下文 ${diffPrefs.contextLines} 行`;
+    return customCompareRules ? `${activeFilterSummary}、${ctxText}` : ctxText;
+  });
+  function chooseContextLines(next: DiffContextLines): void {
+    if (fullFile) return;
+    if (contextDisabledReason && next !== DEFAULT_CONTEXT_LINES) return;
+    setContextLines(next);
+    onContextLines?.(next);
+  }
   /* 过滤后仍然保持 origin 与行一一对应：右键按块操作还要按原始下标找块。 */
   let view = $derived.by(() => {
     if (whitespaceFilter.hunks.size === 0) return { lines: shown.lines as ViewLine[], origin: shown.origin };
@@ -1113,9 +1140,9 @@
   );
 
   /** 行选失效的全部触发条件：lineSelectionScope（文件、侧别、generation、布局、完整文件、过滤）
-      之外，再算上「显示空白」偏好，两者任何一个变了都清空选择。 */
+      之外，再算上「显示空白」与上下文行数偏好，任何一个变了都清空选择。 */
   let pickScope = $derived(
-    lineScope + "|" + (currentDiff?.snapshot ?? "-") + (diffPrefs.showWhitespace ? "|ws" : "|plain"),
+    lineScope + "|" + (currentDiff?.snapshot ?? "-") + (diffPrefs.showWhitespace ? "|ws" : "|plain") + `|ctx:${diffPrefs.contextLines}`,
   );
 
   $effect(() => {
@@ -1175,8 +1202,9 @@
     return null;
   }
 
-  /* 语言收进溢出菜单顶部的常驻行；「阅读文档」是上下文主动作，只在最窄档进菜单。 */
+  /* 语言与上下文行数收进溢出菜单顶部的常驻行；「阅读文档」是上下文主动作，只在最窄档进菜单。 */
   let showLanguageInMenu = $derived(Boolean(currentDiff && !currentDiff.binary && selection));
+  let showContextInMenu = $derived(Boolean(currentDiff && !currentDiff.binary && !currentDiff.preview && !conflicted && selection));
   let inlineReadDocument = $derived(tier !== "narrow" && Boolean(documentSides && selection));
 
   interface DiffTool {
@@ -1302,8 +1330,8 @@
           id: "compare-rules",
           label: "比对规则",
           icon: "filter",
-          pressed: customFilterRules,
-          state: customFilterRules ? "已调整" : "默认",
+          pressed: customCompareRules,
+          state: customCompareRules ? "已调整" : "默认",
           note: activeFilterSummary,
           submenu: true,
           keepOpen: true,
@@ -2904,9 +2932,9 @@
             type="button"
             class="diff-rule-pill"
             data-diff-rule-active
-            title={`当前比对规则：${activeFilterSummary}；点击恢复默认`}
+            title={`当前差异规则：${activeRulePillText}；点击恢复默认`}
             onclick={clearDiffFilterRules}
-          ><Icon name="filter" size={11} /><span>{activeFilterSummary}</span><Icon name="x" size={10} /></button>
+          ><Icon name="filter" size={11} /><span>{activeRulePillText}</span><Icon name="x" size={10} /></button>
         {/if}
         {#if currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0}
           <button
@@ -2966,6 +2994,56 @@
                      它自带弹层，展开时点按不冒泡到本菜单的外部关闭。 -->
                 <div class="diff-tool-language">
                   <LanguagePicker path={selection.path} />
+                </div>
+              {/if}
+              {#if selection && showContextInMenu && moreView === "root"}
+                <!-- R2：上下文行数档位放在既有「更多差异工具」弹层中，不在主工具条新增算法或上下文控件。 -->
+                <div class="diff-tool-context" data-diff-context-panel>
+                  <div class="diff-tool-context-head">
+                    <span class="diff-tool-context-title">上下文行数</span>
+                    {#if diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES}
+                      <span class="diff-tool-context-badge" data-diff-context-custom>
+                        {fullFile ? `已记住 ${diffPrefs.contextLines} 行` : `非默认 · ${diffPrefs.contextLines} 行`}
+                      </span>
+                    {/if}
+                    <span class="spacer"></span>
+                    {#if !fullFile && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES}
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm diff-tool-context-reset"
+                        data-diff-context-reset
+                        title="恢复默认上下文行数（3 行）"
+                        onclick={() => chooseContextLines(DEFAULT_CONTEXT_LINES)}
+                      >恢复默认</button>
+                    {/if}
+                  </div>
+                  <div class="segmented diff-tool-context-choices" role="group" aria-label="上下文行数">
+                    {#each DIFF_CONTEXT_CHOICES as linesChoice (linesChoice)}
+                      {@const choiceDisabled = fullFile || (Boolean(contextDisabledReason) && linesChoice !== DEFAULT_CONTEXT_LINES)}
+                      {@const isDefaultChoice = linesChoice === DEFAULT_CONTEXT_LINES}
+                      <button
+                        type="button"
+                        data-diff-context={linesChoice}
+                        aria-pressed={diffPrefs.contextLines === linesChoice}
+                        disabled={choiceDisabled}
+                        title={fullFile
+                          ? "完整文件模式下不适用"
+                          : choiceDisabled && contextDisabledReason
+                            ? contextDisabledReason
+                            : isDefaultChoice
+                              ? "默认显示改动前后 3 行上下文"
+                              : `显示改动前后 ${linesChoice} 行上下文`}
+                        onclick={() => chooseContextLines(linesChoice)}
+                      >{isDefaultChoice ? "3 行（默认）" : `${linesChoice} 行`}</button>
+                    {/each}
+                  </div>
+                  {#if fullFile}
+                    <p class="diff-tool-context-note" data-diff-context-note>
+                      完整文件模式下不适用；关闭完整文件后自动恢复已选的 {diffPrefs.contextLines} 行上下文。
+                    </p>
+                  {:else if contextDisabledReason}
+                    <p class="diff-tool-context-note warn" data-diff-context-note>{contextDisabledReason}</p>
+                  {/if}
                 </div>
               {/if}
             {/snippet}
@@ -3739,3 +3817,65 @@
     />
   {/if}
 </section>
+
+<style>
+  .diff-tool-context {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    padding: var(--space-8) var(--space-10);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .diff-tool-context-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    min-height: 20px;
+  }
+
+  .diff-tool-context-title {
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    color: var(--fg-muted);
+  }
+
+  .diff-tool-context-badge {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .diff-tool-context-reset {
+    height: 20px;
+    padding: 0 var(--space-6);
+    font-size: 11px;
+  }
+
+  .diff-tool-context-choices {
+    display: flex;
+    width: 100%;
+  }
+
+  .diff-tool-context-choices button {
+    flex: 1 1 auto;
+    justify-content: center;
+    white-space: nowrap;
+    font-size: var(--text-xs);
+    padding: 0 var(--space-6);
+  }
+
+  .diff-tool-context-note {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--fg-subtle);
+  }
+
+  .diff-tool-context-note.warn {
+    color: var(--warn-text, var(--fg-muted));
+  }
+</style>

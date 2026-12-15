@@ -1,8 +1,11 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { buildNestedPathTree } from "../file-tree-list";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { listViewPrefs, setChangesListMode, type FileListViewMode } from "../list-view-prefs.svelte";
   import { matchParts } from "../history";
   import { bucketByDirectory, filterRows, groupFiles } from "../labels";
+  import { joinMenuGroups } from "../menu-helpers";
   import type { DiffSide, FileChange, FileRow, FileSelection, SubmoduleEntry } from "../types";
   import {
     SUBMODULE_STATE_LABEL,
@@ -24,6 +27,7 @@
   import { TERMS } from "../glossary";
   import { DelayedFlag, optimisticChecked, type StageQueue } from "../stage-queue.svelte";
   import { toasts } from "../toasts.svelte";
+  import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import Kbd from "./Kbd.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -81,6 +85,13 @@
     onResolve?: (path: string) => void;
     /** 右键或 Shift+F10 / 菜单键：在 (x, y) 为这一行打开上下文菜单。 */
     onContextMenu?: (row: FileRow, point: { x: number; y: number }) => void;
+    /** 目录级放弃此目录下改动（已自动排除冲突文件，交给外壳走确认与最近放弃备份安全网）。 */
+    onDiscardDir?: (paths: string[], dirLabel: string) => void;
+    /** 目录行右键菜单覆盖入口；不传时使用组件内置目录上下文菜单。 */
+    onDirContextMenu?: (
+      dir: { side: DiffSide | "conflicted"; dirPath: string; label: string; paths: string[]; excludedConflicted: number },
+      point: { x: number; y: number },
+    ) => void;
     /** 搜索框的 id：多个列表同时保活时 id 不能重复。 */
     searchId?: string;
     /** 当前仓库的顶层子模块与状态：未初始化的子模块不在改动里，由列表上方的子模块条列出。 */
@@ -104,15 +115,36 @@
   }
 
   type SectionSide = DiffSide | "conflicted";
+  type DirItem = {
+    kind: "dir";
+    side: SectionSide;
+    key: string;
+    directory: string;
+    label: string;
+    depth: number;
+    count: number;
+    paths: string[];
+    excludedConflicted: number;
+    collapsed: boolean;
+    parentKey: string | null;
+  };
+  type RowItem = {
+    kind: "row";
+    row: FileRow;
+    depth: number;
+    parentKey: string | null;
+  };
   type Item =
     | { kind: "header"; side: SectionSide; count: number; paths: string[]; collapsed: boolean }
-    | { kind: "dir"; side: SectionSide; directory: string; label: string; count: number; paths: string[]; collapsed: boolean }
-    | { kind: "row"; row: FileRow };
+    | DirItem
+    | RowItem;
 
-  // 分组、分组折叠与变更状态筛选只改呈现，不写入设置。
-  let directoryMode = $state(false);
+  // 排列模式按本机偏好持久化（R1：平铺 / 按目录平铺 / 嵌套目录树）；折叠状态与状态筛选仅作用于当前会话。
+  let viewMode = $derived<FileListViewMode>(listViewPrefs.changesMode);
   let collapsedDirs = $state<Set<string>>(new Set());
   let collapsedSections = $state<Set<SectionSide>>(new Set());
+  let focusedDirKey = $state<string | null>(null);
+  let dirMenu = $state<ContextMenuRequest | null>(null);
   let statusFilter = $state<StatusFilter>("all");
   let statusMenuOpen = $state(false);
   let statusMenuAnchor = $state<HTMLDivElement | null>(null);
@@ -149,6 +181,8 @@
     onUnstageAll,
     onResolve,
     onContextMenu,
+    onDiscardDir,
+    onDirContextMenu,
     searchId = "file-search",
     submodules = [],
     onSubmoduleUpdate,
@@ -360,41 +394,116 @@
   });
 
   let filtering = $derived(query.trim().length > 0 || statusFilter !== "all");
+  let conflictedPathSet = $derived(new Set(groups.conflicted.map((row) => row.path)));
+
+  /** 计算目录下可批量操作的非冲突路径，并统计被自动排除的冲突文件数。 */
+  function excludeConflictedPaths(
+    side: SectionSide,
+    rawPaths: readonly string[],
+    dirPath: string,
+    mode: "dir" | "tree",
+  ): { paths: string[]; excludedConflicted: number } {
+    if (side === "conflicted") {
+      return { paths: [], excludedConflicted: rawPaths.length };
+    }
+    const excluded = new Set<string>();
+    const safe: string[] = [];
+    for (const p of rawPaths) {
+      if (conflictedPathSet.has(p)) excluded.add(p);
+      else safe.push(p);
+    }
+    for (const row of groups.conflicted) {
+      const underDir = mode === "tree"
+        ? (dirPath ? row.path.startsWith(`${dirPath}/`) : !row.path.includes("/"))
+        : splitPath(row.path).dir === dirPath;
+      if (underDir) excluded.add(row.path);
+    }
+    return { paths: safe, excludedConflicted: excluded.size };
+  }
 
   /**
-   * 分组只由全部行决定：隐藏已审阅与变更状态筛选只影响显示出来的行，
+   * 分组只由全部行决定：变更状态筛选只影响显示出来的行，
    * 表头数量与「全部暂存 / 全部取消暂存」的路径范围仍是完整分组。
-   * 搜索或状态筛选生效时自动展开已折叠分组（不改写用户原折叠集合），确保命中计数与可见行一致。
+   * 搜索或状态筛选生效时自动展开已折叠分组与匹配目录（不改写用户原折叠集合），确保命中计数与可见行一致。
    */
-  function sectionItems(
+  function buildSection(
     rows: FileRow[],
     shown: FileRow[],
     side: SectionSide,
     paths: string[],
-  ): Item[] {
-    if (rows.length === 0) return [];
+  ): { items: Item[]; allDirKeys: string[] } {
+    if (rows.length === 0) return { items: [], allDirKeys: [] };
     const collapsed = !filtering && collapsedSections.has(side);
     const header: Item = { kind: "header", side, count: rows.length, paths, collapsed };
-    if (collapsed) return [header];
-    if (!directoryMode) return [header, ...shown.map((row) => ({ kind: "row" as const, row }))];
+    if (collapsed) return { items: [header], allDirKeys: [] };
+    if (viewMode === "flat") {
+      return {
+        items: [header, ...shown.map((row) => ({ kind: "row" as const, row, depth: 0, parentKey: null }))],
+        allDirKeys: [],
+      };
+    }
+    if (viewMode === "tree") {
+      const tree = buildNestedPathTree(shown, {
+        collapsed: collapsedDirs,
+        forceExpanded: filtering,
+        prefix: side,
+      });
+      const built: Item[] = [header];
+      for (const node of tree.items) {
+        if (node.kind === "dir") {
+          const { paths: safePaths, excludedConflicted } = excludeConflictedPaths(side, node.paths, node.dirPath, "tree");
+          built.push({
+            kind: "dir",
+            side,
+            key: node.key,
+            directory: node.dirPath,
+            label: node.label,
+            depth: node.depth,
+            count: node.count,
+            paths: safePaths,
+            excludedConflicted,
+            collapsed: node.collapsed,
+            parentKey: node.parentKey,
+          });
+        } else {
+          built.push({
+            kind: "row",
+            row: node.row,
+            depth: node.depth,
+            parentKey: node.parentKey,
+          });
+        }
+      }
+      return { items: built, allDirKeys: tree.allDirKeys };
+    }
     const items: Item[] = [header];
+    const allDirKeys: string[] = [];
     for (const bucket of bucketByDirectory(shown)) {
       const key = `${side}:${bucket.directory}`;
+      allDirKeys.push(key);
       const dirCollapsed = !filtering && collapsedDirs.has(key);
+      const rawPaths = bucket.rows.map((row) => row.path);
+      const { paths: safePaths, excludedConflicted } = excludeConflictedPaths(side, rawPaths, bucket.directory, "dir");
       items.push({
         kind: "dir",
         side,
+        key,
         directory: bucket.directory,
         label: bucket.directory || "仓库根目录",
+        depth: 0,
         count: bucket.rows.length,
-        paths: bucket.rows.filter((row) => !row.unmerged).map((row) => row.path),
+        paths: safePaths,
+        excludedConflicted,
         collapsed: dirCollapsed,
+        parentKey: null,
       });
       if (!dirCollapsed) {
-        for (const row of bucket.rows) items.push({ kind: "row", row });
+        for (const row of bucket.rows) {
+          items.push({ kind: "row", row, depth: 0, parentKey: key });
+        }
       }
     }
-    return items;
+    return { items, allDirKeys };
   }
 
   function shownRows(list: FileRow[]): FileRow[] {
@@ -406,29 +515,42 @@
   let unstagedShown = $derived(shownRows(unstagedRows));
   let stagedShown = $derived(shownRows(stagedRows));
 
-  let items = $derived<Item[]>([
-    ...sectionItems(conflictedRows, conflictedShown, "conflicted", []),
-    ...sectionItems(
+  let builtSections = $derived.by(() => {
+    const conflicted = buildSection(conflictedRows, conflictedShown, "conflicted", []);
+    const unstaged = buildSection(
       unstagedRows,
       unstagedShown,
       "unstaged",
       unstagedRows.filter((row) => !row.unmerged).map((row) => row.path),
-    ),
-    ...sectionItems(
+    );
+    const staged = buildSection(
       stagedRows,
       stagedShown,
       "staged",
       stagedRows.filter((row) => !row.unmerged).map((row) => row.path),
-    ),
-  ]);
-  /** 满足全部筛选条件的行（不受分组折叠影响），用于空状态与匹配计数。 */
+    );
+    return {
+      items: [...conflicted.items, ...unstaged.items, ...staged.items],
+      allDirKeys: [...conflicted.allDirKeys, ...unstaged.allDirKeys, ...staged.allDirKeys],
+    };
+  });
+  let items = $derived<Item[]>(builtSections.items);
+  let allDirKeys = $derived<string[]>(builtSections.allDirKeys);
+  let hasAnyDirs = $derived(viewMode !== "flat" && allDirKeys.length > 0);
+  let allDirsCollapsed = $derived(hasAnyDirs && !filtering && allDirKeys.every((key) => collapsedDirs.has(key)));
+  let allDirsExpanded = $derived(hasAnyDirs && (filtering || allDirKeys.every((key) => !collapsedDirs.has(key))));
+  /** 满足全部筛选条件的行（不受分组或目录折叠影响），用于空状态与匹配计数。 */
   let matchedRows = $derived([...conflictedShown, ...unstagedShown, ...stagedShown]);
-  /** 当前展开分组中可键盘导航与框选的行（筛选时忽略折叠集合，与可见行一致）。 */
-  let rows = $derived([
-    ...(!filtering && collapsedSections.has("conflicted") ? [] : conflictedShown),
-    ...(!filtering && collapsedSections.has("unstaged") ? [] : unstagedShown),
-    ...(!filtering && collapsedSections.has("staged") ? [] : stagedShown),
-  ]);
+  /** 当前可见（跳过已折叠分组与已折叠目录子树）的文件行，用于多选框选与范围选择。 */
+  let rows = $derived(items.filter((item): item is RowItem => item.kind === "row").map((item) => item.row));
+  /** 当前可键盘导航的下标（平铺模式仅文件行；目录/嵌套树模式含目录行与文件行，已跳过折叠子树）。 */
+  let navigableIndexes = $derived.by(() => {
+    const out: number[] = [];
+    items.forEach((item, index) => {
+      if (item.kind === "row" || (viewMode !== "flat" && item.kind === "dir")) out.push(index);
+    });
+    return out;
+  });
   let scrollTop = $state(0);
   let viewport = $state(0);
   let list = $state<HTMLDivElement | null>(null);
@@ -646,6 +768,7 @@
 
   /** 普通点击、方向键：回到单选，这一行成为新的扩展起点。 */
   function single(row: FileSelection) {
+    focusedDirKey = null;
     anchor = plain(row);
     onSelect(plain(row));
   }
@@ -701,7 +824,7 @@
 
   function itemKey(item: Item): string {
     if (item.kind === "header") return `h:${item.side}`;
-    if (item.kind === "dir") return `d:${item.side}:${item.directory}`;
+    if (item.kind === "dir") return `d:${item.key}`;
     return duplicatePaths.has(item.row.path) ? `p:${item.row.side}:${item.row.path}` : `f:${item.row.path}`;
   }
 
@@ -715,6 +838,10 @@
     return items.findIndex((item) => item.kind === "row" && item.row.path === row.path && item.row.side === row.side);
   }
 
+  function dirIndexOf(key: string): number {
+    return items.findIndex((item) => item.kind === "dir" && item.key === key);
+  }
+
   function reveal(index: number) {
     const height = viewport > 0 ? viewport : (list?.clientHeight ?? 0);
     const next = scrollIndexIntoView(index, scrollTop, height, ROW_HEIGHT);
@@ -722,30 +849,184 @@
     if (list) list.scrollTop = next;
   }
 
-  function toggleDir(side: SectionSide, directory: string) {
-    const key = `${side}:${directory}`;
+  function setDirCollapsed(key: string, collapsed: boolean) {
     const next = new Set(collapsedDirs);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
+    if (collapsed) next.add(key);
+    else next.delete(key);
     collapsedDirs = next;
   }
 
+  function toggleDir(key: string) {
+    focusedDirKey = key;
+    if (filtering) return;
+    setDirCollapsed(key, !collapsedDirs.has(key));
+  }
+
+  function expandAllDirs() {
+    if (filtering || allDirKeys.length === 0) return;
+    const next = new Set(collapsedDirs);
+    for (const key of allDirKeys) next.delete(key);
+    collapsedDirs = next;
+  }
+
+  function collapseAllDirs() {
+    if (filtering || allDirKeys.length === 0) return;
+    const next = new Set(collapsedDirs);
+    for (const key of allDirKeys) next.add(key);
+    collapsedDirs = next;
+  }
+
+  function reportDirConflictExclusion(item: DirItem) {
+    if (item.excludedConflicted <= 0) return;
+    toasts.info(
+      item.paths.length > 0
+        ? `目录「${item.label}」操作已自动排除 ${item.excludedConflicted} 个冲突文件`
+        : `目录「${item.label}」下仅含 ${item.excludedConflicted} 个冲突文件，已自动排除`,
+      { dedupeKey: `dir-conflict-exclude:${item.key}` },
+    );
+  }
+
+  function runDirStage(item: DirItem) {
+    if (item.side !== "unstaged" || !canStage()) return;
+    reportDirConflictExclusion(item);
+    if (item.paths.length === 0) return;
+    if (onStageAll) onStageAll(item.paths);
+    else for (const path of item.paths) onStage(path);
+  }
+
+  function runDirUnstage(item: DirItem) {
+    if (item.side !== "staged" || !canStage()) return;
+    reportDirConflictExclusion(item);
+    if (item.paths.length === 0) return;
+    if (onUnstageAll) onUnstageAll(item.paths);
+    else for (const path of item.paths) onUnstage(path);
+  }
+
+  function runDirDiscard(item: DirItem) {
+    if (item.side === "conflicted" || !canWrite()) return;
+    reportDirConflictExclusion(item);
+    if (item.paths.length === 0) return;
+    if (onDiscardDir) onDiscardDir(item.paths, item.label);
+    else onBatchDiscard?.(item.paths);
+  }
+
+  function openDirContextMenu(item: DirItem, point: { x: number; y: number }) {
+    focusedDirKey = item.key;
+    if (onDirContextMenu) {
+      onDirContextMenu(
+        {
+          side: item.side,
+          dirPath: item.directory,
+          label: item.label,
+          paths: item.paths,
+          excludedConflicted: item.excludedConflicted,
+        },
+        point,
+      );
+      return;
+    }
+    const excludeSuffix = item.excludedConflicted > 0 ? `（排除 ${item.excludedConflicted} 个冲突）` : "";
+    const primaryGroup: ContextMenuEntry[] = [];
+    const dangerGroup: ContextMenuEntry[] = [];
+    const viewGroup: ContextMenuEntry[] = [];
+
+    if (item.side === "unstaged") {
+      primaryGroup.push({
+        id: "stage-dir",
+        label: `暂存此目录${excludeSuffix}`,
+        icon: "plus",
+        disabledReason: shownStageDisabled
+          ? BUSY_REASON
+          : item.paths.length === 0
+            ? "此目录下没有可暂存的非冲突文件"
+            : undefined,
+        run: () => runDirStage(item),
+      });
+      if (onDiscardDir || onBatchDiscard) {
+        dangerGroup.push({
+          id: "discard-dir",
+          label: `放弃此目录下改动${excludeSuffix}`,
+          icon: "undo",
+          danger: true,
+          disabledReason: shownDisabled
+            ? BUSY_REASON
+            : item.paths.length === 0
+              ? "此目录下没有可放弃的非冲突文件"
+              : undefined,
+          run: () => runDirDiscard(item),
+        });
+      }
+    } else if (item.side === "staged") {
+      primaryGroup.push({
+        id: "unstage-dir",
+        label: `取消暂存此目录${excludeSuffix}`,
+        icon: "minus",
+        disabledReason: shownStageDisabled
+          ? BUSY_REASON
+          : item.paths.length === 0
+            ? "此目录下没有可取消暂存的非冲突文件"
+            : undefined,
+        run: () => runDirUnstage(item),
+      });
+      if (onDiscardDir || onBatchDiscard) {
+        dangerGroup.push({
+          id: "discard-dir",
+          label: `放弃此目录下改动${excludeSuffix}`,
+          icon: "undo",
+          danger: true,
+          disabledReason: shownDisabled
+            ? BUSY_REASON
+            : item.paths.length === 0
+              ? "此目录下没有可放弃的非冲突文件"
+              : undefined,
+          run: () => runDirDiscard(item),
+        });
+      }
+    } else {
+      primaryGroup.push({
+        id: "conflicted-dir-blocked",
+        label: "冲突目录不支持批量暂存或放弃",
+        icon: "alert",
+        disabledReason: "冲突文件需先逐一解决冲突后再暂存",
+      });
+    }
+
+    viewGroup.push({
+      id: "toggle-dir",
+      label: item.collapsed ? "展开此目录" : "折叠此目录",
+      icon: item.collapsed ? "chevron-down" : "chevron-right",
+      disabledReason: filtering ? "筛选期间自动展开匹配目录" : undefined,
+      run: () => toggleDir(item.key),
+    });
+
+    dirMenu = {
+      x: point.x,
+      y: point.y,
+      entries: joinMenuGroups(primaryGroup, dangerGroup, viewGroup),
+      label: `目录 ${item.label} 的操作`,
+    };
+  }
+
+  // 切回平铺或目录消失时清理目录焦点。
+  $effect(() => {
+    const mode = viewMode;
+    const key = focusedDirKey;
+    const currentItems = items;
+    if (key && (mode === "flat" || !currentItems.some((item) => item.kind === "dir" && item.key === key))) {
+      focusedDirKey = null;
+    }
+  });
+
+  // 搜索生效时仅定位首个命中文件，不改写用户保存的 collapsedDirs（由 filtering 自动临时展开）。
   let revealedQuery = "";
   $effect(() => {
     const needle = query.trim();
-    const mode = directoryMode;
+    const mode = viewMode;
     const first = rows[0];
-    if (!mode || !needle || !first) return;
+    if (mode === "flat" || !needle || !first) return;
     const token = `${needle}:${first.path}:${first.side}`;
     if (token === revealedQuery) return;
     revealedQuery = token;
-    const next = new Set(collapsedDirs);
-    let changed = false;
-    for (const row of rows) {
-      const key = `${row.side}:${row.path.includes("/") ? row.path.slice(0, row.path.lastIndexOf("/")) : ""}`;
-      if (next.delete(key)) changed = true;
-    }
-    if (changed) collapsedDirs = next;
     queueMicrotask(() => reveal(itemIndexOf(first)));
   });
 
@@ -790,15 +1071,39 @@
     list?.focus({ preventScroll: true });
   }
 
+  function focusNavigableItem(itemIdx: number) {
+    const target = items[itemIdx];
+    if (!target || target.kind === "header") return;
+    reveal(itemIdx);
+    if (target.kind === "dir") {
+      focusedDirKey = target.key;
+    } else {
+      single(target.row);
+    }
+  }
+
   function onKey(event: KeyboardEvent) {
     if (event.target instanceof Element && event.target.closest("button")) return;
-    const current = focusIndex();
-    if ((event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) && current >= 0 && onContextMenu) {
-      event.preventDefault();
-      const element = list?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
-      const rect = element?.getBoundingClientRect();
-      onContextMenu(rows[current], rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
-      return;
+    const activeDirIndex = focusedDirKey !== null ? dirIndexOf(focusedDirKey) : -1;
+    const activeDirItem = activeDirIndex >= 0 ? (items[activeDirIndex] as DirItem) : null;
+    const current = activeDirItem ? -1 : focusIndex();
+    const currentItemIndex = activeDirIndex >= 0 ? activeDirIndex : focusRow ? itemIndexOf(focusRow) : -1;
+
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      if (activeDirItem) {
+        event.preventDefault();
+        const element = list?.querySelector<HTMLElement>(`.file-dir[data-dir-key="${CSS.escape(activeDirItem.key)}"]`);
+        const rect = element?.getBoundingClientRect();
+        openDirContextMenu(activeDirItem, rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
+        return;
+      }
+      if (current >= 0 && onContextMenu) {
+        event.preventDefault();
+        const element = list?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
+        const rect = element?.getBoundingClientRect();
+        onContextMenu(rows[current], rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
+        return;
+      }
     }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a") {
       event.preventDefault();
@@ -817,11 +1122,43 @@
       document.getElementById(searchId)?.focus();
       return;
     }
-    if ((event.key === "ArrowUp" || event.key === "k") && !event.shiftKey && current === 0) {
+
+    // 目录与嵌套树模式下的左右键展开/折叠与父子跳转（R1）。
+    if (viewMode !== "flat" && !event.shiftKey && currentItemIndex >= 0) {
+      const currentItem = items[currentItemIndex];
+      if (event.key === "ArrowRight" && currentItem?.kind === "dir") {
+        event.preventDefault();
+        if (currentItem.collapsed && !filtering) {
+          setDirCollapsed(currentItem.key, false);
+        } else {
+          const nextItem = items[currentItemIndex + 1];
+          if (nextItem && nextItem.kind !== "header" && nextItem.parentKey === currentItem.key) {
+            focusNavigableItem(currentItemIndex + 1);
+          }
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        if (currentItem?.kind === "dir" && !currentItem.collapsed && !filtering) {
+          event.preventDefault();
+          setDirCollapsed(currentItem.key, true);
+          return;
+        }
+        if (currentItem && currentItem.kind !== "header" && currentItem.parentKey !== null) {
+          event.preventDefault();
+          const parentIdx = dirIndexOf(currentItem.parentKey);
+          if (parentIdx >= 0) focusNavigableItem(parentIdx);
+          return;
+        }
+      }
+    }
+
+    if (activeDirItem && (event.key === " " || event.key === "Enter") && !event.shiftKey) {
       event.preventDefault();
-      document.getElementById(searchId)?.focus();
+      if (!filtering) setDirCollapsed(activeDirItem.key, !activeDirItem.collapsed);
       return;
     }
+
     if (event.key === " " && current >= 0) {
       event.preventDefault();
       toggle(rows[current]);
@@ -833,14 +1170,47 @@
       if (canWrite()) onResolve(rows[current].path);
       return;
     }
+
+    // 多选 Shift+↑/↓ 继续在可见文件行间扩展。
+    if (event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      const move = nextIndex(current, event.key, rows.length);
+      if (move === null) return;
+      event.preventDefault();
+      const row = rows[move];
+      if (!row) return;
+      focusedDirKey = null;
+      reveal(itemIndexOf(row));
+      extendTo(row, true);
+      return;
+    }
+
+    // 目录与嵌套树模式下，↑/↓/j/k/Home/End 在目录行与可见文件行之间移动（自动跳过折叠子树）。
+    if (viewMode !== "flat") {
+      const navPos = currentItemIndex >= 0 ? navigableIndexes.indexOf(currentItemIndex) : -1;
+      if ((event.key === "ArrowUp" || event.key === "k") && !event.shiftKey && navPos === 0) {
+        event.preventDefault();
+        document.getElementById(searchId)?.focus();
+        return;
+      }
+      const nextNavPos = nextIndex(navPos, event.key, navigableIndexes.length);
+      if (nextNavPos === null) return;
+      event.preventDefault();
+      focusNavigableItem(navigableIndexes[nextNavPos]);
+      return;
+    }
+
+    if ((event.key === "ArrowUp" || event.key === "k") && !event.shiftKey && current === 0) {
+      event.preventDefault();
+      document.getElementById(searchId)?.focus();
+      return;
+    }
     const move = nextIndex(current, event.key, rows.length);
     if (move === null) return;
     event.preventDefault();
     const row = rows[move];
     if (!row) return;
     reveal(itemIndexOf(row));
-    if (event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) extendTo(row, true);
-    else single(row);
+    single(row);
   }
 </script>
 
@@ -916,10 +1286,56 @@
     {/if}
   </div>
   <div class="segmented icon-segmented" role="group" aria-label="文件排列">
-    <button type="button" aria-pressed={!directoryMode} aria-label="列表" title="平铺列表" onclick={() => (directoryMode = false)}><Icon name="list" size={14} /></button>
-    <button type="button" aria-pressed={directoryMode} aria-label="目录" title="按目录分组" onclick={() => (directoryMode = true)}><Icon name="folder" size={14} /></button>
+    <button
+      type="button"
+      aria-pressed={viewMode === "flat"}
+      aria-label="列表"
+      data-file-view-mode="flat"
+      title="平铺列表"
+      onclick={() => setChangesListMode("flat")}
+    ><Icon name="list" size={14} /></button>
+    <button
+      type="button"
+      aria-pressed={viewMode === "dir"}
+      aria-label="目录"
+      data-file-view-mode="dir"
+      title="按目录分组"
+      onclick={() => setChangesListMode("dir")}
+    ><Icon name="folder" size={14} /></button>
+    <button
+      type="button"
+      aria-pressed={viewMode === "tree"}
+      aria-label="嵌套树"
+      data-file-view-mode="tree"
+      title="嵌套目录树"
+      onclick={() => setChangesListMode("tree")}
+    ><Icon name="folder-open" size={14} /></button>
   </div>
 </div>
+{#if hasAnyDirs}
+  <div class="file-tree-bar" role="group" aria-label="目录展开控制" data-tree-controls>
+    <button
+      type="button"
+      class="btn btn-ghost btn-sm"
+      aria-label="全部展开"
+      title={filtering ? "筛选期间已自动展开匹配目录" : "展开全部目录"}
+      disabled={filtering || allDirsExpanded}
+      onclick={expandAllDirs}
+    >
+      <Icon name="chevron-down" size={12} /><span>全部展开</span>
+    </button>
+    <button
+      type="button"
+      class="btn btn-ghost btn-sm"
+      aria-label="全部折叠"
+      title={filtering ? "筛选期间保持匹配目录展开" : "折叠全部目录"}
+      disabled={filtering || allDirsCollapsed}
+      onclick={collapseAllDirs}
+    >
+      <Icon name="chevron-right" size={12} /><span>全部折叠</span>
+    </button>
+  </div>
+{/if}
 {#if statusFilter !== "all"}
   <div class="status-filter-bar" role="status">
     <span class="status-filter-chip">
@@ -1224,40 +1640,58 @@
             {/if}
           </div>
         {:else if item.kind === "dir"}
-          <div class="file-dir" role="presentation" style={`top:${top}px;height:${ROW_HEIGHT}px`}>
+          {@const dirFocused = focusedDirKey === item.key}
+          {@const excludeHint = item.excludedConflicted > 0 ? `（自动排除 ${item.excludedConflicted} 个冲突文件）` : ""}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="file-dir"
+            class:focused={dirFocused}
+            role="presentation"
+            data-dir-key={item.key}
+            data-dir-path={item.directory}
+            data-depth={item.depth}
+            data-dir-focused={dirFocused ? "true" : undefined}
+            style={`top:${top}px;height:${ROW_HEIGHT}px${viewMode === "tree" && item.depth > 0 ? `;padding-left:${8 + item.depth * 12}px` : ""}`}
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              openDirContextMenu(item, { x: event.clientX, y: event.clientY });
+            }}
+          >
             <button
               type="button"
               class="dir-name"
               aria-expanded={!item.collapsed}
-              onclick={() => toggleDir(item.side, item.directory)}
+              title={item.directory || "仓库根目录"}
+              onclick={() => {
+                toggleDir(item.key);
+                list?.focus({ preventScroll: true });
+              }}
             >
               <Icon name={item.collapsed ? "chevron-right" : "chevron-down"} size={13} />
-              <span>{item.label}</span>
+              <span class="dir-label">{#if query.trim()}{#each matchParts(item.label, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{:else}{item.label}{/if}</span>
               <span class="count">{item.count}</span>
             </button>
             <span class="spacer"></span>
-            {#if item.side === "unstaged" && onStageAll && item.paths.length > 0}
+            {#if item.side === "unstaged" && item.paths.length > 0}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
                 disabled={shownStageDisabled}
-                title={shownStageDisabled ? BUSY_REASON : undefined}
-                aria-label={`暂存 ${item.label}`}
+                title={shownStageDisabled ? BUSY_REASON : `暂存 ${item.label} 下 ${item.paths.length} 个文件${excludeHint}`}
                 onclick={(event) => {
                   event.stopPropagation();
-                  if (canStage()) onStageAll(item.paths);
+                  runDirStage(item);
                 }}
               >暂存</button>
-            {:else if item.side === "staged" && onUnstageAll && item.paths.length > 0}
+            {:else if item.side === "staged" && item.paths.length > 0}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
                 disabled={shownStageDisabled}
-                title={shownStageDisabled ? BUSY_REASON : undefined}
-                aria-label={`取消暂存 ${item.label}`}
+                title={shownStageDisabled ? BUSY_REASON : `取消暂存 ${item.label} 下 ${item.paths.length} 个文件${excludeHint}`}
                 onclick={(event) => {
                   event.stopPropagation();
-                  if (canStage()) onUnstageAll(item.paths);
+                  runDirUnstage(item);
                 }}
               >取消暂存</button>
             {/if}
@@ -1272,8 +1706,9 @@
             class="file-row"
             role="option"
             data-stage-pending={queued ? "" : undefined}
+            data-depth={viewMode === "tree" ? item.depth : undefined}
             aria-label={row.path}
-            style={`top:${top + ROW_GAP / 2}px;height:${ROW_HEIGHT - ROW_GAP}px`}
+            style={`top:${top + ROW_GAP / 2}px;height:${ROW_HEIGHT - ROW_GAP}px${viewMode === "tree" && item.depth > 0 ? `;padding-left:${8 + item.depth * 12}px` : ""}`}
             aria-selected={isSelected(row)}
             data-member={multi && isSelected(row) && !isFocus(row) ? "" : undefined}
             tabindex="-1"
@@ -1339,7 +1774,7 @@
               <span class="fn">{#if query.trim()}{#each matchParts(parts.name, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{:else}{parts.name}{/if}</span>
               {#if row.originalPath}
                 <span class="fd from" title={`重命名自 ${row.originalPath}`}>← {row.originalPath}</span>
-              {:else if parts.dir}
+              {:else if parts.dir && viewMode !== "tree"}
                 <span class="fd"><bdi>{#if query.trim()}{#each matchParts(parts.dir, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}{:else}{parts.dir}{/if}</bdi></span>
               {/if}
             </span>
@@ -1416,6 +1851,9 @@
     </div>
   {/if}
 </div>
+{#if dirMenu}
+  <ContextMenu request={dirMenu} onClose={() => (dirMenu = null)} />
+{/if}
 
 <style>
   .status-filter-anchor {
@@ -1648,5 +2086,35 @@
   .file-group-toggle:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
+  }
+
+  .file-tree-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-2) var(--space-12);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    flex: none;
+  }
+
+  .file-tree-bar .btn {
+    height: var(--control-height-xs);
+    padding: 0 var(--space-6);
+    font-size: var(--text-xs);
+    gap: var(--space-4);
+  }
+
+  .file-dir.focused {
+    background: var(--accent-softer);
+    outline: 1px solid var(--focus);
+    outline-offset: -1px;
+  }
+
+  .dir-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

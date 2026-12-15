@@ -2,10 +2,11 @@
   import { onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { FULL_FILE_CONTEXT } from "../diff";
   import { normalizeError } from "../errors";
   import { commitFileLabel, commitLineStat } from "../history";
-  import type { CommitDetail, DiffHunk, DiffResponse, FileSelection, OpenedRepository, PreviewSources } from "../types";
+  import type { CommitDetail, DiffAlgorithm, DiffContextLines, DiffHunk, DiffResponse, FileSelection, OpenedRepository, PreviewSources } from "../types";
   import { blockTops, blockWindow, splitPath, statusMark } from "../ui";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
@@ -35,12 +36,59 @@
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     /** 复制差异/补丁文本：交给宿主走统一的剪贴板写入与提示反馈。 */
     onCopyText?: (text: string, what: string) => void | Promise<void>;
+    /** R2：设置内配置的 Diff 算法（默认 myers）。 */
+    diffAlgorithm?: DiffAlgorithm;
+    /** R2：可选上下文行数覆盖；不传时跟随 diffPrefs.contextLines。 */
+    contextLines?: DiffContextLines;
+    /** R2/R7：旧版 SSH 远端缺少 `diff_options` 特性时的降级原因；有值时回退默认 3 行与 myers。 */
+    contextDisabledReason?: string | null;
   }
 
-  let { opened, active = true, detail, parent, focusPath = null, onFocusPath, disabled, nextId, onGeneration, onFailure, onFileHistory, onBlame, fullFile = false, onFullFile, onReadDocument, onCopyText }: Props = $props();
-  /** 完整文件时追加上下文参数；只看改动时保持后端默认的 3 行。 */
-  function contextArgs(): [] | [number] {
-    return fullFile ? [FULL_FILE_CONTEXT] : [];
+  let {
+    opened,
+    active = true,
+    detail,
+    parent,
+    focusPath = null,
+    onFocusPath,
+    disabled,
+    nextId,
+    onGeneration,
+    onFailure,
+    onFileHistory,
+    onBlame,
+    fullFile = false,
+    onFullFile,
+    onReadDocument,
+    onCopyText,
+    diffAlgorithm = "myers",
+    contextLines,
+    contextDisabledReason = null,
+  }: Props = $props();
+  let effectiveContextLines = $derived<number>(
+    fullFile
+      ? FULL_FILE_CONTEXT
+      : contextDisabledReason
+        ? DEFAULT_CONTEXT_LINES
+        : (contextLines ?? diffPrefs.contextLines),
+  );
+  let effectiveAlgorithm = $derived<DiffAlgorithm>(
+    contextDisabledReason ? "myers" : diffAlgorithm,
+  );
+  /** 仅在非默认上下文或非默认算法时追加尾部参数，默认读取保持 8 参数签名不变。 */
+  function readCommitDiff(path: string, generation: number, offset: number, limit: number): Promise<DiffResponse> {
+    const ctx = fullFile
+      ? FULL_FILE_CONTEXT
+      : effectiveContextLines !== DEFAULT_CONTEXT_LINES
+        ? effectiveContextLines
+        : undefined;
+    if (effectiveAlgorithm !== "myers") {
+      return api.commitFileDiff(opened.summary.path, detail.commit.oid, parent, path, generation, nextId(), offset, limit, ctx, undefined, effectiveAlgorithm);
+    }
+    if (ctx !== undefined) {
+      return api.commitFileDiff(opened.summary.path, detail.commit.oid, parent, path, generation, nextId(), offset, limit, ctx);
+    }
+    return api.commitFileDiff(opened.summary.path, detail.commit.oid, parent, path, generation, nextId(), offset, limit);
   }
   const MAX_CONCURRENT = 2;
   const HEAD_HEIGHT = 42;
@@ -131,7 +179,7 @@
       fileLoading = {};
       return;
     }
-    const key = `${opened.summary.path}:${detail.commit.oid}:${parent ?? ""}:${opened.generation}:${fullFile ? "full" : "hunks"}`;
+    const key = `${opened.summary.path}:${detail.commit.oid}:${parent ?? ""}:${opened.generation}:${fullFile ? "full" : `ctx-${effectiveContextLines}`}:${effectiveAlgorithm}`;
     if (key === loadedKey) return;
     round++;
     loadedKey = key;
@@ -221,7 +269,7 @@
     fileLoading[path] = true;
     fileErrors[path] = null;
     try {
-      const result = await api.commitFileDiff(opened.summary.path, detail.commit.oid, parent, path, generation, nextId(), 0, 0, ...contextArgs());
+      const result = await readCommitDiff(path, generation, 0, 0);
       if (destroyed || round !== base || !retained.has(path)) return;
       fileDiffs = { ...fileDiffs, [path]: result };
       if (result.generation !== generation) onGeneration(result.generation);
@@ -288,17 +336,7 @@
     const generation = opened.generation;
     fileLoading[path] = true;
     try {
-      const result = await api.commitFileDiff(
-        opened.summary.path,
-        detail.commit.oid,
-        parent,
-        path,
-        generation,
-        nextId(),
-        current.offset + current.lines.length,
-        400,
-        ...contextArgs(),
-      );
+      const result = await readCommitDiff(path, generation, current.offset + current.lines.length, 400);
       if (destroyed || round !== base || !retained.has(path)) return;
       const baseLines = current.lines.length;
       fileDiffs = { ...fileDiffs, [path]: {

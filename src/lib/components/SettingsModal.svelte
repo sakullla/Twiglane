@@ -24,6 +24,8 @@
     setShortcutBinding,
   } from "../shortcut-bindings.svelte";
   import type {
+    AutolinkRule,
+    DiffAlgorithm,
     ExternalToolsConfig,
     GitInfo,
     IdentityApplyResult,
@@ -57,6 +59,7 @@
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import SelectMenu from "./SelectMenu.svelte";
+  import AutolinkSettings from "./settings/AutolinkSettings.svelte";
   import ExternalToolsSettings from "./settings/ExternalToolsSettings.svelte";
   import GitConfigSettings from "./settings/GitConfigSettings.svelte";
   import IdentityProfiles from "./settings/IdentityProfiles.svelte";
@@ -84,6 +87,15 @@
     /** 提交历史单提交右键菜单模式；缺省折叠，与原生默认一致。 */
     historyMenuMode?: HistoryMenuMode;
     onHistoryMenuMode?: (mode: HistoryMenuMode) => void;
+    /** R2：差异计算使用的 Diff 算法（myers / histogram / patience / minimal，默认 myers）。 */
+    diffAlgorithm?: DiffAlgorithm;
+    onDiffAlgorithm?: (algorithm: DiffAlgorithm) => void;
+    /** R5：当前仓库已保存的提交说明自动链接规则。 */
+    autolinkRules?: AutolinkRule[];
+    /** R5：当前仓库远程地址列表，用于推导推荐自动链接预设。 */
+    remoteUrls?: string[];
+    /** R5：保存当前仓库自动链接规则的回调（不传时由 AutolinkSettings 直接调用 api.setRepoAutolinks）。 */
+    onAutolinkRules?: (rules: AutolinkRule[]) => void | Promise<void>;
     /** 「创建 MR / PR」功能开关；缺省关闭，与原生默认一致。 */
     changeRequestsEnabled?: boolean;
     onChangeRequests?: (enabled: boolean) => void;
@@ -99,7 +111,7 @@
      * 打开时定位的分区：Git 不可用的诊断入口指向 "runtime"，更新提示入口指向
      * "update"，其余入口不传（等价于现在的首屏：外观在运行环境之上）。不改任何按钮行为。
      */
-    section?: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null;
+    section?: "appearance" | "shortcuts" | "repository" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
     /** 当前活跃仓库键（本地路径或 ssh://...）；未打开仓库时为 null，Git 配置仅读写 --global。 */
@@ -142,6 +154,11 @@
     onTagsView = () => {},
     historyMenuMode = "nested",
     onHistoryMenuMode = () => {},
+    diffAlgorithm = "myers",
+    onDiffAlgorithm = () => {},
+    autolinkRules = [],
+    remoteUrls = [],
+    onAutolinkRules,
     changeRequestsEnabled = false,
     onChangeRequests = () => {},
     terminalPrefs = { profile: null, fontSize: TERMINAL_FONT_DEFAULT },
@@ -178,6 +195,16 @@
     { id: "nested", label: "折叠" },
     { id: "flat", label: "平铺" },
   ];
+  const DIFF_ALGORITHM_OPTIONS: { value: DiffAlgorithm; label: string; detail: string }[] = [
+    { value: "myers", label: "myers（默认）", detail: "Git 默认标准算法，速度与通用性均衡" },
+    { value: "histogram", label: "histogram", detail: "优先对齐低频锚点行，减少大段代码移动时的错位" },
+    { value: "patience", label: "patience", detail: "按唯一行对齐块结构，函数重排时更易读" },
+    { value: "minimal", label: "minimal", detail: "尽量生成行数最少的最小差异，大文件可能略慢" },
+  ];
+  let diffAlgorithmDetail = $derived(
+    DIFF_ALGORITHM_OPTIONS.find((item) => item.value === diffAlgorithm)?.detail ?? DIFF_ALGORITHM_OPTIONS[0].detail,
+  );
+  let autolinksDirty = $state(false);
 
   /** 自动获取的几档间隔：与后端 AUTO_FETCH_MINUTES 一致。 */
   const AUTO_FETCHES: { minutes: number; label: string }[] = [
@@ -224,7 +251,7 @@
   const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
     { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
     { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
-    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat" },
+    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat diff 算法 差异算法 myers histogram patience minimal 自动链接 autolink issue ticket 编号 外链" },
     { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase push fetch prune rebase merge tag init.defaultBranch core.editor hooksPath 全部配置 local global system" },
     { id: "identity", group: "repo", label: "身份档案", icon: "user", keywords: "身份 档案 作者 邮箱 user.name user.email 签名 工作 个人 规则 远程主机 路径 identity profile" },
     { id: "external-tools", group: "repo", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
@@ -239,7 +266,7 @@
   let searchInput = $state<HTMLInputElement | null>(null);
   let scroller = $state<HTMLElement | null>(null);
   function sectionIdOf(entry: typeof section): SectionId {
-    if (entry === "shortcuts" || entry === "runtime" || entry === "update" || entry === "terminal") return entry;
+    if (entry === "shortcuts" || entry === "repository" || entry === "runtime" || entry === "update" || entry === "terminal") return entry;
     if (entry === "gitConfig") return "git-config";
     if (entry === "identity") return "identity";
     if (entry === "externalTools") return "external-tools";
@@ -1217,7 +1244,7 @@
                     <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
                   {:else if item.id === "remote" && ssh.enabled}
                     <span class="st-nav-meta" aria-hidden="true">开</span>
-                  {:else if (item.id === "git-config" && gitConfigDirty > 0) || (item.id === "external-tools" && externalDirty)}
+                  {:else if (item.id === "git-config" && gitConfigDirty > 0) || (item.id === "external-tools" && externalDirty) || (item.id === "repository" && autolinksDirty)}
                     <span class="st-nav-dot warn" aria-hidden="true" data-settings-nav-dirty></span>
                   {:else if item.id === "shortcuts" && anyCustomShortcuts}
                     <span class="st-nav-dot" aria-hidden="true"></span>
@@ -1610,6 +1637,16 @@
               {/each}
             </div>
           </div>
+          <div class="settings-row" data-settings-diff-algorithm>
+            <span class="settings-label">Diff 算法<small>{diffAlgorithmDetail}</small></span>
+            <SelectMenu
+              label="Diff 算法"
+              value={diffAlgorithm}
+              options={DIFF_ALGORITHM_OPTIONS}
+              width={340}
+              onChange={(value) => onDiffAlgorithm(value as DiffAlgorithm)}
+            />
+          </div>
         </div>
 
         <div class="settings-subhead">
@@ -1630,6 +1667,21 @@
             </div>
           </div>
         </div>
+
+        <div class="settings-subhead">
+          <div>
+            <h3>提交说明自动链接</h3>
+            <p>为当前仓库配置 Issue / Ticket 编号自动链接规则，仅保存在本机应用状态中，不修改仓库配置。</p>
+          </div>
+        </div>
+        <AutolinkSettings
+          {repoPath}
+          rules={autolinkRules}
+          {remoteUrls}
+          onSave={onAutolinkRules}
+          {disabled}
+          onDirtyChange={(dirty) => (autolinksDirty = dirty)}
+        />
       </section>
 
       <section

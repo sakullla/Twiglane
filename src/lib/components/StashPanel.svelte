@@ -32,13 +32,21 @@
   const REMOTE_UPGRADE_HINT = "远端组件版本过旧，请升级后使用";
 
   function hasRemoteCapability(path: string, capability: string): boolean {
-    const check = (apiModule as { remoteHasCapability?: (key: string, cap: string) => boolean }).remoteHasCapability;
-    return typeof check === "function" ? check(path, capability) : true;
+    try {
+      const check = (apiModule as { remoteHasCapability?: (key: string, cap: string) => boolean }).remoteHasCapability;
+      return typeof check === "function" ? check(path, capability) : true;
+    } catch {
+      return true;
+    }
   }
 
   function hasRemoteFeature(path: string, feature: string): boolean {
-    const check = (apiModule as { remoteHasFeature?: (key: string, feat: string) => boolean }).remoteHasFeature;
-    return typeof check === "function" ? check(path, feature) : true;
+    try {
+      const check = (apiModule as { remoteHasFeature?: (key: string, feat: string) => boolean }).remoteHasFeature;
+      return typeof check === "function" ? check(path, feature) : true;
+    } catch {
+      return true;
+    }
   }
 
   interface Props {
@@ -1401,6 +1409,7 @@
                           disabled={busy || disabled}
                           readOnly
                           readOnlyLabel={selectedFile?.untracked ? "临时保存 · 未跟踪" : "临时保存预览"}
+                          contextDisabledReason={!supportsDiffOptions ? REMOTE_UPGRADE_HINT : null}
                           onStageHunk={() => {}}
                           onLoadMore={loadMoreFileDiff}
                           onRetry={retryFileDiff}

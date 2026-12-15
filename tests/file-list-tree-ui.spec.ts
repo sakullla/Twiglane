@@ -280,7 +280,7 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
     // 未暂存分组下 src/lib 同时包含冲突文件 src/lib/conflict.ts（位于冲突分组）：
     // 点击行尾「暂存」只传递非冲突文件，并弹出排除提示。
     const srcLibUnstaged = document.querySelector<HTMLElement>('.file-dir[data-dir-key="unstaged:src/lib"]')!;
-    await fireEvent.click(within(srcLibUnstaged).getByRole("button", { name: "暂存" }));
+    await fireEvent.click(within(srcLibUnstaged).getByRole("button", { name: "暂存 src/lib" }));
     expect(onStageAll).toHaveBeenCalledWith([
       "src/lib/components/Button.svelte",
       "src/lib/components/Modal.svelte",
@@ -308,7 +308,7 @@ describe("FileList 三态排列持久化与嵌套目录树（R1）", () => {
 
     // 已暂存分组下 docs/guides 支持行尾「取消暂存」与右键菜单「取消暂存此目录」
     const docsStaged = document.querySelector<HTMLElement>('.file-dir[data-dir-key="staged:docs/guides"]')!;
-    await fireEvent.click(within(docsStaged).getByRole("button", { name: "取消暂存" }));
+    await fireEvent.click(within(docsStaged).getByRole("button", { name: "取消暂存 docs/guides" }));
     expect(onUnstageAll).toHaveBeenCalledWith(["docs/guides/intro.md", "docs/guides/setup.md"]);
 
     await fireEvent.contextMenu(docsStaged, { clientX: 80, clientY: 160 });

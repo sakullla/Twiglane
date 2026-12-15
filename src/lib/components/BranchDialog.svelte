@@ -3210,6 +3210,7 @@
                 class="btn btn-ghost btn-sm"
                 data-cleanup-preset="clear"
                 disabled={cleanup.selected.length === 0}
+                title={cleanup.selected.length === 0 ? "当前没有已勾选的分支" : "清空全部勾选"}
                 onclick={() => applyCleanupPreset("clear")}
               >
                 清空选择
@@ -3354,6 +3355,7 @@
             class="btn btn-secondary"
             data-branch-cleanup-abort
             disabled={cleanup.cancelling}
+            title={cleanup.cancelling ? "正在等待当前分支完成并停止剩余任务" : "停止清理剩余未开始的分支"}
             onclick={cancelRunningCleanup}
           >
             {cleanup.cancelling ? "正在取消…" : "取消剩余"}
@@ -3364,6 +3366,7 @@
             class="btn btn-primary"
             data-branch-cleanup-done
             disabled={cleanup.retryingName !== null}
+            title={cleanup.retryingName !== null ? `正在重试删除 ${cleanup.retryingName}` : "关闭清理结果"}
             onclick={closeCleanupModal}
           >
             完成

@@ -9601,7 +9601,7 @@
                   onQuickCommitRewrite={openQuickCommitRewrite}
                   activeOperation={mergeOperation}
                   onOpenStash={(oid) => openStash(null, oid)}
-                  stashRecords={activeStashSummary?.records ?? null}
+                  stashRecords={activeStashSummary?.records}
                   autolinkRules={currentAutolinkRules}
                   diffAlgorithm={effectiveDiffAlgorithm}
                   jumpHeadRequest={historyJumpHeadRequest}
@@ -10778,6 +10778,7 @@
     }}
     fullFile={diffFullFile}
     onFullFile={setFullFile}
+    diffAlgorithm={effectiveDiffAlgorithm}
     onReadDocument={openDocument}
     returnFocus={taskReturnFocus}
     onClose={closeTask}

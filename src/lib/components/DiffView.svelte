@@ -354,8 +354,8 @@
       ignoreCase: diffPrefs.ignoreCase,
     }),
   );
-  /** 上下文行数是否偏离默认 3 行（完整文件模式下不计为当前生效的自定义上下文）。 */
-  let customContextLines = $derived(!fullFile && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES);
+  /** 上下文行数是否偏离默认 3 行（完整文件模式或旧版远端禁用自定义上下文时不计为生效）。 */
+  let customContextLines = $derived(!fullFile && !contextDisabledReason && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES);
   /** 偏离默认的比对规则或上下文行数：只有这时才在工具条上提示，恢复默认会一并复位。 */
   let customFilterRules = $derived(customCompareRules || customContextLines);
   let whitespaceFilter = $derived<WhitespaceFilter>(

@@ -3258,6 +3258,11 @@
       list?.focus({ preventScroll: true });
       return;
     }
+    if (loading || page === null) {
+      pendingJumpOid = headTargetOid;
+      pendingJumpKind = "head";
+      return;
+    }
     const hiddenByFilters = Boolean(
       hasActiveFilters ||
         filePath ||
@@ -3284,10 +3289,14 @@
     retryTick += 1;
   }
 
-  let lastJumpHeadRequest = untrack(() => jumpHeadRequest);
+  let lastJumpHeadRequest = 0;
   $effect(() => {
     const req = jumpHeadRequest;
-    if (!req || req === lastJumpHeadRequest) return;
+    if (!req) {
+      lastJumpHeadRequest = 0;
+      return;
+    }
+    if (req === lastJumpHeadRequest) return;
     untrack(() => {
       lastJumpHeadRequest = req;
       jumpToHead();

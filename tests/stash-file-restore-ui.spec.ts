@@ -317,6 +317,14 @@ describe("R4 / R2 / R7 StashPanel & StashModal：单文件恢复、导出补丁�
     );
     expect(document.querySelector("[data-stash-diff-options-hint]")?.textContent).toContain("远端组件版本过旧");
 
+    // DiffView 的「更多差异工具」中上下文按钮也应灰显并提示升级，且不误显示生效中的自定义上下文标记
+    await fireEvent.click(screen.getByRole("button", { name: /更多差异工具/ }));
+    const diffDialog = screen.getByRole("dialog", { name: "差异工具" });
+    const ctxGroup = within(diffDialog).getByRole("group", { name: "上下文行数" });
+    const ctxBtn6 = within(ctxGroup).getByRole("button", { name: "6 行" }) as HTMLButtonElement;
+    expect(ctxBtn6.disabled).toBe(true);
+    expect(ctxBtn6.getAttribute("title")).toContain("远端组件版本过旧，请升级后使用");
+
     const restoreBtn = document.querySelector<HTMLButtonElement>("[data-stash-restore-file]")!;
     expect(restoreBtn.disabled).toBe(true);
     expect(restoreBtn.getAttribute("title")).toContain("远端组件版本过旧，请升级后使用");

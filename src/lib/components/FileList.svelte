@@ -1672,10 +1672,11 @@
               <span class="count">{item.count}</span>
             </button>
             <span class="spacer"></span>
-            {#if item.side === "unstaged" && item.paths.length > 0}
+            {#if item.side === "unstaged" && item.paths.length > 0 && onStageAll}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
+                aria-label={`暂存 ${item.label}`}
                 disabled={shownStageDisabled}
                 title={shownStageDisabled ? BUSY_REASON : `暂存 ${item.label} 下 ${item.paths.length} 个文件${excludeHint}`}
                 onclick={(event) => {
@@ -1683,10 +1684,11 @@
                   runDirStage(item);
                 }}
               >暂存</button>
-            {:else if item.side === "staged" && item.paths.length > 0}
+            {:else if item.side === "staged" && item.paths.length > 0 && onUnstageAll}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
+                aria-label={`取消暂存 ${item.label}`}
                 disabled={shownStageDisabled}
                 title={shownStageDisabled ? BUSY_REASON : `取消暂存 ${item.label} 下 ${item.paths.length} 个文件${excludeHint}`}
                 onclick={(event) => {

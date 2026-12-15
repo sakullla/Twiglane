@@ -4,20 +4,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   loadDiff: vi.fn(),
   commitFileDiff: vi.fn(),
+  commitWorktreeFileDiff: vi.fn(),
   remoteSshSettings: vi.fn(),
   changeRequestInstances: vi.fn(),
   setRepoAutolinks: vi.fn(),
+  remoteHasCapability: vi.fn((_repo: string, _cap: string) => true),
+  remoteHasFeature: vi.fn((_repo: string, _feat: string) => true),
 }));
 
 vi.mock("../src/lib/api", () => ({
   api: mocks,
   appVersion: () => Promise.resolve("0.3.87"),
   pickFile: vi.fn(),
+  remoteHasCapability: mocks.remoteHasCapability,
+  remoteHasFeature: mocks.remoteHasFeature,
 }));
 
 import DiffView from "../src/lib/components/DiffView.svelte";
 import MultiFileDiff from "../src/lib/components/MultiFileDiff.svelte";
 import CommitDiffList from "../src/lib/components/CommitDiffList.svelte";
+import CommitWorktreeDiffModal from "../src/lib/components/CommitWorktreeDiffModal.svelte";
 import SettingsModal from "../src/lib/components/SettingsModal.svelte";
 import AutolinkSettings from "../src/lib/components/settings/AutolinkSettings.svelte";
 import { diffPrefs, resetDiffPrefs, setContextLines } from "../src/lib/diff-prefs.svelte";
@@ -279,6 +285,52 @@ describe("MultiFileDiff 与 CommitDiffList 透传 diffAlgorithm 与 contextLines
     await waitFor(() => expect(mocks.commitFileDiff).toHaveBeenCalledTimes(3));
     expect(mocks.commitFileDiff.mock.calls[2]?.[8]).toBe(6);
     expect(mocks.commitFileDiff.mock.calls[2]?.[10]).toBe("patience");
+  });
+
+  it("CommitWorktreeDiffModal 透传 diffAlgorithm 与 contextLines，旧版远端缺少 diff_options 时回退默认并灰显上下文", async () => {
+    mocks.commitWorktreeFileDiff.mockResolvedValue(sampleDiff());
+    mocks.remoteHasCapability.mockReturnValue(true);
+    mocks.remoteHasFeature.mockReturnValue(true);
+    setContextLines(6);
+    let seq = 1;
+    const baseProps = {
+      opened: makeOpened(),
+      commitOid: "b".repeat(40),
+      commitSummary: "feat: demo",
+      relativePath: "src/app.ts",
+      disabled: false,
+      diffAlgorithm: "histogram" as const,
+      nextId: () => seq++,
+      onGeneration: vi.fn(),
+      onClose: vi.fn(),
+    };
+
+    const view = render(CommitWorktreeDiffModal, { props: baseProps });
+    await waitFor(() => expect(mocks.commitWorktreeFileDiff).toHaveBeenCalled());
+    const first = mocks.commitWorktreeFileDiff.mock.calls.at(-1)!;
+    expect(first[7]).toBe(6);
+    expect(first[9]).toBe("histogram");
+
+    // 切换至旧版 SSH 远端（缺少 diff_options）：回退默认参数且灰显上下文选项
+    mocks.remoteHasFeature.mockImplementation((_repo: string, feat: string) => feat !== "diff_options");
+    mocks.commitWorktreeFileDiff.mockClear();
+    const remoteOpened = {
+      ...makeOpened(),
+      summary: { name: "remote-demo", path: "ssh://host1/srv/repo" },
+    };
+    await view.rerender({ ...baseProps, opened: remoteOpened });
+    await waitFor(() => expect(mocks.commitWorktreeFileDiff).toHaveBeenCalled());
+    const degraded = mocks.commitWorktreeFileDiff.mock.calls.at(-1)!;
+    expect(degraded[7]).toBeUndefined();
+    expect(degraded[9]).toBeUndefined();
+
+    await fireEvent.click(screen.getByRole("button", { name: /更多差异工具/ }));
+    const dialog = screen.getByRole("dialog", { name: "差异工具" });
+    const ctxGroup = within(dialog).getByRole("group", { name: "上下文行数" });
+    const ctxBtn = within(ctxGroup).getByRole("button", { name: "6 行" }) as HTMLButtonElement;
+    expect(ctxBtn.disabled).toBe(true);
+    expect(ctxBtn.getAttribute("title")).toContain("远端组件版本过旧，请升级后使用");
+    mocks.remoteHasFeature.mockReturnValue(true);
   });
 });
 

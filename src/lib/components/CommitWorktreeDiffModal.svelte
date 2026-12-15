@@ -2,11 +2,12 @@
   import { onDestroy, untrack } from "svelte";
   import * as apiModule from "../api";
   import { FULL_FILE_CONTEXT } from "../diff";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import { shortOid } from "../history";
   import { LatestReadQueue } from "../latest-read";
   import { isRemoteRepositoryKey } from "../remote-worktree";
-  import type { DiffHunk, DiffResponse, OpenedRepository, PreviewSources } from "../types";
+  import type { DiffAlgorithm, DiffHunk, DiffResponse, OpenedRepository, PreviewSources } from "../types";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -32,6 +33,7 @@
     onFileHistory?: (path: string) => void;
     fullFile?: boolean;
     onFullFile?: (next: boolean) => void;
+    diffAlgorithm?: DiffAlgorithm;
     onReadDocument?: (sources: PreviewSources, side: "old" | "new", trigger: HTMLElement | null) => void;
     returnFocus?: HTMLElement | null;
     onClose: () => void;
@@ -50,6 +52,7 @@
     onFileHistory,
     fullFile = false,
     onFullFile,
+    diffAlgorithm = "myers",
     onReadDocument,
     returnFocus = null,
     onClose,
@@ -61,6 +64,16 @@
     try {
       return typeof apiModule.remoteHasCapability === "function"
         ? apiModule.remoteHasCapability(repo, cap)
+        : true;
+    } catch {
+      return true;
+    }
+  }
+
+  function hasFeature(repo: string, feature: string): boolean {
+    try {
+      return typeof apiModule.remoteHasFeature === "function"
+        ? apiModule.remoteHasFeature(repo, feature)
         : true;
     } catch {
       return true;
@@ -86,6 +99,18 @@
   let repoPath = $derived(opened.summary.path);
   let remoteUnsupported = $derived(
     isRemoteRepositoryKey(repoPath) && !hasCapability(repoPath, "commitWorktreeFileDiff"),
+  );
+  let diffOptionsSupported = $derived(!isRemoteRepositoryKey(repoPath) || hasFeature(repoPath, "diff_options"));
+  let diffContextDisabledReason = $derived(diffOptionsSupported ? null : "远端组件版本过旧，请升级后使用");
+  let effectiveContext = $derived(
+    fullFile
+      ? FULL_FILE_CONTEXT
+      : diffOptionsSupported && diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES
+        ? diffPrefs.contextLines
+        : undefined,
+  );
+  let effectiveAlgorithm = $derived<DiffAlgorithm | undefined>(
+    diffOptionsSupported && diffAlgorithm !== "myers" ? diffAlgorithm : undefined,
   );
   let titleText = $derived(`提交 ${short} ↔ 当前工作区`);
   let descriptionText = $derived(
@@ -119,7 +144,8 @@
     const oid = commitOid;
     const path = relativePath;
     const gen = opened.generation;
-    const full = fullFile;
+    const context = effectiveContext;
+    const algorithm = effectiveAlgorithm;
     const text = asText;
     void retryTick;
 
@@ -147,8 +173,9 @@
               nextId(),
               0,
               400,
-              full ? FULL_FILE_CONTEXT : undefined,
+              context,
               text || undefined,
+              algorithm,
             );
             if (!mounted || token !== readToken) return;
             diff = result;
@@ -203,8 +230,9 @@
           nextId(),
           current.offset + current.lines.length,
           400,
-          fullFile ? FULL_FILE_CONTEXT : undefined,
+          effectiveContext,
           asText || undefined,
+          effectiveAlgorithm,
         ),
       );
       if (!mounted || token !== readToken) return;
@@ -287,6 +315,7 @@
           {onFileHistory}
           {fullFile}
           {onFullFile}
+          contextDisabledReason={diffContextDisabledReason}
           {asText}
           onViewAsText={(next) => (asText = next)}
           {onReadDocument}

@@ -540,6 +540,13 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
     await screen.findByRole("heading", { name: "older commit" });
     await rerender(historyProps({ jumpHeadRequest: 1 }));
     await screen.findByRole("heading", { name: "head commit" });
+
+    // 切换仓库重置 jumpHeadRequest=0 后，再次从 1 开始递增仍应正常定位 HEAD
+    await rerender(historyProps({ jumpHeadRequest: 0 }));
+    await fireEvent.click(screen.getByText("older commit"));
+    await screen.findByRole("heading", { name: "older commit" });
+    await rerender(historyProps({ jumpHeadRequest: 1 }));
+    await screen.findByRole("heading", { name: "head commit" });
   });
 
   it("HEAD 被搜索筛选隐藏时展示提示横幅并支持一键清除筛选并定位 HEAD", async () => {

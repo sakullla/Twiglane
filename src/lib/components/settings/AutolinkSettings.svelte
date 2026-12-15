@@ -264,6 +264,7 @@
                     type="checkbox"
                     checked={rule.enabled}
                     disabled={busy}
+                    title={saving ? "正在保存…" : disabled ? BUSY_REASON : rule.enabled ? "停用此规则" : "启用此规则"}
                     aria-label={`启用规则 ${index + 1}`}
                     onchange={(event) => patchRule(rule.id, { enabled: (event.currentTarget as HTMLInputElement).checked })}
                   />
@@ -298,6 +299,7 @@
                     autocomplete="off"
                     spellcheck="false"
                     disabled={busy}
+                    title={saving ? "正在保存…" : disabled ? BUSY_REASON : "输入前缀（如 # 或 PROJ-）或受限正则表达式"}
                     value={rule.pattern}
                     oninput={(event) => patchRule(rule.id, { pattern: (event.currentTarget as HTMLInputElement).value })}
                   />
@@ -316,6 +318,7 @@
                     autocomplete="off"
                     spellcheck="false"
                     disabled={busy}
+                    title={saving ? "正在保存…" : disabled ? BUSY_REASON : "输入 http:// 或 https:// URL 模板"}
                     value={rule.urlTemplate}
                     oninput={(event) => patchRule(rule.id, { urlTemplate: (event.currentTarget as HTMLInputElement).value })}
                   />
@@ -395,6 +398,7 @@
             class="btn btn-ghost btn-sm"
             data-autolink-revert
             disabled={saving}
+            title={saving ? "正在保存…" : "放弃未保存的规则改动"}
             onclick={revertRules}
           >还原</button>
         {/if}

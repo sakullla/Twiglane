@@ -20,8 +20,12 @@
   const REMOTE_UPGRADE_HINT = "远端组件版本过旧，请升级后使用";
 
   function supportsStashExportPatch(path: string): boolean {
-    const check = (apiModule as { remoteHasFeature?: (key: string, feature: string) => boolean }).remoteHasFeature;
-    return typeof check === "function" ? check(path, "stash_export_patch") : true;
+    try {
+      const check = (apiModule as { remoteHasFeature?: (key: string, feature: string) => boolean }).remoteHasFeature;
+      return typeof check === "function" ? check(path, "stash_export_patch") : true;
+    } catch {
+      return true;
+    }
   }
 
   /** 弹窗导出入口来源：兼容 PatchExportSource，并在储藏来源上允许附带可选展示说明。 */

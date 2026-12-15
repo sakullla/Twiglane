@@ -420,3 +420,9 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 .project-switcher-hint[data-project-scope="outside"] > .icon { color: var(--info-text); }
 .project-switcher-hint-text { flex: 1 1 auto; min-width: 0; }
 .project-switcher-hint > .btn { flex: none; }
+
+/* R4/R6：窄窗口（900×600）下保证左栏头部储藏计数按钮与历史多分支范围条不发生横向溢出。 */
+@media (max-width: 960px) {
+  .pane-head { gap: var(--space-4); }
+  .pane-head > .pane-stash-btn.has-stash { padding: 0 var(--space-4); }
+}

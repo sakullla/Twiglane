@@ -62,6 +62,7 @@
   import { tooltip } from "../actions/tooltip";
   import type {
     AppFailure,
+    AutolinkRule,
     CompareRef,
     HttpCredential,
     OpenedRepository,
@@ -135,6 +136,8 @@
     /** 选中并滚动到这个标签（例如从历史标签胶囊「在标签视图中查看」）；处理后调用 onRevealTagConsumed。 */
     revealTag?: string | null;
     onRevealTagConsumed?: () => void;
+    /** R5：提交说明自动链接规则（按仓库配置，透传给 TagDetail 只读外链渲染）。 */
+    autolinkRules?: readonly AutolinkRule[];
   }
 
   let {
@@ -162,6 +165,7 @@
     onCreateBranchFrom,
     revealTag = null,
     onRevealTagConsumed,
+    autolinkRules = [],
   }: Props = $props();
 
   const SORT_OPTIONS: { id: TagSortOrder; label: string; shortLabel: string; title: string }[] = [
@@ -2570,6 +2574,7 @@
               {onOpenHistory}
               {onCompare}
               {onNotice}
+              {autolinkRules}
               verification={verificationOf(tag)}
               verifying={verifying.has(verifyKey)}
               onVerify={typeof api.tagVerify === "function" ? () => void verifyTag(tag) : undefined}

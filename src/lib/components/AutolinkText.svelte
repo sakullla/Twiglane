@@ -46,9 +46,16 @@
     let currentUrl = initialUrl;
 
     const onMouseDown = (event: MouseEvent) => {
+      if (event.button === 1) event.preventDefault();
       event.stopPropagation();
     };
     const onClick = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void openLink(currentUrl);
+    };
+    const onAuxClick = (event: MouseEvent) => {
+      if (event.button !== 1) return;
       event.preventDefault();
       event.stopPropagation();
       void openLink(currentUrl);
@@ -63,6 +70,7 @@
 
     node.addEventListener("mousedown", onMouseDown);
     node.addEventListener("click", onClick);
+    node.addEventListener("auxclick", onAuxClick);
     node.addEventListener("keydown", onKeyDown);
 
     return {
@@ -72,6 +80,7 @@
       destroy() {
         node.removeEventListener("mousedown", onMouseDown);
         node.removeEventListener("click", onClick);
+        node.removeEventListener("auxclick", onAuxClick);
         node.removeEventListener("keydown", onKeyDown);
       },
     };

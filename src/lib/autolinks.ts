@@ -128,14 +128,36 @@ export function validateAutolinkUrlTemplate(template: string): string | null {
 interface GroupFrame {
   hasQuantifier: boolean;
   hasAlternation: boolean;
+  entryOpenUnbounded: boolean;
+  openUnbounded: boolean;
+  entryWildcardUnbounded: number;
+  wildcardUnbounded: number;
 }
 
-/** 静态扫描受限正则表达式，拦截灾难性回溯（ReDoS）风险构造。 */
+function startsQuantifierAt(pattern: string, index: number): boolean {
+  const ch = pattern[index];
+  if (ch === "*" || ch === "+" || ch === "?") return true;
+  if (ch === "{") return /^\{\d+(?:,\d*)?\}/.test(pattern.slice(index));
+  return false;
+}
+
+/** 静态扫描受限正则表达式，拦截灾难性回溯（ReDoS）与多项式回溯风险构造。 */
 function checkRegexSafety(pattern: string): string | null {
-  const stack: GroupFrame[] = [];
+  const root: GroupFrame = {
+    hasQuantifier: false,
+    hasAlternation: false,
+    entryOpenUnbounded: false,
+    openUnbounded: false,
+    entryWildcardUnbounded: 0,
+    wildcardUnbounded: 0,
+  };
+  const stack: GroupFrame[] = [root];
   let inCharClass = false;
   let lastToken: "none" | "atom" | "group" | "quantifier" | "quantifier_lazy" | "alternation" = "none";
+  let lastAtomWildcard = false;
   let lastGroup: GroupFrame | null = null;
+
+  const currentFrame = () => stack[stack.length - 1];
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
@@ -149,7 +171,11 @@ function checkRegexSafety(pattern: string): string | null {
       i += 1;
       if (!inCharClass) {
         lastToken = "atom";
+        lastAtomWildcard = false;
         lastGroup = null;
+        if (next !== "b" && next !== "B" && !startsQuantifierAt(pattern, i + 1)) {
+          currentFrame().openUnbounded = false;
+        }
       }
       continue;
     }
@@ -158,7 +184,11 @@ function checkRegexSafety(pattern: string): string | null {
       if (ch === "]") {
         inCharClass = false;
         lastToken = "atom";
+        lastAtomWildcard = false;
         lastGroup = null;
+        if (!startsQuantifierAt(pattern, i + 1)) {
+          currentFrame().openUnbounded = false;
+        }
       }
       continue;
     }
@@ -169,7 +199,7 @@ function checkRegexSafety(pattern: string): string | null {
     }
 
     if (ch === "(") {
-      if (stack.length >= MAX_REGEX_GROUP_DEPTH) {
+      if (stack.length - 1 >= MAX_REGEX_GROUP_DEPTH) {
         return `正则分组嵌套不能超过 ${MAX_REGEX_GROUP_DEPTH} 层。`;
       }
       if (pattern[i + 1] === "?") {
@@ -186,35 +216,49 @@ function checkRegexSafety(pattern: string): string | null {
           i = close;
         }
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
+      const parent = currentFrame();
+      stack.push({
+        hasQuantifier: false,
+        hasAlternation: false,
+        entryOpenUnbounded: parent.openUnbounded,
+        openUnbounded: parent.openUnbounded,
+        entryWildcardUnbounded: parent.wildcardUnbounded,
+        wildcardUnbounded: parent.wildcardUnbounded,
+      });
       lastToken = "none";
+      lastAtomWildcard = false;
       lastGroup = null;
       continue;
     }
 
     if (ch === ")") {
-      const closed = stack.pop();
-      if (!closed) return "正则表达式括号不匹配。";
-      const parent = stack[stack.length - 1];
-      if (parent) {
-        if (closed.hasQuantifier) parent.hasQuantifier = true;
-        if (closed.hasAlternation) parent.hasAlternation = true;
-      }
+      if (stack.length <= 1) return "正则表达式括号不匹配。";
+      const closed = stack.pop()!;
+      const parent = currentFrame();
+      if (closed.hasQuantifier) parent.hasQuantifier = true;
+      if (closed.hasAlternation) parent.hasAlternation = true;
+      parent.openUnbounded = closed.openUnbounded;
+      parent.wildcardUnbounded = Math.max(parent.wildcardUnbounded, closed.wildcardUnbounded);
       lastToken = "group";
+      lastAtomWildcard = false;
       lastGroup = closed;
       continue;
     }
 
     if (ch === "|") {
-      const top = stack[stack.length - 1];
-      if (top) top.hasAlternation = true;
+      const top = currentFrame();
+      top.hasAlternation = true;
+      top.openUnbounded = top.entryOpenUnbounded;
+      top.wildcardUnbounded = top.entryWildcardUnbounded;
       lastToken = "alternation";
+      lastAtomWildcard = false;
       lastGroup = null;
       continue;
     }
 
     if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
       let repeatsMultiple = false;
+      let isUnbounded = false;
       let isQuantifier = true;
       let nextIndex = i;
 
@@ -226,6 +270,7 @@ function checkRegexSafety(pattern: string): string | null {
         repeatsMultiple = false;
       } else if (ch === "*" || ch === "+") {
         repeatsMultiple = true;
+        isUnbounded = true;
       } else {
         const rest = pattern.slice(i);
         const brace = /^\{(\d+)(?:,(\d*))?\}/.exec(rest);
@@ -242,13 +287,18 @@ function checkRegexSafety(pattern: string): string | null {
             return "正则重复次数范围无效。";
           }
           repeatsMultiple = hasComma ? max === undefined || max > 1 : min > 1;
+          isUnbounded = hasComma && max === undefined;
           nextIndex = i + brace[0].length - 1;
         }
       }
 
       if (!isQuantifier) {
         lastToken = "atom";
+        lastAtomWildcard = false;
         lastGroup = null;
+        if (!startsQuantifierAt(pattern, i + 1)) {
+          currentFrame().openUnbounded = false;
+        }
         continue;
       }
 
@@ -262,21 +312,40 @@ function checkRegexSafety(pattern: string): string | null {
         return "检测到嵌套量词或重复分支（存在 ReDoS 回溯风险），请简化正则模式。";
       }
 
-      for (const frame of stack) {
-        frame.hasQuantifier = true;
+      const frame = currentFrame();
+      if (isUnbounded) {
+        if (frame.openUnbounded) {
+          return "检测到相邻无界量词（存在多项式回溯风险），请用明确分隔符隔开或改用有限重复次数。";
+        }
+        frame.openUnbounded = true;
+        if (lastToken === "atom" && lastAtomWildcard) {
+          frame.wildcardUnbounded += 1;
+          if (frame.wildcardUnbounded > 1) {
+            return "同一分支不允许出现多个无界通配量词（.* / .+），请收紧匹配范围。";
+          }
+        }
+      }
+
+      for (let s = 1; s < stack.length; s += 1) {
+        stack[s].hasQuantifier = true;
       }
       i = nextIndex;
       lastToken = "quantifier";
+      lastAtomWildcard = false;
       lastGroup = null;
       continue;
     }
 
     lastToken = "atom";
+    lastAtomWildcard = ch === ".";
     lastGroup = null;
+    if (ch !== "." && ch !== "^" && ch !== "$" && !startsQuantifierAt(pattern, i + 1)) {
+      currentFrame().openUnbounded = false;
+    }
   }
 
   if (inCharClass) return "正则表达式字符类缺少闭合括号 ]。";
-  if (stack.length > 0) return "正则表达式分组缺少闭合括号 )。";
+  if (stack.length > 1) return "正则表达式分组缺少闭合括号 )。";
   return null;
 }
 

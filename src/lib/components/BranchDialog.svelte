@@ -43,6 +43,7 @@
   import { normalizeError } from "../errors";
   import type {
     AppFailure,
+    AutolinkRule,
     BranchRecord,
     BranchState,
     BranchTrack,
@@ -151,6 +152,8 @@
       action: string,
       retry: (credential: HttpCredential) => Promise<AppFailure | null>,
     ) => boolean;
+    /** R5：提交说明自动链接规则（按仓库配置，透传给标签分页的 TagManager）。 */
+    autolinkRules?: readonly AutolinkRule[];
   }
 
   let {
@@ -190,6 +193,7 @@
     onStashSwitchResult,
     onOpenMerge,
     onAuthRequired,
+    autolinkRules = [],
   }: Props = $props();
 
   let branches = $state<BranchRecord[]>([]);
@@ -2258,6 +2262,7 @@
         {onCompare}
         {sortOrder}
         {onSortOrder}
+        {autolinkRules}
         {nextId}
       />
     {:else if creating}

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import * as apiModule from "./lib/api";
   import { api, listenEvent, pickDirectory, pickFile, remoteHasCapability, type ClioraReviewRequest, type LinkedWorktreeRemoval } from "./lib/api";
+  import { DEFAULT_CONTEXT_LINES, diffPrefs } from "./lib/diff-prefs.svelte";
   import {
     commandAvailable,
     commandById,
@@ -89,6 +91,7 @@
   import type {
     AppFailure,
     AuthTarget,
+    AutolinkRule,
     BisectActionResult,
     BisectState,
     BisectVerdict,
@@ -112,6 +115,7 @@
     InteractiveRebaseResult,
     BatchDeleteResult,
     CompareRef,
+    DiffAlgorithm,
     DiffContextSlice,
     DiffHunk,
     DiffSide,
@@ -135,6 +139,7 @@
     RepoChanged,
     RepoHead,
     RemoteProjectHost,
+    StashRecord,
     StatusSnapshot,
     HistoryCommit,
     HistoryMenuMode,
@@ -287,7 +292,11 @@
   /* 外观：三态选择 + 系统解析。documentElement 上只写 light / dark，
      "system" 由 matchMedia 解析，并跟随系统变化（R14/T2 的 Theme 收口在这里）。 */
   const selectedReads = new LatestReadQueue();
-  onDestroy(() => selectedReads.close());
+  const stashReads = new LatestReadQueue();
+  onDestroy(() => {
+    selectedReads.close();
+    stashReads.close();
+  });
   const DARK_QUERY = "(prefers-color-scheme: dark)";
 
   function systemPrefersDark(): boolean {
@@ -320,6 +329,10 @@
   let tagSort = $state<TagSortOrder>("time");
   /** 提交历史单提交右键菜单模式：默认折叠二级子菜单，可切换为全展开平铺。 */
   let historyMenuMode = $state<HistoryMenuMode>("nested");
+  /** R2：全局差异计算算法（设置 → 仓库）；默认 myers。 */
+  let diffAlgorithm = $state<DiffAlgorithm>("myers");
+  /** R5：按仓库键存储的提交说明自动链接规则表（仅存于 state.json）。 */
+  let autolinks = $state<Record<string, AutolinkRule[]>>({});
   /** 设置里的「创建 MR / PR」：默认关闭；关闭时不做平台探测、不读令牌、不展示创建入口。 */
   let changeRequestsEnabled = $state(false);
   let resolvedTheme = $derived(resolveTheme(theme, systemDark));
@@ -622,10 +635,23 @@
   /** R1/R3/R5/R6/R7 新增任务弹窗的上下文参数。 */
   let resetTarget = $state<string | null>(null);
   let lineHistoryTarget = $state<{ filePath: string; startLine: number; endLine: number; rev: string | null } | null>(null);
+  type PatchModalExportSource = PatchExportSource | { kind: "stash"; oid: string; message?: string };
   let patchTab = $state<"export" | "apply">("apply");
-  let patchExportSource = $state<PatchExportSource | null>(null);
+  let patchExportSource = $state<PatchModalExportSource | null>(null);
   let stashPaths = $state<string[] | null>(null);
   let stashInitialOid = $state<string | null>(null);
+  /** R4：当前仓库的轻量储藏计数与记录列表（按仓库键隔离；读取失败或旧版远端不支持时为 null，绝不展示伪造的 0）。 */
+  let stashSummary = $state.raw<{ repo: string; generation: number; count: number; records: StashRecord[] } | null>(null);
+  let stashCountToken = 0;
+  let activeStashSummary = $derived(stashSummary && opened && stashSummary.repo === opened.summary.path ? stashSummary : null);
+  let visibleStashCount = $derived(activeStashSummary && activeStashSummary.count > 0 ? activeStashSummary.count : 0);
+  /** R5：当前仓库的提交说明自动链接规则与已缓存远程 URL 列表（供推荐预设推导）。 */
+  let currentAutolinkRules = $derived<AutolinkRule[]>(opened ? (autolinks[opened.summary.path] ?? []) : []);
+  let currentRemoteUrls = $state<string[]>([]);
+  let currentRemoteUrlsFor: string | null = null;
+  let currentRemoteUrlsSerial = 0;
+  /** R6：外壳命令/快捷键触发历史视图「定位到 HEAD」时递增该序号。 */
+  let historyJumpHeadRequest = $state(0);
   let branchTagTarget = $state<{ oid: string; summary: string } | null>(null);
   /** 「标签」视图首次进入后才挂载（读取标签和 ls-remote 只在用户真正要看时发生），之后常驻保留搜索与选中。 */
   let tagsVisited = $state(false);
@@ -933,6 +959,14 @@
       return true;
     }
   }
+  function hasRemoteFeature(key: string, feature: string): boolean {
+    try {
+      const check = (apiModule as { remoteHasFeature?: (repo: string, feat: string) => boolean }).remoteHasFeature;
+      return typeof check === "function" ? check(key, feature) : true;
+    } catch {
+      return true;
+    }
+  }
   let canWriteBisect = $derived(
     !remoteKey || (hasRemoteCapability(remoteKey, "bisectMark") && hasRemoteCapability(remoteKey, "bisectReset")),
   );
@@ -1006,6 +1040,22 @@
    * 改动与历史提交共用这一个偏好。
    */
   let diffFullFile = $state(readFullFilePreference());
+  /** R2/R7：旧版 SSH 远端缺少 `diff_options` 特性时降级为默认 3 行上下文与 myers 算法。 */
+  let remoteDiffOptionsUnsupported = $derived.by(() => {
+    void remoteStateNonce;
+    return Boolean(opened && isRemoteRepositoryKey(opened.summary.path) && !hasRemoteFeature(opened.summary.path, "diff_options"));
+  });
+  let diffContextDisabledReason = $derived(remoteDiffOptionsUnsupported ? "远端组件版本过旧，请升级后使用" : null);
+  let effectiveDiffAlgorithm = $derived<DiffAlgorithm>(remoteDiffOptionsUnsupported ? "myers" : diffAlgorithm);
+  let effectiveDiffContext = $derived<number | undefined>(
+    diffFullFile
+      ? FULL_FILE_CONTEXT
+      : remoteDiffOptionsUnsupported
+        ? undefined
+        : diffPrefs.contextLines !== DEFAULT_CONTEXT_LINES
+          ? diffPrefs.contextLines
+          : undefined,
+  );
   /** 按文本查看的那个文件（侧别:路径）。只对当前选中的文件生效，换文件后自动回到默认读取。 */
   let diffAsText = $state<string | null>(null);
   function asTextKey(choice: { side: string; path: string } | null): string | null {
@@ -1698,6 +1748,7 @@
     fileHistory: filesNav?.history
       ? { backReason: filesNav.history.backReason, forwardReason: filesNav.history.forwardReason }
       : null,
+    unbornHead: opened ? Boolean(opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) : false,
     draft,
     theme,
     recentRepos: switcherRepos,
@@ -2409,6 +2460,11 @@
       case "view.history":
         showHistory();
         return;
+      case "history.jumpHead":
+        if (!opened || opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return;
+        if (workspaceView !== "history") showHistory();
+        historyJumpHeadRequest += 1;
+        return;
       case "view.tags":
         showTags();
         return;
@@ -2823,8 +2879,8 @@
     openTask("lineHistory");
   }
 
-  /** R7 打开补丁导出/应用弹窗。 */
-  function openPatch(tab: "export" | "apply", source: PatchExportSource | null = null) {
+  /** R7 / R4 打开补丁导出/应用弹窗（兼容工作区、提交与储藏导出源）。 */
+  function openPatch(tab: "export" | "apply", source: PatchModalExportSource | null = null) {
     if (!opened) return;
     patchTab = tab;
     patchExportSource = source;
@@ -2839,9 +2895,10 @@
     openTask("stash");
   }
 
-  /** R1 脏工作区暂存并切换完成后的外壳联动：刷新分支同步统计并同步合并/冲突横幅状态。 */
+  /** R1 脏工作区暂存并切换完成后的外壳联动：刷新分支同步统计、储藏计数并同步合并/冲突横幅状态。 */
   function handleStashSwitchResult(_result: SwitchWithStashResult) {
     void refreshBranchTracking();
+    void refreshStashCount();
     void probeMerge();
   }
 
@@ -3559,11 +3616,37 @@
   function openSettings(section: "appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null = null) {
     settingsSection = section;
     openTask("settings");
+    if (opened) void loadCurrentRemoteUrls();
   }
 
   /** R10/R13 的诊断入口：可关闭，动作直接进入设置里的运行环境分区。 */
   function openGitDiagnostics() {
     openSettings("runtime");
+  }
+
+  function extractRemoteUrls(remotes: readonly { fetchUrl?: string; pushUrl?: string | null }[]): string[] {
+    const urls = new Set<string>();
+    for (const remote of remotes) {
+      if (remote.fetchUrl) urls.add(remote.fetchUrl);
+      if (remote.pushUrl) urls.add(remote.pushUrl);
+    }
+    return [...urls];
+  }
+
+  /** R5：按需读取当前仓库远程 URL（不阻塞外壳启动），用于设置页推导推荐自动链接预设。 */
+  async function loadCurrentRemoteUrls() {
+    const current = opened;
+    if (!current || currentRemoteUrlsFor === current.summary.path || typeof api.remoteState !== "function") return;
+    const repo = current.summary.path;
+    const serial = ++currentRemoteUrlsSerial;
+    try {
+      const result = await api.remoteState(repo, current.generation, nextId());
+      if (serial !== currentRemoteUrlsSerial || opened?.summary.path !== repo) return;
+      currentRemoteUrls = extractRemoteUrls(result.remotes ?? []);
+      currentRemoteUrlsFor = repo;
+    } catch {
+      // 远程 URL 仅用于推导推荐预设，读取失败不影响自定义规则配置。
+    }
   }
 
   /** 发布目标取仓库实际配置的第一个远程，而不是写死 origin。 */
@@ -3574,6 +3657,8 @@
       const result = await api.remoteState(current.summary.path, current.generation, nextId());
       if (opened?.summary.path !== current.summary.path) return;
       remoteName = result.remotes[0]?.name ?? null;
+      currentRemoteUrls = extractRemoteUrls(result.remotes ?? []);
+      currentRemoteUrlsFor = current.summary.path;
     } catch {
       if (opened?.summary.path === current.summary.path) remoteName = null;
     }
@@ -3722,6 +3807,13 @@
       tagsViewEnabled = settings.tagsView === true;
       tagSort = settings.tagSort === "version" ? "version" : "time";
       historyMenuMode = settings.historyMenuMode === "flat" ? "flat" : "nested";
+      diffAlgorithm =
+        settings.diffAlgorithm === "histogram" ||
+        settings.diffAlgorithm === "patience" ||
+        settings.diffAlgorithm === "minimal"
+          ? settings.diffAlgorithm
+          : "myers";
+      autolinks = settings.autolinks && typeof settings.autolinks === "object" ? { ...settings.autolinks } : {};
       changeRequestsEnabled = settings.changeRequestsEnabled === true;
       terminalPrefs = {
         profile: settings.terminal?.profile ?? null,
@@ -3889,6 +3981,13 @@
     remoteName = null;
     remoteNames = [];
     remoteNamesFor = null;
+    currentRemoteUrls = [];
+    currentRemoteUrlsFor = null;
+    currentRemoteUrlsSerial += 1;
+    stashSummary = null;
+    stashCountToken += 1;
+    historyJumpHeadRequest = 0;
+    loadedDiffOptionsKey = "";
     mergeInProgress = false;
     mergeAbortable = false;
     mergeOperation = "none";
@@ -3918,6 +4017,7 @@
     ];
     live = `已打开 ${next.summary.name}`;
     void probeMerge();
+    void refreshStashCount();
     void loadSelectedDiff();
     void loadCommitTemplate(next.summary.path, next.generation, false);
     void refreshActivityErrorCount(next.summary.path);
@@ -4068,12 +4168,76 @@
       settleSelection(createSelectionResolver(snapshot.files, batchRunning));
       // 外部完成或开始合并时只有刷新能发现，提示不能停在旧状态。
       void probeMerge();
+      void refreshStashCount();
       await loadSelectedDiff();
       return true;
     } catch (error) {
       if (epoch === repositoryEpoch && opened?.summary.path === current.summary.path) showError(error);
       return false;
     }
+  }
+
+  /** R4：轻量读取当前仓库储藏计数与记录摘要，供变动视图徽标与历史面板复用。 */
+  async function refreshStashCount(): Promise<void> {
+    const current = opened;
+    if (!current || typeof api.stashCount !== "function") {
+      stashSummary = null;
+      return;
+    }
+    const repo = current.summary.path;
+    if (isRemoteRepositoryKey(repo) && !hasRemoteCapability(repo, "stashCount")) {
+      stashSummary = null;
+      return;
+    }
+    const token = ++stashCountToken;
+    try {
+      const result = await stashReads.run(async () => {
+        let gen = current.generation;
+        try {
+          return await api.stashCount(repo, gen, nextId());
+        } catch (error) {
+          const failure = normalizeError(error);
+          if (failure.code === "stale" && failure.generation !== undefined) {
+            gen = failure.generation;
+            return await api.stashCount(repo, gen, nextId());
+          }
+          throw error;
+        }
+      });
+      if (token !== stashCountToken || opened?.summary.path !== repo) return;
+      if (!result || typeof result.count !== "number") {
+        stashSummary = null;
+        return;
+      }
+      stashSummary = {
+        repo,
+        generation: result.generation,
+        count: result.count,
+        records: Array.isArray(result.records) ? result.records : [],
+      };
+    } catch {
+      // 读取失败或旧版远端不支持时清空为 null，绝不显示伪造的 0。
+      if (token === stashCountToken && opened?.summary.path === repo) {
+        stashSummary = null;
+      }
+    }
+  }
+
+  let loadedDiffOptionsKey = "";
+
+  function diffReadTrailingArgs(asText: boolean): [asText?: boolean, diffAlgorithm?: DiffAlgorithm] {
+    const algo = effectiveDiffAlgorithm !== "myers" ? effectiveDiffAlgorithm : undefined;
+    if (algo !== undefined) return [asText ? true : undefined, algo];
+    if (asText) return [true];
+    return [];
+  }
+
+  function diffWriteExtraArgs(): [context?: number, diffAlgorithm?: DiffAlgorithm] {
+    const context = effectiveDiffContext;
+    const algo = effectiveDiffAlgorithm !== "myers" ? effectiveDiffAlgorithm : undefined;
+    if (algo !== undefined) return [context, algo];
+    if (context !== undefined) return [context];
+    return [];
   }
 
   async function loadSelectedDiff() {
@@ -4094,8 +4258,10 @@
     diffLoading = true;
     diffError = null;
     const file = current.snapshot.files.find((item) => item.path === choice.path);
-    const context = diffFullFile ? FULL_FILE_CONTEXT : undefined;
-    const textArgs: [] | [boolean] = diffAsText !== null && diffAsText === asTextKey(choice) ? [true] : [];
+    const context = effectiveDiffContext;
+    const asText = diffAsText !== null && diffAsText === asTextKey(choice);
+    const trailingArgs = diffReadTrailingArgs(asText);
+    loadedDiffOptionsKey = `${context ?? DEFAULT_CONTEXT_LINES}:${effectiveDiffAlgorithm}`;
     try {
       const outcome = await finishDiffAttempt(
         { token, repo: current.summary.path, path: choice.path, side: choice.side },
@@ -4116,7 +4282,7 @@
             0,
             0,
             context,
-            ...textArgs,
+            ...trailingArgs,
           )),
       );
       if (outcome.state === "discarded") return;
@@ -4137,6 +4303,19 @@
       if (token === diffToken && opened?.summary.path === current.summary.path) diffLoading = false;
     }
   }
+
+  /** R2：上下文行数或 Diff 算法变化时，同步重读当前改动视图单文件差异。 */
+  $effect(() => {
+    const nextKey = `${effectiveDiffContext ?? DEFAULT_CONTEXT_LINES}:${effectiveDiffAlgorithm}`;
+    const inChanges = workspaceView === "changes";
+    if (!inChanges) return;
+    untrack(() => {
+      if (!opened || !selected || multiActive) return;
+      if (loadedDiffOptionsKey !== "" && loadedDiffOptionsKey !== nextKey) {
+        void loadSelectedDiff();
+      }
+    });
+  });
 
   function selectFile(selection: FileSelection) {
     selected = selection;
@@ -5180,6 +5359,7 @@
         current.generation,
         nextId(),
         file?.originalPath ?? null,
+        ...diffWriteExtraArgs(),
       );
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
@@ -5212,6 +5392,7 @@
         current.generation,
         nextId(),
         file?.originalPath ?? null,
+        ...diffWriteExtraArgs(),
       );
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
@@ -5244,6 +5425,7 @@
         current.generation,
         nextId(),
         file?.originalPath ?? null,
+        ...diffWriteExtraArgs(),
       );
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
@@ -5274,6 +5456,7 @@
         current.generation,
         nextId(),
         file?.originalPath ?? null,
+        ...diffWriteExtraArgs(),
       );
       if (opened?.summary.path !== current.summary.path) return;
       banner = null;
@@ -5320,6 +5503,7 @@
     pending = "diff";
     try {
       const file = current.snapshot.files.find((item) => item.path === choice.path);
+      const asText = diffAsText !== null && diffAsText === asTextKey(choice);
       const result = await api.loadDiff(
         current.summary.path,
         choice.path,
@@ -5329,8 +5513,8 @@
         file?.originalPath ?? null,
         currentDiff.offset + currentDiff.lines.length,
         400,
-        diffFullFile ? FULL_FILE_CONTEXT : undefined,
-        ...(diffAsText !== null && diffAsText === asTextKey(choice) ? [true] : []),
+        effectiveDiffContext,
+        ...diffReadTrailingArgs(asText),
       );
       if (opened?.summary.path !== current.summary.path) return;
       if (selected?.path !== choice.path || selected.side !== choice.side) return;
@@ -5883,6 +6067,8 @@
       if (opened?.summary.path !== current.summary.path) return;
       remoteNames = result.remotes.map((remote) => remote.name);
       remoteNamesFor = current.summary.path;
+      currentRemoteUrls = extractRemoteUrls(result.remotes ?? []);
+      currentRemoteUrlsFor = current.summary.path;
     } catch {
       // 读不到远程不影响常规推送；菜单只是不显示额外的远程。
     }
@@ -6913,6 +7099,13 @@
         editOrigin = null;
         editRequest = null;
         opened = null;
+        stashSummary = null;
+        stashCountToken += 1;
+        currentRemoteUrls = [];
+        currentRemoteUrlsFor = null;
+        currentRemoteUrlsSerial += 1;
+        historyJumpHeadRequest = 0;
+        loadedDiffOptionsKey = "";
         selectLocalReviewRepo(null);
         localReviewFiles = [];
         reviewSourceMode = "cliora";
@@ -7829,6 +8022,27 @@
       if (serial === historyMenuModeSerial) historyMenuMode = previous;
       showError(error);
     }
+  }
+
+  let diffAlgorithmSerial = 0;
+  async function changeDiffAlgorithm(next: DiffAlgorithm) {
+    const previous = diffAlgorithm;
+    const serial = ++diffAlgorithmSerial;
+    diffAlgorithm = next;
+    try {
+      await api.setDiffAlgorithm(next);
+    } catch (error) {
+      if (serial === diffAlgorithmSerial) diffAlgorithm = previous;
+      showError(error);
+    }
+  }
+
+  async function saveRepoAutolinks(rules: AutolinkRule[]) {
+    const repo = opened?.summary.path;
+    if (!repo) return;
+    const saved = await api.setRepoAutolinks(repo, rules);
+    const nextRules = Array.isArray(saved) ? saved : rules;
+    autolinks = { ...autolinks, [repo]: nextRules };
   }
 
   async function changeBranchGroups(next: boolean) {
@@ -8874,13 +9088,19 @@
             <!-- ADR-4 #7：改动视图左栏顶条仅留高频「临时保存」+「更多工作区工具」菜单，避免重复图标与裸眼图标噪音。 -->
             <button
               type="button"
-              class="icon-btn sm"
+              class="icon-btn sm pane-stash-btn"
+              class:has-stash={visibleStashCount > 0}
               data-pane-stash
-              aria-label="临时保存"
-              title="临时保存：收起未完成的工作"
+              aria-label={visibleStashCount > 0 ? `临时保存（${visibleStashCount} 条）` : "临时保存"}
+              title={visibleStashCount > 0 ? `临时保存：已有 ${visibleStashCount} 条记录` : "临时保存：收起未完成的工作"}
               onclick={() => runCommand("task.stash")}
             >
               <Icon name="archive" size={15} />
+              {#if visibleStashCount > 0}
+                <span class="stash-count-badge" data-stash-count={visibleStashCount} aria-hidden="true">
+                  {visibleStashCount > 99 ? "99+" : visibleStashCount}
+                </span>
+              {/if}
             </button>
             <button
               type="button"
@@ -9077,6 +9297,7 @@
                   onUnstageAll={unstagePaths}
                   onResolve={(path) => openConflict(path)}
                   onContextMenu={fileContextMenu}
+                  onDiscardDir={(paths) => void recovery?.discard(paths)}
                   {submodules}
                   onSubmoduleUpdate={requestSubmoduleUpdate}
                   onOpenSubmodule={openSubmodule}
@@ -9168,6 +9389,8 @@
                   disabled={writeLocked}
                   fullFile={diffFullFile}
                   fullContext={FULL_FILE_CONTEXT}
+                  diffAlgorithm={effectiveDiffAlgorithm}
+                  contextDisabledReason={diffContextDisabledReason}
                   stageCount={batch.stage.length}
                   unstageCount={batch.unstage.length}
                   discardCount={batch.discard.length}
@@ -9211,6 +9434,7 @@
                   onReadDocument={openDocument}
                   fullFile={diffFullFile}
                   onFullFile={setFullFile}
+                  contextDisabledReason={diffContextDisabledReason}
                   readingKey={`${opened.summary.path}:changes`}
                   asText={diffAsText !== null && diffAsText === asTextKey(selected)}
                   onViewAsText={setDiffAsText}
@@ -9377,6 +9601,10 @@
                   onQuickCommitRewrite={openQuickCommitRewrite}
                   activeOperation={mergeOperation}
                   onOpenStash={(oid) => openStash(null, oid)}
+                  stashRecords={activeStashSummary?.records ?? null}
+                  autolinkRules={currentAutolinkRules}
+                  diffAlgorithm={effectiveDiffAlgorithm}
+                  jumpHeadRequest={historyJumpHeadRequest}
                   onClearFile={() => (historyPath = null)}
                   onSnapshot={mergeSnapshot}
                   onNotice={notice}
@@ -9423,6 +9651,7 @@
               onCreateBranchFrom={createBranchFromTag}
               revealTag={revealTagName}
               onRevealTagConsumed={() => (revealTagName = null)}
+              autolinkRules={currentAutolinkRules}
               {nextId}
               {paneHead}
               {paneResizer}
@@ -9453,6 +9682,7 @@
                 {nextId}
                 fullFile={diffFullFile}
                 onFullFile={setFullFile}
+                diffAlgorithm={effectiveDiffAlgorithm}
                 onGeneration={adoptGeneration}
                 onNotice={notice}
                 onFailure={announceTaskFailure}
@@ -9520,6 +9750,7 @@
                   closeBlame(false);
                   openLineHistory(path, startLine, endLine, rev);
                 }}
+                autolinkRules={currentAutolinkRules}
               />
             </div>
           {/if}
@@ -10207,6 +10438,9 @@
     onOpenExternalDiff={(request) => void launchExternalTool(request)}
     externalTools={externalToolContext}
     externalDiffDisabledReason={externalToolDisabledReason}
+    diffAlgorithm={effectiveDiffAlgorithm}
+    onStashChanged={() => void refreshStashCount()}
+    onExportStashPatch={(record) => openPatch("export", { kind: "stash", oid: record.oid, message: record.message })}
   />
 {:else if opened && taskModal === "merge"}
   <MergeModal
@@ -10258,6 +10492,8 @@
     onExternalTool={(request) => void launchExternalTool(request)}
     externalTools={externalToolContext}
     externalDiffDisabledReason={externalToolDisabledReason}
+    autolinkRules={currentAutolinkRules}
+    diffAlgorithm={effectiveDiffAlgorithm}
     closeLabel={taskReturn === "branch" ? "返回分支与标签" : undefined}
     returnFocus={taskReturnFocus}
     onClose={() => closeTask(true)}
@@ -10304,6 +10540,7 @@
     onAuthRequired={offerSyncLogin}
     sortOrder={tagSort}
     onSortOrder={(next) => void changeTagSort(next)}
+    autolinkRules={currentAutolinkRules}
   />
 {:else if taskModal === "settings"}
   <SettingsModal
@@ -10331,6 +10568,11 @@
     onTagsView={(next) => void changeTagsView(next)}
     {historyMenuMode}
     onHistoryMenuMode={(next) => void changeHistoryMenuMode(next)}
+    {diffAlgorithm}
+    onDiffAlgorithm={(next) => void changeDiffAlgorithm(next)}
+    autolinkRules={currentAutolinkRules}
+    remoteUrls={currentRemoteUrls}
+    onAutolinkRules={saveRepoAutolinks}
     onChangeRequests={(next) => void applyChangeRequests(next)}
     {terminalPrefs}
     {terminalProfiles}

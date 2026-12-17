@@ -52,13 +52,19 @@
   let checked = $derived(file && verified.has(file.path));
   let incomplete = $derived(diff && (diff.truncated || !diff.complete));
   let more = $derived(diff && diff.offset + diff.lines.length < diff.totalLines);
+  let versionWarning = $derived(diff && !hasPatchSnapshot(diff)
+    ? "无法核对暂存版本，不能标记已审阅。若使用旧版 SSH 组件，请先升级。" : null);
   let blocked = $derived(
     !source.marks ? source.unavailable ?? "暂时无法核对 HEAD，不能标记已审阅。" :
     !diff || loading || error ? "请等差异读取完成。" :
     incomplete ? "差异超过预览上限，无法核对完整内容。" :
-    more && !checked ? "请继续加载剩余差异后再标记。" :
-    !diff.snapshot ? "无法核对暂存版本，不能标记已审阅。若使用旧版 SSH 组件，请先升级。" : null,
+    versionWarning ?? (more && !checked ? "请继续加载剩余差异后再标记。" : null),
   );
+
+  // 旧远端返回的会话代次可用于同一缓存内的分页校验，只有补丁 SHA-256 才能证明已阅版本。
+  function hasPatchSnapshot(page: DiffResponse) {
+    return isRemoteRepositoryKey(source.repository) ? /^[a-f0-9]{64}$/.test(page.snapshot) : Boolean(page.snapshot);
+  }
 
   function choose(item: { path: string }) {
     selected = item.path;
@@ -71,10 +77,6 @@
     );
     if (!page.staged || page.generation !== input.generation || page.path !== target.path || page.offset !== offset) {
       throw new Error("暂存内容已变化，请重新读取。");
-    }
-    // 旧版远端可能只给出整个会话的代次。仍可阅读，不能拿它代替这份补丁的 SHA-256。
-    if (isRemoteRepositoryKey(input.repository) && !/^[a-f0-9]{64}$/.test(page.snapshot)) {
-      return { ...page, snapshot: "" };
     }
     return page;
   }
@@ -89,7 +91,7 @@
   }
 
   function verify(target: FileChange, page: DiffResponse | null) {
-    const version = page && stagedVersion(target, page);
+    const version = page && hasPatchSnapshot(page) && stagedVersion(target, page);
     if (version && source.marks?.get(target.path) === version) {
       verified.add(target.path);
     } else {
@@ -133,7 +135,8 @@
     try {
       const page = await (previous ? read(input, target, previous.lines.length) : firstPage(input, target));
       if (!current()) return;
-      if (previous && (!previous.snapshot || page.snapshot !== previous.snapshot || !page.lines.length)) {
+      if (previous && (page.snapshot !== previous.snapshot || page.totalLines !== previous.totalLines ||
+        (!previous.snapshot && !isRemoteRepositoryKey(input.repository)) || !page.lines.length)) {
         throw new Error("暂存差异分页内容已变化，请从头重新读取。");
       }
       diff = previous ? appendDiffPage(previous, page) : page;
@@ -218,8 +221,11 @@
         <span class="partial">另有未暂存改动，未包含在内</span>
       {/if}
     </div>
-    {#if diff && !loading && blocked && !more}
+    {#if diff && !loading && blocked && (!source.marks || incomplete)}
       <p class="version-warning" role="status">{blocked}</p>
+    {/if}
+    {#if versionWarning}
+      <p class="version-warning" role="status">{versionWarning}</p>
     {/if}
     <DiffView
       readingKey={JSON.stringify([source.repository, "staged-review", file.path])}

@@ -187,6 +187,38 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     expect(screen.getByRole("button", { name: "标记已审阅" }).hasAttribute("disabled")).toBe(true);
   });
 
+  it("旧 SSH 组件只提供会话代次时可继续读完 401 行，首页和尾页均说明无法标记", async () => {
+    const first = page("large", { snapshot: "43", totalLines: 401 });
+    first.lines = Array.from({ length: 400 }, (_, i) => ({ ...first.lines[0], newNo: i + 1 }));
+    loadDiff.mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(page("large", { snapshot: "43", offset: 400, totalLines: 401 }));
+    render(ScopeModal, { props: props(repo([file("large")], "ssh://old/long")) });
+    await start();
+    await expectPage("large");
+    expect(screen.getByText(/若使用旧版 SSH 组件，请先升级/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "标记已审阅" }).hasAttribute("disabled")).toBe(true);
+    await click("继续加载");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "继续加载" })).toBeNull());
+    expect(loadDiff.mock.calls[1][6]).toBe(400);
+    expect(screen.queryByText(/暂存差异分页内容已变化/)).toBeNull();
+    expect(diffContent()).toContain("staged-only-large");
+    expect(screen.getByText(/若使用旧版 SSH 组件，请先升级/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "标记已审阅" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText("已审阅 0/1")).toBeTruthy();
+  });
+
+  it("旧 SSH 的截断提示不受分页影响，会话代次变化时拒绝拼接两页", async () => {
+    loadDiff.mockResolvedValueOnce(page("huge", { snapshot: "43", totalLines: 2, truncated: true, complete: false }))
+      .mockResolvedValueOnce(page("huge", { snapshot: "44", offset: 1, totalLines: 2 }));
+    render(ScopeModal, { props: props(repo([file("huge")], "ssh://old/huge")) });
+    await start();
+    await expectPage("huge");
+    expect(screen.getByText(/差异超过预览上限/)).toBeTruthy();
+    expect(screen.getByText(/若使用旧版 SSH 组件，请先升级/)).toBeTruthy();
+    await click("继续加载");
+    expect(await screen.findByText(/暂存差异分页内容已变化/)).toBeTruthy();
+  });
+
   it("审阅关闭期间清空暂存区再原样加入不能恢复已审阅标记", async () => {
     const opened = repo([file("note")]);
     const view = render(ScopeModal, { props: props(opened) });

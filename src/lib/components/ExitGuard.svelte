@@ -27,6 +27,8 @@
   let error = $state<string | null>(null);
   let copied = $state<number | null>(null);
   let waiting = $derived(files.some((file) => file.saving || file.reloading));
+  let busyReason = $derived(busy ? "正在处理退出，请稍候" : undefined);
+  let actionReason = $derived(busyReason ?? (waiting ? "请等待文件保存或重新加载完成" : undefined));
   // 放弃仅对这次选择时的文本生效。终端取消或终止失败时，编辑会话原样保留。
   const discarded = new Map<number, string>();
 
@@ -162,7 +164,7 @@
             {#if file.saving || file.reloading}
               <span class="confirm-target-tag">{file.saving ? "保存中" : "读取中"}</span>
             {:else if isDirty(file)}
-              <button type="button" class="btn btn-ghost" disabled={busy} onclick={() => void copyDraft(file)}>
+              <button type="button" class="btn btn-ghost" disabled={busy} title={busyReason} onclick={() => void copyDraft(file)}>
                 {copied === file.id ? "已复制" : "复制草稿"}
               </button>
             {:else}
@@ -178,9 +180,9 @@
     </div>
     {#snippet footer()}
       <span class="spacer"></span>
-      <button type="button" class="btn btn-secondary" disabled={busy} onclick={() => void cancel()}>取消退出</button>
-      <button type="button" class="btn btn-secondary btn-danger-soft" disabled={busy || waiting} onclick={() => void proceed("discard")}>放弃修改</button>
-      <button type="button" class="btn btn-primary" disabled={busy || waiting} aria-busy={busy} onclick={() => void proceed("save")}>
+      <button type="button" class="btn btn-secondary" disabled={busy} title={busyReason} onclick={() => void cancel()}>取消退出</button>
+      <button type="button" class="btn btn-secondary btn-danger-soft" disabled={busy || waiting} title={actionReason} onclick={() => void proceed("discard")}>放弃修改</button>
+      <button type="button" class="btn btn-primary" disabled={busy || waiting} title={actionReason} aria-busy={busy} onclick={() => void proceed("save")}>
         {#if busy}<span class="spinner"></span>{/if}保存
       </button>
     {/snippet}

@@ -1128,6 +1128,7 @@ impl ProvisionIntent {
         // 核对时，只有已经落盘的失败回执才能结束任务。连接本身也可能超时或鉴权失败。
         let code = match (checking_clone, code) {
             (true, "cancelled") => "clone_confirmed_cancelled",
+            (true, "clone_open") => "clone_open",
             (true, _) => "clone_confirmed_failed",
             (false, code) => code,
         };
@@ -4399,14 +4400,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = AppStore::open(root.path().join("state.json"));
         let begin = || ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
-        for code in ["timeout", "create_failed", "auth", "cancelled"] {
+        for (code, expected) in [
+            ("timeout", "clone_confirmed_failed"),
+            ("create_failed", "clone_confirmed_failed"),
+            ("auth", "clone_confirmed_failed"),
+            ("cancelled", "clone_confirmed_cancelled"),
+            ("clone_open", "clone_open"),
+        ] {
             let intent = begin();
             assert!(!intent.existing);
             assert!(intent.finish_failure(&json!({"code": code}), true).is_err());
             assert_eq!(begin().id, intent.id);
             let proof = json!({"code":code, "message":"请检查 /srv/r"});
             let error = intent.finish_failure(&proof, true).unwrap();
-            assert_eq!(error.code, if code == "cancelled" { "clone_confirmed_cancelled" } else { "clone_confirmed_failed" });
+            assert_eq!(error.code, expected);
             assert_eq!(error.message, "请检查 /srv/r");
         }
         assert!(!begin().existing);

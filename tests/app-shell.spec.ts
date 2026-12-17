@@ -3200,7 +3200,7 @@ describe("应用外壳", () => {
       expect(screen.getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
     });
 
-    it.each(["完成", "失败"])("SSH 克隆丢失回执后只核对原任务，不重放凭据或切换仓库，最终%s", async (outcome) => {
+    it.each(["完成", "失败", "待核对"])("SSH 克隆丢失回执后从选择器重复提交只核对原任务，不重放凭据或切换仓库，最终%s", async (outcome) => {
       await openRemoteRepo();
       const id = "90246be1-b60b-4a6b-8069-bab76060e3f1";
       mocks.openRemoteRepository.mockClear().mockImplementationOnce(async (_location, options) => {
@@ -3214,26 +3214,37 @@ describe("应用外壳", () => {
         options.onCloneTask("remote:check");
         expect(options.keepBackground()).toBe(true);
         if (outcome === "失败") throw { code: "clone_confirmed_failed", message: "服务器克隆超时" };
+        if (outcome === "待核对") return { kind: "provision_pending", operationId: id, message: "再次失联" };
         return { kind: "background", key: "ssh://host-a/srv/fresh", host: "构建主机 A", path: "/srv/fresh" };
       });
-      const palette = await openPalette();
-      await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
-      const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
-      await dialog.findByRole("option", { name: /构建主机 A/ });
-      const mode = dialog.getByLabelText<HTMLSelectElement>("远端仓库操作");
-      mode.value = "clone";
-      await fireEvent.change(mode);
-      await fireEvent.input(dialog.getByLabelText("远端路径"), { target: { value: "/srv" } });
-      await fireEvent.input(await dialog.findByLabelText("克隆地址"), { target: { value: "https://e.com/fresh.git" } });
+      async function fillClone() {
+        const palette = await openPalette();
+        await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
+        const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
+        await dialog.findByRole("option", { name: /构建主机 A/ });
+        const mode = dialog.getByLabelText<HTMLSelectElement>("远端仓库操作");
+        mode.value = "clone";
+        await fireEvent.change(mode);
+        await fireEvent.input(dialog.getByLabelText("远端路径"), { target: { value: "/srv" } });
+        await fireEvent.input(await dialog.findByLabelText("克隆地址"), { target: { value: "https://e.com/fresh.git" } });
+        return dialog;
+      }
+      const dialog = await fillClone();
       await fireEvent.click(dialog.getByText("为这次克隆提供 HTTP 凭据"));
       await fireEvent.input(dialog.getByLabelText("HTTP 用户名"), { target: { value: "test" } });
       await fireEvent.input(dialog.getByLabelText(/密码或/), { target: { value: "test-only" } });
       await fireEvent.click(dialog.getByRole("button", { name: "克隆并打开" }));
-      await fireEvent.click(await screen.findByRole("button", { name: "克隆任务 1" }));
+      await screen.findByRole("button", { name: "克隆任务 1" });
+      const duplicate = await fillClone();
+      await fireEvent.click(duplicate.getByRole("button", { name: "克隆并打开" }));
+      await screen.findByRole("dialog", { name: "克隆任务" });
+      expect(mocks.openRemoteRepository).toHaveBeenCalledTimes(1);
       await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
       await screen.findByText("重连鉴权失败");
       await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
-      await screen.findByText("克隆" + outcome);
+      await screen.findByText(outcome === "待核对" ? "再次失联" : "克隆" + outcome);
+      expect(screen.getAllByRole("region", { name: /^克隆到 / })).toHaveLength(1);
+      expect(screen.queryAllByRole("button", { name: "重连核对" })).toHaveLength(outcome === "待核对" ? 1 : 0);
       if (outcome === "失败") {
         expect(screen.getByText("服务器克隆超时")).toBeTruthy();
         expect(screen.queryByRole("button", { name: "重连核对" })).toBeNull();

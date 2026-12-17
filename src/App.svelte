@@ -6450,6 +6450,29 @@
     projectHostId?: string;
   }
 
+  // 同一克隆的回执只能结算一次。匹配键仅在内存中使用，不包含 HTTP 凭据。
+  const remoteCloneSelections = new WeakMap<CloneTask, string>();
+
+  function startRemoteCloneTask(id: string, host: string, spec: RemoteOpenSpec) {
+    const task = cloneTasks.start(id, host, spec.path, api);
+    if (spec.provision?.kind === "clone") {
+      remoteCloneSelections.set(task, provisionSelection(spec.hostId, spec.hostRevision, spec.path, spec.provision));
+    }
+    return task;
+  }
+
+  function showExistingClone(spec: RemoteOpenSpec) {
+    if (spec.provision?.kind !== "clone") return false;
+    const key = provisionSelection(spec.hostId, spec.hostRevision, spec.path, spec.provision);
+    const existing = cloneTasks.visible.find((task) =>
+      (!task.outcome || task.outcome === "pending") && remoteCloneSelections.get(task) === key);
+    if (!existing) return false;
+    void closeRemotePicker();
+    cloneListOpen = true;
+    notice(existing.outcome === "pending" ? "已有同一克隆任务，请重连核对原任务。" : "这个克隆任务正在运行。");
+    return true;
+  }
+
   /** 重连仅查询原操作，不接管当前仓库。保留可重试的入口直到得到明确结果。 */
   function checkRemoteClone(previous: CloneTask, spec: RemoteOpenSpec) {
     return async () => {
@@ -6465,7 +6488,7 @@
             projectHostId: spec.projectHostId,
             keepBackground: () => true,
             onCloneTask: (taskId) => {
-              current = cloneTasks.start(taskId, previous.host, previous.directory, api);
+              current = startRemoteCloneTask(taskId, previous.host, spec);
               current.background = true;
               cloneTasks.remove(previous);
             },
@@ -6497,7 +6520,7 @@
     spec: RemoteOpenSpec,
     options: { allowInstall?: boolean; installConfirmation?: string | null; prepare?: () => Promise<boolean> } = {},
   ): Promise<boolean> {
-    if (adoptingRemoteRead) return false;
+    if (adoptingRemoteRead || (options.allowInstall && showExistingClone(spec))) return false;
     if (remoteRead) {
       readSerial += 1;
       remoteRead.controller.abort();
@@ -6532,7 +6555,7 @@
           ...(spec.checkPendingProvision ? { checkPendingProvision: spec.checkPendingProvision } : {}),
           ...(spec.provision?.kind === "clone" ? {
             onCloneTask: (taskId: string) => {
-              attempt.clone = cloneTasks.start(taskId, remoteTarget?.name || spec.hostId, spec.path, api);
+              attempt.clone = startRemoteCloneTask(taskId, remoteTarget?.name || spec.hostId, spec);
             },
             keepBackground: () => {
               if (remoteOpenAttempt === attempt) remoteCloneCanDetach = false;
@@ -6678,17 +6701,18 @@
     if (!target || path === null || remoteOpenReason) return;
     if (replacePendingProvision && replacePendingProvision !== currentProvisionPending) return;
     const provision = remoteProvision();
-    if (!(await confirmEditorLeave("打开远端仓库"))) return;
-    if (remotePickerBusy || !remotePickerOpen) return;
     const source = remoteReviewSource;
-    await attemptRemoteOpen({
+    const spec: RemoteOpenSpec = {
       hostId: target.targetId,
       hostRevision: target.targetRevision,
       path: source?.worktreePath ?? path,
       reviewId: source?.reviewId ?? null,
       source,
       ...(source ? {} : { provision, replacePendingProvision, projectHostId: remotePickerProjectHostId ?? undefined }),
-    }, {
+    };
+    if (showExistingClone(spec) || !(await confirmEditorLeave("打开远端仓库"))) return;
+    if (remotePickerBusy || !remotePickerOpen) return;
+    await attemptRemoteOpen(spec, {
       prepare: async () => {
         if ((await flushDraft(drafts.path)) === false) return false;
         if (switchBlocked(commandState)) {

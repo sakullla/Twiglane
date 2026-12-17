@@ -281,7 +281,7 @@
     authPassword = "";
     // 打开还是只通知由外壳决定：看用户是否已经收起窗口。
     task.background ||= task.cancelRequested || mode !== "clone";
-    task.finish("completed", task.cancelRequested ? "取消前已克隆完成，仓库未自动切换。" : "", result.opened.summary.path);
+    task.finish("completed", task.cancelRequested ? "取消前已克隆完成，仓库未自动切换。" : "", result.path);
     if (!task.background) cloneTasks.remove(task);
     cloneTask = null;
     if (task.cancelRequested && mode === "clone") onClose();

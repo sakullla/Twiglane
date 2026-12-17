@@ -213,8 +213,11 @@ describe("克隆窗口：同时初始化子模块", () => {
     nextId: () => 5,
   });
 
+  const cloned = { summary: { path: "/parent/r", name: "r" } };
+
   beforeEach(() => {
     cloneRepository.mockReset();
+    cloneRepository.mockResolvedValue({ path: "/parent/r", opened: cloned });
     vi.mocked(pickDirectory).mockResolvedValue("/parent");
   });
 
@@ -228,19 +231,20 @@ describe("克隆窗口：同时初始化子模块", () => {
   }
 
   it("缺省折叠在更多选项里且不勾选：请求与普通克隆一致", async () => {
-    cloneRepository.mockResolvedValue({ path: "/parent/r", opened: {} });
-    render(RepoDialogs, { props: repoProps() });
+    const props = repoProps();
+    render(RepoDialogs, { props });
     const more = document.querySelector<HTMLDetailsElement>("[data-clone-more]")!;
     expect(more).toBeTruthy();
     expect(more.open).toBe(false);
     await fillAndStart();
     await waitFor(() => expect(cloneRepository).toHaveBeenCalledTimes(1));
     expect(cloneRepository.mock.calls[0]).toEqual(["https://e.com/r.git", "/parent", "", 5, null]);
+    await waitFor(() => expect(props.onOpened).toHaveBeenCalledWith(cloned));
   });
 
   it("展开更多选项并勾选后克隆带上 recurseSubmodules", async () => {
-    cloneRepository.mockResolvedValue({ path: "/parent/r", opened: {} });
-    render(RepoDialogs, { props: repoProps() });
+    const props = repoProps();
+    render(RepoDialogs, { props });
     await fireEvent.click(screen.getByText("更多选项"));
     const box = screen.getByRole("checkbox", { name: /同时初始化子模块/ }) as HTMLInputElement;
     expect(box.checked).toBe(false);
@@ -248,5 +252,6 @@ describe("克隆窗口：同时初始化子模块", () => {
     await fillAndStart();
     await waitFor(() => expect(cloneRepository).toHaveBeenCalledTimes(1));
     expect(cloneRepository.mock.calls[0]).toEqual(["https://e.com/r.git", "/parent", "", 5, null, true]);
+    await waitFor(() => expect(props.onOpened).toHaveBeenCalledWith(cloned));
   });
 });

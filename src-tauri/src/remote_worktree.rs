@@ -1105,7 +1105,21 @@ impl ProvisionIntent {
         Ok(Self { file, id, existing: false })
     }
 
-    fn finish(self) -> Result<()> {
+    /// 只处理首次 provisionRepository 的直接拒绝。远端获取账号写锁后才登记回执；
+    /// 若拿锁失败，继续以原操作号查回执永远不会有结果。
+    fn release_rejected_clone(&self, code: &str) -> Result<bool> {
+        if self.existing || !matches!(code,
+            "remote_not_sent" | "remote_request" | "remote_request_size" | "remote_busy"
+            | "write_locked" | "write_lock_unavailable" | "provision_session"
+            | "invalid_request" | "unsupported_op"
+        ) {
+            return Ok(false);
+        }
+        self.finish()?;
+        Ok(true)
+    }
+
+    fn finish(&self) -> Result<()> {
         let directory = self.file.parent().ok_or_else(provision_journal_error)?;
         let _lock = crate::git::gate::RepoWriteLock::acquire(directory, Duration::from_secs(1))?;
         match std::fs::read_to_string(&self.file) {
@@ -1468,7 +1482,11 @@ async fn track_clone(
                 }
                 continue;
             }
-            result => result?,
+            // 控制请求即使明确未发送，也不能证明原克隆没有执行。保留原任务，
+            // 不把 cloneStatus / cancelClone 的拒绝码传给首次写入的拒绝处理。
+            Err(error) if error.code == "target_changed" => return Err(error),
+            Err(_) => return Err(pending_clone()),
+            Ok(state) => state,
         };
         if state["operationId"].as_str() != Some(&intent.id) {
             return Err(pending_clone());
@@ -1554,6 +1572,9 @@ async fn connect_planned(
                 return Ok(Opened::ProvisionPending { operation_id: intent.id, message: error.message });
             }
             Err(error) if clone_task.is_some() && error.code != "target_changed" => {
+                if intent.release_rejected_clone(&error.code)? {
+                    return Err(error);
+                }
                 return Ok(Opened::ProvisionPending { operation_id: intent.id, message: pending_clone().message });
             }
             other => other?,
@@ -4336,6 +4357,31 @@ mod tests {
         }
         // 拉取可能已写入部分批次：不算确定未生效。
         assert!(!definitive_error("tag_fetch_failed"));
+    }
+
+    #[test]
+    fn clone_retries_after_rejected_start_but_not_after_lost_reply_or_failed_check() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AppStore::open(root.path().join("state.json"));
+        let begin = || ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
+        let mut first = begin();
+        for code in ["write_locked", "write_lock_unavailable", "remote_not_sent", "remote_busy"] {
+            assert!(!first.existing);
+            assert!(first.release_rejected_clone(code).unwrap());
+            let retry = begin();
+            assert!(!retry.existing);
+            assert_ne!(first.id, retry.id);
+            first = retry;
+        }
+        for code in ["remote_disconnected", "remote_timeout", "remote_protocol", "operation_pending"] {
+            assert!(!first.release_rejected_clone(code).unwrap());
+            let check = begin();
+            assert!(check.existing);
+            assert_eq!(check.id, first.id);
+            assert!(!check.release_rejected_clone("remote_not_sent").unwrap());
+            assert!(!check.release_rejected_clone("write_locked").unwrap());
+            assert_eq!(begin().id, first.id);
+        }
     }
 
     #[test]

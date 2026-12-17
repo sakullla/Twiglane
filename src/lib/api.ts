@@ -1405,8 +1405,11 @@ async function openRemote(
       },
     );
   } catch (error) {
-    if (options.signal?.aborted) throw cancelled();
-    throw normalizeError(error);
+    const failure = normalizeError(error);
+    if (options.signal?.aborted && (options.provision?.kind !== "clone" || failure.code === "remote_cancelled")) {
+      throw cancelled();
+    }
+    throw failure;
   } finally {
     options.signal?.removeEventListener("abort", abort);
   }

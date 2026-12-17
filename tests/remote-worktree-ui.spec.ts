@@ -257,6 +257,24 @@ it("keeps an SSH clone receipt when connection cancellation races with provision
   expect(port.open.mock.lastCall?.[0]).not.toHaveProperty("replacePendingProvision");
 });
 
+it.each([
+  { code: "clone_open", message: "克隆已完成，请直接打开 /srv/r。" },
+  { code: "cancelled", message: "已取消克隆，请检查残留目录 /srv/r。" },
+])("preserves SSH clone $code details when cancellation races with a reply", async (failure) => {
+  const controller = new AbortController();
+  port.cancelOpen.mockResolvedValueOnce(undefined);
+  port.open.mockImplementationOnce(async () => {
+    controller.abort();
+    throw failure;
+  });
+  await expect(openRemoteRepository({
+    kind: "ssh", hostId: hostA.targetId, hostRevision: hostA.targetRevision, path: "/srv",
+  }, {
+    signal: controller.signal,
+    provision: { kind: "clone", url: "https://git.example/r.git", name: "r" },
+  })).rejects.toMatchObject(failure);
+});
+
 it("finishes an SSH clone in the background without replacing a newer worktree", async () => {
   await openHost();
   const clone = deferred<ReturnType<typeof opened>>();

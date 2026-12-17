@@ -6482,8 +6482,8 @@
         current.finish("pending", result.kind === "provision_pending" ? result.message : "请先核对远端组件，再重试。");
       } catch (error) {
         const { code, message } = normalizeError(error);
-        if (["cancelled", "clone_failed", "clone_open", "clone_destination", "auth", "permission"].includes(code)) {
-          current.fail(code, message);
+        if (code === "clone_confirmed_cancelled" || code === "clone_confirmed_failed" || code === "clone_open") {
+          current.fail(code === "clone_confirmed_cancelled" ? "cancelled" : code, message);
           return;
         }
         current.finish("pending", message);
@@ -6643,7 +6643,7 @@
       const { code, message } = normalizeError(error);
       attempt.clone?.fail(code, message);
       if (attempt.background) notice(message, "warn");
-      else if (remoteOpenAttempt === attempt && controller.signal.aborted && code === "cancelled") {
+      else if (remoteOpenAttempt === attempt && controller.signal.aborted && code === "cancelled" && spec.provision?.kind !== "clone") {
         // 用户取消：后端已终止这次连接并关闭未完成的会话，当前仓库保持不变。
         remotePickerError = "已取消连接，当前仓库保持不变。";
       } else if (remoteOpenAttempt === attempt) {

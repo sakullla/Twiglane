@@ -3200,7 +3200,7 @@ describe("应用外壳", () => {
       expect(screen.getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
     });
 
-    it("SSH 克隆丢失回执后只核对原任务，不重放凭据或切换仓库", async () => {
+    it.each(["完成", "失败"])("SSH 克隆丢失回执后只核对原任务，不重放凭据或切换仓库，最终%s", async (outcome) => {
       await openRemoteRepo();
       const id = "90246be1-b60b-4a6b-8069-bab76060e3f1";
       mocks.openRemoteRepository.mockClear().mockImplementationOnce(async (_location, options) => {
@@ -3208,8 +3208,12 @@ describe("应用外壳", () => {
         options.onProgress({ phase: "provisioning" });
         return { kind: "provision_pending", operationId: id, message: "无法确认" };
       }).mockImplementationOnce(async (_location, options) => {
+        options.onCloneTask("remote:reconnect");
+        throw { code: "auth", message: "重连鉴权失败" };
+      }).mockImplementationOnce(async (_location, options) => {
         options.onCloneTask("remote:check");
         expect(options.keepBackground()).toBe(true);
+        if (outcome === "失败") throw { code: "clone_confirmed_failed", message: "服务器克隆超时" };
         return { kind: "background", key: "ssh://host-a/srv/fresh", host: "构建主机 A", path: "/srv/fresh" };
       });
       const palette = await openPalette();
@@ -3227,8 +3231,18 @@ describe("应用外壳", () => {
       await fireEvent.click(dialog.getByRole("button", { name: "克隆并打开" }));
       await fireEvent.click(await screen.findByRole("button", { name: "克隆任务 1" }));
       await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
-      await screen.findByText("克隆完成");
-      const [first, check] = mocks.openRemoteRepository.mock.calls;
+      await screen.findByText("重连鉴权失败");
+      await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
+      await screen.findByText("克隆" + outcome);
+      if (outcome === "失败") {
+        expect(screen.getByText("服务器克隆超时")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "重连核对" })).toBeNull();
+        await fireEvent.click(screen.getByRole("button", { name: "移除记录" }));
+        expect(screen.queryByRole("button", { name: "克隆任务 1" })).toBeNull();
+      }
+      const [first, reconnect, check] = mocks.openRemoteRepository.mock.calls;
+      expect(reconnect[1].checkPendingProvision).toBe(id);
+      expect(reconnect[1].provision.credential).toBeUndefined();
       expect(check[0]).toEqual(first[0]);
       expect(check[1].checkPendingProvision).toBe(id);
       expect(check[1].provision.credential).toBeUndefined();

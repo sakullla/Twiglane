@@ -1119,6 +1119,21 @@ impl ProvisionIntent {
         Ok(true)
     }
 
+    fn finish_failure(&self, proof: &Value, checking_clone: bool) -> Result<AppError> {
+        let code = proof["code"].as_str().filter(|value| {
+            !value.is_empty() && value.len() <= 80 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        }).ok_or_else(protocol_mismatch)?;
+        let message = proof["message"].as_str().ok_or_else(protocol_mismatch)?;
+        self.finish()?;
+        // 核对时，只有已经落盘的失败回执才能结束任务。连接本身也可能超时或鉴权失败。
+        let code = match (checking_clone, code) {
+            (true, "cancelled") => "clone_confirmed_cancelled",
+            (true, _) => "clone_confirmed_failed",
+            (false, code) => code,
+        };
+        Ok(AppError::new(code, crate::redact::redact_error_text(message)))
+    }
+
     fn finish(&self) -> Result<()> {
         let directory = self.file.parent().ok_or_else(provision_journal_error)?;
         let _lock = crate::git::gate::RepoWriteLock::acquire(directory, Duration::from_secs(1))?;
@@ -1583,12 +1598,7 @@ async fn connect_planned(
             return Err(protocol_mismatch());
         }
         if proof["state"] == "failed" {
-            let code = proof["code"].as_str().filter(|value| {
-                !value.is_empty() && value.len() <= 80 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            }).ok_or_else(protocol_mismatch)?;
-            let message = proof["message"].as_str().ok_or_else(protocol_mismatch)?;
-            intent.finish()?;
-            return Err(AppError::new(code, crate::redact::redact_error_text(message)));
+            return Err(intent.finish_failure(&proof, request.check_pending_provision.is_some())?);
         }
         if proof["state"] != "completed" {
             return Err(protocol_mismatch());
@@ -4382,6 +4392,24 @@ mod tests {
             assert!(!check.release_rejected_clone("write_locked").unwrap());
             assert_eq!(begin().id, first.id);
         }
+    }
+
+    #[test]
+    fn clone_check_marks_only_valid_failure_receipts_as_final() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AppStore::open(root.path().join("state.json"));
+        let begin = || ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
+        for code in ["timeout", "create_failed", "auth", "cancelled"] {
+            let intent = begin();
+            assert!(!intent.existing);
+            assert!(intent.finish_failure(&json!({"code": code}), true).is_err());
+            assert_eq!(begin().id, intent.id);
+            let proof = json!({"code":code, "message":"请检查 /srv/r"});
+            let error = intent.finish_failure(&proof, true).unwrap();
+            assert_eq!(error.code, if code == "cancelled" { "clone_confirmed_cancelled" } else { "clone_confirmed_failed" });
+            assert_eq!(error.message, "请检查 /srv/r");
+        }
+        assert!(!begin().existing);
     }
 
     #[test]

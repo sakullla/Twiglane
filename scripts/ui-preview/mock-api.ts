@@ -843,6 +843,7 @@ const previewReviewEvidence = {
 };
 (window as unknown as { __clioraPreviewEvidence: typeof previewReviewEvidence }).__clioraPreviewEvidence = previewReviewEvidence;
 
+const cancelledClones = new Set<string>();
 const workspaceResult = () => ok(structuredClone(projectData), 30);
 const previewCandidates = (paths: string[]): WorkspaceCandidate[] => paths.map((path) => ({ path, name: path.split("/").at(-1) ?? path, commonDirectory: `${path}/.git`, repositoryId: null, error: null }));
 
@@ -1279,7 +1280,17 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       snapshot: snapshot(),
     }, 500);
   },
-  cloneRepository: (_url: string, parent: string, name: string) => ok({ path: `${parent}/${name || "clone"}`, opened: opened(`${parent}/${name || "clone"}`) }, 800),
+  cloneTaskProgress: () => ok({ phase: "receiving", percent: 42, path: null, cancelling: false }, 10),
+  cancelCloneTask: (id: string) => {
+    cancelledClones.add(id);
+    return ok(true, 10);
+  },
+  cloneRepository: async (_url: string, parent: string, name: string, requestId: number) => {
+    const path = `${parent}/${name || "clone"}`;
+    await ok(null, location.search.includes("clone=slow") ? 8000 : 800);
+    if (cancelledClones.delete(`local:${requestId}`)) throw { code: "cancelled", message: "已取消克隆。" };
+    return { path, opened: opened(path) };
+  },
   remoteState: () => ok({ generation, remotes: [
     { name: "origin", fetchUrl: "https://github.com/example/twiglane.git", pushUrl: null },
     ...(previewParams.get("remotes") === "1" ? [] : [{ name: "upstream", fetchUrl: "https://github.com/upstream/twiglane.git", pushUrl: null }]),

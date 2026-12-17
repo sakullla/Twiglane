@@ -233,6 +233,30 @@ it("cancelling during SSH host lookup keeps a newer shortcut selected", async ()
   expect(remoteRepositoryState(keyB)).toMatchObject({ connected: true, connectionId: "selected" });
 });
 
+it("keeps an SSH clone receipt when connection cancellation races with provisioning", async () => {
+  const controller = new AbortController();
+  port.cancelOpen.mockResolvedValueOnce(undefined);
+  const operationId = "90246be1-b60b-4a6b-8069-bab76060e3f1";
+  const reply = { kind: "provision_pending" as const, operationId, message: "结果待核对" };
+  const task = vi.fn();
+  port.open.mockImplementationOnce(async () => {
+    controller.abort();
+    return reply;
+  });
+  const location = { kind: "ssh" as const, hostId: hostA.targetId, hostRevision: hostA.targetRevision, path: "/srv" };
+  const provision = { kind: "clone" as const, url: "https://git.example/r.git", name: "r" };
+  await expect(openRemoteRepository(location, {
+    signal: controller.signal, provision, onCloneTask: task,
+  })).resolves.toEqual(reply);
+  expect(task).toHaveBeenCalledWith("remote:" + port.open.mock.calls[0][0].requestId);
+  port.open.mockResolvedValueOnce(reply);
+  await expect(openRemoteRepository(location, {
+    provision, checkPendingProvision: operationId, keepBackground: () => true,
+  })).resolves.toEqual(reply);
+  expect(port.open.mock.lastCall?.[0]).toMatchObject({ checkPendingProvision: operationId });
+  expect(port.open.mock.lastCall?.[0]).not.toHaveProperty("replacePendingProvision");
+});
+
 it("finishes an SSH clone in the background without replacing a newer worktree", async () => {
   await openHost();
   const clone = deferred<ReturnType<typeof opened>>();

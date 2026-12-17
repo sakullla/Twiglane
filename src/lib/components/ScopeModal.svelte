@@ -137,3 +137,12 @@
     {/if}
   {/snippet}
 </Modal>
+
+<style>
+  :global(.modal-card.modal-fill[data-task-modal="scope"]) {
+    max-height: calc(100vh - 2 * var(--space-16));
+  }
+  :global(.modal-card.modal-fill[data-task-modal="scope"] > .modal-head > .modal-titles) {
+    flex: 1;
+  }
+</style>

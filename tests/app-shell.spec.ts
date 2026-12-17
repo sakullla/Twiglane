@@ -158,6 +158,8 @@ const mocks = vi.hoisted(() => ({
   setGitExecutable: vi.fn(),
   clearGitExecutable: vi.fn(),
   cloneRepository: vi.fn(),
+  cloneTaskProgress: vi.fn(async () => null),
+  cancelCloneTask: vi.fn(async () => true),
   remoteState: vi.fn(),
   branchState: vi.fn(),
   mergePreview: vi.fn(),
@@ -2582,6 +2584,25 @@ describe("应用外壳", () => {
     expect(screen.queryByRole("dialog", { name: "切换分支" })).toBeNull();
   });
 
+  it("从提交区审阅完整暂存范围，只读部分暂存文件并保留说明草稿", async () => {
+    render(App);
+    await openRepo();
+    const message = screen.getByRole("textbox", { name: "提交说明草稿" });
+    await fireEvent.input(message, { target: { value: "分开提交样式与说明" } });
+    mocks.loadDiff.mockClear();
+    await fireEvent.click(screen.getByRole("button", { name: /本次提交范围.*2 个/ }));
+    const scope = within(await screen.findByRole("dialog", { name: "本次提交范围" }));
+    await fireEvent.click(scope.getByRole("button", { name: "审阅已暂存差异" }));
+    await scope.findByText("已审阅 0/2");
+    await waitFor(() => expect(mocks.loadDiff.mock.calls.some((call) => call[2] === true)).toBe(true));
+    expect(mocks.loadDiff.mock.calls.every((call) => call[2] === true)).toBe(true);
+    await fireEvent.click(scope.getByRole("button", { name: "返回文件清单" }));
+    expect(scope.getByText("src/app.css")).toBeTruthy();
+    expect(scope.getByText("README.md")).toBeTruthy();
+    await fireEvent.click(scope.getByRole("button", { name: "关闭" }));
+    expect((message as HTMLTextAreaElement).value).toBe("分开提交样式与说明");
+  });
+
   it("命令面板打开的任务弹窗：Esc 后焦点回到打开面板前的控件，不落到 body", async () => {
     mocks.branchState.mockResolvedValue(branchFixture());
     mocks.tagState.mockResolvedValue({ generation: 4, tags: [], snapshot });
@@ -2858,6 +2879,22 @@ describe("应用外壳", () => {
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "克隆仓库" })).toBeNull());
       return clone;
     }
+
+    it("后台克隆仍可查看，取消与完成相遇时保留成功结果并停在原仓库", async () => {
+      render(App);
+      await openRepo();
+      const clone = await startBackgroundClone();
+      await fireEvent.click(await screen.findByRole("button", { name: "克隆任务 1" }));
+      const detail = within(await screen.findByRole("dialog", { name: "克隆任务" }));
+      await fireEvent.click(detail.getByRole("button", { name: "取消克隆" }));
+      expect(mocks.cancelCloneTask).toHaveBeenCalledWith(`local:${mocks.cloneRepository.mock.lastCall?.[3]}`);
+      clone.finish();
+      await detail.findByText("克隆完成");
+      expect(detail.getByRole("button", { name: "打开仓库" })).toBeTruthy();
+      expect(mocks.cloneRepository).toHaveBeenCalledTimes(1);
+      await fireEvent.click(detail.getByRole("button", { name: "关闭对话框" }));
+      expect(screen.getByRole("button", { name: "当前仓库 demo" })).toBeTruthy();
+    });
 
     it("克隆窗口还开着时完成后打开新仓库，不用接回监听", async () => {
       render(App);
@@ -3161,6 +3198,42 @@ describe("应用外壳", () => {
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("克隆完成：fresh"));
       expect(mocks.closeRemoteRepository, "后台继续不切换仓库").not.toHaveBeenCalled();
       expect(screen.getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
+    });
+
+    it("SSH 克隆丢失回执后只核对原任务，不重放凭据或切换仓库", async () => {
+      await openRemoteRepo();
+      const id = "90246be1-b60b-4a6b-8069-bab76060e3f1";
+      mocks.openRemoteRepository.mockClear().mockImplementationOnce(async (_location, options) => {
+        options.onCloneTask("remote:first");
+        options.onProgress({ phase: "provisioning" });
+        return { kind: "provision_pending", operationId: id, message: "无法确认" };
+      }).mockImplementationOnce(async (_location, options) => {
+        options.onCloneTask("remote:check");
+        expect(options.keepBackground()).toBe(true);
+        return { kind: "background", key: "ssh://host-a/srv/fresh", host: "构建主机 A", path: "/srv/fresh" };
+      });
+      const palette = await openPalette();
+      await fireEvent.click(within(palette).getByRole("option", { name: /^打开远端仓库/ }));
+      const dialog = within(await screen.findByRole("dialog", { name: "打开远端仓库" }));
+      await dialog.findByRole("option", { name: /构建主机 A/ });
+      const mode = dialog.getByLabelText<HTMLSelectElement>("远端仓库操作");
+      mode.value = "clone";
+      await fireEvent.change(mode);
+      await fireEvent.input(dialog.getByLabelText("远端路径"), { target: { value: "/srv" } });
+      await fireEvent.input(await dialog.findByLabelText("克隆地址"), { target: { value: "https://e.com/fresh.git" } });
+      await fireEvent.click(dialog.getByText("为这次克隆提供 HTTP 凭据"));
+      await fireEvent.input(dialog.getByLabelText("HTTP 用户名"), { target: { value: "test" } });
+      await fireEvent.input(dialog.getByLabelText(/密码或/), { target: { value: "test-only" } });
+      await fireEvent.click(dialog.getByRole("button", { name: "克隆并打开" }));
+      await fireEvent.click(await screen.findByRole("button", { name: "克隆任务 1" }));
+      await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
+      await screen.findByText("克隆完成");
+      const [first, check] = mocks.openRemoteRepository.mock.calls;
+      expect(check[0]).toEqual(first[0]);
+      expect(check[1].checkPendingProvision).toBe(id);
+      expect(check[1].provision.credential).toBeUndefined();
+      expect(check[1].replacePendingProvision).toBeUndefined();
+      expect(mocks.closeRemoteRepository).not.toHaveBeenCalled();
     });
 
     it("SSH 主机上的克隆可从远端选择器继续在后台运行", async () => {

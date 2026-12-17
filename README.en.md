@@ -34,13 +34,14 @@ Stage, commit, merge, resolve conflicts and browse history without memorizing Gi
 
 ## Features
 
-- **Changes** – grouped file list, unified/split diffs, hunk staging, batch actions, full-file view, size changes for binary files
+- **Changes** – inspect exactly what is staged from the commit file count, mark files reviewed, and skip to the next unread change. Grouped file lists, unified/split diffs, hunk staging, batch actions, full-file view and binary size changes are available.
 - **Commits** – summary length hints, auto-saved drafts, clear in-place messages when identity or hooks fail; amend or undo the latest unpushed commit
 - **History** – branch graph; search all history by message, author, hash or path; file history; signature status in commit details; interactive rebase (reorder, squash, reword, drop); a reflog-based operation log to restore earlier states
 - **Branches and tags** – quick switcher in the title bar; create, rename and delete branches, with optional slash grouping; push status for tags
 - **Merge and conflicts** – preview before merging; per-conflict resolution with three-pane and two-side diff views; continue or abort rebase, cherry-pick and revert
 - **Sync** – fetch, pull and push, with ahead/behind counts in the title bar and one-click branch publishing; optional background fetch; preview both sides before rebasing or merging a diverged branch; preview commits before pushing; confirmed safe force push using only `--force-with-lease`; in-place HTTP(S) login on auth failure; rename, remove and set push URLs for remotes
-- **Files** – full tree, repository-wide text search, Markdown reading view and lightweight text editing
+- **Files** – full tree, repository-wide text search, Markdown reading view and lightweight text editing with a prompt to save unsaved files on exit
+- **Cloning** – track and cancel clones on this computer or a supported SSH host. Reconnect to check an interrupted operation. Existing SSH repositories open directly on the host.
 - **Terminal** – built-in terminal panel with tabs, split panes and file drag-and-drop; sessions keep running across views
 - **Worktrees and submodules** – manage git worktrees, with instant search across hundreds of repositories; submodule status, init and update
 - **SSH remote repositories** – automatic reconnect that reconciles unconfirmed writes first; staged, cancellable open progress; browse remote directories to pick a repository; blame, hunk discard and more work as they do locally

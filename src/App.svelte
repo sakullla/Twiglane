@@ -257,6 +257,7 @@
     isSameOpenedRemoteRepo,
     refreshWorktreeOverviewCache,
   } from "./lib/components/RepoSwitcher.svelte";
+  import { pruneStagedMarks } from "./lib/staged-review";
   import ScopeModal from "./lib/components/ScopeModal.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import StashModal from "./lib/components/StashModal.svelte";
@@ -265,6 +266,8 @@
   import ReviewCompletionBar from "./lib/components/review/ReviewCompletionBar.svelte";
   import TerminalPanel, { TERMINAL_CLOSE_REQUESTED_EVENT } from "./lib/components/TerminalPanel.svelte";
   import ExitGuard from "./lib/components/ExitGuard.svelte";
+  import { CloneTasks, type CloneTask } from "./lib/clone-task.svelte";
+  import CloneProgress from "./lib/components/CloneProgress.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
@@ -693,6 +696,9 @@
   let switcher = $state.raw<{ kind: "repo" | "branch"; anchor: HTMLElement } | null>(null);
   let confirmPath = $state<string | null>(null);
   let cloneOpen = $state(false);
+  const cloneTasks = new CloneTasks();
+  let cloneListOpen = $state(false);
+  onDestroy(() => cloneTasks.dispose());
   let pushRetry = $state(false);
   let remotePushFailure = $state<{ branch: string | null; head: string | null } | null>(null);
   /** 本地提交成功后推送失败的原因：提交区把两个阶段分开显示，并提供只重试推送的入口。 */
@@ -843,7 +849,7 @@
   let remoteClonePassword = $state("");
   let remoteCloneRemember = $state(false);
   let remoteCloneCanDetach = $state(false);
-  let remoteOpenAttempt = $state.raw<{ background: boolean; started: number } | null>(null);
+  let remoteOpenAttempt = $state.raw<{ background: boolean; started: number; clone?: CloneTask } | null>(null);
   let remoteInstall = $state<{ version: string; size: number; confirmationId: string | null; replacePendingProvision?: string } | null>(null);
   let remoteProvisionPending = $state<{ key: string; operationId: string } | null>(null);
   let remoteProgress = $state<string | null>(null);
@@ -1128,6 +1134,7 @@
   let gitDiagnostic = $derived(git !== null && !git.available ? git.message || "Git 不可用" : null);
 
   let branchText = $derived(opened ? branchLabel(opened.snapshot.branch) : "未打开仓库");
+  $effect(() => { if (opened) pruneStagedMarks(opened); });
   let scope = $derived(opened ? commitScope(branchText, opened.snapshot.files) : { label: "", paths: [] as string[] });
   let ahead = $derived(opened?.snapshot.branch.ahead ?? 0);
   let behind = $derived(opened?.snapshot.branch.behind ?? 0);
@@ -4024,10 +4031,10 @@
    * 克隆窗口还开着时用户在等结果，完成后照常打开。点过“在后台继续”就不再打断：
    * 不切换仓库、不关任何窗口，只加入最近仓库并通知。
    */
-  async function cloneFinished(next: OpenedRepository) {
-    banner = null;
+  async function cloneFinished(next: OpenedRepository, background = false) {
     const { name, path } = next.summary;
-    if (cloneOpen) {
+    if (cloneOpen && !background) {
+      banner = null;
       // 窗口还开着就会切到新仓库：当前仓库的未保存草稿先保存、放弃或取消。
       // 取消只是不切换：克隆已经完成，按「在后台继续」的收尾记入最近仓库并把监听接回当前仓库。
       const proceed = await confirmEditorLeave("打开克隆好的仓库");
@@ -6343,7 +6350,8 @@
   /** 连接期间可以取消，除非远端创建/克隆已经开始或已在交接会话。 */
   const remoteCancelBlocked = $derived(
     remoteOpenController === null ? "正在准备连接，完成后才能取消" :
-    remotePhase === "provisioning" ? (remotePickerAction === "clone" ? "远端克隆已开始，可在后台继续" : "远端创建已开始，完成后才能关闭") :
+    remotePhase === "provisioning" ? (remotePickerAction === "clone" ? "请使用克隆任务的取消按钮" : "远端创建已开始，完成后才能关闭") :
+    remoteOpenAttempt?.clone && (remotePhase === "opening" || remotePhase === "reading") ? "克隆已完成，正在打开仓库" :
     remoteAdopting ? "正在切换到这个远端仓库，无法取消" : "",
   );
 
@@ -6355,6 +6363,7 @@
   function continueRemoteCloneInBackground() {
     if (!remoteOpenAttempt || !remoteCloneCanDetach) return;
     remoteOpenAttempt.background = true;
+    if (remoteOpenAttempt.clone) remoteOpenAttempt.clone.background = true;
     remoteOpenAttempt = null;
     remoteCloneCanDetach = false;
     remotePickerOpen = false;
@@ -6437,7 +6446,50 @@
     source: RemoteReviewSource | null;
     provision?: RemoteProvision;
     replacePendingProvision?: string;
+    checkPendingProvision?: string;
     projectHostId?: string;
+  }
+
+  /** 重连仅查询原操作，不接管当前仓库。保留可重试的入口直到得到明确结果。 */
+  function checkRemoteClone(previous: CloneTask, spec: RemoteOpenSpec) {
+    return async () => {
+      if (!previous.check || !spec.checkPendingProvision || spec.provision?.kind !== "clone") return;
+      previous.check = null;
+      let current = previous;
+      try {
+        const result = await api.openRemoteRepository(
+          { kind: "ssh", hostId: spec.hostId, hostRevision: spec.hostRevision, path: spec.path },
+          {
+            provision: spec.provision,
+            checkPendingProvision: spec.checkPendingProvision,
+            projectHostId: spec.projectHostId,
+            keepBackground: () => true,
+            onCloneTask: (taskId) => {
+              current = cloneTasks.start(taskId, previous.host, previous.directory, api);
+              current.background = true;
+              cloneTasks.remove(previous);
+            },
+          },
+        );
+        if (result.kind === "background") {
+          recent = [{
+            name: repositoryBaseName(result.path), path: result.key, openedAtMs: Date.now(),
+            host: result.host, remotePath: result.path, projectHostId: result.projectHostId,
+          }, ...recent.filter((repo) => repo.path !== result.key)];
+          current.finish("completed", result.preferencesWarning ?? "", result.key);
+          return;
+        }
+        current.finish("pending", result.kind === "provision_pending" ? result.message : "请先核对远端组件，再重试。");
+      } catch (error) {
+        const { code, message } = normalizeError(error);
+        if (["cancelled", "clone_failed", "clone_open", "clone_destination", "auth", "permission"].includes(code)) {
+          current.fail(code, message);
+          return;
+        }
+        current.finish("pending", message);
+      }
+      current.check = checkRemoteClone(current, spec);
+    };
   }
 
   /** 打开远端仓库并把结果交给主窗口；安装待确认时停在选择层，不假装已打开。 */
@@ -6452,7 +6504,7 @@
       remoteRead = null;
       reading = false;
     }
-    const attempt = { background: false, started: performance.now() };
+    const attempt: NonNullable<typeof remoteOpenAttempt> = { background: false, started: performance.now() };
     const controller = new AbortController();
     remoteOpenAttempt = attempt;
     remotePickerBusy = true;
@@ -6477,10 +6529,14 @@
           ...(spec.source?.baseline ? { baseline: spec.source.baseline } : {}),
           ...(spec.provision ? { provision: spec.provision } : {}),
           ...(spec.replacePendingProvision ? { replacePendingProvision: spec.replacePendingProvision } : {}),
+          ...(spec.checkPendingProvision ? { checkPendingProvision: spec.checkPendingProvision } : {}),
           ...(spec.provision?.kind === "clone" ? {
+            onCloneTask: (taskId: string) => {
+              attempt.clone = cloneTasks.start(taskId, remoteTarget?.name || spec.hostId, spec.path, api);
+            },
             keepBackground: () => {
               if (remoteOpenAttempt === attempt) remoteCloneCanDetach = false;
-              return attempt.background;
+              return attempt.background || Boolean(attempt.clone?.cancelRequested);
             },
           } : {}),
           ...(spec.projectHostId ? { projectHostId: spec.projectHostId } : {}),
@@ -6493,6 +6549,7 @@
           },
           onProgress: (value) => {
             if (remoteOpenAttempt !== attempt) return;
+            // 各阶段的 UI 仍由原请求决定，进度轮询只更新克隆细节。
             if (spec.source && value.hostName) remoteReviewHostName = value.hostName;
             remoteProgress = remoteProgressLabel(value);
             remotePhase = value.phase;
@@ -6511,7 +6568,23 @@
         return false;
       }
       if (outcome.kind === "provision_pending") {
-        if (attempt.background) notice(outcome.message, "warn");
+        if (attempt.clone && spec.provision?.kind === "clone") {
+          const task = attempt.clone;
+          task.finish("pending", outcome.message);
+          task.background = true;
+          // 只保留核对需要的原始目标和操作号。重连不保存、不重发认证信息。
+          const { url, name } = spec.provision;
+          task.check = checkRemoteClone(task, {
+            hostId: spec.hostId, hostRevision: spec.hostRevision, path: spec.path,
+            projectHostId: spec.projectHostId, reviewId: null, source: null,
+            provision: { kind: "clone", url, name }, checkPendingProvision: outcome.operationId,
+          });
+          if (remoteOpenAttempt === attempt) {
+            remotePickerOpen = false;
+            clearRemoteCloneFields();
+          }
+          notice("克隆结果待核对，可从状态栏的克隆任务重连。", "warn");
+        } else if (attempt.background) notice(outcome.message, "warn");
         else if (remoteOpenAttempt === attempt && spec.provision) {
           remoteInstall = null;
           remotePickerError = outcome.message;
@@ -6523,6 +6596,14 @@
         return false;
       }
       if (outcome.kind === "background") {
+        if (attempt.clone) {
+          attempt.clone.background = true;
+          attempt.clone.finish("completed", attempt.clone.cancelRequested ? "取消前已克隆完成，仓库未自动切换。" : "", outcome.key);
+          if (remoteOpenAttempt === attempt) {
+            remotePickerOpen = false;
+            clearRemoteCloneFields();
+          }
+        }
         recent = [
           {
             name: repositoryBaseName(outcome.path),
@@ -6560,8 +6641,9 @@
       return true;
     } catch (error) {
       const { code, message } = normalizeError(error);
-      if (attempt.background) notice(`远端克隆失败：${message}`, "warn");
-      else if (remoteOpenAttempt === attempt && controller.signal.aborted) {
+      attempt.clone?.fail(code, message);
+      if (attempt.background) notice(message, "warn");
+      else if (remoteOpenAttempt === attempt && controller.signal.aborted && code === "cancelled") {
         // 用户取消：后端已终止这次连接并关闭未完成的会话，当前仓库保持不变。
         remotePickerError = "已取消连接，当前仓库保持不变。";
       } else if (remoteOpenAttempt === attempt) {
@@ -6576,6 +6658,7 @@
       }
       return false;
     } finally {
+      if (attempt.clone && !attempt.clone.background) cloneTasks.remove(attempt.clone);
       if (remoteOpenAttempt === attempt) {
         remoteProgress = null;
         remoteOpenAttempt = null;
@@ -9786,6 +9869,8 @@
   {/if}
 
   <StatusBar
+    cloneCount={cloneTasks.visible.length}
+    onClones={() => cloneListOpen = true}
     hasRepo={opened !== null}
     busy={writeLocked}
     busyLabel={pendingLabel}
@@ -9818,6 +9903,25 @@
   />
 </div>
 
+
+{#if cloneListOpen}
+  <Modal title="克隆任务" titleId="clone-list-title" icon="download" onClose={() => cloneListOpen = false}>
+    <div class="form-grid">
+      {#each cloneTasks.visible as item (item.id)}
+        <CloneProgress task={item}
+          onOpen={(key) => {
+            cloneListOpen = false;
+            void tick().then(() => openRecent(key));
+          }}
+          onDismiss={() => {
+            cloneTasks.remove(item);
+            if (!cloneTasks.visible.length) cloneListOpen = false;
+          }}
+        />
+      {/each}
+    </div>
+  </Modal>
+{/if}
 
 {#if remotePickerOpen}
   <!-- 远端仓库在主窗口打开：这里只选主机与路径，不再有独立的远端工作台（T6）。 -->
@@ -9967,7 +10071,9 @@
         <p class="hint">这条审查绑定原主机与远端工作树；任一项已变化时请从 Cliora 重新发起。</p>
       {/if}
       {#if remoteProgress && remoteOpenAttempt}
-        {#if remotePhase}
+        {#if remoteCloneCanDetach && remoteOpenAttempt.clone}
+          <CloneProgress task={remoteOpenAttempt.clone} />
+        {:else if remotePhase}
           <RemoteOpenProgress phases={remotePhaseList} current={remotePhase} label={remoteProgress} started={remoteOpenAttempt.started} />
         {:else}
           <p class="hint">
@@ -10561,6 +10667,12 @@
   />
 {:else if opened && taskModal === "scope"}
   <ScopeModal
+    {opened}
+    {nextId}
+    disconnected={Boolean(remoteKey && !remoteRepoState?.connected)}
+    diffAlgorithm={effectiveDiffAlgorithm}
+    context={effectiveDiffContext}
+    {diffContextDisabledReason}
     scopeLabel={scope.label}
     paths={scope.paths}
     returnFocus={taskReturnFocus}
@@ -10866,6 +10978,7 @@
 {/if}
 
 <RepoDialogs
+  {cloneTasks}
   mode={cloneOpen ? "clone" : taskModal === "remote" ? "remote" : null}
   {opened}
   disabled={writeLocked}

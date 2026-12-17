@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { CloneTasks, type CloneTask } from "../clone-task.svelte";
+  import CloneProgress from "./CloneProgress.svelte";
   import { BUSY_REASON } from "../ui";
   import { api, pickDirectory } from "../api";
   import { normalizeError } from "../errors";
@@ -18,7 +20,8 @@
     onBusy: (name: string | null) => void;
     onSnapshot: (snapshot: StatusSnapshot) => void;
     /** 克隆成功：外壳可以先问完（例如处理未保存的编辑草稿）再决定打开还是只通知，窗口等它结束才收起。 */
-    onOpened: (repo: OpenedRepository) => void | Promise<void>;
+    cloneTasks?: CloneTasks;
+    onOpened: (repo: OpenedRepository, background?: boolean) => void | Promise<void>;
     onFailure: (error: unknown) => void;
     onNotice: (message: string) => void;
     onOpenHistory: (query: string) => void;
@@ -49,6 +52,7 @@
     onBusy,
     onSnapshot,
     onOpened,
+    cloneTasks = new CloneTasks(),
     onFailure,
     onNotice,
     onOpenHistory,
@@ -97,7 +101,11 @@
   let remoteUrl = $state("");
   let remoteNameInput = $state<HTMLInputElement | null>(null);
   let localBusy = $state(false);
-  /** 克隆在途：后端不能取消，收起窗口后在后台继续。它占着写锁，但不碰当前仓库。 */
+  let cloneTask = $state.raw<CloneTask | null>(null);
+  function hideClone() {
+    if (cloneTask && !cloneTask.outcome) cloneTask.background = true;
+    onClose();
+  }
   let cloning = $state(false);
   /** 保存远程在途：结果未定，远程窗口不能关闭。读取远程时仍可关闭。 */
   let remoteWriting = $state(false);
@@ -196,6 +204,10 @@
   /** 克隆失败时的下一步：原因已经在错误里，这里只补用户现在能做什么。 */
   function cloneNextStep(code: string): string {
     switch (code) {
+      case "cancelled":
+        return "请检查目标目录，确认没有残留文件后再重试。";
+      case "clone_open":
+        return "仓库已克隆，可以从“打开本地仓库”选择这个目录。";
       case "clone_destination":
         return "下一步：换一个目录名，或选择其他父目录后重试；已有文件不会被覆盖。";
       case "clone_name":
@@ -225,14 +237,23 @@
     const credential: HttpCredential | null = authActive
       ? { username: authUser.trim(), password: authPassword, remember: authRemember }
       : null;
+    if (blocked) return;
+    const requestId = nextId();
+    const name = cloneName.trim();
+    const task = cloneTasks.start(`local:${requestId}`, "本机", name ? `${cloneParent}/${name}` : cloneParent, api);
+    cloneTask = task;
     const result = await runClone(async () => {
       try {
         // 只在勾选时多带一个参数：不勾选的调用与以前完全一致。
         return cloneSubmodules
-          ? await api.cloneRepository(url, cloneParent, cloneName.trim(), nextId(), credential, true)
-          : await api.cloneRepository(url, cloneParent, cloneName.trim(), nextId(), credential);
+          ? await api.cloneRepository(url, cloneParent, name, requestId, credential, true)
+          : await api.cloneRepository(url, cloneParent, name, requestId, credential);
       } catch (error) {
         const failure = normalizeError(error);
+        task.background ||= mode !== "clone";
+        task.fail(failure.code, `${failure.message} ${cloneNextStep(failure.code)}`);
+        if (!task.background) cloneTasks.remove(task);
+        cloneTask = null;
         // 窗口还开着、是 HTTP(S) 地址：不弹通知，就地引导输入凭据；收起窗口后照常走失败通知。
         if (failure.code === "auth" && isHttpUrl(url) && mode === "clone") {
           authPrompt = {
@@ -250,7 +271,7 @@
           cloneError = { code: failure.code, message: failure.message };
           return undefined;
         }
-        // 收到后台继续：通知是唯一还能看到的入口，把下一步一并带上。
+        // 后台任务保留结果，同时在通知里给出下一步。
         throw { ...failure, message: `${failure.message} ${cloneNextStep(failure.code)}` };
       }
     });
@@ -259,10 +280,16 @@
     authPrompt = null;
     authPassword = "";
     // 打开还是只通知由外壳决定：看用户是否已经收起窗口。
-    await onOpened(result.opened);
+    task.background ||= task.cancelRequested || mode !== "clone";
+    task.finish("completed", task.cancelRequested ? "取消前已克隆完成，仓库未自动切换。" : "", result.opened.summary.path);
+    if (!task.background) cloneTasks.remove(task);
+    cloneTask = null;
+    if (task.cancelRequested && mode === "clone") onClose();
+    if (task.background) await onOpened(result.opened, true);
+    else await onOpened(result.opened);
     if (result.credentialNote) onNotice(result.credentialNote);
     // 收起后再次打开的可能是别的对话框，只关自己。
-    if (mode === "clone") onClose();
+    if (mode === "clone" && !task.background) onClose();
   }
 
   /** 过期时用后端给的 generation 重读一次；成功后由 onSnapshot 让外壳跟上，再过期就按失败处理。 */
@@ -555,8 +582,12 @@
     titleId="repo-dialog-title"
     icon="download"
     description="克隆到新目录后会直接打开。目标里已有文件时不会覆盖。"
-    {onClose}
+    onClose={hideClone}
   >
+    {#if cloning && cloneTask}
+      <CloneProgress task={cloneTask} />
+      <p class="hint">留在这里，完成后自动打开仓库。转到后台后可从状态栏查看，完成时不会切换仓库。</p>
+    {:else}
     <div class="form-grid">
       <div class="form-group">
         <label class="label" for="clone-url">远程地址</label>
@@ -632,17 +663,17 @@
           </div>
         </div>
       {/if}
-      {#if cloning}
-        <p class="hint" role="status" data-clone-running>克隆无法中途取消。留在这里，完成后自动打开仓库；点“在后台继续”后不会打断手上的工作，完成时只通知，可从仓库弹层打开。失败时通知里说明原因。</p>
-      {/if}
     </div>
+    {/if}
     {#snippet footer()}
       <span class="spacer"></span>
-      <button type="button" class="btn btn-secondary" onclick={onClose}>{cloning ? "在后台继续" : "取消"}</button>
-      <button type="button" class="btn btn-primary" title={blocked ? BUSY_REASON : !cloneUrl.trim() ? "先填写远程地址" : !cloneParent ? "先选择父目录" : authMissing ? "先填写用户名和密码" : undefined} disabled={blocked || !cloneUrl.trim() || !cloneParent || authMissing} onclick={startClone}>
-        {#if cloning}<span class="spinner"></span>{:else}<Icon name="download" size={14} />{/if}
-        {authActive ? "登录并克隆" : "开始克隆"}
-      </button>
+      <button type="button" class="btn btn-secondary" onclick={hideClone}>{cloning ? "在后台继续" : "取消"}</button>
+      {#if !cloning}
+        <button type="button" class="btn btn-primary" title={blocked ? BUSY_REASON : !cloneUrl.trim() ? "先填写远程地址" : !cloneParent ? "先选择父目录" : authMissing ? "先填写用户名和密码" : undefined} disabled={blocked || !cloneUrl.trim() || !cloneParent || authMissing} onclick={startClone}>
+          <Icon name="download" size={14} />
+          {authActive ? "登录并克隆" : "开始克隆"}
+        </button>
+      {/if}
     {/snippet}
   </Modal>
 {:else if mode === "remote"}

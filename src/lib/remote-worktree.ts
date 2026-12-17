@@ -67,6 +67,7 @@ export interface RemoteOpenRequest extends RemoteWorktreeLocation {
   baseline?: string | null;
   provision?: RemoteProvision;
   replacePendingProvision?: string;
+  checkPendingProvision?: string;
   projectHostId?: string;
 }
 

@@ -159,6 +159,8 @@ pub fn run() {
             remote_worktree::remote_worktree_targets,
             remote_worktree::remote_worktree_open,
             remote_worktree::remote_worktree_cancel_open,
+            remote_worktree::clone_task_progress,
+            remote_worktree::cancel_clone_task,
             remote_worktree::remote_ssh_browse_open,
             remote_worktree::remote_ssh_browse_list,
             remote_worktree::remote_ssh_browse_close,

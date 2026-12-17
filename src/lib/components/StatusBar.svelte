@@ -53,6 +53,8 @@
      */
     remoteConnection?: { status: "connected" | "reconnecting" | "disconnected"; label: string; detail?: string | null } | null;
     onReconnect?: () => void;
+    cloneCount?: number;
+    onClones?: () => void;
   }
 
   let {
@@ -82,6 +84,8 @@
     onToggleActivityLog,
     remoteConnection = null,
     onReconnect,
+    cloneCount = 0,
+    onClones,
   }: Props = $props();
 
   let dotClass = $derived(degraded || warning ? "stale" : hasRepo ? "" : "off");
@@ -255,6 +259,12 @@
   {/if}
   {#if warning}
     <span class="sb-item sb-warn" title={warning}><span class="sb-text">{warning}</span></span>
+  {/if}
+  {#if cloneCount && onClones}
+    <button type="button" class="sb-item sb-update" title="查看后台克隆进度和结果" onclick={onClones}>
+      <Icon name="download" size={12} />
+      <span>克隆任务 {cloneCount}</span>
+    </button>
   {/if}
   <span class="sb-live" aria-hidden="true"></span>
   <!-- 终端入口与命令面板的 terminal.toggle 走同一条命令；无仓库时不可用并说明原因。 -->

@@ -1319,6 +1319,8 @@ export interface RemoteOpenOptions extends RemoteOpenFeedback {
   installConfirmation?: string | null;
   provision?: RemoteProvision;
   replacePendingProvision?: string;
+  checkPendingProvision?: string;
+  onCloneTask?: (taskId: string) => void;
   projectHostId?: string;
   keepBackground?: () => boolean;
 }
@@ -1375,8 +1377,9 @@ async function openRemote(
 ): Promise<RemoteOpenOutcome> {
   const cancelled = () => remoteError("cancelled", "已取消这次远端连接。");
   if (options.signal?.aborted) throw cancelled();
-  const epoch = ++remoteOpenEpoch;
+  const epoch = options.checkPendingProvision ? remoteOpenEpoch : ++remoteOpenEpoch;
   const requestId = newOperationId();
+  if (options.provision?.kind === "clone") options.onCloneTask?.(`remote:${requestId}`);
   const abort = () => { void remoteWorktreePort.cancelOpen(requestId).catch(() => undefined); };
   options.signal?.addEventListener("abort", abort, { once: true });
   let opened: RemoteOpenResult;
@@ -1393,6 +1396,7 @@ async function openRemote(
         // 基线一起带着走：后端按 baseline 相等判定这次打开是不是那条审查。
         ...(options.baseline ? { baseline: options.baseline } : {}),
         ...(options.provision ? { provision: options.provision } : {}),
+        ...(options.checkPendingProvision ? { checkPendingProvision: options.checkPendingProvision } : {}),
         ...(options.replacePendingProvision ? { replacePendingProvision: options.replacePendingProvision } : {}),
         ...(options.projectHostId ? { projectHostId: options.projectHostId } : {}),
       } as RemoteOpenRequest,
@@ -1406,12 +1410,13 @@ async function openRemote(
   } finally {
     options.signal?.removeEventListener("abort", abort);
   }
-  if (options.signal?.aborted) {
+  // 取消连接与远端开始写入可能同时发生，保留已有克隆的真实回执。
+  if (options.signal?.aborted && (options.provision?.kind !== "clone" || opened.kind === "install_required")) {
     if (opened.kind === "open") await remoteWorktreePort.close(opened.sessionId).catch(() => undefined);
     throw cancelled();
   }
   if (opened.kind === "provision_pending") {
-    if (epoch !== remoteOpenEpoch) throw remoteError("cancelled", "已取消这次远端连接。");
+    if (epoch !== remoteOpenEpoch && !options.keepBackground?.()) throw remoteError("cancelled", "已取消这次远端连接。");
     return opened;
   }
   if (opened.kind === "install_required") {
@@ -1426,7 +1431,7 @@ async function openRemote(
   const root = opened.snapshot.root;
   const host = opened.hostName || opened.snapshot.host || location.hostId;
   const key = remoteRepositoryKey(location.hostId, root);
-  if (options.provision?.kind === "clone" && options.keepBackground?.()) {
+  if (options.provision?.kind === "clone" && (options.signal?.aborted || options.keepBackground?.())) {
     await remoteWorktreePort.close(opened.sessionId).catch(() => undefined);
     return {
       kind: "background",
@@ -1947,6 +1952,9 @@ export async function remoteReturnReview(key: string): Promise<RemoteReturnOutco
 
 
 const apiBase = {
+  cloneTaskProgress: (taskId: string) =>
+    invoke<import("./clone-task.svelte").CloneProgress | null>("clone_task_progress", { taskId }),
+  cancelCloneTask: (taskId: string) => invoke<boolean>("cancel_clone_task", { taskId }),
   workspaceList: () => invoke<Projects>("workspace_list"),
   workspaceCreate: (name: string) => invoke<Projects>("workspace_create", { name }),
   workspacePreview: (path: string) => invoke<WorkspacePreview>("workspace_preview", { path }),

@@ -769,7 +769,7 @@ describe("远程管理 modal", () => {
     expect(base.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("克隆无法取消：在途时入口写明“在后台继续”，收起后照常打开仓库", async () => {
+  it("克隆过程中提供定向取消和在后台继续，收起后仍返回完成结果", async () => {
     vi.mocked(pickDirectory).mockResolvedValue("/parent");
     let finish: (value: unknown) => void = () => {};
     cloneRepository.mockReset();
@@ -783,8 +783,8 @@ describe("远程管理 modal", () => {
     await waitFor(() => expect(start.hasAttribute("disabled")).toBe(false));
     await fireEvent.click(start);
     await tick();
-    expect(screen.queryByRole("button", { name: "取消" }), "不能写“取消”，后端停不下来").toBeNull();
-    expect(document.querySelector("[data-clone-running]")?.textContent).toContain("无法中途取消");
+    expect(screen.getByRole("button", { name: "取消克隆" }).hasAttribute("disabled")).toBe(false);
+    expect(document.querySelector("[data-clone-running]")?.textContent).toContain("/parent");
     const keepGoing = screen.getByRole("button", { name: "在后台继续" });
     expect(keepGoing.hasAttribute("disabled")).toBe(false);
     expect(screen.getByRole("button", { name: "关闭对话框" }).hasAttribute("disabled"), "X 同样可以收起").toBe(false);

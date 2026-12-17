@@ -6597,7 +6597,17 @@
           const task = attempt.clone;
           // 配置版本改变后只能由后端核实账号和目标。使用新连接的信息接续同一操作。
           const previous = cloneTasks.visible.find((item) =>
-            item !== task && item.outcome === "pending" && remoteCloneOperations.get(item) === outcome.operationId);
+            item !== task && remoteCloneOperations.get(item) === outcome.operationId);
+          // 另一连接可能还在握手，或已在这份回执到达前完成。保留原核对请求及其结果。
+          if (previous && (previous.outcome !== "pending" || !previous.check)) {
+            cloneTasks.remove(task);
+            if (remoteOpenAttempt === attempt) {
+              remotePickerOpen = false;
+              clearRemoteCloneFields();
+              cloneListOpen = true;
+            }
+            return false;
+          }
           if (previous) cloneTasks.remove(previous);
           remoteCloneOperations.set(task, outcome.operationId);
           task.finish("pending", outcome.message);

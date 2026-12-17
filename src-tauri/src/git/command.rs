@@ -251,6 +251,10 @@ fn diff_command(
         args.push(OsString::from("--no-index"));
     } else if staged {
         args.push(OsString::from("--cached"));
+        if !numstat {
+            // 暂存审阅的快照需辨别同长度的二进制变更，不能依赖缩写对象 ID。
+            args.push(OsString::from("--full-index"));
+        }
     }
     args.extend([
         OsString::from("--no-color"),
@@ -576,7 +580,7 @@ pub fn clone_command_with(
     destination: &Path,
     recurse_submodules: bool,
 ) -> (PathBuf, Vec<OsString>) {
-    let mut args = vec![OsString::from("clone")];
+    let mut args = vec![OsString::from("clone"), OsString::from("--progress")];
     if recurse_submodules {
         args.push(OsString::from("--recurse-submodules"));
     }
@@ -3358,11 +3362,12 @@ mod tests {
         let (_program, clone_args) =
             clone_command_with(git, "https://example.com/acme/app.git", destination, false);
         assert_structured(git, &clone_args);
-        assert_eq!(clone_args[2], "https://example.com/acme/app.git");
-        assert_eq!(clone_args[3], destination.as_os_str());
+        assert_eq!(clone_args[1], "--progress");
+        assert_eq!(clone_args[3], "https://example.com/acme/app.git");
+        assert_eq!(clone_args[4], destination.as_os_str());
         let (_program, recurse_args) =
             clone_command_with(git, "https://example.com/acme/app.git", destination, true);
-        assert_eq!(recurse_args[..3], [OsString::from("clone"), OsString::from("--recurse-submodules"), OsString::from("--")]);
+        assert_eq!(recurse_args[..4], ["clone", "--progress", "--recurse-submodules", "--"].map(OsString::from));
         assert_eq!(recurse_args.last().unwrap(), destination.as_os_str());
         let subs = [PathBuf::from("libs/one"), PathBuf::from("-x")];
         let update_args = submodule_update_command(git, root, &subs).1;

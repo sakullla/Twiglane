@@ -219,7 +219,16 @@ impl<R: ProcessRunner> GitScheduler<R> {
     pub async fn execute_in(
         &self, job: GitJob, directory: Option<Arc<PinnedDirectory>>,
     ) -> Result<ScheduledOutput, AppError> {
-        self.run_job(job, false, directory).await
+        self.run_job(job, false, directory, None).await
+    }
+
+    pub(crate) async fn execute_clone(
+        &self,
+        job: GitJob,
+        directory: Option<Arc<PinnedDirectory>>,
+        task: Arc<super::clone_task::Task>,
+    ) -> Result<ScheduledOutput, AppError> {
+        self.run_job(job, false, directory, Some(task)).await
     }
 
     /// Keep one cancellation epoch across a multi-repository read. Inner steps
@@ -276,7 +285,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     /// 与 execute 相同，但这条命令会访问远程：可由 cancel_remote 中途停止（排队中或运行中）。
     pub async fn execute_remote(&self, job: GitJob) -> Result<ScheduledOutput, AppError> {
-        self.run_job(job, true, None).await
+        self.run_job(job, true, None, None).await
     }
 
     /// Bounded streaming consumers share the same permits, cancellation and timeout.
@@ -355,6 +364,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
 
     async fn run_job(
         &self, job: GitJob, remote: bool, directory: Option<Arc<PinnedDirectory>>,
+        clone_task: Option<Arc<super::clone_task::Task>>,
     ) -> Result<ScheduledOutput, AppError> {
         // 装箱异步主体，避免在 remote-agent/v2 等大型多分支分发器内联展开导致调试构建工作线程栈溢出。
         Box::pin(async move {
@@ -368,7 +378,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
                 JobKind::Read if remote => Some(Self::remote_cancel_token(&lane)),
                 JobKind::Read => Some(self.read_cancel_token()),
                 JobKind::Write if remote => Some(Self::remote_cancel_token(&lane)),
-                JobKind::Write => None,
+                JobKind::Write => clone_task.as_ref().map(|task| Arc::clone(&task.cancel)),
             };
             let _read_permit;
             let _write_guard;
@@ -424,6 +434,7 @@ impl<R: ProcessRunner> GitScheduler<R> {
                     output_limit: job.output_limit.unwrap_or(self.output_limit),
                     shutdown: self.shutdown.clone(),
                     cancel,
+                    clone_task,
                     stdin: job.stdin,
                     truncate_stdout: job.truncate_stdout,
                 })
@@ -534,6 +545,7 @@ impl<'a, R: ProcessRunner> WriteGuard<'a, R> {
                     output_limit: spec.output_limit.unwrap_or(self.scheduler.output_limit),
                     shutdown: self.scheduler.shutdown.clone(),
                     cancel: None,
+                    clone_task: None,
                     stdin: spec.stdin,
                     truncate_stdout: spec.truncate_stdout,
                 })

@@ -86,6 +86,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 struct InFlight {
     flag: Arc<AtomicBool>,
     remote: bool,
+    provision: bool,
     stop: Arc<tokio::sync::Notify>,
 }
 
@@ -461,8 +462,15 @@ pub async fn serve() -> Result<(), AppError> {
         }
     }
     // 标准输入关闭：等在途请求收尾再结束，不半途丢弃已登记的写入。
+    // 连接换代后，已登记的克隆仍由原执行者收尾。新连接按原任务号读取
+    // 进度和发出停止信号。普通读取仍沿用短时限。
+    let drain = if context.cancels.lock().unwrap().values().any(|entry| entry.provision) {
+        Duration::from_secs(600)
+    } else {
+        DRAIN_TIMEOUT
+    };
     let _ = tokio::time::timeout(
-        DRAIN_TIMEOUT,
+        drain,
         context.slots.acquire_many(MAX_IN_FLIGHT as u32),
     )
     .await;
@@ -635,6 +643,7 @@ impl Context {
                 InFlight {
                     flag: Arc::clone(&cancel),
                     remote: remote_op(&request.op),
+                    provision: request.op == "provisionRepository",
                     stop: Arc::clone(&stop),
                 },
             );
@@ -691,6 +700,17 @@ impl Context {
         match request.op.as_str() {
             "hello" => self.hello(&request.fields),
             "open" => self.open(&request.fields, cancel).await,
+            "cloneStatus" | "cancelClone" => {
+                if self.session.lock().unwrap().is_some() {
+                    return Err(AppError::new("provision_session", "请从独立连接核对原克隆任务。"));
+                }
+                self.journal_identity()?;
+                let operation_id = string_field(&request.fields, "operationId")?;
+                let fingerprint = string_field(&request.fields, "fingerprint")?;
+                crate::provision::clone_status(
+                    &self.backend, &operation_id, &fingerprint, request.op == "cancelClone",
+                ).await
+            }
             "provisionRepository" => {
                 if self.session.lock().unwrap().is_some() {
                     return Err(AppError::new("provision_session", "请从新的 SSH 连接创建或克隆仓库。"));

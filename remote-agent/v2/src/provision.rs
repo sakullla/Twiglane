@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::AppError;
+use crate::git::clone_task::{Progress, Task};
 use crate::git::gate::RepoWriteLock;
 use crate::git::ops::{self, Backend};
 use crate::git::runner::PinnedDirectory;
@@ -20,6 +21,8 @@ use crate::remote_provision::RepositoryProvision;
 enum Receipt {
     Registered {
         request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<Progress>,
     },
     Completed {
         request: String,
@@ -113,6 +116,80 @@ fn completed(
     json!({"state":"completed","operationId":operation_id,"path":path,"worktreeIdentity":worktree,"credentialNote":credential_note})
 }
 
+// 操作号绑定在已核对过的账号状态目录。独立的文件锁只表示这一任务仍有进程
+// 持有执行权，进程退出自动释放；旧 Registered 记录单独存在时不能判为运行中。
+struct Running {
+    _lease: fs::File,
+    lease_path: PathBuf,
+    cancel_path: PathBuf,
+}
+
+impl Running {
+    fn acquire(file: &Path) -> Result<Self, AppError> {
+        let lease_path = file.with_extension("running");
+        let lease = fs::File::create_new(&lease_path).map_err(|_| journal_error())?;
+        lease.try_lock().map_err(|_| journal_error())?;
+        Ok(Self {
+            _lease: lease,
+            lease_path,
+            cancel_path: file.with_extension("cancel"),
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lease_path);
+        let _ = fs::remove_file(&self.cancel_path);
+    }
+}
+
+/// 不获取执行任务持有的写锁、不启动 Git 克隆、不需要重发密码。
+pub async fn clone_status(
+    backend: &Backend,
+    operation_id: &str,
+    fingerprint: &str,
+    cancel: bool,
+) -> Result<Value, AppError> {
+    if operation_id.len() < 8 || !crate::protocol::token(operation_id)
+        || fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(AppError::new("invalid_request", "克隆标识无效。"));
+    }
+    let journal = crate::journal_identity::account_state_dir().ok_or_else(journal_error)?;
+    let file = journal.join(format!("provision-operation-{operation_id}.json"));
+    let data = fs::read(&file).map_err(|_| pending())?;
+    match serde_json::from_slice::<Receipt>(&data).map_err(|_| pending())? {
+        Receipt::Registered { request, progress } if request == fingerprint => {
+            let Some(progress) = progress else { return Err(pending()) };
+            let lease = fs::OpenOptions::new().read(true).write(true)
+                .open(file.with_extension("running")).map_err(|_| pending())?;
+            if !matches!(lease.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+                return Err(pending());
+            }
+            if cancel {
+                match fs::File::create_new(file.with_extension("cancel")) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(pending()),
+                }
+            }
+            Ok(json!({"state":"running","operationId":operation_id,"progress":progress}))
+        }
+        Receipt::Completed { request, path, worktree, credential_note } if request == fingerprint => {
+            let identity = WorktreeIdentity::read(backend, Path::new(&path)).await?;
+            if identity.digest != worktree || identity.path != path {
+                return Err(crate::identity::worktree_changed());
+            }
+            Ok(completed(operation_id, &path, &worktree, credential_note.as_deref()))
+        }
+        Receipt::Failed { request, code, message } if request == fingerprint => {
+            Ok(failed(operation_id, &code, &message))
+        }
+        _ => Err(AppError::new("target_changed", "克隆任务的来源或目标已变化。")),
+    }
+}
+
 pub async fn run(
     backend: &Backend,
     input: &str,
@@ -161,7 +238,7 @@ pub async fn run(
             } if saved == request => {
                 return Ok(failed(operation_id, &code, &message));
             }
-            Receipt::Registered { request: saved } if saved == request => return Err(pending()),
+            Receipt::Registered { request: saved, .. } if saved == request => return Err(pending()),
             _ => {
                 return Err(AppError::new(
                     "target_changed",
@@ -172,13 +249,42 @@ pub async fn run(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(journal_error()),
     }
+    let running = matches!(operation, RepositoryProvision::Clone { .. })
+        .then(|| Running::acquire(&file)).transpose()?;
+    let task = Arc::new(Task::default());
     persist(
         &file,
         &Receipt::Registered {
             request: request.clone(),
+            progress: running.as_ref().map(|_| task.snapshot()),
         },
     )?;
-    let (receipt, reply) = match perform(backend, input, operation).await {
+    let work = perform(backend, input, operation, Arc::clone(&task));
+    tokio::pin!(work);
+    let mut last = task.snapshot();
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    let outcome = loop {
+        tokio::select! {
+            result = &mut work => break result,
+            _ = tick.tick(), if running.is_some() => {
+                if running.as_ref().is_some_and(|live| live.cancel_path.exists()) {
+                    task.request_cancel();
+                }
+                let progress = task.snapshot();
+                if progress != last {
+                    let update = Receipt::Registered {
+                        request: request.clone(),
+                        progress: Some(progress.clone()),
+                    };
+                    // 无法更新中间进度时，继续回收真实进程并写入终态。
+                    if persist(&file, &update).is_ok() {
+                        last = progress;
+                    }
+                }
+            }
+        }
+    };
+    let (receipt, reply) = match outcome {
         Ok((identity, credential_note)) => {
             let reply = completed(
                 operation_id,
@@ -218,6 +324,7 @@ async fn perform(
     backend: &Backend,
     input: &str,
     operation: RepositoryProvision,
+    task: Arc<Task>,
 ) -> Result<(WorktreeIdentity, Option<String>), AppError> {
     let create = matches!(operation, RepositoryProvision::Create);
     let input = ops::validate_input_path(input)?;
@@ -275,6 +382,7 @@ async fn perform(
             internal_request_id(),
             Some(Arc::clone(&pinned)),
             false,
+            task,
         )
         .await
         .map(|result| result.credential_note),
@@ -283,6 +391,7 @@ async fn perform(
     pinned.check().map_err(|_| pending())?;
     let credential_note = match result {
         Ok(note) => note,
+        Err(error) if !create && matches!(error.code.as_str(), "cancelled" | "clone_open" | "clone_failed" | "auth" | "permission" | "timeout") => return Err(error),
         Err(error) if safe_to_retry(&destination, create) => return Err(error),
         Err(_) => return Err(pending()),
     };

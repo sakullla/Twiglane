@@ -29,6 +29,8 @@ pub const CAPABILITIES: &[&str] = &[
     // 基础（T1）
     "open",
     "provisionRepository",
+    "cloneStatus",
+    "cancelClone",
     "status",
     "diff",
     "taskReview",

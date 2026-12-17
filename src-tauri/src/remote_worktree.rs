@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::change_request;
 use crate::error::AppError;
+use crate::git::clone_task::{Phase as ClonePhase, Progress as CloneProgress, Task as CloneTask};
 use crate::remote_ssh::{self, AgentArtifact, AgentProbe, RemoteSsh};
 use crate::remote_worktree_transport::{AgentTransport, ScopedChild};
 use crate::state::{AppStore, SshTarget};
@@ -175,6 +176,7 @@ pub struct OpenRequest {
     review_id: Option<String>,
     provision: Option<crate::remote_provision::RepositoryProvision>,
     replace_pending_provision: Option<String>,
+    check_pending_provision: Option<String>,
     project_host_id: Option<String>,
 }
 
@@ -188,6 +190,7 @@ struct InstallTarget {
     baseline: Option<String>,
     provision_digest: Option<String>,
     replace_pending_provision: Option<String>,
+    check_pending_provision: Option<String>,
     project_host_id: Option<String>,
     digest: String,
     version: String,
@@ -1064,6 +1067,7 @@ fn uuid(value: &str) -> bool {
 struct ProvisionIntent {
     file: PathBuf,
     id: String,
+    existing: bool,
 }
 
 fn provision_journal_error() -> AppError {
@@ -1072,6 +1076,10 @@ fn provision_journal_error() -> AppError {
 
 impl ProvisionIntent {
     fn begin(store: &AppStore, account: &str, request: &str, replace: Option<&str>) -> Result<Self> {
+        Self::begin_or_check(store, account, request, replace, None)
+    }
+
+    fn begin_or_check(store: &AppStore, account: &str, request: &str, replace: Option<&str>, check: Option<&str>) -> Result<Self> {
         let directory = store.path().with_extension("provision");
         std::fs::create_dir_all(&directory).map_err(|_| provision_journal_error())?;
         let _lock = crate::git::gate::RepoWriteLock::acquire(&directory, Duration::from_secs(1))?;
@@ -1082,16 +1090,19 @@ impl ProvisionIntent {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             _ => return Err(provision_journal_error()),
         };
+        if check.is_some() && check != current.as_deref() {
+            return Err(AppError::new("target_changed", "原克隆任务的账号、来源或目标目录已变化，未重新克隆。"));
+        }
         if let Some(old_id) = replace {
             if current.as_deref() != Some(old_id) {
                 return Err(AppError::new("target_changed", "待核对的创建或克隆操作已变化，请重试核对。"));
             }
         } else if let Some(id) = current {
-            return Ok(Self { file, id });
+            return Ok(Self { file, id, existing: true });
         }
         let id = Uuid::new_v4().to_string();
         crate::atomic::atomic_write(&file, id.as_bytes()).map_err(|_| provision_journal_error())?;
-        Ok(Self { file, id })
+        Ok(Self { file, id, existing: false })
     }
 
     fn finish(self) -> Result<()> {
@@ -1330,6 +1341,7 @@ async fn establish(
             format!("{:x}", Sha256::digest(json!(operation).to_string().as_bytes()))
         }),
         replace_pending_provision: request.replace_pending_provision.clone(),
+        check_pending_provision: request.check_pending_provision.clone(),
         project_host_id: request.project_host_id.clone(),
         digest: plan.artifact.sha256.clone(),
         version: plan.artifact.version.clone(),
@@ -1397,6 +1409,87 @@ async fn establish(
     Ok(Establish::Ready(Box::new(Established { agent, session_dir, hello, journal_identity })))
 }
 
+fn pending_clone() -> AppError {
+    AppError::new("operation_pending", "克隆结果待核对。请重新连接原主机以核对本次任务。")
+}
+
+/// 首次连接只发送一次写入。之后的独立连接仅按操作号和指纹读取回执或发出
+/// 取消信号，绝不在丢失回执时重新发送克隆地址或凭据。
+async fn track_clone(
+    agent: &AgentTransport,
+    task: &CloneTask,
+    intent: &ProvisionIntent,
+    fingerprint: &str,
+    request: &OpenRequest,
+) -> Result<Value> {
+    let binding = json!({"operationId":intent.id, "fingerprint":fingerprint});
+    let start = async {
+        if intent.existing {
+            return std::future::pending::<Result<Value>>().await;
+        }
+        agent.rpc("provisionRepository", json!({
+            "path":request.path, "operationId":intent.id, "operation":request.provision,
+        })).await
+    };
+    tokio::pin!(start);
+    let mut cancel_sent = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(350));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if intent.existing {
+        task.advance(ClonePhase::Checking, None);
+    } else {
+        tick.tick().await;
+    }
+    loop {
+        let cancel = !cancel_sent && task.cancel.is_cancelled();
+        let poll = async {
+            if !cancel {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = task.cancel.cancelled(), if !cancel_sent => {}
+                }
+            }
+            let op = if !cancel_sent && task.cancel.is_cancelled() { "cancelClone" } else { "cloneStatus" };
+            let reply = tokio::time::timeout(
+                Duration::from_secs(20), agent.rpc(op, binding.clone()),
+            ).await.unwrap_or_else(|_| Err(pending_clone()));
+            (op, reply)
+        };
+        let (op, reply) = tokio::select! {
+            biased;
+            outcome = &mut start => return outcome,
+            response = poll => response,
+        };
+        let state = match reply {
+            // 首次请求正在等待目标写锁或登记操作，仍由原请求返回最终结果。
+            Err(error) if !intent.existing && error.code == "operation_pending" => {
+                if cancel {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                continue;
+            }
+            result => result?,
+        };
+        if state["operationId"].as_str() != Some(&intent.id) {
+            return Err(pending_clone());
+        }
+        if state["state"] != "running" {
+            return Ok(state);
+        }
+        cancel_sent |= op == "cancelClone";
+        let progress: CloneProgress = serde_json::from_value(state["progress"].clone())
+            .map_err(|_| pending_clone())?;
+        if let Some(path) = progress.path.filter(|path| valid_path(path, true)) {
+            task.set_path(path);
+        }
+        task.advance(progress.phase, progress.percent);
+        if progress.cancelling {
+            task.request_cancel();
+            cancel_sent = true;
+        }
+    }
+}
+
 async fn connect_planned(
     plan: V2Plan,
     request: &OpenRequest,
@@ -1415,30 +1508,53 @@ async fn connect_planned(
         return Err(AppError::new("target_changed", "SSH 主机的账号身份与项目记录不一致。"));
     }
 
+    let clone_task = if matches!(request.provision, Some(crate::remote_provision::RepositoryProvision::Clone { .. })) {
+        Some(CloneTask::register(format!("remote:{}", request.request_id))?)
+    } else {
+        None
+    };
     let provisioned = if let Some(operation) = &request.provision {
         if hello["provisionReceiptVersion"].as_u64() != Some(crate::remote_provision::PROVISION_RECEIPT_VERSION)
             || !capabilities.iter().any(|capability| capability.as_str() == Some("provisionRepository"))
         {
-            return Err(protocol_mismatch());
+            return Err(AppError::new("remote_upgrade", "当前远端组件不支持创建或克隆，请先升级远端组件。"));
         }
-        let intent = ProvisionIntent::begin(
-            access.store,
-            &journal_identity,
-            &operation.fingerprint(&request.path),
-            request.replace_pending_provision.as_deref(),
-        )?;
+        let fingerprint = operation.fingerprint(&request.path);
+        let intent = if clone_task.is_some() {
+            // 待确认的克隆不得使用“重新发起”绕过原操作。即使 GUI 未保留任务，
+            // 同一账号和指纹的下一次请求也必须先核对。
+            ProvisionIntent::begin_or_check(
+                access.store, &journal_identity, &fingerprint, None,
+                request.check_pending_provision.as_deref().or(request.replace_pending_provision.as_deref()),
+            )?
+        } else {
+            ProvisionIntent::begin(
+                access.store, &journal_identity, &fingerprint, request.replace_pending_provision.as_deref(),
+            )?
+        };
         publish(progress, "provisioning", None, None);
-        let response = tokio::time::timeout(
-            Duration::from_secs(600),
+        let response = tokio::time::timeout(Duration::from_secs(600), async {
+            if let Some(task) = &clone_task {
+                if ["cloneStatus", "cancelClone"].iter().all(|op| capabilities.iter().any(|c| c == op)) {
+                    return track_clone(&agent, task, &intent, &fingerprint, request).await;
+                }
+                task.advance(ClonePhase::Unsupported, None);
+                if intent.existing {
+                    return Err(AppError::new("operation_pending", "当前远端组件不能核对原克隆任务，请升级后再次核对。"));
+                }
+            }
             agent.rpc("provisionRepository", json!({
                 "path":request.path, "operationId":intent.id, "operation":operation,
-            })),
-        ).await.unwrap_or_else(|_| {
+            })).await
+        }).await.unwrap_or_else(|_| {
             Err(AppError::new("operation_pending", "等待远端创建或克隆的结果超时，请先核对目标目录。"))
         });
         let proof = match response {
             Err(error) if error.code == "operation_pending" => {
                 return Ok(Opened::ProvisionPending { operation_id: intent.id, message: error.message });
+            }
+            Err(error) if clone_task.is_some() && error.code != "target_changed" => {
+                return Ok(Opened::ProvisionPending { operation_id: intent.id, message: pending_clone().message });
             }
             other => other?,
         };
@@ -1462,6 +1578,9 @@ async fn connect_planned(
     } else {
         None
     };
+    if let Some(task) = &clone_task {
+        task.advance(ClonePhase::Opening, None);
+    }
     publish(progress, "opening", None, None);
     let mut fields = json!({"path":provisioned.as_ref().map_or(request.path.as_str(), |(path, _, _, _)| path.as_str())});
     if let Some((_, identity, _, _)) = &provisioned {
@@ -1475,7 +1594,13 @@ async fn connect_planned(
     }
     let snapshot = tokio::time::timeout(Duration::from_secs(120), agent.rpc("open", fields))
         .await
-        .map_err(|_| AppError::new("remote_timeout", "等待远端仓库状态超时。"))??;
+        .unwrap_or_else(|_| Err(AppError::new("remote_timeout", "等待远端仓库状态超时。")))
+        .map_err(|error| match (&clone_task, &provisioned) {
+            (Some(_), Some((path, ..))) => AppError::new("clone_open", format!(
+                "克隆已完成，但打开远端仓库失败。请直接打开 {path}。{}", error.message,
+            )),
+            _ => error,
+        })?;
     publish(progress, "reading", None, None);
     let repo = snapshot["repo"].as_str().filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
         .ok_or_else(protocol_mismatch)?.to_owned();
@@ -1638,6 +1763,7 @@ async fn bind_legacy_cliora(
             review_id: None,
             provision: None,
             replace_pending_provision: None,
+            check_pending_provision: None,
             project_host_id: None,
         };
         let Ok(plan) = plan_cliora(helper.clone(), target, None, access).await else {
@@ -1759,6 +1885,12 @@ pub async fn remote_worktree_open(
     if request.replace_pending_provision.as_deref().is_some_and(|id| request.provision.is_none() || !uuid(id)) {
         return Err(AppError::new("invalid_request", "请选择要重新发起的创建或克隆操作。"));
     }
+    if request.check_pending_provision.as_deref().is_some_and(|id| {
+        !uuid(id) || request.replace_pending_provision.is_some()
+            || !matches!(request.provision, Some(crate::remote_provision::RepositoryProvision::Clone { .. }))
+    }) {
+        return Err(AppError::new("invalid_request", "请选择要核对的原克隆任务。"));
+    }
     let source = request
         .review_id
         .as_deref()
@@ -1877,9 +2009,24 @@ pub async fn remote_worktree_open(
 
 #[tauri::command]
 pub fn remote_worktree_cancel_open(state: Managed<'_>, request_id: String) {
+    if let Some(task) = CloneTask::get(&format!("remote:{request_id}")) {
+        // 在连接阶段点击取消、但已切换到克隆执行阶段时不能丢弃原回执。
+        task.request_cancel();
+        return;
+    }
     if let Some(abort) = state.openings.lock().unwrap().remove(&request_id) {
         abort.abort();
     }
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub(crate) fn clone_task_progress(task_id: String) -> Option<CloneProgress> {
+    CloneTask::get(&task_id).map(|task| task.snapshot())
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub(crate) fn cancel_clone_task(task_id: String) -> bool {
+    CloneTask::get(&task_id).is_some_and(|task| task.request_cancel())
 }
 
 /// 一台主机上的目录浏览会话：持有传输与私有会话目录，关闭选择器即关闭。
@@ -1935,6 +2082,7 @@ impl BrowseOpenRequest {
             review_id: None,
             provision: None,
             replace_pending_provision: None,
+            check_pending_provision: None,
             project_host_id: None,
         }
     }
@@ -2206,6 +2354,7 @@ fn reconnect_request(session: &Session) -> OpenRequest {
         review_id: session.review_id.clone(),
         provision: None,
         replace_pending_provision: None,
+        check_pending_provision: None,
         project_host_id: Some(session.project_host_id()),
     }
 }
@@ -4190,6 +4339,20 @@ mod tests {
     }
 
     #[test]
+    fn clone_check_only_accepts_original_account_and_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AppStore::open(root.path().join("state.json"));
+        let first = ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
+        assert!(!first.existing);
+        let check = |host, target| ProvisionIntent::begin_or_check(&store, host, target, None, Some(&first.id));
+        assert!(check("host", "target").unwrap().existing);
+        assert_eq!(check("other", "target").err().unwrap().code, "target_changed");
+        assert_eq!(check("host", "other").err().unwrap().code, "target_changed");
+        assert!(ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap().existing);
+        assert_eq!(std::fs::read_dir(first.file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn provision_intent_survives_restart_until_its_verified_result_is_settled() {
         let root = tempfile::tempdir().unwrap();
         let state_path = root.path().join("state.json");
@@ -5314,6 +5477,7 @@ esac
             review_id: None,
             provision: None,
             replace_pending_provision: None,
+            check_pending_provision: None,
             project_host_id: None,
         };
         let progress = Channel::new(|_| Ok(()));
@@ -5533,6 +5697,7 @@ esac
             review_id: None,
             provision: None,
             replace_pending_provision: None,
+            check_pending_provision: None,
             project_host_id: None,
         };
         let phases = Arc::new(Mutex::new(Vec::<String>::new()));

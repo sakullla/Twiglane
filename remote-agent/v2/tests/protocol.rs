@@ -423,6 +423,58 @@ fn provision_id() -> String {
 }
 
 #[test]
+fn pre_open_clone_control_follows_the_original_process_and_checks_identity() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new("clone-control");
+    let parent = base_of(&fixture);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+    let operation = provision_id();
+    let fingerprint = format!("{:x}", Sha256::digest(json!(["clone", parent, url, "target"]).to_string().as_bytes()));
+    let binding = json!({"operationId":operation,"fingerprint":fingerprint});
+    let mut owner = fixture.agent();
+    let mut reconnect = fixture.agent();
+    let hello = reconnect.ok("hello", "hello", json!({}));
+    for op in ["cloneStatus", "cancelClone"] {
+        assert!(hello["capabilities"].as_array().unwrap().contains(&json!(op)));
+    }
+    assert_eq!(reconnect.error_code("not-started", "cloneStatus", binding.clone()), "operation_pending");
+    assert!(!parent.join("target").exists());
+    owner.send("clone", "provisionRepository", json!({
+        "path":parent, "operationId":operation,
+        "operation":{"kind":"clone","url":url,"name":"target"},
+    }));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    // 只接收，不发送响应，使真实 Git 在途时可从另一连接查询和取消。
+    let (mut peer, _) = loop {
+        match listener.accept() {
+            Ok(peer) => break peer,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("克隆没有连接测试服务：{e}，{:?}", owner.lines.try_recv()),
+        }
+    };
+    let running = reconnect.ok("running", "cloneStatus", binding.clone());
+    assert_eq!(running["state"], "running");
+    assert!(!running.to_string().contains("http://"));
+    assert_eq!(reconnect.error_code("other-target", "cancelClone",
+        json!({"operationId":operation,"fingerprint":"0".repeat(64)})), "target_changed");
+    assert_eq!(reconnect.ok("cancel", "cancelClone", binding.clone())["state"], "running");
+    let result = owner.read_id("clone");
+    assert_eq!(result["result"]["code"], "cancelled", "{result}");
+    let after = fixture.agent().ok("check", "cloneStatus", binding.clone());
+    assert_eq!(after["code"], "cancelled");
+    assert_eq!(reconnect.ok("cancel-again", "cancelClone", binding), after);
+    assert!(after["message"].as_str().unwrap().contains("target"));
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut received = Vec::new();
+    if let Err(error) = std::io::Read::read_to_end(&mut peer, &mut received) {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    }
+}
+
+#[test]
 fn pre_open_old_operations_never_replay_but_new_intents_can_reuse_vacated_paths() {
     let fixture = Fixture::new("provision-vacant");
     let base = base_of(&fixture);
@@ -500,7 +552,7 @@ case "$RACE_PHASE $*" in
     spawn*" init")
         replace_target
         ;;
-    clone*"clone -- "*)
+    clone*"clone --progress -- "*)
         replace_target
         ;;
 esac

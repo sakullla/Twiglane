@@ -39,6 +39,7 @@ pub struct RunRequest {
     pub output_limit: usize,
     pub shutdown: Arc<Shutdown>,
     pub cancel: Option<Arc<Shutdown>>,
+    pub(crate) clone_task: Option<Arc<super::clone_task::Task>>,
     pub stdin: Option<Vec<u8>>,
     /// When set, stdout stops at `output_limit` and the process is killed instead of failing.
     pub truncate_stdout: bool,
@@ -184,6 +185,7 @@ impl RealRunner {
             output_limit: self.output_limit,
             shutdown,
             cancel: None,
+            clone_task: None,
             stdin: None,
             truncate_stdout: false,
         }
@@ -246,9 +248,27 @@ pub async fn run_process(request: RunRequest) -> Result<ProcessOutput, RunnerErr
         command.env(key, value);
     }
     apply_noninteractive(&mut command, &request.extra_env);
+    let cloning = request.clone_task.is_some();
+    if cloning {
+        command.env("LC_ALL", "C");
+        #[cfg(unix)]
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    let job = cloning.then(crate::terminal::JobObject::create).transpose()
+        .map_err(|error| RunnerError::Spawn(error.to_string()))?;
     let mut child = command
         .spawn()
         .map_err(|error| RunnerError::Spawn(error.to_string()))?;
+    #[cfg(windows)]
+    if let Some(job) = &job {
+        let assigned = child.raw_handle().ok_or_else(|| io::Error::other("无法关联克隆进程"))
+            .and_then(|handle| job.assign(handle));
+        if let Err(error) = assigned {
+            let _ = child.kill().await;
+            return Err(RunnerError::Spawn(error.to_string()));
+        }
+    }
     // batch-check 一边读对象名一边输出结果。输入和输出必须同时推进，
     // 否则两边的管道填满后互相等待，且 stdin 写入也绕过了超时和取消。
     let stdin = child.stdin.take();
@@ -275,8 +295,9 @@ pub async fn run_process(request: RunRequest) -> Result<ProcessOutput, RunnerErr
         stdout,
         request.output_limit,
         request.truncate_stdout,
+        None,
     ));
-    let mut stderr_read = Box::pin(read_capped(stderr, request.output_limit, false));
+    let mut stderr_read = Box::pin(read_capped(stderr, request.output_limit, false, request.clone_task.as_deref()));
     let mut stdout_buf = None;
     let mut stderr_buf = None;
     let mut stdout_truncated = false;
@@ -326,15 +347,46 @@ pub async fn run_process(request: RunRequest) -> Result<ProcessOutput, RunnerErr
                     Some(cancel) => cancel.cancelled().await,
                     None => std::future::pending::<()>().await,
                 }
-            } => {
+            }, if !cloning || status.is_none() => {
                 stop = Some(RunnerError::Cancelled);
             }
         }
         if let Some(error) = stop.take() {
+            // Git 先结束时按真实退出状态处理，尤其不能把已完成的克隆标成已取消。
+            if cloning && status.is_none() && error == RunnerError::Cancelled && !request.shutdown.is_cancelled() {
+                if let Ok(Some(exited)) = child.try_wait() {
+                    status = Some(exited);
+                    continue;
+                }
+            }
             // 先丢掉写端，Windows 上写满的管道不会因为子进程退出而结束这次写入。
             drop(stdin_write.take());
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            if cloning {
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    job.terminate().map_err(|e| RunnerError::Io(e.to_string()))?;
+                }
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    // SAFETY: process_group(0) 建立只属于本次 git clone 的进程组。
+                    if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } == -1 {
+                        let failure = io::Error::last_os_error();
+                        if failure.raw_os_error() != Some(libc::ESRCH) {
+                            return Err(RunnerError::Io(failure.to_string()));
+                        }
+                    }
+                }
+            }
+            let _ = child.start_kill();
+            let exited = child.wait().await.map_err(|e| RunnerError::Io(e.to_string()))?;
+            if cloning && error == RunnerError::Cancelled && exited.success() {
+                return Ok(ProcessOutput {
+                    exit_code: 0,
+                    stdout: stdout_buf.unwrap_or_default(),
+                    stderr: stderr_buf.unwrap_or_default(),
+                    stdout_truncated,
+                });
+            }
             return Err(error);
         }
         if stdout_truncated && stdin_write.take().is_some() {
@@ -368,11 +420,13 @@ async fn read_capped<R>(
     mut reader: R,
     limit: usize,
     truncate: bool,
+    clone_task: Option<&super::clone_task::Task>,
 ) -> Result<(Vec<u8>, bool), RunnerError>
 where
     R: AsyncRead + Unpin,
 {
     let mut buf = Vec::new();
+    let mut progress = super::clone_task::ProgressReader::default();
     let mut chunk = [0_u8; 8192];
     loop {
         let read = reader
@@ -381,6 +435,9 @@ where
             .map_err(|error| RunnerError::Io(error.to_string()))?;
         if read == 0 {
             return Ok((buf, false));
+        }
+        if let Some(task) = clone_task {
+            progress.feed(task, &chunk[..read]);
         }
         if buf.len().saturating_add(read) > limit {
             if !truncate {
@@ -576,6 +633,7 @@ mod tests {
             output_limit: 1024,
             shutdown,
             cancel: None,
+            clone_task: None,
             stdin: None,
             truncate_stdout: false,
         })
@@ -606,6 +664,7 @@ mod tests {
             output_limit: 1024,
             shutdown,
             cancel: None,
+            clone_task: None,
             stdin: None,
             truncate_stdout: false,
         })

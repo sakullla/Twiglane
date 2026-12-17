@@ -64,7 +64,7 @@ pub async fn clone_repository(
     credential: Option<&HttpCredential>,
     request_id: u64,
 ) -> Result<CloneResult, AppError> {
-    clone_repository_in(backend, url, parent, name, credential, request_id, None, false).await
+    clone_repository_in(backend, url, parent, name, credential, request_id, None, false, Arc::default()).await
 }
 
 /// 克隆并按需同时初始化子模块（`--recurse-submodules`）。子模块访问同一主机时沿用这组一次性凭据。
@@ -77,7 +77,8 @@ pub async fn clone_repository_with_submodules(
     request_id: u64,
     recurse_submodules: bool,
 ) -> Result<CloneResult, AppError> {
-    clone_repository_in(backend, url, parent, name, credential, request_id, None, recurse_submodules).await
+    let task = super::clone_task::Task::register(format!("local:{request_id}"))?;
+    clone_repository_in(backend, url, parent, name, credential, request_id, None, recurse_submodules, task).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,6 +91,7 @@ pub(crate) async fn clone_repository_in(
     request_id: u64,
     pinned: Option<Arc<PinnedDirectory>>,
     recurse_submodules: bool,
+    task: Arc<super::clone_task::Task>,
 ) -> Result<CloneResult, AppError> {
     validate_remote_url(url)?;
     let auth = match credential {
@@ -100,6 +102,7 @@ pub(crate) async fn clone_repository_in(
     ensure_directory(&parent)?;
     let directory = clone_destination_name(url, name)?;
     let destination = parent.join(&directory);
+    task.set_path(destination.to_string_lossy().into_owned());
     if destination.exists() && (!destination.is_dir() || !dir_empty(&destination)?) {
         return Err(AppError::new(
             "clone_destination",
@@ -118,7 +121,7 @@ pub(crate) async fn clone_repository_in(
     let key = destination.to_string_lossy().into_owned();
     let scheduled = match backend
         .scheduler
-        .execute_in(GitJob {
+        .execute_clone(GitJob {
             repo_key: key.clone(),
             kind: JobKind::Write,
             request_id,
@@ -129,7 +132,7 @@ pub(crate) async fn clone_repository_in(
             truncate_stdout: false,
             output_limit: None,
             env: auth,
-        }, pinned.clone())
+        }, pinned.clone(), Arc::clone(&task))
         .await
     {
         Err(error) => return Err(clone_failure(&destination, remote_timeout(error))),
@@ -148,6 +151,7 @@ pub(crate) async fn clone_repository_in(
         };
         return Err(clone_failure(&destination, error));
     }
+    task.advance(super::clone_task::Phase::Opening, None);
     let opened = open_repository(
         backend,
         &destination.to_string_lossy(),
@@ -4166,13 +4170,14 @@ pub(crate) async fn settle_credential<T: CredentialNoted>(
 }
 
 fn clone_failure(destination: &Path, error: AppError) -> AppError {
-    let residual = if destination.exists() {
-        format!(
+    let residual = match fs::symlink_metadata(destination) {
+        Ok(_) => format!(
             "目标路径仍在：{}。请检查是否有未完成内容。其他目录没有被覆盖。",
             destination.display()
-        )
-    } else {
-        "没有留下目标目录，已有文件没有被改写。".to_string()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            "没有留下目标目录，已有文件没有被改写。".to_string(),
+        Err(_) => format!("无法检查目标路径 {}，请核对后再重试。", destination.display()),
     };
     AppError::new(error.code, format!("{} {residual}", error.message))
 }
@@ -4690,6 +4695,49 @@ mod tests {
             String::from_utf8_lossy(&request).into_owned()
         });
         (port, handle)
+    }
+
+    #[tokio::test]
+    async fn clone_cancel_waits_for_git_and_only_stops_its_transport() {
+        use crate::git::clone_task::Task;
+        use std::time::Duration;
+        let fixture = crate::test_support::git_fixture("clone-stop");
+        let backend = fixture.backend();
+        let parent = repo_key(&fixture.repo("parent"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/demo.git", listener.local_addr().unwrap());
+        let id = internal_request_id();
+        let key = format!("local:{id}");
+        let other = Task::register(format!("local:{}", internal_request_id())).unwrap();
+        let cancel = async {
+            loop {
+                match listener.accept() {
+                    Ok((peer, _)) => {
+                        let task = Task::get(&key).unwrap();
+                        assert!(task.snapshot().path.unwrap().ends_with("demo"));
+                        assert!(task.request_cancel() && task.request_cancel());
+                        return peer;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        };
+        let (outcome, mut peer) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                clone_repository_with_submodules(&backend, &url, &parent, "demo", None, id, false),
+                cancel,
+            )
+        }).await.unwrap();
+        assert_eq!(outcome.unwrap_err().code, "cancelled");
+        assert!(Task::get(&key).is_none());
+        assert!(!other.cancel.is_cancelled());
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        if let Err(error) = std::io::Read::read_to_end(&mut peer, &mut Vec::new()) {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+        }
     }
 
     #[tokio::test]

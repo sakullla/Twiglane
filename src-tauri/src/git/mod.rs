@@ -29,6 +29,7 @@ pub mod blame;
 pub mod changes;
 pub mod changelog;
 pub mod clean;
+pub(crate) mod clone_task;
 pub mod command;
 pub mod config;
 pub mod credential;

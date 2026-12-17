@@ -1307,7 +1307,7 @@ fn signal_group(pid: i32, signal: i32) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-struct JobObject(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct JobObject(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 // SAFETY: Job Object 句柄由内核管理，可在任意线程用于 Assign/Terminate/Close。
@@ -1317,7 +1317,7 @@ unsafe impl Sync for JobObject {}
 
 #[cfg(windows)]
 impl JobObject {
-    fn create() -> std::io::Result<Self> {
+    pub(crate) fn create() -> std::io::Result<Self> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1343,7 +1343,7 @@ impl JobObject {
         Ok(job)
     }
 
-    fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<()> {
+    pub(crate) fn assign(&self, process: windows_sys::Win32::Foundation::HANDLE) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
             Err(std::io::Error::last_os_error())
@@ -1352,7 +1352,7 @@ impl JobObject {
         }
     }
 
-    fn terminate(&self) -> std::io::Result<()> {
+    pub(crate) fn terminate(&self) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         if unsafe { TerminateJobObject(self.0, 1) } == 0 {
             Err(std::io::Error::last_os_error())

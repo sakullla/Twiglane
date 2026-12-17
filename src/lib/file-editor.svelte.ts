@@ -86,6 +86,8 @@ export interface FileEditor {
   session(repository: string, path: string): EditSession | null;
   /** 某个仓库里所有有未保存修改的会话（按路径排序）。 */
   dirty(repository: string): EditSession[];
+  /** 退出检查跨所有仓库；保存期间即便文本回到原值，也要等待写入结果。 */
+  pendingExit(): EditSession[];
   /** 进入编辑：新会话读取完整快照；已有会话按当前文件复核外部变化。 */
   open(repository: string, path: string, context: EditContext): Promise<void>;
   input(repository: string, path: string, text: string): void;
@@ -307,11 +309,17 @@ export function createFileEditor(): FileEditor {
       .sort((a, b) => a.path.localeCompare(b.path));
   }
 
+  function pendingExit(): EditSession[] {
+    return Object.values(state.sessions)
+      .filter((session) => session.saving || isDirty(session))
+      .sort((a, b) => a.repository.localeCompare(b.repository) || a.path.localeCompare(b.path));
+  }
+
   function retainRepository(repository: string): string[] {
     const kept: string[] = [];
     for (const [key, session] of Object.entries(state.sessions)) {
       if (session.repository === repository) continue;
-      if (isDirty(session)) kept.push(`${session.repository}:${session.path}`);
+      if (session.saving || isDirty(session)) kept.push(`${session.repository}:${session.path}`);
       else delete state.sessions[key];
     }
     return kept;
@@ -324,6 +332,7 @@ export function createFileEditor(): FileEditor {
   return {
     session: find,
     dirty,
+    pendingExit,
     open,
     input,
     revert,

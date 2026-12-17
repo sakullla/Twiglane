@@ -65,6 +65,7 @@
   import type { ReviewQueueControl, ReviewWorkbenchBlock } from "./lib/components/review/ReviewWorkbench.svelte";
   import { recordRevocations } from "./lib/review-workbench.svelte";
   import { fileEditor, type EditContext } from "./lib/file-editor.svelte";
+  import { exitGuard, type ExitRequest } from "./lib/exit-guard";
   import { normalizeError } from "./lib/errors";
   import { clioraLinkFailureNotice } from "./lib/cliora-link-errors";
   import { showMergeAbort } from "./lib/resolve";
@@ -150,8 +151,6 @@
     TaskModal,
     TaskRequest,
     TaskSummary,
-    TerminalActivity,
-    TerminalCloseRequested,
     TerminalPrefs,
     TerminalProfile,
     Theme,
@@ -265,6 +264,7 @@
   import ReviewSourceCard, { type StandaloneReviewSummary } from "./lib/components/review/ReviewSourceCard.svelte";
   import ReviewCompletionBar from "./lib/components/review/ReviewCompletionBar.svelte";
   import TerminalPanel, { TERMINAL_CLOSE_REQUESTED_EVENT } from "./lib/components/TerminalPanel.svelte";
+  import ExitGuard from "./lib/components/ExitGuard.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
@@ -776,11 +776,7 @@
     dropPaths: (paths: string[], x: number, y: number) => boolean;
     insertPaths: (paths: string[]) => Promise<boolean>;
   } | null>(null);
-  /**
-   * 原生关窗被活动终端拦下后的确认层。取消保留进程，确认先等待 terminateTerminals 成功，
-   * 再请求关闭窗口；失败时对话框与真实错误都留着。
-   */
-  let terminalClose = $state<{ sessions: TerminalActivity[]; busy: boolean; error: string | null } | null>(null);
+  let exitRequest = $state.raw<ExitRequest | null>(null);
   let conflictFocus = $state<string | null>(null);
   /** 从分支菜单「合并到当前分支」进入时预选的来源分支。 */
   let mergeSource = $state<string | null>(null);
@@ -2715,33 +2711,6 @@
     }
   }
 
-  /**
-   * 原生关窗确认：取消不调用终止；确认先等待全部终端及其子进程结束，再请求窗口关闭。
-   * 任一阶段失败都保留对话框与真实错误，不把未结束的进程说成已经关闭。
-   */
-  async function confirmTerminalClose() {
-    const current = terminalClose;
-    if (!current || current.busy) return;
-    terminalClose = { ...current, busy: true, error: null };
-    try {
-      await api.terminateTerminals();
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      await getCurrentWindow().close();
-      terminalClose = null;
-    } catch (error) {
-      terminalClose = {
-        sessions: current.sessions,
-        busy: false,
-        error: normalizeError(error).message,
-      };
-    }
-  }
-
-  function terminalRepoName(path: string): string {
-    const parts = path.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] ?? path;
-  }
-
   function toggleSwitcher(kind: "repo" | "branch", anchor: HTMLElement) {
     if (switcher?.kind === kind) closeSwitcher();
     else switcher = { kind, anchor };
@@ -4634,6 +4603,7 @@
    * 没有草稿直接放行；已经有一个关卡在等回答时，新的请求按取消处理。
    */
   function confirmEditorLeave(purpose: string, paths: string[] | null = null): Promise<boolean> {
+    if (exitRequest) return Promise.resolve(false);
     const repo = opened?.summary.path;
     if (!repo) return Promise.resolve(true);
     const dirty = fileEditor
@@ -8615,7 +8585,21 @@
     let stopMedia = () => {};
     let stopUpdate = () => {};
     let stopClioraLink = () => {};
-    let stopTerminalClose = () => {};
+    let stopExit = () => {};
+    // 关窗监听独立于仓库、Cliora 与更新初始化，注册完成后才通知原生端接管退出。
+    void Promise.resolve(listenEvent<ExitRequest>(TERMINAL_CLOSE_REQUESTED_EVENT, (payload) => {
+      if (disposed || !payload || (exitRequest && exitRequest.requestId === payload.requestId)) return;
+      if (editLeave) {
+        void exitGuard("cancel", payload.requestId).catch(showError);
+        return;
+      }
+      exitRequest = payload;
+    })).then(async (stop) => {
+      if (typeof stop !== "function") return;
+      if (disposed) return stop();
+      stopExit = stop;
+      await exitGuard("ready");
+    }).catch((error) => { if (!disposed) showError(error); });
     let stopCliOpenRepo = () => {};
     let cliEventReceived = false;
     const keyListener = (event: KeyboardEvent) => onWindowKeydown(event);
@@ -8720,15 +8704,6 @@
         clioraLinkQueue = clioraLinkQueue.then(() => handleClioraLink(url)).catch(showError);
       });
       await restoreSources;
-      // 后端只以真实活动进程判断是否需要确认；没有活动会话时不会发这个事件。
-      stopTerminalClose = await listenEvent<TerminalCloseRequested>(TERMINAL_CLOSE_REQUESTED_EVENT, (payload) => {
-        if (!payload || payload.sessions.length === 0) return;
-        // 已有确认层时只更新会话列表：重复的原生关窗请求不能重置进行中的 busy，
-        // 也不能清掉上一次终止失败的真实错误。
-        terminalClose = terminalClose
-          ? { ...terminalClose, sessions: payload.sessions }
-          : { sessions: payload.sessions, busy: false, error: null };
-      });
     })();
     const poll = window.setInterval(() => {
       if (shouldPoll(degraded, windowFocused, opened !== null)) void refresh();
@@ -8787,7 +8762,7 @@
       stopMedia();
       stopUpdate();
       stopClioraLink();
-      stopTerminalClose();
+      stopExit();
       stopCliOpenRepo();
     };
   });
@@ -10205,34 +10180,24 @@
     onCancel={() => settleDraftConfirm(false)}
   />
 {/if}
-{#if terminalClose}
-  <!-- 原生关窗被活动终端拦下：取消不改进程；确认先等待终止成功再关闭，失败留在这一层。 -->
-  <ConfirmDialog
-    title="结束终端并关闭应用"
-    titleId="terminal-close-title"
-    icon="code"
-    tone="danger"
-    message="还有正在运行的终端命令。关闭窗口前会先结束这些终端及其子进程。"
-    targets={terminalClose.sessions.map((session) => ({
-      icon: "code" as const,
-      name: terminalRepoName(session.repoPath),
-      detail: session.repoPath,
-      tag: "运行中",
-      tagTone: "info" as const,
-    }))}
-    targetsLabel="运行中的终端会话"
-    notes={[
-      { tone: "warn" as const, text: "确认后会结束这些 shell 及其子进程，终端里未完成的进度会丢失。" },
-      { tone: "info" as const, text: "取消会保持应用与这些命令继续运行。" },
-    ]}
-    confirmLabel="结束终端并关闭"
-    confirmIcon="x"
-    busy={terminalClose.busy}
-    error={terminalClose.error}
-    impact="terminal-close"
-    onConfirm={() => void confirmTerminalClose()}
-    onCancel={() => (terminalClose = null)}
-  />
+{#if exitRequest}
+  {#key exitRequest.requestId}
+    <ExitGuard
+      request={exitRequest}
+      context={(session) => ({
+        generation: opened?.summary.path === session.repository ? opened.generation : session.snapshot?.generation ?? 0,
+        nextId,
+        onGeneration: (generation) => {
+          if (opened?.summary.path === session.repository) adoptGeneration(generation);
+        },
+      })}
+      onSaved={(repo, snapshot) => {
+        if (opened?.summary.path === repo) handleEditSaved(snapshot);
+      }}
+      onError={showError}
+      onDone={(id) => { if (exitRequest?.requestId === id) exitRequest = null; }}
+    />
+  {/key}
 {/if}
 
 {#if worktreeRemoval}

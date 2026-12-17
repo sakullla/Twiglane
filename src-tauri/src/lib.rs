@@ -4,6 +4,7 @@ mod cli;
 mod cliora;
 mod cliora_feedback;
 mod error;
+mod exit_guard;
 mod external_tools;
 mod git;
 mod measure;
@@ -61,9 +62,7 @@ use crate::model::{
 };
 use crate::shutdown::Shutdown;
 use crate::state::{AppStore, HistoryMenuMode, PullIntegration, TagSortOrder, TerminalPrefs};
-use crate::terminal::{
-    TerminalActivity, TerminalCloseRequested, TerminalManager, TerminalProfile, TerminalSnapshot,
-};
+use crate::terminal::{TerminalActivity, TerminalManager, TerminalProfile, TerminalSnapshot};
 
 pub fn run() {
     // host-sync helper 必须在 Tauri 之前分流：来源应用已退出也要能完成一次同步会话。
@@ -89,6 +88,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(exit_guard::ExitGuard::default())
+        .on_page_load(|webview, page| {
+            if webview.label() == "main" && page.event() == tauri::webview::PageLoadEvent::Started {
+                webview.state::<exit_guard::ExitGuard>().reset();
+            }
+        })
         .setup(move |app| {
             install_menu(app)?;
             register_deep_link(app);
@@ -358,6 +363,7 @@ pub fn run() {
             terminal_write,
             terminal_resize,
             terminate_terminals,
+            exit_guard::window_exit_guard,
             reset_preview,
             reset_branch,
             stash_branch,
@@ -864,22 +870,21 @@ mod menu_edit {
     }
 }
 
-/// 关窗/退出事件路由。有活动终端时先阻止立即关闭并请求界面确认；
-/// 没有活动终端时维持原来的直接停止行为。
+/// 草稿与终端都处理完才停止后端，确保确认期间仍能保存原工作区文件。
 fn route_run_event(app: &AppHandle, event: &RunEvent, fallback: &Shutdown) {
     match event {
         RunEvent::WindowEvent {
             event: WindowEvent::CloseRequested { api, .. },
             ..
         } => {
-            if request_terminal_confirmation(app) {
+            if exit_guard::prevent(app) {
                 api.prevent_close();
             } else {
                 stop_backend(app, fallback);
             }
         }
         RunEvent::ExitRequested { api, .. } => {
-            if request_terminal_confirmation(app) {
+            if exit_guard::prevent(app) {
                 api.prevent_exit();
             } else {
                 terminate_terminals_best_effort(app);
@@ -898,20 +903,13 @@ fn route_run_event(app: &AppHandle, event: &RunEvent, fallback: &Shutdown) {
     }
 }
 
-/// 只以管理器记录的活动进程为准，不看前端面板是否展开。发出确认事件后返回 true。
-fn request_terminal_confirmation(app: &AppHandle) -> bool {
+/// 只以管理器记录的活动进程为准，不看前端面板是否展开。
+fn active_terminals<R: Runtime>(app: &AppHandle<R>) -> Vec<TerminalActivity> {
     let mut sessions = app.try_state::<TerminalManager>().map_or_else(Vec::new, |manager| manager.active());
     if let Some(remote) = app.try_state::<Arc<remote_worktree::RemoteWorktrees>>() {
         sessions.extend(remote.active_terminals());
     }
-    if sessions.is_empty() {
-        return false;
-    }
-    let _ = app.emit(
-        terminal::CLOSE_REQUESTED_EVENT,
-        TerminalCloseRequested { sessions },
-    );
-    true
+    sessions
 }
 
 fn terminate_terminals_best_effort(app: &AppHandle) {

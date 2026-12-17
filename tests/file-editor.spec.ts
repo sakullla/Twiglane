@@ -162,6 +162,11 @@ import App from "../src/App.svelte";
 import { beginClioraReview, clioraReview, resetClioraReview } from "../src/lib/cliora-review.svelte";
 import { createFileEditor, fileEditor, isDirty, saveBlocker } from "../src/lib/file-editor.svelte";
 import { resetReviewProgress } from "../src/lib/review-progress.svelte";
+import { remoteRepositoryKey } from "../src/lib/remote-worktree";
+import { TERMINAL_CLOSE_REQUESTED_EVENT } from "../src/lib/terminal";
+import { exitGuard, type ExitRequest } from "../src/lib/exit-guard";
+
+vi.mock("../src/lib/exit-guard", () => ({ exitGuard: vi.fn() }));
 
 const calls = (name: string) => mocks.created.get(name)?.mock.calls.length ?? 0;
 
@@ -235,6 +240,7 @@ function resetMocks() {
 }
 
 beforeEach(() => {
+  vi.mocked(exitGuard).mockReset().mockResolvedValue([]);
   resetMocks();
   resetClioraReview();
   resetReviewProgress();
@@ -540,6 +546,152 @@ describe("改动差异进入编辑", () => {
     await waitFor(() => expect(activeView()).toBe("changes"));
     expect(mocks.api.repositoryEditSave).not.toHaveBeenCalled();
     expect(fileEditor.dirty(REPO)).toEqual([]);
+  });
+});
+
+describe("正常关窗和退出应用", () => {
+  const sessions = [{ sessionId: "s1", repoPath: REPO }];
+  const draft = async (repository = REPO, path = "src/app.ts", text = "draft", generation = 4) => {
+    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce(editSnap({ path, generation }));
+    await fileEditor.open(repository, path, { generation, nextId: () => 1 });
+    fileEditor.input(repository, path, text);
+  };
+  async function mount() {
+    render(App);
+    await openRepo();
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("ready"));
+    const handler = mocks.listenEvent.mock.calls.find(([name]) => name === TERMINAL_CLOSE_REQUESTED_EVENT)![1] as (event: ExitRequest) => void;
+    return (active = false, requestId = "exit-1") => handler({ sessions: active ? sessions : [], requestId });
+  }
+  const filesDialog = () => screen.findByRole("dialog", { name: "有未保存的编辑" });
+  const terminalsDialog = () => screen.findByRole("dialog", { name: "结束终端并关闭应用" });
+
+  it("无风险直接答复同一请求，无额外确认或终止终端", async () => {
+    const close = await mount();
+    close();
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("finish", "exit-1"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(calls("terminateTerminals")).toBe(0);
+  });
+
+  it("先放弃再取消终端确认或终止失败，均保留原编辑内容", async () => {
+    const close = await mount();
+    await editFromChanges("keep me");
+    close(true);
+    await fireEvent.click(within(await filesDialog()).getByRole("button", { name: "放弃修改" }));
+    await fireEvent.click(within(await terminalsDialog()).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("cancel", "exit-1"));
+    expect(editorBox()!.value).toBe("keep me");
+    expect(calls("terminateTerminals")).toBe(0);
+    mocks.api.terminateTerminals.mockRejectedValueOnce({ code: "terminal_stop", message: "无法结束终端" });
+    close(true, "exit-2");
+    await fireEvent.click(within(await filesDialog()).getByRole("button", { name: "放弃修改" }));
+    await fireEvent.click(within(await terminalsDialog()).getByRole("button", { name: "结束终端并关闭" }));
+    expect(await screen.findByText("无法结束终端")).toBeTruthy();
+    expect(fileEditor.dirty(REPO)[0].draft).toBe("keep me");
+    expect(calls("repositoryEditSave")).toBe(0);
+    expect(exitGuard).not.toHaveBeenCalledWith("finish", "exit-2");
+  });
+
+  it("本机和 SSH 同名文件以原工作树代次保存，远端断线时保留剩余草稿和已保存记录", async () => {
+    const close = await mount();
+    const remote = remoteRepositoryKey("server-1", "/demo");
+    await draft(REPO, "src/app.ts", "local");
+    await draft(remote, "src/app.ts", "remote", 17);
+    mocks.api.repositoryEditSave.mockResolvedValueOnce(editSnap({ text: "local", generation: 5 }))
+      .mockRejectedValueOnce({ code: "remote_disconnected", message: "连接断开" });
+    close(true);
+    const dialog = await filesDialog();
+    expect(within(dialog).getAllByText("src/app.ts")).toHaveLength(2);
+    expect(dialog.textContent).toContain("SSH · server-1 · /demo");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("连接断开");
+    expect(within(dialog).getByText("已保存")).toBeTruthy();
+    expect(mocks.api.repositoryEditSave.mock.calls.map((call) => call.slice(0, 5))).toEqual([
+      [REPO, "src/app.ts", DIGEST, "local", 4],
+      [remote, "src/app.ts", DIGEST, "remote", 17],
+    ]);
+    expect(fileEditor.pendingExit().map((file) => file.draft)).toEqual(["remote"]);
+    expect(calls("terminateTerminals")).toBe(0);
+    expect(exitGuard).not.toHaveBeenCalledWith("finish", "exit-1");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消退出" }));
+    expect(fileEditor.dirty(remote)[0].draft).toBe("remote");
+  });
+
+  it("连续关窗只保存一次，冲突保留文件，明确放弃再继续", async () => {
+    const close = await mount();
+    await draft();
+    let fail!: (reason: unknown) => void;
+    mocks.api.repositoryEditSave.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    close();
+    const dialog = await filesDialog();
+    const save = within(dialog).getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    await fireEvent.click(save);
+    close();
+    await tick();
+    expect(save.disabled).toBe(true);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    fail({ code: "edit_conflict", message: "文件已在外部修改" });
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("文件已在外部修改");
+    expect(fileEditor.dirty(REPO)[0].draft).toBe("draft");
+    expect(calls("repositoryEditSave")).toBe(1);
+    expect(exitGuard).not.toHaveBeenCalledWith("finish", "exit-1");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("finish", "exit-1"));
+  });
+
+  it("保存后原生端复核到新终端，仍需确认后才能退出", async () => {
+    const close = await mount();
+    await draft();
+    vi.mocked(exitGuard).mockResolvedValueOnce(sessions);
+    close();
+    await fireEvent.click(within(await filesDialog()).getByRole("button", { name: "保存" }));
+    const dialog = await terminalsDialog();
+    expect(fileEditor.dirty(REPO)).toHaveLength(0);
+    expect(calls("terminateTerminals")).toBe(0);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "结束终端并关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(calls("terminateTerminals")).toBe(1);
+    expect(vi.mocked(exitGuard).mock.calls.filter(([action]) => action === "finish")).toHaveLength(2);
+  });
+
+  it("正在保存时不再次提交，保存期间新增的编辑必须单独确认", async () => {
+    const close = await mount();
+    await draft();
+    let finish!: (result: RepositoryEditSnapshot) => void;
+    mocks.api.repositoryEditSave.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const saving = fileEditor.save(REPO, "src/app.ts", { generation: 4, nextId: () => 19 });
+    fileEditor.input(REPO, "src/app.ts", editSnap().text!);
+    close();
+    const dialog = await filesDialog();
+    const save = within(dialog).getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect((within(dialog).getByRole("button", { name: "放弃修改" }) as HTMLButtonElement).disabled).toBe(true);
+    fileEditor.input(REPO, "src/app.ts", "new draft");
+    finish(editSnap({ text: "draft", digest: NEXT }));
+    await saving;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    expect(fileEditor.dirty(REPO)[0].draft).toBe("new draft");
+    expect(calls("repositoryEditSave")).toBe(1);
+    expect(exitGuard).not.toHaveBeenCalledWith("finish", "exit-1");
+    await fireEvent.click(save);
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("finish", "exit-1"));
+    expect(mocks.api.repositoryEditSave.mock.calls[1].slice(0, 4)).toEqual([REPO, "src/app.ts", NEXT, "new draft"]);
+  });
+
+  it("旧请求返回不能收起刚出现的终端确认", async () => {
+    const close = await mount();
+    let finish!: () => void;
+    vi.mocked(exitGuard).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve([]); }));
+    close();
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("finish", "exit-1"));
+    close(true, "exit-2");
+    await terminalsDialog();
+    finish();
+    await tick();
+    const dialog = await terminalsDialog();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(exitGuard).toHaveBeenCalledWith("cancel", "exit-2"));
   });
 });
 

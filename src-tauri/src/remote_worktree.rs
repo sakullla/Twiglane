@@ -1064,6 +1064,27 @@ fn uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
 }
 
+// 不同主机配置可指向同一账号。防止两个窗口请求同时领取同一操作的回执。
+static ACTIVE_CLONES: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+struct ActiveClone((String, String));
+
+impl ActiveClone {
+    fn acquire(account: &str, fingerprint: &str) -> Result<Self> {
+        let key = (account.to_owned(), fingerprint.to_owned());
+        if !ACTIVE_CLONES.lock().unwrap().insert(key.clone()) {
+            return Err(AppError::new("busy", "该账号的克隆正在执行或核对，请在克隆任务中查看。"));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for ActiveClone {
+    fn drop(&mut self) {
+        ACTIVE_CLONES.lock().unwrap().remove(&self.0);
+    }
+}
+
 struct ProvisionIntent {
     file: PathBuf,
     id: String,
@@ -1075,6 +1096,15 @@ fn provision_journal_error() -> AppError {
 }
 
 impl ProvisionIntent {
+    // 主机设置或连接入口改变后，选择器可能再次命中同一远端账号的原操作。
+    // 先将操作号交还任务列表合并，只有指定该操作号的核对请求才能结算回执。
+    fn pending_clone_for_picker(&self, check: Option<&str>) -> Option<Opened> {
+        (self.existing && check.is_none()).then(|| Opened::ProvisionPending {
+            operation_id: self.id.clone(),
+            message: "找到了同一远端账号的克隆任务，请重连核对原任务。".to_string(),
+        })
+    }
+
     fn begin(store: &AppStore, account: &str, request: &str, replace: Option<&str>) -> Result<Self> {
         Self::begin_or_check(store, account, request, replace, None)
     }
@@ -1547,6 +1577,7 @@ async fn connect_planned(
     } else {
         None
     };
+    let _active_clone;
     let provisioned = if let Some(operation) = &request.provision {
         if hello["provisionReceiptVersion"].as_u64() != Some(crate::remote_provision::PROVISION_RECEIPT_VERSION)
             || !capabilities.iter().any(|capability| capability.as_str() == Some("provisionRepository"))
@@ -1555,12 +1586,17 @@ async fn connect_planned(
         }
         let fingerprint = operation.fingerprint(&request.path);
         let intent = if clone_task.is_some() {
+            _active_clone = ActiveClone::acquire(&journal_identity, &fingerprint)?;
             // 待确认的克隆不得使用“重新发起”绕过原操作。即使 GUI 未保留任务，
             // 同一账号和指纹的下一次请求也必须先核对。
-            ProvisionIntent::begin_or_check(
-                access.store, &journal_identity, &fingerprint, None,
-                request.check_pending_provision.as_deref().or(request.replace_pending_provision.as_deref()),
-            )?
+            let check = request.check_pending_provision.as_deref();
+            let intent = ProvisionIntent::begin_or_check(
+                access.store, &journal_identity, &fingerprint, None, check.or(request.replace_pending_provision.as_deref()),
+            )?;
+            if let Some(pending) = intent.pending_clone_for_picker(check) {
+                return Ok(pending);
+            }
+            intent
         } else {
             ProvisionIntent::begin(
                 access.store, &journal_identity, &fingerprint, request.replace_pending_provision.as_deref(),
@@ -4420,16 +4456,30 @@ mod tests {
     }
 
     #[test]
+    fn clone_check_has_one_consumer_per_account_and_fingerprint() {
+        let active = ActiveClone::acquire("account-a", "repo").unwrap();
+        assert!(ActiveClone::acquire("account-a", "repo").is_err());
+        assert!(ActiveClone::acquire("account-b", "repo").is_ok());
+        assert!(ActiveClone::acquire("account-a", "other").is_ok());
+        drop(active);
+        assert!(ActiveClone::acquire("account-a", "repo").is_ok());
+    }
+
+    #[test]
     fn clone_check_only_accepts_original_account_and_fingerprint() {
         let root = tempfile::tempdir().unwrap();
         let store = AppStore::open(root.path().join("state.json"));
         let first = ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
         assert!(!first.existing);
+        assert!(first.pending_clone_for_picker(None).is_none());
         let check = |host, target| ProvisionIntent::begin_or_check(&store, host, target, None, Some(&first.id));
         assert!(check("host", "target").unwrap().existing);
         assert_eq!(check("other", "target").err().unwrap().code, "target_changed");
         assert_eq!(check("host", "other").err().unwrap().code, "target_changed");
-        assert!(ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap().existing);
+        let duplicate = ProvisionIntent::begin_or_check(&store, "host", "target", None, None).unwrap();
+        assert!(matches!(duplicate.pending_clone_for_picker(None),
+            Some(Opened::ProvisionPending { operation_id, .. }) if operation_id == first.id));
+        assert!(check("host", "target").unwrap().pending_clone_for_picker(Some(&first.id)).is_none());
         assert_eq!(std::fs::read_dir(first.file.parent().unwrap()).unwrap().count(), 1);
     }
 

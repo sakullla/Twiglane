@@ -6452,11 +6452,13 @@
 
   // 同一克隆的回执只能结算一次。匹配键仅在内存中使用，不包含 HTTP 凭据。
   const remoteCloneSelections = new WeakMap<CloneTask, string>();
+  const remoteCloneOperations = new WeakMap<CloneTask, string>();
 
   function startRemoteCloneTask(id: string, host: string, spec: RemoteOpenSpec) {
     const task = cloneTasks.start(id, host, spec.path, api);
     if (spec.provision?.kind === "clone") {
       remoteCloneSelections.set(task, provisionSelection(spec.hostId, spec.hostRevision, spec.path, spec.provision));
+      if (spec.checkPendingProvision) remoteCloneOperations.set(task, spec.checkPendingProvision);
     }
     return task;
   }
@@ -6593,6 +6595,11 @@
       if (outcome.kind === "provision_pending") {
         if (attempt.clone && spec.provision?.kind === "clone") {
           const task = attempt.clone;
+          // 配置版本改变后只能由后端核实账号和目标。使用新连接的信息接续同一操作。
+          const previous = cloneTasks.visible.find((item) =>
+            item !== task && item.outcome === "pending" && remoteCloneOperations.get(item) === outcome.operationId);
+          if (previous) cloneTasks.remove(previous);
+          remoteCloneOperations.set(task, outcome.operationId);
           task.finish("pending", outcome.message);
           task.background = true;
           // 只保留核对需要的原始目标和操作号。重连不保存、不重发认证信息。
@@ -6605,6 +6612,7 @@
           if (remoteOpenAttempt === attempt) {
             remotePickerOpen = false;
             clearRemoteCloneFields();
+            if (previous) cloneListOpen = true;
           }
           notice("克隆结果待核对，可从状态栏的克隆任务重连。", "warn");
         } else if (attempt.background) notice(outcome.message, "warn");

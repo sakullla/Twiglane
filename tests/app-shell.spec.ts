@@ -3200,14 +3200,24 @@ describe("应用外壳", () => {
       expect(screen.getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
     });
 
-    it.each(["完成", "失败", "待核对"])("SSH 克隆丢失回执后从选择器重复提交只核对原任务，不重放凭据或切换仓库，最终%s", async (outcome) => {
+    it.each([
+      { outcome: "完成", reenabled: false },
+      { outcome: "失败", reenabled: false },
+      { outcome: "待核对", reenabled: false },
+      { outcome: "完成", reenabled: true },
+    ])("SSH 克隆丢失回执后从选择器重复提交只核对原任务，主机重新启用 $reenabled，最终$outcome", async ({ outcome, reenabled }) => {
       await openRemoteRepo();
       const id = "90246be1-b60b-4a6b-8069-bab76060e3f1";
       mocks.openRemoteRepository.mockClear().mockImplementationOnce(async (_location, options) => {
         options.onCloneTask("remote:first");
         options.onProgress({ phase: "provisioning" });
         return { kind: "provision_pending", operationId: id, message: "无法确认" };
-      }).mockImplementationOnce(async (_location, options) => {
+      });
+      if (reenabled) mocks.openRemoteRepository.mockImplementationOnce(async (_location, options) => {
+        options.onCloneTask("remote:rediscovered");
+        return { kind: "provision_pending", operationId: id, message: "已核对远端账号" };
+      });
+      mocks.openRemoteRepository.mockImplementationOnce(async (_location, options) => {
         options.onCloneTask("remote:reconnect");
         throw { code: "auth", message: "重连鉴权失败" };
       }).mockImplementationOnce(async (_location, options) => {
@@ -3235,10 +3245,15 @@ describe("应用外壳", () => {
       await fireEvent.input(dialog.getByLabelText(/密码或/), { target: { value: "test-only" } });
       await fireEvent.click(dialog.getByRole("button", { name: "克隆并打开" }));
       await screen.findByRole("button", { name: "克隆任务 1" });
+      if (reenabled) {
+        const [host] = await mocks.remoteTargets();
+        mocks.remoteTargets.mockResolvedValue([{ ...host, targetRevision: "b".repeat(64) }]);
+      }
       const duplicate = await fillClone();
       await fireEvent.click(duplicate.getByRole("button", { name: "克隆并打开" }));
       await screen.findByRole("dialog", { name: "克隆任务" });
-      expect(mocks.openRemoteRepository).toHaveBeenCalledTimes(1);
+      expect(mocks.openRemoteRepository).toHaveBeenCalledTimes(reenabled ? 2 : 1);
+      expect(screen.getAllByRole("region", { name: /^克隆到 / })).toHaveLength(1);
       await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
       await screen.findByText("重连鉴权失败");
       await fireEvent.click(await screen.findByRole("button", { name: "重连核对" }));
@@ -3251,10 +3266,11 @@ describe("应用外壳", () => {
         await fireEvent.click(screen.getByRole("button", { name: "移除记录" }));
         expect(screen.queryByRole("button", { name: "克隆任务 1" })).toBeNull();
       }
-      const [first, reconnect, check] = mocks.openRemoteRepository.mock.calls;
+      const [first] = mocks.openRemoteRepository.mock.calls;
+      const [reconnect, check] = mocks.openRemoteRepository.mock.calls.slice(-2);
       expect(reconnect[1].checkPendingProvision).toBe(id);
       expect(reconnect[1].provision.credential).toBeUndefined();
-      expect(check[0]).toEqual(first[0]);
+      expect(check[0]).toEqual(reenabled ? { ...first[0], hostRevision: "b".repeat(64) } : first[0]);
       expect(check[1].checkPendingProvision).toBe(id);
       expect(check[1].provision.credential).toBeUndefined();
       expect(check[1].replacePendingProvision).toBeUndefined();

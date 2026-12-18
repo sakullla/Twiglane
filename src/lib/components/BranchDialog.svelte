@@ -863,11 +863,36 @@
     const prompt = prunePrompt;
     if (!prompt?.preview || prompt.preview.entries.length === 0 || blocked) return;
     const anchor = opened.summary.path;
-    const result = await write(() =>
-      api.worktreePrune(anchor, prompt.preview!.generation, nextId()),
+    const result = await write(
+      () => api.worktreePrune(anchor, prompt.preview!.generation, nextId()),
+      (failure) => failure.code === "stale",
     );
     if (opened.summary.path !== anchor) return;
-    if (!result) return;
+    if (!result) {
+      if (lastFailureCode === "stale") {
+        const nextGen = lastFailure?.generation;
+        if (nextGen !== undefined) onGeneration?.(nextGen);
+        prunePrompt = { loading: true, preview: prompt.preview, error: null };
+        try {
+          const refreshed = await withFreshGeneration(
+            nextGen !== undefined && nextGen > opened.generation ? { ...opened, generation: nextGen } : opened,
+            (generation) => api.worktreePrunePreview(anchor, generation, nextId()),
+          );
+          if (opened.summary.path !== anchor) return;
+          prunePrompt = {
+            loading: false,
+            preview: refreshed,
+            error: "仓库状态刚刚变化，已重新核对失效工作区，请确认后再清理。",
+          };
+        } catch (error) {
+          if (opened.summary.path !== anchor) return;
+          prunePrompt = { loading: false, preview: null, error: normalizeError(error).message };
+        }
+        return;
+      }
+      if (prunePrompt) prunePrompt = { ...prunePrompt, error: errorText ?? "清理失效工作区失败" };
+      return;
+    }
     prunePrompt = null;
     onNotice(result.note || `已清理 ${result.pruned.length} 条失效工作区记录。`);
     await loadBranches();
@@ -1203,8 +1228,15 @@
       api.createBranchFrom(currentRepo.summary.path, name, start, checkout, currentRepo.generation, nextId()),
     );
     if (opened.summary.path !== currentRepo.summary.path) return;
-    // 失败时表单和焦点都留着，让用户直接改名重试。
-    if (!result) return;
+    // 失败时表单和焦点都留着，让用户直接改名重试；若分支已创建但切换失败，同步刷新列表以显示新分支。
+    if (!result) {
+      if (checkout && (lastFailureCode === "local_changes" || lastFailureCode === "switch_failed" || lastFailure?.message.includes("已创建"))) {
+        const savedError = errorText;
+        await loadBranches();
+        if (opened.summary.path === currentRepo.summary.path && savedError) errorText = savedError;
+      }
+      return;
+    }
     applyBranches(result);
     void closeCreate();
     if (checkout) {
@@ -1617,7 +1649,7 @@
     let branchNote: string | null = null;
     let branchUnmerged = false;
     let deletedBranchState: BranchState | null = null;
-    let failure: { code: string; message: string } | null = null;
+    let failure: AppFailure | null = null;
     writing = true;
     localBusy = true;
     onBusy("branch");
@@ -1652,6 +1684,7 @@
       }
     } catch (error) {
       failure = normalizeError(error);
+      if (failure.generation !== undefined) onGeneration?.(failure.generation);
     } finally {
       writing = false;
       localBusy = false;

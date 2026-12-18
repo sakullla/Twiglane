@@ -7706,6 +7706,29 @@
     } catch (error) {
       const failure = normalizeError(error);
       if (worktreePrune?.mainPath !== current.mainPath) return;
+      if (failure.code === "stale") {
+        const nextGen = failure.generation ?? opened?.generation ?? 0;
+        if (failure.generation !== undefined && opened && normalizeRepoPath(opened.summary.path) === normalizeRepoPath(current.mainPath)) {
+          adoptGeneration(failure.generation);
+        }
+        const request = ++worktreePruneRequest;
+        worktreePrune = { ...current, loading: true, busy: false, error: null };
+        void loadPrunePreview(current.mainPath, nextGen).then((preview) => {
+          if (request === worktreePruneRequest && worktreePrune?.mainPath === current.mainPath) {
+            worktreePrune = {
+              ...worktreePrune,
+              loading: false,
+              preview,
+              error: "仓库状态刚刚变化，已重新核对失效工作区，请确认后再清理。",
+            };
+          }
+        }).catch((reloadError) => {
+          if (request === worktreePruneRequest && worktreePrune?.mainPath === current.mainPath) {
+            worktreePrune = { ...worktreePrune, loading: false, preview: null, error: normalizeError(reloadError).message };
+          }
+        });
+        return;
+      }
       worktreePrune = { ...current, busy: false, error: failure.message };
     }
   }
@@ -8793,7 +8816,7 @@
       });
       stopRepo = await listenEvent<RepoChanged>("repo-changed", (event) => {
         if (!opened || event.path !== opened.summary.path) return;
-        opened = { ...opened, generation: event.generation };
+        opened = { ...opened, generation: Math.max(opened.generation, event.generation) };
         degraded = degraded || event.degraded;
         void refresh();
       });
@@ -10778,6 +10801,7 @@
     returnFocus={taskReturnFocus}
     {nextId}
     onClose={closeTask}
+    onGeneration={adoptGeneration}
     onNotice={notice}
     onOpenSettings={() => openSettings("changeRequest")}
   />

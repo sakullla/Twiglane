@@ -419,17 +419,39 @@ pub async fn tag_fetch(
                 .collect(),
         };
         for args in batches {
-            let scheduled = remote_write_repo_env(
-                backend,
-                &root,
-                current,
-                internal_request_id(),
-                git.path.clone(),
-                args,
-                auth.clone(),
-            )
-            .await
-            .map_err(|error| if wrote { error.after_sync_effect(SyncEffect::Fetched) } else { error })?;
+            let scheduled = loop {
+                match remote_write_repo_env(
+                    backend,
+                    &root,
+                    current,
+                    internal_request_id(),
+                    git.path.clone(),
+                    args.clone(),
+                    auth.clone(),
+                )
+                .await
+                {
+                    Ok(done) => break done,
+                    // 多批拉取时前一批写入 refs/tags 可能触发监视器推进 generation；
+                    // 只要仍在本轮 sync 锁内且已写过前批，就跟进最新代次继续拉取剩余批次。
+                    Err(error) if wrote && error.code == "stale" => {
+                        let next_gen = error
+                            .generation
+                            .unwrap_or_else(|| backend.scheduler.current_generation(&key));
+                        if next_gen == current {
+                            return Err(error.after_sync_effect(SyncEffect::Fetched));
+                        }
+                        current = next_gen;
+                    }
+                    Err(error) => {
+                        return Err(if wrote {
+                            error.after_sync_effect(SyncEffect::Fetched)
+                        } else {
+                            error
+                        });
+                    }
+                }
+            };
             current = scheduled.generation;
             if scheduled.output.exit_code != 0 {
                 // 认证、网络、权限这类整体失败直接返回（HTTP(S) 认证失败带登录目标）；单项拒绝留到核对时报告。

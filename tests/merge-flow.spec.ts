@@ -420,4 +420,67 @@ describe("合并面板：冲突文件右键与完成页", () => {
     await fireEvent.click(gotoBtn);
     expect(onSquashDone2).toHaveBeenCalledTimes(1);
   });
+
+  it("opened.generation 领先于旧 session 时，右键整份采用使用最新代次，且 stale 不会永久卡死在旧代次", async () => {
+    mergeSession.mockResolvedValueOnce(session({ generation: 4, unresolved: 2, conflicts: twoConflicts().conflicts }));
+    // 模拟宿主代次升到 5 后首次重读失败，随后重试读到 5。
+    mergeSession
+      .mockRejectedValueOnce({ code: "stale", message: "过期", generation: 5 })
+      .mockResolvedValue(session({ generation: 5, unresolved: 2, conflicts: twoConflicts().conflicts }));
+    conflictView.mockImplementation(async (_repo: string, path: string, gen: number) => ({
+      ...viewOf(path, "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"),
+      generation: gen,
+    }));
+    resolveConflict
+      .mockRejectedValueOnce({ code: "stale", message: "仓库状态已变化", generation: 5 })
+      .mockResolvedValueOnce(session({ generation: 6, unresolved: 1, conflicts: [{ path: "src/a.txt", kind: "text", summary: "文本" }] }));
+
+    const baseProps = {
+      opened,
+      disabled: false,
+      nextId: () => 9,
+      onSnapshot: vi.fn(),
+      onGeneration: vi.fn(),
+      onFailure: vi.fn(),
+      onNotice: vi.fn(),
+      onOpenStash: vi.fn(),
+    };
+    const mounted = render(MergePanel, baseProps);
+    const row = await screen.findByRole("button", { name: "文本冲突 docs/b.md" });
+    await vi.waitFor(() => expect(conflictView).toHaveBeenCalledTimes(1));
+
+    // 宿主 generation 推进到 5，而首轮 resolveConflict 报 stale(generation=5)：
+    // 面板必须触发会话重读，且第二次点击带上最新 generation=5 成功写入。
+    await mounted.rerender({ ...baseProps, opened: { ...opened, generation: 5 } });
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledWith("/repo", "docs/b.md", "theirs", null, 5, 9));
+    expect(await screen.findByText(/仓库刚刚有变化，这次没有执行任何操作/)).toBeTruthy();
+
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(baseProps.onNotice).toHaveBeenCalledWith("docs/b.md 已标记为已解决。"));
+  });
+
+  it("整份采用写入成功后，跟随读取下一个冲突文件遇到 stale 自动重试，不误报「这次没有执行任何操作」", async () => {
+    mergeSession.mockResolvedValue(twoConflicts());
+    conflictView
+      .mockResolvedValueOnce(viewOf("src/a.txt", "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"))
+      .mockRejectedValueOnce({ code: "stale", message: "过期", generation: 6 })
+      .mockResolvedValueOnce({ ...viewOf("docs/b.md", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feature\n"), generation: 6 });
+    resolveConflict.mockResolvedValue(
+      session({ generation: 5, unresolved: 1, conflicts: [{ path: "docs/b.md", kind: "text", summary: "文本" }] }),
+    );
+
+    const props = renderPanel();
+    const row = await screen.findByRole("button", { name: "文本冲突 src/a.txt" });
+    await vi.waitFor(() => expect(conflictView).toHaveBeenCalledWith("/repo", "src/a.txt", 4, 9));
+
+    await fireEvent.contextMenu(row);
+    await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await vi.waitFor(() => expect(conflictView).toHaveBeenCalledWith("/repo", "docs/b.md", 6, 9));
+    await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith("src/a.txt 已标记为已解决，已打开下一个冲突文件。"));
+    expect(screen.queryByText(/这次没有执行任何操作/)).toBeNull();
+  });
 });

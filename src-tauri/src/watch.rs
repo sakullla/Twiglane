@@ -6,17 +6,27 @@ use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::Notify;
 
 use crate::error::AppError;
 
 pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatchMsg {
-    /// 一条需要处理的变化；`remote_refs` 表示它的全部路径都落在远程跟踪引用（或其 reflog、内部噪声）上。
-    Event { remote_refs: bool, at: Instant },
-    Error,
+#[derive(Debug)]
+struct WatchShared {
+    batch: BatchState,
+    clock: DebounceClock,
+    error_pending: bool,
+}
+
+impl WatchShared {
+    fn new() -> Self {
+        Self {
+            batch: BatchState::default(),
+            clock: DebounceClock::new(WATCH_DEBOUNCE),
+            error_pending: false,
+        }
+    }
 }
 
 /// 一次去抖窗口内合并的变化。
@@ -134,7 +144,15 @@ fn is_noise_path(root: &Path, path: &Path) -> bool {
     match parts.next() {
         // `.git` 目录自身的时间戳变化不说明内容；真正的变化有各自文件的事件。
         None => true,
-        Some(name) if name == "objects" || name == "lfs" || name == "FETCH_HEAD" => true,
+        Some(name)
+            if name == "objects"
+                || name == "lfs"
+                || name == "FETCH_HEAD"
+                || name == "gc.pid"
+                || name == "gc.log" =>
+        {
+            true
+        }
         Some(_) => path.extension() == Some(OsStr::new("lock")),
     }
 }
@@ -208,30 +226,34 @@ impl WatchHub {
         if !path.is_dir() {
             return Err(AppError::new("watch_path", "无法监听该目录。"));
         }
-        let (tx, mut rx) = mpsc::channel(32);
-        let tx_events = tx.clone();
-        let root = path.clone();
-        // 队列满丢掉的事件可能是任何路径：之后发出的这一窗口不能再按「只有远程引用」处理。
-        let lost = Arc::new(AtomicBool::new(false));
-        let lost_events = Arc::clone(&lost);
+        let root = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        // 直接在共享窗口内合并事件并用 Notify 唤醒，避免固定容量通道在批量更新（如后台 fetch
+        // 或 Windows 突发通知）时溢出而丢失 remote_refs_only 判定或误报永久降级。
+        let shared = Arc::new(Mutex::new(WatchShared::new()));
+        let notify = Arc::new(Notify::new());
+        let shared_events = Arc::clone(&shared);
+        let notify_events = Arc::clone(&notify);
         let mut watcher =
             notify::recommended_watcher(move |result: Result<notify::Event, notify::Error>| {
-                let message = match &result {
+                match &result {
                     Ok(event) if is_ignored(&root, event) => return,
-                    Ok(event) => WatchMsg::Event {
-                        remote_refs: touches_only_remote_refs(&root, event),
-                        at: Instant::now(),
-                    },
-                    Err(_) => WatchMsg::Error,
-                };
-                match tx_events.try_send(message) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        lost_events.store(true, Ordering::SeqCst);
-                        let _ = tx_events.try_send(WatchMsg::Error);
+                    Ok(event) => {
+                        let now = Instant::now();
+                        let remote_refs = touches_only_remote_refs(&root, event);
+                        let mut state = shared_events
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        state.batch.record(remote_refs, now);
+                        state.clock.touch(now);
                     }
-                    Err(TrySendError::Closed(_)) => {}
+                    Err(_) => {
+                        let mut state = shared_events
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        state.error_pending = true;
+                    }
                 }
+                notify_events.notify_one();
             })
             .map_err(|_| AppError::new("watch_unavailable", "文件监听不可用。"))?;
         watcher
@@ -241,32 +263,50 @@ impl WatchHub {
         let degraded = on_degraded;
         let quiet = on_quiet;
         let handle = tokio::spawn(async move {
-            let mut clock = DebounceClock::new(WATCH_DEBOUNCE);
-            let mut batch = BatchState::default();
             loop {
-                if let Some(deadline) = clock.deadline() {
+                let (has_error, deadline) = {
+                    let mut state = shared
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let has_error = std::mem::take(&mut state.error_pending);
+                    let deadline = state.clock.deadline();
+                    (has_error, deadline)
+                };
+                if has_error && !announced.swap(true, Ordering::SeqCst) {
+                    degraded();
+                }
+                if let Some(deadline) = deadline {
                     let wait = deadline.saturating_duration_since(Instant::now());
                     tokio::select! {
-                        message = rx.recv() => {
-                            if !handle_message(message, &mut clock, &mut batch, &announced, &degraded) {
-                                break;
-                            }
-                        }
+                        _ = notify.notified() => {}
                         _ = tokio::time::sleep(wait) => {
-                            if clock.poll(Instant::now()) {
+                            let window = {
                                 let now = Instant::now();
-                                let window = batch
-                                    .take(lost.swap(false, Ordering::SeqCst))
-                                    .unwrap_or(ChangeBatch { remote_refs_only: false, first: now, last: now });
+                                let mut state = shared
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if state.clock.poll(now) {
+                                    Some(
+                                        state
+                                            .batch
+                                            .take(false)
+                                            .unwrap_or(ChangeBatch {
+                                                remote_refs_only: false,
+                                                first: now,
+                                                last: now,
+                                            }),
+                                    )
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(window) = window {
                                 quiet(window);
                             }
                         }
                     }
                 } else {
-                    let message = rx.recv().await;
-                    if !handle_message(message, &mut clock, &mut batch, &announced, &degraded) {
-                        break;
-                    }
+                    notify.notified().await;
                 }
             }
         });
@@ -285,28 +325,6 @@ impl Default for WatchHub {
     }
 }
 
-fn handle_message(
-    message: Option<WatchMsg>,
-    clock: &mut DebounceClock,
-    batch: &mut BatchState,
-    announced: &AtomicBool,
-    degraded: &Arc<dyn Fn() + Send + Sync>,
-) -> bool {
-    match message {
-        Some(WatchMsg::Event { remote_refs, at }) => {
-            batch.record(remote_refs, at);
-            clock.touch(Instant::now());
-            true
-        }
-        Some(WatchMsg::Error) => {
-            if !announced.swap(true, Ordering::SeqCst) {
-                degraded();
-            }
-            true
-        }
-        None => false,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -344,6 +362,8 @@ mod tests {
             ".git/HEAD.lock",
             ".git/packed-refs.lock",
             ".git/gc.pid.lock",
+            ".git/gc.pid",
+            ".git/gc.log",
             ".git/refs/heads/main.lock",
             ".git/logs/HEAD.lock",
             ".git/FETCH_HEAD",

@@ -1947,4 +1947,37 @@ describe("R1 基于标签新建分支 / 工作区", () => {
     await waitFor(() => expect(document.querySelector("[data-branch-create]")).toBeTruthy());
     expect(document.querySelector(".branch-base")?.textContent).toContain("标签 v1.2.0");
   });
+
+  it("创建分支成功但切换失败时刷新列表显示新分支，同时保留失败说明", async () => {
+    branchState
+      .mockResolvedValueOnce({
+        generation: 4,
+        branches: [
+          { name: "feature/ui", remote: false, current: true, upstream: null, worktree: null },
+          { name: "main", remote: false, current: false, upstream: null, worktree: null },
+        ],
+        snapshot: opened.snapshot,
+      })
+      .mockResolvedValueOnce({
+        generation: 5,
+        branches: [
+          { name: "feature/ui", remote: false, current: true, upstream: null, worktree: null },
+          { name: "feature/login", remote: false, current: false, upstream: null, worktree: null },
+          { name: "main", remote: false, current: false, upstream: null, worktree: null },
+        ],
+        snapshot: { ...opened.snapshot, generation: 5 },
+      });
+    createBranchFrom.mockRejectedValueOnce({
+      code: "local_changes",
+      message: "分支 feature/login 已创建，但没有切换过去：工作区有未提交修改。",
+      generation: 5,
+    });
+    const base = props();
+    render(BranchDialog, { props: { ...base, startCreating: true } });
+    await waitFor(() => expect(document.querySelector("[data-branch-create]")).toBeTruthy());
+    await fireEvent.input(screen.getByLabelText("新建分支"), { target: { value: "feature/login" } });
+    await fireEvent.submit(document.querySelector<HTMLFormElement>("[data-branch-create]")!);
+    await waitFor(() => expect(branchState).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/分支 feature\/login 已创建，但没有切换过去/)).toBeTruthy();
+  });
 });

@@ -284,9 +284,10 @@ pub async fn conflict_view(
             "当前不是可继续的合并、变基、拣选或未合并文件，不能逐个处理冲突。",
         ));
     }
+    let key = git_index_path(&relative_path);
     let (generation, stages) =
         read_stages(backend, &root, &git.path, generation, internal_request_id()).await?;
-    let Some(entry) = stages.get(relative) else {
+    let Some(entry) = stages.get(&key) else {
         return Err(AppError::new(
             "conflict_resolved",
             "这个文件已经不在冲突列表中，未读取为可编辑的合并结果。",
@@ -294,21 +295,23 @@ pub async fn conflict_view(
         .with_generation(generation));
     };
     let limit = capture_limit(backend);
-    let ours = read_blob(
+    let ours = read_side_blob(
         backend,
         &root,
         &git.path,
         entry.ours.as_deref(),
+        &entry.ours_mode,
         generation,
         internal_request_id(),
         limit,
     )
     .await?;
-    let theirs = read_blob(
+    let theirs = read_side_blob(
         backend,
         &root,
         &git.path,
         entry.theirs.as_deref(),
+        &entry.theirs_mode,
         ours.0,
         internal_request_id(),
         limit,
@@ -316,7 +319,7 @@ pub async fn conflict_view(
     .await?;
     let result = read_worktree_side(&root, &relative_path, limit)?;
     Ok(view_from(
-        relative, entry, &ours.1, &theirs.1, &result, theirs.0,
+        &key, entry, &ours.1, &theirs.1, &result, theirs.0,
     ))
 }
 
@@ -357,16 +360,18 @@ pub async fn resolve_conflict(
     )
     .await)?;
     if was_squash && session.operation == "none" {
-        if let Ok((_, msg)) = read_named_file(
-            backend,
-            &root,
-            &git.path,
-            "SQUASH_MSG",
-            session.generation,
-            internal_request_id(),
-        )
-        .await
-        {
+        if let Ok((gen, msg)) = settle_read!(backend, &root, session.generation, |current| {
+            read_named_file(
+                backend,
+                &root,
+                &git.path,
+                "SQUASH_MSG",
+                current,
+                internal_request_id(),
+            )
+            .await
+        }) {
+            session.generation = session.generation.max(gen);
             if !msg.trim().is_empty() {
                 session.squash_message = Some(msg);
             }
@@ -1386,8 +1391,8 @@ async fn resolve_in_guard(
         ));
     }
     let stages = stages_in_guard(guard, git, root).await?;
-    let key = relative.to_string_lossy();
-    let Some(entry) = stages.get(key.as_ref()) else {
+    let key = git_index_path(relative);
+    let Some(entry) = stages.get(&key) else {
         return Err(AppError::new(
             "conflict_resolved",
             "这个文件已经不在冲突列表中，未再次写入。",
@@ -1441,6 +1446,12 @@ async fn apply_choice(
                     "修改/删除冲突不能按文本结果写回。请选择保留的一侧。",
                 ));
             }
+            if entry.ours_mode == "160000" || entry.theirs_mode == "160000" {
+                return Err(AppError::new(
+                    "resolve_binary",
+                    "子模块或非文本冲突不能按编辑文本写回，未修改这个文件。",
+                ));
+            }
             let ours = blob_in_guard(guard, git, root, entry.ours.as_deref(), limit).await?;
             let theirs = blob_in_guard(guard, git, root, entry.theirs.as_deref(), limit).await?;
             if side_blocks_text(&ours) || side_blocks_text(&theirs) {
@@ -1462,7 +1473,15 @@ async fn apply_choice(
             if sequencer {
                 add_path(guard, git, root, relative).await
             } else {
-                stage_unmerged_worktree(guard, git, root, relative, &resolution_mode(entry)).await
+                stage_unmerged_worktree(
+                    guard,
+                    git,
+                    root,
+                    relative,
+                    &resolution_mode(entry),
+                    entry_oid_width(entry),
+                )
+                .await
             }
         }
         "ours" | "theirs" => {
@@ -1513,7 +1532,16 @@ async fn apply_choice(
                 if output.exit_code != 0 {
                     return Err(git_failure("resolve_failed", &output, "没有取回所选版本。"));
                 }
-                replace_unmerged_entry(guard, git, root, relative, Some(oid), selected.1).await
+                replace_unmerged_entry(
+                    guard,
+                    git,
+                    root,
+                    relative,
+                    Some(oid),
+                    selected.1,
+                    entry_oid_width(entry),
+                )
+                .await
             }
         }
         "delete" => {
@@ -1537,7 +1565,16 @@ async fn apply_choice(
                 Ok(())
             } else {
                 remove_worktree_file(root, relative)?;
-                replace_unmerged_entry(guard, git, root, relative, None, "100644").await
+                replace_unmerged_entry(
+                    guard,
+                    git,
+                    root,
+                    relative,
+                    None,
+                    "100644",
+                    entry_oid_width(entry),
+                )
+                .await
             }
         }
         _ => Err(AppError::new(
@@ -1562,12 +1599,35 @@ fn resolution_mode(entry: &Stages) -> String {
     }
 }
 
+fn git_index_path(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn entry_oid_width(entry: &Stages) -> usize {
+    entry
+        .ours
+        .as_deref()
+        .or(entry.theirs.as_deref())
+        .or(entry.base.as_deref())
+        .map(str::len)
+        .filter(|&len| len == 40 || len == 64)
+        .unwrap_or(40)
+}
+
 async fn stage_unmerged_worktree(
     guard: &mut WriteGuard<'_, RealRunner>,
     git: &Path,
     root: &Path,
     relative: &Path,
     mode: &str,
+    oid_width: usize,
 ) -> Result<(), AppError> {
     let output = run_spec(guard, hash_object_command(git, root, relative), true, false).await?;
     if output.exit_code != 0 {
@@ -1586,7 +1646,7 @@ async fn stage_unmerged_worktree(
             "无法核对写入后的文件内容，未把它标记为已解决。",
         ));
     }
-    replace_unmerged_entry(guard, git, root, relative, Some(&oid), mode).await
+    replace_unmerged_entry(guard, git, root, relative, Some(&oid), mode, oid_width).await
 }
 
 async fn replace_unmerged_entry(
@@ -1596,9 +1656,10 @@ async fn replace_unmerged_entry(
     relative: &Path,
     oid: Option<&str>,
     mode: &str,
+    oid_width: usize,
 ) -> Result<(), AppError> {
-    let path = relative.to_string_lossy();
-    let bytes = index_resolution_bytes(&path, oid, mode)?;
+    let path = git_index_path(relative);
+    let bytes = index_resolution_bytes(&path, oid, mode, oid_width)?;
     let (program, args) = update_index_info_command(git, root);
     let output = guard
         .run(CommandSpec {
@@ -1620,7 +1681,29 @@ async fn replace_unmerged_entry(
     Ok(())
 }
 
-fn index_resolution_bytes(path: &str, oid: Option<&str>, mode: &str) -> Result<Vec<u8>, AppError> {
+fn quote_index_info_path(path: &str) -> String {
+    if !path.starts_with('"') {
+        return path.to_string();
+    }
+    let mut quoted = String::with_capacity(path.len() + 4);
+    quoted.push('"');
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn index_resolution_bytes(
+    path: &str,
+    oid: Option<&str>,
+    mode: &str,
+    oid_width: usize,
+) -> Result<Vec<u8>, AppError> {
     if path.contains(['\t', '\n', '\0']) || path.is_empty() {
         return Err(AppError::new(
             "invalid_path",
@@ -1635,14 +1718,15 @@ fn index_resolution_bytes(path: &str, oid: Option<&str>, mode: &str) -> Result<V
             ));
         }
     }
-    let width = oid.map(|item| item.len()).unwrap_or(40);
+    let width = oid.map(|item| item.len()).unwrap_or(oid_width);
     let zero = "0".repeat(width);
+    let formatted_path = quote_index_info_path(path);
     let mut body = String::new();
     for stage in ["1", "2", "3"] {
-        body.push_str(&format!("0 {zero} {stage}\t{path}\n"));
+        body.push_str(&format!("0 {zero} {stage}\t{formatted_path}\n"));
     }
     if let Some(oid) = oid {
-        body.push_str(&format!("{mode} {oid} 0\t{path}\n"));
+        body.push_str(&format!("{mode} {oid} 0\t{formatted_path}\n"));
     }
     Ok(body.into_bytes())
 }
@@ -4677,6 +4761,30 @@ async fn stages_in_guard(
     parse_stages(&output.stdout)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn read_side_blob(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    oid: Option<&str>,
+    mode: &str,
+    generation: u64,
+    request_id: u64,
+    limit: usize,
+) -> Result<(u64, SideBytes), AppError> {
+    if oid.is_some() && mode == "160000" {
+        return Ok((
+            generation,
+            SideBytes {
+                present: true,
+                truncated: false,
+                bytes: vec![0],
+            },
+        ));
+    }
+    read_blob(backend, root, git, oid, generation, request_id, limit).await
+}
+
 async fn read_blob(
     backend: &Backend,
     root: &Path,
@@ -4769,17 +4877,23 @@ async fn blob_in_guard(
 
 fn read_worktree_side(root: &Path, relative: &Path, limit: usize) -> Result<SideBytes, AppError> {
     let target = root.join(relative);
-    if !target.exists() {
-        return Ok(SideBytes {
-            present: false,
-            truncated: false,
-            bytes: Vec::new(),
-        });
-    }
-    if target
-        .symlink_metadata()
-        .is_ok_and(|meta| meta.file_type().is_symlink())
-    {
+    let meta = match target.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SideBytes {
+                present: false,
+                truncated: false,
+                bytes: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Err(AppError::new(
+                "conflict_read",
+                "无法读取当前合并结果，未修改仓库。",
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || meta.is_dir() {
         return Ok(SideBytes {
             present: true,
             truncated: false,
@@ -10623,5 +10737,32 @@ mod tests {
         assert_eq!(resolved.unresolved, 0);
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "merged-content\n");
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), main_head);
+    }
+
+    #[test]
+    fn resolve_helpers_normalize_paths_quote_index_info_and_handle_special_worktree_entries() {
+        assert_eq!(git_index_path(Path::new("./dir/sub/file.go")), "dir/sub/file.go");
+        let quoted = String::from_utf8(
+            index_resolution_bytes("\"quoted\".txt", None, "100644", 64).unwrap(),
+        )
+        .unwrap();
+        let zero64 = "0".repeat(64);
+        assert!(quoted.contains(&format!("0 {zero64} 2\t\"\\\"quoted\\\".txt\"\n")));
+
+        let fixture = crate::test_support::git_fixture("worktree-side-special");
+        let dir = fixture.path().join("submod_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let side = read_worktree_side(fixture.path(), Path::new("submod_dir"), 1024).unwrap();
+        assert!(side.present);
+        assert!(side_blocks_text(&side));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing-target", fixture.path().join("broken_link")).unwrap();
+            let link_side =
+                read_worktree_side(fixture.path(), Path::new("broken_link"), 1024).unwrap();
+            assert!(link_side.present);
+            assert!(side_blocks_text(&link_side));
+        }
     }
 }

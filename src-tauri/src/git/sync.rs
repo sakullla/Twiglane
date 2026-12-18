@@ -409,7 +409,7 @@ pub async fn add_remote(
         backend,
         &root,
         generation,
-        request_id.wrapping_add(1),
+        internal_request_id(),
         program,
         args,
     )
@@ -453,7 +453,7 @@ pub async fn set_remote_url(
         backend,
         &root,
         generation,
-        request_id.wrapping_add(1),
+        internal_request_id(),
         program,
         args,
     )
@@ -498,7 +498,7 @@ pub async fn rename_remote(
         return Err(AppError::new("remote_exists", "已有同名远程，未重命名。").with_generation(generation));
     }
     let (program, args) = remote_rename_command(&git.path, &root, old, new);
-    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    let scheduled = write_repo(backend, &root, generation, internal_request_id(), program, args).await?;
     if scheduled.output.exit_code != 0 {
         return Err(finish_remote("remote_failed", &scheduled, "没有重命名远程。"));
     }
@@ -570,7 +570,7 @@ pub async fn remove_remote(
         .with_generation(generation));
     }
     let (program, args) = remote_remove_command(&git.path, &root, name);
-    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    let scheduled = write_repo(backend, &root, generation, internal_request_id(), program, args).await?;
     if scheduled.output.exit_code != 0 {
         return Err(finish_remote("remote_failed", &scheduled, "没有删除远程。"));
     }
@@ -609,7 +609,7 @@ pub async fn set_remote_push_url(
         Some(url) => remote_set_push_url_command(&git.path, &root, name, url),
         None => remote_unset_push_url_command(&git.path, &root, name),
     };
-    let scheduled = write_repo(backend, &root, generation, request_id.wrapping_add(1), program, args).await?;
+    let scheduled = write_repo(backend, &root, generation, internal_request_id(), program, args).await?;
     // `config --unset-all` 在没有这项配置时以 5 退出：本来就没有推送地址，等同于已清除。
     let cleared_already = url.is_none() && scheduled.output.exit_code == 5;
     if scheduled.output.exit_code != 0 && !cleared_already {
@@ -969,7 +969,7 @@ async fn pull_fast_forward_at(
         )
         .with_generation(before.generation));
     }
-    let initial_fetch = fetch_evidence(backend, &root, &git.path, before.generation).await;
+    let initial_fetch = fetch_evidence(backend, &root, &git.path, before.generation, false).await;
     let (program, args) = pull_ff_command(&git.path, &root);
     let scheduled = remote_write_repo_env(
         backend,
@@ -988,7 +988,7 @@ async fn pull_fast_forward_at(
             "拉取没有完成，工作区保持原样。",
         );
         let current = backend.scheduler.current_generation(&key);
-        let final_fetch = fetch_evidence(backend, &root, &git.path, current).await;
+        let final_fetch = fetch_evidence(backend, &root, &git.path, current, true).await;
         let effect = initial_fetch.changed_from(&final_fetch);
         // Divergence also proves that Git reached integration after fetching.
         return Err(match effect {
@@ -1038,21 +1038,39 @@ impl FetchEvidence {
     }
 }
 
-async fn fetch_evidence(backend: &Backend, root: &Path, git: &Path, generation: u64) -> FetchEvidence {
-    let (program, args) = crate::git::command::fetch_refs_evidence_command(git, root);
-    let refs = read_repo(backend, root, generation, internal_request_id(), program, args)
-        .await
-        .ok()
-        .filter(|read| read.output.exit_code == 0 && !read.output.stdout_truncated)
-        .map(|read| read.output.stdout);
-    let (program, args) = crate::git::command::git_path_command(git, root, "FETCH_HEAD");
-    let path = read_repo(backend, root, generation, internal_request_id(), program, args)
-        .await
-        .ok()
-        .filter(|read| read.output.exit_code == 0 && !read.output.stdout_truncated)
-        .and_then(|read| String::from_utf8(read.output.stdout).ok())
-        .map(|path| path.trim_end_matches(['\r', '\n']).to_owned())
-        .filter(|path| !path.is_empty());
+async fn fetch_evidence(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    generation: u64,
+    settle: bool,
+) -> FetchEvidence {
+    let refs = if settle {
+        settle_read!(backend, root, generation, |current| {
+            let (program, args) = crate::git::command::fetch_refs_evidence_command(git, root);
+            read_repo(backend, root, current, internal_request_id(), program, args).await
+        })
+    } else {
+        let (program, args) = crate::git::command::fetch_refs_evidence_command(git, root);
+        read_repo(backend, root, generation, internal_request_id(), program, args).await
+    }
+    .ok()
+    .filter(|read| read.output.exit_code == 0 && !read.output.stdout_truncated)
+    .map(|read| read.output.stdout);
+    let path = if settle {
+        settle_read!(backend, root, generation, |current| {
+            let (program, args) = crate::git::command::git_path_command(git, root, "FETCH_HEAD");
+            read_repo(backend, root, current, internal_request_id(), program, args).await
+        })
+    } else {
+        let (program, args) = crate::git::command::git_path_command(git, root, "FETCH_HEAD");
+        read_repo(backend, root, generation, internal_request_id(), program, args).await
+    }
+    .ok()
+    .filter(|read| read.output.exit_code == 0 && !read.output.stdout_truncated)
+    .and_then(|read| String::from_utf8(read.output.stdout).ok())
+    .map(|path| path.trim_end_matches(['\r', '\n']).to_owned())
+    .filter(|path| !path.is_empty());
     let head = match path {
         Some(path) => fetch_head_evidence(&root.join(path)).await,
         None => None,
@@ -1165,15 +1183,36 @@ pub async fn associate_upstream(
     let (program, args) = set_upstream_to_command(&git.path, &root, &upstream, &branch);
     let after_fetch = |error: AppError| error.after_sync_effect(SyncEffect::Fetched);
     reject_force(&args).map_err(after_fetch)?;
-    let scheduled = write_repo(
-        backend,
-        &root,
-        fetched.generation,
-        internal_request_id(),
-        program,
-        args,
-    )
-    .await.map_err(after_fetch)?;
+    // fetch 写入的远程引用可能在 300ms 去抖后推进一次 generation；在确认当前分支未变后重试写上游。
+    let mut target_gen = fetched.generation;
+    let scheduled = loop {
+        match write_repo(
+            backend,
+            &root,
+            target_gen,
+            internal_request_id(),
+            program.clone(),
+            args.clone(),
+        )
+        .await
+        {
+            Ok(done) => break done,
+            Err(error) if error.code == "stale" => {
+                let checked = settle_read!(backend, &root, error.generation.unwrap_or(target_gen), |current| {
+                    snapshot_at(backend, &root, current, internal_request_id()).await
+                })
+                .map_err(after_fetch)?;
+                if checked.branch.detached
+                    || checked.branch.name.as_deref() != Some(branch.as_str())
+                    || checked.generation == target_gen
+                {
+                    return Err(after_fetch(error.with_generation(checked.generation)));
+                }
+                target_gen = checked.generation;
+            }
+            Err(error) => return Err(after_fetch(error)),
+        }
+    };
     if scheduled.output.exit_code != 0 {
         let text = output_text(&scheduled.output);
         if upstream_ref_missing(&text) {
@@ -1422,7 +1461,7 @@ pub async fn commit_and_push_with_options(
     let _guard = backend.actions.enter(action_key("sync", &key))?;
     let commit =
         commit_index_with_options(backend, path, message, options, generation, request_id).await?;
-    match push_after_commit(backend, &root, commit.generation).await {
+    match push_after_commit(backend, &root, &commit.oid, &commit.branch, commit.generation).await {
         Ok(snapshot) => Ok(CommitPushReport {
             summary: format!(
                 "已在 {} 创建本地提交 {}。推送已完成。",
@@ -1541,60 +1580,107 @@ pub async fn create_branch_from(
 ) -> Result<BranchState, AppError> {
     let root = repo_root(path)?;
     validate_branch_input(name)?;
-    let created = {
-        let _guard = backend
-            .actions
-            .enter(action_key("branch", &repo_key(&root)))?;
-        let git = require_git(backend).await?;
-        ensure_branch_format(backend, &root, &git.path, name, generation, request_id).await?;
-        let current = load_branch_state(backend, &root, generation, internal_request_id()).await?;
-        if current
-            .branches
-            .iter()
-            .any(|branch| !branch.remote && branch.name == name)
-        {
-            return Err(duplicate_branch().with_generation(current.generation));
-        }
-        let start = validate_start_point(&current, start)?;
-        let (program, args) = create_branch_at_command(&git.path, &root, name, &start);
-        let scheduled = write_repo(
-            backend,
-            &root,
-            current.generation,
-            internal_request_id(),
+    let _guard = backend
+        .actions
+        .enter(action_key("branch", &repo_key(&root)))?;
+    let git = require_git(backend).await?;
+    ensure_branch_format(backend, &root, &git.path, name, generation, request_id).await?;
+    let current = load_branch_state(backend, &root, generation, internal_request_id()).await?;
+    if current
+        .branches
+        .iter()
+        .any(|branch| !branch.remote && branch.name == name)
+    {
+        return Err(duplicate_branch().with_generation(current.generation));
+    }
+    let start = validate_start_point(&current, start)?;
+    // 在同一把写锁内连续执行「创建分支 → 可选切换」，避免创建分支写入 ref 后被文件监视器
+    // 推高 generation，导致紧随其后的 switch_branch 误报 stale 而停在「已创建但未切换」。
+    let mut write_guard = backend
+        .scheduler
+        .lock_write(&repo_key(&root), internal_request_id(), current.generation)
+        .await
+        .map_err(|error| attach_generation(backend, &root, remote_timeout(error)))?;
+
+    let (program, args) = create_branch_at_command(&git.path, &root, name, &start);
+    let create_output = match write_guard
+        .run(CommandSpec {
             program,
             args,
-        )
-        .await?;
-        if scheduled.output.exit_code != 0 {
-            let text = output_text(&scheduled.output);
-            if text.to_ascii_lowercase().contains("already exists") || text.contains("已经存在")
-            {
-                return Err(duplicate_branch().with_generation(scheduled.generation));
-            }
-            return Err(finish_remote("branch_failed", &scheduled, "没有创建分支。"));
+            stdin: None,
+            truncate_stdout: false,
+            output_limit: None,
+            writes: true,
+        })
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            let next_generation = write_guard.finish();
+            return Err(remote_timeout(error).with_generation(next_generation));
         }
-        settle_read!(backend, &root, scheduled.generation, |current| {
-            load_branch_state(backend, &root, current, internal_request_id()).await
-        })?
     };
-    if !checkout {
-        return Ok(created);
+    if create_output.exit_code != 0 {
+        let next_generation = write_guard.finish();
+        let text = output_text(&create_output);
+        if text.to_ascii_lowercase().contains("already exists") || text.contains("已经存在") {
+            return Err(duplicate_branch().with_generation(next_generation));
+        }
+        return Err(finish_remote(
+            "branch_failed",
+            &ScheduledOutput {
+                output: create_output,
+                generation: next_generation,
+            },
+            "没有创建分支。",
+        ));
     }
-    switch_branch(
-        backend,
-        path,
-        name,
-        created.generation,
-        internal_request_id(),
-    )
-    .await
-    .map_err(|error| {
-        AppError::new(
-            error.code,
-            format!("分支 {name} 已创建，但没有切换过去：{}", error.message),
-        )
-        .with_generation(error.generation.unwrap_or(created.generation))
+
+    if checkout {
+        let (switch_program, switch_args) = switch_command(&git.path, &root, name);
+        match write_guard
+            .run(CommandSpec {
+                program: switch_program,
+                args: switch_args,
+                stdin: None,
+                truncate_stdout: false,
+                output_limit: None,
+                writes: true,
+            })
+            .await
+        {
+            Ok(output) if output.exit_code == 0 => {}
+            Ok(output) => {
+                let next_generation = write_guard.finish();
+                let error = finish_remote(
+                    "switch_failed",
+                    &ScheduledOutput {
+                        output,
+                        generation: next_generation,
+                    },
+                    "没有切换分支，工作区保持原样。",
+                );
+                return Err(AppError::new(
+                    error.code,
+                    format!("分支 {name} 已创建，但没有切换过去：{}", error.message),
+                )
+                .with_generation(error.generation.unwrap_or(next_generation)));
+            }
+            Err(error) => {
+                let next_generation = write_guard.finish();
+                let error = remote_timeout(error);
+                return Err(AppError::new(
+                    error.code,
+                    format!("分支 {name} 已创建，但没有切换过去：{}", error.message),
+                )
+                .with_generation(next_generation));
+            }
+        }
+    }
+
+    let next_generation = write_guard.finish();
+    settle_read!(backend, &root, next_generation, |current| {
+        load_branch_state(backend, &root, current, internal_request_id()).await
     })
 }
 
@@ -2570,13 +2656,42 @@ pub async fn delete_remote_branch(
 async fn push_after_commit(
     backend: &Backend,
     root: &Path,
+    expected_oid: &str,
+    expected_branch: &str,
     generation: u64,
 ) -> Result<StatusSnapshot, AppError> {
-    let before = snapshot_at(backend, root, generation, internal_request_id()).await?;
-    if before.branch.upstream.is_some() {
-        return push_with_upstream(backend, root, before.generation, internal_request_id(), Vec::new()).await;
+    // 刚提交完写入的 ref/index 可能在 300ms 去抖后触发监视器推进 generation；
+    // 只要核对当前 HEAD 与分支仍与刚创建的提交一致，就可以按最新代次继续推送。
+    let mut current_gen = generation;
+    for attempt in 0..=2 {
+        let before = settle_read!(backend, root, current_gen, |gen| {
+            snapshot_at(backend, root, gen, internal_request_id()).await
+        })?;
+        if before.branch.detached
+            || before.branch.name.as_deref() != Some(expected_branch)
+            || before.branch.head_oid.as_deref() != Some(expected_oid)
+        {
+            return Err(AppError::new(
+                "stale",
+                "提交后分支位置已变化，已停止自动推送，请确认后再手动推送。",
+            )
+            .with_generation(before.generation));
+        }
+        let result = if before.branch.upstream.is_some() {
+            push_with_upstream(backend, root, before.generation, internal_request_id(), Vec::new()).await
+        } else {
+            publish_to(backend, root, "", before.generation, internal_request_id(), Vec::new()).await
+        };
+        match result {
+            Err(error) if error.code == "stale" && error.sync_effect.is_none() && attempt < 2 => {
+                current_gen = error.generation.unwrap_or_else(|| {
+                    backend.scheduler.current_generation(&repo_key(root))
+                });
+            }
+            other => return other,
+        }
     }
-    publish_to(backend, root, "", before.generation, internal_request_id(), Vec::new()).await
+    unreachable!()
 }
 
 async fn push_with_upstream(
@@ -6035,6 +6150,62 @@ mod tests {
                 || protected.message.contains("linked")
         );
         assert!(git_text(&work, &["branch", "--list"]).contains("occupied"));
+    }
+
+    #[tokio::test]
+    async fn create_branch_from_creates_and_switches_atomically_and_reports_dirty_switch_failure() {
+        let fixture = crate::test_support::git_fixture("create-branch-from");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+
+        // 在同一把写锁内创建并切换到含斜杠的新分支，只推进一个 generation。
+        let switched = create_branch_from(
+            &backend,
+            &opened.summary.path,
+            "feature/login",
+            "main",
+            true,
+            opened.generation,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.generation, opened.generation + 1);
+        assert_eq!(
+            switched.snapshot.branch.name.as_deref(),
+            Some("feature/login")
+        );
+        assert_eq!(
+            git_text(&work, &["branch", "--show-current"]),
+            "feature/login"
+        );
+
+        // 在 feature/login 上提交 file.txt 改动后再脏改工作区，从不同起点 main 创建并切换时应保留分支并报 local_changes。
+        fs::write(work.join("file.txt"), "login version\n").unwrap();
+        git(&work, &["commit", "-am", "login commit"]);
+        fs::write(work.join("file.txt"), "uncommitted edit\n").unwrap();
+        let gen = backend.scheduler.bump_generation(&repo_key(&work));
+        let blocked = create_branch_from(
+            &backend,
+            &opened.summary.path,
+            "hotfix/other",
+            "main",
+            true,
+            gen,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.code, "local_changes");
+        assert!(blocked
+            .message
+            .contains("分支 hotfix/other 已创建，但没有切换过去"));
+        assert!(git_text(&work, &["branch", "--list"]).contains("hotfix/other"));
+        assert_eq!(
+            git_text(&work, &["branch", "--show-current"]),
+            "feature/login"
+        );
     }
 
     #[tokio::test]

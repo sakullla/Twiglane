@@ -41,12 +41,13 @@
     /** 关闭后焦点去处：由外壳在打开前记下。 */
     returnFocus?: HTMLElement | null;
     onClose: () => void;
+    onGeneration?: (generation: number) => void;
     onNotice?: (message: string) => void;
     /** 打开设置里的「合并请求」分区（管理记住的 GitLab 实例）。 */
     onOpenSettings?: () => void;
   }
 
-  let { opened, nextId, returnFocus = null, onClose, onNotice, onOpenSettings }: Props = $props();
+  let { opened, nextId, returnFocus = null, onClose, onGeneration, onNotice, onOpenSettings }: Props = $props();
 
   type Phase =
     | { kind: "preparing" }
@@ -243,13 +244,43 @@
     }
   }
 
+  function currentGeneration(request: ChangeRequestPrepare): number {
+    return Math.max(opened.generation, request.generation);
+  }
+
+  function adoptPreparedGeneration(generation: number) {
+    onGeneration?.(generation);
+    if (prepared && generation > prepared.generation) {
+      prepared = { ...prepared, generation };
+    }
+  }
+
+  async function callWithStaleRetry<T>(
+    request: ChangeRequestPrepare,
+    run: (generation: number) => Promise<T>,
+  ): Promise<T> {
+    const initial = currentGeneration(request);
+    try {
+      return await run(initial);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code !== "stale" || failure.generation === undefined || failure.generation === initial) {
+        throw error;
+      }
+      adoptPreparedGeneration(failure.generation);
+      return await run(failure.generation);
+    }
+  }
+
   /** 令牌状态只读布尔值；读不到时如实说明，不禁用创建（原生会给准确原因）。 */
   async function readToken(request: ChangeRequestPrepare) {
-    const { remote, generation } = request;
+    const { remote } = request;
     const path = opened.summary.path;
     const ticket = serial;
     try {
-      const status = await api.changeRequestTokenStatus(path, remote, generation, nextId(), request);
+      const status = await callWithStaleRetry(request, (generation) =>
+        api.changeRequestTokenStatus(path, remote, generation, nextId(), request),
+      );
       if (!current(path, ticket)) return;
       if (prepared?.remote !== remote) return;
       token = status.configured ? "configured" : "missing";
@@ -270,13 +301,15 @@
     const ticket = ++draftSerial;
     draftLoading = true;
     try {
-      const result = await api.changeRequestDraft(
-        path,
-        request.remote,
-        request.sourceBranch,
-        targetBranch,
-        request.generation,
-        nextId(),
+      const result = await callWithStaleRetry(request, (generation) =>
+        api.changeRequestDraft(
+          path,
+          request.remote,
+          request.sourceBranch,
+          targetBranch,
+          generation,
+          nextId(),
+        ),
       );
       if (!alive || ticket !== draftSerial || opened.summary.path !== path) return;
       if (!result || !Array.isArray(result.commits)) return;
@@ -340,13 +373,15 @@
     tokenBusy = true;
     tokenError = null;
     try {
-      const status = await api.setChangeRequestToken(
-        path,
-        request.remote,
-        tokenDraft,
-        request.generation,
-        nextId(),
-        request,
+      const status = await callWithStaleRetry(request, (generation) =>
+        api.setChangeRequestToken(
+          path,
+          request.remote,
+          tokenDraft,
+          generation,
+          nextId(),
+          request,
+        ),
       );
       if (!alive || opened.summary.path !== path) return;
       token = status.configured ? "configured" : "missing";
@@ -356,7 +391,9 @@
       onNotice?.("已把令牌保存到系统钥匙串。");
     } catch (error) {
       if (!alive || opened.summary.path !== path) return;
-      tokenError = normalizeError(error).message;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptPreparedGeneration(failure.generation);
+      tokenError = failure.message;
     } finally {
       tokenBusy = false;
     }
@@ -369,19 +406,23 @@
     tokenBusy = true;
     tokenError = null;
     try {
-      const status = await api.deleteChangeRequestToken(
-        path,
-        request.remote,
-        request.generation,
-        nextId(),
-        request,
+      const status = await callWithStaleRetry(request, (generation) =>
+        api.deleteChangeRequestToken(
+          path,
+          request.remote,
+          generation,
+          nextId(),
+          request,
+        ),
       );
       if (!alive || opened.summary.path !== path) return;
       token = status.configured ? "configured" : "missing";
       onNotice?.("已从系统钥匙串删除这个实例的令牌。");
     } catch (error) {
       if (!alive || opened.summary.path !== path) return;
-      tokenError = normalizeError(error).message;
+      const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptPreparedGeneration(failure.generation);
+      tokenError = failure.message;
     } finally {
       tokenBusy = false;
     }
@@ -401,7 +442,7 @@
         target.trim(),
         title.trim(),
         body,
-        request.generation,
+        currentGeneration(request),
         nextId(),
         request,
       );
@@ -416,6 +457,7 @@
     } catch (error) {
       if (!current(path, ticket)) return;
       const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptPreparedGeneration(failure.generation);
       if (failure.code === "change_request_unknown") {
         // 请求可能已经发出：只提示核对，不给再次创建的按钮。
         phase = { kind: "unknown", message: failure.message };
@@ -440,7 +482,7 @@
         target.trim(),
         title.trim(),
         body,
-        request.generation,
+        currentGeneration(request),
         nextId(),
         request,
       );
@@ -449,6 +491,7 @@
     } catch (error) {
       if (!current(path, ticket)) return;
       const failure = normalizeError(error);
+      if (failure.generation !== undefined) adoptPreparedGeneration(failure.generation);
       phase = { kind: "failed", code: failure.code, message: failure.message };
     }
   }

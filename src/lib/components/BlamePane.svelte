@@ -418,6 +418,22 @@
   let changes = $state.raw<Record<string, { diff: DiffResponse } | { error: string }>>({});
   const pendingReads = new Set<string>();
 
+  async function readCardWithStaleRetry<T>(
+    initialGen: number,
+    request: (gen: number) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await request(initialGen);
+    } catch (error) {
+      const normalized = normalizeError(error);
+      if (normalized.code !== "stale" || normalized.generation === undefined || normalized.generation === initialGen) {
+        throw error;
+      }
+      onGeneration(normalized.generation);
+      return await request(normalized.generation);
+    }
+  }
+
   function loadCardData(index: number) {
     const commit = commits[index];
     if (!commit || commit.uncommitted) return;
@@ -425,10 +441,10 @@
     const file = commit.previousPath ?? level.path;
     const changeKey = `${oid}\0${file}`;
     const at = generation;
-    if (!details[oid] && !pendingReads.has(oid)) {
+    const existingDetail = details[oid];
+    if ((!existingDetail || "error" in existingDetail) && !pendingReads.has(oid)) {
       pendingReads.add(oid);
-      void api
-        .commitDetail(repository, oid, null, at, nextId())
+      void readCardWithStaleRetry(at, (gen) => api.commitDetail(repository, oid, null, gen, nextId()))
         .then((result) => {
           if (!destroyed) details = { ...details, [oid]: { body: result.body } };
         })
@@ -440,10 +456,10 @@
           void tick().then(placeCard);
         });
     }
-    if (!changes[changeKey] && !pendingReads.has(changeKey)) {
+    const existingChange = changes[changeKey];
+    if ((!existingChange || "error" in existingChange) && !pendingReads.has(changeKey)) {
       pendingReads.add(changeKey);
-      void api
-        .commitFileDiff(repository, oid, null, file, at, nextId(), 0, 0, 3)
+      void readCardWithStaleRetry(at, (gen) => api.commitFileDiff(repository, oid, null, file, gen, nextId(), 0, 0, 3))
         .then((result) => {
           if (!destroyed) changes = { ...changes, [changeKey]: { diff: result } };
         })

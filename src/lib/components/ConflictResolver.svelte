@@ -720,6 +720,7 @@
       if (resolution) next[hunk.index] = resolution;
     }
     resolutions = next;
+    if (editing !== null && next[editing]) editing = null;
     const target = nextUnresolved(-1, 1, next);
     if (target !== null) {
       current = target;
@@ -733,6 +734,7 @@
     const next = { ...resolutions };
     for (const hunk of parsed.hunks) if (!next[hunk.index]) next[hunk.index] = { choice };
     resolutions = next;
+    if (editing !== null && next[editing]) editing = null;
   }
 
   function resetAll() {

@@ -570,7 +570,7 @@
       if (token !== serial || path !== target || opened.summary.path !== repoPath) return;
       if (page.generation > generationAtStart) onGeneration(page.generation);
       if (page.generation < opened.generation && attempt === 0) {
-        void read(target, offset, append, page.generation, attempt + 1);
+        void read(target, offset, append, opened.generation, attempt + 1);
         return;
       }
       // 目录监听尚未更新时文件也可能已变；不能把新版本的下一页接到旧正文上。

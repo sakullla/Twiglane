@@ -323,6 +323,32 @@
         return;
       }
       const failure = normalizeError(error);
+      if (failure.code === "stale") {
+        const nextGen = Math.max(failure.generation ?? 0, opened.generation);
+        onFailure(failure);
+        try {
+          const allPaths = plans.map((plan) => plan.path);
+          const refreshed = await api.discardChanges(repository, allPaths, false, nextGen, nextId());
+          if (opened.summary.path !== repository) {
+            resetDiscard();
+            return;
+          }
+          discardGeneration = refreshed.generation;
+          plans = refreshed.files;
+          backupSkipped = refreshed.backupSkipped ?? [];
+          boundary = refreshed.boundary;
+          const remaining = new Set(refreshed.files.map((item) => item.path));
+          checked = selected.filter((path) => remaining.has(path));
+          errorText = "仓库刚刚有变化，已按最新状态刷新影响清单，请再次确认。";
+        } catch (refreshError) {
+          if (opened.summary.path !== repository) {
+            resetDiscard();
+            return;
+          }
+          errorText = normalizeError(refreshError).message;
+        }
+        return;
+      }
       errorText = failure.message;
       onFailure(failure);
     } finally {
@@ -398,6 +424,27 @@
         return;
       }
       const failure = normalizeError(error);
+      if (failure.code === "stale") {
+        const nextGen = Math.max(failure.generation ?? 0, opened.generation);
+        onFailure(failure);
+        try {
+          const head = opened.snapshot.branch.headOid ?? current.headOid;
+          const refreshed = await api.undoCommit(repository, head, false, nextGen, nextId());
+          if (opened.summary.path !== repository) {
+            resetUndo();
+            return;
+          }
+          undo = refreshed;
+          errorText = "仓库刚刚有变化，已按最新状态刷新撤销预览，请再次确认。";
+        } catch (refreshError) {
+          if (opened.summary.path !== repository) {
+            resetUndo();
+            return;
+          }
+          errorText = normalizeError(refreshError).message;
+        }
+        return;
+      }
       errorText = failure.message;
       onFailure(failure);
     } finally {
@@ -493,6 +540,27 @@
         return;
       }
       const failure = normalizeError(error);
+      if (failure.code === "stale") {
+        const nextGen = Math.max(failure.generation ?? 0, opened.generation);
+        onFailure(failure);
+        try {
+          const head = opened.snapshot.branch.headOid ?? current.headOid ?? "";
+          const refreshed = await api.revertCommits(repository, oids, head, false, nextGen, nextId());
+          if (opened.summary.path !== repository) {
+            resetRevert();
+            return;
+          }
+          revert = refreshed;
+          errorText = "仓库刚刚有变化，已按最新状态刷新还原预览，请再次确认。";
+        } catch (refreshError) {
+          if (opened.summary.path !== repository) {
+            resetRevert();
+            return;
+          }
+          errorText = normalizeError(refreshError).message;
+        }
+        return;
+      }
       errorText = failure.message;
       onFailure(failure);
       await recoverRevertFailure(repository, failure.generation);

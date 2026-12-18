@@ -367,9 +367,9 @@
             value={current.draft}
             oninput={(event) => patchTab(tab, { draft: event.currentTarget.value })}
             onkeydown={(event) => {
-              event.stopPropagation();
               if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
                 event.preventDefault();
+                event.stopPropagation();
                 void save();
               }
             }}

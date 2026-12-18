@@ -519,17 +519,40 @@
     }
   }
 
+  /** 只接受同一仓库且代次不倒退的储藏快照，防止慢到的回读覆盖新状态。 */
+  function adoptStash(repo: string, next: StashState) {
+    if (opened.summary.path !== repo) return;
+    if (stash && next.generation < stash.generation) return;
+    stash = next;
+  }
+
+  /** 写操作完成后刷新储藏列表：跟随读取遇到 stale 自动按新代次重试一次，绝不把已成功的写入误报成失败。 */
+  async function refreshStashAfterWrite(repo: string, generation: number) {
+    const options = currentStashOptions();
+    const initial = Math.max(generation, opened.generation);
+    try {
+      const fresh = options
+        ? await api.stashState(repo, includeUntracked, initial, nextId(), options)
+        : await api.stashState(repo, includeUntracked, initial, nextId());
+      adoptStash(repo, fresh);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== initial && opened.summary.path === repo) {
+        try {
+          const fresh = options
+            ? await api.stashState(repo, includeUntracked, failure.generation, nextId(), options)
+            : await api.stashState(repo, includeUntracked, failure.generation, nextId());
+          adoptStash(repo, fresh);
+        } catch {
+          // 写入已成功并通知宿主更新快照，跟随读取失败时交给后续刷新接管，不覆盖成功状态。
+        }
+      }
+    }
+  }
+
   /** 写操作失败后按最新状态重读列表：失败提示之外，界面要反映仓库里真实存在的记录。 */
   async function reloadAfterFailure(repo: string) {
-    try {
-      const options = currentStashOptions();
-      const fresh = options
-        ? await api.stashState(repo, includeUntracked, opened.generation, nextId(), options)
-        : await api.stashState(repo, includeUntracked, opened.generation, nextId());
-      if (opened.summary.path === repo) stash = fresh;
-    } catch {
-      // 重读失败不覆盖原有错误提示。
-    }
+    await refreshStashAfterWrite(repo, opened.generation);
   }
 
   async function withBusy(action: () => Promise<void>) {
@@ -560,7 +583,7 @@
           generation,
         );
         if (opened.summary.path !== repo) return;
-        stash = result.state;
+        adoptStash(repo, result.state);
         applied = null;
         branched = null;
         errorText = null;
@@ -608,9 +631,18 @@
         onStashChanged?.();
         if (!result.kept && expandedOid === prompt.record.oid) clearPreview();
         const options = currentStashOptions();
-        stash = options
-          ? await api.stashState(repo, includeUntracked, result.generation, nextId(), options)
-          : await api.stashState(repo, includeUntracked, result.generation, nextId());
+        const nextGen = Math.max(result.generation, opened.generation);
+        try {
+          const fresh = options
+            ? await api.stashState(repo, includeUntracked, nextGen, nextId(), options)
+            : await api.stashState(repo, includeUntracked, nextGen, nextId());
+          adoptStash(repo, fresh);
+        } catch (refreshError) {
+          const refreshFailure = normalizeError(refreshError);
+          if (refreshFailure.code === "stale" && refreshFailure.generation !== undefined && refreshFailure.generation !== nextGen) {
+            void refreshStashAfterWrite(repo, refreshFailure.generation);
+          }
+        }
       } catch (error) {
         const failure = normalizeError(error);
         if (branchPrompt && branchPrompt.record.oid === prompt.record.oid) {
@@ -635,7 +667,19 @@
         errorText = null;
         onSnapshot(result.snapshot);
         onNotice(result.note);
-        stash = await api.stashState(repo, includeUntracked, result.generation, nextId());
+        const options = currentStashOptions();
+        const nextGen = Math.max(result.generation, opened.generation);
+        try {
+          const fresh = options
+            ? await api.stashState(repo, includeUntracked, nextGen, nextId(), options)
+            : await api.stashState(repo, includeUntracked, nextGen, nextId());
+          adoptStash(repo, fresh);
+        } catch (refreshError) {
+          const refreshFailure = normalizeError(refreshError);
+          if (refreshFailure.code === "stale" && refreshFailure.generation !== undefined && refreshFailure.generation !== nextGen) {
+            void refreshStashAfterWrite(repo, refreshFailure.generation);
+          }
+        }
       } catch (error) {
         const failure = normalizeError(error);
         errorText = failure.message;
@@ -658,7 +702,19 @@
         onNotice(result.note);
         onStashChanged?.();
         if (!result.kept && expandedOid === oid) clearPreview();
-        stash = await api.stashState(repo, includeUntracked, result.generation, nextId());
+        const options = currentStashOptions();
+        const nextGen = Math.max(result.generation, opened.generation);
+        try {
+          const fresh = options
+            ? await api.stashState(repo, includeUntracked, nextGen, nextId(), options)
+            : await api.stashState(repo, includeUntracked, nextGen, nextId());
+          adoptStash(repo, fresh);
+        } catch (refreshError) {
+          const refreshFailure = normalizeError(refreshError);
+          if (refreshFailure.code === "stale" && refreshFailure.generation !== undefined && refreshFailure.generation !== nextGen) {
+            void refreshStashAfterWrite(repo, refreshFailure.generation);
+          }
+        }
       } catch (error) {
         const failure = normalizeError(error);
         errorText = failure.message;

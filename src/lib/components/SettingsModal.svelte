@@ -367,9 +367,10 @@
     instanceBusy = true;
     instanceMessage = null;
     try {
-      // 改了主机名：先删旧条目，再按新主机保存。
+      // 改了主机名：先删旧条目并同步界面状态，再按新主机保存，避免保存失败时界面仍残留已删条目。
       if (draft.editing && draft.editing !== host.toLowerCase()) {
-        await api.deleteChangeRequestInstance(draft.editing, false);
+        instances = await api.deleteChangeRequestInstance(draft.editing, false);
+        if (instanceDraft) instanceDraft = { ...instanceDraft, editing: null };
       }
       instances = await api.saveChangeRequestInstance(host, url);
       instanceDraft = null;
@@ -733,12 +734,14 @@
     try {
       const saved = await api.saveRemoteSshTarget({ ...draft });
       let next = replaceTarget(ssh.targets, saved);
+      // 主机配置已经落盘：先同步到界面列表，再写钥匙串密码，避免密码写入失败时已保存的主机从列表消失。
+      ssh = { ...ssh, targets: next };
       // 密码只在用户填了内容时写入钥匙串；留空表示不改动已保存的密码。
       if (draft.authMethod === "password" && sshDraftPassword.length > 0) {
         await api.setRemoteSshPassword(saved.id, sshDraftPassword);
         next = replaceTarget(next, { ...saved, hasPassword: true });
+        ssh = { ...ssh, targets: next };
       }
-      ssh = { ...ssh, targets: next };
       sshDraft = null;
       sshDraftPassword = "";
     } catch (error) {

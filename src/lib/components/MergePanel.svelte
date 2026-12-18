@@ -237,6 +237,8 @@
   let progressTick = $state(0);
   let loadedKey = "";
   let loadedRepo = "";
+  let sessionReloadNonce = $state(0);
+  let loadFailed = $state(false);
   let openedFocus = "";
   let autoOpenedKey = "";
   let previewToken = 0;
@@ -404,11 +406,33 @@
     leaveFile(down ? 1 : -1);
   }
 
+  /** 当前已知的最新代次：不让落后的 session.generation 盖过宿主已经拿到的新 generation。 */
+  function currentGeneration(): number {
+    return Math.max(opened.generation, session?.generation ?? 0);
+  }
+
+  /** 只读读取遇到 stale 时吸收新代次重试一次，避免把写后的跟随读取误报成「这次没有执行任何操作」。 */
+  async function readWithStaleRetry<T>(
+    repo: string,
+    initialGeneration: number,
+    request: (generation: number) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await request(initialGeneration);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code !== "stale" || failure.generation === undefined) throw error;
+      if (opened.summary.path !== repo) throw error;
+      onGeneration(failure.generation);
+      return await request(failure.generation);
+    }
+  }
+
   $effect(() => {
-    const key = `${opened.summary.path}:${opened.generation}`;
+    const key = `${opened.summary.path}:${opened.generation}:${sessionReloadNonce}`;
     if (key === loadedKey) return;
     loadedKey = key;
-    void loadSession();
+    void loadSession(key);
   });
 
   /** 没有预选时的默认方向：用主干更新当前分支（最常见），否则选第一个其他本地分支。 */
@@ -418,14 +442,15 @@
     return base ?? local[0]?.name ?? listed.find((branch) => branch.name !== into && !branch.name.endsWith("/HEAD"))?.name ?? "";
   }
 
-  async function loadSession() {
+  async function loadSession(key: string, targetGeneration?: number, attempt = 0) {
     const repo = opened.summary.path;
-    const generation = opened.generation;
-    const key = `${repo}:${generation}`;
+    const generation = targetGeneration ?? opened.generation;
     errorText = null;
+    loadFailed = false;
     if (loadedRepo !== opened.summary.path) {
       loadedRepo = opened.summary.path;
       resolvedPaths = [];
+      session = null;
       view = null;
     }
     try {
@@ -434,7 +459,7 @@
         api.branchState(repo, generation, nextId()),
       ]);
       if (loadedKey !== key || opened.summary.path !== repo) return;
-      session = next;
+      if (!session || next.generation >= session.generation) session = next;
       branches = listed.branches;
       mainBranches = [...mainBranchNames(listed)];
       branchTips = Object.fromEntries(listed.branches.filter((branch) => branch.targetOid).map((branch) => [branch.name, branch.targetOid!]));
@@ -461,9 +486,15 @@
       const failure = normalizeError(error);
       // 过期只说明这次读取落后了：新 generation 会再读一次，不算失败。
       if (failure.code === "stale" && failure.generation !== undefined) {
-        onGeneration(failure.generation);
+        const nextGen = failure.generation;
+        onGeneration(nextGen);
+        // 宿主已处在 >= nextGen 时 onGeneration 是空操作；直接按最新 generation 重试，避免会话停在旧代次。
+        if (nextGen <= opened.generation && attempt < 2) {
+          void loadSession(key, nextGen, attempt + 1);
+        }
         return;
       }
+      loadFailed = true;
       errorText = failure.message;
       onFailure(failure);
     }
@@ -479,8 +510,13 @@
     } catch (error) {
       const failure = normalizeError(error);
       if (failure.code === "stale") {
-        if (failure.generation !== undefined) onGeneration(failure.generation);
+        const nextGen = failure.generation;
+        if (nextGen !== undefined) onGeneration(nextGen);
         previewNonce += 1;
+        // 宿主已处在 >= nextGen（或错误未带代次）时主动重读会话，防止 session.generation 永久卡死。
+        if (nextGen === undefined || opened.generation >= nextGen) {
+          sessionReloadNonce += 1;
+        }
         staleText = "仓库刚刚有变化，这次没有执行任何操作。已按最新状态重新检查，请确认结果后再继续。";
         return;
       }
@@ -636,6 +672,7 @@
           // 写入前被 generation 校验拦下：结论已不可信，run() 按最新状态重新检查并给出中性说明。
           throw error;
         });
+      if (opened.summary.path !== repo) return;
       if (started.switchedFrom) {
         switchedFromByRepo.set(repo, started.switchedFrom);
         progressTick += 1;
@@ -696,9 +733,17 @@
         return;
       }
       if (started.operation === "merge" && started.unresolved === 0) {
-        const done = await api.completeMerge(repo, note, started.generation, nextId());
+        const done = await api.completeMerge(repo, note, Math.max(started.generation, opened.generation), nextId());
+        if (opened.summary.path !== repo) return;
         onSnapshot(done.snapshot);
-        session = await api.mergeSession(repo, done.generation, nextId());
+        try {
+          const refreshed = await readWithStaleRetry(repo, Math.max(done.generation, opened.generation), (gen) =>
+            api.mergeSession(repo, gen, nextId()),
+          );
+          if (opened.summary.path === repo) session = refreshed;
+        } catch {
+          sessionReloadNonce += 1;
+        }
         finished = {
           source: checked.source,
           target: checked.target,
@@ -747,8 +792,18 @@
     const state = session;
     if (!state) return;
     if (view?.path === path) return;
+    const repo = opened.summary.path;
     void run(async () => {
-      const next = await api.conflictView(opened.summary.path, path, state.generation, nextId());
+      let next: ConflictView;
+      try {
+        next = await api.conflictView(repo, path, currentGeneration(), nextId());
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (failure.code !== "stale" || failure.generation === undefined || opened.summary.path !== repo) throw error;
+        onGeneration(failure.generation);
+        next = await api.conflictView(repo, path, failure.generation, nextId());
+      }
+      if (opened.summary.path !== repo) return;
       entry = landing;
       landOnEditor = landing !== null;
       view = next;
@@ -808,13 +863,16 @@
 
   /**
    * 写入一个文件的解决结果。可以是正在打开的文件，也可以是右键菜单里的另一个文件：
-   * 后者写完保持当前打开的文件不动；前者解决后跳到下一个冲突文件。始终带会话的 generation 写入。
+   * 后者写完保持当前打开的文件不动；前者解决后跳到下一个冲突文件。始终带当前已知的最新 generation 写入。
    */
-  async function applyResolution(path: string, choice: string, text: string | null) {
+  async function applyResolution(path: string, choice: string, text: string | null, generationOverride?: number) {
     const state = session;
     if (!state) return;
+    const repo = opened.summary.path;
     const selected = view;
-    const next = await api.resolveConflict(opened.summary.path, path, choice, text, state.generation, nextId());
+    const generation = generationOverride ?? currentGeneration();
+    const next = await api.resolveConflict(repo, path, choice, text, generation, nextId());
+    if (opened.summary.path !== repo) return;
     session = next;
     const stillConflicted = next.conflicts.some((entry) => entry.path === path);
     if (!stillConflicted) {
@@ -832,12 +890,21 @@
       if (stillConflicted) {
         view = selected;
       } else if (next.conflicts[0]) {
-        const nextView = await api.conflictView(opened.summary.path, next.conflicts[0].path, next.generation, nextId());
-        entry = "first";
-        landOnEditor = true;
-        view = nextView;
-        resultText = nextView.result.text ?? "";
-        onGeneration(nextView.generation);
+        const nextPath = next.conflicts[0].path;
+        try {
+          const nextView = await readWithStaleRetry(repo, Math.max(next.generation, opened.generation), (gen) =>
+            api.conflictView(repo, nextPath, gen, nextId()),
+          );
+          if (opened.summary.path !== repo) return;
+          entry = "first";
+          landOnEditor = true;
+          view = nextView;
+          resultText = nextView.result.text ?? "";
+          onGeneration(nextView.generation);
+        } catch {
+          // 解决写入本身已经成功；若读取下一个冲突文件时仓库刚好又变了，留给自动加载接管，绝不误报未执行。
+          view = null;
+        }
         onNotice(`${path} 已标记为已解决，已打开下一个冲突文件。`);
       } else {
         view = null;
@@ -859,8 +926,13 @@
   function markAsIs(path: string) {
     const state = session;
     if (!state) return;
+    const repo = opened.summary.path;
     void run(async () => {
-      const current = await api.conflictView(opened.summary.path, path, state.generation, nextId());
+      const current = await readWithStaleRetry(repo, currentGeneration(), (gen) =>
+        api.conflictView(repo, path, gen, nextId()),
+      );
+      if (opened.summary.path !== repo) return;
+      onGeneration(current.generation);
       if (!current.editable || !markerFreeText(current.result.text)) {
         onNotice(
           current.editable
@@ -869,7 +941,7 @@
         );
         return;
       }
-      await applyResolution(path, "text", current.result.text);
+      await applyResolution(path, "text", current.result.text, Math.max(current.generation, currentGeneration()));
     });
   }
 
@@ -965,12 +1037,20 @@
     const resolvedSnapshot = [...resolvedPaths];
     void run(async () => {
       try {
-        const done = await api.completeMerge(repo, kept, state.generation, nextId(), state.operation);
+        const done = await api.completeMerge(repo, kept, currentGeneration(), nextId(), state.operation);
+        if (opened.summary.path !== repo) return;
         message = "";
         messageByRepo.delete(repo);
         resolvedPaths = [];
         onSnapshot(done.snapshot);
-        session = await api.mergeSession(repo, done.generation, nextId());
+        try {
+          const refreshed = await readWithStaleRetry(repo, Math.max(done.generation, opened.generation), (gen) =>
+            api.mergeSession(repo, gen, nextId()),
+          );
+          if (opened.summary.path === repo) session = refreshed;
+        } catch {
+          sessionReloadNonce += 1;
+        }
         view = null;
         const matchedPreview = lastPreview && lastPreview.source === from && lastPreview.target === into ? lastPreview : null;
         const touched = new Set([...done.files, ...resolvedSnapshot]);
@@ -990,9 +1070,14 @@
       } catch (error) {
         const failure = normalizeError(error);
         if (failure.code === "sequencer_paused" || failure.code === "conflicts_open") {
-          const generation = failure.generation ?? state.generation;
+          const generation = Math.max(failure.generation ?? 0, currentGeneration());
           if (failure.generation !== undefined) onGeneration(failure.generation);
-          session = await api.mergeSession(repo, generation, nextId());
+          try {
+            const refreshed = await readWithStaleRetry(repo, generation, (gen) => api.mergeSession(repo, gen, nextId()));
+            if (opened.summary.path === repo) session = refreshed;
+          } catch {
+            sessionReloadNonce += 1;
+          }
           view = null;
         }
         throw error;
@@ -1013,8 +1098,18 @@
   function askAbort() {
     const state = session;
     if (!state || !canAbortSession(state.operation, state.canAbort)) return;
+    const repo = opened.summary.path;
     void run(async () => {
-      const impact = await api.abortMerge(opened.summary.path, false, state.generation, nextId());
+      let impact;
+      try {
+        impact = await api.abortMerge(repo, false, currentGeneration(), nextId());
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (failure.code !== "stale" || failure.generation === undefined || opened.summary.path !== repo) throw error;
+        onGeneration(failure.generation);
+        impact = await api.abortMerge(repo, false, failure.generation, nextId());
+      }
+      if (opened.summary.path !== repo) return;
       abortNote = impact.note;
       abortPaths = impact.paths;
       aborting = true;
@@ -1028,7 +1123,8 @@
     if (!state) return;
     const repo = opened.summary.path;
     void run(async () => {
-      const impact = await api.abortMerge(repo, true, state.generation, nextId());
+      const impact = await api.abortMerge(repo, true, currentGeneration(), nextId());
+      if (opened.summary.path !== repo) return;
       aborting = false;
       resolvedPaths = [];
       messageByRepo.delete(repo);
@@ -1039,7 +1135,14 @@
       }
       onSnapshot(impact.snapshot);
       onNotice(impact.note);
-      session = await api.mergeSession(repo, impact.generation, nextId());
+      try {
+        const refreshed = await readWithStaleRetry(repo, Math.max(impact.generation, opened.generation), (gen) =>
+          api.mergeSession(repo, gen, nextId()),
+        );
+        if (opened.summary.path === repo) session = refreshed;
+      } catch {
+        sessionReloadNonce += 1;
+      }
       view = null;
       preview = null;
     });
@@ -1473,6 +1576,12 @@
           {onOpenChanges}
           {branchGroups}
         />
+        </div>
+      {:else if loadFailed}
+        <div class="empty" role="alert">
+          <span class="empty-icon"><Icon name="alert-circle" size={22} /></span>
+          <strong>无法读取合并状态</strong>
+          <button type="button" class="btn btn-secondary btn-sm" onclick={() => (sessionReloadNonce += 1)}>重试</button>
         </div>
       {:else}
         <div class="empty" role="status"><span class="empty-icon"><span class="spinner"></span></span><strong>正在读取合并状态</strong></div>

@@ -198,7 +198,7 @@
         if (token !== documentSerial || activeSource !== target || repository !== repo || !active) return;
         if (result.generation > generationAtStart) onGeneration(result.generation);
         if (result.generation < generationAtStart && attempt === 0) {
-          readDocument(result.generation, attempt + 1);
+          readDocument(Math.max(generation, generationAtStart), attempt + 1);
           return;
         }
         documentResult = result;
@@ -298,7 +298,7 @@
         if (token !== sourceSerial || activeSource !== target || repository !== repo || !active) return;
         if (page.generation > generationAtStart) onGeneration(page.generation);
         if (page.generation < generationAtStart && attempt === 0) {
-          readSource(offset, page.generation, attempt + 1, append);
+          readSource(offset, Math.max(generation, generationAtStart), attempt + 1, append);
           return;
         }
         if (append && page.version && expected && page.version !== expected) {

@@ -187,10 +187,6 @@
     recentMessages?: RecentCommitMessage[];
     /** 按需读取当前仓库最近提交说明（最多取前 10 条）。 */
     onLoadRecentMessages?: () => Promise<RecentCommitMessage[]>;
-    /** 当前仓库是否满足修订最近一次提交（本地未推送普通 HEAD）的条件。 */
-    canAmend?: boolean;
-    /** 触发修订最近提交（Amend）预览与确认流。 */
-    onAmend?: () => void;
     /** R4 单次提交选项（--signoff / 签名策略 / --allow-empty / --no-verify）。 */
     options?: CommitOptions;
     /** 提交选项变化回调。 */
@@ -228,8 +224,6 @@
     onScope,
     recentMessages,
     onLoadRecentMessages,
-    canAmend = false,
-    onAmend,
     options,
     onOptionsChange,
     optionsDisabledReason = null,
@@ -868,19 +862,6 @@
         aria-label={`摘要 ${summaryChars} 个字符`}
       ><span class="composer-count-label">{"摘要 "}</span>{summaryChars}/{SUMMARY_HARD}</span>
     {/if}
-    {#if onAmend && canAmend}
-      <button
-        type="button"
-        class="composer-amend"
-        disabled={disabled}
-        aria-label="修订最近提交"
-        title={disabled ? BUSY_REASON : "修订最近一次未推送的本地提交（Amend）"}
-        onclick={onAmend}
-      >
-        <Icon name="pencil" size={12} />
-        <span>修订</span>
-      </button>
-    {/if}
     {#if onOptionsChange || optionsDisabledReason}
       <button
         type="button"
@@ -1433,38 +1414,6 @@
 </section>
 
 <style>
-  .composer-amend {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-4);
-    height: var(--control-pill);
-    padding: 0 var(--space-6);
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-xs);
-    background: var(--surface);
-    color: var(--fg-muted);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
-    cursor: pointer;
-    transition: var(--transition-interactive);
-  }
-
-  .composer-amend:hover:not(:disabled) {
-    border-color: var(--control-border-hover);
-    background: var(--hover);
-    color: var(--fg);
-  }
-
-  .composer-amend:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -1px;
-  }
-
-  .composer-amend:disabled {
-    opacity: var(--opacity-disabled);
-    cursor: not-allowed;
-  }
-
   .composer-history-anchor {
     position: relative;
   }

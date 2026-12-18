@@ -1660,16 +1660,6 @@
       opened.snapshot.branch.detached ? null : opened.snapshot.branch.name,
     );
   });
-  /** 当前分支满足修订最近一次提交（本地未推送普通 HEAD）的快捷入口条件。 */
-  let canAmendLatest = $derived(
-    Boolean(
-      opened &&
-        !opened.snapshot.branch.detached &&
-        !opened.snapshot.branch.unborn &&
-        opened.snapshot.branch.headOid &&
-        (!opened.snapshot.branch.upstream || (opened.snapshot.branch.ahead ?? 0) > 0),
-    ),
-  );
 
   /* 命令注册表的唯一状态输入：标题栏、左栏、溢出菜单与命令面板都读这一份。 */
   /** Alt+B 与命令面板：当前视图里正在看的文件。审查与改动看选中文件，文件视图交给内容区自己开关。 */
@@ -9443,8 +9433,6 @@
                   onCommitPush={commitAndPush}
                   onScope={() => runCommand("task.scope")}
                   onLoadRecentMessages={loadRecentCommitMessages}
-                  canAmend={canAmendLatest}
-                  onAmend={() => void recovery?.amendLatest(opened?.snapshot.branch.headOid ?? undefined)}
                   options={commitOptions}
                   onOptionsChange={(next) => (commitOptions = next)}
                   optionsDisabledReason={commitOptionsDisabledReason}

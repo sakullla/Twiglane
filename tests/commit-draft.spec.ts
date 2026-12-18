@@ -785,16 +785,9 @@ describe("提交区", () => {
     }
   });
 
-  it("满足可修订条件时提供修订最近提交快捷触发入口", async () => {
-    const onAmend = vi.fn();
-    const { rerender } = renderDraft({ canAmend: false, onAmend });
+  it("提交区顶栏不常驻低频的「修订最近提交」按钮（保留在更多菜单与命令面板中）", () => {
+    renderDraft({ paths: ["a.ts"], value: "" });
     expect(screen.queryByRole("button", { name: "修订最近提交" })).toBeNull();
-
-    await rerender({ canAmend: true, onAmend, paths: ["a.ts"], value: "" });
-    const amendBtn = screen.getByRole("button", { name: "修订最近提交" }) as HTMLButtonElement;
-    expect(amendBtn.disabled).toBe(false);
-    await fireEvent.click(amendBtn);
-    expect(onAmend).toHaveBeenCalledTimes(1);
   });
 
   it("窄左栏下最近提交说明弹层向左钳位在视口安全区内，1280x840 与 900x600 均不向左溢出", async () => {

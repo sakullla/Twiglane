@@ -656,7 +656,7 @@
 .composer-resizer:focus-visible::after { height: 2px; background: var(--focus); }
 .composer.resizing, .composer.resizing * { cursor: row-resize; user-select: none; }
 .composer-head { display: flex; align-items: center; gap: var(--space-6); min-width: 0; min-height: var(--control-h-24); }
-.composer-head > .menu-anchor, .composer-head > .composer-amend { flex: none; }
+.composer-head > .menu-anchor { flex: none; }
 .composer-scope {
   display: inline-flex;
   align-items: center;

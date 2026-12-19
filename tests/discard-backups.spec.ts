@@ -351,9 +351,34 @@ describe("放弃确认：列出不备份的大文件（R17）", () => {
     expect(screen.queryByRole("list", { name: "不会备份的文件" })).toBeNull();
   });
 
+  it("重排勾选顺序导致超限文件改变时，重新核对并再次确认后才写入", async () => {
+    const files = preview().files;
+    discardChanges.mockResolvedValueOnce(preview());
+    const reordered = preview({ files: [files[1], files[0]], backupSkipped: ["src/app.ts"] });
+    discardChanges.mockResolvedValueOnce(reordered).mockResolvedValueOnce(reordered)
+      .mockResolvedValueOnce({ ...reordered, wrote: true, backupId: "reordered" });
+    renderRecovery();
+    await fireEvent.click(screen.getByRole("button", { name: discardActionLabel() }));
+    await screen.findByText(/取消不写入/);
+    const [first, second] = screen.getAllByRole("checkbox");
+    await fireEvent.click(second);
+    await fireEvent.click(first);
+    await fireEvent.click(first);
+    await fireEvent.click(screen.getByRole("button", { name: /个文件的修改$/ }));
+    await screen.findByText(/备份范围有变化/);
+    const paths = ["assets/huge.bin", "src/app.ts"];
+    expect(discardChanges).toHaveBeenLastCalledWith("/repo", paths, false, 4, 2);
+    expect(discardChanges.mock.calls.every((args) => !args[2])).toBe(true);
+    expect(within(screen.getByRole("list", { name: "不会备份的文件" })).getByText("src/app.ts")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: /个文件的修改$/ }));
+    await waitFor(() => expect(discardChanges).toHaveBeenLastCalledWith("/repo", paths, true, 4, 2));
+  });
+
   it("放弃写入后提示可在最近放弃中恢复，并把结果交给外壳（带备份 ID）", async () => {
     discardChanges.mockResolvedValueOnce(preview());
-    const written: DiscardResult = { ...preview(), wrote: true, generation: 5, backupId: "1700000300000-3", files: preview().files.slice(0, 1) };
+    const rechecked = preview({ backupSkipped: [], files: preview().files.slice(0, 1) });
+    discardChanges.mockResolvedValueOnce(rechecked);
+    const written: DiscardResult = { ...rechecked, wrote: true, generation: 5, backupId: "1700000300000-3" };
     discardChanges.mockResolvedValueOnce(written);
     const { onNotice, onDiscarded, onSnapshot } = renderRecovery();
     await fireEvent.click(screen.getByRole("button", { name: discardActionLabel() }));

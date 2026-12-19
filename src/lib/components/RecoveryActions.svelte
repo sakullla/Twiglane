@@ -51,9 +51,16 @@
   let checked = $state<string[]>([]);
   /** 预览列出的不会备份的路径（超出单次备份上限、符号链接或非普通文件）。 */
   let backupSkipped = $state<string[]>([]);
+  let checkBudget = false;
   let backupSkippedSet = $derived(new Set(backupSkipped));
   /** 当前勾选里不会备份的文件：只提示真正要放弃的那些。 */
-  let checkedUnbacked = $derived(checked.filter((path) => backupSkippedSet.has(path)));
+  let checkedUnbacked = $derived.by(() => {
+    const selected = new Set(checked);
+    for (const plan of plans) {
+      if (plan.originalPath && checkedSet.has(plan.path)) selected.add(plan.originalPath);
+    }
+    return backupSkipped.filter((path) => selected.has(path));
+  });
   let boundary = $state(discardBoundary());
   let undo = $state<UndoResult | null>(null);
   /** 撤销预览所属仓库：确认写入前必须与当前仓库一致。 */
@@ -151,6 +158,7 @@
     plans = [];
     checked = [];
     backupSkipped = [];
+    checkBudget = false;
     discardRepository = "";
     discardGeneration = 0;
     errorText = null;
@@ -259,6 +267,7 @@
       discardGeneration = preview.generation;
       plans = preview.files;
       backupSkipped = preview.backupSkipped ?? [];
+      checkBudget = backupSkipped.length > 0;
       boundary = preview.boundary;
       checked = only ? [...paths] : paths.slice(0, 1);
       mode = "discard";
@@ -299,6 +308,24 @@
     busy = true;
     errorText = null;
     try {
+      // A skipped large file can fit after deselection and displace a later file.
+      // Recalculate in the exact order that will be sent to the write command.
+      if (checkBudget) {
+        const previous = new Set(checkedUnbacked);
+        const preview = await api.discardChanges(repository, selected, false, generation, nextId());
+        if (mode !== "discard" || opened.summary.path !== repository || repository !== discardRepository) return;
+        if (preview.generation !== generation) {
+          throw { code: "stale", generation: preview.generation, message: "仓库状态已改变，请重新核对。" };
+        }
+        const skipped = preview.backupSkipped ?? [];
+        if (skipped.length !== previous.size || skipped.some((path) => !previous.has(path))) {
+          const updates = new Map(preview.files.map((plan) => [plan.path, plan]));
+          plans = plans.map((plan) => updates.get(plan.path) ?? plan);
+          backupSkipped = skipped;
+          errorText = "按所选文件重新核对后，备份范围有变化。请查看清单，再次确认后才会放弃。";
+          return;
+        }
+      }
       const result = await api.discardChanges(
         repository,
         selected,
@@ -337,6 +364,7 @@
           discardGeneration = refreshed.generation;
           plans = refreshed.files;
           backupSkipped = refreshed.backupSkipped ?? [];
+          checkBudget = backupSkipped.length > 0;
           boundary = refreshed.boundary;
           const remaining = new Set(refreshed.files.map((item) => item.path));
           checked = selected.filter((path) => remaining.has(path));
@@ -893,7 +921,7 @@
       <div class="list-section">
         <span>{checked.length} / {plans.length} 个文件已选择</span>
         <span class="spacer"></span>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={toggleAll}>{allChecked ? "全不选" : "全选"}</button>
+        <button type="button" class="btn btn-ghost btn-sm" disabled={busy} title={busy ? BUSY_REASON : undefined} onclick={toggleAll}>{allChecked ? "全不选" : "全选"}</button>
       </div>
       <!-- 放弃整个工作区时可能有几千个文件：只渲染视口附近的行，行高固定，上下用占位撑出滚动高度。 -->
       <div class="confirm-list-scroll" bind:clientHeight={planViewport} onscroll={(event) => {
@@ -908,6 +936,8 @@
               type="checkbox"
               class="checkbox"
               data-autofocus={index === 0 ? "" : undefined}
+              disabled={busy}
+              title={busy ? BUSY_REASON : undefined}
               checked={checkedSet.has(plan.path)}
               onchange={(event) => toggle(plan.path, (event.currentTarget as HTMLInputElement).checked)}
             />
@@ -915,7 +945,7 @@
               <span class="lr-title mono"><span title={planTitle(plan)}>{planTitle(plan)}</span></span>
               <span class="lr-sub">
                 {sideText(plan)}
-                {#if backupSkippedSet.has(plan.path)}<span class="discard-no-backup" data-no-backup>不备份</span>{/if}
+                {#if backupSkippedSet.has(plan.path) || (plan.originalPath && backupSkippedSet.has(plan.originalPath))}<span class="discard-no-backup" data-no-backup>不备份</span>{/if}
               </span>
               <span class="lr-desc" title={`${plan.impact} ${plan.recovery}`}>{plan.impact} {plan.recovery}</span>
             </span>

@@ -2242,10 +2242,11 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     const into = target ?? branch.name;
     const localPaths = files.filter((item) => !item.untracked && !item.unmerged).map((item) => item.path);
     const dirty = localPaths.length > 0 && new URLSearchParams(location.search).get("dirty") === "1";
-    const upToDate = source === "origin/feature/modern-ui";
+    const tracking = source.startsWith("refs/remotes/") && into?.startsWith("refs/remotes/");
+    const upToDate = tracking ? !into?.endsWith("/main") : source === "origin/feature/modern-ui";
     const fastForward = into === "main" && source === "feature/modern-ui";
     const conflictPaths = source === "main" ? ["src/lib/merge.ts", "src/styles/theme.css"] : [];
-    const blocker = upToDate ? "up_to_date" : dirty ? "dirty" : null;
+    const blocker = tracking ? "tracking_preview" : upToDate ? "up_to_date" : dirty ? "dirty" : null;
     const incoming = upToDate ? 0 : source === "main" ? 6 : 3;
     return ok({
       generation, source, target: into, headOid: branch.headOid, dirty, localPaths: dirty ? localPaths : [],
@@ -2264,8 +2265,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       conflictCheck: upToDate || fastForward ? "clean" : conflictPaths.length ? "conflicts" : "clean",
       conflictPaths,
       blocker,
-      baseOid: upToDate ? null : commits[20].oid,
-      sourceOid: upToDate ? null : commits[1].oid,
+      baseOid: upToDate ? (tracking ? commits[1].oid : null) : commits[20].oid,
+      sourceOid: upToDate && !tracking ? null : commits[1].oid,
     }, 260);
   },
   startMerge: (_repo: string, source: string, target: string | null, mode: string) => {

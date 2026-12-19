@@ -88,6 +88,27 @@ pub async fn merge_preview(
     let operation =
         operation_from_snapshot(backend, &root, &git.path, &snapshot, internal_request_id())
             .await?;
+    // MR/PR：只接受明确的两端跟踪引用。先固定对象，再用同一对 OID 读取提交、
+    // 共同祖先和文件。不能用本地同名分支替代，也不做写入对象库的试合并。
+    if let Some(tracking_target) = target
+        .as_deref()
+        .filter(|name| name.starts_with("refs/remotes/"))
+    {
+        let mut preview = preview_from(&snapshot, &source, Some(tracking_target), &operation);
+        if source.starts_with("refs/remotes/") {
+            let source_oid = tracking_tip(backend, &root, &git.path, &source, snapshot.generation).await?;
+            let target_oid = tracking_tip(backend, &root, &git.path, tracking_target, snapshot.generation).await?;
+            let facts = read_merge_facts(
+                backend, &root, &git.path, &target_oid, &source_oid, snapshot.generation, true,
+            ).await?;
+            apply_facts(&mut preview, facts);
+            preview.needs_switch = false;
+            block_preview(&mut preview, "tracking_preview", "远程跟踪分支间的只读预览。".into());
+        } else {
+            block_preview(&mut preview, "remote_target", "只能合并到本地分支。".into());
+        }
+        return Ok(preview);
+    }
     ensure_ref(
         backend,
         &root,
@@ -131,6 +152,7 @@ pub async fn merge_preview(
         &target_name,
         &source,
         preview.generation,
+        false,
     )
     .await?;
     apply_facts(&mut preview, facts);
@@ -154,6 +176,9 @@ pub async fn start_merge(
         Some(name) => Some(validate_branch_name(name)?),
         None => None,
     };
+    if target.as_deref().is_some_and(|name| name.starts_with("refs/remotes/")) {
+        return Err(AppError::new("remote_target", "远程跟踪分支只能预览，未开始合并。"));
+    }
     let mode = match mode.unwrap_or("merge") {
         "merge" | "no-ff" => IntegrationMode::Merge,
         "ff-only" => IntegrationMode::FastForward,
@@ -761,6 +786,27 @@ async fn ref_exists(
 
 const MAX_PREVIEW_COMMITS: u32 = 100;
 
+async fn tracking_tip(
+    backend: &Backend,
+    root: &Path,
+    git: &Path,
+    reference: &str,
+    generation: u64,
+) -> Result<String, AppError> {
+    // rev-parse 允许短名回退；即使存在 refs/heads/refs/remotes/... 也必须精确匹配。
+    let args = vec![
+        "-C".into(), root.as_os_str().to_owned(), "--no-optional-locks".into(),
+        "show-ref".into(), "--verify".into(), "--hash".into(), "--".into(), reference.into(),
+    ];
+    let (tip, _) = run_read(
+        backend, root, generation, internal_request_id(), (git.to_owned(), args),
+    ).await?;
+    (tip.exit_code == 0)
+        .then(|| first_line_oid(&tip.stdout))
+        .flatten()
+        .ok_or_else(|| AppError::new("branch_missing", "找不到远程跟踪分支，请先获取更新后重试。"))
+}
+
 async fn read_merge_facts(
     backend: &Backend,
     root: &Path,
@@ -768,6 +814,7 @@ async fn read_merge_facts(
     target: &str,
     source: &str,
     generation: u64,
+    tracking: bool,
 ) -> Result<MergeFacts, AppError> {
     let (counts, generation) = run_read(
         backend,
@@ -796,8 +843,8 @@ async fn read_merge_facts(
             files_total: 0,
             conflict_check: "clean".to_string(),
             conflict_paths: Vec::new(),
-            base_oid: None,
-            source_oid: None,
+            base_oid: tracking.then(|| source.to_string()),
+            source_oid: tracking.then(|| source.to_string()),
         });
     }
     // 预览里点开文件看差异要用到两端的确切提交：共同祖先 → 来源顶端。读不到时只是不能点开，不影响结论。
@@ -819,6 +866,13 @@ async fn read_merge_facts(
     )
     .await?;
     let base_oid = (base.exit_code == 0).then(|| first_line_oid(&base.stdout)).flatten();
+    let diff_base = if tracking {
+        base_oid.as_deref().ok_or_else(|| {
+            AppError::new("merge_preview_failed", "找不到共同祖先，请检查分支或补全本地历史。")
+        })?
+    } else {
+        target
+    };
     let (log, generation) = run_read(
         backend,
         root,
@@ -827,7 +881,12 @@ async fn read_merge_facts(
         merge_incoming_log_command(git, root, target, source, MAX_PREVIEW_COMMITS),
     )
     .await?;
-    let commits = if log.exit_code == 0 {
+    let commits = if tracking {
+        if log.exit_code != 0 || log.stdout_truncated {
+            return Err(AppError::new("merge_preview_failed", "提交列表读取失败或超出预览上限。"));
+        }
+        parse_history_records(&log.stdout)?
+    } else if log.exit_code == 0 {
         parse_history_records(&log.stdout).unwrap_or_default()
     } else {
         Vec::new()
@@ -837,17 +896,24 @@ async fn read_merge_facts(
         root,
         generation,
         internal_request_id(),
-        merge_incoming_files_command(git, root, target, source),
+        merge_incoming_files_command(git, root, diff_base, source),
     )
     .await?;
-    let mut files = if names.exit_code == 0 && !names.stdout_truncated {
+    let mut files = if tracking {
+        if names.exit_code != 0 || names.stdout_truncated {
+            return Err(AppError::new("merge_preview_failed", "文件清单读取失败或超出预览上限。"));
+        }
+        parse_name_status(&names.stdout)?
+    } else if names.exit_code == 0 && !names.stdout_truncated {
         parse_name_status(&names.stdout).unwrap_or_default()
     } else {
         Vec::new()
     };
     let files_total = u32::try_from(files.len()).unwrap_or(u32::MAX);
     files.truncate(MAX_LISTED_PATHS);
-    let (conflict_check, conflict_paths, generation) = if outgoing == 0 {
+    let (conflict_check, conflict_paths, generation) = if tracking {
+        ("unknown".to_string(), Vec::new(), generation)
+    } else if outgoing == 0 {
         ("clean".to_string(), Vec::new(), generation)
     } else {
         let (tree, generation) = run_read(
@@ -6632,6 +6698,59 @@ mod tests {
             "a merge probe must not scan the worktree twice"
         );
         assert_eq!(paths, 1, "resolve all sequencer paths with one Git process");
+    }
+
+    #[tokio::test]
+    async fn tracking_preview_pins_pushed_commits_and_never_merges() {
+        let fixture = crate::test_support::git_fixture("tracking-preview");
+        let backend = fixture.backend();
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+        let base = git_text(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-b", "feature"]);
+        fs::write(repo.join("pushed.txt"), "pushed").unwrap();
+        git(&repo, &["add", "pushed.txt"]);
+        git(&repo, &["commit", "-m", "pushed"]);
+        let pushed = git_text(&repo, &["rev-parse", "HEAD"]);
+        let source = "refs/remotes/origin/feature";
+        let target = "refs/remotes/origin/main";
+        git(&repo, &["update-ref", source, &pushed]);
+        git(&repo, &["checkout", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "target"]);
+        git(&repo, &["update-ref", target, "HEAD"]);
+        git(&repo, &["checkout", "feature"]);
+        fs::write(repo.join("local.txt"), "not pushed").unwrap();
+        git(&repo, &["add", "local.txt"]);
+        git(&repo, &["commit", "-m", "local only"]);
+        let head = git_text(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["branch", "origin/feature"]);
+        git(&repo, &["branch", "origin/main"]);
+        git(&repo, &["branch", "refs/remotes/origin/missing"]);
+        let path = repo_key(&repo);
+        let gen = generation(&backend, &repo);
+        let preview = merge_preview(&backend, &path, source, Some(target), gen, 1).await.unwrap();
+        assert!(!preview.can_start);
+        assert_eq!(preview.blocker.as_deref(), Some("tracking_preview"));
+        assert_eq!(preview.incoming, 1);
+        assert_eq!(preview.outgoing, 1);
+        assert_eq!(preview.commits[0].summary, "pushed");
+        assert_eq!(preview.base_oid.as_ref(), Some(&base));
+        assert_eq!(preview.source_oid.as_ref(), Some(&pushed));
+        assert_eq!(preview.files_total, 1);
+        assert_eq!(preview.files[0].path, "pushed.txt");
+        let missing = merge_preview(
+            &backend, &path, source, Some("refs/remotes/origin/missing"), gen, 2,
+        ).await.unwrap_err();
+        assert_eq!(missing.code, "branch_missing");
+        let denied = start_merge(&backend, &path, source, Some(target), None, gen, 3).await.unwrap_err();
+        assert_eq!(denied.code, "remote_target");
+        let equal = merge_preview(&backend, &path, source, Some(source), gen, 4).await.unwrap();
+        assert_eq!(equal.incoming, 0);
+        assert!(equal.files.is_empty());
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_text(&repo, &["branch", "--show-current"]), "feature");
+        assert_eq!(git_text(&repo, &["status", "--porcelain"]), "");
     }
 
     #[tokio::test]

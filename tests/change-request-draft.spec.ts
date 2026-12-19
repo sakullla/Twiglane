@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../src/lib/api", () => ({ api: mocks }));
 
+import { clearDraftSession } from "../src/lib/change-request-session";
 import ChangeRequestModal from "../src/lib/components/ChangeRequestModal.svelte";
 
 const opened = {
@@ -58,6 +59,7 @@ function show(extra: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  clearDraftSession();
   for (const mock of Object.values(mocks)) mock.mockReset();
   mocks.prepareChangeRequest.mockResolvedValue(ready);
   mocks.changeRequestTokenStatus.mockResolvedValue({ configured: true });
@@ -93,6 +95,8 @@ describe("草稿生成", () => {
     // 用户改过的内容不被自动覆盖；点「根据提交生成」才显式覆盖。
     await fireEvent.input(title, { target: { value: "我的标题" } });
     await fireEvent.click(screen.getByRole("button", { name: /根据提交生成/ }));
+    expect(title.value).toBe("我的标题");
+    await fireEvent.click(screen.getByRole("button", { name: "确认重新生成" }));
     await waitFor(() => expect(title.value).toBe("feat: 登录页重做"));
   });
 });

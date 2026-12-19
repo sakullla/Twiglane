@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../src/lib/api", () => ({ api: mocks }));
 
+import { clearDraftSession } from "../src/lib/change-request-session";
 import ChangeRequestModal from "../src/lib/components/ChangeRequestModal.svelte";
 import BranchSwitcher from "../src/lib/components/BranchSwitcher.svelte";
 
@@ -94,6 +95,7 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  clearDraftSession();
   for (const mock of Object.values(mocks)) mock.mockReset();
   mocks.branchList.mockResolvedValue({
     generation: 4,

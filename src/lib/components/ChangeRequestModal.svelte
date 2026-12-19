@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api } from "../api";
   import { draftChangeRequest } from "../change-request-draft";
+  import { draftKey, manualDraft, needsPlatformCheck, requirePlatformCheck, saveManualDraft } from "../change-request-session";
+  import { readTrackingPreview, type TrackingPreview } from "../change-request-preview";
+  import ChangeRequestPreview from "./ChangeRequestPreview.svelte";
   import { normalizeError } from "../errors";
   import type {
     BranchRecord,
@@ -89,6 +92,14 @@
   let commitsTruncated = $state(false);
   let draftLoading = $state(false);
   let draftFor = $state("");
+  let preview = $state.raw<TrackingPreview | null>(null);
+  let previewError = $state("");
+  let pendingChange = $state<"regenerate" | "clear" | null>(null);
+  let draftKeyActive = $state("");
+  let draftPrivate = $state(false);
+  let cleared = false;
+  let platformCheck = $state(false);
+  let manual = $derived(titleTouched || bodyTouched);
   /** 最近一次自动填入的内容：用来说明「已根据 N 个提交生成」。 */
   let generatedFrom = $state<number | null>(null);
 
@@ -180,6 +191,21 @@
     return names.map((name) => ({ name, remote: false, current: false, upstream: null, worktree: null }));
   });
 
+  // 分支或工作树切换可能早于弹窗卸载，不能把旧表单交给新仓库。
+  const initialSource = untrack(() => JSON.stringify([opened.summary.path, opened.snapshot.branch.name, opened.snapshot.branch.upstream]));
+  $effect(() => {
+    const source = JSON.stringify([opened.summary.path, opened.snapshot.branch.name, opened.snapshot.branch.upstream]);
+    if (source !== initialSource) {
+      untrack(() => {
+        serial++;
+        invalidatePreview();
+        prepared = null;
+        phase = { kind: "failed", code: "source_changed", message: "仓库或来源分支已切换，请重新打开创建窗口。" };
+        onClose();
+      });
+    }
+  });
+
   onMount(() => {
     void Promise.resolve()
       .then(() => api.branchList(opened.summary.path, opened.generation, nextId()))
@@ -200,6 +226,8 @@
   /** 准备：remote 为空时由原生按上游/唯一远程推断，多远程返回候选。 */
   async function start(remote: string | null, instanceUrl?: string) {
     if (tokenBusy) return;
+    invalidatePreview();
+    prepared = null;
     requestedRemote = remote;
     const path = opened.summary.path;
     const ticket = ++serial;
@@ -231,7 +259,7 @@
       if (!targetTouched) target = result.targetBranch;
       phase = { kind: "ready" };
       void readToken(result);
-      void loadDraft(result, target.trim(), false);
+      enterTarget(result);
     } catch (error) {
       if (!current(path, ticket)) return;
       prepared = null;
@@ -258,13 +286,15 @@
   async function callWithStaleRetry<T>(
     request: ChangeRequestPrepare,
     run: (generation: number) => Promise<T>,
+    valid: () => boolean = () => alive,
   ): Promise<T> {
+    const action = serial;
     const initial = currentGeneration(request);
     try {
       return await run(initial);
     } catch (error) {
       const failure = normalizeError(error);
-      if (failure.code !== "stale" || failure.generation === undefined || failure.generation === initial) {
+      if (!valid() || action !== serial || failure.code !== "stale" || failure.generation === undefined || failure.generation === initial) {
         throw error;
       }
       adoptPreparedGeneration(failure.generation);
@@ -290,80 +320,132 @@
     }
   }
 
-  /**
-   * 读取来源相对目标多出的提交并生成草稿。force 为真（用户点「重新生成」）时覆盖已改过的内容；
-   * 否则只填用户还没动过的字段。原生不支持这项读取时静默跳过。
-   */
-  async function loadDraft(request: ChangeRequestPrepare, targetBranch: string, force: boolean) {
-    if (typeof api.changeRequestDraft !== "function") return;
+  function invalidatePreview() {
+    draftSerial++;
+    if (draftTimer) clearTimeout(draftTimer);
+    draftTimer = null;
+    draftLoading = false;
+    preview = null;
+    previewError = "";
+    commits = null;
+    commitsTruncated = false;
+    draftFor = "";
+    generatedFrom = null;
+    pendingChange = null;
+  }
+
+  function enterTarget(request: ChangeRequestPrepare, debounce = false) {
+    invalidatePreview();
+    cleared = false;
+    const branch = target.trim();
+    draftKeyActive = draftKey(opened.summary.path, request, branch);
+    const saved = manualDraft(draftKeyActive);
+    titleTouched = saved?.title !== undefined;
+    bodyTouched = saved?.body !== undefined;
+    title = saved?.title ?? "";
+    body = saved?.body ?? "";
+    draftPrivate = false;
+    platformCheck = needsPlatformCheck(draftKeyActive);
+    if (platformCheck) {
+      phase = { kind: "unknown", message: "上次创建结果未知，请先在平台核对是否已创建。" };
+      return;
+    }
+    if (!branch) return;
+    if (debounce) {
+      draftLoading = true;
+      draftTimer = setTimeout(() => void loadDraft(request, branch), 300);
+    } else void loadDraft(request, branch);
+  }
+
+  // 改动发生时立刻保存人工字段，避免卸载或切换目标时读取新上下文。
+  function saveText(field: "title" | "body", value: string) {
+    if (field === "title") {
+      titleTouched = true;
+      title = value;
+    } else {
+      bodyTouched = true;
+      body = value;
+    }
+    pendingChange = null;
+    draftPrivate = !saveManualDraft(draftKeyActive, {
+      title: titleTouched ? title : undefined,
+      body: bodyTouched ? body : undefined,
+    });
+  }
+
+  async function loadDraft(request: ChangeRequestPrepare, targetBranch: string) {
+    invalidatePreview();
+    if (typeof api.changeRequestDraft !== "function" && typeof api.mergePreview !== "function") return;
     if (!targetBranch) return;
     const path = opened.summary.path;
-    const ticket = ++draftSerial;
+    const ticket = draftSerial;
+    const valid = () => alive && ticket === draftSerial && opened.summary.path === path && target.trim() === targetBranch;
     draftLoading = true;
     try {
-      const result = await callWithStaleRetry(request, (generation) =>
-        api.changeRequestDraft(
-          path,
-          request.remote,
-          request.sourceBranch,
-          targetBranch,
-          generation,
-          nextId(),
-        ),
+      const { draft, preview: range } = await callWithStaleRetry(
+        request, (generation) => readTrackingPreview(path, request, targetBranch, generation, nextId), valid,
       );
-      if (!alive || ticket !== draftSerial || opened.summary.path !== path) return;
-      if (!result || !Array.isArray(result.commits)) return;
-      commits = result.commits;
-      commitsTruncated = result.truncated === true;
+      if (!valid()) return;
+      if (range && range.generation !== currentGeneration(request)) throw new Error("仓库已变化，请重新读取。");
+      preview = range;
+      commits = draft.commits;
+      commitsTruncated = draft.truncated;
       draftFor = targetBranch;
-      applyDraft(force);
-    } catch {
-      if (!alive || ticket !== draftSerial) return;
-      commits = null;
+      if (!cleared) applyDraft();
+    } catch (error) {
+      if (valid()) previewError = normalizeError(error).message;
     } finally {
-      if (alive && ticket === draftSerial) draftLoading = false;
+      if (valid()) draftLoading = false;
     }
   }
 
-  function applyDraft(force: boolean) {
-    const request = prepared;
-    if (!request || commits === null || !editable) return;
-    const draft = draftChangeRequest(commits, request.sourceBranch, commitsTruncated);
-    // 没有任何提交、也整理不出分支名时不填空内容，保留用户已有输入。
-    if (!draft.title && !draft.body) return;
-    let changed = false;
-    if ((force || !titleTouched) && draft.title) {
-      title = draft.title;
-      titleTouched = false;
-      changed = true;
-    }
-    if ((force || !bodyTouched) && (draft.body || force)) {
-      body = draft.body;
-      bodyTouched = false;
-      changed = true;
-    }
-    if (changed) generatedFrom = commits.length;
+  function applyDraft() {
+    if (!prepared || commits === null || !editable) return;
+    const draft = draftChangeRequest(commits, prepared.sourceBranch, commitsTruncated);
+    if (!titleTouched) title = draft.title;
+    if (!bodyTouched) body = draft.body;
+    if (!titleTouched || !bodyTouched) generatedFrom = commits.length;
   }
 
-  /** 目标分支变了：稍等输入停顿后按新目标重新读取草稿原料。 */
   function onTargetInput() {
     targetTouched = true;
-    if (draftTimer) clearTimeout(draftTimer);
-    const request = prepared;
-    if (!request) return;
-    draftTimer = setTimeout(() => {
-      draftTimer = null;
-      const next = target.trim();
-      if (next && next !== draftFor) void loadDraft(request, next, false);
-    }, 450);
+    if (prepared) enterTarget(prepared, true);
+  }
+
+  function discardManual(regenerate: boolean) {
+    pendingChange = null;
+    cleared = !regenerate;
+    saveManualDraft(draftKeyActive, {});
+    titleTouched = bodyTouched = draftPrivate = false;
+    title = body = "";
+    generatedFrom = null;
+    if (regenerate) applyDraft();
   }
 
   function regenerate() {
-    const request = prepared;
-    if (!request) return;
-    const next = target.trim();
-    if (next && next === draftFor && commits !== null) applyDraft(true);
-    else void loadDraft(request, next, true);
+    cleared = false;
+    if (manual) pendingChange = "regenerate";
+    else applyDraft();
+  }
+
+  function retryPreview() {
+    if (!prepared) return;
+    if (!titleTouched) title = "";
+    if (!bodyTouched) body = "";
+    void loadDraft(prepared, target.trim());
+  }
+
+  $effect(() => {
+    if (prepared && preview && editable && preview.generation !== currentGeneration(prepared)) {
+      untrack(retryPreview);
+    }
+  });
+
+  function checkedPlatform() {
+    requirePlatformCheck(draftKeyActive, false);
+    platformCheck = false;
+    phase = { kind: "ready" };
+    retryPreview();
   }
 
   async function saveToken() {
@@ -434,6 +516,8 @@
     if (!request || !canSubmit) return;
     const path = opened.summary.path;
     const ticket = ++serial;
+    const key = draftKeyActive;
+    const submittedDraft = manualDraft(key);
     phase = { kind: "submitting", via: "api" };
     try {
       const outcome = await api.createChangeRequest(
@@ -446,6 +530,10 @@
         nextId(),
         request,
       );
+      if (outcome.status === "created") {
+        // 用户在切仓后可能已重新开窗编辑，不清除这一请求之后的新草稿。
+        if (manualDraft(key) === submittedDraft) saveManualDraft(key, {});
+      } else if (outcome.status !== "fallbackOpened") requirePlatformCheck(key, true);
       if (!current(path, ticket)) return;
       if (outcome.status === "created") phase = { kind: "created", outcome };
       else if (outcome.status === "fallbackOpened") phase = { kind: "fallback", outcome, via: "api" };
@@ -455,8 +543,9 @@
           message: "平台返回了无法确认的结果：请先在平台核对是否已创建，不要直接重复创建。",
         };
     } catch (error) {
-      if (!current(path, ticket)) return;
       const failure = normalizeError(error);
+      if (failure.code === "change_request_unknown") requirePlatformCheck(key, true);
+      if (!current(path, ticket)) return;
       if (failure.generation !== undefined) adoptPreparedGeneration(failure.generation);
       if (failure.code === "change_request_unknown") {
         // 请求可能已经发出：只提示核对，不给再次创建的按钮。
@@ -720,7 +809,10 @@
             {:else if generatedFrom !== null && generatedFrom > 0}
               <span class="cr-draft-status">已根据 {generatedFrom}{commitsTruncated ? "+" : ""} 个提交生成</span>
             {/if}
-            {#if commits !== null || typeof api.changeRequestDraft === "function"}
+            {#if manual && editable}
+              <button type="button" class="btn btn-ghost btn-sm" onclick={() => (pendingChange = "clear")}>清除草稿</button>
+            {/if}
+            {#if commits !== null}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm cr-regen"
@@ -737,8 +829,8 @@
             autocomplete="off"
             readonly={!editable}
             placeholder="一句话说明这个合并请求要做什么"
-            oninput={() => (titleTouched = true)}
-            bind:value={title}
+            oninput={(event) => saveText("title", event.currentTarget.value)}
+            value={title}
           />
         </div>
         <div class="cr-field">
@@ -749,10 +841,27 @@
             rows="6"
             readonly={!editable}
             placeholder="可以留空；也可以点「根据提交生成」整理提交列表"
-            oninput={() => (bodyTouched = true)}
-            bind:value={body}
+            oninput={(event) => saveText("body", event.currentTarget.value)}
+            value={body}
           ></textarea>
         </div>
+        {#if pendingChange && editable}
+          <div class="cr-inline" role="alert">
+            <span class="cr-warn">{pendingChange === "clear" ? "清除本次草稿及表单内容？" : "重新生成会覆盖你编辑的标题和描述。"}</span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => (pendingChange = null)}>保留编辑</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick={() => discardManual(pendingChange === "regenerate")}>
+              {pendingChange === "clear" ? "确认清除" : "确认重新生成"}
+            </button>
+          </div>
+        {:else if manual}
+          <p class="cr-hint">{draftPrivate ? "文本可能含凭据，未保存草稿。" : "手动编辑按分支组合保留，退出应用后清空。"}</p>
+        {/if}
+        {#if previewError}
+          <div class="cr-hint cr-warn" role="alert">
+            无法预览当前范围。{previewError}
+            <button type="button" class="cr-link" disabled={!editable} title={editable ? "重新核对当前分支范围" : "请先核对创建结果"} onclick={retryPreview}>重新读取预览</button>
+          </div>
+        {/if}
         {#if commits !== null && commits.length > 0}
           <details class="cr-commits">
             <summary><Icon name="chevron-right" size={12} />包含 {commits.length}{commitsTruncated ? "+" : ""} 个提交（{info.sourceBranch} → {draftFor}）</summary>
@@ -763,7 +872,12 @@
             </ol>
           </details>
         {:else if commits !== null && draftFor}
-          <p class="cr-hint">远程跟踪分支里没有找到 {info.sourceBranch} 相对 {draftFor} 的新提交；如果刚推送过，可先拉取再重新生成。</p>
+          <p class="cr-hint">远程跟踪分支里没有找到 {info.sourceBranch} 相对 {draftFor} 的新提交；如果刚推送过，可先获取更新再重新读取。</p>
+        {/if}
+        {#if preview}
+          {#key preview}
+            <ChangeRequestPreview {opened} {preview} {nextId} onRefresh={retryPreview} disabled={!editable} />
+          {/key}
         {/if}
       </section>
 
@@ -855,6 +969,9 @@
       <button type="button" class="btn btn-primary" onclick={onClose}>完成</button>
     {:else if phase.kind === "unknown"}
       <span class="spacer"></span>
+      {#if platformCheck && prepared}
+        <button type="button" class="btn btn-ghost" onclick={checkedPlatform}>已核对平台，继续编辑</button>
+      {/if}
       <button type="button" class="btn btn-secondary" onclick={onClose}>关闭</button>
     {:else}
       {#if prepared && (editable || submitting) && phase.kind !== "failed"}
@@ -969,7 +1086,7 @@
 
   .cr-form { display: flex; flex-direction: column; gap: var(--space-12); }
   .cr-field { display: flex; flex-direction: column; gap: 6px; }
-  .cr-field-head { display: flex; align-items: center; gap: var(--space-8); min-height: 24px; }
+  .cr-field-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); min-height: 24px; }
   .cr-draft-status { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-subtle); font-size: var(--text-xs); }
   .cr-draft-status .spinner { width: 11px; height: 11px; border-width: 1.5px; }
   .cr-regen { color: var(--accent-text); }

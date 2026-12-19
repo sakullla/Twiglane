@@ -4156,6 +4156,17 @@ async fn finish_write(
                         if let Some(note) = credential_note_of(&response) {
                             result["credentialNote"] = json!(note);
                         }
+                        // This status was re-read after the write. Only the matching
+                        // original response can identify a partial discard backup.
+                        if matches!(pending.wire_op(), "discardHunks" | "discardLines") {
+                            if let Some(status) = result["snapshot"]["status"].as_object_mut() {
+                                for name in ["backupId", "backupSkipped"] {
+                                    if let Some(value) = response["snapshot"].get(name) {
+                                        status.insert(name.to_owned(), value.clone());
+                                    }
+                                }
+                            }
+                        }
                         let field = write_result_field(pending.wire_op());
                         if let Some((field, value)) = field.and_then(|field| response.get(field).map(|value| (field, value))) {
                             result[field] = value.clone();

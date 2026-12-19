@@ -112,8 +112,6 @@ export interface CommandState {
   externalTerminalReason?: string | null;
   /** 忽略规则编辑不可用的原因（远端组件版本过旧）。 */
   ignoreRulesReason?: string | null;
-  /** 最近放弃不可用的原因（远端组件版本过旧）。 */
-  discardBackupsReason?: string | null;
   /**
    * 逐行追溯的目标：null 时给出原因（没有选中文件、远端仓库等）。open 表示面板已经打开，
    * 再执行一次就是关闭。
@@ -718,10 +716,10 @@ const TASK_COMMANDS: CommandSpec[] = [
   {
     id: "task.discardBackups",
     group: "任务",
-    title: "最近放弃…",
-    hint: "查看最近放弃的改动并按文件恢复",
-    available: (state) => hasRepo(state) && !state.discardBackupsReason,
-    reason: (state) => (!state.hasRepo ? "先打开一个仓库" : (state.discardBackupsReason ?? "当前不可用")),
+    title: "撤销与恢复…",
+    hint: "查看最近放弃的备份、撤销未推送的提交或通过操作记录恢复",
+    available: hasRepo,
+    reason: hasRepoReason,
   },
   {
     id: "task.externalTools",

@@ -1254,7 +1254,7 @@ async fn discard_hunks(
     request_id: u64,
     context: Option<u32>,
     diff_algorithm: Option<crate::model::DiffAlgorithm>,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<crate::git::changes::DiscardPatchResult, AppError> {
     crate::git::changes::discard_hunks_with_options(
         state.inner(),
         &path,
@@ -1285,7 +1285,7 @@ async fn discard_lines(
     request_id: u64,
     context: Option<u32>,
     diff_algorithm: Option<crate::model::DiffAlgorithm>,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<crate::git::changes::DiscardPatchResult, AppError> {
     crate::git::changes::discard_lines_with_options(
         state.inner(),
         &path,

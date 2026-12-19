@@ -1870,7 +1870,6 @@
     externalEditorReason: unconfiguredReason(externalTools, "editor"),
     externalTerminalReason: unconfiguredReason(externalTools, "terminal"),
     ignoreRulesReason: opened ? ignoreRulesReason : null,
-    discardBackupsReason: discardBackupsUnavailable,
     fileHistory: navigationState,
     unbornHead: opened ? Boolean(opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) : false,
     draft,
@@ -2275,47 +2274,47 @@
 
   function openDiscardBackups(focusId: string | null = null, autoRestore = false) {
     if (!opened) return;
-    if (discardBackupsUnavailable) {
+    if (focusId && discardBackupsUnavailable) {
       notice(discardBackupsUnavailable, "warn");
       return;
     }
     discardBackupsRequest = { focusId, autoRestore };
   }
 
-  /** 整文件放弃完成：同一条通知说明结果并给出「恢复」，不再另弹一条成功提示。 */
-  function onDiscarded(result: { files: unknown[]; backupId?: string | null }, repo: string) {
-    if (!result.backupId || opened?.summary.path !== repo) return;
-    const message = phaseNote ?? `已放弃 ${result.files.length} 个文件的修改。`;
+  function reportDiscard(repo: string, message: string, result: { backupId?: string | null; backupSkipped?: string[] }) {
+    if (opened?.summary.path !== repo) return;
+    const id = result.backupId;
+    const epoch = repositoryEpoch;
     phaseNote = null;
-    const backupId = result.backupId;
+    live = message;
+    function show(restore: boolean) {
+      if (epoch !== repositoryEpoch || opened?.summary.path !== repo || !id) return;
+      openDiscardBackups(id, restore);
+    }
+    const backed = id && !discardBackupsUnavailable;
     toasts.push({
       tone: "success",
-      message,
-      dedupeKey: "discard-restore",
+      message: message + (result.backupSkipped?.length ? "有 " + result.backupSkipped.length + " 个文件未备份。"
+        : !backed ? "没有可核对的备份回执。" : ""),
+      dedupeKey: id ? "discard-restore-" + id : "discard-no-backup",
       timeout: 10000,
-      actions: [
-        { label: "恢复", primary: true, run: () => openDiscardBackups(backupId, true) },
-        { label: "最近放弃…", run: () => openDiscardBackups(backupId, false) },
-      ],
+      actions: backed ? [
+        { label: "恢复", primary: true, run: () => show(true) },
+        { label: "最近放弃…", run: () => show(false) },
+      ] : [],
     });
   }
 
-  /** 按块 / 按行放弃没有返回备份 ID：通知里给出「最近放弃…」，最新的一条就是这次。 */
-  function noticeDiscardPatch(message: string) {
-    phaseNote = null;
-    live = message;
-    toasts.push({
-      tone: "success",
-      message,
-      dedupeKey: "discard-restore",
-      timeout: 10000,
-      actions: discardBackupsUnavailable ? [] : [{ label: "最近放弃…", primary: true, run: () => openDiscardBackups() }],
-    });
+  function onDiscarded(result: { files: unknown[]; backupId?: string | null; backupSkipped?: string[] }, repo: string) {
+    reportDiscard(repo, phaseNote ?? `已放弃 ${result.files.length} 个文件的修改。`, result);
   }
 
   /** 换仓库时收起只属于原仓库的通知：撤销提交 / 暂存、身份提示。 */
   function dismissRepoToasts() {
     if (commitUndo) toasts.dismiss(commitUndo.id);
+    for (const item of toasts.items) {
+      if (item.dedupeKey?.startsWith("discard-restore-")) toasts.dismiss(item.id);
+    }
     if (stageUndo) toasts.dismiss(stageUndo.id);
     commitUndo = null;
     stageUndo = null;
@@ -5530,11 +5529,12 @@
   }
 
   /**
-   * 按块放弃修改（仅本地未暂存已跟踪文本文件）：走同一写锁与 snapshot 校验。
+   * 按块放弃修改（仅未暂存已跟踪文本文件）：走同一写锁与 snapshot 校验。
    * 过期时拒绝写入并刷新差异，不丢弃提交说明草稿。
    */
   async function discardHunkOf(choice: FileSelection, currentDiff: DiffResponse, hunk: DiffHunk) {
     const current = opened;
+    const epoch = repositoryEpoch;
     if (!current || pending || reading || choice.side !== "unstaged") return;
     pending = "discard-hunk";
     live = "正在放弃所选代码块修改";
@@ -5551,21 +5551,22 @@
         file?.originalPath ?? null,
         ...diffWriteExtraArgs(),
       );
-      if (opened?.summary.path !== current.summary.path) return;
+      if (epoch !== repositoryEpoch || opened?.summary.path !== current.summary.path) return;
       banner = null;
       applySnapshot(snapshot);
-      noticeDiscardPatch("已放弃所选代码块的未暂存修改");
+      reportDiscard(current.summary.path, "已放弃所选代码块的未暂存修改。", snapshot);
     } catch (error) {
-      if (opened?.summary.path === current.summary.path) handleMutationError(error);
+      if (epoch === repositoryEpoch && opened?.summary.path === current.summary.path) handleMutationError(error);
       throw error;
     } finally {
       pending = null;
     }
   }
 
-  /** 按行放弃修改（仅本地未暂存已跟踪文本文件）：走同一写锁与 snapshot 校验。 */
+  /** 按行放弃修改（仅未暂存已跟踪文本文件）：走同一写锁与 snapshot 校验。 */
   async function discardLinesOf(choice: FileSelection, currentDiff: DiffResponse, lines: DiffLineSelection[]) {
     const current = opened;
+    const epoch = repositoryEpoch;
     if (!current || pending || reading || choice.side !== "unstaged" || lines.length === 0) return;
     pending = "discard-line";
     live = "正在放弃选中行修改";
@@ -5582,12 +5583,12 @@
         file?.originalPath ?? null,
         ...diffWriteExtraArgs(),
       );
-      if (opened?.summary.path !== current.summary.path) return;
+      if (epoch !== repositoryEpoch || opened?.summary.path !== current.summary.path) return;
       banner = null;
       applySnapshot(snapshot);
-      noticeDiscardPatch(`已放弃选中的 ${lines.length} 行未暂存修改`);
+      reportDiscard(current.summary.path, `已放弃选中的 ${lines.length} 行未暂存修改。`, snapshot);
     } catch (error) {
-      if (opened?.summary.path === current.summary.path) handleMutationError(error);
+      if (epoch === repositoryEpoch && opened?.summary.path === current.summary.path) handleMutationError(error);
       throw error;
     } finally {
       pending = null;
@@ -7363,6 +7364,8 @@
         fileEditor.retainRepository("");
         editOrigin = null;
         editRequest = null;
+        dismissRepoToasts();
+        discardBackupsRequest = null;
         opened = null;
         trail = emptyTrail();
         syncIssue = null;
@@ -9151,7 +9154,6 @@
     onIgnoreRules={opened ? openIgnoreRules : undefined}
     ignoreRulesDisabledReason={ignoreRulesReason}
     onDiscardBackups={opened ? () => openDiscardBackups() : undefined}
-    discardBackupsDisabledReason={discardBackupsUnavailable}
     onRevealRepo={opened ? () => { if (opened) void revealRepoRoot(opened.summary.path); } : undefined}
     onCopyRepoPath={opened ? () => runCommand("repo.copyPath") : undefined}
   >
@@ -9648,6 +9650,7 @@
                         onFailure={handleMutationError}
                         onNotice={notice}
                         onMerge={() => runCommand("task.merge")}
+                        discardBackupReason={discardBackupsUnavailable}
                         {onDiscarded}
                       />
                     {/if}
@@ -9724,6 +9727,8 @@
                   onStageLines={(lines) => {
                     if (selected && diff) void stageLinesOf(selected, diff, lines);
                   }}
+                  discardBlockedReason={selected && entryDrafts.includes(selected.path) ? "请先保存或放弃当前文件的编辑草稿" : null}
+                  discardBackupReason={discardBackupsUnavailable}
                   onDiscardHunk={selected && diff ? (hunk) => discardHunkOf(selected!, diff!, hunk) : undefined}
                   onDiscardLines={selected && diff ? (lines) => discardLinesOf(selected!, diff!, lines) : undefined}
                   untracked={selected ? (filesByPath.get(selected.path)?.untracked ?? false) : false}
@@ -10688,6 +10693,7 @@
     onFailure={handleMutationError}
     onNotice={notice}
     onMerge={() => runCommand("task.merge")}
+    discardBackupReason={discardBackupsUnavailable}
     {onDiscarded}
   />
   {#if discardBackupsRequest}
@@ -10697,6 +10703,22 @@
       {nextId}
       focusId={discardBackupsRequest.focusId}
       autoRestore={discardBackupsRequest.autoRestore}
+      unavailable={discardBackupsUnavailable}
+      dirtyPaths={entryDrafts}
+      onUndo={(oid) => {
+        const repo = opened?.summary.path;
+        discardBackupsRequest = null;
+        void tick().then(() => {
+          if (opened && opened.summary.path === repo && opened.snapshot.branch.headOid === oid) void recovery?.undoLatest(oid);
+        });
+      }}
+      onReflog={() => {
+        const repo = opened?.summary.path;
+        discardBackupsRequest = null;
+        void tick().then(() => {
+          if (opened && opened.summary.path === repo) runCommand("task.reflog");
+        });
+      }}
       onClose={() => (discardBackupsRequest = null)}
       onSnapshot={applySnapshot}
       onNotice={notice}

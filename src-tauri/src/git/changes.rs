@@ -801,6 +801,16 @@ async fn read_blob_bounded(
     Ok(scheduled.output.stdout)
 }
 
+/// Keep the snapshot wire format and bind recovery to this exact discard.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardPatchResult {
+    #[serde(flatten)]
+    pub snapshot: StatusSnapshot,
+    pub backup_id: Option<String>,
+    pub backup_skipped: Vec<String>,
+}
+
 /// 按块放弃未暂存的已跟踪文本改动（直接逆向应用补丁到工作区）。
 /// 拒绝 staged、untracked、binary、truncated 或过期的 snapshot。
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -814,7 +824,7 @@ pub async fn discard_hunks(
     snapshot: &str,
     generation: u64,
     request_id: u64,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<DiscardPatchResult, AppError> {
     discard_hunks_with_options(
         backend,
         path,
@@ -844,7 +854,7 @@ pub async fn discard_hunks_with_options(
     request_id: u64,
     context: u32,
     algorithm: crate::model::DiffAlgorithm,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<DiscardPatchResult, AppError> {
     if hunks.is_empty() {
         return Err(AppError::new(
             "empty_hunks",
@@ -880,7 +890,7 @@ pub async fn discard_lines(
     snapshot: &str,
     generation: u64,
     request_id: u64,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<DiscardPatchResult, AppError> {
     discard_lines_with_options(
         backend,
         path,
@@ -910,7 +920,7 @@ pub async fn discard_lines_with_options(
     request_id: u64,
     context: u32,
     algorithm: crate::model::DiffAlgorithm,
-) -> Result<StatusSnapshot, AppError> {
+) -> Result<DiscardPatchResult, AppError> {
     if lines.is_empty() {
         return Err(AppError::new(
             "empty_lines",
@@ -949,7 +959,7 @@ async fn discard_patch<F>(
     context: u32,
     algorithm: crate::model::DiffAlgorithm,
     build: F,
-) -> Result<StatusSnapshot, AppError>
+) -> Result<DiscardPatchResult, AppError>
 where
     F: FnOnce(&crate::git::patch::ParsedDiff) -> Result<Vec<u8>, AppError>,
 {
@@ -1108,7 +1118,9 @@ where
         })
         .await;
     // 无论成功与否都记下放弃后的状态；未改动时清单会被删除。
-    let _ = crate::git::discard_backup::finish_in_guard(&mut guard, &git.path, &root, pending).await;
+    let backup_skipped = pending.skipped().to_vec();
+    let backup_id =
+        crate::git::discard_backup::finish_in_guard(&mut guard, &git.path, &root, pending).await;
     let applied = match applied {
         Ok(applied) => applied,
         Err(error) => return Err(finish_error(guard, error)),
@@ -1120,13 +1132,18 @@ where
         ));
     }
     let generation = guard.finish();
-    settle_read!(backend, &root, generation, |current| read_status(
+    let snapshot = settle_read!(backend, &root, generation, |current| read_status(
         backend,
         &root,
         current,
         internal_request_id()
     )
-    .await)
+    .await)?;
+    Ok(DiscardPatchResult {
+        snapshot,
+        backup_id,
+        backup_skipped,
+    })
 }
 
 pub async fn commit_index(
@@ -3382,7 +3399,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(after.generation > diff.generation);
+        assert!(after.snapshot.generation > diff.generation);
+        assert!(after.backup_id.is_some());
         let content = fs::read_to_string(repo.join("demo.txt")).unwrap();
         let updated: Vec<&str> = content.lines().collect();
         assert_eq!(updated[1], "line-2");
@@ -3429,7 +3447,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(after.generation > diff.generation);
+        assert!(after.snapshot.generation > diff.generation);
+        assert!(after.backup_id.is_some());
         assert_eq!(
             fs::read_to_string(repo.join("demo.txt")).unwrap(),
             "a\nb-mod\nc\nd\n"
@@ -4036,7 +4055,7 @@ mod tests {
             "app.txt",
             None,
             false,
-            discarded.generation,
+            discarded.snapshot.generation,
             10,
             0,
             0,

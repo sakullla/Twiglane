@@ -200,6 +200,8 @@ const mocks = vi.hoisted(() => ({
   compareFileDiff: vi.fn(),
   fileHistory: vi.fn(),
   discardChanges: vi.fn(),
+  discardBackupsList: vi.fn(),
+  discardBackupRestore: vi.fn(),
   undoCommit: vi.fn(),
   detectGit: vi.fn(),
   setGitExecutable: vi.fn(),
@@ -507,6 +509,37 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
   afterEach(() => {
     cleanup();
     toasts.clear();
+  });
+
+  it("连续按块放弃只用各自回执恢复，旧组件不复用上次记录", async () => {
+    configureDefaults();
+    await openInitialRepo();
+    const ids = ["backup-A", "backup-B"];
+    mocks.discardBackupsList.mockResolvedValue({
+      generation: 8,
+      backups: [...ids].reverse().map((id) => ({
+        id, createdAt: 1, expiresAt: Date.now() / 1000 + 3600,
+        files: [{ path: "src/lib/alpha.ts", untracked: false, hasWorktree: true, hasIndex: false, size: 10 }],
+      })),
+    });
+    mocks.discardBackupRestore.mockResolvedValue({
+      generation: 9, restored: ["src/lib/alpha.ts"], conflicts: [], skipped: [], snapshot: { ...defaultSnapshot, generation: 9 },
+    });
+    for (const [index, backupId] of [...ids, undefined].entries()) {
+      mocks.discardHunks.mockResolvedValueOnce({ ...defaultSnapshot, generation: 6 + index, backupId });
+      const button = await screen.findByRole("button", { name: "放弃此块" });
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      await fireEvent.click(button);
+      const note = await screen.findByText(/放弃前备份整个文件/);
+      const dialog = note.closest<HTMLElement>("[role=dialog], [role=alertdialog]")!;
+      await fireEvent.click(within(dialog).getByRole("button", { name: "放弃此块" }));
+      await waitFor(() => expect(mocks.discardHunks).toHaveBeenCalledTimes(index + 1));
+    }
+    await waitFor(() => expect(toasts.items.some((item) => item.message.includes("没有可核对的备份回执"))).toBe(true));
+    const actions = toasts.items.filter((item) => item.dedupeKey?.startsWith("discard-restore-"));
+    expect(actions.map((item) => item.dedupeKey)).toEqual(ids.map((id) => "discard-restore-" + id));
+    await actions[0].actions[0].run();
+    await waitFor(() => expect(mocks.discardBackupRestore).toHaveBeenCalledWith(repoPath, ids[0], null, [], 8, expect.any(Number)));
   });
 
   it("R2：设置里切换 Diff 算法后持久化、重读 loadDiff、透传 stageHunks，且 DiffView 工具栏不出现独立算法按钮", async () => {

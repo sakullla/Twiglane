@@ -116,9 +116,8 @@
     /** 「忽略规则…」入口与不可用原因（远端组件过旧）。 */
     onIgnoreRules?: () => void;
     ignoreRulesDisabledReason?: string | null;
-    /** 「最近放弃…」入口与不可用原因。 */
+    /** 「撤销与恢复…」入口。 */
     onDiscardBackups?: () => void;
-    discardBackupsDisabledReason?: string | null;
   }
 
   let {
@@ -175,7 +174,6 @@
     onIgnoreRules,
     ignoreRulesDisabledReason = null,
     onDiscardBackups,
-    discardBackupsDisabledReason = null,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -478,9 +476,8 @@
     if (onDiscardBackups) {
       repoGroup.push({
         id: "discard-backups",
-        label: "最近放弃…",
+        label: "撤销与恢复…",
         icon: "rotate-ccw",
-        disabledReason: discardBackupsDisabledReason ?? undefined,
         run: () => onDiscardBackups?.(),
       });
     }

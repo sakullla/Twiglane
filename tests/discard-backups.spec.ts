@@ -7,7 +7,7 @@ const discardBackupRestore = vi.hoisted(() => vi.fn());
 const discardChanges = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/lib/api", () => ({
-  api: { discardBackupsList, discardBackupRestore, discardChanges },
+  api: { reflogList: async () => ({ entries: [{ oid: "abcdef123", message: "commit demo" }] }), discardBackupsList, discardBackupRestore, discardChanges },
 }));
 
 import DiscardBackups, { conflictReason, resolveRestoreRetry } from "../src/lib/components/DiscardBackups.svelte";
@@ -232,6 +232,42 @@ describe("最近放弃：列表与恢复（R17）", () => {
     renderBackups();
     expect(await screen.findByText("远端组件需要升级")).toBeTruthy();
     expect(screen.getByText("远端组件版本较旧，请升级后再使用最近放弃。")).toBeTruthy();
+  });
+
+  it("统一入口只转交原提交和操作记录的预览，旧组件不读取备份", async () => {
+    const onUndo = vi.fn();
+    const onReflog = vi.fn();
+    renderBackups({ onUndo, onReflog, unavailable: "需要升级组件" });
+    expect(await screen.findByText(/操作记录 · abcdef12/)).toBeTruthy();
+    expect(screen.getByText("需要升级组件")).toBeTruthy();
+    await fireEvent.click(screen.getByText("核对并预览撤销"));
+    await fireEvent.click(screen.getByText("查看操作记录"));
+    expect(onUndo).toHaveBeenCalledWith(snapshot.branch.headOid);
+    expect(onReflog).toHaveBeenCalledOnce();
+    expect(discardBackupsList).not.toHaveBeenCalled();
+    expect(discardBackupRestore).not.toHaveBeenCalled();
+  });
+
+  it("关闭后迟到的备份清单不能自动恢复，未保存草稿阻止覆盖", async () => {
+    let resolve!: (value: unknown) => void;
+    discardBackupsList.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const auto = { focusId: backups[0].id, autoRestore: true };
+    renderBackups(auto).unmount();
+    resolve({ generation: 5, backups });
+    renderBackups({ ...auto, dirtyPaths: ["src/app.ts"] });
+    await screen.findByText(/有未保存的编辑/);
+    expect(discardBackupRestore).not.toHaveBeenCalled();
+  });
+
+  it("过期的覆盖选择不可自动重放", async () => {
+    discardBackupRestore.mockResolvedValueOnce(restoreResult({ conflicts: [{ path: "notes.txt", reason: "modified" }] }))
+      .mockRejectedValueOnce({ code: "stale", generation: 7, message: "changed" });
+    renderBackups();
+    await fireEvent.click(await screen.findByRole("button", { name: "恢复 notes.txt" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /全部覆盖/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /继续恢复/ }));
+    await screen.findByText(/覆盖选择已清除/);
+    expect(discardBackupRestore).toHaveBeenCalledTimes(2);
   });
 
   it("写锁中恢复按钮禁用并说明原因", async () => {

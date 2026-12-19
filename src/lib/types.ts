@@ -226,6 +226,9 @@ export interface BranchInfo {
 }
 
 export interface StatusSnapshot {
+  /** Present only on the immediate receipt of a hunk or line discard. */
+  backupId?: string | null;
+  backupSkipped?: string[];
   generation: number;
   branch: BranchInfo;
   files: FileChange[];

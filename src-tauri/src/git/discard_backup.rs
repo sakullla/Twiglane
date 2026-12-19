@@ -1261,7 +1261,7 @@ mod tests {
         let diff = crate::git::changes::load_diff(&backend, &path, "demo.txt", None, false, start, 2, 0, 0)
             .await
             .unwrap();
-        crate::git::changes::discard_hunks(
+        let receipt = crate::git::changes::discard_hunks(
             &backend,
             &path,
             "demo.txt",
@@ -1277,7 +1277,9 @@ mod tests {
         assert_ne!(fs::read_to_string(repo.join("demo.txt")).unwrap(), modified);
         let list = discard_backups_list(&backend, &path, 0, 4).await.unwrap();
         assert_eq!(list.backups.len(), 1);
-        let id = list.backups[0].id.clone();
+        let id = receipt.backup_id.expect("the receipt identifies this discard");
+        assert_eq!(list.backups[0].id, id);
+        assert!(receipt.backup_skipped.is_empty());
         assert_eq!(list.backups[0].files[0].path, "demo.txt");
         let restored = discard_backup_restore(
             &backend,
@@ -1292,6 +1294,23 @@ mod tests {
         .unwrap();
         assert!(restored.conflicts.is_empty());
         assert_eq!(fs::read_to_string(repo.join("demo.txt")).unwrap(), modified);
+    }
+
+    #[tokio::test]
+    async fn discard_stops_before_mutation_if_manifest_cannot_be_saved() {
+        let fixture = crate::test_support::git_fixture("discard-backup-blocked");
+        let backend = fixture.backend();
+        let repo = base_repo(&fixture);
+        fs::write(repo.join("a.txt"), "still here\n").unwrap();
+        let (path, start) = open(&backend, &repo).await;
+        let dir = backups_dir(&repo).unwrap();
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::write(dir, "cannot be a directory").unwrap();
+        let error = discard_changes(&backend, &path, &["a.txt".to_string()], true, start, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "discard_backup_failed");
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "still here\n");
     }
 
     #[tokio::test]

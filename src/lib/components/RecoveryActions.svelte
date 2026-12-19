@@ -40,10 +40,11 @@
      * 放弃写入完成（R17）：result.backupId 有值时可从「最近放弃」恢复，外壳据此给出带「恢复」的提示。
      * 只在结果仍属于当前仓库时调用。
      */
+    discardBackupReason?: string | null;
     onDiscarded?: (result: DiscardResult, repository: string) => void;
   }
 
-  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", onSettled, onDiscarded }: Props = $props();
+  let { opened, disabled, nextId, onSnapshot, onFailure, onNotice, onMerge, variant = "toolbar", onSettled, onDiscarded, discardBackupReason = null }: Props = $props();
 
   let mode = $state<"discard" | "undo" | "revert" | "amend" | null>(null);
   let plans = $state<DiscardFilePlan[]>([]);
@@ -311,8 +312,8 @@
       }
       onSnapshot(result.snapshot);
       onNotice(
-        result.backupId
-          ? `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。可在「最近放弃」中恢复（最多保留 ${DISCARD_BACKUP_TTL_DAYS} 天、最近 ${DISCARD_BACKUP_MAX_COUNT} 次放弃）。`
+        result.backupId && !discardBackupReason
+          ? `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。${result.backupSkipped?.length ? "仅已备份的内容" : ""}可在「最近放弃」中恢复（最多保留 ${DISCARD_BACKUP_TTL_DAYS} 天、最近 ${DISCARD_BACKUP_MAX_COUNT} 次放弃）。`
           : `已放弃 ${result.files.length} 个所选文件的修改，其他文件保持原内容。`,
       );
       resetDiscard();
@@ -771,6 +772,7 @@
    * 过大或非普通文件不会备份，在确认前就逐一列出。
    */
   let discardNotes = $derived.by((): ConfirmNote[] => {
+    if (discardBackupReason) return [{ tone: "warn", text: discardBackupReason + "。无法保证找回本次放弃的修改。" }];
     const notes: ConfirmNote[] = [
       {
         tone: "info",

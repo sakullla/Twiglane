@@ -48,7 +48,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import type { DiscardBackup, DiscardBackupFile, DiscardRestoreResult, OpenedRepository, StatusSnapshot } from "../types";
@@ -74,6 +74,10 @@
     focusId?: string | null;
     /** 打开后立即恢复 focusId 的全部文件；有冲突时停在逐个确认。 */
     autoRestore?: boolean;
+    unavailable?: string | null;
+    dirtyPaths?: string[];
+    onUndo?: (oid: string) => void;
+    onReflog?: () => void;
     returnFocus?: HTMLElement | null;
   }
 
@@ -87,10 +91,36 @@
     onGeneration,
     focusId = null,
     autoRestore = false,
+    unavailable = null,
+    dirtyPaths = [],
+    onUndo,
+    onReflog,
     returnFocus = null,
   }: Props = $props();
 
+  let working = $state(false);
+  let alive = true;
+  onDestroy(() => { alive = false; });
+  let branch = $derived(opened.snapshot.branch);
+  let undoReason = $derived(disabled || working ? BUSY_REASON
+    : !branch.headOid ? "还没有提交"
+    : branch.detached ? "请先切换到分支"
+    : opened.snapshot.files.some((file) => file.unmerged || file.staged !== "none") ? "请先处理冲突和已暂存的改动"
+    : null);
+  let recent = $state("正在读取操作记录…");
+  async function readRecent() {
+    try {
+      const list = await api.reflogList(repository, currentGeneration(), nextId());
+      if (!stillHere()) return;
+      const entry = list.entries[0];
+      recent = entry ? entry.oid.slice(0, 8) + " · " + entry.message : "没有可用记录";
+    } catch (error) {
+      if (stillHere()) recent = normalizeError(error).message;
+    }
+  }
+
   interface PendingRestore {
+    generation: number;
     id: string;
     /** 请求恢复的路径（整次恢复时为清单内全部文件）。 */
     paths: string[];
@@ -105,7 +135,6 @@
   let loading = $state(false);
   let failure = $state<{ code: string; message: string } | null>(null);
   let expanded = $state<Set<string>>(new Set());
-  let working = $state(false);
   let workingKey = $state<string | null>(null);
   let pending = $state<PendingRestore | null>(null);
   let decisions = $state<Map<string, ConflictDecision>>(new Map());
@@ -132,7 +161,7 @@
   }
 
   function stillHere(): boolean {
-    return opened.summary.path === repository;
+    return alive && opened.summary.path === repository;
   }
 
   async function load(retried = false) {
@@ -148,9 +177,10 @@
       if (keep.size === 0 && next.backups.length > 0) keep.add(focusId && known.has(focusId) ? focusId : next.backups[0].id);
       expanded = keep;
     } catch (error) {
+      if (!stillHere()) return;
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
-      if (normalized.code === "stale" && !retried && stillHere()) {
+      if (normalized.code === "stale" && !retried) {
         loading = false;
         await load(true);
         return;
@@ -181,6 +211,12 @@
    * 有冲突时停下来等用户逐个决定；成功后刷新快照与列表。
    */
   async function run(id: string, paths: string[], whole: boolean, overwrite: string[], skippedBefore: string[], retried = false) {
+    if (!stillHere() || unavailable || disabled) return;
+    const dirty = paths.find((path) => dirtyPaths.includes(path));
+    if (dirty) {
+      restoreError = dirty + " 有未保存的编辑，请先保存或放弃草稿。";
+      return;
+    }
     working = true;
     workingKey = whole ? `${id}:*` : paths.length === 1 ? `${id}:${paths[0]}` : `${id}:+`;
     restoreError = null;
@@ -190,7 +226,7 @@
       if (!stillHere()) return;
       noteGeneration(result.generation);
       if (result.conflicts.length > 0) {
-        pending = { id, paths, overwrite, conflicts: result.conflicts, skipped: skippedBefore };
+        pending = { id, generation: result.generation, paths, overwrite, conflicts: result.conflicts, skipped: skippedBefore };
         decisions = new Map();
         // 先解除忙碌态，冲突区的按钮才可聚焦。
         working = false;
@@ -211,6 +247,12 @@
       if (!stillHere()) return;
       const normalized = normalizeError(error);
       noteGeneration(normalized.generation);
+      if (normalized.code === "stale" && overwrite.length) {
+        pending = null;
+        decisions = new Map();
+        restoreError = "仓库状态已改变，覆盖选择已清除，请重新核对后恢复。";
+        return;
+      }
       if (normalized.code === "stale" && !retried) {
         working = false;
         await run(id, paths, whole, overwrite, skippedBefore, true);
@@ -257,6 +299,12 @@
       notice = "冲突文件都已跳过，没有恢复任何文件。";
       return;
     }
+    if (current.generation !== currentGeneration()) {
+      pending = null;
+      decisions = new Map();
+      restoreError = "仓库状态已改变，覆盖选择已清除，请重新核对后恢复。";
+      return;
+    }
     await run(current.id, retry.paths, false, retry.overwrite, skipped);
   }
 
@@ -292,7 +340,9 @@
 
   onMount(() => {
     void (async () => {
-      await load();
+      if (!unavailable) await load();
+      if (!stillHere()) return;
+      if (onReflog && !autoRestore) void readRecent();
       if (!autoRestore || !focusId || !backups) return;
       const target = backups.find((backup) => backup.id === focusId);
       if (target) await restore(target, null);
@@ -302,7 +352,7 @@
 </script>
 
 <Modal
-  title="最近放弃"
+  title={onUndo ? "撤销与恢复" : "最近放弃"}
   titleId="discard-backups-title"
   icon="undo"
   size="lg"
@@ -313,7 +363,28 @@
   {returnFocus}
   {onClose}
 >
-  {#if pending}
+  {#if onUndo && onReflog && !pending && !autoRestore}
+    <section class="recovery-options" aria-label="提交与操作记录">
+      <div>
+        <strong>最近提交 · {branch.name ?? "HEAD"} {branch.headOid?.slice(0, 8) ?? ""}</strong>
+        <span>{undoReason ?? "先核对远程。仅撤销未推送的普通提交，改动保留在暂存区。"}</span>
+        <button type="button" class="btn btn-secondary btn-sm" disabled={!!undoReason}
+          title={undoReason ?? "核对传播状态并预览，不立即撤销"}
+          onclick={() => branch.headOid && onUndo?.(branch.headOid)}>核对并预览撤销</button>
+      </div>
+      <div>
+        <strong title={recent}>操作记录 · {recent}</strong>
+        <span>通过 reflog 选择历史位置，预览分支移动和文件影响后再恢复。</span>
+        <button type="button" class="btn btn-secondary btn-sm" disabled={disabled || working}
+          title={disabled || working ? BUSY_REASON : "查看操作记录并选择恢复目标"}
+          onclick={() => onReflog?.()}>查看操作记录</button>
+      </div>
+    </section>
+    <strong>最近放弃 · 文件备份</strong>
+  {/if}
+  {#if unavailable}
+    <p class="hint">{unavailable}</p>
+  {:else if pending}
     <section class="restore-conflicts" aria-labelledby="restore-conflicts-title" data-restore-conflicts bind:this={conflictsEl}>
       <div class="callout warn" role="alert">
         <Icon name="alert" size={15} />
@@ -481,6 +552,31 @@
 </Modal>
 
 <style>
+  .recovery-options {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .recovery-options div {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .recovery-options strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .recovery-options button {
+    justify-self: start;
+  }
+  @media (max-width: 600px) {
+    .recovery-options { grid-template-columns: minmax(0, 1fr); }
+  }
+
   .discard-backups,
   .discard-backup-files {
     margin: 0;

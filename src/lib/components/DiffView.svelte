@@ -77,6 +77,7 @@
     untracked?: boolean;
     /** 外部/远端层面的块/行放弃限制原因。 */
     discardBlockedReason?: string | null;
+    discardBackupReason?: string | null;
     /**
      * 按段展开折叠上下文（只读视口扩展，不改动 diff.hunks 与 snapshot）。
      */
@@ -250,6 +251,7 @@
     onDiscardLines,
     untracked = false,
     discardBlockedReason = null,
+    discardBackupReason = null,
     onExpandContext,
     hunksStageableReason = null,
     onLoadMore,
@@ -3822,7 +3824,9 @@
       ]}
       targetsLabel="受影响的文件与范围"
       notes={[
-        { tone: "warn", text: "此操作不可恢复，被放弃的工作区内容无法从本应用找回。" },
+        { tone: "warn", text: discardBackupReason
+          ? discardBackupReason + "。无法保证找回本次放弃的修改。"
+          : "放弃前备份整个文件，可在「撤销与恢复」的最近放弃列表找回。最多保留 7 天、最近 50 次，单次超过 200 MiB 或非普通文件不备份。" },
         { tone: "ok", text: "仅移除目标未暂存修改，已暂存内容与其他未选改动保持不变。" },
       ]}
       confirmLabel={pendingDiscard.kind === "hunk" ? "放弃此块" : "放弃选中行"}

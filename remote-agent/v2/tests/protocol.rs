@@ -5977,6 +5977,7 @@ fn discard_hunks_lines_and_stash_pop_write_with_receipts() {
     }));
     assert_eq!(discarded["receipt"]["state"], json!("completed"));
     assert_eq!(discarded["receipt"]["op"], json!("discardHunks"));
+    assert!(discarded["snapshot"]["backupId"].is_string());
     let text = std::fs::read_to_string(fixture.repo.join("big.txt")).unwrap();
     assert!(!text.contains("line 2 changed") && text.contains("line 26 changed"), "只放弃第一块：{text}");
 
@@ -5993,6 +5994,8 @@ fn discard_hunks_lines_and_stash_pop_write_with_receipts() {
         "lines": [{ "hunkIndex": picked["hunkIndex"], "kind": picked["kind"], "oldNo": picked["oldNo"], "newNo": picked["newNo"] }],
     }));
     assert_eq!(lines["receipt"]["state"], json!("completed"));
+    assert!(lines["snapshot"]["backupId"].is_string());
+    assert_ne!(lines["snapshot"]["backupId"], discarded["snapshot"]["backupId"]);
     assert_eq!(std::fs::read_to_string(fixture.repo.join("rows.txt")).unwrap(), "a\ntwo\n");
 
     // 恢复并删除：无冲突时恢复内容并删掉这条记录。

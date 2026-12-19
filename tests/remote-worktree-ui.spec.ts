@@ -873,17 +873,19 @@ describe("远端仓库在主窗口：写入与仓库键隔离", () => {
 
   it("bridges hunk/line discard and stash pop as SSH writes with receipts", async () => {
     const repo = await openHost();
-    const after = snapshot({ generation: "g2" });
+    const after = snapshot({ generation: "g2", status: { ...repo.snapshot, backupId: "backup-hunk", backupSkipped: [] } });
     port.call.mockResolvedValueOnce({ state: "completed", operationId: "d1", snapshot: after });
     const discarded = await api.discardHunks(keyA, "small.txt", false, [0], "snap-1", repo.generation, 1);
     expect(port.call.mock.calls[0][0]).toMatchObject({
       sessionId: "session-a", op: "discardHunks", fields: { path: "small.txt", staged: false, snapshot: "snap-1", hunks: [0] },
     });
     expect(discarded.generation).toBeGreaterThan(repo.generation);
+    expect(discarded.backupId).toBe("backup-hunk");
 
     const lines = [{ hunk: 0, line: 1 }] as never;
     port.call.mockResolvedValueOnce({ state: "completed", operationId: "d2", snapshot: snapshot({ generation: "g3" }) });
     const byLine = await api.discardLines(keyA, "small.txt", false, lines, "snap-2", discarded.generation, 2);
+    expect(byLine.backupId).toBeUndefined();
     expect(port.call.mock.calls[1][0]).toMatchObject({ op: "discardLines", fields: { path: "small.txt", snapshot: "snap-2", lines } });
 
     // 快照已变：远端整体拒绝，明确没有放弃任何内容，不留待确认记录。

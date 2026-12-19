@@ -250,6 +250,8 @@ pub fn run() {
             submodule_list,
             submodule_update,
             fetch_branches,
+            batch_sync_preview,
+            batch_sync_apply,
             pull_fast_forward,
             push_branch,
             push_to_remote,
@@ -1494,6 +1496,28 @@ async fn fetch_branches(
     credential: Option<crate::git::credential::HttpCredential>,
 ) -> Result<BranchState, AppError> {
     crate::git::sync::fetch_branches(state.inner(), &path, generation, request_id, credential.as_ref()).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn batch_sync_preview(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    fetch: bool,
+    request_id: u64,
+) -> Result<crate::git::batch::BatchSyncPreview, AppError> {
+    crate::git::batch::preview(state.inner(), &path, fetch, request_id).await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+async fn batch_sync_apply(
+    state: State<'_, Arc<Backend>>,
+    path: String,
+    fetch: bool,
+    token: String,
+    generation: u64,
+    request_id: u64,
+) -> Result<StatusSnapshot, AppError> {
+    crate::git::batch::apply(state.inner(), &path, fetch, &token, generation, request_id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -5228,6 +5252,8 @@ two
             "submodule_list",
             "submodule_update",
             "fetch_branches",
+            "batch_sync_preview",
+            "batch_sync_apply",
             "pull_fast_forward",
             "push_branch",
             "force_push_preview",

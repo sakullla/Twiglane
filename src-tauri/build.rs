@@ -150,6 +150,8 @@ fn main() {
             "submodule_list",
             "submodule_update",
             "fetch_branches",
+            "batch_sync_preview",
+            "batch_sync_apply",
             "pull_fast_forward",
             "push_branch",
             "publish_branch",

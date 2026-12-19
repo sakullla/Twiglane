@@ -2258,6 +2258,42 @@ fn branch_and_tag_writes_return_the_shared_state_and_replay_receipts() {
 }
 
 #[test]
+fn batch_sync_preview_and_apply_use_receipts_and_only_fast_forward() {
+    let fixture = Fixture::new("batch-sync");
+    fixture.init();
+    fixture.write("before", "a");
+    fixture.commit_all("base");
+    let repo = fixture.repo_str();
+    let base = base_of(&fixture);
+    let upstream = base.join("other");
+    git(&base, &fixture.config, &["clone", &repo, "other"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", upstream.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["fetch", "origin"]);
+    git(&fixture.repo, &fixture.config, &["branch", "--set-upstream-to=origin/main"]);
+    std::fs::write(upstream.join("incoming"), "next").unwrap();
+    git(&upstream, &fixture.config, &["add", "."]);
+    git(&upstream, &fixture.config, &["commit", "-m", "incoming"]);
+    let mut agent = fixture.agent();
+    let mut state = open(&mut agent, &repo);
+    for (index, fetch) in [true, false].into_iter().enumerate() {
+        let plan = agent.ok(&format!("plan-{index}"), "batchSyncPreview", json!({
+            "repo": repo, "fetch": fetch
+        }))["batchSyncPreview"].clone();
+        assert!(plan["token"].is_string(), "{plan}");
+        assert!(!fixture.repo.join("incoming").exists());
+        if !fetch {
+            assert_eq!(plan["files"][0]["path"], "incoming");
+        }
+        state = agent.ok(&format!("batch-{index}"), "batchSyncApply", json!({
+            "repo": repo, "operationId": format!("op-batch-sync-{index}"),
+            "stateToken": token_of(&state), "fetch": fetch, "previewToken": plan["token"]
+        }));
+        assert_eq!(state["receipt"]["state"], "completed");
+    }
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("incoming")).unwrap(), "next");
+}
+
+#[test]
 fn fetch_push_and_pull_run_real_git_on_the_remote_side() {
     let fixture = Fixture::new("sync");
     fixture.init();

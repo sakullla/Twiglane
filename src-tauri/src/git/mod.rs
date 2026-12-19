@@ -24,6 +24,7 @@ macro_rules! settle_read {
 
 pub mod activity;
 pub mod advice;
+pub mod batch;
 pub mod bisect;
 pub mod blame;
 pub mod changes;

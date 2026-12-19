@@ -142,6 +142,7 @@ enum WriteOp {
     Fetch,
     SubmoduleUpdate,
     FetchBranches,
+    BatchSyncApply,
     Pull,
     Push,
     ResumePush,
@@ -233,6 +234,7 @@ const WRITE_OPS: &[WriteOp] = &[
     WriteOp::Fetch,
     WriteOp::SubmoduleUpdate,
     WriteOp::FetchBranches,
+    WriteOp::BatchSyncApply,
     WriteOp::Pull,
     WriteOp::Push,
     WriteOp::ResumePush,
@@ -302,6 +304,7 @@ impl WriteOp {
                 | Self::AssociateUpstream
                 | Self::BranchUpdate
                 | Self::BranchPublish
+                | Self::BatchSyncApply
                 | Self::Pull
                 | Self::Push
                 | Self::ResumePush
@@ -345,6 +348,7 @@ impl WriteOp {
             Self::Fetch => "fetch",
             Self::SubmoduleUpdate => "submoduleUpdate",
             Self::FetchBranches => "fetchBranches",
+            Self::BatchSyncApply => "batchSyncApply",
             Self::Pull => "pull",
             Self::Push => "push",
             Self::ResumePush => "resumePush",
@@ -802,6 +806,15 @@ impl Context {
             "worktreeRemovalPreview" => self.worktree_removal_preview(&request.fields, cancel).await,
             // 主窗口已在调用、v2 必须同名可用的只读入口。
             "branchState" => self.branch_state(&request.fields, cancel).await,
+            "batchSyncPreview" => {
+                let session = self.repo_session(&request.fields).await?;
+                check_cancel(cancel)?;
+                let preview = crate::git::batch::preview(
+                    &self.backend, &session.key, bool_field(&request.fields, "fetch"), internal_request_id(),
+                ).await?;
+                check_cancel(cancel)?;
+                Ok(json!({ "repo": session.key, "batchSyncPreview": preview }))
+            }
             "branchTracking" => self.branch_tracking(&request.fields, cancel).await,
             "tagRemoteState" => self.tag_remote_state(&request.fields, cancel).await,
             // 标签视图的区间读取（可选能力）：调用与桌面同一份实现。
@@ -3681,6 +3694,13 @@ impl Context {
                 let state =
                     sync::fetch_branches(backend, path, generation, request_id, credential_field(fields)?.as_ref()).await?;
                 Ok(("branches".to_string(), to_value(state)?))
+            }
+            WriteOp::BatchSyncApply => {
+                let token = string_field(fields, "previewToken")?;
+                let snapshot = crate::git::batch::apply(
+                    backend, path, bool_field(fields, "fetch"), &token, generation, request_id,
+                ).await?;
+                Ok(("snapshot".to_string(), to_value(snapshot)?))
             }
             WriteOp::Pull => {
                 let snapshot =

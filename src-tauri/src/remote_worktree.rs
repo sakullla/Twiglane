@@ -178,6 +178,8 @@ pub struct OpenRequest {
     replace_pending_provision: Option<String>,
     check_pending_provision: Option<String>,
     project_host_id: Option<String>,
+    #[serde(default)]
+    project_batch: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1833,6 +1835,7 @@ async fn bind_legacy_cliora(
             replace_pending_provision: None,
             check_pending_provision: None,
             project_host_id: None,
+            project_batch: false,
         };
         let Ok(plan) = plan_cliora(helper.clone(), target, None, access).await else {
             continue;
@@ -1967,6 +1970,12 @@ pub async fn remote_worktree_open(
     if let Some(source) = &source {
         source.check_request(&request)?;
     }
+    // 项目总览的短期连接不改变最近仓库，也不代替用户确认安装。
+    let project_batch = request.project_batch;
+    if project_batch && (request.project_host_id.is_none() || request.review_id.is_some()
+        || request.allow_install || request.provision.is_some()) {
+        return Err(AppError::new("invalid_request", "项目连接需要已关联的 SSH 主机与可用组件。"));
+    }
     let review_id = request.review_id.clone();
     let key = request.request_id.clone();
     let confirm = state.take_install(request.allow_install, request.install_confirmation.as_deref());
@@ -2032,7 +2041,7 @@ pub async fn remote_worktree_open(
         .filter(|_| !session.root.as_bytes().get(1).is_some_and(|byte| *byte == b':'))
         .or_else(|| session.root.rsplit(['/', '\\']).next())
         .filter(|name| !name.is_empty()).unwrap_or(&session.root).to_owned();
-    let recent_warning = backend.store.touch_remote_recent(crate::state::RemoteRecentRepo {
+    let recent_warning = if project_batch { None } else { backend.store.touch_remote_recent(crate::state::RemoteRecentRepo {
         target_id: session.target.target_id.clone(),
         project_host_id: Some(workspace_host_id.clone()),
         host: session.target.name.clone(),
@@ -2043,7 +2052,7 @@ pub async fn remote_worktree_open(
         workspace_host_id: workspace_host_id.clone(),
         target_id: session.target.target_id.clone(),
         host: session.target.name.clone(),
-    }).err().map(|error| error.message);
+    }).err().map(|error| error.message) };
     let agent_version = session.agent_version.clone();
     let capabilities = session.capabilities.clone();
     let features = session.features.clone();
@@ -2152,6 +2161,7 @@ impl BrowseOpenRequest {
             replace_pending_provision: None,
             check_pending_provision: None,
             project_host_id: None,
+            project_batch: false,
         }
     }
 }
@@ -2424,6 +2434,7 @@ fn reconnect_request(session: &Session) -> OpenRequest {
         replace_pending_provision: None,
         check_pending_provision: None,
         project_host_id: Some(session.project_host_id()),
+        project_batch: false,
     }
 }
 
@@ -2803,6 +2814,7 @@ const BRIDGE_READ_OPS: &[&str] = &[
     "branchList",
     "branchState",
     "branchTracking",
+    "batchSyncPreview",
     "tagState",
     "tagRemoteState",
     "tagRange",
@@ -2898,6 +2910,7 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
     "fetch",
     "submoduleUpdate",
     "pull",
+    "batchSyncApply",
     "push",
     "resumePush",
     "pushToRemote",
@@ -2960,6 +2973,8 @@ const BRIDGE_WRITE_OPS: &[&str] = &[
 
 /// 可选能力：旧版远端组件没有它们也能打开仓库，调用时提示更新组件，不判为协议不匹配。
 const BRIDGE_OPTIONAL_OPS: &[&str] = &[
+    "batchSyncPreview",
+    "batchSyncApply",
     "forcePushPreview",
     "forcePushWithLease",
     "pullConfigHint",
@@ -4984,6 +4999,11 @@ input.on("line", line => {
             Ok(BridgeKind::Read)
         ));
         assert!(matches!(bridge_kind("fetch"), Ok(BridgeKind::Write)));
+        assert!(matches!(bridge_kind("batchSyncPreview"), Ok(BridgeKind::Read)));
+        assert!(matches!(bridge_kind("batchSyncApply"), Ok(BridgeKind::Write)));
+        for op in ["batchSyncPreview", "batchSyncApply"] {
+            assert!(BRIDGE_OPTIONAL_OPS.contains(&op));
+        }
         assert!(matches!(bridge_kind("worktreeRemoveTarget"), Ok(BridgeKind::Write)));
         assert!(matches!(bridge_kind("stage"), Ok(BridgeKind::Write)));
         assert!(matches!(bridge_kind("patch"), Ok(BridgeKind::Write)));
@@ -5610,6 +5630,7 @@ esac
             replace_pending_provision: None,
             check_pending_provision: None,
             project_host_id: None,
+            project_batch: false,
         };
         let progress = Channel::new(|_| Ok(()));
         let absent = connect(Some(&helper), &request, None, None, &progress, &access).await.err().unwrap();
@@ -5830,6 +5851,7 @@ esac
             replace_pending_provision: None,
             check_pending_provision: None,
             project_host_id: None,
+            project_batch: false,
         };
         let phases = Arc::new(Mutex::new(Vec::<String>::new()));
         let recorded = Arc::clone(&phases);

@@ -23,6 +23,49 @@ describe("Tauri 命令参数", () => {
     invoke.mockClear();
   });
 
+  it("项目同步只传版本令牌，不允许从界面直接指定快进目标", async () => {
+    const session = await api.projectBatchSession("/repo");
+    invoke.mockResolvedValueOnce({ token: "preview", generation: 5, targetOid: "a".repeat(40) });
+    const plan = await session.preview(false, 68);
+    expect(invoke).toHaveBeenLastCalledWith("batch_sync_preview", { path: "/repo", fetch: false, requestId: 68 });
+    await session.apply(false, plan, 69);
+    expect(invoke).toHaveBeenLastCalledWith("batch_sync_apply", {
+      path: "/repo", fetch: false, requestId: 69, token: "preview", generation: 5,
+    });
+    await session.close();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("项目 SSH 使用独立短连接，不替换已打开仓库，旧组件不触发写入", async () => {
+    const path = remoteRepositoryKey("remote", "/repo");
+    const target = { targetId: "remote", targetRevision: "rev" };
+    const opened = { kind: "open", sessionId: "temporary", projectHostId: "project-host",
+      snapshot: { root: "/repo", repo: "repo", generation: "gen" } };
+    invoke.mockResolvedValueOnce([target]).mockResolvedValueOnce(opened);
+    const old = await api.projectBatchSession(path, "project-host");
+    await expect(Promise.resolve().then(() => old.preview(true, 1))).rejects.toMatchObject({ code: "remote_unsupported" });
+    await old.close();
+    expect(invoke.mock.calls.some(([op]) => op === "remote_worktree_call")).toBe(false);
+    invoke.mockResolvedValueOnce([target]).mockResolvedValueOnce({ ...opened, capabilities: ["batchSyncPreview", "batchSyncApply"] });
+    const session = await api.projectBatchSession(path, "project-host");
+    invoke.mockResolvedValueOnce({ repo: "repo", batchSyncPreview: { token: "abc" } });
+    const plan = await session.preview(true, 2);
+    invoke.mockResolvedValueOnce({ state: "unknown", message: "no receipt" });
+    await expect(session.apply(true, plan, 3)).rejects.toMatchObject({ code: "write_pending" });
+    expect(invoke).toHaveBeenLastCalledWith("remote_worktree_call", { request: {
+      sessionId: "temporary", op: "batchSyncApply", generation: "gen", fields: { fetch: true, previewToken: "abc" },
+    } });
+    await expect(session.apply(true, plan, 4)).rejects.toMatchObject({ code: "write_pending" });
+    await session.close();
+    await expect(session.apply(true, plan, 5)).rejects.toMatchObject({ code: "target_changed" });
+    expect(api.remoteRepositoryState(path)).toBeNull();
+    invoke.mockResolvedValueOnce([target]).mockResolvedValueOnce({ ...opened, capabilities: ["batchSyncPreview", "batchSyncApply"] });
+    const next = await api.projectBatchSession(path, "project-host");
+    invoke.mockRejectedValueOnce({ code: "network", message: "断线" });
+    await expect(next.apply(true, plan, 6)).rejects.toMatchObject({ code: "write_pending" });
+    await next.close();
+  });
+
   it("worktree 总览只传最近路径与请求号，不触发任何写入或 fetch", async () => {
     const paths = ["C:/work/app", "C:/work/app-feature"];
     await api.worktreeOverview(paths, 77);

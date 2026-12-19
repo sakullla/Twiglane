@@ -57,6 +57,7 @@ pub const CAPABILITIES: &[&str] = &[
     "branchList",
     "branchState",
     "branchTracking",
+    "batchSyncPreview",
     "fetchBranches",
     "deleteRemoteBranch",
     "setUpstream",
@@ -87,6 +88,7 @@ pub const CAPABILITIES: &[&str] = &[
     "remoteSetPushUrl",
     "fetch",
     "pull",
+    "batchSyncApply",
     "push",
     "pushToRemote",
     // 安全强推（可选能力）：预览只读，确认后只带期望值的 lease。

@@ -1525,6 +1525,27 @@ export interface WorktreeItem {
   checkedAtMs: number | null;
 }
 
+export interface BatchSyncPreview {
+  generation: number;
+  commonId: string;
+  branch: string | null;
+  upstream: string | null;
+  headOid: string | null;
+  targetOid: string | null;
+  blocker: string | null;
+  token: string | null;
+  commits: HistoryCommit[];
+  files: CommitFileChange[];
+}
+
+/** 只在项目总览中持有。预览与执行必须使用同一次打开的会话。 */
+export interface BatchSyncSession {
+  overview: (requestId: number) => Promise<WorktreeOverview>;
+  preview: (fetch: boolean, requestId: number) => Promise<BatchSyncPreview>;
+  apply: (fetch: boolean, plan: BatchSyncPreview, requestId: number) => Promise<void>;
+  close: () => Promise<void>;
+}
+
 export interface WorktreeOverview {
   items: WorktreeItem[];
   checkedAtMs: number;

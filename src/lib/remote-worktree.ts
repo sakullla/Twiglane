@@ -69,6 +69,7 @@ export interface RemoteOpenRequest extends RemoteWorktreeLocation {
   replacePendingProvision?: string;
   checkPendingProvision?: string;
   projectHostId?: string;
+  projectBatch?: boolean;
 }
 
 export type RemoteProvision =
@@ -174,6 +175,7 @@ export const REMOTE_READ_OPS = [
   "branchList",
   "branchState",
   "branchTracking",
+  "batchSyncPreview",
   "tagState",
   "tagRemoteState",
   "tagRange",
@@ -264,6 +266,7 @@ export const REMOTE_WRITE_OPS = [
   "fetch",
   "submoduleUpdate",
   "pull",
+  "batchSyncApply",
   "push",
   "resumePush",
   "pushToRemote",

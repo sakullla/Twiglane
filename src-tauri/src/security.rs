@@ -132,6 +132,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-submodule-list",
         "allow-submodule-update",
         "allow-fetch-branches",
+        "allow-batch-sync-preview",
+        "allow-batch-sync-apply",
         "allow-pull-fast-forward",
         "allow-push-branch",
         "allow-publish-branch",

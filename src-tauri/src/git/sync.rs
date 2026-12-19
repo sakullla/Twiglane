@@ -3420,7 +3420,7 @@ async fn ensure_branch_format(
     Ok(())
 }
 
-async fn snapshot_at(
+pub(crate) async fn snapshot_at(
     backend: &Backend,
     root: &Path,
     generation: u64,
@@ -4733,6 +4733,60 @@ mod tests {
     use crate::git::changes::stage_files;
     use crate::git::credential::AuthTarget;
     use crate::git::ops::{add_repository, refresh_status};
+
+    #[tokio::test]
+    async fn batch_sync_pins_the_preview_and_blocks_dirty_stale_or_diverged_worktrees() {
+        use crate::git::batch::{apply, preview};
+        let fixture = crate::test_support::git_fixture("batch-sync");
+        let backend = fixture.backend();
+        let upstream = fixture.repo("upstream");
+        let repo = fixture.repo("local");
+        git(&upstream, &["init", "-b", "main"]);
+        git(&upstream, &["commit", "--allow-empty", "-m", "base"]);
+        git(&repo, &["clone", upstream.to_str().unwrap(), "."]);
+        let path = repo.to_str().unwrap();
+        let base = git_text(&repo, &["rev-parse", "HEAD"]);
+        let linked = fixture.path().join("linked");
+        git(&repo, &["worktree", "add", "-b", "linked", linked.to_str().unwrap()]);
+        let fetch = preview(&backend, path, true, 1).await.unwrap();
+        assert_eq!(preview(&backend, linked.to_str().unwrap(), true, 2).await.unwrap().common_id, fetch.common_id);
+        fs::write(upstream.join("incoming.txt"), "new").unwrap();
+        git(&upstream, &["add", "."]);
+        git(&upstream, &["commit", "-m", "incoming"]);
+        let tip = git_text(&upstream, &["rev-parse", "HEAD"]);
+        git(&repo, &["remote", "set-url", "origin", "nonexistent"]);
+        let changed = apply(&backend, path, true, fetch.token.as_deref().unwrap(), fetch.generation, 3).await.unwrap_err();
+        assert_eq!(changed.code, "stale");
+        git(&repo, &["remote", "set-url", "origin", upstream.to_str().unwrap()]);
+        apply(&backend, path, true, fetch.token.as_deref().unwrap(), fetch.generation, 3).await.unwrap();
+        let plan = preview(&backend, path, false, 4).await.unwrap();
+        assert_eq!(plan.commits[0].summary, "incoming");
+        assert_eq!(plan.files[0].path, "incoming.txt");
+        let token = plan.token.as_deref().unwrap();
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), base);
+        fs::write(repo.join(".git/CHERRY_PICK_HEAD"), &base).unwrap();
+        assert!(preview(&backend, path, false, 5).await.unwrap().token.is_none());
+        fs::remove_file(repo.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        fs::write(repo.join("keep"), "local").unwrap();
+        assert!(apply(&backend, path, false, token, plan.generation, 5).await.is_err());
+        assert_eq!(fs::read_to_string(repo.join("keep")).unwrap(), "local");
+        fs::remove_file(repo.join("keep")).unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &base]);
+        assert!(apply(&backend, path, false, token, plan.generation, 6).await.is_err());
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &tip]);
+        backend.scheduler.bump_generation(path);
+        assert!(apply(&backend, path, false, token, plan.generation, 7).await.is_err());
+        let fresh = preview(&backend, path, false, 8).await.unwrap();
+        // A newer upstream commit must never enter the checkout via an implicit second fetch.
+        git(&upstream, &["commit", "--allow-empty", "-m", "later"]);
+        apply(&backend, path, false, fresh.token.as_deref().unwrap(), fresh.generation, 9).await.unwrap();
+        assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), tip);
+        git(&repo, &["commit", "--allow-empty", "-m", "diverge"]);
+        git(&repo, &["fetch"]);
+        assert!(preview(&backend, path, false, 10).await.unwrap().blocker.unwrap().contains("分叉"));
+        git(&repo, &["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"]);
+        assert!(preview(&backend, path, true, 11).await.unwrap().token.is_none());
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new(crate::test_support::system_git())

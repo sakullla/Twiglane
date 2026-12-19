@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   remove: vi.fn(),
   openInCliora: vi.fn(),
   repoHeads: vi.fn(),
+  worktreeOverview: vi.fn(),
   remoteProjectCandidates: vi.fn(),
 }));
 vi.mock("../src/lib/api", () => ({
@@ -27,6 +28,7 @@ vi.mock("../src/lib/api", () => ({
     workspaceDelete: mocks.remove,
     workspaceOpenInCliora: mocks.openInCliora,
     repoHeads: mocks.repoHeads,
+    worktreeOverview: mocks.worktreeOverview,
     remoteProjectCandidates: mocks.remoteProjectCandidates,
   },
   pickFile: vi.fn(async () => "/work/project.dev-workspace.json"), pickDirectories: vi.fn(async () => ["/work/new-repo"]), pickDirectory: vi.fn(async () => "/work"), saveWorkspaceFile: vi.fn(async () => "/work/new.dev-workspace.json"),
@@ -107,6 +109,33 @@ describe("项目管理实际交互", () => {
     render(ProjectManager, { data, selectedId: p.manifest.workspaceId, nextId: () => 1, onData, onSelect: vi.fn(), onClose: vi.fn() });
     return { p, data, onData };
   }
+  it("从项目进入总览，按冲突筛选同名仓库，显式打开并在返回后恢复焦点", async () => {
+    const p = project(3);
+    const onOpenRepo = vi.fn();
+    mocks.repoHeads.mockResolvedValueOnce([]);
+    mocks.worktreeOverview.mockImplementationOnce(async (paths: string[]) => ({
+      items: paths.map((path, i) => i === 2 ? { path, status: "missing", missing: true, note: "位置不存在" } : {
+        path, status: "ready", branch: i ? "test" : "main", dirty: !!i, conflicted: i, changed: i,
+        upstream: "origin/main", ahead: i, behind: 2, linked: !!i,
+      }),
+    }));
+    render(ProjectManager, { data: { hostId: host, projects: [p] }, selectedId: p.manifest.workspaceId,
+      nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn(), onOpenRepo });
+    await fireEvent.click(screen.getByRole("button", { name: "总览与同步" }));
+    const search = await screen.findByLabelText("搜索仓库或分支");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    expect(await screen.findByText("位置不存在")).toBeTruthy();
+    expect(screen.getByLabelText("选择 service-2 /work/team-2/demo")).toHaveProperty("disabled", true);
+    await fireEvent.change(screen.getByLabelText("筛选仓库状态"), { target: { value: "conflict" } });
+    expect(screen.queryByText("/work/team-0/demo")).toBeNull();
+    expect(screen.getByText("/work/team-1/demo")).toBeTruthy();
+    expect(screen.getByText(/↑1 ↓2/)).toBeTruthy();
+    expect(onOpenRepo).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    expect(onOpenRepo).toHaveBeenCalledWith("/work/team-1/demo", undefined);
+    await fireEvent.click(screen.getByRole("button", { name: "项目成员" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "总览与同步" })));
+  });
   it("清单重读（例如窗口重新获得焦点）时分支标签保持显示，新结果到了再替换，不会消失再出现", async () => {
     const p = project(2);
     const heads = (branch: string) => async (paths: string[]) => paths.map((path) => ({

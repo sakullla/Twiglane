@@ -31,6 +31,8 @@
   import { joinMenuGroups } from "../menu-helpers";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
+  import { projectLocations } from "../batch-sync";
+  import ProjectOverview from "./ProjectOverview.svelte";
   import Modal from "./Modal.svelte";
 
   /**
@@ -53,6 +55,8 @@
     onSelect: (id: string | null) => void;
     onOpenRepo?: (path: string, projectHostId?: string) => void;
     onConsumeInitialPreview?: () => void;
+    batchBlockedReason?: string | null;
+    onBatchEnd?: () => void;
     onClose: () => void;
   }
 
@@ -69,11 +73,16 @@
     onSelect,
     onOpenRepo,
     onConsumeInitialPreview,
+    batchBlockedReason = null,
+    onBatchEnd,
     onClose,
   }: Props = $props();
 
   // 管理页里正在查看的项目：与标题栏范围分开。
   let viewId = $state<string | null>(null);
+  let showOverview = $state(false);
+  let batchWriting = $state(false);
+  let overviewButton = $state<HTMLButtonElement | null>(null);
   let viewSeeded = false;
   $effect(() => {
     if (viewSeeded) return;
@@ -817,15 +826,32 @@
 </script>
 
 <Modal
-  title="管理项目"
+  title={showOverview && project ? project.manifest.name + " · 总览与同步" : "管理项目"}
   titleId="workspace-manager-title"
   icon="layers"
   size="xl"
   width="min(1080px, 100%)"
-  locked={busy !== null}
+  locked={busy !== null || batchWriting}
   {onClose}
-  description="把散落在不同目录的 Git 仓库归到一个项目里；标题栏按项目筛选仓库。与 Cliora 共用时，两端打开同一份 .dev-workspace.json。"
+  description={showOverview ? "先核对所选仓库，再逐一执行。分叉、冲突或状态不明的仓库请单独打开处理。" : "把散落在不同目录的 Git 仓库归到一个项目里；标题栏按项目筛选仓库。与 Cliora 共用时，两端打开同一份 .dev-workspace.json。"}
 >
+  {#if showOverview && project}
+    {#key JSON.stringify([project.manifest.workspaceId, project.manifest.revision])}
+      <ProjectOverview
+        locations={projectLocations(project, data.hostId, remoteProjectHosts, currentCheckout)}
+        {nextId}
+        {currentPath}
+        {onOpenRepo}
+        blockedReason={batchBlockedReason ?? (project.error ? "请先刷新项目名单。" : null)}
+        onWriting={(value) => batchWriting = value}
+        onEnd={onBatchEnd}
+        onBack={() => {
+          showOverview = false;
+          void tick().then(() => overviewButton?.focus());
+        }}
+      />
+    {/key}
+  {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="pmx" data-workspace-manager oncontextmenu={quietMenu}>
     <aside class="pmx-side" aria-label="项目列表">
@@ -1026,6 +1052,10 @@
               </div>
             {/if}
             <div class="pm-head-actions">
+              <button type="button" class="btn btn-secondary btn-sm" bind:this={overviewButton}
+                disabled={!!busy || !current.manifest.repositories.length}
+                title={busyReason ?? (current.manifest.repositories.length ? "按位置查看状态、批量获取或预览快进" : "请先纳入仓库")}
+                onclick={() => showOverview = true}><Icon name="layers" size={13} />总览与同步</button>
               {#if current.manifest.workspaceId === selectedId}
                 <span class="pm-scope-on" title="标题栏当前按这个项目筛选仓库"><Icon name="check" size={12} />当前范围</span>
               {:else}
@@ -1282,6 +1312,7 @@
       {/if}
     </section>
   </div>
+  {/if}
 </Modal>
 
 {#if menu}

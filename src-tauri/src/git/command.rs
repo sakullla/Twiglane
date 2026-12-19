@@ -757,6 +757,18 @@ pub fn fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
+/// 只允许核对过的完整 OID。显式禁止用户配置把快进改成自动储藏或 squash。
+pub(crate) fn batch_fast_forward_command(
+    git: &Path, root: &Path, oid: &str,
+) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        "merge", "--ff-only", "--no-autostash", "--no-squash",
+        "--no-overwrite-ignore", "--no-edit", "--", oid,
+    ].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
 pub fn pull_ff_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, false);
     args.extend([
@@ -1031,7 +1043,6 @@ pub(crate) fn push_urls_command(git: &Path, root: &Path, remote: &str) -> (PathB
     (git.to_path_buf(), args)
 }
 
-#[cfg(feature = "agent")]
 pub(crate) fn config_values_command(git: &Path, root: &Path, key: &str) -> (PathBuf, Vec<OsString>) {
     let mut args = repo_prefix(root, true);
     args.extend(["config", "--null", "--get-all", "--", key].map(OsString::from));

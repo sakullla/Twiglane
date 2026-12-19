@@ -109,6 +109,7 @@ async fn real_v2_opens_native_and_cliora_task() {
         replace_pending_provision: None,
         check_pending_provision: None,
         project_host_id: None,
+        project_batch: false,
     };
     let (session, snapshot) = open(None, &access, request(&Target::native(&native), None, None), None).await;
     assert_eq!(session.protocol(), 2);
@@ -196,6 +197,7 @@ async fn real_v2_opens_native_and_cliora_task() {
             replace_pending_provision: None,
             check_pending_provision: None,
             project_host_id: None,
+            project_batch: false,
         };
         let (mut native_session, _) = open(None, &access, legacy_request.clone(), None).await;
         let old_journal = native_session.legacy_journal(

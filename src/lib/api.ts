@@ -41,6 +41,8 @@ import { REMOTE_HUNKS_UNSTAGEABLE_REASON } from "./types";
 import type {
   AutolinkRule,
   BatchDeleteResult,
+  BatchSyncPreview,
+  BatchSyncSession,
   BranchState,
   ChangeRequestDraft,
   ChangeRequestOutcome,
@@ -342,7 +344,7 @@ const BACKGROUND_FETCH_NOT_RUN = new Set([
 
 /** 本地仓库只读命令：后台获取在途时照常执行，既不等待也不取消它。 */
 const BACKGROUND_FETCH_READ_COMMANDS = new Set([
-  "blame_view", "branch_list", "branch_state", "branch_tracking",
+  "batch_sync_preview", "blame_view", "branch_list", "branch_state", "branch_tracking",
   "change_request_draft", "change_request_prepare", "change_request_token_status", "change_request_instances",
   "commit_branches", "commit_detail", "commit_file_diff", "compare_file_diff", "compare_files",
   "conflict_view", "diff_context_lines", "document_remote_image", "document_resource",
@@ -368,7 +370,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
 
 /** 结果由远程跟踪引用的当前位置决定、又没有期望值把关：只等待，不换代次。 */
 const BACKGROUND_FETCH_NO_REMAP = new Set([
-  "start_merge", "create_branch_from", "track_remote_as", "switch_branch", "update_branch",
+  "batch_sync_apply", "start_merge", "create_branch_from", "track_remote_as", "switch_branch", "update_branch",
   // 破坏性操作：明确列出，下面的前缀规则再兜底。
   "checkout_commit", "undo_commit", "abort_merge", "reflog_restore", "interactive_rebase_start",
   "resolve_conflict", "pop_stash", "apply_stash", "revert_commits", "amend_commit",
@@ -381,7 +383,7 @@ const BACKGROUND_FETCH_NO_REMAP = new Set([
 /** 破坏性命令（放弃、删除、移除、重置）：一律不换代次。 */
 const BACKGROUND_FETCH_DESTRUCTIVE = /^(discard_|delete_|remove_|reset_|repository_delete_)/;
 const BACKGROUND_FETCH_NO_REMAP_REMOTE = new Set([
-  "mergeStart", "branchTrack", "branchSwitch", "branchUpdate",
+  "batchSyncApply", "mergeStart", "branchTrack", "branchSwitch", "branchUpdate",
   "discard", "branchDelete", "tagDelete", "deleteRemoteBranch", "remoteRemove", "stashDelete",
   "mergeAbort", "undoCommit", "reflogRestore", "interactiveRebaseStart", "checkoutCommit", "worktreeRemoveTarget", "deleteEntries",
   "resolveConflict", "stashApply", "revert", "amendCommit",
@@ -4361,7 +4363,119 @@ async function cancelRemoteProjectCandidates(path: string, requestId: number) {
   await remoteWorktreePort.cancelReads(session.sessionId, requestId);
 }
 
+/**
+ * 项目同步不接管当前仓库、审查来源、终端或草稿。已打开的位置复用原会话的
+ * 写入保护；其他位置仅在显式请求时开启短期连接，仍经原生 journal 核对写入。
+ */
+async function projectBatchSession(path: string, projectHostId?: string): Promise<BatchSyncSession> {
+  if (!isRemoteRepositoryKey(path)) {
+    return {
+      overview: (id) => apiBase.worktreeOverview([path], id),
+      preview: (fetch, requestId) => invoke<BatchSyncPreview>("batch_sync_preview", { path, fetch, requestId }),
+      apply: async (fetch, { generation, token }, requestId) => {
+        await invoke<StatusSnapshot>("batch_sync_apply", { path, fetch, token, generation, requestId });
+      },
+      close: async () => {},
+    };
+  }
+  const location = parseRemoteRepositoryKey(path);
+  if (!location || !projectHostId) throw remoteError("invalid_path", "SSH 位置没有绑定项目主机。");
+  const current = remoteSessions.get(path);
+  const unsupported = () => remoteError("remote_unsupported", "SSH 组件不支持批量同步，请升级或进入单仓处理。");
+  const check = (caps: string[] | undefined) => {
+    if (!caps?.includes("batchSyncPreview") || !caps.includes("batchSyncApply")) throw unsupported();
+  };
+  const verify = (fetch: boolean, plan: BatchSyncPreview, after: RemoteWorktreeSnapshot) => {
+    if (!fetch && (after?.head !== plan.targetOid || after?.branch !== plan.branch)) {
+      throw remoteError("batch_unverified", "快进后仓库又有变化，请进入单仓确认。");
+    }
+  };
+  if (current) {
+    if (current.disconnected) throw remoteError("remote_disconnected", "SSH 连接已断开，请重新连接。");
+    if (current.projectHostId !== projectHostId) throw remoteError("target_changed", "SSH 主机绑定已经变化。");
+    const generation = current.generation;
+    return {
+      overview: () => linkedWorktreeOverview(path),
+      preview: async (fetch) => {
+        check(current.capabilities);
+        if (current.pending) throw remoteError("write_pending", "上一次 SSH 写入待核对，请先打开该仓库。");
+        checkRemoteResponse(current, generation);
+        const result = await remoteBridgeRead(current, "batchSyncPreview", { fetch });
+        return bridgeField<BatchSyncPreview>(result, "batchSyncPreview");
+      },
+      apply: async (fetch, plan) => {
+        checkRemoteResponse(current, generation);
+        verify(fetch, plan, await remoteBridgeWrite(current, generation, "batchSyncApply", { fetch, previewToken: plan.token }));
+      },
+      close: async () => {},
+    };
+  }
+  const target = (await remoteTargets()).find((item) => item.targetId === location.hostId && !item.unavailableReason);
+  if (!target) throw remoteError("target_unavailable", "项目绑定的 SSH 主机不可用。");
+  const opened = await remoteWorktreePort.open({
+    requestId: newOperationId(), targetId: target.targetId, targetRevision: target.targetRevision,
+    path: location.path, allowInstall: false, projectHostId, projectBatch: true,
+  }, () => {});
+  if (opened.kind !== "open") throw unsupported();
+  const { sessionId, snapshot, pendingWrite } = opened;
+  let closed = false;
+  let submitted = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await remoteWorktreePort.close(sessionId).catch(() => undefined);
+  };
+  const mismatched = () => remoteError("target_changed", "SSH 连接与项目记录的主机或工作树不符，请重新关联。");
+  if (opened.projectHostId !== projectHostId || !sameRemoteWorktreePath(snapshot.root, location.path)) {
+    await close();
+    throw mismatched();
+  }
+  async function read<T>(op: "worktrees" | "batchSyncPreview", fields: BridgePayload = {}) {
+    if (closed) throw mismatched();
+    const result = bridgePayload(await remoteWorktreePort.call({ sessionId, op, fields }), op);
+    if (result.repo !== snapshot.repo) throw mismatched();
+    return bridgeField<T>(result, op);
+  }
+  return {
+    close,
+    overview: async () => {
+      const overview = await read<WorktreeOverview>("worktrees");
+      return { ...overview, items: overview.items.map((item) => ({
+        ...item,
+        path: remoteRepositoryKey(location.hostId, item.path),
+        mainPath: item.mainPath && remoteRepositoryKey(location.hostId, item.mainPath),
+      })) };
+    },
+    preview: (fetch) => {
+      check(opened.capabilities);
+      if (pendingWrite) throw remoteError("write_pending", "上一次 SSH 写入待核对，请先打开该仓库。");
+      return read<BatchSyncPreview>("batchSyncPreview", { fetch });
+    },
+    apply: async (fetch, plan) => {
+      check(opened.capabilities);
+      if (closed || remoteSessions.has(path) || pendingWrite) throw mismatched();
+      if (submitted) throw remoteError("write_pending", "写入已经发送，请先核对结果。");
+      submitted = true;
+      let response: RemoteWriteResult;
+      try {
+        response = await remoteWorktreePort.call({
+          sessionId, op: "batchSyncApply", generation: snapshot.generation,
+          fields: { fetch, previewToken: plan.token },
+        }) as RemoteWriteResult;
+      } catch (error) {
+        const failure = normalizeError(error);
+        if (BRIDGE_DEFINITIVE_CODES.has(failure.code)) throw failure;
+        throw remoteError("write_pending", "SSH 写入回执中断，请先进入单仓核对。");
+      }
+      if (response.state === "completed") return verify(fetch, plan, response.snapshot);
+      if (response.state === "failed") throw remoteError(response.code ?? "remote_failed", response.message);
+      throw remoteError("write_pending", "远端写入结果待核对，请先进入单仓确认。");
+    },
+  };
+}
+
 const apiExtras = {
+  projectBatchSession,
   openRemoteBrowse,
   listRemoteDirectory,
   closeRemoteBrowse,

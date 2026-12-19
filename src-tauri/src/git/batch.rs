@@ -7,7 +7,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::command::{
-    ancestor_command, batch_fast_forward_command, common_dir_command, config_values_command,
+    ancestor_command, batch_fast_forward_command, batch_fetch_command, batch_skip_config_command,
+    common_dir_command, config_values_command,
     merge_incoming_files_command, merge_incoming_log_command, remote_names_command,
     rev_parse_command, status_command,
 };
@@ -85,6 +86,17 @@ async fn fetch_blocker(
     let names = read(guard, remote_names_command(git, root)).await?;
     if names.is_empty() {
         return Ok(Some("没有远程，请先配置远程。".into()));
+    }
+    // --all 跳过指定远程时仍会成功退出，不能据此更新整个仓库的核对时间。
+    let skip = run(guard, batch_skip_config_command(git, root), false).await?;
+    match skip.exit_code {
+        1 if skip.stdout.is_empty() && skip.stderr.is_empty() => {}
+        0 if !skip.stdout_truncated && !skip.stdout.is_empty() => {
+            if text(&skip.stdout)?.split_terminator('\0').any(|entry| !entry.ends_with("\nfalse")) {
+                return Ok(Some("配置要求跳过部分远程，请在单仓分别获取。".into()));
+            }
+        }
+        _ => return Ok(Some("无法核对远程获取配置，请先在单仓处理。".into())),
     }
     digest.update(&names);
     for remote in text(&names)?.lines() {
@@ -269,13 +281,18 @@ pub async fn apply(
     let _common = backend
         .actions
         .enter(action_key("batch", &plan.common_id))?;
+    let _action = backend.actions.enter(action_key("sync", &key))?;
     if fetch {
         guard.finish();
-        return super::sync::fetch_remote(backend, path, generation, request_id, None)
-            .await
-            .map_err(batch_error);
+        let next = super::sync::run_fetch(
+            backend, &root, generation, internal_request_id(),
+            batch_fetch_command(&git.path, &root), Vec::new(),
+        ).await.map_err(batch_error)?;
+        return settle_read!(backend, &root, next, |current| {
+            super::sync::snapshot_at(backend, &root, current, internal_request_id()).await
+        })
+        .map_err(|error| batch_error(super::sync::sync_readback(error)));
     }
-    let _action = backend.actions.enter(action_key("sync", &key))?;
     let target = plan.target_oid.ok_or_else(stale)?;
     let result = run(
         &mut guard,

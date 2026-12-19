@@ -757,6 +757,25 @@ pub fn fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
     (git.to_path_buf(), args)
 }
 
+/// 同时覆盖 Git 新旧两个配置名，让 Git 自己规范化布尔值。
+pub(crate) fn batch_skip_config_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, true);
+    args.extend([
+        "config", "--null", "--bool", "--get-regexp",
+        r"^remote\..*\.(skipfetchall|skipdefaultupdate)$",
+    ].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
+/// 项目勾选只授权获取当前仓库的远程跟踪引用。
+pub(crate) fn batch_fetch_command(git: &Path, root: &Path) -> (PathBuf, Vec<OsString>) {
+    let mut args = repo_prefix(root, false);
+    args.extend([
+        "fetch", "--all", "--prune", "--no-prune-tags", "--no-tags", "--no-recurse-submodules",
+    ].map(OsString::from));
+    (git.to_path_buf(), args)
+}
+
 /// 只允许核对过的完整 OID。显式禁止用户配置把快进改成自动储藏或 squash。
 pub(crate) fn batch_fast_forward_command(
     git: &Path, root: &Path, oid: &str,

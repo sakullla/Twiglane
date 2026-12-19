@@ -910,11 +910,21 @@ async fn fetch_refs(
             "还没有远程，无法检查。工作区没有改动。",
         ));
     }
-    let (program, args) = fetch_command(&git.path, root);
+    run_fetch(backend, root, remotes.generation, write_request, fetch_command(&git.path, root), auth).await
+}
+
+pub(crate) async fn run_fetch(
+    backend: &Backend,
+    root: &Path,
+    generation: u64,
+    write_request: u64,
+    (program, args): (PathBuf, Vec<OsString>),
+    auth: Vec<(OsString, OsString)>,
+) -> Result<u64, AppError> {
     let scheduled = remote_write_repo_env(
         backend,
         root,
-        remotes.generation,
+        generation,
         write_request,
         program,
         args,
@@ -4786,6 +4796,70 @@ mod tests {
         assert!(preview(&backend, path, false, 10).await.unwrap().blocker.unwrap().contains("分叉"));
         git(&repo, &["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"]);
         assert!(preview(&backend, path, true, 11).await.unwrap().token.is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_sync_fetch_does_not_touch_submodules_or_local_tags() {
+        use crate::git::batch::{apply, preview};
+        let fixture = crate::test_support::git_fixture("batch-fetch-scope");
+        let backend = fixture.backend();
+        let upstream = fixture.repo("upstream");
+        let child = fixture.repo("child");
+        let repo = fixture.repo("local");
+        let path = repo.to_str().unwrap();
+        git(&child, &["init", "-b", "main"]);
+        git(&child, &["commit", "--allow-empty", "-m", "child base"]);
+        git(&upstream, &["init", "-b", "main"]);
+        git(&upstream, &["-c", "protocol.file.allow=always", "submodule", "add", child.to_str().unwrap(), "sub"]);
+        git(&upstream, &["commit", "-m", "base"]);
+        git(&repo, &["-c", "protocol.file.allow=always", "clone", "--recurse-submodules", upstream.to_str().unwrap(), "."]);
+        git(&repo, &["tag", "keep-local"]);
+        git(&repo, &["config", "fetch.pruneTags", "true"]);
+        let base = git_text(&repo, &["rev-parse", "HEAD"]);
+        let sub = repo.join("sub");
+        let child_base = git_text(&sub, &["rev-parse", "origin/main"]);
+        for round in ["single", "multiple"] {
+            if round == "multiple" {
+                git(&repo, &["remote", "add", "second", upstream.to_str().unwrap()]);
+                git(&repo, &["config", "remote.second.pruneTags", "true"]);
+                git(&repo, &["config", "fetch.recurseSubmodules", "true"]);
+            }
+            git(&child, &["commit", "--allow-empty", "-m", round]);
+            let child_tip = git_text(&child, &["rev-parse", "HEAD"]);
+            git(&upstream, &["update-index", "--cacheinfo", "160000", &child_tip, "sub"]);
+            git(&upstream, &["commit", "-m", round]);
+            let plan = preview(&backend, path, true, 1).await.unwrap();
+            apply(&backend, path, true, plan.token.as_deref().unwrap(), plan.generation, 2).await.unwrap();
+            let tip = git_text(&upstream, &["rev-parse", "HEAD"]);
+            assert_eq!(git_text(&repo, &["rev-parse", "origin/main"]), tip);
+            if round == "multiple" {
+                assert_eq!(git_text(&repo, &["rev-parse", "second/main"]), tip);
+            }
+            assert_eq!(git_text(&sub, &["rev-parse", "origin/main"]), child_base);
+            assert_eq!(git_text(&repo, &["tag", "--list"]), "keep-local");
+            assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), base);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_sync_fetch_blocks_skipped_remotes_without_marking_them_fresh() {
+        use crate::git::batch::{apply, preview};
+        let fixture = crate::test_support::git_fixture("batch-fetch-skip");
+        let backend = fixture.backend();
+        let (origin, repo) = seed_bare(&fixture);
+        git(&repo, &["remote", "add", "second", origin.to_str().unwrap()]);
+        let path = repo.to_str().unwrap();
+        for setting in ["remote.origin.skipFetchAll", "remote.origin.skipDefaultUpdate"] {
+            git(&repo, &["config", setting, "false"]);
+            let plan = preview(&backend, path, true, 1).await.unwrap();
+            git(&repo, &["config", setting, "yes"]);
+            let rejected = preview(&backend, path, true, 2).await.unwrap();
+            assert!(rejected.token.is_none() && rejected.blocker.unwrap().contains("跳过"));
+            let error = apply(&backend, path, true, plan.token.as_deref().unwrap(), plan.generation, 3).await.unwrap_err();
+            assert_eq!(error.code, "stale");
+            assert!(backend.remote_checks.get(path).is_none());
+            git(&repo, &["config", "--unset", setting]);
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) {

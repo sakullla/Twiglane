@@ -36,6 +36,7 @@
   import { BUSY_REASON, documentSourceLabel, formatBytes, rowMark, splitPath, type FileNavState } from "../ui";
   import type { DiffSide } from "../types";
   import BinaryPreview from "./BinaryPreview.svelte";
+  import type { BlamePosition } from "../navigation";
   import BlamePane from "./BlamePane.svelte";
   import BreadcrumbPicker from "./BreadcrumbPicker.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
@@ -92,6 +93,7 @@
     /** 保存失败：外壳按真实状态重读（写入可能部分发生）。 */
     onEditFailed?: (code: string) => void;
     /** 外部（右键「逐行追溯」）要求打开 blame：序号变化且路径相同时生效。 */
+    onBeforeJump?: () => void;
     blameRequest?: { path: string; serial: number; toggle?: boolean } | null;
     /** 在历史里定位某个提交（逐行追溯的提交入口）。 */
     onOpenCommit?: (oid: string) => void;
@@ -136,6 +138,7 @@
     editReturn = null,
     onEditSaved,
     onEditFailed,
+    onBeforeJump,
     blameRequest = null,
     onOpenCommit,
     onCopyText,
@@ -274,7 +277,28 @@
   /** 打开追溯时定位的行：右键那一行，或者当前阅读位置。 */
   let blameLine = $state<number | null>(null);
 
+  let blamePane = $state<{ location: () => BlamePosition } | null>(null);
+  let blameTarget = $state<BlamePosition | null>(null);
+
+  export function blameLocation() {
+    return blamePane?.location() ?? null;
+  }
+
+  export function blameState() {
+    const reason = editing ? "先结束编辑再追溯" :
+      !path || content?.kind !== "text" || showImage ? "先在文件树里打开一个文本文件" : null;
+    return { open: blameShown, reason };
+  }
+
+  export function restoreBlame(target: BlamePosition | null) {
+    blameOn = target !== null;
+    blameLine = target?.line ?? null;
+    blameTarget = target;
+  }
+
   function toggleBlame(at: number | null = null): void {
+    onBeforeJump?.();
+    blameTarget = null;
     blameOn = !blameOn;
     if (blameOn) blameLine = at ?? readingLine();
     else void tick().then(() => scroller?.focus({ preventScroll: true }));
@@ -282,11 +306,19 @@
 
   // 换文件时开关保留，但定位行属于上一个文件：从新文件的阅读位置开始。
   let blamePath = untrack(() => path);
-  $effect(() => {
+  let blameRepo = untrack(() => opened.summary.path);
+  $effect.pre(() => {
     const current = path;
+    const repo = opened.summary.path;
     untrack(() => {
-      if (current === blamePath) return;
+      if (repo === blameRepo && current === blamePath) return;
+      if (repo !== blameRepo) {
+        blameRepo = repo;
+        blameOn = false;
+        blameRequestSeen = 0;
+      }
       blamePath = current;
+      blameTarget = null;
       blameLine = null;
     });
   });
@@ -302,6 +334,8 @@
         toggleBlame();
         return;
       }
+      if (!blameOn && request.toggle) onBeforeJump?.();
+      blameTarget = null;
       blameOn = true;
       blameLine = readingLine();
     });
@@ -1386,7 +1420,7 @@
       });
     }
     if (content?.kind === "text" && !editing) {
-      gitGroup.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", run: () => toggleBlame() });
+      gitGroup.push({ id: "blame", label: blameOn ? "关闭逐行追溯" : "逐行追溯（Blame）", icon: "user", shortcut: effectiveShortcutLabel("file.blame"), run: () => toggleBlame() });
     }
     const openGroup = externalEditorEntries(target, null);
     const copyGroup = copyPathEntries({
@@ -1828,16 +1862,19 @@
       />
     {:else if blameShown && path}
       <BlamePane
+        bind:this={blamePane}
         embedded
         repository={opened.summary.path}
-        {path}
-        revision={null}
+        path={blameTarget?.path ?? path}
+        revision={blameTarget?.revision ?? null}
+        versionLabel={blameTarget?.label ?? null}
         line={blameLine}
         generation={generation}
         {nextId}
         {onGeneration}
         onClose={() => toggleBlame()}
         onOpenCommit={onOpenCommit}
+        {onFileHistory}
         onCopy={onCopyText ? (text, label) => onCopyText?.(text, label) : undefined}
         {onLineHistory}
       />

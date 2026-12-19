@@ -10,11 +10,13 @@
     OVERFLOW_COMMAND_ICONS,
     OVERFLOW_COMMAND_IDS,
     paletteItems,
+    suggestedCommands,
     REPO_SWITCH_PREFIX,
     switchBlocked,
     switchBlockedReason,
     type CommandState,
   } from "./lib/commands";
+  import { emptyTrail, leavePoint, travel, type BlamePosition, type FilePosition, type NavigationControls } from "./lib/navigation";
   import { LatestReadQueue } from "./lib/latest-read";
   import { findSeed, focusFindTarget, seedInput, selectedText } from "./lib/find-seed";
   import { createDocumentSession } from "./lib/document-session.svelte";
@@ -571,11 +573,14 @@
   let fileList = $state<ReturnType<typeof FileList> | null>(null);
   /** 文件视图的对外入口：展开祖先定位路径、聚焦两种搜索、操作成功后的选择维护。 */
   let filesView = $state<{
+    location: () => FilePosition | null;
+    restore: (target: FilePosition) => Promise<boolean>;
     reveal: (path: string, line?: number | null) => Promise<boolean>;
     focusSearch: (mode: "path" | "content", seed?: string) => Promise<void>;
     afterEntry: (action: FileEntryAction, path: string, target: string) => Promise<boolean>;
     openBlame: (path: string) => Promise<boolean>;
     toggleBlame: () => boolean;
+    blameState: () => { open: boolean; reason: string | null };
   } | null>(null);
   /** 批量写入里单个文件遇到 stale 的重试上限，与后端 settle_read 一致。 */
   const BATCH_STALE_RETRIES = 6;
@@ -1666,7 +1671,7 @@
   let blameCommandState = $derived.by<{ open: boolean; reason: string | null } | null>(() => {
     if (!opened) return null;
     if (blameRequest) return { open: true, reason: null };
-    if (workspaceView === "files") return { open: false, reason: null };
+    if (workspaceView === "files") return filesView?.blameState() ?? null;
     if (workspaceView === "review") return { open: false, reason: taskSelectedPath ? null : "先在审查目录里选中一个文件" };
     if (workspaceView === "changes") {
       if (!selected) return { open: false, reason: "先在改动列表里选中一个文件" };
@@ -1684,6 +1689,133 @@
   let ignoreRulesReason = $derived(
     opened ? ignoreRulesUnavailableReason(opened.summary.path, remoteKey ? hasRemoteCapability : undefined) : "先打开一个仓库",
   );
+  type BrowsePoint = {
+    repo: string;
+    view: WorkspaceView;
+    selection: FileSelection | null;
+    selections: FileSelection[];
+    query: string;
+    file: FilePosition | null;
+    blame: BlamePosition | null;
+    historyPath: string | null;
+    historyQuery: string;
+    restore?: () => void;
+  };
+  let historyView = $state<{ bookmark: () => () => void; jumpToHead: () => void } | null>(null);
+  let blameView = $state<{ location: () => NonNullable<BrowsePoint["blame"]> } | null>(null);
+  let trail = $state.raw(emptyTrail<BrowsePoint>());
+  let navigating = $state(false);
+  let syncIssue = $state<string | null>(null);
+  const canBrowse = $derived(workspaceView === "changes" || workspaceView === "files" || workspaceView === "history");
+  const navigationState = $derived.by<NavigationControls | null>(() => {
+    if (!opened || !canBrowse) return null;
+    return {
+      backReason: navigating ? "正在定位" : trail.back.length ? null : "没有更早的浏览位置",
+      forwardReason: navigating ? "正在定位" : trail.forward.length ? null : "没有更晚的浏览位置",
+      run: (direction) => runCommand("file." + direction),
+    };
+  });
+
+  function currentPoint(): BrowsePoint | null {
+    if (!opened || !canBrowse) return null;
+    return {
+      repo: opened.summary.path, view: workspaceView,
+      selection: workspaceView === "changes" && selected ? { ...selected } : null,
+      selections: workspaceView === "changes" ? [...selectedSet] : [],
+      query: fileQuery,
+      file: workspaceView === "files" ? filesView?.location() ?? null : null,
+      historyPath, historyQuery, restore: workspaceView === "history" ? historyView?.bookmark() : undefined,
+      blame: blameRequest ? blameView?.location() ?? {
+        path: blameRequest.path, revision: blameRequest.revision, line: blameRequest.line, label: blameRequest.label,
+      } : null,
+    };
+  }
+
+  function rememberLocation() {
+    if (navigating) return;
+    const point = currentPoint();
+    if (point) trail = leavePoint(trail, point);
+  }
+
+  function forgetForward() {
+    if (!navigating && trail.forward.length) trail = { ...trail, forward: [] };
+  }
+
+  function rememberFileJump() {
+    if (filesView?.location()) rememberLocation();
+    else forgetForward();
+  }
+
+  async function navigate(direction: "back" | "forward") {
+    const current = currentPoint();
+    if (!current || !opened || navigating) return;
+    const epoch = repositoryEpoch;
+    navigating = true;
+    try {
+      if (workspaceView === "files" && hasLeaveDrafts() && !(await confirmEditorLeave("切换浏览位置"))) return;
+      if (!opened || repositoryEpoch !== epoch) return;
+      const resolve = createSelectionResolver(opened.snapshot.files, false);
+      let candidates = trail;
+      let target: BrowsePoint | undefined;
+      while (candidates[direction].length) {
+        const result = travel(candidates, direction, current, (entry) =>
+          entry.repo === current.repo &&
+          (entry.view !== "files" || filesViewEnabled) &&
+          (entry.view !== "changes" || !entry.selection || Boolean(resolve(entry.selection))),
+        );
+        if (result.skipped) notice("已跳过不再可用的浏览位置。", "warn");
+        target = result.point;
+        if (!target) {
+          trail = result.trail;
+          break;
+        }
+        if (target.view === "files" && target.file) {
+          if (workspaceView !== "files") useView("files", false);
+          await tick();
+          if (repositoryEpoch !== epoch || workspaceView !== "files") return;
+          const found = await filesView?.restore(target.file);
+          if (repositoryEpoch !== epoch || workspaceView !== "files") return;
+          if (!found) {
+            notice("原文件已不可用，已跳过此浏览位置。", "warn");
+            candidates = { ...candidates, [direction]: result.trail[direction] };
+            trail = candidates;
+            target = undefined;
+            continue;
+          }
+        }
+        trail = result.trail;
+        break;
+      }
+      if (!target) {
+        if (workspaceView !== current.view) useView(current.view, false);
+        return;
+      }
+      closeBlame(false);
+      if (target.view === "changes") {
+        fileQuery = target.query;
+        selected = target.selection;
+        selectedSet = target.selections;
+        settleSelection(resolve);
+      }
+      if (target.view === "history") {
+        historyPath = target.historyPath;
+        historyQuery = target.historyQuery;
+        historyReveal = null;
+        target.restore?.();
+      }
+      useView(target.view, false);
+      await tick();
+      if (repositoryEpoch !== epoch || workspaceView !== target.view) return;
+      if (target.view === "changes" && selected) fileList?.revealRow(selected);
+      if (target.blame) {
+        const { path, revision, line, label } = target.blame;
+        openBlameView(path, revision, line, label);
+      }
+    } finally {
+      navigating = false;
+    }
+  }
+
   let commandState = $derived<CommandState>({
     hasRepo: opened !== null,
     workspaceView: inTask ? "task" : workspaceView,
@@ -1708,6 +1840,7 @@
     forcePushAvailable,
     upstreamEditable: opened ? Boolean(opened.snapshot.branch.name) && !opened.snapshot.branch.detached && !opened.snapshot.branch.unborn : false,
     mergeAbortable,
+    hasConflicts: conflictCount > 0,
     bisectActive: Boolean(bisectState?.active),
     previousBranch,
     stagedCount: scope.paths.length,
@@ -1738,9 +1871,7 @@
     externalTerminalReason: unconfiguredReason(externalTools, "terminal"),
     ignoreRulesReason: opened ? ignoreRulesReason : null,
     discardBackupsReason: discardBackupsUnavailable,
-    fileHistory: filesNav?.history
-      ? { backReason: filesNav.history.backReason, forwardReason: filesNav.history.forwardReason }
-      : null,
+    fileHistory: navigationState,
     unbornHead: opened ? Boolean(opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) : false,
     draft,
     theme,
@@ -2443,6 +2574,11 @@
     // 任务级 modal 层（任务弹窗或只读阅读窗口）占着单槽时，写入类命令不落到背景：
     // 键盘与 inert 已经挡住主要入口，这里兜住原生菜单与程序化调用（R3/R6）。
     if (taskLayerOpen && WRITE_COMMANDS.has(id)) return;
+    const command = commandById(id);
+    if (command && !commandAvailable(command, commandState)) {
+      notice(commandReason(command, commandState), "warn");
+      return;
+    }
     switch (id) {
       case "view.changes":
         showChanges();
@@ -2455,8 +2591,11 @@
         return;
       case "history.jumpHead":
         if (!opened || opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid) return;
-        if (workspaceView !== "history") showHistory();
-        historyJumpHeadRequest += 1;
+        if (workspaceView === "history" && historyView) historyView.jumpToHead();
+        else {
+          showHistory();
+          historyJumpHeadRequest += 1;
+        }
         return;
       case "view.tags":
         showTags();
@@ -2520,10 +2659,10 @@
         toggleBlameCommand();
         return;
       case "file.back":
-        filesNav?.history?.onBack();
+        void navigate("back");
         return;
       case "file.forward":
-        filesNav?.history?.onForward();
+        void navigate("forward");
         return;
       case "view.refresh":
         void refresh();
@@ -3475,6 +3614,7 @@
    */
   function openBlameView(path: string, revision: string | null, line: number | null, label: string | null = null) {
     if (!opened) return;
+    rememberLocation();
     taskModal = null;
     taskReturn = null;
     closeSwitcher();
@@ -3504,6 +3644,13 @@
 
   function closeBlame(refocus = true) {
     const back = blameRequest?.trigger ?? null;
+    if (refocus && blameRequest && !navigating) {
+      const point = currentPoint();
+      const origin = trail.back.at(-1);
+      if (point && origin?.view === point.view && !origin.blame) {
+        trail = travel(trail, "back", point, () => true).trail;
+      }
+    }
     blameRequest = null;
     if (refocus && back?.isConnected) back.focus({ preventScroll: true });
   }
@@ -3547,7 +3694,7 @@
   function onViewsClick(event: MouseEvent) {
     if (!blameRequest) return;
     const target = event.target as HTMLElement | null;
-    if (!target || target.closest(".blame-layer, .blame-card, .context-menu")) return;
+    if (!target || target.closest(".blame-layer, .blame-card, .context-menu, [data-view]")) return;
     if (!target.closest('.workbench-view[data-active="true"]')) return;
     if (target.closest('button, a, [role="option"], [role="treeitem"], [role="row"], [role="tab"], .list-row, input[type="checkbox"]')) closeBlame(false);
   }
@@ -3873,6 +4020,8 @@
       // 暂存队列与乐观勾选只属于原仓库；只与原仓库有关的撤销 / 身份提示一并收起。
       stageQueue.reset();
       dismissRepoToasts();
+      trail = emptyTrail();
+      syncIssue = null;
       ignoreRulesRequest = null;
       discardBackupsRequest = null;
     }
@@ -4284,6 +4433,7 @@
   });
 
   function selectFile(selection: FileSelection) {
+    if (workspaceView === "changes" && (selected?.path !== selection.path || selected.side !== selection.side)) forgetForward();
     selected = selection;
     selectedSet = [];
     void loadSelectedDiff();
@@ -4295,6 +4445,7 @@
       selectFile(set[0] ?? focus);
       return;
     }
+    forgetForward();
     selected = focus;
     selectedSet = set;
     live = `已选中 ${set.length} 个文件`;
@@ -4729,8 +4880,9 @@
     focusActiveViewSwitch();
   }
 
-  function useView(view: WorkspaceView) {
+  function useView(view: WorkspaceView, record = true) {
     const previous = workspaceView;
+    if (record && view !== previous && (view === "history" || view === "files" || view === "changes")) rememberLocation();
     workspaceView = view;
     void keepViewFocus(previous);
     if (view === "history") {
@@ -4792,25 +4944,28 @@
   }
 
   function openFileHistory(path: string) {
+    rememberLocation();
     historyPath = path;
     historyQuery = "";
-    useView("history");
+    useView("history", false);
   }
 
   function openCommitSearch(query: string) {
+    rememberLocation();
     historyPath = null;
     historyQuery = query;
-    useView("history");
+    useView("history", false);
   }
 
   /** 精确定位一个提交：交给历史面板按完整 oid 选中，不经搜索框。 */
   let historyReveal = $state<{ oid: string; serial: number } | null>(null);
   let historyRevealSerial = 0;
   function revealCommit(oid: string) {
+    rememberLocation();
     historyPath = null;
     historyQuery = "";
     historyReveal = { oid, serial: ++historyRevealSerial };
-    useView("history");
+    useView("history", false);
   }
 
   function openConflict(path: string) {
@@ -4823,6 +4978,7 @@
     // 迟到的旧快照不能把 generation 退回去，也不能覆盖较新的文件与选中状态。
     if (snapshot.generation < opened.generation) return;
     const prevBranch = opened.snapshot.branch;
+    if (prevBranch.name !== snapshot.branch.name || prevBranch.upstream !== snapshot.branch.upstream) syncIssue = null;
     if (!prevBranch.detached && prevBranch.name && prevBranch.name !== snapshot.branch.name) {
       recordRecentBranch(opened.summary.path, prevBranch.name);
       recentBranchVersion += 1;
@@ -4933,6 +5089,7 @@
 
   function mergeSnapshot(snapshot: StatusSnapshot) {
     applySnapshot(snapshot);
+    if (syncIssue === "diverged" || syncIssue === "conflict" || syncIssue === "unmerged") syncIssue = null;
     void probeMerge();
   }
 
@@ -5465,8 +5622,14 @@
     const current = opened;
     const choice = selected;
     const currentDiff = diff;
-    if (!current || !choice || !currentDiff || pending || reading) return;
-    if (currentDiff.offset + currentDiff.lines.length >= currentDiff.totalLines) return;
+    if (!current || !choice || !currentDiff || pending || reading || diffLoading) return;
+    const offset = currentDiff.offset + currentDiff.lines.length;
+    if (offset >= currentDiff.totalLines) return;
+    const token = diffToken;
+    const stillCurrent = () =>
+      diffToken === token && diff === currentDiff && workspaceView === "changes" &&
+      opened?.summary.path === current.summary.path && opened.generation === current.generation &&
+      selected?.path === choice.path && selected.side === choice.side;
     pending = "diff";
     try {
       const file = current.snapshot.files.find((item) => item.path === choice.path);
@@ -5478,13 +5641,22 @@
         current.generation,
         nextId(),
         file?.originalPath ?? null,
-        currentDiff.offset + currentDiff.lines.length,
+        offset,
         400,
         effectiveDiffContext,
         ...diffReadTrailingArgs(asText),
       );
-      if (opened?.summary.path !== current.summary.path) return;
-      if (selected?.path !== choice.path || selected.side !== choice.side) return;
+      if (!stillCurrent()) return;
+      if (
+        result.generation !== current.generation || result.path !== choice.path ||
+        result.staged !== currentDiff.staged || result.binary ||
+        !result.snapshot || result.snapshot !== currentDiff.snapshot ||
+        result.offset !== offset || result.totalLines !== currentDiff.totalLines ||
+        !result.lines.length || offset + result.lines.length > result.totalLines
+      ) {
+        notice("差异内容或分页位置已变化，请刷新后继续阅读。", "warn");
+        return;
+      }
       const base = currentDiff.lines.length;
       diff = {
         ...result,
@@ -5494,7 +5666,7 @@
         totalLines: result.totalLines,
       };
     } catch (error) {
-      if (opened?.summary.path === current.summary.path) handleMutationError(error);
+      if (stillCurrent()) handleMutationError(error);
     } finally {
       pending = null;
     }
@@ -5613,6 +5785,7 @@
       opened = { ...opened, snapshot: result.snapshot, generation: result.generation, draft: "" };
       selected = selectionAfterEdit(result.snapshot.files, selected);
       selectedSet = [];
+      syncIssue = result.pushUnconfirmed ? "write_pending" : null;
       pushRetry = result.retryPush;
       remotePushFailure = remote && !result.pushed ? { head: result.oid, branch: result.branch || null } : null;
       if (result.pushed) {
@@ -5685,6 +5858,7 @@
           };
       if (opened?.summary.path !== current.summary.path) return;
       applySnapshot(outcome.snapshot);
+      syncIssue = null;
       pushRetry = false;
       pushFailure = null;
       phaseNote = outcome.warning ?? "推送已完成。没有再次创建提交。";
@@ -5692,6 +5866,7 @@
       live = phaseNote;
     } catch (error) {
       if (opened?.summary.path === current.summary.path) {
+        syncIssue = normalizeError(error).code;
         pushRetry = true;
         if (remote) {
           remotePushFailure = { head: current.snapshot.branch.headOid, branch: current.snapshot.branch.name };
@@ -5907,8 +6082,9 @@
     if (!current) return "skipped";
     const path = current.summary.path;
     const snapshot = await api.fetchRemote(path, current.generation, nextId(), null, { background: true });
-    if (opened?.summary.path === path) {
+    if (opened?.summary.path === path && snapshot.generation >= opened.generation) {
       applySnapshot(snapshot);
+      if (syncIssue !== "write_pending" && syncIssue !== "pull_unverified") syncIssue = null;
       void refreshBranchTracking();
     }
     return "fetched";
@@ -5960,6 +6136,7 @@
         pushRejectedFor = null;
         forceBanner = null;
       }
+      syncIssue = null;
       autoFetch.noteSuccess(name === "fetch" || name === "pull");
       phaseNote = labels?.done ?? (
         name === "fetch"
@@ -5983,6 +6160,7 @@
           void refresh();
           return null;
         }
+        syncIssue = failure.code;
         const loginAction = SYNC_LOGIN_ACTION[name];
         if (loginAction && failure.code === "auth" && failure.authTarget) {
           if (failure.generation !== undefined) adoptGeneration(failure.generation);
@@ -6083,6 +6261,7 @@
     const branch = current.snapshot.branch;
     if (failure.code !== "diverged" || branch.detached || branch.unborn || !branch.name || !branch.upstream) return false;
     if (failure.generation !== undefined) adoptGeneration(failure.generation);
+    syncIssue = "diverged";
     mergeSource = branch.upstream;
     mergeTarget = branch.name;
     mergeMode = pullIntegration;
@@ -6104,6 +6283,7 @@
   function forcePushDone(snapshot: StatusSnapshot) {
     closeTask();
     applySnapshot(snapshot);
+    syncIssue = null;
     void refreshBranchTracking();
     if (snapshot.credentialNote) notice(snapshot.credentialNote);
     pushRejectedFor = null;
@@ -7184,6 +7364,8 @@
         editOrigin = null;
         editRequest = null;
         opened = null;
+        trail = emptyTrail();
+        syncIssue = null;
         stashSummary = null;
         stashCountToken += 1;
         currentRemoteUrls = [];
@@ -8332,7 +8514,7 @@
     if (yieldsToLayer && (layerAtKey || editing)) return;
     // 焦点在逐行追溯面板里：换文件、跳改动块属于被盖住的视图，不能在看不见的地方生效；
     // 面板自己用 Alt ↑/↓ 换段，Alt B 仍可关闭面板。
-    if (yieldsToLayer && id !== "file.blame" && (event.target as HTMLElement | null)?.closest?.(".blame-pane")) return;
+    if (yieldsToLayer && id !== "file.blame" && id !== "file.back" && id !== "file.forward" && (event.target as HTMLElement | null)?.closest?.(".blame-pane")) return;
     if (editing) return;
     event.preventDefault();
     const command = commandById(id);
@@ -8356,7 +8538,7 @@
     if (event.type !== "mouseup") return;
     if (paletteOpen || remotePickerOpen || taskLayerOpen || cloneOpen || dependencyOpen || confirmPath !== null || anyLayerOpen()) return;
     const back = event.button === 3;
-    const ids = commandState.fileHistory
+    const ids = (workspaceView === "files" || trail[back ? "back" : "forward"].length)
       ? [back ? "file.back" : "file.forward"]
       : [back ? "file.prev" : "file.next"];
     for (const id of ids) {
@@ -8925,6 +9107,9 @@
     remoteState={remoteState}
     remoteCheckedAtMs={opened?.snapshot.branch.remoteCheckedAtMs ?? null}
     autoFetchFailure={autoFetch.failure}
+    lastSyncFailure={remoteKey && remoteRepoState?.connected === false ? "offline" : syncIssue ?? (visiblePushFailure ? "push" : null)}
+    onResolveConflicts={conflictCount ? () => runCommand("task.merge") : undefined}
+    navigation={navigationState}
     pending={syncPending}
     remoteBusy={pending !== null && REMOTE_PENDING.has(pending)}
     {theme}
@@ -9025,6 +9210,11 @@
       focus={projectManagerFocus}
       currentPath={opened?.summary.path ?? null}
       currentCheckout={projectCheckout}
+      batchBlockedReason={writeLocked ? switchBlockedReason(commandState) : hasLeaveDrafts() ? "请先保存编辑草稿" : null}
+      onBatchEnd={() => {
+        refreshSwitcherOverview();
+        if (opened) void refresh().then(() => refreshBranchTracking());
+      }}
       {remoteProjectHosts}
       initialPreview={projectInitialPreview}
       {nextId}
@@ -9607,6 +9797,8 @@
           >
             <RepositoryFiles
               bind:this={filesView}
+              navigation={navigationState}
+              onBeforeJump={rememberFileJump}
               active={workspaceView === "files"}
               {opened}
               disabled={writeLocked || remoteRepoState?.pending === true || remoteRepoState?.connected === false}
@@ -9666,6 +9858,9 @@
                 </div>
               {:then module}
                 <module.default
+                  bind:this={historyView}
+                  onBeforeJump={rememberLocation}
+                  onChangeLocation={forgetForward}
                   active={workspaceView === "history"}
                   {opened}
                   filePath={historyPath}
@@ -9839,6 +10034,7 @@
           {#if blameRequest}
             <div class="blame-layer" style={`--blame-left:${blameLeft}px`}>
               <BlamePane
+                bind:this={blameView}
                 repository={opened.summary.path}
                 path={blameRequest.path}
                 revision={blameRequest.revision}
@@ -9850,12 +10046,12 @@
                 onClose={() => closeBlame()}
                 onCopy={(text, label) => void copyText(text, label)}
                 onFileHistory={(path) => {
-                  closeBlame(false);
                   openFileHistory(path);
+                  closeBlame(false);
                 }}
                 onOpenCommit={(oid) => {
-                  closeBlame(false);
                   openCommitSearch(oid);
+                  closeBlame(false);
                 }}
                 onLineHistory={(path, startLine, endLine, rev) => {
                   closeBlame(false);
@@ -10206,6 +10402,7 @@
 <CommandPalette
   open={paletteOpen}
   commands={paletteCommands}
+  suggested={suggestedCommands(commandState)}
   onClose={() => (paletteOpen = false)}
   onSearchText={opened && filesViewEnabled ? (text) => void openFilesSearch("content", text) : undefined}
 />

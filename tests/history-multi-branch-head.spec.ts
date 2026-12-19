@@ -585,8 +585,19 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
       files: [],
     }));
 
-    render(HistoryPanel, { props: historyProps({ searchQuery: "needle" }) });
+    mocks.branchList.mockResolvedValue({ generation: 5, branches: [
+      { name: "main", remote: false, current: true, upstream: "origin/main", worktree: null },
+      { name: "release", remote: false, current: false, upstream: null, worktree: null },
+    ] });
+    let restore!: () => void;
+    const before = vi.fn(() => { restore = view.component.bookmark(); });
+    const view = render(HistoryPanel, { props: historyProps({ searchQuery: "needle", onBeforeJump: before }) });
     await screen.findByRole("heading", { name: "needle match" });
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /多选分支…/ }));
+    await waitFor(() => expect(document.querySelector('[data-multi-branch-option="release"]')).toBeTruthy());
+    await fireEvent.click(document.querySelector('[data-multi-branch-option="release"]')!);
+    await fireEvent.click(document.querySelector('[data-multi-branch-done]')!);
 
     await fireEvent.click(screen.getByRole("button", { name: "更多历史工具" }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: /定位到 HEAD/ }));
@@ -596,6 +607,11 @@ describe("R6：一键定位 HEAD（已加载定位、筛选隐藏横幅+清除�
     await fireEvent.click(screen.getByRole("button", { name: "清除筛选并定位 HEAD" }));
     await screen.findByRole("heading", { name: "head commit" });
     expect(document.querySelector("[data-history-head-notice]")).toBeNull();
+    expect(before).toHaveBeenCalledTimes(1);
+    restore();
+    await screen.findByRole("heading", { name: "needle match" });
+    expect(mocks.historyPage).toHaveBeenLastCalledWith("/repo", "needle", 0, 5, expect.any(Number), { branches: ["release"] });
+    expect(document.querySelector('[data-history-chip="branches"]')?.textContent).toContain("release");
   });
 
   it("空仓库 / unborn HEAD 时定位到 HEAD 置灰并说明原因", async () => {

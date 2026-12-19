@@ -63,6 +63,7 @@
   interface Props {
     open: boolean;
     commands: PaletteCommand[];
+    suggested?: string[];
     onClose: () => void;
     placeholder?: string;
     /**
@@ -72,7 +73,7 @@
     onSearchText?: (text: string) => void;
   }
 
-  let { open, commands, onClose, placeholder = "输入命令名称，或搜索文件内容", onSearchText }: Props = $props();
+  let { open, commands, suggested = [], onClose, placeholder = "输入命令名称，或搜索文件内容", onSearchText }: Props = $props();
 
   /** 搜索文件内容那一条：随关键词生成，不进命令注册表。 */
   let textSearch = $derived.by((): PaletteCommand | null => {
@@ -104,7 +105,21 @@
    * 关键词只参与匹配、不进 DOM 文案：切换仓库的路径因此可搜，但选项上仍只显示仓库名。
    */
   let ranked = $derived.by(() => {
-    if (query.trim() === "") return withRecent(commands);
+    if (query.trim() === "") {
+      const recent = withRecent(commands);
+      const byId = new Map(recent.map((item) => [item.id, item]));
+      const relevant = suggested.flatMap((id) => {
+        const item = byId.get(id);
+        return item && enabled(item) && item.group !== RECENT_GROUP ? [item] : [];
+      }).slice(0, 4);
+      if (!relevant.length) return recent;
+      const picked = new Set(relevant);
+      return [
+        ...recent.filter((item) => item.group === RECENT_GROUP),
+        ...relevant.map((item) => ({ ...item, group: "当前操作" })),
+        ...recent.filter((item) => item.group !== RECENT_GROUP && !picked.has(item)),
+      ];
+    }
     const hits = rankPalette(commands, query);
     // 搜索时把可用的排在前面（各自按匹配质量排序）：回车执行的第一条不会是一条点不动的命令。
     const ordered = [...hits.filter((item) => enabled(item)), ...hits.filter((item) => !enabled(item))];

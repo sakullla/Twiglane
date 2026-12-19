@@ -8,6 +8,7 @@ import {
   commandById,
   commandReason,
   paletteItems,
+  suggestedCommands,
   type CommandState,
 } from "../src/lib/commands";
 import { fileStageSide } from "../src/lib/labels";
@@ -272,11 +273,23 @@ describe("文件导航命令", () => {
     expect(commandAvailable(reveal, state({ currentFilePath: "src/App.svelte" }))).toBe(true);
   });
 
-  it("后退/前进只有文件视图提供历史，到头时原因来自同一份状态", () => {
+  it("推荐项只指向注册命令，按仓库、冲突和视图切换，沿用禁用规则", () => {
+    expect(suggestedCommands(state({ hasRepo: false }))[0]).toBe("repo.add");
+    expect(suggestedCommands(state({ hasConflicts: true, stagedCount: 4 }))[0]).toBe("task.merge");
+    expect(suggestedCommands(state({ workspaceView: "history" }))[0]).toBe("history.jumpHead");
+    expect(suggestedCommands(state({ workspaceView: "files" }))[0]).toBe("files.quickOpen");
+    const locked = state({ writing: true, writeLocked: true, currentFilePath: "x", filesViewEnabled: false });
+    const actions = suggestedCommands(locked);
+    expect(actions.every((id) => commandById(id))).toBe(true);
+    expect(commandAvailable(commandById("file.reveal")!, locked)).toBe(false);
+    expect(commandAvailable(commandById("sync.push")!, locked)).toBe(false);
+  });
+
+  it("后退/前进跨视图共用浏览历史，到头时原因来自同一份状态", () => {
     const back = commandById("file.back")!;
     const forward = commandById("file.forward")!;
     expect(commandAvailable(back, state())).toBe(false);
-    expect(commandReason(back, state())).toBe("文件视图里才有打开历史");
+    expect(commandReason(back, state())).toBe("当前视图没有浏览记录");
 
     const atStart = state({ workspaceView: "files", fileHistory: { backReason: "已经是本次会话的第一个文件", forwardReason: null } });
     expect(commandAvailable(back, atStart)).toBe(false);

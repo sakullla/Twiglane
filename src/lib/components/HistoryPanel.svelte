@@ -120,6 +120,8 @@
     onFilePath: (path: string) => void;
     onRevealFile?: (path: string) => void;
     onClearFile: () => void;
+    onBeforeJump?: () => void;
+    onChangeLocation?: () => void;
     /** 从某个提交新建分支后回写最新状态（切换时工作区与分支都会变）。 */
     onSnapshot?: (snapshot: StatusSnapshot) => void;
     onNotice?: (message: string) => void;
@@ -315,6 +317,8 @@
     onFilePath,
     onRevealFile,
     onClearFile,
+    onBeforeJump,
+    onChangeLocation,
     onSnapshot,
     onNotice,
     onMerge,
@@ -2251,6 +2255,46 @@
     viewMode: "single" | "multi"; fileFilter: string; lastReadSignature: string | null; lastSearchSeed: string;
     page: typeof page;
   }
+  // Bookmarks only retain filter and location metadata. Re-read the original
+  // page range and match by OID so rewriting history never selects a neighbour.
+  let returning: { selected: string[]; top: number; files: number; signature?: string } | null = null;
+  let unavailableSignature: string | null = null;
+  let navigationRevision = $state(0);
+  export function bookmark() {
+    const saved = {
+      repoPath, query, author, pathFilter, sinceDay, untilDay, scope,
+      pickaxe, pickaxeRegex, grepRegex, caseSensitive, firstParent, noMerges,
+      activeQuery, activeAuthor, activePath, activeSince, activeUntil, activeScope, activePickaxe,
+      branches: [...selectedBranches], selected: [...selectedOids], anchorOid, parentChoice, manualPath, multiFocus,
+      compareTwoMode, directCompareSwapped, viewMode, fileFilter, lastSearchSeed,
+      top: list?.scrollTop ?? scrollTop, files: fileListEl?.scrollTop ?? fileScroll, count: commits.length,
+    };
+    return () => {
+      if (repoPath !== saved.repoPath) return;
+      clearTimeout(searchTimer);
+      pendingJumpOid = null;
+      pendingJumpKind = null;
+      headJumpNotice = null;
+      parentJumpNotice = null;
+      query = saved.query; author = saved.author; pathFilter = saved.pathFilter;
+      sinceDay = saved.sinceDay; untilDay = saved.untilDay; scope = saved.scope;
+      selectedBranches = saved.branches;
+      pickaxe = saved.pickaxe; pickaxeRegex = saved.pickaxeRegex; grepRegex = saved.grepRegex;
+      caseSensitive = saved.caseSensitive; firstParent = saved.firstParent; noMerges = saved.noMerges;
+      activeQuery = saved.activeQuery; activeAuthor = saved.activeAuthor; activePath = saved.activePath;
+      activeSince = saved.activeSince; activeUntil = saved.activeUntil; activeScope = saved.activeScope;
+      activePickaxe = saved.activePickaxe; lastSearchSeed = saved.lastSearchSeed;
+      compareTwoMode = saved.compareTwoMode; directCompareSwapped = saved.directCompareSwapped;
+      selectedOids = saved.selected; anchorOid = saved.anchorOid; parentChoice = saved.parentChoice;
+      manualPath = saved.manualPath; multiFocus = saved.multiFocus;
+      viewMode = saved.viewMode; fileFilter = saved.fileFilter;
+      restoreCount = saved.count;
+      returning = { selected: saved.selected, top: saved.top, files: saved.files };
+      loadSerial++;
+      navigationRevision++;
+    };
+  }
+
   const readings = new Map<string, HistoryReading>();
   let loadedRepo: string | null = null;
   let restoreCount = 0;
@@ -2266,6 +2310,10 @@
       scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page,
     });
     loadedRepo = repo;
+    returning = null;
+    unavailableSignature = null;
+    pendingJumpOid = null;
+    pendingJumpKind = null;
     const saved = readings.get(repo);
     query = saved?.query ?? ""; author = saved?.author ?? ""; pathFilter = saved?.pathFilter ?? "";
     sinceDay = saved?.sinceDay ?? ""; untilDay = saved?.untilDay ?? "";
@@ -2342,6 +2390,16 @@
       noMerges ? "1" : "0",
       retryTick,
     ].join("\u0000");
+    void navigationRevision;
+    // A generation refresh can supersede this read. Keep the destination
+    // until the matching query actually completes.
+    if (returning?.signature && returning.signature !== signature) {
+      returning = null;
+      restoreCount = 0;
+    }
+    if (returning) returning.signature = signature;
+    const returnPoint = returning;
+    if (signature !== unavailableSignature) unavailableSignature = null;
     const previousPage = untrack(() => page);
     const serial = ++loadSerial;
     appendStopped = false;
@@ -2377,16 +2435,28 @@
             : (filters ? api.historyPage(repo, q, offset, generation, nextId(), filters) : api.historyPage(repo, q, offset, generation, nextId()));
           const first = await readPage(0);
           let cursor = first;
-          while (first.commits.length < targetCount && cursor.hasMore && cursor.commits.length > 0) {
+          const rows = [...first.commits];
+          while (rows.length < targetCount && cursor.hasMore && cursor.commits.length > 0) {
             if (cancelled || serial !== loadSerial || opened.summary.path !== repo) return first;
-            cursor = await readPage(first.commits.length);
-            first.commits.push(...cursor.commits);
+            cursor = await readPage(rows.length);
+            if (cursor.generation !== first.generation) throw { code: "stale", generation: cursor.generation };
+            rows.push(...cursor.commits);
           }
-          return { ...first, hasMore: cursor.hasMore };
+          return { ...first, commits: rows, hasMore: cursor.hasMore };
         });
         if (cancelled || serial !== loadSerial || opened.summary.path !== repo) return;
         // 只有读取条件真的变了才回到顶部；从改动切回历史属于同一次浏览，滚动位置保留（R3）。
-        if (signature !== lastReadSignature) {
+        if (returnPoint) {
+          returning = null;
+          lastReadSignature = signature;
+          scrollTop = returnPoint.top;
+          fileScroll = returnPoint.files;
+          void tick().then(() => {
+            if (cancelled || serial !== loadSerial || repoPath !== repo) return;
+            if (list) list.scrollTop = returnPoint.top;
+            if (fileListEl) fileListEl.scrollTop = returnPoint.files;
+          });
+        } else if (signature !== lastReadSignature) {
           lastReadSignature = signature;
           scrollTop = 0;
           if (list) list.scrollTop = 0;
@@ -2408,7 +2478,15 @@
         const ids = new Set(result.commits.map((commit) => commit.oid));
         const jumpTarget = pendingJumpOid;
         const jumpKind = pendingJumpKind;
-        if (jumpTarget) {
+        if (returnPoint?.selected.length && returnPoint.selected.some((oid) => !ids.has(oid))) {
+          selectedOids = returnPoint.selected.filter((oid) => ids.has(oid));
+          anchorOid = selectedOids[0] ?? null;
+          parentChoice = null;
+          manualPath = null;
+          multiFocus = null;
+          unavailableSignature = signature;
+          onNotice?.("原提交在当前历史中不可见，已保留原筛选条件。");
+        } else if (jumpTarget) {
           pendingJumpOid = null;
           pendingJumpKind = null;
           if (ids.has(jumpTarget)) {
@@ -2431,7 +2509,7 @@
         } else {
           const previous = selectedOids;
           const kept = previous.filter((oid) => ids.has(oid));
-          if (kept.length === 0) {
+          if (kept.length === 0 && unavailableSignature !== signature) {
             selectedOids = result.commits[0] ? [result.commits[0].oid] : [];
             anchorOid = selectedOids[0] ?? null;
             parentChoice = null;
@@ -2722,6 +2800,7 @@
   }
 
   function scheduleText() {
+    onChangeLocation?.();
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       activeQuery = query.trim();
@@ -2776,6 +2855,7 @@
     }
     selectedBranches = [];
     multiBranchLimitNotice = null;
+    onChangeLocation?.();
     scope = value;
     activeScope = value;
   }
@@ -2879,6 +2959,7 @@
   }
 
   function singleSelect(oid: string) {
+    if (selectedOid !== oid) onChangeLocation?.();
     if (selectedOids.length === 1 && selectedOids[0] === oid) {
       anchorOid = oid;
       return;
@@ -3166,10 +3247,11 @@
   let jumpHeadDisabledReason = $derived(headTargetOid ? null : "当前仓库还没有提交");
   let jumpHeadShortcut = $derived(effectiveShortcutLabel("history.jumpHead"));
 
-  function jumpToHead() {
+  export function jumpToHead(record = true) {
     if (!headTargetOid) return;
     headJumpNotice = null;
     const idx = commits.findIndex((commit) => commit.oid === headTargetOid);
+    if (record && headTargetOid !== selectedOid && (idx >= 0 || loading || page === null)) onBeforeJump?.();
     if (idx >= 0) {
       singleSelect(headTargetOid);
       reveal(idx);
@@ -3196,6 +3278,7 @@
   }
 
   function clearFiltersAndJumpToHead() {
+    onBeforeJump?.();
     const target = headJumpNotice?.oid ?? headTargetOid;
     headJumpNotice = null;
     if (!target) return;
@@ -3217,7 +3300,7 @@
     if (req === lastJumpHeadRequest) return;
     untrack(() => {
       lastJumpHeadRequest = req;
-      jumpToHead();
+      jumpToHead(false);
     });
   });
 
@@ -3231,6 +3314,7 @@
     parentJumpNotice = null;
     const idx = commits.findIndex((commit) => commit.oid === oid);
     if (idx >= 0) {
+      if (oid !== selectedOid) onBeforeJump?.();
       singleSelect(oid);
       if (list) {
         const nextTop = scrollIndexIntoView(idx, list.scrollTop, viewport || list.clientHeight, ROW_HEIGHT);
@@ -3243,11 +3327,13 @@
   }
 
   function clearFiltersAndLocateParent(oid: string) {
+    onBeforeJump?.();
     pendingJumpOid = oid;
     pendingJumpKind = "parent";
     parentJumpNotice = null;
     if (filePath) onClearFile();
     clearAllFilters();
+    retryTick += 1;
   }
 
   let lastRevealSerial = 0;
@@ -3268,6 +3354,7 @@
   });
 
   function locateParentByHash(oid: string) {
+    onBeforeJump?.();
     pendingJumpOid = oid;
     pendingJumpKind = "parent";
     parentJumpNotice = null;

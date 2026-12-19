@@ -8,6 +8,7 @@ import {
   resetClioraReview,
 } from "../src/lib/cliora-review.svelte";
 import { markReviewedIn, resetReviewProgress, taskReviewScope } from "../src/lib/review-progress.svelte";
+import { resetDiffPrefs, setContextLines } from "../src/lib/diff-prefs.svelte";
 import { resetCodePrefs, setCodeFontSize } from "../src/lib/code-prefs.svelte";
 import type { DiffLine, DiffResponse, FileChange, HistoryCommit, StatusSnapshot, WorktreeItem } from "../src/lib/types";
 import type { RemoteConnectionProgress } from "../src/lib/remote-worktree";
@@ -147,6 +148,7 @@ const mocks = vi.hoisted(() => ({
   setPanelWidths: vi.fn(),
   cancelReads: vi.fn(),
   historyPage: vi.fn(),
+  blameView: vi.fn(),
   commitDetail: vi.fn(),
   commitFileDiff: vi.fn(),
   compareFiles: vi.fn(),
@@ -1398,6 +1400,104 @@ describe("应用外壳", () => {
     expect(option.textContent).toContain(reason);
   });
 
+  it("标题栏前进后退保留原查询，输入框组合键不跳转，新分支丢弃前进路径", async () => {
+    render(App);
+    await openRepo();
+    const step = (name: string) => document.querySelector<HTMLButtonElement>(`[data-navigate="${name}"]`)!;
+    const active = () => document.querySelector('.workbench-view[data-active="true"]')?.getAttribute("data-view-scope");
+    const jump = (view: string) => fireEvent.click(document.querySelector(`.workbench-view[data-active="true"] [data-view="${view}"]`)!);
+    expect(step("back").disabled).toBe(true);
+    await jump("history");
+    const search = await screen.findByLabelText("搜索说明或提交哈希", undefined, { timeout: 5000 });
+    await fireEvent.input(search, { target: { value: "abc" } });
+    await waitFor(() => expect(mocks.historyPage.mock.calls.some((call) => call[1] === "abc")).toBe(true));
+    await fireEvent.keyDown(search, { key: "ArrowLeft", ctrlKey: true, shiftKey: true });
+    expect(active()).toBe("history");
+    await fireEvent.click(step("back"));
+    await waitFor(() => expect(active()).toBe("changes"));
+    await fireEvent.click(step("forward"));
+    await waitFor(() => expect(active()).toBe("history"));
+    expect((screen.getByLabelText("搜索说明或提交哈希") as HTMLInputElement).value).toBe("abc");
+    await fireEvent.click(step("back"));
+    await waitFor(() => expect(active()).toBe("changes"));
+    await jump("files");
+    expect(step("forward").disabled).toBe(true);
+  });
+
+  it("刷新移除了原改动时，后退会跳过失效目标并保留当前视图", async () => {
+    render(App);
+    await openRepo();
+    await press("3");
+    await screen.findByRole("tree", { name: "仓库文件" });
+    mocks.refreshStatus.mockResolvedValueOnce({ ...snapshot, generation: 5, files: [] });
+    await fireEvent.click(screen.getByRole("button", { name: "刷新工作区" }));
+    await waitFor(() => expect(mocks.refreshStatus).toHaveBeenCalled());
+    await tick();
+    const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
+    await fireEvent.click(back);
+    await waitFor(() => expect(document.body.textContent).toContain("已跳过不再可用的浏览位置"));
+    expect(document.querySelector('[data-view-scope="files"][data-active="true"]')).toBeTruthy();
+    expect(back.disabled).toBe(true);
+  });
+
+  it("从筛选结果跳到父提交后按 OID 恢复阅读位置，改写后不选中替代提交", async () => {
+    const child = { ...commits[0], parents: [commits[1].oid] };
+    const parent = commits[1];
+    const other = commits[2];
+    let rewritten = false;
+    mocks.historyPage.mockImplementation(async (_repo, query, offset, generation) => ({
+      generation, query, offset, pageSize: 100, hasMore: false, state: "ok",
+      commits: query ? (rewritten ? [other] : [other, child]) : [child, parent],
+    }));
+    mocks.commitDetail.mockImplementation(async (_repo, oid) => ({
+      generation: 4, commit: oid === child.oid ? child : oid === parent.oid ? parent : other,
+      body: "", root: false, merge: false, selectedParent: null, files: [],
+    }));
+    render(App);
+    await openRepo();
+    await press("2");
+    const query = await screen.findByLabelText("搜索说明或提交哈希", undefined, { timeout: 5000 }) as HTMLInputElement;
+    await fireEvent.input(query, { target: { value: "feature" } });
+    await screen.findByRole("option", { name: /提交 2/ });
+    await fireEvent.click(screen.getByRole("option", { name: /提交 0/ }));
+    const list = document.querySelector<HTMLElement>(".history-list")!;
+    list.scrollTop = 18;
+    await fireEvent.scroll(list);
+    await fireEvent.click(await screen.findByRole("button", { name: /跳转到父提交/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "清除筛选并定位" }));
+    await screen.findByRole("heading", { name: parent.summary });
+    const step = (direction: string) => fireEvent.click(document.querySelector(`[data-navigate="${direction}"]`)!);
+    await step("back");
+    await waitFor(() => expect(list.scrollTop).toBe(18));
+    expect(query.value).toBe("feature");
+    expect(screen.getByRole("option", { name: /提交 0/ }).getAttribute("aria-selected")).toBe("true");
+    await step("forward");
+    await screen.findByRole("heading", { name: parent.summary });
+    rewritten = true;
+    await step("back");
+    await waitFor(() => expect(document.body.textContent).toContain("原提交在当前历史中不可见"));
+    expect(query.value).toBe("feature");
+    expect(list.querySelector('[aria-selected="true"]')).toBeNull();
+  });
+
+  it("逐行追溯经视图切换后仍能按原路径返回，关闭面板不会重复进入改动", async () => {
+    mocks.blameView.mockResolvedValue({ generation: 4, text: [], blame: null });
+    render(App);
+    await openRepo();
+    await fireEvent.keyDown(window, { key: "b", altKey: true });
+    await screen.findByLabelText("src/App.svelte 的逐行追溯");
+    await fireEvent.click(document.querySelector('.workbench-view[data-active="true"] [data-view="history"]')!);
+    await screen.findByLabelText("搜索说明或提交哈希", undefined, { timeout: 5000 });
+    const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
+    await fireEvent.click(back);
+    const pane = await screen.findByLabelText("src/App.svelte 的逐行追溯");
+    await fireEvent.keyDown(pane, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".blame-pane")).toBeNull());
+    expect(back.disabled).toBe(true);
+    await fireEvent.click(document.querySelector('[data-navigate="forward"]')!);
+    await screen.findByLabelText("src/App.svelte 的逐行追溯");
+  });
+
   it("普通进入历史保留上次筛选与阅读位置，显式文件历史才换条件", async () => {
     render(App);
     await openRepo();
@@ -1807,7 +1907,8 @@ describe("应用外壳", () => {
     const options = within(palette).getAllByRole("option");
     expect(options, "面板条目与注册表动作一一对应").toHaveLength(ids.length);
     const titles = options.map((option) => option.firstElementChild?.textContent?.trim());
-    expect(titles.filter((title) => !ADDED_COMMAND_TITLES.includes(title ?? ""))).toEqual(R11_ACTIONS.map((action) => action.title));
+    const stable = titles.filter((title) => !ADDED_COMMAND_TITLES.includes(title ?? ""));
+    expect(stable).toEqual(["本次提交范围", ...R11_ACTIONS.map((action) => action.title).filter((item) => item !== "本次提交范围")]);
     expect(titles, "同组命令连续，文件切换紧跟两个视图").toEqual(expect.arrayContaining(ADDED_COMMAND_TITLES));
     // 四个视图与快捷键同序（改动、提交历史、文件、审查），审查的两个完成动作紧随其后，文件切换再跟着它们。
     expect(titles.indexOf("提交历史")).toBe(titles.indexOf("改动") + 1);
@@ -1995,6 +2096,46 @@ describe("应用外壳", () => {
     await waitFor(() => expect(mocks.cancelRemote).toHaveBeenCalledWith(repoPath));
     await waitFor(() => expect(mocks.openRepository.mock.calls.length).toBeGreaterThan(before));
     expect(mocks.openRepository.mock.calls.at(-1)?.[0]).toBe("C:/work/other");
+  });
+
+  it.each(["旧分页", "旧错误", "快照变化", "位置不连续", "正确分页"])("主差异续读保护同路径的新上下文（%s）", async (scenario) => {
+    const base = diffFor("src/App.svelte", false);
+    const first = { ...base, lines: base.lines.slice(0, 3), hunks: [{ ...base.hunks[0], lineCount: 3 }] };
+    let resolve!: (value: DiffResponse) => void;
+    let reject!: (error: unknown) => void;
+    mocks.loadDiff.mockImplementation(async (_repo, _path, _staged, _generation, _id, _original, offset, _limit, context) => {
+      if (offset === 0) return context === 15 ? { ...base, snapshot: "new", lines: base.lines.map((line) => ({ ...line, text: " new-context" })) } : first;
+      return new Promise<DiffResponse>((done, fail) => { resolve = done; reject = fail; });
+    });
+    resetDiffPrefs();
+    try {
+      render(App);
+      await openRepo();
+      await fireEvent.click(screen.getByRole("button", { name: "继续加载" }));
+      await waitFor(() => expect(resolve).toBeTypeOf("function"));
+      if (scenario.startsWith("旧")) {
+        setContextLines(15);
+        await waitFor(() => expect(document.body.textContent).toContain("new-context"));
+      }
+      if (scenario === "旧错误") reject({ code: "failed", message: "旧分页错误" });
+      else resolve({
+        ...base, snapshot: scenario === "快照变化" ? "different" : "snap",
+        offset: scenario === "位置不连续" ? 1 : 3,
+        lines: base.lines.slice(3), hunks: first.hunks,
+      });
+      await waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-sync-action="fetch"]')?.disabled).toBe(false));
+      if (scenario.startsWith("旧")) {
+        expect(document.body.textContent).toContain("new-context");
+        expect(document.body.textContent).not.toContain("旧分页错误");
+      } else if (scenario === "正确分页") {
+        await waitFor(() => expect(document.body.textContent).toContain("row-5"));
+      } else {
+        await waitFor(() => expect(document.body.textContent).toContain("分页位置已变化"));
+        expect(document.body.textContent).not.toContain("row-5");
+      }
+    } finally {
+      resetDiffPrefs();
+    }
   });
 
   it("差异续读期间三个入口对切换仓库的结论一致，拖入目录会说明原因而不是静默失败（R11）", async () => {
@@ -4477,6 +4618,26 @@ describe("应用外壳", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("获取失败标记上次计数过期，菜单保留上下游和核对时间，成功后清除提示", async () => {
+    mocks.fetchRemote.mockRejectedValueOnce({ code: "network", message: "连接失败" }).mockResolvedValueOnce(snapshot);
+    render(App);
+    await openRepo();
+    const fetch = screen.getByRole("button", { name: /^获取更新/ });
+    const more = screen.getByRole("button", { name: /^更多同步/ });
+    await fireEvent.click(fetch);
+    await waitFor(() => expect(more.getAttribute("title")).toContain("请检查网络"));
+    await fireEvent.click(more);
+    const status = document.querySelector("[data-sync-menu-status]")!;
+    expect(status.textContent).toContain("main → origin/main");
+    expect(status.textContent).toContain("待拉取 0 · 待推送 1");
+    expect(status.textContent).toContain("已过期");
+    expect(status.textContent).toContain("上次检查");
+    expect(status.textContent).toContain("请检查网络");
+    await fireEvent.click(fetch);
+    await waitFor(() => expect(more.getAttribute("title")).not.toContain("请检查网络"));
+    expect(more.getAttribute("title")).not.toContain("已过期");
+  });
+
   it("后台自动获取：聚焦时超时补一次，失败只在同步按钮标记、不弹登录不弹通知，手动获取成功后清除", async () => {
     mocks.getSettings.mockResolvedValue({ ...appSettings, autoFetchMinutes: 5 });
     const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
@@ -5847,6 +6008,69 @@ describe("文件操作接线（T3）", () => {
     expect(mocks.repositoryCreateEntry).toHaveBeenCalledTimes(1);
   });
 
+  it("跨视图和文件内使用同一组后退前进记录，新文件替换前进路径", async () => {
+    serveDirectory(() => [directoryEntry("README.md"), directoryEntry("a.txt"), directoryEntry("b.txt")]);
+    render(App);
+    await openRepo();
+    await press("3");
+    const tree = await screen.findByRole("tree", { name: "仓库文件" });
+    await fireEvent.click(await within(tree).findByRole("treeitem", { name: /README.md/ }));
+    await fireEvent.click(row(tree, "a.txt"));
+    const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
+    const forward = document.querySelector<HTMLButtonElement>('[data-navigate="forward"]')!;
+    await waitFor(() => expect(back.disabled).toBe(false));
+    await fireEvent.click(back);
+    await waitFor(() => expect(row(tree, "README.md").getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(back.disabled).toBe(false));
+    await fireEvent.click(back);
+    await waitFor(() => expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy());
+    expect(back.disabled).toBe(true);
+    await waitFor(() => expect(forward.disabled).toBe(false));
+    await fireEvent.click(forward);
+    await waitFor(() => expect(row(tree, "README.md").getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(forward.disabled).toBe(false));
+    await fireEvent.click(forward);
+    await waitFor(() => expect(row(tree, "a.txt").getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(back.disabled).toBe(false));
+    await fireEvent.click(back);
+    await waitFor(() => expect(row(tree, "README.md").getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(forward.disabled).toBe(false));
+    await fireEvent.click(row(tree, "b.txt"));
+    expect(forward.disabled).toBe(true);
+  });
+
+  it("文件内的逐行追溯也能前进后退，回到文件内容时不会自动重新打开", async () => {
+    mocks.blameView.mockResolvedValue({ generation: 4, text: [], blame: null });
+    const tree = await openFilesView();
+    await fireEvent.click(row(tree, "README.md"));
+    await fireEvent.click(await screen.findByRole("button", { name: "追溯" }));
+    await screen.findByLabelText("README.md 的逐行追溯");
+    const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
+    const forward = document.querySelector<HTMLButtonElement>('[data-navigate="forward"]')!;
+    await fireEvent.click(back);
+    await waitFor(() => expect(forward.disabled).toBe(false));
+    expect(document.querySelector(".blame-pane")).toBeNull();
+    expect(row(tree, "README.md").getAttribute("aria-selected")).toBe("true");
+    await fireEvent.click(forward);
+    await screen.findByLabelText("README.md 的逐行追溯");
+    expect(mocks.blameView).toHaveBeenCalledTimes(2);
+  });
+
+  it("后退时取消离开未保存编辑，保留原草稿与导航记录", async () => {
+    const tree = await openFilesView();
+    await fireEvent.click(row(tree, "README.md"));
+    await fireEvent.click(await screen.findByRole("button", { name: "编辑这个工作区文件" }));
+    const text = await screen.findByLabelText("README.md 编辑内容") as HTMLTextAreaElement;
+    await fireEvent.input(text, { target: { value: "# 保留草稿" } });
+    const back = document.querySelector<HTMLButtonElement>('[data-navigate="back"]')!;
+    await fireEvent.click(back);
+    const dialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(back.disabled).toBe(false));
+    expect(text.value).toBe("# 保留草稿");
+    expect(document.querySelector('[data-view-scope="files"][data-active="true"]')).toBeTruthy();
+  });
+
   it("目标有未保存草稿时移动与删除都被阻止，草稿、磁盘与 Git 状态不变", async () => {
     const tree = await openFilesView();
     await fireEvent.click(within(tree).getByRole("treeitem", { name: /README\.md/ }));
@@ -6013,7 +6237,11 @@ describe("项目内跨仓阅读与提交草稿", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
       await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
     }
+    await press("3");
+    expect(document.querySelector<HTMLButtonElement>('[data-navigate="back"]')?.disabled).toBe(false);
+    await press("1");
     await switchTo("other", other);
+    expect(document.querySelector<HTMLButtonElement>('[data-navigate="back"]')?.disabled).toBe(true);
     expect((document.querySelector(".composer textarea") as HTMLTextAreaElement)?.value ?? "").not.toContain("只属于 A");
     expect(mocks.saveDraft).toHaveBeenCalledWith(repoPath, "只属于 A 的提交说明");
     await switchTo("demo", repoPath);

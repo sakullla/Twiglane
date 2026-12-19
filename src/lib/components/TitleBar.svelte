@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick, type Snippet } from "svelte";
+  import type { NavigationControls } from "../navigation";
+  import { syncAdvice } from "../sync-feedback";
   import { BRAND } from "../brand";
   import { effectiveShortcutLabel, isCustomizedBinding } from "../shortcut-bindings.svelte";
   import type { HistoryCommit, RepoSummary, Theme } from "../types";
@@ -37,6 +39,9 @@
     upstreamMissing?: boolean;
     ahead?: number;
     behind?: number;
+    lastSyncFailure?: string | null;
+    onResolveConflicts?: () => void;
+    navigation?: NavigationControls | null;
     /**
      * 远程核对状态（R3）：live 是刚读到的远程状态，stale 是缓存已过期，off 是从未核对。
      * 折叠状态下的同步按钮必须自己说明这件事，不能只把缓存数字当成刚刚验证过的结论。
@@ -121,9 +126,12 @@
     branch,
     detached = false,
     upstreamMissing = false,
+    lastSyncFailure = null,
+    onResolveConflicts,
+    navigation = null,
     ahead = 0,
     behind = 0,
-    remoteState = "off",
+    remoteState: recordedState = "off",
     remoteCheckedAtMs = null,
     autoFetchFailure = null,
     pending = null,
@@ -232,6 +240,12 @@
   let upstreamRemote = $derived(upstream ? upstream.slice(0, Math.max(0, upstream.indexOf("/"))) || null : null);
   let pushTarget = $derived(upstream ?? (remotes[0] ? `${remotes[0]}（发布）` : null));
   let otherRemotes = $derived(remotes.filter((name) => name !== upstreamRemote));
+  // 失败后沿用上次计数与时间，避免把缓存显示为刚刚核对的远程结果。
+  const remoteState = $derived(
+    recordedState === "live" && (lastSyncFailure || autoFetchFailure)
+      ? remoteCheckedAtMs ? "stale" : "off"
+      : recordedState,
+  );
   /** 上次核对远程的时间；没有可信时间戳时不编造时间。 */
   let checkedText = $derived(
     remoteState !== "off" && remoteCheckedAtMs ? formatCheckedAt(remoteCheckedAtMs) : "",
@@ -256,6 +270,10 @@
   let autoFetchHint = $derived(
     autoFetchFailure ? `自动获取失败（${formatCheckedAt(autoFetchFailure.at)}）：${autoFetchFailure.message}` : "",
   );
+  let advice = $derived(syncAdvice({
+    detached, upstreamMissing, ahead, behind, live: remoteState === "live",
+    failure: lastSyncFailure ?? autoFetchFailure?.code ?? (onResolveConflicts ? "conflict" : null),
+  }));
   let syncSummary = $derived(
     pending !== null
       ? "进行中"
@@ -559,6 +577,19 @@
 
   <span class="titlebar-spacer" data-tauri-drag-region aria-hidden="true"></span>
 
+  {#if navigation}
+    {#each ["back", "forward"] as direction}
+      {@const back = direction === "back"}
+      {@const reason = back ? navigation.backReason : navigation.forwardReason}
+      {@const label = back ? "后退" : "前进"}
+      {@const shortcut = effectiveShortcutLabel(back ? "file.back" : "file.forward")}
+      <button type="button" class="icon-btn sm" data-titlebar-control data-navigate={direction}
+        aria-label={label} disabled={Boolean(reason)} title={reason || (shortcut ? label + "（" + shortcut + "）" : label)}
+        onclick={() => navigation?.run(back ? "back" : "forward")}>
+        <Icon name={back ? "arrow-left" : "arrow-right"} size={14} />
+      </button>
+    {/each}
+  {/if}
   <button
     type="button"
     class="titlebar-palette"
@@ -661,10 +692,10 @@
             data-titlebar-control
             data-sync-action="more"
             class:busy={remoteBusy && pending === null}
-            aria-label={`更多同步 ${syncSummary}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
+            aria-label={`更多同步 ${syncSummary}${lastSyncFailure ? "，" + advice : ""}${autoFetchHint ? `，${autoFetchHint}` : ""}`}
             aria-haspopup="menu"
             aria-expanded={syncMenu}
-            title={`更多同步操作\n同步状态：${syncSummary}\n${remoteHint}${autoFetchHint ? `\n${autoFetchHint}` : ""}`}
+            title={`更多同步操作\n同步状态：${syncSummary}\n${remoteHint}${advice ? "\n" + advice : ""}${autoFetchHint ? `\n${autoFetchHint}` : ""}`}
             bind:this={syncTrigger}
             onclick={() => toggleMenu("sync")}
             onkeydown={(event) => onTriggerKey(event, "sync")}
@@ -675,17 +706,27 @@
               <Icon name="chevron-down" size={13} class="sync-more-caret" />
             {/if}
             {#if remoteState !== "live"}
-              <span class="sync-dot" class:stale={remoteState === "stale"} class:off={remoteState === "off"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true"></span>
+              <span class="sync-dot" class:warn={Boolean(lastSyncFailure)} class:stale={remoteState === "stale"} class:off={remoteState === "off"} data-sync-remote={remoteState} title={remoteHint} aria-hidden="true"></span>
             {/if}
           </button>
           {#if syncMenu}
             <div class="menu sync-menu" role="menu" aria-label="更多同步" tabindex="-1" onkeydown={(event) => onMenuKey(event, "sync")}>
               <div class="sync-menu-status" data-sync-menu-status>
                 <strong>{syncSummary}</strong>
+                {#if upstream && !detached}
+                  <span style="overflow-wrap:anywhere">{branch} → {upstream} · 待拉取 {behind} · 待推送 {ahead}</span>
+                {/if}
                 <span>{remoteHint}</span>
+                {#if advice}<span class:sync-menu-warn={Boolean(lastSyncFailure)}>{advice}</span>{/if}
                 {#if autoFetchHint}<span class="sync-menu-warn">{autoFetchHint}</span>{/if}
               </div>
               <div class="menu-sep" role="separator"></div>
+              {#if onResolveConflicts}
+                <button type="button" class="menu-item" role="menuitem" {disabled} title={disabled ? BUSY_REASON : undefined}
+                  onclick={() => runSync(onResolveConflicts)}>
+                  <Icon name="merge" /><span>处理冲突…</span>
+                </button>
+              {/if}
               {#if showPending}
                 <button
                   type="button"

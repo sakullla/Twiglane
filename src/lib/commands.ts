@@ -52,6 +52,7 @@ export interface CommandState {
   upstreamEditable?: boolean;
   /** 仓库里有可以中止的合并、变基或拣选。 */
   mergeAbortable?: boolean;
+  hasConflicts?: boolean;
   /** R3：仓库当前是否处于 Git Bisect 二分排查状态。 */
   bisectActive?: boolean;
   /** 当前仓库最近访问过的上一个本地分支（排除当前分支）；为空表示尚无记录。 */
@@ -118,7 +119,7 @@ export interface CommandState {
    * 再执行一次就是关闭。
    */
   blame?: { open: boolean; reason: string | null } | null;
-  /** 文件视图的本次会话返回/前进：其它视图为 null。 */
+  /** 当前工作树的跨视图浏览记录，文件视图也使用其打开记录。 */
   fileHistory?: { backReason: string | null; forwardReason: string | null } | null;
   /** R6：当前仓库是否尚无任何提交（空仓库 / unborn HEAD）；缺省按已有提交处理。 */
   unbornHead?: boolean;
@@ -420,17 +421,17 @@ const VIEW_COMMANDS: CommandSpec[] = [
     id: "file.back",
     group: "视图",
     title: "后退",
-    hint: "回到本次会话上一个打开的文件",
-    available: (state) => Boolean(state.fileHistory) && !state.fileHistory?.backReason,
-    reason: (state) => state.fileHistory?.backReason ?? "文件视图里才有打开历史",
+    hint: "回到上一个浏览位置（改动、历史、文件或追溯）",
+    available: (state) => state.hasRepo && Boolean(state.fileHistory) && !state.fileHistory?.backReason,
+    reason: (state) => !state.hasRepo ? "先打开一个仓库" : state.fileHistory?.backReason ?? "当前视图没有浏览记录",
   },
   {
     id: "file.forward",
     group: "视图",
     title: "前进",
-    hint: "回到本次会话下一个打开的文件",
-    available: (state) => Boolean(state.fileHistory) && !state.fileHistory?.forwardReason,
-    reason: (state) => state.fileHistory?.forwardReason ?? "文件视图里才有打开历史",
+    hint: "前往下一个浏览位置（改动、历史、文件或追溯）",
+    available: (state) => state.hasRepo && Boolean(state.fileHistory) && !state.fileHistory?.forwardReason,
+    reason: (state) => !state.hasRepo ? "先打开一个仓库" : state.fileHistory?.forwardReason ?? "当前视图没有浏览记录",
   },
   {
     id: "history.jumpHead",
@@ -1110,6 +1111,26 @@ export interface PaletteItem {
   hint?: string;
   enabled: boolean;
   reason?: string;
+}
+
+/** Navigation and inspection are safe defaults even when Enter follows immediately. */
+export function suggestedCommands(state: CommandState): string[] {
+  if (!state.hasRepo) return ["repo.add", "repo.clone", "repo.openRemote"];
+  if (state.blame?.open) return ["file.back", "file.blame"];
+  const actions: string[] = [];
+  if (state.hasConflicts || state.mergeAbortable) actions.push("task.merge");
+  switch (state.workspaceView) {
+    case "history": actions.push("history.jumpHead", "task.compare", "task.reflog"); break;
+    case "files": actions.push("files.quickOpen", "files.search", "file.blame"); break;
+    case "review":
+    case "task": actions.push("review.next", "review.prev", "review.toggle"); break;
+    case "changes":
+      if (state.stagedCount) actions.push("task.scope");
+      if (state.currentFilePath) actions.push("file.reveal", "file.blame", "diff.hunk.next");
+      break;
+  }
+  if (state.upstreamMissing) actions.push("sync.upstream");
+  return [...actions, "file.back", "file.forward"];
 }
 
 export function paletteItems(state: CommandState): PaletteItem[] {

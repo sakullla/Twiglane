@@ -77,7 +77,7 @@
       class="icon-btn sm"
       aria-label="后退"
       aria-disabled={nav.history.backReason !== null ? "true" : undefined}
-      use:tooltip={hint(nav.history.backReason, "回到上一个打开的文件", "file.back")}
+      use:tooltip={hint(nav.history.backReason, "回到上一个浏览位置", "file.back")}
       onclick={() => {
         if (nav.history && nav.history.backReason === null) nav.history.onBack();
       }}
@@ -89,7 +89,7 @@
       class="icon-btn sm"
       aria-label="前进"
       aria-disabled={nav.history.forwardReason !== null ? "true" : undefined}
-      use:tooltip={hint(nav.history.forwardReason, "回到下一个打开的文件", "file.forward")}
+      use:tooltip={hint(nav.history.forwardReason, "前往下一个浏览位置", "file.forward")}
       onclick={() => {
         if (nav.history && nav.history.forwardReason === null) nav.history.onForward();
       }}

@@ -3,6 +3,7 @@
   import type { Snippet } from "svelte";
   import { changeDecorations, createFilesStore, isDeletedChange, isDirectoryKind, type FileSelectionMode, type FileTreeRow } from "../files.svelte";
   import type { DiffSide, FileEntryAction, FileEntryRequest, FileEntryResult, OpenedRepository, RepositoryEditSnapshot, RepositoryEntryKind, SubmoduleEntry } from "../types";
+  import type { BlamePosition, FilePosition, NavigationControls } from "../navigation";
   import { fileNavState, type FileNavState } from "../ui";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import FileContent from "./FileContent.svelte";
@@ -41,6 +42,8 @@
     onInsertToTerminal?: (paths: string[]) => void;
     /** 仓库相对路径拼成完整路径（仅用于「复制完整路径」文本）。 */
     toAbsolute?: (relative: string) => string;
+    navigation?: NavigationControls | null;
+    onBeforeJump?: () => void;
     onNav: (nav: FileNavState | null) => void;
     /** 三个视图共用的左栏头部（视图切换 + 临时保存），保持位置与宽度一致。 */
     paneHead?: Snippet;
@@ -95,6 +98,8 @@
     onCopyPath,
     onInsertToTerminal,
     toAbsolute,
+    navigation,
+    onBeforeJump,
     onNav,
     paneHead,
     editRequest = null,
@@ -117,7 +122,12 @@
     externalTools = null,
   }: Props = $props();
 
-  let fileContent = $state<{ externalCursor?: () => { line: number | null; col: number | null } } | null>(null);
+  let fileContent = $state<{
+    externalCursor?: () => { line: number | null; col: number | null };
+    blameLocation: () => BlamePosition | null;
+    blameState: () => { open: boolean; reason: string | null };
+    restoreBlame: (target: BlamePosition | null) => void;
+  } | null>(null);
 
   /**
    * 文件树里对「正在阅读的文件」打开外部编辑器时带上内容区的光标行列；
@@ -149,6 +159,7 @@
       if (searchRepository !== repoPath) {
         if (searchRepository) searchModes.set(searchRepository, searchMode);
         searchRepository = repoPath;
+        blameRequest = null;
         searchMode = searchModes.get(repoPath) ?? searchMode;
       }
       void store.sync(repoPath);
@@ -165,7 +176,33 @@
   /** 当前展开的是哪一种搜索；none 时显示目录树。 */
   let searchMode = $state<"none" | "path" | "content">("none");
 
-  /** 外部（改动列表、命令）定位一个路径：展开必要祖先、选中并按需跳到行。 */
+  /** 只捕获当前文件的阅读位置，目录和空选择不加入文件记录。 */
+  export function location(): FilePosition | null {
+    return openPath ? {
+      path: openPath,
+      line: externalCursor(openPath)?.line ?? line,
+      blame: fileContent?.blameLocation() ?? null,
+    } : null;
+  }
+
+  export async function restore(target: FilePosition): Promise<boolean> {
+    const repo = opened.summary.path;
+    const current = location();
+    if (current?.path !== target.path || current.line !== target.line) {
+      if (!await store.locate(target.path, target.line)) return false;
+      await tick();
+    }
+    if (!active || opened.summary.path !== repo || openPath !== target.path) return false;
+    fileContent?.restoreBlame(target.blame);
+    filesTree?.revealRow?.(target.path);
+    return true;
+  }
+
+  function rememberFile(path: string, at: number | null = null) {
+    if (path !== openPath || (at !== null && at !== location()?.line)) onBeforeJump?.();
+  }
+
+  /** 外部定位一个路径，展开必要祖先、选中并按需跳到行。 */
   export function reveal(path: string, line: number | null = null): Promise<boolean> {
     return store.locate(path, line);
   }
@@ -174,11 +211,16 @@
   let blameRequest = $state<{ path: string; serial: number; toggle?: boolean } | null>(null);
   export async function openBlame(path: string): Promise<boolean> {
     searchMode = "none";
+    onBeforeJump?.();
     const placed = await store.locate(path, null);
     if (placed) blameRequest = { path, serial: (blameRequest?.serial ?? 0) + 1 };
     return placed;
   }
   /** Alt+B / 命令面板：开关当前打开文件的逐行追溯。没有打开文本文件时返回 false。 */
+  export function blameState() {
+    return fileContent?.blameState() ?? { open: false, reason: "先在文件树里打开一个文本文件" };
+  }
+
   export function toggleBlame(): boolean {
     if (!openPath) return false;
     blameRequest = { path: openPath, serial: (blameRequest?.serial ?? 0) + 1, toggle: true };
@@ -209,6 +251,7 @@
   /** 清空过滤再打开目标：过滤状态下的定位会看不见目标所在的分支。 */
   async function openTarget(path: string, line: number | null): Promise<void> {
     searchMode = "none";
+    rememberFile(path, line);
     await store.locate(path, line);
   }
 
@@ -231,16 +274,17 @@
         rows,
         index,
         (row: FileTreeRow) => {
+          rememberFile(row.path);
           store.select(row.path);
           filesTree?.revealRow?.(row.path);
         },
         "文件",
       ),
       history: {
-        backReason: store.backReason,
-        forwardReason: store.forwardReason,
-        onBack: () => store.back(),
-        onForward: () => store.forward(),
+        backReason: navigation ? navigation.backReason : store.backReason,
+        forwardReason: navigation ? navigation.forwardReason : store.forwardReason,
+        onBack: () => navigation ? navigation.run("back") : store.back(),
+        onForward: () => navigation ? navigation.run("forward") : store.forward(),
         recent: store.recent,
         onOpen: (path: string, line: number | null) => void openTarget(path, line),
       },
@@ -277,6 +321,7 @@
 
   function selectRow(row: FileTreeRow, mode: FileSelectionMode = "single"): void {
     if (row.segment) return;
+    rememberFile(row.path);
     if (row.extra) {
       void store.locate(row.path, null);
       return;
@@ -404,7 +449,7 @@
         onIncludeIgnored={(next) => store.setIncludeIgnored(next)}
         onChangedOnly={(next) => store.setChangedOnly(next)}
         onSearch={openSearch}
-        onLocate={(path) => void store.locate(path, null)}
+        onLocate={(path) => void openTarget(path, null)}
         onRetryFilter={() => store.retryFilter()}
         onToggle={toggleRow}
         onSelect={selectRow}
@@ -472,7 +517,7 @@
     {onGeneration}
     onFileHistory={onFileHistory}
     onOpenDiff={onOpenDiff}
-    onRevealPath={(path) => store.locate(path, null)}
+    onRevealPath={(path) => { rememberFile(path); return store.locate(path, null); }}
     includeIgnored={store.includeIgnored}
     searchPanelOpen={searchMode !== "none"}
     {editRequest}
@@ -480,6 +525,7 @@
     {onEditSaved}
     {onEditFailed}
     {blameRequest}
+    {onBeforeJump}
     {onOpenCommit}
     onCopyText={onCopyPath}
     onSearchRepository={(text) => void focusSearch("content", text || undefined)}

@@ -237,6 +237,12 @@
     return { start: Math.min(rangeAnchor, cursor), end: Math.max(rangeAnchor, cursor) };
   });
 
+  export function location() {
+    const top = Math.floor((scroller?.scrollTop ?? scrollTop) / rowHeight);
+    const line = cursor ?? (top > 0 ? top + 1 : level.line);
+    return { path: level.path, revision: level.revision, label: level.label, line };
+  }
+
   function restore(target: Level) {
     const host = scroller;
     if (!host || target !== level) return;

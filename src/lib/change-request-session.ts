@@ -16,11 +16,18 @@ export function draftKey(path: string, request: ChangeRequestPrepare, target: st
   ]);
 }
 
-// 与原生 reject_secret_draft 一致，输入中疑似包含凭据时也不做会话缓存。
-const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|https?:\/\/[^/\s@]+@|\b(?:gh[pousr]_|github_pat_|glpat-)[\w-]{20,}|\b(?:password|passwd|token|secret|api[_-]?key|authorization)\s*[:=]\s*\S|\bBearer\s+\S{8,}/i;
+// 所有协议的账号密码、HTTP 裸令牌以及带前缀的认证字段都不能进入会话。
+// ssh://git@host 里的普通用户名不属于密码。
+const credentialUrl = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^/\s@]+@|\bhttps?:\/\/[^/\s@]+@/i;
+const credentialField = /(?:\b|_)(?:password|passwd|(?:access|refresh|auth|private|personalAccess|id)?token|secret|api[_-]?key|authorization)["']?\s*[:=]\s*\S/i;
+const secret = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|glpat-)[\w-]{20,}|\bBearer\s+\S{8,}/i;
+
+function containsCredential(text = "") {
+  return credentialUrl.test(text) || credentialField.test(text) || secret.test(text);
+}
 
 export function saveManualDraft(key: string, { title, body }: ManualDraft): boolean {
-  if (secret.test(title ?? "") || secret.test(body ?? "")) {
+  if (containsCredential(title) || containsCredential(body)) {
     drafts.delete(key);
     return false;
   }

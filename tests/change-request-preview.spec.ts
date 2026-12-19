@@ -180,6 +180,21 @@ describe("创建前只读预览与会话草稿", () => {
     expect(api.createChangeRequest).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    "ssh://name:example@host/project", "git+ssh://user:pass@example.org/path",
+    "access_token=placeholder", "GITHUB_TOKEN=placeholder", "gitlab_private_token: placeholder",
+    '"refresh_token": "placeholder"', "accessToken=placeholder",
+  ])("标题或正文含认证信息时清除同一范围的旧草稿（%s）", (value) => {
+    const key = draftKey(root, ready, "main");
+    for (const field of ["title", "body"]) {
+      const draft = { title: "普通标题", body: "ssh://git@host/project" };
+      expect(saveManualDraft(key, draft)).toBe(true);
+      expect(manualDraft(key)).toEqual(draft);
+      expect(saveManualDraft(key, { ...draft, [field]: value })).toBe(false);
+      expect(manualDraft(key)).toBeUndefined();
+    }
+  });
+
   it("不同远程、平台、来源不串用人工字段，含疑似凭据的文本不缓存", () => {
     const key = draftKey(root, ready, "main");
     saveManualDraft(key, { body: "x" });

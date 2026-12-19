@@ -113,6 +113,68 @@ pub fn git_fixture(label: &str) -> GitFixture {
     }
 }
 
+/// 为分页测试追加一段线性历史。传入文件名时，每次都将提交标题写入该文件。
+#[cfg(test)]
+pub fn append_main_history(
+    repo: &Path,
+    file: Option<&str>,
+    commits: impl IntoIterator<Item = (String, u64)>,
+) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let git = || {
+        let mut command = Command::new(system_git());
+        command
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", isolated_gitconfig());
+        command
+    };
+    let mut child = git()
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = Vec::new();
+    for (index, (subject, timestamp)) in commits.into_iter().enumerate() {
+        let len = subject.len() + 1;
+        writeln!(input, "commit refs/heads/main").unwrap();
+        writeln!(
+            input,
+            "committer Twiglane Test <twiglane-test@example.com> {timestamp} +0000"
+        )
+        .unwrap();
+        writeln!(input, "data {len}\n{subject}").unwrap();
+        if index == 0 {
+            writeln!(input, "from refs/heads/main^0").unwrap();
+        }
+        if let Some(path) = file {
+            writeln!(input, "M 100644 inline {path}\ndata {len}\n{subject}").unwrap();
+        }
+        writeln!(input).unwrap();
+    }
+    writeln!(input, "done").unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    // fast-import 只更新对象和引用。后续真实的 git mv / merge 需要匹配的索引与工作树。
+    if let Some(path) = file {
+        assert!(git()
+            .args([
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                path
+            ])
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
 pub fn isolated_gitconfig() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {

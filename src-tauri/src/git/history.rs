@@ -7191,16 +7191,18 @@ mod tests {
         git(&repo, &["add", "--", "old.txt"]);
         git(&repo, &["commit", "-m", "old-base"]);
         let oldest = git_text(&repo, &["rev-parse", "HEAD"]);
-        for index in 1..30 {
-            fs::write(repo.join("old.txt"), format!("v{index}\n")).unwrap();
-            git(&repo, &["commit", "-am", &format!("old-{index}")]);
-        }
+        crate::test_support::append_main_history(
+            &repo,
+            Some("old.txt"),
+            (1..30).map(|index| (format!("old-{index}"), 1_700_000_000 + index)),
+        );
         git(&repo, &["mv", "--", "old.txt", "new.txt"]);
         git(&repo, &["commit", "-m", "rename-file"]);
-        for index in 0..80 {
-            fs::write(repo.join("new.txt"), format!("n{index}\n")).unwrap();
-            git(&repo, &["commit", "-am", &format!("new-{index}")]);
-        }
+        crate::test_support::append_main_history(
+            &repo,
+            Some("new.txt"),
+            (0..80).map(|index| (format!("new-{index}"), 1_700_000_100 + index)),
+        );
         let root = canonical_existing(&repo).unwrap();
         let generation = generation(&backend, &root);
         let first = file_history(
@@ -7292,18 +7294,11 @@ mod tests {
         );
         let side_old = git_text(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["checkout", "main"]);
-        for index in 0u32..101 {
-            fs::write(repo.join("file.txt"), format!("main-{index}\n")).unwrap();
-            let stamp = format!("{} +0000", 1_100_000_000u64 + u64::from(index));
-            git_env(
-                &repo,
-                &[
-                    ("GIT_AUTHOR_DATE", &stamp),
-                    ("GIT_COMMITTER_DATE", &stamp),
-                ],
-                &["commit", "-am", &format!("main-{index}")],
-            );
-        }
+        crate::test_support::append_main_history(
+            &repo,
+            Some("file.txt"),
+            (0..101).map(|index| (format!("main-{index}"), 1_100_000_000 + index)),
+        );
         let conflicted = git_exit(&repo, &["merge", "--no-ff", "side", "-m", "merge-side"]);
         assert!(!conflicted.success());
         fs::write(repo.join("file.txt"), "merged\n").unwrap();
@@ -7364,16 +7359,19 @@ mod tests {
         );
         let repo = fixture.repo("demo");
         git(&repo, &["init", "-b", "main"]);
-        for index in 0..180 {
-            git_env(
-                &repo,
-                &[
-                    ("GIT_AUTHOR_DATE", "1600000000 +0000"),
-                    ("GIT_COMMITTER_DATE", "1600000000 +0000"),
-                ],
-                &["commit", "--allow-empty", "-m", &format!("filler-{index}")],
-            );
-        }
+        git_env(
+            &repo,
+            &[
+                ("GIT_AUTHOR_DATE", "1600000000 +0000"),
+                ("GIT_COMMITTER_DATE", "1600000000 +0000"),
+            ],
+            &["commit", "--allow-empty", "-m", "filler-0"],
+        );
+        crate::test_support::append_main_history(
+            &repo,
+            None,
+            (1..180).map(|index| (format!("filler-{index}"), 1_600_000_000)),
+        );
         git_env(
             &repo,
             &[

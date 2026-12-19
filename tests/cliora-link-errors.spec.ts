@@ -1,3 +1,4 @@
+// @vitest-environment node
 /** 审查链接失败的本地提示：路径类错误先说原因与恢复动作，原始诊断只进详情。 */
 import { describe, expect, it } from "vitest";
 import { CLIORA_RELAUNCH_ACTION, clioraLinkFailureNotice } from "../src/lib/cliora-link-errors";

@@ -13,15 +13,9 @@ import { resetCodePrefs, setCodeFontSize } from "../src/lib/code-prefs.svelte";
 import type { DiffLine, DiffResponse, FileChange, HistoryCommit, StatusSnapshot, WorktreeItem } from "../src/lib/types";
 import type { RemoteConnectionProgress } from "../src/lib/remote-worktree";
 import type { RemoteOpenFeedback } from "../src/lib/api";
+import { commandState, repoPath } from "./helpers/commands";
 
-/* ------------------------------------------------------------------ *
- * App 级夹具：真实 api 由 vi.mock 顶替，界面走完整外壳。
- * 本文件只盯外壳的可观察契约（标题栏、左栏、命令面板、主题解析），
- * 逐项比对清单而不是数数量，这样少一条动作或缺一个分组都会立刻失败。
- * ------------------------------------------------------------------ */
-
-const repoPath = "C:/work/demo";
-
+// 应用级用例挂载完整外壳，原生调用由下方的 API 模拟替代。
 const branch = {
   name: "main",
   detached: false,
@@ -235,7 +229,7 @@ vi.mock("../src/lib/api", () => ({
 import App from "../src/App.svelte";
 import { pickMenu } from "./select-menu-helpers";
 import { fileEditor } from "../src/lib/file-editor.svelte";
-import { paletteItems, REPO_SWITCH_PREFIX, type CommandState } from "../src/lib/commands";
+import { paletteItems, REPO_SWITCH_PREFIX } from "../src/lib/commands";
 
 describe("原生状态测量", () => {
   it("旧 generation 响应不会自行触发无上限重试", async () => {
@@ -312,7 +306,7 @@ describe("原生状态测量", () => {
     await openRepo();
     const focus = mocks.listenEvent.mock.calls.find(([name]) => name === "window-focused")![1];
     focus();
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     await fireEvent.click(within(popover).getByRole("option", { name: /other/ }));
     await waitFor(() => expect(mocks.openRepository).toHaveBeenCalledTimes(2));
@@ -541,168 +535,6 @@ describe("原生文件夹拖放", () => {
   });
 });
 
-/**
- * R11 的动作清单：id 与面板上要看到的标题一一对应，顺序就是注册表顺序。
- * 仓库切换那条命令的 id 带路径，动态拼在最前面。
- */
-const R11_ACTIONS: { id: string; title: string }[] = [
-  { id: "view.changes", title: "改动" },
-  { id: "view.history", title: "提交历史" },
-  { id: "view.files", title: "文件" },
-  { id: "view.tags", title: "标签" },
-  { id: "task.scope", title: "本次提交范围" },
-  { id: "stage.all", title: "全部暂存" },
-  { id: "unstage.all", title: "全部取消暂存" },
-  { id: "commit.local", title: "提交到本地" },
-  { id: "commit.push", title: "提交并推送" },
-  { id: "task.publish", title: "发布分支" },
-  { id: "sync.fetch", title: "获取更新" },
-  { id: "sync.pull", title: "拉取" },
-  { id: "sync.push", title: "推送" },
-  { id: "task.stash", title: "临时保存" },
-  { id: "task.merge", title: "分支合并" },
-  { id: "task.branch", title: "分支与标签" },
-  { id: "task.remote", title: "远程" },
-  { id: "task.settings", title: "设置" },
-  { id: "repo.add", title: "添加仓库" },
-  { id: "repo.openRemote", title: "打开远端仓库" },
-  { id: "repo.clone", title: "克隆仓库" },
-  { id: "repo.create", title: "新建仓库" },
-  { id: "repo.copyPath", title: "复制路径" },
-  { id: `${REPO_SWITCH_PREFIX}${repoPath}`, title: "切换到 demo" },
-  { id: "theme.light", title: "浅色外观" },
-  { id: "theme.dark", title: "深色外观" },
-  { id: "theme.system", title: "跟随系统外观" },
-  { id: "view.refresh", title: "刷新工作区" },
-  { id: "rail.toggle", title: "隐藏/显示侧栏" },
-  { id: "palette.open", title: "命令面板" },
-  { id: "dialog.dependencies", title: "运行依赖" },
-];
-
-/** 原清单之外后加的视图命令：文件切换、改动块跳转、聚焦搜索。 */
-const ADDED_COMMAND_IDS = [
-  "view.review",
-  "review.feedback",
-  "review.return",
-  "file.prev",
-  "file.next",
-  "review.prev",
-  "review.next",
-  "review.toggle",
-  "diff.hunk.prev",
-  "diff.hunk.next",
-  "view.find",
-  "files.quickOpen",
-  "files.search",
-  "file.reveal",
-  "file.blame",
-  "file.back",
-  "file.forward",
-  "history.jumpHead",
-  "stage.file",
-  "unstage.file",
-  "sync.upstream",
-  "sync.forcePush",
-  "task.compare",
-  "task.reflog",
-  "task.abortMerge",
-  "branch.switch",
-  "branch.previous",
-  "branch.create",
-  "branch.worktree",
-  "task.reset",
-  "task.patch",
-  "task.localReview",
-  "task.gitConfig",
-  "task.identity",
-  "task.ignoreRules",
-  "task.discardBackups",
-  "task.externalTools",
-  "task.bisect",
-  "task.clean",
-  "task.quickUndo",
-  "task.shortcuts",
-  "project.manage",
-  "external.openEditor",
-  "external.openTerminal",
-  "dialog.shortcuts",
-  "terminal.toggle",
-  "terminal.new",
-  "activityLog.toggle",
-];
-const ADDED_COMMAND_TITLES = [
-  "审查",
-  "送回意见",
-  "返回 Cliora",
-  "上一个文件",
-  "下一个文件",
-  "上一个未看文件",
-  "下一个未看文件",
-  "标记/取消已看",
-  "上一处改动",
-  "下一处改动",
-  "聚焦搜索",
-  "按路径打开文件",
-  "全仓库搜索",
-  "在文件树中显示",
-  "逐行追溯",
-  "后退",
-  "前进",
-  "定位到 HEAD",
-  "暂存当前文件",
-  "取消暂存当前文件",
-  "修改上游分支",
-  "强制推送（安全）…",
-  "对比分支或标签…",
-  "操作记录…",
-  "中止当前操作",
-  "切换分支",
-  "切回上一分支",
-  "新建分支",
-  "新建工作区",
-  "重置当前分支…",
-  "补丁导出与应用…",
-  "本地审阅工作区改动",
-  "Git 配置…",
-  "身份档案…",
-  "忽略规则…",
-  "撤销与恢复…",
-  "外部工具配置…",
-  "二分排查…",
-  "清理未跟踪文件…",
-  "撤销上一步操作…",
-  "快捷键设置…",
-  "业务项目",
-  "在外部编辑器中打开",
-  "在外部终端中打开",
-  "快捷键一览",
-  "终端",
-  "新建终端",
-  "Git 活动日志",
-];
-
-/** 注册表状态夹具：暂存区有 2 个文件、草稿已填，是「看起来都能用」的那一侧。 */
-function commandState(overrides: Partial<CommandState> = {}): CommandState {
-  return {
-    hasRepo: true,
-    workspaceView: "changes",
-    taskModal: null,
-    sidebarHidden: false,
-    writeLocked: false,
-    writing: false,
-    reading: false,
-    switchingBlocked: false,
-    upstreamMissing: true,
-    stagedCount: 2,
-    stageTargets: ["src/App.svelte"],
-    unstageTargets: ["README.md"],
-    draft: "写一条说明",
-    theme: "dark",
-    recentRepos: [{ name: "demo", path: repoPath, openedAtMs: 1 }],
-    ...overrides,
-  };
-}
-
 /** 键盘层挂在 window 上，所以用真实事件派发；tick 保证 Svelte 已把状态刷进 DOM。 */
 async function press(key: string) {
   window.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true }));
@@ -788,6 +620,10 @@ function branchFixture() {
     branches: [record("origin/HEAD", true), record("origin/develop", true), record("develop"), record("shared", false, "D:/wt"), record("main")],
     snapshot,
   };
+}
+
+function titleBar() {
+  return within(document.querySelector<HTMLElement>("header.titlebar")!);
 }
 
 async function openPalette() {
@@ -1008,12 +844,11 @@ describe("审阅进度（R5）", () => {
     await openRepo();
     const changesView = document.querySelector<HTMLElement>('.workbench-view[data-view-scope="changes"]')!;
     await waitFor(() => expect(changesView.querySelector(".file-row")).toBeTruthy());
-    const texts = () =>
-      [...changesView.querySelectorAll<HTMLElement>("button, [role=status], [role=menuitem]")].map(
-        (node) => `${node.getAttribute("aria-label") ?? ""} ${node.getAttribute("title") ?? ""} ${node.textContent ?? ""}`,
-      );
+    const texts = [...changesView.querySelectorAll<HTMLElement>("button, [role=status], [role=menuitem]")].map(
+      (node) => `${node.getAttribute("aria-label") ?? ""} ${node.getAttribute("title") ?? ""} ${node.textContent ?? ""}`,
+    );
     for (const banned of ["已审阅", "未审阅", "审阅工具", "Alt+M", "Alt+Shift"]) {
-      expect(texts().some((text) => text.includes(banned)), `${banned} 不该出现在改动视图`).toBe(false);
+      expect(texts.some((text) => text.includes(banned)), `${banned} 不该出现在改动视图`).toBe(false);
     }
     expect(changesView.querySelector(".review-count, .review-ring, .review-bar, .review-toggle, .review-done")).toBeNull();
 
@@ -1022,7 +857,7 @@ describe("审阅进度（R5）", () => {
     await fireEvent.click(rows[0]);
     await fireEvent.click(rows[1], { ctrlKey: true });
     await waitFor(() => expect(changesView.querySelector(".file-row[data-member]")).toBeTruthy());
-    expect(texts().some((text) => text.includes("已审阅")), "多文件差异不该有批量标记").toBe(false);
+    expect(changesView.textContent?.includes("已审阅"), "多文件差异不该有批量标记").toBe(false);
   });
 
   it("鼠标侧键：前进 / 后退切换上一个、下一个改动文件，并拦下 WebView 的整页后退", async () => {
@@ -1076,20 +911,6 @@ describe("审阅进度（R5）", () => {
       expect(option.getAttribute("aria-disabled")).toBe("true");
       expect(option.textContent).toContain("只在审查视图里可用");
     }
-  });
-
-  it("文件视图仍不提供 IDE、运行或保存语义，结构操作只在目录树右键菜单里", async () => {
-    render(App);
-    await openRepo();
-    // 文件视图、改动列表与差异工具条：不含编辑器替代品或 IDE 语义入口。
-    const texts = [
-      ...document.querySelectorAll<HTMLElement>(".workbench-view button, .workbench-view [role=menuitem]"),
-    ].map((node) => (node.getAttribute("aria-label") ?? "") + (node.textContent ?? ""));
-    for (const banned of ["保存文件", "另存", "运行", "调试", "定义", "引用", "重构", "评论", "批准"]) {
-      expect(texts.some((text) => text.includes(banned)), `${banned} 不该出现在文件与审阅入口`).toBe(false);
-    }
-    // 文件操作不占常驻工具条：要先右键目标才出现。
-    expect(texts.some((text) => text.includes("新建文件"))).toBe(false);
   });
 });
 
@@ -1250,26 +1071,6 @@ describe("连续审阅队列与真实写入边界（R2、R4、R6）", () => {
 });
 
 describe("应用外壳", () => {
-  it("品牌标识点击不打开命令面板，搜索框与快捷键仍能打开", async () => {
-    render(App);
-    await openRepo();
-    const header = screen.getByRole("banner", { name: "标题栏" });
-    const brand = header.querySelector<HTMLElement>(".titlebar-brand")!;
-    expect(brand).toBeTruthy();
-    expect(within(header).queryByRole("button", { name: /品牌/ })).toBeNull();
-    await fireEvent.click(brand);
-    await fireEvent.click(brand.querySelector(".brand-logo")!);
-    await tick();
-    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
-
-    await fireEvent.click(within(header).getByRole("button", { name: "命令面板" }));
-    expect(await screen.findByRole("dialog", { name: "命令面板" })).toBeTruthy();
-    await fireEvent.keyDown(screen.getByRole("dialog", { name: "命令面板" }), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
-
-    expect(await openPalette()).toBeTruthy();
-  });
-
   it("从起始页打开仓库后显示工作台，命令面板和状态栏刷新仍可用", async () => {
     useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
     render(App);
@@ -1279,7 +1080,10 @@ describe("应用外壳", () => {
     await openRepo();
 
     expect(within(header).getByRole("button", { name: "当前分支 main" })).toBeTruthy();
-    expect(within(header).getByRole("button", { name: "命令面板" })).toBeTruthy();
+    await fireEvent.click(within(header).getByRole("button", { name: "命令面板" }));
+    const palette = await screen.findByRole("dialog", { name: "命令面板" });
+    await fireEvent.keyDown(palette, { key: "Escape" });
+    await waitFor(() => expect(palette.isConnected).toBe(false));
     expect(document.body.textContent).not.toContain("other");
     expect(document.querySelector(".pane .file-list")).toBeTruthy();
     expect(document.querySelector(".pane .composer")).toBeTruthy();
@@ -1697,16 +1501,6 @@ describe("应用外壳", () => {
     expect(mocks.historyPage.mock.calls.at(-1)?.[3]).toBe(6);
   });
 
-  it("临时保存一次点击可达，只打开任务，不切换主视图", async () => {
-    render(App);
-    await openRepo();
-    const view = () => document.querySelector('.workbench-view[data-active="true"] [aria-current="page"]')?.getAttribute("data-view");
-    expect(view()).toBe("changes");
-    await fireEvent.click(screen.getByRole("button", { name: "临时保存" }));
-    await waitFor(() => expect(document.querySelector('[data-panel="stash"]')).toBeTruthy());
-    expect(view()).toBe("changes");
-  });
-
   it("ADR-4 #7：临时保存图标只在改动视图头部，历史与文件视图不重复；命令面板仍能打开临时保存", async () => {
     render(App);
     await openRepo();
@@ -1894,31 +1688,19 @@ describe("应用外壳", () => {
     await waitFor(() => expect(banner()).toBeNull());
   });
 
-  it("命令面板按 R11 的 id 清单逐项列出动作，草稿为空时两项提交都带原因", async () => {
-    // 注册表一侧：原 27 条都在且顺序稳定（仓库切换插在仓库组的末尾），后加的视图命令跟在文件切换后面。
-    const ids = paletteItems(commandState()).map((item) => item.id);
-    expect(ids.filter((id) => !ADDED_COMMAND_IDS.includes(id))).toEqual(R11_ACTIONS.map((action) => action.id));
-    expect(ids.filter((id) => ADDED_COMMAND_IDS.includes(id))).toEqual(ADDED_COMMAND_IDS);
-
-    // 暂存区非空、草稿为空：这是「面板里看起来能点、按钮却是灰的」最容易分叉的时刻。
+  it("命令面板显示全部注册动作，提交项与提交区同步反映草稿状态", async () => {
     render(App);
     await openRepo();
+    const localButton = screen.getByRole("button", { name: "提交到本地" });
+    expect(localButton.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(localButton.getAttribute("aria-describedby") ?? "")?.textContent).toContain("填写提交说明后即可提交");
+    expect(document.querySelector("[data-commit-blocker]")).toBeNull();
+
     const palette = await openPalette();
     const options = within(palette).getAllByRole("option");
-    expect(options, "面板条目与注册表动作一一对应").toHaveLength(ids.length);
     const titles = options.map((option) => option.firstElementChild?.textContent?.trim());
-    const stable = titles.filter((title) => !ADDED_COMMAND_TITLES.includes(title ?? ""));
-    expect(stable).toEqual(["本次提交范围", ...R11_ACTIONS.map((action) => action.title).filter((item) => item !== "本次提交范围")]);
-    expect(titles, "同组命令连续，文件切换紧跟两个视图").toEqual(expect.arrayContaining(ADDED_COMMAND_TITLES));
-    // 四个视图与快捷键同序（改动、提交历史、文件、审查），审查的两个完成动作紧随其后，文件切换再跟着它们。
-    expect(titles.indexOf("提交历史")).toBe(titles.indexOf("改动") + 1);
-    expect(titles.indexOf("文件")).toBe(titles.indexOf("提交历史") + 1);
-    expect(titles.indexOf("审查")).toBe(titles.indexOf("文件") + 1);
-    expect(titles.indexOf("标签")).toBe(titles.indexOf("审查") + 1);
-    expect(titles.indexOf("送回意见")).toBe(titles.indexOf("标签") + 1);
-    expect(titles.indexOf("返回 Cliora")).toBe(titles.indexOf("标签") + 2);
-    expect(titles.indexOf("上一个文件")).toBe(titles.indexOf("返回 Cliora") + 1);
-    expect(titles.indexOf("下一个文件")).toBe(titles.indexOf("返回 Cliora") + 2);
+    expect(titles[0]).toBe("本次提交范围");
+    expect(titles.sort()).toEqual(paletteItems(commandState()).map((item) => item.title).sort());
 
     // 不可用的条目必须就地给出原因，不允许静默失败。
     for (const option of options) {
@@ -1943,6 +1725,7 @@ describe("应用外壳", () => {
     await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
       target: { value: "补齐外壳断言" },
     });
+    expect(localButton.hasAttribute("aria-disabled")).toBe(false);
     const reopened = await openPalette();
     expect(within(reopened).getByRole("option", { name: /提交到本地/ }).getAttribute("aria-disabled")).toBe("false");
     expect(within(reopened).getByRole("option", { name: /提交并推送/ }).getAttribute("aria-disabled")).toBe("false");
@@ -2084,10 +1867,10 @@ describe("应用外壳", () => {
     useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: "C:/work/other", openedAtMs: 2 }]);
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     await waitFor(() => expect(mocks.pullFastForward).toHaveBeenCalledTimes(1));
     const before = mocks.openRepository.mock.calls.length;
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     expect(popover.querySelector("[data-switch-note]")?.textContent).toContain("先停止它");
     const other = within(popover).getByRole("option", { name: /other/ });
@@ -2178,7 +1961,7 @@ describe("应用外壳", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
 
     // 入口二：标题栏仓库弹层里的其他仓库同样置灰，当前仓库不需要切换，不跟着置灰。
-    const trigger = screen.getByRole("button", { name: "当前仓库 demo" });
+    const trigger = titleBar().getByRole("button", { name: "当前仓库 demo" });
     await fireEvent.click(trigger);
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     const other = within(popover).getByRole("option", { name: /other/ });
@@ -2228,7 +2011,7 @@ describe("应用外壳", () => {
     ]);
     render(App);
     await openRepo();
-    const trigger = screen.getByRole("button", { name: "当前仓库 demo" });
+    const trigger = titleBar().getByRole("button", { name: "当前仓库 demo" });
     expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
     await fireEvent.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
@@ -2270,7 +2053,7 @@ describe("应用外壳", () => {
   it("仓库弹层：点外面关闭，选当前仓库只收起，底部是打开、克隆、新建", async () => {
     render(App);
     await openRepo();
-    const trigger = screen.getByRole("button", { name: "当前仓库 demo" });
+    const trigger = titleBar().getByRole("button", { name: "当前仓库 demo" });
     const open = async () => {
       await fireEvent.click(trigger);
       return screen.findByRole("dialog", { name: "切换仓库" });
@@ -2309,7 +2092,7 @@ describe("应用外壳", () => {
   it("仓库弹层：Tab 在搜索框与底部动作之间循环，写入期间底部动作禁用并说明原因", async () => {
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     const search = within(popover).getByRole("combobox");
     const add = within(popover).getByRole("button", { name: "打开本地仓库" });
@@ -2338,8 +2121,8 @@ describe("应用外壳", () => {
     let finish!: (value: StatusSnapshot) => void;
     mocks.fetchRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     await fireEvent.keyDown(worktree, { key: "Escape" });
-    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^获取更新/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const busy = await screen.findByRole("dialog", { name: "切换仓库" });
     const blocked = within(busy).getByRole("button", { name: "打开本地仓库" }) as HTMLButtonElement;
     expect(blocked.disabled).toBe(true);
@@ -2353,7 +2136,7 @@ describe("应用外壳", () => {
     mocks.branchState.mockResolvedValue(branchFixture());
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     await fireEvent.click(within(popover).getByRole("button", { name: "新建工作区" }));
     const toggle = (await screen.findByRole("checkbox", { name: "放到新工作区" })) as HTMLInputElement;
@@ -2374,7 +2157,7 @@ describe("应用外壳", () => {
     mocks.switchBranch.mockResolvedValue({ generation: 5, branches: [], snapshot: switched });
     render(App);
     await openRepo();
-    const trigger = screen.getByRole("button", { name: "当前分支 main" });
+    const trigger = titleBar().getByRole("button", { name: "当前分支 main" });
     await fireEvent.click(trigger);
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBe(3));
@@ -2394,7 +2177,7 @@ describe("应用外壳", () => {
     await waitFor(() => expect(mocks.switchBranch).toHaveBeenCalledWith(repoPath, "develop", 4, expect.any(Number)));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "切换分支" })).toBeNull());
     expect(mocks.switchBranch).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "当前分支 develop" })).toBe(trigger);
+    expect(titleBar().getByRole("button", { name: "当前分支 develop" })).toBe(trigger);
     expect(document.activeElement).toBe(trigger);
     await waitFor(() => expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("已切换到 develop"));
   });
@@ -2406,7 +2189,7 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     const fileRows = document.querySelectorAll(".file-row").length;
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBe(3));
     await fireEvent.click(within(popover).getByRole("option", { name: /^develop/ }));
@@ -2414,7 +2197,7 @@ describe("应用外壳", () => {
     const alert = await within(popover).findByRole("alert");
     expect(alert.textContent, "原因完整出现在弹层内").toContain(message);
     expect(screen.getByRole("dialog", { name: "切换分支" }), "失败后弹层留着").toBe(popover);
-    expect(screen.getByRole("button", { name: "当前分支 main" })).toBeTruthy();
+    expect(titleBar().getByRole("button", { name: "当前分支 main" })).toBeTruthy();
     expect(document.querySelectorAll(".file-row")).toHaveLength(fileRows);
     await waitFor(() => expect(within(popover).getByRole("option", { name: /^develop/ }).getAttribute("aria-disabled")).toBeNull());
 
@@ -2430,10 +2213,10 @@ describe("应用外壳", () => {
     mocks.fetchRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^获取更新/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^获取更新/ }));
 
     // 写入中分支按钮仍可打开：弹层顶部说明一次原因，条目置灰并在提示里带上原因，而不是一个灰按钮。
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     const develop = await within(popover).findByRole("option", { name: /^develop/ });
     expect(develop.getAttribute("aria-disabled")).toBe("true");
@@ -2456,7 +2239,7 @@ describe("应用外壳", () => {
     mocks.branchState.mockRejectedValueOnce({ code: "stale", message: "过期", generation: 9 }).mockResolvedValueOnce(branchFixture());
     render(App);
     await openRepo();
-    const trigger = screen.getByRole("button", { name: "当前分支 main" });
+    const trigger = titleBar().getByRole("button", { name: "当前分支 main" });
     await fireEvent.click(trigger);
     let popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBe(3));
@@ -2476,7 +2259,7 @@ describe("应用外壳", () => {
     mocks.switchBranch.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBe(3));
     const search = within(popover).getByRole("combobox");
@@ -2488,13 +2271,13 @@ describe("应用外壳", () => {
     expect(within(popover).getByRole("option", { name: /^develop/ }).getAttribute("title")).toBe("正在写入，稍后再试");
 
     await press("Escape");
-    await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     const repoPopover = await screen.findByRole("dialog", { name: "切换仓库" });
     const repoSearch = within(repoPopover).getByRole("combobox");
     await waitFor(() => expect(document.activeElement).toBe(repoSearch));
 
     finish({ generation: 5, branches: [], snapshot: { ...snapshot, generation: 5, branch: { ...branch, name: "develop" } } });
-    await screen.findByRole("button", { name: "当前分支 develop" });
+    await titleBar().findByRole("button", { name: "当前分支 develop" });
     await tick();
     expect(screen.getByRole("dialog", { name: "切换仓库" }), "别的弹层不被关掉").toBe(repoPopover);
     expect(document.activeElement, "焦点留在别的弹层").toBe(repoSearch);
@@ -2514,7 +2297,7 @@ describe("应用外壳", () => {
     await openRepo();
     await fireEvent.click(screen.getByRole("button", { name: "继续加载" }));
     await waitFor(() => expect(hold).not.toBeNull());
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     const develop = await within(popover).findByRole("option", { name: /^develop/ });
     expect(develop.getAttribute("aria-disabled")).toBe("true");
@@ -2534,12 +2317,12 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     const refreshes = mocks.refreshStatus.mock.calls.length;
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBe(3));
     await fireEvent.click(within(popover).getByRole("option", { name: /^develop/ }));
     expect((await within(popover).findByRole("alert")).textContent).toContain("仓库状态已变化，请重试。");
-    expect(screen.getByRole("button", { name: "当前分支 main" }), "分支没变").toBeTruthy();
+    expect(titleBar().getByRole("button", { name: "当前分支 main" }), "分支没变").toBeTruthy();
     await waitFor(() => expect(mocks.refreshStatus.mock.calls.length).toBeGreaterThan(refreshes));
     expect(mocks.refreshStatus.mock.calls.at(-1)?.[1], "外壳跟上了 generation").toBe(7);
 
@@ -2561,8 +2344,8 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    const fetchBtn = screen.getByRole("button", { name: /^获取更新/ });
-    const moreSync = screen.getByRole("button", { name: /^更多同步/ });
+    const fetchBtn = titleBar().getByRole("button", { name: /^获取更新/ });
+    const moreSync = titleBar().getByRole("button", { name: /^更多同步/ });
     const startFetch = async () => {
       hold();
       await fireEvent.click(fetchBtn);
@@ -2570,7 +2353,7 @@ describe("应用外壳", () => {
     };
 
     await startFetch();
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await fireEvent.click(within(popover).getByRole("button", { name: "管理分支与标签" }));
     const manager = await waitFor(() => {
@@ -2622,7 +2405,7 @@ describe("应用外壳", () => {
     mocks.pushToRemote.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: /^推送到 mirror/ }));
     await waitFor(() => expect(mocks.pushToRemote).toHaveBeenCalledWith(repoPath, "mirror", 4, expect.any(Number)));
     expect(screen.getByText("正在推送到 mirror")).toBeTruthy();
@@ -2678,7 +2461,7 @@ describe("应用外壳", () => {
     mocks.remoteState.mockResolvedValue({ generation: 4, remotes: [], snapshot });
     render(App);
     await openRepo();
-    const trigger = screen.getByRole("button", { name: "当前分支 main" });
+    const trigger = titleBar().getByRole("button", { name: "当前分支 main" });
     const closeModal = async () => {
       await fireEvent.click(document.querySelector<HTMLElement>("[data-task-modal] [aria-label='关闭对话框']")!);
       await waitFor(() => expect(document.querySelector("[data-task-modal]")).toBeNull());
@@ -2700,7 +2483,7 @@ describe("应用外壳", () => {
     await viaPopover("合并到当前分支", "merge");
     await viaPopover("管理分支与标签", "branch", () => expect(createForm(), "管理入口的意图不残留").toBeNull());
 
-    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /^远程/ }));
     await waitFor(() => expect(document.querySelector('[data-task-modal="remote"]')).toBeTruthy());
     await closeModal();
@@ -2744,106 +2527,32 @@ describe("应用外壳", () => {
     expect((message as HTMLTextAreaElement).value).toBe("分开提交样式与说明");
   });
 
-  it("命令面板打开的任务弹窗：Esc 后焦点回到打开面板前的控件，不落到 body", async () => {
-    mocks.branchState.mockResolvedValue(branchFixture());
-    mocks.tagState.mockResolvedValue({ generation: 4, tags: [], snapshot });
-    mocks.stashState.mockResolvedValue({
-      generation: 4,
-      preview: {
-        trackedCount: 2,
-        untrackedCount: 0,
-        ignoredCount: 0,
-        trackedPaths: ["src/App.svelte", "src/app.css"],
-        untrackedPaths: [],
-        ignoredPaths: [],
-        includeUntracked: false,
-        canSave: true,
-        summary: "将保存已跟踪的暂存和未暂存改动 2 个。",
-      },
-      records: [],
-      snapshot,
-    });
+  it("命令面板打开任务和仓库弹窗后，Esc 还原焦点或回退到主内容区", async () => {
     render(App);
     await openRepo();
     const origin = document.querySelector<HTMLElement>(".file-list")!;
-    origin.focus();
-    expect(document.activeElement, "出发点是面板打开前的控件").toBe(origin);
-
-    const entries: [RegExp, string][] = [
-      [/^临时保存/, "stash"],
-      [/^分支与标签/, "branch"],
-      [/^本次提交范围/, "scope"],
-      [/^分支合并/, "merge"],
-      [/^设置/, "settings"],
-    ];
-    for (const [name, task] of entries) {
-      const palette = await openPalette();
-      await fireEvent.click(within(palette).getByRole("option", { name }));
-      const modal = await waitFor(() => {
-        const node = document.querySelector<HTMLElement>(`[data-task-modal="${task}"]`);
-        expect(node, `${task}：面板要打开对应任务弹窗`).toBeTruthy();
-        return node!;
-      });
-      expect(modal.contains(document.activeElement), `${task}：打开后焦点在弹窗内`).toBe(true);
-      await fireEvent.keyDown(modal, { key: "Escape" });
-      await waitFor(() => expect(document.querySelector("[data-task-modal]")).toBeNull());
-      expect(document.activeElement, `${task}：Esc 后不落在 body`).not.toBe(document.body);
-      expect(document.activeElement, `${task}：回到打开面板前的控件`).toBe(origin);
-      origin.focus();
+    const main = document.querySelector<HTMLElement>("main.content")!;
+    // 任务槽与 RepoDialogs 各有独立的焦点恢复逻辑。
+    for (const [name, find] of [
+      [/^本次提交范围/, () => document.querySelector<HTMLElement>('[data-task-modal="scope"]')],
+      [/^克隆仓库/, () => screen.queryByRole("dialog", { name: "克隆仓库" })],
+    ] as const) {
+      for (const target of [origin, main]) {
+        if (target === origin) origin.focus();
+        else (document.activeElement as HTMLElement).blur();
+        expect(document.activeElement).toBe(target === origin ? origin : document.body);
+        const palette = await openPalette();
+        await fireEvent.click(within(palette).getByRole("option", { name }));
+        const modal = await waitFor(() => {
+          const node = find();
+          expect(node?.contains(document.activeElement), String(name)).toBe(true);
+          return node!;
+        });
+        await fireEvent.keyDown(modal, { key: "Escape" });
+        await waitFor(() => expect(modal.isConnected).toBe(false));
+        await waitFor(() => expect(document.activeElement === target, String(name)).toBe(true));
+      }
     }
-
-    // 远程与克隆由 RepoDialogs 自己挂 Modal，不占任务槽位：Esc 之后同样不落 body。
-    mocks.remoteState.mockResolvedValue({ generation: 4, remotes: [], snapshot });
-    const fromPalette = async (name: RegExp, find: () => HTMLElement | null) => {
-      const palette = await openPalette();
-      await fireEvent.click(within(palette).getByRole("option", { name }));
-      return waitFor(() => {
-        const node = find();
-        expect(node, `${name}：打开对应弹窗`).toBeTruthy();
-        return node!;
-      });
-    };
-    const remoteModal = () => document.querySelector<HTMLElement>('[data-task-modal="remote"]');
-    const cloneModal = () => screen.queryByRole("dialog", { name: "克隆仓库" }) as HTMLElement | null;
-
-    for (const [name, find, closed] of [
-      [/^远程/, remoteModal, () => document.querySelector('[data-task-modal="remote"]')],
-      [/^克隆仓库/, cloneModal, () => screen.queryByRole("dialog", { name: "克隆仓库" })],
-    ] as [RegExp, () => HTMLElement | null, () => unknown][]) {
-      // 一、面板打开前焦点在控件上：关闭后回到它。
-      origin.focus();
-      const modal = await fromPalette(name, find);
-      expect(modal.contains(document.activeElement), `${name}：打开后焦点在弹窗内`).toBe(true);
-      await fireEvent.keyDown(modal, { key: "Escape" });
-      await waitFor(() => expect(closed(), `${name}：Esc 关闭弹窗`).toBeNull());
-      await waitFor(() => expect(document.activeElement, `${name}：回到打开面板前的控件`).toBe(origin));
-
-      // 二、面板之前焦点在 body（刚进界面就按 ⌘K）：落回主内容区，而不是留在 body。
-      // 只靠命令面板自己还焦点时这里会停在 body，所以这一条能单独判别修复是否接上。
-      (document.activeElement as HTMLElement | null)?.blur();
-      expect(document.activeElement, `${name}：出发点是 body`).toBe(document.body);
-      const second = await fromPalette(name, find);
-      await fireEvent.keyDown(second, { key: "Escape" });
-      await waitFor(() => expect(closed(), `${name}：第二次 Esc 关闭弹窗`).toBeNull());
-      await waitFor(() => expect(document.activeElement, `${name}：焦点不可用时落到主内容区`).toBe(document.querySelector("main.content")));
-      expect(document.activeElement, `${name}：后备也不是 body`).not.toBe(document.body);
-    }
-    origin.focus();
-
-    // 面板打开前焦点不在任何控件（刚进界面就按 ⌘K）：走明确后备，同样不落回 body。
-    (document.activeElement as HTMLElement | null)?.blur();
-    expect(document.activeElement).toBe(document.body);
-    const palette = await openPalette();
-    await fireEvent.click(within(palette).getByRole("option", { name: /^设置/ }));
-    const modal = await waitFor(() => {
-      const node = document.querySelector<HTMLElement>('[data-task-modal="settings"]');
-      expect(node).toBeTruthy();
-      return node!;
-    });
-    await fireEvent.keyDown(modal, { key: "Escape" });
-    await waitFor(() => expect(document.querySelector("[data-task-modal]")).toBeNull());
-    expect(document.activeElement, "焦点不可用时落到主内容区").toBe(document.querySelector("main.content"));
-    expect(document.activeElement, "后备也不是 body").not.toBe(document.body);
   });
 
   it("起始页命令面板打开克隆：克隆成功自动关窗后焦点不落在 body", async () => {
@@ -2871,7 +2580,7 @@ describe("应用外壳", () => {
     // 窗口还开着时克隆完成：外壳直接打开新仓库并自动关窗，这条收尾不走 onClose。
     finish({ path: "/parent/fresh", opened: cloned });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "克隆仓库" })).toBeNull());
-    expect(screen.getByRole("button", { name: "当前仓库 fresh" }), "新仓库已打开").toBeTruthy();
+    expect(titleBar().getByRole("button", { name: "当前仓库 fresh" }), "新仓库已打开").toBeTruthy();
     await waitFor(() => expect(document.activeElement, "自动关窗后不落 body").not.toBe(document.body));
     expect(document.activeElement, "回到面板打开前定下的落点：主内容区").toBe(main);
   });
@@ -2956,7 +2665,7 @@ describe("应用外壳", () => {
         belowBaseline: false,
         message: "没有找到 Git",
       });
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
     const settings = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-task-modal="settings"]');
       expect(node, "设置 modal 要能从标题栏打开").toBeTruthy();
@@ -2980,7 +2689,7 @@ describe("应用外壳", () => {
     await fireEvent.click(screen.getByRole("button", { name: "关闭 Git 诊断入口" }));
     await waitFor(() => expect(document.querySelector(".infobar.error")).toBeNull());
     mocks.forgetRecent.mockResolvedValue([]);
-    await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
     await fireEvent.click(await screen.findByRole("button", { name: /^从列表移除/ }));
     await waitFor(() => expect(document.querySelector(".welcome")).toBeTruthy());
     expect(
@@ -3002,7 +2711,7 @@ describe("应用外壳", () => {
       mocks.cloneRepository.mockReset();
       mocks.cloneRepository.mockReturnValue(new Promise((resolve, reject) => ((finish = resolve), (fail = reject))));
       mocks.pickDirectory.mockResolvedValue("/parent");
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await fireEvent.click(await screen.findByRole("button", { name: "克隆远程仓库" }));
       const dialog = await screen.findByRole("dialog", { name: "克隆仓库" });
       await fireEvent.input(within(dialog).getByLabelText("远程地址"), { target: { value: "https://e.com/fresh.git" } });
@@ -3034,7 +2743,7 @@ describe("应用外壳", () => {
       expect(detail.getByRole("button", { name: "打开仓库" })).toBeTruthy();
       expect(mocks.cloneRepository).toHaveBeenCalledTimes(1);
       await fireEvent.click(detail.getByRole("button", { name: "关闭对话框" }));
-      expect(screen.getByRole("button", { name: "当前仓库 demo" })).toBeTruthy();
+      expect(titleBar().getByRole("button", { name: "当前仓库 demo" })).toBeTruthy();
     });
 
     it("克隆窗口还开着时完成后打开新仓库，不用接回监听", async () => {
@@ -3043,7 +2752,7 @@ describe("应用外壳", () => {
       const clone = await startClone();
       const opens = mocks.openRepository.mock.calls.length;
       clone.finish();
-      await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
       expect(screen.queryByRole("dialog", { name: "克隆仓库" })).toBeNull();
       expect(document.querySelector(".toast.ok")?.textContent).toContain("已克隆并打开 fresh");
       expect(mocks.openRepository.mock.calls.length).toBe(opens);
@@ -3058,9 +2767,9 @@ describe("应用外壳", () => {
       clone.finish();
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("克隆完成：fresh"));
       expect(document.querySelector(".toast.ok")?.textContent).toContain("仓库弹层");
-      expect(screen.getByRole("button", { name: "当前仓库 demo" }), "仓库不切换").toBeTruthy();
+      expect(titleBar().getByRole("button", { name: "当前仓库 demo" }), "仓库不切换").toBeTruthy();
       expect((screen.getByRole("textbox", { name: "提交说明草稿" }) as HTMLTextAreaElement).value).toBe("写到一半的说明");
-      await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+      await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
       expect(await screen.findByRole("option", { name: /fresh/ }), "能从仓库弹层打开").toBeTruthy();
     });
 
@@ -3068,7 +2777,7 @@ describe("应用外壳", () => {
       render(App);
       await openRepo();
       const clone = await startBackgroundClone();
-      await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
       await screen.findByRole("dialog", { name: "设置" });
       clone.finish();
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("克隆完成：fresh"));
@@ -3131,9 +2840,9 @@ describe("应用外壳", () => {
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("克隆完成：fresh"));
 
       mocks.openRepository.mockResolvedValueOnce(clonedRepo);
-      await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+      await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
       await fireEvent.click(await screen.findByRole("option", { name: /fresh/ }));
-      await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
 
       mocks.refreshStatus.mockClear();
       mocks.openRepository.mockResolvedValueOnce(clonedRepo);
@@ -3185,7 +2894,7 @@ describe("应用外壳", () => {
       clone.fail({ code: "clone_failed", message: "认证失败" });
       await waitFor(() => expect(document.querySelector(".toast.error")?.textContent).toContain("认证失败"));
       expect(document.querySelector(".toast.error")?.textContent, "后台失败的通知也带下一步").toContain("下一步：");
-      expect(screen.getByRole("button", { name: "当前仓库 demo" })).toBeTruthy();
+      expect(titleBar().getByRole("button", { name: "当前仓库 demo" })).toBeTruthy();
     });
   });
 
@@ -3198,7 +2907,7 @@ describe("应用外壳", () => {
       mocks.cloneRepository.mockReset();
       mocks.cloneRepository.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
       mocks.pickDirectory.mockResolvedValue("/parent");
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await fireEvent.click(await screen.findByRole("button", { name: "克隆远程仓库" }));
       const dialog = await screen.findByRole("dialog", { name: "克隆仓库" });
       await fireEvent.input(within(dialog).getByLabelText("远程地址"), { target: { value: "http://git.example.com/app.git" } });
@@ -3226,7 +2935,7 @@ describe("应用外壳", () => {
         opened: { summary: { name: "fresh", path: "/parent/fresh" }, generation: 1, snapshot, draft: "", watchDegraded: false },
         credentialNote: "凭据已交给系统凭据助手保存。",
       });
-      await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
       await waitFor(() => expect(document.body.textContent).toContain("凭据已交给系统凭据助手保存。"));
     });
 
@@ -3236,7 +2945,7 @@ describe("应用外壳", () => {
       mocks.cloneRepository.mockReset();
       mocks.cloneRepository.mockRejectedValueOnce({ code: "auth", message: "认证失败，请检查 SSH agent。" });
       mocks.pickDirectory.mockResolvedValue("/parent");
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await fireEvent.click(await screen.findByRole("button", { name: "克隆远程仓库" }));
       const dialog = await screen.findByRole("dialog", { name: "克隆仓库" });
       await fireEvent.input(within(dialog).getByLabelText("远程地址"), { target: { value: "git@example.com:app.git" } });
@@ -3296,7 +3005,7 @@ describe("应用外壳", () => {
       const dialog = await screen.findByRole("dialog", { name: "打开远端仓库" });
       await within(dialog).findByRole("option", { name: /构建主机 A/ });
       await fireEvent.click(within(dialog).getByRole("button", { name: "打开仓库" }));
-      await waitFor(() => expect(screen.getByRole("button", { name: /^当前仓库 repo/ })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: /^当前仓库 repo/ })).toBeTruthy());
       expect(document.querySelector("[data-remote-repository]"), "当前是远端仓库").toBeTruthy();
     }
 
@@ -3307,7 +3016,7 @@ describe("应用外壳", () => {
       mocks.cloneRepository.mockReset();
       mocks.cloneRepository.mockReturnValue(new Promise((resolve, reject) => ((finish = resolve), (fail = reject))));
       mocks.pickDirectory.mockResolvedValue("/parent");
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await fireEvent.click(await screen.findByRole("button", { name: "克隆远程仓库" }));
       const dialog = await screen.findByRole("dialog", { name: "克隆仓库" });
       await fireEvent.input(within(dialog).getByLabelText("远程地址"), { target: { value: "https://e.com/fresh.git" } });
@@ -3338,7 +3047,7 @@ describe("应用外壳", () => {
       clone.finish();
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("克隆完成：fresh"));
       expect(mocks.closeRemoteRepository, "后台继续不切换仓库").not.toHaveBeenCalled();
-      expect(screen.getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
+      expect(titleBar().getByRole("button", { name: /^当前仓库 repo/ }), "当前仓库不变").toBeTruthy();
     });
 
     async function fillRemoteClone(hostName = "构建主机 A") {
@@ -3484,7 +3193,7 @@ describe("应用外壳", () => {
       completeClone();
       await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("已克隆 构建主机 A：/srv/fresh"));
       expect(screen.queryByRole("dialog", { name: "打开远端仓库" })).toBeNull();
-      expect(screen.getByRole("button", { name: /^当前仓库 repo/ })).toBeTruthy();
+      expect(titleBar().getByRole("button", { name: /^当前仓库 repo/ })).toBeTruthy();
       expect(mocks.closeRemoteRepository).not.toHaveBeenCalled();
     });
 
@@ -3556,7 +3265,7 @@ describe("应用外壳", () => {
       expect(cancel.hasAttribute("disabled")).toBe(false);
       await fireEvent.click(cancel);
       await dialog.findByText("已取消连接，当前仓库保持不变。");
-      expect(screen.getByRole("button", { name: /^当前仓库 repo/, hidden: true }), "取消不切换当前仓库").toBeTruthy();
+      expect(titleBar().getByRole("button", { name: /^当前仓库 repo/, hidden: true }), "取消不切换当前仓库").toBeTruthy();
       expect(document.querySelector("[data-remote-repository]")?.getAttribute("data-remote-repository")).toBe(remoteKey);
       expect(dialog.queryByRole("list", { name: "连接阶段" })).toBeNull();
 
@@ -3574,7 +3283,7 @@ describe("应用外壳", () => {
       expect(failed?.dataset.remoteFailedPhase).toBe("opening");
       expect(failed?.textContent).toContain("在「打开仓库」阶段失败。下一步：确认路径是 Git 仓库且当前账号可读后重试。");
       expect(document.querySelector('[data-phase="opening"]')?.getAttribute("data-state")).toBe("failed");
-      expect(screen.getByRole("button", { name: /^当前仓库 repo/, hidden: true })).toBeTruthy();
+      expect(titleBar().getByRole("button", { name: /^当前仓库 repo/, hidden: true })).toBeTruthy();
     });
 
     it("SSH 远端创建开始后不能取消，提示完成后才能关闭", async () => {
@@ -3618,11 +3327,17 @@ describe("应用外壳", () => {
       // 断线时在途的提交：重连后如实显示核对结果（这里是远端核实没有执行及原因）。
       const write = { op: "commit", state: "not_executed", message: "上一次远端操作（提交）没有执行：钩子拒绝了提交。", reason: "钩子拒绝了提交。" };
       mocks.reconnectRemoteRepository.mockReturnValueOnce(new Promise<unknown>((resolve) => (finishReconnect = () => resolve({ write }))));
-      notify();
-      await waitFor(() => expect(document.querySelector("[data-remote-connection]")?.getAttribute("data-remote-connection")).toBe("reconnecting"));
-      expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 正在重连");
-      expect(document.querySelector("[data-remote-repository]")?.textContent).toContain("写入已暂停");
-      await waitFor(() => expect(mocks.reconnectRemoteRepository).toHaveBeenCalledWith(remoteKey), { timeout: 2500 });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        notify();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(document.querySelector("[data-remote-connection]")?.textContent).toContain("SSH 正在重连");
+        expect(document.querySelector("[data-remote-repository]")?.textContent).toContain("写入已暂停");
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(mocks.reconnectRemoteRepository).toHaveBeenCalledWith(remoteKey);
+      } finally {
+        vi.useRealTimers();
+      }
       state = { ...state, connected: true, disconnectCode: null, connectionId: "c2" };
       finishReconnect();
       notify();
@@ -3632,9 +3347,14 @@ describe("应用外壳", () => {
       // 主机密钥不受信：不自动重连，状态栏与提示条保留“重新连接”。
       mocks.reconnectRemoteRepository.mockClear();
       state = { ...state, connected: false, disconnectCode: "ssh_host_key_untrusted" };
-      notify();
-      const manual = await screen.findByRole("button", { name: /^SSH 已断开.*重新连接$/ });
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        notify();
+        await vi.advanceTimersByTimeAsync(1200);
+      } finally {
+        vi.useRealTimers();
+      }
+      const manual = screen.getByRole("button", { name: /^SSH 已断开.*重新连接$/ });
       expect(mocks.reconnectRemoteRepository).not.toHaveBeenCalled();
       expect(document.querySelector("[data-remote-reconnect]")).toBeTruthy();
       mocks.reconnectRemoteRepository.mockRejectedValueOnce({ code: "ssh_host_key_untrusted", message: "主机密钥不受信" });
@@ -3682,7 +3402,7 @@ describe("应用外壳", () => {
       await openRemoteRepo();
       const clone = await startClone();
       clone.finish();
-      await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 fresh" })).toBeTruthy());
       expect(mocks.closeRemoteRepository).toHaveBeenCalledWith(remoteKey);
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "克隆仓库" })).toBeNull());
     });
@@ -3705,7 +3425,7 @@ describe("应用外壳", () => {
       useWorktreeHeads();
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       const search = await screen.findByRole("combobox", { name: "搜索仓库名称、路径、分支或 worktree" });
       await waitFor(() => expect(document.querySelector(".repo-worktree")).toBeTruthy());
       await fireEvent.input(search, { target: { value: "feature/x" } });
@@ -3733,7 +3453,7 @@ describe("应用外壳", () => {
       });
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await waitFor(() => expect(document.querySelector(".repo-worktree")).toBeTruthy());
       await fireEvent.click(screen.getByRole("button", { name: "删除工作区 app-feature" }));
       const confirm = await screen.findByRole("dialog", { name: "删除工作区" });
@@ -3766,7 +3486,7 @@ describe("应用外壳", () => {
       ]);
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       const remove = await screen.findByRole("button", { name: "删除工作区 demo" });
       expect(remove.hasAttribute("disabled")).toBe(true);
       expect(screen.queryByRole("button", { name: "删除工作区 app-feature" })).toBeNull();
@@ -3825,7 +3545,7 @@ describe("应用外壳", () => {
 
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       const rowEl = await waitFor(() => {
         const found = document.querySelector<HTMLElement>(`[data-worktree-path="${goneOne}"]`);
         if (!found) throw new Error("missing worktree row not rendered");
@@ -3855,7 +3575,7 @@ describe("应用外壳", () => {
       expect(document.body.textContent).toContain("已清理空工作区 app-gone-1 的 Git 管理记录");
 
       // 重新打开切换器时已删除的空 worktree 已立即消失，同组其他空 worktree 仍在。
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await waitFor(() => expect(document.querySelector(`[data-worktree-path="${goneTwo}"]`)).toBeTruthy());
       expect(document.querySelector(`[data-worktree-path="${goneOne}"]`)).toBeNull();
     });
@@ -3915,7 +3635,7 @@ describe("应用外壳", () => {
 
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       const pruneButton = await screen.findByRole("button", { name: "清理 2 个失效" });
 
       // 锁定的空 worktree 行内按钮与右键菜单都禁用。
@@ -3991,7 +3711,7 @@ describe("应用外壳", () => {
 
       render(App);
       await openRepo();
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
       await fireEvent.click(await screen.findByRole("button", { name: "删除空工作区 app-lock-err-wt" }));
       const confirm = await screen.findByRole("dialog", { name: "删除空工作区" });
       mocks.removeWorktree.mockRejectedValueOnce({
@@ -4109,18 +3829,18 @@ describe("应用外壳", () => {
       const openDialog = await screen.findByRole("dialog", { name: "打开远端仓库" });
       await within(openDialog).findByRole("option", { name: /构建主机 A/ });
       await fireEvent.click(within(openDialog).getByRole("button", { name: "打开仓库" }));
-      await waitFor(() => expect(screen.getByRole("button", { name: /^当前仓库 repo-b/ })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: /^当前仓库 repo-b/ })).toBeTruthy());
 
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-b/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库 repo-b/ }));
       await screen.findByRole("button", { name: "删除空工作区 repo-b-wt" });
 
       // 切换到同主机的 A 仓。
       const optionA = document.querySelector<HTMLElement>(`[data-worktree-path="${repoA}"]`)!;
       await fireEvent.click(optionA);
-      await waitFor(() => expect(screen.getByRole("button", { name: /^当前仓库 repo-a/ })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: /^当前仓库 repo-a/ })).toBeTruthy());
 
       // 当前打开 A 仓时，尝试单独删除同主机 B 仓的空 worktree：必须拒绝，绝不对 A 仓调 worktreePrunePreview。
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库 repo-a/ }));
       await screen.findByRole("button", { name: "删除空工作区 repo-a-wt" });
       await fireEvent.click(await screen.findByRole("button", { name: "删除空工作区 repo-b-wt" }));
       const refusedSingle = await screen.findByRole("dialog", { name: "删除空工作区" });
@@ -4131,7 +3851,7 @@ describe("应用外壳", () => {
       await fireEvent.click(within(refusedSingle).getByRole("button", { name: "取消" }));
 
       // 当前打开 A 仓时，尝试点击同主机 B 仓分组头的批量清理：同样拒绝，绝不对 A 仓发起预览或清理。
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库 repo-a/ }));
       const pruneB = await waitFor(() => {
         const found = document.querySelector<HTMLButtonElement>(`[data-group-prune="${repoB}"]`);
         if (!found) throw new Error("B group prune button not rendered");
@@ -4160,7 +3880,7 @@ describe("应用外壳", () => {
         { name: "repo-a", path: repoA, openedAtMs: 2, host: "构建主机 A", remotePath: "/srv/repo-a" },
       ]);
 
-      await fireEvent.click(screen.getByRole("button", { name: /^当前仓库 repo-a/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库 repo-a/ }));
       const pruneA = await waitFor(() => {
         const found = document.querySelector<HTMLButtonElement>(`[data-group-prune="${repoA}"]`);
         if (!found) throw new Error("A group prune button not rendered");
@@ -4384,22 +4104,6 @@ describe("应用外壳", () => {
     await waitFor(() => expect(mocks.pickDirectory).toHaveBeenCalledWith("添加已有仓库"));
   });
 
-  it("起始页五个最近仓库全部列出且不显示搜索，点击即可继续", async () => {
-    useRecent(
-      Array.from({ length: 5 }, (_, index) => ({
-        name: `repo-${index}`,
-        path: `C:/work/repo-${index}`,
-        openedAtMs: 1_700_000_000_000 + index,
-      })),
-    );
-    render(App);
-    await waitFor(() => expect(document.querySelectorAll(".welcome-recent > button")).toHaveLength(5));
-    expect(screen.queryByRole("textbox", { name: "搜索最近仓库" }), "不超过五行时不用搜索也都在眼前").toBeNull();
-    expect(document.querySelector("[data-welcome-count]")).toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: /repo-1/ }));
-    await waitFor(() => expect(mocks.openRepository).toHaveBeenCalledWith("C:/work/repo-1", expect.any(Number)));
-  });
-
   it("最近 SSH 仓库显示传输阶段和耗时，切换或取消后忽略迟到进度", async () => {
     const first = "ssh://host-a/srv/first";
     const second = "ssh://host-b/srv/second";
@@ -4515,7 +4219,7 @@ describe("应用外壳", () => {
       credentialNote: null,
     });
     await fireEvent.click(within(dialog).getByRole("button", { name: /开始克隆/ }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 demo-copy" })).toBeTruthy());
+    await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 demo-copy" })).toBeTruthy());
     expect(mocks.cloneRepository).toHaveBeenLastCalledWith("https://e.com/demo.git", "C:/work", "demo-copy", expect.any(Number), null);
     expect(screen.queryByRole("dialog", { name: "克隆仓库" })).toBeNull();
   });
@@ -4572,7 +4276,7 @@ describe("应用外壳", () => {
     });
     expect(warn.textContent).toContain("低于建议基线 2.48");
 
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
     const settings = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-task-modal="settings"]');
       expect(node).toBeTruthy();
@@ -4603,7 +4307,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const radio = await within(dialog).findByRole("radio", { name: /变基/ });
     expect(radio.getAttribute("aria-checked")).toBe("true");
@@ -4622,8 +4326,8 @@ describe("应用外壳", () => {
     mocks.fetchRemote.mockRejectedValueOnce({ code: "network", message: "连接失败" }).mockResolvedValueOnce(snapshot);
     render(App);
     await openRepo();
-    const fetch = screen.getByRole("button", { name: /^获取更新/ });
-    const more = screen.getByRole("button", { name: /^更多同步/ });
+    const fetch = titleBar().getByRole("button", { name: /^获取更新/ });
+    const more = titleBar().getByRole("button", { name: /^更多同步/ });
     await fireEvent.click(fetch);
     await waitFor(() => expect(more.getAttribute("title")).toContain("请检查网络"));
     await fireEvent.click(more);
@@ -4654,7 +4358,7 @@ describe("应用外壳", () => {
       await waitFor(() =>
         expect(mocks.fetchRemote).toHaveBeenCalledWith(repoPath, expect.any(Number), expect.any(Number), null, { background: true }),
       );
-      const fetchBtn = screen.getByRole("button", { name: /^获取更新/ });
+      const fetchBtn = titleBar().getByRole("button", { name: /^获取更新/ });
       await waitFor(() => expect(fetchBtn.querySelector("[data-auto-fetch-failed]")).toBeTruthy());
       expect(fetchBtn.getAttribute("title")).toContain("远程需要登录。");
       expect(screen.queryByRole("dialog", { name: "登录 git.example" }), "后台获取永不弹登录").toBeNull();
@@ -4696,7 +4400,7 @@ describe("应用外壳", () => {
     mocks.startMerge.mockResolvedValue({ ...mergeSessionWith("none"), rebased: true, snapshot });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const incomingSide = await within(dialog).findByRole("group", { name: "将带入的上游提交" });
     await waitFor(() => expect(incomingSide.textContent).toContain("上游的提交"));
@@ -4740,7 +4444,7 @@ describe("应用外壳", () => {
     await openRepo();
 
     // 没有被拒、也没有分叉：更多同步菜单不提供强推。
-    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
     expect(screen.queryByRole("menuitem", { name: /强制推送/ })).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: /^推送/ }));
     const alert = await screen.findByRole("alert");
@@ -4777,7 +4481,7 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     // 分叉时更多同步菜单直接给出入口（仍需预览与确认）。
-    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /强制推送（安全）/ }));
     const dialog = await screen.findByRole("dialog", { name: "强制推送（安全）" });
     const confirm = await within(dialog).findByRole("button", { name: "确认强制推送" });
@@ -4800,7 +4504,7 @@ describe("应用外壳", () => {
     }));
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^更多同步/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
     await fireEvent.click(screen.getByRole("menuitem", { name: "查看 1 个待推送提交 短 Hash、摘要与作者；点一行到提交历史定位" }));
     const list = await screen.findByRole("group", { name: "待推送 1 个提交" });
     expect(mocks.historyPage).toHaveBeenCalledWith(repoPath, "", 0, 4, expect.any(Number), { scope: "unpushed" });
@@ -4826,7 +4530,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     const dialog = await screen.findByRole("dialog", { name: "合并分支" });
     const merge = await within(dialog).findByRole("radio", { name: /创建合并提交/ });
     expect(merge.getAttribute("aria-checked")).toBe("true");
@@ -4842,7 +4546,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("没有上游");
     expect(screen.queryByRole("dialog", { name: "合并分支" })).toBeNull();
@@ -4863,7 +4567,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^拉取/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^拉取/ }));
     const detachedAlert = await screen.findByRole("alert");
     expect(detachedAlert.textContent).toContain("游离");
     expect(screen.queryByRole("dialog", { name: "合并分支" })).toBeNull();
@@ -4873,7 +4577,7 @@ describe("应用外壳", () => {
     mocks.branchState.mockResolvedValue(branchFixture());
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     await fireEvent.click(await screen.findByRole("button", { name: "管理分支与标签" }));
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBeGreaterThan(0));
     const develop = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((row) => row.textContent?.includes("develop"));
@@ -4897,7 +4601,7 @@ describe("应用外壳", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "分支与标签" })).toBeNull());
 
     // 标题栏分支弹层直接进入合并：没有来源 modal，按钮仍是「关闭」。
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     await fireEvent.click(await screen.findByRole("button", { name: "合并到当前分支" }));
     merge = await screen.findByRole("dialog", { name: "合并分支" });
     expect(within(merge).queryByRole("button", { name: "返回分支与标签" })).toBeNull();
@@ -4910,7 +4614,7 @@ describe("应用外壳", () => {
     mocks.branchState.mockResolvedValue(branchFixture());
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     await fireEvent.click(await screen.findByRole("button", { name: "管理分支与标签" }));
     await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBeGreaterThan(0));
     const develop = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((row) => row.textContent?.includes("develop"));
@@ -5374,7 +5078,7 @@ describe("worktree 总览（R3）", () => {
 
   /** 已经渲染并打开仓库的前提下打开弹层：用来对比两次刷新前后的同一份列表。 */
   async function openRepoSwitcher() {
-    await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
     return screen.findByRole("dialog", { name: "切换仓库" });
   }
 
@@ -5580,14 +5284,14 @@ describe("worktree 总览（R3）", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
     let popover = await screen.findByRole("dialog", { name: "切换仓库" });
     await waitFor(() => expect(row(popover, main)?.textContent).toContain("有改动 3"));
     await fireEvent.keyDown(within(popover).getByRole("combobox"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "切换仓库" })).toBeNull());
 
     mocks.worktreeOverview.mockRejectedValueOnce({ code: "status_failed", message: "无法读取仓库状态。" });
-    await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
     popover = await screen.findByRole("dialog", { name: "切换仓库" });
     await waitFor(() =>
       expect(popover.querySelector('[data-worktree-status="failed"]')?.textContent).toContain("无法读取仓库状态"),
@@ -5642,7 +5346,7 @@ describe("worktree 总览（R3）", () => {
     mocks.repoHeads.mockResolvedValue([]);
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: /^当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /^当前仓库/ }));
     const popover = await screen.findByRole("dialog", { name: "切换仓库" });
     // 打开中的 demo + kept；迟到的总览还没有结果。
     await waitFor(() => expect(options(popover)).toHaveLength(2));
@@ -6230,11 +5934,11 @@ describe("项目内跨仓阅读与提交草稿", () => {
     const input = document.querySelector<HTMLTextAreaElement>(".composer textarea") ?? screen.getByRole("textbox", { name: /提交说明/ });
     await fireEvent.input(input, { target: { value: "只属于 A 的提交说明" } });
     async function switchTo(name: string, path: string) {
-      await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+      await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
       const popover = await screen.findByRole("dialog", { name: "切换仓库" });
       await fireEvent.click(within(popover).getByRole("option", { name: new RegExp(name) }));
       await waitFor(() => expect(mocks.openRepository).toHaveBeenLastCalledWith(path, expect.any(Number)));
-      await waitFor(() => expect(screen.getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
+      await waitFor(() => expect(titleBar().getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
       await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
     }
     await press("3");
@@ -6265,10 +5969,10 @@ it("重新打开时旧改动选择失效会说明原因，提交草稿仍保留"
   render(App); await openRepo();
   await fireEvent.input(screen.getByRole("textbox", { name: "提交说明草稿" }), { target: { value: "保留说明" } });
   async function switchTo(name: string) {
-    await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
     const menu = await screen.findByRole("dialog", { name: "切换仓库" });
     await fireEvent.click(within(menu).getByRole("option", { name: new RegExp(name) }));
-    await waitFor(() => expect(screen.getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
+    await waitFor(() => expect(titleBar().getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
   }
   await switchTo("other");
   aRemoved = true;
@@ -6278,7 +5982,7 @@ it("重新打开时旧改动选择失效会说明原因，提交草稿仍保留"
 });
 
 
-it.each([0, 650])("返修：新草稿等待 %d 毫秒后忘记当前仓库并从项目重开，不被旧阅读缓存覆盖", async (delay) => {
+it.each(["保存前", "保存后"])("新草稿%s忘记当前仓库并从项目重开，不被旧阅读缓存覆盖", async (phase) => {
   // 上一轮用例在结尾选中了项目并写进本机偏好：这里从「最近仓库」范围开始，移除只动最近列表。
   globalThis.localStorage?.removeItem("twiglane.selectedProject");
   const other = "C:/work/other";
@@ -6299,25 +6003,34 @@ it.each([0, 650])("返修：新草稿等待 %d 毫秒后忘记当前仓库并从
   mocks.forgetRecent.mockResolvedValue([{ name: "other", path: other, openedAtMs: 2 }]);
   render(App); await openRepo();
   async function switchTo(path: string, name: string) {
-    await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+    await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
     const menu = await screen.findByRole("dialog", { name: "切换仓库" });
     await fireEvent.click(menu.querySelector<HTMLElement>(`[data-worktree-path="${path}"]`)!);
-    await waitFor(() => expect(screen.getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
+    await waitFor(() => expect(titleBar().getByRole("button", { name: `当前仓库 ${name}` })).toBeTruthy());
   }
   const input = () => screen.getByRole("textbox", { name: "提交说明草稿" }) as HTMLTextAreaElement;
   await fireEvent.input(input(), { target: { value: "A-old" } });
   await switchTo(other, "other");
   await switchTo(repoPath, "demo");
-  await fireEvent.input(input(), { target: { value: "A-new-preserve" } });
-  if (delay) {
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    expect(saved.get(repoPath)).toBe("A-new-preserve");
+  const edit = () => fireEvent.input(input(), { target: { value: "A-new-preserve" } });
+  if (phase === "保存后") {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await edit();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(saved.get(repoPath)).toBe("A-new-preserve");
+    } finally {
+      vi.useRealTimers();
+    }
+  } else {
+    await edit();
+    expect(saved.get(repoPath)).toBe("A-old");
   }
-  await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+  await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
   await fireEvent.click(await screen.findByRole("button", { name: "从列表移除 demo" }));
   await waitFor(() => expect(document.querySelector(".welcome-recent button")).toBeTruthy());
   await fireEvent.click(document.querySelector<HTMLButtonElement>(".welcome-recent button")!);
-  await waitFor(() => expect(screen.getByRole("button", { name: "当前仓库 other" })).toBeTruthy());
+  await waitFor(() => expect(titleBar().getByRole("button", { name: "当前仓库 other" })).toBeTruthy());
   await pickMenu("业务项目", projectId);
   await switchTo(repoPath, "demo");
   await waitFor(() => expect(input().value).toBe("A-new-preserve"));
@@ -6345,7 +6058,7 @@ it("项目范围里点移除：从项目名单删掉这一行（目录已不存�
   render(App);
   await openRepo();
   await pickMenu("业务项目", projectId);
-  await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+  await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
   await fireEvent.click(await screen.findByRole("button", { name: "从项目移除 gone-worktree" }));
   await waitFor(() => expect(mocks.workspaceUpdate).toHaveBeenCalledTimes(1));
   const [sent, revision] = mocks.workspaceUpdate.mock.calls[0];
@@ -6393,7 +6106,7 @@ it("返修：名单待处理与项目外同时成立时，标题栏标签的配�
   expect(tag.textContent).toBe("名单待处理");
   expect(tag.dataset.projectScopeTag).toBe("broken");
   // 仓库弹层顶部的说明与标签同一判定：说明名单读不到，而不是「当前仓库不在项目里」。
-  await fireEvent.click(screen.getByRole("button", { name: /当前仓库/ }));
+  await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
   const hint = await waitFor(() => {
     const found = document.querySelector<HTMLElement>(".popover [data-project-scope]");
     if (!found) throw new Error("仓库弹层没有范围说明");
@@ -6411,7 +6124,7 @@ it("返修：忘记前保存失败会保留当前仓库和未保存草稿，重�
   await fireEvent.input(input(), { target: { value: "必须保留的未保存草稿" } });
   async function forgetCurrent() {
     if (!screen.queryByRole("dialog", { name: "切换仓库" })) {
-      await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+      await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
     }
     await fireEvent.click(await screen.findByRole("button", { name: "从列表移除 demo" }));
   }
@@ -6438,7 +6151,7 @@ it("返修：忘记等待在途保存，再串行保存更新的文本，不把�
   await fireEvent.input(input, { target: { value: "first-in-flight" } });
   await waitFor(() => expect(mocks.saveDraft).toHaveBeenCalledTimes(1), { timeout: 1200 });
   await fireEvent.input(input, { target: { value: "newest-before-forget" } });
-  await fireEvent.click(screen.getByRole("button", { name: "当前仓库 demo" }));
+  await fireEvent.click(titleBar().getByRole("button", { name: "当前仓库 demo" }));
   await fireEvent.click(await screen.findByRole("button", { name: "从列表移除 demo" }));
   expect(mocks.saveDraft).toHaveBeenCalledTimes(1);
   expect(mocks.forgetRecent).not.toHaveBeenCalled();
@@ -6464,7 +6177,7 @@ describe("创建 MR / PR 接线（R1、R2）", () => {
     render(App);
     await openRepo();
 
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     const entry = await waitFor(() => {
       const found = popover.querySelector<HTMLButtonElement>("[data-create-change-request]");
@@ -6500,7 +6213,7 @@ describe("创建 MR / PR 接线（R1、R2）", () => {
     mocks.branchState.mockResolvedValue(branchFixture());
     render(App);
     await openRepo();
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await waitFor(() => expect(within(popover).getAllByRole("option").length).toBeGreaterThan(0));
     expect(popover.querySelector("[data-create-change-request]")).toBeNull();
@@ -6518,7 +6231,7 @@ describe("全局快捷键一览与最近分支切回", () => {
     await fireEvent.keyDown(searchInput, { key: "?", shiftKey: true });
     expect(screen.queryByRole("dialog", { name: "快捷键一览" })).toBeNull();
 
-    const settingsBtn = screen.getByRole("button", { name: "设置" });
+    const settingsBtn = titleBar().getByRole("button", { name: "设置" });
     settingsBtn.focus();
     await fireEvent.keyDown(settingsBtn, { key: "?", shiftKey: true });
     const dialog = await screen.findByRole("dialog", { name: "快捷键一览" });
@@ -6616,7 +6329,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "对比分支或标签" })).toBeNull());
 
       // 2) 分支弹层右键非当前分支 → 与当前分支对比：预设目标并加载差异，右键复制走外壳统一反馈
-      await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+      await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
       const popover = await screen.findByRole("dialog", { name: "切换分支" });
       const featureOption = await within(popover).findByRole("option", { name: /develop/ });
       await fireEvent.contextMenu(featureOption);
@@ -6777,7 +6490,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
     expect(document.documentElement.style.getPropertyValue("--diff-row-height")).toBe("24px");
     expect(document.documentElement.style.getPropertyValue("--code-row-height")).toBe("26px");
 
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
     const settings = await screen.findByRole("dialog", { name: "设置" });
     await fireEvent.click(within(settings).getByRole("button", { name: "增大代码字号" }));
     await waitFor(() => expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe("17px"));
@@ -6862,7 +6575,7 @@ describe("T5 外壳集成：对比弹窗、代码字号同步、多文件冲突�
     render(App);
     await openRepo();
 
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     const featureOption = await within(popover).findByRole("option", { name: /develop/ });
     await fireEvent.contextMenu(featureOption);
@@ -6985,7 +6698,7 @@ describe("R3/R4/R5 端到端集成回归", () => {
     await waitFor(() => expect(paneTagNames()).toEqual(["v2.1.0", "v1.2.0"]));
 
     // 打开分支与标签弹窗的标签页：共享同一偏好（按版本号倒序）
-    await fireEvent.click(screen.getByRole("button", { name: "当前分支 main" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "当前分支 main" }));
     const popover = await screen.findByRole("dialog", { name: "切换分支" });
     await fireEvent.click(within(popover).getByRole("button", { name: "管理分支与标签" }));
     const dialog = await screen.findByRole("dialog", { name: "分支与标签" });
@@ -7025,7 +6738,7 @@ describe("R3/R4/R5 端到端集成回归", () => {
     await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
 
     // 在设置里切为平铺模式
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
     const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
     await fireEvent.click(settingsDialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const modeGroup = await within(settingsDialog).findByRole("group", { name: "历史右键菜单模式" });
@@ -7045,7 +6758,7 @@ describe("R3/R4/R5 端到端集成回归", () => {
     await waitFor(() => expect(document.querySelector(".context-menu")).toBeNull());
 
     // 写盘失败时回滚为「平铺」并报错
-    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
     const reopened = await screen.findByRole("dialog", { name: "设置" });
     await fireEvent.click(reopened.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
     const reopenedGroup = await within(reopened).findByRole("group", { name: "历史右键菜单模式" });

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /* ------------------------------------------------------------------ *
@@ -87,8 +87,12 @@ async function openSettings() {
   await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="remote"]')!);
 }
 
+function sshSection() {
+  return within(document.querySelector<HTMLElement>('[data-settings-section="remote"]')!);
+}
+
 async function sshToggle() {
-  return (await screen.findByRole("checkbox", { name: "启用远程 SSH" })) as HTMLInputElement;
+  return (await sshSection().findByRole("checkbox", { name: "启用远程 SSH" })) as HTMLInputElement;
 }
 
 function deferred<T = void>() {
@@ -132,24 +136,13 @@ afterEach(() => {
 });
 
 describe("远程 SSH 总开关", () => {
-  it("新安装与旧响应都读成关闭，加载时不写回", async () => {
-    await openSettings();
-    const toggle = await sshToggle();
-    expect(toggle.checked).toBe(false);
-    expect(mocks.setRemoteSshEnabled).not.toHaveBeenCalled();
-  });
-
-  it("已保存开启时显示开启", async () => {
-    mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
-    await openSettings();
-    expect((await sshToggle()).checked).toBe(true);
-  });
-
-  it("写回成功后才显示开启", async () => {
+  it("新安装默认关闭，加载时不写回，写回成功后才显示开启", async () => {
     const pending = deferred();
     mocks.setRemoteSshEnabled.mockReturnValue(pending.promise);
     await openSettings();
     const toggle = await sshToggle();
+    expect(toggle.checked).toBe(false);
+    expect(mocks.setRemoteSshEnabled).not.toHaveBeenCalled();
     await fireEvent.click(toggle);
     expect(mocks.setRemoteSshEnabled).toHaveBeenCalledWith(true);
     expect(toggle.checked).toBe(false);
@@ -176,7 +169,7 @@ describe("远程 SSH 总开关", () => {
   it("关闭时不能测试连接，主机列表仍然可见", async () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: false, targets: [host] });
     await openSettings();
-    const button = await screen.findByRole("button", { name: "测试连接" });
+    const button = await sshSection().findByRole("button", { name: "测试连接" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
     expect(document.querySelector('[data-ssh-target="host-a"]')?.textContent ?? "").toContain("构建机");
   });
@@ -186,11 +179,11 @@ describe("主机增删改与密码", () => {
   it("添加主机按 camelCase 提交，成功后才关掉草稿", async () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [] });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "添加主机" }));
-    await fireEvent.input(screen.getByLabelText("显示名"), { target: { value: "新主机" } });
-    await fireEvent.input(screen.getByLabelText("主机"), { target: { value: "new.example.com" } });
-    await fireEvent.input(screen.getByLabelText("用户名"), { target: { value: "ops" } });
-    await fireEvent.click(screen.getByRole("button", { name: "保存主机" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "添加主机" }));
+    await fireEvent.input(sshSection().getByLabelText("显示名"), { target: { value: "新主机" } });
+    await fireEvent.input(sshSection().getByLabelText("主机"), { target: { value: "new.example.com" } });
+    await fireEvent.input(sshSection().getByLabelText("用户名"), { target: { value: "ops" } });
+    await fireEvent.click(sshSection().getByRole("button", { name: "保存主机" }));
 
     await waitFor(() => expect(mocks.saveRemoteSshTarget).toHaveBeenCalledTimes(1));
     const submitted = mocks.saveRemoteSshTarget.mock.calls[0][0] as Record<string, unknown>;
@@ -201,7 +194,7 @@ describe("主机增删改与密码", () => {
     expect(submitted.enabled).toBe(true);
     // 修订由存储推进，前端不提交。
     expect(submitted.revision).toBeUndefined();
-    await waitFor(() => expect(screen.getByText("新主机")).toBeTruthy());
+    await waitFor(() => expect(sshSection().getByText("新主机")).toBeTruthy());
   });
 
   it("保存失败保留草稿，字段不丢", async () => {
@@ -211,29 +204,29 @@ describe("主机增删改与密码", () => {
       message: "主机记录无效：请填写主机、用户名与 1-65535 之间的端口。",
     });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "添加主机" }));
-    await fireEvent.input(screen.getByLabelText("显示名"), { target: { value: "草稿机" } });
-    await fireEvent.input(screen.getByLabelText("主机"), { target: { value: "draft.example.com" } });
-    await fireEvent.click(screen.getByRole("button", { name: "保存主机" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "添加主机" }));
+    await fireEvent.input(sshSection().getByLabelText("显示名"), { target: { value: "草稿机" } });
+    await fireEvent.input(sshSection().getByLabelText("主机"), { target: { value: "draft.example.com" } });
+    await fireEvent.click(sshSection().getByRole("button", { name: "保存主机" }));
 
     await waitFor(() =>
       expect(document.querySelector('[data-ssh-message="error"]')?.textContent ?? "").toContain(
         "主机记录无效",
       ),
     );
-    expect((screen.getByLabelText("显示名") as HTMLInputElement).value).toBe("草稿机");
-    expect((screen.getByLabelText("主机") as HTMLInputElement).value).toBe("draft.example.com");
+    expect((sshSection().getByLabelText("显示名") as HTMLInputElement).value).toBe("草稿机");
+    expect((sshSection().getByLabelText("主机") as HTMLInputElement).value).toBe("draft.example.com");
   });
 
   it("密码只经专用命令写入，列表仍只显示是否有密码", async () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "编辑" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "编辑" }));
     // 「认证方式」已改用 SelectMenu（原生 select 统一改 SelectMenu）：展开后点选「密码」。
-    await fireEvent.click(screen.getByRole("button", { name: "认证方式" }));
+    await fireEvent.click(sshSection().getByRole("button", { name: "认证方式" }));
     await fireEvent.click(await screen.findByRole("option", { name: "密码" }));
-    await fireEvent.input(screen.getByLabelText("SSH 密码"), { target: { value: "hunter2" } });
-    await fireEvent.click(screen.getByRole("button", { name: "保存密码" }));
+    await fireEvent.input(sshSection().getByLabelText("SSH 密码"), { target: { value: "hunter2" } });
+    await fireEvent.click(sshSection().getByRole("button", { name: "保存密码" }));
 
     await waitFor(() =>
       expect(mocks.setRemoteSshPassword).toHaveBeenCalledWith("host-a", "hunter2"),
@@ -250,7 +243,8 @@ describe("主机增删改与密码", () => {
   it("逐台启停走同一条保存命令", async () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "停用" }));
+    expect((await sshToggle()).checked).toBe(true);
+    await fireEvent.click(await sshSection().findByRole("button", { name: "停用" }));
     await waitFor(() => expect(mocks.saveRemoteSshTarget).toHaveBeenCalledTimes(1));
     const submitted = mocks.saveRemoteSshTarget.mock.calls[0][0] as Record<string, unknown>;
     expect(submitted.id).toBe("host-a");
@@ -264,14 +258,14 @@ describe("连接测试与远端组件", () => {
     const pending = deferred();
     mocks.testRemoteSsh.mockReturnValue(pending.promise);
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "测试连接" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "测试连接" }));
 
     await waitFor(() => expect(mocks.testRemoteSsh).toHaveBeenCalledTimes(1));
     const requestId = mocks.testRemoteSsh.mock.calls[0][0] as string;
     expect(requestId.length).toBeGreaterThan(8);
     expect(mocks.testRemoteSsh.mock.calls[0][1]).toBe("host-a");
 
-    await fireEvent.click(await screen.findByRole("button", { name: "取消测试" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "取消测试" }));
     expect(mocks.cancelRemoteSsh).toHaveBeenCalledWith(requestId);
 
     pending.reject({ code: "remote_cancelled", message: "连接测试已取消。" });
@@ -293,7 +287,7 @@ describe("连接测试与远端组件", () => {
     await openSettings();
 
     const testButtons = async () =>
-      (await screen.findAllByRole("button", { name: "测试连接" })) as HTMLButtonElement[];
+      (await sshSection().findAllByRole("button", { name: "测试连接" })) as HTMLButtonElement[];
     await fireEvent.click((await testButtons())[0]);
     await waitFor(() => expect(mocks.testRemoteSsh).toHaveBeenCalledTimes(1));
     const staleRequestId = mocks.testRemoteSsh.mock.calls[0][0] as string;
@@ -375,13 +369,13 @@ describe("连接测试与远端组件", () => {
       hops: [],
     });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "测试连接" }));
+    await fireEvent.click(await sshSection().findByRole("button", { name: "测试连接" }));
     await waitFor(() =>
       expect(document.querySelector('[data-ssh-test="ok"]')?.textContent ?? "").toContain(
         "可复用",
       ),
     );
-    expect(screen.queryByRole("button", { name: "安装远端组件" })).toBeNull();
+    expect(sshSection().queryByRole("button", { name: "安装远端组件" })).toBeNull();
     expect(mocks.installRemoteSshAgent).not.toHaveBeenCalled();
   });
 
@@ -404,8 +398,8 @@ describe("连接测试与远端组件", () => {
       hops: [],
     });
     await openSettings();
-    await fireEvent.click(await screen.findByRole("button", { name: "测试连接" }));
-    const install = await screen.findByRole("button", { name: "安装远端组件" });
+    await fireEvent.click(await sshSection().findByRole("button", { name: "测试连接" }));
+    const install = await sshSection().findByRole("button", { name: "安装远端组件" });
     expect(install).toBeTruthy();
   });
 });

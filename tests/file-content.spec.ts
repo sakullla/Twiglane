@@ -199,6 +199,16 @@ function lineText(container: HTMLElement, line: number): Text {
   return walker.nextNode() as Text;
 }
 
+async function scrollAndSave(scroller: HTMLElement) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await fireEvent.scroll(scroller);
+    await vi.advanceTimersByTimeAsync(120);
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe("代码页", () => {
   it("显示面包屑、Git 状态、语言、大小与行号", async () => {
     repositoryFileContent.mockResolvedValue(text());
@@ -831,9 +841,7 @@ describe("Markdown 阅读接入", () => {
     await fireEvent.click(screen.getByRole("button", { name: "查看这个 Markdown 的源码" }));
     const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
     scroller.scrollTop = 220;
-    await fireEvent.scroll(scroller);
-    // 位置写入按短延迟合并，先等它落地。
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await scrollAndSave(scroller);
 
     await fireEvent.click(screen.getByRole("button", { name: "预览这个 Markdown 文档" }));
     await screen.findByRole("heading", { name: "标题" });
@@ -907,9 +915,7 @@ describe("Markdown 阅读接入", () => {
       await waitFor(() => expect(view.container.querySelector(".file-code [data-file-line]")).toBeTruthy());
       const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
       scroller.scrollTop = 400;
-      await fireEvent.scroll(scroller);
-      // 等位置写入落地，再切到别的文件。
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await scrollAndSave(scroller);
 
       await view.rerender(props({ path: "src/App.ts", contentVersion: "v2" }) as never);
       await screen.findByText("const other = true;");
@@ -947,11 +953,16 @@ describe("Markdown 阅读接入", () => {
       await fireEvent.click(screen.getByRole("button", { name: "查看这个 Markdown 的源码" }));
       const scroller = view.container.querySelector<HTMLDivElement>(".file-code")!;
       scroller.scrollTop = 400;
-      await fireEvent.scroll(scroller);
-      // 定时器还没触发就切到另一个 Markdown 文件：这次写入属于上一个文件。
-      await view.rerender(props({ path: "docs/b.md", contentVersion: "v1" }) as never);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await fireEvent.scroll(scroller);
+        // 在保存定时器触发前切到 B，旧位置只能写回 A。
+        await view.rerender(props({ path: "docs/b.md", contentVersion: "v1" }) as never);
+        await vi.advanceTimersByTimeAsync(120);
+      } finally {
+        vi.useRealTimers();
+      }
       expect(await screen.findByRole("heading", { name: "标题 B" })).toBeTruthy();
-      await new Promise((resolve) => setTimeout(resolve, 200));
 
       // 回到 B 时仍按它自己保存的预览模式进入，而不是被旧写入改成源码。
       await view.rerender(props({ path: "docs/a.md", contentVersion: "v1" }) as never);

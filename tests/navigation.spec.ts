@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { emptyTrail, leavePoint, travel } from "../src/lib/navigation";
 import { syncAdvice } from "../src/lib/sync-feedback";

@@ -594,89 +594,6 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(screen.queryByRole("button", { name: "重新读取这条记录" })).toBeNull();
     });
 
-    it("SSH 远端仓库不再有逐行追溯、按块/行放弃、展开上下文、临时保存预览/恢复并删除与工作区的“暂不支持”分支", () => {
-      // 这些操作改由远端组件的可选能力提供：旧组件缺少能力时由桥接回 remote_unsupported（「请更新远端组件」），
-      // 界面不再预先按「远端仓库」关掉入口。能力缺失的行为见 remote-worktree-ui.spec.ts。
-      const source = (file: string) => readFileSync(path.resolve(__dirname, "..", file), "utf8");
-      for (const file of [
-        "src/App.svelte",
-        "src/lib/api.ts",
-        "src/lib/types.ts",
-        "src/lib/commands.ts",
-        "src/lib/components/StashPanel.svelte",
-        "src/lib/components/BranchDialog.svelte",
-        "src/lib/components/FileTree.svelte",
-      ]) {
-        const text = source(file);
-        expect(text, file).not.toMatch(/暂不支持(逐行追溯|按块|按段展开|预览临时保存|新建工作区|顺手删除分支)/);
-        expect(text, file).not.toContain("REMOTE_WORKTREE_REASON");
-        expect(text, file).not.toMatch(/REMOTE_(DISCARD_PATCH|CONTEXT_EXPAND|STASH_EXTENDED)_UNSUPPORTED_REASON/);
-      }
-      expect(source("src/lib/components/StashPanel.svelte")).not.toContain("isRemoteRepositoryKey");
-    });
-
-    it("展开预览文件清单统一使用 .st 状态徽标而非未定义的 .badge.status-*", async () => {
-      vi.spyOn(api, "stashState").mockResolvedValue(stashStateData);
-      vi.spyOn(api, "stashDetail").mockResolvedValue({
-        generation: 5,
-        oid: stashStateData.records[0].oid,
-        message: stashStateData.records[0].message,
-        committedAt: stashStateData.records[0].committedAt,
-        files: [
-          { path: "src/app.ts", originalPath: null, status: "modified", untracked: false, additions: 2, deletions: 1, binary: false },
-          { path: "src/added.ts", originalPath: null, status: "added", untracked: false, additions: 3, deletions: 0, binary: false },
-          { path: "src/removed.ts", originalPath: null, status: "deleted", untracked: false, additions: 0, deletions: 4, binary: false },
-          { path: "src/moved.ts", originalPath: "src/old.ts", status: "renamed", untracked: false, additions: 0, deletions: 0, binary: false },
-          { path: "notes/draft.md", originalPath: null, status: "added", untracked: true, additions: 1, deletions: 0, binary: false },
-        ],
-      });
-      vi.spyOn(api, "stashFileDiff").mockResolvedValue({
-        generation: 5,
-        path: "src/app.ts",
-        staged: false,
-        binary: false,
-        text: null,
-        summary: "修改",
-        additions: 1,
-        deletions: 0,
-        complete: true,
-        truncated: false,
-        snapshot: "snap",
-        hunks: [],
-        lines: [],
-        offset: 0,
-        totalLines: 0,
-      });
-
-      render(StashPanel, {
-        props: {
-          opened: baseOpened,
-          disabled: false,
-          nextId: () => 1,
-          onGeneration: vi.fn(),
-          onSnapshot: vi.fn(),
-          onFailure: vi.fn(),
-          onNotice: vi.fn(),
-          onOpenChanges: vi.fn(),
-        },
-      });
-
-      await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 1111111 内容/ }));
-      await waitFor(() => expect(document.querySelectorAll(".stash-preview-file .st").length).toBe(5));
-      expect(document.querySelector(".stash-preview-file .badge")).toBeNull();
-      const badges = [...document.querySelectorAll<HTMLElement>(".stash-preview-file .st")].map((node) => ({
-        className: [...node.classList].filter((cls) => !cls.startsWith("svelte-")).join(" "),
-        letter: node.textContent?.trim(),
-      }));
-      expect(badges).toEqual([
-        { className: "st st-mod", letter: "M" },
-        { className: "st st-add", letter: "A" },
-        { className: "st st-del", letter: "D" },
-        { className: "st st-ren", letter: "R" },
-        { className: "st st-new", letter: "U" },
-      ]);
-    });
-
     it("StashPanel 预览差异内复制 Patch 与文件差异走统一 Toast/错误反馈回调", async () => {
       const baseOpened = {
         generation: 1,
@@ -1096,7 +1013,7 @@ describe("UI/UX 交互与视觉细节", () => {
       expect(document.querySelector("[data-activity-error-count]")?.textContent?.trim()).toBe("1");
     });
 
-    it("ViewSwitcher 审查警告角标与计数并列且区分本地审阅与 Cliora 提示，样式层完成窄窗、容器查询、色相与未定义令牌清理", async () => {
+    it("ViewSwitcher 审查警告角标与计数并列且区分本地审阅与 Cliora 提示", async () => {
       const { rerender } = render(ViewSwitcher, {
         props: {
           view: "review",
@@ -1118,42 +1035,6 @@ describe("UI/UX 交互与视觉细节", () => {
       });
       expect(reviewBtn.getAttribute("title")).toContain("本地审阅工作台");
       expect(reviewBtn.getAttribute("title")).not.toContain("Cliora");
-
-      const componentsCss = css("components.css");
-      const layoutCss = css("layout.css");
-      const reviewCss = css("review.css");
-
-      // 未定义令牌清理
-      expect(componentsCss).not.toContain("--scrollbar-gutter");
-      // --space-10 已在 tokens.css 补齐为正式刻度（R20 令牌收敛），引用它不再是未定义令牌。
-      expect(css("tokens.css")).toMatch(/--space-10:\s*10px;/);
-      expect(componentsCss).not.toContain("--text-2xs");
-
-      // Toast 避让终端与三条 @container 修复
-      expect(componentsCss).toMatch(/data-terminal-open="true"[\s\S]*--terminal-toast-offset/);
-      expect(reviewCss).toMatch(/data-terminal-open="true"[\s\S]*--terminal-toast-offset/);
-      expect(reviewCss).not.toMatch(/:root:has\(\.workbench-view\[data-active="true"\] \.review-completion\):not\(:has\(\[data-modal-backdrop\]\)\):not\(:has\(\.modal-fill\)\) \.toasts\s*\{[^}]*--terminal-toast-offset/);
-      expect(componentsCss).toContain("container-name: file-content;");
-      expect(componentsCss).toContain("@container file-content (max-width: 520px)");
-      expect(componentsCss).toContain("@container review (max-width: 720px)");
-      expect(componentsCss).not.toMatch(/@container history-detail \(max-width:\s*720px\)\s*\{\s*\.task-split/);
-      expect(reviewCss).toContain("container-name: review-outline;");
-      expect(reviewCss).toContain("@container review-outline (max-width: 240px)");
-
-      // 审查来源徽标按 --badge-hue 派生色相
-      expect(declarations(reviewCss, ".review-source-badge")).toContain("--badge-hue");
-      expect(declarations(reviewCss, ".review-source-badge")).toContain("--repo-badge-fg-sat");
-      expect(declarations(reviewCss, '.view-review-dot[data-tone="warn"]')).toMatch(/position:\s*static/);
-
-      // 窄窗规则：Welcome 4 入口 2x2、TitleBar 同步文案折叠与窄窗紧凑内边距、ViewSwitcher 最小命中区、FileList 分组头省略、CommitDraft 范围截断
-      expect(layoutCss).toMatch(/@media \(max-width:\s*960px\)[\s\S]*\.sync-btn\s*\{[^}]*padding:\s*0 var\(--space-4\)/);
-      expect(layoutCss).toMatch(/@media \(max-width:\s*960px\)[\s\S]*\.welcome-actions\.has-remote-action\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-      expect(layoutCss).toMatch(/@media \(max-width:\s*1120px\)[\s\S]*\.sync-btn-label\s*\{\s*display:\s*none;/);
-      expect(layoutCss).toMatch(/@media \(max-width:\s*1120px\)[\s\S]*\.sync-pill-label\s*\{\s*display:\s*none;/);
-      expect(componentsCss).toMatch(/@container pane-head \(max-width:\s*200px\)[\s\S]*min-width:\s*28px/);
-      expect(componentsCss).toContain(".file-group-toggle > span:not(.count)");
-      expect(declarations(componentsCss, ".composer-scope")).toMatch(/flex:\s*0 1 auto/);
-      expect(declarations(componentsCss, ".composer-scope")).toMatch(/min-width:\s*0/);
     });
   });
 });

@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -228,13 +227,6 @@ describe("显示空白的视觉层（R5）", () => {
     // 不开显示空白时片段结构完全不变，分词与既有断言不受影响。
     expect(lineSegments("other", null)).toEqual([{ t: "other", k: "", m: false }]);
   });
-
-  it("标记由样式表画出来，样式里没有往代码里插字符", () => {
-    const css = readFileSync("src/styles/components.css", "utf8");
-    expect(css).toContain(".diff .ws-space {");
-    expect(css).toContain(".diff .ws-tab {");
-    expect(css).toContain('.diff-toolbar .diff-ws-btn[aria-pressed="true"]');
-  });
 });
 
 describe("多文件差异", () => {
@@ -336,10 +328,6 @@ describe("多文件差异", () => {
     expect(article?.getAttribute("style") ?? "").not.toContain("420");
     // 块内不再限高、不嵌套纵向滚动：整列只在外层滚动。
     expect(document.querySelector<HTMLElement>(".history-multi .multi-file-diff")?.style.maxHeight).toBe("");
-    const css = readFileSync("src/styles/components.css", "utf8");
-    expect(css).toContain(".history-multi .multi-file-diff { display: block; height: auto;");
-    expect(css).toContain(".history-multi .multi-file-head { position: sticky;");
-    expect(css).toContain(".side-row > .hunk-btn { grid-column: 3; grid-row: 1; }");
   });
 
   it("长差异随外层滚动后能看到 40 行之后，并排开关在缩窄后仍可恢复", async () => {

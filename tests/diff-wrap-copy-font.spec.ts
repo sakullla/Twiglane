@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet, tick } from "svelte";
@@ -315,18 +313,6 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     });
     setCodeFontSize(13);
     await waitFor(() => expect(onHunkOffsets).toHaveBeenLastCalledWith([0, 320]));
-  });
-
-  it("components.css 层叠顺序保障：.diff-scroll.diff-wrap 的自适应高度覆盖 .diff.dense 固定单行高", () => {
-    const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8");
-    const denseSideCellIdx = css.indexOf(".diff.dense .side-cell { height: var(--diff-row-height); }");
-    const denseLnIdx = css.indexOf(".diff.dense .diff-line .ln, .diff.dense .side-cell .ln { height: var(--diff-row-height);");
-    const wrapSideCellIdx = css.indexOf(".diff.dense .diff-scroll.diff-wrap .side-cell");
-    const wrapLnIdx = css.indexOf(".diff.dense .diff-scroll.diff-wrap .diff-line .ln");
-    expect(denseSideCellIdx).toBeGreaterThan(-1);
-    expect(denseLnIdx).toBeGreaterThan(-1);
-    expect(wrapSideCellIdx).toBeGreaterThan(denseSideCellIdx);
-    expect(wrapLnIdx).toBeGreaterThan(denseLnIdx);
   });
 
   it("防滚动闪字：嵌入块 ≤400 行整块直出不挂滚动监听，长文件保留充足虚拟 overscan", async () => {

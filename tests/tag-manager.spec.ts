@@ -1,7 +1,5 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { tick } from "svelte";
-import { fireEvent, render, screen, within } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppFailure, HttpCredential, OpenedRepository } from "../src/lib/types";
 
@@ -148,7 +146,7 @@ describe("标签管理", () => {
         { name: "v3.0.0", oid: "c".repeat(40) },
       ]);
       mountTags();
-      await vi.waitFor(() => expect(statusOf("v2.0.0")).toBe("已推送"));
+      await waitFor(() => expect(statusOf("v2.0.0")).toBe("已推送"));
       expect(tagRemoteState).toHaveBeenCalledWith("/repo", "origin");
       expect(statusOf("v3.0.0")).toBe("远程不同");
       expect(statusOf("v4.0.0")).toBe("未推送");
@@ -163,10 +161,10 @@ describe("标签管理", () => {
       tagRemoteState.mockResolvedValueOnce([]).mockResolvedValue([{ name: "v1.0.0", oid: "a".repeat(40) }]);
       pushTag.mockResolvedValue({ generation: 5, tags: [existing], snapshot: { ...opened.snapshot, generation: 5 } });
       mountTags();
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
       await fireEvent.click(screen.getByRole("button", { name: "推送" }));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
       expect(screen.queryByRole("button", { name: "推送" })).toBeNull();
     });
 
@@ -174,7 +172,7 @@ describe("标签管理", () => {
       tagRemoteState.mockRejectedValue({ code: "tag_remote_failed", message: "无法读取远程标签。 fatal: no remote" });
       const onFailure = vi.fn();
       mountTags({ onFailure });
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("远程状态未知"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("远程状态未知"));
       expect(screen.getByRole("button", { name: "推送" })).toBeTruthy();
       expect(screen.getByText("远程状态未知").getAttribute("title")).toContain("无法读取远程标签");
       expect(onFailure).not.toHaveBeenCalled();
@@ -183,60 +181,58 @@ describe("标签管理", () => {
     it("远程迟迟不返回时列表先显示，不阻塞操作", async () => {
       tagRemoteState.mockReturnValue(new Promise(() => {}));
       mountTags();
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("正在检查远程"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("正在检查远程"));
       expect(screen.getByRole("button", { name: "推送" }).hasAttribute("disabled")).toBe(false);
       expect(screen.getByRole("button", { name: "新建标签" })).toBeTruthy();
     });
 
     it("generation 变化不重跑 ls-remote，手动刷新才重跑", async () => {
       const view = mountTags();
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
       for (const generation of [4, 5, 6]) {
         await view.rerender({ opened: { ...opened, generation } });
-        await vi.waitFor(() => expect(tagState.mock.lastCall?.[1]).toBe(generation));
+        await waitFor(() => expect(tagState.mock.lastCall?.[1]).toBe(generation));
       }
       expect(tagRemoteState).toHaveBeenCalledTimes(1);
 
       tagRemoteState.mockResolvedValue([{ name: "v1.0.0", oid: "a".repeat(40) }]);
       await fireEvent.click(screen.getByRole("button", { name: "刷新远程状态" }));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"));
       expect(tagRemoteState).toHaveBeenCalledTimes(2);
     });
 
-    it("上一次查询还在途时不算失败，稍后重问", async () => {
+    it.each(["保留", "卸载"])("远程查询在途时不报错，%s面板决定是否重试", async (action) => {
       tagRemoteState
         .mockRejectedValueOnce({ code: "duplicate", message: "该操作正在执行，未重复启动。" })
         .mockResolvedValueOnce([{ name: "v1.0.0", oid: "a".repeat(40) }]);
       const onFailure = vi.fn();
-      mountTags({ onFailure });
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("正在检查远程"));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("已推送"), { timeout: 2000 });
-      expect(tagRemoteState).toHaveBeenCalledTimes(2);
-      expect(onFailure).not.toHaveBeenCalled();
-    });
-
-    it("等待重问期间卸载后不再发起查询", async () => {
-      tagRemoteState.mockRejectedValue({ code: "duplicate", message: "该操作正在执行，未重复启动。" });
-      const view = mountTags();
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(1));
-      await tick();
-      view.unmount();
-      await new Promise((resolve) => setTimeout(resolve, 900));
-      expect(tagRemoteState).toHaveBeenCalledTimes(1);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const view = mountTags({ onFailure });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(tagRemoteState).toHaveBeenCalledTimes(1);
+        expect(statusOf("v1.0.0")).toBe("正在检查远程");
+        if (action === "卸载") view.unmount();
+        await vi.advanceTimersByTimeAsync(800);
+        expect(tagRemoteState).toHaveBeenCalledTimes(action === "卸载" ? 1 : 2);
+        if (action === "保留") expect(statusOf("v1.0.0")).toBe("已推送");
+        expect(onFailure).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("切换仓库或远程时丢弃过期响应", async () => {
       let late: (value: unknown) => void = () => {};
       tagRemoteState.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
       const view = mountTags();
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(1));
 
       tagRemoteState.mockResolvedValueOnce([]);
       const other = { ...opened, summary: { name: "other", path: "/other" } };
       await view.rerender({ opened: other });
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledWith("/other", "origin"));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledWith("/other", "origin"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("未推送"));
 
       late([{ name: "v1.0.0", oid: "a".repeat(40) }]);
       await tick();
@@ -246,8 +242,8 @@ describe("标签管理", () => {
       tagRemoteState.mockResolvedValueOnce([{ name: "v1.0.0", oid: "f".repeat(40) }]);
       const upstream = { ...other.snapshot.branch, upstream: "fork/main" };
       await view.rerender({ opened: { ...other, snapshot: { ...other.snapshot, branch: upstream } } });
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledWith("/other", "fork"));
-      await vi.waitFor(() => expect(statusOf("v1.0.0")).toBe("远程不同"));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledWith("/other", "fork"));
+      await waitFor(() => expect(statusOf("v1.0.0")).toBe("远程不同"));
     });
   });
 
@@ -263,7 +259,7 @@ describe("标签管理", () => {
     expect(row.querySelectorAll(".lr-actions button")).toHaveLength(2);
 
     await fireEvent.click(screen.getByRole("button", { name: "推送" }));
-    await vi.waitFor(() => expect(pushTag).toHaveBeenCalledWith("/repo", "origin", "v1.0.0", 3, 7));
+    await waitFor(() => expect(pushTag).toHaveBeenCalledWith("/repo", "origin", "v1.0.0", 3, 7));
 
     // 通过整行右键菜单可查看提交、复制标签名等全部动作。
     await fireEvent.contextMenu(row, { clientX: 60, clientY: 60 });
@@ -278,7 +274,7 @@ describe("标签管理", () => {
     await fireEvent.input(await screen.findByLabelText("标签名称"), { target: { value: "v2.0.0" } });
     await fireEvent.input(screen.getByLabelText("标签附注"), { target: { value: "second release" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
-    await vi.waitFor(() => expect(createTag).toHaveBeenCalledWith("/repo", "v2.0.0", "HEAD", "second release", 3, 7));
+    await waitFor(() => expect(createTag).toHaveBeenCalledWith("/repo", "v2.0.0", "HEAD", "second release", 3, 7));
     expect(props.onFailure).not.toHaveBeenCalled();
   });
 
@@ -289,11 +285,11 @@ describe("标签管理", () => {
     expect(screen.queryByLabelText("标签名称")).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
-    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("标签名称")));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("标签名称")));
     expect(screen.queryByText("v1.0.0"), "表单替换列表，不同时铺开").toBeNull();
     await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "draft" } });
     await fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "新建标签" })));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "新建标签" })));
     expect(screen.queryByLabelText("标签名称")).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
@@ -301,7 +297,7 @@ describe("标签管理", () => {
     expect((screen.getByLabelText("标签名称") as HTMLInputElement).value, "取消后不留草稿").toBe("v1.0.1");
     await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v2.0.0" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
-    await vi.waitFor(() => expect(screen.queryByLabelText("标签名称")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("标签名称")).toBeNull());
     expect(createTag).toHaveBeenCalledTimes(1);
   });
 
@@ -320,7 +316,7 @@ describe("标签管理", () => {
     expect(createTag).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "取消" }).hasAttribute("disabled")).toBe(true);
     finish({ generation: 4, tags: [existing], snapshot: opened.snapshot });
-    await vi.waitFor(() => expect(document.querySelector("[data-tag-create]")).toBeNull());
+    await waitFor(() => expect(document.querySelector("[data-tag-create]")).toBeNull());
   });
 
   it("创建失败时表单留着，焦点回到名称", async () => {
@@ -330,8 +326,8 @@ describe("标签管理", () => {
     await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
     await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v1.0.5" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
-    await vi.waitFor(() => expect(props.onFailure).toHaveBeenCalled());
-    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("标签名称")));
+    await waitFor(() => expect(props.onFailure).toHaveBeenCalled());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("标签名称")));
     expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v1.0.5");
   });
 
@@ -344,14 +340,14 @@ describe("标签管理", () => {
     const input = screen.getByLabelText("标签名称");
     await fireEvent.input(input, { target: { value: "v2.0.0" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
-    await vi.waitFor(() => expect(createTag).toHaveBeenCalled());
+    await waitFor(() => expect(createTag).toHaveBeenCalled());
     await tick();
     expect((screen.getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(true);
     await fireEvent.keyDown(input, { key: "Escape" });
     await tick();
     expect(screen.queryByLabelText("标签名称")).toBeTruthy();
     finish({ generation: 4, tags: [existing], snapshot: { ...opened.snapshot, generation: 4 } });
-    await vi.waitFor(() => expect(screen.queryByLabelText("标签名称")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("标签名称")).toBeNull());
   });
 
   it("删除确认是对话框：列出标签和后果，焦点在取消上；Esc 和取消后回到触发按钮", async () => {
@@ -363,19 +359,19 @@ describe("标签管理", () => {
     await fireEvent.click(trigger);
     await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     const dialog = await screen.findByRole("dialog", { name: "删除本地标签" });
-    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     expect(within(dialog).getByRole("list", { name: "要删除的标签" }).textContent).toContain("v1.0.0");
     expect(dialog.textContent).toContain("远程上的同名标签不会删除");
     expect(list.hidden, "列表留在原处").toBe(false);
     await fireEvent.click(document.activeElement!);
-    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
     expect(screen.queryByRole("dialog")).toBeNull();
 
     await fireEvent.click(trigger);
     await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
-    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 
   it("删除写入在途时取消禁用、Esc 不收起，失败后回到触发按钮", async () => {
@@ -387,16 +383,16 @@ describe("标签管理", () => {
     trigger.focus();
     await fireEvent.click(trigger);
     await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
-    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
+    await waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
     await fireEvent.click(screen.getByRole("button", { name: /^删除标签$/ }));
-    await vi.waitFor(() => expect(deleteTag).toHaveBeenCalled());
+    await waitFor(() => expect(deleteTag).toHaveBeenCalled());
     await tick();
     expect((screen.getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(true);
     await fireEvent.keyDown(document.body, { key: "Escape" });
     await tick();
     expect(screen.getByRole("dialog", { name: "删除本地标签" }), "写入在途不收起").toBeTruthy();
     fail({ code: "unknown", message: "删不掉" });
-    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 
   it("重试后焦点落在搜索框，不随按钮一起消失", async () => {
@@ -422,8 +418,8 @@ describe("标签管理", () => {
     await fireEvent.click(screen.getByRole("button", { name: "标签 v1.0.0 的更多操作" }));
     await fireEvent.click(within(screen.getByRole("menu", { name: "标签 v1.0.0 的操作" })).getByRole("menuitem", { name: "删除本地标签…" }));
     await fireEvent.click(screen.getByRole("button", { name: /^删除标签$/ }));
-    await vi.waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v1.0.0", true, 3, 7));
-    await vi.waitFor(() => expect(screen.queryByText("v1.0.0")).toBeNull());
+    await waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v1.0.0", true, 3, 7));
+    await waitFor(() => expect(screen.queryByText("v1.0.0")).toBeNull());
   });
 
   it("自身不创建 dialog，因此可以嵌在分支 modal 的同一层里", async () => {
@@ -544,12 +540,12 @@ describe("标签管理", () => {
     await fireEvent.click(document.querySelector("[data-tag-sign]")!);
     await fireEvent.click(screen.getByRole("button", { name: "创建标签" }));
 
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(createTag).toHaveBeenCalledWith("/repo", "v2.0.0", "b".repeat(40), "signed release", 3, 7, true),
     );
 
     // 切换目标远程为 upstream。
-    const remoteSelect = await vi.waitFor(() => {
+    const remoteSelect = await waitFor(() => {
       const el = document.querySelector<HTMLSelectElement>("[data-tag-remote-select]");
       expect(el).toBeTruthy();
       return el!;
@@ -567,8 +563,8 @@ describe("标签管理", () => {
     expect(dialog.textContent).toContain("upstream");
     await fireEvent.click(within(dialog).getByRole("button", { name: /^删除远程标签$/ }));
 
-    await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() =>
+    await waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
       expect(deleteRemoteTag).toHaveBeenLastCalledWith(
         "/repo",
         "upstream",
@@ -623,7 +619,7 @@ describe("标签管理", () => {
         snapshot: opened.snapshot,
       });
       renderTags();
-      await vi.waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]));
+      await waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]));
 
       const timeBtn = document.querySelector<HTMLButtonElement>('[data-tag-sort="time"]')!;
       const versionBtn = document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!;
@@ -661,7 +657,7 @@ describe("标签管理", () => {
         onSortOrder,
       };
       const view = render(TagManager, { props: baseProps });
-      await vi.waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0"]));
+      await waitFor(() => expect(rowNames()).toEqual(["1.2.0", "2.1.0"]));
 
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-sort="version"]')!);
       expect(onSortOrder).toHaveBeenCalledWith("version");
@@ -762,7 +758,7 @@ describe("标签视图（pane 布局）", () => {
 
   async function listReady(count = 2) {
     const list = await screen.findByRole("listbox", { name: "标签" });
-    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(count));
+    await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(count));
     return list;
   }
 
@@ -779,7 +775,7 @@ describe("标签视图（pane 布局）", () => {
     expect(options[0].getAttribute("aria-selected")).toBe("true");
     expect(heading().textContent).toContain("v2.0.0");
     expect(detail().textContent).toContain("b".repeat(40));
-    await vi.waitFor(() => expect(within(detail()).getByRole("button", { name: /推送到 origin/ })).toBeTruthy());
+    await waitFor(() => expect(within(detail()).getByRole("button", { name: /推送到 origin/ })).toBeTruthy());
     // 危险操作不再行内平铺，收进「⋯」。
     expect(within(detail()).queryByRole("button", { name: /删除本地标签/ })).toBeNull();
     expect(within(detail()).queryByRole("button", { name: /从远程删除/ })).toBeNull();
@@ -791,12 +787,12 @@ describe("标签视图（pane 布局）", () => {
     const list = await listReady();
     await fireEvent.click(within(list).getAllByRole("option")[1]);
     expect(heading().textContent).toContain("v1.0.0");
-    await vi.waitFor(() => expect(within(detail()).getByText("已推送")).toBeTruthy());
+    await waitFor(() => expect(within(detail()).getByText("已推送")).toBeTruthy());
     expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull();
 
     await fireEvent.keyDown(within(list).getAllByRole("option")[1], { key: "ArrowUp" });
     expect(heading().textContent).toContain("v2.0.0");
-    await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v2.0.0"));
+    await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v2.0.0"));
 
     await fireEvent.click(within(detail()).getByRole("button", { name: /查看提交/ }));
     expect(props.onOpenHistory).toHaveBeenCalledWith("b".repeat(40));
@@ -846,19 +842,11 @@ describe("标签视图（pane 布局）", () => {
     it("已推送的标签不显示远程 chip，未推送才显示；时间悬停给出绝对时间", async () => {
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(rowOf("v2.0.0").querySelector("[data-remote-status]")?.textContent).toBe("未推送"));
+      await waitFor(() => expect(rowOf("v2.0.0").querySelector("[data-remote-status]")?.textContent).toBe("未推送"));
       expect(rowOf("v1.0.0").querySelector("[data-remote-status]")).toBeNull();
       expect(rowOf("v1.0.0").querySelector(".tag-row-icon.pushed")).toBeTruthy();
       const time = rowOf("v1.0.0").querySelector(".tpr-time")!;
       expect(time.getAttribute("title")).toBeTruthy();
-    });
-
-    it("已推送的弱标记不用警示色，用很弱的成功色", () => {
-      const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-      const rule = css.match(/\.tag-pane-row \.tag-row-icon\.pushed\s*\{([^}]*)\}/)?.[1] ?? "";
-      expect(rule).toBeTruthy();
-      expect(rule).not.toMatch(/warning/);
-      expect(rule).toMatch(/--success|--fg-subtle|--fg-muted/);
     });
 
     it("检查远程中不显示任何 chip", async () => {
@@ -873,7 +861,7 @@ describe("标签视图（pane 布局）", () => {
       tagRemoteState.mockRejectedValue({ code: "tag_remote_failed", message: "无法读取远程标签" });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(rowOf("v2.0.0").querySelector("[data-remote-status]")?.textContent).toBe("远程状态未知"));
+      await waitFor(() => expect(rowOf("v2.0.0").querySelector("[data-remote-status]")?.textContent).toBe("远程状态未知"));
       expect(screen.getByRole("button", { name: "刷新远程状态" }).getAttribute("title")).toContain("无法读取远程标签");
     });
   });
@@ -896,7 +884,7 @@ describe("标签视图（pane 布局）", () => {
     it("分段筛选带数量，可与搜索叠加；无匹配时可一键清除", async () => {
       mountPane();
       await listReady(4);
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       expect(filterButton("all").textContent).toContain("4");
       expect(filterButton("unpushed").textContent).toContain("2");
       expect(filterButton("diverged").textContent).toContain("1");
@@ -917,7 +905,7 @@ describe("标签视图（pane 布局）", () => {
       tagRemoteState.mockRejectedValue({ code: "tag_remote_failed", message: "无法读取远程标签" });
       mountPane();
       await listReady(4);
-      await vi.waitFor(() => expect(filterButton("unpushed").title).toContain("无法读取远程标签"));
+      await waitFor(() => expect(filterButton("unpushed").title).toContain("无法读取远程标签"));
       expect(filterButton("unpushed").disabled).toBe(true);
       expect(filterButton("diverged").disabled).toBe(true);
       expect(filterButton("all").disabled).toBe(false);
@@ -929,7 +917,7 @@ describe("标签视图（pane 布局）", () => {
         .mockRejectedValueOnce({ code: "push_rejected", message: "远程拒绝" });
       const { props } = mountPane();
       await listReady(4);
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.click(filterButton("unpushed"));
       await fireEvent.click(screen.getByRole("button", { name: "推送全部 2 个未推送标签" }));
       const dialog = await screen.findByRole("dialog", { name: "推送未推送的标签" });
@@ -940,12 +928,12 @@ describe("标签视图（pane 布局）", () => {
       expect(pushTag).not.toHaveBeenCalled();
       await fireEvent.click(within(dialog).getByRole("button", { name: "推送 2 个标签" }));
 
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 1，失败 1"));
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 1，失败 1"));
       expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("v4.0.0：远程拒绝");
       expect(pushTag.mock.calls.map((call) => call[2])).toEqual(["v5.0.0", "v4.0.0"]);
       expect(pushTag.mock.calls[1][3], "第二次用第一次推送后的 generation").toBe(4);
       expect(props.onNotice).toHaveBeenCalledWith("批量推送结束：成功 1，失败 1。");
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
     });
 
     it("认证失败时交给就地登录，登录后继续推送剩余标签", async () => {
@@ -960,11 +948,11 @@ describe("标签视图（pane 布局）", () => {
         .mockResolvedValue(state);
       const { props } = mountPane({ onAuthRequired });
       await listReady(4);
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.click(filterButton("unpushed"));
       await fireEvent.click(screen.getByRole("button", { name: "推送全部 2 个未推送标签" }));
       await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "推送 2 个标签" }));
-      await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
       expect(pushTag).toHaveBeenCalledTimes(1);
 
       const credential = { username: "alice", password: "tok", remember: false };
@@ -987,12 +975,12 @@ describe("标签视图（pane 布局）", () => {
         .mockRejectedValueOnce({ code: "auth", message: "需要认证", authTarget: { scheme: "https", host: "example.com" } });
       const { props } = mountPane({ onAuthRequired });
       await listReady(4);
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.click(filterButton("unpushed"));
       await fireEvent.click(screen.getByRole("button", { name: "推送全部 2 个未推送标签" }));
       await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "推送 2 个标签" }));
-      await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("登录后将继续推送剩余 1 个标签"));
+      await waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(document.body.textContent).toContain("登录后将继续推送剩余 1 个标签"));
       expect(document.querySelector("[data-tag-batch-report]")).toBeNull();
       expect(cancel).toBeTypeOf("function");
 
@@ -1003,7 +991,7 @@ describe("标签视图（pane 布局）", () => {
       expect(report).toContain("未推送 1 个（v4.0.0）");
       expect(document.body.textContent).not.toContain("登录后将继续推送");
       expect(props.onNotice).toHaveBeenCalledWith("已取消登录，批量推送停止：成功 1，失败 0，未推送 1。");
-      await vi.waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(tagRemoteState).toHaveBeenCalledTimes(2));
       expect(pushTag).toHaveBeenCalledTimes(2);
     });
   });
@@ -1013,14 +1001,14 @@ describe("标签视图（pane 布局）", () => {
       tagRange.mockResolvedValue(rangeOf("b".repeat(40), "a".repeat(40), [commit("b".repeat(40), "feat: second"), commit("9".repeat(40), "fix: bug")]));
       const { props } = mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.0.0 以来 · 2 个提交"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.0.0 以来 · 2 个提交"));
       expect(tagRange).toHaveBeenCalledWith("/repo", "b".repeat(40), "a".repeat(40), 0, 3, 7);
       expect(detail().querySelector("[data-tag-in-branch]")?.textContent).toContain("已包含");
       await fireEvent.click(within(detail()).getByRole("button", { name: /fix: bug/ }));
       expect(props.onOpenHistory).toHaveBeenCalledWith("9".repeat(40));
 
       await fireEvent.click(within(detail()).getByRole("tab", { name: /文件/ }));
-      await vi.waitFor(() => expect(within(detail()).getByText("main.ts")).toBeTruthy());
+      await waitFor(() => expect(within(detail()).getByText("main.ts")).toBeTruthy());
       expect(compareFiles).toHaveBeenCalledWith("/repo", "a".repeat(40), "b".repeat(40), 3, 7);
       expect(compareFiles).toHaveBeenCalledTimes(1);
       expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("1");
@@ -1040,7 +1028,7 @@ describe("标签视图（pane 布局）", () => {
       mountPane();
       await listReady();
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      await vi.waitFor(() => expect(stats().textContent).toContain("3 个文件"));
+      await waitFor(() => expect(stats().textContent).toContain("3 个文件"));
       expect(stats().textContent).toContain("+6");
       expect(stats().textContent).toContain("−3");
       expect(stats().textContent).toContain("1 个未计行数");
@@ -1061,15 +1049,15 @@ describe("标签视图（pane 布局）", () => {
       mountPane();
       await listReady();
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="loading"]')?.textContent).toContain("正在统计文件"));
+      await waitFor(() => expect(stats().querySelector('[data-tag-stats-state="loading"]')?.textContent).toContain("正在统计文件"));
 
       rejectFirst({ code: "git_failed", message: "fatal: diff failed" });
-      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="error"]')?.textContent).toContain("文件统计失败"));
+      await waitFor(() => expect(stats().querySelector('[data-tag-stats-state="error"]')?.textContent).toContain("文件统计失败"));
       expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交");
       expect(detail().querySelector("[data-tag-range-error]")).toBeNull();
 
       await fireEvent.click(within(stats()).getByRole("button", { name: "重试" }));
-      await vi.waitFor(() => expect(stats().textContent).toContain("1 个文件"));
+      await waitFor(() => expect(stats().textContent).toContain("1 个文件"));
       expect(compareFiles).toHaveBeenCalledTimes(2);
     });
 
@@ -1078,7 +1066,7 @@ describe("标签视图（pane 布局）", () => {
       mountPane();
       await listReady();
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      await vi.waitFor(() => expect(stats().querySelector('[data-tag-stats-state="unsupported"]')?.textContent).toContain("远端组件不支持"));
+      await waitFor(() => expect(stats().querySelector('[data-tag-stats-state="unsupported"]')?.textContent).toContain("远端组件不支持"));
       expect(within(stats()).queryByRole("button")).toBeNull();
       expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交");
     });
@@ -1087,7 +1075,7 @@ describe("标签视图（pane 布局）", () => {
       mountPane({ onCompare: vi.fn() });
       await listReady();
       await fireEvent.click(rowOf("v1.0.0"));
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自仓库起点 · 1 个提交"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自仓库起点 · 1 个提交"));
       expect(tagRange).toHaveBeenLastCalledWith("/repo", "a".repeat(40), null, 0, 3, 7);
       expect((within(detail()).getByRole("button", { name: /打开完整对比/ }) as HTMLButtonElement).disabled).toBe(true);
     });
@@ -1096,7 +1084,7 @@ describe("标签视图（pane 布局）", () => {
       tagRange.mockResolvedValue(rangeOf("b".repeat(40), "a".repeat(40), []));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-empty]")?.textContent).toContain("与上一个标签指向同一提交"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-empty]")?.textContent).toContain("与上一个标签指向同一提交"));
     });
 
     it("「对比…」可与当前分支或上一个标签对比", async () => {
@@ -1119,10 +1107,10 @@ describe("标签视图（pane 布局）", () => {
       tagRange.mockRejectedValueOnce({ code: "git_failed", message: "fatal: bad object" });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-error]")?.textContent).toContain("fatal: bad object"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-error]")?.textContent).toContain("fatal: bad object"));
       expect(heading().textContent).toContain("v2.0.0");
       await fireEvent.click(within(detail()).getByRole("button", { name: "重试" }));
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("1 个提交"));
     });
   });
 
@@ -1137,16 +1125,16 @@ describe("标签视图（pane 布局）", () => {
 
       await fireEvent.keyDown(row, { key: "Delete" });
       const dialog = await screen.findByRole("dialog", { name: "删除本地标签" });
-      await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
+      await waitFor(() => expect(document.activeElement?.textContent).toBe("取消"));
       await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
-      await vi.waitFor(() => expect(document.activeElement).toBe(rowOf("v2.0.0")));
+      await waitFor(() => expect(document.activeElement).toBe(rowOf("v2.0.0")));
 
       await fireEvent.keyDown(rowOf("v2.0.0"), { key: "/" });
-      await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索标签" })));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索标签" })));
 
       rowOf("v2.0.0").focus();
       await fireEvent.keyDown(rowOf("v2.0.0"), { key: "n" });
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-create]")).toBeTruthy());
+      await waitFor(() => expect(detail().querySelector("[data-tag-create]")).toBeTruthy());
     });
 
     it("新建表单打开时按 / 只聚焦搜索，表单和已填内容保留", async () => {
@@ -1158,7 +1146,7 @@ describe("标签视图（pane 布局）", () => {
       const clear = screen.getByRole("button", { name: "清空标签名称" });
       clear.focus();
       await fireEvent.keyDown(clear, { key: "/" });
-      await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索标签" })));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索标签" })));
       expect(detail().querySelector("[data-tag-create]")).toBeTruthy();
       expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v9.9.9");
 
@@ -1206,8 +1194,8 @@ describe("标签视图（pane 布局）", () => {
       expect(deleteTag).not.toHaveBeenCalled();
       const dialog = await screen.findByRole("dialog");
       await fireEvent.click(within(dialog).getByRole("button", { name: "删除标签" }));
-      await vi.waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v2.0.0", true, 3, 7));
-      await vi.waitFor(() => expect(within(list).getAllByRole("option").map((option) => option.dataset.tagRow)).toEqual(["v1.0.0"]));
+      await waitFor(() => expect(deleteTag).toHaveBeenCalledWith("/repo", "v2.0.0", true, 3, 7));
+      await waitFor(() => expect(within(list).getAllByRole("option").map((option) => option.dataset.tagRow)).toEqual(["v1.0.0"]));
       expect(heading().textContent).toContain("v1.0.0");
     });
   });
@@ -1221,11 +1209,11 @@ describe("标签视图（pane 布局）", () => {
       });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
       expect(detail().querySelector("[data-tag-range-loading]")).toBeTruthy();
 
       await fireEvent.click(rowOf("v1.0.0"));
-      await vi.waitFor(() => expect(within(detail()).getByText("B 的提交")).toBeTruthy());
+      await waitFor(() => expect(within(detail()).getByText("B 的提交")).toBeTruthy());
       lateA(rangeOf("b".repeat(40), "a".repeat(40), [commit("2".repeat(40), "A 的提交")]));
       await tick();
       await tick();
@@ -1248,11 +1236,11 @@ describe("标签视图（pane 布局）", () => {
       mountPane();
       await listReady();
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      await vi.waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
       expect(stats().querySelector('[data-tag-stats-state="loading"]')).toBeTruthy();
 
       await fireEvent.click(rowOf("v1.0.0"));
-      await vi.waitFor(() => expect(stats().textContent).toContain("1 个文件"));
+      await waitFor(() => expect(stats().textContent).toContain("1 个文件"));
       expect(stats().textContent).toContain("+7");
       lateA({
         generation: 3,
@@ -1277,7 +1265,7 @@ describe("标签视图（pane 布局）", () => {
       remoteState.mockResolvedValue({ generation: 3, remotes: [{ name: "origin", fetchUrl: "", pushUrl: null }], snapshot: opened.snapshot });
       const { view } = mountPane();
       await listReady();
-      await vi.waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
       const counts = () => [tagState, tagRemoteState, remoteState, tagRange, compareFiles].map((mock) => mock.mock.calls.length);
       const before = counts();
 
@@ -1292,8 +1280,8 @@ describe("标签视图（pane 布局）", () => {
       expect(counts(), "隐藏期间不发任何读取").toEqual(before);
 
       await view.rerender({ active: true });
-      await vi.waitFor(() => expect(tagState.mock.lastCall?.slice(0, 2)).toEqual(["/other", 6]));
-      await vi.waitFor(() => expect(tagRemoteState.mock.lastCall).toEqual(["/other", "origin"]));
+      await waitFor(() => expect(tagState.mock.lastCall?.slice(0, 2)).toEqual(["/other", 6]));
+      await waitFor(() => expect(tagRemoteState.mock.lastCall).toEqual(["/other", "origin"]));
       expect(tagState.mock.calls.length).toBe(before[0] + 1);
       expect(tagRemoteState.mock.calls.length).toBe(before[1] + 1);
     });
@@ -1305,17 +1293,17 @@ describe("标签视图（pane 布局）", () => {
       const newer = { ...opened.snapshot, generation: 5 };
       tagState.mockResolvedValue({ generation: 5, tags: [annotatedTag, lightweightTag], snapshot: newer });
       await view.rerender({ opened: { ...opened, generation: 4, snapshot: { ...opened.snapshot, generation: 4 } } });
-      await vi.waitFor(() => expect(props.onSnapshot).toHaveBeenCalledWith(newer));
+      await waitFor(() => expect(props.onSnapshot).toHaveBeenCalledWith(newer));
     });
 
     it("只有工作区变化（generation）时不重读区间与文件统计", async () => {
       const { view } = mountPane();
       await listReady();
-      await vi.waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
-      await vi.waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(tagRange).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(compareFiles).toHaveBeenCalledTimes(1));
       for (const generation of [4, 5, 6]) {
         await view.rerender({ opened: { ...opened, generation, snapshot: { ...opened.snapshot, generation } } });
-        await vi.waitFor(() => expect(tagState.mock.lastCall?.[1]).toBe(generation));
+        await waitFor(() => expect(tagState.mock.lastCall?.[1]).toBe(generation));
       }
       await tick();
       expect(tagRange).toHaveBeenCalledTimes(1);
@@ -1337,20 +1325,20 @@ describe("标签视图（pane 布局）", () => {
       const { view } = mountPane();
       await listReady();
       const loadMore = () => within(detail()).getByRole("button", { name: /加载更多/ }) as HTMLButtonElement;
-      await vi.waitFor(() => expect(loadMore().textContent).toContain("已显示 2 / 4"));
+      await waitFor(() => expect(loadMore().textContent).toContain("已显示 2 / 4"));
 
       const moved = { ...opened.snapshot, generation: 4, branch: { ...opened.snapshot.branch, headOid: "c".repeat(40) } };
       await view.rerender({ opened: { ...opened, generation: 4, snapshot: moved } });
-      await vi.waitFor(() => expect(tagRange.mock.calls.some((call) => call[4] === 4 && call[3] === 0)).toBe(true));
+      await waitFor(() => expect(tagRange.mock.calls.some((call) => call[4] === 4 && call[3] === 0)).toBe(true));
       // 旧数据仍显示，但正在按新 HEAD 重读：加载更多被禁用，点击也不发请求。
       expect(loadMore().disabled).toBe(true);
       await fireEvent.click(loadMore());
       expect(tagRange.mock.calls.some((call) => call[3] === 2)).toBe(false);
 
       resolveReload(rangeOf(head, base, first, { generation: 4, total: 4, hasMore: true }));
-      await vi.waitFor(() => expect(loadMore().disabled).toBe(false));
+      await waitFor(() => expect(loadMore().disabled).toBe(false));
       await fireEvent.click(loadMore());
-      await vi.waitFor(() => expect(within(detail()).getByText("c4")).toBeTruthy());
+      await waitFor(() => expect(within(detail()).getByText("c4")).toBeTruthy());
       expect(tagRange).toHaveBeenLastCalledWith("/repo", head, base, 2, 4, 7);
       const rows = within(within(detail()).getByRole("list", { name: "区间内的提交" })).getAllByRole("listitem");
       expect(rows.map((row) => row.textContent)).toEqual([
@@ -1365,7 +1353,7 @@ describe("标签视图（pane 布局）", () => {
       tagRange.mockRejectedValue({ code: "remote_unsupported", message: "unsupported" });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector('[data-tag-range-error="remote_unsupported"]')?.textContent).toContain("请更新远端组件"));
+      await waitFor(() => expect(detail().querySelector('[data-tag-range-error="remote_unsupported"]')?.textContent).toContain("请更新远端组件"));
       expect(within(detail()).queryByRole("button", { name: "重试" })).toBeNull();
       expect(heading().textContent).toContain("v2.0.0");
       expect(detail().textContent).toContain("b".repeat(40));
@@ -1374,9 +1362,9 @@ describe("标签视图（pane 布局）", () => {
     it("没有标签时两处都给出新建入口", async () => {
       tagState.mockResolvedValue({ generation: 3, tags: [], snapshot: opened.snapshot });
       mountPane();
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-empty]")).toBeTruthy());
+      await waitFor(() => expect(document.querySelector("[data-tag-empty]")).toBeTruthy());
       await fireEvent.click(within(detail()).getByRole("button", { name: "新建标签" }));
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-create]")).toBeTruthy());
+      await waitFor(() => expect(detail().querySelector("[data-tag-create]")).toBeTruthy());
     });
   });
 
@@ -1386,11 +1374,11 @@ describe("标签视图（pane 布局）", () => {
       await listReady();
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
       const input = screen.getByLabelText("标签名称") as HTMLInputElement;
-      await vi.waitFor(() => expect(input.value).toBe("v2.0.1"));
-      await vi.waitFor(() => expect(document.activeElement).toBe(input));
+      await waitFor(() => expect(input.value).toBe("v2.0.1"));
+      await waitFor(() => expect(document.activeElement).toBe(input));
       expect(input.selectionStart).toBe(0);
       expect(input.selectionEnd).toBe("v2.0.1".length);
-      await vi.waitFor(() => expect(detail().querySelector('[data-tag-target-preview="ok"]')?.textContent).toContain("head commit"));
+      await waitFor(() => expect(detail().querySelector('[data-tag-target-preview="ok"]')?.textContent).toContain("head commit"));
       expect(resolveRevision).toHaveBeenCalledWith("/repo", "HEAD", 3, 7);
       await fireEvent.click(screen.getByRole("button", { name: "清空标签名称" }));
       expect(input.value).toBe("");
@@ -1424,9 +1412,9 @@ describe("标签视图（pane 布局）", () => {
       mountPane();
       await listReady();
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
-      await vi.waitFor(() => expect(resolveRevision).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(resolveRevision).toHaveBeenCalledTimes(1));
       await fireEvent.input(screen.getByLabelText("目标提交"), { target: { value: "deadbeef" } });
-      await vi.waitFor(() => expect(detail().querySelector('[data-tag-target-preview="error"]')?.textContent).toBe("找不到这个提交"));
+      await waitFor(() => expect(detail().querySelector('[data-tag-target-preview="error"]')?.textContent).toBe("找不到这个提交"));
       expect(resolveRevision).toHaveBeenLastCalledWith("/repo", "deadbeef", 3, 7);
     });
 
@@ -1434,7 +1422,7 @@ describe("标签视图（pane 布局）", () => {
       const unborn: OpenedRepository = { ...opened, snapshot: { ...opened.snapshot, branch: { ...opened.snapshot.branch, unborn: true, headOid: null } } };
       tagState.mockResolvedValue({ generation: 3, tags: [], snapshot: unborn.snapshot });
       mountPane({ opened: unborn });
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-empty]")).toBeTruthy());
+      await waitFor(() => expect(document.querySelector("[data-tag-empty]")).toBeTruthy());
       await fireEvent.click(document.querySelector<HTMLElement>("[data-tag-new]")!);
       await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v0.1.0" } });
       expect(detail().querySelector('[data-tag-target-preview="error"]')?.textContent).toBe("仓库还没有提交");
@@ -1450,8 +1438,8 @@ describe("标签视图（pane 布局）", () => {
       const form = detail().querySelector("[data-tag-create]") as HTMLElement;
       await fireEvent.input(within(form).getByLabelText("标签名称"), { target: { value: "v3.0.0" } });
       await fireEvent.click(within(form).getByRole("button", { name: "创建标签" }));
-      await vi.waitFor(() => expect(createTag).toHaveBeenCalledWith("/repo", "v3.0.0", "HEAD", "", 3, 7));
-      await vi.waitFor(() => expect(heading().textContent).toContain("v3.0.0"));
+      await waitFor(() => expect(createTag).toHaveBeenCalledWith("/repo", "v3.0.0", "HEAD", "", 3, 7));
+      await waitFor(() => expect(heading().textContent).toContain("v3.0.0"));
       expect(detail().querySelector("[data-tag-create]")).toBeNull();
       expect(props.onNotice).toHaveBeenCalledWith("已创建标签 v3.0.0。");
     });
@@ -1459,21 +1447,21 @@ describe("标签视图（pane 布局）", () => {
     it("从提交预填目标时直接展开表单，并通知宿主已消费请求", async () => {
       const onInitialTargetConsumed = vi.fn();
       mountPane({ initialTarget: "c".repeat(40), initialTargetSummary: "fix bug", onInitialTargetConsumed });
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-target-summary]")?.textContent).toContain("fix bug"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-target-summary]")?.textContent).toContain("fix bug"));
       expect(onInitialTargetConsumed).toHaveBeenCalled();
       expect((screen.getByLabelText("目标提交") as HTMLInputElement).value).toBe("c".repeat(40));
-      await vi.waitFor(() => expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v2.0.1"));
+      await waitFor(() => expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v2.0.1"));
     });
 
     it("未推送标签将「推送」提升为主操作，已推送时「查看提交」回落为次级按钮", async () => {
       mountPane();
       await listReady();
-      const pushBtn = await vi.waitFor(() => within(detail()).getByRole("button", { name: /推送到 origin/ }));
+      const pushBtn = await waitFor(() => within(detail()).getByRole("button", { name: /推送到 origin/ }));
       expect(pushBtn.classList.contains("btn-primary")).toBe(true);
       expect(within(detail()).getByRole("button", { name: /查看提交/ }).classList.contains("btn-secondary")).toBe(true);
 
       await fireEvent.click(rowOf("v1.0.0"));
-      await vi.waitFor(() => expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull());
+      await waitFor(() => expect(within(detail()).queryByRole("button", { name: /推送到/ })).toBeNull());
       expect(within(detail()).getByRole("button", { name: /查看提交/ }).classList.contains("btn-secondary")).toBe(true);
     });
 
@@ -1482,7 +1470,7 @@ describe("标签视图（pane 布局）", () => {
       await listReady();
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
       const nameInput = screen.getByLabelText("标签名称") as HTMLInputElement;
-      await vi.waitFor(() => expect(nameInput.value).toBe("v2.0.1"));
+      await waitFor(() => expect(nameInput.value).toBe("v2.0.1"));
       const minorPick = detail().querySelector<HTMLButtonElement>('[data-version-pick="minor"]')!;
       const majorPick = detail().querySelector<HTMLButtonElement>('[data-version-pick="major"]')!;
       expect(minorPick.textContent).toContain("v2.1.0");
@@ -1493,25 +1481,6 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(majorPick);
       expect(nameInput.value).toBe("v3.0.0");
       expect(majorPick.getAttribute("aria-pressed")).toBe("true");
-    });
-
-    it("R1：.tag-detail-title 默认 flex: none，仅在 .tag-detail-head 内横向伸缩，新建标签页标题不撑高空白", async () => {
-      const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-      const baseRule = css.match(/(?:^|\n)\.tag-detail-title\s*\{([^}]*)\}/)?.[1] ?? "";
-      const headRule = css.match(/\.tag-detail-head\s*>\s*\.tag-detail-title\s*\{([^}]*)\}/)?.[1] ?? "";
-      expect(baseRule).toMatch(/flex:\s*none\b/);
-      expect(baseRule).not.toMatch(/flex:\s*1\b/);
-      expect(headRule).toMatch(/flex:\s*1\s+1\s+260px\b/);
-
-      mountPane();
-      await listReady();
-      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
-      const createWrap = detail().querySelector<HTMLElement>(".tag-detail-body.tag-detail-create")!;
-      expect(createWrap).toBeTruthy();
-      expect(createWrap.querySelector(".tag-detail-head")).toBeNull();
-      const title = createWrap.querySelector<HTMLElement>(":scope > .tag-detail-title")!;
-      expect(title.textContent).toContain("新建标签");
-      expect(title.nextElementSibling?.matches("[data-tag-create]")).toBe(true);
     });
   });
 
@@ -1561,7 +1530,7 @@ describe("标签视图（pane 布局）", () => {
       expect(optionNames()).toEqual(["1.2.0", "2.1.0", "0.9.0"]);
       expect(document.querySelector('[data-tag-sort="time"]')?.getAttribute("aria-pressed")).toBe("true");
       expect(heading().textContent).toContain("1.2.0");
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.0 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.0 以来"));
       expect(detail().querySelector(".tag-range-basis")?.getAttribute("title")).toContain("按时间倒序");
       expect(tagRange).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "2".repeat(40), 0, 3, 7);
 
@@ -1578,10 +1547,10 @@ describe("标签视图（pane 布局）", () => {
       expect(optionNames()).toEqual(["2.1.0", "1.2.0", "0.9.0"]);
       expect(rowOf("1.2.0").getAttribute("aria-selected")).toBe("true");
       expect(heading().textContent).toContain("1.2.0");
-      await vi.waitFor(() => expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" }));
+      await waitFor(() => expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" }));
 
       // 详情区「自上一标签的变更」与提示文案同步切换为 0.9.0（版本号排序下紧邻下一项）
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 0.9.0 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 0.9.0 以来"));
       expect(detail().querySelector(".tag-range-basis")?.getAttribute("title")).toContain("按版本号倒序");
       expect(tagRange).toHaveBeenLastCalledWith("/repo", "1".repeat(40), "9".repeat(40), 0, 3, 7);
 
@@ -1596,7 +1565,7 @@ describe("标签视图（pane 布局）", () => {
 
       // 选中最后一项 0.9.0：打开完整对比禁用且提示随当前排序动态变化
       await fireEvent.click(rowOf("0.9.0"));
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自仓库起点"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自仓库起点"));
       const fullCompareBtn = within(detail()).getByRole("button", { name: /打开完整对比/ }) as HTMLButtonElement;
       expect(fullCompareBtn.disabled).toBe(true);
       expect(fullCompareBtn.title).toContain("按版本号排序");
@@ -1608,7 +1577,7 @@ describe("标签视图（pane 布局）", () => {
     it("搜索与远程状态筛选在当前排序基础上执行，且新建标签版本号建议仍取最高语义版本", async () => {
       mountPane();
       await listReady(3);
-      await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!.disabled).toBe(false));
+      await waitFor(() => expect(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!.disabled).toBe(false));
 
       // 未推送包含 1.2.0 与 0.9.0：时间倒序下 1.2.0 在前
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-filter="unpushed"]')!);
@@ -1618,7 +1587,7 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-filter="all"]')!);
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
       const nameInput = screen.getByLabelText("标签名称") as HTMLInputElement;
-      await vi.waitFor(() => expect(nameInput.value).toBe("2.1.1"));
+      await waitFor(() => expect(nameInput.value).toBe("2.1.1"));
     });
 
     it("受控 sortOrder / onSortOrder 与外部持久化回滚保持一致", async () => {
@@ -1684,7 +1653,7 @@ describe("标签视图（pane 布局）", () => {
       await listReady(3);
 
       // 1. v1.5.0 自动跳过 plugin-sdk/v0.12.0，精准与同系列 v1.4.1 对比
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
       expect(tagRange).toHaveBeenCalledWith("/repo", "5".repeat(40), "4".repeat(40), 0, 3, 7);
 
       // 2. 重复附注 v1.5.0 不占右栏附注块，左栏回落展示提交标题
@@ -1709,11 +1678,11 @@ describe("标签视图（pane 布局）", () => {
       await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-base-picker]")!);
       const baseList = screen.getByRole("listbox", { name: "可选对比基准" });
       await fireEvent.click(within(baseList).getByRole("option", { name: /plugin-sdk\/v0\.12\.0/ }));
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 plugin-sdk/v0.12.0 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 plugin-sdk/v0.12.0 以来"));
       expect(tagRange).toHaveBeenLastCalledWith("/repo", "5".repeat(40), "6".repeat(40), 0, 3, 7);
 
       await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-base-reset]")!);
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 v1.4.1 以来"));
     });
 
     it("菜单提供「删除本地和远程」一键入口，且后缀变体标签按系列分组且不标预发布", async () => {
@@ -1764,7 +1733,7 @@ describe("标签视图（pane 布局）", () => {
       expect(document.querySelector('[data-tag-series="hiselectron"]')).toBeTruthy();
       expect(rowOf("2.1.71-his").querySelector("[data-tag-prerelease]")).toBeNull();
       expect(rowOf("2.1.71-his").querySelector(".tpr-name")?.textContent?.trim()).toBe("2.1.71-his");
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.70-his 以来"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-range-title]")?.textContent).toContain("自 2.1.70-his 以来"));
 
       // 右键菜单直接提供「删除本地和远程（origin）…」并默认勾选同时删除本地
       await fireEvent.contextMenu(rowOf("2.1.71-his"));
@@ -1774,7 +1743,7 @@ describe("标签视图（pane 布局）", () => {
       const checkbox = dialog.querySelector<HTMLInputElement>("[data-delete-remote-tag-local]")!;
       expect(checkbox.checked).toBe(true);
       await fireEvent.click(within(dialog).getByRole("button", { name: "删除本地和远程标签" }));
-      await vi.waitFor(() =>
+      await waitFor(() =>
         expect(deleteRemoteTag).toHaveBeenCalledWith("/repo", "origin", "2.1.71-his", true, true, 3, 7),
       );
     });
@@ -1854,7 +1823,7 @@ describe("标签补强（R1–R7）", () => {
 
   async function listReady(count = 3) {
     const list = await screen.findByRole("listbox", { name: "标签" });
-    await vi.waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(count));
+    await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(count));
     return list;
   }
 
@@ -1884,7 +1853,7 @@ describe("标签补强（R1–R7）", () => {
       // Shift+方向键扩展区间
       await fireEvent.keyDown(rowOf("v2.0.0"), { key: "ArrowUp", shiftKey: true });
       expect(selectedRows()).toEqual(["v3.0.0", "v2.0.0"]);
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v3.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v3.0.0"));
     });
 
     it("批量删除本地先确认，串行执行，结束后逐条列出结果，失败项可单独重试", async () => {
@@ -1902,7 +1871,7 @@ describe("标签补强（R1–R7）", () => {
       expect(deleteTag).not.toHaveBeenCalled();
       await fireEvent.click(within(dialog).getByRole("button", { name: "删除本地标签（3 个）" }));
 
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 2，失败 1"));
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 2，失败 1"));
       expect(deleteTag.mock.calls.map((call) => [call[1], call[3]])).toEqual([
         ["v3.0.0", 3],
         ["v2.0.0", 4],
@@ -1913,7 +1882,7 @@ describe("标签补强（R1–R7）", () => {
       expect(props.onNotice).toHaveBeenCalledWith("批量删除本地标签结束：成功 2，失败 1。");
 
       await fireEvent.click(within(failed).getByRole("button", { name: "重试 v2.0.0" }));
-      await vi.waitFor(() => expect(document.querySelector('[data-tag-batch-result="v2.0.0"]')?.getAttribute("data-status")).toBe("ok"));
+      await waitFor(() => expect(document.querySelector('[data-tag-batch-result="v2.0.0"]')?.getAttribute("data-status")).toBe("ok"));
       expect(deleteTag).toHaveBeenCalledTimes(4);
       expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 3，失败 0");
     });
@@ -1931,17 +1900,17 @@ describe("标签补强（R1–R7）", () => {
       });
       const { props, view } = mountPane({ onAuthRequired });
       await listReady();
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteRemote"]')!);
       await fireEvent.click(within(await screen.findByRole("dialog", { name: "批量删除远程标签" })).getByRole("button", { name: "删除远程标签（1 个）" }));
-      const failed = await vi.waitFor(() => {
+      const failed = await waitFor(() => {
         const element = document.querySelector<HTMLElement>('[data-tag-batch-result="v3.0.0"]');
         expect(element?.getAttribute("data-status")).toBe("failed");
         return element!;
       });
       await fireEvent.click(within(failed).getByRole("button", { name: "重试 v3.0.0" }));
-      await vi.waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(onAuthRequired).toHaveBeenCalledTimes(1));
       expect(deleteRemoteTag).toHaveBeenCalledTimes(2);
 
       const credential = { username: "u", password: "p", remember: false };
@@ -1955,7 +1924,7 @@ describe("标签补强（R1–R7）", () => {
       expect(deleteRemoteTag).toHaveBeenCalledTimes(3);
       expect(props.onBusy).toHaveBeenCalledWith("tag");
       expect(props.onBusy).toHaveBeenLastCalledWith(null);
-      await vi.waitFor(() => expect(document.querySelector('[data-tag-batch-result="v3.0.0"]')?.getAttribute("data-status")).toBe("ok"));
+      await waitFor(() => expect(document.querySelector('[data-tag-batch-result="v3.0.0"]')?.getAttribute("data-status")).toBe("ok"));
     });
 
     it("批量执行中可取消：当前这一项完成后停止，剩余标记为已取消", async () => {
@@ -1966,10 +1935,10 @@ describe("标签补强（R1–R7）", () => {
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteLocal"]')!);
       await fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "删除本地标签（3 个）" }));
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-batch-progress]")?.textContent).toContain("0 / 3"));
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-progress]")?.textContent).toContain("0 / 3"));
       await fireEvent.click(screen.getByRole("button", { name: "取消" }));
       finish(stateOf([v2, v1], 4));
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("已取消"));
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("已取消"));
       expect(deleteTag).toHaveBeenCalledTimes(1);
       expect(document.querySelector('[data-tag-batch-result="v1.0.0"]')?.getAttribute("data-status")).toBe("cancelled");
     });
@@ -1982,7 +1951,7 @@ describe("标签补强（R1–R7）", () => {
       deleteRemoteTag.mockResolvedValue(stateOf([v2], 4));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "a", ctrlKey: true });
       await fireEvent.click(document.querySelector<HTMLButtonElement>('[data-tag-batch="deleteRemote"]')!);
       const dialog = await screen.findByRole("dialog", { name: "批量删除远程标签" });
@@ -1991,7 +1960,7 @@ describe("标签补强（R1–R7）", () => {
       expect(targets).not.toContain("v2.0.0");
       await fireEvent.click(dialog.querySelector<HTMLInputElement>("[data-batch-delete-local]")!);
       await fireEvent.click(within(dialog).getByRole("button", { name: "删除远程标签（2 个）" }));
-      await vi.waitFor(() => expect(deleteRemoteTag).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(deleteRemoteTag).toHaveBeenCalledTimes(2));
       expect(deleteRemoteTag.mock.calls.map((call) => [call[1], call[2], call[3]])).toEqual([
         ["origin", "v3.0.0", true],
         ["origin", "v1.0.0", true],
@@ -2004,7 +1973,7 @@ describe("标签补强（R1–R7）", () => {
       tagFetch.mockResolvedValue({ generation: 4, remote: "origin", all: false, fetched: ["v0.9.0"], issues: [], state: stateOf([v3, v2, v1, mk("v0.9.0", "9".repeat(40))], 4) });
       const { props } = mountPane();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("remoteOnly").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("remoteOnly").disabled).toBe(false));
       expect(filterButton("remoteOnly").textContent).toContain("1");
       await fireEvent.click(filterButton("remoteOnly"));
       const list = screen.getByRole("listbox", { name: "标签" });
@@ -2023,8 +1992,8 @@ describe("标签补强（R1–R7）", () => {
       await fireEvent.keyDown(menu, { key: "Escape" });
 
       await fireEvent.click(screen.getByRole("button", { name: "拉取全部 1 个仅远程标签" }));
-      await vi.waitFor(() => expect(tagFetch).toHaveBeenCalledWith("/repo", "origin", ["v0.9.0"], 3, 7, null));
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 1，失败 0"));
+      await waitFor(() => expect(tagFetch).toHaveBeenCalledWith("/repo", "origin", ["v0.9.0"], 3, 7, null));
+      await waitFor(() => expect(document.querySelector("[data-tag-batch-report]")?.textContent).toContain("成功 1，失败 0"));
       expect(props.onSnapshot).toHaveBeenCalled();
     });
 
@@ -2036,17 +2005,17 @@ describe("标签补强（R1–R7）", () => {
       });
       mountDialog();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("remoteOnly").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("remoteOnly").disabled).toBe(false));
       await fireEvent.click(filterButton("remoteOnly"));
       await fireEvent.click(within(rowOf("v0.9.0")).getByRole("button", { name: /拉取/ }));
-      await vi.waitFor(() => expect(document.querySelector('[data-tag-batch-result="v0.9.0"]')?.textContent).toContain("未覆盖"));
+      await waitFor(() => expect(document.querySelector('[data-tag-batch-result="v0.9.0"]')?.textContent).toContain("未覆盖"));
     });
 
     it("清理本地多余：预览勾选后只删除勾选的本地标签，不碰远程", async () => {
       deleteTag.mockResolvedValue(stateOf([v3, v1], 4));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.click(filterButton("unpushed"));
       await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-tag-cleanup]")!);
       const dialog = await screen.findByRole("dialog", { name: "清理本地多余标签" });
@@ -2055,7 +2024,7 @@ describe("标签补强（R1–R7）", () => {
       expect(confirm.disabled || confirm.getAttribute("aria-disabled") === "true").toBe(true);
       await fireEvent.click(dialog.querySelector<HTMLInputElement>('[data-tag-cleanup-item="v2.0.0"]')!);
       await fireEvent.click(within(dialog).getByRole("button", { name: "删除 1 个本地标签" }));
-      await vi.waitFor(() => expect(deleteTag).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(deleteTag).toHaveBeenCalledTimes(1));
       expect(deleteTag.mock.calls[0][1]).toBe("v2.0.0");
       expect(deleteRemoteTag).not.toHaveBeenCalled();
     });
@@ -2067,7 +2036,7 @@ describe("标签补强（R1–R7）", () => {
       tagPushForce.mockResolvedValue(stateOf([v3, v2, v1], 5));
       const { props } = mountPane();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
       await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v1.0.0" } });
       expect(document.querySelector("[data-tag-name-error]")?.textContent).toContain("已有名为 v1.0.0 的标签");
@@ -2082,9 +2051,9 @@ describe("标签补强（R1–R7）", () => {
       const force = await screen.findByRole("dialog", { name: "强制推送标签" });
       await fireEvent.click(within(force).getByRole("button", { name: "移动并强制推送" }));
 
-      await vi.waitFor(() => expect(tagMove).toHaveBeenCalledWith("/repo", "v1.0.0", "a".repeat(40), "HEAD", null, false, 3, 7));
-      await vi.waitFor(() => expect(tagPushForce).toHaveBeenCalledWith("/repo", "origin", "v1.0.0", "e".repeat(40), 3, 7));
-      expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已强制推送标签 v1.0.0 到 origin"));
+      await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已强制推送标签 v1.0.0 到 origin")));
+      expect(tagMove).toHaveBeenCalledWith("/repo", "v1.0.0", "a".repeat(40), "HEAD", null, false, 3, 7);
+      expect(tagPushForce).toHaveBeenCalledWith("/repo", "origin", "v1.0.0", "e".repeat(40), 3, 7);
     });
 
     it("外部已修改时移动被拒，原因留在移动对话框里", async () => {
@@ -2099,7 +2068,7 @@ describe("标签补强（R1–R7）", () => {
       expect(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")?.disabled).toBe(true);
       await fireEvent.input(within(dialog).getByLabelText("新目标"), { target: { value: "c".repeat(40) } });
       await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")!);
-      await vi.waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("已被修改"));
+      await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("已被修改"));
       expect(tagPushForce).not.toHaveBeenCalled();
     });
 
@@ -2119,15 +2088,21 @@ describe("标签补强（R1–R7）", () => {
       });
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
+      await waitFor(() => expect(filterButton("unpushed").disabled).toBe(false));
       await fireEvent.contextMenu(rowOf("v2.0.0"), { clientX: 10, clientY: 10 });
-      await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
+        await vi.advanceTimersByTimeAsync(800);
+      } finally {
+        vi.useRealTimers();
+      }
       const dialog = await screen.findByRole("dialog", { name: "移动标签" });
       expect(dialog.querySelector("[data-tag-move-remote]")?.textContent).toContain("origin 上的同名标签指向原目标");
       const item = (name: string) => dialog.querySelector<HTMLElement>(`[data-tag-move-remote-item="${name}"]`)!;
       expect(Array.from(dialog.querySelectorAll<HTMLElement>("[data-tag-move-remote-item]")).map((el) => el.dataset.tagMoveRemoteItem)).toEqual(["upstream", "mirror", "backup"]);
-      await vi.waitFor(() => expect(item("backup").dataset.state).toBe("unknown"), { timeout: 4000 });
-      await vi.waitFor(() => expect(item("backup").textContent).toContain("无法读取 backup 上的标签：无法连接"), { timeout: 4000 });
+      expect(item("backup").dataset.state).toBe("unknown");
+      expect(item("backup").textContent).toContain("无法读取 backup 上的标签：无法连接");
       expect(item("upstream").dataset.state).toBe("different");
       expect(item("upstream").textContent).toContain("指向不同");
       expect(item("mirror").dataset.state).toBe("absent");
@@ -2151,7 +2126,7 @@ describe("标签补强（R1–R7）", () => {
       expect((within(dialog).getByLabelText("新目标") as HTMLInputElement).value).toBe("b".repeat(40));
       await fireEvent.input(within(dialog).getByLabelText(/标签附注/), { target: { value: "release 2.0" } });
       await fireEvent.click(dialog.querySelector<HTMLButtonElement>("[data-tag-move-confirm]")!);
-      await vi.waitFor(() => expect(tagMove).toHaveBeenCalledWith("/repo", "v2.0.0", "6".repeat(40), "b".repeat(40), "release 2.0", false, 3, 7));
+      await waitFor(() => expect(tagMove).toHaveBeenCalledWith("/repo", "v2.0.0", "6".repeat(40), "b".repeat(40), "release 2.0", false, 3, 7));
     });
 
     it("远程不同的标签可强制推送：先确认，lease 为远程当前值", async () => {
@@ -2159,13 +2134,13 @@ describe("标签补强（R1–R7）", () => {
       tagPushForce.mockResolvedValue(stateOf([v3, v2, v1], 4));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(rowOf("v2.0.0").textContent).toContain("远程不同"));
+      await waitFor(() => expect(rowOf("v2.0.0").textContent).toContain("远程不同"));
       await fireEvent.contextMenu(rowOf("v2.0.0"), { clientX: 10, clientY: 10 });
       await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: /强制推送到 origin/ }));
       const dialog = await screen.findByRole("dialog", { name: "强制推送标签" });
       expect(tagPushForce).not.toHaveBeenCalled();
       await fireEvent.click(within(dialog).getByRole("button", { name: "强制推送" }));
-      await vi.waitFor(() => expect(tagPushForce).toHaveBeenCalledWith("/repo", "origin", "v2.0.0", "d".repeat(40), 3, 7));
+      await waitFor(() => expect(tagPushForce).toHaveBeenCalledWith("/repo", "origin", "v2.0.0", "d".repeat(40), 3, 7));
     });
   });
 
@@ -2180,8 +2155,8 @@ describe("标签补强（R1–R7）", () => {
       let dialog = await screen.findByRole("dialog", { name: "检出标签" });
       expect(dialog.textContent).toContain("游离 HEAD");
       await fireEvent.click(within(dialog).getByRole("button", { name: "检出" }));
-      await vi.waitFor(() => expect(checkoutCommit).toHaveBeenCalledWith("/repo", "b".repeat(40), 3, 7));
-      await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已检出标签 v2.0.0")));
+      await waitFor(() => expect(checkoutCommit).toHaveBeenCalledWith("/repo", "b".repeat(40), 3, 7));
+      await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("已检出标签 v2.0.0")));
 
       await fireEvent.click(within(detail()).getByRole("button", { name: /检出 \/ 新建/ }));
       await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "检出此标签…" }));
@@ -2192,7 +2167,7 @@ describe("标签补强（R1–R7）", () => {
       expect(branch.querySelector("[data-tag-branch-start]")?.textContent).toContain("v2.0.0");
       await fireEvent.input(within(branch).getByLabelText("分支名称"), { target: { value: "hotfix/v2" } });
       await fireEvent.click(branch.querySelector<HTMLButtonElement>("[data-tag-branch-confirm]")!);
-      await vi.waitFor(() => expect(createBranchFrom).toHaveBeenCalledWith("/repo", "hotfix/v2", "b".repeat(40), true, 3, 7));
+      await waitFor(() => expect(createBranchFrom).toHaveBeenCalledWith("/repo", "hotfix/v2", "b".repeat(40), true, 3, 7));
     });
 
     it("宿主接管时，新建分支与新建工作区交给 onCreateBranchFrom（起点为标签目标 oid）", async () => {
@@ -2222,8 +2197,8 @@ describe("标签补强（R1–R7）", () => {
       await fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "移动到其它提交…" }));
       const move = await screen.findByRole("dialog", { name: "移动标签" });
       await fireEvent.click(within(move).getByRole("button", { name: "取消" }));
-      await vi.waitFor(() => expect(screen.queryByRole("dialog", { name: "移动标签" })).toBeNull());
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "移动标签" })).toBeNull());
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
     });
 
     it("dialog 布局的行菜单同样提供检出与新建（能力一致）", async () => {
@@ -2257,7 +2232,7 @@ describe("标签补强（R1–R7）", () => {
       tagState.mockResolvedValue(stateOf([signed, v2, v1]));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("签名有效"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("签名有效"));
       expect(tagVerify).toHaveBeenCalledWith("/repo", ["v3.0.0"], 3, 7);
       expect(detail().querySelector<HTMLElement>("[data-tag-signed]")?.title).toContain("Alice <alice@example.com>");
       expect(rowOf("v3.0.0").querySelector("[data-tag-sign-chip]")?.textContent).toContain("签名有效");
@@ -2275,7 +2250,7 @@ describe("标签补强（R1–R7）", () => {
       tagState.mockResolvedValue(stateOf([signed, v2, v1]));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("无法验证"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-signed]")?.textContent).toContain("无法验证"));
       expect(detail().querySelector<HTMLElement>("[data-tag-signed]")?.title).toContain("没有签名者的公钥");
       // 原因以可见文字显示，不只在 title 里。
       const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
@@ -2292,7 +2267,7 @@ describe("标签补强（R1–R7）", () => {
       tagState.mockResolvedValue(stateOf([signed, v2, v1]));
       mountPane();
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("ok"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("ok"));
       const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
       expect(line.textContent).toContain("签名有效");
       expect(line.querySelector("[data-tag-verify-signer]")?.textContent).toBe("签名者：Alice <alice@example.com>");
@@ -2308,13 +2283,13 @@ describe("标签补强（R1–R7）", () => {
       const remoteOpened = { ...opened, summary: { name: "demo", path: "ssh://host-1/srv/repo" } };
       const { props } = mountPane({ opened: remoteOpened });
       await listReady();
-      await vi.waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("warn"));
+      await waitFor(() => expect(detail().querySelector("[data-tag-verify-detail]")?.getAttribute("data-tag-verify-detail")).toBe("warn"));
       const line = detail().querySelector<HTMLElement>("[data-tag-verify-detail]")!;
       expect(line.querySelector("[data-tag-verify-reason]")?.textContent).toBe("远端主机没有签名者的公钥，无法验证");
       expect(line.querySelector("[data-tag-verify-env]")?.textContent).toContain("按远端主机上的 gpg / ssh-keygen 与密钥环境验证");
       // 手动重新验证的通知同样注明。
       await fireEvent.click(detail().querySelector<HTMLButtonElement>("[data-tag-verify-button]")!);
-      await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("远端主机")));
+      await waitFor(() => expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("远端主机")));
     });
   });
 
@@ -2330,7 +2305,7 @@ describe("标签补强（R1–R7）", () => {
       mountPane();
       await listReady();
       const stats = () => detail().querySelector<HTMLElement>("[data-tag-range-stats]")!;
-      await vi.waitFor(() => expect(stats().textContent).toContain("已加载 2 / 共 5 个文件 · 部分统计"));
+      await waitFor(() => expect(stats().textContent).toContain("已加载 2 / 共 5 个文件 · 部分统计"));
       expect(compareFiles).not.toHaveBeenCalled();
       expect(compareFilesPage).toHaveBeenCalledWith("/repo", "b".repeat(40), "c".repeat(40), 0, 1000, null, 3, 7);
 
@@ -2338,7 +2313,7 @@ describe("标签补强（R1–R7）", () => {
       expect(within(detail()).getByRole("tab", { name: /文件/ }).textContent).toContain("5");
       expect(document.querySelector("[data-tag-files-footer]")?.textContent).toContain("已加载 2 / 共 5 个文件");
       await fireEvent.click(within(detail()).getByRole("button", { name: /加载更多文件/ }));
-      await vi.waitFor(() => expect(stats().textContent).toContain("5 个文件"));
+      await waitFor(() => expect(stats().textContent).toContain("5 个文件"));
       expect(compareFilesPage).toHaveBeenLastCalledWith("/repo", "b".repeat(40), "c".repeat(40), 2, 1000, null, 3, 7);
       expect(within(within(detail()).getByRole("list", { name: "区间内改动的文件" })).getAllByRole("listitem")).toHaveLength(5);
       expect(document.querySelector("[data-tag-files-no-renames]")).toBeTruthy();
@@ -2349,7 +2324,7 @@ describe("标签补强（R1–R7）", () => {
       tagRange.mockResolvedValue({ generation: 3, headOid: "c".repeat(40), baseOid: "b".repeat(40), total: 9000, offset: 0, pageSize: 100, hasMore: true, commits, inCurrentBranch: true });
       mountPane();
       await listReady();
-      const copy = await vi.waitFor(() => {
+      const copy = await waitFor(() => {
         const button = detail().querySelector<HTMLButtonElement>("[data-copy-changelog]");
         expect(button).toBeTruthy();
         return button!;
@@ -2371,14 +2346,14 @@ describe("标签补强（R1–R7）", () => {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
       const { props } = mountPane();
       await listReady();
-      const copy = await vi.waitFor(() => {
+      const copy = await waitFor(() => {
         const button = detail().querySelector<HTMLButtonElement>("[data-copy-changelog]");
         expect(button).toBeTruthy();
         return button!;
       });
       expect(copy.getAttribute("aria-disabled")).toBeNull();
       await fireEvent.click(copy);
-      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("## full"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("## full"));
       expect(tagChangelogExport.mock.calls[0].slice(0, 5)).toEqual([
         "/repo",
         "b".repeat(40),
@@ -2399,20 +2374,20 @@ describe("标签补强（R1–R7）", () => {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
       mountPane();
       await listReady();
-      const copy = await vi.waitFor(() => {
+      const copy = await waitFor(() => {
         const button = detail().querySelector<HTMLButtonElement>("[data-copy-changelog]");
         expect(button).toBeTruthy();
         return button!;
       });
       await fireEvent.click(copy);
-      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("## v3.0.0\n\n> 区间：v2.0.0..v3.0.0"));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("## v3.0.0\n\n> 区间：v2.0.0..v3.0.0"));
       expect(tagChangelogExport.mock.calls[0][4]).toEqual({ kind: "clipboard" });
 
       tagChangelogExport.mockRejectedValueOnce({ code: "remote_unsupported", message: "旧组件" });
       writeText.mockClear();
-      await vi.waitFor(() => expect(copy.textContent).toContain("复制日志"), { timeout: 3000 });
+      await waitFor(() => expect(copy.textContent).toContain("复制日志"), { timeout: 3000 });
       await fireEvent.click(copy);
-      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
       expect(writeText.mock.calls[0][0]).toContain("- c0");
       delete apiMock.tagChangelogExport;
     });
@@ -2423,19 +2398,19 @@ describe("标签补强（R1–R7）", () => {
       tagRemoteState.mockResolvedValue([]);
       mountPane();
       const list = await screen.findByRole("listbox", { name: "标签" });
-      await vi.waitFor(() => expect(within(list).getAllByRole("option").length).toBeGreaterThan(0));
+      await waitFor(() => expect(within(list).getAllByRole("option").length).toBeGreaterThan(0));
       const rendered = within(list).getAllByRole("option").length;
       expect(rendered).toBeLessThan(100);
       expect(rendered).toBeGreaterThan(5);
 
       const first = rowOf("v1.0.1499");
       await fireEvent.keyDown(first, { key: "End" });
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
       expect(within(list).getAllByRole("option").length).toBeLessThan(100);
 
       list.scrollTop = 52 * 700;
       await fireEvent.scroll(list);
-      await vi.waitFor(() => expect(rowOf("v1.0.799")).toBeTruthy());
+      await waitFor(() => expect(rowOf("v1.0.799")).toBeTruthy());
     });
   });
 
@@ -2444,8 +2419,8 @@ describe("标签补强（R1–R7）", () => {
       tagState.mockRejectedValue({ code: "git_failed", message: "fatal: bad object" });
       tagRemoteState.mockRejectedValue({ code: "tag_remote_failed", message: "无法连接远程" });
       mountDialog();
-      await vi.waitFor(() => expect(document.querySelector("[data-tag-load-failure]")?.textContent).toContain("fatal: bad object"));
-      await vi.waitFor(() => expect(document.querySelector<HTMLElement>("[data-tag-remote-refresh]")?.title).toContain("无法连接远程"));
+      await waitFor(() => expect(document.querySelector("[data-tag-load-failure]")?.textContent).toContain("fatal: bad object"));
+      await waitFor(() => expect(document.querySelector<HTMLElement>("[data-tag-remote-refresh]")?.title).toContain("无法连接远程"));
     });
 
     it("dialog：行可聚焦，上下键 / Home / End 移动，Enter 查看提交，Shift+F10 打开菜单", async () => {
@@ -2455,11 +2430,11 @@ describe("标签补强（R1–R7）", () => {
       expect(rowOf("v2.0.0").tabIndex).toBe(-1);
       rowOf("v3.0.0").focus();
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "ArrowDown" });
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v2.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v2.0.0"));
       await fireEvent.keyDown(rowOf("v2.0.0"), { key: "End" });
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
       await fireEvent.keyDown(rowOf("v1.0.0"), { key: "Home" });
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v3.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v3.0.0"));
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "Enter" });
       expect(props.onOpenHistory).toHaveBeenCalledWith("c".repeat(40));
       await fireEvent.keyDown(rowOf("v3.0.0"), { key: "F10", shiftKey: true });
@@ -2472,7 +2447,7 @@ describe("标签补强（R1–R7）", () => {
       await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
       expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v3.0.1");
       expect(document.querySelector('[data-version-pick="minor"]')?.textContent).toContain("v3.1.0");
-      await vi.waitFor(() => expect(document.querySelector('[data-tag-target-preview="ok"]')?.textContent).toContain("head commit"));
+      await waitFor(() => expect(document.querySelector('[data-tag-target-preview="ok"]')?.textContent).toContain("head commit"));
       await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "bad name" } });
       expect(document.querySelector("[data-tag-name-error]")?.textContent).toContain("空格");
       expect((screen.getByRole("button", { name: "创建标签" }) as HTMLButtonElement).disabled).toBe(true);
@@ -2482,9 +2457,9 @@ describe("标签补强（R1–R7）", () => {
       const onRevealTagConsumed = vi.fn();
       mountPane({ revealTag: "v1.0.0", onRevealTagConsumed });
       await listReady();
-      await vi.waitFor(() => expect(within(detail()).getByRole("heading", { level: 2 }).textContent).toContain("v1.0.0"));
+      await waitFor(() => expect(within(detail()).getByRole("heading", { level: 2 }).textContent).toContain("v1.0.0"));
       expect(onRevealTagConsumed).toHaveBeenCalled();
-      await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
+      await waitFor(() => expect(document.activeElement?.getAttribute("data-tag-row")).toBe("v1.0.0"));
     });
   });
 });

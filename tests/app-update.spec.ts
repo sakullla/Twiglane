@@ -222,7 +222,7 @@ describe("下载并安装", () => {
     return { section };
   }
 
-  it("下载进度累加（Started 总量 + Progress 增量），完成后调用 relaunch", async () => {
+  it("下载时累加进度并防止重复安装，完成后重启", async () => {
     let finish!: () => void;
     const downloadAndInstall = vi.fn(async (onEvent: (event: unknown) => void) => {
       onEvent({ event: "Started", data: { contentLength: 20_000_000 } });
@@ -236,6 +236,9 @@ describe("下载并安装", () => {
     await waitFor(() => expect(bar.getAttribute("aria-valuenow")).toBe("75"));
     expect(within(section).getByText(/75%/)).toBeTruthy();
     expect(within(section).getByText(/14\.3 MB \/ 19\.1 MB/)).toBeTruthy();
+    expect(within(section).queryByRole("button", { name: "下载并安装" })).toBeNull();
+    expect((within(section).getByRole("button", { name: /检查更新|正在检查/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(downloadAndInstall).toHaveBeenCalledTimes(1);
     expect(mocks.relaunch).not.toHaveBeenCalled();
     finish();
     await waitFor(() => expect(mocks.relaunch).toHaveBeenCalledTimes(1));
@@ -267,21 +270,6 @@ describe("下载并安装", () => {
     await fireEvent.click(within(section).getByRole("button", { name: "下载并安装" }));
     await waitFor(() => expect(downloadAndInstall).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(section).getByText("已安装新版本，即将重启…")).toBeTruthy());
-  });
-
-  it("下载中防重入：安装不重复触发，检查按钮禁用", async () => {
-    let finish!: () => void;
-    const downloadAndInstall = vi.fn(async () => {
-      await new Promise<void>((resolve) => { finish = resolve; });
-    });
-    const { section } = await arriveAtOffer(downloadAndInstall);
-    await fireEvent.click(within(section).getByRole("button", { name: "下载并安装" }));
-    await waitFor(() => expect(within(section).getByText("正在下载更新…")).toBeTruthy());
-    expect(screen.queryByRole("button", { name: "下载并安装" }), "下载中不保留安装入口").toBeNull();
-    expect((within(section).getByRole("button", { name: /检查更新|正在检查/ }) as HTMLButtonElement).disabled).toBe(true);
-    expect(downloadAndInstall).toHaveBeenCalledTimes(1);
-    finish();
-    await waitFor(() => expect(mocks.relaunch).toHaveBeenCalledTimes(1));
   });
 
   it("安装前句柄已失效（更新消失）时按已是最新处理", async () => {

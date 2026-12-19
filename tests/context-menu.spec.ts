@@ -520,17 +520,14 @@ describe("多选文件的右键菜单", () => {
     expect(mocks.stageFiles).toHaveBeenCalledTimes(2);
   });
 
-  it("批量自身触发的 stale：git add 写索引，监视器 300ms 防抖后推高 generation，重试后全部完成", async () => {
-    // 模拟后端：写入成功后 300ms 才推高 generation；请求带旧 generation 时什么都不写。
+  it("批量暂存时监视器推进 generation，后续文件分别重试且只写一次", async () => {
     let backend = 4;
     const written: string[] = [];
-    const timers: ReturnType<typeof setTimeout>[] = [];
     mocks.stageFiles.mockImplementation(async (_repo: string, paths: string[], generation: number) => {
       if (generation !== backend) throw { code: "stale", message: "仓库状态已变化。", generation: backend };
       written.push(...paths);
-      const settled = backend;
-      timers.push(setTimeout(() => (backend += 1), 300));
-      await new Promise((resolve) => setTimeout(resolve, 320));
+      // 下一次写入开始前，监视器已把代次推进到本次返回值之后。
+      const settled = backend++;
       return { ...snapshot, generation: settled, files: manyFiles.filter((file) => !written.includes(file.path)) };
     });
     await selectThree();
@@ -539,7 +536,6 @@ describe("多选文件的右键菜单", () => {
     await fireEvent.click(within(menu).getByRole("menuitem", { name: /暂存 3 个文件/ }));
     await waitFor(() => expect(written).toEqual(["src/App.svelte", "src/app.css", "src/util.ts"]), { timeout: 3000 });
     await waitFor(() => expect(screen.getByRole("button", { name: "刷新工作区" })).toHaveProperty("disabled", false), { timeout: 3000 });
-    timers.forEach(clearTimeout);
     expect(mocks.stageFiles.mock.calls.length, "第 2、3 个文件各被 stale 拒绝一次").toBe(5);
     expect(document.querySelector(".toast.error")).toBeNull();
   });

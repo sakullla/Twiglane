@@ -38,16 +38,24 @@ function state(overrides: Partial<CommandState> = {}): CommandState {
 }
 
 describe("视图命令", () => {
-  it("视图按改动、历史、文件的顺序注册，与左栏切换条和数字键同序；没有独立的任务视图", () => {
-    const ids = COMMANDS.filter((command) => command.group === "视图").map((command) => command.id);
-    expect(ids.slice(0, 3)).toEqual(["view.changes", "view.history", "view.files"]);
+  it("视图顺序、面板标题与数字快捷键一致", () => {
+    const views = paletteItems(state()).filter((item) => item.group === "视图").slice(0, 5);
+    expect(views.map(({ id, title }) => [id, title])).toEqual([
+      ["view.changes", "改动"],
+      ["view.history", "提交历史"],
+      ["view.files", "文件"],
+      ["view.review", "审查"],
+      ["view.tags", "标签"],
+    ]);
+    views.forEach(({ id }, index) => {
+      const key = String(index + 1);
+      expect(commandById(id)?.shortcut).toBe(`${MODIFIER_LABEL} ${key}`);
+      expect(shortcutCommand({ key, ctrlKey: true })).toBe(id);
+      expect(shortcutCommand({ key, metaKey: true })).toBe(id);
+    });
+    expect(shortcutCommand({ key: "6", ctrlKey: true })).toBeNull();
+    expect(shortcutCommand({ key: "3", ctrlKey: true, shiftKey: true })).toBeNull();
     expect(commandById("view.task")).toBeUndefined();
-    const files = commandById("view.files")!;
-    expect(files.title).toBe("文件");
-    expect(files.shortcut).toBe(`${MODIFIER_LABEL} 3`);
-    // 原快捷键不变：改动 1、历史 2。
-    expect(commandById("view.changes")!.shortcut).toBe(`${MODIFIER_LABEL} 1`);
-    expect(commandById("view.history")!.shortcut).toBe(`${MODIFIER_LABEL} 2`);
   });
 
   it("没有仓库时文件视图不可用，原因与其它视图同源", () => {
@@ -80,28 +88,8 @@ describe("视图命令", () => {
     expect(commandReason(blame, state({ hasRepo: false }))).toBe("先打开一个仓库");
   });
 
-  it("数字键映射保持原意并把 3 交给文件视图", () => {
-    expect(shortcutCommand({ key: "1", ctrlKey: true })).toBe("view.changes");
-    expect(shortcutCommand({ key: "2", ctrlKey: true })).toBe("view.history");
-    expect(shortcutCommand({ key: "3", ctrlKey: true })).toBe("view.files");
-    expect(shortcutCommand({ key: "3", metaKey: true })).toBe("view.files");
-    // 审查是第四个视图：数字 4 对应审查工作台；5 对应标签视图，6 仍不对应任何视图。
-    expect(shortcutCommand({ key: "4", ctrlKey: true })).toBe("view.review");
-    expect(shortcutCommand({ key: "5", ctrlKey: true })).toBe("view.tags");
-    expect(shortcutCommand({ key: "6", ctrlKey: true })).toBeNull();
-    // Shift 仍然不参与数字视图切换。
-    expect(shortcutCommand({ key: "3", ctrlKey: true, shiftKey: true })).toBeNull();
-  });
-
-  it("命令面板里五个视图连续出现，顺序与快捷键 1/2/3/4/5 一致", () => {
-    const titles = paletteItems(state()).filter((item) => item.group === "视图").map((item) => item.title);
-    expect(titles.slice(0, 5)).toEqual(["改动", "提交历史", "文件", "审查", "标签"]);
-  });
-
   it("标签视图默认开启（R7），设置里显式关闭后说明原因，有仓库时才可用", () => {
     const tags = commandById("view.tags")!;
-    expect(tags.title).toBe("标签");
-    expect(tags.shortcut).toBe(`${MODIFIER_LABEL} 5`);
     expect(commandAvailable(tags, state())).toBe(true);
     expect(commandAvailable(tags, state({ tagsViewEnabled: false }))).toBe(false);
     expect(commandReason(tags, state({ tagsViewEnabled: false }))).toBe("标签视图已在设置里关闭");
@@ -124,7 +112,6 @@ describe("视图命令", () => {
     expect(commandAvailable(commandById("view.review")!, busy)).toBe(true);
     expect(commandReason(commandById("review.feedback")!, busy)).toBe("先写一条意见，再送回原任务");
     expect(commandReason(commandById("review.return")!, busy)).toBe("正在准备意见交接，请稍候。");
-    expect(commandById("view.review")!.shortcut).toContain("4");
   });
 
   it("文件视图的上下文件切换读文件视图自己的导航状态", () => {

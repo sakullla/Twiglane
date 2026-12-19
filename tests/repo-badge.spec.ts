@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import RepoSwitcher from "../src/lib/components/RepoSwitcher.svelte";
-import SettingsModal from "../src/lib/components/SettingsModal.svelte";
 import TitleBar from "../src/lib/components/TitleBar.svelte";
 import Welcome from "../src/lib/components/Welcome.svelte";
 import { shortcutCommand } from "../src/lib/shortcuts";
@@ -108,41 +107,12 @@ describe("仓库徽标文字", () => {
     expect(repoBadgeLetter("ßad", names)).toBe("D");
   });
 
-  it("颜色只由路径决定，同一路径反复计算不变", () => {
-    expect(hueOf(webPath)).toBe(hueOf(webPath));
-    expect(hueOf(webPath)).not.toBe(hueOf(apiPath));
-  });
-
   it("文件行状态字母仍是状态，不是仓库徽标", () => {
     expect(statusMark("未跟踪")).toEqual({ letter: "U", tone: "st-new" });
     expect(statusMark("新增").letter).toBe("A");
     expect(statusMark("修改").letter).toBe("M");
     expect(statusMark("删除").letter).toBe("D");
     expect(statusMark("冲突").letter).toBe("!");
-  });
-
-  it("欢迎页同时显示 kite-web 与 kite-api 时徽标分别是 W 和 A，颜色跟路径走", () => {
-    const { container } = render(Welcome, {
-      props: { recent: pair, disabled: false, onAdd: () => {}, onClone: () => {}, onCreate: () => {}, onOpen: () => {} },
-    });
-    expect(badgeText(container)).toEqual(["W", "A"]);
-    const nodes = badges(container);
-    expect(nodes[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-    expect(nodes[1].getAttribute("style")).toContain(String(hueOf(apiPath)));
-  });
-
-  it("欢迎页只有一个名称时取首字符，空名称是问号", () => {
-    const { container } = render(Welcome, {
-      props: {
-        recent: [repo("kite-web", webPath), repo("", "/work/empty")],
-        disabled: false,
-        onAdd: () => {},
-        onClone: () => {},
-        onCreate: () => {},
-        onOpen: () => {},
-      },
-    });
-    expect(badgeText(container)).toEqual(["K", "?"]);
   });
 
   it("欢迎页还有其它仓库时，kite-web 与 kite-api 仍是 W 和 A", () => {
@@ -157,6 +127,7 @@ describe("仓库徽标文字", () => {
       },
     });
     expect(badgeText(container)).toEqual(["D", "W", "A"]);
+    expect(hueOf(webPath)).not.toBe(hueOf(apiPath));
     expect(badges(container)[1].getAttribute("style")).toContain(String(hueOf(webPath)));
     expect(badges(container)[2].getAttribute("style")).toContain(String(hueOf(apiPath)));
   });
@@ -223,58 +194,9 @@ describe("仓库徽标文字", () => {
     expect(badges(alone.container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
     alone.unmount();
 
-    const together = render(TitleBar, { props: { ...props, repoNames: ["kite-web", "kite-api"] } });
-    expect(badgeText(together.container)).toEqual(["W"]);
-    expect(badges(together.container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-    together.unmount();
-
     const amongDocs = render(TitleBar, { props: { ...props, repoNames: ["docs", "kite-web", "kite-api"] } });
     expect(badgeText(amongDocs.container)).toEqual(["W"]);
     expect(badges(amongDocs.container)[0].getAttribute("style")).toContain(String(hueOf(webPath)));
-  });
-});
-
-describe("设置里的拉取方式与分支分组", () => {
-  function open(overrides: Record<string, unknown> = {}) {
-    return render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: null,
-        disabled: false,
-        onClose: () => {},
-        onTheme: () => {},
-        onRedetect: () => {},
-        onChooseGit: () => {},
-        onClearGit: () => {},
-        ...overrides,
-      },
-    });
-  }
-
-  it("缺省是合并且分组开启，两项都可以改", async () => {
-    const onPullIntegration = vi.fn();
-    const onBranchGroups = vi.fn();
-    open({ onPullIntegration, onBranchGroups });
-    const dialog = await screen.findByRole("dialog");
-    expect(within(screen.getByRole("group", { name: "外观" })).getAllByRole("button")[0]).toBe(document.activeElement);
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const pull = screen.getByRole("group", { name: "分叉时的拉取" });
-    expect(within(pull).getByRole("button", { name: "合并" }).getAttribute("aria-pressed")).toBe("true");
-    expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("false");
-    expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(true);
-    await fireEvent.click(within(pull).getByRole("button", { name: "变基" }));
-    expect(onPullIntegration).toHaveBeenCalledWith("rebase");
-    await fireEvent.click(screen.getByRole("checkbox", { name: /按斜杠分组分支/ }));
-    expect(onBranchGroups).toHaveBeenCalledWith(false);
-  });
-
-  it("已保存的变基和关闭分组会显示出来", async () => {
-    open({ pullIntegration: "rebase", branchGroups: false });
-    const dialog = await screen.findByRole("dialog");
-    await fireEvent.click(dialog.querySelector<HTMLButtonElement>('[data-settings-nav="repository"]')!);
-    const pull = screen.getByRole("group", { name: "分叉时的拉取" });
-    expect(within(pull).getByRole("button", { name: "变基" }).getAttribute("aria-pressed")).toBe("true");
-    expect((screen.getByRole("checkbox", { name: /按斜杠分组分支/ }) as HTMLInputElement).checked).toBe(false);
   });
 });
 

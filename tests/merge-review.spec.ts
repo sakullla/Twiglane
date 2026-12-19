@@ -554,6 +554,11 @@ describe("合并准备", () => {
 });
 
 describe("提交所在分支", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+
+  const runLookup = () => vi.advanceTimersByTimeAsync(120);
   const membership = (oid: string, name: string) => ({
     generation: 4, oid, total: 1, current: name,
     branches: [{ name, remote: false, current: true }],
@@ -563,10 +568,12 @@ describe("提交所在分支", () => {
     let old: (value: ReturnType<typeof membership>) => void = () => {};
     commitBranches.mockResolvedValueOnce(membership("a", "cached-main"));
     const view = render(CommitBranches, { repo: "/cache-race", oid: "a", generation: 4, nextId: () => 1, onGeneration: vi.fn() });
-    expect(await screen.findByText("cached-main")).toBeTruthy();
+    await runLookup();
+    expect(screen.getByText("cached-main")).toBeTruthy();
     commitBranches.mockImplementationOnce(() => new Promise((resolve) => { old = resolve; }));
     await view.rerender({ oid: "b" });
-    await waitFor(() => expect(commitBranches).toHaveBeenCalledTimes(2));
+    await runLookup();
+    expect(commitBranches).toHaveBeenCalledTimes(2);
     await view.rerender({ oid: "a" });
     old(membership("b", "stale-topic"));
     await tick();
@@ -578,11 +585,13 @@ describe("提交所在分支", () => {
     const pending: Array<(value: ReturnType<typeof membership>) => void> = [];
     commitBranches.mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
     const view = render(CommitBranches, { repo: "/bounded-branches", oid: "a", generation: 4, nextId: () => 1, onGeneration: vi.fn() });
-    await waitFor(() => expect(pending).toHaveLength(1));
+    await runLookup();
+    expect(pending).toHaveLength(1);
     await view.rerender({ oid: "b" });
-    await waitFor(() => expect(pending).toHaveLength(2));
+    await runLookup();
+    expect(pending).toHaveLength(2);
     await view.rerender({ oid: "c" });
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await runLookup();
     expect(pending).toHaveLength(2);
     await view.rerender({ active: false });
     pending[0](membership("a", "old-a"));
@@ -594,7 +603,7 @@ describe("提交所在分支", () => {
   });
 
   afterEach(() => {
-    document.body.innerHTML = "";
+    vi.useRealTimers();
     commitBranches.mockReset();
   });
 
@@ -605,29 +614,14 @@ describe("提交所在分支", () => {
       branches: [{ name: "main", remote: false, current: true }, ...names, { name: "origin/main", remote: true, current: false }],
     });
     render(CommitBranches, { props: { repo: "/r1", oid: "e".repeat(40), generation: 4, nextId: () => 1, onGeneration: vi.fn() } });
-    await waitFor(() => expect(document.querySelector(".cb-chip.current")?.textContent).toContain("main"));
+    await runLookup();
+    expect(document.querySelector(".cb-chip.current")?.textContent).toContain("main");
     expect(document.querySelectorAll(".cb-chip")).toHaveLength(6);
     await fireEvent.click(screen.getByRole("button", { name: "+4" }));
     expect(document.querySelectorAll(".cb-chip")).toHaveLength(10);
   });
 
-  it("已显示所在分支后，generation 再变也不重新查询，转圈停住", async () => {
-    commitBranches.mockResolvedValue({
-      generation: 4, oid: "a", total: 1, current: "main",
-      branches: [{ name: "topic", remote: false, current: false }],
-    });
-    const props = { repo: "/no-spin", oid: "a", generation: 4, nextId: () => 1, onGeneration: vi.fn() };
-    const view = render(CommitBranches, props);
-    expect(await screen.findByText(/不在当前分支 main/)).toBeTruthy();
-    expect(commitBranches).toHaveBeenCalledTimes(1);
-    await view.rerender({ ...props, generation: 5 });
-    await view.rerender({ ...props, generation: 6 });
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(commitBranches).toHaveBeenCalledTimes(1);
-    expect(document.querySelector(".commit-branches .spinner")).toBeNull();
-  });
-
-  it("检出分支变化时只改标记，不重新查询", async () => {
+  it("代次变化不重查所在分支，检出新分支时只更新标记", async () => {
     commitBranches.mockResolvedValue({
       generation: 4, oid: "a", total: 2, current: "main",
       branches: [
@@ -639,9 +633,14 @@ describe("提交所在分支", () => {
       repo: "/current-overlay", oid: "a", generation: 4, currentBranch: "main", nextId: () => 1, onGeneration: vi.fn(),
     };
     const view = render(CommitBranches, props);
-    expect(await screen.findByText(/不在当前分支 main/)).toBeTruthy();
+    await runLookup();
+    expect(screen.getByText(/不在当前分支 main/)).toBeTruthy();
+    await view.rerender({ ...props, generation: 5 });
+    await runLookup();
+    expect(commitBranches).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".commit-branches .spinner")).toBeNull();
     await view.rerender({ ...props, generation: 9, currentBranch: "topic" });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await runLookup();
     expect(commitBranches).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/不在当前分支/)).toBeNull();
     expect(document.querySelector(".cb-chip.current")?.textContent).toContain("topic");
@@ -655,8 +654,10 @@ describe("提交所在分支", () => {
       branches: [{ name: "topic", remote: false, current: false }],
     });
     render(CommitBranches, { props: { repo: "/r2", oid: "f".repeat(40), generation: 4, nextId: () => 1, onGeneration: vi.fn() } });
-    await fireEvent.click(await screen.findByRole("button", { name: "重试" }));
-    expect((await screen.findByText(/不在当前分支 main/)).textContent).toContain("main");
+    await runLookup();
+    await fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await runLookup();
+    expect(screen.getByText(/不在当前分支 main/)).toBeTruthy();
     expect(commitBranches).toHaveBeenCalledTimes(2);
   });
 });

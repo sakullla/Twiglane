@@ -795,9 +795,11 @@ mod tests {
         git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
         let base = git_out(&repo, &["rev-parse", "HEAD"], None);
         git(&repo, &["tag", "-a", "v1", "-m", "v1"]);
-        for index in 0..104 {
-            git(&repo, &["commit", "--allow-empty", "-m", &format!("change {index}")]);
-        }
+        crate::test_support::append_main_history(
+            &repo,
+            None,
+            (0..104).map(|index| (format!("change {index}"), 1_700_000_000 + index)),
+        );
         let head = git_out(&repo, &["rev-parse", "HEAD"], None);
         git(&repo, &["switch", "-c", "side", &base]);
         git(&repo, &["commit", "--allow-empty", "-m", "side work"]);

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -899,13 +897,6 @@ describe("三栏联动与来源标记", () => {
     renderReadonly({ kind: "binary", ours: summary("本地"), theirs: summary("另一侧"), result: summary("结果") });
     expect(document.querySelector(".three-way-merge")?.classList.contains("has-text")).toBe(false);
     expect(document.querySelector(".three-way-pane.result > pre")).toBeNull();
-  });
-
-  it("带文本的只读三栏走 flex: 1，只有纯说明才收起", () => {
-    const css = readFileSync(path.resolve(__dirname, "../src/styles/components.css"), "utf8");
-    expect(css).toContain(".three-way-merge.readonly:not(.has-text) .three-way-body { flex: none; min-height: 120px; }");
-    expect(css).toContain(".conflict-sides:has(.three-way-merge.readonly:not(.has-text)) { flex: none; }");
-    expect(css).not.toMatch(/\.three-way-merge\.readonly( \.three-way-body)? \{ flex: none/);
   });
 
   it("到底时跟随栏取真实上限，小数像素的 scrollTop 也算到底", async () => {

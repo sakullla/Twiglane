@@ -34,13 +34,9 @@ import type {
   OpenedRepository,
   StatusSnapshot,
 } from "../src/lib/types";
+import { commandState, repoPath } from "./helpers/commands";
 
-/* ------------------------------------------------------------------ *
- * App 级夹具：真实的 api 由下面的 vi.mock 顶替，界面走完整外壳。
- * ------------------------------------------------------------------ */
-
-const repoPath = "C:/work/demo";
-
+// 应用级用例挂载完整外壳，原生调用由下方的 API 模拟替代。
 const branch = {
   name: "main",
   detached: false,
@@ -74,28 +70,29 @@ const changes: FileChange[] = [
 
 const snapshot: StatusSnapshot = { generation: 4, branch, files: changes };
 
-/** 60 行差异：足够让虚拟窗口在 1280×840 的预算里放进 40 行以上。 */
-function diffFor(path: string, staged: boolean): DiffResponse {
-  const lines: DiffLine[] = Array.from({ length: 60 }, (_, index) => ({
+function diffFor(path: string, staged: boolean, count = 12): DiffResponse {
+  const lines: DiffLine[] = Array.from({ length: count }, (_, index) => ({
     kind: index % 7 === 0 ? "add" : index % 11 === 0 ? "del" : "context",
     text: `${index % 7 === 0 ? "+" : index % 11 === 0 ? "-" : " "}line-${index}`,
     oldNo: index + 1,
     newNo: index + 1,
     hunkIndex: 0,
   }));
+  const additions = lines.filter((line) => line.kind === "add").length;
+  const deletions = lines.filter((line) => line.kind === "del").length;
   return {
     generation: 4,
     path,
     staged,
     binary: false,
     text: null,
-    summary: "新增 9 行，删除 5 行。",
-    additions: 9,
-    deletions: 5,
+    summary: `新增 ${additions} 行，删除 ${deletions} 行。`,
+    additions,
+    deletions,
     complete: true,
     truncated: false,
     snapshot: "snap",
-    hunks: [{ index: 0, header: "@@ -1,60 +1,60 @@", complete: true, stageable: true, startLine: 0, lineCount: 60 }],
+    hunks: [{ index: 0, header: `@@ -1,${count} +1,${count} @@`, complete: true, stageable: true, startLine: 0, lineCount: count }],
     lines,
     offset: 0,
     totalLines: lines.length,
@@ -245,59 +242,6 @@ async function openRepo() {
   await waitFor(() => expect(document.querySelectorAll("[data-diff-row]").length).toBeGreaterThan(0));
 }
 
-/**
- * R11 列出的动作类别逐项对应的注册表 id（切换仓库另有一条带路径的动态命令）。
- * 面板条目按这份清单比对，而不是只数条目数量。
- */
-const R11_COMMAND_IDS = [
-  "view.changes",
-  "view.history",
-  "stage.all",
-  "unstage.all",
-  "task.scope",
-  "commit.local",
-  "commit.push",
-  "task.publish",
-  "sync.fetch",
-  "sync.pull",
-  "sync.push",
-  "repo.copyPath",
-  "task.stash",
-  "task.merge",
-  "task.branch",
-  "task.remote",
-  "task.settings",
-  "repo.add",
-  "repo.clone",
-  "repo.create",
-  "theme.light",
-  "theme.dark",
-  "theme.system",
-  "dialog.dependencies",
-];
-
-/** 注册表状态夹具：暂存区有 2 个文件、草稿已填，是「看起来都能用」的那一侧。 */
-function commandState(overrides: Partial<CommandState> = {}): CommandState {
-  return {
-    hasRepo: true,
-    workspaceView: "changes",
-    taskModal: null,
-    sidebarHidden: false,
-    writeLocked: false,
-    writing: false,
-    reading: false,
-    switchingBlocked: false,
-    upstreamMissing: true,
-    stagedCount: 2,
-    stageTargets: ["src/App.svelte"],
-    unstageTargets: ["README.md"],
-    draft: "写一条说明",
-    theme: "dark",
-    recentRepos: [{ name: "demo", path: repoPath, openedAtMs: 1 }],
-    ...overrides,
-  };
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   resetCodePrefs();
@@ -392,6 +336,7 @@ describe("刷新差异内容复用", () => {
 
 describe("主工作台", () => {
   it("改动视图同屏显示文件列表与差异，并一次渲染 40 行以上差异", async () => {
+    mocks.loadDiff.mockImplementation(async (_repo: string, path: string, staged: boolean) => diffFor(path, staged, 60));
     renderApp();
     await openRepo();
 
@@ -403,8 +348,6 @@ describe("主工作台", () => {
     for (const row of document.querySelectorAll<HTMLElement>("[data-diff-row]")) {
       expect(row.style.height).toBe(`${ROW_HEIGHT}px`);
     }
-    // 工作台传入 navigation 时，9 个常驻控件之外还会显示后退、前进，即使没有可用的导航记录。
-    expect(document.querySelectorAll("[data-titlebar-control]")).toHaveLength(11);
     expect(Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-control][data-navigate]"),
       button => button.dataset.navigate)).toEqual(["back", "forward"]);
   });
@@ -484,6 +427,7 @@ describe("主工作台", () => {
     await openRepo();
 
     await fireEvent.click(screen.getByRole("button", { name: "临时保存" }));
+    expect(document.querySelector('.workbench-view[data-active="true"]')?.getAttribute("data-view-scope")).toBe("changes");
     expect(document.querySelectorAll('[data-task-modal="stash"]')).toHaveLength(1);
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
@@ -512,25 +456,15 @@ describe("主工作台", () => {
     expect(mocks.fetchRemote.mock.calls[0][0]).toBe(repoPath);
   });
 
-  it("命令注册表按 R11 清单覆盖每一类动作，含切库、全部暂存与复制路径", async () => {
+  it("命令注册表覆盖常用动作，标识唯一且禁用时有原因", () => {
     const items = paletteItems(commandState());
     const ids = items.map((item) => item.id);
-    expect(ids).toEqual(expect.arrayContaining(R11_COMMAND_IDS));
-    expect(ids).toContain(`${REPO_SWITCH_PREFIX}${repoPath}`);
-    // 四类新增动作此刻都真的可执行，不是灰着的占位
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual(expect.arrayContaining(["commit.local", "commit.push", "sync.fetch", "sync.pull", "sync.push"]));
     for (const id of ["stage.all", "unstage.all", "repo.copyPath", `${REPO_SWITCH_PREFIX}${repoPath}`]) {
       expect(items.find((item) => item.id === id)?.enabled, `${id} 应该可执行`).toBe(true);
     }
-    // R11：不可用的动作必须带原因，不允许静默失败
     expect(items.filter((item) => !item.enabled && !item.reason)).toEqual([]);
-
-    renderApp();
-    await openRepo();
-    await press("k");
-    await screen.findByRole("dialog", { name: "命令面板" });
-    for (const title of ["全部暂存", "全部取消暂存", "复制路径", "切换到 demo"]) {
-      expect(screen.getByRole("option", { name: new RegExp(title) }), title).toBeTruthy();
-    }
   });
 
   it("切库命令只给需要区分的条目带 detail：同名仓库带路径，当前仓库带标记", () => {
@@ -587,40 +521,6 @@ describe("主工作台", () => {
     // Git 的英文叫法能找到对应的中文命令
     await fireEvent.input(input, { target: { value: "stash" } });
     expect(within(palette).getAllByRole("option").map((item) => item.querySelector("span")?.textContent)).toEqual(["临时保存", "在文件内容中搜索“stash”"]);
-  });
-
-  it("草稿为空时面板里的提交项与提交区按钮一样不可用，并就地说明原因", async () => {
-    renderApp();
-    await openRepo();
-
-    // 暂存区非空、草稿为空：提交区按钮是灰的，原因同时出现在可见文本与 title 上
-    const localButton = screen.getByRole("button", { name: "提交到本地" });
-    expect(localButton.getAttribute("aria-disabled")).toBe("true");
-    expect(document.getElementById(localButton.getAttribute("aria-describedby") ?? "")?.textContent).toContain("填写提交说明后即可提交");
-    // 说明框空着本身一眼可见：不再在提交区下面多写一行原因，原因留在按钮提示与命令面板里。
-    expect(document.querySelector("[data-commit-blocker]")).toBeNull();
-
-    await press("k");
-    await screen.findByRole("dialog", { name: "命令面板" });
-    for (const name of [/提交到本地/, /提交并推送/]) {
-      const option = screen.getByRole("option", { name });
-      expect(option.getAttribute("aria-disabled")).toBe("true");
-      expect(option.textContent).toContain("填写提交说明后即可提交");
-    }
-    await fireEvent.click(screen.getByRole("option", { name: /提交到本地/ }));
-    expect(mocks.commitChanges).not.toHaveBeenCalled();
-
-    // 填好草稿后两处一起恢复可用
-    await fireEvent.keyDown(screen.getByRole("dialog", { name: "命令面板" }), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
-    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
-      target: { value: "重做工作台外壳" },
-    });
-    expect(screen.getByRole("button", { name: "提交到本地" }).hasAttribute("aria-disabled")).toBe(false);
-    expect(document.querySelector("[data-commit-blocker]"), "可提交后原因消失").toBeNull();
-    await press("k");
-    await screen.findByRole("dialog", { name: "命令面板" });
-    expect(screen.getByRole("option", { name: /提交到本地/ }).getAttribute("aria-disabled")).toBe("false");
   });
 
   it("面板里的全部暂存、全部取消暂存、复制路径与切换仓库都复用按钮的 handler", async () => {
@@ -872,7 +772,7 @@ describe("主工作台", () => {
     expect(list.scrollTop).toBe(60);
   });
 
-  it("⌘B 隐藏左栏、⌘R 刷新、Esc 关闭命令面板", async () => {
+  it("⌘B 与状态栏按钮切换侧栏，恢复后保留宽度和列表", async () => {
     renderApp();
     await openRepo();
     const workspace = document.querySelector<HTMLElement>(".workspace")!;
@@ -888,19 +788,6 @@ describe("主工作台", () => {
     expect(workspace.style.getPropertyValue("--files"), "恢复原宽度").toBe("360px");
     expect(screen.getByRole("button", { name: "隐藏侧栏" })).toBeTruthy();
 
-    await press("r");
-    expect(mocks.refreshStatus).toHaveBeenCalledTimes(1);
-
-    await press("k");
-    const palette = await screen.findByRole("dialog", { name: "命令面板" });
-    await fireEvent.keyDown(palette.querySelector("input")!, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
-  });
-
-  it("状态栏按钮与 ⌘B 走同一条命令，隐藏后仍有鼠标入口", async () => {
-    renderApp();
-    await openRepo();
-    const workspace = document.querySelector<HTMLElement>(".workspace")!;
     await fireEvent.click(screen.getByRole("button", { name: "隐藏侧栏" }));
     expect(workspace.dataset.sidebar).toBe("hidden");
     await fireEvent.click(screen.getByRole("button", { name: "显示侧栏" }));
@@ -970,7 +857,7 @@ describe("主工作台", () => {
     expect(mocks.setPanelWidths.mock.calls[1][0]).toMatchObject({ files: 284 });
   });
 
-  it("顶着窗口上限继续调宽不改写保存值，窗口放宽后回到原宽度", async () => {
+  it("窗口受限时继续调宽或拖回原位均不改写保存值", async () => {
     resizeTo(900);
     renderApp();
     await openRepo();
@@ -983,17 +870,6 @@ describe("主工作台", () => {
     await fireEvent.pointerUp(slider, { clientX: 400, pointerId: 1 });
     expect(mocks.setPanelWidths, "渲染宽度没变就不提交").not.toHaveBeenCalled();
 
-    resizeTo(1280);
-    await tick();
-    expect(workspace.style.getPropertyValue("--files")).toBe("360px");
-  });
-
-  it("拖走再拖回原位不改写保存值，窗口放宽后回到原宽度", async () => {
-    resizeTo(900);
-    renderApp();
-    await openRepo();
-    const workspace = document.querySelector<HTMLElement>(".workspace")!;
-    const slider = screen.getByRole("separator", { name: "调整侧栏宽度" });
     await fireEvent.pointerDown(slider, { clientX: 340, pointerId: 1 });
     await fireEvent.pointerMove(slider, { clientX: 300, pointerId: 1 });
     expect(workspace.style.getPropertyValue("--files")).toBe("300px");

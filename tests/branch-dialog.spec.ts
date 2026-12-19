@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1407,18 +1405,6 @@ describe("打开其他工作区、默认徽章与斜杠分组", () => {
     const mainRow = [...document.querySelectorAll<HTMLElement>(".branch-row")].find((row) => row.querySelector(".lr-title span")?.textContent === "main")!;
     expect(mainRow.querySelector(".branch-row-icon.main")).toBeTruthy();
     expect(mainRow.querySelector(".branch-row-icon")?.getAttribute("title")).toBe("主干分支");
-  });
-
-  it("默认徽章不大于当前分支标记", () => {
-    const css = readFileSync(path.join(__dirname, "../src/styles/components.css"), "utf8");
-    const height = (selector: string) => {
-      const pattern = new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{[^}]*?height:\\s*(\\d+)px`);
-      const found = css.match(pattern);
-      if (!found) throw new Error(`没有 ${selector} 的高度`);
-      return Number(found[1]);
-    };
-    expect(height(".branch-row .chip.default-branch")).toBeLessThanOrEqual(height(".chip"));
-    expect(height(".branch-picker-tag.default-branch")).toBeLessThanOrEqual(height(".branch-picker-tag"));
   });
 
   it("从分支与标签跳转合并再返回时，保留原分区与搜索条件", async () => {

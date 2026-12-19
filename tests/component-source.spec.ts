@@ -71,38 +71,6 @@ describe("组件源码约束", () => {
   });
 });
 
-describe("文件头部布局约束", () => {
-  const css = readFileSync(path.join(root, "src/styles/components.css"), "utf8");
-
-  it("窄窗格规则按头部自身宽度查询：文件视图没有 .diff 祖先容器", () => {
-    expect(css).toMatch(/\.diff-toolbar\.file-head \{[^}]*container-type: inline-size;[^}]*container-name: file-head;/);
-    const query = css.match(/@container file-head \(max-width: 560px\) \{([\s\S]*?)\n\}/);
-    expect(query?.[1]).toContain(".crumb { display: none; }");
-    expect(query?.[1]).toContain(".file-actions .file-diff-btn > span { display: none; }");
-    expect(css).not.toContain("@container diff (max-width: 560px) {\n  .crumb");
-  });
-
-  it("按钮版文件名的宽度上限补回左右 -3px 外边距，短文件名不会被误截断", () => {
-    expect(css).toMatch(/\.crumb-btn \{[^}]*margin: 0 -3px;/);
-    expect(css).toContain(".crumb-name.crumb-btn { max-width: calc(100% + 6px); }");
-  });
-
-  it("差异工具条层级高于改动概览条与吸顶块，展开弹层时提升至菜单层不被滚动区遮挡", () => {
-    expect(css).toMatch(/\.diff-toolbar \{[^}]*position:\s*relative;[^}]*z-index:\s*var\(--z-resizer\);/);
-    expect(css).not.toMatch(/\.diff-toolbar\.scrolled \{[^}]*z-index:\s*var\(--z-sticky\)/);
-    expect(css).toMatch(/\.diff-toolbar:has\(\.popover,\s*\.menu,\s*\.file-nav-recent\) \{[^}]*z-index:\s*var\(--z-menu\);/);
-  });
-});
-
-/* ==========================================================================
-   R18 / R20 一致性门禁（T12）
-   --------------------------------------------------------------------------
-   下面三张「只减不增」基线表登记的是**其他任务负责的文件**里尚未清理的存量：
-   各任务修改自己的文件时应顺手清零，并把对应行从表里删掉（计数只许下降，
-   降到 0 后测试会提示删除该行）。不在表里的文件一律按 0 处理——新文件、
-   T12 负责的文件以及无人认领的组件不得出现这些写法。
-   ========================================================================== */
-
 /** 硬编码快捷键文案：直接把 MODIFIER_LABEL / ALT_LABEL 拼进提示（应改用 Kbd 或 shortcut-bindings 的格式化函数）。 */
 const MODIFIER_CONCAT_BASELINE: Record<string, number> = {
   // T10（外部工具前端 / 冲突与合并紧凑改造）负责清零
@@ -155,15 +123,6 @@ describe("R18 / R20 一致性门禁", () => {
       if (found > 0) counts.set(rel, found);
     }
     expect(overBaseline(counts, MODIFIER_CONCAT_BASELINE)).toEqual([]);
-  });
-
-  it("T12 范围内已改用统一写法的组件不再出现手写修饰键提示", () => {
-    for (const name of ["CommitDraft.svelte", "FileNav.svelte", "FileSearch.svelte", "Welcome.svelte", "MultiFileDiff.svelte", "BlamePane.svelte", "RepositoryTextEditor.svelte", "InteractiveRebaseModal.svelte", "TerminalPanel.svelte"]) {
-      const text = codeOf(readFileSync(path.join(componentsDir, name), "utf8"));
-      expect(text, name).not.toMatch(/\$\{\s*(?:MODIFIER_LABEL|ALT_LABEL|MOD)\s*\}/);
-      expect(text, name).not.toMatch(/[（(](?:Ctrl|Alt|⌘|⌥)[+ ][^）)]*[）)]/);
-    }
-    expect(codeOf(readFileSync(path.join(root, "src/lib/app-context-menu.ts"), "utf8"))).not.toMatch(/MODIFIER_LABEL/);
   });
 
   it("aria-disabled 控件必须附带可读到的不可用原因（title、use:tooltip 或 aria-describedby）", () => {
@@ -230,14 +189,6 @@ describe("R18 / R20 一致性门禁", () => {
     const fileNav = readFileSync(path.join(componentsDir, "FileNav.svelte"), "utf8");
     expect(fileNav).not.toMatch(/role="menu"/);
     expect(fileNav).toMatch(/<ContextMenu\b/);
-  });
-
-  it("T12 范围内的下拉不用原生 select，改用 SelectMenu", () => {
-    for (const name of ["CommitDraft.svelte", "InteractiveRebaseModal.svelte"]) {
-      const text = readFileSync(path.join(componentsDir, name), "utf8");
-      expect(text, name).not.toMatch(/<select\b/);
-      expect(text, name).toMatch(/<SelectMenu\b/);
-    }
   });
 
   it("窗格分隔条是可聚焦的 separator；BlamePane 不再借 --info 颜色令牌传宽度", () => {

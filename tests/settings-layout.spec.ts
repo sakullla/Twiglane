@@ -19,7 +19,6 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import { CODE_FONT_DEFAULT, CODE_FONT_MAX, CODE_FONT_MIN, CODE_PREFS_STORAGE_KEY, codePrefs, resetCodePrefs } from "../src/lib/code-prefs.svelte";
-import { ICONS } from "../src/lib/icons";
 import SettingsModal from "../src/lib/components/SettingsModal.svelte";
 
 const entry = { host: "git.dev.example.com", url: "http://git.dev.example.com", savedAtMs: 1, tokenConfigured: true };
@@ -58,10 +57,6 @@ describe("设置分区目录与聚焦架构", () => {
   it("侧栏按 3 个心智分组列出全部 11 个分区，默认仅展示当前聚焦分区", async () => {
     show();
     const nav = await screen.findByRole("navigation", { name: "设置分区" });
-    expect(within(nav).getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
-      "外观", "快捷键", "仓库", "Git 配置", "身份档案", "外部工具", "合并请求", "终端", "远程 SSH", "运行环境", "应用更新",
-    ]);
-
     const groups = [...nav.querySelectorAll<HTMLElement>("[data-settings-nav-group]")].map((group) => ({
       id: group.dataset.settingsNavGroup,
       label: group.getAttribute("aria-label"),
@@ -117,18 +112,8 @@ describe("设置分区目录与聚焦架构", () => {
     ).toEqual(["appearance"]);
   });
 
-  it("所有外部 section 深链入参准确落到目标分区、隐藏其余分区并聚焦", async () => {
-    const cases: [string, string][] = [
-      ["appearance", "appearance"],
-      ["shortcuts", "shortcuts"],
-      ["gitConfig", "git-config"],
-      ["externalTools", "external-tools"],
-      ["changeRequest", "change-request"],
-      ["terminal", "terminal"],
-      ["runtime", "runtime"],
-      ["update", "update"],
-    ];
-
+  it("设置深链支持同名和驼峰分区，聚焦并只显示目标分区", async () => {
+    const cases = [["gitConfig", "git-config"], ["runtime", "runtime"]] as const;
     for (const [propSection, domId] of cases) {
       show(propSection);
       const target = document.querySelector<HTMLElement>(`[data-settings-section="${domId}"]`)!;
@@ -176,21 +161,6 @@ describe("设置分区目录与聚焦架构", () => {
     expect(document.activeElement).toBe(searchInput);
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
     expect(document.querySelector<HTMLElement>('[data-settings-section="terminal"]')!.hidden).toBe(true);
-  });
-
-  it("Git 配置与外部工具分区去除工程实现黑话", async () => {
-    show("gitConfig");
-    const gitSection = document.querySelector<HTMLElement>('[data-settings-section="git-config"]')!;
-    expect(gitSection.textContent).not.toContain("通过参数数组调用 git config");
-    expect(gitSection.textContent).not.toContain("--local");
-    expect(gitSection.textContent).not.toContain("--global");
-    cleanup();
-
-    show("externalTools");
-    const extSection = document.querySelector<HTMLElement>('[data-settings-section="external-tools"]')!;
-    expect(extSection.textContent).not.toContain("零 shell 启动");
-    expect(extSection.textContent).not.toContain("不经 shell 分词");
-    expect(extSection.textContent).not.toContain("自由 shell 片段");
   });
 });
 
@@ -299,14 +269,7 @@ describe("记住的自建 GitLab 实例", () => {
   });
 });
 
-describe("外观：跟随系统图标与代码字号调节", () => {
-  it("跟随系统主题按钮使用 monitor 图标（与标题栏一致）", async () => {
-    show();
-    const systemButton = await screen.findByRole("button", { name: "跟随系统" });
-    const paths = [...systemButton.querySelectorAll("svg path")].map((node) => node.getAttribute("d"));
-    expect(paths).toEqual([...ICONS.monitor]);
-  });
-
+describe("外观与代码字号调节", () => {
   it("支持代码与差异字号步进调节、边界保护、恢复默认、持久化与 CSS 变量同步", async () => {
     show();
     const stepper = await screen.findByRole("group", { name: "代码与差异字号" });

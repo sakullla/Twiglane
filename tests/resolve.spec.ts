@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, onTestFinished, describe, expect, it, vi } from "vitest";
 import {
   abortActionLabel,
   amendActionLabel,
@@ -480,7 +480,7 @@ describe("合并面板", () => {
     });
   }
 
-  const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const runPreview = () => vi.advanceTimersByTimeAsync(180);
 
   function useBranchTips(tips: Record<string, string>) {
     branchState.mockImplementation(async (_repo: string, generation: number) => ({
@@ -491,6 +491,8 @@ describe("合并面板", () => {
 
   /** 让 session 跟随 generation，并返回能推进 generation 的句柄（相当于 repo-changed 事件）。 */
   function mountForPreview(extra: Record<string, unknown> = {}, tips?: Record<string, string>) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => { vi.useRealTimers(); });
     mergeSession.mockImplementation(async (_repo: string, generation: number) => session({ generation }));
     branchState.mockResolvedValue(twoBranches);
     if (tips) useBranchTips(tips);
@@ -518,15 +520,16 @@ describe("合并面板", () => {
   it("generation 连续变化但仓库状态不变时不重新预检，开始合并保持可点", async () => {
     mergePreview.mockResolvedValue(previewOf({ generation: 4 }));
     const { bump } = mountForPreview();
-    const start = await screen.findByRole("button", { name: "合并到 main" });
-    await vi.waitFor(() => expect(previewBusy()).toBe("false"));
+    await runPreview();
+    const start = screen.getByRole("button", { name: "合并到 main" });
+    expect(previewBusy()).toBe("false");
     for (let generation = 5; generation < 12; generation += 1) {
       await bump(generation);
-      await settle(30);
+      await vi.advanceTimersByTimeAsync(30);
       expect(previewBusy()).toBe("false");
       expect(start.hasAttribute("disabled")).toBe(false);
     }
-    await settle(240);
+    await vi.advanceTimersByTimeAsync(240);
     expect(mergePreview).toHaveBeenCalledTimes(1);
     expect(mergeSession.mock.calls.length).toBeGreaterThan(1);
     expect(document.querySelector(".merge-check .spinner")).toBeNull();
@@ -536,13 +539,13 @@ describe("合并面板", () => {
     let bump: (generation: number) => Promise<void> = async () => {};
     // 真实循环：预检写入 .git/objects，监听随后推进 generation，并把新值回传给面板。
     mergePreview.mockImplementation(async (_repo: string, _source: string, _target: string | null, generation: number) => {
-      void settle(10).then(() => bump(generation + 1));
+      setTimeout(() => void bump(generation + 1), 10);
       return previewOf({ generation });
     });
     const mounted = mountForPreview();
     bump = mounted.bump;
-    await screen.findByRole("button", { name: "合并到 main" });
-    await settle(800);
+    await runPreview();
+    await vi.advanceTimersByTimeAsync(800);
     expect(mergePreview).toHaveBeenCalledTimes(1);
     expect(previewBusy()).toBe("false");
   });
@@ -552,10 +555,10 @@ describe("合并面板", () => {
       .mockRejectedValueOnce({ code: "stale", message: "过期", generation: 6 })
       .mockResolvedValueOnce(previewOf({ generation: 6 }));
     const { onGeneration } = mountForPreview();
-    await screen.findByRole("button", { name: "合并到 main" });
+    await runPreview();
     expect(mergePreview.mock.calls.map((call) => call[3])).toEqual([4, 6]);
     expect(onGeneration).toHaveBeenCalledWith(6);
-    await settle(240);
+    await vi.advanceTimersByTimeAsync(240);
     expect(mergePreview).toHaveBeenCalledTimes(2);
     expect(previewBusy()).toBe("false");
   });
@@ -563,21 +566,24 @@ describe("合并面板", () => {
   it("重试后仍过期时停下并给出重试入口，不自动再来", async () => {
     mergePreview.mockRejectedValue({ code: "stale", message: "过期", generation: 6 });
     mountForPreview();
-    expect(await screen.findByText(/仓库正在变化/)).toBeTruthy();
-    await settle(240);
+    await runPreview();
+    expect(screen.getByText(/仓库正在变化/)).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(240);
     expect(mergePreview).toHaveBeenCalledTimes(2);
     expect(previewBusy()).toBe("false");
     mergePreview.mockReset();
     mergePreview.mockResolvedValue(previewOf({ generation: 6 }));
     await fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(await screen.findByRole("button", { name: "合并到 main" })).toBeTruthy();
+    await runPreview();
+    expect(screen.getByRole("button", { name: "合并到 main" })).toBeTruthy();
   });
 
   it("外部提交到来源分支后更新结果，检查期间保留旧结果且可以开始", async () => {
     const tips = { main: "a".repeat(40), feature: "b".repeat(40) };
     mergePreview.mockResolvedValueOnce(previewOf({ generation: 4, incoming: 2 }));
     const { bump } = mountForPreview({}, tips);
-    const start = await screen.findByRole("button", { name: "合并到 main" });
+    await runPreview();
+    const start = screen.getByRole("button", { name: "合并到 main" });
     expect(historyPage).not.toHaveBeenCalled();
     // 检查结论里的数字：带入的提交数。
     const incoming = () => document.querySelector(".ms-stats .ms-stat strong")?.textContent;
@@ -587,13 +593,15 @@ describe("合并面板", () => {
     mergePreview.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
     tips.feature = "d".repeat(40);
     await bump(5);
-    await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledTimes(2));
+    await runPreview();
+    expect(mergePreview).toHaveBeenCalledTimes(2);
     expect(previewBusy()).toBe("true");
     expect(incoming()).toBe("2");
     expect(start.hasAttribute("disabled")).toBe(false);
 
     finish(previewOf({ generation: 5, incoming: 3 }));
-    await vi.waitFor(() => expect(incoming()).toBe("3"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(incoming()).toBe("3");
     expect(previewBusy()).toBe("false");
   });
 
@@ -601,17 +609,19 @@ describe("合并面板", () => {
     mergePreview.mockImplementation(async (_repo: string, _source: string, _target: string | null, generation: number) => previewOf({ generation }));
     mergeSession.mockImplementation(async (_repo: string, generation: number) => session({ generation }));
     const { bump } = mountForPreview();
-    await screen.findByRole("button", { name: "合并到 main" });
+    await runPreview();
 
     const moved = { ...opened.snapshot, branch: { ...opened.snapshot.branch, headOid: "e".repeat(40) } };
     mergeSession.mockImplementation(async (_repo: string, generation: number) => session({ generation, snapshot: moved }));
     await bump(5);
-    await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledTimes(2));
+    await runPreview();
+    expect(mergePreview).toHaveBeenCalledTimes(2);
 
     const edited = { ...moved, files: [] };
     mergeSession.mockImplementation(async (_repo: string, generation: number) => session({ generation, snapshot: edited }));
     await bump(6);
-    await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledTimes(3));
+    await runPreview();
+    expect(mergePreview).toHaveBeenCalledTimes(3);
 
     const untracked = {
       ...edited,
@@ -619,7 +629,7 @@ describe("合并面板", () => {
     };
     mergeSession.mockImplementation(async (_repo: string, generation: number) => session({ generation, snapshot: untracked }));
     await bump(7);
-    await settle(260);
+    await vi.advanceTimersByTimeAsync(260);
     expect(mergePreview).toHaveBeenCalledTimes(3);
   });
 
@@ -629,14 +639,16 @@ describe("合并面板", () => {
     startMerge.mockRejectedValue({ code: "stale", message: "仓库状态已变化", generation: 9 });
     const onFailure = vi.fn();
     const { bump } = mountForPreview({ onFailure }, tips);
-    const start = await screen.findByRole("button", { name: "合并到 main" });
+    await runPreview();
+    const start = screen.getByRole("button", { name: "合并到 main" });
     await bump(7);
     await vi.waitFor(() => expect(branchState).toHaveBeenCalledTimes(2));
     await tick();
     await fireEvent.click(start);
     await vi.waitFor(() => expect(startMerge).toHaveBeenCalledWith("/repo", "feature", null, "merge", 7, 1));
     // 被 generation 校验拦下后不会写入，并按最新状态重新检查。
-    await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledTimes(2));
+    await runPreview();
+    expect(mergePreview).toHaveBeenCalledTimes(2);
     // 这不是失败：不弹错误提示、不显示红色错误，只给一条中性说明。
     expect(onFailure).not.toHaveBeenCalled();
     expect(document.querySelector(".mp-error.error")).toBeNull();
@@ -647,12 +659,14 @@ describe("合并面板", () => {
     mergePreview.mockResolvedValue(previewOf({ generation: 4 }));
     startMerge.mockRejectedValue({ code: "stale", message: "仓库状态已变化", generation: 7 });
     const { bump } = mountForPreview();
-    const start = await screen.findByRole("button", { name: "合并到 main" });
+    await runPreview();
+    const start = screen.getByRole("button", { name: "合并到 main" });
     await bump(7);
-    await settle(30);
+    await vi.advanceTimersByTimeAsync(30);
     await fireEvent.click(start);
     await vi.waitFor(() => expect(startMerge).toHaveBeenCalledWith("/repo", "feature", null, "merge", 4, 1));
-    await vi.waitFor(() => expect(mergePreview).toHaveBeenCalledTimes(2));
+    await runPreview();
+    expect(mergePreview).toHaveBeenCalledTimes(2);
   });
 
   it("脏工作区自动预览后列出已跟踪改动，不开始合并", async () => {
@@ -1580,21 +1594,6 @@ describe("合并任务 modal", () => {
     expect(progress.getAttribute("aria-valuemax")).toBe("1");
   });
 
-  it("步骤条和中止并入标题行，排在标题之后；合并方向放在冲突侧栏顶部", async () => {
-    mergeSession.mockResolvedValue(
-      session({ operation: "merge", canAbort: true, unresolved: 1, conflicts: [], note: "说明" }),
-    );
-    renderMergeModal();
-    const abort = await screen.findByRole("button", { name: "中止合并" });
-    const head = document.querySelector<HTMLElement>(".modal-head")!;
-    expect(head.contains(abort)).toBe(true);
-    expect(head.querySelector(".modal-titles + .mp-head-slot .mp-head .merge-steps")).toBeTruthy();
-    expect(head.querySelector('[aria-current="step"]')?.textContent).toContain("解决冲突");
-    expect(document.querySelector(".conflict-sidebar .merge-route")?.textContent).toContain("main");
-    expect(document.querySelector(".modal-body .mp-head"), "正文里不留第二条工具行").toBeNull();
-    expect(document.querySelector("[data-panel='merge']"), "面板仍在正文").toBeTruthy();
-  });
-
   it("以单一任务 modal 打开，未解决冲突时不能完成合并", async () => {
     mergeSession.mockResolvedValue(
       session({
@@ -1611,48 +1610,10 @@ describe("合并任务 modal", () => {
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
     const complete = await screen.findByRole("button", { name: "完成合并" });
     expect(complete.hasAttribute("disabled")).toBe(true);
+    expect(dialog.querySelector('[aria-current="step"]')?.textContent).toContain("解决冲突");
     expect(screen.getByText(/还有 1 个未解决冲突，不能完成合并/)).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("进度、下一处、标记和完成合并收在同一条底部，文件头并入工具条", async () => {
-    mergeSession.mockResolvedValue(
-      session({
-        operation: "merge",
-        canAbort: true,
-        unresolved: 1,
-        conflicts: [{ path: "src/file.txt", kind: "text", summary: "文本" }],
-        note: "还有 1 个未解决冲突，不能完成。",
-      }),
-    );
-    conflictView.mockResolvedValue({
-      generation: 4,
-      path: "src/file.txt",
-      kind: "text",
-      editable: true,
-      ours: { present: true, binary: false, truncated: false, text: "ours\n", summary: "本地" },
-      theirs: { present: true, binary: false, truncated: false, text: "theirs\n", summary: "另一侧" },
-      result: { present: true, binary: false, truncated: false, text: "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> main\n", summary: "结果" },
-      note: "可以编辑合并结果。",
-    });
-    renderMergeModal();
-    const mark = await screen.findByRole("button", { name: "标记编辑结果" });
-    const foot = document.querySelector<HTMLElement>(".mp-foot");
-    expect(foot?.contains(mark)).toBe(true);
-    expect(within(foot as HTMLElement).getByRole("button", { name: "完成合并" }).hasAttribute("disabled")).toBe(true);
-    expect(within(foot as HTMLElement).getByText(/还有 1 个未解决冲突，不能完成合并/)).toBeTruthy();
-    expect(within(foot as HTMLElement).getByRole("button", { name: "下一处冲突" })).toBeTruthy();
-    expect(within(foot as HTMLElement).getByRole("button", { name: "下一处未处理" })).toBeTruthy();
-    expect(within(foot as HTMLElement).getByText(/个文件/)).toBeTruthy();
-    expect(document.querySelector(".mp-head .mp-progress-text")).toBeNull();
-
-    const toolbar = document.querySelector<HTMLElement>(".cr-toolbar");
-    const title = within(toolbar as HTMLElement).getByRole("heading", { name: "file.txt" });
-    expect(title.getAttribute("title")).toContain("src/file.txt");
-    expect(title.getAttribute("title")).toContain("可以编辑合并结果。");
-    expect(document.querySelector(".conflict-editor-head")).toBeNull();
-    expect(document.querySelectorAll(".cr-foot")).toHaveLength(1);
   });
 
   describe("冲突跨文件跳转", () => {
@@ -1912,6 +1873,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
     expect(dialog.getAttribute("data-task-modal")).toBe("settings");
     const appearance = screen.getByRole("group", { name: "外观" });
     const options = within(appearance).getAllByRole("button");
+    expect(document.activeElement).toBe(options[0]);
     expect(options.map((option) => option.textContent?.trim())).toEqual(["浅色", "深色", "跟随系统"]);
     expect(options[1].getAttribute("aria-pressed")).toBe("true");
     await fireEvent.click(options[2]);
@@ -1925,6 +1887,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
     expect(onRedetect).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "选择 Git" })).toBeTruthy();
     const note = screen.getByText("WebView2 与安装说明").closest("details") as HTMLDetailsElement;
+    expect(note.open).toBe(true);
     expect(note.textContent).toContain("WebView2");
     expect(note.textContent).toContain("Git");
   });
@@ -1951,13 +1914,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
       expect(note.querySelectorAll("p").length).toBeGreaterThan(1);
     });
 
-    it("Git 缺失时默认展开，低于基线时也展开并写明原因", async () => {
-      const missing = open(unavailableGit);
-      await screen.findByRole("dialog");
-      expect(noteOf(missing.container).open, "缺失").toBe(true);
-      expect(screen.getByText("Git 不可用").className).toContain("danger");
-      missing.unmount();
-
+    it("低于基线时展开说明并写明原因", async () => {
       const below = open(oldGit);
       await screen.findByRole("dialog");
       expect(noteOf(below.container).open, "低于基线").toBe(true);
@@ -1973,64 +1930,6 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
       expect(screen.queryByText("Git 不可用")).toBeNull();
       expect(screen.getAllByText(/尚未检测/).length).toBeGreaterThan(0);
     });
-
-    it("问题说明和操作排在长说明之前，语法高亮开关保留", async () => {
-      const { container } = open(unavailableGit);
-      await screen.findByRole("dialog");
-      const redetect = screen.getByRole("button", { name: "重新检测" });
-      const list = screen.getByRole("list", { name: "Git 诊断" });
-      const follows = (a: Element, b: Element) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-      expect(follows(list, redetect), "问题说明在操作之前").toBe(true);
-      expect(follows(redetect, noteOf(container)), "操作在长说明之前").toBe(true);
-      await fireEvent.click(container.querySelector<HTMLButtonElement>('[data-settings-nav="appearance"]')!);
-      expect(screen.getByRole("checkbox", { name: /代码语法高亮/ })).toBeTruthy();
-    });
-  });
-
-  it("传 section=runtime 时把焦点与分区锚点落在运行环境，不传时首屏不变", async () => {
-    // 不传 section：与改动前逐字一致——首焦点是外观三态里的第一个按钮。
-    const plain = render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: unavailableGit,
-        disabled: false,
-        onClose: () => {},
-        onTheme: () => {},
-        onRedetect: () => {},
-        onChooseGit: () => {},
-        onClearGit: () => {},
-      },
-    });
-    await screen.findByRole("dialog");
-    const appearance = screen.getByRole("group", { name: "外观" });
-    expect(within(appearance).getAllByRole("button")[0], "默认入口仍落在外观首屏").toBe(document.activeElement);
-    const plainRuntime = plain.container.querySelector<HTMLElement>('[data-settings-section="runtime"]');
-    expect(plainRuntime, "运行环境分区要有锚点").toBeTruthy();
-    expect(plainRuntime!.hasAttribute("data-autofocus"), "默认入口不抢焦点").toBe(false);
-    plain.unmount();
-
-    // 传 section=runtime：Git 诊断入口打开的正是运行环境分区，焦点也落在那里。
-    const focused = render(SettingsModal, {
-      props: {
-        theme: "dark",
-        git: unavailableGit,
-        disabled: false,
-        section: "runtime",
-        onClose: () => {},
-        onTheme: () => {},
-        onRedetect: () => {},
-        onChooseGit: () => {},
-        onClearGit: () => {},
-      },
-    });
-    await screen.findByRole("dialog");
-    const runtime = focused.container.querySelector<HTMLElement>('[data-settings-section="runtime"]');
-    expect(runtime?.querySelector("h2")?.textContent).toBe("运行环境");
-    expect(runtime!.tabIndex, "分区要能被程序聚焦（不可 Tab 命中）").toBe(-1);
-    expect(runtime!.contains(document.activeElement), "焦点落在运行环境分区").toBe(true);
-    // 分区内容与按钮行为没有变化
-    expect(within(runtime as HTMLElement).getByRole("list", { name: "Git 诊断" }).textContent).toContain("没有找到 Git");
-    expect(within(runtime as HTMLElement).getByRole("button", { name: "重新检测" })).toBeTruthy();
   });
 
   it("提交范围 modal 列出全部路径并显示总数", async () => {

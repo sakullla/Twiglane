@@ -101,3 +101,7 @@ node scripts/run-ui-verification.mjs --projects --out /tmp/twiglane-project-ui
 ```
 
 该入口核对真实浏览器页面错误、水平溢出、A→B→A 及忘记后重开的草稿、选中上下文、候选搜索和跨筛选多选，并使用既有 CDP 截图工具。项目模式每个状态采集一张代表图，共 4 张。Git、文件选择和共享清单 IO 由 synthetic API 提供；不能据此宣称两端已安装应用或原生 Git 验收通过。
+
+## 日常 Git 操作
+
+先启动 `npm run preview:ui`，再运行 `node scripts/ui-preview/check-scenarios.mjs --only "日常 Git"`。脚本使用独立的无头浏览器上下文，在 900×600 浅色和 1280×840 深色窗口核对标题栏前进后退、同步菜单焦点、暂存审阅返回、恢复入口、项目快进预览和 MR 逐文件差异。手动复核可加 `?theme=light`、`?projects=1` 或 `?changeRequests=on`。仓库、远端状态和平台响应均为模拟数据。

@@ -214,6 +214,9 @@ describe("ShortcutHelpModal 快捷键一览面板", () => {
     expect([...winRow.querySelectorAll("kbd")].map((node) => node.textContent)).toEqual(["Ctrl", "/"]);
     expect(winRow.querySelector(".shortcut-or")).toBeNull();
 
+    const directory = winView.container.querySelector('[data-shortcut-id="staged.directory"]')!;
+    expect([...directory.querySelectorAll("kbd")].map((node) => node.textContent)).toEqual(["↑", "↓", "←", "→", "Enter"]);
+    expect(winView.container.querySelector('[data-shortcut-id="nav.review"]')?.textContent).toContain("暂存审阅窗口");
     const multiRow = winView.container.querySelector('[data-shortcut-id="files.multi"]')!;
     expect(multiRow.querySelector(".shortcut-or")?.textContent).toBe("或");
     expect([...multiRow.querySelectorAll("kbd")].map((node) => node.textContent)).toEqual(["Ctrl", "点击", "⇧", "点击"]);

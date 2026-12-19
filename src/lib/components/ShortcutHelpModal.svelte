@@ -125,8 +125,8 @@
         ? [
             {
               id: "nav.review",
-              title: "审查视图的已看与未审阅导航",
-              hint: `只在审查视图里生效：${reviewHintParts.join("，")}`,
+              title: "暂存审阅和任务审查的阅读标记与导航",
+              hint: `在暂存审阅窗口或审查视图中使用，各自独立记忆。${reviewHintParts.join("，")}`,
               keyGroups: reviewGroups,
               keywords: "review unreviewed 审阅 审查 已看",
             } satisfies ShortcutEntry,
@@ -152,6 +152,13 @@
             hint: "在改动列表中快速切换当前行或已多选文件的暂存状态",
             keyGroups: [["Space"]],
             keywords: "stage unstage 空格",
+          },
+          {
+            id: "staged.directory",
+            title: "浏览暂存审阅目录",
+            hint: "在本次提交范围中打开审阅。上下移动，左右展开或折叠目录，回车查看文件",
+            keyGroups: [["↑"], ["↓"], ["←"], ["→"], ["Enter"]],
+            keywords: "暂存 审阅 目录 staged review",
           },
           {
             id: "files.multi",

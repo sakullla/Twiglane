@@ -91,7 +91,7 @@ const previewGit = {
 }[previewParams.get("git") ?? ""] ?? healthyGit;
 
 let generation = 1;
-let theme: Theme = (localStorage.getItem("preview-theme") as Theme) || "dark";
+let theme: Theme = previewParams.get("theme") === "light" ? "light" : (localStorage.getItem("preview-theme") as Theme) || "dark";
 // 「创建 MR / PR」默认关闭；?changeRequests=on 用来预览启用后的设置状态。
 // 这里只保存 mock 内存值，不代表原生持久化。
 let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
@@ -741,6 +741,16 @@ let mockDiscardBackups: DiscardBackup[] = [
   },
 ];
 
+function recordDiscard(paths: string[]) {
+  const createdAt = Math.floor(Date.now() / 1000);
+  const id = createdAt + "-" + ++generation;
+  mockDiscardBackups.unshift({
+    id, createdAt, expiresAt: createdAt + 7 * 86400,
+    files: paths.map((path) => ({ path, untracked: false, hasWorktree: true, hasIndex: false, size: 1824 })),
+  });
+  return id;
+}
+
 function mockHash(text: string): string {
   let hash = 0;
   for (let index = 0; index < text.length; index += 1) hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
@@ -1108,6 +1118,18 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       worktree: path.includes("/wt/"),
       mainPath: path.includes("/wt/") ? "C:/Users/dev/project/twiglane" : null,
     })), 60),
+  projectBatchSession: async (path: string) => ({
+    overview: () => (api.worktreeOverview as (paths: string[]) => Promise<unknown>)([path]),
+    preview: (fetch: boolean) => ok({
+      generation, commonId: path, branch: "main", upstream: "origin/main",
+      headOid: commits[2].oid, targetOid: commits[0].oid, token: "mock-plan",
+      blocker: !fetch && path.includes("twiglane") ? "工作区有改动，请先处理。" : null,
+      commits: fetch ? [] : commits.slice(0, 2),
+      files: fetch ? [] : [{ status: "modified", path: "src/App.svelte", originalPath: null }],
+    }),
+    apply: () => ok(undefined, 100),
+    close: async () => {},
+  }),
   /**
    * 逐项 worktree 状态总览（R3）。默认数据里就带三类真实状态：正常、未知（读不到未提交状态）、
    * 缺失（目录已经不在）；?worktree=stale 让主仓库落成「远程未核对且已过期」，
@@ -1238,14 +1260,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   },
   stageHunks: () => ok(snapshot()),
   stageLines: () => ok(snapshot()),
-  discardHunks: () => {
-    generation += 1;
-    return ok(snapshot());
-  },
-  discardLines: () => {
-    generation += 1;
-    return ok(snapshot());
-  },
+  discardHunks: (_repo: string, path: string) => ok({ backupId: recordDiscard([path]), ...snapshot() }),
+  discardLines: (_repo: string, path: string) => ok({ backupId: recordDiscard([path]), ...snapshot() }),
   saveDraft: (path: string, message: string) => { commitDrafts.set(path, message); return ok(undefined); },
   commitChanges: async (repo: string, message: string) => {
     if (previewParams.get("commit") === "error") {
@@ -2379,10 +2395,11 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   },
   undoCommit: (_repo: string, head: string) =>
     ok({ generation, code: "ok", eligible: true, wrote: false, headOid: head, parentOid: "b".repeat(40), summary: "重做界面：现代化布局", reason: "这个提交只在本地，可以撤销并保留改动。", snapshot: snapshot() }),
-  discardChanges: (_repo: string, paths: string[]) =>
+  discardChanges: (_repo: string, paths: string[], confirm: boolean) =>
     ok({
-      generation, wrote: false, boundary: "确认只影响所选文件。取消不写入，未选择的文件保持原内容。", snapshot: snapshot(),
-      files: paths.map((path) => ({ path, originalPath: null, staged: "none", unstaged: "modified", untracked: false, impact: "未暂存的修改会回到当前提交。", recovery: "放弃后 Git 不保留这份未提交内容。" })),
+      backupId: confirm ? recordDiscard(paths) : null, backupSkipped: [],
+      generation, wrote: confirm, boundary: "确认只影响所选文件。取消不写入，未选择的文件保持原内容。", snapshot: snapshot(),
+      files: paths.map((path) => ({ path, originalPath: null, staged: "none", unstaged: "modified", untracked: false, impact: "未暂存的修改会回到当前提交。", recovery: "备份可在撤销与恢复中查看。" })),
     }),
   setTheme: (next: Theme) => {
     theme = next;

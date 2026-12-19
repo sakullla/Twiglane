@@ -60,11 +60,19 @@ Git authentication is handled by your system credential helper or SSH agent; Twi
 
 Twiglane focuses on Git itself: apart from the optional "Create MR/PR" flow it includes no platform features (review, merging, issues) and no AI chat. Verified platforms, recovery boundaries and performance methodology are documented in the [technical reference](docs/reference.md).
 
+## Daily workflows
+
+- Review staged changes by folder or path, filter to unread files, then mark each one and advance. A partially staged file counts once and contributes only its index contents. Reading positions are kept per worktree for the current session. Changed content needs another review.
+- Use `Cmd/Ctrl+Shift+Left/Right` to move back and forward between Changes, History, Files and Blame. The command palette prioritizes actions for the current view.
+- Open **Manage Project → Overview and Sync** to check hosts, paths and branches. Select repositories, fetch explicitly, then preview commits and files. Confirmation fast-forwards only to the reviewed commit. Dirty, diverged or changed repositories need individual attention.
+- Open **Undo and Recovery** in the menu or command palette to check an unpublished commit, recover discarded files, or inspect the reflog. Discarding lines or hunks affects only the selection and backs up the entire file. Use the matching notification to restore it. Later edits require an overwrite decision. Backups last up to seven days, with at most 50 operations and 200 MiB per operation. Nonregular files, files beyond the limit and expired backups cannot be recovered here. Older SSH agents may need an upgrade.
+
 ## Create MR/PR (off by default)
 
 Open "Settings → General" and turn on "Create MR/PR" to get a "Create MR/PR for the current branch…" entry at the bottom of the branch popover. While the feature is off the entry is hidden and no platform token is read and no platform request is made.
 
 - **Source and target** – the source branch is always the current branch and Twiglane never pushes for you. The upstream remote is used when present; a single remote is used when its remote-tracking branch proves the same branch exists; otherwise you pick a remote first, and nothing is sent to any instance before that choice.
+- Fetch first to refresh remote-tracking refs. Preview the net changes from the merge base to the pushed source. Switching targets clears generated text. Manual drafts are kept in memory per worktree, platform, remote and branch pair. Clear a draft manually, create the request successfully, or quit the application to remove it.
 - **Explicit submit** – after confirming the target branch, title and description you click "Create MR/PR". Duplicate submits are blocked while the request is in flight, and nothing is retried automatically.
 - **Tokens** – a missing token, or a keychain failure, creates nothing and opens no web page. Tokens are per instance and can be configured, replaced or deleted in the dialog.
 - **Honest results** – only a link returned and verified by the platform is shown as created. When the platform is proven not to support the create API, Twiglane opens the new-request page instead (GitLab only pre-fills the source branch; target, title and description are completed there). If the request was sent but no complete response arrived, the dialog says the result is unknown and asks you to check the platform; ordinary failures (auth, permission, rate limit, validation, conflict) keep your input so you can decide whether to submit again.

@@ -726,6 +726,89 @@ const REVIEW_SCENARIOS = [
 ];
 
 const SCENARIOS = [
+  ...[[900, 600, "light"], [1280, 840, "dark"]].flatMap(([width, height, theme]) => {
+    const viewport = { width, height };
+    const open = async (d) => {
+      await d.until("!!document.querySelector('.welcome-recent button')", "最近仓库", 220);
+      await d.click(".welcome-recent button");
+      await d.until("!!document.querySelector('.file-list')", "仓库已打开");
+    };
+    const check = "document.documentElement.scrollWidth <= innerWidth + 1 && [...document.querySelectorAll('[role=dialog]')].some(el => el.contains(document.activeElement) && el.scrollWidth <= el.clientWidth + 1)";
+    const detail = "({ overflow: document.documentElement.scrollWidth-innerWidth, focus: document.activeElement?.outerHTML.slice(0,80), dialog:document.querySelector('[role=dialog]')?.innerText.slice(0,65) })";
+    return [
+      {
+        name: "日常 Git " + width + " 后退与同步菜单", viewport, url: "/?theme=" + theme,
+        steps: async (d) => {
+          await open(d);
+          await d.click('.workbench-view[data-active="true"] [data-view="history"]');
+          await d.until("!!document.querySelector('[data-navigate=back]:enabled')", "后退可用");
+          await d.click("[data-navigate=back]");
+          await d.until("!!document.querySelector('[data-navigate=forward]:enabled')", "前进可用");
+          await d.click('button[aria-label^="更多同步 "]');
+          await d.until("!!document.querySelector('.sync-menu')", "更多同步");
+          await d.press("ArrowDown");
+        },
+        check: "document.documentElement.scrollWidth <= innerWidth + 1 && !!document.activeElement.closest('.sync-menu') && document.querySelector('.sync-menu').getBoundingClientRect().right <= innerWidth + 1",
+        detail: "({ overflow: document.documentElement.scrollWidth-innerWidth, menu:document.querySelector('.sync-menu')?.innerText.slice(0,95), focus:document.activeElement.textContent.slice(0,25) })",
+      },
+      {
+        name: "日常 Git " + width + " 暂存审阅", viewport, check, detail, url: "/?theme=" + theme,
+        steps: async (d) => {
+          await open(d);
+          await d.click('[title="查看本次提交范围"]');
+          await d.until("document.body.innerText.includes('审阅已暂存差异')", "本次提交范围");
+          await d.until("document.body.innerText.includes('完全暂存 2 个，部分暂存 1 个')", "两全一部分");
+          await d.clickNth(".scope-file", 1);
+          await d.until("!!document.querySelector('.staged-review')", "直达第二份差异");
+          await clickText(d, "[role=dialog] button", "返回文件清单");
+          await clickText(d, "[role=dialog] button", "审阅已暂存差异");
+          await d.until("!!document.querySelector('.staged-review')", "暂存审阅");
+          await d.until("document.querySelector('.staged-review .diff-toolbar')?.innerText.includes('README.md')", "记住第二份文件", 30);
+          await d.press("Tab");
+        },
+      },
+      {
+        name: "日常 Git " + width + " 撤销与恢复", viewport, check, detail, url: "/?theme=" + theme,
+        steps: async (d) => {
+          await open(d);
+          await d.press("k", ["Meta"]);
+          if (!await d.evaluate("!!document.querySelector('[role=dialog]')")) await d.press("k", ["Ctrl"]);
+          await d.typeText("撤销与恢复");
+          await d.press("Enter");
+          await d.until("!!document.querySelector('[data-restore-all]')", "备份列表", 25);
+          await d.until("!document.body.innerText.includes('正在读取操作记录')", "最近操作");
+          await d.press("Tab");
+        },
+      },
+      {
+        name: "日常 Git " + width + " 项目批量预览", viewport, check, detail, url: "/?projects=1&theme=" + theme,
+        steps: async (d) => {
+          await selectBusinessProject(d, 1);
+          await openProjectManagerMenu(d);
+          await clickText(d, "[data-workspace-manager] button", "总览与同步");
+          await d.until("!!document.querySelector('.overview input[type=checkbox][aria-label]:enabled')", "仓库总览");
+          await d.click('.overview input[aria-label*="/work/beta/demo"]');
+          await d.click(".overview .foot .btn-primary");
+          await d.until("document.body.innerText.includes('确认快进 1 项')", "快进预览", 25);
+          await d.press("Tab");
+          await d.press("Enter");
+          await d.until("!!document.querySelector('.overview details[open]')", "核对提交与文件", 25);
+        },
+      },
+      {
+        name: "日常 Git " + width + " MR 逐文件差异", viewport, check, detail, url: "/?changeRequests=on&theme=" + theme,
+        steps: async (d) => {
+          await open(d);
+          await d.click('[aria-label^="当前分支 "]');
+          await d.click("[data-create-change-request]");
+          await d.until("!!document.querySelector('.cr-file-list button')", "净差异");
+          await d.click(".cr-file-list button");
+          await d.until("document.querySelector('.cr-diff')?.clientHeight > 0", "逐文件差异");
+          await d.press("Tab");
+        },
+      },
+    ];
+  }),
   ...REVIEW_SCENARIOS,
 
   {

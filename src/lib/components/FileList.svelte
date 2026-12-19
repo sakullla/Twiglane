@@ -555,8 +555,13 @@
     const allPaths = new Set<string>([...unstagedSet, ...stagedSet]);
     let fullyStagedCount = 0;
     let partialCount = 0;
+    // 状态筛选可能只显示同一路径的一侧（如已暂存新增、工作区修改）。
+    // 仍按实际两侧分类，不扩大上方全选将操作的路径集合。
+    const partialPaths = statusFilter === "all" ? null : new Set(stagedSource
+      .filter((row) => row.unstaged !== "none" && !optimisticSide(row.path))
+      .map((row) => row.path));
     for (const path of stagedSet) {
-      if (unstagedSet.has(path)) partialCount += 1;
+      if (unstagedSet.has(path) || partialPaths?.has(path)) partialCount += 1;
       else fullyStagedCount += 1;
     }
 
@@ -625,8 +630,8 @@
     if (stageScope.scopeTotal === 0) {
       return stageScope.conflictedCount > 0 ? `仅含 ${stageScope.conflictedCount} 个冲突` : "0/0";
     }
-    const base = `已暂存 ${stageScope.fullyStagedCount}/${stageScope.scopeTotal}`;
-    return stageScope.partialCount > 0 ? `${base}（${stageScope.partialCount} 部分）` : base;
+    const base = `${filtering ? "筛选内" : ""}已暂存 ${stageScope.stagedPaths.length}/${stageScope.scopeTotal}`;
+    return stageScope.partialCount > 0 ? `${base}（含部分暂存 ${stageScope.partialCount}）` : base;
   });
 
   let stageSummaryTitle = $derived.by(() => {
@@ -637,6 +642,8 @@
     }
     const parts = [`${filtering ? "当前筛选" : "全部"}非冲突文件 ${stageScope.scopeTotal} 个，已完全暂存 ${stageScope.fullyStagedCount} 个`];
     if (stageScope.partialCount > 0) parts.push(`部分暂存 ${stageScope.partialCount} 个`);
+    parts.push(`${filtering ? "筛选内可见" : "仍有"}未暂存改动 ${stageScope.unstagedPaths.length} 个`);
+    if (filtering) parts.push(`本次提交共 ${groups.staged.length} 个文件，不受筛选影响`);
     if (stageScope.conflictedCount > 0) parts.push(`另有 ${stageScope.conflictedCount} 个冲突文件不参与全选`);
     return parts.join("；");
   });

@@ -403,8 +403,10 @@ describe("主工作台", () => {
     for (const row of document.querySelectorAll<HTMLElement>("[data-diff-row]")) {
       expect(row.style.height).toBe(`${ROW_HEIGHT}px`);
     }
-    // 标题栏常驻 9 个控件（仓库/分支/命令面板/获取/拉取/推送/更多同步/主题/设置；品牌只是标识，刷新、发布分支等已离开标题栏）。
-    expect(document.querySelectorAll("[data-titlebar-control]")).toHaveLength(9);
+    // 工作台传入 navigation 时，9 个常驻控件之外还会显示后退、前进，即使没有可用的导航记录。
+    expect(document.querySelectorAll("[data-titlebar-control]")).toHaveLength(11);
+    expect(Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-control][data-navigate]"),
+      button => button.dataset.navigate)).toEqual(["back", "forward"]);
   });
 
   it("提交区无多行说明，撤销提交与放弃修改只在溢出菜单里", async () => {
@@ -4070,7 +4072,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
       change("partial.ts", "modified", "modified"),
     ]));
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
-    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 0/1（1 部分）");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("已暂存 1/1（含部分暂存 1）");
     expect(screen.getByRole("checkbox", { name: "暂存 partial.ts" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("checkbox", { name: "取消暂存 partial.ts" }).getAttribute("aria-checked")).toBe("true");
     await fireEvent.click(stageAllBtn());
@@ -4204,6 +4206,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     const view = render(FileList, { props: props("src/") });
     const stageAllBtn = () => document.querySelector<HTMLButtonElement>("[data-stage-all]")!;
     expect(stageAllBtn().textContent).toContain("筛选内全选");
+    expect(document.querySelector(".file-stage-summary")?.textContent).toContain("筛选内已暂存 1/3");
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("mixed");
     expect(stageAllBtn().title).toContain("当前筛选可见的 2 个未暂存文件");
     await fireEvent.click(stageAllBtn());
@@ -4214,6 +4217,7 @@ describe("改动列表复选框直连暂存与顶部三态全选（R2）", () =>
     await fireEvent.click(screen.getByRole("menuitemradio", { name: "新增与未跟踪" }));
     expect(stageAllBtn().getAttribute("aria-checked")).toBe("false");
     expect(stageAllBtn().title).toContain("当前筛选可见的 1 个未暂存文件");
+    expect(document.querySelector(".file-stage-summary")?.getAttribute("title")).toContain("本次提交共 1 个文件，不受筛选影响");
     await fireEvent.click(stageAllBtn());
     expect(onStageAll).toHaveBeenLastCalledWith(["src/new.ts"]);
 

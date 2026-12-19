@@ -661,14 +661,15 @@ export function analyzeDiffSpecials(
 }
 
 /**
- * 会让行选失效的显示上下文：换文件、generation、布局、完整文件或空白过滤之后，
- * 之前选中的行可能已经不在屏幕上，必须清掉，否则不可见的行会被写进暂存。
+ * 没有可信补丁身份时按代次和布局保守失效。统一与并排共用行身份，
+ * 补丁未变时只需检查文件、侧别和会改变可见行集合的条件。
  */
 export interface LineSelectionScope {
   path: string;
   side: string;
   generation: number | null;
   mode: "unified" | "split";
+  snapshot?: string;
   fullFile: boolean;
   hideWhitespaceOnly: boolean;
   filterKey?: string;
@@ -678,8 +679,7 @@ export function lineSelectionScope(scope: LineSelectionScope): string {
   return [
     scope.path,
     scope.side,
-    scope.generation === null ? "-" : String(scope.generation),
-    scope.mode,
+    scope.snapshot ? "patch:" + scope.snapshot : `${scope.generation ?? "-"}:${scope.mode}`,
     scope.fullFile ? "full" : "hunks",
     scope.hideWhitespaceOnly ? "hide-ws" : "all-ws",
     ...(scope.filterKey ? [scope.filterKey] : []),

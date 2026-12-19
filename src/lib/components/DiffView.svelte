@@ -22,6 +22,7 @@
   import { clearDiffFilterRules, DEFAULT_CONTEXT_LINES, DEFAULT_WHITESPACE_MODE, DIFF_CONTEXT_CHOICES, diffPrefs, hasActiveDiffFilters, hasCustomDiffFilters, setContextLines, showAllDiffChanges, setWhitespaceMode, toggleHideWhitespaceOnly, toggleIgnoreBlankLines, toggleIgnoreCase, toggleIgnoreEol, toggleShowWhitespace } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import type { IconName } from "../icons";
+  import { nearestAnchorPosition, type DiffAnchor } from "../diff-anchor";
   import { rememberScroll } from "../checkout-context";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { codeContentSize, codeRuler, rulerPadding, scrollByRows, visibleRange } from "../layout";
@@ -1117,8 +1118,7 @@
   }
 
   /**
-   * 行选清理入口：换文件、generation、布局、完整文件、空白显示或过滤之后，之前选中的行可能
-   * 已经不在屏幕上，必须清掉，否则不可见的行会被写进暂存。
+   * 行选清理入口：补丁或可见行范围变化后，不允许把不可见的旧选区写入暂存。
    */
   function clearLineSelection(): void {
     if (picked.length > 0) picked = [];
@@ -1129,26 +1129,41 @@
 
   let lineScope = $derived(
     lineSelectionScope({
-      path: selection?.path ?? "",
+      path: selectionKey,
       side: selection?.side ?? "unstaged",
       generation: currentDiff?.generation ?? null,
       mode: renderMode,
+      // 旧 SSH 可能仅返回代次，不能据此跨代次重用选区。
+      snapshot: currentDiff?.snapshot && !/^\d+$/.test(currentDiff.snapshot) ? currentDiff.snapshot : undefined,
       fullFile,
       hideWhitespaceOnly: diffPrefs.hideWhitespaceOnly,
-      filterKey: `${diffPrefs.whitespaceMode}:${diffPrefs.ignoreBlankLines ? 1 : 0}:${diffPrefs.ignoreCase ? 1 : 0}`,
+      filterKey: `${diffPrefs.whitespaceMode}:${diffPrefs.ignoreBlankLines}:${diffPrefs.ignoreCase}`,
     }),
   );
 
-  /** 行选失效的全部触发条件：lineSelectionScope（文件、侧别、generation、布局、完整文件、过滤）
-      之外，再算上「显示空白」与上下文行数偏好，任何一个变了都清空选择。 */
+  /** 过滤或写入能力变化均应使现有选区失效。 */
   let pickScope = $derived(
-    lineScope + "|" + (currentDiff?.snapshot ?? "-") + (diffPrefs.showWhitespace ? "|ws" : "|plain") + `|ctx:${diffPrefs.contextLines}`,
+    lineScope + "|" + (currentDiff?.snapshot ?? "-") + `|ctx:${diffPrefs.contextLines}|${canPickLines}`,
   );
 
   $effect(() => {
     // 读一次 key：上下文变了才清，没变不重复清。
     pickScope;
     untrack(clearLineSelection);
+  });
+
+  $effect(() => {
+    // 重新分页或折叠上下文后，行号仍有效也要检查对应行仍可见、块仍完整。
+    const visible = lines;
+    const hunks = pickableHunks;
+    untrack(() => {
+      if (!picked.length) return;
+      const keys = new Set(visible.filter((line) =>
+        line.hunkIndex !== null && hunks.has(line.hunkIndex) && (line.kind === "add" || line.kind === "del")
+      ).map(pickKey));
+      if (picked.some((line) => !keys.has(pickKey(line)))) clearLineSelection();
+      else pickAnchorIndex = null;
+    });
   });
 
   /* ------------------------------------------------------------------ *
@@ -2150,79 +2165,58 @@
     if (scroller) scroller.scrollTop = next;
   }
 
-  /* ---------- 切换「完整文件 / 只看改动」时留在原处 ----------
-     两种视图的行数差很多：如果只保留像素滚动位置，打开完整文件后会停在文件开头附近的不相关位置。
-     这里记下视口顶上那一行的行号（新侧优先），新内容到达后把同一行放回同一高度；只看改动里没有
-     这一行时取它之后最近的一行。 */
-  interface LineAnchor { newNo: number | null; oldNo: number | null; offset: number }
-  function lineAtRow(at: number): DisplayDiffLine | undefined {
-    if (renderMode === "split") {
-      const row = sideRows[at];
-      if (!row || row.span) return undefined;
-      const index = row.right?.index ?? row.left?.index;
-      return index === undefined ? undefined : lines[index];
-    }
-    return lines[at];
+  /* ---------- 同一文件刷新、切换布局或暂存后维持阅读位置 ---------- */
+  function lineAtRow(at: number, oldSide = false): DisplayDiffLine | undefined {
+    if (renderMode !== "split") return lines[at];
+    const row = sideRows[at];
+    if (!row || row.span) return undefined;
+    const index = oldSide ? row.left?.index ?? row.right?.index : row.right?.index ?? row.left?.index;
+    return index === undefined ? undefined : lines[index];
   }
-  function captureAnchor(): LineAnchor | null {
-    if (embedded || total === 0) return null;
-    const first = Math.max(0, Math.floor(rowSpace(scrollTop) / rowHeight));
+
+  function firstRowAt(top: number) {
+    if (!wrapping) return Math.max(0, Math.floor(rowSpace(top) / rowHeight));
+    let lo = 0, hi = total;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rowTopActual(mid) > top) hi = mid;
+      else lo = mid;
+    }
+    return lo;
+  }
+
+  function captureAnchor(top: number) {
+    const first = firstRowAt(top);
     for (let at = first; at < Math.min(total, first + 60); at += 1) {
       const line = lineAtRow(at);
       if (!line || (line.newNo == null && line.oldNo == null)) continue;
-      return { newNo: line.newNo ?? null, oldNo: line.oldNo ?? null, offset: rowTop(at) - scrollTop };
+      return { line, offset: rowTopActual(at) - top };
     }
     return null;
   }
-  function findAnchorRow(anchor: LineAnchor): number | null {
-    let best: number | null = null;
-    for (let at = 0; at < total; at += 1) {
-      const line = lineAtRow(at);
-      if (!line) continue;
-      if (anchor.newNo != null && line.newNo != null) {
-        if (line.newNo === anchor.newNo) return at;
-        if (line.newNo > anchor.newNo) return best ?? at;
-      } else if (anchor.newNo == null && anchor.oldNo != null && line.oldNo != null) {
-        if (line.oldNo === anchor.oldNo) return at;
-        if (line.oldNo > anchor.oldNo) return best ?? at;
+
+  let lastView: {
+    key: string; lines: DisplayDiffLine[]; geometry: string; anchor: ReturnType<typeof captureAnchor>;
+  } | null = null;
+  $effect(() => {
+    const key = selectionKey;
+    const node = scroller;
+    const rows = lines;
+    const geometry = `${renderMode}:${rowHeight}:${wrapping ? paneWidth : "-"}`;
+    const top = scrollTop;
+    if (embedded || lastView?.key !== key) lastView = null;
+    if (embedded || !node || !rows.length) return;
+    untrack(() => {
+      const previous = lastView;
+      if (previous?.anchor && (rows !== previous.lines || geometry !== previous.geometry)) {
+        const { line, offset } = previous.anchor;
+        const at = nearestAnchorPosition(line, total, (index) => lineAtRow(index, line.newNo == null));
+        if (at !== null) {
+          const next = Math.max(0, Math.min(rowTopActual(at) - offset, maxScrollFor(viewport)));
+          if (next !== top) applyScroll(next);
+        }
       }
-    }
-    return best;
-  }
-  let fullSeen = untrack(() => fullFile);
-  let lastAnchor: LineAnchor | null = null;
-  /** 切换后等待新内容的锚点：内容身份（currentDiff）变化后应用一次。 */
-  let pendingAnchor: { anchor: LineAnchor; from: DiffResponse | null } | null = null;
-  // 滚动中持续记下顶行：切换的那一刻差异可能已经被清成读取状态。
-  $effect(() => {
-    void scrollTop;
-    void lines;
-    untrack(() => {
-      if (pendingAnchor) return;
-      const anchor = captureAnchor();
-      if (anchor) lastAnchor = anchor;
-    });
-  });
-  $effect(() => {
-    const next = fullFile;
-    untrack(() => {
-      if (next === fullSeen) return;
-      fullSeen = next;
-      const anchor = captureAnchor() ?? lastAnchor;
-      pendingAnchor = anchor ? { anchor, from: currentDiff } : null;
-    });
-  });
-  $effect(() => {
-    const current = currentDiff;
-    void lines;
-    void renderMode;
-    untrack(() => {
-      const pending = pendingAnchor;
-      if (!pending || !current || current === pending.from || total === 0) return;
-      pendingAnchor = null;
-      const at = findAnchorRow(pending.anchor);
-      if (at === null) return;
-      void tick().then(() => applyScroll(Math.max(0, rowTop(at) - Math.max(0, pending.anchor.offset))));
+      lastView = { key, lines: rows, geometry, anchor: captureAnchor(scrollTop) };
     });
   });
 
@@ -2405,20 +2399,44 @@
     revealFind(next);
   }
 
-  // 关键词、大小写、布局或文件变化：从当前位置重新定位到下一处。
+  // 搜索命中按文件行号重定位。切布局时左右两行可能合成一行，不能继续用旧的命中序号。
   let findKey = "";
+  let foundLine: DiffAnchor | null = null;
+
+  function matchedLine(row: number) {
+    const right = lineAtRow(row);
+    if (!right || renderMode !== "split") return right;
+    const content = codeOf(right);
+    const matches = findCase ? content.includes(findQuery) : content.toLowerCase().includes(findQuery.toLowerCase());
+    return matches ? right : lineAtRow(row, true);
+  }
+
   $effect(() => {
-    const key = `${selectionKey}\0${findOpen}\0${findQuery}\0${findCase}\0${renderMode}\0${lines.length > 0}`;
+    const key = `${selectionKey}\0${findOpen}\0${findQuery}\0${findCase}`;
+    const hits = findRows;
     untrack(() => {
-      if (key === findKey) return;
-      findKey = key;
-      findCursor = -1;
-      if (findOpen && findQuery && findRows.length > 0) stepFind(1);
+      if (key !== findKey) {
+        findKey = key;
+        foundLine = null;
+      }
+      if (!hits.length) {
+        findCursor = -1;
+        return;
+      }
+      const at = foundLine && nearestAnchorPosition(foundLine, hits.length, (i) => matchedLine(hits[i]));
+      if (at !== null) findCursor = at;
+      else {
+        findCursor = -1;
+        stepFind(1);
+      }
     });
   });
+  $effect(() => {
+    const at = findCurrentRow;
+    if (at !== null) foundLine = matchedLine(at) ?? null;
+  });
 
-  /* 嵌入块：查找状态完全跟随外层信号。刚接到信号（这一块成为焦点文件）时只同步关键词，
-     不按旧的步数走；之后 step 每变一次走一步。 */
+  // 嵌入式多文件差异由外层统一驱动搜索。
   let findStepSeen: number | null = null;
   $effect(() => {
     const signal = find;

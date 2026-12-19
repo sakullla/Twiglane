@@ -58,6 +58,95 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
   });
   afterEach(cleanup);
 
+  it("清单按真实路径直达重命名文件，返回、重开和换仓各自恢复选择", async () => {
+    const files = [file("one"), file("dir/new.ts", { originalPath: "old.ts", staged: "renamed" }), file("last")];
+    const initial = repo(files);
+    const first = render(ScopeModal, { props: props(initial) });
+    await click("审阅 old.ts → dir/new.ts");
+    await expectPage("dir/new.ts");
+    expect(loadDiff.mock.calls[0][5]).toBe("old.ts");
+    await click("返回文件清单");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "审阅 old.ts → dir/new.ts" }));
+    await start();
+    await expectPage("dir/new.ts");
+    first.unmount();
+    const reopened = render(ScopeModal, { props: props(initial) });
+    await start();
+    await expectPage("dir/new.ts");
+    await reopened.rerender(props(repo(files)));
+    await expectPage("one");
+    await reopened.rerender(props(initial));
+    await expectPage("dir/new.ts");
+    await reopened.rerender(props(repo([files[2]], initial.summary.path, 2)));
+    await expectPage("last");
+  });
+
+  it("目录支持折叠、旧文件名搜索和未审阅筛选，标记并继续在末尾说明剩余数", async () => {
+    const initial = repo([file("first"), file("src/new", { originalPath: "old" }), file("src/last")]);
+    render(ScopeModal, { props: props(initial) });
+    await start();
+    await expectPage("first");
+    if (!screen.queryByLabelText("搜索审阅目录")) await click("目录");
+    await click("src");
+    expect(screen.queryByRole("button", { name: "src/new，未审阅" })).toBeNull();
+    const search = screen.getByLabelText("搜索审阅目录");
+    await fireEvent.input(search, { target: { value: "old" } });
+    await fireEvent.keyDown(search, { key: "Enter" });
+    await expectPage("src/new");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "仅看未审阅" }));
+    await click("标记并继续");
+    await expectPage("src/last");
+    expect(screen.getByText("已审阅 1/3")).toBeTruthy();
+    expect(screen.getByText("没有匹配的文件")).toBeTruthy();
+    await click("返回文件清单");
+    await start();
+    await expectPage("src/last");
+    expect((screen.getByLabelText("搜索审阅目录") as HTMLInputElement).value).toBe("old");
+    expect((screen.getByLabelText("仅看未审阅") as HTMLInputElement).checked).toBe(true);
+    await click("标记并继续");
+    expect(await screen.findByText(/已到末尾，还有 1 个文件未审阅/)).toBeTruthy();
+    await click("下一未审阅");
+    await expectPage("first");
+    await click("标记并继续");
+    expect(await screen.findByText("本次提交的文件已全部审阅")).toBeTruthy();
+  });
+
+  it("两个全暂存加一个部分暂存计入三个文件，未暂存及冲突不混入提交", () => {
+    const initial = repo([
+      file("a"), file("b"), file("partial", { unstaged: "modified" }),
+      file("pending", { staged: "none", unstaged: "deleted" }), file("conflict", { unmerged: true }),
+    ]);
+    render(ScopeModal, { props: props(initial) });
+    expect(screen.getByText(/3 个已暂存文件/)).toBeTruthy();
+    expect(screen.getByText(/完全暂存 2 个，部分暂存 1 个。另有 2 个文件/)).toBeTruthy();
+    expect(screen.getAllByRole("listitem")).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "审阅 partial" }).textContent).toContain("部分暂存");
+  });
+
+  it("重进长文件按快照核验已读分页，切换补丁后不会沿用旧页", async () => {
+    const initial = repo([file("many")]);
+    const first = page("many", { totalLines: 401 });
+    first.lines = Array.from({ length: 400 }, (_, i) => ({ ...first.lines[0], newNo: i + 1 }));
+    const last = page("many", { offset: 400, totalLines: 401 });
+    loadDiff.mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+      .mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+      .mockResolvedValueOnce({ ...first, snapshot: "changed" });
+    render(ScopeModal, { props: props(initial) });
+    await start();
+    await expectPage("many");
+    await click("继续加载");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "继续加载" })).toBeNull());
+    await click("返回文件清单");
+    await start();
+    await expectPage("many");
+    expect(loadDiff).toHaveBeenCalledTimes(4);
+    expect(screen.queryByRole("button", { name: "继续加载" })).toBeNull();
+    await click("返回文件清单");
+    await start();
+    expect(await screen.findByRole("button", { name: "继续加载" })).toBeTruthy();
+    expect(loadDiff).toHaveBeenCalledTimes(5);
+  });
+
   it("范围筛选不影响审阅队列，部分暂存只读取索引，键盘切换不触发写入，返回后保留筛选", async () => {
     const files = [
       file("partial.css", { unstaged: "modified" }),
@@ -217,6 +306,18 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     expect(screen.getByText(/若使用旧版 SSH 组件，请先升级/)).toBeTruthy();
     await click("继续加载");
     expect(await screen.findByText(/暂存差异分页内容已变化/)).toBeTruthy();
+  });
+
+  it("前页截断不会被完整的尾页覆盖，禁止标记并继续", async () => {
+    loadDiff.mockResolvedValueOnce(page("huge", { totalLines: 2, truncated: true, complete: false }))
+      .mockResolvedValueOnce(page("huge", { totalLines: 2, offset: 1 }));
+    render(ScopeModal, { props: props(repo([file("huge")])) });
+    await start();
+    await expectPage("huge");
+    await click("继续加载");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "继续加载" })).toBeNull());
+    expect(screen.getByText(/差异超过预览上限/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "标记并继续" }).hasAttribute("disabled")).toBe(true);
   });
 
   it("审阅关闭期间清空暂存区再原样加入不能恢复已审阅标记", async () => {

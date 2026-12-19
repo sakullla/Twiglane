@@ -7,14 +7,15 @@
   import { changeLabel, stagedFiles } from "../labels";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { shortcutCommand } from "../shortcuts";
-  import { stagedMarks, stagedVersion } from "../staged-review";
+  import { type stagedSession, stagedVersion } from "../staged-review";
   import type { DiffAlgorithm, DiffResponse, FileChange, OpenedRepository } from "../types";
   import { appendDiffPage, fileNavState, reviewQueue } from "../ui";
   import DiffView from "./DiffView.svelte";
   import Icon from "./Icon.svelte";
+  import StagedReviewTree from "./StagedReviewTree.svelte";
 
   let {
-    opened, nextId, disconnected, context, diffAlgorithm, diffContextDisabledReason,
+    opened, nextId, disconnected, context, diffAlgorithm, diffContextDisabledReason, session, startPath,
   }: {
     opened: OpenedRepository;
     nextId: () => number;
@@ -22,10 +23,14 @@
     context?: number;
     diffAlgorithm?: DiffAlgorithm;
     diffContextDisabledReason?: string | null;
+    session: ReturnType<typeof stagedSession>;
+    startPath: string | null;
   } = $props();
 
   let panel: HTMLElement;
-  let selected = $state<string | null>(null);
+  let selected = $state(untrack(() => session ? session.reading.path : startPath));
+  let treeOpen = $state(window.innerWidth >= 960);
+  let atEnd = $state(false);
   let diff = $state.raw<DiffResponse | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
@@ -38,7 +43,7 @@
     const unavailable = disconnected
       ? "SSH 连接已断开，重新连接后再核对暂存差异。"
       : snapshot.generation !== generation ? "正在等待最新的暂存文件清单，请刷新仓库后重试。" : null;
-    const marks = unavailable ? null : stagedMarks(summary.path, snapshot.branch, files);
+    const marks = unavailable ? null : session?.marks;
     const pending = new Map<string, Promise<DiffResponse>>();
     return { repository: summary.path, generation, files, marks, unavailable, context, diffAlgorithm, pending };
   });
@@ -67,8 +72,15 @@
   }
 
   function choose(item: { path: string }) {
+    atEnd = false;
     selected = item.path;
   }
+
+  $effect(() => {
+    if (!session || !file) return;
+    if (selected !== file.path) selected = file.path;
+    session.reading.path = file.path;
+  });
 
   async function read(input: typeof source, target: FileChange, offset = 0, limit = 400) {
     const page = await api.loadDiff(
@@ -122,6 +134,17 @@
   });
 
   let serial = 0;
+  function joinPages(previous: DiffResponse, page: DiffResponse) {
+    if (page.snapshot !== previous.snapshot || page.totalLines !== previous.totalLines ||
+      (!previous.snapshot && !isRemoteRepositoryKey(source.repository)) || !page.lines.length) {
+      throw new Error("暂存差异分页内容已变化，请从头重新读取。");
+    }
+    const joined = appendDiffPage(previous, page);
+    joined.truncated ||= previous.truncated;
+    joined.complete &&= previous.complete;
+    return joined;
+  }
+
   async function load(previous: DiffResponse | null) {
     const request = ++serial;
     const input = source;
@@ -133,16 +156,26 @@
     loading = true;
     const current = () => request === serial && source === input && target === file;
     try {
-      const page = await (previous ? read(input, target, previous.lines.length) : firstPage(input, target));
+      let page = await (previous ? read(input, target, previous.lines.length) : firstPage(input, target));
       if (!current()) return;
-      if (previous && (page.snapshot !== previous.snapshot || page.totalLines !== previous.totalLines ||
-        (!previous.snapshot && !isRemoteRepositoryKey(input.repository)) || !page.lines.length)) {
-        throw new Error("暂存差异分页内容已变化，请从头重新读取。");
+      // 只为已核对的同一补丁恢复读过的分页。等内容足够长再交给滚动位置恢复。
+      const pages = session?.reading.pages;
+      const saved = pages?.get(target.path);
+      if (!previous && saved && saved.snapshot === page.snapshot && hasPatchSnapshot(page)) {
+        while (page.lines.length < Math.min(saved.length, page.totalLines)) {
+          const extra = await read(input, target, page.lines.length);
+          if (!current()) return;
+          page = joinPages(page, extra);
+        }
       }
-      diff = previous ? appendDiffPage(previous, page) : page;
-      verify(target, page);
+      diff = previous ? joinPages(previous, page) : page;
+      if (hasPatchSnapshot(diff) && diff.lines.length > 400) {
+        pages?.set(target.path, { snapshot: diff.snapshot, length: diff.lines.length });
+      } else pages?.delete(target.path);
+      verify(target, diff);
     } catch (failure) {
       if (!current()) return;
+      session?.reading.pages.delete(target.path);
       verify(target, null);
       diff = null;
       error = normalizeError(failure).message;
@@ -155,6 +188,7 @@
     void source;
     void file;
     void retry;
+    atEnd = false;
     untrack(() => void load(null));
     return () => { serial++; };
   });
@@ -163,9 +197,21 @@
     if (blocked || !file || !diff || !source.marks) return;
     const version = stagedVersion(file, diff);
     if (!version) return;
+    atEnd = false;
     if (checked) source.marks.delete(file.path);
     else source.marks.set(file.path, version);
     verify(file, diff);
+  }
+
+  function markAndContinue(event: MouseEvent) {
+    if (blocked || !file || checked) return;
+    toggle();
+    if (!verified.has(file.path)) return;
+    const next = source.files.find((item, position) => position > index && !verified.has(item.path));
+    if (next) choose(next);
+    else atEnd = true;
+    // 当前按钮在读取下一页时会被禁用，键盘焦点留在弹窗内。
+    if (event.detail === 0) panel.focus({ preventScroll: true });
   }
 
   function onKey(event: KeyboardEvent) {
@@ -194,7 +240,11 @@
 <section class="staged-review" bind:this={panel} tabindex="-1" aria-label="已暂存差异审阅">
   {#if file}
     <div class="review-controls">
-      <span class="status" role="status">
+      <button type="button" class="btn btn-sm btn-ghost" aria-expanded={treeOpen}
+        title="显示或隐藏审阅目录" onclick={() => treeOpen = !treeOpen}>
+        <Icon name="folder" size={14} />目录
+      </button>
+      <span class="status" role="status" title="按本次提交的全部文件统计，目录筛选不改变审阅范围">
         {checking ? "核对中 · " : ""}已审阅 {queue.reviewed}/{queue.total}
       </span>
       <button
@@ -205,6 +255,9 @@
         <Icon name={checked ? "check-circle" : "eye"} size={14} />
         {checked ? "撤销已审阅" : "标记已审阅"}
       </button>
+      <button type="button" class="btn btn-sm btn-ghost" disabled={checked || Boolean(blocked)}
+        title={checked ? "当前文件已审阅" : blocked ?? "标记当前文件并继续审阅后面的文件"}
+        onclick={markAndContinue}>标记并继续</button>
       <button
         type="button" class="btn btn-sm btn-ghost" disabled={Boolean(queue.nextReason)}
         title={queue.nextReason ?? "跳到下一个未审阅文件"} onclick={queue.onNext}
@@ -221,28 +274,39 @@
         <span class="partial">另有未暂存改动，未包含在内</span>
       {/if}
     </div>
+    {#if !checking && queue.remaining === 0}
+      <p class="version-warning" role="status">本次提交的文件已全部审阅</p>
+    {:else if !checking && atEnd}
+      <p class="version-warning" role="status">已到末尾，还有 {queue.remaining} 个文件未审阅。可用「下一未审阅」从头继续。</p>
+    {/if}
     {#if diff && !loading && blocked && (!source.marks || incomplete)}
       <p class="version-warning" role="status">{blocked}</p>
     {/if}
     {#if versionWarning}
       <p class="version-warning" role="status">{versionWarning}</p>
     {/if}
-    <DiffView
-      readingKey={JSON.stringify([source.repository, "staged-review", file.path])}
-      selection={{ path: file.path, side: "staged" }}
-      {fileNav}
-      {diff}
-      {error}
-      {loading}
-      disabled={Boolean(diff?.preview)}
-      readOnly
-      readOnlyLabel="已暂存"
-      fullFile={context === FULL_FILE_CONTEXT}
-      contextDisabledReason={diffContextDisabledReason}
-      onStageHunk={() => {}}
-      onLoadMore={() => { if (diff && more && !loading) void load(diff); }}
-      onRetry={source.unavailable ? undefined : () => { retry++; }}
-    />
+    <div class="review-body">
+      {#if treeOpen}
+        <StagedReviewTree files={source.files} current={file.path} {verified}
+          reading={session?.reading} onChoose={choose} />
+      {/if}
+      <DiffView
+        readingKey={session?.reading.key ?? JSON.stringify([source.repository, "staged-review"])}
+        selection={{ path: file.path, side: "staged" }}
+        {fileNav}
+        {diff}
+        {error}
+        {loading}
+        disabled={Boolean(diff?.preview)}
+        readOnly
+        readOnlyLabel="已暂存"
+        fullFile={context === FULL_FILE_CONTEXT}
+        contextDisabledReason={diffContextDisabledReason}
+        onStageHunk={() => {}}
+        onLoadMore={() => { if (diff && more && !loading) void load(diff); }}
+        onRetry={source.unavailable ? undefined : () => { retry++; }}
+      />
+    </div>
   {/if}
 </section>
 
@@ -264,6 +328,13 @@
     border-block: 1px solid var(--border);
     font-size: var(--text-xs);
   }
+  .review-body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+  }
+  .review-body :global(.diff) { flex: 1; min-width: 0; }
   .status { font-variant-numeric: tabular-nums; }
   .kind, .rename { color: var(--fg-muted); }
   .rename {

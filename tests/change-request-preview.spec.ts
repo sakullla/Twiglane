@@ -78,6 +78,33 @@ describe("创建前只读预览与会话草稿", () => {
     expect(api.createChangeRequest).not.toHaveBeenCalled();
   });
 
+  it("长路径拆分文件名与目录避免固定行高重叠，并支持收起差异预览", async () => {
+    const longPath = "e6-ms-tms-customer-combine/e6-ms-tms-customer-combine-pojo/src/main/java/com/e6yun/WhstCustomerOutboundRulePO.java";
+    api.mergePreview.mockResolvedValue({
+      ...range(),
+      filesTotal: 1,
+      files: [{ path: longPath, status: "modified" }],
+    });
+    api.compareFileDiff.mockResolvedValue({
+      path: longPath, generation: 4, offset: 0, lines: [], totalLines: 0, hunks: [], snapshot: "x",
+      binary: true, complete: true, summary: "binary",
+    });
+    show();
+    const fileName = await screen.findByText("WhstCustomerOutboundRulePO.java");
+    const row = fileName.closest("button")!;
+    expect(row.classList.contains("cr-file-row")).toBe(true);
+    expect(row.classList.contains("btn-sm")).toBe(false);
+    expect(row.title).toContain(longPath);
+    expect(row.querySelector(".cr-file-dir")?.textContent).toBe(
+      "e6-ms-tms-customer-combine/e6-ms-tms-customer-combine-pojo/src/main/java/com/e6yun",
+    );
+    await fireEvent.click(row);
+    expect(await screen.findByText("二进制文件无法显示逐行文本差异。")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "收起差异预览" }));
+    expect(screen.queryByText("二进制文件无法显示逐行文本差异。")).toBeNull();
+    expect(row.getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("切换到空目标时立即移除自动说明，迟到的提交和清单响应均失效", async () => {
     let resolve!: (value: ReturnType<typeof range>) => void;
     api.mergePreview.mockResolvedValueOnce(range()).mockReturnValueOnce(new Promise((done) => { resolve = done; }))

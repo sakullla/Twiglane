@@ -110,6 +110,8 @@ pub struct AppSettings {
     pub files_view: bool,
     /// 左栏「标签」视图开关；默认关闭。
     pub tags_view: bool,
+    /// 标题栏后退 / 前进箭头导航开关；默认关闭。
+    pub titlebar_navigation: bool,
     /// 标签列表排序方式；默认按时间倒序。
     pub tag_sort: TagSortOrder,
     /// 提交历史单提交右键菜单模式；默认折叠。
@@ -140,6 +142,7 @@ pub async fn get_settings(backend: &Backend) -> Result<AppSettings, AppError> {
         branch_groups: snapshot.branch_groups,
         files_view: snapshot.files_view,
         tags_view: snapshot.tags_view,
+        titlebar_navigation: snapshot.titlebar_navigation,
         tag_sort: snapshot.tag_sort,
         history_menu_mode: snapshot.history_menu_mode,
         change_requests_enabled: snapshot.change_requests_enabled,
@@ -175,6 +178,13 @@ pub fn set_files_view(backend: &Backend, files_view: bool) -> Result<(), AppErro
 
 pub fn set_tags_view(backend: &Backend, tags_view: bool) -> Result<(), AppError> {
     backend.store.set_tags_view(tags_view)
+}
+
+pub fn set_titlebar_navigation(
+    backend: &Backend,
+    titlebar_navigation: bool,
+) -> Result<(), AppError> {
+    backend.store.set_titlebar_navigation(titlebar_navigation)
 }
 
 pub fn set_tag_sort(backend: &Backend, tag_sort: TagSortOrder) -> Result<(), AppError> {

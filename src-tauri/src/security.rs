@@ -199,6 +199,7 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         "allow-set-branch-groups",
         "allow-set-files-view",
         "allow-set-tags-view",
+        "allow-set-titlebar-navigation",
         "allow-set-tag-sort",
         "allow-set-history-menu-mode",
         "allow-set-change-requests-enabled",

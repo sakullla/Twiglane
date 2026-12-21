@@ -330,6 +330,7 @@ pub fn run() {
             set_branch_groups,
             set_files_view,
             set_tags_view,
+            set_titlebar_navigation,
             set_tag_sort,
             set_history_menu_mode,
             set_change_requests_enabled,
@@ -3297,6 +3298,14 @@ fn set_files_view(state: State<'_, Arc<Backend>>, files_view: bool) -> Result<()
 #[tauri::command(rename_all = "camelCase")]
 fn set_tags_view(state: State<'_, Arc<Backend>>, tags_view: bool) -> Result<(), AppError> {
     ops::set_tags_view(state.inner(), tags_view)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn set_titlebar_navigation(
+    state: State<'_, Arc<Backend>>,
+    titlebar_navigation: bool,
+) -> Result<(), AppError> {
+    ops::set_titlebar_navigation(state.inner(), titlebar_navigation)
 }
 
 #[tauri::command(rename_all = "camelCase")]

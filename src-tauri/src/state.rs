@@ -228,6 +228,9 @@ pub struct Persisted {
     /// 左栏是否显示「标签」视图；新用户默认开启，旧设置文件缺字段仍按关闭处理（不改变老用户的布局）。
     #[serde(default)]
     pub tags_view: bool,
+    /// 标题栏是否显示后退 / 前进箭头导航按钮；默认关闭。
+    #[serde(default)]
+    pub titlebar_navigation: bool,
     /// 标签列表排序方式；默认按时间倒序，旧设置文件缺字段也按时间倒序。
     #[serde(default)]
     pub tag_sort: TagSortOrder,
@@ -291,6 +294,7 @@ impl Default for Persisted {
             // 新用户（还没有设置文件）默认显示标签视图；旧设置文件缺字段时由 serde(default) 取 false，
             // 已有的显式设置原样保留。
             tags_view: true,
+            titlebar_navigation: false,
             tag_sort: TagSortOrder::Time,
             history_menu_mode: HistoryMenuMode::Nested,
             change_requests_enabled: false,
@@ -668,6 +672,13 @@ impl AppStore {
     pub fn set_tags_view(&self, tags_view: bool) -> Result<(), AppError> {
         self.update(|data| {
             data.tags_view = tags_view;
+            Ok(())
+        })
+    }
+
+    pub fn set_titlebar_navigation(&self, titlebar_navigation: bool) -> Result<(), AppError> {
+        self.update(|data| {
+            data.titlebar_navigation = titlebar_navigation;
             Ok(())
         })
     }
@@ -1286,6 +1297,31 @@ mod tests {
         fresh.set_tags_view(false).unwrap();
         let reopened = AppStore::open(dir.path().join("state.json"));
         assert!(!reopened.snapshot().tags_view, "显式关闭的设置保持不变");
+    }
+
+    #[test]
+    fn titlebar_navigation_defaults_off_and_persists_explicit_toggle() {
+        let dir = crate::test_support::TempDir::new("state-titlebar-nav");
+        let fresh = AppStore::open(dir.path().join("state.json"));
+        assert!(!fresh.snapshot().titlebar_navigation, "新用户默认不显示标题栏导航箭头");
+
+        let old_path = dir.path().join("old-state.json");
+        fs::write(
+            &old_path,
+            r#"{"version":2,"theme":"dark","panelWidths":{"sidebar":280,"files":340},"recent":[],"drafts":{}}"#,
+        )
+        .unwrap();
+        let old = AppStore::open(old_path);
+        assert!(old.settings_warning().is_none());
+        assert!(!old.snapshot().titlebar_navigation, "旧设置文件缺字段时不显示标题栏导航箭头");
+
+        fresh.set_titlebar_navigation(true).unwrap();
+        let enabled = AppStore::open(dir.path().join("state.json"));
+        assert!(enabled.snapshot().titlebar_navigation, "显式开启后持久化保留");
+
+        enabled.set_titlebar_navigation(false).unwrap();
+        let disabled = AppStore::open(dir.path().join("state.json"));
+        assert!(!disabled.snapshot().titlebar_navigation, "显式关闭后持久化保留");
     }
 
     #[test]

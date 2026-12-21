@@ -1205,6 +1205,7 @@ describe("应用外壳", () => {
   });
 
   it("标题栏前进后退保留原查询，输入框组合键不跳转，新分支丢弃前进路径", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     render(App);
     await openRepo();
     const step = (name: string) => document.querySelector<HTMLButtonElement>(`[data-navigate="${name}"]`)!;
@@ -1229,6 +1230,7 @@ describe("应用外壳", () => {
   });
 
   it("刷新移除了原改动时，后退会跳过失效目标并保留当前视图", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     render(App);
     await openRepo();
     await press("3");
@@ -1257,6 +1259,7 @@ describe("应用外壳", () => {
       generation: 4, commit: oid === child.oid ? child : oid === parent.oid ? parent : other,
       body: "", root: false, merge: false, selectedParent: null, files: [],
     }));
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     render(App);
     await openRepo();
     await press("2");
@@ -1286,6 +1289,7 @@ describe("应用外壳", () => {
 
   it("逐行追溯经视图切换后仍能按原路径返回，关闭面板不会重复进入改动", async () => {
     mocks.blameView.mockResolvedValue({ generation: 4, text: [], blame: null });
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     render(App);
     await openRepo();
     await fireEvent.keyDown(window, { key: "b", altKey: true });
@@ -5713,6 +5717,7 @@ describe("文件操作接线（T3）", () => {
   });
 
   it("跨视图和文件内使用同一组后退前进记录，新文件替换前进路径", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     serveDirectory(() => [directoryEntry("README.md"), directoryEntry("a.txt"), directoryEntry("b.txt")]);
     render(App);
     await openRepo();
@@ -5744,6 +5749,7 @@ describe("文件操作接线（T3）", () => {
   });
 
   it("文件内的逐行追溯也能前进后退，回到文件内容时不会自动重新打开", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     mocks.blameView.mockResolvedValue({ generation: 4, text: [], blame: null });
     const tree = await openFilesView();
     await fireEvent.click(row(tree, "README.md"));
@@ -5761,6 +5767,7 @@ describe("文件操作接线（T3）", () => {
   });
 
   it("后退时取消离开未保存编辑，保留原草稿与导航记录", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, titlebarNavigation: true });
     const tree = await openFilesView();
     await fireEvent.click(row(tree, "README.md"));
     await fireEvent.click(await screen.findByRole("button", { name: "编辑这个工作区文件" }));
@@ -5920,7 +5927,11 @@ describe("文件操作接线（T3）", () => {
 describe("项目内跨仓阅读与提交草稿", () => {
   it("A→B→A 恢复选择、视图与提交草稿，并在取消旧读取后才打开目标", async () => {
     const other = "C:/work/other";
-    useRecent([{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: other, openedAtMs: 2 }]);
+    mocks.getSettings.mockResolvedValue({
+      ...appSettings,
+      titlebarNavigation: true,
+      recent: [{ name: "demo", path: repoPath, openedAtMs: 1 }, { name: "other", path: other, openedAtMs: 2 }],
+    });
     const saved = new Map<string, string>();
     mocks.saveDraft.mockImplementation(async (path: string, message: string) => { saved.set(path, message); });
     mocks.openRepository.mockImplementation(async (path: string) => ({

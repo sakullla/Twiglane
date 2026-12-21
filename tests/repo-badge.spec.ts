@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   setBranchGroups: vi.fn(),
   setFilesView: vi.fn(),
   setTagsView: vi.fn(),
+  setTitlebarNavigation: vi.fn(),
   setTagSort: vi.fn(),
   setHistoryMenuMode: vi.fn(),
   setTheme: vi.fn(),
@@ -396,6 +397,40 @@ describe("外壳接线", () => {
     expect(mocks.setTagsView).toHaveBeenLastCalledWith(false);
     await waitFor(() => expect(document.querySelector('.view-switcher [data-view="tags"]')).toBeNull());
     expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_tags_view", { tagsView })');
+  });
+
+  it("标题栏导航箭头默认关闭；快捷键仍可后退，设置开启后显示并写回，关闭后隐藏", async () => {
+    mocks.getSettings.mockResolvedValue({ ...savedSettings });
+    mocks.setTitlebarNavigation.mockResolvedValue(undefined);
+    render(App);
+    await screen.findByText("kite-api");
+    await fireEvent.click(screen.getByText(webPath));
+    await waitFor(() => expect(document.querySelector('.view-switcher [data-view="changes"]')).toBeTruthy());
+    expect(document.querySelectorAll("[data-titlebar-control][data-navigate]")).toHaveLength(0);
+
+    // 关闭标题栏按钮后，快捷键后退仍正常工作。
+    await fireEvent.click(document.querySelector('.workbench-view[data-active="true"] [data-view="files"]')!);
+    await waitFor(() => expect(document.querySelector('[data-view-scope="files"][data-active="true"]')).toBeTruthy());
+    await fireEvent.keyDown(window, { key: "ArrowLeft", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy());
+
+    // 设置 → 外观中开启后立即显示，并持久化写回。
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const toggle = (await screen.findByRole("checkbox", { name: /显示标题栏导航箭头/ })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    await fireEvent.click(toggle);
+    expect(mocks.setTitlebarNavigation).toHaveBeenCalledWith(true);
+    await waitFor(() =>
+      expect(Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-control][data-navigate]"), (el) => el.dataset.navigate)).toEqual([
+        "back",
+        "forward",
+      ]),
+    );
+
+    await fireEvent.click(toggle);
+    expect(mocks.setTitlebarNavigation).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(document.querySelectorAll("[data-titlebar-control][data-navigate]")).toHaveLength(0));
+    expect(readFileSync("src/lib/api.ts", "utf8")).toContain('invoke<void>("set_titlebar_navigation", { titlebarNavigation })');
   });
 
   it("旧设置响应没有这两项时仍按合并和开启分组显示", async () => {

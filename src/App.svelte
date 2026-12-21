@@ -330,6 +330,8 @@
   let filesViewEnabled = $state(true);
   /** 左栏「标签」视图：新用户默认开启（由后端设置默认值决定），已有的显式设置保持；读到设置前不显示。 */
   let tagsViewEnabled = $state(false);
+  /** 标题栏后退 / 前进箭头导航按钮：默认关闭，可在设置 → 外观中开启。 */
+  let titlebarNavigation = $state(false);
   /** 标签视图与标签弹窗共享的排序偏好：默认按时间倒序。 */
   let tagSort = $state<TagSortOrder>("time");
   /** 提交历史单提交右键菜单模式：默认折叠二级子菜单，可切换为全展开平铺。 */
@@ -3917,6 +3919,7 @@
       branchGroups = settings.branchGroups !== false;
       filesViewEnabled = settings.filesView !== false;
       tagsViewEnabled = settings.tagsView === true;
+      titlebarNavigation = settings.titlebarNavigation === true;
       tagSort = settings.tagSort === "version" ? "version" : "time";
       historyMenuMode = settings.historyMenuMode === "flat" ? "flat" : "nested";
       diffAlgorithm =
@@ -8291,6 +8294,19 @@
     }
   }
 
+  let titlebarNavigationSerial = 0;
+  async function changeTitlebarNavigation(next: boolean) {
+    const previous = titlebarNavigation;
+    const serial = ++titlebarNavigationSerial;
+    titlebarNavigation = next;
+    try {
+      await api.setTitlebarNavigation(next);
+    } catch (error) {
+      if (serial === titlebarNavigationSerial) titlebarNavigation = previous;
+      showError(error);
+    }
+  }
+
   let tagSortSerial = 0;
   async function changeTagSort(next: TagSortOrder) {
     const previous = tagSort;
@@ -9112,7 +9128,7 @@
     autoFetchFailure={autoFetch.failure}
     lastSyncFailure={remoteKey && remoteRepoState?.connected === false ? "offline" : syncIssue ?? (visiblePushFailure ? "push" : null)}
     onResolveConflicts={conflictCount ? () => runCommand("task.merge") : undefined}
-    navigation={navigationState}
+    navigation={titlebarNavigation ? navigationState : null}
     pending={syncPending}
     remoteBusy={pending !== null && REMOTE_PENDING.has(pending)}
     {theme}
@@ -10909,6 +10925,8 @@
     onFilesView={(next) => void changeFilesView(next)}
     tagsView={tagsViewEnabled}
     onTagsView={(next) => void changeTagsView(next)}
+    {titlebarNavigation}
+    onTitlebarNavigation={(next) => void changeTitlebarNavigation(next)}
     {historyMenuMode}
     onHistoryMenuMode={(next) => void changeHistoryMenuMode(next)}
     {diffAlgorithm}

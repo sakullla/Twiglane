@@ -3038,6 +3038,8 @@ const apiBase = {
   setBranchGroups: (branchGroups: boolean) => invoke<void>("set_branch_groups", { branchGroups }),
   setFilesView: (filesView: boolean) => invoke<void>("set_files_view", { filesView }),
   setTagsView: (tagsView: boolean) => invoke<void>("set_tags_view", { tagsView }),
+  setTitlebarNavigation: (titlebarNavigation: boolean) =>
+    invoke<void>("set_titlebar_navigation", { titlebarNavigation }),
   setTagSort: (tagSort: TagSortOrder) => invoke<void>("set_tag_sort", { tagSort }),
   setHistoryMenuMode: (historyMenuMode: HistoryMenuMode) =>
     invoke<void>("set_history_menu_mode", { historyMenuMode }),

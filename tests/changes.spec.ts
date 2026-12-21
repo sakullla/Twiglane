@@ -349,7 +349,7 @@ describe("主工作台", () => {
       expect(row.style.height).toBe(`${ROW_HEIGHT}px`);
     }
     expect(Array.from(document.querySelectorAll<HTMLElement>("[data-titlebar-control][data-navigate]"),
-      button => button.dataset.navigate)).toEqual(["back", "forward"]);
+      button => button.dataset.navigate)).toEqual([]);
   });
 
   it("提交区无多行说明，撤销提交与放弃修改只在溢出菜单里", async () => {

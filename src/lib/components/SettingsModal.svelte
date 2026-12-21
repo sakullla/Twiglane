@@ -84,6 +84,9 @@
     onFilesView?: (enabled: boolean) => void;
     tagsView?: boolean;
     onTagsView?: (enabled: boolean) => void;
+    /** 标题栏是否显示后退 / 前进箭头导航按钮；默认关闭。 */
+    titlebarNavigation?: boolean;
+    onTitlebarNavigation?: (enabled: boolean) => void;
     /** 提交历史单提交右键菜单模式；缺省折叠，与原生默认一致。 */
     historyMenuMode?: HistoryMenuMode;
     onHistoryMenuMode?: (mode: HistoryMenuMode) => void;
@@ -152,6 +155,8 @@
     onFilesView = () => {},
     tagsView = false,
     onTagsView = () => {},
+    titlebarNavigation = false,
+    onTitlebarNavigation = () => {},
     historyMenuMode = "nested",
     onHistoryMenuMode = () => {},
     diffAlgorithm = "myers",
@@ -249,7 +254,7 @@
   ];
 
   const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
-    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 theme font" },
+    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 theme font navigation titlebar" },
     { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
     { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat diff 算法 差异算法 myers histogram patience minimal 自动链接 autolink issue ticket 编号 外链" },
     { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase push fetch prune rebase merge tag init.defaultBranch core.editor hooksPath 全部配置 local global system" },
@@ -1300,6 +1305,15 @@
               type="checkbox"
               checked={syntaxPrefs.enabled}
               onchange={(event) => setSyntaxEnabled((event.currentTarget as HTMLInputElement).checked)}
+            />
+          </label>
+          <label class="settings-row switch">
+            <span class="settings-label">显示标题栏导航箭头<small>在顶部标题栏显示后退与前进按钮；关闭后仍可使用快捷键、鼠标侧键或命令面板导航</small></span>
+            <input
+              type="checkbox"
+              data-settings-titlebar-navigation
+              checked={titlebarNavigation}
+              onchange={(event) => onTitlebarNavigation((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
           <div class="settings-row">

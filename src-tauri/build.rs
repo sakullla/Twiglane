@@ -216,6 +216,7 @@ fn main() {
             "set_branch_groups",
             "set_files_view",
             "set_tags_view",
+            "set_titlebar_navigation",
             "set_tag_sort",
             "set_history_menu_mode",
             "set_change_requests_enabled",

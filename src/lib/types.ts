@@ -844,6 +844,8 @@ export interface SettingsDto {
   filesView?: boolean;
   /** 左栏是否显示「标签」视图；默认关闭，旧响应缺省时按关闭处理。 */
   tagsView?: boolean;
+  /** 标题栏是否显示后退 / 前进箭头导航按钮；默认关闭，旧响应缺省时按关闭处理。 */
+  titlebarNavigation?: boolean;
   /** 标签列表排序方式；默认按时间倒序，旧响应缺省时按 time 处理。 */
   tagSort?: TagSortOrder;
   /** 提交历史单提交右键菜单模式；默认折叠，旧响应缺省时按 nested 处理。 */

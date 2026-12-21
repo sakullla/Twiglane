@@ -97,6 +97,8 @@ let theme: Theme = previewParams.get("theme") === "light" ? "light" : (localStor
 let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
 // 左栏标签视图与真实后端一致默认开启（R7）；?tagsView=off 预览设置里显式关闭后的状态，设置里切换后保留在 mock 内存。
 let tagsView = previewParams.get("tagsView") !== "off";
+// 顶部标题栏后退 / 前进箭头导航默认关闭；?titlebarNavigation=on 预览开启状态。
+let titlebarNavigation = previewParams.get("titlebarNavigation") === "on";
 let tagSort: TagSortOrder = previewParams.get("tagSort") === "version" ? "version" : "time";
 let historyMenuMode: HistoryMenuMode = previewParams.get("historyMenuMode") === "flat" ? "flat" : "nested";
 /**
@@ -1039,6 +1041,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       autolinks: structuredClone(mockAutolinks),
       changeRequestsEnabled,
       tagsView,
+      titlebarNavigation,
       tagSort,
       historyMenuMode,
     }),
@@ -2411,6 +2414,10 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   setFilesView: () => ok(undefined, 0),
   setTagsView: (enabled: boolean) => {
     tagsView = enabled;
+    return ok(undefined, 0);
+  },
+  setTitlebarNavigation: (enabled: boolean) => {
+    titlebarNavigation = enabled;
     return ok(undefined, 0);
   },
   setTagSort: (order: TagSortOrder) => {

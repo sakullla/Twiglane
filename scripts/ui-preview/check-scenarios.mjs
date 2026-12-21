@@ -737,7 +737,7 @@ const SCENARIOS = [
     const detail = "({ overflow: document.documentElement.scrollWidth-innerWidth, focus: document.activeElement?.outerHTML.slice(0,80), dialog:document.querySelector('[role=dialog]')?.innerText.slice(0,65) })";
     return [
       {
-        name: "日常 Git " + width + " 后退与同步菜单", viewport, url: "/?theme=" + theme,
+        name: "日常 Git " + width + " 后退与同步菜单", viewport, url: "/?theme=" + theme + "&titlebarNavigation=on",
         steps: async (d) => {
           await open(d);
           await d.click('.workbench-view[data-active="true"] [data-view="history"]');

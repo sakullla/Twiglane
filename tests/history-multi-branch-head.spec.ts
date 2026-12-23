@@ -1037,3 +1037,97 @@ describe("R5：跨视图提交说明自动链接（HistoryPanel / TagDetail / Co
     expect(mocks.openDocumentUrl).toHaveBeenCalledWith("https://github.com/acme/repo/issues/303");
   });
 });
+
+describe("R5/R6：宽画布模式下的定位到 HEAD 与外部引用筛选清除联动", () => {
+  it("HEAD 位于已折叠的合并支线内时，定位到 HEAD 自动展开该支线并选中 HEAD；手动切回范围自动清除外部引用聚焦", async () => {
+    const cMerge = makeCommit(0, {
+      summary: "merge feature into main",
+      parents: [makeCommit(2).oid, makeCommit(1).oid],
+      labels: [{ name: "main", kind: "branch", current: false }],
+    });
+    const cHeadOnSide = makeCommit(1, {
+      summary: "head commit on feature branch",
+      parents: [makeCommit(3).oid],
+      labels: [{ name: "feature/head", kind: "branch", current: true }],
+    });
+    const cMain = makeCommit(2, {
+      summary: "mainline commit",
+      parents: [makeCommit(3).oid],
+    });
+    const cBase = makeCommit(3, {
+      summary: "base commit",
+      parents: [],
+    });
+
+    mocks.historyPage.mockResolvedValue({
+      generation: 5,
+      query: "",
+      offset: 0,
+      pageSize: 100,
+      hasMore: false,
+      state: "ok",
+      commits: [cMerge, cHeadOnSide, cMain, cBase],
+      scope: "all",
+      branches: ["main", "feature/head"],
+      head: "feature/head",
+    });
+    mocks.commitDetail.mockImplementation(async (_repo: string, oid: string) => {
+      const target = [cMerge, cHeadOnSide, cMain, cBase].find((item) => item.oid === oid) ?? cMerge;
+      return {
+        generation: 5,
+        commit: target,
+        body: target.summary,
+        root: target.parents.length === 0,
+        merge: target.parents.length > 1,
+        selectedParent: target.parents[0] ?? null,
+        files: [],
+      };
+    });
+
+    const onClearExternalRefFilter = vi.fn();
+    const openedWithSideHead = makeOpened({
+      snapshot: {
+        ...makeOpened().snapshot,
+        branch: {
+          ...makeOpened().snapshot.branch,
+          name: "feature/head",
+          headOid: cHeadOnSide.oid,
+        },
+      },
+    });
+
+    const { container, rerender } = render(HistoryPanel, {
+      props: historyProps({
+        opened: openedWithSideHead,
+        wideCanvas: true,
+        jumpHeadRequest: 0,
+        externalRefFilter: { kind: "branch", name: "main", serial: 1 },
+        onClearExternalRefFilter,
+      }),
+    });
+
+    await screen.findByText("head commit on feature branch");
+    // 折叠合并提交，此时 HEAD 所在的 cHeadOnSide 被收起
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${cMerge.oid}"]`)!);
+    expect(container.querySelectorAll(".history-row.wide-row").length).toBe(3);
+
+    // 触发定位到 HEAD：自动展开被折叠的合并支线并选中 HEAD
+    await rerender(
+      historyProps({
+        opened: openedWithSideHead,
+        wideCanvas: true,
+        jumpHeadRequest: 1,
+        externalRefFilter: { kind: "branch", name: "main", serial: 1 },
+        onClearExternalRefFilter,
+      }),
+    );
+    await screen.findByRole("heading", { name: "head commit on feature branch" });
+    expect(container.querySelectorAll(".history-row.wide-row").length).toBe(4);
+
+    // 手动在历史范围选择器切回当前分支时同步清除外部引用聚焦
+    await fireEvent.click(screen.getByRole("button", { name: "历史范围" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /当前分支/ }));
+    expect(onClearExternalRefFilter).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-history-external-ref]")).toBeNull();
+  });
+});

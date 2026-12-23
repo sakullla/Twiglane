@@ -10024,7 +10024,10 @@
       onCloseOtherTabs={(path) => void closeOtherRepoTabs(path)}
       onReopenClosed={reopenClosedRepoTab}
       onAddRepo={(anchor) => toggleSwitcher("repo", anchor)}
-      onOpenOverview={() => workbenchTabs.openOverview()}
+      onOpenOverview={() => {
+        inlineStashBranchPrompt = null;
+        workbenchTabs.openOverview();
+      }}
     />
   {/if}
 

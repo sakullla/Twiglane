@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1529,5 +1531,110 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     );
     expect(oldPreview.size).not.toBe(newPreview.size);
     expect(oldPreview.dataUrl).not.toBe(newPreview.dataUrl);
+  });
+
+  it("T7-A4 P2：FileList @container 窄栏隐藏规则位于基础规则之后且不挤压全选按钮；实验性顶栏储藏计数按钮具备横向胶囊样式", () => {
+    const fileListSrc = readFileSync(
+      path.resolve(__dirname, "../src/lib/components/FileList.svelte"),
+      "utf8",
+    ).replace(/\r\n/g, "\n");
+    const styleMatch = fileListSrc.match(/<style>([\s\S]*?)<\/style>/);
+    expect(styleMatch).toBeTruthy();
+    const fileListCss = styleMatch![1].replace(/\/\*[\s\S]*?\*\//g, "");
+
+    const baseKeysIdx = fileListCss.indexOf(".file-stage-keys,");
+    const containerRuleMatch = /@container\s+file-stage-bar\s*\(\s*max-width:\s*260px\s*\)\s*\{\s*\.file-stage-keys\s*\{[^}]*display:\s*none\b/.exec(
+      fileListCss,
+    );
+    expect(baseKeysIdx).toBeGreaterThan(-1);
+    expect(containerRuleMatch).toBeTruthy();
+    expect(containerRuleMatch!.index).toBeGreaterThan(baseKeysIdx);
+    const lastStageKeysBaseIdx = fileListCss.lastIndexOf(".file-stage-keys {");
+    expect(containerRuleMatch!.index).toBeLessThanOrEqual(lastStageKeysBaseIdx);
+    // 确认 @container 规则之后不再出现覆写 display 的 .file-stage-keys 规则
+    const afterContainer = fileListCss.slice(containerRuleMatch!.index + containerRuleMatch![0].length);
+    expect(afterContainer).not.toMatch(/\.file-stage-keys[^{]*\{[^}]*display\s*:/);
+
+    const toggleBlock = /\.file-stage-toggle\s*\{([^}]*)\}/.exec(fileListCss)?.[1] ?? "";
+    expect(toggleBlock).toMatch(/\bflex:\s*none\b/);
+
+    const componentsCss = readFileSync(
+      path.resolve(__dirname, "../src/styles/components.css"),
+      "utf8",
+    )
+      .replace(/\r\n/g, "\n")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    const stashRule = /\.pane-head\s*>\s*\.pane-stash-btn\.has-stash\s*,\s*\.workbench-pane-bar\s*>\s*\.pane-stash-btn\.has-stash\s*\{([^}]*)\}/.exec(
+      componentsCss,
+    );
+    expect(stashRule).toBeTruthy();
+    expect(stashRule![1]).toMatch(/display:\s*inline-flex\b/);
+    expect(stashRule![1]).toMatch(/width:\s*auto\b/);
+
+    const layoutCss = readFileSync(
+      path.resolve(__dirname, "../src/styles/layout.css"),
+      "utf8",
+    )
+      .replace(/\r\n/g, "\n")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(layoutCss).toMatch(
+      /\.pane-head\s*>\s*\.pane-stash-btn\.has-stash\s*,\s*\.workbench-pane-bar\s*>\s*\.pane-stash-btn\.has-stash\s*\{[^}]*padding:\s*0\s+var\(--space-4\)/,
+    );
+  });
+
+  it("T7-A4 P3：实验性侧栏右键储藏建分支取消后切入总览再切回同一仓库标签不误弹建分支弹窗，且改动顶栏储藏按钮正确带 has-stash 与计数徽标", async () => {
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("README.md", "modified", "none")],
+      },
+      recent: [{ name: "twiglane-ux", path: repoPath }],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+
+    // 实验性改动顶栏中的储藏按钮在 visibleStashCount > 0 时带 has-stash 与计数徽标
+    await waitFor(() => {
+      const barStashBtn = document.querySelector<HTMLButtonElement>(
+        ".workbench-pane-bar > .pane-stash-btn.has-stash",
+      );
+      expect(barStashBtn).toBeTruthy();
+      expect(barStashBtn?.querySelector(".stash-count-badge")?.textContent?.trim()).toBe(
+        String(sampleStashRecords.length),
+      );
+    });
+
+    const stashBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("WIP on main: quick save"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+
+    // 右键储藏 -> 「从储藏新建分支…」 -> 取消弹窗
+    await fireEvent.contextMenu(stashBtn);
+    const menu = await screen.findByRole("menu");
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /从储藏新建分支/ }));
+    const branchDialog = await screen.findByRole("dialog", { name: "从储藏新建分支" });
+    await fireEvent.click(within(branchDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull());
+
+    // 点击标签栏「总览」卸载 StashInlineView，再切回同一仓库标签
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-overview]")!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeTruthy());
+    expect(document.querySelector("[data-workbench-stash-inline]")).toBeNull();
+
+    await fireEvent.click(
+      document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoPath}"] .repo-tab-main`)!,
+    );
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+    await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeTruthy());
+    await tick();
+
+    // 重新挂载的 StashInlineView 不得因残留 branchPromptSerial 再次误弹「从储藏新建分支」
+    expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull();
   });
 });

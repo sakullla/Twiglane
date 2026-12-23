@@ -2238,17 +2238,11 @@
     opacity: 0.45;
   }
 
-  @container file-stage-bar (max-width: 260px) {
-    .file-stage-keys {
-      display: none;
-    }
-  }
-
   .file-stage-toggle {
     display: inline-flex;
     align-items: center;
     gap: var(--space-8);
-    min-width: 0;
+    flex: none;
     padding: var(--space-2) var(--space-4);
     margin-left: calc(var(--space-4) * -1);
     border: 0;
@@ -2310,8 +2304,15 @@
   }
 
   .file-stage-keys {
-    flex: 0 1 auto;
+    flex: none;
     margin-right: var(--space-8);
+  }
+
+  /* 置于 .file-stage-keys 基础规则之后，确保窄栏容器查询（同特异度）稳定覆盖 display: inline-flex。 */
+  @container file-stage-bar (max-width: 260px) {
+    .file-stage-keys {
+      display: none;
+    }
   }
 
   /* 已入队、尚未写入的勾选：稍淡一些，表明结果还在路上。 */

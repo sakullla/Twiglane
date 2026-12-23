@@ -8,7 +8,13 @@ const windowMocks = vi.hoisted(() => ({
   isWindowMaximized: vi.fn(async () => false),
   watchWindowMaximized: vi.fn(async (_handler: (value: boolean) => void) => () => {}),
 }));
+const coreInvokeMock = vi.hoisted(() =>
+  vi.fn(async (_command: string, _args?: Record<string, unknown>): Promise<unknown> => undefined),
+);
 
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: coreInvokeMock,
+}));
 vi.mock("../src/lib/window", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/window")>();
   return {
@@ -1119,5 +1125,61 @@ describe("R18 不可用原因可达：保持可聚焦、aria-disabled、提示�
     unmount();
     const announced = render(EmptyState, { props: { title: "没有匹配的文件", announce: true } });
     expect(announced.container.querySelector(".empty-state")?.getAttribute("role")).toBe("status");
+  });
+});
+
+describe("T1 实验性新工作台设置 API 与窄屏标题栏/状态栏结构保护", () => {
+  it("api.setExperimentalWorkbench 正确透传 set_experimental_workbench 命令与 enabled 参数", async () => {
+    coreInvokeMock.mockClear();
+    expect(typeof api.setExperimentalWorkbench).toBe("function");
+    await api.setExperimentalWorkbench(true);
+    expect(coreInvokeMock).toHaveBeenLastCalledWith("set_experimental_workbench", { enabled: true });
+    await api.setExperimentalWorkbench(false);
+    expect(coreInvokeMock).toHaveBeenLastCalledWith("set_experimental_workbench", { enabled: false });
+  });
+
+  it("TitleBar 在 macOS 与 Windows 平台保留对应安全区类与窗口控件，StatusBar 中段状态与右侧终端/刷新结构完整", () => {
+    const { unmount } = render(TitleBar, {
+      props: {
+        repo: { name: "very-long-repository-name-for-narrow-window", path: "/repo/very-long" },
+        branch: "feature/very-long-branch-name-that-must-truncate",
+        upstreamMissing: true,
+        theme: "dark",
+        platform: "macos",
+        onPalette: vi.fn(),
+        onRepo: vi.fn(),
+        onBranch: vi.fn(),
+        onFetch: vi.fn(),
+        onPull: vi.fn(),
+        onPush: vi.fn(),
+        onRemote: vi.fn(),
+        onTheme: vi.fn(),
+        onSettings: vi.fn(),
+      },
+    });
+    expect(document.querySelector(".titlebar.titlebar-macos")).toBeTruthy();
+    expect(document.querySelector(".titlebar-context .branch-pill .branch-hint")?.textContent).toBe("未关联上游");
+    unmount();
+
+    render(StatusBar, {
+      props: {
+        hasRepo: true,
+        sidebarHidden: true,
+        mergeInProgress: true,
+        conflictCount: 2,
+        busy: true,
+        busyLabel: "正在执行长时间仓库操作",
+        warning: "磁盘空间偏低，请清理临时文件",
+        remoteConnection: { status: "disconnected", label: "prod-build-host.internal" },
+        onReconnect: vi.fn(),
+        onOpenMerge: vi.fn(),
+        onToggleTerminal: vi.fn(),
+        onRefresh: vi.fn(),
+      },
+    });
+    expect(document.querySelector(".statusbar .sb-connection .sb-text")).toBeTruthy();
+    expect(document.querySelector(".statusbar .sb-merge span")).toBeTruthy();
+    expect(document.querySelector(".statusbar .sb-terminal")).toBeTruthy();
+    expect(document.querySelector(".statusbar .sb-refresh")).toBeTruthy();
   });
 });

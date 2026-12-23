@@ -189,13 +189,16 @@
 .field-clear:hover { color: var(--fg); background: var(--hover); }
 .input, .textarea, .select { width: 100%; border: 1px solid var(--control-border); background: var(--surface); border-radius: var(--radius); padding: var(--space-8) var(--space-12); color: var(--fg); box-shadow: var(--shadow-sm); transition: var(--transition-interactive); }
 .input { height: var(--control-height); padding-block: 0; }
+.input.sm { height: var(--control-height-sm); padding: 0 var(--space-8); font-size: var(--text-sm); border-radius: var(--radius-sm); }
 .input:hover, .textarea:hover, .select:hover { border-color: var(--control-border-hover); }
 .input:focus, .textarea:focus, .select:focus { border-color: var(--accent); outline: 2px solid var(--focus); outline-offset: -1px; box-shadow: var(--focus-ring); }
 .input[readonly] { background: var(--surface-2); color: var(--fg-muted); }
 .textarea { resize: vertical; line-height: 1.55; min-height: 76px; }
+.textarea.sm { padding: var(--space-6) var(--space-8); font-size: var(--text-sm); border-radius: var(--radius-sm); min-height: 60px; }
 .textarea.code, .input.code { font-family: var(--mono); font-size: var(--text-sm); }
 /* 下拉箭头由两段对角渐变拼成 V 形，颜色跟随 --fg-subtle，两套主题随变量切换 */
 .select { height: var(--control-height); appearance: none; padding-block: 0; padding-right: var(--space-32); background-image: linear-gradient(to bottom left, transparent calc(50% - 0.75px), var(--fg-subtle) calc(50% - 0.75px), var(--fg-subtle) calc(50% + 0.75px), transparent calc(50% + 0.75px)), linear-gradient(to bottom right, transparent calc(50% - 0.75px), var(--fg-subtle) calc(50% - 0.75px), var(--fg-subtle) calc(50% + 0.75px), transparent calc(50% + 0.75px)); background-size: 6px 6px; background-position: calc(100% - 18px) 50%, calc(100% - 12px) 50%; background-repeat: no-repeat; }
+.select.sm { height: var(--control-height-sm); padding-left: var(--space-8); font-size: var(--text-sm); border-radius: var(--radius-sm); }
 .label { display: block; font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--fg-muted); margin-bottom: 7px; }
 .form-group { display: flex; flex-direction: column; }
 .form-grid { display: flex; flex-direction: column; gap: 15px; }
@@ -2366,7 +2369,7 @@ button.merge-message-preview:hover:not(:disabled) > .icon { color: var(--accent-
 .merge-done.has-review .merge-done-headline, .merge-done.has-review .merge-done-stats { justify-content: flex-start; }
 .merge-done.has-review .merge-done-actions { margin-top: 0; flex: none; }
 .merge-done-review { flex: 1; min-height: 320px; display: flex; flex-direction: column; }
-.merge-done-icon { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: var(--success); color: var(--on-success); box-shadow: 0 10px 30px color-mix(in srgb, var(--success) 30%, transparent); animation: pop var(--duration-base) var(--ease); }
+.merge-done-icon { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: var(--success); color: var(--on-success); box-shadow: var(--shadow-md); animation: pop var(--duration-base) var(--ease); }
 .merge-done h2 { font-size: var(--text-xl); font-weight: var(--weight-semibold); color: var(--fg); }
 .merge-done p { color: var(--fg-muted); font-size: var(--text-base); line-height: var(--leading-relaxed); }
 .merge-done code { margin: 0 var(--space-4); padding: 1px var(--space-6); border-radius: var(--radius-sm); background: var(--surface-3); font-family: var(--mono); font-size: var(--text-sm); color: var(--fg); }

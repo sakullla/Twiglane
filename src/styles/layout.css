@@ -25,9 +25,9 @@
    仓库与分支排成一条面包屑：仓库 / 分支，中间一条斜线，读起来就是「我在哪」。 */
 .titlebar { display: flex; align-items: center; gap: var(--space-6); height: var(--titlebar-height); padding: 0 var(--space-8); flex: none; position: relative; z-index: var(--z-titlebar); background: var(--surface-2); box-shadow: inset 0 -1px 0 var(--border); user-select: none; -webkit-user-select: none; }
 .titlebar-group { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
-.titlebar-context { flex: 0 1 auto; }
+.titlebar-context { flex: 0 1 auto; min-width: 0; }
 .titlebar-actions { flex: none; gap: var(--space-4); }
-.titlebar-spacer { flex: 1; min-width: var(--space-12); }
+.titlebar-spacer { flex: 1 1 0; min-width: var(--space-12); }
 /* 品牌只是标识（不可点击、无悬停反馈），名称在 title 里；内部图形不接收指针，
    按下时命中带拖拽属性的容器本身，品牌位仍可拖动窗口。 */
 .titlebar-brand { display: grid; place-items: center; width: var(--titlebar-control); height: var(--titlebar-control); flex: none; }
@@ -66,7 +66,7 @@
 .titlebar-macos { padding-left: 78px; }
 /* Windows：自绘最小化/最大化/关闭各 46×40 命中区，右侧合计 138px；
    负外边距抵消标题栏右内边距，让按钮贴到窗口右边缘而不压住其它控件（R1） */
-.titlebar-window-controls { display: flex; align-items: stretch; gap: 0; width: 138px; height: 40px; margin: 0 calc(-1 * var(--space-8)) 0 var(--space-2); }
+.titlebar-window-controls { display: flex; align-items: stretch; flex: none; gap: 0; width: 138px; height: 40px; margin: 0 calc(-1 * var(--space-8)) 0 var(--space-2); }
 .titlebar-win-btn { display: grid; place-items: center; width: 46px; height: 40px; color: var(--fg-muted); transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
 .titlebar-win-btn:hover { background: var(--hover); color: var(--fg); }
 .titlebar-win-btn.close:hover { background: var(--danger); color: var(--on-danger); }
@@ -181,7 +181,7 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .welcome-inner { width: min(760px, 100%); margin: auto; display: flex; flex-direction: column; gap: var(--space-24); }
 .welcome-brand { display: flex; flex-direction: column; align-items: center; gap: var(--space-16); text-align: center; }
 .welcome-brand .brand { flex: none; flex-direction: column; gap: var(--space-16); }
-.welcome-brand .brand-logo { width: 64px; height: 64px; border-radius: var(--radius-xl); box-shadow: 0 14px 34px -10px color-mix(in srgb, var(--accent) 55%, transparent), var(--shadow-sm); }
+.welcome-brand .brand-logo { width: 64px; height: 64px; border-radius: var(--radius-xl); box-shadow: var(--shadow-md); }
 .welcome-brand .brand-text { align-items: center; }
 .welcome-brand .brand-text strong { font-size: var(--text-display); font-weight: var(--weight-bold); letter-spacing: -0.035em; line-height: 1.1; }
 .welcome-brand .brand-text span { margin-top: var(--space-6); color: var(--fg-muted); font-size: var(--text-base); }
@@ -196,9 +196,9 @@ html.is-resizing-col, html.is-resizing-col * { cursor: col-resize !important; -w
 .ac-copy > span { font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--fg-muted); overflow-wrap: anywhere; }
 /* 组内节奏 24px，组间（入口 → 最近仓库）多一档 8px：两段任务读起来是两块，而不是一列。 */
 .welcome-section { margin-top: var(--space-8); }
-/* 主操作是实心渐变，说明文字必须取不透明的 --accent-fg。 */
-.action-card.primary { background: var(--accent-grad); color: var(--accent-fg); border-color: transparent; box-shadow: 0 12px 28px -8px color-mix(in srgb, var(--accent) 55%, transparent), inset 0 1px 0 var(--on-accent-line); }
-.action-card.primary:hover:not(:disabled) { background: var(--accent-grad); border-color: transparent; box-shadow: 0 16px 34px -8px color-mix(in srgb, var(--accent) 62%, transparent), inset 0 1px 0 var(--on-accent-line); }
+/* 主操作卡保持精密仪器质感：实心强调底 + 细腻顶沿高光与克制阴影，去除刺眼外发光。 */
+.action-card.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; box-shadow: var(--shadow-sm), inset 0 1px 0 var(--on-accent-line); }
+.action-card.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: transparent; box-shadow: var(--shadow-md), inset 0 1px 0 var(--on-accent-line); }
 .action-card.primary > .icon { color: var(--accent-fg); background: var(--on-accent-soft); }
 .action-card.primary .ac-copy > span { color: var(--accent-fg); }
 .action-card:disabled, .action-card.primary:disabled { background: var(--surface-2); border-color: transparent; color: var(--fg-subtle); cursor: not-allowed; box-shadow: none; }
@@ -278,10 +278,26 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .action-card:hover:not(:disabled) { transform: none; }
 }
 
+/* ---------- 业务项目标签（标题栏） ----------
+   置于响应式断点之前，确保 @media (max-width: 1120px / 960px) 能按预期收紧上限。
+   有项目时才出现在品牌与仓库之间：一枚短标签说明「现在按哪个项目看仓库」。 */
+.project-chip { flex: 0 1 auto; min-width: 0; }
+.project-chip .select-menu-trigger { height: var(--titlebar-control); max-width: 200px; min-width: 0; font-size: var(--text-sm); }
+.project-chip.selected .select-menu-trigger { background: var(--accent-softer); color: var(--accent-text); }
+.project-chip.selected .select-menu-trigger:hover:not(:disabled), .project-chip.selected .select-menu-trigger[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.project-chip.problem .select-menu-dot { background: var(--danger); }
+/* 项目外 / 名单待处理：标题栏标签上的可见状态字。项目名可以省略，这枚短标签在宽屏不换行、窄屏安全省略；
+   颜色只是冗余线索，文字本身已经说明关系（R2、R6）。 */
+.project-chip-tag { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--info-soft); color: var(--info-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); line-height: 1; white-space: nowrap; }
+.project-chip-tag[data-project-scope-tag="broken"] { background: var(--danger-soft); color: var(--danger-text); }
+.titlebar .project-chip + .repo-switch { position: relative; margin-left: var(--space-12); }
+.titlebar .project-chip + .repo-switch::before { content: "/"; position: absolute; left: calc(var(--space-12) * -1 + 1px); color: var(--border-strong); font-size: var(--text-md); font-weight: var(--weight-normal); pointer-events: none; }
+
 /* ---------- 状态栏 ---------- */
-.statusbar { display: flex; align-items: center; gap: var(--space-12); height: var(--statusbar-height); padding: 0 var(--space-8) 0 var(--space-6); border-top: 1px solid var(--border); background: var(--surface-2); color: var(--fg-subtle); font-size: var(--text-xs); flex: none; }
-.statusbar .sb-item { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
-.statusbar .sb-live { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar { display: flex; align-items: center; gap: var(--space-12); height: var(--statusbar-height); padding: 0 var(--space-8) 0 var(--space-6); border-top: 1px solid var(--border); background: var(--surface-2); color: var(--fg-subtle); font-size: var(--text-xs); flex: none; min-width: 0; }
+.statusbar .sb-item { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; flex: none; }
+.statusbar .sb-item > .icon, .statusbar .sb-item > .spinner, .statusbar .sb-item > .sb-dot { flex: none; }
+.statusbar .sb-live { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .statusbar .sb-busy { color: var(--accent-text); }
 .statusbar .sb-warn { color: var(--warning-text); }
 .statusbar .sb-merge { background: var(--warning-soft); color: var(--warning-text); font-weight: var(--weight-medium); }
@@ -296,18 +312,31 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 .statusbar button.sb-item { padding: 0 var(--space-6); height: var(--statusbar-hit); min-width: var(--statusbar-hit); justify-content: center; border-radius: var(--radius-sm); transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
 .statusbar button.sb-item:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
 .statusbar button.sb-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-/* 右下角的刷新入口兆份「后台刷新中」：宽度按「刷新中」预留，进出不挤动左侧；进行中不是「不可用」，不用禁用光标。 */
+/* 右侧常驻入口（终端、活动日志、刷新）严格不收缩、不被中段提示裁切。 */
+.statusbar .sb-terminal, .statusbar .sb-activity, .statusbar .sb-refresh { flex: none; }
+/* 右下角的刷新入口兼任「后台刷新中」：宽度按「刷新中」预留，进出不挤动左侧；进行中不是「不可用」，不用禁用光标。 */
 .statusbar .sb-refresh { min-width: 5.2em; justify-content: flex-start; }
 .statusbar .sb-refresh.active { cursor: default; color: var(--fg-muted); }
 /* 后台健康点：可键盘聚焦，只占一个点位，完整读法在 title、aria-label 与展开说明里。 */
 .statusbar .sb-health { min-width: var(--statusbar-hit); justify-content: center; }
-.statusbar .sb-health-note { max-width: min(40vw, 360px); overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
+/* 中段可变长状态项统一允许弹性收缩并安全省略，绝不挤出右侧终端/刷新入口。 */
+.statusbar .sb-health-note,
+.statusbar .sb-connection,
+.statusbar .sb-merge,
+.statusbar .sb-update,
+.statusbar .sb-bisect,
+.statusbar .sb-busy,
+.statusbar .sb-warn { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.statusbar .sb-health-note { max-width: min(36vw, 320px); text-overflow: ellipsis; color: var(--fg-muted); }
 /* 文字在子节点里才画得出省略号；容器自身的 overflow 只负责兜底裁切。 */
 .statusbar .sb-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.statusbar .sb-busy, .statusbar .sb-warn { max-width: min(32vw, 320px); overflow: hidden; text-overflow: ellipsis; }
-.statusbar .sb-update { max-width: min(30vw, 240px); }
+.statusbar .sb-connection { max-width: min(28vw, 240px); }
+.statusbar .sb-merge { max-width: min(30vw, 240px); }
+.statusbar .sb-merge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.statusbar .sb-busy, .statusbar .sb-warn { max-width: min(30vw, 280px); }
+.statusbar .sb-update { max-width: min(28vw, 220px); }
 .statusbar .sb-update > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.statusbar .sb-bisect { max-width: min(32vw, 240px); }
+.statusbar .sb-bisect { max-width: min(30vw, 220px); }
 .statusbar .sb-bisect > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 状态点除语义色外补形状线索：关闭颜色辨识后仍能分辨 live / stale / off（R1）。
    dot 本身 aria-hidden，读法由所在 .sb-health 的 title 与 sr-only 文字完整表达；形状差异是给看得见
@@ -322,9 +351,9 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 /* ---------- 响应式 ---------- */
 @media (max-width: 1120px) {
   .project-chip { flex: 0 1 auto; min-width: 0; }
-  .project-chip .select-menu-trigger { max-width: 136px; }
-  .repo-switch { max-width: 168px; flex: 0 1 auto; }
-  .branch-pill { max-width: 180px; flex: 0 1 auto; }
+  .project-chip .select-menu-trigger { max-width: 136px; min-width: 0; }
+  .repo-switch { max-width: 168px; flex: 0 1 auto; min-width: 0; }
+  .branch-pill { max-width: 180px; flex: 0 1 auto; min-width: 0; }
   .sync-group { gap: var(--space-2); }
   .sync-btn.has-pending { padding: 0 var(--space-6); }
   .sync-btn-label { display: none; }
@@ -335,11 +364,22 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .titlebar-palette-label { display: none; }
 }
 @media (max-width: 960px) {
-  /* 窄窗只收控件间距，不覆写 .titlebar 水平内边距，保留 macOS 78px 交通灯安全区与 Windows 窗口按钮负外边距对齐。 */
+  /* 窄窗（含 900×600）只收控件间距与上下文弹性上限，不覆写 .titlebar 水平内边距，
+     严格保留 macOS 左侧 78px 交通灯安全区与 Windows 右侧 138px 自绘窗口按钮区。 */
   .titlebar { gap: var(--space-4); }
-  .project-chip .select-menu-trigger { max-width: 108px; }
-  .repo-switch { max-width: 132px; }
-  .branch-pill { max-width: 136px; padding: 0 var(--space-6); }
+  .titlebar-spacer { min-width: 0; }
+  .titlebar-context { flex: 0 1 auto; min-width: 0; }
+  .titlebar-palette { min-width: var(--titlebar-control); justify-content: center; padding: 0 var(--space-6); gap: var(--space-4); }
+  .titlebar-palette kbd { display: none; }
+  .project-chip .select-menu-trigger { max-width: 96px; min-width: 0; }
+  .project-chip-tag { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+  .titlebar .project-chip + .repo-switch,
+  .titlebar .repo-switch + .branch-pill { margin-left: var(--space-8); }
+  .titlebar .project-chip + .repo-switch::before,
+  .titlebar .repo-switch + .branch-pill::before { left: calc(var(--space-8) * -1); }
+  .repo-switch { max-width: 120px; flex: 0 1 auto; min-width: 0; gap: var(--space-6); }
+  .branch-pill { max-width: 128px; flex: 0 1 auto; min-width: 0; padding: 0 var(--space-6); gap: var(--space-4); }
+  .branch-hint { max-width: 68px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sync-btn { padding: 0 var(--space-4); gap: var(--space-2); }
   .sync-more-btn { padding: 0 var(--space-4); }
   /* 窄窗口 4 入口切换为 2×2 网格，3 入口仍保持三列：每列放得下图标与两行文案。改成行式卡片只收高度，
@@ -347,7 +387,13 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .welcome-actions.has-remote-action { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .action-card { flex-direction: row; align-items: center; padding: var(--space-12); }
   .statusbar { gap: var(--space-6); padding-inline: var(--space-6); overflow: hidden; }
-  .statusbar .sb-bisect { max-width: min(26vw, 180px); }
+  .statusbar .sb-health-note { max-width: min(26vw, 200px); }
+  .statusbar .sb-connection { max-width: min(24vw, 180px); }
+  .statusbar .sb-merge { max-width: min(26vw, 180px); }
+  .statusbar .sb-update { max-width: min(22vw, 150px); }
+  .statusbar .sb-bisect { max-width: min(24vw, 170px); }
+  .statusbar .sb-busy, .statusbar .sb-warn { max-width: min(24vw, 180px); }
+  .statusbar .sb-terminal, .statusbar .sb-activity, .statusbar .sb-refresh { flex: none; }
   .statusbar .sb-refresh { min-width: 0; }
 }
 
@@ -397,21 +443,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .diff-toolbar .file-copy-btn { display: none; }
 }
 
-/* ---------- 业务项目标签（标题栏） ----------
-   有项目时才出现在品牌与仓库之间：一枚短标签说明「现在按哪个项目看仓库」。
-   原生 select 透明铺满整枚标签，下拉仍是系统菜单，键盘与读屏行为不变。 */
-/* 标题栏的业务项目下拉：选中项目时用强调色浅底，名单有问题时提示点变红。 */
-.project-chip { flex: none; }
-.project-chip .select-menu-trigger { height: var(--titlebar-control); max-width: 200px; font-size: var(--text-sm); }
-.project-chip.selected .select-menu-trigger { background: var(--accent-softer); color: var(--accent-text); }
-.project-chip.selected .select-menu-trigger:hover:not(:disabled), .project-chip.selected .select-menu-trigger[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
-.project-chip.problem .select-menu-dot { background: var(--danger); }
-/* 项目外 / 名单待处理：标题栏标签上的可见状态字。项目名可以省略，这枚短标签不省略也不换行；
-   颜色只是冗余线索，文字本身已经说明关系（R2、R6）。 */
-.project-chip-tag { flex: none; display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--info-soft); color: var(--info-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); line-height: 1; white-space: nowrap; }
-.project-chip-tag[data-project-scope-tag="broken"] { background: var(--danger-soft); color: var(--danger-text); }
-.titlebar .project-chip + .repo-switch { position: relative; margin-left: var(--space-12); }
-.titlebar .project-chip + .repo-switch::before { content: "/"; position: absolute; left: calc(var(--space-12) * -1 + 1px); color: var(--border-strong); font-size: var(--text-md); font-weight: var(--weight-normal); pointer-events: none; }
+/* ---------- 业务项目弹层提示 ---------- */
 .project-switcher-note { display: flex; justify-content: space-between; align-items: center; padding: 0 var(--space-8) var(--space-6) var(--space-12); gap: var(--space-8); color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .project-switcher-note > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 仓库弹层里的范围说明：一句实际关系 + 一个就地恢复动作。文字先换行，动作始终可点。 */

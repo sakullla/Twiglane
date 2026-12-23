@@ -862,6 +862,8 @@ export interface SettingsDto {
   diffAlgorithm?: DiffAlgorithm;
   /** R5：按仓库键存储于 `state.json` 的提交说明自动链接规则表；旧响应缺省时按空对象处理。 */
   autolinks?: Record<string, AutolinkRule[]>;
+  /** R2：实验性新工作台架构开关（默认关闭）；旧响应缺省时按关闭处理。 */
+  experimentalWorkbench?: boolean;
 }
 
 /** 多远程时的候选：用户显式选择前不会向任何实例发起平台请求。 */

@@ -3728,6 +3728,9 @@ const apiBase = {
   /** R5：按仓库键保存提交说明自动链接规则到 `state.json`（不触碰 `.git/config`）。 */
   setRepoAutolinks: (repoKey: string, rules: AutolinkRule[]) =>
     invoke<AutolinkRule[]>("set_repo_autolinks", { repoKey, rules }),
+  /** R2：持久化实验性新工作台架构开关到 `state.json`（默认关闭）。 */
+  setExperimentalWorkbench: (enabled: boolean) =>
+    invoke<void>("set_experimental_workbench", { enabled }),
   /** R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。 */
   takeCliLaunch: () => invoke<CliLaunchRequest | null>("take_cli_launch"),
 };

@@ -174,26 +174,28 @@
 :root,
 [data-theme="light"] {
   color-scheme: light;
-  /* 现代净瓷中性灰（饱和度 ≤13%）：干净通透的明度阶梯 + 柔和环境阴影 + 毛玻璃浮层 */
-  --bg: #f4f4f6;
+  /* 现代精密仪器净瓷微灰（饱和度 ≤15%）：通透明度阶梯 + 细腻发丝线 + 克制环境阴影 */
+  --bg: #f3f4f6;
   --surface: #ffffff;
-  --surface-2: #f8f8f9;
-  --surface-3: #eeeff2;
-  --surface-glass: rgba(255, 255, 255, 0.9);
-  --hover: rgba(20, 22, 36, 0.04);
-  --active: rgba(20, 22, 36, 0.08);
-  --border: #e6e7ec;
-  --border-strong: #d5d7de;
+  --surface-2: #f7f8f9;
+  --surface-3: #edeef1;
+  --surface-glass: rgba(255, 255, 255, 0.92);
+  --checker-a: #eff0f3;
+  --checker-b: #ffffff;
+  --hover: rgba(18, 20, 32, 0.045);
+  --active: rgba(18, 20, 32, 0.085);
+  --border: #e5e7eb;
+  --border-strong: #d3d6dd;
   /* 控件边界（R20）：输入框、次级按钮与可点击 bordered 行只靠这条 1px 线与所在表面区分，
      对 --bg / --surface / --surface-2 / --surface-3 都 ≥ 3:1（WCAG 1.4.11），悬停再加深一级。 */
-  --control-border: #828592;
-  --control-border-hover: #6b6e7b;
-  --fg: #15161c;
+  --control-border: #808390;
+  --control-border-hover: #696c79;
+  --fg: #15161b;
   /* 文字层级：--fg（≈17:1）> --fg-dimmed（≈11:1，按 0.75 淡化标定）> --fg-muted（≈7.7:1）
      > --fg-subtle（≈5.6:1，对最深的 --surface-3 仍 ≥ 4.5:1）。相邻两级拉开约 2:1 的落差，
      让说明、元信息与占位文字在浅色主题下能分出层次。 */
-  --fg-muted: #4f525f;
-  --fg-subtle: #61646f;
+  --fg-muted: #4e515e;
+  --fg-subtle: #60636e;
   /* 弱化正文：已完成/已标记等非活动行的主文字（如冲突侧栏的已标记文件）。 */
   --fg-dimmed: #383a45;
   --accent: #4a51d6;
@@ -236,13 +238,13 @@
   --focus: #4a51d6;
   --focus-ring: 0 0 0 3px rgba(74, 81, 214, 0.16);
   --overlay: rgba(12, 15, 28, 0.36);
-  --shadow-sm: 0 1px 2px rgba(15, 20, 40, 0.05), 0 1px 1px rgba(15, 20, 40, 0.03);
-  --shadow-md: 0 0 0 1px rgba(15, 20, 40, 0.05), 0 10px 28px -8px rgba(15, 20, 40, 0.12), 0 2px 6px rgba(15, 20, 40, 0.04);
-  --shadow-lg: 0 0 0 1px rgba(15, 20, 40, 0.07), 0 24px 60px -12px rgba(15, 20, 40, 0.22), 0 8px 20px -4px rgba(15, 20, 40, 0.08);
-  --shadow-sticky: 0 1px 0 var(--border), 0 6px 14px -6px rgba(15, 20, 40, 0.12);
+  --shadow-sm: 0 1px 2px rgba(15, 18, 32, 0.04), 0 1px 1px rgba(15, 18, 32, 0.025);
+  --shadow-md: 0 0 0 1px rgba(15, 18, 32, 0.05), 0 8px 24px -6px rgba(15, 18, 32, 0.1), 0 2px 6px rgba(15, 18, 32, 0.04);
+  --shadow-lg: 0 0 0 1px rgba(15, 18, 32, 0.07), 0 20px 52px -12px rgba(15, 18, 32, 0.2), 0 6px 16px -4px rgba(15, 18, 32, 0.07);
+  --shadow-sticky: 0 1px 0 var(--border), 0 6px 14px -6px rgba(15, 18, 32, 0.1);
   --brand-grad: linear-gradient(145deg, #8a8ff5 0%, #4a51d6 78%);
   --accent-grad: linear-gradient(135deg, #5a61e6 0%, #3d43be 100%);
-  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(74, 81, 214, 0.07), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(14, 165, 233, 0.05), transparent 70%);
+  --ambient-glow: radial-gradient(880px 400px at 50% -18%, rgba(74, 81, 214, 0.045), transparent 68%), radial-gradient(640px 340px at 88% -8%, rgba(14, 165, 233, 0.03), transparent 68%);
   --brand-logo-fg: #ffffff;
   --brand-logo-highlight: rgba(255, 255, 255, 0.28);
   --avatar-fg: #ffffff;
@@ -314,19 +316,22 @@
 /* 深色主题配色（键集合必须与上方浅色块一致） */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0c0d10;
-  --surface: #15161b;
-  --surface-2: #101115;
-  --surface-3: #1e1f26;
-  --surface-glass: rgba(21, 22, 27, 0.9);
-  --hover: rgba(232, 234, 248, 0.06);
-  --active: rgba(232, 234, 248, 0.1);
-  --border: #23252d;
-  --border-strong: #32343f;
+  /* 现代精密仪器低噪深石墨（饱和度 ≤15%）：沉静四级表面阶梯 + 细腻发丝线 */
+  --bg: #0a0b0d;
+  --surface: #15171b;
+  --surface-2: #0f1014;
+  --surface-3: #1d1f25;
+  --surface-glass: rgba(21, 23, 27, 0.92);
+  --checker-a: #1a1c22;
+  --checker-b: #121419;
+  --hover: rgba(232, 235, 248, 0.055);
+  --active: rgba(232, 235, 248, 0.1);
+  --border: #22242c;
+  --border-strong: #31343e;
   /* 控件边界：对四级深色表面都 ≥ 3:1，悬停再提亮一级。 */
-  --control-border: #6a6d7b;
-  --control-border-hover: #8a8e9d;
-  --fg: #ededf0;
+  --control-border: #6b6e7c;
+  --control-border-hover: #8b8f9f;
+  --fg: #ededf1;
   --fg-muted: #a6aab7;
   --fg-subtle: #9498a7;
   /* 弱化正文 */
@@ -371,19 +376,19 @@
   --focus: #a3a9ff;
   --focus-ring: 0 0 0 3px rgba(140, 147, 255, 0.24);
   --overlay: rgba(4, 5, 10, 0.66);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36), 0 1px 1px rgba(0, 0, 0, 0.2);
-  --shadow-md: 0 0 0 1px rgba(255, 255, 255, 0.055), 0 12px 32px -8px rgba(0, 0, 0, 0.54);
-  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 28px 72px -10px rgba(0, 0, 0, 0.72), 0 8px 20px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36), 0 1px 1px rgba(0, 0, 0, 0.22);
+  --shadow-md: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 10px 28px -8px rgba(0, 0, 0, 0.56);
+  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 24px 64px -10px rgba(0, 0, 0, 0.72), 0 6px 18px rgba(0, 0, 0, 0.42);
   --shadow-sticky: 0 1px 0 var(--border), 0 8px 18px -6px rgba(0, 0, 0, 0.55);
   --brand-grad: linear-gradient(145deg, #b0b4ff 0%, #6c73f0 78%);
   --accent-grad: linear-gradient(135deg, #a3a9ff 0%, #7f86fa 100%);
-  --ambient-glow: radial-gradient(960px 460px at 16% -10%, rgba(140, 147, 255, 0.09), transparent 70%), radial-gradient(740px 400px at 90% -4%, rgba(56, 189, 248, 0.05), transparent 70%);
+  --ambient-glow: radial-gradient(880px 400px at 50% -18%, rgba(140, 147, 255, 0.065), transparent 68%), radial-gradient(640px 340px at 88% -8%, rgba(56, 189, 248, 0.035), transparent 68%);
   --brand-logo-fg: #ffffff;
   --brand-logo-highlight: rgba(255, 255, 255, 0.28);
   --avatar-fg: #ffffff;
   --switch-knob: #ffffff;
-  --segmented-active-bg: #2c2d3a;
-  --segmented-active-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --segmented-active-bg: #272933;
+  --segmented-active-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.42);
   /* --hue 派生配比：与浅色主题同义，亮度按深色画布重新取值。 */
   --avatar-bg-sat: 26%;
   --avatar-bg-light: 32%;

@@ -79,4 +79,64 @@ describe("主题与无障碍契约", () => {
     expect(layout).toMatch(/\.action-card:hover:not\(:disabled\)\s*\{[^}]*transform:\s*none/);
     expect(reduced).not.toMatch(/display\s*:|visibility\s*:|opacity\s*:|color\s*:/);
   });
+
+  it("Rust 启动窗口背景常量与双主题 --bg 完全一致", () => {
+    const light = theme(/:root,\s*\[data-theme="light"\]\s*\{([^}]*)\}/);
+    const dark = theme(/\[data-theme="dark"\]\s*\{([^}]*)\}/);
+    const libRs = readFileSync(path.join(root, "src-tauri/src/lib.rs"), "utf8");
+    const parseColorConst = (name: string) => {
+      const match = libRs.match(
+        new RegExp(`const\\s+${name}\\s*:[^=]+=\\s*tauri::window::Color\\(\\s*0x([0-9a-fA-F]{2})\\s*,\\s*0x([0-9a-fA-F]{2})\\s*,\\s*0x([0-9a-fA-F]{2})\\s*,\\s*0xff\\s*\\)`),
+      );
+      if (!match) throw new Error(`缺少或无法解析 Rust 背景常量：${name}`);
+      return `#${match[1]}${match[2]}${match[3]}`.toLowerCase();
+    };
+    expect(parseColorConst("LIGHT_BACKGROUND")).toBe(light.get("--bg")?.toLowerCase());
+    expect(parseColorConst("DARK_BACKGROUND")).toBe(dark.get("--bg")?.toLowerCase());
+    // 主题感知棋盘格底纹令牌在双主题均有定义
+    expect(light.get("--checker-a")).toBeTruthy();
+    expect(light.get("--checker-b")).toBeTruthy();
+    expect(dark.get("--checker-a")).toBeTruthy();
+    expect(dark.get("--checker-b")).toBeTruthy();
+  });
+
+  it("起始页主卡片与品牌徽标去除刺眼亮紫发光阴影", () => {
+    const layout = clean(read("layout.css"));
+    for (const selector of [".welcome-brand .brand-logo", ".action-card.primary", ".action-card.primary:hover:not(:disabled)"]) {
+      const body = rule(layout, selector);
+      expect(body, selector).not.toMatch(/color-mix\(\s*in srgb,\s*var\(--accent\)/);
+      expect(body, selector).toMatch(/box-shadow:\s*var\(--shadow-(?:sm|md)\)/);
+    }
+  });
+
+  it("900×600 窄屏下标题栏与状态栏具备弹性收缩上限、平台安全区与右侧常驻入口保护", () => {
+    const layout = clean(read("layout.css"));
+    // macOS 78px 与 Windows 138px 窗口控制区
+    expect(rule(layout, ".titlebar-macos")).toMatch(/padding-left:\s*78px/);
+    const winControls = rule(layout, ".titlebar-window-controls");
+    expect(winControls).toMatch(/width:\s*138px/);
+    expect(winControls).toMatch(/flex:\s*none/);
+
+    // .project-chip 基础规则必须在 @media (max-width: 1120px / 960px) 之前，不能覆盖窄屏收紧
+    const projectChipIdx = layout.indexOf(".project-chip {");
+    const media1120Idx = layout.indexOf("@media (max-width: 1120px)");
+    const media960Idx = layout.indexOf("@media (max-width: 960px)");
+    expect(projectChipIdx).toBeGreaterThan(-1);
+    expect(media1120Idx).toBeGreaterThan(projectChipIdx);
+    expect(media960Idx).toBeGreaterThan(media1120Idx);
+
+    const media960 = layout.slice(media960Idx, layout.indexOf("\n}\n", media960Idx) + 3);
+    // 窄屏不覆写 .titlebar 水平内边距（保护 macOS 78px 与 Windows 负外边距）
+    expect(media960).not.toMatch(/\.titlebar\s*\{[^}]*padding/);
+    expect(media960).toMatch(/\.repo-switch\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.branch-pill\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.project-chip \.select-menu-trigger\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.branch-hint\s*\{[^}]*text-overflow:\s*ellipsis/);
+    // 状态栏右侧终端/刷新入口永不收缩，中段可变项受 max-width 约束
+    expect(layout).toMatch(/\.statusbar \.sb-terminal,\s*\.statusbar \.sb-activity,\s*\.statusbar \.sb-refresh\s*\{[^}]*flex:\s*none/);
+    expect(media960).toMatch(/\.statusbar \.sb-connection\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.statusbar \.sb-merge\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.statusbar \.sb-health-note\s*\{[^}]*max-width:/);
+    expect(media960).toMatch(/\.statusbar \.sb-terminal,\s*\.statusbar \.sb-activity,\s*\.statusbar \.sb-refresh\s*\{[^}]*flex:\s*none/);
+  });
 });

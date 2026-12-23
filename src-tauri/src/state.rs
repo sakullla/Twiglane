@@ -280,6 +280,9 @@ pub struct Persisted {
     /// R5：按仓库键保存的提交说明自动链接规则；旧设置文件缺省为空。
     #[serde(default)]
     pub autolinks: BTreeMap<String, Vec<crate::model::AutolinkRule>>,
+    /// R2：实验性新工作台架构开关（多仓标签栏 + 统一侧栏 + 宽画布历史）；默认关闭，旧设置文件缺字段时保持关闭。
+    #[serde(default)]
+    pub experimental_workbench: bool,
 }
 
 impl Default for Persisted {
@@ -315,6 +318,7 @@ impl Default for Persisted {
             identity_prompt_dismissed: Vec::new(),
             diff_algorithm: crate::model::DiffAlgorithm::default(),
             autolinks: BTreeMap::new(),
+            experimental_workbench: false,
         }
     }
 }
@@ -927,6 +931,17 @@ impl AppStore {
     ) -> Result<(), AppError> {
         self.update(|data| {
             data.diff_algorithm = algorithm;
+            Ok(())
+        })
+    }
+
+    pub fn experimental_workbench(&self) -> bool {
+        self.lock().data.experimental_workbench
+    }
+
+    pub fn set_experimental_workbench(&self, enabled: bool) -> Result<(), AppError> {
+        self.update(|data| {
+            data.experimental_workbench = enabled;
             Ok(())
         })
     }
@@ -2097,6 +2112,61 @@ mod tests {
             .set_repo_autolinks("C:/repo/demo".to_string(), Vec::new())
             .unwrap();
         assert!(!AppStore::open(path).autolinks().contains_key("C:/repo/demo"));
+    }
+
+    #[test]
+    fn experimental_workbench_defaults_off_and_persists_with_legacy_compat() {
+        let dir = crate::test_support::TempDir::new("state-experimental-workbench");
+        let path = dir.path().join("state.json");
+
+        // 新用户默认关闭
+        assert!(!Persisted::default().experimental_workbench);
+        let fresh = AppStore::open(path.clone());
+        assert!(!fresh.experimental_workbench());
+        assert!(!fresh.snapshot().experimental_workbench);
+
+        // 旧设置文件（缺少 experimentalWorkbench 字段）向后兼容读为关闭
+        let legacy = serde_json::json!({
+            "version": STATE_VERSION,
+            "theme": "dark",
+            "panelWidths": PanelWidths::default(),
+            "recent": [],
+            "drafts": {}
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let reopened_legacy = AppStore::open(path.clone());
+        assert!(!reopened_legacy.experimental_workbench());
+        assert!(!reopened_legacy.snapshot().experimental_workbench);
+
+        // 显式开启并重读持久化
+        reopened_legacy.set_experimental_workbench(true).unwrap();
+        assert!(reopened_legacy.experimental_workbench());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["experimentalWorkbench"], Value::Bool(true));
+        let enabled = AppStore::open(path.clone());
+        assert!(enabled.experimental_workbench());
+        assert!(enabled.snapshot().experimental_workbench);
+
+        // 显式关闭并重读持久化
+        enabled.set_experimental_workbench(false).unwrap();
+        assert!(!enabled.experimental_workbench());
+        let disabled = AppStore::open(path.clone());
+        assert!(!disabled.experimental_workbench());
+        assert!(!disabled.snapshot().experimental_workbench);
+    }
+
+    #[test]
+    fn experimental_workbench_corrupt_state_rejects_writes_and_keeps_default() {
+        let dir = crate::test_support::TempDir::new("state-experimental-workbench-corrupt");
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"{not-json").unwrap();
+        let original = fs::read(&path).unwrap();
+        let store = AppStore::open(path.clone());
+        assert!(store.settings_warning().is_some());
+        let error = store.set_experimental_workbench(true).unwrap_err();
+        assert_eq!(error.code, "settings_corrupt");
+        assert!(!store.experimental_workbench());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     fn object_keys(value: &Value) -> Vec<String> {

@@ -423,6 +423,7 @@ pub fn run() {
             set_keybindings,
             set_diff_algorithm,
             set_repo_autolinks,
+            set_experimental_workbench,
             stash_count,
             stash_restore_file_preview,
             stash_restore_file,
@@ -685,8 +686,8 @@ async fn cliora_review_return<R: Runtime>(
 }
 
 /// 浅色 / 深色主题的底色，与 src/styles/tokens.css 的 `--bg` 保持一致。
-const LIGHT_BACKGROUND: tauri::window::Color = tauri::window::Color(0xf3, 0xf3, 0xf5, 0xff);
-const DARK_BACKGROUND: tauri::window::Color = tauri::window::Color(0x0b, 0x0b, 0x0e, 0xff);
+const LIGHT_BACKGROUND: tauri::window::Color = tauri::window::Color(0xf3, 0xf4, 0xf6, 0xff);
+const DARK_BACKGROUND: tauri::window::Color = tauri::window::Color(0x0a, 0x0b, 0x0d, 0xff);
 
 /// 首帧前写入主题的脚本：页面脚本与样式加载前就把 `data-theme` 定好，
 /// 并把用户选择交给前端作为初始值，避免 App 挂载时先回落到默认深色。
@@ -1005,6 +1006,7 @@ struct SettingsResponse {
     keybindings: std::collections::BTreeMap<String, Option<String>>,
     diff_algorithm: crate::model::DiffAlgorithm,
     autolinks: std::collections::BTreeMap<String, Vec<crate::model::AutolinkRule>>,
+    experimental_workbench: bool,
 }
 
 #[tauri::command]
@@ -1015,11 +1017,13 @@ async fn get_settings(state: State<'_, Arc<Backend>>) -> Result<SettingsResponse
     let keybindings = state.store.keybindings();
     let diff_algorithm = state.store.diff_algorithm();
     let autolinks = state.store.autolinks();
+    let experimental_workbench = state.store.experimental_workbench();
     Ok(SettingsResponse {
         base,
         keybindings,
         diff_algorithm,
         autolinks,
+        experimental_workbench,
     })
 }
 
@@ -4775,6 +4779,15 @@ fn set_repo_autolinks(
     state.store.set_repo_autolinks(repo_key, rules)
 }
 
+/// R2：持久化实验性新工作台架构开关到 `state.json`（默认关闭）。
+#[tauri::command(rename_all = "camelCase")]
+fn set_experimental_workbench(
+    state: State<'_, Arc<Backend>>,
+    enabled: bool,
+) -> Result<(), AppError> {
+    state.store.set_experimental_workbench(enabled)
+}
+
 /// R8：消费并清空待处理的本机 CLI 唤起请求（冷启动或早到热唤起）。
 #[tauri::command(rename_all = "camelCase")]
 fn take_cli_launch(
@@ -6139,6 +6152,7 @@ two
                 super::set_keybindings,
                 super::set_diff_algorithm,
                 super::set_repo_autolinks,
+                super::set_experimental_workbench,
                 super::take_cli_launch,
                 super::switch_branch_with_stash,
                 super::restore_commit_file_preview,
@@ -6186,6 +6200,24 @@ two
         assert_eq!(settings["keybindings"]["git.pull"], "Mod+Shift+L");
         assert!(settings["keybindings"]["view.history"].is_null());
         assert_eq!(settings["diffAlgorithm"], "myers");
+        assert_eq!(settings["experimentalWorkbench"], false);
+
+        // R2: set_experimental_workbench 往返一致
+        invoke(
+            &window,
+            "set_experimental_workbench",
+            serde_json::json!({ "enabled": true }),
+        )
+        .expect("set_experimental_workbench true");
+        let settings_exp = invoke(&window, "get_settings", serde_json::json!({}))
+            .expect("get_settings after experimentalWorkbench");
+        assert_eq!(settings_exp["experimentalWorkbench"], true);
+        invoke(
+            &window,
+            "set_experimental_workbench",
+            serde_json::json!({ "enabled": false }),
+        )
+        .expect("set_experimental_workbench false");
 
         // R2 & R5: set_diff_algorithm 与 set_repo_autolinks 往返一致
         invoke(

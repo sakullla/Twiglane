@@ -31,7 +31,8 @@ h1, h2, h3, p { margin: 0; }
 .icon { flex: none; display: block; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; white-space: nowrap; }
 .spacer { flex: 1; min-width: 0; }
-.mono { font-family: var(--mono); font-size: var(--text-sm); }
+.mono { font-family: var(--mono); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
 .muted { color: var(--fg-muted); }
 .subtle { color: var(--fg-subtle); }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

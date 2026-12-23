@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { tabDisplayHints, tabKeyFor, type RepoTab } from "../repo-tabs.svelte";
+  import { isImeComposing, isTextEntry } from "../shortcut-bindings.svelte";
   import { BUSY_REASON, displayPath, hueOf, repoBadgeLetters } from "../ui";
   import { WINDOW_PLATFORM, type WindowPlatform } from "../window";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
@@ -19,7 +20,7 @@
     platform?: WindowPlatform;
     /** 顶部独立挂载时按平台避让系统窗口控制区（macOS 左 78px / Windows 右 138px）。 */
     reserveWindowControls?: boolean;
-    /** 是否启用 ⌘/Ctrl+1..9 切签与 ⌘/Ctrl+Shift+T 恢复最近关闭标签。 */
+    /** 是否启用 Alt+1..9 切签、Ctrl+Tab / Ctrl+Shift+Tab 轮换标签与 ⌘/Ctrl+Shift+T 恢复最近关闭标签。 */
     enableShortcuts?: boolean;
     onSelectTab: (path: string) => void;
     onCloseTab: (path: string) => void;
@@ -57,8 +58,11 @@
   let tabMenuReturnFocus = $state<HTMLElement | null>(null);
 
   let activeKey = $derived(activePath ? tabKeyFor(activePath) : null);
+  let activeTabIndex = $derived(activeKey ? tabs.findIndex((tab) => tab.key === activeKey) : -1);
+  let rovingIndex = $derived(activeTabIndex >= 0 ? activeTabIndex : 0);
   let effectiveDisabledReason = $derived(disabled ? (disabledReason || BUSY_REASON) : undefined);
   let badgeLetters = $derived(repoBadgeLetters(tabs.map((tab) => tab.name)));
+  let badgeByKey = $derived(new Map(tabs.map((tab, index) => [tab.key, badgeLetters[index] ?? "?"])));
   let hints = $derived(tabDisplayHints(tabs));
 
   let filteredOverflowTabs = $derived.by(() => {
@@ -75,6 +79,16 @@
   $effect(() => {
     if (overflowActive >= filteredOverflowTabs.length) {
       overflowActive = Math.max(0, filteredOverflowTabs.length - 1);
+    }
+  });
+
+  $effect(() => {
+    if (tabs.length === 0 || disabled) {
+      overflowOpen = false;
+    }
+    if (disabled) {
+      tabMenu = null;
+      tabMenuReturnFocus = null;
     }
   });
 
@@ -203,14 +217,49 @@
     onSelectTab(target.path);
   }
 
+  function hasBlockingOverlay(): boolean {
+    if (overflowOpen || tabMenu !== null || openModalCount() > 0) return true;
+    if (typeof document === "undefined") return false;
+    return (
+      document.querySelector(
+        ".menu, .popover, .review-source-menu, [role='menu'], [role='dialog'][aria-modal='true'], [role='alertdialog'][aria-modal='true']",
+      ) !== null
+    );
+  }
+
+  function altDigitFromEvent(event: KeyboardEvent): number | null {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
+    if (/^[1-9]$/.test(event.key)) return Number(event.key);
+    const codeMatch = /^Digit([1-9])$/.exec(event.code ?? "");
+    return codeMatch ? Number(codeMatch[1]) : null;
+  }
+
   onMount(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
-      if (!enableShortcuts || disabled || event.isComposing || event.defaultPrevented) return;
-      if (openModalCount() > 0) return;
-      const mod = platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      if (!mod || event.altKey) return;
+      if (!enableShortcuts || disabled || event.defaultPrevented) return;
+      if (isImeComposing(event) || isTextEntry(event.target)) return;
+      if (hasBlockingOverlay()) return;
 
-      if (event.shiftKey && event.key.toLowerCase() === "t") {
+      // Ctrl+Tab / Ctrl+Shift+Tab：在已打开标签间循环切换（不与 Mod+1..5 视图快捷键冲突）。
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab" && tabs.length > 0) {
+        const delta = event.shiftKey ? -1 : 1;
+        const nextIndex =
+          activeTabIndex < 0
+            ? delta === 1
+              ? 0
+              : tabs.length - 1
+            : (activeTabIndex + delta + tabs.length) % tabs.length;
+        const target = tabs[nextIndex];
+        if (target) {
+          event.preventDefault();
+          onSelectTab(target.path);
+        }
+        return;
+      }
+
+      // Mod+Shift+T：恢复最近关闭的仓库标签。
+      const mod = platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (mod && !event.altKey && event.shiftKey && (event.key.toLowerCase() === "t" || event.code === "KeyT")) {
         if (closedCount > 0 && onReopenClosed) {
           event.preventDefault();
           onReopenClosed();
@@ -218,8 +267,9 @@
         return;
       }
 
-      if (!event.shiftKey && /^[1-9]$/.test(event.key) && tabs.length > 0) {
-        const digit = Number(event.key);
+      // Alt+1..9：按编号直达仓库标签（避开 App.svelte 默认的 Mod+1..5 主视图快捷键）。
+      const digit = altDigitFromEvent(event);
+      if (digit !== null && tabs.length > 0) {
         const targetIndex = digit === 9 && tabs.length > 9 ? tabs.length - 1 : digit - 1;
         const target = tabs[targetIndex];
         if (target) {
@@ -290,7 +340,7 @@
           class="repo-tab-main"
           data-tab-index={index}
           aria-selected={isActive}
-          tabindex={isActive || (!activeKey && index === 0) ? 0 : -1}
+          tabindex={index === rovingIndex ? 0 : -1}
           disabled={disabled}
           title={effectiveDisabledReason ?? tabTooltip(tab)}
           onclick={() => onSelectTab(tab.path)}
@@ -440,7 +490,7 @@
               onclick={() => chooseOverflowIndex(index)}
             >
               <span class="repo-badge repo-tab-badge" style={`--hue:${hueOf(tab.path)}`} aria-hidden="true">
-                {tab.name.slice(0, 1).toUpperCase()}
+                {badgeByKey.get(tab.key) ?? "?"}
               </span>
               <span class="repo-overflow-copy">
                 <span class="repo-overflow-title">

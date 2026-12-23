@@ -328,7 +328,7 @@ export class RepoTabsStore {
     return tab;
   }
 
-  /** `⌘/Ctrl+1..9` 快捷切签：1–8 对应前 8 个标签，9 在标签超过 9 个时跳到最后一个标签。 */
+  /** `Alt+1..9` 快捷切签：1–8 对应前 8 个标签，9 在标签超过 9 个时跳到最后一个标签。 */
   activateByShortcut(digit: number): RepoTab | null {
     if (!Number.isInteger(digit) || digit < 1 || digit > 9 || this.#tabs.length === 0) return null;
     const index = digit === 9 && this.#tabs.length > 9 ? this.#tabs.length - 1 : digit - 1;

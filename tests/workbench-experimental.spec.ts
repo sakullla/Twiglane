@@ -341,8 +341,16 @@ describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
     await fireEvent.keyDown(renderedTabs[0], { key: "ArrowRight" });
     expect(document.activeElement).toBe(renderedTabs[1]);
 
-    // 快捷键 ⌘2 切签与 ⌘⇧T 恢复最近关闭标签（macOS 下使用 metaKey）
+    // 快捷键 Alt+2 / Option+2 切签、Ctrl+Tab 轮换与 ⌘⇧T 恢复最近关闭标签（不占用 ⌘1..5 视图快捷键）
     await fireEvent.keyDown(window, { key: "2", metaKey: true });
+    expect(onSelectTab).toHaveBeenCalledTimes(1); // 仍为之前点击触发的 1 次，⌘2 不切签
+    await fireEvent.keyDown(window, { key: "2", altKey: true });
+    expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
+    await fireEvent.keyDown(window, { key: "™", code: "Digit2", altKey: true });
+    expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
+    await fireEvent.keyDown(window, { key: "Tab", ctrlKey: true });
+    expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
+    await fireEvent.keyDown(window, { key: "Tab", ctrlKey: true, shiftKey: true });
     expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
     await fireEvent.keyDown(window, { key: "T", metaKey: true, shiftKey: true });
     expect(onReopenClosed).toHaveBeenCalledTimes(1);
@@ -361,6 +369,115 @@ describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
     expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
   });
 
+  it("隔离输入框/.xterm/IME/浮层快捷键，总览态保留 roving tabindex，关闭末签重置溢出弹层并复用去重徽标", async () => {
+    const store = createRepoTabsStore(null);
+    store.openTab({ path: "/repos/alpha", name: "alpha" });
+    store.openTab({ path: "/repos/apex", name: "apex" });
+    const tabs = store.tabs;
+    const onSelectTab = vi.fn();
+    const onReopenClosed = vi.fn();
+
+    const { rerender } = render(RepoTabBar, {
+      tabs,
+      activePath: "/repos/alpha",
+      overviewActive: true,
+      closedCount: 1,
+      platform: "other",
+      onSelectTab,
+      onCloseTab: vi.fn(),
+      onReopenClosed,
+      onAddRepo: vi.fn(),
+      onOpenOverview: vi.fn(),
+    });
+
+    // 1. overviewActive=true 时，roving tabindex 仍保留一个可 Tab 进入的仓库标签
+    const renderedTabs = screen.getAllByRole("tab");
+    expect(renderedTabs[0].getAttribute("tabindex")).toBe("0");
+    expect(renderedTabs[1].getAttribute("tabindex")).toBe("-1");
+
+    // activePath 不在 tabs 中时回退到首签可聚焦
+    await rerender({
+      tabs,
+      activePath: "/repos/nonexistent",
+      overviewActive: true,
+      closedCount: 1,
+      platform: "other",
+      onSelectTab,
+      onCloseTab: vi.fn(),
+      onReopenClosed,
+      onAddRepo: vi.fn(),
+      onOpenOverview: vi.fn(),
+    });
+    expect(screen.getAllByRole("tab")[0].getAttribute("tabindex")).toBe("0");
+
+    // 2. 输入框、内置终端（.xterm）、IME 组合态与命令面板浮层均拦截全局标签快捷键
+    const input = document.createElement("input");
+    const xterm = document.createElement("div");
+    xterm.className = "xterm";
+    const xtermInner = document.createElement("div");
+    xterm.appendChild(xtermInner);
+    const palette = document.createElement("div");
+    palette.setAttribute("role", "dialog");
+    palette.setAttribute("aria-modal", "true");
+    document.body.append(input, xterm);
+    try {
+      await fireEvent.keyDown(input, { key: "2", altKey: true });
+      await fireEvent.keyDown(input, { key: "T", ctrlKey: true, shiftKey: true });
+      await fireEvent.keyDown(xtermInner, { key: "2", altKey: true });
+      await fireEvent.keyDown(xtermInner, { key: "Tab", ctrlKey: true });
+      await fireEvent.keyDown(window, { key: "2", altKey: true, isComposing: true });
+      await fireEvent.keyDown(window, { key: "Process", altKey: true, keyCode: 229 });
+      document.body.appendChild(palette);
+      await fireEvent.keyDown(window, { key: "2", altKey: true });
+      expect(onSelectTab).not.toHaveBeenCalled();
+      expect(onReopenClosed).not.toHaveBeenCalled();
+    } finally {
+      input.remove();
+      xterm.remove();
+      palette.remove();
+    }
+
+    // 3. 溢出列表复用主标签栏去重后的 badgeLetters（同首字母 alpha/apex 去重为 L/P，而非 A/A），且弹层打开期间拦截切签快捷键
+    const mainBadges = Array.from(document.querySelectorAll(".repo-tab-main .repo-tab-badge")).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(mainBadges).toEqual(["L", "P"]);
+    await fireEvent.click(screen.getByRole("button", { name: "已打开仓库标签列表" }));
+    await fireEvent.keyDown(window, { key: "2", altKey: true });
+    expect(onSelectTab).not.toHaveBeenCalled();
+    const overflowBadges = Array.from(document.querySelectorAll(".repo-overflow-pick .repo-tab-badge")).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(overflowBadges).toEqual(mainBadges);
+
+    // 4. 在溢出弹层打开期间关闭最后一个标签（tabs=[]）后再新开标签，溢出弹层不会自发重新弹出
+    await rerender({
+      tabs: [],
+      activePath: null,
+      overviewActive: false,
+      closedCount: 2,
+      platform: "other",
+      onSelectTab,
+      onCloseTab: vi.fn(),
+      onReopenClosed,
+      onAddRepo: vi.fn(),
+      onOpenOverview: vi.fn(),
+    });
+    await rerender({
+      tabs: [tabs[0]],
+      activePath: tabs[0].path,
+      overviewActive: false,
+      closedCount: 1,
+      platform: "other",
+      onSelectTab,
+      onCloseTab: vi.fn(),
+      onReopenClosed,
+      onAddRepo: vi.fn(),
+      onOpenOverview: vi.fn(),
+    });
+    expect(screen.queryByPlaceholderText("筛选已打开的仓库标签…")).toBeNull();
+  });
+
   it("Windows 平台预留右侧 138px 控制区，禁用态不触发快捷切签", async () => {
     const onSelectTab = vi.fn();
     render(RepoTabBar, {
@@ -377,7 +494,8 @@ describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
 
     const bar = document.querySelector("[data-repo-tabbar]")!;
     expect(bar.classList.contains("repo-tabbar-windows")).toBe(true);
-    await fireEvent.keyDown(window, { key: "2", ctrlKey: true });
+    await fireEvent.keyDown(window, { key: "2", altKey: true });
+    await fireEvent.keyDown(window, { key: "Tab", ctrlKey: true });
     expect(onSelectTab).not.toHaveBeenCalled();
   });
 });
@@ -525,10 +643,11 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     expect(mergeOption).toBeTruthy();
     expect(rebaseOption).toBeTruthy();
 
-    // 选择取消不触发任何写入或预览
+    // 选择取消不触发任何写入或预览，且焦点返回当前分支内部按钮（.wb-row-main）
     await fireEvent.click(screen.getByRole("menuitem", { name: "取消" }));
     expect(onMergeBranch).not.toHaveBeenCalled();
     expect(onRebaseBranch).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(currentRow.querySelector(".wb-row-main"));
 
     // 2. 再次拖拽并显式选择「合并 …」才触发预览回调
     await fireEvent(sourceRow, createDragEvent("dragstart"));
@@ -547,7 +666,7 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     expect(document.querySelector("[data-sidebar-drop-hint]")?.textContent).toContain("不能拖拽当前分支到自身");
   });
 
-  it("分支数超过虚拟化阈值时按需窗口渲染并保持即时筛选可用", async () => {
+  it("分支数超过虚拟化阈值时按需窗口渲染，滚动后筛选或列表缩短不会出现空白", async () => {
     const manyBranches: BranchRecord[] = Array.from({ length: 240 }, (_, index) => ({
       name: index === 0 ? "main" : `branch-${String(index).padStart(3, "0")}`,
       remote: false,
@@ -557,9 +676,10 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
       targetOid: "a".repeat(40),
     }));
 
-    render(WorkbenchSidebar, {
+    const { rerender } = render(WorkbenchSidebar, {
       activeView: "history",
       currentBranch: "main",
+      currentRepoPath: "/repos/one",
       branchGroups: false,
       branches: manyBranches,
       stashes: [],
@@ -567,15 +687,59 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
       onSelectView: vi.fn(),
     });
 
-    const list = document.querySelector("[data-sidebar-section='local'] [data-virtualized='true']")!;
+    const list = document.querySelector<HTMLElement>("[data-sidebar-section='local'] [data-virtualized='true']")!;
     expect(list).toBeTruthy();
     const renderedRows = list.querySelectorAll("[data-branch-row]");
     expect(renderedRows.length).toBeGreaterThan(0);
     expect(renderedRows.length).toBeLessThan(60);
 
-    // 筛选仍能精准命中第 220 条分支
-    await fireEvent.input(screen.getByLabelText("筛选侧栏 Git 对象"), { target: { value: "branch-220" } });
-    expect(document.querySelector("[data-branch-row='branch-220']")).toBeTruthy();
+    // 滚动到列表深处（scrollTop=5000）后再筛选为仍超过虚拟化阈值的 100 条（branch-100..branch-199）
+    list.scrollTop = 5000;
+    await fireEvent.scroll(list);
+    await fireEvent.input(screen.getByLabelText("筛选侧栏 Git 对象"), { target: { value: "branch-1" } });
+    expect(list.scrollTop).toBe(0);
+    const filteredRendered = list.querySelectorAll("[data-branch-row]");
+    expect(filteredRendered.length).toBeGreaterThan(0);
+    expect(document.querySelector("[data-branch-row='branch-100']")).toBeTruthy();
+
+    // 清除筛选后再次滚到底部，直接缩短同仓库分支列表（不改变 filterQuery/currentRepoPath）仍保持钳制不空白
+    await fireEvent.input(screen.getByLabelText("筛选侧栏 Git 对象"), { target: { value: "" } });
+    list.scrollTop = 5000;
+    await fireEvent.scroll(list);
+    await rerender({
+      activeView: "history",
+      currentBranch: "main",
+      currentRepoPath: "/repos/one",
+      branchGroups: false,
+      branches: manyBranches.slice(0, 100),
+      stashes: [],
+      tags: [],
+      onSelectView: vi.fn(),
+    });
+    expect(list.scrollTop).toBeLessThanOrEqual(100 * 28 - 280);
+    expect(list.querySelectorAll("[data-branch-row]").length).toBeGreaterThan(0);
+
+    // 切换仓库时重置虚拟列表滚动位置至 0
+    await rerender({
+      activeView: "history",
+      currentBranch: "main",
+      currentRepoPath: "/repos/two",
+      branchGroups: false,
+      branches: manyBranches.slice(0, 100),
+      stashes: [],
+      tags: [],
+      onSelectView: vi.fn(),
+    });
+    expect(list.scrollTop).toBe(0);
+    expect(list.querySelectorAll("[data-branch-row]").length).toBeGreaterThan(0);
+
+    // 虚拟化列表消除 gap 漂移，保证与 ROW_HEIGHT=28 严格对齐
+    const sidebarSource = readFileSync(path.resolve(__dirname, "../src/lib/components/WorkbenchSidebar.svelte"), "utf8");
+    expect(sidebarSource).toMatch(/\.wb-list\.virtualized\s*\{[^}]*gap:\s*0/);
+
+    // 筛选仍能精准命中第 90 条分支
+    await fireEvent.input(screen.getByLabelText("筛选侧栏 Git 对象"), { target: { value: "branch-090" } });
+    expect(document.querySelector("[data-branch-row='branch-090']")).toBeTruthy();
   });
 });
 
@@ -689,21 +853,41 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     const onNotice = vi.fn();
     const onStashChanged = vi.fn();
     const onClose = vi.fn();
+    const onOpenChanges = vi.fn();
 
-    render(StashInlineView, {
-      opened: makeOpened(),
+    let currentOpened = makeOpened();
+    const handleSnapshot = (snapshot: StatusSnapshot) => {
+      onSnapshot(snapshot);
+      currentOpened = { ...currentOpened, generation: snapshot.generation, snapshot };
+      void view.rerender({
+        opened: currentOpened,
+        stash,
+        disabled: false,
+        nextId: () => 1,
+        onGeneration: vi.fn(),
+        onSnapshot: handleSnapshot,
+        onFailure: vi.fn(),
+        onNotice,
+        onOpenChanges,
+        onStashChanged,
+        onClose,
+      });
+    };
+    const view = render(StashInlineView, {
+      opened: currentOpened,
       stash,
       disabled: false,
       nextId: () => 1,
       onGeneration: vi.fn(),
-      onSnapshot,
+      onSnapshot: handleSnapshot,
       onFailure: vi.fn(),
       onNotice,
+      onOpenChanges,
       onStashChanged,
       onClose,
     });
 
-    // 首选文本文件自动展示差异
+    // 首选文本文件自动展示差异，且文件状态徽标使用统一设计系统 .st 类（而非未定义的 .st-mark）
     await waitFor(() => expect(mocks.stashFileDiff).toHaveBeenCalledWith(
       "/repos/twiglane",
       stash.oid,
@@ -715,6 +899,9 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
       0,
       0,
     ));
+    const statusBadge = document.querySelector("[data-stash-inline-file='src/sidebar.ts'] .st");
+    expect(statusBadge).toBeTruthy();
+    expect(document.querySelector(".st-mark")).toBeNull();
     expect(await waitFor(() => {
       const text = document.querySelector(".diff-scroll")?.textContent ?? "";
       expect(text).toContain("return true;");
@@ -726,7 +913,7 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     expect(await screen.findByAltText("改动前：assets/logo.png")).toBeTruthy();
     expect(await screen.findByAltText("改动后：assets/logo.png")).toBeTruthy();
 
-    // 应用储藏
+    // 应用储藏：父组件递增 opened.generation 后，结果横幅与当前选中文件保持不清空且不重复拉取详情
     const applyResult: StashApplyResult = {
       generation: 3,
       oid: stash.oid,
@@ -743,10 +930,13 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     await waitFor(() => expect(mocks.applyStash).toHaveBeenCalledTimes(1));
     expect(onNotice).toHaveBeenCalledWith("已应用储藏并保留记录。");
     expect(onSnapshot).toHaveBeenCalledWith(applyResult.snapshot);
+    expect(await screen.findByText("已应用储藏并保留记录。")).toBeTruthy();
+    expect(mocks.stashDetail).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-stash-inline-file='assets/logo.png']")?.getAttribute("aria-current")).toBe("true");
 
-    // 弹出储藏（冲突时保留记录且不自动关闭，并给出冲突跳转入口）
+    // 弹出储藏（冲突时递增 generation，冲突提示与「去处理冲突」按钮在代次更新后仍保留）
     const popConflictResult: StashApplyResult = {
-      generation: 3,
+      generation: 4,
       oid: stash.oid,
       kept: true,
       operation: "pop",
@@ -754,24 +944,27 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
       conflictPaths: ["src/sidebar.ts"],
       canAbortMerge: true,
       note: "弹出储藏时发生冲突，已保留原储藏记录。",
-      snapshot: makeSnapshot({ generation: 3 }),
+      snapshot: makeSnapshot({ generation: 4 }),
     };
     mocks.popStash.mockResolvedValue(popConflictResult);
     await fireEvent.click(document.querySelector("[data-stash-inline-pop]")!);
     await waitFor(() => expect(mocks.popStash).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("弹出储藏时发生冲突，已保留原储藏记录。")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "去处理冲突" }));
+    expect(onOpenChanges).toHaveBeenCalledWith("src/sidebar.ts");
     expect(onClose).not.toHaveBeenCalled();
+    expect(mocks.stashDetail).toHaveBeenCalledTimes(1);
 
     // 建分支对话框校验与执行
     const branchResult: StashBranchResult = {
-      generation: 4,
+      generation: 5,
       oid: stash.oid,
       branch: "feature/from-stash",
       kept: true,
       conflicted: false,
       conflictPaths: [],
       note: "已创建分支 feature/from-stash 并应用储藏。",
-      snapshot: makeSnapshot({ generation: 4 }),
+      snapshot: makeSnapshot({ generation: 5 }),
     };
     mocks.stashBranch.mockResolvedValue(branchResult);
     await fireEvent.click(document.querySelector("[data-stash-inline-branch]")!);
@@ -782,13 +975,27 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     const branchInput = screen.getByLabelText("新分支名称");
     await fireEvent.input(branchInput, { target: { value: "feature/from-stash" } });
     await fireEvent.click(screen.getByRole("button", { name: "创建并应用" }));
-    await waitFor(() => expect(mocks.stashBranch).toHaveBeenCalledWith("/repos/twiglane", stash.oid, "feature/from-stash", 1, 1));
+    await waitFor(() => expect(mocks.stashBranch).toHaveBeenCalledWith("/repos/twiglane", stash.oid, "feature/from-stash", 4, 1));
     expect(onStashChanged).toHaveBeenCalledTimes(2);
 
-    // 删除储藏必须经 ConfirmDialog 二次确认：取消不删除，确认才删除
-    mocks.deleteStash.mockResolvedValue({ generation: 5, preview: {} as never, records: [], snapshot: makeSnapshot({ generation: 5 }) });
+    // 删除储藏必须经 ConfirmDialog 二次确认：后台代次刷新不会关闭确认弹窗，取消不删除，确认才删除
+    mocks.deleteStash.mockResolvedValue({ generation: 6, preview: {} as never, records: [], snapshot: makeSnapshot({ generation: 6 }) });
     await fireEvent.click(document.querySelector("[data-stash-inline-delete]")!);
     const dialog = await screen.findByRole("dialog", { name: "删除这条储藏记录？" });
+    await view.rerender({
+      opened: { ...currentOpened, generation: 99 },
+      stash,
+      disabled: false,
+      nextId: () => 1,
+      onGeneration: vi.fn(),
+      onSnapshot,
+      onFailure: vi.fn(),
+      onNotice,
+      onOpenChanges,
+      onStashChanged,
+      onClose,
+    });
+    expect(screen.getByRole("dialog", { name: "删除这条储藏记录？" })).toBeTruthy();
     await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(mocks.deleteStash).not.toHaveBeenCalled();
 
@@ -796,7 +1003,7 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     const confirmModal = await screen.findByRole("dialog", { name: "删除这条储藏记录？" });
     await fireEvent.click(within(confirmModal).getByRole("button", { name: "确认删除" }));
     await waitFor(() =>
-      expect(mocks.deleteStash).toHaveBeenCalledWith("/repos/twiglane", stash.oid, true, 1, 1),
+      expect(mocks.deleteStash).toHaveBeenCalledWith("/repos/twiglane", stash.oid, true, 99, 1),
     );
     expect(onStashChanged).toHaveBeenCalledTimes(3);
     expect(onClose).toHaveBeenCalledTimes(1);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import * as apiModule from "../api";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
@@ -242,56 +242,61 @@
     }
   }
 
+  let repoPath = $derived(opened.summary.path);
+  let stashOid = $derived(stash.oid);
+
   $effect(() => {
-    const repo = opened.summary.path;
-    const oid = stash.oid;
-    const generation = opened.generation;
+    const repo = repoPath;
+    const oid = stashOid;
     reloadToken;
 
-    const token = ++detailToken;
-    fileDiffToken += 1;
-    let cancelled = false;
+    return untrack(() => {
+      const generation = opened.generation;
+      const token = ++detailToken;
+      fileDiffToken += 1;
+      let cancelled = false;
 
-    detail = null;
-    detailError = null;
-    detailLoading = true;
-    fileQuery = "";
-    selectedFile = null;
-    fileDiff = null;
-    fileDiffError = null;
-    fileDiffLoading = false;
-    errorText = null;
-    appliedResult = null;
-    branchResult = null;
-    confirmDelete = false;
-    branchPrompt = null;
-    restorePrompt = null;
-    fileMenu = null;
+      detail = null;
+      detailError = null;
+      detailLoading = true;
+      fileQuery = "";
+      selectedFile = null;
+      fileDiff = null;
+      fileDiffError = null;
+      fileDiffLoading = false;
+      errorText = null;
+      appliedResult = null;
+      branchResult = null;
+      confirmDelete = false;
+      branchPrompt = null;
+      restorePrompt = null;
+      fileMenu = null;
 
-    void (async () => {
-      try {
-        const result = await callWithStale(
-          (gen) => api.stashDetail(repo, oid, gen, nextId()),
-          generation,
-        );
-        if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
-        detail = result;
-        detailError = null;
-        if (result.files.length > 0) {
-          selectedFile = result.files[0];
-          void loadFileDiff(oid, result.files[0], result.generation, 0);
+      void (async () => {
+        try {
+          const result = await callWithStale(
+            (gen) => api.stashDetail(repo, oid, gen, nextId()),
+            generation,
+          );
+          if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
+          detail = result;
+          detailError = null;
+          if (result.files.length > 0) {
+            selectedFile = result.files[0];
+            void loadFileDiff(oid, result.files[0], result.generation, 0);
+          }
+        } catch (error) {
+          if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
+          detailError = normalizeError(error).message;
+        } finally {
+          if (!cancelled && token === detailToken) detailLoading = false;
         }
-      } catch (error) {
-        if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
-        detailError = normalizeError(error).message;
-      } finally {
-        if (!cancelled && token === detailToken) detailLoading = false;
-      }
-    })();
+      })();
 
-    return () => {
-      cancelled = true;
-    };
+      return () => {
+        cancelled = true;
+      };
+    });
   });
 
   function selectFile(file: StashFileChange) {
@@ -797,7 +802,7 @@
                     openFileContextMenu(file, { x: event.clientX, y: event.clientY }, event.currentTarget);
                   }}
                 >
-                  <span class={`st-mark ${mark.tone}`} aria-label={mark.label}>{mark.letter}</span>
+                  <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
                   <span class="stash-inline-file-copy">
                     <span class="stash-inline-file-name truncate">{parts.name}</span>
                     {#if parts.dir}

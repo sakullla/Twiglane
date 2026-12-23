@@ -192,12 +192,22 @@
   let dropHint = $state<string | null>(null);
 
   /* 长列表虚拟滚动状态（本地分支 / 远程分支 / 标签）。 */
+  let localListEl = $state<HTMLDivElement | null>(null);
+  let remoteListEl = $state<HTMLDivElement | null>(null);
+  let tagsListEl = $state<HTMLDivElement | null>(null);
   let localScroll = $state(0);
   let localViewport = $state(0);
   let remoteScroll = $state(0);
   let remoteViewport = $state(0);
   let tagsScroll = $state(0);
   let tagsViewport = $state(0);
+
+  function clampedVisibleRange(total: number, scrollTop: number, viewport: number): { start: number; end: number } {
+    const effectiveViewport = viewport || VIRTUAL_FALLBACK_VIEWPORT;
+    const maxScroll = Math.max(0, total * ROW_HEIGHT - effectiveViewport);
+    const clampedScroll = Math.min(Math.max(0, scrollTop), maxScroll);
+    return visibleRange(total, clampedScroll, effectiveViewport, ROW_HEIGHT, 6);
+  }
 
   let effectiveDisabledReason = $derived(disabled ? (disabledReason || BUSY_REASON) : undefined);
   let hasFilter = $derived(filterQuery.trim().length > 0);
@@ -285,7 +295,7 @@
   let localVirtualized = $derived(localRows.length > VIRTUAL_THRESHOLD);
   let localRange = $derived(
     localVirtualized
-      ? visibleRange(localRows.length, localScroll, localViewport || VIRTUAL_FALLBACK_VIEWPORT, ROW_HEIGHT, 6)
+      ? clampedVisibleRange(localRows.length, localScroll, localViewport)
       : { start: 0, end: localRows.length },
   );
   let visibleLocalRows = $derived(localRows.slice(localRange.start, localRange.end));
@@ -293,7 +303,7 @@
   let remoteVirtualized = $derived(remoteRows.length > VIRTUAL_THRESHOLD);
   let remoteRange = $derived(
     remoteVirtualized
-      ? visibleRange(remoteRows.length, remoteScroll, remoteViewport || VIRTUAL_FALLBACK_VIEWPORT, ROW_HEIGHT, 6)
+      ? clampedVisibleRange(remoteRows.length, remoteScroll, remoteViewport)
       : { start: 0, end: remoteRows.length },
   );
   let visibleRemoteRows = $derived(remoteRows.slice(remoteRange.start, remoteRange.end));
@@ -301,10 +311,62 @@
   let tagsVirtualized = $derived(filteredTags.length > VIRTUAL_THRESHOLD);
   let tagsRange = $derived(
     tagsVirtualized
-      ? visibleRange(filteredTags.length, tagsScroll, tagsViewport || VIRTUAL_FALLBACK_VIEWPORT, ROW_HEIGHT, 6)
+      ? clampedVisibleRange(filteredTags.length, tagsScroll, tagsViewport)
       : { start: 0, end: filteredTags.length },
   );
   let visibleTags = $derived(filteredTags.slice(tagsRange.start, tagsRange.end));
+
+  // 筛选条件或当前仓库变更时归零各虚拟列表滚动位置，避免沿用旧偏移导致列表滚出可视区。
+  $effect(() => {
+    filterQuery;
+    currentRepoPath;
+    localScroll = 0;
+    remoteScroll = 0;
+    tagsScroll = 0;
+    if (localListEl) localListEl.scrollTop = 0;
+    if (remoteListEl) remoteListEl.scrollTop = 0;
+    if (tagsListEl) tagsListEl.scrollTop = 0;
+  });
+
+  // 列表长度缩短（如数据刷新或折叠斜杠分组）时同步钳制滚动位置与容器 scrollTop。
+  $effect(() => {
+    if (!localVirtualized) {
+      if (untrack(() => localScroll) !== 0) localScroll = 0;
+      if (localListEl && localListEl.scrollTop !== 0) localListEl.scrollTop = 0;
+      return;
+    }
+    const maxScroll = Math.max(0, localRows.length * ROW_HEIGHT - (localViewport || VIRTUAL_FALLBACK_VIEWPORT));
+    if (untrack(() => localScroll) > maxScroll) {
+      localScroll = maxScroll;
+      if (localListEl) localListEl.scrollTop = maxScroll;
+    }
+  });
+
+  $effect(() => {
+    if (!remoteVirtualized) {
+      if (untrack(() => remoteScroll) !== 0) remoteScroll = 0;
+      if (remoteListEl && remoteListEl.scrollTop !== 0) remoteListEl.scrollTop = 0;
+      return;
+    }
+    const maxScroll = Math.max(0, remoteRows.length * ROW_HEIGHT - (remoteViewport || VIRTUAL_FALLBACK_VIEWPORT));
+    if (untrack(() => remoteScroll) > maxScroll) {
+      remoteScroll = maxScroll;
+      if (remoteListEl) remoteListEl.scrollTop = maxScroll;
+    }
+  });
+
+  $effect(() => {
+    if (!tagsVirtualized) {
+      if (untrack(() => tagsScroll) !== 0) tagsScroll = 0;
+      if (tagsListEl && tagsListEl.scrollTop !== 0) tagsListEl.scrollTop = 0;
+      return;
+    }
+    const maxScroll = Math.max(0, filteredTags.length * ROW_HEIGHT - (tagsViewport || VIRTUAL_FALLBACK_VIEWPORT));
+    if (untrack(() => tagsScroll) > maxScroll) {
+      tagsScroll = maxScroll;
+      if (tagsListEl) tagsListEl.scrollTop = maxScroll;
+    }
+  });
 
   let totalMatches = $derived(
     filteredLocal.length +
@@ -471,7 +533,7 @@
         run: () => {},
       },
     ];
-    menuReturnFocus = targetEl;
+    menuReturnFocus = targetEl?.querySelector<HTMLElement>(".wb-row-main") ?? targetEl;
     activeMenu = {
       x: anchorPoint.x,
       y: anchorPoint.y,
@@ -946,6 +1008,7 @@
               role="list"
               aria-label="本地分支列表"
               data-virtualized={localVirtualized ? "true" : undefined}
+              bind:this={localListEl}
               bind:clientHeight={localViewport}
               onscroll={(event) => {
                 if (!localVirtualized) return;
@@ -1091,6 +1154,7 @@
               role="list"
               aria-label="远程分支列表"
               data-virtualized={remoteVirtualized ? "true" : undefined}
+              bind:this={remoteListEl}
               bind:clientHeight={remoteViewport}
               onscroll={(event) => {
                 if (!remoteVirtualized) return;
@@ -1297,6 +1361,7 @@
               role="list"
               aria-label="标签列表"
               data-virtualized={tagsVirtualized ? "true" : undefined}
+              bind:this={tagsListEl}
               bind:clientHeight={tagsViewport}
               onscroll={(event) => {
                 if (!tagsVirtualized) return;
@@ -1677,6 +1742,7 @@
     padding-left: var(--space-4);
   }
   .wb-list.virtualized {
+    gap: 0;
     max-height: 280px;
     overflow-y: auto;
   }
@@ -1689,6 +1755,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-6);
+    flex: none;
     height: var(--control-h-28);
     padding: 0 var(--space-6);
     border-radius: var(--radius-sm);
@@ -1717,6 +1784,7 @@
   .wb-row-shell {
     display: flex;
     align-items: center;
+    flex: none;
     height: var(--control-h-28);
     border-radius: var(--radius-sm);
     border: 1px solid transparent;

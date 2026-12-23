@@ -18,7 +18,7 @@
     type StashState,
     type StatusSnapshot,
   } from "../types";
-  import { BUSY_REASON, relativeTime, splitPath, statusMark } from "../ui";
+  import { BUSY_REASON, fileNavState, relativeTime, splitPath, statusMark, type FileNavState } from "../ui";
   import { copyPathEntries, externalToolMenuEntries, joinMenuGroups, openTargetsMenuEntries, repoAbsolutePath } from "../menu-helpers";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
@@ -192,6 +192,7 @@
   let detail = $state<StashDetail | null>(null);
   let detailLoading = $state(false);
   let detailError = $state<string | null>(null);
+  let previewFileQuery = $state("");
   let selectedFile = $state<StashFileChange | null>(null);
   let fileDiff = $state<DiffResponse | null>(null);
   let fileDiffLoading = $state(false);
@@ -200,6 +201,45 @@
   let fileDiffToken = 0;
   let panelEl = $state<HTMLElement | null>(null);
   let locatedInitialOid: string | null = null;
+
+  let filteredPreviewFiles = $derived.by(() => {
+    const files = detail?.files ?? [];
+    const needle = previewFileQuery.trim().toLowerCase();
+    if (!needle) return files;
+    return files.filter(
+      (file) =>
+        file.path.toLowerCase().includes(needle) ||
+        (file.originalPath?.toLowerCase().includes(needle) ?? false),
+    );
+  });
+
+  let previewTotals = $derived.by(() => {
+    const files = detail?.files ?? [];
+    let additions = 0;
+    let deletions = 0;
+    let hasStats = false;
+    for (const file of files) {
+      if (typeof file.additions === "number") {
+        additions += file.additions;
+        hasStats = true;
+      }
+      if (typeof file.deletions === "number") {
+        deletions += file.deletions;
+        hasStats = true;
+      }
+    }
+    return { count: files.length, additions, deletions, hasStats };
+  });
+
+  let previewFileNav = $derived.by<FileNavState | null>(() => {
+    if (filteredPreviewFiles.length <= 1) return null;
+    const index = selectedFile
+      ? filteredPreviewFiles.findIndex(
+          (file) => file.path === selectedFile!.path && file.untracked === selectedFile!.untracked,
+        )
+      : -1;
+    return fileNavState(filteredPreviewFiles, index, (file) => selectPreviewFile(file));
+  });
 
   /* R4 / R2 / R7：单文件恢复确认、储藏导出补丁与 Diff 选项能力门禁。 */
   interface RestoreFilePrompt {
@@ -261,6 +301,7 @@
     detail = null;
     detailLoading = false;
     detailError = null;
+    previewFileQuery = "";
     selectedFile = null;
     fileDiff = null;
     fileDiffLoading = false;
@@ -876,6 +917,24 @@
     void loadFileDiff(expandedOid, file, detail?.generation ?? opened.generation, 0);
   }
 
+  function stepPreviewFile(event: KeyboardEvent, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const list = filteredPreviewFiles;
+    if (list.length === 0) return;
+    let nextIndex = -1;
+    if (event.key === "ArrowDown") nextIndex = Math.min(list.length - 1, index + 1);
+    else if (event.key === "ArrowUp") nextIndex = Math.max(0, index - 1);
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = list.length - 1;
+    if (nextIndex < 0 || nextIndex === index) return;
+    event.preventDefault();
+    const target = list[nextIndex];
+    if (!target) return;
+    selectPreviewFile(target);
+    const listEl = (event.currentTarget as HTMLElement | null)?.closest(".stash-preview-files");
+    listEl?.querySelectorAll<HTMLButtonElement>(".stash-preview-file")[nextIndex]?.focus();
+  }
+
   function loadMoreFileDiff() {
     if (!expandedOid || !selectedFile || !fileDiff || fileDiffLoading) return;
     const nextOffset = fileDiff.offset + fileDiff.lines.length;
@@ -904,6 +963,7 @@
     expandedOid = record.oid;
     detail = null;
     detailError = null;
+    previewFileQuery = "";
     selectedFile = null;
     fileDiff = null;
     fileDiffError = null;
@@ -1097,7 +1157,7 @@
         {#if selectedPaths.length > 0}
           <div class="stash-selected-scope" data-stash-selected-paths role="status">
             <Icon name="filter" size={13} />
-            <span>仅保存所选的 <strong>{selectedPaths.length}</strong> 个文件：{selectedPaths.slice(0, 4).join("、")}{selectedPaths.length > 4 ? ` 等 ${selectedPaths.length} 个` : ""}</span>
+            <span>仅保存所选的 <strong>{selectedPaths.length}</strong> 个文件（其余未选改动保持不动）：{selectedPaths.slice(0, 4).join("、")}{selectedPaths.length > 4 ? ` 等 ${selectedPaths.length} 个` : ""}</span>
             <span class="spacer"></span>
             <button
               type="button"
@@ -1393,44 +1453,118 @@
                   {:else if detail && detail.files.length === 0}
                     <p class="stash-preview-state hint">这条临时保存记录中没有可展示的文件改动。</p>
                   {:else if detail}
+                    <div class="stash-preview-head" data-stash-preview-head>
+                      <span class="stash-preview-stats">
+                        <span>共 {previewTotals.count} 个文件</span>
+                        {#if previewTotals.hasStats}
+                          <span class="stash-preview-delta add">+{previewTotals.additions}</span>
+                          <span class="stash-preview-delta del">-{previewTotals.deletions}</span>
+                        {/if}
+                      </span>
+                      <span class="spacer"></span>
+                      <div class="stash-preview-quick-actions" role="group" aria-label="储藏快捷操作">
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          disabled={disabled || busy}
+                          title={disabled || busy ? BUSY_REASON : "恢复到工作区并保留此临时保存记录"}
+                          onclick={() => restore(record.oid)}
+                        >
+                          <Icon name="download" size={12} /><span>恢复并保留</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm"
+                          disabled={disabled || busy}
+                          title={disabled || busy ? BUSY_REASON : "从这条记录原始基线新建分支并应用"}
+                          onclick={() => void openBranchPrompt(record)}
+                        >
+                          <Icon name="branch" size={12} /><span>新建分支…</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-sm stash-preview-danger"
+                          disabled={disabled || busy}
+                          title={disabled || busy ? BUSY_REASON : "删除此临时保存记录（需二次确认）"}
+                          onclick={() => askDelete(record)}
+                        >
+                          <Icon name="trash" size={12} /><span>删除…</span>
+                        </button>
+                      </div>
+                    </div>
                     <div class="stash-preview-split">
-                      <ul class="stash-preview-files" aria-label="临时保存变更文件">
-                        {#each detail.files as file (`${file.untracked ? "u" : "t"}:${file.path}`)}
-                          {@const parts = splitPath(file.path)}
-                          {@const mark = stashStatusMark(file)}
-                          {@const isSelected = selectedFile?.path === file.path && selectedFile?.untracked === file.untracked}
-                          <li>
-                            <button
-                              type="button"
-                              class="stash-preview-file"
-                              class:active={isSelected}
-                              aria-current={isSelected ? "true" : undefined}
-                              title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
-                              onclick={() => selectPreviewFile(file)}
-                              oncontextmenu={(event) => {
-                                event.preventDefault();
-                                openPreviewFileMenu(record.oid, file, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
-                              }}
+                      <div class="stash-preview-sidebar">
+                        {#if detail.files.length > 5}
+                          <div class="field sm stash-preview-file-filter">
+                            <Icon name="search" size={12} />
+                            <input
+                              aria-label="筛选储藏中的文件"
+                              placeholder="筛选文件…"
+                              autocomplete="off"
+                              spellcheck="false"
+                              bind:value={previewFileQuery}
                               onkeydown={(event) => {
-                                if (!isContextKey(event)) return;
-                                event.preventDefault();
-                                const button = event.currentTarget as HTMLElement;
-                                openPreviewFileMenu(record.oid, file, pointFor(button), button);
+                                if (event.key === "Escape" && previewFileQuery) {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  previewFileQuery = "";
+                                }
                               }}
-                            >
-                              <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
-                              <span class="stash-preview-file-name">{parts.name}</span>
-                              {#if parts.dir}<span class="stash-preview-file-dir"><bdi>{parts.dir}</bdi></span>{/if}
-                              {#if file.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}
-                              <LineCounts
-                                stat={file.binary
-                                  ? { additions: null, deletions: null, oldSize: file.oldSize, newSize: file.newSize }
-                                  : { additions: file.additions ?? null, deletions: file.deletions ?? null }}
-                              />
-                            </button>
-                          </li>
-                        {/each}
-                      </ul>
+                            />
+                            {#if previewFileQuery}
+                              <button
+                                type="button"
+                                class="field-clear"
+                                aria-label="清除筛选"
+                                onclick={() => (previewFileQuery = "")}
+                              ><Icon name="x" size={12} /></button>
+                            {/if}
+                          </div>
+                        {/if}
+                        <ul class="stash-preview-files" aria-label="临时保存变更文件">
+                          {#each filteredPreviewFiles as file, fileIdx (`${file.untracked ? "u" : "t"}:${file.path}`)}
+                            {@const parts = splitPath(file.path)}
+                            {@const mark = stashStatusMark(file)}
+                            {@const isSelected = selectedFile?.path === file.path && selectedFile?.untracked === file.untracked}
+                            <li>
+                              <button
+                                type="button"
+                                class="stash-preview-file"
+                                class:active={isSelected}
+                                aria-current={isSelected ? "true" : undefined}
+                                title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
+                                onclick={() => selectPreviewFile(file)}
+                                oncontextmenu={(event) => {
+                                  event.preventDefault();
+                                  openPreviewFileMenu(record.oid, file, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
+                                }}
+                                onkeydown={(event) => {
+                                  if (isContextKey(event)) {
+                                    event.preventDefault();
+                                    const button = event.currentTarget as HTMLElement;
+                                    openPreviewFileMenu(record.oid, file, pointFor(button), button);
+                                    return;
+                                  }
+                                  stepPreviewFile(event, fileIdx);
+                                }}
+                              >
+                                <span class={`st ${mark.tone}`} title={mark.label} aria-label={mark.label}>{mark.letter}</span>
+                                <span class="stash-preview-file-name">{parts.name}</span>
+                                {#if parts.dir}<span class="stash-preview-file-dir"><bdi>{parts.dir}</bdi></span>{/if}
+                                {#if file.untracked}<span class="stash-untracked-tag">未跟踪</span>{/if}
+                                <LineCounts
+                                  stat={file.binary
+                                    ? { additions: null, deletions: null, oldSize: file.oldSize, newSize: file.newSize }
+                                    : { additions: file.additions ?? null, deletions: file.deletions ?? null }}
+                                />
+                              </button>
+                            </li>
+                          {/each}
+                          {#if filteredPreviewFiles.length === 0}
+                            <li class="stash-preview-file-empty">没有匹配的文件。</li>
+                          {/if}
+                        </ul>
+                      </div>
                       <div class="stash-preview-diff">
                         {#if selectedFile}
                           <div class="stash-preview-diff-bar" data-stash-preview-toolbar>
@@ -1465,6 +1599,7 @@
                           disabled={busy || disabled}
                           readOnly
                           readOnlyLabel={selectedFile?.untracked ? "临时保存 · 未跟踪" : "临时保存预览"}
+                          fileNav={previewFileNav}
                           contextDisabledReason={!supportsDiffOptions ? REMOTE_UPGRADE_HINT : null}
                           onStageHunk={() => {}}
                           onLoadMore={loadMoreFileDiff}
@@ -1684,5 +1819,72 @@
     border-bottom: 1px solid var(--border);
     background: var(--surface-2);
     font-size: var(--text-xs);
+  }
+  .stash-preview-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-6);
+    padding: var(--space-6) var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: var(--text-xs);
+  }
+  .stash-preview-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-6);
+    color: var(--fg-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .stash-preview-delta {
+    font-family: var(--mono);
+    font-weight: var(--weight-medium);
+  }
+  .stash-preview-delta.add {
+    color: var(--add-text);
+  }
+  .stash-preview-delta.del {
+    color: var(--del-text);
+  }
+  .stash-preview-quick-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+  .stash-preview-danger {
+    color: var(--danger-text);
+  }
+  .stash-preview-danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+  }
+  .stash-preview-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-6);
+    min-width: 0;
+  }
+  .stash-preview-file-filter {
+    background: var(--surface);
+  }
+  .stash-preview-file-empty {
+    padding: var(--space-8);
+    color: var(--fg-subtle);
+    font-size: var(--text-xs);
+    text-align: center;
+  }
+  :global(.stash-preview-panel .stash-preview-files) {
+    max-height: clamp(360px, 48vh, 520px);
+    flex: 1 1 auto;
+  }
+  :global(.stash-preview-panel .stash-preview-diff) {
+    height: clamp(360px, 48vh, 520px);
+  }
+  :global(.stash-preview-panel .stash-preview-file:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
 </style>

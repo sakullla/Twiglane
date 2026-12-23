@@ -1,11 +1,46 @@
 <script module lang="ts">
   import type { CommitGpgSign, CommitOptions } from "../types";
+  import {
+    DEFAULT_CONVENTIONAL_PREFIXES,
+    SUMMARY_HARD_LIMIT,
+    SUMMARY_SOFT_LIMIT,
+    appendCoAuthor,
+    applyConventionalPrefix,
+    applyFixupPrefix,
+    applyPastedToSummary,
+    combineCommitMessage,
+    extractConventionalPrefixes,
+    hasCommitBody,
+    mergeRecentCommitMessage,
+    splitCommitMessage,
+    summaryMetrics,
+    type CommitMessageParts,
+    type SummaryMetrics,
+  } from "../commit-message";
 
-  /** 说明框高度（px）：可拖动提交区上沿调整，记在本机，重启后保持。 */
+  export {
+    DEFAULT_CONVENTIONAL_PREFIXES,
+    SUMMARY_HARD_LIMIT,
+    SUMMARY_SOFT_LIMIT,
+    appendCoAuthor,
+    applyConventionalPrefix,
+    applyFixupPrefix,
+    applyPastedToSummary,
+    combineCommitMessage,
+    extractConventionalPrefixes,
+    hasCommitBody,
+    mergeRecentCommitMessage,
+    splitCommitMessage,
+    summaryMetrics,
+    type CommitMessageParts,
+    type SummaryMetrics,
+  };
+
+  /** 正文框高度（px）：可拖动提交区上沿调整，记在本机，重启后保持。 */
   export const MESSAGE_HEIGHT_DEFAULT = 112;
   export const MESSAGE_HEIGHT_MIN = 56;
   export const MESSAGE_HEIGHT_MAX = 520;
-  /** 静止且没有内容时说明框只占一行，把高度让给文件列表（R4）。 */
+  /** 静止且没有内容时正文区收起，仅保留单行摘要输入，把高度让给文件列表（R4 / R6）。 */
   export const MESSAGE_HEIGHT_COMPACT = 36;
   const STORAGE_KEY = "twiglane.commitMessageHeight";
 
@@ -40,75 +75,10 @@
     return count;
   }
 
-  /** 按 Git 尾行规范插入 `Co-authored-by: Name <email>`，已存在同条时不重复追加。 */
-  export function appendCoAuthor(current: string, name: string, email: string): string {
-    const cleanName = name.trim();
-    const cleanEmail = email.trim().replace(/^<|>$/g, "");
-    if (!cleanName || !cleanEmail) return current;
-    const trailer = `Co-authored-by: ${cleanName} <${cleanEmail}>`;
-    const normalized = current.replace(/\r\n/g, "\n");
-    const lines = normalized.split("\n");
-    if (lines.some((line) => line.trim().toLowerCase() === trailer.toLowerCase())) {
-      return current;
-    }
-    const trimmedEnd = normalized.replace(/\s+$/u, "");
-    if (!trimmedEnd) return `\n\n${trailer}`;
-    const trimmedLines = trimmedEnd.split("\n");
-    const lastLine = trimmedLines[trimmedLines.length - 1] ?? "";
-    // 只有不在首行（首行可能是 `feat: ...` 等规范提交前缀）且符合 Git trailer 形态时，才紧跟上一行续写；否则空一行开启 trailer 段。
-    const looksLikeTrailer = trimmedLines.length > 1 && /^[A-Za-z][A-Za-z0-9-]+:\s+\S/.test(lastLine.trim());
-    return looksLikeTrailer ? `${trimmedEnd}\n${trailer}` : `${trimmedEnd}\n\n${trailer}`;
-  }
-
-  /** 在提交说明首行生成或替换规范 `fixup!` / `squash!` 前缀（配合交互式变基 autosquash）。 */
-  export function applyFixupPrefix(current: string, kind: "fixup!" | "squash!", targetSummary: string): string {
-    const cleanTarget = targetSummary.trim().replace(/^(?:fixup!|squash!)\s+/i, "");
-    if (!cleanTarget) return current;
-    const newline = current.indexOf("\n");
-    const rest = newline === -1 ? "" : current.slice(newline);
-    return `${kind} ${cleanTarget}${rest}`;
-  }
-
   /** 判断提交失败是否与 Git 身份（user.name / user.email）或签名配置有关，用于展示直达「打开 Git 配置」入口。 */
   export function isIdentityOrSigningError(error: string | null): boolean {
     if (!error) return false;
     return /签名失败|user\.name|user\.email|提交身份|作者身份|未配置.*身份|gpg|signingkey|commit\.gpgsign/i.test(error);
-  }
-
-  export const DEFAULT_CONVENTIONAL_PREFIXES = ["feat:", "fix:", "refactor:", "docs:", "chore:"] as const;
-
-  const CONVENTIONAL_PREFIX_RE = /^\s*([a-z][a-z0-9-]{1,15})(?:\([^)]+\))?:\s*/i;
-
-  /** 从近期提交中提取最常用的规范前缀，不足时以默认前缀补齐。 */
-  export function extractConventionalPrefixes(messages: readonly RecentCommitMessage[], limit = 5): string[] {
-    const counts = new Map<string, number>();
-    for (const item of messages) {
-      const firstLine = (item.summary || item.message || "").split("\n")[0] ?? "";
-      const match = firstLine.match(CONVENTIONAL_PREFIX_RE);
-      if (!match) continue;
-      const prefix = `${match[1].toLowerCase()}:`;
-      counts.set(prefix, (counts.get(prefix) ?? 0) + 1);
-    }
-    const ranked = [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([prefix]) => prefix);
-    const result: string[] = [];
-    for (const prefix of [...ranked, ...DEFAULT_CONVENTIONAL_PREFIXES]) {
-      if (!result.includes(prefix)) result.push(prefix);
-      if (result.length >= limit) break;
-    }
-    return result;
-  }
-
-  /** 在提交说明首行插入或替换规范前缀，保留其余摘要与正文内容。 */
-  export function applyConventionalPrefix(current: string, prefix: string): string {
-    const newline = current.indexOf("\n");
-    const first = newline === -1 ? current : current.slice(0, newline);
-    const rest = newline === -1 ? "" : current.slice(newline);
-    const nextFirst = CONVENTIONAL_PREFIX_RE.test(first)
-      ? first.replace(CONVENTIONAL_PREFIX_RE, `${prefix} `)
-      : `${prefix} ${first.trimStart()}`;
-    return `${nextFirst}${rest}`;
   }
 
   export function clampMessageHeight(value: number, max = MESSAGE_HEIGHT_MAX): number {
@@ -201,6 +171,16 @@
     recentAuthors?: CommitAuthorSuggestion[];
     /** R4 / R8 提交身份或签名报错时直达「设置 → Git 配置」的入口。 */
     onOpenGitConfig?: () => void;
+    /** R6 提交区头部「修订」直达入口：走既有修订预检与安全确认链路。 */
+    onAmend?: () => void;
+    /** 修订入口不可用原因（如尚无提交、合并进行中或写锁）。 */
+    amendDisabledReason?: string | null;
+    /** 是否处于修订最近提交模式（用于清晰视觉态区分普通提交）。 */
+    amending?: boolean;
+    /** 修订目标提交摘要或短哈希，用于在状态提示中指明被改写对象。 */
+    amendTargetSummary?: string | null;
+    /** 退出修订模式并回到普通提交。 */
+    onCancelAmend?: () => void;
     /** 溢出菜单内容：由外壳注入，参数用来收起菜单并把焦点还给「更多」按钮。 */
     overflow?: Snippet<[() => void]>;
   }
@@ -231,11 +211,16 @@
     onReloadTemplate,
     recentAuthors = [],
     onOpenGitConfig,
+    onAmend,
+    amendDisabledReason = null,
+    amending = false,
+    amendTargetSummary = null,
+    onCancelAmend,
     overflow,
   }: Props = $props();
 
-  const SUMMARY_SOFT = 50;
-  const SUMMARY_HARD = 72;
+  const SUMMARY_SOFT = SUMMARY_SOFT_LIMIT;
+  const SUMMARY_HARD = SUMMARY_HARD_LIMIT;
   const KEY_STEP = 16;
   /** 按下后移动不到这个距离算点击，手抖不改写记住的高度。 */
   const DRAG_SLOP = 3;
@@ -246,22 +231,28 @@
    */
   const ERROR_EXPAND_CHARS = 56;
 
-  let summaryChars = $derived(summaryLength(value));
+  let parts = $derived(splitCommitMessage(value));
+  let metrics = $derived(summaryMetrics(value));
+  let summaryChars = $derived(metrics.length);
   let moreOpen = $state(false);
   let moreAnchor = $state<HTMLDivElement | null>(null);
   let moreButton = $state<HTMLButtonElement | null>(null);
   let moreMenu = $state<HTMLDivElement | null>(null);
   let section = $state<HTMLElement | null>(null);
+  let summaryInput = $state<HTMLInputElement | null>(null);
   let textarea = $state<HTMLTextAreaElement | null>(null);
   let menuStyle = $state("");
   let height = $state(readStoredHeight());
   /** 拖动中的显示高度：从按下时看到的高度起算，所以收起态开始拖也不会跳变。 */
   let dragHeight = $state<number | null>(null);
   let dragging = $derived(dragHeight !== null);
-  /** 用户正在写说明或调高度。只由说明框和分隔线打开，点提交区里的按钮不改变布局，否则按钮会在按下时移位。 */
+  /** 用户正在写说明或调高度。只由输入框和分隔线打开，点提交区里的按钮不改变布局，否则按钮会在按下时移位。 */
   let active = $state(false);
-  let expanded = $derived(active || value.length > 0);
-  let shownHeight = $derived(dragHeight ?? (expanded ? height : MESSAGE_HEIGHT_COMPACT));
+  /** 用户显式展开正文区（正文非空时自动展开，不丢失已有详细说明或模板正文）。 */
+  let bodyOpen = $state(false);
+  let bodyVisible = $derived(bodyOpen || parts.body.length > 0 || dragging);
+  let expanded = $derived(active || value.length > 0 || bodyVisible || amending);
+  let shownHeight = $derived(dragHeight ?? height);
   let historyOpen = $state(false);
   let historyAnchor = $state<HTMLDivElement | null>(null);
   let historyButton = $state<HTMLButtonElement | null>(null);
@@ -292,7 +283,7 @@
   let historyRequestSeq = 0;
   let recentSource = $derived((loadedRecent ?? recentMessages ?? []).slice(0, 10));
   let hasHistoryEntry = $derived(Boolean(onLoadRecentMessages || (recentMessages && recentMessages.length > 0)));
-  let prefixes = $derived(extractConventionalPrefixes(recentSource));
+  let prefixes = $derived(extractConventionalPrefixes(recentSource, recentSource.length > 0 ? 5 : 6));
   let activeOptions = $derived<CommitOptions>(options ?? DEFAULT_COMMIT_OPTIONS);
   let activeOptionCount = $derived(countActiveCommitOptions(activeOptions));
   let optionsOpen = $state(false);
@@ -316,7 +307,11 @@
    */
   let commitReason = $derived(disabled ? BUSY_REASON : blocker);
   let pushReason = $derived(commitReason || (onCommitPush ? "" : "这里只能提交到本地"));
-  let counterTone = $derived(summaryChars > SUMMARY_HARD ? "over" : summaryChars > SUMMARY_SOFT ? "near" : "");
+  let counterTone = $derived(metrics.tone);
+  let showAmendEntry = $derived(Boolean(onAmend || amendDisabledReason || amending));
+  let amendBlockedReason = $derived(
+    disabled ? BUSY_REASON : amending ? undefined : amendDisabledReason ?? undefined,
+  );
   /** 合并近期作者候选：优先外部传入的 recentAuthors，其次从 recentSource 提取。 */
   let authorCandidates = $derived.by<CommitAuthorSuggestion[]>(() => {
     const seen = new Set<string>();
@@ -362,6 +357,7 @@
     coAuthorEmail = "";
     coAuthorOpen = false;
     active = true;
+    bodyOpen = true;
     void tick().then(() => textarea?.focus());
   }
 
@@ -413,7 +409,7 @@
     onInput(next);
     fixupOpen = false;
     active = true;
-    void tick().then(() => textarea?.focus());
+    void tick().then(() => summaryInput?.focus());
   }
   /**
    * 展开的是哪一条原因（提交失败 / 推送失败）。用原因文本本身做键：新的失败原因到达时
@@ -610,8 +606,9 @@
     historyOpen = false;
     pendingRecent = null;
     active = true;
+    if (hasCommitBody(next)) bodyOpen = true;
     await tick();
-    textarea?.focus();
+    summaryInput?.focus();
   }
 
   function pickRecent(item: RecentCommitMessage) {
@@ -627,10 +624,7 @@
 
   function confirmRecent(mode: "replace" | "append") {
     if (!pendingRecent) return;
-    const next =
-      mode === "replace"
-        ? pendingRecent.text
-        : `${value.replace(/\s+$/u, "")}\n\n${pendingRecent.text}`;
+    const next = mergeRecentCommitMessage(value, pendingRecent.text, mode);
     void applyDraftText(next);
   }
 
@@ -639,7 +633,56 @@
     onInput(applyConventionalPrefix(value, prefix));
     active = true;
     await tick();
+    if (summaryInput) {
+      summaryInput.focus();
+      const end = summaryInput.value.length;
+      summaryInput.setSelectionRange?.(end, end);
+    }
+  }
+
+  function onSummaryInput(event: Event) {
+    const nextSummary = (event.currentTarget as HTMLInputElement).value;
+    onInput(combineCommitMessage(nextSummary, parts.body));
+  }
+
+  function onSummaryPaste(event: ClipboardEvent) {
+    const pasted = event.clipboardData?.getData("text/plain") ?? "";
+    if (!/[\r\n]/.test(pasted)) return;
+    event.preventDefault();
+    const inputEl = event.currentTarget as HTMLInputElement;
+    const merged = applyPastedToSummary(
+      parts.summary,
+      parts.body,
+      pasted,
+      inputEl.selectionStart ?? undefined,
+      inputEl.selectionEnd ?? undefined,
+    );
+    active = true;
+    if (merged.body.length > 0) bodyOpen = true;
+    onInput(combineCommitMessage(merged.summary, merged.body));
+  }
+
+  function onBodyInput(event: Event) {
+    const nextBody = (event.currentTarget as HTMLTextAreaElement).value;
+    onInput(combineCommitMessage(parts.summary, nextBody));
+  }
+
+  async function openBodyAndFocus() {
+    active = true;
+    bodyOpen = true;
+    await tick();
     textarea?.focus();
+  }
+
+  async function toggleBodyArea() {
+    if (bodyVisible) {
+      if (parts.body.length > 0) return;
+      bodyOpen = false;
+      await tick();
+      summaryInput?.focus();
+      return;
+    }
+    await openBodyAndFocus();
   }
 
   /** 按提交区外的位置或焦点离开时才收起，提交区内的点击不会让布局中途变化。 */
@@ -652,6 +695,7 @@
       // 那仍是提交区里的点击，不能当成离开，否则说明框会在按钮 click 前收起。
       if (event.type === "focusin" && target.contains(section)) return;
       active = false;
+      if (parts.body.length === 0) bodyOpen = false;
     };
     window.addEventListener("pointerdown", leave);
     window.addEventListener("focusin", leave);
@@ -761,11 +805,13 @@
     event.preventDefault();
     const handle = event.currentTarget as HTMLElement;
     const startY = event.clientY;
-    const startHeight = shownHeight;
+    const startHeight = bodyVisible ? shownHeight : MESSAGE_HEIGHT_COMPACT;
     const wasActive = active;
-    const fromCompact = startHeight < MESSAGE_HEIGHT_MIN;
+    const wasBodyOpen = bodyOpen;
+    const fromCompact = !bodyVisible;
     let moved = false;
     active = true;
+    bodyOpen = true;
     dragHeight = startHeight;
     handle.setPointerCapture?.(event.pointerId);
     const move = (next: PointerEvent) => {
@@ -783,8 +829,12 @@
       handle.removeEventListener("pointercancel", up);
       // 净变化为 0，或收起态没拖到最小高度：按点击处理，布局和记住的高度都不变。
       const committed = final !== startHeight && !(fromCompact && final < MESSAGE_HEIGHT_MIN);
-      if (committed) setHeight(final);
-      else active = wasActive;
+      if (committed) {
+        setHeight(final);
+      } else {
+        active = wasActive;
+        bodyOpen = wasBodyOpen;
+      }
       dragHeight = null;
     };
     handle.addEventListener("pointermove", move);
@@ -792,9 +842,10 @@
     handle.addEventListener("pointercancel", up);
   }
 
-  /** 收起态双击也要看得到结果，所以先展开再恢复默认高度。 */
+  /** 收起态双击也要看得到结果，所以先展开正文区再恢复默认高度。 */
   function resetHeight() {
     active = true;
+    bodyOpen = true;
     setHeight(MESSAGE_HEIGHT_DEFAULT);
   }
 
@@ -802,12 +853,15 @@
     const steps: Record<string, number> = { ArrowUp: KEY_STEP, ArrowDown: -KEY_STEP, PageUp: KEY_STEP * 4, PageDown: -KEY_STEP * 4 };
     if (event.key in steps) {
       event.preventDefault();
+      bodyOpen = true;
       setHeight(height + steps[event.key]);
     } else if (event.key === "Home") {
       event.preventDefault();
+      bodyOpen = true;
       setHeight(MESSAGE_HEIGHT_MIN);
     } else if (event.key === "End") {
       event.preventDefault();
+      bodyOpen = true;
       setHeight(MESSAGE_HEIGHT_MAX);
     }
   }
@@ -818,6 +872,8 @@
   aria-label="本地提交"
   class:busy={committing}
   class:resizing={dragging}
+  class:amending
+  data-amending={amending ? "true" : undefined}
   bind:this={section}
 >
   <!-- 上沿分隔线：整条都是拖动命中区（上下各延伸几像素），不只是那 1px。
@@ -832,10 +888,13 @@
     aria-valuemin={MESSAGE_HEIGHT_MIN}
     aria-valuemax={MESSAGE_HEIGHT_MAX}
     aria-valuenow={height}
-    title="拖动调整高度，双击恢复默认"
+    title="拖动调整正文高度，双击恢复默认"
     onpointerdown={startResize}
     onkeydown={resizeKey}
-    onfocus={() => (active = true)}
+    onfocus={() => {
+      active = true;
+      bodyOpen = true;
+    }}
     ondblclick={resetHeight}
   ></div>
   <span class="sr-only">{scope}</span>
@@ -851,6 +910,25 @@
       >
         <Icon name="layers" size={12} />
         <span>{paths.length > 0 ? `${paths.length} 个文件` : "暂存区为空"}</span>
+      </button>
+    {/if}
+    {#if showAmendEntry}
+      <button
+        type="button"
+        class="composer-amend-btn"
+        class:active={amending}
+        data-commit-amend
+        aria-label={amending ? "退出修订模式" : "修订最近提交"}
+        aria-pressed={amending ? "true" : undefined}
+        disabled={disabled || (!amending && Boolean(amendDisabledReason))}
+        title={amendBlockedReason ?? (amending ? "当前处于修订模式，点击退出并回到普通提交" : "修订最近一次提交（进入安全预检）")}
+        onclick={() => {
+          if (amending && onCancelAmend) onCancelAmend();
+          else onAmend?.();
+        }}
+      >
+        <Icon name="pencil" size={12} />
+        <span>{amending ? "修订中" : "修订"}</span>
       </button>
     {/if}
     <span class="spacer"></span>
@@ -1026,36 +1104,117 @@
     {/if}
   </div>
 
-  <div class="composer-box">
-    <textarea
-      name="commit-message"
-      aria-label="提交说明草稿"
-      placeholder="提交说明（第一行是摘要）"
-      spellcheck="false"
-      bind:this={textarea}
-      style={`height:${shownHeight}px`}
-      {value}
-      title={disabled ? BUSY_REASON : undefined}
-      disabled={disabled}
-      onfocus={() => (active = true)}
-      oninput={(event) => onInput((event.currentTarget as HTMLTextAreaElement).value)}
-      onblur={onBlur}
-      onkeydown={(event) => {
-        if (event.isComposing) return;
-        if (ready && isCommitKey(event)) {
-          event.preventDefault();
-          event.stopPropagation();
-          onCommit();
-          return;
-        }
-        if (event.key === "Escape" && !value) {
-          event.preventDefault();
-          event.stopPropagation();
-          active = false;
-          textarea?.blur();
-        }
-      }}
-    ></textarea>
+  {#if amending}
+    <div class="composer-meta composer-amend-banner" data-commit-amend-banner role="status">
+      <Icon name="pencil" size={12} />
+      <span class="truncate" title={amendTargetSummary ? `修订模式：将改写最近一次提交（${amendTargetSummary}）` : "修订模式：将改写最近一次提交"}>
+        修订模式：改写最近提交{#if amendTargetSummary}（{amendTargetSummary}）{/if}
+      </span>
+      {#if onCancelAmend}
+        <button
+          type="button"
+          class="composer-inline-action"
+          data-exit-amend
+          disabled={disabled}
+          title={disabled ? BUSY_REASON : "退出修订模式，回到普通提交"}
+          onclick={onCancelAmend}
+        >退出修订</button>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="composer-box" class:amending class:body-open={bodyVisible}>
+    <div class="composer-summary-wrap">
+      <input
+        type="text"
+        class="composer-summary-input"
+        name="commit-message"
+        data-commit-summary
+        aria-label="提交说明草稿"
+        placeholder={amending ? "修订摘要（建议 50 字符内，按回车写正文）" : "提交摘要（建议 50 字符内，按回车写正文）"}
+        autocomplete="off"
+        spellcheck="false"
+        bind:this={summaryInput}
+        value={parts.summary}
+        title={disabled ? BUSY_REASON : undefined}
+        disabled={disabled}
+        onfocus={() => (active = true)}
+        oninput={onSummaryInput}
+        onpaste={onSummaryPaste}
+        onblur={onBlur}
+        onkeydown={(event) => {
+          if (event.isComposing) return;
+          if (ready && isCommitKey(event)) {
+            event.preventDefault();
+            event.stopPropagation();
+            onCommit();
+            return;
+          }
+          if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+            event.preventDefault();
+            void openBodyAndFocus();
+            return;
+          }
+          if (event.key === "Escape" && !value) {
+            event.preventDefault();
+            event.stopPropagation();
+            active = false;
+            bodyOpen = false;
+            summaryInput?.blur();
+          }
+        }}
+      />
+      {#if !bodyVisible}
+        <button
+          type="button"
+          class="composer-body-expand-inline"
+          data-body-toggle
+          aria-label="展开详细说明"
+          aria-expanded="false"
+          disabled={disabled}
+          title={disabled ? BUSY_REASON : "展开正文输入框（补充详细说明或背景）"}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => void toggleBodyArea()}
+        >
+          <Icon name="rows" size={12} />
+          <span>正文</span>
+        </button>
+      {/if}
+    </div>
+    {#if bodyVisible}
+      <textarea
+        class="composer-body-input"
+        name="commit-message-body"
+        data-commit-body
+        aria-label="详细说明"
+        placeholder="补充详细说明、背景或影响（可选）"
+        spellcheck="false"
+        bind:this={textarea}
+        style={`height:${shownHeight}px`}
+        value={parts.body}
+        title={disabled ? BUSY_REASON : undefined}
+        disabled={disabled}
+        onfocus={() => (active = true)}
+        oninput={onBodyInput}
+        onblur={onBlur}
+        onkeydown={(event) => {
+          if (event.isComposing) return;
+          if (ready && isCommitKey(event)) {
+            event.preventDefault();
+            event.stopPropagation();
+            onCommit();
+            return;
+          }
+          if (event.key === "Escape" && !value) {
+            event.preventDefault();
+            event.stopPropagation();
+            active = false;
+            bodyOpen = false;
+            textarea?.blur();
+          }
+        }}
+      ></textarea>
+    {/if}
     {#if expanded}
       <div class="composer-prefix-row">
         <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
@@ -1072,6 +1231,18 @@
           {/each}
         </div>
         <div class="composer-helpers" role="group" aria-label="提交辅助">
+          {#if bodyVisible}
+            <button
+              type="button"
+              class="composer-prefix-chip composer-helper-chip active"
+              data-body-toggle
+              disabled={disabled || parts.body.length > 0}
+              aria-expanded="true"
+              title={disabled ? BUSY_REASON : parts.body.length > 0 ? "正文包含内容，清空后可收起正文输入区" : "收起正文输入区"}
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => void toggleBodyArea()}
+            >{parts.body.length > 0 ? "正文已展开" : "收起正文"}</button>
+          {/if}
           <button
             type="button"
             class="composer-prefix-chip composer-helper-chip"
@@ -1384,17 +1555,19 @@
     <button
       type="button"
       class="btn btn-primary composer-commit"
-      aria-label="提交到本地"
+      aria-label={amending ? "修订最近提交" : "提交到本地"}
       aria-disabled={commitReason ? "true" : undefined}
       use:tooltip={commitReason
         ? commitReason
-        : { text: `提交到本地分支 ${branch}，不会推送`, shortcut: "commit.local" }}
+        : amending
+          ? { text: `修订当前分支 ${branch} 的最近一次提交`, shortcut: "commit.local" }
+          : { text: `提交到本地分支 ${branch}，不会推送`, shortcut: "commit.local" }}
       onclick={() => {
         if (ready) onCommit();
       }}
     >
-      {#if busy === "commit"}<span class="spinner"></span>{:else}<Icon name="check" size={15} />{/if}
-      <span class="composer-commit-label">{busy === "commit" ? "正在提交…" : "提交到本地"}</span>
+      {#if busy === "commit"}<span class="spinner"></span>{:else}<Icon name={amending ? "pencil" : "check"} size={15} />{/if}
+      <span class="composer-commit-label">{busy === "commit" ? (amending ? "正在修订…" : "正在提交…") : amending ? "修订最近提交" : "提交到本地"}</span>
       <Kbd command="commit.local" />
     </button>
     <button
@@ -1731,5 +1904,133 @@
 
   .composer-subpanel-empty.danger {
     color: var(--danger-text);
+  }
+
+  .composer-amend-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex: none;
+    height: var(--control-h-22);
+    padding: 0 var(--space-8);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: var(--transition-interactive);
+  }
+
+  .composer-amend-btn:hover:not(:disabled) {
+    border-color: var(--control-border-hover);
+    color: var(--fg);
+    background: var(--hover);
+  }
+
+  .composer-amend-btn.active {
+    border-color: var(--warning);
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+
+  .composer-amend-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+
+  .composer-amend-btn:disabled {
+    opacity: var(--opacity-disabled);
+    cursor: not-allowed;
+  }
+
+  .composer-amend-banner {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    padding: var(--space-4) var(--space-8);
+    border-radius: var(--radius-xs);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent);
+  }
+
+  .composer-box.amending {
+    border-color: color-mix(in srgb, var(--warning) 60%, var(--control-border));
+  }
+
+  .composer-summary-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .composer-summary-input {
+    display: block;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--control-h-34);
+    padding: 0 var(--space-10);
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--fg);
+    font-family: inherit;
+    font-size: var(--text-base);
+    font-weight: var(--weight-medium);
+    line-height: 1.4;
+  }
+
+  .composer-summary-input::placeholder {
+    color: var(--fg-subtle);
+    font-weight: var(--weight-normal);
+  }
+
+  .composer-summary-input:disabled {
+    cursor: not-allowed;
+    color: var(--fg-muted);
+  }
+
+  .composer-body-expand-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    flex: none;
+    height: var(--control-h-22);
+    margin-right: var(--space-6);
+    padding: 0 var(--space-6);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: var(--transition-interactive);
+  }
+
+  .composer-body-expand-inline:hover:not(:disabled) {
+    border-color: var(--control-border-hover);
+    color: var(--fg);
+    background: var(--hover);
+  }
+
+  .composer-body-expand-inline:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+
+  .composer-body-expand-inline:disabled {
+    opacity: var(--opacity-disabled);
+    cursor: not-allowed;
+  }
+
+  .composer-box.body-open .composer-summary-wrap {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .composer-body-input {
+    font-size: var(--text-sm);
+    line-height: 1.55;
   }
 </style>

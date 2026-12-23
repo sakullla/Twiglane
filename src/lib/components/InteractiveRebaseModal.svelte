@@ -141,8 +141,9 @@
   let failure = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let dragging = $state<string | null>(null);
-  /** 拖动时悬停的目标行：画一条插入线提示放下后的位置。 */
+  /** 拖动时悬停的目标行与落点方向：画一条清晰的插入指示线提示放下后的精确位置。 */
   let dropTarget = $state<number | null>(null);
+  let dropEdge = $state<"above" | "below" | null>(null);
   let rowsEl = $state<HTMLOListElement | null>(null);
 
   let groups = $derived(groupsOf(rows));
@@ -227,11 +228,66 @@
     confirming = false;
   }
 
-  function onDrop(target: number) {
-    const from = rows.findIndex((row) => row.oid === dragging);
+  function startRowDrag(event: DragEvent, row: RebaseRow) {
+    if (blocked) {
+      event.preventDefault();
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("textarea, button")) {
+      event.preventDefault();
+      return;
+    }
+    dragging = row.oid;
+    dropTarget = null;
+    dropEdge = null;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData("text/plain", row.oid);
+      } catch {
+        // 测试环境可能提供只读 dataTransfer。
+      }
+    }
+  }
+
+  function endRowDrag() {
     dragging = null;
     dropTarget = null;
-    if (from >= 0) move(from, target);
+    dropEdge = null;
+  }
+
+  function overRowDrag(event: DragEvent, index: number) {
+    if (!dragging || blocked) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    if (dragFrom === index) {
+      dropTarget = null;
+      dropEdge = null;
+      return;
+    }
+    const rect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect?.();
+    const edge: "above" | "below" =
+      rect && rect.height > 0 && event.clientY > 0
+        ? event.clientY < rect.top + rect.height / 2
+          ? "above"
+          : "below"
+        : dragFrom > index
+          ? "above"
+          : "below";
+    dropTarget = index;
+    dropEdge = edge;
+  }
+
+  function onDrop(target: number) {
+    const from = rows.findIndex((row) => row.oid === dragging);
+    const edge = dropTarget === target && dropEdge ? dropEdge : from > target ? "above" : "below";
+    dragging = null;
+    dropTarget = null;
+    dropEdge = null;
+    if (blocked || from < 0 || from === target) return;
+    const to = edge === "above" ? (from < target ? target - 1 : target) : from < target ? target : target + 1;
+    move(from, to);
   }
 
   /** 移动后把焦点放回同一行的同一个控件（到边界被禁用时退回动作下拉）。 */
@@ -361,31 +417,36 @@
             <kbd>P</kbd>保留 <kbd>R</kbd>改说明 <kbd>S</kbd>压缩 <kbd>F</kbd>并入（丢弃说明） <kbd>D</kbd>丢弃 · <Kbd keys="Alt+ArrowUp" /> <Kbd keys="Alt+ArrowDown" />移动
           </span>
         </div>
-        <ol class="irb-rows" aria-label="变基步骤" bind:this={rowsEl}>
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <ol
+          class="irb-rows"
+          class:is-reordering={dragging !== null}
+          aria-label="变基步骤"
+          bind:this={rowsEl}
+          ondragleave={(event) => {
+            if (!rowsEl?.contains(event.relatedTarget as Node | null)) {
+              dropTarget = null;
+              dropEdge = null;
+            }
+          }}
+        >
           {#each rows as row, index (row.oid)}
             {@const group = groupOf(row.oid)}
+            {@const edge = dropTarget === index ? dropEdge : null}
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <li
               class={`irb-row action-${row.action}`}
               class:dropped={row.action === "drop"}
               class:member={row.action === "squash" || row.action === "fixup"}
               class:dragging={dragging === row.oid}
-              class:drop-above={dropTarget === index && dragFrom > index}
-              class:drop-below={dropTarget === index && dragFrom >= 0 && dragFrom < index}
+              class:drop-above={edge === "above"}
+              class:drop-below={edge === "below"}
               data-irb-oid={row.oid}
-              draggable={!working}
-              ondragstart={(event) => {
-                dragging = row.oid;
-                if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-              }}
-              ondragend={() => {
-                dragging = null;
-                dropTarget = null;
-              }}
-              ondragover={(event) => {
-                event.preventDefault();
-                if (dragging) dropTarget = index;
-              }}
+              data-drop-position={edge ?? undefined}
+              draggable={!blocked}
+              ondragstart={(event) => startRowDrag(event, row)}
+              ondragend={endRowDrag}
+              ondragover={(event) => overRowDrag(event, index)}
               ondrop={(event) => {
                 event.preventDefault();
                 onDrop(index);
@@ -549,3 +610,30 @@
     {/if}
   {/snippet}
 </Modal>
+
+<style>
+  .irb-rows.is-reordering :global(.irb-grip) {
+    cursor: grabbing;
+  }
+
+  .irb-row.drop-above::after,
+  .irb-row.drop-below::after {
+    content: "";
+    position: absolute;
+    left: var(--space-8);
+    right: var(--space-8);
+    height: 2px;
+    border-radius: var(--radius-pill);
+    background: var(--accent);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .irb-row.drop-above::after {
+    top: -1px;
+  }
+
+  .irb-row.drop-below::after {
+    bottom: -1px;
+  }
+</style>

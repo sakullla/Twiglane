@@ -74,6 +74,8 @@
     onBatchUnstage?: (paths: string[]) => void;
     onBatchDiscard?: (paths: string[]) => void;
     onBatchStash?: (paths: string[]) => void;
+    /** 单文件右键菜单「仅储藏此文件…」入口；未传时在内置右键菜单回退到 onBatchStash([path])。 */
+    onStashFile?: (path: string) => void;
     onBatchExportPatch?: (paths: string[]) => void;
     onBatchCopyPaths?: (paths: string[]) => void;
     onClearMultiSelect?: () => void;
@@ -145,12 +147,21 @@
   let collapsedSections = $state<Set<SectionSide>>(new Set());
   let focusedDirKey = $state<string | null>(null);
   let dirMenu = $state<ContextMenuRequest | null>(null);
+  let rowMenu = $state<ContextMenuRequest | null>(null);
   let statusFilter = $state<StatusFilter>("all");
   let statusMenuOpen = $state(false);
   let statusMenuAnchor = $state<HTMLDivElement | null>(null);
   let statusMenuTrigger = $state<HTMLButtonElement | null>(null);
   let statusMenu = $state<HTMLDivElement | null>(null);
   let statusMenuStyle = $state("");
+
+  interface FileDragState {
+    fromSide: DiffSide;
+    paths: string[];
+    excludedConflicts: number;
+  }
+  let dragState = $state<FileDragState | null>(null);
+  let dropTargetSide = $state<SectionSide | null>(null);
 
   /** 每行 30px：文件行单行排布（名字在前、目录弱化跟在后面），实际画 28px、上下各留 1px 呼吸；
       分组表头用整行。单行比旧的两行行高几乎多放一倍文件，长列表扫一眼就能看全。 */
@@ -172,6 +183,7 @@
     onBatchUnstage,
     onBatchDiscard,
     onBatchStash,
+    onStashFile,
     onBatchExportPatch,
     onBatchCopyPaths,
     onClearMultiSelect,
@@ -1056,6 +1068,184 @@
     }
   }
 
+  function openFileContextMenu(row: FileRow, point: { x: number; y: number }) {
+    if (onContextMenu) {
+      onContextMenu(row, point);
+      return;
+    }
+    const primaryGroup: ContextMenuEntry[] = [];
+    if (row.unmerged) {
+      if (onResolve) {
+        primaryGroup.push({
+          id: "resolve",
+          label: "处理冲突…",
+          icon: "merge",
+          disabledReason: shownDisabled ? BUSY_REASON : undefined,
+          run: () => {
+            if (canWrite()) onResolve(row.path);
+          },
+        });
+      }
+    } else if (rowChecked(row)) {
+      primaryGroup.push({
+        id: "unstage",
+        label: "取消暂存",
+        icon: "minus",
+        disabledReason: shownStageDisabled ? BUSY_REASON : undefined,
+        run: () => {
+          if (canStage()) onUnstage(row.path);
+        },
+      });
+    } else {
+      primaryGroup.push({
+        id: "stage",
+        label: "暂存",
+        icon: "plus",
+        disabledReason: shownStageDisabled ? BUSY_REASON : undefined,
+        run: () => {
+          if (canStage()) onStage(row.path);
+        },
+      });
+    }
+    if (onStashFile || onBatchStash) {
+      primaryGroup.push({
+        id: "stash-file",
+        label: "仅储藏此文件…",
+        icon: "archive",
+        disabledReason: row.unmerged
+          ? "冲突文件无法单独储藏，请先解决冲突"
+          : shownDisabled
+            ? BUSY_REASON
+            : undefined,
+        run: () => {
+          if (row.unmerged || !canWrite()) return;
+          if (onStashFile) onStashFile(row.path);
+          else onBatchStash?.([row.path]);
+        },
+      });
+    }
+    const secondaryGroup: ContextMenuEntry[] = [
+      {
+        id: "copy-path",
+        label: "复制相对路径",
+        icon: "copy",
+        run: () => {
+          if (onBatchCopyPaths) onBatchCopyPaths([row.path]);
+          else void navigator.clipboard?.writeText(row.path);
+        },
+      },
+    ];
+    rowMenu = {
+      x: point.x,
+      y: point.y,
+      entries: joinMenuGroups(primaryGroup, secondaryGroup),
+      label: `${splitPath(row.path).name} 的操作`,
+    };
+  }
+
+  function startFileDrag(event: DragEvent, row: FileRow) {
+    if (row.unmerged) {
+      event.preventDefault();
+      dragState = null;
+      dropTargetSide = null;
+      toasts.info("存在未解决冲突的文件不可通过拖拽暂存，请先解决冲突", { dedupeKey: "file-list-dnd-conflict" });
+      return;
+    }
+    if (!canStage()) {
+      event.preventDefault();
+      dragState = null;
+      dropTargetSide = null;
+      return;
+    }
+    let paths: string[];
+    let excludedConflicts = 0;
+    if (multi && isSelected(row)) {
+      const unique = new Set<string>();
+      for (const member of multiRows) {
+        if (member.unmerged) {
+          excludedConflicts += 1;
+          continue;
+        }
+        if (member.side === row.side) unique.add(member.path);
+      }
+      paths = [...unique];
+      if (paths.length === 0) {
+        event.preventDefault();
+        dragState = null;
+        dropTargetSide = null;
+        toasts.info("存在未解决冲突的文件不可通过拖拽暂存，请先解决冲突", { dedupeKey: "file-list-dnd-conflict" });
+        return;
+      }
+    } else {
+      paths = [row.path];
+    }
+    dragState = { fromSide: row.side, paths, excludedConflicts };
+    dropTargetSide = null;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData("application/x-twiglane-files", JSON.stringify(dragState));
+        event.dataTransfer.setData("text/plain", paths.join("\n"));
+      } catch {
+        // 某些测试环境只提供只读 dataTransfer。
+      }
+    }
+  }
+
+  function endFileDrag() {
+    dragState = null;
+    dropTargetSide = null;
+  }
+
+  function isValidDropSide(targetSide: SectionSide): boolean {
+    return dragState !== null && targetSide !== "conflicted" && targetSide !== dragState.fromSide;
+  }
+
+  function onSectionDragOver(event: DragEvent, targetSide: SectionSide) {
+    if (!dragState) return;
+    event.preventDefault();
+    dropTargetSide = targetSide;
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = isValidDropSide(targetSide) ? "move" : "none";
+    }
+  }
+
+  function onSectionDrop(event: DragEvent, targetSide: SectionSide) {
+    event.preventDefault();
+    const activeDrag = dragState;
+    dragState = null;
+    dropTargetSide = null;
+    if (!activeDrag) return;
+    if (targetSide === "conflicted") {
+      toasts.info("冲突分组不可作为拖放目标，请先解决冲突", { dedupeKey: "file-list-dnd-invalid" });
+      return;
+    }
+    if (targetSide === activeDrag.fromSide) return;
+    if (!canStage()) return;
+    if (activeDrag.excludedConflicts > 0) {
+      toasts.info(`拖拽操作已自动排除 ${activeDrag.excludedConflicts} 个冲突文件`, {
+        dedupeKey: "file-list-dnd-conflict-exclude",
+      });
+    }
+    if (targetSide === "staged") {
+      if (activeDrag.paths.length > 1) {
+        if (onBatchStage) onBatchStage(activeDrag.paths);
+        else if (onStageAll) onStageAll(activeDrag.paths);
+        else for (const path of activeDrag.paths) onStage(path);
+      } else if (activeDrag.paths[0]) {
+        onStage(activeDrag.paths[0]);
+      }
+      return;
+    }
+    if (activeDrag.paths.length > 1) {
+      if (onBatchUnstage) onBatchUnstage(activeDrag.paths);
+      else if (onUnstageAll) onUnstageAll(activeDrag.paths);
+      else for (const path of activeDrag.paths) onUnstage(path);
+    } else if (activeDrag.paths[0]) {
+      onUnstage(activeDrag.paths[0]);
+    }
+  }
+
   function onKey(event: KeyboardEvent) {
     if (event.target instanceof Element && event.target.closest("button")) return;
     const activeDirIndex = focusedDirKey !== null ? dirIndexOf(focusedDirKey) : -1;
@@ -1071,11 +1261,11 @@
         openDirContextMenu(activeDirItem, rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
         return;
       }
-      if (current >= 0 && onContextMenu) {
+      if (current >= 0) {
         event.preventDefault();
         const element = list?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
         const rect = element?.getBoundingClientRect();
-        onContextMenu(rows[current], rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
+        openFileContextMenu(rows[current], rect ? { x: rect.left + 24, y: rect.bottom - 4 } : { x: 120, y: 120 });
         return;
       }
     }
@@ -1278,49 +1468,6 @@
     ><Icon name="folder" size={14} /></button>
   </div>
 </div>
-{#if hasAnyDirs}
-  <div class="file-tree-bar" role="group" aria-label="目录展开控制" data-tree-controls>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm"
-      aria-label="全部展开"
-      title={filtering ? "筛选期间已自动展开匹配目录" : "展开全部目录"}
-      disabled={filtering || allDirsExpanded}
-      onclick={expandAllDirs}
-    >
-      <Icon name="chevron-down" size={12} /><span>全部展开</span>
-    </button>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm"
-      aria-label="全部折叠"
-      title={filtering ? "筛选期间保持匹配目录展开" : "折叠全部目录"}
-      disabled={filtering || allDirsCollapsed}
-      onclick={collapseAllDirs}
-    >
-      <Icon name="chevron-right" size={12} /><span>全部折叠</span>
-    </button>
-  </div>
-{/if}
-{#if statusFilter !== "all"}
-  <div class="status-filter-bar" role="status">
-    <span class="status-filter-chip">
-      <Icon name="filter" size={12} />
-      <span>状态：{STATUS_FILTER_LABEL[statusFilter]}</span>
-      <span class="status-filter-count">{matchedRows.length}/{total}</span>
-    </span>
-    <span class="spacer"></span>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm status-filter-clear"
-      aria-label="清除状态筛选"
-      onclick={() => (statusFilter = "all")}
-    >
-      <Icon name="x" size={12} />
-      <span>清除</span>
-    </button>
-  </div>
-{/if}
 {#if pendingSubmodules.length > 0 && onSubmoduleUpdate}
   <div class="submodule-bar" role="region" aria-label="子模块" data-submodule-bar>
     <div class="submodule-bar-head">
@@ -1358,36 +1505,88 @@
     {/each}
   </div>
 {/if}
-{#if total > 0}
-  <div class="file-stage-bar" data-stage-bar data-stage-queue={frozen ? "busy" : undefined}>
-    <button
-      type="button"
-      role="checkbox"
-      class="file-stage-toggle"
-      data-stage-all
-      aria-checked={stageAllAriaChecked}
-      aria-label={stageAllLabel}
-      disabled={shownStageDisabled || stageScope.scopeTotal === 0}
-      title={stageAllTitle}
-      onclick={toggleStageAll}
-    >
-      <span
-        class="file-check"
-        class:checked={stageScope.state === "checked"}
-        class:indeterminate={stageScope.state === "indeterminate"}
-        aria-hidden="true"
+<!-- 第二层精简控制区：全选暂存、计数摘要、激活状态筛选与目录树展开/折叠收口到单行，多选时原位切换为批量操作条。 -->
+{#if total > 0 || statusFilter !== "all"}
+  <div
+    class="file-stage-bar"
+    class:is-hidden={multi}
+    hidden={multi}
+    aria-hidden={multi ? "true" : undefined}
+    data-stage-bar
+    data-stage-queue={frozen ? "busy" : undefined}
+  >
+    {#if total > 0}
+      <button
+        type="button"
+        role="checkbox"
+        class="file-stage-toggle"
+        data-stage-all
+        aria-checked={stageAllAriaChecked}
+        aria-label={stageAllLabel}
+        disabled={shownStageDisabled || stageScope.scopeTotal === 0}
+        title={stageAllTitle}
+        onclick={toggleStageAll}
       >
-        {#if stageScope.state === "checked"}
-          <Icon name="check" size={11} />
-        {:else if stageScope.state === "indeterminate"}
-          <Icon name="minus" size={11} />
-        {/if}
+        <span
+          class="file-check"
+          class:checked={stageScope.state === "checked"}
+          class:indeterminate={stageScope.state === "indeterminate"}
+          aria-hidden="true"
+        >
+          {#if stageScope.state === "checked"}
+            <Icon name="check" size={11} />
+          {:else if stageScope.state === "indeterminate"}
+            <Icon name="minus" size={11} />
+          {/if}
+        </span>
+        <span class="file-stage-label">{filtering ? "筛选内全选" : "全选暂存"}</span>
+      </button>
+    {/if}
+    {#if statusFilter !== "all"}
+      <span class="status-filter-pill" role="status">
+        <span class="status-filter-chip" title={`按状态筛选：${STATUS_FILTER_LABEL[statusFilter]}（${matchedRows.length}/${total}）`}>
+          <span>状态：{STATUS_FILTER_LABEL[statusFilter]}</span>
+        </span>
+        <button
+          type="button"
+          class="status-filter-clear-btn"
+          aria-label="清除状态筛选"
+          title="清除状态筛选"
+          onclick={() => (statusFilter = "all")}
+        >
+          <Icon name="x" size={11} />
+        </button>
       </span>
-      <span class="file-stage-label">{filtering ? "筛选内全选" : "全选暂存"}</span>
-    </button>
+    {/if}
     <span class="spacer"></span>
-    <span class="file-stage-keys" data-stage-keys title="焦点在改动列表时，按空格暂存或取消暂存当前文件"><Kbd keys="Space" /><span>暂存 / 取消</span></span>
-    <span class="file-stage-summary" title={stageSummaryTitle}>{stageBarSummary}</span>
+    {#if total > 0}
+      <span class="file-stage-keys" data-stage-keys title="焦点在改动列表时，按空格暂存或取消暂存当前文件"><Kbd keys="Space" /></span>
+      <span class="file-stage-summary" title={stageSummaryTitle}>{stageBarSummary}</span>
+    {/if}
+    {#if hasAnyDirs}
+      <div class="file-tree-controls" role="group" aria-label="目录展开控制" data-tree-controls>
+        <button
+          type="button"
+          class="icon-btn xs"
+          aria-label="全部展开"
+          title={filtering ? "筛选期间已自动展开匹配目录" : "展开全部目录"}
+          disabled={filtering || allDirsExpanded}
+          onclick={expandAllDirs}
+        >
+          <Icon name="chevron-down" size={12} />
+        </button>
+        <button
+          type="button"
+          class="icon-btn xs"
+          aria-label="全部折叠"
+          title={filtering ? "筛选期间保持匹配目录展开" : "折叠全部目录"}
+          disabled={filtering || allDirsCollapsed}
+          onclick={collapseAllDirs}
+        >
+          <Icon name="chevron-right" size={12} />
+        </button>
+      </div>
+    {/if}
   </div>
 {/if}
 {#if multi}
@@ -1462,17 +1661,17 @@
           class="btn btn-ghost btn-sm"
           data-batch-stash
           disabled={shownDisabled || multiTargets.conflicts > 0}
-          aria-label="仅临时保存所选文件"
+          aria-label="仅储藏所选文件…"
           title={shownDisabled
             ? BUSY_REASON
             : multiTargets.conflicts > 0
               ? "所选文件包含冲突，无法局部临时保存"
-              : `仅临时保存选中的 ${multiPaths.length} 个文件`}
+              : `仅储藏选中的 ${multiPaths.length} 个文件`}
           onclick={() => {
             if (multiTargets.conflicts === 0 && canWrite()) onBatchStash?.(multiPaths);
           }}
         >
-          <Icon name="archive" size={12} /><span>临时保存所选</span>
+          <Icon name="archive" size={12} /><span>仅储藏所选…</span>
         </button>
       {/if}
       {#if onBatchExportPatch && multiPaths.length > 0}
@@ -1500,6 +1699,29 @@
         <Icon name="copy" size={12} /><span>复制路径</span>
       </button>
     </div>
+  </div>
+{/if}
+{#if dragState}
+  {@const targetSide = dragState.fromSide === "unstaged" ? "staged" : "unstaged"}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="file-drop-zone"
+    class:active={dropTargetSide === targetSide}
+    data-drop-zone={targetSide}
+    role="region"
+    aria-label={targetSide === "staged" ? "拖放到此处暂存文件" : "拖放到此处取消暂存文件"}
+    ondragover={(event) => onSectionDragOver(event, targetSide)}
+    ondragleave={() => {
+      if (dropTargetSide === targetSide) dropTargetSide = null;
+    }}
+    ondrop={(event) => onSectionDrop(event, targetSide)}
+  >
+    <Icon name={targetSide === "staged" ? "plus" : "minus"} size={13} />
+    <span>
+      {targetSide === "staged"
+        ? `松开以暂存 ${dragState.paths.length} 个文件`
+        : `松开以取消暂存 ${dragState.paths.length} 个文件`}
+    </span>
   </div>
 {/if}
 <div
@@ -1557,12 +1779,18 @@
         {#if item.kind === "header"}
           <!-- 分区之间一条细线：冲突/未暂存/已暂存三段在同一个列表里滚动，靠线而不是靠更多留白分区。
                第一条上面就是搜索框，不画线。 -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="file-group"
             class:first={range.start + index === 0}
             class:collapsed={item.collapsed}
+            class:drop-target-active={dragState !== null && dropTargetSide === item.side && isValidDropSide(item.side)}
+            class:drop-target-invalid={dragState !== null && dropTargetSide === item.side && !isValidDropSide(item.side)}
+            data-section-side={item.side}
             role="presentation"
             style={`top:${top}px;height:${ROW_HEIGHT}px`}
+            ondragover={(event) => onSectionDragOver(event, item.side)}
+            ondrop={(event) => onSectionDrop(event, item.side)}
           >
             <button
               type="button"
@@ -1612,12 +1840,16 @@
           <div
             class="file-dir"
             class:focused={dirFocused}
+            class:drop-target-active={dragState !== null && dropTargetSide === item.side && isValidDropSide(item.side)}
             role="presentation"
+            data-section-side={item.side}
             data-dir-key={item.key}
             data-dir-path={item.directory}
             data-depth={item.depth}
             data-dir-focused={dirFocused ? "true" : undefined}
             style={`top:${top}px;height:${ROW_HEIGHT}px${viewMode === "tree" && item.depth > 0 ? `;padding-left:${8 + item.depth * 12}px` : ""}`}
+            ondragover={(event) => onSectionDragOver(event, item.side)}
+            ondrop={(event) => onSectionDrop(event, item.side)}
             oncontextmenu={(event) => {
               event.preventDefault();
               openDirContextMenu(item, { x: event.clientX, y: event.clientY });
@@ -1670,27 +1902,37 @@
           {@const parts = splitPath(row.path)}
           {@const checked = rowChecked(row)}
           {@const queued = optimisticSide(row.path) !== undefined}
+          {@const rowSection: SectionSide = row.unmerged ? "conflicted" : row.side}
+          {@const rowDragging = dragState !== null && dragState.fromSide === row.side && dragState.paths.includes(row.path)}
           <div
             class="file-row"
+            class:is-dragging={rowDragging}
+            class:drop-target-active={dragState !== null && dropTargetSide === rowSection && isValidDropSide(rowSection)}
             role="option"
+            data-section-side={rowSection}
             data-stage-pending={queued ? "" : undefined}
+            data-drag-blocked={row.unmerged ? "conflict" : undefined}
             data-depth={viewMode === "tree" ? item.depth : undefined}
             aria-label={row.path}
             style={`top:${top + ROW_GAP / 2}px;height:${ROW_HEIGHT - ROW_GAP}px${viewMode === "tree" && item.depth > 0 ? `;padding-left:${8 + item.depth * 12}px` : ""}`}
             aria-selected={isSelected(row)}
             data-member={multi && isSelected(row) && !isFocus(row) ? "" : undefined}
             tabindex="-1"
+            draggable={!shownStageDisabled}
             title={row.originalPath ? `${row.originalPath} → ${row.path}` : row.path}
+            ondragstart={(event) => startFileDrag(event, row)}
+            ondragend={endFileDrag}
+            ondragover={(event) => onSectionDragOver(event, rowSection)}
+            ondrop={(event) => onSectionDrop(event, rowSection)}
             onclick={(event) => clickRow(event, row)}
             ondblclick={(event) => {
               if (!event.shiftKey && !event.ctrlKey && !event.metaKey) toggle(row);
             }}
             oncontextmenu={(event) => {
-              if (!onContextMenu) return;
               event.preventDefault();
               // 右键已选文件作用于全部选中，右键别的文件变为单选它。
               if (!(multi && isSelected(row))) single(row);
-              onContextMenu(row, { x: event.clientX, y: event.clientY });
+              openFileContextMenu(row, { x: event.clientX, y: event.clientY });
             }}
             onkeydown={(event) => {
               if (event.key === "Enter") {
@@ -1822,6 +2064,9 @@
 {#if dirMenu}
   <ContextMenu request={dirMenu} onClose={() => (dirMenu = null)} />
 {/if}
+{#if rowMenu}
+  <ContextMenu request={rowMenu} onClose={() => (rowMenu = null)} />
+{/if}
 
 <style>
   .status-filter-anchor {
@@ -1873,15 +2118,19 @@
     color: var(--fg);
   }
 
-  .status-filter-bar {
-    display: flex;
+  .status-filter-pill {
+    display: inline-flex;
     align-items: center;
-    gap: var(--space-6);
-    padding: var(--space-4) var(--space-12);
-    background: var(--surface-2);
-    border-bottom: 1px solid var(--border);
+    gap: var(--space-2);
+    max-width: 140px;
+    padding: 0 var(--space-2) 0 var(--space-6);
+    height: var(--control-h-20);
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-text);
     font-size: var(--text-xs);
-    color: var(--fg-muted);
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   .status-filter-chip {
@@ -1891,28 +2140,108 @@
     color: var(--accent-text);
     font-weight: var(--weight-medium);
     min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .status-filter-count {
-    color: var(--fg-subtle);
-    font-variant-numeric: tabular-nums;
+  .status-filter-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    flex: none;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    transition: var(--transition-colors);
   }
 
-  .status-filter-clear {
-    height: var(--control-height-xs);
-    padding: 0 var(--space-6);
-    font-size: var(--text-xs);
+  .status-filter-clear-btn:hover {
+    background: var(--hover);
+  }
+
+  .status-filter-clear-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
   }
 
   .file-stage-bar {
     display: flex;
     align-items: center;
     gap: var(--space-6);
-    padding: var(--space-4) var(--space-12) var(--space-4) var(--space-16);
+    padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12);
     border-bottom: 1px solid var(--border);
     font-size: var(--text-xs);
     color: var(--fg-muted);
     flex: none;
+    min-width: 0;
+    container-type: inline-size;
+    container-name: file-stage-bar;
+  }
+
+  .file-stage-bar.is-hidden {
+    display: none;
+  }
+
+  .file-tree-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex: none;
+  }
+
+  .file-tree-controls .icon-btn.xs {
+    width: var(--control-h-20);
+    height: var(--control-h-20);
+    padding: 0;
+  }
+
+  .file-drop-zone {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-6);
+    margin: var(--space-4) var(--space-8);
+    padding: var(--space-6) var(--space-8);
+    border: 1px dashed var(--accent);
+    border-radius: var(--radius-sm);
+    background: var(--accent-softer);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    flex: none;
+    transition: var(--transition-colors);
+  }
+
+  .file-drop-zone.active {
+    background: var(--accent-soft);
+    border-style: solid;
+  }
+
+  .file-group.drop-target-active,
+  .file-dir.drop-target-active,
+  .file-row.drop-target-active {
+    background: var(--accent-softer);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .file-group.drop-target-invalid {
+    background: var(--danger-soft);
+    box-shadow: inset 2px 0 0 var(--danger);
+  }
+
+  .file-row.is-dragging {
+    opacity: 0.45;
+  }
+
+  @container file-stage-bar (max-width: 260px) {
+    .file-stage-keys {
+      display: none;
+    }
   }
 
   .file-stage-toggle {
@@ -2077,23 +2406,6 @@
   .file-group-toggle:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
-  }
-
-  .file-tree-bar {
-    display: flex;
-    align-items: center;
-    gap: var(--space-4);
-    padding: var(--space-2) var(--space-12);
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
-    flex: none;
-  }
-
-  .file-tree-bar .btn {
-    height: var(--control-height-xs);
-    padding: 0 var(--space-6);
-    font-size: var(--text-xs);
-    gap: var(--space-4);
   }
 
   .file-dir.focused {

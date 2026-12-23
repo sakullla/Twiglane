@@ -587,8 +587,8 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
 
-    const textarea = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea(), { target: { value: "重做工作台外壳" } });
+    const summaryInput = () => document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summaryInput(), { target: { value: "重做工作台外壳" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
 
     const inline = await waitFor(() => {
@@ -603,13 +603,13 @@ describe("主工作台", () => {
       expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("提交钩子拒绝了这次提交"),
     );
     // 失败不吞掉输入：说明还在，按钮仍然可用（暂存也还在）。
-    expect(textarea().value).toBe("重做工作台外壳");
+    expect(summaryInput().value).toBe("重做工作台外壳");
     const localButton = screen.getByRole("button", { name: "提交到本地" });
     expect(localButton.hasAttribute("disabled")).toBe(false);
     expect(document.querySelector("[data-commit-blocker]"), "有失败原因时不再显示「草稿自动保存」").toBeNull();
 
     // 说明一改，上一次的原因就不再对应现在这条说明。
-    await fireEvent.input(textarea(), { target: { value: "重做工作台外壳，补一句" } });
+    await fireEvent.input(summaryInput(), { target: { value: "重做工作台外壳，补一句" } });
     expect(document.querySelector("[data-commit-error]")).toBeNull();
 
     // 第二条提交路径（提交并推送的「先完成本地提交」阶段）给出同一份就地原因。
@@ -636,7 +636,7 @@ describe("主工作台", () => {
       expect(mocks.commitChanges).toHaveBeenCalledTimes(2);
       expect(mocks.commitChanges).toHaveBeenLastCalledWith(repoPath, "重做工作台外壳，补一句", 4, expect.any(Number));
       expect(document.querySelector(".toast.ok .toast-message")?.textContent).toBe("已提交 abcdef1");
-      expect(textarea().value).toBe("");
+      expect(summaryInput().value).toBe("");
       expect(document.querySelectorAll(".file-list .file-row")).toHaveLength(0);
       expect(document.querySelector("[data-commit-blocker]")?.textContent?.trim()).toBe("先暂存要提交的文件");
     });
@@ -740,8 +740,8 @@ describe("主工作台", () => {
     renderApp();
     await openRepo();
 
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "重做工作台外壳" } });
+    const summaryInput = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summaryInput, { target: { value: "重做工作台外壳" } });
     await press("Enter");
     await waitFor(() => expect(mocks.commitChanges).toHaveBeenCalledTimes(1));
     expect(mocks.commitChanges.mock.calls[0][0]).toBe(repoPath);
@@ -1911,7 +1911,7 @@ describe("上一个、下一个文件（R20）", () => {
     await press("f");
     const input = document.getElementById("file-search") as HTMLInputElement;
     expect(document.activeElement).toBe(input);
-    const message = document.querySelector("textarea") as HTMLTextAreaElement;
+    const message = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     message.focus();
     message.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
     await tick();
@@ -1994,7 +1994,7 @@ describe("上一个、下一个文件（R20）", () => {
     await altKey("ArrowUp");
     expect(scroller().scrollTop).toBe(0);
 
-    const message = document.querySelector("textarea") as HTMLTextAreaElement;
+    const message = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     message.focus();
     await altKey("ArrowDown", message);
     expect(scroller().scrollTop).toBe(0);
@@ -2994,7 +2994,7 @@ describe("改动视图的按行暂存（R6）", () => {
     });
     renderApp();
     await openRepo();
-    const composer = () => document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    const composer = () => document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     await fireEvent.input(composer(), { target: { value: "保留的说明" } });
     await fireEvent.click(await screen.findByRole("button", { name: "选择行" }));
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-line-pick]")!);

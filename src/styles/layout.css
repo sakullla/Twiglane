@@ -79,7 +79,7 @@
 .titlebar-settings { color: var(--fg-muted); }
 /* 上游未关联只在分支上给状态提示，不加常驻按钮（R2） */
 .branch-sync-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--info-text); box-shadow: 0 0 0 2px var(--surface); }
-.branch-hint { display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); font-weight: var(--weight-medium); flex: none; }
+.branch-hint { display: inline-block; height: var(--control-pill-sm); line-height: var(--control-pill-sm); vertical-align: middle; padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; flex: none; }
 /* 同步组：无框轻盈纯图标操作组（获取 / 拉取 / 推送 / ▾），有待同步提交时自然延展为单箭头+计数微胶囊 */
 .sync-group { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; min-width: 0; }
 .sync-group .sync-more-anchor { display: inline-flex; align-items: center; }
@@ -288,7 +288,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
 .project-chip.problem .select-menu-dot { background: var(--danger); }
 /* 项目外 / 名单待处理：标题栏标签上的可见状态字。项目名可以省略，这枚短标签在宽屏不换行、窄屏安全省略；
    颜色只是冗余线索，文字本身已经说明关系（R2、R6）。 */
-.project-chip-tag { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; height: var(--control-pill-sm); padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--info-soft); color: var(--info-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); line-height: 1; white-space: nowrap; }
+.project-chip-tag { flex: 0 1 auto; min-width: 0; display: inline-block; height: var(--control-pill-sm); line-height: var(--control-pill-sm); vertical-align: middle; padding: 0 var(--space-6); border-radius: var(--radius-pill); background: var(--info-soft); color: var(--info-text); font-size: var(--text-xs); font-weight: var(--weight-semibold); white-space: nowrap; }
 .project-chip-tag[data-project-scope-tag="broken"] { background: var(--danger-soft); color: var(--danger-text); }
 .titlebar .project-chip + .repo-switch { position: relative; margin-left: var(--space-12); }
 .titlebar .project-chip + .repo-switch::before { content: "/"; position: absolute; left: calc(var(--space-12) * -1 + 1px); color: var(--border-strong); font-size: var(--text-md); font-weight: var(--weight-normal); pointer-events: none; }
@@ -379,7 +379,7 @@ button.welcome-diagnostic:hover { background: color-mix(in srgb, var(--danger) 1
   .titlebar .repo-switch + .branch-pill::before { left: calc(var(--space-8) * -1); }
   .repo-switch { max-width: 120px; flex: 0 1 auto; min-width: 0; gap: var(--space-6); }
   .branch-pill { max-width: 128px; flex: 0 1 auto; min-width: 0; padding: 0 var(--space-6); gap: var(--space-4); }
-  .branch-hint { max-width: 68px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .branch-hint { flex: 0 1 auto; min-width: 0; max-width: 68px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sync-btn { padding: 0 var(--space-4); gap: var(--space-2); }
   .sync-more-btn { padding: 0 var(--space-4); }
   /* 窄窗口 4 入口切换为 2×2 网格，3 入口仍保持三列：每列放得下图标与两行文案。改成行式卡片只收高度，

@@ -131,7 +131,15 @@ describe("主题与无障碍契约", () => {
     expect(media960).toMatch(/\.repo-switch\s*\{[^}]*max-width:/);
     expect(media960).toMatch(/\.branch-pill\s*\{[^}]*max-width:/);
     expect(media960).toMatch(/\.project-chip \.select-menu-trigger\s*\{[^}]*max-width:/);
-    expect(media960).toMatch(/\.branch-hint\s*\{[^}]*text-overflow:\s*ellipsis/);
+    // .branch-hint 与 .project-chip-tag 为单文本行内块，确保窄屏 text-overflow: ellipsis 真正生效而非 flex 硬裁切
+    for (const selector of [".branch-hint", ".project-chip-tag"]) {
+      const baseRule = rule(layout, selector);
+      expect(baseRule, selector).toMatch(/display:\s*inline-block/);
+      expect(baseRule, selector).toMatch(/line-height:\s*var\(--control-pill-sm\)/);
+      expect(baseRule, selector).toMatch(/vertical-align:\s*middle/);
+    }
+    expect(media960).toMatch(/\.project-chip-tag\s*\{[^}]*max-width:[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/);
+    expect(media960).toMatch(/\.branch-hint\s*\{[^}]*flex:\s*0 1 auto[^}]*min-width:\s*0[^}]*max-width:[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/);
     // 状态栏右侧终端/刷新入口永不收缩，中段可变项受 max-width 约束
     expect(layout).toMatch(/\.statusbar \.sb-terminal,\s*\.statusbar \.sb-activity,\s*\.statusbar \.sb-refresh\s*\{[^}]*flex:\s*none/);
     expect(media960).toMatch(/\.statusbar \.sb-connection\s*\{[^}]*max-width:/);

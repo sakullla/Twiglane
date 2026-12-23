@@ -322,6 +322,7 @@ fn main() {
             "set_keybindings",
             "set_diff_algorithm",
             "set_repo_autolinks",
+            "set_experimental_workbench",
             "stash_count",
             "stash_restore_file_preview",
             "stash_restore_file",

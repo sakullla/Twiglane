@@ -260,8 +260,8 @@ describe("重新验证与同步的原地反馈", () => {
     expect(screen.queryByRole("button", { name: "标记 src/App.svelte 已审阅" })).toBeNull();
     expect(screen.queryByLabelText(/已审阅 \d+ 个/)).toBeNull();
 
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "只提交真实暂存内容" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "只提交真实暂存内容" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
 
     await waitFor(() =>
@@ -287,8 +287,8 @@ describe("重新验证与同步的原地反馈", () => {
     mocks.pushBranch.mockImplementation(() => new Promise((resolve) => (finishPush = resolve)));
     render(App);
     await openRepo();
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "提交并推送" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "提交并推送" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
 
     const row = await waitFor(() => {
@@ -302,7 +302,7 @@ describe("重新验证与同步的原地反馈", () => {
     // R16：推送失败只在提交区就地说明一处，不再额外弹出重复的错误通知。
     expect(document.querySelector(".toast.error"), "推送失败不重复弹出错误通知").toBeNull();
     expect(mocks.commitAndPush).toHaveBeenCalledTimes(1);
-    expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")?.value, "本地提交成功后草稿清空").toBe("");
+    expect(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")?.value, "本地提交成功后草稿清空").toBe("");
 
     const retry = screen.getByRole("button", { name: "重试推送" });
     const first = fireEvent.click(retry);
@@ -328,8 +328,8 @@ describe("重新验证与同步的原地反馈", () => {
     });
     render(App);
     await openRepo();
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "保留的提交说明" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "保留的提交说明" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
 
     const inline = await waitFor(() => {
@@ -340,7 +340,7 @@ describe("重新验证与同步的原地反馈", () => {
     expect(inline.textContent).toContain("本地提交失败");
     expect(inline.textContent).toContain("提交钩子拒绝了这次提交");
     expect(inline.textContent).toContain("草稿和已暂存内容都已保留");
-    expect(textarea.value, "失败后说明仍可编辑").toBe("保留的提交说明");
+    expect(summary.value, "失败后说明仍可编辑").toBe("保留的提交说明");
     expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("本地提交失败");
     expect(mocks.commitChanges).toHaveBeenCalledTimes(1);
     // 暂存范围没有因为失败被清掉，按钮仍可重试。

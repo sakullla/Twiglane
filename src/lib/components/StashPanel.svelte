@@ -1843,10 +1843,10 @@
     font-weight: var(--weight-medium);
   }
   .stash-preview-delta.add {
-    color: var(--add-text);
+    color: var(--add-fg);
   }
   .stash-preview-delta.del {
-    color: var(--del-text);
+    color: var(--del-fg);
   }
   .stash-preview-quick-actions {
     display: inline-flex;

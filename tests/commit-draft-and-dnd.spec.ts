@@ -315,6 +315,7 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
     expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")!.title).toContain("尚无提交");
 
     // 修订模式激活：展示修订模式横幅、目标摘要与退出入口，主按钮明确区分为「修订最近提交」
+    const onCommitPush = vi.fn();
     await view.rerender({
       branch: "feature/ux",
       scope: "提交到 feature/ux · 2 个已暂存文件",
@@ -324,6 +325,7 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
       onInput: view.onInput,
       onBlur: () => {},
       onCommit: view.onCommit,
+      onCommitPush,
       onScope: () => {},
       onAmend,
       onCancelAmend,
@@ -334,6 +336,45 @@ describe("CommitDraft 结构化摘要+正文与修订直达入口（R6）", () =
     expect(banner.textContent).toContain("修订模式");
     expect(banner.textContent).toContain("abc1234 原提交摘要");
     expect(document.querySelector(".composer-commit-label")?.textContent).toBe("修订最近提交");
+
+    // 修订模式下「提交并推送」必须禁用并说明不推送，点击不触发普通提交推送（R6 / R12）
+    const pushBtn = screen.getByRole("button", { name: "提交并推送" });
+    expect(pushBtn.getAttribute("aria-disabled")).toBe("true");
+    const pushTip = (pushBtn.getAttribute("aria-describedby") ?? "")
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+    expect(pushTip).toContain("修订模式只改写本地提交，不会推送");
+    await fireEvent.click(pushBtn);
+    expect(onCommitPush).not.toHaveBeenCalled();
+
+    // 暂存区为空时修订模式仍允许仅修改最近提交说明，且不显示空暂存阻塞提示
+    view.onCommit.mockClear();
+    await view.rerender({
+      branch: "feature/ux",
+      scope: "提交到 feature/ux · 0 个已暂存文件",
+      paths: [],
+      value: "fix: 仅修正提交说明",
+      disabled: false,
+      onInput: view.onInput,
+      onBlur: () => {},
+      onCommit: view.onCommit,
+      onCommitPush,
+      onScope: () => {},
+      onAmend,
+      onCancelAmend,
+      amending: true,
+      amendTargetSummary: "abc1234 原提交摘要",
+    });
+    expect(document.querySelector("[data-commit-blocker]")).toBeNull();
+    const amendCommitBtn = screen.getByRole("button", { name: "修订最近提交" });
+    expect(amendCommitBtn.hasAttribute("aria-disabled")).toBe(false);
+    await fireEvent.click(amendCommitBtn);
+    expect(view.onCommit).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "提交并推送" }).getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
+    expect(onCommitPush).not.toHaveBeenCalled();
+
     await fireEvent.click(document.querySelector("[data-exit-amend]")!);
     expect(onCancelAmend).toHaveBeenCalledTimes(1);
   });

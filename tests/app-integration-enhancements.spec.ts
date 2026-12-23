@@ -405,8 +405,10 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await waitFor(() => expect(mocks.api.startMerge).toHaveBeenCalledWith(LOCAL_REPO, "feature", null, "squash", 4, expect.any(Number)));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /合并分支|压缩合并/ })).toBeNull());
     await waitFor(() => {
-      const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea");
-      expect(textarea?.value).toContain("Squashed commit");
+      const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]");
+      const body = document.querySelector<HTMLTextAreaElement>(".composer [data-commit-body]");
+      expect(summary?.value).toContain("Squashed commit");
+      expect(body?.value).toContain("功能提交");
     });
   });
 
@@ -446,8 +448,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await openLocalRepo();
     // 草稿为空时自动载入模板
     await waitFor(() => {
-      const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea");
-      expect(textarea?.value).toBe("feat: 模板占位\n");
+      const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]");
+      expect(summary?.value).toBe("feat: 模板占位");
     });
 
     // 展开提交选项，勾选 --allow-empty 与 --no-verify
@@ -499,9 +501,9 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
 
     await openLocalRepo();
     await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    expect(textarea.value).toBe("用户正在写的草稿");
-    await fireEvent.focus(textarea);
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    expect(summary.value).toBe("用户正在写的草稿");
+    await fireEvent.focus(summary);
     expect(document.querySelector("[data-reload-template]")).toBeTruthy();
 
     // 未配置 commit.template 的仓库彻底隐藏「载入模板」按钮
@@ -516,7 +518,7 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     mocks.api.openRepository.mockResolvedValue(makeOpened(LOCAL_REPO, ""));
     await openLocalRepo();
     await waitFor(() => expect(mocks.api.commitTemplate).toHaveBeenCalledTimes(1));
-    await fireEvent.focus(document.querySelector<HTMLTextAreaElement>(".composer textarea")!);
+    await fireEvent.focus(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!);
     expect(document.querySelector("[data-reload-template]")).toBeNull();
   });
 
@@ -792,8 +794,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       },
     ]);
 
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "feat: fail" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "feat: fail" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
 
     // 抽屉仍关闭，但状态栏自动浮现活动日志按钮及失败计数 1
@@ -842,8 +844,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
       },
     ]);
 
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "feat: partial push fail" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "feat: partial push fail" } });
     await fireEvent.click(screen.getByRole("button", { name: "提交并推送" }));
 
     const toggle = await waitFor(() => {
@@ -1085,8 +1087,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     await waitFor(() => expect(mocks.api.historyPage).toHaveBeenCalled());
 
     // 聚焦提交说明框展开辅助条（未点开最近提交说明或 fixup!），直接点击「+ 共同作者」
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.focus(textarea);
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.focus(summary);
     const coAuthorBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>(".composer [data-coauthor-toggle]");
       expect(btn).toBeTruthy();
@@ -1105,7 +1107,8 @@ describe("T7 外壳总集成：R1–R12 核心链路", () => {
     expect(bobChip.getAttribute("title")).toContain("bob@example.com");
 
     await fireEvent.click(adaChip);
-    expect(textarea.value).toContain("Co-authored-by: Ada <ada@example.com>");
+    const body = document.querySelector<HTMLTextAreaElement>(".composer [data-commit-body]");
+    expect(body?.value).toContain("Co-authored-by: Ada <ada@example.com>");
   });
 
   it("R9（Finding #5）：改动视图选中已删除文件时，标题栏右键与 external.openEditor 均以仓库根目录（relativePath: null）打开", async () => {

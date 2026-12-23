@@ -495,7 +495,7 @@ describe("原生文件夹拖放", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
+    await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
       target: { value: "保留当前仓库的说明" },
     });
     await dragEvent("drop", ["C:/other"]);
@@ -508,13 +508,13 @@ describe("原生文件夹拖放", () => {
     mocks.saveDraft.mockRejectedValue({ code: "state_write", message: "无法保存草稿。" });
     render(App);
     await openRepo();
-    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
+    await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
       target: { value: "尚未保存的说明" },
     });
     await dragEvent("drop", ["C:/other"]);
     await waitFor(() => expect(screen.getAllByText("无法保存草稿。").length).toBeGreaterThan(0));
     expect(mocks.addRepository).not.toHaveBeenCalled();
-    expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")!.value).toBe("尚未保存的说明");
+    expect(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!.value).toBe("尚未保存的说明");
   });
 
   it("卸载后完成的原生拖放监听注册立即取消", async () => {
@@ -1726,7 +1726,7 @@ describe("应用外壳", () => {
     // 填好说明后两处一起恢复：不可用不是写死的。
     await fireEvent.keyDown(palette, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull());
-    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
+    await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
       target: { value: "补齐外壳断言" },
     });
     expect(localButton.hasAttribute("aria-disabled")).toBe(false);
@@ -1750,7 +1750,7 @@ describe("应用外壳", () => {
     });
     render(App);
     await openRepo();
-    await fireEvent.input(document.querySelector<HTMLTextAreaElement>(".composer textarea")!, {
+    await fireEvent.input(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!, {
       target: { value: "从历史视图提交并推送" },
     });
     const nav = () => document.querySelector<HTMLElement>('.workbench-view[data-active="true"] nav[aria-label="视图"]')!;
@@ -2443,7 +2443,7 @@ describe("应用外壳", () => {
     expect(seen, "同一次按键转交给列表，第一下就能移动选择").toEqual(["ArrowDown"]);
 
     // 已经有焦点的控件不被抢走；文本框里的方向键仍归光标。
-    const draft = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
+    const draft = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
     draft.focus();
     expect(arrow(draft).defaultPrevented).toBe(false);
     expect(document.activeElement).toBe(draft);
@@ -5011,8 +5011,8 @@ describe("任务范围的外部变化与进度隔离（T3）", () => {
     await within(taskView).findByRole("listbox", { name: "任务文件" });
 
     // 当前提交草稿：外部刷新与审阅失效都不能清掉它。
-    const textarea = document.querySelector<HTMLTextAreaElement>(".composer textarea")!;
-    await fireEvent.input(textarea, { target: { value: "保留的提交草稿" } });
+    const summary = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")!;
+    await fireEvent.input(summary, { target: { value: "保留的提交草稿" } });
 
     const viewedBox = (path: string) => within(taskView).getAllByRole("checkbox", { name: `已看 ${path}` })[0] as HTMLInputElement;
     for (const path of ["src/App.svelte", "src/new.ts"]) {
@@ -5030,7 +5030,7 @@ describe("任务范围的外部变化与进度隔离（T3）", () => {
     expect(viewedBox("src/new.ts").checked).toBe(true);
     expect(within(taskView).getByRole("alert").textContent).toContain("快照已变化");
     // 草稿、真实暂存范围与写入都没有被审阅失效波及。
-    expect(document.querySelector<HTMLTextAreaElement>(".composer textarea")?.value).toBe("保留的提交草稿");
+    expect(document.querySelector<HTMLInputElement>(".composer [data-commit-summary]")?.value).toBe("保留的提交草稿");
     expect(mocks.stageFiles).not.toHaveBeenCalled();
     expect(mocks.unstageFiles).not.toHaveBeenCalled();
     expect(mocks.commitChanges).not.toHaveBeenCalled();
@@ -5942,7 +5942,7 @@ describe("项目内跨仓阅读与提交草稿", () => {
     const list = document.querySelector<HTMLElement>(".file-list")!;
     const target = list.querySelector<HTMLElement>('.file-row[title="src/app.css"]')!;
     await fireEvent.click(target);
-    const input = document.querySelector<HTMLTextAreaElement>(".composer textarea") ?? screen.getByRole("textbox", { name: /提交说明/ });
+    const input = document.querySelector<HTMLInputElement>(".composer [data-commit-summary]") ?? screen.getByRole("textbox", { name: /提交说明/ });
     await fireEvent.input(input, { target: { value: "只属于 A 的提交说明" } });
     async function switchTo(name: string, path: string) {
       await fireEvent.click(titleBar().getByRole("button", { name: /当前仓库/ }));
@@ -5957,10 +5957,10 @@ describe("项目内跨仓阅读与提交草稿", () => {
     await press("1");
     await switchTo("other", other);
     expect(document.querySelector<HTMLButtonElement>('[data-navigate="back"]')?.disabled).toBe(true);
-    expect((document.querySelector(".composer textarea") as HTMLTextAreaElement)?.value ?? "").not.toContain("只属于 A");
+    expect((document.querySelector(".composer [data-commit-summary]") as HTMLInputElement)?.value ?? "").not.toContain("只属于 A");
     expect(mocks.saveDraft).toHaveBeenCalledWith(repoPath, "只属于 A 的提交说明");
     await switchTo("demo", repoPath);
-    await waitFor(() => expect((document.querySelector(".composer textarea") as HTMLTextAreaElement)?.value).toBe("只属于 A 的提交说明"));
+    await waitFor(() => expect((document.querySelector(".composer [data-commit-summary]") as HTMLInputElement)?.value).toBe("只属于 A 的提交说明"));
     expect(document.querySelector('.file-row[aria-selected="true"]')?.getAttribute("title")).toBe("src/app.css");
     expect(mocks.cancelReads.mock.invocationCallOrder.at(-1)).toBeLessThan(mocks.openRepository.mock.invocationCallOrder.at(-1)!);
   });

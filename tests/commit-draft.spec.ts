@@ -40,10 +40,12 @@ const LAYOUT_LIMIT = LAYOUT_PANEL - LAYOUT_CHROME - 300;
  */
 function mockLayout(panel = LAYOUT_PANEL) {
   vi.restoreAllMocks();
-  const textareaHeight = (element: HTMLElement) =>
-    Number.parseFloat(element.querySelector("textarea")?.style.height ?? "0");
+  const textareaHeight = (element: HTMLElement) => {
+    const area = element.querySelector<HTMLTextAreaElement>("textarea[data-commit-body]");
+    return area ? Number.parseFloat(area.style.height || "0") : 0;
+  };
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
-    if (this instanceof HTMLTextAreaElement) return Number.parseFloat(this.style.height);
+    if (this instanceof HTMLTextAreaElement) return Number.parseFloat(this.style.height || "0");
     return this.matches(".composer") ? LAYOUT_CHROME + textareaHeight(this) : 0;
   });
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
@@ -80,7 +82,8 @@ function renderDraft(extra: Record<string, unknown> = {}) {
   return { ...utils, onInput, onCommit };
 }
 
-const message = () => screen.getByRole("textbox", { name: "提交说明草稿" }) as HTMLTextAreaElement;
+const message = () => screen.getByRole("textbox", { name: "提交说明草稿" }) as HTMLInputElement;
+const body = () => document.querySelector<HTMLTextAreaElement>("[data-commit-body]");
 const handle = () => screen.getByRole("separator", { name: "调整提交说明高度" });
 
 afterEach(() => vi.restoreAllMocks());
@@ -88,12 +91,13 @@ afterEach(() => vi.restoreAllMocks());
 describe("提交区", () => {
   beforeEach(() => localStorage.clear());
 
-  it("只有一个说明框，输入原样回写；第一行为空时不能提交", async () => {
+  it("结构化摘要与按需正文无损互转；第一行为空时不能提交", async () => {
     const { onInput } = renderDraft({ value: "修复登录\n\n原因：令牌过期" });
-    expect(document.querySelectorAll(".composer textarea, .composer input")).toHaveLength(1);
-    expect(message().value).toBe("修复登录\n\n原因：令牌过期");
+    expect(document.querySelectorAll(".composer [data-commit-summary], .composer [data-commit-body]")).toHaveLength(2);
+    expect(message().value).toBe("修复登录");
+    expect(body()?.value).toBe("原因：令牌过期");
     await fireEvent.input(message(), { target: { value: "修复登录跳转" } });
-    expect(onInput).toHaveBeenLastCalledWith("修复登录跳转");
+    expect(onInput).toHaveBeenLastCalledWith("修复登录跳转\n\n原因：令牌过期");
     expect(hasCommitSummary("修复登录\n\n正文")).toBe(true);
     expect(hasCommitSummary("\n\n只有正文")).toBe(false);
     document.body.innerHTML = "";
@@ -112,37 +116,38 @@ describe("提交区", () => {
     expect(document.querySelector(".composer-count")?.className).toContain("over");
   });
 
-  it("说明框静止且为空时只占一行，聚焦后展开到记住的高度，有内容时保持展开", async () => {
+  it("正文静止且为空时默认收起仅保留单行摘要，展开后按记住的高度呈现，含正文时保持展开", async () => {
     localStorage.setItem("twiglane.commitMessageHeight", "240");
     const outside = document.createElement("button");
     document.body.append(outside);
     renderDraft();
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body(), "静止空草稿时不挂载正文框，把高度留给文件列表").toBeNull();
     expect(MESSAGE_HEIGHT_COMPACT).toBeLessThan(MESSAGE_HEIGHT_MIN);
 
-    await fireEvent.focus(message());
-    expect(message().style.height, "聚焦后展开到已保存高度").toBe("240px");
+    await fireEvent.click(document.querySelector("[data-body-toggle]")!);
+    expect(body()?.style.height, "展开正文后使用已保存高度").toBe("240px");
     await fireEvent.pointerDown(document.querySelector(".composer-scope")!);
-    expect(message().style.height, "点提交区内的按钮不改变布局，否则按钮会在按下时移位").toBe("240px");
+    expect(body()?.style.height, "点提交区内的按钮不改变布局，否则按钮会在按下时移位").toBe("240px");
     await fireEvent.pointerDown(outside);
-    expect(message().style.height, "点到提交区外才收起").toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body(), "点到提交区外才收起空正文").toBeNull();
 
-    await fireEvent.focus(message());
+    await fireEvent.click(document.querySelector("[data-body-toggle]")!);
+    expect(body()?.style.height).toBe("240px");
     await fireEvent.focusIn(outside);
-    expect(message().style.height, "键盘把焦点移走也收起").toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body(), "键盘把焦点移走也收起空正文").toBeNull();
     outside.remove();
 
     document.body.innerHTML = "";
-    renderDraft({ value: "草稿" });
-    expect(message().style.height, "有内容时不收起").toBe("240px");
+    renderDraft({ value: "草稿\n\n正文内容" });
+    expect(body()?.style.height, "有正文内容时不收起").toBe("240px");
   });
 
   it("空说明也能用键盘调高：分隔线聚焦时展开，否则调整看不见", async () => {
     renderDraft();
     await fireEvent.focus(handle());
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
     await fireEvent.keyDown(handle(), { key: "ArrowUp" });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 16}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 16}px`);
   });
 
   it("提交并推送的文字任何宽度都完整显示，不再收成图标", () => {
@@ -151,24 +156,24 @@ describe("提交区", () => {
     expect(document.querySelector(".composer-push-label")?.textContent).toBe("提交并推送");
   });
 
-  it("默认说明框够写几行，上沿分隔线可用键盘调高调低并记住", async () => {
-    renderDraft({ value: "草稿" });
+  it("默认正文框够写几行，上沿分隔线可用键盘调高调低并记住", async () => {
+    renderDraft({ value: "草稿\n\n正文" });
     expect(MESSAGE_HEIGHT_DEFAULT).toBeGreaterThanOrEqual(100);
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
     expect(handle().getAttribute("aria-valuenow")).toBe(String(MESSAGE_HEIGHT_DEFAULT));
     await fireEvent.keyDown(handle(), { key: "ArrowUp" });
     await fireEvent.keyDown(handle(), { key: "ArrowUp" });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 32}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 32}px`);
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_DEFAULT + 32));
     await fireEvent.keyDown(handle(), { key: "Home" });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
     await fireEvent.dblClick(handle());
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
 
     localStorage.setItem("twiglane.commitMessageHeight", "240");
     document.body.innerHTML = "";
-    renderDraft({ value: "草稿" });
-    expect(message().style.height).toBe("240px");
+    renderDraft({ value: "草稿\n\n正文" });
+    expect(body()?.style.height).toBe("240px");
   });
 
   it("收起态按下分隔线不跳变，拖动从显示高度起算，松手后结果保持可见并记住", async () => {
@@ -176,19 +181,19 @@ describe("提交区", () => {
     document.body.append(outside);
     renderDraft();
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
-    expect(message().style.height, "按下时分隔线不能和指针错开").toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body()?.style.height, "按下时分隔线不能和指针错开").toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
     await fireEvent.pointerMove(handle(), { clientY: 380, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     await fireEvent.pointerUp(handle(), { clientY: 380, pointerId: 1 });
-    expect(message().style.height, "松手不收回").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
+    expect(body()?.style.height, "松手不收回").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_COMPACT + 120));
 
     await fireEvent.pointerDown(document.querySelector(".composer-scope")!);
-    expect(message().style.height, "点提交区内部仍不收起").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
+    expect(body()?.style.height, "点提交区内部仍不收起").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     await fireEvent.pointerDown(outside);
-    expect(message().style.height, "离开提交区才收起").toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
-    await fireEvent.focus(message());
-    expect(message().style.height, "再次聚焦回到拖出来的高度").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
+    expect(body(), "离开提交区才收起空正文").toBeNull();
+    await fireEvent.click(document.querySelector("[data-body-toggle]")!);
+    expect(body()?.style.height, "再次展开回到拖出来的高度").toBe(`${MESSAGE_HEIGHT_COMPACT + 120}px`);
     outside.remove();
   });
 
@@ -198,7 +203,7 @@ describe("提交区", () => {
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY: 498, pointerId: 1 });
     await fireEvent.pointerUp(handle(), { clientY: 498, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body()).toBeNull();
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("240");
   });
 
@@ -207,9 +212,9 @@ describe("提交区", () => {
     renderDraft();
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY: 560, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
     await fireEvent.pointerUp(handle(), { clientY: 560, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+    expect(body()).toBeNull();
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("240");
   });
 
@@ -219,9 +224,9 @@ describe("提交区", () => {
     for (const clientY of [496, 490, 481]) {
       await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
       await fireEvent.pointerMove(handle(), { clientY, pointerId: 1 });
-      expect(message().style.height).toBe(`${MESSAGE_HEIGHT_COMPACT + 500 - clientY}px`);
+      expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_COMPACT + 500 - clientY}px`);
       await fireEvent.pointerUp(handle(), { clientY, pointerId: 1 });
-      expect(message().style.height, `上拖 ${500 - clientY}px`).toBe(`${MESSAGE_HEIGHT_COMPACT}px`);
+      expect(body(), `上拖 ${500 - clientY}px`).toBeNull();
       expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("240");
     }
   });
@@ -232,15 +237,15 @@ describe("提交区", () => {
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY, pointerId: 1 });
     await fireEvent.pointerUp(handle(), { clientY, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_MIN));
   });
 
   it("窗口收紧过的高度上拖动再拖回原位，不把收紧值写成偏好", async () => {
     mockLayout();
     localStorage.setItem("twiglane.commitMessageHeight", "500");
-    renderDraft({ value: "草稿" });
-    expect(message().style.height).toBe(`${LAYOUT_LIMIT}px`);
+    renderDraft({ value: "草稿\n\n正文" });
+    expect(body()?.style.height).toBe(`${LAYOUT_LIMIT}px`);
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY: 540, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY: 500, pointerId: 1 });
@@ -280,7 +285,7 @@ describe("提交区", () => {
     };
 
     it("同时观察提交区和父面板", () => {
-      renderDraft({ value: "草稿" });
+      renderDraft({ value: "草稿\n\n正文" });
       const section = document.querySelector(".composer")!;
       expect(observers).toHaveLength(1);
       expect(observers[0].targets).toEqual([section, section.parentElement]);
@@ -289,34 +294,57 @@ describe("提交区", () => {
     it("栏宽变窄、提交区变高时收紧说明框，不改写保存值", async () => {
       mockLayout();
       localStorage.setItem("twiglane.commitMessageHeight", "300");
-      renderDraft({ value: "草稿" });
-      expect(message().style.height).toBe("300px");
+      renderDraft({ value: "草稿\n\n正文" });
+      expect(body()?.style.height).toBe("300px");
       // 没有窗口 resize：按钮堆叠让提交区其余部分从 118 变成 200。
       vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
-        if (this instanceof HTMLTextAreaElement) return Number.parseFloat(this.style.height);
-        return this.matches(".composer") ? 200 + Number.parseFloat(this.querySelector("textarea")!.style.height) : 0;
+        if (this instanceof HTMLTextAreaElement) return Number.parseFloat(this.style.height || "0");
+        const area = this.querySelector<HTMLTextAreaElement>("textarea[data-commit-body]");
+        return this.matches(".composer") ? 200 + (area ? Number.parseFloat(area.style.height || "0") : 0) : 0;
       });
       await fire();
-      expect(message().style.height).toBe(`${LAYOUT_PANEL - 200 - 300}px`);
+      expect(body()?.style.height).toBe(`${LAYOUT_PANEL - 200 - 300}px`);
       expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("300");
     });
 
     it("隐藏的左栏不参与计算，显示回来后按当前空间恢复", async () => {
       mockLayout(420);
       localStorage.setItem("twiglane.commitMessageHeight", "90");
-      renderDraft({ value: "草稿" });
-      expect(message().style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
+      renderDraft({ value: "草稿\n\n正文" });
+      expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
       // 隐藏期间宽度为 0：量到的高度没有意义，不更新。
       vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(0);
       mockPanelHeight(LAYOUT_PANEL);
       await fire();
-      expect(message().style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
+      expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_MIN}px`);
       vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
         return this.querySelector(":scope > .composer") ? 340 : 0;
       });
       await fire();
-      expect(message().style.height).toBe("90px");
+      expect(body()?.style.height).toBe("90px");
       expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("90");
+    });
+
+    it("矮窗口正文收起态也能正确钳制高度：展开不越界跳变，键盘 End 不持久化越界值", async () => {
+      mockLayout(500);
+      localStorage.setItem("twiglane.commitMessageHeight", "240");
+      renderDraft();
+      expect(body()).toBeNull();
+      // 挂载时虽未渲染 textarea，fit() 已按真实 chrome 钳制到 82px 且不覆盖保存的 240
+      expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("240");
+      await fireEvent.click(document.querySelector("[data-body-toggle]")!);
+      expect(body()?.style.height, "展开正文立即落在该窗口上限 82px，不越界跳变").toBe("82px");
+      expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("240");
+
+      // 收起后从收起态用键盘 End 调高，持久化值也必须钳制在 82px
+      document.body.innerHTML = "";
+      mockLayout(500);
+      localStorage.setItem("twiglane.commitMessageHeight", "60");
+      renderDraft();
+      expect(body()).toBeNull();
+      await fireEvent.keyDown(handle(), { key: "End" });
+      expect(body()?.style.height).toBe("82px");
+      expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("82");
     });
   });
 
@@ -325,10 +353,10 @@ describe("提交区", () => {
     async function dragTo(target: number, startHeight: number) {
       await fireEvent.pointerDown(handle(), { button: 0, clientY: 600, pointerId: 1 });
       await fireEvent.pointerMove(handle(), { clientY: 600 - (target - startHeight), pointerId: 1 });
-      const before = message().style.height;
+      const before = body()!.style.height;
       await fireEvent.pointerUp(handle(), { clientY: 600 - (target - startHeight), pointerId: 1 });
       await tick();
-      expect(message().style.height, `拖到 ${target}`).toBe(before);
+      expect(body()!.style.height, `拖到 ${target}`).toBe(before);
       expect(`${localStorage.getItem("twiglane.commitMessageHeight")}px`).toBe(before);
       return before;
     }
@@ -341,14 +369,14 @@ describe("提交区", () => {
         expect(await dragTo(target, MESSAGE_HEIGHT_COMPACT)).toBe(`${target}px`);
       });
 
-      it(`有草稿时拖到 ${target}，松手值和保存值都不变`, async () => {
-        renderDraft({ value: "草稿" });
+      it(`有正文草稿时拖到 ${target}，松手值和保存值都不变`, async () => {
+        renderDraft({ value: "草稿\n\n正文" });
         expect(await dragTo(target, MESSAGE_HEIGHT_DEFAULT)).toBe(`${target}px`);
       });
     }
 
     it("拖过上限时停在上限，松手不回退", async () => {
-      renderDraft({ value: "草稿" });
+      renderDraft({ value: "草稿\n\n正文" });
       expect(await dragTo(LAYOUT_LIMIT + 200, MESSAGE_HEIGHT_DEFAULT)).toBe(`${LAYOUT_LIMIT}px`);
     });
 
@@ -363,7 +391,8 @@ describe("提交区", () => {
       localStorage.setItem("twiglane.commitMessageHeight", "60");
       renderDraft();
       await fireEvent.dblClick(handle());
-      expect(message().style.height).toBe("82px");
+      expect(body()?.style.height).toBe("82px");
+      expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe("82");
     });
   });
 
@@ -371,17 +400,17 @@ describe("提交区", () => {
     localStorage.setItem("twiglane.commitMessageHeight", "240");
     renderDraft();
     await fireEvent.dblClick(handle());
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT}px`);
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_DEFAULT));
   });
 
-  it("拖动上沿分隔线：向上拖拉高说明框，向下拖还给文件列表", async () => {
-    renderDraft({ value: "草稿" });
+  it("拖动上沿分隔线：向上拖拉高正文框，向下拖还给文件列表", async () => {
+    renderDraft({ value: "草稿\n\n正文" });
     await fireEvent.pointerDown(handle(), { button: 0, clientY: 500, pointerId: 1 });
     await fireEvent.pointerMove(handle(), { clientY: 380, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 120}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 120}px`);
     await fireEvent.pointerMove(handle(), { clientY: 540, pointerId: 1 });
-    expect(message().style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT - 40}px`);
+    expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT - 40}px`);
     await fireEvent.pointerUp(handle(), { clientY: 540, pointerId: 1 });
     expect(localStorage.getItem("twiglane.commitMessageHeight")).toBe(String(MESSAGE_HEIGHT_DEFAULT - 40));
   });

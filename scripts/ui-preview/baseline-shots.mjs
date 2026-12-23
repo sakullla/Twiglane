@@ -389,8 +389,8 @@ const FAILURE_STATES = [
     query: "commit=error",
     state: "本地提交失败：长原因展开换行读全，草稿与暂存保留",
     run: async (cdp, sessionId) => {
-      await openRepository(cdp, sessionId, "Boolean(document.querySelector('.composer textarea'))", "提交区");
-      await evaluate(cdp, sessionId, typeIntoArea(".composer textarea", "修复同步标记与提交失败说明"));
+      await openRepository(cdp, sessionId, "Boolean(document.querySelector('.composer [data-commit-summary]'))", "提交区");
+      await evaluate(cdp, sessionId, typeInto(".composer [data-commit-summary]", "修复同步标记与提交失败说明"));
       await waitFor(cdp, sessionId, "Boolean(document.querySelector('.composer-commit:not(:disabled)'))", "提交可用");
       await evaluate(cdp, sessionId, click(".composer-commit"));
       await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-commit-error]'))", "提交失败原因");
@@ -403,8 +403,8 @@ const FAILURE_STATES = [
     query: "commit=push",
     state: "本地提交成功、推送失败：两个阶段分开说明，长原因展开且只重试推送",
     run: async (cdp, sessionId) => {
-      await openRepository(cdp, sessionId, "Boolean(document.querySelector('.composer textarea'))", "提交区");
-      await evaluate(cdp, sessionId, typeIntoArea(".composer textarea", "修复同步标记与提交失败说明"));
+      await openRepository(cdp, sessionId, "Boolean(document.querySelector('.composer [data-commit-summary]'))", "提交区");
+      await evaluate(cdp, sessionId, typeInto(".composer [data-commit-summary]", "修复同步标记与提交失败说明"));
       await waitFor(cdp, sessionId, "Boolean(document.querySelector('.composer-push:not(:disabled)'))", "提交并推送可用");
       await evaluate(cdp, sessionId, click(".composer-push"));
       await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-push-error]'))", "推送失败原因");
@@ -869,8 +869,11 @@ async function main() {
           }
           if (wants("composer")) {
             await evaluate(cdp, sessionId, click('[data-view="changes"]'));
-            await waitFor(cdp, sessionId, "Boolean(document.querySelector('.composer textarea'))", "提交区");
-            await evaluate(cdp, sessionId, typeIntoArea(".composer textarea", "审阅任务范围并提交\n\n- 起点 main~2\n- 净差异只读，提交只按真实暂存范围"));
+            await waitFor(cdp, sessionId, "Boolean(document.querySelector('.composer [data-commit-summary]'))", "提交区");
+            await evaluate(cdp, sessionId, typeInto(".composer [data-commit-summary]", "审阅任务范围并提交"));
+            await evaluate(cdp, sessionId, click(".composer [data-body-toggle]"));
+            await waitFor(cdp, sessionId, "Boolean(document.querySelector('.composer [data-commit-body]'))", "提交正文框");
+            await evaluate(cdp, sessionId, typeIntoArea(".composer [data-commit-body]", "- 起点 main~2\n- 净差异只读，提交只按真实暂存范围"));
             await waitFor(cdp, sessionId, "Boolean(document.querySelector('[data-view-scope=changes] .file-row'))", "待提交文件");
             await shot("composer", "baseline", "真实暂存范围与提交草稿");
           }

@@ -297,16 +297,19 @@
   let committing = $derived(busy === "commit" || busy === "commit-push");
   let retryingPush = $derived(busy === "push");
   let allowEmpty = $derived(Boolean(activeOptions.allowEmpty));
-  let ready = $derived(hasCommitSummary(value) && (paths.length > 0 || allowEmpty) && !disabled);
+  let needsStagedFiles = $derived(paths.length === 0 && !allowEmpty && !amending);
+  let ready = $derived(hasCommitSummary(value) && (paths.length > 0 || allowEmpty || amending) && !disabled);
   let blocker = $derived(
-    paths.length === 0 && !allowEmpty ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
+    needsStagedFiles ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
   );
   /**
    * 提交按钮不可用的原因（R18）：按钮保持可聚焦并 aria-disabled，原因由提示浮层在悬停与聚焦时说明，
    * 点击不生效。写入在途时焦点也留在按钮上，不会掉到 body。
    */
   let commitReason = $derived(disabled ? BUSY_REASON : blocker);
-  let pushReason = $derived(commitReason || (onCommitPush ? "" : "这里只能提交到本地"));
+  let pushReason = $derived(
+    amending ? "修订模式只改写本地提交，不会推送" : commitReason || (onCommitPush ? "" : "这里只能提交到本地"),
+  );
   let counterTone = $derived(metrics.tone);
   let showAmendEntry = $derived(Boolean(onAmend || amendDisabledReason || amending));
   let amendBlockedReason = $derived(
@@ -767,8 +770,8 @@
   function maxHeight(): number {
     const panel = section?.parentElement;
     if (!panel || !section || panel.clientHeight === 0) return MESSAGE_HEIGHT_MAX;
-    // 两个值都从 DOM 读：状态刚切换、DOM 还没更新时，用状态相减会把提交区其余部分算错。
-    const chrome = section.offsetHeight - (textarea?.offsetHeight || shownHeight);
+    // 两个值都从 DOM 读：正文区未挂载时 section.offsetHeight 不含 textarea，不能误扣 shownHeight。
+    const chrome = section.offsetHeight - (textarea ? textarea.offsetHeight : 0);
     return panel.clientHeight - chrome - FILE_LIST_RESERVE;
   }
 
@@ -853,14 +856,17 @@
     const steps: Record<string, number> = { ArrowUp: KEY_STEP, ArrowDown: -KEY_STEP, PageUp: KEY_STEP * 4, PageDown: -KEY_STEP * 4 };
     if (event.key in steps) {
       event.preventDefault();
+      active = true;
       bodyOpen = true;
       setHeight(height + steps[event.key]);
     } else if (event.key === "Home") {
       event.preventDefault();
+      active = true;
       bodyOpen = true;
       setHeight(MESSAGE_HEIGHT_MIN);
     } else if (event.key === "End") {
       event.preventDefault();
+      active = true;
       bodyOpen = true;
       setHeight(MESSAGE_HEIGHT_MAX);
     }
@@ -1450,7 +1456,7 @@
     </div>
   {/if}
 
-  {#if allowEmpty && paths.length === 0}
+  {#if allowEmpty && paths.length === 0 && !amending}
     <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status" title="已启用 --allow-empty">
       <Icon name="info" size={12} />
       <span>已允许空提交：当前暂存区为空，将创建一条不含文件改动的提交。</span>
@@ -1464,10 +1470,10 @@
     </div>
   {/if}
 
-  <!-- 状态行只在有话要说时出现（没暂存且未允许空提交 / 提交失败），平时不占高度。 -->
-  {#if (paths.length === 0 && !allowEmpty) || error}
-  <div class="composer-meta" class:warn={paths.length === 0 && !allowEmpty} class:expanded={errorOpen}>
-    {#if paths.length === 0 && !allowEmpty}
+  <!-- 状态行只在有话要说时出现（没暂存且未允许空提交且非修订模式 / 提交失败），平时不占高度。 -->
+  {#if needsStagedFiles || error}
+  <div class="composer-meta" class:warn={needsStagedFiles} class:expanded={errorOpen}>
+    {#if needsStagedFiles}
       <!-- 只有「没暂存」这种看不出来的原因才就地写一行；说明框空着一眼可见，原因留在按钮提示里。 -->
       <Icon name="info" size={12} />
       <span class="truncate" data-commit-blocker title={blocker}>{blocker}</span>

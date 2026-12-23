@@ -538,10 +538,10 @@ const REVIEW_SCENARIOS = [
       await openReview(d);
       // 审查里没有「回到提交区」：提交在改动视图里做。
       await d.click('.workbench-view[data-active="true"] nav[aria-label="视图"] [data-view="changes"]');
-      await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .composer textarea'))", "提交区");
-      await d.typeInto('.workbench-view[data-active="true"] .composer textarea', "审阅任务范围并提交");
+      await d.until("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .composer [data-commit-summary]'))", "提交区");
+      await d.typeInto('.workbench-view[data-active="true"] .composer [data-commit-summary]', "审阅任务范围并提交");
       await d.click('.workbench-view[data-active="true"] .composer-commit');
-      await d.until("(document.querySelector('.workbench-view[data-active=\"true\"] .composer textarea')?.value || '') === ''", "提交完成后草稿清空");
+      await d.until("(document.querySelector('.workbench-view[data-active=\"true\"] .composer [data-commit-summary]')?.value || '') === ''", "提交完成后草稿清空");
       await d.click('.workbench-view[data-active="true"] [data-view="review"]');
       await openReview(d, "回到审查视图");
       await d.click('.review-completion [data-completion-action="return"]');
@@ -1456,11 +1456,11 @@ const SCENARIOS = [
     url: "/?commit=error",
     ready:
       "(() => { if (!window.__commitOpened) { const recent = document.querySelector('.welcome-recent button'); if (recent) { window.__commitOpened = true; recent.click(); return false; } return false; } " +
-      "if (!window.__commitTyped) { const area = document.querySelector('.composer textarea'); if (!area) return false; const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; setter.call(area, '修复同步标记与提交失败说明'); area.dispatchEvent(new Event('input', { bubbles: true })); window.__commitTyped = true; return false; } " +
+      "if (!window.__commitTyped) { const input = document.querySelector('.composer [data-commit-summary]'); if (!input) return false; const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, '修复同步标记与提交失败说明'); input.dispatchEvent(new Event('input', { bubbles: true })); window.__commitTyped = true; return false; } " +
       "if (!window.__commitClicked) { const button = document.querySelector('.composer-commit'); if (!button || button.disabled) return false; window.__commitClicked = true; button.click(); return false; } " +
       "return Boolean(document.querySelector('[data-commit-error]')); })()",
     check:
-      "(async () => { const error = document.querySelector('[data-commit-error]'); if (!error) return false; const toggle = document.querySelector('.composer-meta .composer-expand'); if (!toggle) return false; toggle.click(); await new Promise((resolve) => setTimeout(resolve, 500)); const expanded = document.querySelector('[data-commit-error].expanded'); const draft = document.querySelector('.composer textarea')?.value || ''; return Boolean(expanded) && (expanded.textContent || '').includes('pre-commit') && draft.length > 0; })()",
+      "(async () => { const error = document.querySelector('[data-commit-error]'); if (!error) return false; const toggle = document.querySelector('.composer-meta .composer-expand'); if (!toggle) return false; toggle.click(); await new Promise((resolve) => setTimeout(resolve, 500)); const expanded = document.querySelector('[data-commit-error].expanded'); const draft = document.querySelector('.composer [data-commit-summary]')?.value || ''; return Boolean(expanded) && (expanded.textContent || '').includes('pre-commit') && draft.length > 0; })()",
     detail: "(document.querySelector('[data-commit-error]')?.textContent || '').trim().slice(0, 80)",
   },
   {
@@ -1468,7 +1468,7 @@ const SCENARIOS = [
     url: "/?commit=push",
     ready:
       "(() => { if (!window.__pushOpened) { const recent = document.querySelector('.welcome-recent button'); if (recent) { window.__pushOpened = true; recent.click(); return false; } return false; } " +
-      "if (!window.__pushTyped) { const area = document.querySelector('.composer textarea'); if (!area) return false; const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; setter.call(area, '修复同步标记与提交失败说明'); area.dispatchEvent(new Event('input', { bubbles: true })); window.__pushTyped = true; return false; } " +
+      "if (!window.__pushTyped) { const input = document.querySelector('.composer [data-commit-summary]'); if (!input) return false; const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, '修复同步标记与提交失败说明'); input.dispatchEvent(new Event('input', { bubbles: true })); window.__pushTyped = true; return false; } " +
       "if (!window.__pushClicked) { const button = document.querySelector('.composer-push'); if (!button || button.disabled) return false; window.__pushClicked = true; button.click(); return false; } " +
       "return Boolean(document.querySelector('[data-push-error]')); })()",
     check:

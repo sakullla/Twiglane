@@ -275,15 +275,15 @@
       {/if}
     </div>
     {#if !checking && queue.remaining === 0}
-      <p class="version-warning" role="status">本次提交的文件已全部审阅</p>
+      <p class="version-warning ok" role="status">本次提交的文件已全部审阅</p>
     {:else if !checking && atEnd}
       <p class="version-warning" role="status">已到末尾，还有 {queue.remaining} 个文件未审阅。可用「下一未审阅」从头继续。</p>
     {/if}
     {#if diff && !loading && blocked && (!source.marks || incomplete)}
-      <p class="version-warning" role="status">{blocked}</p>
+      <p class="version-warning warn" role="status">{blocked}</p>
     {/if}
     {#if versionWarning}
-      <p class="version-warning" role="status">{versionWarning}</p>
+      <p class="version-warning warn" role="status">{versionWarning}</p>
     {/if}
     <div class="review-body">
       {#if treeOpen}
@@ -318,6 +318,9 @@
     min-height: 0;
     min-width: 0;
   }
+  .staged-review:focus-visible {
+    outline: none;
+  }
   .review-controls {
     display: flex;
     align-items: center;
@@ -335,20 +338,54 @@
     min-width: 0;
   }
   .review-body :global(.diff) { flex: 1; min-width: 0; }
-  .status { font-variant-numeric: tabular-nums; }
-  .kind, .rename { color: var(--fg-muted); }
+  .status {
+    color: var(--fg-muted);
+    font-weight: var(--weight-medium);
+    font-variant-numeric: tabular-nums;
+  }
+  .kind {
+    display: inline-flex;
+    align-items: center;
+    height: var(--control-pill);
+    padding: 0 var(--space-8);
+    border-radius: var(--radius-pill);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-weight: var(--weight-medium);
+  }
   .rename {
     max-width: 46%;
+    color: var(--fg-muted);
     font-family: var(--mono);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .partial { color: var(--accent); }
+  .partial {
+    display: inline-flex;
+    align-items: center;
+    height: var(--control-pill);
+    padding: 0 var(--space-8);
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: var(--weight-medium);
+  }
   .version-warning {
     margin: 0;
     padding: var(--space-6) var(--space-12);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
     font-size: var(--text-xs);
+    line-height: var(--leading-normal);
     color: var(--fg-muted);
+  }
+  .version-warning.ok {
+    background: var(--success-soft);
+    color: var(--success-text);
+  }
+  .version-warning.warn {
+    background: var(--warning-soft);
+    color: var(--warning-text);
   }
 </style>

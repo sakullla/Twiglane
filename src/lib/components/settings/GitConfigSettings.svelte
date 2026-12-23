@@ -1048,10 +1048,11 @@
   .gc-savebar {
     position: sticky;
     top: 0;
-    z-index: 1;
+    z-index: var(--z-sticky);
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: var(--space-12);
     padding: var(--space-8) var(--space-12);
     border-radius: var(--radius);
@@ -1082,6 +1083,7 @@
     flex: none;
     color: var(--fg-muted);
     font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
   }
   .gc-all-list {
     display: flex;
@@ -1134,5 +1136,15 @@
     white-space: nowrap;
     color: var(--fg-muted);
     font-size: var(--text-xs);
+  }
+  @container modal-body (max-width: 640px) {
+    .gc-all-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--space-6);
+    }
+    .gc-all-meta {
+      flex-wrap: wrap;
+    }
   }
 </style>

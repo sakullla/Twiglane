@@ -630,13 +630,14 @@
     <label class="id-clear-option">
       <input
         type="checkbox"
+        class="checkbox"
         data-identity-clear-signing
         checked={pending.clear}
         onchange={(event) => {
           if (applyConfirm) applyConfirm = { ...applyConfirm, clear: event.currentTarget.checked };
         }}
       />
-      同时清除这些签名设置
+      <span>同时清除这些签名设置</span>
     </label>
   </ConfirmDialog>
 {/if}
@@ -705,8 +706,10 @@
   .id-clear-option {
     display: flex;
     align-items: center;
-    gap: var(--space-6);
+    gap: var(--space-8);
     font-size: var(--text-sm);
+    color: var(--fg);
+    cursor: pointer;
   }
   .id-error {
     margin: 0;

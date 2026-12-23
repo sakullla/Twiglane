@@ -401,3 +401,15 @@ describe("放弃确认：列出不备份的大文件（R17）", () => {
     expect(onNotice.mock.calls[0][0]).not.toContain("最近放弃");
   });
 });
+
+describe("R9 次级页面设计系统收敛契约", () => {
+  it("DiscardBackups 消除未定义 --border-subtle、死媒体查询并保留展开按钮焦点环", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const source = readFileSync(path.resolve(__dirname, "../src/lib/components/DiscardBackups.svelte"), "utf8");
+    expect(source).not.toContain("--border-subtle");
+    expect(source).not.toContain("@media (max-width: 600px)");
+    expect(source).toContain("@container modal-body (max-width: 600px)");
+    expect(source).toMatch(/\.discard-backup-toggle:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--focus\)/);
+  });
+});

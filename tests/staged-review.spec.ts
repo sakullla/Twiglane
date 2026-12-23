@@ -392,4 +392,22 @@ describe("提交范围内审阅 HEAD 到暂存区的差异", () => {
     await click("重新读取");
     await expectPage("one");
   });
+
+  it("审阅目录复选框使用统一 .checkbox，暂存审阅与目录正文使用 4.5:1 --accent-text", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const initial = repo([file("src/a.ts", { unstaged: "modified" })]);
+    render(ScopeModal, { props: props(initial) });
+    await start();
+    await expectPage("src/a.ts");
+    if (!screen.queryByRole("checkbox", { name: "仅看未审阅" })) await click("目录");
+    const unreadCheckbox = screen.getByRole("checkbox", { name: "仅看未审阅" });
+    expect(unreadCheckbox.classList.contains("checkbox")).toBe(true);
+
+    for (const fileName of ["StagedReview.svelte", "StagedReviewTree.svelte"]) {
+      const source = readFileSync(path.resolve(__dirname, "../src/lib/components", fileName), "utf8");
+      expect(source, fileName).not.toMatch(/color:\s*var\(--accent\)/);
+      expect(source, fileName).toMatch(/color:\s*var\(--accent-text\)/);
+    }
+  });
 });

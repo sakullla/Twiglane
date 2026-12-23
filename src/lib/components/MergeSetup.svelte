@@ -551,6 +551,8 @@
   /* 上下结构：顶部一块决策区（方向 / 结论 / 方式），下面整块留给改动明细，整页不用滚动。 */
   :global(.mp-scroll:has(> .merge-setup)) { display: flex; flex-direction: column; }
   .merge-setup {
+    container-type: inline-size;
+    container-name: merge-setup;
     flex: 1 0 auto;
     display: flex;
     flex-direction: column;
@@ -575,10 +577,10 @@
   .ms-bar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8) var(--space-12); padding: var(--space-12) var(--space-16); min-width: 0; }
   .ms-end { display: flex; align-items: center; gap: var(--space-8); flex: 0 1 340px; min-width: 200px; }
   .ms-end-label { flex: none; display: inline-flex; align-items: center; gap: var(--space-6); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
-  .ms-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--purple); box-shadow: 0 0 0 3px var(--purple-soft); }
+  .ms-dot { width: var(--space-8); height: var(--space-8); border-radius: 50%; background: var(--purple); box-shadow: 0 0 0 3px var(--purple-soft); }
   .ms-dot.target { background: var(--info-text); box-shadow: 0 0 0 3px var(--info-soft); }
   .ms-picker { flex: 1; min-width: 0; }
-  .ms-bar .merge-swap { width: 30px; height: 30px; }
+  .ms-bar .merge-swap { width: var(--control-h-30); height: var(--control-h-30); }
   .ms-bar .merge-swap:hover:not(:disabled) { transform: none; }
   /* 平时显示方向箭头，悬停 / 聚焦时换成交换图标，提示可以互换。 */
   .ms-bar .merge-swap :global(.ms-swap-icon) { display: none; }
@@ -590,46 +592,47 @@
   .ms-status { display: flex; flex-direction: column; gap: 0; min-width: 0; }
   .ms-status .merge-verdict { border-radius: 0; box-shadow: none; padding: var(--space-12) var(--space-16); gap: var(--space-12); }
   .ms-top > .ms-status:last-child .merge-verdict { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
-  .ms-status .merge-verdict-copy { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .ms-status .merge-verdict-copy { flex-direction: column; align-items: flex-start; gap: var(--space-2); }
   .ms-status .merge-verdict p { flex: none; font-size: var(--text-xs); }
-  .ms-stats { flex: none; display: flex; align-items: center; gap: var(--space-4); }
-  .ms-stat { display: inline-flex; align-items: baseline; gap: 4px; height: 30px; padding: 0 var(--space-12); border-radius: var(--radius); background: color-mix(in srgb, var(--surface) 70%, transparent); color: var(--fg-muted); font-size: var(--text-xs); line-height: 30px; white-space: nowrap; }
+  .ms-stats { flex: none; display: flex; align-items: center; gap: var(--space-6); }
+  .ms-stat { display: inline-flex; align-items: baseline; gap: var(--space-4); height: var(--control-h-30); padding: 0 var(--space-12); border-radius: var(--radius); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); color: var(--fg-muted); font-size: var(--text-xs); line-height: var(--control-h-30); white-space: nowrap; }
   .ms-stat strong { color: var(--fg); font-size: var(--text-md); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
   .ms-stat.warn strong { color: var(--warning-text); }
   .ms-stat.muted strong { color: var(--fg-muted); }
   .ms-row-label { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); white-space: nowrap; }
   .ms-conflict-row { display: flex; align-items: center; gap: var(--space-8); padding: var(--space-8) var(--space-16); border-top: 1px solid var(--border); min-width: 0; }
   .ms-conflicts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); margin: 0; padding: 0; list-style: none; min-width: 0; }
-  .ms-conflicts li { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); max-width: 240px; }
+  .ms-conflicts li { display: inline-flex; align-items: center; gap: var(--space-4); height: var(--control-h-22); padding: 0 var(--space-8); border-radius: var(--radius-pill); background: var(--warning-soft); color: var(--warning-text); font-size: var(--text-xs); max-width: 240px; }
   .ms-conflicts li > :global(.icon) { flex: none; }
   .ms-conflict-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
   .ms-conflicts li.ms-conflicts-more { background: none; color: var(--fg-subtle); }
   .ms-status .merge-dirty { margin: 0 var(--space-16) var(--space-12); }
 
   /* ③ 方式与说明：分段按钮 + 一行说明 */
-  .ms-method { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-8) var(--space-16); min-height: 44px; min-width: 0; }
-  .ms-seg { flex: none; display: inline-flex; padding: 2px; border-radius: var(--radius); background: var(--surface-3); }
-  .ms-seg button { display: inline-flex; align-items: center; height: 26px; padding: 0 var(--space-12); border-radius: var(--radius-sm); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; transition: background var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease); }
+  .ms-method { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-12); padding: var(--space-8) var(--space-16); min-height: var(--control-h-44); min-width: 0; }
+  .ms-seg { flex: none; display: inline-flex; padding: var(--space-2); gap: var(--space-2); border-radius: var(--radius); background: var(--surface-3); }
+  .ms-seg button { display: inline-flex; align-items: center; height: var(--control-height-sm); padding: 0 var(--space-12); border-radius: var(--radius-sm); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; transition: var(--transition-colors), box-shadow var(--duration-fast) var(--ease); }
   .ms-seg button:hover:not(:disabled) { color: var(--fg); }
   .ms-seg button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-  .ms-seg button[aria-checked="true"] { background: var(--surface); color: var(--fg); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border); }
+  .ms-seg button[aria-checked="true"] { background: var(--segmented-active-bg); color: var(--fg); box-shadow: var(--segmented-active-shadow); }
   .ms-seg button:disabled { opacity: var(--opacity-disabled); cursor: not-allowed; }
-  .ms-seg .merge-mode-tag { line-height: 16px; }
+  .ms-seg .merge-mode-tag { line-height: var(--control-h-16); }
   .ms-method .merge-mode-note { flex: 1; min-width: 0; align-items: center; }
   .ms-method .merge-mode-note > :global(.icon) { margin-top: 0; }
   .ms-message { flex: 1; display: flex; align-items: center; min-width: 0; }
-  .ms-message .merge-message-preview { display: inline-flex; align-items: center; gap: var(--space-8); max-width: 100%; height: 28px; padding: 0 var(--space-8); margin-left: calc(var(--space-8) * -1); border-radius: var(--radius-sm); }
+  .ms-message .merge-message-preview { display: inline-flex; align-items: center; gap: var(--space-8); max-width: 100%; height: var(--control-h-28); padding: 0 var(--space-8); margin-left: calc(var(--space-8) * -1); border-radius: var(--radius-sm); transition: var(--transition-colors); }
   .ms-message .merge-message-preview code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ms-message .merge-message-preview :global(.icon) { flex: none; color: var(--fg-subtle); }
   .ms-message .merge-message-preview:hover:not(:disabled) { background: var(--hover); }
-  .ms-message .input { flex: 1; min-width: 0; height: 28px; font-family: var(--mono); font-size: var(--text-sm); }
+  .ms-message .merge-message-preview:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .ms-message .input { flex: 1; min-width: 0; height: var(--control-h-28); font-family: var(--mono); font-size: var(--text-sm); }
 
   /* ④ 改动明细 */
   .ms-review { flex: 1 1 0; display: flex; min-height: 360px; min-width: 0; }
   .ms-review > :global(.merge-review) { flex: 1; min-height: 0; }
   .ms-review-empty { flex: 1 1 0; display: grid; place-items: center; min-height: 200px; border-radius: var(--radius-lg); border: 1px dashed var(--border); color: var(--fg-muted); }
 
-  @media (max-width: 900px) {
+  @container merge-setup (max-width: 820px) {
     .ms-end { flex: 1 1 100%; }
     .ms-bar .merge-swap { transform: rotate(90deg); }
     .ms-status .merge-verdict { flex-wrap: wrap; }

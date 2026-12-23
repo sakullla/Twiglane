@@ -285,3 +285,33 @@
     </footer>
   </div>
 </div>
+
+<style>
+  .welcome-inner {
+    container-type: inline-size;
+    container-name: welcome;
+  }
+  .action-card:focus-visible,
+  .welcome-diagnostic:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .welcome-section-head > .hint {
+    font-variant-numeric: tabular-nums;
+  }
+  .welcome-recent button:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  @container welcome (max-width: 620px) {
+    .welcome-actions {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @container welcome (max-width: 440px) {
+    .welcome-actions,
+    .welcome-actions.has-remote-action {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

@@ -231,4 +231,23 @@ describe("创建前只读预览与会话草稿", () => {
     expect(saveManualDraft(key, { body: "token=example" })).toBe(false);
     expect(manualDraft(key)).toBeUndefined();
   });
+
+  it("提交清单采用统一可折叠按钮替代裸 details，点击展开/收起同步更新 aria-expanded", async () => {
+    const { container } = show();
+    await screen.findByText("a.txt");
+    expect(container.querySelector("details")).toBeNull();
+    const toggle = screen.getByRole("button", { name: /包含 2 个提交/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    const listId = toggle.getAttribute("aria-controls")!;
+    expect(document.getElementById(listId)?.hidden).toBe(true);
+
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.getElementById(listId)?.hidden).toBe(false);
+    expect(document.getElementById(listId)?.textContent).toContain("first main");
+
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById(listId)?.hidden).toBe(true);
+  });
 });

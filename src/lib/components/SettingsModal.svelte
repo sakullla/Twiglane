@@ -87,6 +87,11 @@
     /** 标题栏是否显示后退 / 前进箭头导航按钮；默认关闭。 */
     titlebarNavigation?: boolean;
     onTitlebarNavigation?: (enabled: boolean) => void;
+    /** R2：实验性新工作台架构开关（默认关闭）。 */
+    experimentalWorkbench?: boolean;
+    onExperimentalWorkbench?: (enabled: boolean) => void;
+    /** R2：写入在途或存在阻塞时禁止切换实验性架构的原因说明。 */
+    experimentalWorkbenchBlockedReason?: string | null;
     /** 提交历史单提交右键菜单模式；缺省折叠，与原生默认一致。 */
     historyMenuMode?: HistoryMenuMode;
     onHistoryMenuMode?: (mode: HistoryMenuMode) => void;
@@ -157,6 +162,9 @@
     onTagsView = () => {},
     titlebarNavigation = false,
     onTitlebarNavigation = () => {},
+    experimentalWorkbench = false,
+    onExperimentalWorkbench = () => {},
+    experimentalWorkbenchBlockedReason = null,
     historyMenuMode = "nested",
     onHistoryMenuMode = () => {},
     diffAlgorithm = "myers",
@@ -209,6 +217,9 @@
   let diffAlgorithmDetail = $derived(
     DIFF_ALGORITHM_OPTIONS.find((item) => item.value === diffAlgorithm)?.detail ?? DIFF_ALGORITHM_OPTIONS[0].detail,
   );
+  let workbenchBlockedReason = $derived(
+    experimentalWorkbenchBlockedReason || (disabled ? "当前有写入操作正在进行，请等待完成后再切换工作台架构。" : null),
+  );
   let autolinksDirty = $state(false);
 
   /** 自动获取的几档间隔：与后端 AUTO_FETCH_MINUTES 一致。 */
@@ -254,7 +265,7 @@
   ];
 
   const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
-    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 theme font navigation titlebar" },
+    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 实验性 新工作台 架构 多仓 标签栏 统一侧栏 宽画布 总览 theme font navigation titlebar experimental workbench tabs sidebar" },
     { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
     { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat diff 算法 差异算法 myers histogram patience minimal 自动链接 autolink issue ticket 编号 外链" },
     { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase push fetch prune rebase merge tag init.defaultBranch core.editor hooksPath 全部配置 local global system" },
@@ -1280,7 +1291,7 @@
       {/if}
 
       <section class="settings-section" data-settings-section="appearance" hidden={!isSectionShown("appearance")} aria-labelledby="settings-appearance-title">
-        {@render sectionHead("appearance", "主题与代码显示。")}
+        {@render sectionHead("appearance", "主题、代码显示与实验性工作台架构。")}
         <div class="settings-group">
           <div class="settings-row">
             <span class="settings-label">主题<small>跟随系统时随系统的浅色/深色切换</small></span>
@@ -1351,6 +1362,48 @@
               </button>
             </div>
           </div>
+        </div>
+
+        <div class="settings-subhead">
+          <div>
+            <h3>实验性功能</h3>
+            <p>默认保持经典单仓工作台架构；开启后即时切换并完整保留当前仓库、提交草稿、审阅进度与活跃终端，可随时无损切回。</p>
+          </div>
+          <span class={`chip ${experimentalWorkbench ? "branch" : "skip"}`} data-experimental-workbench-state>
+            {experimentalWorkbench ? "已开启" : "默认关闭"}
+          </span>
+        </div>
+        <div
+          class="settings-group st-experimental-group"
+          class:enabled={experimentalWorkbench}
+          data-settings-experimental-workbench
+        >
+          <label class="settings-row switch">
+            <span class="settings-label">
+              实验性新工作台架构
+              <small>启用多仓库标签栏、统一可折叠 Git 侧栏导航、提交历史宽画布图谱与工作台级多仓总览。</small>
+            </span>
+            <input
+              type="checkbox"
+              data-settings-experimental-workbench-toggle
+              aria-label="实验性新工作台架构"
+              checked={experimentalWorkbench}
+              disabled={Boolean(workbenchBlockedReason)}
+              title={workbenchBlockedReason ?? (experimentalWorkbench ? "关闭并切回经典单仓工作台架构" : "开启实验性新工作台架构")}
+              onchange={(event) => {
+                const input = event.currentTarget as HTMLInputElement;
+                // 先回退到受控值，待宿主确认并持久化后由 prop 驱动更新。
+                input.checked = experimentalWorkbench;
+                onExperimentalWorkbench(!experimentalWorkbench);
+              }}
+            />
+          </label>
+          {#if workbenchBlockedReason}
+            <p class="settings-inline-note st-experimental-blocked" role="status" data-experimental-workbench-blocked>
+              <Icon name="alert" size={13} />
+              <span>{workbenchBlockedReason}</span>
+            </p>
+          {/if}
         </div>
       </section>
 
@@ -2690,11 +2743,23 @@
     flex-wrap: wrap;
     gap: var(--space-6);
   }
+  .st-experimental-group.enabled {
+    box-shadow: inset 0 0 0 1px var(--accent-soft);
+  }
+  .st-experimental-blocked {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    margin-bottom: var(--space-12);
+  }
+  .settings-details summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
   .st-shortcuts-footnote {
     margin: 0;
     padding: var(--space-4) var(--space-2) 0;
   }
-  @media (max-width: 760px) {
+  @container modal-body (max-width: 760px) {
     .st-nav-list {
       gap: var(--space-8);
     }

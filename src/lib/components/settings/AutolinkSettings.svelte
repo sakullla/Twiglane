@@ -262,6 +262,7 @@
                 <label class="autolink-rule-toggle">
                   <input
                     type="checkbox"
+                    class="checkbox"
                     checked={rule.enabled}
                     disabled={busy}
                     title={saving ? "正在保存…" : disabled ? BUSY_REASON : rule.enabled ? "停用此规则" : "启用此规则"}
@@ -439,7 +440,7 @@
     gap: var(--space-10);
     padding: var(--space-12);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
     background: var(--surface-2);
   }
 
@@ -481,13 +482,13 @@
     padding: var(--space-8) var(--space-10);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--surface-1);
+    background: var(--surface);
   }
 
   .autolink-preset-info {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: var(--space-2);
     min-width: 0;
   }
 
@@ -515,7 +516,7 @@
 
   .autolink-empty-rules p {
     margin: 0;
-    line-height: 1.5;
+    line-height: var(--leading-normal);
   }
 
   .autolink-rule-list {
@@ -531,7 +532,7 @@
     padding: var(--space-10);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--surface-1);
+    background: var(--surface);
   }
 
   .autolink-rule-item.invalid {
@@ -555,7 +556,7 @@
   }
 
   .autolink-mode-chip {
-    font-size: 11px;
+    font-size: var(--text-xs);
   }
 
   .autolink-rule-fields {
@@ -587,8 +588,8 @@
 
   .autolink-field-error {
     color: var(--danger-text);
-    font-size: 11px;
-    line-height: 1.4;
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
   }
 
   .autolink-preview {
@@ -603,9 +604,9 @@
     padding: var(--space-8) var(--space-10);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--surface-1);
+    background: var(--surface);
     font-size: var(--text-sm);
-    line-height: 1.5;
+    line-height: var(--leading-normal);
     word-break: break-word;
   }
 
@@ -650,6 +651,7 @@
   .autolink-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-8);
     padding-top: var(--space-6);
     border-top: 1px solid var(--border);
@@ -660,9 +662,12 @@
     color: var(--fg-subtle);
   }
 
-  @media (max-width: 720px) {
+  @container modal-body (max-width: 720px) {
     .autolink-rule-fields {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .autolink-preset-row {
+      flex-wrap: wrap;
     }
   }
 </style>

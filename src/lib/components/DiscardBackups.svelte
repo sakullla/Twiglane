@@ -380,7 +380,7 @@
           onclick={() => onReflog?.()}>查看操作记录</button>
       </div>
     </section>
-    <strong>最近放弃 · 文件备份</strong>
+    <strong class="recovery-section-title">最近放弃 · 文件备份</strong>
   {/if}
   {#if unavailable}
     <p class="hint">{unavailable}</p>
@@ -555,25 +555,42 @@
   .recovery-options {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    margin-bottom: 12px;
+    gap: var(--space-12);
+    margin-bottom: var(--space-12);
   }
-  .recovery-options div {
+  .recovery-options > div {
     display: grid;
     grid-template-rows: auto 1fr auto;
-    gap: 6px;
+    gap: var(--space-6);
     min-width: 0;
-    font-size: 12px;
+    padding: var(--space-12);
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-size: var(--text-sm);
   }
   .recovery-options strong {
+    color: var(--fg);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .recovery-options span {
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+  }
   .recovery-options button {
     justify-self: start;
   }
-  @media (max-width: 600px) {
+  .recovery-section-title {
+    color: var(--fg);
+    font-size: var(--text-section-title);
+    font-weight: var(--weight-semibold);
+  }
+  @container modal-body (max-width: 600px) {
     .recovery-options { grid-template-columns: minmax(0, 1fr); }
   }
 
@@ -592,11 +609,13 @@
   }
   .discard-backup {
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
     background: var(--surface);
+    overflow: hidden;
   }
   .discard-backup.focus {
     border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-soft);
   }
   .discard-backup-head {
     display: flex;
@@ -610,7 +629,7 @@
     align-items: center;
     gap: var(--space-8);
     min-width: 0;
-    padding: var(--space-4);
+    padding: var(--space-4) var(--space-6);
     border: 0;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -618,26 +637,41 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
+    transition: var(--transition-colors);
   }
   .discard-backup-toggle:hover {
     background: var(--hover);
   }
+  .discard-backup-toggle:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
   .discard-backup-when {
     font-weight: var(--weight-semibold);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
   .discard-backup-count,
   .discard-backup-expiry {
     color: var(--fg-subtle);
     font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
   .discard-backup-expiry {
     margin-left: auto;
   }
   .discard-backup-skipped {
+    display: inline-flex;
+    align-items: center;
+    height: var(--control-h-18);
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-pill);
+    background: var(--warning-soft);
     color: var(--warning-text);
     font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
   .discard-backup-files {
@@ -650,7 +684,7 @@
     padding: var(--space-6) var(--space-12);
   }
   .discard-backup-file + .discard-backup-file {
-    border-top: 1px solid var(--border-subtle, var(--border));
+    border-top: 1px solid var(--border);
   }
   .discard-backup-file.skipped .lr-sub {
     color: var(--warning-text);
@@ -663,9 +697,11 @@
   .restore-conflicts-bar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-8);
     color: var(--fg-subtle);
     font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
   }
   .restore-conflict-list {
     max-height: min(44vh, 360px);

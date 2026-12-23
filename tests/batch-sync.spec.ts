@@ -99,4 +99,52 @@ describe("项目总览与批量同步", () => {
     expect(cancelled).toEqual([]);
     expect(connect).toHaveBeenCalledTimes(2);
   });
+
+  it("支持 workbench 布局、SelectMenu 状态筛选、统一 .checkbox 与可折叠预览控件（无裸 select/details）", async () => {
+    mock.overview.mockResolvedValue({
+      items: [
+        { ...status("/one"), conflicted: 0, dirty: false },
+        { ...status("/two"), conflicted: 2, dirty: true, changed: 2 },
+        { ...status("/three"), conflicted: 0, dirty: true, changed: 1 },
+      ],
+    });
+    const planSession = session("two");
+    mock.connect.mockResolvedValue(planSession);
+
+    const { container } = render(ProjectOverview, {
+      locations,
+      layout: "workbench",
+      title: "工作台多仓总览",
+      nextId,
+      currentPath: null,
+      blockedReason: null,
+      onWriting: noop,
+    });
+
+    const root = container.querySelector<HTMLElement>("[data-overview-layout]");
+    expect(root?.dataset.overviewLayout).toBe("workbench");
+    expect(root?.classList.contains("is-workbench")).toBe(true);
+    expect(screen.getByRole("heading", { name: "工作台多仓总览" })).toBeTruthy();
+    // 不再使用裸原生 <select>；所有勾选框均使用统一 .checkbox。
+    expect(container.querySelector("select")).toBeNull();
+    await waitFor(() => expect(screen.getByLabelText("选择 repo /two")).not.toHaveProperty("disabled", true));
+    for (const box of container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      expect(box.classList.contains("checkbox")).toBe(true);
+    }
+
+    // 通过统一 SelectMenu 筛选「有冲突」仓库。
+    await fireEvent.click(screen.getByRole("button", { name: "筛选仓库状态" }));
+    await fireEvent.click(await screen.findByRole("option", { name: "有冲突" }));
+    expect(screen.queryByText("/one")).toBeNull();
+    expect(screen.getByText("/two")).toBeTruthy();
+
+    // 进入预览后使用可访问折叠按钮，不再使用裸 <details>。
+    await fireEvent.click(screen.getByLabelText("选择 repo /two"));
+    await click(/预览批量拉取/);
+    const toggle = await screen.findByRole("button", { name: /1 个提交 · 1 个文件/ });
+    expect(container.querySelector("details")).toBeNull();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
 });

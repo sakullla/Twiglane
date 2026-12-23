@@ -1132,23 +1132,27 @@
   .amend-label { font-size: var(--text-xs); font-weight: var(--weight-semibold); color: var(--fg-subtle); }
   .amend-message { min-height: 150px; max-height: 320px; font-family: var(--mono); font-size: var(--text-sm); }
   .amend-scope { display: flex; flex-direction: column; min-width: 0; }
-  .amend-section { position: static; border: 1px solid var(--border); border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; }
+  .amend-section { position: static; border: 1px solid var(--border); border-bottom: 0; border-radius: var(--radius) var(--radius) 0 0; font-variant-numeric: tabular-nums; }
   .amend-files { max-height: 180px; border-radius: 0 0 var(--radius) var(--radius); }
-  .amend-files .list-row { min-height: 34px; padding-block: 6px; }
+  .amend-files .list-row { min-height: var(--control-h-34); padding-block: var(--space-6); }
   .amend-option:has(input:checked) {
     background: var(--accent-softer);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+    box-shadow: inset 0 0 0 1px var(--accent-soft);
   }
-  .amend-actions { display: flex; align-items: center; gap: var(--space-8); }
+  .amend-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); }
   .amend-hint { color: var(--fg-subtle); font-size: var(--text-xs); }
   .discard-unbacked { max-height: 120px; margin-bottom: var(--space-8); overflow: auto; }
-  .discard-unbacked .list-row { min-height: 28px; padding-block: var(--space-4); }
+  .discard-unbacked .list-row { min-height: var(--control-h-28); padding-block: var(--space-4); }
   .discard-no-backup {
+    display: inline-flex;
+    align-items: center;
+    height: var(--control-h-18);
     margin-left: var(--space-6);
-    padding: 0 var(--space-4);
-    border-radius: var(--radius-xs);
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-pill);
     background: var(--warning-soft);
     color: var(--warning-text);
     font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
   }
 </style>

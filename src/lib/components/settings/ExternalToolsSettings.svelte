@@ -432,7 +432,7 @@
             <label class="ext-tool-args-label" for={`ext-tool-args-${tool.id}`}>启动参数（每行一个参数）</label>
             <textarea
               id={`ext-tool-args-${tool.id}`}
-              class="input ext-tool-textarea"
+              class="textarea sm code ext-tool-textarea"
               rows="2"
               spellcheck="false"
               aria-label={`${toolDisplayName(tool)} 启动参数`}
@@ -546,18 +546,18 @@
 
 <style>
   .ext-tools { display: flex; flex-direction: column; gap: var(--space-12); }
-  .ext-count { margin-left: var(--space-6); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-normal); }
+  .ext-count { margin-left: var(--space-6); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-normal); font-variant-numeric: tabular-nums; }
   .ext-empty { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   .ext-tool-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-6); width: 100%; min-width: 0; }
   .ext-tool-name { flex: 0 1 220px; min-width: 120px; }
   .ext-chips { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); min-width: 0; }
   .ext-tool-controls { display: flex; align-items: center; gap: var(--space-6); width: 100%; flex-wrap: wrap; }
   .ext-tool-exe { flex: 1 1 200px; min-width: 0; }
-  .ext-tool-exe.invalid { box-shadow: inset 0 0 0 1px var(--danger); }
+  .ext-tool-exe.invalid { border-color: var(--danger); }
   .ext-field-error { margin: 0; color: var(--danger-text); font-size: var(--text-xs); }
   .ext-tool-args { display: flex; flex-direction: column; gap: var(--space-4); width: 100%; }
   .ext-tool-args-label { font-size: var(--text-xs); color: var(--fg-muted); }
-  .ext-tool-textarea { width: 100%; min-height: 48px; font-family: var(--mono); font-size: var(--text-xs); line-height: var(--leading-normal); resize: vertical; }
+  .ext-tool-textarea { width: 100%; min-height: 60px; font-family: var(--mono); font-size: var(--text-xs); line-height: var(--leading-normal); resize: vertical; }
   .ext-placeholders { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); font-size: var(--text-xs); color: var(--fg-muted); }
   .ext-ph-btn { padding: 0 var(--space-6); }
   .ext-ph-btn code { font-family: var(--mono); font-size: var(--text-xs); }
@@ -569,4 +569,8 @@
   .ext-detected-path { flex: 1; min-width: 0; color: var(--fg-muted); font-family: var(--mono); font-size: var(--text-xs); }
   .ext-repo-default .chip { margin-left: var(--space-6); }
   .ext-foot { padding: var(--space-4) 0; }
+  @container modal-body (max-width: 640px) {
+    .ext-detected li { flex-wrap: wrap; }
+    .ext-detected-path { flex-basis: 100%; order: 3; }
+  }
 </style>

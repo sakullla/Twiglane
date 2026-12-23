@@ -94,7 +94,7 @@
       </button>
     {/if}
   </div>
-  <label><input type="checkbox" bind:checked={unread} />仅看未审阅</label>
+  <label class="staged-tree-filter"><input type="checkbox" class="checkbox" bind:checked={unread} /><span>仅看未审阅</span></label>
   <VirtualList
     bind:this={list}
     items={tree.items}
@@ -148,15 +148,22 @@
     min-width: 0;
     padding: var(--space-8);
     gap: var(--space-8);
+    background: var(--surface-2);
     border-right: 1px solid var(--border);
     font-size: var(--text-xs);
   }
   .staged-tree :global(.virtual-list) { flex: 1; }
-  label, .node {
+  .staged-tree-filter,
+  .node {
     display: flex;
     align-items: center;
     gap: var(--space-6);
     cursor: pointer;
+  }
+  .staged-tree-filter {
+    color: var(--fg-muted);
+    font-weight: var(--weight-medium);
+    user-select: none;
   }
   .node {
     height: var(--control-h-28);
@@ -165,13 +172,20 @@
     font: inherit;
     background: transparent;
     border: 0;
-    border-radius: var(--radius-xs);
+    border-radius: var(--radius-sm);
     padding-right: var(--space-6);
     text-align: left;
+    transition: var(--transition-colors);
   }
-  .node:hover { background: var(--hover); }
-  .node[aria-current="true"] { color: var(--accent); background: var(--accent-soft); }
+  .node:hover { background: var(--hover); color: var(--fg); }
+  .node[aria-current="true"] { color: var(--accent-text); background: var(--accent-soft); font-weight: var(--weight-medium); }
   .node:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .node[aria-disabled] { cursor: default; }
   .node span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node small { color: var(--fg-subtle); font-variant-numeric: tabular-nums; }
+  @container modal-body (max-width: 720px) {
+    .staged-tree {
+      flex-basis: 184px;
+    }
+  }
 </style>

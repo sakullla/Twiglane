@@ -311,4 +311,92 @@ describe("外观与代码字号调节", () => {
     await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: "字号" } });
     expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
   });
+
+  it("外观分区提供「实验性新工作台架构」开关、说明、搜索命中与写入在途禁用原因", async () => {
+    const onExperimentalWorkbench = vi.fn();
+    const view = render(SettingsModal, {
+      props: {
+        theme: "dark",
+        git: { available: true, path: "git", version: "2.49.0", overridden: false, belowBaseline: false, message: "ok" },
+        disabled: false,
+        experimentalWorkbench: false,
+        onExperimentalWorkbench,
+        onClose: vi.fn(),
+        onTheme: vi.fn(),
+        onRedetect: vi.fn(),
+        onChooseGit: vi.fn(),
+        onClearGit: vi.fn(),
+      } as never,
+    });
+
+    const toggle = (await screen.findByRole("checkbox", { name: "实验性新工作台架构" })) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(toggle.disabled).toBe(false);
+    expect(document.querySelector("[data-experimental-workbench-state]")?.textContent?.trim()).toBe("默认关闭");
+    expect(document.querySelector("[data-settings-experimental-workbench]")?.textContent).toContain("多仓库标签栏");
+    expect(document.querySelector("[data-settings-experimental-workbench]")?.textContent).toContain("宽画布图谱");
+
+    // 点击受控开关：通知外壳开启，未收到新 prop 前维持受控值。
+    await fireEvent.click(toggle);
+    expect(onExperimentalWorkbench).toHaveBeenCalledWith(true);
+    expect(toggle.checked).toBe(false);
+
+    // 宿主持久化并更新 prop 后状态同步为已开启。
+    await view.rerender({ experimentalWorkbench: true } as never);
+    expect(toggle.checked).toBe(true);
+    expect(document.querySelector("[data-experimental-workbench-state]")?.textContent?.trim()).toBe("已开启");
+
+    await fireEvent.click(toggle);
+    expect(onExperimentalWorkbench).toHaveBeenCalledWith(false);
+
+    // 写入在途（disabled=true）时禁止切换并就地说明原因。
+    await view.rerender({ disabled: true, experimentalWorkbench: true } as never);
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.title).toContain("写入操作");
+    expect(document.querySelector("[data-experimental-workbench-blocked]")?.textContent).toContain("写入操作");
+
+    // 宿主显式传入自定义禁用原因时优先展示该原因。
+    await view.rerender({
+      disabled: false,
+      experimentalWorkbench: true,
+      experimentalWorkbenchBlockedReason: "请先完成正在进行的合并操作后再切换。",
+    } as never);
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.title).toBe("请先完成正在进行的合并操作后再切换。");
+    expect(document.querySelector("[data-experimental-workbench-blocked]")?.textContent).toContain("正在进行的合并操作");
+
+    // 搜索关键词命中外观分区。
+    for (const term of ["实验性", "宽画布", "标签栏"]) {
+      await fireEvent.input(screen.getByLabelText("搜索设置"), { target: { value: term } });
+      expect(document.querySelector<HTMLElement>('[data-settings-section="appearance"]')!.hidden).toBe(false);
+    }
+  });
+
+  it("R9 次级设置组件消除未定义令牌、错用单行 .input 的 textarea 与不可达媒体查询", async () => {
+    const { readFileSync } = await import("node:fs");
+    const path = await import("node:path");
+    const readComp = (rel: string) => readFileSync(path.resolve(__dirname, "../src/lib/components", rel), "utf8");
+
+    const autolink = readComp("settings/AutolinkSettings.svelte");
+    expect(autolink).not.toContain("--radius-md");
+    expect(autolink).not.toContain("--surface-1");
+    expect(autolink).not.toContain("@media (max-width: 720px)");
+    expect(autolink).toContain("@container modal-body (max-width: 720px)");
+    expect(autolink).toMatch(/type="checkbox"\s+class="checkbox"/);
+
+    const extTools = readComp("settings/ExternalToolsSettings.svelte");
+    expect(extTools).not.toMatch(/<textarea[^>]*class="input\b/);
+    expect(extTools).toMatch(/<textarea[^>]*class="textarea\b/);
+
+    const gitConfig = readComp("settings/GitConfigSettings.svelte");
+    expect(gitConfig).not.toMatch(/z-index:\s*1\s*;/);
+    expect(gitConfig).toContain("z-index: var(--z-sticky)");
+
+    const identity = readComp("settings/IdentityProfiles.svelte");
+    expect(identity).toMatch(/type="checkbox"\s+class="checkbox"/);
+
+    const settings = readComp("SettingsModal.svelte");
+    expect(settings).not.toContain("@media (max-width: 760px)");
+    expect(settings).toContain("@container modal-body (max-width: 760px)");
+  });
 });

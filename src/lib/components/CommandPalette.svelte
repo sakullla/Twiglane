@@ -360,8 +360,16 @@
           </div>
         {:else}
           {#each groups as group (group.name)}
-            <div class="palette-group" role="group" aria-label={group.name}>
-              <div class="palette-group-title">{group.name}</div>
+            <div
+              class="palette-group"
+              role="group"
+              aria-label={group.name}
+              data-palette-group-kind={group.name === RECENT_GROUP ? "recent" : group.name === "当前操作" ? "suggested" : "default"}
+            >
+              <div class="palette-group-title">
+                <span>{group.name}</span>
+                <span class="palette-group-count" aria-hidden="true">{group.items.length}</span>
+              </div>
               {#each group.items as item (item.id)}
                 {@const shortcutLabel = displayShortcut(item)}
                 <div
@@ -413,3 +421,54 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .palette-card {
+    container-type: inline-size;
+    container-name: palette;
+  }
+  .palette-group-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-8);
+  }
+  .palette-group[data-palette-group-kind="suggested"] .palette-group-title {
+    color: var(--accent-text);
+  }
+  .palette-group-count {
+    font-size: var(--text-xs);
+    font-weight: var(--weight-normal);
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-subtle);
+  }
+  .palette-item > kbd {
+    flex: none;
+    padding: var(--space-2) var(--space-6);
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    line-height: var(--leading-tight);
+  }
+  .palette-item.active > kbd {
+    border-color: var(--accent-soft);
+    background: var(--surface);
+    color: var(--accent-text);
+  }
+  .palette-search .field-clear:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+  @container palette (max-width: 480px) {
+    .palette-detail {
+      display: none;
+    }
+    .palette-foot {
+      gap: var(--space-8);
+    }
+  }
+</style>

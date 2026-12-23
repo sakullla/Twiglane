@@ -320,12 +320,14 @@
   $effect(() => {
     filterQuery;
     currentRepoPath;
-    localScroll = 0;
-    remoteScroll = 0;
-    tagsScroll = 0;
-    if (localListEl) localListEl.scrollTop = 0;
-    if (remoteListEl) remoteListEl.scrollTop = 0;
-    if (tagsListEl) tagsListEl.scrollTop = 0;
+    untrack(() => {
+      localScroll = 0;
+      remoteScroll = 0;
+      tagsScroll = 0;
+      if (localListEl) localListEl.scrollTop = 0;
+      if (remoteListEl) remoteListEl.scrollTop = 0;
+      if (tagsListEl) tagsListEl.scrollTop = 0;
+    });
   });
 
   // 列表长度缩短（如数据刷新或折叠斜杠分组）时同步钳制滚动位置与容器 scrollTop。

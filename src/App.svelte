@@ -350,6 +350,8 @@
   const workbenchTabs = createRepoTabsStore();
   let workbenchOverviewWriting = $state(false);
   let inlineStash = $state.raw<StashRecord | null>(null);
+  let inlineStashBranchPromptSeq = 0;
+  let inlineStashBranchPrompt = $state.raw<{ oid: string; serial: number } | null>(null);
   let historyExternalRefFilter = $state.raw<HistoryExternalRefFilter | null>(null);
   let historyExternalRefSerial = 0;
   let workbenchSidebarData = $state.raw<{
@@ -720,31 +722,66 @@
     if (selectedProject) {
       return projectLocations(selectedProject, projects.hostId, remoteProjectHosts, projectCheckout);
     }
+    const resolveOverviewLocation = (
+      rawPath: string,
+      knownHostId?: string,
+      knownHostLabel?: string | null,
+    ): { path: string | undefined; projectHostId: string | undefined; host: string; displayPath: string } => {
+      if (!isRemoteRepositoryKey(rawPath)) {
+        return {
+          path: rawPath,
+          projectHostId: undefined,
+          host: "本机",
+          displayPath: rawPath,
+        };
+      }
+      const parsed = parseRemoteRepositoryKey(rawPath);
+      const matchedHost = parsed
+        ? remoteProjectHosts.find((host) => host.targetId === parsed.hostId)
+        : undefined;
+      const projectHostId = knownHostId ?? matchedHost?.workspaceHostId;
+      const hostLabel = knownHostLabel || matchedHost?.host;
+      return {
+        path: projectHostId ? rawPath : undefined,
+        projectHostId,
+        host: hostLabel ? `SSH · ${hostLabel}` : "SSH",
+        displayPath: parsed?.path ?? rawPath,
+      };
+    };
     const items = new Map<string, ProjectLocation>();
     for (const tab of workbenchTabs.tabs) {
       const key = tab.key;
       if (items.has(key)) continue;
       const known = recent.find((item) => tabKeyFor(item.path) === key);
+      const resolved = resolveOverviewLocation(
+        tab.path,
+        known?.projectHostId,
+        tab.host ?? known?.host,
+      );
       items.set(key, {
         key,
         name: tab.name,
-        host: tab.remote ? (tab.host ? `SSH · ${tab.host}` : "SSH") : "本机",
-        displayPath: tab.remotePath ?? tab.path,
-        path: tab.path,
-        projectHostId: known?.projectHostId,
+        host: resolved.host,
+        displayPath: tab.remotePath ?? resolved.displayPath,
+        path: resolved.path,
+        projectHostId: resolved.projectHostId,
       });
     }
     for (const repo of recent) {
       const key = tabKeyFor(repo.path);
       if (items.has(key)) continue;
-      const remote = isRemoteRepositoryKey(repo.path);
+      const resolved = resolveOverviewLocation(
+        repo.path,
+        repo.projectHostId,
+        repo.host,
+      );
       items.set(key, {
         key,
         name: repo.name,
-        host: remote ? (repo.host ? `SSH · ${repo.host}` : "SSH") : "本机",
-        displayPath: repo.remotePath ?? repo.path,
-        path: repo.path,
-        projectHostId: repo.projectHostId,
+        host: resolved.host,
+        displayPath: repo.remotePath ?? resolved.displayPath,
+        path: resolved.path,
+        projectHostId: resolved.projectHostId,
       });
     }
     return [...items.values()];
@@ -4175,6 +4212,7 @@
       editOrigin = null;
       editRequest = null;
       inlineStash = null;
+      inlineStashBranchPrompt = null;
       historyExternalRefFilter = null;
       // 暂存队列与乐观勾选只属于原仓库；只与原仓库有关的撤销 / 身份提示一并收起。
       stageQueue.reset();
@@ -8621,15 +8659,36 @@
     ]);
     if (serial !== workbenchSidebarSerial || !experimentalWorkbench || opened?.summary.path !== repo) return;
 
-    const worktreeItems = Array.isArray(worktreeRes?.items) ? worktreeRes.items : [];
+    const prev = workbenchSidebarData.repo && samePath(workbenchSidebarData.repo, repo) ? workbenchSidebarData : null;
+    const worktreeItems = Array.isArray(worktreeRes?.items)
+      ? worktreeRes.items
+      : prev
+        ? prev.worktrees
+        : [];
     workbenchSidebarData = {
       repo,
-      branches: Array.isArray(branchRes?.branches) ? branchRes.branches : [],
-      defaultBranch: branchRes?.defaultBranch ?? null,
-      mergeBases: Array.isArray(branchRes?.mergeBases) ? branchRes.mergeBases : [],
-      tags: Array.isArray(tagRes?.tags) ? tagRes.tags : [],
+      branches: Array.isArray(branchRes?.branches)
+        ? branchRes.branches
+        : prev
+          ? prev.branches
+          : [],
+      defaultBranch: branchRes ? (branchRes.defaultBranch ?? null) : (prev?.defaultBranch ?? null),
+      mergeBases: Array.isArray(branchRes?.mergeBases)
+        ? branchRes.mergeBases
+        : prev
+          ? prev.mergeBases
+          : [],
+      tags: Array.isArray(tagRes?.tags)
+        ? tagRes.tags
+        : prev
+          ? prev.tags
+          : [],
       worktrees: worktreeItems,
-      stashes: Array.isArray(stashRes?.records) ? stashRes.records : null,
+      stashes: Array.isArray(stashRes?.records)
+        ? stashRes.records
+        : prev
+          ? prev.stashes
+          : null,
     };
     // 同步当前仓库及已打开工作树标签的 linked/mainPath 线索（不修改活动仓库 generation）。
     for (const item of worktreeItems) {
@@ -8741,7 +8800,6 @@
       workbenchTabs.activateTab(path);
       return;
     }
-    workbenchTabs.activateTab(path);
     void openRecent(path);
   }
 
@@ -8857,25 +8915,37 @@
     showHistory();
   }
 
+  async function callSidebarWithStale<T>(
+    repo: string,
+    generation: number,
+    run: (gen: number) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await run(generation);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (
+        (failure.code === "stale" || failure.code === "stale_state") &&
+        failure.generation !== undefined &&
+        failure.generation !== generation &&
+        opened?.summary.path === repo
+      ) {
+        adoptGeneration(failure.generation);
+        return await run(failure.generation);
+      }
+      throw error;
+    }
+  }
+
   async function switchBranchFromSidebar(name: string) {
     const current = opened;
     if (!current || writeLocked || !name.trim()) return;
     const repo = current.summary.path;
     pending = "switch";
     try {
-      let gen = current.generation;
-      let nextState;
-      try {
-        nextState = await api.switchBranch(repo, name, gen, nextId());
-      } catch (error) {
-        const failure = normalizeError(error);
-        if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== gen) {
-          adoptGeneration(failure.generation);
-          nextState = await api.switchBranch(repo, name, failure.generation, nextId());
-        } else {
-          throw error;
-        }
-      }
+      const nextState = await callSidebarWithStale(repo, current.generation, (gen) =>
+        api.switchBranch(repo, name, gen, nextId()),
+      );
       if (opened?.summary.path !== repo) return;
       applySnapshot(nextState.snapshot);
       recordRecentBranch(repo, name);
@@ -8896,7 +8966,9 @@
     const repo = current.summary.path;
     pending = "stash";
     try {
-      const result = await api.applyStash(repo, record.oid, current.generation, nextId());
+      const result = await callSidebarWithStale(repo, current.generation, (gen) =>
+        api.applyStash(repo, record.oid, gen, nextId()),
+      );
       if (opened?.summary.path !== repo) return;
       mergeSnapshot(result.snapshot);
       notice(result.note);
@@ -8914,11 +8986,16 @@
     const repo = current.summary.path;
     pending = "stash";
     try {
-      const result = await api.popStash(repo, record.oid, current.generation, nextId());
+      const result = await callSidebarWithStale(repo, current.generation, (gen) =>
+        api.popStash(repo, record.oid, gen, nextId()),
+      );
       if (opened?.summary.path !== repo) return;
       mergeSnapshot(result.snapshot);
       notice(result.note);
-      if (!result.kept && inlineStash?.oid === record.oid) inlineStash = null;
+      if (!result.kept && inlineStash?.oid === record.oid) {
+        inlineStash = null;
+        inlineStashBranchPrompt = null;
+      }
       void refreshStashCount();
       void refreshWorkbenchSidebar();
       if (result.conflicted) openConflict(result.conflictPaths[0] ?? "");
@@ -8934,11 +9011,18 @@
     const current = opened;
     if (!record || !current || sidebarStashDeleteBusy || writeLocked) return;
     const repo = current.summary.path;
+    pending = "stash";
     sidebarStashDeleteBusy = true;
     try {
-      await api.deleteStash(repo, record.oid, true, current.generation, nextId());
+      const result = await callSidebarWithStale(repo, current.generation, (gen) =>
+        api.deleteStash(repo, record.oid, true, gen, nextId()),
+      );
       if (opened?.summary.path !== repo) return;
-      if (inlineStash?.oid === record.oid) inlineStash = null;
+      if (result?.snapshot) mergeSnapshot(result.snapshot);
+      if (inlineStash?.oid === record.oid) {
+        inlineStash = null;
+        inlineStashBranchPrompt = null;
+      }
       sidebarStashDeleteConfirm = null;
       notice("已删除该储藏记录");
       void refreshStashCount();
@@ -8946,6 +9030,7 @@
     } catch (error) {
       handleMutationError(error);
     } finally {
+      pending = null;
       sidebarStashDeleteBusy = false;
     }
   }
@@ -10206,12 +10291,15 @@
           onDeleteBranch={(targetBranch) => runBranchDelete({ name: targetBranch.name, remote: targetBranch.remote })}
           onSelectStash={(record) => {
             inlineStash = record;
+            inlineStashBranchPrompt = null;
           }}
           onSaveStash={() => openStash(null)}
           onApplyStash={(record) => void applyStashFromSidebar(record)}
           onPopStash={(record) => void popStashFromSidebar(record)}
           onStashBranch={(record) => {
             inlineStash = record;
+            inlineStashBranchPromptSeq += 1;
+            inlineStashBranchPrompt = { oid: record.oid, serial: inlineStashBranchPromptSeq };
           }}
           onDeleteStash={(record) => {
             sidebarStashDeleteConfirm = record;
@@ -10509,9 +10597,13 @@
               onSnapshot={mergeSnapshot}
               onFailure={handleMutationError}
               onNotice={notice}
-              onClose={() => (inlineStash = null)}
+              onClose={() => {
+                inlineStash = null;
+                inlineStashBranchPrompt = null;
+              }}
               onOpenChanges={(path) => {
                 inlineStash = null;
+                inlineStashBranchPrompt = null;
                 openConflict(path);
               }}
               onStashChanged={() => {
@@ -10519,6 +10611,7 @@
                 void refreshWorkbenchSidebar();
               }}
               diffAlgorithm={effectiveDiffAlgorithm}
+              branchPromptSerial={inlineStashBranchPrompt?.oid === inlineStash.oid ? inlineStashBranchPrompt.serial : 0}
               onExportStashPatch={(record) => openPatch("export", { kind: "stash", oid: record.oid, message: record.message })}
             />
           </div>

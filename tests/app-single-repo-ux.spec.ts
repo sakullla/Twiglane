@@ -302,12 +302,14 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import WorkbenchSidebar from "../src/lib/components/WorkbenchSidebar.svelte";
 import { fileEditor } from "../src/lib/file-editor.svelte";
 import { pickMenu } from "./select-menu-helpers";
 import { toasts } from "../src/lib/toasts.svelte";
 
 function configureDefaults(options?: {
-  recent?: Array<{ name: string; path: string; host?: string; remotePath?: string }>;
+  recent?: Array<{ name: string; path: string; host?: string; remotePath?: string; projectHostId?: string }>;
+  remoteProjectHosts?: Array<{ workspaceHostId: string; targetId: string; host: string }>;
   diffAlgorithm?: "myers" | "histogram" | "patience" | "minimal";
   autolinks?: Record<string, AutolinkRule[]>;
   snapshot?: StatusSnapshot;
@@ -323,7 +325,7 @@ function configureDefaults(options?: {
     panelWidths: { sidebar: 256, files: 360 },
     git: { available: true, version: "2.45.0", executable: "git", message: "", belowBaseline: false },
     recent,
-    remoteProjectHosts: [],
+    remoteProjectHosts: options?.remoteProjectHosts ?? [],
     settingsWarning: null,
     pullIntegration: "merge",
     autoFetchMinutes: 0,
@@ -1179,5 +1181,334 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     const blockedAmendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
     expect(blockedAmendBtn.disabled).toBe(true);
     expect(blockedAmendBtn.title).toContain("合并或冲突处理进行中");
+  });
+
+  it("T7-A2 P1：侧栏删除储藏持写锁、支持 stale 重试、合并最新 snapshot/generation，且侧栏局部刷新失败保留已加载分组", async () => {
+    const cleanSnapshot: StatusSnapshot = {
+      generation: 5,
+      branch: defaultBranch,
+      files: [makeChange("README.md", "modified", "none")],
+    };
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: cleanSnapshot,
+      recent: [{ name: "twiglane-ux", path: repoPath }],
+    });
+
+    let resolveDelete: ((value: { snapshot: StatusSnapshot; records: StashRecord[] }) => void) | null = null;
+    let deleteAttempt = 0;
+    mocks.deleteStash.mockImplementation((_repo: string, _oid: string, _confirm: boolean, gen: number) => {
+      deleteAttempt += 1;
+      if (deleteAttempt === 1) {
+        return Promise.reject({ code: "stale", message: "仓库状态已变化", generation: gen + 1 });
+      }
+      return new Promise((resolve) => {
+        resolveDelete = resolve;
+      });
+    });
+
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy());
+
+    // 等待侧栏初始分支与储藏就绪
+    const stashBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("WIP on main: quick save"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    expect(document.querySelector("[data-branch-row='main']")).toBeTruthy();
+
+    // 右键储藏 -> 删除储藏… -> 确认删除
+    await fireEvent.contextMenu(stashBtn);
+    const menu = await screen.findByRole("menu");
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /删除储藏/ }));
+    const confirmDialog = await screen.findByRole("dialog", { name: "删除储藏记录" });
+    await fireEvent.click(within(confirmDialog).getByRole("button", { name: "删除储藏" }));
+
+    // 首次返回 stale(6) 后自动使用 generation=6 重试，且写锁在途生效（写入期间不可修订/提交/切换架构）
+    await waitFor(() => expect(mocks.deleteStash).toHaveBeenCalledTimes(2));
+    expect(mocks.deleteStash).toHaveBeenNthCalledWith(1, repoPath, STASH_OID, true, 5, expect.any(Number));
+    expect(mocks.deleteStash).toHaveBeenNthCalledWith(2, repoPath, STASH_OID, true, 6, expect.any(Number));
+    expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")?.disabled).toBe(true);
+
+    // 模拟删除后的侧栏局部刷新：branchState 瞬时失败，但 tagState / stashCount 必须拿到合并后的新 generation=7
+    mocks.branchState.mockRejectedValueOnce(new Error("transient branch read error"));
+    mocks.tagState.mockClear();
+    mocks.stashCount.mockClear();
+
+    resolveDelete!({
+      snapshot: { ...cleanSnapshot, generation: 7 },
+      records: [sampleStashRecords[1]],
+    });
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除储藏记录" })).toBeNull());
+    await waitFor(() => expect(document.querySelector<HTMLButtonElement>("[data-commit-amend]")?.disabled).toBe(false));
+    await waitFor(() => {
+      expect(mocks.tagState).toHaveBeenCalledWith(repoPath, 7, expect.any(Number));
+      expect(mocks.stashCount).toHaveBeenCalledWith(repoPath, 7, expect.any(Number));
+    });
+
+    // branchState 局部读取失败时保留上次已加载的分支列表，不被误覆写为空数组
+    expect(document.querySelector("[data-branch-row='main']")).toBeTruthy();
+  });
+
+  it("T7-A2 P2：selectRepoTab 打开目标仓库失败时不提前抢占活动标签，总览态与活动标签保持与 opened 同步", async () => {
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("README.md", "modified", "none")],
+      },
+      recent: [
+        { name: "twiglane-ux", path: repoPath },
+        { name: "second-repo", path: repoBPath },
+      ],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector(`[data-repo-tab="${repoPath}"]`)).toBeTruthy());
+
+    // 先打开 Repo B 让两个标签都存在于标签栏，再切回 Repo A
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-add]")!);
+    const popover = await screen.findByRole("dialog", { name: "切换仓库" });
+    await fireEvent.click(within(popover).getByRole("option", { name: /second-repo/ }));
+    await waitFor(() =>
+      expect(document.querySelector(`[data-repo-tab="${repoBPath}"]`)?.getAttribute("data-active")).toBe("true"),
+    );
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoPath}"] .repo-tab-main`)!);
+    await waitFor(() =>
+      expect(document.querySelector(`[data-repo-tab="${repoPath}"]`)?.getAttribute("data-active")).toBe("true"),
+    );
+
+    // 进入总览页，随后让打开 Repo B 失败
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-overview]")!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeTruthy());
+
+    mocks.openRepository.mockRejectedValueOnce({ code: "not_found", message: "目录不存在" });
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoBPath}"] .repo-tab-main`)!);
+
+    await waitFor(() => expect(toasts.items.some((item) => item.tone === "error")).toBe(true));
+    // 打开失败：总览页不被误关，Repo B 标签未误激活
+    expect(document.querySelector("[data-workbench-overview]")).toBeTruthy();
+    expect(document.querySelector(`[data-repo-tab="${repoBPath}"]`)?.getAttribute("data-active")).toBeNull();
+
+    // 点击已打开的 Repo A 标签仍可快速退出总览并恢复活动态
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoPath}"] .repo-tab-main`)!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+    expect(document.querySelector(`[data-repo-tab="${repoPath}"]`)?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("T7-A2 P2：工作台总览补齐已绑定 SSH 主机并隔离未绑定独立 SSH 路径，绝不将 ssh:// 混入本机 worktreeOverview", async () => {
+    const boundSshPath = "ssh://host-bound/srv/bound-app";
+    const unboundSshPath = "ssh://host-unbound/srv/standalone-app";
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("README.md", "modified", "none")],
+      },
+      remoteProjectHosts: [{ workspaceHostId: "ws-bound-1", targetId: "host-bound", host: "bound.example" }],
+      recent: [
+        { name: "twiglane-ux", path: repoPath },
+        { name: "bound-app", path: boundSshPath, host: "bound.example", remotePath: "/srv/bound-app" },
+        { name: "standalone-app", path: unboundSshPath, host: "solo.example", remotePath: "/srv/standalone-app" },
+      ],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector("[data-repo-tab-overview]")).toBeTruthy());
+
+    mocks.worktreeOverview.mockClear();
+    mocks.worktreeOverview.mockResolvedValue({
+      items: [
+        {
+          path: repoPath,
+          mainPath: repoPath,
+          linked: false,
+          branch: "main",
+          detached: false,
+          unborn: false,
+          dirty: true,
+          conflicted: false,
+          ahead: 0,
+          behind: 0,
+          missing: false,
+          status: "ready",
+          note: "",
+        },
+      ],
+    });
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-overview]")!);
+    const overviewEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-workbench-overview]");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+
+    await waitFor(() => expect(mocks.worktreeOverview).toHaveBeenCalled());
+    for (const call of mocks.worktreeOverview.mock.calls) {
+      const paths = call[0] as string[];
+      expect(paths).not.toContain(boundSshPath);
+      expect(paths).not.toContain(unboundSshPath);
+    }
+
+    // 已绑定 SSH 显示「SSH 尚未核对」（按需连接），未绑定独立 SSH 显示「位置未关联」
+    await waitFor(() => {
+      expect(overviewEl.textContent).toContain("bound-app");
+      expect(overviewEl.textContent).toContain("SSH 尚未核对");
+      expect(overviewEl.textContent).toContain("standalone-app");
+      expect(overviewEl.textContent).toContain("位置未关联");
+    });
+  });
+
+  it("T7-A2 P3：侧栏储藏右键「从储藏新建分支…」在同条储藏已预览时也能立即弹出建分支弹窗，普通点击不误弹", async () => {
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("README.md", "modified", "none")],
+      },
+      recent: [{ name: "twiglane-ux", path: repoPath }],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+
+    // 先点击储藏，让 StashInlineView 已挂载并预览同一条储藏
+    const stashBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("WIP on main: quick save"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(stashBtn);
+    await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull();
+
+    // 对同一条已预览的储藏右键 -> 「从储藏新建分支…」：立即弹出建分支弹窗
+    await fireEvent.contextMenu(stashBtn);
+    const menu = await screen.findByRole("menu");
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /从储藏新建分支/ }));
+    const branchDialog = await screen.findByRole("dialog", { name: "从储藏新建分支" });
+    expect(branchDialog).toBeTruthy();
+
+    // 关闭弹窗并普通点击另一条储藏：不应误触发建分支弹窗
+    await fireEvent.click(within(branchDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull());
+    const secondStashBtn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find(
+      (el) => el.textContent?.includes("WIP on main: earlier work"),
+    )!;
+    await fireEvent.click(secondStashBtn);
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull();
+  });
+
+  it("T7-A2 P2/P3：WorkbenchSidebar 展开/收起某分组不重置其他虚拟列表滚动；mock-api staged=true 图片 filePreview 区分新旧版本", async () => {
+    const manyLocal = Array.from({ length: 90 }, (_, index) => ({
+      name: index === 0 ? "main" : `branch-${String(index).padStart(3, "0")}`,
+      fullName: index === 0 ? "refs/heads/main" : `refs/heads/branch-${String(index).padStart(3, "0")}`,
+      remote: false,
+      current: index === 0,
+      oid: HEAD_OID,
+      targetOid: HEAD_OID,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      gone: false,
+      worktree: null,
+      lastCommitAt: 1_700_000_000 + index,
+      lastCommitSummary: `commit ${index}`,
+    }));
+    const manyRemote = Array.from({ length: 5 }, (_, index) => ({
+      name: `origin/r-${index}`,
+      fullName: `refs/remotes/origin/r-${index}`,
+      remote: true,
+      current: false,
+      oid: HEAD_OID,
+      targetOid: HEAD_OID,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      gone: false,
+      worktree: null,
+      lastCommitAt: 1_700_000_000 + index,
+      lastCommitSummary: `remote ${index}`,
+    }));
+
+    const { container } = render(WorkbenchSidebar, {
+      props: {
+        currentRepoPath: repoPath,
+        activeView: "changes",
+        changedCount: 2,
+        showFilesView: true,
+        hasReviewSource: false,
+        reviewCount: 0,
+        branchGroups: false,
+        currentBranch: "main",
+        defaultBranch: "main",
+        mergeBases: ["main"],
+        branches: [...manyLocal, ...manyRemote],
+        stashes: [],
+        tags: [],
+        worktrees: [],
+        submodules: [],
+        onSelectView: () => {},
+      },
+    });
+
+    const localList = container.querySelector<HTMLElement>('[data-sidebar-section="local"] [data-virtualized="true"]')!;
+    expect(localList).toBeTruthy();
+    localList.scrollTop = 280;
+    await fireEvent.scroll(localList);
+    expect(localList.scrollTop).toBe(280);
+
+    // 切换远程分支分组的展开/收起，不应重置本地分支虚拟列表的 scrollTop
+    const remoteToggle = container.querySelector<HTMLButtonElement>('[data-sidebar-section="remote"] .wb-section-toggle')!;
+    await fireEvent.click(remoteToggle);
+    await tick();
+    expect(localList.scrollTop).toBe(280);
+    await fireEvent.click(remoteToggle);
+    await tick();
+    expect(localList.scrollTop).toBe(280);
+
+    // 验证 scripts/ui-preview/mock-api.ts 的 staged=true 图片预览返回不同的新旧版本图像与体积
+    const mockApiPath = "../scripts/ui-preview/mock-api";
+    const mockPreview = (await import(/* @vite-ignore */ mockApiPath)) as {
+      api: {
+        loadDiff: (repo: string, path: string, staged: boolean, gen: number) => Promise<DiffResponse>;
+        filePreview: (
+          repo: string,
+          source: { revision?: string; path?: string } | null | undefined,
+          gen: number,
+        ) => Promise<{ size: number; dataUrl: string }>;
+      };
+    };
+    const stagedDiff = await mockPreview.api.loadDiff(
+      "C:/Users/dev/project/twiglane",
+      "assets/logo.png",
+      true,
+      1,
+    );
+    expect(stagedDiff.preview?.old?.revision).toBe("HEAD");
+    expect(stagedDiff.preview?.new?.revision).toBe("index:new");
+    const oldPreview = await mockPreview.api.filePreview(
+      "C:/Users/dev/project/twiglane",
+      stagedDiff.preview?.old,
+      1,
+    );
+    const newPreview = await mockPreview.api.filePreview(
+      "C:/Users/dev/project/twiglane",
+      stagedDiff.preview?.new,
+      1,
+    );
+    expect(oldPreview.size).not.toBe(newPreview.size);
+    expect(oldPreview.dataUrl).not.toBe(newPreview.dataUrl);
   });
 });

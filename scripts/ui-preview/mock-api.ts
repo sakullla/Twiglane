@@ -288,7 +288,7 @@ function imageSides(
   return {
     repository: repo,
     old: { revision: oldRevision ?? (staged ? "HEAD" : "index"), path: oldPath },
-    new: { revision: newRevision ?? (staged ? "index" : "worktree"), path },
+    new: { revision: newRevision ?? (staged ? "index:new" : "worktree"), path },
   };
 }
 

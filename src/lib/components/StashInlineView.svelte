@@ -59,6 +59,8 @@
     onStashChanged?: () => void;
     diffAlgorithm?: DiffAlgorithm;
     onExportStashPatch?: (record: StashRecord) => void;
+    /** 外部单调递增触发信号：大于上次已处理值时立即打开「从储藏新建分支」弹窗。 */
+    branchPromptSerial?: number;
   }
 
   let {
@@ -75,6 +77,7 @@
     onStashChanged,
     diffAlgorithm = "myers",
     onExportStashPatch,
+    branchPromptSerial = 0,
   }: Props = $props();
 
   let detail = $state<StashDetail | null>(null);
@@ -296,6 +299,16 @@
       return () => {
         cancelled = true;
       };
+    });
+  });
+
+  let handledBranchPromptSerial = 0;
+  $effect(() => {
+    const serial = branchPromptSerial;
+    if (!serial || serial === handledBranchPromptSerial) return;
+    handledBranchPromptSerial = serial;
+    untrack(() => {
+      void openBranchModal();
     });
   });
 

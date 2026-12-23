@@ -1627,6 +1627,7 @@
   let lastListEl: HTMLDivElement | null = null;
   let lastListRowHeight = 0;
   let lastListCount = 0;
+  let pendingScrollSync = false;
   $effect(() => {
     const host = list;
     const mode = wideCanvas;
@@ -1647,8 +1648,12 @@
       lastListEl = host;
       lastListRowHeight = height;
       lastListCount = count;
-      if (!hadPrev || count === 0) return;
-      if (!remounted && !heightChanged && !shrunk && !(isActive && host.scrollTop !== scrollTop)) return;
+      if (!hadPrev || count === 0) {
+        pendingScrollSync = false;
+        return;
+      }
+      const needsSync = remounted || heightChanged || shrunk;
+      if (!needsSync && !(isActive && pendingScrollSync)) return;
       const hostViewport = host.clientHeight > 0 ? host.clientHeight : viewport;
       const totalHeight = count * height;
       const maxScroll = Math.max(0, totalHeight - Math.max(hostViewport, height));
@@ -1656,13 +1661,16 @@
       if (heightChanged && prevHeight > 0) {
         nextTop = Math.round((scrollTop / prevHeight) * height);
       }
-      if ((remounted || heightChanged || shrunk) && nextTop > maxScroll) {
+      if ((needsSync || pendingScrollSync) && nextTop > maxScroll) {
         nextTop = maxScroll;
       }
       if (nextTop < 0) nextTop = 0;
       if (nextTop !== scrollTop) scrollTop = nextTop;
-      if (isActive && (remounted || heightChanged || shrunk || host.scrollTop !== nextTop)) {
-        host.scrollTop = nextTop;
+      if (isActive) {
+        if (host.scrollTop !== nextTop) host.scrollTop = nextTop;
+        pendingScrollSync = false;
+      } else {
+        pendingScrollSync = true;
       }
     });
   });

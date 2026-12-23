@@ -193,14 +193,38 @@ describe("R7：图片可视化差异对比（BinaryPreview）", () => {
           : imageResult("new", { size: 768 }),
       ),
     );
-    render(BinaryPreview, { sources, generation: 1, disabled: false });
+    const addedMissingView = render(BinaryPreview, { sources, generation: 1, disabled: false });
     expect(await screen.findByAltText("改动后：assets/logo.png")).toBeTruthy();
     expect(screen.queryByAltText("改动前：assets/logo.png")).toBeNull();
     expect(screen.getByText("新增")).toBeTruthy();
+    addedMissingView.unmount();
+
+    // 新增图片（历史/MR-PR/compare/未跟踪储藏契约：sources.old === null + diffMode: true）
+    const addedOnlySources: PreviewSources = {
+      repository: "/repo",
+      old: null,
+      new: { revision: "b".repeat(40), path: "assets/added.png" },
+    };
+    filePreview.mockResolvedValue(imageResult("new", { size: 768 }));
+    render(BinaryPreview, {
+      sources: addedOnlySources,
+      generation: 1,
+      disabled: false,
+      diffMode: true,
+      newSize: 768,
+    });
+    expect(await screen.findByAltText("改动后：assets/added.png")).toBeTruthy();
+    expect(screen.queryByAltText(/当前文件/)).toBeNull();
+    expect(screen.queryByAltText(/改动前/)).toBeNull();
+    expect(screen.getByRole("region", { name: "改动后预览" })).toBeTruthy();
+    expect(screen.getByText("新增")).toBeTruthy();
+    expect(screen.getByText("没有改动前版本，无法并排比较")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "改动前" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "卷帘" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("超限、损坏与远端组件缺少能力时优雅降级为二进制体积摘要并明确说明原因", async () => {
-    // 1. 远端 SSH 组件缺少 filePreview 能力
+    // 1. 远端 SSH 组件缺少 filePreview 能力（图片文件）
     filePreview.mockRejectedValue({
       code: "unsupported_capability",
       message: "远端组件版本过旧，不支持文件预览。",
@@ -216,9 +240,31 @@ describe("R7：图片可视化差异对比（BinaryPreview）", () => {
       expect(document.querySelectorAll("[data-preview-fallback='remote-unsupported']")).toHaveLength(2),
     );
     expect(screen.getAllByText("远端组件暂不支持图片预览")).toHaveLength(2);
-    expect(screen.getAllByText(/请升级 SSH 远端组件/)).toHaveLength(2);
+    expect(screen.getAllByText(/请升级 SSH 远端组件以启用图片可视化对比/)).toHaveLength(2);
     expect(screen.getAllByText(/4 KB → 8 KB.*增大 4 KB/)).toHaveLength(2);
     remoteView.unmount();
+
+    // 1b. 远端 SSH 组件缺少 filePreview 能力（非图片压缩包/LFS 文件使用通用文件预览文案）
+    const archiveSources: PreviewSources = {
+      repository: "/repo",
+      old: { revision: "a".repeat(40), path: "dist/release.zip" },
+      new: { revision: "b".repeat(40), path: "dist/release.zip" },
+    };
+    const remoteArchiveView = render(BinaryPreview, {
+      sources: archiveSources,
+      generation: 1,
+      disabled: false,
+      oldSize: 4096,
+      newSize: 8192,
+    });
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-preview-fallback='remote-unsupported']")).toHaveLength(2),
+    );
+    expect(screen.getAllByText("远端组件暂不支持文件预览")).toHaveLength(2);
+    expect(screen.getAllByText(/请升级 SSH 远端组件以启用文件预览/)).toHaveLength(2);
+    expect(screen.queryByText(/图片预览|图片可视化对比/)).toBeNull();
+    expect(screen.getAllByText(/4 KB → 8 KB.*增大 4 KB/)).toHaveLength(2);
+    remoteArchiveView.unmount();
 
     // 2. 体积超限
     filePreview.mockImplementation((_repo, source) =>
@@ -393,5 +439,48 @@ describe("R6/R7：DiffView 工具条分组、Hunk 上下文锚点与图片差异
     await waitFor(() =>
       expect(within(region).getAllByText(/2 KB → 1 KB.*减小 1 KB/).length).toBeGreaterThan(0),
     );
+  });
+
+  it("DiffView 渲染提交历史/MR-PR 新增图片（sources.old === null）时透传 diffMode，展示「新增」徽标与「改动后」标签", async () => {
+    filePreview.mockResolvedValue(imageResult("new", { size: 1536 }));
+    const addedImageDiff: DiffResponse = {
+      generation: 4,
+      path: "assets/new-banner.png",
+      staged: false,
+      binary: true,
+      text: null,
+      complete: true,
+      truncated: false,
+      snapshot: "snap-added-img",
+      offset: 0,
+      totalLines: 0,
+      additions: 0,
+      deletions: 0,
+      oldSize: null,
+      newSize: 1536,
+      summary: "",
+      preview: {
+        repository: "/repo",
+        old: null,
+        new: { revision: "c".repeat(40), path: "assets/new-banner.png" },
+      },
+      lines: [],
+      hunks: [],
+    };
+    render(DiffView, {
+      selection: { path: "assets/new-banner.png", side: "unstaged" },
+      diff: addedImageDiff,
+      error: null,
+      loading: false,
+      disabled: false,
+      readOnly: true,
+      onStageHunk: () => {},
+      onLoadMore: () => {},
+    });
+    const region = await screen.findByRole("region", { name: "文件内容预览" });
+    expect(await within(region).findByAltText("改动后：assets/new-banner.png")).toBeTruthy();
+    expect(within(region).queryByText("当前文件")).toBeNull();
+    expect(within(region).getByText("新增")).toBeTruthy();
+    expect(within(region).getByText("没有改动前版本，无法并排比较")).toBeTruthy();
   });
 });

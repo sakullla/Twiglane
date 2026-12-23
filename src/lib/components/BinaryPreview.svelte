@@ -35,6 +35,7 @@
 
   /** 严守静态图片隔离：仅允许已知图片 MIME 的 base64 data URL，绝不加载脚本或外部资源。 */
   const SAFE_IMAGE_DATA_URL = /^data:image\/(png|jpeg|gif|webp|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i;
+  const IMAGE_PATH_PATTERN = /\.(png|jpe?g|gif|webp|bmp|ico|svg)$/i;
   const REMOTE_UNSUPPORTED_CODES = new Set([
     "remote_unsupported",
     "unsupported_operation",
@@ -46,14 +47,19 @@
     return SAFE_IMAGE_DATA_URL.test(url.trim()) ? url : null;
   }
 
+  function isImagePath(path: string | null | undefined): boolean {
+    return Boolean(path && IMAGE_PATH_PATTERN.test(path.trim()));
+  }
+
   function isRemoteUnsupported(pane: Pane): boolean {
     return Boolean(pane.errorCode && REMOTE_UNSUPPORTED_CODES.has(pane.errorCode));
   }
 
-  let { sources, generation, disabled, oldSize = null, newSize = null, onGeneration }: {
+  let { sources, generation, disabled, diffMode = false, oldSize = null, newSize = null, onGeneration }: {
     sources: PreviewSources;
     generation: number;
     disabled: boolean;
+    diffMode?: boolean;
     oldSize?: number | null;
     newSize?: number | null;
     onGeneration?: (generation: number) => void;
@@ -134,10 +140,11 @@
   );
   let overlayMode = $derived(mode === "swipe" || mode === "onion");
   /**
-   * 单当前文件语境：只有工作区版本（文件视图的资源页就是这种）。
-   * 这时版本选择与「没有改动前版本」都没有意义，隐藏它们，标签改成「当前文件」。
+   * 单当前文件语境：非差异语境下只有工作区版本（文件视图的资源页就是这种）。
+   * 这时版本选择与「没有改动前版本」都没有意义，隐藏它们，标签改成「当前文件」；
+   * 差异语境（diffMode）中 sources.old === null 表示新增文件，仍保留「改动后」「新增」状态标记与单侧提示。
    */
-  let single = $derived(!sources.old && !!sources.new);
+  let single = $derived(!diffMode && !sources.old && !!sources.new);
   function paneSize(side: Side): number | null {
     return panes[side].result?.size ?? panes[side].lastSize ?? (side === "old" ? oldSize : newSize) ?? null;
   }
@@ -689,17 +696,22 @@
             <p>{pane.refreshing ? "正在刷新这个版本…" : "正在读取预览"}</p>
           </div>
         {:else if remoteUnsupported}
+          {@const imagePreview = isImagePath(source?.path ?? sources.new?.path ?? sources.old?.path)}
           <div class="preview-fallback" role="status" data-preview-fallback="remote-unsupported">
             <Icon name="alert-circle" size={24} />
-            <strong>远端组件暂不支持图片预览</strong>
+            <strong>{imagePreview ? "远端组件暂不支持图片预览" : "远端组件暂不支持文件预览"}</strong>
             <p>{pane.error}</p>
-            <p class="fallback-hint">请升级 SSH 远端组件以启用图片可视化对比，当前以二进制体积摘要展示。</p>
+            <p class="fallback-hint">
+              {imagePreview
+                ? "请升级 SSH 远端组件以启用图片可视化对比，当前以二进制体积摘要展示。"
+                : "请升级 SSH 远端组件以启用文件预览，当前以二进制体积摘要展示。"}
+            </p>
             {#if sizeSummary}
               <p class="fallback-size meta-num">{sizeSummary.text}{#if sizeDeltaText} · {sizeDeltaText}{/if}</p>
             {:else if sideBytes != null}
               <p class="fallback-size meta-num">{formatBytes(sideBytes)}</p>
             {/if}
-            <button type="button" class="btn btn-secondary btn-sm" disabled={pane.downloading} onclick={() => retries[side]++}>重试</button>
+            <button type="button" class="btn btn-secondary btn-sm" title={pane.downloading ? "正在下载" : "重新读取预览"} disabled={pane.downloading} onclick={() => retries[side]++}>重试</button>
           </div>
         {:else if !pane.error}
           <div class="preview-message preview-fallback" role="status" data-preview-fallback={pane.result?.kind ?? "missing"}>

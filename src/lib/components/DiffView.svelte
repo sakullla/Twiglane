@@ -3175,6 +3175,7 @@
       <BinaryPreview
         sources={currentDiff.preview}
         generation={currentDiff.generation}
+        diffMode
         oldSize={currentDiff.oldSize}
         newSize={currentDiff.newSize}
         {disabled}

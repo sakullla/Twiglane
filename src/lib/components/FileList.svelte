@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { tick, untrack, type Snippet } from "svelte";
   import { buildNestedPathTree } from "../file-tree-list";
   import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
   import { listViewPrefs, setChangesListMode, type FileListViewMode } from "../list-view-prefs.svelte";
@@ -54,6 +54,8 @@
   };
 
   interface Props {
+    /** 工具行末尾的外壳动作（临时保存、更多工作区工具）：不再为它们单独占一行标题。 */
+    tools?: Snippet;
     files: FileChange[];
     /** 调用方已按状态分组时复用同一批文件行。 */
     fileGroups?: ReturnType<typeof groupFiles>;
@@ -169,6 +171,7 @@
   const ROW_GAP = 2;
 
   let {
+    tools,
     files,
     fileGroups,
     selected,
@@ -1467,6 +1470,7 @@
       onclick={() => setChangesListMode("tree")}
     ><Icon name="folder" size={14} /></button>
   </div>
+  {#if tools}<div class="workbench-pane-bar">{@render tools()}</div>{/if}
 </div>
 {#if pendingSubmodules.length > 0 && onSubmoduleUpdate}
   <div class="submodule-bar" role="region" aria-label="子模块" data-submodule-bar>

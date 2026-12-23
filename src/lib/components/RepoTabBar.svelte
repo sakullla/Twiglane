@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { tabDisplayHints, tabKeyFor, type RepoTab } from "../repo-tabs.svelte";
   import { isImeComposing, isTextEntry } from "../shortcut-bindings.svelte";
-  import { BUSY_REASON, displayPath, hueOf, repoBadgeLetters } from "../ui";
+  import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter, repoBadgeLetters } from "../ui";
   import { WINDOW_PLATFORM, type WindowPlatform } from "../window";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -20,6 +20,8 @@
     platform?: WindowPlatform;
     /** 顶部独立挂载时按平台避让系统窗口控制区（macOS 左 78px / Windows 右 138px）。 */
     reserveWindowControls?: boolean;
+    /** 嵌在标题栏里：没有自己的底色与分隔线，新建按钮紧跟最后一个标签。 */
+    embedded?: boolean;
     /** 是否启用 Alt+1..9 切签、Ctrl+Tab / Ctrl+Shift+Tab 轮换标签与 ⌘/Ctrl+Shift+T 恢复最近关闭标签。 */
     enableShortcuts?: boolean;
     onSelectTab: (path: string) => void;
@@ -40,6 +42,7 @@
     disabledReason = null,
     platform = WINDOW_PLATFORM,
     reserveWindowControls = true,
+    embedded = false,
     enableShortcuts = true,
     onSelectTab,
     onCloseTab,
@@ -90,6 +93,16 @@
       tabMenu = null;
       tabMenuReturnFocus = null;
     }
+  });
+
+  // 标签放不下时，切到哪个就把哪个滚进视野。
+  $effect(() => {
+    const tab = tabs[activeTabIndex];
+    if (!embedded || overviewActive || !tab) return;
+    // 计数稍后才读到，标签会变宽：一并跟踪，保证关闭按钮也在视野里。
+    void [tab.dirtyCount, tab.conflictCount];
+    const list = tablistEl;
+    void tick().then(() => list?.querySelector('[data-active="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
   });
 
   function tabTooltip(tab: RepoTab): string {
@@ -286,6 +299,7 @@
 
 <nav
   class="repo-tabbar"
+  class:embedded
   class:repo-tabbar-macos={reserveWindowControls && platform === "macos"}
   class:repo-tabbar-windows={reserveWindowControls && platform === "windows"}
   aria-label="多仓库工作台标签栏"
@@ -318,6 +332,9 @@
     role="tablist"
     aria-label="已打开的仓库标签"
     bind:this={tablistEl}
+    onwheel={(event) => {
+      if (event.deltaX === 0) event.currentTarget.scrollLeft += event.deltaY;
+    }}
   >
     {#each tabs as tab, index (tab.key)}
       {@const isActive = !overviewActive && activeKey === tab.key}
@@ -352,7 +369,8 @@
           }}
         >
           <span class="repo-badge repo-tab-badge" style={`--hue:${hueOf(tab.path)}`} aria-hidden="true">
-            {badgeLetters[index] ?? "?"}
+            <!-- 标签上名字就在徽标旁边，嵌入标题栏时直接用首字符；区分字符留给没有名字可看的地方。 -->
+            {embedded ? repoBadgeLetter(tab.name, [tab.name]) : (badgeLetters[index] ?? "?")}
           </span>
           {#if tab.remote}
             <span class="repo-tab-remote" title={tab.host ? `远端主机 ${tab.host}` : "SSH 远端仓库"} aria-hidden="true">
@@ -379,10 +397,11 @@
             {:else if hasDirty}
               <span class="repo-tab-pill warning" data-tab-dirty aria-label={`${tab.dirtyCount} 个未提交改动`}>{tab.dirtyCount}</span>
             {/if}
-            {#if ahead > 0}
+            <!-- 当前仓库的同步计数由侧栏（或标题栏）的同步按钮显示，标签上不重复。 -->
+            {#if ahead > 0 && !(embedded && isActive)}
               <span class="repo-tab-sync ahead" data-tab-ahead aria-label={`待推送 ${ahead} 个提交`}>↑{ahead}</span>
             {/if}
-            {#if behind > 0}
+            {#if behind > 0 && !(embedded && isActive)}
               <span class="repo-tab-sync behind" data-tab-behind aria-label={`待拉取 ${behind} 个提交`}>↓{behind}</span>
             {/if}
           </span>
@@ -432,7 +451,7 @@
       </button>
     {/if}
 
-    {#if tabs.length > 0}
+    {#if tabs.length > (embedded ? 1 : 0)}
       <button
         type="button"
         class="repo-tab-overflow-btn"
@@ -591,6 +610,59 @@
   }
   .repo-tabbar-windows {
     padding-right: 138px;
+  }
+
+  /* 嵌在标题栏里：像浏览器标签一样排开，新建按钮紧跟最后一个标签。 */
+  .repo-tabbar.embedded {
+    flex: 0 1 auto;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .embedded .repo-tablist {
+    flex: 0 1 auto;
+  }
+  .embedded .repo-tab-overview,
+  .embedded .repo-tab-shell {
+    height: var(--control-h-28);
+  }
+  /* 标签按内容取宽，放不下时横向滚动；仓库名始终完整优先，来源线索先省略。 */
+  .embedded .repo-tab-shell {
+    position: relative;
+    flex: none;
+    min-width: 0;
+  }
+  .embedded .repo-tab-name {
+    flex: none;
+    max-width: 150px;
+  }
+  .embedded .repo-tab-hint {
+    max-width: 84px;
+  }
+  .embedded .repo-tab-shell.active,
+  .embedded .repo-tab-overview.active {
+    border-color: var(--border);
+  }
+  .embedded .repo-tab-shell:not(.active) .repo-tab-main {
+    padding-right: var(--space-8);
+  }
+  /* 后台标签的关闭按钮悬停时才盖上来，平时不占宽度。 */
+  .embedded .repo-tab-shell:not(.active) .repo-tab-close {
+    position: absolute;
+    right: 0;
+    background: var(--surface-3);
+    opacity: 0;
+  }
+  .embedded .repo-tab-shell:is(:hover, :focus-within) .repo-tab-close {
+    opacity: 1;
+  }
+  .embedded .repo-tab-overflow-btn {
+    border-color: transparent;
+    background: transparent;
+  }
+  .embedded .repo-tab-overflow-btn:hover:not(:disabled) {
+    background: var(--hover);
   }
 
   .repo-tab-overview {

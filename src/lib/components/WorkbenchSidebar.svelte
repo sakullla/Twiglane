@@ -1587,58 +1587,64 @@
     height: 100%;
     min-width: 0;
     min-height: 0;
-    background: var(--surface-2);
     color: var(--fg);
     user-select: none;
     -webkit-user-select: none;
   }
 
+  /* 主视图是并排的分段：一行说清「看什么」，把竖向空间留给下面的分支与储藏。 */
   .wb-nav {
     display: flex;
-    flex-direction: column;
     gap: var(--space-2);
-    padding: var(--space-8);
-    border-bottom: 1px solid var(--border);
+    margin: 0 var(--space-6) 0 var(--space-8);
+    padding: var(--space-2);
+    border-radius: var(--radius);
+    background: var(--hover);
     flex: none;
   }
 
   .wb-nav-item {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: var(--space-8);
-    height: var(--control-h-30);
-    padding: 0 var(--space-8);
+    justify-content: center;
+    gap: var(--space-6);
+    flex: 1 1 auto;
+    min-width: 0;
+    height: var(--control-h-28);
+    padding: 0 var(--space-6);
     border-radius: var(--radius-sm);
     color: var(--fg-muted);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
-    text-align: left;
-    transition: var(--transition-colors);
+    transition: var(--transition-interactive);
   }
   .wb-nav-item:hover {
-    background: var(--hover);
     color: var(--fg);
   }
   .wb-nav-item.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: var(--segmented-active-bg);
+    color: var(--fg);
     font-weight: var(--weight-semibold);
+    box-shadow: var(--segmented-active-shadow);
+  }
+  .wb-nav-item.active > :global(.icon) {
+    color: var(--accent-text);
   }
   .wb-nav-item:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
   }
+  /* 有审查时是四项，图标让位给文字和计数。 */
+  .wb-nav:has(> :nth-child(4)) .wb-nav-item > :global(.icon) {
+    display: none;
+  }
 
   .wb-nav-label {
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .wb-filter {
-    padding: var(--space-8) var(--space-8) var(--space-6);
+    padding: var(--space-8) var(--space-6) var(--space-4) var(--space-8);
     flex: none;
   }
 
@@ -1729,6 +1735,16 @@
 
   .wb-section-action {
     flex: none;
+    color: var(--fg-subtle);
+  }
+  /* 分组计数是弱信息：只留数字，不再每组一枚胶囊；没有「新建」的分组补齐右侧空位，数字对成一列。 */
+  .wb-section-toggle .count {
+    background: none;
+    color: var(--fg-subtle);
+    font-weight: var(--weight-medium);
+  }
+  .wb-section-head:not(:has(.wb-section-action)) {
+    padding-right: calc(var(--control-h-24) + var(--space-2));
   }
 
   .wb-section-empty {

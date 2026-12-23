@@ -27,6 +27,7 @@
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import {
     commitFileLabel,
+    commitPrefix,
     commitLineStat,
     commitLineTotalLabel,
     commitLineTotals,
@@ -280,16 +281,18 @@
     multiFileReads.close(); multiDiffReads.close();
   });
 
-  /** 经典模式提交行两行排布 52px，宽画布表格式单行 34px；提交里的文件行同为单行 30px。 */
+  /** 经典模式提交行两行排布 52px，宽画布表格式单行 30px；提交里的文件行同为单行 30px。 */
   const CLASSIC_ROW_HEIGHT = 52;
-  const WIDE_ROW_HEIGHT = 34;
+  const WIDE_ROW_HEIGHT = 30;
   const FILE_ROW_HEIGHT = 30;
   const UNION_ROW_HEIGHT = 30;
   const FILES_WIDTH_KEY = "twiglane.commitFilesWidth";
   const HISTORY_SPLIT_KEY = "twiglane.historySplit";
   const HISTORY_SPLIT_HEIGHT_KEY = "twiglane.historySplitHeight";
   const HISTORY_SPLIT_WIDTH_KEY = "twiglane.historySplitWidth";
-  const DEFAULT_WIDE_LIST_HEIGHT = 300;
+  const DEFAULT_WIDE_LIST_HEIGHT = 336;
+  /** 提交里的文件少于这个数时一眼就能看完，不显示筛选框。 */
+  const FILE_FILTER_THRESHOLD = 8;
   const MIN_WIDE_LIST_HEIGHT = 150;
   const MIN_WIDE_DETAIL_HEIGHT = 180;
   const DEFAULT_WIDE_LIST_WIDTH = 520;
@@ -1502,7 +1505,15 @@
   let pendingJumpTag = $state<string | null>(null);
   let lastExternalRefKey = "";
 
-  let wideListHeightShown = $derived(fitWideListHeight(wideListHeight, wideContainerHeight));
+  let wideListHeightShown = $derived(
+    fitWideListHeight(
+      // 没拖过时按容器比例收：矮窗口里列表不把详情挤没；拖过之后尊重用户的高度。
+      wideListHeight === DEFAULT_WIDE_LIST_HEIGHT && wideContainerHeight > 0
+        ? Math.min(DEFAULT_WIDE_LIST_HEIGHT, Math.round(wideContainerHeight * 0.45))
+        : wideListHeight,
+      wideContainerHeight,
+    ),
+  );
   let wideListWidthShown = $derived(fitWideListWidth(wideListWidth, wideContainerWidth));
   let rowHeight = $derived(wideCanvas ? WIDE_ROW_HEIGHT : CLASSIC_ROW_HEIGHT);
 
@@ -4413,6 +4424,7 @@
           {@const bisectBadges = bisectBadgesFor(commit.oid)}
           {@const rowStashes = stashesByParent.get(commit.oid) ?? []}
           {@const collapsibleCount = wideCanvas ? (collapsibleMergeCounts.get(commit.oid) ?? 0) : 0}
+          {@const prefix = wideCanvas && !activeQuery ? commitPrefix(commit.summary) : null}
           {@const collapsedSummary = wideCanvas ? (collapsedMergeMap.get(commit.oid) ?? null) : null}
           <div
             id={"history-commit-" + commit.oid}
@@ -4510,7 +4522,7 @@
                     <span>{rowStashes.length > 1 ? `临时保存 ×${rowStashes.length}` : "临时保存"}</span>
                   </button>
                 {/if}
-                <span class="hr-summary"><AutolinkText text={commit.summary} rules={autolinkRules} query={activeQuery} /></span>
+                <span class="hr-summary">{#if prefix}<span class={`hr-prefix ${prefix.tone}`}>{prefix.type}<span class="hr-prefix-scope">{prefix.scope}</span></span>{" "}{/if}<AutolinkText text={prefix?.rest ?? commit.summary} rules={autolinkRules} query={activeQuery} /></span>
                 {#if commit.parents.length > 1 && collapsibleCount === 0}
                   <span class="hr-merge" title={parentCaption(commit.parents)}><Icon name="merge" size={11} />合并</span>
                 {/if}
@@ -4780,17 +4792,17 @@
           </div>
         {/if}
         {@render historyListNotices()}
-        {#if displayedCommits.length > 0 && !listError && !statusText}
+        {#if displayedCommits.length > 0 && !statusText}
           <div class="history-table-head" class:with-graph={graphOn} role="presentation" style={`--graph-width:${graphWidth}px`}>
-            {#if graphOn}<span class="ht-col ht-col-graph">图谱</span>{/if}
-            <span class="ht-col ht-col-summary">提交与引用</span>
+            {#if graphOn}<span class="ht-col-graph"><span class="sr-only">图谱</span></span>{/if}
+            <!-- 条数、回到最新和清除筛选都在表头：列表下面不再单独留一行。 -->
+            <div class="ht-col-summary"><span class="sr-only">提交与引用</span>{@render historyPager()}</div>
             <span class="ht-col ht-col-author">作者</span>
             <span class="ht-col ht-col-time">时间</span>
             <span class="ht-col ht-col-hash">哈希</span>
           </div>
         {/if}
         {@render historyCommitList()}
-        {@render historyPager()}
       </div>
       <!-- 宽画布可聚焦分隔条：上下分栏调节高度，左右分栏调节宽度。 -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -5407,7 +5419,7 @@
                 <button type="button" class="btn btn-ghost btn-sm" data-history-collapse-all onclick={collapseAllFiles}>全部折叠</button>
               </div>
             {/if}
-            {#if detail.files.length > 0}
+            {#if detail.files.length > FILE_FILTER_THRESHOLD || fileFilter}
               <div class="commit-files-filter">
                 <div class="field sm">
                   <Icon name="search" size={13} />
@@ -5845,6 +5857,10 @@
   .commit-head-fold {
     flex: none;
   }
+  .commit-head-fold[aria-expanded="true"]:not(:hover) {
+    background: transparent;
+    color: var(--fg-subtle);
+  }
   /* 拓扑只是一条紧凑的竖条：每行只画自己的竖线、节点和行内斜线，没有全尺寸历史 SVG。
      绘图段不放在行里：行有圆角与溢出裁切（不同 WebView 对 overflow-x: clip 的支持也不一致），
      线画在行里会在行与行之间断开。绘图层与行同处虚拟空间，每段占满 ROW_HEIGHT 的行槽，
@@ -6158,9 +6174,7 @@
     gap: var(--space-6);
     flex: none;
     min-width: 0;
-    padding: var(--space-8) var(--space-10);
-    border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
+    padding: var(--space-8) var(--space-8) var(--space-6);
   }
   .history-wide-scope {
     flex: 0 1 200px;
@@ -6247,14 +6261,28 @@
     align-items: center;
     gap: var(--space-8);
     flex: none;
-    height: var(--control-h-26);
+    height: var(--control-h-24);
     padding: 0 calc(var(--space-6) + var(--space-10) + 1px) 0 calc(var(--space-6) + var(--space-8) + 1px);
     border-bottom: 1px solid var(--border);
-    background: var(--surface-2);
     color: var(--fg-subtle);
     font-size: var(--text-xs);
-    font-weight: var(--weight-semibold);
+    font-weight: var(--weight-medium);
     user-select: none;
+  }
+  .history-table-head .history-pager {
+    display: flex;
+    min-height: 0;
+    padding: 0;
+  }
+  .history-table-head .pager-range {
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+  .history-table-head .history-pager .btn {
+    height: var(--control-h-20);
+    padding: 0 var(--space-6);
+    font-size: var(--text-xs);
   }
   .ht-col {
     overflow: hidden;
@@ -6326,6 +6354,23 @@
   .history-list.wide-table .wide-row .hr-summary {
     flex: 1 1 80px;
     min-width: min(56px, 45%);
+    font-weight: var(--weight-normal);
+  }
+  .history-list.wide-table .wide-row[aria-selected="true"] .hr-summary {
+    font-weight: var(--weight-medium);
+  }
+  /* 约定式提交前缀：类型着色、范围退到弱化色，扫一眼就能分出功能与修复。 */
+  .hr-prefix {
+    font-weight: var(--weight-medium);
+    color: var(--fg-muted);
+  }
+  .hr-prefix.feat { color: var(--success-text); }
+  .hr-prefix.fix { color: var(--warning-text); }
+  .hr-prefix.change { color: var(--info-text); }
+  .hr-prefix.revert { color: var(--danger-text); }
+  .hr-prefix-scope {
+    font-weight: var(--weight-normal);
+    color: var(--fg-muted);
   }
   .hr-col-author {
     display: inline-flex;
@@ -6337,7 +6382,7 @@
   }
   .history-list.wide-table .history-row .hr-table-avatar,
   .history-list.wide-table.with-graph .history-row .hr-table-avatar {
-    display: inline-flex;
+    display: inline-grid;
     width: var(--control-h-18);
     height: var(--control-h-18);
     margin-top: 0;

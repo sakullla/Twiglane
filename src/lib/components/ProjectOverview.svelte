@@ -5,6 +5,7 @@
   import { batchMatches, closeBatch, executeBatch, prepareBatch, type BatchItem, type ProjectLocation } from "../batch-sync";
   import { normalizeError } from "../errors";
   import type { WorktreeItem } from "../types";
+  import { hueOf, relativeTime, repoBadgeLetter } from "../ui";
   import { checkoutKey } from "../workspaces";
   import Icon from "./Icon.svelte";
   import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
@@ -197,7 +198,7 @@
     <header class="overview-workbench-head">
       <div class="overview-workbench-titles">
         <h2>{title}</h2>
-        <p>共 {locations.length} 个仓库位置，支持状态筛选、按需连接 SSH 与预览后批量同步。</p>
+        <p>{locations.length} 个仓库 · 双击一行打开，勾选后可批量获取或拉取</p>
       </div>
       {#if onBack}
         <button type="button" class="btn btn-ghost btn-sm" onclick={onBack}>
@@ -255,7 +256,19 @@
       {#each matches as row (row.key)}
         {@const status = statuses.get(row.key)}
         {@const fresh = fetched.get(row.key)}
-        <div class="location" class:chosen={checked.has(row.key)}>
+        {@const openable = Boolean(onOpenRepo && row.path && row.path !== currentPath && !status?.missing && !busy)}
+        <!-- 双击是「打开」按钮的鼠标捷径，键盘与读屏走行尾按钮。 -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="location"
+          class:chosen={checked.has(row.key)}
+          class:current={row.path !== null && row.path === currentPath}
+          class:missing={status?.missing}
+          ondblclick={(event) => {
+            if (!openable || !row.path || (event.target as HTMLElement).closest("button, input")) return;
+            onOpenRepo?.(row.path, row.projectHostId);
+          }}
+        >
           <label class="identity">
             <input
               type="checkbox"
@@ -266,6 +279,7 @@
               disabled={!!busy || !row.path || status?.missing}
               onchange={() => checked.has(row.key) ? checked.delete(row.key) : checked.add(row.key)}
             />
+            <span class="repo-badge" style={`--hue:${hueOf(row.path ?? row.displayPath)}`} aria-hidden="true">{repoBadgeLetter(row.name, [row.name])}</span>
             <span class="identity-copy">
               <span class="identity-title">
                 <strong>{row.name}</strong>
@@ -277,22 +291,18 @@
           </label>
           <div class="location-status">
             {#if status?.status === "ready"}
-              <div class="status-head">
-                <strong class="mono">{status.branch ?? status.detached ?? "未检出分支"}</strong>
-                {#if status.upstream}
-                  <span class="overview-sync">↑{status.ahead ?? "?"} ↓{status.behind ?? "?"}</span>
-                {:else}
-                  <span class="chip skip">无上游</span>
-                {/if}
-              </div>
-              <small class="status-meta">
-                {status.dirty === null ? "改动未知" : status.dirty ? status.changed + " 个改动" : "干净"}
-                {#if status.conflicted}<b class="danger"> · {status.conflicted} 个冲突</b>{/if}
-                · 读取 {time(status.checkedAtMs)}
-              </small>
-              <small class="status-meta">远程 {fresh ? "获取于 " + time(fresh) : (status.remoteCheckStale ? "过期 · " : "") + time(status.remoteCheckedAtMs)}</small>
+              <span class="status-branch" title={status.branch ?? status.detached ?? "未检出分支"}><Icon name="branch" size={12} /><strong class="mono">{status.branch ?? status.detached ?? "未检出分支"}</strong></span>
+              <span class="status-facts" title={"读取于 " + time(status.checkedAtMs)}>
+                {#if status.conflicted}<span class="fact danger">{status.conflicted} 个冲突</span>{/if}
+                {#if status.dirty === null}<span class="fact">改动未知</span>
+                {:else if status.dirty}<span class="fact warning">{status.changed} 个改动</span>
+                {:else}<span class="fact quiet"><Icon name="check" size={12} />干净</span>{/if}
+                {#if !status.upstream}<span class="fact">无上游</span>
+                {:else if status.ahead || status.behind || status.ahead === null || status.behind === null}<span class="fact sync">↑{status.ahead ?? "?"} ↓{status.behind ?? "?"}</span>{/if}
+              </span>
+              <small class="status-meta" title={"远程 " + time(fresh ?? status.remoteCheckedAtMs)}>{fresh ? "刚刚获取" : status.remoteCheckedAtMs ? "远程核对于 " + relativeTime(status.remoteCheckedAtMs / 1000) + (status.remoteCheckStale ? "（已过期）" : "") : "远程未核对"}</small>
             {:else}
-              <span class="muted">{errors.get(row.key) ?? (status?.note || (status?.missing ? "位置缺失" : !row.path ? "位置未关联" : row.projectHostId ? "SSH 尚未核对" : "状态未知"))}</span>
+              <span class="muted status-note">{errors.get(row.key) ?? (status?.note || (status?.missing ? "位置缺失" : !row.path ? "位置未关联" : row.projectHostId ? "SSH 尚未核对" : "状态未知"))}</span>
             {/if}
           </div>
           {#if onOpenRepo && row.path}
@@ -403,8 +413,6 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-12);
-    padding-bottom: var(--space-10);
-    border-bottom: 1px solid var(--border);
   }
   .overview-workbench-titles {
     display: flex;
@@ -415,9 +423,9 @@
   .overview-workbench-titles h2 {
     margin: 0;
     color: var(--fg);
-    font-size: var(--text-lg);
+    font-size: var(--text-xl);
     font-weight: var(--weight-semibold);
-    letter-spacing: -0.015em;
+    letter-spacing: -0.02em;
   }
   .overview-workbench-titles p {
     margin: 0;
@@ -460,6 +468,22 @@
     border-radius: var(--radius-lg);
     background: var(--surface);
   }
+  .is-workbench .field {
+    flex: 0 1 380px;
+  }
+  .is-workbench .controls > :global(.overview-filter) {
+    margin-right: auto;
+  }
+  .is-workbench .rows {
+    margin-inline: calc(var(--space-8) * -1);
+    border: 0;
+    border-radius: 0;
+  }
+  .is-workbench .location {
+    border-bottom: 0;
+    border-radius: var(--radius);
+    padding: var(--space-8);
+  }
   .rows:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
@@ -476,7 +500,7 @@
   }
   .location {
     display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 56px;
     align-items: center;
     gap: var(--space-12);
     transition: var(--transition-colors);
@@ -490,12 +514,12 @@
   .identity {
     display: flex;
     gap: var(--space-10);
-    align-items: flex-start;
+    align-items: center;
     min-width: 0;
     cursor: pointer;
   }
-  .identity .checkbox {
-    margin-top: var(--space-2);
+  .location.missing .repo-badge {
+    filter: grayscale(1);
   }
   .identity-copy {
     display: flex;
@@ -515,35 +539,66 @@
     font-weight: var(--weight-semibold);
   }
   .location-status {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    min-width: 0;
-  }
-  .status-head {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) 132px;
     align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-6);
+    gap: var(--space-12);
     min-width: 0;
   }
-  .status-head strong {
-    color: var(--fg);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-semibold);
+  .status-note {
+    grid-column: 1 / -1;
   }
-  .overview-sync {
+  .status-branch {
     display: inline-flex;
     align-items: center;
+    gap: var(--space-6);
+    min-width: 0;
+    color: var(--fg-subtle);
+  }
+  .status-branch strong {
+    overflow: hidden;
+    color: var(--fg);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+  .fact {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
     height: var(--control-pill);
-    padding: 0 var(--space-6);
+    padding: 0 var(--space-8);
     border-radius: var(--radius-pill);
     background: var(--surface-3);
     color: var(--fg-muted);
-    font-family: var(--mono);
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+  .fact.quiet {
+    padding-inline: 0;
+    background: none;
+    color: var(--fg-subtle);
+  }
+  .fact.warning {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+  }
+  .fact.danger {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    font-weight: var(--weight-medium);
+  }
+  .fact.sync {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .status-meta {
     font-variant-numeric: tabular-nums;
@@ -661,6 +716,12 @@
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
+  }
+  @container overview (max-width: 820px) {
+    .location-status {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-4);
+    }
   }
   @container overview (max-width: 640px) {
     .location {

@@ -11,11 +11,13 @@
    - 颜色、阴影、渐变只在本文件声明字面值，其它三层只允许引用变量；唯一例外是
      逐实例色相的派生色：色相由内联 --hue 提供，组件层用
      hsl(var(--hue, 238) var(--<名>-sat) var(--<名>-light)) 组合，配比仍来自本文件。
-   - 控件边界只走 --control-border / --control-border-hover；--border 与
-     --border-strong 是装饰发丝线，不承担可交互控件的边界。这条约束不是靠逐条
-     列举控件来守，而是由 tests/tokens.spec.ts 的「默认拒绝 + 装饰白名单」门禁守：
-     任何在 border 族声明里引用发丝线的规则，选择器必须在该文件的白名单里并写明
-     为什么是纯装饰，否则测试失败。--accent 可承担「已选中/正在编辑」态的状态边界。
+   - 控件边界分两档：
+     · --control-border / --control-border-hover（≥ 3:1）给只靠边线才认得出来的控件：
+       空白表单输入、复选框、开关、单选卡片；
+     · --field-border 给自带图标、占位文字或按钮文字的控件：搜索框、次级按钮、入口卡片。
+       它们不靠边线识别，用轻边线减少满屏线框；悬停升到 --control-border，
+       系统开启「增强对比度」时整档回到 --control-border（见文件末尾）。
+     --border 与 --border-strong 仍只做装饰发丝线。--accent 可承担「已选中/正在编辑」态的状态边界。
    - 弱化文字只走 --fg-dimmed / --purple-dimmed，不用元素级 opacity：opacity 会把
      前景与所在表面按 α 合成，令牌级的通过值在渲染时可能掉到 4.5:1 以下。
    - scripts/check-contrast.mjs 解析本文件，按 R14 校验正文与交互对比度，
@@ -175,7 +177,7 @@
 [data-theme="light"] {
   color-scheme: light;
   /* 现代精密仪器净瓷微灰（饱和度 ≤15%）：通透明度阶梯 + 细腻发丝线 + 克制环境阴影 */
-  --bg: #f3f4f6;
+  --bg: #f0f1f3;
   --surface: #ffffff;
   --surface-2: #f7f8f9;
   --surface-3: #edeef1;
@@ -189,6 +191,7 @@
   /* 控件边界（R20）：输入框、次级按钮与可点击 bordered 行只靠这条 1px 线与所在表面区分，
      对 --bg / --surface / --surface-2 / --surface-3 都 ≥ 3:1（WCAG 1.4.11），悬停再加深一级。 */
   --control-border: #808390;
+  --field-border: #d9dce3;
   --control-border-hover: #696c79;
   --fg: #15161b;
   /* 文字层级：--fg（≈17:1）> --fg-dimmed（≈11:1，按 0.75 淡化标定）> --fg-muted（≈7.7:1）
@@ -317,11 +320,11 @@
 [data-theme="dark"] {
   color-scheme: dark;
   /* 现代精密仪器低噪深石墨（饱和度 ≤15%）：沉静四级表面阶梯 + 细腻发丝线 */
-  --bg: #0a0b0d;
-  --surface: #15171b;
-  --surface-2: #0f1014;
-  --surface-3: #1d1f25;
-  --surface-glass: rgba(21, 23, 27, 0.92);
+  --bg: #0b0c0e;
+  --surface: #16181d;
+  --surface-2: #121317;
+  --surface-3: #1f2128;
+  --surface-glass: rgba(24, 26, 32, 0.92);
   --checker-a: #1a1c22;
   --checker-b: #121419;
   --hover: rgba(232, 235, 248, 0.055);
@@ -330,6 +333,7 @@
   --border-strong: #31343e;
   /* 控件边界：对四级深色表面都 ≥ 3:1，悬停再提亮一级。 */
   --control-border: #6b6e7c;
+  --field-border: #2b2e38;
   --control-border-hover: #8b8f9f;
   --fg: #ededf1;
   --fg-muted: #a6aab7;
@@ -441,4 +445,11 @@
   --term-find-match: #3d3520;
   --term-find-active-bg: #6b5420;
   --term-find-active: #e8c072;
+}
+
+/* 系统要求增强对比度时，轻边线整档回到 3:1 的控件边界。 */
+@media (prefers-contrast: more) {
+  :root,
+  [data-theme="light"],
+  [data-theme="dark"] { --field-border: var(--control-border); }
 }

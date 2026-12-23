@@ -115,6 +115,10 @@ function makeDiff(rel: string, generation = 7): DiffResponse {
   };
 }
 
+/** 约定式前缀单独着色，摘要分成几个节点：按整格文字匹配。 */
+const summaryText = (text: string) => (_: string, node: Element | null) =>
+  Boolean(node?.classList.contains("hr-summary")) && node?.textContent?.trim() === text;
+
 let reqId = 0;
 function panelProps(headOid: string, extra: Record<string, unknown> = {}) {
   return {
@@ -404,10 +408,10 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(head?.textContent).toContain("时间");
     expect(head?.textContent).toContain("哈希");
 
-    // 单行高密度行（34px 槽高 -> 32px 行高）与图谱节点对齐
+    // 单行高密度行（30px 槽高 -> 28px 行高）与图谱节点对齐
     const rows = container.querySelectorAll<HTMLElement>(".history-row.wide-row");
     expect(rows.length).toBe(5);
-    expect(rows[0].style.height).toBe("32px");
+    expect(rows[0].style.height).toBe("28px");
     expect(rows[0].querySelector(".hr-col-author")?.textContent).toContain("Alice");
     expect(rows[0].querySelector(".hr-col-time")?.textContent?.trim().length).toBeGreaterThan(0);
     expect(rows[0].querySelector(".hr-col-hash .hr-hash")?.textContent).toBe(oidMerge.slice(0, 7));
@@ -415,7 +419,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(rows[0].querySelector('[data-ref-pill="v2.0.0"]')).toBeTruthy();
 
     const graphRow = container.querySelector<HTMLElement>(`.hr-graph[data-graph-oid="${oidMerge}"]`);
-    expect(graphRow?.style.height).toBe("34px");
+    expect(graphRow?.style.height).toBe("30px");
   });
 
   it("支持折叠/展开合并提交独占支线、自动迁移被隐藏选中项，以及跳转目标位于折叠支线时自动展开", async () => {
@@ -424,7 +428,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
       props: panelProps(oidMerge, { wideCanvas: true }),
     });
 
-    await screen.findByText("feat: wide canvas table layout");
+    await screen.findByText(summaryText("feat: wide canvas table layout"));
 
     // 只有存在独占支线的合并提交才渲染折叠按钮
     const collapseBtn = container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidMerge}"]`)!;
@@ -433,7 +437,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(container.querySelector(`[data-merge-collapse="${oidSide1}"]`)).toBeNull();
 
     // 先选中支线提交 side1，再折叠合并提交 merge
-    await fireEvent.click(screen.getByRole("option", { name: /feat: wide canvas table layout/ }));
+    await fireEvent.click(screen.getByRole("option", { name: /wide canvas table layout/ }));
     await screen.findByRole("heading", { name: "feat: wide canvas table layout" });
 
     await fireEvent.click(collapseBtn);
@@ -444,7 +448,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(collapseBtn.textContent).toContain("+2");
     expect(container.querySelector(".pager-range")?.textContent).toContain("已折叠 2 条");
     await screen.findByRole("heading", { name: "Merge branch 'feature/ui' into main" });
-    expect(screen.queryByText("feat: wide canvas table layout")).toBeNull();
+    expect(screen.queryByText(summaryText("feat: wide canvas table layout"))).toBeNull();
     expect(screen.queryByText("feat: collapse merge side branch")).toBeNull();
 
     // 收到定位被折叠提交（side1）的 revealRequest 时自动展开对应合并提交并选中目标
@@ -454,7 +458,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
         revealRequest: { oid: oidSide1, serial: 1 },
       }),
     );
-    await screen.findByText("feat: wide canvas table layout");
+    await screen.findByText(summaryText("feat: wide canvas table layout"));
     expect(container.querySelectorAll(".history-row.wide-row").length).toBe(5);
     await screen.findByRole("heading", { name: "feat: wide canvas table layout" });
 
@@ -635,15 +639,15 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
       await fireEvent.scroll(classicList);
       await waitFor(() => expect(container.querySelectorAll(".history-row").length).toBeGreaterThan(0));
 
-      // 切换至 wideCanvas=true（34px 行高，DOM 重新挂载）
+      // 切换至 wideCanvas=true（30px 行高，DOM 重新挂载）
       await rerender(panelProps(manyCommits[0].oid, { wideCanvas: true }));
 
       const wideList = container.querySelector<HTMLElement>(".history-list.wide-table")!;
       expect(wideList).not.toBe(classicList);
-      // 60 * 34 - 300 = 1740，scrollTop 必须按行号换算、夹紧并写回新挂载的 DOM 节点
+      // 60 * 30 - 300 = 1500，scrollTop 必须按行号换算、夹紧并写回新挂载的 DOM 节点
       await waitFor(() => {
         expect(wideList.scrollTop).toBeGreaterThan(0);
-        expect(wideList.scrollTop).toBeLessThanOrEqual(60 * 34 - 300);
+        expect(wideList.scrollTop).toBeLessThanOrEqual(60 * 30 - 300);
         expect(container.querySelectorAll(".history-row.wide-row").length).toBeGreaterThan(0);
       });
       // 最后一个提交应在底部附近可见
@@ -687,15 +691,15 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     const { container, rerender } = render(HistoryPanel, {
       props: panelProps(oidOuter, { wideCanvas: true }),
     });
-    await screen.findByText("feat: deep nested commit");
+    await screen.findByText(summaryText("feat: deep nested commit"));
 
     // 先折叠无关合并，再依次折叠内层 inner 与外层 outer
     await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidOtherMerge}"]`)!);
     await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidInner}"]`)!);
-    expect(screen.queryByText("feat: deep nested commit")).toBeNull();
+    expect(screen.queryByText(summaryText("feat: deep nested commit"))).toBeNull();
     await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidOuter}"]`)!);
     expect(screen.queryByText("Merge inner branch")).toBeNull();
-    expect(screen.queryByText("feat: deep nested commit")).toBeNull();
+    expect(screen.queryByText(summaryText("feat: deep nested commit"))).toBeNull();
 
     // 通过 revealRequest 定位位于双层折叠支线内的 oidDeep：应同时展开 outer 与 inner，并选中 oidDeep
     await rerender(
@@ -705,7 +709,7 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
       }),
     );
 
-    await screen.findByText("feat: deep nested commit");
+    await screen.findByText(summaryText("feat: deep nested commit"));
     expect(screen.getByText("Merge inner branch")).toBeTruthy();
     await screen.findByRole("heading", { name: "feat: deep nested commit" });
     // 无关合并提交仍维持折叠态，不被误展开
@@ -768,10 +772,10 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
         props: panelProps(oidBigMerge, { wideCanvas: true }),
       });
       await screen.findByText("Merge huge feature");
-      // 100 行 × 34px = 3400px >> 300px 视口，初始不应提前拉取下一页
+      // 100 行 × 30px = 3000px >> 300px 视口，初始不应提前拉取下一页
       expect(mocks.historyPage).toHaveBeenCalledTimes(1);
 
-      // 折叠 95 条支线提交后仅剩 5 行（170px < 300px），应自动追加第 2 页
+      // 折叠 95 条支线提交后仅剩 5 行（150px < 300px），应自动追加第 2 页
       await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidBigMerge}"]`)!);
       await waitFor(() =>
         expect(mocks.historyPage).toHaveBeenLastCalledWith(

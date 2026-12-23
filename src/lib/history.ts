@@ -346,3 +346,22 @@ export function commitBodyRest(body: string, summary: string): string {
   if (first.trim() !== summary.trim()) return text;
   return rest.join("\n").trim();
 }
+
+export type CommitPrefixTone = "feat" | "fix" | "change" | "revert" | "misc";
+
+const COMMIT_PREFIX = /^([a-z]{2,12})(\([^()\n]{1,40}\))?(!)?:\s+(?=\S)/i;
+const COMMIT_PREFIX_TONES: Record<string, CommitPrefixTone> = {
+  feat: "feat", fix: "fix", hotfix: "fix", perf: "change", refactor: "change", revert: "revert",
+  docs: "misc", doc: "misc", style: "misc", test: "misc", tests: "misc", build: "misc", ci: "misc", chore: "misc", release: "misc",
+};
+
+/**
+ * 拆出约定式提交的前缀（`fix(ui): …`），列表里给前缀着色，正文才是扫读的重点。
+ * 只认已知类型：`Note: …` 这类普通句子原样返回 null。
+ */
+export function commitPrefix(summary: string): { type: string; scope: string; rest: string; tone: CommitPrefixTone } | null {
+  const match = COMMIT_PREFIX.exec(summary);
+  const tone = match && COMMIT_PREFIX_TONES[match[1].toLowerCase()];
+  if (!match || !tone) return null;
+  return { type: match[1], scope: `${match[2] ?? ""}${match[3] ?? ""}:`, rest: summary.slice(match[0].length), tone };
+}

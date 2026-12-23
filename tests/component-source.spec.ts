@@ -81,7 +81,6 @@ const GLOSSARY_BASELINE: Record<string, number> = {
   // T10（外部工具前端）负责清零
   // T13（应用集成）负责清零；Welcome 的「清空搜索」由 T13 的 tests/sidebar.spec.ts 断言按钮名，随该测试一并改
   "SettingsModal.svelte": 5,
-  "TitleBar.svelte": 1,
   "Welcome.svelte": 1,
 };
 

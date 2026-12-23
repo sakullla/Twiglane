@@ -964,6 +964,45 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     fileEditor.reset();
   });
 
+  it("多仓工作台：标签排在标题栏里，分支与同步只出现一处——侧栏展开时在仓库卡片，收起后回到标题栏", async () => {
+    configureDefaults({ experimentalWorkbench: true, recent: [{ name: "twiglane-ux", path: repoPath }] });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy());
+
+    expect(document.querySelector(".titlebar [data-repo-tabbar]")).toBeTruthy();
+    const context = document.querySelector<HTMLElement>("[data-sidebar-context]")!;
+    expect(context.querySelector("[data-branch-switch]")).toBeTruthy();
+    expect(within(context).getByRole("button", { name: /^拉取/ })).toBeTruthy();
+    expect(within(context).getByRole("button", { name: /^推送/ })).toBeTruthy();
+    expect(document.querySelectorAll("[data-branch-switch]")).toHaveLength(1);
+    expect(document.querySelectorAll('[data-sync-action="push"]')).toHaveLength(1);
+
+    // 同步菜单在侧栏里按视口定位，不会被侧栏裁切；Esc 关闭并归还焦点。
+    const more = context.querySelector<HTMLButtonElement>('[data-sync-action="more"]')!;
+    await fireEvent.click(more);
+    const menu = await screen.findByRole("menu", { name: "更多同步" });
+    expect(menu.style.position).toBe("fixed");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu", { name: "更多同步" })).toBeNull());
+    expect(document.activeElement).toBe(more);
+
+    await fireEvent.click(screen.getByRole("button", { name: /侧栏/ }));
+    await waitFor(() => expect(document.querySelector("[data-sidebar-context]")).toBeNull());
+    expect(document.querySelector(".titlebar [data-branch-switch]")).toBeTruthy();
+    expect(document.querySelector('.titlebar [data-sync-action="push"]')).toBeTruthy();
+    expect(document.querySelectorAll("[data-branch-switch]")).toHaveLength(1);
+  });
+
+  it("收起侧栏时只恢复当前视图的内部文件列，隐藏视图不会穿透盖上来", () => {
+    const css = readFileSync("src/styles/layout.css", "utf8").replace(/\r\n/g, "\n").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, , body]) => /visibility:\s*visible/.test(body));
+    expect(rules.length).toBeGreaterThan(0);
+    for (const [, selectors] of rules) {
+      for (const selector of selectors.split(",")) expect(selector).toContain('.workbench-view[data-active="true"]');
+    }
+  });
+
   it("R2：默认保持旧架构；设置开启实验性架构保留提交草稿与终端并即时挂载标签栏/统一侧栏/宽画布历史；切回旧架构拦截后台脏标签草稿", async () => {
     configureDefaults({
       experimentalWorkbench: false,

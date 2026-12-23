@@ -7,6 +7,7 @@ import { revealInSystemLabel } from "../src/lib/menu-helpers";
 import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 import { nextRelativeTimeChange, relativeTime } from "../src/lib/ui";
 import {
+  commitPrefix,
   commitFileLabel,
   commitLineTotalLabel,
   commitLineTotals,
@@ -4473,5 +4474,19 @@ describe("R1 / R14 / R19 引用胶囊、标签操作、外部对比与紧凑头�
     expect(screen.getByRole("heading", { name: "commit-0" }).classList.contains("folded")).toBe(true);
     await fireEvent.click(screen.getByRole("button", { name: "展开提交信息" }));
     expect(document.querySelector(".commit-byline")).toBeTruthy();
+  });
+});
+
+describe("约定式提交前缀", () => {
+  it("拆出类型、范围与正文，拼回去与原说明一致", () => {
+    expect(commitPrefix("fix(ui): align rows")).toEqual({ type: "fix", scope: "(ui):", rest: "align rows", tone: "fix" });
+    expect(commitPrefix("refactor(sync)!: drop v1")).toEqual({ type: "refactor", scope: "(sync)!:", rest: "drop v1", tone: "change" });
+    expect(commitPrefix("chore: 发布 0.3.95")?.rest).toBe("发布 0.3.95");
+  });
+
+  it("普通句子、未知类型、没有正文或合并提交都不着色", () => {
+    for (const text of ["Note: keep this", "修复: 中文前缀", "fix:", "fix without colon", "Merge branch 'fix: x'", ""]) {
+      expect(commitPrefix(text), text).toBeNull();
+    }
   });
 });

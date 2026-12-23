@@ -4510,7 +4510,7 @@ describe("应用外壳", () => {
     render(App);
     await openRepo();
     await fireEvent.click(titleBar().getByRole("button", { name: /^更多同步/ }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "查看 1 个待推送提交 短 Hash、摘要与作者；点一行到提交历史定位" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "查看 1 个待推送提交 短哈希、摘要与作者；点一行到提交历史定位" }));
     const list = await screen.findByRole("group", { name: "待推送 1 个提交" });
     expect(mocks.historyPage).toHaveBeenCalledWith(repoPath, "", 0, 4, expect.any(Number), { scope: "unpushed" });
     const row = await within(list).findByRole("menuitem", { name: /待推送的提交/ });

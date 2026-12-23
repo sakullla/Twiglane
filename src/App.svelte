@@ -282,6 +282,8 @@
   import { CloneTasks, type CloneTask } from "./lib/clone-task.svelte";
   import CloneProgress from "./lib/components/CloneProgress.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
+  import BranchPill from "./lib/components/BranchPill.svelte";
+  import SyncControls from "./lib/components/SyncControls.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
   import TagManager, { type TagBranchRequest } from "./lib/components/TagManager.svelte";
@@ -3040,7 +3042,7 @@
   function openBranchSwitcher() {
     if (!opened) return;
     void tick().then(() => {
-      const anchor = document.querySelector<HTMLButtonElement>(".titlebar .branch-pill:not(:disabled)");
+      const anchor = document.querySelector<HTMLButtonElement>("[data-branch-switch]:not(:disabled)");
       if (!anchor) {
         openTask("branch");
         return;
@@ -9914,10 +9916,39 @@
       stopCliOpenRepo();
     };
   });
+  /** 同步状态与动作：标题栏和工作台侧栏的仓库卡片用同一份。 */
+  let syncProps = $derived({
+    upstreamMissing,
+    ahead,
+    behind,
+    remoteState,
+    remoteCheckedAtMs: opened?.snapshot.branch.remoteCheckedAtMs ?? null,
+    autoFetchFailure: autoFetch.failure,
+    lastSyncFailure: remoteKey && remoteRepoState?.connected === false ? "offline" : syncIssue ?? (visiblePushFailure ? "push" : null),
+    onResolveConflicts: conflictCount ? () => runCommand("task.merge") : undefined,
+    pending: syncPending,
+    remoteBusy: pending !== null && REMOTE_PENDING.has(pending),
+    remotes: remoteNames,
+    upstream: opened?.snapshot.branch.upstream ?? null,
+    cancelling: syncCancelling,
+    pendingCommits: pendingPush && opened && pendingPush.repo === opened.summary.path ? pendingPush : null,
+    forcePushAvailable,
+    onFetch: () => runCommand("sync.fetch"),
+    onPull: () => runCommand("sync.pull"),
+    onPush: () => runCommand("sync.push"),
+    onSyncOpen: () => void loadRemoteNames(),
+    onLoadPending: () => void loadPendingPush(),
+    onRevealCommit: revealCommit,
+    onForcePush: () => runCommand("sync.forcePush"),
+    onPushTo: pushTo,
+    onPushAll: pushToAll,
+    onCancelSync: cancelSync,
+    onRemote: () => runCommand("task.remote"),
+  });
 </script>
 
 <div class="sr-only" aria-live="polite">{live}</div>
-<div class="shell">
+<div class="shell" class:shell-workbench={experimentalWorkbench}>
   {#if draggingRepository}
     <div class="repository-drop-hint" role="status">
       <Icon name="folder-open" size={32} />
@@ -9930,39 +9961,16 @@
     branch={opened && !experimentalOverviewActive ? branchText : null}
     detached={opened?.snapshot.branch.detached ?? false}
     hideRepoSwitch={experimentalWorkbench}
-    {upstreamMissing}
-    {ahead}
-    {behind}
-    remoteState={remoteState}
-    remoteCheckedAtMs={opened?.snapshot.branch.remoteCheckedAtMs ?? null}
-    autoFetchFailure={autoFetch.failure}
-    lastSyncFailure={remoteKey && remoteRepoState?.connected === false ? "offline" : syncIssue ?? (visiblePushFailure ? "push" : null)}
-    onResolveConflicts={conflictCount ? () => runCommand("task.merge") : undefined}
+    tabs={experimentalWorkbench ? workbenchTabBar : undefined}
+    repoActionsInSidebar={showWorkbenchSidebar && !sidebarHidden}
     navigation={titlebarNavigation ? navigationState : null}
-    pending={syncPending}
-    remoteBusy={pending !== null && REMOTE_PENDING.has(pending)}
+    {...syncProps}
     {theme}
     disabled={writeLocked}
     onPalette={() => runCommand("palette.open")}
     openSwitcher={switcher?.kind ?? null}
     onRepo={(anchor) => toggleSwitcher("repo", anchor)}
     onBranch={(anchor) => toggleSwitcher("branch", anchor)}
-    onFetch={() => runCommand("sync.fetch")}
-    onPull={() => runCommand("sync.pull")}
-    onPush={() => runCommand("sync.push")}
-    remotes={remoteNames}
-    upstream={opened?.snapshot.branch.upstream ?? null}
-    cancelling={syncCancelling}
-    onSyncOpen={() => void loadRemoteNames()}
-    pendingCommits={pendingPush && opened && pendingPush.repo === opened.summary.path ? pendingPush : null}
-    onLoadPending={() => void loadPendingPush()}
-    onRevealCommit={revealCommit}
-    {forcePushAvailable}
-    onForcePush={() => runCommand("sync.forcePush")}
-    onPushTo={pushTo}
-    onPushAll={pushToAll}
-    onCancelSync={cancelSync}
-    onRemote={() => runCommand("task.remote")}
     {branchSync}
     onTheme={(next) => runCommand(`theme.${next}`)}
     onSettings={() => runCommand("task.settings")}
@@ -10008,8 +10016,7 @@
       {#if opened}<span class="sr-only project-context-path">{selectedProject ? currentProjectMember ? selectedProject.manifest.name : "当前仓库不在此项目中" : "独立打开"} / {currentProjectRepository?.name ?? opened.summary.name} · {opened.summary.path}</span>{/if}
     {/snippet}
   </TitleBar>
-
-  {#if experimentalWorkbench}
+  {#snippet workbenchTabBar()}
     <RepoTabBar
       tabs={workbenchTabs.tabs}
       activePath={opened?.summary.path ?? null}
@@ -10019,6 +10026,7 @@
       disabled={switchBlocked(commandState)}
       disabledReason={switchBlocked(commandState) ? switchBlockedReason(commandState) : null}
       reserveWindowControls={false}
+      embedded
       onSelectTab={selectRepoTab}
       onCloseTab={(path) => void closeRepoTab(path)}
       onCloseOtherTabs={(path) => void closeOtherRepoTabs(path)}
@@ -10029,7 +10037,8 @@
         workbenchTabs.openOverview();
       }}
     />
-  {/if}
+  {/snippet}
+
 
   <!-- 标题栏项目标签的可见内容：图标 + 项目名 +「项目外 / 名单待处理」。名称可省略，状态字不参与省略。 -->
   {#snippet projectChipContent()}
@@ -10238,6 +10247,27 @@
   >
     {#if showWorkbenchSidebar && opened}
       <aside class="workbench-sidebar-slot" aria-label="工作台侧栏">
+        {#if !sidebarHidden}
+          <!-- 仓库上下文放在侧栏最上面：现在在哪个分支、和远程差多少、下一步按哪个键。 -->
+          <div class="wb-context" data-sidebar-context>
+            <BranchPill
+              layout="panel"
+              branch={branchText}
+              detached={opened.snapshot.branch.detached}
+              {upstreamMissing}
+              {branchSync}
+              open={switcher?.kind === "branch"}
+              onBranch={(anchor) => toggleSwitcher("branch", anchor)}
+            />
+            <SyncControls
+              layout="panel"
+              branch={branchText}
+              detached={opened.snapshot.branch.detached}
+              disabled={writeLocked}
+              {...syncProps}
+            />
+          </div>
+        {/if}
         {#if conflictCount > 0 || mergeInProgress || bisectState?.active}
           <div class="workbench-sidebar-banners">
             <MergeBanner {conflictCount} {mergeInProgress} operation={mergeOperation} canContinue={mergeCanContinue} canAbort={mergeAbortable} abortBlocked={writeLocked} onOpen={() => runCommand("task.merge")} onAbort={() => runCommand("task.abortMerge")} />
@@ -10357,41 +10387,7 @@
          比回到 body 更接近用户离开的地方。 -->
     <main class="content" data-app-main tabindex="-1">
       {#snippet paneHeadFor(stash: boolean, showBisect = true)}
-        {#if experimentalWorkbench}
-          {#if stash}
-            <div class="workbench-pane-bar">
-              <span class="workbench-pane-title">改动工作区</span>
-              <span class="spacer"></span>
-              <button
-                type="button"
-                class="icon-btn sm pane-stash-btn"
-                class:has-stash={visibleStashCount > 0}
-                data-pane-stash
-                aria-label={visibleStashCount > 0 ? `临时保存（${visibleStashCount} 条）` : "临时保存"}
-                title={visibleStashCount > 0 ? `临时保存：已有 ${visibleStashCount} 条记录` : "临时保存：收起未完成的工作"}
-                onclick={() => runCommand("task.stash")}
-              >
-                <Icon name="archive" size={15} />
-                {#if visibleStashCount > 0}
-                  <span class="stash-count-badge" data-stash-count={visibleStashCount} aria-hidden="true">
-                    {visibleStashCount > 99 ? "99+" : visibleStashCount}
-                  </span>
-                {/if}
-              </button>
-              <button
-                type="button"
-                class="icon-btn sm"
-                data-pane-tools
-                aria-label="更多工作区工具"
-                aria-haspopup="menu"
-                title="更多工作区工具：本地审阅、补丁、清理、操作记录与活动日志"
-                onclick={(event) => openWorkspaceToolsMenu(event.currentTarget)}
-              >
-                <Icon name="more" size={15} />
-              </button>
-            </div>
-          {/if}
-        {:else}
+        {#if !experimentalWorkbench}
           <div class="pane-head">
             <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} showTags={tagsViewEnabled} review={reviewSwitch} hasActions={stash} onView={(view) => runCommand(`view.${view}`)} />
             <span class="spacer"></span>
@@ -10443,6 +10439,35 @@
             />
           {/if}
         {/if}
+      {/snippet}
+      {#snippet workbenchFileTools()}
+          <button
+            type="button"
+            class="icon-btn sm pane-stash-btn"
+            class:has-stash={visibleStashCount > 0}
+            data-pane-stash
+            aria-label={visibleStashCount > 0 ? `临时保存（${visibleStashCount} 条）` : "临时保存"}
+            title={visibleStashCount > 0 ? `临时保存：已有 ${visibleStashCount} 条记录` : "临时保存：收起未完成的工作"}
+            onclick={() => runCommand("task.stash")}
+          >
+            <Icon name="archive" size={15} />
+            {#if visibleStashCount > 0}
+              <span class="stash-count-badge" data-stash-count={visibleStashCount} aria-hidden="true">
+                {visibleStashCount > 99 ? "99+" : visibleStashCount}
+              </span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            data-pane-tools
+            aria-label="更多工作区工具"
+            aria-haspopup="menu"
+            title="更多工作区工具：本地审阅、补丁、清理、操作记录与活动日志"
+            onclick={(event) => openWorkspaceToolsMenu(event.currentTarget)}
+          >
+            <Icon name="more" size={15} />
+          </button>
       {/snippet}
       {#snippet paneHead()}
         {@render paneHeadFor(false, true)}
@@ -10639,6 +10664,7 @@
                 {@render paneHeadFor(true)}
                 <FileList
                   bind:this={fileList}
+                  tools={experimentalWorkbench ? workbenchFileTools : undefined}
                   files={opened.snapshot.files}
                   {selected}
                   {selectedSet}

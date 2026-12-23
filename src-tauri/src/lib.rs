@@ -686,8 +686,8 @@ async fn cliora_review_return<R: Runtime>(
 }
 
 /// 浅色 / 深色主题的底色，与 src/styles/tokens.css 的 `--bg` 保持一致。
-const LIGHT_BACKGROUND: tauri::window::Color = tauri::window::Color(0xf3, 0xf4, 0xf6, 0xff);
-const DARK_BACKGROUND: tauri::window::Color = tauri::window::Color(0x0a, 0x0b, 0x0d, 0xff);
+const LIGHT_BACKGROUND: tauri::window::Color = tauri::window::Color(0xf0, 0xf1, 0xf3, 0xff);
+const DARK_BACKGROUND: tauri::window::Color = tauri::window::Color(0x0b, 0x0c, 0x0e, 0xff);
 
 /// 首帧前写入主题的脚本：页面脚本与样式加载前就把 `data-theme` 定好，
 /// 并把用户选择交给前端作为初始值，避免 App 挂载时先回落到默认深色。

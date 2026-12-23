@@ -395,7 +395,16 @@ function withHeaders(diff: DiffResponse): DiffResponse {
 }
 
 const authors = ["林知远", "Ada Lovelace", "陈一鸣", "Grace Hopper", "周小满"];
-const summaries = [
+// ?commits=conventional：约定式提交样例，用来看历史列表的前缀着色与长英文说明的省略。
+const summaries = previewParams.get("commits") === "conventional" ? [
+  "fix(ui): sync font cache rev across windows, align density padding/heights, promote density tokens",
+  "feat(ui): decouple adaptive screen density from text scale, add terminal padding and font cache",
+  "fix(mcp): harden ExternalMcpClient teardown, bare-token redaction, stdio exit wait and incremental SSE",
+  "refactor(sync)!: reuse full unseal candidate fallback when preserving local secrets",
+  "docs: 补充安装与运行说明",
+  "Merge branch 'feature/history' into main",
+  "chore: 发布 0.3.95",
+] : [
   "重做界面：现代化布局与深色模式",
   "修复合并冲突后状态未刷新",
   "提交区支持草稿自动保存",

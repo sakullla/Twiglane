@@ -1398,13 +1398,13 @@
               }}
             />
           </label>
-          {#if workbenchBlockedReason}
-            <p class="settings-inline-note st-experimental-blocked" role="status" data-experimental-workbench-blocked>
-              <Icon name="alert" size={13} />
-              <span>{workbenchBlockedReason}</span>
-            </p>
-          {/if}
         </div>
+        {#if workbenchBlockedReason}
+          <p class="settings-inline-note st-experimental-blocked" role="status" data-experimental-workbench-blocked>
+            <Icon name="alert" size={13} />
+            <span>{workbenchBlockedReason}</span>
+          </p>
+        {/if}
       </section>
 
       <section
@@ -2749,7 +2749,6 @@
   .st-experimental-blocked {
     background: var(--warning-soft);
     color: var(--warning-text);
-    margin-bottom: var(--space-12);
   }
   .settings-details summary:focus-visible {
     outline: 2px solid var(--focus);

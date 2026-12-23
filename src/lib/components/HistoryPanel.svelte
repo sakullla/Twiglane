@@ -1619,6 +1619,53 @@
     ),
   );
   let visible = $derived(displayedCommits.slice(range.start, range.end));
+  /**
+   * 切换 wideCanvas（R2 无损架构切换）会跨分支重挂 .history-list 并切换行高（52px ↔ 34px），
+   * 同时折叠合并也可能缩短列表总高；按行号等比换算并夹紧 scrollTop，同步写回当前 DOM 滚动容器，
+   * 避免新挂载的 .history-list 与旧像素偏移失步导致列表渲染为空白。
+   */
+  let lastListEl: HTMLDivElement | null = null;
+  let lastListRowHeight = 0;
+  let lastListCount = 0;
+  $effect(() => {
+    const host = list;
+    const mode = wideCanvas;
+    const height = rowHeight;
+    const count = displayedCommits.length;
+    const isActive = active;
+    void mode;
+    untrack(() => {
+      if (!host) {
+        lastListEl = null;
+        return;
+      }
+      const hadPrev = lastListEl !== null || lastListRowHeight > 0;
+      const remounted = host !== lastListEl;
+      const heightChanged = lastListRowHeight > 0 && height !== lastListRowHeight;
+      const shrunk = count < lastListCount;
+      const prevHeight = lastListRowHeight;
+      lastListEl = host;
+      lastListRowHeight = height;
+      lastListCount = count;
+      if (!hadPrev || count === 0) return;
+      if (!remounted && !heightChanged && !shrunk && !(isActive && host.scrollTop !== scrollTop)) return;
+      const hostViewport = host.clientHeight > 0 ? host.clientHeight : viewport;
+      const totalHeight = count * height;
+      const maxScroll = Math.max(0, totalHeight - Math.max(hostViewport, height));
+      let nextTop = scrollTop;
+      if (heightChanged && prevHeight > 0) {
+        nextTop = Math.round((scrollTop / prevHeight) * height);
+      }
+      if ((remounted || heightChanged || shrunk) && nextTop > maxScroll) {
+        nextTop = maxScroll;
+      }
+      if (nextTop < 0) nextTop = 0;
+      if (nextTop !== scrollTop) scrollTop = nextTop;
+      if (isActive && (remounted || heightChanged || shrunk || host.scrollTop !== nextTop)) {
+        host.scrollTop = nextTop;
+      }
+    });
+  });
   /** 拓扑按已加载的全部提交推导：宽画布下基于合并折叠后的连续拓扑计算并动态限制泳道上限。 */
   let graph = $derived(
     buildHistoryGraph(graphCommits, {
@@ -1657,20 +1704,26 @@
     collapsedMerges = new Set();
   }
 
-  /** 目标提交被折叠在某个合并支线内时自动展开对应合并提交，返回其在可见列表中的索引。 */
+  /** 目标提交被折叠在合并支线（含多层嵌套合并）内时逐层展开所有包裹它的合并提交，返回其在可见列表中的索引。 */
   function ensureCommitVisible(oid: string): number {
-    if (wideCanvas && collapsedMergeMap.size > 0 && hiddenMergeOids.has(oid)) {
+    if (wideCanvas && collapsedMerges.size > 0 && hiddenMergeOids.has(oid)) {
       const next = new Set(collapsedMerges);
       let changed = false;
-      for (const [mergeOid, summary] of collapsedMergeMap) {
-        if (summary.hiddenOids.includes(oid)) {
-          next.delete(mergeOid);
-          changed = true;
+      let preview = collapseMergeCommits(commits, next);
+      while (preview.hiddenOids.has(oid)) {
+        let stepChanged = false;
+        for (const [mergeOid, summary] of preview.collapsed) {
+          if (summary.hiddenOids.includes(oid) && next.delete(mergeOid)) {
+            stepChanged = true;
+            changed = true;
+          }
         }
+        if (!stepChanged) break;
+        preview = collapseMergeCommits(commits, next);
       }
       if (changed) {
         collapsedMerges = next;
-        return collapseMergeCommits(commits, next).commits.findIndex((commit) => commit.oid === oid);
+        return preview.commits.findIndex((commit) => commit.oid === oid);
       }
     }
     return displayedCommits.findIndex((commit) => commit.oid === oid);
@@ -2967,13 +3020,18 @@
     const height = viewport;
     const more = page?.hasMore;
     const count = commits.length;
+    const visibleCount = displayedCommits.length;
+    const slotHeight = rowHeight;
+    const host = list;
     void height;
     void more;
     void count;
+    void visibleCount;
+    void slotHeight;
     void loading;
     void appendStopped;
     if (!active) return;
-    untrack(() => maybeAppend(list));
+    untrack(() => maybeAppend(host));
   });
 
   $effect(() => {
@@ -3413,7 +3471,8 @@
 
   function maybeAppend(host: HTMLElement | null) {
     if (!host || !page) return;
-    if (shouldAppendHistory(host.scrollTop, host.clientHeight, host.scrollHeight, page.hasMore, loading || appendStopped)) {
+    const contentHeight = host.scrollHeight > 0 ? host.scrollHeight : displayedCommits.length * rowHeight;
+    if (shouldAppendHistory(host.scrollTop, host.clientHeight, contentHeight, page.hasMore, loading || appendStopped)) {
       void appendOlder();
     }
   }
@@ -4708,7 +4767,7 @@
           </div>
         </div>
         {#if moreFilters || filterChips.length > 0}
-          <div class="history-wide-subbar">
+          <div class="history-wide-subbar" class:expanded={moreFilters}>
             {@render historyMoreFiltersAndChips()}
           </div>
         {/if}
@@ -6112,10 +6171,17 @@
     flex: none;
   }
   .history-wide-subbar {
-    flex: none;
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: min(110px, 32%);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: var(--space-6) var(--space-10);
     border-bottom: 1px solid var(--border);
     background: var(--surface-2);
+  }
+  .history-wide-subbar.expanded {
+    max-height: min(220px, 48%);
   }
   .history-more-filters.wide {
     display: grid;
@@ -6216,6 +6282,10 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .history-list.wide-table {
+    flex: 1 1 68px;
+    min-height: 36px;
+  }
   .history-list.wide-table .history-row.wide-row {
     left: var(--space-6);
     right: var(--space-6);
@@ -6238,6 +6308,16 @@
     flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
+  }
+  .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill),
+  .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill.lead) {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: min(160px, 42%);
+  }
+  .history-list.wide-table .wide-row .hr-summary {
+    flex: 1 1 80px;
+    min-width: min(56px, 45%);
   }
   .hr-col-author {
     display: inline-flex;
@@ -6357,11 +6437,19 @@
     .hr-col-time {
       display: none;
     }
+    .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill),
+    .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill.lead) {
+      max-width: min(108px, 38%);
+    }
   }
   @container history-canvas (max-width: 400px) {
     .ht-col-author,
     .hr-col-author {
       display: none;
+    }
+    .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill),
+    .history-list.wide-table .wide-row .hr-cell-main :global(.ref-pill.lead) {
+      max-width: min(84px, 34%);
     }
   }
 

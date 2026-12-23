@@ -608,14 +608,219 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(row?.style.height).toBe("50px");
   });
 
-  it("900×600 窄屏与左右分栏容器查询契约：渐进收紧时间与作者列，保留图谱、Ref、摘要与短哈希", () => {
+  it("动态切换 wideCanvas 时按新行高重算并同步新挂载列表的 scrollTop，避免列表渲染为空白", async () => {
+    const manyCommits: HistoryCommit[] = Array.from({ length: 60 }, (_, idx) =>
+      makeCommit(
+        makeOid(`c${String(idx).padStart(3, "0")}`),
+        idx < 59 ? [makeOid(`c${String(idx + 1).padStart(3, "0")}`)] : [],
+        `commit-${idx}`,
+      ),
+    );
+    setupDefaultMocks(manyCommits);
+
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("history-list")) return 300;
+      return 0;
+    });
+
+    try {
+      const { container, rerender } = render(HistoryPanel, {
+        props: panelProps(manyCommits[0].oid, { wideCanvas: false }),
+      });
+      await screen.findByText("commit-0");
+
+      const classicList = container.querySelector<HTMLElement>(".history-list")!;
+      // 在 52px 旧模式下滚到底部附近（2800px > 60 * 34 = 2040px），若切换后不重算会导致宽画布切片为空白
+      classicList.scrollTop = 2800;
+      await fireEvent.scroll(classicList);
+      await waitFor(() => expect(container.querySelectorAll(".history-row").length).toBeGreaterThan(0));
+
+      // 切换至 wideCanvas=true（34px 行高，DOM 重新挂载）
+      await rerender(panelProps(manyCommits[0].oid, { wideCanvas: true }));
+
+      const wideList = container.querySelector<HTMLElement>(".history-list.wide-table")!;
+      expect(wideList).not.toBe(classicList);
+      // 60 * 34 - 300 = 1740，scrollTop 必须按行号换算、夹紧并写回新挂载的 DOM 节点
+      await waitFor(() => {
+        expect(wideList.scrollTop).toBeGreaterThan(0);
+        expect(wideList.scrollTop).toBeLessThanOrEqual(60 * 34 - 300);
+        expect(container.querySelectorAll(".history-row.wide-row").length).toBeGreaterThan(0);
+      });
+      // 最后一个提交应在底部附近可见
+      expect(screen.getByText("commit-59")).toBeTruthy();
+
+      // 再切回 wideCanvas=false（52px 行高），新挂载的旧列表同样与滚动位置同步且非空白
+      await rerender(panelProps(manyCommits[0].oid, { wideCanvas: false }));
+      const classicAgain = container.querySelector<HTMLElement>(".history-list:not(.wide-table)")!;
+      await waitFor(() => {
+        expect(classicAgain.scrollTop).toBeGreaterThan(0);
+        expect(classicAgain.scrollTop).toBeLessThanOrEqual(60 * 52 - 300);
+        expect(container.querySelectorAll(".history-row").length).toBeGreaterThan(0);
+      });
+    } finally {
+      clientHeightSpy.mockRestore();
+    }
+  });
+
+  it("嵌套合并提交内外层均被折叠时，定位内层支线提交自动逐层展开外层与内层合并，且保留无关折叠", async () => {
+    const oidOuter = makeOid("outer0");
+    const oidInner = makeOid("inner0");
+    const oidDeep = makeOid("deep01");
+    const oidSideBase = makeOid("sbase0");
+    const oidMain1 = makeOid("main01");
+    const oidOtherMerge = makeOid("otherM");
+    const oidOtherSide = makeOid("otherS");
+    const oidBase = makeOid("base00");
+
+    const nestedCommits: HistoryCommit[] = [
+      makeCommit(oidOuter, [oidMain1, oidInner], "Merge outer branch"),
+      makeCommit(oidInner, [oidSideBase, oidDeep], "Merge inner branch"),
+      makeCommit(oidDeep, [oidSideBase], "feat: deep nested commit"),
+      makeCommit(oidSideBase, [oidBase], "feat: outer side base"),
+      makeCommit(oidMain1, [oidOtherMerge], "chore: mainline"),
+      makeCommit(oidOtherMerge, [oidBase, oidOtherSide], "Merge unrelated branch"),
+      makeCommit(oidOtherSide, [oidBase], "feat: unrelated side"),
+      makeCommit(oidBase, [], "initial root"),
+    ];
+    setupDefaultMocks(nestedCommits);
+
+    const { container, rerender } = render(HistoryPanel, {
+      props: panelProps(oidOuter, { wideCanvas: true }),
+    });
+    await screen.findByText("feat: deep nested commit");
+
+    // 先折叠无关合并，再依次折叠内层 inner 与外层 outer
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidOtherMerge}"]`)!);
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidInner}"]`)!);
+    expect(screen.queryByText("feat: deep nested commit")).toBeNull();
+    await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidOuter}"]`)!);
+    expect(screen.queryByText("Merge inner branch")).toBeNull();
+    expect(screen.queryByText("feat: deep nested commit")).toBeNull();
+
+    // 通过 revealRequest 定位位于双层折叠支线内的 oidDeep：应同时展开 outer 与 inner，并选中 oidDeep
+    await rerender(
+      panelProps(oidOuter, {
+        wideCanvas: true,
+        revealRequest: { oid: oidDeep, serial: 1 },
+      }),
+    );
+
+    await screen.findByText("feat: deep nested commit");
+    expect(screen.getByText("Merge inner branch")).toBeTruthy();
+    await screen.findByRole("heading", { name: "feat: deep nested commit" });
+    // 无关合并提交仍维持折叠态，不被误展开
+    expect(screen.queryByText("feat: unrelated side")).toBeNull();
+  });
+
+  it("折叠大型合并提交使可见行数低于视口高度时，自动触发分页追加加载后续提交", async () => {
+    const oidBigMerge = makeOid("bigm00");
+    const oidMainAfter = makeOid("main99");
+    const oidPage2 = makeOid("page20");
+    const sideCount = 95;
+    const sideCommits: HistoryCommit[] = Array.from({ length: sideCount }, (_, idx) =>
+      makeCommit(
+        makeOid(`sd${String(idx).padStart(3, "0")}`),
+        [idx < sideCount - 1 ? makeOid(`sd${String(idx + 1).padStart(3, "0")}`) : oidMainAfter],
+        `side-commit-${idx}`,
+      ),
+    );
+    const page1: HistoryCommit[] = [
+      makeCommit(oidBigMerge, [oidMainAfter, sideCommits[0].oid], "Merge huge feature"),
+      ...sideCommits,
+      makeCommit(oidMainAfter, [oidPage2], "mainline before merge"),
+      makeCommit(makeOid("main98"), [oidPage2], "mainline older 1"),
+      makeCommit(makeOid("main97"), [oidPage2], "mainline older 2"),
+      makeCommit(makeOid("main96"), [oidPage2], "mainline older 3"),
+    ];
+    const page2: HistoryCommit[] = [
+      makeCommit(oidPage2, [], "older page 2 commit"),
+    ];
+
+    mocks.historyPage.mockImplementation(async (_repo: string, _q: string, offset: number) => ({
+      generation: 7,
+      query: "",
+      offset,
+      pageSize: 100,
+      hasMore: offset === 0,
+      state: "ok",
+      commits: offset === 0 ? page1 : page2,
+      scope: "current",
+      branches: ["main"],
+      head: "main",
+    }));
+    mocks.commitDetail.mockResolvedValue({
+      generation: 7,
+      commit: page1[0],
+      body: "",
+      root: false,
+      merge: true,
+      selectedParent: oidMainAfter,
+      files: [],
+    });
+
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("history-list")) return 300;
+      return 0;
+    });
+
+    try {
+      const { container } = render(HistoryPanel, {
+        props: panelProps(oidBigMerge, { wideCanvas: true }),
+      });
+      await screen.findByText("Merge huge feature");
+      // 100 行 × 34px = 3400px >> 300px 视口，初始不应提前拉取下一页
+      expect(mocks.historyPage).toHaveBeenCalledTimes(1);
+
+      // 折叠 95 条支线提交后仅剩 5 行（170px < 300px），应自动追加第 2 页
+      await fireEvent.click(container.querySelector<HTMLButtonElement>(`[data-merge-collapse="${oidBigMerge}"]`)!);
+      await waitFor(() =>
+        expect(mocks.historyPage).toHaveBeenLastCalledWith(
+          "/repo",
+          "",
+          page1.length,
+          7,
+          expect.any(Number),
+        ),
+      );
+      await screen.findByText("older page 2 commit");
+    } finally {
+      clientHeightSpy.mockRestore();
+    }
+  });
+
+  it("宽画布默认上下分栏展开更多筛选时，子栏具备高度上限与独立滚动，列表与分页栏保持挂载可见", async () => {
+    setupDefaultMocks();
+    const { container } = render(HistoryPanel, {
+      props: panelProps(oidMerge, { wideCanvas: true }),
+    });
+    await screen.findByText("Merge branch 'feature/ui' into main");
+
+    await fireEvent.click(screen.getByRole("button", { name: "更多筛选" }));
+    const subbar = container.querySelector<HTMLElement>(".history-wide-subbar.expanded");
+    expect(subbar).toBeTruthy();
+    expect(subbar?.querySelector("#history-more-filters")).toBeTruthy();
+    expect(container.querySelector(".history-list.wide-table .history-row.wide-row")).toBeTruthy();
+    expect(container.querySelector(".history-pager")).toBeTruthy();
+
+    const source = readFileSync(
+      path.resolve(__dirname, "../src/lib/components/HistoryPanel.svelte"),
+      "utf8",
+    );
+    expect(source).toMatch(/\.history-wide-subbar\s*\{[\s\S]*?flex:\s*0 1 auto;[\s\S]*?overflow-y:\s*auto;/);
+    expect(source).toMatch(/\.history-wide-subbar\.expanded\s*\{[\s\S]*?max-height:\s*min\(/);
+    expect(source).toMatch(/\.history-list\.wide-table\s*\{[\s\S]*?min-height:\s*36px;/);
+  });
+
+  it("900×600 窄屏与左右分栏容器查询契约：渐进收紧时间与作者列并限制 Ref 胶囊宽度，保留图谱、Ref、摘要与短哈希", () => {
     const source = readFileSync(
       path.resolve(__dirname, "../src/lib/components/HistoryPanel.svelte"),
       "utf8",
     );
     expect(source).toMatch(/container-name:\s*history-canvas/);
+    expect(source).toMatch(/\.history-list\.wide-table \.wide-row \.hr-cell-main :global\(\.ref-pill\.lead\)\s*\{[\s\S]*?flex:\s*0 1 auto;[\s\S]*?max-width:\s*min\(160px,\s*42%\)/);
+    expect(source).toMatch(/\.history-list\.wide-table \.wide-row \.hr-summary\s*\{[\s\S]*?min-width:\s*min\(56px,\s*45%\)/);
     expect(source).toMatch(/@container history-canvas \(max-width:\s*680px\)/);
-    expect(source).toMatch(/@container history-canvas \(max-width:\s*520px\)[\s\S]*?\.hr-col-time\s*\{[\s\S]*?display:\s*none/);
-    expect(source).toMatch(/@container history-canvas \(max-width:\s*400px\)[\s\S]*?\.hr-col-author\s*\{[\s\S]*?display:\s*none/);
+    expect(source).toMatch(/@container history-canvas \(max-width:\s*520px\)[\s\S]*?\.hr-col-time\s*\{[\s\S]*?display:\s*none[\s\S]*?max-width:\s*min\(108px,\s*38%\)/);
+    expect(source).toMatch(/@container history-canvas \(max-width:\s*400px\)[\s\S]*?\.hr-col-author\s*\{[\s\S]*?display:\s*none[\s\S]*?max-width:\s*min\(84px,\s*34%\)/);
   });
 });

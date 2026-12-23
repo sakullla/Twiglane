@@ -118,6 +118,8 @@
     ignoreRulesDisabledReason?: string | null;
     /** 「撤销与恢复…」入口。 */
     onDiscardBackups?: () => void;
+    /** R2/R3：实验性多仓工作台模式；开启后仓库切换由 RepoTabBar 承担，避免顶部重复渲染仓库切换按钮。 */
+    hideRepoSwitch?: boolean;
   }
 
   let {
@@ -174,6 +176,7 @@
     onIgnoreRules,
     ignoreRulesDisabledReason = null,
     onDiscardBackups,
+    hideRepoSwitch = false,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -521,6 +524,7 @@
 <header
   class="titlebar"
   class:titlebar-macos={platform === "macos"}
+  data-experimental-workbench={hideRepoSwitch ? "true" : undefined}
   aria-label="标题栏"
   data-tauri-drag-region
 >
@@ -530,27 +534,29 @@
       <BrandMark compact />
     </div>
     {@render context?.()}
-    <button
-      type="button"
-      class="repo-switch"
-      data-titlebar-control
-      aria-label={repo ? `当前仓库 ${repo.name}` : "打开仓库"}
-      aria-haspopup="dialog"
-      aria-expanded={openSwitcher === "repo"}
-      title={repo ? `${displayPath(repo.path)}\n点击切换仓库` : "打开一个仓库"}
-      onclick={(event) => onRepo(event.currentTarget)}
-      oncontextmenu={onRepoContextMenu}
-      onkeydown={onRepoKeydown}
-    >
-      {#if repo}
-        <span class="repo-badge" style={`--hue:${hueOf(repo.path)}`} aria-hidden="true">{badgeLetter}</span>
-      {/if}
-      <span class="repo-switch-text">
-        <strong>{repo ? repo.name : "打开仓库"}</strong>
-        {#if repo}<span><bdi>{displayPath(repo.path)}</bdi></span>{/if}
-      </span>
-      <Icon name="chevron-down" size={13} />
-    </button>
+    {#if !hideRepoSwitch}
+      <button
+        type="button"
+        class="repo-switch"
+        data-titlebar-control
+        aria-label={repo ? `当前仓库 ${repo.name}` : "打开仓库"}
+        aria-haspopup="dialog"
+        aria-expanded={openSwitcher === "repo"}
+        title={repo ? `${displayPath(repo.path)}\n点击切换仓库` : "打开一个仓库"}
+        onclick={(event) => onRepo(event.currentTarget)}
+        oncontextmenu={onRepoContextMenu}
+        onkeydown={onRepoKeydown}
+      >
+        {#if repo}
+          <span class="repo-badge" style={`--hue:${hueOf(repo.path)}`} aria-hidden="true">{badgeLetter}</span>
+        {/if}
+        <span class="repo-switch-text">
+          <strong>{repo ? repo.name : "打开仓库"}</strong>
+          {#if repo}<span><bdi>{displayPath(repo.path)}</bdi></span>{/if}
+        </span>
+        <Icon name="chevron-down" size={13} />
+      </button>
+    {/if}
     {#if repo}
       <button
         type="button"

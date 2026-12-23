@@ -99,6 +99,8 @@ let changeRequestsEnabled = previewParams.get("changeRequests") === "on";
 let tagsView = previewParams.get("tagsView") !== "off";
 // 顶部标题栏后退 / 前进箭头导航默认关闭；?titlebarNavigation=on 预览开启状态。
 let titlebarNavigation = previewParams.get("titlebarNavigation") === "on";
+// 实验性新工作台架构默认关闭（R2）；?experimentalWorkbench=on 预览开启状态。
+let experimentalWorkbench = previewParams.get("experimentalWorkbench") === "on";
 let tagSort: TagSortOrder = previewParams.get("tagSort") === "version" ? "version" : "time";
 let historyMenuMode: HistoryMenuMode = previewParams.get("historyMenuMode") === "flat" ? "flat" : "nested";
 /**
@@ -257,6 +259,12 @@ function opened(path: string): OpenedRepository {
   return { summary: { name, path }, generation, snapshot: snapshot(), draft: commitDrafts.get(path) ?? "", watchDegraded: false };
 }
 
+/** R7 预览用位图样本（带透明边，便于在棋盘格、并排、卷帘与透明叠图下观察像素与尺寸差异）。 */
+const MOCK_LOGO_OLD_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAHElEQVR4nGNgGDQgOe3jf1LwqAGjBgxXAwYMAADobYggsMPUowAAAABJRU5ErkJggg==";
+const MOCK_LOGO_NEW_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAaUlEQVR4nGNgGAWkAH+3p/+pgYe2BRZ7f9DOApDhNLMAZjhNLEA2nOoWoBtOVQuwGU41C3AZThUL8BlOsQWEDKfIAmIMJ9sCYg0nywJSDCfZAlINJ8kCcgwn2gJyDSfKAkoMx2vBKMAGAFt3XmpZLcPJAAAAAElFTkSuQmCC";
+
 /** 与原生 changes/history 同一形状的 Markdown 前后版本来源：非 Markdown 不给。 */
 function markdownSides(repo: string, path: string, oldPath: string, staged: boolean, oldRevision = ""): PreviewSources | undefined {
   if (!/\.(md|markdown|mdown|rmd)$/i.test(path)) return undefined;
@@ -267,9 +275,45 @@ function markdownSides(repo: string, path: string, oldPath: string, staged: bool
   };
 }
 
-function diffFor(path: string, staged: boolean): DiffResponse {
+/** 与原生 changes/history/compare 同一形状的图片前后版本来源（R7）。 */
+function imageSides(
+  repo: string,
+  path: string,
+  oldPath: string,
+  staged: boolean,
+  oldRevision?: string,
+  newRevision?: string,
+): PreviewSources | undefined {
+  if (!/\.(png|jpe?g|webp|gif|bmp|ico|svg)$/i.test(path)) return undefined;
+  return {
+    repository: repo,
+    old: { revision: oldRevision ?? (staged ? "HEAD" : "index"), path: oldPath },
+    new: { revision: newRevision ?? (staged ? "index" : "worktree"), path },
+  };
+}
+
+function diffFor(path: string, staged: boolean, repo = recent[0]?.path ?? "C:/Users/dev/project/twiglane", oldRevision?: string, newRevision?: string): DiffResponse {
   if (path.endsWith(".png")) {
-    return { generation, path, staged, binary: true, text: null, summary: "二进制文件有变化：18 KB → 21 KB。", additions: 0, deletions: 0, complete: true, truncated: false, snapshot: "s", hunks: [], lines: [], offset: 0, totalLines: 0, oldSize: 18_432, newSize: 21_870 };
+    return {
+      generation,
+      path,
+      staged,
+      binary: true,
+      text: null,
+      summary: "二进制文件有变化：18 KB → 21 KB。",
+      additions: 0,
+      deletions: 0,
+      complete: true,
+      truncated: false,
+      snapshot: "s",
+      hunks: [],
+      lines: [],
+      offset: 0,
+      totalLines: 0,
+      oldSize: 18_432,
+      newSize: 21_870,
+      preview: imageSides(repo, path, path, staged, oldRevision, newRevision),
+    };
   }
   // 有多语言样本的文件用真实感代码，便于看语法高亮与行内改动标记；其余沿用 90 行的长夹具。
   const sample = sampleFor(path);
@@ -1042,6 +1086,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       changeRequestsEnabled,
       tagsView,
       titlebarNavigation,
+      experimentalWorkbench,
       tagSort,
       historyMenuMode,
     }),
@@ -1221,7 +1266,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     _asText?: boolean,
     _diffAlgorithm?: DiffAlgorithm,
   ) => {
-    const result = withHeaders(diffFor(path, staged));
+    const result = withHeaders(diffFor(path, staged, _repo));
     // Markdown 差异带上前后版本来源，界面才有「阅读文档」入口；重命名用旧路径读改动前。
     const document = markdownSides(_repo, path, _original || path, staged);
     if (document) result.document = document;
@@ -1627,7 +1672,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     _context?: number,
     _asText?: boolean,
     _diffAlgorithm?: DiffAlgorithm,
-  ) => ok(withHeaders(diffFor(path, false)), 200),
+  ) => ok(withHeaders(diffFor(path, false, _repo, _base, _head)), 200),
   /** 多选提交的最终结果：两点之间的净文件清单（mock 固定一份，含改名与删除）。 */
   compareFiles: (_repo: string, base: string | null, head: string) => previewParams.get("history") === "compare-error"
     ? Promise.reject({ code: "history_failed", message: "无法读取提交中的文件： git 命令返回非零状态。" })
@@ -2106,13 +2151,21 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     }
     return ok(mockPathSearch(query, directory, includeIgnored, generation), 60);
   },
-  filePreview: (_repo: string, _source: unknown, _generation: number, download = false) => ok({
-    generation, kind: previewParams.get("preview") === "archive" ? "archive" : previewParams.get("preview") === "lfs" && !download ? "lfs" : "image",
-    size: 146752, dataUrl: "/brand-icon.png", entries: Array.from({ length: 2000 }, (_, index) => ({ name: `assets/images/photo-${String(index).padStart(4, "0")}.png`, size: 2048 + index, directory: false })),
-    message: previewParams.get("preview") === "lfs" && !download ? "LFS 内容尚未下载。" : "", truncated: false,
-    lfsOid: previewParams.get("preview") === "lfs" ? "a".repeat(64) : null,
-    canDownload: previewParams.get("preview") === "lfs" && !download,
-  }),
+  filePreview: (_repo: string, source: { revision?: string; path?: string } | null | undefined, _generation: number, download = false) => {
+    const rev = source?.revision ?? "";
+    const isOld = rev === "HEAD" || rev === "index" || rev.startsWith("000") || rev.endsWith("~1");
+    return ok({
+      generation,
+      kind: previewParams.get("preview") === "archive" ? "archive" : previewParams.get("preview") === "lfs" && !download ? "lfs" : "image",
+      size: isOld ? 18_432 : 21_870,
+      dataUrl: isOld ? MOCK_LOGO_OLD_DATA_URL : MOCK_LOGO_NEW_DATA_URL,
+      entries: Array.from({ length: 2000 }, (_, index) => ({ name: `assets/images/photo-${String(index).padStart(4, "0")}.png`, size: 2048 + index, directory: false })),
+      message: previewParams.get("preview") === "lfs" && !download ? "LFS 内容尚未下载。" : "",
+      truncated: false,
+      lfsOid: previewParams.get("preview") === "lfs" ? "a".repeat(64) : null,
+      canDownload: previewParams.get("preview") === "lfs" && !download,
+    });
+  },
   stashState: (_repo: string, include: boolean) => ok(stashData(include)),
   saveStash: (_repo: string, include: boolean, message: string) => {
     const oid = "12345678abcdef12345678abcdef12345678abcd";
@@ -2418,6 +2471,10 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   },
   setTitlebarNavigation: (enabled: boolean) => {
     titlebarNavigation = enabled;
+    return ok(undefined, 0);
+  },
+  setExperimentalWorkbench: (enabled: boolean) => {
+    experimentalWorkbench = enabled;
     return ok(undefined, 0);
   },
   setTagSort: (order: TagSortOrder) => {

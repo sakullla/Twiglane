@@ -175,6 +175,8 @@ describe("文件右键菜单", () => {
     for (const label of ["暂存", "临时保存此文件…", "导出补丁文件…", "查看文件历史", "逐行追溯（Blame）", "在文件树中显示", "查看完整文件", "打开方式", "复制", "放弃更改…"]) {
       expect(labels.some((text) => text?.startsWith(label)), label).toBe(true);
     }
+    const stashMenuItem = within(menu).getByRole("menuitem", { name: /^临时保存此文件/ });
+    expect(stashMenuItem.getAttribute("title")).toContain("仅储藏此文件");
     // 危险项独立沉底；不再出现只有 1 项的「更多」子菜单；已跟踪文件不显示忽略入口。
     expect(labels[labels.length - 1]).toBe("放弃更改…");
     expect(within(menu).queryByRole("menuitem", { name: "更多" })).toBeNull();

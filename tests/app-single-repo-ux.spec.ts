@@ -190,6 +190,7 @@ const mocks = vi.hoisted(() => ({
   setTagSort: vi.fn(),
   setHistoryMenuMode: vi.fn(),
   setDiffAlgorithm: vi.fn(),
+  setExperimentalWorkbench: vi.fn(),
   setRepoAutolinks: vi.fn(),
   setPanelWidths: vi.fn(),
   cancelReads: vi.fn(),
@@ -203,6 +204,7 @@ const mocks = vi.hoisted(() => ({
   discardBackupsList: vi.fn(),
   discardBackupRestore: vi.fn(),
   undoCommit: vi.fn(),
+  amendCommit: vi.fn(),
   detectGit: vi.fn(),
   setGitExecutable: vi.fn(),
   clearGitExecutable: vi.fn(),
@@ -225,6 +227,10 @@ const mocks = vi.hoisted(() => ({
   stashCount: vi.fn(),
   stashDetail: vi.fn(),
   stashFileDiff: vi.fn(),
+  applyStash: vi.fn(),
+  popStash: vi.fn(),
+  stashBranch: vi.fn(),
+  deleteStash: vi.fn(),
   exportPatch: vi.fn(),
   measureProbe: vi.fn(),
   measureSample: vi.fn(),
@@ -238,6 +244,7 @@ const mocks = vi.hoisted(() => ({
   repositoryDirectory: vi.fn(),
   repositoryFileContent: vi.fn(),
   repositoryEditSnapshot: vi.fn(),
+  repositoryEditSave: vi.fn(),
   repositoryPathSearch: vi.fn(),
   repositoryContentSearch: vi.fn(),
   repositoryCreateEntry: vi.fn(),
@@ -295,6 +302,7 @@ vi.mock("../src/lib/api", () => ({
 }));
 
 import App from "../src/App.svelte";
+import { fileEditor } from "../src/lib/file-editor.svelte";
 import { pickMenu } from "./select-menu-helpers";
 import { toasts } from "../src/lib/toasts.svelte";
 
@@ -305,6 +313,7 @@ function configureDefaults(options?: {
   snapshot?: StatusSnapshot;
   stashCountResult?: { generation: number; count: number; records: StashRecord[] } | Error;
   remoteUrls?: string[];
+  experimentalWorkbench?: boolean;
 }) {
   const activeSnapshot = options?.snapshot ?? defaultSnapshot;
   const recent = options?.recent ?? [{ name: "twiglane-ux", path: repoPath }];
@@ -326,6 +335,7 @@ function configureDefaults(options?: {
     diffAlgorithm: options?.diffAlgorithm ?? "myers",
     autolinks: options?.autolinks ?? {},
     changeRequestsEnabled: false,
+    experimentalWorkbench: options?.experimentalWorkbench ?? false,
     keybindings: {},
   });
 
@@ -385,7 +395,76 @@ function configureDefaults(options?: {
   mocks.discardLines.mockResolvedValue({ ...activeSnapshot, generation: activeSnapshot.generation + 1 });
   mocks.refreshStatus.mockResolvedValue(activeSnapshot);
   mocks.setDiffAlgorithm.mockResolvedValue(undefined);
+  mocks.setExperimentalWorkbench.mockResolvedValue(undefined);
   mocks.setRepoAutolinks.mockImplementation(async (_repo: string, rules: AutolinkRule[]) => rules);
+  mocks.amendCommit.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    eligible: true,
+    wrote: false,
+    headOid: HEAD_OID,
+    newOid: null,
+    message: "fix: resolve login crash (#42)",
+    files: [{ path: "README.md", originalPath: null, status: "modified", additions: 1, deletions: 0 }],
+    stagedPaths: ["README.md"],
+    stagedToken: "token-amend-1",
+    note: "可修订最近一次未推送提交。",
+    snapshot: activeSnapshot,
+  });
+  mocks.branchState.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    branches: [
+      { name: "main", remote: false, current: true, targetOid: HEAD_OID },
+      { name: "feature/ui", remote: false, current: false, targetOid: OLDER_OID },
+      { name: "origin/main", remote: true, current: false, targetOid: HEAD_OID },
+    ],
+    defaultBranch: "main",
+    mergeBases: ["main"],
+    snapshot: activeSnapshot,
+  });
+  mocks.tagState.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    tags: [{ name: "v1.0.0", targetOid: HEAD_OID, annotated: true, message: "Release 1.0", taggedAt: 1_700_000_200 }],
+    snapshot: activeSnapshot,
+  });
+  mocks.worktreeOverview.mockResolvedValue({ items: [] });
+  mocks.stashDetail.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    oid: STASH_OID,
+    message: "WIP on main: quick save",
+    committedAt: 1_700_000_250,
+    parentOid: HEAD_OID,
+    files: [{ path: "src/lib/alpha.ts", originalPath: null, status: "modified", additions: 2, deletions: 1, untracked: false }],
+  });
+  mocks.stashFileDiff.mockResolvedValue(makeDiff("src/lib/alpha.ts", false));
+  mocks.mergePreview.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    source: "feature/ui",
+    target: "main",
+    mode: "merge",
+    commits: [],
+    conflicts: [],
+    note: "可安全合并",
+  });
+  mocks.repositoryEditSnapshot.mockResolvedValue({
+    generation: activeSnapshot.generation,
+    path: "src/lib/alpha.ts",
+    editable: true,
+    digest: "digest-alpha-1",
+    text: "const a = 1;\n",
+    lineEnding: "lf",
+    bom: false,
+    message: "",
+  });
+  mocks.repositoryEditSave.mockResolvedValue({
+    generation: activeSnapshot.generation + 1,
+    path: "src/lib/alpha.ts",
+    editable: true,
+    digest: "digest-alpha-2",
+    text: "const a = 2;\n",
+    lineEnding: "lf",
+    bom: false,
+    message: "",
+  });
   mocks.remoteState.mockResolvedValue({
     generation: activeSnapshot.generation,
     remotes: (options?.remoteUrls ?? ["https://github.com/acme/twiglane.git"]).map((url, idx) => ({
@@ -398,6 +477,7 @@ function configureDefaults(options?: {
     generation: activeSnapshot.generation,
     current: activeSnapshot.branch.name,
     defaultBranch: "main",
+    mergeBases: ["main"],
     branches: [
       {
         name: "main",
@@ -405,7 +485,34 @@ function configureDefaults(options?: {
         remote: false,
         current: true,
         oid: HEAD_OID,
+        targetOid: HEAD_OID,
         upstream: "origin/main",
+        ahead: 0,
+        behind: 0,
+        merged: false,
+        gone: false,
+      },
+      {
+        name: "feature/ui",
+        fullName: "refs/heads/feature/ui",
+        remote: false,
+        current: false,
+        oid: OLDER_OID,
+        targetOid: OLDER_OID,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        merged: false,
+        gone: false,
+      },
+      {
+        name: "origin/main",
+        fullName: "refs/remotes/origin/main",
+        remote: true,
+        current: false,
+        oid: HEAD_OID,
+        targetOid: HEAD_OID,
+        upstream: null,
         ahead: 0,
         behind: 0,
         merged: false,
@@ -838,5 +945,239 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     const toolsBtn = screen.getByRole("button", { name: /更多差异工具/ });
     await fireEvent.click(toolsBtn);
     expect(await screen.findByText(/远端组件版本过旧，请升级后使用/)).toBeTruthy();
+  });
+});
+
+describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧栏与提交修订接线", () => {
+  const repoBPath = "C:/work/second-repo";
+
+  beforeEach(() => {
+    fileEditor.reset();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    fileEditor.reset();
+  });
+
+  it("R2：默认保持旧架构；设置开启实验性架构保留提交草稿与终端并即时挂载标签栏/统一侧栏/宽画布历史；切回旧架构拦截后台脏标签草稿", async () => {
+    configureDefaults({
+      experimentalWorkbench: false,
+      recent: [
+        { name: "twiglane-ux", path: repoPath },
+        { name: "second-repo", path: repoBPath },
+      ],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
+
+    // 默认启动为旧架构：无标签栏、无统一侧栏、标题栏保留 .repo-switch
+    expect(document.querySelector("[data-repo-tabbar]")).toBeNull();
+    expect(document.querySelector("[data-workbench-sidebar]")).toBeNull();
+    expect(document.querySelector(".titlebar .repo-switch")).toBeTruthy();
+
+    // 输入提交摘要并展开终端
+    const summaryInput = screen.getByLabelText("提交说明草稿") as HTMLInputElement;
+    await fireEvent.input(summaryInput, { target: { value: "feat: preserve draft across mode switch" } });
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-terminal-toggle]")!);
+    await waitFor(() => expect(document.documentElement.getAttribute("data-terminal-open")).toBe("true"));
+
+    // 打开设置并开启「实验性新工作台架构」
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "设置" });
+    const switchInput = within(settingsDialog).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+    expect(switchInput.checked).toBe(false);
+    await fireEvent.click(switchInput);
+
+    await waitFor(() => expect(mocks.setExperimentalWorkbench).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(document.querySelector("[data-repo-tabbar]")).toBeTruthy());
+    expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy();
+    expect(document.querySelector(".titlebar .repo-switch")).toBeNull();
+
+    // 关闭设置：提交草稿与终端展开态完整保留
+    await fireEvent.click(within(settingsDialog).getByRole("button", { name: "关闭对话框" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    expect((screen.getByLabelText("提交说明草稿") as HTMLInputElement).value).toBe("feat: preserve draft across mode switch");
+    expect(document.documentElement.getAttribute("data-terminal-open")).toBe("true");
+
+    // 在 Repo A 制造一条内存未保存文件编辑草稿，然后打开 Repo B（实验性多标签不弹窗阻塞切换）
+    await fileEditor.open(repoPath, "src/lib/alpha.ts", { generation: 5, nextId: () => 99 });
+    fileEditor.input(repoPath, "src/lib/alpha.ts", "const a = 999;\n");
+    expect(fileEditor.dirty(repoPath)).toHaveLength(1);
+
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-add]")!);
+    const repoPopover = await screen.findByRole("dialog", { name: "切换仓库" });
+    await fireEvent.click(within(repoPopover).getByRole("option", { name: /second-repo/ }));
+    await waitFor(() => {
+      const tabB = document.querySelector<HTMLElement>(`[data-repo-tab="${repoBPath}"]`);
+      expect(tabB?.getAttribute("data-active")).toBe("true");
+    });
+
+    // Repo A 仍保持标签与未保存草稿红点
+    expect(document.querySelector(`[data-repo-tab="${repoPath}"] [data-tab-dirty-edits]`)).toBeTruthy();
+    expect(fileEditor.dirtyPathsExcluding(repoBPath)).toEqual([{ repository: repoPath, path: "src/lib/alpha.ts" }]);
+
+    // 尝试关闭实验性架构：检测到非活动标签 Repo A 有未保存草稿，弹出确认框
+    await fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settings2 = await screen.findByRole("dialog", { name: "设置" });
+    const switchOff = within(settings2).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+    expect(switchOff.checked).toBe(true);
+    await fireEvent.click(switchOff);
+
+    const leaveDialog = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+    expect(leaveDialog.textContent).toContain("src/lib/alpha.ts");
+    expect(leaveDialog.textContent).toContain("twiglane-ux");
+
+    // 点击取消：维持实验性架构且不调用 setExperimentalWorkbench(false)，后台草稿保留
+    await fireEvent.click(within(leaveDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "有未保存的编辑" })).toBeNull());
+    expect(mocks.setExperimentalWorkbench).toHaveBeenCalledTimes(1);
+    expect(fileEditor.dirty(repoPath)).toHaveLength(1);
+    expect(document.querySelector("[data-repo-tabbar]")).toBeTruthy();
+
+    // 再次点击关闭开关并选择「放弃修改」：清理后台草稿并切回旧架构
+    await fireEvent.click(switchOff);
+    const leaveDialog2 = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+    await fireEvent.click(within(leaveDialog2).getByRole("button", { name: "放弃修改" }));
+
+    await waitFor(() => expect(mocks.setExperimentalWorkbench).toHaveBeenLastCalledWith(false));
+    await waitFor(() => expect(document.querySelector("[data-repo-tabbar]")).toBeNull());
+    expect(document.querySelector("[data-workbench-sidebar]")).toBeNull();
+    expect(document.querySelector(".titlebar .repo-switch")).toBeTruthy();
+    expect(fileEditor.dirty(repoPath)).toHaveLength(0);
+  });
+
+  it("R3/R4/R5/R8：实验性模式下支持总览页、储藏就地差异预览、侧栏引用联动宽画布历史、分支拖拽合并预览与脏标签关闭拦截", async () => {
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("src/lib/alpha.ts", "none", "modified"), makeChange("README.md", "modified", "none")],
+      },
+      recent: [
+        { name: "twiglane-ux", path: repoPath },
+        { name: "second-repo", path: repoBPath },
+      ],
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy());
+
+    // 1. 点击「总览」在主区渲染 ProjectOverview(layout="workbench")，切回标签立即恢复且不重开仓库
+    const openCallsBeforeOverview = mocks.openRepository.mock.calls.length;
+    await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-repo-tab-overview]")!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeTruthy());
+    expect(document.querySelector("[data-workbench-sidebar]")).toBeNull();
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoPath}"] .repo-tab-main`)!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+    expect(mocks.openRepository.mock.calls.length).toBe(openCallsBeforeOverview);
+
+    // 2. 点击侧栏储藏条在主区挂载 StashInlineView 就地预览差异
+    const stashBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("WIP on main: quick save"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(stashBtn);
+    await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeTruthy());
+    expect(mocks.stashDetail).toHaveBeenCalledWith(repoPath, STASH_OID, 5, expect.any(Number));
+
+    // 3. 展开斜杠分组 feature/ 并点击侧栏分支，在历史视图宽画布中聚焦筛选
+    const featureGroupBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("feature"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(featureGroupBtn);
+    const featureBranchBtn = await waitFor(() => {
+      const btn = [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) =>
+        el.textContent?.includes("feature/ui") || el.title?.includes("feature/ui"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    await fireEvent.click(featureBranchBtn);
+    await waitFor(() => {
+      expect(document.querySelector("[data-workbench-stash-inline]")).toBeNull();
+      expect(document.querySelector('[data-view-scope="history"][data-active="true"]')).toBeTruthy();
+      expect(document.querySelector('[data-wide-canvas="true"]')).toBeTruthy();
+    });
+
+    // 4. 侧栏拖拽 feature/ui 到当前分支 main：弹出合并/变基预览菜单而非静默写入
+    const featureRow = document.querySelector<HTMLElement>("[data-branch-row='feature/ui']")!;
+    const mainRow = document.querySelector<HTMLElement>("[data-branch-drop-target='current']")!;
+    expect(featureRow).toBeTruthy();
+    expect(mainRow).toBeTruthy();
+    const dt = {
+      effectAllowed: "none",
+      dropEffect: "none",
+      data: new Map<string, string>(),
+      setData(type: string, value: string) {
+        this.data.set(type, value);
+      },
+      getData(type: string) {
+        return this.data.get(type) ?? "";
+      },
+    };
+    await fireEvent.dragStart(featureRow, { dataTransfer: dt });
+    await fireEvent.dragOver(mainRow, { dataTransfer: dt });
+    await fireEvent.drop(mainRow, { dataTransfer: dt });
+    const dropMenu = await screen.findByRole("menu");
+    expect(mocks.startMerge).not.toHaveBeenCalled();
+    await fireEvent.click(within(dropMenu).getByRole("menuitem", { name: /合并 feature\/ui 到 main/ }));
+    await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "关闭对话框" }));
+    await waitFor(() => expect(document.querySelector('[data-task-modal="merge"]')).toBeNull());
+
+    // 5. 关闭含未保存草稿的标签被拦截，取消后标签保持打开
+    await fileEditor.open(repoPath, "src/lib/alpha.ts", { generation: 5, nextId: () => 105 });
+    fileEditor.input(repoPath, "src/lib/alpha.ts", "const a = 42;\n");
+    await fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-repo-tab="${repoPath}"] .repo-tab-close`)!);
+    const closeLeave = await screen.findByRole("dialog", { name: "有未保存的编辑" });
+    await fireEvent.click(within(closeLeave).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "有未保存的编辑" })).toBeNull());
+    expect(document.querySelector(`[data-repo-tab="${repoPath}"]`)).toBeTruthy();
+  });
+
+  it("R6：CommitDraft 头部「修订」入口接入 RecoveryActions 修订安全预检，且无冲突/有 HEAD 时可触发预览、冲突时禁用", async () => {
+    // 1. 正常状态（无冲突、有 HEAD）点击「修订」触发 api.amendCommit 安全预检（confirm=false）
+    configureDefaults({
+      snapshot: {
+        generation: 5,
+        branch: defaultBranch,
+        files: [makeChange("README.md", "modified", "none")],
+      },
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
+
+    const amendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
+    expect(amendBtn).toBeTruthy();
+    expect(amendBtn.disabled).toBe(false);
+    await fireEvent.click(amendBtn);
+
+    await waitFor(() =>
+      expect(mocks.amendCommit).toHaveBeenCalledWith(repoPath, HEAD_OID, null, false, null, false, 5, expect.any(Number)),
+    );
+    expect(await screen.findByLabelText("修订后的提交说明")).toBeTruthy();
+
+    // 2. 存在未解决冲突时，提交区「修订」入口禁用并说明原因
+    cleanup();
+    vi.clearAllMocks();
+    configureDefaults({ snapshot: defaultSnapshot });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    await waitFor(() => expect(document.querySelector(".file-list")).toBeTruthy());
+
+    const blockedAmendBtn = document.querySelector<HTMLButtonElement>("[data-commit-amend]")!;
+    expect(blockedAmendBtn.disabled).toBe(true);
+    expect(blockedAmendBtn.title).toContain("合并或冲突处理进行中");
   });
 });

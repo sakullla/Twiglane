@@ -55,6 +55,8 @@
     onReconnect?: () => void;
     cloneCount?: number;
     onClones?: () => void;
+    /** R2：实验性工作台架构标记，供布局与回归核验定位。 */
+    experimentalWorkbench?: boolean;
   }
 
   let {
@@ -86,6 +88,7 @@
     onReconnect,
     cloneCount = 0,
     onClones,
+    experimentalWorkbench = false,
   }: Props = $props();
 
   let dotClass = $derived(degraded || warning ? "stale" : hasRepo ? "" : "off");
@@ -125,7 +128,7 @@
   }
 </script>
 
-<footer class="statusbar" aria-label="状态栏">
+<footer class="statusbar" data-experimental-workbench={experimentalWorkbench ? "true" : undefined} aria-label="状态栏">
   {#if hasRepo && onToggleSidebar}
     <button
       type="button"

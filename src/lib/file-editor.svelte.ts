@@ -1,5 +1,7 @@
 import { api } from "./api";
 import { normalizeError } from "./errors";
+import { normalizeRepoPath } from "./recent";
+import { isRemoteRepositoryKey } from "./remote-worktree";
 import type { RepositoryEditSnapshot } from "./types";
 
 /**
@@ -82,10 +84,26 @@ export function encodingLabel(snapshot: RepositoryEditSnapshot | null): string {
   return `${ending} · UTF-8${snapshot.bom ? " BOM" : ""}`;
 }
 
+export interface DirtyEditorEntry {
+  repository: string;
+  path: string;
+}
+
+function sameRepository(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (isRemoteRepositoryKey(a) || isRemoteRepositoryKey(b)) return false;
+  return normalizeRepoPath(a) === normalizeRepoPath(b);
+}
+
 export interface FileEditor {
   session(repository: string, path: string): EditSession | null;
   /** 某个仓库里所有有未保存修改的会话（按路径排序）。 */
   dirty(repository: string): EditSession[];
+  /** R2/R3：返回除指定活动仓库以外所有含未保存草稿（或保存在途）的仓库与路径清单。 */
+  dirtyPathsExcluding(repository: string | null): DirtyEditorEntry[];
+  /** 返回当前存在未保存草稿（或保存在途）的全部仓库路径（去重）。 */
+  dirtyRepositories(): string[];
   /** 退出检查跨所有仓库；保存期间即便文本回到原值，也要等待写入结果。 */
   pendingExit(): EditSession[];
   /** 进入编辑：新会话读取完整快照；已有会话按当前文件复核外部变化。 */
@@ -305,8 +323,27 @@ export function createFileEditor(): FileEditor {
 
   function dirty(repository: string): EditSession[] {
     return Object.values(state.sessions)
-      .filter((session) => session.repository === repository && isDirty(session))
+      .filter((session) => sameRepository(session.repository, repository) && isDirty(session))
       .sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  function dirtyPathsExcluding(repository: string | null): DirtyEditorEntry[] {
+    return Object.values(state.sessions)
+      .filter(
+        (session) =>
+          (session.saving || isDirty(session)) &&
+          (!repository || !sameRepository(session.repository, repository)),
+      )
+      .sort((a, b) => a.repository.localeCompare(b.repository) || a.path.localeCompare(b.path))
+      .map((session) => ({ repository: session.repository, path: session.path }));
+  }
+
+  function dirtyRepositories(): string[] {
+    const repos = new Set<string>();
+    for (const session of Object.values(state.sessions)) {
+      if (session.saving || isDirty(session)) repos.add(session.repository);
+    }
+    return [...repos];
   }
 
   function pendingExit(): EditSession[] {
@@ -318,7 +355,7 @@ export function createFileEditor(): FileEditor {
   function retainRepository(repository: string): string[] {
     const kept: string[] = [];
     for (const [key, session] of Object.entries(state.sessions)) {
-      if (session.repository === repository) continue;
+      if (repository && sameRepository(session.repository, repository)) continue;
       if (session.saving || isDirty(session)) kept.push(`${session.repository}:${session.path}`);
       else delete state.sessions[key];
     }
@@ -332,6 +369,8 @@ export function createFileEditor(): FileEditor {
   return {
     session: find,
     dirty,
+    dirtyPathsExcluding,
+    dirtyRepositories,
     pendingExit,
     open,
     input,

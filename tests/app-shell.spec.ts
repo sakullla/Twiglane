@@ -139,6 +139,7 @@ const mocks = vi.hoisted(() => ({
   setTheme: vi.fn(),
   setTagSort: vi.fn(),
   setHistoryMenuMode: vi.fn(),
+  setExperimentalWorkbench: vi.fn(),
   setPanelWidths: vi.fn(),
   cancelReads: vi.fn(),
   historyPage: vi.fn(),
@@ -6777,5 +6778,42 @@ describe("R3/R4/R5 端到端集成回归", () => {
     await waitFor(() => expect(mocks.setHistoryMenuMode).toHaveBeenLastCalledWith("nested"));
     await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存菜单模式"));
     expect(within(reopenedGroup).getByRole("button", { name: "平铺" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("T7：实验性工作台架构开关持久化失败保持旧架构不切换，写入在途时禁用并说明原因", async () => {
+    mocks.getSettings.mockResolvedValue({ ...appSettings, experimentalWorkbench: false });
+    mocks.setExperimentalWorkbench.mockReset().mockRejectedValueOnce({ code: "io", message: "无法保存工作台设置。" });
+
+    render(App);
+    await openRepo();
+
+    // 持久化失败：保持默认旧架构并弹出错误提示
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "设置" });
+    const toggle = within(dialog).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    await fireEvent.click(toggle);
+
+    await waitFor(() => expect(mocks.setExperimentalWorkbench).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(document.querySelector(".toast.error .toast-text")?.textContent).toContain("无法保存工作台设置"));
+    expect(toggle.checked).toBe(false);
+    expect(document.querySelector("[data-repo-tabbar]")).toBeNull();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "关闭对话框" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+
+    // 写入在途（fetch 未返回）时打开设置：开关应禁用并展示原因
+    let releaseFetch!: (value: StatusSnapshot) => void;
+    mocks.fetchRemote.mockImplementationOnce(() => new Promise<StatusSnapshot>((resolve) => (releaseFetch = resolve)));
+    await fireEvent.click(titleBar().getByRole("button", { name: /获取更新/ }));
+    await waitFor(() => expect(document.querySelector(".statusbar .sb-busy")).toBeTruthy());
+
+    await fireEvent.click(titleBar().getByRole("button", { name: "设置" }));
+    const busyDialog = await screen.findByRole("dialog", { name: "设置" });
+    const busyToggle = within(busyDialog).getByRole("checkbox", { name: /实验性新工作台架构/ }) as HTMLInputElement;
+    expect(busyToggle.disabled).toBe(true);
+    expect(busyDialog.textContent).toContain("写入操作正在进行");
+
+    releaseFetch(snapshot);
+    await waitFor(() => expect(busyToggle.disabled).toBe(false));
   });
 });

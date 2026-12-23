@@ -2110,21 +2110,44 @@ async fn diff_file_between(
     let mut response = response_from_diff(
         generation, relative, false, parsed, raw, counts, sizes, offset, limit,
     )?;
-    if !as_text && crate::git::preview::wants_preview(relative, raw) {
+    let preview_wanted = !as_text
+        && (crate::git::preview::wants_preview(relative, raw)
+            || file
+                .original_path
+                .as_deref()
+                .is_some_and(|origin| crate::git::preview::wants_preview(origin, raw)));
+    if preview_wanted {
+        // 提交文件状态是 "added"/"deleted"/"renamed" 这样的名称（见 parse_name_status）；
+        // 新增与空树对比没有旧版本侧，删除没有新版本侧，绝不伪造不存在的一侧来源。
+        let old = if file.status == "added" || selected.as_deref() == Some(EMPTY_TREE_OID) {
+            None
+        } else {
+            selected.as_ref().map(|revision| crate::git::preview::PreviewSource {
+                revision: revision.clone(),
+                path: file.original_path.as_deref().unwrap_or(relative).into(),
+            })
+        };
+        let new = (file.status != "deleted").then(|| crate::git::preview::PreviewSource {
+            revision: oid.clone(),
+            path: relative.into(),
+        });
         response.preview = Some(crate::git::preview::PreviewSources {
             repository: root.to_string_lossy().into_owned(),
-            old: selected.as_ref().map(|revision| crate::git::preview::PreviewSource {
-                revision: revision.clone(), path: file.original_path.as_deref().unwrap_or(relative).into(),
-            }),
-            new: Some(crate::git::preview::PreviewSource { revision: oid.clone(), path: relative.into() }),
+            old,
+            new,
         });
     }
     if crate::git::document::is_markdown(relative) || file.original_path.as_deref().is_some_and(crate::git::document::is_markdown) {
         // 提交文件状态是 "added"/"deleted"/"renamed" 这样的名称（见 parse_name_status），
         // 不是 diff 首字母；新增没有父提交侧，删除没有提交侧，都不提供正文来源。
-        let old = if file.status == "added" { None } else { selected.map(|revision| crate::git::preview::PreviewSource {
-            revision, path: file.original_path.as_deref().unwrap_or(relative).into(),
-        }) };
+        let old = if file.status == "added" || selected.as_deref() == Some(EMPTY_TREE_OID) {
+            None
+        } else {
+            selected.map(|revision| crate::git::preview::PreviewSource {
+                revision,
+                path: file.original_path.as_deref().unwrap_or(relative).into(),
+            })
+        };
         let new = (file.status != "deleted").then(|| crate::git::preview::PreviewSource { revision: oid, path: relative.into() });
         response.document = Some(crate::git::preview::PreviewSources {
             repository: root.to_string_lossy().into_owned(),
@@ -8453,6 +8476,218 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(bad_base_diff.code, "commit_missing");
+    }
+
+    #[tokio::test]
+    async fn compare_file_diff_with_options_attaches_image_preview_sources_for_modify_add_delete() {
+        use base64::Engine;
+
+        let png_a = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
+            .unwrap();
+        let png_b = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR42mNk+M9QzwAEjAJA/4R0/QAAAABJRU5ErkJggg==")
+            .unwrap();
+
+        let fixture = crate::test_support::git_fixture("compare-image-preview");
+        let root = fixture.repo("demo");
+        git(&root, &["init", "-b", "main"]);
+
+        // 提交 1：放入待修改的 logo.png、待删除的 gone.png 与 icon.svg
+        fs::write(root.join("logo.png"), &png_a).unwrap();
+        fs::write(root.join("gone.png"), &png_a).unwrap();
+        fs::write(root.join("icon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"></svg>").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base images"]);
+        let base = git_text(&root, &["rev-parse", "HEAD"]);
+
+        // 提交 2：修改 logo.png 与 icon.svg，新增 added.png，删除 gone.png
+        fs::write(root.join("logo.png"), &png_b).unwrap();
+        fs::write(root.join("added.png"), &png_b).unwrap();
+        fs::remove_file(root.join("gone.png")).unwrap();
+        fs::write(root.join("icon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "update images"]);
+        let head = git_text(&root, &["rev-parse", "HEAD"]);
+
+        let backend = fixture.backend();
+        let path = repo_key(&root);
+        let opened = crate::git::ops::open_repository(&backend, &path, 1)
+            .await
+            .unwrap();
+        let gen = opened.generation;
+
+        // 1. 修改图片：同时附带 old 与 new PreviewSource，且两端都能独立解码为不同图片
+        let modified = compare_file_diff_with_options(
+            &backend,
+            &path,
+            &base,
+            &head,
+            "logo.png",
+            gen,
+            10,
+            0,
+            200,
+            3,
+            false,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        assert!(modified.binary);
+        let modified_preview = modified.preview.expect("modified image should include PreviewSources");
+        assert_eq!(
+            modified_preview.old,
+            Some(crate::git::preview::PreviewSource {
+                revision: base.clone(),
+                path: "logo.png".into(),
+            })
+        );
+        assert_eq!(
+            modified_preview.new,
+            Some(crate::git::preview::PreviewSource {
+                revision: head.clone(),
+                path: "logo.png".into(),
+            })
+        );
+        let old_img = crate::git::preview::file_preview(
+            &backend,
+            &path,
+            modified_preview.old.as_ref().unwrap(),
+            modified.generation,
+            false,
+        )
+        .await
+        .unwrap();
+        let new_img = crate::git::preview::file_preview(
+            &backend,
+            &path,
+            modified_preview.new.as_ref().unwrap(),
+            modified.generation,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(old_img.kind, "image");
+        assert_eq!(new_img.kind, "image");
+        assert_ne!(old_img.data_url, new_img.data_url);
+
+        // 2. 新增图片：old 必须为 None，仅附带 new
+        let added = compare_file_diff_with_options(
+            &backend,
+            &path,
+            &base,
+            &head,
+            "added.png",
+            gen,
+            11,
+            0,
+            200,
+            3,
+            false,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        let added_preview = added.preview.expect("added image should include PreviewSources");
+        assert_eq!(added_preview.old, None);
+        assert_eq!(
+            added_preview.new,
+            Some(crate::git::preview::PreviewSource {
+                revision: head.clone(),
+                path: "added.png".into(),
+            })
+        );
+
+        // 3. 删除图片：new 必须为 None，仅附带 old
+        let deleted = compare_file_diff_with_options(
+            &backend,
+            &path,
+            &base,
+            &head,
+            "gone.png",
+            gen,
+            12,
+            0,
+            200,
+            3,
+            false,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        let deleted_preview = deleted.preview.expect("deleted image should include PreviewSources");
+        assert_eq!(
+            deleted_preview.old,
+            Some(crate::git::preview::PreviewSource {
+                revision: base.clone(),
+                path: "gone.png".into(),
+            })
+        );
+        assert_eq!(deleted_preview.new, None);
+
+        // 4. 空起点对比（首提交按空树比较）：old 必须为 None，不泄露 EMPTY_TREE_OID
+        let from_empty = compare_file_diff_with_options(
+            &backend,
+            &path,
+            "",
+            &base,
+            "logo.png",
+            gen,
+            13,
+            0,
+            200,
+            3,
+            false,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        let empty_preview = from_empty.preview.expect("root-compare image should include PreviewSources");
+        assert_eq!(empty_preview.old, None);
+        assert_eq!(
+            empty_preview.new,
+            Some(crate::git::preview::PreviewSource {
+                revision: base.clone(),
+                path: "logo.png".into(),
+            })
+        );
+
+        // 5. SVG：默认附带 PreviewSources，按文本查看（as_text = true）时不附带 preview
+        let svg_preview = compare_file_diff_with_options(
+            &backend,
+            &path,
+            &base,
+            &head,
+            "icon.svg",
+            gen,
+            14,
+            0,
+            200,
+            3,
+            false,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        assert!(svg_preview.preview.is_some());
+        let svg_as_text = compare_file_diff_with_options(
+            &backend,
+            &path,
+            &base,
+            &head,
+            "icon.svg",
+            gen,
+            15,
+            0,
+            200,
+            3,
+            true,
+            DiffAlgorithm::Myers,
+        )
+        .await
+        .unwrap();
+        assert!(svg_as_text.preview.is_none());
     }
 
     #[test]

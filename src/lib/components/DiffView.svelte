@@ -2718,7 +2718,7 @@
        段与段之间一条装饰竖线，扫视顺序与操作顺序一致（先认出文件，再选动作，最后是布局）。
        窄窗口只把低频项收进末尾的溢出入口，本行三段的主操作不搬家。 -->
   <div class="diff-toolbar" class:scrolled={scrollTop > 0} bind:this={toolbar}>
-    <div class="diff-toolbar-group context">
+    <div class="diff-toolbar-group context" data-toolbar-group="context">
       {#if fileNav}<FileNav nav={fileNav} />{/if}
       {#if hunkState.total > 0 || moreToRead}
         <div class="file-nav" role="group" aria-label="切换改动块">
@@ -2789,7 +2789,7 @@
       {#if refreshVisible && currentDiff}<span class="spinner muted" aria-hidden="true" title="正在刷新差异"></span>{/if}
     </div>
     {#if (onEdit || inlineReadDocument) && selection}
-      <div class="diff-toolbar-group">
+      <div class="diff-toolbar-group diff-actions-group" data-toolbar-group="actions">
         {#if inlineReadDocument}
           <!-- 文件身份之后的第一个阅读动作：按版本读正文，和差异视图本身互不影响。 -->
           <button
@@ -2820,7 +2820,7 @@
       <!-- 行选（T4）：只在能安全逐行写入的 canonical 差异里出现；不能用时把原因写在 title 上。
            数量、清除与写入入口都在同一个分组里，和块级按钮一样受 disabled 保护。
            窄工具条把「清除」收进溢出，写入入口与已选行数始终留在原位。 -->
-      <div class="diff-toolbar-group diff-pick-bar">
+      <div class="diff-toolbar-group diff-pick-bar" data-toolbar-group="pick" data-picking={pickMode ? "true" : undefined}>
         <button
           type="button"
           class="btn btn-ghost btn-sm diff-ws-btn diff-pick-btn"
@@ -2902,7 +2902,7 @@
       </div>
     {/if}
     {#if showLayoutInline}
-      <div class="diff-toolbar-group">
+      <div class="diff-toolbar-group diff-layout-group" data-toolbar-group="layout">
         <div class="segmented" role="group" aria-label="差异布局">
           <button type="button" aria-pressed={preferred === "unified"} title="统一视图" onclick={() => chooseLayout("unified")}><Icon name="rows" size={12} />统一</button>
           <button type="button" aria-pressed={preferred === "split"} title="并排视图" onclick={() => chooseLayout("split")}><Icon name="split" size={12} />并排</button>
@@ -2912,7 +2912,7 @@
     {#if showOverflow}
       <!-- 溢出入口：低频工具与显示偏好常驻这里，与主行动作共用同一份 diffPrefs / fullFile /
            renderMode 状态，生效状态写在条目右侧，禁用原因就地说明；关闭后焦点回到触发按钮。 -->
-      <div class="diff-toolbar-group diff-overflow">
+      <div class="diff-toolbar-group diff-overflow" data-toolbar-group="overflow">
         {#if specials.eolLabel}
           <button
             type="button"
@@ -3172,7 +3172,14 @@
     </div>
   {:else if currentDiff?.preview}
     <div class="diff-preview-host" role="presentation" oncontextmenu={onNonTextContextMenu}>
-      <BinaryPreview sources={currentDiff.preview} generation={currentDiff.generation} {disabled} {onGeneration} />
+      <BinaryPreview
+        sources={currentDiff.preview}
+        generation={currentDiff.generation}
+        oldSize={currentDiff.oldSize}
+        newSize={currentDiff.newSize}
+        {disabled}
+        {onGeneration}
+      />
     </div>
   {:else if currentDiff?.binary}
     {@const size = binarySizeText(currentDiff.oldSize, currentDiff.newSize)}
@@ -3309,7 +3316,12 @@
           <button type="button" class="hunk-sticky-caption" title="回到这一块的开头" onclick={() => applyScroll(rowTop(stuck.row))}>
             <Icon name="chevron-up" size={12} />
             <span class="hunk-at">{caption.at}</span>
-            {#if caption.context}<span class="hunk-context">{caption.context}</span>{/if}
+            {#if caption.context}
+              <span class="hunk-context-anchor" data-hunk-context-anchor title={caption.context}>
+                <Icon name="code" size={11} />
+                <span class="hunk-context">{caption.context}</span>
+              </span>
+            {/if}
           </button>
           {#if stickyCommentHunk !== null && hunkCommentTarget(stickyCommentHunk)}
             <button
@@ -3463,7 +3475,7 @@
               {:else if line.kind === "hunk"}
                 {@const caption = hunkCaption(line.text)}
                 {@const headHunk = onCommentLine ? headerHunk(absolute) : null}
-                <span class="code hunk-caption"><span class="hunk-at">{caption.at}</span>{#if caption.context}<span class="hunk-context" title={caption.context}>{caption.context}</span>{/if}</span>
+                <span class="code hunk-caption"><span class="hunk-at">{caption.at}</span>{#if caption.context}<span class="hunk-context-anchor" data-hunk-context-anchor title={caption.context}><Icon name="code" size={11} /><span class="hunk-context">{caption.context}</span></span>{/if}</span>
                 {#if headHunk !== null && hunkCommentTarget(headHunk)}
                   <button
                     type="button"
@@ -3604,7 +3616,7 @@
               {:else if row.span && row.left?.kind === "hunk"}
                 {@const caption = hunkCaption(row.left.text)}
                 {@const sideHunk = onCommentLine && row.left.index !== undefined ? headerHunk(row.left.index) : null}
-                <span class="side-cell hunk side-hunk"><span class="ln"></span><span class="code hunk-caption"><span class="hunk-at">{caption.at}</span>{#if caption.context}<span class="hunk-context" title={caption.context}>{caption.context}</span>{/if}</span></span>
+                <span class="side-cell hunk side-hunk"><span class="ln"></span><span class="code hunk-caption"><span class="hunk-at">{caption.at}</span>{#if caption.context}<span class="hunk-context-anchor" data-hunk-context-anchor title={caption.context}><Icon name="code" size={11} /><span class="hunk-context">{caption.context}</span></span>{/if}</span></span>
                 {#if sideHunk !== null && hunkCommentTarget(sideHunk)}
                   <button
                     type="button"
@@ -3898,6 +3910,80 @@
   }
 
   .diff-tool-context-note.warn {
-    color: var(--warn-text, var(--fg-muted));
+    color: var(--warning-text, var(--fg-muted));
+  }
+
+  .diff-toolbar .file-nav-pos {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .diff-pick-bar[data-picking="true"] {
+    padding: var(--space-2) var(--space-6);
+    border-radius: var(--radius-sm);
+    background: var(--accent-softer);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .hunk-caption {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-8);
+    min-width: 0;
+  }
+
+  .hunk-at {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    height: calc(var(--diff-row-height) - 2px);
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    color: var(--hunk-fg);
+  }
+
+  .hunk-context-anchor {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+    max-width: 100%;
+    padding-left: var(--space-8);
+    border-left: 1px solid var(--border-strong);
+    color: var(--syn-function);
+  }
+
+  .hunk-context-anchor > :global(.icon) {
+    flex: none;
+    color: var(--fg-subtle);
+  }
+
+  .hunk-context {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    color: var(--syn-function);
+  }
+
+  .hunk-actions .hunk-btn,
+  .line-pick {
+    transition: var(--transition-colors);
+  }
+
+  .hunk-actions .hunk-btn:focus-visible,
+  .line-pick:focus-visible,
+  .hunk-sticky-caption:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
   }
 </style>

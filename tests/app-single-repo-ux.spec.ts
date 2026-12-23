@@ -1408,6 +1408,25 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await fireEvent.click(secondStashBtn);
     await tick();
     expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull();
+
+    // T7-A3：触发右键「从储藏新建分支…」后切换至历史视图（卸载 StashInlineView），再重新打开同条储藏不得残留误弹建分支弹窗
+    await fireEvent.contextMenu(stashBtn);
+    const menu2 = await screen.findByRole("menu");
+    await fireEvent.click(within(menu2).getByRole("menuitem", { name: /从储藏新建分支/ }));
+    const branchDialog2 = await screen.findByRole("dialog", { name: "从储藏新建分支" });
+    await fireEvent.click(within(branchDialog2).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull());
+
+    const historyNavBtn = document.querySelector<HTMLButtonElement>('[data-workbench-sidebar] [data-nav-view="history"]')
+      ?? [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) => el.textContent?.trim() === "历史");
+    expect(historyNavBtn).toBeTruthy();
+    await fireEvent.click(historyNavBtn!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeNull());
+
+    await fireEvent.click(stashBtn);
+    await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeTruthy());
+    await tick();
+    expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull();
   });
 
   it("T7-A2 P2/P3：WorkbenchSidebar 展开/收起某分组不重置其他虚拟列表滚动；mock-api staged=true 图片 filePreview 区分新旧版本", async () => {

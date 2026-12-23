@@ -1480,24 +1480,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 
-    #[cfg(unix)]
     #[test]
     fn change_requests_disk_error_keeps_previous_value() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = crate::test_support::TempDir::new("state-change-requests-disk");
-        let path = dir.path().join("state.json");
+        let blocked_parent = dir.path().join("blocked");
+        let path = blocked_parent.join("state.json");
         let store = AppStore::open(path.clone());
         assert!(!store.change_requests_enabled());
-        // 目录不可写时 atomic_write 建不了临时文件，这就是真实的磁盘写入失败。
-        let mut locked = fs::metadata(dir.path()).unwrap().permissions();
-        locked.set_mode(0o500);
-        fs::set_permissions(dir.path(), locked).unwrap();
-        let result = store.set_change_requests_enabled(true);
-        let mut restore = fs::metadata(dir.path()).unwrap().permissions();
-        restore.set_mode(0o700);
-        fs::set_permissions(dir.path(), restore).unwrap();
-        let error = result.unwrap_err();
+        // 用普通文件占据目标父目录路径，使 atomic_write 的 create_dir_all 在 root、非 root 及各平台均稳定触发真实磁盘写入失败。
+        fs::write(&blocked_parent, b"not-a-directory").unwrap();
+        let error = store.set_change_requests_enabled(true).unwrap_err();
         assert_eq!(error.code, "settings_write", "{}", error.message);
         assert!(!store.change_requests_enabled(), "写入失败不得改内存快照");
         assert!(!path.exists(), "失败不得留下新设置文件");

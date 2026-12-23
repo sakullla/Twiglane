@@ -317,6 +317,8 @@ fn capabilities_grant_only_explicit_terminal_ipc_not_a_generic_shell() {
         // 单仓库高频体验增强（R2、R4、R5）：Diff 算法、按仓库自动链接与储藏轻量计数/单文件恢复，无 shell / fs:* / http 权限。
         "allow-set-diff-algorithm",
         "allow-set-repo-autolinks",
+        // 实验性新工作台架构开关持久化（R2）：仅写入布尔设置，无 shell / fs:* / http 权限。
+        "allow-set-experimental-workbench",
         "allow-stash-count",
         "allow-stash-restore-file-preview",
         "allow-stash-restore-file",

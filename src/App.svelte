@@ -352,6 +352,19 @@
   let inlineStash = $state.raw<StashRecord | null>(null);
   let inlineStashBranchPromptSeq = 0;
   let inlineStashBranchPrompt = $state.raw<{ oid: string; serial: number } | null>(null);
+  function clearInlineStash() {
+    inlineStash = null;
+    inlineStashBranchPrompt = null;
+  }
+  function openInlineStash(record: StashRecord, promptBranch = false) {
+    inlineStash = record;
+    if (promptBranch) {
+      inlineStashBranchPromptSeq += 1;
+      inlineStashBranchPrompt = { oid: record.oid, serial: inlineStashBranchPromptSeq };
+    } else {
+      inlineStashBranchPrompt = null;
+    }
+  }
   let historyExternalRefFilter = $state.raw<HistoryExternalRefFilter | null>(null);
   let historyExternalRefSerial = 0;
   let workbenchSidebarData = $state.raw<{
@@ -4211,8 +4224,7 @@
     if (opened?.summary.path !== next.summary.path) {
       editOrigin = null;
       editRequest = null;
-      inlineStash = null;
-      inlineStashBranchPrompt = null;
+      clearInlineStash();
       historyExternalRefFilter = null;
       // 暂存队列与乐观勾选只属于原仓库；只与原仓库有关的撤销 / 身份提示一并收起。
       stageQueue.reset();
@@ -5110,7 +5122,7 @@
   }
 
   function useView(view: WorkspaceView, record = true) {
-    inlineStash = null;
+    clearInlineStash();
     if (experimentalWorkbench && workbenchTabs.overviewActive) {
       workbenchTabs.closeOverview();
     }
@@ -8605,11 +8617,11 @@
         if (opened) {
           syncOpenedToTab(opened, true);
         }
-        inlineStash = null;
+        clearInlineStash();
         experimentalWorkbench = true;
         live = "已开启实验性新工作台架构";
       } else {
-        inlineStash = null;
+        clearInlineStash();
         historyExternalRefFilter = null;
         workbenchTabs.closeOverview();
         experimentalWorkbench = false;
@@ -8764,7 +8776,7 @@
     fileEditor.retainRepository("");
     editOrigin = null;
     editRequest = null;
-    inlineStash = null;
+    clearInlineStash();
     historyExternalRefFilter = null;
     dismissRepoToasts();
     discardBackupsRequest = null;
@@ -8904,7 +8916,7 @@
   }
 
   function focusSidebarRefInHistory(target: SidebarRefTarget) {
-    inlineStash = null;
+    clearInlineStash();
     historyExternalRefSerial += 1;
     historyExternalRefFilter = {
       kind: target.kind === "local" ? "branch" : target.kind,
@@ -8993,8 +9005,7 @@
       mergeSnapshot(result.snapshot);
       notice(result.note);
       if (!result.kept && inlineStash?.oid === record.oid) {
-        inlineStash = null;
-        inlineStashBranchPrompt = null;
+        clearInlineStash();
       }
       void refreshStashCount();
       void refreshWorkbenchSidebar();
@@ -9020,8 +9031,7 @@
       if (opened?.summary.path !== repo) return;
       if (result?.snapshot) mergeSnapshot(result.snapshot);
       if (inlineStash?.oid === record.oid) {
-        inlineStash = null;
-        inlineStashBranchPrompt = null;
+        clearInlineStash();
       }
       sidebarStashDeleteConfirm = null;
       notice("已删除该储藏记录");
@@ -10270,7 +10280,7 @@
           disabledReason={writeLocked ? switchBlockedReason(commandState) : remoteRepoState?.pending ? "远端操作结果待确认" : remoteRepoState?.connected === false ? "远端连接已断开" : null}
           conflicted={conflictCount > 0}
           onSelectView={(view) => {
-            inlineStash = null;
+            clearInlineStash();
             runCommand(`view.${view}`);
           }}
           onFocusRef={focusSidebarRefInHistory}
@@ -10290,37 +10300,34 @@
           }}
           onDeleteBranch={(targetBranch) => runBranchDelete({ name: targetBranch.name, remote: targetBranch.remote })}
           onSelectStash={(record) => {
-            inlineStash = record;
-            inlineStashBranchPrompt = null;
+            openInlineStash(record, false);
           }}
           onSaveStash={() => openStash(null)}
           onApplyStash={(record) => void applyStashFromSidebar(record)}
           onPopStash={(record) => void popStashFromSidebar(record)}
           onStashBranch={(record) => {
-            inlineStash = record;
-            inlineStashBranchPromptSeq += 1;
-            inlineStashBranchPrompt = { oid: record.oid, serial: inlineStashBranchPromptSeq };
+            openInlineStash(record, true);
           }}
           onDeleteStash={(record) => {
             sidebarStashDeleteConfirm = record;
           }}
           onCreateTag={() => {
-            inlineStash = null;
+            clearInlineStash();
             if (tagsViewEnabled) runCommand("view.tags");
             else runCommand("task.branch");
           }}
           onCheckoutTag={(tag) => {
-            inlineStash = null;
+            clearInlineStash();
             if (tagsViewEnabled) revealTagInView(tag.name);
             else runCommand("task.branch");
           }}
           onPushTag={(tag) => {
-            inlineStash = null;
+            clearInlineStash();
             if (tagsViewEnabled) revealTagInView(tag.name);
             else runCommand("task.branch");
           }}
           onDeleteTag={(tag) => {
-            inlineStash = null;
+            clearInlineStash();
             if (tagsViewEnabled) revealTagInView(tag.name);
             else runCommand("task.branch");
           }}
@@ -10598,12 +10605,10 @@
               onFailure={handleMutationError}
               onNotice={notice}
               onClose={() => {
-                inlineStash = null;
-                inlineStashBranchPrompt = null;
+                clearInlineStash();
               }}
               onOpenChanges={(path) => {
-                inlineStash = null;
-                inlineStashBranchPrompt = null;
+                clearInlineStash();
                 openConflict(path);
               }}
               onStashChanged={() => {
@@ -10970,7 +10975,7 @@
                     if (experimentalWorkbench) {
                       const found = workbenchStashes.find((item) => item.oid === oid);
                       if (found) {
-                        inlineStash = found;
+                        openInlineStash(found, false);
                         return;
                       }
                     }

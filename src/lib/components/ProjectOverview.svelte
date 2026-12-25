@@ -81,7 +81,33 @@
   const expandedPlans = new SvelteSet<string>();
   const statuses = new SvelteMap<string, WorktreeItem>();
   const errors = new SvelteMap<string, string>();
-  const fetched = new SvelteMap<string, number>();
+  // 临时会话的获取时间可能没有写入总览缓存。新读数优先，时效与 git/gate.rs 一致。
+  const fetched = new Map<string, number>();
+  const freshMs = 10 * 60 * 1000;
+  function checkedStatus(key: string, item: WorktreeItem): WorktreeItem {
+    const local = fetched.get(key);
+    if (local && local > (item.remoteCheckedAtMs ?? 0)) {
+      return { ...item, remoteCheckedAtMs: local, remoteCheckStale: Date.now() - local > freshMs };
+    }
+    fetched.delete(key);
+    return item;
+  }
+
+  $effect(() => {
+    let expiry = Infinity;
+    for (const item of statuses.values()) {
+      if (item.remoteCheckedAtMs && !item.remoteCheckStale) expiry = Math.min(expiry, item.remoteCheckedAtMs + freshMs + 1);
+    }
+    if (!Number.isFinite(expiry)) return;
+    const timer = setTimeout(() => {
+      for (const [key, item] of statuses) {
+        if (item.remoteCheckedAtMs && !item.remoteCheckStale && Date.now() - item.remoteCheckedAtMs > freshMs) {
+          statuses.set(key, { ...item, remoteCheckStale: true });
+        }
+      }
+    }, Math.max(0, expiry - Date.now()));
+    return () => clearTimeout(timer);
+  });
   const words = $derived(query.trim().toLocaleLowerCase().split(/\s+/));
   const searched = $derived(locations.filter((row) => matchOverview(row, statuses.get(row.key), words)));
   const repoCount = $derived(new Set(locations.map((row) => row.repositoryId ?? row.key)).size);
@@ -106,6 +132,7 @@
   const invalidSelection = $derived(selected.some((row) => !canSelect(row)));
   const disabledReason = $derived(busy || blockedReason || (invalidSelection ? "请重新核对不可用的位置" : selected.length ? null : "请先勾选仓库"));
   const ready = $derived(plans.filter((item) => item.state === "ready").length);
+  const skipped = $derived(plans.filter((item) => item.state === "skipped").length);
   const completed = $derived(plans.filter((item) => item.state === "done").length);
   const failed = $derived(plans.filter((item) => item.state === "failed").map((item) => item.location));
   const uncertain = $derived(plans.filter((item) => item.state === "uncertain").length);
@@ -116,11 +143,7 @@
 
   function inFilter(row: ProjectLocation, value: string) {
     const status = statuses.get(row.key);
-    if (value === "unknown") {
-      if (uncertainKeys.has(row.key)) return true;
-      const fresh = fetched.get(row.key);
-      if (fresh && status) return batchMatches({ ...status, remoteCheckedAtMs: fresh, remoteCheckStale: false }, value);
-    }
+    if (value === "unknown" && uncertainKeys.has(row.key)) return true;
     return batchMatches(status, value);
   }
 
@@ -230,7 +253,7 @@
         for (const row of group) {
           const status = byPath.get(checkoutKey(row.path!));
           if (status) {
-            statuses.set(row.key, status);
+            statuses.set(row.key, checkedStatus(row.key, status));
             errors.delete(row.key);
             if (!canSelect(row)) forget(row);
           } else {
@@ -450,7 +473,6 @@
         <div class="rows" bind:this={rows} onscroll={(event) => scroll = event.currentTarget.scrollTop}>
           {#each matches as row (row.key)}
             {@const status = statuses.get(row.key)}
-            {@const fresh = fetched.get(row.key)}
             {@const chosen = checked.has(overviewIdentity(row))}
             {@const current = !!row.path && !!currentPath && checkoutKey(row.path) === checkoutKey(currentPath)}
             {@const note = errors.get(row.key) ?? (status?.note || (status?.missing ? "位置缺失" : !row.path ? "位置未关联" : row.projectHostId ? "SSH 尚未核对" : "状态未知"))}
@@ -483,8 +505,8 @@
                   <span class="mono tracking" class:ahead={!!status.upstream && !!(status.ahead || status.behind)} title={status.upstream ?? "无上游"}>
                     {status.upstream ? "↑" + (status.ahead ?? "?") + " ↓" + (status.behind ?? "?") : "无上游"}
                   </span>
-                  <small class="age" class:warning={!fresh && status.remoteCheckStale} title={"远程 " + time(fresh ?? status.remoteCheckedAtMs)}>
-                    {fresh ? relativeTime(fresh / 1000) : status.remoteCheckStale ? "已过期" : status.remoteCheckedAtMs ? relativeTime(status.remoteCheckedAtMs / 1000) : "未核对"}
+                  <small class="age" class:warning={status.remoteCheckStale} title={"远程 " + time(status.remoteCheckedAtMs)}>
+                    {status.remoteCheckStale ? "已过期" : status.remoteCheckedAtMs ? relativeTime(status.remoteCheckedAtMs / 1000) : "未核对"}
                   </small>
                 {:else}
                   <span class="note" title={note}>{note}</span>
@@ -570,7 +592,7 @@
           </div>
           {#if !fetch && plan?.targetOid && plan.token && !plan.blocker}
             <small class="status-meta mono">{plan.branch} ← {plan.upstream} · {plan.headOid?.slice(0, 8)} → {plan.targetOid.slice(0, 8)}
-              · 上次获取或核对 {time(fetched.get(item.location.key) ?? statuses.get(item.location.key)?.remoteCheckedAtMs)}</small>
+              · 上次获取或核对 {time(statuses.get(item.location.key)?.remoteCheckedAtMs)}</small>
             <div class="preview-details">
               <button
                 type="button"
@@ -616,8 +638,8 @@
       <button type="button" class="btn btn-ghost btn-sm" title={busy || "取消全部勾选"} disabled={!!busy} onclick={() => { checked.clear(); selectionOpen = false; }}>清空</button>
     {/if}
     <span role="status" class="foot-status">{busy || (stage === "result"
-      ? "成功 " + completed + " · 失败 " + failed.length + " · 待核对 " + uncertain + " · 跳过 " + (plans.length - completed - failed.length - uncertain)
-      : blockedReason || (stage === "preview" ? plans.length + " 个位置 · " + ready + " 项可执行" :
+      ? "成功 " + completed + " · 失败 " + failed.length + " · 待核对 " + uncertain + " · 跳过 " + skipped
+      : blockedReason || (stage === "preview" ? plans.length + " 个位置 · " + ready + " 项可执行 · 跳过 " + skipped + (failed.length ? " · 失败 " + failed.length : "") :
         removed ? removed + " 个位置失效，已取消勾选" : selected.length ? "" : matches.length + " 个位置 · " + selectable.length + " 个可选"))}</span>
     {#if stage === "list"}
       <button type="button" class="btn btn-secondary btn-sm" title={disabledReason ?? "预览后确认获取"} disabled={!!disabledReason}

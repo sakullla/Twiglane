@@ -43,6 +43,7 @@
    */
   interface Props {
     data: Projects;
+    suspended?: boolean;
     /** 标题栏当前选中的项目范围。 */
     selectedId: string | null;
     currentPath?: string | null;
@@ -64,6 +65,7 @@
   let {
     data,
     selectedId,
+    suspended = false,
     currentPath = null,
     currentCheckout = null,
     remoteProjectHosts = [],
@@ -82,6 +84,10 @@
   // 管理页里正在查看的项目：与标题栏范围分开。
   let viewId = $state<string | null>(null);
   let showOverview = $state(false);
+  const overviewMemory = $derived.by(() => {
+    void viewId;
+    return {};
+  });
   let batchWriting = $state(false);
   let overviewButton = $state<HTMLButtonElement | null>(null);
   let viewSeeded = false;
@@ -423,12 +429,13 @@
   }
 
   /** 定位到成员行并落到它当前可用的主操作：可打开时是「打开」，位置失效时是「重新关联目录」。 */
-  function focusMember(repositoryId: string) {
+  async function focusMember(repositoryId: string) {
     if (query.trim()) query = "";
     if (memberFilter !== "all") memberFilter = "all";
+    await tick();
     const row = document.querySelector<HTMLElement>(`[data-workspace-manager] [data-repository-id="${CSS.escape(repositoryId)}"]`);
     if (!row) return;
-    row.scrollIntoView({ block: "nearest" });
+    row.scrollIntoView?.({ block: "nearest" });
     const target = row.querySelector<HTMLElement>(".member-actions .project-member-primary")
       ?? row.querySelector<HTMLElement>(".member-actions .project-member-repair")
       ?? row.querySelector<HTMLElement>(".member-actions button");
@@ -829,6 +836,7 @@
   }
 </script>
 
+{#if !suspended}
 <Modal
   title={showOverview && project ? project.manifest.name + " · 总览与同步" : "管理项目"}
   titleId="workspace-manager-title"
@@ -842,6 +850,7 @@
   {#if showOverview && project}
     {#key JSON.stringify([project.manifest.workspaceId, project.manifest.revision])}
       <ProjectOverview
+        memory={overviewMemory}
         locations={projectLocations(project, data.hostId, remoteProjectHosts, currentCheckout)}
         {nextId}
         {currentPath}
@@ -1323,6 +1332,7 @@
   </div>
   {/if}
 </Modal>
+{/if}
 
 {#if menu}
   <ContextMenu request={menu} onClose={() => (menu = null)} />

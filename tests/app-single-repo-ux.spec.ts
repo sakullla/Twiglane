@@ -1409,6 +1409,42 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     });
   });
 
+  it("项目管理总览打开失败或取消后恢复查询、焦点和选择，成功后再关闭", async () => {
+    configureDefaults({ experimentalWorkbench: true });
+    mocks.workspaceList.mockResolvedValue({ hostId: "local-host", projects: [{
+      manifest: { schemaVersion: 1, workspaceId: "test-workspace", revision: 1, name: "测试项目",
+        repositories: [{ id: "second", name: "second-repo", locations: [{ hostId: "local-host", path: repoBPath }] }] },
+      favorites: [], bindings: {}, sourcePath: null, digest: null, error: null,
+    }] });
+    mocks.worktreeOverview.mockImplementation(async (paths: string[]) => ({
+      items: paths.map((path) => ({ path, branch: "main", status: "ready", missing: false,
+        dirty: false, conflicted: 0, upstream: "origin/main", ahead: 0, behind: 0 })),
+    }));
+    render(App);
+    await waitFor(() => expect(document.querySelector("[data-repo-tab-overview]")).toBeTruthy());
+    await fireEvent.click(document.querySelector("[data-repo-tab-overview]")!);
+    await fireEvent.click(await screen.findByRole("button", { name: "管理项目" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "总览与同步" }));
+    const modal = () => within(screen.getByRole("dialog", { name: /总览与同步/ }));
+    const search = () => modal().getByLabelText("搜索仓库或分支");
+    const box = () => modal().getByLabelText(/选择 second-repo/);
+    await waitFor(() => expect(box()).toHaveProperty("disabled", false));
+    await fireEvent.input(search(), { target: { value: "second" } });
+    await fireEvent.click(box());
+    for (const code of ["not_found", "cancelled"]) {
+      mocks.openRepository.mockRejectedValueOnce({ code, message: "打开未完成" });
+      const field = search();
+      await fireEvent.keyDown(field, { key: "Enter" });
+      await waitFor(() => expect(search()).not.toBe(field));
+      expect(search()).toHaveProperty("value", "second");
+      expect(box()).toHaveProperty("checked", true);
+      await waitFor(() => expect(document.activeElement).toBe(modal().getByRole("button", { name: /查看 second-repo/ })));
+    }
+    await fireEvent.keyDown(search(), { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /总览与同步/ })).toBeNull());
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+  });
+
   it("多仓总览确认后锁定切换并连续处理两仓，返回时保留搜索，打开失败不离开", async () => {
     configureDefaults({ experimentalWorkbench: true, recent: [
       { name: "twiglane-ux", path: repoPath },

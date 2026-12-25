@@ -203,6 +203,49 @@ describe("项目总览与批量同步", () => {
     expect(mock.connect).not.toHaveBeenCalled();
   });
 
+  it("获取按工作树去重，临时核对时间到期后各位置回到待核对", async () => {
+    const pair = locations.slice(0, 2);
+    const items = pair.map((row) => ({ ...status(row.path!), remoteCheckedAtMs: 10, remoteCheckStale: true }));
+    mock.overview.mockResolvedValue({ items });
+    mock.connect.mockImplementation(async () => session("common"));
+    render(ProjectOverview, { locations: pair, nextId, currentPath: null, blockedReason: null, onWriting: noop });
+    const all = await screen.findByLabelText(/全选筛选内的 2 个可用位置/);
+    await waitFor(() => expect(all).toHaveProperty("disabled", false));
+    await fireEvent.click(all);
+    await click(/预览批量获取/);
+    await screen.findByText("2 个位置 · 1 项可执行 · 跳过 1");
+    await click(/确认获取 1 项/);
+    const back = await screen.findByRole("button", { name: "返回总览" });
+    await waitFor(() => expect(back).toHaveProperty("disabled", false));
+    await fireEvent.click(back);
+    expect(screen.queryByText("已过期")).toBeNull();
+    const now = Date.now() + 601000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await click(/刷新本机/);
+      expect(await screen.findAllByText("已过期")).toHaveLength(2);
+      await click(/待核对/);
+      expect(screen.getAllByLabelText(/选择 repo/)).toHaveLength(2);
+      mock.overview.mockResolvedValue({ items: items.map((item) => ({ ...item, remoteCheckedAtMs: now, remoteCheckStale: false })) });
+      await click(/刷新本机/);
+      await waitFor(() => expect(screen.queryAllByLabelText(/选择 repo/)).toHaveLength(0));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("全跳过时在确认前显示跳过数量且不可写入", async () => {
+    mock.overview.mockResolvedValue({ items: [status("/one")] });
+    mock.connect.mockResolvedValue(session("one", vi.fn(), "已分叉"));
+    render(ProjectOverview, { locations: locations.slice(0, 1), nextId, currentPath: null, blockedReason: null, onWriting: noop });
+    const all = await screen.findByLabelText(/全选筛选内的 1 个可用位置/);
+    await waitFor(() => expect(all).toHaveProperty("disabled", false));
+    await fireEvent.click(all);
+    await click(/预览批量拉取/);
+    await screen.findByText("1 个位置 · 0 项可执行 · 跳过 1");
+    expect(screen.getByRole("button", { name: "确认快进 0 项" })).toHaveProperty("disabled", true);
+  });
+
   it("按回车打开实际获得焦点的行，方向键浏览不会改变勾选", async () => {
     mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
     const onOpenRepo = vi.fn();

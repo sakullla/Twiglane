@@ -137,6 +137,27 @@ describe("项目管理实际交互", () => {
     await fireEvent.click(screen.getByRole("button", { name: "项目成员" }));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "总览与同步" })));
   });
+  it("总览修复被成员搜索隐藏的位置，清空筛选后将焦点交给该行", async () => {
+    const p = project(3);
+    mocks.repoHeads.mockImplementation(async (paths: string[]) => paths.map((path) => ({
+      path, mainPath: null, branch: null, detached: null, missing: path.includes("team-2"), worktree: false,
+    })));
+    mocks.worktreeOverview.mockImplementationOnce(async (paths: string[]) => ({
+      items: paths.map((path) => ({ path, status: "missing", missing: true, note: "位置不存在" })),
+    }));
+    render(ProjectManager, { data: { hostId: host, projects: [p] }, selectedId: p.manifest.workspaceId,
+      nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn(), onOpenRepo: vi.fn() });
+    const repair = () => document.querySelector('[data-repository-id="repo-2"] .project-member-repair');
+    await waitFor(() => expect(repair()?.textContent).toContain("重新关联"));
+    await fireEvent.input(screen.getByLabelText("搜索项目仓库"), { target: { value: "team-0" } });
+    expect(repair()).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "总览与同步" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /查看 service-2/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "重新定位目录" }));
+    await waitFor(() => expect(document.activeElement).toBe(repair()));
+    expect(document.activeElement?.closest("[data-repository-id]")?.getAttribute("data-repository-id")).toBe("repo-2");
+  });
+
   it("清单重读（例如窗口重新获得焦点）时分支标签保持显示，新结果到了再替换，不会消失再出现", async () => {
     const p = project(2);
     const heads = (branch: string) => async (paths: string[]) => paths.map((path) => ({

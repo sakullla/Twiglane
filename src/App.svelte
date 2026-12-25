@@ -434,6 +434,19 @@
     } catch { /* 存储不可用时只在本次会话内记住 */ }
   });
   let projectManagerOpen = $state(false);
+  let projectManagerSuspended = $state(false);
+
+  async function openManagedRepo(path: string, projectHostId?: string) {
+    if (projectManagerSuspended) return;
+    // 只卸载模态层，让切仓和草稿确认可以执行。失败或取消时复用管理页及总览现场。
+    projectManagerSuspended = true;
+    try {
+      await tick();
+      if (await openRecent(path, undefined, undefined, projectHostId)) projectManagerOpen = false;
+    } finally {
+      projectManagerSuspended = false;
+    }
+  }
   let projectInitialPreview = $state<WorkspacePreview | null>(null);
   let projectFailure = $state<string | null>(null);
   let projectsSerial = 0;
@@ -7578,6 +7591,7 @@
       banner = null;
       rememberOpened(openedRepo);
       live = `已打开 ${openedRepo.summary.name}`;
+      return true;
     } catch (error) {
       if (serial !== readSerial) return;
       const failure = normalizeError(error);
@@ -7585,7 +7599,7 @@
         const target = parseRemoteRepositoryKey(path);
         if (target) {
           await openRemotePicker({ ...target, projectHostId: expectedProjectHost });
-          return;
+          return true; // 已移交远程连接弹窗。
         }
       }
       if (failure.code === "cancelled") {
@@ -10130,12 +10144,8 @@
       {nextId}
       onData={acceptProjects}
       onSelect={selectProject}
-      onOpenRepo={(path, projectHostId) => {
-        projectManagerOpen = false;
-        // 管理弹窗自己的 modal 层要等这一批渲染卸载后才释放；同一批里切仓库会被
-        // 「请先关闭当前对话框」挡下，深链续接来源仓库也就打不开了。
-        void tick().then(() => openRecent(path, undefined, undefined, projectHostId));
-      }}
+      suspended={projectManagerSuspended}
+      onOpenRepo={openManagedRepo}
       onConsumeInitialPreview={() => {
         projectInitialPreview = null;
       }}

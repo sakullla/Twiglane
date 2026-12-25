@@ -144,6 +144,7 @@ const mocks = vi.hoisted(() => ({
   openRepository: vi.fn(),
   remoteTargets: vi.fn(),
   openRemoteRepository: vi.fn(),
+  openRemoteProjectRepository: vi.fn(),
   openRemoteBrowse: vi.fn(),
   listRemoteDirectory: vi.fn(),
   closeRemoteBrowse: vi.fn(),
@@ -1443,6 +1444,40 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await fireEvent.keyDown(search(), { key: "Enter" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /总览与同步/ })).toBeNull());
     await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+  });
+
+  it("项目总览转入 SSH 组件安装流程后取消，仍回到原来的筛选和本机选择", async () => {
+    configureDefaults({ experimentalWorkbench: true, remoteProjectHosts: [
+      { workspaceHostId: "ws-bound-1", targetId: "host-bound", host: "bound.example" },
+    ] });
+    mocks.workspaceList.mockResolvedValue({ hostId: "local-host", projects: [{
+      manifest: { schemaVersion: 1, workspaceId: "ws", revision: 1, name: "远程项目", repositories: [
+        { id: "local", name: "local-app", locations: [{ hostId: "local-host", path: repoBPath }] },
+        { id: "remote", name: "bound-app", locations: [{ hostId: "ws-bound-1", path: "/srv/bound-app" }] },
+      ] }, favorites: [], bindings: {}, sourcePath: null, digest: null, error: null,
+    }] });
+    mocks.worktreeOverview.mockResolvedValue({ items: [{ path: repoBPath, branch: "main", status: "ready", dirty: false }] });
+    mocks.openRemoteProjectRepository.mockRejectedValueOnce({ code: "remote_install_required", message: "需要安装组件" });
+    render(App);
+    await waitFor(() => expect(document.querySelector("[data-repo-tab-overview]")).toBeTruthy());
+    await fireEvent.click(document.querySelector("[data-repo-tab-overview]")!);
+    const nav = document.querySelector<HTMLElement>("[data-overview-navigation]")!;
+    await fireEvent.click(within(nav).getByRole("button", { name: "管理项目" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "总览与同步" }));
+    const modal = () => within(screen.getByRole("dialog", { name: /总览与同步/ }));
+    const local = () => modal().getByLabelText(/选择 local-app/);
+    await waitFor(() => expect(local()).toHaveProperty("disabled", false));
+    await fireEvent.click(local());
+    const search = modal().getByLabelText("搜索仓库或分支");
+    await fireEvent.input(search, { target: { value: "bound-app" } });
+    await fireEvent.keyDown(search, { key: "Enter" });
+    const remote = await screen.findByRole("dialog", { name: "打开远端仓库" });
+    expect(mocks.openRemoteProjectRepository).toHaveBeenCalledWith("ssh://host-bound/srv/bound-app", "ws-bound-1", expect.any(Object));
+    expect(screen.queryByRole("dialog", { name: /总览与同步/ })).toBeNull();
+    await fireEvent.click(within(remote).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(modal().getByLabelText("搜索仓库或分支")).toHaveProperty("value", "bound-app"));
+    expect(modal().getByText(/已选 1 个位置 · 1 个在筛选外/)).toBeTruthy();
+    expect(mocks.openRemoteRepository).not.toHaveBeenCalled();
   });
 
   it("多仓总览确认后锁定切换并连续处理两仓，返回时保留搜索，打开失败不离开", async () => {

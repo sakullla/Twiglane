@@ -7152,6 +7152,7 @@
       remoteReviewSource = spec.source;
       banner = null;
       rememberOpened(outcome.repository);
+      projectManagerOpen = false;
       if (spec.source) openTaskReview(spec.source.baseline);
       live = "已打开远端仓库 " + outcome.host + "：" + outcome.path;
       if (outcome.pending) {
@@ -7599,7 +7600,7 @@
         const target = parseRemoteRepositoryKey(path);
         if (target) {
           await openRemotePicker({ ...target, projectHostId: expectedProjectHost });
-          return true; // 已移交远程连接弹窗。
+          return; // 选主机尚未打开仓库，管理页继续挂起到连接完成或取消。
         }
       }
       if (failure.code === "cancelled") {
@@ -10144,7 +10145,7 @@
       {nextId}
       onData={acceptProjects}
       onSelect={selectProject}
-      suspended={projectManagerSuspended}
+      suspended={projectManagerSuspended || remotePickerOpen}
       onOpenRepo={openManagedRepo}
       onConsumeInitialPreview={() => {
         projectInitialPreview = null;

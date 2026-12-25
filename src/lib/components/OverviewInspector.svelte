@@ -1,0 +1,295 @@
+<script lang="ts">
+  import { api } from "../api";
+  import type { ProjectLocation } from "../batch-sync";
+  import { normalizeError } from "../errors";
+  import { changeLabel } from "../labels";
+  import { isRemoteRepositoryKey } from "../remote-worktree";
+  import type { FileChange, HistoryCommit, WorktreeItem } from "../types";
+  import { hueOf, relativeTime, repoBadgeLetter } from "../ui";
+  import { checkoutKey } from "../workspaces";
+  import Icon from "./Icon.svelte";
+
+  interface Props {
+    row: ProjectLocation;
+    status?: WorktreeItem;
+    error?: string;
+    nextId: () => number;
+    busy: boolean;
+    current: boolean;
+    onClose: () => void;
+    onOpen: () => void;
+    onRefresh: () => void;
+    onManage: () => void;
+    onFetch: () => void;
+    onFastForward: () => void;
+  }
+
+  let {
+    row, status: inputStatus, error, nextId, busy, current,
+    onClose, onOpen, onRefresh, onManage, onFetch, onFastForward,
+  }: Props = $props();
+
+  const busyReason = $derived(busy ? "当前操作尚未完成，请稍候。" : undefined);
+  const remote = $derived(Boolean(row.projectHostId) || isRemoteRepositoryKey(row.path));
+  const unbound = $derived(!row.path || (isRemoteRepositoryKey(row.path) && !row.projectHostId));
+  const status = $derived(row.path && inputStatus && checkoutKey(inputStatus.path) === checkoutKey(row.path)
+    ? inputStatus : undefined);
+  const missing = $derived(status?.missing || status?.status === "missing");
+  const available = $derived(!unbound && !missing);
+  const ready = $derived(available && !error && status?.status === "ready");
+  const diverged = $derived(Boolean(status?.ahead && status.behind));
+  const conflict = $derived(Boolean(status?.conflicted));
+  const changes = $derived(Boolean(status?.dirty || conflict));
+  const incoming = $derived(ready && status?.branch && status.upstream && status.ahead === 0
+    && (status.behind ?? 0) > 0 && status.dirty === false && !conflict);
+  const problem = $derived(error || status?.note || (unbound ? "尚未关联此主机或仓库位置。"
+    : missing ? "原目录已移动或删除。"
+    : remote ? "尚未核对 SSH 工作树。连接后将读取上方主机和路径的状态。"
+    : "尚未读取工作区状态。"));
+
+  const limit = 8;
+  type Detail =
+    | { kind: "loading" }
+    | { kind: "files"; items: FileChange[]; total: number }
+    | { kind: "commits"; items: HistoryCommit[]; total: number }
+    | { kind: "warning"; message: string };
+  let detail = $state.raw<Detail | null>(null);
+
+  // 预览只读，提供未打开仓库的代次。详情不复用执行令牌，也不切换当前仓库。
+  async function readLocal(path: string, item: WorktreeItem, cancelled: () => boolean): Promise<Detail | null> {
+    const session = await api.projectBatchSession(path);
+    const stale: Detail = { kind: "warning", message: "仓库状态已变化，请重新核对。" };
+    try {
+      if (cancelled()) return null;
+      const plan = await session.preview(false, nextId());
+      if (cancelled()) return null;
+      if (item.dirty || item.conflicted) {
+        const snapshot = await api.refreshStatus(path, plan.generation, nextId());
+        if (snapshot.generation !== plan.generation || snapshot.branch.name !== item.branch ||
+            !snapshot.files.length || (item.changed != null && item.changed !== snapshot.files.length)) return stale;
+        const conflicts = snapshot.files.filter(file => file.unmerged);
+        if (item.conflicted != null && item.conflicted !== conflicts.length) return stale;
+        const first = conflicts.slice(0, limit);
+        for (const file of snapshot.files) {
+          if (first.length >= limit) break;
+          if (!file.unmerged) first.push(file);
+        }
+        return { kind: "files", items: first, total: snapshot.files.length };
+      }
+      if (plan.branch !== item.branch || plan.upstream !== item.upstream) return stale;
+      if (plan.blocker) return { kind: "warning", message: plan.blocker };
+      if (plan.commits.length !== item.behind || !plan.targetOid || !plan.token) return stale;
+      return { kind: "commits", items: plan.commits.slice(0, limit), total: plan.commits.length };
+    } finally {
+      await session.close();
+    }
+  }
+
+  $effect(() => {
+    const path = row.path;
+    const item = status;
+    detail = null;
+    // 只对停止浏览后的本机行补读，避免用同路径本机目录代替 SSH 或过期位置。
+    if (!path || remote || busy || !ready || !item || !(changes || incoming)) return;
+    let cancelled = false;
+    detail = { kind: "loading" };
+    const timer = setTimeout(async () => {
+      try {
+        const result = await readLocal(path, item, () => cancelled);
+        if (!cancelled) detail = result;
+      } catch (failure) {
+        if (!cancelled) detail = { kind: "warning", message: normalizeError(failure).message };
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+
+  function fileLabel(file: FileChange) {
+    if (file.unmerged) return "冲突";
+    if (file.untracked) return "未跟踪";
+    return changeLabel(file.unstaged) ?? changeLabel(file.staged) ?? "变更";
+  }
+</script>
+
+<aside class="inspector" aria-label={"仓库详情 " + row.name}>
+  <header>
+    <span class="repo-badge" style={`--hue:${hueOf(row.path ?? row.displayPath)}`} aria-hidden="true">
+      {repoBadgeLetter(row.name, [row.name])}
+    </span>
+    <div class="identity">
+      <h3>{row.name}</h3>
+      <p>{row.host}{status?.linked ? " · 附属工作树" : ""}{current ? " · 当前" : ""}</p>
+    </div>
+    <button type="button" class="icon-btn sm" aria-label="关闭详情" title="关闭详情" onclick={onClose}>
+      <Icon name="x" size={15} />
+    </button>
+  </header>
+  {#key row.key}
+    <div class="body">
+      <p class="path mono"><bdi>{row.displayPath}</bdi></p>
+      {#if available && (!remote || ready || current)}
+        <button type="button" class="btn btn-primary btn-block" disabled={busy} title={busyReason} onclick={onOpen}>
+          {current ? "返回当前仓库" : conflict ? "打开仓库处理冲突" : "打开仓库"}
+          <Icon name="arrow-right" size={14} />
+        </button>
+      {/if}
+
+      {#if !ready || !status}
+        <p class="notice" role="status"><Icon name="alert-circle" size={14} />{problem}</p>
+        {#if !available}
+          <button type="button" class="btn btn-secondary btn-block" disabled={busy} title={busyReason} onclick={onManage}>
+            <Icon name="folder" size={14} />{unbound ? "管理项目关联" : "重新定位目录"}
+          </button>
+        {:else}
+          <button type="button" class="btn btn-secondary btn-block" disabled={busy} title={busyReason} onclick={onRefresh}>
+            <Icon name="refresh" size={14} />{remote ? "连接并核对 SSH" : "重新读取"}
+          </button>
+        {/if}
+      {:else}
+        <section>
+          <div class="pair">
+            <h4>分支状态</h4>
+            {#if conflict}
+              <strong class="danger"><Icon name="alert" size={13} />{status.conflicted} 个冲突</strong>
+            {:else if status.dirty === false}
+              <strong><Icon name="check" size={13} />干净</strong>
+            {:else}
+              <strong class="warning">{status.dirty && status.changed != null ? status.changed + " 个改动" : "改动未知"}</strong>
+            {/if}
+          </div>
+          <div class="tracking">
+            <div class="line mono"><Icon name="branch" size={14} />{status.branch ?? status.detached ?? "未检出分支"}</div>
+            <div class="pair">
+              <span class="mono">{status.upstream ?? "无上游"}</span>
+              {#if status.upstream}
+                <strong class="sync mono" title="↑ 待推送 · ↓ 待拉取">↑{status.ahead ?? "?"} ↓{status.behind ?? "?"}</strong>
+              {/if}
+            </div>
+          </div>
+          <div class="pair">
+            <p class:warning={status.remoteCheckStale} title={status.remoteCheckedAtMs ? new Date(status.remoteCheckedAtMs).toLocaleString() : ""}>
+              {status.remoteCheckedAtMs ? "远程核对 · " + relativeTime(status.remoteCheckedAtMs / 1000) : "远程未核对"}{status.remoteCheckStale ? "（已过期）" : ""}
+            </p>
+            <button type="button" class="btn btn-ghost btn-sm" disabled={busy} title={busyReason} onclick={onFetch}>
+              <Icon name="cloud-download" size={14} />预览获取
+            </button>
+          </div>
+          {#if !status.upstream}
+            <p>请在单仓中发布或关联上游分支。</p>
+          {:else if diverged}
+            <p class="warning">分支已分叉，请在单仓中选择整合方式。</p>
+          {:else if incoming && detail?.kind !== "warning"}
+            <button type="button" class="btn btn-secondary btn-block" disabled={busy || detail?.kind === "loading"} title={busyReason ?? (detail?.kind === "loading" ? "正在核对提交" : undefined)} onclick={onFastForward}>
+              <Icon name="arrow-right" size={14} />预览快进 {status.behind} 条提交
+            </button>
+          {:else if changes && status.behind}
+            <p>请先在单仓中处理本地改动。</p>
+          {:else if status.ahead === 0 && status.behind === 0}
+            <p>与本地记录的上游一致。</p>
+          {:else if status.ahead == null || status.behind == null}
+            <p>上游差异尚未核对，请先获取。</p>
+          {/if}
+        </section>
+        {#if remote && changes}
+          <section>
+            <h4>工作区改动</h4>
+            <p>已暂存 {status.staged ?? "?"} · 未暂存 {status.unstaged ?? "?"} · 未跟踪 {status.untracked ?? "?"}</p>
+            <p>打开仓库查看 SSH 文件明细。</p>
+          </section>
+        {/if}
+        {#if detail?.kind === "loading"}
+          <p role="status">正在读取详情…</p>
+        {:else if detail?.kind === "warning"}
+          <p class="notice" role="status"><Icon name="alert-circle" size={14} />{detail.message}</p>
+          <button type="button" class="btn btn-secondary btn-block" disabled={busy} title={busyReason} onclick={onRefresh}>
+            <Icon name="refresh" size={14} />重新核对
+          </button>
+        {:else if detail}
+          <section>
+            <h4>{detail.kind === "files" ? "工作区改动" : "待拉取提交"} · {detail.total}</h4>
+            {#if detail.kind === "files"}
+              {#each detail.items as file}
+                <div class="line">
+                  <strong class:danger={file.unmerged}>{fileLabel(file)}</strong>
+                  <bdi class="mono">{file.path}</bdi>
+                </div>
+              {/each}
+            {:else}
+              {#each detail.items as commit}
+                <div class="commit">
+                  {commit.summary || "（无说明）"}
+                  <p><code class="mono">{commit.oid.slice(0, 8)}</code> · {commit.authorName}</p>
+                </div>
+              {/each}
+            {/if}
+            {#if detail.total > limit}<p>仅显示前 {limit} 项，打开仓库查看全部。</p>{/if}
+          </section>
+        {/if}
+      {/if}
+    </div>
+  {/key}
+</aside>
+
+<style>
+  .inspector {
+    height: 100%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-2);
+    color: var(--fg);
+    overflow-wrap: anywhere;
+    font-size: var(--text-sm);
+  }
+  header, .pair, .line, .notice, strong {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    min-width: 0;
+  }
+  header { padding: var(--space-16) var(--space-16) var(--space-8); max-height: 40%; overflow: auto; }
+  .identity { min-width: 0; flex: 1; }
+  h3, h4, p { margin: 0; }
+  h3 { font-size: var(--text-lg); line-height: var(--leading-tight); }
+  h4 { font-size: var(--text-base); }
+  p { color: var(--fg-subtle); }
+  .body { overflow: auto; padding: 0 var(--space-16) var(--space-16); }
+  .path { user-select: text; white-space: pre-wrap; margin-bottom: var(--space-12); }
+  section {
+    display: grid;
+    gap: var(--space-10);
+    border-top: 1px solid var(--border);
+    margin-top: var(--space-16);
+    padding-top: var(--space-16);
+  }
+  .pair { justify-content: space-between; flex-wrap: wrap; }
+  strong { gap: var(--space-4); font-weight: var(--weight-semibold); white-space: nowrap; flex: none; }
+  .tracking {
+    display: grid;
+    gap: var(--space-8);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: var(--space-12);
+    border-radius: var(--radius);
+  }
+  .tracking .pair { color: var(--fg-muted); }
+  .line, .notice { align-items: baseline; }
+  .notice { margin: var(--space-12) 0; }
+  .sync { color: var(--accent-text); }
+  .danger { color: var(--danger-text); }
+  .warning, .notice { color: var(--warning-text); }
+  .commit { position: relative; padding-left: var(--space-16); }
+  .commit::before {
+    content: "";
+    position: absolute;
+    top: var(--space-6);
+    left: 0;
+    width: var(--space-6);
+    height: var(--space-6);
+    border-radius: 50%;
+    background: var(--accent);
+  }
+</style>

@@ -158,6 +158,18 @@ function createDragEvent(type: string, dataTransfer?: Partial<DataTransfer>): Ev
 }
 
 describe("R3：多仓库标签状态（repo-tabs.svelte.ts）", () => {
+  it("批次读回只更新目标主机的后台标签，不改本机同路径、其他主机或活动标签", () => {
+    const store = createRepoTabsStore(memoryStorage());
+    const paths = ["/srv/app", "ssh://one/srv/app", "ssh://two/srv/app", "/active"];
+    for (const path of paths) store.openTab({ path, status: { behind: 1 } });
+    const verified = makeWorktreeItem({ path: paths[1], behind: 0 });
+    store.updateFromWorktreeItems([verified]);
+    expect(store.findTab(paths[1])?.behind).toBe(1);
+    store.updateFromWorktreeItems([verified, makeWorktreeItem({ path: "/active", behind: 0 })], { verifiedBatch: true });
+    expect(paths.map((path) => store.findTab(path)?.behind)).toEqual([1, 0, 1, 1]);
+    expect(store.activePath).toBe("/active");
+  });
+
   it("支持多本机/工作树/远端标签去重、状态汇总、同名与 worktree 线索、关闭恢复与安全持久化", () => {
     const storage = memoryStorage();
     const store = createRepoTabsStore(storage);

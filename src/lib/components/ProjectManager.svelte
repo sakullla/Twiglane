@@ -13,7 +13,7 @@
   import { api, pickDirectories, pickDirectory, pickFile, saveWorkspaceFile } from "../api";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey, normalizeRemotePath } from "../remote-worktree";
-  import type { RemoteProjectHost, RepoHead } from "../types";
+  import type { RemoteProjectHost, RepoHead, WorktreeItem } from "../types";
   import { displayPath, hueOf } from "../ui";
   import {
     addCandidates,
@@ -58,7 +58,7 @@
     onOpenRepo?: (path: string, projectHostId?: string) => void;
     onConsumeInitialPreview?: () => void;
     batchBlockedReason?: string | null;
-    onBatchEnd?: () => void;
+    onBatchEnd?: (items: WorktreeItem[]) => void;
     onClose: () => void;
   }
 

@@ -234,6 +234,34 @@ describe("项目总览与批量同步", () => {
     }
   });
 
+  it("显式 SSH 快进后先解锁再回传本次目标状态，不混入同路径本机或其他工作树", async () => {
+    const path = "ssh://host/one";
+    const remote = { ...locations[0], name: "远端", host: "SSH · host", projectHostId: "host-id", path, key: path };
+    const plan = session("remote");
+    plan.overview.mockResolvedValueOnce({ items: [status(path)] })
+      .mockResolvedValueOnce({ items: [status("/one"), status("ssh://host/other"), { ...status(path), behind: 0 }] });
+    mock.connect.mockResolvedValue(plan);
+    mock.overview.mockResolvedValue({ items: [status("/one")] });
+    const writing = vi.fn();
+    const end = vi.fn();
+    render(ProjectOverview, { locations: [locations[0], remote], nextId, currentPath: null, blockedReason: null,
+      onWriting: writing, onEnd: end });
+    await click(/查看 远端/);
+    const read = await screen.findByRole("button", { name: "连接并核对 SSH" });
+    await waitFor(() => expect(read).toHaveProperty("disabled", false));
+    await fireEvent.click(read);
+    const box = screen.getByLabelText("选择 远端 /one");
+    await waitFor(() => expect(box).toHaveProperty("disabled", false));
+    await fireEvent.click(box);
+    await click(/预览批量拉取/);
+    await fireEvent.click(await screen.findByRole("button", { name: "确认快进 1 项" }));
+    await waitFor(() => expect(end).toHaveBeenCalledWith([expect.objectContaining({ path, behind: 0 })]));
+    expect(writing.mock.calls).toEqual([[true], [false]]);
+    expect(writing.mock.invocationCallOrder[1]).toBeLessThan(end.mock.invocationCallOrder[0]);
+    expect(mock.connect).toHaveBeenCalledTimes(3);
+    expect(mock.overview).toHaveBeenCalledTimes(1);
+  });
+
   it("全跳过时在确认前显示跳过数量且不可写入", async () => {
     mock.overview.mockResolvedValue({ items: [status("/one")] });
     mock.connect.mockResolvedValue(session("one", vi.fn(), "已分叉"));

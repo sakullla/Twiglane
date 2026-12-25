@@ -8090,6 +8090,14 @@
     contextMenu = { x: point.x, y: point.y, entries: joinMenuGroups(viewGroup, openAndCopy), label: `${path} 的操作` };
   }
 
+  function finishOverviewBatch(items: WorktreeItem[]) {
+    // 丢弃写入前已开始的轮询响应。只转发本批次读回的目标，不发起新的后台 SSH 连接。
+    backgroundTabPollSerial++;
+    workbenchTabs.updateFromWorktreeItems(items, { verifiedBatch: true });
+    refreshSwitcherOverview();
+    if (opened) void refresh().then(() => refreshBranchTracking());
+  }
+
   function refreshSwitcherOverview() {
     const paths = switcherRepos.map((item) => item.path);
     const remoteAnchor = opened && isRemoteRepositoryKey(opened.summary.path) ? opened.summary.path : null;
@@ -10136,10 +10144,7 @@
       currentPath={opened?.summary.path ?? null}
       currentCheckout={projectCheckout}
       batchBlockedReason={writeLocked ? switchBlockedReason(commandState) : hasLeaveDrafts() ? "请先保存编辑草稿" : null}
-      onBatchEnd={() => {
-        refreshSwitcherOverview();
-        if (opened) void refresh().then(() => refreshBranchTracking());
-      }}
+      onBatchEnd={finishOverviewBatch}
       {remoteProjectHosts}
       initialPreview={projectInitialPreview}
       {nextId}
@@ -10684,11 +10689,7 @@
               onFavorite={toggleOverviewFavorite}
               favoriteBusy={savingFavorite}
               onWriting={(writing) => (workbenchOverviewWriting = writing)}
-              onEnd={() => {
-                refreshSwitcherOverview();
-                void refreshBackgroundTabs(true);
-                if (opened) void refresh().then(() => refreshBranchTracking());
-              }}
+              onEnd={finishOverviewBatch}
             />
           {/key}
         </div>

@@ -508,13 +508,13 @@ export class RepoTabsStore {
   }
 
   /**
-   * 用 api.worktreeOverview 批量更新后台本机标签的状态摘要（ADR-3）：
-   * 仅更新已打开的非远端标签，不覆盖当前活动标签的实时快照也不抢占写锁。
+   * 常规轮询只更新本机。显式同步后的读回允许按完整 SSH 键匹配后台标签。
+   * 不打开新标签，也不抢占活动标签的实时快照或写锁。
    */
-  updateFromWorktreeItems(items: readonly WorktreeItem[], options: { includeActive?: boolean } = {}): void {
+  updateFromWorktreeItems(items: readonly WorktreeItem[], options: { includeActive?: boolean; verifiedBatch?: boolean } = {}): void {
     const byKey = new Map(items.map((item) => [tabKeyFor(item.path), item]));
     for (const tab of this.#tabs) {
-      if (tab.remote) continue;
+      if (tab.remote && (!options.verifiedBatch || !isRemoteRepositoryKey(tab.path))) continue;
       if (!options.includeActive && tab.key === this.#activeKey) continue;
       const item = byKey.get(tab.key);
       if (!item) continue;

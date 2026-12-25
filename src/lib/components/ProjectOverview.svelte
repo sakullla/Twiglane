@@ -49,7 +49,7 @@
     onOpenRepo?: (path: string, projectHostId?: string) => void;
     onBack?: () => void;
     onWriting: (writing: boolean) => void;
-    onEnd?: () => void;
+    onEnd?: (items: WorktreeItem[]) => void;
   } = $props();
 
   const saved = untrack(() => memory ?? {});
@@ -238,7 +238,7 @@
   }
 
   // 本地一次合并读取。只有点了刷新 SSH 或明确选中远端进行批量操作，才打开对应 SSH 位置。
-  async function refresh(rows: ProjectLocation[]) {
+  async function refresh(rows: ProjectLocation[], verified?: WorktreeItem[]) {
     const local = rows.filter((row) => row.path && !row.projectHostId);
     async function inspect(group: ProjectLocation[], remote: boolean) {
       const first = group[0];
@@ -253,7 +253,9 @@
         for (const row of group) {
           const status = byPath.get(checkoutKey(row.path!));
           if (status) {
-            statuses.set(row.key, checkedStatus(row.key, status));
+            const item = checkedStatus(row.key, status);
+            statuses.set(row.key, item);
+            if (item.status === "ready") verified?.push(item);
             errors.delete(row.key);
             if (!canSelect(row)) forget(row);
           } else {
@@ -320,6 +322,7 @@
     if (busy || blockedReason || stage !== "preview" || !ready) return;
     const count = ready;
     let progress = 0;
+    const verified: WorktreeItem[] = [];
     writing = true;
     onWriting(true);
     busy = "正在执行";
@@ -350,15 +353,16 @@
           if (successful.has(item.sharedWith ?? item.location.key)) fetched.set(item.location.key, Date.now());
         }
       }
-      onEnd?.();
       await tick();
       list?.focus();
       busy = "正在刷新状态";
-      await refresh(plans.filter((item) => item.state === "done" || item.sharedWith).map((item) => item.location));
+      const affected = plans.filter((item) => successful.has(item.sharedWith ?? item.location.key));
+      await refresh(affected.map((item) => item.location), verified);
     } finally {
       writing = false;
       onWriting(false);
       busy = "";
+      onEnd?.(verified);
     }
   }
 

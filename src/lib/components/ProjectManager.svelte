@@ -430,9 +430,11 @@
 
   /** 定位到成员行并落到它当前可用的主操作：可打开时是「打开」，位置失效时是「重新关联目录」。 */
   async function focusMember(repositoryId: string) {
-    if (query.trim()) query = "";
-    if (memberFilter !== "all") memberFilter = "all";
-    await tick();
+    if (query.trim() || memberFilter !== "all") {
+      query = "";
+      memberFilter = "all";
+      await tick();
+    }
     const row = document.querySelector<HTMLElement>(`[data-workspace-manager] [data-repository-id="${CSS.escape(repositoryId)}"]`);
     if (!row) return;
     row.scrollIntoView?.({ block: "nearest" });

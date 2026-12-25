@@ -9933,7 +9933,7 @@
       }
       if (disposed) return;
       startDesktopMeasure({
-        openRepo: openRecent,
+        openRepo: async (path) => { await openRecent(path); },
         cloneRepo,
         stageFirstHunk: stageFirstMeasured,
         commit: commitMeasured,

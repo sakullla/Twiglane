@@ -334,6 +334,8 @@ describe("审查工作台入口（R1）", () => {
     expect(switcherItem("review")!.getAttribute("aria-current")).toBe("page");
 
     await switchView("history");
+    // 选中历史视图后才异步加载 HistoryPanel，等待模块就绪再断言实际提交内容。
+    await vi.dynamicImportSettled();
     await screen.findByText("初始提交");
     expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
     // 链接只打开工作树：没有 Git 写入。
@@ -354,6 +356,8 @@ describe("审查工作台入口（R1）", () => {
     expect(activeViewId()).toBe("changes");
     await fireEvent.keyDown(window, { key: "2", ctrlKey: true });
     await waitFor(() => expect(activeViewId()).toBe("history"));
+    // 选中历史视图后才异步加载 HistoryPanel，等待模块就绪再断言实际提交内容。
+    await vi.dynamicImportSettled();
     await screen.findByText("初始提交");
     expect(screen.queryByRole("button", { name: /任务净差异/ })).toBeNull();
     expect(mocks.api.taskReview).not.toHaveBeenCalled();

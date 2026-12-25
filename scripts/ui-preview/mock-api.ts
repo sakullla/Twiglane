@@ -1178,7 +1178,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   projectBatchSession: async (path: string) => ({
     overview: () => (api.worktreeOverview as (paths: string[]) => Promise<unknown>)([path]),
     preview: (fetch: boolean) => ok({
-      generation, commonId: path, branch: "main", upstream: "origin/main",
+      generation, commonId: path, branch: path.includes("twiglane") ? branch.name : "main",
+      upstream: path.includes("twiglane") ? branch.upstream : "origin/main",
       headOid: commits[2].oid, targetOid: commits[0].oid, token: "mock-plan",
       blocker: !fetch && path.includes("twiglane") ? "工作区有改动，请先处理。" : null,
       commits: fetch ? [] : commits.slice(0, 2),
@@ -1197,31 +1198,32 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     if (mode === "error") return Promise.reject({ code: "overview_failed", message: "读取工作区状态失败：git 命令超时。" });
     const linked = (path: string) => path.includes("/wt/");
     const items = paths.map((path, index) => {
-      const main = index === 0;
-      const missing = index === 2 && !linked(path);
+      const main = previewParams.has("projects") ? path.endsWith("/twiglane") : index === 0;
+      const incoming = previewParams.has("projects") && path.endsWith("/beta/demo");
+      const missing = (previewParams.has("projects") ? path.endsWith("service-02") : index === 2) && !linked(path);
       const stale = mode === "stale" && main;
       return {
         path,
         mainPath: linked(path) ? "C:/Users/dev/project/twiglane" : null,
-        branch: index % 4 === 3 ? null : ["feature/modern-ui", "main", "develop", "main"][index % 4],
+        branch: main ? branch.name : incoming ? "main" : index % 4 === 3 ? null : ["feature/modern-ui", "main", "develop", "main"][index % 4],
         detached: index % 4 === 3 ? "1a2b3c4" : null,
         missing,
         linked: linked(path),
         locked: false,
         recent: true,
         dirty: missing ? null : main ? true : index % 3 === 0 ? null : false,
-        changed: missing ? null : main ? 13 : index % 3 === 0 ? null : 2,
+        changed: missing ? null : main ? files.length : index % 3 === 0 ? null : 2,
         staged: missing ? null : main ? 1 : 0,
         unstaged: missing ? null : main ? 9 : index % 3 === 0 ? null : 2,
         untracked: missing ? null : main ? 3 : 0,
-        conflicted: missing ? null : 0,
-        upstream: index % 4 === 3 ? null : "origin/feature/modern-ui",
+        conflicted: missing ? null : main ? files.filter((file) => file.unmerged).length : 0,
+        upstream: incoming ? "origin/main" : index % 4 === 3 ? null : "origin/feature/modern-ui",
         ahead: missing ? null : main ? 2 : 0,
-        behind: missing ? null : main ? 1 : 0,
+        behind: missing ? null : main ? 1 : incoming ? 2 : 0,
         liveRemoteChecked: main ? !stale : false,
         remoteCheckedAtMs: main ? (stale ? Date.now() - 3 * 60 * 60_000 : Date.now() - 60_000) : null,
         remoteCheckStale: main ? stale : false,
-        status: missing ? "missing" : index % 3 === 0 && !main ? "unknown" : "ready",
+        status: missing ? "missing" : index % 3 === 0 && !main && !incoming ? "unknown" : "ready",
         note: missing
           ? "目录已经不在了；这一项只保留最近记录。"
           : index % 3 === 0 && !main

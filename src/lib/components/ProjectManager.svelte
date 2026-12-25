@@ -2,6 +2,7 @@
   /** 从外部（标题栏项目菜单右键）带进来的意图：直接定位到某个项目，并展开对应动作。 */
   export interface ProjectManagerFocus {
     id: string;
+    repositoryId?: string;
     action?: "rename" | "members" | "delete" | null;
   }
 </script>
@@ -172,7 +173,10 @@
     focusApplied = true;
     if (focus.action === "rename") startRename();
     else if (focus.action === "delete") confirmDelete = true;
-    else if (focus.action === "members") void tick().then(() => memberSearch?.focus());
+    else if (focus.action === "members") {
+      const repositoryId = focus.repositoryId;
+      void tick().then(() => repositoryId ? focusMember(repositoryId) : memberSearch?.focus());
+    }
   });
 
   // 入站 twiglane://workspace 链接只做一次性预览移交：收到后立即消费父层意图，关闭重开不会复现旧预览。
@@ -845,6 +849,11 @@
         blockedReason={batchBlockedReason ?? (project.error ? "请先刷新项目名单。" : null)}
         onWriting={(value) => batchWriting = value}
         onEnd={onBatchEnd}
+        onManage={(row) => {
+          showOverview = false;
+          if (row?.repositoryId) void tick().then(() => focusMember(row.repositoryId!));
+          else void tick().then(() => memberSearch?.focus());
+        }}
         onBack={() => {
           showOverview = false;
           void tick().then(() => overviewButton?.focus());

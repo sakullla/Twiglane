@@ -157,6 +157,7 @@ const mocks = vi.hoisted(() => ({
   closeRepository: vi.fn(),
   forgetRecent: vi.fn(),
   repoHeads: vi.fn(),
+  projectBatchSession: vi.fn(),
   worktreeOverview: vi.fn(),
   linkedWorktreeOverview: vi.fn(),
   removeWorktree: vi.fn(),
@@ -1406,6 +1407,54 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
       expect(overviewEl.textContent).toContain("standalone-app");
       expect(overviewEl.textContent).toContain("位置未关联");
     });
+  });
+
+  it("多仓总览确认后锁定切换并连续处理两仓，返回时保留搜索，打开失败不离开", async () => {
+    configureDefaults({ experimentalWorkbench: true, recent: [
+      { name: "twiglane-ux", path: repoPath },
+      { name: "second-repo", path: repoBPath },
+    ] });
+    mocks.worktreeOverview.mockImplementation(async (paths: string[]) => ({
+      items: paths.map((path) => ({ path, branch: "main", status: "ready", missing: false,
+        dirty: false, conflicted: 0, upstream: "origin/main", ahead: 0, behind: 0 })),
+    }));
+    let finish!: () => void;
+    const first = new Promise<void>((resolve) => finish = resolve);
+    const applied: string[] = [];
+    mocks.projectBatchSession.mockImplementation(async (path: string) => ({
+      preview: async () => ({ commonId: path, token: "preview", generation: 1 }),
+      apply: async () => {
+        applied.push(path);
+        if (applied.length === 1) await first;
+      },
+      close: async () => {},
+    }));
+    render(App);
+    const overview = () => document.querySelector<HTMLButtonElement>("[data-repo-tab-overview]")!;
+    await waitFor(() => expect(overview()).toBeTruthy());
+    await fireEvent.click(overview());
+    const all = await screen.findByLabelText(/全选筛选内的 2 个可用位置/);
+    await waitFor(() => expect(all).toHaveProperty("disabled", false));
+    await fireEvent.click(all);
+    await fireEvent.click(screen.getByRole("button", { name: "预览批量获取" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "确认获取 2 项" }));
+    await waitFor(() => expect(applied).toHaveLength(1));
+    const nav = document.querySelector<HTMLElement>("[data-overview-navigation]")!;
+    expect(within(nav).getByRole("button", { name: /已打开/ })).toHaveProperty("disabled", true);
+    finish();
+    await screen.findByText(/成功 2 · 失败 0/);
+    expect(applied).toEqual([repoPath, repoBPath]);
+    await fireEvent.click(screen.getByRole("button", { name: "返回总览" }));
+    const search = screen.getByLabelText("搜索仓库或分支");
+    await fireEvent.input(search, { target: { value: "second-repo" } });
+    mocks.openRepository.mockRejectedValueOnce({ code: "not_found", message: "目录不存在" });
+    await fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(toasts.items.some((item) => item.tone === "error")).toBe(true));
+    expect(document.querySelector("[data-workbench-overview]")).toBeTruthy();
+    await fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeNull());
+    await fireEvent.click(overview());
+    expect(await screen.findByLabelText("搜索仓库或分支")).toHaveProperty("value", "second-repo");
   });
 
   it("T7-A2 P3：侧栏储藏右键「从储藏新建分支…」在同条储藏已预览时也能立即弹出建分支弹窗，普通点击不误弹", async () => {

@@ -790,9 +790,8 @@ const SCENARIOS = [
           await d.click('.overview input[aria-label*="/work/beta/demo"]');
           await d.click(".overview .foot .btn-primary");
           await d.until("document.body.innerText.includes('确认快进 1 项')", "快进预览", 25);
-          await d.press("Tab");
-          await d.press("Enter");
-          await d.until("!!document.querySelector('.overview details[open]')", "核对提交与文件", 25);
+          await d.click(".overview .preview-toggle");
+          await d.until("!!document.querySelector('.overview .preview-detail-body:not([hidden])')", "核对提交与文件", 25);
         },
       },
       {

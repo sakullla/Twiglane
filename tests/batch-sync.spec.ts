@@ -147,4 +147,73 @@ describe("项目总览与批量同步", () => {
     await fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
+
+  it("跨搜索词展示隐藏目标，可以逐个清除，取消不会执行", async () => {
+    mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
+    const plan = session("one");
+    mock.connect.mockResolvedValue(plan);
+    render(ProjectOverview, { locations, nextId, currentPath: null, blockedReason: null, onWriting: noop });
+    const first = screen.getByLabelText("选择 repo /one");
+    await waitFor(() => expect(first).toHaveProperty("disabled", false));
+    await fireEvent.click(first);
+    const search = screen.getByLabelText("搜索仓库或分支");
+    await fireEvent.input(search, { target: { value: "main /two" } });
+    await fireEvent.click(screen.getByLabelText("选择 repo /two"));
+    await click(/已选 2 个位置 · 1 个在筛选外/);
+    await fireEvent.click(screen.getAllByRole("button", { name: "取消勾选" })[1]);
+    await click(/预览批量拉取/);
+    expect(await screen.findByText("筛选外")).toBeTruthy();
+    expect(mock.connect).toHaveBeenCalledWith("/one", undefined);
+    expect(mock.connect).toHaveBeenCalledTimes(1);
+    await click(/取消/);
+    expect(plan.apply).not.toHaveBeenCalled();
+  });
+
+  it("返回同范围恢复键盘勾选，目录失效后排除并提示", async () => {
+    const memory = {};
+    mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
+    const props = { locations, memory, nextId, currentPath: null, blockedReason: null, onWriting: noop };
+    const view = render(ProjectOverview, props);
+    await fireEvent.input(screen.getByLabelText("搜索仓库或分支"), { target: { value: "repo /one" } });
+    await waitFor(() => expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("disabled", false));
+    await fireEvent.keyDown(screen.getByRole("button", { name: /查看 repo 本机 \/one/ }), { key: " " });
+    expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("checked", true);
+    view.unmount();
+    mock.overview.mockResolvedValue({ items: [{ ...status("/one"), missing: true, status: "missing" }] });
+    render(ProjectOverview, props);
+    expect(screen.getByLabelText("搜索仓库或分支")).toHaveProperty("value", "repo /one");
+    expect(await screen.findByText(/1 个位置失效/)).toBeTruthy();
+    expect(screen.getByLabelText("选择 repo /one")).toHaveProperty("checked", false);
+    expect(screen.getByRole("button", { name: /预览批量拉取/ })).toHaveProperty("disabled", true);
+  });
+
+  it("未核对的 SSH 不自动连接，未读位置不进入全选，本机刷新不覆盖过期记录", async () => {
+    const remote = { ...locations[2], projectHostId: "remote", path: "ssh://host/repo" };
+    mock.overview.mockResolvedValue({ items: [
+      { ...status("/one"), remoteCheckStale: true, remoteCheckedAtMs: 10 },
+      { ...status("/two"), status: "unknown", dirty: null },
+    ] });
+    render(ProjectOverview, { locations: [...locations.slice(0, 2), remote], nextId, currentPath: null,
+      blockedReason: null, onWriting: noop });
+    await screen.findByText("已过期");
+    await fireEvent.click(screen.getByLabelText(/全选筛选内的 1 个可用位置/));
+    expect(screen.getByLabelText("选择 repo /two")).toHaveProperty("checked", false);
+    await click(/刷新本机/);
+    expect(mock.overview).toHaveBeenLastCalledWith(["/one", "/two"], 1);
+    expect(mock.connect).not.toHaveBeenCalled();
+  });
+
+  it("按回车打开实际获得焦点的行，方向键浏览不会改变勾选", async () => {
+    mock.overview.mockResolvedValue({ items: locations.map((row) => status(row.path!)) });
+    const onOpenRepo = vi.fn();
+    render(ProjectOverview, { locations, nextId, currentPath: null, blockedReason: null, onWriting: noop, onOpenRepo });
+    await waitFor(() => expect(screen.getByLabelText("选择 repo /two")).toHaveProperty("disabled", false));
+    const second = screen.getByRole("button", { name: /查看 repo 本机 \/two/ });
+    second.focus();
+    await fireEvent.keyDown(second, { key: "Enter" });
+    expect(onOpenRepo).toHaveBeenCalledWith("/two", undefined);
+    await fireEvent.keyDown(second, { key: "ArrowDown" });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: /查看 repo 本机 \/three/ })));
+    expect(screen.getByLabelText("选择 repo /three")).toHaveProperty("checked", false);
+  });
 });

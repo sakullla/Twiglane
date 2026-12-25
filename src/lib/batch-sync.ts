@@ -9,6 +9,10 @@ export interface ProjectLocation {
   displayPath: string;
   path?: string;
   projectHostId?: string;
+  workspaceId?: string;
+  repositoryId?: string;
+  favorite?: boolean;
+  projectError?: string | null;
 }
 
 export interface BatchItem {
@@ -31,6 +35,8 @@ export function projectLocations(
       const row = projectLocationRepo(location, repo.name, hostId, hosts, checkout);
       items.set(key, {
         key, name: repo.name, displayPath: location.path,
+        workspaceId: project.manifest.workspaceId, repositoryId: repo.id,
+        favorite: project.favorites?.includes(repo.id), projectError: project.error,
         host: location.hostId === hostId ? "本机" : row?.host ? "SSH · " + row.host : "未关联主机 · " + location.hostId,
         path: row?.path, projectHostId: row?.projectHostId,
       });
@@ -41,7 +47,9 @@ export function projectLocations(
 
 export function batchMatches(item: WorktreeItem | undefined, filter: string): boolean {
   if (filter === "all") return true;
-  if (filter === "unknown") return item?.status !== "ready";
+  if (filter === "unknown") return item?.status !== "ready" || item.dirty === null
+    || item.remoteCheckStale || !item.remoteCheckedAtMs
+    || Boolean(item.upstream && (item.ahead === null || item.behind === null));
   if (!item || item.status !== "ready") return false;
   if (filter === "dirty") return Boolean(item.dirty);
   if (filter === "conflict") return Boolean(item.conflicted);

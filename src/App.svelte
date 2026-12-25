@@ -255,6 +255,8 @@
   import ShortcutHelpModal from "./lib/components/ShortcutHelpModal.svelte";
   import { scopedSelectAll } from "./lib/select-scope";
   import ProjectManager from "./lib/components/ProjectManager.svelte";
+  import OverviewNavigation from "./lib/components/OverviewNavigation.svelte";
+  import { favoriteLocations, overviewIdentity, type OverviewMemory } from "./lib/overview";
   import ProjectOverview from "./lib/components/ProjectOverview.svelte";
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import StashInlineView from "./lib/components/StashInlineView.svelte";
@@ -541,13 +543,18 @@
     if (Date.now() - lastProjectsLoadAt < PROJECT_FOCUS_THROTTLE_MS) return;
     void loadProjects(true);
   }
-  function selectProject(id: string | null) { selectedProjectId = id; if (id) void loadProjects(true); }
+  function selectProject(id: string | null) {
+    if (workbenchOverviewWriting) return;
+    overviewView = "recent";
+    selectedProjectId = id;
+    if (id) void loadProjects(true);
+  }
   function manageProjects() { closeSwitcher(); projectManagerFocus = null; projectManagerOpen = true; void loadProjects(); }
   /** 管理页直接定位到某个项目并展开动作（标题栏项目菜单右键）。 */
-  let projectManagerFocus = $state<{ id: string; action: "rename" | "members" | "delete" | null } | null>(null);
-  function manageProject(id: string, action: "rename" | "members" | "delete" | null) {
+  let projectManagerFocus = $state<{ id: string; repositoryId?: string; action: "rename" | "members" | "delete" | null } | null>(null);
+  function manageProject(id: string, action: "rename" | "members" | "delete" | null, repositoryId?: string) {
     closeSwitcher();
-    projectManagerFocus = { id, action };
+    projectManagerFocus = { id, action, repositoryId };
     projectManagerOpen = true;
     void loadProjects();
   }
@@ -724,19 +731,61 @@
         }
       : null,
   );
-  let overviewBadgeCount = $derived(
-    workbenchTabs.tabs.filter(
-      (tab) =>
-        (tab.conflictCount ?? 0) > 0 ||
-        (tab.dirtyCount ?? 0) > 0 ||
-        (tab.ahead ?? 0) > 0 ||
-        (tab.behind ?? 0) > 0,
-    ).length,
-  );
+  let overviewView = $state<"recent" | "open" | "favorites">("recent");
+  const overviewScope = $derived(selectedProject?.manifest.workspaceId ?? overviewView);
+  const overviewMemory = $derived.by((): OverviewMemory => {
+    // 每个范围只保留当前一次浏览上下文，切换范围时清空勾选。
+    void overviewScope;
+    return {};
+  });
+  const overviewFavorites = $derived(favoriteLocations(projects.projects.flatMap((project) =>
+    projectLocations(project, projects.hostId, remoteProjectHosts, projectCheckout))));
+  let savingFavorite = $state(false);
+
+  async function toggleOverviewFavorite(row: ProjectLocation) {
+    if (!row.workspaceId || !row.repositoryId || savingFavorite || writeLocked) return;
+    savingFavorite = true;
+    const serial = ++projectsSerial;
+    try {
+      const next = await api.workspaceFavorite(row.workspaceId, row.repositoryId, !row.favorite);
+      if (serial === projectsSerial) acceptProjects(next);
+      else await loadProjects();
+    } catch (error) {
+      notice(normalizeError(error).message, "warn");
+    } finally {
+      savingFavorite = false;
+    }
+  }
+
+  function changeOverviewScope(scope: string) {
+    if (writeLocked) return;
+    if (scope === "recent" || scope === "open" || scope === "favorites") {
+      selectedProjectId = null;
+      overviewView = scope;
+    } else selectProject(scope);
+  }
+
+  function openOverviewLocation(path: string, projectHostId?: string) {
+    if (writeLocked) return;
+    if (opened && samePath(opened.summary.path, path)) {
+      workbenchTabs.activateTab(path);
+    } else {
+      // rememberOpened 在打开成功后才激活标签。取消或读取失败时保持总览现场。
+      void openRecent(path, undefined, undefined, projectHostId);
+    }
+  }
+
+  function manageOverviewLocation(row?: ProjectLocation) {
+    const id = row?.workspaceId ?? selectedProject?.manifest.workspaceId;
+    if (id) manageProject(id, "members", row?.repositoryId);
+    else manageProjects();
+  }
+
   let workbenchOverviewLocations = $derived.by((): ProjectLocation[] => {
     if (selectedProject) {
       return projectLocations(selectedProject, projects.hostId, remoteProjectHosts, projectCheckout);
     }
+    if (overviewView === "favorites") return overviewFavorites;
     const resolveOverviewLocation = (
       rawPath: string,
       knownHostId?: string,
@@ -764,7 +813,7 @@
       };
     };
     const items = new Map<string, ProjectLocation>();
-    for (const tab of workbenchTabs.tabs) {
+    for (const tab of overviewView === "open" ? workbenchTabs.tabs : []) {
       const key = tab.key;
       if (items.has(key)) continue;
       const known = recent.find((item) => tabKeyFor(item.path) === key);
@@ -782,7 +831,7 @@
         projectHostId: resolved.projectHostId,
       });
     }
-    for (const repo of recent) {
+    for (const repo of overviewView === "recent" ? recent : []) {
       const key = tabKeyFor(repo.path);
       if (items.has(key)) continue;
       const resolved = resolveOverviewLocation(
@@ -802,7 +851,7 @@
     return [...items.values()];
   });
   let workbenchOverviewTitle = $derived(
-    selectedProject ? `${selectedProject.manifest.name} · 多仓总览` : "工作台多仓总览",
+    selectedProject?.manifest.name ?? ({ recent: "最近访问", open: "已打开", favorites: "我的收藏" })[overviewView],
   );
   /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools、快捷键置为 shortcuts。 */
   let settingsSection = $state<"appearance" | "shortcuts" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null>(null);
@@ -2018,7 +2067,7 @@
     reading: reading || pending === "diff",
     // 与 openRecent 的执行 guard 同源：本地写入与差异续读期间不切换仓库（R11）；
     // 远程操作只是在等网络，切换时先停下它，不挡切换。
-    switchingBlocked: adoptingRemoteRead || (pending !== null && !SWITCH_INTERRUPTIBLE.has(pending)),
+    switchingBlocked: workbenchOverviewWriting || adoptingRemoteRead || (pending !== null && !SWITCH_INTERRUPTIBLE.has(pending)),
     upstreamMissing,
     forcePushAvailable,
     upstreamEditable: opened ? Boolean(opened.snapshot.branch.name) && !opened.snapshot.branch.detached && !opened.snapshot.branch.unborn : false,
@@ -5124,6 +5173,7 @@
   }
 
   function useView(view: WorkspaceView, record = true) {
+    if (workbenchOverviewWriting) return;
     clearInlineStash();
     if (experimentalWorkbench && workbenchTabs.overviewActive) {
       workbenchTabs.closeOverview();
@@ -9311,6 +9361,7 @@
 
   /** 键盘层：把按键翻成命令 id，再走与四个入口相同的 runCommand。 */
   function onWindowKeydown(event: KeyboardEvent) {
+    if (workbenchOverviewWriting) return;
     // R7：输入法（IME）组字期间一律放行，不拦截任何全局按键。
     if (isImeComposing(event)) return;
     if (paletteOpen || remotePickerOpen) return;
@@ -10000,6 +10051,7 @@
           variant="chip"
           titlebarControl
           label="业务项目"
+          disabled={workbenchOverviewWriting}
           value={selectedProjectId ?? ""}
           dot={Boolean(projectProblem || projectOutside)}
           title={projectProblem ? `名单快照待处理：${projectProblem}` : projectOutside ? `当前仓库不在此项目中：${selectedProject?.manifest.name ?? ""}` : selectedProject ? `${selectedProject.manifest.name} · ${selectedProject.manifest.repositories.length} 个仓库` : "未选择项目：仓库列表显示最近使用"}
@@ -10021,7 +10073,6 @@
       tabs={workbenchTabs.tabs}
       activePath={opened?.summary.path ?? null}
       overviewActive={workbenchTabs.overviewActive}
-      overviewBadge={overviewBadgeCount}
       closedCount={workbenchTabs.closedStack.length}
       disabled={switchBlocked(commandState)}
       disabledReason={switchBlocked(commandState) ? switchBlockedReason(commandState) : null}
@@ -10596,29 +10647,39 @@
         />
       {/snippet}
       {#if experimentalOverviewActive}
-        <div class="workbench-overview-host" data-workbench-overview>
-          <ProjectOverview
-            layout="workbench"
-            title={workbenchOverviewTitle}
-            locations={workbenchOverviewLocations}
-            {nextId}
-            blockedReason={writeLocked ? switchBlockedReason(commandState) : hasLeaveDrafts() ? "请先保存编辑草稿" : null}
-            currentPath={opened?.summary.path ?? null}
-            onOpenRepo={(path, projectHostId) => {
-              workbenchTabs.closeOverview();
-              if (opened && samePath(opened.summary.path, path)) {
-                workbenchTabs.activateTab(path);
-              } else {
-                void openRecent(path, undefined, undefined, projectHostId);
-              }
-            }}
-            onWriting={(writing) => (workbenchOverviewWriting = writing)}
-            onEnd={() => {
-              refreshSwitcherOverview();
-              void refreshBackgroundTabs(true);
-              if (opened) void refresh().then(() => refreshBranchTracking());
-            }}
+        <div class="workbench-overview-host" style:flex-direction="row" data-workbench-overview>
+          <OverviewNavigation
+            projects={projects.projects}
+            scope={overviewScope}
+            openCount={workbenchTabs.tabs.length}
+            recentCount={recent.length}
+            favorites={overviewFavorites}
+            disabled={writeLocked || savingFavorite}
+            onScope={changeOverviewScope}
+            onManage={manageProjects}
+            onOpen={(row) => row.path ? openOverviewLocation(row.path, row.projectHostId) : manageOverviewLocation(row)}
           />
+          {#key JSON.stringify([overviewScope, workbenchOverviewLocations.map(overviewIdentity).sort()])}
+            <ProjectOverview
+              layout="workbench"
+              title={workbenchOverviewTitle}
+              locations={workbenchOverviewLocations}
+              memory={overviewMemory}
+              {nextId}
+              blockedReason={pending || reading ? switchBlockedReason(commandState) : hasLeaveDrafts() ? "请先保存编辑草稿" : selectedProject?.error || projectFailure}
+              currentPath={opened?.summary.path ?? null}
+              onOpenRepo={openOverviewLocation}
+              onManage={manageOverviewLocation}
+              onFavorite={toggleOverviewFavorite}
+              favoriteBusy={savingFavorite}
+              onWriting={(writing) => (workbenchOverviewWriting = writing)}
+              onEnd={() => {
+                refreshSwitcherOverview();
+                void refreshBackgroundTabs(true);
+                if (opened) void refresh().then(() => refreshBranchTracking());
+              }}
+            />
+          {/key}
         </div>
       {:else if opened}
         {#if experimentalWorkbench && inlineStash}

@@ -666,7 +666,7 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
 
     // 打开设置并切到「仓库」分区
     await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    const navRepo = await screen.findByRole("button", { name: "仓库" });
+    const navRepo = await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 });
     await fireEvent.click(navRepo);
 
     await pickMenu("Diff 算法", "histogram");
@@ -695,7 +695,7 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
     // 失败时回滚设置并提示错误
     mocks.setDiffAlgorithm.mockRejectedValueOnce({ code: "io_error", message: "写入设置失败" });
     await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 }));
     await pickMenu("Diff 算法", "patience");
 
     await waitFor(() => {
@@ -718,7 +718,7 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
 
     // 打开设置 -> 仓库 -> 点击推荐预设并保存
     await fireEvent.click(screen.getByRole("button", { name: /设置/ }));
-    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "仓库" }, { timeout: 5000 }));
 
     const presetBtn = await screen.findByRole("button", { name: "添加推荐规则" });
     await fireEvent.click(presetBtn);

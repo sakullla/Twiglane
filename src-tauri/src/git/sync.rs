@@ -4977,6 +4977,7 @@ mod tests {
         assert_eq!(outcome.unwrap_err().code, "cancelled");
         assert!(Task::get(&key).is_none());
         assert!(!other.cancel.is_cancelled());
+        peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         if let Err(error) = std::io::Read::read_to_end(&mut peer, &mut Vec::new()) {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");

@@ -18,6 +18,7 @@ vi.mock("../src/lib/api", () => ({
   api: { mergeSession, branchState, mergePreview, startMerge, abortMerge, conflictView, resolveConflict, completeMerge, openPath, revealPath },
 }));
 
+import MergeModal from "../src/lib/components/MergeModal.svelte";
 import MergePanel, { clearConflictDrafts } from "../src/lib/components/MergePanel.svelte";
 
 const branch: BranchInfo = {
@@ -154,8 +155,8 @@ describe("合并面板：冲突文件右键与完成页", () => {
     document.body.innerHTML = "";
   });
 
-  function renderPanel(extra: Record<string, unknown> = {}) {
-    const props = {
+  function panelProps(extra: Record<string, unknown> = {}) {
+    return {
       opened,
       disabled: false,
       nextId: () => 9,
@@ -166,6 +167,10 @@ describe("合并面板：冲突文件右键与完成页", () => {
       onOpenStash: vi.fn(),
       ...extra,
     };
+  }
+
+  function renderPanel(extra: Record<string, unknown> = {}) {
+    const props = panelProps(extra);
     render(MergePanel, props);
     return props;
   }
@@ -178,6 +183,116 @@ describe("合并面板：冲突文件右键与完成页", () => {
         { path: "docs/b.md", kind: "text", summary: "文本" },
       ],
     });
+
+  it("读取中继续点第二个文件，旧请求无权覆盖或推进代次，读取失败原地重试", async () => {
+    mergeSession.mockResolvedValue(twoConflicts());
+    let finish!: (value: ReturnType<typeof viewOf>) => void;
+    conflictView.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce({ code: "io", message: "文件暂时不可读" })
+      .mockResolvedValueOnce(viewOf("docs/b.md", "文档"));
+    const props = renderPanel();
+    const first = await screen.findByRole("button", { name: "文本冲突 src/a.txt" });
+    const second = screen.getByRole("button", { name: "文本冲突 docs/b.md" });
+    expect(first.getAttribute("aria-busy")).toBe("true");
+    await fireEvent.keyDown(first, { key: "ArrowDown" });
+    await vi.waitFor(() => expect(document.activeElement).toBe(second));
+    await fireEvent.click(second);
+    expect(await screen.findByText("文件暂时不可读")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "重新读取冲突" }));
+    await screen.findByRole("heading", { name: "b.md" });
+    finish({ ...viewOf("src/a.txt", "陈旧"), generation: 8 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(props.onGeneration).not.toHaveBeenCalledWith(8);
+    expect(screen.getByRole("textbox", { name: "合并结果" })).toHaveProperty("value", "文档");
+    expect(resolveConflict).not.toHaveBeenCalled();
+    expect(props.onFailure).not.toHaveBeenCalled();
+  });
+
+  it("整份覆盖需要确认，Esc 回到更多。旧确认不能写入刷新后的仓库", async () => {
+    mergeSession.mockImplementation(async (_repo: string, generation: number) => ({ ...twoConflicts(), generation }));
+    conflictView.mockResolvedValue(viewOf("src/a.txt", "原始内容"));
+    const props = panelProps();
+    const panel = render(MergePanel, props);
+    const text = await screen.findByRole("textbox", { name: "合并结果" });
+    await fireEvent.input(text, { target: { value: "手工处理" } });
+    const more = screen.getByRole("button", { name: "更多冲突操作" });
+    async function showReview() {
+      await fireEvent.click(more);
+      await fireEvent.click(await screen.findByRole("menuitem", { name: /整个文件使用当前版本/ }));
+      return screen.findByRole("dialog", { name: "整个文件采用当前版本？" });
+    }
+    const dialog = await showReview();
+    expect(dialog.textContent).toContain("src/a.txt");
+    expect(dialog.textContent).toContain("还有未写入的选择或编辑");
+    await vi.waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" })));
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await vi.waitFor(() => expect(document.activeElement).toBe(more));
+    const again = await showReview();
+    await panel.rerender({ ...props, opened: { ...opened, generation: 5 } });
+    const stale = within(again).getByRole("button", { name: "采用当前并标记" });
+    expect(stale.getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.click(stale);
+    expect(again.isConnected).toBe(true);
+    await fireEvent.click(within(again).getByRole("button", { name: "取消" }));
+    expect(text).toHaveProperty("value", "手工处理");
+    expect(resolveConflict).not.toHaveBeenCalled();
+  });
+
+  it("提交草稿时检查后台变化。文件内容变了就不写，保留旧草稿的复制入口", async () => {
+    mergeSession.mockImplementation(async (_repo: string, generation: number) => ({ ...twoConflicts(), generation }));
+    conflictView.mockResolvedValueOnce(viewOf("src/a.txt", "工作区内容"))
+      .mockResolvedValueOnce({ ...viewOf("src/a.txt", "外部版本"), generation: 5 });
+    const props = panelProps();
+    const mounted = render(MergePanel, props);
+    const text = await screen.findByRole("textbox", { name: "合并结果" });
+    await fireEvent.input(text, { target: { value: "原来的草稿" } });
+    await mounted.rerender({ ...props, opened: { ...opened, generation: 5 } });
+    expect(conflictView).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole("button", { name: "标记编辑结果" }));
+    expect(await screen.findByRole("button", { name: "复制旧草稿" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "合并结果" })).toHaveProperty("value", "外部版本");
+    expect(resolveConflict).not.toHaveBeenCalled();
+  });
+
+  it("写入时 Esc 和关闭无效，随后读取失败时可单独重试，不重放写入", async () => {
+    mergeSession.mockResolvedValue(twoConflicts());
+    conflictView.mockResolvedValueOnce(viewOf("src/a.txt", "当前"))
+      .mockRejectedValueOnce({ code: "io", message: "下一个文件无法读取" })
+      .mockResolvedValueOnce({ ...viewOf("docs/b.md", "文档"), generation: 5 });
+    let finish!: (value: MergeSession) => void;
+    resolveConflict.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const props = { ...panelProps(), onClose: vi.fn() };
+    render(MergeModal, props);
+    await fireEvent.click(await screen.findByRole("button", { name: "标记编辑结果" }));
+    await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "关闭对话框" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "关闭" })).toHaveProperty("disabled", true);
+    await fireEvent.keyDown(document, { key: "Escape" });
+    expect(props.onClose).not.toHaveBeenCalled();
+    finish(session({ generation: 5, unresolved: 1, conflicts: [twoConflicts().conflicts[1]] }));
+    expect(await screen.findByText("下一个文件无法读取")).toBeTruthy();
+    expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("下一个文件读取失败"));
+    await fireEvent.click(screen.getByRole("button", { name: "重新读取冲突" }));
+    expect(await screen.findByRole("heading", { name: "b.md" })).toBeTruthy();
+    expect(resolveConflict).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "关闭对话框" })).toHaveProperty("disabled", false);
+  });
+
+  it("独立冲突处理完进入已暂存摘要，不发起新合并或合并提交", async () => {
+    mergeSession.mockResolvedValue(session({
+      operation: "unmerged", canAbort: false, unresolved: 1, conflicts: [twoConflicts().conflicts[0]],
+    }));
+    conflictView.mockResolvedValue(viewOf("src/a.txt", "已处理"));
+    resolveConflict.mockResolvedValue(session({ operation: "none", generation: 5, canAbort: false }));
+    const onOpenChanges = vi.fn();
+    renderPanel({ onOpenChanges });
+    await fireEvent.click(await screen.findByRole("button", { name: "标记编辑结果" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "查看暂存改动" }));
+    expect(onOpenChanges).toHaveBeenCalledOnce();
+    expect(mergePreview).not.toHaveBeenCalled();
+    expect(completeMerge).not.toHaveBeenCalled();
+  });
 
   it("右键冲突文件弹出应用自己的菜单，不出现 WebView 原生菜单；整份采用来源后保持当前文件", async () => {
     mergeSession.mockResolvedValue(twoConflicts());
@@ -193,6 +308,7 @@ describe("合并面板：冲突文件右键与完成页", () => {
     expect(within(menu).getByRole("menuitem", { name: "整个文件采用当前（main）" })).toBeTruthy();
     expect(within(menu).getByRole("menuitem", { name: "复制相对路径" })).toBeTruthy();
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "采用来源并标记" }));
     await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledWith("/repo", "docs/b.md", "theirs", null, 4, 9));
     await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith("docs/b.md 已标记为已解决。"));
     // 正在处理的文件没有被换掉。
@@ -454,11 +570,13 @@ describe("合并面板：冲突文件右键与完成页", () => {
     await mounted.rerender({ ...baseProps, opened: { ...opened, generation: 5 } });
     await fireEvent.contextMenu(row);
     await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "采用来源并标记" }));
     await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledWith("/repo", "docs/b.md", "theirs", null, 5, 9));
     expect(await screen.findByText(/仓库刚刚有变化，这次没有执行任何操作/)).toBeTruthy();
 
     await fireEvent.contextMenu(row);
     await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "采用来源并标记" }));
     await vi.waitFor(() => expect(resolveConflict).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(baseProps.onNotice).toHaveBeenCalledWith("docs/b.md 已标记为已解决。"));
   });
@@ -479,6 +597,7 @@ describe("合并面板：冲突文件右键与完成页", () => {
 
     await fireEvent.contextMenu(row);
     await fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "整个文件采用来源（feature）" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "采用来源并标记" }));
     await vi.waitFor(() => expect(conflictView).toHaveBeenCalledWith("/repo", "docs/b.md", 6, 9));
     await vi.waitFor(() => expect(props.onNotice).toHaveBeenCalledWith("src/a.txt 已标记为已解决，已打开下一个冲突文件。"));
     expect(screen.queryByText(/这次没有执行任何操作/)).toBeNull();

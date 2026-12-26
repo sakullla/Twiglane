@@ -12,7 +12,8 @@
    * 审查只在存在审查目标（本地已接受来源或远程审查来源）时出现，普通独立仓库不显示。
    */
   interface Props {
-    view: WorkspaceView;
+    view: WorkspaceView | null;
+    workbench?: boolean;
     changeCount?: number;
     /** 设置里关闭文件视图时不显示这一项。 */
     showFiles?: boolean;
@@ -32,7 +33,7 @@
     onView: (view: WorkspaceView) => void;
   }
 
-  let { view, changeCount = 0, showFiles = true, showTags = false, review = null, hasActions = false, onView }: Props = $props();
+  let { view, workbench = false, changeCount = 0, showFiles = true, showTags = false, review = null, hasActions = false, onView }: Props = $props();
 
   const items = [
     { id: "changes", text: "改动", label: "改动", commandId: "view.changes", icon: "file-diff" },
@@ -46,6 +47,7 @@
 
 <nav
   class="segmented view-switcher"
+  class:toolbar-views={workbench}
   aria-label="视图"
   data-tags={showTags ? "" : undefined}
   data-count={visible.length}
@@ -67,7 +69,7 @@
       title={reviewItem ? `${item.label}${shortcutText}：${reviewTitle}${warn ? "，来源需要处理" : ""}` : `${item.label}${shortcutText}`}
       onclick={() => onView(item.id)}
     >
-      <Icon name={item.icon} size={13} />
+      <Icon name={item.icon} size={workbench ? 15 : 13} />
       <span>{item.text}</span>
       {#if count > 0}<span class="count">{count}</span>{/if}
       <!-- 正常状态不画点：「审查」项出现本身就说明有审查目标，只有来源需要处理时才提示。 -->
@@ -75,3 +77,55 @@
     </button>
   {/each}
 </nav>
+
+<style>
+  .view-switcher.toolbar-views {
+    height: 100%;
+    padding: 0;
+    align-items: center;
+    flex: none;
+    gap: var(--space-4);
+    background: transparent;
+  }
+  .toolbar-views button {
+    height: var(--control-h-30);
+    padding-inline: var(--space-10);
+    gap: var(--space-6);
+    font-size: var(--text-base);
+  }
+  .toolbar-views button:hover { background: var(--hover); }
+  .toolbar-views button[aria-current="page"] {
+    color: var(--accent-text);
+    background: transparent;
+    box-shadow: none;
+    font-weight: var(--weight-semibold);
+  }
+  .toolbar-views button[aria-current="page"]::after {
+    content: "";
+    position: absolute;
+    bottom: calc(-1 * var(--space-6) - 1px);
+    inset-inline: var(--space-6);
+    height: 2px;
+    border-radius: var(--radius-hair);
+    background: var(--accent);
+  }
+  .toolbar-views .count {
+    font-weight: var(--weight-semibold);
+    color: var(--fg-muted);
+    background: var(--surface-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .toolbar-views button[aria-current="page"] .count {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+  @media (max-width: 1120px) {
+    .toolbar-views button { padding-inline: var(--space-6); gap: var(--space-4); }
+    .view-switcher.toolbar-views { gap: var(--space-2); }
+  }
+  @media (max-width: 960px) {
+    .toolbar-views button { font-size: var(--text-sm); }
+    .toolbar-views button[aria-current="page"]::after { bottom: calc(-1 * var(--space-4) - 1px); }
+    .toolbar-views[data-count="5"] button > :global(.icon) { display: none; }
+  }
+</style>

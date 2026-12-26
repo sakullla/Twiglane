@@ -265,7 +265,6 @@ describe("远程窗口：重命名、推送地址、删除与获取全部", () =
       onOpened: vi.fn(),
       onFailure: vi.fn(),
       onNotice: vi.fn(),
-      onOpenHistory: vi.fn(),
       onRemotes: vi.fn(),
       onAuthRequired: vi.fn(() => true),
       nextId: () => 9,

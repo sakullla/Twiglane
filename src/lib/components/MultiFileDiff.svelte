@@ -1,14 +1,17 @@
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { api } from "../api";
-  import { effectiveBinding, effectiveShortcutLabel, keyEventToBinding } from "../shortcut-bindings.svelte";
+  import { effectiveBinding, effectiveShortcutLabel, isImeComposing, keyEventToBinding } from "../shortcut-bindings.svelte";
   import { tooltip } from "../actions/tooltip";
   import { codePrefs, setDiffLayout, toggleDiffWrap } from "../code-prefs.svelte";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
   import { reuseDiffContent } from "../diff";
   import type { DiffAlgorithm, DiffContextLines, DiffHunk, DiffResponse, FileRow, FileSelection, LineStat, OpenedRepository, PreviewSources } from "../types";
-  import { appendDiffPage, BUSY_REASON, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
+  import FileBatchActions from "./FileBatchActions.svelte";
+  import { findSeed, selectedText } from "../find-seed";
+  import { appendDiffPage, blockIndexAt, blockTops, blockWindow, rowMark, selectionKey, splitPath, type FileNavState } from "../ui";
   import type { HunkNavReport } from "../diff";
   import { isTextEntry } from "../shortcuts";
   import { copyPathEntries, joinMenuGroups, repoAbsolutePath } from "../menu-helpers";
@@ -30,6 +33,8 @@
     fullFile: boolean;
     /** 完整文件视图的上下文行数；与单文件读取同一取值。 */
     fullContext: number;
+    /** 文件栏可见时批量操作紧随选中列表；专注阅读或收起文件栏时移到差异工具栏。 */
+    showBatchActions?: boolean;
     stageCount: number;
     unstageCount: number;
     discardCount: number;
@@ -86,7 +91,7 @@
     initialAnchor?: { path: string; offset: number } | null;
     /** 用户滚动后的阅读位置（最上面那个文件 + 块内偏移），调用方按来源保存。 */
     onAnchor?: (anchor: { path: string; offset: number }) => void;
-    /** 差异内查找（⌘/Ctrl+F）：只在焦点文件已读到的行里找。审查打开；改动的多选不需要。 */
+    /** 差异内查找（⌘/Ctrl+F）：只在焦点文件的当前一侧已读到的行里找。 */
     findable?: boolean;
     /** 任务多选里的行意见：与单文件视图共用同一份行身份与同一份运行期状态。 */
     comments?: ReadonlySet<string>;
@@ -116,10 +121,7 @@
     onInlinePlaced?: (placed: boolean | null) => void;
     /** 逐行追溯：块标题菜单与差异右键都走这里；不传时不显示入口。 */
     onBlame?: (path: string, line?: { side: "old" | "new"; no: number } | null) => void;
-    /**
-     * 整列的「上一处 / 下一处改动」（Alt+↑/↓）：跨文件逐处跳。不传时不上报，
-     * 外壳仍按「多选时回到单个文件再逐块跳转」说明。
-     */
+    /** 上报整列的上一处 / 下一处改动，供外壳的快捷键和命令面板使用。 */
     onHunkNav?: (nav: HunkNavReport | null) => void;
     /** 复制路径：交给外壳统一反馈；不传时用剪贴板直接写。 */
     onCopyPath?: (path: string) => void;
@@ -142,6 +144,11 @@
     return label ? ` 或 ${label}` : "";
   });
 
+  const summary = $derived.by(() => {
+    if (countLabel) return countLabel;
+    const count = new Set(rows.map((row) => row.path)).size;
+    return count < rows.length ? `已选 ${rows.length} 项 · ${count} 个文件` : `已选 ${count} 个文件`;
+  });
   const MAX_CONCURRENT = 3;
   /** 视口上下各多留两屏左右，减少连续滚动时块卸载重建带来的闪字。 */
   const OVERSCAN = 1200;
@@ -159,6 +166,7 @@
     disabled,
     fullFile,
     fullContext,
+    showBatchActions = true,
     stageCount,
     unstageCount,
     discardCount,
@@ -364,9 +372,10 @@
   type Round = typeof round;
 
   /** 每个文件块已经读到哪一轮（失败也算读过，不自动重试）。 */
-  const settled = new Map<string, Round>();
-  /** 每个文件块正在读的轮次。 */
-  const reading = new Map<string, Round>();
+  const settled = new SvelteMap<string, Round>();
+  /** 同一个快照下也可能收起后重新展开，实际请求必须各自拥有一次性身份。 */
+  type ReadAttempt = { round: Round };
+  const reading = new Map<string, ReadAttempt>();
   let running = 0;
   let destroyed = false;
 
@@ -384,17 +393,18 @@
     for (const row of wanted()) {
       if (running >= MAX_CONCURRENT) return;
       const key = selectionKey(row);
-      if (settled.get(key) !== round && reading.get(key) !== round) void load(row, key, round);
+      if (settled.get(key) !== round && reading.get(key)?.round !== round) void load(row, key, round);
     }
   }
 
-  function current(key: string, at: Round): boolean {
-    return !destroyed && at === round && retained.has(key);
+  function current(key: string, attempt: ReadAttempt): boolean {
+    return !destroyed && attempt.round === round && reading.get(key) === attempt && retained.has(key);
   }
 
   async function load(row: FileRow, key: string, at: Round) {
     running += 1;
-    reading.set(key, at);
+    const attempt = { round: at };
+    reading.set(key, attempt);
     try {
       const result = loadDiff
         ? await loadDiff(row, {
@@ -408,7 +418,10 @@
         : at.algorithm !== "myers"
           ? await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, 0, 0, at.context, undefined, at.algorithm)
           : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, 0, 0, at.context);
-      if (!current(key, at)) return;
+      if (!current(key, attempt)) return;
+      if (result.path !== row.path || (!readOnly && result.staged !== (row.side === "staged"))) {
+        throw new Error("返回的文件或暂存状态不匹配，请重新读取差异");
+      }
       settled.set(key, at);
       diffs = { ...diffs, [key]: reuseDiffContent(diffs[key], result) };
       if (errors[key]) {
@@ -416,18 +429,21 @@
         errors = rest;
       }
     } catch (error) {
-      if (!current(key, at)) return;
+      if (!current(key, attempt)) return;
       const failure = normalizeError(error);
+      if (diffs[key]) {
+        const { [key]: _stale, ...rest } = diffs;
+        diffs = rest;
+      }
       // 这一轮不再重试：过期时外壳刷新后开始新一轮；其它失败只留在这一块，下一轮再试。
       settled.set(key, at);
-      if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== at.generation) {
-        onStale(failure.generation);
-        return;
-      }
       errors = { ...errors, [key]: failure.message };
+      if (failure.code === "stale" && failure.generation !== undefined && failure.generation > at.generation) {
+        onStale(failure.generation);
+      }
     } finally {
       running -= 1;
-      if (reading.get(key) === at) reading.delete(key);
+      if (reading.get(key) === attempt) reading.delete(key);
       pump();
     }
   }
@@ -435,9 +451,11 @@
   async function loadMore(row: FileRow) {
     const key = selectionKey(row);
     const loaded = diffs[key];
-    if (!loaded || disabled || reading.has(key) || loaded.offset + loaded.lines.length >= loaded.totalLines) return;
+    if (!loaded || disabled || settled.get(key) !== round || reading.has(key) ||
+        loaded.offset + loaded.lines.length >= loaded.totalLines) return;
     const at = round;
-    reading.set(key, at);
+    const attempt = { round: at };
+    reading.set(key, attempt);
     try {
       const offset = loaded.offset + loaded.lines.length;
       const page = loadDiff
@@ -452,11 +470,16 @@
         : at.algorithm !== "myers"
           ? await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, offset, 400, at.context, undefined, at.algorithm)
           : await api.loadDiff(at.repo, row.path, row.side === "staged", at.generation, nextId(), row.originalPath ?? null, offset, 400, at.context);
-      if (current(key, at)) diffs = { ...diffs, [key]: appendDiffPage(loaded, page) };
+      if (!current(key, attempt) || diffs[key] !== loaded) return;
+      if (page.path !== loaded.path || page.staged !== loaded.staged || page.offset !== offset ||
+          page.snapshot !== loaded.snapshot || page.generation !== loaded.generation) {
+        throw new Error("文件在续读时发生变化，请重新读取差异");
+      }
+      diffs = { ...diffs, [key]: appendDiffPage(loaded, page) };
     } catch (error) {
-      if (current(key, at)) errors = { ...errors, [key]: normalizeError(error).message };
+      if (current(key, attempt)) errors = { ...errors, [key]: normalizeError(error).message };
     } finally {
-      if (reading.get(key) === at) reading.delete(key);
+      if (reading.get(key) === attempt) reading.delete(key);
     }
   }
 
@@ -475,9 +498,13 @@
     const keep = retained;
     void round;
     untrack(() => {
+      for (const key of reading.keys()) if (!keep.has(key)) reading.delete(key);
       for (const key of settled.keys()) if (!keep.has(key)) settled.delete(key);
       if (Object.keys(diffs).some((key) => !keep.has(key))) {
         diffs = Object.fromEntries(Object.entries(diffs).filter(([key]) => keep.has(key)));
+      }
+      if (Object.keys(hunkOffsets).some((key) => !keep.has(key))) {
+        hunkOffsets = Object.fromEntries(Object.entries(hunkOffsets).filter(([key]) => keep.has(key)));
       }
       if (Object.keys(errors).some((key) => !keep.has(key))) {
         errors = Object.fromEntries(Object.entries(errors).filter(([key]) => keep.has(key)));
@@ -641,12 +668,6 @@
    * 下一个文件的标题快要顶上来时才换过去，块与块的交界处不会来回跳。
    */
   const READ_LINE = HEAD_HEIGHT + 12;
-  function blockAt(y: number): number {
-    let index = 0;
-    while (index < rows.length - 1 && tops[index + 1] <= y) index += 1;
-    return index;
-  }
-
   function onScroll(host: HTMLElement) {
     const now = host.scrollTop;
     // 位置不是我们刚设的：用户在滚（拖滚动条、翻页、惯性），放开定位并开始跟随。
@@ -667,7 +688,7 @@
 
   function follow() {
     if (!spying) return;
-    const index = blockAt(scrollTop + READ_LINE);
+    const index = blockIndexAt(tops, scrollTop + READ_LINE);
     const row = rows[index];
     if (!row) return;
     onAnchor?.({ path: row.path, offset: Math.max(0, Math.round(scrollTop - tops[index])) });
@@ -730,6 +751,7 @@
     if (before && before.length === offsets.length && before.every((value, index) => value === offsets[index])) return;
     hunkOffsets = { ...hunkOffsets, [key]: offsets };
   }
+  /** 当前渲染窗口前后各保留一个文件起点，无需为一次跳转扫描整仓。 */
   function stops(): number[] {
     const host = scroller;
     if (!host) return [];
@@ -737,18 +759,21 @@
     const mounted = new Map<string, HTMLElement>();
     for (const node of host.querySelectorAll<HTMLElement>(".multi-file[data-key]")) mounted.set(node.dataset.key ?? "", node);
     const out: number[] = [];
-    keys.forEach((key, index) => {
+    for (let index = Math.max(0, span.start - 1); index <= Math.min(keys.length - 1, span.end); index++) {
+      const key = keys[index];
       const node = mounted.get(key);
       const offsets = hunkOffsets[key];
       const code = node && !collapsed.has(key) ? node.querySelector<HTMLElement>(".diff-scroll") : null;
-      if (code && offsets && offsets.length > 0) {
-        const base = code.getBoundingClientRect().top - hostTop;
-        for (const offset of offsets) out.push(Math.max(0, Math.round(base + offset - HEAD_HEIGHT - 6)));
+      if (code && offsets?.length) {
+        const box = code.getBoundingClientRect();
+        const base = box.height ? box.top - hostTop - HEAD_HEIGHT : tops[index];
+        // 第一处与文件导航共用起点，避免按一次「上一处」只往回挪 6px。
+        for (const offset of offsets) out.push(Math.max(tops[index], Math.round(base + offset - 6)));
       } else {
         out.push(tops[index]);
       }
-    });
-    return out.sort((a, b) => a - b);
+    }
+    return out;
   }
   function jumpHunk(direction: -1 | 1) {
     const host = scroller;
@@ -766,7 +791,7 @@
   /** 已经读到最后一个文件、而且它后面没有更多改动：「下一处」不可用。 */
   let atBottom = $derived.by(() => {
     const last = rows.length - 1;
-    if (last < 0 || blockAt(scrollTop + READ_LINE) !== last) return false;
+    if (last < 0 || blockIndexAt(tops, scrollTop + READ_LINE) !== last) return false;
     const offsets = hunkOffsets[keys[last]];
     if (!offsets || collapsed.has(keys[last])) return true;
     const inside = scrollTop - tops[last];
@@ -794,6 +819,7 @@
   });
 
   /* ---------- 块标题菜单（文件历史、逐行追溯、复制路径、阅读文档） ---------- */
+  let menuKey = "";
   let fileMenu = $state<ContextMenuRequest | null>(null);
   function copyFileString(value: string, what: string, isRelative = false): void {
     if (isRelative && onCopyPath) onCopyPath(value);
@@ -832,13 +858,14 @@
         run: () => toggle(key),
       },
     ];
+    menuKey = key;
     fileMenu = { ...point, entries: joinMenuGroups(inspectGroup, secondaryGroup), label: `${row.path} 的操作` };
   }
 
   /* ---------- 连续阅读里的单键操作：J/K 换文件，V 标记已看 ---------- */
   function onStackKey(event: KeyboardEvent) {
     armSpy();
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || isTextEntry(event.target)) return;
+    if (event.defaultPrevented || isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey || isTextEntry(event.target)) return;
     const key = event.key.toLowerCase();
     if (key === "j" || key === "]") {
       if (nav.nextReason === null) {
@@ -857,7 +884,7 @@
   }
 
   /** 列表末尾的留白：最后一个文件也能滚到顶上读，焦点不会被「滚不上去」拉回前一个文件。 */
-  let endSpace = $derived(Math.max(120, viewport - 140));
+  let endSpace = $derived(Math.max(120, viewport - (onHunkNav ? HEAD_HEIGHT + 24 : 140)));
   let viewedCount = $derived(viewed ? rows.filter((row) => viewed.has(row.path)).length : 0);
   let firstUnviewed = $derived(viewed ? (rows.find((row) => !viewed.has(row.path)) ?? null) : null);
 
@@ -866,10 +893,6 @@
     if (!loaded) return null;
     if (loaded.binary) return { additions: null, deletions: null, oldSize: loaded.oldSize, newSize: loaded.newSize };
     return { additions: loaded.additions, deletions: loaded.deletions };
-  }
-
-  function excluded(action: string): string {
-    return conflictCount > 0 ? `${action}（已排除 ${conflictCount} 个冲突文件）` : action;
   }
 
   /* ---------- 差异内查找（⌘/Ctrl+F）：作用于焦点文件 ----------
@@ -881,12 +904,26 @@
   let findInput = $state<HTMLInputElement | null>(null);
   let findStep = $state(0);
   let findDirection = $state<1 | -1>(1);
-  let findCount = $state({ total: 0, cursor: -1 });
+  let findResult = $state.raw<{ key: string; total: number; cursor: number } | null>(null);
+  const findTarget = $derived(focus ? selectionKey(focus) : "");
+  const findIssue = $derived.by(() => {
+    if (!findOpen || !findTarget) return "";
+    if (collapsed.has(findTarget)) return "文件已收起";
+    if (rows[nav.index]?.unmerged) return "文件有冲突";
+    if (errors[findTarget] && !diffs[findTarget]) return "未能读取";
+    if (!diffs[findTarget] || settled.get(findTarget) !== round) return "正在读取";
+    if (diffs[findTarget].binary) return "二进制文件";
+    return "";
+  });
+  const findCount = $derived(!findIssue && findResult?.key === findTarget ? findResult : { total: 0, cursor: -1 });
   let findSignal = $derived(
     findQuery ? { query: findQuery, step: findStep, direction: findDirection, caseSensitive: findCase } : null,
   );
 
   function openFind() {
+    const seed = findSeed(selectedText(scroller));
+    if (seed) findQuery = seed;
+    if (findTarget && collapsed.has(findTarget)) setCollapsed(findTarget, false);
     findOpen = true;
     void tick().then(() => {
       findInput?.focus();
@@ -896,7 +933,7 @@
 
   function closeFind() {
     findOpen = false;
-    findCount = { total: 0, cursor: -1 };
+    findResult = null;
     scroller?.focus({ preventScroll: true });
   }
 
@@ -933,7 +970,13 @@
   }
 
   function onFindKey(event: KeyboardEvent) {
-    if (!findable) return;
+    if (!findable || event.defaultPrevented || isImeComposing(event)) return;
+    if (findOpen && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) closeFind();
+      return;
+    }
     if (!isFindKey(event)) return;
     const target = event.target as HTMLElement | null;
     // 意见编辑器等文本控件里不拦：那里的 ⌘F 属于控件本身。
@@ -942,6 +985,34 @@
     event.stopPropagation();
     openFind();
   }
+
+  let displayRound = untrack(() => round);
+  $effect.pre(() => {
+    const next = round;
+    const visible = active;
+    const liveKeys = keys;
+    untrack(() => {
+      if (next !== displayRound || !visible || !liveKeys.includes(menuKey)) fileMenu = null;
+      const changed = next.repo !== displayRound.repo || next.scope !== displayRound.scope;
+      if (changed || next.algorithm !== displayRound.algorithm || next.context !== displayRound.context) {
+        diffs = {};
+        errors = {};
+        hunkOffsets = {};
+        findResult = null;
+      }
+      if (changed) {
+        collapsed = new Set();
+        tracks = {};
+        heights = {};
+        setSharedX(0);
+        findOpen = false;
+        findQuery = "";
+        placed = null;
+        placedNonce = focusNonce;
+      }
+      displayRound = next;
+    });
+  });
 
   /** 块标题的阅读入口：只对带文档来源的差异（Markdown）执行，来源原样交给阅读窗口。 */
   function readDocument(diff: DiffResponse, trigger: HTMLElement | null): void {
@@ -953,31 +1024,21 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section class="diff dense multi-stack" aria-label="多文件差异" tabindex="-1" onkeydown={onFindKey}>
-  <!-- 三段：选中范围 → 对这批文件做什么 → 怎么看。控件顺序与 tab 顺序都不动（暂存、取消暂存、
-       放弃、折叠、完整文件、布局、退出），只是用竖线把「批量动作」和「显示方式」分开：
-       破坏性的「放弃」因此落在批量段的末尾，而不是孤零零地夹在两种动作中间。 -->
   <div class="diff-toolbar">
     <div class="diff-toolbar-group context">
       <FileNav {nav} />
       <div class="diff-file">
         <Icon name="layers" size={15} />
-        <strong class="multi-stack-count">{countLabel ?? `已选 ${rows.length} 个文件`}</strong>
+        <strong class="multi-stack-count" title={summary}>{summary}</strong>
       </div>
     </div>
-    {#if readOnly}
-      <span class="spacer"></span>
-    {:else}
-    <div class="diff-toolbar-group">
-      <button type="button" class="btn btn-ghost btn-sm" aria-label={`暂存 ${stageCount} 个文件`} title={disabled ? BUSY_REASON : stageCount === 0 ? "选中的文件里没有可暂存的改动" : excluded("暂存选中文件")} disabled={disabled || stageCount === 0} onclick={onStage}>
-        <Icon name="plus" size={13} /><span class="diff-hist-label">暂存</span>
-      </button>
-      <button type="button" class="btn btn-ghost btn-sm" aria-label={`取消暂存 ${unstageCount} 个文件`} title={disabled ? BUSY_REASON : unstageCount === 0 ? "选中的文件里没有已暂存的改动" : excluded("取消暂存选中文件")} disabled={disabled || unstageCount === 0} onclick={onUnstage}>
-        <Icon name="minus" size={13} /><span class="diff-hist-label">取消暂存</span>
-      </button>
-      <button type="button" class="icon-btn sm danger" aria-label={`放弃 ${discardCount} 个文件的更改`} title={disabled ? BUSY_REASON : discardCount === 0 ? "选中的文件里没有可放弃的改动" : excluded("放弃选中文件的更改，会先列出全部影响")} disabled={disabled || discardCount === 0} onclick={onDiscard}>
-        <Icon name="trash" size={14} />
-      </button>
-    </div>
+    {#if !readOnly && showBatchActions && (stageCount || unstageCount || discardCount)}
+      <div class="diff-toolbar-group multi-batch">
+        <FileBatchActions
+          {stageCount} {unstageCount} {discardCount} {conflictCount}
+          {disabled} {onStage} {onUnstage} {onDiscard}
+        />
+      </div>
     {/if}
     <div class="diff-toolbar-group">
       {#if onHunkNav}
@@ -1018,12 +1079,12 @@
       >
         <Icon name={allCollapsed ? "rows" : "list"} size={13} /><span class="diff-hist-label">{allCollapsed ? "全部展开" : "全部收起"}</span>
       </button>
-      <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile(!fullFile)}>
+      <button type="button" class="btn btn-ghost btn-sm diff-full-toggle" aria-label="完整文件" aria-pressed={fullFile} title={fullFile ? "只显示改动附近的内容" : "把整份文件都显示出来（改动仍高亮）"} onclick={() => onFullFile(!fullFile)}>
         <Icon name="rows" size={13} /><span class="diff-hist-label">{fullFile ? "完整文件" : "只看改动"}</span>
       </button>
       <div class="segmented" role="group" aria-label="差异布局">
-        <button type="button" aria-pressed={mode === "unified"} title="统一视图" onclick={() => setMode("unified")}><Icon name="rows" size={12} />统一</button>
-        <button type="button" aria-pressed={mode === "split"} title="并排视图" onclick={() => setMode("split")}><Icon name="split" size={12} />并排</button>
+        <button type="button" aria-pressed={mode === "unified"} aria-label="统一" title="统一视图" onclick={() => setMode("unified")}><Icon name="rows" size={12} /><span>统一</span></button>
+        <button type="button" aria-pressed={mode === "split"} aria-label="并排" title="并排视图" onclick={() => setMode("split")}><Icon name="split" size={12} /><span>并排</span></button>
       </div>
       <button
         type="button"
@@ -1061,11 +1122,11 @@
           spellcheck="false"
           bind:value={findQuery}
           onkeydown={(event) => {
-            if (event.isComposing) return;
+            if (isImeComposing(event)) return;
             if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
-              closeFind();
+              if (!event.repeat) closeFind();
             } else if (event.key === "Enter") {
               event.preventDefault();
               stepFind(event.shiftKey ? -1 : 1);
@@ -1084,7 +1145,7 @@
             }}
           ><Icon name="x" size={11} /></button>
           <span class="find-count" class:none={findCount.total === 0} role="status">
-            {findCount.total === 0 ? "没有匹配" : `${findCount.cursor >= 0 ? `${findCount.cursor + 1}/` : ""}${findCount.total} 行`}
+            {findIssue || (findCount.total === 0 ? "没有匹配" : `${findCount.cursor >= 0 ? `${findCount.cursor + 1}/` : ""}${findCount.total} 行`)}
           </span>
         {/if}
       </div>
@@ -1118,6 +1179,9 @@
     onscroll={(event) => onScroll(event.currentTarget)}
     onwheel={armSpy}
     onpointerdown={armSpy}
+    onfocusin={(event) => {
+      if (event.target instanceof HTMLElement && event.target.closest(".diff-inline-comment")) armSpy();
+    }}
     ontouchstart={armSpy}
     onkeydown={onStackKey}
   >
@@ -1128,14 +1192,15 @@
         {@const parts = splitPath(row.path)}
         {@const mark = rowMark(row)}
         {@const loaded = diffs[key] ?? null}
+        {@const reloading = loaded !== null && settled.get(key) !== round}
         {@const stat = row.side === "staged" ? row.stagedLines : row.unstagedLines}
-        <article class="multi-file" class:expanded class:focused={focus?.path === row.path && focus.side === row.side} style:min-height={expanded && !loaded && !errors[key] && heights[key] ? `${heights[key]}px` : undefined} data-key={key} data-path={row.path} use:measured>
+        <article class="multi-file" aria-busy={reloading ? "true" : undefined} class:expanded class:focused={focus?.path === row.path && focus.side === row.side} style:min-height={expanded && !loaded && !errors[key] && heights[key] ? `${heights[key]}px` : undefined} data-key={key} data-path={row.path} use:measured>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="multi-file-head"
             oncontextmenu={(event) => {
               event.preventDefault();
-              openFileMenu(row, loaded, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
+              openFileMenu(row, reloading ? null : loaded, { x: event.clientX, y: event.clientY }, event.currentTarget as HTMLElement);
             }}
           >
             <button type="button" class="multi-file-toggle" aria-label={`${expanded ? "收起" : "展开"} ${row.path}`} aria-expanded={expanded} title={`${row.path}（点击${expanded ? "收起" : "展开"}，右键更多操作）`} onclick={() => toggle(key)}>
@@ -1145,7 +1210,7 @@
               {#if !readOnly || row.unmerged}<span class="diff-side task" class:staged={row.side === "staged"}>{row.unmerged ? "冲突" : row.side === "staged" ? "已暂存" : "未暂存"}</span>{/if}
               <LineCounts stat={titleStat(stat, loaded)} />
             </button>
-            {#if onReadDocument && loaded?.document}
+            {#if onReadDocument && !reloading && loaded?.document}
               <!-- 嵌入块不画工具条：阅读入口就放在块标题这一行，长文档不必先切回单文件视图。 -->
               <button
                 type="button"
@@ -1163,7 +1228,7 @@
               title="文件历史、逐行追溯、复制路径…"
               onclick={(event) => {
                 const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-                openFileMenu(row, loaded, { x: rect.left, y: rect.bottom + 4 }, event.currentTarget as HTMLElement);
+                openFileMenu(row, reloading ? null : loaded, { x: rect.left, y: rect.bottom + 4 }, event.currentTarget as HTMLElement);
               }}
             ><Icon name="more" size={14} /></button>
             {#if onToggleViewed}
@@ -1204,19 +1269,22 @@
                 loading={!row.unmerged && !loaded && !errors[key]}
                 conflicted={row.unmerged}
                 onResolve={onResolve ? () => onResolve(row.path) : undefined}
-                {disabled}
+                disabled={disabled || reloading}
                 {readOnly}
                 {fullFile}
                 onFullFile={onFullFile}
-                onStageHunk={(hunk) => loaded && onStageHunk({ path: row.path, side: row.side }, loaded, hunk)}
+                onStageHunk={(hunk) => {
+                  if (!loaded || disabled || readOnly || settled.get(key) !== round || diffs[key] !== loaded) return;
+                  onStageHunk({ path: row.path, side: row.side }, loaded, hunk);
+                }}
                 onLoadMore={() => void loadMore(row)}
                 onRetry={errors[key] ? () => retry(row) : undefined}
                 onFileHistory={onFileHistory}
                 onBlame={onBlame}
                 {onCopyText}
                 onHunkOffsets={onHunkNav ? (offsets) => setHunkOffsets(key, offsets) : undefined}
-                find={findable && findOpen && focus?.path === row.path ? findSignal : null}
-                onFindCount={findable && focus?.path === row.path ? (total, cursor) => (findCount = { total, cursor }) : undefined}
+                find={findable && findOpen && findTarget === key ? findSignal : null}
+                onFindCount={findable && findOpen && findTarget === key ? (total, cursor) => (findResult = { key, total, cursor }) : undefined}
                 {comments}
                 {onCommentLine}
                 inlineComment={inlineComment?.path === row.path ? inlineComment : null}

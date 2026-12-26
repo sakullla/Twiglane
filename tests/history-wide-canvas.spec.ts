@@ -474,6 +474,96 @@ describe("R5/R10：HistoryPanel 宽画布表格模式、分栏切换与外部引
     expect(container.querySelectorAll(".history-row.wide-row").length).toBe(5);
   });
 
+  it("放大图谱时暂停详情读取，Enter 阅读并切换提交，Esc 按原路返回，不改分栏设置", async () => {
+    setupDefaultMocks();
+    const { container } = render(HistoryPanel, { props: panelProps(oidMerge, { wideCanvas: true }) });
+    await screen.findByRole("heading", { name: "Merge branch 'feature/ui' into main" });
+    const view = container.querySelector<HTMLElement>(".history-view")!;
+    const list = container.querySelector<HTMLElement>(".history-list")!;
+    await fireEvent.click(screen.getByRole("button", { name: "放大提交图谱" }));
+    expect(view.dataset.historyFocus).toBe("graph");
+    expect(document.activeElement).toBe(list);
+    mocks.commitDetail.mockClear();
+    await fireEvent.keyDown(list, { key: "ArrowDown" });
+    expect(list.getAttribute("aria-activedescendant")).toBe("history-commit-" + oidSide1);
+    expect(mocks.commitDetail).not.toHaveBeenCalled();
+    await fireEvent.keyDown(list, { key: "Enter", isComposing: true });
+    expect(view.dataset.historyFocus).toBe("graph");
+    await fireEvent.keyDown(list, { key: "Enter" });
+    expect(view.dataset.historyFocus).toBe("detail");
+    const back = screen.getByRole("button", { name: "返回历史" });
+    expect(document.activeElement).toBe(back);
+    await screen.findByRole("heading", { name: "feat: wide canvas table layout" });
+    await fireEvent.click(screen.getByRole("button", { name: "下一个提交" }));
+    await screen.findByRole("heading", { name: "feat: collapse merge side branch" });
+    await fireEvent.keyDown(back, { key: "Escape" });
+    expect(document.activeElement).toBe(list);
+    expect(view.dataset.historyFocus).toBe("graph");
+    expect(list.getAttribute("aria-activedescendant")).toBe("history-commit-" + oidSide2);
+    await fireEvent.keyDown(list, { key: "Escape" });
+    expect(view.dataset.historyFocus).toBe("split");
+    expect(localStorage.getItem("twiglane.historySplit")).toBeNull();
+    expect(mocks.historyPage).toHaveBeenCalledOnce();
+  });
+
+  it("连续 Shift 扩展和收缩相邻提交保留首个锚点，单选时从移动端继续", async () => {
+    setupDefaultMocks();
+    mocks.compareFiles.mockResolvedValue({ generation: 7, files: [] });
+    const { container } = render(HistoryPanel, { props: panelProps(oidMerge, { wideCanvas: true }) });
+    await screen.findByRole("heading", { name: "Merge branch 'feature/ui' into main" });
+    const list = container.querySelector<HTMLElement>(".history-list")!;
+    const selected = () => list.querySelectorAll('[aria-selected="true"]').length;
+    await fireEvent.keyDown(list, { key: "ArrowDown", shiftKey: true });
+    await fireEvent.keyDown(list, { key: "ArrowDown", shiftKey: true });
+    expect(selected()).toBe(3);
+    expect(list.getAttribute("aria-activedescendant")).toBe("history-commit-" + oidSide2);
+    await fireEvent.keyDown(list, { key: "ArrowUp", shiftKey: true });
+    expect(selected()).toBe(2);
+    await fireEvent.keyDown(list, { key: "ArrowDown" });
+    expect(selected()).toBe(1);
+    expect(list.getAttribute("aria-activedescendant")).toBe("history-commit-" + oidSide2);
+  });
+
+  it("经典模式下双击进入详情，旧提交的内容和操作不能留到新目标读取完成", async () => {
+    setupDefaultMocks();
+    const { container } = render(HistoryPanel, { props: panelProps(oidMerge) });
+    await screen.findByRole("heading", { name: "Merge branch 'feature/ui' into main" });
+    const list = container.querySelector<HTMLElement>(".history-list")!;
+    await fireEvent.dblClick(list.querySelector(".history-row")!);
+    const back = await screen.findByRole("button", { name: "返回历史" });
+    expect(container.querySelector(".history-view")?.getAttribute("data-history-focus")).toBe("detail");
+    let finish!: (value: unknown) => void;
+    mocks.commitDetail.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await fireEvent.keyDown(back, { key: "ArrowDown" });
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(screen.queryByRole("button", { name: "复制完整提交标识" })).toBeNull();
+    finish({ generation: 7, commit: mergeDiamondCommits[1], files: [], body: "" });
+    await screen.findByRole("heading", { name: "feat: wide canvas table layout" });
+    await fireEvent.click(back);
+    expect(document.activeElement).toBe(list);
+    expect(list.getAttribute("aria-activedescendant")).toBe("history-commit-" + oidSide1);
+  });
+
+  it("作者建议与历史筛选面板逐层处理 Esc，关闭后焦点回到筛选按钮", async () => {
+    setupDefaultMocks();
+    render(HistoryPanel, { props: panelProps(oidMerge, { wideCanvas: true }) });
+    await screen.findByRole("heading", { name: "Merge branch 'feature/ui' into main" });
+    const button = screen.getByRole("button", { name: "更多筛选" });
+    await fireEvent.click(button);
+    const dialog = screen.getByRole("dialog", { name: "筛选历史" });
+    const author = screen.getByRole("combobox", { name: "作者" });
+    author.focus();
+    await screen.findByRole("listbox", { name: "作者建议" });
+    await fireEvent.keyDown(author, { key: "Escape", isComposing: true });
+    expect(author.getAttribute("aria-expanded")).toBe("true");
+    await fireEvent.keyDown(author, { key: "Escape" });
+    expect(author.getAttribute("aria-expanded")).toBe("false");
+    expect(dialog.isConnected).toBe(true);
+    await fireEvent.keyDown(author, { key: "Escape" });
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(document.activeElement).toBe(button);
+  });
+
   it("支持上下分栏与左右分栏一键切换、分隔条键盘调尺，并将偏好持久化至 localStorage", async () => {
     setupDefaultMocks();
     const first = render(HistoryPanel, {

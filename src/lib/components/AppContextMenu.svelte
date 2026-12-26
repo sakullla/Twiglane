@@ -7,6 +7,7 @@
     saveSelection,
     selectionEntries,
   } from "../app-context-menu";
+  import { toasts } from "../toasts.svelte";
   import ContextMenu, { pointFor, type ContextMenuRequest } from "./ContextMenu.svelte";
 
   /**
@@ -41,6 +42,10 @@
     return { x: event.clientX, y: event.clientY };
   }
 
+  function clipboardWarning(message: string) {
+    toasts.warn(message, { dedupeKey: "clipboard-unavailable" });
+  }
+
   function onContextMenu(event: MouseEvent): void {
     const target = classifyContextTarget(event);
     if (target.kind === "pass") return;
@@ -54,12 +59,14 @@
     pressedFocus = null;
     opener = focusedElement() ?? fromPress;
     if (target.kind === "editable") {
-      const actions = editActions(target.element, saveSelection(target.element));
+      const actions = editActions(target.element, saveSelection(target.element), document, clipboardWarning);
       menu = { ...point(event), entries: editableEntries(target.element, actions), label: "编辑菜单" };
       return;
     }
     const text = target.text;
-    menu = { ...point(event), entries: selectionEntries(() => void copyText(text)), label: "文本菜单" };
+    menu = { ...point(event), entries: selectionEntries(() => void copyText(text).then((copied) => {
+      if (!copied) clipboardWarning("复制失败，请使用系统复制快捷键。");
+    })), label: "文本菜单" };
   }
 
   $effect(() => {

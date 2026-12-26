@@ -243,10 +243,40 @@
 </script>
 
 <div class="three-way-merge" class:readonly={!view.editable} class:has-text={hasText}>
+  {#if !view.editable && !hasText}
+    <section class="conflict-versions" aria-label="选择要保留的文件版本">
+      {#each ([
+        { side: view.ours, choice: "ours", name: "当前", label: currentLabel, removed: view.kind === "delete_modify" },
+        { side: view.theirs, choice: "theirs", name: "来源", label: incomingLabel, removed: view.kind === "modify_delete" },
+      ] as const) as version (version.choice)}
+        {@const available = version.side.present && !version.removed && view.kind !== "both_deleted"}
+        <div class="version-row" class:current={version.choice === "ours"} aria-label={version.name + "版本"} role="group">
+          <span class="version-label">{version.name}</span>
+          <div class="version-info">
+            <strong title={version.label}>{version.label || version.name + "版本"}</strong>
+            <span>{version.side.summary || (available ? "完整文件" : "此侧已删除")}</span>
+          </div>
+          {#if available}
+            {#if version.side.size != null}<span class="version-size">{formatBytes(version.side.size)}</span>{/if}
+            <button type="button" class="btn btn-secondary btn-sm" disabled={disabled} title={disabled ? BUSY_REASON : "确认后覆盖工作区文件并暂存"}
+              onclick={() => onResolve(version.choice)}>使用{version.name}版本</button>
+          {/if}
+        </div>
+      {/each}
+      <div class="version-note">
+        <Icon name="info" size={14} />
+        <span>{view.result.summary} 确认后只会暂存所选结果。</span>
+        {#if deletion}
+          <button type="button" class="btn btn-danger-soft btn-sm" disabled={disabled} title={disabled ? BUSY_REASON : "确认后删除并暂存"}
+            onclick={() => onResolve("delete")}>接受删除</button>
+        {/if}
+      </div>
+    </section>
+  {:else}
   <div class="three-way-head">
     <div class="three-way-title ours">
       <span class="dot"></span>
-      <div><strong>当前分支</strong><span>{currentLabel || "Current"}{#if view.ours.binary && view.ours.size != null} · {formatBytes(view.ours.size)}{/if}</span></div>
+      <div><strong>当前分支</strong><span title={currentLabel}>{currentLabel || "Current"}{#if view.ours.binary && view.ours.size != null} · {formatBytes(view.ours.size)}{/if}</span></div>
       {#if view.ours.present && view.kind !== "delete_modify"}
         <button
           type="button"
@@ -283,7 +313,7 @@
     </div>
     <div class="three-way-title theirs">
       <span class="dot"></span>
-      <div><strong>来源分支</strong><span>{incomingLabel || "Incoming"}{#if view.theirs.binary && view.theirs.size != null} · {formatBytes(view.theirs.size)}{/if}</span></div>
+      <div><strong>来源分支</strong><span title={incomingLabel}>{incomingLabel || "Incoming"}{#if view.theirs.binary && view.theirs.size != null} · {formatBytes(view.theirs.size)}{/if}</span></div>
       {#if view.theirs.present && view.kind !== "modify_delete"}
         <button
           type="button"
@@ -372,12 +402,46 @@
     <span>
       <Icon name="info" size={12} />
       {#if view.editable}
-        填入只修改中间结果；保留双方后请检查重复代码，标记时才写入。
+        填入只修改中间结果，标记时才写入。保留双方后请检查重复代码。
       {:else if deletion}
-        一侧删除了文件：选择保留哪一侧的完整版本，或接受删除。选择即写入。
+        可以保留完整文件或接受删除。确认后写入并暂存。
       {:else}
-        这类冲突不能按文本合并，只能整份使用某一侧。选择即写入。
+        请选择要保留的完整版本，确认后写入并暂存。
       {/if}
     </span>
   </div>
+  {/if}
 </div>
+
+<style>
+  .conflict-versions {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    overflow-y: auto;
+  }
+  .version-row, .version-note {
+    display: flex;
+    align-items: center;
+    gap: var(--space-12);
+    padding: var(--space-16);
+  }
+  .version-row + .version-row, .version-note { border-top: 1px solid var(--border); }
+  .version-label {
+    flex: none;
+    padding: var(--space-2) var(--space-6);
+    border-radius: var(--radius-sm);
+    background: var(--purple-soft);
+    color: var(--purple);
+    font-weight: var(--weight-medium);
+    font-size: var(--text-sm);
+  }
+  .current .version-label { background: var(--info-soft); color: var(--info-text); }
+  .version-info { display: grid; gap: var(--space-4); min-width: 0; flex: 1; }
+  .version-info strong { font-family: var(--mono); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+  .version-info span { color: var(--fg-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+  .version-size { color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .version-note { padding-block: var(--space-8); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-sm); }
+  .version-note span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .conflict-versions .btn { flex: none; }
+</style>

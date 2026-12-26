@@ -7,7 +7,7 @@
    * 外部改过文件或已经写入后，旧草稿自动作废。只在内存里，不落盘。
    */
   const conflictDrafts = new Map<string, ConflictDraft>();
-  const conflictProgress = new Map<string, { total: number; done: number }>();
+  const conflictProgress = new Map<string, { total: number; done: number; editing: boolean }>();
   /** 为了合并到别的分支而切换过来时，记住原来所在的分支（按仓库），完成后提供「切回」。 */
   const switchedFromByRepo = new Map<string, string>();
   /** 冲突处理期间填写的合并说明（按仓库），关掉 modal 再回来不丢。 */
@@ -46,9 +46,10 @@
 
 <script lang="ts">
   import { isRemoteRepositoryKey } from "../remote-worktree";
-  import { untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { api } from "../api";
-  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import { formatShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
+  import { queryTokens } from "../palette-match";
   import type { ExternalToolContext } from "../external-tools";
   import { mainBranchNames } from "../branches";
   import { normalizeError } from "../errors";
@@ -73,7 +74,10 @@
   import MergeSteps from "./MergeSteps.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import ThreeWayMerge from "./ThreeWayMerge.svelte";
-  import { detectEol, keepBothSides } from "../conflict";
+  import { detectEol, hasConflictWork, keepBothSides } from "../conflict";
+  import {
+    conflictScope, createConflictReader, sameConflictText, type FileResolution, type ResolutionReview,
+  } from "../conflict-workspace";
 
   interface Props {
     opened: OpenedRepository;
@@ -109,6 +113,7 @@
     branchGroups?: boolean;
     /** 会话操作变化时上报给宿主的窗口标题：还原不能被标题写成“合并分支”。 */
     onOperation?: (operation: string, unresolved: number) => void;
+    onWriting?: (writing: boolean) => void;
     /** 压缩合并（Squash）干净完成后交给外壳：切回改动视图并在草稿为空时预填默认摘要。 */
     onSquashDone?: (summary: string | null) => void;
     /** R9 外部 Merge 工具（仅本地仓库）：在冲突解决工具条提供入口；toolId 为所选工具，缺省按默认解析。 */
@@ -141,6 +146,7 @@
     closeLabel,
     branchGroups = true,
     onOperation,
+    onWriting,
     onSquashDone,
     onOpenExternalMerge,
     externalMergeDisabledReason = null,
@@ -221,6 +227,13 @@
   let resultText = $state("");
   let message = $state(untrack(() => messageByRepo.get(opened.summary.path) ?? ""));
   let busy = $state(false);
+  let writing = $state(false);
+  let disposed = false;
+  let loadingFile = $state<string | null>(null);
+  let failedFile = $state<{ path: string; message: string } | null>(null);
+  let review = $state.raw<ResolutionReview | null>(null);
+  let abortReview = $state<{ scope: string; generation: number } | null>(null);
+  let rebaseReview = $state.raw<{ repo: string; generation: number; preview: MergePreview } | null>(null);
   let errorText = $state<string | null>(null);
   /**
    * 写入前被 generation 校验拦下（仓库刚有变化）：这不是失败，什么都没写。
@@ -234,13 +247,16 @@
   let abortRequested = untrack(() => !initialAbort);
   let resolvedPaths = $state<string[]>([]);
   let fileFilter = $state("");
+  let filesCollapsed = $state(false);
+  let filterInput = $state<HTMLInputElement | null>(null);
   let progressTick = $state(0);
   let loadedKey = "";
   let loadedRepo = "";
   let sessionReloadNonce = $state(0);
   let loadFailed = $state(false);
   let openedFocus = "";
-  let autoOpenedKey = "";
+  let viewScope = "";
+  let loadAttempt = 0;
   let previewToken = 0;
   /** 上一次预检成功时的仓库状态；与当前状态相同说明结论仍然成立。 */
   let previewedState = "";
@@ -248,10 +264,26 @@
   let factsGeneration = 0;
   let footFile = $state<HTMLDivElement | null>(null);
 
-  let blocked = $derived(disabled || busy);
+  let blocked = $derived(disabled || busy || loadFailed);
+  const scope = $derived(conflictScope(opened.summary.path, session));
+  const reader = createConflictReader({
+    scope: () => scope,
+    generation: currentGeneration,
+    advance: (generation) => onGeneration(generation),
+    read: (path, generation) => api.conflictView(opened.summary.path, path, generation, nextId()),
+  });
+
+  onDestroy(() => {
+    disposed = true;
+    reader.cancel();
+    previewToken += 1;
+    loadedKey = "";
+  });
   let current = $derived(opened.snapshot.branch.detached || opened.snapshot.branch.unborn ? null : opened.snapshot.branch.name);
+  // 普通未合并文件处理完会回到 none。停在本次结果页，不直接开始下一次合并预检。
+  let standaloneDone = $state(false);
   let active = $derived(
-    session?.operation === "merge" ||
+    standaloneDone || session?.operation === "merge" ||
       session?.operation === "squash" ||
       session?.operation === "unmerged" ||
       session?.operation === "rebase" ||
@@ -271,18 +303,25 @@
     session?.source ??
       (session?.operation === "revert"
         ? "被还原的提交"
-        : session?.operation === "unmerged"
+        : standaloneDone || session?.operation === "unmerged"
           ? "另一侧"
           : "来源分支"),
   );
   let filterNeedle = $derived(fileFilter.trim().toLowerCase());
+  const fileTerms = $derived(queryTokens(filterNeedle));
+
+  function matchesFilter(path: string) {
+    if (!filterNeedle) return true;
+    const name = path.toLowerCase();
+    return fileTerms.every((term) => name.includes(term));
+  }
   let filteredConflicts = $derived(
-    (session?.conflicts ?? []).filter((entry) => !filterNeedle || entry.path.toLowerCase().includes(filterNeedle)),
+    (session?.conflicts ?? []).filter((entry) => matchesFilter(entry.path)),
   );
   let filteredResolved = $derived(
-    resolvedPaths.filter((path) => !filterNeedle || path.toLowerCase().includes(filterNeedle)),
+    resolvedPaths.filter((path) => matchesFilter(path)),
   );
-  const CONFLICT_ROW_HEIGHT = 60;
+  const CONFLICT_ROW_HEIGHT = 52;
   let conflictList = $state<HTMLDivElement | null>(null);
   let conflictScroll = $state(0);
   let conflictViewport = $state(0);
@@ -304,17 +343,48 @@
     if (conflictList) conflictList.scrollTop = 0;
   });
   $effect(() => {
-    const path = view?.path;
-    if (!path || !conflictList) return;
+    const path = loadingFile ?? failedFile?.path ?? view?.path;
+    if (!path || !conflictList || filesCollapsed) return;
     const index = conflictRows.findIndex((row) => row.path === path);
+    if (index < 0) return;
     untrack(() => {
       conflictScroll = scrollIndexIntoView(index, conflictScroll, conflictViewport || 480, CONFLICT_ROW_HEIGHT);
       if (conflictList) conflictList.scrollTop = conflictScroll;
     });
   });
+  async function focusFile(index: number): Promise<void> {
+    if (!conflictList || filesCollapsed || !conflictRows.length) return;
+    const next = Math.max(0, Math.min(conflictRows.length - 1, index));
+    const path = conflictRows[next].path;
+    conflictScroll = scrollIndexIntoView(next, conflictScroll, conflictViewport || 480, CONFLICT_ROW_HEIGHT);
+    conflictList.scrollTop = conflictScroll;
+    await tick();
+    if (conflictRows[next]?.path === path) {
+      conflictList?.querySelector<HTMLElement>(`[data-conflict-index="${next}"] .conflict-file`)?.focus({ preventScroll: true });
+    }
+  }
+
+  function moveFile(event: KeyboardEvent, index: number): void {
+    if (event.defaultPrevented || isImeComposing(event) || event.altKey || event.metaKey || event.ctrlKey) return;
+    const page = Math.max(1, Math.floor((conflictViewport || 480) / CONFLICT_ROW_HEIGHT) - 1);
+    const dest: Record<string, number> = {
+      ArrowDown: index + 1, ArrowUp: index - 1, PageDown: index + page, PageUp: index - page,
+      Home: 0, End: conflictRows.length - 1,
+    };
+    if (event.key === "Escape" && fileFilter) {
+      event.preventDefault();
+      event.stopPropagation();
+      fileFilter = "";
+      filterInput?.focus();
+    } else if (Object.hasOwn(dest, event.key)) {
+      event.preventDefault();
+      void focusFile(dest[event.key]);
+    }
+  }
+
   let operation = $derived(session?.operation ?? null);
   /** 完成页仍属于还原会话：此时 session 已回到 none，标题和标签必须继续显示还原。 */
-  let displayOperation = $derived(finished?.revert ? "revert" : session?.operation ?? "none");
+  let displayOperation = $derived(standaloneDone ? "unmerged" : finished?.revert ? "revert" : session?.operation ?? "none");
   let displayUnresolved = $derived(finished ? 0 : session?.unresolved ?? 0);
   /** 标题跟随当前会话：还原冲突显示“还原冲突”，还原无冲突显示“还原提交”。 */
   $effect(() => {
@@ -352,10 +422,10 @@
   let pendingElsewhere = $derived(conflictPaths.filter((path) => path !== view?.path && filePending(path)).length);
 
   function draftKey(path: string): string {
-    return `${opened.summary.path}\u0000${path}`;
+    return `${scope}\u0000${path}`;
   }
 
-  function fileProgress(path: string): { total: number; done: number } | null {
+  function fileProgress(path: string) {
     void progressTick;
     return conflictProgress.get(draftKey(path)) ?? null;
   }
@@ -385,7 +455,7 @@
     }
     if (stay) return false;
     const left = state.unresolved;
-    const finish = continueLabel(state.operation);
+    const finish = state.operation === "unmerged" ? "查看暂存改动" : continueLabel(state.operation);
     onNotice(
       filePending(here.path)
         ? `没有其他未处理的文件。明确标记这个文件后可以${finish}。`
@@ -397,7 +467,7 @@
   }
 
   function onEditorKey(event: KeyboardEvent) {
-    if (!view || view.editable) return;
+    if (event.defaultPrevented || isImeComposing(event) || !view || view.editable || event.metaKey || event.ctrlKey) return;
     const down = (event.altKey && event.key === "ArrowDown") || (event.key === "F7" && !event.shiftKey);
     const up = (event.altKey && event.key === "ArrowUp") || (event.key === "F7" && event.shiftKey);
     if (!down && !up) return;
@@ -432,7 +502,7 @@
     const key = `${opened.summary.path}:${opened.generation}:${sessionReloadNonce}`;
     if (key === loadedKey) return;
     loadedKey = key;
-    void loadSession(key);
+    untrack(() => void loadSession(key));
   });
 
   /** 没有预选时的默认方向：用主干更新当前分支（最常见），否则选第一个其他本地分支。 */
@@ -447,28 +517,72 @@
     const generation = targetGeneration ?? opened.generation;
     errorText = null;
     loadFailed = false;
+    const token = ++loadAttempt;
     if (loadedRepo !== opened.summary.path) {
+      if (loadedRepo) {
+        filesCollapsed = false;
+        fileFilter = "";
+        confirmingRebase = false;
+        aborting = false;
+        review = null;
+        message = messageByRepo.get(repo) ?? "";
+        source = initialSource ?? "";
+        target = initialTarget ?? "";
+        finished = null;
+        preview = null;
+        setupMessage = "";
+        messageTouched = false;
+      }
       loadedRepo = opened.summary.path;
+      standaloneDone = false;
+      reader.cancel();
+      loadingFile = null;
+      failedFile = null;
+      openedFocus = "";
       resolvedPaths = [];
       session = null;
       view = null;
     }
     try {
-      const [next, listed] = await Promise.all([
+      const [next, refs] = await Promise.all([
         api.mergeSession(repo, generation, nextId()),
-        api.branchState(repo, generation, nextId()),
+        api.branchState(repo, generation, nextId()).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
       ]);
-      if (loadedKey !== key || opened.summary.path !== repo) return;
-      if (!session || next.generation >= session.generation) session = next;
-      branches = listed.branches;
-      mainBranches = [...mainBranchNames(listed)];
-      branchTips = Object.fromEntries(listed.branches.filter((branch) => branch.targetOid).map((branch) => [branch.name, branch.targetOid!]));
-      factsGeneration = listed.generation === next.generation ? next.generation : 0;
+      if (token !== loadAttempt || loadedKey !== key || opened.summary.path !== repo) return;
+      // 发生了并发写入，旧读结果不能把已完成的冲突再放回列表。
+      if (session && next.generation < session.generation) return;
+      if (next.generation < generation) throw { code: "stale", generation, message: "合并状态已过期，请重新读取。" };
+      // 配置新合并才依赖分支列表。既有冲突只读当前 Git 操作与文件，分支枚举失败不妨碍恢复。
+      if (!refs.ok && next.operation === "none" && !standaloneDone) throw refs.error;
+      const changed = session && conflictScope(repo, next) !== scope;
+      const paths = new Set(next.conflicts.map((entry) => entry.path));
+      if (changed || (view && !paths.has(view.path)) || (loadingFile && !paths.has(loadingFile)) || (failedFile && !paths.has(failedFile.path))) {
+        reader.cancel();
+        loadingFile = null;
+        failedFile = null;
+        view = null;
+      }
+      if (changed) {
+        standaloneDone = false;
+        fileFilter = "";
+        resolvedPaths = [];
+        openedFocus = "";
+      } else if (resolvedPaths.some((path) => paths.has(path))) {
+        resolvedPaths = resolvedPaths.filter((path) => !paths.has(path));
+      }
+      session = next;
+      branches = refs.ok ? refs.value.branches : [];
+      mainBranches = refs.ok ? [...mainBranchNames(refs.value)] : [];
+      branchTips = Object.fromEntries(branches.filter((branch) => branch.targetOid).map((branch) => [branch.name, branch.targetOid!]));
+      factsGeneration = refs.ok && refs.value.generation === next.generation ? next.generation : 0;
       onGeneration(next.generation);
       const here = next.snapshot.branch.detached || next.snapshot.branch.unborn ? null : next.snapshot.branch.name;
-      if (!target) target = here ?? listed.branches.find((branch) => !branch.remote)?.name ?? "";
+      if (!target) target = here ?? branches.find((branch) => !branch.remote)?.name ?? "";
       if (!source) {
-        source = initialTarget && here && here !== target ? here : defaultSource(listed.branches, target);
+        source = initialTarget && here && here !== target ? here : defaultSource(branches, target);
       }
       if (!abortRequested) {
         abortRequested = true;
@@ -482,17 +596,17 @@
         message = next.source && next.target ? defaultMergeMessage(next.source, next.target, next.source.includes("/")) : "合并分支";
       }
     } catch (error) {
-      if (loadedKey !== key || opened.summary.path !== repo) return;
+      if (token !== loadAttempt || loadedKey !== key || opened.summary.path !== repo) return;
       const failure = normalizeError(error);
       // 过期只说明这次读取落后了：新 generation 会再读一次，不算失败。
       if (failure.code === "stale" && failure.generation !== undefined) {
         const nextGen = failure.generation;
         onGeneration(nextGen);
-        // 宿主已处在 >= nextGen 时 onGeneration 是空操作；直接按最新 generation 重试，避免会话停在旧代次。
-        if (nextGen <= opened.generation && attempt < 2) {
-          void loadSession(key, nextGen, attempt + 1);
+        if (attempt < 1) {
+          await tick();
+          if (token === loadAttempt && loadedKey === key && opened.summary.path === repo) void loadSession(key, Math.max(opened.generation, nextGen), attempt + 1);
+          return;
         }
-        return;
       }
       loadFailed = true;
       errorText = failure.message;
@@ -500,14 +614,18 @@
     }
   }
 
-  async function run(action: () => Promise<void>) {
-    if (blocked) return;
+  async function run(action: () => Promise<void>, write = true) {
+    if (blocked || disposed) return;
+    const repo = opened.summary.path;
     busy = true;
+    writing = write;
+    if (write) onWriting?.(true);
     errorText = null;
     staleText = null;
     try {
       await action();
     } catch (error) {
+      if (disposed || opened.summary.path !== repo) return;
       const failure = normalizeError(error);
       if (failure.code === "stale") {
         const nextGen = failure.generation;
@@ -524,6 +642,8 @@
       onFailure(failure);
     } finally {
       busy = false;
+      writing = false;
+      if (write) onWriting?.(false);
     }
   }
 
@@ -536,7 +656,7 @@
     const state = repoState;
     void previewNonce;
     const token = ++previewToken;
-    if (!state || operation !== "none" || finished || !from || !into) {
+    if (!state || operation !== "none" || standaloneDone || finished || !from || !into) {
       previewing = false;
       return;
     }
@@ -639,10 +759,17 @@
       : (mode === "ff-only" ? "merge" : mode),
   );
 
+  function validRebase(): boolean {
+    return rebaseReview !== null && rebaseReview.repo === opened.summary.path &&
+      rebaseReview.generation === currentGeneration() && rebaseReview.preview === readyPreview &&
+      effectiveMode === "rebase" && session?.operation === "none";
+  }
+
   function confirmStart() {
     if (!readyPreview?.canStart) return;
     if (effectiveMode === "rebase") {
       if (target !== current) return;
+      rebaseReview = { repo: opened.summary.path, generation: currentGeneration(), preview: readyPreview };
       confirmingRebase = true;
       return;
     }
@@ -653,6 +780,7 @@
     const checked = readyPreview;
     if (!checked?.canStart) return;
     const chosenMode: MergeMode = effectiveMode;
+    if (confirmingRebase && (chosenMode !== "rebase" || !validRebase())) return;
     if (chosenMode === "rebase" && target !== current) return;
     confirmingRebase = false;
     lastPreview = checked;
@@ -788,51 +916,50 @@
     target = current ?? target;
   }
 
-  function openConflict(path: string, landing: "first" | "last" | null = null) {
-    const state = session;
-    if (!state) return;
-    if (view?.path === path) return;
-    const repo = opened.summary.path;
-    void run(async () => {
-      let next: ConflictView;
-      try {
-        next = await api.conflictView(repo, path, currentGeneration(), nextId());
-      } catch (error) {
-        const failure = normalizeError(error);
-        if (failure.code !== "stale" || failure.generation === undefined || opened.summary.path !== repo) throw error;
-        onGeneration(failure.generation);
-        next = await api.conflictView(repo, path, failure.generation, nextId());
-      }
-      if (opened.summary.path !== repo) return;
+  async function openConflict(
+    path: string,
+    landing: "first" | "last" | null = null,
+    afterWrite = false,
+  ): Promise<boolean> {
+    if (disposed || (blocked && !afterWrite) || loadingFile === path || !conflictPaths.includes(path)) return false;
+    if (view?.path === path && viewScope === scope) {
+      editorHost?.querySelector<HTMLElement>(".cr-edit textarea, .cr-scroll, .three-way-merge textarea")?.focus({ preventScroll: true });
+      return true;
+    }
+    const owner = scope;
+    view = null;
+    loadingFile = path;
+    failedFile = null;
+    staleText = null;
+    if (filterNeedle && !matchesFilter(path)) fileFilter = "";
+    try {
+      const next = await reader.open(path);
+      if (!next || owner !== scope || loadingFile !== path || !conflictPaths.includes(path)) return false;
+      loadingFile = null;
       entry = landing;
       landOnEditor = landing !== null;
       view = next;
+      viewScope = scope;
       resultText = next.result.text ?? "";
-      onGeneration(next.generation);
-    });
+      return true;
+    } catch (error) {
+      if (disposed || owner !== scope || loadingFile !== path) return false;
+      loadingFile = null;
+      failedFile = { path, message: normalizeError(error).message || "无法读取这个冲突文件。" };
+      return false;
+    }
   }
 
   $effect(() => {
-    const path = focusPath;
     const state = session;
-    if (!path || !state) return;
-    if (state.operation !== "merge" && state.operation !== "squash" && state.operation !== "unmerged" && state.operation !== "rebase" && state.operation !== "cherry-pick" && state.operation !== "revert") return;
-    const key = `${state.generation}:${path}`;
-    if (openedFocus === key) return;
-    if (!state.conflicts.some((entry) => entry.path === path)) return;
+    const focus = focusPath;
+    if (!state || !active || blocked || !state.conflicts.length || loadingFile || failedFile) return;
+    const key = JSON.stringify([scope, focus]);
+    const requested = focus && openedFocus !== key && conflictPaths.includes(focus) ? focus : null;
+    if (!requested && view) return;
     openedFocus = key;
-    openConflict(path);
-  });
-
-  $effect(() => {
-    const state = session;
-    if (!state || view || busy) return;
-    const first = state.conflicts[0];
-    if (!first) return;
-    const key = `${opened.summary.path}:${state.generation}:${first.path}`;
-    if (autoOpenedKey === key) return;
-    autoOpenedKey = key;
-    openConflict(first.path);
+    const next = requested ?? state.conflicts[0].path;
+    untrack(() => void openConflict(next));
   });
 
   function applyTextChoice(choice: "ours" | "theirs" | "both") {
@@ -845,85 +972,138 @@
   }
 
   function storeDraft(path: string, draft: ConflictDraft, progress: { total: number; done: number }) {
+    if (viewScope !== scope || path !== view?.path) return;
     const key = draftKey(path);
-    conflictDrafts.set(key, draft);
+    const editing = Boolean(draft.editing);
+    if (hasConflictWork(draft) || draft.current || draft.whole !== null) conflictDrafts.set(key, draft);
+    else conflictDrafts.delete(key);
     const previous = conflictProgress.get(key);
-    if (previous?.total !== progress.total || previous?.done !== progress.done) {
-      conflictProgress.set(key, progress);
+    if (previous?.total !== progress.total || previous?.done !== progress.done || previous?.editing !== editing) {
+      conflictProgress.set(key, { ...progress, editing });
       progressTick += 1;
     }
   }
 
   function resolve(choice: string, content?: string) {
     const selected = view;
-    if (!session || !selected) return;
-    const text = choice === "text" ? (content ?? resultText) : null;
-    void run(() => applyResolution(selected.path, choice, text));
+    if (!session || !selected || viewScope !== scope || !conflictPaths.includes(selected.path)) return;
+    if (choice === "ours" || choice === "theirs" || choice === "delete") {
+      askResolution(selected.path, choice);
+      return;
+    }
+    if (choice !== "text" || !selected.editable) return;
+    const text = content ?? resultText;
+    void run(async () => {
+      // 监听器可能因其他路径的修改推进代次。写入前单独核对本文件，旧视图不能借用新代次覆盖外部编辑。
+      const owner = scope;
+      const repo = opened.summary.path;
+      let generation = selected.generation;
+      if (generation !== currentGeneration()) {
+        const latest = await api.conflictView(repo, selected.path, currentGeneration(), nextId());
+        if (disposed || owner !== scope || selected !== view || !conflictPaths.includes(selected.path)) return;
+        if (latest.path !== selected.path || latest.generation < currentGeneration()) {
+          staleText = "工作区仍在变化，草稿已保留。请重新检查文件后再标记。";
+          return;
+        }
+        onGeneration(latest.generation);
+        if (!sameConflictText(selected, latest)) {
+          view = latest;
+          resultText = latest.result.text ?? "";
+          staleText = "这个冲突文件在外部有变化，已载入最新内容。请重新核对，未写入任何内容。";
+          return;
+        }
+        generation = latest.generation;
+      }
+      if (!disabled && owner === scope && view === selected) await applyResolution(selected.path, "text", text, generation);
+    });
   }
 
-  /**
-   * 写入一个文件的解决结果。可以是正在打开的文件，也可以是右键菜单里的另一个文件：
-   * 后者写完保持当前打开的文件不动；前者解决后跳到下一个冲突文件。始终带当前已知的最新 generation 写入。
-   */
+  function askResolution(path: string, choice: FileResolution) {
+    if (blocked || review || !conflictPaths.includes(path)) return;
+    const draft = conflictDrafts.get(draftKey(path));
+    const hasDraft = Boolean(draft && hasConflictWork(draft));
+    if (!hasDraft && choice === "worktree") {
+      markAsIs(path);
+      return;
+    }
+    review = {
+      scope, generation: currentGeneration(), path, choice, hasDraft,
+      branch: choice === "ours" ? currentLabel : choice === "theirs" ? incomingLabel : "",
+    };
+  }
+
+  const changedReason = "仓库状态已变化，请返回重新核对。";
+  function validResolution(target: ResolutionReview) {
+    return target.scope === scope && target.generation === currentGeneration() && conflictPaths.includes(target.path);
+  }
+
+  function confirmResolution() {
+    const target = review;
+    if (!target || blocked || !validResolution(target)) return;
+    review = null;
+    if (target.choice === "worktree") markAsIs(target.path, target.generation);
+    else void run(() => applyResolution(target.path, target.choice, null, target.generation));
+  }
+
+  /** 解决写入与后续打开完全独立，读取失败只提供重读，绝不重放已经落地的写入。 */
   async function applyResolution(path: string, choice: string, text: string | null, generationOverride?: number) {
     const state = session;
     if (!state) return;
     const repo = opened.summary.path;
     const selected = view;
+    const previousPaths = conflictPaths;
     const generation = generationOverride ?? currentGeneration();
+    if (disabled || !previousPaths.includes(path) || generation < currentGeneration()) return;
+    const key = draftKey(path);
     const next = await api.resolveConflict(repo, path, choice, text, generation, nextId());
-    if (opened.summary.path !== repo) return;
+    if (disposed || opened.summary.path !== repo) return;
+    if (session && next.generation < session.generation) {
+      sessionReloadNonce += 1;
+      onNotice(`${path} 已写入，仓库随后有变化，正在重新核对。`);
+      return;
+    }
+    standaloneDone = state.operation === "unmerged" && next.unresolved === 0 && next.operation === "none";
     session = next;
     const stillConflicted = next.conflicts.some((entry) => entry.path === path);
     if (!stillConflicted) {
       resolvedPaths = [...new Set([...resolvedPaths, path])];
-      conflictDrafts.delete(draftKey(path));
-      conflictProgress.delete(draftKey(path));
+      conflictDrafts.delete(key);
+      conflictProgress.delete(key);
       progressTick += 1;
     }
     onSnapshot(next.snapshot);
-    if (selected && selected.path !== path) {
-      if (!stillConflicted) onNotice(`${path} 已标记为已解决。`);
+    if (stillConflicted) {
+      staleText = `${path} 仍有冲突，请核对当前内容。`;
       return;
     }
-    {
-      if (stillConflicted) {
-        view = selected;
-      } else if (next.conflicts[0]) {
-        const nextPath = next.conflicts[0].path;
-        try {
-          const nextView = await readWithStaleRetry(repo, Math.max(next.generation, opened.generation), (gen) =>
-            api.conflictView(repo, nextPath, gen, nextId()),
-          );
-          if (opened.summary.path !== repo) return;
-          entry = "first";
-          landOnEditor = true;
-          view = nextView;
-          resultText = nextView.result.text ?? "";
-          onGeneration(nextView.generation);
-        } catch {
-          // 解决写入本身已经成功；若读取下一个冲突文件时仓库刚好又变了，留给自动加载接管，绝不误报未执行。
-          view = null;
-        }
-        onNotice(`${path} 已标记为已解决，已打开下一个冲突文件。`);
-      } else {
-        view = null;
-        onNotice(`${path} 已标记为已解决，所有冲突文件均已处理。`);
-      }
+    const shown = view?.path ?? selected?.path ?? loadingFile ?? failedFile?.path;
+    if (shown && shown !== path && next.conflicts.some((item) => item.path === shown)) {
+      onNotice(`${path} 已标记为已解决。`);
+      return;
     }
-  }
-
-  /** 右键「整个文件采用一侧」：由后端取那一侧的完整版本写回，和解决器里的同名动作一致。 */
-  function takeSide(path: string, choice: "ours" | "theirs") {
-    if (!session) return;
-    void run(() => applyResolution(path, choice, null));
+    view = null;
+    reader.cancel();
+    loadingFile = null;
+    failedFile = null;
+    const paths = new Set(next.conflicts.map((item) => item.path));
+    const nextPath = adjacentPendingFile(previousPaths, path, 1, (candidate) => paths.has(candidate)) ?? next.conflicts[0]?.path;
+    if (!nextPath) {
+      onNotice(`${path} 已标记为已解决，所有冲突文件均已处理。`);
+      return;
+    }
+    const owner = scope;
+    void openConflict(nextPath, "first", true).then((success) => {
+      if (disposed || scope !== owner) return;
+      if (success) onNotice(`${path} 已标记为已解决，已打开下一个冲突文件。`);
+      else if (failedFile?.path === nextPath) onNotice(`${path} 已标记为已解决。下一个文件读取失败，可单独重试。`);
+    });
   }
 
   /**
    * 右键「按工作区内容标记为已解决」：用户在外部编辑器里改好了文件时用。
    * 重新读取工作区内容，仍有冲突标记或不是文本时不写入，只说明原因。
    */
-  function markAsIs(path: string) {
+  function markAsIs(path: string, confirmedGeneration?: number) {
     const state = session;
     if (!state) return;
     const repo = opened.summary.path;
@@ -931,7 +1111,12 @@
       const current = await readWithStaleRetry(repo, currentGeneration(), (gen) =>
         api.conflictView(repo, path, gen, nextId()),
       );
-      if (opened.summary.path !== repo) return;
+      if (disposed || opened.summary.path !== repo || scope !== conflictScope(repo, state)) return;
+      if (current.path !== path || current.generation < currentGeneration() ||
+        (confirmedGeneration !== undefined && confirmedGeneration !== current.generation)) {
+        staleText = changedReason;
+        return;
+      }
       onGeneration(current.generation);
       if (!current.editable || !markerFreeText(current.result.text)) {
         onNotice(
@@ -941,7 +1126,7 @@
         );
         return;
       }
-      await applyResolution(path, "text", current.result.text, Math.max(current.generation, currentGeneration()));
+      await applyResolution(path, "text", current.result.text, current.generation);
     });
   }
 
@@ -968,11 +1153,19 @@
   }
 
   let fileMenu = $state<ContextMenuRequest | null>(null);
+  let menuOwner = "";
+  const menuIdentity = $derived(JSON.stringify([scope, currentGeneration(), busy, disabled]));
+
+  $effect(() => {
+    if (fileMenu && menuOwner !== menuIdentity) fileMenu = null;
+  });
 
   function openFileMenu(path: string, resolved: boolean, point: { x: number; y: number }) {
+    if (review || aborting || confirmingRebase) return;
     const repo = opened.summary.path;
     const remote = isRemoteRepositoryKey(repo);
     const generation = opened.generation;
+    menuOwner = menuIdentity;
     fileMenu = {
       ...point,
       label: `${splitPath(path).name} 的操作`,
@@ -982,9 +1175,9 @@
           revealLabel: remote ? "在本机显示临时副本" : undefined },
         {
           open: () => openConflict(path),
-          takeOurs: () => takeSide(path, "ours"),
-          takeTheirs: () => takeSide(path, "theirs"),
-          markResolved: () => markAsIs(path),
+          takeOurs: () => askResolution(path, "ours"),
+          takeTheirs: () => askResolution(path, "theirs"),
+          markResolved: () => askResolution(path, "worktree"),
           openExternal: () => void (remote ? api.openRemoteFileCopy(repo, path, generation, false) : api.openPath(repo, path)).catch(onFailure),
           reveal: () => void (remote ? api.openRemoteFileCopy(repo, path, generation, true) : api.revealPath(repo, path)).catch(onFailure),
           copyPath: () => void copyFilePath(path),
@@ -1109,21 +1302,28 @@
         onGeneration(failure.generation);
         impact = await api.abortMerge(repo, false, failure.generation, nextId());
       }
-      if (opened.summary.path !== repo) return;
+      if (disposed || opened.summary.path !== repo || conflictScope(repo, state) !== scope) return;
       abortNote = impact.note;
       abortPaths = impact.paths;
       aborting = true;
       onGeneration(impact.generation);
       if (session) session = { ...session, generation: impact.generation };
-    });
+      abortReview = { scope, generation: impact.generation };
+    }, false);
+  }
+
+  function validAbort() {
+    return abortReview !== null && abortReview.scope === scope && abortReview.generation === currentGeneration() &&
+      session !== null && canAbortSession(session.operation, session.canAbort);
   }
 
   function confirmAbort() {
     const state = session;
-    if (!state) return;
+    if (!state || !abortReview || !validAbort()) return;
     const repo = opened.summary.path;
+    const generation = abortReview.generation;
     void run(async () => {
-      const impact = await api.abortMerge(repo, true, currentGeneration(), nextId());
+      const impact = await api.abortMerge(repo, true, generation, nextId());
       if (opened.summary.path !== repo) return;
       aborting = false;
       resolvedPaths = [];
@@ -1171,6 +1371,17 @@
       {#if session && (session.operation === "none" || active || finished) && displayOperation !== "unmerged"}
         <MergeSteps {steps} />
       {/if}
+      {#if session && active && conflictTotal > 0}
+        <button
+          type="button" class="btn btn-ghost btn-sm mp-toggle-files" aria-controls="merge-file-list"
+          aria-expanded={!filesCollapsed} aria-label={filesCollapsed ? "展开冲突文件列表" : "收起冲突文件列表"}
+          title={filesCollapsed ? "展开冲突文件列表" : "收起文件列表，扩大冲突对照区"}
+          onclick={() => filesCollapsed = !filesCollapsed}
+        >
+          <Icon name="sidebar" size={14} />文件
+          {#if filesCollapsed}<span class="count">{session.unresolved}</span>{/if}
+        </button>
+      {/if}
       {#if session && active && session.operation === "rebase"}
         <span class="mp-note truncate" title="变基冲突中，当前一侧是基底，来源一侧是正在改写的提交。">当前一侧是基底，来源一侧是正在改写的提交</span>
       {:else if session && active && (session.operation === "unmerged" || session.operation === "revert")}
@@ -1186,8 +1397,8 @@
   {#if session && active}
     <!-- 只监听 F7、Alt+↑↓ 冒泡：二进制这类文件没有冲突流，导航键在这里接住。 -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="mp-body" onkeydown={onEditorKey}>
-      <aside class="conflict-sidebar" aria-label="冲突文件列表">
+    <div class="mp-body" class:focus-files={filesCollapsed && conflictTotal > 0} onkeydown={onEditorKey}>
+      <aside class="conflict-sidebar" id="merge-file-list" aria-label="冲突文件列表">
         <!-- 侧栏顶部回答两个问题：在合并什么、还剩多少。进度条一开始就在，不等第一个文件解决才出现。 -->
         <div class="mp-side-summary">
           {#if session.operation === "revert"}
@@ -1195,11 +1406,12 @@
               <span class="merge-route-branch source"><Icon name="undo" size={12} /><span class="truncate">还原提交</span></span>
             </span>
           {:else}
-            <span class="merge-route" title={`把 ${incomingLabel} 合并到 ${currentLabel}`}>
-              <span class="merge-route-branch source"><Icon name="branch" size={12} /><span class="truncate">{incomingLabel}</span></span>
-              <span class="merge-route-arrow"><Icon name="arrow-right" size={13} /></span>
-              <span class="merge-route-branch target"><Icon name="branch" size={12} /><span class="truncate">{currentLabel}</span></span>
-            </span>
+            <div class="mp-route">
+              <span class="mp-route-key">{session.operation === "rebase" ? "基底" : "当前"}</span>
+              <span class="mp-branch target" title={currentLabel}><Icon name="branch" size={13} /><span class="truncate">{currentLabel}</span></span>
+              <span class="mp-route-key">来源</span>
+              <span class="mp-branch source" title={incomingLabel}><Icon name="branch" size={13} /><span class="truncate">{incomingLabel}</span></span>
+            </div>
           {/if}
           <div class="mp-side-progress">
             <span class="mp-side-count">
@@ -1225,7 +1437,7 @@
           <span>冲突文件</span>
           {#if session.unresolved > 0}<span class="count danger" title="未解决冲突">{session.unresolved}</span>{/if}
           <span class="spacer"></span>
-          <span class="mp-side-tip" title="右键文件可整份采用一侧、按工作区内容标记、打开或复制路径">右键更多操作</span>
+          {#if filterNeedle}<span class="mp-side-tip">匹配 {conflictRows.length} 项</span>{/if}
         </div>
         {#if session.conflicts.length > 6}
           <div class="conflict-filter">
@@ -1233,12 +1445,20 @@
               <Icon name="search" size={13} />
               <input
                 aria-label="筛选冲突文件"
-                placeholder="筛选文件"
+                bind:this={filterInput}
+                placeholder="按文件名或目录筛选"
                 autocomplete="off"
                 spellcheck="false"
                 bind:value={fileFilter}
                 onkeydown={(event) => {
-                  if (event.key === "Escape" && fileFilter) {
+                  if (isImeComposing(event)) return;
+                  if (event.key === "ArrowDown" && conflictRows.length) {
+                    event.preventDefault();
+                    void focusFile(0);
+                  } else if (event.key === "Enter" && filteredConflicts.length) {
+                    event.preventDefault();
+                    openConflict(filteredConflicts[0].path);
+                  } else if (event.key === "Escape" && fileFilter) {
                     event.preventDefault();
                     event.stopPropagation();
                     fileFilter = "";
@@ -1254,9 +1474,10 @@
           </div>
         {/if}
         <div class="conflict-files" bind:this={conflictList} bind:clientHeight={conflictViewport} onscroll={() => (conflictScroll = conflictList?.scrollTop ?? 0)}>
-          <div style={`height:${conflictRows.length * CONFLICT_ROW_HEIGHT}px;position:relative`}>
+          <div style={`height:${conflictRows.length * CONFLICT_ROW_HEIGHT}px;position:relative;flex:none`}>
           {#each visibleConflicts as row, offset (row.path)}
-            <div style={`position:absolute;top:${(conflictRange.start + offset) * CONFLICT_ROW_HEIGHT}px;left:0;right:0;height:56px`}>
+            {@const rowIndex = conflictRange.start + offset}
+            <div class="conflict-row" data-conflict-index={rowIndex} style={`top:${rowIndex * CONFLICT_ROW_HEIGHT}px;height:${CONFLICT_ROW_HEIGHT - 3}px`}>
             {#if row.entry}
             {@const entry = row.entry}
             {@const parts = splitPath(entry.path)}
@@ -1264,9 +1485,9 @@
             <button
               type="button"
               class="conflict-file"
-              style="height:56px"
               aria-label={`${conflictKindLabel(entry.kind)} ${entry.path}`}
-              aria-pressed={view?.path === entry.path}
+              aria-pressed={(loadingFile ?? failedFile?.path ?? view?.path) === entry.path}
+              aria-busy={loadingFile === entry.path}
               aria-haspopup="menu"
               aria-disabled={blocked}
               title={entry.path}
@@ -1276,17 +1497,22 @@
                 openFileMenu(entry.path, false, { x: event.clientX, y: event.clientY });
               }}
               onkeydown={(event) => {
-                if (!isContextKey(event)) return;
+                if (!isContextKey(event)) return moveFile(event, rowIndex);
                 event.preventDefault();
                 openFileMenu(entry.path, false, pointFor(event.currentTarget));
               }}
             >
-              <span class="conflict-file-icon"><Icon name="alert" size={13} /></span>
+              <span class="conflict-file-icon">
+                {#if loadingFile === entry.path}<span class="spinner" aria-hidden="true"></span>
+                {:else}<Icon name="alert" size={13} />{/if}
+              </span>
               <span class="conflict-file-copy">
                 <strong>{parts.name}</strong>
                 <small>{parts.dir || conflictKindLabel(entry.kind)}</small>
               </span>
-              {#if progress && progress.total > 0}
+              {#if progress?.editing}
+                <span class="conflict-file-progress" title="已保留未完成的文字，尚未写入">编辑中</span>
+              {:else if progress && progress.total > 0}
                 <span class="conflict-file-progress" class:ok={progress.done === progress.total} title={`已处理 ${progress.done} / ${progress.total} 处`}>
                   {progress.done}/{progress.total}
                 </span>
@@ -1297,7 +1523,6 @@
               <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
               <div
                 class="conflict-file resolved"
-                style="height:56px"
                 title={row.path}
                 role="group"
                 aria-label={`已解决 ${row.path}`}
@@ -1307,7 +1532,7 @@
                   openFileMenu(row.path, true, { x: event.clientX, y: event.clientY });
                 }}
                 onkeydown={(event) => {
-                  if (!isContextKey(event)) return;
+                  if (!isContextKey(event)) return moveFile(event, rowIndex);
                   event.preventDefault();
                   openFileMenu(row.path, true, pointFor(event.currentTarget));
                 }}
@@ -1317,6 +1542,12 @@
                 <span class="chip current">已标记</span>
               </div>
             {/if}
+              <button type="button" class="icon-btn sm conflict-row-more" aria-haspopup="menu"
+                aria-label={row.path + " 的操作"} title="文件操作"
+                onclick={(event) => openFileMenu(row.path, !row.entry, pointFor(event.currentTarget))}
+                onkeydown={(event) => moveFile(event, rowIndex)}>
+                <Icon name="more" size={14} />
+              </button>
             </div>
           {/each}
           </div>
@@ -1330,7 +1561,22 @@
       </aside>
 
       <div class="conflict-editor" tabindex="-1" bind:this={editorHost}>
-        {#if view}
+        {#if failedFile}
+          {@const failure = failedFile}
+          <div class="empty" role="alert">
+            <span class="empty-icon"><Icon name="alert-circle" size={20} /></span>
+            <strong>无法打开 {splitPath(failure.path).name}</strong>
+            <p>{failure.message}</p>
+            <button type="button" class="btn btn-secondary btn-sm" disabled={blocked} title={blocked ? BUSY_REASON : undefined} onclick={() => void openConflict(failure.path)}>
+              <Icon name="refresh" size={13} />重新读取冲突
+            </button>
+          </div>
+        {:else if loadingFile}
+          <div class="empty" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>正在读取 {splitPath(loadingFile).name}</span>
+          </div>
+        {:else if view}
           {#if view.editable}
             {#key `${view.path}:${view.generation}`}
               <ConflictResolver
@@ -1391,7 +1637,9 @@
             <strong>{session.unresolved === 0 ? "冲突已全部解决" : "选择一个冲突文件"}</strong>
             <p>
               {#if session.unresolved === 0}
-                {#if session.operation === "rebase"}
+                {#if standaloneDone || session.operation === "unmerged"}
+                  解决结果已暂存。可以回到改动视图核对文件，确认后再提交。
+                {:else if session.operation === "rebase"}
                   {#if !session.canContinue}
                     变基序列停在后续目标，无法继续应用。可以在上方中止回到变基前；不能跳过。
                   {:else}
@@ -1590,7 +1838,10 @@
   {/if}
 
   {#if errorText}
-    <div class="callout error mp-error" role="alert"><Icon name="alert-circle" size={15} /><span>{errorText}</span></div>
+    <div class="callout error mp-error" role="alert">
+      <Icon name="alert-circle" size={15} /><span>{errorText}</span>
+      {#if session && loadFailed}<button type="button" class="link-btn" onclick={() => sessionReloadNonce += 1}>重试读取状态</button>{/if}
+    </div>
   {:else if staleText}
     <div class="callout info mp-error" role="status"><Icon name="info" size={15} /><span>{staleText}</span></div>
   {/if}
@@ -1618,7 +1869,11 @@
     {#if session?.operation === "merge"}
       {#if session.unresolved > 0}
         {@const reason = `${conflictTotal > 0 ? `已解决 ${resolvedPaths.length} / ${conflictTotal} 个文件，` : ""}还有 ${session.unresolved} 个未解决冲突，不能完成合并。`}
-        <span class="mp-status warn" title={reason}><Icon name="alert" size={13} /><span class="truncate">{reason}</span></span>
+        <span class="mp-status" title={reason}>
+          <Icon name="info" size={13} />
+          <span class="sr-only">{reason}</span>
+          <span class="truncate" aria-hidden="true">待标记 {session.unresolved} 个文件，标记时会写入并暂存</span>
+        </span>
       {:else}
         {@const reason = "冲突已全部处理，完成只会提交，不会推送。"}
         <label class="sr-only" for="merge-message">合并说明</label>
@@ -1670,8 +1925,12 @@
       <button type="button" class="btn btn-ghost btn-sm" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={onOpenStash}>查看临时保存</button>
     {/if}
     <span class="spacer"></span>
-    {#if onClose}<button type="button" class={`btn ${finished && !(onPush && finishedPush?.canPush) ? "btn-primary" : "btn-secondary"} ${strip ? "btn-sm" : ""}`} onclick={() => onClose?.()}>{#if closeLabel && !finished}<Icon name="arrow-left" size={14} />{closeLabel}{:else}{finished ? "完成" : "关闭"}{/if}</button>{/if}
-    {#if session?.operation === "squash"}
+    {#if onClose}<button type="button" class={`btn ${finished && !(onPush && finishedPush?.canPush) ? "btn-primary" : "btn-secondary"} ${strip ? "btn-sm" : ""}`} disabled={writing} title={writing ? "操作完成后才能关闭" : undefined} onclick={() => onClose?.()}>{#if closeLabel && !finished}<Icon name="arrow-left" size={14} />{closeLabel}{:else}{finished ? "完成" : "关闭"}{/if}</button>{/if}
+    {#if standaloneDone}
+      {#if onOpenChanges}
+        <button type="button" class="btn btn-primary btn-sm" disabled={blocked} title={blocked ? BUSY_REASON : undefined} onclick={onOpenChanges}>查看暂存改动</button>
+      {/if}
+    {:else if session?.operation === "squash"}
       <button
         type="button"
         class="btn btn-primary btn-sm"
@@ -1730,6 +1989,33 @@
     {/if}
   </div>
 
+  {#if review}
+    {@const deletion = review.choice === "delete"}
+    {@const worktree = review.choice === "worktree"}
+    {@const side = review.choice === "ours" ? "当前" : "来源"}
+    <ConfirmDialog
+      title={deletion ? "接受删除这个文件？" : worktree ? "按工作区内容标记？" : `整个文件采用${side}版本？`}
+      titleId="conflict-resolution-title"
+      icon={deletion ? "trash" : "file-diff"}
+      size="sm"
+      message={deletion
+        ? "将从工作区移除这个文件，并暂存删除结果。"
+        : worktree
+          ? "将重新检查工作区中的文件，确认没有冲突标记后暂存。"
+          : `将用${side}一侧的完整版本覆盖工作区文件，并暂存结果。另一侧的修改不会保留。`}
+      targets={[{ icon: "file", name: review.path, detail: review.branch || opened.summary.path }]}
+      notes={review.hasDraft
+        ? [{ tone: "warn", text: "这个文件还有未写入的选择或编辑，确认后将被丢弃。" }]
+        : [{ tone: "info", text: "只处理这个文件，不会提交或推送。" }]}
+      confirmLabel={deletion ? "删除并标记" : worktree ? "按工作区标记" : `采用${side}并标记`}
+      error={!validResolution(review) ? changedReason : null}
+      confirmBlocked={!validResolution(review) ? changedReason : blocked ? BUSY_REASON : null}
+      confirmAttrs={{ "data-resolution-confirm": "" }}
+      onConfirm={confirmResolution}
+      onCancel={() => review = null}
+    />
+  {/if}
+
   {#if aborting}
     <ConfirmDialog
       title={abortLabel(session?.operation ?? "merge")}
@@ -1752,7 +2038,8 @@
       confirmLabel={abortLabel(session?.operation ?? "merge")}
       confirmIcon="x"
       busy={busy}
-      confirmBlocked={blocked && !busy ? BUSY_REASON : null}
+      confirmBlocked={!validAbort() ? changedReason : blocked && !busy ? BUSY_REASON : null}
+      error={!validAbort() ? changedReason : errorText ?? staleText}
       onConfirm={confirmAbort}
       onCancel={() => (aborting = false)}
     />
@@ -1775,7 +2062,8 @@
       ]}
       confirmLabel="确认变基"
       busy={busy}
-      confirmBlocked={blocked && !busy ? BUSY_REASON : null}
+      error={!validRebase() ? changedReason : null}
+      confirmBlocked={!validRebase() ? changedReason : blocked && !busy ? BUSY_REASON : null}
       onConfirm={beginIntegration}
       onCancel={() => (confirmingRebase = false)}
     />
@@ -1797,13 +2085,28 @@
 
   /* 标题行：步骤条在标题之后，中止靠右，弱化成幽灵按钮（中止有确认，不需要抢眼）。 */
   .mp-head { gap: var(--space-16); }
+  .mp-head .mp-toggle-files { margin-left: calc(-1 * var(--space-8)); color: var(--fg-muted); }
+  .mp-toggle-files[aria-expanded="false"] { color: var(--accent-text); background: var(--accent-soft); }
+  .mp-body.focus-files { grid-template-columns: minmax(0, 1fr); }
+  .mp-body.focus-files .conflict-sidebar { display: none; }
+  .conflict-row { position: absolute; inset-inline: 0; }
+  .conflict-row .conflict-file { height: 100%; padding-block: var(--space-4); }
+  .conflict-row-more { position: absolute; inset: 50% var(--space-6) auto auto; margin-top: -12px; opacity: 0; pointer-events: none; }
+  .conflict-row:is(:hover, :focus-within) .conflict-row-more { opacity: 1; pointer-events: auto; }
+  .conflict-row:is(:hover, :focus-within) .conflict-file { padding-right: 36px; }
+  .conflict-row:is(:hover, :focus-within) :is(.conflict-file-progress, .chip) { display: none; }
+  .conflict-row:focus-within .conflict-file:not([aria-pressed="true"]) { background: var(--hover); }
   .mp-abort { color: var(--danger-text); }
   .mp-abort:hover:not(:disabled) { background: var(--danger-soft); }
 
   /* 冲突侧栏顶部：在合并什么、还剩多少。 */
   .mp-side-summary { display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-12) var(--space-12) var(--space-4); flex: none; min-width: 0; }
-  .mp-side-summary .merge-route { min-width: 0; flex-wrap: wrap; row-gap: var(--space-4); }
-  .mp-side-summary .merge-route-branch { max-width: 100%; }
+  .mp-route { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-4) var(--space-8); align-items: center; }
+  .mp-route-key { font-size: var(--text-xs); color: var(--fg-muted); }
+  .mp-branch { display: flex; gap: var(--space-4); align-items: center; min-width: 0; font-size: var(--text-sm); font-family: var(--mono); }
+  .mp-branch :global(.icon) { flex: none; }
+  .mp-branch.target { color: var(--info-text); }
+  .mp-branch.source { color: var(--purple); }
   .mp-side-progress { display: flex; align-items: center; gap: var(--space-6); min-width: 0; }
   .mp-side-count { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--fg-muted); font-size: var(--text-sm); }
   .mp-side-count strong { color: var(--fg); font-variant-numeric: tabular-nums; }

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { NAV_GROUPS, SECTIONS, sectionIdOf, matchSettings, type SectionId, type SettingsEntry } from "../settings-navigation";
   import { MODIFIER_LABEL } from "../brand";
   import { COMMANDS, commandById, type CommandSpec } from "../commands";
   import { BUSY_REASON } from "../ui";
   import { dependencyNote } from "../labels";
-  import { api, appVersion, pickFile } from "../api";
+  import { api, appVersion } from "../api";
+  import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import {
     defaultBinding,
@@ -23,6 +25,7 @@
     resetShortcutBinding,
     setShortcutBinding,
   } from "../shortcut-bindings.svelte";
+  import { shortcutMatcher } from "../shortcuts";
   import type {
     AutolinkRule,
     DiffAlgorithm,
@@ -34,23 +37,13 @@
     HistoryMenuMode,
     KeybindingOverrides,
     PullIntegration,
-    RemoteSshSettings,
-    SshProbe,
-    SshTarget,
-    SshTargetInput,
     TerminalPrefs,
     TerminalProfile,
     Theme,
   } from "../types";
   import { TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, clampFontSize } from "../terminal";
-  import {
-    CODE_FONT_DEFAULT,
-    CODE_FONT_MAX,
-    CODE_FONT_MIN,
-    codePrefs,
-    resetCodeFontSize,
-    stepCodeFontSize,
-  } from "../code-prefs.svelte";
+  import { CODE_FONT_DEFAULT } from "../code-prefs.svelte";
+  import CodeFontControl from "./CodeFontControl.svelte";
   import { LANGUAGE_OPTIONS } from "../syntax/languages";
   import { setSyntaxEnabled, syntaxPrefs } from "../syntax/prefs.svelte";
   import { checkForUpdates, installUpdate, isNativeRuntime, updateState } from "../update.svelte";
@@ -59,6 +52,7 @@
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import SelectMenu from "./SelectMenu.svelte";
+  import RemoteHostsSettings from "./settings/RemoteHostsSettings.svelte";
   import AutolinkSettings from "./settings/AutolinkSettings.svelte";
   import ExternalToolsSettings from "./settings/ExternalToolsSettings.svelte";
   import GitConfigSettings from "./settings/GitConfigSettings.svelte";
@@ -119,7 +113,7 @@
      * 打开时定位的分区：Git 不可用的诊断入口指向 "runtime"，更新提示入口指向
      * "update"，其余入口不传（等价于现在的首屏：外观在运行环境之上）。不改任何按钮行为。
      */
-    section?: "appearance" | "shortcuts" | "repository" | "runtime" | "update" | "terminal" | "changeRequest" | "gitConfig" | "identity" | "externalTools" | null;
+    section?: SettingsEntry | null;
     /** 关闭后焦点去处（命令面板打开时由外壳传入）。 */
     returnFocus?: HTMLElement | null;
     /** 当前活跃仓库键（本地路径或 ssh://...）；未打开仓库时为 null，Git 配置仅读写 --global。 */
@@ -232,62 +226,9 @@
     { minutes: 60, label: "60 分钟" },
   ];
 
-  let runtimeSection = $state<HTMLElement | null>(null);
-  let updateSection = $state<HTMLElement | null>(null);
-  let terminalSection = $state<HTMLElement | null>(null);
-  let changeRequestSection = $state<HTMLElement | null>(null);
-  let gitConfigSection = $state<HTMLElement | null>(null);
-  let identitySection = $state<HTMLElement | null>(null);
-  let externalToolsSection = $state<HTMLElement | null>(null);
-  let shortcutsSection = $state<HTMLElement | null>(null);
-
-  /* ---- 分区导航：左侧三组目录 + 聚焦单分区视图；搜索时跨分区聚合展示 ---- */
-
-  type SectionId =
-    | "appearance"
-    | "shortcuts"
-    | "repository"
-    | "git-config"
-    | "identity"
-    | "external-tools"
-    | "change-request"
-    | "terminal"
-    | "remote"
-    | "runtime"
-    | "update";
-  type NavGroupId = "general" | "repo" | "environment";
-  type SettingsIconName = IconName | "sliders" | "external-link";
-
-  const NAV_GROUPS: readonly { id: NavGroupId; label: string }[] = [
-    { id: "general", label: "通用" },
-    { id: "repo", label: "仓库与 Git" },
-    { id: "environment", label: "集成与环境" },
-  ];
-
-  const SECTIONS: readonly { id: SectionId; group: NavGroupId; label: string; icon: SettingsIconName; keywords: string }[] = [
-    { id: "appearance", group: "general", label: "外观", icon: "sun", keywords: "外观 主题 浅色 深色 跟随系统 语法高亮 代码 差异 字号 字体 颜色 标题栏 导航 箭头 后退 前进 实验性 新工作台 架构 多仓 标签栏 统一侧栏 宽画布 总览 theme font navigation titlebar experimental workbench tabs sidebar" },
-    { id: "shortcuts", group: "general", label: "快捷键", icon: "keyboard", keywords: "快捷键 键盘 热键 按键 绑定 录制 冲突 恢复默认 shortcut keybinding hotkey" },
-    { id: "repository", group: "repo", label: "仓库", icon: "folder", keywords: "仓库 拉取 合并 变基 分叉 分支 分组 斜杠 文件视图 标签视图 左栏 pull rebase 同步 自动获取 后台 fetch 历史右键菜单模式 右键菜单 折叠 平铺 context menu nested flat diff 算法 差异算法 myers histogram patience minimal 自动链接 autolink issue ticket 编号 外链" },
-    { id: "git-config", group: "repo", label: "Git 配置", icon: "sliders", keywords: "git config 配置 身份 作者 user.name user.email 签名 gpg ssh signingkey commit.template autocrlf pull.rebase push fetch prune rebase merge tag init.defaultBranch core.editor hooksPath 全部配置 local global system" },
-    { id: "identity", group: "repo", label: "身份档案", icon: "user", keywords: "身份 档案 作者 邮箱 user.name user.email 签名 工作 个人 规则 远程主机 路径 identity profile" },
-    { id: "external-tools", group: "repo", label: "外部工具", icon: "external-link", keywords: "外部工具 编辑器 终端 diff merge vscode cursor zed sublime winmerge meld 参数模板 探测 本地" },
-    { id: "change-request", group: "environment", label: "合并请求", icon: "merge", keywords: "合并请求 MR PR 创建 GitLab GitHub Gitea 自建 实例 地址 令牌 token 钥匙串" },
-    { id: "terminal", group: "environment", label: "终端", icon: "terminal", keywords: "终端 默认终端 shell 字号 字体 terminal" },
-    { id: "remote", group: "environment", label: "远程 SSH", icon: "cloud", keywords: "远程 SSH 主机 密钥 密码 ssh-agent 远端组件 连接" },
-    { id: "runtime", group: "environment", label: "运行环境", icon: "code", keywords: "运行环境 Git 版本 检测 路径 WebView2 安装 诊断" },
-    { id: "update", group: "environment", label: "应用更新", icon: "download", keywords: "应用更新 版本 检查更新 下载 安装 update" },
-  ];
-
   let search = $state("");
   let searchInput = $state<HTMLInputElement | null>(null);
   let scroller = $state<HTMLElement | null>(null);
-  function sectionIdOf(entry: typeof section): SectionId {
-    if (entry === "shortcuts" || entry === "repository" || entry === "runtime" || entry === "update" || entry === "terminal") return entry;
-    if (entry === "gitConfig") return "git-config";
-    if (entry === "identity") return "identity";
-    if (entry === "externalTools") return "external-tools";
-    return entry === "changeRequest" ? "change-request" : "appearance";
-  }
   let activeSection = $state<SectionId>(untrack(() => sectionIdOf(section)));
   let lastPropSection = untrack(() => section);
   $effect(() => {
@@ -299,16 +240,28 @@
     }
   });
 
-  let isSearching = $derived(search.trim().length > 0);
-  let visibleSections = $derived.by(() => {
-    const terms = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-    if (terms.length === 0) return new Set(SECTIONS.map((item) => item.id));
-    return new Set(
-      SECTIONS.filter((item) => {
-        const haystack = `${item.label} ${item.keywords}`.toLocaleLowerCase();
-        return terms.every((term) => haystack.includes(term));
-      }).map((item) => item.id),
-    );
+  const isSearching = $derived(search.trim().length > 0);
+  const matches = $derived(matchSettings(search));
+  const visibleSections = $derived(matches.sections);
+  const navCurrent = $derived(visibleSections.has(activeSection) ? activeSection : [...visibleSections][0]);
+  const sectionScroll = new Map<SectionId, number>();
+  let changingSection = false;
+  let searchComposing = false;
+  let nav = $state<HTMLElement | null>(null);
+  let previousSearch = "";
+
+  $effect.pre(() => {
+    if (search === previousSearch) return;
+    const entering = !previousSearch.trim() && search.trim();
+    previousSearch = search;
+    untrack(() => {
+      if (entering && scroller) sectionScroll.set(activeSection, scroller.scrollTop);
+      void tick().then(() => {
+        if (!scroller) return;
+        scroller.scrollTop = isSearching ? 0 : sectionScroll.get(activeSection) ?? 0;
+        if (isSearching && visibleSections.size === 1) revealMatch(navCurrent);
+      });
+    });
   });
 
   function isSectionShown(id: SectionId): boolean {
@@ -319,32 +272,99 @@
     return scroller?.querySelector<HTMLElement>(`[data-settings-section="${id}"]`) ?? null;
   }
 
-  /** 切换当前聚焦分区；搜索态下同时滚动定位到目标分区。 */
-  async function selectSection(id: SectionId) {
-    // 离开有未保存修改的分区前先问一句；选择继续编辑则留在原处（搜索态下各分区同时可见，不拦）。
-    if (!isSearching && activeSection !== id && !(await confirmLeaveSection(activeSection))) return;
-    activeSection = id;
-    await tick();
-    if (!scroller) return;
-    if (isSearching) {
-      const node = sectionNode(id);
-      if (!node) return;
-      const top = node.offsetTop - scroller.offsetTop - 12;
-      if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
-      else scroller.scrollTop = Math.max(0, top);
-      return;
+  function revealMatch(id: SectionId, focus = false) {
+    const node = sectionNode(id);
+    if (!node || node.hidden) return;
+    const row = node.querySelector<HTMLElement>("[data-setting-hit=true]");
+    const destination = row ?? node;
+    if (focus) {
+      const field = destination.querySelector<HTMLElement>(
+        'input:not(:disabled), textarea:not(:disabled), button[aria-pressed="true"]:not(:disabled)',
+      ) ?? destination.querySelector<HTMLElement>("button:not(:disabled)");
+      field?.focus({ preventScroll: true });
     }
-    if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
-    else scroller.scrollTop = 0;
+    destination.scrollIntoView?.({ block: row ? "nearest" : "start" });
+  }
+
+  async function focusDraft(id: SectionId) {
+    await tick();
+    const node = sectionNode(id);
+    if (!node || node.hidden) return;
+    const form = node.querySelector<HTMLElement>("[data-autolink-settings], [data-ssh-editor]") ?? node;
+    if (!form.contains(document.activeElement)) {
+      const field = form.querySelector<HTMLElement>(
+        'input:not(:disabled):not([type="checkbox"]):not([type="hidden"]), textarea:not(:disabled)',
+      ) ?? form.querySelector<HTMLElement>("button:not(:disabled)");
+      field?.focus();
+    }
+    form.scrollIntoView?.({ block: "nearest" });
+  }
+
+  async function selectSection(id: SectionId, focus = false) {
+    if (changingSection || !visibleSections.has(id)) return;
+    changingSection = true;
+    try {
+      if (!isSearching && activeSection !== id) {
+        if (!(await confirmLeaveSection(activeSection))) {
+          await focusDraft(activeSection);
+          return;
+        }
+        if (scroller) sectionScroll.set(activeSection, scroller.scrollTop);
+      }
+      activeSection = id;
+      await tick();
+      if (!scroller) return;
+      if (isSearching || focus) revealMatch(id, focus);
+      else scroller.scrollTop = sectionScroll.get(id) ?? 0;
+    } finally {
+      changingSection = false;
+    }
   }
 
   function clearSearch() {
     search = "";
-    if (scroller) {
-      if (typeof scroller.scrollTo === "function") scroller.scrollTo({ top: 0, behavior: "auto" });
-      else scroller.scrollTop = 0;
-    }
     searchInput?.focus();
+  }
+
+  function onNavKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.altKey || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    if (searchComposing || event.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === "Escape" && search) {
+      event.preventDefault();
+      event.stopPropagation();
+      clearSearch();
+      return;
+    }
+    const fromSearch = event.target === searchInput;
+    const items = [...visibleSections];
+    if (!items.length) return;
+    const index = items.indexOf(navCurrent);
+    if (event.key === "Enter" && fromSearch) {
+      event.preventDefault();
+      if (!event.repeat) void selectSection(navCurrent, true);
+      return;
+    }
+    if (fromSearch && (event.key === "Home" || event.key === "End")) return;
+    const next = event.key === "ArrowDown" ? (fromSearch ? 0 : Math.min(index + 1, items.length - 1))
+      : event.key === "ArrowUp" ? (fromSearch ? items.length - 1 : Math.max(0, index - 1))
+      : event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    if (changingSection) return;
+    nav?.querySelector<HTMLElement>(`[data-settings-nav="${items[next]}"]`)?.focus();
+    void selectSection(items[next]);
+  }
+
+  function findSetting(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || recordingId
+      || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f"
+      || !searchInput || searchInput.closest("[inert]")) return;
+    event.preventDefault();
+    searchInput.focus();
+    searchInput.select();
   }
 
   /* ---- 合并请求：记住的自建 GitLab 实例 ---- */
@@ -366,7 +386,7 @@
       const loaded = await api.changeRequestInstances();
       if (Array.isArray(loaded)) instances = loaded;
     } catch (error) {
-      instanceMessage = { tone: "error", text: sshErrorText(error) };
+      instanceMessage = { tone: "error", text: normalizeError(error).message };
     } finally {
       instancesLoaded = true;
     }
@@ -392,7 +412,7 @@
       instanceDraft = null;
       instanceMessage = { tone: "info", text: `已保存 ${host.toLowerCase()} 的 GitLab 实例地址。` };
     } catch (error) {
-      instanceMessage = { tone: "error", text: sshErrorText(error) };
+      instanceMessage = { tone: "error", text: normalizeError(error).message };
     } finally {
       instanceBusy = false;
     }
@@ -408,7 +428,7 @@
       if (instanceDraft?.editing === host) instanceDraft = null;
       instanceMessage = { tone: "info", text: withToken ? `已删除 ${host} 的实例配置与令牌。` : `已删除 ${host} 的实例配置；下次创建会重新识别。` };
     } catch (error) {
-      instanceMessage = { tone: "error", text: sshErrorText(error) };
+      instanceMessage = { tone: "error", text: normalizeError(error).message };
     } finally {
       instanceBusy = false;
     }
@@ -444,39 +464,10 @@
     onTerminalPrefs({ ...terminalPrefs, fontSize: clampFontSize(terminalPrefs.fontSize + delta) });
   }
 
-  /* 诊断入口要真的落到对应分区：Modal 的首焦点读 [data-autofocus]，
-     这里再补一次滚动，避免那一块在 modal 滚动区之外。 */
   $effect(() => {
-    if (
-      section !== "shortcuts" &&
-      section !== "runtime" &&
-      section !== "update" &&
-      section !== "terminal" &&
-      section !== "changeRequest" &&
-      section !== "gitConfig" &&
-      section !== "identity" &&
-      section !== "externalTools"
-    ) {
-      return;
-    }
-    const target =
-      section === "shortcuts"
-        ? shortcutsSection
-        : section === "update"
-          ? updateSection
-          : section === "terminal"
-            ? terminalSection
-            : section === "changeRequest"
-              ? changeRequestSection
-              : section === "gitConfig"
-                ? gitConfigSection
-                : section === "identity"
-                  ? identitySection
-                  : section === "externalTools"
-                  ? externalToolsSection
-                  : runtimeSection;
-    if (!target || typeof target.scrollIntoView !== "function") return;
-    target.scrollIntoView({ block: "start" });
+    if (!section || !scroller) return;
+    const id = sectionIdOf(section);
+    untrack(() => sectionNode(id)?.scrollIntoView?.({ block: "start" }));
   });
 
   let platform = $derived(navigator.platform ?? "");
@@ -622,381 +613,73 @@
   });
   const updateMb = (bytes: number) => `${(bytes / 1048576).toFixed(1)}`;
 
-  /* ---- 远程 SSH 主机簿（R3） --------------------------------------------
-     这一节自己读取并写回主机簿，外壳的设置接口不变：主机记录不是外壳状态。
-     三条不变量在这里可见：总开关缺省关闭、密码只有布尔状态、失败保留草稿。 */
-
-  type SshDraft = SshTargetInput;
-
-  let ssh = $state<RemoteSshSettings>({ enabled: false, targets: [] });
-  let sshLoaded = $state(false);
-  let sshMessage = $state<{ tone: "error" | "info"; text: string } | null>(null);
-  let sshSaving = $state(false);
-  let sshDraft = $state<SshDraft | null>(null);
-  let sshDraftPassword = $state("");
-  let sshTest = $state<{
-    requestId: string;
-    targetId: string;
-    status: "running" | "ok" | "failed";
-    text: string;
-    probe?: SshProbe;
-  } | null>(null);
-  let sshInstall = $state<{
-    targetId: string;
-    peerRevision: string;
-    version: string;
-    size: number;
-    confirmationId: string;
-    progress: number | null;
-  } | null>(null);
-
-  function sshErrorText(error: unknown): string {
-    const value = error as { message?: string } | null;
-    if (value && typeof value.message === "string" && value.message.length > 0) return value.message;
-    return "操作未完成，请检查后重试。";
-  }
-
-  function sshDraftId(): string {
-    const source = typeof crypto !== "undefined" ? crypto : undefined;
-    if (source && "randomUUID" in source) return source.randomUUID();
-    return `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  }
-
-  function replaceTarget(targets: SshTarget[], saved: SshTarget): SshTarget[] {
-    const next = targets.filter((item) => item.id !== saved.id);
-    next.push(saved);
-    return next;
-  }
-
-  async function loadSsh() {
-    // 浏览器预览与未接这一节的宿主没有原生命令：保持关闭，不把读取失败当成已启用。
-    if (typeof api.remoteSshSettings !== "function") {
-      sshLoaded = true;
-      return;
-    }
-    try {
-      const loaded = await api.remoteSshSettings();
-      // 只接受形状正确的响应：老宿主或缺这一节的 mock 返回 undefined，
-      // 不能把它当成"已启用"，也不能让界面读一个 undefined。
-      if (loaded && typeof loaded === "object" && Array.isArray(loaded.targets)) {
-        ssh = { enabled: loaded.enabled === true, targets: loaded.targets };
-      }
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    } finally {
-      sshLoaded = true;
-    }
-  }
-
-  void loadSsh();
-
-  async function toggleSsh(enabled: boolean) {
-    sshMessage = null;
-    try {
-      await api.setRemoteSshEnabled(enabled);
-      // 写回成功后才改变显示：失败时界面仍读作原来的关闭状态。
-      ssh = { ...ssh, enabled };
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  function beginCreate() {
-    sshMessage = null;
-    sshDraftPassword = "";
-    sshDraft = {
-      id: sshDraftId(),
-      displayName: "",
-      host: "",
-      port: 22,
-      user: "",
-      authMethod: "key",
-      identityFile: null,
-      sshConfig: null,
-      defaultPath: null,
-      enabled: true,
-      sharedHostId: null,
-    };
-  }
-
-  function beginEdit(target: SshTarget) {
-    sshMessage = null;
-    sshDraftPassword = "";
-    sshDraft = {
-      id: target.id,
-      displayName: target.displayName,
-      host: target.host,
-      port: target.port,
-      user: target.user,
-      authMethod: target.authMethod,
-      identityFile: target.identityFile,
-      sshConfig: target.sshConfig,
-      defaultPath: target.defaultPath,
-      enabled: target.enabled,
-      sharedHostId: target.sharedHostId,
-    };
-  }
-
-  function editDraft(patch: Partial<SshDraft>) {
-    if (!sshDraft) return;
-    sshDraft = { ...sshDraft, ...patch };
-  }
-
-  async function saveDraft() {
-    if (!sshDraft || sshSaving) return;
-    const draft = sshDraft;
-    sshSaving = true;
-    sshMessage = null;
-    try {
-      const saved = await api.saveRemoteSshTarget({ ...draft });
-      let next = replaceTarget(ssh.targets, saved);
-      // 主机配置已经落盘：先同步到界面列表，再写钥匙串密码，避免密码写入失败时已保存的主机从列表消失。
-      ssh = { ...ssh, targets: next };
-      // 密码只在用户填了内容时写入钥匙串；留空表示不改动已保存的密码。
-      if (draft.authMethod === "password" && sshDraftPassword.length > 0) {
-        await api.setRemoteSshPassword(saved.id, sshDraftPassword);
-        next = replaceTarget(next, { ...saved, hasPassword: true });
-        ssh = { ...ssh, targets: next };
-      }
-      sshDraft = null;
-      sshDraftPassword = "";
-    } catch (error) {
-      // 失败保留草稿：已填的字段还在，用户不必重填。
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    } finally {
-      sshSaving = false;
-    }
-  }
-
-  async function toggleTarget(target: SshTarget) {
-    sshMessage = null;
-    try {
-      const saved = await api.saveRemoteSshTarget({
-        id: target.id,
-        displayName: target.displayName,
-        host: target.host,
-        port: target.port,
-        user: target.user,
-        authMethod: target.authMethod,
-        identityFile: target.identityFile,
-        sshConfig: target.sshConfig,
-        defaultPath: target.defaultPath,
-        enabled: !target.enabled,
-        sharedHostId: target.sharedHostId,
-      });
-      ssh = { ...ssh, targets: replaceTarget(ssh.targets, { ...saved, hasPassword: target.hasPassword }) };
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  async function removeTarget(target: SshTarget) {
-    sshMessage = null;
-    try {
-      await api.deleteRemoteSshTarget(target.id);
-      ssh = { ...ssh, targets: ssh.targets.filter((item) => item.id !== target.id) };
-      if (sshDraft?.id === target.id) sshDraft = null;
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  async function savePasswordForDraft() {
-    if (!sshDraft || sshDraftPassword.length === 0) return;
-    sshMessage = null;
-    try {
-      await api.setRemoteSshPassword(sshDraft.id, sshDraftPassword);
-      sshDraftPassword = "";
-      ssh = {
-        ...ssh,
-        targets: ssh.targets.map((item) => (item.id === sshDraft?.id ? { ...item, hasPassword: true } : item)),
-      };
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  async function deletePasswordForDraft() {
-    if (!sshDraft) return;
-    sshMessage = null;
-    try {
-      await api.deleteRemoteSshPassword(sshDraft.id);
-      ssh = {
-        ...ssh,
-        targets: ssh.targets.map((item) => (item.id === sshDraft?.id ? { ...item, hasPassword: false } : item)),
-      };
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  async function pickIdentityFile() {
-    if (!sshDraft) return;
-    const picked = await pickFile("选择私钥文件");
-    if (picked) editDraft({ identityFile: picked });
-  }
-
-  async function pickSshConfig() {
-    if (!sshDraft) return;
-    const picked = await pickFile("选择 SSH 配置文件");
-    if (picked) editDraft({ sshConfig: picked });
-  }
-
-  async function runSshTest(target: SshTarget, peerRevision?: string) {
-    const requestId = sshDraftId();
-    sshTest = { requestId, targetId: target.id, status: "running", text: "正在测试连接…" };
-    sshInstall = null;
-    sshMessage = null;
-    try {
-      const probe = await api.testRemoteSsh(requestId, target.id);
-      // 与失败分支一致：只有仍属于当前请求的结果才更新界面。
-      // 已经被取消或被新一次测试取代的迟到成功结果直接丢弃，
-      // 不能把旧请求的"连接成功"盖在当前状态上。
-      if (sshTest?.requestId !== requestId) return;
-      sshTest = {
-        requestId,
-        targetId: target.id,
-        status: "ok",
-        text: probe.agentCompatible
-          ? `连接成功：${probe.system}/${probe.architecture}，远端组件 ${probe.agentVersion ?? ""} 可复用。`
-          : `连接成功：${probe.system}/${probe.architecture}，远端组件需要安装。`,
-        probe,
-      };
-      void peerRevision;
-    } catch (error) {
-      // 取消与失败都落在这里；提示按真实原因显示，不把"已取消"说成"失败"。
-      if (sshTest?.requestId === requestId) {
-        sshTest = { requestId, targetId: target.id, status: "failed", text: sshErrorText(error) };
-      }
-    }
-  }
-
-  async function cancelSshTest() {
-    if (!sshTest || sshTest.status !== "running") return;
-    // 取消由原生中止进程树；这里只发请求，状态等真实结果回来再改。
-    await api.cancelRemoteSsh(sshTest.requestId);
-  }
-
-  async function prepareInstall(target: SshTarget) {
-    const probe = sshTest?.targetId === target.id ? sshTest.probe : undefined;
-    if (!probe) return;
-    sshMessage = null;
-    try {
-      const outcome = await api.installRemoteSshAgent(
-        { requestId: sshDraftId(), targetId: target.id, peerRevision: probe.peerRevision },
-        () => {},
-      );
-      if (outcome.kind === "reused") {
-        sshMessage = { tone: "info", text: `远端组件 ${outcome.version ?? ""} 已可复用，未传输任何字节。` };
-        return;
-      }
-      if (outcome.kind === "install_required" && outcome.confirmationId) {
-        sshInstall = {
-          targetId: target.id,
-          peerRevision: probe.peerRevision,
-          version: outcome.version ?? "",
-          size: outcome.size ?? 0,
-          confirmationId: outcome.confirmationId,
-          progress: null,
-        };
-        return;
-      }
-      sshMessage = { tone: "error", text: "远端组件安装没有返回可核实的信息。" };
-    } catch (error) {
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  async function confirmInstall() {
-    if (!sshInstall) return;
-    const pending = sshInstall;
-    sshMessage = null;
-    try {
-      const outcome = await api.installRemoteSshAgent(
-        {
-          requestId: sshDraftId(),
-          targetId: pending.targetId,
-          peerRevision: pending.peerRevision,
-          confirmationId: pending.confirmationId,
-        },
-        (progress) => {
-          const percent =
-            progress.totalBytes > 0
-              ? Math.min(100, Math.round((progress.sentBytes / progress.totalBytes) * 100))
-              : null;
-          if (sshInstall && sshInstall.confirmationId === pending.confirmationId) {
-            sshInstall = { ...pending, progress: percent };
-          }
-        },
-      );
-      sshInstall = null;
-      sshMessage = { tone: "info", text: `已安装远端组件 ${outcome.version ?? ""}。` };
-    } catch (error) {
-      // 失败或取消都不留下"已安装"的印象，也不假装进度完成。
-      sshInstall = null;
-      sshMessage = { tone: "error", text: sshErrorText(error) };
-    }
-  }
-
-  let sshTestRunning = $derived(sshTest?.status === "running");
+  let sshPanel = $state<RemoteHostsSettings | null>(null);
 
   /* ---- Git 配置、身份档案与外部工具（R8–R11）：分区内容由独立组件渲染，这里只负责挂载与离开提示 ---- */
 
   let isRemoteRepo = $derived(Boolean(repoPath && isRemoteRepositoryKey(repoPath)));
-  let gitConfigPanel = $state<{ confirmLeave: () => Promise<boolean>; hasUnsavedChanges: () => boolean } | null>(null);
+  let gitConfigPanel = $state<GitConfigSettings | null>(null);
+  let autolinkPanel = $state<AutolinkSettings | null>(null);
+  let externalPanel = $state<ExternalToolsSettings | null>(null);
   let gitConfigDirty = $state(0);
   let externalDirty = $state(false);
-  /** 外部工具有未保存修改时离开分区或关闭设置的确认：resolve(true) 表示放弃修改继续离开。 */
-  let externalLeave = $state<{ resolve: (leave: boolean) => void } | null>(null);
-  /** 外部工具组件的重挂载键：放弃修改时按已保存配置重建草稿。 */
+  const savingSettings = $derived(Boolean(
+    gitConfigPanel?.savingChanges() || autolinkPanel?.savingChanges()
+    || externalPanel?.savingChanges() || sshPanel?.savingChanges(),
+  ));
+
+  type DraftSection = "external-tools" | "repository";
+  let leavePrompt = $state<{ id: DraftSection; resolve: (leave: boolean) => void } | null>(null);
   let externalEpoch = $state(0);
+  let autolinkEpoch = $state(0);
 
-  function confirmExternalLeave(): Promise<boolean> {
-    if (!externalDirty) return Promise.resolve(true);
-    externalLeave?.resolve(false);
-    return new Promise((resolve) => {
-      externalLeave = { resolve };
-    });
-  }
-
-  function settleExternalLeave(leave: boolean): void {
-    const prompt = externalLeave;
-    externalLeave = null;
-    if (leave) {
+  function settleLeave(leave: boolean): void {
+    const prompt = leavePrompt;
+    leavePrompt = null;
+    if (leave && prompt?.id === "external-tools") {
       externalDirty = false;
       externalEpoch += 1;
+    }
+    if (leave && prompt?.id === "repository") {
+      autolinksDirty = false;
+      autolinkEpoch += 1;
     }
     prompt?.resolve(leave);
   }
 
-  /** 离开某个分区前的未保存提示；返回 false 表示留在原分区。 */
+  function dirtySection(id: SectionId): boolean {
+    if (id === "git-config") return gitConfigDirty > 0 || Boolean(gitConfigPanel?.hasUnsavedChanges());
+    if (id === "external-tools") return externalDirty;
+    if (id === "repository") return autolinksDirty;
+    return id === "remote" && Boolean(sshPanel?.dirty());
+  }
+
   async function confirmLeaveSection(id: SectionId): Promise<boolean> {
-    if (id === "git-config" && gitConfigPanel?.hasUnsavedChanges()) return gitConfigPanel.confirmLeave();
-    if (id === "external-tools" && externalDirty) return confirmExternalLeave();
+    if (!dirtySection(id)) return true;
+    if (savingSettings || leavePrompt) return false;
+    if (id === "git-config" && gitConfigPanel) return gitConfigPanel.confirmLeave();
+    if (id === "remote" && sshPanel) return sshPanel.confirmLeave();
+    if (id === "repository" || id === "external-tools") {
+      return new Promise((resolve) => { leavePrompt = { id, resolve }; });
+    }
     return true;
   }
 
-  /**
-   * 关闭设置：Git 配置或外部工具还有未保存修改时，先切到那个分区就地询问；
-   * 选择继续编辑则不关闭（Esc、右上角关闭与外壳的关闭入口都走这里）。
-   */
-  let closing = false;
-  async function requestClose(): Promise<void> {
-    if (closing) return;
-    closing = true;
-    try {
-      for (const id of ["git-config", "external-tools"] as const) {
-        const dirty = id === "git-config" ? Boolean(gitConfigPanel?.hasUnsavedChanges()) : externalDirty;
-        if (!dirty) continue;
-        search = "";
-        activeSection = id;
-        await tick();
-        if (!(await confirmLeaveSection(id))) return;
+  /** 聚合搜索可同时修改多个分区。按当前分区优先逐个核对，留在设置时继续显示原草稿。 */
+  async function confirmClose(): Promise<boolean> {
+    if (savingSettings) return false;
+    for (const id of new Set([activeSection, ...SECTIONS.map((item) => item.id)])) {
+      if (!dirtySection(id)) continue;
+      search = "";
+      activeSection = id;
+      await tick();
+      if (!(await confirmLeaveSection(id))) {
+        await focusDraft(id);
+        return false;
       }
-      onClose();
-    } finally {
-      closing = false;
+      await tick();
     }
+    return true;
   }
 
   /** 外壳把「默认终端」「认证方式」等原生下拉换成 SelectMenu 后的选项。 */
@@ -1004,11 +687,6 @@
     { value: "", label: `自动${terminalProfiles[0] ? `（${terminalProfiles[0].label}）` : ""}` },
     ...terminalProfiles.map((profile) => ({ value: profile.id, label: profile.label, detail: profile.path })),
   ]);
-  const SSH_AUTH_OPTIONS = [
-    { value: "key", label: "密钥" },
-    { value: "agent", label: "ssh-agent" },
-    { value: "password", label: "密码" },
-  ];
   /* ---- 全局快捷键自定义（R7：搜索、按键录制、IME 隔离、冲突替换与本机持久化） ---- */
 
   let shortcutQuery = $state("");
@@ -1022,26 +700,14 @@
   let anyCustomShortcuts = $derived(hasAnyCustomBindings());
 
   let filteredShortcutGroups = $derived.by(() => {
-    const terms = shortcutQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const matchesQuery = shortcutMatcher(shortcutQuery);
     const order: string[] = [];
     const grouped = new Map<string, CommandSpec[]>();
     for (const command of COMMANDS) {
-      if (terms.length > 0) {
-        const currentLabel = formatShortcutLabel(effectiveBinding(command.id), modifierLabel) ?? "";
-        const defLabel = formatShortcutLabel(defaultBinding(command.id), modifierLabel) ?? "";
-        const haystack = [
-          command.group,
-          command.title,
-          command.hint,
-          command.keywords ?? "",
-          command.id,
-          currentLabel,
-          defLabel,
-        ]
-          .join(" ")
-          .toLocaleLowerCase();
-        if (!terms.every((term) => haystack.includes(term))) continue;
-      }
+      if (shortcutQuery.trim() && !matchesQuery(
+        [command.group, command.title, command.hint, command.keywords, command.id].join(" "),
+        [effectiveBinding(command.id), defaultBinding(command.id)].map((value) => formatShortcutTokens(value, modifierLabel)),
+      )) continue;
       if (!grouped.has(command.group)) {
         order.push(command.group);
         grouped.set(command.group, []);
@@ -1078,7 +744,7 @@
       shortcutsMessage = { tone: "info", text: successText };
     } catch (error) {
       loadShortcutOverrides(previous);
-      shortcutsMessage = { tone: "error", text: sshErrorText(error) };
+      shortcutsMessage = { tone: "error", text: normalizeError(error).message };
     } finally {
       shortcutsSaving = false;
     }
@@ -1189,6 +855,8 @@
 
 </script>
 
+<svelte:window onkeydown={findSetting} />
+
 {#snippet sectionHead(id: SectionId, description: string)}
   {@const meta = SECTIONS.find((item) => item.id === id)!}
   <div class="settings-section-head">
@@ -1206,7 +874,10 @@
   icon="settings"
   task="settings"
   {returnFocus}
-  onClose={() => void requestClose()}
+  locked={savingSettings}
+  lockedAction="保存设置"
+  beforeClose={confirmClose}
+  {onClose}
 >
   <div class="st-shell">
     <aside class="st-nav">
@@ -1220,12 +891,12 @@
           spellcheck="false"
           bind:this={searchInput}
           bind:value={search}
-          onkeydown={(event) => {
-            if (event.key === "Escape" && search) {
-              event.stopPropagation();
-              clearSearch();
-            }
-          }}
+          data-autofocus={!section ? "" : undefined}
+          oncompositionstart={() => (searchComposing = true)}
+          oncompositionend={() => (searchComposing = false)}
+          onblur={() => (searchComposing = false)}
+          title={`搜索设置（${formatShortcutLabel("Mod+F", modifierLabel)}），按回车定位设置`}
+          onkeydown={onNavKey}
         />
         {#if search}
           <button
@@ -1240,7 +911,7 @@
           </button>
         {/if}
       </div>
-      <nav class="st-nav-list" aria-label="设置分区">
+      <nav class="st-nav-list" bind:this={nav} aria-label="设置分区">
         {#each NAV_GROUPS as group (group.id)}
           {@const groupItems = SECTIONS.filter((item) => item.group === group.id && visibleSections.has(item.id))}
           {#if groupItems.length > 0}
@@ -1250,10 +921,12 @@
                 <button
                   type="button"
                   class="st-nav-item"
-                  aria-current={activeSection === item.id ? "true" : undefined}
+                  aria-current={navCurrent === item.id ? "true" : undefined}
+                  tabindex={navCurrent === item.id ? 0 : -1}
+                  onkeydown={onNavKey}
                   data-settings-nav={item.id}
-                  title={item.label}
-                  onclick={() => void selectSection(item.id)}
+                  title={dirtySection(item.id) ? item.label + " · 有未保存的修改" : item.label}
+                  onclick={(event) => void selectSection(item.id, event.detail === 0 && document.activeElement === event.currentTarget)}
                 >
                   <span class="st-nav-icon"><Icon name={item.icon} size={14} /></span>
                   <span class="st-nav-label">{item.label}</span>
@@ -1261,10 +934,10 @@
                     <span class="st-nav-dot" aria-hidden="true"></span>
                   {:else if item.id === "runtime" && (gitStatus.tone === "danger" || gitStatus.tone === "warn")}
                     <span class={`st-nav-dot ${gitStatus.tone}`} aria-hidden="true"></span>
-                  {:else if item.id === "remote" && ssh.enabled}
-                    <span class="st-nav-meta" aria-hidden="true">开</span>
-                  {:else if (item.id === "git-config" && gitConfigDirty > 0) || (item.id === "external-tools" && externalDirty) || (item.id === "repository" && autolinksDirty)}
+                  {:else if dirtySection(item.id)}
                     <span class="st-nav-dot warn" aria-hidden="true" data-settings-nav-dirty></span>
+                  {:else if item.id === "remote" && sshPanel?.enabled()}
+                    <span class="st-nav-meta" aria-hidden="true">开</span>
                   {:else if item.id === "shortcuts" && anyCustomShortcuts}
                     <span class="st-nav-dot" aria-hidden="true"></span>
                   {/if}
@@ -1274,7 +947,7 @@
           {/if}
         {/each}
         {#if visibleSections.size === 0}
-          <p class="st-nav-empty">没有匹配「{search.trim()}」的设置</p>
+          <p class="st-nav-empty">没有匹配的设置</p>
         {/if}
       </nav>
       <div class="st-nav-foot">
@@ -1285,7 +958,7 @@
     <div class="st-content" bind:this={scroller}>
       {#if isSearching && visibleSections.size > 0}
         <div class="st-search-banner" role="status" data-settings-search-banner>
-          <span>搜索「<strong>{search.trim()}</strong>」· 匹配 {visibleSections.size} 个分区</span>
+          <span>匹配 {visibleSections.size} 个分区<span class="st-search-tip"> · 按 ↑ ↓ 切换，回车定位</span></span>
           <button type="button" class="btn btn-ghost btn-sm" data-settings-clear onclick={clearSearch}>清空搜索</button>
         </div>
       {/if}
@@ -1293,16 +966,16 @@
       <section class="settings-section" data-settings-section="appearance" hidden={!isSectionShown("appearance")} aria-labelledby="settings-appearance-title">
         {@render sectionHead("appearance", "主题、代码显示与实验性工作台架构。")}
         <div class="settings-group">
-          <div class="settings-row">
-            <span class="settings-label">主题<small>跟随系统时随系统的浅色/深色切换</small></span>
+          <div data-setting-hit={matches.rows.has("theme")} class="settings-row">
+            <span class="settings-label">主题<small>可随系统自动切换浅色和深色外观</small></span>
             <div class="segmented st-theme" role="group" aria-label="外观">
-              {#each THEMES as option, index (option.id)}
+              {#each THEMES as option (option.id)}
                 <button
                   type="button"
                   aria-pressed={theme === option.id}
                   title={disabled ? BUSY_REASON : undefined}
                   disabled={disabled}
-                  data-autofocus={index === 0 && (!section || section === "appearance") ? "" : undefined}
+                  data-autofocus={option.id === theme && section === "appearance" ? "" : undefined}
                   onclick={() => onTheme(option.id)}
                 >
                   <Icon name={option.icon} size={13} />{option.label}
@@ -1310,7 +983,7 @@
               {/each}
             </div>
           </div>
-          <label class="settings-row switch">
+          <label data-setting-hit={matches.rows.has("syntax")} class="settings-row switch">
             <span class="settings-label">代码语法高亮<small>支持 {LANGUAGE_OPTIONS.length} 种语言，可在差异工具条上按文件类型改用别的语言</small></span>
             <input
               type="checkbox"
@@ -1318,8 +991,8 @@
               onchange={(event) => setSyntaxEnabled((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
-          <label class="settings-row switch">
-            <span class="settings-label">显示标题栏导航箭头<small>在顶部标题栏显示后退与前进按钮；关闭后仍可使用快捷键、鼠标侧键或命令面板导航</small></span>
+          <label data-setting-hit={matches.rows.has("navigation")} class="settings-row switch">
+            <span class="settings-label">显示标题栏导航箭头<small>隐藏按钮后仍可用快捷键、鼠标侧键或命令面板导航</small></span>
             <input
               type="checkbox"
               data-settings-titlebar-navigation
@@ -1327,47 +1000,18 @@
               onchange={(event) => onTitlebarNavigation((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("font")} class="settings-row">
             <span class="settings-label">代码与差异字号<small>统一作用于差异、只读文件预览、编辑器与逐行追溯（默认 {CODE_FONT_DEFAULT} px）</small></span>
-            <div class="settings-stepper" role="group" aria-label="代码与差异字号" data-settings-code-font>
-              <button
-                type="button"
-                class="icon-btn sm"
-                aria-label="减小代码字号"
-                title={codePrefs.fontSize <= CODE_FONT_MIN ? "已是最小字号" : "减小字号"}
-                disabled={codePrefs.fontSize <= CODE_FONT_MIN}
-                onclick={() => stepCodeFontSize(-1)}
-              >
-                <Icon name="minus" size={12} />
-              </button>
-              <output aria-live="polite">{codePrefs.fontSize} px</output>
-              <button
-                type="button"
-                class="icon-btn sm"
-                aria-label="增大代码字号"
-                title={codePrefs.fontSize >= CODE_FONT_MAX ? "已是最大字号" : "增大字号"}
-                disabled={codePrefs.fontSize >= CODE_FONT_MAX}
-                onclick={() => stepCodeFontSize(1)}
-              >
-                <Icon name="plus" size={12} />
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                title={codePrefs.fontSize === CODE_FONT_DEFAULT ? `当前已是默认字号（${CODE_FONT_DEFAULT} px）` : `恢复默认字号（${CODE_FONT_DEFAULT} px）`}
-                disabled={codePrefs.fontSize === CODE_FONT_DEFAULT}
-                onclick={() => resetCodeFontSize()}
-              >
-                恢复默认
-              </button>
-            </div>
+            <CodeFontControl />
           </div>
         </div>
 
         <div class="settings-subhead">
           <div>
             <h3>实验性功能</h3>
-            <p>默认保持经典单仓工作台架构；开启后即时切换并完整保留当前仓库、提交草稿、审阅进度与活跃终端，可随时无损切回。</p>
+            <p>{experimentalWorkbench
+              ? "切回经典布局前，会检查其他标签里未保存的文件编辑。"
+              : "切换后立即生效，保留当前仓库、提交草稿和终端会话。"}</p>
           </div>
           <span class={`chip ${experimentalWorkbench ? "branch" : "skip"}`} data-experimental-workbench-state>
             {experimentalWorkbench ? "已开启" : "默认关闭"}
@@ -1376,16 +1020,18 @@
         <div
           class="settings-group st-experimental-group"
           class:enabled={experimentalWorkbench}
+          data-setting-hit={section === "workbench" && !isSearching || matches.rows.has("workbench")}
           data-settings-experimental-workbench
         >
           <label class="settings-row switch">
             <span class="settings-label">
-              实验性新工作台架构
-              <small>启用多仓库标签栏、统一可折叠 Git 侧栏导航、提交历史宽画布图谱与工作台级多仓总览。</small>
+              多仓工作台
+              <small>用多仓库标签栏切换仓库，在总览中批量同步。单仓提供 Git 侧栏和历史宽画布图谱。</small>
             </span>
             <input
               type="checkbox"
               data-settings-experimental-workbench-toggle
+              data-autofocus={section === "workbench" ? "" : undefined}
               aria-label="实验性新工作台架构"
               checked={experimentalWorkbench}
               disabled={Boolean(workbenchBlockedReason)}
@@ -1413,8 +1059,6 @@
         hidden={!isSectionShown("shortcuts")}
         aria-labelledby="settings-shortcuts-title"
         tabindex="-1"
-        data-autofocus={section === "shortcuts" ? "" : undefined}
-        bind:this={shortcutsSection}
       >
         {@render sectionHead("shortcuts", "自定义全局快捷键，立即生效并保存在本机；焦点在输入框或终端内时不会误触发。")}
         <div class="settings-group st-shortcuts-group">
@@ -1424,11 +1068,13 @@
               <input
                 type="search"
                 aria-label="搜索快捷键命令"
+                data-autofocus={section === "shortcuts" ? "" : undefined}
                 placeholder="搜索命令名称、分组或键位（如 拉取、历史、Alt）"
                 autocomplete="off"
                 spellcheck="false"
                 bind:value={shortcutQuery}
                 onkeydown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === "Escape" && shortcutQuery) {
                     event.preventDefault();
                     event.stopPropagation();
@@ -1655,7 +1301,7 @@
       <section class="settings-section" data-settings-section="repository" hidden={!isSectionShown("repository")} aria-labelledby="settings-repository-title">
         {@render sectionHead("repository", "拉取方式与左栏的显示。")}
         <div class="settings-group">
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("pull")} class="settings-row">
             <span class="settings-label">分叉时的拉取<small>本地与远程各有新提交时，用合并还是变基来整合</small></span>
             <div class="segmented" role="group" aria-label="分叉时的拉取">
               {#each PULLS as option (option.id)}
@@ -1665,7 +1311,7 @@
               {/each}
             </div>
           </div>
-          <label class="settings-row switch">
+          <label data-setting-hit={matches.rows.has("branches")} class="settings-row switch">
             <span class="settings-label">按斜杠分组分支<small>feature/login 归到 feature 组下，可逐组折叠</small></span>
             <input
               type="checkbox"
@@ -1675,16 +1321,16 @@
               onchange={(event) => onBranchGroups((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
-          <label class="settings-row switch">
-            <span class="settings-label">显示文件视图<small>关闭后左栏只保留改动与历史</small></span>
+          <label data-setting-hit={matches.rows.has("files")} class="settings-row switch">
+            <span class="settings-label">显示文件视图<small>浏览仓库目录，按文件路径或内容搜索</small></span>
             <input
               type="checkbox"
               checked={filesView}
               onchange={(event) => onFilesView((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
-          <label class="settings-row switch">
-            <span class="settings-label">显示标签视图<small>在左栏「文件」右侧增加「标签」，直接列出全部标签</small></span>
+          <label data-setting-hit={matches.rows.has("tags")} class="settings-row switch">
+            <span class="settings-label">显示标签视图<small>查看全部标签，创建、比较或推送标签</small></span>
             <input
               type="checkbox"
               data-settings-tags-view
@@ -1692,7 +1338,7 @@
               onchange={(event) => onTagsView((event.currentTarget as HTMLInputElement).checked)}
             />
           </label>
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("history")} class="settings-row">
             <span class="settings-label">历史右键菜单模式<small>提交历史单条提交的右键菜单采用折叠子菜单，还是按功能区平铺展开</small></span>
             <div class="segmented" role="group" aria-label="历史右键菜单模式">
               {#each HISTORY_MENU_MODES as option (option.id)}
@@ -1707,7 +1353,7 @@
               {/each}
             </div>
           </div>
-          <div class="settings-row" data-settings-diff-algorithm>
+          <div data-setting-hit={matches.rows.has("diff")} class="settings-row" data-settings-diff-algorithm>
             <span class="settings-label">Diff 算法<small>{diffAlgorithmDetail}</small></span>
             <SelectMenu
               label="Diff 算法"
@@ -1726,7 +1372,7 @@
           </div>
         </div>
         <div class="settings-group" data-settings-group="sync">
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("fetch")} class="settings-row">
             <span class="settings-label">后台自动获取<small>失焦时暂停，回到窗口时如已超过间隔会立即补一次</small></span>
             <div class="segmented" role="group" aria-label="后台自动获取">
               {#each AUTO_FETCHES as option (option.minutes)}
@@ -1744,14 +1390,19 @@
             <p>为当前仓库配置 Issue / Ticket 编号自动链接规则，仅保存在本机应用状态中，不修改仓库配置。</p>
           </div>
         </div>
-        <AutolinkSettings
-          {repoPath}
-          rules={autolinkRules}
-          {remoteUrls}
-          onSave={onAutolinkRules}
-          {disabled}
-          onDirtyChange={(dirty) => (autolinksDirty = dirty)}
-        />
+        <div data-setting-hit={matches.rows.has("links")}>
+          {#key autolinkEpoch}
+            <AutolinkSettings
+              bind:this={autolinkPanel}
+              {repoPath}
+              rules={autolinkRules}
+              {remoteUrls}
+              onSave={onAutolinkRules}
+              {disabled}
+              onDirtyChange={(dirty) => (autolinksDirty = dirty)}
+            />
+          {/key}
+        </div>
       </section>
 
       <section
@@ -1761,7 +1412,6 @@
         aria-labelledby="settings-git-config-title"
         tabindex="-1"
         data-autofocus={section === "gitConfig" ? "" : undefined}
-        bind:this={gitConfigSection}
       >
         {@render sectionHead("git-config", "按分组管理常用 Git 配置：显示生效值、作用域与来源文件，修改后统一保存。")}
         <GitConfigSettings
@@ -1782,7 +1432,6 @@
         aria-labelledby="settings-identity-title"
         tabindex="-1"
         data-autofocus={section === "identity" ? "" : undefined}
-        bind:this={identitySection}
       >
         {@render sectionHead("identity", "保存常用的提交身份，按远程主机或路径匹配仓库；打开仓库时只提示，不会自动写入。")}
         <IdentityProfiles
@@ -1803,11 +1452,11 @@
         aria-labelledby="settings-external-tools-title"
         tabindex="-1"
         data-autofocus={section === "externalTools" ? "" : undefined}
-        bind:this={externalToolsSection}
       >
         {@render sectionHead("external-tools", "按类别管理本机外部编辑器、终端与对比 / 合并工具，可设全局默认与本仓库默认。")}
         {#key externalEpoch}
           <ExternalToolsSettings
+            bind:this={externalPanel}
             config={externalTools}
             onSaved={(config) => onExternalTools?.(config)}
             remote={isRemoteRepo}
@@ -1816,19 +1465,6 @@
             onDirtyChange={(dirty) => (externalDirty = dirty)}
           />
         {/key}
-        {#if externalLeave}
-          <ConfirmDialog
-            title="外部工具还有未保存的修改"
-            titleId="settings-external-leave-title"
-            icon="alert"
-            tone="warning"
-            message="离开后这些修改不会保存。"
-            confirmLabel="放弃修改"
-            cancelLabel="继续编辑"
-            onConfirm={() => settleExternalLeave(true)}
-            onCancel={() => settleExternalLeave(false)}
-          />
-        {/if}
       </section>
 
       <section
@@ -1838,7 +1474,6 @@
         aria-labelledby="settings-change-request-title"
         tabindex="-1"
         data-autofocus={section === "changeRequest" ? "" : undefined}
-        bind:this={changeRequestSection}
       >
         {@render sectionHead("change-request", "在当前分支发起 MR / PR，管理自建 GitLab 实例。令牌只保存在系统钥匙串。")}
         <div class="settings-group">
@@ -1991,11 +1626,10 @@
         aria-labelledby="settings-terminal-title"
         tabindex="-1"
         data-autofocus={section === "terminal" ? "" : undefined}
-        bind:this={terminalSection}
       >
         {@render sectionHead("terminal", "底部终端的默认类型与字号。")}
         <div class="settings-group">
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("profile")} class="settings-row">
             <span class="settings-label">
               默认终端<small>新建终端时使用；底部终端的「▾」菜单里仍可临时选择其他类型</small>
               {#if terminalSelected}
@@ -2014,7 +1648,7 @@
           {#if terminalProfileMissing}
             <p class="settings-note" role="status">之前选择的终端在本机已不可用，新建终端会使用平台默认。</p>
           {/if}
-          <div class="settings-row">
+          <div data-setting-hit={matches.rows.has("terminalFont")} class="settings-row">
             <span class="settings-label">字号<small>终端里也可以用 Ctrl/⌘ 加 = 、- 、0 缩放与还原</small></span>
             <div class="settings-stepper" role="group" aria-label="终端字号">
               <button
@@ -2049,335 +1683,7 @@
         hidden={!isSectionShown("remote")}
         aria-labelledby="settings-remote-title"
       >
-        <div class="settings-section-head">
-          <span class="settings-section-icon" aria-hidden="true"><Icon name="cloud" size={15} /></span>
-          <div class="settings-section-titles">
-            <h2 id="settings-remote-title">远程 SSH</h2>
-            <p>通过 SSH 打开远端主机上的仓库。密码只保存在系统钥匙串。</p>
-          </div>
-          {#if ssh.enabled}
-            <span class="chip ok">已开启</span>
-          {:else}
-            <span class="chip skip">已关闭</span>
-          {/if}
-        </div>
-        <div class="settings-group">
-          <label class="settings-row switch">
-            <span class="settings-label">
-              启用远程 SSH
-              <small>关闭时不建立任何新的 SSH 连接；已保存的主机与密码仍保留，活动会话不受影响</small>
-            </span>
-            <input
-              type="checkbox"
-              checked={ssh.enabled}
-              aria-label="启用远程 SSH"
-              title={disabled || !sshLoaded ? BUSY_REASON : "关闭后不建立新的 SSH 连接，主机与密码保留"}
-              disabled={disabled || !sshLoaded}
-              onchange={(event) => {
-                const input = event.currentTarget as HTMLInputElement;
-                // 复选框会先变成用户点的状态；写回成功后由 checked 的新值更新。
-                input.checked = ssh.enabled;
-                void toggleSsh(!ssh.enabled);
-              }}
-            />
-          </label>
-        </div>
-
-        <div class="settings-subhead">
-          <div>
-            <h3>主机簿</h3>
-            <p>逐台启停，并单独测试连接与远端组件。</p>
-          </div>
-          {#if !sshDraft}
-            <button type="button" class="btn btn-secondary btn-sm" onclick={beginCreate}>
-              <Icon name="plus" size={13} />添加主机
-            </button>
-          {/if}
-        </div>
-
-        {#if sshMessage}
-          <p
-            class={`settings-inline-note ${sshMessage.tone}`}
-            role={sshMessage.tone === "error" ? "alert" : "status"}
-            data-ssh-message={sshMessage.tone}
-          >
-            {sshMessage.text}
-          </p>
-        {/if}
-
-        {#if ssh.targets.length === 0 && !sshDraft}
-          <div class="settings-empty">
-            <Icon name="cloud" size={16} />
-            <span>主机簿还是空的。添加主机后可以逐台启停，并单独测试连接与远端组件。</span>
-          </div>
-        {/if}
-
-        {#if ssh.targets.length > 0}
-          <ul class="settings-list" aria-label="SSH 主机">
-            {#each ssh.targets as target (target.id)}
-              <li class="settings-list-item ssh" data-ssh-target={target.id} class:off={!target.enabled}>
-                <div class="settings-list-main">
-                  <span class="settings-list-icon"><Icon name="terminal" size={14} /></span>
-                  <span class="settings-list-text">
-                    <strong>{target.displayName}</strong>
-                    <code>{target.user}@{target.host}:{target.port}{target.defaultPath ? ` · ${target.defaultPath}` : ""}</code>
-                    <span class="chip-row">
-                      <span class="chip">
-                        {target.authMethod === "password"
-                          ? "密码认证"
-                          : target.authMethod === "agent"
-                            ? "ssh-agent"
-                            : "密钥认证"}
-                      </span>
-                      <span class={`chip ${target.hasPassword ? "ok" : "skip"}`}>
-                        {target.hasPassword ? "已保存密码" : "未保存密码"}
-                      </span>
-                      <span class={`chip ${target.enabled ? "ok" : "skip"}`}>
-                        {target.enabled ? "已启用" : "已停用"}
-                      </span>
-                    </span>
-                  </span>
-                  <span class="settings-list-actions wrap">
-                    <button
-                      type="button"
-                      class="btn btn-secondary btn-sm"
-                      disabled={!ssh.enabled || !target.enabled || sshTestRunning}
-                      title={!ssh.enabled ? "远程 SSH 已关闭" : !target.enabled ? "这台主机已停用" : sshTestRunning ? "正在测试另一台主机" : undefined}
-                      onclick={() => void runSshTest(target)}
-                    >
-                      测试连接
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm" onclick={() => beginEdit(target)}>
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      aria-pressed={target.enabled}
-                      onclick={() => void toggleTarget(target)}
-                    >
-                      {target.enabled ? "停用" : "启用"}
-                    </button>
-                    <button type="button" class="btn btn-ghost btn-sm st-danger-text" onclick={() => void removeTarget(target)}>
-                      删除
-                    </button>
-                  </span>
-                </div>
-                {#if sshTest && sshTest.targetId === target.id}
-                  <div class={`settings-list-detail ${sshTest.status}`}>
-                    <p
-                      role={sshTest.status === "failed" ? "alert" : "status"}
-                      data-ssh-test={sshTest.status}
-                    >
-                      {#if sshTest.status === "running"}<span class="spinner"></span>{:else if sshTest.status === "ok"}<Icon name="check-circle" size={13} />{:else}<Icon name="alert-circle" size={13} />{/if}
-                      {sshTest.text}
-                    </p>
-                    {#if sshTest.status === "running"}
-                      <button type="button" class="btn btn-ghost btn-sm" onclick={() => void cancelSshTest()}>
-                        取消测试
-                      </button>
-                    {/if}
-                    {#if sshTest.status === "ok" && sshTest.probe && !sshTest.probe.agentCompatible}
-                      <button
-                        type="button"
-                        class="btn btn-primary btn-sm"
-                        onclick={() => void prepareInstall(target)}
-                      >
-                        安装远端组件
-                      </button>
-                    {/if}
-                  </div>
-                {/if}
-                {#if sshInstall && sshInstall.targetId === target.id}
-                  <div class="settings-list-detail">
-                    <p role="status">
-                      将向该主机安装 Twiglane 远端组件 {sshInstall.version}（{sshInstall.size} 字节）。安装会先写入临时文件并核对摘要，通过后才原子替换。
-                    </p>
-                    {#if sshInstall.progress !== null}
-                      <div class="update-progress-row">
-                        <div
-                          class="update-progress"
-                          role="progressbar"
-                          aria-label="远端组件传输进度"
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={sshInstall.progress}
-                        >
-                          <div style={`width: ${sshInstall.progress}%;`}></div>
-                        </div>
-                        <small>{sshInstall.progress}%</small>
-                      </div>
-                    {/if}
-                    <div class="settings-actions">
-                      <button type="button" class="btn btn-primary btn-sm" onclick={() => void confirmInstall()}>
-                        确认安装
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        onclick={() => {
-                          sshInstall = null;
-                        }}
-                      >
-                        取消安装
-                      </button>
-                    </div>
-                  </div>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
-
-        {#if sshDraft}
-          <div class="settings-group settings-editor" data-ssh-editor>
-            <div class="settings-row">
-              <span class="settings-label">显示名<small>只用于界面；改名不改变连接身份</small></span>
-              <input
-                class="input"
-                aria-label="显示名"
-                value={sshDraft.displayName}
-                oninput={(event) => editDraft({ displayName: (event.currentTarget as HTMLInputElement).value })}
-              />
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">主机<small>主机地址或 SSH 配置中的别名</small></span>
-              <input
-                class="input"
-                aria-label="主机"
-                value={sshDraft.host}
-                oninput={(event) => editDraft({ host: (event.currentTarget as HTMLInputElement).value })}
-              />
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">端口</span>
-              <input
-                class="input st-short"
-                aria-label="端口"
-                inputmode="numeric"
-                value={String(sshDraft.port)}
-                oninput={(event) => {
-                  const parsed = Number.parseInt((event.currentTarget as HTMLInputElement).value, 10);
-                  editDraft({ port: Number.isFinite(parsed) ? parsed : 0 });
-                }}
-              />
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">用户名</span>
-              <input
-                class="input"
-                aria-label="用户名"
-                value={sshDraft.user}
-                oninput={(event) => editDraft({ user: (event.currentTarget as HTMLInputElement).value })}
-              />
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">
-                认证方式<small>推荐密钥或 ssh-agent；密码仅保存在系统钥匙串</small>
-              </span>
-              <SelectMenu
-                label="认证方式"
-                width={220}
-                value={sshDraft.authMethod}
-                options={SSH_AUTH_OPTIONS}
-                onChange={(value) => editDraft({ authMethod: value as SshDraft["authMethod"] })}
-              />
-            </div>
-            {#if sshDraft.authMethod === "key"}
-              <div class="settings-row">
-                <span class="settings-label">私钥文件<small>{sshDraft.identityFile ?? "可选；留空时使用 ssh-agent 或默认身份文件"}</small></span>
-                <div class="settings-actions">
-                  <button type="button" class="btn btn-secondary btn-sm" onclick={() => void pickIdentityFile()}>
-                    选择私钥
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    onclick={() => editDraft({ identityFile: null })}
-                  >
-                    清除
-                  </button>
-                </div>
-              </div>
-              {#if sshDraft.identityFile}
-                <p class="settings-note sr-only" data-ssh-identity>{sshDraft.identityFile}</p>
-              {/if}
-            {/if}
-            {#if sshDraft.authMethod === "password"}
-              <div class="settings-row">
-                <span class="settings-label">
-                  SSH 密码<small>仅保存在系统钥匙串，不会写入配置文件</small>
-                </span>
-                <input
-                  class="input"
-                  type="password"
-                  aria-label="SSH 密码"
-                  value={sshDraftPassword}
-                  oninput={(event) => (sshDraftPassword = (event.currentTarget as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="settings-actions end">
-                <button type="button" class="btn btn-ghost btn-sm" onclick={() => void deletePasswordForDraft()}>
-                  删除已保存密码
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  title={sshDraftPassword.length === 0 ? "先填写要保存的密码" : "保存到系统钥匙串"}
-                  disabled={sshDraftPassword.length === 0}
-                  onclick={() => void savePasswordForDraft()}
-                >
-                  保存密码
-                </button>
-              </div>
-            {/if}
-            <div class="settings-row">
-              <span class="settings-label">SSH 配置文件<small>{sshDraft.sshConfig ?? "可选；指定后只用该文件解析有效配置"}</small></span>
-              <div class="settings-actions">
-                <button type="button" class="btn btn-secondary btn-sm" onclick={() => void pickSshConfig()}>
-                  选择配置
-                </button>
-                <button type="button" class="btn btn-ghost btn-sm" onclick={() => editDraft({ sshConfig: null })}>
-                  清除
-                </button>
-              </div>
-            </div>
-            {#if sshDraft.sshConfig}
-              <p class="settings-note sr-only" data-ssh-config>{sshDraft.sshConfig}</p>
-            {/if}
-            <div class="settings-row">
-              <label class="settings-label" for="ssh-default-path">默认目录<small>远端仓库的默认绝对路径</small></label>
-              <input
-                id="ssh-default-path"
-                class="input"
-                value={sshDraft.defaultPath ?? ""}
-                placeholder="/srv/repo 或 C:/repo"
-                oninput={(event) => editDraft({ defaultPath: event.currentTarget.value || null })}
-              />
-            </div>
-            <div class="settings-actions end">
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                onclick={() => {
-                  sshDraft = null;
-                  sshDraftPassword = "";
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                class="btn btn-primary btn-sm"
-                title={sshSaving ? BUSY_REASON : undefined}
-                disabled={sshSaving}
-                onclick={() => void saveDraft()}
-              >
-                保存主机
-              </button>
-            </div>
-          </div>
-        {/if}
+        <RemoteHostsSettings bind:this={sshPanel} {disabled} />
       </section>
 
       <section
@@ -2387,7 +1693,6 @@
         aria-labelledby="settings-runtime-title"
         tabindex="-1"
         data-autofocus={section === "runtime" ? "" : undefined}
-        bind:this={runtimeSection}
       >
         <div class="settings-section-head">
           <span class="settings-section-icon" aria-hidden="true"><Icon name="code" size={15} /></span>
@@ -2434,7 +1739,6 @@
         aria-labelledby="settings-update-title"
         tabindex="-1"
         data-autofocus={section === "update" ? "" : undefined}
-        bind:this={updateSection}
       >
         <div class="settings-section-head">
           <span class="settings-section-icon" aria-hidden="true"><Icon name="download" size={15} /></span>
@@ -2517,6 +1821,20 @@
       {/if}
     </div>
   </div>
+  {#if leavePrompt}
+    <ConfirmDialog
+      title={leavePrompt.id === "external-tools" ? "外部工具还有未保存的修改" : "自动链接规则还有未保存的修改"}
+      titleId="settings-draft-leave-title"
+      icon="alert"
+      tone="warning"
+      focus="cancel"
+      message="离开后这些修改不会保存。"
+      confirmLabel="放弃修改"
+      cancelLabel="继续编辑"
+      onConfirm={() => settleLeave(true)}
+      onCancel={() => settleLeave(false)}
+    />
+  {/if}
 </Modal>
 
 <style>
@@ -2554,7 +1872,34 @@
     outline: 2px solid var(--focus);
     outline-offset: -1px;
   }
+  [data-setting-hit="true"] {
+    position: relative;
+    scroll-margin-block: var(--space-12);
+  }
+  [data-setting-hit="true"]:not(.st-experimental-group)::before {
+    position: absolute;
+    content: "";
+    left: -9px;
+    top: var(--space-10);
+    width: 3px;
+    height: min(40px, calc(100% - var(--space-20)));
+    background: var(--accent);
+    border-radius: var(--radius-sm);
+  }
+  .st-experimental-group[data-setting-hit="true"] {
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .st-search-tip {
+    color: var(--fg-muted);
+  }
+  .st-content:has(.st-search-banner) {
+    scroll-padding-top: 60px;
+  }
   .st-search-banner {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2562,14 +1907,13 @@
     gap: var(--space-8);
     padding: var(--space-8) var(--space-12);
     border-radius: var(--radius);
-    background: var(--accent-softer);
+    background: linear-gradient(var(--accent-softer), var(--accent-softer)), var(--surface);
     box-shadow: inset 0 0 0 1px var(--accent-soft);
     color: var(--fg-muted);
     font-size: var(--text-xs);
   }
-  .st-search-banner strong {
-    color: var(--fg);
-    font-weight: var(--weight-semibold);
+  .st-nav-empty {
+    overflow-wrap: anywhere;
   }
   .st-shortcuts-group {
     display: flex;

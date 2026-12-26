@@ -150,6 +150,79 @@ describe("提交区", () => {
     expect(body()?.style.height).toBe(`${MESSAGE_HEIGHT_DEFAULT + 16}px`);
   });
 
+  it("手动折叠非空正文不改动草稿，切换到另一份正文时会自动展开", async () => {
+    const value = "fix: 导航\n\n第一段\n第二段";
+    const { rerender, onInput } = renderDraft({ value });
+    await fireEvent.keyDown(body()!, { key: "Escape", isComposing: true });
+    expect(body()).not.toBeNull();
+    await fireEvent.keyDown(body()!, { key: "Escape" });
+    expect(body()).toBeNull();
+    const toggle = screen.getByRole("button", { name: "展开已填写的详细说明" });
+    expect(toggle.textContent).toContain("2 行");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(message());
+    await fireEvent.keyDown(message(), { key: "Enter" });
+    expect(body()?.value).toBe("第一段\n第二段");
+    await fireEvent.click(toggle);
+    expect(body()).toBeNull();
+    expect(onInput).not.toHaveBeenCalled();
+    await rerender({ value: "feat: 启动\n\n模板正文" });
+    expect(body()?.value).toBe("模板正文");
+  });
+
+  it("冲突未解时可以写草稿，开启空提交也不能通过按钮或快捷键写入", async () => {
+    const onCommitPush = vi.fn();
+    const { onCommit, onInput, rerender } = renderDraft({
+      value: "保留草稿",
+      hasConflicts: true,
+      options: { ...DEFAULT_COMMIT_OPTIONS, allowEmpty: true },
+      onCommitPush,
+    });
+    await fireEvent.input(message(), { target: { value: "补充背景" } });
+    expect(onInput).toHaveBeenCalledWith("补充背景");
+    await fireEvent.keyDown(message(), { key: "Enter", metaKey: true });
+    for (const name of ["提交到本地", "提交并推送"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      expect(tipText(button)).toContain("先解决文件冲突");
+      await fireEvent.click(button);
+    }
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onCommitPush).not.toHaveBeenCalled();
+    await rerender({ hasConflicts: false });
+    await fireEvent.click(screen.getByRole("button", { name: "提交到本地" }));
+    expect(onCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("取消拖动不写入说明高度，第二个指针不能终止拖动", async () => {
+    renderDraft();
+    await fireEvent.pointerDown(handle(), { button: 0, clientY: 460, pointerId: 1 });
+    await fireEvent.pointerMove(handle(), { clientY: 320, pointerId: 1 });
+    await fireEvent.pointerUp(handle(), { clientY: 300, pointerId: 2 });
+    expect(body()?.style.height).toBe(MESSAGE_HEIGHT_COMPACT + 140 + "px");
+    await fireEvent.pointerCancel(handle(), { pointerId: 1 });
+    expect(body()).toBeNull();
+    expect(localStorage.getItem("twiglane.commitMessageHeight")).toBeNull();
+  });
+
+  it("提交选项按 Esc 回到开关，勾选的风险提示仍然可见", async () => {
+    const onOptionsChange = vi.fn();
+    renderDraft({ options: { ...DEFAULT_COMMIT_OPTIONS, noVerify: true }, onOptionsChange });
+    const button = document.querySelector<HTMLButtonElement>("[data-commit-options-toggle]")!;
+    await fireEvent.click(button);
+    const signoff = document.querySelector("[data-commit-opt-signoff]")!;
+    expect(document.activeElement).toBe(signoff);
+    await fireEvent.keyDown(signoff, { key: "Escape" });
+    expect(document.querySelector("[data-commit-options-panel]")).toBeNull();
+    expect(document.activeElement).toBe(button);
+    const warning = document.querySelector("[data-commit-noverify-warning]")!;
+    expect(warning).toBeTruthy();
+    expect(warning.closest(".composer-scroll")).toBeNull();
+    expect(document.querySelector(".composer-commit")?.getAttribute("aria-describedby")?.split(" ")).toContain(warning.id);
+    await fireEvent.click(screen.getByRole("button", { name: "恢复执行提交钩子" }));
+    expect(onOptionsChange).toHaveBeenCalledWith(expect.objectContaining({ noVerify: false }));
+  });
+
   it("提交并推送的文字任何宽度都完整显示，不再收成图标", () => {
     renderDraft();
     expect(document.querySelector(".composer-commit-label")?.textContent).toBe("提交到本地");

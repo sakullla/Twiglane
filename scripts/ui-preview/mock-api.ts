@@ -65,6 +65,7 @@ const now = Math.floor(Date.now() / 1000);
 /**
  * 进入预览 mock 平时到不了的状态：?switch=fail 让切换分支失败，?diff=paged 让差异续读挂住 8 秒，
  * ?git=missing / ?git=old 模拟 Git 缺失或低于基线，?recent=empty 清空最近仓库，?recent=many 模拟 500 个最近仓库。
+ * ?conflict=none 或 ?commit=error / push 提供无冲突、可以提交的暂存区。
  * ?conflict=modify-delete 把 .css 冲突换成 200 行的修改/删除冲突，?eol=crlf 把冲突文本换成 CRLF，
  * 写回的内容记在 window.__resolved，用来在真实 textarea 上核对字节；window.__mergePreviews 记预检次数。
  * ?doc=error / ?doc=large / ?doc=stale 切换只读文档读取的失败、超限与过期分支；
@@ -151,6 +152,16 @@ let files: FileChange[] = [
   file("src/styles/theme.css", "unmerged", "unmerged", { unmerged: true }),
   file("public/hero.png", "unmerged", "unmerged", { unmerged: true }),
 ];
+
+if (previewParams.get("merge") !== "conflict" &&
+    (previewParams.get("conflict") === "none" || ["error", "push"].includes(previewParams.get("commit") ?? ""))) {
+  files = files.filter((item) => !item.unmerged);
+}
+
+if (previewParams.get("changes") === "many") {
+  files = Array.from({ length: 2000 }, (_, index) =>
+    file("src/list/row-" + String(index + 1).padStart(4, "0") + ".ts", "none", "modified"));
+}
 
 /**
  * 预览用的大冲突文件：约 2 万行、9 处冲突，覆盖逐处处理的各种形态——
@@ -692,17 +703,21 @@ function stashData(include: boolean, options?: { stagedOnly?: boolean; keepIndex
   };
 }
 
-// 预览默认从「没有进行中的合并」开始；URL 带 ?merge=conflict 时直接进入冲突处理。
+// 与真实 Git 会话一致，独立未合并文件用 unmerged。?merge=conflict 模拟分支合并，?conflict=none 模拟普通工作区。
 let mergeOperation = new URLSearchParams(location.search).get("merge") === "conflict" ? "merge" : "none";
 let mergeSourceName = "main";
 
 function mergeData() {
-  const conflicts = files.filter((item) => item.unmerged).map((item) => ({ path: item.path, kind: "text", summary: "文本" }));
+  const conflicts = files.filter((item) => item.unmerged).map(({ path }) => ({
+    path,
+    kind: path.endsWith(".png") ? "binary" : previewParams.get("conflict") === "modify-delete" && path.endsWith(".css") ? "modify_delete" : "text",
+    summary: path.endsWith(".png") ? "二进制" : "文本",
+  }));
   const active = mergeOperation === "merge";
   const sourceName = mergeSourceName;
   return {
     generation,
-    operation: mergeOperation,
+    operation: !active && conflicts.length ? "unmerged" : mergeOperation,
     canContinue: active && conflicts.length === 0,
     canAbort: active,
     source: active ? sourceName : null,
@@ -714,7 +729,7 @@ function mergeData() {
       ? conflicts.length > 0
         ? `正在把 ${sourceName} 合并到 ${branch.name}，还有 ${conflicts.length} 个文件需要处理。`
         : "所有冲突都已标记，可以检查并完成合并。"
-      : "当前没有进行中的合并。",
+      : conflicts.length > 0 ? "这些文件有冲突。标记后会暂存，当前没有进行中的合并。" : "当前没有进行中的合并。",
     snapshot: snapshot(),
   };
 }
@@ -881,6 +896,22 @@ let mockActivityLog: GitActivityEntry[] = [
     stderrExcerpt: "From https://github.com/example/twiglane",
   },
 ];
+if (previewParams.get("activity") === "failure") {
+  mockActivityLog = [
+    {
+      id: 4, timestampMs: Date.now() - 2800, kind: "write", source: "local",
+      args: ["commit", "-m", "feat: 为长路径的命令增加筛选与诊断操作"],
+      status: "error", exitCode: 1, durationMs: 1080, stdoutExcerpt: "",
+      stderrExcerpt: "pre-commit 检查未通过\n请先修复 src/lib/components/HistoryPanel.svelte 中的类型错误。",
+    },
+    {
+      id: 3, timestampMs: Date.now() - 7700, kind: "read", source: "local",
+      args: ["diff", "--cached", "--stat"], status: "ok", exitCode: 0, durationMs: 25,
+      stdoutExcerpt: "3 files changed, 28 insertions(+), 9 deletions(-)", stderrExcerpt: "",
+    },
+    ...mockActivityLog.reverse(),
+  ];
+}
 const workspaceHost = "11111111-1111-4111-8111-111111111111";
 let projectData: Projects = { hostId: workspaceHost, projects: previewParams.has("projects") ? [{
   manifest: { schemaVersion: 1, workspaceId: "22222222-2222-4222-8222-222222222222", name: "北辰业务平台 · 多仓库", revision: 1,
@@ -1036,7 +1067,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
   workspaceFavorite: (id: string, repo: string, enabled: boolean) => { const p = projectData.projects.find((p) => p.manifest.workspaceId === id); if (p) p.favorites = enabled ? [...p.favorites, repo] : p.favorites.filter((r) => r !== repo); return workspaceResult(); },
   workspaceCandidates: (paths: string[]) => ok(previewCandidates(paths)),
   workspaceDiscover: (root: string) => ok({ candidates: previewCandidates(previewParams.has("projects")
-    ? Array.from({ length: 60 }, (_, index) => `${root}/${index === 48 ? "a-long-platform-directory-for-candidate-preview/" : ""}team-${index}/service-${index}`)
+    ? Array.from({ length: 120 }, (_, index) => `${root}/${index === 108 ? "a-long-platform-directory-for-candidate-preview/" : ""}team-${index}/service-${index}`)
     : ["/work/discovered/service-one", "/work/discovered/service-two"]), partial: false, cancelled: false }),
   workspaceCancelDiscovery: () => ok(undefined),
   workspaceDelete: (id: string) => {
@@ -1183,7 +1214,11 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       headOid: commits[2].oid, targetOid: commits[0].oid, token: "mock-plan",
       blocker: !fetch && path.includes("twiglane") ? "工作区有改动，请先处理。" : null,
       commits: fetch ? [] : commits.slice(0, 2),
-      files: fetch ? [] : [{ status: "modified", path: "src/App.svelte", originalPath: null }],
+      files: fetch ? [] : previewParams.get("batch") === "many" && path.endsWith("/beta/demo")
+        ? Array.from({ length: 70 }, (_, index) => index === 69
+          ? { status: "renamed", path: "src/views/Dashboard.svelte", originalPath: "src/views/LegacyHome.svelte" }
+          : { status: index % 3 ? "modified" : "added", path: "src/features/view-" + (index + 1) + ".ts", originalPath: null })
+        : [{ status: "modified", path: "src/App.svelte", originalPath: null }],
     }),
     apply: () => ok(undefined, 100),
     close: async () => {},
@@ -1199,7 +1234,8 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     const linked = (path: string) => path.includes("/wt/");
     const items = paths.map((path, index) => {
       const main = previewParams.has("projects") ? path.endsWith("/twiglane") : index === 0;
-      const incoming = previewParams.has("projects") && path.endsWith("/beta/demo");
+      const incoming = previewParams.has("projects") && (path.endsWith("/beta/demo")
+        || (previewParams.get("batch") === "many" && path.endsWith("service-04")));
       const missing = (previewParams.has("projects") ? path.endsWith("service-02") : index === 2) && !linked(path);
       const stale = mode === "stale" && main;
       return {
@@ -1606,7 +1642,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       const who = !author || item.authorName.toLowerCase().includes(author);
       return text && who;
     });
-    const activeBranches = filters?.branches && filters.branches.length > 0 ? [...filters.branches] : ["main"];
+    const activeBranches = filters?.branches && filters.branches.length > 0 ? [...filters.branches] : branch.name ? [branch.name] : [];
     return ok({
       generation,
       query,
@@ -1617,7 +1653,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       commits: matched,
       scope: filters?.branches && filters.branches.length > 0 ? "branches" : (filters?.scope ?? "current"),
       branches: activeBranches,
-      head: "main",
+      head: branch.name,
     });
   },
   blameView: (_repo: string, path: string, revision: string | null, generation: number, _request?: number, options?: { ignoreWhitespace: boolean; detectMoves: boolean; ignoreRevs: boolean }) => {
@@ -2399,9 +2435,9 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     if (path.endsWith(".png")) {
       return ok({
         generation, path, kind: "binary", editable: false,
-        ours: { present: true, binary: true, truncated: false, text: null, summary: "本地版本是二进制，245 KB，不显示伪文本。", size: 250_880 },
-        theirs: { present: true, binary: true, truncated: false, text: null, summary: "另一分支版本是二进制，312 KB，不显示伪文本。", size: 319_488 },
-        result: { present: true, binary: true, truncated: false, text: null, summary: "当前合并结果是二进制。" },
+        ours: { present: true, binary: true, truncated: false, text: null, summary: "本地工作区的图片", size: 250_880 },
+        theirs: { present: true, binary: true, truncated: false, text: null, summary: "来源版本的图片", size: 319_488 },
+        result: { present: true, binary: true, truncated: false, text: null, summary: "图片需要整份保留。" },
         note: "这是二进制冲突，不能按文本合并。请明确保留本地版本或另一分支版本。",
       });
     }

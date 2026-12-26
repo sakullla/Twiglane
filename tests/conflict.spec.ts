@@ -342,6 +342,65 @@ describe("逐处处理冲突", () => {
     expect(document.querySelector(".cr-draft-note")).toBeTruthy();
   });
 
+  it("正在输入的单处跟随文件草稿恢复，组字、视图切换与批量处理都不会丢字或确认", async () => {
+    const first = renderResolver();
+    await fireEvent.click(within(head(1)).getByRole("button", { name: "编辑" }));
+    const area = await screen.findByRole("textbox", { name: "编辑冲突 2 的结果" });
+    await fireEvent.input(area, { target: { value: "刚写到这里" } });
+    await fireEvent.keyDown(area, { key: "Enter", ctrlKey: true, isComposing: true });
+    await fireEvent.click(screen.getByRole("button", { name: "整文件编辑" }));
+    expect(area).toHaveProperty("value", "刚写到这里");
+    expect(screen.getByRole("button", { name: "逐处处理" }).getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /其余 2 处都采用来源/ }));
+    const [draft, progress] = first.onDraft.mock.calls.at(-1)!;
+    expect(progress).toEqual({ total: 2, done: 0 });
+    expect(draft.editing).toEqual({ index: 1, text: "刚写到这里" });
+    first.unmount();
+    const second = renderResolver(TWO, { draft });
+    const restored = await screen.findByRole("textbox", { name: "编辑冲突 2 的结果" });
+    expect(restored).toHaveProperty("value", "刚写到这里");
+    expect(screen.getByRole("button", { name: "标记编辑结果" })).toHaveProperty("disabled", true);
+    await fireEvent.keyDown(restored, { key: "Enter", ctrlKey: true });
+    expect(second.onDraft.mock.calls.at(-1)?.[1]).toEqual({ total: 2, done: 1 });
+    expect(second.onResolve).not.toHaveBeenCalled();
+    expect(head(1).querySelector("[data-hunk-state=resolved]")?.textContent).toBe("手动编辑");
+  });
+
+  it("只查看三栏、回到逐处处理仍能撤销。预览、长按和按钮上的回车不改变选择", async () => {
+    renderResolver();
+    const stream = screen.getByRole("region", { name: "逐处处理冲突" });
+    await fireEvent.keyDown(stream, { key: "2", repeat: true });
+    await fireEvent.keyDown(within(head(0)).getByRole("button", { name: "采用来源" }), { key: "Enter" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(head(0).querySelector("[data-hunk-state=pending]")).toBeTruthy();
+    await fireEvent.click(within(head(0)).getByRole("button", { name: "采用当前" }));
+    await fireEvent.click(screen.getByRole("button", { name: "整文件编辑" }));
+    await fireEvent.click(screen.getByRole("button", { name: "结果预览" }));
+    await fireEvent.keyDown(screen.getByRole("region", { name: "合并结果预览" }), { key: "1" });
+    await fireEvent.click(screen.getByRole("button", { name: "逐处处理" }));
+    expect(head(1).querySelector("[data-hunk-state=pending]")).toBeTruthy();
+    await fireEvent.click(within(head(0)).getByRole("button", { name: "撤销" }));
+    expect(head(0).querySelector("[data-hunk-state=pending]")).toBeTruthy();
+  });
+
+  it("已有处理结果时重置要确认，取消后焦点回到更多按钮", async () => {
+    const { onResolve } = renderResolver();
+    await fireEvent.click(within(head(0)).getByRole("button", { name: "采用当前" }));
+    const more = screen.getByRole("button", { name: "更多冲突操作" });
+    await fireEvent.click(more);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /重置此文件/ }));
+    const dialog = await screen.findByRole("dialog", { name: "重置这个文件的处理进度？" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(document.activeElement).toBe(more));
+    expect(head(0).querySelector("[data-hunk-state=resolved]")).toBeTruthy();
+    await fireEvent.click(more);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: /重置此文件/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "重置此文件" }));
+    expect(head(0).querySelector("[data-hunk-state=pending]")).toBeTruthy();
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
   it("整文件编辑里仍有冲突标记时，经确认对话框（ConfirmDialog）再确认才写入", async () => {
     const { onResolve } = renderResolver();
     await fireEvent.click(screen.getByRole("button", { name: /整文件编辑/ }));
@@ -1210,8 +1269,8 @@ describe("冲突菜单键盘闭环与合并冲突筛选自清理（T2）", () =>
     const six = makeSession(sevenPaths.slice(1), 5);
     vi.spyOn(api, "mergeSession").mockResolvedValue(seven as never);
     vi.spyOn(api, "branchState").mockResolvedValue({ generation: 4, defaultBranch: "main", branches: [] } as never);
-    vi.spyOn(api, "conflictView").mockImplementation(async (_repo, filePath) => view(TWO, { path: filePath }));
-    vi.spyOn(api, "resolveConflict").mockResolvedValue(six as never);
+    vi.spyOn(api, "conflictView").mockImplementation(async (_repo, filePath, generation) => view(TWO, { path: filePath, generation }));
+    const apply = vi.spyOn(api, "resolveConflict").mockResolvedValue(six as never);
 
     render(MergePanel, {
       props: {
@@ -1242,6 +1301,8 @@ describe("冲突菜单键盘闭环与合并冲突筛选自清理（T2）", () =>
     await waitFor(() => expect(screen.getByRole("button", { name: "更多冲突操作" })).toBeTruthy());
     await fireEvent.click(screen.getByRole("button", { name: "更多冲突操作" }));
     await fireEvent.click(await screen.findByRole("menuitem", { name: /整个文件使用当前版本/ }));
+    expect(apply).not.toHaveBeenCalled();
+    await fireEvent.click(await screen.findByRole("button", { name: "采用当前并标记" }));
 
     // 冲突数降到 6：筛选框自动隐藏，且 fileFilter 自动清空，其余 6 个未解决冲突 + 1 个已解决文件全部可见
     await waitFor(() => expect(screen.queryByLabelText("筛选冲突文件")).toBeNull());

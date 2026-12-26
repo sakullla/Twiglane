@@ -1,4 +1,6 @@
 import { tick } from "svelte";
+import { CheckoutContexts } from "../src/lib/checkout-context";
+import type { TagReading } from "../src/lib/tags";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppFailure, HttpCredential, OpenedRepository } from "../src/lib/types";
@@ -796,6 +798,162 @@ describe("标签视图（pane 布局）", () => {
 
     await fireEvent.click(within(detail()).getByRole("button", { name: /查看提交/ }));
     expect(props.onOpenHistory).toHaveBeenCalledWith("b".repeat(40));
+  });
+
+  describe("换仓与连续操作", () => {
+    it("按作者、哈希前缀和附注组合搜索，详情只操作可见的版本，无匹配时不提供推送", async () => {
+      mountPane();
+      await listReady();
+      await fireEvent.click(rowOf(lightweightTag.name));
+      const search = screen.getByRole("textbox", { name: "搜索标签" });
+      search.focus();
+      await fireEvent.input(search, { target: { value: "aLice bbb RELEase" } });
+      expect(heading().textContent).toContain(annotatedTag.name);
+      expect(rowOf(annotatedTag.name).getAttribute("aria-selected")).toBe("true");
+      expect(document.querySelector("[data-tag-push-all]")).toBeNull();
+      await fireEvent.input(search, { target: { value: "Bob 未命中" } });
+      expect(detail().querySelector("[role=toolbar]")).toBeNull();
+      expect(detail().textContent).toContain("没有匹配");
+      await fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+      expect((search as HTMLInputElement).value).toBe("Bob 未命中");
+      await fireEvent.keyDown(search, { key: "Escape" });
+      expect(heading().textContent).toContain(lightweightTag.name);
+      await fireEvent.keyDown(search, { key: "Enter" });
+      await waitFor(() => expect(document.activeElement).toBe(rowOf(lightweightTag.name)));
+      await fireEvent.keyDown(rowOf(lightweightTag.name), { key: "PageUp" });
+      await waitFor(() => expect(document.activeElement).toBe(rowOf(annotatedTag.name)));
+    });
+
+    it("点击别的版本或按 Esc 只收起草稿，换仓恢复草稿时历史目标须经确认", async () => {
+      const contexts = new CheckoutContexts<TagReading>();
+      const first = mountPane({ contexts });
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      await fireEvent.input(screen.getByLabelText("标签名称"), { target: { value: "v3.0.0" } });
+      await fireEvent.input(screen.getByLabelText("标签附注"), { target: { value: "仅属于第一个工作树" } });
+      await fireEvent.click(rowOf(lightweightTag.name));
+      expect(screen.queryByLabelText("标签名称")).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      expect((screen.getByLabelText("标签名称") as HTMLInputElement).value).toBe("v3.0.0");
+      await fireEvent.keyDown(screen.getByLabelText("标签名称"), { key: "Escape", isComposing: true });
+      expect(screen.getByLabelText("标签名称")).toBeTruthy();
+      await fireEvent.keyDown(screen.getByLabelText("标签名称"), { key: "Escape" });
+      first.view.unmount();
+      const second = mountPane({ contexts, opened: { ...opened, summary: { ...opened.summary, path: "/different" } } });
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      expect((screen.getByLabelText("标签附注") as HTMLTextAreaElement).value).toBe("");
+      second.view.unmount();
+      const oid = "c".repeat(40);
+      mountPane({ contexts, initialTarget: oid, initialTargetSummary: "新目标" });
+      await listReady();
+      expect((screen.getByLabelText("标签附注") as HTMLTextAreaElement).value).toBe("仅属于第一个工作树");
+      expect((screen.getByRole("button", { name: "创建标签" }) as HTMLButtonElement).disabled).toBe(true);
+      await fireEvent.submit(document.querySelector("[data-tag-create]")!);
+      expect(createTag).not.toHaveBeenCalled();
+      await fireEvent.click(screen.getByRole("button", { name: "改用选中提交" }));
+      expect((screen.getByLabelText("目标提交") as HTMLInputElement).value).toBe(oid);
+      await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      await fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
+      expect((screen.getByLabelText("标签附注") as HTMLTextAreaElement).value).toBe("");
+    });
+
+    it("晚到的旧代次失败不覆盖新标签，已卸载的成功也不交回快照", async () => {
+      let rejectOld!: (error: unknown) => void;
+      tagState.mockReturnValueOnce(new Promise((_, reject) => (rejectOld = reject)));
+      const { view, props } = mountPane();
+      await waitFor(() => expect(tagState).toHaveBeenCalledTimes(1));
+      const newer = { ...opened, generation: 4, snapshot: { ...opened.snapshot, generation: 4 } };
+      tagState.mockResolvedValueOnce({ generation: 4, tags: [lightweightTag], snapshot: newer.snapshot });
+      await view.rerender({ opened: newer });
+      await listReady(1);
+      rejectOld({ code: "stale", message: "旧标签" });
+      await tick();
+      await tick();
+      expect(heading().textContent).toContain(lightweightTag.name);
+      expect(props.onFailure).not.toHaveBeenCalled();
+      let resolveOld!: (value: unknown) => void;
+      tagState.mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)));
+      await view.rerender({ opened: { ...newer, generation: 5 } });
+      await waitFor(() => expect(tagState).toHaveBeenCalledTimes(3));
+      view.unmount();
+      resolveOld({ tags: [annotatedTag], snapshot: { ...opened.snapshot, generation: 7 } });
+      await tick();
+      await tick();
+      expect(props.onSnapshot).not.toHaveBeenCalled();
+    });
+
+    it("重读撤销上一代的删除确认，失败不保留可写详情，重试重新取得标签", async () => {
+      const { view } = mountPane();
+      await listReady();
+      await fireEvent.keyDown(rowOf(annotatedTag.name), { key: "Delete" });
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      tagState.mockRejectedValueOnce({ code: "git_failed", message: "无法读取本地标签" });
+      await view.rerender({ opened: { ...opened, generation: 4 } });
+      await screen.findByText("无法读取本地标签");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(detail().querySelector("[role=toolbar]")).toBeNull();
+      expect(document.querySelector("[data-tag-push-all]")).toBeNull();
+      await fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      await listReady();
+      expect(deleteTag).not.toHaveBeenCalled();
+    });
+
+    it("切换版本后旧日志即使成功生成也不改写剪贴板", async () => {
+      let finish!: (result: unknown) => void;
+      const generate = vi.fn().mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      apiMock.tagChangelogExport = generate;
+      const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      try {
+        const { props } = mountPane();
+        await listReady();
+        await waitFor(() => expect(detail().querySelector("[data-copy-changelog]")).toBeTruthy());
+        await fireEvent.click(detail().querySelector("[data-copy-changelog]")!);
+        expect(generate).toHaveBeenCalledTimes(1);
+        await fireEvent.click(rowOf(lightweightTag.name));
+        finish({ content: "旧版", written: 1 });
+        await tick();
+        expect(writeText).not.toHaveBeenCalled();
+        writeText.mockRejectedValueOnce(new Error("拒绝访问剪贴板"));
+        const copy = screen.getByRole("button", { name: "复制标签名" });
+        await fireEvent.click(copy);
+        await waitFor(() => expect(props.onFailure).toHaveBeenCalledWith(expect.objectContaining({ code: "clipboard" })));
+        expect(copy.getAttribute("title")).toBe("复制标签名");
+      } finally {
+        delete apiMock.tagChangelogExport;
+        if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+        else Reflect.deleteProperty(navigator, "clipboard");
+      }
+    });
+
+    it("单标签推送在等待登录期间仓库代次变化，不使用新代次续写", async () => {
+      const login = vi.fn().mockReturnValue(true);
+      pushTag.mockRejectedValueOnce({ code: "auth", message: "需要登录", authTarget: { scheme: "https", host: "example.com" } });
+      const { view, props } = mountPane({ onAuthRequired: login });
+      await listReady();
+      await fireEvent.click(within(detail()).getByRole("button", { name: "推送到 origin" }));
+      await waitFor(() => expect(login).toHaveBeenCalledTimes(1));
+      await view.rerender({ opened: { ...opened, generation: 4 } });
+      await login.mock.calls[0][2]({ username: "dev", password: "", remember: false });
+      expect(pushTag).toHaveBeenCalledTimes(1);
+      expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("重新核对"));
+    });
+
+    it("收起标签信息后可用方向键切换文件和提交页签", async () => {
+      mountPane();
+      await listReady();
+      await fireEvent.click(screen.getByRole("button", { name: "收起标签信息" }));
+      expect(detail().querySelector("[data-tag-note]")).toBeNull();
+      expect(detail().querySelector("[data-tag-commit-subject]")).toBeTruthy();
+      await fireEvent.keyDown(screen.getByRole("tab", { name: /提交/ }), { key: "ArrowRight" });
+      const files = screen.getByRole("tab", { name: /文件/ });
+      expect(files.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(files);
+      await fireEvent.keyDown(files, { key: "Home" });
+      expect(screen.getByRole("tab", { name: /提交/ }).getAttribute("tabindex")).toBe("0");
+    });
   });
 
   describe("R1 类型显示", () => {

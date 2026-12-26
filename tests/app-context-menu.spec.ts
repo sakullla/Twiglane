@@ -62,6 +62,60 @@ describe("classifyContextTarget", () => {
     expect(reason(editableEntries(pw, actions), "copy").disabledReason).toBe("密码不能复制");
   });
 
+  it("剪贴板拒绝时保留原文并提示，授权后只删除已写入剪贴板的选区", async () => {
+    const field = host('<textarea>正文说明</textarea>').querySelector("textarea")!;
+    field.focus();
+    field.setSelectionRange(0, 2);
+    const failure = vi.fn();
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("禁止访问")).mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const actions = editActions(field, saveSelection(field), document, failure);
+    actions.cut();
+    await waitFor(() => expect(failure).toHaveBeenCalledWith(expect.stringContaining("保留原文")));
+    expect(field.value).toBe("正文说明");
+    expect(writeText).toHaveBeenCalledWith("正文");
+    actions.cut();
+    await waitFor(() => expect(field.value).toBe("说明"));
+  });
+
+  it("剪切或粘贴等待授权期间切换焦点、移动选区、更新内容都不会写入错误位置", async () => {
+    const root = host('<input value="abc"/><textarea>当前草稿</textarea>');
+    const field = root.querySelector("input")!;
+    const other = root.querySelector("textarea")!;
+    const warn = vi.fn();
+    const writeText = vi.fn(async () => {});
+    const readText = vi.fn(async () => "外部片段");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText, readText } });
+    field.focus();
+    field.setSelectionRange(0, 1);
+    const actions = editActions(field, saveSelection(field), document, warn);
+    actions.cut();
+    field.setSelectionRange(1, 2);
+    await waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+    expect(field.value).toBe("abc");
+    actions.paste();
+    other.focus();
+    await waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+    expect(other.value).toBe("当前草稿");
+    expect(document.activeElement).toBe(other);
+    actions.paste();
+    field.value = "new";
+    field.setSelectionRange(0, 1);
+    await waitFor(() => expect(warn).toHaveBeenCalledTimes(3));
+    expect(field.value).toBe("new");
+  });
+
+  it("密码框不会通过剪切或复制回退路径写入剪贴板", () => {
+    const field = host('<input type="password" value="secret"/>').querySelector("input")!;
+    field.select();
+    const writeText = vi.fn();
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const actions = editActions(field, saveSelection(field));
+    actions.cut();
+    actions.copy();
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
   it("粘贴写回打开菜单时记下的选区位置", async () => {
     const root = host(`<input id="field" value="hello world" />`);
     const field = root.querySelector<HTMLInputElement>("#field")!;

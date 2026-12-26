@@ -43,6 +43,7 @@ vi.mock("../src/lib/api", () => ({
 import { resetDiffPrefs, setContextLines } from "../src/lib/diff-prefs.svelte";
 import PatchModal from "../src/lib/components/PatchModal.svelte";
 import StashModal from "../src/lib/components/StashModal.svelte";
+import StashInlineView from "../src/lib/components/StashInlineView.svelte";
 import StashPanel from "../src/lib/components/StashPanel.svelte";
 
 const STASH_OID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -153,6 +154,98 @@ afterEach(() => {
 });
 
 describe("R4 / R2 / R7 StashPanel & StashModal：单文件恢复、导出补丁、计数刷新与 Diff 选项", () => {
+  it("仓库代次推进后旧范围只读，回车和按钮都不能越过未完成或失败的预览", async () => {
+    const props = {
+      opened: makeOpened(), disabled: false, nextId: () => 7,
+      onGeneration: vi.fn(), onSnapshot: vi.fn(), onFailure: vi.fn(), onNotice: vi.fn(), onOpenChanges: vi.fn(),
+    };
+    const { rerender } = render(StashPanel, { props });
+    const input = screen.getByLabelText("临时保存说明");
+    const save = await screen.findByRole("button", { name: /临时保存 1 个文件/ }) as HTMLButtonElement;
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(api.saveStash).not.toHaveBeenCalled();
+    let reject!: (reason: Error) => void;
+    api.stashState.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    await rerender({ ...props, opened: makeOpened("/repo", 5) });
+    expect(save.disabled).toBe(true);
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.saveStash).not.toHaveBeenCalled();
+    reject(new Error("读取范围失败"));
+    await waitFor(() => expect(save.title).toContain("已过期"));
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.saveStash).not.toHaveBeenCalled();
+    api.stashState.mockResolvedValue(makeStashState(5));
+    await fireEvent.click(document.querySelector("[data-stash-reload]")!);
+    await waitFor(() => expect(save.disabled).toBe(false));
+    api.saveStash.mockResolvedValue({ state: makeStashState(6), note: "已保存。" });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.saveStash).toHaveBeenCalledWith("/repo", false, "", 5, 7);
+  });
+
+  it("内联预览能用键盘打开唯一匹配，刷新和修改上下文行数不会丢掉阅读位置", async () => {
+    const view = render(StashInlineView, { props: {
+      opened: makeOpened(), stash: RECORD, disabled: false, nextId: () => 2,
+      onGeneration: vi.fn(), onSnapshot: vi.fn(), onFailure: vi.fn(), onNotice: vi.fn(),
+    } });
+    const input = await screen.findByLabelText("筛选储藏文件") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "DRAFT" } });
+    expect(document.querySelector("[data-stash-inline-restore]")).toBeNull();
+    expect(view.component.navigation().files?.nextReason).toBeNull();
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(view.component.navigation().path).toBe("src/app.ts");
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(document.activeElement?.getAttribute("data-stash-inline-file")).toBe("notes/draft.md");
+    expect(document.querySelector("[data-stash-inline-restore]")).toBeTruthy();
+    view.component.refreshDetail();
+    await waitFor(() => expect(api.stashDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.stashFileDiff).toHaveBeenCalledTimes(3));
+    expect(input.value).toBe("DRAFT");
+    expect(view.component.navigation().path).toBe("notes/draft.md");
+    setContextLines(6);
+    await waitFor(() => expect(api.stashFileDiff).toHaveBeenLastCalledWith(
+      "/repo", STASH_OID, "notes/draft.md", true, 4, 2, null, 0, 0, 6, undefined, "myers",
+    ));
+    expect(api.stashDetail).toHaveBeenCalledTimes(2);
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+  });
+
+  it.each(["工作台", "经典"] as const)("%s 在恢复确认过期后不自动写入新代次，也不能再次提交旧确认", async (layout) => {
+    api.stashRestoreFilePreview.mockResolvedValue({
+      generation: 4, stashOid: STASH_OID, path: "src/app.ts", untracked: false,
+      action: "write", worktreeExists: true, worktreeDirty: true, stagedDirty: false,
+      willOverwriteWorktree: true, note: "写回 src/app.ts。",
+    });
+    api.stashRestoreFile.mockRejectedValue({ code: "stale", generation: 5, message: "状态已变化" });
+    const onWriting = vi.fn();
+    const props = {
+      opened: makeOpened(), disabled: false, nextId: () => 7,
+      onGeneration: vi.fn(), onSnapshot: vi.fn(), onFailure: vi.fn(), onNotice: vi.fn(), onOpenChanges: vi.fn(),
+    };
+    if (layout === "工作台") {
+      render(StashInlineView, { props: { ...props, stash: RECORD, onWriting } });
+    } else {
+      render(StashPanel, { props });
+      await fireEvent.click(await screen.findByRole("button", { name: /预览临时保存 aaaaaaa 内容/ }));
+    }
+    const file = await screen.findByRole("button", { name: /app\.ts/ });
+    await fireEvent.contextMenu(file, { clientX: 80, clientY: 120 });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "恢复此文件到工作区…" }));
+    const dialog = await screen.findByRole("dialog", { name: /恢复.*工作区/ });
+    const confirm = within(dialog).getByRole("button", { name: "恢复到工作区" }) as HTMLButtonElement;
+    await fireEvent.click(confirm);
+    await waitFor(() => expect(props.onFailure).toHaveBeenCalledOnce());
+    expect(api.stashRestoreFile).toHaveBeenCalledOnce();
+    expect(api.stashRestoreFile).toHaveBeenCalledWith("/repo", STASH_OID, "src/app.ts", false, 4, 7);
+    expect(props.onSnapshot).not.toHaveBeenCalled();
+    expect(confirm.getAttribute("aria-disabled")).toBe("true");
+    expect(dialog.textContent).toContain("重新预览文件");
+    await fireEvent.click(confirm);
+    expect(api.stashRestoreFile).toHaveBeenCalledOnce();
+    if (layout === "工作台") expect(onWriting.mock.calls).toEqual([[true], [false]]);
+  });
+
   it("即使未传 onOpenExternalDiff，预览文件行右键菜单与差异工具栏均提供「恢复此文件到工作区…」并完成覆盖警示与恢复", async () => {
     const previewRes: StashRestoreFilePreview = {
       generation: 5,

@@ -9,20 +9,6 @@
   export const terminalEventApplies = terminalModel.terminalEventApplies;
   export const terminalStatusLabel = terminalModel.terminalStatusLabel;
 
-  const HEIGHT_KEY = "twiglane.terminal.height";
-  const MIN_HEIGHT = 140;
-  /** 面板之上至少给工作台留出这么高，拖到底也还能看见标题栏下的内容。 */
-  const WORKBENCH_RESERVE = 200;
-
-  function loadHeight(): number | null {
-    try {
-      const value = Number(localStorage.getItem(HEIGHT_KEY));
-      return Number.isFinite(value) && value >= MIN_HEIGHT ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
   const IS_MAC_PANEL = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform ?? "");
   const MOD = IS_MAC_PANEL ? "⌘" : "Ctrl";
   /** 终端局部固定键的展示文案：按面板平台格式化，不手拼修饰键（R18）。 */
@@ -32,7 +18,12 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { createDrawerSize } from "../drawer-size.svelte";
+  import { isImeComposing } from "../shortcut-bindings.svelte";
+  import { tabStrip } from "../actions/tabStrip";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import PaneResizer from "./PaneResizer.svelte";
   import { api, listenEvent } from "../api";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
@@ -82,6 +73,9 @@
     remoteConnected?: boolean;
     /** 状态栏与命令面板共同控制的展开状态。 */
     open: boolean;
+    /** 暂时显示总览时，抽屉不可见但用户并没有主动关闭它。 */
+    expanded?: boolean;
+    maximized?: boolean;
     theme: "light" | "dark";
     /** 终端字号（设置里保存）；缩放快捷键通过 onFontSize 改它。 */
     fontSize?: number;
@@ -92,7 +86,7 @@
     /** 打开设置的终端分区（「设置默认终端…」入口）。 */
     onOpenSettings?: () => void;
     /** 当前仓库的终端数量变化，用于状态栏的数量提示。 */
-    onCountChange?: (count: number) => void;
+    onCountChange?: (count: number, repo: string) => void;
     /** 展开时的实测高度（px）；收起或卸载时回报 0，供外壳抬升 Toast 避让终端。 */
     onHeightChange?: (height: number) => void;
   }
@@ -102,6 +96,8 @@
     remoteConnectionId,
     remoteConnected = true,
     open,
+    expanded,
+    maximized = $bindable(false),
     theme,
     fontSize = TERMINAL_FONT_DEFAULT,
     defaultProfile = null,
@@ -127,12 +123,17 @@
   let infos = $state<Record<string, SessionInfo>>({});
   let booting = $state<Record<string, boolean>>({});
   let bootErrors = $state<Record<string, string | null>>({});
-  let actionError = $state<string | null>(null);
-  let creating = $state(false);
+  let errors = $state<Record<string, string | null>>({});
+  const actionError = $derived(errors[path] ?? null);
+  let pendingCreate = $state<Record<string, boolean>>({});
+  const creating = $derived(Boolean(pendingCreate[path]));
+  let profileRequest = 0;
+  let viewSequence = 0;
   const profiles = new Map<string, TerminalProfile[]>();
-  let maximized = $state(false);
-  let height = $state<number | null>(loadHeight());
   let menu = $state<ContextMenuRequest | null>(null);
+  const ending = new Set<string>();
+  let closePrompt = $state.raw<{ repo: string; ids: string[]; titles: string[] } | null>(null);
+  let endingGroup = $state(false);
   /** 插入路径时等待终端就绪的上限：覆盖首次加载 xterm 与启动 shell。 */
   const INSERT_WAIT_MS = 8000;
   let findOpen = $state(false);
@@ -145,7 +146,7 @@
   let findSummary = $derived(findProblem ?? terminalFindSummary(findQuery, findResult, findMiss));
   let renaming = $state<string | null>(null);
   let renameValue = $state("");
-  let panel: HTMLElement;
+  let panel = $state<HTMLElement | null>(null);
   let findInput = $state<HTMLInputElement | null>(null);
 
   let layout = $derived(layouts[path] ?? emptyLayout());
@@ -171,108 +172,69 @@
   let statusText = $derived(terminalStatusLabel(statusInput));
   let stateName = $derived(terminalStateName(statusInput));
 
-  $effect(() => {
-    const value = count;
-    untrack(() => onCountChange?.(value));
-  });
-
-  let lastReportedHeight = -1;
-  function reportHeight(next: number) {
-    if (next === lastReportedHeight) return;
-    lastReportedHeight = next;
-    onHeightChange?.(next);
+  function saveLayout(repo: string, next: TerminalLayout) {
+    const previous = layouts[repo];
+    layouts[repo] = next;
+    const total = sessionCount(next);
+    if (!previous || sessionCount(previous) !== total) onCountChange?.(total, repo);
   }
 
-  /** 计算终端展开时用于 Toast 避让的实际高度；收起返回 0，最大化时避免把通知顶出视口。 */
-  function measuredPanelHeight(): number {
-    if (!open || !panel) return 0;
-    const rectHeight = Math.round(panel.getBoundingClientRect().height);
-    let current = rectHeight;
-    if (current <= 0) {
-      const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
-      if (maximized) current = Math.max(MIN_HEIGHT, Math.round(viewport - 66));
-      else if (height !== null) current = Math.round(height);
-      else current = Math.round(Math.min(320, Math.max(180, viewport * 0.34)));
-    }
-    const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
-    const maxOffset = Math.max(0, viewport - 180);
-    return Math.min(current, maxOffset);
-  }
-
-  function syncPanelHeight() {
-    reportHeight(measuredPanelHeight());
-  }
-
-  // 订阅效果仅依赖 open 与 panel，避免拖动分隔条高频修改 height 时反复拆装观察者与窗口监听。
-  $effect(() => {
-    const isOpen = open;
-    const target = panel;
-    if (!isOpen || !target) return;
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncPanelHeight);
-    observer?.observe(target);
-    window.addEventListener("resize", syncPanelHeight);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", syncPanelHeight);
-    };
-  });
-
-  // 轻量高度同步：追踪 open/panel/height/maximized，在展开、收起、拖动或最大化时同步上报高度。
-  $effect(() => {
-    const isOpen = open;
-    const target = panel;
-    void height;
-    void maximized;
-    if (!isOpen || !target) {
-      untrack(() => reportHeight(0));
-      return;
-    }
-    untrack(syncPanelHeight);
-  });
-
-  onDestroy(() => {
-    reportHeight(0);
-  });
+  const size = createDrawerSize(
+    "twiglane.terminal.height", () => panel, () => open, () => maximized, (value) => onHeightChange?.(value),
+  );
 
   /**
    * 只有「用户把面板打开」这一刻才会为当前仓库新建终端。面板开着时切换仓库只恢复那个仓库
    * 已有的会话；没有就停在空状态，由用户决定要不要在这里开一个——切项目不该悄悄起一串 shell。
    */
+  // 关闭抽屉或切换仓库时，使菜单与等待插入的路径失效。会话本身继续运行。
+  $effect(() => {
+    void path;
+    void remoteConnectionId;
+    void open;
+    untrack(() => {
+      viewSequence += 1;
+      profileRequest += 1;
+      menu = null;
+      closePrompt = null;
+      renaming = null;
+      dropTarget = null;
+      findOpen = false;
+      findQuery = "";
+      findResult = null;
+      findMiss = false;
+    });
+  });
+
   let wasOpen = false;
   $effect(() => {
     const isOpen = open;
+    const requested = expanded ?? isOpen;
     const repo = path;
     const connection = remoteConnectionId;
     const connected = remoteConnected;
-    const justOpened = isOpen && !untrack(() => wasOpen);
-    untrack(() => (wasOpen = isOpen));
+    const justOpened = requested && !wasOpen;
+    wasOpen = requested;
     if (!repo) return;
     untrack(() => {
       const previous = connections.get(repo);
       if (connection && previous && previous !== connection) {
         for (const group of layouts[repo]?.groups ?? []) group.panes.forEach(forget);
-        layouts[repo] = emptyLayout();
+        saveLayout(repo, emptyLayout());
         booting[repo] = false;
-        creating = false;
+        pendingCreate[repo] = false;
         profiles.delete(previous);
-        actionError = "SSH 连接已更换，旧终端已结束，可以新建终端。";
+        errors[repo] = "SSH 连接已更换，旧终端已结束，可以新建终端。";
       }
       if (connection) connections.set(repo, connection);
       const current = layouts[repo];
-      if (isOpen && connected && (!current || sessionCount(current) === 0) && !booting[repo]) void bootstrap(repo, justOpened);
+      if (isOpen && connected && (!current || sessionCount(current) === 0) && !booting[repo] && !pendingCreate[repo]) void bootstrap(repo, justOpened);
     });
   });
 
-  onMount(() => {
-    const onWindowResize = () => {
-      if (height !== null) height = clampHeight(height);
-    };
-    window.addEventListener("resize", onWindowResize);
-    return () => {
-      disposed = true;
-      window.removeEventListener("resize", onWindowResize);
-      router.dispose();
-    };
+  onMount(() => () => {
+    disposed = true;
+    router.dispose();
   });
 
   /* ------------------------------------------------------------ 会话 */
@@ -311,9 +273,9 @@
    * 恢复某个仓库的终端：先恢复后端已有会话；都没有时只有 `create` 为真（用户刚展开面板或
    * 明确要求新建）才新建一个。返回是否新建过。
    */
-  async function bootstrap(repo: string, create = true): Promise<boolean> {
+  async function bootstrap(repo: string, create = true, profile: string | null = null): Promise<boolean> {
     const connection = remoteConnectionId;
-    if (!ownsTerminalConnection(repo, connection)) return false;
+    if (booting[repo] || pendingCreate[repo] || !ownsTerminalConnection(repo, connection)) return false;
     preloadTerminal();
     void router.start().catch(() => {});
     booting[repo] = true;
@@ -323,21 +285,21 @@
       if (!ownsTerminalConnection(repo, connection)) return false;
       if (existing.length > 0) {
         existing.forEach(remember);
-        layouts[repo] = layoutFromSessions(existing.map((snapshot) => snapshot.sessionId));
+        saveLayout(repo, layoutFromSessions(existing.map((snapshot) => snapshot.sessionId)));
         return false;
       }
-      if (!create) {
-        layouts[repo] = emptyLayout();
+      if (!create || !open || path !== repo) {
+        saveLayout(repo, emptyLayout());
         return false;
       }
-      const snapshot = await api.terminalCreate(repo, null);
+      const snapshot = await api.terminalCreate(repo, profile);
       // 组件卸载期间完成的新建没有归属，必须回收；已有后台会话仍按仓库保留。
       if (!ownsTerminalConnection(repo, connection)) {
         await api.terminalClose(snapshot.sessionId).catch(() => {});
         return false;
       }
       remember(snapshot);
-      layouts[repo] = addGroup(emptyLayout(), snapshot.sessionId);
+      saveLayout(repo, addGroup(emptyLayout(), snapshot.sessionId));
       return true;
     } catch (error) {
       if (ownsTerminalConnection(repo, connection)) bootErrors[repo] = normalizeError(error).message;
@@ -351,14 +313,15 @@
   async function create(profile: string | null, split: boolean) {
     const repo = path;
     const connection = remoteConnectionId;
-    if (!repo || creating || !ownsTerminalConnection(repo, connection)) return;
+    if (!repo || creating || isBooting || !ownsTerminalConnection(repo, connection)) return;
+    const group = layout.activeGroup;
     if (sessionCount(layouts[repo] ?? emptyLayout()) >= MAX_TERMINALS_PER_REPO) {
-      actionError = limitReason || `每个仓库最多 ${MAX_TERMINALS_PER_REPO} 个终端，请先关闭不用的终端`;
+      errors[repo] = limitReason || `每个仓库最多 ${MAX_TERMINALS_PER_REPO} 个终端，请先关闭不用的终端`;
       return;
     }
-    creating = true;
+    pendingCreate[repo] = true;
     preloadTerminal();
-    actionError = null;
+    errors[repo] = null;
     try {
       const snapshot = await api.terminalCreate(repo, profile);
       if (!ownsTerminalConnection(repo, connection)) {
@@ -367,12 +330,14 @@
       }
       remember(snapshot);
       const current = layouts[repo] ?? emptyLayout();
-      layouts[repo] = split ? splitGroup(current, current.activeGroup, snapshot.sessionId) : addGroup(current, snapshot.sessionId);
+      const next = split ? splitGroup(current, group, snapshot.sessionId) : addGroup(current, snapshot.sessionId);
+      // 启动期间用户已经选择其他终端时，不抢回焦点，也不拆分其他标签。
+      saveLayout(repo, current.activeGroup && current.activeGroup !== group ? selectGroup(next, current.activeGroup) : next);
       bootErrors[repo] = null;
     } catch (error) {
-      if (ownsTerminalConnection(repo, connection)) actionError = normalizeError(error).message;
+      if (ownsTerminalConnection(repo, connection)) errors[repo] = normalizeError(error).message;
     } finally {
-      if (!isRemoteRepositoryKey(repo) || connections.get(repo) === connection) creating = false;
+      if (!isRemoteRepositoryKey(repo) || connections.get(repo) === connection) pendingCreate[repo] = false;
     }
   }
 
@@ -383,28 +348,31 @@
     const current = layouts[repo];
     if (!current || sessionCount(current) === 0) {
       if (booting[repo]) return;
-      const created = await bootstrap(repo);
-      if (created || bootErrors[repo]) return;
+      const created = await bootstrap(repo, true, profile);
+      if (disposed || path !== repo || !open || created || bootErrors[repo]) return;
     }
     await create(profile, false);
   }
 
   async function closeSession(sessionId: string) {
     const repo = repoOf(sessionId);
-    if (!repo) return;
+    if (!repo || ending.has(sessionId)) return;
     const connection = remoteConnectionId;
-    actionError = null;
+    ending.add(sessionId);
+    errors[repo] = null;
     try {
       await api.terminalClose(sessionId);
     } catch (error) {
       if (!isRemoteRepositoryKey(repo) || remoteConnected) {
-        if (ownsTerminalConnection(repo, connection)) actionError = normalizeError(error).message;
+        if (ownsTerminalConnection(repo, connection)) errors[repo] = normalizeError(error).message;
         return;
       }
+    } finally {
+      ending.delete(sessionId);
     }
-    if (isRemoteRepositoryKey(repo) && connections.get(repo) !== connection) return;
+    if (disposed || (isRemoteRepositoryKey(repo) && connections.get(repo) !== connection)) return;
     const next = removeSession(layouts[repo] ?? emptyLayout(), sessionId);
-    layouts[repo] = next;
+    saveLayout(repo, next);
     forget(sessionId);
     if (sessionCount(next) === 0 && repo === path) {
       // 最后一个终端关掉后收起面板；下次展开再新建。
@@ -413,21 +381,36 @@
     }
   }
 
-  async function closeGroup(groupId: string) {
-    const group = layout.groups.find((item) => item.id === groupId);
-    if (!group) return;
-    await Promise.all(group.panes.map((pane) => closeSession(pane)));
+  function requestClose(groupId: string, others = false) {
+    if (endingGroup || closePrompt || !layout.groups.some((item) => item.id === groupId)) return;
+    const groups = layout.groups.filter((item) => others ? item.id !== groupId : item.id === groupId);
+    const ids = groups.flatMap((group) => group.panes);
+    if (ids.length <= 1) {
+      if (ids.length) void closeSession(ids[0]);
+      return;
+    }
+    // 只结束确认时列出的会话，不把新建或重启后的窗格纳入范围。
+    closePrompt = { repo: path, ids, titles: groups.map((group) => titles.get(group.id) ?? "终端") };
   }
 
-  async function closeOtherGroups(groupId: string) {
-    await Promise.all(layout.groups.filter((item) => item.id !== groupId).map((group) => closeGroup(group.id)));
+  async function closeConfirmed() {
+    const prompt = closePrompt;
+    if (!prompt || endingGroup || path !== prompt.repo) return;
+    endingGroup = true;
+    try {
+      await Promise.all(prompt.ids.filter((id) => repoOf(id) === prompt.repo).map(closeSession));
+    } finally {
+      endingGroup = false;
+      if (closePrompt === prompt) closePrompt = null;
+    }
   }
 
   async function restartSession(sessionId: string) {
     const repo = repoOf(sessionId);
     const connection = remoteConnectionId;
-    if (!repo || !ownsTerminalConnection(repo, connection)) return;
-    actionError = null;
+    if (!repo || ending.has(sessionId) || !ownsTerminalConnection(repo, connection)) return;
+    ending.add(sessionId);
+    errors[repo] = null;
     try {
       const snapshot = await api.terminalRestart(sessionId);
       if (!ownsTerminalConnection(repo, connection)) {
@@ -435,10 +418,12 @@
         return;
       }
       remember(snapshot);
-      layouts[repo] = replaceSession(layouts[repo] ?? emptyLayout(), sessionId, snapshot.sessionId);
+      saveLayout(repo, replaceSession(layouts[repo] ?? emptyLayout(), sessionId, snapshot.sessionId));
       forget(sessionId);
     } catch (error) {
-      if (ownsTerminalConnection(repo, connection)) actionError = normalizeError(error).message;
+      if (ownsTerminalConnection(repo, connection)) errors[repo] = normalizeError(error).message;
+    } finally {
+      ending.delete(sessionId);
     }
   }
 
@@ -605,14 +590,14 @@
           disabledReason: group.panes.length < 2 ? "只有一个窗格：关闭标签页即可" : undefined,
           run: () => void closeSession(current),
         },
-        { id: "close", label: "关闭标签页", icon: "x", danger: true, run: () => void closeGroup(groupId) },
+        { id: "close", label: "关闭标签页", icon: "x", danger: true, run: () => requestClose(groupId) },
         {
           id: "close-others",
           label: "关闭其他标签页",
           icon: "x",
           disabledReason: layout.groups.length < 2 ? "没有其他标签页" : undefined,
           danger: true,
-          run: () => void closeOtherGroups(groupId),
+          run: () => requestClose(groupId, true),
         },
       ],
     };
@@ -629,7 +614,7 @@
       if (ownsTerminalConnection(repo, connection)) profiles.set(key, result);
       return result;
     } catch (error) {
-      if (ownsTerminalConnection(repo, connection)) actionError = normalizeError(error).message;
+      if (ownsTerminalConnection(repo, connection)) errors[repo] = normalizeError(error).message;
       return [];
     }
   }
@@ -637,8 +622,9 @@
   async function profileMenu(anchor: HTMLElement) {
     const repo = path;
     const connection = remoteConnectionId;
+    const request = ++profileRequest;
     const list = await loadProfiles();
-    if (path !== repo || remoteConnectionId !== connection) return;
+    if (disposed || !open || request !== profileRequest || !anchor.isConnected || path !== repo || remoteConnectionId !== connection) return;
     const defaultId = !connection && list.some((item) => item.id === defaultProfile) ? defaultProfile : (list[0]?.id ?? null);
     const point = pointFor(anchor);
     const entries: ContextMenuEntry[] = [{ heading: "新建终端" }];
@@ -691,7 +677,9 @@
   }
 
   function onTabKey(event: KeyboardEvent, groupId: string) {
+    if (event.currentTarget !== event.target || event.defaultPrevented || isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey) return;
     const index = layout.groups.findIndex((group) => group.id === groupId);
+    if (index < 0) return;
     let target = -1;
     if (event.key === "ArrowRight") target = (index + 1) % layout.groups.length;
     else if (event.key === "ArrowLeft") target = (index - 1 + layout.groups.length) % layout.groups.length;
@@ -699,13 +687,14 @@
     else if (event.key === "End") target = layout.groups.length - 1;
     else if (event.key === "Delete") {
       event.preventDefault();
-      void closeGroup(groupId);
+      if (event.repeat) return;
+      requestClose(groupId);
       return;
     } else if (event.key === "F2") {
       event.preventDefault();
       startRename(groupId);
       return;
-    } else if (event.key === "Enter") {
+    } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       selectTab(groupId);
       void tick().then(() => focusedApi()?.focus());
@@ -720,7 +709,7 @@
     event.preventDefault();
     const next = layout.groups[target];
     selectTab(next.id);
-    void tick().then(() => panel?.querySelector<HTMLElement>(`[data-terminal-tab="${next.id}"]`)?.focus());
+    void tick().then(() => panel?.querySelectorAll<HTMLElement>("[data-terminal-tab]")[target]?.focus());
   }
 
   function groupState(groupId: string): "running" | "exited" | "failed" | "starting" {
@@ -734,7 +723,26 @@
 
   /* ------------------------------------------------------------ 查找 */
 
-  async function openFind() {
+  $effect(() => {
+    const id = layout.focused;
+    const visible = open && findOpen;
+    if (!visible || !id) return;
+    let live = true;
+    untrack(() => {
+      findResult = null;
+      findMiss = false;
+      if (findQuery) void tick().then(() => {
+        if (live) runFind("next", true);
+      });
+    });
+    return () => {
+      live = false;
+      paneApis.get(id)?.clearFind();
+    };
+  });
+
+  export async function openFind() {
+    if (!open || !count) return;
     findOpen = true;
     findMiss = false;
     await tick();
@@ -772,11 +780,11 @@
     findMiss = false;
     findResult = null;
     const paneApi = focusedApi();
-    paneApi?.clearFind();
     paneApi?.focus();
   }
 
   function onFindKey(event: KeyboardEvent) {
+    if (isImeComposing(event)) return;
     if (event.altKey && !event.ctrlKey && !event.metaKey) {
       const option = ({ c: "caseSensitive", w: "wholeWord", r: "regex" } as const)[event.key.toLowerCase()];
       if (option) {
@@ -841,12 +849,20 @@
    */
   export async function insertPaths(paths: string[]): Promise<boolean> {
     const repo = path;
-    if (!repo || paths.length === 0) return false;
+    if (!repo || !open || paths.length === 0 || disposed || !remoteConnected) return false;
+    const sequence = viewSequence;
+    let target = layout.focused;
+    if (!target && !isBooting && !creating) void bootstrap(repo);
     const deadline = Date.now() + INSERT_WAIT_MS;
     while (Date.now() < deadline) {
-      if (path !== repo) return false;
+      if (disposed || sequence !== viewSequence || !open || path !== repo || !remoteConnected) return false;
       if (bootErrors[repo]) return false;
       const sessionId = layout.focused;
+      target ??= sessionId;
+      if (target && sessionId !== target) {
+        errors[repo] = "终端已切换，路径没有插入。";
+        return false;
+      }
       const paneApi = sessionId ? paneApis.get(sessionId) : null;
       if (sessionId && paneApi?.isAttached()) {
         const text = formatDroppedPaths(paths, infos[sessionId]?.profile ?? "");
@@ -855,55 +871,11 @@
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    actionError = "终端还没有准备好，路径没有插入；请稍后重试。";
+    if (disposed || sequence !== viewSequence) return false;
+    errors[repo] = "终端还没有准备好，路径没有插入；请稍后重试。";
     return false;
   }
 
-  /* ------------------------------------------------------------ 高度 */
-
-  function clampHeight(value: number): number {
-    const limit = Math.max(MIN_HEIGHT, window.innerHeight - WORKBENCH_RESERVE);
-    return Math.round(Math.min(limit, Math.max(MIN_HEIGHT, value)));
-  }
-
-  function saveHeight() {
-    try {
-      if (height !== null) localStorage.setItem(HEIGHT_KEY, String(height));
-    } catch {
-      // 存不下只影响下次启动的高度。
-    }
-  }
-
-  function startResize(event: PointerEvent) {
-    if (maximized || event.button !== 0) return;
-    event.preventDefault();
-    const handle = event.currentTarget as HTMLElement;
-    const startY = event.clientY;
-    const startHeight = panel.getBoundingClientRect().height;
-    handle.setPointerCapture?.(event.pointerId);
-    panel.classList.add("resizing");
-    const move = (next: PointerEvent) => {
-      height = clampHeight(startHeight + (startY - next.clientY));
-    };
-    const end = () => {
-      handle.removeEventListener("pointermove", move);
-      handle.removeEventListener("pointerup", end);
-      handle.removeEventListener("pointercancel", end);
-      panel.classList.remove("resizing");
-      saveHeight();
-    };
-    handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", end);
-    handle.addEventListener("pointercancel", end);
-  }
-
-  function onResizeKey(event: KeyboardEvent) {
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    event.preventDefault();
-    const current = height ?? panel.getBoundingClientRect().height;
-    height = clampHeight(current + (event.key === "ArrowUp" ? 24 : -24));
-    saveHeight();
-  }
 </script>
 
 <aside
@@ -913,21 +885,17 @@
   data-terminal-open={open ? "true" : undefined}
   aria-label="终端"
   hidden={!open}
-  style={height !== null && !maximized ? `height:${height}px` : undefined}
+  style:height={maximized ? undefined : `${size.height}px`}
   bind:this={panel}
 >
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div
-    class="terminal-resizer"
-    role="separator"
-    aria-orientation="horizontal"
-    aria-label="调整终端高度"
-    title="拖动调整高度，双击最大化"
-    tabindex={maximized ? -1 : 0}
-    onpointerdown={startResize}
-    ondblclick={toggleMaximize}
-    onkeydown={onResizeKey}
-  ></div>
+  {#if open && !maximized}
+    <PaneResizer
+      class="drawer-resizer terminal-resizer" label="调整终端高度" orientation="horizontal"
+      title="拖动调整高度，双击或按 Enter 最大化终端"
+      value={size.height} min={size.min} max={size.max} fit={size.fit} reverse step={24}
+      onResize={size.resize} onCommit={size.commit} onCancel={size.cancel} reset={toggleMaximize}
+    />
+  {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="terminal-head"
@@ -935,7 +903,7 @@
       if (event.target === event.currentTarget) toggleMaximize();
     }}
   >
-    <div class="terminal-tabs" role="tablist" aria-label="终端标签页">
+    <div class="terminal-tabs" use:tabStrip role="tablist" aria-label="终端标签页">
       {#each layout.groups as group (group.id)}
         {@const active = group.id === layout.activeGroup}
         {@const title = titles.get(group.id) ?? "终端"}
@@ -946,6 +914,7 @@
           tabindex={active ? 0 : -1}
           aria-selected={active}
           data-terminal-tab={group.id}
+          data-active={active}
           data-state={groupState(group.id)}
           title={`${title}（双击重命名，中键关闭）`}
           onclick={() => {
@@ -956,7 +925,7 @@
           onauxclick={(event) => {
             if (event.button === 1) {
               event.preventDefault();
-              void closeGroup(group.id);
+              requestClose(group.id);
             }
           }}
           oncontextmenu={(event) => {
@@ -977,6 +946,7 @@
               ondblclick={(event) => event.stopPropagation()}
               onkeydown={(event) => {
                 event.stopPropagation();
+                if (isImeComposing(event)) return;
                 if (event.key === "Enter") commitRename();
                 else if (event.key === "Escape") {
                   renaming = null;
@@ -996,10 +966,10 @@
             class="terminal-tab-close"
             tabindex="-1"
             aria-label={`关闭 ${title}`}
-            title="关闭标签页（结束其中的 shell）"
+            title={group.panes.length > 1 ? `关闭标签页并结束 ${group.panes.length} 个终端…` : "关闭标签页并结束终端"}
             onclick={(event) => {
               event.stopPropagation();
-              void closeGroup(group.id);
+              requestClose(group.id);
             }}
           >
             <Icon name="x" size={11} />
@@ -1033,6 +1003,15 @@
     </div>
     <span class="terminal-spacer"></span>
     <span class="terminal-status" data-terminal-state={stateName} role="status" aria-live="polite">{statusText}</span>
+    <button
+      type="button" class="icon-btn sm"
+      data-terminal-find-toggle
+      aria-label="查找终端输出"
+      aria-expanded={findOpen}
+      title={count ? `查找终端输出（${keys("Mod+F")}）` : "还没有终端"}
+      disabled={!count}
+      onclick={() => findOpen ? closeFind() : void openFind()}
+    ><Icon name="search" size={14} /></button>
     <button
       type="button"
       class="icon-btn sm"
@@ -1070,7 +1049,7 @@
     <div class="terminal-notice warn" role="alert" data-terminal-action-error>
       <Icon name="alert" size={14} />
       <span>{actionError}</span>
-      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => (actionError = null)}><Icon name="x" size={12} /></button>
+      <button type="button" class="icon-btn sm" aria-label="关闭提示" onclick={() => (errors[path] = null)}><Icon name="x" size={12} /></button>
     </div>
   {/if}
   <div class="terminal-body">
@@ -1157,3 +1136,13 @@
     <ContextMenu request={menu} onClose={() => (menu = null)} />
   {/if}
 </aside>
+
+{#if closePrompt}
+  <ConfirmDialog
+    title="关闭多个终端" titleId="terminal-group-close-title" icon="terminal"
+    message={`将结束以下标签页中的 ${closePrompt.ids.length} 个终端。正在运行的进程可能中断，未保存的输出会丢失。`}
+    targets={closePrompt.titles.map((name) => ({ name, icon: "terminal" }))} targetsLabel="要关闭的终端标签页"
+    confirmLabel={`结束 ${closePrompt.ids.length} 个终端`}
+    busy={endingGroup} onConfirm={() => void closeConfirmed()} onCancel={() => (closePrompt = null)}
+  />
+{/if}

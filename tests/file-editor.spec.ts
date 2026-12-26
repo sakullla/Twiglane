@@ -377,6 +377,60 @@ describe("编辑会话", () => {
     expect(session.draft).toBe("mine\n");
   });
 
+  it("外部复核逆序返回，旧快照不能解除较新的冲突", async () => {
+    const editor = createFileEditor();
+    const file = "src/app.ts";
+    await editor.open(REPO, file, context());
+    editor.input(REPO, file, "保留这一行");
+    let finish!: (value: RepositoryEditSnapshot) => void;
+    mocks.api.repositoryEditSnapshot
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(editSnap({ digest: NEXT, text: "外部修改" }));
+    const older = editor.checkExternal(REPO, file, context());
+    await editor.checkExternal(REPO, file, context());
+    const session = editor.session(REPO, file)!;
+    expect(session.conflict).toContain("被外部修改");
+    finish(editSnap());
+    await older;
+    expect(saveBlocker(session)).toContain("外部修改");
+    expect(session.draft).toBe("保留这一行");
+  });
+
+  it("确认放弃后重读失败、文件消失、读取期间修改都能保护原草稿和基线", async () => {
+    const editor = createFileEditor();
+    const file = "src/app.ts";
+    await editor.open(REPO, file, context());
+    editor.input(REPO, file, "草稿");
+    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce(editSnap({ digest: NEXT, text: "外部" }));
+    await editor.checkExternal(REPO, file, context());
+    const session = editor.session(REPO, file)!;
+    const conflict = session.conflict;
+    expect(conflict).toBeTruthy();
+    mocks.api.repositoryEditSnapshot.mockRejectedValueOnce({ code: "io", message: "读取中断" });
+    await editor.reload(REPO, file, context());
+    expect(session).toMatchObject({ draft: "草稿", conflict, baseDigest: DIGEST, reloading: false });
+    expect(session.error).toContain("读取中断");
+    mocks.api.repositoryEditSnapshot.mockResolvedValueOnce(editSnap({
+      state: "missing", editable: false, digest: null, text: null, message: "文件已删除。",
+    }));
+    await editor.reload(REPO, file, context());
+    expect(session).toMatchObject({ draft: "草稿", phase: "ready", conflict, baseDigest: DIGEST, reloading: false });
+    expect(session.error).toContain("已保留草稿");
+    let finish!: (value: RepositoryEditSnapshot) => void;
+    mocks.api.repositoryEditSnapshot.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const reading = editor.reload(REPO, file, context());
+    expect(session.reloading).toBe(true);
+    const calls = mocks.api.repositoryEditSnapshot.mock.calls.length;
+    await editor.reload(REPO, file, context());
+    expect(mocks.api.repositoryEditSnapshot).toHaveBeenCalledTimes(calls);
+    editor.input(REPO, file, "新草稿");
+    finish(editSnap({ digest: NEXT, text: "读取结果" }));
+    await reading;
+    expect(session).toMatchObject({ draft: "新草稿", conflict, baseDigest: DIGEST, reloading: false });
+    expect(session.error).toContain("已保留新内容");
+    expect(mocks.api.repositoryEditSave).not.toHaveBeenCalled();
+  });
+
   it("保存在途时读到的「外部变化」就是这次写入本身，不当成冲突；保存期间的新输入继续是草稿", async () => {
     const editor = createFileEditor();
     await editor.open(REPO, "src/app.ts", context());
@@ -498,6 +552,30 @@ describe("改动差异进入编辑", () => {
     await waitFor(() => expect(activeView()).toBe("changes"));
     await waitFor(() => expect(calls("loadDiff")).toBeGreaterThan(diffs));
     expect(mocks.api.loadDiff.mock.calls.at(-1)?.slice(0, 3)).toEqual([REPO, "src/app.ts", false]);
+  });
+
+  it("上级目录在外部被删除仍能从草稿菜单找回未保存的文件", async () => {
+    render(App);
+    await openRepo();
+    await editFromChanges("保留的草稿");
+    await fireEvent.click(document.querySelector<HTMLElement>('.file-tree-row[title="README.md"]')!);
+    await waitFor(() => expect(editorBox()).toBeNull());
+    mocks.api.repositoryDirectory.mockImplementation(async (_repo: string, relative: string) => ({
+      generation: 4, path: relative, errors: [],
+      entries: relative ? [] : [{ name: "README.md", path: "README.md", kind: "file", ignored: false, size: 10, version: "r1", error: null }],
+    }));
+    mocks.api.repositoryEditSnapshot.mockResolvedValue(editSnap({
+      state: "missing", editable: false, text: null, digest: null, message: "文件已被移除。",
+    }));
+    await fireEvent.click(screen.getByRole("button", { name: "文件树选项" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "重新读取目录" }));
+    await waitFor(() => expect(document.querySelector('.file-tree-row[title="src"]')).toBeNull());
+    await fireEvent.click(screen.getByRole("button", { name: "未保存的编辑草稿，1 个" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /src\/app.ts/ }));
+    await waitFor(() => expect(editorBox()?.value).toBe("保留的草稿"));
+    await waitFor(() => expect(document.querySelector("[data-edit-conflict]")?.textContent).toContain("文件已被移除"));
+    expect(screen.getByRole("button", { name: "保存修改到工作区" })).toHaveProperty("disabled", true);
+    expect(mocks.api.repositoryEditSave).not.toHaveBeenCalled();
   });
 
   it("已暂存一侧（新侧是索引）与删除文件没有编辑入口", async () => {

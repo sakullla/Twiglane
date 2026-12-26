@@ -58,9 +58,9 @@
     onOpenHistory: (oid: string) => void;
     onCompare?: (head: CompareRef, base?: CompareRef) => void;
     onPush: () => void;
-    onCopyName: () => void;
+    onCopyName: () => Promise<boolean> | void;
     onCopyOid: () => void;
-    onCopyChangelog?: (markdown: string, label: string) => void;
+    onCopyChangelog?: (markdown: string, label: string) => Promise<boolean> | void;
     /** 「⋯」：与右键菜单同一份条目（含危险操作）。 */
     onMore: (anchor: HTMLElement) => void;
     /** R1「检出 / 新建…」：检出标签、基于标签新建分支或工作区的菜单。 */
@@ -125,8 +125,9 @@
 
   /** 允许用户就地覆盖对比基准标签；切换当前查看的标签时自动恢复自动同系列匹配。 */
   let customBase = $state<BaseSelection>({ mode: "auto" });
+  const tagName = $derived(tag.name);
   $effect(() => {
-    void tag.name;
+    void tagName;
     untrack(() => {
       customBase = { mode: "auto" };
       basePickerOpen = false;
@@ -187,6 +188,8 @@
   let filesToken = 0;
 
   let noteExpanded = $state(false);
+  let factsExpanded = $state(true);
+  let copyVersion = 0;
   let compareMenu = $state<ContextMenuRequest | null>(null);
   let compareReturn = $state<HTMLElement | null>(null);
   let nameCopied = $state(false);
@@ -294,8 +297,37 @@
     basePickerAnchor?.focus();
   }
 
-  function handleCopyName() {
-    onCopyName();
+  function onTabKey(event: KeyboardEvent) {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Home") tab = "commits";
+    else if (event.key === "End") tab = "files";
+    else tab = tab === "files" ? "commits" : "files";
+    document.getElementById(`tag-tab-${tab}`)?.focus();
+  }
+
+  // 切换标签、对比区间或复制选项后，迟到的后台日志不得覆盖用户的新剪贴板内容。
+  $effect(() => {
+    void tagName;
+    void identity;
+    void commitView;
+    void hideMerges;
+    void readBlocked;
+    copyVersion += 1;
+    fullCopy = null;
+    changelogCopied = false;
+    nameCopied = false;
+    if (readBlocked) {
+      compareMenu = null;
+      basePickerOpen = false;
+    }
+  });
+
+  async function handleCopyName() {
+    const version = copyVersion;
+    if ((await onCopyName()) === false || version !== copyVersion) return;
     nameCopied = true;
     if (nameCopyTimer) clearTimeout(nameCopyTimer);
     nameCopyTimer = setTimeout(() => {
@@ -311,6 +343,7 @@
    */
   async function handleCopyChangelog() {
     if (!visibleCommits.length || copyBlockedReason || fullCopy) return;
+    const version = copyVersion;
     const complete = !currentRange?.hasMore;
     let local = typeof api.tagChangelogExport !== "function";
     if (local && !complete) {
@@ -332,9 +365,12 @@
           opened.generation,
           nextId(),
         );
+        if (version !== copyVersion) return;
         await navigator.clipboard.writeText(result.content ?? "");
+        if (version !== copyVersion) return;
         onNotice?.(`已复制 ${tag.name} 的${complete ? "" : "完整"}变更日志（${result.written} 个提交）`);
       } catch (error) {
+        if (version !== copyVersion) return;
         const failure = normalizeError(error);
         if (failure.code === "remote_unsupported" && complete) {
           // 旧远端组件：区间已全部加载，就地生成。
@@ -348,17 +384,23 @@
           return;
         }
       } finally {
-        fullCopy = null;
+        if (fullCopy?.jobId === jobId) fullCopy = null;
       }
     }
     if (local) {
       const title = effectiveBase ? `${tag.name}（自 ${effectiveBase.name} 以来）` : `${tag.name}（自仓库起点）`;
       const markdown = formatChangelogMarkdown(visibleCommits, title, commitView === "grouped");
-      if (onCopyChangelog) {
-        onCopyChangelog(markdown, tag.name);
-      } else {
-        void navigator.clipboard?.writeText(markdown);
+      try {
+        if (onCopyChangelog) {
+          if ((await onCopyChangelog(markdown, tag.name)) === false) return;
+        } else {
+          await navigator.clipboard.writeText(markdown);
+        }
+      } catch {
+        if (version === copyVersion) onNotice?.("无法写入剪贴板，请手动复制变更日志。");
+        return;
       }
+      if (version !== copyVersion) return;
     }
     changelogCopied = true;
     if (changelogCopyTimer) clearTimeout(changelogCopyTimer);
@@ -369,6 +411,10 @@
   }
 
   $effect(() => () => {
+    // 切到新建表单或其他仓库时，表格与区间请求可能还在路上。
+    rangeToken += 1;
+    filesToken += 1;
+    copyVersion += 1;
     if (nameCopyTimer) clearTimeout(nameCopyTimer);
     if (changelogCopyTimer) clearTimeout(changelogCopyTimer);
   });
@@ -410,6 +456,7 @@
   });
   /** 已加载的提交不足区间总数时，就地复制会截断：改由后端生成完整日志，超过剪贴板上限则不可用。 */
   let copyBlockedReason = $derived.by(() => {
+    if (readBlocked) return BUSY_REASON;
     if (!currentRange || visibleCommits.length === 0) return "没有可复制的提交";
     if (!currentRange.hasMore) return null;
     const blocked = changelogClipboardBlockedReason(currentRange.total);
@@ -658,7 +705,7 @@
     </h2>
     <div class="tag-detail-actions" role="toolbar" aria-label={`标签 ${tag.name} 的主要操作`}>
       {#if status.canPush}
-        <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={onPush}><Icon name="arrow-up" size={13} />推送到 {remote}</button>
+        <button type="button" class="btn btn-primary btn-sm" title={blocked ? BUSY_REASON : `推送到 ${remote}，不强制覆盖`} disabled={blocked} onclick={onPush}><Icon name="arrow-up" size={13} /><span class="tag-push-label">推送到 {remote}</span></button>
       {/if}
       <button type="button" class="btn btn-secondary btn-sm" title={blocked ? BUSY_REASON : "在提交历史中定位目标提交（Enter）"} disabled={blocked} onclick={() => onOpenHistory(tag.targetOid)}><Icon name="history" size={13} />查看提交</button>
       {#if onRefMenu}
@@ -666,24 +713,26 @@
           type="button"
           class="btn btn-secondary btn-sm"
           data-tag-ref-actions
+          aria-label="检出 / 新建…"
           aria-haspopup="menu"
           title="检出此标签，或以它为起点新建分支 / 工作区"
           onclick={(event) => onRefMenu?.(event.currentTarget)}
-        ><Icon name="branch" size={13} />检出 / 新建…<Icon name="chevron-down" size={12} /></button>
+        ><Icon name="branch" size={13} /><span class="tag-action-label">检出 / 新建…</span><Icon name="chevron-down" size={12} /></button>
       {/if}
       {#if tag.signed && onVerify}
         <button
           type="button"
           class="btn btn-ghost btn-sm"
           data-tag-verify-button
+          aria-label="验证签名"
           aria-busy={verifying ? "true" : undefined}
           title={verifying ? "正在验证签名" : verification?.verified ? `${verification.title}。点击重新验证` : verification?.environment ? `验证标签签名（${verification.environment}）` : "用本机 gpg / ssh-keygen 验证标签签名"}
           disabled={verifying}
           onclick={onVerify}
-        >{#if verifying}<span class="spinner"></span>{:else}<Icon name="check-circle" size={13} />{/if}验证签名</button>
+        >{#if verifying}<span class="spinner"></span>{:else}<Icon name="check-circle" size={13} />{/if}<span class="tag-action-label">验证签名</span></button>
       {/if}
       {#if onCompare}
-        <button type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" title="与当前分支或上一个标签只读对比" onclick={(event) => openCompareMenu(event.currentTarget)}><Icon name="git-compare" size={13} />对比…<Icon name="chevron-down" size={12} /></button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-haspopup="menu" aria-label="对比…" title="与当前分支或上一个标签只读对比" onclick={(event) => openCompareMenu(event.currentTarget)}><Icon name="git-compare" size={13} /><span class="tag-action-label">对比…</span><Icon name="chevron-down" size={12} /></button>
       {/if}
       <span class="tag-actions-sep" aria-hidden="true"></span>
       <button type="button" class="icon-btn sm" aria-label="复制标签名" title={nameCopied ? "已复制标签名" : "复制标签名"} onclick={handleCopyName}>
@@ -726,61 +775,71 @@
       {:else}
         <span class="tag-oid-pill tag-fact-muted">—</span>
       {/if}
+      <button
+        type="button"
+        class="icon-btn sm"
+        aria-label={factsExpanded ? "收起标签信息" : "展开标签信息"}
+        aria-expanded={factsExpanded}
+        title={factsExpanded ? "收起作者、签名和附注，留出更多空间查看变更" : "展开标签信息"}
+        onclick={() => (factsExpanded = !factsExpanded)}
+      ><Icon name={factsExpanded ? "chevron-up" : "chevron-down"} size={13} /></button>
     </div>
 
-    <div class="tag-meta-strip">
-      {#if tag.commitAuthor}
-        <span class="tag-meta-item" title="提交作者">
-          <Icon name="user" size={12} />
-          <span>{tag.commitAuthor}</span>
-        </span>
-      {/if}
-      {#if committedAt}
-        <span class="tag-meta-item" title={`提交时间：${formatAuthoredAt(committedAt)}`}>
-          <Icon name="history" size={12} />
-          <span>{formatAuthoredAt(committedAt)}</span>
-        </span>
-      {/if}
-      {#if kind === "annotated"}
-        <span class="tag-meta-item" title="打标签人与时间">
-          <Icon name="tag" size={12} />
-          <span>{tag.tagger || "—"}{#if taggedAt}<span class="tag-fact-muted">{` · ${formatAuthoredAt(taggedAt)}`}</span>{/if}</span>
-        </span>
-      {/if}
-      <span class={`tag-meta-pill ${branchState.tone}`} data-tag-in-branch title={branchState.title}>
-        <Icon name={branchState.tone === "ok" ? "check" : "branch"} size={11} />
-        <span>{branchState.label}</span>
-      </span>
-      {#if showRemoteNote}
-        <span class="tag-meta-remote">
-          {@render remoteSelect?.()}
-          <span class="tag-remote-note" data-tag-remote-note>{status.title}</span>
-        </span>
-      {/if}
-    </div>
-
-    <!-- R5 签名验证结果以可见文字给出：状态、签名者、原因；远端仓库注明按远端主机的密钥环境验证。 -->
-    {#if verification && (verification.verified || verifying)}
-      <p class={`tag-verify-detail ${verification.verified ? verification.tone : ""}`} data-tag-verify-detail={verification.verified ? verification.tone : "verifying"} role="status">
-        {#if verifying && !verification.verified}
-          <span class="spinner" aria-hidden="true"></span><span>正在验证签名…</span>
-        {:else}
-          <Icon name={verification.tone === "ok" ? "check-circle" : "alert-circle"} size={13} />
-          <strong>{verification.label}</strong>
-          {#if verification.signer}<span data-tag-verify-signer>签名者：{verification.signer}</span>{/if}
-          {#if verification.reason}<span data-tag-verify-reason>{verification.reason}</span>{/if}
+    {#if factsExpanded}
+      <div class="tag-meta-strip">
+        {#if tag.commitAuthor}
+          <span class="tag-meta-item" title="提交作者">
+            <Icon name="user" size={12} />
+            <span>{tag.commitAuthor}</span>
+          </span>
         {/if}
-        {#if verification.environment}<span class="tag-fact-muted" data-tag-verify-env>{verification.environment}</span>{/if}
-      </p>
-    {/if}
-
-    {#if hasMeaningfulNote}
-      <div class="tag-note" aria-label="附注">
-        <p class="tag-message" data-tag-note><AutolinkText text={shownNote} rules={autolinkRules} /></p>
-        {#if noteFoldable}
-          <button type="button" class="btn btn-ghost btn-sm" aria-expanded={noteExpanded} onclick={() => (noteExpanded = !noteExpanded)}>{noteExpanded ? "收起" : `展开（共 ${noteLines} 行）`}</button>
+        {#if committedAt}
+          <span class="tag-meta-item" title={`提交时间：${formatAuthoredAt(committedAt)}`}>
+            <Icon name="history" size={12} />
+            <span>{formatAuthoredAt(committedAt)}</span>
+          </span>
+        {/if}
+        {#if kind === "annotated"}
+          <span class="tag-meta-item" title="打标签人与时间">
+            <Icon name="tag" size={12} />
+            <span>{tag.tagger || "—"}{#if taggedAt}<span class="tag-fact-muted">{` · ${formatAuthoredAt(taggedAt)}`}</span>{/if}</span>
+          </span>
+        {/if}
+        <span class={`tag-meta-pill ${branchState.tone}`} data-tag-in-branch title={branchState.title}>
+          <Icon name={branchState.tone === "ok" ? "check" : "branch"} size={11} />
+          <span>{branchState.label}</span>
+        </span>
+        {#if showRemoteNote}
+          <span class="tag-meta-remote">
+            {@render remoteSelect?.()}
+            <span class="tag-remote-note" data-tag-remote-note>{status.title}</span>
+          </span>
         {/if}
       </div>
+
+      <!-- R5 签名验证结果以可见文字给出：状态、签名者、原因；远端仓库注明按远端主机的密钥环境验证。 -->
+      {#if verification && (verification.verified || verifying)}
+        <p class={`tag-verify-detail ${verification.verified ? verification.tone : ""}`} data-tag-verify-detail={verification.verified ? verification.tone : "verifying"} role="status">
+          {#if verifying && !verification.verified}
+            <span class="spinner" aria-hidden="true"></span><span>正在验证签名…</span>
+          {:else}
+            <Icon name={verification.tone === "ok" ? "check-circle" : "alert-circle"} size={13} />
+            <strong>{verification.label}</strong>
+            {#if verification.signer}<span data-tag-verify-signer>签名者：{verification.signer}</span>{/if}
+            {#if verification.reason}<span data-tag-verify-reason>{verification.reason}</span>{/if}
+          {/if}
+          {#if verification.environment}<span class="tag-fact-muted" data-tag-verify-env>{verification.environment}</span>{/if}
+        </p>
+      {/if}
+
+      {#if hasMeaningfulNote}
+        <div class="tag-note" aria-label="附注">
+          <p class="tag-message" data-tag-note><AutolinkText text={shownNote} rules={autolinkRules} /></p>
+          {#if noteFoldable}
+            <button type="button" class="btn btn-ghost btn-sm" aria-expanded={noteExpanded} onclick={() => (noteExpanded = !noteExpanded)}>{noteExpanded ? "收起" : `展开（共 ${noteLines} 行）`}</button>
+          {/if}
+        </div>
+      {/if}
     {/if}
   </section>
 
@@ -788,7 +847,7 @@
     <div class="tag-changes-head">
       <div class="tag-changes-summary">
         <h3 class="tag-section-title" data-tag-range-title>
-          {#if effectiveBase}自 {#if canPickBase}<button type="button" class="tag-range-basis interactive" class:custom={isCustomBase} data-tag-base-picker aria-haspopup="dialog" aria-expanded={basePickerOpen} title={previousBasisHint} bind:this={basePickerAnchor} onclick={openBasePicker}>{effectiveBase.name}<Icon name="chevron-down" size={11} /></button>{:else}<code class="tag-range-basis" title={previousBasisHint}>{effectiveBase.name}</code>{/if} 以来{:else if canPickBase}<button type="button" class="tag-range-basis interactive" class:custom={isCustomBase} data-tag-base-picker aria-haspopup="dialog" aria-expanded={basePickerOpen} title="点击选择任意对比基准标签" bind:this={basePickerAnchor} onclick={openBasePicker}>自仓库起点<Icon name="chevron-down" size={11} /></button>{:else}自仓库起点{/if}{#if currentRange}<span class="tag-fact-muted">{` · ${currentRange.total} 个提交`}</span>{/if}
+          {#if effectiveBase}自 {#if canPickBase}<button type="button" class="tag-range-basis interactive" class:custom={isCustomBase} data-tag-base-picker aria-haspopup="dialog" aria-expanded={basePickerOpen} title={previousBasisHint} bind:this={basePickerAnchor} onclick={openBasePicker}><span title={effectiveBase.name}>{effectiveBase.name}</span><Icon name="chevron-down" size={11} /></button>{:else}<code class="tag-range-basis" title={previousBasisHint}>{effectiveBase.name}</code>{/if} 以来{:else if canPickBase}<button type="button" class="tag-range-basis interactive" class:custom={isCustomBase} data-tag-base-picker aria-haspopup="dialog" aria-expanded={basePickerOpen} title="点击选择任意对比基准标签" bind:this={basePickerAnchor} onclick={openBasePicker}>自仓库起点<Icon name="chevron-down" size={11} /></button>{:else}自仓库起点{/if}{#if currentRange}<span class="tag-fact-muted">{` · ${currentRange.total} 个提交`}</span>{/if}
         </h3>
         {#if isCustomBase}
           <button type="button" class="tag-base-reset" data-tag-base-reset title="恢复默认的同系列上一标签对比" onclick={() => chooseBase({ mode: "auto" })}>恢复默认</button>
@@ -821,10 +880,10 @@
 
       <div class="tag-changes-controls">
         <div class="segmented tag-changes-tabs" role="tablist" aria-label="变更内容">
-          <button type="button" role="tab" id="tag-tab-commits" aria-controls="tag-tabpanel" aria-selected={tab === "commits"} onclick={() => (tab = "commits")}>
+          <button type="button" role="tab" id="tag-tab-commits" tabindex={tab === "commits" ? 0 : -1} onkeydown={onTabKey} aria-controls="tag-tabpanel" aria-selected={tab === "commits"} onclick={() => (tab = "commits")}>
             提交{#if currentRange}<span class="count">{currentRange.total}</span>{/if}
           </button>
-          <button type="button" role="tab" id="tag-tab-files" aria-controls="tag-tabpanel" aria-selected={tab === "files"} onclick={() => (tab = "files")}>
+          <button type="button" role="tab" id="tag-tab-files" tabindex={tab === "files" ? 0 : -1} onkeydown={onTabKey} aria-controls="tag-tabpanel" aria-selected={tab === "files"} onclick={() => (tab = "files")}>
             文件{#if currentFiles}<span class="count">{currentFiles.total}</span>{/if}
           </button>
         </div>

@@ -184,6 +184,9 @@ export {
 
 export default defineConfig({
   root,
+  // 预览、集成测试与桌面开发的 Svelte 配置不同。共享缓存会让另一个窗口
+  // 刚加载的依赖失效，首次打开 Markdown 或终端时返回 504。
+  cacheDir: path.join(root, "node_modules", process.env.VITEST ? ".vite-ui-test" : ".vite-ui-preview"),
   plugins: [previewGuardPlugin(), mockApiPlugin(), mockDeepLinkPlugin(), svelte({ configFile: path.join(root, "svelte.config.js") })],
   server: { port: PORT, strictPort: true, host: HOST },
 });

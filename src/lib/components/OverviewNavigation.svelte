@@ -178,7 +178,7 @@
     min-height: 0;
     padding: var(--space-8) var(--space-10);
     border-right: 1px solid var(--border);
-    background: var(--surface-2);
+    background: var(--surface-nav);
   }
   .scroll {
     flex: 1;

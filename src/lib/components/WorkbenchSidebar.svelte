@@ -3,6 +3,11 @@
 
   export type SidebarSectionId = "local" | "remote" | "stashes" | "tags" | "worktrees";
 
+  export interface SidebarReading {
+    filter: string;
+    groups: Record<string, boolean>;
+  }
+
   export interface SidebarRefTarget {
     kind: "local" | "remote" | "tag";
     name: string;
@@ -20,16 +25,20 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { CheckoutContexts, rememberScroll } from "../checkout-context";
+  import type { IconName } from "../icons";
+  import type { SidebarPhases, SidebarSource } from "../workbench-objects.svelte";
   import {
     bucketBranches,
     branchLists,
-    filterBranches,
     groupIsOpen,
     mainBranchNames,
     trackingMap,
   } from "../branches";
   import { shortOid } from "../history";
-  import { visibleRange } from "../layout";
+  import { scrollIndexIntoView, visibleRange } from "../layout";
+  import { queryTokens } from "../palette-match";
+  import { sidebarKeys, type SidebarList } from "../actions/sidebarKeys";
   import { baseName, normalizeRepoPath } from "../recent";
   import { SUBMODULE_STATE_LABEL, submoduleActionLabel, submoduleNeedsUpdate } from "../submodule";
   import type {
@@ -38,7 +47,6 @@
     StashRecord,
     SubmoduleEntry,
     TagRecord,
-    WorkspaceView,
     WorktreeItem,
   } from "../types";
   import { BUSY_REASON, displayPath, relativeTime } from "../ui";
@@ -51,13 +59,9 @@
   const BRANCH_DRAG_MIME = "text/x-twiglane-branch";
 
   interface Props {
-    activeView: WorkspaceView;
-    changedCount?: number;
-    conflictCount?: number;
-    showFilesView?: boolean;
-    hasReviewSource?: boolean;
-    reviewCount?: number;
     currentBranch: string | null;
+    phases?: SidebarPhases;
+    onRetry?: (source: SidebarSource) => void;
     detached?: boolean;
     defaultBranch?: string | null;
     mergeBases?: readonly string[];
@@ -69,12 +73,12 @@
     worktrees?: readonly WorktreeItem[];
     submodules?: readonly SubmoduleEntry[];
     currentRepoPath?: string | null;
+    readingContexts?: CheckoutContexts<SidebarReading>;
     selectedStashOid?: string | null;
     focusedRef?: SidebarRefTarget | null;
     disabled?: boolean;
     disabledReason?: string | null;
     conflicted?: boolean;
-    onSelectView: (view: WorkspaceView) => void;
     onFocusRef?: (ref: SidebarRefTarget) => void;
     onSwitchBranch?: (name: string) => void;
     onTrackRemoteBranch?: (remoteBranch: string) => void;
@@ -104,13 +108,9 @@
   }
 
   let {
-    activeView,
-    changedCount = 0,
-    conflictCount = 0,
-    showFilesView = true,
-    hasReviewSource = false,
-    reviewCount = 0,
     currentBranch,
+    phases = {},
+    onRetry,
     detached = false,
     defaultBranch = null,
     mergeBases = [],
@@ -122,12 +122,12 @@
     worktrees = [],
     submodules = [],
     currentRepoPath = null,
+    readingContexts = new CheckoutContexts<SidebarReading>(),
     selectedStashOid = null,
     focusedRef = null,
     disabled = false,
     disabledReason = null,
     conflicted = false,
-    onSelectView,
     onFocusRef,
     onSwitchBranch,
     onTrackRemoteBranch,
@@ -183,7 +183,9 @@
   let sectionsOpen = $state<Record<SidebarSectionId, boolean>>(untrack(() => loadSectionState()));
   let groupOverrides = $state<Record<string, boolean>>({});
   let filterQuery = $state("");
-  let activeMenu = $state<ContextMenuRequest | null>(null);
+  let filterInput = $state<HTMLInputElement>();
+  type MenuSource = SidebarSource | "submodules";
+  let activeMenu = $state.raw<(ContextMenuRequest & { source: MenuSource }) | null>(null);
   let menuReturnFocus = $state<HTMLElement | null>(null);
 
   /* 分支拖拽合并/变基预览状态（绝不静默写入）。 */
@@ -210,52 +212,106 @@
   }
 
   let effectiveDisabledReason = $derived(disabled ? (disabledReason || BUSY_REASON) : undefined);
+  // 记住用户的筛选和手动展开项。菜单、拖拽、提示等短暂状态绝不跨仓。
+  $effect.pre(() => {
+    const path = currentRepoPath;
+    const contexts = readingContexts;
+    const saved = path ? contexts.restore(path) : null;
+    filterQuery = saved?.filter ?? "";
+    groupOverrides = saved?.groups ?? {};
+    return () => {
+      if (path) contexts.save(path, { filter: filterQuery, groups: { ...groupOverrides } });
+    };
+  });
+
+  function resetMenu() {
+    activeMenu = null;
+    menuReturnFocus = null;
+  }
+
+  let lastContext: string | undefined;
+  $effect.pre(() => {
+    const context = JSON.stringify([currentRepoPath, currentBranch, conflicted, disabled]);
+    if (context === lastContext) return;
+    lastContext = context;
+    resetMenu();
+    draggedBranch = null;
+    dropOverCurrent = false;
+    dropHint = null;
+  });
+
+  // 右键菜单只依赖当前对象来源。标签刷新不应打断正在使用的分支菜单。
+  function invalidateMenu(source: MenuSource, rows: () => readonly unknown[]) {
+    let lastRows: readonly unknown[] | undefined;
+    let lastPhase: string | undefined;
+    $effect.pre(() => {
+      const phase = source === "submodules" ? undefined : phases[source];
+      const nextRows = rows();
+      if (lastPhase === phase && lastRows === nextRows) return;
+      lastPhase = phase;
+      lastRows = nextRows;
+      if (untrack(() => activeMenu?.source) === source) resetMenu();
+      if (source === "branches") {
+        draggedBranch = null;
+        dropOverCurrent = false;
+      }
+    });
+  }
+
+  invalidateMenu("branches", () => branches);
+  invalidateMenu("stashes", () => stashes);
+  invalidateMenu("tags", () => tags);
+  invalidateMenu("worktrees", () => worktrees);
+  invalidateMenu("submodules", () => submodules);
+
+  const sources: Record<SidebarSource, string> = { branches: "分支", stashes: "储藏", tags: "标签", worktrees: "工作树" };
+  const failed = $derived((Object.keys(sources) as SidebarSource[]).filter((source) => phases[source] === "failed"));
+  const loading = $derived(Object.values(phases).includes("loading"));
+  const branchBlocked = $derived(blockedReason("branches"));
+
+  function blockedReason(source: SidebarSource): string | undefined {
+    if (effectiveDisabledReason) return effectiveDisabledReason;
+    if (phases[source] === "failed") return "清单未更新，请重试后再操作";
+    if (phases[source] === "loading") return "正在更新清单，稍后再试";
+    return undefined;
+  }
+
+  function emptyLabel(source: SidebarSource, label: string) {
+    if (phases[source] === "failed") return "无法读取" + sources[source];
+    if (phases[source] === "loading" || phases[source] === "idle") return "正在读取…";
+    return "暂无" + label;
+  }
+
   let hasFilter = $derived(filterQuery.trim().length > 0);
-  let needle = $derived(filterQuery.trim().toLocaleLowerCase());
+  const tokens = $derived(queryTokens(filterQuery));
   let tracksByName = $derived(trackingMap(tracking));
   let mainNames = $derived(mainBranchNames({ defaultBranch, mergeBases: [...mergeBases] }));
   let currentKey = $derived(currentRepoPath ? normalizeRepoPath(currentRepoPath) : null);
 
   let split = $derived(branchLists([...branches]));
-  let filteredLocal = $derived(filterBranches(split.local, filterQuery));
-  let filteredRemote = $derived(filterBranches(split.remote, filterQuery));
+  function matches(...fields: Array<string | undefined | null>) {
+    const text = fields.join("\n").toLowerCase();
+    return tokens.every((token) => text.includes(token));
+  }
 
-  let filteredStashes = $derived.by(() => {
-    if (!needle) return stashes;
-    return stashes.filter(
-      (record) =>
-        record.message.toLocaleLowerCase().includes(needle) ||
-        record.oid.toLocaleLowerCase().includes(needle),
-    );
-  });
+  function filterRefs(list: BranchRecord[]) {
+    if (!hasFilter) return list;
+    return list.filter((branch) => matches(branch.name, branch.targetOid, branch.upstream, branch.worktree));
+  }
 
-  let filteredTags = $derived.by(() => {
-    if (!needle) return tags;
-    return tags.filter(
-      (tag) =>
-        tag.name.toLocaleLowerCase().includes(needle) ||
-        tag.message.toLocaleLowerCase().includes(needle) ||
-        tag.targetOid.toLocaleLowerCase().includes(needle),
-    );
-  });
-
-  let filteredWorktrees = $derived.by(() => {
-    if (!needle) return worktrees;
-    return worktrees.filter((item) =>
-      [baseName(item.path), item.path, item.branch, item.detached].some((value) =>
-        value?.toLocaleLowerCase().includes(needle),
-      ),
-    );
-  });
-
-  let filteredSubmodules = $derived.by(() => {
-    if (!needle) return submodules;
-    return submodules.filter((entry) =>
-      [entry.path, entry.oid, SUBMODULE_STATE_LABEL[entry.state]].some((value) =>
-        value?.toLocaleLowerCase().includes(needle),
-      ),
-    );
-  });
+  const filteredLocal = $derived(filterRefs(split.local));
+  const filteredRemote = $derived(filterRefs(split.remote));
+  const filteredStashes = $derived(!hasFilter ? stashes : stashes.filter((record, index) =>
+    matches(record.message, record.oid, `stash@{${index}}`),
+  ));
+  const stashIndexes = $derived(new Map(stashes.map((record, index) => [record.oid, index])));
+  const filteredTags = $derived(!hasFilter ? tags : tags.filter((tag) => matches(tag.name, tag.message, tag.targetOid)));
+  const filteredWorktrees = $derived(!hasFilter ? worktrees : worktrees.filter((item) =>
+    matches(item.path, item.branch, item.detached),
+  ));
+  const filteredSubmodules = $derived(!hasFilter ? submodules : submodules.filter((entry) =>
+    matches(entry.path, entry.oid, SUBMODULE_STATE_LABEL[entry.state]),
+  ));
 
   type FlatBranchRow =
     | { kind: "group"; key: string; prefix: string; count: number; open: boolean }
@@ -272,7 +328,7 @@
     }
     for (const group of buckets.groups) {
       const groupKey = `${side}:${group.prefix}`;
-      const open = hasFilter || groupIsOpen(group.branches, currentBranch, groupOverrides, groupKey);
+      const open = hasFilter ? searchGroups[groupKey] !== false : groupIsOpen(group.branches, currentBranch, groupOverrides, groupKey);
       rows.push({
         kind: "group",
         key: `group:${groupKey}`,
@@ -321,6 +377,8 @@
     filterQuery;
     currentRepoPath;
     untrack(() => {
+      searchCollapse = {};
+      searchGroups = {};
       localScroll = 0;
       remoteScroll = 0;
       tagsScroll = 0;
@@ -379,18 +437,59 @@
       filteredSubmodules.length,
   );
 
+  let searchCollapse = $state<Partial<Record<SidebarSectionId, boolean>>>({});
+  let searchGroups = $state<Record<string, boolean>>({});
   function sectionExpanded(id: SidebarSectionId, matchCount: number): boolean {
-    if (hasFilter && matchCount > 0) return true;
+    if (hasFilter && matchCount > 0) return !searchCollapse[id];
     return sectionsOpen[id];
   }
 
+  function revealRow(list: HTMLElement | null, index: number, scroll: number) {
+    if (!list || !list.hasAttribute("data-virtualized")) return scroll;
+    const next = scrollIndexIntoView(index, scroll, list.clientHeight || VIRTUAL_FALLBACK_VIEWPORT, ROW_HEIGHT);
+    list.scrollTop = next;
+    return next;
+  }
+
+  function navigation() {
+    const lists: Record<SidebarSectionId, SidebarList> = {
+      local: {
+        length: localRows.length,
+        group: (index) => localRows[index]?.kind === "group",
+        reveal: (index) => (localScroll = revealRow(localListEl, index, localScroll)),
+      },
+      remote: {
+        length: remoteRows.length,
+        group: (index) => remoteRows[index]?.kind === "group",
+        reveal: (index) => (remoteScroll = revealRow(remoteListEl, index, remoteScroll)),
+      },
+      stashes: { length: filteredStashes.length },
+      tags: {
+        length: filteredTags.length,
+        reveal: (index) => (tagsScroll = revealRow(tagsListEl, index, tagsScroll)),
+      },
+      worktrees: { length: filteredWorktrees.length + filteredSubmodules.length },
+    };
+    return { lists, search: filterInput, clear: clearFilter };
+  }
+
+  function clearFilter() {
+    filterQuery = "";
+    filterInput?.focus();
+  }
+
   function toggleSection(id: SidebarSectionId) {
+    if (hasFilter) {
+      searchCollapse = { ...searchCollapse, [id]: !searchCollapse[id] };
+      return;
+    }
     sectionsOpen = { ...sectionsOpen, [id]: !sectionsOpen[id] };
     persistSectionState(sectionsOpen);
   }
 
   function toggleBranchGroup(groupKey: string, currentOpen: boolean) {
-    groupOverrides = { ...groupOverrides, [groupKey]: !currentOpen };
+    if (hasFilter) searchGroups = { ...searchGroups, [groupKey]: !currentOpen };
+    else groupOverrides = { ...groupOverrides, [groupKey]: !currentOpen };
   }
 
   async function copyValue(text: string, label: string) {
@@ -405,11 +504,15 @@
     }
   }
 
+  function isCurrentBranch(branch: BranchRecord): boolean {
+    return !branch.remote && !detached && (currentBranch ? branch.name === currentBranch : branch.current);
+  }
+
   function mergeRebaseDisabledReason(branch: BranchRecord): string | undefined {
-    if (effectiveDisabledReason) return effectiveDisabledReason;
+    if (branchBlocked) return branchBlocked;
     if (conflicted) return "存在未解决的冲突，请先处理冲突后再整合分支";
     if (detached || !currentBranch) return "当前处于游离 HEAD，请先检出本地分支";
-    if (!branch.remote && (branch.current || branch.name === currentBranch)) {
+    if (isCurrentBranch(branch)) {
       return "不能将当前分支整合到自身";
     }
     return undefined;
@@ -432,14 +535,14 @@
 
   function onBranchDragStart(event: DragEvent, branch: BranchRecord) {
     dropHint = null;
-    if (branch.current || (!branch.remote && branch.name === currentBranch)) {
+    if (isCurrentBranch(branch)) {
       event.preventDefault();
       dropHint = "不能拖拽当前分支到自身";
       return;
     }
-    if (disabled) {
+    if (branchBlocked) {
       event.preventDefault();
-      dropHint = effectiveDisabledReason ?? BUSY_REASON;
+      dropHint = branchBlocked;
       return;
     }
     if (conflicted) {
@@ -463,7 +566,7 @@
   function onCurrentBranchDragOver(event: DragEvent, target: BranchRecord) {
     const source = readDraggedBranch(event);
     if (!source) return;
-    if (disabled || conflicted || detached || !currentBranch || source.name === target.name) {
+    if (branchBlocked || conflicted || detached || !currentBranch || source.name === target.name) {
       if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
       dropOverCurrent = false;
       return;
@@ -484,8 +587,8 @@
     dropOverCurrent = false;
     if (!source) return;
 
-    if (disabled) {
-      dropHint = effectiveDisabledReason ?? BUSY_REASON;
+    if (branchBlocked) {
+      dropHint = branchBlocked;
       return;
     }
     if (conflicted) {
@@ -537,6 +640,7 @@
     ];
     menuReturnFocus = targetEl?.querySelector<HTMLElement>(".wb-row-main") ?? targetEl;
     activeMenu = {
+      source: "branches",
       x: anchorPoint.x,
       y: anchorPoint.y,
       entries,
@@ -545,7 +649,7 @@
   }
 
   function openBranchMenu(branch: BranchRecord, point: { x: number; y: number }, trigger: HTMLElement | null) {
-    const isCurrent = !branch.remote && (branch.current || branch.name === currentBranch);
+    const isCurrent = isCurrentBranch(branch);
     const integrateDisabled = mergeRebaseDisabledReason(branch);
     const entries: ContextMenuEntry[] = [
       {
@@ -568,7 +672,7 @@
           id: "branch-track-remote",
           label: "检出并跟踪为本地分支…",
           icon: "branch",
-          disabledReason: effectiveDisabledReason,
+          disabledReason: branchBlocked,
           run: () => onTrackRemoteBranch?.(branch.name),
         });
       }
@@ -577,7 +681,7 @@
         id: "branch-switch",
         label: "检出此分支",
         icon: "branch",
-        disabledReason: isCurrent ? "当前已位于此分支" : effectiveDisabledReason,
+        disabledReason: isCurrent ? "当前已位于此分支" : branchBlocked,
         run: () => onSwitchBranch?.(branch.name),
       });
     }
@@ -610,7 +714,7 @@
         id: "branch-create-from",
         label: "从此分支新建分支…",
         icon: "plus",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: branchBlocked,
         run: () => onCreateBranch?.(branch.name),
       });
     }
@@ -619,7 +723,7 @@
         id: "branch-rename",
         label: "重命名分支…",
         icon: "pencil",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: branchBlocked,
         run: () => onRenameBranch?.(branch),
       });
     }
@@ -628,7 +732,7 @@
         id: "branch-push",
         label: "推送分支",
         icon: "upload",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: branchBlocked,
         run: () => onPushBranch?.(branch),
       });
     }
@@ -638,7 +742,7 @@
         label: "删除分支…",
         icon: "trash",
         danger: true,
-        disabledReason: isCurrent ? "不能删除当前检出的分支" : effectiveDisabledReason,
+        disabledReason: isCurrent ? "不能删除当前检出的分支" : branchBlocked,
         run: () => onDeleteBranch?.(branch),
       });
     }
@@ -652,6 +756,7 @@
 
     menuReturnFocus = trigger;
     activeMenu = {
+      source: "branches",
       x: point.x,
       y: point.y,
       entries,
@@ -675,7 +780,7 @@
         id: "stash-apply",
         label: "应用储藏（保留记录）",
         icon: "download",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("stashes"),
         run: () => onApplyStash?.(record),
       });
     }
@@ -684,7 +789,7 @@
         id: "stash-pop",
         label: "弹出储藏（应用并移除）",
         icon: "upload",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("stashes"),
         run: () => onPopStash?.(record),
       });
     }
@@ -693,7 +798,7 @@
         id: "stash-branch",
         label: "从储藏新建分支…",
         icon: "branch",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("stashes"),
         run: () => onStashBranch?.(record),
       });
     }
@@ -704,7 +809,7 @@
         label: "删除储藏…",
         icon: "trash",
         danger: true,
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("stashes"),
         run: () => onDeleteStash?.(record),
       });
     }
@@ -717,6 +822,7 @@
     });
     menuReturnFocus = trigger;
     activeMenu = {
+      source: "stashes",
       x: point.x,
       y: point.y,
       entries,
@@ -739,7 +845,7 @@
         id: "tag-checkout",
         label: "检出此标签…",
         icon: "tag",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("tags"),
         run: () => onCheckoutTag?.(tag),
       });
     }
@@ -748,7 +854,7 @@
         id: "tag-create-branch",
         label: "从标签新建分支…",
         icon: "plus",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("tags"),
         run: () => onCreateBranch?.(tag.name),
       });
     }
@@ -757,7 +863,7 @@
         id: "tag-push",
         label: "推送标签到远程",
         icon: "upload",
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("tags"),
         run: () => onPushTag?.(tag),
       });
     }
@@ -768,7 +874,7 @@
         label: "删除标签…",
         icon: "trash",
         danger: true,
-        disabledReason: effectiveDisabledReason,
+        disabledReason: blockedReason("tags"),
         run: () => onDeleteTag?.(tag),
       });
     }
@@ -781,6 +887,7 @@
     });
     menuReturnFocus = trigger;
     activeMenu = {
+      source: "tags",
       x: point.x,
       y: point.y,
       entries,
@@ -795,7 +902,7 @@
         id: "wt-open",
         label: "切换到此工作树",
         icon: "folder-open",
-        disabledReason: isCurrent ? "当前已打开此工作树" : item.missing ? "目录已不存在" : effectiveDisabledReason,
+        disabledReason: isCurrent ? "当前已打开此工作树" : item.missing ? "目录已不存在" : blockedReason("worktrees"),
         run: () => onOpenWorktree?.(item.path),
       },
       {
@@ -807,6 +914,7 @@
     ];
     menuReturnFocus = trigger;
     activeMenu = {
+      source: "worktrees",
       x: point.x,
       y: point.y,
       entries,
@@ -842,6 +950,7 @@
     });
     menuReturnFocus = trigger;
     activeMenu = {
+      source: "submodules",
       x: point.x,
       y: point.y,
       entries,
@@ -862,70 +971,35 @@
   }
 </script>
 
-<aside class="wb-sidebar" aria-label="工作台统一侧栏" data-workbench-sidebar>
-  <!-- 一级工作区导航 -->
-  <nav class="wb-nav" aria-label="工作区主视图" data-sidebar-views>
-    <button
-      type="button"
-      class="wb-nav-item"
-      class:active={activeView === "changes" && !selectedStashOid}
-      aria-current={activeView === "changes" && !selectedStashOid ? "page" : undefined}
-      data-sidebar-view="changes"
-      onclick={() => onSelectView("changes")}
-    >
-      <Icon name="file-diff" size={14} />
-      <span class="wb-nav-label">改动</span>
-      {#if conflictCount > 0}
-        <span class="count danger" aria-label={`${conflictCount} 个冲突`}>!{conflictCount}</span>
-      {:else if changedCount > 0}
-        <span class="count" aria-label={`${changedCount} 个改动文件`}>{changedCount}</span>
-      {/if}
+{#snippet heading(
+  id: SidebarSectionId,
+  source: SidebarSource,
+  label: string,
+  icon: IconName,
+  count: number,
+  expanded: boolean,
+  create?: { label: string; run: () => void },
+)}
+  {@const pending = phases[source] === "loading" || phases[source] === "idle"}
+  <div class="wb-section-head">
+    <button type="button" class="wb-section-toggle" aria-expanded={expanded}
+      onclick={() => toggleSection(id)}>
+      <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
+      <Icon name={icon} size={15} />
+      <span class="wb-section-title">{label}</span>
+      <span class="count" aria-busy={pending}>{!count && (pending || phases[source] === "failed") ? "—" : count}</span>
     </button>
-
-    <button
-      type="button"
-      class="wb-nav-item"
-      class:active={activeView === "history" && !selectedStashOid}
-      aria-current={activeView === "history" && !selectedStashOid ? "page" : undefined}
-      data-sidebar-view="history"
-      onclick={() => onSelectView("history")}
-    >
-      <Icon name="history" size={14} />
-      <span class="wb-nav-label">历史</span>
-    </button>
-
-    {#if showFilesView}
-      <button
-        type="button"
-        class="wb-nav-item"
-        class:active={activeView === "files" && !selectedStashOid}
-        aria-current={activeView === "files" && !selectedStashOid ? "page" : undefined}
-        data-sidebar-view="files"
-        onclick={() => onSelectView("files")}
-      >
-        <Icon name="folder" size={14} />
-        <span class="wb-nav-label">文件</span>
+    {#if create}
+      <button type="button" class="icon-btn sm wb-section-action"
+        aria-label={create.label} {disabled}
+        title={effectiveDisabledReason ?? create.label} onclick={() => create.run()}>
+        <Icon name="plus" size={14} />
       </button>
     {/if}
+  </div>
+{/snippet}
 
-    {#if hasReviewSource}
-      <button
-        type="button"
-        class="wb-nav-item"
-        class:active={activeView === "review" && !selectedStashOid}
-        aria-current={activeView === "review" && !selectedStashOid ? "page" : undefined}
-        data-sidebar-view="review"
-        onclick={() => onSelectView("review")}
-      >
-        <Icon name="eye" size={14} />
-        <span class="wb-nav-label">审查</span>
-        {#if reviewCount > 0}
-          <span class="count accent">{reviewCount}</span>
-        {/if}
-      </button>
-    {/if}
-  </nav>
-
+<div class="wb-sidebar" data-workbench-sidebar use:sidebarKeys={navigation}>
   <!-- 侧栏快速筛选 -->
   <div class="wb-filter" data-sidebar-filter>
     <div class="field sm">
@@ -933,7 +1007,8 @@
       <input
         type="search"
         aria-label="筛选侧栏 Git 对象"
-        placeholder="筛选分支、储藏、标签、工作树…"
+        placeholder="筛选 Git 对象"
+        bind:this={filterInput}
         autocomplete="off"
         spellcheck="false"
         bind:value={filterQuery}
@@ -944,7 +1019,7 @@
           class="field-clear"
           aria-label="清除筛选"
           title="清除筛选"
-          onclick={() => (filterQuery = "")}
+          onclick={clearFilter}
         >
           <Icon name="x" size={12} />
         </button>
@@ -962,47 +1037,46 @@
     </div>
   {/if}
 
+  {#if failed.length > 0}
+    <div class="wb-read-errors" role="status" data-sidebar-read-error>
+      {#each failed as source (source)}
+        <div>
+          <Icon name="alert-circle" size={13} />
+          <span>{sources[source]}未更新</span>
+          {#if onRetry}
+            <button type="button" class="wb-retry" aria-label={"重试读取" + sources[source]} disabled={disabled}
+              title={effectiveDisabledReason ?? "重新读取" + sources[source]} onclick={() => onRetry?.(source)}>重试</button>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+  {#if hasFilter}
+    <span class="sr-only" role="status">{totalMatches} 个匹配项</span>
+  {/if}
+
   <!-- 可折叠 Git 对象分组 -->
-  <div class="wb-sections" data-sidebar-sections>
+  <div class="wb-sections" data-sidebar-sections
+    use:rememberScroll={currentRepoPath && !hasFilter ? `git-objects:${currentRepoPath}` : null}>
     {#if hasFilter && totalMatches === 0}
       <div class="wb-empty-filter" data-sidebar-no-match>
-        <span>没有匹配“{filterQuery.trim()}”的 Git 对象</span>
-        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (filterQuery = "")}>
+        {#if loading}
+          <span>正在读取 Git 对象…</span>
+        {:else}
+          <span>没有匹配“{filterQuery.trim()}”的 Git 对象</span>
+        {/if}
+        <button type="button" class="btn btn-ghost btn-sm" onclick={clearFilter}>
           清除筛选
         </button>
       </div>
     {:else}
       <!-- 1. 本地分支 -->
       {@const localOpen = sectionExpanded("local", filteredLocal.length)}
-      <section class="wb-section" data-sidebar-section="local">
-        <div class="wb-section-head">
-          <button
-            type="button"
-            class="wb-section-toggle"
-            aria-expanded={localOpen}
-            onclick={() => toggleSection("local")}
-          >
-            <Icon name={localOpen ? "chevron-down" : "chevron-right"} size={12} />
-            <Icon name="branch" size={13} />
-            <span class="wb-section-title">本地分支</span>
-            <span class="count">{filteredLocal.length}</span>
-          </button>
-          {#if onCreateBranch}
-            <button
-              type="button"
-              class="icon-btn sm wb-section-action"
-              aria-label="新建本地分支"
-              disabled={disabled}
-              title={effectiveDisabledReason ?? "新建本地分支"}
-              onclick={() => onCreateBranch?.()}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          {/if}
-        </div>
+      <section class="wb-section" data-sidebar-section="local" hidden={hasFilter && !filteredLocal.length}>
+        {@render heading("local", "branches", "本地分支", "branch", filteredLocal.length, localOpen, onCreateBranch ? { label: "新建本地分支", run: onCreateBranch } : undefined)}
         {#if localOpen}
           {#if localRows.length === 0}
-            <div class="wb-section-empty">暂无本地分支</div>
+            <div class="wb-section-empty">{emptyLabel("branches", "本地分支")}</div>
           {:else}
             <div
               class="wb-list"
@@ -1011,6 +1085,7 @@
               aria-label="本地分支列表"
               data-virtualized={localVirtualized ? "true" : undefined}
               bind:this={localListEl}
+              use:rememberScroll={currentRepoPath && !hasFilter ? `git-local:${currentRepoPath}` : null}
               bind:clientHeight={localViewport}
               onscroll={(event) => {
                 if (!localVirtualized) return;
@@ -1021,23 +1096,24 @@
               {#if localVirtualized && localRange.start > 0}
                 <div class="wb-spacer" aria-hidden="true" style={`height:${localRange.start * ROW_HEIGHT}px`}></div>
               {/if}
-              {#each visibleLocalRows as row (row.key)}
+              {#each visibleLocalRows as row, index (row.key)}
                 {#if row.kind === "group"}
                   <button
                     type="button"
                     class="wb-group-row"
                     aria-expanded={row.open}
+                    data-row-index={localRange.start + index}
                     data-branch-group={`local:${row.prefix}`}
                     onclick={() => toggleBranchGroup(`local:${row.prefix}`, row.open)}
                   >
                     <Icon name={row.open ? "chevron-down" : "chevron-right"} size={11} />
-                    <Icon name="folder" size={12} />
+                    <Icon name={row.open ? "folder-open" : "folder"} size={14} />
                     <span class="truncate">{row.prefix}</span>
                     <span class="wb-group-count">{row.count}</span>
                   </button>
                 {:else}
                   {@const branch = row.branch}
-                  {@const isCurrent = branch.current || branch.name === currentBranch}
+                  {@const isCurrent = isCurrentBranch(branch)}
                   {@const track = tracksByName.get(branch.name)}
                   {@const isMain = mainNames.has(branch.name)}
                   <div
@@ -1047,11 +1123,12 @@
                     class:current={isCurrent}
                     class:focused={isFocusedBranch(branch)}
                     class:drop-target={isCurrent && dropOverCurrent}
+                    data-row-index={localRange.start + index}
                     data-branch-row={branch.name}
                     data-current-branch={isCurrent ? "true" : undefined}
                     data-branch-drop-target={isCurrent ? "current" : undefined}
                     data-drop-active={isCurrent && dropOverCurrent ? "true" : undefined}
-                    draggable={!disabled && !isCurrent && !conflicted}
+                    draggable={!branchBlocked && !isCurrent && !conflicted}
                     ondragstart={(event) => onBranchDragStart(event, branch)}
                     ondragend={onBranchDragEnd}
                     ondragover={(event) => {
@@ -1067,6 +1144,7 @@
                     <button
                       type="button"
                       class="wb-row-main"
+                      aria-current={isCurrent ? "true" : undefined}
                       title={isCurrent
                         ? `当前分支 ${branch.name}（可将其他分支拖放到此处触发合并或变基预览）`
                         : `点击在历史中查看 ${branch.name}；双击检出；拖拽到当前分支触发合并/变基预览`}
@@ -1077,7 +1155,7 @@
                           oid: branch.targetOid ?? null,
                         })}
                       ondblclick={() => {
-                        if (!isCurrent && !disabled) onSwitchBranch?.(branch.name);
+                        if (!isCurrent && !branchBlocked) onSwitchBranch?.(branch.name);
                       }}
                       oncontextmenu={(event) => {
                         event.preventDefault();
@@ -1091,7 +1169,7 @@
                       }}
                     >
                       <span class="wb-row-icon" class:accent={isCurrent}>
-                        <Icon name={isCurrent ? "check" : isMain ? "star" : "branch"} size={12} />
+                        <Icon name={isCurrent ? "check" : isMain ? "star" : "branch"} size={13} stroke={isCurrent ? 2.5 : 1.75} />
                       </span>
                       <span class="wb-row-name truncate">{branchDisplayName(branch, row.indent)}</span>
                       {#if isCurrent && dropOverCurrent}
@@ -1132,23 +1210,11 @@
 
       <!-- 2. 远程分支 -->
       {@const remoteOpen = sectionExpanded("remote", filteredRemote.length)}
-      <section class="wb-section" data-sidebar-section="remote">
-        <div class="wb-section-head">
-          <button
-            type="button"
-            class="wb-section-toggle"
-            aria-expanded={remoteOpen}
-            onclick={() => toggleSection("remote")}
-          >
-            <Icon name={remoteOpen ? "chevron-down" : "chevron-right"} size={12} />
-            <Icon name="cloud" size={13} />
-            <span class="wb-section-title">远程分支</span>
-            <span class="count">{filteredRemote.length}</span>
-          </button>
-        </div>
+      <section class="wb-section" data-sidebar-section="remote" hidden={hasFilter && !filteredRemote.length}>
+        {@render heading("remote", "branches", "远程分支", "cloud", filteredRemote.length, remoteOpen)}
         {#if remoteOpen}
           {#if remoteRows.length === 0}
-            <div class="wb-section-empty">暂无远程分支</div>
+            <div class="wb-section-empty">{emptyLabel("branches", "远程分支")}</div>
           {:else}
             <div
               class="wb-list"
@@ -1157,6 +1223,7 @@
               aria-label="远程分支列表"
               data-virtualized={remoteVirtualized ? "true" : undefined}
               bind:this={remoteListEl}
+              use:rememberScroll={currentRepoPath && !hasFilter ? `git-remote:${currentRepoPath}` : null}
               bind:clientHeight={remoteViewport}
               onscroll={(event) => {
                 if (!remoteVirtualized) return;
@@ -1167,12 +1234,13 @@
               {#if remoteVirtualized && remoteRange.start > 0}
                 <div class="wb-spacer" aria-hidden="true" style={`height:${remoteRange.start * ROW_HEIGHT}px`}></div>
               {/if}
-              {#each visibleRemoteRows as row (row.key)}
+              {#each visibleRemoteRows as row, index (row.key)}
                 {#if row.kind === "group"}
                   <button
                     type="button"
                     class="wb-group-row"
                     aria-expanded={row.open}
+                    data-row-index={remoteRange.start + index}
                     data-branch-group={`remote:${row.prefix}`}
                     onclick={() => toggleBranchGroup(`remote:${row.prefix}`, row.open)}
                   >
@@ -1188,8 +1256,9 @@
                     class="wb-row-shell"
                     class:indent={row.indent}
                     class:focused={isFocusedBranch(branch)}
+                    data-row-index={remoteRange.start + index}
                     data-remote-branch-row={branch.name}
-                    draggable={!disabled && !conflicted}
+                    draggable={!branchBlocked && !conflicted}
                     ondragstart={(event) => onBranchDragStart(event, branch)}
                     ondragend={onBranchDragEnd}
                   >
@@ -1244,38 +1313,15 @@
 
       <!-- 3. 储藏 -->
       {@const stashesOpen = sectionExpanded("stashes", filteredStashes.length)}
-      <section class="wb-section" data-sidebar-section="stashes">
-        <div class="wb-section-head">
-          <button
-            type="button"
-            class="wb-section-toggle"
-            aria-expanded={stashesOpen}
-            onclick={() => toggleSection("stashes")}
-          >
-            <Icon name={stashesOpen ? "chevron-down" : "chevron-right"} size={12} />
-            <Icon name="archive" size={13} />
-            <span class="wb-section-title">储藏</span>
-            <span class="count">{filteredStashes.length}</span>
-          </button>
-          {#if onSaveStash}
-            <button
-              type="button"
-              class="icon-btn sm wb-section-action"
-              aria-label="新建储藏"
-              disabled={disabled}
-              title={effectiveDisabledReason ?? "临时保存当前改动"}
-              onclick={() => onSaveStash?.()}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          {/if}
-        </div>
+      <section class="wb-section" data-sidebar-section="stashes" hidden={hasFilter && !filteredStashes.length}>
+        {@render heading("stashes", "stashes", "储藏", "archive", filteredStashes.length, stashesOpen, onSaveStash ? { label: "新建储藏", run: onSaveStash } : undefined)}
         {#if stashesOpen}
           {#if filteredStashes.length === 0}
-            <div class="wb-section-empty">暂无储藏</div>
+            <div class="wb-section-empty">{emptyLabel("stashes", "储藏")}</div>
           {:else}
             <div class="wb-list" role="list" aria-label="储藏列表">
-              {#each filteredStashes as record, index (record.oid)}
+              {#each filteredStashes as record (record.oid)}
+                {@const index = stashIndexes.get(record.oid) ?? 0}
                 {@const isSelected = selectedStashOid === record.oid}
                 <div
                   role="listitem"
@@ -1327,35 +1373,11 @@
 
       <!-- 4. 标签 -->
       {@const tagsOpen = sectionExpanded("tags", filteredTags.length)}
-      <section class="wb-section" data-sidebar-section="tags">
-        <div class="wb-section-head">
-          <button
-            type="button"
-            class="wb-section-toggle"
-            aria-expanded={tagsOpen}
-            onclick={() => toggleSection("tags")}
-          >
-            <Icon name={tagsOpen ? "chevron-down" : "chevron-right"} size={12} />
-            <Icon name="tag" size={13} />
-            <span class="wb-section-title">标签</span>
-            <span class="count">{filteredTags.length}</span>
-          </button>
-          {#if onCreateTag}
-            <button
-              type="button"
-              class="icon-btn sm wb-section-action"
-              aria-label="新建标签"
-              disabled={disabled}
-              title={effectiveDisabledReason ?? "新建标签"}
-              onclick={() => onCreateTag?.()}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          {/if}
-        </div>
+      <section class="wb-section" data-sidebar-section="tags" hidden={hasFilter && !filteredTags.length}>
+        {@render heading("tags", "tags", "标签", "tag", filteredTags.length, tagsOpen, onCreateTag ? { label: "新建标签", run: onCreateTag } : undefined)}
         {#if tagsOpen}
           {#if filteredTags.length === 0}
-            <div class="wb-section-empty">暂无标签</div>
+            <div class="wb-section-empty">{emptyLabel("tags", "标签")}</div>
           {:else}
             <div
               class="wb-list"
@@ -1364,6 +1386,7 @@
               aria-label="标签列表"
               data-virtualized={tagsVirtualized ? "true" : undefined}
               bind:this={tagsListEl}
+              use:rememberScroll={currentRepoPath && !hasFilter ? `git-tags:${currentRepoPath}` : null}
               bind:clientHeight={tagsViewport}
               onscroll={(event) => {
                 if (!tagsVirtualized) return;
@@ -1374,9 +1397,9 @@
               {#if tagsVirtualized && tagsRange.start > 0}
                 <div class="wb-spacer" aria-hidden="true" style={`height:${tagsRange.start * ROW_HEIGHT}px`}></div>
               {/if}
-              {#each visibleTags as tag (tag.name)}
+              {#each visibleTags as tag, index (tag.name)}
                 {@const isFocused = focusedRef?.kind === "tag" && focusedRef.name === tag.name}
-                <div role="listitem" class="wb-row-shell" class:focused={isFocused} data-tag-item={tag.name}>
+                <div role="listitem" class="wb-row-shell" class:focused={isFocused} data-row-index={tagsRange.start + index} data-tag-item={tag.name}>
                   <button
                     type="button"
                     class="wb-row-main"
@@ -1424,35 +1447,11 @@
       <!-- 5. 工作树与子模块 -->
       {@const wtSubCount = filteredWorktrees.length + filteredSubmodules.length}
       {@const wtOpen = sectionExpanded("worktrees", wtSubCount)}
-      <section class="wb-section" data-sidebar-section="worktrees">
-        <div class="wb-section-head">
-          <button
-            type="button"
-            class="wb-section-toggle"
-            aria-expanded={wtOpen}
-            onclick={() => toggleSection("worktrees")}
-          >
-            <Icon name={wtOpen ? "chevron-down" : "chevron-right"} size={12} />
-            <Icon name="package" size={13} />
-            <span class="wb-section-title">工作树与子模块</span>
-            <span class="count">{wtSubCount}</span>
-          </button>
-          {#if onCreateWorktree}
-            <button
-              type="button"
-              class="icon-btn sm wb-section-action"
-              aria-label="新建工作树"
-              disabled={disabled}
-              title={effectiveDisabledReason ?? "新建附属工作树"}
-              onclick={() => onCreateWorktree?.()}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          {/if}
-        </div>
+      <section class="wb-section" data-sidebar-section="worktrees" hidden={hasFilter && !wtSubCount}>
+        {@render heading("worktrees", "worktrees", "工作树与子模块", "package", wtSubCount, wtOpen, onCreateWorktree ? { label: "新建工作树", run: onCreateWorktree } : undefined)}
         {#if wtOpen}
           {#if wtSubCount === 0}
-            <div class="wb-section-empty">暂无附属工作树或子模块</div>
+            <div class="wb-section-empty">{emptyLabel("worktrees", "附属工作树或子模块")}</div>
           {:else}
             <div class="wb-list" role="list" aria-label="工作树与子模块列表">
               {#each filteredWorktrees as item (item.path)}
@@ -1466,10 +1465,10 @@
                   <button
                     type="button"
                     class="wb-row-main"
-                    disabled={disabled || item.missing}
+                    disabled={Boolean(blockedReason("worktrees")) || item.missing}
                     title={item.missing
                       ? `目录已缺失：${displayPath(item.path)}`
-                      : effectiveDisabledReason ?? `${baseName(item.path)} · ${displayPath(item.path)}`}
+                      : blockedReason("worktrees") ?? `${baseName(item.path)} · ${displayPath(item.path)}`}
                     onclick={() => onOpenWorktree?.(item.path)}
                     oncontextmenu={(event) => {
                       event.preventDefault();
@@ -1567,16 +1566,13 @@
       </section>
     {/if}
   </div>
-</aside>
+</div>
 
 {#if activeMenu}
   <ContextMenu
     request={activeMenu}
     returnFocus={menuReturnFocus}
-    onClose={() => {
-      activeMenu = null;
-      menuReturnFocus = null;
-    }}
+    onClose={resetMenu}
   />
 {/if}
 
@@ -1592,59 +1588,8 @@
     -webkit-user-select: none;
   }
 
-  /* 主视图是并排的分段：一行说清「看什么」，把竖向空间留给下面的分支与储藏。 */
-  .wb-nav {
-    display: flex;
-    gap: var(--space-2);
-    margin: 0 var(--space-6) 0 var(--space-8);
-    padding: var(--space-2);
-    border-radius: var(--radius);
-    background: var(--hover);
-    flex: none;
-  }
-
-  .wb-nav-item {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-6);
-    flex: 1 1 auto;
-    min-width: 0;
-    height: var(--control-h-28);
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-sm);
-    color: var(--fg-muted);
-    font-size: var(--text-sm);
-    font-weight: var(--weight-medium);
-    transition: var(--transition-interactive);
-  }
-  .wb-nav-item:hover {
-    color: var(--fg);
-  }
-  .wb-nav-item.active {
-    background: var(--segmented-active-bg);
-    color: var(--fg);
-    font-weight: var(--weight-semibold);
-    box-shadow: var(--segmented-active-shadow);
-  }
-  .wb-nav-item.active > :global(.icon) {
-    color: var(--accent-text);
-  }
-  .wb-nav-item:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -2px;
-  }
-  /* 有审查时是四项，图标让位给文字和计数。 */
-  .wb-nav:has(> :nth-child(4)) .wb-nav-item > :global(.icon) {
-    display: none;
-  }
-
-  .wb-nav-label {
-    white-space: nowrap;
-  }
-
   .wb-filter {
-    padding: var(--space-8) var(--space-6) var(--space-4) var(--space-8);
+    padding: var(--space-8);
     flex: none;
   }
 
@@ -1670,10 +1615,11 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
-    padding: 0 var(--space-6) var(--space-12);
+    padding: 0 var(--space-8) var(--space-12);
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: var(--space-2);
+    overscroll-behavior: contain;
   }
 
   .wb-empty-filter {
@@ -1687,17 +1633,39 @@
     text-align: center;
   }
 
+  .wb-empty-filter { overflow-wrap: anywhere; }
+  .wb-section[hidden] { display: none; }
+  .wb-read-errors {
+    display: grid;
+    gap: var(--space-2);
+    margin: 0 var(--space-8) var(--space-4);
+    padding: var(--space-4) var(--space-8);
+    border-radius: var(--radius-sm);
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    font-size: var(--text-sm);
+  }
+  .wb-read-errors > div { display: flex; align-items: center; gap: var(--space-6); }
+  .wb-retry { margin-left: auto; padding: var(--space-4); font-weight: var(--weight-semibold); }
+  .wb-retry:hover { text-decoration: underline; }
+
   .wb-section {
     display: flex;
     flex-direction: column;
     min-width: 0;
   }
 
+  .wb-section:has(.wb-list, .wb-section-empty):not(:last-child) {
+    margin-bottom: var(--space-4);
+    padding-bottom: var(--space-6);
+    border-bottom: 1px solid var(--border);
+  }
+
   .wb-section-head {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    min-height: var(--control-h-26);
+    min-height: var(--control-h-30);
   }
 
   .wb-section-toggle {
@@ -1706,16 +1674,18 @@
     gap: var(--space-6);
     flex: 1 1 auto;
     min-width: 0;
-    height: var(--control-h-26);
-    padding: 0 var(--space-4);
+    height: var(--control-h-30);
+    padding: 0 var(--space-6);
     border-radius: var(--radius-sm);
-    color: var(--fg-muted);
-    font-size: var(--text-xs);
+    color: var(--fg-dimmed);
+    font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
     text-align: left;
     transition: var(--transition-colors);
   }
+  .wb-section-toggle :global(.icon:first-child) { color: var(--fg-subtle); }
+  .wb-section-toggle[aria-expanded="true"] { color: var(--fg); }
   .wb-section-toggle:hover {
     background: var(--hover);
     color: var(--fg);
@@ -1757,7 +1727,7 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    padding-left: var(--space-4);
+    padding-left: var(--space-16);
   }
   .wb-list.virtualized {
     gap: 0;
@@ -1778,7 +1748,7 @@
     padding: 0 var(--space-6);
     border-radius: var(--radius-sm);
     color: var(--fg-muted);
-    font-size: var(--text-xs);
+    font-size: var(--text-sm);
     font-weight: var(--weight-medium);
     text-align: left;
     transition: var(--transition-colors);
@@ -1810,17 +1780,22 @@
     transition: var(--transition-colors);
   }
   .wb-row-shell.indent {
-    padding-left: var(--space-12);
+    margin-left: var(--space-16);
   }
   .wb-row-shell:hover {
     background: var(--hover);
   }
-  .wb-row-shell.focused {
-    background: var(--accent-softer);
-    color: var(--accent-text);
-  }
   .wb-row-shell.current {
+    color: var(--accent-text);
     font-weight: var(--weight-semibold);
+  }
+  .wb-row-shell.current:not(:hover) {
+    background: var(--accent-softer);
+  }
+  .wb-row-shell.focused {
+    background: var(--accent-soft);
+    box-shadow: inset 2px 0 var(--accent);
+    color: var(--accent-text);
   }
   .wb-row-shell.drop-target {
     background: var(--accent-soft);
@@ -1838,7 +1813,7 @@
     padding: 0 var(--space-6);
     border-radius: var(--radius-sm);
     color: inherit;
-    font-size: var(--text-sm);
+    font-size: var(--text-base);
     text-align: left;
   }
   .wb-row-main:focus-visible {
@@ -1866,7 +1841,11 @@
   }
 
   .wb-row-meta {
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 48%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: var(--text-xs);
     color: var(--fg-subtle);
     font-variant-numeric: tabular-nums;
@@ -1881,7 +1860,7 @@
     gap: var(--space-4);
     flex: none;
     font-family: var(--mono);
-    font-size: var(--text-micro);
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .wb-ahead {

@@ -2,7 +2,7 @@
   import { tick, untrack } from "svelte";
   import { api } from "../api";
   import { codePrefs, codeRowHeight } from "../code-prefs.svelte";
-  import { fileTone, matchSnippet } from "../file-kind";
+  import { fileTone, matchRange, matchSnippet } from "../file-kind";
   import { trackCodeScroll } from "../codeScroll.svelte";
   import { normalizeError } from "../errors";
   import { appendFileWindow, prependFileWindow } from "../file-window";
@@ -19,7 +19,7 @@
   import { codeContentSize, codeRuler, rulerPadding, visibleRange } from "../layout";
   import { copyPathEntries, copyPathSubmenu, externalToolMenuEntries, joinMenuGroups } from "../menu-helpers";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
-  import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import { effectiveShortcutLabel, formatShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
   import Kbd from "./Kbd.svelte";
   import { languageName } from "../syntax/languages";
   import { createHighlight } from "../syntax/highlight.svelte";
@@ -63,6 +63,7 @@
     /** 统一文件定位的目标行与序号：序号变化时读取目标附近页并滚动过去。 */
     line?: number | null;
     lineSerial?: number;
+    lineMatch?: { text: string; column: number };
     generation: number;
     /** 文件本身的元数据版本；有版本时，无关仓库变化不重读。 */
     contentVersion?: string | null;
@@ -82,6 +83,7 @@
     includeIgnored?: boolean;
     /** 左栏当前是搜索面板而不是目录树：空态提示要跟着改，不能让人去点一棵不存在的树。 */
     searchPanelOpen?: boolean;
+    onBrowse?: (mode: "tree" | "path" | "content") => void;
     /** 编辑会话表；不传时用应用内唯一的那一份。 */
     editor?: FileEditor;
     /** 外部（差异、任务净差异）要求进入编辑：序号变化且路径已选中时生效。 */
@@ -121,6 +123,7 @@
     missingPath = null,
     line = null,
     lineSerial = 0,
+    lineMatch,
     generation,
     contentVersion = null,
     reloadKey = 0,
@@ -133,6 +136,7 @@
     onRevealPath,
     includeIgnored = false,
     searchPanelOpen = false,
+    onBrowse,
     editor = fileEditor,
     editRequest = null,
     editReturn = null,
@@ -227,6 +231,7 @@
   let wrap = $state(false);
   let view = $state<"source" | "image">("source");
   let hitLine = $state<number | null>(null);
+  let hitMatch = $state<{ text: string; column: number }>();
   let activeLine = $state<number | null>(null);
   let headWidth = $state(0);
   /**
@@ -422,6 +427,7 @@
   /** 只有当前工作区的文本才给编辑入口；最终能否编辑仍以后端完整快照为准。 */
   let canEdit = $derived(Boolean(path && !missingPath && (editing || content?.kind === "text")));
   let editLine = $state<number | null>(null);
+  let editOwner = $state("");
   let editLineSerial = $state(0);
   let editAlign = $state<"center" | "top">("center");
   let showReturn = $derived(Boolean(editReturn && path && editReturn.path === path));
@@ -432,11 +438,12 @@
 
   function startEdit(line: number | null = null, align: "center" | "top" = "center"): void {
     if (!path || missingPath) return;
+    editOwner = JSON.stringify([opened.summary.path, path]);
     editLine = line;
     editAlign = align;
     editLineSerial += 1;
     // 从查看切过来：文件内查找、跳行与整份选中都属于只读视图，先收起。
-    searchOpen = false;
+    if (searchOpen) closeSearch();
     gotoOpen = false;
     allSelected = false;
     void editor.open(opened.summary.path, path, editContext());
@@ -448,7 +455,7 @@
    */
   function readingLine(): number | null {
     if (wrap || view !== "source" || (isMarkdown && documentMode === "preview")) return null;
-    const top = Math.floor(scrollTop / rowHeight) + 1;
+    const top = pageOffset + Math.floor(scrollTop / rowHeight) + 1;
     return top > 1 ? top : null;
   }
 
@@ -551,10 +558,17 @@
 
   function segmentsAt(index: number) {
     const text = lines[index] ?? "";
-    return lineSegments(text, syntax.at(index), null, false);
+    const range = hitLine === pageOffset + index + 1 && hitMatch
+      ? matchRange(text, hitMatch.text, hitMatch.column) : null;
+    return lineSegments(text, syntax.at(index), range, false);
   }
 
   function resetContent(): void {
+    serial += 1;
+    loading = loadingMore = loadingPrevious = false;
+    hitMatch = undefined;
+    gotoOpen = false;
+    allSelected = false;
     matchCursor = -1;
     content = null;
     lines = [];
@@ -566,6 +580,7 @@
     searchResult = null;
     searchError = null;
     searchQuery = "";
+    composingSearch = false;
     searchOpen = false;
     wrap = false;
     view = "source";
@@ -602,10 +617,10 @@
     try {
       const page = await api.repositoryFileContent(repoPath, target, offset, undefined, generationAtStart, nextId());
       if (token !== serial || path !== target || opened.summary.path !== repoPath) return;
-      if (page.generation > generationAtStart) onGeneration(page.generation);
-      if (page.generation < opened.generation && attempt === 0) {
-        void read(target, offset, append, opened.generation, attempt + 1);
-        return;
+      if (page.generation > opened.generation) onGeneration(page.generation);
+      if (page.generation < opened.generation) {
+        if (attempt === 0) return await read(target, offset, append, opened.generation, attempt + 1);
+        throw new Error("读取时工作区再次发生变化，请重试。");
       }
       // 目录监听尚未更新时文件也可能已变；不能把新版本的下一页接到旧正文上。
       if (append && content?.version && page.version && content.version !== page.version) {
@@ -642,9 +657,8 @@
       if (token !== serial || path !== target || opened.summary.path !== repoPath) return;
       const normalized = normalizeError(failure);
       if (normalized.code === "stale" && normalized.generation !== undefined && attempt === 0) {
-        onGeneration(normalized.generation);
-        void read(target, offset, append, normalized.generation, attempt + 1);
-        return;
+        if (normalized.generation > opened.generation) onGeneration(normalized.generation);
+        return await read(target, offset, append, Math.max(opened.generation, normalized.generation), attempt + 1);
       }
       if (!append) {
         content = null;
@@ -659,32 +673,6 @@
       }
     }
   }
-
-  /**
-   * 有元数据版本时只跟随当前文件变化；没有版本则按仓库代次保守重读。
-   * 无关文件变化不清空分页、滚动位置、选择或高亮，也不重发正在读取的请求。
-   */
-  let lastRead = "";
-  $effect(() => {
-    const target = path;
-    const repoPath = opened.summary.path;
-    const version = fileVersion;
-    const generationNow = generation;
-    const key = reloadKey;
-    const visible = active;
-    untrack(() => {
-      if (!target) {
-        lastRead = "";
-        resetContent();
-        return;
-      }
-      if (!visible) return;
-      const signature = JSON.stringify([repoPath, target, version, key]);
-      if (signature === lastRead && (content?.path === target || loading)) return;
-      lastRead = signature;
-      void read(target, 0, false, generationNow);
-    });
-  });
 
   /* 路径变化时清空上一份内容与搜索，避免把上一个文件的结果当成当前文件的。 */
   let lastPath: string | null = null;
@@ -712,6 +700,35 @@
     });
   });
 
+  /**
+   * 有元数据版本时只跟随当前文件变化；没有版本则按仓库代次保守重读。
+   * 无关文件变化不清空分页、滚动位置、选择或高亮，也不重发正在读取的请求。
+   */
+  let lastRead = "";
+  $effect(() => {
+    const target = path;
+    const repoPath = opened.summary.path;
+    const version = fileVersion;
+    const generationNow = generation;
+    const key = reloadKey;
+    const visible = active;
+    untrack(() => {
+      if (!target) {
+        lastRead = "";
+        return;
+      }
+      if (!visible) return;
+      const signature = JSON.stringify([repoPath, target, version, key]);
+      if (signature === lastRead && (content?.path === target || loading)) return;
+      lastRead = signature;
+      // 同一次打开已经指定目标行时，后面的定位逻辑直接读取目标页，避免再读一遍首页。
+      if (line && line > 0 && lineSerial !== lastLineSerial && !editing) return;
+      hitLine = null;
+      hitMatch = undefined;
+      void read(target, 0, false, generationNow);
+    });
+  });
+
   /*
    * 文件版本或重读信号前进：旧命中的行号不再可信。
    * 这里必须把结果显示一起撤下——只收起行号、留着旧匹配列表，
@@ -720,14 +737,10 @@
   $effect(() => {
     const version = fileVersion;
     const key = reloadKey;
-    if (searchResult === null) return;
+    if (!searchResult && !searching && !searchError) return;
     if (resultVersion === version && resultKey === key) return;
     untrack(() => {
-      searchSerial += 1;
-      searching = false;
-      searchResult = null;
-      searchError = null;
-      hitLine = null;
+      invalidateSearch();
     });
   });
 
@@ -736,7 +749,7 @@
   $effect(() => {
     const serial = lineSerial;
     const target = line;
-    if (serial === lastLineSerial) return;
+    if (!active || serial === lastLineSerial) return;
     lastLineSerial = serial;
     untrack(() => {
       if (target === null || target <= 0 || !path) return;
@@ -744,8 +757,15 @@
       // 同一序号在往返/再访问时不再代表「新的定位」。
       appliedLineSerial = serial;
       // 搜索命中、跳到行都要落在源码上：显式行定位优先于保存的阅读模式。
+      if (editing) {
+        editOwner = JSON.stringify([opened.summary.path, path]);
+        editLine = target;
+        editLineSerial += 1;
+        editAlign = "center";
+        return;
+      }
       if (isMarkdownPath(path)) setDocumentMode("source");
-      void jumpTo(target);
+      void jumpTo(target, lineMatch, !!lineMatch);
     });
   });
 
@@ -916,7 +936,8 @@
     try {
       const page = await api.repositoryFileContent(repoPath, target, start, end - start, generationAtStart, nextId());
       if (token !== serial || path !== target || opened.summary.path !== repoPath || pageOffset !== end) return;
-      if (page.generation > generationAtStart) onGeneration(page.generation);
+      if (page.generation < opened.generation) return;
+      if (page.generation > opened.generation) onGeneration(page.generation);
       // 文件已变化：不能把新版本的行拼到旧正文前面，从头重读。
       if (page.kind !== "text" || (version && page.version && version !== page.version)) {
         void read(target, 0, false, page.generation);
@@ -981,23 +1002,34 @@
   });
 
   /** 跳到指定行：目标不在已加载页时按偏移重新读取，而不是只滚动 DOM。 */
-  async function jumpTo(line: number): Promise<void> {
+  async function jumpTo(line: number, match?: { text: string; column: number }, withContext = false): Promise<void> {
     if (!path) return;
     const target = Math.max(1, Math.trunc(line));
-    if (target - 1 >= pageOffset && target - 1 < pageOffset + lines.length) {
-      hitLine = target;
-      revealLine(target);
-      return;
-    }
+    const file = path;
+    const repo = opened.summary.path;
     hitLine = target;
-    await read(path, target - 1, false, generation);
-    // 读取完成后滚动到命中行。
-    queueMicrotask(() => revealLine(target));
+    hitMatch = match;
+    if (target - 1 < pageOffset || target - 1 >= pageOffset + lines.length) {
+      const offset = Math.max(0, target - 1 - (withContext ? 8 : 0));
+      await read(file, offset, false, generation);
+      if (path !== file || opened.summary.path !== repo || hitLine !== target || !active) return;
+      // 极长的行可能在目标行前触及单次读取上限。
+      if (withContext && hasMore && target > pageOffset + lines.length) {
+        await read(file, target - 1, false, generation);
+      }
+    }
+    await tick();
+    if (path !== file || opened.summary.path !== repo || hitLine !== target || !active || !lines.length) return;
+    if (target > pageOffset + lines.length) {
+      hitLine = null;
+      documentNotice = "文件比定位目标短，已显示最后可读的内容。";
+      revealLine(pageOffset + lines.length);
+    } else revealLine(target);
   }
 
   function revealLine(line: number): void {
     if (wrap) {
-      document.querySelector<HTMLElement>(`[data-file-line="${line}"]`)?.scrollIntoView({ block: "center" });
+      contentRoot?.querySelector<HTMLElement>(`[data-file-line="${line}"]`)?.scrollIntoView?.({ block: "center" });
       return;
     }
     const index = line - 1 - pageOffset;
@@ -1038,10 +1070,10 @@
     const match = searchResult?.matches[index];
     if (!match) return;
     matchCursor = index;
-    void jumpTo(match.line);
+    void jumpTo(match.line, { text: searchQuery, column: match.column });
     // 匹配列表跟着滚到当前那一条，键盘走动时也看得见位置。
     void tick().then(() =>
-      document.querySelector<HTMLElement>(`[data-match-index="${index}"]`)?.scrollIntoView?.({ block: "nearest" }),
+      contentRoot?.querySelector<HTMLElement>(`[data-match-index="${index}"]`)?.scrollIntoView?.({ block: "nearest" }),
     );
   }
 
@@ -1051,20 +1083,18 @@
    */
   async function runSearch(): Promise<void> {
     const query = searchQuery.trim();
-    if (!path || !query) {
-      searchResult = null;
-      searchError = null;
-      return;
-    }
-    const token = ++searchSerial;
+    invalidateSearch();
+    if (!path || !query || !searchOpen) return;
+    const token = searchSerial;
     const repoPath = opened.summary.path;
     const targetPath = path;
     const targetGeneration = generation;
     const targetVersion = fileVersion;
     const targetKey = reloadKey;
     const scope: RepositorySearchScope = { kind: "file", path: targetPath };
+    resultVersion = targetVersion;
+    resultKey = targetKey;
     searching = true;
-    searchError = null;
     try {
       const result = await api.repositoryContentSearch(repoPath, query, scope, false, 200, targetGeneration, nextId());
       if (token !== searchSerial) return;
@@ -1075,8 +1105,6 @@
         return;
       }
       if (result.generation > generation) onGeneration(result.generation);
-      resultVersion = targetVersion;
-      resultKey = targetKey;
       searchResult = result;
       matchCursor = -1;
     } catch (failure) {
@@ -1095,9 +1123,10 @@
    * 只重读不重找会把搜索框留在手里却什么都不显示，等于又让用户自己再点一次。
    */
   async function reloadAndSearch(): Promise<void> {
-    if (!path) return;
+    if (!path || loading) return;
+    const token = searchSerial;
     await read(path, 0, false, generation);
-    if (searchQuery.trim()) await runSearch();
+    if (token === searchSerial && searchOpen && !error) await runSearch();
   }
 
   /**
@@ -1106,13 +1135,13 @@
    * role="alert" 会播报原因，「重试查找 / 重新读取文件」也仍可 Tab 回去。
    */
   async function retrySearch(): Promise<void> {
-    await runSearch();
     searchInput?.focus();
+    await runSearch();
   }
 
   async function retryReloadAndSearch(): Promise<void> {
-    await reloadAndSearch();
     searchInput?.focus();
+    await reloadAndSearch();
   }
 
   function openSearch(): void {
@@ -1159,12 +1188,31 @@
     return onRevealPath(target.path, null);
   }
 
-  function closeSearch(): void {
-    searchOpen = false;
-    searchQuery = "";
+  function invalidateSearch(): void {
+    searchSerial += 1;
+    searching = false;
     searchResult = null;
     searchError = null;
+    if (matchCursor >= 0) {
+      hitLine = null;
+      hitMatch = undefined;
+    }
     matchCursor = -1;
+  }
+
+  let composingSearch = false;
+  function changeSearch(value: string, composing = false): void {
+    if (value === searchQuery && !composing && (searching || searchResult)) return;
+    searchQuery = value;
+    if (composing || composingSearch) invalidateSearch();
+    else void runSearch();
+  }
+
+  function closeSearch(): void {
+    composingSearch = false;
+    searchOpen = false;
+    searchQuery = "";
+    invalidateSearch();
     hitLine = null;
     // 只有焦点本来就在搜索框里（键盘关闭）才交还给代码区；鼠标点关闭不抢焦点。
     if (searchInput && document.activeElement === searchInput) scroller?.focus({ preventScroll: true });
@@ -1176,7 +1224,7 @@
    */
   function onContentKey(event: KeyboardEvent): void {
     // 编辑模式的按键归编辑器：只读视图的查找、跳行与整份选中都不在这里接管。
-    if (editing) return;
+    if (editing || event.defaultPrevented || isImeComposing(event)) return;
     const mod = event.metaKey || event.ctrlKey;
     if (allSelected && event.key === "Escape") {
       event.preventDefault();
@@ -1206,7 +1254,7 @@
     } else if (key === "g") {
       event.preventDefault();
       event.stopPropagation();
-      searchOpen = false;
+      if (searchOpen) closeSearch();
       void openGoto();
     }
   }
@@ -1737,10 +1785,12 @@
             title="范围：只在这个文件的当前内容里查找，不搜其他文件，也不筛目录树"
             autocomplete="off"
             spellcheck="false"
-            bind:value={searchQuery}
-            oninput={() => void runSearch()}
+            value={searchQuery}
+            oncompositionstart={() => { composingSearch = true; invalidateSearch(); }}
+            oncompositionend={(event) => { composingSearch = false; changeSearch(event.currentTarget.value); }}
+            oninput={(event) => changeSearch(event.currentTarget.value, event instanceof InputEvent && event.isComposing)}
             onkeydown={(event) => {
-              if (event.isComposing) return;
+              if (composingSearch || isImeComposing(event)) return;
               if (event.key === "Escape") {
                 event.preventDefault();
                 closeSearch();
@@ -1821,6 +1871,7 @@
             autocomplete="off"
             bind:value={gotoValue}
             onkeydown={(event) => {
+              if (isImeComposing(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 submitGoto();
@@ -1844,22 +1895,24 @@
     {/if}
 
     {#if editing && editSession}
-      <RepositoryTextEditor
-        session={editSession}
-        name={parts.name}
-        {language}
-        writeLocked={disabled}
-        line={editLine}
-        lineSerial={editLineSerial}
-        lineAlign={editAlign}
-        returnLabel={showReturn ? editReturn?.label ?? null : null}
-        onReturn={() => editReturn?.run()}
-        onInput={(next) => path && editor.input(opened.summary.path, path, next)}
-        onSave={() => void saveEdit()}
-        onRevert={() => path && editor.revert(opened.summary.path, path)}
-        onReload={reloadEdit}
-        onExit={stopEdit}
-      />
+      {#key editSession.id}
+        <RepositoryTextEditor
+          session={editSession}
+          name={parts.name}
+          {language}
+          writeLocked={disabled}
+          line={editOwner === JSON.stringify([opened.summary.path, path]) ? editLine : null}
+          lineSerial={editLineSerial}
+          lineAlign={editAlign}
+          returnLabel={showReturn ? editReturn?.label ?? null : null}
+          onReturn={() => editReturn?.run()}
+          onInput={(next) => path && editor.input(opened.summary.path, path, next)}
+          onSave={() => void saveEdit()}
+          onRevert={() => path && editor.revert(opened.summary.path, path)}
+          onReload={reloadEdit}
+          onExit={stopEdit}
+        />
+      {/key}
     {:else if blameShown && path}
       <BlamePane
         bind:this={blamePane}
@@ -1942,7 +1995,7 @@
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <span class="ln" aria-hidden="true" title="点击高亮此行" onclick={() => toggleLineMark(no)}>{no}</span>
-              <span class="code">{#each segmentsAt(index) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span>
+              <span class="code">{#each segmentsAt(index) as seg, i (i)}{#if seg.m}<mark class="file-match">{seg.t}</mark>{:else if seg.k}<span class={seg.k}>{seg.t}</span>{:else}{seg.t}{/if}{/each}</span>
             </div>
           {/each}
         </div>
@@ -1980,7 +2033,7 @@
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <span class="ln" aria-hidden="true" title="点击高亮此行" onclick={() => toggleLineMark(no)}>{no}</span>
-                  <span class="code"><span class="code-in" data-len={line.length || 1}>{#each segmentsAt(absolute) as seg, i (i)}{#if !seg.k}{seg.t}{:else}<span class={seg.k}>{seg.t}</span>{/if}{/each}</span></span>
+                  <span class="code"><span class="code-in" data-len={line.length || 1}>{#each segmentsAt(absolute) as seg, i (i)}{#if seg.m}<mark class="file-match">{seg.t}</mark>{:else if seg.k}<span class={seg.k}>{seg.t}</span>{:else}{seg.t}{/if}{/each}</span></span>
                 </div>
               {/each}
             </div>
@@ -2076,10 +2129,26 @@
       <strong>选择一个文件开始浏览</strong>
       <p>{searchPanelOpen ? "在左侧搜索结果里选一条，或直接按路径打开；关闭搜索（Esc）回到目录树。" : "在左侧目录树中点选文件，或直接按路径打开。"}</p>
       <ul class="file-welcome-keys">
-        <li data-welcome-key="files.quickOpen"><span>按路径打开</span><Kbd command="files.quickOpen" /></li>
-        <li data-welcome-key="view.find"><span>筛选文件树</span><Kbd command="view.find" /></li>
-        <li data-welcome-key="files.search"><span>搜索文件内容</span><Kbd command="files.search" /></li>
-        <li data-welcome-key="file.back"><span>后退 / 前进</span><span class="file-welcome-pair"><Kbd command="file.back" /><Kbd command="file.forward" /></span></li>
+        {#each ([
+          { mode: "path", id: "files.quickOpen", icon: "file", title: "按路径打开", label: "打开路径搜索" },
+          { mode: "tree", id: "view.find", icon: "filter", title: "筛选文件树", label: "聚焦文件树筛选" },
+          { mode: "content", id: "files.search", icon: "search", title: "搜索文件内容", label: "打开全文搜索" },
+        ] as const) as item (item.id)}
+          <li data-welcome-key={item.id}>
+            {#if onBrowse}
+              <button type="button" aria-label={item.label} onclick={() => onBrowse?.(item.mode)}>
+                <Icon name={item.icon} size={14} />
+                <span>{item.title}</span>
+                <Kbd command={item.id} />
+              </button>
+            {:else}
+              <span>{item.title}</span><Kbd command={item.id} />
+            {/if}
+          </li>
+        {/each}
+        {#if recentFiles.length || !onBrowse}
+          <li data-welcome-key="file.back"><span>后退 / 前进</span><span class="file-welcome-pair"><Kbd command="file.back" /><Kbd command="file.forward" /></span></li>
+        {/if}
       </ul>
       {#if recentFiles.length > 0 && nav?.history}
         <section class="file-recent" aria-label="最近打开">

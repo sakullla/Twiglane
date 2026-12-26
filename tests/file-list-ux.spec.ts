@@ -126,6 +126,24 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     expect(screen.getByRole("option", { name: "src/app.ts" })).toBeTruthy();
   });
 
+  it("往返仓库时分别记住折叠、状态筛选，切换期间的菜单不会带到另一仓库", async () => {
+    const { rerender } = renderList({ repository: "/a" });
+    const group = () => screen.getByRole("button", { name: "未暂存的改动（3）" });
+    await fireEvent.click(group());
+    await rerender({ repository: "/b" });
+    expect(group().getAttribute("aria-expanded")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "新增与未跟踪" }));
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await rerender({ repository: "/a" });
+    expect(group().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("menuitemradio")).toBeNull();
+    expect(screen.queryByText("状态：新增与未跟踪")).toBeNull();
+    await rerender({ repository: "/b" });
+    expect(screen.getByText("状态：新增与未跟踪")).toBeTruthy();
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+  });
+
   it("ADR-4 #1：冲突行回车打开这个文件的冲突处理，行内处理按钮仍在；普通行回车不触发冲突处理", async () => {
     const { onResolve } = renderList({ selected: { path: "src/conflict.ts", side: "unstaged" } as FileSelection });
     const list = document.querySelector<HTMLElement>(".file-list")!;
@@ -155,7 +173,10 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     const visibleNames = screen.getAllByRole("option").map((el) => el.getAttribute("aria-label"));
     expect(visibleNames).toEqual(["src/new-untracked.ts", "docs/added.md"]);
 
-    // 分组头真实计数与全部暂存范围不受筛选影响
+    // 分组头真实计数与全部暂存范围不受筛选影响，额外说明筛选外数量。
+    const groupStage = screen.getByRole("button", { name: "全部暂存" });
+    expect(groupStage.title).toContain("含筛选外 2 个");
+    expect(document.getElementById(groupStage.getAttribute("aria-describedby")!)?.textContent).toBe(groupStage.title);
     expect(screen.getByRole("button", { name: "未暂存的改动（3）" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "已暂存（2）" })).toBeTruthy();
     await fireEvent.click(screen.getByRole("button", { name: "全部暂存" }));
@@ -251,13 +272,13 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
     expect(bar.textContent).toContain("已选中 3 项");
     expect(bar.textContent).toContain("含 1 个冲突");
 
-    await fireEvent.click(screen.getByRole("button", { name: "批量暂存" }));
+    await fireEvent.click(screen.getByRole("button", { name: "暂存 1 个文件" }));
     expect(onBatchStage).toHaveBeenCalledWith(["src/app.ts"]);
 
-    await fireEvent.click(screen.getByRole("button", { name: "批量取消暂存" }));
+    await fireEvent.click(screen.getByRole("button", { name: "取消暂存 1 个文件" }));
     expect(onBatchUnstage).toHaveBeenCalledWith(["docs/added.md"]);
 
-    await fireEvent.click(screen.getByRole("button", { name: "批量放弃修改" }));
+    await fireEvent.click(screen.getByRole("button", { name: "放弃 2 个文件的更改" }));
     expect(onBatchDiscard).toHaveBeenCalledWith(["src/app.ts", "docs/added.md"]);
 
     await fireEvent.click(screen.getByRole("button", { name: "复制已选路径" }));
@@ -265,6 +286,28 @@ describe("FileList 分组折叠、状态筛选与多选批量操作条", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "退出多选" }));
     expect(onClearMultiSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("批量选择跨筛选时可仅保留匹配的那一侧，导航只经过实际可见的文件", async () => {
+    const same = makeFile({ path: "src/part.ts", unstaged: "deleted", staged: "modified" });
+    const own: FileSelection = { path: same.path, side: "unstaged" };
+    const keep: FileSelection = { path: same.path, side: "staged" };
+    const { component, onMultiSelect, onQuery } = renderList({
+      files: [same, ...SAMPLE_FILES],
+      selected: own,
+      selectedSet: [own, keep, { path: "docs/added.md", side: "staged" }],
+      query: "src/",
+    });
+    expect(screen.getByText("含筛选外 1 项")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "按变更状态筛选" }));
+    await fireEvent.click(screen.getByRole("menuitemradio", { name: "修改" }));
+    expect(screen.getByText("含筛选外 2 项")).toBeTruthy();
+    expect(component.navigationRows().map((row) => [row.path, row.side])).toEqual([["src/app.ts", "unstaged"], [same.path, "staged"]]);
+    await fireEvent.click(screen.getByRole("button", { name: "仅保留匹配项" }));
+    expect(onMultiSelect).toHaveBeenCalledWith([keep], keep);
+    expect(document.activeElement).toBe(document.querySelector(".file-list"));
+    await fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(onQuery).toHaveBeenCalledWith("");
   });
 
   it("聚焦分组折叠按钮或组级动作按钮按 Space 时不被列表 onKey 拦截，不误触当前文件暂存", async () => {

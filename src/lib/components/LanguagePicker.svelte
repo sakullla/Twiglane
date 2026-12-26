@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import Popover from "./Popover.svelte";
   import { detectLanguage, languageName, LANGUAGE_OPTIONS } from "../syntax/languages";
   import { effectiveLanguage, languageOverride, PLAIN, setLanguageOverride, setSyntaxEnabled, syntaxPrefs } from "../syntax/prefs.svelte";
   import Icon from "./Icon.svelte";
@@ -10,16 +10,14 @@
    */
   interface Props {
     path: string;
+    contained?: boolean;
   }
 
-  let { path }: Props = $props();
+  let { path, contained = false }: Props = $props();
 
   let open = $state(false);
   let query = $state("");
-  let anchor = $state<HTMLDivElement | null>(null);
   let button = $state<HTMLButtonElement | null>(null);
-  let search = $state<HTMLInputElement | null>(null);
-  let menuStyle = $state("");
   let active = $state(0);
 
   let detected = $derived(detectLanguage(path));
@@ -46,69 +44,28 @@
   });
 
   $effect(() => {
-    if (!open) return;
-    const close = (event: MouseEvent) => {
-      if (anchor && !anchor.contains(event.target as Node)) open = false;
-    };
-    window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
+    if (open) active = query.trim() ? 0 : Math.max(0, choices.findIndex((choice) => choice.id === (override ?? null)));
   });
 
-  async function toggle() {
-    if (open) {
-      open = false;
-      return;
-    }
-    const rect = button?.getBoundingClientRect();
-    if (rect && typeof window !== "undefined") {
-      const right = Math.max(8, window.innerWidth - rect.right);
-      const room = Math.max(200, window.innerHeight - rect.bottom - 16);
-      menuStyle = `position:fixed;left:auto;bottom:auto;top:${rect.bottom + 6}px;right:${right}px;max-height:${Math.min(420, room)}px`;
-    }
+  function toggle() {
     query = "";
     active = Math.max(0, choices.findIndex((choice) => choice.id === (override ?? null)));
-    open = true;
-    await tick();
-    search?.focus();
-    scrollActive();
+    open = !open;
+  }
+
+  function close(refocus = true) {
+    open = false;
+    if (refocus) button?.focus({ preventScroll: true });
   }
 
   function pick(choice: Choice) {
     if (!syntaxPrefs.enabled) setSyntaxEnabled(true);
     setLanguageOverride(path, choice.id);
-    open = false;
-    button?.focus();
-  }
-
-  function scrollActive() {
-    void tick().then(() => anchor?.querySelector(".lang-option.active")?.scrollIntoView?.({ block: "nearest" }));
-  }
-
-  function onKey(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (query) {
-        query = "";
-        active = 0;
-        return;
-      }
-      open = false;
-      button?.focus();
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      active = Math.min(choices.length - 1, Math.max(0, active + step));
-      scrollActive();
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      const choice = choices[active];
-      if (choice) pick(choice);
-    }
+    close();
   }
 </script>
 
-<div class="menu-anchor lang-picker" bind:this={anchor}>
+<div class="menu-anchor lang-picker" class:contained>
   <button
     type="button"
     class="lang-chip"
@@ -123,39 +80,49 @@
     <Icon name="code" size={12} />
     <span class="truncate">{label}</span>
     {#if override}<span class="lang-pin" aria-hidden="true"></span>{/if}
+    {#if contained}<Icon name="chevron-down" size={12} />{/if}
   </button>
-  {#if open}
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="menu lang-menu" style={menuStyle} onkeydown={onKey}>
-      <div class="lang-search field sm">
-        <Icon name="search" size={13} />
-        <input
-          bind:this={search}
-          aria-label="搜索语言"
-          placeholder={`为 ${ext} 选择语言…`}
-          autocomplete="off"
-          spellcheck="false"
-          bind:value={query}
-          oninput={() => (active = 0)}
-        />
-        {#if query}
-          <button type="button" class="field-clear" tabindex="-1" aria-label="清空语言搜索" onclick={() => { query = ""; active = 0; search?.focus(); }}>
-            <Icon name="x" size={12} />
-          </button>
+  {#if open && button}
+    <Popover
+      {contained}
+      anchor={button}
+      label="语言"
+      searchLabel="搜索语言"
+      placeholder={`为 ${ext} 选择语言…`}
+      width={292}
+      maxHeight={420}
+      bind:query
+      bind:active
+      count={choices.length}
+      onChoose={(index) => choices[index] && pick(choices[index])}
+      onClose={close}
+    >
+      {#snippet notice()}
+        {#if contained || !syntaxPrefs.enabled}
+          <div class="lang-actions">
+            {#if contained}
+              <button type="button" class="btn btn-ghost btn-sm" onclick={() => close()}>
+                <Icon name="chevron-left" size={14} />差异工具
+              </button>
+            {/if}
+            {#if !syntaxPrefs.enabled}
+              <button type="button" class="btn btn-primary btn-sm" onclick={() => { setSyntaxEnabled(true); close(); }}>
+                打开语法高亮
+              </button>
+            {/if}
+          </div>
         {/if}
-      </div>
-      {#if !syntaxPrefs.enabled}
-        <button type="button" class="lang-enable" onclick={() => { setSyntaxEnabled(true); open = false; }}>
-          <Icon name="check-circle" size={13} />打开语法高亮
-        </button>
-      {/if}
-      <div class="lang-list" role="listbox" aria-label="语言">
+      {/snippet}
+      {#snippet list(listId)}
         {#each choices as choice, index (choice.id ?? "auto")}
           <button
             type="button"
             class="lang-option"
             class:active={index === active}
+            id={`${listId}-${index}`}
+            data-index={index}
             role="option"
+            tabindex="-1"
             aria-selected={(override ?? null) === choice.id}
             onmousemove={() => (active = index)}
             onclick={() => pick(choice)}
@@ -167,7 +134,7 @@
         {:else}
           <p class="lang-empty">没有匹配的语言</p>
         {/each}
-      </div>
-    </div>
+      {/snippet}
+    </Popover>
   {/if}
 </div>

@@ -15,6 +15,7 @@ import {
   lineWidth,
   MAX_RULER_CELLS,
   nextIndex,
+  pageStride,
   RULER_LINES,
   RULER_SAMPLE_CHARS,
   rulerPadding,
@@ -242,6 +243,15 @@ describe("工作区状态", () => {
     expect(nextIndex(0, "ArrowUp", 2)).toBe(0);
     expect(nextIndex(1, "End", 2)).toBe(1);
     expect(nextIndex(0, "ArrowDown", 0)).toBeNull();
+    const page = pageStride(308, 30);
+    expect(page).toBe(9);
+    expect(pageStride(0, 30)).toBe(1);
+    expect(nextIndex(0, "PageDown", 20)).toBeNull();
+    expect(nextIndex(-1, "PageDown", 20, page)).toBe(0);
+    expect(nextIndex(4, "PageDown", 20, page)).toBe(13);
+    expect(nextIndex(4, "PageUp", 20, page)).toBe(0);
+    expect(nextIndex(17, "PageDown", 20, page)).toBe(19);
+    expect(nextIndex(1, "PageUp", 0, page)).toBeNull();
     expect(scrollIndexIntoView(2, 0, 200, 40)).toBe(0);
     expect(scrollIndexIntoView(10, 0, 200, 40)).toBe(240);
     expect(scrollIndexIntoView(1, 80, 200, 40)).toBe(40);

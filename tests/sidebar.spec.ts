@@ -704,6 +704,23 @@ describe("自绘标题栏", () => {
 });
 
 describe("状态栏", () => {
+  it("底栏复制的是原始相对路径，警告和繁忙优先占用空间", async () => {
+    const path = "src/含 空格/گزارش/README.md";
+    const onCopyPath = vi.fn();
+    const props = { hasRepo: true, location: { label: "暂存区", path }, onCopyPath };
+    const { container, rerender } = render(StatusBar, { props });
+    const location = () => container.querySelector("[data-status-location]");
+    expect(location()?.textContent).toContain("暂存区");
+    await fireEvent.click(screen.getByRole("button", { name: `复制相对路径 ${path}` }));
+    expect(onCopyPath).toHaveBeenCalledWith(path);
+    await rerender({ ...props, busy: true });
+    expect(location()).toBeNull();
+    await rerender({ ...props, busy: false, warning: "未能读取文件" });
+    expect(location()).toBeNull();
+    await rerender({ ...props, warning: null });
+    expect(location()?.textContent).toContain(path);
+  });
+
   it("只保留后台状态与终端/刷新入口，不重复同步结论、分支名、改动数和冲突数", async () => {
     const onRefresh = vi.fn();
     const onToggleTerminal = vi.fn();
@@ -828,6 +845,83 @@ describe("命令面板", () => {
       run: vi.fn(),
     },
   ];
+
+  it("后台命令重排按标识保持焦点，已消失的命令不会被另一条命令替换执行", async () => {
+    const a = { ...commands[0], run: vi.fn() };
+    const b = { ...commands[1], run: vi.fn() };
+    const after = { ...a, id: "sync.push", title: "推送", run: vi.fn() };
+    const view = render(CommandPalette, { props: { open: true, commands: [a, b], onClose: vi.fn() } });
+    const input = screen.getByRole("combobox");
+    await fireEvent.keyDown(input, { key: "ArrowDown" });
+    await view.rerender({ commands: [after, a, b] });
+    expect(screen.getByRole("option", { selected: true }).textContent).toContain(b.title);
+    expect(input.getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option")[2].id);
+    await view.rerender({ commands: [after, a] });
+    expect(screen.queryByRole("option", { selected: true })).toBeNull();
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(after.run).not.toHaveBeenCalled();
+    expect(a.run).not.toHaveBeenCalled();
+    await fireEvent.keyDown(input, { key: "ArrowUp" });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(a.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("输入法选词、按键重复和静止鼠标不会误触发或改变选择", async () => {
+    const onClose = vi.fn();
+    const runs = [vi.fn(), vi.fn()];
+    render(CommandPalette, { props: { open: true, onClose, commands: commands.slice(0, 2).map((item, i) => ({ ...item, run: runs[i] })) } });
+    const input = screen.getByRole("combobox");
+    await fireEvent.compositionStart(input);
+    for (const key of ["ArrowDown", "Enter", "Escape"]) await fireEvent.keyDown(input, { key });
+    await fireEvent.compositionEnd(input);
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    await fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    await fireEvent.mouseEnter(screen.getAllByRole("option")[1]);
+    expect(screen.getByRole("option", { selected: true })).toBe(screen.getAllByRole("option")[0]);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(runs[0]).not.toHaveBeenCalled();
+    expect(runs[1]).not.toHaveBeenCalled();
+    await fireEvent.keyDown(input, { key: "End", ctrlKey: true });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs[1]).toHaveBeenCalledTimes(1);
+  });
+
+  it("仓库分类保留多词筛选，查无结果时可切回全部，限定时不会跳去搜索文件", async () => {
+    const onSearchText = vi.fn();
+    const list = Array.from({ length: 20 }, (_, i) => ({
+      id: `repo.switch:/work/team-${i}/demo`, title: "切换到 demo", keywords: `/work/team-${i}/demo`,
+      group: "仓库", run: vi.fn(),
+    }));
+    render(CommandPalette, { props: { open: true, commands: [...commands, ...list], onClose: vi.fn(), onSearchText } });
+    const input = screen.getByRole("combobox");
+    const all = screen.getByRole("button", { name: "全部" });
+    await fireEvent.keyDown(input, { key: "Tab" });
+    expect(document.activeElement).toBe(all);
+    await fireEvent.keyDown(all, { key: "ArrowRight" });
+    const switcher = screen.getByRole("button", { name: "切换仓库", pressed: true });
+    expect(document.activeElement).toBe(switcher);
+    await fireEvent.keyDown(switcher, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(input);
+    await fireEvent.input(input, { target: { value: "demo team-13" } });
+    expect(screen.getByRole("option").textContent).toContain("/work/team-13/demo");
+    await fireEvent.input(input, { target: { value: "marker" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSearchText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("option")).toBeNull();
+    await fireEvent.click(all);
+    expect((input as HTMLInputElement).value).toBe("marker");
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSearchText).toHaveBeenCalledWith("marker");
+  });
+
+  it("存储和建议中的重复命令仅列一次", () => {
+    globalThis.localStorage?.setItem("twiglane.paletteRecent", JSON.stringify(["view.history", "view.history"]));
+    render(CommandPalette, { props: {
+      open: true, commands, onClose: vi.fn(), suggested: ["view.changes", "view.changes"],
+    } });
+    expect(screen.getAllByRole("option")).toHaveLength(commands.length);
+  });
 
   it("方向键移动、回车执行选中项", async () => {
     const runs = commands.map(() => vi.fn());
@@ -1020,6 +1114,30 @@ describe("命令面板", () => {
     const [one, two] = screen.getAllByRole("option");
     expect(one.querySelector(".palette-detail")?.textContent).toBe("/work/alpha/demo");
     expect(two.querySelector(".palette-detail")).toBeNull();
+  });
+
+  it("运行命令前解除背景隔离，任务已经接管的焦点不会被原入口抢回", async () => {
+    const origin = document.createElement("button");
+    const destination = document.createElement("input");
+    document.body.append(origin, destination);
+    origin.focus();
+    const run = vi.fn(() => {
+      expect(destination.hasAttribute("inert")).toBe(false);
+      destination.focus();
+    });
+    try {
+      const view = render(CommandPalette, { props: {
+        open: true, onClose: vi.fn(), commands: [{ id: "workbench.tabs", group: "仓库", title: "查找已打开的仓库标签", run }],
+      } });
+      expect(destination.hasAttribute("inert")).toBe(true);
+      await fireEvent.keyDown(screen.getByRole("combobox", { name: "搜索命令" }), { key: "Enter" });
+      expect(run).toHaveBeenCalledOnce();
+      await view.rerender({ open: false });
+      expect(document.activeElement).toBe(destination);
+    } finally {
+      origin.remove();
+      destination.remove();
+    }
   });
 
   it("焦点在选项上时 Esc 关掉面板并把焦点还给触发元素", async () => {
@@ -1253,6 +1371,47 @@ describe("起始页", () => {
       expect(screen.getByText("共 500 个")).toBeTruthy();
     });
 
+    it("无需预先记住仓库名称即可从第五行向下翻页，换页后回车与右键均指向可见结果", async () => {
+      const { onOpen, onContextMenu } = renderMany();
+      const buttons = () => [...document.querySelectorAll<HTMLButtonElement>(".welcome-recent > button")];
+      buttons()[4].focus();
+      await fireEvent.keyDown(buttons()[4], { key: "ArrowDown" });
+      expect(names()[0]).toBe("repo-5");
+      expect(document.activeElement).toBe(buttons()[0]);
+      await fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+      expect(document.activeElement).toBe(buttons()[4]);
+      await fireEvent.keyDown(document.activeElement!, { key: "PageDown" });
+      expect(document.activeElement).toBe(buttons()[4]);
+      await fireEvent.keyDown(document.activeElement!, { key: "ContextMenu" });
+      expect(onContextMenu).toHaveBeenCalledWith(many[9], expect.anything());
+      await fireEvent.input(box(), { target: { value: "repo-2" } });
+      expect(names()[0]).toBe("repo-2");
+      await fireEvent.click(screen.getByRole("button", { name: "下一页仓库" }));
+      expect(names()[0]).toBe("repo-24");
+      await fireEvent.keyDown(box(), { key: "Enter" });
+      expect(onOpen).toHaveBeenCalledWith(many[24].path);
+      await fireEvent.click(screen.getByRole("button", { name: "清空搜索" }));
+      expect(document.activeElement).toBe(box());
+      expect(names()[0]).toBe("repo-0");
+    });
+
+    it("远端名称、真实主机与路径可组合检索，内部 SSH 标识不作为显示文字", async () => {
+      const onOpen = vi.fn();
+      const remote = {
+        name: "web", host: "office.test", remotePath: "/src/clients/web",
+        path: "ssh://internal-id/src/clients/web", openedAtMs: 1,
+      };
+      render(Welcome, {
+        props: { recent: [...many, remote], disabled: false, onAdd: vi.fn(), onCreate: vi.fn(), onClone: vi.fn(), onOpen },
+      });
+      await fireEvent.input(box(), { target: { value: "clients WEB Office" } });
+      expect(names()).toEqual(["web"]);
+      expect(document.querySelector(".welcome-recent")?.textContent).toContain("office.test");
+      expect(document.querySelector(".welcome-recent")?.textContent).not.toContain("internal-id");
+      await fireEvent.keyDown(box(), { key: "Enter" });
+      expect(onOpen).toHaveBeenCalledWith(remote.path);
+    });
+
     it("方向键在最近仓库之间移动，到顶回到搜索框", async () => {
       renderMany();
       const buttons = () => [...document.querySelectorAll<HTMLButtonElement>(".welcome-recent > button")];
@@ -1267,7 +1426,7 @@ describe("起始页", () => {
       expect(document.activeElement).toBe(box());
     });
 
-    it("起始页卡片支持左右方向键切换、下方向键进入列表，列表支持 Home/End 并在无搜索框时回跳入口", async () => {
+    it("起始页入口支持上下选择、向右进入列表，列表支持 Home/End 并回到上次的入口", async () => {
       render(Welcome, {
         props: {
           recent: many.slice(0, 3),
@@ -1281,11 +1440,11 @@ describe("起始页", () => {
       const cards = [...document.querySelectorAll<HTMLButtonElement>(".welcome-actions > .action-card")];
       const rows = [...document.querySelectorAll<HTMLButtonElement>(".welcome-recent > button")];
       cards[0].focus();
-      await fireEvent.keyDown(cards[0], { key: "ArrowRight" });
-      expect(document.activeElement).toBe(cards[1]);
-      await fireEvent.keyDown(cards[1], { key: "ArrowLeft" });
-      expect(document.activeElement).toBe(cards[0]);
       await fireEvent.keyDown(cards[0], { key: "ArrowDown" });
+      expect(document.activeElement).toBe(cards[1]);
+      await fireEvent.keyDown(cards[1], { key: "ArrowUp" });
+      expect(document.activeElement).toBe(cards[0]);
+      await fireEvent.keyDown(cards[0], { key: "ArrowRight" });
       expect(document.activeElement).toBe(rows[0]);
       await fireEvent.keyDown(rows[0], { key: "End" });
       expect(document.activeElement).toBe(rows[2]);

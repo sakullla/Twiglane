@@ -1070,6 +1070,8 @@ describe("R12 ActivityLogPanel 与 StatusBar", () => {
 
     // 清空记录。
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-clear]")!);
+    expect(mocks.api.clearGitActivityLog).not.toHaveBeenCalled();
+    await fireEvent.click(await screen.findByRole("button", { name: "清空 3 条记录" }));
     await waitFor(() => expect(mocks.api.clearGitActivityLog).toHaveBeenCalledWith(REPO_A));
     expect(document.querySelector("[data-activity-empty]")).toBeTruthy();
 
@@ -1109,6 +1111,46 @@ describe("R12 ActivityLogPanel 与 StatusBar", () => {
     expect(diag).toContain('args: ["git","commit","-m","feat: demo"]');
   });
 
+  it("组合筛选、键盘展开和清空范围提示只属于当前仓库", async () => {
+    mocks.api.gitActivityLog.mockResolvedValue(sampleEntries);
+    const view = render(ActivityLogPanel, { props: { path: REPO_A, open: true, onClose: vi.fn() } });
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(3));
+    const input = screen.getByLabelText("过滤 Git 活动日志");
+    await fireEvent.input(input, { target: { value: "WRITE Hook DEMO" } });
+    expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(1);
+    await fireEvent.keyDown(input, { key: "Enter" });
+    const hit = document.querySelector<HTMLElement>(".activity-row-toggle")!;
+    expect(document.activeElement).toBe(hit);
+    await fireEvent.keyDown(hit, { key: "ArrowRight" });
+    expect(document.querySelector("[data-activity-detail]")?.textContent).toContain("pre-commit");
+    await fireEvent.click(document.querySelector("[data-activity-clear]")!);
+    const prompt = await screen.findByRole("dialog", { name: "清空 Git 活动日志" });
+    expect(prompt.textContent).toContain("包括筛选外的 2 条");
+    await view.rerender({ path: REPO_B });
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(3));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.api.clearGitActivityLog).not.toHaveBeenCalled();
+    expect((input as HTMLInputElement).value).toBe("");
+    expect(document.querySelector("[data-activity-detail]")).toBeNull();
+  });
+
+  it("清空期间的新代次只在结束后重读一次，既有记录不会复活", async () => {
+    let finish!: () => void;
+    mocks.api.gitActivityLog.mockResolvedValueOnce(sampleEntries).mockResolvedValueOnce([sampleEntries[1]]);
+    mocks.api.clearGitActivityLog.mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)));
+    const view = render(ActivityLogPanel, { props: { path: REPO_A, open: true, generation: 1, onClose: vi.fn() } });
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(3));
+    await fireEvent.click(document.querySelector("[data-activity-clear]")!);
+    await fireEvent.click(await screen.findByRole("button", { name: "清空 3 条记录" }));
+    await view.rerender({ generation: 2 });
+    await view.rerender({ generation: 3 });
+    expect(mocks.api.gitActivityLog).toHaveBeenCalledTimes(1);
+    finish();
+    await waitFor(() => expect(document.querySelectorAll("[data-activity-id]")).toHaveLength(1));
+    expect(mocks.api.gitActivityLog).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[data-activity-id="2"]')).toBeTruthy();
+  });
+
   it("刷新在途期间点击清空会作废旧刷新请求，迟到的旧日志不会回填已清空列表", async () => {
     let resolveRefresh!: (entries: GitActivityEntry[]) => void;
     const inflightRefresh = new Promise<GitActivityEntry[]>((resolve) => {
@@ -1131,6 +1173,8 @@ describe("R12 ActivityLogPanel 与 StatusBar", () => {
     // 触发一次未返回的刷新，紧接着点击清空。
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-refresh]")!);
     await fireEvent.click(document.querySelector<HTMLButtonElement>("[data-activity-clear]")!);
+    expect(mocks.api.clearGitActivityLog).not.toHaveBeenCalled();
+    await fireEvent.click(await screen.findByRole("button", { name: "清空 3 条记录" }));
     await waitFor(() => expect(mocks.api.clearGitActivityLog).toHaveBeenCalledWith(REPO_A));
     expect(document.querySelector("[data-activity-empty]")).toBeTruthy();
 

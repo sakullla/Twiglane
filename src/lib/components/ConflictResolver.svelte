@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import { formatShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
   import {
     EXTERNAL_TOOL_SETTINGS_LABEL,
     labelForTool,
@@ -23,6 +23,9 @@
     alignHunk,
     choiceLabel,
     composeConflictText,
+    conflictDraftText,
+    conflictEditLines,
+    hasConflictWork,
     describeHunkResolution,
     detectEol,
     hasConflictMarkers,
@@ -149,12 +152,21 @@
   // 初始状态只读一次：同一文件的后续刷新由宿主用 {#key} 重建组件。
   const original = untrack(() => view.result.text ?? "");
   const restored = untrack(() => (draft && draft.original === original ? draft : null));
-  /** 草稿有实际处理内容时才值得提示；空草稿（只是打开过文件）不打扰。 */
-  function draftHasWork(value: ConflictDraft): boolean {
-    return Object.keys(value.resolutions).length > 0 || value.whole !== null || value.base !== value.original;
+  const previousDraft = untrack(() => draft && draft.original !== original && hasConflictWork(draft) ? draft : null);
+  let recovery = $state<"idle" | "busy" | "copied" | "failed">("idle");
+  let confirmReset = $state(false);
+
+  async function copyPrevious() {
+    if (!previousDraft || recovery === "busy") return;
+    recovery = "busy";
+    try {
+      await navigator.clipboard.writeText(conflictDraftText(previousDraft));
+      recovery = "copied";
+    } catch {
+      recovery = "failed";
+    }
   }
-  /** 工作区内容变了：旧草稿没有写入，明确作废；恢复的草稿由界面里的选择本身说明。 */
-  const draftDiscarded = untrack(() => Boolean(draft && draft.original !== original && draftHasWork(draft)));
+
   let base = $state(restored?.base ?? original);
   let resolutions = $state<ConflictResolutions>(restored ? { ...restored.resolutions } : {});
   let whole = $state<string | null>(restored?.whole ?? null);
@@ -165,15 +177,15 @@
   );
   let effectiveMode = $derived<ResolverMode>(hunkMode || mode === "diff" ? mode : "whole");
   let current = $state(untrack(entryHunk));
-  let landing = $state(untrack(() => entry !== null));
+  let landing = $state(untrack(() => entry !== null || Boolean(restored?.editing) || current > 0));
   let root = $state<HTMLDivElement | null>(null);
   let navNote = $state<string | null>(null);
-  let editing = $state<number | null>(null);
-  let editText = $state("");
+  let editing = $state<number | null>(restored?.editing?.index ?? null);
+  let editText = $state(restored?.editing?.text ?? "");
   let showBase = $state(false);
   let compareResolved = $state<Record<number, boolean>>({});
   /** 整文件结果仍含冲突标记时的二次确认（ConfirmDialog）。 */
-  let confirmMarkers = $state(false);
+  let confirmMarkers = $state<string | null>(null);
   let reveal = $state<Record<number, { head: number; tail: number }>>({});
   let moreOpen = $state(false);
   let moreAnchor = $state<HTMLDivElement | null>(null);
@@ -209,8 +221,16 @@
     void tick().then(() => scroller?.focus({ preventScroll: true }));
   });
 
+  const localDraft = $derived<ConflictDraft>({
+    original, base, resolutions, whole, current,
+    editing: editing === null ? undefined : { index: editing, text: editText },
+  });
+
   $effect(() => {
-    onDraft?.({ original, base, resolutions, whole }, { total, done: whole === null ? done : 0 });
+    const draft = localDraft;
+    const progress = whole === null ? done - (editing !== null && resolutions[editing] ? 1 : 0) : 0;
+    const count = total;
+    untrack(() => onDraft?.(draft, { total: count, done: progress }));
   });
 
   // 这句提示只对正在编辑的那一处有效：编辑以任何方式结束（完成、取消、切视图、撤销）都一起收掉。
@@ -221,7 +241,9 @@
   /** 跨文件跳转的落点：沿跳转方向的第一处未处理；都处理过时落在首处或末处。 */
   function entryHunk(): number {
     const hunks = parsed.hunks;
-    if (entry === null || hunks.length === 0) return 0;
+    if (hunks.length === 0) return 0;
+    if (restored?.editing && hunks[restored.editing.index]) return restored.editing.index;
+    if (entry === null) return Math.min(restored?.current ?? 0, hunks.length - 1);
     const order = entry === "first" ? hunks : [...hunks].reverse();
     return (order.find((hunk) => !resolutions[hunk.index]) ?? order[0]).index;
   }
@@ -234,6 +256,7 @@
       if (effectiveMode === "hunks") {
         scroller?.focus({ preventScroll: true });
         void scrollToHunk(current);
+        if (editing !== null) void focusInlineEdit(false);
       } else {
         root?.querySelector<HTMLElement>(".three-way-merge textarea, .cr-scroll")?.focus({ preventScroll: true });
       }
@@ -632,13 +655,13 @@
   }
 
   function choose(index: number, choice: ConflictChoice) {
-    if (disabled) return;
+    if (disabled || keepEditing()) return;
     const hunk = hunkAt(index);
     if (!hunk) return;
     if (choice === "base" && !hunk.base) return;
     const next = { ...resolutions, [index]: { choice } };
     resolutions = next;
-    if (editing === index) editing = null;
+    scroller?.focus({ preventScroll: true });
     advanceFrom(index, next);
   }
 
@@ -649,7 +672,7 @@
   }
 
   function undo(index: number) {
-    if (disabled) return;
+    if (disabled || keepEditing()) return;
     const next = { ...resolutions };
     delete next[index];
     resolutions = next;
@@ -658,7 +681,7 @@
       delete nextCompare[index];
       compareResolved = nextCompare;
     }
-    if (editing === index) editing = null;
+    scroller?.focus({ preventScroll: true });
     current = index;
   }
 
@@ -677,29 +700,50 @@
     compareResolved = next;
   }
 
-  function startEdit(index: number) {
-    if (disabled) return;
+  function initialEdit(index: number): string {
     const hunk = hunkAt(index);
-    if (!hunk) return;
+    if (!hunk) return "";
     const existing = resolutions[index];
     const lines = existing ? resolvedLines(hunk, existing) : [...hunk.ours, ...hunk.theirs].map(stripEol);
-    editText = lines.join("\n");
-    editing = index;
-    current = index;
-    void tick().then(() => {
-      const area = scroller?.querySelector<HTMLTextAreaElement>(".cr-edit textarea");
-      if (!area) return;
-      area.focus();
+    return lines.join("\n");
+  }
+
+  async function focusInlineEdit(reset: boolean) {
+    const index = editing;
+    if (index === null) return;
+    await scrollToHunk(index, true);
+    await tick();
+    const area = scroller?.querySelector<HTMLTextAreaElement>(".cr-edit textarea");
+    if (!area || editing !== index || area.closest("[inert]")) return;
+    area.focus({ preventScroll: true });
+    area.scrollIntoView?.({ block: "nearest" });
+    if (reset) {
       area.setSelectionRange(0, 0);
       area.scrollLeft = 0;
       area.scrollTop = 0;
-    });
+    }
+  }
+
+  function keepEditing(): boolean {
+    if (editing === null) return false;
+    current = editing;
+    navNote = "请先完成或取消这一处编辑。";
+    void focusInlineEdit(false);
+    return true;
+  }
+
+  function startEdit(index: number) {
+    if (disabled || !hunkAt(index) || keepEditing()) return;
+    editText = initialEdit(index);
+    editing = index;
+    current = index;
+    void focusInlineEdit(true);
   }
 
   function commitEdit() {
-    if (editing === null) return;
+    if (editing === null || disabled) return;
     const index = editing;
-    const lines = editText.length === 0 ? [] : editText.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+    const lines = conflictEditLines(editText);
     const next: ConflictResolutions = { ...resolutions, [index]: { choice: "custom", lines } };
     resolutions = next;
     editing = null;
@@ -713,14 +757,13 @@
   }
 
   function applySimple() {
-    if (disabled) return;
+    if (disabled || keepEditing()) return;
     const next = { ...resolutions };
     for (const hunk of simple) {
       const resolution = simpleResolution(hunk);
       if (resolution) next[hunk.index] = resolution;
     }
     resolutions = next;
-    if (editing !== null && next[editing]) editing = null;
     const target = nextUnresolved(-1, 1, next);
     if (target !== null) {
       current = target;
@@ -729,16 +772,23 @@
   }
 
   function applyRest(choice: "ours" | "theirs") {
-    moreOpen = false;
-    if (disabled) return;
+    closeMoreMenu(true);
+    if (disabled || keepEditing()) return;
     const next = { ...resolutions };
     for (const hunk of parsed.hunks) if (!next[hunk.index]) next[hunk.index] = { choice };
     resolutions = next;
-    if (editing !== null && next[editing]) editing = null;
+  }
+
+  function requestReset() {
+    closeMoreMenu(true);
+    if (disabled) return;
+    if (hasConflictWork(localDraft)) confirmReset = true;
+    else resetAll();
   }
 
   function resetAll() {
-    moreOpen = false;
+    confirmReset = false;
+    if (disabled) return;
     base = original;
     resolutions = {};
     compareResolved = {};
@@ -764,6 +814,11 @@
    */
   function go(direction: 1 | -1) {
     navNote = null;
+    if (editing !== null) {
+      navNote = "先完成正在编辑的一处，再切换文件。";
+      void focusInlineEdit(false);
+      return;
+    }
     const byHunk = effectiveMode === "hunks" && total > 0;
     const onward = byHunk ? onwardUnresolved(direction) : null;
     if (onward !== null) {
@@ -772,12 +827,6 @@
       return;
     }
     const wrapped = byHunk ? nextUnresolved(current, direction) : null;
-    if (editing !== null) {
-      // 编辑框里的文字还不是草稿，离开文件会丢：留在这里，让用户先完成或取消。
-      navNote = "先完成正在编辑的一处，再切换文件。";
-      void scrollToHunk(editing);
-      return;
-    }
     if (onExhausted?.(direction, wrapped !== null)) return;
     if (wrapped !== null) {
       current = wrapped;
@@ -786,6 +835,7 @@
   }
 
   function goTo(index: number) {
+    if (keepEditing()) return;
     current = index;
     if (effectiveMode !== "hunks") mode = "hunks";
     void scrollToHunk(index);
@@ -808,15 +858,23 @@
   function setMode(next: ResolverMode) {
     if (next === effectiveMode) return;
     moreOpen = false;
+    if (editing !== null && editText !== initialEdit(editing) && keepEditing()) return;
     editing = null;
     if (next === "whole" && whole === null) whole = composeConflictText(parsed, resolutions);
     if (effectiveMode === "whole" && next !== "whole" && whole !== null) {
-      base = whole;
-      resolutions = {};
+      // 只查看三栏时，保留逐处选择、来源信息与撤销能力。
+      if (whole !== composeConflictText(parsed, resolutions)) {
+        base = whole;
+        resolutions = {};
+        compareResolved = {};
+        reveal = {};
+        current = 0;
+      }
       whole = null;
-      current = 0;
     }
     mode = next;
+    if (next === "hunks") void scrollToHunk(current);
+    if (next === "preview" && scroller) scroller.scrollTop = scrollTop = 0;
   }
 
   function onWholeChoice(choice: "ours" | "theirs" | "both") {
@@ -827,19 +885,11 @@
     else whole = keepBothSides(ours, theirs, detectEol(original, ours, theirs));
   }
 
-  function markResolved() {
-    if (disabled) return;
-    if (effectiveMode === "whole" || !hunkMode) {
-      const text = wholeText;
-      if (hasConflictMarkers(text)) {
-        confirmMarkers = true;
-        return;
-      }
-      onResolve("text", text);
-      return;
-    }
-    if (remaining > 0 || editing !== null) return;
-    onResolve("text", composeConflictText(parsed, resolutions));
+  function markResolved(): void {
+    if (disabled || editing !== null || (effectiveMode !== "whole" && hunkMode && remaining > 0)) return;
+    const text = wholeText;
+    if (hasConflictMarkers(text)) confirmMarkers = text;
+    else onResolve("text", text);
   }
 
   function navDirection(event: KeyboardEvent): 1 | -1 | null {
@@ -851,7 +901,7 @@
   /** 导航键在整个组件内都生效，包括整文件编辑的结果栏；单处编辑框和搜索框里留给输入。 */
   function onNavKey(event: KeyboardEvent) {
     const direction = navDirection(event);
-    if (direction === null) return;
+    if (direction === null || event.defaultPrevented || isImeComposing(event) || event.metaKey || event.ctrlKey) return;
     const target = event.target as HTMLElement;
     if (target.closest("input, select") || (target.closest("textarea") && editing !== null)) return;
     event.preventDefault();
@@ -859,6 +909,7 @@
   }
 
   function onStreamKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event) || effectiveMode !== "hunks") return;
     const target = event.target as HTMLElement;
     if (target.closest("textarea, input")) {
       if (event.key === "Escape" && editing !== null) {
@@ -871,7 +922,7 @@
       }
       return;
     }
-    if (navDirection(event) !== null) return;
+    if (navDirection(event) !== null || event.repeat || target.closest("button")) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "n" || event.key === "p") {
       event.preventDefault();
@@ -1037,7 +1088,9 @@
           ? "全部冲突已处理。标记前可在「结果预览」里通读一遍。"
           : operation === "revert"
             ? "全部冲突已处理，标记后可以继续还原。标记前可在「结果预览」里通读一遍。"
-            : "全部冲突已处理，标记后可以完成合并。标记前可在「结果预览」里通读一遍。",
+            : operation === "merge"
+              ? "全部冲突已处理，标记后可以完成合并。标记前可在「结果预览」里通读一遍。"
+              : "本文件已处理完。确认后标记文件，或先在结果预览中核对。",
   );
   let showHunkNav = $derived(hunkMode && effectiveMode === "hunks");
   let showNav = $derived(showHunkNav || fileTotal > 1);
@@ -1205,15 +1258,15 @@
             <div class="menu-sep"></div>
           {/if}
           {#if view.ours.present}
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => { moreOpen = false; onResolve("ours"); }}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => { closeMoreMenu(true); onResolve("ours"); }}>
               <Icon name="file" />
-              <span>整个文件使用当前版本<small>立即写入并标记；来源分支对此文件的改动全部不保留</small></span>
+              <span>整个文件使用当前版本<small>确认后覆盖并暂存，放弃来源侧的修改</small></span>
             </button>
           {/if}
           {#if view.theirs.present}
-            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => { moreOpen = false; onResolve("theirs"); }}>
+            <button type="button" class="menu-item" role="menuitem" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={() => { closeMoreMenu(true); onResolve("theirs"); }}>
               <Icon name="file" />
-              <span>整个文件使用来源版本<small>立即写入并标记；当前分支对此文件的改动全部不保留</small></span>
+              <span>整个文件使用来源版本<small>确认后覆盖并暂存，放弃当前侧的修改</small></span>
             </button>
           {/if}
           {#if showOtherMergeTools}
@@ -1234,7 +1287,7 @@
             {/each}
           {/if}
           <div class="menu-sep"></div>
-          <button type="button" class="menu-item" role="menuitem" onclick={resetAll}>
+          <button type="button" class="menu-item" role="menuitem" disabled={disabled} title={disabled ? BUSY_REASON : undefined} onclick={requestReset}>
             <Icon name="undo" />
             <span>重置此文件<small>丢弃这里所有未写入的选择与编辑</small></span>
           </button>
@@ -1243,10 +1296,13 @@
     </div>
   </div>
 
-  {#if draftDiscarded}
+  {#if previousDraft}
     <div class="callout warn cr-draft-note" role="status">
       <Icon name="alert" size={15} />
-      <span>工作区内容已变化，之前的逐处选择已作废，没有写入。请重新处理这个文件。</span>
+      <span>工作区内容已变化，之前的逐处选择已作废，没有写入。</span>
+      <button type="button" class="link-btn" disabled={recovery === "busy"} title={recovery === "busy" ? "正在复制旧草稿" : undefined} onclick={() => void copyPrevious()}>
+        {recovery === "copied" ? "已复制旧草稿" : recovery === "failed" ? "复制失败，重试" : "复制旧草稿"}
+      </button>
     </div>
   {/if}
 
@@ -1304,7 +1360,7 @@
                 style={`top:${top}px;height:${height}px`}
                 data-hunk={row.hunk}
               >
-                <button type="button" class="cr-head-title" onclick={() => (current = row.hunk)} aria-label={`冲突 ${row.hunk + 1}`}>
+                <button type="button" class="cr-head-title" onclick={() => { if (!keepEditing()) current = row.hunk; }} aria-label={`冲突 ${row.hunk + 1}`}>
                   <span class="cr-dot" class:ok={Boolean(state)}></span>
                   <strong>冲突 {row.hunk + 1}</strong><span class="cr-of">/ {total}</span>
                 </button>
@@ -1316,7 +1372,7 @@
                 {:else}
                   <span class="chip warn" data-hunk-state="pending">未处理</span>
                 {/if}
-                {#if hint && !state}<span class="chip">{hintLabel(hint)}</span>{/if}
+                {#if hint && !state}<span class="chip cr-hint">{hintLabel(hint)}</span>{/if}
                 <span class="spacer"></span>
                 {#if editing === row.hunk}
                   <span class="hint"><Kbd keys="Mod+Enter" /> 完成 · <Kbd keys="Esc" /> 取消</span>
@@ -1347,8 +1403,8 @@
               </div>
             {:else if row.kind === "cols"}
               <div class="cr-row cr-cols cr-card" class:current={current === hunk} style={`top:${top}px;height:${height}px`}>
-                <span class="cr-col ours"><span class="cr-swatch"></span>当前 · {currentLabel}{#if parsed.hunks[row.hunk]?.oursLabel && parsed.hunks[row.hunk].oursLabel !== currentLabel}<small>{parsed.hunks[row.hunk].oursLabel}</small>{/if}</span>
-                <span class="cr-col theirs"><span class="cr-swatch"></span>来源 · {incomingLabel}{#if parsed.hunks[row.hunk]?.theirsLabel && parsed.hunks[row.hunk].theirsLabel !== incomingLabel}<small>{parsed.hunks[row.hunk].theirsLabel}</small>{/if}</span>
+                <span class="cr-col ours" title={"当前 · " + currentLabel}><span class="cr-swatch"></span>当前 · {currentLabel}{#if parsed.hunks[row.hunk]?.oursLabel && parsed.hunks[row.hunk].oursLabel !== currentLabel}<small>{parsed.hunks[row.hunk].oursLabel}</small>{/if}</span>
+                <span class="cr-col theirs" title={"来源 · " + incomingLabel}><span class="cr-swatch"></span>来源 · {incomingLabel}{#if parsed.hunks[row.hunk]?.theirsLabel && parsed.hunks[row.hunk].theirsLabel !== incomingLabel}<small>{parsed.hunks[row.hunk].theirsLabel}</small>{/if}</span>
               </div>
             {:else if row.kind === "pair"}
               {@const o = pairSegments(row, "ours")}
@@ -1403,6 +1459,7 @@
                   <button type="button" class="btn btn-ghost btn-sm" onclick={() => (editText = [...(parsed.hunks[row.hunk]?.ours ?? [])].map(stripEol).join("\n"))}>填入当前</button>
                   <button type="button" class="btn btn-ghost btn-sm" onclick={() => (editText = [...(parsed.hunks[row.hunk]?.theirs ?? [])].map(stripEol).join("\n"))}>填入来源</button>
                   <span class="spacer"></span>
+                  {#if navNote}<span class="hint truncate">编辑未完成</span>{/if}
                   <button type="button" class="btn btn-secondary btn-sm" onclick={cancelEdit}>取消</button>
                   <button type="button" class="btn btn-primary btn-sm" title={disabled ? BUSY_REASON : undefined} disabled={disabled} onclick={commitEdit}><Icon name="check" size={13} />完成编辑</button>
                 </div>
@@ -1510,7 +1567,20 @@
   </div>
 </div>
 
-{#if confirmMarkers}
+{#if confirmReset}
+  <ConfirmDialog
+    title="重置这个文件的处理进度？"
+    titleId="conflict-reset-title"
+    size="sm"
+    message={`将放弃 ${view.path} 里未写入的选择和编辑。工作区文件保持原样。`}
+    confirmLabel="重置此文件"
+    confirmBlocked={disabled ? BUSY_REASON : null}
+    onConfirm={resetAll}
+    onCancel={() => confirmReset = false}
+  />
+{/if}
+
+{#if confirmMarkers !== null}
   <ConfirmDialog
     title="结果里仍有冲突标记"
     titleId="conflict-markers-confirm-title"
@@ -1527,10 +1597,11 @@
     confirmBlocked={disabled ? BUSY_REASON : null}
     confirmAttrs={{ "data-conflict-markers-confirm": "" }}
     onConfirm={() => {
-      confirmMarkers = false;
-      if (disabled) return;
-      onResolve("text", wholeText);
+      const expected = confirmMarkers;
+      confirmMarkers = null;
+      if (disabled || expected !== wholeText) return;
+      onResolve("text", expected);
     }}
-    onCancel={() => (confirmMarkers = false)}
+    onCancel={() => (confirmMarkers = null)}
   />
 {/if}

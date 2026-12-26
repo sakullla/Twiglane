@@ -5,7 +5,6 @@
   import { api, pickDirectory } from "../api";
   import { normalizeError } from "../errors";
   import type { AppFailure, HttpCredential, OpenedRepository, RemoteInfo, StatusSnapshot } from "../types";
-  import BranchDialog from "./BranchDialog.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import HttpAuthForm from "./HttpAuthForm.svelte";
@@ -13,7 +12,7 @@
   import Modal from "./Modal.svelte";
 
   interface Props {
-    mode: "clone" | "remote" | "branch" | null;
+    mode: "clone" | "remote" | null;
     opened: OpenedRepository | null;
     disabled: boolean;
     onClose: () => void;
@@ -24,19 +23,12 @@
     onOpened: (repo: OpenedRepository, background?: boolean) => void | Promise<void>;
     onFailure: (error: unknown) => void;
     onNotice: (message: string) => void;
-    onOpenHistory: (query: string) => void;
-    /** 分支分组。缺省开启。 */
-    branchGroups?: boolean;
-    /** 从被占用的分支打开另一个工作区。 */
-    onOpenWorktree?: (repo: OpenedRepository) => void;
-    /** 打开其他工作区之前的外壳关卡，返回 false 时不切换。 */
-    beforeOpenWorktree?: (path: string) => Promise<boolean>;
     nextId: () => number;
     /** 读到或改动了远程列表：外壳据此更新同步菜单里的「推送到其他远程」。 */
     onRemotes?: (path: string, names: string[]) => void;
     /** 把当前分支推送到指定远程（不改上游）；有多个远程时在列表里提供入口。 */
     onPushTo?: (remote: string) => void;
-    /** 分支窗口里删除远程分支遇到 HTTP(S) 认证失败：交给外壳就地登录并重试。 */
+    /** 获取全部远程时遇到 HTTP(S) 认证失败：交给外壳就地登录并重试。 */
     onAuthRequired?: (
       failure: AppFailure,
       action: string,
@@ -55,10 +47,6 @@
     cloneTasks = new CloneTasks(),
     onFailure,
     onNotice,
-    onOpenHistory,
-    branchGroups = true,
-    onOpenWorktree,
-    beforeOpenWorktree,
     nextId,
     onRemotes,
     onPushTo,
@@ -879,6 +867,4 @@
       onClose={() => (rowMenu = null)}
     />
   {/if}
-{:else if mode === "branch" && opened}
-  <BranchDialog {opened} {disabled} {branchGroups} {onClose} {onBusy} {onSnapshot} {onFailure} {onNotice} {onOpenHistory} onOpened={onOpenWorktree} beforeOpen={beforeOpenWorktree} {nextId} {onAuthRequired} />
 {/if}

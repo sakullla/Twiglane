@@ -1,7 +1,17 @@
+<script module lang="ts">
+  /** 只记坐标。会话一旦关闭，既不缓存文本，也不把位置套给重新打开的文件。 */
+  const positions = new WeakMap<EditSession, {
+    start: number; end: number; direction: HTMLTextAreaElement["selectionDirection"];
+    top: number; left: number; serial: number; revision: number;
+  }>();
+</script>
+
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
+  import { copyText, editActions, saveSelection } from "../app-context-menu";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import { MODIFIER_LABEL } from "../brand";
-  import { formatShortcutLabel } from "../shortcut-bindings.svelte";
+  import { formatShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
   import { codePrefs, codeRowHeight, toggleEditorWrap } from "../code-prefs.svelte";
   import {
     encodingLabel,
@@ -78,6 +88,10 @@
   let viewport = $state(0);
   let confirmRevert = $state(false);
   let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let clipboardIssue = $state("");
+  let reloadDraft = $state<string | null>(null);
+  onDestroy(() => clearTimeout(copiedTimer));
   let scrollLeft = $state(0);
   let caret = $state({ line: 1, column: 1, selected: 0 });
   let menu = $state<ContextMenuRequest | null>(null);
@@ -182,6 +196,7 @@
     for (let i = 0; i < row - 1; i += 1) sum += wrapHeights[i] ?? lineHeight;
     return sum;
   }
+  const caretLabel = $derived("行 " + caret.line + "，列 " + caret.column + (caret.selected > 0 ? "（选中 " + caret.selected + "）" : ""));
   let status = $derived.by(() => {
     if (session.saving) return "正在保存…";
     if (session.reloading) return "正在重新读取…";
@@ -405,12 +420,38 @@
     }
     const lineEnd = text.indexOf("\n", offset);
     offset = Math.min(offset + column - 1, lineEnd < 0 ? text.length : lineEnd);
-    node.focus({ preventScroll: true });
+    if (openModalCount() || node.closest("[inert]")) return;
+    if (!document.activeElement?.closest(".file-search")) node.focus({ preventScroll: true });
     node.setSelectionRange(offset, offset);
     syncCaret();
     const top = Math.max(0, lineTopOffset(target) - (align === "top" ? 0 : (node.clientHeight || 400) / 2));
     node.scrollTop = top;
     scrollTop = top;
+  }
+
+  function rememberEditor(node: HTMLTextAreaElement, owner: EditSession) {
+    return {
+      destroy() {
+        positions.set(owner, {
+          start: node.selectionStart, end: node.selectionEnd, direction: node.selectionDirection,
+          top: node.scrollTop, left: node.scrollLeft, serial: lastSerial, revision: owner.revision,
+        });
+      },
+    };
+  }
+
+  async function restoreEditor(owner: EditSession) {
+    const saved = positions.get(owner);
+    await tick();
+    const node = textarea;
+    if (!node?.isConnected || session !== owner || node.closest("[inert]") || openModalCount()) return;
+    if (!document.activeElement?.closest(".file-search")) node.focus({ preventScroll: true });
+    if (saved && owner.revision === saved.revision) {
+      node.setSelectionRange(saved.start, saved.end, saved.direction);
+      node.scrollTop = scrollTop = saved.top;
+      node.scrollLeft = scrollLeft = saved.left;
+    }
+    syncCaret();
   }
 
   let lastSerial = -1;
@@ -432,20 +473,23 @@
       const fresh = key !== lastPhase;
       lastSerial = serial;
       lastPhase = key;
-      if (target && target > 0) void revealLine(target, 1, align);
-      else if (fresh) void tick().then(() => textarea?.focus({ preventScroll: true }));
+      if (target && target > 0 && (!fresh || positions.get(session)?.serial !== serial)) {
+        void revealLine(target, 1, align);
+      } else if (fresh) void restoreEditor(session);
     });
   });
 
-  function save(): void {
+  function save(event?: MouseEvent): void {
     // 确认层打开时背景不能写入：保存快捷键只作用于当前这一个编辑会话。
     if (openModalCount() > 0 || blocker) return;
+    // 写入时按钮会禁用，先将焦点还给保留原选区的正文。查找栏的保存快捷键保留原焦点。
+    if (event) textarea?.focus({ preventScroll: true });
     onSave();
   }
 
   /** 编辑器根节点：⌘/Ctrl S 保存；其余按键在文本框内消化，不交给工作台快捷键。 */
   function onKey(event: KeyboardEvent): void {
-    if (event.isComposing || event.keyCode === 229) {
+    if (isImeComposing(event)) {
       // 输入法组字：回车、方向键与数字都属于候选，不能被任何外层快捷键接走。
       event.stopPropagation();
       return;
@@ -458,6 +502,13 @@
       return;
     }
     const inEditor = event.target instanceof HTMLElement && Boolean(event.target.closest("textarea, input"));
+    if (event.key === "Escape" && confirmRevert) {
+      event.preventDefault();
+      event.stopPropagation();
+      confirmRevert = false;
+      textarea?.focus({ preventScroll: true });
+      return;
+    }
     if (inEditor && findKey(event)) {
       event.preventDefault();
       event.stopPropagation();
@@ -487,6 +538,7 @@
 
   /** 用 execCommand 写回，浏览器的撤销栈才认；不支持时退回 setRangeText 并补发 input。 */
   function applyEdit(node: HTMLTextAreaElement, edit: TextEdit): void {
+    if (!node.isConnected || node !== textarea || node.readOnly || openModalCount()) return;
     node.focus({ preventScroll: true });
     node.setSelectionRange(edit.from, edit.to);
     let done = false;
@@ -539,7 +591,7 @@
     return Boolean(textarea && textarea.selectionStart !== textarea.selectionEnd);
   }
 
-  function exec(command: "undo" | "redo" | "copy" | "cut"): void {
+  function exec(command: "undo" | "redo"): void {
     textarea?.focus({ preventScroll: true });
     try {
       document.execCommand(command);
@@ -548,18 +600,10 @@
     }
   }
 
-  async function pasteText(): Promise<void> {
-    const node = textarea;
-    if (!node || node.readOnly) return;
-    try {
-      const text = (await navigator.clipboard.readText()).replace(/\r\n?/g, "\n");
-      if (text) applyEdit(node, { from: node.selectionStart, to: node.selectionEnd, text, selStart: node.selectionStart + text.length, selEnd: node.selectionStart + text.length });
-    } catch {
-      /* 剪贴板被拒绝：保持原样，⌘/Ctrl V 仍可用 */
-    }
-  }
-
   function openMenu(point: { x: number; y: number }): void {
+    if (!textarea) return;
+    clipboardIssue = "";
+    const actions = editActions(textarea, saveSelection(textarea), document, (message) => clipboardIssue = message);
     const readOnly = Boolean(textarea?.readOnly);
     const selected = hasSelection();
     const noSelection = selected ? undefined : "没有选中的文本";
@@ -568,9 +612,9 @@
       { id: "undo", label: "撤销", icon: "undo", shortcut: keys("Mod+Z"), disabledReason: busy, run: () => exec("undo") },
       { id: "redo", label: "重做", icon: "redo", shortcut: keys(IS_MAC ? "Mod+Shift+Z" : "Mod+Y"), disabledReason: busy, run: () => exec("redo") },
       { separator: true },
-      { id: "cut", label: "剪切", icon: "scissors", shortcut: keys("Mod+X"), disabledReason: busy ?? noSelection, run: () => exec("cut") },
-      { id: "copy", label: "复制", icon: "copy", shortcut: keys("Mod+C"), disabledReason: noSelection, run: () => exec("copy") },
-      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: keys("Mod+V"), disabledReason: busy, run: () => void pasteText() },
+      { id: "cut", label: "剪切", icon: "scissors", shortcut: keys("Mod+X"), disabledReason: busy ?? noSelection, run: actions.cut },
+      { id: "copy", label: "复制", icon: "copy", shortcut: keys("Mod+C"), disabledReason: noSelection, run: actions.copy },
+      { id: "paste", label: "粘贴", icon: "clipboard", shortcut: keys("Mod+V"), disabledReason: busy, run: actions.paste },
       { separator: true },
       { id: "select-all", label: "全选", icon: "select-all", shortcut: keys("Mod+A"), run: () => { textarea?.focus({ preventScroll: true }); textarea?.select(); syncCaret(); } },
     ];
@@ -605,16 +649,26 @@
   }
 
   async function copyDraft(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(session.draft);
-      copied = true;
-      setTimeout(() => (copied = false), 1500);
-    } catch {
-      copied = false;
-    }
+    const text = session.draft;
+    const owner = session;
+    clipboardIssue = "";
+    const success = await copyText(text);
+    if (owner !== session || text !== session.draft || !textarea?.isConnected) return;
+    copied = success;
+    if (!success) clipboardIssue = "无法访问剪贴板，请选中草稿后使用系统复制快捷键。";
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => copied = false, 1500);
+  }
+
+  function confirmReload() {
+    const previous = reloadDraft;
+    reloadDraft = null;
+    if (previous !== session.draft || !session.conflict || session.reloading || session.saving) return;
+    onReload();
   }
 
   function revert(): void {
+    if (session.saving || session.reloading || openModalCount()) return;
     if (!confirmRevert) {
       confirmRevert = true;
       return;
@@ -659,14 +713,27 @@
         class:dirty
         class:conflict={Boolean(session.conflict)}
         role="status"
+        title={status + " · " + encodingLabel(session.snapshot)}
+        aria-label={status}
         data-edit-status
       >
         {#if session.saving || session.reloading}<span class="spinner" aria-hidden="true"></span>{:else}<span class="text-editor-dot" aria-hidden="true"></span>{/if}
-        {status}
+        <span class="truncate">{status}</span>
       </span>
-      <span class="text-editor-meta" data-edit-caret title="光标所在的行与列">行 {caret.line}，列 {caret.column}{caret.selected > 0 ? `（选中 ${caret.selected}）` : ""}</span>
-      <span class="text-editor-meta" title="保存时按原文件的行尾与编码写回，不改变其他文件">{encodingLabel(session.snapshot)}</span>
+      <button type="button" class="text-editor-meta" data-edit-caret
+        title={caretLabel + " · 跳到行或列（" + keys("Mod+G") + "）"}
+        aria-label={"跳到行或列，当前" + caretLabel} aria-expanded={gotoOpen}
+        onclick={() => gotoOpen ? closeGoto() : void openGoto()}>
+        <span class="editor-caret-full">{caretLabel}</span>
+        <span class="editor-caret-short">{caret.line}:{caret.column}{#if caret.selected > 0} · {caret.selected} 字{/if}</span>
+      </button>
+      <span class="text-editor-meta editor-encoding" title="保存时按原文件的行尾与编码写回，不改变其他文件">{encodingLabel(session.snapshot)}</span>
       <span class="spacer"></span>
+      <button type="button" class="icon-btn sm" aria-label="查找或替换草稿内容"
+        title={"查找或替换（" + keys("Mod+F") + "）"} aria-expanded={findOpen}
+        onclick={() => findOpen ? closeFind() : void openFind(false)}>
+        <Icon name="search" size={14} />
+      </button>
       <button
         type="button"
         class="btn btn-ghost btn-sm text-editor-wrap-btn"
@@ -682,7 +749,7 @@
         onclick={toggleEditorWrap}
       ><Icon name="wrap-text" size={13} /><span>换行</span></button>
       {#if returnLabel && onReturn}
-        <button type="button" class="btn btn-ghost btn-sm" data-edit-return onclick={onReturn}>
+        <button type="button" class="btn btn-ghost btn-sm" data-edit-return title={returnLabel} aria-label={returnLabel} onclick={onReturn}>
           <Icon name="arrow-left" size={13} /><span>{returnLabel}</span>
         </button>
       {/if}
@@ -693,7 +760,7 @@
           class:btn-danger-soft={confirmRevert}
           aria-label={confirmRevert ? "确认放弃全部未保存的修改" : "放弃未保存的修改"}
           title={confirmRevert ? "再点一次：草稿恢复成读取时的内容，不写入文件" : "把草稿恢复成读取时的内容（需要再确认一次）"}
-          disabled={session.saving}
+          disabled={session.saving || session.reloading}
           onclick={revert}
           onblur={() => (confirmRevert = false)}
         ><Icon name="undo" size={13} /><span>{confirmRevert ? "确认放弃" : "放弃修改"}</span></button>
@@ -720,15 +787,23 @@
           type="button"
           class="link-btn"
           title="丢掉这里的草稿，按文件当前内容重新开始编辑"
-          disabled={session.reloading}
-          onclick={onReload}
-        >放弃草稿并重新读取</button>
+          disabled={session.reloading || session.saving}
+          onclick={() => { if (dirty) reloadDraft = session.draft; else onReload(); }}
+        >{dirty ? "放弃草稿并重新读取" : "重新读取"}</button>
+        {#if session.error}<span>{session.error}</span>{/if}
       </div>
     {:else if session.error}
       <div class="file-note danger text-editor-alert" role="alert" data-edit-error>
         <Icon name="alert-circle" size={13} />
         <span>{session.error}</span>
         <button type="button" class="link-btn" title={blocker ?? "用同一份草稿与基线再保存一次"} disabled={blocker !== null} onclick={save}>重试保存</button>
+      </div>
+    {/if}
+    {#if clipboardIssue}
+      <div class="file-note danger text-editor-alert" role="alert">
+        <Icon name="alert-circle" size={13} />
+        <span>{clipboardIssue}</span>
+        <button type="button" class="icon-btn sm" aria-label="关闭剪贴板提示" onclick={() => clipboardIssue = ""}><Icon name="x" size={13} /></button>
       </div>
     {/if}
     {#if wrapFallback}
@@ -760,7 +835,7 @@
                 bind:value={findQuery}
                 oninput={refind}
                 onkeydown={(event) => {
-                  if (event.isComposing) return;
+                  if (isImeComposing(event)) return;
                   if (event.key === "Escape") {
                     event.preventDefault();
                     event.stopPropagation();
@@ -790,7 +865,7 @@
                   spellcheck="false"
                   bind:value={replaceText}
                   onkeydown={(event) => {
-                    if (event.isComposing) return;
+                    if (isImeComposing(event)) return;
                     if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
@@ -822,7 +897,7 @@
             bind:value={gotoValue}
             oninput={() => (gotoError = null)}
             onkeydown={(event) => {
-              if (event.isComposing) return;
+              if (isImeComposing(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 submitGoto();
@@ -890,6 +965,7 @@
       {/if}
       <textarea
         bind:this={textarea}
+        use:rememberEditor={session}
         class="text-editor-input"
         aria-label={`${name} 编辑内容`}
         aria-multiline="true"
@@ -900,7 +976,13 @@
         value={session.draft}
         readonly={session.saving || session.reloading}
         bind:clientHeight={viewport}
-        oninput={(event) => onInput(event.currentTarget.value)}
+        oninput={(event) => {
+          confirmRevert = false;
+          copied = false;
+          clipboardIssue = "";
+          onInput(event.currentTarget.value);
+          syncCaret();
+        }}
         onscroll={(event) => {
           scrollTop = event.currentTarget.scrollTop;
           scrollLeft = event.currentTarget.scrollLeft;
@@ -918,3 +1000,18 @@
     </div>
   {/if}
 </div>
+
+{#if reloadDraft !== null}
+  <ConfirmDialog
+    title="放弃这份编辑草稿？"
+    titleId="reload-editor-draft-title"
+    tone="danger"
+    message="重新读取工作区中的文件。读取成功后，未保存的修改将无法恢复。"
+    targets={[{ icon: "file", name: session.path, detail: session.repository }]}
+    notes={[{ tone: "info", text: "工作区文件不会被改写。读取失败时仍会保留草稿。" }]}
+    confirmLabel="放弃并重新读取"
+    confirmBlocked={session.draft !== reloadDraft || !session.conflict ? "文件或草稿已变化，请返回核对。" : null}
+    onConfirm={confirmReload}
+    onCancel={() => reloadDraft = null}
+  />
+{/if}

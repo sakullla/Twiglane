@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { inlineCommentLayout } from "../actions/inlineCommentLayout";
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { createQuietActivity } from "../quiet-activity";
   import { effectiveShortcutLabel, formatShortcutLabel } from "../shortcut-bindings.svelte";
@@ -25,7 +26,8 @@
   import { nearestAnchorPosition, type DiffAnchor } from "../diff-anchor";
   import { rememberScroll } from "../checkout-context";
   import { trackCodeScroll } from "../codeScroll.svelte";
-  import { codeContentSize, codeRuler, rulerPadding, scrollByRows, visibleRange } from "../layout";
+  import { codeContentSize, codeRuler, rulerPadding, visibleRange } from "../layout";
+  import { diffLayout, diffLineHeight } from "../diff-layout";
   import { joinMenuGroups } from "../menu-helpers";
   import type { DiffContextLines, DiffContextSlice, DiffHunk, DiffLineSelection, DiffResponse, FileSelection, PreviewSources } from "../types";
   import { BUSY_REASON, binarySizeText, sizeDelta, splitPath, type FileNavState } from "../ui";
@@ -40,9 +42,10 @@
   import BinaryPreview from "./BinaryPreview.svelte";
   import FileNav from "./FileNav.svelte";
   import LanguagePicker from "./LanguagePicker.svelte";
+  import CodeFontControl from "./CodeFontControl.svelte";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
-  import { openModalCount } from "./Modal.svelte";
+  import { hasInteractionLayer } from "../interaction-layers";
   import Popover from "./Popover.svelte";
 
   interface Props {
@@ -493,13 +496,37 @@
   let metaOnly = $derived(shown.lines.length === 0 && shown.meta.length > 0);
   let sideRows = $derived(renderMode === "split" ? toSideRows(lines) : []);
   let total = $derived(renderMode === "split" ? sideRows.length : lines.length);
+  let rowKinds = $derived(
+    renderMode === "split" ? sideRows.map((row) => row.left?.kind ?? row.right?.kind) : lines.map((line) => line.kind),
+  );
+  let rowLayout = $derived(diffLayout(rowKinds, rowHeight));
   /**
    * 原位意见行：插在第 inlineIndex 行（当前布局的行号）之后，其后的行整体下移 inlineGap。
-   * 虚拟窗口仍按固定行高计算：滚动位置先扣掉意见行的高度再换算成行号。
+   * 换算为等高坐标之前先扣掉意见行的实测高度。
    * 高度按实测取值，测不到（刚挂载或测试环境）时按估计值占位。
    */
   const INLINE_ESTIMATE = 200;
   let inlineHeight = $state(0);
+  let commentTrigger: HTMLButtonElement | null = null;
+  function measureInline(node: HTMLElement) {
+    const action = inlineCommentLayout(node, {
+      host: () => embedded ? scrollHost : scroller,
+      measure: (height) => { inlineHeight = height; },
+    });
+    return {
+      destroy() {
+        action.destroy();
+        const trigger = commentTrigger;
+        commentTrigger = null;
+        if (!trigger) return;
+        void tick().then(() => {
+          if (document.activeElement === document.body && trigger.isConnected && !trigger.closest("[inert]")) {
+            trigger.focus({ preventScroll: true });
+          }
+        });
+      },
+    };
+  }
   let inlineIndex = $derived.by<number | null>(() => {
     const target = inlineComment;
     if (!target || !inlinePanel || !selection || target.path !== selection.path) return null;
@@ -527,30 +554,43 @@
 
   /** 第 index 行的纵向位置：意见行之后的行让出它的高度。 */
   function rowTop(index: number): number {
-    return index * rowHeight + (inlineIndex !== null && index > inlineIndex ? inlineGap : 0);
+    return rowLayout.top(index) + (inlineIndex !== null && index > inlineIndex ? inlineGap : 0);
   }
 
   /** 滚动位置换算回「只有代码行」的坐标，虚拟窗口据此取行。 */
   function rowSpace(y: number): number {
-    if (inlineIndex === null) return y;
-    const edge = (inlineIndex + 1) * rowHeight;
-    return y <= edge ? y : Math.max(edge, y - inlineGap);
+    if (inlineIndex === null) return rowLayout.toUniform(y);
+    const edge = rowLayout.top(inlineIndex + 1);
+    return rowLayout.toUniform(y <= edge ? y : Math.max(edge, y - inlineGap));
   }
 
-  /** 最大滚动位置（像素坐标）：换行模式取容器真实 scrollHeight，其余按固定行高 + 意见行高度算。 */
+  let contentHeight = $derived(rowLayout.height + inlineGap);
+
+  function rowStyle(index: number) {
+    const height = diffLineHeight(rowKinds[index], rowHeight);
+    if (wrapping) return height > rowHeight ? `min-height:${height}px` : undefined;
+    return `top:${rowTop(index)}px;height:${height}px`;
+  }
+
+  /** 最大滚动位置（像素坐标）：换行模式取容器真实 scrollHeight。 */
   function maxScrollFor(height: number): number {
     if (wrapping && scroller && scroller.scrollHeight > 0) {
       return Math.max(0, scroller.scrollHeight - Math.max(0, height));
     }
-    return Math.max(0, total * rowHeight + inlineGap - Math.max(0, height));
+    return Math.max(0, contentHeight - Math.max(0, height));
   }
 
   /** 按行滚动：换行模式或意见行打开时均按真实最大滚动行程钳位，键盘始终能滚到底部。 */
   function scrollRowsBy(delta: number, height: number): number {
     if (total <= 0) return 0;
-    if (!wrapping && inlineGap === 0) return scrollByRows(scrollTop, delta, total, height, rowHeight);
-    const next = scrollTop + delta * rowHeight;
     const max = maxScrollFor(height);
+    if (!wrapping && inlineGap === 0 && Math.abs(delta) === 1) {
+      const index = Math.floor(rowSpace(scrollTop) / rowHeight);
+      const target = Math.min(total, Math.max(0, index + delta));
+      const offset = Math.min(scrollTop - rowTop(index), diffLineHeight(rowKinds[target], rowHeight) - 1);
+      return Math.min(max, index === target && delta < 0 ? 0 : rowTop(target) + offset);
+    }
+    const next = scrollTop + delta * rowHeight;
     return next <= 0 ? 0 : next >= max ? max : next;
   }
 
@@ -590,7 +630,7 @@
             : lines.map((line) => line.kind === "add" || line.kind === "del"),
           RUN_LEAD,
         )
-      : hunkRowIndexes(split ? sideRows.map((row) => row.left?.kind ?? row.right?.kind) : lines.map((line) => line.kind)),
+      : hunkRowIndexes(rowKinds),
   );
   /** 块导航用「只有代码行」的坐标：意见行的高度从滚动位置与上限里扣掉。 */
   let hunkMax = $derived(viewport > 0 ? rowSpace(maxScrollFor(viewport)) : Number.POSITIVE_INFINITY);
@@ -725,7 +765,7 @@
       inlineSeen = key;
       if (at === null || embedded || viewport <= 0) return;
       const top = rowTopActual(at);
-      if (top >= scrollTop && top + rowHeight + inlineGap <= scrollTop + viewport) return;
+      if (top >= scrollTop && top + diffLineHeight(rowKinds[at], rowHeight) + inlineGap <= scrollTop + viewport) return;
       applyScroll(Math.max(0, top - Math.floor(viewport / 3)));
     });
   });
@@ -972,10 +1012,11 @@
     return line.kind === "add" || line.kind === "del" || line.kind === "context";
   }
 
-  function commentLabel(line: { kind: string; oldNo: number | null; newNo: number | null }): string {
+  function commentLabel(line: ViewLine): string {
     const no = line.kind === "del" ? line.oldNo : line.newNo;
-    const what = line.kind === "del" ? "删除" : line.kind === "add" ? "新增" : "第";
-    return "给" + what + "第 " + (no ?? "?") + " 行加一条意见";
+    const what = line.kind === "del" ? "删除" : line.kind === "add" ? "新增" : "";
+    const at = what + "第 " + (no ?? "?") + " 行";
+    return hasComment(line) ? "查看" + at + "的意见" : "给" + at + "加一条意见";
   }
 
   function commentAt(line: ViewLine): void {
@@ -1080,10 +1121,22 @@
     pickAnchorIndex = index;
   }
 
+  let showPickTools = $derived(Boolean((onStageLines || onDiscardLines) && currentDiff && !readOnly));
+  // 进入行选后，写入范围只指向选中的行，避免相邻两个按钮作用到不同的范围。
+  let showHunkActions = $derived(!readOnly && !fullFile && !pickMode);
+
   /** 进入或退出选行模式都清空选择，避免看不见的选择被写入。 */
   function setPickMode(next: boolean): void {
     if (next && !canPickLines) return;
     if (pickMode === next) return;
+    if (!next && root?.contains(document.activeElement)) {
+      // 选行按钮和额外操作行即将卸载，让键盘继续停在正文或常驻入口。
+      if (document.activeElement?.closest("[data-line-pick]")) {
+        scroller?.focus({ preventScroll: true });
+      } else if (document.activeElement?.closest(".diff-pick-actions")) {
+        root.querySelector<HTMLButtonElement>(".diff-pick-btn")?.focus({ preventScroll: true });
+      }
+    }
     pickMode = next;
     picked = [];
     pickAnchorIndex = null;
@@ -1093,9 +1146,7 @@
   function canHandlePickEscape(event: KeyboardEvent): boolean {
     if (event.key !== "Escape" || !pickMode || event.isComposing || event.defaultPrevented) return false;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
-    if (openModalCount() > 0) return false;
-    if (document.querySelector(".menu, .popover, .review-source-pop, [role='menu']")) return false;
-    return true;
+    return !hasInteractionLayer();
   }
 
   $effect(() => {
@@ -1177,11 +1228,13 @@
   type ToolTier = "full" | "compact" | "narrow";
   /** 面板宽到这里为止时全部工具直接可见；再窄就依次收敛一档。 */
   const FULL_MIN = 1160;
-  const COMPACT_MIN = 860;
+  const COMPACT_MIN = 720;
   let toolbar = $state<HTMLDivElement | null>(null);
   let toolbarWidth = $state(0);
   /** 实际渲染后仍溢出时追加收敛的档数：0 按宽度，1 至少 compact，2 至少 narrow。 */
   let escalated = $state(0);
+  /** 溢出菜单的二级页：各类「忽略」比对规则收在这里，一级菜单只留一个入口。 */
+  let moreView = $state<"root" | "rules">("root");
   let moreOpen = $state(false);
   let moreQuery = $state("");
   let moreActive = $state(0);
@@ -1193,6 +1246,10 @@
     escalated === 0 ? baseTier : escalated === 1 ? (baseTier === "full" ? "compact" : "narrow") : "narrow",
   );
   let showLayoutInline = $derived(tier !== "narrow");
+  let compactLayoutButton = $derived(
+    !showLayoutInline && toolbarWidth >= 470 && !layout &&
+    currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0,
+  );
   /* 语言、显示偏好、文件历史与完整文件是低频动作：任何宽度都收进「更多差异工具」，
      主行只留文件路径、增删统计、上下文动作与布局切换；生效状态仍在溢出按钮的
      计数与「已隐藏 N 处」「完整文件」提示里，不会跟着藏起来。 */
@@ -1211,17 +1268,24 @@
   }
   /** 进入编辑时定位的行：视口里第一条带新侧行号的行，没有就从文件开头。 */
   function editLineHint(): number | null {
-    const start = Math.max(0, Math.floor(rowSpace(scrollTop) / rowHeight));
-    for (let index = start; index < lines.length; index += 1) {
-      const no = lines[index]?.newNo;
+    const start = firstRowAt(scrollTop);
+    for (let index = start; index < total; index += 1) {
+      const no = lineAtRow(index)?.newNo;
       if (typeof no === "number" && no > 0) return no;
     }
     return null;
   }
 
   /* 语言与上下文行数收进溢出菜单顶部的常驻行；「阅读文档」是上下文主动作，只在最窄档进菜单。 */
-  let showLanguageInMenu = $derived(Boolean(currentDiff && !currentDiff.binary && selection));
-  let showContextInMenu = $derived(Boolean(currentDiff && !currentDiff.binary && !currentDiff.preview && !conflicted && selection));
+  const toolsQuery = $derived(moreQuery.trim().toLowerCase());
+  const showLanguageInMenu = $derived(
+    Boolean(currentDiff && !currentDiff.binary && selection && moreView === "root" &&
+      (!toolsQuery || "语言 语法高亮 代码 字号 大小 缩放 language font size zoom".includes(toolsQuery))),
+  );
+  let showContextInMenu = $derived(
+    Boolean(currentDiff && !currentDiff.binary && !currentDiff.preview && !conflicted && selection &&
+      moreView === "root" && (!toolsQuery || "上下文行数 context".includes(toolsQuery))),
+  );
   let inlineReadDocument = $derived(tier !== "narrow" && Boolean(documentSides && selection));
 
   interface DiffTool {
@@ -1245,8 +1309,6 @@
     run: () => void;
   }
 
-  /** 溢出菜单的二级页：各类「忽略」比对规则收在这里，一级菜单只留一个入口。 */
-  let moreView = $state<"root" | "rules">("root");
   let ruleTools = $derived.by<DiffTool[]>(() => {
     if (!canFilterWhitespace) return [];
     const rule = (id: string, label: string, on: boolean, run: () => void, note?: string): DiffTool => ({
@@ -2254,11 +2316,16 @@
         else adds = dels = true;
         at += 1;
       }
-      marks.push({ top: start / kinds.length, height: (at - start) / kinds.length, tone: adds && dels ? "mod" : adds ? "add" : "del", row: start });
+      const top = rowTop(start);
+      marks.push({
+        top: top / contentHeight,
+        height: (rowTop(at) - top) / contentHeight,
+        tone: adds && dels ? "mod" : adds ? "add" : "del",
+        row: start,
+      });
     }
     return marks.length > 600 ? [] : marks;
   });
-  let contentHeight = $derived(total * rowHeight + inlineGap);
   let overviewShown = $derived(!embedded && !wrapping && overviewMarks.length > 0 && viewport > 0 && contentHeight > viewport + rowHeight * 4);
   let overviewThumb = $derived(
     contentHeight > 0 ? { top: scrollTop / contentHeight, height: Math.min(1, viewport / contentHeight) } : { top: 0, height: 1 },
@@ -2372,7 +2439,10 @@
       const base = node.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop;
       const y = base + rowTopActual(row);
       const view = host.clientHeight;
-      if (y < host.scrollTop || y + rowHeight > host.scrollTop + view) host.scrollTop = Math.max(0, y - Math.floor(view / 3));
+      const headerHeight = node.closest(".multi-file")?.querySelector<HTMLElement>(".multi-file-head")?.offsetHeight ?? 0;
+      if (y < host.scrollTop + headerHeight || y + rowHeight > host.scrollTop + view) {
+        host.scrollTop = Math.max(0, y - Math.max(headerHeight, Math.floor(view / 3)));
+      }
       return;
     }
     const height = viewport > 0 ? viewport : (scroller?.clientHeight ?? 0);
@@ -2711,6 +2781,66 @@
   }
 </script>
 
+{#snippet expandActions(spec: ContextExpandSpec)}
+  <span class="code diff-expand-bar" data-diff-expand={spec.id}>
+    {#if expandingGapId === spec.id}
+      <span class="diff-expand-busy"><span class="spinner muted" aria-hidden="true"></span>正在展开上下文…</span>
+    {:else if spec.position === "top"}
+      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开上方 ${Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
+        <Icon name="chevron-up" size={12} /><span>展开上方 {Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行</span>
+      </button>
+      {#if (spec.remaining ?? 0) > CONTEXT_EXPAND_STEP && (spec.remaining ?? 0) <= 200}
+        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
+          <span>展开全部 {spec.remaining} 行</span>
+        </button>
+      {/if}
+    {:else if spec.position === "between"}
+      {#if (spec.remaining ?? 0) <= CONTEXT_EXPAND_STEP}
+        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开中间 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
+          <Icon name="rows" size={12} /><span>展开中间 {spec.remaining} 行</span>
+        </button>
+      {:else}
+        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向下展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
+          <Icon name="chevron-down" size={12} /><span>向下展开 {CONTEXT_EXPAND_STEP} 行</span>
+        </button>
+        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向上展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
+          <Icon name="chevron-up" size={12} /><span>向上展开 {CONTEXT_EXPAND_STEP} 行</span>
+        </button>
+        {#if (spec.remaining ?? 0) <= 200}
+          <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
+            <span>展开全部 {spec.remaining} 行</span>
+          </button>
+        {/if}
+      {/if}
+    {:else}
+      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开下方 ${spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
+        <Icon name="chevron-down" size={12} /><span>展开下方 {spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行</span>
+      </button>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet hunkActions(hunk: DiffHunk)}
+  <span class="hunk-actions">
+    {#if showHunkDiscard}
+      <button
+        type="button"
+        class="btn btn-sm hunk-btn btn-danger-soft"
+        disabled={disabled || !hunk.stageable || Boolean(discardBlocker)}
+        title={discardBlocker ?? (!hunk.stageable ? hunkStageTitle(hunk) : "放弃这一块未暂存修改（将弹出确认）")}
+        onclick={() => requestDiscardHunk(hunk)}
+      ><Icon name="undo" size={13} />放弃此块</button>
+    {/if}
+    <button
+      type="button"
+      class={`btn btn-sm hunk-btn ${hunk.stageable ? "btn-secondary" : "btn-ghost"}`}
+      disabled={disabled || !hunk.stageable}
+      title={hunkStageTitle(hunk)}
+      onclick={() => onStageHunk(hunk)}
+    >{#if hunk.stageable}<Icon name={selection?.side === "staged" ? "minus" : "plus"} size={14} />{/if}{hunkLabel(hunk)}</button>
+  </span>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section class="diff dense" class:embedded class:shared-x={shared} aria-label="差异详情" tabindex="-1" bind:this={root} title={cramped ? "窗口太窄，暂时使用统一视图" : undefined} onkeydown={onSectionKey}>
   {#if !embedded}
@@ -2720,33 +2850,6 @@
   <div class="diff-toolbar" class:scrolled={scrollTop > 0} bind:this={toolbar}>
     <div class="diff-toolbar-group context" data-toolbar-group="context">
       {#if fileNav}<FileNav nav={fileNav} />{/if}
-      {#if hunkState.total > 0 || moreToRead}
-        <div class="file-nav" role="group" aria-label="切换改动块">
-          <button
-            type="button"
-            class="icon-btn sm"
-            aria-label="上一处改动"
-            title={hunkState.prevReason ?? (hunkPrevShortcut ? `上一处改动（${hunkPrevShortcut}）` : "上一处改动")}
-            disabled={hunkState.prevReason !== null}
-            bind:this={hunkPrev}
-            onclick={() => runHunk(-1, hunkPrev, hunkNext)}
-          >
-            <Icon name="chevron-up" size={15} />
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm"
-            aria-label="下一处改动"
-            title={hunkState.nextReason ?? (hunkNextShortcut ? `下一处改动（${hunkNextShortcut}）` : "下一处改动")}
-            disabled={hunkState.nextReason !== null}
-            bind:this={hunkNext}
-            onclick={() => runHunk(1, hunkNext, hunkPrev)}
-          >
-            <Icon name="chevron-down" size={15} />
-          </button>
-          {#if hunkState.current >= 0}<span class="file-nav-pos" title={moreToRead ? "后面还有没读到的内容，按「下一处」会继续读取" : `当前文件的第 ${hunkState.current + 1} 处改动，共 ${hunkState.total} 处`}>{hunkState.current + 1}/{hunkState.total}{moreToRead ? "+" : ""}</span>{/if}
-        </div>
-      {/if}
       <div class="diff-file">
         {#if selection && parts}
           <!-- 文件名是这一段的主角：目录先省略，文件名最后才截断；完整路径在提示里。 -->
@@ -2787,6 +2890,33 @@
         {/if}
       </div>
       {#if refreshVisible && currentDiff}<span class="spinner muted" aria-hidden="true" title="正在刷新差异"></span>{/if}
+      {#if hunkState.total > 0 || moreToRead}
+        <div class="file-nav hunk-nav" class:single={hunkState.total === 1 && !moreToRead} role="group" aria-label="切换改动块">
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="上一处改动"
+            title={hunkState.prevReason ?? (hunkPrevShortcut ? `上一处改动（${hunkPrevShortcut}）` : "上一处改动")}
+            disabled={hunkState.prevReason !== null}
+            bind:this={hunkPrev}
+            onclick={() => runHunk(-1, hunkPrev, hunkNext)}
+          >
+            <Icon name="chevron-up" size={15} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="下一处改动"
+            title={hunkState.nextReason ?? (hunkNextShortcut ? `下一处改动（${hunkNextShortcut}）` : "下一处改动")}
+            disabled={hunkState.nextReason !== null}
+            bind:this={hunkNext}
+            onclick={() => runHunk(1, hunkNext, hunkPrev)}
+          >
+            <Icon name="chevron-down" size={15} />
+          </button>
+          {#if hunkState.current >= 0}<span class="file-nav-pos" title={moreToRead ? "后面还有没读到的内容，按「下一处」会继续读取" : `当前文件的第 ${hunkState.current + 1} 处改动，共 ${hunkState.total} 处`}>{hunkState.current + 1}/{hunkState.total}{moreToRead ? "+" : ""}</span>{/if}
+        </div>
+      {/if}
     </div>
     {#if (onEdit || inlineReadDocument) && selection}
       <div class="diff-toolbar-group diff-actions-group" data-toolbar-group="actions">
@@ -2816,10 +2946,8 @@
         {/if}
       </div>
     {/if}
-    {#if (onStageLines || onDiscardLines) && currentDiff && !readOnly}
-      <!-- 行选（T4）：只在能安全逐行写入的 canonical 差异里出现；不能用时把原因写在 title 上。
-           数量、清除与写入入口都在同一个分组里，和块级按钮一样受 disabled 保护。
-           窄工具条把「清除」收进溢出，写入入口与已选行数始终留在原位。 -->
+    {#if showPickTools}
+      <!-- 入口始终固定。写入操作独占下一行，避免选中代码时遮挡文件名。 -->
       <div class="diff-toolbar-group diff-pick-bar" data-toolbar-group="pick" data-picking={pickMode ? "true" : undefined}>
         <button
           type="button"
@@ -2832,73 +2960,6 @@
         >
           <Icon name="list-checks" size={13} /><span class="diff-hist-label">选行</span>
         </button>
-        {#if pickMode}
-          <span class="chip" data-line-count aria-label={"已选择 " + picked.length + " 行"}>{picked.length} 行</span>
-          {#if tier !== "narrow" && currentDiff.hunks.some((hunk) => hunk.complete)}
-            {@const allPickable = lines.filter((line): line is DisplayDiffLine & { hunkIndex: number; kind: "add" | "del" } => canPick(line))}
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              aria-label="全选可选行"
-              title={allPickable.length === 0 ? "没有可选中的行" : picked.length === allPickable.length ? "已经选中全部可选行" : "选中当前差异里全部可逐行暂存的新增与删除行"}
-              disabled={allPickable.length === 0 || picked.length === allPickable.length}
-              onclick={() => {
-                picked = allPickable.map((line) => ({ hunkIndex: line.hunkIndex, kind: line.kind, oldNo: line.oldNo, newNo: line.newNo }));
-                pickAnchorIndex = null;
-                pickAnchorSelecting = true;
-              }}
-            >全选</button>
-          {/if}
-          {#if tier !== "narrow"}
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              aria-label="清除选中的行"
-              title={picked.length === 0 ? "还没有选中任何行" : "清空当前的行选择"}
-              disabled={picked.length === 0}
-              onclick={() => {
-                picked = [];
-                pickAnchorIndex = null;
-                pickAnchorSelecting = true;
-              }}
-            >清除</button>
-          {/if}
-          {#if onStageLines}
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              aria-label={selection?.side === "staged" ? "取消暂存选中行" : "暂存选中行"}
-              title={stageBlocked ?? (disabled ? BUSY_REASON : picked.length === 0 ? "先在差异里选中新增或删除行" : undefined)}
-              disabled={disabled || Boolean(stageBlocked) || picked.length === 0}
-              onclick={commitPickedLines}
-            >{selection?.side === "staged" ? "取消暂存选中行" : "暂存选中行"}</button>
-          {/if}
-          {#if showLineDiscard}
-            <button
-              type="button"
-              class="btn btn-danger-soft btn-sm"
-              aria-label="放弃选中行"
-              title={discardBlocker ?? (disabled ? BUSY_REASON : picked.length === 0 ? "先在差异里选中新增或删除行" : "放弃选中的未暂存修改（将弹出确认）")}
-              disabled={disabled || Boolean(discardBlocker) || picked.length === 0}
-              onclick={requestDiscardLines}
-            >放弃选中行</button>
-          {/if}
-          {#if onLineHistory && selection && picked.length > 0}
-            {@const nums = picked.map((item) => (item.kind === "del" ? item.oldNo : item.newNo)).filter((n): n is number => n !== null && n >= 1)}
-            {#if nums.length > 0}
-              {@const minNo = Math.min(...nums)}
-              {@const maxNo = Math.max(...nums)}
-              {@const side = picked.every((item) => item.kind === "del") ? "old" : "new"}
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                data-diff-line-history
-                title={`查看第 ${minNo}–${maxNo} 行历史（git log -L）`}
-                onclick={() => selection && onLineHistory?.(selection.path, minNo, maxNo, side)}
-              ><Icon name="history" size={12} />选中行历史</button>
-            {/if}
-          {/if}
-        {/if}
       </div>
     {/if}
     {#if showLayoutInline}
@@ -2956,6 +3017,19 @@
             onclick={clearDiffFilterRules}
           ><Icon name="filter" size={11} /><span>{activeRulePillText}</span><Icon name="x" size={10} /></button>
         {/if}
+        {#if compactLayoutButton}
+          <button
+            type="button"
+            class="icon-btn sm diff-layout-toggle"
+            data-diff-layout-toggle
+            aria-pressed={preferred === "split"}
+            aria-label="并排显示差异"
+            title={preferred === "split" ? "切换到统一视图" : "切换到并排视图"}
+            onclick={() => chooseLayout(preferred === "split" ? "unified" : "split")}
+          >
+            <Icon name="split" size={15} />
+          </button>
+        {/if}
         {#if currentDiff && !currentDiff.binary && !currentDiff.preview && currentDiff.lines.length > 0}
           <button
             type="button"
@@ -3001,7 +3075,7 @@
             label="差异工具"
             placeholder="搜索差异工具…"
             searchLabel="搜索差异工具"
-            width={320}
+            width={344}
             bind:query={moreQuery}
             bind:active={moreActive}
             count={visibleTools.length}
@@ -3013,10 +3087,11 @@
                 <!-- 语法高亮语言是低频偏好：作为菜单常驻行放在搜索框下，不占主工具条。
                      它自带弹层，展开时点按不冒泡到本菜单的外部关闭。 -->
                 <div class="diff-tool-language">
-                  <LanguagePicker path={selection.path} />
+                  <LanguagePicker path={selection.path} contained />
+                  <CodeFontControl compact />
                 </div>
               {/if}
-              {#if selection && showContextInMenu && moreView === "root"}
+              {#if selection && showContextInMenu}
                 <!-- R2：上下文行数档位放在既有「更多差异工具」弹层中，不在主工具条新增算法或上下文控件。 -->
                 <div class="diff-tool-context" data-diff-context-panel>
                   <div class="diff-tool-context-head">
@@ -3069,7 +3144,9 @@
             {/snippet}
             {#snippet list(listId)}
               {#if visibleTools.length === 0}
-                <p class="diff-tool-empty">没有匹配的差异工具</p>
+                {#if !showLanguageInMenu && !showContextInMenu}
+                  <p class="diff-tool-empty">没有匹配的差异工具</p>
+                {/if}
               {:else}
                 {#each visibleTools as tool, index (tool.id)}
                   <button
@@ -3102,6 +3179,81 @@
       </div>
     {/if}
   </div>
+  {#if showPickTools && pickMode && currentDiff}
+    <div class="diff-pick-actions" role="group" aria-label="选中行操作">
+      <span class="chip" aria-live="polite" data-line-count aria-label={"已选择 " + picked.length + " 行"}>{picked.length} 行</span>
+      {#if currentDiff.hunks.some((hunk) => hunk.complete)}
+        {@const allPickable = lines.filter((line): line is DisplayDiffLine & { hunkIndex: number; kind: "add" | "del" } => canPick(line))}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="全选可选行"
+          title={allPickable.length === 0 ? "没有可选中的行" : picked.length === allPickable.length ? "已经选中全部可选行" : "选中当前差异里全部可逐行暂存的新增与删除行"}
+          disabled={allPickable.length === 0 || picked.length === allPickable.length}
+          onclick={() => {
+            picked = allPickable.map((line) => ({ hunkIndex: line.hunkIndex, kind: line.kind, oldNo: line.oldNo, newNo: line.newNo }));
+            pickAnchorIndex = null;
+            pickAnchorSelecting = true;
+          }}
+        >全选</button>
+      {/if}
+      {#if tier !== "narrow"}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          aria-label="清除选中的行"
+          title={picked.length === 0 ? "还没有选中任何行" : "清空当前的行选择"}
+          disabled={picked.length === 0}
+          onclick={() => {
+            picked = [];
+            pickAnchorIndex = null;
+            pickAnchorSelecting = true;
+          }}
+        >清除</button>
+      {/if}
+      {#if onLineHistory && selection && picked.length > 0}
+        {@const nums = picked.map((item) => (item.kind === "del" ? item.oldNo : item.newNo)).filter((n): n is number => n !== null && n >= 1)}
+        {#if nums.length > 0}
+          {@const minNo = Math.min(...nums)}
+          {@const maxNo = Math.max(...nums)}
+          {@const side = picked.every((item) => item.kind === "del") ? "old" : "new"}
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-diff-line-history
+            aria-label="选中行历史"
+            title={`查看第 ${minNo}–${maxNo} 行历史（git log -L）`}
+            onclick={() => selection && onLineHistory?.(selection.path, minNo, maxNo, side)}
+          ><Icon name="history" size={13} /><span>选中行历史</span></button>
+        {/if}
+      {/if}
+      <span class="spacer"></span>
+      {#if onStageLines}
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          aria-label={selection?.side === "staged" ? "取消暂存选中行" : "暂存选中行"}
+          title={stageBlocked ?? (disabled ? BUSY_REASON : picked.length === 0 ? "先在差异里选中新增或删除行" : undefined)}
+          disabled={disabled || Boolean(stageBlocked) || picked.length === 0}
+          onclick={commitPickedLines}
+        >{selection?.side === "staged" ? "取消暂存选中行" : "暂存选中行"}</button>
+      {/if}
+      {#if showLineDiscard}
+        <button
+          type="button"
+          class="btn btn-danger-soft btn-sm"
+          aria-label="放弃选中行"
+          title={discardBlocker ?? (disabled ? BUSY_REASON : picked.length === 0 ? "先在差异里选中新增或删除行" : "放弃选中的未暂存修改（将弹出确认）")}
+          disabled={disabled || Boolean(discardBlocker) || picked.length === 0}
+          onclick={requestDiscardLines}
+        >放弃选中行</button>
+      {/if}
+      <button type="button" class="icon-btn sm" title="退出选行（Esc）" aria-label="退出选行"
+        onclick={() => setPickMode(false)}>
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  {/if}
   {/if}
   {#if conflicted && selection}
     <div class="empty" role="status" data-diff-conflict>
@@ -3310,7 +3462,7 @@
     {#if stuckHunk && lines[stuckHunk.index]}
       {@const stuck = stuckHunk}
       {@const caption = hunkCaption(lines[stuck.index].text)}
-      {@const hunk = !readOnly && !fullFile ? hunkForLine(stuck.index) : null}
+      {@const hunk = showHunkActions ? hunkForLine(stuck.index) : null}
       {@const stickyCommentHunk = onCommentLine ? headerHunk(stuck.index) : null}
       <div class="hunk-sticky-anchor">
         <div class="hunk-sticky" class:with-overview={overviewShown} data-hunk-sticky>
@@ -3331,28 +3483,11 @@
               class:commented={hunkCommented(stickyCommentHunk)}
               data-hunk-comment={stickyCommentHunk}
               title="给这一整块改动写一条意见"
-              onclick={() => commentHunk(stickyCommentHunk)}
+              onclick={(event) => { commentTrigger = event.currentTarget; commentHunk(stickyCommentHunk); }}
             ><Icon name="message-square" size={12} /><span>评论此块</span></button>
           {/if}
           {#if hunk}
-            <span class="hunk-actions">
-              {#if showHunkDiscard}
-                <button
-                  type="button"
-                  class="btn btn-sm hunk-btn btn-danger-soft"
-                  disabled={disabled || !hunk.stageable || Boolean(discardBlocker)}
-                  title={discardBlocker ?? (!hunk.stageable ? hunkStageTitle(hunk) : "放弃这一块未暂存修改（将弹出确认）")}
-                  onclick={() => requestDiscardHunk(hunk)}
-                >放弃此块</button>
-              {/if}
-              <button
-                type="button"
-                class={`btn btn-sm hunk-btn ${hunk.stageable ? "btn-secondary" : "btn-ghost"}`}
-                disabled={disabled || !hunk.stageable}
-                title={hunkStageTitle(hunk)}
-                onclick={() => onStageHunk(hunk)}
-              >{hunkLabel(hunk)}</button>
-            </span>
+            {@render hunkActions(hunk)}
           {/if}
         </div>
       </div>
@@ -3409,7 +3544,7 @@
       onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
       bind:clientHeight={viewport}
     >
-      <div class="virtual-space" style={wrapping ? undefined : `height:${total * rowHeight + inlineGap}px`}>
+      <div class="virtual-space" style={wrapping ? undefined : `height:${contentHeight}px`}>
         {#if !split && !wrapping}
           <div class="code-ruler" aria-hidden="true">{#each ruler as line, i (i)}<span data-text={line.text} style={rulerPadding(line)}></span>{/each}</div>
         {/if}
@@ -3426,49 +3561,15 @@
               data-diff-row=""
               data-row-index={absolute}
               data-line={absolute}
-              style={wrapping ? undefined : `top:${rowTop(absolute)}px;height:${rowHeight}px`}
+              data-row-kind={rowKinds[absolute]}
+              style={rowStyle(absolute)}
               title={canPick(line) ? pickLabel(line) : undefined}
             >
               <span class="ln" class:ln-pickable={isLinePickable(line)} title={isLinePickable(line) ? (pickMode ? pickLabel(line) : "点击行号选择此行（Shift+点击连选）") : undefined}>{line.oldNo ?? ""}</span>
               <span class="ln" class:ln-pickable={isLinePickable(line)} title={isLinePickable(line) ? (pickMode ? pickLabel(line) : "点击行号选择此行（Shift+点击连选）") : undefined}>{line.newNo ?? ""}</span>
               {#if line.kind === "expand" && line.expand}
                 {@const spec = line.expand}
-                <span class="code diff-expand-bar" data-diff-expand={spec.id}>
-                  {#if expandingGapId === spec.id}
-                    <span class="diff-expand-busy"><span class="spinner muted" aria-hidden="true"></span>正在展开上下文…</span>
-                  {:else if spec.position === "top"}
-                    <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开上方 ${Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
-                      <Icon name="chevron-up" size={12} /><span>展开上方 {Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行</span>
-                    </button>
-                    {#if (spec.remaining ?? 0) > CONTEXT_EXPAND_STEP && (spec.remaining ?? 0) <= 200}
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                        <span>展开全部 {spec.remaining} 行</span>
-                      </button>
-                    {/if}
-                  {:else if spec.position === "between"}
-                    {#if (spec.remaining ?? 0) <= CONTEXT_EXPAND_STEP}
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开中间 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                        <Icon name="rows" size={12} /><span>展开中间 {spec.remaining} 行</span>
-                      </button>
-                    {:else}
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向下展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
-                        <Icon name="chevron-down" size={12} /><span>向下展开 {CONTEXT_EXPAND_STEP} 行</span>
-                      </button>
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向上展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
-                        <Icon name="chevron-up" size={12} /><span>向上展开 {CONTEXT_EXPAND_STEP} 行</span>
-                      </button>
-                      {#if (spec.remaining ?? 0) <= 200}
-                        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                          <span>展开全部 {spec.remaining} 行</span>
-                        </button>
-                      {/if}
-                    {/if}
-                  {:else}
-                    <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开下方 ${spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
-                      <Icon name="chevron-down" size={12} /><span>展开下方 {spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行</span>
-                    </button>
-                  {/if}
-                </span>
+                {@render expandActions(spec)}
               {:else if line.kind === "add" || line.kind === "del" || line.kind === "context"}
                 {@const segs = segmentsAt(absolute)}
                 {@const showEol = markWhitespace || documents.eolChanged.has(absolute)}
@@ -3484,33 +3585,16 @@
                     class:commented={hunkCommented(headHunk)}
                     data-hunk-comment={headHunk}
                     title="给这一整块改动写一条意见"
-                    onclick={() => commentHunk(headHunk)}
+                    onclick={(event) => { commentTrigger = event.currentTarget; commentHunk(headHunk); }}
                   ><Icon name="message-square" size={12} /><span>评论此块</span></button>
                 {/if}
               {:else}
                 <span class="code"><span class="code-in" data-len={line.text.length || 1}>{line.text.length === 0 ? " " : line.text}</span></span>
               {/if}
-              {#if !readOnly && !fullFile && hunkForLine(absolute)}
+              {#if showHunkActions && hunkForLine(absolute)}
                 {@const hunk = hunkForLine(absolute)}
                 {#if hunk}
-                  <span class="hunk-actions">
-                    {#if showHunkDiscard}
-                      <button
-                        type="button"
-                        class="btn btn-sm hunk-btn btn-danger-soft"
-                        disabled={disabled || !hunk.stageable || Boolean(discardBlocker)}
-                        title={discardBlocker ?? (!hunk.stageable ? hunkStageTitle(hunk) : "放弃这一块未暂存修改（将弹出确认）")}
-                        onclick={() => requestDiscardHunk(hunk)}
-                      >放弃此块</button>
-                    {/if}
-                    <button
-                      type="button"
-                      class={`btn btn-sm hunk-btn ${hunk.stageable ? "btn-secondary" : "btn-ghost"}`}
-                      disabled={disabled || !hunk.stageable}
-                      title={hunkStageTitle(hunk)}
-                      onclick={() => onStageHunk(hunk)}
-                    >{hunkLabel(hunk)}</button>
-                  </span>
+                  {@render hunkActions(hunk)}
                 {/if}
               {/if}
               {#if canPick(line)}
@@ -3537,9 +3621,9 @@
                   class:commented={hasComment(line)}
                   aria-pressed={hasComment(line)}
                   aria-label={commentLabel(line)}
-                  title={hasComment(line) ? commentLabel(line) + "（这一行已有意见）" : commentLabel(line)}
+                  title={commentLabel(line)}
                   data-comment-line={absolute}
-                  onclick={() => commentAt(line)}
+                  onclick={(event) => { commentTrigger = event.currentTarget; commentAt(line); }}
                 >
                   <Icon name="message-square" size={11} />
                 </button>
@@ -3550,7 +3634,7 @@
                 class="diff-inline-comment"
                 data-inline-after={inlineIndex}
                 role="presentation"
-                bind:offsetHeight={inlineHeight}
+                use:measureInline
                 onkeydown={(event) => event.stopPropagation()}
                 onclick={(event) => event.stopPropagation()}
                 oncontextmenu={(event) => event.stopPropagation()}
@@ -3570,49 +3654,15 @@
               data-diff-row=""
               data-row-index={absolute}
               data-line={row.right?.index ?? row.left?.index ?? undefined}
-              style={wrapping ? undefined : `top:${rowTop(absolute)}px;height:${rowHeight}px`}
+              data-row-kind={rowKinds[absolute]}
+              style={rowStyle(absolute)}
             >
               <!-- 占位格用 blank 而不是 empty：.empty 是全局空状态（flex + 32px 内边距），会把单元格撑到 64px，相邻行文字叠在一起。 -->
               {#if row.span && row.left?.kind === "expand" && row.left.index !== undefined && lines[row.left.index]?.expand}
                 {@const spec = lines[row.left.index].expand!}
-                <span class="side-cell expand side-expand" data-diff-expand={spec.id}>
+                <span class="side-cell expand side-expand">
                   <span class="ln"></span>
-                  <span class="code diff-expand-bar">
-                    {#if expandingGapId === spec.id}
-                      <span class="diff-expand-busy"><span class="spinner muted" aria-hidden="true"></span>正在展开上下文…</span>
-                    {:else if spec.position === "top"}
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开上方 ${Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
-                        <Icon name="chevron-up" size={12} /><span>展开上方 {Math.min(CONTEXT_EXPAND_STEP, spec.remaining ?? CONTEXT_EXPAND_STEP)} 行</span>
-                      </button>
-                      {#if (spec.remaining ?? 0) > CONTEXT_EXPAND_STEP && (spec.remaining ?? 0) <= 200}
-                        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                          <span>展开全部 {spec.remaining} 行</span>
-                        </button>
-                      {/if}
-                    {:else if spec.position === "between"}
-                      {#if (spec.remaining ?? 0) <= CONTEXT_EXPAND_STEP}
-                        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开中间 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                          <Icon name="rows" size={12} /><span>展开中间 {spec.remaining} 行</span>
-                        </button>
-                      {:else}
-                        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向下展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
-                          <Icon name="chevron-down" size={12} /><span>向下展开 {CONTEXT_EXPAND_STEP} 行</span>
-                        </button>
-                        <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`向上展开 ${CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "up")}>
-                          <Icon name="chevron-up" size={12} /><span>向上展开 {CONTEXT_EXPAND_STEP} 行</span>
-                        </button>
-                        {#if (spec.remaining ?? 0) <= 200}
-                          <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开全部 ${spec.remaining} 行上下文`)} onclick={() => void expandGap(spec, "all")}>
-                            <span>展开全部 {spec.remaining} 行</span>
-                          </button>
-                        {/if}
-                      {/if}
-                    {:else}
-                      <button type="button" class="diff-expand-btn" disabled={disabled || expandingGapId !== null} title={expandBtnTitle(`展开下方 ${spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行上下文`)} onclick={() => void expandGap(spec, "down")}>
-                        <Icon name="chevron-down" size={12} /><span>展开下方 {spec.remaining !== null ? Math.min(CONTEXT_EXPAND_STEP, spec.remaining) : CONTEXT_EXPAND_STEP} 行</span>
-                      </button>
-                    {/if}
-                  </span>
+                  {@render expandActions(spec)}
                 </span>
               {:else if row.span && row.left?.kind === "hunk"}
                 {@const caption = hunkCaption(row.left.text)}
@@ -3625,7 +3675,7 @@
                     class:commented={hunkCommented(sideHunk)}
                     data-hunk-comment={sideHunk}
                     title="给这一整块改动写一条意见"
-                    onclick={() => commentHunk(sideHunk)}
+                    onclick={(event) => { commentTrigger = event.currentTarget; commentHunk(sideHunk); }}
                   ><Icon name="message-square" size={12} /><span>评论此块</span></button>
                 {/if}
               {:else}
@@ -3648,27 +3698,10 @@
                 {#if row.right}<span class="ln" class:ln-pickable={isLinePickable(pickLineOf(row.right))} title={isLinePickable(pickLineOf(row.right)) ? (pickMode ? pickLabel(pickLineOf(row.right)!) : "点击行号选择此行（Shift+点击连选）") : undefined}>{row.right.no ?? ""}</span>{#if row.right.index !== undefined && !row.span}{@const rightLine = lines[row.right.index]}{@const showRightEol = markWhitespace || documents.eolChanged.has(row.right.index)}<span class="code"><span class="code-in" data-sign={sign(row.right.text)} data-len={codeOf(row.right).length}>{#each segmentsAt(row.right.index) as seg, i (i)}{#if !seg.k && !seg.m && !seg.ws}{seg.t}{:else}<span class={seg.k} class:wd={seg.m} class:ws-space={seg.ws === "space"} class:ws-tab={seg.ws === "tab"} class:ws-special={seg.ws === "special"} data-ws-label={seg.wsLabel}>{seg.t}</span>{/if}{/each}{#if showRightEol && rightLine}<span class="ws-eol" class:eol-changed={documents.eolChanged.has(row.right.index)} data-eol={rightLine.eol ?? "lf"} aria-hidden="true"></span>{/if}</span></span>{:else}<span class="code"><span class="code-in" data-len={row.right.text.length}>{row.right.text}</span></span>{/if}{/if}
               </span>
               {/if}
-              {#if !readOnly && !fullFile && row.showStage && row.hunkIndex !== null}
+              {#if showHunkActions && row.showStage && row.hunkIndex !== null}
                 {@const hunk = currentDiff.hunks.find((item) => item.index === row.hunkIndex)}
                 {#if hunk}
-                  <span class="hunk-actions">
-                    {#if showHunkDiscard}
-                      <button
-                        type="button"
-                        class="btn btn-sm hunk-btn btn-danger-soft"
-                        disabled={disabled || !hunk.stageable || Boolean(discardBlocker)}
-                        title={discardBlocker ?? (!hunk.stageable ? hunkStageTitle(hunk) : "放弃这一块未暂存修改（将弹出确认）")}
-                        onclick={() => requestDiscardHunk(hunk)}
-                      >放弃此块</button>
-                    {/if}
-                    <button
-                      type="button"
-                      class={`btn btn-sm hunk-btn ${hunk.stageable ? "btn-secondary" : "btn-ghost"}`}
-                      disabled={disabled || !hunk.stageable}
-                      title={hunkStageTitle(hunk)}
-                      onclick={() => onStageHunk(hunk)}
-                    >{hunkLabel(hunk)}</button>
-                  </span>
+                  {@render hunkActions(hunk)}
                 {/if}
               {/if}
               {#if canPick(pickLineOf(row.left)) || canPick(pickLineOf(row.right)) || canComment(pickLineOf(row.left)) || canComment(pickLineOf(row.right))}
@@ -3713,7 +3746,7 @@
                       aria-label={commentLabel(pickLineOf(row.left)!)}
                       title={commentLabel(pickLineOf(row.left)!)}
                       data-comment-line={row.left?.index}
-                      onclick={() => commentCell(row.left)}
+                      onclick={(event) => { commentTrigger = event.currentTarget; commentCell(row.left); }}
                     >
                       <Icon name="message-square" size={11} />
                     </button>
@@ -3727,7 +3760,7 @@
                       aria-label={commentLabel(pickLineOf(row.right)!)}
                       title={commentLabel(pickLineOf(row.right)!)}
                       data-comment-line={row.right?.index}
-                      onclick={() => commentCell(row.right)}
+                      onclick={(event) => { commentTrigger = event.currentTarget; commentCell(row.right); }}
                     >
                       <Icon name="message-square" size={11} />
                     </button>
@@ -3740,7 +3773,7 @@
                 class="diff-inline-comment split"
                 data-inline-after={inlineIndex}
                 role="presentation"
-                bind:offsetHeight={inlineHeight}
+                use:measureInline
                 onkeydown={(event) => event.stopPropagation()}
                 onclick={(event) => event.stopPropagation()}
                 oncontextmenu={(event) => event.stopPropagation()}
@@ -3757,9 +3790,9 @@
             class="diff-inline-comment"
             class:split
             data-inline-after={inlineIndex}
-            style={`top:${(inlineIndex + 1) * rowHeight}px`}
+            style={`top:${rowLayout.top(inlineIndex + 1)}px`}
             role="presentation"
-            bind:offsetHeight={inlineHeight}
+            use:measureInline
             onkeydown={(event) => event.stopPropagation()}
             onclick={(event) => event.stopPropagation()}
             oncontextmenu={(event) => event.stopPropagation()}
@@ -3918,11 +3951,25 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .diff-pick-bar[data-picking="true"] {
-    padding: var(--space-2) var(--space-6);
-    border-radius: var(--radius-sm);
+  .diff-pick-actions {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-6) var(--space-8) var(--space-6) var(--space-12);
     background: var(--accent-softer);
-    box-shadow: inset 0 0 0 1px var(--border-strong);
+    border-bottom: 1px solid var(--border);
+  }
+  .diff-pick-actions .chip {
+    color: var(--accent-text);
+    background: var(--surface);
+    font-variant-numeric: tabular-nums;
+  }
+  @container diff (max-width: 480px) {
+    .diff-pick-actions { gap: var(--space-4); padding-inline: var(--space-6); }
+    .diff-pick-actions .btn { padding-inline: var(--space-6); }
+    [data-diff-line-history] span { display: none; }
   }
 
   .hunk-caption {
@@ -3935,15 +3982,12 @@
   .hunk-at {
     display: inline-flex;
     align-items: center;
-    flex: none;
-    height: calc(var(--diff-row-height) - 2px);
-    padding: 0 var(--space-6);
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border);
-    background: var(--surface);
-    font-family: var(--mono);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-medium);
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    font-family: var(--font);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
     font-variant-numeric: tabular-nums;
     line-height: 1;
     color: var(--hunk-fg);

@@ -1655,7 +1655,7 @@ describe("合并任务 modal", () => {
           conflicts: paths.map((path) => ({ path, kind: "text", summary: "文本" })),
         }),
       );
-      conflictView.mockImplementation(async (_repo: string, path: string) => views[path] ?? textView(path));
+      conflictView.mockImplementation(async (_repo: string, path: string, generation: number) => views[path] ?? { ...textView(path), generation });
       const onNotice = vi.fn();
       render(MergeModal, {
         props: {
@@ -1726,7 +1726,7 @@ describe("合并任务 modal", () => {
       await title("a.txt");
       await vi.waitFor(() => expect(document.querySelectorAll('[data-hunk-state="resolved"]')).toHaveLength(1));
       expect(label(), "落在没选的那一处").toContain("第 2 / 2 处");
-      expect(screen.getByRole("button", { name: /a\.txt/ }).textContent).toContain("1/2");
+      expect(screen.getByRole("button", { name: /a\.txt$/ }).textContent).toContain("1/2");
     });
 
     it("选完的文件被跳过，二进制文件不被跳过且按文件停留", async () => {
@@ -1873,7 +1873,7 @@ describe("任务 modal（设置 / 提交范围 / 发布）", () => {
     expect(dialog.getAttribute("data-task-modal")).toBe("settings");
     const appearance = screen.getByRole("group", { name: "外观" });
     const options = within(appearance).getAllByRole("button");
-    expect(document.activeElement).toBe(options[0]);
+    expect(document.activeElement).toBe(within(dialog).getByRole("searchbox", { name: "搜索设置" }));
     expect(options.map((option) => option.textContent?.trim())).toEqual(["浅色", "深色", "跟随系统"]);
     expect(options[1].getAttribute("aria-pressed")).toBe("true");
     await fireEvent.click(options[2]);

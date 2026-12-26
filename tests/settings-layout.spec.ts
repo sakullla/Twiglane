@@ -23,7 +23,7 @@ import SettingsModal from "../src/lib/components/SettingsModal.svelte";
 
 const entry = { host: "git.dev.example.com", url: "http://git.dev.example.com", savedAtMs: 1, tokenConfigured: true };
 
-function show(section: string | null = null) {
+function show(section: string | null = null, overrides: Record<string, unknown> = {}) {
   return render(SettingsModal, {
     props: {
       theme: "dark",
@@ -35,6 +35,7 @@ function show(section: string | null = null) {
       onRedetect: vi.fn(),
       onChooseGit: vi.fn(),
       onClearGit: vi.fn(),
+      ...overrides,
     } as never,
   });
 }
@@ -77,6 +78,67 @@ describe("设置分区目录与聚焦架构", () => {
     await fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
     expect(within(nav).getByRole("button", { name: "仓库" }).getAttribute("aria-current")).toBe("true");
     expect(allSections.filter((node) => !node.hidden).map((node) => node.dataset.settingsSection)).toEqual(["repository"]);
+  });
+
+  it("默认焦点、上下方向键、首尾与回车直达命中的设置，输入法选字不跳转", async () => {
+    const onClose = vi.fn();
+    const onExperimentalWorkbench = vi.fn();
+    show(null, { onClose, onExperimentalWorkbench });
+    const search = await screen.findByLabelText("搜索设置");
+    expect(document.activeElement).toBe(search);
+    await fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("data-settings-nav")).toBe("appearance");
+    await fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(document.activeElement?.getAttribute("data-settings-nav")).toBe("update");
+    await fireEvent.keyDown(document.activeElement!, { ctrlKey: true, key: "f" });
+    expect(document.activeElement).toBe(search);
+    await fireEvent.input(search, { target: { value: "工作台" } });
+    await fireEvent.compositionStart(search);
+    await fireEvent.keyDown(search, { key: "Enter" });
+    await fireEvent.keyDown(search, { key: "Escape" });
+    expect((search as HTMLInputElement).value).toBe("工作台");
+    expect(document.activeElement).toBe(search);
+    await fireEvent.compositionEnd(search);
+    await fireEvent.keyDown(search, { key: "Enter" });
+    const toggle = screen.getByRole("checkbox", { name: "实验性新工作台架构" });
+    await waitFor(() => expect(document.activeElement).toBe(toggle));
+    expect(toggle.closest("[data-setting-hit=true]")).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onExperimentalWorkbench).not.toHaveBeenCalled();
+  });
+
+  it("工作台深链只定位开关，保留当前布局", async () => {
+    const onExperimentalWorkbench = vi.fn();
+    show("workbench", { onExperimentalWorkbench, experimentalWorkbench: true });
+    const toggle = await screen.findByRole("checkbox", { name: "实验性新工作台架构" });
+    expect(document.activeElement).toBe(toggle);
+    expect((toggle as HTMLInputElement).checked).toBe(true);
+    expect(onExperimentalWorkbench).not.toHaveBeenCalled();
+  });
+
+  it("关闭时明确核对自动链接草稿，取消或 Esc 继续编辑时背景仍不可用", async () => {
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const onClose = vi.fn();
+    show("repository", { onClose, repoPath: "/work/demo" });
+    await fireEvent.click(await screen.findByRole("button", { name: "添加规则" }));
+    const pattern = screen.getByLabelText("匹配模式 1");
+    await fireEvent.input(pattern, { target: { value: "ABC-([0-9]+)" } });
+    const settings = screen.getByRole("dialog", { name: "设置" });
+    await fireEvent.click(within(settings).getByRole("button", { name: "关闭对话框" }));
+    const prompt = await screen.findByRole("dialog", { name: "自动链接规则还有未保存的修改" });
+    expect(document.activeElement).toBe(within(prompt).getByRole("button", { name: "继续编辑" }));
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(document.activeElement).toBe(pattern));
+    expect(opener.hasAttribute("inert")).toBe(true);
+    expect(settings.closest("[inert]")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect((pattern as HTMLInputElement).value).toBe("ABC-([0-9]+)");
+    await fireEvent.mouseDown(settings.parentElement!);
+    await fireEvent.click(await screen.findByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(opener.hasAttribute("inert")).toBe(false);
   });
 
   it("搜索可跨分组聚合展示全部命中分区，一键清空回归聚焦单分区态", async () => {

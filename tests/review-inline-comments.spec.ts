@@ -6,6 +6,7 @@
  * 每次意见变化后按 store 重新给出 props——与外壳接线一致。来源级关卡（切换来源、返回、送回）
  * 用 ReviewActions 加最小 host 验证。夹具都写在本文件内。
  */
+import { HUNK_ROW_HEIGHT } from "../src/lib/diff-layout";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import type { ComponentProps } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -289,7 +290,7 @@ describe("差异内的原位意见行", () => {
     await mount();
     await scrollToMiddle();
     const anchorRow = document.querySelector<HTMLElement>(`.review-stage .diff-line[data-line="${MID}"]`)!;
-    expect(topOf(anchorRow)).toBe(MID * ROW);
+    expect(topOf(anchorRow)).toBe(HUNK_ROW_HEIGHT + (MID - 1) * ROW);
 
     await fireEvent.click(bubble(MID));
     const row = await waitFor(() => {
@@ -317,7 +318,7 @@ describe("差异内的原位意见行", () => {
     await waitFor(() => expect(bubble(MID).classList.contains("commented")).toBe(true));
     expect(feedback()).toContain("已添加意见");
     // 后面的行回到原位。
-    expect(topOf(document.querySelector(`.review-stage .diff-line[data-line="${MID + 1}"]`))).toBe((MID + 1) * ROW);
+    expect(topOf(document.querySelector(`.review-stage .diff-line[data-line="${MID + 1}"]`))).toBe(HUNK_ROW_HEIGHT + MID * ROW);
   });
 
   it("并排视图同样成立：意见行跨两栏，紧跟锚点所在的并排行", async () => {
@@ -419,10 +420,15 @@ describe("编辑器的键盘、上限与反馈", () => {
     await fireEvent.keyDown(box, { key: "Escape" });
     const confirm = within(inlineRow()!).getByRole("alert");
     expect(confirm.textContent).toContain("放弃这条草稿");
+    await fireEvent.keyDown(box, { key: "Escape", repeat: true });
+    expect(inlineRow()?.contains(box)).toBe(true);
+    expect(feedback()).not.toContain("已取消");
     expect(box.value).toBe("写了一半");
     // 「继续编辑」收起确认，正文仍在。
+    within(confirm).getByRole("button", { name: "继续编辑" }).focus();
     await fireEvent.click(within(confirm).getByRole("button", { name: "继续编辑" }));
     expect(within(inlineRow()!).queryByText(/放弃这条草稿/)).toBeNull();
+    expect(document.activeElement).toBe(box);
     await fireEvent.keyDown(box, { key: "Escape" });
     await fireEvent.keyDown(box, { key: "Escape" });
     await waitFor(() => expect(inlineRow()).toBeNull());

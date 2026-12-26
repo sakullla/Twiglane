@@ -10,7 +10,7 @@ Stage, commit, merge, resolve conflicts and browse history without memorizing Gi
 
 [Download](https://github.com/sakullla/Twiglane/releases/latest) · [中文](README.md) · [Technical reference (Chinese)](docs/reference.md) · Companion app: [Cliora](https://github.com/sakullla/cliora)
 
-![Twiglane changes view: grouped files and a syntax-highlighted diff](docs/screenshots/changes.png)
+![Multi-repository workbench with Git objects, grouped changes, a commit draft and the diff](docs/screenshots/changes.png)
 
 </div>
 
@@ -22,24 +22,37 @@ Stage, commit, merge, resolve conflicts and browse history without memorizing Gi
 - **Safe by default** – discarding changes, undoing a commit or deleting a branch first lists the affected files or commits. Pushed commits are never rewritten, and cancelling leaves the repository untouched.
 - **Built for AI coding** – with [Cliora](https://github.com/sakullla/cliora), open the full net diff of an AI session (from its starting point to now), mark files as reviewed, then report the commit or merge result back to Cliora.
 
+## Multi-repository workbench (experimental, off by default)
+
+The first screenshot shows the multi-repository workbench. Press `Cmd/Ctrl+K` and search for `workbench`, or open **Settings → Appearance → Experimental features** and enable **多仓工作台**. The same switch restores the classic layout.
+
+| Task | How to do it |
+| --- | --- |
+| Switch repositories | Cycle with `Ctrl+Tab` or reverse with `Ctrl+Shift+Tab`. Search open tabs by path, branch or host to distinguish repositories with the same name. |
+| Organize tabs | Drag a tab or focus it and press `Shift+Left/Right`. Reopen the last closed tab with `Cmd/Ctrl+Shift+T`. |
+| Read a file or diff | Press `Cmd/Ctrl+Shift+M` to hide both lists temporarily. Press `Esc` to restore them. Branch and sync controls stay at the top. |
+| Check a project | Use `Cmd/Ctrl+0` to enter or leave the overview. Filter by conflicts, sync status or errors, then inspect a repository. |
+
+[See the overview, compact layout, conflict resolution and more](docs/verification/workbench-polish/README.md)
+
 ## Screenshots
 
-| History: graph, commit details and diff | Merge preview: incoming commits, files and likely conflicts |
+| Branch graph, commit details and diff | Incoming commits, files and potential conflicts |
 | --- | --- |
 | ![History](docs/screenshots/history.png) | ![Merge](docs/screenshots/merge.png) |
 
-![Reviewing the net diff of a Cliora session](docs/screenshots/review.png)
+![Adding an inline comment to the net diff of a Cliora session](docs/screenshots/review.png)
 
-> Screenshots use the built-in mock preview data, not a real repository. The UI is in Chinese.
+> Screenshots use the built-in sample data and a Chinese UI. The first two views show the multi-repository workbench. The review screen uses the classic layout.
 
 ## Features
 
 - **Changes** – inspect exactly what is staged from the commit file count, mark files reviewed, and skip to the next unread change. Grouped file lists, unified/split diffs, hunk staging, batch actions, full-file view and binary size changes are available.
 - **Commits** – summary length hints, auto-saved drafts, clear in-place messages when identity or hooks fail; amend or undo the latest unpushed commit
 - **History** – branch graph; search all history by message, author, hash or path; file history; signature status in commit details; interactive rebase (reorder, squash, reword, drop); a reflog-based operation log to restore earlier states
-- **Branches and tags** – quick switcher in the title bar; create, rename and delete branches, with optional slash grouping; push status for tags
+- **Branches and tags** – quick switcher at the top; create, rename and delete branches, with optional slash grouping; push status for tags
 - **Merge and conflicts** – preview before merging; per-conflict resolution with three-pane and two-side diff views; continue or abort rebase, cherry-pick and revert
-- **Sync** – fetch, pull and push, with ahead/behind counts in the title bar and one-click branch publishing; optional background fetch; preview both sides before rebasing or merging a diverged branch; preview commits before pushing; confirmed safe force push using only `--force-with-lease`; in-place HTTP(S) login on auth failure; rename, remove and set push URLs for remotes
+- **Sync** – fetch, pull and push, with ahead/behind counts in the toolbar and one-click branch publishing; optional background fetch; preview both sides before rebasing or merging a diverged branch; preview commits before pushing; confirmed safe force push using only `--force-with-lease`; in-place HTTP(S) login on auth failure; rename, remove and set push URLs for remotes
 - **Files** – full tree, repository-wide text search, Markdown reading view and lightweight text editing with a prompt to save unsaved files on exit
 - **Cloning** – track and cancel clones on this computer or a supported SSH host. Reconnect to check an interrupted operation. Existing SSH repositories open directly on the host.
 - **Terminal** – built-in terminal panel with tabs, split panes and file drag-and-drop; sessions keep running across views
@@ -64,12 +77,12 @@ Twiglane focuses on Git itself: apart from the optional "Create MR/PR" flow it i
 
 - Review staged changes by folder or path, filter to unread files, then mark each one and advance. A partially staged file counts once and contributes only its index contents. Reading positions are kept per worktree for the current session. Changed content needs another review.
 - Use `Cmd/Ctrl+Shift+Left/Right` to move back and forward between Changes, History, Files and Blame. The command palette prioritizes actions for the current view.
-- Open **Manage Project → Overview and Sync** to check hosts, paths and branches. Select repositories, fetch explicitly, then preview commits and files. Confirmation fast-forwards only to the reviewed commit. Dirty, diverged or changed repositories need individual attention.
+- Open **Overview** or **Manage Project → Overview and Sync** to check hosts, paths and branches. Fetch first for fresh tracking refs. Preview incoming commits and files, then uncheck any fast-forward targets to exclude. Searching the details keeps the selected targets unchanged. Confirmation fast-forwards each included repository to its reviewed commit. Dirty, diverged or changed repositories need individual attention.
 - Open **Undo and Recovery** in the menu or command palette to check an unpublished commit, recover discarded files, or inspect the reflog. Discarding lines or hunks affects only the selection and backs up the entire file. Use the matching notification to restore it. Later edits require an overwrite decision. Backups last up to seven days, with at most 50 operations and 200 MiB per operation. Nonregular files, files beyond the limit and expired backups cannot be recovered here. Older SSH agents may need an upgrade.
 
 ## Create MR/PR (off by default)
 
-Open "Settings → General" and turn on "Create MR/PR" to get a "Create MR/PR for the current branch…" entry at the bottom of the branch popover. While the feature is off the entry is hidden and no platform token is read and no platform request is made.
+Open "Settings → Merge requests" and turn on "Create MR/PR" to get a "Create MR/PR for the current branch…" entry at the bottom of the branch popover. While the feature is off the entry is hidden and no platform token is read and no platform request is made.
 
 - **Source and target** – the source branch is always the current branch and Twiglane never pushes for you. The upstream remote is used when present; a single remote is used when its remote-tracking branch proves the same branch exists; otherwise you pick a remote first, and nothing is sent to any instance before that choice.
 - Fetch first to refresh remote-tracking refs. Preview the net changes from the merge base to the pushed source. Switching targets clears generated text. Manual drafts are kept in memory per worktree, platform, remote and branch pair. Clear a draft manually, create the request successfully, or quit the application to remove it.
@@ -93,7 +106,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri build
 ```
 
-README screenshots come from the `npm run preview:ui` mock data via `node scripts/ui-preview/baseline-shots.mjs --scale 2 --out <dir> --failure-targets none`.
+The [verification notes](docs/verification/workbench-polish/README.md) describe how to reproduce these screenshots with `npm run preview:ui`.
 
 ## Contributing
 

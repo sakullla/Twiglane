@@ -793,6 +793,7 @@
   }
 
   function openThread(anchor: ReviewCommentAnchor): void {
+    commentFeedback = null;
     commentError = null;
     if (draftEditingId) {
       // 另一条意见正在编辑：改过就先确认，没改过直接收起。
@@ -819,6 +820,7 @@
   }
 
   function startDraft(anchor: ReviewCommentAnchor): void {
+    commentFeedback = null;
     const same =
       draftAnchor !== null &&
       !draftEditingId &&
@@ -880,6 +882,7 @@
   function beginEdit(comment: ReviewComment): void {
     if (draftEditingId === comment.id) return;
     guardDraft(() => {
+      commentFeedback = null;
       draftAnchor = comment.anchor;
       draftBody = comment.body;
       draftEditingId = comment.id;
@@ -895,6 +898,7 @@
   function beginDrawerEdit(comment: ReviewComment): void {
     if (draftEditingId === comment.id && threadAnchor === null) return;
     guardDraft(() => {
+      commentFeedback = null;
       draftAnchor = comment.anchor;
       draftBody = comment.body;
       draftEditingId = comment.id;

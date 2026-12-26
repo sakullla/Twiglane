@@ -215,7 +215,7 @@ describe("写锁期间的首次读取", () => {
   });
 
   it("远程：锁定时不说「还没有远程」；解锁后显示真实远程；失败不循环", async () => {
-    const remoteProps = { ...props(), mode: "remote" as const, opened, disabled: true, onOpened: vi.fn(), onOpenHistory: vi.fn() };
+    const remoteProps = { ...props(), mode: "remote" as const, opened, disabled: true, onOpened: vi.fn() };
     const { rerender } = render(RepoDialogs, { props: remoteProps });
     await tick();
     expect(remoteState).not.toHaveBeenCalled();
@@ -240,7 +240,7 @@ describe("写锁期间的首次读取", () => {
 
 describe("远程读取的过期与重试", () => {
   const remoteList = { generation: 6, remotes: [{ name: "origin", fetchUrl: "https://e.com/r.git", pushUrl: null }], snapshot: opened.snapshot };
-  const remoteProps = () => ({ ...props(), mode: "remote" as const, opened, onOpened: vi.fn(), onOpenHistory: vi.fn() });
+  const remoteProps = () => ({ ...props(), mode: "remote" as const, opened, onOpened: vi.fn() });
 
   beforeEach(() => {
     remoteState.mockReset();
@@ -669,7 +669,6 @@ describe("远程管理 modal", () => {
         onOpened: vi.fn(),
         onFailure: vi.fn(),
         onNotice: vi.fn(),
-        onOpenHistory: vi.fn(),
         nextId: () => 5,
       },
     });
@@ -693,7 +692,6 @@ describe("远程管理 modal", () => {
       onOpened: vi.fn(),
       onFailure: vi.fn(),
       onNotice: vi.fn(),
-      onOpenHistory: vi.fn(),
       nextId: () => 5,
     };
   }
@@ -1797,8 +1795,8 @@ describe("R6 Worktree 进阶管理（三种创建模式 / prune / lock / unlock�
     expect(detachBtn.title).toContain("--detach");
     await fireEvent.click(detachBtn);
 
-    // 在「新分支的起点」选择器里输入任意提交 OID，选择自定义项。
-    const picker = await screen.findByRole("button", { name: "新分支的起点" });
+    // 游离模式明确说明目标为提交，允许选择自定义 OID。
+    const picker = await screen.findByRole("button", { name: "游离提交的目标" });
     await fireEvent.click(picker);
     const search = await screen.findByRole("combobox");
     await fireEvent.input(search, { target: { value: "deadbeef1234" } });

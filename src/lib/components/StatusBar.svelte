@@ -6,7 +6,7 @@
   import { mergeNotice } from "./MergeBanner.svelte";
 
   /**
-   * 状态栏：只放后台状态（监听健康点、写入/读取中、警告、新版本、侧栏隐藏时的合并提示）与
+   * 状态栏：说明前台阅读位置、后台状态（监听健康点、写入/读取中、警告、新版本、侧栏隐藏时的合并提示）与
    * 终端、刷新入口。同步结论只在标题栏的同步按钮上，分支名在标题栏、改动数在左栏，这里都不重复。
    * 隐藏侧栏的按钮放在这里，因为左栏隐藏后它是唯一还看得见的鼠标入口。
    * 左栏隐藏时合并提示跟着看不见，这里接替它，进行中的合并始终醒目且能一键进入（R7）。
@@ -14,6 +14,10 @@
    */
   interface Props {
     hasRepo: boolean;
+    location?: { label: string; path?: string | null } | null;
+    onCopyPath?: (path: string) => void;
+    overview?: { title: string; returnName?: string; onReturn?: () => void } | null;
+    onShowShortcuts?: () => void;
     busy?: boolean;
     /** 忙碌时的文字：读取仓库或续读差异时说「读取中」，不把只读操作说成写入（R3）。 */
     busyLabel?: string;
@@ -23,6 +27,8 @@
     onRefresh?: () => void;
     sidebarHidden?: boolean;
     onToggleSidebar?: () => void;
+    focusedReading?: boolean;
+    onToggleReading?: () => void;
     conflictCount?: number;
     mergeInProgress?: boolean;
     /** 进行中的操作：还原时状态栏提示不能用“合并进行中”。 */
@@ -61,6 +67,10 @@
 
   let {
     hasRepo,
+    location,
+    onCopyPath,
+    overview,
+    onShowShortcuts,
     busy = false,
     busyLabel = "写入中",
     refreshing = false,
@@ -69,6 +79,8 @@
     onRefresh,
     sidebarHidden = false,
     onToggleSidebar,
+    focusedReading = false,
+    onToggleReading,
     conflictCount = 0,
     mergeInProgress = false,
     mergeOperation = "merge",
@@ -113,6 +125,8 @@
   );
   let sidebarAction = $derived(sidebarHidden ? "显示侧栏" : "隐藏侧栏");
   let sidebarShortcut = $derived(effectiveShortcutTokens("rail.toggle").join("+"));
+  const readingShortcut = $derived(effectiveShortcutTokens("view.focus").join("+"));
+  let helpShortcut = $derived(effectiveShortcutTokens("dialog.shortcuts").join("+"));
   let terminalShortcut = $derived(effectiveShortcutTokens("terminal.toggle").join("+"));
   let refreshShortcut = $derived(effectiveShortcutTokens("view.refresh").join("+"));
   let healthTipOpen = $state(false);
@@ -141,34 +155,72 @@
       <Icon name="sidebar" size={12} />
     </button>
   {/if}
-  <!-- 后台健康点：可键盘聚焦，形状 + 颜色表达正常/降级/无仓库；降级时按回车/空格或点击可直接触发刷新。 -->
-  <button
-    type="button"
-    class="sb-item sb-health"
-    aria-label={healthText}
-    aria-expanded={!canRefreshFromHealth ? healthTipOpen : undefined}
-    title={healthText}
-    onclick={onHealthActivate}
-    onfocus={() => {
-      if (degraded || warning) healthTipOpen = true;
-    }}
-    onblur={() => (healthTipOpen = false)}
-    onkeydown={(event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        onHealthActivate();
-      } else if (event.key === "Escape" && healthTipOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        healthTipOpen = false;
-      }
-    }}
-  >
-    <span class={`sb-dot ${dotClass}`} aria-hidden="true"></span>
-    <span class="sr-only">{healthText}</span>
-  </button>
-  {#if healthTipOpen}
-    <span class="sb-item sb-health-note" role="status" aria-live="polite">{healthText}</span>
+  {#if overview}
+    {#if overview.returnName && overview.onReturn}
+      <button
+        type="button"
+        class="sb-item sb-return"
+        data-overview-return
+        title={`返回仓库 ${overview.returnName}`}
+        disabled={busy}
+        onclick={overview.onReturn}
+      >
+        <Icon name="arrow-left" size={13} />
+        <span class="sb-text">返回 <bdi>{overview.returnName}</bdi></span>
+      </button>
+    {/if}
+    <span class="sb-item sb-location" title={overview.title}>
+      <span class="sb-text">总览 · <bdi>{overview.title}</bdi></span>
+    </span>
+  {:else if hasRepo || !onShowShortcuts}
+    <!-- 后台健康点：可键盘聚焦，形状 + 颜色表达正常/降级/无仓库；降级时按回车/空格或点击可直接触发刷新。 -->
+    <button
+      type="button"
+      class="sb-item sb-health"
+      aria-label={healthText}
+      aria-expanded={!canRefreshFromHealth ? healthTipOpen : undefined}
+      title={healthText}
+      onclick={onHealthActivate}
+      onfocus={() => {
+        if (degraded || warning) healthTipOpen = true;
+      }}
+      onblur={() => (healthTipOpen = false)}
+      onkeydown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onHealthActivate();
+        } else if (event.key === "Escape" && healthTipOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          healthTipOpen = false;
+        }
+      }}
+    >
+      <span class={`sb-dot ${dotClass}`} aria-hidden="true"></span>
+      <span class="sr-only">{healthText}</span>
+    </button>
+    {#if healthTipOpen}
+      <span class="sb-item sb-health-note" role="status" aria-live="polite">{healthText}</span>
+    {/if}
+    {#if hasRepo && location && !healthTipOpen && !busy && !warning}
+      <span class="sb-item sb-location" data-status-location>
+        <span class="sb-text">{location.label}</span>
+        {#if location.path && onCopyPath}
+          {@const path = location.path}
+          <Icon name="chevron-right" size={11} />
+          <button
+            class="sb-item sb-path"
+            type="button"
+            title={`复制相对路径 · ${path}`}
+            aria-label={`复制相对路径 ${path}`}
+            onclick={() => onCopyPath?.(path)}
+          >
+            <span class="sb-text" dir="rtl"><bdi dir="ltr">{path}</bdi></span>
+            <Icon name="copy" size={12} />
+          </button>
+        {/if}
+      </span>
+    {/if}
   {/if}
   {#if hasRepo && remoteConnection}
     {@const tip = remoteConnection.detail ? `${remoteConnection.label}：${remoteConnection.detail}` : remoteConnection.label}
@@ -270,6 +322,27 @@
     </button>
   {/if}
   <span class="sb-live" aria-hidden="true"></span>
+  {#if !hasRepo && onShowShortcuts}
+    <button type="button" class="sb-item" aria-label="快捷键一览" onclick={onShowShortcuts}>
+      <Icon name="keyboard" size={14} />
+      <span>快捷键一览</span>
+      {#if helpShortcut}<span class="sb-text">{helpShortcut}</span>{/if}
+    </button>
+  {/if}
+  {#if hasRepo && onToggleReading}
+    <button
+      type="button"
+      class="sb-item sb-reading"
+      data-reading-toggle
+      aria-label={focusedReading ? "退出专注阅读" : "专注阅读"}
+      aria-pressed={focusedReading}
+      title={focusedReading ? "恢复 Git 侧栏与文件列表 · Esc" : "临时收起 Git 侧栏与文件列表" + (readingShortcut ? " · " + readingShortcut : "")}
+      onclick={onToggleReading}
+    >
+      <Icon name={focusedReading ? "minimize" : "maximize"} size={12} />
+      <span class="sb-text">{focusedReading ? "退出专注" : "专注"}</span>
+    </button>
+  {/if}
   <!-- 终端入口与命令面板的 terminal.toggle 走同一条命令；无仓库时不可用并说明原因。 -->
   {#if onToggleTerminal}
     <button

@@ -137,6 +137,8 @@ async function readSnapshot(repository: string, path: string, context: EditConte
 export function createFileEditor(): FileEditor {
   const state = $state<{ sessions: Record<string, EditSession> }>({ sessions: {} });
   let nextSession = 1;
+  // 外部文件事件可能连续到达。只有最后一次复核可以更新同一草稿的冲突状态。
+  const checks = new WeakMap<EditSession, symbol>();
 
   function find(repository: string, path: string): EditSession | null {
     return state.sessions[sessionKey(repository, path)] ?? null;
@@ -270,14 +272,27 @@ export function createFileEditor(): FileEditor {
 
   async function reload(repository: string, path: string, context: EditContext): Promise<void> {
     const session = find(repository, path);
-    if (!session || session.saving) return;
+    if (!session || session.saving || session.reloading) return;
     const id = session.id;
+    const expected = session.draft;
+    session.revision += 1;
     session.reloading = true;
     if (session.phase === "failed") session.phase = "loading";
     try {
       const snapshot = await readSnapshot(repository, path, context);
       const live = current(repository, path, id);
-      if (live) adopt(live, snapshot);
+      if (!live) return;
+      if (live.draft !== expected) {
+        live.reloading = false;
+        live.error = "草稿在重新读取期间有变化，已保留新内容。";
+        return;
+      }
+      if (isDirty(live) && (!snapshot.editable || !snapshot.digest || snapshot.text === null)) {
+        live.reloading = false;
+        live.error = (snapshot.message || "无法读取新的可编辑版本。") + " 已保留草稿。";
+        return;
+      }
+      adopt(live, snapshot);
     } catch (error) {
       const live = current(repository, path, id);
       if (!live) return;
@@ -292,6 +307,8 @@ export function createFileEditor(): FileEditor {
     const session = find(repository, path);
     if (!session || session.phase === "loading" || session.phase === "failed" || session.saving || session.reloading) return;
     const id = session.id;
+    const check = Symbol();
+    checks.set(session, check);
     const revision = session.revision;
     let snapshot: RepositoryEditSnapshot;
     try {
@@ -301,7 +318,7 @@ export function createFileEditor(): FileEditor {
       return;
     }
     const live = current(repository, path, id);
-    if (!live || live.revision !== revision || live.saving || live.reloading) return;
+    if (!live || checks.get(live) !== check || live.revision !== revision || live.saving || live.reloading) return;
     if (live.phase === "ready" && snapshot.editable && snapshot.digest === live.baseDigest) {
       // 内容没变（例如只是元数据或别的文件变化）；外部改回原样时冲突也随之解除。
       live.conflict = null;

@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   attach: vi.fn(),
   favorite: vi.fn(),
   discover: vi.fn(),
+  candidates: vi.fn(),
   remove: vi.fn(),
   openInCliora: vi.fn(),
   repoHeads: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("../src/lib/api", () => ({
     workspaceAttach: mocks.attach,
     workspaceFavorite: mocks.favorite,
     workspaceDiscover: mocks.discover,
+    workspaceCandidates: mocks.candidates,
     workspaceDelete: mocks.remove,
     workspaceOpenInCliora: mocks.openInCliora,
     repoHeads: mocks.repoHeads,
@@ -242,13 +244,105 @@ describe("项目管理实际交互", () => {
     await fireEvent.click(screen.getByRole("button", { name: "收藏 service-48" }));
     await waitFor(() => expect(mocks.favorite).toHaveBeenCalledWith(p.manifest.workspaceId, "repo-48", true));
     await waitFor(() => expect(screen.getByRole("button", { name: "移除项目关联" }).hasAttribute("disabled")).toBe(false));
-    await fireEvent.click(screen.getByRole("button", { name: "移除项目关联" }));
+    const button = screen.getByRole("button", { name: "移除项目关联" });
+    await fireEvent.click(button);
+    const prompt = await screen.findByRole("dialog", { name: "从项目移除仓库" });
+    expect(prompt.textContent).toContain("service-48");
+    expect(prompt.textContent).toContain("/work/team-48/demo");
+    expect(document.activeElement).toBe(within(prompt).getByRole("button", { name: "取消" }));
+    await fireEvent.keyDown(prompt, { key: "Escape" });
+    expect(mocks.update).not.toHaveBeenCalled();
+    await fireEvent.click(button);
+    await fireEvent.click(await screen.findByRole("button", { name: "移除关联" }));
     await waitFor(() => expect(mocks.update).toHaveBeenCalled());
     const [manifest, expected] = mocks.update.mock.calls[0] as [WorkspaceManifest, number];
     expect(expected).toBe(3); expect(manifest.repositories).toHaveLength(59);
     expect(manifest.repositories.some((r) => r.id === "repo-48")).toBe(false);
     expect(p.manifest.repositories).toHaveLength(60);
   });
+  it("同一仓库的多个工作树必须先选择要替换的位置，保留其余工作树和其他主机", async () => {
+    const p = project(1);
+    const locations = p.manifest.repositories[0].locations;
+    locations.push({ hostId: host, path: "/work/linked" }, { hostId: "another", path: "/work/linked" });
+    const { data } = mount(p);
+    mocks.update.mockResolvedValue(data);
+    mocks.candidates.mockResolvedValue([{ path: "/work/new", name: "new", commonDirectory: "/work/new/.git", repositoryId: null, error: null }]);
+    await fireEvent.click(screen.getByRole("button", { name: "重新关联目录" }));
+    const submit = await screen.findByRole("button", { name: "确认重新关联" });
+    expect(submit.hasAttribute("disabled")).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: "选择原位置" }));
+    await fireEvent.click(await screen.findByRole("option", { name: /work\/linked/ }));
+    expect(submit.hasAttribute("disabled")).toBe(false);
+    await fireEvent.click(submit);
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledTimes(1));
+    const [manifest] = mocks.update.mock.calls[0] as [WorkspaceManifest, number];
+    expect(manifest.repositories[0].locations).toEqual([locations[0], { hostId: host, path: "/work/new" }, locations[2]]);
+    expect(locations[1].path).toBe("/work/linked");
+  });
+
+  it("候选按主机路径去重，搜索保留选择，明确清理筛选外后仅纳入可见项", async () => {
+    const { data } = mount(project(1));
+    mocks.update.mockResolvedValue(data);
+    const candidates = ["/work/team-0/demo", "C:/WORK/one", "c:/work/one/", "/work/two"].map((path) => ({
+      path, name: path.split("/").at(-1), commonDirectory: null, repositoryId: null, error: null,
+    }));
+    mocks.discover.mockResolvedValue({ candidates, partial: false, cancelled: false });
+    await fireEvent.click(screen.getByRole("button", { name: "从目录发现" }));
+    const panel = within(await screen.findByRole("region", { name: "候选仓库" }));
+    expect(panel.getAllByRole("checkbox")).toHaveLength(3);
+    expect(panel.getByText(/此位置已在项目中/)).toBeTruthy();
+    expect(panel.getByRole("button", { name: "确认纳入 2 个位置" })).toBeTruthy();
+    const search = panel.getByRole("textbox", { name: "搜索候选仓库" });
+    await fireEvent.input(search, { target: { value: "two" } });
+    expect(panel.getByText(/还会纳入筛选外的 1 个位置/)).toBeTruthy();
+    await fireEvent.click(panel.getByRole("button", { name: "仅保留当前结果" }));
+    await fireEvent.click(panel.getByRole("button", { name: "确认纳入 1 个位置" }));
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledTimes(1));
+    const [manifest] = mocks.update.mock.calls[0] as [WorkspaceManifest, number];
+    expect(manifest.repositories.map((item) => item.name)).toEqual(["demo", "two"]);
+  });
+
+  it("清单在确认前变化时禁止使用旧候选和移除目标，不发送写入", async () => {
+    const p = project(1);
+    const data = { hostId: host, projects: [p] };
+    const view = render(ProjectManager, {
+      data, selectedId: p.manifest.workspaceId, nextId: () => 1, onData: vi.fn(), onSelect: vi.fn(), onClose: vi.fn(),
+    });
+    mocks.discover.mockResolvedValue({ candidates: [
+      { name: "new", path: "/work/new", commonDirectory: null, repositoryId: null, error: null },
+    ], cancelled: false, partial: false });
+    await fireEvent.click(screen.getByRole("button", { name: "从目录发现" }));
+    const apply = await screen.findByRole("button", { name: "确认纳入 1 个位置" });
+    const next = { ...p, manifest: { ...p.manifest, revision: 4 } };
+    await view.rerender({ data: { ...data, projects: [next] } });
+    expect(apply.hasAttribute("disabled")).toBe(true);
+    await fireEvent.click(apply);
+    await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await fireEvent.click(screen.getByRole("button", { name: "移除项目关联" }));
+    const remove = await screen.findByRole("button", { name: "移除关联" });
+    await view.rerender({ data: { ...data, projects: [{ ...next, digest: "changed" }] } });
+    expect(remove.getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.click(remove);
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it("方向键从搜索进入成员列表，翻页和首尾定位保持焦点，组字不触发", async () => {
+    mount(project(10));
+    const search = screen.getByRole("textbox", { name: "搜索项目仓库" });
+    search.focus();
+    const id = () => document.activeElement?.closest("[data-repository-id]")?.getAttribute("data-repository-id");
+    await fireEvent.keyDown(search, { key: "ArrowDown", isComposing: true });
+    expect(document.activeElement).toBe(search);
+    await fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(id()).toBe("repo-0");
+    await fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(id()).toBe("repo-9");
+    await fireEvent.keyDown(document.activeElement!, { key: "PageUp" });
+    expect(id()).toBe("repo-8");
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(search);
+  });
+
   it("同 ID 不同内容先完整预览并明确勾选接收；取消没有写入", async () => {
     const { p } = mount();
     mocks.preview.mockResolvedValue({ manifest: p.manifest, path: "/work/project.dev-workspace.json", digest: "observed", conflict: true, sourceRepositoryId: null, attached: false });

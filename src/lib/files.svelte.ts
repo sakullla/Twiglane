@@ -522,11 +522,12 @@ export function createFilesStore(deps: FilesStoreDeps) {
 
   /* ---- 搜索：路径快速打开、全文搜索与树过滤补齐各有一份请求身份 ---- */
   let pathQuery = $state("");
-  let pathResult = $state<RepositoryPathSearch | null>(null);
+  // 每次成功读取都替换整份结果。用独立快照作为定位与阅读位置的身份，避免深层代理列表。
+  let pathResult = $state.raw<RepositoryPathSearch | null>(null);
   let pathError = $state<string | null>(null);
   let pathBusy = $state(false);
   let contentQuery = $state("");
-  let contentResult = $state<RepositoryContentSearch | null>(null);
+  let contentResult = $state.raw<RepositoryContentSearch | null>(null);
   let contentError = $state<string | null>(null);
   let contentBusy = $state(false);
   let scopeKind = $state<RepositorySearchScope["kind"]>("repository");
@@ -545,8 +546,17 @@ export function createFilesStore(deps: FilesStoreDeps) {
   /** 仅改动树里被折叠的目录路径：节点每次重建，折叠状态必须按路径记。 */
   let changedCollapsed = $state<ReadonlySet<string>>(new Set());
   /** 定位目标行：路径 + 行号 + 序号，内容区据此读取目标页并滚动。 */
-  let lineTarget = $state<{ path: string; line: number; serial: number } | null>(null);
+  let lineTarget = $state<{ path: string; line: number; serial: number; match?: { text: string; column: number } } | null>(null);
   let locateSerial = 0;
+  // 读取祖先目录期间，新的点击、后退、切仓或离开视图都应使旧定位失效。
+  let navigationSerial = 0;
+  function beginNavigation(expectedGeneration?: number) {
+    const ticket = ++navigationSerial;
+    return () => ticket === navigationSerial && deps.active() &&
+      (expectedGeneration === undefined || expectedGeneration === deps.generation());
+  }
+  // 在目录搜索中连续阅读子目录的命中时，范围始终以上一次主动选中的目录为准。
+  let pinnedDirectory = $state<string | null>(null);
   let pathSerial = 0;
   let contentSerial = 0;
   let filterSerial = 0;
@@ -559,7 +569,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
   interface ReadingState {
     nodes: FileNode[]; selectedPath: string | null; selectedPaths: ReadonlySet<string>;
     query: string; includeIgnored: boolean; changedOnly: boolean; changedCollapsed: ReadonlySet<string>;
-    pathQuery: string; contentQuery: string; scopeKind: RepositorySearchScope["kind"]; searchIgnored: boolean;
+    pinnedDirectory: string | null; pathQuery: string; contentQuery: string; scopeKind: RepositorySearchScope["kind"]; searchIgnored: boolean;
     visits: { path: string; line: number | null }[]; cursor: number; nameDirection: NameDirection;
   }
   const readings = new Map<string, ReadingState>();
@@ -570,13 +580,15 @@ export function createFilesStore(deps: FilesStoreDeps) {
     settled(copy);
     readings.set(repo, {
       nodes: copy, selectedPath, selectedPaths: new Set(selectedPaths), query,
-      includeIgnored, changedOnly, changedCollapsed: new Set(changedCollapsed), pathQuery,
+      includeIgnored, changedOnly, changedCollapsed: new Set(changedCollapsed), pinnedDirectory, pathQuery,
       contentQuery, scopeKind, searchIgnored, visits: $state.snapshot(visits), cursor, nameDirection,
     });
   }
   function reset(next: string | null): void {
     saveReading();
+    navigationSerial += 1;
     refreshSerial += 1;
+    pinnedDirectory = null;
     repo = next;
     nodes = [];
     selectedPath = null;
@@ -595,6 +607,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
     cursor = -1;
     includeIgnored = false;
     scopeKind = "repository";
+    nameDirection = "asc";
     searchIgnored = false;
     const saved = next ? readings.get(next) : undefined;
     if (saved) {
@@ -605,6 +618,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
       includeIgnored = saved.includeIgnored;
       changedOnly = saved.changedOnly;
       changedCollapsed = saved.changedCollapsed;
+      pinnedDirectory = saved.pinnedDirectory;
       pathQuery = saved.pathQuery;
       contentQuery = saved.contentQuery;
       scopeKind = saved.scopeKind;
@@ -703,8 +717,13 @@ export function createFilesStore(deps: FilesStoreDeps) {
         let directory: RepositoryDirectory;
         try {
           directory = await api.repositoryDirectory(current, path, includeIgnored, deps.generation(), deps.nextId());
+          if (!owns() || !deps.active()) return false;
+          if (directory.generation < deps.generation()) {
+            if (attempt < retries) continue;
+            throw new Error("目录在读取期间发生变化，请刷新后重试。");
+          }
         } catch (error) {
-          if (!owns()) return false;
+          if (!owns() || !deps.active()) return false;
           const normalized = normalizeError(error);
           const stale = normalized.code === "stale" && normalized.generation !== undefined;
           if (stale) deps.onGeneration(normalized.generation as number);
@@ -720,11 +739,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
           }
           return true;
         }
-        if (!owns()) return false;
-        // 隐藏期间返回的结果不算数：不把旧结构写进当前树，等 activate 重验。
-        if (!deps.active()) return false;
         if (directory.generation > deps.generation()) deps.onGeneration(directory.generation);
-        if (directory.generation < deps.generation() && attempt < retries) continue;
         applyEntries(node, directory.entries);
         if (directory.errors.length > 0) {
           const message = directory.errors.join("；");
@@ -794,7 +809,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
   }
 
   /** 逐级加载 path 的祖先目录，让这一行真的出现在树里（未读过的目录按需读取）。 */
-  async function ensureChain(path: string): Promise<boolean> {
+  async function ensureChain(path: string, owns: () => boolean): Promise<boolean> {
     const parts = path.split("/");
     let prefix = "";
     for (let index = 0; index < parts.length - 1; index += 1) {
@@ -802,13 +817,13 @@ export function createFilesStore(deps: FilesStoreDeps) {
       let node = findNode(nodes, prefix);
       // 这一级还没读到（从未展开、或树被过滤/重读过）：重读根目录再找一次。
       if (!node || !isDirectoryKind(node.kind)) {
-        await loadDirectory("", null);
+        if (!await loadDirectory("", null) || !owns()) return false;
         node = findNode(nodes, prefix);
       }
       if (!node || !isDirectoryKind(node.kind)) return false;
       if (node.children === null) {
         const ok = await loadDirectory(node.path, node);
-        if (!ok) return false;
+        if (!ok || !owns()) return false;
       }
       node.expanded = true;
     }
@@ -856,19 +871,29 @@ export function createFilesStore(deps: FilesStoreDeps) {
    * 目标在仅改动树里就地解除必要祖先的折叠（不读目录），否则按完整树逐级读取。
    * 目标不在改动树里时按 locate 的既有语义退出仅改动——改动树里根本没有这一行。
    */
-  async function revealTarget(path: string): Promise<boolean> {
+  async function revealTarget(path: string, owns: () => boolean): Promise<boolean> {
     const staysChanged = changedOnly && changedTreeContains(path);
     if (changedOnly && !staysChanged) leaveChangedOnly();
     if (staysChanged) {
       revealChangedBranch(path);
       return true;
     }
-    return ensureChain(path);
+    if (cachedRows.some((row) => row.path === path && !row.segment)) return true;
+    return ensureChain(path, owns);
   }
 
   /** 树内定位：展开祖先、选中并（可选）记下要跳转的行。不改动工作区，也不读文件内容。 */
-  async function locate(path: string, line: number | null = null): Promise<boolean> {
+  async function locate(
+    path: string,
+    line: number | null = null,
+    options?: { search?: "path" | "content"; column?: number; allowMissing?: () => boolean; beforeSelect?: () => void },
+  ): Promise<boolean> {
+    const search = options?.search;
     if (!repo || !deps.active()) return false;
+    const result = search === "content" ? contentResult : search === "path" ? pathResult : null;
+    if (search && (!result || result.generation !== deps.generation())) return false;
+    const current = beginNavigation(result?.generation);
+    const owns = () => current() && (!search || result === (search === "content" ? contentResult : pathResult));
     if (query) {
       query = "";
       filterSerial += 1;
@@ -878,14 +903,21 @@ export function createFilesStore(deps: FilesStoreDeps) {
       filterBusy = false;
     }
     // 与后退/前进共用同一份揭示规则：改动树就地解除折叠，完整树逐级读取。
-    if (!(await revealTarget(path))) return false;
-    const previousDirectory = currentDirectory();
+    const located = await revealTarget(path, owns);
+    // 只允许已有内存草稿的调用者恢复已移除目录里的文件，仍然要核对定位身份。
+    if (!owns() || (!located && !options?.allowMissing?.())) return false;
+    options?.beforeSelect?.();
+    const previousDirectory = searchDirectory();
     selectedPath = path;
     selectedPaths = new Set();
     selectionAnchor = path;
     remember(path, line);
-    retargetDirectoryScope(previousDirectory);
-    if (line !== null && line > 0) lineTarget = { path, line, serial: ++locateSerial };
+    if (search === "content" && scopeKind === "directory") pinnedDirectory = previousDirectory;
+    else retargetDirectoryScope(previousDirectory);
+    lineTarget = line !== null && line > 0 ? {
+      path, line, serial: ++locateSerial,
+      match: search === "content" ? { text: contentQuery.trim(), column: options?.column ?? 0 } : undefined,
+    } : null;
     return true;
   }
 
@@ -903,7 +935,9 @@ export function createFilesStore(deps: FilesStoreDeps) {
   }
 
   function focus(path: string): void {
-    const previousDirectory = currentDirectory();
+    navigationSerial += 1;
+    lineTarget = null;
+    const previousDirectory = searchDirectory();
     selectedPath = path;
     remember(path, null);
     retargetDirectoryScope(previousDirectory);
@@ -959,6 +993,15 @@ export function createFilesStore(deps: FilesStoreDeps) {
 
   /** 清空单选与多选：选中的文件被移走或删除后不该继续指向不存在的路径。 */
   function clearSelection(): void {
+    navigationSerial += 1;
+    lineTarget = null;
+    pinnedDirectory = null;
+    if (scopeKind === "directory") {
+      contentSerial += 1;
+      contentBusy = false;
+      contentResult = null;
+      contentError = "请先选择目录，或切换到全仓库搜索。";
+    }
     selectedPath = null;
     selectedPaths = new Set();
     selectionAnchor = null;
@@ -1002,6 +1045,9 @@ export function createFilesStore(deps: FilesStoreDeps) {
       return;
     }
     const owns = () => repo === current && filterSerial === token;
+    filterEntries = [];
+    filterTruncated = false;
+    filterError = null;
     filterBusy = true;
     try {
       const result = await api.repositoryPathSearch(
@@ -1020,7 +1066,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
         void completeFilter(retries - 1);
         return;
       }
-      if (result.generation < deps.generation()) return;
+      if (result.generation < deps.generation()) throw new Error("搜索期间工作区发生变化，请重新搜索。");
       filterEntries = result.entries;
       filterError = null;
       // 截断必须一路传到界面：否则「没有更多匹配」会把未显示的结果说成不存在。
@@ -1067,6 +1113,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
       return;
     }
     const owns = () => repo === current && pathSerial === token;
+    pathResult = null;
     pathBusy = true;
     pathError = null;
     try {
@@ -1085,8 +1132,8 @@ export function createFilesStore(deps: FilesStoreDeps) {
         void searchPaths(retries - 1);
         return;
       }
-      if (result.generation < deps.generation()) return;
-      pathResult = result;
+      if (result.generation < deps.generation()) throw new Error("搜索期间工作区发生变化，请重新搜索。");
+      pathResult = { ...result };
     } catch (error) {
       if (!owns()) return;
       const normalized = normalizeError(error);
@@ -1114,6 +1161,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
 
   function setScopeKind(next: RepositorySearchScope["kind"]): void {
     if (scopeKind === next) return;
+    pinnedDirectory = null;
     scopeKind = next;
     void searchContent();
   }
@@ -1151,8 +1199,16 @@ export function createFilesStore(deps: FilesStoreDeps) {
     return selectedPath.includes("/") ? selectedPath.slice(0, selectedPath.lastIndexOf("/")) : "";
   }
 
+  function searchDirectory(): string | null {
+    return pinnedDirectory ?? currentDirectory();
+  }
+
+  function releaseDirectory(): void {
+    if (pinnedDirectory !== null) retargetDirectoryScope(pinnedDirectory);
+  }
+
   function scopeFor(kind: RepositorySearchScope["kind"]): RepositorySearchScope {
-    if (kind === "directory") return { kind: "directory", path: currentDirectory() ?? "" };
+    if (kind === "directory") return { kind: "directory", path: searchDirectory() ?? "" };
     if (kind === "changed") return { kind: "changed" };
     return { kind: "repository" };
   }
@@ -1162,6 +1218,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
    * 按新目录重查一次，避免结果集与「当前目录」标签各说各话。
    */
   function retargetDirectoryScope(previousDirectory: string | null): void {
+    pinnedDirectory = null;
     if (scopeKind !== "directory" || !contentQuery.trim()) return;
     if (currentDirectory() === previousDirectory) return;
     void searchContent();
@@ -1182,6 +1239,12 @@ export function createFilesStore(deps: FilesStoreDeps) {
       return;
     }
     const owns = () => repo === current && contentSerial === token;
+    contentResult = null;
+    if (scopeKind === "directory" && searchDirectory() === null) {
+      contentBusy = false;
+      contentError = "请先选择目录，或切换到全仓库搜索。";
+      return;
+    }
     contentBusy = true;
     contentError = null;
     const scope = scopeFor(scopeKind);
@@ -1201,8 +1264,8 @@ export function createFilesStore(deps: FilesStoreDeps) {
         void searchContent(retries - 1);
         return;
       }
-      if (result.generation < deps.generation()) return;
-      contentResult = result;
+      if (result.generation < deps.generation()) throw new Error("搜索期间工作区发生变化，请重新搜索。");
+      contentResult = { ...result };
     } catch (error) {
       if (!owns()) return;
       const normalized = normalizeError(error);
@@ -1226,16 +1289,18 @@ export function createFilesStore(deps: FilesStoreDeps) {
   async function go(delta: number): Promise<boolean> {
     const visit = visits[cursor + delta];
     if (!visit || !repo || !deps.active()) return false;
+    const owns = beginNavigation();
+    const previousDirectory = searchDirectory();
+    // 旧记录的祖先目录也可能已删除。保留前进/后退，并让内容区显示文件失效的状态。
+    await revealTarget(visit.path, owns);
+    if (!owns()) return false;
     cursor += delta;
-    const previousDirectory = currentDirectory();
-    await revealTarget(visit.path);
     selectedPath = visit.path;
     selectedPaths = new Set();
     selectionAnchor = visit.path;
     retargetDirectoryScope(previousDirectory);
-    if (visit.line !== null && visit.line > 0) {
-      lineTarget = { path: visit.path, line: visit.line, serial: ++locateSerial };
-    }
+    lineTarget = visit.line !== null && visit.line > 0
+      ? { path: visit.path, line: visit.line, serial: ++locateSerial } : null;
     return true;
   }
 
@@ -1253,6 +1318,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
 
   function setIncludeIgnored(next: boolean): void {
     if (includeIgnored === next) return;
+    navigationSerial += 1;
     includeIgnored = next;
     nodes = [];
     loaded = false;
@@ -1354,6 +1420,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
    */
   function setVisible(next: boolean, generation = deps.generation()): void {
     if (!next) {
+      navigationSerial += 1;
       if (hiddenAt === null) hiddenAt = generation;
       return;
     }
@@ -1523,7 +1590,7 @@ export function createFilesStore(deps: FilesStoreDeps) {
     /** 结果范围与现在选中的目录已经不一致（选中变了但结果还没回来）。 */
     get contentScopeStale() {
       if (scopeKind !== "directory" || contentResult === null) return false;
-      return (contentResult.scopePath ?? "") !== (currentDirectory() ?? "");
+      return (contentResult.scopePath ?? "") !== (searchDirectory() ?? "");
     },
     get scopeKind() {
       return scopeKind;
@@ -1566,8 +1633,10 @@ export function createFilesStore(deps: FilesStoreDeps) {
       return cursor >= 0 && cursor < visits.length - 1 ? null : "已经是最新打开的文件";
     },
     get currentDirectory() {
-      return currentDirectory();
+      return searchDirectory();
     },
+    cancelNavigation() { navigationSerial += 1; },
+    releaseDirectory,
     locate,
     setQuery,
     setIncludeIgnored,

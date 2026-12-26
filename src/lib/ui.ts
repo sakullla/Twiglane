@@ -212,6 +212,13 @@ export function hasCommitSummary(message: string): boolean {
   return first.trim().length > 0;
 }
 
+/** 提交区、快捷键与命令面板共用这份前置条件。允许空提交也不能绕过未合并的索引。 */
+export function commitBlocker(message: string, staged: number, allowEmpty = false, conflicts = false): string {
+  if (conflicts) return "先解决文件冲突再提交";
+  if (!staged && !allowEmpty) return "先暂存要提交的文件";
+  return hasCommitSummary(message) ? "" : "填写提交说明后即可提交";
+}
+
 /** 列表的展示顺序：冲突、未暂存、已暂存。文件列表、上一个/下一个和多选堆叠都按这一份走（R20）。 */
 export function orderedRows(files: FileChange[], query = ""): FileRow[] {
   const groups = groupFiles(files);
@@ -334,6 +341,18 @@ export function blockTops(heights: number[], gap: number): number[] {
   return tops;
 }
 
+/** 给定像素位置处的文件块。tops 末项为总高，留白区沿用最后一个块。 */
+export function blockIndexAt(tops: readonly number[], y: number): number {
+  let first = 0;
+  let last = tops.length - 2;
+  while (first < last) {
+    const mid = first + Math.floor((last - first + 1) / 2);
+    if (tops[mid] <= y) first = mid;
+    else last = mid - 1;
+  }
+  return first;
+}
+
 /** 与视口（含上下余量）相交的块。视口尚未测出时只放少量块，选 100 个文件也不会全部挂载。 */
 export function blockWindow(
   tops: number[],
@@ -348,12 +367,7 @@ export function blockWindow(
   if (viewport > 0 && count > 0) {
     const low = scrollTop - overscan;
     const high = scrollTop + viewport + overscan;
-    let last = count - 1;
-    while (start < last) {
-      const mid = start + Math.floor((last - start + 1) / 2);
-      if (tops[mid] <= low) start = mid;
-      else last = mid - 1;
-    }
+    start = blockIndexAt(tops, low);
     end = start;
     while (end < count && tops[end] < high) end += 1;
     end = Math.max(end, Math.min(count, start + 1));

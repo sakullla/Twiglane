@@ -6,6 +6,7 @@ import { openSubmenu, pickMenuItem, rootMenu } from "./helpers/menu";
 vi.mock("../src/lib/syntax/client", () => ({ highlightLines: vi.fn(() => () => {}) }));
 
 import { ALT_LABEL, MODIFIER_LABEL } from "../src/lib/brand";
+import { HUNK_ROW_HEIGHT } from "../src/lib/diff-layout";
 import { codePrefs, diffRowHeight, resetCodePrefs, setCodeFontSize, setDiffLayout, setDiffWrap } from "../src/lib/code-prefs.svelte";
 import DiffView from "../src/lib/components/DiffView.svelte";
 import FileSearch from "../src/lib/components/FileSearch.svelte";
@@ -147,6 +148,58 @@ afterEach(() => {
 });
 
 describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制", () => {
+  it("工具菜单能逐层返回，键盘可切换语言、调节字号和还原设置", async () => {
+    render(DiffView, { props: diffProps() });
+    const trigger = screen.getByRole("button", { name: /更多差异工具/ });
+    await fireEvent.click(trigger);
+    const tools = screen.getByRole("dialog", { name: "差异工具" });
+    const lang = within(tools).getByRole("button", { name: /语法高亮语言/ });
+    const search = within(tools).getByRole("combobox");
+    await fireEvent.keyDown(search, { key: "Tab" });
+    expect(document.activeElement).toBe(lang);
+    await fireEvent.click(lang);
+    const picker = within(tools).getByRole("dialog", { name: "语言" });
+    expect(picker.classList.contains("popover-page")).toBe(true);
+    const filter = within(picker).getByRole("combobox");
+    await fireEvent.input(filter, { target: { value: "java" } });
+    await fireEvent.keyDown(filter, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(filter);
+    expect(filter.getAttribute("aria-activedescendant")).toMatch(/-1$/);
+    expect(search.getAttribute("aria-activedescendant")).toMatch(/-0$/);
+    await fireEvent.keyDown(filter, { key: "Escape" });
+    expect((filter as HTMLInputElement).value).toBe("");
+    await fireEvent.keyDown(filter, { key: "Escape" });
+    expect(document.activeElement).toBe(lang);
+    await fireEvent.click(within(tools).getByRole("button", { name: "增大代码字号" }));
+    expect(codePrefs.fontSize).toBe(13);
+    expect(screen.getByRole("dialog", { name: "差异工具" })).toBe(tools);
+    await fireEvent.click(within(tools).getByRole("button", { name: "恢复默认代码字号" }));
+    expect(codePrefs.fontSize).toBe(12);
+    await fireEvent.keyDown(search, { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("选行时保留文件身份和选区写入操作，退出后才显示整块写入", async () => {
+    const stage = vi.fn();
+    const discard = vi.fn();
+    render(DiffView, { props: diffProps({ onStageLines: stage, onDiscardHunk: discard, onStageHunk: stage }) });
+    const pick = screen.getByRole("button", { name: "选择行" });
+    expect(screen.getByRole("button", { name: "放弃此块" })).toBeTruthy();
+    await fireEvent.click(pick);
+    const actions = screen.getByRole("group", { name: "选中行操作" });
+    expect(actions.closest(".diff-toolbar")).toBeNull();
+    expect(document.querySelector(".diff-toolbar .diff-path")?.textContent).toContain("app.ts");
+    expect(screen.queryByRole("button", { name: "放弃此块" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "暂存此块" })).toBeNull();
+    const leave = within(actions).getByRole("button", { name: "退出选行" });
+    leave.focus();
+    await fireEvent.click(leave);
+    expect(document.activeElement).toBe(pick);
+    expect(screen.getByRole("button", { name: "暂存此块" })).toBeTruthy();
+    expect(stage).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+  });
+
   it("布局切换持久化到 codePrefs，窄宽自动回退统一不改写已保存的并排偏好", async () => {
     const { container } = render(DiffView, { props: diffProps() });
     const splitBtn = screen.getByRole("button", { name: "并排" });
@@ -388,11 +441,11 @@ describe("DiffView 持久化布局、自动换行、动态字号与 Patch 复制
     const { container } = render(DiffView, { props: diffProps() });
     const firstRow = () => container.querySelectorAll<HTMLElement>(".diff-line")[1];
     expect(firstRow().style.height).toBe(`${diffRowHeight(12)}px`);
-    expect(firstRow().style.top).toBe(`${diffRowHeight(12)}px`);
+    expect(firstRow().style.top).toBe(`${HUNK_ROW_HEIGHT}px`);
 
     setCodeFontSize(16);
     await waitFor(() => expect(firstRow().style.height).toBe(`${diffRowHeight(16)}px`));
-    expect(firstRow().style.top).toBe(`${diffRowHeight(16)}px`);
+    expect(firstRow().style.top).toBe(`${HUNK_ROW_HEIGHT}px`);
   });
 
   it("评论按钮使用 message-square 线性图标（无内联硬编码 svg），吸顶块头支持评论此块，查找框提供清除按钮", async () => {

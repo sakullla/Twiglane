@@ -16,6 +16,23 @@ import { createServer as createViteServer } from "vite";
 
 const args = process.argv.slice(2);
 const has = (name) => args.includes(name);
+if (has("--help") || has("-h")) {
+  console.log([
+    "用法  node scripts/run-ui-verification.mjs [选项]",
+    "默认启动本地模拟预览，执行浏览器场景与双主题、双尺寸截图，产物写入系统临时目录。",
+    "  --only <片段>      只运行名称包含该片段的场景，截图范围不变",
+    "  --skip-shots       只检查交互场景",
+    "  --shots-only       只生成和检查截图",
+    "  --projects         限定到项目管理场景和截图",
+    "  --workbench        多仓工作台交互、双主题和双尺寸图集",
+    "  --full             生成完整的截图矩阵",
+    "  --out <目录>       指定报告与截图目录",
+    "  --workflow <id>    指定验证批次",
+    "  --task <id>        指定验证任务",
+    "  --base <URL>       为本次预览指定空闲的本机端口",
+  ].join("\n"));
+  process.exit(0);
+}
 const readArg = (name, fallback) => {
   const index = args.indexOf(name);
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
@@ -27,12 +44,14 @@ const readArg = (name, fallback) => {
  * --workflow/--task 可按批次覆盖；跨多个 task 的交付图集应显式传 --task delivery，
  * 不要借某个实现 task 的名义归档。
  */
+const workbench = has("--workbench");
+if (workbench && has("--projects")) throw new Error("请选择 --workbench 或 --projects 中的一种图集");
 const IDENTITY = {
   workflow: readArg(
     "--workflow",
-    has("--projects") ? "2026-11-20-project-ui-ux-optimization" : "2026-11-13-modern-ui-ux-redesign",
+    workbench ? "2026-12-26-workbench-polish" : has("--projects") ? "2026-11-20-project-ui-ux-optimization" : "2026-11-13-modern-ui-ux-redesign",
   ),
-  task: readArg("--task", has("--projects") ? "delivery" : "T6"),
+  task: readArg("--task", workbench || has("--projects") ? "delivery" : "T6"),
 };
 let base = readArg("--base", null);
 const explicitOut = has("--out");
@@ -40,7 +59,7 @@ const explicitOut = has("--out");
 const outDir = explicitOut
   ? path.resolve(readArg("--out"))
   : fs.mkdtempSync(path.join(os.tmpdir(), "twiglane-ui-verification-"));
-const only = readArg("--only", has("--projects") ? "项目：" : null);
+const only = readArg("--only", workbench ? "工作台：" : has("--projects") ? "项目：" : null);
 const skipShots = has("--skip-shots");
 const shotsOnly = has("--shots-only");
 if (skipShots && shotsOnly) throw new Error("--skip-shots 和 --shots-only 只能选一个");
@@ -117,6 +136,7 @@ try {
   // 由操作系统原子分配端口，监听事件与健康端点分别确认服务和 mock 接线。
   vite = await createViteServer({
     configFile: "scripts/ui-preview/vite.config.mjs",
+    cacheDir: "node_modules/.vite-ui-verification",
     server: { middlewareMode: true, hmr: false, watch: null },
   });
   server = http.createServer(vite.middlewares);
@@ -164,15 +184,17 @@ try {
     if (fs.existsSync(manifestPath)) {
       try {
         const previous = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-        if (previous.workflow === IDENTITY.workflow) previousFiles = previous.shots
-          .filter((shot) => (!has("--projects") || shot.group === "projects") && /^after\/(dark|light)-\d+x\d+-[a-z0-9-]+\.png$/.test(shot.file))
+        if (previous.workflow === IDENTITY.workflow && previous.task === IDENTITY.task) previousFiles = previous.shots
+          .filter((shot) => (workbench ? shot.group === "workbench" : shot.group !== "workbench" && (!has("--projects") || shot.group === "projects")) && /^after\/(dark|light)-\d+x\d+-[a-z0-9-]+\.png$/.test(shot.file))
           .map((shot) => shot.file);
       } catch { /* An incomplete prior gallery has no file list to clean up. */ }
     }
     // 先移走旧 manifest：这次运行必须自己写出新的一份，不能拿上一批的结果冒充。
     fs.rmSync(manifestPath, { force: true });
     const shots = await run(process.execPath, [
-      ...(has("--projects") ? ["scripts/ui-preview/baseline-shots.mjs", "--projects"] : ["scripts/ui-preview/baseline-shots.mjs"]),
+      "scripts/ui-preview/baseline-shots.mjs",
+      ...(has("--projects") ? ["--projects"] : []),
+      ...(workbench ? ["--workbench"] : []),
       "--base", base,
       // 身份只由 runner 提供：截图脚本没有默认工作流，manifest 不允许出现别的批次。
       "--workflow", IDENTITY.workflow,

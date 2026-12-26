@@ -215,7 +215,7 @@
       {:else if selected?.icon}
         <Icon name={selected.icon} size={variant === "chip" ? 14 : 15} />
       {/if}
-      <span class="select-menu-text" class:empty={!selected && !text}>{text ?? selected?.label ?? placeholder}</span>
+      <span class="select-menu-text" class:is-placeholder={!selected && !text}>{text ?? selected?.label ?? placeholder}</span>
       {#if variant === "field" && selected?.tag}<span class="select-menu-tag">{selected.tag}</span>{/if}
     {/if}
     {#if dot}<span class="select-menu-dot" aria-hidden="true"></span>{/if}

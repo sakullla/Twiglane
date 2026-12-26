@@ -1,6 +1,6 @@
 <script lang="ts" module>
   /** R5：宽画布提交历史分栏模式（上下分栏 / 左右分栏）。 */
-  export type HistorySplitMode = "top-bottom" | "left-right";
+  export type { HistorySplitMode } from "../history-layout.svelte";
 
   /** R4/R5：来自统一侧栏的外部引用聚焦筛选（本地分支、远程分支或标签）。 */
   export interface HistoryExternalRefFilter {
@@ -15,6 +15,10 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
+  import { createHistorySplit } from "../history-layout.svelte";
+  import { floatingPanel } from "../actions/floatingPanel";
+  import { hasInteractionLayer } from "../interaction-layers";
+  import { isImeComposing, isTextEntry } from "../shortcuts";
   import { LatestReadQueue } from "../latest-read";
   import * as apiModule from "../api";
   import type { HistoryFilters } from "../api";
@@ -287,17 +291,8 @@
   const FILE_ROW_HEIGHT = 30;
   const UNION_ROW_HEIGHT = 30;
   const FILES_WIDTH_KEY = "twiglane.commitFilesWidth";
-  const HISTORY_SPLIT_KEY = "twiglane.historySplit";
-  const HISTORY_SPLIT_HEIGHT_KEY = "twiglane.historySplitHeight";
-  const HISTORY_SPLIT_WIDTH_KEY = "twiglane.historySplitWidth";
-  const DEFAULT_WIDE_LIST_HEIGHT = 336;
   /** 提交里的文件少于这个数时一眼就能看完，不显示筛选框。 */
   const FILE_FILTER_THRESHOLD = 8;
-  const MIN_WIDE_LIST_HEIGHT = 150;
-  const MIN_WIDE_DETAIL_HEIGHT = 180;
-  const DEFAULT_WIDE_LIST_WIDTH = 520;
-  const MIN_WIDE_LIST_WIDTH = 300;
-  const MIN_WIDE_DETAIL_WIDTH = 340;
   /** 范围下拉框里不是分支名的固定项。 */
   const SCOPE_EXTRAS = new Set(["current", "all", "unpushed", MULTI_SCOPE]);
   const DEFAULT_FILES_WIDTH = 248;
@@ -308,70 +303,6 @@
   const GRAPH_LANES = GRAPH_MAX_LANES;
   /** 线条颜色只按 lane 序号取主题令牌，深浅两套主题都不用字面色。 */
   const LANE_TOKENS = ["--accent", "--info", "--purple", "--success", "--warning", "--danger"];
-
-  function readHistorySplit(): HistorySplitMode {
-    try {
-      return globalThis.localStorage?.getItem(HISTORY_SPLIT_KEY) === "left-right"
-        ? "left-right"
-        : "top-bottom";
-    } catch {
-      return "top-bottom";
-    }
-  }
-
-  function saveHistorySplit(mode: HistorySplitMode) {
-    try {
-      globalThis.localStorage?.setItem(HISTORY_SPLIT_KEY, mode);
-    } catch {
-      // 存储不可用时只在本次会话生效。
-    }
-  }
-
-  function readWideListHeight(): number {
-    try {
-      const stored = Number(globalThis.localStorage?.getItem(HISTORY_SPLIT_HEIGHT_KEY));
-      return Number.isFinite(stored) && stored >= MIN_WIDE_LIST_HEIGHT ? Math.round(stored) : DEFAULT_WIDE_LIST_HEIGHT;
-    } catch {
-      return DEFAULT_WIDE_LIST_HEIGHT;
-    }
-  }
-
-  function saveWideListHeight(height: number) {
-    try {
-      globalThis.localStorage?.setItem(HISTORY_SPLIT_HEIGHT_KEY, String(Math.round(height)));
-    } catch {
-      // 存储不可用时只在本次会话生效。
-    }
-  }
-
-  function readWideListWidth(): number {
-    try {
-      const stored = Number(globalThis.localStorage?.getItem(HISTORY_SPLIT_WIDTH_KEY));
-      return Number.isFinite(stored) && stored >= MIN_WIDE_LIST_WIDTH ? Math.round(stored) : DEFAULT_WIDE_LIST_WIDTH;
-    } catch {
-      return DEFAULT_WIDE_LIST_WIDTH;
-    }
-  }
-
-  function saveWideListWidth(width: number) {
-    try {
-      globalThis.localStorage?.setItem(HISTORY_SPLIT_WIDTH_KEY, String(Math.round(width)));
-    } catch {
-      // 存储不可用时只在本次会话生效。
-    }
-  }
-
-  function fitWideListHeight(height: number, total: number): number {
-    if (total <= 0) return Math.max(MIN_WIDE_LIST_HEIGHT, height);
-    const max = Math.max(MIN_WIDE_LIST_HEIGHT, total - MIN_WIDE_DETAIL_HEIGHT);
-    return Math.max(MIN_WIDE_LIST_HEIGHT, Math.min(height, max));
-  }
-
-  function fitWideListWidth(width: number, total: number): number {
-    if (total <= 0) return Math.max(MIN_WIDE_LIST_WIDTH, width);
-    const max = Math.max(MIN_WIDE_LIST_WIDTH, total - MIN_WIDE_DETAIL_WIDTH);
-    return Math.max(MIN_WIDE_LIST_WIDTH, Math.min(width, max));
-  }
 
   function readGraphOn(): boolean {
     try {
@@ -1286,6 +1217,22 @@
   let noMerges = $state(false);
   /** 作者、日期、路径与深度检索这几项筛选默认收起，左栏首屏留给提交列表；有生效条件时由计数提示。 */
   let moreFilters = $state(false);
+  let filterAnchor = $state<HTMLButtonElement>();
+
+  function closeFilters(refocus = false) {
+    moreFilters = false;
+    authorOpen = false;
+    if (refocus) filterAnchor?.focus({ preventScroll: true });
+  }
+
+  function filterResults() {
+    closeFilters();
+    void focusCurrent();
+  }
+
+  $effect(() => {
+    if (!active && moreFilters) closeFilters();
+  });
   let advancedCount = $derived(
     [author, pathFilter, sinceDay, untilDay, pickaxe].filter((value) => value.trim() !== "").length +
       Number(grepRegex) +
@@ -1396,18 +1343,26 @@
   let detailRetryTick = $state(0);
   let selectedOids = $state.raw<string[]>([]);
   let anchorOid = $state<string | null>(null);
+  let selectionEdge = $state<string | null>(null);
+  let focusMode = $state<"split" | "graph" | "detail">("split");
+  let fromGraph = false;
+  const graphOnly = $derived(wideCanvas && focusMode === "graph");
+  const readingOnly = $derived(focusMode === "detail");
+  let backButton = $state<HTMLButtonElement>();
   let checkoutTarget = $state<HistoryCommit | null>(null);
   /** 从标签胶囊检出时记下标签名：确认框与提示按「检出标签」说明。 */
   let checkoutTag = $state<string | null>(null);
   /** 多选提示里的修饰键（Ctrl / ⌘），由快捷键格式化给出，不手拼。 */
   const multiSelectKey = formatShortcutTokens("Mod+A").slice(0, 1);
-  /**
-   * 矮窗口（高 ≤ 720px）下历史详情头部默认收起为单行标题，把高度让给变更文件与差异；
-   * 用户手动展开 / 收起后跟随用户选择。
-   */
-  let headFolded = $state(
-    typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-height: 720px)").matches : false,
-  );
+  // 按详情实际高度适配分栏、窗口缩放和终端。手动选择优先，自动收起不写回偏好。
+  let detailHeight = $state(0);
+  let detailWidth = $state(0);
+  let foldedChoice = $state<boolean | null>(null);
+  let filesChoice = $state<boolean | null>(null);
+  let selectedListChoice = $state<boolean | null>(null);
+  const showSelectedList = $derived(selectedListChoice ?? (detailHeight <= 0 || detailHeight >= 540));
+  const shortDetail = $derived(detailHeight > 0 && (detailHeight < 370 || (detailWidth <= 720 && detailHeight < 620)));
+  const headFolded = $derived(foldedChoice ?? shortDetail);
 
   /** R1 标签胶囊菜单：检出、基于标签新建分支 / 工作区、在标签视图中查看、复制名称。 */
   function tagPillMenu(commit: HistoryCommit, tagName: string): ContextMenuEntry[] {
@@ -1493,117 +1448,17 @@
   let selectedOid = $derived(selectedOids.length === 1 ? selectedOids[0] : null);
 
   /** R5：宽画布分栏偏好（上下 / 左右）与尺寸、合并折叠状态、外部引用聚焦状态。 */
-  let splitMode = $state<HistorySplitMode>(readHistorySplit());
-  let wideListHeight = $state(readWideListHeight());
-  let wideListWidth = $state(readWideListWidth());
   let wideContainerHeight = $state(0);
   let wideContainerWidth = $state(0);
   let listClientWidth = $state(0);
-  let wideSplitterDragging = $state(false);
+  const historySplit = createHistorySplit(() => ({ height: wideContainerHeight, width: wideContainerWidth }));
+  const splitMode = $derived(historySplit.mode);
   let collapsedMerges = $state<Set<string>>(new Set());
   let activeExternalRef = $state<HistoryExternalRefFilter | null>(null);
   let pendingJumpTag = $state<string | null>(null);
   let lastExternalRefKey = "";
 
-  let wideListHeightShown = $derived(
-    fitWideListHeight(
-      // 没拖过时按容器比例收：矮窗口里列表不把详情挤没；拖过之后尊重用户的高度。
-      wideListHeight === DEFAULT_WIDE_LIST_HEIGHT && wideContainerHeight > 0
-        ? Math.min(DEFAULT_WIDE_LIST_HEIGHT, Math.round(wideContainerHeight * 0.45))
-        : wideListHeight,
-      wideContainerHeight,
-    ),
-  );
-  let wideListWidthShown = $derived(fitWideListWidth(wideListWidth, wideContainerWidth));
   let rowHeight = $derived(wideCanvas ? WIDE_ROW_HEIGHT : CLASSIC_ROW_HEIGHT);
-
-  function setSplitMode(next: HistorySplitMode) {
-    if (splitMode === next) return;
-    splitMode = next;
-    saveHistorySplit(next);
-  }
-
-  function startWideSplitDrag(event: PointerEvent) {
-    const target = event.currentTarget;
-    if (!(target instanceof HTMLElement) || event.button !== 0) return;
-    event.preventDefault();
-    const vertical = splitMode === "top-bottom";
-    wideSplitterDragging = true;
-    document.documentElement.classList.toggle("is-resizing-col", !vertical);
-    const startPos = vertical ? event.clientY : event.clientX;
-    const startVal = vertical ? wideListHeightShown : wideListWidthShown;
-    const startSaved = vertical ? wideListHeight : wideListWidth;
-    let moved = false;
-    target.setPointerCapture?.(event.pointerId);
-    const move = (pointer: PointerEvent) => {
-      const delta = (vertical ? pointer.clientY : pointer.clientX) - startPos;
-      if (vertical) {
-        const next = fitWideListHeight(startVal + delta, wideContainerHeight);
-        if (next === wideListHeightShown) return;
-        moved = true;
-        wideListHeight = next;
-      } else {
-        const next = fitWideListWidth(startVal + delta, wideContainerWidth);
-        if (next === wideListWidthShown) return;
-        moved = true;
-        wideListWidth = next;
-      }
-    };
-    const stop = () => {
-      wideSplitterDragging = false;
-      document.documentElement.classList.remove("is-resizing-col");
-      target.removeEventListener("pointermove", move);
-      target.removeEventListener("pointerup", stop);
-      target.removeEventListener("pointercancel", stop);
-      if (!moved) return;
-      if (vertical) {
-        if (wideListHeight === startVal) wideListHeight = startSaved;
-        else saveWideListHeight(wideListHeight);
-      } else {
-        if (wideListWidth === startVal) wideListWidth = startSaved;
-        else saveWideListWidth(wideListWidth);
-      }
-    };
-    target.addEventListener("pointermove", move);
-    target.addEventListener("pointerup", stop);
-    target.addEventListener("pointercancel", stop);
-  }
-
-  function resetWideSplitSize() {
-    if (splitMode === "top-bottom") {
-      wideListHeight = DEFAULT_WIDE_LIST_HEIGHT;
-      saveWideListHeight(wideListHeight);
-    } else {
-      wideListWidth = DEFAULT_WIDE_LIST_WIDTH;
-      saveWideListWidth(wideListWidth);
-    }
-  }
-
-  function onWideSplitKey(event: KeyboardEvent) {
-    const vertical = splitMode === "top-bottom";
-    const step = event.shiftKey ? 48 : 20;
-    if (vertical) {
-      let next: number | null = null;
-      if (event.key === "ArrowUp") next = fitWideListHeight(wideListHeightShown - step, wideContainerHeight);
-      else if (event.key === "ArrowDown") next = fitWideListHeight(wideListHeightShown + step, wideContainerHeight);
-      else if (event.key === "Home") next = MIN_WIDE_LIST_HEIGHT;
-      else if (event.key === "End") next = fitWideListHeight(wideContainerHeight || 800, wideContainerHeight);
-      if (next === null) return;
-      event.preventDefault();
-      wideListHeight = next;
-      saveWideListHeight(next);
-    } else {
-      let next: number | null = null;
-      if (event.key === "ArrowLeft") next = fitWideListWidth(wideListWidthShown - step, wideContainerWidth);
-      else if (event.key === "ArrowRight") next = fitWideListWidth(wideListWidthShown + step, wideContainerWidth);
-      else if (event.key === "Home") next = MIN_WIDE_LIST_WIDTH;
-      else if (event.key === "End") next = fitWideListWidth(wideContainerWidth || 1000, wideContainerWidth);
-      if (next === null) return;
-      event.preventDefault();
-      wideListWidth = next;
-      saveWideListWidth(next);
-    }
-  }
 
   let collapsedHistory = $derived(wideCanvas ? collapseMergeCommits(commits, collapsedMerges) : null);
   let displayedCommits = $derived(collapsedHistory ? collapsedHistory.commits : commits);
@@ -1768,6 +1623,7 @@
   function applyExternalRefFilter(ref: HistoryExternalRefFilter) {
     const name = ref.name.trim();
     if (!name) return;
+    showList();
     if (filePath) onClearFile();
     activeExternalRef = { kind: ref.kind, name, oid: ref.oid ?? null, serial: ref.serial };
     headJumpNotice = null;
@@ -1887,7 +1743,17 @@
   }
 
   /** 键盘游标所在的提交：与选中锚点一致，用 aria-activedescendant 指给辅助技术。 */
-  let cursorOid = $derived(anchorOid ?? selectedOids[0] ?? null);
+  let cursorOid = $derived(selectionEdge && selectedOids.includes(selectionEdge) ? selectionEdge : anchorOid ?? selectedOids[0] ?? null);
+  const readingIndex = $derived(displayedCommits.findIndex((commit) => commit.oid === cursorOid));
+  const readingScope = $derived.by(() => {
+    if (filePath) return filePath;
+    if (activeExternalRef) return externalRefLabel(activeExternalRef);
+    if (activeQuery) return "搜索 “" + activeQuery + "”";
+    if (activeScope === "current") return page?.head ?? "当前分支";
+    if (activeScope === "all") return "全部分支";
+    if (activeScope === "unpushed") return "未推送的提交";
+    return activeScope === MULTI_SCOPE ? "多选分支" : activeScope;
+  });
   let activeDescendant = $derived(
     cursorOid && visible.some((commit) => commit.oid === cursorOid) ? "history-commit-" + cursorOid : undefined,
   );
@@ -1905,7 +1771,7 @@
   /** 折叠的说明是否真的被截断：只看实际溢出，所以随宽度变化重算，放得下时不给入口。 */
   let bodyClipped = $state(false);
   /** 窄详情里文件列表在差异上方，可以收起，把高度全给差异。宽详情里没有这个开关。 */
-  let filesCollapsed = $state(false);
+  const filesCollapsed = $derived(filesChoice ?? (detailHeight > 0 && detailHeight < 440 && detailWidth <= 720));
   /**
    * 引用胶囊是否收起：切换提交不重置，收起状态一直跟着用户的选择。
    * 收起只在多引用时有意义：单引用的提交忽略收起状态，否则「当前分支指向它」这类
@@ -2473,6 +2339,7 @@
   }
 
   function onDetailFilesKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event)) return;
     if (isContextKey(event) && currentPath && !focusedFileDirKey) {
       event.preventDefault();
       const targetFile = filteredFiles.find((item) => item.path === currentPath);
@@ -2567,6 +2434,7 @@
   }
 
   function onUnionKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event)) return;
     if (isContextKey(event) && unionActive && !focusedUnionDirKey) {
       event.preventDefault();
       const row = unionList?.querySelector<HTMLElement>('.file-row[aria-selected="true"]');
@@ -2706,6 +2574,16 @@
   let returning: { selected: string[]; top: number; files: number; signature?: string } | null = null;
   let unavailableSignature: string | null = null;
   let navigationRevision = $state(0);
+  export function readingLocation() {
+    if (selectedOids.length > 1) {
+      return { label: `对比 ${selectedOids.length} 个提交`, path: unionActive?.path };
+    }
+    return {
+      label: selectedOid ? `提交 ${shortOid(selectedOid)}` : "提交历史",
+      path: selectedOid && detail?.commit.oid === selectedOid ? currentPath : null,
+    };
+  }
+
   export function bookmark() {
     const saved = {
       repoPath, query, author, pathFilter, sinceDay, untilDay, scope,
@@ -2746,6 +2624,10 @@
   let restoreCount = 0;
   function syncReading(repo: string) {
     if (loadedRepo === repo) return;
+    closeFilters();
+    focusMode = "split";
+    fromGraph = false;
+    selectionEdge = null;
     if (loadedRepo) readings.set(loadedRepo, {
       query, author, pathFilter, sinceDay, untilDay, scope,
       pickaxe, pickaxeRegex, grepRegex, caseSensitive, firstParent, noMerges,
@@ -2805,6 +2687,7 @@
       syncReading(repo);
       if (seed === lastSearchSeed) return;
       lastSearchSeed = seed;
+      showList();
       query = seed;
       activeQuery = seed;
     });
@@ -3003,6 +2886,7 @@
             multiFocus = null;
           } else if (kept.length !== previous.length) {
             selectedOids = kept;
+            if (!anchorOid || !kept.includes(anchorOid)) anchorOid = kept.at(-1) ?? null;
           }
         }
         if (result.generation !== generation) onGeneration(result.generation);
@@ -3054,7 +2938,7 @@
   });
 
   $effect(() => {
-    if (!active) {
+    if (!active || graphOnly) {
       detailLoading = false;
       return;
     }
@@ -3071,6 +2955,8 @@
       return;
     }
     let cancelled = false;
+    // 新目标读回前，旧提交的复制、文件菜单和父提交入口不能继续响应。
+    if (untrack(() => detail?.commit.oid !== oid || (parent !== null && detail?.selectedParent !== parent))) detail = null;
     detailError = null;
     detailLoading = true;
     void (async () => {
@@ -3101,7 +2987,7 @@
   });
 
   $effect(() => {
-    if (!active) {
+    if (!active || graphOnly) {
       commitDiff = null;
       diffLoading = false;
       return;
@@ -3165,7 +3051,7 @@
     multiFiles = [];
     multiError = null;
     multiLoading = false;
-    if (!active || !key) return;
+    if (!active || graphOnly || !key) return;
     const range = untrack(() => multiRange);
     if (!range) return;
     const ticket = ++multiTicket;
@@ -3211,7 +3097,7 @@
     const repo = repoPath;
     const generation = readGeneration;
     multiDiffError = null;
-    if (!active || !key || !file || multiLoading) {
+    if (!active || graphOnly || !key || !file || multiLoading) {
       if (!key || !file) multiDiff = null;
       multiDiffLoading = false;
       return;
@@ -3309,12 +3195,13 @@
   }
 
   function onAuthorKey(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    if (event.defaultPrevented || isImeComposing(event)) return;
     if ((event.key === "ArrowDown" || event.key === "ArrowUp") && authorSuggestions.length > 0) {
       event.preventDefault();
       authorOpen = true;
       const delta = event.key === "ArrowDown" ? 1 : -1;
       authorActive = (authorActive + delta + authorSuggestions.length) % authorSuggestions.length;
+      void tick().then(() => document.getElementById("history-author-" + authorActive)?.scrollIntoView?.({ block: "nearest" }));
       return;
     }
     if (event.key === "Enter" && authorListOpen) {
@@ -3459,7 +3346,82 @@
     detailRetryTick += 1;
   }
 
+  export function showList() {
+    if (!readingOnly) return false;
+    focusMode = fromGraph && wideCanvas ? "graph" : "split";
+    fromGraph = false;
+    return true;
+  }
+
+  $effect(() => {
+    if (!wideCanvas && focusMode === "graph") focusMode = "split";
+  });
+
+  function focusGraph() {
+    if (!wideCanvas) return;
+    focusMode = graphOnly ? "split" : "graph";
+    void focusCurrent();
+  }
+
+  async function focusCurrent() {
+    await tick();
+    if (!active || readingOnly) return;
+    if (readingIndex >= 0) reveal(readingIndex);
+    list?.focus({ preventScroll: true });
+  }
+
+  function readSelection() {
+    if (!selectedOids.length || readingOnly) return;
+    fromGraph = graphOnly;
+    focusMode = "detail";
+    void tick().then(() => backButton?.focus({ preventScroll: true }));
+  }
+
+  function leaveFocus() {
+    if (readingOnly) showList();
+    else focusMode = "split";
+    void focusCurrent();
+  }
+
+  function adjacentCommit(direction: -1 | 1) {
+    if (selectedOids.length !== 1 || readingIndex < 0) return;
+    const index = readingIndex + direction;
+    const next = displayedCommits[index];
+    if (!next) return;
+    const trigger = document.activeElement;
+    singleSelect(next.oid);
+    void tick().then(() => {
+      if (readingOnly && trigger instanceof HTMLButtonElement && trigger.disabled &&
+          (document.activeElement === document.body || document.activeElement === trigger)) {
+        backButton?.focus({ preventScroll: true });
+      }
+    });
+    if (index >= displayedCommits.length - 2 && page?.hasMore) void appendOlder();
+  }
+
+  export function onReadingKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || !active || isImeComposing(event) || isTextEntry(event.target)
+        || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "Escape" && (readingOnly || graphOnly)) {
+      if (hasInteractionLayer()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      leaveFocus();
+    } else if (readingOnly && (event.target as Element)?.closest?.(".history-reading-bar") &&
+        ["ArrowUp", "ArrowDown", "j", "k"].includes(event.key)) {
+      event.preventDefault();
+      adjacentCommit(event.key === "ArrowUp" || event.key === "k" ? -1 : 1);
+    }
+  }
+
+  function extendSelection(oid: string) {
+    anchorOid ??= selectedOids[0] ?? oid;
+    selectionEdge = oid;
+    selectedOids = commitSelectionRange(displayedCommits.map((commit) => commit.oid), anchorOid, oid);
+  }
+
   function singleSelect(oid: string) {
+    selectionEdge = null;
     if (selectedOid !== oid) onChangeLocation?.();
     if (selectedOids.length === 1 && selectedOids[0] === oid) {
       anchorOid = oid;
@@ -3476,11 +3438,12 @@
 
   function clickCommit(event: MouseEvent, oid: string) {
     if (event.shiftKey) {
-      selectedOids = commitSelectionRange(displayedCommits.map((commit) => commit.oid), anchorOid, oid);
+      extendSelection(oid);
     } else if (event.metaKey || event.ctrlKey) {
+      selectionEdge = null;
       const next = toggleCommitSelection(selectedOids, oid);
       if (next === selectedOids) return;
-      anchorOid = oid;
+      anchorOid = next.includes(oid) ? oid : next.at(-1) ?? null;
       selectedOids = next;
     } else {
       singleSelect(oid);
@@ -3489,7 +3452,7 @@
   }
 
   function maybeAppend(host: HTMLElement | null) {
-    if (!host || !page) return;
+    if (!host || !page || readingOnly) return;
     const contentHeight = host.scrollHeight > 0 ? host.scrollHeight : displayedCommits.length * rowHeight;
     if (shouldAppendHistory(host.scrollTop, host.clientHeight, contentHeight, page.hasMore, loading || appendStopped)) {
       void appendOlder();
@@ -3613,7 +3576,7 @@
 
   /** 搜索框和提交列表是同一套选择：回车确认当前或第一条，向下把焦点交进列表。 */
   function onSearchKey(event: KeyboardEvent) {
-    if (event.isComposing) return;
+    if (event.defaultPrevented || isImeComposing(event)) return;
     if (event.key === "Escape" && query) {
       event.preventDefault();
       clearFilter("query");
@@ -3637,11 +3600,24 @@
   }
 
   function onListKey(event: KeyboardEvent) {
-    const anchor = anchorOid ?? selectedOids[0] ?? null;
-    const current = displayedCommits.findIndex((commit) => commit.oid === anchor);
+    if (event.defaultPrevented || isImeComposing(event)) return;
+    const current = readingIndex;
+    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+      if (event.key === "Enter" && current >= 0) {
+        event.preventDefault();
+        readSelection();
+        return;
+      }
+      if (event.key === "/") {
+        event.preventDefault();
+        document.getElementById("history-search")?.focus();
+        return;
+      }
+    }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
       if (displayedCommits.length === 0) return;
+      selectionEdge = null;
       selectedOids = displayedCommits.map((commit) => commit.oid);
       anchorOid ??= displayedCommits[0]?.oid ?? null;
       return;
@@ -3680,7 +3656,7 @@
       reveal(next);
       const target = displayedCommits[next];
       if (!target) return;
-      if (event.shiftKey) selectedOids = commitSelectionRange(displayedCommits.map((commit) => commit.oid), anchorOid, target.oid);
+      if (event.shiftKey) extendSelection(target.oid);
       else singleSelect(target.oid);
       return;
     }
@@ -3696,7 +3672,7 @@
     reveal(move);
     const commit = displayedCommits[move];
     if (!commit) return;
-    if (event.shiftKey) selectedOids = commitSelectionRange(displayedCommits.map((item) => item.oid), anchorOid, commit.oid);
+    if (event.shiftKey) extendSelection(commit.oid);
     else singleSelect(commit.oid);
   }
 
@@ -3767,6 +3743,7 @@
 
   export function jumpToHead(record = true) {
     if (!headTargetOid) return;
+    showList();
     headJumpNotice = null;
     const exists = commits.some((commit) => commit.oid === headTargetOid);
     if (record && headTargetOid !== selectedOid && (exists || loading || page === null)) onBeforeJump?.();
@@ -3861,6 +3838,7 @@
     if (!request || request.serial === lastRevealSerial) return;
     untrack(() => {
       lastRevealSerial = request.serial;
+      showList();
       pendingJumpOid = request.oid;
       pendingJumpKind = "reveal";
       parentJumpNotice = null;
@@ -4076,9 +4054,19 @@
 {/snippet}
 
 {#snippet historyMoreFiltersAndChips()}
-  {#if moreFilters}
+  {#if moreFilters && filterAnchor}
     {@const dateError = dateProblem()}
-    <div class="history-more-filters" class:wide={wideCanvas} id="history-more-filters">
+    <div
+      class="history-more-filters" id="history-more-filters" role="dialog" aria-label="筛选历史" tabindex="-1"
+      use:floatingPanel={{ anchor: filterAnchor, width: filePath ? 380 : 718, maxHeight: 480,
+        align: wideCanvas ? "end" : "start", initialFocus: "panel", onClose: closeFilters }}
+    >
+      <header class="history-filter-header">
+        <strong>筛选历史</strong>
+        <span role="status">{dateError ? "请修正日期" : searchBusy || loading ? "正在筛选…" : listError ? "读取失败" : displayedCommits.length + (page?.hasMore ? "+" : "") + " 条提交"}</span>
+        <button type="button" class="icon-btn sm" aria-label="关闭历史筛选" title="关闭筛选 · Esc" onclick={() => closeFilters(true)}><Icon name="x" size={14} /></button>
+      </header>
+      <div class="history-filter-grid" class:single={!!filePath}>
       <div class="history-filter-section" role="group" aria-label="基础筛选">
         <div class="history-filter-section-title">基础筛选</div>
         <div class="history-filter-field">
@@ -4210,7 +4198,7 @@
               disabled={Boolean(filePath)}
               title={filePath ? "文件历史的路径不能改" : undefined}
               onkeydown={(event) => {
-                if (!filePath && event.key === "Escape" && pathFilter) {
+                if (!filePath && event.key === "Escape" && !isImeComposing(event) && pathFilter) {
                   event.preventDefault();
                   event.stopPropagation();
                   clearFilter("path");
@@ -4244,7 +4232,7 @@
                   spellcheck="false"
                   value={pickaxe}
                   onkeydown={(event) => {
-                    if (event.key === "Escape" && pickaxe) {
+                    if (event.key === "Escape" && !isImeComposing(event) && pickaxe) {
                       event.preventDefault();
                       event.stopPropagation();
                       clearFilter("pickaxe");
@@ -4267,26 +4255,27 @@
           </div>
           <div class="history-filter-toggles" role="group" aria-label="匹配与拓扑选项">
             <label class="history-opt-check" title="按正则表达式匹配提交说明（--extended-regexp）">
-              <input type="checkbox" data-history-grep-regex bind:checked={grepRegex} />
+              <input class="checkbox" type="checkbox" data-history-grep-regex bind:checked={grepRegex} />
               <span>说明正则</span>
             </label>
             <label class="history-opt-check" title="检索提交说明与代码改动时区分大小写">
-              <input type="checkbox" data-history-case-sensitive bind:checked={caseSensitive} />
+              <input class="checkbox" type="checkbox" data-history-case-sensitive bind:checked={caseSensitive} />
               <span>区分大小写</span>
             </label>
             <label class="history-opt-check" title="仅沿主线第一父提交追踪（--first-parent）">
-              <input type="checkbox" data-history-first-parent bind:checked={firstParent} />
+              <input class="checkbox" type="checkbox" data-history-first-parent bind:checked={firstParent} />
               <span>仅第一父提交</span>
             </label>
             <label class="history-opt-check" title="隐藏合并提交（--no-merges）">
-              <input type="checkbox" data-history-no-merges bind:checked={noMerges} />
+              <input class="checkbox" type="checkbox" data-history-no-merges bind:checked={noMerges} />
               <span>隐藏合并提交</span>
             </label>
           </div>
         </div>
       {/if}
-      {#if advancedCount > 0}
-        <div class="history-filter-actions">
+      </div>
+      <div class="history-filter-actions">
+        {#if advancedCount > 0}
           <button
             type="button"
             class="btn btn-ghost btn-sm"
@@ -4295,8 +4284,11 @@
           >
             <Icon name="x" size={12} />清除全部筛选条件
           </button>
-        </div>
-      {/if}
+        {:else}
+          <span>修改后自动筛选</span>
+        {/if}
+        <button type="button" class="btn btn-primary btn-sm" disabled={!!dateError} title={dateError || "返回提交列表"} onclick={filterResults}>查看结果</button>
+      </div>
     </div>
   {:else if filterChips.length > 0}
     <ul class="history-filter-chips" aria-label="生效的筛选条件">
@@ -4430,6 +4422,7 @@
             id={"history-commit-" + commit.oid}
             class="history-row"
             class:wide-row={wideCanvas}
+            class:keyboard-current={cursorOid === commit.oid}
             role="option"
             aria-selected={selectedIds.has(commit.oid)}
             aria-describedby={row ? `history-graph-${commit.oid}` : undefined}
@@ -4437,6 +4430,11 @@
             style={`top:${(range.start + index) * rowHeight + 1}px;height:${rowHeight - 2}px`}
             title={`${commit.summary}\n${commit.authorName} · ${formatAuthoredAt(commit.authoredAt)}\n${commit.oid}`}
             onclick={(event) => clickCommit(event, commit.oid)}
+            ondblclick={(event) => {
+              if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || (event.target as Element)?.closest?.("button, a")) return;
+              singleSelect(commit.oid);
+              readSelection();
+            }}
             oncontextmenu={(event) => {
               event.preventDefault();
               commitMenu(commit, { x: event.clientX, y: event.clientY });
@@ -4447,9 +4445,10 @@
                 commitMenu(commit, pointFor(event.currentTarget));
                 return;
               }
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeComposing(event)) {
                 event.preventDefault();
                 singleSelect(commit.oid);
+                readSelection();
               }
             }}
           >
@@ -4488,7 +4487,7 @@
                     {/if}
                   </button>
                 {/if}
-                <RefPills {pills} lead={2} keepTags tagLead={2} leadMax={24} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                <RefPills {pills} lead={listClientWidth > 0 && listClientWidth <= 680 ? 1 : 2} keepTags={listClientWidth === 0 || listClientWidth > 680} tagLead={2} leadMax={listClientWidth > 0 && listClientWidth <= 680 ? 13 : 24} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                 {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                   <span
                     class={`bisect-badge ${badge.kind}`}
@@ -4544,7 +4543,7 @@
                 </span>
                 <span class="hr-meta">
                   <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；标签不折叠（一眼看出对应版本），标签胶囊可点开标签操作。 -->
-                  <RefPills {pills} lead={1} keepTags tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                  <RefPills {pills} lead={1} keepTags={listClientWidth === 0 || listClientWidth >= 390} leadMax={listClientWidth > 0 && listClientWidth < 390 ? 11 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                   {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                     <span
                       class={`bisect-badge ${badge.kind}`}
@@ -4664,8 +4663,36 @@
   </div>
 {/snippet}
 
+{#snippet filesToggle()}
+  <button
+    type="button"
+    class="icon-btn sm commit-files-toggle"
+    aria-expanded={!filesCollapsed}
+    aria-label={filesCollapsed ? "展开变更文件" : "收起变更文件"}
+    title={filesCollapsed ? "展开变更文件" : "收起变更文件"}
+    onclick={() => (filesChoice = !filesCollapsed)}
+  >
+    <Icon name="chevron-down" size={13} class={filesCollapsed ? "" : "flip"} />
+  </button>
+{/snippet}
+
+{#snippet expandDetail()}
+  {#if !readingOnly}
+    <button
+      type="button" class="icon-btn sm read-commit" data-history-focus-detail
+      aria-label="放大提交详情" title="放大提交详情 · 双击提交或在列表中按 Enter"
+      onclick={readSelection}
+    ><Icon name="maximize" size={14} /></button>
+  {/if}
+{/snippet}
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="history-view"
+  onkeydown={onReadingKey}
+  class:reading-only={readingOnly}
+  class:graph-only={graphOnly}
+  data-history-focus={readingOnly ? "detail" : graphOnly ? "graph" : "split"}
   class:wide-canvas={wideCanvas}
   data-wide-canvas={wideCanvas ? "true" : undefined}
   data-history-split-mode={wideCanvas ? splitMode : undefined}
@@ -4676,14 +4703,14 @@
     class={wideCanvas ? `history-wide-layout split-${splitMode}` : "history-layout"}
     style={wideCanvas
       ? splitMode === "top-bottom"
-        ? `--wide-list-h:${wideListHeightShown}px`
-        : `--wide-list-w:${wideListWidthShown}px`
+        ? `--wide-list-h:${historySplit.value}px`
+        : `--wide-list-w:${historySplit.value}px`
       : undefined}
     bind:clientHeight={wideContainerHeight}
     bind:clientWidth={wideContainerWidth}
   >
     {#if wideCanvas}
-      <div class="history-canvas-pane" aria-label="提交图谱">
+      <div class="history-canvas-pane" aria-label="提交图谱" inert={readingOnly}>
         <div class="history-wide-toolbar">
           {#if filePath}
             <button type="button" class="btn btn-ghost btn-sm" onclick={onClearFile}>
@@ -4729,13 +4756,13 @@
           <div class="history-wide-actions">
             <button
               type="button"
-              class="icon-btn history-filter-toggle"
+              class="icon-btn history-filter-toggle" bind:this={filterAnchor} aria-haspopup="dialog"
               class:active={advancedCount > 0}
               aria-expanded={moreFilters}
               aria-controls="history-more-filters"
               aria-label={advancedCount > 0 ? `更多筛选（已生效 ${advancedCount} 项）` : "更多筛选"}
               title="按作者、日期、路径或代码改动筛选"
-              onclick={() => (moreFilters = !moreFilters)}
+              onclick={() => { if (moreFilters) closeFilters(); else moreFilters = true; }}
             >
               <Icon name="filter" size={15} />
               {#if advancedCount > 0}<span class="filter-badge" aria-hidden="true">{advancedCount}</span>{/if}
@@ -4754,23 +4781,29 @@
             <div class="segmented icon-segmented history-split-toggle" role="group" aria-label="历史分栏方向">
               <button
                 type="button"
-                aria-pressed={splitMode === "top-bottom"}
+                aria-pressed={!graphOnly && splitMode === "top-bottom"}
                 aria-label="上下分栏"
                 title="上下分栏：上方宽画布图谱，下方提交详情"
                 data-history-split="top-bottom"
-                onclick={() => setSplitMode("top-bottom")}
+                onclick={() => { focusMode = "split"; historySplit.select("top-bottom"); }}
               >
                 <Icon name="rows" size={14} />
               </button>
               <button
                 type="button"
-                aria-pressed={splitMode === "left-right"}
+                aria-pressed={!graphOnly && splitMode === "left-right"}
                 aria-label="左右分栏"
                 title="左右分栏：左侧提交图谱，右侧提交详情"
                 data-history-split="left-right"
-                onclick={() => setSplitMode("left-right")}
+                onclick={() => { focusMode = "split"; historySplit.select("left-right"); }}
               >
                 <Icon name="split" size={14} />
+              </button>
+              <button type="button" data-history-focus-graph aria-pressed={graphOnly}
+                aria-label={graphOnly ? "恢复历史分栏" : "放大提交图谱"}
+                title={graphOnly ? "恢复历史分栏 · Esc" : "放大提交图谱，双击提交可阅读详情"}
+                onclick={focusGraph}>
+                <Icon name={graphOnly ? "minimize" : "maximize"} size={14} />
               </button>
             </div>
             <button
@@ -4804,29 +4837,24 @@
         {/if}
         {@render historyCommitList()}
       </div>
-      <!-- 宽画布可聚焦分隔条：上下分栏调节高度，左右分栏调节宽度。 -->
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-      <div
-        class="history-wide-resizer"
-        class:horizontal={splitMode === "top-bottom"}
-        class:vertical={splitMode === "left-right"}
-        class:dragging={wideSplitterDragging}
-        role="separator"
-        tabindex="0"
-        aria-orientation={splitMode === "top-bottom" ? "horizontal" : "vertical"}
-        aria-label={splitMode === "top-bottom" ? "调整提交图谱与详情高度" : "调整提交图谱与详情宽度"}
-        aria-valuemin={splitMode === "top-bottom" ? MIN_WIDE_LIST_HEIGHT : MIN_WIDE_LIST_WIDTH}
-        aria-valuemax={splitMode === "top-bottom"
-          ? Math.max(MIN_WIDE_LIST_HEIGHT, (wideContainerHeight || 800) - MIN_WIDE_DETAIL_HEIGHT)
-          : Math.max(MIN_WIDE_LIST_WIDTH, (wideContainerWidth || 1000) - MIN_WIDE_DETAIL_WIDTH)}
-        aria-valuenow={splitMode === "top-bottom" ? wideListHeightShown : wideListWidthShown}
-        title={splitMode === "top-bottom" ? "拖动调整上下高度，双击恢复默认" : "拖动调整左右宽度，双击恢复默认"}
-        onpointerdown={startWideSplitDrag}
-        ondblclick={resetWideSplitSize}
-        onkeydown={onWideSplitKey}
-      ></div>
+      {#key splitMode}
+        <PaneResizer
+          class="history-wide-resizer"
+          label={splitMode === "top-bottom" ? "调整提交图谱与详情高度" : "调整提交图谱与详情宽度"}
+          orientation={splitMode === "top-bottom" ? "horizontal" : "vertical"}
+          min={historySplit.min}
+          max={historySplit.max}
+          step={20}
+          reset={historySplit.reset}
+          value={historySplit.value}
+          onCancel={historySplit.cancel}
+          fit={historySplit.fit}
+          onResize={historySplit.resize}
+          onCommit={historySplit.commit}
+        />
+      {/key}
     {:else}
-      <aside class="pane history-pane" aria-label="提交列表">
+      <aside class="pane history-pane" aria-label="提交列表" inert={readingOnly}>
         {@render paneHead?.()}
         <div class="history-tools">
           {#if filePath}
@@ -4874,13 +4902,13 @@
               </div>
               <button
                 type="button"
-                class="icon-btn history-filter-toggle"
+                class="icon-btn history-filter-toggle" bind:this={filterAnchor} aria-haspopup="dialog"
                 class:active={advancedCount > 0}
                 aria-expanded={moreFilters}
                 aria-controls="history-more-filters"
                 aria-label={advancedCount > 0 ? `更多筛选（已生效 ${advancedCount} 项）` : "更多筛选"}
                 title="按作者、日期、路径或代码改动筛选"
-                onclick={() => (moreFilters = !moreFilters)}
+                onclick={() => { if (moreFilters) closeFilters(); else moreFilters = true; }}
               >
                 <Icon name="filter" size={15} />
                 {#if advancedCount > 0}<span class="filter-badge" aria-hidden="true">{advancedCount}</span>{/if}
@@ -4917,7 +4945,26 @@
       </aside>
       {@render paneResizer?.()}
     {/if}
-    <div class="history-detail">
+    <div class="history-detail" inert={graphOnly} bind:clientHeight={detailHeight} bind:clientWidth={detailWidth}>
+      {#if readingOnly}
+        <div class="history-reading-bar" role="group" aria-label="阅读提交">
+          <button type="button" class="btn btn-ghost btn-sm" data-history-back bind:this={backButton} title="返回提交列表 · Esc" onclick={leaveFocus}>
+            <Icon name="arrow-left" size={14} />返回历史
+          </button>
+          <span class="reading-scope truncate" title={readingScope}>{readingScope}</span>
+          {#if selectedOids.length === 1 && readingIndex >= 0}
+            <span class="reading-position" aria-live="polite">{readingIndex + 1} / {displayedCommits.length}{page?.hasMore ? "+" : ""}</span>
+            <button type="button" class="icon-btn sm" disabled={readingIndex === 0}
+              aria-label="上一个提交" title={readingIndex > 0 ? "上一个提交 · " + displayedCommits[readingIndex - 1].summary : "已经是第一条"}
+              onclick={() => adjacentCommit(-1)}><Icon name="chevron-up" size={14} /></button>
+            <button type="button" class="icon-btn sm" disabled={readingIndex >= displayedCommits.length - 1}
+              aria-label="下一个提交" title={readingIndex < displayedCommits.length - 1 ? "下一个提交 · " + displayedCommits[readingIndex + 1].summary : "已到当前列表末尾"}
+              onclick={() => adjacentCommit(1)}><Icon name="chevron-down" size={14} /></button>
+          {:else if selectedOids.length > 1}
+            <span class="reading-position">对比 {selectedOids.length} 个提交</span>
+          {/if}
+        </div>
+      {/if}
       {@render bisectBanner?.()}
       {#if detailError}
         <div class="infobar error" role="alert">
@@ -4927,11 +4974,19 @@
         </div>
       {/if}
       {#if selectedOids.length > 1}
-        <header class="commit-head union-head">
+        <header class="commit-head union-head" class:compact={!showSelectedList}>
           <div class="commit-head-main">
-            <h2 class="commit-title">
-              {multiRange?.direct ? "直接对比两个提交" : `已选择 ${selectedOids.length} 个提交 · 最终结果`}
-            </h2>
+            <div class="commit-title-row">
+              <h2 class="commit-title">
+                {multiRange?.direct ? "直接对比两个提交" : `已选择 ${selectedOids.length} 个提交 · 最终结果`}
+              </h2>
+              <button type="button" class="icon-btn sm" aria-expanded={showSelectedList}
+                aria-label={showSelectedList ? "收起已选提交" : "展开已选提交"} title={showSelectedList ? "收起已选提交" : "展开已选提交"}
+                onclick={() => (selectedListChoice = !showSelectedList)}>
+                <Icon name={showSelectedList ? "chevron-up" : "chevron-down"} size={13} />
+              </button>
+              {@render expandDetail()}
+            </div>
             {#if multiRange?.direct}
               <p class="hint union-hint" data-direct-compare-note>
                 直接对比两个提交间的净文件差异（不限于线性祖先链），支持一键互换方向。
@@ -4997,7 +5052,7 @@
             </button>
           </div>
         </header>
-        <ul class="union-commits" aria-label="已选择的提交">
+        <ul class="union-commits" aria-label="已选择的提交" hidden={!showSelectedList}>
           {#each selectedCommits as commit (commit.oid)}
             <li>
               <button type="button" class="union-commit" title={`只看这个提交：${commit.summary}`} onclick={() => singleSelect(commit.oid)}>
@@ -5010,7 +5065,7 @@
           {/each}
         </ul>
         <div class="commit-split" style={`--commit-files:${filesShown}px`} bind:clientWidth={splitWidth}>
-          <aside class="commit-files" aria-label="提交中的文件">
+          <aside class="commit-files" class:collapsed={filesCollapsed} aria-label="提交中的文件">
             <div class="commit-files-head">
               <span class="commit-files-title">最终变更</span>
               {#if !multiLoading}<span class="count">{unionFilter.trim() ? `${unionFiles.length}/${multiFiles.length}` : multiFiles.length}</span>{/if}
@@ -5022,6 +5077,7 @@
                 <button type="button" aria-pressed={fileViewMode === "flat"} aria-label="列表" title="平铺列表" data-file-view-mode="flat" onclick={() => setHistoryListMode("flat")}><Icon name="list" size={14} /></button>
                 <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录" title="目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder" size={14} /></button>
               </div>
+              {@render filesToggle()}
             </div>
             {#if fileViewMode === "tree" && unionTree && unionTree.allDirKeys.length > 0 && !unionFilter.trim()}
               <div class="history-tree-actions" role="group" aria-label="目录树展开控制">
@@ -5040,6 +5096,7 @@
                     spellcheck="false"
                     bind:value={unionFilter}
                     onkeydown={(event) => {
+                      if (isImeComposing(event)) return;
                       if (event.key === "Escape" && unionFilter) {
                         event.preventDefault();
                         event.stopPropagation();
@@ -5186,7 +5243,7 @@
         </div>
       {:else if detail}
         {@const pills = detailPills}
-        <header class="commit-head detail-head">
+        <header class="commit-head detail-head" class:folded={headFolded}>
           <div class="commit-head-main">
             <div class="commit-title-row">
               <h2 class="commit-title" class:folded={headFolded} title={headFolded ? detail.commit.summary : undefined}><AutolinkText text={detail.commit.summary} rules={autolinkRules} /></h2>
@@ -5197,8 +5254,9 @@
                 aria-expanded={!headFolded}
                 aria-label={headFolded ? "展开提交信息" : "收起提交信息"}
                 title={headFolded ? "展开作者、时间、引用与完整说明" : "收起为单行标题，给差异腾出空间"}
-                onclick={() => (headFolded = !headFolded)}
+                onclick={() => (foldedChoice = !headFolded)}
               ><Icon name="chevron-down" size={12} class={headFolded ? "" : "flip"} /></button>
+              {@render expandDetail()}
             </div>
             {#if !headFolded}
             <!-- 一行说清「谁、何时、从哪来、在哪」：邮箱与精确时间收进悬停提示，
@@ -5328,8 +5386,8 @@
           <div class="commit-facts">
             {#if viewMode === "multi" && fileNav}<FileNav nav={fileNav} />{/if}
             <div class="segmented history-view-mode" role="group" aria-label="历史差异模式">
-              <button type="button" aria-pressed={viewMode === "single"} title="一次看一个文件" onclick={() => useMode("single")}><Icon name="file" size={12} />单文件</button>
-              <button type="button" aria-pressed={viewMode === "multi"} title="连续查看整次提交的全部文件" onclick={() => useMode("multi")}><Icon name="layers" size={12} />全部文件</button>
+              <button type="button" aria-pressed={viewMode === "single"} aria-label="单文件" title="一次看一个文件" onclick={() => useMode("single")}><Icon name="file" size={12} /><span>单文件</span></button>
+              <button type="button" aria-pressed={viewMode === "multi"} aria-label="全部文件" title="连续查看整次提交的全部文件" onclick={() => useMode("multi")}><Icon name="layers" size={12} /><span>全部文件</span></button>
             </div>
             <!-- 复制收成一处：哈希芯片上一键复制完整哈希（最常用），旁边的展开入口给出其余格式，
                  不再并排三枚长得一样的复制按钮。 -->
@@ -5402,16 +5460,7 @@
                 <button type="button" aria-pressed={fileViewMode === "flat"} aria-label="列表" title="平铺列表" data-file-view-mode="flat" onclick={() => setHistoryListMode("flat")}><Icon name="list" size={14} /></button>
                 <button type="button" aria-pressed={fileViewMode === "tree"} aria-label="目录" title="目录树" data-file-view-mode="tree" onclick={() => setHistoryListMode("tree")}><Icon name="folder" size={14} /></button>
               </div>
-              <button
-                type="button"
-                class="icon-btn sm commit-files-toggle"
-                aria-expanded={!filesCollapsed}
-                aria-label={filesCollapsed ? "展开变更文件" : "收起变更文件"}
-                title={filesCollapsed ? "展开变更文件" : "收起变更文件"}
-                onclick={() => (filesCollapsed = !filesCollapsed)}
-              >
-                <Icon name="chevron-down" size={13} class={filesCollapsed ? "" : "flip"} />
-              </button>
+              {@render filesToggle()}
             </div>
             {#if fileViewMode === "tree" && fileTree && fileTree.allDirKeys.length > 0 && !fileFilter.trim()}
               <div class="history-tree-actions" role="group" aria-label="目录树展开控制">
@@ -5430,6 +5479,7 @@
                     spellcheck="false"
                     bind:value={fileFilter}
                     onkeydown={(event) => {
+                      if (isImeComposing(event)) return;
                       if (event.key === "Escape" && fileFilter) {
                         event.preventDefault();
                         event.stopPropagation();
@@ -5795,7 +5845,7 @@
         title={branchFrom.busy ? BUSY_REASON : undefined}
         disabled={branchFrom.busy}
         onkeydown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeComposing(event)) {
             event.preventDefault();
             void confirmBranchFrom();
           }
@@ -6141,6 +6191,64 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .history-view.reading-only > .history-layout,
+  .history-view.reading-only > .history-wide-layout,
+  .history-view.graph-only > .history-wide-layout { display: flex; min-width: 0; }
+  .reading-only .history-canvas-pane,
+  .reading-only .history-pane,
+  .reading-only .history-layout > :global(.resizer),
+  .reading-only .history-wide-layout > :global(.resizer),
+  .graph-only .history-wide-layout > :global(.resizer),
+  .graph-only .history-detail { display: none; }
+  .reading-only .history-detail, .graph-only .history-canvas-pane { flex: 1; }
+  .history-reading-bar {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-6) var(--space-12);
+    background: var(--surface-list);
+    border-bottom: 1px solid var(--border);
+    color: var(--fg-muted);
+    font-size: var(--text-sm);
+  }
+  .reading-scope { flex: 1; min-width: 0; color: var(--fg-subtle); }
+  .reading-position { font-variant-numeric: tabular-nums; }
+  .commit-head .read-commit { flex: none; }
+  .detail-head.folded { align-items: center; padding-block: var(--space-6); }
+  .union-commits[hidden] { display: none; }
+  .union-commits { max-height: min(152px, 28%); }
+  .union-head.compact { border-bottom: 1px solid var(--border); }
+  .union-head .commit-facts { flex-wrap: wrap; justify-content: flex-end; }
+  .union-head.compact .commit-head-main .union-hint:not(.warn):not([data-direct-compare-note]) { display: none; }
+  .union-head { grid-template-columns: minmax(170px, 1fr) minmax(0, auto); }
+  .commit-files { background: var(--surface-list); }
+  .commit-files-head { border-bottom: 1px solid var(--border); margin-bottom: var(--space-4); }
+  @container history-detail (max-width: 720px) {
+    .union-head { grid-template-columns: minmax(0, 1fr); }
+    .union-head .commit-facts { grid-column: 1; grid-row: auto; justify-content: flex-start; }
+    .commit-files.collapsed .history-tree-actions { display: none; }
+    .commit-files.collapsed .commit-files-head { margin-bottom: 0; border-color: transparent; }
+    .commit-files-head { min-height: var(--control-h-34); }
+    .detail-head { gap: var(--space-4) var(--space-10); padding-inline: var(--space-12); }
+    .history-view-mode button > span { display: none; }
+    .history-view-mode button { width: var(--control-h-30); padding: 0; }
+  }
+  @container history-detail (min-width: 478px) and (max-width: 600px) {
+    .detail-head.folded .commit-title-row { grid-column: 1; }
+    .detail-head.folded > .commit-facts { grid-column: 2; grid-row: 1; }
+  }
+  @container history-list (max-width: 430px) {
+    .history-row .stash-pill { width: var(--control-h-22); justify-content: center; padding-inline: 0; }
+    .history-row .stash-pill > span { display: none; }
+    .history-row .hr-meta { gap: var(--space-4); }
+    .history-row .hr-meta :global(.ref-pill.lead) { flex: 0 1 auto; max-width: 45%; }
+    .history-row .hr-meta .hr-author { min-width: 2em; }
+  }
+  @container history-list (max-width: 300px) {
+    .history-row .hr-meta .hr-author, .history-row .hr-meta .hr-dot { display: none; }
+    .history-row .hr-meta .hr-merge { font-size: 0; gap: 0; }
+  }
   /* R5：宽画布提交历史图谱表格、双分栏布局、合并折叠与外部引用聚焦样式。 */
   .history-wide-layout {
     flex: 1;
@@ -6163,7 +6271,7 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-    background: var(--surface);
+    background: var(--surface-list);
     container-type: inline-size;
     container-name: history-canvas;
   }
@@ -6204,21 +6312,54 @@
   }
   .history-wide-subbar.expanded {
     max-height: min(220px, 48%);
+    border: 0;
+    padding: 0;
   }
-  .history-more-filters.wide {
+  .history-more-filters {
+    z-index: var(--z-menu);
+    padding: 0;
+    gap: 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-lg);
+    outline: none;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .history-filter-header, .history-filter-actions {
+    display: flex;
+    gap: var(--space-8);
+    align-items: center;
+    padding: var(--space-10) var(--space-16);
+    color: var(--fg-subtle);
+    font-size: var(--text-sm);
+    background: var(--surface-list);
+    margin: 0;
+  }
+  .history-filter-header { border-bottom: 1px solid var(--border); }
+  .history-filter-header strong { color: var(--fg); font-size: var(--text-base); }
+  .history-filter-header button { margin-left: auto; }
+  .history-filter-actions { justify-content: space-between; border-top: 1px solid var(--border); }
+  .history-filter-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: var(--space-12);
-    padding: var(--space-8) var(--space-10);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-16);
+    padding: var(--space-16);
   }
-  .history-more-filters.wide .history-filter-section + .history-filter-section {
+  .history-filter-grid.single { grid-template-columns: 1fr; }
+  .history-filter-section { gap: var(--space-10); }
+  .history-filter-section-title { font-size: var(--text-sm); color: var(--fg); }
+  .history-filter-grid .history-filter-section + .history-filter-section {
     padding-top: 0;
     border-top: none;
+    padding-left: var(--space-16);
+    border-left: 1px solid var(--border);
   }
-  .history-more-filters.wide .history-filter-actions {
-    grid-column: 1 / -1;
-    margin-top: 0;
-  }
+  .history-filter-toggles { display: grid; grid-template-columns: repeat(2, 1fr); gap: var(--space-12); padding-top: var(--space-8); }
+  .history-opt-check { font-size: var(--text-sm); gap: var(--space-6); }
+  .history-author-suggestions { max-height: 166px; overscroll-behavior: contain; }
+  .history-list:focus-visible:has(.keyboard-current) { outline: none; }
+  .history-list:focus-visible .history-row[aria-selected="true"]:not(.keyboard-current) { outline: none; }
 
   .history-external-ref-chip {
     display: inline-flex;
@@ -6262,6 +6403,7 @@
     gap: var(--space-8);
     flex: none;
     height: var(--control-h-24);
+    background: var(--surface-list);
     padding: 0 calc(var(--space-6) + var(--space-10) + 1px) 0 calc(var(--space-6) + var(--space-8) + 1px);
     border-bottom: 1px solid var(--border);
     color: var(--fg-subtle);
@@ -6319,6 +6461,7 @@
   }
 
   .history-list.wide-table {
+    background: var(--surface);
     flex: 1 1 68px;
     min-height: 36px;
   }
@@ -6435,39 +6578,17 @@
     line-height: 1;
   }
 
-  .history-wide-resizer {
-    position: relative;
-    z-index: var(--z-resizer);
-    background: var(--border);
-    outline: none;
-    transition: background var(--duration-fast) var(--ease);
-  }
-  .history-wide-resizer.horizontal {
-    cursor: row-resize;
-  }
-  .history-wide-resizer.horizontal::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: -4px;
-    bottom: -4px;
-  }
-  .history-wide-resizer.vertical {
-    cursor: col-resize;
-  }
-  .history-wide-resizer.vertical::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: -4px;
-    right: -4px;
-  }
-  .history-wide-resizer:hover,
-  .history-wide-resizer.dragging,
-  .history-wide-resizer:focus-visible {
-    background: var(--focus);
+  @container history-canvas (max-width: 620px) {
+    .history-wide-toolbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .history-wide-scope { min-width: 0; max-width: none; grid-area: 1 / 1; }
+    .history-wide-actions { grid-area: 1 / 2; }
+    .history-wide-search, .history-wide-toolbar > .btn, .history-wide-toolbar > .history-file-scope,
+    .history-wide-toolbar > .history-external-ref-chip { grid-column: 1 / -1; }
+    .history-row .stash-pill { width: var(--control-h-22); justify-content: center; padding-inline: 0; }
+    .history-row .stash-pill > span { display: none; }
   }
 
   /* 宽画布 900×600 与左右分栏窄容器渐进收紧次要列，保证图谱、Ref、摘要与短哈希始终可读且零横向溢出。 */

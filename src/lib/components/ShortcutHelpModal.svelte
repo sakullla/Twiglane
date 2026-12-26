@@ -1,6 +1,7 @@
 <script module lang="ts">
   import { MODIFIER_LABEL } from "../brand";
   import { COMMANDS } from "../commands";
+  import { availableTabDigits, isImeComposing, shortcutMatcher } from "../shortcuts";
   import {
     effectiveShortcutLabel,
     effectiveShortcutTokens,
@@ -27,11 +28,12 @@
    * - 全局命令直接读取 `effectiveShortcutTokens`，用户自定义修改/清除后实时同步；
    * - 视图/编辑器/弹层内的局部快捷键按平台修饰键自适应展示。
    */
-  export function buildShortcutSections(modifierLabel = MODIFIER_LABEL): ShortcutSection[] {
+  export function buildShortcutSections(modifierLabel = MODIFIER_LABEL, workbench = false): ShortcutSection[] {
     const groupOrder: string[] = [];
     const grouped = new Map<string, ShortcutEntry[]>();
 
     for (const command of COMMANDS) {
+      if (!workbench && (command.id.startsWith("workbench.") || command.id === "view.focus")) continue;
       const keys = effectiveShortcutTokens(command.id, modifierLabel);
       if (keys.length === 0) continue;
       if (!grouped.has(command.group)) {
@@ -61,6 +63,59 @@
       title: group,
       items: grouped.get(group) ?? [],
     }));
+
+    if (workbench) {
+      const option = modifierLabel === "⌘" ? "⌥" : "Alt";
+      const digits = availableTabDigits();
+      const workbenchKeys = (grouped.get("仓库") ?? []).filter((item) => item.id.startsWith("workbench."));
+      for (const section of sections) section.items = section.items.filter((item) => !item.id.startsWith("workbench."));
+      sections.unshift({
+        id: "local:workbench", title: "多仓工作台",
+        items: [
+          ...workbenchKeys,
+          {
+            id: "tabs.cycle", title: "切换仓库标签",
+            hint: "向后切换，按住 Shift 向前切换。macOS 也使用 Control 键",
+            keyGroups: [["Ctrl", "Tab"], ["Ctrl", "⇧", "Tab"]],
+          },
+          ...(digits ? [{
+            id: "tabs.position", title: "按序号跳到仓库",
+            hint: digits.endsWith("9") ? "按标签顺序切换，超过九个时 9 直达最后一个" : "按标签顺序切换，已改绑的序号除外",
+            keyGroups: [[option, digits]],
+          }] : []),
+          {
+            id: "tabs.move", title: "调整仓库标签顺序",
+            hint: "标签聚焦后左右移动，Shift 加 Home 或 End 移到首尾。也可以直接拖动",
+            keyGroups: [["⇧", "←"], ["⇧", "→"]],
+          },
+          {
+            id: "tabs.close", title: "关闭聚焦的仓库标签",
+            hint: "在标签栏用左右键移动焦点，再按 Delete 关闭",
+            keyGroups: [["Delete"]],
+          },
+          {
+            id: "overview.check", title: "勾选总览中的仓库",
+            hint: "方向键定位，空格切换勾选。按住 Shift 可连续选择",
+            keyGroups: [["Space"], ["⇧", "Space"]],
+          },
+          {
+            id: "overview.select", title: "选择当前筛选范围",
+            hint: "在总览列表选中所有可用位置，保留筛选外的选择",
+            keyGroups: [[modifierLabel, "A"]],
+          },
+          {
+            id: "overview.open", title: "查看详情或进入仓库",
+            hint: "向右查看详情，回车打开当前仓库，斜杠聚焦搜索",
+            keyGroups: [["→"], ["Enter"], ["/"]],
+          },
+          {
+            id: "history.read", title: "放大提交详情",
+            hint: "提交列表按回车阅读，按 Esc 返回之前的布局",
+            keyGroups: [["Enter"], ["Esc"]],
+          },
+        ],
+      });
+    }
 
     const findKeys = effectiveShortcutTokens("view.find", modifierLabel);
     const terminalGroups = [
@@ -95,6 +150,12 @@
         hint: "点击差异行号列自动进入选行模式，按住 Shift 连续勾选",
         keyGroups: [["⇧", "点击行号"]],
         keywords: "pick line stage discard 选行 逐行",
+      },
+      {
+        id: "files.matches",
+        title: "跳转搜索命中",
+        hint: "全文搜索或文件内查找时跳到下一处，按住 Shift 返回上一处",
+        keyGroups: [["F3"], ["⇧", "F3"]],
       },
       {
         id: "editor.save",
@@ -142,9 +203,9 @@
           {
             id: "files.nav",
             title: "上下移动文件选择",
-            hint: "在文件列表与提交列表中切换当前焦点项",
+            hint: "改动列表和文件树也可用 Page Up / Down 翻页，按住 Shift 扩展选择",
             keyGroups: [["↑"], ["↓"]],
-            keywords: "list navigate 导航",
+            keywords: "list navigate 导航 PageUp PageDown",
           },
           {
             id: "files.stage",
@@ -217,27 +278,16 @@
       },
     );
 
-    return sections;
+    return sections.filter((section) => section.items.length > 0);
   }
 
   export function filterShortcutSections(sections: readonly ShortcutSection[], rawQuery: string): ShortcutSection[] {
-    const terms = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (terms.length === 0) return [...sections];
+    const matches = shortcutMatcher(rawQuery);
     const result: ShortcutSection[] = [];
     for (const section of sections) {
-      const sectionHaystack = section.title.toLowerCase();
-      const items = section.items.filter((item) => {
-        const haystack = [
-          sectionHaystack,
-          item.title,
-          item.hint,
-          item.keywords ?? "",
-          item.keyGroups.flat().join(" "),
-        ]
-          .join(" ")
-          .toLowerCase();
-        return terms.every((term) => haystack.includes(term));
-      });
+      const items = section.items.filter((item) => matches(
+        [section.title, item.title, item.hint, item.keywords, item.id].join(" "), item.keyGroups,
+      ));
       if (items.length > 0) result.push({ ...section, items });
     }
     return result;
@@ -253,6 +303,7 @@
     onClose: () => void;
     returnFocus?: HTMLElement | null;
     modifierLabel?: string;
+    workbench?: boolean;
     /** 可选直达「设置 → 快捷键」分区进行自定义。 */
     onOpenShortcutSettings?: () => void;
   }
@@ -261,97 +312,148 @@
     onClose,
     returnFocus = null,
     modifierLabel = MODIFIER_LABEL,
+    workbench = false,
     onOpenShortcutSettings,
   }: Props = $props();
 
   let query = $state("");
-  let sections = $derived(buildShortcutSections(modifierLabel));
-  let filtered = $derived(filterShortcutSections(sections, query));
-  let totalMatches = $derived(filtered.reduce((sum, section) => sum + section.items.length, 0));
+  let scope = $state("");
+  let input = $state<HTMLInputElement>();
+  let results = $state<HTMLDivElement>();
+  let navigation = $state<HTMLElement>();
+  const sections = $derived(buildShortcutSections(modifierLabel, workbench));
+  const matches = $derived(filterShortcutSections(sections, query));
+  const filtered = $derived(scope ? matches.filter((section) => section.id === scope) : matches);
+  const count = $derived(matches.reduce((sum, section) => sum + section.items.length, 0));
+  const categories = $derived([
+    { id: "", title: "全部", count },
+    ...matches.map((section) => ({ id: section.id, title: section.title, count: section.items.length })),
+  ]);
+
+  function choose(id: string) {
+    scope = id;
+    if (results) results.scrollTop = 0;
+    if (!id && navigation) navigation.scrollTop = 0;
+  }
+
+  function clear() {
+    query = "";
+    choose("");
+    input?.focus();
+  }
+
+  function handleKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event) || event.altKey) return;
+    if (event.ctrlKey || event.metaKey) {
+      if (event.key.toLowerCase() !== "f" || event.shiftKey) return;
+      input?.focus();
+      input?.select();
+    } else if (event.key === "Escape" && query) {
+      clear();
+    } else if (event.shiftKey) return;
+    else if (event.target === input && results && (event.key === "Enter" || event.key === "ArrowDown")) {
+      results.focus();
+    } else if (event.target === results && event.key === "ArrowUp" && results?.scrollTop === 0) {
+      input?.focus();
+    } else if (event.target instanceof HTMLElement && navigation?.contains(event.target)) {
+      if (event.key === "ArrowRight" && results) results.focus();
+      else {
+        const index = categories.findIndex((item) => item.id === scope);
+        const move = event.key === "Home" ? 0 : event.key === "End" ? categories.length - 1 :
+          event.key === "ArrowDown" ? Math.min(categories.length - 1, index + 1) :
+          event.key === "ArrowUp" ? Math.max(0, index - 1) : -1;
+        if (move < 0) return;
+        choose(categories[move].id);
+        navigation.querySelectorAll("button")[move]?.focus();
+      }
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
 </script>
 
 <Modal
   title="快捷键一览"
   titleId="shortcut-help-title"
   icon="keyboard"
-  size="lg"
-  description={`当前平台键帽：${modifierLabel === "⌘" ? "macOS（⌘ / ⌥）" : "Windows / Linux（Ctrl / Alt）"}；全部全局条目与命令注册表同源`}
+  size="xl"
   {returnFocus}
   {onClose}
 >
-  <div class="shortcut-help">
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div class="shortcut-help" role="group" aria-label="查询快捷键" onkeydown={handleKey}>
     <div class="shortcut-help-search">
       <div class="field sm">
         <Icon name="search" size={14} />
         <input
           type="search"
+          bind:this={input}
           data-autofocus
           aria-label="搜索快捷键"
-          placeholder="搜索动作名称、分组或按键（如 暂存、终端、Alt）"
+          placeholder={`搜索操作或按键，例如 暂存、${modifierLabel === "⌘" ? "⌘K" : "Ctrl+K"}`}
           autocomplete="off"
           spellcheck="false"
           bind:value={query}
-          onkeydown={(event) => {
-            if (event.key === "Escape" && query) {
-              event.preventDefault();
-              event.stopPropagation();
-              query = "";
-            }
-          }}
+          oninput={() => choose("")}
         />
         {#if query}
-          <button
-            type="button"
-            class="field-clear"
-            aria-label="清除搜索"
-            onclick={() => (query = "")}
-          >
+          <button type="button" class="field-clear" aria-label="清除搜索" onclick={clear}>
             <Icon name="x" size={12} />
           </button>
         {/if}
       </div>
       <span class="shortcut-help-count" aria-live="polite">
-        {query.trim() ? `匹配 ${totalMatches} 项` : `共 ${totalMatches} 项`}
+        {query.trim() ? `匹配 ${count} 项` : `共 ${count} 项`}
       </span>
     </div>
-
-    {#if filtered.length === 0}
-      <div class="empty compact" role="status" data-shortcut-empty>
-        <span class="empty-icon"><Icon name="search" size={20} /></span>
-        <strong>没有匹配的快捷键</strong>
-        <p>试试更短的关键词，或按分组名（如「视图」「提交」「终端」）筛选。</p>
-        <button type="button" class="btn btn-secondary btn-sm" onclick={() => (query = "")}>清除搜索</button>
-      </div>
-    {:else}
-      <div class="shortcut-sections" data-shortcut-sections>
-        {#each filtered as section (section.id)}
-          <section class="shortcut-section" aria-label={section.title}>
-            <h3 class="shortcut-section-title">{section.title}</h3>
-            <ul class="shortcut-list">
-              {#each section.items as item (item.id)}
-                <li class="shortcut-row" data-shortcut-id={item.id}>
-                  <div class="shortcut-meta">
-                    <span class="shortcut-title">{item.title}</span>
-                    <span class="shortcut-hint">{item.hint}</span>
-                  </div>
-                  <!-- 键帽统一用 Kbd（R18）：视觉逐键显示，读屏读到完整按键名；多组之间读「或」。 -->
-                  <span class="shortcut-keys">
-                    {#each item.keyGroups as group, groupIndex (`${item.id}:g${groupIndex}`)}
-                      {#if groupIndex > 0}<span class="shortcut-or">或</span>{/if}
-                      <Kbd keys={group} {modifierLabel} />
-                    {/each}
-                  </span>
-                </li>
-              {/each}
-            </ul>
-          </section>
+    <div class="shortcut-browser">
+      <nav aria-label="快捷键分类" class="shortcut-nav" bind:this={navigation}>
+        {#each categories as item (item.id)}
+          <button type="button" aria-current={item.id === scope ? "true" : undefined}
+            tabindex={item.id === scope ? 0 : -1} onclick={() => choose(item.id)}>
+            <span>{item.title}</span><small>{item.count}</small>
+          </button>
         {/each}
-      </div>
-    {/if}
+      </nav>
+      {#if filtered.length === 0}
+        <div class="empty compact" role="status" data-shortcut-empty>
+          <span class="empty-icon"><Icon name="search" size={20} /></span>
+          <strong>没有匹配的快捷键</strong>
+          <p>试试更短的关键词，或按分组名（如「视图」「提交」「终端」）筛选。</p>
+          <button type="button" class="btn btn-secondary btn-sm" onclick={clear}>显示全部快捷键</button>
+        </div>
+      {:else}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="shortcut-sections" data-shortcut-sections role="region" aria-label="快捷键列表" tabindex="0" bind:this={results}>
+          {#each filtered as section (section.id)}
+            <section class="shortcut-section" aria-label={section.title}>
+              <h3 class="shortcut-section-title">{section.title}</h3>
+              <ul class="shortcut-list">
+                {#each section.items as item (item.id)}
+                  <li class="shortcut-row" data-shortcut-id={item.id}>
+                    <div class="shortcut-meta">
+                      <span class="shortcut-title">{item.title}</span>
+                      <span class="shortcut-hint">{item.hint}</span>
+                    </div>
+                    <!-- 键帽统一用 Kbd（R18）：视觉逐键显示，读屏读到完整按键名；多组之间读「或」。 -->
+                    <span class="shortcut-keys">
+                      {#each item.keyGroups as group, groupIndex (`${item.id}:g${groupIndex}`)}
+                        {#if groupIndex > 0}<span class="shortcut-or">或</span>{/if}
+                        <Kbd keys={group} {modifierLabel} />
+                      {/each}
+                    </span>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/each}
+        </div>
+      {/if}
+    </div>
   </div>
 
   {#snippet footer()}
-    <span class="hint">按 <Kbd keys="Esc" /> 关闭并回到原焦点</span>
+    <span class="hint"><Kbd keys="Esc" /> {query ? "清除搜索" : "关闭"} · <Kbd keys={[modifierLabel, "F"]} /> 搜索</span>
     <span class="spacer"></span>
     {#if onOpenShortcutSettings}
       <button type="button" class="btn btn-ghost" onclick={() => onOpenShortcutSettings?.()}>

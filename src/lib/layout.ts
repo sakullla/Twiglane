@@ -16,8 +16,37 @@ export function fitPaneWidth(saved: number, windowWidth: number): number {
   return Math.min(saved, Math.max(PANE_SQUEEZE_FLOOR, windowWidth - MIN_MAIN_WIDTH));
 }
 
-export function nextIndex(current: number, key: string, count: number): number | null {
+// 工作台有独立的 Git 对象栏。窗口收紧时先给文件与代码让位，两个尺寸区间
+// 分别记住用户是否展开了对象栏，避免拖回大窗口后丢掉原先的布局。
+export const WORKBENCH_COMPACT_WIDTH = 1120;
+export const WORKBENCH_INSET = 8;
+
+export function fitWorkbenchSidebar(saved: number, windowWidth: number): number {
+  const limit = Math.min(360, Math.floor(windowWidth * 0.25));
+  return Math.max(200, Math.min(clampWidth(saved), limit));
+}
+
+/** 整个主区（含文件栏）的实际预算，扣掉两侧边距、边线和可见的分隔条。 */
+export function workbenchContentWidth(windowWidth: number, sidebar: number): number {
+  return Math.max(0, windowWidth - 2 * (WORKBENCH_INSET + 1) - (sidebar > 0 ? sidebar + 1 : 0));
+}
+
+export function fitWorkbenchFiles(saved: number, contentWidth: number): number {
+  const limit = Math.max(256, contentWidth - MIN_MAIN_WIDTH - 1);
+  return Math.max(216, Math.min(clampWidth(saved), limit));
+}
+
+/** 翻页时保留一行上下文，便于在连续两页之间定位。 */
+export function pageStride(viewport: number, rowHeight: number): number {
+  return rowHeight > 0 && Number.isFinite(viewport) ? Math.max(1, Math.floor(viewport / rowHeight) - 1) : 1;
+}
+
+export function nextIndex(current: number, key: string, count: number, page = 0): number | null {
   if (count <= 0) return null;
+  if (page > 0 && (key === "PageDown" || key === "PageUp")) {
+    if (current < 0) return 0;
+    return Math.min(count - 1, Math.max(0, current + (key === "PageDown" ? page : -page)));
+  }
   if (key === "Home") return 0;
   if (key === "End") return count - 1;
   if (key === "ArrowDown" || key === "j") return Math.min(count - 1, current < 0 ? 0 : current + 1);

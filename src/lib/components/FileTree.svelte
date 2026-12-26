@@ -2,10 +2,10 @@
   import { rememberScroll } from "../checkout-context";
   import { fileTone } from "../file-kind";
   import { FILTER_EXTRA_LIMIT, FILE_ROW_HEIGHT, rowIndex, type ChangeDecorations, type FileSelectionMode, type FileTreeRow, type NameDirection } from "../files.svelte";
-  import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { nextIndex, pageStride, scrollIndexIntoView, visibleRange } from "../layout";
   import { copyPathEntries, ignoreSubmenu, joinMenuGroups, openTargetsMenuEntries, revealInSystemLabel } from "../menu-helpers";
   import { EXTERNAL_TOOL_REMOTE_REASON, type ExternalToolContext, type ExternalToolRequest, type ExternalToolTarget } from "../external-tools";
-  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { effectiveShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
   import { TERMS } from "../glossary";
   import { BUSY_REASON } from "../ui";
   import type { FileEntryAction, SubmoduleEntry } from "../types";
@@ -26,6 +26,7 @@
   interface Props {
     readingKey?: string;
     rows: FileTreeRow[];
+    drafts?: ReadonlySet<string>;
     selectedPath: string | null;
     loading: boolean;
     failure: string | null;
@@ -126,8 +127,10 @@
     externalCursor?: (path: string) => { line: number | null; col: number | null } | null;
   }
 
+  const draftHintId = $props.id();
   let {
     rows,
+    drafts,
     readingKey = "",
     selectedPath,
     loading,
@@ -298,6 +301,7 @@
 
   /** 普通点击保持单选与目录展开；Ctrl/⌘、Shift 只调整选择集合，不顺手折叠目录。 */
   function activate(row: FileTreeRow, mode: FileSelectionMode = "single") {
+    if (row.segment) return;
     if (row.extra) {
       onLocate?.(row.path);
       return;
@@ -319,7 +323,7 @@
 
   function parentOf(row: FileTreeRow): number {
     for (let index = rowIndex(rows, row.path) - 1; index >= 0; index -= 1) {
-      if (rows[index].depth < row.depth) return index;
+      if (!rows[index].segment && rows[index].depth < row.depth) return index;
     }
     return -1;
   }
@@ -335,6 +339,7 @@
   }
 
   function onKey(event: KeyboardEvent) {
+    if (isImeComposing(event)) return;
     if (isContextKey(event)) {
       const index = selectedPath ? rowIndex(rows, selectedPath) : -1;
       if (index >= 0) {
@@ -407,12 +412,18 @@
       onToggle(row);
       return;
     }
-    const move = nextIndex(current, event.key, rows.length);
+    const page = pageStride(viewport || list?.clientHeight || 0, FILE_ROW_HEIGHT);
+    const move = nextIndex(current, event.key, rows.length, page);
     if (move === null) return;
     event.preventDefault();
-    const target = rows[move];
-    if (!target || target.segment) return;
-    reveal(move);
+    // 拆分目录链后，中间级只说明层级。首行与翻页落点都可能是这些占位行。
+    const step = event.key === "Home" || current < 0 || move >= current ? 1 : -1;
+    let index = move;
+    while (rows[index]?.segment) index += step;
+    if (index < 0) index = rows.findIndex((item) => !item.segment);
+    const target = rows[index];
+    if (!target) return;
+    reveal(index);
     if (event.shiftKey) onSelect(target, "range");
     else onSelect(target);
   }
@@ -946,6 +957,7 @@
   </p>
 {/if}
 
+{#if drafts?.size}<span id={draftHintId} class="sr-only">有未保存的编辑草稿</span>{/if}
 <div
   use:rememberScroll={readingKey ? `${readingKey}:tree` : null}
   class="file-tree"
@@ -1065,6 +1077,8 @@
           data-tone={status?.tone}
           role="treeitem"
           aria-label={row.path}
+          aria-disabled={row.segment || undefined}
+          aria-describedby={drafts?.has(row.path) ? draftHintId : undefined}
           aria-selected={isSelected(row)}
           aria-level={row.depth + 1}
           aria-expanded={row.expandable ? row.expanded : undefined}
@@ -1078,14 +1092,15 @@
           }}
           onkeydown={(event) => {
             // 行不进入 Tab 序（焦点在树上），这里只满足可聚焦行件的键盘语义，避免与树的键盘重复处理。
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !isImeComposing(event)) {
               event.preventDefault();
               event.stopPropagation();
-              open(row);
+              if (!row.segment) open(row);
             }
           }}
           oncontextmenu={(event) => {
             event.preventDefault();
+            if (row.segment) return;
             const keepMulti = selectedPaths.has(row.path) && selectedRows.length > 1;
             // 补齐行还没读进当前树。右键若走 onSelect 会立刻定位并清掉过滤，菜单里的树级动作就点不到了。
             // 左键和菜单里的「打开」仍然定位。
@@ -1115,6 +1130,9 @@
             <Icon name={rowIcon(row)} size={14} />
           </span>
           <span class="tree-name">{row.label}</span>
+          {#if drafts?.has(row.path)}
+            <span class="file-draft-dot" title="有未保存的编辑草稿" aria-hidden="true"></span>
+          {/if}
           <span class="tree-trail">
             {#if row.loading && row.node.children === null}<span class="spinner muted" aria-hidden="true" title="正在读取目录"></span>{/if}
             {#if row.deleted}<span class="tree-tag danger" title="工作区里没有这个文件，只能看改动或历史">已删除</span>{/if}

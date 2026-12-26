@@ -1,6 +1,7 @@
 import { baseName, normalizeRepoPath, pathDivergence, repeatedNames } from "./recent";
-import { isRemoteRepositoryKey, repositoryBaseName } from "./remote-worktree";
-import type { RecentRepo, RepoHead, StatusSnapshot, WorkspaceView, WorktreeItem } from "./types";
+import { queryTokens } from "./palette-match";
+import { isRemoteRepositoryKey, parseRemoteRepositoryKey, repositoryBaseName } from "./remote-worktree";
+import type { RecentRepo, RepoHead, StatusSnapshot, WorktreeItem } from "./types";
 
 export const OPEN_TABS_STORAGE_KEY = "twiglane.openTabs";
 export const CLOSED_TABS_LIMIT = 20;
@@ -15,13 +16,6 @@ export interface RepoTabStatus {
   missing?: boolean;
   checkedAtMs?: number | null;
   note?: string | null;
-}
-
-export interface RepoTabViewState {
-  view: WorkspaceView;
-  scrollTop: number;
-  selectedPath: string | null;
-  selectedSide: "staged" | "unstaged" | null;
 }
 
 export interface RepoTab {
@@ -48,7 +42,6 @@ export interface RepoTab {
   note: string | null;
   hasUnsavedEdits: boolean;
   hasActiveTerminal: boolean;
-  viewState: RepoTabViewState;
 }
 
 export interface ClosedRepoTab {
@@ -104,15 +97,6 @@ export function isSafePersistedTabPath(path: string): boolean {
     return isRemoteRepositoryKey(trimmed) && !trimmed.includes("@");
   }
   return true;
-}
-
-function defaultViewState(): RepoTabViewState {
-  return {
-    view: "changes",
-    scrollTop: 0,
-    selectedPath: null,
-    selectedSide: null,
-  };
 }
 
 function inferTabName(path: string, remotePath?: string | null, explicit?: string): string {
@@ -201,8 +185,31 @@ export function tabDisplayHints(tabs: readonly RepoTab[]): Map<string, string> {
   return hints;
 }
 
+/** 远端只展示用户认识的主机与工作树路径，不渲染内部连接键。 */
+export function tabLocation(tab: RepoTab): string {
+  if (!tab.remote) return tab.path;
+  const path = tab.remotePath ?? parseRemoteRepositoryKey(tab.path)?.path ?? "";
+  return tab.host ? `${tab.host}:${path}` : `SSH · ${path}`;
+}
+
+export function filterRepoTabs(tabs: readonly RepoTab[], query: string, hints: ReadonlyMap<string, string>) {
+  const tokens = queryTokens(query);
+  if (!tokens.length) return tabs;
+  return tabs.filter((tab) => {
+    const fields = [
+      tab.name, tabLocation(tab), tab.branch, tab.detached, hints.get(tab.key),
+      tab.remote ? "ssh 远端" : "本机", tab.linked ? "worktree 工作树" : null,
+      tab.missing ? "缺失" : tab.note && tab.checkedAtMs === null ? "未知 待核对" : null, tab.hasUnsavedEdits ? "未保存 编辑" : null,
+      tab.hasActiveTerminal ? "终端" : null, tab.conflictCount ? "冲突" : null,
+      tab.dirtyCount ? "改动" : null, tab.behind ? "待拉取" : null, tab.ahead ? "待推送" : null,
+    ].join("\n").toLowerCase();
+    return tokens.every((token) => fields.includes(token));
+  });
+}
+
 export class RepoTabsStore {
   #storage: StorageLike | null;
+  #hydrating = false;
   #tabs = $state<RepoTab[]>([]);
   #activeKey = $state<string | null>(null);
   #overviewActive = $state(false);
@@ -250,7 +257,7 @@ export class RepoTabsStore {
   }
 
   #persist(): void {
-    if (!this.#storage) return;
+    if (this.#hydrating || !this.#storage) return;
     try {
       const paths = this.#tabs.map((tab) => tab.path).filter(isSafePersistedTabPath);
       this.#storage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(paths));
@@ -270,8 +277,9 @@ export class RepoTabsStore {
     const remote = isRemoteRepositoryKey(input.path) || Boolean(input.host || input.remotePath);
     const existing = this.#tabs.find((tab) => tab.key === key);
 
-    // 若重新打开了最近关闭列表中的同一仓库，从恢复栈中去重移除。
-    this.#closedStack = this.#closedStack.filter((item) => tabKeyFor(item.path) !== key);
+    // 只有真正打开成功才消费关闭记录，并在原位置插入。
+    const prior = this.#closedStack.find((item) => tabKeyFor(item.path) === key);
+    if (prior) this.#closedStack = this.#closedStack.filter((item) => item !== prior);
 
     if (existing) {
       if (input.name?.trim()) existing.name = input.name.trim();
@@ -284,7 +292,7 @@ export class RepoTabsStore {
         this.#activeKey = existing.key;
         this.#overviewActive = false;
       }
-      this.#persist();
+      // 路径没变。更新分支、统计或激活状态无需重写磁盘中的路径清单。
       return existing;
     }
 
@@ -295,8 +303,8 @@ export class RepoTabsStore {
       remote,
       host: input.host ?? null,
       remotePath: input.remotePath ?? null,
-      linked: Boolean(input.linked),
-      mainPath: input.mainPath ?? null,
+      linked: input.linked ?? prior?.linked ?? false,
+      mainPath: input.mainPath ?? (input.linked === false ? null : prior?.mainPath ?? null),
       branch: input.status?.branch ?? null,
       detached: input.status?.detached ?? null,
       dirtyCount: input.status?.dirtyCount ?? null,
@@ -308,16 +316,31 @@ export class RepoTabsStore {
       note: input.status?.note ?? null,
       hasUnsavedEdits: false,
       hasActiveTerminal: false,
-      viewState: defaultViewState(),
     };
 
-    this.#tabs = [...this.#tabs, tab];
-    if (activate || this.#activeKey === null) {
+    const next = [...this.#tabs];
+    next.splice(prior?.index ?? next.length, 0, tab);
+    this.#tabs = next;
+    if (activate) {
       this.#activeKey = tab.key;
-      if (activate) this.#overviewActive = false;
+      this.#overviewActive = false;
     }
     this.#persist();
     return tab;
+  }
+
+  /** 只改变顺序。保留检出实例、在途读取与总览焦点，移动成功后一次性保存路径。 */
+  moveTab(pathOrKey: string, destination: number): boolean {
+    if (!Number.isInteger(destination) || destination < 0 || destination >= this.#tabs.length) return false;
+    const key = tabKeyFor(pathOrKey);
+    const index = this.#tabs.findIndex((tab) => tab.key === key);
+    if (index < 0 || index === destination) return false;
+    const next = [...this.#tabs];
+    const [tab] = next.splice(index, 1);
+    next.splice(destination, 0, tab);
+    this.#tabs = next;
+    this.#persist();
+    return true;
   }
 
   activateTab(pathOrKey: string): RepoTab | null {
@@ -363,11 +386,29 @@ export class RepoTabsStore {
     this.#overviewActive = false;
   }
 
+  /** 关闭标签不隐式连接 SSH。优先相邻的本地仓库，回退到左边。 */
+  localReplacement(pathOrKey: string): RepoTab | null {
+    const key = tabKeyFor(pathOrKey);
+    const index = this.#tabs.findIndex((tab) => tab.key === key);
+    if (index < 0) return null;
+    for (let distance = 1; distance < this.#tabs.length; distance++) {
+      for (const candidate of [this.#tabs[index + distance], this.#tabs[index - distance]]) {
+        if (candidate && !candidate.remote && !candidate.missing) return candidate;
+      }
+    }
+    return null;
+  }
+
+  deactivate(): void {
+    this.#activeKey = null;
+  }
+
   closeTab(pathOrKey: string): CloseTabResult {
     const key = tabKeyFor(pathOrKey);
     const index = this.#tabs.findIndex((tab) => tab.key === key);
     if (index < 0) return { closed: null, nextActive: this.activeTab };
 
+    const replacement = this.#activeKey === key ? this.localReplacement(key) : null;
     const [closed] = this.#tabs.splice(index, 1);
     this.#tabs = [...this.#tabs];
 
@@ -388,7 +429,6 @@ export class RepoTabsStore {
     ].slice(0, CLOSED_TABS_LIMIT);
 
     if (this.#activeKey === closed.key) {
-      const replacement = this.#tabs[index] ?? this.#tabs[index - 1] ?? null;
       this.#activeKey = replacement?.key ?? null;
     }
 
@@ -396,13 +436,21 @@ export class RepoTabsStore {
     return { closed, nextActive: this.activeTab };
   }
 
+  /** 从最近使用移除和关闭标签不同，前者不能通过“恢复最近关闭”重新出现。 */
+  forgetTab(pathOrKey: string): void {
+    const key = tabKeyFor(pathOrKey);
+    this.closeTab(key);
+    this.#closedStack = this.#closedStack.filter((tab) => tabKeyFor(tab.path) !== key);
+  }
+
   closeOtherTabs(keepPathOrKey: string): RepoTab[] {
     const keepKey = tabKeyFor(keepPathOrKey);
     const target = this.#tabs.find((tab) => tab.key === keepKey);
     if (!target) return [];
     const removed = this.#tabs.filter((tab) => tab.key !== keepKey);
-    for (let index = removed.length - 1; index >= 0; index -= 1) {
-      const item = removed[index];
+    for (let index = this.#tabs.length - 1; index >= 0; index -= 1) {
+      const item = this.#tabs[index];
+      if (item.key === keepKey) continue;
       this.#closedStack = [
         {
           path: item.path,
@@ -419,53 +467,14 @@ export class RepoTabsStore {
       ].slice(0, CLOSED_TABS_LIMIT);
     }
     this.#tabs = [target];
-    this.#activeKey = target.key;
-    this.#overviewActive = false;
+    if (this.#activeKey !== keepKey) this.deactivate();
     this.#persist();
     return removed;
   }
 
   reopenLastClosed(): RepoTab | null {
-    const [latest, ...rest] = this.#closedStack;
-    if (!latest) return null;
-    this.#closedStack = rest;
-    const key = tabKeyFor(latest.path);
-    const existing = this.#tabs.find((tab) => tab.key === key);
-    if (existing) {
-      this.#activeKey = existing.key;
-      this.#overviewActive = false;
-      return existing;
-    }
-    const restored: RepoTab = {
-      key,
-      path: latest.path,
-      name: latest.name,
-      remote: latest.remote,
-      host: latest.host,
-      remotePath: latest.remotePath,
-      linked: latest.linked,
-      mainPath: latest.mainPath,
-      branch: null,
-      detached: null,
-      dirtyCount: null,
-      conflictCount: null,
-      ahead: null,
-      behind: null,
-      missing: false,
-      checkedAtMs: null,
-      note: null,
-      hasUnsavedEdits: false,
-      hasActiveTerminal: false,
-      viewState: defaultViewState(),
-    };
-    const insertAt = Math.min(Math.max(0, latest.index), this.#tabs.length);
-    const next = [...this.#tabs];
-    next.splice(insertAt, 0, restored);
-    this.#tabs = next;
-    this.#activeKey = restored.key;
-    this.#overviewActive = false;
-    this.#persist();
-    return restored;
+    const latest = this.#closedStack[0];
+    return latest ? this.openTab(latest) : null;
   }
 
   #applyStatus(tab: RepoTab, status: RepoTabStatus): void {
@@ -511,25 +520,40 @@ export class RepoTabsStore {
    * 常规轮询只更新本机。显式同步后的读回允许按完整 SSH 键匹配后台标签。
    * 不打开新标签，也不抢占活动标签的实时快照或写锁。
    */
-  updateFromWorktreeItems(items: readonly WorktreeItem[], options: { includeActive?: boolean; verifiedBatch?: boolean } = {}): void {
+  updateFromWorktreeItems(items: readonly WorktreeItem[], options: {
+    includeActive?: boolean;
+    verifiedBatch?: boolean;
+    requested?: ReadonlySet<RepoTab>;
+  } = {}): void {
     const byKey = new Map(items.map((item) => [tabKeyFor(item.path), item]));
     for (const tab of this.#tabs) {
-      if (tab.remote && (!options.verifiedBatch || !isRemoteRepositoryKey(tab.path))) continue;
+      if (options.requested && !options.requested.has(tab)) continue;
+      if ((tab.remote || isRemoteRepositoryKey(tab.key)) && (!options.verifiedBatch || !isRemoteRepositoryKey(tab.path))) continue;
       if (!options.includeActive && tab.key === this.#activeKey) continue;
       const item = byKey.get(tab.key);
-      if (!item) continue;
+      if (!item) {
+        if (options.requested) {
+          this.#applyStatus(tab, {
+            dirtyCount: null, conflictCount: null, ahead: null, behind: null,
+            checkedAtMs: null, note: "未读到状态，打开仓库重新核对",
+          });
+        }
+        continue;
+      }
+      const unknown = item.status === "unknown";
+      const unavailable = unknown || item.missing || item.status === "missing";
       tab.linked = item.linked;
       tab.mainPath = item.mainPath;
       this.#applyStatus(tab, {
         branch: item.branch,
         detached: item.detached,
-        dirtyCount: item.changed,
-        conflictCount: item.conflicted,
-        ahead: item.ahead,
-        behind: item.behind,
-        missing: item.missing,
-        checkedAtMs: item.checkedAtMs,
-        note: item.note || null,
+        dirtyCount: unavailable ? null : item.changed,
+        conflictCount: unavailable ? null : item.conflicted,
+        ahead: unavailable ? null : item.ahead,
+        behind: unavailable ? null : item.behind,
+        missing: item.missing || item.status === "missing",
+        checkedAtMs: unavailable ? null : item.checkedAtMs,
+        note: item.note || (unknown ? "状态未知，打开仓库重新核对" : null),
       });
     }
   }
@@ -544,12 +568,6 @@ export class RepoTabsStore {
     if (flags.hasActiveTerminal !== undefined) tab.hasActiveTerminal = flags.hasActiveTerminal;
     if (flags.linked !== undefined) tab.linked = flags.linked;
     if (flags.mainPath !== undefined) tab.mainPath = flags.mainPath;
-  }
-
-  updateViewState(pathOrKey: string, patch: Partial<RepoTabViewState>): void {
-    const tab = this.findTab(pathOrKey);
-    if (!tab) return;
-    tab.viewState = { ...tab.viewState, ...patch };
   }
 
   /** 从 localStorage 恢复上次打开的标签路径清单；损坏数据自动忽略，不阻断启动。 */
@@ -569,30 +587,36 @@ export class RepoTabsStore {
     if (!Array.isArray(parsed)) return this.#tabs;
 
     const recentByKey = new Map(recent.map((item) => [tabKeyFor(item.path), item]));
-    for (const item of parsed) {
-      if (typeof item !== "string" || !isSafePersistedTabPath(item)) continue;
-      const key = tabKeyFor(item);
-      const known = recentByKey.get(key);
-      const head = heads.get(key) ?? heads.get(item);
-      this.openTab(
-        {
-          path: known?.path ?? item,
-          name: known?.name,
-          host: known?.host ?? null,
-          remotePath: known?.remotePath ?? null,
-          linked: head?.worktree ?? false,
-          mainPath: head?.mainPath ?? null,
-          status: head
-            ? {
-                branch: head.branch,
-                detached: head.detached,
-                missing: head.missing,
-              }
-            : undefined,
-        },
-        { activate: false },
-      );
+    this.#hydrating = true;
+    try {
+      for (const item of parsed) {
+        if (typeof item !== "string" || !isSafePersistedTabPath(item)) continue;
+        const key = tabKeyFor(item);
+        const known = recentByKey.get(key);
+        const head = heads.get(key) ?? heads.get(item);
+        this.openTab(
+          {
+            path: known?.path ?? item,
+            name: known?.name,
+            host: known?.host ?? null,
+            remotePath: known?.remotePath ?? null,
+            linked: head?.worktree ?? false,
+            mainPath: head?.mainPath ?? null,
+            status: head
+              ? {
+                  branch: head.branch,
+                  detached: head.detached,
+                  missing: head.missing,
+                }
+              : undefined,
+          },
+          { activate: false },
+        );
+      }
+    } finally {
+      this.#hydrating = false;
     }
+    this.#persist();
     return this.#tabs;
   }
 

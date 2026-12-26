@@ -170,3 +170,40 @@ describe("跨 checkout 的文件阅读", () => {
     expect(store.rows.map((r) => r.path)).toEqual(["a.txt"]);
   });
 });
+
+describe("异步文件定位", () => {
+  it.each(["切仓", "手选", "隐藏", "取消", "新定位"])("读取深层路径时%s，迟到的旧结果不能改变选择或阅读记录", async (action) => {
+    let finish!: (value: RepositoryDirectory) => void;
+    repositoryDirectory.mockImplementation((_repo, path) => path === "src"
+      ? new Promise((resolve) => finish = resolve)
+      : Promise.resolve(page("", [entry("src"), entry("README.md", "file")])));
+    const store = setup();
+    await store.sync("/a");
+    const beforeSelect = vi.fn();
+    const old = store.locate("src/old.ts", 80, { beforeSelect });
+    if (action === "切仓") await store.sync("/b");
+    if (action === "手选") store.select("README.md");
+    if (action === "新定位") await store.locate("README.md", 3);
+    if (action === "隐藏") store.setVisible(false);
+    if (action === "取消") store.cancelNavigation();
+    finish(page("src", [entry("src/old.ts", "file")]));
+    expect(await old).toBe(false);
+    expect(beforeSelect).not.toHaveBeenCalled();
+    expect(store.selectedPath).toBe(["手选", "新定位"].includes(action) ? "README.md" : null);
+    expect(store.lineTarget?.line).toBe(action === "新定位" ? 3 : undefined);
+    expect(store.recent.some((visit) => visit.path === "src/old.ts")).toBe(false);
+  });
+
+  it("两次返回过期目录时不采用任何旧条目，可以重试", async () => {
+    repositoryDirectory.mockResolvedValue({ ...page("", [entry("old")]), generation: 0 });
+    const view = setup();
+    await view.sync("/a");
+    expect(repositoryDirectory).toHaveBeenCalledTimes(2);
+    expect(view.failure).toContain("目录在读取期间发生变化");
+    expect(view.nodes).toHaveLength(0);
+    repositoryDirectory.mockResolvedValue(page("", [entry("new")]));
+    await view.sync("/a");
+    expect(view.failure).toBeNull();
+    expect(view.nodes[0].path).toBe("new");
+  });
+});

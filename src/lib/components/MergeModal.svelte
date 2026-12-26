@@ -79,8 +79,12 @@
   let headTarget = $state<HTMLElement | null>(null);
   /** 面板读到会话后上报真实操作：还原会话的窗口标题不能一直写成“合并分支”。 */
   let sessionOperation = $state("none");
+  let writing = $state(false);
   let sessionUnresolved = $state(0);
   let modalTitle = $derived(
+    sessionOperation === "unmerged" ? "处理冲突" :
+    sessionOperation === "rebase" ? "变基" :
+    sessionOperation === "cherry-pick" ? "拣选提交" :
     sessionOperation === "revert"
       ? sessionUnresolved > 0
         ? "还原冲突"
@@ -159,6 +163,8 @@
   task="merge"
   {returnFocus}
   onClose={onClose}
+  locked={writing}
+  lockedAction="Git 操作"
 >
   {#snippet headExtra()}
     <div class="mp-head-slot" bind:this={headTarget}></div>
@@ -191,6 +197,7 @@
       onOpenExternalMerge={onOpenExternalMerge ? handleOpenExternalMerge : undefined}
       {externalTools}
       {externalMergeDisabledReason}
+      onWriting={(value) => writing = value}
       onOperation={(operation, unresolved) => {
         sessionOperation = operation;
         sessionUnresolved = unresolved;

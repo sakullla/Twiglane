@@ -505,7 +505,7 @@
   async function readTracking(path: string, generation: number) {
     try {
       const result = await api.branchTracking(path, generation, nextId());
-      if (!mounted || opened.summary.path !== path) return;
+      if (!mounted || opened.summary.path !== path || !result || result.generation < Math.max(generation, opened.generation)) return;
       const list = result?.branches ?? [];
       tracks = trackingMap(list);
       onTracking?.(list);

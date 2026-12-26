@@ -57,7 +57,8 @@ export function batchMatches(item: WorktreeItem | undefined, filter: string): bo
 }
 
 export async function closeBatch(items: BatchItem[]): Promise<void> {
-  await Promise.all(items.map(async (item) => {
+  // 关闭临时会话彼此独立。释放一个连接失败不应中止后续目标，或覆盖已经收到的写入回执。
+  await Promise.allSettled(items.map(async (item) => {
     const session = item.session;
     item.session = undefined;
     await session?.close();
@@ -79,7 +80,9 @@ export async function prepareBatch(
     try {
       if (!location.path) throw new Error("位置未关联，请在项目成员中重新关联。");
       item.session = await connect(location.path, location.projectHostId);
+      if (cancelled()) break;
       const plan = item.plan = await item.session.preview(fetch, nextId());
+      if (cancelled()) break;
       if (!plan.commonId || (!plan.blocker && (!plan.token || (!fetch && (!plan.targetOid || !plan.commits.length))))) {
         throw new Error("预览不完整，请重新核对。");
       }
@@ -102,7 +105,10 @@ export async function prepareBatch(
     }
     if (item.state !== "ready") await closeBatch([item]);
   }
-  if (cancelled()) await closeBatch(result);
+  if (cancelled()) {
+    await closeBatch(result);
+    return [];
+  }
   return result;
 }
 

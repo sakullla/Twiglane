@@ -1,22 +1,14 @@
 <script lang="ts">
   import { BUSY_REASON } from "../ui";
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import * as apiModule from "../api";
-  import { pickDirectory, type LinkedWorktreeRemoval } from "../api";
+  import type { LinkedWorktreeRemoval } from "../api";
   import { isRemoteRepositoryKey, parseRemoteRepositoryKey } from "../remote-worktree";
   import { shortOid } from "../history";
   const { api } = apiModule;
+  import { rememberWorktreeParent } from "../worktree-path";
   import {
-    joinPath,
-    rememberWorktreeParent,
-    rememberedWorktreeParent,
-    repoParentOf,
-    sameDirectory,
-    splitWorktreeDir,
-    worktreeDirIssue,
-    worktreeFolderName,
-  } from "../worktree-path";
-  import {
+    branchNameIssue,
     bucketBranches,
     classifyBranchCleanupCandidates,
     filterBranches,
@@ -57,12 +49,12 @@
     SwitchWithStashMode,
     SwitchWithStashResult,
     TagSortOrder,
-    WorktreeCreateMode,
     WorktreeItem,
     WorktreePrunePreview,
   } from "../types";
   import ConfirmDialog, { type ConfirmNote, type ConfirmTarget } from "./ConfirmDialog.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest, isContextKey, pointFor } from "./ContextMenu.svelte";
+  import BranchCreateForm, { type BranchCreateRequest, type BranchCreateSeed } from "./BranchCreateForm.svelte";
   import BranchPicker from "./BranchPicker.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
@@ -207,8 +199,6 @@
   let worktreeHeads = $state<Record<string, RepoHead>>({});
   /** R6：工作区元数据（锁定状态、锁定原因、可清理标记）。 */
   let worktreeMeta = $state<Record<string, WorktreeItem>>({});
-  /** R6：新建工作区的三种模式（新建分支 / 检出已有分支 / 游离提交）。 */
-  let worktreeMode = $state<WorktreeCreateMode>("new-branch");
   /** R6：清理失效工作区记录（git worktree prune）的预览确认弹窗状态。 */
   let prunePrompt = $state<{ loading: boolean; preview: WorktreePrunePreview | null; error: string | null } | null>(null);
   /** R6：锁定工作区（git worktree lock）的输入弹窗状态。 */
@@ -223,48 +213,17 @@
   /** 删除工作区后顺手从远程删掉同名分支（MR/PR 合并后的清理）。默认不勾：远程删除会影响别人。 */
   let alsoDeleteRemote = $state(false);
   let branchQuery = $state(untrack(() => initialView?.query ?? ""));
-  /** 新建表单按需展开，展开时替换搜索和列表（R10：不和列表同时铺开）。 */
-  let creating = $state(untrack(() => startCreating));
-  let branchName = $state(untrack(() => (startCreating ? startName : "")));
-  /** 新分支的起点：空串表示当前分支（或游离 HEAD 的当前提交）。 */
-  let createBase = $state(untrack(() => (startCreating ? startBase : "")));
-  /** 起点是标签等非分支引用时的显示项（值为目标提交 oid）；换了起点即不再显示。 */
-  let createBaseExtra = $state<{ value: string; label: string } | null>(
-    untrack(() => (startCreating && startBase && startBaseLabel ? { value: startBase, label: startBaseLabel } : null)),
-  );
-  let createCheckout = $state(true);
-  /**
-   * 新分支放进新的附属工作区（git worktree）：当前工作区不切换、不动未提交改动。
-   * SSH 远端仓库同样可用：位置是远端主机上的完整路径，由远端组件创建（旧组件提示更新）。
-   */
-  let createInWorktree = $state(untrack(() => startCreating && startInWorktree));
-  /** 新工作区的完整路径；用户没手改过时 = 父目录 + 随分支名生成的文件夹名。 */
-  let worktreeDir = $state("");
-  let worktreeDirTouched = $state(false);
-  /** 用「选择目录」挑的父目录，绑定所属仓库；没挑过就用这个仓库上次用的目录，再没有就放在仓库旁边。 */
-  let worktreeParentPick = $state<{ repo: string; path: string } | null>(null);
-  let pickingWorktreeParent = $state(false);
-  let worktreeDirInput = $state<HTMLInputElement | null>(null);
-  /** SSH 远端仓库：本机文件夹选择器选不到远端目录，只能直接填写远端完整路径。 */
-  let remoteRepo = $derived(isRemoteRepositoryKey(opened.summary.path));
-  /** 路径拼装用的仓库位置：远端仓库键换成远端主机上的真实路径。 */
-  let repoLocation = $derived(parseRemoteRepositoryKey(opened.summary.path)?.path ?? opened.summary.path);
-  let siblingParent = $derived(repoParentOf(repoLocation));
-  let worktreeParent = $derived(
-    worktreeParentPick?.repo === opened.summary.path
-      ? worktreeParentPick.path
-      : (rememberedWorktreeParent(opened.summary.path) ?? siblingParent),
-  );
-  let worktreeTarget = $derived(splitWorktreeDir(worktreeDir));
-  let worktreeIssue = $derived(worktreeDirIssue(worktreeDir, repoLocation));
-  /** 位置已经不在仓库旁边（挑过目录、沿用上次的目录或手改过）：给出一键放回。 */
-  let worktreeCustomized = $derived(
-    worktreeDirTouched || !sameDirectory(worktreeParent, siblingParent),
-  );
-  let worktreeBlockReason = $derived(createInWorktree ? worktreeIssue : null);
+  /** 每次创建、切换仓库、切换分区均独立挂载，目录选择器的迟到结果不能带到下一张表单。 */
+  let creation = $state.raw<BranchCreateSeed | null>(untrack(() => startCreating ? {
+    repo: opened.summary.path,
+    name: startName,
+    base: startBase,
+    label: startBaseLabel,
+    worktree: startInWorktree,
+  } : null));
+  let creationForm = $state<BranchCreateForm | null>(null);
   let renaming = $state<{ name: string; value: string } | null>(null);
   let menu = $state<ContextMenuRequest | null>(null);
-  let nameInput = $state<HTMLInputElement | null>(null);
   let searchInput = $state<HTMLInputElement | null>(null);
   let createToggle = $state<HTMLButtonElement | null>(null);
   let listBox = $state<HTMLDivElement | null>(null);
@@ -318,6 +277,13 @@
   let tracking = $state.raw<Map<string, BranchTrack>>(new Map());
   let trackingFailed = $state(false);
   let trackingToken = 0;
+  let disposed = false;
+
+  onDestroy(() => {
+    disposed = true;
+    trackingToken += 1;
+    worktreePreviewRequest += 1;
+  });
   /** R3：本地分支页状态筛选。 */
   let statusFilter = $state<LocalBranchStatusFilter>("all");
   const LOCAL_STATUS_FILTERS: readonly { id: LocalBranchStatusFilter; label: string; title: string }[] = [
@@ -446,7 +412,10 @@
     const full = prefixed ? name : `${remote}/${name}`;
     return { name: full, text: `新建远程分支 ${full}`, note: `推送 ${current.name ?? "当前分支"} 到远程并设为上游` };
   }
-  /** 当前分支能不能改上游：游离 HEAD 和还没有提交的分支都不行。 */
+  let creating = $derived(tab === "local" && creation?.repo === opened.summary.path ? creation : null);
+  let renameIssue = $derived(renaming && renaming.value.trim() && renaming.value.trim() !== renaming.name
+    ? branchNameIssue(renaming.value.trim(), branches) : null);
+  /** 游离 HEAD 和还没有提交的分支都不能改上游。 */
   let canChangeUpstream = $derived(Boolean(current.name) && !current.detached && !current.unborn);
   let listReady = $derived(loaded?.key === opened.summary.path && loaded.ok);
   let listFailed = $derived(loaded?.key === opened.summary.path && !loaded.ok);
@@ -482,7 +451,9 @@
   });
 
   $effect(() => {
+    if (creation && creation.repo !== opened.summary.path) creation = null;
     if (loaded?.key === opened.summary.path || readBlocked) return;
+    renaming = null;
     confirmDelete = null;
     worktreeHeads = {};
     worktreeMeta = {};
@@ -500,7 +471,8 @@
     reading = false,
     suppressFailure?: (failure: AppFailure) => boolean,
   ): Promise<T | undefined> {
-    if (reading ? readBlocked : blocked) return undefined;
+    if (disposed || (reading ? readBlocked : blocked)) return undefined;
+    const origin = opened.summary.path;
     const quiet = reading;
     localBusy = true;
     errorText = null;
@@ -508,8 +480,11 @@
     lastFailure = null;
     if (!quiet) onBusy("branch");
     try {
-      return await action();
+      const result = await action();
+      if (disposed || opened.summary.path !== origin) return undefined;
+      return result;
     } catch (error) {
+      if (disposed || opened.summary.path !== origin) return undefined;
       const failure = normalizeError(error);
       lastFailureCode = failure.code;
       lastFailure = failure;
@@ -567,10 +542,10 @@
   }
 
   function onPromptKey(event: KeyboardEvent) {
-    if (event.key !== "Escape") return;
+    if (event.isComposing || event.keyCode === 229 || event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
-    cancelPrompt();
+    if (!event.repeat) cancelPrompt();
   }
 
   function applyBranches(result: BranchState, refreshTracking = true) {
@@ -590,7 +565,7 @@
     } catch (error) {
       const failure = normalizeError(error);
       if (failure.code !== "stale" || failure.generation === undefined) throw failure;
-      if (opened.summary.path !== path) throw failure;
+      if (disposed || opened.summary.path !== path) throw failure;
       const result = await api.branchTracking(path, failure.generation, nextId());
       return result.branches;
     }
@@ -1041,7 +1016,7 @@
     } catch (error) {
       const failure = normalizeError(error);
       if (failure.code !== "stale" || failure.generation === undefined) throw failure;
-      if (opened.summary.path !== path) throw failure;
+      if (disposed || opened.summary.path !== path) throw failure;
       return request(path, failure.generation, nextId());
     }
   }
@@ -1098,104 +1073,17 @@
     loaded = null;
   }
 
-  /** 起点的实际值：选了分支就用分支名；默认用当前分支，游离 HEAD 时用当前提交。 */
-  function startPoint(): string {
-    return createBase || current.name || current.headOid || "HEAD";
-  }
-
-  /** 提示里的起点名：标签等非分支起点显示「标签 vX」而不是哈希。 */
-  function startLabel(start: string): string {
-    return createBaseExtra && createBaseExtra.value === start ? createBaseExtra.label : start;
-  }
-
-  /** 没手改过位置时：父目录 + <仓库名>-<分支或起点名>，随输入和所选父目录实时更新。 */
-  let worktreeFolderSeed = $derived(
-    worktreeMode === "new-branch"
-      ? branchName
-      : worktreeMode === "existing-branch"
-        ? createBase
-        : createBaseExtra && createBaseExtra.value === createBase
-          ? createBaseExtra.label.replace(/^标签\s*/, "")
-          : (createBase || "detached"),
-  );
-  $effect(() => {
-    const next = joinPath(worktreeParent, worktreeFolderName(repoLocation, worktreeFolderSeed));
-    if (!worktreeDirTouched) worktreeDir = next;
-  });
-  let existingBranchOccupied = $derived.by(() => {
-    if (!createInWorktree || worktreeMode !== "existing-branch" || !createBase) return null;
-    const matched = branches.find((item) => !item.remote && item.name === createBase);
-    if (!matched) return null;
-    if (matched.current) return `分支 ${matched.name} 正在当前工作区中检出，无法重复检出`;
-    if (matched.worktree) return `分支 ${matched.name} 已被其他工作区占用：${matched.worktree}`;
-    return null;
-  });
-
-  /**
-   * 选择新工作区的父目录：新文件夹建在所选目录里面，所以选的是「放在哪」而不是工作区本身。
-   * 手改过文件夹名时保留那个名字，只换父目录；否则名字继续跟随分支名。
-   */
-  async function chooseWorktreeParent() {
-    if (pickingWorktreeParent || writing || remoteRepo) return;
-    const repo = opened.summary.path;
-    const target = splitWorktreeDir(worktreeDir);
-    pickingWorktreeParent = true;
-    let picked: string | null = null;
-    try {
-      picked = await pickDirectory("选择新工作区所在的目录", target?.parent ?? worktreeParent);
-    } catch (error) {
-      errorText = `没有打开文件夹选择器：${normalizeError(error).message}`;
-    } finally {
-      pickingWorktreeParent = false;
-    }
-    if (!picked || opened.summary.path !== repo || !creating || !createInWorktree) return;
-    if (worktreeDirTouched) {
-      worktreeDir = joinPath(picked, target?.directory || worktreeFolderName(repoLocation, branchName));
-    } else {
-      worktreeParentPick = { repo, path: picked };
-    }
-    await tick();
-    worktreeDirInput?.focus();
-  }
-
-  /** 放回仓库旁边，文件夹名重新跟随分支名。 */
-  function resetWorktreeDir() {
-    worktreeParentPick = { repo: opened.summary.path, path: siblingParent };
-    worktreeDirTouched = false;
-    worktreeDir = joinPath(siblingParent, worktreeFolderName(repoLocation, branchName));
-    worktreeDirInput?.focus();
-  }
-
-  async function createBranchInWorktree() {
+  async function createBranchInWorktree(request: BranchCreateRequest) {
+    if (!request.worktree) return;
     const currentRepo = opened;
-    const mode = worktreeMode;
-    const name = branchName.trim();
-    if (mode === "new-branch" && !name) return;
-    if (mode === "existing-branch" && !createBase) {
-      errorText = "请先选择一个要检出的已有本地分支。";
-      return;
-    }
-    if (existingBranchOccupied) {
-      errorText = existingBranchOccupied;
-      return;
-    }
-    const target = splitWorktreeDir(worktreeDir);
-    const issue = worktreeDirIssue(worktreeDir, parseRemoteRepositoryKey(currentRepo.summary.path)?.path ?? currentRepo.summary.path);
-    if (issue || !target) {
-      errorText = `${issue ?? "工作区位置无效"}。未创建工作区。`;
-      worktreeDirInput?.focus();
-      return;
-    }
-    const start = mode === "existing-branch" ? createBase : startPoint();
-    const shown = startLabel(start);
-    nameInput?.focus();
+    const { name, start, shown, worktree: target } = request;
+    const { mode } = target;
     const created = await write(() =>
       mode === "new-branch"
         ? api.createWorktree(currentRepo.summary.path, name, start, target.parent, target.directory, currentRepo.generation, nextId())
         : api.createWorktree(currentRepo.summary.path, null, start, target.parent, target.directory, currentRepo.generation, nextId(), mode),
     );
-    if (opened.summary.path !== currentRepo.summary.path) return;
-    if (!created) return;
+    if (!created || disposed || opened.summary.path !== currentRepo.summary.path) return;
     rememberWorktreeParent(currentRepo.summary.path, target.parent);
     resetCreate();
     onNotice(
@@ -1207,27 +1095,20 @@
     );
     // 原仓库多了一个工作区/分支：先重读列表（打开新工作区失败时对话框仍显示最新状态），再打开新工作区。
     await loadBranches();
-    if (opened.summary.path !== currentRepo.summary.path) return;
+    // 列表可能仍在读取时用户已经关掉了窗口，不能再替他切换工作区。
+    if (disposed || opened.summary.path !== currentRepo.summary.path) return;
     await openWorktree(created.path);
   }
 
-  async function createNamedBranch() {
-    if (createInWorktree) {
-      await createBranchInWorktree();
-      return;
-    }
+  async function createNamedBranch(request: BranchCreateRequest) {
+    if (disposed || blocked || !listReady || !creating || request.repo !== opened.summary.path) return;
+    if (request.worktree) return createBranchInWorktree(request);
     const currentRepo = opened;
-    const name = branchName.trim();
-    if (!name) return;
-    const start = startPoint();
-    const shown = startLabel(start);
-    const checkout = createCheckout;
-    // 提交按钮在途时会被禁用，先把焦点放回一直可用的名称框。
-    nameInput?.focus();
+    const { name, start, shown, checkout } = request;
     const result = await write(() =>
       api.createBranchFrom(currentRepo.summary.path, name, start, checkout, currentRepo.generation, nextId()),
     );
-    if (opened.summary.path !== currentRepo.summary.path) return;
+    if (disposed || opened.summary.path !== currentRepo.summary.path) return;
     // 失败时表单和焦点都留着，让用户直接改名重试；若分支已创建但切换失败，同步刷新列表以显示新分支。
     if (!result) {
       if (checkout && (lastFailureCode === "local_changes" || lastFailureCode === "switch_failed" || lastFailure?.message.includes("已创建"))) {
@@ -1250,27 +1131,13 @@
   /** 新分支总是本地分支：在远程分区点新建也落到本地分区，高亮和内容一致。 */
   async function openCreate(base = "", baseLabel = "", inWorktree = false) {
     tab = "local";
-    creating = true;
-    createBase = base;
-    createBaseExtra = base && baseLabel ? { value: base, label: baseLabel } : null;
-    // SSH 远端仓库同样支持新建工作区（位置填远端主机上的路径）：「新建工作区」入口不能退化成只建分支。
-    if (inWorktree) {
-      createInWorktree = true;
-      worktreeMode = "new-branch";
-    }
+    creation = { repo: opened.summary.path, name: "", base, label: baseLabel, worktree: inWorktree };
     await tick();
-    nameInput?.focus();
+    creationForm?.focusName();
   }
 
   function resetCreate() {
-    creating = false;
-    branchName = "";
-    createBase = "";
-    createBaseExtra = null;
-    createInWorktree = false;
-    worktreeMode = "new-branch";
-    worktreeDirTouched = false;
-    worktreeParentPick = null;
+    creation = null;
   }
 
   /** 创建或取消后收起并清空；表单节点随之消失，焦点交还给「新建分支」按钮。 */
@@ -1297,7 +1164,7 @@
   async function confirmRename() {
     const target = renaming;
     const currentRepo = opened;
-    if (!target || blocked) return;
+    if (!target || blocked || renameIssue) return;
     const next = target.value.trim();
     if (!next || next === target.name) {
       cancelPrompt();
@@ -1726,6 +1593,7 @@
 
   /** 打开占用该分支的工作区。不检出到当前工作区，也不改两边的提交和文件。 */
   async function openWorktree(path: string) {
+    if (disposed) return;
     if (!path || blocked || openingWorktree) {
       if (blocked) errorText = blockedReason ?? BUSY_REASON;
       return;
@@ -1742,7 +1610,7 @@
       } catch {
         proceed = false;
       }
-      if (!proceed || opened.summary.path !== currentRepo.summary.path) {
+      if (!proceed || disposed || opened.summary.path !== currentRepo.summary.path) {
         openingWorktree = false;
         return;
       }
@@ -1758,10 +1626,11 @@
       const next = isRemoteRepositoryKey(currentRepo.summary.path)
         ? await api.openLinkedWorktree(currentRepo.summary.path, path)
         : await api.openRepository(path, nextId());
-      if (opened.summary.path !== currentRepo.summary.path) return;
+      if (disposed || opened.summary.path !== currentRepo.summary.path) return;
       onOpened?.(next);
       onClose();
     } catch (error) {
+      if (disposed || opened.summary.path !== currentRepo.summary.path) return;
       const failure = normalizeError(error);
       errorText = failure.message;
       onFailure(failure);
@@ -2223,7 +2092,7 @@
       <span class="branch-status-sync" title={`待推送 ${current.ahead ?? 0} 个提交`}><Icon name="arrow-up" size={12} />{current.ahead ?? 0}</span>
       <span class="branch-status-sync" title={`待拉取 ${current.behind ?? 0} 个提交`}><Icon name="arrow-down" size={12} />{current.behind ?? 0}</span>
     {/if}
-    {#if canChangeUpstream}
+    {#if canChangeUpstream && !creating}
       <div class="branch-status-upstream-picker" data-upstream-picker>
         <BranchPicker
           label={current.upstream ? "修改上游分支" : "设置上游分支"}
@@ -2299,202 +2168,30 @@
         {nextId}
       />
     {:else if creating}
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <form
-        id="branch-create-form"
-        class="branch-create"
-        data-branch-create
-        onsubmit={(event) => {
-          event.preventDefault();
-          void createNamedBranch();
-        }}
-        onkeydown={(event) => {
-          if (event.key !== "Escape") return;
-          event.preventDefault();
-          event.stopPropagation();
-          if (!writing) void closeCreate();
-        }}
-      >
-        {#if !createInWorktree || worktreeMode === "new-branch"}
-          <label class="label" for="branch-name">新建分支</label>
-          <!-- 不随 blocked 禁用：打开时列表正在读取，禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
-          <input
-            id="branch-name"
-            class="input"
-            data-autofocus
-            readonly={writing}
-            bind:this={nameInput}
-            bind:value={branchName}
-            placeholder="例如 feature/login"
-            autocomplete="off"
-            spellcheck="false"
-          />
-        {/if}
-        {#if createInWorktree}
-          <div class="worktree-mode-row" role="radiogroup" aria-label="工作区创建模式">
-            <button
-              type="button"
-              role="radio"
-              class="btn btn-ghost btn-sm"
-              aria-checked={worktreeMode === "new-branch"}
-              data-worktree-mode="new-branch"
-              title={blocked ? BUSY_REASON : "在新目录里新建分支并检出"}
-              disabled={blocked}
-              onclick={() => (worktreeMode = "new-branch")}
-            >新建分支</button>
-            <button
-              type="button"
-              role="radio"
-              class="btn btn-ghost btn-sm"
-              aria-checked={worktreeMode === "existing-branch"}
-              data-worktree-mode="existing-branch"
-              title={blocked ? BUSY_REASON : "在新目录里检出已有本地分支"}
-              disabled={blocked}
-              onclick={() => {
-                worktreeMode = "existing-branch";
-                if (!createBase) {
-                  const firstFree = branches.find((item) => !item.remote && !item.current && !item.worktree);
-                  if (firstFree) createBase = firstFree.name;
-                }
-              }}
-            >检出已有分支</button>
-            <button
-              type="button"
-              role="radio"
-              class="btn btn-ghost btn-sm"
-              aria-checked={worktreeMode === "detach"}
-              data-worktree-mode="detach"
-              title={blocked ? BUSY_REASON : "以游离状态检出指定分支或提交，不创建新分支（对应 --detach）"}
-              disabled={blocked}
-              onclick={() => (worktreeMode = "detach")}
-            >游离提交</button>
-          </div>
-        {/if}
-        <div class="branch-create-options">
-          <div class="branch-base">
-            <span id="branch-base-label">
-              {createInWorktree && worktreeMode === "existing-branch" ? "已有分支" : createInWorktree && worktreeMode === "detach" ? "目标提交/分支" : "起点"}
-            </span>
-            <BranchPicker
-              label={createInWorktree && worktreeMode === "existing-branch" ? "要检出的已有本地分支" : "新分支的起点"}
-              size="md"
-              branches={createInWorktree && worktreeMode === "existing-branch"
-                ? branches.filter((branch) => !branch.remote)
-                : branches.filter((branch) => !branch.current)}
-              value={createBase}
-              current={null}
-              {defaultBranch}
-              mainBranches={[...mainNames]}
-              extras={createInWorktree && worktreeMode === "existing-branch"
-                ? []
-                : [
-                    { value: "", label: `当前${current.name ? "分支" : "提交"}（${current.name ?? "游离 HEAD"}）`, icon: "branch" },
-                    ...(createBaseExtra ? [{ value: createBaseExtra.value, label: createBaseExtra.label, icon: "tag" as const }] : []),
-                  ]}
-              disabled={blocked}
-              allowCustom={createInWorktree && worktreeMode === "detach"}
-              {branchGroups}
-              onChange={(name) => (createBase = name)}
-            />
-          </div>
-          <div class="branch-create-switches">
-            <label class="switch branch-worktree" title="在新目录里检出新分支（git worktree），当前工作区和未提交改动都不动">
-              <input type="checkbox" bind:checked={createInWorktree} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-              <span>放到新工作区</span>
-            </label>
-            {#if !createInWorktree}
-              <label class="switch branch-checkout">
-                <input type="checkbox" bind:checked={createCheckout} title={blocked ? BUSY_REASON : undefined} disabled={blocked} />
-                <span>创建后切换过去</span>
-              </label>
-            {/if}
-          </div>
-        </div>
-        {#if createInWorktree}
-          <div class="branch-worktree-dir" data-worktree-dir>
-            <div class="branch-worktree-head">
-              <label class="label" for="branch-worktree-dir">工作区位置</label>
-              {#if worktreeCustomized}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm branch-worktree-reset"
-                  title={`放回仓库所在目录 ${siblingParent}，文件夹名重新跟随分支名`}
-                  disabled={writing}
-                  onclick={resetWorktreeDir}
-                >
-                  <Icon name="undo" size={12} />放回仓库旁边
-                </button>
-              {/if}
-            </div>
-            <div class="branch-worktree-input">
-              <input
-                id="branch-worktree-dir"
-                class="input code"
-                readonly={writing}
-                bind:this={worktreeDirInput}
-                value={worktreeDir}
-                aria-invalid={worktreeDirTouched && worktreeIssue ? "true" : undefined}
-                aria-describedby="branch-worktree-preview"
-                oninput={(event) => {
-                  worktreeDir = (event.currentTarget as HTMLInputElement).value;
-                  worktreeDirTouched = true;
-                }}
-                placeholder={remoteRepo ? "新工作区在远端主机上的完整路径" : "新工作区的完整路径"}
-                autocomplete="off"
-                spellcheck="false"
-              />
-              <button
-                type="button"
-                class="btn btn-secondary"
-                title={remoteRepo ? "SSH 远端仓库请直接填写远端主机上的完整路径" : writing ? BUSY_REASON : "选一个已有目录，新工作区会建在它里面"}
-                disabled={writing || pickingWorktreeParent || remoteRepo}
-                aria-busy={pickingWorktreeParent ? "true" : undefined}
-                onclick={chooseWorktreeParent}
-              >
-                {#if pickingWorktreeParent}<span class="spinner"></span>{:else}<Icon name="folder-open" size={14} />{/if}选择目录…
-              </button>
-            </div>
-            <p id="branch-worktree-preview" class="branch-worktree-preview" class:invalid={worktreeDirTouched && !!worktreeIssue} aria-live="polite">
-              {#if worktreeIssue || !worktreeTarget}
-                <Icon name="alert-circle" size={12} /><span>{worktreeIssue ?? "需要一个完整路径"}</span>
-              {:else}
-                <Icon name="folder-plus" size={12} />
-                <span>在 <code title={worktreeTarget.parent}>{worktreeTarget.parent}</code> 里新建 <code>{worktreeTarget.directory}</code></span>
-              {/if}
-            </p>
-          </div>
-          <p class="hint">新分支检出到这个新文件夹并自动打开；当前工作区、当前分支和未提交改动都保持原样。文件夹必须还不存在。</p>
-        {:else}
-          <p class="hint">{createCheckout ? "切换沿用分支切换的保护：会覆盖未提交修改时停下，工作区保持原样。" : "只创建分支，当前分支和工作区都不变。"}</p>
-        {/if}
-        {#if existingBranchOccupied}
-          <div class="callout warn" role="alert" data-worktree-occupied>
-            <Icon name="alert" size={14} /><span>{existingBranchOccupied}</span>
-          </div>
-        {/if}
-        <div class="create-form-actions">
-          <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={closeCreate}>取消</button>
-          <button
-            type="submit"
-            class="btn btn-primary"
-            title={blocked
-              ? BUSY_REASON
-              : (!createInWorktree || worktreeMode === "new-branch") && branchName.trim().length === 0
-                ? "先填写分支名称"
-                : createInWorktree && worktreeMode === "existing-branch" && !createBase
-                  ? "先选择一个已有本地分支"
-                  : (existingBranchOccupied ?? worktreeBlockReason ?? undefined)}
-            disabled={blocked ||
-              pickingWorktreeParent ||
-              ((!createInWorktree || worktreeMode === "new-branch") && branchName.trim().length === 0) ||
-              (createInWorktree && worktreeMode === "existing-branch" && !createBase) ||
-              Boolean(existingBranchOccupied) ||
-              !!worktreeBlockReason}
-          >
-            <Icon name="plus" size={14} />{createInWorktree ? "创建并打开工作区" : createCheckout ? "创建并切换" : "创建分支"}
-          </button>
-        </div>
-      </form>
+      {#key creating}
+        <BranchCreateForm
+          bind:this={creationForm}
+          seed={creating}
+          {current}
+          {branches}
+          {defaultBranch}
+          mainBranches={[...mainNames]}
+          {branchGroups}
+          {writing}
+          blockedReason={blocked ? blockedReason ?? BUSY_REASON : listReady ? null : listFailed ? "请先重新读取分支" : "正在读取分支列表"}
+          onCancel={closeCreate}
+          onCreate={createNamedBranch}
+        />
+      {/key}
+      {#if listFailed}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={readBlocked}
+          title={readBlocked ? blockedReason ?? BUSY_REASON : undefined}
+          onclick={loadBranches}
+        >重新读取分支</button>
+      {/if}
     {:else}
       <div class="branch-manager-tools" hidden={prompting}>
         <div class="field branch-search">
@@ -2795,11 +2492,13 @@
                 class="input"
                 bind:this={renameInput}
                 bind:value={renaming.value}
+                aria-invalid={renameIssue ? "true" : undefined}
+                aria-describedby={renameIssue ? "branch-rename-error" : undefined}
                 autocomplete="off"
                 spellcheck="false"
                 readonly={writing}
                 onkeydown={(event) => {
-                  if (event.key === "Enter") {
+                  if (!event.isComposing && event.keyCode !== 229 && !event.repeat && event.key === "Enter") {
                     event.preventDefault();
                     void confirmRename();
                   }
@@ -2809,15 +2508,19 @@
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                title={blocked ? BUSY_REASON : renaming.value.trim().length === 0 || renaming.value.trim() === renaming.name ? "先填写新的分支名称" : undefined}
-                disabled={blocked || renaming.value.trim().length === 0 || renaming.value.trim() === renaming.name}
+                title={blocked ? BUSY_REASON : renameIssue ?? (!renaming.value.trim() || renaming.value.trim() === renaming.name ? "先填写新的分支名称" : undefined)}
+                disabled={blocked || !!renameIssue || !renaming.value.trim() || renaming.value.trim() === renaming.name}
                 onclick={() => {
                   renameInput?.focus();
                   void confirmRename();
                 }}
               >确认重命名</button>
             </div>
-            <p class="hint">只改本地分支名；已关联的上游配置随之保留，远程上的同名分支不会改动。</p>
+            {#if renameIssue}
+              <p id="branch-rename-error" class="hint" role="status">{renameIssue}</p>
+            {:else}
+              <p class="hint">只改本地分支名，保留上游配置。远程上的同名分支不会改动。</p>
+            {/if}
           </div>
         </div>
       {/if}
@@ -3410,21 +3113,35 @@
   {/if}
   {#snippet footer()}
     <span class="spacer"></span>
-    <button type="button" class="btn btn-secondary" disabled={writeInFlight} title={writeInFlight ? "写入完成后才能关闭" : undefined} onclick={onClose}>关闭</button>
+    {#if creating}
+      {@const submit = creationForm?.submitAction()}
+      <button
+        type="button"
+        class="btn btn-secondary"
+        title={writing ? BUSY_REASON : undefined}
+        disabled={writing}
+        onkeydown={(event) => creationForm?.formKey(event)}
+        onclick={closeCreate}
+      >取消</button>
+      <button
+        type="submit"
+        form="branch-create-form"
+        onkeydown={(event) => creationForm?.formKey(event)}
+        class="btn btn-primary"
+        title={submit?.reason ?? undefined}
+        disabled={!submit || !!submit.reason}
+        aria-busy={writing}
+      >
+        {#if writing}<span class="spinner"></span>{:else}<Icon name="plus" size={14} />{/if}
+        {submit?.label ?? "创建分支"}
+      </button>
+    {:else}
+      <button type="button" class="btn btn-secondary" disabled={writeInFlight} title={writeInFlight ? "写入完成后才能关闭" : undefined} onclick={onClose}>关闭</button>
+    {/if}
   {/snippet}
 </Modal>
 
 <style>
-  .worktree-mode-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-4);
-  }
-  .worktree-mode-row button[aria-checked="true"] {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
   .worktree-prune-body,
   .worktree-lock-form {
     display: flex;

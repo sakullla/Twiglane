@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import {
   getRecentBranches,
   previousRecentBranch,
@@ -166,6 +166,47 @@ describe("ShortcutHelpModal 快捷键一览面板", () => {
   afterEach(() => {
     resetAllShortcutBindings();
     cleanup();
+  });
+
+  it("按真实键帽或组合键精确查找工作台命令，已让给自定义命令的序号不再列入切签", () => {
+    const find = (query: string) => filterShortcutSections(buildShortcutSections("⌘", true), query)
+      .flatMap((section) => section.items.map((item) => item.id));
+    expect(find("Ctrl+K")).toEqual(["palette.open"]);
+    expect(find("⌘K")).toEqual(["palette.open"]);
+    expect(find("⌥9")).toEqual(["tabs.position"]);
+    expect(find("Alt+2")).toEqual(["tabs.position"]);
+    expect(find("Cmd+Shift+T")).toEqual(["workbench.reopen"]);
+    expect(find("Ctrl+Shift+点击")).toEqual([]);
+    expect(find("Ctrl+Tab")).toEqual(["tabs.cycle"]);
+    expect(find("Alt+Shift+Left")).toContain("review.prev");
+    expect(setShortcutBinding("view.refresh", "Alt+2").ok).toBe(true);
+    expect(find("Alt+2")).toEqual(["view.refresh"]);
+    expect(find("Alt+1")).toEqual(["tabs.position"]);
+    expect(find("Alt+3")).toEqual(["tabs.position"]);
+    expect(buildShortcutSections("Ctrl").some((section) => section.id === "local:workbench")).toBe(false);
+  });
+
+  it("从分组到结果再回到搜索，组字时 Esc 不会丢掉关键词", async () => {
+    render(ShortcutHelpModal, { props: { onClose: vi.fn(), workbench: true } });
+    const search = screen.getByRole("searchbox") as HTMLInputElement;
+    const categories = screen.getByRole("navigation", { name: "快捷键分类" });
+    const first = within(categories).getAllByRole("button")[0];
+    first.focus();
+    await fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(document.activeElement?.textContent).toContain("多仓工作台");
+    expect(document.querySelector('[data-shortcut-id="view.history"]')).toBeNull();
+    await fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    const region = screen.getByRole("region", { name: "快捷键列表" });
+    expect(document.activeElement).toBe(region);
+    await fireEvent.keyDown(region, { key: "f", ctrlKey: true });
+    expect(document.activeElement).toBe(search);
+    await fireEvent.input(search, { target: { value: "Ctrl+2" } });
+    expect(document.querySelector('[data-shortcut-id="view.history"]')).toBeTruthy();
+    await fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(search.value).toBe("Ctrl+2");
+    await fireEvent.keyDown(search, { key: "Escape" });
+    expect(search.value).toBe("");
+    expect(document.activeElement).toBe(search);
   });
 
   it("与命令注册表同源生成分组并自适应平台键帽", () => {

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
+  import { readStash, STASH_PREVIEW_STALE } from "../stash-reading";
   import * as apiModule from "../api";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
@@ -20,6 +21,7 @@
   import ConfirmDialog, { type ConfirmNote } from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
+  import type { HunkNavReport } from "../diff";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
   import Modal from "./Modal.svelte";
@@ -57,6 +59,7 @@
     onClose?: () => void;
     onOpenChanges?: (path: string) => void;
     onStashChanged?: () => void;
+    onWriting?: (value: boolean) => void;
     diffAlgorithm?: DiffAlgorithm;
     onExportStashPatch?: (record: StashRecord) => void;
     /** 外部单调递增触发信号：大于上次已处理值时立即打开「从储藏新建分支」弹窗。 */
@@ -75,6 +78,7 @@
     onClose,
     onOpenChanges,
     onStashChanged,
+    onWriting,
     diffAlgorithm = "myers",
     onExportStashPatch,
     branchPromptSerial = 0,
@@ -86,6 +90,8 @@
   let reloadToken = $state(0);
 
   let fileQuery = $state("");
+  let search = $state<HTMLInputElement>();
+  let fileList = $state<HTMLDivElement>();
   let selectedFile = $state<StashFileChange | null>(null);
   let fileDiff = $state<DiffResponse | null>(null);
   let fileDiffLoading = $state(false);
@@ -127,8 +133,8 @@
   );
   let canExportStashPatch = $derived(hasRemoteFeature(opened.summary.path, "stash_export_patch"));
 
-  let actionDisabled = $derived(disabled || busy);
-  let actionDisabledReason = $derived(actionDisabled ? BUSY_REASON : undefined);
+  let actionDisabled = $derived(disabled || busy || Boolean(detailError));
+  let actionDisabledReason = $derived(disabled || busy ? BUSY_REASON : detailError ? "请先重新读取储藏详情" : undefined);
 
   let filteredFiles = $derived.by(() => {
     const files = detail?.files ?? [];
@@ -160,27 +166,40 @@
   });
 
   let previewFileNav = $derived.by<FileNavState | null>(() => {
-    if (filteredFiles.length <= 1) return null;
+    if (filteredFiles.length === 0) return null;
     const index = selectedFile
       ? filteredFiles.findIndex(
           (file) => file.path === selectedFile!.path && file.untracked === selectedFile!.untracked,
         )
       : -1;
-    return fileNavState(filteredFiles, index, (file) => selectFile(file));
+    if (filteredFiles.length === 1 && index === 0) return null;
+    return fileNavState(filteredFiles, index, (file) => {
+      selectFile(file);
+      void tick().then(() => fileList?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" }));
+    });
   });
 
-  async function callWithStale<T>(run: (generation: number) => Promise<T>, generation: number): Promise<T> {
-    try {
-      return await run(generation);
-    } catch (error) {
-      const failure = normalizeError(error);
-      if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== generation) {
-        onGeneration(failure.generation);
-        return await run(failure.generation);
-      }
-      throw error;
-    }
+  let hunkNav = $state.raw<HunkNavReport | null>(null);
+  function reportHunk(nav: HunkNavReport | null) {
+    hunkNav = nav;
   }
+
+  /** 外壳只取前台储藏预览的导航信息，不沿用被覆盖的改动或历史视图。 */
+  export function navigation() {
+    return {
+      files: previewFileNav,
+      hunks: hunkNav,
+      path: detail ? selectedFile?.path : undefined,
+      searchable: Boolean(detail?.files.length),
+    };
+  }
+
+  export function refreshDetail() {
+    if (!busy && !detailLoading && !restorePrompt && !confirmDelete && !branchPrompt) reloadToken += 1;
+  }
+
+  let alive = true;
+  onDestroy(() => { alive = false; });
 
   function stashStatusMark(file: StashFileChange): { letter: string; tone: string; label: string } {
     const label = file.untracked
@@ -207,7 +226,7 @@
     fileDiffError = null;
     if (offset === 0) fileDiff = null;
     try {
-      const result = await callWithStale(
+      const result = await readStash(
         (gen) =>
           useCustom
             ? api.stashFileDiff(
@@ -226,8 +245,10 @@
               )
             : api.stashFileDiff(repo, oid, file.path, file.untracked, gen, nextId(), file.originalPath, offset, 0),
         generation,
+        () => alive && token === fileDiffToken && opened.summary.path === repo && stash.oid === oid,
+        onGeneration,
       );
-      if (token !== fileDiffToken || opened.summary.path !== repo || stash.oid !== oid) return;
+      if (!alive || token !== fileDiffToken || opened.summary.path !== repo || stash.oid !== oid) return;
       if (offset > 0 && fileDiff && fileDiff.path === result.path) {
         fileDiff = {
           ...result,
@@ -238,7 +259,7 @@
         fileDiff = result;
       }
     } catch (error) {
-      if (token !== fileDiffToken || opened.summary.path !== repo || stash.oid !== oid) return;
+      if (!alive || token !== fileDiffToken || opened.summary.path !== repo || stash.oid !== oid) return;
       fileDiffError = normalizeError(error).message;
     } finally {
       if (token === fileDiffToken) fileDiffLoading = false;
@@ -247,6 +268,20 @@
 
   let repoPath = $derived(opened.summary.path);
   let stashOid = $derived(stash.oid);
+  let lastRepo = "";
+  let lastOid = "";
+
+  let previousDiffOptions = untrack(() => `${requestedContext}:${requestedAlgorithm}`);
+  $effect(() => {
+    const key = `${requestedContext}:${requestedAlgorithm}`;
+    if (previousDiffOptions === key) return;
+    previousDiffOptions = key;
+    untrack(() => {
+      if (selectedFile && supportsDiffOptions && !detailLoading) {
+        void loadFileDiff(stash.oid, selectedFile, Math.max(opened.generation, detail?.generation ?? 0));
+      }
+    });
+  });
 
   $effect(() => {
     const repo = repoPath;
@@ -257,40 +292,57 @@
       const generation = opened.generation;
       const token = ++detailToken;
       fileDiffToken += 1;
+      restoreToken += 1;
+      restoreLoading = false;
       let cancelled = false;
 
-      detail = null;
+      const changed = repo !== lastRepo || oid !== lastOid;
+      lastRepo = repo;
+      lastOid = oid;
       detailError = null;
       detailLoading = true;
-      fileQuery = "";
-      selectedFile = null;
-      fileDiff = null;
-      fileDiffError = null;
-      fileDiffLoading = false;
-      errorText = null;
-      appliedResult = null;
-      branchResult = null;
-      confirmDelete = false;
-      branchPrompt = null;
-      restorePrompt = null;
+      if (changed) {
+        detail = null;
+        fileQuery = "";
+        selectedFile = null;
+        fileDiff = null;
+        fileDiffError = null;
+        fileDiffLoading = false;
+        errorText = null;
+        appliedResult = null;
+        branchResult = null;
+        confirmDelete = false;
+        branchPrompt = null;
+        restorePrompt = null;
+      }
       fileMenu = null;
 
       void (async () => {
         try {
-          const result = await callWithStale(
+          const result = await readStash(
             (gen) => api.stashDetail(repo, oid, gen, nextId()),
             generation,
+            () => alive && token === detailToken && opened.summary.path === repo && stash.oid === oid,
+            onGeneration,
           );
           if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
           detail = result;
           detailError = null;
-          if (result.files.length > 0) {
-            selectedFile = result.files[0];
-            void loadFileDiff(oid, result.files[0], result.generation, 0);
+          const matched = result.files.find((file) =>
+            file.path === selectedFile?.path && file.untracked === selectedFile.untracked);
+          selectedFile = matched ?? filteredFiles[0] ?? result.files[0] ?? null;
+          if (selectedFile) {
+            void loadFileDiff(oid, selectedFile, Math.max(result.generation, opened.generation));
+          } else {
+            fileDiff = null;
+            fileDiffLoading = false;
           }
         } catch (error) {
           if (cancelled || token !== detailToken || opened.summary.path !== repo || stash.oid !== oid) return;
           detailError = normalizeError(error).message;
+          detail = null;
+          fileDiff = null;
+          fileDiffLoading = false;
         } finally {
           if (!cancelled && token === detailToken) detailLoading = false;
         }
@@ -314,7 +366,29 @@
 
   function selectFile(file: StashFileChange) {
     selectedFile = file;
-    void loadFileDiff(stash.oid, file, detail?.generation ?? opened.generation, 0);
+    void loadFileDiff(stash.oid, file, Math.max(detail?.generation ?? 0, opened.generation));
+  }
+
+  function clearFileSearch() {
+    fileQuery = "";
+    search?.focus();
+  }
+
+  function searchKey(event: KeyboardEvent) {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "Escape" && fileQuery) {
+      event.preventDefault();
+      event.stopPropagation();
+      clearFileSearch();
+      return;
+    }
+    if (!filteredFiles.length || !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const index = event.key === "ArrowUp" ? filteredFiles.length - 1 : 0;
+    const file = filteredFiles[index];
+    if (file.path !== selectedFile?.path || file.untracked !== selectedFile.untracked) selectFile(file);
+    fileList?.querySelectorAll<HTMLButtonElement>("[data-stash-inline-file]")[index]?.focus();
   }
 
   function stepFile(event: KeyboardEvent, index: number) {
@@ -347,12 +421,15 @@
   }
 
   async function withBusy(action: () => Promise<void>) {
-    if (busy || disabled) return;
+    if (actionDisabled) return;
     busy = true;
+    const report = onWriting;
+    report?.(true);
     try {
       await action();
     } finally {
       busy = false;
+      report?.(false);
     }
   }
 
@@ -362,7 +439,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.applyStash(repo, oid, gen, nextId()), generation);
+        const result = await api.applyStash(repo, oid, generation, nextId());
         if (opened.summary.path !== repo) return;
         appliedResult = result;
         errorText = null;
@@ -382,7 +459,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.popStash(repo, oid, gen, nextId()), generation);
+        const result = await api.popStash(repo, oid, generation, nextId());
         if (opened.summary.path !== repo) return;
         appliedResult = result;
         errorText = null;
@@ -420,7 +497,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.stashBranch(repo, oid, name, gen, nextId()), generation);
+        const result = await api.stashBranch(repo, oid, name, generation, nextId());
         if (opened.summary.path !== repo) return;
         branchPrompt = null;
         branchResult = result;
@@ -449,7 +526,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.deleteStash(repo, oid, true, gen, nextId()), generation);
+        const result = await api.deleteStash(repo, oid, true, generation, nextId());
         if (opened.summary.path !== repo) return;
         confirmDelete = false;
         errorText = null;
@@ -473,11 +550,13 @@
     const token = ++restoreToken;
     restoreLoading = true;
     try {
-      const result = await callWithStale(
+      const result = await readStash(
         (gen) => api.stashRestoreFilePreview(repo, oid, file.path, file.untracked, gen, nextId()),
         detail?.generation ?? opened.generation,
+        () => alive && token === restoreToken && opened.summary.path === repo && stash.oid === oid,
+        onGeneration,
       );
-      if (token !== restoreToken || opened.summary.path !== repo || stash.oid !== oid) return;
+      if (!alive || token !== restoreToken || opened.summary.path !== repo || stash.oid !== oid) return;
       if (result.generation > opened.generation) onGeneration(result.generation);
       const extended = result as StashRestoreFilePreview & { blockedReason?: string | null };
       restorePrompt = {
@@ -487,7 +566,7 @@
         error: null,
       };
     } catch (error) {
-      if (token !== restoreToken || opened.summary.path !== repo) return;
+      if (!alive || token !== restoreToken || opened.summary.path !== repo) return;
       const failure = normalizeError(error);
       if (
         failure.code === "git_operation_active" ||
@@ -516,12 +595,13 @@
     const repo = opened.summary.path;
     const oid = stash.oid;
     const startGen = prompt.preview.generation;
+    if (opened.generation > startGen) {
+      restorePrompt = { ...prompt, blockedReason: STASH_PREVIEW_STALE };
+      return;
+    }
     void withBusy(async () => {
       try {
-        const result = await callWithStale(
-          (gen) => api.stashRestoreFile(repo, oid, prompt.file.path, prompt.file.untracked, gen, nextId()),
-          startGen,
-        );
+        const result = await api.stashRestoreFile(repo, oid, prompt.file.path, prompt.file.untracked, startGen, nextId());
         if (opened.summary.path !== repo) return;
         restorePrompt = null;
         errorText = null;
@@ -531,7 +611,9 @@
       } catch (error) {
         const failure = normalizeError(error);
         if (restorePrompt && restorePrompt.file.path === prompt.file.path) {
-          restorePrompt = { ...restorePrompt, error: failure.message };
+          restorePrompt = failure.code === "stale" || failure.code === "stale_patch"
+            ? { ...restorePrompt, blockedReason: STASH_PREVIEW_STALE, error: null }
+            : { ...restorePrompt, error: failure.message };
         } else {
           errorText = failure.message;
         }
@@ -540,12 +622,12 @@
     });
   }
 
-  async function copyPath(text: string) {
+  async function copyText(text: string, label = "相对路径") {
     try {
       await navigator.clipboard.writeText(text);
-      onNotice("已复制相对路径");
+      onNotice(`已复制${label}`);
     } catch {
-      onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制路径。" });
+      onFailure({ code: "clipboard", message: `无法写入剪贴板，请手动复制${label}。` });
     }
   }
 
@@ -563,7 +645,7 @@
         id: "stash-inline-copy-path",
         label: "复制相对路径",
         icon: "copy",
-        run: () => void copyPath(file.path),
+        run: () => void copyText(file.path),
       },
     ];
     fileMenuReturnFocus = trigger;
@@ -584,11 +666,16 @@
     const preview = restorePrompt?.preview;
     if (!preview) return [];
     const notes: ConfirmNote[] = [];
-    if (preview.willOverwriteWorktree) {
-      notes.push({ tone: "warn", text: "工作区中同名文件存在改动，恢复将覆盖工作区内容。" });
+    if (restorePrompt?.blockedReason) notes.push({ tone: "warn", text: restorePrompt.blockedReason });
+    if (preview.action === "delete") {
+      notes.push({ tone: "warn", text: "恢复这个删除操作会移除工作区中的文件，无法自动撤销。" });
+    } else if (preview.willOverwriteWorktree || preview.worktreeDirty) {
+      notes.push({ tone: "warn", text: preview.worktreeDirty
+        ? "当前文件有未提交的改动，恢复会覆盖这些内容，无法自动撤销。"
+        : "当前工作区已有同名文件，恢复会覆盖文件内容。" });
     }
     if (preview.stagedDirty) {
-      notes.push({ tone: "info", text: "暂存区中的已有改动不会被动，仅更新工作区。" });
+      notes.push({ tone: "info", text: "只更新工作区，保留暂存区中的改动。" });
     }
     notes.push({ tone: "ok", text: "原储藏记录保持不变，不会被删除。" });
     return notes;
@@ -603,7 +690,7 @@
       </span>
       <div class="stash-inline-copy">
         <div class="stash-inline-heading">
-          <strong class="truncate">{stash.message || "未命名储藏"}</strong>
+          <strong class="truncate" title={stash.message || "未命名储藏"}>{stash.message || "未命名储藏"}</strong>
           <span class="stash-inline-oid">{shortOid(stash.oid)}</span>
         </div>
         <div class="stash-inline-meta">
@@ -625,7 +712,7 @@
     <div class="stash-inline-actions">
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
+        class="btn btn-primary btn-sm"
         data-stash-inline-apply
         disabled={actionDisabled}
         title={actionDisabledReason ?? "将储藏改动应用到当前工作区（保留储藏记录）"}
@@ -635,13 +722,13 @@
       </button>
       <button
         type="button"
-        class="btn btn-primary btn-sm"
+        class="btn btn-secondary btn-sm"
         data-stash-inline-pop
         disabled={actionDisabled}
         title={actionDisabledReason ?? "将储藏改动应用到当前工作区并移除此储藏（冲突时自动保留）"}
         onclick={popCurrentStash}
       >
-        <Icon name="upload" size={13} />弹出
+        应用并移除
       </button>
       <button
         type="button"
@@ -658,28 +745,31 @@
           type="button"
           class="btn btn-ghost btn-sm"
           data-stash-inline-export
+          aria-label="导出补丁"
           disabled={actionDisabled || !canExportStashPatch}
           title={!canExportStashPatch ? REMOTE_UPGRADE_HINT : actionDisabledReason ?? "导出为 .patch 补丁文件"}
           onclick={() => onExportStashPatch?.(stash)}
         >
-          <Icon name="file" size={13} />导出补丁
+          <Icon name="file" size={14} /><span>导出补丁</span>
         </button>
       {/if}
       <button
         type="button"
         class="btn btn-danger-soft btn-sm"
         data-stash-inline-delete
+        aria-label="删除储藏…"
         disabled={actionDisabled}
         title={actionDisabledReason ?? "删除这条储藏记录（需要确认）"}
         onclick={() => (confirmDelete = true)}
       >
-        <Icon name="trash" size={13} />删除…
+        <Icon name="trash" size={14} /><span>删除…</span>
       </button>
       {#if onClose}
         <button
           type="button"
           class="icon-btn sm"
           data-stash-inline-close
+          disabled={busy}
           aria-label="关闭储藏预览"
           title="关闭储藏预览并返回主视图"
           onclick={onClose}
@@ -726,7 +816,7 @@
     </div>
   {/if}
 
-  {#if detailLoading}
+  {#if detailLoading && !detail}
     <div class="stash-inline-state" role="status">
       <span class="spinner" aria-hidden="true"></span>
       <span>正在读取储藏文件清单…</span>
@@ -742,7 +832,7 @@
         class="btn btn-secondary btn-sm"
         disabled={disabled}
         title={disabled ? BUSY_REASON : "重新读取储藏详情"}
-        onclick={() => (reloadToken += 1)}
+        onclick={refreshDetail}
       >
         <Icon name="refresh" size={13} />重新读取
       </button>
@@ -760,6 +850,9 @@
             <Icon name="search" size={13} />
             <input
               type="search"
+              data-stash-search
+              bind:this={search}
+              onkeydown={searchKey}
               aria-label="筛选储藏文件"
               placeholder="筛选文件…"
               autocomplete="off"
@@ -772,7 +865,7 @@
                 class="field-clear"
                 aria-label="清除筛选"
                 title="清除筛选"
-                onclick={() => (fileQuery = "")}
+                onclick={clearFileSearch}
               >
                 <Icon name="x" size={12} />
               </button>
@@ -783,12 +876,12 @@
         {#if filteredFiles.length === 0}
           <div class="stash-inline-files-empty">
             <span>没有匹配的文件</span>
-            <button type="button" class="btn btn-ghost btn-sm" onclick={() => (fileQuery = "")}>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={clearFileSearch}>
               清除筛选
             </button>
           </div>
         {:else}
-          <div class="stash-inline-file-list" role="list" data-stash-inline-file-list>
+          <div class="stash-inline-file-list" bind:this={fileList} role="list" data-stash-inline-file-list>
             {#each filteredFiles as file, index (`${file.untracked ? "u" : "t"}:${file.path}`)}
               {@const mark = stashStatusMark(file)}
               {@const parts = splitPath(file.path)}
@@ -835,6 +928,18 @@
             {/each}
           </div>
         {/if}
+        {#if selectedFile && filteredFiles.some((item) => item.path === selectedFile?.path && item.untracked === selectedFile.untracked)}
+          {@const file = selectedFile}
+          <div class="stash-file-action">
+            <button type="button" class="btn btn-secondary btn-sm" data-stash-inline-restore
+              disabled={actionDisabled || restoreLoading || !canRestoreStashFile}
+              title={!canRestoreStashFile ? REMOTE_UPGRADE_HINT : actionDisabledReason ?? `预览恢复 ${file.path} 到工作区的影响`}
+              onclick={() => void requestRestoreFile(file)}>
+              <Icon name="rotate-ccw" size={13} />
+              恢复当前文件…
+            </button>
+          </div>
+        {/if}
       </aside>
 
       <div class="stash-inline-diff" data-stash-inline-diff>
@@ -848,7 +953,10 @@
           disabled={actionDisabled}
           readOnly={true}
           readOnlyLabel="储藏差异"
+          onCopyText={(text, what) => void copyText(text, what)}
+          contextDisabledReason={!supportsDiffOptions ? REMOTE_UPGRADE_HINT : null}
           fileNav={previewFileNav}
+          onHunkNav={reportHunk}
           fileCount={detail.files.length}
           onStageHunk={() => {}}
           onLoadMore={loadMoreFileDiff}
@@ -955,7 +1063,7 @@
     title="从储藏恢复单个文件到工作区"
     titleId="stash-inline-restore-file-title"
     icon="rotate-ccw"
-    tone={restorePrompt.preview?.willOverwriteWorktree ? "warning" : "default"}
+    tone={restorePrompt.preview?.action === "delete" || restorePrompt.preview?.willOverwriteWorktree || restorePrompt.preview?.worktreeDirty ? "danger" : "default"}
     message={restorePrompt.preview?.note ?? restorePrompt.blockedReason ?? "确认将此文件恢复到当前工作区？"}
     targets={[
       {
@@ -966,9 +1074,9 @@
     ]}
     targetsLabel="将恢复的文件"
     notes={restoreNotes}
-    confirmLabel="恢复到工作区"
+    confirmLabel={restorePrompt.preview?.action === "delete" ? "删除工作区文件" : "恢复到工作区"}
     confirmIcon="rotate-ccw"
-    confirmBlocked={restorePrompt.blockedReason}
+    confirmBlocked={restorePrompt.blockedReason ?? (disabled && !busy ? BUSY_REASON : null)}
     error={restorePrompt.error}
     {busy}
     onConfirm={confirmRestoreFile}
@@ -998,6 +1106,7 @@
     min-height: 0;
     background: var(--surface);
     color: var(--fg);
+    container: stash / inline-size;
   }
 
   .stash-inline-header {
@@ -1017,7 +1126,7 @@
     align-items: center;
     gap: var(--space-10);
     min-width: 0;
-    flex: 1 1 220px;
+    flex: 1 1 160px;
   }
 
   .stash-inline-icon {
@@ -1118,7 +1227,7 @@
     flex: 1 1 auto;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+    grid-template-columns: clamp(184px, 27%, 302px) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
   }
 
@@ -1127,7 +1236,7 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    background: var(--surface-2);
+    background: var(--surface-list);
     border-right: 1px solid var(--border);
   }
 
@@ -1199,6 +1308,30 @@
   .stash-inline-file-dir {
     font-size: var(--text-xs);
     color: var(--fg-subtle);
+  }
+
+  .stash-file-action {
+    flex: none;
+    padding: var(--space-8);
+    border-top: 1px solid var(--border);
+  }
+  .stash-file-action .btn {
+    width: 100%;
+  }
+  @container stash (max-width: 780px) {
+    .stash-inline-header {
+      padding: var(--space-8) var(--space-10);
+      gap: var(--space-8);
+    }
+    .stash-inline-title-block { gap: var(--space-6); }
+    .stash-inline-actions { gap: var(--space-4); }
+    .stash-inline-actions [data-stash-inline-export],
+    .stash-inline-actions [data-stash-inline-delete] {
+      width: var(--control-h-28);
+      padding-inline: 0;
+    }
+    [data-stash-inline-export] span, [data-stash-inline-delete] span { display: none; }
+    .stash-inline-file { gap: var(--space-4); padding-inline: var(--space-6); }
   }
 
   .stash-inline-diff {

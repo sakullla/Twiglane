@@ -752,8 +752,8 @@ beforeEach(() => {
     truncated: false,
     message: null,
   }));
-  mocks.mergeSession.mockResolvedValue({
-    generation: 4,
+  mocks.mergeSession.mockImplementation(async (_path: string, generation: number) => ({
+    generation,
     operation: "none",
     canContinue: false,
     canAbort: false,
@@ -763,8 +763,8 @@ beforeEach(() => {
     conflicts: [],
     unresolved: 0,
     note: "当前没有进行中的合并。",
-    snapshot,
-  });
+    snapshot: { ...snapshot, generation },
+  }));
   // 标签视图的远程核对、区间与推送：默认不可达/空，用例按需覆盖（clearAllMocks 不会复位实现）。
   mocks.tagRemoteState.mockReset().mockRejectedValue({ code: "git_failed", message: "remote unavailable" });
   mocks.tagRange.mockReset().mockImplementation(async (_path: string, headOid: string, baseOid: string | null, offset: number, generation: number) => ({

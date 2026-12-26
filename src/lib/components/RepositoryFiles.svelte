@@ -4,12 +4,15 @@
   import { changeDecorations, createFilesStore, isDeletedChange, isDirectoryKind, type FileSelectionMode, type FileTreeRow } from "../files.svelte";
   import type { DiffSide, FileEntryAction, FileEntryRequest, FileEntryResult, OpenedRepository, RepositoryEditSnapshot, RepositoryEntryKind, SubmoduleEntry } from "../types";
   import type { BlamePosition, FilePosition, NavigationControls } from "../navigation";
-  import { fileNavState, type FileNavState } from "../ui";
+  import { fileNavState, splitPath, type FileNavState } from "../ui";
   import type { ExternalToolContext, ExternalToolRequest } from "../external-tools";
+  import { fitPaneWidth } from "../layout";
   import FileContent from "./FileContent.svelte";
   import FileOperationDialog, { type EntryTarget } from "./FileOperationDialog.svelte";
   import FileSearch from "./FileSearch.svelte";
   import FileTree from "./FileTree.svelte";
+  import Icon from "./Icon.svelte";
+  import SelectMenu from "./SelectMenu.svelte";
   import PaneResizer from "./PaneResizer.svelte";
 
   /**
@@ -18,10 +21,14 @@
    */
   interface Props {
     active: boolean;
+    collapsed?: boolean;
+    onShowPane?: () => void;
     opened: OpenedRepository;
     disabled: boolean;
     nextId: () => number;
     paneWidth: number;
+    savedPaneWidth?: number;
+    fitPane?: (width: number) => number;
     windowWidth: number;
     onResize: (width: number) => void;
     onResizeCommit: () => void;
@@ -81,10 +88,14 @@
 
   let {
     active,
+    collapsed = false,
+    onShowPane,
     opened,
     disabled,
     nextId,
     paneWidth,
+    savedPaneWidth,
+    fitPane,
     windowWidth,
     onResize,
     onResizeCommit,
@@ -176,6 +187,10 @@
   /** 当前展开的是哪一种搜索；none 时显示目录树。 */
   let searchMode = $state<"none" | "path" | "content">("none");
 
+  export function readingPath() {
+    return openPath ?? missingPath;
+  }
+
   /** 只捕获当前文件的阅读位置，目录和空选择不加入文件记录。 */
   export function location(): FilePosition | null {
     return openPath ? {
@@ -229,11 +244,15 @@
 
   /** 聚焦某一种搜索的输入框；面板没展开时先展开它。 */
   export async function focusSearch(mode: "path" | "content", seed?: string): Promise<void> {
+    if (collapsed) onShowPane?.();
     openSearch(mode, seed ? { seed } : undefined);
     // 面板要等这一轮渲染挂上 DOM，焦点才能落在它自己的输入框上。
     await tick();
     const id = mode === "path" ? "file-quick-open" : "file-content-search";
-    document.getElementById(id)?.focus();
+    if (!active || mode !== searchMode) return;
+    const field = document.getElementById(id) as HTMLInputElement | null;
+    field?.focus({ preventScroll: true });
+    field?.select();
   }
 
   /**
@@ -245,14 +264,49 @@
       if (options?.scope) store.setScopeKind(options.scope);
       if (options?.seed !== undefined && options.seed !== store.contentQuery) store.setContentQuery(options.seed);
     }
+    if (searchMode !== mode) store.cancelNavigation();
     searchMode = mode;
+  }
+
+  async function browse(mode: "path" | "content" | "tree") {
+    if (mode !== "tree") return focusSearch(mode);
+    if (collapsed) onShowPane?.();
+    if (searchMode !== "none") {
+      store.releaseDirectory();
+      store.cancelNavigation();
+      searchMode = "none";
+    }
+    await tick();
+    if (!active) return;
+    const filter = document.getElementById("files-search") as HTMLInputElement | null;
+    filter?.focus({ preventScroll: true });
+    filter?.select();
+  }
+
+  async function closeSearch() {
+    store.cancelNavigation();
+    store.releaseDirectory();
+    searchMode = "none";
+    await tick();
+    if (!active) return;
+    if (store.selectedPath && treeRows.some((row) => row.path === store.selectedPath)) {
+      filesTree?.revealRow?.(store.selectedPath);
+    } else document.getElementById("files-search")?.focus({ preventScroll: true });
+  }
+
+  /** 路径快速打开回到树，全文命中保持列表和焦点，允许在同一范围内连续阅读。 */
+  async function openResult(path: string, line: number | null, column?: number): Promise<boolean> {
+    const mode = searchMode;
+    if (!active || mode === "none") return false;
+    const placed = await store.locate(path, line, { search: mode, column, beforeSelect: () => rememberFile(path, line) });
+    if (placed && mode === "path" && active && searchMode === mode) await closeSearch();
+    return placed;
   }
 
   /** 清空过滤再打开目标：过滤状态下的定位会看不见目标所在的分支。 */
   async function openTarget(path: string, line: number | null): Promise<void> {
     searchMode = "none";
-    rememberFile(path, line);
-    await store.locate(path, line);
+    await store.locate(path, line, { beforeSelect: () => rememberFile(path, line) });
   }
 
   /* 文件树与仅改动树共用同一份 Git 装饰：文件自身状态 + 祖先目录聚合，只影响显示。 */
@@ -300,16 +354,37 @@
 
   /* 选中路径的类型按路径解析，不要求这一行仍在可见行里：折叠父目录或过滤只改变树的显示，
      正在阅读的文件不该因此被清空。 */
+  const drafts = $derived(new Set(draftPaths));
+  const draftOptions = $derived(draftPaths.map((path) => ({
+    value: path,
+    label: splitPath(path).name,
+    detail: path,
+    tag: path === store.selectedPath ? "当前" : undefined,
+  })));
+  const selectedDraft = $derived(store.selectedPath && drafts.has(store.selectedPath) ? store.selectedPath : null);
+
+  async function openDraft(path: string) {
+    if (!active || !drafts.has(path)) return;
+    if (path !== openPath) {
+      const placed = await store.locate(path, null, {
+        beforeSelect: () => rememberFile(path), allowMissing: () => drafts.has(path),
+      });
+      if (!placed) return;
+    }
+    await tick();
+    if (active && openPath === path) document.querySelector<HTMLTextAreaElement>(".files-view .text-editor-input")?.focus({ preventScroll: true });
+  }
+
   let selectedEntry = $derived(store.selectedPath ? store.resolve(store.selectedPath) : null);
   /* 删除的文件不读取当前内容：只提供改动与历史（旧版本）。 */
   let missingPath = $derived(
-    store.selectedPath && (deletedPaths.has(store.selectedPath) || (store.loaded && !store.loading && !store.failure && !selectedEntry)) ? store.selectedPath : null,
+    !selectedDraft && store.selectedPath && (deletedPaths.has(store.selectedPath) || (store.loaded && !store.loading && !store.failure && !selectedEntry)) ? store.selectedPath : null,
   );
   /* 目录与嵌套仓库只选中，不打开内容；符号链接与特殊文件仍让内容区显示真实状态。 */
   let openPath = $derived(
-    selectedEntry && !isDirectoryKind(selectedEntry.kind) && selectedEntry.kind !== "nestedRepository" && !selectedEntry.segment && !missingPath
+    selectedDraft ?? (selectedEntry && !isDirectoryKind(selectedEntry.kind) && selectedEntry.kind !== "nestedRepository" && !selectedEntry.segment && !missingPath
       ? selectedEntry.path
-      : null,
+      : null),
   );
   let lineTarget = $derived(store.lineTarget);
   let line = $derived(lineTarget && lineTarget.path === openPath ? lineTarget.line : null);
@@ -421,13 +496,14 @@
 </script>
 
 <div class="changes files-view">
-  <section class="pane files-pane" aria-label="仓库文件">
+  <section class="pane files-pane" aria-label="仓库文件" inert={collapsed}>
     {#if paneHead}{@render paneHead()}{/if}
     {#if searchMode === "none"}
       <FileTree
         bind:this={filesTree}
         readingKey={opened.summary.path}
         rows={treeRows}
+        {drafts}
         selectedPath={store.selectedPath}
         selectedPaths={store.selectedPaths}
         loading={store.loading}
@@ -481,21 +557,42 @@
         {externalCursor}
       />
     {:else}
-      <FileSearch
-        {store}
-        {disabled}
-        mode={searchMode}
-        onMode={openSearch}
-        onClose={() => (searchMode = "none")}
-        onOpen={(path, hitLine) => void openTarget(path, hitLine)}
-      />
+      {#key opened.summary.path}
+        <FileSearch
+          {store}
+          {disabled}
+          mode={searchMode}
+          onMode={openSearch}
+          onClose={() => void closeSearch()}
+          onOpen={openResult}
+        />
+      {/key}
+    {/if}
+    {#if draftPaths.length}
+      <div class="file-drafts" data-file-drafts>
+        <SelectMenu
+          label={"未保存的编辑草稿，" + draftPaths.length + " 个"}
+          title="切换到未保存的编辑草稿"
+          options={draftOptions}
+          variant="chip"
+          searchPlaceholder="查找草稿路径"
+          value=""
+          onChange={(path) => void openDraft(path)}
+        >
+          {#snippet trigger()}
+            <Icon name="pencil" size={14} />
+            <span>未保存 {draftPaths.length}</span>
+            <span class="truncate draft-name">{splitPath(selectedDraft ?? draftPaths[0]).name}</span>
+          {/snippet}
+        </SelectMenu>
+      </div>
     {/if}
   </section>
   <PaneResizer
     value={paneWidth}
-    saved={paneWidth}
+    saved={savedPaneWidth ?? paneWidth}
     label="调整文件树宽度"
-    fit={(width) => Math.min(width, Math.max(240, windowWidth - 560))}
+    fit={fitPane ?? ((width) => fitPaneWidth(width, windowWidth))}
     onResize={onResize}
     onCommit={onResizeCommit}
     reset={360}
@@ -509,6 +606,7 @@
     missingPath={missingPath}
     {line}
     lineSerial={lineTarget?.serial ?? 0}
+    lineMatch={lineTarget?.match}
     {nav}
     generation={opened.generation}
     contentVersion={store.selectedVersion}
@@ -520,6 +618,7 @@
     onRevealPath={(path) => { rememberFile(path); return store.locate(path, null); }}
     includeIgnored={store.includeIgnored}
     searchPanelOpen={searchMode !== "none"}
+    onBrowse={(mode) => void browse(mode)}
     {editRequest}
     {editReturn}
     {onEditSaved}

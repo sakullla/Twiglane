@@ -185,6 +185,33 @@ describe("目录树交互", () => {
     expect(props.onSelect).toHaveBeenCalledWith(expect.objectContaining({ path: "src/lib/components/Button.svelte" }));
   });
 
+  it("拆分目录链后，首尾、翻页和方向键跳过占位层级，组字期间不改选择", async () => {
+    const nodes = tree();
+    nodes[0].split = true;
+    const rows = flattenTree([node("first.txt", "file"), ...nodes]);
+    const props = { ...baseProps(), rows, selectedPath: "first.txt" };
+    const view = render(FileTree, { props: props as never });
+    const treeEl = screen.getByRole("tree", { name: "仓库文件" });
+    const folder = expect.objectContaining({ path: "src/lib/components" });
+    const first = expect.objectContaining({ path: "first.txt" });
+    treeEl.focus();
+    await fireEvent.keyDown(treeEl, { key: "PageDown", isComposing: true });
+    await fireEvent.click(within(treeEl).getByRole("treeitem", { name: "src" }));
+    expect(props.onSelect).not.toHaveBeenCalled();
+    await fireEvent.keyDown(treeEl, { key: "ArrowDown" });
+    expect(props.onSelect).toHaveBeenLastCalledWith(folder);
+    await fireEvent.keyDown(treeEl, { key: "PageDown", shiftKey: true });
+    expect(props.onSelect).toHaveBeenLastCalledWith(folder, "range");
+    await view.rerender({ ...props, selectedPath: "src/lib/components" } as never);
+    await fireEvent.keyDown(treeEl, { key: "PageUp" });
+    expect(props.onSelect).toHaveBeenLastCalledWith(first);
+    await view.rerender({ ...props, rows: rows.slice(1) } as never);
+    await fireEvent.keyDown(treeEl, { key: "Home" });
+    expect(props.onSelect).toHaveBeenLastCalledWith(folder);
+    await fireEvent.keyDown(treeEl, { key: "End" });
+    expect(props.onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ path: "README.md" }));
+  });
+
   it("目录行的左右键切换展开，菜单键打开上下文菜单", async () => {
     const rows = flattenTree(tree());
     const props = { ...baseProps(), rows, selectedPath: "src/lib/components" };

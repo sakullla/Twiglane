@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from "svelte";
+  import { tick, untrack } from "svelte";
+  import { CheckoutContexts, rememberScroll } from "../checkout-context";
   import { buildNestedPathTree } from "../file-tree-list";
-  import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { isImeComposing } from "../shortcut-bindings.svelte";
+  import { nextIndex, pageStride, scrollIndexIntoView, visibleRange } from "../layout";
   import { listViewPrefs, setChangesListMode, type FileListViewMode } from "../list-view-prefs.svelte";
   import { matchParts } from "../history";
   import { filterRows, groupFiles } from "../labels";
@@ -19,7 +21,7 @@
     batchTargets,
     rangeSelection,
     rowMark,
-    rowsInSelection,
+    selectionKey,
     sameSelection,
     splitPath,
     toggleSelection,
@@ -29,6 +31,7 @@
   import { toasts } from "../toasts.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
+  import FileBatchActions from "./FileBatchActions.svelte";
   import Kbd from "./Kbd.svelte";
   import LineCounts from "./LineCounts.svelte";
 
@@ -37,6 +40,7 @@
 
   type StatusFilter = "all" | "modified" | "added" | "deleted" | "renamed";
 
+  const listId = $props.id();
   const STATUS_FILTERS: readonly { id: StatusFilter; label: string }[] = [
     { id: "all", label: "全部" },
     { id: "modified", label: "修改" },
@@ -54,9 +58,8 @@
   };
 
   interface Props {
-    /** 工具行末尾的外壳动作（临时保存、更多工作区工具）：不再为它们单独占一行标题。 */
-    tools?: Snippet;
     files: FileChange[];
+    repository?: string;
     /** 调用方已按状态分组时复用同一批文件行。 */
     fileGroups?: ReturnType<typeof groupFiles>;
     /** 焦点文件：单选时就是选中文件，多选时是当前定位到的那一个。 */
@@ -171,8 +174,8 @@
   const ROW_GAP = 2;
 
   let {
-    tools,
     files,
+    repository,
     fileGroups,
     selected,
     selectedSet = [],
@@ -678,7 +681,30 @@
 
   let multi = $derived(selectedSet.length > 1);
   let allGroupRows = $derived([...groups.conflicted, ...groups.unstaged, ...groups.staged]);
-  let multiRows = $derived(multi ? rowsInSelection(allGroupRows, selectedSet) : []);
+  let selectedKeys = $derived(new Set(selectedSet.map(selectionKey)));
+  let multiRows = $derived(multi ? allGroupRows.filter((row) => selectedKeys.has(selectionKey(row))) : []);
+  let selectedMatches = $derived(filtering && multi ? matchedRows.filter((row) => selectedKeys.has(selectionKey(row))) : multiRows);
+  let outside = $derived(multiRows.length - selectedMatches.length);
+
+  /** 与方向键共用可见顺序。路径搜索、状态筛选或目录折叠时不跳往隐藏的文件。 */
+  export function navigationRows(): FileRow[] {
+    return rows;
+  }
+
+  function keepMatches() {
+    if (!onMultiSelect || selectedMatches.length === 0) return;
+    const first = selectedMatches.find(isFocus) ?? selectedMatches[0];
+    anchor = plain(first);
+    onMultiSelect(selectedMatches.map(plain), plain(first));
+    list?.focus({ preventScroll: true });
+  }
+
+  function clearFilters() {
+    statusFilter = "all";
+    onQuery("");
+    list?.focus({ preventScroll: true });
+  }
+
   let multiTargets = $derived(batchTargets(multiRows));
   let multiPaths = $derived([...new Set(multiRows.map((row) => row.path))]);
 
@@ -741,7 +767,7 @@
   }
 
   function isSelected(row: FileRow): boolean {
-    return multi ? selectedSet.some((item) => sameSelection(item, row)) : isFocus(row);
+    return multi ? selectedKeys.has(selectionKey(row)) : isFocus(row);
   }
 
   /* 单选时起点就是选中文件（含外部切换、Esc 退出多选）；多选期间定位焦点不动起点，
@@ -1008,6 +1034,33 @@
 
   // 搜索生效时仅定位首个命中文件，不改写用户保存的 collapsedDirs（由 filtering 自动临时展开）。
   let revealedQuery = "";
+  // 搜索词与选择由外壳管理，折叠和状态筛选随检出位置切换，拖放与菜单不跨仓。
+  const listContexts = new CheckoutContexts<{
+    collapsedDirs: Set<string>;
+    collapsedSections: Set<SectionSide>;
+    statusFilter: StatusFilter;
+  }>();
+  let lastRepository: string | undefined;
+  $effect.pre(() => {
+    const next = repository;
+    if (next === lastRepository) return;
+    untrack(() => {
+      if (lastRepository) listContexts.save(lastRepository, { collapsedDirs, collapsedSections, statusFilter });
+      lastRepository = next;
+      const state = next ? listContexts.restore(next) : undefined;
+      collapsedDirs = state?.collapsedDirs ?? new Set();
+      collapsedSections = state?.collapsedSections ?? new Set();
+      statusFilter = state?.statusFilter ?? "all";
+      focusedDirKey = null;
+      dirMenu = rowMenu = null;
+      statusMenuOpen = false;
+      dragState = null;
+      dropTargetSide = null;
+      anchor = null;
+      revealedQuery = "";
+    });
+  });
+
   $effect(() => {
     const needle = query.trim();
     const mode = viewMode;
@@ -1250,6 +1303,7 @@
   }
 
   function onKey(event: KeyboardEvent) {
+    if (isImeComposing(event)) return;
     if (event.target instanceof Element && event.target.closest("button")) return;
     const activeDirIndex = focusedDirKey !== null ? dirIndexOf(focusedDirKey) : -1;
     const activeDirItem = activeDirIndex >= 0 ? (items[activeDirIndex] as DirItem) : null;
@@ -1338,9 +1392,10 @@
       return;
     }
 
-    // 多选 Shift+↑/↓ 继续在可见文件行间扩展。
-    if (event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-      const move = nextIndex(current, event.key, rows.length);
+    // Shift 翻页与方向键同样只选可见文件，不把目录作为端点。
+    const page = pageStride(viewport || list?.clientHeight || 0, ROW_HEIGHT);
+    if (event.shiftKey && ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key)) {
+      const move = nextIndex(current, event.key, rows.length, page);
       if (move === null) return;
       event.preventDefault();
       const row = rows[move];
@@ -1359,7 +1414,7 @@
         document.getElementById(searchId)?.focus();
         return;
       }
-      const nextNavPos = nextIndex(navPos, event.key, navigableIndexes.length);
+      const nextNavPos = nextIndex(navPos, event.key, navigableIndexes.length, page);
       if (nextNavPos === null) return;
       event.preventDefault();
       focusNavigableItem(navigableIndexes[nextNavPos]);
@@ -1371,7 +1426,7 @@
       document.getElementById(searchId)?.focus();
       return;
     }
-    const move = nextIndex(current, event.key, rows.length);
+    const move = nextIndex(current, event.key, rows.length, page);
     if (move === null) return;
     event.preventDefault();
     const row = rows[move];
@@ -1470,7 +1525,6 @@
       onclick={() => setChangesListMode("tree")}
     ><Icon name="folder" size={14} /></button>
   </div>
-  {#if tools}<div class="workbench-pane-bar">{@render tools()}</div>{/if}
 </div>
 {#if pendingSubmodules.length > 0 && onSubmoduleUpdate}
   <div class="submodule-bar" role="region" aria-label="子模块" data-submodule-bar>
@@ -1612,57 +1666,32 @@
         <Icon name="x" size={13} />
       </button>
     </div>
-    <div class="file-batch-actions" role="group" aria-label="批量操作">
-      {#if multiTargets.stage.length > 0 && (onBatchStage || onStageAll || onBatch)}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          disabled={shownStageDisabled}
-          aria-label="批量暂存"
-          title={shownStageDisabled
-            ? BUSY_REASON
-            : multiTargets.conflicts > 0
-              ? `暂存 ${multiTargets.stage.length} 个未暂存文件（已自动排除 ${multiTargets.conflicts} 个冲突文件）`
-              : `暂存选中的 ${multiTargets.stage.length} 个未暂存文件`}
-          onclick={runBatchStage}
-        >
-          <Icon name="plus" size={12} /><span>暂存</span>
-        </button>
-      {/if}
-      {#if multiTargets.unstage.length > 0 && (onBatchUnstage || onUnstageAll || onBatch)}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          disabled={shownStageDisabled}
-          aria-label="批量取消暂存"
-          title={shownStageDisabled ? BUSY_REASON : `取消暂存选中的 ${multiTargets.unstage.length} 个已暂存文件`}
-          onclick={runBatchUnstage}
-        >
-          <Icon name="minus" size={12} /><span>取消暂存</span>
-        </button>
-      {/if}
-      {#if onBatchDiscard && multiTargets.discard.length > 0}
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm file-batch-danger"
-          disabled={shownDisabled}
-          aria-label="批量放弃修改"
-          title={shownDisabled
-            ? BUSY_REASON
-            : multiTargets.conflicts > 0
-              ? `放弃 ${multiTargets.discard.length} 个文件的修改（已自动排除 ${multiTargets.conflicts} 个冲突文件）`
-              : `放弃选中的 ${multiTargets.discard.length} 个文件的修改`}
-          onclick={() => {
-            if (canWrite()) onBatchDiscard?.(multiTargets.discard);
-          }}
-        >
-          <Icon name="undo" size={12} /><span>放弃</span>
-        </button>
-      {/if}
+    {#if outside > 0}
+      <div class="file-batch-scope">
+        <span role="status">含筛选外 {outside} 项</span>
+        {#if selectedMatches.length && onMultiSelect}
+          <button type="button" class="btn btn-sm btn-ghost" onclick={keepMatches}>仅保留匹配项</button>
+        {/if}
+        {#if matchedRows.length}
+          <button type="button" class="btn btn-sm btn-ghost" onclick={clearFilters}>清除筛选</button>
+        {/if}
+      </div>
+    {/if}
+    <FileBatchActions
+      stageCount={multiTargets.stage.length}
+      unstageCount={multiTargets.unstage.length}
+      discardCount={multiTargets.discard.length}
+      conflictCount={multiTargets.conflicts}
+      disabled={shownDisabled}
+      stageDisabled={shownStageDisabled}
+      onStage={onBatchStage || onStageAll || onBatch ? runBatchStage : undefined}
+      onUnstage={onBatchUnstage || onUnstageAll || onBatch ? runBatchUnstage : undefined}
+      onDiscard={onBatchDiscard ? () => { if (canWrite()) onBatchDiscard?.(multiTargets.discard); } : undefined}
+    >
       {#if onBatchStash && multiPaths.length > 0}
         <button
           type="button"
-          class="btn btn-ghost btn-sm"
+          class="btn btn-ghost btn-sm secondary-action"
           data-batch-stash
           disabled={shownDisabled || multiTargets.conflicts > 0}
           aria-label="仅储藏所选文件…"
@@ -1675,13 +1704,13 @@
             if (multiTargets.conflicts === 0 && canWrite()) onBatchStash?.(multiPaths);
           }}
         >
-          <Icon name="archive" size={12} /><span>仅储藏所选…</span>
+          <Icon name="archive" size={14} /><span>储藏</span>
         </button>
       {/if}
       {#if onBatchExportPatch && multiPaths.length > 0}
         <button
           type="button"
-          class="btn btn-ghost btn-sm"
+          class="btn btn-ghost btn-sm secondary-action"
           data-batch-export-patch
           disabled={shownDisabled}
           aria-label="导出所选文件为补丁"
@@ -1690,19 +1719,19 @@
             if (canWrite()) onBatchExportPatch?.(multiPaths);
           }}
         >
-          <Icon name="download" size={12} /><span>导出补丁</span>
+          <Icon name="download" size={14} /><span>补丁</span>
         </button>
       {/if}
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="btn btn-ghost btn-sm secondary-action"
         aria-label="复制已选路径"
         title={`复制 ${multiPaths.length} 个文件路径`}
         onclick={runBatchCopyPaths}
       >
-        <Icon name="copy" size={12} /><span>复制路径</span>
+        <Icon name="copy" size={14} /><span>复制路径</span>
       </button>
-    </div>
+    </FileBatchActions>
   </div>
 {/if}
 {#if dragState}
@@ -1730,6 +1759,7 @@
 {/if}
 <div
   class="file-list"
+  use:rememberScroll={repository ? repository + ":changes-list" : null}
   role="listbox"
   aria-label="改动文件"
   aria-multiselectable={onMultiSelect ? "true" : undefined}
@@ -1781,6 +1811,13 @@
       {#each visible as item, index (itemKey(item))}
         {@const top = (range.start + index) * ROW_HEIGHT}
         {#if item.kind === "header"}
+          {@const shownCount = item.side === "unstaged" ? unstagedShown.length : item.side === "staged" ? stagedShown.length : conflictedShown.length}
+          {@const hiddenCount = item.count - shownCount}
+          {@const descriptionId = filtering ? `${listId}-group-${item.side}` : undefined}
+          {@const action = item.side === "unstaged" ? "暂存" : "取消暂存"}
+          {@const description = hiddenCount > 0
+            ? `${action}整组 ${item.count} 个文件，含筛选外 ${hiddenCount} 个`
+            : `${action}匹配的 ${item.count} 个文件`}
           <!-- 分区之间一条细线：冲突/未暂存/已暂存三段在同一个列表里滚动，靠线而不是靠更多留白分区。
                第一条上面就是搜索框，不画线。 -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1809,18 +1846,22 @@
               <span class="count" class:danger={item.side === "conflicted"}>{item.count}</span>
             </button>
             <span class="spacer"></span>
+            {#if descriptionId && item.side !== "conflicted"}
+              <span class="sr-only" id={descriptionId}>{description}</span>
+            {/if}
             {#if item.side === "unstaged" && onStageAll && item.paths.length > 0}
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
                 disabled={shownStageDisabled}
                 aria-label="全部暂存"
-                title={shownStageDisabled ? BUSY_REASON : "暂存列表中所有未暂存文件（冲突文件除外）"}
+                aria-describedby={descriptionId}
+                title={shownStageDisabled ? BUSY_REASON : filtering ? description : "暂存列表中所有未暂存文件（冲突文件除外）"}
                 onclick={() => {
                   if (canStage()) onStageAll?.(item.paths);
                 }}
               >
-                <Icon name="plus" size={13} /><span class="file-group-action">全部暂存</span>
+                <Icon name="plus" size={13} /><span class="file-group-action">{hiddenCount > 0 ? `暂存整组 · ${item.count}` : filtering ? `暂存 ${item.count} 个` : "全部暂存"}</span>
               </button>
             {:else if item.side === "staged" && onUnstageAll && item.paths.length > 0}
               <button
@@ -1828,12 +1869,13 @@
                 class="btn btn-ghost btn-sm"
                 disabled={shownStageDisabled}
                 aria-label="全部取消暂存"
-                title={shownStageDisabled ? BUSY_REASON : "把列表中所有已暂存文件移回未暂存"}
+                aria-describedby={descriptionId}
+                title={shownStageDisabled ? BUSY_REASON : filtering ? description : "把列表中所有已暂存文件移回未暂存"}
                 onclick={() => {
                   if (canStage()) onUnstageAll?.(item.paths);
                 }}
               >
-                <Icon name="minus" size={13} /><span class="file-group-action">全部取消暂存</span>
+                <Icon name="minus" size={13} /><span class="file-group-action">{hiddenCount > 0 ? `整组取消 · ${item.count}` : filtering ? `取消暂存 ${item.count} 个` : "全部取消暂存"}</span>
               </button>
             {/if}
           </div>
@@ -2336,10 +2378,12 @@
   }
 
   .file-batch-bar {
+    container: file-selection / inline-size;
     display: flex;
+    flex: none;
     flex-direction: column;
-    gap: var(--space-4);
-    padding: var(--space-6) var(--space-12);
+    gap: var(--space-2);
+    padding: var(--space-4) var(--space-8);
     background: var(--accent-softer);
     border-bottom: 1px solid var(--border);
     font-size: var(--text-xs);
@@ -2363,27 +2407,27 @@
     white-space: nowrap;
   }
 
-  .file-batch-actions {
+  .file-batch-scope {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: var(--space-4);
+    gap: var(--space-2);
+    color: var(--warning-text);
   }
 
-  .file-batch-actions .btn {
-    height: var(--control-height-xs);
-    padding: 0 var(--space-6);
+  .file-batch-scope span {
+    margin-right: auto;
+  }
+
+  .file-batch-scope .btn {
+    padding-inline: var(--space-4);
     font-size: var(--text-xs);
-    gap: var(--space-4);
+    color: var(--accent-text);
+    height: var(--control-h-24);
   }
 
-  .file-batch-danger {
-    color: var(--danger-text);
-  }
-
-  .file-batch-danger:hover:not(:disabled) {
-    background: var(--danger-soft);
-    color: var(--danger-text);
+  @container file-selection (max-width: 230px) {
+    .file-batch-keys { display: none; }
   }
 
   .file-group-toggle {

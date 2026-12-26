@@ -240,6 +240,73 @@ describe("主机增删改与密码", () => {
     );
   });
 
+  it("输入主机后取消或关闭时继续编辑，非法端口不会截断成另一端口提交", async () => {
+    mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
+    await openSettings();
+    await fireEvent.click(await sshSection().findByRole("button", { name: "编辑" }));
+    const port = sshSection().getByLabelText("端口");
+    await fireEvent.input(port, { target: { value: "22x" } });
+    await fireEvent.click(sshSection().getByRole("button", { name: "保存主机" }));
+    expect(mocks.saveRemoteSshTarget).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(port);
+    await fireEvent.click(sshSection().getByRole("button", { name: "取消" }));
+    const dialog = await screen.findByRole("dialog", { name: "主机设置还有未保存的修改" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑" }));
+    expect((port as HTMLInputElement).value).toBe("22x");
+    await fireEvent.keyDown(document, { key: "Escape" });
+    await fireEvent.click(await screen.findByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    expect(mocks.saveRemoteSshTarget).not.toHaveBeenCalled();
+  });
+
+  it("删除列出主机与钥匙串影响，取消不会写入，确认只操作所选记录", async () => {
+    mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [{ ...host, hasPassword: true }] });
+    await openSettings();
+    const remove = await sshSection().findByRole("button", { name: "删除" });
+    await fireEvent.click(remove);
+    let dialog = await screen.findByRole("dialog", { name: "删除主机" });
+    expect(dialog.textContent).toContain(host.host);
+    expect(dialog.textContent).toContain("钥匙串");
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(mocks.deleteRemoteSshTarget).not.toHaveBeenCalled();
+    await fireEvent.click(remove);
+    dialog = await screen.findByRole("dialog", { name: "删除主机" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "删除主机" }));
+    await waitFor(() => expect(mocks.deleteRemoteSshTarget).toHaveBeenCalledWith(host.id));
+    expect(mocks.deleteRemoteSshTarget).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-ssh-target]")).toBeNull();
+  });
+
+  it("保存中的主机不能重复提交或丢掉结果，密码失败可单独重试", async () => {
+    mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [] });
+    const save = deferred<typeof host>();
+    mocks.saveRemoteSshTarget.mockReturnValueOnce(save.promise);
+    mocks.setRemoteSshPassword.mockRejectedValueOnce(new Error("保存出错"));
+    await openSettings();
+    await fireEvent.click(await sshSection().findByRole("button", { name: "添加主机" }));
+    for (const [name, value] of [["显示名", host.displayName], ["主机", host.host], ["用户名", host.user]]) {
+      await fireEvent.input(sshSection().getByLabelText(name), { target: { value } });
+    }
+    await fireEvent.click(sshSection().getByRole("button", { name: "认证方式" }));
+    await fireEvent.click(await screen.findByRole("option", { name: "密码" }));
+    await fireEvent.input(sshSection().getByLabelText("SSH 密码"), { target: { value: "test-only-value" } });
+    expect(sshSection().queryByRole("button", { name: "保存密码" })).toBeNull();
+    const button = sshSection().getByRole("button", { name: "保存主机" });
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+    await fireEvent.keyDown(document, { key: "Escape" });
+    expect(mocks.saveRemoteSshTarget).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
+    const input = mocks.saveRemoteSshTarget.mock.calls[0][0];
+    save.resolve({ ...host, ...input });
+    await waitFor(() => expect(document.querySelector("[data-ssh-message]")?.textContent).toContain("主机已保存"));
+    await fireEvent.click(sshSection().getByRole("button", { name: "保存密码" }));
+    await waitFor(() => expect(mocks.setRemoteSshPassword).toHaveBeenCalledTimes(2));
+    expect(mocks.saveRemoteSshTarget).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain("test-only-value");
+  });
+
   it("逐台启停走同一条保存命令", async () => {
     mocks.remoteSshSettings.mockResolvedValue({ enabled: true, targets: [host] });
     await openSettings();

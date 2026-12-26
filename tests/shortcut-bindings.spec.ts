@@ -298,7 +298,7 @@ describe("shortcut-bindings 单一事实源（R7）", () => {
       expect(shortcutCommand(item.event), item.expected).toBe(item.commandId);
     }
 
-    // 单独按下 ?（无 Mod/Alt）仍被保留拦截；非 Shift 的 Alt+Digit 仍不触发兜底
+    // 单独按下 ?（无 Mod/Alt）仍被保留拦截；未绑定的 Alt+数字不会触发其他命令
     expect(keyEventToBinding({ key: "?", code: "Slash", shiftKey: true })).toMatchObject({
       ok: false,
       code: "reserved_help",
@@ -368,6 +368,19 @@ describe("shortcut-bindings 单一事实源（R7）", () => {
 });
 
 describe("默认快捷键补齐（T13 / R18）", () => {
+  it("工作台新增默认键优先保留已有设置，Option 加数字产生的符号按物理键生效", () => {
+    const custom = { "view.refresh": "Mod+0", "view.history": "Mod+Shift+T", "view.tags": "Mod+Shift+M" };
+    expect(loadShortcutOverrides(custom)).toEqual({
+      ...custom, "workbench.overview": null, "workbench.reopen": null, "view.focus": null,
+    });
+    const event = { key: "™", code: "Digit2", altKey: true };
+    expect(keyEventToBinding(event)).toEqual({ ok: true, binding: "Alt+2" });
+    expect(setShortcutBinding("workbench.tabs", "Alt+2").ok).toBe(true);
+    expect(matchShortcutCommand(event)).toBe("workbench.tabs");
+    expect(matchShortcutCommand({ ...event, isComposing: true })).toBeNull();
+    expect(matchShortcutCommand({ ...event, target: document.createElement("input") })).toBeNull();
+  });
+
   afterEach(() => {
     resetAllShortcutBindings();
   });

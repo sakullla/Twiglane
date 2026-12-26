@@ -2,6 +2,7 @@
   import { onMount, tick, untrack, type Snippet } from "svelte";
   import { isContextKey, pointFor } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
+  import { placePopover } from "../popover";
 
   /**
    * 标题栏可搜索弹层的共用外壳：定位、搜索框、方向键、点外面关闭、Esc 与焦点返回。
@@ -13,6 +14,8 @@
    * 也不用自身的入场动画参与几何计算，避免「先摆放、动画结束后再跳回去」。
    */
   interface Props {
+    /** 嵌套选择器覆盖父菜单内容，避免在两层带滤镜的容器中重复偏移。 */
+    contained?: boolean;
     /** 触发按钮：定位基准，也是关闭后焦点回去的地方。 */
     anchor: HTMLElement;
     label: string;
@@ -41,6 +44,7 @@
   }
 
   let {
+    contained = false,
     anchor,
     label,
     placeholder,
@@ -60,8 +64,6 @@
     foot,
   }: Props = $props();
 
-  const MARGIN = 8;
-  const GAP = 6;
   const MAX_HEIGHT = untrack(() => maxHeight);
   const listId = `popover-${Math.random().toString(36).slice(2, 9)}`;
   /** 触发按钮在打开期间不会换人；先抓成普通常量，卸载后异步续体不再读父组件的响应式 prop。 */
@@ -87,18 +89,13 @@
    * 方向在首次显示前就定下来，之后内容增减只改高度，贴着触发按钮的那条边不动。
    */
   function measure() {
+    if (contained) return;
     const rect = anchorEl.getBoundingClientRect();
-    const fit = Math.min(matchAnchor ? Math.max(width, rect.width) : width, window.innerWidth - MARGIN * 2);
-    const left = Math.max(MARGIN, Math.min(rect.left, window.innerWidth - fit - MARGIN));
-    const below = window.innerHeight - rect.bottom - GAP - MARGIN;
-    const above = rect.top - GAP - MARGIN;
-    // 弹窗里的下拉：带变换的祖先会成为 fixed 的包含块，坐标要扣掉它的原点，否则整体偏移。
-    const origin = containingOrigin();
-    if (below < 280 && above > below) {
-      place = { top: null, bottom: window.innerHeight - rect.top + GAP - origin.bottom, left: left - origin.left, width: fit, maxHeight: Math.min(MAX_HEIGHT, above) };
-      return;
-    }
-    place = { top: rect.bottom + GAP - origin.top, bottom: null, left: left - origin.left, width: fit, maxHeight: Math.min(MAX_HEIGHT, below) };
+    place = placePopover(rect, window, {
+      width: matchAnchor ? Math.max(width, rect.width) : width,
+      maxHeight: MAX_HEIGHT,
+      origin: containingOrigin(),
+    });
   }
 
   /**
@@ -159,6 +156,14 @@
     return searchable ? search : listEl;
   }
 
+  // 列表可能仍停在上一个条件的底部。等待调用方更新 active 后再显示当前结果。
+  let previousQuery = untrack(() => query);
+  $effect(() => {
+    if (!searchable || previousQuery === query) return;
+    previousQuery = query;
+    reveal();
+  });
+
   function reveal() {
     void tick().then(() => {
       listEl?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView?.({ block: "nearest" });
@@ -166,7 +171,10 @@
   }
 
   function tabbable(): HTMLElement[] {
-    return [...(root?.querySelectorAll<HTMLElement>('input, button:not(:disabled):not([tabindex="-1"])') ?? [])];
+    const controls = root?.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled):not([tabindex="-1"])');
+    const items = [...(controls ?? [])].filter((item) => item.closest(".popover") === root && !item.closest("[hidden], [inert]"));
+    if (!searchable && listEl) items.unshift(listEl);
+    return items;
   }
 
   function cycleFocus(step: 1 | -1) {
@@ -195,7 +203,8 @@
 
   function onKey(event: KeyboardEvent) {
     // 输入法选词时的方向键和回车属于输入法。
-    if (event.isComposing) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.target instanceof Element && event.target.closest(".popover") !== root) return;
     // 在弹层内就把 Esc 消费掉：有搜索词时先清空关键词，空着再按才收起弹层，也不让外层 modal 跟着关闭。
     if (event.key === "Escape") {
       event.preventDefault();
@@ -210,7 +219,7 @@
     }
     if (event.key === "Tab") {
       event.preventDefault();
-      if (!foot) close(true);
+      if (!foot && tabbable().length <= 1) close(true);
       else cycleFocus(event.shiftKey ? -1 : 1);
       return;
     }
@@ -261,6 +270,7 @@
 
   /** 点弹层里的条目或空白处时焦点留在搜索框，否则方向键就失效了。 */
   function keepFocus(event: MouseEvent) {
+    if (event.target instanceof Element && event.target.closest(".popover") !== root) return;
     if (event.target !== search) event.preventDefault();
   }
 
@@ -276,8 +286,8 @@
       close(false);
     };
     const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
-      if (document.querySelector(".context-menu")) return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      if (root?.querySelector(".popover") || document.querySelector(".context-menu")) return;
       event.preventDefault();
       if (searchable && query.length > 0) {
         query = "";
@@ -318,11 +328,12 @@
 
 <div
   class="popover"
+  class:popover-page={contained}
   role="dialog"
   aria-label={label}
   tabindex="-1"
   data-side={place.top !== null ? "down" : "up"}
-  style={placeStyle}
+  style={contained ? undefined : placeStyle}
   bind:this={root}
   onkeydown={onKey}
   onmousedown={keepFocus}

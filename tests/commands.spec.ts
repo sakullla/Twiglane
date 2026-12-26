@@ -37,6 +37,83 @@ function state(overrides: Partial<CommandState> = {}): CommandState {
   };
 }
 
+describe("前台工作台命令范围", () => {
+  it("总览、已打开标签和恢复命令根据架构、前台及写锁决定可用性", () => {
+    expect(paletteItems(state()).some((item) => item.id.startsWith("workbench."))).toBe(false);
+    const workbench = { tabs: 3, closed: 1, canReturn: true };
+    const items = paletteItems(state({ workbench, surface: "overview", hasRepo: false }));
+    expect(items.find((item) => item.id === "workbench.overview")).toMatchObject({ enabled: true, title: "返回当前仓库" });
+    for (const id of ["workbench.overview", "workbench.tabs", "workbench.reopen"]) {
+      const command = commandById(id)!;
+      expect(commandAvailable(command, state({ workbench }))).toBe(true);
+      expect(commandReason(command, state({ workbench, switchingBlocked: true, writing: true }))).toContain("正在写入");
+    }
+    const empty = state({ workbench: { tabs: 1, closed: 0, canReturn: false }, surface: "overview", hasRepo: false });
+    expect(paletteItems(empty).find((item) => item.id === "workbench.overview")?.title).toBe("返回起始页");
+    expect(commandReason(commandById("workbench.reopen")!, empty)).toContain("没有最近关闭");
+    expect(commandReason(commandById("workbench.tabs")!, empty)).toContain("多个仓库");
+  });
+
+  it.each(["terminal", "activity"] as const)("最大化 %s 后查找只针对前台，后台文件和直接写入不可用", (surface) => {
+    const panel = state({ surface, hasRepo: true, surfaceSearchable: true });
+    for (const id of ["commit.local", "stage.all", "sync.push", "file.next", "view.focus"]) {
+      const command = commandById(id)!;
+      expect(commandAvailable(command, panel)).toBe(false);
+      expect(commandReason(command, panel)).toContain("还原");
+    }
+    expect(commandAvailable(commandById("view.find")!, panel)).toBe(true);
+    expect(commandAvailable(commandById("view.history")!, panel)).toBe(true);
+  });
+
+  it("只有支持阅读的活动视图能专注，提交区暂时隐藏时不能直接提交", () => {
+    const toggle = commandById("view.focus")!;
+    const active = state({ canFocusReading: true, focusedReading: true, stagedCount: 1, draft: "摘要" });
+    expect(commandAvailable(toggle, active)).toBe(true);
+    expect(commandAvailable(toggle, state())).toBe(false);
+    expect(commandAvailable(toggle, { ...active, surface: "overview" })).toBe(false);
+    expect(commandAvailable(toggle, { ...active, surface: "stash" })).toBe(false);
+    expect(shortcutCommand({ key: "M", metaKey: true, shiftKey: true })).toBe("view.focus");
+    for (const id of ["commit.local", "commit.push"]) {
+      expect(commandAvailable(commandById(id)!, active)).toBe(false);
+      expect(commandReason(commandById(id)!, active)).toContain("专注阅读");
+      expect(commandAvailable(commandById(id)!, { ...active, focusedReading: false })).toBe(true);
+    }
+  });
+
+  it("总览刷新只读本机数据，预览批量操作时禁用刷新和列表搜索", () => {
+    const list = state({ hasRepo: false, surface: "overview", surfaceSearchable: true });
+    expect(commandAvailable(commandById("view.refresh")!, list)).toBe(true);
+    expect(commandAvailable(commandById("rail.toggle")!, list)).toBe(false);
+    expect(commandAvailable(commandById("terminal.toggle")!, list)).toBe(false);
+    expect(paletteItems(list).find((item) => item.id === "view.refresh")?.title).toBe("刷新本机仓库");
+    const preview = { ...list, refreshBlocked: "返回列表后再刷新", surfaceSearchable: false };
+    expect(commandAvailable(commandById("view.find")!, preview)).toBe(false);
+    expect(commandReason(commandById("view.refresh")!, preview)).toBe("返回列表后再刷新");
+  });
+
+  it("储藏预览允许自身的导航，不能把隐藏的文件和草稿作为写入目标", () => {
+    const active = state({
+      surface: "stash", stagedCount: 2, draft: "草稿", stageTargets: ["src/a.ts"],
+      fileNav: { prevReason: "第一项", nextReason: null },
+      hunkNav: { prevReason: null, nextReason: null },
+    });
+    for (const id of ["stage.all", "unstage.all", "commit.local", "commit.push", "file.reveal", "file.back", "task.scope"]) {
+      expect(commandAvailable(commandById(id)!, active), id).toBe(false);
+    }
+    for (const id of ["view.changes", "view.find", "file.next", "diff.hunk.next"]) {
+      expect(commandAvailable(commandById(id)!, active), id).toBe(true);
+    }
+  });
+
+  it("远端结果尚未核对时保留只读视图和切换仓库，暂停直接写入", () => {
+    const active = state({ isRemoteRepo: true, stagedCount: 1, draft: "内容", remoteWriteBlocker: "请先核对" });
+    for (const id of ["commit.local", "sync.pull", "stage.all", "branch.previous"]) {
+      expect(commandReason(commandById(id)!, active)).toBe("请先核对");
+    }
+    expect(commandAvailable(commandById("view.history")!, active)).toBe(true);
+  });
+});
+
 describe("视图命令", () => {
   it("视图顺序、面板标题与数字快捷键一致", () => {
     const views = paletteItems(state()).filter((item) => item.group === "视图").slice(0, 5);
@@ -428,6 +505,16 @@ describe("文件导航命令", () => {
     expect(item).toMatchObject({ group: "任务", title: "操作记录…", enabled: true });
     expect(item?.keywords).toContain("reflog");
     expect(item?.keywords).toContain("恢复");
+  });
+
+  it("未合并的索引阻止提交和提交并推送，即使草稿完整且允许空提交", () => {
+    for (const id of ["commit.local", "commit.push"]) {
+      const cmd = commandById(id)!;
+      const unresolved = state({ hasConflicts: true, stagedCount: 2, draft: "fix: a", allowEmptyCommit: true });
+      expect(commandAvailable(cmd, unresolved)).toBe(false);
+      expect(commandReason(cmd, unresolved)).toContain("先解决文件冲突");
+      expect(commandAvailable(cmd, { ...unresolved, hasConflicts: false })).toBe(true);
+    }
   });
 
   it("支持 --allow-empty 下的提交可用性判定与原因区分", () => {

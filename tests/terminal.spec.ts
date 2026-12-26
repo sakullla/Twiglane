@@ -934,6 +934,109 @@ describe("终端面板", () => {
     expect(mocks.api.terminalAttach.mock.calls.filter(([id]) => id === "s1")).toHaveLength(2);
   });
 
+  it("总览暂时遮住抽屉后进入其他仓库，只查找已有会话，不启动新 shell", async () => {
+    const { view } = await renderPanel();
+    await waitForTerminal();
+    await view.rerender({ open: false, expanded: true });
+    await view.rerender({ path: otherRepo, open: true, expanded: true });
+    await screen.findByRole("button", { name: /在此仓库新建终端/ });
+    expect(mocks.api.terminalList).toHaveBeenCalledWith(otherRepo);
+    expect(mocks.api.terminalCreate).toHaveBeenCalledTimes(1);
+    // 面板已展开但此仓库为空，明确插入路径时才打开首个终端。
+    const panel = view.component as unknown as { insertPaths: (paths: string[]) => Promise<boolean> };
+    expect(await panel.insertPaths(["README.md"])).toBe(true);
+    expect(mocks.api.terminalCreate).toHaveBeenLastCalledWith(otherRepo, null);
+    expect(xtermMock.instances.at(-1)?.pasted).toEqual(["README.md "]);
+  });
+
+  it("启动期间离开仓库，不把迟到的会话数量算给新仓库，也不弹出旧的类型菜单", async () => {
+    const counts = vi.fn();
+    const view = render(TerminalPanel, { props: {
+      path: repoPath, open: true, theme: "dark", onClose: vi.fn(), onCountChange: counts,
+    } });
+    await waitForTerminal();
+    let finish!: (snapshot: TerminalSnapshot) => void;
+    let show!: (profiles: unknown[]) => void;
+    mocks.api.terminalCreate.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    mocks.api.terminalProfiles.mockReturnValueOnce(new Promise((resolve) => (show = resolve)));
+    await fireEvent.click(document.querySelector("[data-terminal-new]")!);
+    await fireEvent.click(document.querySelector("[data-terminal-profiles]")!);
+    await view.rerender({ path: otherRepo });
+    await screen.findByRole("button", { name: /在此仓库新建终端/ });
+    show([]);
+    finish(snapshot({ sessionId: "other-terminal" }));
+    await waitFor(() => expect(counts).toHaveBeenCalledWith(2, repoPath));
+    expect(counts).not.toHaveBeenCalledWith(2, otherRepo);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(tabs()).toHaveLength(0);
+  });
+
+  it("关闭包含两个窗格的标签先确认，取消保持完整，再次确认只关闭原会话", async () => {
+    const { onClose } = await renderPanel();
+    await waitForTerminal();
+    await fireEvent.click(document.querySelector("[data-terminal-split]")!);
+    await waitForTerminal(1);
+    const close = tabs()[0].querySelector(".terminal-tab-close")!;
+    await fireEvent.click(close);
+    const prompt = await screen.findByRole("dialog", { name: "关闭多个终端" });
+    const cancel = within(prompt).getByRole("button", { name: "取消" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    await fireEvent.click(cancel);
+    expect(mocks.api.terminalClose).not.toHaveBeenCalled();
+    await fireEvent.click(close);
+    await fireEvent.click(await screen.findByRole("button", { name: "结束 2 个终端" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(mocks.api.terminalClose.mock.calls.map(([id]) => id)).toEqual(["s1", "s2"]);
+  });
+
+  it("终端查找与重命名尊重输入法，切换仓库清空筛选词和旧计数", async () => {
+    const { view } = await renderPanel();
+    await waitForTerminal();
+    await fireEvent.keyDown(tabs()[0], { key: "F2" });
+    const name = screen.getByLabelText("标签页名称");
+    await fireEvent.input(name, { target: { value: "开发" } });
+    await fireEvent.keyDown(name, { key: "Enter", isComposing: true });
+    expect(screen.getByLabelText("标签页名称")).toBe(name);
+    await fireEvent.keyDown(name, { key: "Enter" });
+    expect(tabs()[0].textContent).toContain("开发");
+    await fireEvent.click(screen.getByRole("button", { name: "查找终端输出" }));
+    const input = document.querySelector("[data-terminal-find]")!;
+    await fireEvent.input(input, { target: { value: "error" } });
+    await fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(input.isConnected).toBe(true);
+    await view.rerender({ path: otherRepo });
+    await screen.findByRole("button", { name: /在此仓库新建终端/ });
+    expect(document.querySelector("[data-terminal-find]")).toBeNull();
+    await view.rerender({ path: repoPath });
+    await waitForTerminal(1);
+    await fireEvent.click(screen.getByRole("button", { name: "查找终端输出" }));
+    expect(document.querySelector<HTMLInputElement>("[data-terminal-find]")!.value).toBe("");
+  });
+
+  it("拖动取消或失去指针捕获时还原原始高度，键盘可按上下限调整", async () => {
+    localStorage.setItem("twiglane.terminal.height", "203");
+    try {
+      await renderPanel();
+      await waitForTerminal();
+      const handle = screen.getByRole("separator", { name: "调整终端高度" });
+      expect(handle.getAttribute("aria-valuenow")).toBe("203");
+      await fireEvent.pointerDown(handle, { button: 0, clientY: 540, pointerId: 1 });
+      await fireEvent.pointerMove(handle, { clientY: 500, pointerId: 1 });
+      expect(handle.getAttribute("aria-valuenow")).toBe("243");
+      await fireEvent.pointerCancel(handle, { pointerId: 1 });
+      expect(handle.getAttribute("aria-valuenow")).toBe("203");
+      expect(localStorage.getItem("twiglane.terminal.height")).toBe("203");
+      await fireEvent.keyDown(handle, { key: "End" });
+      expect(handle.getAttribute("aria-valuenow")).toBe(handle.getAttribute("aria-valuemax"));
+      await fireEvent.keyDown(handle, { key: "Home" });
+      expect(handle.getAttribute("aria-valuenow")).toBe("140");
+      await fireEvent.keyDown(handle, { key: "ArrowUp", shiftKey: true });
+      expect(handle.getAttribute("aria-valuenow")).toBe("188");
+    } finally {
+      localStorage.removeItem("twiglane.terminal.height");
+    }
+  });
+
   it("右键菜单：无选区时复制不可用并说明原因，新建终端走同一入口", async () => {
     await renderPanel();
     await waitForTerminal();
@@ -1110,11 +1213,11 @@ describe("终端面板", () => {
       // 连续 pointermove 拖动分隔条：高度实时上报，但不重建 ResizeObserver / window.resize 监听
       const resizer = document.querySelector<HTMLElement>(".terminal-resizer")!;
       await fireEvent.pointerDown(resizer, { button: 0, clientY: 500, pointerId: 1 });
-      await fireEvent.pointerMove(resizer, { clientY: 250, pointerId: 1 });
+      await fireEvent.pointerMove(resizer, { clientY: 470, pointerId: 1 });
       await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(250));
-      await fireEvent.pointerMove(resizer, { clientY: 220, pointerId: 1 });
+      await fireEvent.pointerMove(resizer, { clientY: 440, pointerId: 1 });
       await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(280));
-      await fireEvent.pointerMove(resizer, { clientY: 190, pointerId: 1 });
+      await fireEvent.pointerMove(resizer, { clientY: 410, pointerId: 1 });
       await waitFor(() => expect(onHeightChange).toHaveBeenLastCalledWith(310));
       await fireEvent.pointerUp(resizer, { pointerId: 1 });
 

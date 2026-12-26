@@ -98,6 +98,143 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
+describe("分支创建与工作区表单", () => {
+  async function createForm(base = "", label = "") {
+    const handlers = { onClose: vi.fn(), onNotice: vi.fn(), onFailure: vi.fn() };
+    const view = render(BranchDialog, {
+      props: {
+        ...handlers,
+        opened,
+        disabled: false,
+        onBusy: vi.fn(),
+        onSnapshot: vi.fn(),
+        nextId: () => 7,
+        startCreating: true,
+        startInWorktree: true,
+        startBase: base,
+        startBaseLabel: label,
+      },
+    });
+    const newMode = screen.getByRole("radio", { name: "新建分支" }) as HTMLButtonElement;
+    await waitFor(() => expect(newMode.disabled).toBe(false));
+    const form = document.querySelector<HTMLFormElement>("[data-branch-create]")!;
+    const dir = screen.getByLabelText("工作区位置") as HTMLInputElement;
+    const name = screen.getByLabelText("新建分支") as HTMLInputElement;
+    const submit = screen.getByRole("button", { name: "创建并打开工作区" }) as HTMLButtonElement;
+    return { ...handlers, view, newMode, form, dir, name, submit };
+  }
+
+  it("从标签开始，方向键切到已有分支只选本地分支，关闭工作区仍用原始标签", async () => {
+    const oid = "b".repeat(40);
+    const { newMode, dir, name, form } = await createForm(oid, "标签 v2.1");
+    await fireEvent.input(name, { target: { value: "feature/备选" } });
+    await fireEvent.keyDown(newMode, { key: "ArrowRight" });
+    const existing = screen.getByRole("radio", { name: "检出已有分支" });
+    expect(document.activeElement).toBe(existing);
+    expect(existing.tabIndex).toBe(0);
+    expect(newMode.tabIndex).toBe(-1);
+    expect(screen.getByRole("button", { name: "要检出的已有本地分支" }).dataset.value).toBe("main");
+    expect(dir.value).toBe("/repo-main");
+    await fireEvent.keyDown(existing, { key: "End" });
+    const trigger = screen.getByRole("button", { name: "游离提交的目标" });
+    expect(trigger.dataset.value).toBe(oid);
+    expect(dir.value).toBe("/repo-v2.1");
+    await fireEvent.click(trigger);
+    await fireEvent.input(screen.getByRole("combobox"), { target: { value: "deadbeef" } });
+    await fireEvent.click(screen.getByRole("option", { name: /deadbeef/ }));
+    expect(dir.value).toBe("/repo-deadbeef");
+    await fireEvent.click(existing);
+    expect(dir.value).toBe("/repo-main");
+    await fireEvent.click(screen.getByRole("radio", { name: "游离提交" }));
+    expect(dir.value).toBe("/repo-deadbeef");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "放到新工作区" }));
+    expect(screen.getByRole("button", { name: "新分支的起点" }).dataset.value).toBe(oid);
+    expect((screen.getByLabelText("新建分支") as HTMLInputElement).value).toBe("feature/备选");
+    await fireEvent.submit(form);
+    expect(api.createBranchFrom).toHaveBeenCalledWith("/repo", "feature/备选", oid, true, 4, 7);
+    expect(api.createWorktree).not.toHaveBeenCalled();
+  });
+
+  it("工作区的自定义路径不随模式切换丢失，重置时用正在检出的分支", async () => {
+    const { dir, name } = await createForm();
+    await fireEvent.input(name, { target: { value: "topic" } });
+    await fireEvent.input(dir, { target: { value: "/custom/folder" } });
+    await fireEvent.click(screen.getByRole("radio", { name: "检出已有分支" }));
+    expect(dir.value).toBe("/custom/folder");
+    await fireEvent.click(screen.getByRole("button", { name: "放回仓库旁边" }));
+    expect(dir.value).toBe("/repo-main");
+    expect(document.activeElement).toBe(dir);
+    await fireEvent.click(screen.getByRole("button", { name: "要检出的已有本地分支" }));
+    await fireEvent.input(screen.getByRole("combobox"), { target: { value: "feature/ui" } });
+    expect(screen.getByText("当前工作区")).toBeTruthy();
+  });
+
+  it("没有空闲分支或正在选择父目录时，直接提交表单也不会写入", async () => {
+    api.branchState.mockResolvedValueOnce({ ...state, branches: state.branches.filter((branch) => branch.name !== "main") });
+    const { form, newMode, submit, dir, name } = await createForm();
+    await fireEvent.input(name, { target: { value: "topic" } });
+    await fireEvent.click(screen.getByRole("radio", { name: "检出已有分支" }));
+    expect(submit.disabled).toBe(true);
+    expect(submit.title).toContain("没有空闲");
+    await fireEvent.submit(form);
+    await fireEvent.click(newMode);
+    let picked!: (value: string) => void;
+    pickDirectory.mockReturnValueOnce(new Promise((resolve) => { picked = resolve; }));
+    await fireEvent.click(screen.getByRole("button", { name: /选择目录/ }));
+    expect(submit.title).toContain("正在选择");
+    await fireEvent.submit(form);
+    expect(api.createWorktree).not.toHaveBeenCalled();
+    expect(dir.value).toBe("/repo-topic");
+    await fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await fireEvent.click(screen.getByRole("button", { name: "新建分支" }));
+    await fireEvent.click(screen.getByRole("checkbox", { name: "放到新工作区" }));
+    picked("/wrong");
+    await tick();
+    expect((screen.getByLabelText("工作区位置") as HTMLInputElement).value).toBe("/repo-worktree");
+  });
+
+  it("重名和非法名称在输入框附近解释，输入法选词与表单提交均不能绕过检查", async () => {
+    const { form, name, submit, onClose } = await createForm();
+    for (const value of ["main", "feat/..bad", "bug/.hidden", "HEAD", "invalid name", "topic.lock/ok"]) {
+      await fireEvent.input(name, { target: { value } });
+      expect(name.getAttribute("aria-invalid")).toBe("true");
+      expect(submit.disabled).toBe(true);
+      expect(document.getElementById(name.getAttribute("aria-describedby")!)?.textContent).toContain(submit.title);
+      await fireEvent.submit(form);
+    }
+    await fireEvent.input(name, { target: { value: "origin/main" } });
+    expect(submit.disabled).toBe(false);
+    await fireEvent.compositionStart(name);
+    await fireEvent.keyDown(name, { key: "Escape", isComposing: true });
+    await fireEvent.submit(form);
+    await fireEvent.compositionEnd(name);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(submit.disabled).toBe(false);
+    expect(api.createWorktree).not.toHaveBeenCalled();
+    await fireEvent.keyDown(submit, { key: "Escape" });
+    expect(form.isConnected).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("重命名和新建执行相同的名称校验，输入法回车不提交", async () => {
+    setup();
+    await waitFor(() => expect(document.querySelectorAll(".branch-row").length).toBe(2));
+    await fireEvent.contextMenu(rowOf("main"));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "重命名…" }));
+    const input = screen.getByLabelText(/重命名本地分支/);
+    for (const value of ["feature/ui", "a//bad"]) {
+      await fireEvent.input(input, { target: { value } });
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      await fireEvent.keyDown(input, { key: "Enter" });
+    }
+    await fireEvent.input(input, { target: { value: "valid" } });
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(api.renameBranch).not.toHaveBeenCalled();
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.renameBranch).toHaveBeenCalledWith("/repo", "main", "valid", 4, 7);
+  });
+});
+
 describe("分支右键菜单", () => {
   it("给出切换、新建、合并、重命名、复制与删除；当前分支隐藏自指无意义项，仅保留合法操作", async () => {
     setup();
@@ -534,6 +671,30 @@ describe("分支右键菜单", () => {
       ...extra,
     };
   }
+
+  it("创建工作区后的刷新延迟到窗口关闭，保留已创建结果且不再自动跳转", async () => {
+    let finish!: (next: BranchState) => void;
+    const props = dialogProps();
+    const view = render(BranchDialog, { props });
+    await waitFor(() => expect(rowOf("main")).toBeTruthy());
+    api.createWorktree.mockResolvedValue({ path: "/repo-spike", branch: "spike", generation: 5 });
+    api.branchState.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    await fireEvent.click(screen.getByRole("button", { name: "新建分支" }));
+    await fireEvent.click(screen.getByRole("checkbox", { name: "放到新工作区" }));
+    await fireEvent.input(screen.getByLabelText("新建分支"), { target: { value: "spike" } });
+    await fireEvent.click(screen.getByRole("button", { name: /创建并打开工作区/ }));
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(props.onNotice).toHaveBeenCalledWith(expect.stringContaining("/repo-spike"));
+    view.unmount();
+    props.onSnapshot.mockClear();
+    finish(state);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(api.createWorktree).toHaveBeenCalledTimes(1);
+    expect(props.onSnapshot).not.toHaveBeenCalled();
+    expect(api.openRepository).not.toHaveBeenCalled();
+    expect(props.onOpened).not.toHaveBeenCalled();
+    expect(props.onBusy).toHaveBeenLastCalledWith(null);
+  });
 
   it("其他工作区：菜单打开该路径，不把分支检出到当前工作区", async () => {
     api.branchState.mockResolvedValue(occupiedState());

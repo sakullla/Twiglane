@@ -107,7 +107,9 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
   import { effectiveBinding, keyEventToBinding } from "../shortcut-bindings.svelte";
-  import { BUSY_REASON, hasCommitSummary, summaryLength } from "../ui";
+  import { BUSY_REASON, commitBlocker } from "../ui";
+  import { placePopover } from "../popover";
+  import { floatingPanel } from "../actions/floatingPanel";
   import { tooltip } from "../actions/tooltip";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import SelectMenu, { type SelectMenuOption } from "./SelectMenu.svelte";
@@ -130,6 +132,7 @@
     detached?: boolean;
     scope: string;
     paths: string[];
+    hasConflicts?: boolean;
     value: string;
     disabled: boolean;
     busy?: string | null;
@@ -190,6 +193,7 @@
     detached = false,
     scope,
     paths,
+    hasConflicts = false,
     value,
     disabled,
     busy = null,
@@ -239,6 +243,7 @@
   let moreButton = $state<HTMLButtonElement | null>(null);
   let moreMenu = $state<HTMLDivElement | null>(null);
   let section = $state<HTMLElement | null>(null);
+  let scrollArea = $state<HTMLDivElement | null>(null);
   let summaryInput = $state<HTMLInputElement | null>(null);
   let textarea = $state<HTMLTextAreaElement | null>(null);
   let menuStyle = $state("");
@@ -248,10 +253,13 @@
   let dragging = $derived(dragHeight !== null);
   /** 用户正在写说明或调高度。只由输入框和分隔线打开，点提交区里的按钮不改变布局，否则按钮会在按下时移位。 */
   let active = $state(false);
-  /** 用户显式展开正文区（正文非空时自动展开，不丢失已有详细说明或模板正文）。 */
+  // 手动收起只应用于当前正文。粘贴多行、切换模板或载入其他草稿时重新展开。
   let bodyOpen = $state(false);
-  let bodyVisible = $derived(bodyOpen || parts.body.length > 0 || dragging);
-  let expanded = $derived(active || value.length > 0 || bodyVisible || amending);
+  let foldedBody = $state<string | null>(null);
+  let bodyVisible = $derived(bodyOpen || dragging || (parts.body.length > 0 && parts.body !== foldedBody));
+  $effect(() => {
+    if (foldedBody !== null && foldedBody !== parts.body) foldedBody = null;
+  });
   let shownHeight = $derived(dragHeight ?? height);
   let historyOpen = $state(false);
   let historyAnchor = $state<HTMLDivElement | null>(null);
@@ -286,22 +294,24 @@
   let prefixes = $derived(extractConventionalPrefixes(recentSource, recentSource.length > 0 ? 5 : 6));
   let activeOptions = $derived<CommitOptions>(options ?? DEFAULT_COMMIT_OPTIONS);
   let activeOptionCount = $derived(countActiveCommitOptions(activeOptions));
-  let optionsOpen = $state(false);
-  let coAuthorOpen = $state(false);
+  type Helper = "options" | "coauthor" | "fixup";
+  let helper = $state<Helper | null>(null);
+  let optionsButton = $state<HTMLButtonElement>();
+  let coAuthorButton = $state<HTMLButtonElement>();
+  let fixupButton = $state<HTMLButtonElement>();
+  let optionsOpen = $derived(helper === "options");
+  let coAuthorOpen = $derived(helper === "coauthor");
+  let fixupOpen = $derived(helper === "fixup");
   let coAuthorName = $state("");
   let coAuthorEmail = $state("");
-  let fixupOpen = $state(false);
+  let expanded = $derived(active || coAuthorOpen || fixupOpen || amending);
   let fixupKind = $state<"fixup!" | "squash!">("fixup!");
-  let fixupLoading = $state(false);
-  let fixupError = $state<string | null>(null);
   let committing = $derived(busy === "commit" || busy === "commit-push");
   let retryingPush = $derived(busy === "push");
   let allowEmpty = $derived(Boolean(activeOptions.allowEmpty));
   let needsStagedFiles = $derived(paths.length === 0 && !allowEmpty && !amending);
-  let ready = $derived(hasCommitSummary(value) && (paths.length > 0 || allowEmpty || amending) && !disabled);
-  let blocker = $derived(
-    needsStagedFiles ? "先暂存要提交的文件" : !hasCommitSummary(value) ? "填写提交说明后即可提交" : "",
-  );
+  let blocker = $derived(commitBlocker(value, paths.length, allowEmpty || amending, hasConflicts));
+  let ready = $derived(!blocker && !disabled);
   /**
    * 提交按钮不可用的原因（R18）：按钮保持可聚焦并 aria-disabled，原因由提示浮层在悬停与聚焦时说明，
    * 点击不生效。写入在途时焦点也留在按钮上，不会掉到 body。
@@ -358,51 +368,59 @@
     onInput(next);
     coAuthorName = "";
     coAuthorEmail = "";
-    coAuthorOpen = false;
+    dismissHelper();
     active = true;
     bodyOpen = true;
     void tick().then(() => textarea?.focus());
   }
 
-  function toggleOptions() {
-    const next = !optionsOpen;
-    optionsOpen = next;
-    if (next) {
-      coAuthorOpen = false;
-      fixupOpen = false;
-    }
+  // 只滚动编辑区。滚动整个窗口会把终端和上方的文件选择一起带走。
+  function reveal(selector: string) {
+    const node = scrollArea?.querySelector<HTMLElement>(selector);
+    if (!scrollArea || !node) return;
+    const rect = node.getBoundingClientRect();
+    const bounds = scrollArea.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.height > bounds.height) scrollArea.scrollTop += rect.top - bounds.top;
+    else if (rect.bottom > bounds.bottom) scrollArea.scrollTop += rect.bottom - bounds.bottom;
   }
 
-  function toggleCoAuthor() {
-    const next = !coAuthorOpen;
-    coAuthorOpen = next;
-    if (next) {
-      optionsOpen = false;
-      fixupOpen = false;
-    }
+  $effect(() => {
+    if (pushError) reveal("[data-push-error]");
+    else if (error) reveal(".composer-meta:has([data-commit-error])");
+  });
+
+  function toggleHelper(next: Helper) {
+    moreOpen = false;
+    helper = helper === next ? null : next;
+    if (historyOpen) void closeHistory();
+    if (helper === "fixup" && loadedRecent === null) void loadRecent();
   }
 
-  async function toggleFixup() {
-    if (fixupOpen) {
-      fixupOpen = false;
-      return;
-    }
-    optionsOpen = false;
-    coAuthorOpen = false;
-    fixupOpen = true;
-    fixupError = null;
-    if (onLoadRecentMessages && loadedRecent === null) {
-      const seq = ++historyRequestSeq;
-      fixupLoading = true;
-      try {
-        const loaded = (await onLoadRecentMessages()).slice(0, 10);
-        if (seq !== historyRequestSeq) return;
-        loadedRecent = loaded;
-      } catch (caught) {
-        if (seq !== historyRequestSeq) return;
-        fixupError = caught instanceof Error ? caught.message : "读取近期提交失败";
-      } finally {
-        if (seq === historyRequestSeq) fixupLoading = false;
+  function dismissHelper() {
+    helper = null;
+  }
+
+  function closeHelper() {
+    const trigger = optionsOpen ? optionsButton : coAuthorOpen ? coAuthorButton : fixupButton;
+    dismissHelper();
+    trigger?.focus({ preventScroll: true });
+  }
+
+  /** 两个入口共享读取状态，同时打开时不重复请求，也不会留下永远在加载的面板。 */
+  async function loadRecent() {
+    if (!onLoadRecentMessages || historyLoading) return;
+    const seq = ++historyRequestSeq;
+    historyLoading = true;
+    historyError = null;
+    try {
+      const loaded = (await onLoadRecentMessages()).slice(0, 10);
+      if (seq === historyRequestSeq) loadedRecent = loaded;
+    } catch (caught) {
+      if (seq === historyRequestSeq) historyError = caught instanceof Error ? caught.message : "读取最近提交说明失败";
+    } finally {
+      if (seq === historyRequestSeq) {
+        historyLoading = false;
+        if (historyOpen && historyPopover === document.activeElement) void focusHistoryPopover();
       }
     }
   }
@@ -410,7 +428,7 @@
   function pickFixupCommit(item: RecentCommitMessage) {
     const next = applyFixupPrefix(value, fixupKind, item.summary);
     onInput(next);
-    fixupOpen = false;
+    dismissHelper();
     active = true;
     void tick().then(() => summaryInput?.focus());
   }
@@ -434,6 +452,7 @@
   function toggleError(text: string | null) {
     if (text === null) return;
     expandedError = expandedError === text ? null : text;
+    if (expandedError) void tick().then(() => reveal(".composer-meta.expanded"));
   }
 
   $effect(() => {
@@ -473,10 +492,7 @@
     const close = (event: MouseEvent) => {
       if (openModalCount() > 0) return;
       if (historyAnchor && !historyAnchor.contains(event.target as Node)) {
-        historyRequestSeq += 1;
-        historyOpen = false;
-        historyLoading = false;
-        pendingRecent = null;
+        void closeHistory();
       }
     };
     const key = (event: KeyboardEvent) => {
@@ -553,50 +569,47 @@
     }
   }
 
-  async function toggleHistory() {
+  function menuPosition(button: HTMLElement, width: number, maxHeight: number): string {
+    const place = placePopover(button.getBoundingClientRect(), window, { width, maxHeight, prefer: "up", align: "end" });
+    const side = place.top !== null ? `top:${place.top}px;bottom:auto` : `top:auto;bottom:${place.bottom}px`;
+    return `position:fixed;${side};left:${place.left}px;right:auto;max-height:${place.maxHeight}px`;
+  }
+
+  $effect(() => {
+    if (!moreOpen && !historyOpen) return;
+    const position = () => {
+      if (moreOpen && moreButton) menuStyle = menuPosition(moreButton, 248, 560);
+      if (historyOpen && historyButton) historyStyle = menuPosition(historyButton, 320, 340);
+    };
+    position();
+    window.addEventListener("resize", position);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(position);
+    if (section) observer?.observe(section);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", position);
+    };
+  });
+
+  function toggleHistory() {
     if (historyOpen) {
-      historyRequestSeq += 1;
-      historyOpen = false;
-      historyLoading = false;
-      pendingRecent = null;
+      void closeHistory();
       return;
     }
     moreOpen = false;
     pendingRecent = null;
-    historyError = null;
-    const rect = historyButton?.getBoundingClientRect();
-    if (rect && typeof window !== "undefined") {
-      const width = Math.min(320, Math.max(200, window.innerWidth - 16));
-      const left = Math.round(Math.min(Math.max(8, rect.right - width), Math.max(8, window.innerWidth - width - 8)));
-      const bottom = Math.max(8, Math.round(window.innerHeight - rect.top + 6));
-      const room = Math.max(180, Math.min(340, Math.round(rect.top - 16)));
-      historyStyle = `position:fixed;top:auto;left:${left}px;right:auto;bottom:${bottom}px;max-height:${room}px`;
-    }
+    dismissHelper();
     historyOpen = true;
     void focusHistoryPopover();
-    if (onLoadRecentMessages) {
-      const seq = ++historyRequestSeq;
-      const loader = onLoadRecentMessages;
-      historyLoading = true;
-      try {
-        const loaded = (await loader()).slice(0, 10);
-        if (seq !== historyRequestSeq) return;
-        loadedRecent = loaded;
-        void focusHistoryPopover();
-      } catch (caught) {
-        if (seq !== historyRequestSeq) return;
-        historyError = caught instanceof Error ? caught.message : "读取最近提交说明失败";
-        void focusHistoryPopover();
-      } finally {
-        if (seq === historyRequestSeq) historyLoading = false;
-      }
-    }
+    void loadRecent();
   }
 
   async function closeHistory(restoreFocus = false) {
-    historyRequestSeq += 1;
+    if (!fixupOpen) {
+      historyRequestSeq += 1;
+      historyLoading = false;
+    }
     historyOpen = false;
-    historyLoading = false;
     pendingRecent = null;
     if (restoreFocus) {
       await tick();
@@ -671,6 +684,7 @@
   }
 
   async function openBodyAndFocus() {
+    foldedBody = null;
     active = true;
     bodyOpen = true;
     await tick();
@@ -679,7 +693,7 @@
 
   async function toggleBodyArea() {
     if (bodyVisible) {
-      if (parts.body.length > 0) return;
+      foldedBody = parts.body || null;
       bodyOpen = false;
       await tick();
       summaryInput?.focus();
@@ -713,22 +727,13 @@
     return [...moreMenu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
   }
 
-  /**
-   * 菜单固定定位到按钮上方：文件列表面板是 overflow:hidden，绝对定位的菜单会被裁掉
-   * （最窄 160px 时只剩一条缝）。向上展开、右对齐按钮，并按可用高度限制菜单高度。
-   */
   async function toggleMore(focusEdge?: "first" | "last") {
     if (moreOpen) {
       moreOpen = false;
       return;
     }
-    const rect = moreButton?.getBoundingClientRect();
-    if (rect && typeof window !== "undefined") {
-      const right = Math.max(8, window.innerWidth - rect.right);
-      const bottom = Math.max(8, window.innerHeight - rect.top + 6);
-      const room = Math.max(160, rect.top - 16);
-      menuStyle = `position:fixed;top:auto;left:auto;right:${right}px;bottom:${bottom}px;max-height:${room}px`;
-    }
+    void closeHistory();
+    dismissHelper();
     moreOpen = true;
     if (focusEdge) {
       await tick();
@@ -804,7 +809,7 @@
   });
 
   function startResize(event: PointerEvent) {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || dragging) return;
     event.preventDefault();
     const handle = event.currentTarget as HTMLElement;
     const startY = event.clientY;
@@ -818,6 +823,7 @@
     dragHeight = startHeight;
     handle.setPointerCapture?.(event.pointerId);
     const move = (next: PointerEvent) => {
+      if (next.pointerId !== event.pointerId) return;
       const delta = startY - next.clientY;
       if (!moved && Math.abs(delta) < DRAG_SLOP) return;
       moved = true;
@@ -825,13 +831,15 @@
       const lower = fromCompact ? MESSAGE_HEIGHT_COMPACT : MESSAGE_HEIGHT_MIN;
       dragHeight = Math.round(Math.min(upper, Math.max(lower, startHeight + delta)));
     };
-    const up = () => {
+    const up = (next: PointerEvent) => {
+      if (next.pointerId !== event.pointerId) return;
       const final = dragHeight ?? startHeight;
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", up);
       handle.removeEventListener("pointercancel", up);
+      handle.removeEventListener("lostpointercapture", up);
       // 净变化为 0，或收起态没拖到最小高度：按点击处理，布局和记住的高度都不变。
-      const committed = final !== startHeight && !(fromCompact && final < MESSAGE_HEIGHT_MIN);
+      const committed = next.type === "pointerup" && final !== startHeight && !(fromCompact && final < MESSAGE_HEIGHT_MIN);
       if (committed) {
         setHeight(final);
       } else {
@@ -843,6 +851,7 @@
     handle.addEventListener("pointermove", move);
     handle.addEventListener("pointerup", up);
     handle.addEventListener("pointercancel", up);
+    handle.addEventListener("lostpointercapture", up);
   }
 
   /** 收起态双击也要看得到结果，所以先展开正文区再恢复默认高度。 */
@@ -904,6 +913,7 @@
     ondblclick={resetHeight}
   ></div>
   <span class="sr-only">{scope}</span>
+  <span class="sr-only" id="composer-summary-hint">建议 50 个字符以内，按回车补充正文</span>
   <div class="composer-head">
     {#if onScope}
       <button
@@ -957,7 +967,9 @@
         aria-expanded={optionsOpen}
         aria-controls="composer-options-panel"
         title={disabled ? BUSY_REASON : optionsDisabledReason ?? "展开提交选项（署名、签名策略、允许空提交、跳过提交钩子）"}
-        onclick={toggleOptions}
+        bind:this={optionsButton}
+        aria-haspopup="dialog"
+        onclick={() => toggleHelper("options")}
       >
         <Icon name="sliders" size={13} />
         {#if activeOptionCount > 0}
@@ -1110,457 +1122,469 @@
     {/if}
   </div>
 
-  {#if amending}
-    <div class="composer-meta composer-amend-banner" data-commit-amend-banner role="status">
-      <Icon name="pencil" size={12} />
-      <span class="truncate" title={amendTargetSummary ? `修订模式：将改写最近一次提交（${amendTargetSummary}）` : "修订模式：将改写最近一次提交"}>
-        修订模式：改写最近提交{#if amendTargetSummary}（{amendTargetSummary}）{/if}
-      </span>
-      {#if onCancelAmend}
-        <button
-          type="button"
-          class="composer-inline-action"
-          data-exit-amend
-          disabled={disabled}
-          title={disabled ? BUSY_REASON : "退出修订模式，回到普通提交"}
-          onclick={onCancelAmend}
-        >退出修订</button>
-      {/if}
-    </div>
-  {/if}
-
-  <div class="composer-box" class:amending class:body-open={bodyVisible}>
-    <div class="composer-summary-wrap">
-      <input
-        type="text"
-        class="composer-summary-input"
-        name="commit-message"
-        data-commit-summary
-        aria-label="提交说明草稿"
-        placeholder={amending ? "修订摘要（建议 50 字符内，按回车写正文）" : "提交摘要（建议 50 字符内，按回车写正文）"}
-        autocomplete="off"
-        spellcheck="false"
-        bind:this={summaryInput}
-        value={parts.summary}
-        title={disabled ? BUSY_REASON : undefined}
-        disabled={disabled}
-        onfocus={() => (active = true)}
-        oninput={onSummaryInput}
-        onpaste={onSummaryPaste}
-        onblur={onBlur}
-        onkeydown={(event) => {
-          if (event.isComposing) return;
-          if (ready && isCommitKey(event)) {
-            event.preventDefault();
-            event.stopPropagation();
-            onCommit();
-            return;
-          }
-          if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-            event.preventDefault();
-            void openBodyAndFocus();
-            return;
-          }
-          if (event.key === "Escape" && !value) {
-            event.preventDefault();
-            event.stopPropagation();
-            active = false;
-            bodyOpen = false;
-            summaryInput?.blur();
-          }
-        }}
-      />
-      {#if !bodyVisible}
-        <button
-          type="button"
-          class="composer-body-expand-inline"
-          data-body-toggle
-          aria-label="展开详细说明"
-          aria-expanded="false"
-          disabled={disabled}
-          title={disabled ? BUSY_REASON : "展开正文输入框（补充详细说明或背景）"}
-          onmousedown={(event) => event.preventDefault()}
-          onclick={() => void toggleBodyArea()}
-        >
-          <Icon name="rows" size={12} />
-          <span>正文</span>
-        </button>
-      {/if}
-    </div>
-    {#if bodyVisible}
-      <textarea
-        class="composer-body-input"
-        name="commit-message-body"
-        data-commit-body
-        aria-label="详细说明"
-        placeholder="补充详细说明、背景或影响（可选）"
-        spellcheck="false"
-        bind:this={textarea}
-        style={`height:${shownHeight}px`}
-        value={parts.body}
-        title={disabled ? BUSY_REASON : undefined}
-        disabled={disabled}
-        onfocus={() => (active = true)}
-        oninput={onBodyInput}
-        onblur={onBlur}
-        onkeydown={(event) => {
-          if (event.isComposing) return;
-          if (ready && isCommitKey(event)) {
-            event.preventDefault();
-            event.stopPropagation();
-            onCommit();
-            return;
-          }
-          if (event.key === "Escape" && !value) {
-            event.preventDefault();
-            event.stopPropagation();
-            active = false;
-            bodyOpen = false;
-            textarea?.blur();
-          }
-        }}
-      ></textarea>
-    {/if}
-    {#if expanded}
-      <div class="composer-prefix-row">
-        <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
-          {#each prefixes as prefix (prefix)}
-            <button
-              type="button"
-              class="composer-prefix-chip"
-              disabled={disabled}
-              aria-label={`插入前缀 ${prefix}`}
-              title={disabled ? BUSY_REASON : `在首行插入或替换为 ${prefix}`}
-              onmousedown={(event) => event.preventDefault()}
-              onclick={() => void insertPrefix(prefix)}
-            >{prefix}</button>
-          {/each}
-        </div>
-        <div class="composer-helpers" role="group" aria-label="提交辅助">
-          {#if bodyVisible}
-            <button
-              type="button"
-              class="composer-prefix-chip composer-helper-chip active"
-              data-body-toggle
-              disabled={disabled || parts.body.length > 0}
-              aria-expanded="true"
-              title={disabled ? BUSY_REASON : parts.body.length > 0 ? "正文包含内容，清空后可收起正文输入区" : "收起正文输入区"}
-              onmousedown={(event) => event.preventDefault()}
-              onclick={() => void toggleBodyArea()}
-            >{parts.body.length > 0 ? "正文已展开" : "收起正文"}</button>
-          {/if}
+  <div class="composer-scroll" bind:this={scrollArea}>
+    {#if amending}
+      <div class="composer-meta composer-amend-banner" data-commit-amend-banner role="status">
+        <Icon name="pencil" size={12} />
+        <span class="truncate" title={amendTargetSummary ? `修订模式：将改写最近一次提交（${amendTargetSummary}）` : "修订模式：将改写最近一次提交"}>
+          修订模式：改写最近提交{#if amendTargetSummary}（{amendTargetSummary}）{/if}
+        </span>
+        {#if onCancelAmend}
           <button
             type="button"
-            class="composer-prefix-chip composer-helper-chip"
-            class:active={coAuthorOpen}
-            data-coauthor-toggle
+            class="composer-inline-action"
+            data-exit-amend
             disabled={disabled}
-            aria-expanded={coAuthorOpen}
-            title="插入 Co-authored-by 共同作者尾行"
-            onmousedown={(event) => event.preventDefault()}
-            onclick={toggleCoAuthor}
-          >+ 共同作者</button>
-          {#if hasHistoryEntry}
-            <button
-              type="button"
-              class="composer-prefix-chip composer-helper-chip"
-              class:active={fixupOpen}
-              data-fixup-toggle
-              disabled={disabled}
-              aria-expanded={fixupOpen}
-              title="选择近期提交生成关联修复或合并修正前缀（fixup! / squash!）"
-              onmousedown={(event) => event.preventDefault()}
-              onclick={() => void toggleFixup()}
-            >关联修复</button>
-          {/if}
-          {#if onReloadTemplate}
-            <button
-              type="button"
-              class="composer-prefix-chip composer-helper-chip"
-              data-reload-template
-              disabled={disabled}
-              title="从仓库配置的提交模板重新载入说明（commit.template）"
-              onmousedown={(event) => event.preventDefault()}
-              onclick={() => void onReloadTemplate?.()}
-            >载入模板</button>
-          {/if}
-        </div>
+            title={disabled ? BUSY_REASON : "退出修订模式，回到普通提交"}
+            onclick={onCancelAmend}
+          >退出修订</button>
+        {/if}
       </div>
     {/if}
-  </div>
 
-  {#if coAuthorOpen}
-    <div class="composer-subpanel" data-coauthor-panel role="region" aria-label="添加共同作者">
-      <div class="composer-subpanel-head">
-        <strong title="在提交说明末尾追加 Co-authored-by 尾行">添加共同作者</strong>
-        <button type="button" class="icon-btn sm" aria-label="关闭共同作者面板" onclick={() => (coAuthorOpen = false)}>
-          <Icon name="x" size={12} />
-        </button>
-      </div>
-      {#if authorCandidates.length > 0}
-        <div class="composer-author-chips" role="list" aria-label="近期提交作者">
-          {#each authorCandidates as person (`${person.name}\0${person.email}`)}
-            <button
-              type="button"
-              class="composer-prefix-chip"
-              title={`插入 Co-authored-by: ${person.name} <${person.email}>`}
-              onclick={() => addCoAuthor(person.name, person.email)}
-            >{person.name}</button>
-          {/each}
-        </div>
-      {/if}
-      <div class="composer-coauthor-form">
+    <div class="composer-box" class:amending class:body-open={bodyVisible}>
+      <div class="composer-summary-wrap">
         <input
-          class="input sm"
-          aria-label="共同作者姓名"
-          placeholder="姓名"
-          bind:value={coAuthorName}
+          type="text"
+          class="composer-summary-input"
+          name="commit-message"
+          data-commit-summary
+          aria-label="提交说明草稿"
+          placeholder={amending ? "修订摘要" : "填写提交摘要"}
+          aria-describedby="composer-summary-hint"
+          autocomplete="off"
+          spellcheck="false"
+          bind:this={summaryInput}
+          value={parts.summary}
           title={disabled ? BUSY_REASON : undefined}
           disabled={disabled}
-        />
-        <input
-          class="input sm"
-          aria-label="共同作者邮箱"
-          placeholder="email@example.com"
-          bind:value={coAuthorEmail}
-          title={disabled ? BUSY_REASON : undefined}
-          disabled={disabled}
+          onfocus={() => (active = true)}
+          oninput={onSummaryInput}
+          onpaste={onSummaryPaste}
+          onblur={onBlur}
           onkeydown={(event) => {
-            if (event.key === "Enter" && coAuthorName.trim() && coAuthorEmail.trim()) {
+            if (event.isComposing) return;
+            if (ready && isCommitKey(event)) {
               event.preventDefault();
-              addCoAuthor(coAuthorName, coAuthorEmail);
+              event.stopPropagation();
+              onCommit();
+              return;
+            }
+            if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+              event.preventDefault();
+              void openBodyAndFocus();
+              return;
+            }
+            if (event.key === "Escape" && !value) {
+              event.preventDefault();
+              event.stopPropagation();
+              active = false;
+              bodyOpen = false;
+              summaryInput?.blur();
             }
           }}
         />
         <button
           type="button"
-          class="btn btn-secondary btn-sm"
-          title={disabled ? BUSY_REASON : !coAuthorName.trim() || !coAuthorEmail.trim() ? "请填写共同作者的姓名和邮箱" : "添加 Co-authored-by 尾行"}
-          disabled={disabled || !coAuthorName.trim() || !coAuthorEmail.trim()}
-          onclick={() => addCoAuthor(coAuthorName, coAuthorEmail)}
-        >添加</button>
-      </div>
-    </div>
-  {/if}
-
-  {#if fixupOpen}
-    <div class="composer-subpanel" data-fixup-panel role="region" aria-label="关联修复或合并修正提交">
-      <div class="composer-subpanel-head">
-        <div class="segmented" role="group" aria-label="关联类型">
-          <button
-            type="button"
-            data-fixup-kind="fixup!"
-            aria-pressed={fixupKind === "fixup!"}
-            title="生成 fixup! 前缀，交互式变基时自动合并且保留原说明"
-            onclick={() => (fixupKind = "fixup!")}
-          >修复提交</button>
-          <button
-            type="button"
-            data-fixup-kind="squash!"
-            aria-pressed={fixupKind === "squash!"}
-            title="生成 squash! 前缀，交互式变基时自动合并并可编辑说明"
-            onclick={() => (fixupKind = "squash!")}
-          >合并修正</button>
-        </div>
-        <span class="spacer"></span>
-        <button type="button" class="icon-btn sm" aria-label="关闭关联修复选择" onclick={() => (fixupOpen = false)}>
-          <Icon name="x" size={12} />
+          class="composer-body-expand-inline"
+          class:filled={parts.body.length > 0}
+          data-body-toggle
+          aria-label={bodyVisible ? "收起详细说明" : parts.body.length ? "展开已填写的详细说明" : "展开详细说明"}
+          aria-expanded={bodyVisible}
+          disabled={disabled}
+          title={disabled ? BUSY_REASON : bodyVisible ? "收起正文，保留内容" : "展开正文输入框（在摘要中按回车）"}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => void toggleBodyArea()}
+        >
+          <span>正文{!bodyVisible && parts.body ? " · " + parts.body.split("\n").length + " 行" : ""}</span>
+          <Icon name={bodyVisible ? "chevron-up" : "chevron-down"} size={12} />
         </button>
       </div>
-      {#if fixupLoading}
-        <p class="composer-subpanel-empty" role="status"><span class="spinner"></span>正在读取近期提交…</p>
-      {:else if fixupError}
-        <p class="composer-subpanel-empty danger" role="alert">{fixupError}</p>
-      {:else if recentSource.length === 0}
-        <p class="composer-subpanel-empty">暂无可选择的近期提交。</p>
-      {:else}
-        <div class="composer-fixup-list" role="list">
-          {#each recentSource as item (item.oid)}
+      {#if bodyVisible}
+        <textarea
+          class="composer-body-input"
+          name="commit-message-body"
+          data-commit-body
+          aria-label="详细说明"
+          placeholder="补充详细说明、背景或影响（可选）"
+          spellcheck="false"
+          bind:this={textarea}
+          style={`height:${shownHeight}px`}
+          value={parts.body}
+          title={disabled ? BUSY_REASON : undefined}
+          disabled={disabled}
+          onfocus={() => (active = true)}
+          oninput={onBodyInput}
+          onblur={onBlur}
+          onkeydown={(event) => {
+            if (event.isComposing) return;
+            if (ready && isCommitKey(event)) {
+              event.preventDefault();
+              event.stopPropagation();
+              onCommit();
+              return;
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              void toggleBodyArea();
+            }
+          }}
+        ></textarea>
+      {/if}
+      {#if expanded}
+        <div class="composer-prefix-row">
+          <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
+            {#each prefixes as prefix (prefix)}
+              <button
+                type="button"
+                class="composer-prefix-chip"
+                disabled={disabled}
+                aria-label={`插入前缀 ${prefix}`}
+                title={disabled ? BUSY_REASON : `在首行插入或替换为 ${prefix}`}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void insertPrefix(prefix)}
+              >{prefix}</button>
+            {/each}
+          </div>
+          <div class="composer-helpers" role="group" aria-label="提交辅助">
             <button
               type="button"
-              class="composer-history-item"
-              title={`${fixupKind} ${item.summary}`}
-              onclick={() => pickFixupCommit(item)}
-            >
-              <span class="composer-history-oid">{item.oid.slice(0, 7)}</span>
-              <span class="composer-history-summary">{item.summary}</span>
-            </button>
-          {/each}
+              class="composer-prefix-chip composer-helper-chip"
+              class:active={coAuthorOpen}
+              data-coauthor-toggle
+              disabled={disabled}
+              aria-expanded={coAuthorOpen}
+              title="插入 Co-authored-by 共同作者尾行"
+              onmousedown={(event) => event.preventDefault()}
+              bind:this={coAuthorButton}
+              aria-haspopup="dialog"
+              onclick={() => toggleHelper("coauthor")}
+            >+ 共同作者</button>
+            {#if hasHistoryEntry}
+              <button
+                type="button"
+                class="composer-prefix-chip composer-helper-chip"
+                class:active={fixupOpen}
+                data-fixup-toggle
+                disabled={disabled}
+                aria-expanded={fixupOpen}
+                title="选择近期提交生成关联修复或合并修正前缀（fixup! / squash!）"
+                onmousedown={(event) => event.preventDefault()}
+                bind:this={fixupButton}
+                aria-haspopup="dialog"
+                onclick={() => toggleHelper("fixup")}
+              >关联修复</button>
+            {/if}
+            {#if onReloadTemplate}
+              <button
+                type="button"
+                class="composer-prefix-chip composer-helper-chip"
+                data-reload-template
+                disabled={disabled}
+                title="从仓库配置的提交模板重新载入说明（commit.template）"
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void onReloadTemplate?.()}
+              >载入模板</button>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
-  {/if}
 
-  {#if optionsOpen && (onOptionsChange || optionsDisabledReason)}
-    <div class="composer-options-panel" id="composer-options-panel" data-commit-options-panel role="region" aria-label="提交选项">
-      {#if optionsDisabledReason}
-        <p class="composer-options-disabled" role="status">
-          <Icon name="info" size={12} /><span>{optionsDisabledReason}</span>
-        </p>
-      {/if}
-      <div class="composer-options-grid">
-        <label class="composer-opt-check" title="在提交说明末尾追加 Signed-off-by 署名行（--signoff）">
+    {#if coAuthorOpen && coAuthorButton}
+      <div class="composer-subpanel" data-coauthor-panel
+        use:floatingPanel={{ anchor: coAuthorButton, width: 350, maxHeight: 320, align: "start", prefer: "up", onClose: dismissHelper }}
+        role="dialog" tabindex="-1" aria-label="添加共同作者">
+        <div class="composer-subpanel-head">
+          <strong title="在提交说明末尾追加 Co-authored-by 尾行">添加共同作者</strong>
+          <button type="button" class="icon-btn sm" aria-label="关闭共同作者面板" onclick={closeHelper}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+        {#if authorCandidates.length > 0}
+          <div class="composer-author-chips" role="list" aria-label="近期提交作者">
+            {#each authorCandidates as person (`${person.name}\0${person.email}`)}
+              <button
+                type="button"
+                class="composer-prefix-chip"
+                title={`插入 Co-authored-by: ${person.name} <${person.email}>`}
+                onclick={() => addCoAuthor(person.name, person.email)}
+              >{person.name}</button>
+            {/each}
+          </div>
+        {/if}
+        <div class="composer-coauthor-form">
           <input
-            type="checkbox"
-            data-commit-opt-signoff
-            checked={activeOptions.signoff}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "在提交说明末尾追加 Signed-off-by 署名行（--signoff）"}
-            disabled={disabled || Boolean(optionsDisabledReason)}
-            onchange={(event) => updateOptions({ signoff: (event.currentTarget as HTMLInputElement).checked })}
+            class="input sm"
+            aria-label="共同作者姓名"
+            placeholder="姓名"
+            bind:value={coAuthorName}
+            title={disabled ? BUSY_REASON : undefined}
+            disabled={disabled}
           />
-          <span>附加署名</span>
-        </label>
-        <label class="composer-opt-check" title="允许在暂存区为空时创建空提交（--allow-empty）">
           <input
-            type="checkbox"
-            data-commit-opt-allow-empty
-            checked={activeOptions.allowEmpty}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "允许在暂存区为空时创建空提交（--allow-empty）"}
-            disabled={disabled || Boolean(optionsDisabledReason)}
-            onchange={(event) => updateOptions({ allowEmpty: (event.currentTarget as HTMLInputElement).checked })}
+            class="input sm"
+            aria-label="共同作者邮箱"
+            placeholder="email@example.com"
+            bind:value={coAuthorEmail}
+            title={disabled ? BUSY_REASON : undefined}
+            disabled={disabled}
+            onkeydown={(event) => {
+              if (!event.isComposing && event.key === "Enter" && coAuthorName.trim() && coAuthorEmail.trim()) {
+                event.preventDefault();
+                addCoAuthor(coAuthorName, coAuthorEmail);
+              }
+            }}
           />
-          <span>允许空提交</span>
-        </label>
-        <label class="composer-opt-check danger" title="跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）">
-          <input
-            type="checkbox"
-            data-commit-opt-noverify
-            checked={activeOptions.noVerify}
-            title={disabled ? BUSY_REASON : optionsDisabledReason ?? "跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）"}
-            disabled={disabled || Boolean(optionsDisabledReason)}
-            onchange={(event) => updateOptions({ noVerify: (event.currentTarget as HTMLInputElement).checked })}
-          />
-          <span>跳过提交钩子</span>
-        </label>
-        <div class="composer-opt-select" data-commit-opt-gpg>
-          <span aria-hidden="true">签名策略</span>
-          <SelectMenu
-            label="本次签名策略"
-            value={activeOptions.gpgSign}
-            options={GPG_SIGN_OPTIONS}
-            width={220}
-            title="选择本次提交的签名策略（默认 / -S / --no-gpg-sign）"
-            disabled={disabled || Boolean(optionsDisabledReason)}
-            disabledReason={disabled ? BUSY_REASON : optionsDisabledReason ?? undefined}
-            onChange={(next) => updateOptions({ gpgSign: next as CommitGpgSign })}
-          />
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            title={disabled ? BUSY_REASON : !coAuthorName.trim() || !coAuthorEmail.trim() ? "请填写共同作者的姓名和邮箱" : "添加 Co-authored-by 尾行"}
+            disabled={disabled || !coAuthorName.trim() || !coAuthorEmail.trim()}
+            onclick={() => addCoAuthor(coAuthorName, coAuthorEmail)}
+          >添加</button>
         </div>
       </div>
-    </div>
-  {/if}
+    {/if}
 
-  {#if activeOptions.noVerify}
-    <div class="composer-meta composer-noverify-warn" data-commit-noverify-warning role="status" title="已启用 --no-verify，本次提交将跳过本地钩子">
-      <Icon name="alert" size={12} />
-      <span>本次提交将跳过本地提交钩子，提交完成后将自动复位。</span>
-    </div>
-  {/if}
+    {#if fixupOpen && fixupButton}
+      <div class="composer-subpanel" data-fixup-panel
+        use:floatingPanel={{ anchor: fixupButton, width: 364, maxHeight: 360, align: "start", prefer: "up", onClose: dismissHelper }}
+        role="dialog" tabindex="-1" aria-label="关联修复或合并修正提交">
+        <div class="composer-subpanel-head">
+          <div class="segmented" role="group" aria-label="关联类型">
+            <button
+              type="button"
+              data-fixup-kind="fixup!"
+              data-initial-focus
+              aria-pressed={fixupKind === "fixup!"}
+              title="生成 fixup! 前缀，交互式变基时自动合并且保留原说明"
+              onclick={() => (fixupKind = "fixup!")}
+            >修复提交</button>
+            <button
+              type="button"
+              data-fixup-kind="squash!"
+              aria-pressed={fixupKind === "squash!"}
+              title="生成 squash! 前缀，交互式变基时自动合并并可编辑说明"
+              onclick={() => (fixupKind = "squash!")}
+            >合并修正</button>
+          </div>
+          <span class="spacer"></span>
+          <button type="button" class="icon-btn sm" aria-label="关闭关联修复选择" onclick={closeHelper}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+        {#if historyLoading}
+          <p class="composer-subpanel-empty" role="status"><span class="spinner"></span>正在读取近期提交…</p>
+        {:else if historyError}
+          <p class="composer-subpanel-empty danger" role="alert">{historyError}</p>
+        {:else if recentSource.length === 0}
+          <p class="composer-subpanel-empty">暂无可选择的近期提交。</p>
+        {:else}
+          <div class="composer-fixup-list" role="list">
+            {#each recentSource as item (item.oid)}
+              <button
+                type="button"
+                class="composer-history-item"
+                title={`${fixupKind} ${item.summary}`}
+                onclick={() => pickFixupCommit(item)}
+              >
+                <span class="composer-history-oid">{item.oid.slice(0, 7)}</span>
+                <span class="composer-history-summary">{item.summary}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
 
-  {#if allowEmpty && paths.length === 0 && !amending}
-    <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status" title="已启用 --allow-empty">
-      <Icon name="info" size={12} />
-      <span>已允许空提交：当前暂存区为空，将创建一条不含文件改动的提交。</span>
-    </div>
-  {/if}
+    {#if optionsOpen && optionsButton && (onOptionsChange || optionsDisabledReason)}
+      <div class="composer-options-panel" id="composer-options-panel" data-commit-options-panel
+        use:floatingPanel={{ anchor: optionsButton, width: 288, maxHeight: 212, align: "end", prefer: "up", onClose: dismissHelper }}
+        role="dialog" tabindex="-1" aria-label="提交选项">
+        <div class="composer-subpanel-head">
+          <strong>提交选项</strong>
+          <button type="button" class="icon-btn sm" aria-label="关闭提交选项" onclick={closeHelper}>
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+        {#if optionsDisabledReason}
+          <p class="composer-options-disabled" role="status">
+            <Icon name="info" size={12} /><span>{optionsDisabledReason}</span>
+          </p>
+        {/if}
+        <div class="composer-options-grid">
+          <label class="composer-opt-check" title="在提交说明末尾追加 Signed-off-by 署名行（--signoff）">
+            <input
+              type="checkbox"
+              data-commit-opt-signoff
+              checked={activeOptions.signoff}
+              title={disabled ? BUSY_REASON : optionsDisabledReason ?? "在提交说明末尾追加 Signed-off-by 署名行（--signoff）"}
+              disabled={disabled || Boolean(optionsDisabledReason)}
+              onchange={(event) => updateOptions({ signoff: (event.currentTarget as HTMLInputElement).checked })}
+            />
+            <span>附加署名</span>
+          </label>
+          <label class="composer-opt-check" title="允许在暂存区为空时创建空提交（--allow-empty）">
+            <input
+              type="checkbox"
+              data-commit-opt-allow-empty
+              checked={activeOptions.allowEmpty}
+              title={disabled ? BUSY_REASON : optionsDisabledReason ?? "允许在暂存区为空时创建空提交（--allow-empty）"}
+              disabled={disabled || Boolean(optionsDisabledReason)}
+              onchange={(event) => updateOptions({ allowEmpty: (event.currentTarget as HTMLInputElement).checked })}
+            />
+            <span>允许空提交</span>
+          </label>
+          <label class="composer-opt-check danger" title="跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）">
+            <input
+              type="checkbox"
+              data-commit-opt-noverify
+              checked={activeOptions.noVerify}
+              title={disabled ? BUSY_REASON : optionsDisabledReason ?? "跳过本地 pre-commit / commit-msg 钩子，提交后自动复位（--no-verify）"}
+              disabled={disabled || Boolean(optionsDisabledReason)}
+              onchange={(event) => updateOptions({ noVerify: (event.currentTarget as HTMLInputElement).checked })}
+            />
+            <span>跳过提交钩子</span>
+          </label>
+          <div class="composer-opt-select" data-commit-opt-gpg>
+            <span aria-hidden="true">签名策略</span>
+            <SelectMenu
+              label="本次签名策略"
+              value={activeOptions.gpgSign}
+              options={GPG_SIGN_OPTIONS}
+              width={220}
+              title="选择本次提交的签名策略（默认 / -S / --no-gpg-sign）"
+              disabled={disabled || Boolean(optionsDisabledReason)}
+              disabledReason={disabled ? BUSY_REASON : optionsDisabledReason ?? undefined}
+              onChange={(next) => updateOptions({ gpgSign: next as CommitGpgSign })}
+            />
+          </div>
+        </div>
+      </div>
+    {/if}
 
-  {#if templateWarning}
-    <div class="composer-meta warn" data-template-warning role="status">
-      <Icon name="alert" size={12} />
-      <span class="truncate" title={templateWarning}>提交模板未载入：{templateWarning}</span>
-    </div>
-  {/if}
+    {#if allowEmpty && paths.length === 0 && !amending}
+      <div class="composer-meta composer-empty-commit-note" data-commit-allow-empty-note role="status" title="已启用 --allow-empty">
+        <Icon name="info" size={12} />
+        <span>已允许空提交：当前暂存区为空，将创建一条不含文件改动的提交。</span>
+      </div>
+    {/if}
 
-  <!-- 状态行只在有话要说时出现（没暂存且未允许空提交且非修订模式 / 提交失败），平时不占高度。 -->
-  {#if needsStagedFiles || error}
-  <div class="composer-meta" class:warn={needsStagedFiles} class:expanded={errorOpen}>
-    {#if needsStagedFiles}
-      <!-- 只有「没暂存」这种看不出来的原因才就地写一行；说明框空着一眼可见，原因留在按钮提示里。 -->
-      <Icon name="info" size={12} />
-      <span class="truncate" data-commit-blocker title={blocker}>{blocker}</span>
-    {:else if error}
-      <!-- R5：提交失败（缺身份 / 钩子拒绝 / 索引锁 / 过期）同样在这块就地说明。
-           优先级低于 blocker：按钮又变成灰的时候，「为什么点不动」更要紧。
-           R3：长原因默认仍是一行，但给出可见、可键盘访问的展开/收起，不再只有 title 能读全。 -->
-      <Icon name="alert-circle" size={12} />
-      {#if signingError}
-        <span class="composer-error-kind" data-commit-error-kind="signing" title="提交签名失败：检查 commit.gpgsign、gpg.program 与 user.signingkey，或关闭提交签名">签名</span>
+    {#if templateWarning}
+      <div class="composer-meta warn" data-template-warning role="status">
+        <Icon name="alert" size={12} />
+        <span class="truncate" title={templateWarning}>提交模板未载入：{templateWarning}</span>
+      </div>
+    {/if}
+
+    <!-- 状态行只在有话要说时出现（没暂存且未允许空提交且非修订模式 / 提交失败），平时不占高度。 -->
+    {#if needsStagedFiles || hasConflicts || error}
+    <div class="composer-meta" class:warn={needsStagedFiles || hasConflicts} class:expanded={errorOpen}>
+      {#if needsStagedFiles || hasConflicts}
+        <!-- 只有「没暂存」这种看不出来的原因才就地写一行；说明框空着一眼可见，原因留在按钮提示里。 -->
+        <Icon name="info" size={12} />
+        <span class="truncate" data-commit-blocker title={blocker}>{blocker}</span>
+      {:else if error}
+        <!-- R5：提交失败（缺身份 / 钩子拒绝 / 索引锁 / 过期）同样在这块就地说明。
+             优先级低于 blocker：按钮又变成灰的时候，「为什么点不动」更要紧。
+             R3：长原因默认仍是一行，但给出可见、可键盘访问的展开/收起，不再只有 title 能读全。 -->
+        <Icon name="alert-circle" size={12} />
+        {#if signingError}
+          <span class="composer-error-kind" data-commit-error-kind="signing" title="提交签名失败：检查 commit.gpgsign、gpg.program 与 user.signingkey，或关闭提交签名">签名</span>
+        {/if}
+        <span class="composer-error" class:expanded={errorOpen} data-commit-error title={error}>{error}</span>
+        {#if onOpenGitConfig && configError}
+          <button
+            type="button"
+            class="composer-inline-action"
+            data-open-git-config
+            title="前往设置中的 Git 配置检查身份或签名配置"
+            onclick={onOpenGitConfig}
+          >打开 Git 配置</button>
+        {/if}
+        {#if errorLong}
+          <button
+            type="button"
+            class="composer-inline-action composer-expand"
+            aria-expanded={errorOpen}
+            aria-label={errorOpen ? "收起提交失败原因" : "展开完整提交失败原因"}
+            title={errorOpen ? "收起失败原因" : "展开完整失败原因（可换行读全）"}
+            onclick={() => toggleError(error)}
+          >
+            {errorOpen ? "收起" : "展开"}
+          </button>
+        {/if}
       {/if}
-      <span class="composer-error" class:expanded={errorOpen} data-commit-error title={error}>{error}</span>
-      {#if onOpenGitConfig && configError}
-        <button
-          type="button"
-          class="composer-inline-action"
-          data-open-git-config
-          title="前往设置中的 Git 配置检查身份或签名配置"
-          onclick={onOpenGitConfig}
-        >打开 Git 配置</button>
+    </div>
+    {/if}
+
+    {#if pushError}
+      <!-- 两个阶段分开说明：本地提交已完成，失败只在推送；重试入口只推送，不会再次提交（R6）。
+           R3：远程错误常见长文本，这里同样可以展开换行读全。 -->
+      <div class="composer-meta" data-push-error class:expanded={pushOpen}>
+        <Icon name="alert-circle" size={12} />
+        <span class="composer-error" class:expanded={pushOpen} role="status" title={pushError}>{pushError}</span>
+        {#if pushLong}
+          <button
+            type="button"
+            class="composer-inline-action composer-expand"
+            aria-expanded={pushOpen}
+            aria-label={pushOpen ? "收起推送失败原因" : "展开完整推送失败原因"}
+            title={pushOpen ? "收起失败原因" : "展开完整失败原因（可换行读全）"}
+            onclick={() => toggleError(pushError)}
+          >
+            {pushOpen ? "收起" : "展开"}
+          </button>
+        {/if}
+        {#if onRetryPush}
+          <button
+            type="button"
+            class="composer-inline-action"
+            title={disabled || retryingPush ? BUSY_REASON : "只重试推送，不会再次创建本地提交"}
+            disabled={disabled || retryingPush}
+            onclick={onRetryPush}
+          >
+            {#if retryingPush}<span class="spinner" aria-hidden="true"></span>{/if}
+            {retryingPush ? "正在重试推送…" : "重试推送"}
+          </button>
+        {/if}
+      </div>
+      {#if pushErrorDetail}
+        <details class="composer-push-detail" data-push-error-detail>
+          <summary>原始输出</summary>
+          <span class="composer-push-detail-text">{pushErrorDetail}</span>
+        </details>
       {/if}
-      {#if errorLong}
-        <button
-          type="button"
-          class="composer-inline-action composer-expand"
-          aria-expanded={errorOpen}
-          aria-label={errorOpen ? "收起提交失败原因" : "展开完整提交失败原因"}
-          title={errorOpen ? "收起失败原因" : "展开完整失败原因（可换行读全）"}
-          onclick={() => toggleError(error)}
-        >
-          {errorOpen ? "收起" : "展开"}
-        </button>
-      {/if}
+    {/if}
+
+    {#if detached}
+      <div class="composer-meta warn" data-commit-detached role="status">
+        <Icon name="info" size={12} />
+        <span class="truncate" title="当前处于游离 HEAD，新提交不会推进任何分支；需要保留时请新建分支">游离 HEAD：新提交不归属任何分支，需要保留请新建分支</span>
+      </div>
     {/if}
   </div>
-  {/if}
 
-  {#if pushError}
-    <!-- 两个阶段分开说明：本地提交已完成，失败只在推送；重试入口只推送，不会再次提交（R6）。
-         R3：远程错误常见长文本，这里同样可以展开换行读全。 -->
-    <div class="composer-meta" data-push-error class:expanded={pushOpen}>
-      <Icon name="alert-circle" size={12} />
-      <span class="composer-error" class:expanded={pushOpen} role="status" title={pushError}>{pushError}</span>
-      {#if pushLong}
-        <button
-          type="button"
-          class="composer-inline-action composer-expand"
-          aria-expanded={pushOpen}
-          aria-label={pushOpen ? "收起推送失败原因" : "展开完整推送失败原因"}
-          title={pushOpen ? "收起失败原因" : "展开完整失败原因（可换行读全）"}
-          onclick={() => toggleError(pushError)}
-        >
-          {pushOpen ? "收起" : "展开"}
-        </button>
-      {/if}
-      {#if onRetryPush}
-        <button
-          type="button"
-          class="composer-inline-action"
-          title={disabled || retryingPush ? BUSY_REASON : "只重试推送，不会再次创建本地提交"}
-          disabled={disabled || retryingPush}
-          onclick={onRetryPush}
-        >
-          {#if retryingPush}<span class="spinner" aria-hidden="true"></span>{/if}
-          {retryingPush ? "正在重试推送…" : "重试推送"}
+  {#if activeOptions.noVerify}
+    <div class="composer-noverify-warn" id="commit-hook-warning" data-commit-noverify-warning role="status"
+      title="已启用 --no-verify，本次提交将跳过本地提交钩子，提交后自动复位">
+      <Icon name="alert" size={13} />
+      <span>本次跳过提交钩子</span>
+      {#if onOptionsChange}
+        <button type="button" class="icon-btn sm" aria-label="恢复执行提交钩子" title="恢复执行提交钩子"
+          disabled={disabled} onclick={() => updateOptions({ noVerify: false })}>
+          <Icon name="x" size={13} />
         </button>
       {/if}
     </div>
-    {#if pushErrorDetail}
-      <details class="composer-push-detail" data-push-error-detail>
-        <summary>原始输出</summary>
-        <span class="composer-push-detail-text">{pushErrorDetail}</span>
-      </details>
-    {/if}
   {/if}
-
-  {#if detached}
-    <div class="composer-meta warn" data-commit-detached role="status">
-      <Icon name="info" size={12} />
-      <span class="truncate" title="当前处于游离 HEAD，新提交不会推进任何分支；需要保留时请新建分支">游离 HEAD：新提交不归属任何分支，需要保留请新建分支</span>
-    </div>
-  {/if}
-
   <div class="composer-actions">
     <button
       type="button"
       class="btn btn-primary composer-commit"
+      aria-describedby={activeOptions.noVerify ? "commit-hook-warning" : undefined}
       aria-label={amending ? "修订最近提交" : "提交到本地"}
       aria-disabled={commitReason ? "true" : undefined}
       use:tooltip={commitReason
@@ -1579,6 +1603,7 @@
     <button
       type="button"
       class="btn btn-secondary composer-push"
+      aria-describedby={activeOptions.noVerify ? "commit-hook-warning" : undefined}
       aria-label="提交并推送"
       aria-disabled={pushReason ? "true" : undefined}
       use:tooltip={pushReason || "先创建本地提交，再单独推送；推送失败不会重复提交"}
@@ -1794,12 +1819,14 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-6);
-    max-height: 200px;
+    z-index: var(--z-menu);
     overflow-y: auto;
-    padding: var(--space-8);
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    box-shadow: inset 0 0 0 1px var(--border);
+    overscroll-behavior: contain;
+    padding: var(--space-12);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-md);
   }
 
   .composer-options-disabled {
@@ -1816,6 +1843,14 @@
     flex-direction: column;
     gap: var(--space-6);
   }
+
+  .composer-options-grid > label {
+    min-height: var(--control-h-28);
+    padding-inline: var(--space-6);
+    border-radius: var(--radius-xs);
+    font-size: var(--text-sm);
+  }
+  .composer-options-grid > label:hover { background: var(--hover); }
 
   .composer-opt-check {
     display: inline-flex;
@@ -1839,6 +1874,8 @@
     color: var(--fg-muted);
   }
 
+  .composer-opt-select > span { flex: none; }
+
   .composer-opt-select :global(.select-menu) {
     flex: 1 1 auto;
     min-width: 0;
@@ -1850,10 +1887,22 @@
   }
 
   .composer-noverify-warn {
+    display: flex;
+    flex: none;
+    gap: var(--space-4);
+    align-items: center;
+    min-height: var(--control-h-24);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
     background: var(--danger-soft);
     color: var(--danger-text);
-    padding: var(--space-4) var(--space-6);
+    padding: 0 2px 0 var(--space-6);
     border-radius: var(--radius-xs);
+  }
+
+  .composer-noverify-warn .icon-btn {
+    color: inherit;
+    margin-left: auto;
   }
 
   .composer-empty-commit-note {
@@ -1870,6 +1919,14 @@
     gap: var(--space-6);
     font-size: var(--text-xs);
     color: var(--fg);
+  }
+
+  .composer-subpanel-head strong { font-size: var(--text-base); }
+  .composer-author-chips .composer-prefix-chip {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    max-width: 100%;
   }
 
   .composer-author-chips {
@@ -2013,6 +2070,11 @@
     white-space: nowrap;
     cursor: pointer;
     transition: var(--transition-interactive);
+  }
+
+  .composer-body-expand-inline.filled {
+    color: var(--accent-text);
+    background: var(--accent-softer);
   }
 
   .composer-body-expand-inline:hover:not(:disabled) {

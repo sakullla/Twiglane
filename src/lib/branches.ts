@@ -1,4 +1,12 @@
+import { refNameIssue } from "./ref-name";
 import type { BranchRecord, BranchTrack } from "./types";
+
+/** 同名远程分支不占用本地分支名称。 */
+export function branchNameIssue(name: string, branches: readonly BranchRecord[]): string | null {
+  if (name === "HEAD") return "分支名称不能是 HEAD。";
+  return refNameIssue(name, "分支")
+    ?? (branches.some((item) => !item.remote && item.name === name) ? `本地已有分支 ${name}。` : null);
+}
 
 export function filterBranches(branches: BranchRecord[], query: string): BranchRecord[] {
   const needle = query.trim().toLowerCase();

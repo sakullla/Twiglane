@@ -209,7 +209,6 @@ describe("克隆窗口：同时初始化子模块", () => {
     onOpened: vi.fn(),
     onFailure: vi.fn(),
     onNotice: vi.fn(),
-    onOpenHistory: vi.fn(),
     nextId: () => 5,
   });
 

@@ -1,3 +1,4 @@
+import { refNameIssue } from "./ref-name";
 import type { HistoryCommit, TagRecord, TagSortOrder, TagVerifyResult } from "./types";
 
 /** 标签类型：字段缺失（旧后端、旧远端组件）时为 unknown，不冒充附注标签。 */
@@ -8,6 +9,36 @@ export type TagRemoteState = "pushed" | "unpushed" | "diverged" | "unknown";
 
 /** 标签视图左栏的状态筛选；remoteOnly 列出只在远程存在的标签（不是本地标签）。 */
 export type TagFilter = "all" | "unpushed" | "diverged" | "remoteOnly";
+
+/** 只保存窗口内的阅读位置和草稿，不带回写操作、多选范围或远程清单。 */
+export interface TagReading {
+  query: string;
+  selectedName: string | null;
+  series: string | null;
+  scrollTop: number;
+  draft: {
+    expanded: boolean;
+    name: string;
+    nameTouched: boolean;
+    target: string;
+    targetSummary: string | null;
+    message: string;
+    sign: boolean;
+  } | null;
+}
+
+/** 仅在清单变化时建立索引。哈希按前缀匹配，其余字段允许跨字段组合多个关键词。 */
+export function tagSearchEntry(tag: TagRecord) {
+  return {
+    oid: tag.targetOid.toLowerCase(),
+    object: tag.objectOid?.toLowerCase(),
+    text: [tag.name, tag.message, tag.body, tag.tagger, tag.commitAuthor, tag.commitSubject].join("\u0000").toLowerCase(),
+  };
+}
+
+export function matchesTag(entry: ReturnType<typeof tagSearchEntry>, words: readonly string[]) {
+  return words.every((word) => entry.oid.startsWith(word) || entry.object?.startsWith(word) || entry.text.includes(word));
+}
 
 export interface TagFilterCounts {
   all: number;
@@ -67,22 +98,8 @@ export interface CommitTypeGroup {
  * 通过时返回 null，否则返回给用户看的中文原因。
  */
 export function validateTagName(name: string, existingNames: Iterable<string> = []): string | null {
-  if (name === "") return "请输入标签名称。";
-  if (name.startsWith("-")) return "标签名称不能以 - 开头。";
-  if (/\s/u.test(name)) return "标签名称不能包含空格或其它空白字符。";
-  if (/[\u0000-\u001f\u007f-\u009f]/u.test(name)) return "标签名称不能包含控制字符。";
-  const bad = [...name].find((character) => "~^:?*[\\".includes(character));
-  if (bad !== undefined) return `标签名称不能包含 ${bad}。`;
-  if (name.includes("..")) return "标签名称不能包含连续的 ..。";
-  if (name.includes("@{")) return "标签名称不能包含 @{。";
-  if (name.endsWith(".lock")) return "标签名称不能以 .lock 结尾。";
-  if (name.endsWith(".")) return "标签名称不能以 . 结尾。";
-  if (name.startsWith("/") || name.endsWith("/")) return "标签名称不能以 / 开头或结尾。";
-  if (name.includes("//")) return "标签名称不能包含连续的 //。";
-  for (const segment of name.split("/")) {
-    if (segment.startsWith(".")) return "标签名称中以 / 分隔的每一段都不能以 . 开头。";
-    if (segment.endsWith(".lock")) return "标签名称中以 / 分隔的每一段都不能以 .lock 结尾。";
-  }
+  const issue = refNameIssue(name, "标签");
+  if (issue) return issue;
   for (const existing of existingNames) {
     if (existing === name) return `已有名为 ${name} 的标签。`;
   }

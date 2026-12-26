@@ -9,7 +9,9 @@
 
 <script lang="ts">
   import { tick } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { applyMembership, membershipKey, reviewMembership, type MembershipReview } from "../project-members";
+  import ProjectCandidates from "./ProjectCandidates.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import { api, pickDirectories, pickDirectory, pickFile, saveWorkspaceFile } from "../api";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey, normalizeRemotePath } from "../remote-worktree";
@@ -33,6 +35,7 @@
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import { projectLocations } from "../batch-sync";
+  import { OverviewHistory, OverviewVerification } from "../overview";
   import ProjectOverview from "./ProjectOverview.svelte";
   import Modal from "./Modal.svelte";
 
@@ -58,6 +61,8 @@
     onOpenRepo?: (path: string, projectHostId?: string) => void;
     onConsumeInitialPreview?: () => void;
     batchBlockedReason?: string | null;
+    overviewVerification?: OverviewVerification;
+    onBatchWriting?: (value: boolean) => void;
     onBatchEnd?: (items: WorktreeItem[]) => void;
     onClose: () => void;
   }
@@ -77,6 +82,8 @@
     onOpenRepo,
     onConsumeInitialPreview,
     batchBlockedReason = null,
+    overviewVerification = new OverviewVerification(),
+    onBatchWriting,
     onBatchEnd,
     onClose,
   }: Props = $props();
@@ -84,11 +91,10 @@
   // 管理页里正在查看的项目：与标题栏范围分开。
   let viewId = $state<string | null>(null);
   let showOverview = $state(false);
-  const overviewMemory = $derived.by(() => {
-    void viewId;
-    return {};
-  });
-  let batchWriting = $state(false);
+  const overviewHistory = new OverviewHistory();
+  const overviewMemory = $derived(overviewHistory.enter(viewId ?? ""));
+  let writingRevision = $state<number | null>(null);
+  const batchWriting = $derived(writingRevision !== null);
   let overviewButton = $state<HTMLButtonElement | null>(null);
   let viewSeeded = false;
   $effect(() => {
@@ -99,7 +105,7 @@
   $effect(() => {
     // 查看中的项目被删除或不存在时，落到第一个项目。
     if (viewId !== null && !data.projects.some((p) => p.manifest.workspaceId === viewId)) {
-      viewId = data.projects[0]?.manifest.workspaceId ?? null;
+      view(data.projects[0]?.manifest.workspaceId ?? null);
     }
   });
   let project = $derived(data.projects.find((p) => p.manifest.workspaceId === viewId) ?? null);
@@ -119,29 +125,23 @@
   /** 待执行的续接意图；等待项目数据就绪后一次性消费。 */
   let sourceIntent = $state<{ workspaceId: string; repositoryId: string } | null>(null);
   let adopt = $state(false);
-  const CANDIDATES_PER_PAGE = 100;
-  let candidatePage = $state(0);
-  let candidates = $state.raw<WorkspaceCandidate[]>([]);
-  let candidateQuery = $state("");
-  const matchingCandidates = $derived.by(() => {
-    const tokens = candidateQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return candidates;
-    return candidates.filter((candidate) =>
-      tokens.every((token) => [candidate.name, candidate.path].some((text) => text.toLocaleLowerCase().includes(token))),
-    );
+  let review = $state.raw<MembershipReview | null>(null);
+  let removal = $state.raw<{ key: string; member: WorkspaceRepository } | null>(null);
+  const currentKey = $derived(project ? membershipKey(project) : null);
+  const changedReason = "项目名单已变化，请返回核对后再操作。";
+  const reviewReason = $derived.by(() => {
+    if (!review) return undefined;
+    if (currentKey !== review.key || project?.error) return changedReason;
+    if (review.remoteKey && (currentRemote?.hostId !== review.hostId || currentRemote.key !== review.remoteKey)) {
+      return "当前 SSH 主机已变化，请重新检查远端位置。";
+    }
+    if (!review.remoteKey && review.hostId !== data.hostId) return changedReason;
+    return undefined;
   });
-  $effect(() => {
-    void matchingCandidates;
-    candidatePage = 0;
-  });
-  const pageCount = $derived(Math.ceil(matchingCandidates.length / CANDIDATES_PER_PAGE));
-  const pageCandidates = $derived(matchingCandidates.slice(candidatePage * CANDIDATES_PER_PAGE, (candidatePage + 1) * CANDIDATES_PER_PAGE));
-  const chosen = new SvelteSet<string>();
   let repairId = $state<string | null>(null);
   let remoteSelectionOpen = $state(false);
   let remoteSelection = $state("");
   let remoteDiscover = $state(false);
-  let candidateHost = $state<WorkspaceCheckout | null>(null);
   let remoteScan: { key: string; requestId: number } | null = null;
   let cancelRequested = $state(false);
   let creating = $state(false);
@@ -151,11 +151,24 @@
   let memberHeads = $state.raw<Map<string, RepoHead>>(new Map());
   let menu = $state<ContextMenuRequest | null>(null);
   let memberSearch = $state<HTMLInputElement | null>(null);
+  let projectSearch = $state<HTMLInputElement | null>(null);
+  let membersList = $state<HTMLElement | null>(null);
+  let projectList = $state<HTMLElement | null>(null);
+  let focusedMemberId = $state<string | null>(null);
+  const reviewing = $derived(!!review || remoteSelectionOpen);
+
+  function resetCandidates() {
+    review = null;
+    repairId = null;
+    remoteSelectionOpen = false;
+    remoteSelection = "";
+  }
 
   let nameInput = $state<HTMLInputElement | null>(null);
 
   /** 打开新建表单：搜索框里已有、但没匹配到项目的文字直接作为名称带入。 */
   function startCreate(seed = "") {
+    resetCandidates();
     preview = null;
     confirmDelete = false;
     renaming = false;
@@ -191,6 +204,9 @@
     const incoming = initialPreview;
     if (!incoming) return;
     onConsumeInitialPreview?.();
+    resetCandidates();
+    removal = null;
+    menu = null;
     const workspaceId = incoming.manifest.workspaceId;
     if (incoming.attached && !incoming.conflict) {
       // 名单与本机一致：不为同一次交接重复弹预览，直接定位来源仓库。
@@ -325,7 +341,9 @@
       if (memberFilter === "favorites" && !favoriteSet.has(repo.id)) return false;
       if (memberFilter === "broken" && !isRepoBroken(repo)) return false;
       if (tokens.length === 0) return true;
-      const haystacks = [repo.name, ...repo.locations.map((location) => location.path)].map((text) =>
+      const haystacks = [repo.name, branchOf(repo) ?? "", ...repo.locations.flatMap((location) => [
+        location.path, location.hostId === data.hostId ? "本机" : "SSH " + (remoteProjectHosts.find((host) => host.workspaceHostId === location.hostId)?.host ?? ""),
+      ])].map((text) =>
         text.toLocaleLowerCase(),
       );
       return tokens.every((token) => haystacks.some((text) => text.includes(token)));
@@ -352,17 +370,21 @@
   }
 
   function view(id: string | null) {
-    if (id === viewId) return;
+    if (id === viewId && !preview && !creating) return;
     viewId = id;
-    candidates = [];
-    chosen.clear();
+    resetCandidates();
+    focusedMemberId = null;
+    preview = null;
+    pendingSourceId = null;
+    creating = false;
+    removal = null;
+    menu = null;
+    error = null;
+    notice = null;
     query = "";
     memberFilter = "all";
     renaming = false;
     confirmDelete = false;
-    repairId = null;
-    remoteSelectionOpen = false;
-    candidateHost = null;
   }
 
   async function create() {
@@ -382,6 +404,7 @@
       const path = await pickFile("打开与 Cliora 共用的项目清单");
       if (!path) return;
       preview = await api.workspacePreview(path);
+      resetCandidates();
       pendingSourceId = null;
       creating = false;
       adopt = false;
@@ -435,12 +458,21 @@
       memberFilter = "all";
       await tick();
     }
-    const row = document.querySelector<HTMLElement>(`[data-workspace-manager] [data-repository-id="${CSS.escape(repositoryId)}"]`);
-    if (!row) return;
+    const row = memberRow(repositoryId);
+    if (row) focusMemberButton(row);
+  }
+
+  function memberRow(repositoryId: string) {
+    return document.querySelector<HTMLElement>(`[data-workspace-manager] [data-repository-id="${CSS.escape(repositoryId)}"]`);
+  }
+
+  function focusMemberButton(row: HTMLElement) {
     row.scrollIntoView?.({ block: "nearest" });
-    const target = row.querySelector<HTMLElement>(".member-actions .project-member-primary")
-      ?? row.querySelector<HTMLElement>(".member-actions .project-member-repair")
-      ?? row.querySelector<HTMLElement>(".member-actions button");
+    const target = row.querySelector<HTMLElement>(".member-actions .project-member-primary:not([disabled])")
+      ?? row.querySelector<HTMLElement>(".broken .project-member-repair:not([disabled])")
+      ?? row.querySelector<HTMLElement>(".pm-star:not([disabled])")
+      ?? row.querySelector<HTMLElement>(".member-actions .project-member-repair:not([disabled])")
+      ?? row.querySelector<HTMLElement>("button:not([disabled])");
     target?.focus({ preventScroll: true });
   }
 
@@ -468,8 +500,8 @@
       const next = await api.workspaceDelete(target.manifest.workspaceId);
       accept(next);
       confirmDelete = false;
-      candidates = [];
-      chosen.clear();
+      review = null;
+      repairId = null;
       query = "";
       renaming = false;
       memberFilter = "all";
@@ -559,48 +591,72 @@
     });
   }
 
+  function showCandidates(source: Project, items: WorkspaceCandidate[], checkout: WorkspaceCheckout | null = null) {
+    if (!project || membershipKey(source) !== currentKey) throw new Error(changedReason);
+    if (!items.length) {
+      notice = "没有发现可纳入的仓库，请选择其他目录。";
+      return;
+    }
+    renaming = false;
+    confirmDelete = false;
+    review = reviewMembership(source, items, checkout?.hostId ?? data.hostId, checkout?.key ?? null, repairId);
+    remoteSelectionOpen = false;
+  }
+
+  function cancelCandidates() {
+    if (busy) return;
+    const returnId = repairId;
+    resetCandidates();
+    notice = null;
+    error = null;
+    void tick().then(() => {
+      if (returnId) void focusMember(returnId);
+      else memberSearch?.focus();
+    });
+  }
+
   async function choosePaths(discover: boolean, repositoryId: string | null = null) {
+    const source = project;
+    if (!source || editReason || review) return;
     repairId = repositoryId;
     remoteSelectionOpen = false;
-    candidateHost = null;
-    candidates = [];
     await run(discover ? "正在发现仓库" : "正在检查仓库", async () => {
       cancelRequested = false;
       if (discover) {
         const root = await pickDirectory("选择发现根目录（只扫描此目录，不跟随目录链接）");
         if (!root || cancelRequested) return;
         const result = await api.workspaceDiscover(root, nextId());
-        candidates = result.candidates;
-        notice = result.cancelled
-          ? "已取消发现，未添加任何仓库。"
-          : result.partial
-            ? "发现未完成全部目录（权限或扫描预算限制），下面仅为已确认候选。"
-            : `发现 ${candidates.length} 个候选，选择后再纳入项目。`;
+        if (cancelRequested || result.cancelled) {
+          notice = "已取消发现，未添加任何仓库。";
+          return;
+        }
+        showCandidates(source, result.candidates);
+        if (result.partial) notice = "发现未完成全部目录，仅列出已确认的候选。可缩小目录范围再次检查。";
       } else {
         const paths = repositoryId ? [await pickDirectory("重新关联此仓库的本机目录")] : await pickDirectories();
         const valid = paths.filter((path): path is string => Boolean(path));
         if (!valid.length) return;
-        candidates = await api.workspaceCandidates(valid, nextId());
+        showCandidates(source, await api.workspaceCandidates(valid, nextId()));
       }
-      candidateQuery = "";
-      chosen.clear();
-      for (const candidate of candidates) if (!candidate.error) chosen.add(candidate.path);
     });
   }
 
   function chooseRemotePaths(repositoryId: string | null = null) {
     if (!currentRemote || editReason) return;
     repairId = repositoryId;
+    renaming = false;
+    confirmDelete = false;
     remoteDiscover = false;
     remoteSelection = "";
-    candidates = [];
-    chosen.clear();
-    candidateHost = null;
+    review = null;
     remoteSelectionOpen = true;
+    void tick().then(() => document.getElementById("workspace-ssh-paths")?.focus());
   }
 
   function inspectRemotePaths() {
     const checkout = currentRemote;
+    const source = project;
+    if (!source) return;
     const paths = remoteSelection.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
     if (!checkout || !paths.length || editReason) return;
     const discover = remoteDiscover;
@@ -618,13 +674,12 @@
         if (currentRemote?.key !== checkout.key || currentRemote?.hostId !== checkout.hostId) {
           throw new Error("当前 SSH 主机已变化，请重新检查远端位置。");
         }
-        candidates = result.candidates;
-        candidateHost = checkout;
-        candidateQuery = "";
-        chosen.clear();
-        for (const candidate of candidates) if (!candidate.error) chosen.add(candidate.path);
-        if (candidates.length) remoteSelectionOpen = false;
-        notice = result.partial ? "仅列出已确认的候选。请缩小目录范围后检查其余位置。" : `找到 ${candidates.length} 个候选。`;
+        if (result.cancelled) {
+          notice = "已取消检查，未添加任何仓库。";
+          return;
+        }
+        showCandidates(source, result.candidates, checkout);
+        if (result.partial) notice = "仅列出已确认的候选。请缩小目录范围后检查其余位置。";
       } catch (failure) {
         if (!cancelRequested) throw failure;
       } finally {
@@ -634,52 +689,46 @@
     });
   }
 
-  async function add() {
-    if (!project) return;
+  async function add(paths: ReadonlySet<string>, oldPath: string | null) {
+    if (!project || !review || editReason || reviewReason) return;
     const current = project;
+    const proposal = review;
     await run("正在保存项目成员", async () => {
-      const picked = candidates.filter((candidate) => chosen.has(candidate.path) && !candidate.error);
-      if (candidateHost && candidateHost.hostId !== currentRemote?.hostId) {
-        throw new Error("当前 SSH 主机已变化，请重新检查远端位置。");
-      }
-      const host = candidateHost?.hostId ?? data.hostId;
-      if (repairId) {
-        const candidate = picked[0];
-        if (!candidate) return;
-        if (candidateHost && candidate.repositoryId && candidate.repositoryId !== repairId) {
-          throw new Error("此远端位置已关联到另一个项目仓库。");
-        }
-        await save({
-          ...current.manifest,
-          repositories: current.manifest.repositories.map((repo) =>
-            repo.id === repairId
-              ? {
-                  ...repo,
-                  locations: [
-                    ...repo.locations.filter((location) => location.hostId !== host),
-                    { hostId: host, path: candidate.path },
-                  ],
-                }
-              : repo,
-          ),
-        });
-      } else {
-        await save(addCandidates(current.manifest, picked, host));
-      }
-      candidates = [];
-      chosen.clear();
+      await save(applyMembership(current.manifest, proposal, paths, oldPath));
+      review = null;
       repairId = null;
-      candidateHost = null;
-      notice = "项目名单已保存，源码与 Git 内容未移动。";
+      notice = proposal.repairId
+        ? "已重新关联所选位置，其他工作树和主机保持不变。"
+        : `已纳入 ${paths.size} 个位置，源码与 Git 内容未移动。`;
     });
+    await tick();
+    if (review) return;
+    if (proposal.repairId) await focusMember(proposal.repairId);
+    else memberSearch?.focus();
   }
 
-  function removeMember(repo: WorkspaceRepository) {
-    const current = project;
-    if (!current) return;
-    void run("正在移除关联", () =>
-      save({ ...current.manifest, repositories: current.manifest.repositories.filter((item) => item.id !== repo.id) }),
-    );
+  function requestRemoval(repo: WorkspaceRepository) {
+    if (!currentKey || editReason || !project?.manifest.repositories.includes(repo)) return;
+    removal = { key: currentKey, member: repo };
+  }
+
+  async function removeMember() {
+    if (!project || !removal || editReason || currentKey !== removal.key) return;
+    const { manifest } = project;
+    const { member } = removal;
+    const index = filtered.findIndex((item) => item.id === member.id);
+    const neighbor = filtered[index + 1] ?? filtered[index - 1];
+    removal = null;
+    await run("正在移除关联", async () => {
+      await save({ ...manifest, repositories: manifest.repositories.filter((item) => item.id !== member.id) });
+      notice = `已从项目移除「${member.name}」，保留了磁盘目录、已打开标签和草稿。`;
+    });
+    await tick();
+    if (neighbor && !error && filtered.some((item) => item.id === neighbor.id)) {
+      const row = memberRow(neighbor.id);
+      if (row) return focusMemberButton(row);
+    }
+    memberSearch?.focus();
   }
 
   function toggleFavorite(repo: WorkspaceRepository) {
@@ -698,22 +747,10 @@
     }
   }
 
-  function selectMatching(enabled: boolean) {
-    for (const candidate of matchingCandidates) {
-      if (candidate.error) continue;
-      if (enabled) chosen.add(candidate.path);
-      else chosen.delete(candidate.path);
-    }
-  }
-
-  function toggle(path: string) {
-    if (chosen.has(path)) chosen.delete(path);
-    else chosen.add(path);
-  }
-
   /** 项目行右键：与详情页顶部同一组动作。 */
   function projectMenu(event: MouseEvent, target: Project) {
     event.preventDefault();
+    if (busy || reviewing) return;
     view(target.manifest.workspaceId);
     const id = target.manifest.workspaceId;
     const editBlocked = busyReason ?? (target.error ? "请先刷新或重新预览清单，确认来源后再修改名单。" : undefined);
@@ -748,16 +785,18 @@
         },
       },
     ];
+    menuKey = membershipKey(target);
     menu = { x: event.clientX, y: event.clientY, entries: joinMenuGroups(primaryGroup, editGroup, dangerGroup), label: `${target.manifest.name} 的操作` };
   }
 
   /** 成员行右键：打开、收藏、复制路径、重新关联、移除（危险项独立沉底）。 */
   function memberMenu(event: MouseEvent, repo: WorkspaceRepository) {
     event.preventDefault();
+    if (busy || reviewing) return;
     const openable = preferredLocation(repo);
     const favorite = favoriteSet.has(repo.id);
     const remote = remoteLocationsOf(repo);
-    const first = localLocationsOf(repo)[0]?.path ?? remote[0]?.remotePath;
+    const first = validLocalPath(repo) ?? localLocationsOf(repo)[0]?.path ?? remote[0]?.remotePath;
     const primaryGroup: ContextMenuEntry[] = [
       {
         id: "open",
@@ -775,6 +814,23 @@
         run: () => toggleFavorite(repo),
       },
     ];
+    const locals = localLocationsOf(repo);
+    if (locals.length && repo.locations.length > 1 && onOpenRepo) {
+      primaryGroup.push({
+        id: "open-local",
+        label: "打开本机位置",
+        icon: "folder-open",
+        submenu: locals.map(({ path }) => ({
+          id: path,
+          label: displayPath(path),
+          title: path,
+          disabledReason: isLocationMissing(path) ? "目录已缺失" :
+            (currentCheckout?.hostId === data.hostId && checkoutKey(currentCheckout.path) === checkoutKey(path))
+              || (!currentCheckout && currentPath && checkoutKey(currentPath) === checkoutKey(path)) ? "已经是当前仓库" : busyReason,
+          run: () => onOpenRepo(path),
+        })),
+      });
+    }
     if (remote.length === 1 && onOpenRepo) {
       const location = remote[0];
       primaryGroup.push({
@@ -799,7 +855,21 @@
       });
     }
     const copyAndLinkGroup: ContextMenuEntry[] = [];
-    if (first) copyAndLinkGroup.push({ id: "copy", label: "复制完整路径", icon: "copy", run: () => void copyText(first, "完整路径") });
+    if (repo.locations.length > 1) {
+      copyAndLinkGroup.push({
+        id: "copy",
+        label: "复制完整路径",
+        icon: "copy",
+        submenu: repo.locations.map(({ hostId, path }) => ({
+          id: JSON.stringify([hostId, path]),
+          label: `${hostId === data.hostId ? "本机" : remoteProjectHosts.find((host) => host.workspaceHostId === hostId)?.host ?? "其他主机"} · ${displayPath(path)}`,
+          title: path,
+          run: () => void copyText(path, "完整路径"),
+        })),
+      });
+    } else if (first) {
+      copyAndLinkGroup.push({ id: "copy", label: "复制完整路径", icon: "copy", run: () => void copyText(first, "完整路径") });
+    }
     if (project?.sourcePath) {
       copyAndLinkGroup.push({ id: "cliora", label: "在 Cliora 中定位这个仓库", icon: "link", disabledReason: editReason, run: () => openInCliora(project!, repo.id) });
     }
@@ -813,15 +883,69 @@
         : []),
     ];
     const dangerGroup: ContextMenuEntry[] = [
-      { id: "remove", label: "从项目移除", icon: "x", danger: true, disabledReason: editReason, run: () => removeMember(repo) },
+      { id: "remove", label: "从项目移除", icon: "x", danger: true, disabledReason: editReason, run: () => requestRemoval(repo) },
     ];
+    const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    menuKey = currentKey;
     menu = {
-      x: event.clientX,
-      y: event.clientY,
+      x: event.clientX || anchor.left,
+      y: event.clientY || anchor.bottom,
       entries: joinMenuGroups(primaryGroup, copyAndLinkGroup, relinkGroup, dangerGroup),
       label: `${repo.name} 的操作`,
     };
   }
+
+  const memberTabStop = $derived(filtered.find((item) => item.id === focusedMemberId)?.id ?? filtered[0]?.id);
+  const projectTabStop = $derived(visibleProjects.find((item) => item.manifest.workspaceId === viewId)?.manifest.workspaceId
+    ?? visibleProjects[0]?.manifest.workspaceId);
+
+  $effect(() => {
+    void query;
+    void memberFilter;
+    void viewId;
+    if (membersList) membersList.scrollTop = 0;
+    focusedMemberId = null;
+  });
+
+  function listNavigation(event: KeyboardEvent, members: boolean) {
+    if (busy || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey
+      || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const search = members ? memberSearch : projectSearch;
+    const list = members ? membersList : projectList;
+    if (!list || !search) return;
+    const fromSearch = event.target === search;
+    if (!fromSearch && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      search.focus();
+      return;
+    }
+    const fromField = fromSearch && ["ArrowUp", "ArrowDown", "Enter"].includes(event.key);
+    if (fromSearch ? !fromField : !["ArrowUp", "ArrowDown", "Home", "End", "PageDown", "PageUp"].includes(event.key)) return;
+    const nodes = [...list.querySelectorAll<HTMLElement>(members ? "[data-repository-id]" : "[data-project-id]")];
+    if (!nodes.length) return;
+    const current = nodes.findIndex((item) => item.contains(event.target as Node));
+    const step = Math.max(1, Math.floor(list.clientHeight / Math.max(1, nodes[0].offsetHeight)));
+    const index = event.key === "Home" ? 0 : event.key === "End" ? nodes.length - 1
+      : fromSearch ? (event.key === "ArrowUp" ? nodes.length - 1 : 0)
+      : event.key === "PageUp" ? Math.max(0, current - step)
+      : event.key === "PageDown" ? Math.min(nodes.length - 1, current + step)
+      : current + (event.key === "ArrowDown" ? 1 : -1);
+    event.preventDefault();
+    if (index < 0) return search.focus();
+    const node = nodes[index];
+    if (!node) return;
+    if (members) focusMemberButton(node);
+    else {
+      node.focus();
+      if (event.key === "Enter" && !event.repeat) node.click();
+    }
+  }
+
+  let menuKey: string | null = null;
+  $effect(() => {
+    if (menu && menuKey !== currentKey) menu = null;
+  });
 
   function quietMenu(event: MouseEvent) {
     const target = event.target as Element | null;
@@ -830,6 +954,7 @@
   }
 
   function escapeClears(event: KeyboardEvent, clear: () => void, has: boolean) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape" && has) {
       event.preventDefault();
       event.stopPropagation();
@@ -842,23 +967,27 @@
 <Modal
   title={showOverview && project ? project.manifest.name + " · 总览与同步" : "管理项目"}
   titleId="workspace-manager-title"
+  task="projects"
   icon="layers"
   size="xl"
   width="min(1080px, 100%)"
   locked={busy !== null || batchWriting}
   {onClose}
-  description={showOverview ? "先核对所选仓库，再逐一执行。分叉、冲突或状态不明的仓库请单独打开处理。" : "把散落在不同目录的 Git 仓库归到一个项目里；标题栏按项目筛选仓库。与 Cliora 共用时，两端打开同一份 .dev-workspace.json。"}
 >
   {#if showOverview && project}
-    {#key JSON.stringify([project.manifest.workspaceId, project.manifest.revision])}
+    {#key JSON.stringify([project.manifest.workspaceId, writingRevision ?? project.manifest.revision])}
       <ProjectOverview
         memory={overviewMemory}
+        verification={overviewVerification}
         locations={projectLocations(project, data.hostId, remoteProjectHosts, currentCheckout)}
         {nextId}
         {currentPath}
         {onOpenRepo}
         blockedReason={batchBlockedReason ?? (project.error ? "请先刷新项目名单。" : null)}
-        onWriting={(value) => batchWriting = value}
+        onWriting={(value) => {
+          writingRevision = value ? project!.manifest.revision : null;
+          onBatchWriting?.(value);
+        }}
         onEnd={onBatchEnd}
         onManage={(row) => {
           showOverview = false;
@@ -881,13 +1010,17 @@
           aria-label="搜索项目"
           placeholder={`搜索 ${data.projects.length} 个项目`}
           bind:value={projectQuery}
-          onkeydown={(e) => escapeClears(e, () => (projectQuery = ""), projectQuery.length > 0)}
+          bind:this={projectSearch}
+          onkeydown={(e) => {
+            escapeClears(e, () => (projectQuery = ""), projectQuery.length > 0);
+            listNavigation(e, false);
+          }}
         />
         {#if projectQuery}
-          <button type="button" class="field-clear" aria-label="清空项目搜索" onclick={() => (projectQuery = "")}><Icon name="x" size={12} /></button>
+          <button type="button" class="field-clear" aria-label="清空项目搜索" onclick={() => { projectQuery = ""; projectSearch?.focus(); }}><Icon name="x" size={12} /></button>
         {/if}
       </div>
-      <div class="pmx-projects" role="group" aria-label="全部项目">
+      <div class="pmx-projects" bind:this={projectList} role="group" aria-label="全部项目">
         {#each visibleProjects as item (item.manifest.workspaceId)}
           {@const id = item.manifest.workspaceId}
           <button
@@ -896,7 +1029,10 @@
             class:active={id === viewId}
             aria-current={id === viewId ? "true" : undefined}
             data-project-id={id}
-            title={`${item.manifest.name} · ${item.manifest.repositories.length} 个仓库${item.sourcePath ? `\n共享清单：${item.sourcePath}` : ""}\n右键查看更多操作`}
+            tabindex={id === projectTabStop ? 0 : -1}
+            onkeydown={(event) => listNavigation(event, false)}
+            disabled={!!busy}
+            title={busyReason ?? `${item.manifest.name} · ${item.manifest.repositories.length} 个仓库${item.sourcePath ? `\n共享清单：${item.sourcePath}` : ""}\n右键查看更多操作`}
             onclick={() => view(id)}
             oncontextmenu={(event) => projectMenu(event, item)}
           >
@@ -1059,8 +1195,8 @@
                   <button
                     class="icon-btn sm"
                     aria-label="修改项目名称"
-                    title={editReason ?? "修改项目名称"}
-                    disabled={Boolean(busy) || Boolean(current.error)}
+                    title={reviewing ? "完成位置选择后可改名" : editReason ?? "修改项目名称"}
+                    disabled={reviewing || Boolean(busy) || Boolean(current.error)}
                     onclick={startRename}
                   ><Icon name="pencil" size={13} /></button>
                 </div>
@@ -1071,6 +1207,7 @@
                 </div>
               </div>
             {/if}
+            {#if !reviewing}
             <div class="pm-head-actions">
               <button type="button" class="btn btn-secondary btn-sm" bind:this={overviewButton}
                 disabled={!!busy || !current.manifest.repositories.length}
@@ -1095,8 +1232,9 @@
                 onclick={() => (confirmDelete = !confirmDelete)}
               ><Icon name="trash" size={13} />{current.sourcePath ? "取消关联清单" : "移除本地项目"}</button>
             </div>
+            {/if}
           </header>
-          {#if confirmDelete}
+          {#if confirmDelete && !reviewing}
             <section class="pm-panel pm-danger-panel" aria-label={current.sourcePath ? "确认取消关联清单" : "确认移除本地项目"}>
               <p class="pm-danger-copy">
                 {#if current.sourcePath}
@@ -1115,107 +1253,41 @@
           {#if remoteSelectionOpen && currentRemote}
             <section class="pm-panel" aria-label="检查 SSH 仓库位置">
               <label class="label" for="workspace-ssh-paths">远端绝对路径</label>
-              <textarea id="workspace-ssh-paths" class="input" rows="3" bind:value={remoteSelection} disabled={Boolean(busy)} title={busyReason} placeholder={remoteDiscover || repairId ? "/srv/repos" : "每行一个仓库路径"}></textarea>
+              <textarea id="workspace-ssh-paths" class="textarea" rows="3" bind:value={remoteSelection} disabled={Boolean(busy)} title={busyReason} placeholder={remoteDiscover || repairId ? "/srv/repos" : "每行一个仓库路径"}></textarea>
               {#if !repairId}<label><input type="checkbox" bind:checked={remoteDiscover} disabled={Boolean(busy)} title={busyReason} /> 从此 SSH 目录发现仓库</label>{/if}
               <div class="pm-actions">
-                <button class="btn btn-ghost" disabled={Boolean(busy)} title={busyReason} onclick={() => { remoteSelectionOpen = false; repairId = null; }}>取消</button>
+                <button class="btn btn-ghost" disabled={Boolean(busy)} title={busyReason} onclick={cancelCandidates}>取消</button>
                 <button class="btn btn-primary" disabled={Boolean(editReason) || !remoteSelection.trim()} title={editReason ?? (!remoteSelection.trim() ? "先输入远端绝对路径" : undefined)} onclick={inspectRemotePaths}>{remoteDiscover ? "发现远端仓库" : "检查 SSH 路径"}</button>
               </div>
             </section>
           {/if}
-          {#if candidates.length}
-            <section class="pm-panel" aria-label="候选仓库">
-              <header class="pm-panel-head">
-                <h4>{repairId ? `选择一个目录替换此仓库的${candidateHost ? "SSH" : "本机"}位置` : "选择要纳入的仓库"}</h4>
-                <small role="status">匹配 {matchingCandidates.length} / {candidates.length} · 已选 {chosen.size}</small>
-              </header>
-              <div class="pm-inline">
-                <div class="field sm pm-search">
-                  <Icon name="search" size={13} />
-                  <input
-                    aria-label="搜索候选仓库"
-                    placeholder="搜索候选名称或完整路径"
-                    bind:value={candidateQuery}
-                    onkeydown={(e) => escapeClears(e, () => (candidateQuery = ""), candidateQuery.length > 0)}
-                  />
-                  {#if candidateQuery}
-                    <button type="button" class="field-clear" aria-label="清空候选搜索" onclick={() => (candidateQuery = "")}><Icon name="x" size={12} /></button>
-                  {/if}
-                </div>
-                {#if !repairId}
-                  <button
-                    class="btn btn-ghost btn-sm"
-                    disabled={Boolean(busy) || !matchingCandidates.some((candidate) => !candidate.error)}
-                    title={busyReason ?? "仅选择当前搜索结果，保留筛选外的选择。"}
-                    onclick={() => selectMatching(true)}
-                  >全选当前结果</button>
-                  <button
-                    class="btn btn-ghost btn-sm"
-                    disabled={Boolean(busy) || !matchingCandidates.some((candidate) => chosen.has(candidate.path))}
-                    title={busyReason ?? "仅清除当前搜索结果的选择，保留筛选外的选择。"}
-                    onclick={() => selectMatching(false)}
-                  >清除当前结果的选择</button>
-                {/if}
-              </div>
-              {#key candidatePage}
-              <div class="preview-members candidate-results">
-                {#each pageCandidates as candidate, index (`${candidate.path}:${index}`)}
-                  <label class="candidate" class:disabled={Boolean(candidate.error)}>
-                    <input
-                      class="checkbox"
-                      type={repairId ? "radio" : "checkbox"}
-                      name="candidate"
-                      checked={chosen.has(candidate.path)}
-                      disabled={Boolean(busy) || Boolean(candidate.error)}
-                      title={busyReason ?? candidate.error ?? undefined}
-                      onchange={() => {
-                        if (repairId) {
-                          chosen.clear();
-                          chosen.add(candidate.path);
-                        } else toggle(candidate.path);
-                      }}
-                    />
-                    <span class="candidate-text">
-                      <strong>{candidate.name}</strong>
-                      <span class="project-path">{candidate.path}</span>
-                      {#if candidate.error}<span class="project-error">{candidate.error}</span>{/if}
-                    </span>
-                  </label>
-                {:else}
-                  <p class="project-note">没有匹配的候选，换个名称或路径；筛选外的选择仍然保留。</p>
-                {/each}
-              </div>
-              {/key}
-              {#if pageCount > 1}
-                <nav class="pm-actions" aria-label="候选仓库分页">
-                  <button class="btn btn-ghost btn-sm" disabled={candidatePage === 0} title={candidatePage === 0 ? "已是第一页" : "查看上一页候选"} onclick={() => candidatePage--}>上一页</button>
-                  <span>{candidatePage + 1} / {pageCount}</span>
-                  <button class="btn btn-ghost btn-sm" disabled={candidatePage + 1 >= pageCount} title={candidatePage + 1 >= pageCount ? "已是最后一页" : "查看下一页候选"} onclick={() => candidatePage++}>下一页</button>
-                </nav>
-              {/if}
-              <div class="pm-actions">
-                <button class="btn btn-ghost" disabled={Boolean(busy)} title={busyReason} onclick={() => { candidates = []; chosen.clear(); repairId = null; candidateHost = null; }}>取消</button>
-                <button
-                  class="btn btn-primary"
-                  disabled={Boolean(busy) || !chosen.size}
-                  title={busyReason ?? (!chosen.size ? "请先选择至少一个可读取的仓库目录。" : undefined)}
-                  onclick={add}
-                >确认{repairId ? "重新关联" : `纳入 ${chosen.size} 个位置`}</button>
-              </div>
-            </section>
-          {/if}
+          {#if review}
+            {#key review}
+              <ProjectCandidates
+                {review}
+                {busyReason}
+                staleReason={reviewReason}
+                missing={isLocationMissing}
+                onApply={(paths, oldPath) => void add(paths, oldPath)}
+                onCancel={cancelCandidates}
+              />
+            {/key}
+          {:else if !remoteSelectionOpen}
           <div class="pm-inline pm-members-bar">
             <div class="field sm pm-search">
               <Icon name="search" size={13} />
               <input
                 aria-label="搜索项目仓库"
-                placeholder="搜索仓库名称或完整路径"
+                placeholder="搜索仓库、分支或路径"
                 bind:value={query}
                 bind:this={memberSearch}
-                onkeydown={(e) => escapeClears(e, () => (query = ""), query.length > 0)}
+                onkeydown={(e) => {
+                  escapeClears(e, () => (query = ""), query.length > 0);
+                  listNavigation(e, true);
+                }}
               />
               {#if query}
-                <button type="button" class="field-clear" aria-label="清除搜索" onclick={() => (query = "")}><Icon name="x" size={12} /></button>
+                <button type="button" class="field-clear" aria-label="清除搜索" onclick={() => { query = ""; memberSearch?.focus(); }}><Icon name="x" size={12} /></button>
               {/if}
             </div>
             {#if current.manifest.repositories.length > 0 && (favoriteCount > 0 || brokenCount > 0)}
@@ -1250,15 +1322,28 @@
               {/if}
             </div>
           </div>
-          <div class="project-members" role="list">
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="project-members" role="list" bind:this={membersList}
+            onfocusin={(event) => (focusedMemberId = (event.target as HTMLElement).closest<HTMLElement>("[data-repository-id]")?.dataset.repositoryId ?? null)}
+            onkeydown={(event) => listNavigation(event, true)}
+          >
             {#each filtered as repo (repo.id)}
+              {@const tabIndex = memberTabStop === repo.id ? 0 : -1}
               {@const favorite = favoriteSet.has(repo.id)}
               {@const locals = localLocationsOf(repo)}
               {@const openable = preferredLocation(repo)}
               {@const broken = isRepoBroken(repo)}
               {@const isCurrent = isRepoCurrent(repo)}
               {@const branch = branchOf(repo)}
-              <article class="project-member" class:broken role="listitem" data-repository-id={repo.id} oncontextmenu={(event) => memberMenu(event, repo)} ondblclick={() => !isCurrent && openable && onOpenRepo?.(openable.path, openable.projectHostId)}>
+              <article
+                class="project-member" class:broken role="listitem" data-repository-id={repo.id}
+                oncontextmenu={(event) => memberMenu(event, repo)}
+                ondblclick={(event) => {
+                  if (busy || isCurrent || !openable || (event.target as Element).closest("button")) return;
+                  onOpenRepo?.(openable.path, openable.projectHostId);
+                }}
+              >
                 <span class="pm-badge" style={"--hue:" + hueOf(repo.locations[0]?.path ?? repo.id)} aria-hidden="true">{initial(repo.name)}</span>
                 <div class="member-main">
                   <div class="member-title">
@@ -1280,10 +1365,17 @@
                 </div>
                 <div class="member-actions">
                   {#if !isCurrent && openable && onOpenRepo}
-                    <button class="btn btn-secondary btn-sm project-member-primary" disabled={Boolean(busy)} title={busyReason ?? `打开 ${openable.path}`} aria-label={`打开 ${repo.name}`} onclick={() => onOpenRepo(openable.path, openable.projectHostId)}>打开</button>
+                    <button tabindex={tabIndex} class="btn btn-secondary btn-sm project-member-primary" disabled={Boolean(busy)} title={busyReason ?? `打开 ${openable.path}`} aria-label={`打开 ${repo.name}`} onclick={() => onOpenRepo(openable.path, openable.projectHostId)}>打开</button>
+                  {/if}
+                  {#if repo.locations.length > 1}
+                    <button type="button" tabindex={tabIndex} class="icon-btn sm location-choices"
+                      aria-label={`选择 ${repo.name} 的仓库位置`} aria-haspopup="menu"
+                      disabled={!!busy} title={busyReason ?? "打开或复制指定位置"} onclick={(event) => memberMenu(event, repo)}
+                    ><Icon name="more" size={14} /></button>
                   {/if}
                   {#if current.sourcePath}
                     <button
+                      tabindex={tabIndex}
                       class="icon-btn sm"
                       disabled={Boolean(busy) || Boolean(current.error)}
                       aria-label={`在 Cliora 中定位 ${repo.name}`}
@@ -1293,13 +1385,14 @@
                   {/if}
                   {#if broken}
                     <!-- 失效成员的主操作就是修复：用文字按钮而不是含义不明的图标。 -->
-                    <button class="btn btn-secondary btn-sm project-member-repair" disabled={Boolean(busy) || Boolean(current.error)} aria-label="重新关联目录" title={editReason ?? "选择本机目录，替换这个仓库已失效的位置"} onclick={() => void choosePaths(false, repo.id)}><Icon name="folder" size={13} />重新关联</button>
+                    <button tabindex={tabIndex} class="btn btn-secondary btn-sm project-member-repair" disabled={Boolean(busy) || Boolean(current.error)} aria-label="重新关联目录" title={editReason ?? "选择本机目录，替换这个仓库已失效的位置"} onclick={() => void choosePaths(false, repo.id)}><Icon name="folder" size={13} />重新关联</button>
                   {:else}
-                    <button class="icon-btn sm project-member-repair" disabled={Boolean(busy) || Boolean(current.error)} aria-label="重新关联目录" title={editReason ?? "换成本机另一个目录"} onclick={() => void choosePaths(false, repo.id)}><Icon name="folder" size={13} /></button>
+                    <button tabindex={tabIndex} class="icon-btn sm project-member-repair" disabled={Boolean(busy) || Boolean(current.error)} aria-label="重新关联目录" title={editReason ?? "换成本机另一个目录"} onclick={() => void choosePaths(false, repo.id)}><Icon name="folder" size={13} /></button>
                   {/if}
-                  <button class="icon-btn sm danger" disabled={Boolean(busy) || Boolean(current.error)} aria-label="移除项目关联" title={editReason ?? "只从项目名单移除，不删除文件"} onclick={() => removeMember(repo)}><Icon name="x" size={13} /></button>
+                  <button tabindex={tabIndex} class="icon-btn sm danger" disabled={Boolean(busy) || Boolean(current.error)} aria-label="移除项目关联" title={editReason ?? "只从项目名单移除，不删除文件"} onclick={() => requestRemoval(repo)}><Icon name="x" size={13} /></button>
                 </div>
                 <button
+                  tabindex={tabIndex}
                   class="icon-btn sm pm-star"
                   class:on={favorite}
                   aria-pressed={favorite}
@@ -1312,10 +1405,14 @@
             {:else}
               <div class="pm-empty">
                 <Icon name={query || memberFilter !== "all" ? "search" : "folder-plus"} size={20} />
-                <p>{query || memberFilter !== "all" ? "没有匹配的仓库，换个搜索词或切换筛选。" : "项目还没有仓库。用「批量选择仓库」或「从目录发现」纳入。"}</p>
+                <p>{query || memberFilter !== "all" ? "没有匹配的仓库" : "项目还没有仓库。用「批量选择仓库」或「从目录发现」纳入。"}</p>
+                {#if query || memberFilter !== "all"}
+                  <button class="link-btn" onclick={() => { query = ""; memberFilter = "all"; memberSearch?.focus(); }}>清除筛选</button>
+                {/if}
               </div>
             {/each}
           </div>
+          {/if}
         </section>
       {:else if !preview}
         {#if data.projects.length > 0}
@@ -1336,13 +1433,36 @@
 </Modal>
 {/if}
 
+{#if removal && project && !suspended}
+  {@const member = removal.member}
+  <ConfirmDialog
+    title="从项目移除仓库"
+    titleId="project-member-remove-title"
+    icon="alert"
+    message={`从「${project.manifest.name}」移除「${member.name}」及其全部 ${member.locations.length} 个位置的关联。`}
+    targets={member.locations.map((location) => ({
+      name: location.path,
+      icon: location.hostId === data.hostId ? "folder" : "globe",
+      detail: location.hostId === data.hostId ? "本机" : remoteProjectHosts.find((item) => item.workspaceHostId === location.hostId)?.host ?? "其他主机",
+    }))}
+    notes={[
+      { tone: "ok", text: "保留磁盘目录、Git 历史、草稿和已经打开的仓库标签。" },
+      ...(project.sourcePath ? [{ tone: "warn" as const, text: "确认会更新共享清单，其他使用者读取后也会看到新的成员列表。" }] : []),
+    ]}
+    confirmBlocked={currentKey !== removal.key ? changedReason : editReason}
+    confirmLabel="移除关联"
+    onConfirm={() => void removeMember()}
+    onCancel={() => (removal = null)}
+  />
+{/if}
+
 {#if menu}
   <ContextMenu request={menu} onClose={() => (menu = null)} />
 {/if}
 
 <style>
-  .pmx { display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 0; height: min(640px, calc(100vh - 200px)); min-height: 360px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
-  .pmx-side { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--surface-2); }
+  .pmx { display: grid; grid-template-columns: clamp(204px, 22cqi, 238px) minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; background: var(--surface); }
+  .pmx-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); background: var(--surface-2); }
   .pmx-side-search { margin: 10px 10px 6px; }
   .pmx-create { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(420px, 100%); margin: auto; padding: 28px 24px; text-align: center; }
   .pmx-create { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); }
@@ -1362,13 +1482,20 @@
   .pmx-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
   .pmx-dot.danger { background: var(--danger); }
   .pmx-side-empty { margin: 12px; color: var(--fg-subtle); font-size: var(--text-sm); text-align: center; }
-  .pmx-side-foot { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
+  .pmx-side-foot { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 6px; border-top: 1px solid var(--border); }
   .pmx-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 14px 16px; }
-  .pmx-main > * { flex-shrink: 0; }
+  .pmx-main > :not(.pm-project) { flex-shrink: 0; }
+  .pm-inline.pm-members-bar { flex-wrap: wrap; gap: var(--space-6); }
+  .pm-members-bar .pm-search { flex: 1 1 172px; min-width: 152px; }
+  .pm-members-bar .spacer { display: none; }
+  .pmx-side-foot :global(.btn) { padding-inline: var(--space-6); }
+  .pmx-main { overscroll-behavior: contain; }
+  .project-members:focus-within { border-color: var(--control-border); }
+  .project-member:focus-within { background: var(--accent-softer); }
   .pm-inline { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
   .pm-inline > .input { flex: 1; min-width: 180px; }
   .pm-search { flex: 1 1 220px; min-width: 180px; }
-  .pm-add-group { display: inline-flex; flex: none; align-items: center; gap: 6px; margin-left: auto; }
+  .pm-add-group { display: inline-flex; max-width: 100%; flex-wrap: wrap; flex: none; align-items: center; gap: 6px; margin-left: auto; }
   .pm-msg { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 10px; border-radius: var(--radius); background: var(--surface-2); color: var(--fg-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
   .pm-msg.ok { background: var(--success-soft); color: var(--success-text); }
   .pm-msg.danger { background: var(--danger-soft); color: var(--danger-text); }
@@ -1379,25 +1506,23 @@
   .pm-avatar { width: 38px; height: 38px; font-size: var(--text-lg); }
   .pm-avatar.sm { width: 26px; height: 26px; font-size: var(--text-sm); border-radius: var(--radius-sm); }
   .pm-badge { width: 28px; height: 28px; font-size: var(--text-sm); border-radius: var(--radius-sm); }
-  .pm-title-block { display: grid; gap: 3px; flex: 1 1 240px; min-width: 0; }
+  .pm-title-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; flex: 1 1 225px; min-width: 0; }
   .pm-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .pm-title h3 { margin: 0; font-size: var(--text-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .pm-sub { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+  .pm-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .pm-rename { flex: 1 1 280px; }
   .pm-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-left: auto; }
   .pm-scope-on { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pm-tag, .pm-current-badge { flex: none; height: 20px; padding: 0 7px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pm-tag.shared, .pm-current-badge { background: var(--accent-soft); color: var(--accent-text); }
-  .pm-source { flex: 1 1 160px; min-width: 0; }
+  .pm-source { flex: 1; min-width: 0; }
   .spacer { flex: 1; }
   h3 { margin: 0; font-size: var(--text-md); }
-  h4 { margin: 0; font-size: var(--text-base); }
   small { color: var(--fg-subtle); font-size: var(--text-xs); font-weight: 400; white-space: nowrap; }
   .project-path { display: block; height: 18px; font: var(--text-xs)/18px var(--mono); color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .project-path.muted { color: var(--fg-subtle); }
   .project-path em { font-style: normal; font-family: var(--font); color: var(--fg-subtle); }
   .project-path em.missing-note { color: var(--danger-text); }
-  .project-note { color: var(--fg-muted); font-size: var(--text-sm); margin: 6px 0; }
   .project-error { color: var(--danger-text); font-size: var(--text-sm); overflow-wrap: anywhere; }
   .pm-panel { display: grid; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-2); padding: 12px; }
   .pm-danger-panel { background: var(--danger-soft); }
@@ -1410,16 +1535,9 @@
   .pm-confirm { display: flex; align-items: center; gap: 8px; color: var(--warning-text); font-size: var(--text-sm); }
   .pm-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .preview-members { max-height: 220px; overflow: auto; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; }
-  .candidate-results { max-height: min(240px, 28vh); padding: 4px; }
-  .candidate { display: flex; gap: 10px; padding: 6px 8px; align-items: flex-start; border-radius: var(--radius-sm); cursor: pointer; }
-  .candidate:hover { background: var(--hover); }
-  .candidate.disabled { cursor: not-allowed; background: var(--surface-2); color: var(--fg-subtle); }
-  .candidate.disabled strong { color: var(--fg-subtle); }
-  .candidate > input { margin-top: 2px; }
-  .candidate-text { display: grid; min-width: 0; }
   .pm-filters { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-  .pm-filter-pill { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border-radius: var(--radius-pill); border: 1px solid var(--control-border); background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
-  .pm-filter-pill:hover { border-color: var(--control-border-hover); color: var(--fg); }
+  .pm-filter-pill { display: inline-flex; align-items: center; height: 27px; padding: 0 7px; border-radius: var(--radius-sm); border: 1px solid transparent; background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+  .pm-filter-pill:hover { background: var(--hover); color: var(--fg); }
   .pm-filter-pill[aria-pressed="true"] { border-color: transparent; background: var(--accent-soft); color: var(--accent-text); }
   .pm-filter-pill.warn[aria-pressed="true"] { border-color: transparent; background: var(--warning-soft); color: var(--warning-text); }
   /* 滚动条常驻占位：悬停引起的任何细微高度变化都不会让滚动条出现/消失、整列来回换行抖动。 */
@@ -1441,9 +1559,12 @@
      透明度直接切换、不做过渡：透明度动画会让 WebKit 在悬停时临时把这块提升为合成层，
      同一行的名称与分支随之换一种栅格化方式，鼠标划过时整行文字跟着抖。
      不用 visibility：隐藏的按钮无法用键盘聚焦，focus-within 就永远显示不出来。 */
-  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 28px; opacity: 0; }
+  .member-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 28px; }
+  .member-actions > :global(.icon-btn):not(.location-choices) { opacity: 0; }
+  .member-actions .project-member-primary { background: transparent; box-shadow: none; color: var(--fg-muted); }
+  .member-actions .project-member-primary:hover { background: var(--hover); color: var(--accent-text); }
   .member-actions :global(.btn), .member-actions :global(.icon-btn) { flex: none; }
-  .project-member.broken .member-actions, .project-member:hover .member-actions, .project-member:focus-within .member-actions { opacity: 1; }
+  .project-member:is(.broken, :hover, :focus-within) .member-actions > :global(.icon-btn) { opacity: 1; }
   .pm-star { color: var(--fg-subtle); }
   .pm-star.on, .pm-star[aria-pressed="true"] { background: transparent; color: var(--warning); }
   .pm-star:hover:not(:disabled) { background: var(--hover); }
@@ -1451,7 +1572,21 @@
   .pm-empty { display: grid; justify-items: center; gap: 6px; padding: 28px 16px; color: var(--fg-subtle); text-align: center; }
   .pm-empty.grow { flex: 1; align-content: center; }
   .pm-empty p { margin: 0; font-size: var(--text-sm); }
-  @media (max-width: 760px) {
+  @container modal-body (max-width: 960px) {
+    .pmx-main { padding: var(--space-12); }
+    .pm-head { gap: var(--space-6) var(--space-10); }
+    .pm-head-actions { flex-basis: 100%; }
+    .pm-title h3 { font-size: var(--text-md); }
+    .pm-avatar:not(.sm) { width: 34px; height: 34px; }
+    .pm-sub { gap: var(--space-6); }
+    .pmx-side-search { margin-inline: var(--space-8); }
+    .pm-add-group { margin-left: auto; }
+    .pm-filters { gap: 0; }
+    .pm-filter-pill { padding-inline: 6px; }
+    .pm-members-bar .pm-search { flex-basis: 150px; }
+    .project-member { padding-inline: var(--space-8); gap: var(--space-8); }
+  }
+  @container modal-body (max-width: 760px) {
     .pmx { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: calc(100vh - 160px); }
     .pmx-side { border-right: 0; border-bottom: 1px solid var(--border); max-height: 200px; }
   }

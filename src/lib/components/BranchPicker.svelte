@@ -35,6 +35,8 @@
     current: string | null;
     /** 只允许本地分支（合并目标只能是本地分支）。 */
     localOnly?: boolean;
+    /** 新建工作区仍允许选择被占用的分支来查看占用路径。 */
+    showWorktree?: boolean;
     /** 不可选的分支（例如另一端已经选中的那个）及原因。 */
     exclude?: string | null;
     excludeReason?: string;
@@ -58,6 +60,8 @@
      * 用于远程上存在、本地还没获取到的分支，例如合并请求的目标分支。
      */
     allowCustom?: boolean;
+    searchPlaceholder?: string;
+    customNote?: string;
     /**
      * 自定义「按输入新建」的顶部选项：返回 null 表示这次输入不提供。给了它就不再用 allowCustom 的默认文案。
      * 例如上游选择器里输入名字后，顶部出现「新建远程分支 origin/xxx」。
@@ -74,6 +78,7 @@
     value,
     current,
     localOnly = false,
+    showWorktree = false,
     exclude = null,
     excludeReason = "另一端已经选了它",
     disabled = false,
@@ -85,6 +90,8 @@
     placeholder = "选择分支",
     size = "lg",
     allowCustom = false,
+    searchPlaceholder,
+    customNote = "本地没有这个分支，按输入的名字使用",
     customOption,
     localHeading = "本地分支",
     onChange,
@@ -131,7 +138,9 @@
       if (needle && !branch.name.toLowerCase().includes(needle)) continue;
       const isCurrent = !branch.remote && branch.name === current;
       let reason: string | null = null;
-      let note: string | null = null;
+      let note: string | null = showWorktree && !branch.remote
+        ? branch.current ? "当前工作区" : branch.worktree ? "其他工作区" : null
+        : null;
       if (branch.name === exclude) {
         reason = excludeReason;
         note = "已选";
@@ -160,7 +169,7 @@
     const custom: Option[] = made && !branches.some((branch) => branch.name === made.name)
       ? [{ name: made.name, text: made.text, icon: "plus", remote: true, current: false, isDefault: false, main: false, merged: false, reason: null, note: made.note }]
       : !customOption && allowCustom && typed && !/\s/.test(typed) && !branches.some((branch) => branch.name === typed)
-      ? [{ name: typed, text: `使用「${typed}」`, icon: "plus", remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: "本地没有这个分支，按输入的名字使用" }]
+      ? [{ name: typed, text: `使用「${typed}」`, icon: "plus", remote: false, current: false, isDefault: false, main: false, merged: false, reason: null, note: customNote }]
       : [];
     return [
       ...custom,
@@ -327,7 +336,7 @@
       <span class="branch-picker-name special">{selectedExtra.label}</span>
     {:else}
       <span class={`branch-picker-icon ${selected?.remote ? "remote" : ""}`} class:main={mainSet.has(value)}><Icon name={mainSet.has(value) ? "star" : selected?.remote ? "cloud" : "branch"} size={size === "md" ? 13 : 15} /></span>
-      <span class="branch-picker-name" class:empty={!value}>{value || placeholder}</span>
+      <span class="branch-picker-name" class:is-placeholder={!value}>{value || placeholder}</span>
       {#if value && value === current}<span class="branch-picker-tag">当前</span>{/if}
       {#if selected?.remote}<span class="branch-picker-tag remote">远程</span>{/if}
     {/if}
@@ -338,7 +347,7 @@
     <Popover
       anchor={trigger}
       {label}
-      placeholder={allowCustom || customOption ? "搜索或输入分支名" : localOnly ? "搜索本地分支" : "搜索本地或远程分支"}
+      placeholder={searchPlaceholder ?? (allowCustom || customOption ? "搜索或输入分支名" : localOnly ? "搜索本地分支" : "搜索本地或远程分支")}
       searchLabel={`搜索${label}`}
       width={340}
       matchAnchor

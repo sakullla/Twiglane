@@ -1,19 +1,6 @@
 <script module lang="ts">
   import type { GitActivityEntry } from "../types";
 
-  const HEIGHT_KEY = "twiglane.activityLog.height";
-  const MIN_HEIGHT = 140;
-  const WORKBENCH_RESERVE = 200;
-
-  function loadHeight(): number | null {
-    try {
-      const value = Number(localStorage.getItem(HEIGHT_KEY));
-      return Number.isFinite(value) && value >= MIN_HEIGHT ? value : null;
-    } catch {
-      return null;
-    }
-  }
-
   export function formatActivityTime(ms: number): string {
     if (!Number.isFinite(ms) || ms <= 0) return "--:--:--";
     try {
@@ -71,9 +58,14 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
+  import { createDrawerSize } from "../drawer-size.svelte";
+  import PaneResizer from "./PaneResizer.svelte";
   import { api } from "../api";
   import { normalizeError } from "../errors";
+  import { queryTokens } from "../palette-match";
+  import { isImeComposing } from "../shortcut-bindings.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
   import Icon from "./Icon.svelte";
 
   type FilterMode = "all" | "write" | "error";
@@ -87,6 +79,7 @@
   interface Props {
     path: string;
     open: boolean;
+    maximized?: boolean;
     /** 仓库代次变化时在展开状态下自动刷新活动日志。 */
     generation?: number;
     onClose: () => void;
@@ -100,6 +93,7 @@
   let {
     path,
     open,
+    maximized = $bindable(false),
     generation = 0,
     onClose,
     onCopyText,
@@ -108,16 +102,20 @@
   }: Props = $props();
 
   let panel = $state<HTMLElement | null>(null);
-  let entries = $state<GitActivityEntry[]>([]);
+  let entries = $state.raw<GitActivityEntry[]>([]);
+  let searchField = $state<HTMLInputElement | null>(null);
+  let prompt = $state.raw<{ path: string; count: number; hidden: number; serial: number } | null>(null);
+  let clearSerial = 0;
+  let queuedRefresh = false;
   let loading = $state(false);
   let clearing = $state(false);
   let error = $state<string | null>(null);
   let filter = $state<FilterMode>("all");
   let keyword = $state("");
   let expandedIds = $state<Set<number>>(new Set());
-  let maximized = $state(false);
-  let height = $state<number | null>(loadHeight());
-  let resizing = $state(false);
+  const size = createDrawerSize(
+    "twiglane.activityLog.height", () => panel, () => open, () => maximized, (value) => onHeightChange?.(value),
+  );
 
   let loadSerial = 0;
   let loadedRepo = "";
@@ -130,108 +128,72 @@
     untrack(() => onErrorCountChange?.(count));
   });
 
-  let filteredEntries = $derived.by(() => {
-    const q = keyword.trim().toLocaleLowerCase();
-    return entries.filter((entry) => {
+  const index = $derived(entries.map((entry) => [
+    "git", ...entry.args, formatActivityTime(entry.timestampMs),
+    entry.source === "remote" ? "远端 ssh remote" : "本地 local",
+    entry.kind === "write" ? "写入 write" : "读取 read",
+    formatActivityStatus(entry), entry.status, formatActivityDuration(entry.durationMs),
+    entry.stdoutExcerpt, entry.stderrExcerpt,
+  ].join(" ").toLowerCase()));
+  const filteredEntries = $derived.by(() => {
+    const words = queryTokens(keyword);
+    if (!words.length && filter === "all") return entries;
+    const search = words.length ? index : null;
+    return entries.filter((entry, i) => {
       if (filter === "write" && entry.kind !== "write") return false;
       if (filter === "error" && entry.status !== "error") return false;
-      if (!q) return true;
-      const haystack = [
-        "git",
-        ...entry.args,
-        entry.source === "remote" ? "远端 ssh remote" : "本地 local",
-        entry.kind === "write" ? "写入 write" : "读取 read",
-        formatActivityStatus(entry),
-        entry.exitCode !== null ? String(entry.exitCode) : "",
-        entry.stdoutExcerpt,
-        entry.stderrExcerpt,
-      ]
-        .join(" ")
-        .toLocaleLowerCase();
-      return haystack.includes(q);
+      return !search || words.every((word) => search[i].includes(word));
     });
   });
 
-  function clampHeight(value: number): number {
-    const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
-    const maxHeight = Math.max(MIN_HEIGHT, viewport - WORKBENCH_RESERVE);
-    return Math.max(MIN_HEIGHT, Math.min(Math.round(value), maxHeight));
+  function clearSearch(all = false) {
+    if (all) filter = "all";
+    keyword = "";
+    searchField?.focus();
   }
 
-  function saveHeight(value: number): void {
-    try {
-      localStorage.setItem(HEIGHT_KEY, String(value));
-    } catch {
-      // 本机存储不可用时跳过持久化。
-    }
-  }
-
-  let lastReportedHeight = -1;
-  function reportHeight(next: number): void {
-    if (next === lastReportedHeight) return;
-    lastReportedHeight = next;
-    onHeightChange?.(next);
-  }
-
-  function measuredPanelHeight(): number {
-    if (!open || !panel) return 0;
-    const rectHeight = Math.round(panel.getBoundingClientRect().height);
-    let current = rectHeight;
-    if (current <= 0) {
-      const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
-      if (maximized) current = Math.max(MIN_HEIGHT, Math.round(viewport - 66));
-      else if (height !== null) current = Math.round(height);
-      else current = Math.round(Math.min(320, Math.max(180, viewport * 0.34)));
-    }
-    const viewport = typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 720;
-    const maxOffset = Math.max(0, viewport - 180);
-    return Math.min(current, maxOffset);
-  }
-
-  function syncPanelHeight(): void {
-    reportHeight(measuredPanelHeight());
-  }
-
-  $effect(() => {
-    const isOpen = open;
-    const target = panel;
-    if (!isOpen || !target) return;
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncPanelHeight);
-    observer?.observe(target);
-    window.addEventListener("resize", syncPanelHeight);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", syncPanelHeight);
-    };
-  });
-
-  $effect(() => {
-    const isOpen = open;
-    const target = panel;
-    void height;
-    void maximized;
-    if (!isOpen || !target) {
-      untrack(() => reportHeight(0));
+  function navigate(event: KeyboardEvent, id?: number) {
+    if (isImeComposing(event) || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const key = event.key;
+    if (id === undefined && key === "Escape" && keyword) {
+      event.preventDefault();
+      event.stopPropagation();
+      clearSearch();
       return;
     }
-    untrack(syncPanelHeight);
-  });
-
-  onMount(() => {
-    const onWindowResize = () => {
-      if (height !== null) height = clampHeight(height);
-    };
-    window.addEventListener("resize", onWindowResize);
-    return () => window.removeEventListener("resize", onWindowResize);
-  });
+    if (!filteredEntries.length) return;
+    if (id !== undefined && (key === "ArrowLeft" || key === "ArrowRight")) {
+      event.preventDefault();
+      if (expandedIds.has(id) !== (key === "ArrowRight")) toggleExpand(id);
+      return;
+    }
+    const rows = panel?.querySelectorAll<HTMLButtonElement>(".activity-row-toggle");
+    if (!rows?.length) return;
+    const i = id === undefined ? -1 : filteredEntries.findIndex((entry) => entry.id === id);
+    let target: number;
+    if (key === "ArrowDown" || (id === undefined && key === "Enter")) target = i + 1;
+    else if (key === "ArrowUp") target = i < 0 ? rows.length - 1 : i - 1;
+    else if (id !== undefined && key === "Home") target = 0;
+    else if (id !== undefined && key === "End") target = rows.length - 1;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next = rows[Math.max(0, Math.min(rows.length - 1, target))];
+    next.focus({ preventScroll: true });
+    next.scrollIntoView?.({ block: "nearest" });
+  }
 
   onDestroy(() => {
     loadSerial += 1;
-    reportHeight(0);
+    clearSerial += 1;
   });
 
   async function refreshLog(repoPath = path): Promise<void> {
     if (!repoPath || typeof api.gitActivityLog !== "function") return;
+    if (clearing) {
+      queuedRefresh = true;
+      return;
+    }
     const serial = ++loadSerial;
     loading = true;
     error = null;
@@ -239,6 +201,11 @@
       const list = await api.gitActivityLog(repoPath);
       if (serial !== loadSerial || repoPath !== path) return;
       entries = Array.isArray(list) ? list : [];
+      if (expandedIds.size) {
+        const live = new Set(entries.map((entry) => entry.id));
+        expandedIds = new Set([...expandedIds].filter((id) => live.has(id)));
+      }
+      if (prompt) prompt = null;
     } catch (err) {
       if (serial !== loadSerial || repoPath !== path) return;
       error = normalizeError(err).message;
@@ -256,34 +223,61 @@
       if (currentPath !== loadedRepo) {
         loadedRepo = currentPath;
         loadSerial += 1;
+        clearSerial += 1;
+        prompt = null;
+        clearing = false;
+        queuedRefresh = false;
+        loading = false;
+        keyword = "";
+        filter = "all";
         entries = [];
         expandedIds = new Set();
         error = null;
       }
-      if (isOpen && currentPath) {
+      if (!isOpen) {
+        if (!clearing) prompt = null;
+        loadSerial += 1;
+        loading = false;
+      } else if (currentPath) {
         void refreshLog(currentPath);
       }
     });
   });
 
+  function askClear() {
+    if (clearing || !entries.length || !path) return;
+    prompt = { path, count: entries.length, hidden: entries.length - filteredEntries.length, serial: loadSerial };
+  }
+
   async function clearLog(): Promise<void> {
-    if (!path || clearing || typeof api.clearGitActivityLog !== "function") return;
+    if (!prompt || prompt.path !== path || clearing || !open || typeof api.clearGitActivityLog !== "function") return;
+    if (prompt.serial !== loadSerial) {
+      prompt = null;
+      return;
+    }
     const repoPath = path;
-    // 作废所有尚未返回的刷新请求，避免清空后被旧刷新结果回填。
+    const serial = ++clearSerial;
     loadSerial += 1;
     loading = false;
     clearing = true;
     error = null;
     try {
       await api.clearGitActivityLog(repoPath);
-      if (repoPath !== path) return;
+      if (serial !== clearSerial || repoPath !== path) return;
       entries = [];
       expandedIds = new Set();
+      filter = "all";
+      keyword = "";
     } catch (err) {
-      if (repoPath !== path) return;
+      if (serial !== clearSerial || repoPath !== path) return;
       error = normalizeError(err).message;
     } finally {
-      clearing = false;
+      if (serial === clearSerial) {
+        clearing = false;
+        prompt = null;
+        if (queuedRefresh && open) void refreshLog(repoPath);
+        queuedRefresh = false;
+      }
     }
   }
 
@@ -300,7 +294,10 @@
       onCopyText(text, label);
       return;
     }
-    void navigator.clipboard?.writeText(text).catch(() => {});
+    const repo = path;
+    void Promise.resolve().then(() => navigator.clipboard.writeText(text)).catch(() => {
+      if (repo === path && open) error = "无法写入剪贴板，请展开记录后手动复制。";
+    });
   }
 
   function collapse(): void {
@@ -311,70 +308,31 @@
     }
   }
 
-  function startResize(event: PointerEvent): void {
-    if (maximized || event.button !== 0 || !panel) return;
-    event.preventDefault();
-    const startY = event.clientY;
-    const startHeight = Math.round(panel.getBoundingClientRect().height) || height || 240;
-    resizing = true;
-    const onMove = (moveEvent: PointerEvent) => {
-      height = clampHeight(startHeight + (startY - moveEvent.clientY));
-    };
-    const onUp = () => {
-      resizing = false;
-      if (height !== null) saveHeight(height);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-  }
-
-  function onResizerKey(event: KeyboardEvent): void {
-    if (maximized) return;
-    const current = height ?? Math.round(panel?.getBoundingClientRect().height ?? 240);
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      height = clampHeight(current + 24);
-      saveHeight(height);
-    } else if (event.key === "ArrowDown") {
-      event.preventDefault();
-      height = clampHeight(current - 24);
-      saveHeight(height);
-    }
-  }
-
-  let panelStyle = $derived(!maximized && height !== null ? `height:${height}px` : undefined);
 </script>
 
 <section
   class="activity-log-panel"
   class:maximized
-  class:resizing
   hidden={!open}
   aria-label="Git 活动日志"
   data-activity-log-panel
-  style={panelStyle}
+  style:height={maximized ? undefined : `${size.height}px`}
   bind:this={panel}
 >
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div
-    class="activity-resizer"
-    role="separator"
-    aria-orientation="horizontal"
-    aria-label="调整 Git 活动日志面板高度"
-    tabindex={open && !maximized ? 0 : -1}
-    onpointerdown={startResize}
-    onkeydown={onResizerKey}
-  ></div>
+  {#if open && !maximized}
+    <PaneResizer
+      class="drawer-resizer activity-resizer" label="调整 Git 活动日志面板高度" orientation="horizontal"
+      title="拖动调整高度，双击或按 Enter 最大化活动日志"
+      value={size.height} min={size.min} max={size.max} fit={size.fit} reverse step={24}
+      onResize={size.resize} onCommit={size.commit} onCancel={size.cancel} reset={() => (maximized = true)}
+    />
+  {/if}
 
   <header class="activity-head" data-activity-header>
     <div class="activity-title">
       <Icon name="activity-log" size={13} />
       <strong>活动日志</strong>
-      <span class="activity-total" title={`当前仓库共 ${entries.length} 条记录`}>{entries.length}</span>
+      <span class="activity-total" title={`当前仓库共 ${entries.length} 条记录`} role="status">{filteredEntries.length === entries.length ? entries.length : `${filteredEntries.length}/${entries.length}`}</span>
     </div>
 
     <div class="segmented activity-filters" role="group" aria-label="活动日志筛选">
@@ -402,6 +360,10 @@
       <Icon name="search" size={12} />
       <input
         type="search"
+        data-activity-search
+        bind:this={searchField}
+        onkeydown={(event) => navigate(event)}
+        title="可按命令、输出、时间和状态组合筛选，按 ↓ 或 Enter 定位记录"
         placeholder="过滤命令或输出…"
         aria-label="过滤 Git 活动日志"
         autocomplete="off"
@@ -413,7 +375,7 @@
           type="button"
           class="icon-btn xs"
           aria-label="清空过滤关键字"
-          onclick={() => (keyword = "")}
+          onclick={() => clearSearch()}
         ><Icon name="x" size={11} /></button>
       {/if}
     </label>
@@ -425,7 +387,7 @@
         type="button"
         class="icon-btn sm"
         data-activity-refresh
-        disabled={loading}
+        disabled={loading || clearing}
         aria-label="刷新活动日志"
         title={loading ? "正在读取活动日志…" : "刷新当前仓库的 Git 活动日志"}
         onclick={() => void refreshLog()}
@@ -446,12 +408,13 @@
         disabled={clearing || entries.length === 0}
         aria-label="清空活动日志"
         title={entries.length === 0 ? "当前仓库没有活动记录" : "清空当前仓库的活动日志"}
-        onclick={() => void clearLog()}
+        onclick={askClear}
       ><Icon name="trash" size={13} /></button>
       <span class="activity-actions-sep" aria-hidden="true"></span>
       <button
         type="button"
         class="icon-btn sm"
+        aria-pressed={maximized}
         aria-label={maximized ? "还原活动日志面板高度" : "最大化活动日志面板"}
         title={maximized ? "还原面板高度" : "最大化面板"}
         onclick={() => (maximized = !maximized)}
@@ -473,23 +436,23 @@
         <span>{error}</span>
         <button type="button" class="btn btn-secondary btn-sm" onclick={() => void refreshLog()}>重试</button>
       </div>
-    {:else if filteredEntries.length === 0}
+    {/if}
+    {#if loading && !entries.length}
+      <div class="activity-state" role="status"><span class="spinner"></span>正在读取 Git 活动日志…</div>
+    {:else if filteredEntries.length === 0 && !error}
       <div class="activity-state" role="status" data-activity-empty>
         {#if entries.length === 0}
-          <span>当前仓库本会话尚无 Git 活动记录。执行获取、暂存、提交等操作后将按时间倒序显示在此（仅驻留内存，自动脱敏）。</span>
+          <span>此仓库还没有活动记录。执行获取、暂存或提交后，脱敏的命令会显示在这里。</span>
         {:else}
           <span>没有匹配当前筛选条件的活动记录。</span>
           <button
             type="button"
             class="btn btn-ghost btn-sm"
-            onclick={() => {
-              filter = "all";
-              keyword = "";
-            }}
+            onclick={() => clearSearch(true)}
           >清除筛选</button>
         {/if}
       </div>
-    {:else}
+    {:else if filteredEntries.length}
       <ul class="activity-list" aria-label="Git 活动日志列表">
         {#each filteredEntries as entry (entry.id)}
           {@const expanded = expandedIds.has(entry.id)}
@@ -507,6 +470,7 @@
                 class="activity-row-toggle"
                 aria-expanded={expanded}
                 aria-label={`展开或收起命令 git ${entry.args.join(" ")} 的输出详情`}
+                onkeydown={(event) => navigate(event, entry.id)}
                 onclick={() => toggleExpand(entry.id)}
               >
                 <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} />
@@ -560,12 +524,20 @@
   </div>
 </section>
 
+{#if prompt}
+  <ConfirmDialog
+    title="清空 Git 活动日志" titleId="activity-clear-title"
+    message={`将清空当前仓库本次会话的全部 ${prompt.count} 条记录${prompt.hidden ? `，包括筛选外的 ${prompt.hidden} 条` : ""}。记录无法恢复，Git 历史和工作区文件不受影响。`}
+    confirmLabel={`清空 ${prompt.count} 条记录`} busy={clearing}
+    onCancel={() => (prompt = null)} onConfirm={() => void clearLog()}
+  />
+{/if}
+
 <style>
   .activity-log-panel {
     display: flex;
     flex-direction: column;
     flex: none;
-    height: clamp(180px, 32vh, 320px);
     min-height: 140px;
     max-height: calc(100% - var(--titlebar-height, 40px) - 160px);
     background: var(--surface);
@@ -586,38 +558,6 @@
     max-height: none;
     z-index: 5;
     border-top: 0;
-  }
-  .activity-log-panel.resizing {
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  .activity-resizer {
-    position: absolute;
-    top: -3px;
-    left: 0;
-    right: 0;
-    height: 6px;
-    cursor: ns-resize;
-    z-index: 2;
-    outline: none;
-  }
-  .activity-resizer::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 2px;
-    height: 2px;
-    background: transparent;
-    transition: background var(--duration-fast) var(--ease);
-  }
-  .activity-resizer:hover::after,
-  .activity-resizer:focus-visible::after,
-  .activity-log-panel.resizing .activity-resizer::after {
-    background: var(--accent);
-  }
-  .activity-log-panel.maximized .activity-resizer {
-    display: none;
   }
   .activity-head {
     display: flex;

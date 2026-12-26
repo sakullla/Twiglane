@@ -122,8 +122,6 @@
     hideRepoSwitch?: boolean;
     /** 多仓工作台的标签条：直接排在标题栏里，不再另占一行。 */
     tabs?: Snippet;
-    /** 分支与同步已显示在侧栏的仓库卡片里时为 true；侧栏收起后回到标题栏。 */
-    repoActionsInSidebar?: boolean;
   }
 
   let {
@@ -182,7 +180,6 @@
     onDiscardBackups,
     hideRepoSwitch = false,
     tabs,
-    repoActionsInSidebar = false,
   }: Props = $props();
 
   const THEMES: { id: Theme; label: string; icon: IconName }[] = [
@@ -414,7 +411,7 @@
         <Icon name="chevron-down" size={13} />
       </button>
     {/if}
-    {#if repo && !repoActionsInSidebar}
+    {#if repo && !tabs}
       <BranchPill {branch} {detached} {upstreamMissing} {branchSync} open={openSwitcher === "branch"} {onBranch} />
     {/if}
   </div>
@@ -443,14 +440,14 @@
     onclick={() => onPalette()}
   >
     <Icon name="search" size={13} />
-    <span class="titlebar-palette-label">搜索或运行命令</span>
+    <span class="titlebar-palette-label"><span>搜索或运行</span>命令</span>
     {#if paletteShortcut}<kbd aria-hidden="true">{paletteShortcut}</kbd>{/if}
   </button>
 
   <span class="titlebar-spacer" data-tauri-drag-region aria-hidden="true"></span>
 
   <div class="titlebar-group titlebar-actions" data-tauri-drag-region>
-    {#if repo && !repoActionsInSidebar}
+    {#if repo && !tabs}
       <SyncControls
         {branch}
         {detached}

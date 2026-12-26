@@ -72,6 +72,9 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
   "branch.switch": "Mod+Shift+B",
   "view.refresh": "Mod+R",
   "rail.toggle": "Mod+B",
+  "view.focus": "Mod+Shift+M",
+  "workbench.overview": "Mod+0",
+  "workbench.reopen": "Mod+Shift+T",
   "palette.open": "Mod+K",
   "dialog.shortcuts": "Mod+/",
   "terminal.toggle": "Mod+`",
@@ -93,6 +96,9 @@ export const DEFAULT_SHORTCUT_BINDINGS: Readonly<Record<string, string>> = Objec
  * 加载时与已保存的用户绑定冲突则由用户绑定胜出，这条新默认键让位（记为显式清除，设置页可见并可恢复默认）。
  */
 export const LATE_DEFAULT_COMMAND_IDS: ReadonlySet<string> = new Set([
+  "view.focus",
+  "workbench.overview",
+  "workbench.reopen",
   "sync.fetch",
   "task.stash",
   "stage.all",
@@ -399,11 +405,9 @@ function eventCodeFallbackKey(code: string | undefined, allowShiftedSymbols: boo
     const letter = code.slice(3);
     if (/^[A-Z]$/.test(letter)) return letter;
   }
+  // macOS 的 ⌥ 加数字也会产生符号。让用户为数字录制的命令优先于按序号切签。
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
   if (allowShiftedSymbols) {
-    if (code.length === 6 && code.startsWith("Digit")) {
-      const digit = code.slice(5);
-      if (/^[0-9]$/.test(digit)) return digit;
-    }
     if (CODE_PUNCTUATION_FALLBACK[code]) return CODE_PUNCTUATION_FALLBACK[code];
   }
   return null;
@@ -440,7 +444,7 @@ export function keyEventToBinding(event: KeyLike): ShortcutValidationResult {
   if (!key || (event.code === "Backquote" && shift)) {
     const fallback = eventCodeFallbackKey(event.code, shift);
     if (fallback) key = fallback;
-  } else if (alt && event.code && event.code.startsWith("Key")) {
+  } else if (alt && event.code && /^(Key|Digit)/.test(event.code)) {
     const fallback = eventCodeFallbackKey(event.code, false);
     if (fallback) key = fallback;
   }
@@ -729,7 +733,7 @@ function candidateBindingsFromEvent(event: KeyLike): string[] {
   }
   pushKey(canonicalizeKeyToken(event.key));
   // macOS ⌥+字母产生组合字符（如 ⌥M -> µ、⌥B -> ∫）；Shift 按下时同步放行数字与标点物理键兜底，
-  // 与 keyEventToBinding 保持完全一致（非 Shift 的 Alt 仍只兜底字母与 Backquote）。
+  // 与 keyEventToBinding 保持完全一致（非 Shift 的 Alt 兜底字母、数字与 Backquote）。
   if (alt && !mod) {
     pushKey(eventCodeFallbackKey(event.code, shift));
   } else if (mod && !alt && shift) {

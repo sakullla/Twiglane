@@ -93,6 +93,10 @@
   let argsText = $state<Record<string, string>>(argsTextOf(untrack(() => draft)));
   let dirty = $state(false);
   let saving = $state(false);
+
+  export function savingChanges() {
+    return saving;
+  }
   let detecting = $state(false);
   let detected = $state<DetectedExternalTool[]>([]);
   let message = $state<{ tone: "error" | "info"; text: string } | null>(null);

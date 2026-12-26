@@ -27,6 +27,7 @@ const readArg = (name, fallback) => {
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
 };
 const projectsOnly = args.includes("--projects");
+const workbench = args.includes("--workbench");
 const full = args.includes("--full");
 /** 批次身份只能由调用方给：这里没有默认工作流，也不会替调用方猜。 */
 const workflowId = readArg("--workflow", "").trim();
@@ -103,7 +104,7 @@ const FOCUS_PROBE = `(el) => {
  * 且按钮自身不被横向截断（scrollWidth 超过 clientWidth）。返回被裁切的控件描述。
  */
 const CLIPPED_ACTIONS = `(() => {
-  const selectors = ['.titlebar button', '.view-switcher button', '.review-completion button', '.composer-commit', '.modal-foot button', '.review-head button'];
+  const selectors = ['.titlebar button', '.view-switcher button', '.review-completion button', '.composer-commit', '.modal-foot button', '.review-head button', '.overview .foot button', '.wb-toolbar .sync-btn', '.repo-tab-overview'];
   const out = [];
   for (const el of document.querySelectorAll(selectors.join(','))) {
     if (el.closest('[inert], [aria-hidden="true"]')) continue;
@@ -590,6 +591,55 @@ function runtimeExceptions(cdp, sessionId) {
     });
 }
 
+/** 从同一组三个检出依次进入改动、历史、总览、快进预览，全程不执行写入。 */
+async function captureWorkbench(cdp, sessionId, shot, focusCheck) {
+  const tabs = ["C:/Users/dev/project/twiglane", "C:/Users/dev/work/design-system", "D:/code/backend/api-gateway"];
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `localStorage.setItem("twiglane.openTabs", JSON.stringify(${JSON.stringify(tabs)}))`,
+  }, sessionId);
+  await navigate(cdp, sessionId, base + "/?experimentalWorkbench=on&projects=1&conflict=none&batch=many");
+  const ready = (condition, label) => waitFor(cdp, sessionId, condition, label);
+  const pointer = (selector) => pointerClick(cdp, sessionId, selector);
+  const active = '.workbench-view[data-active=true]';
+  await ready("document.querySelectorAll('.repo-tab-main').length === 3", "恢复三个仓库标签");
+  await pointer(".repo-tab-main");
+  await ready(`!!document.querySelector('${active} [data-diff-row]') && !!document.querySelector('[data-commit-summary]')`, "改动差异及提交区");
+  await evaluate(cdp, sessionId, typeInto("[data-commit-summary]", "feat: 优化工作台布局与文件导航"));
+  await shot("workbench-changes", "workbench", "仓库工具栏、改动列表与提交区");
+  await focusCheck("workbench");
+
+  await pointer('[data-workbench-toolbar] [data-view="history"]');
+  await ready(`!!document.querySelector('${active} .history-view[aria-busy=false] .history-row[role=option]')`, "历史列表就绪");
+  await pointer(active + " .history-row");
+  await ready(`!!document.querySelector('${active} .commit-files .file-row') && !!document.querySelector('${active} [data-diff-row]')`, "选中提交的文件和差异");
+  await shot("workbench-history", "workbench", "分支图与提交详情");
+
+  await pointer(".repo-tab-overview");
+  await ready("!!document.querySelector('.entry[data-project]')", "可用项目");
+  if (!await evaluate(cdp, sessionId, "!!document.querySelector('.entry[data-project][aria-current]')")) await pointer(".entry[data-project]");
+  await ready("document.querySelectorAll('.overview .location').length === 60", "项目的 60 个仓库");
+  for (const path of ["/work/beta/demo", "service-04"]) {
+    const selector = `.overview .location input[aria-label*="${path}"]:enabled`;
+    await ready(`!!document.querySelector(${JSON.stringify(selector)})`, "可勾选的仓库 " + path);
+    await pointer(selector);
+  }
+  await ready("document.querySelectorAll('.overview .location input:checked').length === 2", "已选位置");
+  await shot("workbench-overview", "workbench", "同名仓库与多选范围");
+  await pointer(".overview .foot .btn-primary");
+  const exclude = '.preview-row input[aria-label*="service-04"]';
+  await ready(`!!document.querySelector(${JSON.stringify(exclude)})`, "快进预览");
+  await pointer(exclude);
+  await pointer(".preview-toggle");
+  const search = ".preview-detail-body .field input";
+  await ready(`!!document.querySelector('${search}')`, "预览明细搜索");
+  await evaluate(cdp, sessionId, typeInto(search, "Legacy"));
+  await ready("document.querySelector('.preview-detail-body')?.innerText.includes('LegacyHome.svelte') && document.querySelector('.overview .foot .btn-primary')?.innerText.includes('确认快进 1 项')", "已排除一项并找到重命名");
+  await shot("workbench-batch", "workbench", "快进清单与跨页重命名查找");
+  await pointer(".overview .foot .btn-secondary");
+  await ready("!!document.querySelector('[data-overview-search]')", "取消预览后回到总览");
+  await focusCheck("overview");
+}
+
 async function main() {
   // 身份只许成套给：只有一半的 workflow/task 说明调用方拼错了参数，不能拿它生成一份半新半空的 manifest。
   if (identity.source === "cli" && (!identity.workflow || !identity.task)) {
@@ -636,10 +686,10 @@ async function main() {
     page: {
       url: base,
       build: "scripts/ui-preview/vite.config.mjs（mock API）",
-      data: projectsOnly ? "?projects=1/missing：60 个项目成员、长名称、同名路径、收藏、外机/缺源快照与项目外仓库" : "scripts/ui-preview/mock-api.ts + mock-files.ts + samples.ts（与 01 基线同一组数据）",
+      data: workbench ? "多仓工作台、三个标签、60 个项目成员与 70 个变更文件" : projectsOnly ? "?projects=1/missing：60 个项目成员、长名称、同名路径、收藏、外机/缺源快照与项目外仓库" : "scripts/ui-preview/mock-api.ts + mock-files.ts + samples.ts（与 01 基线同一组数据）",
       worker: "预览页的 Markdown 解析在工作线程里进行；失败态由 ?remote= / ?commit= / ?doc= / ?search= 参数进入",
     },
-    groups: {
+    groups: workbench ? { workbench: "改动、历史、总览和快进明细在两种主题和两种窗口下分别采集" } : {
       ...(projectsOnly || !full ? { projects: "桌面展示项目管理和项目外仓库，窄窗口展示候选选择和来源失效；每个状态采集一次" } : {}),
       baseline: "changes/history/files/settings/merge 在深浅 × 1280×840/900×600 四种组合都采；start/worktree/composer 按代表组合分摊",
       review: "review/review-comment/review-sources：顶级「审查」视图（mock 深链进入），深浅主题 × 1280×840 与 900×600 各一张",
@@ -648,7 +698,7 @@ async function main() {
         "关键失败/未知状态：sync-unchecked/sync-stale/commit-error/commit-push-error/doc-error/doc-large/" +
         "search-error/filter-error/find-error/review-error/review-feedback-error/review-return-unknown/history-final-error，逐张对应需求",
     },
-    profile: full && !projectsOnly ? "full" : "curated",
+    profile: workbench ? "workbench" : full && !projectsOnly ? "full" : "curated",
     shots: [],
     // 键盘焦点可见性：每种主题 × 尺寸在工作区与审查工作台里真实按 Tab，逐个记录拿到焦点的控件是否画出了焦点指示。
     focusChecks: [],
@@ -722,7 +772,7 @@ async function main() {
             sha256: crypto.createHash("sha256").update(buffer).digest("hex"),
           });
           const errors = [...consoleErrors(cdp, sessionId), ...runtimeExceptions(cdp, sessionId)];
-          if (projectsOnly && errors.length) throw new Error(`${view}: ${JSON.stringify(errors)}`);
+          if ((projectsOnly || workbench) && errors.length) throw new Error(`${view}: ${JSON.stringify(errors)}`);
           console.log("captured", file, `group=${group}`, errors.length > 0 ? `控制台错误 ${errors.length} 条` : "");
         };
 
@@ -801,19 +851,21 @@ async function main() {
               await shot("project-source-missing", "projects", "来源失效仍显示快照与修复入口");
             } else if (narrow) {
               await evaluate(cdp, sessionId, "[...document.querySelectorAll('[data-workspace-manager] button')].find((button) => button.textContent === '从目录发现').click()");
-              await waitFor(cdp, sessionId, "document.querySelectorAll('.candidate-results input').length === 60", "60 个发现候选");
-              await evaluate(cdp, sessionId, typeInto('[aria-label="搜索候选仓库"]', "service-48"));
+              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 120 / 120 · 已选 120') && !!document.querySelector('.candidate-panel nav[aria-label=候选仓库分页]') && !!document.querySelector('.candidate-results input:checked')", "120 个发现候选已分页并全部选中");
+              await evaluate(cdp, sessionId, typeInto('[aria-label="搜索候选仓库"]', "service-108"));
               await waitFor(cdp, sessionId, "document.querySelectorAll('.candidate-results input').length === 1", "候选搜索结果");
               await evaluate(cdp, sessionId, click('.candidate-results input'));
+              await waitFor(cdp, sessionId, "document.querySelector('.candidate-panel [role=status]')?.innerText.includes('匹配 1 / 120 · 已选 119 · 筛选外 119') && !document.querySelector('.candidate-results input:checked')", "只取消匹配项并保留其他页的 119 项");
               await evaluate(cdp, sessionId, "document.querySelector('[aria-label=搜索候选仓库]').closest('section').scrollIntoView({ block: 'center' })");
-              await shot("project-candidates", "projects", "60 个发现候选名称/完整路径搜索，取消匹配项后仍保留筛选外的 59 项选择");
+              await shot("project-candidates", "projects", "120 个发现候选名称/完整路径搜索，取消匹配项后仍保留筛选外的 119 项选择");
             } else {
               await shot("project-manager", "projects", "60 仓名单、批量纳入与目录修复入口");
             }
           }
         };
-        if (projectsOnly) {
-          await captureProjects();
+        if (projectsOnly || workbench) {
+          if (workbench) await captureWorkbench(cdp, sessionId, shot, focusCheck);
+          else await captureProjects();
           await cdp.send("Target.closeTarget", { targetId });
           continue;
         }
@@ -891,6 +943,9 @@ async function main() {
           await waitFor(cdp, sessionId, "!document.querySelector('.review-source-menu')", "收起来源菜单");
         }
         if (wants("merge")) {
+          // 默认数据已经有未合并文件。先进入无冲突的仓库才能实际预检新的分支合并。
+          await navigate(cdp, sessionId, base + "/?conflict=none");
+          await openRepository(cdp, sessionId, "!!document.querySelector('.file-list .file-row') && !document.querySelector('[data-merge-banner]')", "无冲突的工作区");
           await openCommand(cdp, sessionId, "分支合并", "#merge-modal-title");
           await waitFor(cdp, sessionId, "Boolean(document.querySelector('.merge-check[aria-busy=false] .merge-verdict:not(.idle)'))", "合并检查完成");
           await shot("merge", "baseline", "合并弹窗");
@@ -898,7 +953,8 @@ async function main() {
           await waitFor(cdp, sessionId, "!document.querySelector('[role=dialog]')", "关闭合并弹窗");
         }
         if (wants("settings")) {
-          await openCommand(cdp, sessionId, "设置", '[role="dialog"]');
+          // 按需加载期间等待层也会占用对话框，只有设置本身挂载后才可截图。
+          await openCommand(cdp, sessionId, "设置", "#settings-modal-title");
           await shot("settings", "baseline", "设置弹窗");
           await evaluate(cdp, sessionId, pressEscape);
           await waitFor(cdp, sessionId, "!document.querySelector('[role=dialog]')", "关闭设置弹窗");
@@ -960,7 +1016,7 @@ async function main() {
     `<!doctype html><meta charset="utf-8"><title>Twiglane UI 捕获</title><style>body{font:14px system-ui;margin:2rem;background:#16181c;color:#eee}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem}figure{margin:0}img{display:block;width:100%;height:auto}</style><h1>Twiglane UI 捕获</h1><p>${manifest.shots.length} 张 · 浏览器 + mock 数据（不代表真实 Git、桌面应用或 Cliora 实机联动）</p><main>${figures.join("")}</main>`);
 
   console.log(
-    `完成：${manifest.shots.length} 张截图（对照 ${counts("baseline")} / 审查 ${counts("review")} / Markdown ${counts("markdown")} / 失败态 ${counts("failure")}），` +
+    `完成：${manifest.shots.length} 张截图（${Object.keys(manifest.groups).filter(counts).map((key) => key + " " + counts(key)).join(" / ")}），` +
       `输出目录 ${outDir}，manifest ${manifestPath}`,
   );
 }

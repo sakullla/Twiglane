@@ -177,7 +177,8 @@ it("恢复或跳转到超出文件长度的位置时往回读到有内容的一�
   });
   render(FileContent, { props: props({ line: 1516, lineSerial: 1 }) as never });
   await waitFor(() => expect(screen.getByText("正在显示第 759 行起的内容")).toBeTruthy());
-  expect(repositoryFileContent.mock.calls.map((call) => call[2])).toEqual([0, 1515, 758]);
+  expect(repositoryFileContent.mock.calls.map((call) => call[2])).toEqual([1515, 758]);
+  expect(await screen.findByText(/文件比定位目标短/)).toBeTruthy();
   expect(screen.getByText(/第 759–800 行/)).toBeTruthy();
 });
 
@@ -339,6 +340,43 @@ describe("代码页", () => {
     await fireEvent.click(screen.getByRole("option"));
     await waitFor(() => expect(repositoryFileContent).toHaveBeenLastCalledWith(repoPath, "src/App.ts", 89, undefined, 4, 1));
     await view.rerender(props() as never);
+  });
+
+  it("文件搜索组字只提交一次，换词、清空或关闭后不能按旧命中跳行", async () => {
+    const result: RepositoryContentSearch = {
+      generation: 4, query: "说明", scope: "file", scopePath: "src/App.ts",
+      matches: [{ path: "src/App.ts", line: 90, column: 1, text: "说明" }],
+      filesScanned: 1, skipped: [], skippedFiles: 0, truncated: false, textTruncated: false, message: null,
+    };
+    let finish!: (value: RepositoryContentSearch) => void;
+    repositoryFileContent.mockResolvedValue(text());
+    repositoryContentSearch.mockResolvedValueOnce(result)
+      .mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    render(FileContent, { props: props() as never });
+    await fireEvent.click(await screen.findByRole("button", { name: "在文件内搜索" }));
+    const input = await screen.findByLabelText("文件内搜索关键词");
+    await fireEvent.compositionStart(input);
+    await fireEvent.input(input, { target: { value: "说明" } });
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(repositoryContentSearch).not.toHaveBeenCalled();
+    await fireEvent.compositionEnd(input);
+    await fireEvent.input(input, { target: { value: "说明" } });
+    expect(await screen.findByRole("option")).toBeTruthy();
+    expect(repositoryContentSearch).toHaveBeenCalledTimes(1);
+    await fireEvent.input(input, { target: { value: "下一个" } });
+    expect(screen.queryByRole("option")).toBeNull();
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(repositoryFileContent).toHaveBeenCalledTimes(1);
+    await fireEvent.input(input, { target: { value: "" } });
+    finish(result);
+    await tick();
+    expect(screen.queryByRole("option")).toBeNull();
+    await fireEvent.input(input, { target: { value: "文字" } });
+    await fireEvent.keyDown(input, { key: "Escape" });
+    finish(result);
+    await fireEvent.click(screen.getByRole("button", { name: "在文件内搜索" }));
+    expect(screen.queryByRole("option")).toBeNull();
+    expect(screen.getByLabelText("文件内搜索关键词")).toHaveProperty("value", "");
   });
 
   it("选中单行文字后 Ctrl+F：查找框带入选区并全选，立即定位到选区所在行的匹配", async () => {
@@ -1094,6 +1132,13 @@ describe("轻量编辑", () => {
 
     // 明确放弃草稿并重新读取，才换到外部内容的新基线。
     await fireEvent.click(screen.getByRole("button", { name: "放弃草稿并重新读取" }));
+    const dialog = await screen.findByRole("dialog", { name: "放弃这份编辑草稿？" });
+    expect(dialog.textContent).toContain("src/App.ts");
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+    await fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(editorBox()?.value).toBe("我的草稿\n");
+    await fireEvent.click(screen.getByRole("button", { name: "放弃草稿并重新读取" }));
+    await fireEvent.click(screen.getByRole("button", { name: "放弃并重新读取" }));
     await waitFor(() => expect(editorBox()!.value).toBe("外部内容\n"));
     expect(screen.queryByText(/文件在编辑期间被外部修改/)).toBeNull();
   });
@@ -1189,6 +1234,68 @@ describe("轻量编辑", () => {
     await waitFor(() => expect(editorBox()!.value).toBe("留着的草稿\n"));
     await waitFor(() => expect(repositoryEditSnapshot.mock.calls.length).toBeGreaterThan(calls));
     expect(editor.dirty(repoPath).map((session) => session.path)).toEqual(["src/App.ts"]);
+  });
+
+  it("直接在两份草稿间切换，各自保留选区、滚动和查找入口", async () => {
+    repositoryEditSnapshot.mockImplementation(async (_repo: string, path: string) => editSnap({ path }));
+    const { editor, rerender } = await enterEdit();
+    await waitFor(() => expect(editorBox()).toBeTruthy());
+    const first = editorBox()!;
+    await fireEvent.input(first, { target: { value: "第一份独立的草稿" } });
+    first.setSelectionRange(2, 6, "backward");
+    first.scrollTop = 42;
+    await editor.open(repoPath, "src/Other.ts", { generation: 4, nextId: () => 2, onGeneration: vi.fn() });
+    editor.input(repoPath, "src/Other.ts", "另一个文件");
+    repositoryFileContent.mockResolvedValue(text({ path: "src/Other.ts" }));
+    await rerender(props({ editor, path: "src/Other.ts", contentVersion: "o1" }) as never);
+    await waitFor(() => expect(editorBox()?.value).toBe("另一个文件"));
+    expect(editorBox()).not.toBe(first);
+    editorBox()!.setSelectionRange(1, 3);
+    repositoryFileContent.mockResolvedValue(text());
+    await rerender(props({ editor, contentVersion: "v1" }) as never);
+    await waitFor(() => expect(editorBox()?.value).toBe("第一份独立的草稿"));
+    await waitFor(() => expect(editorBox()?.selectionStart).toBe(2));
+    expect(editorBox()).toMatchObject({ selectionEnd: 6, selectionDirection: "backward", scrollTop: 42 });
+    await fireEvent.click(screen.getByRole("button", { name: "查找或替换草稿内容" }));
+    expect(await screen.findByRole("textbox", { name: "在草稿中查找" })).toHaveProperty("value", "份独立的");
+    await fireEvent.click(screen.getByRole("button", { name: /跳到行或列，当前/ }));
+    expect(document.querySelector("[data-edit-find]")).toBeNull();
+    expect(document.querySelector("[data-edit-caret]")?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("编辑器右键粘贴时如果改变光标，剪贴板返回后保持草稿原样", async () => {
+    repositoryEditSnapshot.mockResolvedValue(editSnap());
+    await enterEdit();
+    await waitFor(() => expect(editorBox()).toBeTruthy());
+    const box = editorBox()!;
+    const original = box.value;
+    let finish!: (value: string) => void;
+    const readText = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      box.setSelectionRange(3, 6);
+      await fireEvent.contextMenu(box, { clientX: 100, clientY: 100 });
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "粘贴" }));
+      await waitFor(() => expect(readText).toHaveBeenCalledOnce());
+      box.setSelectionRange(0, 0);
+      finish("其他内容");
+      expect(await screen.findByText("输入位置已变化，已取消粘贴。")).toBeTruthy();
+      expect(box.value).toBe(original);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("从只读分页位置进入编辑时，光标使用文件行号", async () => {
+    repositoryFileContent.mockResolvedValue(text({ offset: 99, lines: ["target"], nextOffset: 100 }));
+    repositoryEditSnapshot.mockResolvedValue(editSnap({ text: "a\n".repeat(99) + "target" }));
+    render(FileContent, { props: props({ editor: createFileEditor(), line: 100, lineSerial: 1 }) as never });
+    await screen.findByText("正在显示第 100 行起的内容");
+    await fireEvent.click(screen.getByRole("button", { name: "编辑这个工作区文件" }));
+    await waitFor(() => expect(editorBox()?.selectionStart).toBe(198));
+    expect(document.querySelector("[data-edit-caret]")?.textContent).toContain("行 100，列 1");
   });
 
   it("编辑器里选中单行文字后 Ctrl+F 带入查找框并全选；跨行选区保留原查找词", async () => {

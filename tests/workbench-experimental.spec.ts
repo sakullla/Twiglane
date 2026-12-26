@@ -1,3 +1,6 @@
+import { BackgroundTabs } from "../src/lib/background-tabs";
+import { CheckoutContexts } from "../src/lib/checkout-context";
+import type { SidebarReading } from "../src/lib/components/WorkbenchSidebar.svelte";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
@@ -6,6 +9,7 @@ import {
   CLOSED_TABS_LIMIT,
   OPEN_TABS_STORAGE_KEY,
   createRepoTabsStore,
+  filterRepoTabs,
   isSafePersistedTabPath,
   tabDisplayHints,
   type RepoTab,
@@ -24,6 +28,7 @@ import type {
   SubmoduleEntry,
   TagRecord,
   WorktreeItem,
+  WorktreeOverview,
 } from "../src/lib/types";
 
 const mocks = vi.hoisted(() => ({
@@ -54,6 +59,7 @@ vi.mock("../src/lib/api", () => ({
   remoteHasFeature: () => true,
 }));
 
+import ViewSwitcher from "../src/lib/components/ViewSwitcher.svelte";
 import RepoTabBar from "../src/lib/components/RepoTabBar.svelte";
 import WorkbenchSidebar, { SIDEBAR_SECTIONS_STORAGE_KEY } from "../src/lib/components/WorkbenchSidebar.svelte";
 import StashInlineView from "../src/lib/components/StashInlineView.svelte";
@@ -252,6 +258,63 @@ describe("R3：多仓库标签状态（repo-tabs.svelte.ts）", () => {
     expect(store.activePath).toBe("/work/alpha/app");
   });
 
+  it("整理标签只保存一次路径，标签实例、活动检出、未保存文件、总览和关闭记录保持独立", () => {
+    const storage = memoryStorage();
+    const tabs = createRepoTabsStore(storage);
+    const paths = ["/app", "/repo", "ssh://host-1/srv/app", "/closed"];
+    paths.forEach((path) => tabs.openTab({ path }));
+    tabs.closeTab("/closed");
+    tabs.activateTab("/repo");
+    tabs.openOverview();
+    tabs.updateTabFlags("/app", { hasUnsavedEdits: true, hasActiveTerminal: true });
+    const first = tabs.tabs[0];
+    const write = vi.spyOn(storage, "setItem");
+    for (const target of [0, -1, 3, 1.2, NaN]) expect(tabs.moveTab(first.path, target)).toBe(false);
+    expect(tabs.moveTab("/missing", 2)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(tabs.moveTab(first.path, 2)).toBe(true);
+    expect(tabs.tabs[2]).toBe(first);
+    expect(tabs.dirtyTabs).toEqual([first]);
+    expect(tabs.tabs[2].hasActiveTerminal).toBe(true);
+    expect(tabs.activePath).toBe("/repo");
+    expect(tabs.overviewActive).toBe(true);
+    expect(tabs.closedStack.map((tab) => tab.path)).toEqual(["/closed"]);
+    const order = ["/repo", "ssh://host-1/srv/app", "/app"];
+    expect(write).toHaveBeenCalledExactlyOnceWith(OPEN_TABS_STORAGE_KEY, JSON.stringify(order));
+    const next = createRepoTabsStore(storage);
+    next.hydrateFromStorage();
+    expect(next.tabs.map((tab) => tab.path)).toEqual(order);
+    expect(next.activePath).toBeNull();
+    expect(next.activateByShortcut(3)?.path).toBe("/app");
+  });
+
+  it("恢复只写一次路径清单，读取摘要和激活不反复写存储，不把恢复的标签误当已连接", () => {
+    const storage = memoryStorage();
+    const paths = ["/repos/r1", "ssh://host-1/srv/app", "/repos/r2", "/repos/gone"];
+    storage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(paths));
+    const write = vi.spyOn(storage, "setItem");
+    const tabs = createRepoTabsStore(storage);
+    tabs.hydrateFromStorage();
+    expect(tabs.activeKey).toBeNull();
+    expect(write).toHaveBeenCalledTimes(1);
+    tabs.openTab({ path: paths[3], status: { missing: true } }, { activate: false });
+    tabs.openTab({ path: paths[0], status: { dirtyCount: 10 } });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(tabs.localReplacement(paths[0])?.path).toBe(paths[2]);
+    tabs.closeTab(paths[2]);
+    expect(tabs.localReplacement(paths[0])).toBeNull();
+    tabs.openTab({ path: paths[2] });
+    expect(tabs.tabs.map((tab) => tab.path)).toEqual(paths);
+    tabs.openOverview();
+    tabs.closeOtherTabs(paths[1]);
+    expect(tabs.overviewActive).toBe(true);
+    expect(tabs.activeKey).toBeNull();
+    while (tabs.canReopenClosed) tabs.reopenLastClosed();
+    expect(tabs.tabs.map((tab) => tab.path)).toEqual(paths);
+    tabs.forgetTab(paths[3]);
+    expect(tabs.canReopenClosed).toBe(false);
+  });
+
   it("损坏的 localStorage 内容自动降级，恢复栈遵守上限且重水合有效路径", () => {
     const storage = memoryStorage();
     storage.setItem(OPEN_TABS_STORAGE_KEY, "{not-valid-json");
@@ -275,6 +338,106 @@ describe("R3：多仓库标签状态（repo-tabs.svelte.ts）", () => {
       hydrated.closeTab(`/repos/item-${i}`);
     }
     expect(hydrated.closedStack).toHaveLength(CLOSED_TABS_LIMIT);
+  });
+});
+
+describe("工作台后台标签读取", () => {
+  const result = (...items: WorktreeItem[]): WorktreeOverview => ({ items, checkedAtMs: Date.now() });
+  const nextId = () => 1;
+  function pendingRead() {
+    let resolve!: (overview: WorktreeOverview) => void;
+    const promise = new Promise<WorktreeOverview>((finish) => { resolve = finish; });
+    return { promise, resolve };
+  }
+
+  it("首批失败也会轮到后面的仓库，只读本机后台标签，不接受顺带枚举的工作树", async () => {
+    const tabs = createRepoTabsStore(null);
+    for (let i = 0; i < 131; i++) tabs.openTab({ path: "/r/" + i });
+    tabs.openTab({ path: "ssh://prod/srv/data" });
+    tabs.openTab({ path: "/active" });
+    const read = vi.fn(async (paths: string[]) => result(...paths.map((path) => makeWorktreeItem({ path })),
+      makeWorktreeItem({ path: "/r/130", changed: 90 })));
+    read.mockRejectedValueOnce(new Error("timeout"));
+    const background = new BackgroundTabs(tabs, read);
+    const now = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      await background.poll(nextId);
+      expect(tabs.tabs[0].note).toContain("未读到状态");
+      await background.poll(nextId);
+      expect(read).toHaveBeenCalledTimes(1);
+      now.mockReturnValue(130_000);
+      await background.poll(nextId);
+      expect(tabs.tabs[130].dirtyCount).toBeNull();
+      expect(tabs.tabs[65].dirtyCount).toBe(3);
+      now.mockReturnValue(160_000);
+      await background.poll(nextId);
+      expect(read.mock.calls[2][0].slice(0, 3)).toEqual(["/r/128", "/r/129", "/r/130"]);
+      expect(new Set(read.mock.calls.flatMap(([paths]) => paths))).toEqual(new Set(tabs.tabs.slice(0, 131).map(t => t.path)));
+      for (const [paths] of read.mock.calls) expect(paths.length).toBeLessThanOrEqual(64);
+      expect(tabs.activeTab?.dirtyCount).toBeNull();
+      expect(tabs.tabs[0].note).toBeNull();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("阻断重叠轮询，失焦、切仓、批次或关闭重开后旧响应无效", async () => {
+    const tabs = createRepoTabsStore(null);
+    const paths = ["/one", "/two", "/three", "/four"];
+    for (const path of paths) tabs.openTab({ path }, { activate: false });
+    const request = pendingRead();
+    const read = vi.fn(() => request.promise);
+    const background = new BackgroundTabs(tabs, read);
+    const polling = background.poll(nextId);
+    await background.poll(nextId);
+    expect(read).toHaveBeenCalledTimes(1);
+    tabs.closeTab("/one");
+    tabs.openTab({ path: "/one", status: { dirtyCount: 5 } }, { activate: false });
+    tabs.activateTab("/two");
+    tabs.updateFromSnapshot("/three", makeSnapshot());
+    request.resolve(result(...paths.map(path => makeWorktreeItem({ path, changed: 8 }))));
+    await polling;
+    expect(paths.map((path) => tabs.findTab(path)?.dirtyCount)).toEqual([5, null, 2, 8]);
+    const delayed = background.readLocal(paths, 8);
+    background.invalidate();
+    tabs.updateFromWorktreeItems([makeWorktreeItem({ path: "/four", changed: 2 })], { verifiedBatch: true });
+    await delayed;
+    expect(tabs.findTab("/four")?.dirtyCount).toBe(2);
+    await expect(background.readLocal(["ssh://prod/srv/data"], 99)).rejects.toThrow("仅支持本机");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("复用总览读取，只让较新的同位置请求更新标签，未返回和未知不能沿用旧数量", async () => {
+    const tabs = createRepoTabsStore(null);
+    for (const path of ["/one", "/two", "/three"]) {
+      tabs.openTab({ path, status: { dirtyCount: 4, ahead: 1 } }, { activate: false });
+    }
+    const delayed = pendingRead();
+    const read = vi.fn(async () => result(makeWorktreeItem({ path: "/one", changed: 1 }),
+      makeWorktreeItem({ path: "/two", status: "unknown", note: "索引锁定" })));
+    read.mockReturnValueOnce(delayed.promise);
+    const background = new BackgroundTabs(tabs, read);
+    const pending = background.poll(nextId);
+    await background.readLocal(["/one", "/two"], 2);
+    delayed.resolve(result(makeWorktreeItem({ path: "/one", changed: 45 })));
+    await pending;
+    expect(tabs.tabs.map(t => t.dirtyCount)).toEqual([1, null, null]);
+    expect(tabs.tabs.map(t => t.ahead)).toEqual([1, null, null]);
+    expect(tabs.tabs[1].note).toBe("索引锁定");
+    expect(filterRepoTabs(tabs.tabs, "待核对", new Map()).map(t => t.path)).toEqual(["/two", "/three"]);
+    expect(tabs.tabs[2].checkedAtMs).toBeNull();
+  });
+
+  it("没有活动仓库时也能读取一个恢复的本机标签，刚读过总览不重复请求", async () => {
+    const tabs = createRepoTabsStore(null);
+    tabs.openTab({ path: "/one" }, { activate: false });
+    const read = vi.fn(async () => result(makeWorktreeItem({ path: "/one" })));
+    const background = new BackgroundTabs(tabs, read);
+    await background.readLocal(["/one"], 1);
+    await background.poll(nextId);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(tabs.tabs[0].dirtyCount).toBe(3);
+    expect(tabs.activeKey).toBeNull();
   });
 });
 
@@ -379,6 +542,128 @@ describe("R3：多仓库标签栏组件（RepoTabBar.svelte）", () => {
     expect(options).toHaveLength(1);
     await fireEvent.click(within(options[0]).getByRole("button", { name: /fix\/leak/ }));
     expect(onSelectTab).toHaveBeenLastCalledWith("/repos/wt/api");
+  });
+
+  it("筛选跨越路径、分支与未保存状态，显示打开进度；Delete 关闭后焦点回到相邻标签", async () => {
+    const tabs = sampleTabs();
+    const onSelectTab = vi.fn();
+    const onCloseTab = vi.fn(async () => {
+      await view.rerender({ tabs: tabs.slice(1), activePath: tabs[1].path, openingPath: null });
+    });
+    const view = render(RepoTabBar, {
+      tabs, activePath: tabs[0].path, openingPath: tabs[1].path,
+      onSelectTab, onCloseTab, onOpenOverview: vi.fn(), onAddRepo: vi.fn(),
+    });
+    const tabsInBar = () => screen.getAllByRole("tab");
+    expect(tabsInBar()[1].getAttribute("aria-busy")).toBe("true");
+    expect(tabsInBar()[0].getAttribute("aria-selected")).toBe("true");
+    await fireEvent.click(screen.getByRole("button", { name: "已打开仓库标签列表" }));
+    const input = await screen.findByPlaceholderText("筛选已打开的仓库标签…");
+    await fireEvent.input(input, { target: { value: "wt API leak 冲突 未保存" } });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option").textContent).toContain("fix/leak");
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSelectTab).toHaveBeenCalledWith(tabs[1].path);
+    tabsInBar()[0].focus();
+    await fireEvent.keyDown(tabsInBar()[0], { key: "Delete", isComposing: true });
+    expect(onCloseTab).not.toHaveBeenCalled();
+    await fireEvent.keyDown(tabsInBar()[0], { key: "Delete" });
+    await waitFor(() => expect(tabsInBar()).toHaveLength(1));
+    expect(document.activeElement).toBe(tabsInBar()[0]);
+    expect(onCloseTab).toHaveBeenCalledOnce();
+  });
+
+  it("Shift 方向键只整理聚焦的标签，首尾不循环，键盘菜单和输入法不触发切仓", async () => {
+    const tabs = sampleTabs();
+    const onMoveTab = vi.fn(() => true);
+    const onSelectTab = vi.fn();
+    const view = render(RepoTabBar, {
+      tabs, activePath: tabs[0].path, onSelectTab, onMoveTab, onCloseTab: vi.fn(),
+      onOpenOverview: vi.fn(), onAddRepo: vi.fn(),
+    });
+    const [first, last] = screen.getAllByRole("tab");
+    first.focus();
+    await fireEvent.keyDown(first, { key: "ArrowLeft", shiftKey: true });
+    await fireEvent.keyDown(first, { key: "ArrowRight", shiftKey: true, isComposing: true });
+    await fireEvent.keyDown(first, { key: "End", shiftKey: true, ctrlKey: true });
+    await fireEvent.keyDown(last, { key: "ArrowRight", shiftKey: true });
+    expect(onMoveTab).not.toHaveBeenCalled();
+    await fireEvent.keyDown(first, { key: "End", shiftKey: true });
+    expect(onMoveTab).toHaveBeenCalledExactlyOnceWith(tabs[0].path, 1);
+    await fireEvent.keyDown(last, { key: "F10", shiftKey: true });
+    const move = await screen.findByRole("menuitem", { name: /移到最前/ });
+    await fireEvent.click(move);
+    expect(onMoveTab).toHaveBeenLastCalledWith(tabs[1].path, 0);
+    await view.rerender({ disabled: true });
+    await fireEvent.keyDown(last, { key: "Home", shiftKey: true });
+    expect(onMoveTab).toHaveBeenCalledTimes(2);
+    expect(onSelectTab).not.toHaveBeenCalled();
+  });
+
+  it("只在有效指针拖动松手后排序，移出、失焦、指针取消与中途禁用不会落位", async () => {
+    const onMoveTab = vi.fn(() => true);
+    const tabs = sampleTabs();
+    const view = render(RepoTabBar, {
+      tabs, activePath: null, onSelectTab: vi.fn(), onMoveTab, onCloseTab: vi.fn(),
+      onOpenOverview: vi.fn(), onAddRepo: vi.fn(),
+    });
+    const strip = screen.getByRole("tablist");
+    const [first, last] = screen.getAllByRole("tab");
+    vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 30));
+    vi.spyOn(first.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 30));
+    vi.spyOn(last.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 100, 30));
+    const pointer = (clientX: number, change: PointerEventInit = {}) => ({
+      clientX, clientY: 15, pointerType: "mouse", pointerId: 1, isPrimary: true, button: 0, ...change,
+    });
+    const start = async () => {
+      await fireEvent.pointerDown(first, pointer(30));
+      await fireEvent.pointerMove(first, pointer(180));
+      expect(strip.hasAttribute("data-reordering")).toBe(true);
+    };
+    await fireEvent.pointerDown(first, pointer(30));
+    await fireEvent.pointerMove(first, pointer(32));
+    await fireEvent.pointerUp(first, pointer(32));
+    await start();
+    await fireEvent.pointerUp(first, pointer(180, { clientY: 88 }));
+    await start();
+    await fireEvent.pointerCancel(first, pointer(180));
+    await start();
+    window.dispatchEvent(new Event("blur"));
+    expect(strip.hasAttribute("data-reordering")).toBe(false);
+    await start();
+    await view.rerender({ disabled: true });
+    await fireEvent.pointerUp(first, pointer(180));
+    expect(onMoveTab).not.toHaveBeenCalled();
+    await view.rerender({ disabled: false });
+    await start();
+    await fireEvent.pointerUp(first, pointer(180));
+    expect(onMoveTab).toHaveBeenCalledExactlyOnceWith(tabs[0].path, 1);
+  });
+
+  it("只在标签栏有横向溢出时消费滚轮，边界、原生横滑与捏合缩放不拦截", async () => {
+    render(RepoTabBar, {
+      tabs: sampleTabs(), activePath: null, onSelectTab: vi.fn(), onCloseTab: vi.fn(),
+      onOpenOverview: vi.fn(), onAddRepo: vi.fn(),
+    });
+    const strip = screen.getByRole("tablist");
+    const wheel = (deltaY: number, init: WheelEventInit = {}) => {
+      const event = new WheelEvent("wheel", { deltaY, cancelable: true, ...init });
+      // happy-dom 的 WheelEvent 继承 UIEvent，构造器未写入 MouseEvent 的修饰键。
+      if (init.ctrlKey) Object.defineProperty(event, "ctrlKey", { value: true });
+      strip.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(wheel(25)).toBe(false);
+    Object.defineProperties(strip, { clientWidth: { value: 45 }, scrollWidth: { value: 245 } });
+    expect(wheel(25)).toBe(true);
+    expect(strip.scrollLeft).toBe(25);
+    expect(wheel(20, { ctrlKey: true })).toBe(false);
+    expect(wheel(20, { deltaX: 10 })).toBe(false);
+    expect(wheel(3, { deltaMode: 1 })).toBe(true);
+    expect(strip.scrollLeft).toBe(97);
+    expect(wheel(500)).toBe(true);
+    expect(strip.scrollLeft).toBe(200);
+    expect(wheel(40)).toBe(false);
   });
 
   it("隔离输入框/.xterm/IME/浮层快捷键，总览态保留 roving tabindex，关闭末签重置溢出弹层并复用去重徽标", async () => {
@@ -544,8 +829,26 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     return { branches, tracking, stashes, tags, worktrees, submodules };
   }
 
-  it("整合一级视图切换、5 个可折叠分组记忆、斜杠分组、快速过滤与点击联动", async () => {
+  it("工作台视图切换覆盖改动、历史、文件、标签和审查，储藏打开时不误选主视图", async () => {
     const onSelectView = vi.fn();
+    const { rerender } = render(ViewSwitcher, {
+      view: "changes", changeCount: 5, workbench: true, showTags: true,
+      review: { comments: 2, tone: "warn" }, onView: onSelectView,
+    });
+    const nav = screen.getByRole("navigation", { name: "视图" });
+    expect(within(nav).getByRole("button", { name: /改动 5/ }).getAttribute("aria-current")).toBe("page");
+    const choices = within(nav).getAllByRole("button");
+    expect(choices.map((button) => button.dataset.view)).toEqual(["changes", "history", "files", "tags", "review"]);
+    for (const choice of choices) {
+      await fireEvent.click(choice);
+      expect(onSelectView).toHaveBeenLastCalledWith(choice.dataset.view);
+    }
+    expect(choices.at(-1)?.getAttribute("aria-label")).toContain("需要处理");
+    await rerender({ view: null });
+    expect(nav.querySelector("[aria-current]")).toBeNull();
+  });
+
+  it("5 个可折叠分组记忆、斜杠分组、快速过滤与点击联动", async () => {
     const onFocusRef = vi.fn();
     const onSelectStash = vi.fn();
     const onOpenWorktree = vi.fn();
@@ -553,26 +856,14 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     const data = sampleSidebarProps();
 
     render(WorkbenchSidebar, {
-      activeView: "changes",
-      changedCount: 5,
-      hasReviewSource: true,
-      reviewCount: 2,
       currentBranch: "main",
       defaultBranch: "main",
       ...data,
-      onSelectView,
       onFocusRef,
       onSelectStash,
       onOpenWorktree,
       onOpenSubmodule,
     });
-
-    // 一级视图切换（改动/历史/文件/审查）
-    expect(screen.getByRole("button", { name: /改动/ }).getAttribute("aria-current")).toBe("page");
-    await fireEvent.click(screen.getByRole("button", { name: /历史/ }));
-    expect(onSelectView).toHaveBeenCalledWith("history");
-    await fireEvent.click(screen.getByRole("button", { name: /审查/ }));
-    expect(onSelectView).toHaveBeenCalledWith("review");
 
     // 斜杠分组（feature/*）存在，点击展开后看到 feature/auth
     const featureGroup = document.querySelector<HTMLButtonElement>("[data-branch-group='local:feature']")!;
@@ -620,17 +911,98 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     expect((filterInput as HTMLInputElement).value).toBe("");
   });
 
+  it("搜索组合匹配分支和哈希，回车只看历史，Esc 与输入法状态互不干扰", async () => {
+    const onFocusRef = vi.fn();
+    const onSwitchBranch = vi.fn();
+    const onUpdateSubmodule = vi.fn();
+    render(WorkbenchSidebar, {
+      currentBranch: "main", ...sampleSidebarProps(), onFocusRef, onSwitchBranch, onUpdateSubmodule,
+    });
+    const input = screen.getByLabelText("筛选侧栏 Git 对象") as HTMLInputElement;
+    input.focus();
+    await fireEvent.input(input, { target: { value: "AUTH bbb" } });
+    await fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(onFocusRef).not.toHaveBeenCalled();
+    await fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onFocusRef).toHaveBeenCalledWith({ kind: "local", name: "feature/auth", oid: "b".repeat(40) }));
+    expect(onSwitchBranch).not.toHaveBeenCalled();
+    expect(document.activeElement?.closest("[data-branch-row]")?.getAttribute("data-branch-row")).toBe("feature/auth");
+    await fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(input);
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.value).toBe("");
+    await fireEvent.input(input, { target: { value: "vendor/lib" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(document.activeElement?.closest("[data-submodule-item]")).toBeTruthy();
+    expect(onUpdateSubmodule).not.toHaveBeenCalled();
+  });
+
+  it("侧栏切换仓库和重新挂载时分别保留筛选与手动展开的分支组", async () => {
+    const props = {
+      currentBranch: "main",
+      currentRepoPath: "/repos/one",
+      readingContexts: new CheckoutContexts<SidebarReading>(),
+      ...sampleSidebarProps(),
+    };
+    const { rerender, unmount } = render(WorkbenchSidebar, props);
+    const group = () => document.querySelector("[data-branch-group='local:feature']")!;
+    const input = () => screen.getByLabelText("筛选侧栏 Git 对象") as HTMLInputElement;
+    await fireEvent.click(group());
+    await fireEvent.input(input(), { target: { value: "AUTH" } });
+    await rerender({ ...props, currentRepoPath: "/repos/two" });
+    expect(input().value).toBe("");
+    expect(group().getAttribute("aria-expanded")).toBe("false");
+    await fireEvent.input(input(), { target: { value: "release" } });
+    await rerender(props);
+    expect(input().value).toBe("AUTH");
+    await unmount();
+    render(WorkbenchSidebar, props);
+    expect(input().value).toBe("AUTH");
+    await fireEvent.input(input(), { target: { value: "" } });
+    expect(group().getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("无关的清单变化保留菜单，目标清单失效时关闭旧菜单", async () => {
+    const props = {
+      currentBranch: "main", ...sampleSidebarProps(), onFocusRef: vi.fn(),
+      phases: { branches: "ready" as const, tags: "loading" as const },
+    };
+    const { rerender } = render(WorkbenchSidebar, props);
+    await fireEvent.contextMenu(document.querySelector('[data-branch-row="main"] .wb-row-main')!);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    await rerender({ phases: { branches: "ready", tags: "failed" } });
+    expect(screen.getByRole("menu")).toBeTruthy();
+    await rerender({ phases: { branches: "loading", tags: "failed" } });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("未刷新的分支清单仍能查历史，阻止检出并按分组重试", async () => {
+    const onRetry = vi.fn();
+    const onSwitchBranch = vi.fn();
+    const onFocusRef = vi.fn();
+    render(WorkbenchSidebar, {
+      currentBranch: "main", branchGroups: false, ...sampleSidebarProps(), tags: [],
+      phases: { branches: "failed", tags: "loading" }, onRetry, onSwitchBranch, onFocusRef,
+    });
+    expect(document.querySelector("[data-sidebar-section=tags] .count")?.textContent).toBe("—");
+    const entry = document.querySelector<HTMLButtonElement>('[data-branch-row="feature/auth"] .wb-row-main')!;
+    await fireEvent.click(entry);
+    expect(onFocusRef).toHaveBeenCalledTimes(1);
+    await fireEvent.dblClick(entry);
+    expect(onSwitchBranch).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "重试读取分支" }));
+    expect(onRetry).toHaveBeenCalledWith("branches");
+  });
+
   it("分支拖拽到当前分支仅弹出合并/变基预览确认入口，绝不静默写入，并提供键盘菜单对等路径", async () => {
     const onMergeBranch = vi.fn();
     const onRebaseBranch = vi.fn();
     const data = sampleSidebarProps();
 
     render(WorkbenchSidebar, {
-      activeView: "history",
       currentBranch: "main",
       branchGroups: false,
       ...data,
-      onSelectView: vi.fn(),
       onMergeBranch,
       onRebaseBranch,
     });
@@ -689,14 +1061,12 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     }));
 
     const { rerender } = render(WorkbenchSidebar, {
-      activeView: "history",
       currentBranch: "main",
       currentRepoPath: "/repos/one",
       branchGroups: false,
       branches: manyBranches,
       stashes: [],
       tags: [],
-      onSelectView: vi.fn(),
     });
 
     const list = document.querySelector<HTMLElement>("[data-sidebar-section='local'] [data-virtualized='true']")!;
@@ -704,6 +1074,16 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     const renderedRows = list.querySelectorAll("[data-branch-row]");
     expect(renderedRows.length).toBeGreaterThan(0);
     expect(renderedRows.length).toBeLessThan(60);
+
+    const search = screen.getByLabelText("筛选侧栏 Git 对象");
+    search.focus();
+    await fireEvent.keyDown(search, { key: "ArrowDown" });
+    await waitFor(() => expect(document.activeElement?.closest("[data-branch-row]")?.getAttribute("data-branch-row")).toBe("main"));
+    await fireEvent.keyDown(document.activeElement!, { key: "End" });
+    await waitFor(() => expect(document.activeElement?.closest("[data-branch-row]")?.getAttribute("data-branch-row")).toBe("branch-239"));
+    expect(list.querySelectorAll("[data-branch-row]").length).toBeLessThan(60);
+    await fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    await waitFor(() => expect(document.activeElement?.closest("[data-branch-row]")?.getAttribute("data-branch-row")).toBe("main"));
 
     // 滚动到列表深处（scrollTop=5000）后再筛选为仍超过虚拟化阈值的 100 条（branch-100..branch-199）
     list.scrollTop = 5000;
@@ -719,28 +1099,24 @@ describe("R4 / R8：统一可折叠 Git 对象侧栏（WorkbenchSidebar.svelte�
     list.scrollTop = 5000;
     await fireEvent.scroll(list);
     await rerender({
-      activeView: "history",
       currentBranch: "main",
       currentRepoPath: "/repos/one",
       branchGroups: false,
       branches: manyBranches.slice(0, 100),
       stashes: [],
       tags: [],
-      onSelectView: vi.fn(),
     });
     expect(list.scrollTop).toBeLessThanOrEqual(100 * 28 - 280);
     expect(list.querySelectorAll("[data-branch-row]").length).toBeGreaterThan(0);
 
     // 切换仓库时重置虚拟列表滚动位置至 0
     await rerender({
-      activeView: "history",
       currentBranch: "main",
       currentRepoPath: "/repos/two",
       branchGroups: false,
       branches: manyBranches.slice(0, 100),
       stashes: [],
       tags: [],
-      onSelectView: vi.fn(),
     });
     expect(list.scrollTop).toBe(0);
     expect(list.querySelectorAll("[data-branch-row]").length).toBeGreaterThan(0);

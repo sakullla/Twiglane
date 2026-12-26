@@ -6,6 +6,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { workbenchScenarios } from "./workbench-scenarios.mjs";
 
 const args = process.argv.slice(2);
 const baseIndex = args.indexOf("--base");
@@ -532,7 +533,7 @@ const REVIEW_SCENARIOS = [
   },
   {
     name: "审查：提交后返回 Cliora，分项显示已提交与工作区仍有改动",
-    url: "/?cliora=1",
+    url: "/?cliora=1&conflict=none",
     viewport: { width: 1280, height: 840 },
     steps: async (d) => {
       await openReview(d);
@@ -726,6 +727,7 @@ const REVIEW_SCENARIOS = [
 ];
 
 const SCENARIOS = [
+  ...workbenchScenarios(clickText),
   ...[[900, 600, "light"], [1280, 840, "dark"]].flatMap(([width, height, theme]) => {
     const viewport = { width, height };
     const open = async (d) => {
@@ -1248,6 +1250,7 @@ const SCENARIOS = [
       r7.composerStageAll = await d.evaluate("[...document.querySelectorAll('.workbench-view[data-active=\"true\"] .composer button')].some((b) => (b.textContent || '').includes('全部暂存'))");
       r7.groupStageAll = await d.evaluate("Boolean(document.querySelector('.workbench-view[data-active=\"true\"] .file-group [aria-label=\"全部暂存\"]'))");
       // #5 同步菜单不再重复分支入口；标题栏分支按钮保留。
+      r7.fetchActions = await d.evaluate(`[...document.querySelectorAll('[data-sync-action="fetch"][aria-label^="获取更新"]')].filter(b => b.offsetWidth && !b.disabled).length`);
       await d.click(".sync-pill");
       await d.until("Boolean(document.querySelector('.sync-menu'))", "同步菜单");
       r7.syncItems = await d.evaluate("[...document.querySelectorAll('.sync-menu [role=menuitem]')].map((b) => (b.querySelector('span')?.firstChild?.textContent || b.textContent || '').trim())");
@@ -1275,7 +1278,7 @@ const SCENARIOS = [
     },
     check: `(() => { const r = window.__r7; return Boolean(r) && r.brandOpensPalette === false && r.brandFocusable === false
       && r.composerStageAll === false && r.groupStageAll === true
-      && !r.syncItems.some((t) => t.includes('分支')) && r.syncItems.some((t) => t.includes('获取更新')) && r.branchPill === true && r.branchOpens === true
+      && !r.syncItems.some((t) => t.includes('分支') || t.includes('获取更新')) && r.fetchActions === 1 && r.branchPill === true && r.branchOpens === true
       && r.groupResolve === false && r.mergeBanner === true && r.resolveHere.some((t) => t.includes('解决此文件冲突'))
       && r.stashInChanges === true && r.stashInHistory === false && ${NO_PAGE_OVERFLOW}; })()`,
     detail: "window.__r7",
@@ -1829,7 +1832,8 @@ async function main() {
       if (message.id && pending.has(message.id)) {
         pending.get(message.id)(message);
         pending.delete(message.id);
-      } else if (message.method === "Runtime.exceptionThrown" || (message.method === "Runtime.consoleAPICalled" && message.params.type === "error")) {
+      } else if (message.method === "Runtime.exceptionThrown" || (message.method === "Runtime.consoleAPICalled" &&
+        (message.params.type === "error" || (message.params.type === "warning" && message.params.args.some((arg) => String(arg.value).includes("[svelte]")))))) {
         events.push(message);
       }
     });
@@ -1853,7 +1857,8 @@ async function main() {
     const NAMED_KEYS = {
       Enter: [13, "Enter"], Tab: [9, "Tab"], Escape: [27, "Escape"],
       ArrowDown: [40, "ArrowDown"], ArrowUp: [38, "ArrowUp"], ArrowLeft: [37, "ArrowLeft"], ArrowRight: [39, "ArrowRight"],
-      " ": [32, "Space"], F10: [121, "F10"],
+      " ": [32, "Space"], F3: [114, "F3"], F10: [121, "F10"],
+      Home: [36, "Home"], End: [35, "End"], Delete: [46, "Delete"], PageUp: [33, "PageUp"], PageDown: [34, "PageDown"],
     };
     const mods = (list = []) => list.reduce((sum, name) => sum + (MODIFIERS[name] ?? 0), 0);
     const makeDriver = (sessionId) => {
@@ -1931,6 +1936,27 @@ async function main() {
         const point = await rectOf(selector, 0);
         if (!point) throw new Error("找不到可点击的元素： " + selector);
         await pressAt(point, list);
+      };
+      /** 从可见控件拖至目标宽度的指定位置。松手前可以验证插入提示、边缘滚动或按 Esc。 */
+      const drag = async (selector, target, fraction, beforeDrop) => {
+        const start = await rectOf(selector);
+        const end = await evaluate(`(() => {
+          const rect = document.querySelector(${JSON.stringify(target)})?.getBoundingClientRect();
+          return rect && { x: rect.left + rect.width * ${fraction}, y: rect.top + rect.height / 2 };
+        })()`, sessionId);
+        if (!start || !end) throw new Error("找不到拖动端点 " + selector + " → " + target);
+        const dispatch = (type, point, buttons) => send("Input.dispatchMouseEvent", {
+          type, x: point.x, y: point.y, button: "left", buttons, clickCount: 1,
+        }, sessionId);
+        await dispatch("mousePressed", start, 1);
+        try {
+          await dispatch("mouseMoved", { x: (start.x + end.x) / 2, y: start.y }, 1);
+          await dispatch("mouseMoved", end, 1);
+          await beforeDrop();
+        } finally {
+          await dispatch("mouseReleased", end, 0);
+        }
+        await pause(120);
       };
       /** 第 index 个匹配元素的真实鼠标点击（虚拟列表里没有稳定的 nth-of-type）。 */
       const clickNth = async (selector, index, list = []) => {
@@ -2010,7 +2036,7 @@ async function main() {
         await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: point.x, y: point.y, deltaX: 0, deltaY }, sessionId);
         await pause(220);
       };
-      return { press, click, clickNth, rightClick, rightClickBlank, clickUntil, typeInto, typeText, until, wheel, evaluate: (expression) => evaluate(expression, sessionId), pause };
+      return { press, click, clickNth, drag, rightClick, rightClickBlank, clickUntil, typeInto, typeText, until, wheel, evaluate: (expression) => evaluate(expression, sessionId), pause };
     };
 
     const onlyIndex = args.indexOf("--only");
@@ -2029,6 +2055,17 @@ async function main() {
       // 审查场景固定窗口尺寸（1280×840 / 900×600）：横向溢出与布局稳定都按真实窗口判定。
       if (scenario.viewport) {
         await send("Emulation.setDeviceMetricsOverride", { width: scenario.viewport.width, height: scenario.viewport.height, deviceScaleFactor: 1, mobile: false }, sessionId);
+      }
+      if (scenario.desktop) {
+        // 模拟平台与上次打开的标签，仅验证浏览器内的预留布局，不能代表原生窗口行为。
+        const windows = scenario.desktop.platform === "windows";
+        await send("Emulation.setUserAgentOverride", {
+          platform: windows ? "Win32" : "MacIntel",
+          userAgent: "Mozilla/5.0 (" + (windows ? "Windows NT 10.0; Win64; x64" : "Macintosh; Intel Mac OS X 10_15_7") + ") AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+        }, sessionId);
+        await send("Page.addScriptToEvaluateOnNewDocument", {
+          source: `localStorage.setItem("twiglane.openTabs", JSON.stringify(${JSON.stringify(scenario.desktop.tabs)}))`,
+        }, sessionId);
       }
       await send("Page.navigate", { url: base + scenario.url }, sessionId);
 
@@ -2052,7 +2089,8 @@ async function main() {
           if (!ready) await pause(120);
         }
       }
-      const passed = ready ? Boolean(await evaluate(scenario.check, sessionId)) : false;
+      const runtimeFailure = scenario.strictRuntime && events.some((event) => event.sessionId === sessionId);
+      const passed = ready && !runtimeFailure && Boolean(await evaluate(scenario.check, sessionId));
       let detail = stepError
         ? "(未就绪：" + stepError + ")"
         : ready
@@ -2066,8 +2104,15 @@ async function main() {
         if (thrown.length > 0) detail = String(detail) + " ｜异常： " + thrown.join(" ").replace(/\s+/g, " ").slice(0, 220);
       }
       const errors = events
-        .filter((event) => event.method === "Runtime.consoleAPICalled" && event.params.type === "error")
+        .filter((event) => event.method === "Runtime.consoleAPICalled" && event.sessionId === sessionId)
         .map((event) => event.params.args.map((arg) => arg.value ?? arg.description ?? "").join(" "));
+      if (runtimeFailure && errors.length) {
+        const frames = events.flatMap((event) => event.params.stackTrace?.callFrames ?? [])
+          .filter((frame) => frame.url.includes("/src/"))
+          .map((frame) => frame.url.split("/src/").pop().split("?")[0] + "#" + frame.functionName);
+        const source = frames.length ? " · " + [...new Set(frames)].slice(0, 4).join(" → ") : "";
+        detail = (typeof detail === "string" ? detail : JSON.stringify(detail)) + " ｜运行时诊断 " + errors.join(" ").slice(0, 260) + source;
+      }
       results.push({ name: scenario.name, url: scenario.url, passed, detail, errors });
       console.log((passed ? "PASS" : "FAIL") + "  " + scenario.name + "  " + JSON.stringify(detail));
       events.length = 0;

@@ -927,11 +927,11 @@ describe("UI/UX 交互与视觉细节", () => {
       await fireEvent.keyDown(search, { key: "Enter" });
       expect(onOpen).not.toHaveBeenCalled();
 
-      // 无搜索框且最近仓库禁用时，操作卡 ArrowDown 不聚焦到禁用的最近仓库行
+      // 无搜索框且最近仓库禁用时，操作区 ArrowRight 不聚焦到禁用的最近仓库行
       await rerender({ recent: recent.slice(0, 2), disabled: false, recentDisabled: true });
       const firstAction = document.querySelector<HTMLButtonElement>(".welcome-actions > .action-card")!;
       firstAction.focus();
-      await fireEvent.keyDown(firstAction, { key: "ArrowDown" });
+      await fireEvent.keyDown(firstAction, { key: "ArrowRight" });
       expect(document.activeElement).toBe(firstAction);
     });
 

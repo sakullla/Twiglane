@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { tick } from "svelte";
-  import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
+  import { tick, untrack } from "svelte";
+  import { effectiveShortcutLabel, isImeComposing } from "../shortcut-bindings.svelte";
   import { fileTone, highlightParts, matchSnippet } from "../file-kind";
   import {
     SEARCH_ROW_HEIGHT,
@@ -8,7 +8,7 @@
     pathSearchRows,
     type FilesStore,
   } from "../files.svelte";
-  import { nextIndex, scrollIndexIntoView, visibleRange } from "../layout";
+  import { scrollIndexIntoView, visibleRange } from "../layout";
   import { splitPath } from "../ui";
   import Icon from "./Icon.svelte";
 
@@ -27,7 +27,7 @@
     onMode: (mode: "path" | "content") => void;
     onClose: () => void;
     /** 统一入口：打开一个路径，并（全文结果时）定位到行。 */
-    onOpen: (path: string, line: number | null) => void;
+    onOpen: (path: string, line: number | null, column?: number) => void | Promise<boolean>;
   }
 
   let { store, disabled: _disabled, mode, onMode, onClose, onOpen }: Props = $props();
@@ -36,6 +36,12 @@
   let viewport = $state(0);
   let list = $state<HTMLDivElement | null>(null);
   let active = $state(-1);
+  let input = $state<HTMLInputElement>();
+  let opening = $state(-1);
+  let openError = $state("");
+  let request = 0;
+  const resultsId = $props.id();
+  const presentation = $derived(mode === "path" ? store.pathResult : store.contentResult);
 
   let pathRows = $derived(pathSearchRows(store.pathResult));
   let contentRows = $derived(contentSearchRows(store.contentResult));
@@ -49,74 +55,123 @@
       : contentRows.flatMap((row, index) => (row.kind === "match" ? [index] : [])),
   );
 
+  const position = $derived(selectable.indexOf(active));
   let range = $derived(visibleRange(rows, scrollTop, viewport, SEARCH_ROW_HEIGHT));
 
+  // 手动滚动到远处时仍保留 aria-activedescendant 指向的那一行。
+  const rendered = $derived.by(() => {
+    const indices = Array.from({ length: Math.max(0, range.end - range.start) }, (_, i) => range.start + i);
+    if (active >= 0 && active < rows && (active < range.start || active >= range.end)) indices.push(active);
+    return indices;
+  });
+
   function reveal(index: number): void {
-    const next = scrollIndexIntoView(index, scrollTop, viewport || (list?.clientHeight ?? 0), SEARCH_ROW_HEIGHT);
+    const top = mode === "content" && contentRows[index - 1]?.kind === "group"
+      && index * SEARCH_ROW_HEIGHT <= scrollTop + SEARCH_ROW_HEIGHT ? index - 1 : index;
+    const next = scrollIndexIntoView(top, scrollTop, viewport || list?.clientHeight || 280, SEARCH_ROW_HEIGHT);
     scrollTop = next;
     if (list) list.scrollTop = next;
   }
 
-  /* 面板打开或切换搜索方式时，焦点直接落到当前输入框：点开就能输入，不用再点一次。 */
   $effect(() => {
-    const id = mode === "path" ? "file-quick-open" : "file-content-search";
-    void tick().then(() => document.getElementById(id)?.focus({ preventScroll: true }));
+    const field = input;
+    if (field) void tick().then(() => {
+      if (field.isConnected && !field.closest("[inert]")) field.focus({ preventScroll: true });
+    });
   });
 
-  /** 结果换了就把高亮收回第一条：旧查询的选中行不能留在新结果上。 */
-  let signature = "";
+  // 同样多的命中也可能来自另一个范围，使用实际结果对象判断是否切换。
   $effect(() => {
-    const key = `${mode}:${store.pathQuery}:${store.contentQuery}:${store.scopeKind}:${store.searchIgnored}:${rows}`;
-    if (key === signature) return;
-    signature = key;
-    active = selectable[0] ?? -1;
-    scrollTop = 0;
-    if (list) list.scrollTop = 0;
+    const current = presentation;
+    const first = selectable[0];
+    const kind = mode;
+    const text = query;
+    untrack(() => {
+      request += 1;
+      openError = "";
+      opening = -1;
+      active = current && text.trim() ? first ?? -1 : -1;
+      scrollTop = 0;
+      if (list) list.scrollTop = 0;
+      if (!current || !text.trim()) return;
+      const remembered = last.get(kind);
+      if (remembered?.result !== current || !selectable.includes(remembered.index)) return;
+      active = remembered.index;
+      void tick().then(() => {
+        if (presentation === current && mode === kind && list) {
+          scrollTop = remembered.top;
+          list.scrollTop = scrollTop;
+        }
+      });
+    });
   });
 
-  function open(index: number): void {
-    if (index < 0) return;
-    if (mode === "path") {
-      const row = pathRows[index];
-      if (!row) return;
-      onOpen(row.path, null);
+  const last = new Map<typeof mode, { index: number; top: number; result: typeof presentation }>();
+
+  function switchMode(next: typeof mode) {
+    if (next === mode) {
+      input?.focus();
       return;
     }
-    const row = contentRows[index];
-    if (!row || row.kind !== "match") return;
-    onOpen(row.path, row.line);
+    last.set(mode, { index: active, top: scrollTop, result: presentation });
+    onMode(next);
   }
 
-  function move(delta: number): void {
-    if (selectable.length === 0) return;
-    const at = selectable.indexOf(active);
-    const next = nextIndex(at, delta > 0 ? "ArrowDown" : "ArrowUp", selectable.length);
-    if (next === null) return;
+  async function open(index: number): Promise<void> {
+    if (index < 0 || !presentation || statusBusy || opening === index) return;
+    const row = mode === "path" ? pathRows[index] : contentRows[index];
+    if (!row || row.kind === "group") return;
+    const ticket = ++request;
+    opening = active = index;
+    openError = "";
+    input?.focus({ preventScroll: true });
+    reveal(active);
+    const placed = row.kind === "match" ? await onOpen(row.path, row.line, row.column) : await onOpen(row.path, null);
+    if (ticket !== request) return;
+    opening = -1;
+    if (placed === false) openError = "无法定位到 " + row.path + "，请重新搜索。";
+  }
+
+  function move(delta: number, preview = false): void {
+    if (!selectable.length) return;
+    const next = Math.max(0, Math.min(selectable.length - 1, position + delta));
     active = selectable[next];
     reveal(active);
+    if (preview) void open(active);
+  }
+
+  function update(value: string) {
+    if (query === value) return;
+    if (mode === "path") store.setPathQuery(value);
+    else store.setContentQuery(value);
+  }
+
+  function clear() {
+    update("");
+    input?.focus();
   }
 
   function onKey(event: KeyboardEvent): void {
-    if (event.isComposing) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      if (mode === "path" ? store.pathQuery : store.contentQuery) {
-        if (mode === "path") store.setPathQuery("");
-        else store.setContentQuery("");
-        return;
-      }
-      onClose();
-      return;
-    }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
+    if (event.defaultPrevented || isImeComposing(event) || event.altKey) return;
+    if (event.ctrlKey || event.metaKey) {
+      if (event.shiftKey || !["Home", "End"].includes(event.key)) return;
+      move(event.key === "End" ? selectable.length : -selectable.length);
+    } else if (mode === "content" && event.key === "F3") {
+      move(event.shiftKey ? -1 : 1, true);
+    } else if (event.shiftKey) return;
+    else if (event.key === "Escape") {
+      if (query) clear();
+      else onClose();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       move(event.key === "ArrowDown" ? 1 : -1);
-      return;
-    }
-    if (event.key === "Enter") {
-      event.preventDefault();
-      open(active);
-    }
+    } else if (event.key === "PageDown" || event.key === "PageUp") {
+      const page = Math.max(1, Math.floor((viewport || 280) / SEARCH_ROW_HEIGHT) - 1);
+      move(event.key === "PageDown" ? page : -page);
+    } else if (event.key === "Enter") {
+      void open(active);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
   }
 
   function pathStatus(): string[] {
@@ -151,8 +206,8 @@
     return parts;
   }
 
-  let statusParts = $derived(mode === "path" ? pathStatus() : contentStatus());
-  let statusDanger = $derived(Boolean(mode === "path" ? store.pathError : store.contentError));
+  let statusParts = $derived(openError ? [openError] : mode === "path" ? pathStatus() : contentStatus());
+  let statusDanger = $derived(!!openError || Boolean(mode === "path" ? store.pathError : store.contentError));
   /* 正在飞的请求不该被第二个重试挤掉：按钮只在空闲时可点。 */
   let statusBusy = $derived(mode === "path" ? store.pathBusy : store.contentBusy);
 
@@ -162,6 +217,7 @@
    * 它按当前代次重读已展开的目录并自动重跑搜索，不需要用户先关掉搜索去别处找。
    */
   async function retry(): Promise<void> {
+    openError = "";
     if (mode === "path") store.retryPathSearch();
     else store.retryContentSearch();
     await restoreSearchFocus();
@@ -179,8 +235,7 @@
    */
   async function restoreSearchFocus(): Promise<void> {
     await tick();
-    const id = mode === "path" ? "file-quick-open" : "file-content-search";
-    document.getElementById(id)?.focus();
+    input?.focus({ preventScroll: true });
   }
 </script>
 
@@ -198,7 +253,7 @@
         aria-pressed={mode === "path"}
         aria-label="按路径打开"
         title={`按仓库相对路径查找文件${effectiveShortcutLabel("files.quickOpen") ? `（${effectiveShortcutLabel("files.quickOpen")}）` : ""}；只查路径，不读取文件内容`}
-        onclick={() => onMode("path")}
+        onclick={() => switchMode("path")}
       ><Icon name="file" size={13} /><span>文件名</span></button>
       <button
         type="button"
@@ -206,51 +261,50 @@
         aria-pressed={mode === "content"}
         aria-label="全仓库文本搜索"
         title="在工作区文本里查找固定字符串；结果是文件内容命中，不是目录树筛选"
-        onclick={() => onMode("content")}
+        onclick={() => switchMode("content")}
       ><Icon name="search" size={13} /><span>全文</span></button>
     </div>
     <span class="spacer"></span>
-    <button type="button" class="icon-btn sm" aria-label="关闭搜索" title="回到文件树（Esc）" onclick={onClose}>
+    {#if mode === "content" && selectable.length > 0}
+      <div class="search-hit-steps" role="group" aria-label="连续浏览匹配">
+        <span class="search-hit-position" title={`第 ${position + 1} 处，共 ${selectable.length} 处匹配`}>{position + 1} / {selectable.length}</span>
+        <button type="button" class="icon-btn sm" title="打开上一处匹配 · Shift + F3" aria-label="打开上一处匹配"
+          disabled={position <= 0} onclick={() => move(-1, true)}><Icon name="chevron-up" size={14} /></button>
+        <button type="button" class="icon-btn sm" title="打开下一处匹配 · F3" aria-label="打开下一处匹配"
+          disabled={position + 1 >= selectable.length} onclick={() => move(1, true)}><Icon name="chevron-down" size={14} /></button>
+      </div>
+    {/if}
+    <button type="button" class="icon-btn sm" aria-label="关闭搜索" title="回到文件树（Esc 清空后再次按下）" onclick={onClose}>
       <Icon name="x" size={14} />
     </button>
   </div>
 
-  {#if mode === "path"}
+  {#key mode}
     <div class="field sm">
       <Icon name="search" size={13} />
       <input
-        id="file-quick-open"
-        data-search-scope="path"
-        aria-label="按路径打开文件"
-        placeholder="输入文件名或路径片段"
-        title="范围：仓库路径（文件名与目录）；只查路径，不读取文件内容，也不筛目录树"
+        bind:this={input}
+        id={mode === "path" ? "file-quick-open" : "file-content-search"}
+        data-search-scope={mode}
+        aria-label={mode === "path" ? "按路径打开文件" : "全仓库文本搜索"}
+        placeholder={mode === "path" ? "输入文件名或路径片段" : "查找文本"}
+        title={mode === "path" ? "范围：仓库路径（文件名与目录），只查路径，不读取文件内容" : "范围：工作区文本，打开结果会定位到命中行"}
         autocomplete="off"
         spellcheck="false"
-        value={store.pathQuery}
-        aria-activedescendant={active >= 0 ? `quick-path-${active}` : undefined}
-        oninput={(event) => store.setPathQuery((event.currentTarget as HTMLInputElement).value)}
+        value={query}
+        aria-controls={rows ? resultsId : undefined}
+        aria-activedescendant={active >= 0 && active < rows ? (mode === "path" ? "quick-path-" : "content-hit-") + active : undefined}
+        oninput={(event) => { if (!(event instanceof InputEvent && event.isComposing)) update(event.currentTarget.value); }}
+        oncompositionend={(event) => update(event.currentTarget.value)}
         onkeydown={onKey}
       />
-      {#if store.pathBusy}<span class="spinner" aria-hidden="true"></span>{/if}
+      {#if statusBusy || opening >= 0}<span class="spinner" aria-hidden="true"></span>{/if}
+      {#if query}
+        <button type="button" class="field-clear" title="清除搜索词 · Esc" aria-label="清除搜索词" onclick={clear}><Icon name="x" size={12} /></button>
+      {/if}
     </div>
-  {:else}
-    <div class="field sm">
-      <Icon name="search" size={13} />
-      <input
-        id="file-content-search"
-        data-search-scope="content"
-        aria-label="全仓库文本搜索"
-        placeholder="查找文本"
-        title="范围：工作区文本；打开结果会定位到命中行，与目录树筛选、文件内查找不同"
-        autocomplete="off"
-        spellcheck="false"
-        value={store.contentQuery}
-        aria-activedescendant={active >= 0 ? `content-hit-${active}` : undefined}
-        oninput={(event) => store.setContentQuery((event.currentTarget as HTMLInputElement).value)}
-        onkeydown={onKey}
-      />
-      {#if store.contentBusy}<span class="spinner" aria-hidden="true"></span>{/if}
-    </div>
+  {/key}
+  {#if mode === "content"}
     <div class="file-search-scopes">
       <div class="segmented" role="group" aria-label="搜索范围">
         <button
@@ -278,6 +332,16 @@
           onclick={() => store.setScopeKind("changed")}
         >仅改动</button>
       </div>
+      {@render ignoredToggle()}
+    </div>
+  {:else}
+    <div class="file-search-scopes path-options">
+      <span>文件与目录</span>
+      {@render ignoredToggle()}
+    </div>
+  {/if}
+
+  {#snippet ignoredToggle()}
       <label class="file-search-toggle" title="只影响本次搜索，不会改动忽略规则">
         <input
           type="checkbox"
@@ -287,8 +351,7 @@
         />
         <span>包含忽略</span>
       </label>
-    </div>
-  {/if}
+  {/snippet}
 
   {#if statusParts.length > 0}
     <div class="file-search-note" class:danger={statusDanger} role={statusDanger ? "alert" : "status"}>
@@ -326,6 +389,7 @@
 
   {#if mode === "path" && pathRows.length > 0}
     <div
+      id={resultsId}
       class="file-search-results"
       role="listbox"
       aria-label="路径搜索结果"
@@ -335,8 +399,8 @@
       onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
     >
       <div class="virtual-space" style={`height:${pathRows.length * SEARCH_ROW_HEIGHT}px`}>
-        {#each pathRows.slice(range.start, range.end) as row, offset (row.path)}
-          {@const index = range.start + offset}
+        {#each rendered as index (pathRows[index].path)}
+          {@const row = pathRows[index]}
           {@const parts = splitPath(row.path)}
           <button
             type="button"
@@ -345,18 +409,20 @@
             class:ignored={row.ignored}
             role="option"
             aria-selected={active === index}
+            aria-posinset={index+1}
+            aria-setsize={pathRows.length}
             tabindex="-1"
             style={`top:${index * SEARCH_ROW_HEIGHT}px;height:${SEARCH_ROW_HEIGHT}px`}
             title={row.path}
             aria-label={row.path}
             onmousedown={(event) => event.preventDefault()}
-            onclick={() => open(index)}
+            onclick={() => void open(index)}
           >
             <span class={`tree-icon ${row.kind === "directory" ? "ft-dir" : `ft-${fileTone(row.path)}`}`}>
               <Icon name={row.kind === "directory" ? "folder" : "file"} size={14} />
             </span>
-            <span class="search-name">{@render marked(parts.name, store.pathQuery)}</span>
-            {#if parts.dir}<span class="search-dir">{@render marked(parts.dir, store.pathQuery)}</span>{/if}
+            <span class="search-name">{@render marked(parts.name, store.pathQuery.trim())}</span>
+            {#if parts.dir}<span class="search-dir">{@render marked(parts.dir, store.pathQuery.trim())}</span>{/if}
             {#if row.ignored}<span class="tree-tag" title="被 .gitignore 忽略">忽略</span>{/if}
           </button>
         {/each}
@@ -364,6 +430,7 @@
     </div>
   {:else if mode === "content" && contentRows.length > 0}
     <div
+      id={resultsId}
       class="file-search-results"
       role="listbox"
       aria-label="全文搜索结果"
@@ -373,8 +440,8 @@
       onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
     >
       <div class="virtual-space" style={`height:${contentRows.length * SEARCH_ROW_HEIGHT}px`}>
-        {#each contentRows.slice(range.start, range.end) as row, offset (row.kind === "group" ? `g:${row.path}` : `m:${row.path}:${row.line}:${row.column}:${offset}`)}
-          {@const index = range.start + offset}
+        {#each rendered as index (index)}
+          {@const row = contentRows[index]}
           {#if row.kind === "group"}
             {@const parts = splitPath(row.path)}
             <div class="file-search-group" style={`top:${index * SEARCH_ROW_HEIGHT}px;height:${SEARCH_ROW_HEIGHT}px`} title={row.path}>
@@ -384,7 +451,7 @@
               <span class="search-count" aria-label={`${row.count} 处匹配`}>{row.count} 处</span>
             </div>
           {:else}
-            {@const snippet = matchSnippet(row.text, store.contentQuery, row.column)}
+            {@const snippet = matchSnippet(row.text, store.contentQuery.trim(), row.column)}
             <button
               type="button"
               id={`content-hit-${index}`}
@@ -394,9 +461,9 @@
               tabindex="-1"
               style={`top:${index * SEARCH_ROW_HEIGHT}px;height:${SEARCH_ROW_HEIGHT}px`}
               title={`${row.path}:${row.line}:${row.column}`}
-              aria-label={`${row.line}:${row.column} ${row.text.trim()}`}
+              aria-label={`${row.path} ${row.line}:${row.column} ${row.text.trim()}`}
               onmousedown={(event) => event.preventDefault()}
-              onclick={() => open(index)}
+              onclick={() => void open(index)}
             >
               <span class="hit-pos"><span>{row.line}</span><span class="hit-column">:{row.column}</span></span>
               <span class="hit-text">{snippet.before}{#if snippet.match}<mark>{snippet.match}</mark>{/if}{snippet.after}</span>

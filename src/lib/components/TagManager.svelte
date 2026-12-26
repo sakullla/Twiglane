@@ -19,7 +19,10 @@
   import {
     filterCounts,
     localOnlyTags,
+    matchesTag,
     matchesTagFilter,
+    tagSearchEntry,
+    type TagReading,
     parseTagIdentity,
     previousTag,
     remoteOnlyTags,
@@ -52,7 +55,10 @@
     type TagBatchStep,
     type TagSelection,
   } from "../tag-batch";
-  import { tick, untrack, type Snippet } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
+  import type { CheckoutContexts } from "../checkout-context";
+  import { LatestReadQueue } from "../latest-read";
+  import { queryTokens } from "../palette-match";
   import { api } from "../api";
   import { normalizeError } from "../errors";
   import { formatAuthoredAt, shortOid } from "../history";
@@ -76,6 +82,7 @@
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
+  import SelectMenu from "./SelectMenu.svelte";
   import TagDetail from "./TagDetail.svelte";
   import VirtualList from "./VirtualList.svelte";
   import TagBatchResults from "./tags/TagBatchResults.svelte";
@@ -113,6 +120,7 @@
      * 左栏列出全部标签、右侧显示选中标签的详情与操作（新建表单也在右侧）。
      */
     layout?: "dialog" | "pane";
+    contexts?: CheckoutContexts<TagReading>;
     /** pane 布局的左栏头部（视图切换条），与其他视图共用。 */
     paneHead?: Snippet;
     /** pane 布局左栏与详情之间的拖动条。 */
@@ -156,6 +164,7 @@
     writing = $bindable(false),
     backgroundClone = false,
     layout = "dialog",
+    contexts,
     paneHead,
     paneResizer,
     onInitialTargetConsumed,
@@ -199,7 +208,13 @@
   let activeSortOrder = $derived<TagSortOrder>(onSortOrder ? (sortOrder ?? localSortOrder) : localSortOrder);
   let tags = $derived(sortTags(rawTags, activeSortOrder));
   /** 新建表单按需展开，展开时替换搜索和列表。 */
-  let creating = $state(untrack(() => Boolean(initialTarget)));
+  const initialPath = untrack(() => opened.summary.path);
+  const saved = untrack(() => contexts?.restore(initialPath));
+  const draft = saved?.draft;
+  let scrollTop = saved?.scrollTop ?? 0;
+  let restoreScroll = scrollTop > 0;
+  let creating = $state(untrack(() => Boolean(initialTarget || draft?.expanded)));
+  let detailPane = $state<HTMLDivElement | null>(null);
   let nameInput = $state<HTMLInputElement | null>(null);
   let searchInput = $state<HTMLInputElement | null>(null);
   let createToggle = $state<HTMLButtonElement | null>(null);
@@ -209,13 +224,15 @@
   }
   /** 确认区打开前的焦点和列表滚动位置，收起时原样还回去。 */
   let promptOrigin: { focus: HTMLElement | null; scrollTop: number } | null = null;
-  let query = $state("");
-  let name = $state("");
-  let target = $state(untrack(() => initialTarget || "HEAD"));
-  let targetSummary = $state<string | null>(untrack(() => initialTargetSummary));
-  let message = $state("");
-  let signTag = $state(false);
+  let query = $state(saved?.query ?? "");
+  let name = $state(draft?.name ?? "");
+  let target = $state(draft?.target ?? "HEAD");
+  let targetSummary = $state<string | null>(draft?.targetSummary ?? null);
+  let message = $state(draft?.message ?? "");
+  let signTag = $state(draft?.sign ?? false);
+  let pendingTarget = $state<{ oid: string; summary: string | null } | null>(null);
   let localBusy = $state(false);
+  let activeWrite: Promise<void> = Promise.resolve();
   let errorText = $state<string | null>(null);
   let confirmTag = $state.raw<TagRecord | null>(null);
   let confirmRemoteDelete = $state.raw<{ tag: TagRecord; remoteName: string; remoteOid: string; localExists: boolean } | null>(null);
@@ -225,6 +242,11 @@
   let menuReturnFocus = $state<HTMLElement | null>(null);
   /** 标签读取的结果：只有真正读完才写入，写锁期间跳过的那次不算；失败不自动重读。 */
   let loaded = $state<{ key: string; ok: boolean } | null>(null);
+  const readQueue = new LatestReadQueue();
+  const readKey = $derived(`${opened.summary.path}\u0000${opened.generation}`);
+  let loadingKey = $state<string | null>(null);
+  let readSerial = 0;
+  let disposed = false;
   /** 多远程列表与用户手动选择的远程名称。 */
   let remoteNames = $state<string[]>([]);
   let selectedRemote = $state<string | null>(null);
@@ -239,20 +261,22 @@
   let remoteToken = 0;
   /** 同一仓库同时只有一个 ls-remote。前一次还在途时过一会儿再问，它最多跑 20 秒。 */
   const REMOTE_BUSY_RETRY_MS = 800;
+  let remoteRetry: ReturnType<typeof setTimeout> | undefined;
   /** 移动确认读取其它远程时等待在途 ls-remote 的最多次数（约 30 秒，单次 ls-remote 最多 20 秒）。 */
-  const MOVE_REMOTE_BUSY_ATTEMPTS = 38;
+  const REMOTE_BUSY_ATTEMPTS = 38;
 
-  let blocked = $derived(disabled || localBusy);
+  // 重读期间可以继续查看同一工作树的上一次列表，写入只能基于本次确认过的清单。
+  let blocked = $derived(disabled || localBusy || loadingKey !== null || !loaded?.ok || loaded.key !== readKey);
   /** SSH 远端仓库：签名在远端主机上验证，结果要注明。 */
   let remoteRepo = $derived(isRemoteRepositoryKey(opened.summary.path));
-  let readBlocked = $derived(localBusy || (disabled && !backgroundClone));
+  let readBlocked = $derived(localBusy || loadingKey === readKey || (disabled && !backgroundClone));
   let defaultRemote = $derived(opened.snapshot.branch.upstream?.split("/")[0] || remoteNames[0] || "origin");
   let remote = $derived(selectedRemote && remoteNames.includes(selectedRemote) ? selectedRemote : defaultRemote);
   let remoteKey = $derived(`${opened.summary.path}\u0000${remote}`);
   /** 左栏的状态筛选；远程状态未知时只能看全部。 */
   let filter = $state<TagFilter>("all");
   /** 多系列（命名空间）筛选；null 表示全部系列，仅在识别出 ≥2 个系列时在左栏展示。 */
-  let selectedSeries = $state<string | null>(null);
+  let selectedSeries = $state<string | null>(saved?.series ?? null);
   let seriesList = $derived(tagSeriesList(tags));
   let hasMultiSeries = $derived(layout === "pane" && seriesList.length > 1);
   let activeSeries = $derived<string | null>(
@@ -279,27 +303,22 @@
   let filterDisabledReason = $derived(
     counts.unpushed !== null ? undefined : remoteChecking ? `正在读取 ${remote} 上的标签，读完后才能按远程状态筛选` : `远程状态未知，无法按远程状态筛选：${remoteError ?? `无法确认 ${remote} 上的标签`}`,
   );
-  /** 搜索用的小写字段：只在标签列表变化时算一次，输入搜索词时不再逐条转小写。 */
-  let searchIndex = $derived(
-    tags.map((tag) => ({
-      oid: tag.targetOid.toLowerCase(),
-      text: `${tag.name}\u0000${tag.message}\u0000${tag.commitSubject ?? ""}`.toLowerCase(),
-    })),
-  );
-  let needle = $derived(query.trim().toLowerCase());
+  const searchIndex = $derived(tags.map(tagSearchEntry));
+  const remoteIndex = $derived(remoteOnlyRecords.map(tagSearchEntry));
+  const words = $derived(queryTokens(query));
   let visible = $derived.by(() => {
+    if (!loaded?.ok) return [];
     if (activeFilter === "remoteOnly") {
-      if (!needle) return remoteOnlyRecords;
-      return remoteOnlyRecords.filter((tag) => tag.name.toLowerCase().includes(needle) || tag.targetOid.startsWith(needle));
+      if (!words.length) return remoteOnlyRecords;
+      const index = remoteIndex;
+      return remoteOnlyRecords.filter((_, position) => matchesTag(index[position], words));
     }
-    if (!needle && activeFilter === "all" && activeSeries === null) return tags;
-    const index = searchIndex;
+    if (!words.length && activeFilter === "all" && activeSeries === null) return tags;
+    const index = words.length ? searchIndex : null;
     return tags.filter((tag, position) => {
       if (activeSeries !== null && parseTagIdentity(tag.name).series !== activeSeries) return false;
       if (!matchesTagFilter(tag, activeFilter, remoteTags)) return false;
-      if (!needle) return true;
-      const entry = index[position];
-      return entry.oid.startsWith(needle) || entry.text.includes(needle);
+      return !index || matchesTag(index[position], words);
     });
   });
   let visibleNames = $derived(visible.map((tag) => tag.name));
@@ -345,7 +364,11 @@
   let createDuplicate = $state<string | null>(null);
   /** 相对时间的参考时刻：按最近一次文字变化定时刷新。 */
   let now = $state(Date.now());
-  let nameTouched = false;
+  let nameTouched = $state(draft?.nameTouched ?? false);
+  // 销毁阶段也会保存当前输入，直接检查源状态，不再读取已失活的派生值。
+  function hasDraft() {
+    return nameTouched || !!message || signTag || target !== "HEAD";
+  }
   let targetPreview = $state<{ tone: "loading" | "ok" | "error"; text: string; title?: string } | null>(null);
   let nameError = $derived(name !== "" ? validateTagName(name, tagPositions.has(name) ? [name] : []) : null);
   /** 名称与已有标签重名：在提示旁给出「移动现有标签」。 */
@@ -360,6 +383,8 @@
     target.trim().toUpperCase() === "HEAD" && (opened.snapshot.branch.unborn || !opened.snapshot.branch.headOid),
   );
   let createDisabledReason = $derived(
+    pendingTarget ? "先确认要使用的目标提交" :
+    loaded && !loaded.ok ? "请先重试读取本地标签" :
     blocked
       ? BUSY_REASON
       : !name.trim() || !target.trim()
@@ -395,23 +420,29 @@
   });
 
   $effect(() => {
-    if (initialTarget) {
+    const oid = initialTarget;
+    if (!oid) return;
+    const summary = initialTargetSummary;
+    untrack(() => {
       creating = true;
-      target = initialTarget;
-      targetSummary = initialTargetSummary;
+      if (hasDraft() && target !== oid) pendingTarget = { oid, summary };
+      else {
+        pendingTarget = null;
+        target = oid;
+        targetSummary = summary;
+      }
       void tick().then(() => nameInput?.focus());
-      untrack(() => onInitialTargetConsumed?.());
-    }
+      onInitialTargetConsumed?.();
+    });
   });
 
-  /** pane 布局：右侧详情跟随的标签名；不存在（被删、换仓库）时回落到列表第一项。 */
-  let selectedName = $state<string | null>(null);
-  let selectedTag = $derived.by(() => {
-    if (activeFilter === "remoteOnly") {
-      return visible.find((tag) => tag.name === selectedName) ?? visible[0] ?? null;
-    }
-    const position = selectedName === null ? undefined : tagPositions.get(selectedName);
-    return (position === undefined ? null : tags[position]) ?? visible[0] ?? null;
+  // 详情及其写入入口只跟随当前可见项，清除搜索时可以回到之前选中的版本。
+  let selectedName = $state<string | null>(saved?.selectedName ?? null);
+  const selectedTag = $derived(visible.find((tag) => tag.name === selectedName) ?? visible[0] ?? null);
+  const detailKey = $derived(creating ? null : selectedTag?.name ?? "");
+  $effect(() => {
+    void detailKey;
+    if (detailPane) detailPane.scrollTop = 0;
   });
   let selectedPrevious = $derived.by(() => (selectedTag ? previousTag(tags, selectedTag.name) : null));
   let createSeries = $derived<string | null>(
@@ -452,7 +483,7 @@
   function setSortOrder(next: TagSortOrder) {
     if (next === activeSortOrder) return;
     // 切换排序时保持当前正在查看的可见标签选中，避免重排后突然跳到新的首项。
-    if (layout === "pane" && selectedName === null && selectedTag && visible.some((item) => item.name === selectedTag.name)) {
+    if (layout === "pane" && selectedTag) {
       selectedName = selectedTag.name;
     }
     if (onSortOrder) {
@@ -492,7 +523,7 @@
 
   // 新建表单：名称为空时预填下一个版本号（标签读完后也补一次），用户动过就不再改。
   $effect(() => {
-    if (!creating || !loaded?.ok) return;
+    if (!creating || !loaded?.ok || !active) return;
     void rawTags;
     untrack(() => prefillName());
   });
@@ -509,7 +540,7 @@
 
   // 新建表单的目标摘要：HEAD 立即解析，其它输入防抖 300ms 后用 resolveRevision 显示提交标题。
   $effect(() => {
-    if (!creating) {
+    if (!creating || !active) {
       targetPreview = null;
       return;
     }
@@ -554,7 +585,7 @@
   function showTag(tag: TagRecord) {
     selectedName = tag.name;
     focusName = tag.name;
-    if (creating && !writing) void closeCreate(false);
+    if (creating && !writing) void collapseCreate(false);
   }
 
   /** 点击行：普通点击单选，Ctrl/Cmd 切换，Shift 区间。 */
@@ -566,8 +597,19 @@
     showTag(tag);
   }
 
+  $effect(() => {
+    if (!active || !loaded?.ok || !restoreScroll) return;
+    restoreScroll = false;
+    if (revealTag || !visible.length) return;
+    void tick().then(() => {
+      const host = listBox();
+      if (!disposed && host && active) host.scrollTop = scrollTop;
+    });
+  });
+
   async function focusRow(tagName: string) {
     await tick();
+    if (!active || disposed || currentName !== tagName) return;
     const row = rowElement(tagName);
     row?.focus();
     row?.scrollIntoView?.({ block: "nearest" });
@@ -585,9 +627,33 @@
   }
 
   /**
-   * 列表键盘：上下键 / Home / End 移动（Shift 扩展区间），Space 切换选择，Ctrl/Cmd+A 全选，
+   * 列表键盘：上下键 / 翻页键 / Home / End 移动（Shift 扩展区间），Space 切换选择，Ctrl/Cmd+A 全选，
    * Esc 收回多选，Enter 查看提交（仅远程标签打开菜单），Delete 删除（多选时批量），菜单键 / Shift+F10 打开菜单。
    */
+  function pageIndex(index: number, key: string) {
+    if (!visible.length || (key !== "PageDown" && key !== "PageUp")) return null;
+    const estimate = layout === "pane" ? PANE_ROW_ESTIMATE : DIALOG_ROW_ESTIMATE;
+    const step = Math.max(1, Math.floor((listBox()?.clientHeight || estimate * 6) / estimate) - 1);
+    return Math.min(visible.length - 1, Math.max(0, index + (key === "PageDown" ? step : -step)));
+  }
+
+  function onSearchKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || isImeComposing(event) || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key === "Escape" && query) {
+      event.preventDefault();
+      event.stopPropagation();
+      query = "";
+      return;
+    }
+    if ((layout === "dialog" && creating) || !visible.length || !["Enter", "ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat && event.key === "Enter") return;
+    const current = Math.max(0, currentIndex ?? 0);
+    const position = pageIndex(current, event.key) ?? (event.key === "ArrowUp" ? visible.length - 1 : current);
+    moveTo(visible[position], false);
+  }
+
   function onListKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || isImeComposing(event)) return;
     const rowEl = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-tag-row]") : null;
@@ -621,7 +687,7 @@
       return;
     }
     if (command || event.altKey) return;
-    const next = nextIndex(index, event.key, visible.length);
+    const next = pageIndex(index, event.key) ?? nextIndex(index, event.key, visible.length);
     if (next !== null && (event.key !== "j" && event.key !== "k" ? true : !event.shiftKey)) {
       event.preventDefault();
       moveTo(visible[next], event.shiftKey);
@@ -631,6 +697,7 @@
     if (layout === "pane" && creating) return;
     if (event.key === "Enter") {
       event.preventDefault();
+      if (event.repeat) return;
       if (isRemoteOnly(tag)) openMenuFor(tag, pointFor(rowEl), rowEl);
       else if (!blocked) onOpenHistory(tag.targetOid);
       return;
@@ -644,21 +711,62 @@
     }
   }
 
+  // 菜单和确认框中的对象、远程和批量范围都属于打开时的清单，不能沿用到下一代。
+  $effect(() => {
+    void readKey;
+    void remoteKey;
+    void active;
+    untrack(() => {
+      menu = null;
+      menuReturnFocus = null;
+      if (writing) return;
+      confirmTag = null;
+      confirmRemoteDelete = null;
+      confirmBatch = null;
+      batchPrompt = null;
+      cleanupPrompt = null;
+      checkoutPrompt = null;
+      branchPrompt = null;
+      movePrompt = null;
+      moveRemoteToken += 1;
+      forcePrompt = null;
+      promptOrigin = null;
+    });
+  });
+
   // 重新显示时相对时间先对齐当前时刻，隐藏期间没有定时刷新。
   $effect(() => {
     if (active) untrack(() => (now = Date.now()));
   });
 
   $effect(() => {
-    if (!active || loaded?.key === `${opened.summary.path}:${opened.generation}` || readBlocked) return;
-    void loadTags();
+    if (!active) {
+      untrack(() => {
+        readSerial += 1;
+        readQueue.cancelPending();
+        loadingKey = null;
+      });
+      return;
+    }
+    if (loaded?.key === readKey || readBlocked) return;
+    untrack(() => void loadTags());
   });
 
   // ls-remote 走网络，只跟仓库和远程走：打开时一次、推送后一次、手动刷新，不随 generation 重跑。
   // 隐藏期间换了仓库或远程不读，重新显示时再读。
   $effect(() => {
     const key = remoteKey;
-    if (!active) return;
+    if (!active) {
+      untrack(() => {
+        if (remoteChecking) {
+          remoteFor = null;
+          remoteChecking = false;
+          remoteToken += 1;
+          clearTimeout(remoteRetry);
+        }
+      });
+      return;
+    }
     untrack(() => {
       if (remoteFor === key) return;
       remoteFor = key;
@@ -669,14 +777,24 @@
     });
   });
 
-  $effect(() => () => {
+  onDestroy(() => {
+    disposed = true;
+    contexts?.save(initialPath, {
+      query, selectedName, series: selectedSeries, scrollTop,
+      draft: hasDraft() ? { expanded: creating, name, nameTouched, target, targetSummary, message, sign: signTag } : null,
+    });
+    readSerial += 1;
+    readQueue.close();
+    batchRunner?.cancel();
     remoteToken += 1;
+    moveRemoteToken += 1;
+    clearTimeout(remoteRetry);
   });
 
   // 外部请求定位某个标签（例如历史标签胶囊「在标签视图中查看」）。
   $effect(() => {
     const wanted = revealTag;
-    if (!wanted || !loaded?.ok || !active) return;
+    if (!wanted || !loaded?.ok || loaded.key !== readKey || !active) return;
     untrack(() => {
       const position = tagPositions.get(wanted);
       onRevealTagConsumed?.();
@@ -693,7 +811,12 @@
     });
   });
 
-  async function loadRemoteTags() {
+  async function loadRemoteTags(attempt = 1) {
+    if (disposed || !active) {
+      remoteFor = null;
+      return;
+    }
+    clearTimeout(remoteRetry);
     const key = remoteKey;
     const token = ++remoteToken;
     remoteChecking = true;
@@ -714,10 +837,10 @@
         return;
       }
       const failure = normalizeError(error);
-      if (failure.code === "duplicate") {
-        // 在途的那次可能早于刚完成的推送，或已被切换分区丢弃：不算失败，保持检查中。
-        setTimeout(() => {
-          if (token === remoteToken && key === remoteKey) void loadRemoteTags();
+      if (failure.code === "duplicate" && attempt < REMOTE_BUSY_ATTEMPTS) {
+        // 与移动确认共用等待上限。切到其他页面时停止重试，返回后再检查。
+        remoteRetry = setTimeout(() => {
+          if (token === remoteToken && key === remoteKey) void loadRemoteTags(attempt + 1);
         }, REMOTE_BUSY_RETRY_MS);
         return;
       }
@@ -748,13 +871,12 @@
     };
   }
 
-  /** 列表读取只占本组件的读取状态；只有实际写入才占宿主写锁。 */
-  async function run<T>(action: () => Promise<T>, reading = false): Promise<T | undefined> {
-    if (reading ? readBlocked : blocked) return undefined;
-    const quiet = reading;
-    localBusy = true;
-    errorText = null;
-    if (!quiet) onBusy("tag");
+  /** 只有实际写入才占宿主写锁。重复提交不改变在途写入的状态。 */
+  async function write<T>(action: () => Promise<T>): Promise<T | undefined> {
+    if (blocked || disposed || !active) return undefined;
+    let release!: () => void;
+    activeWrite = new Promise<void>((resolve) => (release = resolve));
+    beginTagWork();
     try {
       return await action();
     } catch (error) {
@@ -763,19 +885,8 @@
       onFailure(failure);
       return undefined;
     } finally {
-      localBusy = false;
-      if (!quiet) onBusy(null);
-    }
-  }
-
-  /** 被拦下的重复动作不能碰 writing：它属于正在途中的那次写入。 */
-  async function write<T>(action: () => Promise<T>): Promise<T | undefined> {
-    if (blocked) return undefined;
-    writing = true;
-    try {
-      return await run(action);
-    } finally {
-      writing = false;
+      endTagWork();
+      release();
     }
   }
 
@@ -794,22 +905,31 @@
   }
 
   async function loadTags() {
+    if (disposed || !active || readBlocked) return;
     const path = opened.summary.path;
-    const key = `${path}:${opened.generation}`;
-    await run(async () => {
-      try {
-        const state = await api.tagState(path, opened.generation, nextId());
-        // 先换上列表再标记读完：依赖「已读完」的逻辑（定位标签等）看到的就是这份列表。
-        if (opened.summary.path === path) applyRead(state);
-        loaded = { key, ok: true };
-        loadFailure = null;
-        return state;
-      } catch (error) {
-        loaded = { key, ok: false };
-        loadFailure = normalizeError(error).message;
-        throw error;
-      }
-    }, true);
+    const generation = opened.generation;
+    const key = readKey;
+    const serial = ++readSerial;
+    const current = () => serial === readSerial && active && key === readKey;
+    loadingKey = key;
+    loadFailure = null;
+    errorText = null;
+    try {
+      const state = await readQueue.run(() => api.tagState(path, generation, nextId()));
+      if (!current()) return;
+      applyRead(state);
+      loaded = { key, ok: true };
+    } catch (error) {
+      if (!current()) return;
+      const failure = normalizeError(error);
+      rawTags = [];
+      selection = EMPTY_SELECTION;
+      loaded = { key, ok: false };
+      loadFailure = failure.message;
+      onFailure(failure);
+    } finally {
+      if (serial === readSerial) loadingKey = null;
+    }
   }
 
   async function create() {
@@ -820,7 +940,7 @@
     const signed = signTag;
     const annotated = trimmedMessage.length > 0 || signed;
     if (!tagName || !target.trim()) return;
-    if (nameError || headMissing) return;
+    if (createDisabledReason) return;
     createDuplicate = null;
     // 提交按钮在途时会被禁用，先把焦点放回一直可用的名称框。
     nameInput?.focus();
@@ -841,6 +961,10 @@
       return;
     }
     apply(result);
+    query = "";
+    filter = "all";
+    selectedSeries = null;
+    selection = EMPTY_SELECTION;
     selectedName = tagName;
     void closeCreate();
     onNotice(`已创建标签 ${tagName}${signed ? "（签名标签）" : annotated ? "（附注标签）" : ""}。`);
@@ -854,11 +978,24 @@
     if (name && !nameTouched) nameInput?.select();
   }
 
+  /** 临时查看其他版本时保留用户输入。主动取消或成功落盘后才清空。 */
+  async function collapseCreate(refocus = true) {
+    if (layout !== "pane" || !hasDraft()) return closeCreate(refocus);
+    creating = false;
+    pendingTarget = null;
+    createDuplicate = null;
+    if (refocus) {
+      await tick();
+      createToggle?.focus();
+    }
+  }
+
   /** 创建或取消后收起并清空；表单节点随之消失，焦点交还给「新建标签」按钮。 */
   async function closeCreate(refocus = true) {
     creating = false;
     name = "";
     nameTouched = false;
+    pendingTarget = null;
     target = "HEAD";
     targetSummary = null;
     message = "";
@@ -896,7 +1033,21 @@
 
   /** 推送失败且是认证问题时交给就地登录；返回 true 表示已接手。 */
   function offerLogin(failure: AppFailure, action: string, retry: (credential: HttpCredential) => Promise<AppFailure | null>): boolean {
-    return failure.code === "auth" && Boolean(failure.authTarget) && Boolean(onAuthRequired?.(failure, action, retry));
+    if (failure.code !== "auth" || !failure.authTarget || !onAuthRequired) return false;
+    const key = readKey;
+    const destination = remoteKey;
+    const finished = activeWrite;
+    return onAuthRequired(failure, action, async (credential) => {
+      // 回调可能由宿主立即执行。等原请求释放写锁后再复核仓库、代次和目标远程。
+      await finished;
+      if (disposed || !active) return null;
+      if (key !== readKey || destination !== remoteKey) {
+        onNotice("标签或目标远程已变化，请重新核对后操作。");
+        return null;
+      }
+      if (blocked) return { code: "busy", message: BUSY_REASON };
+      return (await write(() => retry(credential))) ?? null;
+    });
   }
 
   async function push(tag: TagRecord) {
@@ -1021,11 +1172,13 @@
   /** 一个动作的单块执行函数：generation 随每次写入前进，结果写回列表与远程状态。 */
   function batchStep(action: TagBatchAction, path: string, targetRemote: string, deleteLocal: boolean): TagBatchStep {
     let generation = opened.generation;
-    const gen = () => Math.max(generation, opened.generation);
-    const current = () => opened.summary.path === path;
+    const current = () => !disposed && opened.summary.path === path;
     /** 「同时删除本地」只对开始时本地存在的标签生效。 */
     const localAtStart = new Set(rawTags.map((tag) => tag.name));
     return async (names, credential) => {
+      if (!current() || opened.generation > generation) {
+        throw { code: "stale", message: "仓库已变化，请重新核对标签。" };
+      }
       if (action === "verify") {
         const report = await api.tagVerify(path, names, opened.generation, nextId());
         if (current()) storeVerification(report.results);
@@ -1036,7 +1189,7 @@
         });
       }
       if (action === "fetch") {
-        const result = await api.tagFetch(path, targetRemote, names, gen(), nextId(), credential);
+        const result = await api.tagFetch(path, targetRemote, names, generation, nextId(), credential);
         generation = result.state.generation;
         if (current()) apply(result.state);
         const issues = new Map(result.issues.map((issue) => [issue.name, issue]));
@@ -1048,12 +1201,12 @@
       const [tagName] = names;
       let state: TagState;
       if (action === "push") {
-        state = await api.pushTag(path, targetRemote, tagName, gen(), nextId(), credential);
+        state = await api.pushTag(path, targetRemote, tagName, generation, nextId(), credential);
       } else if (action === "deleteLocal") {
-        state = await api.deleteTag(path, tagName, true, gen(), nextId());
+        state = await api.deleteTag(path, tagName, true, generation, nextId());
       } else {
         const alsoLocal = deleteLocal && localAtStart.has(tagName);
-        state = await api.deleteRemoteTag(path, targetRemote, tagName, alsoLocal, true, gen(), nextId(), credential);
+        state = await api.deleteRemoteTag(path, targetRemote, tagName, alsoLocal, true, generation, nextId(), credential);
       }
       generation = state.generation;
       if (!current()) return;
@@ -1068,16 +1221,15 @@
     };
   }
 
-  function lockBatch(action: TagBatchAction) {
-    const reading = action === "verify";
+  function beginTagWork(reading = false) {
     if (!reading) writing = true;
     localBusy = true;
     errorText = null;
     if (!reading) onBusy("tag");
   }
 
-  function unlockBatch(action: TagBatchAction) {
-    if (action !== "verify") {
+  function endTagWork(reading = false) {
+    if (!reading) {
       writing = false;
       onBusy(null);
     }
@@ -1092,16 +1244,16 @@
     const runner = new TagBatchRunner(action, names, batchStep(action, path, targetRemote, deleteLocal));
     batchRunner = runner;
     batch = { action, done: 0, total: runner.total, remote: targetRemote, paused: false, cancelling: false };
-    lockBatch(action);
+    beginTagWork(action === "verify");
     let outcome: TagBatchOutcome;
     try {
       outcome = await runner.run(null, (done, total) => {
         if (batch && batchRunner === runner) batch = { ...batch, done, total };
       });
     } finally {
-      unlockBatch(action);
+      endTagWork(action === "verify");
     }
-    if (opened.summary.path !== path) {
+    if (disposed || opened.summary.path !== path) {
       batch = null;
       batchRunner = null;
       return;
@@ -1141,11 +1293,11 @@
     deleteLocal: boolean,
     credential: HttpCredential,
   ): Promise<AppFailure | null> {
-    if (opened.summary.path !== path) return null;
+    if (disposed || !active || batchRunner !== runner || opened.summary.path !== path) return null;
     if (blocked) return { code: "busy", message: BUSY_REASON };
     errorText = null;
     if (batch) batch = { ...batch, paused: false };
-    lockBatch(runner.action);
+    beginTagWork(runner.action === "verify");
     let outcome: TagBatchOutcome;
     try {
       outcome = await runner.run(credential, (done, total) => {
@@ -1154,7 +1306,7 @@
     } catch (error) {
       return normalizeError(error);
     } finally {
-      unlockBatch(runner.action);
+      endTagWork(runner.action === "verify");
     }
     if (outcome.kind === "auth") {
       if (batch) batch = { ...batch, paused: true };
@@ -1167,7 +1319,7 @@
 
   /** 认证暂停后用户取消登录：剩余标签不再处理，汇报已完成的部分并刷新远程状态。 */
   function cancelBatchLogin(runner: TagBatchRunner, path: string, targetRemote: string, deleteLocal: boolean) {
-    if (opened.summary.path !== path) return;
+    if (disposed || batchRunner !== runner || opened.summary.path !== path) return;
     errorText = null;
     runner.skipRemaining("已取消登录");
     finishBatch(runner, targetRemote, path, deleteLocal);
@@ -1217,12 +1369,12 @@
     if (!report || blocked || retryingName || opened.summary.path !== report.path) return;
     retryingName = tagName;
     const runner = new TagBatchRunner(report.action, [tagName], batchStep(report.action, report.path, report.remote, report.deleteLocal), 1);
-    lockBatch(report.action);
+    beginTagWork(report.action === "verify");
     let outcome: TagBatchOutcome;
     try {
       outcome = await runner.run(null);
     } finally {
-      unlockBatch(report.action);
+      endTagWork(report.action === "verify");
     }
     const update = (item: TagBatchResult | undefined) => {
       if (!item || batchReport !== report) return;
@@ -1231,20 +1383,20 @@
     };
     if (outcome.kind === "auth") {
       const offered = onAuthRequired?.(outcome.failure, `${TAG_BATCH_LABELS[report.action].verb} ${tagName}`, async (login) => {
-        if (opened.summary.path !== report.path) {
+        if (disposed || !active || batchReport !== report || opened.summary.path !== report.path) {
           retryingName = null;
           return null;
         }
         // 登录后重试同样要拿写锁：其它写入在途时不动，留在登录窗里说明。
         if (blocked) return { code: "busy", message: BUSY_REASON };
-        lockBatch(report.action);
+        beginTagWork(report.action === "verify");
         let again: TagBatchOutcome;
         try {
           again = await runner.run(login);
         } catch (error) {
           return normalizeError(error);
         } finally {
-          unlockBatch(report.action);
+          endTagWork(report.action === "verify");
         }
         if (again.kind === "auth") return again.failure;
         update(runner.results[0]);
@@ -1314,14 +1466,14 @@
     verifying = new Set(verifying).add(key);
     try {
       const report = await api.tagVerify(path, [tag.name], opened.generation, nextId());
-      if (opened.summary.path !== path) return;
+      if (disposed || opened.summary.path !== path || !rawTags.some((item) => tagVerifyKey(item) === key)) return;
       storeVerification(report.results);
       if (!quiet) {
         const view = tagVerifyView(report.results.find((item) => item.name === tag.name), true, { remote: remoteRepo });
         if (view) onNotice(`标签 ${tag.name}：${view.title}`);
       }
     } catch (error) {
-      if (opened.summary.path !== path) return;
+      if (disposed || opened.summary.path !== path || !rawTags.some((item) => tagVerifyKey(item) === key)) return;
       const failure = normalizeError(error);
       const reason = failure.code === "remote_unsupported" ? "remote_unsupported" : null;
       storeVerification([{ name: tag.name, tagOid: tag.objectOid ?? tag.targetOid, status: "unverifiable", reason, note: failure.message }]);
@@ -1462,7 +1614,7 @@
           break;
         } catch (error) {
           const failure = normalizeError(error);
-          if (failure.code === "duplicate" && attempt < MOVE_REMOTE_BUSY_ATTEMPTS) {
+          if (failure.code === "duplicate" && attempt < REMOTE_BUSY_ATTEMPTS) {
             await new Promise((resolve) => setTimeout(resolve, REMOTE_BUSY_RETRY_MS));
             if (!alive()) return;
             continue;
@@ -1749,25 +1901,29 @@
       }, 1500);
     } catch {
       copied = null;
-      if (notify) onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制目标哈希。" });
+      if (!disposed) onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制目标哈希。" });
     }
   }
 
   async function copyTagName(tagName: string) {
     try {
       await navigator.clipboard.writeText(tagName);
-      onNotice(`已复制标签名 ${tagName}`);
+      if (!disposed) onNotice(`已复制标签名 ${tagName}`);
+      return true;
     } catch {
-      onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制标签名。" });
+      if (!disposed) onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制标签名。" });
+      return false;
     }
   }
 
   async function copyChangelog(markdown: string, label: string) {
     try {
       await navigator.clipboard.writeText(markdown);
-      onNotice(`已复制 ${label} 的 Markdown 变更日志`);
+      if (!disposed) onNotice(`已复制 ${label} 的 Markdown 变更日志`);
+      return true;
     } catch {
-      onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制变更日志。" });
+      if (!disposed) onFailure({ code: "clipboard", message: "无法写入剪贴板，请手动复制变更日志。" });
+      return false;
     }
   }
 
@@ -1990,16 +2146,32 @@
       void create();
     }}
     onkeydown={(event) => {
+      if (isImeComposing(event)) {
+        if (event.key === "Enter" || event.key === "Escape") event.stopPropagation();
+        return;
+      }
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      if (!writing) void closeCreate();
+      if (!writing && !event.repeat) void collapseCreate();
     }}
   >
+    {#if pendingTarget}
+      {@const requested = pendingTarget}
+      <div class="callout tag-draft-target" role="status">
+        <span>草稿的目标是 {target || "（空）"}。改用历史中选择的 {shortOid(requested.oid)} {requested.summary ?? ""}？</span>
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => (pendingTarget = null)}>保留原目标</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick={() => {
+          target = requested.oid;
+          targetSummary = requested.summary;
+          pendingTarget = null;
+        }}>改用选中提交</button>
+      </div>
+    {/if}
     <div class="tag-create-grid">
       <div class="form-group">
         <label class="label" for="tag-name">标签名称</label>
-        <!-- 不随 blocked 禁用：禁用会把刚给的焦点弄丢；提交本身由 run 拦住。 -->
+        <!-- 不随 blocked 禁用：禁用会把刚给的焦点弄丢；提交本身由 write 拦住。 -->
         <div class="tag-name-field">
           <input
             id="tag-name"
@@ -2110,6 +2282,9 @@
       <p class="hint">{signTag ? "使用已配置的 GPG 或 SSH 密钥创建签名标签；若无可用签名密钥将如实报告失败原因。" : "使用已配置的 GPG 或 SSH 密钥签署此版本。"}</p>
     </div>
     <div class="create-form-actions">
+      {#if layout === "pane" && hasDraft()}
+        <button type="button" class="btn btn-ghost" disabled={writing} title="暂时收起，按 N 继续填写" onclick={() => collapseCreate()}>收起草稿</button>
+      {/if}
       <button type="button" class="btn btn-secondary" title={writing ? BUSY_REASON : undefined} disabled={writing} onclick={() => closeCreate()}>取消</button>
       <button type="submit" class="btn btn-primary" title={createDisabledReason} disabled={createDisabledReason !== undefined}><Icon name="plus" size={14} />创建标签</button>
     </div>
@@ -2125,15 +2300,11 @@
       bind:this={searchInput}
       bind:value={query}
       placeholder="搜索标签、哈希或附注"
+      title="按名称、哈希前缀、作者或附注搜索，空格分隔多个词。按 ↓ 或 Enter 定位结果"
+      aria-controls={listId}
       autocomplete="off"
       spellcheck="false"
-      onkeydown={(event) => {
-        if (event.key === "Escape" && query) {
-          event.preventDefault();
-          event.stopPropagation();
-          query = "";
-        }
-      }}
+      onkeydown={onSearchKeydown}
     />
     {#if query}
       <button type="button" class="field-clear" aria-label="清空标签搜索" onclick={() => { query = ""; searchInput?.focus(); }}><Icon name="x" size={12} /></button>
@@ -2192,7 +2363,7 @@
 {/snippet}
 
 {#snippet filterBar()}
-  <div class="tag-filter-tabs" role="group" aria-label="按远程状态筛选">
+  <div class="tag-filter-tabs" class:large-count={tags.length >= 100 || remoteOnly.length >= 100} role="group" aria-label="按远程状态筛选">
     {#each FILTERS as item (item.id)}
       {@const count = counts[item.id as keyof typeof counts]}
       {@const off = item.id !== "all" && filterDisabledReason !== undefined}
@@ -2237,6 +2408,13 @@
         ><Icon name={item.icon} size={12} />{item.label}{#if count}<span class="tfp-num">{count}</span>{/if}</button>
       {/each}
       <button type="button" class="icon-btn sm" aria-label="清除选择" title="清除选择（Esc）" onclick={() => (selection = EMPTY_SELECTION)}><Icon name="x" size={12} /></button>
+    </div>
+  {:else if layout === "pane" && (words.length || activeSeries !== null)}
+    <div class="tag-result-count" role="status">
+      <span>匹配 {visible.length} 个</span>
+      {#if visible.length}
+        <button class="link-btn" type="button" onclick={clearFilters}>清除筛选</button>
+      {/if}
     </div>
   {:else if activeFilter === "remoteOnly" && remoteOnly.length > 0}
     <div class="tag-batch">
@@ -2357,11 +2535,11 @@
         {#if remoteState !== "pushed" && !(remoteState === "unknown" && remoteChecking)}
           <span class={`chip ${status.tone}`} data-remote-status title={status.title}>{status.label}</span>
         {/if}
-        {#if !remoteOnlyRow}<span class="tpr-time" title={formatAuthoredAt(time)}>{relativeTime(time, now)}</span>{/if}
       </span>
       <span class="tpr-sub">
         <code>{shortOid(tag.targetOid)}</code>
         {#if summary.text}<span class="tpr-subject" class:commit={summary.isCommit}>{#if kind === "lightweight"}<span class="tpr-prefix">提交：</span>{/if}{summary.text}</span>{/if}
+        {#if !remoteOnlyRow}<span class="tpr-time" title={formatAuthoredAt(time)}>{relativeTime(time, now)}</span>{/if}
       </span>
     </span>
   </button>
@@ -2439,6 +2617,10 @@
     aria-multiselectable="true"
     tabindex={-1}
     onkeydown={onListKeydown}
+    onscroll={(event) => {
+      const host = event.currentTarget;
+      if (active && host.clientHeight && !restoreScroll) scrollTop = host.scrollTop;
+    }}
   >
     {#snippet row(tag)}
       {#if layout === "pane"}{@render paneRow(tag)}{:else}{@render dialogRow(tag)}{/if}
@@ -2499,20 +2681,32 @@
               type="button"
               class="tag-new-btn"
               class:active={creating}
+              class:has-draft={!creating && hasDraft()}
               data-tag-new
               aria-label="新建标签"
               aria-expanded={creating}
               aria-controls="tag-create-form"
-              title="新建标签（N）"
+              title={hasDraft() && !creating ? "继续新建标签草稿（N）" : "新建标签（N）"}
               bind:this={createToggle}
               onclick={openCreate}
             ><Icon name="plus" size={14} /></button>
           </div>
           <div class="tag-pane-bar">
             {@render filterBar()}
-            {@render sortToggle(true)}
           </div>
-          {#if hasMultiSeries}
+          {#if hasMultiSeries && seriesList.length > 4}
+            <div class="tag-series-bar" data-tag-series-bar>
+              <SelectMenu
+                label="按系列筛选"
+                options={[{ value: "", label: `全部系列 · ${seriesList.length}` }, ...seriesList.map((item) => ({
+                  value: `series:${item.id}`, label: item.label, tag: String(item.count),
+                }))]}
+                value={activeSeries === null ? "" : `series:${activeSeries}`}
+                searchPlaceholder="搜索标签系列"
+                onChange={(value) => (selectedSeries = value ? value.slice("series:".length) : null)}
+              />
+            </div>
+          {:else if hasMultiSeries}
             <div class="tag-series-bar" role="group" aria-label="按系列筛选" data-tag-series-bar>
               <button
                 type="button"
@@ -2537,17 +2731,20 @@
               {/each}
             </div>
           {/if}
-          {@render batchArea()}
+          <div class="tag-pane-order">
+            {@render sortToggle(true)}
+            {@render batchArea()}
+          </div>
           {@render tagList("tag-pane-list")}
         </aside>
         {@render paneResizer?.()}
-        <div class="tag-detail" data-tag-detail>
+        <div class="tag-detail" data-tag-detail bind:this={detailPane}>
           {#if creating}
             <div class="tag-detail-body tag-detail-create">
               <h2 class="tag-detail-title">
                 <span class="tag-create-badge"><Icon name="tag" size={15} /></span>
                 <span>新建标签</span>
-                <span class="tag-create-hint">为提交打上版本标记 · 按 Esc 取消</span>
+                <span class="tag-create-hint">按 Esc 收起，保留草稿</span>
               </h2>
               {@render createForm()}
             </div>
@@ -2580,9 +2777,9 @@
               onVerify={typeof api.tagVerify === "function" ? () => void verifyTag(tag) : undefined}
               onRefMenu={(anchor) => openRefMenu(tag, anchor)}
               onPush={() => void push(tag)}
-              onCopyName={() => void copyTagName(tag.name)}
+              onCopyName={() => copyTagName(tag.name)}
               onCopyOid={() => void copyOid(tag.targetOid)}
-              onCopyChangelog={(markdown, label) => void copyChangelog(markdown, label)}
+              onCopyChangelog={copyChangelog}
               onMore={(anchor) => {
                 const rect = anchor.getBoundingClientRect();
                 openTagMenu(tag, { x: rect.right - 220, y: rect.bottom + 4 }, anchor);

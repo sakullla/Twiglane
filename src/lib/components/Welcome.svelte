@@ -1,18 +1,18 @@
 <script lang="ts">
-  import { matchParts } from "../history";
+  import { tick } from "svelte";
+  import { paletteHighlightParts } from "../palette-match";
   import { filterRecent, pathDivergence, repeatedNames } from "../recent";
   import type { RecentRepo } from "../types";
   import { displayPath, hueOf, relativeTime, repoBadgeLetters } from "../ui";
   import BrandMark from "./BrandMark.svelte";
   import { isContextKey, pointFor } from "./ContextMenu.svelte";
-  import Kbd from "./Kbd.svelte";
   import Icon from "./Icon.svelte";
 
   /**
-   * 起始页：品牌标记、打开 / 克隆 / 新建三个入口和最近仓库，一屏放下（R8）。
+   * 起始页将打开与创建入口置于左侧，最近仓库和当前项目复用右侧列表。
    * Git 不可用时只多一行诊断入口，说明留在设置的运行环境分区；这里是起始页唯一的提示，
    * 顶部通知条只在打开仓库后出现，所以关掉通知条不影响这个入口。
-   * 最近仓库最多列五行，多出来时才有搜索框：搜索范围是全部仓库，结果同样最多五行（R26）。
+   * 每页最多列五行，多出来时显示搜索框和翻页入口。搜索覆盖全部仓库。
    */
   interface Props {
     recent: RecentRepo[];
@@ -63,8 +63,31 @@
   let searchable = $derived(items.length > LIMIT);
   let searching = $derived(searchable && query.trim().length > 0);
   let matches = $derived(searching ? filterRecent(items, query) : items);
-  let shown = $derived(matches.slice(0, LIMIT));
-  let badgeLetters = $derived(repoBadgeLetters(shown.map((repo) => repo.name)));
+  let page = $state(0);
+  const lastPage = $derived(Math.max(0, Math.ceil(matches.length / LIMIT) - 1));
+  const first = $derived(Math.min(page, lastPage) * LIMIT);
+  const shown = $derived(matches.slice(first, first + LIMIT));
+  const badges = $derived.by(() => {
+    const letters = repoBadgeLetters(items.map((repo) => repo.name));
+    return new Map(items.map((repo, index) => [repo.path, letters[index]]));
+  });
+  let actions = $state<HTMLElement>();
+  let list = $state<HTMLDivElement>();
+  let search = $state<HTMLInputElement>();
+  let lastAction: HTMLButtonElement | null = null;
+
+  let activeProject: string | null = null;
+  $effect.pre(() => {
+    const changed = activeProject !== projectName;
+    activeProject = projectName;
+    if (searchable && !changed) return;
+    query = "";
+    page = 0;
+  });
+
+  $effect.pre(() => {
+    if (page > lastPage) page = lastPage;
+  });
   let sameNames = $derived(repeatedNames(items));
   /* 同名仓库路径里的差异段：整组一起算公共前缀，各行只高亮自己与众不同的那一段。 */
   let divergences = $derived.by(() => {
@@ -85,70 +108,104 @@
   // 宿主未显式传 recentDisabled 时，写入锁或通用 disabled 拦截打开最近仓库，但保留「正在读取，稍后再试」（如 SSH 连接中）改切其他仓库的能力。
   let openDisabled = $derived(recentDisabled ?? (disabled && disabledReason !== "正在读取，稍后再试"));
 
-  /** 回车打开第一条结果；Esc 只清空关键词；向下进入结果列表。 */
+  function rows() {
+    return [...(list?.querySelectorAll<HTMLButtonElement>(":scope > button:not(:disabled)") ?? [])];
+  }
+
+  function returnToActions() {
+    const target = lastAction?.isConnected && !lastAction.disabled
+      ? lastAction
+      : actions?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    target?.focus();
+  }
+
+  function clearQuery() {
+    query = "";
+    page = 0;
+    search?.focus();
+  }
+
+  async function changePage(next: number, focusIndex?: number) {
+    if (next < 0 || next > lastPage || next === page) return;
+    page = next;
+    if (focusIndex === undefined) return;
+    await tick();
+    const targets = rows();
+    targets[Math.min(focusIndex, targets.length - 1)]?.focus();
+  }
+
   function onSearchKey(event: KeyboardEvent) {
-    if (event.isComposing) return;
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === "Enter" && searching && shown.length > 0) {
       event.preventDefault();
-      if (openDisabled) return;
-      onOpen(shown[0].path);
+      if (!openDisabled && !event.repeat) onOpen(shown[0].path);
     } else if (event.key === "Escape" && query) {
       event.preventDefault();
       event.stopPropagation();
-      query = "";
-    } else if (event.key === "ArrowDown" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-      const first = document.querySelector<HTMLButtonElement>(".welcome-recent > button:not(:disabled)");
-      if (!first) return;
+      clearQuery();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      first.focus();
+      rows().at(event.key === "ArrowDown" ? 0 : -1)?.focus();
+    } else if (event.key === "PageDown" || event.key === "PageUp") {
+      event.preventDefault();
+      void changePage(page + (event.key === "PageDown" ? 1 : -1));
     }
   }
 
   function onActionKey(event: KeyboardEvent) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const cards = [...(event.currentTarget as HTMLElement).parentElement?.querySelectorAll<HTMLButtonElement>(":scope > .action-card:not(:disabled)") ?? []];
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const cards = [...(actions?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
     const index = cards.indexOf(event.currentTarget as HTMLButtonElement);
     if (index < 0) return;
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+    const next = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1 :
+      event.key === "Home" ? 0 : event.key === "End" ? cards.length - 1 : null;
+    if (next !== null && cards[next]) {
       event.preventDefault();
-      const delta = event.key === "ArrowRight" ? 1 : -1;
-      cards[(index + delta + cards.length) % cards.length]?.focus();
-      return;
-    }
-    if (event.key === "ArrowDown") {
-      const target = document.getElementById("welcome-search") ?? document.querySelector<HTMLButtonElement>(".welcome-recent > button:not(:disabled)");
+      cards[next].focus();
+    } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      const target = search ?? rows()[0] ?? document.querySelector<HTMLButtonElement>(".welcome-empty:not(:disabled)");
       if (!target) return;
       event.preventDefault();
+      lastAction = cards[index];
       target.focus();
     }
   }
 
   function onRowKey(event: KeyboardEvent, repo: RecentRepo) {
+    if (event.isComposing) return;
     if (isContextKey(event) && onContextMenu) {
       event.preventDefault();
       onContextMenu(repo, pointFor(event.currentTarget as Element));
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
-    const buttons = [...(event.currentTarget as HTMLElement).parentElement?.querySelectorAll<HTMLButtonElement>(":scope > button") ?? []];
+    const buttons = rows();
     const index = buttons.indexOf(event.currentTarget as HTMLButtonElement);
     if (index < 0) return;
-    if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      buttons[event.key === "Home" ? 0 : buttons.length - 1]?.focus();
-      return;
-    }
-    if (event.key === "ArrowUp" && index === 0) {
-      const above = document.getElementById("welcome-search") ?? document.querySelector<HTMLButtonElement>(".welcome-actions > .action-card:not(:disabled)");
-      if (!above) return;
-      event.preventDefault();
-      above.focus();
-      return;
+    switch (event.key) {
+      case "ArrowLeft": returnToActions(); break;
+      case "Home": buttons[0]?.focus(); break;
+      case "End": buttons.at(-1)?.focus(); break;
+      case "PageDown": void changePage(page + 1, index); break;
+      case "PageUp": void changePage(page - 1, index); break;
+      case "ArrowUp":
+        if (index > 0) buttons[index - 1].focus();
+        else if (page > 0) void changePage(page - 1, LIMIT - 1);
+        else if (search) search.focus();
+        else returnToActions();
+        break;
+      case "ArrowDown":
+        if (index < buttons.length - 1) buttons[index + 1].focus();
+        else void changePage(page + 1, 0);
+        break;
+      case "Escape":
+        if (!query) return;
+        event.stopPropagation();
+        clearQuery();
+        break;
+      default: return;
     }
     event.preventDefault();
-    const next = event.key === "ArrowDown" ? Math.min(buttons.length - 1, index + 1) : Math.max(0, index - 1);
-    buttons[next]?.focus();
   }
 
   /** 上次打开的相对时间：同名或相近的仓库多一条可区分的线索。没有可信时间戳时不显示。 */
@@ -160,28 +217,31 @@
 
 <div class="welcome">
   <div class="welcome-inner">
-    <div class="welcome-brand"><BrandMark /></div>
+    <div class="welcome-start">
+      <div class="welcome-brand"><BrandMark /></div>
 
-    <section class="welcome-actions" class:has-remote-action={!!onOpenRemote} aria-label="开始使用">
-      <button type="button" class="action-card primary" {disabled} title={actionTitle} onclick={onAdd} onkeydown={onActionKey}>
-        <Icon name="folder-open" size={18} />
-        <span class="ac-copy"><strong>打开本地仓库</strong><span>选择或拖入文件夹</span></span>
-      </button>
-      <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onClone} onkeydown={onActionKey}>
-        <Icon name="download" size={18} />
-        <span class="ac-copy"><strong>克隆远程仓库</strong><span>从远程地址克隆</span></span>
-      </button>
-      <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onCreate} onkeydown={onActionKey}>
-        <Icon name="folder-plus" size={18} />
-        <span class="ac-copy"><strong>新建仓库</strong><span>在空目录初始化</span></span>
-      </button>
-      {#if onOpenRemote}
-        <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onOpenRemote} onkeydown={onActionKey}>
-          <Icon name="terminal" size={18} />
-          <span class="ac-copy"><strong>打开远端仓库</strong><span>连接 Cliora 主机</span></span>
+      <section class="welcome-actions" bind:this={actions} aria-label="开始使用">
+        <button type="button" class="action-card primary" {disabled} title={actionTitle} onclick={onAdd} onkeydown={onActionKey}>
+          <Icon name="folder-open" size={20} />
+          <span class="ac-copy"><strong>打开本地仓库</strong><span>选择或拖入文件夹</span></span>
+          <Icon name="arrow-right" size={16} />
         </button>
-      {/if}
-    </section>
+        <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onClone} onkeydown={onActionKey}>
+          <Icon name="cloud-download" size={19} />
+          <span class="ac-copy"><strong>克隆远程仓库</strong><span>从远程地址克隆到本机</span></span>
+        </button>
+        <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onCreate} onkeydown={onActionKey}>
+          <Icon name="folder-plus" size={19} />
+          <span class="ac-copy"><strong>新建仓库</strong><span>在本地目录初始化 Git</span></span>
+        </button>
+        {#if onOpenRemote}
+          <button type="button" class="action-card" {disabled} title={actionTitle} onclick={onOpenRemote} onkeydown={onActionKey}>
+            <Icon name="terminal" size={19} />
+            <span class="ac-copy"><strong>打开远端仓库</strong><span>连接 Cliora SSH 主机</span></span>
+          </button>
+        {/if}
+      </section>
+    </div>
 
     {#if disabled && disabledReason}
       <p class="hint welcome-reason" role="status" data-welcome-reason>{disabledReason}</p>
@@ -201,24 +261,7 @@
 
     <section class="welcome-section" aria-label={projectName ? `项目仓库：${projectName}` : "最近仓库"}>
       <div class="welcome-section-head">
-        <h2>{projectName ? `${projectName} · 项目仓库` : "最近仓库"}</h2>
-        {#if searchable}
-          <div class="field sm welcome-search">
-            <Icon name="search" size={14} />
-            <input id="welcome-search" aria-label={projectName ? "搜索项目仓库" : "搜索最近仓库"} placeholder="搜索名称或路径" autocomplete="off" spellcheck="false" bind:value={query} onkeydown={onSearchKey} />
-            {#if query}
-              <button type="button" class="field-clear" aria-label="清空搜索" onclick={() => (query = "")}>
-                <Icon name="x" size={12} />
-              </button>
-            {/if}
-          </div>
-          <span class="hint" role="status" data-welcome-count>
-            {#if !searching}共 {items.length} 个{:else if matches.length > shown.length}匹配 {matches.length} 个，显示前 {shown.length} 个{:else}匹配 {matches.length} 个{/if}
-          </span>
-          {#if !searching && items.length > shown.length}
-            <span class="hint" data-welcome-limit>显示前 {shown.length} 个</span>
-          {/if}
-        {/if}
+        <h2 title={projectName ?? undefined}>{projectName ? `${projectName} · 项目仓库` : "最近仓库"}</h2>
         {#if onProjects}
           <button
             type="button"
@@ -232,18 +275,41 @@
           </button>
         {/if}
       </div>
-      {#if items.length === 0}
-        <p class="hint welcome-empty" data-welcome-empty>{projectName ? "此项目在本机还没有可用仓库，可在「业务项目」中纳入或重新关联目录。" : "还没有最近仓库，先打开或克隆一个。"}</p>
-      {:else}
-        <div class="welcome-recent" class:searchable>
-          {#if shown.length === 0}
-            <p class="hint welcome-no-match" data-welcome-no-match>没有匹配的仓库，试试名称或路径。</p>
+      {#if searchable}
+        <div class="field welcome-search">
+          <Icon name="search" size={14} />
+          <input id="welcome-search" bind:this={search} aria-label={projectName ? "搜索项目仓库" : "搜索最近仓库"}
+            placeholder="搜索名称、路径或主机" autocomplete="off" spellcheck="false"
+            bind:value={query} oninput={() => (page = 0)} onkeydown={onSearchKey} />
+          {#if query}
+            <button type="button" class="field-clear" aria-label="清空搜索" onclick={clearQuery}>
+              <Icon name="x" size={12} />
+            </button>
           {/if}
-          {#each shown as repo, index (repo.path)}
+        </div>
+      {/if}
+      {#if items.length === 0}
+        <button type="button" class="welcome-empty" data-welcome-empty
+          aria-label={projectName ? "管理项目中的仓库" : "选择仓库文件夹"}
+          title={actionTitle ?? (projectName ? "管理项目中的仓库" : "点击选择或拖入仓库文件夹")}
+          disabled={disabled || Boolean(projectName && !onProjects)}
+          onclick={projectName ? onProjects : onAdd}>
+          <Icon name={projectName ? "layers" : "folder-open"} size={30} />
+          <span>{projectName ? "此项目在本机还没有可用仓库，可在「业务项目」中纳入或重新关联目录。" : "还没有最近仓库，先打开或克隆一个。"}</span>
+        </button>
+      {:else}
+        <div class="welcome-recent" bind:this={list} class:searchable>
+          {#if shown.length === 0}
+            <p class="welcome-no-match" data-welcome-no-match>
+              <Icon name="search" size={22} />
+              没有匹配的仓库，试试名称或路径。
+            </p>
+          {/if}
+          {#each shown as repo (repo.path)}
             <button
               type="button"
               disabled={openDisabled}
-              title={openDisabled && disabledReason ? disabledReason : repoPathLabel(repo)}
+              title={openDisabled && disabledReason ? disabledReason : repo.host ? `${repo.host} · ${repoPathLabel(repo)}` : repoPathLabel(repo)}
               onclick={() => {
                 if (openDisabled) return;
                 onOpen(repo.path);
@@ -255,9 +321,9 @@
               }}
               onkeydown={(event) => onRowKey(event, repo)}
             >
-              <span class="repo-badge" style={`--hue:${hueOf(repo.path)}`} aria-hidden="true">{badgeLetters[index]}</span>
+              <span class="repo-badge" style={`--hue:${hueOf(repo.path)}`} aria-hidden="true">{badges.get(repo.path)}</span>
               <span class="repo-text">
-                <span class="repo-name">{#each matchParts(repo.name, searching ? query : "") as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
+                <span class="repo-name">{#each paletteHighlightParts(repo.name, searching ? query : "") as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
                 <span class={sameNames.has(repo.name) ? "repo-path-full" : "repo-path"}>
                   <bdi>
                     {#if repo.host}
@@ -271,47 +337,44 @@
                   </bdi>
                 </span>
               </span>
+              {#if repo.host}<span class="repo-kind">SSH</span>{/if}
               {#if openedLabel(repo)}<span class="repo-when" data-repo-when>{openedLabel(repo)}</span>{/if}
             </button>
           {/each}
         </div>
+        <footer class="welcome-list-foot">
+          {#if searchable}
+            <div class="welcome-count" role="status" data-welcome-count>
+              {#if searching}
+                {#if matches.length > LIMIT && page === 0}
+                  匹配 {matches.length} 个，显示前 {LIMIT} 个
+                {:else}
+                  匹配 {matches.length} 个
+                {/if}
+              {:else}
+                <span>共 {items.length} 个</span>
+                {#if page === 0}<span data-welcome-limit>显示前 {LIMIT} 个</span>{/if}
+              {/if}
+            </div>
+            {#if lastPage > 0}
+              <div class="welcome-pager" role="group" aria-label="仓库列表翻页">
+                <button type="button" class="icon-btn sm" aria-label="上一页仓库" title="上一页仓库 (Page Up)"
+                  aria-disabled={page === 0} onclick={() => void changePage(page - 1)}>
+                  <Icon name="chevron-left" size={14} />
+                </button>
+                <span aria-live="polite">{page + 1} / {lastPage + 1}</span>
+                <button type="button" class="icon-btn sm" aria-label="下一页仓库" title="下一页仓库 (Page Down)"
+                  aria-disabled={page === lastPage} onclick={() => void changePage(page + 1)}>
+                  <Icon name="chevron-right" size={14} />
+                </button>
+              </div>
+            {/if}
+          {:else if onContextMenu}
+            <span>右键查看更多操作</span>
+            <span class="welcome-keys"><Icon name="arrow-up" size={12} /><Icon name="arrow-down" size={12} />选择，回车打开</span>
+          {/if}
+        </footer>
       {/if}
     </section>
-
-    <footer class="welcome-foot" aria-label="使用提示">
-      <span><Kbd command="palette.open" />命令面板</span>
-      <span><Icon name="folder-open" size={13} />把仓库文件夹拖进窗口即可打开</span>
-      <span>右键最近仓库可复制路径或移出列表</span>
-    </footer>
   </div>
 </div>
-
-<style>
-  .welcome-inner {
-    container-type: inline-size;
-    container-name: welcome;
-  }
-  .action-card:focus-visible,
-  .welcome-diagnostic:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
-  }
-  .welcome-section-head > .hint {
-    font-variant-numeric: tabular-nums;
-  }
-  .welcome-recent button:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: -2px;
-  }
-  @container welcome (max-width: 620px) {
-    .welcome-actions {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-  @container welcome (max-width: 440px) {
-    .welcome-actions,
-    .welcome-actions.has-remote-action {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-</style>

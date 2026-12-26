@@ -1,11 +1,13 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { api } from "../api";
   import type { ProjectLocation } from "../batch-sync";
   import { normalizeError } from "../errors";
   import { changeLabel } from "../labels";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import type { FileChange, HistoryCommit, WorktreeItem } from "../types";
-  import { hueOf, relativeTime, repoBadgeLetter } from "../ui";
+  import { relativeTime } from "../ui";
+  import { trackingLabel } from "../overview";
   import { checkoutKey } from "../workspaces";
   import Icon from "./Icon.svelte";
 
@@ -13,6 +15,9 @@
     row: ProjectLocation;
     status?: WorktreeItem;
     error?: string;
+    blockedReason?: string | null;
+    unverified?: boolean;
+    onAcknowledge?: () => void;
     nextId: () => number;
     busy: boolean;
     current: boolean;
@@ -26,10 +31,12 @@
 
   let {
     row, status: inputStatus, error, nextId, busy, current,
+    blockedReason, unverified = false, onAcknowledge,
     onClose, onOpen, onRefresh, onManage, onFetch, onFastForward,
   }: Props = $props();
 
   const busyReason = $derived(busy ? "当前操作尚未完成，请稍候。" : undefined);
+  const previewReason = $derived(busyReason || blockedReason || (unverified ? "请先在单仓核对上次写入结果" : undefined));
   const remote = $derived(Boolean(row.projectHostId) || isRemoteRepositoryKey(row.path));
   const unbound = $derived(!row.path || (isRemoteRepositoryKey(row.path) && !row.projectHostId));
   const status = $derived(row.path && inputStatus && checkoutKey(inputStatus.path) === checkoutKey(row.path)
@@ -46,6 +53,30 @@
     : missing ? "原目录已移动或删除。"
     : remote ? "尚未核对 SSH 工作树。连接后将读取上方主机和路径的状态。"
     : "尚未读取工作区状态。"));
+
+  let copied = $state("");
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let copyRequest = 0;
+
+  async function copyPath() {
+    const serial = ++copyRequest;
+    const original = row;
+    let message: string;
+    try {
+      await navigator.clipboard.writeText(original.displayPath);
+      message = "已复制路径";
+    } catch {
+      message = "复制失败，可选中路径手动复制";
+    }
+    if (serial !== copyRequest || row.key !== original.key) return;
+    copied = message;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => copied = "", 2200);
+  }
+  onDestroy(() => {
+    copyRequest++;
+    clearTimeout(copyTimer);
+  });
 
   const limit = 8;
   type Detail =
@@ -90,7 +121,7 @@
     const item = status;
     detail = null;
     // 只对停止浏览后的本机行补读，避免用同路径本机目录代替 SSH 或过期位置。
-    if (!path || remote || busy || !ready || !item || !(changes || incoming)) return;
+    if (!path || remote || busy || !ready || !item || unverified || !(changes || incoming)) return;
     let cancelled = false;
     detail = { kind: "loading" };
     const timer = setTimeout(async () => {
@@ -114,10 +145,14 @@
   }
 </script>
 
+{#snippet pathText(path: string)}
+  <bdi class="mono">{#each path.split("/") as part, index}{#if index}/<wbr />{/if}{part}{/each}</bdi>
+{/snippet}
+
 <aside class="inspector" aria-label={"仓库详情 " + row.name}>
   <header>
-    <span class="repo-badge" style={`--hue:${hueOf(row.path ?? row.displayPath)}`} aria-hidden="true">
-      {repoBadgeLetter(row.name, [row.name])}
+    <span class="mark">
+      <Icon name={remote ? "cloud" : status?.linked ? "layers" : "folder-open"} size={18} />
     </span>
     <div class="identity">
       <h3>{row.name}</h3>
@@ -129,8 +164,22 @@
   </header>
   {#key row.key}
     <div class="body">
-      <p class="path mono"><bdi>{row.displayPath}</bdi></p>
-      {#if available && (!remote || ready || current)}
+      <div class="path">
+        <p class="mono">{@render pathText(row.displayPath)}</p>
+        <button type="button" class="icon-btn sm" title="复制路径" aria-label="复制仓库路径" onclick={() => void copyPath()}>
+          <Icon name={copied === "已复制路径" ? "check" : "copy"} size={13} />
+        </button>
+      </div>
+      {#if copied}<p class="copy-result" role="status">{copied}</p>{/if}
+      {#if unverified}
+        <p class="notice" role="status"><Icon name="alert" size={14} />上次写入结果不明，请打开仓库核对。确认后才能再次加入批量操作。</p>
+        {#if onAcknowledge && available}
+          <button type="button" class="btn btn-secondary btn-block acknowledge" disabled={busy} title={busyReason} onclick={onAcknowledge}>
+            <Icon name="check" size={14} />已在单仓核对，重新读取{remote ? " SSH" : ""}
+          </button>
+        {/if}
+      {/if}
+      {#if available && (!remote || ready || current || unverified)}
         <button type="button" class="btn btn-primary btn-block" disabled={busy} title={busyReason} onclick={onOpen}>
           {current ? "返回当前仓库" : conflict ? "打开仓库处理冲突" : "打开仓库"}
           <Icon name="arrow-right" size={14} />
@@ -165,7 +214,7 @@
             <div class="pair">
               <span class="mono">{status.upstream ?? "无上游"}</span>
               {#if status.upstream}
-                <strong class="sync mono" title="↑ 待推送 · ↓ 待拉取">↑{status.ahead ?? "?"} ↓{status.behind ?? "?"}</strong>
+                <strong class="sync" title="本地记录 · ↑ 待推送 · ↓ 待拉取">{trackingLabel(status)}</strong>
               {/if}
             </div>
           </div>
@@ -173,7 +222,7 @@
             <p class:warning={status.remoteCheckStale} title={status.remoteCheckedAtMs ? new Date(status.remoteCheckedAtMs).toLocaleString() : ""}>
               {status.remoteCheckedAtMs ? "远程核对 · " + relativeTime(status.remoteCheckedAtMs / 1000) : "远程未核对"}{status.remoteCheckStale ? "（已过期）" : ""}
             </p>
-            <button type="button" class="btn btn-ghost btn-sm" disabled={busy} title={busyReason} onclick={onFetch}>
+            <button type="button" class="btn btn-ghost btn-sm" disabled={!!previewReason} title={previewReason} onclick={onFetch}>
               <Icon name="cloud-download" size={14} />预览获取
             </button>
           </div>
@@ -182,7 +231,7 @@
           {:else if diverged}
             <p class="warning">分支已分叉，请在单仓中选择整合方式。</p>
           {:else if incoming && detail?.kind !== "warning"}
-            <button type="button" class="btn btn-secondary btn-block" disabled={busy || detail?.kind === "loading"} title={busyReason ?? (detail?.kind === "loading" ? "正在核对提交" : undefined)} onclick={onFastForward}>
+            <button type="button" class="btn btn-secondary btn-block" disabled={!!previewReason || detail?.kind === "loading"} title={previewReason ?? (detail?.kind === "loading" ? "正在核对提交" : undefined)} onclick={onFastForward}>
               <Icon name="arrow-right" size={14} />预览快进 {status.behind} 条提交
             </button>
           {:else if changes && status.behind}
@@ -214,7 +263,7 @@
               {#each detail.items as file}
                 <div class="line">
                   <strong class:danger={file.unmerged}>{fileLabel(file)}</strong>
-                  <bdi class="mono">{file.path}</bdi>
+                  {@render pathText(file.path)}
                 </div>
               {/each}
             {:else}
@@ -239,7 +288,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    background: var(--surface-2);
+    background: var(--surface-list);
     color: var(--fg);
     overflow-wrap: anywhere;
     font-size: var(--text-sm);
@@ -251,13 +300,28 @@
     min-width: 0;
   }
   header { padding: var(--space-16) var(--space-16) var(--space-8); max-height: 40%; overflow: auto; }
+  .mark {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: var(--control-h-32);
+    height: var(--control-h-32);
+    border-radius: var(--radius);
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
   .identity { min-width: 0; flex: 1; }
   h3, h4, p { margin: 0; }
   h3 { font-size: var(--text-lg); line-height: var(--leading-tight); }
   h4 { font-size: var(--text-base); }
   p { color: var(--fg-subtle); }
   .body { overflow: auto; padding: 0 var(--space-16) var(--space-16); }
-  .path { user-select: text; white-space: pre-wrap; margin-bottom: var(--space-12); }
+  .path { display: flex; align-items: flex-start; gap: var(--space-4); margin-bottom: var(--space-10); }
+  .path p { flex: 1; min-width: 0; user-select: text; white-space: pre-wrap; padding-top: var(--space-4); }
+  .copy-result, .acknowledge { margin-bottom: var(--space-8); }
+  .copy-result { color: var(--accent-text); }
+  .body, header { overscroll-behavior: contain; }
+  .line bdi { user-select: text; text-wrap: pretty; }
   section {
     display: grid;
     gap: var(--space-10);

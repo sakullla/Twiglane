@@ -56,16 +56,22 @@ const LEAD = 16;
  * column 是后端给的 1 起始列；它对不上查询词时退回到不区分大小写的查找。
  */
 export function matchSnippet(text: string, query: string, column = 0, lead = LEAD): { before: string; match: string; after: string } {
-  const needle = query.trim();
-  const lower = text.toLowerCase();
-  let at = -1;
-  if (needle) {
-    const fromColumn = column - 1;
-    if (fromColumn >= 0 && lower.startsWith(needle.toLowerCase(), fromColumn)) at = fromColumn;
-    else at = lower.indexOf(needle.toLowerCase());
-  }
-  if (at < 0) return { before: text.trim() || " ", match: "", after: "" };
+  const range = matchRange(text, query, column);
+  if (!range) return { before: text.trim() || " ", match: "", after: "" };
+  const [at, end] = range;
   let before = text.slice(0, at).replace(/^\s+/, "");
   if (before.length > lead) before = `…${before.slice(before.length - lead)}`;
-  return { before, match: text.slice(at, at + needle.length), after: text.slice(at + needle.length) };
+  return { before, match: text.slice(at, end), after: text.slice(end) };
+}
+
+
+/** 正文和结果摘要使用相同的文本匹配规则，列偏移不可信时回退到实际匹配。 */
+export function matchRange(text: string, query: string, column = 0): [number, number] | null {
+  const needle = query.trim();
+  if (!needle) return null;
+  const lower = text.toLowerCase();
+  const pattern = needle.toLowerCase();
+  const from = column - 1;
+  const at = from >= 0 && lower.startsWith(pattern, from) ? from : lower.indexOf(pattern);
+  return at < 0 ? null : [at, at + needle.length];
 }

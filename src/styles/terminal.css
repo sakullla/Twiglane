@@ -10,7 +10,6 @@
   display: flex;
   flex-direction: column;
   flex: none;
-  height: clamp(180px, 34vh, 320px);
   min-height: 140px;
   max-height: calc(100% - var(--titlebar-height, 40px) - 160px);
   background: var(--term-bg);
@@ -19,12 +18,6 @@
   z-index: 1;
 }
 .terminal-panel[hidden] { display: none; }
-@media (max-height: 660px) {
-  .terminal-panel {
-    height: clamp(140px, 30vh, 240px);
-    max-height: calc(100% - var(--titlebar-height, 40px) - 140px);
-  }
-}
 /* 最大化：覆盖在工作台之上（标题栏与状态栏之间），工作台本身不卸载也不重排。 */
 .terminal-panel.maximized {
   position: absolute;
@@ -37,36 +30,6 @@
   z-index: 5;
   border-top: 0;
 }
-.terminal-panel.resizing { user-select: none; -webkit-user-select: none; }
-.terminal-panel.resizing .terminal-body { pointer-events: none; }
-
-/* 顶边拖动条：命中区 6px，悬停/拖动时用 accent 细线提示可调。 */
-.terminal-resizer {
-  position: absolute;
-  top: -3px;
-  left: 0;
-  right: 0;
-  height: 6px;
-  cursor: ns-resize;
-  z-index: 2;
-  outline: none;
-}
-.terminal-resizer::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 2px;
-  height: 2px;
-  background: transparent;
-  transition: background var(--duration-fast) var(--ease);
-}
-.terminal-resizer:hover::after,
-.terminal-resizer:focus-visible::after,
-.terminal-panel.resizing .terminal-resizer::after { background: var(--accent); }
-.terminal-panel.maximized .terminal-resizer { display: none; }
-
-/* ---------------------------------------------------------------- 头部 */
 .terminal-head {
   display: flex;
   align-items: center;
@@ -91,6 +54,15 @@
   scrollbar-width: none;
 }
 .terminal-tabs::-webkit-scrollbar { display: none; }
+.terminal-tabs:is([data-clipped-start], [data-clipped-end]) {
+  --fade-left: 0px;
+  --fade-right: 0px;
+  mask-image: linear-gradient(to right, transparent, var(--fg) var(--fade-left), var(--fg) calc(100% - var(--fade-right)), transparent);
+  scroll-padding-inline: var(--space-12);
+  overscroll-behavior-x: contain;
+}
+.terminal-tabs[data-clipped-start] { --fade-left: 12px; }
+.terminal-tabs[data-clipped-end] { --fade-right: 12px; }
 .terminal-tab {
   display: inline-flex;
   align-items: center;
@@ -184,6 +156,7 @@
 .terminal-status[data-terminal-state="running"] { color: var(--fg-subtle); }
 .terminal-status[data-terminal-state="exited"] { color: var(--warning-text); }
 .terminal-status[data-terminal-state="failed"] { color: var(--danger-text); }
+.terminal-head [data-terminal-find-toggle][aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
 .terminal-head .btn-sm { min-height: var(--control-segmented); }
 
 /* ---------------------------------------------------------------- 画面 */
@@ -363,7 +336,7 @@
   .terminal-panel { height: 180px; min-height: 120px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .terminal-tab, .terminal-tab-close, .terminal-resizer::after, .terminal-find { transition: none; }
+  .terminal-tab, .terminal-tab-close, .drawer-resizer::after, .terminal-find { transition: none; }
 }
 
 /* ---------------------------------------------------------------- 状态栏入口 */

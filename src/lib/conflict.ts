@@ -543,4 +543,27 @@ export interface ConflictDraft {
   resolutions: ConflictResolutions;
   /** 整文件编辑中的文本；null 表示不在整文件模式。 */
   whole: string | null;
+  /** 单处还在输入的文字，尚未作为该处的处理结果。 */
+  editing?: { index: number; text: string };
+  current?: number;
+}
+
+export function hasConflictWork(draft: ConflictDraft): boolean {
+  return Boolean(draft.editing) || Object.keys(draft.resolutions).length > 0 ||
+    (draft.whole !== null && draft.whole !== draft.original) || draft.base !== draft.original;
+}
+
+/** 只用于本地恢复与复制。未处理的冲突标记原样保留，未确认的输入不会直接写回工作区。 */
+export function conflictDraftText(draft: ConflictDraft): string {
+  if (draft.whole !== null) return draft.whole;
+  const parsed = parseConflictText(draft.base);
+  if (!draft.editing) return composeConflictText(parsed, draft.resolutions);
+  return composeConflictText(parsed, {
+    ...draft.resolutions,
+    [draft.editing.index]: { choice: "custom", lines: conflictEditLines(draft.editing.text) },
+  });
+}
+
+export function conflictEditLines(text: string): string[] {
+  return text.length === 0 ? [] : text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
 }

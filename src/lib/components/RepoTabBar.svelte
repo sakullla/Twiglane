@@ -1,17 +1,20 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { tabDisplayHints, tabKeyFor, type RepoTab } from "../repo-tabs.svelte";
-  import { isImeComposing, isTextEntry } from "../shortcut-bindings.svelte";
+  import { tabStrip } from "../actions/tabStrip";
+  import { tabReorder } from "../actions/tabReorder";
+  import { filterRepoTabs, tabDisplayHints, tabKeyFor, tabLocation, type RepoTab } from "../repo-tabs.svelte";
+  import { effectiveShortcutLabel, isImeComposing, isTextEntry, matchShortcutCommand } from "../shortcut-bindings.svelte";
   import { BUSY_REASON, displayPath, hueOf, repoBadgeLetter, repoBadgeLetters } from "../ui";
   import { WINDOW_PLATFORM, type WindowPlatform } from "../window";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
-  import { openModalCount } from "./Modal.svelte";
+  import { hasInteractionLayer } from "../interaction-layers";
   import Popover from "./Popover.svelte";
 
   interface Props {
     tabs: readonly RepoTab[];
     activePath: string | null;
+    openingPath?: string | null;
     overviewActive?: boolean;
     overviewBadge?: number;
     closedCount?: number;
@@ -25,7 +28,8 @@
     /** 是否启用 Alt+1..9 切签、Ctrl+Tab / Ctrl+Shift+Tab 轮换标签与 ⌘/Ctrl+Shift+T 恢复最近关闭标签。 */
     enableShortcuts?: boolean;
     onSelectTab: (path: string) => void;
-    onCloseTab: (path: string) => void;
+    onMoveTab?: (path: string, index: number) => boolean;
+    onCloseTab: (path: string) => void | Promise<void>;
     onCloseOtherTabs?: (path: string) => void;
     onReopenClosed?: () => void;
     onAddRepo: (anchor: HTMLElement) => void;
@@ -35,6 +39,7 @@
   let {
     tabs,
     activePath,
+    openingPath = null,
     overviewActive = false,
     overviewBadge = 0,
     closedCount = 0,
@@ -45,6 +50,7 @@
     embedded = false,
     enableShortcuts = true,
     onSelectTab,
+    onMoveTab,
     onCloseTab,
     onCloseOtherTabs,
     onReopenClosed,
@@ -52,14 +58,21 @@
     onOpenOverview,
   }: Props = $props();
 
+  let addButton = $state<HTMLButtonElement>();
   let tablistEl = $state<HTMLDivElement | null>(null);
   let overflowAnchor = $state<HTMLButtonElement | null>(null);
   let overflowOpen = $state(false);
   let overflowQuery = $state("");
   let overflowActive = $state(0);
   let tabMenu = $state<ContextMenuRequest | null>(null);
+  let moveAnnouncement = $state("");
+  const sortable = $derived(!!onMoveTab && tabs.length > 1 && !disabled);
   let tabMenuReturnFocus = $state<HTMLElement | null>(null);
 
+  const overviewKeys = $derived(effectiveShortcutLabel("workbench.overview"));
+  const reopenKeys = $derived(effectiveShortcutLabel("workbench.reopen"));
+  const listKeys = $derived(effectiveShortcutLabel("workbench.tabs"));
+  const openingKey = $derived(openingPath ? tabKeyFor(openingPath) : null);
   let activeKey = $derived(activePath ? tabKeyFor(activePath) : null);
   let activeTabIndex = $derived(activeKey ? tabs.findIndex((tab) => tab.key === activeKey) : -1);
   let rovingIndex = $derived(activeTabIndex >= 0 ? activeTabIndex : 0);
@@ -68,25 +81,19 @@
   let badgeByKey = $derived(new Map(tabs.map((tab, index) => [tab.key, badgeLetters[index] ?? "?"])));
   let hints = $derived(tabDisplayHints(tabs));
 
-  let filteredOverflowTabs = $derived.by(() => {
-    const needle = overflowQuery.trim().toLocaleLowerCase();
-    if (!needle) return tabs;
-    return tabs.filter((tab) => {
-      const hint = hints.get(tab.key) ?? "";
-      return [tab.name, tab.path, tab.remotePath, tab.host, tab.branch, hint].some((value) =>
-        value?.toLocaleLowerCase().includes(needle),
-      );
-    });
-  });
-
-  $effect(() => {
-    if (overflowActive >= filteredOverflowTabs.length) {
+  const filteredOverflowTabs = $derived(filterRepoTabs(tabs, overflowQuery, hints));
+  let lastQuery = "";
+  $effect.pre(() => {
+    if (lastQuery !== overflowQuery) {
+      lastQuery = overflowQuery;
+      overflowActive = 0;
+    } else if (overflowActive >= filteredOverflowTabs.length) {
       overflowActive = Math.max(0, filteredOverflowTabs.length - 1);
     }
   });
 
   $effect(() => {
-    if (tabs.length === 0 || disabled) {
+    if (tabs.length === 0 || disabled || (embedded && tabs.length === 1)) {
       overflowOpen = false;
     }
     if (disabled) {
@@ -95,20 +102,28 @@
     }
   });
 
-  // 标签放不下时，切到哪个就把哪个滚进视野。
-  $effect(() => {
-    const tab = tabs[activeTabIndex];
-    if (!embedded || overviewActive || !tab) return;
-    // 计数稍后才读到，标签会变宽：一并跟踪，保证关闭按钮也在视野里。
-    void [tab.dirtyCount, tab.conflictCount];
-    const list = tablistEl;
-    void tick().then(() => list?.querySelector('[data-active="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
-  });
+  async function closeTab(tab: RepoTab) {
+    if (disabled) return;
+    const index = tabs.findIndex((item) => item.key === tab.key);
+    const fromStrip = tablistEl?.contains(document.activeElement);
+    const fromOverflow = overflowOpen;
+    await onCloseTab(tab.path);
+    await tick();
+    // 取消或切换失败时保留原焦点。关闭成功后允许用户继续用键盘按顺序整理标签。
+    if (document.activeElement !== document.body || hasInteractionLayer()) return;
+    if (overflowOpen) return;
+    if (fromStrip || fromOverflow) {
+      if (tabs.length) focusTabAt(Math.min(index, tabs.length - 1));
+      else addButton?.focus();
+    }
+  }
 
   function tabTooltip(tab: RepoTab): string {
     const lines = [tab.name];
-    if (tab.remote && tab.host) lines.push(`${tab.host}:${tab.remotePath ?? tab.path}`);
-    else lines.push(displayPath(tab.path));
+    lines.push(displayPath(tabLocation(tab)));
+    if (openingKey === tab.key) lines.push("正在打开仓库…");
+    if (tab.missing) lines.push("仓库目录缺失，请核对位置");
+    else if (tab.note) lines.push(tab.note);
     if (tab.branch) lines.push(`分支：${tab.branch}`);
     else if (tab.detached) lines.push(`游离 HEAD：${tab.detached.slice(0, 7)}`);
     if (tab.linked) lines.push("附属工作树（worktree）");
@@ -119,6 +134,7 @@
     }
     if (tab.hasUnsavedEdits) lines.push("存在未保存的文件编辑草稿");
     if (tab.hasActiveTerminal) lines.push("存在运行中的终端会话");
+    if (sortable) lines.push("拖动或按 Shift + ← / → 调整顺序");
     return lines.join("\n");
   }
 
@@ -130,8 +146,30 @@
     target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }
 
+  async function moveTab(path: string, destination: number) {
+    if (!sortable || !onMoveTab?.(path, destination)) return;
+    await tick();
+    const moved = tabs[destination];
+    if (moved?.path !== path || disabled) return;
+    moveAnnouncement = `${moved.name} 已移到第 ${destination + 1} 个，共 ${tabs.length} 个标签`;
+    if (!hasBlockingOverlay()) focusTabAt(destination);
+  }
+
   function onTabKeyDown(event: KeyboardEvent, index: number, tab: RepoTab) {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (isImeComposing(event) || event.altKey || event.ctrlKey || event.metaKey || disabled) return;
+    if (event.shiftKey && sortable && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+        index + (event.key === "ArrowLeft" ? -1 : 1);
+      if (next >= 0 && next < tabs.length && next !== index) void moveTab(tab.path, next);
+      return;
+    }
+    if (event.key === "Delete" && !event.shiftKey && !event.repeat) {
+      event.preventDefault();
+      void closeTab(tab);
+      return;
+    }
     if (event.key === "ArrowRight") {
       event.preventDefault();
       focusTabAt(index + 1);
@@ -174,9 +212,24 @@
         label: "关闭此标签",
         icon: "x",
         disabledReason: effectiveDisabledReason,
-        run: () => onCloseTab(tab.path),
+        run: () => void closeTab(tab),
       },
     ];
+    if (onMoveTab && tabs.length > 1) {
+      entries.splice(1, 0,
+        { separator: true },
+        {
+          id: "tab-move-first", label: "移到最前", icon: "arrow-left", shortcut: "Shift+Home",
+          disabledReason: tabs[0] === tab ? "已经是第一个标签" : effectiveDisabledReason,
+          run: () => void moveTab(tab.path, 0),
+        },
+        {
+          id: "tab-move-last", label: "移到最后", icon: "arrow-right", shortcut: "Shift+End",
+          disabledReason: tabs.at(-1) === tab ? "已经是最后一个标签" : effectiveDisabledReason,
+          run: () => void moveTab(tab.path, tabs.length - 1),
+        },
+      );
+    }
     if (onCloseOtherTabs) {
       entries.push({
         id: "tab-close-others",
@@ -208,7 +261,11 @@
   function onTabAuxClick(event: MouseEvent, tab: RepoTab) {
     if (event.button !== 1 || disabled) return;
     event.preventDefault();
-    onCloseTab(tab.path);
+    void closeTab(tab);
+  }
+
+  export function openList() {
+    if (!overflowOpen && overflowAnchor) toggleOverflow();
   }
 
   function toggleOverflow() {
@@ -217,7 +274,7 @@
       overflowOpen = false;
       return;
     }
-    overflowQuery = "";
+    lastQuery = overflowQuery = "";
     const currentIndex = activeKey ? tabs.findIndex((tab) => tab.key === activeKey) : 0;
     overflowActive = Math.max(0, currentIndex);
     overflowOpen = true;
@@ -225,19 +282,19 @@
 
   function chooseOverflowIndex(index: number) {
     const target = filteredOverflowTabs[index];
-    if (!target) return;
+    if (!target || disabled) return;
     overflowOpen = false;
     onSelectTab(target.path);
+    void tick().then(() => {
+      if (document.activeElement === document.body && !hasInteractionLayer()) {
+        const position = tabs.findIndex((item) => item.key === target.key);
+        if (position >= 0) focusTabAt(position);
+      }
+    });
   }
 
   function hasBlockingOverlay(): boolean {
-    if (overflowOpen || tabMenu !== null || openModalCount() > 0) return true;
-    if (typeof document === "undefined") return false;
-    return (
-      document.querySelector(
-        ".menu, .popover, .review-source-menu, [role='menu'], [role='dialog'][aria-modal='true'], [role='alertdialog'][aria-modal='true']",
-      ) !== null
-    );
+    return overflowOpen || tabMenu !== null || hasInteractionLayer();
   }
 
   function altDigitFromEvent(event: KeyboardEvent): number | null {
@@ -270,19 +327,16 @@
         return;
       }
 
-      // Mod+Shift+T：恢复最近关闭的仓库标签。
-      const mod = platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      if (mod && !event.altKey && event.shiftKey && (event.key.toLowerCase() === "t" || event.code === "KeyT")) {
-        if (closedCount > 0 && onReopenClosed) {
-          event.preventDefault();
-          onReopenClosed();
-        }
+      // 嵌入应用时由统一命令表处理恢复和改绑，避免同一次按键连开两个仓库。
+      if (!embedded && matchShortcutCommand(event) === "workbench.reopen" && closedCount > 0 && onReopenClosed) {
+        event.preventDefault();
+        if (!event.repeat) onReopenClosed();
         return;
       }
 
       // Alt+1..9：按编号直达仓库标签（避开 App.svelte 默认的 Mod+1..5 主视图快捷键）。
       const digit = altDigitFromEvent(event);
-      if (digit !== null && tabs.length > 0) {
+      if (digit !== null && tabs.length > 0 && !matchShortcutCommand(event)) {
         const targetIndex = digit === 9 && tabs.length > 9 ? tabs.length - 1 : digit - 1;
         const target = tabs[targetIndex];
         if (target) {
@@ -318,7 +372,7 @@
     title={effectiveDisabledReason ?? "多仓项目总览与批量同步"}
     onclick={onOpenOverview}
   >
-    <Icon name="layers" size={14} />
+    <Icon name="overview" size={14} />
     <span>总览</span>
     {#if overviewBadge > 0}
       <span class="count" aria-label={`${overviewBadge} 个待关注仓库`}>{overviewBadge}</span>
@@ -332,9 +386,8 @@
     role="tablist"
     aria-label="已打开的仓库标签"
     bind:this={tablistEl}
-    onwheel={(event) => {
-      if (event.deltaX === 0) event.currentTarget.scrollLeft += event.deltaY;
-    }}
+    use:tabStrip
+    use:tabReorder={sortable && !overflowOpen && !tabMenu ? moveTab : undefined}
   >
     {#each tabs as tab, index (tab.key)}
       {@const isActive = !overviewActive && activeKey === tab.key}
@@ -348,6 +401,7 @@
         class:active={isActive}
         class:missing={tab.missing}
         data-repo-tab={tab.path}
+        data-opening={openingKey === tab.key ? "true" : undefined}
         data-active={isActive ? "true" : undefined}
         data-titlebar-control
       >
@@ -357,6 +411,8 @@
           class="repo-tab-main"
           data-tab-index={index}
           aria-selected={isActive}
+          aria-keyshortcuts={sortable ? "Shift+ArrowLeft Shift+ArrowRight Shift+Home Shift+End" : undefined}
+          aria-busy={openingKey === tab.key ? "true" : undefined}
           tabindex={index === rovingIndex ? 0 : -1}
           disabled={disabled}
           title={effectiveDisabledReason ?? tabTooltip(tab)}
@@ -370,7 +426,11 @@
         >
           <span class="repo-badge repo-tab-badge" style={`--hue:${hueOf(tab.path)}`} aria-hidden="true">
             <!-- 标签上名字就在徽标旁边，嵌入标题栏时直接用首字符；区分字符留给没有名字可看的地方。 -->
-            {embedded ? repoBadgeLetter(tab.name, [tab.name]) : (badgeLetters[index] ?? "?")}
+            {#if openingKey === tab.key}
+              <span class="spinner"></span>
+            {:else}
+              {embedded ? repoBadgeLetter(tab.name, [tab.name]) : (badgeLetters[index] ?? "?")}
+            {/if}
           </span>
           {#if tab.remote}
             <span class="repo-tab-remote" title={tab.host ? `远端主机 ${tab.host}` : "SSH 远端仓库"} aria-hidden="true">
@@ -392,7 +452,11 @@
                 <Icon name="terminal" size={11} />
               </span>
             {/if}
-            {#if hasConflicts}
+            {#if tab.missing}
+              <span class="repo-tab-pill danger" data-tab-missing aria-label="仓库目录缺失">缺失</span>
+            {:else if tab.note && tab.checkedAtMs === null}
+              <span class="repo-tab-pill warning" data-tab-unknown aria-label="状态待核对">?</span>
+            {:else if hasConflicts}
               <span class="repo-tab-pill danger" data-tab-conflicts aria-label={`${tab.conflictCount} 个冲突文件`}>!{tab.conflictCount}</span>
             {:else if hasDirty}
               <span class="repo-tab-pill warning" data-tab-dirty aria-label={`${tab.dirtyCount} 个未提交改动`}>{tab.dirtyCount}</span>
@@ -415,7 +479,7 @@
           title={effectiveDisabledReason ?? `关闭 ${tab.name}`}
           onclick={(event) => {
             event.stopPropagation();
-            onCloseTab(tab.path);
+            void closeTab(tab);
           }}
         >
           <Icon name="x" size={12} />
@@ -424,10 +488,12 @@
     {/each}
   </div>
 
+  <span class="sr-only" role="status">{moveAnnouncement}</span>
   <div class="repo-tabbar-actions" data-titlebar-control>
     <button
       type="button"
       class="icon-btn sm repo-tab-action"
+      bind:this={addButton}
       data-repo-tab-add
       aria-label="打开或新建仓库"
       disabled={disabled}
@@ -444,7 +510,7 @@
         data-repo-tab-reopen
         aria-label="恢复最近关闭的标签"
         disabled={disabled}
-        title={effectiveDisabledReason ?? `恢复最近关闭的标签（可恢复 ${closedCount} 个）`}
+        title={effectiveDisabledReason ?? `恢复最近关闭的标签（可恢复 ${closedCount} 个）${reopenKeys ? " · " + reopenKeys : ""}`}
         onclick={onReopenClosed}
       >
         <Icon name="rotate-ccw" size={13} />
@@ -460,7 +526,7 @@
         aria-haspopup="dialog"
         aria-expanded={overflowOpen}
         disabled={disabled}
-        title={effectiveDisabledReason ?? `全部已打开标签（${tabs.length}）`}
+        title={effectiveDisabledReason ?? `全部已打开标签（${tabs.length}）${listKeys ? " · " + listKeys : ""}`}
         bind:this={overflowAnchor}
         onclick={toggleOverflow}
       >
@@ -479,8 +545,8 @@
     bind:query={overflowQuery}
     bind:active={overflowActive}
     count={filteredOverflowTabs.length}
-    width={340}
-    maxHeight={420}
+    width={424}
+    maxHeight={500}
     onChoose={chooseOverflowIndex}
     onClose={(refocus) => {
       overflowOpen = false;
@@ -489,11 +555,12 @@
   >
     {#snippet list(listId)}
       {#if filteredOverflowTabs.length === 0}
-        <div class="repo-overflow-empty">没有匹配的已打开标签</div>
+        <div class="repo-overflow-empty" role="status">没有匹配的已打开标签</div>
       {:else}
         {#each filteredOverflowTabs as tab, index (tab.key)}
           {@const isActive = !overviewActive && activeKey === tab.key}
           {@const hint = hints.get(tab.key)}
+          {@const ref = tab.branch ?? tab.detached?.slice(0, 7)}
           <div
             id={`${listId}-${index}`}
             role="option"
@@ -506,6 +573,8 @@
             <button
               type="button"
               class="repo-overflow-pick"
+              title={tabTooltip(tab)}
+              tabindex="-1"
               onclick={() => chooseOverflowIndex(index)}
             >
               <span class="repo-badge repo-tab-badge" style={`--hue:${hueOf(tab.path)}`} aria-hidden="true">
@@ -514,12 +583,24 @@
               <span class="repo-overflow-copy">
                 <span class="repo-overflow-title">
                   <strong>{tab.name}</strong>
-                  {#if hint}<span class="repo-tab-hint">{hint}</span>{/if}
+                  {#if ref || hint}
+                    <span class="repo-tab-hint">
+                      {#if ref}<Icon name="branch" size={11} />{/if}
+                      <span class="truncate">{ref ?? hint}</span>
+                    </span>
+                  {/if}
                 </span>
-                <span class="repo-overflow-sub">{tab.remote && tab.host ? `${tab.host}:${tab.remotePath ?? tab.path}` : displayPath(tab.path)}</span>
+                <span class="repo-overflow-sub" dir="rtl"><bdi dir="ltr">{displayPath(tabLocation(tab))}</bdi></span>
               </span>
               <span class="repo-tab-status">
-                {#if (tab.conflictCount ?? 0) > 0}
+                {#if isActive}<Icon name="check" size={13} />{/if}
+                {#if tab.hasUnsavedEdits}<span class="repo-tab-edit-dot" aria-label="未保存的编辑"></span>{/if}
+                {#if tab.hasActiveTerminal}<Icon name="terminal" size={12} />{/if}
+                {#if tab.missing}
+                  <span class="repo-tab-pill danger">缺失</span>
+                {:else if tab.note && tab.checkedAtMs === null}
+                  <span class="repo-tab-pill warning">待核对</span>
+                {:else if (tab.conflictCount ?? 0) > 0}
                   <span class="repo-tab-pill danger">!{tab.conflictCount}</span>
                 {:else if (tab.dirtyCount ?? 0) > 0}
                   <span class="repo-tab-pill warning">{tab.dirtyCount}</span>
@@ -540,7 +621,7 @@
               title={effectiveDisabledReason ?? `关闭 ${tab.name}`}
               onclick={(event) => {
                 event.stopPropagation();
-                onCloseTab(tab.path);
+                void closeTab(tab);
               }}
             >
               <Icon name="x" size={12} />
@@ -554,13 +635,13 @@
         type="button"
         class="btn btn-ghost btn-sm"
         disabled={disabled}
-        title={effectiveDisabledReason ?? "打开多仓项目总览"}
+        title={effectiveDisabledReason ?? ("打开多仓项目总览" + (overviewKeys ? " · " + overviewKeys : ""))}
         onclick={() => {
           overflowOpen = false;
           onOpenOverview();
         }}
       >
-        <Icon name="layers" size={13} />总览
+        <Icon name="overview" size={13} />总览
       </button>
       {#if onReopenClosed && closedCount > 0}
         <button
@@ -644,18 +725,13 @@
   .embedded .repo-tab-overview.active {
     border-color: var(--border);
   }
-  .embedded .repo-tab-shell:not(.active) .repo-tab-main {
-    padding-right: var(--space-8);
-  }
-  /* 后台标签的关闭按钮悬停时才盖上来，平时不占宽度。 */
-  .embedded .repo-tab-shell:not(.active) .repo-tab-close {
-    position: absolute;
-    right: 0;
-    background: var(--surface-3);
-    opacity: 0;
-  }
-  .embedded .repo-tab-shell:is(:hover, :focus-within) .repo-tab-close {
-    opacity: 1;
+  /* 关闭按钮有独立命中区。切换和悬停时不挤动标签，也不盖住同步计数。 */
+  .embedded .repo-tab-shell .repo-tab-close { width: var(--control-h-22); }
+  @media (hover: hover) and (pointer: fine) {
+    .embedded .repo-tab-shell:not(.active, :hover, :focus-within) .repo-tab-close {
+      opacity: 0;
+      pointer-events: none;
+    }
   }
   .embedded .repo-tab-overflow-btn {
     border-color: transparent;
@@ -718,6 +794,15 @@
     scrollbar-width: none;
     padding: var(--space-2) 0;
   }
+  .repo-tablist:global(:is([data-clipped-start], [data-clipped-end])) {
+    --fade-left: 0px;
+    --fade-right: 0px;
+    mask-image: linear-gradient(to right, transparent, var(--fg) var(--fade-left), var(--fg) calc(100% - var(--fade-right)), transparent);
+    scroll-padding-inline: var(--space-12);
+    overscroll-behavior-x: contain;
+  }
+  .repo-tablist:global([data-clipped-start]) { --fade-left: 12px; }
+  .repo-tablist:global([data-clipped-end]) { --fade-right: 12px; }
   .repo-tablist::-webkit-scrollbar {
     display: none;
   }
@@ -735,6 +820,40 @@
     color: var(--fg-muted);
     transition: var(--transition-colors);
   }
+  .repo-tablist:global([data-reordering]),
+  .repo-tablist:global([data-reordering]) button { cursor: grabbing; }
+  .repo-tablist:global([data-reordering]) .repo-tab-close {
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .repo-tab-shell:global([data-lifted]) {
+    background: var(--surface-3);
+    box-shadow: none;
+    border-color: transparent;
+  }
+  .repo-tab-shell:global([data-lifted]) .repo-tab-main {
+    position: relative;
+    z-index: 2;
+    transform: translateX(var(--tab-offset, 0px));
+    background: var(--surface);
+    box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--control-border-hover);
+    border-radius: var(--radius-sm);
+    opacity: .88;
+    color: var(--fg);
+  }
+  .repo-tab-shell:global([data-insert]) { position: relative; }
+  .repo-tab-shell:global([data-insert])::after {
+    content: "";
+    position: absolute;
+    z-index: 3;
+    inset-block: 0;
+    width: 3px;
+    background: var(--accent);
+    border-radius: var(--radius-pill);
+    pointer-events: none;
+  }
+  .repo-tab-shell:global([data-insert="before"])::after { left: -1px; }
+  .repo-tab-shell:global([data-insert="after"])::after { right: -1px; }
   .repo-tab-shell:hover {
     background: var(--hover);
     color: var(--fg);
@@ -872,8 +991,8 @@
   .repo-tab-close {
     display: inline-grid;
     place-items: center;
-    width: var(--control-h-20);
-    height: var(--control-h-20);
+    width: var(--control-h-24);
+    height: var(--control-h-24);
     margin-right: var(--space-2);
     border-radius: var(--radius-xs);
     color: var(--fg-subtle);
@@ -944,16 +1063,17 @@
     display: flex;
     align-items: center;
     gap: var(--space-4);
-    padding: var(--space-2) var(--space-4);
-    border-radius: var(--radius-sm);
+    padding: var(--space-4) var(--space-6);
+    border-radius: var(--radius);
   }
   .repo-overflow-row.active,
   .repo-overflow-row:hover {
     background: var(--hover);
   }
-  .repo-overflow-row.current {
-    background: var(--accent-softer);
-  }
+  .repo-overflow-row.active { box-shadow: inset 2px 0 0 var(--accent); }
+  .repo-overflow-row.current .repo-tab-status { color: var(--accent-text); }
+  .repo-overflow-row.current strong { color: var(--accent-text); }
+  .repo-overflow-row .repo-tab-badge { width: 28px; height: 28px; }
 
   .repo-overflow-pick {
     display: flex;
@@ -972,6 +1092,7 @@
 
   .repo-overflow-copy {
     display: flex;
+    gap: var(--space-2);
     flex-direction: column;
     min-width: 0;
     flex: 1 1 auto;
@@ -982,15 +1103,23 @@
     gap: var(--space-6);
     min-width: 0;
   }
+  .repo-overflow-title .repo-tab-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+    max-width: 48%;
+  }
   .repo-overflow-title strong {
-    font-size: var(--text-sm);
+    font-size: var(--text-base);
     font-weight: var(--weight-medium);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
   .repo-overflow-sub {
-    font-size: var(--text-xs);
+    text-align: left;
+    font-size: var(--text-sm);
     color: var(--fg-subtle);
     overflow: hidden;
     text-overflow: ellipsis;

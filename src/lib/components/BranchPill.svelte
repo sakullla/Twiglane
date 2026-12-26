@@ -2,10 +2,8 @@
   import { effectiveShortcutLabel } from "../shortcut-bindings.svelte";
   import Icon from "./Icon.svelte";
 
-  /** 当前分支按钮：标题栏与多仓工作台侧栏共用，点击由外壳挂载分支弹层。 */
+  /** 当前分支按钮：标题栏与多仓工具栏共用，点击由外壳挂载分支弹层。 */
   interface Props {
-    /** bar：标题栏胶囊；panel：侧栏仓库卡片里的整行按钮。 */
-    layout?: "bar" | "panel";
     branch: string | null;
     detached?: boolean;
     upstreamMissing?: boolean;
@@ -15,7 +13,7 @@
     onBranch: (anchor: HTMLElement) => void;
   }
 
-  let { layout = "bar", branch, detached = false, upstreamMissing = false, branchSync = null, open = false, onBranch }: Props = $props();
+  let { branch, detached = false, upstreamMissing = false, branchSync = null, open = false, onBranch }: Props = $props();
 
   let branchText = $derived(branch ?? "无分支");
   let branchShortcut = $derived(effectiveShortcutLabel("branch.switch"));
@@ -37,7 +35,6 @@
 <button
   type="button"
   class="branch-pill"
-  class:panel={layout === "panel"}
   data-branch-switch
   data-titlebar-control
   disabled={branch === null}

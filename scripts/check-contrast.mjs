@@ -14,13 +14,13 @@
  *   1px 边界与所在表面区分，因此它们是 R14「交互元素边界」的验收对象。
  *   --accent 同时承担「已选中/正在编辑」控件的状态边界（如合并方式卡片的
  *   aria-checked 态），所以它不只对 --surface/--bg 校验，也对 --surface-2 /
- *   --surface-3 校验，覆盖侧栏这类浅一档的底色。
+ *   --surface-3 以及导航与文件列表的独立底色校验。
  *   装饰性发丝线 --border / --border-strong 只做面板外框、分隔线与卡片框架，
  *   不承担控件边界，故不计入门禁；tests/tokens.spec.ts 用「默认拒绝 + 装饰白名单」
  *   的结构性断言保证没有任何 border 声明偷偷引用它们。
  *
- * 半透明令牌（如 --accent-soft）不只叠在画布上：它们实际落在 --bg、--surface、--surface-2
- * 上，深色里表面越亮、合成后的底越亮，只按 --bg 算会高估对比度。因此半透明底逐个表面
+ * 半透明令牌（如 --accent-soft）也会叠在导航、列表和面板等底色上。
+ * 深色里表面越亮、合成后的底越亮，只按 --bg 算会高估对比度。因此半透明底逐个表面
  * 合成后判定（TRANSLUCENT_BASES）；选中行里的文字和徽标再多叠一层选中底（SELECTED_ROW_*）；
  * 代码文字按差异与冲突流的真实叠层判定，并各叠一层文本选区（CODE_STACKS）。
  * 不在解析范围的两类底色：渐变（--brand-grad，其上是品牌图标）与按需叠加的
@@ -54,8 +54,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKENS_PATH = path.resolve(here, "../src/styles/tokens.css");
 const STYLES_DIR = path.resolve(here, "../src/styles");
 
+const WORKBENCH_SURFACES = ["surface-nav", "surface-list"];
+const onWorkbench = (...colors) => WORKBENCH_SURFACES.flatMap((base) => colors.map((color) => [color, base]));
+
 /** 正文对：前景 × 背景，阈值 4.5:1 */
 const TEXT_PAIRS = [
+  ...onWorkbench("fg", "fg-muted", "fg-subtle", "fg-dimmed", "purple-dimmed", "accent-text", "success-text", "danger-text"),
   ["fg", "bg"],
   ["fg", "surface"],
   ["fg", "surface-2"],
@@ -144,7 +148,7 @@ const COMPOSITE_TEXT_PAIRS = [
 ];
 
 /** 被扫描的样式层文件：令牌层以外所有可能声明 `color:` 的地方。 */
-const STYLE_LAYERS = ["base.css", "components.css", "layout.css", "review.css"];
+const STYLE_LAYERS = ["base.css", "components.css", "layout.css", "review.css", "markdown.css", "terminal.css"];
 
 /**
  * 已标定的 alpha 淡化位点 —— 「默认拒绝」门禁的事实清单。
@@ -167,6 +171,7 @@ const COLOR_MIX_ALPHA_SITES = [];
 
 /** 交互对：状态色与控件边界 × 背景，阈值 3:1 */
 const UI_PAIRS = [
+  ...onWorkbench("accent", "focus", "success", "danger", "info", "warning"),
   ["accent", "surface"],
   ["accent", "bg"],
   ["accent", "surface-2"],
@@ -194,21 +199,20 @@ const UI_PAIRS = [
 
 /**
  * 控件边界（R20）：输入框、次级按钮与可点击的 bordered 行只靠 --control-border 这条 1px 线
- * 与所在表面区分，按 WCAG 1.4.11 非文本对比度对四级表面都要求 ≥ 3:1；
+ * 与所在表面区分，按 WCAG 1.4.11 非文本对比度对各级表面都要求 ≥ 3:1。
  * 悬停态边界必须比静止态对所在表面更明显。
  */
-const SOFT_BORDER_SURFACES = ["bg", "surface", "surface-2", "surface-3"];
+const SOFT_BORDER_SURFACES = ["bg", "surface", "surface-2", "surface-3", ...WORKBENCH_SURFACES];
 const MIN_SOFT_BORDER = 3.0;
 
-/** 半透明底实际落在的表面：画布、面板、侧栏与合并侧栏这一档。 */
-const TRANSLUCENT_BASES = ["bg", "surface", "surface-2"];
+/** 分别合成画布、面板、导航和列表上的半透明底色。 */
+const TRANSLUCENT_BASES = ["bg", "surface", "surface-2", ...WORKBENCH_SURFACES];
 
 /**
  * 选中行：--accent-soft 叠在所在表面上，行内元素再落在这层底上。
- * 左栏的文件行、提交列表，以及冲突文件行和提交文件行都在 --surface-2，
- * 弹层里的同款行在 --surface，所以两档表面都要算。hover 规则不会盖过选中规则，不需要再叠 --hover。
+ * 同款行可能出现在导航、文件列表和弹层里。hover 规则不会盖过选中规则。
  */
-const SELECTED_ROW_BASES = ["surface", "surface-2"];
+const SELECTED_ROW_BASES = ["surface", "surface-2", ...WORKBENCH_SURFACES];
 const SELECTED_ROW_LAYER = "accent-soft";
 /** 直接落在选中底上的文字：行名、作者时间、目录与 Hash、重命名来源、合并标记。 */
 const SELECTED_ROW_TEXT = ["fg", "fg-muted", "fg-subtle", "accent-text", "purple", "purple-dimmed"];

@@ -1,3 +1,4 @@
+import { queryTokens } from "./palette-match";
 import { checkoutKey } from "./workspaces";
 import type { RecentRepo, RepoHead, WorktreeItem } from "./types";
 
@@ -13,15 +14,16 @@ export function filterRecent(
   query: string,
   headOf: (path: string) => RepoHead | null = () => null,
 ): RecentRepo[] {
-  const needle = query.trim().toLocaleLowerCase();
-  if (!needle) return repos;
-  const asksWorktree = needle.length >= 2 && WORKTREE_WORDS.some((word) => word.startsWith(needle));
+  const tokens = queryTokens(query);
+  if (tokens.length === 0) return repos;
   return repos.filter((repo) => {
-    if (repo.name.toLocaleLowerCase().includes(needle) || repo.path.toLocaleLowerCase().includes(needle)) return true;
+    const location = [repo.name, repo.remotePath ?? repo.path, repo.host].join("\n").toLowerCase();
+    if (tokens.every((word) => location.includes(word))) return true;
     const head = headOf(repo.path);
     if (!head) return false;
-    if (head.worktree && asksWorktree) return true;
-    return [head.branch, head.detached, head.mainPath].some((text) => text?.toLocaleLowerCase().includes(needle));
+    const refs = [head.branch, head.detached, head.mainPath].join("\n").toLowerCase();
+    return tokens.every((word) => location.includes(word) || refs.includes(word) ||
+      (head.worktree && word.length >= 2 && WORKTREE_WORDS.some((alias) => alias.startsWith(word))));
   });
 }
 

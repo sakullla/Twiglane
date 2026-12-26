@@ -1,6 +1,6 @@
 # 浏览器界面预览
 
-`npm run preview:ui` 会用 Vite 起一个只用于调样式的预览：把 `src/lib/api.ts` 换成 `mock-api.ts`，
+`npm run preview:ui` 用 Vite 启动本地交互预览。预览服务把 `src/lib/api.ts` 换成 `mock-api.ts`，
 监听 `http://127.0.0.1:1430`。它不进 Tauri 构建，也不代表真实 Git 行为。
 
 ## 先确认跑的是 mock
@@ -23,6 +23,7 @@ curl -s http://127.0.0.1:1430/__ui-preview/health
   - `?commit=push`：本地提交成功、推送失败，长推送错误可展开，重试入口只推送；
   - `?commitdoc=1`：给提交详情补一个 `README.md`，用来走「历史差异 → 阅读文档」入口（默认数据不变，不影响既有对照截图）；
   - `?edit=conflict` / `?edit=fail` / `?edit=mixed`：轻量编辑的保存冲突（草稿保留、不能按旧基线再保存）、写入失败（草稿保留、可就地重试）与混合行尾只读；不带参数时保存只改写 mock 内存里的文件内容，不代表真实写入；
+  - `?activity=failure` 提供一条提交检查失败和三条正常记录，用于活动日志的筛选、展开与清空范围核对。
   - `?terminal=error` / `?terminal=exited` / `?terminal=write`：底部终端的启动失败、打开时已退出（可重新启动）与写入失败。默认 mock 只在内存里回显输入，输入 `exit` 回车后给出退出码 0；它不执行真实命令，也不代表桌面 PTY 行为；
   - 同步增强与历史工具（只给界面呈现用的样例数据）：同步菜单的「强制推送（安全）…」、历史工具栏「更多 → 操作记录…」、提交右键「从这里交互式变基…」默认即可打开；`?reflog=blocked` 让恢复预览因未提交改动而不可恢复，`?rebase=local` 让变基计划标为未推送，`?submodule=1` 在改动视图顶部给出待初始化/更新的子模块，`?sync=auth` 让「获取更新」先报 HTTP(S) 认证失败以预览就地登录。起始页「打开远端仓库 → 浏览…」用 mock 目录树预览远端目录浏览（不建立任何 SSH 连接）；
   - `?recent=many`、`?recent=empty`、`?git=missing`、`?merge=conflict`、`?filter=truncated`、`?filter=error`、`?search=error` 等按异常状态展开。`?filter=error` 让树过滤的全仓补齐整体失败（说明里给「重试补齐」），`?search=error` 让全仓库文本搜索与文件内查找都失败（各自给出「重试搜索 / 重新读取目录」与「重试查找 / 重新读取文件」）。
@@ -51,6 +52,30 @@ curl -s http://127.0.0.1:1430/__ui-preview/health
   `elementFromPoint` 命中测试，避免点到吸顶标题上。
 - `check-scenarios.mjs`：异常、大规模、提交/同步失败与 Markdown 阅读场景的可复跑自检（含轻量编辑的保存/冲突/写入失败/混合行尾只读、文档预览、目录、源码往返、相对链接、超限退路、读取失败、历史提交里的 Markdown 差异、远程未核/过期、提交失败展开，以及终端的展开/输入退出、启动失败、已退出重启与写入失败）。其中 Markdown 场景在同一会话验证默认预览、两个同名标题的独立锚点和滚动位置，以及收起目录后正文仍可读。三个查找失败场景（全文搜索、树过滤补齐、文件内查找）会实际点击恢复按钮并核对同一条失败重新出现，确认恢复入口可执行。
 
+## 实验性多仓工作台
+
+在新的浏览器上下文打开下列路径，避免继承上次保存的分栏、已选项目和标签顺序。
+
+| 查询参数 | 可以检查的交互 |
+| --- | --- |
+| `?experimentalWorkbench=on&theme=light&conflict=none` | 打开最近的仓库，核对提交、专注阅读、分支切换和历史布局 |
+| `?experimentalWorkbench=on&theme=dark&projects=1&batch=many` | 进入总览，勾选 `/work/beta/demo` 和 `service-04`。预览快进，取消勾选第二项。展开第一项并搜 `Legacy`，可找到第 70 个文件的原名 |
+| `?experimentalWorkbench=on&merge=conflict` | 进入合并冲突，在逐处处理里编辑后切换文件再返回。省略 `merge` 时默认是独立的未合并文件 |
+| `?experimentalWorkbench=on&activity=failure&conflict=none` | 打开活动日志，验证失败筛选、展开与清空确认 |
+| `?recent=many&git=missing` | 检查 500 个最近仓库的跨页浏览及 Git 安装提示 |
+
+```bash
+node scripts/run-ui-verification.mjs --help
+node scripts/run-ui-verification.mjs --workbench
+node scripts/run-ui-verification.mjs --workbench --skip-shots --only 仓库标签拖排
+```
+
+`--workbench` 用独立端口和 Vite 缓存运行工作台专用检查。脚本关闭热更新并逐个创建浏览器上下文。手工预览、集成测试和脚本验证使用各自的依赖缓存。
+
+- `workbench-scenarios.mjs` 提供 17 个键鼠场景，覆盖 macOS 和 Windows 标题栏模拟、标签拖排与焦点恢复、工作区创建、2,000 个改动文件的滚动和翻页（`?changes=many&conflict=none`）、选行和批量文件操作、专注阅读、全文查找与编辑、快捷键和设置、总览与快进、冲突草稿、历史、标签、终端和活动日志。未捕获异常、控制台错误和 Svelte 运行时警告会让对应场景失败。
+- `baseline-shots.mjs --workbench` 从三个仓库标签依次进入改动、历史、项目总览与快进预览。深浅主题和两种窗口组合共 16 张图，检查页面横向溢出、关键操作裁切和工作区与总览的 Tab 焦点。预览后取消，执行结果由交互场景另行验证。
+- 默认图集仍覆盖经典布局、审查、Markdown、项目和失败状态。见[此次界面记录与原生验证范围](../../docs/verification/workbench-polish/README.md)。
+
 ## 静态单文件页（没有常驻服务器时）
 
 有些环境不允许长期驻留的开发服务器，也不允许从子进程启动浏览器。这时可以把同一份预览构建成单文件页再用浏览器打开，数据与配置完全一致：
@@ -67,7 +92,7 @@ node node_modules/vite/bin/vite.js build --config scripts/ui-preview/vite.config
 
 ## 边界
 
-截图与自检只证明浏览器 + mock 数据下的外观和可达性，不能替代真实 Git 行为、桌面 WebView 或平台验证。`npm test` 里的 `tests/ui-preview.spec.ts` 会真起一次 dev server 校验 mock 替换与端口守卫。
+截图与自检只证明浏览器 + mock 数据下的外观和可达性，不能替代真实 Git 行为、桌面 WebView 或平台验证。`npm run test:integration` 里的 `tests/integration/ui-preview.spec.ts` 会真起一次 dev server 校验 mock 替换与端口守卫。
 
 ## 一键复跑（场景 + 截图）
 
@@ -85,7 +110,7 @@ node scripts/run-ui-verification.mjs --shots-only
    审查失败态与 4 张项目图。manifest 与 report 都写 `nature: "mock"`，runner 校验 manifest 的这个标注；
    runner 还把逐张的横向溢出、关键操作裁切与焦点可见检查汇总进 report 的 `checks`，缺记录或有问题都判为 failed。
 
-可选参数：`--skip-shots` 只跑场景，`--full` 展开截图矩阵，`--only <场景名片段>` 只跑匹配的场景、`--base` 换地址、`--out <目录>` 归档证据（例如 `--out /tmp/twiglane-ai-coding-ui`）、`--workflow <id>`/`--task <id>` 覆盖 manifest 身份（跨 task 的交付图集用 `--task delivery`）。runner 会核对场景与截图两个子进程的退出码、本次新写出的 `capturedAt`、manifest 的 workflow 身份与逐张截图文件；零场景、子失败或沿用旧 manifest 都判为 failed 并非 0 退出。
+用 `--help` 查看参数。`--skip-shots` 只跑场景，`--full` 展开截图矩阵，`--only <场景名片段>` 只跑匹配的场景、`--base` 换地址、`--out <目录>` 归档证据（例如 `--out /tmp/twiglane-ai-coding-ui`）、`--workflow <id>`/`--task <id>` 覆盖 manifest 身份（跨 task 的交付图集用 `--task delivery`）。runner 会核对场景与截图两个子进程的退出码、本次新写出的 `capturedAt`、manifest 的 workflow 身份与逐张截图文件；零场景、子失败或沿用旧 manifest 都判为 failed 并非 0 退出。
 
 ### 采集不到时的写法
 
@@ -94,7 +119,7 @@ node scripts/run-ui-verification.mjs --shots-only
 
 ## 多仓库项目场景
 
-`?projects=1` 提供 60 个持久成员、60 个发现候选、同名不同路径、长名称、收藏及外机位置；`?projects=missing` 保留来源失效的最后快照。与 recent30 独立。`--projects` 运行项目交互检查，并精选 4 张图：1280 桌面的项目管理和项目外提示、900 窄窗口的候选选择和来源失效。深浅主题各两张。
+`?projects=1` 提供 60 个持久成员、120 个发现候选、同名不同路径、长名称、收藏及外机位置；`?projects=missing` 保留来源失效的最后快照。与 recent30 独立。`--projects` 运行项目交互检查，并精选 4 张图：1280 桌面的项目管理和项目外提示、900 窄窗口的候选选择和来源失效。深浅主题各两张。
 
 ```bash
 node scripts/run-ui-verification.mjs --projects --out /tmp/twiglane-project-ui

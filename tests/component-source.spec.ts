@@ -194,7 +194,8 @@ describe("R18 / R20 一致性门禁", () => {
     const resizer = readFileSync(path.join(componentsDir, "PaneResizer.svelte"), "utf8");
     expect(resizer).toMatch(/role="separator"/);
     expect(resizer).toMatch(/tabindex="0"/);
-    expect(resizer).toMatch(/aria-orientation="vertical"/);
+    expect(resizer).toContain('orientation = "vertical"');
+    expect(resizer).toContain('aria-orientation={orientation}');
     expect(readFileSync(path.join(componentsDir, "BlamePane.svelte"), "utf8")).not.toMatch(/--info:/);
   });
 });

@@ -9,10 +9,10 @@
   import { BUSY_REASON } from "../ui";
   import Icon from "./Icon.svelte";
 
-  /** 同步操作（获取 / 拉取 / 推送 / 更多同步）。标题栏与多仓工作台侧栏挂同一份，菜单与状态说明只有一处来源。 */
+  /** 同步操作（获取 / 拉取 / 推送 / 更多同步）。标题栏与多仓工具栏挂同一份，菜单与状态说明只有一处来源。 */
   interface Props {
-    /** bar：标题栏里的无框图标组；panel：侧栏仓库卡片里的一行带文字按钮。 */
-    layout?: "bar" | "panel";
+    /** bar：标题栏里的无框图标组；toolbar：工作台的带文字按钮。 */
+    layout?: "bar" | "toolbar";
     branch: string | null;
     detached?: boolean;
     upstreamMissing?: boolean;
@@ -92,8 +92,6 @@
   let syncMenu = $state(false);
   let syncAnchor = $state<HTMLDivElement | null>(null);
   let syncTrigger = $state<HTMLButtonElement | null>(null);
-  /** 侧栏会裁切超宽内容，panel 布局下菜单按触发按钮的位置固定在视口上。 */
-  let menuStyle = $state<string | undefined>(undefined);
   /** 同步菜单里待推送提交列表是否展开；菜单每次打开都从收起开始。 */
   let pendingOpen = $state(false);
   let showPending = $derived(Boolean(onLoadPending) && Boolean(branch) && !detached && (ahead > 0 || upstreamMissing));
@@ -200,8 +198,6 @@
     syncMenu = !syncMenu;
     pendingOpen = false;
     if (!syncMenu) return;
-    const rect = layout === "panel" ? syncTrigger?.closest(".sync-group")?.getBoundingClientRect() : null;
-    menuStyle = rect ? `position:fixed;left:${Math.round(rect.left)}px;right:auto;top:${Math.round(rect.bottom + 6)}px` : undefined;
     onSyncOpen?.();
     void tick().then(() => (focusEdge === "last" ? menuItems().at(-1) : menuItems()[0])?.focus());
   }
@@ -226,7 +222,7 @@
   }
 </script>
 
-<div class="sync-group" class:panel={layout === "panel"} role="group" aria-label="同步">
+<div class="sync-group" class:with-labels={layout === "toolbar"} role="group" aria-label="同步">
   <button
     type="button"
     class="branch-pill sync-btn"
@@ -247,6 +243,7 @@
     {:else}
       <Icon name="cloud-download" size={15} />
     {/if}
+    {#if layout === "toolbar"}<span class="sync-btn-label" aria-hidden="true">获取</span>{/if}
     {#if autoFetchFailure}
       <span class="sync-dot warn" data-auto-fetch-failed={autoFetchFailure.code} title={autoFetchHint} aria-hidden="true"></span>
     {/if}
@@ -269,7 +266,7 @@
   >
     {#if pending === "pull"}
       <span class="spinner" aria-hidden="true"></span>
-    {:else if layout === "panel"}
+    {:else if layout === "toolbar"}
       <Icon name="arrow-down" size={14} />
     {:else if behind > 0}
       <span class="count subtle-count" data-sync-count="pull" title={`待拉取 ${behind} 个提交`} aria-hidden="true">
@@ -278,7 +275,7 @@
     {:else}
       <Icon name="arrow-down" size={15} />
     {/if}
-    {#if layout === "panel"}
+    {#if layout === "toolbar"}
       <span class="sync-btn-label" aria-hidden="true">拉取</span>
       {#if behind > 0}<span class="sync-btn-num" data-sync-count="pull" aria-hidden="true">{behind}</span>{/if}
     {/if}
@@ -301,7 +298,7 @@
   >
     {#if pending === "push"}
       <span class="spinner" aria-hidden="true"></span>
-    {:else if layout === "panel"}
+    {:else if layout === "toolbar"}
       <Icon name="arrow-up" size={14} />
     {:else if ahead > 0}
       <span class="count" data-sync-count="push" title={`待推送 ${ahead} 个提交`} aria-hidden="true">
@@ -310,7 +307,7 @@
     {:else}
       <Icon name="arrow-up" size={15} />
     {/if}
-    {#if layout === "panel"}
+    {#if layout === "toolbar"}
       <span class="sync-btn-label" aria-hidden="true">{upstreamMissing ? "发布" : "推送"}</span>
       {#if ahead > 0}<span class="sync-btn-num" data-sync-count="push" aria-hidden="true">{ahead}</span>{/if}
     {/if}
@@ -341,7 +338,7 @@
       {/if}
     </button>
     {#if syncMenu}
-      <div class="menu sync-menu" style={menuStyle} role="menu" aria-label="更多同步" tabindex="-1" onkeydown={onMenuKey}>
+      <div class="menu sync-menu" role="menu" aria-label="更多同步" tabindex="-1" onkeydown={onMenuKey}>
         <div class="sync-menu-status" data-sync-menu-status>
           <strong>{syncSummary}</strong>
           {#if upstream && !detached}
@@ -468,3 +465,41 @@
     {/if}
   </div>
 </div>
+
+<style>
+  .sync-group.with-labels { gap: var(--space-4); }
+  .with-labels .sync-btn {
+    gap: var(--space-4);
+    height: var(--control-h-28);
+    padding-inline: var(--space-8);
+    max-width: none;
+    border-radius: var(--radius-sm);
+  }
+  .with-labels .sync-btn-label {
+    display: inline;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+  }
+  .with-labels .sync-btn-num {
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+    font-weight: var(--weight-semibold);
+  }
+  .with-labels .has-pending > :global(.icon) { color: inherit; }
+  .with-labels .sync-more-btn { height: var(--control-h-28); }
+  .menu.sync-menu {
+    max-height: calc(100vh - 112px);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+  }
+  @media (max-width: 1120px) {
+    .sync-group.with-labels { gap: var(--space-2); }
+    .with-labels .sync-btn { padding-inline: var(--space-6); }
+    .with-labels [data-sync-action="fetch"] .sync-btn-label { display: none; }
+  }
+  @media (max-width: 960px) {
+    .with-labels .sync-btn { padding-inline: var(--space-4); }
+    .with-labels .sync-btn-num { font-size: var(--text-xs); }
+  }
+</style>

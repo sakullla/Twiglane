@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
+  import { readStash, STASH_PREVIEW_STALE } from "../stash-reading";
   import * as apiModule from "../api";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "../diff-prefs.svelte";
   import { normalizeError } from "../errors";
@@ -313,6 +314,8 @@
     const repo = opened.summary.path;
     if (repo === seenRepo) return;
     seenRepo = repo;
+    stash = null;
+    verifiedInputs = null;
     recordQuery = "";
     recordMenu = null;
     recordMenuReturnFocus = null;
@@ -445,13 +448,19 @@
       : 0,
   );
   let stagedEmptyBlocker = $derived(Boolean(stagedOnly && preview && (preview.stagedCount ?? preview.willSaveCount ?? 0) === 0));
-  let canSaveNow = $derived(Boolean(preview?.canSave && !stagedEmptyBlocker));
+  // 预览只授权同一仓库、代次、路径范围与选项。重读期间可继续阅读旧清单。
+  const previewInputs = $derived(JSON.stringify([opened.summary.path, includeUntracked, currentStashOptions()]));
+  let verifiedInputs = $state<string | null>(null);
+  const previewMatches = $derived(verifiedInputs === previewInputs && stash?.generation === opened.generation);
+  const canSaveNow = $derived(Boolean(!reading && !readFailed && previewMatches && preview?.canSave && !stagedEmptyBlocker));
   let saveLabel = $derived(
     canSaveNow ? `临时保存 ${willSaveCount} 个文件` : "临时保存",
   );
   /** 摘要行按「读取中 / 读取失败 / 读到结果」三种状态说话，失败不冒充「正在确认」。 */
   let summaryText = $derived(
-    readFailed
+    reading && stash
+      ? "正在核对最新的保存范围…"
+      : readFailed
       ? stash
         ? "重新读取失败：下面仍是上次读到的范围，可能已经过期。"
         : "没有读到可保存的范围：读取失败，重新读取后才会给出结论。"
@@ -460,17 +469,15 @@
         : (preview?.summary ?? "正在确认将保存的范围。"),
   );
   /** 保存按钮为什么不可用：读取失败与「没有可保存的改动」是两回事，标题要说清是哪一种。 */
-  let saveBlockedReason = $derived(
-    disabled || busy
-      ? BUSY_REASON
-      : readFailed && !stash
-        ? "还没读到可保存的范围，先重新读取"
-        : stagedEmptyBlocker
-          ? "暂存区为空，无法仅保存已暂存改动"
-          : !preview?.canSave
-            ? "没有可保存的改动"
-            : undefined,
-  );
+  let saveBlockedReason = $derived.by(() => {
+    if (disabled || busy) return BUSY_REASON;
+    if (reading) return "正在核对最新的保存范围";
+    if (readFailed && !stash) return "还没读到可保存的范围，先重新读取";
+    if (readFailed || !previewMatches) return "保存范围已过期，请重新读取";
+    if (stagedEmptyBlocker) return "暂存区为空，无法仅保存已暂存改动";
+    if (!preview?.canSave) return "没有可保存的改动";
+    return undefined;
+  });
   /** 键盘游标：清单是一个可聚焦的列表，↑/↓ 移动，菜单键或 Shift+F10 打开这一行的操作。 */
   let activeFile = $state(0);
   let fileListEl = $state<HTMLUListElement | null>(null);
@@ -507,6 +514,7 @@
     const repo = opened.summary.path;
     const generation = opened.generation;
     const include = includeUntracked;
+    const inputs = previewInputs;
     const options = currentStashOptions();
     // 手动「重新读取」也走这条路径：不另起一条绕过代次校验的读取。
     reloadToken;
@@ -519,7 +527,9 @@
         const result = options
           ? await api.stashState(repo, include, generation, nextId(), options)
           : await api.stashState(repo, include, generation, nextId());
-        if (cancelled || opened.summary.path !== repo) return;
+        if (cancelled || opened.summary.path !== repo || inputs !== previewInputs) return;
+        if (result.generation < opened.generation) throw new Error("保存范围已过期，请重新读取。");
+        verifiedInputs = inputs;
         stash = result;
         errorText = null;
         readFailed = false;
@@ -548,17 +558,8 @@
     reloadToken += 1;
   }
 
-  async function callWithStale<T>(run: (generation: number) => Promise<T>, generation: number): Promise<T> {
-    try {
-      return await run(generation);
-    } catch (error) {
-      const failure = normalizeError(error);
-      if (failure.code === "stale" && failure.generation !== undefined && failure.generation !== generation) {
-        return await run(failure.generation);
-      }
-      throw error;
-    }
-  }
+  let alive = true;
+  onDestroy(() => { alive = false; });
 
   /** 只接受同一仓库且代次不倒退的储藏快照，防止慢到的回读覆盖新状态。 */
   function adoptStash(repo: string, next: StashState) {
@@ -608,21 +609,17 @@
 
   function save() {
     const current = stash;
-    if (!current?.preview.canSave || stagedEmptyBlocker) return;
+    if (!current || !canSaveNow) return;
     const repo = opened.summary.path;
-    const generation = opened.generation;
+    const generation = current.generation;
     const include = includeUntracked;
     const note = message;
     const options = currentStashOptions();
     void withBusy(async () => {
       try {
-        const result = await callWithStale(
-          (gen) =>
-            options
-              ? api.saveStash(repo, include, note, gen, nextId(), options)
-              : api.saveStash(repo, include, note, gen, nextId()),
-          generation,
-        );
+        const result = options
+          ? await api.saveStash(repo, include, note, generation, nextId(), options)
+          : await api.saveStash(repo, include, note, generation, nextId());
         if (opened.summary.path !== repo) return;
         adoptStash(repo, result.state);
         applied = null;
@@ -658,10 +655,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale(
-          (gen) => api.stashBranch(repo, prompt.record.oid, name, gen, nextId()),
-          generation,
-        );
+        const result = await api.stashBranch(repo, prompt.record.oid, name, generation, nextId());
         if (opened.summary.path !== repo) return;
         branchPrompt = null;
         applied = null;
@@ -702,7 +696,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.applyStash(repo, oid, gen, nextId()), generation);
+        const result = await api.applyStash(repo, oid, generation, nextId());
         if (opened.summary.path !== repo) return;
         applied = result;
         errorText = null;
@@ -735,7 +729,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale((gen) => api.popStash(repo, oid, gen, nextId()), generation);
+        const result = await api.popStash(repo, oid, generation, nextId());
         if (opened.summary.path !== repo) return;
         applied = result;
         errorText = null;
@@ -790,7 +784,7 @@
     fileDiffError = null;
     if (offset === 0) fileDiff = null;
     try {
-      const result = await callWithStale(
+      const result = await readStash(
         (gen) =>
           useCustomOptions
             ? api.stashFileDiff(
@@ -809,8 +803,9 @@
               )
             : api.stashFileDiff(repo, oid, file.path, file.untracked, gen, nextId(), file.originalPath, offset, 0),
         generation,
+        () => alive && token === fileDiffToken && opened.summary.path === repo && expandedOid === oid,
       );
-      if (token !== fileDiffToken || opened.summary.path !== repo || expandedOid !== oid) return;
+      if (!alive || token !== fileDiffToken || opened.summary.path !== repo || expandedOid !== oid) return;
       if (offset > 0 && fileDiff && fileDiff.path === result.path) {
         fileDiff = {
           ...result,
@@ -821,7 +816,7 @@
         fileDiff = result;
       }
     } catch (error) {
-      if (token !== fileDiffToken || opened.summary.path !== repo || expandedOid !== oid) return;
+      if (!alive || token !== fileDiffToken || opened.summary.path !== repo || expandedOid !== oid) return;
       fileDiffError = normalizeError(error).message;
     } finally {
       if (token === fileDiffToken) fileDiffLoading = false;
@@ -835,11 +830,12 @@
     const token = ++restoreRequestToken;
     restoreLoading = true;
     try {
-      const result = await callWithStale(
+      const result = await readStash(
         (gen) => api.stashRestoreFilePreview(repo, oid, file.path, file.untracked, gen, nextId()),
         detail?.generation ?? opened.generation,
+        () => alive && token === restoreRequestToken && opened.summary.path === repo && expandedOid === oid,
       );
-      if (token !== restoreRequestToken || opened.summary.path !== repo) return;
+      if (!alive || token !== restoreRequestToken || opened.summary.path !== repo) return;
       if (result.generation > opened.generation) onGeneration(result.generation);
       const extended = result as StashRestoreFilePreview & { willOverwrite?: boolean; blockedReason?: string | null };
       restorePrompt = {
@@ -850,7 +846,7 @@
         error: null,
       };
     } catch (error) {
-      if (token !== restoreRequestToken || opened.summary.path !== repo) return;
+      if (!alive || token !== restoreRequestToken || opened.summary.path !== repo) return;
       const failure = normalizeError(error);
       if (
         failure.code === "git_operation_active" ||
@@ -884,12 +880,13 @@
     if (!prompt || prompt.blockedReason || !prompt.preview || busy || disabled) return;
     const repo = opened.summary.path;
     const startGen = prompt.preview.generation;
+    if (opened.generation > startGen) {
+      restorePrompt = { ...prompt, blockedReason: STASH_PREVIEW_STALE };
+      return;
+    }
     void withBusy(async () => {
       try {
-        const result = await callWithStale(
-          (gen) => api.stashRestoreFile(repo, prompt.oid, prompt.file.path, prompt.file.untracked, gen, nextId()),
-          startGen,
-        );
+        const result = await api.stashRestoreFile(repo, prompt.oid, prompt.file.path, prompt.file.untracked, startGen, nextId());
         if (opened.summary.path !== repo) return;
         restorePrompt = null;
         errorText = null;
@@ -902,7 +899,9 @@
       } catch (error) {
         const failure = normalizeError(error);
         if (restorePrompt && restorePrompt.oid === prompt.oid && restorePrompt.file.path === prompt.file.path) {
-          restorePrompt = { ...restorePrompt, error: failure.message };
+          restorePrompt = failure.code === "stale" || failure.code === "stale_patch"
+            ? { ...restorePrompt, blockedReason: STASH_PREVIEW_STALE, error: null }
+            : { ...restorePrompt, error: failure.message };
         } else {
           errorText = failure.message;
         }
@@ -970,9 +969,10 @@
     fileDiffLoading = false;
     detailLoading = true;
     try {
-      const result = await callWithStale(
+      const result = await readStash(
         (gen) => api.stashDetail(repo, record.oid, gen, nextId()),
         opened.generation,
+        () => alive && token === detailToken && opened.summary.path === repo && expandedOid === record.oid,
       );
       if (token !== detailToken || opened.summary.path !== repo || expandedOid !== record.oid) return;
       detail = result;
@@ -1086,10 +1086,7 @@
     const generation = opened.generation;
     void withBusy(async () => {
       try {
-        const result = await callWithStale(
-          (gen) => api.deleteStash(repo, record.oid, true, gen, nextId()),
-          generation,
-        );
+        const result = await api.deleteStash(repo, record.oid, true, generation, nextId());
         if (opened.summary.path !== repo) return;
         stash = result;
         if (expandedOid === record.oid) clearPreview();
@@ -1168,8 +1165,8 @@
             >改为保存全部改动</button>
           </div>
         {/if}
-        <p class="stash-summary" class:failed={readFailed} aria-busy={reading && !stash ? "true" : undefined}>
-          {#if reading && !stash && !readFailed}<span class="spinner muted" aria-hidden="true"></span>{/if}
+        <p class="stash-summary" class:failed={readFailed} aria-busy={reading ? "true" : undefined}>
+          {#if reading && !readFailed}<span class="spinner muted" aria-hidden="true"></span>{/if}
           <span>{summaryText}</span>
         </p>
 
@@ -1272,7 +1269,7 @@
             disabled={busy || disabled}
             oninput={(event) => (message = (event.currentTarget as HTMLInputElement).value)}
             onkeydown={(event) => {
-              if (event.key === "Enter") save();
+              if (event.key === "Enter" && !event.isComposing && !event.repeat) save();
             }}
           />
           <button type="button" class="btn btn-primary" title={saveBlockedReason} disabled={disabled || busy || !canSaveNow} onclick={save}>

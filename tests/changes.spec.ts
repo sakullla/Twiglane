@@ -167,6 +167,7 @@ vi.mock("../src/lib/api", () => ({
 import App from "../src/App.svelte";
 import { paletteItems, REPO_SWITCH_PREFIX, type CommandState } from "../src/lib/commands";
 import { createTextDiff } from "../src/lib/diff";
+import { EXPAND_ROW_HEIGHT, HUNK_ROW_HEIGHT } from "../src/lib/diff-layout";
 import { RULER_LINES, RULER_SAMPLE_CHARS } from "../src/lib/layout";
 import { codeLine } from "./helpers/code";
 import { diffPrefs, resetDiffPrefs, setHideWhitespaceOnly } from "../src/lib/diff-prefs.svelte";
@@ -428,7 +429,9 @@ describe("主工作台", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "临时保存" }));
     expect(document.querySelector('.workbench-view[data-active="true"]')?.getAttribute("data-view-scope")).toBe("changes");
-    expect(document.querySelectorAll('[data-task-modal="stash"]')).toHaveLength(1);
+    // 首次载入也只占一层，随后由真实任务接管。再次打开应同步复用组件定义。
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    await waitFor(() => expect(document.querySelectorAll('[data-task-modal="stash"]')).toHaveLength(1));
     expect(document.querySelectorAll("[data-task-modal]")).toHaveLength(1);
 
     await fireEvent.keyDown(screen.getByRole("dialog", { name: /临时保存/ }), { key: "Escape" });
@@ -1079,10 +1082,10 @@ describe("差异与提交", () => {
     await fireEvent.click(next);
     await tick();
     // 第一段改动在第 31 行（下标 31），落点往上留 3 行。
-    expect(region.scrollTop).toBe(28 * ROW_HEIGHT);
+    expect(region.scrollTop).toBe(HUNK_ROW_HEIGHT + 27 * ROW_HEIGHT);
     await fireEvent.click(next);
     await tick();
-    expect(region.scrollTop).toBe(59 * ROW_HEIGHT);
+    expect(region.scrollTop).toBe(HUNK_ROW_HEIGHT + 58 * ROW_HEIGHT);
     expect(next.disabled, "后面还有没读到的行，下一处仍可按").toBe(false);
     expect(onLoadMore).not.toHaveBeenCalled();
     await fireEvent.click(next);
@@ -1090,7 +1093,7 @@ describe("差异与提交", () => {
     // 续读到的下一页里有第三段改动：到达后自动跳过去。
     const more = [...context(93, 20), { kind: "add", text: "+third", oldNo: null, newNo: 113, hunkIndex: 0 }, ...context(114, 10)];
     await view.rerender(props({ ...full, lines: [...lines, ...more], totalLines: lines.length + more.length }));
-    await waitFor(() => expect(region.scrollTop).toBe((lines.length + 20 - 3) * ROW_HEIGHT));
+    await waitFor(() => expect(region.scrollTop).toBe(HUNK_ROW_HEIGHT + (lines.length - 1 + 20 - 3) * ROW_HEIGHT));
   });
 
   it("切换完整文件时留在同一行：按行号把视口顶上那一行放回原来的高度", async () => {
@@ -1110,18 +1113,18 @@ describe("差异与提交", () => {
     const props = (value: DiffResponse, fullFile: boolean) => ({ selection, diff: value, error: null, loading: false, disabled: false, fullFile, onFullFile: () => {}, onStageHunk: () => {}, onLoadMore: () => {} });
     const view = render(DiffView, { props: props(compact, false) });
     const region = screen.getByRole("textbox", { name: "差异文本" });
-    // 视口顶是第 210 行（第二块里的第 11 行，下标 8 + 1 + 10 = 18）。
-    region.scrollTop = 18 * ROW_HEIGHT;
+    // 视口顶是第 210 行（第二块里的第 11 行，下标 8 + 10 = 18，前面有两个块头）。
+    region.scrollTop = 2 * HUNK_ROW_HEIGHT + 16 * ROW_HEIGHT;
     await fireEvent.scroll(region);
     await tick();
     await view.rerender(props(compact, true));
     await view.rerender(props(whole, true));
     // 完整文件里第 210 行的下标是 210（第 0 行是块头）。
-    await waitFor(() => expect(region.scrollTop).toBe(210 * ROW_HEIGHT));
+    await waitFor(() => expect(region.scrollTop).toBe(HUNK_ROW_HEIGHT + 209 * ROW_HEIGHT));
     // 切回只看改动：同一行回到第二块里。
     await view.rerender(props(whole, false));
     await view.rerender(props({ ...compact, snapshot: "compact-again" }, false));
-    await waitFor(() => expect(region.scrollTop).toBe(18 * ROW_HEIGHT));
+    await waitFor(() => expect(region.scrollTop).toBe(2 * HUNK_ROW_HEIGHT + 16 * ROW_HEIGHT));
   });
 
   it("上一处、下一处把视口顶对齐到改动块头，走到头时焦点交给另一侧", async () => {
@@ -1144,7 +1147,7 @@ describe("差异与提交", () => {
     expect(screen.getByText("1/2")).toBeTruthy();
     await fireEvent.click(next);
     await tick();
-    expect(region.scrollTop).toBe(2 * ROW_HEIGHT);
+    expect(region.scrollTop).toBe(HUNK_ROW_HEIGHT + ROW_HEIGHT);
     expect(next.disabled).toBe(true);
     expect(next.title).toBe("已经是最后一处改动");
     expect(document.activeElement).toBe(prev);
@@ -1953,7 +1956,7 @@ describe("上一个、下一个文件（R20）", () => {
     window.getSelection()!.removeAllRanges();
   });
 
-  it("Alt+↑/↓ 在单文件差异里跳到改动块头，输入框和多选不跳", async () => {
+  it("Alt+↑/↓ 支持单个文件与多选堆叠，输入框保留自己的方向键", async () => {
     const lines: DiffLine[] = [
       { kind: "hunk", text: "@@ -1 +1 @@ first", oldNo: null, newNo: null, hunkIndex: 0 },
       ...Array.from({ length: 30 }, (_, index) => ({
@@ -1989,8 +1992,8 @@ describe("上一个、下一个文件（R20）", () => {
     expect(prev.disabled).toBe(true);
     expect(prev.title).toBe("已经是第一处改动");
     await altKey("ArrowDown");
-    // App.svelte 接入 onExpandContext 后，hunk 0 与 hunk 1 之间插入 1 行内联上下文展开行（18px）。
-    expect(scroller().scrollTop).toBe(32 * ROW_HEIGHT);
+    // 两块之间有一行展开操作。代码、标题和操作按钮分别计高。
+    expect(scroller().scrollTop).toBe(HUNK_ROW_HEIGHT + 30 * ROW_HEIGHT + EXPAND_ROW_HEIGHT);
     await altKey("ArrowUp");
     expect(scroller().scrollTop).toBe(0);
 
@@ -2002,9 +2005,15 @@ describe("上一个、下一个文件（R20）", () => {
     message.blur();
     await fireEvent.click(fileRows()[1], { ctrlKey: true });
     await waitFor(() => expect(document.querySelector(".multi-stack")).toBeTruthy());
-    await altKey("ArrowDown");
-    await waitFor(() => expect(document.querySelector(".toast.ok")?.textContent).toContain("回到单个文件后可以逐块跳转"));
+    const stack = document.querySelector<HTMLElement>(".multi-stack-scroll")!;
+    await waitFor(() => expect(stack.querySelectorAll(".diff-scroll")).toHaveLength(2));
     expect(next.isConnected).toBe(false);
+    await altKey("ArrowUp");
+    await waitFor(() => expect(stack.scrollTop).toBe(0));
+    await altKey("ArrowDown");
+    await waitFor(() => expect(stack.scrollTop).toBeGreaterThan(0));
+    expect(screen.getByRole("button", { name: "下一处改动" })).toBeTruthy();
+    expect(document.querySelector(".multi-stack")).toBeTruthy();
   });
 
   it("命令面板能找到 file.prev、file.next，到头时给原因，快捷键映射不影响原有组合", () => {
@@ -2016,9 +2025,8 @@ describe("上一个、下一个文件（R20）", () => {
       enabled: false,
       reason: "当前没有可跳转的改动块",
     });
-    expect(paletteItems(commandState({ multiFile: true, hunkNav: { prevReason: null, nextReason: null } })).find((item) => item.id === "diff.hunk.next")).toMatchObject({
-      enabled: false,
-      reason: "多选时在文件之间切换，回到单个文件后可以逐块跳转",
+    expect(paletteItems(commandState({ hunkNav: { prevReason: null, nextReason: null } })).find((item) => item.id === "diff.hunk.next")).toMatchObject({
+      enabled: true,
     });
     expect(paletteItems(commandState({ hunkNav: { prevReason: null, nextReason: "已经是最后一处改动" } })).find((item) => item.id === "diff.hunk.prev")).toMatchObject({
       enabled: true,
@@ -2069,6 +2077,8 @@ describe("多选文件（R19）", () => {
     await ctrlClick(rows[2]);
     await waitFor(() => expect(blockPaths()).toEqual(["src/App.svelte", "docs/start.md"]));
     expect(screen.getByText("已选 2 个文件")).toBeTruthy();
+    expect(screen.getAllByRole("group", { name: "批量操作" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "退出多选" })).toHaveLength(1);
     expect(selectedNames()).toEqual(["App.svelte", "start.md"]);
     expect(document.querySelector(".file-list")?.getAttribute("aria-multiselectable")).toBe("true");
 
@@ -2112,7 +2122,9 @@ describe("多选文件（R19）", () => {
     await fireEvent.input(document.getElementById("file-search")!, { target: { value: "app" } });
     await waitFor(() => expect(fileRows().length).toBeLessThan(5));
     await fireEvent.keyDown(document.querySelector(".file-list")!, { key: "a", metaKey: true });
-    await waitFor(() => expect(screen.getByText(`已选 ${fileRows().length} 个文件`)).toBeTruthy());
+    // app.css 在暂存和未暂存各出现一次，需区分行数与去重后的文件数。
+    await waitFor(() => expect(screen.getByText("已选 3 项 · 2 个文件")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "放弃 2 个文件的更改" })).toBeTruthy();
   });
 
   it("Shift 扩展的起点不随上一个/下一个漂移，Esc 回单选后对齐焦点文件", async () => {
@@ -2437,6 +2449,81 @@ describe("MultiFileDiff 逐块懒加载（R19）", () => {
     expect(shown.onStale, "旧轮次的失败同样丢弃").not.toHaveBeenCalled();
     pendingReads[3].reject({ code: "stale", message: "过期", generation: 9 });
     await waitFor(() => expect(shown.onStale).toHaveBeenCalledWith(9));
+  });
+
+  it("同一代次快速收起再打开，旧请求不能抢占新的文件块", async () => {
+    const rows = rowsOf(1);
+    render(MultiFileDiff, { props: props({ rows }) });
+    await waitFor(() => expect(pendingReads).toHaveLength(1));
+    await fireEvent.click(screen.getByRole("button", { name: "收起 gen/file-0.ts" }));
+    await fireEvent.click(screen.getByRole("button", { name: "展开 gen/file-0.ts" }));
+    await waitFor(() => expect(pendingReads).toHaveLength(2));
+    pendingReads[1].resolve({ ...diffFor(rows[0].path, false), additions: 88 });
+    await screen.findByText("+88");
+    pendingReads[0].reject({ code: "git", message: "收起前的旧失败" });
+    await tick();
+    expect(document.body.textContent).not.toContain("收起前的旧失败");
+    expect(screen.getByText("+88")).toBeTruthy();
+  });
+
+  it("刷新时旧差异只读，读取失败撤下旧内容，切换同名文件的仓库清除菜单和查找", async () => {
+    const rows = rowsOf(1);
+    const shown = props({ rows, findable: true });
+    const view = render(MultiFileDiff, { props: shown });
+    const loaded = diffFor(rows[0].path, false);
+    const block = { ...loaded, lines: [{ kind: "hunk" as const, text: "@@ -1 +1 @@", oldNo: null, newNo: null, hunkIndex: 0 }, ...loaded.lines] };
+    await waitFor(() => expect(pendingReads).toHaveLength(1));
+    pendingReads[0].resolve(block);
+    await waitFor(() => expect(document.querySelector(".multi-file .hunk-btn")).toBeTruthy());
+    await view.rerender({ opened: opened(5) });
+    const button = document.querySelector<HTMLButtonElement>(".multi-file .hunk-btn")!;
+    expect(button.disabled).toBe(true);
+    await fireEvent.click(button);
+    expect(shown.onStageHunk).not.toHaveBeenCalled();
+    pendingReads[1].reject({ code: "git", message: "新版本读取失败" });
+    await screen.findByText("新版本读取失败");
+    expect(document.querySelector(".multi-file .hunk-btn")).toBeNull();
+    await view.rerender({ opened: opened(6) });
+    await waitFor(() => expect(pendingReads).toHaveLength(3));
+    pendingReads[2].resolve({ ...block, generation: 6 });
+    await waitFor(() => expect(document.querySelector(".multi-file .hunk-btn")).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "在差异中查找" }));
+    await fireEvent.click(screen.getByRole("button", { name: "gen/file-0.ts 的更多操作" }));
+    expect(screen.getByRole("menu", { name: "gen/file-0.ts 的操作" })).toBeTruthy();
+    await view.rerender({ opened: { ...opened(6), summary: { name: "other", path: "/other" } } });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "差异内查找关键词" })).toBeNull();
+    expect(document.querySelector(".multi-file .hunk-btn")).toBeNull();
+    await waitFor(() => expect(pendingReads).toHaveLength(4));
+    pendingReads[3].resolve({ ...block, staged: true });
+    await screen.findByText(/返回的文件或暂存状态不匹配/);
+    expect(document.querySelector(".multi-file .hunk-btn")).toBeNull();
+  });
+
+  it("同一文件两侧只查当前侧，切换、折叠和收起查找均不残留旧高亮", async () => {
+    const base = rowsOf(1)[0];
+    const rows: FileRow[] = [base, { ...base, side: "staged" }];
+    const view = render(MultiFileDiff, { props: props({ rows, findable: true }) });
+    await waitFor(() => expect(pendingReads).toHaveLength(2));
+    pendingReads[0].resolve(diffFor(base.path, false, 2));
+    pendingReads[1].resolve(diffFor(base.path, true, 8));
+    await fireEvent.click(screen.getByRole("button", { name: "在差异中查找" }));
+    const input = screen.getByRole("textbox", { name: "差异内查找关键词" });
+    await fireEvent.input(input, { target: { value: "line-" } });
+    const current = () => document.querySelector(".find-current")?.closest<HTMLElement>(".multi-file")?.dataset.key;
+    await waitFor(() => expect(current()).toBe("unstaged:" + base.path));
+    expect(document.querySelectorAll(".find-hit")).toHaveLength(2);
+    await view.rerender({ focus: { path: base.path, side: "staged" } });
+    await waitFor(() => expect(current()).toBe("staged:" + base.path));
+    expect(document.querySelectorAll(".find-hit")).toHaveLength(8);
+    await fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(input.isConnected).toBe(true);
+    await fireEvent.click(screen.getAllByRole("button", { name: "收起 gen/file-0.ts" })[1]);
+    expect(document.querySelector(".find-count")?.textContent).toContain("文件已收起");
+    expect(document.querySelectorAll(".find-hit")).toHaveLength(0);
+    await fireEvent.keyDown(document.querySelector(".multi-stack-scroll")!, { key: "Escape" });
+    expect(input.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.querySelector(".multi-stack-scroll"));
   });
 
   it("块内不滚纵向：按外层视口算虚拟窗口，只渲染可见行", async () => {

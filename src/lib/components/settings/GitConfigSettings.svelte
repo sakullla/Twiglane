@@ -226,6 +226,10 @@
   /** `${scope}:${key}` → 保存失败原因（含 config_path_missing）。 */
   let fieldErrors = $state<Record<string, { code: string; message: string }>>({});
   let saving = $state(false);
+
+  export function savingChanges() {
+    return saving;
+  }
   let savingKey = $state<string | null>(null);
   let notice = $state<{ tone: "error" | "info"; text: string } | null>(null);
   let view = $state<"common" | "all">("common");

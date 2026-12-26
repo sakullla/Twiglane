@@ -357,8 +357,11 @@ describe("发现新版本的提示载体（StatusBar 入口 + toast）", () => {
       expect(entry.closest(".statusbar"), "入口常驻在状态栏").toBeTruthy();
 
       await fireEvent.click(entry);
-      const section = await waitFor(() => document.querySelector<HTMLElement>('[data-settings-section="update"]')!);
-      expect(section, "点击入口打开设置弹窗").toBeTruthy();
+      const section = await waitFor(() => {
+        const target = document.querySelector<HTMLElement>('[data-settings-section="update"]');
+        expect(target, "点击入口打开设置弹窗").toBeTruthy();
+        return target!;
+      });
       await waitFor(() => expect(scrolled, "定位滚动到应用更新分区").toContain(section));
 
       setUpdateOffer(null);

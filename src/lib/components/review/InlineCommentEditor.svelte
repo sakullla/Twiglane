@@ -46,6 +46,7 @@
 
   /** Esc / 取消遇到会丢的正文时先就地确认，不直接清空。 */
   let confirming = $state(false);
+  let input = $state<HTMLTextAreaElement>();
   let hint = $state<string | null>(null);
   let bytes = $derived(commentBodyBytes(body));
   let over = $derived(bytes > MAX_BODY_BYTES);
@@ -92,11 +93,11 @@
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      save();
+      if (!event.repeat) save();
     } else if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      requestCancel();
+      if (!event.repeat) requestCancel();
     }
   }
 </script>
@@ -124,6 +125,7 @@
     aria-label={label}
     aria-invalid={error || over ? "true" : undefined}
     placeholder={anchor.range ? "这一块要怎么改？说清楚就够了。" : "这一行要改成什么样？说清楚就够了。"}
+    bind:this={input}
     use:focusOnMount
     oninput={(event) => {
       hint = null;
@@ -148,7 +150,7 @@
       <Icon name="alert" size={12} />
       <span>{mode === "edit" ? "放弃这次修改？原意见保持不变。" : "放弃这条草稿？正文不会保存。"}再按 Esc 也会放弃。</span>
       <button type="button" class="btn btn-ghost btn-sm" onclick={requestCancel}>放弃</button>
-      <button type="button" class="btn btn-ghost btn-sm" onclick={() => (confirming = false)}>继续编辑</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick={() => { confirming = false; input?.focus(); }}>继续编辑</button>
     </div>
   {/if}
   <div class="inline-comment-actions">

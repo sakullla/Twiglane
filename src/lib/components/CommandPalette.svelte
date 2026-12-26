@@ -11,7 +11,8 @@
   export function readPaletteRecent(): string[] {
     try {
       const parsed: unknown = JSON.parse(globalThis.localStorage?.getItem(RECENT_KEY) ?? "[]");
-      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+      if (!Array.isArray(parsed)) return [];
+      return [...new Set(parsed.filter((id): id is string => typeof id === "string"))].slice(0, RECENT_STORED);
     } catch {
       return [];
     }
@@ -31,6 +32,8 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
+  import { REPO_SWITCH_PREFIX } from "../commands";
+  import { isolateDialog } from "../dialog-background";
   import { paletteHighlightParts, rankPalette } from "../palette-match";
   import {
     defaultBinding,
@@ -73,12 +76,12 @@
     onSearchText?: (text: string) => void;
   }
 
-  let { open, commands, suggested = [], onClose, placeholder = "输入命令名称，或搜索文件内容", onSearchText }: Props = $props();
+  let { open, commands, suggested = [], onClose, placeholder, onSearchText }: Props = $props();
 
   /** 搜索文件内容那一条：随关键词生成，不进命令注册表。 */
   let textSearch = $derived.by((): PaletteCommand | null => {
     const text = query.trim();
-    if (!text || !onSearchText) return null;
+    if (scope || !text || !onSearchText) return null;
     const run = onSearchText;
     return {
       id: "palette.searchText",
@@ -91,13 +94,40 @@
 
   let query = $state("");
   let recentIds = $state<string[]>(readPaletteRecent());
-  let active = $state(0);
+  let selectedId = $state<string | null>(null);
+  let composing = $state(false);
+  let body = $state<HTMLDivElement | null>(null);
+  let scope = $state("");
+  let pointerSelection = false;
+  const SWITCH_SCOPE = "切换仓库";
+
+  function scopeOf(item: PaletteCommand): string {
+    return item.id.startsWith(REPO_SWITCH_PREFIX) ? SWITCH_SCOPE : item.group;
+  }
+
+  // 按注册表动态生成分类。常规的仓库命令与可能有几百个的仓库入口分别筛选。
+  const scopes = $derived.by(() => {
+    if (commands.length < 16) return [];
+    const names = new Set(commands.map(scopeOf));
+    if (names.size < 2) return [];
+    return ["", ...(names.delete(SWITCH_SCOPE) ? [SWITCH_SCOPE] : []), ...names];
+  });
+  const scoped = $derived(scope ? commands.filter((item) => scopeOf(item) === scope) : commands);
+  const prompt = $derived(scope === SWITCH_SCOPE ? "用仓库名称或路径筛选"
+    : scope ? `在「${scope}」中搜索命令`
+    : placeholder ?? (onSearchText ? "搜索命令、仓库或文件内容" : "搜索命令或仓库"));
   let inputEl = $state<HTMLInputElement | null>(null);
   let card = $state<HTMLDivElement | null>(null);
   let previous: HTMLElement | null = null;
+  let releaseBackground: (() => void) | null = null;
 
-  /** 面板内可 Tab 的元素：搜索框 + 当前选中项（选项用游标式 tabindex 只留一个入口）。 */
-  const FOCUSABLE = 'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  function enableBackground() {
+    releaseBackground?.();
+    releaseBackground = null;
+  }
+
+  /** 分类和命令列表各自只保留一个 Tab 入口。 */
+  const FOCUSABLE = 'input:not([disabled]), [tabindex="0"]:not([disabled])';
 
   /**
    * 匹配与排序在 palette-match.ts：标题、检索词（别名/路径）、分组与说明都参与，
@@ -106,9 +136,10 @@
    */
   let ranked = $derived.by(() => {
     if (query.trim() === "") {
+      if (scope) return scoped;
       const recent = withRecent(commands);
       const byId = new Map(recent.map((item) => [item.id, item]));
-      const relevant = suggested.flatMap((id) => {
+      const relevant = [...new Set(suggested)].flatMap((id) => {
         const item = byId.get(id);
         return item && enabled(item) && item.group !== RECENT_GROUP ? [item] : [];
       }).slice(0, 4);
@@ -120,7 +151,7 @@
         ...recent.filter((item) => item.group !== RECENT_GROUP && !picked.has(item)),
       ];
     }
-    const hits = rankPalette(commands, query);
+    const hits = rankPalette(scoped, query);
     // 搜索时把可用的排在前面（各自按匹配质量排序）：回车执行的第一条不会是一条点不动的命令。
     const ordered = [...hits.filter((item) => enabled(item)), ...hits.filter((item) => !enabled(item))];
     return textSearch ? [...ordered, textSearch] : ordered;
@@ -165,34 +196,61 @@
    */
   let filtered = $derived(groups.flatMap((group) => group.items));
 
-  /** 换关键词后游标回到第一条可用的命令；同一个关键词不重置（鼠标/方向键选的位置保留）。 */
+  // 列表重排（例如后台读取完成）时按 id 追随，避免原来的下标指向另一条命令。
+  const positions = $derived(new Map(filtered.map((item, i) => [item.id, i])));
+  const active = $derived(selectedId == null ? -1 : positions.get(selectedId) ?? -1);
   let seenQuery = "";
+  let seenScope = "";
+  let wasOpen = false;
+
   $effect.pre(() => {
-    const next = query;
-    untrack(() => {
-      if (next === seenQuery) return;
-      seenQuery = next;
-      active = firstEnabled();
-    });
+    if (open === wasOpen) return;
+    wasOpen = open;
+    if (!open) return;
+    previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    query = "";
+    scope = "";
+    composing = false;
+    recentIds = readPaletteRecent();
+    untrack(resetSelection);
   });
 
-  /** 打开或换关键词时，游标落在第一条可用的命令上。 */
-  function firstEnabled(): number {
-    const index = filtered.findIndex((item) => enabled(item));
-    return index >= 0 ? index : 0;
+  $effect.pre(() => {
+    if (!open) return;
+    if (scope && !scopes.includes(scope)) {
+      // 正在筛选的分类消失，不自动执行其他分类里的第一条命令。
+      scope = seenScope = "";
+      selectedId = null;
+    } else if (query !== seenQuery || scope !== seenScope) {
+      untrack(resetSelection);
+    } else if (selectedId !== null && !positions.has(selectedId)) {
+      selectedId = null;
+    }
+  });
+
+  function resetSelection() {
+    seenQuery = query;
+    seenScope = scope;
+    pointerSelection = false;
+    selectedId = (filtered.find(enabled) ?? filtered[0])?.id ?? null;
+    if (body) body.scrollTop = 0;
   }
 
   $effect(() => {
-    if (open) {
-      query = "";
-      recentIds = readPaletteRecent();
-      active = untrack(firstEnabled);
-      previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      inputEl?.focus();
-    } else if (previous) {
+    if (inputEl) {
+      inputEl.focus();
+      if (card?.parentElement) {
+        releaseBackground = isolateDialog(card.parentElement);
+        return enableBackground;
+      }
+    } else if (previous && !open) {
       const target = previous;
       previous = null;
-      target.focus?.();
+      // 命令可能已经把焦点放进同一轮挂载的查找框。只接住无人接管的焦点。
+      if ((!document.activeElement || document.activeElement === document.body) &&
+          target.isConnected && !target.closest("[inert]")) {
+        target.focus({ preventScroll: true });
+      }
     }
   });
 
@@ -212,40 +270,75 @@
     return item.enabled !== false;
   }
 
-  function positionOf(item: PaletteCommand): number {
-    return filtered.indexOf(item);
-  }
-
   function runCommand(item: PaletteCommand) {
-    if (!enabled(item)) return;
-    recentIds = rememberPaletteRecent(item.id);
-    item.run();
-    onClose();
+    if (!enabled(item) || composing) return;
+    rememberPaletteRecent(item.id);
+    // 新浮层可能装在标题栏等被隔离的区域内。先解除隔离，让它在挂载时就能聚焦。
+    enableBackground();
+    try {
+      item.run();
+    } finally {
+      onClose();
+    }
   }
 
-  /** 选项在 DOM 里的展开顺序与 filtered 一致（分组按首次出现排序，组内保持原序）。 */
   function optionAt(index: number): HTMLElement | null {
-    return card?.querySelectorAll<HTMLElement>(".palette-item")[index] ?? null;
+    return index < 0 ? null : card?.querySelector<HTMLElement>("#palette-option-" + index) ?? null;
   }
 
-  function move(step: number) {
-    if (filtered.length === 0) return;
-    active = (active + step + filtered.length) % filtered.length;
-    // 焦点已经落在某个选项上时，方向键要把焦点一起带走：
-    // 否则高亮（aria-selected）跑到下一项、键盘焦点仍留在上一项，回车执行的和看到的不一致。
-    const current = document.activeElement;
-    if (current instanceof HTMLElement && current.classList.contains("palette-item")) optionAt(active)?.focus();
+  function select(index: number) {
+    const item = filtered[index];
+    if (!item) return;
+    pointerSelection = false;
+    selectedId = item.id;
+    if (document.activeElement?.classList.contains("palette-item")) {
+      optionAt(index)?.focus({ preventScroll: true });
+    }
   }
 
-  /**
-   * 当前项始终留在可视区：焦点通常在搜索框上，方向键只移动高亮、不移动焦点，
-   * 列表不会自己跟着滚，高亮会移出屏幕。换关键词后游标回到第一条可用命令、
-   * 或打开时第一条可用命令不在顶部，同样要滚过去。与 Popover、语言选择器等列表同一做法。
-   */
+  function move(step: 1 | -1) {
+    const count = filtered.length;
+    if (!count) return;
+    select(active < 0 ? (step === 1 ? 0 : count - 1) : (active + step + count) % count);
+  }
+
+  function hover(event: MouseEvent, item: PaletteCommand) {
+    // 方向键滚动时，鼠标所在的行会改变；静止的鼠标不能把键盘游标抢走。
+    if ((!event.movementX && !event.movementY) || document.activeElement?.classList.contains("palette-item")) return;
+    pointerSelection = true;
+    selectedId = item.id;
+  }
+
   $effect(() => {
     if (!open) return;
-    optionAt(active)?.scrollIntoView?.({ block: "nearest" });
+    const option = optionAt(active);
+    if (!pointerSelection) option?.scrollIntoView?.({ block: "nearest" });
+    if (document.activeElement === document.body) inputEl?.focus();
   });
+
+  function chooseScope(next: string) {
+    scope = next;
+    inputEl?.focus();
+  }
+
+  function onScopeKeydown(event: KeyboardEvent) {
+    const button = event.target;
+    if (!(button instanceof HTMLButtonElement)) return;
+    if (!(event.currentTarget instanceof HTMLElement)) return;
+    const buttons = [...event.currentTarget.querySelectorAll("button")];
+    const index = buttons.indexOf(button);
+    const next = event.key === "ArrowRight" ? (index + 1) % buttons.length
+      : event.key === "ArrowLeft" ? (index - 1 + buttons.length) % buttons.length
+      : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : -1;
+    if (next >= 0) {
+      event.preventDefault();
+      scope = scopes[next];
+      buttons[next]?.focus();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      inputEl?.focus();
+    }
+  }
 
   /** Tab / Shift+Tab 只在面板内首尾环绕，绝不回落到背后的主界面。 */
   function trapFocus(step: number) {
@@ -264,12 +357,12 @@
    * Space 不在这里：搜索框里的空格是输入内容，空格执行只留在选项自己那一支。
    */
   function onCardKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) return;
+    if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       // 面板自己吃掉 Esc：既关掉自己，也不让文档级快捷键（T5 键盘层）再关一次别的层
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      if (!event.repeat) onClose();
       return;
     }
     if (event.key === "Tab") {
@@ -277,6 +370,7 @@
       trapFocus(event.shiftKey ? -1 : 1);
       return;
     }
+    if (event.target instanceof HTMLButtonElement) return;
     if (event.key === "ArrowDown" || (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "n")) {
       event.preventDefault();
       move(1);
@@ -287,36 +381,37 @@
       move(-1);
       return;
     }
-    if (event.key === "PageDown" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-      if (filtered.length === 0) return;
+    if ((event.key === "Home" || event.key === "End") && !event.altKey && !event.shiftKey
+        && (event.ctrlKey || event.metaKey || event.target !== inputEl)) {
       event.preventDefault();
-      active = Math.min(filtered.length - 1, active + 8);
-      const current = document.activeElement;
-      if (current instanceof HTMLElement && current.classList.contains("palette-item")) optionAt(active)?.focus();
+      select(event.key === "Home" ? 0 : filtered.length - 1);
       return;
     }
-    if (event.key === "PageUp" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-      if (filtered.length === 0) return;
+    if ((event.key === "PageDown" || event.key === "PageUp") && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
       event.preventDefault();
-      active = Math.max(0, active - 8);
-      const current = document.activeElement;
-      if (current instanceof HTMLElement && current.classList.contains("palette-item")) optionAt(active)?.focus();
+      const height = body?.clientHeight || 310;
+      const row = optionAt(active)?.offsetHeight || 34;
+      const page = Math.max(1, Math.floor((height - 32) / (row + 2)));
+      select(event.key === "PageDown" ? Math.min(filtered.length - 1, active + page) : Math.max(0, active - page));
       return;
     }
-    if (event.key === "Enter") {
+    if (event.key === "Enter" || (event.key === " " && event.target !== inputEl)) {
       event.preventDefault();
+      if (event.repeat || event.altKey || event.ctrlKey || event.metaKey) return;
       const item = filtered[active];
       if (item) runCommand(item);
     }
   }
 
   function onBackdrop(event: MouseEvent) {
-    if (event.target === event.currentTarget) onClose();
+    if (event.target !== event.currentTarget) return;
+    event.preventDefault();
+    onClose();
   }
 </script>
 
 {#if open}
-  <div class="modal-backdrop palette-backdrop" role="presentation" onmousedown={onBackdrop}>
+  <div class="modal-backdrop palette-backdrop" role="presentation" data-modal-backdrop="" onmousedown={onBackdrop}>
     <div
       class="modal-card palette-card"
       role="dialog"
@@ -329,7 +424,7 @@
       <div class="palette-search">
         <label class="sr-only" for="palette-input">搜索命令</label>
         <div class="field">
-          <Icon name="search" size={14} />
+          <Icon name="search" size={16} />
           <input
             id="palette-input"
             bind:this={inputEl}
@@ -337,68 +432,87 @@
             role="combobox"
             aria-expanded="true"
             aria-controls="palette-list"
-            aria-activedescendant={filtered.length > 0 ? "palette-option-" + active : undefined}
+            aria-activedescendant={active >= 0 ? "palette-option-" + active : undefined}
             aria-autocomplete="list"
             autocomplete="off"
             spellcheck="false"
-            {placeholder}
+            placeholder={prompt}
+            oncompositionstart={() => (composing = true)}
+            oncompositionend={() => (composing = false)}
+            onblur={() => (composing = false)}
           />
           {#if query}
-            <button type="button" class="field-clear" tabindex="-1" aria-label="清除搜索" onclick={() => { query = ""; active = 0; inputEl?.focus(); }}>
+            <button type="button" class="field-clear" tabindex="-1" aria-label="清除搜索" onclick={() => { query = ""; inputEl?.focus(); }}>
               <Icon name="x" size={12} />
             </button>
           {/if}
           {#if paletteShortcut}<kbd>{paletteShortcut}</kbd>{/if}
         </div>
       </div>
-      <div class="modal-body palette-body" id="palette-list" role="listbox" aria-label="命令">
+      {#if scopes.length}
+        <div class="palette-scopes" role="toolbar" tabindex="-1" aria-label="命令分类" onkeydown={onScopeKeydown}>
+          {#each scopes as category (category)}
+            <button
+              type="button"
+              aria-pressed={scope === category}
+              tabindex={scope === category ? 0 : -1}
+              onclick={() => chooseScope(category)}
+            >{category || "全部"}</button>
+          {/each}
+        </div>
+      {/if}
+      <div class="modal-body palette-body" class:scoped={!!scope} id="palette-list" role="listbox" aria-label="命令" bind:this={body}>
         {#if filtered.length === 0}
           <!-- 结论和下一步放进同一个 status：读屏一次把两句都播报，不会只念前半句。 -->
           <div role="status">
             <p class="palette-empty">没有匹配的命令</p>
-            <p class="palette-empty-hint">换个说法试试：中文、Git 的英文叫法（如 stash、merge）或仓库路径都可以</p>
+            <p class="palette-empty-hint">{scope
+              ? `「${scope}」中没有符合条件的项目。选择「全部」可保留关键词继续查找。`
+              : "换个说法试试。可以用中文、Git 英文命令或仓库路径搜索。"}</p>
           </div>
         {:else}
           {#each groups as group (group.name)}
             <div
               class="palette-group"
               role="group"
-              aria-label={group.name}
+              aria-label={scope || group.name}
               data-palette-group-kind={group.name === RECENT_GROUP ? "recent" : group.name === "当前操作" ? "suggested" : "default"}
             >
-              <div class="palette-group-title">
-                <span>{group.name}</span>
-                <span class="palette-group-count" aria-hidden="true">{group.items.length}</span>
-              </div>
+              {#if !scope}
+                <div class="palette-group-title">
+                  <span>{group.name}</span>
+                  <span class="palette-group-count" aria-hidden="true">{group.items.length}</span>
+                </div>
+              {/if}
               {#each group.items as item (item.id)}
                 {@const shortcutLabel = displayShortcut(item)}
+                {@const position = positions.get(item.id)!}
+                {@const path = item.id.startsWith(REPO_SWITCH_PREFIX) ? item.id.slice(REPO_SWITCH_PREFIX.length) : ""}
+                {@const detail = item.detail || (scope === SWITCH_SCOPE ? path : "")}
                 <div
-                  id={"palette-option-" + positionOf(item)}
+                  id={"palette-option-" + position}
                   class="menu-item palette-item"
-                  class:active={filtered[active] === item}
+                  class:active={selectedId === item.id}
                   role="option"
-                  tabindex={filtered[active] === item ? 0 : -1}
-                  aria-selected={filtered[active] === item}
+                  tabindex={selectedId === item.id ? 0 : -1}
+                  aria-selected={selectedId === item.id}
                   aria-disabled={!enabled(item)}
-                  aria-describedby={!item.detail && item.hint ? "palette-hint-" + positionOf(item) : undefined}
-                  title={!enabled(item) ? (item.reason ?? "当前不可用") : undefined}
-                  onmouseenter={() => (active = positionOf(item))}
-                  onclick={() => runCommand(item)}
-                  onkeydown={(event) => {
-                    // 只剩空格在选项本地处理（搜索框里的空格必须留给输入）；
-                    // Esc / 方向键 / 回车统一由卡片上的 onCardKeydown 承担
-                    if (event.key === " ") {
-                      event.preventDefault();
-                      runCommand(item);
-                    }
+                  aria-describedby={!detail && item.hint ? "palette-hint-" + position : undefined}
+                  title={!enabled(item) ? (item.reason ?? "当前不可用") : path || item.detail || item.hint || item.title}
+                  onmousemove={(event) => hover(event, item)}
+                  onfocus={() => (selectedId = item.id)}
+                  onclick={() => {
+                    selectedId = item.id;
+                    runCommand(item);
                   }}
+                  onkeydown={(event) => { if (event.key === " ") onCardKeydown(event); }}
                 >
                   <span>{#each paletteHighlightParts(item.title, query) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
-                  {#if item.detail}
-                    <small class="palette-detail"><bdi>{item.detail}</bdi></small>
+                  {#if detail}
+                    <small class="palette-detail"><bdi>{detail}</bdi></small>
                   {:else if item.hint}
                     <!-- 说明由 aria-describedby 交给读屏器（隐藏节点仍可被引用）：不进可访问名称，名称仍只是标题。 -->
-                    <small id={"palette-hint-" + positionOf(item)} class="palette-detail palette-hint" aria-hidden="true">{item.hint}</small>
+                    <small id={"palette-hint-" + position} class="palette-detail palette-hint" aria-hidden="true">{item.hint}</small>
                   {/if}
                   <span class="spacer"></span>
                   {#if !enabled(item)}<small class="palette-reason">{item.reason ?? "当前不可用"}</small>{/if}
@@ -409,12 +523,16 @@
           {/each}
         {/if}
       </div>
-      <div class="palette-foot" aria-hidden="true">
-        <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-        <span><kbd>↵</kbd> 执行</span>
-        <span><kbd>Esc</kbd> 关闭</span>
+      <div class="palette-foot">
+        {#if active < 0 && filtered.length}
+          <span role="status">列表已更新，按方向键重新选择</span>
+        {:else}
+          <span aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+          {#if filtered[active] && enabled(filtered[active])}<span aria-hidden="true"><kbd>↵</kbd> 执行</span>{/if}
+        {/if}
+        <span aria-hidden="true"><kbd>Esc</kbd> 关闭</span>
         <span class="spacer"></span>
-        {#if query.trim() && filtered.length > 0}
+        {#if filtered.length > 0}
           <span class="palette-foot-count">共 {filtered.length} 项</span>
         {/if}
       </div>
@@ -426,6 +544,40 @@
   .palette-card {
     container-type: inline-size;
     container-name: palette;
+  }
+  .palette-body.scoped {
+    padding-top: var(--space-6);
+    scroll-padding-top: var(--space-6);
+  }
+  .palette-scopes {
+    flex: none;
+    display: flex;
+    padding: 0 var(--space-12) var(--space-8);
+    gap: var(--space-2);
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border);
+  }
+  .palette-scopes button {
+    flex: none;
+    padding: 0 var(--space-10);
+    height: 27px;
+    font-size: var(--text-sm);
+    border-radius: var(--radius-sm);
+    font-weight: var(--weight-medium);
+    color: var(--fg-muted);
+  }
+  .palette-scopes button:hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .palette-scopes button[aria-pressed="true"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    font-weight: var(--weight-semibold);
+  }
+  .palette-scopes button:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
   .palette-group-title {
     display: flex;

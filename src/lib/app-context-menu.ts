@@ -160,35 +160,70 @@ export function insertText(element: EditableElement, text: string, doc: Document
   }
 }
 
-async function writeClipboard(text: string): Promise<void> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
+    return true;
   } catch {
-    /* 剪贴板被拒绝：快捷键仍然可用 */
+    return false;
   }
 }
 
-/** 一个可编辑控件的四个动作；opened 时刻的选区由 saved 记住。 */
-export function editActions(element: EditableElement, saved: SavedSelection, doc: Document = document): EditActions {
+/** WebView 允许异步询问剪贴板权限。返回时若切换了输入框或选区，绝不能对新目标执行 insertText。 */
+function captureEdit(element: EditableElement, doc: Document) {
+  const text = isTextControl(element) ? element.value : element.textContent;
+  const { start, end, range } = saveSelection(element, doc);
+  return () => {
+    if (!element.isConnected || doc.activeElement !== element || readOnly(element)) return false;
+    if (isTextControl(element)) {
+      return element.value === text && start === (element.selectionStart ?? 0) && end === (element.selectionEnd ?? 0);
+    }
+    const current = doc.getSelection?.();
+    if (!range || !current?.rangeCount || text !== element.textContent) return false;
+    const now = current.getRangeAt(0);
+    return element.contains(now.commonAncestorContainer) && now.startContainer === range.startContainer &&
+      now.startOffset === range.startOffset && now.endContainer === range.endContainer && now.endOffset === range.endOffset;
+  };
+}
+
+/** 一个可编辑控件的四个动作；打开菜单时的选区由 saved 记住。 */
+export function editActions(
+  element: EditableElement, saved: SavedSelection, doc: Document = document, onFailure?: (message: string) => void,
+): EditActions {
+  const secret = () => element instanceof HTMLInputElement && element.type === "password";
   return {
     copy: () => {
+      if (!element.isConnected || secret()) return;
       restoreSelection(element, saved, doc);
-      if (!execCommand(doc, "copy")) void writeClipboard(selectedValue(element, saved));
+      if (!execCommand(doc, "copy")) void copyText(selectedValue(element, saved)).then((copied) => {
+        if (!copied) onFailure?.("复制失败，请使用系统复制快捷键。");
+      });
     },
     cut: () => {
+      if (!element.isConnected || secret() || readOnly(element)) return;
       restoreSelection(element, saved, doc);
-      if (execCommand(doc, "cut")) return;
+      if (doc.activeElement !== element || execCommand(doc, "cut")) return;
       const text = selectedValue(element, saved);
-      void writeClipboard(text).then(() => insertText(element, "", doc));
+      if (!text) return;
+      const unchanged = captureEdit(element, doc);
+      void copyText(text).then((copied) => {
+        if (!copied) onFailure?.("剪贴板不可用，已保留原文。");
+        else if (unchanged()) insertText(element, "", doc);
+        else onFailure?.("选区已变化，已复制文字并保留原文。");
+      });
     },
     paste: () => {
+      if (!element.isConnected || readOnly(element)) return;
       restoreSelection(element, saved, doc);
+      const unchanged = captureEdit(element, doc);
       void (async () => {
         try {
           const text = await navigator.clipboard.readText();
-          if (text) insertText(element, text, doc);
+          if (!text) return;
+          if (unchanged()) insertText(element, text, doc);
+          else onFailure?.("输入位置已变化，已取消粘贴。");
         } catch {
-          /* 剪贴板被拒绝：⌘/Ctrl V 仍可用 */
+          onFailure?.("无法粘贴，请使用系统粘贴快捷键。");
         }
       })();
     },
@@ -205,8 +240,4 @@ export function editActions(element: EditableElement, saved: SavedSelection, doc
       selection?.addRange(range);
     },
   };
-}
-
-export async function copyText(text: string): Promise<void> {
-  await writeClipboard(text);
 }

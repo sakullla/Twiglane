@@ -786,8 +786,8 @@ describe("单仓库高频体验增强与短板补齐 — App 外壳集成（T7�
         expect.any(Number),
       );
     });
-    expect(await screen.findByRole("dialog")).toBeTruthy();
-    expect(screen.getByText(/src\/lib\/alpha\.ts/)).toBeTruthy();
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/src\/lib\/alpha\.ts/)).toBeTruthy();
   });
 
   it("R4：储藏计数徽标按真实数量展示、复用给历史面板不重复调 stashState，且支持储藏导出 .patch", async () => {
@@ -966,42 +966,91 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     fileEditor.reset();
   });
 
-  it("多仓工作台：标签排在标题栏里，分支与同步只出现一处——侧栏展开时在仓库卡片，收起后回到标题栏", async () => {
+  it("多仓工作台：标题栏切换仓库，侧栏收起后分支、视图和同步仍在同一工具栏", async () => {
     configureDefaults({ experimentalWorkbench: true, recent: [{ name: "twiglane-ux", path: repoPath }] });
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
     await waitFor(() => expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy());
 
     expect(document.querySelector(".titlebar [data-repo-tabbar]")).toBeTruthy();
-    const context = document.querySelector<HTMLElement>("[data-sidebar-context]")!;
+    const context = document.querySelector<HTMLElement>("[data-workbench-toolbar]")!;
     expect(context.querySelector("[data-branch-switch]")).toBeTruthy();
     expect(within(context).getByRole("button", { name: /^拉取/ })).toBeTruthy();
     expect(within(context).getByRole("button", { name: /^推送/ })).toBeTruthy();
     expect(document.querySelectorAll("[data-branch-switch]")).toHaveLength(1);
     expect(document.querySelectorAll('[data-sync-action="push"]')).toHaveLength(1);
 
-    // 同步菜单在侧栏里按视口定位，不会被侧栏裁切；Esc 关闭并归还焦点。
+    // 同步菜单随右侧工具栏入口定位，Esc 关闭并归还焦点。
     const more = context.querySelector<HTMLButtonElement>('[data-sync-action="more"]')!;
     await fireEvent.click(more);
     const menu = await screen.findByRole("menu", { name: "更多同步" });
-    expect(menu.style.position).toBe("fixed");
+    expect(menu.closest("[data-workbench-toolbar]")).toBe(context);
     await fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu", { name: "更多同步" })).toBeNull());
     expect(document.activeElement).toBe(more);
 
-    await fireEvent.click(screen.getByRole("button", { name: /侧栏/ }));
-    await waitFor(() => expect(document.querySelector("[data-sidebar-context]")).toBeNull());
-    expect(document.querySelector(".titlebar [data-branch-switch]")).toBeTruthy();
-    expect(document.querySelector('.titlebar [data-sync-action="push"]')).toBeTruthy();
+    const switcher = context.querySelector("[data-branch-switch]");
+    const toggle = within(context).getByRole("button", { name: /侧栏/ });
+    if (toggle.getAttribute("aria-expanded") === "false") await fireEvent.click(toggle);
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector("[data-objects=hidden]")).toBeTruthy();
     expect(document.querySelectorAll("[data-branch-switch]")).toHaveLength(1);
+    expect(context.querySelector("[data-branch-switch]")).toBe(switcher);
+    expect(context.querySelector('[data-sync-action="more"]')).toBe(more);
+    expect(context.querySelector('[data-view="changes"]')?.getAttribute("aria-current")).toBe("page");
+    await fireEvent.click(within(context).getByRole("button", { name: "提交历史" }));
+    await waitFor(() => expect(document.querySelector('[data-view-scope="history"][data-active="true"]')).toBeTruthy());
+    expect(context.querySelector('[data-view="history"]')?.getAttribute("aria-current")).toBe("page");
+    await fireEvent.click(context.querySelector<HTMLButtonElement>('[data-view="changes"]')!);
+    expect(document.querySelector('[data-view-scope="changes"][data-active="true"]')).toBeTruthy();
+    expect(document.querySelector('[data-view-scope="files"]')?.hasAttribute("inert")).toBe(true);
   });
 
-  it("收起侧栏时只恢复当前视图的内部文件列，隐藏视图不会穿透盖上来", () => {
-    const css = readFileSync("src/styles/layout.css", "utf8").replace(/\r\n/g, "\n").replace(/\/\*[\s\S]*?\*\//g, "");
-    const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, , body]) => /visibility:\s*visible/.test(body));
-    expect(rules.length).toBeGreaterThan(0);
-    for (const [, selectors] of rules) {
-      for (const selector of selectors.split(",")) expect(selector).toContain('.workbench-view[data-active="true"]');
+  it("专注阅读临时收起两栏，Esc 先关闭菜单，查找恢复文件列表，切换视图不带走布局", async () => {
+    configureDefaults({ experimentalWorkbench: true, recent: [{ name: "twiglane-ux", path: repoPath }] });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    const enter = await screen.findByRole("button", { name: "专注阅读" });
+    const outer = document.querySelector<HTMLElement>(".workspace")!;
+    const before = outer.dataset.objects;
+    const pane = outer.querySelector<HTMLElement>(".pane.files")!;
+    const toolbar = document.querySelector<HTMLElement>("[data-workbench-toolbar]")!;
+    await fireEvent.click(enter);
+    expect(outer.dataset).toMatchObject({ objects: "hidden", sidebar: "hidden", readingFocus: "changes" });
+    expect(pane.inert).toBe(true);
+    expect(enter.getAttribute("aria-pressed")).toBe("true");
+    const more = toolbar.querySelector<HTMLButtonElement>('[data-sync-action="more"]')!;
+    await fireEvent.click(more);
+    await screen.findByRole("menu", { name: "更多同步" });
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(outer.dataset.readingFocus).toBe("changes");
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(outer.dataset.objects).toBe(before);
+    expect(outer.dataset.sidebar).toBe("visible");
+    expect(pane.inert).toBe(false);
+    await fireEvent.keyDown(window, { key: "M", ctrlKey: true, shiftKey: true });
+    expect(outer.dataset.readingFocus).toBe("changes");
+    await fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await waitFor(() => expect(document.activeElement?.id).toBe("file-search"));
+    expect(outer.dataset.sidebar).toBe("visible");
+    expect(outer.dataset.objects).toBe(before);
+    await fireEvent.click(enter);
+    await fireEvent.click(toolbar.querySelector('[data-view="files"]')!);
+    expect(outer.dataset.readingFocus).toBeUndefined();
+    expect(outer.dataset.sidebar).toBe("visible");
+    await fireEvent.click(toolbar.querySelector('[data-view="changes"]')!);
+    expect(outer.dataset.readingFocus).toBeUndefined();
+  });
+
+  it("折叠 Git 对象栏与隐藏内部文件列相互独立，隐藏视图的文件列不穿透", () => {
+    const css = readFileSync("src/styles/layout.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(css).toMatch(/\.workspace\[data-objects="hidden"\]\s*>\s*\.workbench-sidebar-slot/);
+    expect(css).not.toMatch(/data-objects="hidden"[^{}]*\.(?:changes|tags-layout|pane)\b/);
+    for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+      if (/visibility:\s*visible/.test(body)) {
+        for (const selector of selectors.split(",")) expect(selector).toContain('.workbench-view[data-active="true"]');
+      }
     }
   });
 
@@ -1298,6 +1347,96 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     expect(document.querySelector("[data-branch-row='main']")).toBeTruthy();
   });
 
+  async function openWithTabs(paths: string[]) {
+    vi.clearAllMocks();
+    localStorage.setItem("twiglane.openTabs", JSON.stringify(paths));
+    configureDefaults({ experimentalWorkbench: true, recent: [
+      { name: "twiglane-ux", path: repoPath }, { name: "second-repo", path: repoBPath },
+    ] });
+    render(App);
+    await waitFor(() => expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(paths.length));
+    await fireEvent.click(document.querySelector(`[data-repo-tab="${repoPath}"] .repo-tab-main`)!);
+    await waitFor(() => expect(document.querySelector("[data-repo-tab][data-active]")?.getAttribute("data-repo-tab")).toBe(repoPath));
+    await waitFor(() => expect(document.querySelector("[data-workbench-sidebar]")).toBeTruthy());
+  }
+
+  it.each(["关闭本仓", "关闭其他"] as const)("%s 先打开接替仓库，失败不修改标签、活动项和恢复栈", async (operation) => {
+    await openWithTabs([repoPath, repoBPath]);
+    mocks.openRepository.mockRejectedValueOnce({ code: "not_found", message: "目标目录不可用" });
+    if (operation === "关闭本仓") {
+      await fireEvent.click(document.querySelector(`[data-repo-tab="${repoPath}"] .repo-tab-close`)!);
+    } else {
+      await fireEvent.contextMenu(document.querySelector(`[data-repo-tab="${repoBPath}"] .repo-tab-main`)!);
+      await fireEvent.click(await screen.findByRole("menuitem", { name: "关闭其他标签" }));
+    }
+    await waitFor(() => expect(mocks.openRepository).toHaveBeenCalledWith(repoBPath, expect.any(Number)));
+    await waitFor(() => expect(toasts.items.some((toast) => toast.tone === "error")).toBe(true));
+    expect(document.querySelector("[data-repo-tab][data-active]")?.getAttribute("data-repo-tab")).toBe(repoPath);
+    expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(2);
+    expect(document.querySelector("[data-repo-tab-reopen]")).toBeNull();
+    expect(JSON.parse(localStorage.getItem("twiglane.openTabs")!)).toEqual([repoPath, repoBPath]);
+    await fireEvent.click(document.querySelector(`[data-repo-tab="${repoPath}"] .repo-tab-close`)!);
+    await waitFor(() => expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(1));
+    expect(document.querySelector("[data-repo-tab][data-active]")?.getAttribute("data-repo-tab")).toBe(repoBPath);
+    mocks.openRepository.mockRejectedValueOnce({ code: "cancelled", message: "已取消" });
+    const restore = () => document.querySelector<HTMLButtonElement>("[data-repo-tab-reopen]");
+    await fireEvent.click(restore()!);
+    await waitFor(() => expect(mocks.openRepository).toHaveBeenCalledTimes(4));
+    expect(restore()).toBeTruthy();
+    expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(1);
+    await fireEvent.click(restore()!);
+    await waitFor(() => expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(2));
+    expect(document.querySelector("[data-repo-tab]")?.getAttribute("data-repo-tab")).toBe(repoPath);
+    expect(restore()).toBeNull();
+  });
+
+  it("关闭最后一个本机仓库不会连接相邻的 SSH 标签，退出后总览不显示已关闭仓库的快捷入口", async () => {
+    await openWithTabs([repoPath, remoteRepoPath]);
+    await fireEvent.click(document.querySelector(`[data-repo-tab="${repoPath}"] .repo-tab-close`)!);
+    await waitFor(() => expect(document.querySelector("[data-workbench-overview]")).toBeTruthy());
+    expect(mocks.openRepository).toHaveBeenCalledTimes(1);
+    expect(mocks.closeRepository).toHaveBeenCalledOnce();
+    expect(document.querySelector("[data-overview-return]")).toBeNull();
+    expect(document.querySelector("[data-repo-tab]")?.getAttribute("data-repo-tab")).toBe(remoteRepoPath);
+    expect(document.querySelector("[data-repo-tab][data-active]")).toBeNull();
+  });
+
+  it("总览里关闭标签保留总览，最后一个仓库关闭失败时不清空工作区", async () => {
+    await openWithTabs([repoPath, repoBPath]);
+    await fireEvent.click(document.querySelector("[data-repo-tab-overview]")!);
+    await fireEvent.click(document.querySelector(`[data-repo-tab="${repoBPath}"] .repo-tab-close`)!);
+    await waitFor(() => expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(1));
+    expect(document.querySelector("[data-workbench-overview]")).toBeTruthy();
+    mocks.closeRepository.mockRejectedValueOnce(new Error("无法关闭仓库"));
+    await fireEvent.click(document.querySelector(".repo-tab-close")!);
+    await waitFor(() => expect(mocks.closeRepository).toHaveBeenCalledOnce());
+    expect(document.querySelector("[data-overview-return]")).toBeTruthy();
+    await fireEvent.click(document.querySelector(".repo-tab-close")!);
+    await waitFor(() => expect(document.querySelectorAll("[data-repo-tab]")).toHaveLength(0));
+    expect(document.querySelector("[data-workbench-overview]")).toBeTruthy();
+    expect(document.querySelector("[data-overview-return]")).toBeNull();
+  });
+
+  it("底栏跟随前台内容，在总览时可以直接回到上次的仓库且不重新打开", async () => {
+    configureDefaults({
+      experimentalWorkbench: true,
+      snapshot: {
+        generation: 5, branch: defaultBranch, files: [makeChange("src/main.ts", "modified", "none")],
+      },
+    });
+    render(App);
+    await fireEvent.click(await screen.findByRole("button", { name: /twiglane-ux/ }));
+    const location = () => document.querySelector("[data-status-location]");
+    await waitFor(() => expect(location()?.textContent).toContain("src/main.ts"));
+    await fireEvent.click(document.querySelector("[data-repo-tab-overview]")!);
+    await waitFor(() => expect(document.querySelector("[data-overview-return]")).toBeTruthy());
+    expect(location()).toBeNull();
+    expect(document.querySelector(".sb-health, [data-terminal-toggle]")).toBeNull();
+    await fireEvent.click(document.querySelector("[data-overview-return]")!);
+    await waitFor(() => expect(location()?.textContent).toContain("src/main.ts"));
+    expect(mocks.openRepository).toHaveBeenCalledTimes(1);
+  });
+
   it("T7-A2 P2：selectRepoTab 打开目标仓库失败时不提前抢占活动标签，总览态与活动标签保持与 opened 同步", async () => {
     configureDefaults({
       experimentalWorkbench: true,
@@ -1578,8 +1717,7 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     await fireEvent.click(within(branchDialog2).getByRole("button", { name: "取消" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "从储藏新建分支" })).toBeNull());
 
-    const historyNavBtn = document.querySelector<HTMLButtonElement>('[data-workbench-sidebar] [data-nav-view="history"]')
-      ?? [...document.querySelectorAll<HTMLButtonElement>("[data-workbench-sidebar] button")].find((el) => el.textContent?.trim() === "历史");
+    const historyNavBtn = document.querySelector<HTMLButtonElement>('[data-workbench-toolbar] [data-view="history"]');
     expect(historyNavBtn).toBeTruthy();
     await fireEvent.click(historyNavBtn!);
     await waitFor(() => expect(document.querySelector("[data-workbench-stash-inline]")).toBeNull());
@@ -1625,11 +1763,6 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
     const { container } = render(WorkbenchSidebar, {
       props: {
         currentRepoPath: repoPath,
-        activeView: "changes",
-        changedCount: 2,
-        showFilesView: true,
-        hasReviewSource: false,
-        reviewCount: 0,
         branchGroups: false,
         currentBranch: "main",
         defaultBranch: "main",
@@ -1639,7 +1772,6 @@ describe("T7 实验性工作台总装、无损切换、多仓标签、统一侧�
         tags: [],
         worktrees: [],
         submodules: [],
-        onSelectView: () => {},
       },
     });
 

@@ -59,6 +59,10 @@
   let draftRules = $state<AutolinkRule[]>(cloneRules(untrack(() => rules)));
   let dirty = $state(false);
   let saving = $state(false);
+
+  export function savingChanges() {
+    return saving;
+  }
   let message = $state<{ tone: "info" | "error"; text: string } | null>(null);
   let sampleText = $state(DEFAULT_SAMPLE);
   let sampleCustomized = $state(false);

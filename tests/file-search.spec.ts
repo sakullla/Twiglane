@@ -301,8 +301,8 @@ describe("全仓库文本搜索", () => {
         kind: "text",
         size: 200,
         offset,
-        lines: ["row"],
-        nextOffset: offset + 1,
+        lines: Array.from({ length: 14 }, (_, index) => offset + index === 39 ? "x panel" : "row-" + (offset + index + 1)),
+        nextOffset: offset + 14,
         hasMore: false,
         truncated: false,
         message: null,
@@ -332,10 +332,104 @@ describe("全仓库文本搜索", () => {
     // 方向键在可选行之间移动，Enter 打开第三条（src/b.ts 第 40 行）。
     await fireEvent.keyDown(input, { key: "ArrowDown" });
     await fireEvent.keyDown(input, { key: "ArrowDown" });
+    repositoryFileContent.mockClear();
     await fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(repositoryFileContent).toHaveBeenCalledWith(repoPath, "src/b.ts", 39, undefined, 4, expect.any(Number)),
-    );
+    await waitFor(() => expect(document.querySelector('[data-file-line="40"] .file-match')?.textContent).toBe("panel"));
+    expect(repositoryFileContent).toHaveBeenCalledTimes(1);
+    expect(repositoryFileContent).toHaveBeenCalledWith(repoPath, "src/b.ts", 31, undefined, 4, expect.any(Number));
+    expect(document.querySelector('[data-file-line="32"] .code')?.textContent).toBe("row-32");
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute("aria-activedescendant")).toBe(hits[2].id);
+    expect(screen.getByRole("button", { name: "打开下一处匹配" })).toHaveProperty("disabled", true);
+    await fireEvent.keyDown(input, { key: "F3", shiftKey: true });
+    await waitFor(() => expect(repositoryFileContent).toHaveBeenLastCalledWith(repoPath, "src/a.ts", 0, undefined, 4, expect.any(Number)));
+    expect(input.getAttribute("aria-activedescendant")).toBe(hits[1].id);
+    await fireEvent.click(screen.getByRole("button", { name: "打开上一处匹配" }));
+    expect(document.activeElement).toBe(input);
+    expect(hits[0].getAttribute("aria-selected")).toBe("true");
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).toHaveProperty("value", "");
+    expect(hits[0].isConnected).toBe(false);
+    await fireEvent.keyDown(input, { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("tree", { name: "仓库文件" }));
+  });
+
+  it("替换搜索词后旧命中立即失效，组字期间不搜索也不打开，过期响应连续两次后提示重试", async () => {
+    treeDirs();
+    let finish!: (value: RepositoryContentSearch) => void;
+    repositoryContentSearch.mockResolvedValueOnce(contentSearch({
+      matches: [{ path: "src/b.ts", line: 1, column: 1, text: "panel" }],
+    })).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue(contentSearch({ generation: 3 }));
+    const view = render(RepositoryFiles, { props: viewProps() as never });
+    await (view.component as FilesHost).focusSearch("content");
+    const field = screen.getByRole("textbox", { name: "全仓库文本搜索" });
+    await fireEvent.input(field, { target: { value: "panel" } });
+    const hit = await screen.findByRole("option");
+    await fireEvent.input(field, { target: { value: "zh" }, isComposing: true });
+    await fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    expect(repositoryContentSearch).toHaveBeenCalledTimes(1);
+    await fireEvent.compositionEnd(field, { target: { value: "中文" } });
+    await fireEvent.input(field, { target: { value: "中文" } });
+    expect(hit.isConnected).toBe(false);
+    await fireEvent.keyDown(field, { key: "Enter" });
+    expect(repositoryFileContent).not.toHaveBeenCalled();
+    finish(contentSearch({ generation: 3 }));
+    expect(await screen.findByText("搜索期间工作区发生变化，请重新搜索。")).toBeTruthy();
+    expect(repositoryContentSearch).toHaveBeenCalledTimes(3);
+    expect(field.hasAttribute("aria-activedescendant")).toBe(false);
+  });
+
+  it("从目录搜索连续打开深层文件时保留原范围，关闭结果后跟随文件树", async () => {
+    treeDirs();
+    repositoryContentSearch.mockResolvedValue(contentSearch({
+      scope: "directory", scopePath: "src", matches: [
+        { path: "src/components/Button.svelte", line: 1, column: 1, text: "panel" },
+        { path: "src/a.ts", line: 3, column: 1, text: "panel" },
+      ],
+    }));
+    repositoryFileContent.mockImplementation((_repo, path) => Promise.resolve({
+      generation: 4, path, kind: "text", size: 20, offset: 0, lines: ["panel"], hasMore: false, nextOffset: 1,
+    }));
+    render(RepositoryFiles, { props: viewProps() as never });
+    await openTreeAction("全仓库搜索", /^src$/);
+    await fireEvent.click(screen.getByRole("button", { name: "当前目录" }));
+    const field = screen.getByRole("textbox", { name: "全仓库文本搜索" });
+    await fireEvent.input(field, { target: { value: "panel" } });
+    await fireEvent.click(await screen.findByRole("option", { name: /Button.svelte/ }));
+    await waitFor(() => expect(document.querySelector(".file-code .file-match")).toBeTruthy());
+    expect(repositoryContentSearch).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/范围 src/)).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "关闭搜索" }));
+    await waitFor(() => expect(repositoryContentSearch.mock.calls.at(-1)?.[2]).toEqual({ kind: "directory", path: "src/components" }));
+  });
+
+  it("路径搜索向前后翻页、返回保留位置，清空搜索和包含忽略都能直接操作", async () => {
+    treeDirs();
+    repositoryPathSearch.mockResolvedValue({
+      generation: 4, query: "app", directory: null, includeIgnored: false, scanned: 300,
+      entries: Array.from({ length: 200 }, (_, index) => entry("app-" + index)), truncated: true,
+    });
+    const view = render(RepositoryFiles, { props: viewProps() as never });
+    await (view.component as FilesHost).focusSearch("path");
+    const path = screen.getByRole("textbox", { name: "按路径打开文件" });
+    await fireEvent.input(path, { target: { value: "app" } });
+    await screen.findByRole("option", { name: "app-0" });
+    await fireEvent.keyDown(path, { key: "PageDown" });
+    expect(path.getAttribute("aria-activedescendant")).toBe("quick-path-9");
+    await fireEvent.keyDown(path, { key: "End", ctrlKey: true });
+    expect(document.getElementById(path.getAttribute("aria-activedescendant")!)?.getAttribute("aria-label")).toBe("app-199");
+    await fireEvent.click(screen.getByRole("button", { name: "全仓库文本搜索" }));
+    await fireEvent.click(screen.getByRole("button", { name: "按路径打开" }));
+    const restored = screen.getByRole("textbox", { name: "按路径打开文件" });
+    await waitFor(() => expect(restored.getAttribute("aria-activedescendant")).toBe("quick-path-199"));
+    await fireEvent.keyDown(restored, { key: "Home", metaKey: true });
+    expect(restored.getAttribute("aria-activedescendant")).toBe("quick-path-0");
+    await fireEvent.click(screen.getByRole("checkbox", { name: "包含忽略" }));
+    expect(repositoryPathSearch.mock.calls.at(-1)?.[3]).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: "清除搜索词" }));
+    expect(restored).toHaveProperty("value", "");
+    expect(document.activeElement).toBe(restored);
   });
 
   it("范围、忽略开关、截断、跳过与局部错误分别可辨", async () => {
@@ -418,6 +512,17 @@ describe("全仓库文本搜索", () => {
 });
 
 describe("四处查找各自说明范围", () => {
+  it("未选择文件时可以直接进入路径、全文查找或树筛选，焦点随操作移动", async () => {
+    treeDirs();
+    render(RepositoryFiles, { props: viewProps() as never });
+    await fireEvent.click(await screen.findByRole("button", { name: "打开路径搜索" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "按路径打开文件" })));
+    await fireEvent.click(screen.getByRole("button", { name: "打开全文搜索" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "全仓库文本搜索" })));
+    await fireEvent.click(screen.getByRole("button", { name: "聚焦文件树筛选" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "过滤文件树" })));
+  });
+
   it("目录树筛选只说路径、全仓库搜索说工作区文本，读法不混用", async () => {
     treeDirs();
     repositoryContentSearch.mockResolvedValue(contentSearch());

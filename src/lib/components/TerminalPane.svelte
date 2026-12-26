@@ -219,9 +219,19 @@
     });
   });
 
+  // 异步附着与换标签后的下一帧不得抢走标签导航、重命名或查找框的焦点。
+  function canFocusTerminal() {
+    const active = document.activeElement;
+    return !disposed && visible && focused && !active?.closest(
+      "[data-terminal-tab], .terminal-find, [role=dialog], [role=menu], .command-palette, input, textarea:not(.xterm-helper-textarea), [contenteditable=true]",
+    );
+  }
+
+  let clipboardRequest = 0;
   $effect(() => {
     const show = visible;
     const wants = focused;
+    clipboardRequest += 1;
     untrack(() => {
       if (!show) {
         cancelWebglLoad();
@@ -237,7 +247,7 @@
       scheduleWebgl();
       scheduleFit();
       if (wants) requestFrame(() => {
-        if (!disposed && visible && focused) term?.focus();
+        if (canFocusTerminal()) term?.focus();
       });
     });
   });
@@ -258,6 +268,7 @@
   }
 
   function applyAppearance() {
+    if (disposed) return;
     if (!term) return;
     term.options.theme = readTerminalTheme(cssValue);
     if (term.options.fontSize !== fontSize) {
@@ -360,7 +371,7 @@
       register(sessionId, paneApi);
       attach(snapshot);
       scheduleWebgl();
-      if (visible && focused) instance.focus();
+      if (canFocusTerminal()) instance.focus();
     })();
     return () => {
       disposed = true;
@@ -630,7 +641,7 @@
     if (!text) return false;
     try {
       await navigator.clipboard.writeText(text);
-      if (clearAfter) term?.clearSelection();
+      if (clearAfter && term?.getSelection() === text) term.clearSelection();
       notice = null;
       return true;
     } catch {
@@ -640,11 +651,19 @@
   }
 
   async function pasteClipboard() {
+    const request = ++clipboardRequest;
+    const current = () => !disposed && visible && focused && request === clipboardRequest;
     try {
       const text = await navigator.clipboard.readText();
+      if (!current()) return;
+      if (connectionLost || !attached || !running) {
+        notice = "终端未连接，剪贴板内容未发送。";
+        return;
+      }
       if (text) term?.paste(text);
       notice = null;
     } catch {
+      if (!current()) return;
       notice = `无法读取剪贴板，请改用 ${IS_MAC ? "⌘V" : "Ctrl+V"} 粘贴。`;
     }
     term?.focus();

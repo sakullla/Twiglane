@@ -1,4 +1,4 @@
-import { hasCommitSummary } from "./ui";
+import { commitBlocker } from "./ui";
 import type { IconName } from "./icons";
 import { effectiveShortcutLabel, registerShortcutCommandIds } from "./shortcut-bindings.svelte";
 import type { CommandView, RecentRepo, TaskModal, Theme } from "./types";
@@ -18,6 +18,13 @@ export type CommandGroup = "视图" | "提交" | "同步" | "任务" | "仓库" 
 
 export interface CommandState {
   hasRepo: boolean;
+  /** 未开启实验工作台时无值。总览前台的 hasRepo 为 false，单独保留可返回的仓库。 */
+  workbench?: { tabs: number; closed: number; canReturn: boolean };
+  /** 覆盖常规工作区的视图，不沿用其文件选择、写入范围或搜索目标。 */
+  surface?: "overview" | "stash" | "terminal" | "activity";
+  surfaceSearchable?: boolean;
+  refreshBlocked?: string | null;
+  remoteWriteBlocker?: string | null;
   /** 当前视图；审查工作台里有任务范围时为 task。 */
   workspaceView: CommandView;
   /**
@@ -31,6 +38,9 @@ export interface CommandState {
   } | null;
   taskModal: TaskModal | null;
   sidebarHidden: boolean;
+  /** 实验性工作台可临时收起 Git 对象栏与文件栏。 */
+  canFocusReading?: boolean;
+  focusedReading?: boolean;
   writeLocked: boolean;
   /**
    * 仅指「有写操作在飞行中」（暂存、提交、同步等），不含「正在读取仓库」与「差异续读」。
@@ -89,10 +99,8 @@ export interface CommandState {
    */
   /** otherSide：这个路径的另一侧是否也有真实改动，禁用原因据此指向用户选中的那一侧。 */
   fileStage?: { path: string | null; side: "staged" | "unstaged" | "none"; reason: string | null; otherSide?: boolean } | null;
-  /** 单文件差异里的上一处/下一处改动。null 表示当前视图不是可跳转的单文件差异。 */
+  /** 当前差异提供的上一处/下一处改动。连续阅读可在文件之间跳转。 */
   hunkNav?: { prevReason: string | null; nextReason: string | null } | null;
-  /** 改动视图正在多选：逐块跳转让位给文件之间的切换。 */
-  multiFile?: boolean;
   draft: string;
   theme: Theme;
   recentRepos: RecentRepo[];
@@ -180,17 +188,13 @@ export const switchBlocked = (state: CommandState) => state.switchingBlocked;
 /** 被拒的原因与外层一致：写操作说写入，差异续读说读取（R11 要求说清为什么）。 */
 export const switchBlockedReason = (state: CommandState) => busyReason(state);
 
-/**
- * 提交可用性与提交区按钮同源：暂存区非空且草稿非空（CommitDraft 的 ready 条件）。
- * 面板里因此不会出现「按钮是灰的、面板里却看起来能点」的分叉（R11）。
- */
-const canCommit = (state: CommandState) =>
-  hasRepo(state) && idle(state) && (state.stagedCount > 0 || state.allowEmptyCommit === true) && hasCommitSummary(state.draft);
 const commitReason = (state: CommandState) => {
   if (!state.hasRepo) return "先打开一个仓库";
   if (state.writeLocked) return busyReason(state);
-  return state.stagedCount === 0 && !state.allowEmptyCommit ? "先暂存要提交的文件" : "填写提交说明后即可提交";
+  if (state.focusedReading) return "退出专注阅读后核对提交范围";
+  return commitBlocker(state.draft, state.stagedCount, state.allowEmptyCommit, state.hasConflicts);
 };
+const canCommit = (state: CommandState) => !commitReason(state);
 
 const EXTERNAL_TOOL_REMOTE_REASON = "外部本机工具仅支持本地仓库，SSH 远端仓库不可用";
 const localToolAvailable = (state: CommandState) => hasRepo(state) && !state.isRemoteRepo;
@@ -232,12 +236,10 @@ function fileStageReason(state: CommandState, action: "stage" | "unstage"): stri
   if (side !== "unstaged") return "当前文件没有已暂存的改动";
   return otherSide ? "选中的是未暂存侧，要取消暂存请先选已暂存侧" : "当前文件没有已暂存的改动";
 }
-const HUNK_MULTI = "多选时在文件之间切换，回到单个文件后可以逐块跳转";
 const HUNK_ABSENT = "当前没有可跳转的改动块";
 
 function hunkSide(state: CommandState, side: "prev" | "next"): { ok: boolean; reason: string } {
   if (!state.hasRepo) return { ok: false, reason: "先打开一个仓库" };
-  if (state.multiFile) return { ok: false, reason: HUNK_MULTI };
   const nav = state.hunkNav;
   if (!nav) return { ok: false, reason: HUNK_ABSENT };
   const reason = side === "prev" ? nav.prevReason : nav.nextReason;
@@ -380,7 +382,8 @@ const VIEW_COMMANDS: CommandSpec[] = [
     group: "视图",
     title: "聚焦搜索",
     hint: "把焦点放到当前视图的搜索框",
-    available: () => true,
+    available: (state) => state.surfaceSearchable !== false,
+    reason: () => "当前页面没有可搜索的列表",
   },
   {
     /** 路径快速打开与全文搜索是两个入口：一个只查路径，一个查工作区文本。 */
@@ -639,7 +642,8 @@ const TASK_COMMANDS: CommandSpec[] = [
     id: "branch.worktree",
     group: "任务",
     title: "新建工作区",
-    hint: "在新目录里检出新分支，当前工作区不动",
+    hint: "在新目录检出新分支、已有分支或游离提交",
+    keywords: "worktree 工作树 附属目录 已有分支 游离 HEAD",
     // SSH 远端仓库同样可用：由远端组件在远端主机上创建（旧组件提示更新）。
     available: hasRepo,
     reason: hasRepoReason,
@@ -665,6 +669,13 @@ const TASK_COMMANDS: CommandSpec[] = [
     group: "任务",
     title: "设置",
     hint: "外观、快捷键、Git 配置与外部工具",
+    available: () => true,
+  },
+  {
+    id: "task.workbench",
+    group: "任务",
+    title: "多仓工作台设置…",
+    hint: "查看实验性工作台，切换经典单仓与多仓布局",
     available: () => true,
   },
   {
@@ -803,6 +814,33 @@ const REPO_COMMANDS: CommandSpec[] = [
     reason: hasRepoReason,
   },
   {
+    id: "workbench.overview",
+    group: "仓库",
+    title: "切换仓库总览",
+    hint: "在多仓总览和上次打开的仓库之间切换",
+    keywords: "overview workspace workbench 多仓 工作台 总览 返回仓库",
+    available: (state) => !!state.workbench && !switchBlocked(state),
+    reason: (state) => !state.workbench ? "请先开启多仓工作台" : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.tabs",
+    group: "仓库",
+    title: "查找已打开的仓库标签…",
+    hint: "输入名称、路径、分支或状态切换仓库",
+    keywords: "workspace tabs 多仓 工作台 查看标签列表 搜索已打开标签",
+    available: (state) => (state.workbench?.tabs ?? 0) > 1 && !switchBlocked(state),
+    reason: (state) => !state.workbench ? "请先开启多仓工作台" : state.workbench.tabs < 2 ? "打开多个仓库后可筛选标签" : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.reopen",
+    group: "仓库",
+    title: "恢复最近关闭的仓库标签",
+    hint: "重新打开上次关闭的仓库，失败时可再次尝试",
+    keywords: "tabs reopen closed 多仓 工作台 撤销关闭 恢复仓库标签",
+    available: (state) => !!state.workbench?.closed && !switchBlocked(state),
+    reason: (state) => !state.workbench ? "请先开启多仓工作台" : !state.workbench.closed ? "没有最近关闭的标签" : switchBlockedReason(state),
+  },
+  {
     id: "project.manage",
     group: "仓库",
     title: "业务项目",
@@ -859,15 +897,24 @@ const SHELL_COMMANDS: CommandSpec[] = [
     group: "界面",
     title: "刷新工作区",
     hint: "重新读取状态与当前差异",
-    available: (state) => hasRepo(state) && idle(state),
-    reason: repoBusyReason,
+    available: (state) => (hasRepo(state) || state.surface === "overview") && idle(state) && !state.refreshBlocked,
+    reason: (state) => state.refreshBlocked || (state.surface === "overview" ? busyReason(state) : repoBusyReason(state)),
   },
   {
     id: "rail.toggle",
     group: "界面",
     title: "隐藏/显示侧栏",
     hint: "隐藏左栏让主内容铺满，再次执行恢复原宽度",
-    available: () => true,
+    available: hasRepo,
+    reason: (state) => state.surface === "overview" ? "返回仓库后可调整 Git 侧栏" : "先打开一个仓库",
+  },
+  {
+    id: "view.focus",
+    group: "界面",
+    title: "切换专注阅读",
+    hint: "临时收起 Git 侧栏与文件列表，按 Esc 恢复",
+    available: (state) => !!state.canFocusReading && hasRepo(state) && !state.surface,
+    reason: () => "请先在实验性工作台中打开改动或文件",
   },
   {
     id: "palette.open",
@@ -968,7 +1015,7 @@ export function repoSwitchCommands(state: CommandState): CommandSpec[] {
   for (const repo of repos) nameCount.set(repo.name, (nameCount.get(repo.name) ?? 0) + 1);
   return repos.map((repo) => {
     const isCurrent = state.currentRepoPath === repo.path;
-    const parts = [isCurrent ? "当前仓库 · 重新读取" : "", (nameCount.get(repo.name) ?? 0) > 1 ? repo.path : ""].filter(Boolean);
+    const parts = [isCurrent ? (state.surface === "overview" ? "返回已打开的仓库" : "当前仓库 · 重新读取") : "", (nameCount.get(repo.name) ?? 0) > 1 ? repo.path : ""].filter(Boolean);
     return {
       id: `${REPO_SWITCH_PREFIX}${repo.path}`,
       group: "仓库" as const,
@@ -1004,12 +1051,44 @@ export function commandById(id: string): CommandSpec | undefined {
   return BY_ID.get(id);
 }
 
+/** 会直接写入或切换工作区的命令，弹层、远端状态与命令面板共用同一集合。 */
+const DIRECT_WRITES = new Set([
+  "commit.local", "commit.push", "stage.all", "unstage.all", "stage.file", "unstage.file",
+  "sync.fetch", "sync.pull", "sync.push", "branch.previous",
+]);
+
+export function writesDirectly(id: string): boolean {
+  return DIRECT_WRITES.has(id);
+}
+
+function contextReason(id: string, state: CommandState): string | null {
+  if (state.surface === "terminal" || state.surface === "activity") {
+    if (writesDirectly(id) || id.startsWith("commit.") || id.startsWith("file.") ||
+        id.startsWith("diff.") || id.startsWith("review.") || id === "task.scope" || id === "view.focus") {
+      return state.surface === "terminal" ? "请先还原终端面板，核对工作区后再操作" : "请先还原活动日志面板，核对工作区后再操作";
+    }
+    if (id === "view.find" && state.surfaceSearchable === false) return "还没有可查找的终端";
+  }
+  if (state.surface === "stash") {
+    if (id.startsWith("stage.") || id.startsWith("unstage.") || id.startsWith("commit.") || id === "task.scope") {
+      return "先回到改动视图核对提交范围";
+    }
+    if (id.startsWith("review.") || id === "file.blame" || id === "file.reveal" || id === "file.back" || id === "file.forward") {
+      return "先关闭储藏预览";
+    }
+  }
+  if (state.hasRepo && state.remoteWriteBlocker && writesDirectly(id)) return state.remoteWriteBlocker;
+  return null;
+}
+
 export function commandAvailable(command: CommandSpec, state: CommandState): boolean {
-  return command.available(state);
+  return !contextReason(command.id, state) && command.available(state);
 }
 
 export function commandReason(command: CommandSpec, state: CommandState): string {
-  if (commandAvailable(command, state)) return "";
+  const reason = contextReason(command.id, state);
+  if (reason) return reason;
+  if (command.available(state)) return "";
   return command.reason?.(state) ?? "当前不可用";
 }
 
@@ -1065,6 +1144,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "branch.worktree": "worktree add 新工作区 创建工作区 并行开发 新目录",
   "task.branch": "branch tag 管理分支 删除分支 重命名分支 管理标签 新建标签",
   "task.remote": "remote origin url 远端 远程地址",
+  "task.workbench": "workbench experimental 已打开的仓库 标签栏 侧栏 总览 经典 架构",
   "task.settings": "settings preferences 偏好 首选项 配置 应用更新",
   "task.reset": "reset soft mixed hard 重置 回退 提交",
   "task.patch": "patch diff export apply format-patch 补丁 导出 应用",
@@ -1090,6 +1170,7 @@ const PALETTE_ALIASES: Record<string, string> = {
   "theme.system": "theme system auto 主题 自动",
   "view.refresh": "refresh reload 重新读取",
   "rail.toggle": "sidebar 侧边栏 左栏",
+  "view.focus": "focus reading maximize 专注阅读 展开正文 恢复布局",
   "palette.open": "command palette",
   "dialog.shortcuts": "shortcuts keybindings hotkeys keys 键盘 快捷方式 帮助 ?",
   "dialog.dependencies": "dependencies environment git 环境 诊断",
@@ -1113,6 +1194,10 @@ export interface PaletteItem {
 
 /** Navigation and inspection are safe defaults even when Enter follows immediately. */
 export function suggestedCommands(state: CommandState): string[] {
+  if (state.surface === "overview") return ["view.find", "view.refresh", "project.manage", "repo.add"];
+  if (state.surface === "terminal") return ["view.find", "terminal.new", "terminal.toggle", "view.changes"];
+  if (state.surface === "activity") return ["view.find", "activityLog.toggle", "view.changes"];
+  if (state.surface === "stash") return ["view.find", "file.next", "diff.hunk.next", "view.changes"];
   if (!state.hasRepo) return ["repo.add", "repo.clone", "repo.openRemote"];
   if (state.blame?.open) return ["file.back", "file.blame"];
   const actions: string[] = [];
@@ -1132,16 +1217,19 @@ export function suggestedCommands(state: CommandState): string[] {
 }
 
 export function paletteItems(state: CommandState): PaletteItem[] {
-  return allCommands(state).map((command) => {
+  return allCommands(state).filter((item) => state.workbench || !item.id.startsWith("workbench.")).map((command) => {
     const enabled = commandAvailable(command, state);
+    const refreshOverview = state.surface === "overview" && command.id === "view.refresh";
+    const returnFromOverview = state.surface === "overview" && command.id === "workbench.overview";
     return {
       id: command.id,
       group: command.group,
-      title: command.title,
+      title: refreshOverview ? "刷新本机仓库" : returnFromOverview
+        ? state.workbench?.canReturn ? "返回当前仓库" : "返回起始页" : command.title,
       shortcut: effectiveShortcutLabel(command.id),
       keywords: command.keywords ?? PALETTE_ALIASES[command.id],
       detail: command.detail,
-      hint: command.id.startsWith(REPO_SWITCH_PREFIX) ? undefined : command.hint,
+      hint: refreshOverview ? "重新核对总览里的本机工作区" : command.id.startsWith(REPO_SWITCH_PREFIX) ? undefined : command.hint,
       enabled,
       reason: enabled ? undefined : commandReason(command, state),
     };

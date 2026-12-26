@@ -37,7 +37,8 @@
 </script>
 
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, tick, type Snippet } from "svelte";
+  import { isolateDialog } from "../dialog-background";
   import Icon from "./Icon.svelte";
   import type { IconName } from "../icons";
 
@@ -69,6 +70,8 @@
      * 不传时仍按原语义退回 onMount 抓到的元素。
      */
     returnFocus?: HTMLElement | null;
+    /** 有未保存表单时先询问，取消后仍由当前对话框持有焦点与背景。 */
+    beforeClose?: () => boolean | Promise<boolean>;
     onClose: () => void;
     children: Snippet;
     footer?: Snippet;
@@ -89,6 +92,7 @@
     locked = false,
     lockedAction = "写入",
     returnFocus = null,
+    beforeClose,
     onClose,
     children,
     footer,
@@ -110,89 +114,54 @@
   let previous: HTMLElement | null = null;
   let releaseBackground: (() => void) | null = null;
 
-  interface BackgroundRecord {
-    el: HTMLElement;
-    inert: string | null;
-    hidden: string | null;
-  }
-
-  /**
-   * 固定定位的覆盖层（toast 等）画在 modal 之上，禁用它们会让可见提示变得不可点、也不可读，
-   * 因此不参与 inert。其他 modal 的背板仍是背景，要继续被禁用。
-   */
-  function staysInteractive(el: HTMLElement): boolean {
-    if (el.hasAttribute("data-modal-backdrop")) return false;
-    return window.getComputedStyle(el).position === "fixed";
-  }
-
-  /** 把 modal 以外的所有兄弟节点标为 inert，关闭时原样还原。 */
-  function inertBackground(host: HTMLElement): () => void {
-    const records: BackgroundRecord[] = [];
-    let node: HTMLElement | null = host;
-    while (node && node !== document.body) {
-      const parent: HTMLElement | null = node.parentElement;
-      if (!parent) break;
-      for (const sibling of Array.from(parent.children)) {
-        if (sibling === node || !(sibling instanceof HTMLElement) || staysInteractive(sibling)) continue;
-        records.push({
-          el: sibling,
-          inert: sibling.getAttribute("inert"),
-          hidden: sibling.getAttribute("aria-hidden"),
-        });
-        sibling.setAttribute("inert", "");
-        sibling.setAttribute("aria-hidden", "true");
-      }
-      node = parent;
-    }
-    return () => {
-      for (const record of records) {
-        if (record.inert === null) record.el.removeAttribute("inert");
-        else record.el.setAttribute("inert", record.inert);
-        if (record.hidden === null) record.el.removeAttribute("aria-hidden");
-        else record.el.setAttribute("aria-hidden", record.hidden);
-      }
-      records.length = 0;
-    };
-  }
+  let closing = false;
 
   function dropBackground(): void {
     releaseBackground?.();
     releaseBackground = null;
   }
 
-  /** 关闭 modal：先解除背景 inert，再交回触发元素的焦点，最后通知宿主收槽位。 */
-  function close(): void {
-    if (locked) return;
+  async function close(): Promise<void> {
+    if (locked || closing) return;
+    if (beforeClose) {
+      closing = true;
+      try {
+        if (!(await beforeClose())) return;
+        await tick();
+        if (locked || !card?.isConnected || topModalLayer() !== layer) return;
+      } finally {
+        closing = false;
+      }
+    }
     const target = previous;
     dropBackground();
     onClose();
-    if (target?.isConnected) target.focus();
+    if (target?.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true });
   }
 
   onMount(() => {
     // 调用方显式指定且仍在文档里时以它为准；否则退回打开瞬间的 activeElement。
     const explicit = returnFocus instanceof HTMLElement && returnFocus.isConnected ? returnFocus : null;
     previous = explicit ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    if (backdrop && topModalLayer() === layer) releaseBackground = inertBackground(backdrop);
     const body = card?.querySelector<HTMLElement>(".modal-body");
-    const first =
-      body?.querySelector<HTMLElement>("[data-autofocus]") ??
-      body?.querySelector<HTMLElement>(FOCUSABLE);
-    (first ?? card)?.focus();
+    const first = (selector: string) => [...(body?.querySelectorAll<HTMLElement>(selector) ?? [])]
+      .find((element) => !element.closest("[hidden], [inert]") && !element.matches(":disabled"));
+    (first("[data-autofocus]") ?? first(FOCUSABLE) ?? card)?.focus();
+    if (backdrop && topModalLayer() === layer) releaseBackground = isolateDialog(backdrop);
     // 监听挂在 document：按钮在途被禁用后焦点会落到 body，绑在背板上的键盘处理就收不到按键了。
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
       dropBackground();
       releaseModalLayer(layer);
-      if (previous?.isConnected) previous.focus();
+      if (previous?.isConnected && !previous.closest("[inert]")) previous.focus({ preventScroll: true });
       previous = null;
     };
   });
 
   function focusableItems(): HTMLElement[] {
     if (!card) return [];
-    return [...card.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => item.offsetParent !== null);
+    return [...card.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => item.tabIndex >= 0 && item.offsetParent !== null && !item.closest("[hidden], [inert]"));
   }
 
   /**
@@ -200,11 +169,11 @@
    * 它们要么 stopPropagation，要么 preventDefault，所以这里先看 defaultPrevented。
    */
   function onKey(event: KeyboardEvent) {
-    if (topModalLayer() !== layer || event.defaultPrevented || event.isComposing) return;
+    if (topModalLayer() !== layer || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      close();
+      if (!event.repeat) void close();
       return;
     }
     if (event.key !== "Tab" || !card) return;
@@ -216,7 +185,11 @@
       ((event.shiftKey ? items[items.length - 1] : items[0]) ?? card).focus();
       return;
     }
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      event.preventDefault();
+      card.focus();
+      return;
+    }
     const first = items[0];
     const last = items[items.length - 1];
     if (event.shiftKey && active === first) {
@@ -229,7 +202,9 @@
   }
 
   function onBackdrop(event: MouseEvent) {
-    if (event.target === event.currentTarget) close();
+    if (event.target !== event.currentTarget) return;
+    event.preventDefault();
+    void close();
   }
 </script>
 

@@ -21,18 +21,26 @@
     nextId: () => number;
     busy: boolean;
     current: boolean;
+    /** 列表存在批量勾选时弱化详情里的主按钮，避免与底部批量操作按钮争抢视觉焦点。 */
+    demotePrimary?: boolean;
     onClose: () => void;
     onOpen: () => void;
     onRefresh: () => void;
     onManage: () => void;
     onFetch: () => void;
     onFastForward: () => void;
+    onReveal?: (row: ProjectLocation) => void;
+    onOpenTerminal?: (row: ProjectLocation) => void;
+    onCopyPath?: (row: ProjectLocation) => void;
+    onOpenFile?: (row: ProjectLocation, filePath: string) => void;
   }
 
   let {
     row, status: inputStatus, error, nextId, busy, current,
+    demotePrimary = false,
     blockedReason, unverified = false, onAcknowledge,
     onClose, onOpen, onRefresh, onManage, onFetch, onFastForward,
+    onReveal, onOpenTerminal, onCopyPath, onOpenFile,
   }: Props = $props();
 
   const busyReason = $derived(busy ? "当前操作尚未完成，请稍候。" : undefined);
@@ -59,6 +67,13 @@
   let copyRequest = 0;
 
   async function copyPath() {
+    if (onCopyPath) {
+      onCopyPath(row);
+      copied = "已复制路径";
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => copied = "", 2200);
+      return;
+    }
     const serial = ++copyRequest;
     const original = row;
     let message: string;
@@ -166,21 +181,42 @@
     <div class="body">
       <div class="path">
         <p class="mono">{@render pathText(row.displayPath)}</p>
-        <button type="button" class="icon-btn sm" title="复制路径" aria-label="复制仓库路径" onclick={() => void copyPath()}>
-          <Icon name={copied === "已复制路径" ? "check" : "copy"} size={13} />
+      </div>
+      <div class="quick-actions" role="toolbar" aria-label="仓库快捷操作" data-inspector-quick-actions>
+        <button type="button" class="btn btn-ghost btn-xs quick-btn" title="复制路径" aria-label="复制仓库路径" onclick={() => void copyPath()}>
+          <Icon name={copied === "已复制路径" ? "check" : "copy"} size={12} />
+          <span>{copied === "已复制路径" ? "已复制" : "复制路径"}</span>
         </button>
+        {#if onReveal && available && !remote}
+          <button type="button" class="btn btn-ghost btn-xs quick-btn" disabled={busy} title={busyReason ?? "在系统文件管理器中显示"} aria-label="在文件管理器中显示" onclick={() => onReveal?.(row)}>
+            <Icon name="folder-open" size={12} />
+            <span>目录</span>
+          </button>
+        {/if}
+        {#if onOpenTerminal && available}
+          <button type="button" class="btn btn-ghost btn-xs quick-btn" disabled={busy} title={busyReason ?? "在终端中打开"} aria-label="在终端中打开" onclick={() => onOpenTerminal?.(row)}>
+            <Icon name="terminal" size={12} />
+            <span>终端</span>
+          </button>
+        {/if}
+        {#if available && (ready || error)}
+          <button type="button" class="btn btn-ghost btn-xs quick-btn" disabled={busy} title={busyReason ?? (error ? "重试读取仓库状态" : "刷新仓库状态")} aria-label={error ? "重试读取" : "刷新仓库状态"} onclick={onRefresh}>
+            <Icon name="refresh" size={12} />
+            <span>{error ? "重试" : "刷新"}</span>
+          </button>
+        {/if}
       </div>
       {#if copied}<p class="copy-result" role="status">{copied}</p>{/if}
       {#if unverified}
         <p class="notice" role="status"><Icon name="alert" size={14} />上次写入结果不明，请打开仓库核对。确认后才能再次加入批量操作。</p>
         {#if onAcknowledge && available}
-          <button type="button" class="btn btn-secondary btn-block acknowledge" disabled={busy} title={busyReason} onclick={onAcknowledge}>
+          <button type="button" class="btn btn-secondary btn-sm btn-block acknowledge" disabled={busy} title={busyReason} onclick={onAcknowledge}>
             <Icon name="check" size={14} />已在单仓核对，重新读取{remote ? " SSH" : ""}
           </button>
         {/if}
       {/if}
       {#if available && (!remote || ready || current || unverified)}
-        <button type="button" class="btn btn-primary btn-block" disabled={busy} title={busyReason} onclick={onOpen}>
+        <button type="button" class="btn {demotePrimary ? 'btn-secondary' : 'btn-primary'} btn-sm btn-block open-repo-cta" disabled={busy} title={busyReason} onclick={onOpen}>
           {current ? "返回当前仓库" : conflict ? "打开仓库处理冲突" : "打开仓库"}
           <Icon name="arrow-right" size={14} />
         </button>
@@ -261,10 +297,26 @@
             <h4>{detail.kind === "files" ? "工作区改动" : "待拉取提交"} · {detail.total}</h4>
             {#if detail.kind === "files"}
               {#each detail.items as file}
-                <div class="line">
-                  <strong class:danger={file.unmerged}>{fileLabel(file)}</strong>
-                  {@render pathText(file.path)}
-                </div>
+                {#if onOpenFile}
+                  <button
+                    type="button"
+                    class="line file-link"
+                    data-inspector-file={file.path}
+                    aria-label={`${fileLabel(file)} ${file.path}`}
+                    disabled={busy}
+                    title={busyReason ?? `打开 ${row.name} 并定位到 ${file.path}`}
+                    onclick={() => onOpenFile?.(row, file.path)}
+                  >
+                    <strong class:danger={file.unmerged}>{fileLabel(file)}</strong>
+                    <span class="file-link-path">{@render pathText(file.path)}</span>
+                    <span class="file-link-arrow" aria-hidden="true"><Icon name="arrow-right" size={12} /></span>
+                  </button>
+                {:else}
+                  <div class="line">
+                    <strong class:danger={file.unmerged}>{fileLabel(file)}</strong>
+                    {@render pathText(file.path)}
+                  </div>
+                {/if}
               {/each}
             {:else}
               {#each detail.items as commit}
@@ -316,18 +368,71 @@
   h4 { font-size: var(--text-base); }
   p { color: var(--fg-subtle); }
   .body { overflow: auto; padding: 0 var(--space-16) var(--space-16); }
-  .path { display: flex; align-items: flex-start; gap: var(--space-4); margin-bottom: var(--space-10); }
-  .path p { flex: 1; min-width: 0; user-select: text; white-space: pre-wrap; padding-top: var(--space-4); }
+  .path { display: flex; align-items: flex-start; gap: var(--space-4); margin-bottom: var(--space-6); }
+  .path p { flex: 1; min-width: 0; user-select: text; white-space: pre-wrap; padding-top: var(--space-2); font-size: var(--text-xs); }
+  .quick-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    margin-bottom: var(--space-10);
+  }
+  .quick-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    height: var(--control-h-24);
+    padding: 0 var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    border: 1px solid var(--field-border);
+    background: var(--surface);
+    border-radius: var(--radius-sm);
+  }
+  .quick-btn:hover:not(:disabled) {
+    border-color: var(--control-border-hover);
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .quick-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
   .copy-result, .acknowledge { margin-bottom: var(--space-8); }
-  .copy-result { color: var(--accent-text); }
+  .copy-result { color: var(--accent-text); font-size: var(--text-xs); }
   .body, header { overscroll-behavior: contain; }
   .line bdi { user-select: text; text-wrap: pretty; }
+  .file-link {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    padding: var(--space-4) var(--space-6);
+    margin-inline: calc(var(--space-6) * -1);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .file-link:hover:not(:disabled) { background: var(--hover); }
+  .file-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .file-link:disabled { cursor: not-allowed; opacity: var(--opacity-disabled); }
+  .file-link-path { flex: 1 1 auto; min-width: 0; }
+  .file-link-arrow {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    color: var(--accent-text);
+    opacity: 0;
+    transition: opacity var(--duration-fast) var(--ease);
+  }
+  .file-link:hover:not(:disabled) .file-link-arrow,
+  .file-link:focus-visible .file-link-arrow { opacity: 1; }
   section {
     display: grid;
     gap: var(--space-10);
     border-top: 1px solid var(--border);
     margin-top: var(--space-16);
     padding-top: var(--space-16);
+    font-variant-numeric: tabular-nums;
   }
   .pair { justify-content: space-between; flex-wrap: wrap; }
   strong { gap: var(--space-4); font-weight: var(--weight-semibold); white-space: nowrap; flex: none; }

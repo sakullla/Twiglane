@@ -19,7 +19,15 @@ export type CommandGroup = "视图" | "提交" | "同步" | "任务" | "仓库" 
 export interface CommandState {
   hasRepo: boolean;
   /** 未开启实验工作台时无值。总览前台的 hasRepo 为 false，单独保留可返回的仓库。 */
-  workbench?: { tabs: number; closed: number; canReturn: boolean };
+  workbench?: {
+    tabs: number;
+    closed: number;
+    canReturn: boolean;
+    /** 当前激活仓库标签是否已固定（总览态或无活动仓库时省略）。 */
+    activeTabPinned?: boolean;
+    /** 当前可直接关闭的干净未固定标签数。 */
+    cleanTabs?: number;
+  };
   /** 覆盖常规工作区的视图，不沿用其文件选择、写入范围或搜索目标。 */
   surface?: "overview" | "stash" | "terminal" | "activity";
   surfaceSearchable?: boolean;
@@ -841,6 +849,76 @@ const REPO_COMMANDS: CommandSpec[] = [
     reason: (state) => !state.workbench ? "请先开启多仓工作台" : !state.workbench.closed ? "没有最近关闭的标签" : switchBlockedReason(state),
   },
   {
+    id: "workbench.closeTab",
+    group: "仓库",
+    title: "关闭当前仓库标签",
+    hint: "关闭当前激活的仓库标签，不会删除本地目录",
+    keywords: "close tab workbench 多仓 工作台 关闭标签 关闭当前标签",
+    available: (state) => !!state.workbench && state.hasRepo && state.workbench.tabs > 0 && !switchBlocked(state),
+    reason: (state) =>
+      !state.workbench
+        ? "请先开启多仓工作台"
+        : !state.hasRepo || state.workbench.tabs === 0
+          ? "当前没有可关闭的仓库标签"
+          : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.nextTab",
+    group: "仓库",
+    title: "下一个仓库标签",
+    hint: "切换到标签栏中的下一个已打开仓库",
+    keywords: "next tab workbench 多仓 工作台 下一个标签 切换标签",
+    available: (state) => (state.workbench?.tabs ?? 0) > 1 && !switchBlocked(state),
+    reason: (state) =>
+      !state.workbench
+        ? "请先开启多仓工作台"
+        : state.workbench.tabs < 2
+          ? "打开多个仓库后可切换标签"
+          : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.prevTab",
+    group: "仓库",
+    title: "上一个仓库标签",
+    hint: "切换到标签栏中的上一个已打开仓库",
+    keywords: "prev previous tab workbench 多仓 工作台 上一个标签 切换标签",
+    available: (state) => (state.workbench?.tabs ?? 0) > 1 && !switchBlocked(state),
+    reason: (state) =>
+      !state.workbench
+        ? "请先开启多仓工作台"
+        : state.workbench.tabs < 2
+          ? "打开多个仓库后可切换标签"
+          : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.pinTab",
+    group: "仓库",
+    title: "固定/取消固定当前标签",
+    hint: "固定当前仓库标签到左侧分组，避免被批量关闭",
+    keywords: "pin unpin tab workbench 多仓 工作台 固定标签 取消固定",
+    available: (state) => !!state.workbench && state.hasRepo && state.workbench.tabs > 0 && !switchBlocked(state),
+    reason: (state) =>
+      !state.workbench
+        ? "请先开启多仓工作台"
+        : !state.hasRepo || state.workbench.tabs === 0
+          ? "当前没有可固定的仓库标签"
+          : switchBlockedReason(state),
+  },
+  {
+    id: "workbench.closeCleanTabs",
+    group: "仓库",
+    title: "关闭所有干净标签",
+    hint: "关闭所有已核对且干净、无草稿和终端的未固定标签",
+    keywords: "close clean tabs workbench 多仓 工作台 清理标签 关闭干净标签",
+    available: (state) => !!state.workbench && (state.workbench.cleanTabs ?? state.workbench.tabs) > 0 && !switchBlocked(state),
+    reason: (state) =>
+      !state.workbench
+        ? "请先开启多仓工作台"
+        : (state.workbench.cleanTabs ?? state.workbench.tabs) <= 0
+          ? "没有可关闭的干净标签"
+          : switchBlockedReason(state),
+  },
+  {
     id: "project.manage",
     group: "仓库",
     title: "业务项目",
@@ -1221,11 +1299,14 @@ export function paletteItems(state: CommandState): PaletteItem[] {
     const enabled = commandAvailable(command, state);
     const refreshOverview = state.surface === "overview" && command.id === "view.refresh";
     const returnFromOverview = state.surface === "overview" && command.id === "workbench.overview";
+    const pinTitle = command.id === "workbench.pinTab" && state.workbench?.activeTabPinned !== undefined
+      ? (state.workbench.activeTabPinned ? "取消固定当前标签" : "固定当前标签")
+      : null;
     return {
       id: command.id,
       group: command.group,
       title: refreshOverview ? "刷新本机仓库" : returnFromOverview
-        ? state.workbench?.canReturn ? "返回当前仓库" : "返回起始页" : command.title,
+        ? state.workbench?.canReturn ? "返回当前仓库" : "返回起始页" : (pinTitle ?? command.title),
       shortcut: effectiveShortcutLabel(command.id),
       keywords: command.keywords ?? PALETTE_ALIASES[command.id],
       detail: command.detail,

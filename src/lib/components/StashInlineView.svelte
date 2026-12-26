@@ -21,6 +21,7 @@
   import ConfirmDialog, { type ConfirmNote } from "./ConfirmDialog.svelte";
   import ContextMenu, { isContextKey, pointFor, type ContextMenuEntry, type ContextMenuRequest } from "./ContextMenu.svelte";
   import DiffView from "./DiffView.svelte";
+  import EmptyState from "./EmptyState.svelte";
   import type { HunkNavReport } from "../diff";
   import Icon from "./Icon.svelte";
   import LineCounts from "./LineCounts.svelte";
@@ -817,31 +818,25 @@
   {/if}
 
   {#if detailLoading && !detail}
-    <div class="stash-inline-state" role="status">
-      <span class="spinner" aria-hidden="true"></span>
-      <span>正在读取储藏文件清单…</span>
-    </div>
+    <EmptyState kind="loading" title="正在读取储藏文件清单…" />
   {:else if detailError}
-    <div class="stash-inline-state">
-      <div class="callout error" role="alert">
-        <Icon name="alert-circle" size={15} />
-        <span>{detailError}</span>
-      </div>
-      <button
-        type="button"
-        class="btn btn-secondary btn-sm"
-        disabled={disabled}
-        title={disabled ? BUSY_REASON : "重新读取储藏详情"}
-        onclick={refreshDetail}
-      >
-        <Icon name="refresh" size={13} />重新读取
-      </button>
-    </div>
+    <EmptyState
+      kind="error"
+      title="无法读取储藏详情"
+      description={detailError}
+      secondaryAction={{
+        label: "重新读取",
+        icon: "refresh",
+        disabledReason: disabled ? BUSY_REASON : null,
+        run: refreshDetail,
+      }}
+    />
   {:else if !detail || detail.files.length === 0}
-    <div class="stash-inline-state">
-      <Icon name="archive" size={20} />
-      <span>这条储藏记录不包含可预览的文件改动。</span>
-    </div>
+    <EmptyState
+      icon="archive"
+      title="暂无文件改动"
+      description="这条储藏记录不包含可预览的文件改动。"
+    />
   {:else}
     <div class="stash-inline-body" data-stash-inline-body>
       <aside class="stash-inline-files" aria-label="储藏包含的文件" data-stash-inline-files>
@@ -874,12 +869,13 @@
         </div>
 
         {#if filteredFiles.length === 0}
-          <div class="stash-inline-files-empty">
-            <span>没有匹配的文件</span>
-            <button type="button" class="btn btn-ghost btn-sm" onclick={clearFileSearch}>
-              清除筛选
-            </button>
-          </div>
+          <EmptyState
+            compact
+            announce
+            icon="search"
+            title="没有匹配的文件"
+            secondaryAction={fileQuery ? { label: "清除筛选", icon: "x", run: clearFileSearch } : null}
+          />
         {:else}
           <div class="stash-inline-file-list" bind:this={fileList} role="list" data-stash-inline-file-list>
             {#each filteredFiles as file, index (`${file.untracked ? "u" : "t"}:${file.path}`)}
@@ -1200,6 +1196,11 @@
     flex-wrap: wrap;
     flex: none;
   }
+  .stash-inline-actions :is(.btn, .icon-btn):focus-visible,
+  .stash-file-action .btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
 
   .stash-inline-banner {
     padding: var(--space-8) var(--space-16) 0;
@@ -1208,19 +1209,6 @@
   .stash-inline-banner-text {
     flex: 1 1 auto;
     min-width: 0;
-  }
-
-  .stash-inline-state {
-    flex: 1 1 auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-12);
-    padding: var(--space-24);
-    color: var(--fg-muted);
-    font-size: var(--text-sm);
-    text-align: center;
   }
 
   .stash-inline-body {
@@ -1244,16 +1232,6 @@
     padding: var(--space-8);
     border-bottom: 1px solid var(--border);
     flex: none;
-  }
-
-  .stash-inline-files-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--space-8);
-    padding: var(--space-20) var(--space-12);
-    color: var(--fg-subtle);
-    font-size: var(--text-xs);
   }
 
   .stash-inline-file-list {

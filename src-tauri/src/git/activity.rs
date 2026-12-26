@@ -17,6 +17,67 @@ use crate::redact::{redact_arg, redact_excerpt};
 pub const MAX_ACTIVITY_ENTRIES_PER_REPO: usize = 200;
 /// 单条活动日志 stdout / stderr 摘要字节上限（2 KiB）。
 pub const MAX_ACTIVITY_EXCERPT_BYTES: usize = 2 * 1024;
+/// 内存态活动日志最多同时保留的仓库数量；超出时按 LRU 淘汰最久未使用的仓库。
+pub const MAX_ACTIVITY_REPOS: usize = 24;
+
+#[derive(Default)]
+struct ActivityRepos {
+    entries: HashMap<String, VecDeque<GitActivityEntry>>,
+    /// 按最近使用顺序排列的仓库键：队头最旧，队尾最新。
+    order: VecDeque<String>,
+}
+
+impl ActivityRepos {
+    fn touch(&mut self, repo_key: &str) {
+        if self.order.back().map(String::as_str) == Some(repo_key) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|key| key == repo_key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(repo_key.to_string());
+    }
+
+    fn record(&mut self, repo_key: &str, entry: GitActivityEntry, max_repos: usize) {
+        if max_repos == 0 {
+            return;
+        }
+        if !self.entries.contains_key(repo_key) {
+            while self.entries.len() >= max_repos {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&evicted);
+            }
+        }
+        self.touch(repo_key);
+        let queue = self
+            .entries
+            .entry(repo_key.to_string())
+            .or_insert_with(|| VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES_PER_REPO.min(32)));
+        while queue.len() >= MAX_ACTIVITY_ENTRIES_PER_REPO {
+            queue.pop_front();
+        }
+        queue.push_back(entry);
+    }
+
+    fn list(&mut self, repo_key: &str) -> Vec<GitActivityEntry> {
+        let entries = match self.entries.get(repo_key) {
+            Some(queue) => queue.iter().rev().cloned().collect(),
+            None => return Vec::new(),
+        };
+        self.touch(repo_key);
+        entries
+    }
+
+    fn remove(&mut self, repo_key: &str) -> bool {
+        let existed = self.entries.remove(repo_key).is_some();
+        if let Some(pos) = self.order.iter().position(|key| key == repo_key) {
+            self.order.remove(pos);
+        }
+        existed
+    }
+}
 
 fn default_source() -> GitActivitySource {
     #[cfg(feature = "agent")]
@@ -35,7 +96,8 @@ fn default_source() -> GitActivitySource {
 pub struct ActivityLogStore {
     next_id: AtomicU64,
     source: GitActivitySource,
-    repos: StdMutex<HashMap<String, VecDeque<GitActivityEntry>>>,
+    max_repos: usize,
+    repos: StdMutex<ActivityRepos>,
 }
 
 impl Default for ActivityLogStore {
@@ -50,10 +112,15 @@ impl ActivityLogStore {
     }
 
     pub fn with_source(source: GitActivitySource) -> Self {
+        Self::with_source_and_cap(source, MAX_ACTIVITY_REPOS)
+    }
+
+    pub fn with_source_and_cap(source: GitActivitySource, max_repos: usize) -> Self {
         Self {
             next_id: AtomicU64::new(1),
             source,
-            repos: StdMutex::new(HashMap::new()),
+            max_repos: max_repos.max(1),
+            repos: StdMutex::new(ActivityRepos::default()),
         }
     }
 
@@ -171,36 +238,43 @@ impl ActivityLogStore {
             .repos
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let queue = repos
-            .entry(repo_key.to_string())
-            .or_insert_with(|| VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES_PER_REPO.min(32)));
-        while queue.len() >= MAX_ACTIVITY_ENTRIES_PER_REPO {
-            queue.pop_front();
-        }
-        queue.push_back(entry);
+        repos.record(repo_key, entry, self.max_repos);
     }
 
-    /// 返回指定仓库的脱敏活动日志（按时间倒序，最新在前）。
+    /// 返回指定仓库的脱敏活动日志（按时间倒序，最新在前），并刷新该仓库的 LRU 活跃位次。
     #[allow(dead_code)]
     pub fn list(&self, repo_key: &str) -> Vec<GitActivityEntry> {
-        let repos = self
+        let mut repos = self
             .repos
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        repos
-            .get(repo_key)
-            .map(|queue| queue.iter().rev().cloned().collect())
-            .unwrap_or_default()
+        repos.list(repo_key)
     }
 
     /// 清空指定仓库的活动日志，不影响其他仓库。
     #[allow(dead_code)]
     pub fn clear(&self, repo_key: &str) {
+        let _ = self.prune_repo(repo_key);
+    }
+
+    /// 主动移除指定仓库的内存活动日志条目，释放其环形缓冲。若仓库原本存在则返回 `true`。
+    #[allow(dead_code)]
+    pub fn prune_repo(&self, repo_key: &str) -> bool {
         let mut repos = self
             .repos
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        repos.remove(repo_key);
+        repos.remove(repo_key)
+    }
+
+    /// 当前内存中保留活动日志的仓库数。
+    #[allow(dead_code)]
+    pub fn retained_repo_count(&self) -> usize {
+        self.repos
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -348,5 +422,46 @@ mod tests {
 
         clear_git_activity_log(&backend, &repo_key(&repo)).unwrap();
         assert!(git_activity_log(&backend, &repo_key(&repo)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn enforces_lru_repo_cap_and_supports_prune_repo() {
+        let store = ActivityLogStore::with_source(GitActivitySource::Local);
+        let record = |repo: &str, label: &str| {
+            store.record_custom(
+                repo,
+                GitActivityKind::Read,
+                &[OsString::from(label)],
+                Duration::from_millis(1),
+                GitActivityStatus::Ok,
+                Some(0),
+                b"ok",
+                b"",
+            );
+        };
+
+        for idx in 0..MAX_ACTIVITY_REPOS {
+            record(&format!("/repo/{idx}"), &format!("cmd-{idx}"));
+        }
+        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS);
+
+        // 访问 /repo/0 使其变为最近活跃；随后再插入 2 个新仓库应淘汰 /repo/1 与 /repo/2。
+        assert_eq!(store.list("/repo/0").len(), 1);
+        record("/repo/new-a", "cmd-a");
+        record("/repo/new-b", "cmd-b");
+
+        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS);
+        assert_eq!(store.list("/repo/0").len(), 1, "最近访问过的仓库应保留");
+        assert!(store.list("/repo/1").is_empty(), "最久未使用的仓库应被 LRU 淘汰");
+        assert!(store.list("/repo/2").is_empty(), "次久未使用的仓库应被 LRU 淘汰");
+        assert_eq!(store.list("/repo/3").len(), 1);
+        assert_eq!(store.list("/repo/new-a").len(), 1);
+        assert_eq!(store.list("/repo/new-b").len(), 1);
+
+        // prune_repo 精确移除目标仓库并返回是否存在。
+        assert!(store.prune_repo("/repo/new-a"));
+        assert!(!store.prune_repo("/repo/new-a"));
+        assert!(store.list("/repo/new-a").is_empty());
+        assert_eq!(store.retained_repo_count(), MAX_ACTIVITY_REPOS - 1);
     }
 }

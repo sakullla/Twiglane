@@ -579,11 +579,19 @@
     outline: 2px solid var(--focus);
     outline-offset: -2px;
   }
+  .palette-group + .palette-group {
+    margin-top: var(--space-8);
+    padding-top: var(--space-6);
+    border-top: 1px solid var(--border);
+  }
   .palette-group-title {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-8);
+    padding: var(--space-6) var(--space-10) var(--space-4);
+    margin-bottom: var(--space-2);
+    box-shadow: none;
   }
   .palette-group[data-palette-group-kind="suggested"] .palette-group-title {
     color: var(--accent-text);
@@ -594,9 +602,22 @@
     font-variant-numeric: tabular-nums;
     color: var(--fg-subtle);
   }
+  .palette-item {
+    min-height: var(--control-h-34);
+    padding: var(--space-6) var(--space-10);
+    gap: var(--space-8);
+  }
+  .palette-item .palette-detail {
+    margin-right: var(--space-4);
+  }
   .palette-item > kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex: none;
-    padding: var(--space-2) var(--space-6);
+    min-width: 22px;
+    height: var(--control-h-20);
+    padding: 0 var(--space-6);
     border-radius: var(--radius-xs);
     border: 1px solid var(--border-strong);
     background: var(--surface-2);
@@ -604,12 +625,26 @@
     font-family: var(--mono);
     font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
-    line-height: var(--leading-tight);
+    line-height: 1;
+    white-space: nowrap;
   }
   .palette-item.active > kbd {
-    border-color: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border-strong));
     background: var(--surface);
     color: var(--accent-text);
+  }
+  .palette-search .field > kbd,
+  .palette-foot kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .palette-foot {
+    min-height: 32px;
+    padding: var(--space-6) var(--space-12);
   }
   .palette-search .field-clear:focus-visible {
     outline: 2px solid var(--focus);

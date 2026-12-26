@@ -4,6 +4,7 @@ import { isRemoteRepositoryKey, parseRemoteRepositoryKey, repositoryBaseName } f
 import type { RecentRepo, RepoHead, StatusSnapshot, WorktreeItem } from "./types";
 
 export const OPEN_TABS_STORAGE_KEY = "twiglane.openTabs";
+export const PINNED_TABS_STORAGE_KEY = "twiglane.pinnedTabs";
 export const CLOSED_TABS_LIMIT = 20;
 
 export interface RepoTabStatus {
@@ -42,6 +43,7 @@ export interface RepoTab {
   note: string | null;
   hasUnsavedEdits: boolean;
   hasActiveTerminal: boolean;
+  pinned?: boolean;
 }
 
 export interface ClosedRepoTab {
@@ -63,6 +65,7 @@ export interface OpenTabInput {
   remotePath?: string | null;
   linked?: boolean;
   mainPath?: string | null;
+  pinned?: boolean;
   status?: RepoTabStatus;
 }
 
@@ -199,12 +202,30 @@ export function filterRepoTabs(tabs: readonly RepoTab[], query: string, hints: R
     const fields = [
       tab.name, tabLocation(tab), tab.branch, tab.detached, hints.get(tab.key),
       tab.remote ? "ssh 远端" : "本机", tab.linked ? "worktree 工作树" : null,
+      tab.pinned ? "固定 pinned" : null,
       tab.missing ? "缺失" : tab.note && tab.checkedAtMs === null ? "未知 待核对" : null, tab.hasUnsavedEdits ? "未保存 编辑" : null,
       tab.hasActiveTerminal ? "终端" : null, tab.conflictCount ? "冲突" : null,
       tab.dirtyCount ? "改动" : null, tab.behind ? "待拉取" : null, tab.ahead ? "待推送" : null,
     ].join("\n").toLowerCase();
     return tokens.every((token) => fields.includes(token));
   });
+}
+
+/**
+ * 判断标签是否处于“干净且可安全批量关闭”的状态：
+ * 必须已读取到状态（非缺失/未知/报错）、无未提交改动、无冲突、无待推拉提交、
+ * 无未保存草稿、无活跃终端，且未被固定。
+ */
+export function isTabClean(tab: RepoTab): boolean {
+  if (tab.pinned || tab.missing || tab.note) return false;
+  if (tab.hasUnsavedEdits || tab.hasActiveTerminal) return false;
+  if (tab.dirtyCount === null) return false;
+  return (
+    tab.dirtyCount === 0 &&
+    (tab.conflictCount ?? 0) === 0 &&
+    (tab.ahead ?? 0) === 0 &&
+    (tab.behind ?? 0) === 0
+  );
 }
 
 export class RepoTabsStore {
@@ -256,6 +277,10 @@ export class RepoTabsStore {
     return this.#tabs.filter((tab) => tab.hasUnsavedEdits && tab.key !== this.#activeKey);
   }
 
+  get pinnedCount(): number {
+    return this.#tabs.reduce((count, tab) => count + (tab.pinned ? 1 : 0), 0);
+  }
+
   #persist(): void {
     if (this.#hydrating || !this.#storage) return;
     try {
@@ -263,6 +288,36 @@ export class RepoTabsStore {
       this.#storage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(paths));
     } catch {
       // 忽略私密模式或配额限制引起的存储写入失败，保持内存状态一致。
+    }
+  }
+
+  #persistPinned(): void {
+    if (this.#hydrating || !this.#storage) return;
+    try {
+      const pinnedPaths = this.#tabs.filter((tab) => tab.pinned).map((tab) => tab.path).filter(isSafePersistedTabPath);
+      this.#storage.setItem(PINNED_TABS_STORAGE_KEY, JSON.stringify(pinnedPaths));
+    } catch {
+      // 忽略存储写入异常，保持内存状态一致。
+    }
+  }
+
+  #recordClosed(items: { tab: RepoTab; index: number }[]): void {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const { tab, index } = items[i];
+      this.#closedStack = [
+        {
+          path: tab.path,
+          name: tab.name,
+          remote: tab.remote,
+          host: tab.host,
+          remotePath: tab.remotePath,
+          linked: tab.linked,
+          mainPath: tab.mainPath,
+          index,
+          closedAtMs: Date.now(),
+        },
+        ...this.#closedStack.filter((entry) => tabKeyFor(entry.path) !== tab.key),
+      ].slice(0, CLOSED_TABS_LIMIT);
     }
   }
 
@@ -316,16 +371,42 @@ export class RepoTabsStore {
       note: input.status?.note ?? null,
       hasUnsavedEdits: false,
       hasActiveTerminal: false,
+      pinned: input.pinned ?? false,
     };
 
     const next = [...this.#tabs];
-    next.splice(prior?.index ?? next.length, 0, tab);
+    const pinnedCount = this.pinnedCount;
+    const insertIndex = tab.pinned
+      ? pinnedCount
+      : prior
+        ? Math.max(pinnedCount, Math.min(prior.index, next.length))
+        : next.length;
+    next.splice(insertIndex, 0, tab);
     this.#tabs = next;
     if (activate) {
       this.#activeKey = tab.key;
       this.#overviewActive = false;
     }
     this.#persist();
+    if (tab.pinned) this.#persistPinned();
+    return tab;
+  }
+
+  /** 固定/取消固定标签：固定标签始终分组靠左，并排除在批量关闭操作之外。 */
+  togglePinTab(pathOrKey: string): RepoTab | null {
+    const key = tabKeyFor(pathOrKey);
+    const index = this.#tabs.findIndex((tab) => tab.key === key);
+    if (index < 0) return null;
+    const next = [...this.#tabs];
+    const [tab] = next.splice(index, 1);
+    const nextPinned = !tab.pinned;
+    tab.pinned = nextPinned;
+    const remainingPinned = next.reduce((count, item) => count + (item.pinned ? 1 : 0), 0);
+    // 固定时放到已固定分组末尾；取消固定时放到未固定分组首位。
+    next.splice(remainingPinned, 0, tab);
+    this.#tabs = next;
+    this.#persist();
+    this.#persistPinned();
     return tab;
   }
 
@@ -335,9 +416,14 @@ export class RepoTabsStore {
     const key = tabKeyFor(pathOrKey);
     const index = this.#tabs.findIndex((tab) => tab.key === key);
     if (index < 0 || index === destination) return false;
+    const tab = this.#tabs[index];
+    const pinnedCount = this.pinnedCount;
+    // 固定标签与普通标签各自在分区内排序，确保固定标签始终聚合在左侧。
+    if (tab.pinned && destination >= pinnedCount) return false;
+    if (!tab.pinned && destination < pinnedCount) return false;
     const next = [...this.#tabs];
-    const [tab] = next.splice(index, 1);
-    next.splice(destination, 0, tab);
+    const [moved] = next.splice(index, 1);
+    next.splice(destination, 0, moved);
     this.#tabs = next;
     this.#persist();
     return true;
@@ -433,6 +519,7 @@ export class RepoTabsStore {
     }
 
     this.#persist();
+    if (closed.pinned) this.#persistPinned();
     return { closed, nextActive: this.activeTab };
   }
 
@@ -447,29 +534,59 @@ export class RepoTabsStore {
     const keepKey = tabKeyFor(keepPathOrKey);
     const target = this.#tabs.find((tab) => tab.key === keepKey);
     if (!target) return [];
-    const removed = this.#tabs.filter((tab) => tab.key !== keepKey);
-    for (let index = this.#tabs.length - 1; index >= 0; index -= 1) {
-      const item = this.#tabs[index];
-      if (item.key === keepKey) continue;
-      this.#closedStack = [
-        {
-          path: item.path,
-          name: item.name,
-          remote: item.remote,
-          host: item.host,
-          remotePath: item.remotePath,
-          linked: item.linked,
-          mainPath: item.mainPath,
-          index,
-          closedAtMs: Date.now(),
-        },
-        ...this.#closedStack.filter((entry) => tabKeyFor(entry.path) !== item.key),
-      ].slice(0, CLOSED_TABS_LIMIT);
-    }
-    this.#tabs = [target];
-    if (this.#activeKey !== keepKey) this.deactivate();
+    const removedWithIndex: { tab: RepoTab; index: number }[] = [];
+    const kept: RepoTab[] = [];
+    this.#tabs.forEach((item, index) => {
+      if (item.key === keepKey || item.pinned) kept.push(item);
+      else removedWithIndex.push({ tab: item, index });
+    });
+    if (removedWithIndex.length === 0) return [];
+    this.#recordClosed(removedWithIndex);
+    this.#tabs = kept;
+    if (this.#activeKey && !kept.some((item) => item.key === this.#activeKey)) this.deactivate();
     this.#persist();
-    return removed;
+    return removedWithIndex.map((entry) => entry.tab);
+  }
+
+  /** 关闭指定标签右侧的所有未固定标签。 */
+  closeTabsToRight(pathOrKey: string): RepoTab[] {
+    const key = tabKeyFor(pathOrKey);
+    const anchorIndex = this.#tabs.findIndex((tab) => tab.key === key);
+    if (anchorIndex < 0 || anchorIndex >= this.#tabs.length - 1) return [];
+    const removedWithIndex: { tab: RepoTab; index: number }[] = [];
+    const kept: RepoTab[] = [];
+    this.#tabs.forEach((item, index) => {
+      if (index > anchorIndex && !item.pinned) removedWithIndex.push({ tab: item, index });
+      else kept.push(item);
+    });
+    if (removedWithIndex.length === 0) return [];
+    this.#recordClosed(removedWithIndex);
+    this.#tabs = kept;
+    if (this.#activeKey && !kept.some((item) => item.key === this.#activeKey)) {
+      const replacement = [...kept].reverse().find((item) => !item.remote && !item.missing) ?? null;
+      this.#activeKey = replacement?.key ?? null;
+    }
+    this.#persist();
+    return removedWithIndex.map((entry) => entry.tab);
+  }
+
+  /** 关闭所有已核对、干净、无活跃草稿/终端且未固定的标签。 */
+  closeCleanTabs(): RepoTab[] {
+    const removedWithIndex: { tab: RepoTab; index: number }[] = [];
+    const kept: RepoTab[] = [];
+    this.#tabs.forEach((item, index) => {
+      if (isTabClean(item)) removedWithIndex.push({ tab: item, index });
+      else kept.push(item);
+    });
+    if (removedWithIndex.length === 0) return [];
+    this.#recordClosed(removedWithIndex);
+    this.#tabs = kept;
+    if (this.#activeKey && !kept.some((item) => item.key === this.#activeKey)) {
+      const replacement = kept.find((item) => !item.remote && !item.missing) ?? null;
+      this.#activeKey = replacement?.key ?? null;
+    }
+    this.#persist();
+    return removedWithIndex.map((entry) => entry.tab);
   }
 
   reopenLastClosed(): RepoTab | null {
@@ -586,6 +703,25 @@ export class RepoTabsStore {
     }
     if (!Array.isArray(parsed)) return this.#tabs;
 
+    const pinnedKeys = new Set<string>();
+    let hadPersistedPinned = false;
+    try {
+      const rawPinned = this.#storage.getItem(PINNED_TABS_STORAGE_KEY);
+      if (rawPinned) {
+        hadPersistedPinned = true;
+        const parsedPinned = JSON.parse(rawPinned);
+        if (Array.isArray(parsedPinned)) {
+          for (const item of parsedPinned) {
+            if (typeof item === "string" && isSafePersistedTabPath(item)) {
+              pinnedKeys.add(tabKeyFor(item));
+            }
+          }
+        }
+      }
+    } catch {
+      // 忽略损坏的固定标签存储。
+    }
+
     const recentByKey = new Map(recent.map((item) => [tabKeyFor(item.path), item]));
     this.#hydrating = true;
     try {
@@ -602,6 +738,7 @@ export class RepoTabsStore {
             remotePath: known?.remotePath ?? null,
             linked: head?.worktree ?? false,
             mainPath: head?.mainPath ?? null,
+            pinned: pinnedKeys.has(key),
             status: head
               ? {
                   branch: head.branch,
@@ -617,15 +754,18 @@ export class RepoTabsStore {
       this.#hydrating = false;
     }
     this.#persist();
+    if (hadPersistedPinned) this.#persistPinned();
     return this.#tabs;
   }
 
   reset(): void {
+    const hadPinned = this.pinnedCount > 0;
     this.#tabs = [];
     this.#activeKey = null;
     this.#overviewActive = false;
     this.#closedStack = [];
     this.#persist();
+    if (hadPinned) this.#persistPinned();
   }
 }
 

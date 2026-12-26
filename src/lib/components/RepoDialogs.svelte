@@ -592,7 +592,7 @@
       </div>
       <div class="form-group">
         <label class="label" for="clone-parent">父目录</label>
-        <div class="row" style="flex-wrap: nowrap">
+        <div class="row row-nowrap">
           <input id="clone-parent" class="input" readonly value={cloneParent} placeholder="选择一个已存在的目录" />
           <button type="button" class="btn btn-secondary" title={blocked ? BUSY_REASON : undefined} disabled={blocked} onclick={chooseParent}>
             <Icon name="folder-open" size={14} />选择目录
@@ -740,7 +740,7 @@
                 <span class="lr-sub mono" title={remote.pushUrl} data-remote-push-url>推送地址 {remote.pushUrl}</span>
               {/if}
               {#if pushEditing?.name === remote.name}
-                <span class="row remote-push-edit" style="flex-wrap: nowrap" data-remote-push-edit>
+                <span class="row row-nowrap remote-push-edit" data-remote-push-edit>
                   <input
                     class="input code"
                     aria-label={`${remote.name} 的推送地址`}
@@ -831,12 +831,12 @@
         {/if}
       {/if}
     </div>
-    <div class="row" style="flex-wrap: nowrap; align-items: flex-end">
-      <div class="form-group" style="width: 160px; flex: none">
+    <div class="row row-nowrap remote-add-row">
+      <div class="form-group remote-name-field">
         <label class="label" for="remote-name">名称</label>
         <input id="remote-name" class="input" bind:this={remoteNameInput} bind:value={remoteName} autocomplete="off" spellcheck="false" />
       </div>
-      <div class="form-group" style="flex: 1">
+      <div class="form-group remote-url-field">
         <label class="label" for="remote-url">地址</label>
         <input id="remote-url" class="input code" bind:value={remoteUrl} placeholder="不包含令牌的 HTTPS、SSH 或本机路径" autocomplete="off" spellcheck="false" />
       </div>
@@ -868,3 +868,10 @@
     />
   {/if}
 {/if}
+
+<style>
+  .row-nowrap { flex-wrap: nowrap; }
+  .remote-add-row { align-items: flex-end; }
+  .remote-name-field { width: 160px; flex: none; }
+  .remote-url-field { flex: 1; min-width: 0; }
+</style>

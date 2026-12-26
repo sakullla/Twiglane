@@ -355,7 +355,7 @@ const BACKGROUND_FETCH_READ_COMMANDS = new Set([
   "repository_content_search", "repository_directory", "repository_document",
   "repository_edit_snapshot", "repository_file_content", "repository_path_search",
   "stash_detail", "stash_file_diff", "stash_state", "tag_range", "tag_remote_state", "tag_state",
-  "task_review", "task_review_token", "worktree_branch_plan", "worktree_overview",
+  "task_review", "task_review_token", "worktree_branch_plan", "worktree_overview", "tab_status_poll",
   "cancel_remote", "cancel_reads", "cancel_document_resources",
   "reset_preview", "commit_template", "line_history", "resolve_revision",
   "worktree_prune_preview", "export_patch", "apply_patch_preview",
@@ -1994,6 +1994,15 @@ const apiBase = {
    */
   worktreeOverview: (paths: string[], requestId: number) =>
     invoke<WorktreeOverview>("worktree_overview", { paths, requestId }),
+  /**
+   * 后台标签轻量状态轮询：仅探测传入路径本身的真实状态，跳过 `git worktree list --porcelain` 枚举。
+   * 只读、不 fetch；单项失败只影响该项，结果与 WorktreeOverview 同构。
+   */
+  tabStatusPoll: (paths: string[], requestId?: number) =>
+    invoke<WorktreeOverview>(
+      "tab_status_poll",
+      requestId !== undefined ? { paths, requestId } : { paths },
+    ),
   /** 删除附属工作区（git worktree remove），成功后返回移出该项的最近列表；分支保留。目录缺失时可传 mainPath 按主仓库单独清理。 */
   removeWorktree: (path: string, force: boolean, requestId: number, mainPath?: string | null) =>
     invoke<RecentRepo[]>(
@@ -3180,6 +3189,8 @@ const apiBase = {
   terminalRestart: (sessionId: string) => invoke<TerminalSnapshot>("terminal_restart", { sessionId }),
   /** 关闭会话：运行中先终止 shell 及其子进程，确认结束后才移除。 */
   terminalClose: (sessionId: string) => invoke<void>("terminal_close", { sessionId }),
+  /** 关闭指定仓库的全部终端会话（含已退出但保留重放缓冲的会话），返回关闭数量。 */
+  terminalCloseRepo: (repoPath: string) => invoke<number>("terminal_close_repo", { repoPath }),
   setTerminalPrefs: (prefs: TerminalPrefs) => invoke<TerminalPrefs>("set_terminal_prefs", { prefs }),
   /** 只向已有 sessionId 写入输入；终端已退出时后端返回 terminal_closed。 */
   terminalWrite: (sessionId: string, data: string) =>
@@ -4796,6 +4807,20 @@ const remoteOverrides: Record<string, unknown> = {
     if (!route) return apiBase.terminalClose(sessionId);
     await remoteTerminalCall(route.session, "terminalClose", { sessionId: route.raw });
     route.session.terminals.delete(route.raw);
+  },
+
+  async terminalCloseRepo(repoPath: string) {
+    if (!isRemoteRepositoryKey(repoPath)) return apiBase.terminalCloseRepo(repoPath);
+    const session = remoteSessions.get(repoPath);
+    if (!session) return 0;
+    const ids = Array.from(session.terminals);
+    let closed = 0;
+    for (const raw of ids) {
+      await remoteTerminalCall(session, "terminalClose", { sessionId: raw });
+      session.terminals.delete(raw);
+      closed += 1;
+    }
+    return closed;
   },
 
   async terminalWrite(sessionId: string, data: string) {

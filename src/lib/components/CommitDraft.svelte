@@ -182,6 +182,12 @@
     amending?: boolean;
     /** 修订目标提交摘要或短哈希，用于在状态提示中指明被改写对象。 */
     amendTargetSummary?: string | null;
+    /** 当前分支是否存在上游追踪分支（可选；用于修订模式下判断 HEAD 是否可能已推送）。 */
+    hasUpstream?: boolean;
+    /** 当前分支领先上游的提交数（可选；当 hasUpstream 且 ahead === 0 时提示可能已推送）。 */
+    ahead?: number;
+    /** 显式标明待修订的 HEAD 已推送到远端（可选；为 true 时直接展示强推同步警告）。 */
+    amendAlreadyPushed?: boolean;
     /** 退出修订模式并回到普通提交。 */
     onCancelAmend?: () => void;
     /** 溢出菜单内容：由外壳注入，参数用来收起菜单并把焦点还给「更多」按钮。 */
@@ -219,6 +225,9 @@
     amendDisabledReason = null,
     amending = false,
     amendTargetSummary = null,
+    hasUpstream,
+    ahead,
+    amendAlreadyPushed = false,
     onCancelAmend,
     overflow,
   }: Props = $props();
@@ -292,6 +301,13 @@
   let recentSource = $derived((loadedRecent ?? recentMessages ?? []).slice(0, 10));
   let hasHistoryEntry = $derived(Boolean(onLoadRecentMessages || (recentMessages && recentMessages.length > 0)));
   let prefixes = $derived(extractConventionalPrefixes(recentSource, recentSource.length > 0 ? 5 : 6));
+  let activePrefix = $derived.by(() => {
+    const match = parts.summary.match(/^\s*([a-z][a-z0-9-]{1,15})(?:\([^)]+\))?:\s*/i);
+    return match ? `${match[1].toLowerCase()}:` : null;
+  });
+  let showAmendPushedWarning = $derived(
+    amending && (amendAlreadyPushed || (hasUpstream === true && ahead === 0)),
+  );
   let activeOptions = $derived<CommitOptions>(options ?? DEFAULT_COMMIT_OPTIONS);
   let activeOptionCount = $derived(countActiveCommitOptions(activeOptions));
   type Helper = "options" | "coauthor" | "fixup";
@@ -952,7 +968,12 @@
     {#if summaryChars > 0}
       <span
         class={`composer-count ${counterTone}`}
-        title={`第一行是摘要：建议不超过 ${SUMMARY_SOFT} 个字符，最多 ${SUMMARY_HARD} 个`}
+        data-summary-tone={counterTone || "ok"}
+        title={counterTone === "over"
+          ? `摘要已超出 ${SUMMARY_HARD} 个字符建议上限（超出 ${summaryChars - SUMMARY_HARD} 个字符）`
+          : counterTone === "near"
+            ? `摘要已超过 ${SUMMARY_SOFT} 个字符，建议保持精炼（上限 ${SUMMARY_HARD} 个）`
+            : `第一行是摘要：建议不超过 ${SUMMARY_SOFT} 个字符，最多 ${SUMMARY_HARD} 个`}
         aria-label={`摘要 ${summaryChars} 个字符`}
       ><span class="composer-count-label">{"摘要 "}</span>{summaryChars}/{SUMMARY_HARD}</span>
     {/if}
@@ -1140,9 +1161,15 @@
           >退出修订</button>
         {/if}
       </div>
+      {#if showAmendPushedWarning}
+        <div class="composer-meta composer-amend-pushed-warn" data-commit-amend-pushed-warning role="alert">
+          <Icon name="alert" size={12} />
+          <span>此提交可能已推送到远端，修订后需强推同步</span>
+        </div>
+      {/if}
     {/if}
 
-    <div class="composer-box" class:amending class:body-open={bodyVisible}>
+    <div class="composer-box" class:amending class:body-open={bodyVisible} class:summary-over={counterTone === "over"}>
       <div class="composer-summary-wrap">
         <input
           type="text"
@@ -1184,6 +1211,20 @@
             }
           }}
         />
+        {#if !expanded && !disabled}
+          <button
+            type="button"
+            class="composer-prefix-trigger"
+            data-prefix-toggle
+            aria-label="展开快捷规范前缀"
+            title="插入规范提交前缀（feat / fix / refactor / docs / chore）"
+            onmousedown={(event) => event.preventDefault()}
+            onclick={() => {
+              active = true;
+              void tick().then(() => summaryInput?.focus());
+            }}
+          >前缀</button>
+        {/if}
         <button
           type="button"
           class="composer-body-expand-inline"
@@ -1236,12 +1277,15 @@
         <div class="composer-prefix-row">
           <div class="composer-prefixes" role="group" aria-label="快捷规范前缀">
             {#each prefixes as prefix (prefix)}
+              {@const selectedPrefix = activePrefix === prefix}
               <button
                 type="button"
                 class="composer-prefix-chip"
+                class:active={selectedPrefix}
+                aria-pressed={selectedPrefix}
                 disabled={disabled}
                 aria-label={`插入前缀 ${prefix}`}
-                title={disabled ? BUSY_REASON : `在首行插入或替换为 ${prefix}`}
+                title={disabled ? BUSY_REASON : selectedPrefix ? `当前已使用 ${prefix} 前缀` : `在首行插入或替换为 ${prefix}`}
                 onmousedown={(event) => event.preventDefault()}
                 onclick={() => void insertPrefix(prefix)}
               >{prefix}</button>
@@ -1769,6 +1813,13 @@
     color: var(--accent-text);
   }
 
+  .composer-prefix-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: var(--weight-semibold);
+  }
+
   .composer-prefix-chip:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -1px;
@@ -2017,8 +2068,42 @@
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent);
   }
 
+  .composer-amend-pushed-warn {
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    font-weight: var(--weight-medium);
+    padding: var(--space-4) var(--space-8);
+    border-radius: var(--radius-xs);
+    box-shadow: inset 2px 0 0 var(--warning), inset 0 0 0 1px color-mix(in srgb, var(--warning) 30%, transparent);
+  }
+
+  .composer-count {
+    font-variant-numeric: tabular-nums;
+    border-radius: var(--radius-xs);
+    transition: var(--transition-colors);
+  }
+
+  .composer-count.near {
+    padding: 1px var(--space-6);
+    background: var(--warning-soft);
+    color: var(--warning-text);
+    font-weight: var(--weight-medium);
+  }
+
+  .composer-count.over {
+    padding: 1px var(--space-6);
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    font-weight: var(--weight-semibold);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 32%, transparent);
+  }
+
   .composer-box.amending {
     border-color: color-mix(in srgb, var(--warning) 60%, var(--control-border));
+  }
+
+  .composer-box.summary-over {
+    border-color: color-mix(in srgb, var(--danger) 50%, var(--control-border));
   }
 
   .composer-summary-wrap {
@@ -2052,6 +2137,33 @@
   .composer-summary-input:disabled {
     cursor: not-allowed;
     color: var(--fg-muted);
+  }
+
+  .composer-prefix-trigger {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    height: var(--control-h-22);
+    padding: 0 var(--space-6);
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--fg-subtle);
+    font-size: var(--text-xs);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+
+  .composer-prefix-trigger:hover {
+    border-color: var(--border);
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .composer-prefix-trigger:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
   }
 
   .composer-body-expand-inline {

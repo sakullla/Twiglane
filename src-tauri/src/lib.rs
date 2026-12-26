@@ -262,6 +262,7 @@ pub fn run() {
             cancel_remote,
             repo_heads,
             worktree_overview,
+            tab_status_poll,
             remove_worktree,
             worktree_branch_plan,
             remove_worktree_with_branches,
@@ -364,6 +365,7 @@ pub fn run() {
             terminal_attach,
             terminal_restart,
             terminal_close,
+            terminal_close_repo,
             set_terminal_prefs,
             terminal_write,
             terminal_resize,
@@ -1647,6 +1649,18 @@ async fn worktree_overview(
     request_id: u64,
 ) -> Result<crate::git::heads::WorktreeOverview, AppError> {
     crate::git::heads::worktree_overview(state.inner(), &paths, request_id).await
+}
+
+/// 后台标签轻量状态轮询：仅读取传入路径本身的真实状态，跳过 `git worktree list` 枚举。
+/// 只读、不 fetch；单项失败只影响该项。
+#[tauri::command(rename_all = "camelCase")]
+async fn tab_status_poll(
+    state: State<'_, Arc<Backend>>,
+    paths: Vec<String>,
+    request_id: Option<u64>,
+) -> Result<crate::git::heads::WorktreeOverview, AppError> {
+    let request_id = request_id.unwrap_or_else(crate::git::schedule::internal_request_id);
+    crate::git::heads::tab_status_poll(state.inner(), &paths, request_id).await
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3610,6 +3624,14 @@ fn terminal_restart(
 #[tauri::command(async, rename_all = "camelCase")]
 fn terminal_close(state: State<'_, TerminalManager>, session_id: String) -> Result<(), AppError> {
     state.close(&session_id)
+}
+
+#[tauri::command(async, rename_all = "camelCase")]
+fn terminal_close_repo(
+    state: State<'_, TerminalManager>,
+    repo_path: String,
+) -> Result<usize, AppError> {
+    state.close_repo(&repo_path)
 }
 
 #[tauri::command(rename_all = "camelCase")]

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { ICONS } from "../src/lib/icons";
 
 const root = path.resolve(__dirname, "..");
 const styles = path.join(root, "src/styles");
@@ -36,15 +37,29 @@ describe("主题与无障碍契约", () => {
     }
   });
 
-  it("样式层引用的刻度令牌都已定义", () => {
+  it("样式层引用的刻度与层级令牌都已定义，且核心样式表不再硬编码整数 z-index", () => {
     const defined = theme(/(?:^|\n)\s*:root\s*\{([^}]*)\}/);
     const missing = new Set<string>();
     for (const name of readdirSync(styles).filter((file) => file.endsWith(".css"))) {
-      for (const match of clean(read(name)).matchAll(/var\((--(?:space|icon|control-h)-[\w-]+)/g)) {
+      for (const match of clean(read(name)).matchAll(/var\((--(?:space|icon|control-h|z)-[\w-]+)/g)) {
         if (!defined.has(match[1])) missing.add(`${name}: ${match[1]}`);
       }
     }
     expect([...missing]).toEqual([]);
+
+    for (const name of ["components.css", "layout.css", "review.css"]) {
+      const hardcoded = [...clean(read(name)).matchAll(/z-index:\s*\d+\s*;/g)].map((match) => `${name}: ${match[0]}`);
+      expect(hardcoded, `${name} 不应包含硬编码整数 z-index`).toEqual([]);
+    }
+    expect(rule(components, ".context-menu")).toMatch(/z-index:\s*var\(--z-context\)/);
+    expect(rule(components, ".file-nav-recent")).toMatch(/z-index:\s*var\(--z-menu\)/);
+  });
+
+  it("审查工作台与全屏滚动容器仅在键盘导航态展示容器级焦点环，避免挂载大紫框", () => {
+    const review = clean(read("review.css"));
+    expect(rule(review, ".review-workbench:focus:not(:focus-visible)")).toMatch(/outline:\s*none/);
+    expect(review).toMatch(/:root:not\(\[data-input="keyboard"\]\)\s*:is\(\.review-workbench,\s*\.review-outline-list,\s*\.multi-stack-scroll\):focus-visible\s*\{[^}]*outline:\s*none/);
+    expect(clean(components)).toMatch(/:root:not\(\[data-input="keyboard"\]\)\s*:is\(\.file-list,\s*\.diff-scroll,\s*\.multi-stack-scroll,\s*\.history-list,\s*\.file-tree\):focus-visible/);
   });
 
   it("真实主题叠层通过对比度检查", () => {
@@ -146,5 +161,17 @@ describe("主题与无障碍契约", () => {
     expect(media960).toMatch(/\.statusbar \.sb-merge\s*\{[^}]*max-width:/);
     expect(media960).toMatch(/\.statusbar \.sb-health-note\s*\{[^}]*max-width:/);
     expect(media960).toMatch(/\.statusbar \.sb-terminal,\s*\.statusbar \.sb-activity,\s*\.statusbar \.sb-refresh\s*\{[^}]*flex:\s*none/);
+
+    // 实验性工作台窄屏（≤1200px / ≤1120px / ≤960px）收紧 project-chip，为 RepoTabBar 留出空间
+    expect(layout).toMatch(/@media \(max-width:\s*1200px\)\s*\{[^}]*\.shell-workbench \.titlebar-context \.project-chip \.select-menu-trigger\s*\{[^}]*max-width:/);
+    expect(layout).toMatch(/@media \(max-width:\s*960px\)\s*\{[^}]*\.shell-workbench \.titlebar-context \.project-chip \.select-menu-trigger\s*\{[^}]*max-width:/);
+  });
+
+  it("pin 图标、禁用按钮边线与状态栏等宽数字契约完备", () => {
+    expect(ICONS.pin.length).toBeGreaterThan(0);
+    expect(rule(components, '.btn[aria-disabled="true"], .btn:disabled')).toMatch(/border-color:\s*var\(--border-strong\)/);
+    expect(rule(components, ".composer-head .composer-amend-btn:disabled")).toMatch(/border-color:\s*var\(--border-strong\)/);
+    expect(rule(clean(read("layout.css")), ".statusbar")).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(rule(components, ".toast-text")).toMatch(/overflow-wrap:\s*anywhere/);
   });
 });

@@ -362,7 +362,7 @@
       <Icon name="terminal" size={12} />
       <span class="sb-text">终端</span>
       {#if hasRepo && terminalCount > 1}
-        <span class="sb-count" aria-label={`${terminalCount} 个终端`}>{terminalCount}</span>
+        <span class="sb-count tabular-nums" aria-label={`${terminalCount} 个终端`}>{terminalCount}</span>
       {/if}
     </button>
   {/if}
@@ -381,7 +381,7 @@
       <Icon name="activity-log" size={12} />
       <span class="sb-text">活动日志</span>
       {#if hasRepo && activityErrorCount > 0}
-        <span class="sb-count" data-activity-error-count aria-label={`${activityErrorCount} 条失败记录`}>{activityErrorCount}</span>
+        <span class="sb-count tabular-nums" data-activity-error-count aria-label={`${activityErrorCount} 条失败记录`}>{activityErrorCount}</span>
       {/if}
     </button>
   {/if}

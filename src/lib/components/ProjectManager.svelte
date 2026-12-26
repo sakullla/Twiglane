@@ -1209,28 +1209,33 @@
             {/if}
             {#if !reviewing}
             <div class="pm-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" bind:this={overviewButton}
-                disabled={!!busy || !current.manifest.repositories.length}
-                title={busyReason ?? (current.manifest.repositories.length ? "按位置查看状态、批量获取或预览快进" : "请先纳入仓库")}
-                onclick={() => showOverview = true}><Icon name="layers" size={13} />总览与同步</button>
-              {#if current.manifest.workspaceId === selectedId}
-                <span class="pm-scope-on" title="标题栏当前按这个项目筛选仓库"><Icon name="check" size={12} />当前范围</span>
-              {:else}
-                <button class="btn btn-primary btn-sm" disabled={Boolean(busy)} title={busyReason ?? "标题栏改为按这个项目筛选仓库"} onclick={() => onSelect(current.manifest.workspaceId)}>设为当前范围</button>
-              {/if}
-              {#if current.sourcePath}
-              <button class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取共享清单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
-              {:else}
-              <button class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取本机名单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
-              <button class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "另存为 .dev-workspace.json，给 Cliora 或同事共用"} onclick={() => publish(current)}><Icon name="upload" size={13} />发布共享清单</button>
-              {/if}
-              <button
-                class="btn btn-ghost btn-sm btn-danger-soft"
-                aria-pressed={confirmDelete}
-                disabled={Boolean(busy)}
-                title={busyReason ?? (current.sourcePath ? "只取消本机关联，不删除磁盘上的清单文件或仓库" : "只移除项目记录，不删除仓库或提交草稿")}
-                onclick={() => (confirmDelete = !confirmDelete)}
-              ><Icon name="trash" size={13} />{current.sourcePath ? "取消关联清单" : "移除本地项目"}</button>
+              <div class="pm-head-group pm-head-primary" role="group" aria-label="项目视图与范围">
+                <button type="button" class="btn btn-secondary btn-sm" bind:this={overviewButton}
+                  disabled={!!busy || !current.manifest.repositories.length}
+                  title={busyReason ?? (current.manifest.repositories.length ? "按位置查看状态、批量获取或预览快进" : "请先纳入仓库")}
+                  onclick={() => showOverview = true}><Icon name="layers" size={13} />总览与同步</button>
+                {#if current.manifest.workspaceId === selectedId}
+                  <span class="pm-scope-on" title="标题栏当前按这个项目筛选仓库"><Icon name="check" size={12} />当前范围</span>
+                {:else}
+                  <button type="button" class="btn btn-secondary btn-sm pm-scope-btn" data-project-set-scope disabled={Boolean(busy)} title={busyReason ?? "标题栏改为按这个项目筛选仓库"} onclick={() => onSelect(current.manifest.workspaceId)}><Icon name="check-circle" size={13} />设为当前范围</button>
+                {/if}
+              </div>
+              <div class="pm-head-group pm-head-secondary" role="group" aria-label="清单与维护">
+                {#if current.sourcePath}
+                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取共享清单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
+                {:else}
+                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "重新读取本机名单"} onclick={() => refreshProject(current)}><Icon name="refresh" size={13} />刷新清单</button>
+                <button type="button" class="btn btn-ghost btn-sm" disabled={Boolean(busy)} title={busyReason ?? "另存为 .dev-workspace.json，给 Cliora 或同事共用"} onclick={() => publish(current)}><Icon name="upload" size={13} />发布共享清单</button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm btn-danger-soft"
+                  aria-pressed={confirmDelete}
+                  disabled={Boolean(busy)}
+                  title={busyReason ?? (current.sourcePath ? "只取消本机关联，不删除磁盘上的清单文件或仓库" : "只移除项目记录，不删除仓库或提交草稿")}
+                  onclick={() => (confirmDelete = !confirmDelete)}
+                ><Icon name="trash" size={13} />{current.sourcePath ? "取消关联清单" : "移除本地项目"}</button>
+              </div>
             </div>
             {/if}
           </header>
@@ -1477,7 +1482,7 @@
   .pmx-project.active { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
   .pmx-project-text { display: grid; flex: 1; min-width: 0; }
   .pmx-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-medium); font-size: var(--text-sm); }
-  .pmx-project-meta { color: var(--fg-subtle); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pmx-project-meta { color: var(--fg-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pmx-scope { flex: none; height: 18px; padding: 0 6px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: var(--text-xs); font-weight: var(--weight-semibold); }
   .pmx-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
   .pmx-dot.danger { background: var(--danger); }
@@ -1511,8 +1516,13 @@
   .pm-title h3 { margin: 0; font-size: var(--text-lg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pm-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .pm-rename { flex: 1 1 280px; }
-  .pm-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-left: auto; }
-  .pm-scope-on { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 10px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+  .pm-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); margin-left: auto; }
+  .pm-head-group { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-6); }
+  .pm-head-secondary { gap: var(--space-4); padding-left: var(--space-8); border-left: 1px solid var(--border); }
+  .pm-scope-btn { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 32%, var(--control-border)); background: var(--accent-softer); }
+  .pm-scope-btn:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 52%, var(--control-border)); background: var(--accent-soft); color: var(--accent-text); }
+  .pm-scope-on { display: inline-flex; align-items: center; gap: 4px; height: var(--control-h-28); padding: 0 10px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+  .pm-sub small { font-variant-numeric: tabular-nums; }
   .pm-tag, .pm-current-badge { flex: none; height: 20px; padding: 0 7px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); }
   .pm-tag.shared, .pm-current-badge { background: var(--accent-soft); color: var(--accent-text); }
   .pm-source { flex: 1; min-width: 0; }
@@ -1536,7 +1546,7 @@
   .pm-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .preview-members { max-height: 220px; overflow: auto; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); padding: 4px 10px; }
   .pm-filters { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-  .pm-filter-pill { display: inline-flex; align-items: center; height: 27px; padding: 0 7px; border-radius: var(--radius-sm); border: 1px solid transparent; background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+  .pm-filter-pill { display: inline-flex; align-items: center; height: 27px; padding: 0 7px; border-radius: var(--radius-sm); border: 1px solid transparent; background: var(--surface); color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .pm-filter-pill:hover { background: var(--hover); color: var(--fg); }
   .pm-filter-pill[aria-pressed="true"] { border-color: transparent; background: var(--accent-soft); color: var(--accent-text); }
   .pm-filter-pill.warn[aria-pressed="true"] { border-color: transparent; background: var(--warning-soft); color: var(--warning-text); }

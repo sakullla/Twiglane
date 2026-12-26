@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import pkg from "../../../package.json";
   import { NAV_GROUPS, SECTIONS, sectionIdOf, matchSettings, type SectionId, type SettingsEntry } from "../settings-navigation";
   import { MODIFIER_LABEL } from "../brand";
   import { COMMANDS, commandById, type CommandSpec } from "../commands";
@@ -510,6 +511,12 @@
   let updateFailure = $state("");
   let updateCheckedAt = $state<Date | null>(null);
   let updateVersionText = $state("");
+  const packageVersionText = typeof pkg?.version === "string" ? pkg.version.trim() : "";
+  let sidebarVersion = $derived.by(() => {
+    const raw = (updateVersionText || packageVersionText).trim();
+    if (!raw) return "";
+    return raw.startsWith("v") ? raw : `v${raw}`;
+  });
   let updateProgress = $state<{ downloaded: number; total: number | null }>({ downloaded: 0, total: null });
   /** 安装防重入；进入 $state 让「下载中禁用检查按钮」跟随它即时变化。 */
   let updateInstalling = $state(false);
@@ -950,8 +957,11 @@
           <p class="st-nav-empty">没有匹配的设置</p>
         {/if}
       </nav>
-      <div class="st-nav-foot">
-        <span>Twiglane{updateVersionText ? ` ${updateVersionText}` : ""}</span>
+      <div class="st-nav-foot" data-settings-version-foot>
+        <span class="st-nav-brand">Twiglane</span>
+        {#if sidebarVersion}
+          <span class="st-nav-version" data-settings-version title={`当前版本 ${sidebarVersion}`}>{sidebarVersion}</span>
+        {/if}
       </div>
     </aside>
 
@@ -1914,6 +1924,24 @@
   }
   .st-nav-empty {
     overflow-wrap: anywhere;
+  }
+  .st-nav-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-8);
+    padding-top: var(--space-8);
+    border-top: 1px solid var(--border);
+  }
+  .st-nav-brand {
+    font-weight: var(--weight-medium);
+    color: var(--fg-muted);
+  }
+  .st-nav-version {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--fg-subtle);
   }
   .st-shortcuts-group {
     display: flex;

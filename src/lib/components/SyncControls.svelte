@@ -342,7 +342,7 @@
         <div class="sync-menu-status" data-sync-menu-status>
           <strong>{syncSummary}</strong>
           {#if upstream && !detached}
-            <span style="overflow-wrap:anywhere">{branch} → {upstream} · 待拉取 {behind} · 待推送 {ahead}</span>
+            <span class="sync-menu-branch">{branch} → {upstream} · 待拉取 {behind} · 待推送 {ahead}</span>
           {/if}
           <span>{remoteHint}</span>
           {#if advice}<span class:sync-menu-warn={Boolean(lastSyncFailure)}>{advice}</span>{/if}
@@ -493,13 +493,19 @@
     overflow-wrap: anywhere;
     overscroll-behavior: contain;
   }
+  .sync-menu-branch {
+    overflow-wrap: anywhere;
+  }
   @media (max-width: 1120px) {
     .sync-group.with-labels { gap: var(--space-2); }
     .with-labels .sync-btn { padding-inline: var(--space-6); }
-    .with-labels [data-sync-action="fetch"] .sync-btn-label { display: none; }
+    .with-labels .sync-btn-label { font-size: var(--text-xs); }
+    .with-labels .sync-btn-num { font-size: var(--text-xs); }
   }
   @media (max-width: 960px) {
-    .with-labels .sync-btn { padding-inline: var(--space-4); }
+    .with-labels .sync-btn { min-width: var(--control-h-28); padding-inline: var(--space-6); }
+    .with-labels .sync-btn:not(.has-pending) { padding-inline: var(--space-4); }
+    .with-labels .sync-btn-label { display: none; }
     .with-labels .sync-btn-num { font-size: var(--text-xs); }
   }
 </style>

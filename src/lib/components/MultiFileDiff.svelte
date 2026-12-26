@@ -1332,3 +1332,46 @@
     ><div style={`width:${hbarView + maxScroll}px`}></div></div>
   {/if}
 </section>
+
+<style>
+  .multi-stack-count,
+  .multi-stack-end-copy,
+  .find-count,
+  .multi-file-toggle :global(.diff-stats),
+  .multi-file-toggle :global(.diff-stats span) {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .multi-file-head {
+    padding: 0 var(--space-8) 0 var(--space-6);
+  }
+
+  .multi-file:not(.expanded) .multi-file-head {
+    background: var(--surface);
+  }
+
+  .multi-file.expanded .multi-file-head {
+    box-shadow: 0 1px 0 var(--border);
+  }
+
+  .multi-file-toggle {
+    transition: background var(--duration-fast) var(--ease);
+  }
+
+  .multi-file-toggle:hover :global(.multi-file-caret) {
+    color: var(--fg);
+  }
+
+  .multi-file-toggle:focus-visible,
+  .multi-fold-toggle:focus-visible,
+  .diff-full-toggle:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .viewed-check:has(input:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+    border-radius: var(--radius-xs);
+  }
+</style>

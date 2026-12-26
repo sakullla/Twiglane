@@ -1,10 +1,52 @@
 import { checkoutKey } from "./workspaces";
+
+export const DEFAULT_CHECKOUT_CONTEXT_LIMIT = 16;
+
 /** Session-only reading state. No Git snapshots or private credentials enter shared manifests. */
 export class CheckoutContexts<T> {
   private contexts = new Map<string, T>();
-  save(path: string, context: T): void { this.contexts.set(checkoutKey(path), context); }
-  restore(path: string): T | undefined { return this.contexts.get(checkoutKey(path)); }
-  clear(): void { this.contexts.clear(); }
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = DEFAULT_CHECKOUT_CONTEXT_LIMIT) {
+    this.maxEntries = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : DEFAULT_CHECKOUT_CONTEXT_LIMIT;
+  }
+
+  get size(): number {
+    return this.contexts.size;
+  }
+
+  has(path: string): boolean {
+    return this.contexts.has(checkoutKey(path));
+  }
+
+  save(path: string, context: T): void {
+    const key = checkoutKey(path);
+    this.contexts.delete(key);
+    if (this.maxEntries <= 0) return;
+    this.contexts.set(key, context);
+    while (this.contexts.size > this.maxEntries) {
+      const oldest = this.contexts.keys().next().value;
+      if (oldest === undefined) break;
+      this.contexts.delete(oldest);
+    }
+  }
+
+  restore(path: string): T | undefined {
+    const key = checkoutKey(path);
+    if (!this.contexts.has(key)) return undefined;
+    const context = this.contexts.get(key) as T;
+    this.contexts.delete(key);
+    this.contexts.set(key, context);
+    return context;
+  }
+
+  evict(path: string): boolean {
+    return this.contexts.delete(checkoutKey(path));
+  }
+
+  clear(): void {
+    this.contexts.clear();
+  }
 }
 
 interface ScrollPosition { top: number; left: number }

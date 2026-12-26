@@ -27,6 +27,7 @@
   import { api, listenEvent } from "../api";
   import { normalizeError } from "../errors";
   import { isRemoteRepositoryKey } from "../remote-worktree";
+  import { checkoutKey } from "../workspaces";
   import {
     MAX_PANES_PER_GROUP,
     MAX_TERMINALS_PER_REPO,
@@ -352,6 +353,86 @@
       if (disposed || path !== repo || !open || created || bootErrors[repo]) return;
     }
     await create(profile, false);
+  }
+
+  /**
+   * 清理指定仓库在终端面板中的前端元数据（关闭标签并终止该仓库终端后调用）。
+   * 仅删除该仓库关联的布局、会话信息、连接映射、错误与不再被其他仓库共享的终端类型缓存，不干扰其他打开中的仓库。
+   */
+  export function cleanupRepo(repoPath: string): void {
+    const targetKey = checkoutKey(repoPath);
+    const matches = (candidate: string) => candidate === repoPath || checkoutKey(candidate) === targetKey;
+
+    const matchingRepos = new Set<string>([repoPath]);
+    for (const key of Object.keys(layouts)) if (matches(key)) matchingRepos.add(key);
+    for (const key of connections.keys()) if (matches(key)) matchingRepos.add(key);
+    for (const key of Object.keys(booting)) if (matches(key)) matchingRepos.add(key);
+    for (const key of Object.keys(bootErrors)) if (matches(key)) matchingRepos.add(key);
+    for (const key of Object.keys(errors)) if (matches(key)) matchingRepos.add(key);
+    for (const key of Object.keys(pendingCreate)) if (matches(key)) matchingRepos.add(key);
+
+    const removedConnections = new Set<string>();
+    let clearedActive = false;
+
+    for (const repo of matchingRepos) {
+      const existing = layouts[repo];
+      if (existing) {
+        const hadSessions = sessionCount(existing) > 0;
+        for (const group of existing.groups) {
+          for (const sessionId of group.panes) {
+            ending.delete(sessionId);
+            forget(sessionId);
+          }
+        }
+        delete layouts[repo];
+        if (hadSessions) onCountChange?.(0, repo);
+      }
+
+      const conn = connections.get(repo);
+      if (conn) {
+        removedConnections.add(conn);
+        connections.delete(repo);
+      }
+
+      delete booting[repo];
+      delete bootErrors[repo];
+      delete errors[repo];
+      delete pendingCreate[repo];
+      profiles.delete(repo);
+
+      if (closePrompt && matches(closePrompt.repo)) {
+        closePrompt = null;
+      }
+      if (path && matches(path)) clearedActive = true;
+    }
+
+    for (const conn of removedConnections) {
+      let stillReferenced = false;
+      for (const activeConn of connections.values()) {
+        if (activeConn === conn) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) profiles.delete(conn);
+    }
+
+    if (!isRemoteRepositoryKey(repoPath)) {
+      const hasOtherLocal = Object.keys(layouts).some((repo) => !isRemoteRepositoryKey(repo));
+      if (!hasOtherLocal) profiles.delete("local");
+    }
+
+    if (clearedActive) {
+      viewSequence += 1;
+      profileRequest += 1;
+      menu = null;
+      renaming = null;
+      dropTarget = null;
+      findOpen = false;
+      findQuery = "";
+      findResult = null;
+      findMiss = false;
+    }
   }
 
   async function closeSession(sessionId: string) {

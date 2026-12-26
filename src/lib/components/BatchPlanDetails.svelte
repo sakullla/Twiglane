@@ -4,6 +4,7 @@
   import { isImeComposing } from "../shortcut-bindings.svelte";
   import type { BatchSyncPreview } from "../types";
   import { statusMark } from "../ui";
+  import EmptyState from "./EmptyState.svelte";
   import Icon from "./Icon.svelte";
 
   let { plan, planned, open, onToggle }: {
@@ -101,7 +102,14 @@
       </div>
     {/if}
     {#if !commits.length && !files.length}
-      <div class="empty-detail">没有匹配的提交或文件</div>
+      <EmptyState
+        compact
+        announce
+        icon="search"
+        title="没有匹配的提交或文件"
+        description={words.length ? "尝试更换关键字或清除筛选条件。" : null}
+        secondaryAction={words.length ? { label: "清除筛选", icon: "x", run: () => { filter(""); field?.focus(); } } : null}
+      />
     {:else}
       <div class="columns">
         {#if commits.length}
@@ -178,7 +186,6 @@
   .section-title { min-height: var(--control-h-24); justify-content: space-between; font-weight: var(--weight-medium); }
   .filter-row { margin-bottom: var(--space-8); gap: var(--space-8); }
   .filter-row .field { flex: 1 1 240px; max-width: 480px; }
-  .empty-detail { padding-block: var(--space-8); }
   .columns { display: grid; gap: var(--space-12); }
   .columns > div { min-width: 0; }
   @container (min-width: 650px) {

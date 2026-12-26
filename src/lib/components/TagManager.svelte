@@ -1,6 +1,26 @@
 <script lang="ts" module>
+  import { checkoutKey } from "../workspaces";
+
   /** 每个实例的列表 ID：分支弹窗与标签视图可能同时存在，不能共用一个 id。 */
   let listSequence = 0;
+
+  /** 标签签名验证缓存上限（LRU）。 */
+  export const TAG_VERIFY_CACHE_LIMIT = 128;
+
+  interface TagVerifyCacheHandle {
+    evict: (key: string | null) => boolean;
+  }
+  const tagVerifyCacheHandles = new Set<TagVerifyCacheHandle>();
+
+  /** 释放指定仓库（或不传路径时释放全部存活实例）的标签签名验证缓存。 */
+  export function evictTagVerifyCache(repoPath?: string): boolean {
+    const key = repoPath ? checkoutKey(repoPath) : null;
+    let evicted = false;
+    for (const handle of tagVerifyCacheHandles) {
+      if (handle.evict(key)) evicted = true;
+    }
+    return evicted;
+  }
 
   /** R1 以标签目标提交为起点新建分支 / 工作区的请求：交给宿主的分支创建流程（起点显示为 label）。 */
   export interface TagBranchRequest {
@@ -779,6 +799,9 @@
 
   onDestroy(() => {
     disposed = true;
+    tagVerifyCacheHandles.delete(verifyCacheHandle);
+    verifyCache = new Map();
+    verifying = new Set();
     contexts?.save(initialPath, {
       query, selectedName, series: selectedSeries, scrollTop,
       draft: hasDraft() ? { expanded: creating, name, nameTouched, target, targetSummary, message, sign: signTag } : null,
@@ -1446,15 +1469,60 @@
   }
 
   /* ---------------------------------------------------------------- *
-   * R5 签名验证（只读）：详情打开或用户点「验证」时执行，结果按 (名称, 标签对象) 缓存
+   * R5 签名验证（只读）：详情打开或用户点「验证」时执行，结果按 (名称, 标签对象) 缓存（LRU 上限）
    * ---------------------------------------------------------------- */
+
+  let verifyRepoKey = untrack(() => checkoutKey(opened.summary.path));
+
+  export function clearVerifyCache(): void {
+    if (verifyCache.size > 0) verifyCache = new Map();
+    if (verifying.size > 0) verifying = new Set();
+  }
+
+  const verifyCacheHandle: TagVerifyCacheHandle = {
+    evict: (key) => {
+      if (key !== null && checkoutKey(opened.summary.path) !== key) return false;
+      const had = verifyCache.size > 0 || verifying.size > 0;
+      clearVerifyCache();
+      return had;
+    },
+  };
+  tagVerifyCacheHandles.add(verifyCacheHandle);
+
+  // 切换仓库时立即清空旧仓库的签名验证缓存，不跨仓库残留。
+  $effect(() => {
+    const nextRepoKey = checkoutKey(opened.summary.path);
+    if (nextRepoKey === verifyRepoKey) return;
+    verifyRepoKey = nextRepoKey;
+    untrack(() => clearVerifyCache());
+  });
+
+  function touchVerifyKey(key: string) {
+    const value = verifyCache.get(key);
+    if (value === undefined) return;
+    verifyCache.delete(key);
+    verifyCache.set(key, value);
+  }
 
   function storeVerification(results: readonly TagVerifyResult[]) {
     if (results.length === 0) return;
     const next = new Map(verifyCache);
+    const selectedKey = selectedTag ? tagVerifyKey(selectedTag) : null;
     for (const result of results) {
       const tag = rawTags.find((item) => item.name === result.name);
-      next.set(tag ? tagVerifyKey(tag) : `${result.name}\u0000${result.tagOid}`, result);
+      const key = tag ? tagVerifyKey(tag) : `${result.name}\u0000${result.tagOid}`;
+      next.delete(key);
+      next.set(key, result);
+    }
+    if (selectedKey && next.has(selectedKey)) {
+      const activeResult = next.get(selectedKey)!;
+      next.delete(selectedKey);
+      next.set(selectedKey, activeResult);
+    }
+    while (next.size > TAG_VERIFY_CACHE_LIMIT) {
+      const oldest = next.keys().next().value;
+      if (oldest === undefined || oldest === selectedKey) break;
+      next.delete(oldest);
     }
     verifyCache = next;
   }
@@ -1492,7 +1560,11 @@
     if (!tag?.signed || isRemoteOnly(tag) || typeof api.tagVerify !== "function") return;
     const key = tagVerifyKey(tag);
     untrack(() => {
-      if (verifyCache.has(key) || verifying.has(key)) return;
+      if (verifyCache.has(key)) {
+        touchVerifyKey(key);
+        return;
+      }
+      if (verifying.has(key)) return;
       void verifyTag(tag, true);
     });
   });

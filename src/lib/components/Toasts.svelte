@@ -74,17 +74,29 @@
           </div>
         {/if}
       </div>
-      <button type="button" class="icon-btn sm" aria-label="关闭通知" onclick={() => store.dismiss(toast.id)}><Icon name="x" size={14} /></button>
+      <button type="button" class="icon-btn sm toast-dismiss" aria-label="关闭通知" onclick={() => store.dismiss(toast.id)}><Icon name="x" size={14} /></button>
     </div>
   {/each}
 </div>
 
 <style>
   .toast.info {
+    border-color: color-mix(in srgb, var(--info) 32%, var(--border-strong));
     box-shadow: inset 3px 0 0 var(--info), var(--shadow-lg);
   }
   .toast.info .toast-icon {
     color: var(--info);
+  }
+  .toast-dismiss {
+    flex: none;
+    margin-top: -2px;
+  }
+  .toast-dismiss:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .toast-message {
+    overflow-wrap: anywhere;
   }
   .toast-more {
     pointer-events: auto;
@@ -92,9 +104,10 @@
     padding: var(--space-2) var(--space-8);
     border-radius: var(--radius-pill);
     background: var(--surface-glass);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-strong);
     color: var(--fg-muted);
     font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
   }
   .toast-count {
     display: inline-block;

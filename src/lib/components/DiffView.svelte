@@ -494,6 +494,19 @@
   /** 所有代码块都被过滤掉：不能报成「没有文本差异」。 */
   let filteredAll = $derived(whitespaceFilter.hunks.size > 0 && lines.length === 0);
   let metaOnly = $derived(shown.lines.length === 0 && shown.meta.length > 0);
+  let renameFrom = $derived.by(() => {
+    for (const line of shown.meta) {
+      const match = line.match(/^rename from (.+)$/);
+      if (match) return match[1].trim();
+    }
+    return null;
+  });
+  let diffSizeBadge = $derived(
+    currentDiff ? binarySizeText(currentDiff.oldSize, currentDiff.newSize) : null,
+  );
+  let remainingDiffLines = $derived(
+    currentDiff ? Math.max(0, currentDiff.totalLines - (currentDiff.offset + currentDiff.lines.length)) : 0,
+  );
   let sideRows = $derived(renderMode === "split" ? toSideRows(lines) : []);
   let total = $derived(renderMode === "split" ? sideRows.length : lines.length);
   let rowKinds = $derived(
@@ -2875,6 +2888,9 @@
           {:else if !readOnly && selection.side === "staged"}
             <span class="diff-side staged">已暂存</span>
           {/if}
+          {#if renameFrom && !metaOnly}
+            <span class="diff-rename-pill" data-diff-rename title={`重命名自 ${renameFrom}`}>← {renameFrom}</span>
+          {/if}
           {#if showStats && currentDiff}
             <LineCounts
               stat={currentDiff.binary
@@ -3838,9 +3854,26 @@
       <div class="diff-hbar" aria-hidden="true" tabindex="-1" bind:this={hbar}><div style={`width:${trackWidth}px`}></div></div>
     {/if}
     {#if currentDiff.offset + currentDiff.lines.length < currentDiff.totalLines}
-      <div class="diff-more">
-        <p class="hint">已显示 {currentDiff.lines.length} / {currentDiff.totalLines} 行。</p>
-        <button type="button" class="btn btn-secondary btn-sm" title={disabled || loading ? BUSY_REASON : undefined} disabled={disabled || loading} onclick={onLoadMore}>继续加载</button>
+      <div class="diff-more" data-diff-more>
+        <p class="hint">
+          已显示 {currentDiff.lines.length} / {currentDiff.totalLines} 行{#if remainingDiffLines > 0}（剩余 {remainingDiffLines} 行）{/if}{#if diffSizeBadge} · {diffSizeBadge.text}{/if}。
+        </p>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          title={disabled || loading ? BUSY_REASON : `继续加载剩余 ${remainingDiffLines} 行差异`}
+          disabled={disabled || loading}
+          onclick={onLoadMore}
+        >
+          {#if loading}<span class="spinner" aria-hidden="true"></span>正在加载…{:else}继续加载{/if}
+        </button>
+      </div>
+    {:else if currentDiff.truncated}
+      <div class="diff-more diff-truncated-banner" role="status" data-diff-truncated-banner>
+        <Icon name="info" size={13} />
+        <p class="hint">
+          差异过大已截断（共 {currentDiff.totalLines} 行{#if diffSizeBadge} · {diffSizeBadge.text}{/if}），按块与按行操作暂不可用。
+        </p>
       </div>
     {/if}
   {/if}
@@ -3947,8 +3980,42 @@
     color: var(--warning-text, var(--fg-muted));
   }
 
-  .diff-toolbar .file-nav-pos {
+  .diff-toolbar .file-nav-pos,
+  .diff-toolbar :global(.diff-stats),
+  .diff-toolbar :global(.diff-stats span),
+  .binary-size,
+  .binary-delta,
+  .diff-more .hint,
+  .diff-find-note,
+  .find-count {
     font-variant-numeric: tabular-nums;
+  }
+
+  .diff-rename-pill {
+    display: inline-flex;
+    align-items: center;
+    max-width: 220px;
+    height: var(--control-h-20);
+    padding: 0 var(--space-6);
+    border-radius: var(--radius-xs);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 0 1 auto;
+  }
+
+  .diff-truncated-banner {
+    gap: var(--space-8);
+    color: var(--fg-muted);
+  }
+
+  .diff-truncated-banner > :global(.icon) {
+    flex: none;
+    color: var(--warning-text);
   }
 
   .diff-pick-actions {
@@ -4020,14 +4087,26 @@
     color: var(--syn-function);
   }
 
+  .diff-line.hunk:hover,
+  .side-row:hover .side-hunk {
+    background: color-mix(in srgb, var(--hunk-bg) 80%, var(--hover));
+  }
+
   .hunk-actions .hunk-btn,
-  .line-pick {
+  .line-pick,
+  .line-comment {
     transition: var(--transition-colors);
   }
 
   .hunk-actions .hunk-btn:focus-visible,
   .line-pick:focus-visible,
-  .hunk-sticky-caption:focus-visible {
+  .line-comment:focus-visible,
+  .hunk-sticky-caption:focus-visible,
+  .diff-eol-pill:focus-visible,
+  .diff-ws-note-btn:focus-visible,
+  .diff-rule-pill:focus-visible,
+  .diff-tool-option:focus-visible,
+  .diff-more button:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 1px;
   }

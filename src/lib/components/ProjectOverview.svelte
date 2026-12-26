@@ -7,15 +7,18 @@
   import type { WorktreeItem } from "../types";
   import { relativeTime } from "../ui";
   import { queryTokens } from "../palette-match";
-  import { isImeComposing } from "../shortcut-bindings.svelte";
+  import { isImeComposing, isTextEntry } from "../shortcut-bindings.svelte";
   import { isRemoteRepositoryKey } from "../remote-worktree";
   import { pathDivergence, repeatedNames } from "../recent";
   import { OverviewReader } from "../overview-reader";
   import { checkoutKey } from "../workspaces";
   import {
-    localLocation, locationIssue, matchOverview, overviewIdentity, OverviewVerification,
-    priority, trackingLabel, type OverviewMemory,
+    formatCompactOverviewPath, formatOverviewPath, groupLocationsByBranch, localLocation,
+    locationIssue, matchOverview, overviewIdentity, OverviewVerification, priority,
+    readOverviewDensity, readOverviewGrouping, saveOverviewDensity, saveOverviewGrouping,
+    trackingLabel, type OverviewDensity, type OverviewGrouping, type OverviewMemory,
   } from "../overview";
+  import EmptyState from "./EmptyState.svelte";
   import OverviewBatchReview from "./OverviewBatchReview.svelte";
   import OverviewInspector from "./OverviewInspector.svelte";
   import Icon from "./Icon.svelte";
@@ -44,6 +47,14 @@
     onFavorite,
     favoriteBusy = false,
     onOpenRepo,
+    onOpenFile,
+    onOpenSelectedTabs,
+    onRefreshSelectedSsh,
+    onRemoveLocation,
+    onRelocateLocation,
+    onRevealLocation,
+    onOpenTerminalLocation,
+    onCopyLocationPath,
     onBack,
     onWriting,
     onEnd,
@@ -61,6 +72,14 @@
     onFavorite?: (row: ProjectLocation) => void;
     favoriteBusy?: boolean;
     onOpenRepo?: (path: string, projectHostId?: string) => void;
+    onOpenFile?: (row: ProjectLocation, filePath: string) => void;
+    onOpenSelectedTabs?: (rows: ProjectLocation[]) => void;
+    onRefreshSelectedSsh?: (rows: ProjectLocation[]) => void;
+    onRemoveLocation?: (row: ProjectLocation) => void;
+    onRelocateLocation?: (row: ProjectLocation) => void;
+    onRevealLocation?: (row: ProjectLocation) => void;
+    onOpenTerminalLocation?: (row: ProjectLocation) => void;
+    onCopyLocationPath?: (row: ProjectLocation) => void;
     onBack?: () => void;
     onWriting: (writing: boolean) => void;
     onEnd?: (items: WorktreeItem[]) => void;
@@ -76,6 +95,10 @@
   let openingFocus = "";
   let scroll = $state(saved.scroll ?? 0);
   let listHeight = $state(0);
+  let listScrollHeight = $state(0);
+  let density = $state<OverviewDensity>(readOverviewDensity());
+  let grouping = $state<OverviewGrouping>(readOverviewGrouping());
+  const collapsedGroups = new SvelteSet<string>();
   let shiftAnchor = "";
   const focusIndex = saved.focusIndex ?? 0;
   let info = $state("");
@@ -138,9 +161,14 @@
   });
   const active = $derived(matches.find((row) => row.key === focus) ?? matches[0]);
   const activeIndex = $derived(active ? matches.indexOf(active) : -1);
+  const isFiltered = $derived(filter !== "all" || query.trim().length > 0);
+  const branchGroups = $derived(grouping === "branch" ? groupLocationsByBranch(matches, statuses) : []);
   // 小清单直接呈现。长清单保留当前焦点节点，滚动及跨页跳转时不让键盘焦点掉到页面上。
-  const rowHeight = 54;
-  const virtual = $derived(matches.length > 100 && listHeight > 0);
+  const rowHeight = $derived(density === "compact" ? 34 : 54);
+  const virtual = $derived(grouping === "flat" && matches.length > 100 && listHeight > 0);
+  const canScrollDown = $derived(
+    listHeight > 0 && listScrollHeight > listHeight + 2 && scroll + listHeight < listScrollHeight - 2,
+  );
   const rendered = $derived.by(() => {
     if (!virtual) return matches.map((row, index) => ({ row, index }));
     const first = Math.max(0, Math.floor(scroll / rowHeight) - 6);
@@ -153,6 +181,15 @@
   const selectable = $derived(matches.filter(canSelect));
   const all = $derived(selectable.length > 0 && selectable.every((row) => checked.has(overviewIdentity(row))));
   const selected = $derived(locations.filter((row) => checked.has(overviewIdentity(row))));
+  const selectedSsh = $derived(selected.filter((row) => !!row.projectHostId && !!row.path));
+  const uncheckedVisibleSsh = $derived(
+    matches.filter((row) => {
+      if (!row.projectHostId || !row.path) return false;
+      const status = statuses.get(row.key);
+      return !status || status.status !== "ready" || status.remoteCheckStale;
+    }),
+  );
+  const sshRefreshTargets = $derived(selectedSsh.length > 0 ? selectedSsh : uncheckedVisibleSsh);
   const hidden = $derived(selected.filter((row) => !visible.has(row.key)).length);
   const invalidSelection = $derived(selected.some((row) => !canSelect(row)));
   const disabledReason = $derived(busy || blockedReason || (invalidSelection ? "请重新核对不可用的位置" : selected.length ? null : "请先勾选仓库"));
@@ -162,6 +199,68 @@
   const completed = $derived(plans.filter((item) => item.state === "done").length);
   const failed = $derived(plans.filter((item) => item.state === "failed").map((item) => item.location));
   const uncertain = $derived(plans.filter((item) => item.state === "uncertain").length);
+
+  function setDensity(next: OverviewDensity) {
+    if (density === next) return;
+    density = next;
+    saveOverviewDensity(next);
+  }
+
+  function setGrouping(next: OverviewGrouping) {
+    if (grouping === next) return;
+    grouping = next;
+    saveOverviewGrouping(next);
+    scroll = 0;
+    if (rows) rows.scrollTop = 0;
+  }
+
+  function toggleGroupCollapsed(groupKey: string) {
+    if (collapsedGroups.has(groupKey)) collapsedGroups.delete(groupKey);
+    else collapsedGroups.add(groupKey);
+  }
+
+  function toggleGroupSelection(groupRows: readonly ProjectLocation[]) {
+    if (busy) return;
+    const eligibleRows = groupRows.filter(canSelect);
+    if (!eligibleRows.length) return;
+    const allChecked = eligibleRows.every((row) => checked.has(overviewIdentity(row)));
+    for (const row of eligibleRows) {
+      if (allChecked) checked.delete(overviewIdentity(row));
+      else checked.add(overviewIdentity(row));
+    }
+    shiftAnchor = "";
+    removed = 0;
+    info = "";
+    if (!checked.size) selectionOpen = false;
+    floating = false;
+  }
+
+  function filterByBranch(branchName: string) {
+    const clean = branchName.trim();
+    if (!clean) return;
+    const token = `branch:${clean}`;
+    const existing = query.trim().split(/\s+/).filter(Boolean);
+    const sameActive = existing.some((item) => item.toLowerCase() === token.toLowerCase());
+    const kept = existing.filter((item) => !item.toLowerCase().startsWith("branch:"));
+    query = sameActive ? kept.join(" ") : [...kept, token].join(" ");
+    chooseFilter(filter);
+  }
+
+  function resetFilters() {
+    query = "";
+    chooseFilter("all");
+    search?.focus();
+  }
+
+  $effect(() => {
+    void matches.length;
+    void density;
+    void grouping;
+    void collapsedGroups.size;
+    void listHeight;
+    void scroll;
+    listScrollHeight = rows?.scrollHeight ?? 0;
+  });
 
   function score(row: ProjectLocation) {
     if (verification.needed(row.path)) return 7;
@@ -341,30 +440,82 @@
     if (isImeComposing(event) || event.defaultPrevented || event.altKey) return;
     if (preparing && event.key === "Escape") return;
     const key = event.key;
+    const lower = key.toLowerCase();
     const index = row ? matches.indexOf(row) : -1;
     if (event.ctrlKey || event.metaKey) {
-      if (!row || key.toLowerCase() !== "a" || event.shiftKey) return;
+      if (!row || lower !== "a" || event.shiftKey) return;
       selectVisible();
     } else if (row && key === " ") {
       focus = row.key;
       toggle(row, event.shiftKey);
+    } else if (row && lower === "x") {
+      focus = row.key;
+      toggle(row, event.shiftKey);
     } else if (event.shiftKey) return;
-    else if (key === "ArrowDown" || key === "ArrowUp" ||
+    else if (key === "ArrowDown" || key === "ArrowUp" || (row && (lower === "j" || lower === "k")) ||
         (row && ["PageDown", "PageUp", "Home", "End"].includes(key))) {
       const by = key.startsWith("Page") ? Math.max(1, Math.floor(listHeight / rowHeight) - 1) : 1;
+      const down = key.endsWith("Down") || lower === "j";
       const next = key === "Home" ? 0 : key === "End" ? matches.length - 1 :
-        index < 0 ? key === "ArrowUp" ? matches.length - 1 : 0 :
-        index + (key.endsWith("Down") ? by : -by);
+        index < 0 ? (down ? 0 : matches.length - 1) :
+        index + (down ? by : -by);
       focus = matches[Math.max(0, Math.min(matches.length - 1, next))]?.key ?? "";
       interacted = true;
       void focusRow();
     } else if (key === "Enter" && active) open(row ?? active);
     else if (row && key === "ArrowRight") void showDetails(row);
-    else if (row && key === "/") search?.focus();
+    else if (row && lower === "i") {
+      if (showInspector && active === row) closeDetail();
+      else void showDetails(row);
+    } else if (row && key === "/") search?.focus();
     else if (key === "Escape" && !row && query) clearSearch();
     else if (key === "Escape" && selectionOpen) closeSelection();
     else if (key === "Escape" && showInspector && active) closeDetail();
     else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function overviewKeys(event: KeyboardEvent) {
+    if (stage !== "list" || preparing) {
+      stageKeys(event);
+      return;
+    }
+    if (isImeComposing(event) || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (isTextEntry(event.target)) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (target?.closest(".inspector")) return;
+    const key = event.key;
+    const lower = key.toLowerCase();
+    const onInteractive = Boolean(target?.closest("button, a, input, [role='menuitem'], [role='option']"));
+
+    if (lower === "x" && active) {
+      focus = active.key;
+      toggle(active, event.shiftKey);
+    } else if (event.shiftKey) {
+      return;
+    } else if ((lower === "j" || key === "ArrowDown" || lower === "k" || key === "ArrowUp") && matches.length > 0) {
+      const down = lower === "j" || key === "ArrowDown";
+      const currentIdx = activeIndex >= 0 ? activeIndex : (down ? -1 : matches.length);
+      const nextIdx = Math.max(0, Math.min(matches.length - 1, currentIdx + (down ? 1 : -1)));
+      focus = matches[nextIdx]?.key ?? "";
+      interacted = true;
+      void focusRow();
+    } else if ((key === " " && !onInteractive) || lower === "i") {
+      if (showInspector) closeDetail();
+      else if (active) void showDetails(active);
+    } else if (key === "Enter" && !onInteractive && active) {
+      open(active);
+    } else if (key === "/") {
+      search?.focus();
+    } else if (key === "Escape") {
+      if (query) clearSearch();
+      else if (selectionOpen) closeSelection();
+      else if (showInspector && active) closeDetail();
+      else return;
+    } else {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
   }
@@ -400,6 +551,19 @@
 
   export function refreshLocal() {
     if (!commandStatus().refreshBlocked) void load();
+  }
+
+  export async function refreshLocations(targetRows: ProjectLocation[]) {
+    if (busy || stage !== "list" || !targetRows.length) return;
+    info = "";
+    busy = "正在核对选中位置";
+    try {
+      await refresh(targetRows, "selected");
+    } catch (error) {
+      info = normalizeError(error).message;
+    } finally {
+      busy = "";
+    }
   }
 
   async function load(target?: ProjectLocation) {
@@ -602,7 +766,7 @@
   onpointerdowncapture={() => interacted = true}
   onwheelcapture={() => interacted = true}
   onkeydowncapture={() => interacted = true}
-  onkeydown={(event) => { if (stage !== "list" || preparing) stageKeys(event); }} class:is-workbench={layout === "workbench"} data-overview-layout={layout}
+  onkeydown={overviewKeys} class:is-workbench={layout === "workbench"} data-overview-layout={layout} data-density={density}
   aria-label="项目仓库总览" bind:clientWidth={width}>
   {#if stage === "list"}
     <header class="overview-head controls">
@@ -616,15 +780,34 @@
       {#if result}
         <button type="button" class="btn btn-ghost btn-sm" title={busy || "查看上一次同步结果"} disabled={!!busy} onclick={showResult}><Icon name="history" size={14} />上次结果</button>
       {/if}
+      {#if onRefreshSelectedSsh && sshRefreshTargets.length > 0}
+        <button type="button" class="btn btn-secondary btn-sm" data-overview-refresh-ssh
+          title={busy || blockedReason || `显式连接并核对 ${sshRefreshTargets.length} 个 SSH 仓库状态`}
+          disabled={!!busy || !!blockedReason}
+          onclick={() => onRefreshSelectedSsh?.(sshRefreshTargets)}>
+          <Icon name="cloud" size={13} />刷新选中 SSH ({sshRefreshTargets.length})
+        </button>
+      {/if}
       <button type="button" class="btn btn-secondary btn-sm" title={commandStatus().refreshBlocked ?? "仅读取本机工作区和已有的上游记录"} disabled={!!commandStatus().refreshBlocked} onclick={refreshLocal}><Icon name="refresh" size={13} />刷新本机</button>
       {#if onManage}
-        <button type="button" class="btn btn-primary btn-sm" title={busy || "管理项目成员"} disabled={!!busy} onclick={() => onManage?.()}><Icon name="plus" size={14} />添加仓库</button>
+        <button type="button" class="btn btn-secondary btn-sm" title={busy || "管理项目成员"} disabled={!!busy} onclick={() => onManage?.()}><Icon name="plus" size={14} />添加仓库</button>
       {/if}
     </header>
     <div class="controls tools">
       <div class="filters" role="group" aria-label="仓库状态">
         {#each filters as option (option.value)}
-          <button type="button" class:problem-count={option.value === "issues" && option.count > 0} class:conflict-count={option.value === "conflict" && option.count > 0} aria-pressed={filter === option.value} onclick={() => chooseFilter(option.value)}>
+          <button
+            type="button"
+            class:zero={option.value !== "all" && option.count === 0}
+            class:problem-count={option.value === "issues" && option.count > 0}
+            class:conflict-count={option.value === "conflict" && option.count > 0}
+            class:dirty-count={option.value === "dirty" && option.count > 0}
+            class:sync-count={option.value === "sync" && option.count > 0}
+            data-filter-chip={option.value}
+            data-count={option.count}
+            aria-pressed={filter === option.value}
+            onclick={() => chooseFilter(option.value)}
+          >
             {option.label}<span>{option.count}</span>
           </button>
         {/each}
@@ -633,7 +816,7 @@
         value={filter} options={FILTER_OPTIONS} width={180} onChange={chooseFilter} />
       <div class="field sm">
         <Icon name="search" size={14} />
-        <input data-overview-search bind:this={search} aria-label="搜索仓库或分支" bind:value={query} placeholder="搜索仓库、分支或状态" title="多个关键词用空格分开，可搜索路径、主机、分支、上游或状态"
+        <input data-overview-search bind:this={search} aria-label="搜索仓库或分支" bind:value={query} placeholder="搜索仓库、分支或状态" title="多个关键词用空格分开，可搜索路径、主机、分支、上游或状态（按 / 聚焦）"
           oninput={() => chooseFilter(filter)} onkeydown={(event) => navigate(event)} />
         {#if query}
           <button type="button" class="field-clear" aria-label="清除搜索" onclick={clearSearch}><Icon name="x" size={12} /></button>
@@ -642,9 +825,143 @@
       <SelectMenu label="排列仓库" variant="chip" value={order} width={160}
         options={[{ value: "default", label: "默认排序" }, { value: "priority", label: "异常优先" }, { value: "name", label: "按名称" }]}
         onChange={changeOrder} />
-      <button type="button" class="icon-btn sm" bind:this={detailButton} aria-label="切换仓库详情" title={active ? "仓库详情" : "当前没有可查看的位置"} aria-pressed={showInspector && !!active}
+      <div class="segmented overview-grouping" role="group" aria-label="分组方式" data-overview-grouping={grouping}>
+        <button type="button" aria-pressed={grouping === "flat"} title="平铺列表" onclick={() => setGrouping("flat")}>列表</button>
+        <button type="button" aria-pressed={grouping === "branch"} title="按当前分支分组" onclick={() => setGrouping("branch")}>按分支</button>
+      </div>
+      <div class="segmented overview-density" role="group" aria-label="列表密度" data-overview-density={density}>
+        <button type="button" aria-pressed={density === "compact"} title="紧凑单行密度" onclick={() => setDensity("compact")}>紧凑</button>
+        <button type="button" aria-pressed={density === "comfortable"} title="舒适双行密度" onclick={() => setDensity("comfortable")}>舒适</button>
+      </div>
+      <button type="button" class="icon-btn sm" bind:this={detailButton} aria-label="切换仓库详情" title={active ? "仓库详情（i）" : "当前没有可查看的位置"} aria-pressed={showInspector && !!active}
         disabled={!active} onclick={() => { if (showInspector) { returnToToggle = true; closeDetail(); } else if (active) void showDetails(active, true); }}><Icon name="sidebar" size={15} /></button>
+      {#if isFiltered}
+        <div class="filter-summary" data-overview-filter-summary role="status">
+          <span>显示 {matches.length} / 共 {locations.length}</span>
+          <button type="button" class="btn btn-ghost btn-xs filter-reset-btn" onclick={resetFilters}>
+            <Icon name="x" size={11} />清除筛选
+          </button>
+        </div>
+      {/if}
     </div>
+    {#snippet locationRow(row: ProjectLocation, index: number, absolute: boolean)}
+      {@const status = statuses.get(row.key)}
+      {@const chosen = checked.has(overviewIdentity(row))}
+      {@const current = !!row.path && !!currentPath && checkoutKey(row.path) === checkoutKey(currentPath)}
+      {@const issue = locationIssue(row, status, errors.get(row.key))}
+      {@const unverified = verification.needed(row.path)}
+      {@const isMissing = Boolean(status?.missing || status?.status === "missing")}
+      {@const isUnbound = !row.path || (!row.projectHostId && isRemoteRepositoryKey(row.path))}
+      {@const isReadError = !isMissing && !isUnbound && !row.projectError && Boolean(errors.has(row.key) || status?.status === "unknown")}
+      {@const canRelocate = (isMissing || isUnbound) && Boolean(onRelocateLocation || onManage)}
+      {@const canRemove = isMissing && Boolean(onRemoveLocation)}
+      {@const hasRecovery = isReadError || canRelocate || canRemove}
+      {@const note = unverified ? "请先到单仓核对结果" : issue ? [issue.label, issue.reason].filter(Boolean).join(" · ") : ""}
+      {@const ref = status?.branch ?? status?.detached ?? "未检出分支"}
+      {@const hasBranchFilter = Boolean(status?.status === "ready" && !issue && (status.branch || status.detached))}
+      {@const displayPathText = duplicates.get(row.key) ?? (density === "compact" ? formatCompactOverviewPath(row.name, row.displayPath) : formatOverviewPath(row.displayPath))}
+      <div class="location columns" role="listitem" aria-posinset={index + 1} aria-setsize={matches.length}
+        style:height={rowHeight + "px"} style:top={absolute ? index * rowHeight + "px" : undefined}
+        class:chosen class:focused={active === row} class:current class:has-recovery={hasRecovery}
+        data-focused={active === row ? "true" : undefined}
+        data-chosen={chosen ? "true" : undefined}>
+        <input type="checkbox" class="checkbox" aria-label={"选择 " + row.name + " " + row.displayPath}
+          tabindex={active === row ? 0 : -1} checked={chosen} disabled={!!busy || !canSelect(row)}
+          title={busy || (canSelect(row) ? "加入批量同步，按住 Shift 连选（快捷键 x）" : note)}
+          onclick={(event) => toggle(row, event.shiftKey)} />
+        <button type="button" class="inspect" tabindex={active === row ? 0 : -1} aria-label={"查看 " + row.name + " " + row.host + " " + row.displayPath}
+          aria-current={active === row ? "true" : undefined}
+          aria-describedby={instanceId + "-status-" + index}
+          title={row.name + " · " + row.host + " · " + row.displayPath + (status?.missing || !row.path ? "" : "\n双击打开仓库")}
+          onkeydown={(event) => navigate(event, row)}
+          onclick={() => void showDetails(row)}
+          ondblclick={() => open(row)}>
+          <span class="sr-only" id={instanceId + "-status-" + index}>{note || (status ? [ref,
+            status.conflicted ? status.conflicted + " 个冲突" : status.dirty == null ? "改动未知" : status.dirty ? "有改动" : "干净",
+            status.upstream ? "本地上游记录，待推送 " + (status.ahead ?? "未知") + "，待拉取 " + (status.behind ?? "未知") : "无上游"].join(" · ") : "")}</span>
+          <span class="identity">
+            <span class="location-mark" class:remote={!!row.projectHostId} class:problem={issue?.problem} aria-hidden="true">
+              <Icon name={issue?.problem ? "alert-circle" : row.projectHostId ? "cloud" : status?.linked ? "layers" : current ? "folder-open" : "folder"} size={density === "compact" ? 14 : 16} />
+            </span>
+            <span class="identity-copy">
+              <strong title={row.name}>{row.name}</strong>
+              <small>
+                {#if current}<span>当前</span>{/if}
+                {#if status?.linked}<span>工作树</span>{/if}
+                {#if row.host !== "本机"}<span>{row.host}</span>{/if}
+                <span class="path-label" class:distinct={duplicates.has(row.key)} title={row.displayPath}><bdi>{displayPathText}</bdi></span>
+              </small>
+            </span>
+          </span>
+          {#if status?.status === "ready" && !issue}
+            <span class="branch-spacer" aria-hidden="true"></span>
+            <span class="fact" title={"读取于 " + time(status.checkedAtMs)}>
+              {#if unverified}<span class="danger">结果待核对</span>
+              {:else if status.conflicted}<span class="conflicts"><Icon name="alert-circle" size={12} />{status.conflicted} 冲突</span>
+              {:else if status.dirty == null}<span class="warning">改动未知</span>
+              {:else if status.dirty}<span class="warning">{status.changed ?? "?"} 个改动</span>
+              {:else}<Icon name="check" size={12} />干净{/if}
+            </span>
+            <span class="tracking" class:ahead={!!status.upstream && !!(status.ahead || status.behind)}
+              class:diverged={!!(status.upstream && status.ahead && status.behind)}
+              title={status.upstream ? status.upstream + " · 本地上游记录 · 待推送 " + (status.ahead ?? "?") + " · 待拉取 " + (status.behind ?? "?") : "无上游"}>
+              {trackingLabel(status)}
+            </span>
+            <small class="age" class:warning={status.remoteCheckStale} title={"远程 " + time(status.remoteCheckedAtMs)}>
+              {status.remoteCheckStale ? "已过期" : status.remoteCheckedAtMs ? relativeTime(status.remoteCheckedAtMs / 1000) : "未核对"}
+            </small>
+          {:else}
+            <span class="note" title={note}><span class:warning={issue?.problem || unverified}>{unverified ? "结果待核对" : issue?.label}</span><span>{unverified ? "请先到单仓核对结果" : issue?.reason}</span></span>
+          {/if}
+        </button>
+        {#if status?.status === "ready" && !issue}
+          <button
+            type="button"
+            class="branch branch-filter-btn mono"
+            tabindex="-1"
+            disabled={!hasBranchFilter}
+            data-branch-filter={ref}
+            aria-label={hasBranchFilter ? `按分支 ${ref} 筛选` : ref}
+            title={hasBranchFilter ? `${status.detached ? "游离 HEAD · " + ref : ref}（点击按此分支筛选）` : ref}
+            onclick={() => hasBranchFilter && filterByBranch(ref)}
+          >
+            <Icon name={status.detached ? "commit" : "branch"} size={13} /><span>{ref}</span>
+          </button>
+        {/if}
+        <div class="row-actions">
+          {#if isReadError}
+            <button type="button" class="btn btn-ghost btn-xs row-recovery" tabindex={active === row ? 0 : -1}
+              aria-label={"重试读取 " + row.name} title={busy || "重新读取仓库状态"} disabled={!!busy}
+              onclick={() => void load(row)}>
+              <Icon name="refresh" size={12} />重试
+            </button>
+          {/if}
+          {#if canRelocate}
+            <button type="button" class="btn btn-ghost btn-xs row-recovery" tabindex={active === row ? 0 : -1}
+              aria-label={"重新关联 " + row.name} title={busy || "重新定位或关联目录"} disabled={!!busy}
+              onclick={() => onRelocateLocation ? onRelocateLocation(row) : onManage?.(row)}>
+              重新关联
+            </button>
+          {/if}
+          {#if canRemove}
+            <button type="button" class="btn btn-ghost btn-xs row-recovery danger-action" tabindex={active === row ? 0 : -1}
+              aria-label={"移除缺失位置 " + row.name} title={busy || "从列表中移除缺失位置"} disabled={!!busy}
+              onclick={() => onRemoveLocation?.(row)}>
+              移除
+            </button>
+          {/if}
+          {#if onFavorite && row.repositoryId}
+            <button type="button" class="icon-btn sm favorite" class:starred={row.favorite} tabindex={active === row ? 0 : -1}
+              aria-label={(row.favorite ? "取消收藏 " : "收藏 ") + row.name + " " + row.displayPath}
+              title={row.favorite ? "取消收藏" : "收藏仓库"} aria-pressed={!!row.favorite} disabled={!!busy || favoriteBusy}
+              onclick={() => onFavorite?.(row)}><Icon name="star" size={14} /></button>
+          {:else if onOpenRepo && row.path && !hasRecovery}
+            <button type="button" class="btn btn-ghost btn-sm" tabindex={active === row ? 0 : -1} disabled={!!busy || status?.missing || (layout === "modal" && current)}
+              title={status?.missing ? note : row.displayPath} onclick={() => open(row)}>{current ? "当前" : "打开"}</button>
+          {/if}
+        </div>
+      </div>
+    {/snippet}
     <div class="surface">
       <div class="table">
         <div class="columns labels">
@@ -654,91 +971,80 @@
             disabled={!!busy || !selectable.length} onchange={() => selectVisible(all)} />
           <span>仓库 / 位置</span><span>分支</span><span>工作区</span><span title="相对已有的上游记录，↑ 待推送，↓ 待拉取">上游差异</span><span class="age">远程核对</span>
         </div>
-        <div class="rows" bind:this={rows} bind:clientHeight={listHeight} onscroll={(event) => scroll = event.currentTarget.scrollTop}>
+        <div class="rows" bind:this={rows} bind:clientHeight={listHeight} onscroll={(event) => {
+          scroll = event.currentTarget.scrollTop;
+          listScrollHeight = event.currentTarget.scrollHeight;
+        }}>
           <div class="row-content" role="list" aria-label="仓库位置" class:virtual style:height={virtual ? matches.length * rowHeight + "px" : undefined}>
-          {#each rendered as { row, index } (row.key)}
-            {@const status = statuses.get(row.key)}
-            {@const chosen = checked.has(overviewIdentity(row))}
-            {@const current = !!row.path && !!currentPath && checkoutKey(row.path) === checkoutKey(currentPath)}
-            {@const issue = locationIssue(row, status, errors.get(row.key))}
-            {@const unverified = verification.needed(row.path)}
-            {@const note = unverified ? "请先到单仓核对结果" : issue ? [issue.label, issue.reason].filter(Boolean).join(" · ") : ""}
-            {@const ref = status?.branch ?? status?.detached ?? "未检出分支"}
-            <div class="location columns" role="listitem" aria-posinset={index + 1} aria-setsize={matches.length}
-              style:height={rowHeight + "px"} style:top={virtual ? index * rowHeight + "px" : undefined}
-              class:chosen class:focused={active === row} class:current>
-              <input type="checkbox" class="checkbox" aria-label={"选择 " + row.name + " " + row.displayPath}
-                tabindex={active === row ? 0 : -1} checked={chosen} disabled={!!busy || !canSelect(row)}
-                title={busy || (canSelect(row) ? "加入批量同步，按住 Shift 连选" : note)}
-                onclick={(event) => toggle(row, event.shiftKey)} />
-              <button type="button" class="inspect" tabindex={active === row ? 0 : -1} aria-label={"查看 " + row.name + " " + row.host + " " + row.displayPath}
-                aria-current={active === row ? "true" : undefined}
-                aria-describedby={instanceId + "-status-" + index}
-                title={row.name + " · " + row.host + " · " + row.displayPath + (status?.missing || !row.path ? "" : "\n双击打开仓库")}
-                onkeydown={(event) => navigate(event, row)}
-                onclick={() => void showDetails(row)}
-                ondblclick={() => open(row)}>
-                <span class="sr-only" id={instanceId + "-status-" + index}>{note || (status ? [ref,
-                  status.conflicted ? status.conflicted + " 个冲突" : status.dirty == null ? "改动未知" : status.dirty ? "有改动" : "干净",
-                  status.upstream ? "本地上游记录，待推送 " + (status.ahead ?? "未知") + "，待拉取 " + (status.behind ?? "未知") : "无上游"].join(" · ") : "")}</span>
-                <span class="identity">
-                  <span class="location-mark" class:remote={!!row.projectHostId} class:problem={issue?.problem} aria-hidden="true">
-                    <Icon name={issue?.problem ? "alert-circle" : row.projectHostId ? "cloud" : status?.linked ? "layers" : current ? "folder-open" : "folder"} size={16} />
-                  </span>
-                  <span class="identity-copy">
-                    <strong>{row.name}</strong>
-                    <small>
-                      {#if current}<span>当前</span>{/if}
-                      {#if status?.linked}<span>工作树</span>{/if}
-                      {#if row.host !== "本机"}<span>{row.host}</span>{/if}
-                      <span class="path-label" class:distinct={duplicates.has(row.key)}><bdi>{duplicates.get(row.key) ?? row.displayPath}</bdi></span>
-                    </small>
-                  </span>
-                </span>
-                {#if status?.status === "ready" && !issue}
-                  <span class="branch mono" title={status.detached ? "游离 HEAD · " + ref : ref}><Icon name={status.detached ? "commit" : "branch"} size={13} /><span>{ref}</span></span>
-                  <span class="fact" title={"读取于 " + time(status.checkedAtMs)}>
-                    {#if unverified}<span class="danger">结果待核对</span>
-                    {:else if status.conflicted}<span class="conflicts"><Icon name="alert-circle" size={12} />{status.conflicted} 冲突</span>
-                    {:else if status.dirty == null}<span class="warning">改动未知</span>
-                    {:else if status.dirty}<span class="warning">{status.changed ?? "?"} 个改动</span>
-                    {:else}<Icon name="check" size={12} />干净{/if}
-                  </span>
-                  <span class="tracking" class:ahead={!!status.upstream && !!(status.ahead || status.behind)}
-                    class:diverged={!!(status.upstream && status.ahead && status.behind)}
-                    title={status.upstream ? status.upstream + " · 本地上游记录 · 待推送 " + (status.ahead ?? "?") + " · 待拉取 " + (status.behind ?? "?") : "无上游"}>
-                    {trackingLabel(status)}
-                  </span>
-                  <small class="age" class:warning={status.remoteCheckStale} title={"远程 " + time(status.remoteCheckedAtMs)}>
-                    {status.remoteCheckStale ? "已过期" : status.remoteCheckedAtMs ? relativeTime(status.remoteCheckedAtMs / 1000) : "未核对"}
-                  </small>
-                {:else}
-                  <span class="note" title={note}><span class:warning={issue?.problem || unverified}>{unverified ? "结果待核对" : issue?.label}</span><span>{unverified ? "请先到单仓核对结果" : issue?.reason}</span></span>
-                {/if}
-              </button>
-              {#if onFavorite && row.repositoryId}
-                <button type="button" class="icon-btn sm favorite" class:starred={row.favorite} tabindex={active === row ? 0 : -1}
-                  aria-label={(row.favorite ? "取消收藏 " : "收藏 ") + row.name + " " + row.displayPath}
-                  title={row.favorite ? "取消收藏" : "收藏仓库"} aria-pressed={!!row.favorite} disabled={!!busy || favoriteBusy}
-                  onclick={() => onFavorite?.(row)}><Icon name="star" size={14} /></button>
-              {:else if onOpenRepo && row.path}
-                <button type="button" class="btn btn-ghost btn-sm" tabindex={active === row ? 0 : -1} disabled={!!busy || status?.missing || (layout === "modal" && current)}
-                  title={status?.missing ? note : row.displayPath} onclick={() => open(row)}>{current ? "当前" : "打开"}</button>
+          {#if matches.length === 0}
+            {#if !locations.length}
+              <EmptyState
+                compact
+                icon="layers"
+                title="这里还没有仓库"
+                description={onManage ? "在管理项目中添加本机或 SSH 仓库位置。" : null}
+                secondaryAction={onManage ? { label: "管理项目", icon: "sliders", run: () => onManage?.() } : null}
+              />
+            {:else}
+              <EmptyState
+                compact
+                announce
+                kind={busy ? "loading" : "empty"}
+                icon="search"
+                title={busy || "没有匹配的仓库位置"}
+                description={busy ? null : "可以调整关键字或切换上方的状态筛选条件。"}
+                secondaryAction={busy ? null : {
+                  label: "清除搜索与筛选",
+                  icon: "x",
+                  run: resetFilters,
+                }}
+              />
+            {/if}
+          {:else if grouping === "branch"}
+            {#each branchGroups as group (group.key)}
+              {@const groupSelectable = group.rows.filter(canSelect)}
+              {@const groupAllChecked = groupSelectable.length > 0 && groupSelectable.every((row) => checked.has(overviewIdentity(row)))}
+              {@const groupSomeChecked = !groupAllChecked && groupSelectable.some((row) => checked.has(overviewIdentity(row)))}
+              {@const collapsed = collapsedGroups.has(group.key)}
+              <div class="branch-group-header" data-branch-group={group.key}>
+                <input
+                  type="checkbox"
+                  class="checkbox"
+                  aria-label={`全选分支 ${group.label} 中的 ${groupSelectable.length} 个可用位置`}
+                  title={busy || (!groupSelectable.length ? "该分组没有可批量操作的可用位置" : "仅切换该分支分组内的可用位置")}
+                  checked={groupAllChecked}
+                  indeterminate={groupSomeChecked}
+                  disabled={!!busy || !groupSelectable.length}
+                  onchange={() => toggleGroupSelection(group.rows)}
+                />
+                <button
+                  type="button"
+                  class="branch-group-toggle"
+                  aria-expanded={!collapsed}
+                  onclick={() => toggleGroupCollapsed(group.key)}
+                >
+                  <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={13} />
+                  <Icon name={group.kind === "branch" ? "branch" : group.kind === "detached" ? "commit" : "alert-circle"} size={13} />
+                  <span class="branch-group-name mono">{group.label}</span>
+                  <span class="branch-group-count">({group.rows.length})</span>
+                </button>
+              </div>
+              {#if !collapsed}
+                {#each group.rows as row (row.key)}
+                  {@render locationRow(row, matches.indexOf(row), false)}
+                {/each}
               {/if}
-            </div>
+            {/each}
           {:else}
-            <div class="empty">
-              {#if !locations.length}
-                <Icon name="layers" size={20} /><strong>这里还没有仓库</strong>
-                {#if onManage}<button type="button" class="btn btn-secondary btn-sm" onclick={() => onManage?.()}>管理项目</button>{/if}
-              {:else}
-                <strong>{busy || "没有匹配的仓库位置"}</strong>
-                <button type="button" class="btn btn-secondary btn-sm" onclick={() => { query = ""; chooseFilter("all"); search?.focus(); }}>清除搜索与筛选</button>
-              {/if}
-            </div>
-          {/each}
+            {#each rendered as { row, index } (row.key)}
+              {@render locationRow(row, index, virtual)}
+            {/each}
+          {/if}
           </div>
         </div>
+        {#if canScrollDown}
+          <div class="scroll-fade-bottom" data-scroll-fade-bottom aria-hidden="true"></div>
+        {/if}
       </div>
       {#if selectionOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -768,12 +1074,17 @@
             <OverviewInspector row={active} status={statuses.get(active.key)} {nextId}
               error={active.projectError || errors.get(active.key)}
               {blockedReason}
+              demotePrimary={selected.length > 0}
               unverified={verification.needed(active.path)}
               onAcknowledge={verification.visited(active.path) ? () => acknowledge(active) : undefined}
               busy={!!busy} current={!!currentPath && !!active.path && checkoutKey(active.path) === checkoutKey(currentPath)}
               onClose={closeDetail}
               onOpen={() => open(active)} onRefresh={() => void load(active)}
               onManage={() => onManage ? onManage(active) : onBack?.()}
+              onReveal={onRevealLocation}
+              onOpenTerminal={onOpenTerminalLocation}
+              onCopyPath={onCopyLocationPath}
+              {onOpenFile}
               onFetch={() => void preview([active], true)} onFastForward={() => void preview([active], false)} />
           {/key}
         </div>
@@ -812,6 +1123,14 @@
     {#if preparing}
       <button type="button" class="btn btn-secondary btn-sm" disabled={cancelRequested} title={cancelRequested ? busy : undefined} onclick={cancelPreview}>停止预览</button>
     {:else if stage === "list"}
+      {#if onOpenSelectedTabs && selected.length > 0}
+        <button type="button" class="btn btn-secondary btn-sm" data-overview-open-tabs
+          title={busy || blockedReason || `在工作台标签页中打开已选的 ${selected.length} 个仓库`}
+          disabled={!!busy || !!blockedReason || !selected.some((row) => !!row.path)}
+          onclick={() => onOpenSelectedTabs?.(selected)}>
+          <Icon name="layers" size={13} />在标签页中打开 ({selected.length})
+        </button>
+      {/if}
       <button type="button" class="btn btn-secondary btn-sm" title={disabledReason ?? "预览后确认获取"} disabled={!!disabledReason}
         onclick={() => void preview(selected, true)}>预览批量获取</button>
       <button type="button" class="btn btn-primary btn-sm" title={disabledReason ?? "预览将带入的提交和文件"} disabled={!!disabledReason}
@@ -890,18 +1209,91 @@
     border-radius: var(--radius-sm);
     height: var(--control-h-28); padding: 0 var(--space-8);
     color: var(--fg-muted); font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
     transition: var(--transition-colors);
   }
   .filters button:hover, .location:hover { background: var(--hover); }
   .filters button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: var(--weight-semibold); }
   .filters button span { font-variant-numeric: tabular-nums; font-size: var(--text-xs); font-weight: var(--weight-medium); }
-  .filters .conflict-count:not([aria-pressed="true"]) span { color: var(--danger-text); }
-  .filters .problem-count:not([aria-pressed="true"]) span { color: var(--warning-text); }
+  .filters button.zero:not([aria-pressed="true"]) { color: var(--fg-subtle); font-weight: var(--weight-normal); }
+  .filters button.zero:not([aria-pressed="true"]) span { color: var(--fg-subtle); font-weight: var(--weight-normal); }
+  .filters .conflict-count:not([aria-pressed="true"]) span {
+    color: var(--danger-text);
+    background: var(--danger-soft);
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-pill);
+  }
+  .filters .problem-count:not([aria-pressed="true"]) span {
+    color: var(--warning-text);
+    background: var(--warning-soft);
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-pill);
+  }
+  .filters .dirty-count:not([aria-pressed="true"]) span { color: var(--warning-text); }
+  .filters .sync-count:not([aria-pressed="true"]) span { color: var(--accent-text); }
+  .overview-density button,
+  .overview-grouping button { height: var(--control-h-22); padding: 0 var(--space-8); font-size: var(--text-xs); }
+  .filter-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-2) var(--space-6) var(--space-2) var(--space-8);
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .filter-reset-btn {
+    height: var(--control-h-20);
+    padding: 0 var(--space-6);
+    font-size: var(--text-xs);
+    color: var(--accent-text);
+  }
+  .branch-group-header {
+    display: flex;
+    align-items: center;
+    gap: var(--space-8);
+    height: var(--control-h-30);
+    padding: 0 var(--space-12);
+    background: var(--surface-list);
+    border-bottom: 1px solid var(--border);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .branch-group-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-6);
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-weight: var(--weight-semibold);
+    text-align: left;
+    cursor: pointer;
+  }
+  .branch-group-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-xs); }
+  .branch-group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .branch-group-count { flex: none; color: var(--fg-subtle); font-weight: var(--weight-normal); }
   .row-content { position: relative; }
   .virtual .location { position: absolute; inset-inline: 0; }
   .surface { position: relative; display: flex; flex: 1; min-height: 0; border-top: 1px solid var(--border); }
-  .table { flex: 1; min-width: 0; display: flex; flex-direction: column; container: locations / inline-size; }
+  .table { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; container: locations / inline-size; }
   .rows { flex: 1; overflow: auto; min-height: 0; overscroll-behavior: contain; }
+  .scroll-fade-bottom {
+    position: absolute;
+    inset-inline: 0;
+    bottom: 0;
+    height: var(--space-24);
+    pointer-events: none;
+    background: linear-gradient(to bottom, transparent, var(--surface));
+  }
   .rows:focus-visible, .inspect:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .columns {
     display: grid;
@@ -910,28 +1302,119 @@
     gap: var(--space-8);
     padding: 0 var(--space-12);
     border-bottom: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
   }
   .labels { flex: none; height: var(--control-h-32); background: var(--surface-list); font-weight: var(--weight-medium); }
-  .location { border-bottom-color: color-mix(in srgb, var(--border) 65%, transparent); }
+  .location { border-bottom-color: color-mix(in srgb, var(--border) 65%, transparent); transition: var(--transition-colors); }
   .location-mark { display: inline-flex; color: var(--fg-subtle); flex: none; }
   .location-mark.remote { color: var(--accent-text); }
   .location-mark.problem { color: var(--warning-text); }
   .inspect {
+    grid-row: 1;
     grid-column: 2 / -2;
     display: grid;
     grid-template-columns: subgrid;
     align-items: center;
     height: 100%;
   }
-  .location.chosen { background: var(--accent-softer); }
-  .location.chosen:hover { background: var(--accent-soft); }
-  .location.focused { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+  .location > .checkbox { grid-row: 1; grid-column: 1; }
+  .branch-spacer { pointer-events: none; }
+  .branch-filter-btn {
+    grid-row: 1;
+    grid-column: 3 / 4;
+    z-index: 1;
+    justify-self: start;
+    max-width: 100%;
+    height: var(--control-h-22);
+    padding: 0 var(--space-4);
+    margin-left: calc(var(--space-4) * -1);
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    font: inherit;
+    font-family: var(--mono);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+  .branch-filter-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .branch-filter-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+  }
+  .branch-filter-btn:disabled { cursor: default; }
+  .location.has-recovery .inspect { grid-column: 2 / -3; }
+  .row-actions {
+    grid-row: 1;
+    grid-column: -2 / -1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+  .location.has-recovery .row-actions { grid-column: -3 / -1; }
+  .row-recovery {
+    height: var(--control-h-22);
+    padding: 0 var(--space-6);
+    font-size: var(--text-xs);
+    border: 1px solid var(--field-border);
+    background: var(--surface);
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+  .row-recovery:hover:not(:disabled) {
+    border-color: var(--control-border-hover);
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .row-recovery.danger-action:hover:not(:disabled) {
+    color: var(--danger-text);
+    background: var(--danger-soft);
+    border-color: var(--danger);
+  }
+  /* 批量勾选态（中性底色 + 清晰行分隔）与详情聚焦态（2px 左强调条 + 淡强调底）明确分离，避免相邻行融成一整块紫色。 */
+  .location.chosen {
+    background: var(--surface-2);
+    border-bottom-color: var(--border);
+  }
+  .location.chosen:hover { background: var(--surface-3); }
+  .location.focused {
+    background: var(--accent-softer);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .location.focused:hover { background: var(--accent-soft); }
+  .location.focused.chosen {
+    background: var(--accent-softer);
+    box-shadow: inset 2px 0 0 var(--accent);
+    border-bottom-color: var(--border);
+  }
   .identity-copy { min-width: 0; }
-  .identity-copy small { display: flex; gap: var(--space-6); margin-top: var(--space-2); color: var(--fg-subtle); }
+  .identity-copy small { display: flex; align-items: baseline; gap: var(--space-6); margin-top: var(--space-2); color: var(--fg-subtle); }
   .identity-copy small > span:not(.path-label) { max-width: 55%; flex: none; color: var(--accent-text); }
-  .identity-copy .path-label { direction: rtl; text-align: left; }
-  .identity-copy .path-label.distinct { direction: ltr; }
+  .identity-copy .path-label { direction: ltr; text-align: left; }
   .identity-copy strong { font-size: var(--text-base); font-weight: var(--weight-semibold); }
+  .overview[data-density="compact"] .identity { gap: var(--space-6); }
+  .overview[data-density="compact"] .identity-copy {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-6);
+    min-width: 0;
+    flex: 1;
+  }
+  .overview[data-density="compact"] .identity-copy strong {
+    font-size: var(--text-sm);
+    flex: 0 1 auto;
+    max-width: 72%;
+  }
+  .overview[data-density="compact"] .identity-copy small {
+    margin-top: 0;
+    flex: 0 2 auto;
+    min-width: 0;
+  }
   .current .identity-copy strong, .current .location-mark, .ahead { color: var(--accent-text); }
   .branch, .fact, .tracking, .note, .age { font-size: var(--text-sm); }
   .tracking, .fact, .age { color: var(--fg-subtle); }
@@ -973,7 +1456,6 @@
   .selected-row { overflow-wrap: anywhere; padding: var(--space-10) var(--space-12); border-bottom: 1px solid var(--border); }
   .selected-row small { margin-block: var(--space-2); user-select: text; }
   .selected-row.outside small:first-of-type { color: var(--warning-text); }
-  .empty { display: grid; justify-items: center; gap: var(--space-12); padding: var(--space-32); }
   .foot { border-top: 1px solid var(--border); position: relative; }
   .foot progress {
     position: absolute; top: -2px; left: 0; width: 100%; height: 2px;
@@ -1028,6 +1510,8 @@
   @container locations (max-width: 375px) {
     .columns { grid-template-columns: 16px minmax(100px, 1fr) 72px 42px; }
     .branch, .labels > span:nth-child(3) { display: none; }
+    .location.has-recovery .inspect { grid-column: 2 / -2; }
+    .location.has-recovery .row-actions { grid-column: -2 / -1; }
   }
   .danger {
     color: var(--danger-text);

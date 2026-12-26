@@ -12,7 +12,13 @@ import {
   type CommandState,
 } from "../src/lib/commands";
 import { fileStageSide } from "../src/lib/labels";
-import { resetAllShortcutBindings, setShortcutBinding } from "../src/lib/shortcut-bindings.svelte";
+import {
+  DEFAULT_SHORTCUT_BINDINGS,
+  LATE_DEFAULT_COMMAND_IDS,
+  normalizeShortcutBinding,
+  resetAllShortcutBindings,
+  setShortcutBinding,
+} from "../src/lib/shortcut-bindings.svelte";
 import { isTextEntry, shortcutCommand } from "../src/lib/shortcuts";
 import type { FileChange } from "../src/lib/types";
 
@@ -52,6 +58,66 @@ describe("前台工作台命令范围", () => {
     expect(paletteItems(empty).find((item) => item.id === "workbench.overview")?.title).toBe("返回起始页");
     expect(commandReason(commandById("workbench.reopen")!, empty)).toContain("没有最近关闭");
     expect(commandReason(commandById("workbench.tabs")!, empty)).toContain("多个仓库");
+  });
+
+  it("多仓标签快捷命令（关闭/切换/固定/清理干净标签）可用性、动态标题与默认快捷键无冲突", () => {
+    const newIds = [
+      "workbench.closeTab",
+      "workbench.nextTab",
+      "workbench.prevTab",
+      "workbench.pinTab",
+      "workbench.closeCleanTabs",
+    ] as const;
+
+    // 经典模式隐藏全部 workbench.* 命令
+    for (const id of newIds) {
+      expect(commandById(id), id).toBeTruthy();
+      expect(commandById(id)?.group, id).toBe("仓库");
+      expect(commandAvailable(commandById(id)!, state()), id).toBe(false);
+      expect(commandReason(commandById(id)!, state()), id).toContain("多仓工作台");
+    }
+
+    const activeMulti = state({
+      hasRepo: true,
+      workbench: { tabs: 3, closed: 0, canReturn: true, activeTabPinned: false, cleanTabs: 2 },
+    });
+    for (const id of newIds) {
+      expect(commandAvailable(commandById(id)!, activeMulti), id).toBe(true);
+      expect(commandAvailable(commandById(id)!, { ...activeMulti, switchingBlocked: true, writing: true }), id).toBe(false);
+      expect(commandReason(commandById(id)!, { ...activeMulti, switchingBlocked: true, writing: true }), id).toContain("正在写入");
+    }
+
+    // 总览前台与单标签 / 无干净标签边界
+    const overviewState = state({
+      hasRepo: false,
+      surface: "overview",
+      workbench: { tabs: 1, closed: 0, canReturn: true, cleanTabs: 0 },
+    });
+    expect(commandAvailable(commandById("workbench.closeTab")!, overviewState)).toBe(false);
+    expect(commandAvailable(commandById("workbench.pinTab")!, overviewState)).toBe(false);
+    expect(commandAvailable(commandById("workbench.nextTab")!, overviewState)).toBe(false);
+    expect(commandAvailable(commandById("workbench.prevTab")!, overviewState)).toBe(false);
+    expect(commandAvailable(commandById("workbench.closeCleanTabs")!, overviewState)).toBe(false);
+    expect(commandReason(commandById("workbench.closeCleanTabs")!, overviewState)).toContain("干净标签");
+
+    // 固定/取消固定动态标题
+    expect(paletteItems(activeMulti).find((item) => item.id === "workbench.pinTab")?.title).toBe("固定当前标签");
+    const pinnedState = state({
+      hasRepo: true,
+      workbench: { tabs: 2, closed: 0, canReturn: true, activeTabPinned: true, cleanTabs: 0 },
+    });
+    expect(paletteItems(pinnedState).find((item) => item.id === "workbench.pinTab")?.title).toBe("取消固定当前标签");
+
+    // 默认快捷键与全局键表零冲突，且加入 LATE_DEFAULT_COMMAND_IDS
+    const defaults = Object.values(DEFAULT_SHORTCUT_BINDINGS).map((binding) => normalizeShortcutBinding(binding));
+    expect(new Set(defaults).size).toBe(defaults.length);
+    for (const id of ["workbench.closeTab", "workbench.prevTab", "workbench.nextTab", "workbench.pinTab"] as const) {
+      expect(LATE_DEFAULT_COMMAND_IDS.has(id), id).toBe(true);
+    }
+    expect(shortcutCommand({ key: "w", ctrlKey: true })).toBe("workbench.closeTab");
+    expect(shortcutCommand({ key: "[", ctrlKey: true })).toBe("workbench.prevTab");
+    expect(shortcutCommand({ key: "]", ctrlKey: true })).toBe("workbench.nextTab");
+    expect(shortcutCommand({ key: "p", code: "KeyP", altKey: true })).toBe("workbench.pinTab");
   });
 
   it.each(["terminal", "activity"] as const)("最大化 %s 后查找只针对前台，后台文件和直接写入不可用", (surface) => {

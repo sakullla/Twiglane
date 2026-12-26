@@ -1,18 +1,20 @@
 <script lang="ts">
   import type { ProjectLocation } from "../batch-sync";
-  import { pathDivergence, repeatedNames } from "../recent";
+  import { favoriteDisambiguationHints } from "../overview";
   import { isImeComposing } from "../shortcut-bindings.svelte";
   import type { Project } from "../workspaces";
   import Icon from "./Icon.svelte";
 
   let {
-    projects, scope, openCount, recentCount, favorites, disabled, onScope, onOpen, onManage,
+    projects, scope, openCount, recentCount, favorites, allLocations = [], disabled, onScope, onOpen, onManage,
   }: {
     projects: Project[];
     scope: string;
     openCount: number;
     recentCount: number;
     favorites: ProjectLocation[];
+    /** 当前工作台/项目内的全部仓库位置，用于同名收藏跨范围消歧。 */
+    allLocations?: readonly ProjectLocation[];
     disabled: boolean;
     onScope: (key: string) => void;
     onOpen: (row: ProjectLocation) => void;
@@ -36,21 +38,8 @@
     });
   });
 
-  // 同名时把差异目录放在第一眼能看到的位置，始终用原始位置打开。
-  const hints = $derived.by(() => {
-    const duplicates = repeatedNames(favorites);
-    const hints = new Map<string, string>();
-    for (const name of duplicates) {
-      const group = favorites.filter((row) => row.name === name);
-      const parts = pathDivergence(group.map((row) => row.displayPath));
-      for (const row of group) {
-        const part = parts.get(row.displayPath);
-        const path = part?.diverge ? part.diverge + part.tail : row.displayPath;
-        hints.set(row.key, row.host === "本机" ? path : row.host + " · " + path);
-      }
-    }
-    return hints;
-  });
+  // 同名或同末段目录时跨收藏与项目全量位置展示精简父目录/差异目录提示，始终用原始位置打开。
+  const hints = $derived(favoriteDisambiguationHints(favorites, allLocations));
 
   function clearSearch() {
     query = "";
@@ -130,7 +119,7 @@
         onclick={() => onScope(manifest.workspaceId)}
       >
         <Icon name={scope === manifest.workspaceId ? "folder-open" : "folder"} size={15} />
-        <span class="label truncate">{manifest.name}</span>
+        <span class="label project-label">{manifest.name}</span>
         {#if project.error}
           <span class="problem"><Icon name="alert-circle" size={13} /><span class="sr-only">名单待处理</span></span>
         {/if}
@@ -156,7 +145,7 @@
         <Icon name={!row.path ? "alert-circle" : row.projectHostId ? "cloud" : "branch"} size={15} />
         <span class="label">
           <span class="truncate">{row.name}</span>
-          {#if hint}<span class="location truncate">{hint}</span>{/if}
+          {#if hint}<span class="location truncate" data-favorite-hint>{hint}</span>{/if}
         </span>
       </button>
     {:else}
@@ -174,9 +163,9 @@
     display: flex;
     flex-direction: column;
     flex: none;
-    width: 190px;
+    width: 212px;
     min-height: 0;
-    padding: var(--space-8) var(--space-10);
+    padding: var(--space-8) var(--space-8);
     border-right: 1px solid var(--border);
     background: var(--surface-nav);
   }
@@ -187,7 +176,7 @@
     overscroll-behavior: contain;
   }
   h3 {
-    margin: var(--space-16) var(--space-8) var(--space-6);
+    margin: var(--space-16) var(--space-6) var(--space-6);
     color: var(--fg-subtle);
     font-size: var(--text-eyebrow);
     letter-spacing: var(--tracking-eyebrow);
@@ -195,7 +184,7 @@
   }
   h3:first-child { margin-top: var(--space-8); }
   .favorites { border-top: 1px solid var(--border); padding-top: var(--space-12); }
-  .field { flex: none; margin: 0 var(--space-4) var(--space-6); }
+  .field { flex: none; margin: 0 var(--space-2) var(--space-6); }
   .field input { font-size: var(--text-sm); }
   .entry {
     display: flex;
@@ -203,8 +192,8 @@
     align-items: center;
     width: 100%;
     min-height: var(--control-h-34);
-    padding: var(--space-6) var(--space-8);
-    gap: var(--space-8);
+    padding: var(--space-6);
+    gap: var(--space-6);
     text-align: left;
     color: var(--fg-muted);
     border-radius: var(--radius);
@@ -221,13 +210,23 @@
   .entry:disabled { cursor: default; color: var(--fg-subtle); }
   .label { min-width: 0; flex: 1; }
   .label span { display: block; }
-  .location, p { color: var(--fg-subtle); font-size: var(--text-xs); }
+  .project-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .location, p { color: var(--fg-subtle); font-size: var(--text-xs); font-weight: var(--weight-normal); }
+  .location { margin-top: var(--space-2); }
   p { padding: var(--space-6) var(--space-8); }
-  .count { font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
-  .problem { color: var(--danger-text); }
+  .count { flex: none; color: var(--fg-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+  .entry[aria-current] .count { color: var(--accent-text); }
+  .problem { flex: none; color: var(--danger-text); }
   .manage { margin-top: var(--space-8); }
   @media (max-width: 1100px) {
-    nav { width: 160px; padding: var(--space-6); }
+    nav { width: 188px; padding: var(--space-6); }
     .entry { min-height: var(--control-h-30); font-size: var(--text-sm); gap: var(--space-6); }
+  }
+  @media (max-width: 960px) {
+    nav { width: 164px; }
   }
 </style>

@@ -69,52 +69,106 @@
       const digits = availableTabDigits();
       const workbenchKeys = (grouped.get("仓库") ?? []).filter((item) => item.id.startsWith("workbench."));
       for (const section of sections) section.items = section.items.filter((item) => !item.id.startsWith("workbench."));
-      sections.unshift({
-        id: "local:workbench", title: "多仓工作台",
-        items: [
-          ...workbenchKeys,
-          {
-            id: "tabs.cycle", title: "切换仓库标签",
-            hint: "向后切换，按住 Shift 向前切换。macOS 也使用 Control 键",
-            keyGroups: [["Ctrl", "Tab"], ["Ctrl", "⇧", "Tab"]],
-          },
-          ...(digits ? [{
-            id: "tabs.position", title: "按序号跳到仓库",
-            hint: digits.endsWith("9") ? "按标签顺序切换，超过九个时 9 直达最后一个" : "按标签顺序切换，已改绑的序号除外",
-            keyGroups: [[option, digits]],
-          }] : []),
-          {
-            id: "tabs.move", title: "调整仓库标签顺序",
-            hint: "标签聚焦后左右移动，Shift 加 Home 或 End 移到首尾。也可以直接拖动",
-            keyGroups: [["⇧", "←"], ["⇧", "→"]],
-          },
-          {
-            id: "tabs.close", title: "关闭聚焦的仓库标签",
-            hint: "在标签栏用左右键移动焦点，再按 Delete 关闭",
-            keyGroups: [["Delete"]],
-          },
-          {
-            id: "overview.check", title: "勾选总览中的仓库",
-            hint: "方向键定位，空格切换勾选。按住 Shift 可连续选择",
-            keyGroups: [["Space"], ["⇧", "Space"]],
-          },
-          {
-            id: "overview.select", title: "选择当前筛选范围",
-            hint: "在总览列表选中所有可用位置，保留筛选外的选择",
-            keyGroups: [[modifierLabel, "A"]],
-          },
-          {
-            id: "overview.open", title: "查看详情或进入仓库",
-            hint: "向右查看详情，回车打开当前仓库，斜杠聚焦搜索",
-            keyGroups: [["→"], ["Enter"], ["/"]],
-          },
-          {
-            id: "history.read", title: "放大提交详情",
-            hint: "提交列表按回车阅读，按 Esc 返回之前的布局",
-            keyGroups: [["Enter"], ["Esc"]],
-          },
-        ],
-      });
+      sections.unshift(
+        {
+          id: "local:workbench",
+          title: "多仓工作台",
+          items: [
+            ...workbenchKeys,
+            {
+              id: "tabs.cycle",
+              title: "切换仓库标签",
+              hint: "向后切换，按住 Shift 向前切换。macOS 也使用 Control 键",
+              keyGroups: [["Ctrl", "Tab"], ["Ctrl", "⇧", "Tab"]],
+            },
+            ...(digits
+              ? [
+                  {
+                    id: "tabs.position",
+                    title: "按序号跳到仓库",
+                    hint: digits.endsWith("9")
+                      ? "按标签顺序切换，超过九个时 9 直达最后一个"
+                      : "按标签顺序切换，已改绑的序号除外",
+                    keyGroups: [[option, digits]],
+                  },
+                ]
+              : []),
+            {
+              id: "tabs.move",
+              title: "调整仓库标签顺序",
+              hint: "标签聚焦后左右移动，Shift 加 Home 或 End 移到首尾。也可以直接拖动",
+              keyGroups: [["⇧", "←"], ["⇧", "→"]],
+            },
+            {
+              id: "tabs.close",
+              title: "关闭聚焦的仓库标签",
+              hint: "在标签栏用左右键移动焦点，再按 Delete 关闭",
+              keyGroups: [["Delete"]],
+            },
+            {
+              id: "history.read",
+              title: "放大提交详情",
+              hint: "提交列表按回车阅读，按 Esc 返回之前的布局",
+              keyGroups: [["Enter"], ["Esc"]],
+            },
+          ],
+        },
+        {
+          id: "local:overview",
+          title: "多仓总览",
+          items: [
+            {
+              id: "overview.nav",
+              title: "上下移动焦点仓库",
+              hint: "在多仓总览列表中逐行移动焦点",
+              keyGroups: [["J"], ["K"], ["↑"], ["↓"]],
+              keywords: "overview move down up j k 总览 移动 导航",
+            },
+            {
+              id: "overview.check",
+              title: "勾选当前仓库",
+              hint: "切换当前焦点仓库的批量勾选状态；按住 Shift 连续选择",
+              keyGroups: [["X"], ["⇧", "Space"]],
+              keywords: "overview check select batch x 总览 勾选 批量",
+            },
+            {
+              id: "overview.inspector",
+              title: "切换详情面板",
+              hint: "展开或收起右侧当前仓库的详情与快捷操作面板",
+              keyGroups: [["Space"], ["I"]],
+              keywords: "overview inspector detail space i 总览 详情 面板",
+            },
+            {
+              id: "overview.open",
+              title: "打开焦点仓库",
+              hint: "在标签页中打开并进入当前焦点的仓库",
+              keyGroups: [["Enter"]],
+              keywords: "overview open enter repo 总览 打开 仓库",
+            },
+            {
+              id: "overview.search",
+              title: "聚焦总览搜索框",
+              hint: "快速按名称、路径或 branch: 筛选多仓列表",
+              keyGroups: [["/"]],
+              keywords: "overview search filter branch / 总览 搜索 筛选",
+            },
+            {
+              id: "overview.select",
+              title: "选择当前筛选范围",
+              hint: "在总览列表选中所有可用位置，保留筛选外的选择",
+              keyGroups: [[modifierLabel, "A"]],
+              keywords: "overview select all 总览 全选",
+            },
+            {
+              id: "overview.clear",
+              title: "清除筛选或收起面板",
+              hint: "依次清空总览搜索词、取消批量勾选或收起详情面板",
+              keyGroups: [["Esc"]],
+              keywords: "overview clear close escape 总览 清除 关闭",
+            },
+          ],
+        },
+      );
     }
 
     const findKeys = effectiveShortcutTokens("view.find", modifierLabel);

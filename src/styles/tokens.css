@@ -146,14 +146,18 @@
   --control-pill-sm: 17px;
   --control-pill: 20px;
 
-  /* 层级：resizer 5 / titlebar 20 / menu 30 / palette 40 / modal 50 / toast 60 */
+  /* 层级：sticky 1 / local 2 / overlay 3 / floating 4 / resizer 5 / titlebar 20 / progress 21 / menu 30 / palette 40 / modal 50 / context 55 / toast 60 */
   --z-sticky: 1;
+  --z-local: 2;
+  --z-overlay: 3;
+  --z-floating: 4;
   --z-resizer: 5;
   --z-titlebar: 20;
   --z-progress: 21;
   --z-menu: 30;
   --z-palette: 40;
   --z-modal: 50;
+  --z-context: 55;
   --z-toast: 60;
 
   /* 圆角刻度 6/8/10/14 + 胶囊；--radius-hair / --radius-xs 只给行内标记、复选框、kbd
@@ -223,9 +227,9 @@
   --danger-soft: rgba(211, 58, 58, 0.085);
   --danger-text: #b12a2f;
   --on-danger: #ffffff;
-  --warning: #a86f17;
-  --warning-soft: rgba(168, 111, 23, 0.11);
-  --warning-text: #774a0b;
+  --warning: #9a620e;
+  --warning-soft: rgba(168, 108, 16, 0.16);
+  --warning-text: #633b05;
   --info: #0284c7;
   --info-soft: rgba(2, 132, 199, 0.09);
   --info-text: #0c5d87;

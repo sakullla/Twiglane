@@ -544,6 +544,36 @@
   );
   let visible = $derived(items.slice(range.start, range.end));
   let total = $derived(groups.conflicted.length + groups.unstaged.length + groups.staged.length);
+  let stagedHeaderIndex = $derived(items.findIndex((item) => item.kind === "header" && item.side === "staged"));
+  let stagedOffscreenCount = $derived(stagedShown.length);
+  let stagedOffscreenBelow = $derived.by(() => {
+    if (stagedOffscreenCount === 0 || stagedHeaderIndex < 0 || multi) return false;
+    const viewHeight = viewport > 0 ? viewport : (list?.clientHeight ?? 0);
+    if (viewHeight <= 0) return false;
+    return stagedHeaderIndex * ROW_HEIGHT >= scrollTop + viewHeight - 4;
+  });
+
+  function jumpToStagedSection() {
+    if (stagedHeaderIndex < 0) return;
+    if (collapsedSections.has("staged")) {
+      const next = new Set(collapsedSections);
+      next.delete("staged");
+      collapsedSections = next;
+    }
+    const targetTop = Math.max(0, stagedHeaderIndex * ROW_HEIGHT);
+    scrollTop = targetTop;
+    if (list) {
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (typeof list.scrollTo === "function") {
+        list.scrollTo({ top: targetTop, behavior: reduceMotion ? "auto" : "smooth" });
+      }
+      list.scrollTop = targetTop;
+      list.focus({ preventScroll: true });
+    }
+  }
 
   let stageScope = $derived.by(() => {
     const unstagedSource = filtering ? unstagedShown : groups.unstaged;
@@ -1766,7 +1796,11 @@
   tabindex="0"
   bind:this={list}
   onkeydown={onKey}
-  onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+  onscroll={(event) => {
+    scrollTop = event.currentTarget.scrollTop;
+    const h = event.currentTarget.clientHeight;
+    if (h > 0 && h !== viewport) viewport = h;
+  }}
   bind:clientHeight={viewport}
 >
   {#if total === 0}
@@ -2107,6 +2141,25 @@
     </div>
   {/if}
 </div>
+{#if stagedOffscreenBelow}
+  <button
+    type="button"
+    class="staged-jump-bar"
+    data-staged-jump
+    aria-label={`跳转到已暂存（${stagedOffscreenCount} 个文件）`}
+    title={`下方有 ${stagedOffscreenCount} 个已暂存文件，点击滚动到已暂存分组`}
+    onclick={jumpToStagedSection}
+  >
+    <span class="staged-jump-lead">
+      <Icon name="check-circle" size={12} />
+      <span>已暂存 {stagedOffscreenCount}</span>
+    </span>
+    <span class="staged-jump-action">
+      <span>跳转</span>
+      <Icon name="arrow-down" size={11} />
+    </span>
+  </button>
+{/if}
 {#if dirMenu}
   <ContextMenu request={dirMenu} onClose={() => (dirMenu = null)} />
 {/if}
@@ -2459,8 +2512,58 @@
 
   .file-dir.focused {
     background: var(--accent-softer);
-    outline: 1px solid var(--focus);
-    outline-offset: -1px;
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .staged-jump-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: var(--z-sticky);
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-8);
+    width: 100%;
+    height: var(--control-h-28);
+    padding: 0 var(--space-12);
+    border: 0;
+    border-top: 1px solid var(--border);
+    background: var(--surface-list);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: var(--transition-colors);
+  }
+
+  .staged-jump-bar:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+
+  .staged-jump-bar:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .staged-jump-lead,
+  .staged-jump-action {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    white-space: nowrap;
+  }
+
+  .staged-jump-action {
+    color: var(--fg-muted);
+    font-weight: var(--weight-normal);
+  }
+
+  .staged-jump-bar:hover .staged-jump-action {
+    color: var(--accent-text);
   }
 
   .dir-label {

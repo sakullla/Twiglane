@@ -35,6 +35,10 @@
     onContextMenu?: (repo: RecentRepo, point: { x: number; y: number }) => void;
     diagnostic?: string | null;
     onDiagnose?: () => void;
+    /** 实验性多仓工作台是否已开启；未开启且提供 onEnableWorkbench 时在起始页展示克制的发现入口。 */
+    experimentalWorkbench?: boolean;
+    /** 一键开启多仓工作台的回调。 */
+    onEnableWorkbench?: () => void;
   }
   let {
     recent,
@@ -52,6 +56,8 @@
     onContextMenu,
     diagnostic = null,
     onDiagnose,
+    experimentalWorkbench = false,
+    onEnableWorkbench,
   }: Props = $props();
   const LIMIT = 5;
   /** 远端仓库显示真实主机与远端路径；内部仓库键只用于打开与身份判定。 */
@@ -241,6 +247,30 @@
           </button>
         {/if}
       </section>
+
+      {#if !experimentalWorkbench && onEnableWorkbench}
+        <div class="welcome-workbench-card" role="region" aria-label="多仓工作台" data-welcome-workbench-card>
+          <span class="welcome-workbench-icon" aria-hidden="true">
+            <Icon name="overview" size={16} />
+          </span>
+          <div class="welcome-workbench-copy">
+            <strong>多仓工作台</strong>
+            <span>多标签切换仓库、项目总览与安全批量同步</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm welcome-workbench-btn"
+            data-welcome-enable-workbench
+            {disabled}
+            title={actionTitle ?? "一键开启多仓工作台，立即生效并保留当前记录"}
+            aria-label="开启多仓工作台"
+            onclick={onEnableWorkbench}
+          >
+            <span>立即开启</span>
+            <Icon name="arrow-right" size={12} />
+          </button>
+        </div>
+      {/if}
     </div>
 
     {#if disabled && disabledReason}
@@ -378,3 +408,58 @@
     </section>
   </div>
 </div>
+
+<style>
+  .welcome-workbench-card {
+    display: flex;
+    align-items: center;
+    gap: var(--space-10);
+    padding: var(--space-10) var(--space-12);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    min-width: 0;
+  }
+  .welcome-workbench-icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: var(--control-h-30);
+    height: var(--control-h-30);
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .welcome-workbench-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .welcome-workbench-copy strong {
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    color: var(--fg);
+    line-height: var(--leading-tight);
+  }
+  .welcome-workbench-copy span {
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    line-height: var(--leading-normal);
+  }
+  .welcome-workbench-btn {
+    flex: none;
+    color: var(--accent-text);
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--control-border));
+    background: var(--accent-softer);
+  }
+  .welcome-workbench-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 48%, var(--control-border));
+  }
+  .welcome-workbench-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+</style>

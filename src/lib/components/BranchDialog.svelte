@@ -94,6 +94,14 @@
     startInWorktree?: boolean;
     /** 打开后直接对这个分支弹出删除确认（分支弹层右键「删除」）；列表读完才执行，只执行一次。 */
     startDelete?: { name: string; remote: boolean } | null;
+    /** 指定打开时默认选中的分区（"branches" 等价于 "local"）。 */
+    initialTab?: "branches" | "local" | "remote" | "tags" | null;
+    /** 打开后直接对指定本地分支进入重命名态；列表读完后只执行一次。 */
+    initialRenameBranch?: string | null;
+    /** 打开标签分区时定位并高亮的目标标签名。 */
+    initialTagName?: string | null;
+    /** 打开标签分区时的目标动作：create 直接展开新建表单；checkout / push / delete 定位标签并提供就地操作入口。 */
+    initialTagAction?: "create" | "checkout" | "push" | "delete" | null;
     /** R6 从历史右键「在此提交新建标签…」进入时直接切到标签分页并锁定目标提交。 */
     initialTagTarget?: { oid: string; summary: string } | null;
     /** 写锁来自后台克隆：它不碰当前仓库，读取照常，写入仍被拦住。 */
@@ -167,6 +175,10 @@
     startName = "",
     startInWorktree = false,
     startDelete = null,
+    initialTab = null,
+    initialRenameBranch = null,
+    initialTagName = null,
+    initialTagAction = null,
     initialTagTarget = null,
     backgroundClone = false,
     branchGroups = true,
@@ -234,7 +246,52 @@
   let tagWriting = $state(false);
   /** 确认区打开前的焦点和列表滚动位置，收起时原样还回去。 */
   let promptOrigin: { focus: HTMLElement | null; scrollTop: number } | null = null;
-  let tab = $state<BranchTab>(untrack(() => (initialTagTarget ? "tags" : startCreating ? "local" : (initialView?.tab ?? "local"))));
+  function resolveInitialTab(): BranchTab {
+    if (initialTagTarget || initialTagName || initialTagAction) return "tags";
+    if (startCreating || initialRenameBranch) return "local";
+    if (initialTab === "tags") return "tags";
+    if (initialTab === "remote") return "remote";
+    if (initialTab === "local" || initialTab === "branches") return "local";
+    return initialView?.tab ?? "local";
+  }
+
+  let tab = $state<BranchTab>(untrack(() => resolveInitialTab()));
+  let tabPanelEl = $state<HTMLDivElement | null>(null);
+  let pendingRevealTag = $state<string | null>(
+    untrack(() => (initialTagAction === "create" ? null : (initialTagName ?? null))),
+  );
+  let pendingTagBanner = $state<{ name: string; action: "checkout" | "push" | "delete" } | null>(
+    untrack(() =>
+      initialTagName && initialTagAction && initialTagAction !== "create"
+        ? { name: initialTagName, action: initialTagAction }
+        : null,
+    ),
+  );
+  let effectiveTagTarget = $derived(
+    initialTagTarget?.oid ?? (initialTagAction === "create" ? (opened.snapshot.branch.headOid || "HEAD") : null),
+  );
+  let effectiveTagSummary = $derived(initialTagTarget?.summary ?? null);
+
+  function tagActionGuide(action: "checkout" | "push" | "delete"): string {
+    switch (action) {
+      case "checkout":
+        return "可打开该标签菜单选择「检出此标签…」或直接检出";
+      case "push":
+        return "可在高亮行直接点击「推送」或通过操作菜单推送到远程";
+      case "delete":
+        return "可打开该标签菜单选择「删除标签…」并确认";
+    }
+  }
+
+  function openTargetTagMenu(tagName: string) {
+    const buttons = tabPanelEl?.querySelectorAll<HTMLButtonElement>("[data-tag-more]") ?? [];
+    const trigger = [...buttons].find((button) => button.dataset.tagMore === tagName);
+    if (trigger) {
+      trigger.click();
+      return;
+    }
+    onNotice(`请先等待标签 ${tagName} 加载完成，或检查标签是否已被删除。`);
+  }
 
   /** 跳转到合并分支前捕获当前浏览上下文，返回时原样恢复分区、搜索词与滚动位置。 */
   export function captureView() {
@@ -1480,6 +1537,23 @@
     untrack(() => requestDelete(target));
   });
 
+  let startRenameDone = false;
+  $effect(() => {
+    if (startRenameDone || !initialRenameBranch || !listReady || blocked) return;
+    const wanted = initialRenameBranch;
+    const target = branches.find((item) => !item.remote && item.name === wanted);
+    if (!target) return;
+    startRenameDone = true;
+    tab = "local";
+    const occupied = elsewhereReason(target);
+    if (occupied) {
+      branchQuery = target.name;
+      errorText = `分支 ${target.name} ${occupied}，无法直接重命名。`;
+      return;
+    }
+    untrack(() => void askRename(target));
+  });
+
   /** 图标、右键和更多菜单共用删除入口，按当前列表的占用状态选择确认框。 */
   function requestDelete(branch: BranchRecord) {
     const target = branches.find((item) => item.name === branch.name && item.remote === branch.remote);
@@ -2055,6 +2129,7 @@
     resetCreate();
     confirmDelete = null;
     renaming = null;
+    if (next !== "tags") pendingTagBanner = null;
     promptOrigin = null;
     tab = next;
   }
@@ -2139,8 +2214,35 @@
     {/each}
   </div>
 
-  <div id="branch-tab-panel" class="branch-panel" role="tabpanel" aria-labelledby={`branch-tab-${tab}`} data-branch-panel={tab}>
+  <div id="branch-tab-panel" class="branch-panel" role="tabpanel" aria-labelledby={`branch-tab-${tab}`} data-branch-panel={tab} bind:this={tabPanelEl}>
     {#if tab === "tags"}
+      {#if pendingTagBanner}
+        <div class="callout info branch-tag-action-bar" role="status" data-branch-tag-action={pendingTagBanner.action}>
+          <Icon name="tag" size={14} />
+          <span class="branch-tag-action-text">
+            已定位标签 <code>{pendingTagBanner.name}</code>：{tagActionGuide(pendingTagBanner.action)}
+          </span>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-branch-tag-action-trigger
+            disabled={blocked}
+            title={blocked ? (blockedReason ?? BUSY_REASON) : `打开标签 ${pendingTagBanner.name} 的操作菜单`}
+            onclick={() => openTargetTagMenu(pendingTagBanner!.name)}
+          >
+            打开操作菜单
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="关闭标签定位提示"
+            title="关闭提示"
+            onclick={() => (pendingTagBanner = null)}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      {/if}
       <TagManager
         bind:writing={tagWriting}
         {opened}
@@ -2150,8 +2252,10 @@
         {onSnapshot}
         {onFailure}
         {onNotice}
-        initialTarget={initialTagTarget?.oid ?? null}
-        initialTargetSummary={initialTagTarget?.summary ?? null}
+        initialTarget={effectiveTagTarget}
+        initialTargetSummary={effectiveTagSummary}
+        revealTag={pendingRevealTag}
+        onRevealTagConsumed={() => (pendingRevealTag = null)}
         {onAuthRequired}
         onCreateBranchFrom={(request) => {
           if (tagWriting) return;
@@ -3142,6 +3246,19 @@
 </Modal>
 
 <style>
+  .branch-tag-action-bar {
+    align-items: center;
+    gap: var(--space-8);
+    margin-bottom: var(--space-8);
+  }
+  .branch-tag-action-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .branch-tag-action-text code {
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+  }
   .worktree-prune-body,
   .worktree-lock-form {
     display: flex;

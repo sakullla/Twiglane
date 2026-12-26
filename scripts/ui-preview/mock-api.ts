@@ -1171,6 +1171,21 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
     terminalById.delete(sessionId);
     return ok(undefined, 60);
   },
+  terminalCloseRepo: (repoPath: string) => {
+    const key = repoPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    let closed = 0;
+    for (const [id, session] of [...terminalById.entries()]) {
+      const sessionKey = session.repoPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      if (sessionKey !== key) continue;
+      if (session.running) {
+        terminalEmitOutput(session, "\r\n终端已结束。\r\n");
+        terminalEmitExit(session, 0);
+      }
+      terminalById.delete(id);
+      closed += 1;
+    }
+    return ok(closed, 60);
+  },
   setTerminalPrefs: (prefs: never) => ok(prefs),
   terminalWrite: (sessionId: string, data: string) => {
     if (terminalMode === "write") {
@@ -1248,9 +1263,9 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
         locked: false,
         recent: true,
         dirty: missing ? null : main ? true : index % 3 === 0 ? null : false,
-        changed: missing ? null : main ? files.length : index % 3 === 0 ? null : 2,
+        changed: missing ? null : main ? files.length : index % 3 === 0 ? null : 0,
         staged: missing ? null : main ? 1 : 0,
-        unstaged: missing ? null : main ? 9 : index % 3 === 0 ? null : 2,
+        unstaged: missing ? null : main ? 9 : index % 3 === 0 ? null : 0,
         untracked: missing ? null : main ? 3 : 0,
         conflicted: missing ? null : main ? files.filter((file) => file.unmerged).length : 0,
         upstream: incoming ? "origin/main" : index % 4 === 3 ? null : "origin/feature/modern-ui",
@@ -1288,6 +1303,14 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       },
     );
     return ok({ items, checkedAtMs: Date.now() }, 80);
+  },
+  tabStatusPoll: async (paths: string[], _requestId?: number) => {
+    const overview = (await (api.worktreeOverview as (paths: string[]) => Promise<{ items: Array<{ path: string }>; checkedAtMs: number }>)(paths));
+    const wanted = new Set(paths.map((item) => item.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()));
+    return {
+      ...overview,
+      items: overview.items.filter((item) => wanted.has(item.path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase())),
+    };
   },
   removeWorktree: (path: string, _force?: boolean, _requestId?: number, _mainPath?: string | null) => {
     for (const branch of branches) if (branch.worktree === path) branch.worktree = null;
@@ -1705,7 +1728,7 @@ export const api: Record<string, (...args: never[]) => Promise<unknown>> = {
       ...(index % 2 === 0 ? [{ name: "origin/feature/modern-ui", remote: true, current: false }, { name: "upstream/feature/modern-ui", remote: true, current: false }] : []),
       ...(index > 6 ? Array.from({ length: 14 }, (_, n) => ({ name: `release/2026.${n + 1}`, remote: false, current: false })) : []),
     ];
-    return ok({ generation, oid, branches: list, total: list.length, current: branch.name }, 350);
+    return ok({ generation, oid, branches: list, total: list.length, current: branch.name }, 40);
   },
   compareFileDiff: (
     _repo: string,

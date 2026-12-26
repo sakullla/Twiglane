@@ -1,6 +1,34 @@
 <script lang="ts" module>
+  import { checkoutKey } from "../workspaces";
+
   /** R5：宽画布提交历史分栏模式（上下分栏 / 左右分栏）。 */
   export type { HistorySplitMode } from "../history-layout.svelte";
+
+  /** 会话内最多保留的仓库历史阅读缓存数量（LRU）。 */
+  export const HISTORY_READING_CACHE_LIMIT = 6;
+
+  interface HistoryCacheHandle {
+    evict: (key: string) => boolean;
+    clear: () => void;
+  }
+  const historyCacheHandles = new Set<HistoryCacheHandle>();
+
+  /** 释放指定仓库在提交历史面板中的阅读缓存（关闭标签或忘记仓库时调用）。 */
+  export function evictHistoryReading(repoPath: string): boolean {
+    const key = checkoutKey(repoPath);
+    let evicted = false;
+    for (const handle of historyCacheHandles) {
+      if (handle.evict(key)) evicted = true;
+    }
+    return evicted;
+  }
+
+  /** 清空所有存活提交历史面板的阅读缓存。 */
+  export function clearHistoryReadings(): void {
+    for (const handle of historyCacheHandles) {
+      handle.clear();
+    }
+  }
 
   /** R4/R5：来自统一侧栏的外部引用聚焦筛选（本地分支、远程分支或标签）。 */
   export interface HistoryExternalRefFilter {
@@ -70,11 +98,13 @@
   import type {
     AutolinkRule,
     BisectState,
+    CommitBranches as CommitBranchesResult,
     CommitDetail,
     CommitFileChange,
     CommitSignature,
     CommitSignatureStatus,
     CompareRef,
+    ContainingBranch,
     DiffAlgorithm,
     DiffHunk,
     DiffResponse,
@@ -108,7 +138,6 @@
   import AutolinkText from "./AutolinkText.svelte";
   import BranchPicker, { type BranchPickerExtra } from "./BranchPicker.svelte";
   import CommitDiffList from "./CommitDiffList.svelte";
-  import CommitBranches from "./CommitBranches.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import LineCounts from "./LineCounts.svelte";
   import ContextMenu, { type ContextMenuEntry, type ContextMenuRequest, isContextKey, pointFor } from "./ContextMenu.svelte";
@@ -1781,6 +1810,259 @@
   /** 用户是否手动收/展过引用：动过之后不再自动调整，切换提交也不重置。 */
   let refsUserSet = $state(false);
   let detailPills = $derived(detail ? refPills(detail.commit.labels) : []);
+
+  /* ---- 所在分支查询（与提交详情并行预取 + 静默防闪烁窗口 + 超时与空/不支持兜底，避免转圈残留） ---- */
+  const BRANCH_CONTAINS_CACHE_LIMIT = 64;
+  const BRANCH_CONTAINS_DEBOUNCE_MS = 60;
+  const BRANCH_CONTAINS_TIMEOUT_MS = 8000;
+  const BRANCH_CONTAINS_COLLAPSED = 6;
+  const branchContainsReads = new LatestReadQueue();
+  const branchContainsCache = new Map<string, CommitBranchesResult>();
+  let branchContainsSpinnerVisible = $state(false);
+  const branchContainsSpinner = createQuietActivity((visible) => (branchContainsSpinnerVisible = visible), {
+    showDelay: 360,
+    minVisible: 180,
+  });
+  let branchContainsResult = $state.raw<CommitBranchesResult | null>(null);
+  let branchContainsLoading = $state(false);
+  let branchContainsError = $state<string | null>(null);
+  let branchContainsExpanded = $state(false);
+  let branchContainsRetry = $state(0);
+  let branchContainsToken = 0;
+  let lastBranchContainsSwitchAt = 0;
+
+  function rememberBranchContains(key: string, value: CommitBranchesResult) {
+    branchContainsCache.delete(key);
+    branchContainsCache.set(key, value);
+    while (branchContainsCache.size > BRANCH_CONTAINS_CACHE_LIMIT) {
+      branchContainsCache.delete(branchContainsCache.keys().next().value!);
+    }
+  }
+
+  function evictBranchContainsForRepo(repoKey: string) {
+    for (const key of [...branchContainsCache.keys()]) {
+      const sep = key.indexOf("\u0000");
+      if (sep >= 0 && checkoutKey(key.slice(0, sep)) === repoKey) {
+        branchContainsCache.delete(key);
+      }
+    }
+  }
+
+  function normalizeBranchContains(
+    raw: unknown,
+    oid: string,
+    fallbackGeneration: number,
+    currentBranchName: string | null,
+  ): CommitBranchesResult {
+    const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+    const rawList = Array.isArray(record?.branches) ? record.branches : [];
+    const normalized: ContainingBranch[] = [];
+    for (const entry of rawList) {
+      if (typeof entry === "string") {
+        const name = entry.trim();
+        if (name) {
+          normalized.push({ name, remote: false, current: Boolean(currentBranchName && name === currentBranchName) });
+        }
+      } else if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        const name = typeof obj.name === "string" ? obj.name.trim() : "";
+        if (name) {
+          normalized.push({
+            name,
+            remote: Boolean(obj.remote),
+            current: Boolean(obj.current),
+          });
+        }
+      }
+    }
+    return {
+      generation: typeof record?.generation === "number" ? record.generation : fallbackGeneration,
+      oid: typeof record?.oid === "string" ? record.oid : oid,
+      branches: normalized,
+      total: typeof record?.total === "number" ? record.total : normalized.length,
+      current: typeof record?.current === "string" ? record.current : currentBranchName,
+    };
+  }
+
+  onDestroy(() => {
+    branchContainsToken += 1;
+    branchContainsSpinner.reset();
+    branchContainsReads.close();
+    branchContainsCache.clear();
+  });
+
+  // 选中单条提交时即并行发起所在分支查询（不必等 commitDetail 返回再串联），消除宽画布/经典历史切换时的滞后转圈。
+  let branchContainsTargetOid = $derived(
+    selectedOids.length === 1 ? selectedOids[0] : detail?.commit.oid ?? null,
+  );
+  let branchContainsSupported = $derived(typeof api.commitBranches === "function");
+  let branchContainsShowSpinner = $derived(branchContainsLoading && !branchContainsResult && branchContainsSpinnerVisible);
+
+  $effect(() => {
+    branchContainsSpinner.set(branchContainsLoading && !branchContainsResult);
+  });
+
+  $effect(() => {
+    const mine = ++branchContainsToken;
+    const oid = branchContainsTargetOid;
+    const repo = opened.summary.path;
+    const supported = branchContainsSupported;
+    void branchContainsRetry;
+    if (!active || !oid || !supported) {
+      branchContainsResult = null;
+      branchContainsLoading = false;
+      branchContainsError = null;
+      branchContainsSpinner.reset();
+      return;
+    }
+    const key = `${repo}\u0000${oid}`;
+    const generationAtStart = untrack(() => opened.generation);
+    const currentAtStart = untrack(() => opened.snapshot.branch.name ?? null);
+    branchContainsExpanded = false;
+    const hit = branchContainsCache.get(key);
+    if (hit) {
+      rememberBranchContains(key, hit);
+      branchContainsResult = hit;
+      branchContainsLoading = false;
+      branchContainsError = null;
+      return;
+    }
+    branchContainsLoading = true;
+    branchContainsError = null;
+    if (untrack(() => branchContainsResult?.oid) !== oid) branchContainsResult = null;
+
+    const now = Date.now();
+    const delay = now - lastBranchContainsSwitchAt < 160 ? BRANCH_CONTAINS_DEBOUNCE_MS : 0;
+    lastBranchContainsSwitchAt = now;
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const runFetch = () => {
+      if (mine !== branchContainsToken) return;
+      timeoutHandle = setTimeout(() => {
+        if (mine !== branchContainsToken) return;
+        branchContainsToken += 1;
+        branchContainsLoading = false;
+        branchContainsError = "所在分支查询超时";
+      }, BRANCH_CONTAINS_TIMEOUT_MS);
+
+      const ask = (at: number) =>
+        branchContainsReads.run(() => {
+          if (mine !== branchContainsToken) throw { code: "cancelled" };
+          return api.commitBranches(repo, oid, at, nextId());
+        });
+
+      void (async () => {
+        try {
+          let raw: unknown;
+          try {
+            raw = await ask(generationAtStart);
+          } catch (error) {
+            const failure = normalizeError(error);
+            if (failure.code !== "stale" || failure.generation === undefined) throw failure;
+            if (mine !== branchContainsToken) return;
+            onGeneration(failure.generation);
+            raw = await ask(failure.generation);
+          }
+          if (mine !== branchContainsToken) return;
+          const next = normalizeBranchContains(raw, oid, generationAtStart, currentAtStart);
+          rememberBranchContains(key, next);
+          branchContainsResult = next;
+        } catch (error) {
+          if (mine !== branchContainsToken) return;
+          const failure = normalizeError(error);
+          if (failure.code === "cancelled") return;
+          branchContainsError = failure.message;
+        } finally {
+          if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+          if (mine === branchContainsToken) branchContainsLoading = false;
+        }
+      })();
+    };
+
+    const timer = delay > 0 ? setTimeout(runFetch, delay) : null;
+    if (delay === 0) runFetch();
+
+    return () => {
+      branchContainsToken += 1;
+      if (timer !== null) clearTimeout(timer);
+      if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+    };
+  });
+
+  let detailExcludedBranchNames = $derived(
+    new Set(
+      detailPills.flatMap((pill) =>
+        pill.kind === "branch"
+          ? [pill.name, ...(pill.remote ? [`${pill.remote}/${pill.name}`] : [])]
+          : pill.kind === "remote"
+            ? [pill.name]
+            : [],
+      ),
+    ),
+  );
+  let detailContainingBranches = $derived.by(() => {
+    const list = branchContainsResult?.branches ?? [];
+    const currentName = opened.snapshot.branch.name;
+    const marked = list.map((branch) => ({
+      ...branch,
+      current: !branch.remote && Boolean(currentName && branch.name === currentName),
+    }));
+    marked.sort(
+      (left, right) =>
+        Number(right.current) - Number(left.current) ||
+        Number(left.remote) - Number(right.remote) ||
+        left.name.localeCompare(right.name),
+    );
+    return marked;
+  });
+  let detailBranchCurrent = $derived(opened.snapshot.branch.name ?? branchContainsResult?.current ?? null);
+  let detailOnCurrentBranch = $derived(detailContainingBranches.some((branch) => branch.current));
+  let detailListedBranches = $derived(
+    detailContainingBranches.filter((branch) => !detailExcludedBranchNames.has(branch.name)),
+  );
+  let detailShownBranches = $derived(
+    branchContainsExpanded ? detailListedBranches : detailListedBranches.slice(0, BRANCH_CONTAINS_COLLAPSED),
+  );
+  let detailHiddenBranches = $derived(
+    Math.max(
+      0,
+      (branchContainsResult?.total ?? detailContainingBranches.length) -
+        (detailContainingBranches.length - detailListedBranches.length) -
+        detailShownBranches.length,
+    ),
+  );
+  let detailBranchRedundant = $derived(
+    Boolean(branchContainsResult) &&
+      !branchContainsError &&
+      !branchContainsLoading &&
+      detailListedBranches.length === 0 &&
+      detailContainingBranches.length > 0 &&
+      (detailOnCurrentBranch || !detailBranchCurrent) &&
+      detailHiddenBranches <= 0,
+  );
+  let detailBranchSummary = $derived.by(() => {
+    if (!branchContainsResult) return "";
+    const localCount = detailContainingBranches.filter((branch) => !branch.remote).length;
+    const remoteCount = detailContainingBranches.length - localCount;
+    return `包含此提交的分支：本地 ${localCount} 个，远程 ${remoteCount} 个${branchContainsResult.total > detailContainingBranches.length ? `（只列出前 ${detailContainingBranches.length} 个）` : ""}`;
+  });
+
+  function openBranchChipMenu(event: MouseEvent, name: string) {
+    event.preventDefault();
+    menu = {
+      x: event.clientX,
+      y: event.clientY,
+      label: `${name} 的操作`,
+      entries: [
+        {
+          id: "copy",
+          label: "复制分支名",
+          icon: "copy",
+          run: () => void copyText(name, "分支名"),
+        },
+      ],
+    };
+  }
   /* 引用超过三个时默认收成「引用 N」计数，把头部高度让给变更文件与差异；两三个引用
      直接铺开，构不成堆叠就不藏。用户手动收/展过一次后完全跟着用户的选择走。 */
   $effect(() => {
@@ -2621,28 +2903,84 @@
 
   const readings = new Map<string, HistoryReading>();
   let loadedRepo: string | null = null;
+  let skipSaveForKey: string | null = null;
   let restoreCount = 0;
+
+  function pruneHistoryReadings(protectedKeys: ReadonlySet<string>) {
+    while (readings.size > HISTORY_READING_CACHE_LIMIT) {
+      let victim: string | undefined;
+      for (const candidate of readings.keys()) {
+        if (!protectedKeys.has(candidate)) {
+          victim = candidate;
+          break;
+        }
+      }
+      if (victim === undefined) break;
+      readings.delete(victim);
+    }
+  }
+
+  function evictHistoryKey(key: string): boolean {
+    const removed = readings.delete(key);
+    evictBranchContainsForRepo(key);
+    if (loadedRepo !== null && checkoutKey(loadedRepo) === key) skipSaveForKey = key;
+    return removed;
+  }
+
+  export function evictReading(repoPath: string): boolean {
+    return evictHistoryKey(checkoutKey(repoPath));
+  }
+
+  const historyCacheHandle: HistoryCacheHandle = {
+    evict: evictHistoryKey,
+    clear: () => {
+      readings.clear();
+      branchContainsCache.clear();
+      skipSaveForKey = null;
+    },
+  };
+  historyCacheHandles.add(historyCacheHandle);
+  onDestroy(() => {
+    historyCacheHandles.delete(historyCacheHandle);
+    readings.clear();
+  });
+
   function syncReading(repo: string) {
     if (loadedRepo === repo) return;
     closeFilters();
     focusMode = "split";
     fromGraph = false;
     selectionEdge = null;
-    if (loadedRepo) readings.set(loadedRepo, {
-      query, author, pathFilter, sinceDay, untilDay, scope,
-      pickaxe, pickaxeRegex, grepRegex, caseSensitive, firstParent, noMerges,
-      activeQuery, activeAuthor, activePath, activeSince, activeUntil, activeScope,
-      activePickaxe,
-      compareTwoMode, directCompareSwapped,
-      commits, selectedOids, anchorOid, parentChoice, manualPath, multiFocus,
-      scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page,
-    });
+    const nextKey = checkoutKey(repo);
+    if (loadedRepo) {
+      const prevKey = checkoutKey(loadedRepo);
+      if (skipSaveForKey === prevKey) {
+        skipSaveForKey = null;
+      } else {
+        readings.delete(prevKey);
+        readings.set(prevKey, {
+          query, author, pathFilter, sinceDay, untilDay, scope,
+          pickaxe, pickaxeRegex, grepRegex, caseSensitive, firstParent, noMerges,
+          activeQuery, activeAuthor, activePath, activeSince, activeUntil, activeScope,
+          activePickaxe,
+          compareTwoMode, directCompareSwapped,
+          commits, selectedOids, anchorOid, parentChoice, manualPath, multiFocus,
+          scrollTop, fileScroll, viewMode, fileFilter, lastReadSignature, lastSearchSeed, page,
+        });
+        pruneHistoryReadings(new Set([prevKey, nextKey]));
+      }
+    }
+    skipSaveForKey = null;
     loadedRepo = repo;
     returning = null;
     unavailableSignature = null;
     pendingJumpOid = null;
     pendingJumpKind = null;
-    const saved = readings.get(repo);
+    const saved = readings.get(nextKey);
+    if (saved) {
+      readings.delete(nextKey);
+      readings.set(nextKey, saved);
+    }
     query = saved?.query ?? ""; author = saved?.author ?? ""; pathFilter = saved?.pathFilter ?? "";
     sinceDay = saved?.sinceDay ?? ""; untilDay = saved?.untilDay ?? "";
     scope = saved?.scope && saved.scope !== MULTI_SCOPE ? saved.scope : "current";
@@ -3740,22 +4078,41 @@
   });
   let jumpHeadDisabledReason = $derived(headTargetOid ? null : "当前仓库还没有提交");
   let jumpHeadShortcut = $derived(effectiveShortcutLabel("history.jumpHead"));
+  /** 已加载列表中明确带有 HEAD/current 引用标记的提交（兼容快照与列表异步微差或 mock）。 */
+  let labeledHeadOid = $derived(
+    commits.find((commit) => commit.labels?.some((label) => label.kind === "head" || label.current))?.oid ?? null,
+  );
+  let isHeadSelected = $derived.by(() => {
+    if (!selectedOid) return false;
+    if (headTargetOid && selectedOid === headTargetOid) return true;
+    if (labeledHeadOid && selectedOid === labeledHeadOid) return true;
+    return false;
+  });
+  let showLocateHead = $derived(
+    commits.length > 0 &&
+      Boolean(headTargetOid || labeledHeadOid) &&
+      (!isHeadSelected || !atNewest),
+  );
 
   export function jumpToHead(record = true) {
-    if (!headTargetOid) return;
+    const targetOid =
+      headTargetOid && commits.some((commit) => commit.oid === headTargetOid)
+        ? headTargetOid
+        : labeledHeadOid ?? headTargetOid;
+    if (!targetOid) return;
     showList();
     headJumpNotice = null;
-    const exists = commits.some((commit) => commit.oid === headTargetOid);
-    if (record && headTargetOid !== selectedOid && (exists || loading || page === null)) onBeforeJump?.();
+    const exists = commits.some((commit) => commit.oid === targetOid);
+    if (record && targetOid !== selectedOid && (exists || loading || page === null)) onBeforeJump?.();
     if (exists) {
-      const idx = ensureCommitVisible(headTargetOid);
-      singleSelect(headTargetOid);
+      const idx = ensureCommitVisible(targetOid);
+      singleSelect(targetOid);
       if (idx >= 0) reveal(idx);
       list?.focus({ preventScroll: true });
       return;
     }
     if (loading || page === null) {
-      pendingJumpOid = headTargetOid;
+      pendingJumpOid = targetOid;
       pendingJumpKind = "head";
       return;
     }
@@ -3770,7 +4127,7 @@
         untilDay ||
         pickaxe.trim(),
     );
-    headJumpNotice = { oid: headTargetOid, hiddenByFilters };
+    headJumpNotice = { oid: targetOid, hiddenByFilters };
   }
 
   function clearFiltersAndJumpToHead() {
@@ -4487,7 +4844,7 @@
                     {/if}
                   </button>
                 {/if}
-                <RefPills {pills} lead={listClientWidth > 0 && listClientWidth <= 680 ? 1 : 2} keepTags={listClientWidth === 0 || listClientWidth > 680} tagLead={2} leadMax={listClientWidth > 0 && listClientWidth <= 680 ? 13 : 24} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                <RefPills {pills} lead={listClientWidth > 0 && listClientWidth <= 680 ? 1 : 2} keepTags={listClientWidth === 0 || listClientWidth > 680} tagLead={2} leadMax={listClientWidth > 0 && listClientWidth <= 680 ? 16 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                 {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                   <span
                     class={`bisect-badge ${badge.kind}`}
@@ -4542,8 +4899,8 @@
                   <code class="hr-hash">{#if hashHit > 0}<mark>{short.slice(0, hashHit)}</mark>{short.slice(hashHit)}{:else}{short}{/if}</code>
                 </span>
                 <span class="hr-meta">
-                  <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；标签不折叠（一眼看出对应版本），标签胶囊可点开标签操作。 -->
-                  <RefPills {pills} lead={1} keepTags={listClientWidth === 0 || listClientWidth >= 390} leadMax={listClientWidth > 0 && listClientWidth < 390 ? 11 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
+                  <!-- R19 首个引用完整显示（过长时中间省略），其余折叠为 +N 可展开；窄左栏优先保证首个引用清晰可读，额外标签折叠进 +N 避免与作者/时间碰撞。 -->
+                  <RefPills {pills} lead={1} keepTags={listClientWidth === 0 || listClientWidth >= 420} leadMax={listClientWidth > 0 && listClientWidth < 300 ? 14 : listClientWidth > 0 && listClientWidth < 390 ? 18 : 26} tabbable={false} tagMenu={(pill) => tagPillMenu(commit, pill.name)} />
                   {#each bisectBadges as badge (`${commit.oid}:${badge.kind}`)}
                     <span
                       class={`bisect-badge ${badge.kind}`}
@@ -4653,6 +5010,17 @@
     {#if commits.length > 0 && (hasNarrowing || activeExternalRef)}
       <button type="button" class="btn btn-ghost btn-sm" onclick={clearAllFilters} title="清除全部搜索与筛选条件，范围回到当前分支">
         <Icon name="x" size={12} />清除筛选
+      </button>
+    {/if}
+    {#if showLocateHead}
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm history-locate-head"
+        data-history-locate-head
+        onclick={() => jumpToHead()}
+        title={jumpHeadShortcut ? `定位到当前分支 HEAD（${jumpHeadShortcut}）` : "定位到当前分支 HEAD"}
+      >
+        <Icon name="bisect" size={12} />定位到 HEAD
       </button>
     {/if}
     {#if commits.length > 0 && !atNewest}
@@ -5330,16 +5698,55 @@
                 {@const detailCommit = detail.commit}
                 <RefPills {pills} lead={Infinity} tagMenu={(pill) => tagPillMenu(detailCommit, pill.name)} />
               {/if}
-              <CommitBranches
-                {active}
-                repo={opened.summary.path}
-                oid={detail.commit.oid}
-                generation={opened.generation}
-                currentBranch={opened.snapshot.branch.name}
-                exclude={pills.flatMap((pill) => pill.kind === "branch" ? [pill.name, ...(pill.remote ? [`${pill.remote}/${pill.name}`] : [])] : pill.kind === "remote" ? [pill.name] : [])}
-                {nextId}
-                {onGeneration}
-              />
+              {#if branchContainsSupported && !detailBranchRedundant && (branchContainsShowSpinner || branchContainsError || (branchContainsResult && branchContainsResult.oid === detail.commit.oid))}
+                <div class="commit-branches" class:expanded={branchContainsExpanded} data-commit-branches aria-busy={branchContainsLoading} aria-label="所在分支">
+                  <span class="commit-branches-label" title="包含这次提交（也就是这次改动已经生效）的分支">
+                    {detailListedBranches.length < detailContainingBranches.length ? "也在" : "所在分支"}
+                  </span>
+                  {#if branchContainsShowSpinner}
+                    <span class="commit-branches-hint" data-commit-branches-loading><span class="spinner"></span>正在查找…</span>
+                  {:else if branchContainsError}
+                    <span class="commit-branches-hint error" title={branchContainsError}>{branchContainsError === "所在分支查询超时" ? "查询超时" : "无法读取"}</span>
+                    <button type="button" class="cb-more" onclick={() => (branchContainsRetry += 1)}>重试</button>
+                  {:else if branchContainsResult}
+                    <span class="commit-branches-list" title={detailBranchSummary}>
+                      {#if detailBranchCurrent && !detailOnCurrentBranch}
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <span class="cb-chip warn" data-not-on-current title={`当前检出的 ${detailBranchCurrent} 不包含这次提交：改动还没有进入当前分支`} oncontextmenu={(event) => openBranchChipMenu(event, detailBranchCurrent)}>
+                          <Icon name="alert" size={11} /><span class="cb-name cb-warn-text">不在当前分支 {detailBranchCurrent}</span>
+                        </span>
+                      {/if}
+                      {#if detailContainingBranches.length === 0}
+                        <span class="commit-branches-hint" data-commit-branches-empty title="没有分支包含此提交（可能位于游离提交或已删除分支上）">无所属分支</span>
+                      {/if}
+                      {#each detailShownBranches as branch (`${branch.remote}:${branch.name}`)}
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <span
+                          class="cb-chip"
+                          class:current={branch.current}
+                          class:remote={branch.remote}
+                          title={branch.current ? `当前检出的分支 ${branch.name} 已包含这次提交` : branch.remote ? `远程分支 ${branch.name}` : `本地分支 ${branch.name}`}
+                          oncontextmenu={(event) => openBranchChipMenu(event, branch.name)}
+                        >
+                          {#if branch.current}<Icon name="check" size={11} />{:else if branch.remote}<Icon name="cloud" size={11} />{/if}
+                          <span class="cb-name">{branch.name}</span>
+                          {#if branch.current}<span class="cb-tag">当前</span>{/if}
+                        </span>
+                      {/each}
+                      {#if detailHiddenBranches > 0 || branchContainsExpanded}
+                        <button
+                          type="button"
+                          class="cb-more"
+                          aria-expanded={branchContainsExpanded}
+                          title={branchContainsExpanded ? "收起" : `再显示 ${detailHiddenBranches} 个分支`}
+                          onclick={() => (branchContainsExpanded = !branchContainsExpanded)}
+                        >{branchContainsExpanded ? "收起" : `+${detailHiddenBranches}`}</button>
+                      {/if}
+                      {#if branchContainsLoading}<span class="spinner muted"></span>{/if}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
             </div>
             {#if bodyRest}
               <div class="commit-body-row" class:open={bodyOpen}>
@@ -6086,9 +6493,21 @@
   }
   .file-dir.tree-dir.focused {
     background: var(--hover);
-    outline: 1px solid var(--focus);
-    outline-offset: -1px;
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
     border-radius: var(--radius-xs);
+  }
+  .history-locate-head {
+    color: var(--accent-text);
+    font-weight: var(--weight-medium);
+  }
+  .history-locate-head:hover {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .history-locate-head:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
   }
   .history-multi-branch-notice {
     display: flex;
@@ -6215,7 +6634,15 @@
   .reading-scope { flex: 1; min-width: 0; color: var(--fg-subtle); }
   .reading-position { font-variant-numeric: tabular-nums; }
   .commit-head .read-commit { flex: none; }
-  .detail-head.folded { align-items: center; padding-block: var(--space-6); }
+  .detail-head {
+    gap: var(--space-2) var(--space-10);
+    padding: var(--space-6) var(--space-12) var(--space-4);
+  }
+  .detail-head.folded { align-items: center; padding-block: var(--space-4); }
+  .detail-head .commit-title { font-size: var(--text-md); line-height: 1.25; }
+  .detail-head .commit-byline { gap: var(--space-2) var(--space-6); line-height: 1.25; }
+  .detail-head .commit-body { line-height: 1.35; }
+  .commit-diff :global(.diff-toolbar) { min-height: 30px; padding-block: var(--space-2); }
   .union-commits[hidden] { display: none; }
   .union-commits { max-height: min(152px, 28%); }
   .union-head.compact { border-bottom: 1px solid var(--border); }
@@ -6223,7 +6650,7 @@
   .union-head.compact .commit-head-main .union-hint:not(.warn):not([data-direct-compare-note]) { display: none; }
   .union-head { grid-template-columns: minmax(170px, 1fr) minmax(0, auto); }
   .commit-files { background: var(--surface-list); }
-  .commit-files-head { border-bottom: 1px solid var(--border); margin-bottom: var(--space-4); }
+  .commit-files-head { min-height: 28px; padding-block: var(--space-2); border-bottom: 1px solid var(--border); margin-bottom: 0; }
   @container history-detail (max-width: 720px) {
     .union-head { grid-template-columns: minmax(0, 1fr); }
     .union-head .commit-facts { grid-column: 1; grid-row: auto; justify-content: flex-start; }
@@ -6238,12 +6665,28 @@
     .detail-head.folded .commit-title-row { grid-column: 1; }
     .detail-head.folded > .commit-facts { grid-column: 2; grid-row: 1; }
   }
+  .history-row .hr-meta :global(.ref-more-btn) {
+    display: inline-flex;
+    align-items: center;
+    height: 17px;
+    padding: 0 var(--space-4);
+    border-radius: var(--radius-xs);
+    background: var(--surface-3);
+    color: var(--fg-muted);
+    font-variant-numeric: tabular-nums;
+    font-weight: var(--weight-medium);
+  }
+  .history-row .hr-meta :global(.ref-more-btn:hover) {
+    background: var(--hover);
+    color: var(--fg);
+  }
   @container history-list (max-width: 430px) {
     .history-row .stash-pill { width: var(--control-h-22); justify-content: center; padding-inline: 0; }
     .history-row .stash-pill > span { display: none; }
     .history-row .hr-meta { gap: var(--space-4); }
-    .history-row .hr-meta :global(.ref-pill.lead) { flex: 0 1 auto; max-width: 45%; }
-    .history-row .hr-meta .hr-author { min-width: 2em; }
+    .history-row .hr-meta :global(.ref-pill.lead) { flex: 0 1 auto; max-width: min(192px, 60%); }
+    .history-row .hr-meta .hr-author { min-width: 2.5em; flex: 0 1 auto; }
+    .history-row .hr-meta .hr-time { flex: none; font-variant-numeric: tabular-nums; }
   }
   @container history-list (max-width: 300px) {
     .history-row .hr-meta .hr-author, .history-row .hr-meta .hr-dot { display: none; }
@@ -6282,12 +6725,12 @@
     gap: var(--space-6);
     flex: none;
     min-width: 0;
-    padding: var(--space-8) var(--space-8) var(--space-6);
+    padding: var(--space-6) var(--space-8) var(--space-4);
   }
   .history-wide-scope {
-    flex: 0 1 200px;
-    min-width: 132px;
-    max-width: 240px;
+    flex: 0 1 280px;
+    min-width: 148px;
+    max-width: 340px;
   }
   .history-wide-search {
     flex: 1 1 180px;
@@ -6576,6 +7019,13 @@
   .merge-collapse-count {
     font-weight: var(--weight-semibold);
     line-height: 1;
+  }
+
+  @container history-canvas (max-width: 780px) {
+    .history-wide-scope {
+      flex: 0 1 220px;
+      max-width: 260px;
+    }
   }
 
   @container history-canvas (max-width: 620px) {

@@ -361,6 +361,140 @@ fn note_from(error: &crate::error::AppError) -> String {
     redact_error_text(error.message.trim())
 }
 
+/// 后台标签轻量状态轮询：仅探测传入的精确仓库/工作区路径，跳过 `git worktree list --porcelain` 枚举。
+///
+/// 只读、限量（并发 2）、绝不自动 fetch；单项失败只把该项标为未知并保留脱敏说明，其他项照常返回。
+pub async fn tab_status_poll(
+    backend: &Backend,
+    paths: &[String],
+    request_id: u64,
+) -> Result<WorktreeOverview, crate::error::AppError> {
+    backend
+        .scheduler
+        .read_batch(
+            request_id,
+            tab_status_poll_with(backend, paths, MAX_OVERVIEW_STATUS),
+        )
+        .await
+}
+
+async fn tab_status_poll_with(
+    backend: &Backend,
+    paths: &[String],
+    max_status: usize,
+) -> Result<WorktreeOverview, crate::error::AppError> {
+    let git = require_git(backend).await?;
+    let now = crate::state::now_ms();
+    let mut items: Vec<WorktreeItem> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut status_budget = max_status;
+
+    for raw in paths.iter().take(MAX_HEADS) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let raw_key = path_key(Path::new(raw));
+        if !seen_keys.insert(raw_key) {
+            continue;
+        }
+        let input = match validate_input_path(raw) {
+            Ok(input) => input,
+            Err(_) => {
+                let mut item = blank_item(raw.to_string(), None);
+                item.missing = true;
+                item.recent = true;
+                item.status = "missing".to_string();
+                item.note = "路径无效，无法读取这个工作区。".to_string();
+                items.push(item);
+                continue;
+            }
+        };
+        let root = match canonical_existing(&input) {
+            Ok(root) => root,
+            Err(error) => {
+                let best_key = path_key(&canonicalize_best_effort(&input));
+                seen_keys.insert(best_key);
+                let mut item = blank_item(raw.to_string(), None);
+                item.missing = true;
+                item.recent = true;
+                item.status = "missing".to_string();
+                item.note = note_from(&error);
+                items.push(item);
+                continue;
+            }
+        };
+        let canonical_key = path_key(&root);
+        if canonical_key != path_key(Path::new(raw)) && !seen_keys.insert(canonical_key) {
+            continue;
+        }
+        let Some(git_dir) = resolve_git_dir(&root) else {
+            let mut item = blank_item(repo_key(&root), None);
+            item.missing = true;
+            item.recent = true;
+            item.status = "missing".to_string();
+            item.note = "目录已存在，但不再是 Git 仓库。".to_string();
+            items.push(item);
+            continue;
+        };
+
+        let main_opt = linked_main(&root, &git_dir);
+        let linked = main_opt.is_some();
+        let main_path = repo_key(main_opt.as_deref().unwrap_or(&root));
+        let mut item = blank_item(repo_key(&root), Some(main_path));
+        item.linked = linked;
+        item.recent = true;
+        if linked {
+            let locked_file = git_dir.join("locked");
+            if locked_file.is_file() {
+                item.locked = true;
+                item.lock_reason = read_small(&locked_file)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+            }
+        }
+        if let Some(head_text) = read_small(&git_dir.join("HEAD")) {
+            let head_text = head_text.trim();
+            if let Some(reference) = head_text.strip_prefix("ref:") {
+                let reference = reference.trim();
+                item.branch = Some(
+                    reference
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(reference)
+                        .to_string(),
+                );
+            } else if head_text.len() >= 7
+                && head_text.chars().all(|character| character.is_ascii_hexdigit())
+            {
+                item.detached = Some(head_text[..7].to_ascii_lowercase());
+            }
+        }
+        if status_budget == 0 {
+            item.note = format!("本次最多读取 {max_status} 个工作区的状态，这一项没有读取。");
+        } else {
+            status_budget -= 1;
+            item.status = "pending".to_string();
+        }
+        items.push(item);
+    }
+
+    // 与 worktree_overview 保持同一并发上界（最多 2 个并行 status 读取），不打乱返回顺序。
+    let mut pending = items.iter_mut().filter(|item| item.status == "pending");
+    while let Some(first) = pending.next() {
+        let first_read = read_overview_status(backend, &git.path, first, now);
+        if let Some(second) = pending.next() {
+            tokio::join!(first_read, read_overview_status(backend, &git.path, second, now));
+        } else {
+            first_read.await;
+        }
+    }
+
+    Ok(WorktreeOverview {
+        items,
+        checked_at_ms: now,
+    })
+}
+
 /// 工作区总览：从最近仓库解析主仓库，枚举实际附属工作区，再逐项读取真实状态。
 ///
 /// 只读且不 fetch；每项独立读取，单项失败只把该项标成未知并带上原因。
@@ -1175,5 +1309,117 @@ mod overview_tests {
                 .map(|path| path_key(Path::new(path))),
             Some(path_key(&canonical_existing(&main).unwrap()))
         );
+    }
+
+    /// 后台标签轻量轮询：仅探测传入的精确路径，跳过 `git worktree list`，不枚举未请求的附属工作区。
+    #[tokio::test]
+    async fn tab_status_poll_probes_only_given_paths_without_worktree_enumeration() {
+        let fixture = crate::test_support::git_fixture("tab-status-poll");
+        let backend = fixture.backend();
+        let main = base_repo(&fixture);
+        let sibling_ignored = fixture.path().join("sibling-ignored");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "sibling-branch",
+                repo_key(&sibling_ignored).as_str(),
+            ],
+        );
+        let polled_wt = fixture.path().join("polled-wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "polled-branch",
+                repo_key(&polled_wt).as_str(),
+            ],
+        );
+        git(
+            &main,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "tab-lock",
+                repo_key(&polled_wt).as_str(),
+            ],
+        );
+        fs::write(polled_wt.join("dirty.txt"), "hello\n").unwrap();
+        let missing = fixture.path().join("missing-tab");
+
+        let polled = tab_status_poll(
+            &backend,
+            &[
+                repo_key(&polled_wt),
+                repo_key(&missing),
+                repo_key(&polled_wt),
+            ],
+            21,
+        )
+        .await
+        .unwrap();
+
+        // 仅返回去重后的 2 项（polled_wt 与 missing），绝不额外枚举 main 或 sibling_ignored。
+        assert_eq!(polled.items.len(), 2, "{:?}", polled.items);
+
+        let wt_item = item_at(&polled, &polled_wt);
+        assert_eq!(wt_item.status, "ready");
+        assert!(wt_item.linked);
+        assert!(wt_item.locked);
+        assert_eq!(wt_item.lock_reason.as_deref(), Some("tab-lock"));
+        assert_eq!(wt_item.branch.as_deref(), Some("polled-branch"));
+        assert_eq!(wt_item.dirty, Some(true));
+        assert_eq!(wt_item.untracked, Some(1));
+        assert_eq!(wt_item.checked_at_ms, Some(polled.checked_at_ms));
+        assert!(!wt_item.live_remote_checked);
+        assert_eq!(
+            wt_item
+                .main_path
+                .as_deref()
+                .map(|path| path_key(Path::new(path))),
+            Some(path_key(&canonical_existing(&main).unwrap()))
+        );
+
+        let missing_item = item_at(&polled, &missing);
+        assert!(missing_item.missing);
+        assert_eq!(missing_item.status, "missing");
+        assert_eq!(missing_item.checked_at_ms, None);
+        assert!(!missing_item.note.is_empty());
+
+        // 活动日志中只应有 status，绝不出现 `worktree` 枚举或 `fetch`。
+        let wt_key = repo_key(&canonical_existing(&polled_wt).unwrap());
+        let main_key = repo_key(&canonical_existing(&main).unwrap());
+        let wt_logs = backend.scheduler.activity().list(&wt_key);
+        assert!(!wt_logs.is_empty(), "应记录 polled_wt 的 status 读取");
+        assert!(
+            wt_logs
+                .iter()
+                .all(|entry| !entry.args.iter().any(|arg| arg == "worktree" || arg == "fetch")),
+            "tab_status_poll 不得运行 worktree list 或 fetch: {wt_logs:?}"
+        );
+        assert!(
+            backend.scheduler.activity().list(&main_key).is_empty(),
+            "未请求的 main 不应触发任何 Git 命令"
+        );
+
+        // 预算上限：超出部分标为 unknown 且不伪造 checked_at_ms。
+        let capped = tab_status_poll_with(
+            &backend,
+            &[repo_key(&main), repo_key(&polled_wt)],
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(capped.items.len(), 2);
+        assert_eq!(capped.items[0].status, "ready");
+        assert_eq!(capped.items[1].status, "unknown");
+        assert_eq!(capped.items[1].checked_at_ms, None);
+        assert_eq!(capped.items[1].branch.as_deref(), Some("polled-branch"));
+        assert!(capped.items[1].note.contains("最多读取 1 个"));
     }
 }

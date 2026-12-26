@@ -264,7 +264,86 @@ impl TerminalManager {
         };
         session.terminate()?;
         lock(&self.sessions).remove(&session.id);
+        session.drop_replay();
         Ok(())
+    }
+
+    /// 关闭指定仓库的全部终端会话（含已退出但保留输出的会话），终止其进程树并释放重放缓冲。
+    /// 返回本次关闭的会话数量；任一终止失败时保留该会话并在处理完其余会话后返回真实错误。
+    #[allow(dead_code)]
+    pub fn close_repo(&self, repo_path: &str) -> Result<usize, AppError> {
+        let target_key = close_repo_key(repo_path)?;
+        // 与新建/重启/全部终止串行，避免关闭期间同仓库又起新的 shell。
+        let _open = lock(&self.open_lock);
+        let matched: Vec<Arc<Session>> = lock(&self.sessions)
+            .values()
+            .filter(|session| repo_keys_match(&session.repo_key, &target_key))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let mut closed = 0usize;
+        let mut running = Vec::new();
+        for session in matched {
+            if session.is_running() {
+                running.push(session);
+            } else {
+                lock(&self.sessions).remove(&session.id);
+                session.drop_replay();
+                closed += 1;
+            }
+        }
+        let mut failures = Vec::new();
+        let mut stopping = Vec::new();
+        // 先向该仓库所有运行中会话发出终止通知，再共用等待窗口。
+        for session in running {
+            match session.begin_terminate() {
+                Ok(descendants) => stopping.push((session, descendants)),
+                Err(error) => failures.push(format!("{}: {}", session.repo_key, error.message)),
+            }
+        }
+        if !stopping.is_empty() {
+            let grace = Instant::now() + STOP_GRACE;
+            for (session, _) in &stopping {
+                session.wait_until_stopped(grace.saturating_duration_since(Instant::now()));
+            }
+            let mut awaiting = Vec::new();
+            for (session, descendants) in stopping {
+                if session.is_running() || !descendants.is_empty() {
+                    if let Err(error) = session.tree.force(&descendants) {
+                        failures.push(format!(
+                            "{}: {}",
+                            session.repo_key,
+                            stop_error(&error).message
+                        ));
+                        continue;
+                    }
+                }
+                awaiting.push(session);
+            }
+            let deadline = Instant::now() + STOP_TIMEOUT.saturating_sub(STOP_GRACE);
+            for session in awaiting {
+                if session.wait_until_stopped(deadline.saturating_duration_since(Instant::now())) {
+                    lock(&self.sessions).remove(&session.id);
+                    session.drop_replay();
+                    closed += 1;
+                } else {
+                    failures.push(format!(
+                        "{}: 无法确认终端 shell 及其子进程已退出。",
+                        session.repo_key
+                    ));
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(closed)
+        } else {
+            Err(AppError::new(
+                "terminal_stop",
+                format!("部分终端未能终止：{}", failures.join("；")),
+            ))
+        }
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> Result<(), AppError> {
@@ -758,6 +837,15 @@ impl Session {
         }
     }
 
+    fn drop_replay(&self) {
+        let mut inner = lock(&self.inner);
+        inner.replay.clear();
+        inner.unsent.clear();
+        inner.unsent.shrink_to_fit();
+        inner.pending.clear();
+        inner.pending.shrink_to_fit();
+    }
+
     fn wait_until_stopped(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut inner = lock(&self.inner);
@@ -882,6 +970,67 @@ fn canonical_repo(path: &str) -> Result<PathBuf, AppError> {
         ));
     }
     Ok(root)
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canonical) = dunce::canonicalize(path) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canonical) = dunce::canonicalize(current) {
+            let mut resolved = canonical;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                cursor = current.parent();
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+fn close_repo_key(path: &str) -> Result<String, AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new("path_missing", "未提供仓库路径，未关闭终端。"));
+    }
+    let input = Path::new(trimmed);
+    if let Ok(canonical) = canonical_existing(input) {
+        return Ok(repo_key(&canonical));
+    }
+    Ok(repo_key(&canonicalize_best_effort(input)))
+}
+
+fn normalize_repo_key(key: &str) -> String {
+    #[cfg(windows)]
+    {
+        let normalized = key.replace('\\', "/");
+        if normalized.len() > 1 {
+            normalized.trim_end_matches('/').to_lowercase()
+        } else {
+            normalized.to_lowercase()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if key.len() > 1 {
+            key.trim_end_matches('/').to_string()
+        } else {
+            key.to_string()
+        }
+    }
+}
+
+fn repo_keys_match(stored: &str, target: &str) -> bool {
+    stored == target || normalize_repo_key(stored) == normalize_repo_key(target)
 }
 
 /// 按 id 选择终端类型：显式请求必须存在；否则用偏好，偏好失效时退回第一项（平台默认）。
@@ -1173,6 +1322,11 @@ impl ReplayBuffer {
 
     fn text(&self) -> String {
         String::from_utf8(self.bytes.iter().copied().collect()).expect("terminal replay UTF-8")
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.bytes.shrink_to_fit();
     }
 }
 
@@ -1959,6 +2113,73 @@ mod tests {
             manager.write("missing-session", "x").unwrap_err().code,
             "terminal_unknown"
         );
+        assert!(!manager.has_active());
+    }
+
+    #[test]
+    fn close_repo_terminates_all_sessions_for_target_repo_and_drops_replay() {
+        let root = TempDir::new("terminal-close-repo");
+        let alpha = root.path().join("alpha");
+        let beta = root.path().join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let (manager, _) = manager();
+
+        // alpha 有 1 个运行中会话 + 1 个已退出但保留重放缓冲的会话；beta 有 1 个运行中会话。
+        let alpha_live = ready(&manager, &alpha, "alpha 运行中");
+        let alpha_exited = ready(&manager, &alpha, "alpha 已退出");
+        let beta_live = ready(&manager, &beta, "beta 运行中");
+
+        manager
+            .write(&alpha_live.session_id, "echo alpha-live-output\r\n")
+            .unwrap();
+        manager
+            .write(&alpha_exited.session_id, "echo alpha-exited-output\r\n")
+            .unwrap();
+        manager
+            .write(&beta_live.session_id, "echo beta-live-output\r\n")
+            .unwrap();
+        wait_for_output(&manager, &alpha_live.session_id, "alpha-live-output");
+        wait_for_output(&manager, &alpha_exited.session_id, "alpha-exited-output");
+        wait_for_output(&manager, &beta_live.session_id, "beta-live-output");
+
+        manager
+            .write(&alpha_exited.session_id, "exit 0\r\n")
+            .unwrap();
+        wait_for_exit(&manager, &alpha_exited.session_id);
+
+        let alpha_live_ref = manager.find(&alpha_live.session_id).unwrap();
+        let alpha_exited_ref = manager.find(&alpha_exited.session_id).unwrap();
+        let live_weak = Arc::downgrade(&alpha_live_ref);
+        let exited_weak = Arc::downgrade(&alpha_exited_ref);
+        assert!(!lock(&alpha_live_ref.inner).replay.bytes.is_empty());
+        assert!(!lock(&alpha_exited_ref.inner).replay.bytes.is_empty());
+        drop(alpha_live_ref);
+        drop(alpha_exited_ref);
+
+        // 带尾斜杠的规范/非规范路径均能匹配同一仓库。
+        let alpha_with_slash = format!("{}/", path_text(&alpha));
+        let closed = manager.close_repo(&alpha_with_slash).unwrap();
+        assert_eq!(closed, 2, "应关闭 alpha 的运行中与已退出全部会话");
+        assert_eq!(manager.close_repo(&path_text(&alpha)).unwrap(), 0, "重复关闭幂等");
+        assert!(manager.list(&path_text(&alpha)).unwrap().is_empty());
+
+        // 两个会话的重放缓冲与 Arc 引用全部释放。
+        wait_until(
+            "alpha 终端工作线程释放会话引用",
+            Duration::from_secs(5),
+            || live_weak.upgrade().is_none() && exited_weak.upgrade().is_none(),
+        );
+
+        // beta 不受影响。
+        assert_eq!(manager.list(&path_text(&beta)).unwrap().len(), 1);
+        assert!(manager.attach(&beta_live.session_id).unwrap().running);
+        assert_eq!(manager.active().len(), 1);
+
+        // 空路径返回 path_missing。
+        assert_eq!(manager.close_repo("   ").unwrap_err().code, "path_missing");
+
+        assert_eq!(manager.close_repo(&path_text(&beta)).unwrap(), 1);
         assert!(!manager.has_active());
     }
 }

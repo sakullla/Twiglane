@@ -5,6 +5,9 @@
 
 .review-view { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: inline-size; container-name: review; }
 .review-view > .review-workbench { flex: 1; }
+/* 挂载时程序聚焦或指针模式下不显示整面工作台/滚动容器的大紫框，按下键盘导航键后立即恢复可见焦点环。 */
+.review-workbench:focus:not(:focus-visible) { outline: none; }
+:root:not([data-input="keyboard"]) :is(.review-workbench, .review-outline-list, .multi-stack-scroll):focus-visible { outline: none; }
 
 .review-side { gap: 0; padding-top: 0; overflow: hidden; }
 .review-side > .pane-head { flex: none; }
@@ -208,7 +211,7 @@
 .review-body { position: relative; flex: 1; min-height: 0; display: flex; }
 .review-body > .review-stage { flex: 1; min-width: 0; }
 .review-body > .review-drawer {
-  position: absolute; inset: 0 0 0 auto; z-index: 3; width: min(380px, 92%); max-height: none; min-height: 0;
+  position: absolute; inset: 0 0 0 auto; z-index: var(--z-overlay); width: min(380px, 92%); max-height: none; min-height: 0;
   border-top: 0; border-left: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow-lg);
   animation: drawer-in var(--duration-fast) var(--ease);
 }
@@ -243,7 +246,7 @@
    意见行钉在 .code-stage 里（不随代码横向滚动），紧跟锚点行或块标题；统一视图从代码列开始，
    并排视图跨两栏。它不是差异文本：用正文字体，背景与代码区分开。 */
 .diff-inline-comment {
-  position: absolute; left: 0; right: 0; z-index: 1;
+  position: absolute; left: 0; right: 0; z-index: var(--z-sticky);
   padding: var(--space-6) var(--space-12) var(--space-8) 92px;
   border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
   background: var(--surface-2);

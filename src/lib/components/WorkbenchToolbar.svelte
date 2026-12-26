@@ -120,6 +120,11 @@
     padding-inline: var(--space-8);
     border-radius: var(--radius-sm);
   }
+  .wb-toolbar :global(.merge-banner:focus-visible),
+  .wb-toolbar :global(.merge-banner-abort:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
   .workbench-pane-bar {
     display: flex;
     align-items: center;
@@ -130,14 +135,31 @@
   }
   @media (max-width: 1120px) {
     .wb-toolbar { gap: var(--space-6); }
-    .wb-branch { flex-basis: 210px; padding-inline: var(--space-6); }
+    .wb-branch { flex-basis: 220px; padding-inline: var(--space-6); }
     .workbench-pane-bar { padding-left: var(--space-4); }
-    .wb-toolbar :global(.merge-banner-abort span),
+    .wb-toolbar :global(.merge-banner-abort) {
+      position: relative;
+      width: var(--control-h-28);
+      min-width: var(--control-h-28);
+      padding-inline: 0;
+      justify-content: center;
+    }
+    .wb-toolbar :global(.merge-banner-abort span) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
     .wb-toolbar :global(.merge-banner > .icon:last-child) { display: none; }
   }
   @media (max-width: 960px) {
     .wb-toolbar { gap: var(--space-4); height: var(--control-h-40); padding-right: var(--space-4); }
-    .wb-branch { min-width: 144px; gap: var(--space-2); }
+    .wb-branch { flex-basis: 176px; min-width: 140px; gap: var(--space-2); }
     .wb-branch :global(.branch-pill) { font-size: var(--text-sm); padding-inline: var(--space-4); }
   }
 </style>

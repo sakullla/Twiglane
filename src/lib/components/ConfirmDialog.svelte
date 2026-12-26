@@ -122,7 +122,9 @@
   }
 
   let cancelButton = $state<HTMLButtonElement | null>(null);
+  let secondaryButton = $state<HTMLButtonElement | null>(null);
   let confirmButton = $state<HTMLButtonElement | null>(null);
+  let threeWay = $derived(Boolean(secondaryLabel && onSecondary));
   let initialFocus = $derived(focus ?? (tone === "danger" ? "cancel" : "confirm"));
 
   const NOTE_ICON: Record<ConfirmNote["tone"], IconName> = { ok: "check-circle", info: "info", warn: "alert" };
@@ -139,7 +141,11 @@
 
   function placeFocus() {
     if (initialFocus === "cancel") cancelButton?.focus();
-    else if (initialFocus === "confirm" && confirmButton && !confirmButton.disabled && !blockedReason) confirmButton.focus();
+    else if (initialFocus === "confirm") {
+      if (confirmButton && !confirmButton.disabled && !blockedReason) confirmButton.focus();
+      else if (secondaryButton && !secondaryButton.disabled && !blockedReason) secondaryButton.focus();
+      else cancelButton?.focus();
+    }
   }
 
   // Modal 先把焦点放到正文第一个可聚焦元素；这里在它之后按约定改到取消或确认上。
@@ -211,40 +217,45 @@
         {#if aborting}正在停止，等待 Git 退出…{:else}正在执行，可以随时取消{/if}
       </span>
     {/if}
-    <span class="spacer"></span>
-    <button
-      type="button"
-      class="btn btn-secondary"
-      title={busy ? (abortable ? (aborting ? "正在停止" : "停止这次操作") : "写入完成后才能取消") : undefined}
-      disabled={busy && (!abortable || aborting)}
-      {...cancelAttrs}
-      bind:this={cancelButton}
-      onclick={dismiss}
-    >{#if aborting}<span class="spinner"></span>正在取消{:else}{cancelLabel}{/if}</button>
-    {#if secondaryLabel && onSecondary}
+    {#if !threeWay || abortable}
+      <span class="spacer"></span>
+    {/if}
+    <div class="confirm-foot-actions" data-confirm-actions={threeWay && !abortable ? "three-way" : "two-way"}>
       <button
         type="button"
-        class="btn btn-secondary"
+        class={`btn confirm-cancel ${threeWay ? "btn-ghost" : "btn-secondary"}`}
+        title={busy ? (abortable ? (aborting ? "正在停止" : "停止这次操作") : "写入完成后才能取消") : undefined}
+        disabled={busy && (!abortable || aborting)}
+        {...cancelAttrs}
+        bind:this={cancelButton}
+        onclick={dismiss}
+      >{#if aborting}<span class="spinner"></span>正在取消{:else}{cancelLabel}{/if}</button>
+      {#if secondaryLabel && onSecondary}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          title={busy ? BUSY_REASON : undefined}
+          disabled={busy}
+          aria-disabled={blockedReason ? "true" : undefined}
+          use:tooltip={blockedReason}
+          bind:this={secondaryButton}
+          onclick={confirmSecondary}
+        >{secondaryLabel}</button>
+      {/if}
+      <button
+        type="button"
+        class={`btn ${tone === "danger" ? "btn-danger" : "btn-primary"}`}
         title={busy ? BUSY_REASON : undefined}
         disabled={busy}
         aria-disabled={blockedReason ? "true" : undefined}
         use:tooltip={blockedReason}
-        onclick={confirmSecondary}
-      >{secondaryLabel}</button>
-    {/if}
-    <button
-      type="button"
-      class={`btn ${tone === "danger" ? "btn-danger" : "btn-primary"}`}
-      title={busy ? BUSY_REASON : undefined}
-      disabled={busy}
-      aria-disabled={blockedReason ? "true" : undefined}
-      use:tooltip={blockedReason}
-      aria-busy={busy}
-      {...confirmAttrs}
-      bind:this={confirmButton}
-      onclick={confirm}
-    >
-      {#if busy}<span class="spinner"></span>{:else if confirmIcon}<Icon name={confirmIcon} size={14} />{/if}{confirmLabel}
-    </button>
+        aria-busy={busy}
+        {...confirmAttrs}
+        bind:this={confirmButton}
+        onclick={confirm}
+      >
+        {#if busy}<span class="spinner"></span>{:else if confirmIcon}<Icon name={confirmIcon} size={14} />{/if}{confirmLabel}
+      </button>
+    </div>
   {/snippet}
 </Modal>

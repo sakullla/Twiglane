@@ -104,7 +104,7 @@
     text-decoration-color: color-mix(in srgb, var(--accent-text) 50%, transparent);
     text-underline-offset: 2px;
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: var(--radius-hair);
   }
 
   .autolink:hover {
@@ -112,7 +112,7 @@
   }
 
   .autolink:focus-visible {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--focus);
     outline-offset: 1px;
   }
 </style>

@@ -102,6 +102,9 @@
     onDeleteTag?: (tag: TagRecord) => void;
     onOpenWorktree?: (path: string) => void;
     onCreateWorktree?: () => void;
+    onToggleWorktreeLock?: (item: WorktreeItem) => void;
+    onRemoveWorktree?: (item: WorktreeItem) => void;
+    onPruneWorktrees?: () => void;
     onOpenSubmodule?: (entry: SubmoduleEntry) => void;
     onUpdateSubmodule?: (entry: SubmoduleEntry) => void;
     onCopyText?: (text: string, label: string) => void;
@@ -149,6 +152,9 @@
     onDeleteTag,
     onOpenWorktree,
     onCreateWorktree,
+    onToggleWorktreeLock,
+    onRemoveWorktree,
+    onPruneWorktrees,
     onOpenSubmodule,
     onUpdateSubmodule,
     onCopyText,
@@ -897,12 +903,13 @@
 
   function openWorktreeMenu(item: WorktreeItem, point: { x: number; y: number }, trigger: HTMLElement | null) {
     const isCurrent = currentKey !== null && normalizeRepoPath(item.path) === currentKey;
+    const worktreeBlocked = blockedReason("worktrees");
     const entries: ContextMenuEntry[] = [
       {
         id: "wt-open",
         label: "切换到此工作树",
         icon: "folder-open",
-        disabledReason: isCurrent ? "当前已打开此工作树" : item.missing ? "目录已不存在" : blockedReason("worktrees"),
+        disabledReason: isCurrent ? "当前已打开此工作树" : item.missing ? "目录已不存在" : worktreeBlocked,
         run: () => onOpenWorktree?.(item.path),
       },
       {
@@ -912,6 +919,50 @@
         run: () => void copyValue(displayPath(item.path), "路径"),
       },
     ];
+    if (onToggleWorktreeLock || onPruneWorktrees || onRemoveWorktree) {
+      entries.push({ separator: true });
+      if (onToggleWorktreeLock) {
+        entries.push({
+          id: item.locked ? "wt-unlock" : "wt-lock",
+          label: item.locked ? "解锁工作树" : "锁定工作树…",
+          icon: item.locked ? "check-circle" : "alert",
+          disabledReason: !item.linked
+            ? "仅附属工作树支持锁定与解锁"
+            : item.missing && !item.locked
+              ? "目录已不存在，无法锁定"
+              : worktreeBlocked,
+          run: () => onToggleWorktreeLock?.(item),
+        });
+      }
+      if (onPruneWorktrees) {
+        entries.push({
+          id: "wt-prune",
+          label: "清理失效工作树记录…",
+          icon: "eraser",
+          disabledReason: worktreeBlocked,
+          run: () => onPruneWorktrees?.(),
+        });
+      }
+      if (onRemoveWorktree) {
+        if (onToggleWorktreeLock || onPruneWorktrees) entries.push({ separator: true });
+        entries.push({
+          id: "wt-remove",
+          label: "移除工作树…",
+          icon: "trash",
+          danger: true,
+          disabledReason: isCurrent
+            ? "不能移除当前打开的工作树"
+            : !item.linked
+              ? "这是主工作区，不能移除"
+              : item.locked
+                ? `工作树已锁定${item.lockReason ? `（${item.lockReason}）` : ""}，请先解锁后再移除`
+                : item.missing || item.prunable
+                  ? "目录已不存在，请使用「清理失效工作树记录…」"
+                  : worktreeBlocked,
+          run: () => onRemoveWorktree?.(item),
+        });
+      }
+    }
     menuReturnFocus = trigger;
     activeMenu = {
       source: "worktrees",
@@ -1122,6 +1173,7 @@
                     class:indent={row.indent}
                     class:current={isCurrent}
                     class:focused={isFocusedBranch(branch)}
+                    class:drop-ready={isCurrent && Boolean(draggedBranch) && !dropOverCurrent && !branchBlocked && !conflicted}
                     class:drop-target={isCurrent && dropOverCurrent}
                     data-row-index={localRange.start + index}
                     data-branch-row={branch.name}
@@ -1461,19 +1513,20 @@
                   class="wb-row-shell"
                   class:current={isCurrent}
                   data-worktree-item={item.path}
+                  oncontextmenu={(event) => {
+                    event.preventDefault();
+                    const trigger = event.currentTarget.querySelector<HTMLElement>(".wb-row-more") ?? event.currentTarget;
+                    openWorktreeMenu(item, { x: event.clientX, y: event.clientY }, trigger);
+                  }}
                 >
                   <button
                     type="button"
                     class="wb-row-main"
                     disabled={Boolean(blockedReason("worktrees")) || item.missing}
                     title={item.missing
-                      ? `目录已缺失：${displayPath(item.path)}`
-                      : blockedReason("worktrees") ?? `${baseName(item.path)} · ${displayPath(item.path)}`}
+                      ? `目录已缺失：${displayPath(item.path)}（右键或点击右侧「⋯」可复制路径或清理失效记录）`
+                      : blockedReason("worktrees") ?? `${baseName(item.path)} · ${displayPath(item.path)}${item.locked ? ` · 已锁定${item.lockReason ? `（${item.lockReason}）` : ""}` : ""}`}
                     onclick={() => onOpenWorktree?.(item.path)}
-                    oncontextmenu={(event) => {
-                      event.preventDefault();
-                      openWorktreeMenu(item, { x: event.clientX, y: event.clientY }, event.currentTarget);
-                    }}
                     onkeydown={(event) => {
                       if (isContextKey(event)) {
                         event.preventDefault();
@@ -1485,8 +1538,13 @@
                       <Icon name={item.locked ? "lock" : "folder"} size={12} />
                     </span>
                     <span class="wb-row-name truncate">{item.branch ?? baseName(item.path)}</span>
-                    {#if item.linked}
+                    {#if item.missing}
+                      <span class="wb-row-badge danger">缺失</span>
+                    {:else if item.linked}
                       <span class="wb-row-badge">wt</span>
+                    {/if}
+                    {#if item.locked}
+                      <span class="wb-row-badge warning" title={item.lockReason ? `已锁定：${item.lockReason}` : "工作树已锁定"}>已锁</span>
                     {/if}
                     {#if (item.conflicted ?? 0) > 0}
                       <span class="wb-row-badge danger">!{item.conflicted}</span>
@@ -1646,8 +1704,9 @@
     font-size: var(--text-sm);
   }
   .wb-read-errors > div { display: flex; align-items: center; gap: var(--space-6); }
-  .wb-retry { margin-left: auto; padding: var(--space-4); font-weight: var(--weight-semibold); }
+  .wb-retry { margin-left: auto; padding: var(--space-4); border-radius: var(--radius-xs); font-weight: var(--weight-semibold); }
   .wb-retry:hover { text-decoration: underline; }
+  .wb-retry:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
 
   .wb-section {
     display: flex;
@@ -1707,6 +1766,10 @@
     flex: none;
     color: var(--fg-subtle);
   }
+  .wb-section-action:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
   /* 分组计数是弱信息：只留数字，不再每组一枚胶囊；没有「新建」的分组补齐右侧空位，数字对成一列。 */
   .wb-section-toggle .count {
     background: none;
@@ -1718,9 +1781,12 @@
   }
 
   .wb-section-empty {
-    padding: var(--space-4) var(--space-12) var(--space-6) var(--space-24);
+    margin: var(--space-2) var(--space-6) var(--space-4) var(--space-20);
+    padding: var(--space-6) var(--space-8);
+    border-radius: var(--radius-sm);
     color: var(--fg-subtle);
     font-size: var(--text-xs);
+    line-height: var(--leading-normal);
   }
 
   .wb-list {
@@ -1797,9 +1863,15 @@
     box-shadow: inset 2px 0 var(--accent);
     color: var(--accent-text);
   }
+  .wb-row-shell.drop-ready {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: var(--accent-softer);
+  }
   .wb-row-shell.drop-target {
     background: var(--accent-soft);
     border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
     color: var(--accent-text);
   }
 
@@ -1911,9 +1983,18 @@
   .wb-row-more {
     flex: none;
     opacity: 0;
+    transition: opacity var(--duration-fast) var(--ease), background-color var(--duration-fast) var(--ease), color var(--duration-fast) var(--ease);
+  }
+  .wb-row-shell.focused .wb-row-more {
+    opacity: 0.72;
   }
   .wb-row-shell:hover .wb-row-more,
-  .wb-row-shell:focus-within .wb-row-more {
+  .wb-row-shell:focus-within .wb-row-more,
+  .wb-row-more:focus-visible {
     opacity: 1;
+  }
+  .wb-row-more:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
 </style>

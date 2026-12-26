@@ -16,6 +16,9 @@ pub const MAX_CONCURRENT_READS: usize = 2;
 /// 超大区间的流式长读（变更日志导出、区间文件分页）单独排队：一次只跑一个，
 /// 既不占普通读槽，也不持写锁，长时间运行时界面上的普通读取照常进行。
 pub const MAX_CONCURRENT_LONG_READS: usize = 1;
+/// 调度器常驻的仓库通道上限：超出时仅清理当前无在途引用（`Arc::strong_count == 1`）的空闲通道，
+/// 防止多仓轮询导致 `lanes` 单调增长，同时严格保留在途读写与写锁串行语义。
+pub const MAX_RETAINED_LANES: usize = 64;
 
 const INTERNAL_REQUEST_BIT: u64 = 1 << 63;
 static INTERNAL_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -71,12 +74,16 @@ struct RepoLane {
     /// 最近一次写入任务（请求 id，它自己把代次推进到的值）。代次只在写入任务里加一，
     /// 调用方据此确认「这次写入确实执行了、推进到哪一格」，不被同时发生的外部变更混淆。
     last_write: StdMutex<(u64, u64)>,
+    /// 单调递减/递增的最近使用序号，用于超出 `MAX_RETAINED_LANES` 时按 LRU 清理空闲通道。
+    last_used: AtomicU64,
 }
 
 pub struct GitScheduler<R> {
     runner: R,
     read_limit: Arc<Semaphore>,
     lanes: StdMutex<HashMap<String, Arc<RepoLane>>>,
+    lane_seq: AtomicU64,
+    max_retained_lanes: usize,
     inflight: StdMutex<HashSet<u64>>,
     long_read_limit: Arc<Semaphore>,
     shutdown: Arc<Shutdown>,
@@ -99,6 +106,8 @@ impl<R: ProcessRunner> GitScheduler<R> {
             runner,
             read_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_READS)),
             lanes: StdMutex::new(HashMap::new()),
+            lane_seq: AtomicU64::new(0),
+            max_retained_lanes: MAX_RETAINED_LANES,
             inflight: StdMutex::new(HashSet::new()),
             long_read_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_LONG_READS)),
             shutdown,
@@ -466,9 +475,66 @@ impl<R: ProcessRunner> GitScheduler<R> {
         .await
     }
 
-    fn lane(&self, repo_key: &str) -> Arc<RepoLane> {
+    /// 主动清理超出阈值的空闲仓库通道（只移除 `Arc::strong_count == 1` 且无写锁持有的通道）。
+    #[allow(dead_code)]
+    pub fn prune_idle_lanes(&self) -> usize {
         let mut lanes = self.lanes.lock().unwrap_or_else(|error| error.into_inner());
-        lanes
+        Self::prune_idle_lanes_locked(&mut lanes, None, self.max_retained_lanes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lane_count(&self) -> usize {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    fn prune_idle_lanes_locked(
+        lanes: &mut HashMap<String, Arc<RepoLane>>,
+        keep_key: Option<&str>,
+        max_retained: usize,
+    ) -> usize {
+        if lanes.len() <= max_retained {
+            return 0;
+        }
+        // 持有 `lanes` 锁期间检查 strong_count == 1：此时映射本身是唯一强引用，
+        // 不可能有在途读写、WriteGuard 或远程取消任务持有该通道。
+        let mut removable: Vec<(String, bool, u64)> = lanes
+            .iter()
+            .filter(|(key, lane)| {
+                keep_key != Some(key.as_str())
+                    && Arc::strong_count(lane) == 1
+                    && Arc::strong_count(&lane.write) == 1
+            })
+            .map(|(key, lane)| {
+                let mutated = lane.generation.load(Ordering::SeqCst) > 1
+                    || *lane
+                        .last_write
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        != (0, 0);
+                (key.clone(), mutated, lane.last_used.load(Ordering::Relaxed))
+            })
+            .collect();
+        // 优先回收仅被只读探测过（未推进代次）的空闲通道，其次按最久未使用顺序回收。
+        removable.sort_by_key(|(_, mutated, last_used)| (*mutated, *last_used));
+        let mut removed = 0usize;
+        for (key, _, _) in removable {
+            if lanes.len() <= max_retained {
+                break;
+            }
+            if lanes.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn lane(&self, repo_key: &str) -> Arc<RepoLane> {
+        let seq = self.lane_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut lanes = self.lanes.lock().unwrap_or_else(|error| error.into_inner());
+        let lane = lanes
             .entry(repo_key.to_string())
             .or_insert_with(|| {
                 Arc::new(RepoLane {
@@ -477,9 +543,15 @@ impl<R: ProcessRunner> GitScheduler<R> {
                     generation: AtomicU64::new(1),
                     remote_cancel: StdMutex::new(Arc::new(Shutdown::new())),
                     last_write: StdMutex::new((0, 0)),
+                    last_used: AtomicU64::new(seq),
                 })
             })
-            .clone()
+            .clone();
+        lane.last_used.store(seq, Ordering::Relaxed);
+        if lanes.len() > self.max_retained_lanes {
+            Self::prune_idle_lanes_locked(&mut lanes, Some(repo_key), self.max_retained_lanes);
+        }
+        lane
     }
 }
 
@@ -1187,5 +1259,83 @@ mod tests {
         assert!(!serialized.contains("STDIN_SECRET_DO_NOT_RECORD"));
         assert!(!serialized.contains("ANOTHER_STDIN_SECRET"));
         assert!(!serialized.contains("c2VjcmV0X2Jhc2lj"));
+    }
+
+    #[tokio::test]
+    async fn prunes_idle_lanes_above_threshold_without_evicting_active_or_writing_lanes() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let scheduler = gated(GateRunner {
+            current: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+            started: StdMutex::new(Some(started_tx)),
+            release: Some(release.clone()),
+        });
+
+        // 1) 一个持写锁的仓库（WriteGuard）+ 一个正在执行的写任务，均不得被回收。
+        let write_guard = scheduler.lock_write("active-lock", 1, 1).await.unwrap();
+        let running_write = {
+            let scheduler = scheduler.clone();
+            tokio::spawn(async move {
+                scheduler
+                    .execute(job("active-running", JobKind::Write, 2, 1))
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+        // 2) 一个已推进过代次的仓库：相比纯只读探测仓库应优先保留。
+        assert_eq!(scheduler.bump_generation("mutated-repo"), 2);
+
+        // 3) 模拟大量多仓轮询，创建远超 MAX_RETAINED_LANES 的只读空闲通道。
+        let probe_total = MAX_RETAINED_LANES + 40;
+        for idx in 0..probe_total {
+            assert_eq!(scheduler.current_generation(&format!("probe-{idx}")), 1);
+        }
+
+        assert_eq!(
+            scheduler.lane_count(),
+            MAX_RETAINED_LANES,
+            "空闲只读通道应在超出上限时自动回收"
+        );
+        // 正在持锁与运行中的通道未被回收，同一仓库后续写入仍按原写锁串行化。
+        {
+            let lanes_snapshot = scheduler
+                .lanes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(lanes_snapshot.contains_key("active-lock"));
+            assert!(lanes_snapshot.contains_key("active-running"));
+            assert!(
+                lanes_snapshot.contains_key("mutated-repo"),
+                "已推进代次的仓库应优先于纯只读探测仓库保留"
+            );
+            assert!(
+                !lanes_snapshot.contains_key("probe-0"),
+                "最旧的只读探测通道应被优先回收"
+            );
+        }
+
+        // 确认写锁串行仍作用于同一个 RepoLane：另一条写入必须等待 write_guard 释放。
+        let queued_write = {
+            let scheduler = scheduler.clone();
+            tokio::spawn(async move {
+                scheduler.lock_write("active-lock", 3, 1).await.map(|g| g.finish())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !queued_write.is_finished(),
+            "通道未被替换，后续写入必须继续等待原 WriteGuard 释放"
+        );
+        drop(write_guard);
+        assert_eq!(queued_write.await.unwrap().unwrap(), 1);
+
+        // 释放运行中的写任务，并确认代次已推进到 2。
+        release.notify_one();
+        let finished = running_write.await.unwrap().unwrap();
+        assert_eq!(finished.generation, 2);
+        assert_eq!(scheduler.current_generation("active-running"), 2);
+        assert_eq!(scheduler.current_generation("mutated-repo"), 2);
     }
 }

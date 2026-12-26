@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import * as apiModule from "./lib/api";
   import { api, listenEvent, pickDirectory, pickFile, remoteHasCapability, type ClioraReviewRequest, type LinkedWorktreeRemoval } from "./lib/api";
   import { DEFAULT_CONTEXT_LINES, diffPrefs } from "./lib/diff-prefs.svelte";
@@ -71,8 +72,9 @@
   import type { ReviewQueueControl, ReviewWorkbenchBlock } from "./lib/components/review/ReviewWorkbench.svelte";
   import { recordRevocations } from "./lib/review-workbench.svelte";
   import { fileEditor, type DirtyEditorEntry, type EditContext } from "./lib/file-editor.svelte";
+  import { evictFilesReading } from "./lib/files.svelte";
   import { BackgroundTabs } from "./lib/background-tabs";
-  import { createRepoTabsStore, tabKeyFor, type RepoTab } from "./lib/repo-tabs.svelte";
+  import { createRepoTabsStore, isTabClean, tabKeyFor, type RepoTab } from "./lib/repo-tabs.svelte";
   import { projectLocations, type ProjectLocation } from "./lib/batch-sync";
   import { exitGuard, type ExitRequest } from "./lib/exit-guard";
   import { normalizeError } from "./lib/errors";
@@ -120,6 +122,7 @@
     ResetResult,
     RestoreCommitFileMode,
     RestoreCommitFilePreview,
+    BranchRecord,
     BranchTrack,
     SubmoduleEntry,
     SwitchWithStashResult,
@@ -157,6 +160,7 @@
     HistoryCommit,
     HistoryMenuMode,
     PullIntegration,
+    TagRecord,
     TagSortOrder,
     RepositoryEditSnapshot,
     TaskFileChange,
@@ -277,7 +281,7 @@
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ViewSwitcher from "./lib/components/ViewSwitcher.svelte";
   import type { TagReading } from "./lib/tags";
-  import TagManager, { type TagBranchRequest } from "./lib/components/TagManager.svelte";
+  import TagManager, { evictTagVerifyCache, type TagBranchRequest } from "./lib/components/TagManager.svelte";
   import { changelogJobs, runningChangelogJobs } from "./lib/components/tags/changelog-jobs.svelte";
   import {
     isRemoteRepositoryKey,
@@ -370,13 +374,50 @@
   let historyExternalRefFilter = $state.raw<HistoryExternalRefFilter | null>(null);
   let historyExternalRefSerial = 0;
   let workbenchTracking = $state.raw<{ repo: string; tracks: BranchTrack[] } | null>(null);
-  const backgroundTabs = new BackgroundTabs(workbenchTabs, (paths, id) => api.worktreeOverview(paths, id));
+  const OVERVIEW_STATUS_CACHE_LIMIT = 256;
+  const overviewStatusCache = new SvelteMap<string, WorktreeItem>();
+
+  function recordOverviewStatuses(items: readonly WorktreeItem[]) {
+    for (const item of items) {
+      const key = tabKeyFor(item.path);
+      overviewStatusCache.delete(key);
+      overviewStatusCache.set(key, item);
+    }
+    while (overviewStatusCache.size > OVERVIEW_STATUS_CACHE_LIMIT) {
+      const oldest = overviewStatusCache.keys().next().value;
+      if (oldest === undefined) break;
+      overviewStatusCache.delete(oldest);
+    }
+  }
+
+  function overviewItemNeedsAttention(item: WorktreeItem): boolean {
+    return (
+      item.missing ||
+      item.status === "unknown" ||
+      (item.conflicted ?? 0) > 0 ||
+      item.dirty === true ||
+      (item.dirty !== false && (item.changed ?? 0) > 0) ||
+      (item.behind ?? 0) > 0
+    );
+  }
+
+  const backgroundTabs = new BackgroundTabs(
+    workbenchTabs,
+    async (paths, id) => {
+      const overview = typeof api.tabStatusPoll === "function"
+        ? await api.tabStatusPoll(paths, id)
+        : await api.worktreeOverview(paths, id);
+      if (overview?.items?.length) recordOverviewStatuses(overview.items);
+      return overview;
+    },
+  );
   let repoTerminalCounts = $state<Record<string, number>>({});
+  type TabCloseTerminalChoice = "cancel" | "keep" | "terminate";
   let tabCloseTerminalConfirm = $state<{
     title: string;
     message: string;
     targets: { name: string; detail: string }[];
-    resolve: (proceed: boolean) => void;
+    resolve: (choice: TabCloseTerminalChoice) => void;
   } | null>(null);
   let sidebarStashDeleteConfirm = $state<StashRecord | null>(null);
   let sidebarStashDeleteBusy = $state(false);
@@ -752,8 +793,9 @@
       overviewVerification.visit(opened.summary.path);
     }
   });
-  const overviewFavorites = $derived(favoriteLocations(projects.projects.flatMap((project) =>
-    projectLocations(project, projects.hostId, remoteProjectHosts, projectCheckout))));
+  const overviewAllProjectLocations = $derived(projects.projects.flatMap((project) =>
+    projectLocations(project, projects.hostId, remoteProjectHosts, projectCheckout)));
+  const overviewFavorites = $derived(favoriteLocations(overviewAllProjectLocations));
   let savingFavorite = $state(false);
 
   async function toggleOverviewFavorite(row: ProjectLocation) {
@@ -865,9 +907,59 @@
     return [...items.values()];
   });
   const overviewMembership = $derived(JSON.stringify([overviewScope, workbenchOverviewLocations.map(overviewIdentity).sort()]));
+  const overviewAllLocations = $derived.by((): ProjectLocation[] => {
+    const byKey = new Map<string, ProjectLocation>();
+    for (const row of overviewAllProjectLocations) {
+      if (!byKey.has(row.key)) byKey.set(row.key, row);
+    }
+    for (const row of workbenchOverviewLocations) {
+      if (!byKey.has(row.key)) byKey.set(row.key, row);
+    }
+    return [...byKey.values()];
+  });
   let workbenchOverviewTitle = $derived(
     selectedProject?.manifest.name ?? ({ recent: "最近访问", open: "已打开", favorites: "我的收藏" })[overviewView],
   );
+  const workbenchOverviewBadge = $derived.by(() => {
+    if (!experimentalWorkbench) return 0;
+    const attentionKeys = new Set<string>();
+    const checkedOpenTabKeys = new Set<string>();
+    for (const tab of workbenchTabs.tabs) {
+      const hasCheckedStatus =
+        tab.checkedAtMs !== null ||
+        tab.dirtyCount !== null ||
+        tab.conflictCount !== null ||
+        tab.behind !== null ||
+        tab.missing ||
+        Boolean(tab.note);
+      if (hasCheckedStatus) checkedOpenTabKeys.add(tab.key);
+      if (
+        (tab.conflictCount ?? 0) > 0 ||
+        (tab.dirtyCount ?? 0) > 0 ||
+        (tab.behind ?? 0) > 0 ||
+        tab.missing ||
+        Boolean(tab.note && tab.checkedAtMs === null) ||
+        tab.hasUnsavedEdits ||
+        overviewVerification.needed(tab.path)
+      ) {
+        attentionKeys.add(tab.key);
+      }
+    }
+    for (const location of workbenchOverviewLocations) {
+      if (!location.path) continue;
+      const key = tabKeyFor(location.path);
+      if (overviewVerification.needed(location.path)) {
+        attentionKeys.add(key);
+        continue;
+      }
+      if (checkedOpenTabKeys.has(key)) continue;
+      const cached = overviewStatusCache.get(key);
+      if (cached && overviewItemNeedsAttention(cached)) {
+        attentionKeys.add(key);
+      }
+    }
+    return attentionKeys.size;
+  });
   /** 设置 modal 打开时要定位的分区；由 Git 诊断入口置为 runtime、更新入口置为 update、Git 配置置为 gitConfig、外部工具置为 externalTools、快捷键置为 shortcuts。 */
   let settingsSection = $state<SettingsEntry | null>(null);
   /** R9 持久化的本机外部工具配置（仅本地仓库可用）。 */
@@ -1081,6 +1173,7 @@
     dragEnd: () => void;
     dropPaths: (paths: string[], x: number, y: number) => boolean;
     insertPaths: (paths: string[]) => Promise<boolean>;
+    cleanupRepo?: (repoPath: string) => void;
   } | null>(null);
   let exitRequest = $state.raw<ExitRequest | null>(null);
   let conflictFocus = $state<string | null>(null);
@@ -1292,6 +1385,10 @@
   let branchCreateWorktree = $state(false);
   /** 分支弹层右键「删除」：打开分支管理并直接弹出统一的删除确认。 */
   let branchDeleteIntent = $state<{ name: string; remote: boolean } | null>(null);
+  let branchInitialTab = $state<"branches" | "local" | "remote" | "tags" | null>(null);
+  let branchRenameIntent = $state<string | null>(null);
+  let branchTagNameIntent = $state<string | null>(null);
+  let branchTagActionIntent = $state<"create" | "checkout" | "push" | "delete" | null>(null);
   let paletteOpen = $state(false);
   /**
    * 命令面板打开前的有效焦点。
@@ -2015,6 +2112,7 @@
     showList: () => boolean;
     onReadingKey: (event: KeyboardEvent) => void;
     readingLocation: () => { label: string; path?: string | null };
+    evictReading?: (repoPath: string) => boolean;
   } | null>(null);
   const readingLocation = $derived.by(() => {
     if (!repositoryVisible) return null;
@@ -2155,6 +2253,10 @@
       tabs: workbenchTabs.tabs.length,
       closed: workbenchTabs.closedStack.length,
       canReturn: !!opened,
+      activeTabPinned: opened && !experimentalOverviewActive
+        ? Boolean(workbenchTabs.findTab(opened.summary.path)?.pinned)
+        : undefined,
+      cleanTabs: workbenchTabs.tabs.reduce((count, tab) => count + (isTabClean(tab) ? 1 : 0), 0),
     } : undefined,
     surface: experimentalOverviewActive ? "overview" : drawerSurface ?? (stashVisible ? "stash" : undefined),
     surfaceSearchable: experimentalOverviewActive ? !!overviewCommands?.searchable :
@@ -3009,6 +3111,7 @@
         void navigate("forward");
         return;
       case "view.refresh":
+        backgroundTabs.resetBackoff();
         if (experimentalOverviewActive) overviewPanel?.refreshLocal();
         else {
           if (stashVisible) stashPanel?.refreshDetail();
@@ -3200,6 +3303,21 @@
         return;
       case "workbench.reopen":
         void reopenClosedRepoTab();
+        return;
+      case "workbench.closeTab":
+        if (opened) void closeRepoTabs(opened.summary.path);
+        return;
+      case "workbench.nextTab":
+        selectRelativeRepoTab(1);
+        return;
+      case "workbench.prevTab":
+        selectRelativeRepoTab(-1);
+        return;
+      case "workbench.pinTab":
+        if (opened) togglePinRepoTab(opened.summary.path);
+        return;
+      case "workbench.closeCleanTabs":
+        void closeRepoTabsByMode("clean");
         return;
       case "project.manage":
         manageProjects();
@@ -3960,6 +4078,10 @@
     branchCreateName = "";
     branchCreateWorktree = false;
     branchDeleteIntent = null;
+    branchInitialTab = null;
+    branchRenameIntent = null;
+    branchTagNameIntent = null;
+    branchTagActionIntent = null;
     taskReturn = null;
     taskModal = task;
     if (task === "merge") void probeMerge();
@@ -4176,6 +4298,10 @@
     if (closed === "branch") {
       branchDialogSaved = null;
       branchTagTarget = null;
+      branchInitialTab = null;
+      branchRenameIntent = null;
+      branchTagNameIntent = null;
+      branchTagActionIntent = null;
     }
     if (closed === "reset") resetTarget = null;
     if (closed === "lineHistory") lineHistoryTarget = null;
@@ -7798,6 +7924,7 @@
         if (opened?.summary.path === path) clearActiveRepository();
       }
       workbenchTabs.forgetTab(path);
+      evictRepositoryCaches(path);
     } catch (error) {
       showError(error);
     }
@@ -8149,6 +8276,8 @@
   function finishOverviewBatch(items: WorktreeItem[]) {
     // 丢弃写入前已开始的轮询响应。只转发本批次读回的目标，不发起新的后台 SSH 连接。
     backgroundTabs.invalidate();
+    backgroundTabs.resetBackoff();
+    recordOverviewStatuses(items);
     workbenchTabs.updateFromWorktreeItems(items, { verifiedBatch: true });
     refreshSwitcherOverview();
     if (opened) void refresh().then(() => refreshBranchTracking());
@@ -8258,8 +8387,10 @@
         }
       }
       worktreePrune = null;
+      for (const path of prunedPaths) evictRepositoryCaches(path);
       evictWorktreeCache(prunedPaths);
       refreshSwitcherOverview();
+      if (inWorkbenchRepo) void refreshWorkbenchSidebar("worktrees");
       notice(result.note || `已清理 ${result.pruned.length} 条失效工作区记录，分支和提交保留在主仓库。`);
     } catch (error) {
       const failure = normalizeError(error);
@@ -8373,8 +8504,10 @@
         applySnapshot(outcome.snapshot);
         recent = recent.filter((repo) => repo.path !== pending.repo.path);
         worktreeRemoval = null;
+        evictRepositoryCaches(pending.repo.path);
         evictWorktreeCache([pending.repo.path]);
         refreshSwitcherOverview();
+        if (inWorkbenchRepo) void refreshWorkbenchSidebar("worktrees");
         notice(...worktreeRemovalNotice(pending.repo.name, outcome.removal, dropBranch, dropRemote));
         return;
       } else if (pending.preview && pending.anchor && opened) {
@@ -8384,8 +8517,10 @@
         const outcome = await api.removeWorktreeWithBranches(pending.repo.path, pending.force, dropBranch, dropRemote, nextId());
         replaceLocalRecents(outcome.recent);
         worktreeRemoval = null;
+        evictRepositoryCaches(pending.repo.path);
         evictWorktreeCache([pending.repo.path]);
         refreshSwitcherOverview();
+        if (inWorkbenchRepo) void refreshWorkbenchSidebar("worktrees");
         notice(...worktreeRemovalNotice(pending.repo.name, outcome, dropBranch, dropRemote));
         return;
       } else {
@@ -8396,8 +8531,10 @@
         );
       }
       worktreeRemoval = null;
+      evictRepositoryCaches(pending.repo.path);
       evictWorktreeCache([pending.repo.path]);
       refreshSwitcherOverview();
+      if (inWorkbenchRepo) void refreshWorkbenchSidebar("worktrees");
       const branch = pending.preview ? pending.preview.branch : pending.head.branch;
       notice(
         pending.head.missing
@@ -8820,23 +8957,37 @@
     }
   }
 
+  function evictRepositoryCaches(path: string) {
+    if (!path) return;
+    overviewStatusCache.delete(tabKeyFor(path));
+    readingContexts.evict(path);
+    sidebarContexts.evict(path);
+    tagContexts.evict(path);
+    evictFilesReading(path);
+    historyView?.evictReading?.(path);
+    if (historyPanel) {
+      void historyPanel.then((mod) => mod.evictHistoryReading?.(path)).catch(() => {});
+    }
+    evictTagVerifyCache(path);
+  }
+
   function confirmTerminalTabClose(
     title: string,
     message: string,
     targets: { name: string; detail: string }[],
-  ): Promise<boolean> {
-    if (targets.length === 0) return Promise.resolve(true);
-    if (tabCloseTerminalConfirm) return Promise.resolve(false);
+  ): Promise<TabCloseTerminalChoice> {
+    if (targets.length === 0) return Promise.resolve("keep");
+    if (tabCloseTerminalConfirm) return Promise.resolve("cancel");
     return new Promise((resolve) => {
       tabCloseTerminalConfirm = { title, message, targets, resolve };
     });
   }
 
-  function settleTabCloseTerminal(proceed: boolean) {
+  function settleTabCloseTerminal(choice: TabCloseTerminalChoice) {
     const current = tabCloseTerminalConfirm;
     if (!current) return;
     tabCloseTerminalConfirm = null;
-    current.resolve(proceed);
+    current.resolve(choice);
   }
 
   function clearActiveRepository() {
@@ -8931,6 +9082,7 @@
       notice(switchBlockedReason(commandState));
       return;
     }
+    backgroundTabs.resetBackoff();
     if (opened && samePath(opened.summary.path, path)) {
       if (reading) void cancelReading();
       workbenchTabs.activateTab(path);
@@ -8939,38 +9091,212 @@
     if (!openingPath || !samePath(openingPath, path)) await openRecent(path);
   }
 
-  async function confirmClosingTabs(tabs: RepoTab[], others: boolean): Promise<boolean> {
+  function selectRelativeRepoTab(delta: 1 | -1) {
+    const tabs = workbenchTabs.tabs;
+    if (tabs.length < 2) return;
+    const currentKey = opened ? tabKeyFor(opened.summary.path) : workbenchTabs.activeKey;
+    const currentIndex = currentKey ? tabs.findIndex((tab) => tab.key === currentKey) : -1;
+    const nextIndex =
+      currentIndex < 0
+        ? delta === 1 ? 0 : tabs.length - 1
+        : (currentIndex + delta + tabs.length) % tabs.length;
+    const target = tabs[nextIndex];
+    if (target) void selectRepoTab(target.path);
+  }
+
+  function togglePinRepoTab(path: string) {
+    if (switchBlocked(commandState)) {
+      notice(switchBlockedReason(commandState));
+      return;
+    }
+    const updated = workbenchTabs.togglePinTab(path);
+    if (updated) {
+      live = updated.pinned ? `已固定标签 ${updated.name}` : `已取消固定标签 ${updated.name}`;
+    }
+  }
+
+  async function refreshRepoTab(path: string) {
+    backgroundTabs.resetBackoff();
+    if (opened && samePath(opened.summary.path, path)) {
+      await refresh();
+      return;
+    }
+    if (isRemoteRepositoryKey(path)) {
+      notice("远端仓库需要先切换到该标签后再刷新状态。");
+      return;
+    }
+    try {
+      await backgroundTabs.readLocal([path], nextId());
+      const tab = workbenchTabs.findTab(path);
+      if (tab) live = `已刷新标签 ${tab.name} 的本地状态`;
+    } catch (error) {
+      showError(error);
+    }
+  }
+
+  async function openTabExternalEditor(path: string) {
+    await openExternalTool({ kind: "editor", repoPath: path, relativePath: null });
+  }
+
+  async function openTabTerminal(path: string, projectHostId?: string) {
+    if (switchBlocked(commandState)) {
+      notice(switchBlockedReason(commandState));
+      return;
+    }
+    if (opened && samePath(opened.summary.path, path)) {
+      if (workbenchTabs.overviewActive) workbenchTabs.activateTab(path);
+      setTerminalDrawer(true);
+      return;
+    }
+    await openRecent(path, undefined, undefined, projectHostId);
+    if (opened && samePath(opened.summary.path, path)) {
+      setTerminalDrawer(true);
+    }
+  }
+
+  async function openOverviewSelectedTabs(rows: ProjectLocation[]) {
+    const valid = rows.filter((row): row is ProjectLocation & { path: string } => Boolean(row.path));
+    if (valid.length === 0) {
+      notice("没有可打开的有效仓库位置。", "warn");
+      return;
+    }
+    if (switchBlocked(commandState)) {
+      notice(switchBlockedReason(commandState));
+      return;
+    }
+    for (const row of valid) {
+      workbenchTabs.openTab(
+        {
+          path: row.path,
+          name: row.name,
+          host: isRemoteRepositoryKey(row.path) ? row.host.replace(/^SSH\s*·\s*/, "") || null : null,
+          remotePath: isRemoteRepositoryKey(row.path) ? row.displayPath : null,
+        },
+        { activate: false },
+      );
+    }
+    backgroundTabs.resetBackoff();
+    const first = valid[0];
+    openOverviewLocation(first.path, first.projectHostId);
+    if (valid.length > 1) {
+      notice(`已在标签页中打开 ${valid.length} 个仓库。`);
+    }
+  }
+
+  async function removeOverviewLocation(row: ProjectLocation) {
+    if (row.path) {
+      await forget(row.path);
+      return;
+    }
+    manageOverviewLocation(row);
+  }
+
+  async function openOverviewFile(row: ProjectLocation, filePath: string) {
+    if (!row.path || !filePath) return;
+    if (switchBlocked(commandState)) {
+      notice(switchBlockedReason(commandState));
+      return;
+    }
+    if (opened && samePath(opened.summary.path, row.path)) {
+      workbenchTabs.activateTab(row.path);
+    } else {
+      await openRecent(row.path, undefined, undefined, row.projectHostId);
+      if (!opened || !samePath(opened.summary.path, row.path)) return;
+    }
+    clearInlineStash();
+    showChanges();
+    const matched = opened.snapshot.files.find((entry) => entry.path === filePath);
+    if (matched) {
+      const side: DiffSide = matched.unmerged || matched.unstaged || matched.untracked ? "unstaged" : "staged";
+      if (fileQuery && !matched.path.toLowerCase().includes(fileQuery.trim().toLowerCase())) {
+        fileQuery = "";
+      }
+      selectFile({ path: matched.path, side });
+    }
+  }
+
+  type CloseTabMode = "single" | "others" | "right" | "clean";
+
+  async function confirmClosingTabs(
+    tabs: RepoTab[],
+    mode: CloseTabMode,
+  ): Promise<{ proceed: boolean; terminateTerminals: RepoTab[] }> {
     const terminals = tabs.filter((tab) => tab.hasActiveTerminal || (repoTerminalCounts[tab.key] ?? 0) > 0 ||
       (opened && samePath(opened.summary.path, tab.path) && terminalCount > 0));
+    const batchLabel =
+      mode === "others" ? "关闭其他仓库标签" :
+      mode === "right" ? "关闭右侧仓库标签" :
+      mode === "clean" ? "关闭干净仓库标签" :
+      `关闭仓库标签 ${tabs[0].name}`;
+    let terminateTerminals: RepoTab[] = [];
     // 先确认终端，再处理草稿，取消关闭不会提前丢弃编辑。
     if (terminals.length) {
-      const proceed = await confirmTerminalTabClose(
-        others ? "关闭包含活跃终端的其他标签" : "关闭包含活跃终端的标签",
-        others ? `以下 ${terminals.length} 个仓库仍有终端会话，确定关闭其他标签吗？` :
-          `仓库「${terminals[0].name}」仍有终端会话。可重新打开仓库继续使用，确定关闭标签吗？`,
+      const choice = await confirmTerminalTabClose(
+        mode === "single" ? "关闭包含活跃终端的标签" : "关闭包含活跃终端的多个标签",
+        mode === "single"
+          ? `仓库「${terminals[0].name}」仍有终端会话。可选择保留后台终端，或一并结束终端以释放内存。`
+          : `以下 ${terminals.length} 个仓库仍有终端会话。可选择保留后台终端，或一并结束终端以释放内存。`,
         terminals.map((tab) => ({
           name: tab.name,
           detail: tab.remote && tab.host ? `${tab.host}:${tab.remotePath ?? tab.path}` : displayPath(tab.path),
         })),
       );
-      if (!proceed) return false;
+      if (choice === "cancel") return { proceed: false, terminateTerminals: [] };
+      if (choice === "terminate") terminateTerminals = terminals;
     }
     const entries = tabs.flatMap((tab) => fileEditor.dirty(tab.path)
       .map(({ repository, path }) => ({ repository, path })));
-    return confirmEditorLeaveEntries(others ? "关闭其他仓库标签" : `关闭仓库标签 ${tabs[0].name}`, entries);
+    const draftOk = await confirmEditorLeaveEntries(batchLabel, entries);
+    return { proceed: draftOk, terminateTerminals: draftOk ? terminateTerminals : [] };
+  }
+
+  async function teardownClosedTabTerminals(tabs: RepoTab[]) {
+    for (const tab of tabs) {
+      try {
+        if (typeof api.terminalCloseRepo === "function") {
+          await api.terminalCloseRepo(tab.path);
+        }
+      } catch (error) {
+        notice(`结束仓库「${tab.name}」的终端失败：${normalizeError(error).message}`, "warn");
+      }
+      terminalPanel?.cleanupRepo?.(tab.path);
+      recordTerminalCount(0, tab.path);
+    }
   }
 
   let closingTabs = false;
   /** 先确认并打开接替仓库，成功后才改标签和恢复栈。总览中关闭标签不进入其他仓库。 */
-  async function closeRepoTabs(path: string, others = false) {
+  function closeRepoTabs(path: string, others = false) {
+    return closeRepoTabsByMode(others ? "others" : "single", path);
+  }
+
+  async function closeRepoTabsByMode(mode: CloseTabMode, path?: string) {
     if (closingTabs || switchBlocked(commandState)) {
       notice(closingTabs ? "正在关闭仓库标签" : switchBlockedReason(commandState));
       return;
     }
-    const target = workbenchTabs.findTab(path);
-    if (!target) return;
-    const toClose = others ? workbenchTabs.tabs.filter((item) => item.key !== target.key) : [target];
+    const target = path ? workbenchTabs.findTab(path) : null;
+    if (mode !== "clean" && !target) return;
+    let toClose: RepoTab[] = [];
+    if (mode === "single" && target) {
+      toClose = [target];
+    } else if (mode === "others" && target) {
+      toClose = workbenchTabs.tabs.filter((item) => item.key !== target.key && !item.pinned);
+    } else if (mode === "right" && target) {
+      const anchorIndex = workbenchTabs.tabs.findIndex((item) => item.key === target.key);
+      if (anchorIndex >= 0) {
+        toClose = workbenchTabs.tabs.filter((item, index) => index > anchorIndex && !item.pinned);
+      }
+    } else if (mode === "clean") {
+      toClose = workbenchTabs.tabs.filter((item) => isTabClean(item));
+      if (!toClose.length) {
+        notice("没有可关闭的干净标签。");
+        return;
+      }
+    }
     if (!toClose.length) return;
+    const toCloseKeys = new Set(toClose.map((item) => item.key));
+    const keptTabs = workbenchTabs.tabs.filter((item) => !toCloseKeys.has(item.key));
     const activePath = opened?.summary.path;
     const closesActive = Boolean(activePath && toClose.some((item) => samePath(item.path, activePath)));
     const epoch = repositoryEpoch;
@@ -8981,17 +9307,25 @@
         await cancelReading();
       }
       const serial = readSerial;
-      if (!await confirmClosingTabs(toClose, others)) return;
+      const { proceed, terminateTerminals } = await confirmClosingTabs(toClose, mode);
+      if (!proceed) return;
       await tick();
       if (repositoryEpoch !== epoch || serial !== readSerial || !experimentalWorkbench ||
-          switchBlocked(commandState) || !workbenchTabs.findTab(path)) return;
+          switchBlocked(commandState) || (mode !== "clean" && path && !workbenchTabs.findTab(path))) return;
       if (toClose.some((tab) => fileEditor.dirty(tab.path).length)) {
         notice("编辑内容已变化，请重新确认关闭。", "warn");
         return;
       }
 
       if (closesActive && opened) {
-        const candidate = others ? target : workbenchTabs.localReplacement(path);
+        const candidate =
+          mode === "others" && target
+            ? target
+            : mode === "single" && path
+              ? workbenchTabs.localReplacement(path)
+              : mode === "right"
+                ? [...keptTabs].reverse().find((item) => !item.remote && !item.missing) ?? null
+                : keptTabs.find((item) => !item.remote && !item.missing) ?? null;
         if (!workbenchTabs.overviewActive && candidate && !candidate.remote && !candidate.missing) {
           const switched = await openRecent(candidate.path);
           if (!switched || !opened || !samePath(opened.summary.path, candidate.path)) return;
@@ -9013,8 +9347,17 @@
         }
       }
 
-      if (others) workbenchTabs.closeOtherTabs(path);
-      else workbenchTabs.closeTab(path);
+      if (mode === "others" && path) workbenchTabs.closeOtherTabs(path);
+      else if (mode === "right" && path) workbenchTabs.closeTabsToRight(path);
+      else if (mode === "clean") workbenchTabs.closeCleanTabs();
+      else if (path) workbenchTabs.closeTab(path);
+
+      if (terminateTerminals.length > 0) {
+        await teardownClosedTabTerminals(terminateTerminals);
+      }
+      for (const closedTab of toClose) {
+        evictRepositoryCaches(closedTab.path);
+      }
       if (closesActive && !opened && workbenchTabs.tabs.length) workbenchTabs.openOverview();
     } finally {
       closingTabs = false;
@@ -9097,6 +9440,101 @@
     } finally {
       pending = null;
     }
+  }
+
+  async function pushBranchFromSidebar(targetBranch: BranchRecord) {
+    if (targetBranch.current) {
+      runCommand("sync.push");
+      return;
+    }
+    const current = opened;
+    if (!current || writeLocked || targetBranch.remote) return;
+    const repo = current.summary.path;
+    pending = "push";
+    try {
+      const nextState = await api.pushLocalBranch(repo, targetBranch.name, current.generation, nextId());
+      if (opened?.summary.path !== repo) return;
+      if (nextState?.snapshot) applySnapshot(nextState.snapshot);
+      void refreshBranchTracking();
+      void refreshWorkbenchSidebar("branches");
+      notice(`已推送分支 ${targetBranch.name}`);
+    } catch (error) {
+      const failure = normalizeError(error);
+      if (failure.code === "no_remote" || failure.code === "auth_required") {
+        openTask("branch");
+        if (taskModal === "branch") branchInitialTab = "local";
+      }
+      handleMutationError(error);
+    } finally {
+      pending = null;
+    }
+  }
+
+  function openSidebarTagAction(tag: TagRecord, action: "checkout" | "push" | "delete") {
+    clearInlineStash();
+    if (tagsViewEnabled) {
+      revealTagInView(tag.name);
+      return;
+    }
+    openTask("branch");
+    if (taskModal === "branch") {
+      branchInitialTab = "tags";
+      branchTagNameIntent = tag.name;
+      branchTagActionIntent = action;
+    }
+  }
+
+  async function toggleWorktreeLockFromSidebar(item: WorktreeItem) {
+    const current = opened;
+    if (!current || writeLocked || !item.linked || item.missing) return;
+    const anchor = current.summary.path;
+    const targetPath = isRemoteRepositoryKey(anchor)
+      ? (parseRemoteRepositoryKey(item.path)?.path ?? item.path)
+      : item.path;
+    pending = item.locked ? "unlock-worktree" : "lock-worktree";
+    try {
+      const result = item.locked
+        ? await api.unlockWorktree(anchor, targetPath, current.generation, nextId())
+        : await api.lockWorktree(anchor, targetPath, null, current.generation, nextId());
+      if (opened?.summary.path !== anchor) return;
+      if (typeof result?.generation === "number") adoptGeneration(result.generation);
+      void refreshWorkbenchSidebar("worktrees");
+      refreshSwitcherOverview();
+      const label = repositoryBaseName(item.path);
+      notice(result?.note || (item.locked ? `已解锁工作区 ${label}。` : `已锁定工作区 ${label}。`));
+    } catch (error) {
+      handleMutationError(error);
+    } finally {
+      pending = null;
+    }
+  }
+
+  function removeWorktreeFromSidebar(item: WorktreeItem) {
+    if (!opened || samePath(opened.summary.path, item.path)) return;
+    const existing = recent.find((entry) => samePath(entry.path, item.path));
+    const parsedRemote = parseRemoteRepositoryKey(item.path);
+    const repo: RecentRepo = existing ?? {
+      path: item.path,
+      name: repositoryBaseName(item.path),
+      openedAtMs: Date.now(),
+      host: parsedRemote?.hostId ?? null,
+      remotePath: parsedRemote?.path ?? null,
+    };
+    const head: RepoHead = {
+      path: item.path,
+      branch: item.branch,
+      detached: item.detached,
+      missing: item.missing,
+      worktree: item.linked,
+      mainPath: item.mainPath ?? opened.summary.path,
+    };
+    askRemoveWorktree(repo, head);
+  }
+
+  function pruneWorktreesFromSidebar() {
+    if (!opened) return;
+    const mainPath = sidebarTrees?.value?.find((entry) => !entry.linked)?.path ?? opened.summary.path;
+    askPruneWorktrees(mainPath, repositoryBaseName(mainPath));
   }
 
   async function applyStashFromSidebar(record: StashRecord) {
@@ -9222,14 +9660,23 @@
     const active = workbenchTabs.activeKey;
     const count = workbenchTabs.tabs.length;
     if (count <= (active ? 1 : 0)) return;
-    const poll = () => {
-      if (typeof api.worktreeOverview === "function") void backgroundTabs.poll(nextId);
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = (delay: number) => {
+      if (disposed) return;
+      timer = setTimeout(() => {
+        if (disposed) return;
+        const hasReader = typeof api.tabStatusPoll === "function" || typeof api.worktreeOverview === "function";
+        const run = hasReader ? backgroundTabs.poll(nextId) : Promise.resolve();
+        void run.finally(() => {
+          scheduleNext(backgroundTabs.intervalMs);
+        });
+      }, delay);
     };
-    const kickoff = setTimeout(poll, 1500);
-    const timer = setInterval(poll, 30_000);
+    scheduleNext(300);
     return () => {
-      clearTimeout(kickoff);
-      clearInterval(timer);
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
       backgroundTabs.invalidate();
     };
   });
@@ -10158,6 +10605,7 @@
       {openingPath}
       activePath={opened?.summary.path ?? null}
       overviewActive={workbenchTabs.overviewActive}
+      overviewBadge={workbenchOverviewBadge}
       closedCount={workbenchTabs.closedStack.length}
       disabled={switchBlocked(commandState)}
       disabledReason={switchBlocked(commandState) ? switchBlockedReason(commandState) : null}
@@ -10165,8 +10613,16 @@
       embedded
       onSelectTab={selectRepoTab}
       onMoveTab={(path, index) => workbenchTabs.moveTab(path, index)}
+      onTogglePinTab={togglePinRepoTab}
       onCloseTab={(path) => closeRepoTabs(path)}
       onCloseOtherTabs={(path) => void closeRepoTabs(path, true)}
+      onCloseTabsToRight={(path) => void closeRepoTabsByMode("right", path)}
+      onCloseCleanTabs={() => void closeRepoTabsByMode("clean")}
+      onRefreshTab={(path) => void refreshRepoTab(path)}
+      onOpenExternalEditor={(path) => void openTabExternalEditor(path)}
+      onOpenTabTerminal={(path) => void openTabTerminal(path)}
+      onRevealTab={(path) => void revealRepoRoot(path)}
+      onCopyTabPath={(path) => void copyPath(path)}
       onReopenClosed={() => void reopenClosedRepoTab()}
       onAddRepo={(anchor) => toggleSwitcher("repo", anchor)}
       onOpenOverview={showOverview}
@@ -10487,11 +10943,15 @@
           onMergeBranch={(sourceBranch) => mergeBranchIntoCurrent(sourceBranch)}
           onRebaseBranch={(sourceBranch) => rebaseCurrentOnto(sourceBranch)}
           onCreateBranch={(base) => runBranchCreate(base)}
-          onRenameBranch={() => runCommand("task.branch")}
-          onPushBranch={(targetBranch) => {
-            if (targetBranch.current) runCommand("sync.push");
-            else runCommand("task.branch");
+          onRenameBranch={(targetBranch) => {
+            clearInlineStash();
+            openTask("branch");
+            if (taskModal === "branch") {
+              branchInitialTab = "local";
+              branchRenameIntent = targetBranch.name;
+            }
           }}
+          onPushBranch={(targetBranch) => void pushBranchFromSidebar(targetBranch)}
           onDeleteBranch={(targetBranch) => runBranchDelete({ name: targetBranch.name, remote: targetBranch.remote })}
           onSelectStash={(record) => {
             openInlineStash(record, false);
@@ -10507,28 +10967,28 @@
           }}
           onCreateTag={() => {
             clearInlineStash();
-            if (tagsViewEnabled) runCommand("view.tags");
-            else runCommand("task.branch");
+            if (tagsViewEnabled) {
+              const headOid = opened?.snapshot.branch.headOid;
+              tagCreateTarget = headOid ? { oid: headOid, summary: opened?.snapshot.branch.name ?? "HEAD" } : null;
+              runCommand("view.tags");
+            } else {
+              openTask("branch");
+              if (taskModal === "branch") {
+                branchInitialTab = "tags";
+                branchTagActionIntent = "create";
+              }
+            }
           }}
-          onCheckoutTag={(tag) => {
-            clearInlineStash();
-            if (tagsViewEnabled) revealTagInView(tag.name);
-            else runCommand("task.branch");
-          }}
-          onPushTag={(tag) => {
-            clearInlineStash();
-            if (tagsViewEnabled) revealTagInView(tag.name);
-            else runCommand("task.branch");
-          }}
-          onDeleteTag={(tag) => {
-            clearInlineStash();
-            if (tagsViewEnabled) revealTagInView(tag.name);
-            else runCommand("task.branch");
-          }}
+          onCheckoutTag={(tag) => openSidebarTagAction(tag, "checkout")}
+          onPushTag={(tag) => openSidebarTagAction(tag, "push")}
+          onDeleteTag={(tag) => openSidebarTagAction(tag, "delete")}
           onOpenWorktree={(path) => {
             if (!opened || !samePath(opened.summary.path, path)) void openRecent(path);
           }}
           onCreateWorktree={() => runBranchCreate(undefined, undefined, true)}
+          onToggleWorktreeLock={(item) => void toggleWorktreeLockFromSidebar(item)}
+          onRemoveWorktree={removeWorktreeFromSidebar}
+          onPruneWorktrees={pruneWorktreesFromSidebar}
           onOpenSubmodule={(entry) => openSubmodule(entry.path)}
           onUpdateSubmodule={(entry) => requestSubmoduleUpdate([entry.path])}
           onCopyText={(text, label) => void copyText(text, label)}
@@ -10547,7 +11007,7 @@
     <!-- 命令面板从 body 打开时，弹窗关闭后的焦点落到这里：主内容区本身可编程聚焦（不进 Tab 序），
          比回到 body 更接近用户离开的地方。 -->
     <main class="content" data-app-main tabindex="-1">
-      {#snippet paneHeadFor(stash: boolean, showBisect = true)}
+      {#snippet paneHeadFor(stash: boolean, showBisect = true, showNotice = true)}
         {#if !experimentalWorkbench}
           <div class="pane-head">
             <ViewSwitcher view={workspaceView} {changeCount} showFiles={filesViewEnabled} showTags={tagsViewEnabled} review={reviewSwitch} hasActions={stash} onView={(view) => runCommand(`view.${view}`)} />
@@ -10556,7 +11016,9 @@
               {@render workspaceTools()}
             {/if}
           </div>
-          {@render operationNotice()}
+          {#if showNotice && workspaceView !== "review"}
+            {@render operationNotice()}
+          {/if}
           {#if showBisect && bisectState?.active}
             <BisectBanner
               state={bisectState}
@@ -10575,10 +11037,13 @@
         {/if}
       {/snippet}
       {#snippet paneHead()}
-        {@render paneHeadFor(false, true)}
+        {@render paneHeadFor(false, true, true)}
       {/snippet}
       {#snippet historyPaneHead()}
-        {@render paneHeadFor(false, false)}
+        {@render paneHeadFor(false, false, true)}
+      {/snippet}
+      {#snippet reviewPaneHead()}
+        {@render paneHeadFor(false, true, false)}
       {/snippet}
       {#snippet historyBisectBanner()}
         {#if bisectState?.active}
@@ -10708,6 +11173,7 @@
             openCount={workbenchTabs.tabs.length}
             recentCount={recent.length}
             favorites={overviewFavorites}
+            allLocations={overviewAllLocations}
             disabled={writeLocked || savingFavorite}
             onScope={changeOverviewScope}
             onManage={manageProjects}
@@ -10727,6 +11193,21 @@
               blockedReason={pending || reading || managerWriting ? switchBlockedReason(commandState) : hasLeaveDrafts() ? "请先保存编辑草稿" : selectedProject?.error || projectFailure}
               currentPath={opened?.summary.path ?? null}
               onOpenRepo={openOverviewLocation}
+              onOpenFile={(row, filePath) => void openOverviewFile(row, filePath)}
+              onOpenSelectedTabs={(rows) => void openOverviewSelectedTabs(rows)}
+              onRefreshSelectedSsh={(rows) => {
+                backgroundTabs.resetBackoff();
+                void overviewPanel?.refreshLocations(rows);
+              }}
+              onRemoveLocation={(row) => void removeOverviewLocation(row)}
+              onRelocateLocation={manageOverviewLocation}
+              onRevealLocation={(row) => {
+                if (row.path) void revealRepoRoot(row.path);
+              }}
+              onOpenTerminalLocation={(row) => {
+                if (row.path) void openTabTerminal(row.path, row.projectHostId);
+              }}
+              onCopyLocationPath={(row) => void copyPath(row.path ?? row.displayPath)}
               onManage={manageOverviewLocation}
               onFavorite={toggleOverviewFavorite}
               favoriteBusy={savingFavorite}
@@ -10823,6 +11304,8 @@
                   <CommitDraft
                     branch={branchText}
                     detached={opened.snapshot.branch.detached}
+                    hasUpstream={Boolean(opened.snapshot.branch.upstream)}
+                    ahead={opened.snapshot.branch.ahead ?? undefined}
                     scope={scope.label}
                     paths={scope.paths}
                     hasConflicts={conflictCount > 0}
@@ -11169,7 +11652,7 @@
               {/await}
             {/if}
           </div>
-          {#if tagsVisited && tagsViewEnabled}
+          {#if tagsVisited && tagsViewEnabled && !experimentalOverviewActive}
           <div
             class="workbench-view"
             data-view-scope="tags"
@@ -11218,7 +11701,7 @@
           >
             <div class="review-view">
               <ReviewWorkbench
-                paneHead={experimentalWorkbench ? undefined : paneHead}
+                paneHead={experimentalWorkbench ? undefined : reviewPaneHead}
                 {opened}
                 active={visibleView === "review"}
                 watchDegraded={degraded}
@@ -11311,6 +11794,8 @@
           {recent}
           repos={selectedProject ? switcherRepos : undefined}
           projectName={selectedProject?.manifest.name ?? null}
+          {experimentalWorkbench}
+          onEnableWorkbench={() => void changeExperimentalWorkbench(true)}
           onProjects={manageProjects}
           disabled={writeLocked}
           recentDisabled={switchBlocked(commandState)}
@@ -12094,6 +12579,10 @@
     startName={branchCreateName}
     startInWorktree={branchCreateWorktree}
     startDelete={branchDeleteIntent}
+    initialTab={branchInitialTab}
+    initialRenameBranch={branchRenameIntent}
+    initialTagName={branchTagNameIntent}
+    initialTagAction={branchTagActionIntent}
     initialTagTarget={branchTagTarget}
     backgroundClone={pending === "clone"}
     {branchGroups}
@@ -12623,14 +13112,17 @@
     targetsLabel="包含活跃终端的仓库标签"
     notes={[
       { tone: "info", text: "取消将保持标签打开，终端会话不受影响。" },
-      { tone: "ok", text: "确认关闭标签不会强行杀掉后台终端，后续重新打开该仓库可继续附着。" },
+      { tone: "ok", text: "「保留终端并关闭」不会强行杀掉后台终端，后续重新打开该仓库可继续附着。" },
+      { tone: "warn", text: "「关闭标签并结束终端」会立即结束对应仓库的终端会话并释放内存。" },
     ]}
-    confirmLabel="关闭标签"
+    secondaryLabel="保留终端并关闭"
+    onSecondary={() => settleTabCloseTerminal("keep")}
+    confirmLabel="关闭标签并结束终端"
     confirmIcon="x"
     focus="cancel"
     impact="tab-close-terminal"
-    onConfirm={() => settleTabCloseTerminal(true)}
-    onCancel={() => settleTabCloseTerminal(false)}
+    onConfirm={() => settleTabCloseTerminal("terminate")}
+    onCancel={() => settleTabCloseTerminal("cancel")}
   />
 {/if}
 

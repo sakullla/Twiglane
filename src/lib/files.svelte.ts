@@ -11,6 +11,7 @@ import { api } from "./api";
 import { normalizeError } from "./errors";
 import { changeLabel } from "./labels";
 import { statusMark } from "./ui";
+import { checkoutKey } from "./workspaces";
 import type {
   FileChange,
   RepositoryContentMatch,
@@ -33,6 +34,45 @@ export const SEARCH_LIMIT = 200;
 export const MAX_CHAIN = 12;
 /** 树过滤里全仓库补齐行的显示上限：再多也没法在树里读，界面必须说明只列了前这些。 */
 export const FILTER_EXTRA_LIMIT = 60;
+/** 会话内最多保留的仓库文件树阅读缓存数量（LRU）。 */
+export const FILES_READING_CACHE_LIMIT = 6;
+
+interface FilesCacheHandle {
+  evict: (key: string) => boolean;
+  clear: () => void;
+}
+type FilesHandleRef = WeakRef<FilesCacheHandle> | FilesCacheHandle;
+const filesCacheHandles = new Set<FilesHandleRef>();
+
+function resolveHandle(ref: FilesHandleRef): FilesCacheHandle | null {
+  if (typeof WeakRef !== "undefined" && ref instanceof WeakRef) {
+    const target = ref.deref();
+    if (!target) {
+      filesCacheHandles.delete(ref);
+      return null;
+    }
+    return target;
+  }
+  return ref as FilesCacheHandle;
+}
+
+/** 释放指定仓库在所有存活文件树 store 中的阅读缓存（关闭标签或忘记仓库时调用）。 */
+export function evictFilesReading(repoPath: string): boolean {
+  const key = checkoutKey(repoPath);
+  let evicted = false;
+  for (const ref of filesCacheHandles) {
+    const handle = resolveHandle(ref);
+    if (handle?.evict(key)) evicted = true;
+  }
+  return evicted;
+}
+
+/** 清空所有存活文件树 store 中的阅读缓存。 */
+export function clearFilesReadings(): void {
+  for (const ref of filesCacheHandles) {
+    resolveHandle(ref)?.clear();
+  }
+}
 
 export type FileSelectionMode = "single" | "toggle" | "range";
 /** 名称排序方向：目录/嵌套仓库始终先于文件，只有同一组内的名称顺序反向。 */
@@ -492,6 +532,8 @@ export interface FilesStoreDeps {
   onGeneration: (generation: number) => void;
   /** 当前 StatusSnapshot 的改动路径：仅改动树与 changed-only 搜索都以它为准。 */
   files?: () => readonly FileChange[];
+  /** 可选：文件树阅读缓存 LRU 上限，默认 FILES_READING_CACHE_LIMIT。 */
+  maxReadings?: number;
 }
 
 /** 当前会话的文件树状态。一个仓库一份，由文件视图组件持有。 */
@@ -572,20 +614,73 @@ export function createFilesStore(deps: FilesStoreDeps) {
     pinnedDirectory: string | null; pathQuery: string; contentQuery: string; scopeKind: RepositorySearchScope["kind"]; searchIgnored: boolean;
     visits: { path: string; line: number | null }[]; cursor: number; nameDirection: NameDirection;
   }
+  const maxReadings = Number.isFinite(deps.maxReadings)
+    ? Math.max(0, Math.floor(deps.maxReadings as number))
+    : FILES_READING_CACHE_LIMIT;
   const readings = new Map<string, ReadingState>();
-  function saveReading(): void {
+  let skipSaveForKey: string | null = null;
+
+  function pruneReadings(protectedKeys: ReadonlySet<string>): void {
+    while (readings.size > maxReadings) {
+      let victim: string | undefined;
+      for (const candidate of readings.keys()) {
+        if (!protectedKeys.has(candidate)) {
+          victim = candidate;
+          break;
+        }
+      }
+      if (victim === undefined) break;
+      readings.delete(victim);
+    }
+  }
+
+  function saveReading(protectKey: string | null = null): void {
     if (!repo) return;
+    const key = checkoutKey(repo);
+    if (skipSaveForKey === key) {
+      skipSaveForKey = null;
+      return;
+    }
+    if (maxReadings <= 0) {
+      readings.clear();
+      return;
+    }
     const copy = $state.snapshot(nodes);
     const settled = (list: FileNode[]) => { for (const node of list) { node.loading = false; if (node.children) settled(node.children); } };
     settled(copy);
-    readings.set(repo, {
+    readings.delete(key);
+    readings.set(key, {
       nodes: copy, selectedPath, selectedPaths: new Set(selectedPaths), query,
       includeIgnored, changedOnly, changedCollapsed: new Set(changedCollapsed), pinnedDirectory, pathQuery,
       contentQuery, scopeKind, searchIgnored, visits: $state.snapshot(visits), cursor, nameDirection,
     });
+    const protectedKeys = new Set<string>([key]);
+    if (protectKey) protectedKeys.add(protectKey);
+    pruneReadings(protectedKeys);
   }
+
+  function evictByKey(key: string): boolean {
+    const removed = readings.delete(key);
+    if (repo !== null && checkoutKey(repo) === key) skipSaveForKey = key;
+    return removed;
+  }
+
+  function evict(repoPath: string): boolean {
+    return evictByKey(checkoutKey(repoPath));
+  }
+
+  function clearReadings(): void {
+    readings.clear();
+    skipSaveForKey = null;
+  }
+
+  const cacheHandle: FilesCacheHandle = { evict: evictByKey, clear: clearReadings };
+  filesCacheHandles.add(typeof WeakRef !== "undefined" ? new WeakRef(cacheHandle) : cacheHandle);
+
   function reset(next: string | null): void {
-    saveReading();
+    const nextKey = next ? checkoutKey(next) : null;
+    saveReading(nextKey);
+    skipSaveForKey = null;
     navigationSerial += 1;
     refreshSerial += 1;
     pinnedDirectory = null;
@@ -609,8 +704,10 @@ export function createFilesStore(deps: FilesStoreDeps) {
     scopeKind = "repository";
     nameDirection = "asc";
     searchIgnored = false;
-    const saved = next ? readings.get(next) : undefined;
-    if (saved) {
+    const saved = nextKey ? readings.get(nextKey) : undefined;
+    if (saved && nextKey) {
+      readings.delete(nextKey);
+      readings.set(nextKey, saved);
       nodes = saved.nodes;
       selectedPath = saved.selectedPath;
       selectedPaths = saved.selectedPaths;
@@ -1666,6 +1763,13 @@ export function createFilesStore(deps: FilesStoreDeps) {
     selectAll,
     clearMultiSelection,
     clearSelection,
+    evict,
+    clearReadings,
+    get cachedRepoCount() {
+      return readings.size;
+    },
+    /** Keep weak registry handle alive for the lifetime of this store instance. */
+    _cacheHandle: cacheHandle,
   };
 }
 

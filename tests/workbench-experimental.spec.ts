@@ -1424,3 +1424,103 @@ describe("R4 / R7 / R8：内联储藏差异预览（StashInlineView.svelte）", 
     })).toBeTruthy();
   });
 });
+
+describe("Wave 3：外壳集成与低内存接线（App.svelte / mock-api）", () => {
+  it("App.svelte 完整接入 tabStatusPoll、内存回收、终结终端确认、多仓标签/总览/侧栏动作、审查横幅与 Welcome 入口", () => {
+    const appSource = readFileSync(path.resolve(__dirname, "../src/App.svelte"), "utf8");
+    const mockApiSource = readFileSync(path.resolve(__dirname, "../scripts/ui-preview/mock-api.ts"), "utf8");
+
+    // 1. overviewBadge 响应式计算并传入 RepoTabBar
+    expect(appSource).toContain("overviewBadge={workbenchOverviewBadge}");
+    expect(appSource).toContain("overviewVerification.needed");
+
+    // 2. 低内存轮询与缓存回收（标签关闭 & forget_recent）+ 终结终端确认选项
+    expect(appSource).toContain("api.tabStatusPoll(paths, id)");
+    expect(appSource).toContain("backgroundTabs.resetBackoff()");
+    expect(appSource).toContain("backgroundTabs.intervalMs");
+    expect(appSource).toContain("readingContexts.evict(path)");
+    expect(appSource).toContain("sidebarContexts.evict(path)");
+    expect(appSource).toContain("tagContexts.evict(path)");
+    expect(appSource).toContain("evictFilesReading(path)");
+    expect(appSource).toContain("evictHistoryReading");
+    expect(appSource).toContain("evictTagVerifyCache(path)");
+    expect(appSource).toContain("api.terminalCloseRepo(tab.path)");
+    expect(appSource).toContain("terminalPanel?.cleanupRepo?.(tab.path)");
+    expect(appSource).toContain('confirmLabel="关闭标签并结束终端"');
+    expect(appSource).toContain('secondaryLabel="保留终端并关闭"');
+    expect(appSource).toContain("{#if tagsVisited && tagsViewEnabled && !experimentalOverviewActive}");
+
+    // 3. RepoTabBar 与 ProjectOverview 新动作回调
+    for (const prop of [
+      "onTogglePinTab=",
+      "onCloseTabsToRight=",
+      "onCloseCleanTabs=",
+      "onRefreshTab=",
+      "onOpenExternalEditor=",
+      "onOpenTabTerminal=",
+      "onRevealTab=",
+      "onCopyTabPath=",
+      "onOpenSelectedTabs=",
+      "onRefreshSelectedSsh=",
+      "onRemoveLocation=",
+      "onRelocateLocation=",
+      "onRevealLocation=",
+      "onOpenTerminalLocation=",
+      "onCopyLocationPath=",
+    ]) {
+      expect(appSource, prop).toContain(prop);
+    }
+
+    // 4. WorkbenchSidebar 与 BranchDialog 精准目标动作 + worktree 管理
+    for (const token of [
+      "initialTab={branchInitialTab}",
+      "initialRenameBranch={branchRenameIntent}",
+      "initialTagName={branchTagNameIntent}",
+      "initialTagAction={branchTagActionIntent}",
+      "api.pushLocalBranch(",
+      "onToggleWorktreeLock=",
+      "onRemoveWorktree=",
+      "onPruneWorktrees=",
+      "api.lockWorktree(",
+      "api.unlockWorktree(",
+    ]) {
+      expect(appSource, token).toContain(token);
+    }
+
+    // 5. 代码审查视图不渲染顶部工作区冲突横幅 + Welcome 多仓工作台入口
+    expect(appSource).toContain("paneHead={experimentalWorkbench ? undefined : reviewPaneHead}");
+    expect(appSource).toContain('showNotice && workspaceView !== "review"');
+    expect(appSource).toContain("onEnableWorkbench={() => void changeExperimentalWorkbench(true)}");
+
+    // 6. UI Preview Mock 覆盖新增的两个 IPC
+    expect(mockApiSource).toContain("tabStatusPoll:");
+    expect(mockApiSource).toContain("terminalCloseRepo:");
+  });
+
+  it("Wave 4：overviewBadge 跨视图稳定聚合、allLocations 传入、onOpenFile 跳转改动文件与快速 commitBranches mock", () => {
+    const appSource = readFileSync(path.resolve(__dirname, "../src/App.svelte"), "utf8");
+    const mockApiSource = readFileSync(path.resolve(__dirname, "../scripts/ui-preview/mock-api.ts"), "utf8");
+
+    // 1. overviewStatusCache 缓存本机总览与批次状态并在回收时清理，确保切回单仓后总览徽标稳定
+    expect(appSource).toContain("const overviewStatusCache = new SvelteMap<string, WorktreeItem>()");
+    expect(appSource).toContain("recordOverviewStatuses(overview.items)");
+    expect(appSource).toContain("recordOverviewStatuses(items)");
+    expect(appSource).toContain("overviewStatusCache.delete(tabKeyFor(path))");
+    expect(appSource).toContain("overviewItemNeedsAttention(cached)");
+    expect(appSource).toContain("(item.dirty !== false && (item.changed ?? 0) > 0)");
+    // mock 干净仓库（dirty: false）与 changed/unstaged 保持一致为 0，避免把干净仓误计入总览关注数
+    expect(mockApiSource).toContain("changed: missing ? null : main ? files.length : index % 3 === 0 ? null : 0,");
+    expect(mockApiSource).toContain("unstaged: missing ? null : main ? 9 : index % 3 === 0 ? null : 0,");
+
+    // 2. OverviewNavigation 传入 allLocations 以支持跨项目同名收藏辨识
+    expect(appSource).toContain("allLocations={overviewAllLocations}");
+
+    // 3. ProjectOverview 接线 onOpenFile，打开目标仓库并切到改动视图选中指定文件
+    expect(appSource).toContain("onOpenFile={(row, filePath) => void openOverviewFile(row, filePath)}");
+    expect(appSource).toContain("async function openOverviewFile(row: ProjectLocation, filePath: string)");
+    expect(appSource).toContain("selectFile({ path: matched.path, side })");
+
+    // 4. mock-api commitBranches 避免 350ms 过长阻塞导致工作台历史详情卡在「正在查找...」
+    expect(mockApiSource).toContain("return ok({ generation, oid, branches: list, total: list.length, current: branch.name }, 40);");
+  });
+});

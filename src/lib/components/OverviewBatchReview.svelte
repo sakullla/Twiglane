@@ -104,7 +104,7 @@
   .rows { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
   .rows:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   :global(:root[data-input="pointer"]) .rows:focus-visible { outline: none; }
-  .muted, .status-meta { font-size: var(--text-xs); color: var(--fg-muted); }
+  .muted, .status-meta { font-size: var(--text-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   .status-meta {
     display: flex;
     align-items: center;

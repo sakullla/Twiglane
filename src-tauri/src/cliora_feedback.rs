@@ -618,6 +618,9 @@ mod tests {
             comment_limits_are_enforced_before_any_file_is_written,
             url_carries_only_identifiers_and_never_the_body_or_path,
             shared_fixture_holds_on_this_side,
+            oversized_serialized_file_is_not_published,
+            duplicate_comment_ids_and_bad_anchors_are_rejected,
+            schema_rejects_extra_fields_and_oversized_files,
         ];
     }
 
@@ -803,5 +806,68 @@ mod tests {
             let valid = case["valid"].as_bool().unwrap();
             assert_eq!(validate_url(url).is_ok(), valid, "{name}: {url}");
         }
+    }
+
+    pub(crate) fn oversized_serialized_file_is_not_published() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = temp_dir(&root);
+        let mut feedback = batch();
+        feedback.comments = (0..MAX_COMMENTS)
+            .map(|index| comment(&format!("33333333-3333-4333-8333-{index:012x}"), "x"))
+            .collect();
+        let overhead = canonical_bytes(&feedback).unwrap().len() - MAX_COMMENTS;
+        let body = "x".repeat((MAX_FILE_BYTES - overhead) / MAX_COMMENTS);
+        for comment in &mut feedback.comments {
+            comment.body.clone_from(&body);
+        }
+        assert!(validated_digest(&feedback).is_ok());
+        assert_eq!(prepare(&dir, feedback).unwrap_err().code, BATCH_TOO_LARGE);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    pub(crate) fn duplicate_comment_ids_and_bad_anchors_are_rejected() {
+        let mut duplicated = signing(batch());
+        duplicated.comments = vec![
+            comment("55555555-5555-4555-8555-555555555555", "一"),
+            comment("55555555-5555-4555-8555-555555555555", "二"),
+        ];
+        assert_eq!(validated_digest(&duplicated).unwrap_err().code, INVALID_BATCH);
+
+        for path in ["/etc/passwd", "../outside", "src\\app.ts", "src/../app.ts", ""] {
+            let mut wrong = signing(batch());
+            wrong.comments[0].path = path.to_string();
+            assert_eq!(validated_digest(&wrong).unwrap_err().code, INVALID_BATCH, "{path}");
+        }
+
+        let mut kind = signing(batch());
+        kind.comments[0].kind = "meta".to_string();
+        assert_eq!(validated_digest(&kind).unwrap_err().code, INVALID_BATCH);
+
+        let mut unanchored = signing(batch());
+        unanchored.comments[0].new_no = None;
+        assert_eq!(validated_digest(&unanchored).unwrap_err().code, INVALID_BATCH);
+
+        let mut v2 = signing(batch());
+        v2.v = 2;
+        assert_eq!(validated_digest(&v2).unwrap_err().code, UNSUPPORTED_VERSION);
+
+        let mut revision = signing(batch());
+        revision.result_revision = MAX_SAFE_REVISION + 1;
+        assert_eq!(validated_digest(&revision).unwrap_err().code, INVALID_BATCH);
+    }
+
+    pub(crate) fn schema_rejects_extra_fields_and_oversized_files() {
+        let signed = signing(batch());
+        let mut value = serde_json::to_value(&signed).unwrap();
+        value["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Feedback>(value).is_err());
+
+        let root = tempfile::tempdir().expect("temp root");
+        let dir = temp_dir(&root);
+        ensure_dir(&dir).expect("目录");
+        let path = dir.join(format!("{FEEDBACK}.json"));
+        fs::write(&path, vec![b'{'; MAX_FILE_BYTES + 1]).unwrap();
+        let error = read_file(&dir, FEEDBACK).expect_err("超限");
+        assert_eq!(error.code, BATCH_TOO_LARGE);
     }
 }

@@ -667,9 +667,33 @@ pub(crate) mod tests {
     use std::process::Command;
 
     use super::{
-        create_tag, delete_tag, push_tag, tag_remote_state, tag_state,
+        create_tag, delete_tag, parse_remote_tags, push_tag, repo_root, tag_range, tag_remote_state,
+        tag_state,
     };
-    use crate::git::ops::open_repository;
+    use crate::git::gate::action_key;
+    use crate::git::ops::{open_repository, repo_key};
+
+    fn git_out(dir: &Path, args: &[&str], stdin: Option<&str>) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(crate::test_support::system_git())
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", crate::test_support::isolated_gitconfig())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(text) = stdin {
+            input.write_all(text.as_bytes()).unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new(crate::test_support::system_git())
@@ -849,6 +873,152 @@ pub(crate) mod tests {
         .unwrap();
         assert!(after_origin.tags.is_empty());
         assert!(tag_remote_state(&backend, &path, "origin").await.unwrap().is_empty());
+        backend.watches.stop();
+    }
+
+    pub(crate) fn remote_tags_use_the_peeled_commit_of_annotated_tags() {
+        let raw = b"1111\trefs/tags/v1.0.0\n2222\trefs/tags/v2.0.0\nAAAA\trefs/tags/v2.0.0^{}\n3333\trefs/heads/main\nnot a record\n";
+        let tags = parse_remote_tags(raw);
+        let pairs: Vec<(&str, &str)> = tags
+            .iter()
+            .map(|tag| (tag.name.as_str(), tag.oid.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("v1.0.0", "1111"), ("v2.0.0", "aaaa")]);
+        // 引用本身的值（附注标签为标签对象）作为强制推送的 lease 期望值。
+        let objects: Vec<Option<&str>> = tags.iter().map(|tag| tag.object_oid.as_deref()).collect();
+        assert_eq!(objects, vec![Some("1111"), Some("2222")]);
+        assert!(parse_remote_tags(b"").is_empty());
+    }
+
+    pub(crate) async fn remote_tag_state_reads_without_touching_generation() {
+        let fixture = crate::test_support::git_fixture("tag-remote");
+        let repo = fixture.repo("demo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("file.txt"), "content\n").unwrap();
+        git(&repo, &["add", "--", "file.txt"]);
+        git(&repo, &["commit", "-m", "initial"]);
+        git(&repo, &["tag", "light"]);
+        git(&repo, &["tag", "-a", "annotated", "-m", "release"]);
+        let path = repo.to_string_lossy().to_string();
+        let backend = std::sync::Arc::new(fixture.backend());
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+
+        let missing = tag_remote_state(&backend, &path, "origin").await.unwrap_err();
+        assert_eq!(missing.code, "tag_remote_failed");
+        let invalid = tag_remote_state(&backend, &path, "--upload-pack=x").await.unwrap_err();
+        assert_eq!(invalid.code, "remote_invalid");
+
+        let key = action_key("tag-remote", &repo_key(&repo_root(&path).unwrap()));
+        let held = backend.actions.enter(key).unwrap();
+        let busy = tag_remote_state(&backend, &path, "origin").await.unwrap_err();
+        assert_eq!(busy.code, "duplicate");
+        drop(held);
+
+        let bare = fixture.path().join("remote.git");
+        git(fixture.path(), &["init", "--bare", bare.to_string_lossy().as_ref()]);
+        git(&repo, &["remote", "add", "origin", bare.to_string_lossy().as_ref()]);
+        assert!(tag_remote_state(&backend, &path, "origin").await.unwrap().is_empty());
+        git(&repo, &["push", "origin", "--tags"]);
+
+        let local = tag_state(&backend, &path, opened.generation, 2).await.unwrap();
+        let remote = tag_remote_state(&backend, &path, "origin").await.unwrap();
+        assert_eq!(remote.len(), 2);
+        for tag in &local.tags {
+            let found = remote.iter().find(|item| item.name == tag.name).unwrap();
+            assert_eq!(found.oid, tag.target_oid, "{}", tag.name);
+        }
+        // generation 不变：沿用旧值的读取不会被判为过期。
+        let after = tag_state(&backend, &path, local.generation, 3).await.unwrap();
+        assert_eq!(after.generation, opened.generation);
+        let activity = backend.scheduler.activity().list(&repo_key(&repo));
+        assert!(
+            activity
+                .iter()
+                .any(|entry| entry.args.iter().any(|arg| arg == "ls-remote")),
+            "tag_remote_state should record ls-remote in activity log: {activity:?}"
+        );
+        backend.watches.stop();
+    }
+
+    pub(crate) async fn tag_range_counts_pages_and_checks_the_current_branch() {
+        let fixture = crate::test_support::git_fixture("tag-range");
+        let repo = fixture.repo("demo");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+        let base = git_out(&repo, &["rev-parse", "HEAD"], None);
+        git(&repo, &["tag", "-a", "v1", "-m", "v1"]);
+        crate::test_support::append_main_history(
+            &repo,
+            None,
+            (0..104).map(|index| (format!("change {index}"), 1_700_000_000 + index)),
+        );
+        let head = git_out(&repo, &["rev-parse", "HEAD"], None);
+        git(&repo, &["switch", "-c", "side", &base]);
+        git(&repo, &["commit", "--allow-empty", "-m", "side work"]);
+        let side = git_out(&repo, &["rev-parse", "HEAD"], None);
+        git(&repo, &["switch", "main"]);
+
+        let backend = std::sync::Arc::new(fixture.backend());
+        let path = repo.to_string_lossy();
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+        let generation = opened.generation;
+
+        let first = tag_range(&backend, &path, &head, Some(&base), 0, generation, 2).await.unwrap();
+        assert_eq!(first.total, 104);
+        assert_eq!(first.page_size, 100);
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.commits.len(), 100);
+        assert!(first.has_more);
+        assert_eq!(first.commits[0].oid, head);
+        assert_eq!(first.commits[0].summary, "change 103");
+        assert_eq!(first.base_oid.as_deref(), Some(base.as_str()));
+        assert_eq!(first.head_oid, head);
+        assert_eq!(first.in_current_branch, Some(true));
+        assert_eq!(first.generation, generation);
+
+        let second = tag_range(&backend, &path, &head, Some(&base), 100, generation, 3).await.unwrap();
+        assert_eq!(second.total, 104);
+        assert_eq!(second.commits.len(), 4);
+        assert!(!second.has_more);
+        assert_eq!(second.commits.last().unwrap().summary, "change 0");
+        assert!(second.commits.iter().all(|commit| commit.oid != base));
+        assert_eq!(second.in_current_branch, None);
+
+        // 没有起点：从仓库起点算起；空串与缺省同义。
+        let rooted = tag_range(&backend, &path, &base, None, 0, generation, 4).await.unwrap();
+        assert_eq!(rooted.total, 1);
+        assert_eq!(rooted.base_oid, None);
+        assert_eq!(rooted.commits.len(), 1);
+        assert!(!rooted.has_more);
+        assert_eq!(rooted.in_current_branch, Some(true));
+        let blank = tag_range(&backend, &path, &head, Some(""), 0, generation, 5).await.unwrap();
+        assert_eq!(blank.total, 105);
+        assert_eq!(blank.base_oid, None);
+
+        // 不在当前分支上。
+        let other = tag_range(&backend, &path, &side, Some(&base), 0, generation, 6).await.unwrap();
+        assert_eq!(other.total, 1);
+        assert_eq!(other.commits[0].summary, "side work");
+        assert_eq!(other.in_current_branch, Some(false));
+
+        // 非法或不存在的提交标识。
+        for bad in ["HEAD", "zzzz", "--all", &head[..12]] {
+            let error = tag_range(&backend, &path, bad, None, 0, generation, 7).await.unwrap_err();
+            assert_eq!(error.code, "invalid_revision", "{bad}");
+            let error = tag_range(&backend, &path, &head, Some(bad), 0, generation, 8).await.unwrap_err();
+            assert_eq!(error.code, "invalid_revision", "{bad}");
+        }
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let error = tag_range(&backend, &path, missing, None, 0, generation, 9).await.unwrap_err();
+        assert_eq!(error.code, "commit_missing");
+
+        // 没有 HEAD（孤儿分支尚无提交）时无法判断是否包含。
+        git(&repo, &["switch", "--orphan", "fresh"]);
+        let current = open_repository(&backend, &path, 10).await.unwrap().generation;
+        let unborn = tag_range(&backend, &path, &head, Some(&base), 0, current, 11).await.unwrap();
+        assert_eq!(unborn.total, 104);
+        assert_eq!(unborn.in_current_branch, None);
         backend.watches.stop();
     }
 }

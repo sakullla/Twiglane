@@ -139,4 +139,20 @@ pub(crate) mod tests {
         drop(first);
         assert!(Task::get("local:test-1").is_none());
     }
+
+    pub(crate) fn only_known_progress_is_forwarded_across_chunks() {
+        let task = Task::default();
+        let mut reader = ProgressReader::default();
+        reader.feed(&task, b"remote: Receiving objects: 99%\rReceiving objects:   4");
+        assert_eq!(task.snapshot(), Progress::default());
+        reader.feed(&task, b"7% (4/8)\rremote: SECRET\n");
+        assert_eq!(task.snapshot().percent, Some(47));
+        assert_eq!(task.snapshot().phase, Phase::Receiving);
+        reader.feed(&task, b"Resolving deltas: 102%\r");
+        assert_eq!(task.snapshot().phase, Phase::Resolving);
+        assert_eq!(task.snapshot().percent, None);
+        reader.feed(&task, b"Updating files: 100%\nSubmodule 'SECRET' registered\n");
+        assert_eq!(task.snapshot().phase, Phase::Submodules);
+        assert!(!serde_json::to_string(&task.snapshot()).unwrap().contains("SECRET"));
+    }
 }

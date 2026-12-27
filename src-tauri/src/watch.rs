@@ -345,6 +345,10 @@ mod tests {
             only_remote_tracking_refs_and_their_reflogs_count_as_remote_refs,
             a_window_is_remote_refs_only_when_every_event_is,
             async watcher_stays_quiet_for_object_writes_and_reports_ref_changes,
+            rename_into_place_and_mixed_batches_still_refresh,
+            events_without_paths_or_outside_the_root_are_not_noise,
+            read_access_is_ignored_but_writes_are_not,
+            rescan_events_always_refresh,
         ];
     }
 
@@ -501,5 +505,77 @@ mod tests {
             "引用变化必须触发刷新"
         );
         hub.stop();
+    }
+
+    pub(crate) fn rename_into_place_and_mixed_batches_still_refresh() {
+        assert!(!noise(&[".git/index.lock", ".git/index"]));
+        assert!(!noise(&[
+            ".git/refs/heads/main.lock",
+            ".git/refs/heads/main"
+        ]));
+        assert!(!noise(&[".git/objects/ab/cdef", "src/main.rs"]));
+    }
+
+    pub(crate) fn events_without_paths_or_outside_the_root_are_not_noise() {
+        let root = Path::new("/repo");
+        assert!(!is_internal_noise(root, &[]));
+        assert!(!is_internal_noise(
+            root,
+            &[PathBuf::from("/other/.git/objects/ab")]
+        ));
+        assert!(!is_internal_noise(root, &[root.to_path_buf()]));
+    }
+
+    pub(crate) fn read_access_is_ignored_but_writes_are_not() {
+        use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind};
+
+        let root = Path::new("/repo");
+        let event = |kind: EventKind, path: &str| Event::new(kind).add_path(root.join(path));
+        for read in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+        ] {
+            assert!(is_ignored(root, &event(read, ".git/HEAD")));
+            assert!(is_ignored(root, &event(read, "src/main.rs")));
+            assert!(is_ignored(root, &event(read, "")));
+        }
+        for write in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+        ] {
+            assert!(!is_ignored(root, &event(write, ".git/HEAD")));
+            assert!(!is_ignored(root, &event(write, "src/main.rs")));
+            assert!(is_ignored(root, &event(write, ".git/objects/ab/cdef")));
+        }
+    }
+
+    pub(crate) fn rescan_events_always_refresh() {
+        use notify::event::{Flag, ModifyKind};
+
+        let root = Path::new("/repo");
+        let rescan = |kind: EventKind, path: &str| {
+            Event::new(kind)
+                .set_flag(Flag::Rescan)
+                .add_path(root.join(path))
+        };
+        assert!(!is_ignored(
+            root,
+            &rescan(EventKind::Modify(ModifyKind::Any), ".git/objects/ab/cdef")
+        ));
+        assert!(!is_ignored(
+            root,
+            &rescan(EventKind::Other, ".git/index.lock")
+        ));
+        assert!(!is_ignored(
+            root,
+            &rescan(EventKind::Access(AccessKind::Read), "src/main.rs")
+        ));
+        assert!(!is_ignored(
+            root,
+            &Event::new(EventKind::Other).set_flag(Flag::Rescan)
+        ));
     }
 }

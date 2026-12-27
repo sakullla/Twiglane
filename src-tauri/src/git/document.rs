@@ -1289,6 +1289,11 @@ mod tests {
             async document_remote_streamed_body_is_capped_without_content_length,
             async document_rejects_worktree_parent_symlinks,
             async crate::git::preview::tests::historical_index_and_worktree_versions_are_independent,
+            async document_index_snapshot_rejects_changed_related_resource,
+            async document_historical_resources_never_fall_back_to_worktree,
+            async document_read_session_cancellation_spans_steps_without_holding_permits,
+            async document_remote_timeout_and_redirect_budget_are_bounded,
+            async document_remote_cancellation_only_affects_its_own_request,
         ];
     }
 
@@ -1691,5 +1696,178 @@ mod tests {
                 .code,
             "document_path"
         );
+    }
+
+    pub(crate) async fn document_index_snapshot_rejects_changed_related_resource() {
+        let fixture = crate::test_support::git_fixture("document-snapshot");
+        let root = fixture.repo("repo");
+        let backend = fixture.backend();
+        git(&root, &["init"]);
+        fs::write(root.join("README.md"), "![图](a.svg)").unwrap();
+        fs::write(root.join("a.svg"), "<svg>old</svg>").unwrap();
+        git(&root, &["add", "."]);
+        let doc = read(&backend, &root, &source("index", "README.md")).await;
+        let mut image = doc.source.clone();
+        image.path = "a.svg".into();
+        let first = document_resource(&backend, root.to_str().unwrap(), &image, 1, 1102)
+            .await
+            .unwrap();
+        assert_eq!(first.kind, "image");
+        fs::write(root.join("a.svg"), "<svg>new</svg>").unwrap();
+        git(&root, &["add", "a.svg"]);
+        let error = document_resource(&backend, root.to_str().unwrap(), &image, 1, 1103)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "stale");
+        assert_eq!(
+            repository_document(
+                &backend,
+                root.to_str().unwrap(),
+                &doc.source,
+                1,
+                1104,
+                "source",
+                0,
+                None,
+                doc.version.as_deref()
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "stale"
+        );
+    }
+
+    pub(crate) async fn document_historical_resources_never_fall_back_to_worktree() {
+        let fixture = crate::test_support::git_fixture("document-resource");
+        let root = fixture.repo("repo");
+        let backend = fixture.backend();
+        git(&root, &["init"]);
+        fs::write(root.join("a.svg"), "<svg>old</svg>").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "old"]);
+        let oid = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("a.svg"), "<svg>index</svg>").unwrap();
+        git(&root, &["add", "."]);
+        fs::write(root.join("a.svg"), "<svg>worktree</svg>").unwrap();
+        let mut urls = vec![];
+        for revision in [&oid, "index", "worktree"] {
+            urls.push(
+                document_resource(
+                    &backend,
+                    root.to_str().unwrap(),
+                    &source(revision, "a.svg"),
+                    1,
+                    1105,
+                )
+                .await
+                .unwrap()
+                .data_url
+                .unwrap(),
+            );
+        }
+        assert_ne!(urls[0], urls[1]);
+        assert_ne!(urls[1], urls[2]);
+        fs::write(root.join("new.svg"), "<svg>new file</svg>").unwrap();
+        assert_eq!(
+            document_resource(
+                &backend,
+                root.to_str().unwrap(),
+                &source(&oid, "new.svg"),
+                1,
+                1106
+            )
+            .await
+            .unwrap()
+            .kind,
+            "missing"
+        );
+        fs::remove_file(root.join("a.svg")).unwrap();
+        assert_eq!(
+            document_resource(
+                &backend,
+                root.to_str().unwrap(),
+                &source(&oid, "a.svg"),
+                1,
+                1107
+            )
+            .await
+            .unwrap()
+            .data_url
+            .as_ref(),
+            Some(&urls[0])
+        );
+    }
+
+    pub(crate) async fn document_read_session_cancellation_spans_steps_without_holding_permits() {
+        let fixture = crate::test_support::git_fixture("document-cancel");
+        let backend = fixture.backend();
+        let task = backend
+            .scheduler
+            .read_session("session", 1123, 1, |_| async {
+                backend
+                    .scheduler
+                    .execute_blocking_read("session", 1124, 1, |_| Ok(()))
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(())
+            });
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            backend.scheduler.cancel_reads();
+        };
+        let (result, ()) = tokio::join!(task, cancel);
+        assert_eq!(result.unwrap_err().code, "cancelled");
+    }
+
+    pub(crate) async fn document_remote_timeout_and_redirect_budget_are_bounded() {
+        let fixture = crate::test_support::git_fixture("document-network-bounds");
+        let backend = fixture.backend();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(stream);
+        });
+        let error = remote_image_with_timeout(&backend, &url, 1210, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "document_network");
+        assert!(error.message.contains("超时"));
+        thread.join().unwrap();
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /image\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (url, thread) = serve(vec![redirect; 6]);
+        let error = document_remote_image(&backend, &url, 1211)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("重定向"));
+        assert_eq!(thread.join().unwrap().len(), 6);
+    }
+
+    pub(crate) async fn document_remote_cancellation_only_affects_its_own_request() {
+        let fixture = crate::test_support::git_fixture("document-network-cancel");
+        let backend = fixture.backend();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let (signal, received) = tokio::sync::oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = signal.send(());
+            std::thread::sleep(Duration::from_millis(250));
+            drop(stream);
+        });
+        let slow = document_remote_image(&backend, &url, 1205);
+        let (fast_url, fast_thread) = serve(vec![response(&png(), "image/png")]);
+        let cancel_and_fast = async {
+            received.await.unwrap();
+            cancel_document_resources(1205);
+            document_remote_image(&backend, &fast_url, 1206).await
+        };
+        let (slow, fast) = tokio::join!(slow, cancel_and_fast);
+        assert_eq!(slow.unwrap_err().code, "cancelled");
+        assert_eq!(fast.unwrap().kind, "image");
+        server.join().unwrap();
+        fast_thread.join().unwrap();
     }
 }

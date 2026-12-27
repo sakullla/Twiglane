@@ -1531,6 +1531,15 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
 
+    fn spec(id: &str) -> ShellSpec {
+        ShellSpec {
+            id: id.into(),
+            label: id.to_uppercase(),
+            program: format!("/bin/{id}"),
+            args: Vec::new(),
+        }
+    }
+
     #[derive(Default)]
     struct RecordingEvents {
         outputs: Mutex<Vec<TerminalOutputEvent>>,
@@ -1662,6 +1671,10 @@ mod tests {
             real_pty_round_trips_input_output_and_exit_status,
             one_repository_holds_several_independent_sessions,
             writes_and_resize_fail_after_exit_but_output_is_retained,
+            profile_resolution_prefers_request_then_setting_then_platform_default,
+            session_count_per_repository_is_capped,
+            different_repositories_keep_independent_sessions,
+            startup_failure_leaves_no_active_session,
         ];
     }
 
@@ -1726,6 +1739,7 @@ mod tests {
             #[cfg(unix)]
             close_kills_resistant_descendants_even_when_shell_exits_first,
             close_repo_terminates_all_sessions_for_target_repo_and_drops_replay,
+            repeated_close_releases_sessions_and_worker_references,
         ];
     }
 
@@ -2029,5 +2043,139 @@ mod tests {
 
         assert_eq!(manager.close_repo(&path_text(&beta)).unwrap(), 1);
         assert!(!manager.has_active());
+    }
+
+    pub(crate) fn profile_resolution_prefers_request_then_setting_then_platform_default() {
+        let specs = vec![spec("pwsh"), spec("cmd"), spec("bash")];
+        assert_eq!(resolve_profile(&specs, None, None).unwrap().id, "pwsh");
+        assert_eq!(
+            resolve_profile(&specs, None, Some("bash")).unwrap().id,
+            "bash"
+        );
+        // 设置里的默认类型已不在本机：退回平台默认，不挡住终端启动。
+        assert_eq!(
+            resolve_profile(&specs, None, Some("fish")).unwrap().id,
+            "pwsh"
+        );
+        assert_eq!(
+            resolve_profile(&specs, Some("cmd"), Some("bash")).unwrap().id,
+            "cmd"
+        );
+        // 显式请求一个不存在的类型必须失败，不能悄悄换成别的 shell。
+        assert_eq!(
+            resolve_profile(&specs, Some("fish"), None).unwrap_err().code,
+            "terminal_profile"
+        );
+        assert_eq!(
+            resolve_profile(&[], None, None).unwrap_err().code,
+            "terminal_start"
+        );
+    }
+
+    pub(crate) fn session_count_per_repository_is_capped() {
+        let dir = TempDir::new("terminal-cap");
+        let (manager, _) = manager();
+        for _ in 0..MAX_SESSIONS_PER_REPO {
+            manager
+                .create_with_shell(dir.path(), test_shell())
+                .expect("上限内可以新建");
+        }
+        assert_eq!(
+            manager
+                .create_with_shell(dir.path(), test_shell())
+                .unwrap_err()
+                .code,
+            "terminal_limit"
+        );
+        manager.terminate_all().expect("终止");
+    }
+
+    pub(crate) fn different_repositories_keep_independent_sessions() {
+        let root = TempDir::new("terminal-repos");
+        let alpha = root.path().join("alpha");
+        let beta = root.path().join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let (manager, _) = manager();
+
+        let alpha_session = ready(&manager, &alpha, "仓库 A");
+        let beta_session = ready(&manager, &beta, "仓库 B");
+        assert_ne!(alpha_session.session_id, beta_session.session_id);
+        assert_eq!(manager.active().len(), 2);
+        assert_eq!(manager.list(&path_text(&alpha)).unwrap().len(), 1);
+        assert_eq!(manager.list(&path_text(&beta)).unwrap().len(), 1);
+
+        manager
+            .write(&alpha_session.session_id, "echo marker-alpha\r\n")
+            .expect("写入 A");
+        manager
+            .write(&beta_session.session_id, "echo marker-beta\r\n")
+            .expect("写入 B");
+        wait_for_output(&manager, &alpha_session.session_id, "marker-alpha");
+        wait_for_output(&manager, &beta_session.session_id, "marker-beta");
+        let alpha_snapshot = manager.attach(&alpha_session.session_id).unwrap();
+        let beta_snapshot = manager.attach(&beta_session.session_id).unwrap();
+        assert!(!alpha_snapshot.output.contains("marker-beta"));
+        assert!(!beta_snapshot.output.contains("marker-alpha"));
+
+        manager
+            .write(&alpha_session.session_id, "exit 3\r\n")
+            .expect("退出 A");
+        let alpha_exited = wait_for_exit(&manager, &alpha_session.session_id);
+        assert_eq!(alpha_exited.exit_code, Some(3));
+        assert!(manager.attach(&beta_session.session_id).unwrap().running);
+        assert_eq!(manager.active().len(), 1);
+
+        let stopped = manager.terminate_all().expect("终止剩余终端");
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].session_id, beta_session.session_id);
+        assert!(!manager.has_active());
+        assert!(manager.terminate_all().expect("无活动会话").is_empty());
+    }
+
+    pub(crate) fn startup_failure_leaves_no_active_session() {
+        let dir = TempDir::new("terminal-fail");
+        let (manager, _) = manager();
+
+        let missing = dir.path().join("missing");
+        let error = manager.create(&path_text(&missing), None, None).unwrap_err();
+        assert_eq!(error.code, "path_unreadable");
+        assert!(manager.active().is_empty());
+        assert_eq!(
+            manager
+                .create(&path_text(dir.path()), Some("no-such-profile"), None)
+                .unwrap_err()
+                .code,
+            "terminal_profile"
+        );
+
+        match manager.create_with_shell(dir.path(), "twiglane-shell-does-not-exist") {
+            Err(error) => assert_eq!(error.code, "terminal_start"),
+            Ok(snapshot) => {
+                // Unix 的 fork/exec 可能异步失败，子进程会立即以非零状态退出。
+                let exited = wait_for_exit(&manager, &snapshot.session_id);
+                assert_ne!(exited.exit_code, Some(0));
+            }
+        }
+        assert!(!manager.has_active());
+        assert!(manager.active().is_empty());
+    }
+
+    pub(crate) fn repeated_close_releases_sessions_and_worker_references() {
+        let dir = TempDir::new("terminal-release");
+        let (manager, _) = manager();
+        for _ in 0..3 {
+            let opened = ready(&manager, dir.path(), "资源释放");
+            let session = manager.find(&opened.session_id).unwrap();
+            let weak = Arc::downgrade(&session);
+            drop(session);
+            manager.close(&opened.session_id).unwrap();
+            wait_until(
+                "读/合并/等待线程释放会话",
+                Duration::from_secs(5),
+                || weak.upgrade().is_none(),
+            );
+            assert!(manager.list(&path_text(dir.path())).unwrap().is_empty());
+        }
     }
 }

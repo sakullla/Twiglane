@@ -1895,8 +1895,60 @@ fn count_patch_files(patch_text: &str) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn sample() -> &'static str {
+        "\
+diff --git a/demo.txt b/demo.txt
+index c4352f8..8964c93 100644
+--- a/demo.txt
++++ b/demo.txt
+@@ -1,7 +1,7 @@
+ line 1
+ line 2
+ line 3
+-line 4
++CHANGED A
+ line 5
+ line 6
+ line 7
+@@ -12,7 +12,7 @@ line 11
+ line 12
+ line 13
+ line 14
+-line 15
++CHANGED B
+ line 16
+ line 17
+ line 18
+"
+    }
+
+    fn pick_add(hunk_index: u32, new_no: u32) -> DiffLineSelection {
+        DiffLineSelection {
+            hunk_index,
+            kind: "add".to_string(),
+            old_no: None,
+            new_no: Some(new_no),
+        }
+    }
+
+    /// 与前端同一份身份：从 canonical diff 的某一行取 hunkIndex/kind/oldNo/newNo。
+    fn pick_of(parsed: &ParsedDiff, kind: &str, text: &str) -> DiffLineSelection {
+        let line = parsed
+            .hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .find(|line| line.kind == kind && line.text == text)
+            .unwrap_or_else(|| panic!("missing {kind} {text}"));
+        DiffLineSelection {
+            hunk_index: line.hunk_index.unwrap(),
+            kind: kind.to_string(),
+            old_no: line.old_no,
+            new_no: line.new_no,
+        }
+    }
 
     /// 补丁导出、预检、应用往返，越界路径被拒绝。
     #[test]
@@ -2295,5 +2347,138 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, "stash_missing");
+    }
+
+    pub(crate) fn truncated_hunk_cannot_be_patched() {
+        let full = sample();
+        let cut = &full[..full.find("+CHANGED B").unwrap() + 4];
+        let parsed = parse_diff(cut.as_bytes(), true).unwrap();
+        assert!(parsed.hunks[0].complete);
+        assert!(!parsed.hunks[1].complete);
+        let error = build_patch(&parsed, &[1]).unwrap_err();
+        assert_eq!(error.code, "truncated_hunk");
+        let first = build_patch(&parsed, &[0]).unwrap();
+        assert!(!String::from_utf8(first).unwrap().contains("CHANGED B"));
+    }
+
+    pub(crate) fn line_patch_rejects_headers_that_change_the_whole_file() {
+        let new_file = "\
+diff --git a/n.txt b/n.txt
+new file mode 100644
+index 0000000..abc
+--- /dev/null
++++ b/n.txt
+@@ -0,0 +1,2 @@
++a
++b
+";
+        let parsed = parse_diff(new_file.as_bytes(), false).unwrap();
+        let error = build_line_patch(&parsed, &[pick_add(0, 1)], false).unwrap_err();
+        assert_eq!(error.code, "line_patch_unsupported");
+
+        let mode = "\
+diff --git a/m.sh b/m.sh
+old mode 100644
+new mode 100755
+index 1111111..2222222
+--- a/m.sh
++++ b/m.sh
+@@ -1,2 +1,2 @@
+ keep
+-old
++new
+";
+        let parsed = parse_diff(mode.as_bytes(), false).unwrap();
+        let error = build_line_patch(&parsed, &[pick_add(0, 2)], false).unwrap_err();
+        assert_eq!(error.code, "line_patch_unsupported");
+
+        let renamed = "\
+diff --git a/old.txt b/new.txt
+similarity index 90%
+rename from old.txt
+rename to new.txt
+index 1111111..2222222 100644
+--- a/old.txt
++++ b/new.txt
+@@ -1,2 +1,2 @@
+ keep
+-old
++new
+";
+        let parsed = parse_diff(renamed.as_bytes(), false).unwrap();
+        let error = build_line_patch(&parsed, &[pick_add(0, 2)], false).unwrap_err();
+        assert_eq!(error.code, "line_patch_unsupported");
+    }
+
+    pub(crate) fn line_patch_rejects_no_newline_hunks() {
+        let raw = "\
+diff --git a/n.txt b/n.txt
+--- a/n.txt
++++ b/n.txt
+@@ -1,2 +1,2 @@
+-a
++A
+-h
+\\ No newline at end of file
++H
+\\ No newline at end of file
+";
+        let parsed = parse_diff(raw.as_bytes(), false).unwrap();
+        assert!(parsed.hunks[0].complete);
+        let pick = pick_of(&parsed, "add", "+A");
+        let error = build_line_patch(&parsed, &[pick], false).unwrap_err();
+        assert_eq!(error.code, "line_patch_no_newline");
+    }
+
+    pub(crate) fn line_patch_rejects_unselectable_missing_and_duplicate_picks() {
+        let parsed = parse_diff(sample().as_bytes(), false).unwrap();
+        let context = DiffLineSelection {
+            hunk_index: 0,
+            kind: "context".to_string(),
+            old_no: Some(2),
+            new_no: Some(2),
+        };
+        assert_eq!(
+            build_line_patch(&parsed, &[context], false).unwrap_err().code,
+            "line_not_selectable"
+        );
+        let missing = pick_add(0, 99);
+        assert_eq!(
+            build_line_patch(&parsed, &[missing], false).unwrap_err().code,
+            "line_missing"
+        );
+        let duplicated = [pick_add(0, 4), pick_add(0, 4)];
+        assert_eq!(
+            build_line_patch(&parsed, &duplicated, false).unwrap_err().code,
+            "duplicate_line"
+        );
+        assert_eq!(
+            build_line_patch(&parsed, &[], false).unwrap_err().code,
+            "empty_lines"
+        );
+    }
+
+    pub(crate) fn snapshot_changes_when_bytes_or_side_change() {
+        let left = snapshot_token(b"abc", false, "a.txt", false);
+        let right = snapshot_token(b"abd", false, "a.txt", false);
+        let staged = snapshot_token(b"abc", false, "a.txt", true);
+        assert_ne!(left, right);
+        assert_ne!(left, staged);
+        assert_eq!(left.len(), 64);
+    }
+
+    pub(crate) fn huge_line_preview_is_bounded_and_cannot_be_partially_staged() {
+        let raw = format!(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+{}\n",
+            "界".repeat(50_000)
+        );
+        let parsed = parse_diff(raw.as_bytes(), false).unwrap();
+        assert!(parsed.truncated);
+        assert!(parsed.hunks[0].lines[1].text.len() <= 64 * 1024);
+        assert!(!parsed.hunks[0].complete);
+        assert_eq!(
+            build_patch(&parsed, &[0]).unwrap_err().code,
+            "truncated_hunk"
+        );
     }
 }

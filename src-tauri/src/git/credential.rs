@@ -179,6 +179,8 @@ mod tests {
             crate::git::activity::tests::enforces_ring_buffer_cap_repo_isolation_and_redaction,
             crate::git::advice::tests::classifies_auth_permission_network_and_hides_tokens,
             async crate::git::schedule::tests::activity_log_records_run_job_and_write_guard_without_env_or_stdin,
+            origin_is_scheme_and_host_only,
+            crate::git::clone_task::tests::only_known_progress_is_forwarded_across_chunks,
         ];
     }
 
@@ -230,5 +232,14 @@ mod tests {
     fn approve_input_is_one_credential_block() {
         let input = String::from_utf8(approve_input("http://h:8080/a.git", &credential("bob", "tok")).unwrap()).unwrap();
         assert_eq!(input, "protocol=http\nhost=h:8080\nusername=bob\npassword=tok\n\n");
+    }
+
+    pub(crate) fn origin_is_scheme_and_host_only() {
+        assert_eq!(http_origin("http://git.Example.com/group/app.git"), Some(("http", "git.example.com".into())));
+        assert_eq!(http_origin("https://git.example.com:8443/a.git"), Some(("https", "git.example.com:8443".into())));
+        assert_eq!(http_origin("https://user@git.example.com/a.git"), None);
+        assert_eq!(http_origin("git@git.example.com:a.git"), None);
+        assert_eq!(http_origin("ssh://git.example.com/a.git"), None);
+        assert_eq!(http_origin("https:///a.git"), None);
     }
 }

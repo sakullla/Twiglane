@@ -679,4 +679,134 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!marker.exists(), "取消后子进程仍在运行");
     }
+
+    pub(crate) fn job_ids_are_short_tokens() {
+        assert!(validate_job_id("changelog-1").is_ok());
+        assert!(validate_job_id("a_B-9").is_ok());
+        for bad in ["", "has space", "slash/1", "x".repeat(65).as_str(), "中文"] {
+            assert_eq!(validate_job_id(bad).unwrap_err().code, "invalid_job", "{bad}");
+        }
+    }
+
+    pub(crate) fn job_registry_cancels_and_unregisters() {
+        assert!(!cancel_job("registry-missing").unwrap());
+        let handle = JobHandle::register("registry-a").unwrap();
+        assert_eq!(
+            JobHandle::register("registry-a").err().unwrap().code,
+            "job_running"
+        );
+        assert!(!handle.token().is_cancelled());
+        assert!(cancel_job("registry-a").unwrap());
+        assert!(handle.token().is_cancelled());
+        assert_eq!(handle.check().unwrap_err().code, "cancelled");
+        drop(handle);
+        assert!(!cancel_job("registry-a").unwrap());
+        // 释放后可再次登记，新任务不继承旧的取消状态。
+        let again = JobHandle::register("registry-a").unwrap();
+        assert!(!again.token().is_cancelled());
+        assert!(JobHandle::anonymous().check().is_ok());
+        assert_eq!(cancel_job("bad id").unwrap_err().code, "invalid_job");
+    }
+
+    pub(crate) async fn long_read_lane_is_exclusive_and_cancellable_while_queued() {
+        let fixture = crate::test_support::git_fixture("stream-lane");
+        let backend = fixture.backend();
+        let first_job = JobHandle::anonymous();
+        let held = backend.scheduler.long_read(9_001, first_job.token()).await.unwrap();
+        // 同一请求 id 不能重复进入。
+        let duplicate = JobHandle::anonymous();
+        assert_eq!(
+            backend.scheduler.long_read(9_001, duplicate.token()).await.err().unwrap().code,
+            "duplicate"
+        );
+        // 第二个长读排队等待；取消它的任务后立即返回 cancelled。
+        let queued = JobHandle::register("stream-lane-queued").unwrap();
+        let waiting = backend.scheduler.long_read(9_002, queued.token());
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut waiting).await.is_err());
+        assert!(cancel_job("stream-lane-queued").unwrap());
+        assert_eq!(waiting.await.err().unwrap().code, "cancelled");
+        drop(held);
+        // 释放后下一个长读立即获得通道。
+        let next = JobHandle::anonymous();
+        let lane = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.scheduler.long_read(9_003, next.token()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(lane);
+    }
+
+    pub(crate) async fn breaking_from_the_callback_stops_the_child() {
+        let script = "import sys, time\nfor i in range(10):\n    sys.stdout.write(f'{i}\\n'); sys.stdout.flush()\ntime.sleep(30)\n";
+        let started = Instant::now();
+        let mut seen = 0;
+        let output = stream_python(
+            script,
+            &[],
+            &Shutdown::new(),
+            &StreamOptions::delimited(b'\n'),
+            |_| {
+                seen += 1;
+                if seen == 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.stopped);
+        assert!(output.succeeded());
+        assert_eq!(seen, 3);
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    pub(crate) async fn idle_timeout_stops_a_silent_child() {
+        // Windows 上 Python 启动可能接近 1 秒：空闲超时取 3 秒，持续输出的进程总时长超过它。
+        let options = StreamOptions {
+            idle_timeout: Duration::from_secs(3),
+            ..StreamOptions::delimited(b'\n')
+        };
+        let started = Instant::now();
+        let result = stream_python(
+            "import sys, time\nsys.stdout.write('a\\n'); sys.stdout.flush()\ntime.sleep(30)\n",
+            &[],
+            &Shutdown::new(),
+            &options,
+            |_| ControlFlow::Continue(()),
+        )
+        .await;
+        assert_eq!(result, Err(RunnerError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(15));
+
+        // 持续有输出时不触发空闲超时，即使总时长超过空闲超时。
+        let output = stream_python(
+            "import sys, time\nfor i in range(10):\n    sys.stdout.write('a\\n'); sys.stdout.flush(); time.sleep(0.5)\n",
+            &[],
+            &Shutdown::new(),
+            &options,
+            |_| ControlFlow::Continue(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.records, 10);
+
+        let options = StreamOptions {
+            total_timeout: Some(Duration::from_millis(300)),
+            ..StreamOptions::delimited(b'\n')
+        };
+        let result = stream_python(
+            "import sys, time\nwhile True:\n    sys.stdout.write('a\\n'); sys.stdout.flush(); time.sleep(0.05)\n",
+            &[],
+            &Shutdown::new(),
+            &options,
+            |_| ControlFlow::Continue(()),
+        )
+        .await;
+        assert_eq!(result, Err(RunnerError::Timeout));
+    }
 }

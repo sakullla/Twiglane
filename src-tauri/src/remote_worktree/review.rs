@@ -664,6 +664,8 @@ mod tests {
             later_commit_supersedes_the_pending_merge_with_a_new_revision,
             #[cfg(unix)]
             multi_thread a_stage_is_recorded_only_after_cliora_receives_the_result,
+            a_new_host_sync_reference_is_not_a_source_change,
+            a_normalized_windows_review_link_keeps_the_original_source_binding,
         ];
     }
 
@@ -1231,5 +1233,42 @@ mod tests {
         }).await.unwrap();
         assert_eq!(observed(&state).1, 5);
         std::env::remove_var("TWIGLANE_CLIORA_CONNECTOR");
+    }
+
+    pub(crate) fn a_new_host_sync_reference_is_not_a_source_change() {
+        let valid = source_link();
+        let first = Source::parse(&format!("{valid}&hostSync={}", "a".repeat(64))).unwrap();
+        let mut book = Book::default();
+        assert!(book.prepare(&first).unwrap());
+        // 同一个 reviewId 换一次新的同步会话引用：来源没变，不能判成 target_changed。
+        let second = Source::parse(&format!("{valid}&hostSync={}", "b".repeat(64))).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first.host_sync, second.host_sync);
+        assert!(!book.prepare(&second).unwrap(), "同一来源不重复建账");
+        assert_eq!(book.source(&first.review_id).unwrap().host_sync, first.host_sync);
+        // 其余字段变化仍然算来源不符。
+        let mut other = second.clone();
+        other.target_revision = "e".repeat(64);
+        assert_ne!(first, other);
+        assert!(book.prepare(&other).is_err());
+    }
+
+    pub(crate) fn a_normalized_windows_review_link_keeps_the_original_source_binding() {
+        let raw = source_link().replace("remote-review?", "remote-review/?");
+        let mut url = Url::parse(&raw).unwrap();
+        let pairs = url.query_pairs().into_owned().collect::<Vec<_>>();
+        url.query_pairs_mut().clear().extend_pairs(pairs.into_iter().map(|(name, value)| {
+            let path = if name == "worktreePath" { "C:/项目 with spaces/repo".into() } else { value };
+            (name, path)
+        }));
+        let source = Source::parse(url.as_str()).unwrap();
+        assert_eq!(source.worktree_path, "C:/项目 with spaces/repo");
+        assert!(source.check_peer(&source.peer_revision, &source.peer_identity).is_ok());
+        assert!(source.check_tree(&source.worktree_path, &source.worktree_identity).is_ok());
+        assert!(source.check_tree("C:/different/repo", &source.worktree_identity).is_err());
+        assert!(source.check_tree(&source.worktree_path, &"0".repeat(64)).is_err());
+        for invalid in ["C:relative", "C:/../repo", "C:/repo//child", "C:\\repo"] {
+            assert!(!super::super::valid_path(invalid, true), "{invalid}");
+        }
     }
 }

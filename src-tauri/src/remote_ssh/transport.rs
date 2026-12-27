@@ -246,6 +246,13 @@ mod tests {
             paused crate::remote_ssh::upload::tests::a_stalled_upload_drops_the_pipe_at_the_idle_deadline,
             paused crate::remote_ssh::upload::tests::a_missing_receipt_times_out_after_a_successful_send,
             paused crate::remote_ssh::upload::tests::a_closed_pipe_preserves_the_installers_diagnostic,
+            probe_is_read_only_and_never_creates_directories,
+            parses_probe_fields_and_host_keys,
+            missing_uname_output_is_not_guessed,
+            windows_commands_fit_the_default_cmd_shell_and_validate_digest_arguments,
+            paused crate::remote_ssh::upload::tests::slow_writes_outlast_the_idle_limit_and_close_stdin_for_the_receipt,
+            #[cfg(unix)]
+            async crate::remote_ssh::tests::probe_reports_effective_config_peer_identity_and_agent_state,
         ];
     }
 
@@ -267,6 +274,12 @@ mod tests {
             async crate::remote_ssh::tests::password_auth_needs_a_saved_secret_and_then_uses_askpass_only,
             #[cfg(unix)]
             async crate::remote_ssh::tests::key_auth_never_falls_back_to_interactive_prompts,
+            #[cfg(unix)]
+            async crate::remote_ssh::tests::trust_file_edits_change_the_peer_revision_but_renaming_does_not,
+            #[cfg(unix)]
+            async crate::remote_ssh::tests::frozen_config_adds_keepalive_only_when_the_user_did_not_set_it,
+            #[cfg(unix)]
+            crate::remote_ssh::tests::fresh_and_legacy_state_read_ssh_as_disabled,
         ];
     }
 
@@ -334,5 +347,57 @@ mod tests {
             bytes
         );
         assert_eq!(agent_dir.read_dir().unwrap().count(), 3);
+    }
+
+    pub(crate) fn probe_is_read_only_and_never_creates_directories() {
+        let script = probe();
+        assert!(!script.contains("mkdir"));
+        assert!(script.contains("agent/v2"));
+    }
+
+    pub(crate) fn parses_probe_fields_and_host_keys() {
+        let fields = ProbeFields::parse(
+            "system=Linux\narchitecture=x86_64\ngit=git version 2.45.0\nagent=present\ndigest=abc\nprobe={\"protocol\":2}\n",
+        )
+        .unwrap();
+        assert_eq!(fields.system, "Linux");
+        assert_eq!(fields.architecture, "x86_64");
+        assert_eq!(fields.git.as_deref(), Some("git version 2.45.0"));
+        assert!(fields.digest.is_none(), "非法摘要不能当成已安装组件");
+        assert_eq!(fields.agent.unwrap()["protocol"], 2);
+
+        let keys = host_keys(
+            "debug1: Server host key: ssh-ed25519 SHA256:aaa\n\
+             debug1: Server host key: ssh-ed25519 SHA256:aaa\n\
+             debug1: Server host key: rsa-sha2-256 SHA256:bbb\n",
+        );
+        assert_eq!(keys.len(), 2);
+        assert!(crate::remote_ssh::config::Snapshot::peer_identity(&keys).is_some());
+        assert_eq!(
+            host_keys("debug1: Server host certificate: ssh-ed25519-cert-v01@openssh.com SHA256:aaa"),
+            ["ssh-ed25519-cert-v01@openssh.com SHA256:aaa"],
+        );
+    }
+
+    pub(crate) fn missing_uname_output_is_not_guessed() {
+        assert_eq!(
+            ProbeFields::parse("git=git version 2").unwrap_err().code,
+            "remote_unsupported"
+        );
+    }
+
+    pub(crate) fn windows_commands_fit_the_default_cmd_shell_and_validate_digest_arguments() {
+        let digest = "a".repeat(64);
+        assert!(Shell::Windows.install("not a digest", true).is_err());
+        assert!(Shell::Windows.connect("not a digest", true).is_err());
+        for command in [
+            Shell::Windows.probe(),
+            Shell::Windows.install(&digest, true).unwrap(),
+            Shell::Windows.connect(&digest, true).unwrap(),
+        ] {
+            // cmd.exe 的总限制为 8191 字符，还需留出 OpenSSH 的 shell 参数。
+            assert!(command.len() < 8150, "command length: {}", command.len());
+            assert!(command.is_ascii());
+        }
     }
 }

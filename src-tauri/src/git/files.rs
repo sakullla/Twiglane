@@ -5751,6 +5751,9 @@ mod tests {
             async content_search_refuses_a_symlinked_parent_directory_instead_of_reading_outside,
             async content_search_does_not_enter_nested_repositories,
             async content_search_rejects_cancelled_and_stale_requests,
+            async cancelled_shutdown_rejects_filesystem_reads,
+            async stale_file_read_does_not_start_io,
+            async searches_do_not_modify_the_worktree_or_ignore_rules,
         ];
     }
 
@@ -8289,5 +8292,78 @@ mod tests {
         assert!(!root.join(&original_name).exists(), "原文件必须被回收站删除");
         assert_eq!(fs::read(&target).unwrap(), b"outside secret\n");
         assert_eq!(fs::read(&trashed).unwrap(), b"original content\n");
+    }
+
+    pub(crate) async fn cancelled_shutdown_rejects_filesystem_reads() {
+        let fixture = crate::test_support::git_fixture("repository-files-cancelled");
+        let root = fixture.repo("repo");
+        let backend = fixture.backend();
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join("file.txt"), "text").unwrap();
+        backend.shutdown.cancel();
+        let path = root.to_str().unwrap();
+        assert_eq!(
+            repository_directory(&backend, path, "", false, 1, 1)
+                .await
+                .unwrap_err()
+                .code,
+            "cancelled"
+        );
+        assert_eq!(
+            repository_file_content(&backend, path, "file.txt", 0, None, 1, 2)
+                .await
+                .unwrap_err()
+                .code,
+            "cancelled"
+        );
+    }
+
+    pub(crate) async fn stale_file_read_does_not_start_io() {
+        let fixture = crate::test_support::git_fixture("repository-files-stale");
+        let root = fixture.repo("repo");
+        let backend = fixture.backend();
+        git(&root, &["init", "-b", "main"]);
+        backend.scheduler.bump_generation(&repo_key(&root));
+        let error =
+            repository_file_content(&backend, root.to_str().unwrap(), "missing", 0, None, 1, 1)
+                .await
+                .unwrap_err();
+        assert_eq!(error.code, "stale");
+        assert_eq!(error.generation, Some(2));
+    }
+
+    pub(crate) async fn searches_do_not_modify_the_worktree_or_ignore_rules() {
+        let fixture = crate::test_support::git_fixture("repository-search-readonly");
+        let root = fixture.repo("repo");
+        let backend = fixture.backend();
+        git(&root, &["init", "-b", "main"]);
+        let rules = "*.log\n";
+        fs::write(root.join(".gitignore"), rules).unwrap();
+        fs::write(root.join("app.rs"), "needle\n").unwrap();
+        fs::write(root.join("debug.log"), "needle\n").unwrap();
+        git(&root, &["add", ".gitignore", "app.rs"]);
+        fs::write(root.join("app.rs"), "needle changed\n").unwrap();
+        let path = root.to_str().unwrap();
+        let before = git_stdout(&root, &["status", "--porcelain"]);
+
+        repository_path_search(&backend, path, "app", None, true, None, 1, 1)
+            .await
+            .unwrap();
+        repository_content_search(
+            &backend,
+            path,
+            "needle",
+            RepositorySearchScope::Changed,
+            true,
+            None,
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+
+        // 只读：工作区状态与忽略规则都必须保持原样。
+        assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), rules);
+        assert_eq!(git_stdout(&root, &["status", "--porcelain"]), before);
     }
 }

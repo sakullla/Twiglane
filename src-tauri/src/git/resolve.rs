@@ -7000,6 +7000,8 @@ pub(crate) mod tests {
             async binary_choice_and_modify_delete_follow_the_selected_side,
             async dirty_worktree_is_not_merged_and_abort_restores_without_dropping_stash,
             async squash_merge_supports_clean_flow_conflict_abort_with_stash_and_resolution,
+            stage_parser_keeps_modify_delete_sides,
+            resolve_helpers_normalize_paths_quote_index_info_and_handle_special_worktree_entries,
         ];
     }
 
@@ -7358,6 +7360,7 @@ pub(crate) mod tests {
         crate::test_support::steps![
             async multi_commit_cherry_pick_continue_keeps_later_commits,
             async cherry_pick_applies_oldest_first_skips_ancestors_and_abort_restores,
+            sequencer_todo_with_a_later_pick_is_not_finished,
         ];
     }
 
@@ -7935,6 +7938,7 @@ pub(crate) mod tests {
             async undo_refuses_root_merge_and_in_progress_before_writing,
             async undo_refuses_a_commit_published_only_as_a_tag,
             async undo_refuses_a_commit_still_recorded_by_an_earlier_push,
+            publication_parsers_keep_unreadable_records_closed,
         ];
     }
 
@@ -10592,5 +10596,102 @@ pub(crate) mod tests {
         assert_eq!(resolved.unresolved, 0);
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "merged-content\n");
         assert_eq!(git_text(&repo, &["rev-parse", "HEAD"]), main_head);
+    }
+
+    pub(crate) fn stage_parser_keeps_modify_delete_sides() {
+        let raw = b"100644 abcdefabcdefabcdefabcdefabcdefabcdefabcd 2\tmy file.txt\0";
+        let stages = parse_stages(raw).unwrap();
+        assert!(stages["my file.txt"].ours.is_some());
+        assert!(stages["my file.txt"].theirs.is_none());
+        assert_eq!(stage_kind(&stages["my file.txt"]), "modify_delete");
+        let record = parse_head_record(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\u{1f}subject\n"
+                .as_bytes(),
+            "撤销",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.parents.len(), 1);
+        assert_eq!(record.summary, "subject");
+        assert!(parse_head_record(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1f}\u{1f}root\n".as_bytes(),
+            "撤销",
+        )
+        .unwrap()
+        .unwrap()
+        .parents
+        .is_empty());
+        // 共享解析保留各自动作的失败文案：撤销不应写成“未继续写入”。
+        let undo_head = parse_head_record(b"\xff", "撤销").unwrap_err();
+        assert!(undo_head.message.contains("未撤销"), "{}", undo_head.message);
+        let amend_head = parse_head_record(b"\xff", "修订").unwrap_err();
+        assert!(amend_head.message.contains("未修订"), "{}", amend_head.message);
+        let undo_remote =
+            parse_remote_names(b"\xff", "undo_unclear", "撤销提交").unwrap_err();
+        assert!(
+            undo_remote.message.contains("未撤销提交"),
+            "{}",
+            undo_remote.message
+        );
+        let amend_remote =
+            parse_remote_names(b"\xff", "amend_unclear", "修订提交").unwrap_err();
+        assert!(
+            amend_remote.message.contains("未修订提交"),
+            "{}",
+            amend_remote.message
+        );
+    }
+
+    pub(crate) fn resolve_helpers_normalize_paths_quote_index_info_and_handle_special_worktree_entries() {
+        assert_eq!(git_index_path(Path::new("./dir/sub/file.go")), "dir/sub/file.go");
+        let quoted = String::from_utf8(
+            index_resolution_bytes("\"quoted\".txt", None, "100644", 64).unwrap(),
+        )
+        .unwrap();
+        let zero64 = "0".repeat(64);
+        assert!(quoted.contains(&format!("0 {zero64} 2\t\"\\\"quoted\\\".txt\"\n")));
+
+        let fixture = crate::test_support::git_fixture("worktree-side-special");
+        let dir = fixture.path().join("submod_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let side = read_worktree_side(fixture.path(), Path::new("submod_dir"), 1024).unwrap();
+        assert!(side.present);
+        assert!(side_blocks_text(&side));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing-target", fixture.path().join("broken_link")).unwrap();
+            let link_side =
+                read_worktree_side(fixture.path(), Path::new("broken_link"), 1024).unwrap();
+            assert!(link_side.present);
+            assert!(side_blocks_text(&link_side));
+        }
+    }
+
+    pub(crate) fn sequencer_todo_with_a_later_pick_is_not_finished() {
+        let todo = "pick abcdef1 one\npick abcdef2 two\nhint: already committed\n# comment\n";
+        assert!(sequencer_todo_has_instruction(todo));
+        assert!(!sequencer_todo_has_instruction("hint: nothing\n# done\n\n"));
+        assert!(!sequencer_todo_has_instruction(""));
+    }
+
+    pub(crate) fn publication_parsers_keep_unreadable_records_closed() {
+        let oid = "a".repeat(40);
+        let pushed = format!("{oid}\u{1f}update by push\n");
+        assert!(parse_push_reflog(pushed.as_bytes(), &oid).unwrap());
+        let fetched = format!("{oid}\u{1f}fetch\n");
+        assert!(!parse_push_reflog(fetched.as_bytes(), &oid).unwrap());
+        assert!(parse_push_reflog(b"not a record\n", &oid).is_err());
+        assert!(parse_push_reflog(b"\xff", &oid).is_err());
+        let tags = format!("{oid}\trefs/tags/v1\n");
+        assert!(remote_tag_contains(tags.as_bytes(), &oid).unwrap());
+        let other = format!("{}\trefs/tags/v1\n", "b".repeat(40));
+        assert!(!remote_tag_contains(other.as_bytes(), &oid).unwrap());
+        assert!(remote_tag_contains(b"nope\n", &oid).is_err());
+        let peeled = format!(
+            "{}\trefs/tags/v1\n{oid}\trefs/tags/v1^{{}}\n",
+            "c".repeat(40)
+        );
+        assert!(remote_tag_contains(peeled.as_bytes(), &oid).unwrap());
     }
 }

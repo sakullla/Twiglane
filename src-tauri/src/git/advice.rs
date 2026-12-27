@@ -216,4 +216,37 @@ pub(crate) mod tests {
             GitProblem::RemoteMissing
         );
     }
+
+    pub(crate) fn classifies_divergence_without_treating_it_as_success() {
+        assert_eq!(
+            classify_problem("fatal: Not possible to fast-forward, aborting.").unwrap(),
+            GitProblem::Diverged
+        );
+        assert_eq!(
+            classify_problem("! [rejected] main -> main (non-fast-forward)").unwrap(),
+            GitProblem::PushRejected
+        );
+        let rejected = problem_error(GitProblem::PushRejected, "");
+        assert!(!rejected.message.contains("强行推送已"));
+        assert!(rejected.message.contains("没有强行推送"));
+        assert!(rejected.message.contains("只关联上游"));
+        assert!(rejected.message.contains("快进拉取"));
+        assert!(!rejected.message.contains("请先拉取或合并"));
+        assert_eq!(
+            classify_problem("error: Your local changes to the following files would be overwritten by checkout:\nPlease commit your changes or stash them before you switch branches.").unwrap(),
+            GitProblem::LocalChanges
+        );
+        assert_eq!(
+            classify_problem("! [rejected]        main -> main (stale info)").unwrap(),
+            GitProblem::LeaseRejected
+        );
+        assert_eq!(
+            problem_error(GitProblem::LeaseRejected, "").code,
+            "lease_rejected"
+        );
+        assert_eq!(
+            classify_problem("error: the branch 'topic' is not fully merged").unwrap(),
+            GitProblem::UnmergedBranch
+        );
+    }
 }

@@ -875,6 +875,25 @@ fn reject_extras(
 mod tests {
     use super::*;
 
+    fn returned(
+        outcome: Outcome,
+        head_oid: Option<&str>,
+        worktree_state: WorktreeState,
+        meta: &[(&str, &str)],
+    ) -> ReviewReturn {
+        ReviewReturn {
+            review_id: REVIEW.to_string(),
+            session_id: SESSION.to_string(),
+            outcome,
+            head_oid: head_oid.map(str::to_string),
+            worktree_state,
+            meta: meta
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
     const REVIEW: &str = "6f1a2b3c-4d5e-4f60-8172-93a4b5c6d7e8";
     const SESSION: &str = "0b1c2d3e-4f50-4172-8394-a5b6c7d8e9f0";
     const OID: &str = "4f3c2b1a0f9e8d7c6b5a4938271605f4e3d2c1b0";
@@ -937,6 +956,14 @@ mod tests {
             shared_v3_fixtures_cover_requests_and_outbound_validation,
             return_revisions_are_source_bound_and_released_sources_expire,
             native_snapshots_keep_independent_git_results_and_ordered_returns,
+            rejects_v1_and_other_versions_without_fallback,
+            rejects_oversized_input,
+            refuses_incomplete_results,
+            inbound_events_accept_a_single_trailing_slash_only,
+            source_version_controls_every_receipt_and_return,
+            feedback_preparation_reads_the_accepted_source_revision_and_head,
+            rejected_duplicates_cannot_restage_or_consume_capacity,
+            webview_restore_expires_only_unaccepted_opens_and_keeps_capacity_visible,
         ];
     }
 
@@ -1129,4 +1156,138 @@ mod tests {
         assert!(ReviewSources::default().snapshots().is_empty(), "a process restart cannot invent a previous source");
     }
 
+    pub(crate) fn rejects_v1_and_other_versions_without_fallback() {
+        for version in ["1", "4", "02", ""] {
+            let mut fields = good_fields();
+            fields[0] = ("v", version.to_string());
+            assert_eq!(code_of(&url_of(&fields)), UNSUPPORTED_VERSION, "v={version}");
+        }
+
+        let mut missing = good_fields();
+        missing.retain(|(key, _)| *key != "v");
+        assert_eq!(code_of(&url_of(&missing)), UNSUPPORTED_VERSION);
+    }
+
+    pub(crate) fn rejects_oversized_input() {
+        let mut fields = good_fields();
+        fields[3] = ("worktreePath", format!("{}/{}", temp_worktree(), "a".repeat(1200)));
+        assert_eq!(code_of(&url_of(&fields)), INVALID_PATH);
+
+        let long = url_of(&good_fields());
+        let padded = format!("{long}&pad={}", "a".repeat(MAX_URL_LEN));
+        assert_eq!(code_of(&padded), MALFORMED_REQUEST);
+    }
+
+    pub(crate) fn refuses_incomplete_results() {
+        assert_eq!(
+            returned_url(&returned(Outcome::Committed, None, WorktreeState::Clean, &[]))
+                .expect_err("缺 oid")
+                .code,
+            INVALID_RECEIPT
+        );
+        assert_eq!(
+            returned_url(&returned(Outcome::Reviewed, Some(OID), WorktreeState::Dirty, &[]))
+                .expect_err("没有提交的结果不该带 oid")
+                .code,
+            INVALID_RECEIPT
+        );
+        assert_eq!(
+            rejected_url(REVIEW, SESSION, "git exploded")
+                .expect_err("非稳定错误码")
+                .code,
+            INVALID_RECEIPT
+        );
+        assert_eq!(
+            accepted_url("nope", SESSION).expect_err("坏 id").code,
+            INVALID_RECEIPT
+        );
+        assert_eq!(Outcome::parse("edited"), None);
+        assert_eq!(WorktreeState::parse("approved"), None);
+    }
+
+    pub(crate) fn inbound_events_accept_a_single_trailing_slash_only() {
+        let accepted = accepted_url(REVIEW, SESSION).expect("accepted");
+        // 生成端继续输出零斜杠形式；接收端两种都认。
+        assert!(accepted.starts_with("cliora://review?"));
+        validate_inbound(&accepted).expect("无斜杠形式");
+
+        let slashed = accepted.replacen("cliora://review?", "cliora://review/?", 1);
+        validate_inbound(&slashed).expect("单个尾斜杠是系统等价规范化");
+
+        for hostile in [
+            accepted.replacen("cliora://review?", "cliora://review//?", 1),
+            accepted.replacen("cliora://review?", "cliora://review/x?", 1),
+            accepted.replacen("cliora://review?", "cliora://review/a/b?", 1),
+            accepted.replacen("cliora://review?", "cliora://review/%2F?", 1),
+        ] {
+            assert!(validate_inbound(&hostile).is_err(), "{hostile}");
+        }
+
+        // 带尾斜杠的 returned 同样通过完整事件校验。
+        let reviewed = returned_url(&returned(Outcome::Reviewed, None, WorktreeState::Dirty, &[]))
+            .expect("reviewed");
+        let slashed_returned = reviewed.replacen("cliora://review?", "cliora://review/?", 1);
+        validate_inbound(&slashed_returned).expect("带尾斜杠的 returned");
+    }
+
+    pub(crate) fn source_version_controls_every_receipt_and_return() {
+        for version in [2, 3] {
+            let request = ReviewRequest { protocol_version: version, ..request(REVIEW, "/work/a") };
+            let url = source_event_url(&request, None, accepted_url(REVIEW, SESSION).unwrap()).unwrap();
+            assert!(url.contains(&format!("?v={version}&")));
+            validate_inbound(&url).unwrap();
+        }
+    }
+
+    /// feedback-v1 准备只认已被接受的来源：未接受、已释放或换过会话都读不到结果版本。
+    /// 首次返回前是 0（还没有 returned），返回后是那一次的序号；原生记录的 HEAD 只来自
+    /// 真实成功的 Git 写入，没有记录时是 None，不用 0 或空串冒充。
+    pub(crate) fn feedback_preparation_reads_the_accepted_source_revision_and_head() {
+        let sources = ReviewSources::default();
+        let request = request(REVIEW, "/work/a");
+        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None);
+        sources.stage_request(&request).unwrap();
+        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None, "未接受的来源不能准备交接");
+        sources.accept_path(REVIEW, SESSION, "/work/a".into()).unwrap();
+        assert_eq!(sources.current_return_revision(REVIEW, SESSION), Some(0));
+        assert_eq!(sources.recorded_head(REVIEW, SESSION), None);
+        assert_eq!(sources.current_return_revision(REVIEW, "other-session"), None);
+        assert_eq!(sources.recorded_head(REVIEW, "other-session"), None);
+
+        let revision = sources.next_result_revision(REVIEW, SESSION).unwrap();
+        let declaration = ReviewReturn {
+            review_id: REVIEW.into(),
+            session_id: SESSION.into(),
+            outcome: Outcome::Reviewed,
+            head_oid: None,
+            worktree_state: WorktreeState::Dirty,
+            meta: Vec::new(),
+        };
+        sources.remember_return(revision, &declaration).unwrap();
+        assert_eq!(sources.current_return_revision(REVIEW, SESSION), Some(revision));
+
+        sources.forget(REVIEW, SESSION).unwrap();
+        assert_eq!(sources.current_return_revision(REVIEW, SESSION), None);
+    }
+
+    pub(crate) fn rejected_duplicates_cannot_restage_or_consume_capacity() {
+        let sources = ReviewSources::default();
+        let rejected = request("rejected", "/work/a");
+        sources.stage_request(&rejected).unwrap(); sources.reject("rejected", SESSION);
+        assert!(sources.stage_request(&rejected).is_err());
+        for index in 0..MAX_REVIEW_SOURCES { sources.stage_request(&request(&format!("source-{index}"), "/work/other")).unwrap(); }
+        assert_eq!(sources.lock().pending.len(), MAX_REVIEW_SOURCES);
+    }
+
+    pub(crate) fn webview_restore_expires_only_unaccepted_opens_and_keeps_capacity_visible() {
+        let sources = ReviewSources::default();
+        sources.stage_request(&request("accepted", "/work/a")).unwrap(); sources.accept_path("accepted", SESSION, "/work/a".into()).unwrap();
+        sources.stage_request(&request("pending", "/work/b")).unwrap();
+        assert_eq!(sources.expire_pending(), 1);
+        assert_eq!(sources.snapshots().len(), 1);
+        assert_eq!(sources.snapshots()[0].source.review_id, "accepted");
+        assert!(sources.stage_request(&request("pending", "/work/b")).is_err());
+        assert_eq!(sources.expire_pending(), 0);
+        for index in 0..7 { sources.stage_request(&request(&format!("new-{index}"), "/work/new")).unwrap(); }
+    }
 }

@@ -1294,6 +1294,16 @@ mod tests {
     use crate::shutdown::Shutdown;
     use crate::state::AppStore;
 
+    fn git_with_env(repo: &Path, global: &Path, system: Option<&Path>, args: &[&str]) {
+        let mut command = std::process::Command::new(crate::test_support::system_git());
+        command.current_dir(repo).args(args).env("GIT_CONFIG_GLOBAL", global);
+        match system {
+            Some(system) => command.env("GIT_CONFIG_SYSTEM", system).env_remove("GIT_CONFIG_NOSYSTEM"),
+            None => command.env("GIT_CONFIG_NOSYSTEM", "1"),
+        };
+        assert!(command.status().unwrap().success(), "git {args:?}");
+    }
+
     fn isolated_backend(home: &Path, global_config: &Path) -> Backend {
         let store = AppStore::open(home.join("state.json"));
         let runner = RealRunner {
@@ -1329,6 +1339,10 @@ mod tests {
             list_all_redacts_sensitive_keys_and_secret_values,
             crate::git::identity_profile::tests::rejects_invalid_and_secret_profiles,
             async crate::git::identity_profile::tests::applies_profile_to_local_config_and_rejects_invalid_profiles_whole,
+            async reads_commit_template_with_missing_and_size_limit_guards,
+            parses_scoped_entries_with_system_values_and_origins,
+            async reads_system_values_without_repository_and_lists_all_config,
+            async writes_new_keys_with_typed_validation_empty_values_and_missing_paths,
         ];
     }
 
@@ -1656,5 +1670,312 @@ command\0command line:\0core.quotepath\nfalse\0";
         for leaked in ["YWxpY2U6czNjcmV0", "abc123", "hidden", "manager", "ghp_abcdefghijklmnopqrstuvwxyz1234", "/home/a/cookies"] {
             assert!(!serialized.contains(leaked), "leaked {leaked}");
         }
+    }
+
+    pub(crate) async fn reads_commit_template_with_missing_and_size_limit_guards() {
+        let fixture = crate::test_support::git_fixture("commit-template");
+        let repo = init_test_repo(&fixture, "app");
+        let global_cfg = fixture.path().join("global.gitconfig");
+        let backend = isolated_backend(fixture.path(), &global_cfg);
+        let opened = open_repository(&backend, &repo_key(&repo), 1).await.unwrap();
+
+        // 未配置
+        let unset = commit_template(&backend, &repo_key(&repo), opened.generation, 2)
+            .await
+            .unwrap();
+        assert!(!unset.configured);
+        assert_eq!(unset.content, None);
+        assert_eq!(unset.warning, None);
+
+        // 相对路径有效模板（带 BOM 与 CRLF）
+        fs::write(
+            repo.join(".gitmessage"),
+            "\u{feff}feat: \r\n\r\n# 说明行\r\n",
+        )
+        .unwrap();
+        let cfg = git_config_set(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "commit.template",
+            ".gitmessage",
+            Some(opened.generation),
+            3,
+        )
+        .await
+        .unwrap();
+        let loaded = commit_template(&backend, &repo_key(&repo), cfg.generation.unwrap(), 4)
+            .await
+            .unwrap();
+        assert!(loaded.configured);
+        assert_eq!(loaded.content.as_deref(), Some("feat: \n\n# 说明行\n"));
+        assert_eq!(loaded.warning, None);
+
+        // 超过 64 KiB 上限 -> 返回 warning 而不阻塞
+        fs::write(
+            repo.join(".gitmessage"),
+            "a".repeat(COMMIT_TEMPLATE_MAX_BYTES + 1),
+        )
+        .unwrap();
+        let oversized = commit_template(&backend, &repo_key(&repo), cfg.generation.unwrap(), 5)
+            .await
+            .unwrap();
+        assert!(oversized.configured);
+        assert_eq!(oversized.content, None);
+        assert!(oversized.warning.as_deref().unwrap_or("").contains("64 KiB"));
+
+        // 缺失文件 -> 返回 warning 而不报错阻塞
+        fs::remove_file(repo.join(".gitmessage")).unwrap();
+        let missing = commit_template(&backend, &repo_key(&repo), cfg.generation.unwrap(), 6)
+            .await
+            .unwrap();
+        assert!(missing.configured);
+        assert_eq!(missing.content, None);
+        assert!(missing.warning.is_some());
+
+        // 相对路径含 `..` 越界 -> 拦截并返回 warning，不泄露仓外文件内容
+        let outside = repo.parent().unwrap().join("outside-secret-template.txt");
+        fs::write(&outside, "OUTSIDE_CONTENT_SHOULD_NOT_LOAD\n").unwrap();
+        let cfg_rel_escape = git_config_set(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "commit.template",
+            "../outside-secret-template.txt",
+            cfg.generation,
+            7,
+        )
+        .await
+        .unwrap();
+        let rel_escaped = commit_template(
+            &backend,
+            &repo_key(&repo),
+            cfg_rel_escape.generation.unwrap(),
+            8,
+        )
+        .await
+        .unwrap();
+        assert!(rel_escaped.configured);
+        assert_eq!(rel_escaped.content, None);
+        assert!(rel_escaped.warning.as_deref().unwrap_or("").contains(".."));
+
+        // 绝对路径含未规范 `..` 穿越 -> 同样拦截
+        let unnormalized_abs = format!(
+            "{}/sub/../outside-secret-template.txt",
+            repo.parent().unwrap().to_string_lossy().replace('\\', "/")
+        );
+        // `sub/` 并不存在：在 Unix 上路径检查会拒绝，这里显式「仍然保存」。
+        let cfg_abs_escape = git_config_set_with_options(
+            &backend,
+            Some(&repo_key(&repo)),
+            GitConfigScope::Local,
+            "commit.template",
+            &unnormalized_abs,
+            true,
+            cfg_rel_escape.generation,
+            9,
+        )
+        .await
+        .unwrap();
+        let abs_escaped = commit_template(
+            &backend,
+            &repo_key(&repo),
+            cfg_abs_escape.generation.unwrap(),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(abs_escaped.configured);
+        assert_eq!(abs_escaped.content, None);
+        assert!(abs_escaped.warning.as_deref().unwrap_or("").contains(".."));
+
+        // 仓内符号链接指向仓外 -> canonicalize 归属校验拦截越界
+        let link_path = repo.join(".gitmessage-link");
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&outside, &link_path);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&outside, &link_path);
+        if symlink_res.is_ok() {
+            let cfg_sym = git_config_set(
+                &backend,
+                Some(&repo_key(&repo)),
+                GitConfigScope::Local,
+                "commit.template",
+                ".gitmessage-link",
+                cfg_abs_escape.generation,
+                11,
+            )
+            .await
+            .unwrap();
+            let sym_escaped = commit_template(
+                &backend,
+                &repo_key(&repo),
+                cfg_sym.generation.unwrap(),
+                12,
+            )
+            .await
+            .unwrap();
+            assert!(sym_escaped.configured);
+            assert_eq!(sym_escaped.content, None);
+            assert!(sym_escaped.warning.as_deref().unwrap_or("").contains("越界"));
+        } else {
+            // 非管理员 Windows 未启用符号链接权限时，直接验证 read_template_file 的仓外归属拦截
+            let canonical_repo = canonical_existing(&repo).unwrap();
+            let direct = read_template_file(
+                &canonical_repo,
+                &outside,
+                true,
+                ".gitmessage-link".to_string(),
+            );
+            assert!(direct.configured);
+            assert_eq!(direct.content, None);
+            assert!(direct.warning.as_deref().unwrap_or("").contains("越界"));
+        }
+    }
+
+    pub(crate) fn parses_scoped_entries_with_system_values_and_origins() {
+        let raw = b"system\0file:/etc/gitconfig\0core.autocrlf\ninput\0\
+global\0file:/home/a/.gitconfig\0user.email\nglobal@example.com\0\
+global\0file:/home/a/.gitconfig\0push.autosetupremote\0\
+local\0file:.git/config\0user.email\nlocal@example.com\0\
+local\0file:.git/config\0credential.helper\nstore\0";
+        let entries = parse_scoped_config_entries(raw, true);
+        assert_eq!(entries.len(), CONFIG_KEYS.len());
+        let find = |key: &str| entries.iter().find(|entry| entry.key == key).unwrap();
+        let autocrlf = find("core.autocrlf");
+        assert_eq!(autocrlf.system_value.as_deref(), Some("input"));
+        assert_eq!(autocrlf.effective_value.as_deref(), Some("input"));
+        assert_eq!(autocrlf.source, GitConfigSource::System);
+        assert_eq!(autocrlf.origins.system.as_deref(), Some("/etc/gitconfig"));
+        let email = find("user.email");
+        assert_eq!(email.source, GitConfigSource::Local);
+        assert_eq!(email.global_value.as_deref(), Some("global@example.com"));
+        assert_eq!(email.origins.global.as_deref(), Some("/home/a/.gitconfig"));
+        assert_eq!(email.origins.local.as_deref(), Some(".git/config"));
+        assert_eq!(email.spec.as_ref().unwrap().group, "identity");
+        // 隐式布尔 true，按规范键名归并
+        let auto = find("push.autoSetupRemote");
+        assert_eq!(auto.global_value.as_deref(), Some("true"));
+        assert!(!entries.iter().any(|entry| entry.key.starts_with("credential")));
+
+        // 无仓库时忽略 local
+        let global_only = parse_scoped_config_entries(raw, false);
+        let email = global_only.iter().find(|entry| entry.key == "user.email").unwrap();
+        assert_eq!(email.source, GitConfigSource::Global);
+        assert_eq!(email.local_value, None);
+    }
+
+    pub(crate) async fn reads_system_values_without_repository_and_lists_all_config() {
+        let fixture = crate::test_support::git_fixture("git-config-system");
+        let repo = init_test_repo(&fixture, "app");
+        let global_cfg = fixture.path().join("global.gitconfig");
+        let system_cfg = fixture.path().join("system.gitconfig");
+        fs::write(&global_cfg, "").unwrap();
+        fs::write(&system_cfg, "").unwrap();
+        git_with_env(&repo, &global_cfg, Some(&system_cfg), &["config", "--system", "core.autocrlf", "input"]);
+        git_with_env(&repo, &global_cfg, Some(&system_cfg), &["config", "--system", "credential.helper", "manager"]);
+        git_with_env(&repo, &global_cfg, None, &["config", "--global", "user.email", "global@example.com"]);
+        git_with_env(&repo, &global_cfg, None, &["config", "--global", "github.token", "ghp_abcdefghijklmnopqrstuvwxyz1234"]);
+        git_with_env(&repo, &global_cfg, None, &["config", "--local", "remote.origin.url", "https://ada:s3cretpass@example.com/a.git"]);
+
+        let store = AppStore::open(fixture.path().join("state.json"));
+        let runner = RealRunner {
+            extra_env: vec![
+                (OsString::from("GIT_CONFIG_GLOBAL"), global_cfg.as_os_str().to_os_string()),
+                (OsString::from("GIT_CONFIG_SYSTEM"), system_cfg.as_os_str().to_os_string()),
+            ],
+            ..RealRunner::default()
+        };
+        let backend = Backend::new(store, runner, Arc::new(Shutdown::new()));
+
+        // 无仓库：包含 system 值与来源，不含任何仓库 local
+        let snapshot = git_config_list(&backend, None, None, 1).await.unwrap();
+        assert!(!snapshot.has_repo);
+        let autocrlf = snapshot.entries.iter().find(|e| e.key == "core.autocrlf").unwrap();
+        assert_eq!(autocrlf.system_value.as_deref(), Some("input"));
+        assert_eq!(autocrlf.source, GitConfigSource::System);
+        let origin = autocrlf.origins.system.as_deref().unwrap();
+        assert!(origin.ends_with("system.gitconfig"), "{origin}");
+        let email = snapshot.entries.iter().find(|e| e.key == "user.email").unwrap();
+        assert_eq!(email.source, GitConfigSource::Global);
+        assert!(email.origins.global.as_deref().unwrap().ends_with("global.gitconfig"));
+
+        let all_global = git_config_list_all(&backend, None, None, 2).await.unwrap();
+        assert!(!all_global.has_repo);
+        assert!(!all_global.entries.iter().any(|e| e.scope == "local"));
+        let helper = all_global.entries.iter().find(|e| e.key == "credential.helper").unwrap();
+        assert_eq!(helper.value, REDACTED_CONFIG_VALUE);
+        assert_eq!(helper.scope, "system");
+
+        // 有仓库：全部作用域，敏感值脱敏
+        let opened = open_repository(&backend, &repo_key(&repo), 3).await.unwrap();
+        let all = git_config_list_all(&backend, Some(&repo_key(&repo)), Some(opened.generation), 4)
+            .await
+            .unwrap();
+        assert!(all.has_repo);
+        assert_eq!(all.generation, Some(opened.generation));
+        let serialized = serde_json::to_string(&all).unwrap();
+        assert!(!serialized.contains("s3cretpass"), "{serialized}");
+        assert!(!serialized.contains("ghp_abcdefghijklmnopqrstuvwxyz1234"));
+        assert!(!serialized.contains("manager"));
+        assert!(!serialized.contains("core.quotepath"), "应用注入的 -c 不列出");
+        let url = all.entries.iter().find(|e| e.key == "remote.origin.url").unwrap();
+        assert_eq!(url.scope, "local");
+        assert!(url.redacted);
+        let user_email = all.entries.iter().find(|e| e.key == "user.email" && e.scope == "global").unwrap();
+        assert!(user_email.editable);
+        assert_eq!(user_email.value, "global@example.com");
+    }
+
+    pub(crate) async fn writes_new_keys_with_typed_validation_empty_values_and_missing_paths() {
+        let fixture = crate::test_support::git_fixture("git-config-typed");
+        let repo = init_test_repo(&fixture, "app");
+        let global_cfg = fixture.path().join("global.gitconfig");
+        let backend = isolated_backend(fixture.path(), &global_cfg);
+        let key = repo_key(&repo);
+        let opened = open_repository(&backend, &key, 1).await.unwrap();
+
+        let saved = git_config_set(&backend, Some(&key), GitConfigScope::Local, "PUSH.AUTOSETUPREMOTE", "Yes", Some(opened.generation), 2)
+            .await
+            .unwrap();
+        let entry = saved.entries.iter().find(|e| e.key == "push.autoSetupRemote").unwrap();
+        assert_eq!(entry.local_value.as_deref(), Some("yes"));
+        assert_eq!(entry.source, GitConfigSource::Local);
+        assert!(entry.origins.local.as_deref().unwrap_or("").contains("config"));
+
+        let invalid = git_config_set(&backend, Some(&key), GitConfigScope::Local, "merge.ff", "sometimes", saved.generation, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "config_value_invalid");
+        let bad_email = git_config_set(&backend, Some(&key), GitConfigScope::Local, "user.email", "not-an-email", saved.generation, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(bad_email.code, "config_value_invalid");
+
+        // 显式空值：本地覆盖全局为空串，与「清除」区分
+        let empty = git_config_set(&backend, Some(&key), GitConfigScope::Local, "user.signingkey", "", saved.generation, 5)
+            .await
+            .unwrap();
+        let signing = empty.entries.iter().find(|e| e.key == "user.signingkey").unwrap();
+        assert_eq!(signing.local_value.as_deref(), Some(""));
+        assert_eq!(signing.effective_value.as_deref(), Some(""));
+        assert_eq!(signing.source, GitConfigSource::Local);
+
+        // Path 类：缺失返回 config_path_missing，确认后可仍然保存
+        let missing = git_config_set(&backend, Some(&key), GitConfigScope::Local, "core.hooksPath", "missing-hooks", empty.generation, 6)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "config_path_missing");
+        let forced = git_config_set_with_options(&backend, Some(&key), GitConfigScope::Local, "core.hooksPath", "missing-hooks", true, empty.generation, 7)
+            .await
+            .unwrap();
+        let hooks = forced.entries.iter().find(|e| e.key == "core.hooksPath").unwrap();
+        assert_eq!(hooks.local_value.as_deref(), Some("missing-hooks"));
+        fs::create_dir_all(repo.join("hooks-dir")).unwrap();
+        let existing = git_config_set(&backend, Some(&key), GitConfigScope::Local, "core.hooksPath", "hooks-dir", forced.generation, 8)
+            .await
+            .unwrap();
+        let hooks = existing.entries.iter().find(|e| e.key == "core.hooksPath").unwrap();
+        assert_eq!(hooks.local_value.as_deref(), Some("hooks-dir"));
     }
 }

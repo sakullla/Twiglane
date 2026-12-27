@@ -814,6 +814,13 @@ pub(crate) mod tests {
             async stale_generation_does_not_start_work,
             async cancel_reads_stops_the_current_read_only,
             async blocking_file_read_observes_cancel_and_stale_generation,
+            internal_request_ids_stay_outside_the_user_sequence,
+            async reads_stop_at_two_concurrent_processes,
+            async cancel_reads_drops_waiting_reads_without_starting_git,
+            async blocking_file_reads_share_the_read_limit,
+            crate::git::stream::tests::job_registry_cancels_and_unregisters,
+            async crate::git::stream::tests::long_read_lane_is_exclusive_and_cancellable_while_queued,
+            async crate::git::range_files::tests::cancelled_jobs_do_not_return_a_page,
         ];
     }
 
@@ -858,6 +865,7 @@ pub(crate) mod tests {
             crate::git::gate::tests::repo_write_lock_excludes_a_second_owner_and_releases_on_drop,
             crate::git::gate::tests::stale_lock_is_reclaimed_without_waiting_for_the_deadline,
             crate::git::gate::tests::the_same_action_cannot_enter_twice,
+            async prunes_idle_lanes_above_threshold_without_evicting_active_or_writing_lanes,
         ];
     }
 
@@ -1159,5 +1167,195 @@ pub(crate) mod tests {
         assert!(!serialized.contains("STDIN_SECRET_DO_NOT_RECORD"));
         assert!(!serialized.contains("ANOTHER_STDIN_SECRET"));
         assert!(!serialized.contains("c2VjcmV0X2Jhc2lj"));
+    }
+
+    pub(crate) fn internal_request_ids_stay_outside_the_user_sequence() {
+        let first = internal_request_id();
+        let second = internal_request_id();
+        assert!(first >= INTERNAL_REQUEST_BIT);
+        assert!(second > first);
+        for user in [1_u64, 2, 5, 41] {
+            assert_ne!(first, user);
+            assert_ne!(second, user);
+            assert_ne!(first, user.wrapping_add(1));
+            assert_ne!(second, user.wrapping_add(1));
+        }
+    }
+
+    pub(crate) async fn reads_stop_at_two_concurrent_processes() {
+        let current = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let scheduler = gated(GateRunner {
+            current,
+            max: max.clone(),
+            delay: Duration::from_millis(80),
+            started: StdMutex::new(None),
+            release: None,
+        });
+        let mut tasks = Vec::new();
+        for id in 1..=6 {
+            let scheduler = scheduler.clone();
+            tasks.push(tokio::spawn(async move {
+                scheduler
+                    .execute(job("repo", JobKind::Read, id, 1))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(max.load(Ordering::SeqCst), MAX_CONCURRENT_READS);
+    }
+
+    pub(crate) async fn cancel_reads_drops_waiting_reads_without_starting_git() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let scheduler = Arc::new(GitScheduler::new(
+            CancelAwareRunner {
+                started: started.clone(),
+            },
+            Arc::new(Shutdown::new()),
+            Duration::from_secs(5),
+            1024,
+            Vec::new(),
+        ));
+        // 占满读取许可，直接轮询后续 future 到排队态，避免依赖计时碰运气。
+        let permits = scheduler
+            .read_limit
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_READS as u32)
+            .await
+            .unwrap();
+        let read = scheduler.execute(job("repo", JobKind::Read, 1, 1));
+        tokio::pin!(read);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        scheduler.cancel_reads();
+        assert_eq!(read.await.unwrap_err().code, "cancelled");
+        drop(permits);
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+    }
+
+    pub(crate) async fn blocking_file_reads_share_the_read_limit() {
+        let current = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let scheduler = gated(GateRunner {
+            current: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_secs(1),
+            started: StdMutex::new(None),
+            release: None,
+        });
+        let mut tasks = Vec::new();
+        for id in 1..=6 {
+            let scheduler = scheduler.clone();
+            let current = current.clone();
+            let max = max.clone();
+            tasks.push(tokio::spawn(async move {
+                scheduler
+                    .execute_blocking_read("repo", id, 1, move |_| {
+                        let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                        max.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(40));
+                        current.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(max.load(Ordering::SeqCst), MAX_CONCURRENT_READS);
+    }
+
+    impl<R: ProcessRunner> GitScheduler<R> {
+        fn lane_count(&self) -> usize {
+            self.lanes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .len()
+        }
+    }
+
+    pub(crate) async fn prunes_idle_lanes_above_threshold_without_evicting_active_or_writing_lanes() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let scheduler = gated(GateRunner {
+            current: Arc::new(AtomicUsize::new(0)),
+            max: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+            started: StdMutex::new(Some(started_tx)),
+            release: Some(release.clone()),
+        });
+
+        // 1) 一个持写锁的仓库（WriteGuard）+ 一个正在执行的写任务，均不得被回收。
+        let write_guard = scheduler.lock_write("active-lock", 1, 1).await.unwrap();
+        let running_write = {
+            let scheduler = scheduler.clone();
+            tokio::spawn(async move {
+                scheduler
+                    .execute(job("active-running", JobKind::Write, 2, 1))
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+        // 2) 一个已推进过代次的仓库：相比纯只读探测仓库应优先保留。
+        assert_eq!(scheduler.bump_generation("mutated-repo"), 2);
+
+        // 3) 模拟大量多仓轮询，创建远超 MAX_RETAINED_LANES 的只读空闲通道。
+        let probe_total = MAX_RETAINED_LANES + 40;
+        for idx in 0..probe_total {
+            assert_eq!(scheduler.current_generation(&format!("probe-{idx}")), 1);
+        }
+
+        assert_eq!(
+            scheduler.lane_count(),
+            MAX_RETAINED_LANES,
+            "空闲只读通道应在超出上限时自动回收"
+        );
+        // 正在持锁与运行中的通道未被回收，同一仓库后续写入仍按原写锁串行化。
+        {
+            let lanes_snapshot = scheduler
+                .lanes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(lanes_snapshot.contains_key("active-lock"));
+            assert!(lanes_snapshot.contains_key("active-running"));
+            assert!(
+                lanes_snapshot.contains_key("mutated-repo"),
+                "已推进代次的仓库应优先于纯只读探测仓库保留"
+            );
+            assert!(
+                !lanes_snapshot.contains_key("probe-0"),
+                "最旧的只读探测通道应被优先回收"
+            );
+        }
+
+        // 确认写锁串行仍作用于同一个 RepoLane：另一条写入必须等待 write_guard 释放。
+        let queued_write = {
+            let scheduler = scheduler.clone();
+            tokio::spawn(async move {
+                scheduler.lock_write("active-lock", 3, 1).await.map(|g| g.finish())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !queued_write.is_finished(),
+            "通道未被替换，后续写入必须继续等待原 WriteGuard 释放"
+        );
+        drop(write_guard);
+        assert_eq!(queued_write.await.unwrap().unwrap(), 1);
+
+        // 释放运行中的写任务，并确认代次已推进到 2。
+        release.notify_one();
+        let finished = running_write.await.unwrap().unwrap();
+        assert_eq!(finished.generation, 2);
+        assert_eq!(scheduler.current_generation("active-running"), 2);
+        assert_eq!(scheduler.current_generation("mutated-repo"), 2);
     }
 }

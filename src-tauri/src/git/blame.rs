@@ -379,4 +379,41 @@ pub(crate) mod tests {
         let escaped = file_blame(&backend, &key, "../outside.txt", blame.generation, 3).await.unwrap_err();
         assert_eq!(escaped.code, "invalid_path");
     }
+
+    /// 指定版本时只追溯这个提交里的内容（`git blame <oid> -- path`）；版本必须是完整的提交号，
+    /// 不接受分支名或表达式，避免把用户输入当成 Git 选项或修订语法。
+    fn blame_command_at(git: &Path, root: &Path, relative: &Path, revision: Option<&str>) -> (PathBuf, Vec<OsString>) {
+        blame_command_with(git, root, relative, revision, BlameOptions::default(), None)
+    }
+
+    pub(crate) fn blame_options_become_read_only_flags_before_the_path_separator() {
+        let options = BlameOptions { ignore_whitespace: true, detect_moves: true, ignore_revs: true };
+        let (_, args) = blame_command_with(
+            Path::new("git"),
+            Path::new("/repo"),
+            Path::new("a.txt"),
+            None,
+            options,
+            Some(Path::new("/repo/.git-blame-ignore-revs")),
+        );
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let dash = args.iter().position(|arg| arg == "--").unwrap();
+        for flag in ["-w", "-M", "-C", "--ignore-revs-file"] {
+            let at = args.iter().rposition(|arg| arg == flag).unwrap();
+            assert!(at < dash, "{flag} 必须在 -- 之前");
+        }
+        let file = args.iter().position(|arg| arg == "--ignore-revs-file").unwrap();
+        assert_eq!(args[file + 1], "/repo/.git-blame-ignore-revs");
+        let (_, plain) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), None);
+        assert!(!plain.iter().any(|arg| arg == "-w" || arg == "--ignore-revs-file"));
+    }
+
+    pub(crate) fn blame_at_revision_puts_the_oid_before_the_path_separator() {
+        let oid = "c".repeat(40);
+        let (_, args) = blame_command_at(Path::new("git"), Path::new("/repo"), Path::new("a.txt"), Some(&oid));
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let dash = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args[dash - 1], oid);
+        assert_eq!(args[dash + 1], "a.txt");
+    }
 }

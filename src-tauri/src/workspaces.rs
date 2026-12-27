@@ -943,6 +943,7 @@ mod tests {
             compare_and_swap_lock_and_atomic_source_edits,
             publish_never_overwrites_existing_source_and_projection_can_recover,
             live_memberships_reject_identity_conflicts_before_publication_and_removal_retires_claims,
+            preview_digest_attach_is_idempotent_and_refresh_retains_error_snapshot,
         ];
     }
 
@@ -1161,6 +1162,8 @@ mod tests {
             async thirty_five_real_repositories_keep_members_and_isolate_selected_git_writes,
             delete_removes_only_target_workspace_and_preserves_manifest_repo_and_drafts,
             workspace_preview_link_validates_required_fields_never_auto_adopts_and_builds_cliora_url,
+            #[cfg(unix)]
+            async posix_literal_backslash_and_nested_paths_are_distinct_real_repositories,
         ];
     }
 
@@ -1438,5 +1441,82 @@ mod tests {
         let non_manifest = plus_dir.join("notes.json");
         fs::write(&non_manifest, "{}").unwrap();
         assert!(build_cliora_workspace_url(non_manifest.to_str().unwrap(), &member).is_err());
+    }
+
+    pub(crate) fn preview_digest_attach_is_idempotent_and_refresh_retains_error_snapshot() {
+        let dir = TempDir::new("workspace-attach");
+        let store = store(&dir);
+        let initial = manifest();
+        let path = write_source(&dir, &initial);
+        let observed = preview(&store, path.to_str().unwrap()).unwrap();
+        attach(&store, observed.clone(), false).unwrap();
+        attach(&store, observed, false).unwrap();
+        assert_eq!(store.snapshot().workspaces.len(), 1);
+        fs::write(&path, b"invalid json").unwrap();
+        let current = refresh(&store, &initial.workspace_id).unwrap();
+        assert_eq!(current.projects[0].manifest, initial);
+        assert!(current.projects[0].error.is_some());
+        assert!(update(&store, initial.clone(), initial.revision).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid json");
+        fs::remove_file(&path).unwrap();
+        assert!(refresh(&store, &initial.workspace_id).unwrap().projects[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("无法读取"));
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn posix_literal_backslash_and_nested_paths_are_distinct_real_repositories() {
+        let fixture = crate::test_support::git_fixture("workspace-posix-backslash");
+        let backend = fixture.backend();
+        let literal = fixture.path().join(r"team\service");
+        let nested = fixture.path().join("team/service");
+        let mut paths = Vec::new();
+        for root in [&literal, &nested] {
+            fs::create_dir_all(root).unwrap();
+            git(root, &["init", "-b", "main"]);
+            fs::write(root.join("app.txt"), "base\n").unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-m", "base"]);
+            paths.push(text(root).unwrap());
+        }
+        let found = candidates(&backend, paths.clone(), 800, None).await.unwrap();
+        assert!(found.iter().all(|candidate| candidate.error.is_none()));
+        assert_ne!(found[0].path, found[1].path);
+        assert_ne!(found[0].common_directory, found[1].common_directory);
+        let projects = create(&backend.store, "literal and nested").unwrap();
+        let mut definition = projects.projects[0].manifest.clone();
+        definition.repositories = paths
+            .iter()
+            .map(|path| ManifestRepository {
+                id: Uuid::new_v4().to_string(),
+                name: "service".into(),
+                locations: vec![ManifestLocation {
+                    host_id: projects.host_id.clone(),
+                    path: path.clone(),
+                }],
+            })
+            .collect();
+        update(&backend.store, definition, 1).unwrap();
+        backend
+            .store
+            .save_draft(&paths[0], "literal draft")
+            .unwrap();
+        backend.store.save_draft(&paths[1], "nested draft").unwrap();
+        for (path, expected) in paths.iter().zip(["literal draft", "nested draft"]) {
+            let opened = crate::git::ops::open_repository(&backend, path, 900)
+                .await
+                .unwrap();
+            assert_eq!(opened.summary.path, *path);
+            assert_eq!(opened.draft, expected);
+        }
+        assert_eq!(
+            backend.store.snapshot().workspaces[0]
+                .manifest
+                .repositories
+                .len(),
+            2
+        );
     }
 }

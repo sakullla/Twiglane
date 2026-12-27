@@ -1835,6 +1835,13 @@ mod tests {
             a_concurrent_local_edit_blocks_a_password_only_write,
             a_missing_confirmation_ticket_still_writes_the_config_and_reports_two_receipts,
             a_record_deleted_after_check_is_a_conflict_and_is_not_rebuilt,
+            proof_matches_hmac_sha256_rfc4231_case_two,
+            fingerprint_covers_config_but_not_enabled_or_revision,
+            unreadable_secret_is_reported_as_unavailable_not_absent,
+            consistent_host_writes_nothing_and_keeps_the_revision,
+            only_the_differing_password_is_written_when_configuration_matches,
+            unassociated_candidates_need_an_explicit_choice_and_linking_is_stable,
+            first_time_association_creates_one_disabled_record_with_the_shared_id,
         ];
     }
 
@@ -1877,6 +1884,7 @@ mod tests {
             a_v1_peer_is_refused_with_an_explicit_protocol_error,
             #[cfg(unix)]
             a_peer_with_stdin_args_gets_parameters_on_stdin,
+            begin_assigns_a_stable_shared_host_id_and_writes_a_private_session,
         ];
     }
 
@@ -2663,5 +2671,186 @@ esac\n"
         let stdin = fs::read_to_string(&stdin_log).unwrap();
         assert!(stdin.contains(&reference), "会话引用必须经 stdin 传");
         assert!(stdin.contains(&challenge));
+    }
+
+    pub(crate) fn proof_matches_hmac_sha256_rfc4231_case_two() {
+        let digest = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let rendered: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            rendered,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // 相同密码与挑战得到同一证明；换挑战或换密码都必须不同。
+        let same = proof("secret", &"a".repeat(64), &"b".repeat(64));
+        assert_eq!(same, proof("secret", &"a".repeat(64), &"b".repeat(64)));
+        assert_ne!(same, proof("secret", &"a".repeat(64), &"c".repeat(64)));
+        assert_ne!(same, proof("other", &"a".repeat(64), &"b".repeat(64)));
+        assert_eq!(same.len(), 64);
+    }
+
+    pub(crate) fn fingerprint_covers_config_but_not_enabled_or_revision() {
+        let base = HostConfig::of(&host("h", "prod", "example.test"));
+        let mut renamed = base.clone();
+        renamed.display_name = "prod-2".to_string();
+        assert_ne!(base.fingerprint(), renamed.fingerprint());
+        let mut port = base.clone();
+        port.port = 2222;
+        assert_ne!(base.fingerprint(), port.fingerprint());
+        let mut key = base.clone();
+        key.auth_method = "key".to_string();
+        assert_ne!(base.fingerprint(), key.fingerprint());
+        let with_path = HostConfig {
+            identity_file: Some("/Users/me/.ssh/id_ed25519".to_string()),
+            ..base.clone()
+        };
+        assert_ne!(base.fingerprint(), with_path.fingerprint());
+        assert_eq!(base.fingerprint().len(), 64);
+        // enabled 与修订不在结构里：只改启用不产生配置差异。
+        let mut target = host("h", "prod", "example.test");
+        let fingerprint = HostConfig::of(&target).fingerprint();
+        target.enabled = false;
+        assert_eq!(HostConfig::of(&target).fingerprint(), fingerprint);
+    }
+
+    pub(crate) fn unreadable_secret_is_reported_as_unavailable_not_absent() {
+        let (dir, store) = fixture("host-a", "example.test");
+        let secrets = FakeSecrets {
+            fail_load: true,
+            ..FakeSecrets::default()
+        };
+        let source = Source::new(&store, &secrets, dir.path().join("host-sync"));
+        let reference = source.begin("host-a").unwrap()["sessionRef"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let value = source.check(&reference, &random_hex()).unwrap();
+        assert_eq!(value["password"]["state"], "unavailable");
+        assert!(value["password"]["proof"].is_null(), "读不到秘密就不能给出相等证明");
+    }
+
+    pub(crate) fn consistent_host_writes_nothing_and_keeps_the_revision() {
+        let (dir, store) = fixture("host-a", "example.test");
+        let target = store.remote_ssh_target("host-a").unwrap();
+        store
+            .save_remote_ssh_target(SshTarget {
+                shared_host_id: Some("shared-1".to_string()),
+                ..target.clone()
+            })
+            .unwrap();
+        let before = fs::read(dir.path().join("state.json")).unwrap();
+        let revision = store.remote_ssh_target("host-a").unwrap().revision;
+        let secrets = FakeSecrets::with_password("host-a", "hunter2");
+        let peer = FakePeer::new("a".repeat(64).as_str(), HostConfig::of(&target))
+            .with_password("hunter2");
+        let receiver = Receiver::new(&store, &secrets);
+        let value = receiver
+            .receive(&peer, &peer.reference, None)
+            .unwrap();
+        assert_eq!(value["result"], "consistent");
+        assert_eq!(value["password"], "equal");
+        assert_eq!(value["receipts"][0]["state"], "unchanged");
+        assert_eq!(value["receipts"][1]["state"], "unchanged");
+        assert_eq!(value["sessionClosed"], true);
+        assert_eq!(*peer.settled.lock().unwrap(), 1);
+        assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), before, "一致时不重写设置");
+        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, revision);
+    }
+
+    pub(crate) fn only_the_differing_password_is_written_when_configuration_matches() {
+        let (dir, store) = fixture("host-a", "example.test");
+        let target = store.remote_ssh_target("host-a").unwrap();
+        store
+            .save_remote_ssh_target(SshTarget {
+                shared_host_id: Some("shared-1".to_string()),
+                ..target.clone()
+            })
+            .unwrap();
+        let before = fs::read(dir.path().join("state.json")).unwrap();
+        let revision = store.remote_ssh_target("host-a").unwrap().revision;
+        let secrets = FakeSecrets::with_password("host-a", "old-password");
+        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&target)).with_password("new-password");
+        let receiver = Receiver::new(&store, &secrets);
+        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
+        assert_eq!(value["result"], "applied");
+        assert_eq!(value["password"], "equal");
+        assert_eq!(value["receipts"][0]["state"], "unchanged", "配置没变就不重写");
+        assert_eq!(value["receipts"][1]["state"], "applied");
+        assert_eq!(secrets.password("host-a").as_deref(), Some("new-password"));
+        assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), before, "只有密码变了");
+        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, revision);
+        assert!(!value.to_string().contains("new-password"), "回执里不能出现密码");
+    }
+
+    pub(crate) fn unassociated_candidates_need_an_explicit_choice_and_linking_is_stable() {
+        let (_dir, store) = fixture("host-a", "example.test");
+        let secrets = FakeSecrets::default();
+        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&host("x", "prod", "example.test")));
+        let receiver = Receiver::new(&store, &secrets);
+        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
+        assert_eq!(value["result"], "association_required");
+        assert_eq!(value["candidates"][0]["hostId"], "host-a");
+        // 显式选择后只绑定关联，不新建第二条记录，也不按名称自动合并。
+        let value = receiver
+            .receive(&peer, &peer.reference, Some("host-a"))
+            .unwrap();
+        assert_eq!(value["result"], "consistent");
+        assert_eq!(store.remote_ssh_targets().len(), 1);
+        assert_eq!(
+            store.remote_ssh_target("host-a").unwrap().shared_host_id.as_deref(),
+            Some("shared-1")
+        );
+    }
+
+    pub(crate) fn first_time_association_creates_one_disabled_record_with_the_shared_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStore::open(dir.path().join("state.json"));
+        store.set_remote_ssh_enabled(true).unwrap();
+        let secrets = FakeSecrets::with_password("remote-id", "hunter2");
+        let peer = FakePeer::new(&"a".repeat(64), HostConfig::of(&host("remote-id", "prod", "example.test")))
+            .with_password("hunter2");
+        let receiver = Receiver::new(&store, &secrets);
+        let value = receiver.receive(&peer, &peer.reference, None).unwrap();
+        assert_eq!(value["result"], "applied");
+        let targets = store.remote_ssh_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].shared_host_id.as_deref(), Some("shared-1"));
+        assert!(!targets[0].enabled, "新记录由接收方显式启用");
+        assert_eq!(targets[0].revision, 1);
+        assert_eq!(
+            secrets.password(&targets[0].id).as_deref(),
+            Some("hunter2"),
+            "密码写入新记录自己的条目"
+        );
+        assert!(!value.to_string().contains("hunter2"));
+    }
+
+    pub(crate) fn begin_assigns_a_stable_shared_host_id_and_writes_a_private_session() {
+        let (dir, store) = fixture("host-a", "example.test");
+        let secrets = FakeSecrets::with_password("host-a", "hunter2");
+        let sessions = dir.path().join("host-sync");
+        let source = Source::new(&store, &secrets, sessions.clone());
+        let value = source.begin("host-a").unwrap();
+        let shared = value["sharedHostId"].as_str().unwrap().to_string();
+        assert_eq!(value["hostId"], "host-a");
+        assert!(hex64(value["sessionRef"].as_str().unwrap()));
+        assert_eq!(store.remote_ssh_target("host-a").unwrap().revision, 1, "关联元数据不推进修订");
+        // 第二次 begin 沿用同一 sharedHostId，不重掷关联身份。
+        let again = source.begin("host-a").unwrap();
+        assert_eq!(again["sharedHostId"].as_str().unwrap(), shared);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entry = fs::read_dir(&sessions)
+                .unwrap()
+                .flatten()
+                .next()
+                .unwrap();
+            assert_eq!(entry.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // 会话文件里没有密码。
+        for entry in fs::read_dir(&sessions).unwrap().flatten() {
+            let raw = fs::read_to_string(entry.path()).unwrap();
+            assert!(!raw.contains("hunter2"));
+        }
     }
 }

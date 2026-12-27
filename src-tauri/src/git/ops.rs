@@ -1248,7 +1248,7 @@ pub(crate) fn git_failure(code: &str, output: &ProcessOutput, fallback: &str) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::fs;
@@ -1266,6 +1266,7 @@ mod tests {
             async localized_probe_keeps_explicit_create_and_blocks_nested_init,
             #[cfg(unix)]
             async unreadable_directory_probe_is_permission_and_does_not_init,
+            forget_recent_removes_a_deleted_directory_without_touching_others,
         ];
     }
 
@@ -1625,5 +1626,78 @@ mod tests {
         assert_eq!(created.code, "permission");
         assert!(!locked.join(".git").exists());
         assert_eq!(fs::read(locked.join("keep.txt")).unwrap(), b"perm");
+    }
+
+    /// 状态令牌要能区分 HEAD、索引与工作树真实内容，而不是只跟着数值 generation 走。
+    pub(crate) async fn state_token_tracks_head_index_and_worktree_content() {
+        let fixture = crate::test_support::git_fixture("state-token");
+        let backend = fixture.backend();
+        let repo = fixture.repo("repo");
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("note.txt"), "one\n").unwrap();
+        run_git_ok(&repo, &["add", "--", "note.txt"]);
+        run_git_ok(&repo, &["commit", "-m", "init"]);
+
+        let opened = open_repository(&backend, &repo_key(&repo), 1).await.unwrap();
+        let root = PathBuf::from(&opened.summary.path);
+        let before = state_token(&backend, &root, 2).await.unwrap();
+
+        // 同样的输入必须得到同样的令牌，否则写入前的比对会误判。
+        let again = state_token(&backend, &root, 3).await.unwrap();
+        assert_eq!(before, again);
+        assert!(before.head.is_some());
+        assert_ne!(before.index_digest, "absent");
+
+        // 内容变了但大小、修改时间都没变：只有摘要内容才能发现。
+        let mut same_size = fs::read(repo.join("note.txt")).unwrap();
+        same_size[0] = b't';
+        fs::write(repo.join("note.txt"), &same_size).unwrap();
+        let edited = state_token(&backend, &root, 4).await.unwrap();
+        assert_ne!(before.token, edited.token);
+        assert_ne!(before.worktree_digest, edited.worktree_digest);
+
+        // 暂存区变化（索引字节）同样换令牌，HEAD 不变。
+        run_git_ok(&repo, &["add", "--", "note.txt"]);
+        let staged = state_token(&backend, &root, 5).await.unwrap();
+        assert_ne!(edited.token, staged.token);
+        assert_ne!(edited.index_digest, staged.index_digest);
+        assert_eq!(edited.head, staged.head);
+
+        // 提交推进 HEAD。
+        run_git_ok(
+            &repo,
+            &["commit", "-m", "edit", "--no-verify", "--allow-empty-message"],
+        );
+        let committed = state_token(&backend, &root, 6).await.unwrap();
+        assert_ne!(staged.token, committed.token);
+        assert_ne!(staged.head, committed.head);
+    }
+
+    pub(crate) fn forget_recent_removes_a_deleted_directory_without_touching_others() {
+        let fixture = crate::test_support::git_fixture("forget-missing");
+        let backend = fixture.backend();
+        let gone_dir = fixture.path().join("gone-repo");
+        fs::create_dir(&gone_dir).unwrap();
+        let gone = repo_key(&canonical_existing(&gone_dir).unwrap());
+        fs::remove_dir(&gone_dir).unwrap();
+        assert!(!gone_dir.exists());
+        let kept_dir = fixture.path().join("kept-repo");
+        fs::create_dir(&kept_dir).unwrap();
+        let kept = repo_key(&canonical_existing(&kept_dir).unwrap());
+        backend.store.touch_recent("gone".into(), gone.clone()).unwrap();
+        backend.store.touch_recent("kept".into(), kept.clone()).unwrap();
+
+        let left = forget_recent(&backend, &gone).unwrap();
+        assert!(left.iter().all(|repo| repo.path != gone));
+        assert!(left.iter().any(|repo| repo.path == kept));
+        assert!(kept_dir.exists());
+
+        let messy = format!("{}/.", kept_dir.display());
+        let after = forget_recent(&backend, &messy).unwrap();
+        assert!(after.iter().all(|repo| repo.path != kept));
+        assert!(kept_dir.exists());
+
+        let invalid = forget_recent(&backend, "relative/nope").unwrap_err();
+        assert_eq!(invalid.code, "invalid_path");
     }
 }

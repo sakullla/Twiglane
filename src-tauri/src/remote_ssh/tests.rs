@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::change_request::credential::CredentialFailure;
+use crate::state::{Persisted, RemoteSsh as RemoteSshSettings};
 
 /// 钥匙串替身：只在本进程内保存，用来验证命名空间隔离与"只回布尔状态"。
 #[derive(Default)]
@@ -468,4 +469,124 @@ pub(crate) async fn key_auth_never_falls_back_to_interactive_prompts() {
     assert!(config.contains("UpdateHostKeys no"));
     assert!(!config.contains(&harness.known_hosts().display().to_string()));
     assert!(config.contains(&folder.path().join("trust-0").display().to_string()));
+}
+
+pub(crate) async fn probe_reports_effective_config_peer_identity_and_agent_state() {
+    let harness = Harness::new("ssh-probe");
+    let digest = install_fake_agent(
+        &harness,
+        "#!/bin/sh\nprintf '{\"protocol\":2,\"os\":\"%s\",\"arch\":\"%s\",\"version\":\"0.3.40\"}\\n' \"$(uname -s)\" \"$(uname -m)\"\n",
+    );
+    let credentials = FakeStore::default();
+    let context = harness.context(&credentials);
+    let probe = probe_target(&context, &target()).await.unwrap();
+
+    assert_eq!(probe.target_id, "host-a");
+    assert_eq!(probe.display_name, "构建机");
+    assert_eq!(probe.effective_host, "10.9.0.4");
+    assert_eq!(probe.peer_revision.len(), 64);
+    assert_eq!(probe.peer_identity.len(), 64);
+    assert_eq!(probe.config_revision.len(), 64);
+    assert_eq!(probe.agent_digest.as_deref(), Some(digest.as_str()));
+    assert!(probe.agent_installed);
+    // 假组件按 uname 报告架构，探测侧归一化后应判定为兼容。
+    assert!(probe.agent_compatible, "{probe:?}");
+    assert_eq!(probe.agent_version.as_deref(), Some("0.3.40"));
+}
+
+pub(crate) async fn trust_file_edits_change_the_peer_revision_but_renaming_does_not() {
+    let harness = Harness::new("ssh-trust");
+    let credentials = FakeStore::default();
+    let context = harness.context(&credentials);
+    let first = probe_target(&context, &target()).await.unwrap();
+
+    // 仅改显示名：连接身份不变，探测得到的修订不变。
+    let mut renamed = target();
+    renamed.display_name = "构建机（改名）".into();
+    let renamed = harness.store.save_remote_ssh_target(renamed).unwrap();
+    assert_eq!(renamed.revision, 1, "改名不推进配置修订");
+    let second = probe_target(&context, &renamed).await.unwrap();
+    assert_eq!(first.peer_revision, second.peer_revision);
+
+    // known_hosts 内容变化：必须重新确认，且对端身份不变（仍是同一台主机）。
+    fs::write(
+        harness.known_hosts(),
+        "build.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER\n",
+    )
+    .unwrap();
+    let third = probe_target(&context, &renamed).await.unwrap();
+    assert_ne!(second.peer_revision, third.peer_revision);
+    assert_eq!(
+        second.peer_identity, third.peer_identity,
+        "对端主机密钥没变，身份不变"
+    );
+}
+
+pub(crate) async fn frozen_config_adds_keepalive_only_when_the_user_did_not_set_it() {
+    let harness = Harness::new("ssh-keepalive");
+    let credentials = FakeStore::default();
+    let context = harness.context(&credentials);
+
+    // 未设置：profile 里没有心跳项，冻结配置补 15 秒 × 3 次。
+    let snapshot = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    snapshot
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert!(config.contains("serveraliveinterval 15\n"), "{config}");
+    assert!(config.contains("serveralivecountmax 3\n"), "{config}");
+
+    // ssh -G 对未设置的间隔打印 0：同样按未设置补默认值，且只出现一次。
+    let profile = harness.dir.path().join("profile");
+    let base = fs::read_to_string(&profile).unwrap();
+    fs::write(
+        &profile,
+        format!("{base}serveraliveinterval 0\nserveralivecountmax 3\n"),
+    )
+    .unwrap();
+    let defaults = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    defaults
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert_eq!(config.matches("serveraliveinterval").count(), 1, "{config}");
+    assert!(config.contains("serveraliveinterval 15\n"), "{config}");
+    assert_eq!(config.matches("serveralivecountmax").count(), 1, "{config}");
+
+    // 用户明确设置的值原样保留。
+    fs::write(
+        &profile,
+        format!("{base}serveraliveinterval 60\nserveralivecountmax 9\n"),
+    )
+    .unwrap();
+    let custom = context.snapshot(&target()).await.unwrap();
+    let folder = Context::private_dir().unwrap();
+    custom
+        .args_with_host_key(folder.path(), &target(), None)
+        .unwrap();
+    let config = fs::read_to_string(folder.path().join("config")).unwrap();
+    assert!(config.contains("serveraliveinterval 60\n"), "{config}");
+    assert!(config.contains("serveralivecountmax 9\n"), "{config}");
+    assert!(!config.contains("serveraliveinterval 15"), "{config}");
+}
+
+pub(crate) fn fresh_and_legacy_state_read_ssh_as_disabled() {
+    let dir = crate::test_support::TempDir::new("ssh-defaults");
+    let store = AppStore::open(dir.path().join("state.json"));
+    assert_eq!(store.snapshot().remote_ssh, RemoteSshSettings::default());
+    assert!(!store.snapshot().remote_ssh.enabled);
+
+    let mut value: serde_json::Value = serde_json::to_value(Persisted::default()).unwrap();
+    assert!(value.get("remoteSsh").is_some());
+    value.as_object_mut().unwrap().remove("remoteSsh");
+    fs::write(
+        dir.path().join("legacy.json"),
+        serde_json::to_vec(&value).unwrap(),
+    )
+    .unwrap();
+    let legacy = AppStore::open(dir.path().join("legacy.json"));
+    assert!(legacy.settings_warning().is_none());
+    assert!(!legacy.remote_ssh_enabled());
 }

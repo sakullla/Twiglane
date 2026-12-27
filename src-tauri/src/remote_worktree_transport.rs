@@ -830,6 +830,13 @@ input.on('line', line => {
             async cancelling_a_file_request_preserves_the_other_inflight_reply,
             async larger_file_replies_are_opted_in_per_request,
             async request_limit_follows_the_session_version,
+            async a_new_request_reaches_the_peer_before_the_old_reply,
+            async git_error_with_agent_generation_keeps_the_receipt_channel_open,
+            async auth_error_keeps_only_a_valid_http_auth_target,
+            async first_hello_waits_for_auth_error_after_the_writer_has_closed,
+            async connector_reports_auth_error_before_the_first_response,
+            async terminal_event_overflow_preserves_rpc_replies_and_signals_replay,
+            async event_frames_are_a_protocol_error_on_a_v1_session,
         ];
     }
 
@@ -1177,5 +1184,147 @@ function receive(req) {
             json!(200 * 1024)
         );
         v2.close().await;
+    }
+
+    pub(crate) async fn a_new_request_reaches_the_peer_before_the_old_reply() {
+        let agent = ready_helper(
+            r#"
+const requests = [];
+function receive(req) {
+    requests.push(req);
+    if (requests.length === 2) {
+        for (const r of requests.reverse()) {
+            if (r.path === 'old') send({v:1,id:r.id,ok:false,error:{code:'superseded',message:'token=private'}});
+            else result(r, {selected:r.path});
+        }
+    }
+}"#,
+        ).await;
+        let (old, new) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                agent.rpc("diff", json!({"path":"old"})),
+                agent.rpc("diff", json!({"path":"new"}))
+            )
+        })
+        .await
+        .unwrap();
+        let error = old.unwrap_err();
+        assert_eq!(error.code, "superseded");
+        assert!(!error.message.contains("private"));
+        assert_eq!(new.unwrap(), json!({"selected":"new"}));
+        agent.close().await;
+    }
+
+    pub(crate) async fn git_error_with_agent_generation_keeps_the_receipt_channel_open() {
+        let (agent, _) = helper_version(r#"
+function receive(req) {
+    if (req.op === 'push') {
+        send({v:2,id:req.id,ok:false,error:{code:'push_failed',message:'rejected',generation:3}});
+        return;
+    }
+    result(req, {receipt:{state:'failed',reason:'push_failed'}});
+}"#, 2);
+        let failure = agent.rpc("push", json!({})).await.unwrap_err();
+        assert_eq!(failure.code, "push_failed");
+        assert!(failure.generation.is_none());
+        let receipt = agent.rpc("receipt", json!({})).await.unwrap();
+        assert_eq!(receipt["receipt"]["state"], "failed");
+        agent.close().await;
+    }
+
+    pub(crate) async fn auth_error_keeps_only_a_valid_http_auth_target() {
+        let (agent, _) = helper_version(r#"
+function receive(req) {
+    if (req.op === 'push') {
+        send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'https',host:'git.example.com'}}});
+        return;
+    }
+    send({v:2,id:req.id,ok:false,error:{code:'auth',message:'denied',authTarget:{scheme:'ssh',host:'git.example.com'}}});
+}"#, 2);
+        let failure = agent.rpc("push", json!({})).await.unwrap_err();
+        assert_eq!(failure.code, "auth");
+        assert_eq!(
+            failure.auth_target.as_deref(),
+            Some(&crate::error::AuthTarget { scheme: "https".into(), host: "git.example.com".into() })
+        );
+        let bogus = agent.rpc("fetch", json!({})).await.unwrap_err();
+        assert_eq!(bogus.code, "auth");
+        assert!(bogus.auth_target.is_none());
+        agent.close().await;
+    }
+
+    pub(crate) async fn first_hello_waits_for_auth_error_after_the_writer_has_closed() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let (outgoing, requests) = mpsc::channel(1);
+        let (stop, stopped) = watch::channel(false);
+        let agent = AgentTransport {
+            pending: Arc::new(Mutex::new(Pending::default())),
+            outgoing,
+            stop,
+            stopped,
+            protocol: 2,
+            events: Arc::new(EventQueue::default()),
+        };
+        drop(requests);
+
+        let mut hello = std::pin::pin!(agent.rpc("hello", json!({})));
+        let polled = poll_fn(|cx| Poll::Ready(hello.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "hello must wait for the startup error: {polled:?}");
+        agent.pending.lock().unwrap().close(AppError::new("ssh_auth_failed", "SSH 认证失败。"));
+        assert_eq!(hello.await.unwrap_err().code, "ssh_auth_failed");
+        assert_eq!(agent.rpc("status", json!({})).await.unwrap_err().code, "remote_not_sent");
+    }
+
+    pub(crate) async fn connector_reports_auth_error_before_the_first_response() {
+        fn classify(stderr: &[u8]) -> AppError {
+            assert!(String::from_utf8_lossy(stderr).contains("Permission denied (publickey)."));
+            AppError::new("ssh_auth_failed", "SSH 认证失败。")
+        }
+
+        let mut command = Command::new("node");
+        command.args(["-e", "process.stderr.write('host: Permission denied (publickey).\\n', () => process.exit(255))"]);
+        let agent = AgentTransport::spawn_connector_v2(&mut command, classify).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), agent.rpc("hello", json!({})))
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap_err().code, "ssh_auth_failed");
+        agent.close().await;
+    }
+
+    pub(crate) async fn terminal_event_overflow_preserves_rpc_replies_and_signals_replay() {
+        let (agent, _) = helper_version(
+            r#"
+function receive(req) {
+    if (req.op === "terminalInput") {
+        for (let seq = 1; seq <= 72; seq++) {
+            send({v:2,event:"terminalOutput",repo:"repo-a",sessionId:"term-a",seq,part:0,parts:1,data:"x".repeat(65536)});
+        }
+    }
+    result(req, {ok:true});
+}"#,
+            2,
+        );
+        assert_eq!(agent.rpc("terminalInput", json!({})).await.unwrap(), json!({"ok":true}));
+        let (frames, overflow, disconnected) = agent.next_events().await;
+        assert!(overflow);
+        assert!(!disconnected);
+        assert!(frames.len() < 16);
+        assert_eq!(frames.last().unwrap()["seq"], json!(72));
+        assert_eq!(agent.rpc("terminalAttach", json!({})).await.unwrap(), json!({"ok":true}));
+        agent.close().await;
+        assert!(agent.next_events().await.2);
+    }
+
+    /// v1 组件收到通知帧时应该明确报协议错误。
+    pub(crate) async fn event_frames_are_a_protocol_error_on_a_v1_session() {
+        let (agent, _) = helper("function receive(req){ send({v:1,event:'change'}); }");
+        assert_eq!(
+            agent.rpc("hello", json!({})).await.unwrap_err().code,
+            "remote_protocol"
+        );
+        assert!(agent.take_events().is_empty());
+        agent.close().await;
     }
 }

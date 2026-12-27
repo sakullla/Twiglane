@@ -6176,6 +6176,8 @@ pub(crate) mod tests {
             async push_local_branch_is_rejected_without_force_when_remote_moved,
             crate::git::sync::start_point_tests::start_point_accepts_known_branches_and_commit_ids_only,
             async crate::git::resolve::tests::checkout_commit_detaches_and_refuses_to_overwrite,
+            branch_remote_commands_use_argument_arrays_without_force,
+            async push_local_branch_pushes_non_current_branch_and_publishes_untracked_one,
         ];
     }
 
@@ -6446,6 +6448,8 @@ pub(crate) mod tests {
             async rejected_publish_associates_without_push_then_fast_forwards,
             async associate_does_not_merge_or_force_when_histories_diverge,
             async associate_refuses_missing_remote_branch_without_pushing,
+            async remote_short_name_taken_can_be_checked_out_under_a_new_name,
+            async opening_another_worktree_leaves_both_checkouts_unchanged,
         ];
     }
 
@@ -6905,6 +6909,8 @@ pub(crate) mod tests {
             async force_push_with_lease_refuses_when_remote_moved_after_preview,
             async force_push_with_lease_refuses_when_local_head_moved_after_preview,
             lease_guard_accepts_only_the_expected_lease,
+            crate::git::advice::tests::classifies_divergence_without_treating_it_as_success,
+            crate::git::tags::tests::remote_tags_use_the_peeled_commit_of_annotated_tags,
         ];
     }
 
@@ -7171,6 +7177,9 @@ pub(crate) mod tests {
             async submodule_update_over_http_asks_for_login_and_retries_with_one_shot_credential,
             async submodule_update_is_cancelled_through_the_remote_channel,
             crate::git::submodule::tests::update_targets_refuse_unknown_conflicted_and_dirty_submodules,
+            crate::git::submodule::tests::parses_every_submodule_state,
+            crate::git::submodule::tests::keeps_parentheses_in_submodule_paths_without_a_describe_suffix,
+            crate::git::submodule::tests::unmerged_gitlinks_are_conflicts_even_when_status_says_checked_out,
         ];
     }
 
@@ -7365,6 +7374,132 @@ pub(crate) mod tests {
         drop(stream);
         let result = result.expect("cancelled submodule update should return").unwrap();
         assert_eq!(result.unwrap_err().code, "cancelled");
+    }
+
+    pub(crate) fn branch_remote_commands_use_argument_arrays_without_force() {
+        let root = Path::new("/repo");
+        let (_, args) = crate::git::command::fetch_into_branch_command(Path::new("git"), root, "origin", "refs/heads/dev", "dev");
+        let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let at = text.iter().position(|arg| arg == "fetch").unwrap();
+        assert_eq!(&text[at..], ["fetch", "--", "origin", "refs/heads/dev:refs/heads/dev"]);
+        assert!(reject_force(&args).is_ok());
+        let (_, args) = crate::git::command::push_branch_to_command(Path::new("git"), root, "origin", "dev", "refs/heads/dev");
+        let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let at = text.iter().position(|arg| arg == "push").unwrap();
+        assert_eq!(&text[at..], ["push", "--porcelain", "--", "origin", "refs/heads/dev:refs/heads/dev"]);
+        assert!(!text.iter().any(|arg| arg.starts_with('+')));
+    }
+
+    pub(crate) async fn push_local_branch_pushes_non_current_branch_and_publishes_untracked_one() {
+        let fixture = crate::test_support::git_fixture("branch-push-local");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        git(&work, &["switch", "-c", "dev"]);
+        git(&work, &["push", "-u", "origin", "dev"]);
+        fs::write(work.join("file.txt"), "base\ndev local\n").unwrap();
+        git(&work, &["commit", "-am", "dev local"]);
+        git(&work, &["switch", "main"]);
+        git(&work, &["branch", "solo"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let tracking = branch_tracking(&backend, &opened.summary.path, opened.generation, 2).await.unwrap();
+        assert_eq!(tracking.branches.iter().find(|item| item.name == "dev").unwrap().ahead, 1);
+
+        let pushed = push_local_branch(&backend, &opened.summary.path, "dev", tracking.generation, 3).await.unwrap();
+        assert_eq!(pushed.snapshot.branch.name.as_deref(), Some("main"));
+        assert_eq!(
+            git_text(fixture.path(), &["--git-dir", "origin.git", "rev-parse", "dev"]),
+            git_text(&work, &["rev-parse", "dev"])
+        );
+        let published = push_local_branch(&backend, &opened.summary.path, "solo", pushed.generation, 4).await.unwrap();
+        let solo = published.branches.iter().find(|item| !item.remote && item.name == "solo").unwrap();
+        assert_eq!(solo.upstream.as_deref(), Some("origin/solo"));
+    }
+
+    pub(crate) async fn remote_short_name_taken_can_be_checked_out_under_a_new_name() {
+        let fixture = crate::test_support::git_fixture("track-as");
+        let backend = fixture.backend();
+        let (origin, work) = seed_bare(&fixture);
+        git(&work, &["remote", "add", "upstream", repo_key(&origin).as_str()]);
+        git(&work, &["fetch", "upstream"]);
+        let opened = add_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let held = switch_branch(&backend, &opened.summary.path, "upstream/main", opened.generation, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(held.code, "branch_upstream_mismatch");
+        let generation = backend.scheduler.current_generation(&repo_key(&work));
+        let taken = track_remote_as(&backend, &opened.summary.path, "upstream/main", "main", generation, 3)
+            .await
+            .unwrap_err();
+        assert_eq!(taken.code, "branch_duplicate");
+        let generation = backend.scheduler.current_generation(&repo_key(&work));
+        let state = track_remote_as(&backend, &opened.summary.path, "upstream/main", "upstream-main", generation, 4)
+            .await
+            .unwrap();
+        assert_eq!(state.snapshot.branch.name.as_deref(), Some("upstream-main"));
+        assert_eq!(state.snapshot.branch.upstream.as_deref(), Some("upstream/main"));
+        let main = state.branches.iter().find(|branch| !branch.remote && branch.name == "main").unwrap();
+        assert_eq!(main.upstream.as_deref(), Some("origin/main"));
+    }
+
+    pub(crate) async fn opening_another_worktree_leaves_both_checkouts_unchanged() {
+        let fixture = crate::test_support::git_fixture("open-worktree");
+        let backend = fixture.backend();
+        let (_origin, work) = seed_bare(&fixture);
+        git(&work, &["branch", "occupied"]);
+        let linked = fixture.path().join("linked");
+        git(
+            &work,
+            &["worktree", "add", repo_key(&linked).as_str(), "occupied"],
+        );
+        let main_head = git_text(&work, &["rev-parse", "HEAD"]);
+        let linked_head = git_text(&linked, &["rev-parse", "HEAD"]);
+        let main_file = fs::read(work.join("file.txt")).unwrap();
+        let linked_file = fs::read(linked.join("file.txt")).unwrap();
+        let opened = open_repository(&backend, &repo_key(&work), 1).await.unwrap();
+        let switched = open_repository(&backend, &repo_key(&linked), 2).await.unwrap();
+        assert_eq!(
+            switched.summary.path,
+            repo_key(&canonical_existing(&linked).unwrap())
+        );
+        assert_ne!(switched.summary.path, opened.summary.path);
+        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(git_text(&linked, &["rev-parse", "HEAD"]), linked_head);
+        assert_eq!(git_text(&work, &["branch", "--show-current"]), "main");
+        assert_eq!(git_text(&linked, &["branch", "--show-current"]), "occupied");
+        assert_eq!(fs::read(work.join("file.txt")).unwrap(), main_file);
+        assert_eq!(fs::read(linked.join("file.txt")).unwrap(), linked_file);
+        let listed = branch_state(&backend, &opened.summary.path, opened.generation, 3)
+            .await
+            .unwrap();
+        let occupied = listed
+            .branches
+            .iter()
+            .find(|branch| branch.name == "occupied")
+            .expect("occupied branch");
+        let worktree = occupied.worktree.as_deref().unwrap_or("");
+        assert_eq!(
+            canonical_existing(Path::new(worktree)).unwrap(),
+            canonical_existing(&linked).unwrap()
+        );
+
+        let missing = fixture.path().join("missing-worktree");
+        let missing_error = open_repository(&backend, &repo_key(&missing), 4)
+            .await
+            .unwrap_err();
+        assert!(
+            missing_error.code == "path_missing" || missing_error.code == "path_unreadable",
+            "{}",
+            missing_error.code
+        );
+        assert!(!missing.exists());
+        let plain = fixture.path().join("plain-dir");
+        fs::create_dir(&plain).unwrap();
+        let plain_error = open_repository(&backend, &repo_key(&plain), 5)
+            .await
+            .unwrap_err();
+        assert_eq!(plain_error.code, "not_repository");
+        assert_eq!(git_text(&work, &["rev-parse", "HEAD"]), main_head);
+        assert_eq!(fs::read(work.join("file.txt")).unwrap(), main_file);
     }
 }
 

@@ -58,8 +58,9 @@ pub(crate) async fn transfer(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tokio::io::{duplex, AsyncReadExt};
-    use tokio::time::sleep;
+    use tokio::time::{sleep, Instant};
 
     pub(crate) async fn a_stalled_upload_drops_the_pipe_at_the_idle_deadline() {
         let (stdin, mut remote) = duplex(1);
@@ -92,5 +93,34 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "agent_digest_mismatch");
+    }
+
+    pub(crate) async fn slow_writes_outlast_the_idle_limit_and_close_stdin_for_the_receipt() {
+        let (stdin, mut remote) = duplex(1);
+        let start = Instant::now();
+        let progress = Mutex::new(Vec::new());
+        let receipt = async {
+            for expected in b"slow" {
+                sleep(IDLE_TIMEOUT / 2).await;
+                assert_eq!(remote.read_u8().await.unwrap(), *expected);
+            }
+            assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+            Ok(())
+        };
+        transfer(
+            stdin,
+            b"slow",
+            &|sent, total| {
+                progress.lock().unwrap().push((sent, total));
+            },
+            receipt,
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() > IDLE_TIMEOUT);
+        assert_eq!(
+            *progress.lock().unwrap(),
+            [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]
+        );
     }
 }

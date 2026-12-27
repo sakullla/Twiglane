@@ -1073,6 +1073,8 @@ mod tests {
             async crate::git::changes::tests::discard_lines_removes_only_selected_lines_inside_hunk,
             async crate::git::resolve::tests::discard_cancel_writes_nothing_and_confirm_keeps_the_other_file,
             async crate::git::resolve::tests::discard_rename_restores_the_original_path_and_leaves_the_other_file,
+            quote_path_escapes_quotes_and_backslashes,
+            ls_files_parsing_keeps_stage_and_paths_with_spaces,
         ];
     }
 
@@ -1454,5 +1456,26 @@ mod tests {
         assert_eq!(selected[1].1, None);
         assert_eq!(skipped, vec!["big.bin".to_string(), "dir".to_string()]);
         assert_eq!(preview_skipped(root, &targets[..2]), Vec::<String>::new());
+    }
+
+    pub(crate) fn quote_path_escapes_quotes_and_backslashes() {
+        assert_eq!(quote_path("a b.txt"), "\"a b.txt\"");
+        assert_eq!(quote_path("\"q\".txt"), "\"\\\"q\\\".txt\"");
+        assert_eq!(quote_path("a\\b"), "\"a\\\\b\"");
+    }
+
+    pub(crate) fn ls_files_parsing_keeps_stage_and_paths_with_spaces() {
+        let raw = [
+            &b"100644 0123456789012345678901234567890123456789 0\tmy file.txt"[..],
+            &b"\0"[..],
+            &b"100755 abcdefabcdefabcdefabcdefabcdefabcdefabcd 2\tx.sh"[..],
+            &b"\0"[..],
+        ]
+        .concat();
+        let entries = parse_ls_files(&raw);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "my file.txt");
+        assert_eq!(entries[0].1.mode, "100644");
+        assert_eq!(entries[1].1.mode, "100755:2");
     }
 }

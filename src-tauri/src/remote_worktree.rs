@@ -4436,6 +4436,7 @@ mod tests {
             async legacy_agent_missing_features_blocks_new_semantic_parameters,
             git_ux_enhancement_ops_are_optional_with_result_fields_and_definitive_codes,
             async single_repo_ux_ops_and_feature_gates_degrade_cleanly_for_legacy_agents,
+            async diff_payload_says_whether_hunks_can_be_staged,
         ];
     }
 
@@ -4467,6 +4468,7 @@ mod tests {
             async a_resumed_push_retires_only_its_original_commit_intent,
             async push_failure_is_confirmed_by_the_original_receipt,
             async a_completed_push_with_failed_readback_reconciles_without_a_second_push,
+            clone_check_has_one_consumer_per_account_and_fingerprint,
         ];
     }
 
@@ -4612,6 +4614,8 @@ mod tests {
             #[cfg(unix)]
             async browse_opens_a_session_without_a_repository_and_reuses_install_confirmation,
             crate::remote_worktree::live::terminal_exit_and_close_win_over_stale_snapshots,
+            #[cfg(unix)]
+            async upload_delivers_eof_before_waiting_for_install_receipt,
         ];
     }
 
@@ -4666,6 +4670,7 @@ mod tests {
             #[cfg(unix)]
             async a_bridged_write_completes_only_with_a_matching_receipt,
             async an_op_the_remote_component_lacks_fails_without_leaving_a_pending_write,
+            async equivalent_status_replies_do_not_interrupt_a_receipt_check,
         ];
     }
 
@@ -6379,5 +6384,76 @@ esac
         let modern_text = diff_v2(&session, &req_text).await.unwrap();
         assert_eq!(modern_text["hunksStageable"], json!(false));
         session.agent.close().await;
+    }
+
+    pub(crate) fn clone_check_has_one_consumer_per_account_and_fingerprint() {
+        let active = ActiveClone::acquire("account-a", "repo").unwrap();
+        assert!(ActiveClone::acquire("account-a", "repo").is_err());
+        assert!(ActiveClone::acquire("account-b", "repo").is_ok());
+        assert!(ActiveClone::acquire("account-a", "other").is_ok());
+        drop(active);
+        assert!(ActiveClone::acquire("account-a", "repo").is_ok());
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn upload_delivers_eof_before_waiting_for_install_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("cliora");
+        std::fs::write(&helper, r#"#!/bin/sh
+cat > "$(dirname "$0")/received" || exit 1
+printf '{"installed":true,"agentSha256":"%s"}\n' "$5"
+"#).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes = b"fixture\x00binary".to_vec();
+        let artifact = AgentArtifact {
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            bytes,
+            version: "1.0.0".into(),
+            signature: "c2ln".into(),
+            digest_signature: "YXR0".into(),
+        };
+        let command = component_command(&helper, "install-v2", "host-a", &"a".repeat(64), &artifact).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), upload(command, &artifact, &Channel::new(|_| Ok(()))))
+            .await.expect("installer did not receive EOF").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("received")).unwrap(), artifact.bytes);
+    }
+
+    pub(crate) async fn equivalent_status_replies_do_not_interrupt_a_receipt_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(fake_agent(dir.path(), "complete"));
+        session.state_token.lock().unwrap().status_request = 2;
+        let first = json!({"generation":7,"stateToken":"first"});
+        let newest = json!({"generation":8,"stateToken":"latest"});
+
+        session.remember_state(&first, Some(1)).unwrap();
+        session.remember_state(&newest, Some(2)).unwrap();
+        session.remember_state(&newest, Some(1)).unwrap();
+        assert_eq!(session.remember_state(&first, Some(1)).unwrap_err().code, "stale_state");
+        let different_at_same_generation = json!({"generation":8,"stateToken":"wrong"});
+        assert_eq!(
+            session.remember_state(&different_at_same_generation, Some(1)).unwrap_err().code,
+            "stale_state"
+        );
+        assert_eq!(session.state_token.lock().unwrap().last_state, Some((8, "latest".into())));
+        session.agent.close().await;
+    }
+
+    pub(crate) async fn diff_payload_says_whether_hunks_can_be_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(fake_agent(dir.path(), "complete"));
+        let patch = json!({"data":"eA==","nextCursor":null});
+        let plain = annotate_diff(&session, "unstaged", patch.clone());
+        assert_eq!(plain["hunksStageable"], json!(false));
+        assert!(plain["hunksStageableReason"].as_str().is_some());
+
+        session.hunk_stageable = true;
+        let capable = annotate_diff(&session, "unstaged", patch.clone());
+        assert_eq!(capable["hunksStageable"], json!(true));
+        assert!(capable["hunksStageableReason"].is_null());
+        // 任务差异是只读视图：远端支持按块写入也不能暂存。
+        let task = annotate_diff(&session, "task", patch);
+        assert_eq!(task["hunksStageable"], json!(false));
+        assert!(task["hunksStageableReason"].as_str().is_some());
     }
 }

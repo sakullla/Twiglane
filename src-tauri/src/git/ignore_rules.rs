@@ -616,6 +616,8 @@ mod tests {
             async lists_ignored_tracked_files_and_untracks_without_deleting,
             crate::git::workspace::tests::appending_keeps_existing_content_and_line_endings,
             crate::git::workspace::tests::targets_must_stay_inside_the_repository,
+            crate::git::workspace::tests::ignore_rules_are_single_line_and_not_negations,
+            async crate::git::workspace::tests::status_lists_files_and_local_exclude_does_not_enter_the_commit,
         ];
     }
 

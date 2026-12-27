@@ -87,3 +87,47 @@ impl DiffCache {
         entries.push_back((key, value, bytes));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn key(name: &str, generation: u64) -> DiffCacheKey {
+        DiffCacheKey {
+            root: "repo".into(),
+            program: "git".into(),
+            args: vec![name.into()],
+            generation,
+            output_limit: 1024,
+            as_text: false,
+        }
+    }
+
+    pub(crate) fn cache_is_lru_versioned_and_does_not_retain_oversized_parsed_data() {
+        let cache = DiffCache::default();
+        let value = Arc::new(CachedDiff {
+            raw: Vec::new(),
+            parsed: super::super::patch::parse_diff(b"", false).unwrap(),
+        });
+        cache.insert(key("keep", 1), Arc::clone(&value));
+        for i in 0..7 {
+            cache.insert(key(&i.to_string(), 1), Arc::clone(&value));
+        }
+        assert!(Arc::ptr_eq(&cache.get(&key("keep", 1)).unwrap(), &value));
+        cache.insert(key("new", 1), Arc::clone(&value));
+        assert!(cache.get(&key("0", 1)).is_none());
+        assert!(cache.get(&key("keep", 1)).is_some());
+        let mut other_repo = key("keep", 1);
+        other_repo.root = "other".into();
+        assert!(cache.get(&other_repo).is_none());
+        assert!(cache.get(&key("keep", 2)).is_none());
+        assert!(cache.0.lock().unwrap().is_empty());
+        let huge = Arc::new(CachedDiff {
+            raw: vec![0; MAX_BYTES + 1],
+            parsed: value.parsed.clone(),
+        });
+        cache.insert(key("huge", 2), Arc::clone(&huge));
+        assert!(cache.get(&key("huge", 2)).is_none());
+        assert_eq!(Arc::strong_count(&huge), 1);
+    }
+}

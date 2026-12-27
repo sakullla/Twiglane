@@ -656,6 +656,7 @@ fn handshake_and_frames_reject_unknown_input() {
         an_out_of_range_event_cursor_is_answered_without_panicking,
         hello_declares_core_git_enhancement_capabilities_and_features,
         hello_declares_the_tag_config_ignore_and_discard_backup_capabilities,
+        history_multi_branch_union_and_injection_guards_protocol,
     ];
 }
 
@@ -1004,6 +1005,8 @@ fn receipts_are_never_replayed() {
         a_checkout_after_commit_cannot_turn_an_unrelated_head_into_a_push_receipt,
         an_unreadable_receipt_blocks_a_repeat_write,
         receipts_survive_reconnect_and_registered_ones_stay_pending,
+        branch_and_tag_writes_return_the_shared_state_and_replay_receipts,
+        ignore_rules_write_to_the_selected_repository_target_and_replay_once,
     ];
 }
 
@@ -1206,6 +1209,7 @@ fn concurrent_requests_and_cancellation_stay_separate() {
     steps![
         two_requests_in_flight_are_answered_by_id,
         cancel_stops_an_in_flight_fetch_and_leaves_the_result_unknown,
+        cancel_reports_unknown_targets_and_leaves_the_repository_usable,
     ];
 }
 
@@ -1735,6 +1739,13 @@ fn remote_sync_keeps_partial_effects_and_leases() {
         a_configured_push_can_update_one_ref_and_fail_another,
         a_divergent_pull_keeps_its_fetch_effect_without_advancing_the_checkout,
         a_dirty_pull_keeps_fetched_refs_and_the_users_worktree_bytes,
+        batch_sync_preview_and_apply_use_receipts_and_only_fast_forward,
+        submodules_are_listed_and_updated_with_receipts_and_dirty_refusal,
+        remote_management_renames_sets_push_url_and_removes_after_preview,
+        a_failed_pull_can_clear_fetch_head_without_changing_tracking_refs,
+        failed_upstream_association_keeps_the_completed_fetch_phase,
+        upstream_and_remote_branch_writes_go_through_shared_sync,
+        tag_fetch_pulls_single_and_all_tags_without_clobbering_local_ones,
     ];
 }
 
@@ -1897,6 +1908,15 @@ fn irreversible_remote_writes_leave_receipts() {
         tag_move_keeps_the_kind_checks_the_expected_object_and_leaves_a_receipt,
         tag_push_force_overwrites_only_under_a_matching_lease,
         discard_backups_are_listed_and_restored_with_conflict_confirmation,
+        patch_stages_only_the_selected_hunk_and_unstage_restores_the_index,
+        patch_stages_only_the_selected_line_and_unstage_restores_the_index,
+        stash_save_apply_and_delete_round_trip_through_the_agent,
+        merge_conflict_blocks_completion_until_the_conflict_is_resolved,
+        cherry_pick_undo_and_revert_write_real_commits,
+        linked_worktrees_are_listed_and_removable_from_the_agent,
+        #[cfg(unix)]
+        worktrees_are_created_and_removed_with_their_branches_through_the_agent,
+        destructive_previews_use_real_git_evidence_without_writing,
     ];
 }
 
@@ -2133,6 +2153,9 @@ fn publishing_pins_the_commit_and_destination() {
         first_publish_pins_the_commit_even_if_the_branch_advances_during_planning,
         #[cfg(unix)]
         a_successful_push_stays_completed_when_the_git_status_readback_fails,
+        publish_with_an_empty_remote_uses_the_only_configured_destination,
+        first_publish_sets_upstream_config_in_a_single_branch_clone,
+        first_publish_leaves_an_independent_upstream_configuration_untouched,
     ];
 }
 
@@ -3210,6 +3233,9 @@ fn remote_file_writes_check_versions_and_boundaries() {
         saving_a_file_requires_the_expected_content_version,
         folder_writes_create_copy_move_and_delete_leave_receipts,
         file_writes_stay_inside_the_worktree,
+        #[cfg(unix)]
+        file_edit_preserves_bom_crlf_and_unix_permissions,
+        ignore_files_detect_conflicts_and_ignored_tracked_files_can_be_untracked,
     ];
 }
 
@@ -5427,4 +5453,1473 @@ fn discard_backups_are_listed_and_restored_with_conflict_confirmation() {
         "repo": repo, "operationId": "op-restore-missing", "stateToken": token, "backupId": "no-such-backup",
     }));
     assert_eq!(code, "discard_backup_missing");
+}
+
+fn patch_stages_only_the_selected_hunk_and_unstage_restores_the_index() {
+    let fixture = Fixture::new("patch");
+    fixture.init();
+    let mut body = String::new();
+    for index in 1..=30 {
+        body.push_str(&format!("line {index}\n"));
+    }
+    fixture.write("big.txt", &body);
+    fixture.commit_all("init");
+    let mut body = String::new();
+    for index in 1..=30 {
+        if index == 2 {
+            body.push_str("line 2 changed\n");
+        } else if index == 26 {
+            body.push_str("line 26 changed\n");
+        } else {
+            body.push_str(&format!("line {index}\n"));
+        }
+    }
+    fixture.write("big.txt", &body);
+
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+    let token = opened["stateToken"].as_str().unwrap().to_string();
+
+    let diff = agent.ok(
+        "diff-1",
+        "diff",
+        json!({
+            "repo": repo,
+            "path": "big.txt",
+            "view": "unstaged",
+            "offset": 0,
+            "limit": 500,
+            "stateToken": token,
+        }),
+    );
+    let hunks = diff["diff"]["hunks"].as_array().unwrap();
+    assert!(hunks.len() >= 2, "示例文件应产生两个独立的块：{diff}");
+    let first_hunk = hunks[0]["index"].as_u64().unwrap();
+    let snapshot = diff["diff"]["snapshot"].as_str().unwrap().to_string();
+
+    let staged = agent.ok(
+        "patch-1",
+        "patch",
+        json!({
+            "repo": repo,
+            "operationId": "op-patch-0001",
+            "stateToken": token,
+            "path": "big.txt",
+            "staged": false,
+            "snapshot": snapshot,
+            "hunks": [first_hunk],
+        }),
+    );
+    assert_eq!(staged["receipt"]["state"], json!("completed"));
+    let cached = git(&fixture.repo, &fixture.config, &["diff", "--cached"]);
+    assert!(cached.contains("line 2 changed"), "第一块应已暂存：{cached}");
+    assert!(
+        !cached.contains("line 26 changed"),
+        "第二块不应被暂存：{cached}"
+    );
+
+    let unstaged = agent.ok(
+        "unstage-1",
+        "unstage",
+        json!({
+            "repo": repo,
+            "operationId": "op-unstage-0001",
+            "stateToken": staged["stateToken"],
+            "paths": ["big.txt"],
+        }),
+    );
+    assert_eq!(unstaged["receipt"]["state"], json!("completed"));
+    let cached = git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"]);
+    assert!(cached.trim().is_empty(), "取消暂存后索引应为空");
+}
+
+/// 按行写入：一段多行改动里只把选中的那一行放进索引，兄弟行留在工作树；
+/// 取消暂存后索引回到 HEAD，工作树内容不动。
+fn patch_stages_only_the_selected_line_and_unstage_restores_the_index() {
+    let fixture = Fixture::new("patch-lines");
+    fixture.init();
+    let mut committed = String::new();
+    for index in 1..=20 {
+        committed.push_str(&format!("line {index}\n"));
+    }
+    fixture.write("rows.txt", &committed);
+    fixture.commit_all("init");
+    // 同一个块里三行纯新增：一次真实的多行改动。
+    let mut changed = committed.clone();
+    changed.push_str("tail one\ntail two\ntail three\n");
+    fixture.write("rows.txt", &changed);
+
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+    let token = opened["stateToken"].as_str().unwrap().to_string();
+
+    let diff = agent.ok(
+        "diff-1",
+        "diff",
+        json!({
+            "repo": repo,
+            "path": "rows.txt",
+            "view": "unstaged",
+            "offset": 0,
+            "limit": 500,
+            "stateToken": token,
+        }),
+    );
+    let lines = diff["diff"]["lines"].as_array().unwrap();
+    let adds: Vec<&Value> = lines.iter().filter(|line| line["kind"] == json!("add")).collect();
+    assert_eq!(adds.len(), 3, "夹具应产生三行新增：{diff}");
+    // 取中间那一行：两侧的兄弟行必须留在工作树，否则就不是按行写入。
+    let picked = adds[1].clone();
+    assert!(
+        picked["text"].as_str().unwrap().contains("tail two"),
+        "选中的应是中间那一行：{picked}"
+    );
+    let selection = json!({
+        "hunkIndex": picked["hunkIndex"],
+        "kind": picked["kind"],
+        "oldNo": picked["oldNo"],
+        "newNo": picked["newNo"],
+    });
+    let snapshot = diff["diff"]["snapshot"].as_str().unwrap().to_string();
+
+    let staged = agent.ok(
+        "patch-1",
+        "patch",
+        json!({
+            "repo": repo,
+            "operationId": "op-patch-line-0001",
+            "stateToken": token,
+            "path": "rows.txt",
+            "staged": false,
+            "snapshot": snapshot,
+            "lines": [selection],
+        }),
+    );
+    assert_eq!(staged["receipt"]["state"], json!("completed"));
+
+    let cached = git(&fixture.repo, &fixture.config, &["diff", "--cached"]);
+    assert!(cached.contains("+tail two"), "选中的行应已进入索引：{cached}");
+    assert!(
+        !cached.contains("+tail one"),
+        "未选中的兄弟行不应进入索引：{cached}"
+    );
+    assert!(
+        !cached.contains("+tail three"),
+        "未选中的兄弟行不应进入索引：{cached}"
+    );
+
+    let worktree_diff = git(&fixture.repo, &fixture.config, &["diff"]);
+    assert!(
+        worktree_diff.contains("+tail one"),
+        "未选中的行应留在工作树：{worktree_diff}"
+    );
+    assert!(
+        worktree_diff.contains("+tail three"),
+        "未选中的行应留在工作树：{worktree_diff}"
+    );
+    assert!(
+        !worktree_diff.contains("+tail two"),
+        "已暂存的行不该再出现在工作树差异里：{worktree_diff}"
+    );
+    let worktree = std::fs::read_to_string(fixture.repo.join("rows.txt")).unwrap();
+    assert_eq!(worktree, changed, "按行暂存不应改动工作树内容");
+
+    let unstaged = agent.ok(
+        "unstage-1",
+        "unstage",
+        json!({
+            "repo": repo,
+            "operationId": "op-patch-line-unstage-0001",
+            "stateToken": staged["stateToken"],
+            "paths": ["rows.txt"],
+        }),
+    );
+    assert_eq!(unstaged["receipt"]["state"], json!("completed"));
+    let cached = git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-only"]);
+    assert!(cached.trim().is_empty(), "取消暂存后索引应为空：{cached}");
+    let worktree = std::fs::read_to_string(fixture.repo.join("rows.txt")).unwrap();
+    assert_eq!(worktree, changed, "取消暂存只复原索引，不碰工作树");
+}
+
+fn stash_save_apply_and_delete_round_trip_through_the_agent() {
+    let fixture = Fixture::new("stash");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let mut agent = fixture.agent();
+    open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    // 外部改动会改变状态令牌，写入前必须重新读取。
+    fixture.write("a.txt", "a\nchange\n");
+    let state = agent.ok("status-save", "status", json!({ "repo": repo }));
+    let saved = agent.ok(
+        "stash-save",
+        "stashSave",
+        json!({
+            "repo": repo,
+            "operationId": "op-stash-save-1",
+            "stateToken": state["stateToken"],
+            "includeUntracked": true,
+            "message": "wip",
+        }),
+    );
+    assert_eq!(saved["receipt"]["state"], json!("completed"));
+    let records = saved["stash"]["state"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    let oid = records[0]["oid"].as_str().unwrap().to_string();
+    // 保存后工作树干净，改动确实进了 stash。
+    assert!(saved["stash"]["state"]["snapshot"]["files"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(),
+        "a\n"
+    );
+
+    let token = token_of(&saved);
+    let applied = agent.ok(
+        "stash-apply",
+        "stashApply",
+        json!({ "repo": repo, "operationId": "op-stash-apply-1", "stateToken": token, "oid": oid }),
+    );
+    assert!(applied["stash"]["snapshot"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["path"] == json!("a.txt")));
+
+    let token = token_of(&applied);
+    let deleted = agent.ok(
+        "stash-delete",
+        "stashDelete",
+        json!({
+            "repo": repo,
+            "operationId": "op-stash-delete-1",
+            "stateToken": token,
+            "oid": oid,
+            "confirm": true,
+        }),
+    );
+    assert!(deleted["stash"]["records"].as_array().unwrap().is_empty());
+}
+
+fn merge_conflict_blocks_completion_until_the_conflict_is_resolved() {
+    let fixture = Fixture::new("merge");
+    fixture.init();
+    fixture.write("a.txt", "base\n");
+    fixture.commit_all("base");
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "side"]);
+    fixture.write("a.txt", "side\n");
+    fixture.commit_all("side");
+    git(&fixture.repo, &fixture.config, &["checkout", "main"]);
+    fixture.write("a.txt", "main\n");
+    fixture.commit_all("main");
+
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let preview = agent.ok(
+        "merge-preview",
+        "mergePreview",
+        json!({ "repo": repo, "source": "side" }),
+    )["preview"]
+        .clone();
+    assert_eq!(preview["source"], json!("side"));
+    assert_eq!(preview["canStart"], json!(true));
+
+    let started = agent.ok(
+        "merge-start",
+        "mergeStart",
+        json!({
+            "repo": repo,
+            "operationId": "op-merge-start-1",
+            "stateToken": opened["stateToken"],
+            "source": "side",
+        }),
+    );
+    assert_eq!(started["merge"]["operation"], json!("merge"));
+    assert!(started["receipt"]["reviewOutcome"].is_null());
+    assert_eq!(started["merge"]["unresolved"], json!(1));
+    assert_eq!(started["merge"]["conflicts"][0]["path"], json!("a.txt"));
+    assert_eq!(started["merge"]["canContinue"], json!(false));
+
+    // 还有未解决冲突时不允许完成合并。
+    let blocked = agent.call(
+        "merge-complete-early",
+        "mergeComplete",
+        json!({
+            "repo": repo,
+            "operationId": "op-merge-complete-early",
+            "stateToken": token_of(&started),
+            "message": "merge side",
+        }),
+    );
+    assert_eq!(blocked["ok"], json!(false), "冲突未解决时不应完成合并");
+
+    let view = agent.ok(
+        "conflict-view",
+        "conflictView",
+        json!({ "repo": repo, "path": "a.txt" }),
+    )["conflict"]
+        .clone();
+    assert!(view["ours"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("main"));
+    assert!(view["theirs"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("side"));
+
+    let resolved = agent.ok(
+        "resolve",
+        "resolveConflict",
+        json!({
+            "repo": repo,
+            "operationId": "op-resolve-1",
+            "stateToken": token_of(&started),
+            "path": "a.txt",
+            "choice": "ours",
+        }),
+    );
+    assert_eq!(resolved["merge"]["unresolved"], json!(0));
+    assert_eq!(resolved["merge"]["canContinue"], json!(true));
+
+    let completed = agent.ok(
+        "merge-complete",
+        "mergeComplete",
+        json!({
+            "repo": repo,
+            "operationId": "op-merge-complete-1",
+            "stateToken": token_of(&resolved),
+            "message": "merge side",
+        }),
+    );
+    assert_eq!(completed["merge"]["operation"], json!("merge"));
+    assert_eq!(completed["receipt"]["reviewOutcome"], json!("merged"));
+    let recovered = agent.ok("merge-receipt", "receipt", json!({
+        "repo":repo, "operationId":"op-merge-complete-1",
+    }));
+    assert_eq!(recovered["receipt"]["reviewOutcome"], json!("merged"));
+    assert_eq!(recovered["receipt"]["head"], completed["merge"]["oid"]);
+    assert!(!completed["merge"]["oid"].as_str().unwrap().is_empty());
+    assert!(completed["merge"]["snapshot"]["files"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 合并提交是真实写入：HEAD 前进到合并结果，工作树干净。
+    assert_eq!(
+        git(&fixture.repo, &fixture.config, &["rev-list", "--count", "HEAD"]).trim(),
+        "4"
+    );
+}
+
+fn cherry_pick_undo_and_revert_write_real_commits() {
+    let fixture = Fixture::new("pick");
+    fixture.init();
+    fixture.write("a.txt", "1\n");
+    fixture.commit_all("one");
+    fixture.write("a.txt", "1\n2\n");
+    fixture.commit_all("two");
+    let second = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "topic"]);
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("topic work");
+    let topic = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    git(&fixture.repo, &fixture.config, &["checkout", "main"]);
+    // 修订撤销需要且仅需要一个远程来核对传播范围：给夹具一个真实的裸仓库 origin。
+    let base = base_of(&fixture);
+    let bare = base.join("remote.git");
+    let bare_str = bare.to_string_lossy().into_owned();
+    git(&base, &fixture.config, &["init", "--bare", "remote.git"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", &bare_str]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let picked = agent.ok(
+        "cherry-pick",
+        "cherryPick",
+        json!({
+            "repo": repo,
+            "operationId": "op-cherry-pick-1",
+            "stateToken": opened["stateToken"],
+            "oids": [topic],
+        }),
+    );
+    assert_eq!(picked["cherryPick"]["created"], json!(1));
+    let picked_head = picked["cherryPick"]["headOid"].as_str().unwrap().to_string();
+    assert_ne!(picked_head, second);
+
+    let undone = agent.ok(
+        "undo-pick",
+        "undoCommit",
+        json!({
+            "repo": repo,
+            "operationId": "op-undo-pick-1",
+            "stateToken": token_of(&picked),
+            "expectedHead": picked_head,
+            "confirm": true,
+        }),
+    );
+    assert_eq!(undone["undo"]["wrote"], json!(true));
+    assert_eq!(
+        git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim(),
+        second
+    );
+
+    // 撤销把改动留在暂存区；先让工作树回到已提交状态，再演示还原一个已推送的提交。
+    git(&fixture.repo, &fixture.config, &["reset", "--hard", "HEAD"]);
+    let state = agent.ok("status-before-revert", "status", json!({ "repo": repo }));
+    let reverted = agent.ok(
+        "revert",
+        "revert",
+        json!({
+            "repo": repo,
+            "operationId": "op-revert-1",
+            "stateToken": state["stateToken"],
+            "oids": [second],
+            "expectedHead": second,
+            "confirm": true,
+        }),
+    );
+    assert_eq!(reverted["revert"]["wrote"], json!(true));
+    assert_eq!(reverted["revert"]["created"], json!(1));
+    // 还原第二个提交之后，a.txt 回到第一个提交的内容。
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("a.txt")).unwrap(),
+        "1\n"
+    );
+}
+
+fn linked_worktrees_are_listed_and_removable_from_the_agent() {
+    let fixture = Fixture::new("worktree");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let base = base_of(&fixture);
+    let linked = base.join("linked");
+    let linked_str = linked.to_string_lossy().into_owned();
+    git(
+        &fixture.repo,
+        &fixture.config,
+        &["worktree", "add", &linked_str, "-b", "linked-branch"],
+    );
+
+    let mut agent = fixture.agent();
+    let opened_main = open(&mut agent, &fixture.repo_str());
+    let overview = agent.ok(
+        "worktrees",
+        "worktrees",
+        json!({ "repo": fixture.repo_str(), "paths": [fixture.repo_str()] }),
+    )["worktrees"]
+        .clone();
+    let items = overview["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["path"] == json!(linked_str)));
+
+    // 附属工作区自己的会话才能删除它；主工作区始终拒绝。
+    let mut second = fixture.agent();
+    let opened_linked = open(&mut second, &linked_str);
+    let removed = second.ok(
+        "worktree-remove",
+        "worktreeRemove",
+        json!({
+            "repo": linked_str,
+            "operationId": "op-worktree-remove-1",
+            "stateToken": opened_linked["stateToken"],
+            "force": true,
+        }),
+    );
+    assert_eq!(removed["receipt"]["state"], json!("completed"));
+    assert!(!linked.exists());
+    let receipt = second.ok(
+        "removed-worktree-receipt",
+        "receipt",
+        json!({ "repo": linked_str, "operationId": "op-worktree-remove-1" }),
+    );
+    assert_eq!(receipt["receipt"], removed["receipt"]);
+
+    let refused = agent.error_code(
+        "worktree-remove-main",
+        "worktreeRemove",
+        json!({
+            "repo": fixture.repo_str(),
+            "operationId": "op-worktree-remove-2",
+            "stateToken": opened_main["stateToken"],
+            "force": true,
+        }),
+    );
+    assert_eq!(refused, "not_worktree");
+}
+
+/// 新建工作区与「删除工作区并删分支」：由所属仓库的会话执行，删除核对预览令牌，
+/// 顺序与本机相同（先远程分支、再 git branch -d），回执完整。
+#[cfg(unix)]
+fn worktrees_are_created_and_removed_with_their_branches_through_the_agent() {
+    let fixture = Fixture::new("parity-worktree");
+    fixture.init();
+    fixture.write("note.txt", "first\n");
+    fixture.commit_all("initial");
+    let base = base_of(&fixture);
+    git(&base, &fixture.config, &["init", "--bare", "remote.git"]);
+    let bare = base.join("remote.git").to_string_lossy().into_owned();
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", &bare]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let parent = base.to_string_lossy().into_owned();
+    let created = agent.ok("wt-create", "worktreeCreate", json!({
+        "repo": repo, "operationId": "op-wt-create", "stateToken": opened["stateToken"],
+        "name": "topic", "start": "main", "parent": parent, "directory": "repo-topic",
+    }));
+    assert_eq!(created["receipt"]["state"], json!("completed"));
+    assert_eq!(created["receipt"]["op"], json!("worktreeCreate"));
+    assert_eq!(created["worktree"]["branch"], json!("topic"));
+    let target = created["worktree"]["path"].as_str().unwrap().to_string();
+    assert!(Path::new(&target).join("note.txt").is_file());
+    // 目标已存在：拒绝，不覆盖。
+    let code = agent.error_code("wt-exists", "worktreeCreate", json!({
+        "repo": repo, "operationId": "op-wt-exists", "stateToken": created["stateToken"],
+        "name": "other", "start": "main", "parent": parent, "directory": "repo-topic",
+    }));
+    assert_eq!(code, "worktree_destination");
+
+    git(Path::new(&target), &fixture.config, &["push", "-u", "origin", "topic"]);
+    let plan = agent.ok("wt-plan", "worktreeBranchPlan", json!({ "repo": repo, "target": target }));
+    assert_eq!(plan["target"], json!(target));
+    assert_eq!(plan["plan"]["branch"], json!("topic"));
+    assert_eq!(plan["plan"]["remoteBranch"], json!("origin/topic"));
+    assert_eq!(plan["plan"]["branchMerged"], json!(true));
+    assert_eq!(agent.error_code("wt-plan-self", "worktreeBranchPlan", json!({ "repo": repo, "target": repo })), "not_worktree");
+
+    let preview = agent.ok("wt-preview", "worktreeRemovalPreview", json!({ "repo": repo, "target": target }))["preview"].clone();
+    let state = agent.ok("wt-status", "status", json!({ "repo": repo }));
+    let request = |token: &Value, operation_id: &str| json!({
+        "repo": repo, "operationId": operation_id, "stateToken": state["stateToken"],
+        "target": target, "targetToken": token, "force": false, "deleteBranch": true, "deleteRemote": true,
+    });
+    assert_eq!(
+        agent.error_code("wt-remove-stale", "worktreeRemoveWithBranches", request(&json!("0".repeat(64)), "op-wt-stale")),
+        "stale_worktree"
+    );
+    assert!(Path::new(&target).exists());
+    let removed = agent.ok("wt-remove", "worktreeRemoveWithBranches", request(&preview["token"], "op-wt-remove"));
+    assert_eq!(removed["receipt"]["state"], json!("completed"));
+    assert_eq!(removed["receipt"]["op"], json!("worktreeRemoveWithBranches"));
+    assert_eq!(removed["removal"]["removedWorktree"], json!(target));
+    assert_eq!(removed["removal"]["branchDeleted"], json!(true), "{removed}");
+    assert_eq!(removed["removal"]["remoteDeleted"], json!(true), "{removed}");
+    assert!(removed["removal"].get("recent").is_none(), "最近列表由桌面维护");
+    assert!(!Path::new(&target).exists());
+    assert!(git(&fixture.repo, &fixture.config, &["branch", "--list", "topic"]).trim().is_empty());
+    assert!(git(&base.join("remote.git"), &fixture.config, &["branch", "--list", "topic"]).trim().is_empty());
+}
+
+fn branch_and_tag_writes_return_the_shared_state_and_replay_receipts() {
+    let fixture = Fixture::new("branches");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let created = agent.ok(
+        "branch-create",
+        "branchCreate",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-create-1",
+            "stateToken": opened["stateToken"],
+            "name": "feature",
+            "start": "main",
+        }),
+    );
+    assert_eq!(created["receipt"]["state"], json!("completed"));
+    assert_eq!(created["receipt"]["op"], json!("branchCreate"));
+    assert!(created["branches"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|branch| branch["name"] == json!("feature")));
+
+    // 同一个操作 ID + 同一个请求摘要：直接重放完成结果，不新建第二次。
+    let replay = agent.ok(
+        "branch-create-replay",
+        "branchCreate",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-create-1",
+            "stateToken": opened["stateToken"],
+            "name": "feature",
+            "start": "main",
+        }),
+    );
+    assert_eq!(replay["replayed"], json!(true));
+
+    let token = token_of(&created);
+    let switched = agent.ok(
+        "branch-switch",
+        "branchSwitch",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-switch-1",
+            "stateToken": token,
+            "name": "feature",
+        }),
+    );
+    assert_eq!(switched["branches"]["snapshot"]["branch"]["name"], json!("feature"));
+
+    let token = token_of(&switched);
+    let renamed = agent.ok(
+        "branch-rename",
+        "branchRename",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-rename-1",
+            "stateToken": token,
+            "old": "feature",
+            "new": "feature-2",
+        }),
+    );
+    assert!(renamed["branches"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|branch| branch["name"] == json!("feature-2")));
+
+    let token = token_of(&renamed);
+    let back = agent.ok(
+        "branch-switch-back",
+        "branchSwitch",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-switch-2",
+            "stateToken": token,
+            "name": "main",
+        }),
+    );
+
+    let token = token_of(&back);
+    let deleted = agent.ok(
+        "branch-delete",
+        "branchDelete",
+        json!({
+            "repo": repo,
+            "operationId": "op-branch-delete-1",
+            "stateToken": token,
+            "name": "feature-2",
+        }),
+    );
+    assert_eq!(deleted["receipt"]["state"], json!("completed"));
+    assert!(!deleted["branches"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|branch| branch["name"] == json!("feature-2")));
+
+    let token = token_of(&deleted);
+    let tagged = agent.ok(
+        "tag-create",
+        "tagCreate",
+        json!({
+            "repo": repo,
+            "operationId": "op-tag-create-1",
+            "stateToken": token,
+            "name": "v1",
+            "target": "HEAD",
+            "message": "first release",
+        }),
+    );
+    assert!(tagged["tags"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tag| tag["name"] == json!("v1")));
+
+    let token = token_of(&tagged);
+    let untagged = agent.ok(
+        "tag-delete",
+        "tagDelete",
+        json!({
+            "repo": repo,
+            "operationId": "op-tag-delete-1",
+            "stateToken": token,
+            "name": "v1",
+            "confirm": true,
+        }),
+    );
+    assert!(untagged["tags"]["tags"].as_array().unwrap().is_empty());
+
+    // 每个写入都留下可查询的回执，并按 operationId 回答。
+    let receipt = agent.ok(
+        "receipt-tag",
+        "receipt",
+        json!({ "repo": repo, "operationId": "op-tag-delete-1" }),
+    );
+    assert_eq!(receipt["receipt"]["state"], json!("completed"));
+    assert_eq!(receipt["operationId"], json!("op-tag-delete-1"));
+}
+
+fn ignore_rules_write_to_the_selected_repository_target_and_replay_once() {
+    let fixture = Fixture::new("ignore-rules");
+    fixture.init();
+    fixture.write("readme.txt", "base\n");
+    fixture.commit_all("init");
+    fixture.write("shared.tmp", "on the worktree\n");
+    fixture.write("local.tmp", "on the worktree\n");
+    let mut agent = fixture.agent();
+    let repo = fixture.repo_str();
+    let opened = open(&mut agent, &repo);
+    let base = json!({ "repo":repo, "operationId":"op-ignore-shared", "stateToken":opened["stateToken"], "pattern":"/shared.tmp", "local":false });
+    let shared = agent.ok("ignore-shared", "ignorePath", base.clone());
+    assert_eq!(shared["receipt"]["state"], "completed");
+    assert!(shared["ignore"]["note"].is_string());
+    let replay = agent.ok("ignore-replay", "ignorePath", base);
+    assert_eq!(replay["receipt"], shared["receipt"]);
+    let local = agent.ok("ignore-local", "ignorePath", json!({
+        "repo":repo, "operationId":"op-ignore-local", "stateToken":token_of(&shared), "pattern":"/local.tmp", "local":true,
+    }));
+    assert_eq!(local["receipt"]["state"], "completed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(), "/shared.tmp\n");
+    let exclude = std::fs::read_to_string(fixture.repo.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude.lines().filter(|line| *line == "/local.tmp").count(), 1);
+    assert!(!exclude.contains("/shared.tmp"));
+    let snapshot = agent.ok("ignore-status", "status", json!({ "repo":repo }));
+    let files = snapshot["snapshot"]["files"].as_array().unwrap();
+    assert!(files.iter().all(|file| file["path"] != "shared.tmp" && file["path"] != "local.tmp"));
+}
+
+fn batch_sync_preview_and_apply_use_receipts_and_only_fast_forward() {
+    let fixture = Fixture::new("batch-sync");
+    fixture.init();
+    fixture.write("before", "a");
+    fixture.commit_all("base");
+    let repo = fixture.repo_str();
+    let base = base_of(&fixture);
+    let upstream = base.join("other");
+    git(&base, &fixture.config, &["clone", &repo, "other"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", upstream.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["fetch", "origin"]);
+    git(&fixture.repo, &fixture.config, &["branch", "--set-upstream-to=origin/main"]);
+    std::fs::write(upstream.join("incoming"), "next").unwrap();
+    git(&upstream, &fixture.config, &["add", "."]);
+    git(&upstream, &fixture.config, &["commit", "-m", "incoming"]);
+    let mut agent = fixture.agent();
+    let mut state = open(&mut agent, &repo);
+    for (index, fetch) in [true, false].into_iter().enumerate() {
+        let plan = agent.ok(&format!("plan-{index}"), "batchSyncPreview", json!({
+            "repo": repo, "fetch": fetch
+        }))["batchSyncPreview"].clone();
+        assert!(plan["token"].is_string(), "{plan}");
+        assert!(!fixture.repo.join("incoming").exists());
+        if !fetch {
+            assert_eq!(plan["files"][0]["path"], "incoming");
+        }
+        state = agent.ok(&format!("batch-{index}"), "batchSyncApply", json!({
+            "repo": repo, "operationId": format!("op-batch-sync-{index}"),
+            "stateToken": token_of(&state), "fetch": fetch, "previewToken": plan["token"]
+        }));
+        assert_eq!(state["receipt"]["state"], "completed");
+    }
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("incoming")).unwrap(), "next");
+}
+
+fn submodules_are_listed_and_updated_with_receipts_and_dirty_refusal() {
+    let fixture = Fixture::new("submodule");
+    // 夹具的子模块地址是本机路径：只在测试的全局配置里放开 file 协议。
+    let mut config = std::fs::read_to_string(&fixture.config).unwrap();
+    config.push_str("[protocol \"file\"]\n\tallow = always\n");
+    std::fs::write(&fixture.config, config).unwrap();
+    let lib = fixture.repo.parent().unwrap().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    git(&lib, &fixture.config, &["init", "-b", "main"]);
+    std::fs::write(lib.join("a.txt"), "one\n").unwrap();
+    git(&lib, &fixture.config, &["add", "-A"]);
+    git(&lib, &fixture.config, &["commit", "-m", "one"]);
+    let c1 = git(&lib, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    fixture.init();
+    fixture.write("readme.txt", "super\n");
+    fixture.commit_all("base");
+    git(&fixture.repo, &fixture.config, &["submodule", "add", "--", lib.to_str().unwrap(), "libs/lib"]);
+    fixture.commit_all("add lib");
+    git(&fixture.repo, &fixture.config, &["submodule", "deinit", "-f", "--", "libs/lib"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let list = agent.ok("sub-list", "submoduleList", json!({ "repo": repo }));
+    let entries = list["submodules"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"], json!("libs/lib"));
+    assert_eq!(entries[0]["state"], json!("uninitialized"));
+    assert_eq!(entries[0]["oid"], json!(c1));
+
+    let state = agent.ok("sub-status", "status", json!({ "repo": repo }));
+    let updated = agent.ok("sub-update", "submoduleUpdate", json!({
+        "repo": repo, "operationId": "op-sub-update", "stateToken": state["stateToken"], "paths": ["libs/lib"],
+    }));
+    assert_eq!(updated["receipt"]["state"], "completed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("libs/lib/a.txt")).unwrap(), "one\n");
+    let list = agent.ok("sub-list-2", "submoduleList", json!({ "repo": repo }));
+    assert_eq!(list["submodules"]["entries"][0]["state"], json!("checkedOut"));
+    assert!(list["submodules"]["entries"][0].get("recordedOid").is_none());
+
+    // 子模块里检出别的提交：oid 是当前检出的提交，recordedOid 是仓库记录、更新会检出的提交。
+    let sub = fixture.repo.join("libs/lib");
+    std::fs::write(sub.join("b.txt"), "two\n").unwrap();
+    git(&sub, &fixture.config, &["add", "-A"]);
+    git(&sub, &fixture.config, &["commit", "-m", "two"]);
+    let c2 = git(&sub, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    let list = agent.ok("sub-list-3", "submoduleList", json!({ "repo": repo }));
+    let moved = &list["submodules"]["entries"][0];
+    assert_eq!(moved["state"], json!("pointerChanged"));
+    assert_eq!(moved["oid"], json!(c2));
+    assert_eq!(moved["recordedOid"], json!(c1));
+
+    // 子模块内有未提交修改：整体拒绝，回执登记失败，文件原样保留。
+    std::fs::write(fixture.repo.join("libs/lib/a.txt"), "local\n").unwrap();
+    let state = agent.ok("sub-status-2", "status", json!({ "repo": repo }));
+    let files = state["snapshot"]["files"].as_array().unwrap();
+    let row = files.iter().find(|file| file["path"] == json!("libs/lib")).expect("gitlink row");
+    assert_eq!(row["submodule"]["modified"], json!(true));
+    let code = agent.error_code("sub-dirty", "submoduleUpdate", json!({
+        "repo": repo, "operationId": "op-sub-dirty", "stateToken": state["stateToken"], "paths": ["libs/lib"],
+    }));
+    assert_eq!(code, "submodule_dirty");
+    let failed = agent.ok("sub-receipt", "receipt", json!({ "repo": repo, "operationId": "op-sub-dirty" }));
+    assert_eq!(failed["receipt"]["state"], "failed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("libs/lib/a.txt")).unwrap(), "local\n");
+}
+
+fn remote_management_renames_sets_push_url_and_removes_after_preview() {
+    let fixture = Fixture::new("remote-manage");
+    fixture.init();
+    fixture.write("a.txt", "base\n");
+    fixture.commit_all("base");
+    let base = base_of(&fixture);
+    let origin = base.join("origin.git");
+    let mirror = base.join("mirror.git");
+    git(&base, &fixture.config, &["init", "--bare", "origin.git"]);
+    git(&base, &fixture.config, &["init", "--bare", "mirror.git"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+
+    let renamed = agent.ok("remote-rename", "remoteRename", json!({
+        "repo": repo, "operationId": "op-remote-rename", "stateToken": state["stateToken"],
+        "old": "origin", "new": "upstream",
+    }));
+    assert_eq!(renamed["receipt"]["state"], "completed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "branch.main.remote"]).trim(), "upstream", "上游随之更新");
+
+    let pushed = agent.ok("remote-push-url", "remoteSetPushUrl", json!({
+        "repo": repo, "operationId": "op-remote-push-url", "stateToken": renamed["stateToken"],
+        "name": "upstream", "url": mirror.to_str().unwrap(),
+    }));
+    assert_eq!(pushed["receipt"]["state"], "completed");
+    let listed = git(&fixture.repo, &fixture.config, &["remote", "-v"]);
+    assert!(listed.contains(&format!("{} (push)", mirror.to_str().unwrap())), "{listed}");
+    let cleared = agent.ok("remote-push-clear", "remoteSetPushUrl", json!({
+        "repo": repo, "operationId": "op-remote-push-clear", "stateToken": pushed["stateToken"],
+        "name": "upstream",
+    }));
+    assert_eq!(cleared["receipt"]["state"], "completed");
+    assert!(!git(&fixture.repo, &fixture.config, &["remote", "-v"]).contains("mirror.git"));
+
+    let preview = agent.ok("remote-remove-preview", "remoteRemovePreview", json!({ "repo": repo, "name": "upstream" }));
+    assert_eq!(preview["preview"]["branches"], json!(["main"]));
+    let code = agent.error_code("remote-remove-stale", "remoteRemove", json!({
+        "repo": repo, "operationId": "op-remote-remove-stale", "stateToken": cleared["stateToken"],
+        "name": "upstream", "expectedBranches": [],
+    }));
+    assert_eq!(code, "remote_branches_changed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["remote"]).trim(), "upstream", "清单不一致时不删");
+    let latest = agent.ok("remote-status", "status", json!({ "repo": repo }));
+    let removed = agent.ok("remote-remove", "remoteRemove", json!({
+        "repo": repo, "operationId": "op-remote-remove", "stateToken": latest["stateToken"],
+        "name": "upstream", "expectedBranches": ["main"],
+    }));
+    assert_eq!(removed["receipt"]["state"], "completed");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["remote"]).trim(), "");
+}
+
+fn a_failed_pull_can_clear_fetch_head_without_changing_tracking_refs() {
+    let fixture = Fixture::new("pull-missing-upstream");
+    fixture.init();
+    fixture.write("shared.txt", "unchanged\n");
+    fixture.commit_all("base");
+    let base = base_of(&fixture);
+    let origin = base.join("origin.git");
+    git(&base, &fixture.config, &["init", "--bare", "origin.git"]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    git(&fixture.repo, &fixture.config, &["fetch", "origin", "main"]);
+    let fetch_head = fixture.repo.join(".git/FETCH_HEAD");
+    let before = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]);
+    let tracking = git(&fixture.repo, &fixture.config, &["rev-parse", "refs/remotes/origin/main"]);
+    assert!(!std::fs::read(&fetch_head).unwrap().is_empty());
+    let missing = base.join("missing.git");
+    git(&fixture.repo, &fixture.config, &["remote", "set-url", "origin", missing.to_str().unwrap()]);
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let fields = json!({
+        "repo": repo, "operationId": "op-pull-missing", "stateToken": state["stateToken"],
+    });
+    assert_eq!(agent.error_code("pull-missing", "pull", fields.clone()), "network");
+    let result = agent.ok("read-failed-pull", "receipt", json!({
+        "repo": repo, "operationId": "op-pull-missing",
+    }));
+    assert_eq!(result["receipt"]["state"], "failed");
+    assert_eq!(result["receipt"]["reason"], "network");
+    assert!(std::fs::read(&fetch_head).unwrap().is_empty());
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "refs/remotes/origin/main"]), tracking);
+    assert_eq!(std::fs::read(fixture.repo.join("shared.txt")).unwrap(), b"unchanged\n");
+    assert_eq!(agent.error_code("replay-failed-pull", "pull", fields), "network");
+
+    // An unreadable previous fetch record still leaves the outcome uncertain.
+    std::fs::write(&fetch_head, b"invalid previous fetch record\n").unwrap();
+    let state = agent.ok("status-with-invalid-fetch-head", "status", json!({"repo": repo}));
+    let error = agent.error_code("pull-unverified", "pull", json!({
+        "repo": repo, "operationId": "op-pull-unverified", "stateToken": state["stateToken"],
+    }));
+    assert_eq!(error, "operation_pending");
+    let result = agent.ok("read-unverified-pull", "receipt", json!({
+        "repo": repo, "operationId": "op-pull-unverified",
+    }));
+    assert_eq!(result["receipt"]["state"], "pending");
+    assert_eq!(result["receipt"]["reason"], "pull_unverified");
+}
+
+fn failed_upstream_association_keeps_the_completed_fetch_phase() {
+    let fixture = Fixture::new("associate-partial");
+    fixture.init();
+    fixture.write("a.txt", "initial\n");
+    fixture.commit_all("init");
+    let base = base_of(&fixture);
+    let bare = base.join("origin.git");
+    git(&base, &fixture.config, &["init", "--bare", bare.to_str().unwrap()]);
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]);
+    git(&bare, &fixture.config, &["fetch", fixture.repo.to_str().unwrap(), "refs/heads/main:refs/heads/available"]);
+    git(&fixture.repo, &fixture.config, &["switch", "-c", "missing"]);
+    assert!(git(&fixture.repo, &fixture.config, &["for-each-ref", "refs/remotes/origin"]).is_empty());
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let fields = json!({
+        "repo": repo, "operationId": "op-associate-partial", "stateToken": state["stateToken"], "remote": "",
+    });
+    let result = agent.ok("associate-partial", "associateUpstream", fields.clone());
+    assert_eq!(result["receipt"]["state"], "partial");
+    assert_eq!(result["receipt"]["phase"], "fetched");
+    assert_eq!(result["receipt"]["reason"], "upstream_missing");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "refs/remotes/origin/available"]), head);
+    let replay = agent.ok("associate-replay", "associateUpstream", fields);
+    assert_eq!(replay["receipt"], result["receipt"]);
+    assert_eq!(replay["replayed"], true);
+}
+
+fn upstream_and_remote_branch_writes_go_through_shared_sync() {
+    let fixture = Fixture::new("upstream");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let base = base_of(&fixture);
+    let bare = base.join("remote.git");
+    git(&base, &fixture.config, &["init", "--bare", "remote.git"]);
+    let bare_str = bare.to_string_lossy().into_owned();
+    git(&fixture.repo, &fixture.config, &["remote", "add", "origin", &bare_str]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "main"]);
+    // work 已推到远端，但刻意清掉本地上游配置：这正是「关联上游」要处理的状态。
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "work"]);
+    git(&fixture.repo, &fixture.config, &["push", "-u", "origin", "work"]);
+    git(&fixture.repo, &fixture.config, &["branch", "--unset-upstream"]);
+    // 别人往远端推一条新分支：fetchBranches 之后本地应出现 origin/distant。
+    let other = base.join("other");
+    git(&base, &fixture.config, &["clone", &bare_str, "other"]);
+    git(&other, &fixture.config, &["checkout", "-b", "distant"]);
+    std::fs::write(other.join("d.txt"), "d\n").unwrap();
+    git(&other, &fixture.config, &["add", "-A"]);
+    git(&other, &fixture.config, &["commit", "-m", "distant"]);
+    git(&other, &fixture.config, &["push", "origin", "distant"]);
+
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let fetched = agent.ok(
+        "fetch-branches-1",
+        "fetchBranches",
+        json!({
+            "repo": repo,
+            "operationId": "op-fetch-branches-1",
+            "stateToken": opened["stateToken"],
+        }),
+    );
+    assert_eq!(fetched["receipt"]["state"], json!("completed"));
+    assert!(
+        fetched["branches"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == json!("origin/distant")),
+        "fetch 之后必须能看到远端跟踪分支：{fetched}"
+    );
+
+    // 关联上游：桌面端会带空远程名，由共享实现按现有远程决定。
+    let associated = agent.ok(
+        "associate-1",
+        "associateUpstream",
+        json!({
+            "repo": repo,
+            "operationId": "op-associate-upstream-1",
+            "stateToken": token_of(&fetched),
+            "remote": "",
+        }),
+    );
+    assert_eq!(associated["receipt"]["state"], json!("completed"));
+    assert_eq!(associated["snapshot"]["branch"]["upstream"], json!("origin/work"));
+
+    // 改成另一条已有的远程分支：branch.<name>.merge 必须真的被改写。
+    let switched = agent.ok(
+        "set-upstream-1",
+        "setUpstream",
+        json!({
+            "repo": repo,
+            "operationId": "op-set-upstream-1",
+            "stateToken": token_of(&associated),
+            "upstream": "origin/main",
+        }),
+    );
+    assert_eq!(
+        switched["branches"]["snapshot"]["branch"]["upstream"],
+        json!("origin/main")
+    );
+    let merge_ref = git(
+        &fixture.repo,
+        &fixture.config,
+        &["config", "--get", "branch.work.merge"],
+    );
+    assert_eq!(merge_ref.trim(), "refs/heads/main");
+
+    // 删除远端分支：远端真的少了一条，本地跟踪引用同步消失。
+    let deleted = agent.ok(
+        "delete-remote-1",
+        "deleteRemoteBranch",
+        json!({
+            "repo": repo,
+            "operationId": "op-delete-remote-branch-1",
+            "stateToken": token_of(&switched),
+            "remote": "origin",
+            "name": "distant",
+            "confirm": true,
+        }),
+    );
+    assert_eq!(deleted["receipt"]["state"], json!("completed"));
+    let remote_heads = git(
+        &base,
+        &fixture.config,
+        &["--git-dir", "remote.git", "branch", "--list"],
+    );
+    assert!(
+        !remote_heads.contains("distant"),
+        "远端分支应已删除：{remote_heads}"
+    );
+    assert!(!deleted["branches"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["name"] == json!("origin/distant")));
+}
+
+fn publish_with_an_empty_remote_uses_the_only_configured_destination() {
+    let fixture = Fixture::new("default-publish");
+    fixture.init();
+    fixture.write("a.txt", "initial\n");
+    fixture.commit_all("init");
+    let base = base_of(&fixture);
+    git(&base, &fixture.config, &["init", "--bare", "only.git"]);
+    let bare = base.join("only.git");
+    git(&fixture.repo, &fixture.config, &["remote", "add", "only", bare.to_str().unwrap()]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let result = agent.ok("publish-default", "publishBranch", json!({
+        "repo": repo, "operationId": "op-default-publish", "stateToken": state["stateToken"], "remote": "",
+    }));
+    assert_eq!(result["receipt"]["state"], "completed");
+    assert_eq!(result["snapshot"]["branch"]["upstream"], "only/main");
+    assert_eq!(
+        git(&bare, &fixture.config, &["rev-parse", "refs/heads/main"]),
+        git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]),
+    );
+}
+
+fn first_publish_sets_upstream_config_in_a_single_branch_clone() {
+    let mut fixture = Fixture::new("publish-narrow-fetch");
+    fixture.init();
+    fixture.write("a.txt", "seed\n");
+    fixture.commit_all("seed");
+    let base = base_of(&fixture);
+    let origin = base.join("origin.git");
+    git(&base, &fixture.config, &["init", "--bare", "origin.git"]);
+    git(&fixture.repo, &fixture.config, &["push", origin.to_str().unwrap(), "main"]);
+    git(&base, &fixture.config, &[
+        "clone", "--single-branch", "--branch", "main", origin.to_str().unwrap(), "single",
+    ]);
+    fixture.repo = base.join("single");
+    let fetch = git(&fixture.repo, &fixture.config, &["config", "--get-all", "remote.origin.fetch"]);
+    assert_eq!(fetch.trim(), "+refs/heads/main:refs/remotes/origin/main");
+    let planned = record_first_publish_intent(&fixture);
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let result = agent.ok("publish-with-narrow-fetch", "resumePush", json!({
+        "repo": repo, "operationId": "op-publish-narrow", "stateToken": state["stateToken"],
+        "commitOperationId": "op-first-publish",
+    }));
+    assert_eq!(result["receipt"]["state"], "completed");
+    assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/topic"]).trim(), planned);
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "--get-all", "branch.topic.remote"]).trim(), "origin");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "--get-all", "branch.topic.merge"]).trim(), "refs/heads/topic");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "--get-all", "remote.origin.fetch"]), fetch);
+    assert!(git(&fixture.repo, &fixture.config, &["for-each-ref", "refs/remotes/origin/topic"]).is_empty());
+    assert!(!fixture.repo.join(".git/config.lock").exists());
+}
+
+fn first_publish_leaves_an_independent_upstream_configuration_untouched() {
+    let fixture = Fixture::new("publish-independent-tracking");
+    let (origin, planned) = saved_first_publish_intent(&fixture);
+    git(&fixture.repo, &fixture.config, &[
+        "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main",
+    ]);
+    git(&fixture.repo, &fixture.config, &["config", "branch.topic.remote", "origin"]);
+    git(&fixture.repo, &fixture.config, &["config", "branch.topic.merge", "refs/heads/private"]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let state = open(&mut agent, &repo);
+    let result = agent.ok("publish-with-new-tracking", "resumePush", json!({
+        "repo": repo, "operationId": "op-publish-keep-config", "stateToken": state["stateToken"],
+        "commitOperationId": "op-first-publish",
+    }));
+    assert_eq!(result["receipt"]["state"], "partial");
+    assert_eq!(result["receipt"]["phase"], "pushed");
+    assert_eq!(git(&origin, &fixture.config, &["rev-parse", "refs/heads/topic"]).trim(), planned);
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "--get-all", "branch.topic.remote"]).trim(), "origin");
+    assert_eq!(git(&fixture.repo, &fixture.config, &["config", "--get-all", "branch.topic.merge"]).trim(), "refs/heads/private");
+    assert!(!fixture.repo.join(".git/config.lock").exists());
+}
+
+#[cfg(unix)]
+fn file_edit_preserves_bom_crlf_and_unix_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("edit-unix-format");
+    fixture.init();
+    let target = fixture.repo.join("note.txt");
+    std::fs::write(&target, b"\xef\xbb\xbfalpha\r\nbeta\r\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    fixture.commit_all("init");
+    let mut agent = fixture.agent();
+    let repo = fixture.repo_str();
+    let opened = open(&mut agent, &repo);
+    let edit = agent.ok("unix-read", "editSnapshot", json!({"repo": repo, "relative": "note.txt"}));
+    assert_eq!(edit["edit"]["bom"], json!(true));
+    assert_eq!(edit["edit"]["lineEnding"], json!("crlf"));
+    let saved = agent.ok("unix-save", "editSave", json!({
+        "repo": repo, "stateToken": opened["stateToken"], "operationId": "op-unix-edit-format",
+        "path": "note.txt", "expectedDigest": edit["edit"]["digest"], "content": "alpha\nupdated\n",
+    }));
+    assert_eq!(saved["receipt"]["state"], json!("completed"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"\xef\xbb\xbfalpha\r\nupdated\r\n");
+    assert_eq!(std::fs::metadata(target).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+fn ignore_files_detect_conflicts_and_ignored_tracked_files_can_be_untracked() {
+    let fixture = Fixture::new("t14-ignore-files");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.write("logs/app.log", "tracked log\n");
+    fixture.commit_all("init");
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let read = agent.ok("ignore-read", "ignoreFileRead", json!({ "repo": repo, "kind": "gitignore" }))["ignoreFile"].clone();
+    assert_eq!(read["exists"], json!(false));
+    assert_eq!(read["hash"], "");
+    assert_eq!(read["path"], ".gitignore");
+
+    let written = agent.ok("ignore-write", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-ignore-write-1", "stateToken": opened["stateToken"],
+        "kind": "gitignore", "content": "*.log\n", "expectedHash": read["hash"],
+    }));
+    assert_eq!(written["receipt"]["state"], "completed");
+    assert_eq!(written["receipt"]["op"], "ignoreFileWrite");
+    let file = &written["ignoreFile"]["file"];
+    assert_eq!(file["exists"], json!(true));
+    assert_eq!(file["content"], "*.log\n");
+    let saved_hash = file["hash"].as_str().unwrap().to_string();
+    assert_eq!(saved_hash.len(), 64);
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(), "*.log\n");
+
+    // 读取后文件被别处修改：带旧哈希保存被拒绝，别处的内容保留。
+    std::fs::write(fixture.repo.join(".gitignore"), "*.log\n# edited elsewhere\n").unwrap();
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("ignore-write-stale", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-ignore-write-2", "stateToken": token,
+        "kind": "gitignore", "content": "*.tmp\n", "expectedHash": saved_hash,
+    }));
+    assert_eq!(code, "file_changed");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".gitignore")).unwrap(), "*.log\n# edited elsewhere\n");
+    let reread = agent.ok("ignore-reread", "ignoreFileRead", json!({ "repo": repo, "kind": "gitignore" }))["ignoreFile"].clone();
+    assert_ne!(reread["hash"], json!(saved_hash));
+    assert_eq!(reread["content"], "*.log\n# edited elsewhere\n");
+
+    // .git/info/exclude 同样带哈希保存。
+    let exclude = agent.ok("exclude-read", "ignoreFileRead", json!({ "repo": repo, "kind": "exclude" }))["ignoreFile"].clone();
+    assert_eq!(exclude["path"], ".git/info/exclude");
+    let new_exclude = format!("{}/local-only/\n", exclude["content"].as_str().unwrap());
+    let token = fresh_token(&mut agent, &repo);
+    let saved = agent.ok("exclude-write", "ignoreFileWrite", json!({
+        "repo": repo, "operationId": "op-exclude-write", "stateToken": token,
+        "kind": "exclude", "content": new_exclude, "expectedHash": exclude["hash"],
+    }));
+    assert_eq!(saved["ignoreFile"]["file"]["kind"], "exclude");
+    assert_eq!(std::fs::read_to_string(fixture.repo.join(".git/info/exclude")).unwrap(), new_exclude);
+
+    // 被忽略规则命中但仍被跟踪的文件，可取消跟踪而保留工作区文件。
+    let listed = agent.ok("ignored-tracked", "ignoredTrackedFiles", json!({ "repo": repo }))["ignoredTracked"].clone();
+    assert_eq!(listed["paths"], json!(["logs/app.log"]));
+    assert_eq!(listed["total"], json!(1));
+    assert_eq!(listed["truncated"], json!(false));
+    let token = fresh_token(&mut agent, &repo);
+    let untracked = agent.ok("untrack", "untrackPaths", json!({
+        "repo": repo, "operationId": "op-untrack-1", "stateToken": token, "paths": ["logs/app.log"],
+    }));
+    assert_eq!(untracked["receipt"]["state"], "completed");
+    assert_eq!(untracked["receipt"]["op"], "untrackPaths");
+    assert_eq!(untracked["untrack"]["untracked"], json!(["logs/app.log"]));
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("logs/app.log")).unwrap(), "tracked log\n");
+    assert!(git(&fixture.repo, &fixture.config, &["ls-files", "--", "logs"]).trim().is_empty());
+    assert_eq!(git(&fixture.repo, &fixture.config, &["diff", "--cached", "--name-status"]).trim(), "D\tlogs/app.log");
+    let listed = agent.ok("ignored-tracked-2", "ignoredTrackedFiles", json!({ "repo": repo }))["ignoredTracked"].clone();
+    assert_eq!(listed["total"], json!(0));
+
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("untrack-outside", "untrackPaths", json!({
+        "repo": repo, "operationId": "op-untrack-outside", "stateToken": token, "paths": ["../outside.txt"],
+    }));
+    assert_eq!(code, "invalid_path");
+}
+
+fn cancel_reports_unknown_targets_and_leaves_the_repository_usable() {
+    let fixture = Fixture::new("cancel");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("init");
+    let mut agent = fixture.agent();
+    open(&mut agent, &fixture.repo_str());
+    let repo = fixture.repo_str();
+
+    let unknown = agent.ok("cancel-1", "cancel", json!({ "targetId": "never-issued" }));
+    assert_eq!(unknown["cancelled"], json!(false));
+
+    // 取消一个已经结束的请求只是标记失败：仓库仍可读。
+    let history = agent.ok("history-1", "history", json!({ "repo": repo }));
+    assert!(!history["page"]["commits"].as_array().unwrap().is_empty());
+    let late = agent.ok("cancel-2", "cancel", json!({ "targetId": "history-1" }));
+    assert_eq!(late["cancelled"], json!(false));
+    let again = agent.ok("history-2", "history", json!({ "repo": repo }));
+    assert_eq!(again["page"]["state"], json!("ok"));
+}
+
+fn tag_fetch_pulls_single_and_all_tags_without_clobbering_local_ones() {
+    let fixture = Fixture::new("t14-tag-fetch");
+    fixture.init();
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("first");
+    let first = rev(&fixture, "HEAD");
+    fixture.write("a.txt", "b\n");
+    fixture.commit_all("second");
+    let second = rev(&fixture, "HEAD");
+    let origin = tag_origin(&fixture);
+    let origin_dir = origin.to_str().unwrap().to_string();
+    let base = base_of(&fixture);
+    for (name, oid) in [("r1", &first), ("r2", &second), ("same", &first), ("clash", &second)] {
+        git(&base, &fixture.config, &["--git-dir", &origin_dir, "update-ref", &format!("refs/tags/{name}"), oid]);
+    }
+    git(&fixture.repo, &fixture.config, &["tag", "same", &first]);
+    git(&fixture.repo, &fixture.config, &["tag", "clash", &first]);
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    // 单个 / 批量：远程没有的名称报告 missing，其余拉取。
+    let single = agent.ok("tag-fetch-single", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-single", "stateToken": opened["stateToken"],
+        "remote": "origin", "names": ["r1", "nope"],
+    }));
+    assert_eq!(single["receipt"]["state"], "completed");
+    let result = &single["tagFetch"];
+    assert_eq!(result["all"], json!(false));
+    assert_eq!(result["fetched"], json!(["r1"]));
+    let issues = result["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{result}");
+    assert_eq!(issues[0]["name"], "nope");
+    assert_eq!(issues[0]["reason"], "missing");
+    assert_eq!(rev(&fixture, "refs/tags/r1"), first);
+    assert!(Command::new("git").current_dir(&fixture.repo).args(["rev-parse", "--verify", "--quiet", "refs/tags/r2"])
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", &fixture.config)
+        .status().map(|status| !status.success()).unwrap(), "单个拉取不应带上其他标签");
+
+    // 全部：只报告变化；本地同名不同指向的标签报告冲突且不覆盖。
+    let all = agent.ok("tag-fetch-all", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-all", "stateToken": token_of(&single),
+        "remote": "origin",
+    }));
+    let result = &all["tagFetch"];
+    assert_eq!(result["all"], json!(true));
+    assert_eq!(result["fetched"], json!(["r2"]));
+    let issues = result["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{result}");
+    assert_eq!(issues[0]["name"], "clash");
+    assert_eq!(issues[0]["reason"], "conflict");
+    assert_eq!(issues[0]["localOid"], json!(first));
+    assert_eq!(issues[0]["remoteOid"], json!(second));
+    assert_eq!(rev(&fixture, "refs/tags/clash"), first, "冲突标签保持本地指向");
+    assert_eq!(rev(&fixture, "refs/tags/r2"), second);
+    assert!(tag_entry(&result["state"], "r2")["targetOid"] == json!(second));
+
+    // 无效名称在执行前拒绝。
+    let token = fresh_token(&mut agent, &repo);
+    let code = agent.error_code("tag-fetch-invalid", "tagFetch", json!({
+        "repo": repo, "operationId": "op-tag-fetch-invalid", "stateToken": token,
+        "remote": "origin", "names": ["bad..name"],
+    }));
+    assert_eq!(code, "tag_invalid");
+}
+
+fn destructive_previews_use_real_git_evidence_without_writing() {
+    let fixture = Fixture::new("git-previews");
+    fixture.init();
+    fixture.write("note.txt", "first\n");
+    fixture.commit_all("first");
+    fixture.write("note.txt", "second\n");
+    fixture.commit_all("second");
+    fixture.write("note.txt", "uncommitted\n");
+    let repo = fixture.repo_str();
+    let head = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]);
+    let mut agent = fixture.agent();
+    let opened = open(&mut agent, &repo);
+
+    let discard = agent.ok("discard-preview", "discardPreview", json!({
+        "repo":repo,"paths":["note.txt"],"confirm":true
+    }));
+    assert_eq!(discard["discard"]["wrote"], false);
+    assert_eq!(discard["discard"]["files"][0]["path"], "note.txt");
+    let amend = agent.ok("amend-preview", "amendCommitPreview", json!({
+        "repo":repo,"expectedHead":head,"message":"new summary","includeStaged":true,"confirm":true
+    }));
+    assert_eq!(amend["amend"]["wrote"], false);
+    assert_eq!(amend["amend"]["stagedToken"].as_str().unwrap().len(), 64);
+    let undo = agent.ok("undo-preview", "undoCommitPreview", json!({
+        "repo":repo,"expectedHead":head,"confirm":true
+    }));
+    assert_eq!(undo["undo"]["wrote"], false);
+    let revert = agent.ok("revert-preview", "revertPreview", json!({
+        "repo":repo,"expectedHead":head,"oids":[head],"confirm":true
+    }));
+    assert_eq!(revert["revert"]["wrote"], false);
+
+    let after = agent.ok("same-state", "status", json!({"repo":repo}));
+    assert_eq!(after["stateToken"], opened["stateToken"]);
+    assert_eq!(git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read_to_string(fixture.repo.join("note.txt")).unwrap(), "uncommitted\n");
+}
+
+fn history_multi_branch_union_and_injection_guards_protocol() {
+    let fixture = Fixture::new("single-repo-ux-multi-branch");
+    fixture.init();
+    fixture.write("base.txt", "base\n");
+    fixture.commit_all("base commit");
+    let main_branch = git(&fixture.repo, &fixture.config, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string();
+
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-a"]);
+    fixture.write("a.txt", "a\n");
+    fixture.commit_all("commit-a");
+
+    git(&fixture.repo, &fixture.config, &["checkout", &main_branch]);
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-b"]);
+    fixture.write("b.txt", "b\n");
+    fixture.commit_all("commit-b");
+    let feat_b_oid = git(&fixture.repo, &fixture.config, &["rev-parse", "HEAD"]).trim().to_string();
+    git(&fixture.repo, &fixture.config, &["update-ref", "refs/remotes/origin/feat-b", &feat_b_oid]);
+
+    git(&fixture.repo, &fixture.config, &["checkout", &main_branch]);
+    git(&fixture.repo, &fixture.config, &["checkout", "-b", "feat-c"]);
+    fixture.write("c.txt", "c\n");
+    fixture.commit_all("commit-c");
+
+    let repo = fixture.repo_str();
+    let mut agent = fixture.agent();
+    open(&mut agent, &repo);
+
+    let page = agent.ok("mb-union", "history", json!({
+        "repo": repo,
+        "branches": ["feat-a", "origin/feat-b"],
+    }));
+    let summaries: Vec<&str> = page["page"]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["summary"].as_str().unwrap())
+        .collect();
+    assert!(summaries.contains(&"base commit"));
+    assert!(summaries.contains(&"commit-a"));
+    assert!(summaries.contains(&"commit-b"));
+    assert!(!summaries.contains(&"commit-c"));
+
+    // 选项注入、超上限与不存在分支全部返回 invalid_branch_scope
+    let inj = agent.error_code("mb-inj", "history", json!({
+        "repo": repo,
+        "branches": ["--all"],
+    }));
+    assert_eq!(inj, "invalid_branch_scope");
+
+    let too_many: Vec<String> = (0..33).map(|i| format!("br-{i}")).collect();
+    let overflow = agent.error_code("mb-overflow", "history", json!({
+        "repo": repo,
+        "branches": too_many,
+    }));
+    assert_eq!(overflow, "invalid_branch_scope");
+
+    let missing = agent.error_code("mb-missing", "history", json!({
+        "repo": repo,
+        "branches": ["feat-a", "ghost-branch"],
+    }));
+    assert_eq!(missing, "invalid_branch_scope");
 }

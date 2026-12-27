@@ -474,6 +474,11 @@ mod tests {
             async output_limit_stops_a_flood_of_bytes,
             async shutdown_kills_a_sleeping_process,
             async crate::git::stream::tests::cancelling_a_job_kills_the_child_process,
+            async already_cancelled_reads_do_not_spawn_a_process,
+            #[cfg(unix)]
+            async output_limit_reaps_the_child_before_returning,
+            async crate::git::stream::tests::breaking_from_the_callback_stops_the_child,
+            async crate::git::stream::tests::idle_timeout_stops_a_silent_child,
         ];
     }
 
@@ -672,5 +677,36 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, RunnerError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    pub(crate) async fn already_cancelled_reads_do_not_spawn_a_process() {
+        let cancel = Arc::new(Shutdown::new());
+        cancel.cancel();
+        let mut request = RealRunner::default().base_request(
+            PathBuf::from("missing-program-must-not-spawn"),
+            Vec::new(),
+            Arc::new(Shutdown::new()),
+        );
+        request.cancel = Some(cancel);
+        assert_eq!(run_process(request).await, Err(RunnerError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn output_limit_reaps_the_child_before_returning() {
+        let dir = crate::test_support::TempDir::new("runner-limit-reap");
+        let pid_file = dir.path().join("pid");
+        let mut request = RealRunner::default().base_request(
+            python().expect("需要 Python 验证进程回收"),
+            vec!["-c".into(), "import os,sys,time,pathlib; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); sys.stdout.buffer.write(b'x'*2000000); sys.stdout.buffer.flush(); time.sleep(30)".into(), pid_file.as_os_str().to_os_string()],
+            Arc::new(Shutdown::new()),
+        );
+        request.output_limit = 1024;
+        assert_eq!(run_process(request).await, Err(RunnerError::OutputLimit));
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }

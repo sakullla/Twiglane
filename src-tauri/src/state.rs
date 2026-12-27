@@ -1193,6 +1193,7 @@ mod tests {
             renaming_keeps_revision_but_connection_changes_advance_it,
             invalid_ssh_targets_are_rejected_without_writing,
             autolinks_persist_per_repo_and_reject_unsafe_rules,
+            deleting_a_target_keeps_other_hosts_and_the_switch,
         ];
     }
 
@@ -1251,6 +1252,10 @@ mod tests {
             migrates_v1_with_exact_backup_without_losing_recent_or_drafts,
             unknown_state_version_is_preserved_and_cannot_be_overwritten,
             remote_ssh_defaults_off_for_new_and_old_state,
+            change_requests_write_failure_keeps_previous_value,
+            keybindings_validation_and_corrupt_file_protection,
+            tag_sort_and_history_menu_mode_reject_writes_on_corrupt_state,
+            experimental_workbench_corrupt_state_rejects_writes_and_keeps_default,
         ];
     }
 
@@ -1631,5 +1636,105 @@ mod tests {
             _ => {}
         }
         keys
+    }
+
+    pub(crate) fn change_requests_write_failure_keeps_previous_value() {
+        let dir = crate::test_support::TempDir::new("state-change-requests-corrupt");
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"{not-json").unwrap();
+        let original = fs::read(&path).unwrap();
+        let store = AppStore::open(path.clone());
+        assert!(store.settings_warning().is_some());
+        let error = store.set_change_requests_enabled(true).unwrap_err();
+        assert_eq!(error.code, "settings_corrupt");
+        assert!(!store.change_requests_enabled());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    pub(crate) fn keybindings_validation_and_corrupt_file_protection() {
+        let dir = crate::test_support::TempDir::new("state-keybindings-invalid");
+        let store = store_in(dir.path());
+
+        let invalid_cases = vec![
+            BTreeMap::from([("".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([(" bad id".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("bad\nid".to_string(), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("   ".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("Mod+K\0".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("Mod+\nK".to_string()))]),
+            BTreeMap::from([("a".repeat(MAX_KEYBINDING_ID_CHARS + 1), Some("Mod+K".to_string()))]),
+            BTreeMap::from([("git.pull".to_string(), Some("x".repeat(MAX_KEYBINDING_VALUE_CHARS + 1)))]),
+        ];
+        for case in invalid_cases {
+            let err = store.set_keybindings(case).unwrap_err();
+            assert_eq!(err.code, "invalid_keybindings");
+        }
+        assert!(!store.path().exists(), "非法快捷键不得写入磁盘");
+
+        // 损坏的 state.json 回退默认空绑定，且拒绝覆盖原文件。
+        let corrupt_path = dir.path().join("corrupt.json");
+        let corrupt_bytes = b"{not valid json!!!";
+        fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        let corrupt_store = AppStore::open(corrupt_path.clone());
+        assert!(corrupt_store.keybindings().is_empty());
+        assert!(corrupt_store.settings_warning().is_some());
+        let err = corrupt_store
+            .set_keybindings(BTreeMap::from([("git.pull".to_string(), Some("Mod+P".to_string()))]))
+            .unwrap_err();
+        assert_eq!(err.code, "settings_corrupt");
+        assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+    }
+
+    pub(crate) fn tag_sort_and_history_menu_mode_reject_writes_on_corrupt_state() {
+        let dir = crate::test_support::TempDir::new("state-tag-sort-history-menu-corrupt");
+        let path = dir.path().join("state.json");
+        let corrupt_bytes = b"{corrupt";
+        fs::write(&path, corrupt_bytes).unwrap();
+        let store = AppStore::open(path.clone());
+        assert!(store.settings_warning().is_some());
+        assert_eq!(
+            store.set_tag_sort(TagSortOrder::Version).unwrap_err().code,
+            "settings_corrupt"
+        );
+        assert_eq!(
+            store
+                .set_history_menu_mode(HistoryMenuMode::Flat)
+                .unwrap_err()
+                .code,
+            "settings_corrupt"
+        );
+        assert_eq!(store.snapshot().tag_sort, TagSortOrder::Time);
+        assert_eq!(store.snapshot().history_menu_mode, HistoryMenuMode::Nested);
+        assert_eq!(fs::read(&path).unwrap(), corrupt_bytes);
+    }
+
+    pub(crate) fn experimental_workbench_corrupt_state_rejects_writes_and_keeps_default() {
+        let dir = crate::test_support::TempDir::new("state-experimental-workbench-corrupt");
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"{not-json").unwrap();
+        let original = fs::read(&path).unwrap();
+        let store = AppStore::open(path.clone());
+        assert!(store.settings_warning().is_some());
+        let error = store.set_experimental_workbench(true).unwrap_err();
+        assert_eq!(error.code, "settings_corrupt");
+        assert!(!store.experimental_workbench());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    pub(crate) fn deleting_a_target_keeps_other_hosts_and_the_switch() {
+        let dir = crate::test_support::TempDir::new("state-ssh-delete");
+        let store = store_in(dir.path());
+        store.set_remote_ssh_enabled(true).unwrap();
+        store.save_remote_ssh_target(ssh_target("host-a")).unwrap();
+        store.save_remote_ssh_target(ssh_target("host-b")).unwrap();
+        assert!(store.delete_remote_ssh_target("host-a").unwrap());
+        assert!(!store.delete_remote_ssh_target("host-a").unwrap());
+        let targets = store.remote_ssh_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "host-b");
+        assert!(store.remote_ssh_enabled(), "删除主机不改总开关");
+        // 关闭总开关也不删除主机记录。
+        store.set_remote_ssh_enabled(false).unwrap();
+        assert_eq!(store.remote_ssh_targets().len(), 1);
     }
 }

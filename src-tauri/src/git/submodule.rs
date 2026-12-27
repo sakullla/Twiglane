@@ -269,6 +269,8 @@ fn validate_paths(paths: &[String]) -> Result<Vec<PathBuf>, AppError> {
 pub(crate) mod tests {
     use super::*;
 
+    const B: &str = "2222222222222222222222222222222222222222";
+
     const A: &str = "1111111111111111111111111111111111111111";
     pub(crate) fn update_targets_refuse_unknown_conflicted_and_dirty_submodules() {
         let entry =
@@ -291,5 +293,62 @@ pub(crate) mod tests {
         // 只有未跟踪文件：不算未提交修改，允许更新。
         let untracked = b"1 .M S..U 160000 160000 160000 aaa aaa b\0";
         assert!(check_update_targets(&["b".into()], &list, untracked).is_ok());
+    }
+
+    pub(crate) fn parses_every_submodule_state() {
+        let text = format!(
+            "-{A} libs/uninit\n {A} libs/ok (v1.0)\n+{B} libs/moved (heads/main)\nU0000000000000000000000000000000000000000 libs/clash\n {A} with space (dir) (v2)\n"
+        );
+        let entries = parse_submodule_status(&text);
+        let states: Vec<_> = entries.iter().map(|entry| (entry.path.as_str(), entry.state)).collect();
+        assert_eq!(
+            states,
+            [
+                ("libs/uninit", SubmoduleState::Uninitialized),
+                ("libs/ok", SubmoduleState::CheckedOut),
+                ("libs/moved", SubmoduleState::PointerChanged),
+                ("libs/clash", SubmoduleState::Conflict),
+                ("with space (dir)", SubmoduleState::CheckedOut),
+            ]
+        );
+        assert_eq!(entries[1].describe.as_deref(), Some("v1.0"));
+        assert_eq!(entries[0].describe, None);
+        assert_eq!(entries[2].oid, B);
+        assert!(parse_submodule_status("garbage\n").is_empty());
+
+        // --cached 给出索引记录的提交：只填到指针不同的条目上。
+        let mut entries = entries;
+        let cached = parse_submodule_status(&format!("-{A} libs/uninit\n {A} libs/ok\n+{A} libs/moved\n"));
+        apply_recorded(&mut entries, cached);
+        assert_eq!(entries[2].oid, B);
+        assert_eq!(entries[2].recorded_oid.as_deref(), Some(A));
+        assert!(entries.iter().enumerate().all(|(index, entry)| index == 2 || entry.recorded_oid.is_none()));
+    }
+
+    pub(crate) fn keeps_parentheses_in_submodule_paths_without_a_describe_suffix() {
+        let entries = parse_submodule_status(&format!(
+            "-{A} libs/shared (demo)\nU{B} libs/merge (demo)\n {A} libs/ready (demo) (heads/main)\n"
+        ));
+        assert_eq!(entries[0].path, "libs/shared (demo)");
+        assert!(entries[0].describe.is_none());
+        assert_eq!(entries[1].path, "libs/merge (demo)");
+        assert!(entries[1].describe.is_none());
+        assert_eq!(entries[2].path, "libs/ready (demo)");
+        assert_eq!(entries[2].describe.as_deref(), Some("heads/main"));
+    }
+
+    pub(crate) fn unmerged_gitlinks_are_conflicts_even_when_status_says_checked_out() {
+        let mut entries = parse_submodule_status(&format!(" {A} libs/lib\n {B} libs/other\n+{A} libs/moved\n"));
+        entries[2].recorded_oid = Some(B.to_string());
+        let raw = format!(
+            "160000 {A} 2\tlibs/lib\x00160000 {B} 3\tlibs/lib\x00100644 {A} 2\tlibs/other\x00160000 {B} 2\tlibs/moved\x00"
+        );
+        mark_unmerged(&mut entries, raw.as_bytes());
+        assert_eq!(entries[0].state, SubmoduleState::Conflict);
+        // 同路径的普通文件冲突不算子模块冲突。
+        assert_eq!(entries[1].state, SubmoduleState::CheckedOut);
+        assert_eq!(entries[2].state, SubmoduleState::Conflict);
+        assert_eq!(entries[2].recorded_oid, None);
+        mark_unmerged(&mut entries, b"");
     }
 }

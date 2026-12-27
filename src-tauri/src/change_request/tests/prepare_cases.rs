@@ -24,6 +24,9 @@ fn tokens_never_reach_untrusted_or_changed_targets() {
         async crate::change_request::tests::create_cases::changes_to_prepared_source_are_rejected_before_token_access,
         crate::change_request::tests::local_cases::remote_location_rejects_untrusted_inputs,
         crate::change_request::tests::local_cases::insecure_plain_http_instances_never_receive_tokens,
+        async ambiguous_remotes_return_choices_before_any_platform_request,
+        async detached_and_unborn_branches_are_refused,
+        async discovery_discards_error_pages_and_shares_one_deadline,
     ];
 }
 
@@ -297,4 +300,99 @@ async fn token_save_and_delete_use_the_instance_key() {
     assert_eq!(store.saves(), 1);
 
     server.join().unwrap();
+}
+
+pub(crate) async fn ambiguous_remotes_return_choices_before_any_platform_request() {
+    let fixture = crate::test_support::git_fixture("cr-choice");
+    let backend = fixture.backend();
+    enable(&backend);
+    let dir = seed_repo(
+        &fixture,
+        RepoOptions {
+            branch: "feature",
+            // 两个远程都不可达：返回候选就说明没有向任何实例发过请求。
+            remotes: vec![
+                ("origin", "http://127.0.0.1:1/acme/app.git".to_string()),
+                ("backup", "http://127.0.0.1:1/backup/app.git".to_string()),
+            ],
+            tracked: true,
+            upstream: None,
+        },
+    );
+    let http = http_with(256, 200);
+    let prepared = prepare_with(&backend, &repo_key(&dir), None, 0, 1, &http, None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.status, "remoteChoice");
+    assert_eq!(prepared.choices.len(), 2);
+    let mut names = prepared
+        .choices
+        .iter()
+        .map(|choice| choice.remote.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, vec!["backup".to_string(), "origin".to_string()]);
+    let origin = prepared
+        .choices
+        .iter()
+        .find(|choice| choice.remote == "origin")
+        .unwrap();
+    assert_eq!(origin.repository, "acme/app");
+    assert_eq!(origin.host, "127.0.0.1");
+    assert!(prepared
+        .choices
+        .iter()
+        .all(|choice| choice.provider.is_none()));
+    assert!(prepared.provider.is_empty());
+    assert!(prepared.repository.is_empty());
+    assert!(prepared.source_branch.is_empty());
+}
+
+pub(crate) async fn detached_and_unborn_branches_are_refused() {
+    let fixture = crate::test_support::git_fixture("cr-branch-guard");
+    let backend = fixture.backend();
+    enable(&backend);
+    let dir = seed_repo(
+        &fixture,
+        RepoOptions {
+            branch: "feature",
+            remotes: vec![("origin", "http://127.0.0.1:1/acme/app.git".to_string())],
+            tracked: true,
+            upstream: None,
+        },
+    );
+    let http = http_with(256, 200);
+    git(&dir, &["checkout", "--detach"]);
+    let error = prepare_with(&backend, &repo_key(&dir), None, 0, 1, &http, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "change_request_branch");
+    assert!(error.message.contains("detached"), "{}", error.message);
+
+    let empty = fixture.repo("empty");
+    git(&empty, &["init", "-b", "main"]);
+    git(
+        &empty,
+        &["remote", "add", "origin", "http://127.0.0.1:1/acme/app.git"],
+    );
+    let error = prepare_with(&backend, &repo_key(&empty), None, 0, 2, &http, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "change_request_branch");
+}
+
+pub(crate) async fn discovery_discards_error_pages_and_shares_one_deadline() {
+    let http = http_with(64, 1000);
+    let (base, server) = serve(vec![
+        reply(404, &"x".repeat(4096)),
+        reply(200, "{}").slow(1300),
+    ]);
+    // 已收到 404，因此实例可达。后续探针耗尽总预算后不能再启动任何请求。
+    let error = remote::resolve_repository(&http, &format!("{base}/sub/group/repo"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "change_request_platform_unknown");
+    let (requests, extra) = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(extra, 0);
 }

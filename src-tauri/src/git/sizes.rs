@@ -367,3 +367,65 @@ fn has_binary(file: &FileChange) -> bool {
     file.staged_lines.as_ref().is_some_and(is_binary)
         || file.unstaged_lines.as_ref().is_some_and(is_binary)
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn batch_omits_duplicate_and_unusable_names_without_shifting_results() {
+        let names: Vec<String> = [
+            "HEAD:a",
+            "HEAD:a",
+            "HEAD:bad\nname",
+            ":b",
+            "HEAD:missing",
+            "HEAD:c",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let names = batch_names(&names);
+        assert_eq!(batch_input(&names), b"HEAD:a\n:b\nHEAD:missing\nHEAD:c\n");
+        assert_eq!(
+            collect(&names, b"blob 7\nblob 9\nHEAD:missing missing\nblob 0\n"),
+            HashMap::from([
+                ("HEAD:a".to_string(), 7),
+                (":b".to_string(), 9),
+                ("HEAD:c".to_string(), 0),
+            ])
+        );
+    }
+
+    pub(crate) fn large_tree_requests_do_not_include_index_names_or_arbitrary_revisions() {
+        let mut names: Vec<String> = (0..TREE_SCAN_THRESHOLD)
+            .flat_map(|i| {
+                [
+                    format!("HEAD:file-{i}"),
+                    format!(":file-{i}"),
+                    format!("--bad:file-{i}"),
+                ]
+            })
+            .collect();
+        names.push("other:one".to_string());
+        let borrowed = batch_names(&names);
+        let batches = tree_batches(&borrowed);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0, "HEAD");
+        assert_eq!(batches[0].1.len(), TREE_SCAN_THRESHOLD);
+        let sizes = collect_tree_sizes(
+            "HEAD",
+            &HashSet::from(["file-0", "a\tb", "missing", "submodule"]),
+            b"blob 7\tfile-0\0blob 0\ta\tb\0blob 99\tunrequested\0commit -\tsubmodule\0",
+        );
+        assert_eq!(
+            sizes,
+            HashMap::from([("HEAD:file-0".to_string(), 7), ("HEAD:a\tb".to_string(), 0)])
+        );
+    }
+
+    pub(crate) fn names_with_line_breaks_are_not_requested() {
+        assert!(usable("HEAD:img/a b.png"));
+        assert!(!usable("HEAD:bad\nname.png"));
+        assert!(!usable(""));
+    }
+}

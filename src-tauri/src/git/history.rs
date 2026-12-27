@@ -5989,6 +5989,7 @@ pub(crate) mod tests {
         crate::test_support::steps![
             async immutable_diff_pages_reuse_git_and_separate_context_generation_and_text_mode,
             async post_write_reads_settle_instead_of_reporting_stale,
+            crate::git::diff_cache::tests::cache_is_lru_versioned_and_does_not_retain_oversized_parsed_data,
         ];
     }
 

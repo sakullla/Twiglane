@@ -1163,11 +1163,12 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        force_push_tag_args, require_tag_lease_only, tag_fetch, tag_move, tag_push_force,
+        classify_verify_output, force_push_tag_args, normalize_oid, require_tag_lease_only, tag_fetch,
+        tag_move, tag_object_message, tag_push_force, tag_verify, MAX_VERIFY,
     };
     use crate::git::ops::open_repository;
     use crate::git::tags::{tag_remote_state, tag_state};
-    use crate::model::{TagRecord, TagState};
+    use crate::model::{TagRecord, TagState, TagVerifyStatus};
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new(crate::test_support::system_git())
@@ -1231,6 +1232,12 @@ mod tests {
             async tag_fetch_reports_missing_and_conflicts_without_overwriting,
             async crate::git::tags::tests::tag_create_push_and_delete_use_real_git,
             async crate::git::tags::tests::signed_tag_classifies_signing_failure_and_delete_remote_tag_respects_local_choice,
+            tag_object_message_drops_header_and_signature,
+            async tag_verify_reports_unsigned_missing_and_unverifiable,
+            classify_gnupg_status_samples,
+            classify_ssh_and_tool_samples,
+            async crate::git::tags::tests::remote_tag_state_reads_without_touching_generation,
+            async crate::git::tags::tests::tag_range_counts_pages_and_checks_the_current_branch,
         ];
     }
 
@@ -1509,5 +1516,179 @@ mod tests {
         assert_eq!(bad_name.code, "tag_invalid");
         assert!(tag_fetch(&backend, &path, "missing-remote", None, noop.generation, 8, None).await.is_err());
         backend.watches.stop();
+    }
+
+    pub(crate) fn tag_object_message_drops_header_and_signature() {
+        let raw = "object abc\ntype commit\ntag v1\ntagger A <a@e> 1 +0000\n\nTitle\n\nBody line\n-----BEGIN PGP SIGNATURE-----\n\nxyz\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(tag_object_message(raw), "Title\n\nBody line");
+        let ssh = "object abc\ntype commit\ntag v1\ntagger A <a@e> 1 +0000\n\nOnly\n-----BEGIN SSH SIGNATURE-----\nxyz\n-----END SSH SIGNATURE-----\n";
+        assert_eq!(tag_object_message(ssh), "Only");
+        assert_eq!(tag_object_message("object abc\n\nPlain\n"), "Plain");
+        assert_eq!(normalize_oid(" ABCDEF0123456789abcdef0123456789ABCDEF01 ").as_deref(), Some("abcdef0123456789abcdef0123456789abcdef01"));
+        assert!(normalize_oid("abcdef").is_none());
+    }
+
+    pub(crate) async fn tag_verify_reports_unsigned_missing_and_unverifiable() {
+        let fixture = crate::test_support::git_fixture("tag-verify");
+        let repo = fixture.repo("demo");
+        let (first, _) = init_repo(&repo);
+        git(&repo, &["tag", "light", &first]);
+        git(&repo, &["tag", "-a", "plain", "-m", "release", &first]);
+        let make = |tag: &str, signature: &str| {
+            let object = git_out(
+                &repo,
+                &["mktag"],
+                Some(&format!(
+                    "object {first}\ntype commit\ntag {tag}\ntagger Signer <s@example.com> 1700000000 +0000\n\n{tag} title\n{signature}"
+                )),
+            );
+            git(&repo, &["update-ref", &format!("refs/tags/{tag}"), &object]);
+            object
+        };
+        let pgp = make("pgp", "-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n");
+        let ssh = make("ssh", "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----\n");
+        git(&repo, &["config", "gpg.program", "twiglane-nonexistent-gpg-bin"]);
+        let backend = std::sync::Arc::new(fixture.backend());
+        let path = repo.to_string_lossy().to_string();
+        let opened = open_repository(&backend, &path, 1).await.unwrap();
+
+        let names = ["light", "plain", "pgp", "ssh", "absent", "light"].map(String::from);
+        let report = tag_verify(&backend, &path, &names, opened.generation, 2).await.unwrap();
+        assert_eq!(report.generation, opened.generation);
+        let by = |name: &str| report.results.iter().find(|result| result.name == name).unwrap().clone();
+        assert_eq!(report.results.len(), 5);
+        assert_eq!(by("light").status, TagVerifyStatus::Unsigned);
+        assert_eq!(by("light").tag_oid, first);
+        assert_eq!(by("plain").status, TagVerifyStatus::Unsigned);
+        let missing = by("absent");
+        assert_eq!(missing.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(missing.reason.as_deref(), Some("tag_missing"));
+        let pgp_result = by("pgp");
+        assert_eq!(pgp_result.tag_oid, pgp);
+        assert_eq!(pgp_result.format.as_deref(), Some("gpg"));
+        assert_eq!(pgp_result.status, TagVerifyStatus::Unverifiable, "{pgp_result:?}");
+        assert_eq!(pgp_result.reason.as_deref(), Some("tool_missing"), "{pgp_result:?}");
+        let ssh_result = by("ssh");
+        assert_eq!(ssh_result.tag_oid, ssh);
+        assert_eq!(ssh_result.format.as_deref(), Some("ssh"));
+        assert_eq!(ssh_result.status, TagVerifyStatus::Unverifiable, "{ssh_result:?}");
+        assert_eq!(ssh_result.reason.as_deref(), Some("no_allowed_signers"), "{ssh_result:?}");
+
+        let empty = tag_verify(&backend, &path, &[], opened.generation, 3).await.unwrap();
+        assert!(empty.results.is_empty());
+        let too_many: Vec<String> = (0..=MAX_VERIFY).map(|index| format!("t{index}")).collect();
+        let error = tag_verify(&backend, &path, &too_many, opened.generation, 4).await.unwrap_err();
+        assert_eq!(error.code, "too_many");
+        let invalid = tag_verify(&backend, &path, &["bad name".to_string()], opened.generation, 5)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, "tag_invalid");
+        backend.watches.stop();
+    }
+
+    pub(crate) fn classify_gnupg_status_samples() {
+        let good = "[GNUPG:] NEWSIG\n[GNUPG:] KEY_CONSIDERED 0123456789ABCDEF0123456789ABCDEF01234567 0\n[GNUPG:] SIG_ID abc 2024-01-01 1700000000\n[GNUPG:] GOODSIG 89ABCDEF01234567 Alice Example <alice@example.com>\n[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2024-01-01 1700000000 0 4 0 1 10 00 0123456789ABCDEF0123456789ABCDEF01234567\n[GNUPG:] TRUST_ULTIMATE 0 pgp\n";
+        let outcome = classify_verify_output(good, true, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Valid);
+        assert_eq!(outcome.signer.as_deref(), Some("Alice Example <alice@example.com>"));
+        assert_eq!(outcome.key.as_deref(), Some("0123456789ABCDEF0123456789ABCDEF01234567"));
+        assert!(outcome.reason.is_none());
+        // 签名正确但信任等级不足（退出码非 0）。
+        let untrusted = classify_verify_output(good, false, Some("gpg"));
+        assert_eq!(untrusted.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(untrusted.reason, Some("untrusted_key"));
+
+        let missing = "[GNUPG:] NEWSIG\n[GNUPG:] ERRSIG 89ABCDEF01234567 1 10 00 1700000000 9 -\n[GNUPG:] NO_PUBKEY 89ABCDEF01234567\n";
+        let outcome = classify_verify_output(missing, false, None);
+        assert_eq!(outcome.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(outcome.reason, Some("missing_key"));
+        assert_eq!(outcome.key.as_deref(), Some("89ABCDEF01234567"));
+        assert_eq!(outcome.format, Some("gpg"));
+        let errsig_only = "[GNUPG:] ERRSIG 89ABCDEF01234567 1 10 00 1700000000 9\n";
+        assert_eq!(classify_verify_output(errsig_only, false, Some("gpg")).reason, Some("missing_key"));
+
+        let bad = "[GNUPG:] NEWSIG\n[GNUPG:] BADSIG 89ABCDEF01234567 Mallory <m@example.com>\n";
+        let outcome = classify_verify_output(bad, false, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("bad_signature"));
+        assert_eq!(outcome.signer.as_deref(), Some("Mallory <m@example.com>"));
+
+        let unsupported = "[GNUPG:] ERRSIG 89ABCDEF01234567 99 10 00 1700000000 4\n";
+        let outcome = classify_verify_output(unsupported, false, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("verify_error"));
+
+        let expired = "[GNUPG:] EXPKEYSIG 89ABCDEF01234567 Old Key <o@example.com>\n[GNUPG:] VALIDSIG ABCDEF 2020-01-01 1 0 4 0 1 10 00 ABCDEF\n";
+        let outcome = classify_verify_output(expired, false, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("expired_key"));
+        assert_eq!(outcome.key.as_deref(), Some("ABCDEF"));
+        let revoked = "[GNUPG:] REVKEYSIG 89ABCDEF01234567 Gone <g@example.com>\n";
+        assert_eq!(classify_verify_output(revoked, false, Some("gpg")).reason, Some("revoked_key"));
+        let expsig = "[GNUPG:] EXPSIG 89ABCDEF01234567 Old <o@example.com>\n";
+        assert_eq!(classify_verify_output(expsig, false, Some("gpg")).reason, Some("expired_signature"));
+
+        // x509（gpgsm）同样输出状态行。
+        let x509 = "[GNUPG:] GOODSIG 1234 CN=Alice\n[GNUPG:] VALIDSIG FPR 2024 1\n";
+        let outcome = classify_verify_output(x509, true, Some("x509"));
+        assert_eq!(outcome.status, TagVerifyStatus::Valid);
+        assert_eq!(outcome.format, Some("x509"));
+    }
+
+    pub(crate) fn classify_ssh_and_tool_samples() {
+        let good = "Good \"git\" signature for alice@example.com with ED25519 key SHA256:abcDEF123+/xyz\n";
+        let outcome = classify_verify_output(good, true, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Valid);
+        assert_eq!(outcome.signer.as_deref(), Some("alice@example.com"));
+        assert_eq!(outcome.key.as_deref(), Some("SHA256:abcDEF123+/xyz"));
+        // 格式未知时按输出识别为 SSH。
+        assert_eq!(classify_verify_output(good, true, None).format, Some("ssh"));
+
+        let unconfigured = "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification\n";
+        let outcome = classify_verify_output(unconfigured, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(outcome.reason, Some("no_allowed_signers"));
+
+        let unknown = "Good \"git\" signature with ED25519 key SHA256:abc\nNo principal matched.\n";
+        let outcome = classify_verify_output(unknown, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(outcome.reason, Some("missing_key"));
+        assert_eq!(outcome.key.as_deref(), Some("SHA256:abc"));
+
+        let bad = "Signature verification failed: incorrect signature\nCould not verify signature.\n";
+        let outcome = classify_verify_output(bad, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("bad_signature"));
+        // git 2.52 实测：篡改后的标签、签名密钥不在 allowedSignersFile 中。密码学校验已失败，必须是无效。
+        let tampered = "Could not verify signature.\nNo principal matched.\nSignature verification failed: incorrect signature\n";
+        let outcome = classify_verify_output(tampered, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert_eq!(outcome.reason, Some("bad_signature"));
+        assert_eq!(classify_verify_output(tampered, false, None).status, TagVerifyStatus::Invalid);
+        // 同一篡改标签、签名者在 allowedSignersFile 中。
+        let tampered_known = "Could not verify signature.\nSignature verification failed: incorrect signature\n";
+        assert_eq!(classify_verify_output(tampered_known, false, Some("ssh")).reason, Some("bad_signature"));
+
+        // 签名有效但退出码非 0（例如过期密钥）：不算有效。
+        let outcome = classify_verify_output(good, false, Some("ssh"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+
+        let no_keygen = "error: cannot run ssh-keygen: No such file or directory\n";
+        let outcome = classify_verify_output(no_keygen, false, Some("ssh"));
+        assert_eq!(outcome.reason, Some("tool_missing"));
+        let old_keygen = "error: ssh-keygen -Y find-principals/verify is needed for ssh signature verification (available in openssh version 8.2p1+)\n";
+        assert_eq!(classify_verify_output(old_keygen, false, Some("ssh")).reason, Some("tool_missing"));
+
+        let no_gpg = "error: cannot spawn gpg: No such file or directory\nerror: could not run gpg.\n";
+        let outcome = classify_verify_output(no_gpg, false, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Unverifiable);
+        assert_eq!(outcome.reason, Some("tool_missing"));
+
+        let unsigned = "error: no signature found\n";
+        assert_eq!(classify_verify_output(unsigned, false, Some("gpg")).status, TagVerifyStatus::Unsigned);
+        let other = "error: something odd happened\n";
+        let outcome = classify_verify_output(other, false, Some("gpg"));
+        assert_eq!(outcome.status, TagVerifyStatus::Invalid);
+        assert!(outcome.note.contains("something odd"));
     }
 }

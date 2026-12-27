@@ -145,6 +145,7 @@ fn creating_a_change_request_reports_every_outcome() {
         async post_timeout_after_send_reports_unknown_result,
         async oversized_response_is_stopped_before_parsing,
         async platform_error_text_is_redacted_before_reaching_the_user,
+        async gitlab_api_and_web_lock_current_project_id_for_forked_repos,
     ];
 }
 
@@ -350,6 +351,7 @@ fn web_fallback_opens_only_when_the_platform_cannot_create() {
         async missing_token_or_broken_store_never_opens_web,
         crate::change_request::tests::local_cases::fallback_urls_encode_components_and_degrade_when_too_long,
         crate::change_request::tests::local_cases::opener_failure_never_reports_created_or_fallback_success,
+        async repository_meta_failure_is_ordinary_and_never_falls_back,
     ];
 }
 
@@ -638,4 +640,110 @@ async fn missing_token_or_broken_store_never_opens_web() {
     assert_eq!(error.code, "change_request_credential_store");
     assert!(!error.message.contains("gitea-token"));
     broken.finish();
+}
+
+pub(crate) async fn repository_meta_failure_is_ordinary_and_never_falls_back() {
+    let probe = harness(
+        "cr-meta-failure",
+        "gitea",
+        "api/v1",
+        gitea_discovery(),
+        |_| vec![reply(404, "{\"message\":\"Not Found\"}")],
+        Some("gitea-token-1234567890"),
+        512 * 1024,
+        2000,
+    );
+    let error = match probe.create("标题", "main", "").await {
+        Ok(_) => panic!("仓库不可见时不得当作成功"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "change_request_not_found");
+    let (requests, extra) = probe.finish();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(extra, 0);
+}
+
+pub(crate) async fn gitlab_api_and_web_lock_current_project_id_for_forked_repos() {
+    const TOKEN: &str = "glpat-fork-lock-1234567890";
+    let (listener, base) = bind_server();
+    let fixture = crate::test_support::git_fixture("cr-gitlab-fork-lock");
+    let backend = fixture.backend();
+    enable(&backend);
+    let dir = seed_repo(
+        &fixture,
+        RepoOptions {
+            branch: "develop",
+            remotes: vec![("origin", format!("{base}/frontend/etoe/etoe-h5.git"))],
+            tracked: true,
+            upstream: Some("origin/develop"),
+        },
+    );
+    let path = repo_key(&dir);
+    let http = http_with(512 * 1024, 5000);
+    let store = FakeStore::default();
+    store
+        .save(&format!("gitlab|{base}/api/v4"), TOKEN)
+        .unwrap();
+
+    let web_url = format!("{base}/frontend/etoe/etoe-h5");
+    let mr_url = format!("{web_url}/-/merge_requests/18");
+    let project_json = serde_json::json!({
+        "id": 7788,
+        "web_url": web_url,
+        "forked_from_project": { "id": 1001, "path_with_namespace": "frontend/e6yun-mobile/e6yun-app-manager" }
+    })
+    .to_string();
+
+    let mut replies = Vec::new();
+    // 1. API create: discovery + GET project meta + POST merge_requests
+    replies.extend(gitlab_discovery());
+    replies.push(reply(200, &project_json));
+    replies.push(reply(201, &serde_json::json!({ "web_url": mr_url }).to_string()));
+    // 2. open_web: discovery + GET project meta (using saved token)
+    replies.extend(gitlab_discovery());
+    replies.push(reply(200, &project_json));
+    let server = serve_on(listener, replies);
+
+    let input = CreateInput {
+        path: path.clone(),
+        remote: Some("origin".into()),
+        target_branch: "master".into(),
+        title: "Merge develop".into(),
+        body: String::new(),
+    };
+    let outcome = created(create_with(&backend, input, 0, 1, &http, &store, None).await.unwrap());
+    assert_eq!(outcome.url, mr_url);
+
+    let git_reader = super::super::LocalReader {
+        backend: &backend,
+        path: &path,
+        generation: 0,
+        request_id: 2,
+    };
+    let web_input = CreateInput {
+        path: path.clone(),
+        remote: Some("origin".into()),
+        target_branch: "master".into(),
+        title: String::new(),
+        body: String::new(),
+    };
+    let pending = super::super::web_for_with_store(&git_reader, &web_input, &http, Some(&store), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.url,
+        format!(
+            "{web_url}/-/merge_requests/new?merge_request%5Bsource_project_id%5D=7788&merge_request%5Bsource_branch%5D=develop&merge_request%5Btarget_project_id%5D=7788&merge_request%5Btarget_branch%5D=master"
+        )
+    );
+
+    let (requests, extra) = server.join().unwrap();
+    assert_eq!(extra, 0);
+    let post = requests
+        .iter()
+        .find(|req| req.method == "POST")
+        .expect("expected POST merge_requests");
+    assert_eq!(post.json()["target_project_id"], 7788);
+    assert_eq!(post.json()["source_branch"], "develop");
+    assert_eq!(post.json()["target_branch"], "master");
 }
